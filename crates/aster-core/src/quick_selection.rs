@@ -12,6 +12,8 @@ enum Kind {
     Url,
     Path,
     Hash,
+    Uuid,
+    Address,
 }
 
 pub(crate) struct Target {
@@ -42,6 +44,63 @@ fn has_file_suffix(path: &str) -> bool {
     })
 }
 
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36 && text.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+fn is_port(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 5 && text.bytes().all(|b| b.is_ascii_digit()) && text.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+fn is_address(text: &str) -> bool {
+    let (host, port) = match text.split_once(':') {
+        Some((host, port)) if host.parse::<std::net::Ipv4Addr>().is_ok() => (host, Some(port)),
+        _ => (text, None),
+    };
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return port.is_none_or(is_port);
+    }
+    text.matches(':').count() >= 2 && text.bytes().any(|b| b.is_ascii_hexdigit()) && text.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+fn classify(target: &str, count: usize, path: &str) -> Option<Kind> {
+    if is_uuid(target) {
+        Some(Kind::Uuid)
+    } else if is_address(target) {
+        Some(Kind::Address)
+    } else if (7..=64).contains(&target.len()) && target.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(Kind::Hash)
+    } else if !path.contains("://") && count > 2 && (path.contains(['/', '\\']) || has_file_suffix(path)) {
+        Some(Kind::Path)
+    } else {
+        None
+    }
+}
+
+fn bracketed_addresses(text: &str) -> Vec<(Link, Kind)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while let Some(start) = (cursor..chars.len()).find(|&i| chars[i] == '[') {
+        let Some(close) = (start + 1..chars.len()).find(|&i| chars[i] == ']') else { break };
+        let inner: String = chars[start + 1..close].iter().collect();
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            cursor = start + 1;
+            continue;
+        }
+        let mut end = close + 1;
+        if chars.get(end) == Some(&':') {
+            let digits: String = chars[end + 1..].iter().take_while(|c| c.is_ascii_digit()).collect();
+            if is_port(&digits) {
+                end += 1 + digits.len();
+            }
+        }
+        out.push((Link { start, end, target: chars[start..end].iter().collect() }, Kind::Address));
+        cursor = end;
+    }
+    out
+}
+
 fn extra_objects(text: &str) -> Vec<(Link, Kind)> {
     let separator = |c: char| c.is_whitespace() || "<>\x22'`|()[]{},;".contains(c);
     let mut start = 0;
@@ -50,14 +109,7 @@ fn extra_objects(text: &str) -> Vec<(Link, Kind)> {
         let target = token.trim_end_matches(['.', '!', '?']);
         let count = target.chars().count();
         let path = open_target(target);
-        let kind = if (7..=64).contains(&target.len()) && target.bytes().all(|b| b.is_ascii_hexdigit()) {
-            Some(Kind::Hash)
-        } else if !path.contains("://") && count > 2 && (path.contains(['/', '\\']) || has_file_suffix(&path)) {
-            Some(Kind::Path)
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
+        if let Some(kind) = classify(target, count, &path) {
             out.push((Link { start, end: start + count, target: target.into() }, kind));
         }
         start += token.chars().count() + 1;
@@ -98,6 +150,11 @@ fn collect(terminal: &aster_vt::Terminal, open: bool) -> Vec<Target> {
     let mut targets = Vec::new();
     for line in terminal.visible_logical_lines() {
         let mut objects = quoted_paths(&line.text);
+        for (address, kind) in bracketed_addresses(&line.text) {
+            if !objects.iter().any(|(existing, _)| address.start < existing.end && existing.start < address.end) {
+                objects.push((address, kind));
+            }
+        }
         for link in find_links(&line.text) {
             let kind = if is_url(&link.target) { Kind::Url } else { Kind::Path };
             if !objects.iter().any(|(existing, _)| link.start < existing.end && existing.start < link.end) {
@@ -111,7 +168,7 @@ fn collect(terminal: &aster_vt::Terminal, open: bool) -> Vec<Target> {
         }
         objects.sort_unstable_by_key(|(link, _)| link.start);
         for (link, kind) in objects {
-            if open && kind == Kind::Hash {
+            if open && matches!(kind, Kind::Hash | Kind::Uuid | Kind::Address) {
                 continue;
             }
             if let Some(&(line, column)) = line.cells.get(link.start) {

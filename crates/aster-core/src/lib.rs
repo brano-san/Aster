@@ -53,6 +53,7 @@ mod rect_motion;
 mod scheme_editor;
 pub mod search;
 pub mod search_sessions;
+mod selection_scroll;
 pub mod session;
 mod snippets;
 pub mod settings;

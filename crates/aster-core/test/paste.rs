@@ -49,7 +49,7 @@ fn paste_replaces_each_line_break_before_warning_trimming_and_bracketing() {
 fn several_lines_wait_for_confirmation() {
     let mut a = app();
     a.paste("rm a\r\nrm b\n".into());
-    assert_eq!(a.paste_confirm().map(|c| c.lines().len()), Some(2));
+    assert_eq!(a.paste_confirm().map(|c| c.lines().count()), Some(2));
     assert!(writes(&mut a).is_empty());
     key(&mut a, Key::Enter);
     assert_eq!(writes(&mut a), [b"rm a\rrm b".to_vec()]);
@@ -109,7 +109,7 @@ fn trailing_newlines_alone_do_not_make_text_multiline() {
 fn mixed_line_endings_are_shown_and_joined_in_the_confirmation() {
     let mut a = app();
     a.paste("first\rsecond\r\nthird\nfourth".into());
-    assert_eq!(a.paste_confirm().unwrap().lines(), ["first", "second", "third", "fourth"]);
+    assert!(a.paste_confirm().unwrap().lines().eq(["first", "second", "third", "fourth"]));
     key(&mut a, Key::Right);
     key(&mut a, Key::Enter);
     assert_eq!(writes(&mut a), [b"first second third fourth".to_vec()]);
@@ -132,6 +132,65 @@ fn disabling_bracketed_paste_restores_the_multiline_warning() {
     assert!(a.paste_confirm().is_some());
     key(&mut a, Key::Enter);
     assert_eq!(writes(&mut a), [b"a\rb".to_vec()]);
+}
+
+#[test]
+fn large_paste_uses_a_strict_utf8_byte_limit_in_bracketed_mode() {
+    let mut a = app();
+    a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h");
+    a.paste("é".repeat(2560));
+    assert!(a.paste_confirm().is_none());
+    assert_eq!(writes(&mut a)[0].len(), 5120 + 12);
+    a.paste("é".repeat(2561));
+    assert!(a.paste_confirm().is_some());
+    assert!(writes(&mut a).is_empty());
+    key(&mut a, Key::Enter);
+    assert_eq!(writes(&mut a)[0].len(), 5122 + 12);
+}
+
+#[test]
+fn large_single_line_uses_only_paste_and_cancel_for_navigation_and_clicks() {
+    let mut a = app();
+    let text = "x".repeat(8000);
+    a.paste(text.clone());
+    let geo = a.paste_geometry().unwrap();
+    assert_eq!(geo.buttons.len(), 2);
+    key(&mut a, Key::Left);
+    assert_eq!(a.paste_confirm().unwrap().button, 1);
+    key(&mut a, Key::Tab);
+    assert_eq!(a.paste_confirm().unwrap().button, 0);
+    key(&mut a, Key::Right);
+    key(&mut a, Key::Enter);
+    assert!(writes(&mut a).is_empty());
+    a.paste(text.clone());
+    let cancel = geo.buttons[1];
+    a.paste_click(cancel.x + 1.0, cancel.y + 1.0);
+    assert!(a.paste_confirm().is_none());
+    assert!(writes(&mut a).is_empty());
+    a.paste(text.clone());
+    let paste = geo.buttons[0];
+    a.paste_click(paste.x + 1.0, paste.y + 1.0);
+    assert_eq!(writes(&mut a), [text.into_bytes()]);
+}
+
+#[test]
+fn disabling_the_size_limit_keeps_the_multiline_warning() {
+    let mut a = app();
+    a.set_config(Config::parse("[terminal]\nlarge-paste-warning-kib = 0").unwrap());
+    a.paste("x".repeat(8000));
+    assert!(a.paste_confirm().is_none());
+    a.paste("a\nb".into());
+    assert!(a.paste_confirm().is_some());
+}
+
+#[test]
+fn warning_reason_prioritizes_size_and_respects_both_settings() {
+    assert_eq!(paste_warning(5120, 1, false, true, 5), None);
+    assert_eq!(paste_warning(5121, 1, true, false, 5), Some(PasteReason::Large));
+    assert_eq!(paste_warning(5121, 2, false, true, 5), Some(PasteReason::Large));
+    assert_eq!(paste_warning(5121, 2, false, true, 0), Some(PasteReason::Multiline));
+    assert_eq!(paste_warning(5121, 2, false, false, 0), None);
+    assert_eq!(paste_warning(5121, 2, true, true, 0), None);
 }
 
 #[test]

@@ -1,27 +1,93 @@
 use crate::app::App;
+use crate::i18n::{t, tf, tn};
 use crate::input::Key;
 use aster_gfx::render::Rect;
 use aster_vt::TermMode;
 use std::time::Instant;
 
 pub const PREVIEW_LINES: usize = 8;
-pub const BUTTONS: [&str; 3] = ["Paste", "Paste as one line", "Cancel"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PasteReason {
+    Multiline,
+    Large,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PasteButton {
+    Paste,
+    OneLine,
+    Cancel,
+}
+
+impl PasteButton {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Paste => t("Paste"),
+            Self::OneLine => t("Paste as one line"),
+            Self::Cancel => t("Cancel"),
+        }
+    }
+
+    fn width(self) -> f32 {
+        match self {
+            Self::OneLine => 150.0,
+            _ => 96.0,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PasteConfirm {
     pub(crate) opened_at: Instant,
     pub text: String,
     pub button: usize,
+    pub(crate) reason: PasteReason,
+    pub(crate) buttons: &'static [PasteButton],
+    line_count: usize,
+    preview: Vec<String>,
 }
 
 impl PasteConfirm {
-    pub fn lines(&self) -> Vec<&str> {
-        paste_lines(self.text.trim_end_matches(['\r', '\n', ' ', '\t'])).collect()
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        self.preview.iter().map(String::as_str)
+    }
+
+    pub(crate) fn title(&self) -> String {
+        match self.reason {
+            PasteReason::Multiline => tn("Paste {n} line?|Paste {n} lines?", self.line_count as u64),
+            PasteReason::Large => t("Paste a large amount of text?").to_owned(),
+        }
+    }
+
+    pub(crate) fn size_details(&self) -> String {
+        let lines = tn("{n} line|{n} lines", self.line_count as u64);
+        let bytes = self.text.len() as f64;
+        let size = if bytes >= 1024.0 * 1024.0 {
+            tf("{size} MB", &[("size", &format!("{:.1}", bytes / (1024.0 * 1024.0)))])
+        } else {
+            tf("{size} KB", &[("size", &format!("{:.1}", bytes / 1024.0))])
+        };
+        tf("{lines}, {size}", &[("lines", &lines), ("size", &size)])
+    }
+
+    pub(crate) fn remaining_lines(&self) -> usize {
+        self.line_count.saturating_sub(PREVIEW_LINES)
     }
 }
 
-pub fn line_count(text: &str) -> usize {
+fn line_count(text: &str) -> usize {
     paste_lines(text.trim_end_matches(['\r', '\n', ' ', '\t'])).count()
+}
+
+fn paste_warning(text_len: usize, lines: usize, bracketed: bool, warn_multiline: bool, limit_kib: u32) -> Option<PasteReason> {
+    if limit_kib != 0 && text_len as u64 > u64::from(limit_kib) * 1024 {
+        Some(PasteReason::Large)
+    } else if warn_multiline && !bracketed && lines > 1 {
+        Some(PasteReason::Multiline)
+    } else {
+        None
+    }
 }
 
 pub fn one_line(text: &str) -> String {
@@ -44,33 +110,38 @@ fn paste_lines(mut rest: &str) -> impl Iterator<Item = &str> {
 pub struct PasteGeometry {
     pub frame: Rect,
     pub title: Rect,
+    pub details: Option<Rect>,
     pub preview: Rect,
-    pub buttons: [Rect; 3],
+    pub buttons: Vec<Rect>,
 }
 
 pub fn geometry(content: Rect, s: f32, line_h: f32, confirm: &PasteConfirm) -> PasteGeometry {
-    let shown = confirm.lines().len().min(PREVIEW_LINES) + usize::from(confirm.lines().len() > PREVIEW_LINES);
+    let shown = confirm.line_count.min(PREVIEW_LINES + 1);
     let w = (560.0 * s).min(content.w - 32.0 * s).max(220.0 * s).round();
     let pad = (16.0 * s).round();
     let title_h = (28.0 * s).round();
+    let details_h = if confirm.reason == PasteReason::Large { (20.0 * s).round() } else { 0.0 };
     let preview_h = (shown as f32 * line_h + 16.0 * s).round();
     let button_h = (32.0 * s).round();
-    let h = pad + title_h + (8.0 * s).round() + preview_h + pad + button_h + pad;
+    let h = pad + title_h + details_h + (8.0 * s).round() + preview_h + pad + button_h + pad;
     let x = (content.x + (content.w - w) / 2.0).round();
     let y = (content.y + ((content.h - h) / 3.0).max(12.0 * s)).round();
     let frame = Rect::new(x, y, w, h);
     let title = Rect::new(x + pad, y + pad, w - 2.0 * pad, title_h);
-    let preview = Rect::new(x + pad, title.bottom() + (8.0 * s).round(), w - 2.0 * pad, preview_h);
+    let details = (details_h > 0.0).then(|| Rect::new(title.x, title.bottom(), title.w, details_h));
+    let preview = Rect::new(x + pad, title.bottom() + details_h + (8.0 * s).round(), w - 2.0 * pad, preview_h);
     let gap = (8.0 * s).round();
-    let widths = [96.0, 150.0, 96.0].map(|bw: f32| (bw * s).round());
+    let total: f32 = confirm.buttons.iter().map(|b| b.width()).sum();
+    let button_scale = s.min((title.w - gap * (confirm.buttons.len() - 1) as f32) / total);
     let by = preview.bottom() + pad;
     let mut right = frame.right() - pad;
-    let mut buttons = [Rect::default(); 3];
-    for i in (0..3).rev() {
-        buttons[i] = Rect::new(right - widths[i], by, widths[i], button_h);
-        right -= widths[i] + gap;
+    let mut buttons = vec![Rect::default(); confirm.buttons.len()];
+    for (button, rect) in confirm.buttons.iter().zip(&mut buttons).rev() {
+        let width = (button.width() * button_scale).floor();
+        *rect = Rect::new(right - width, by, width, button_h);
+        right -= width + gap;
     }
-    PasteGeometry { frame, title, preview, buttons }
+    PasteGeometry { frame, title, details, preview, buttons }
 }
 
 impl App {
@@ -78,12 +149,22 @@ impl App {
         self.paste_confirm.as_ref()
     }
 
-    pub(crate) fn needs_paste_warning(&self, text: &str, mode: TermMode) -> bool {
-        self.config.terminal.warn_on_multiline_paste && !mode.contains(TermMode::BRACKETED_PASTE) && line_count(text) > 1
+    pub(crate) fn needs_paste_warning(&self, text: &str, mode: TermMode) -> Option<PasteReason> {
+        let terminal = &self.config.terminal;
+        let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
+        let lines = if terminal.warn_on_multiline_paste && !bracketed { line_count(text) } else { 0 };
+        paste_warning(text.len(), lines, bracketed, terminal.warn_on_multiline_paste, terminal.large_paste_warning_kib)
     }
 
-    pub(crate) fn ask_paste(&mut self, text: String) {
-        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock() });
+    pub(crate) fn ask_paste(&mut self, text: String, reason: PasteReason) {
+        use PasteButton::{Cancel, OneLine, Paste};
+        let mut lines = paste_lines(text.trim_end_matches(['\r', '\n', ' ', '\t']));
+        let preview = lines.by_ref().take(PREVIEW_LINES).map(|line| {
+            line.char_indices().nth(1024).map_or(line, |(end, _)| &line[..end]).to_owned()
+        }).collect::<Vec<_>>();
+        let line_count = (preview.len() + lines.count()).max(1);
+        let buttons: &[_] = if line_count > 1 { &[Paste, OneLine, Cancel] } else { &[Paste, Cancel] };
+        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, line_count, preview });
         self.dirty = true;
     }
 
@@ -92,13 +173,13 @@ impl App {
         self.paste_confirm.as_ref().map(|c| geometry(self.chrome.content, self.ui(), line_h, c))
     }
 
-    fn finish_paste(&mut self, button: usize) {
+    fn finish_paste(&mut self, button: PasteButton) {
         let Some(c) = self.paste_confirm.take() else { return };
         self.dirty = true;
         match button {
-            0 => self.paste_now(&c.text),
-            1 => self.paste_now(&one_line(&c.text)),
-            _ => {}
+            PasteButton::Paste => self.paste_now(&c.text),
+            PasteButton::OneLine => self.paste_now(&one_line(&c.text)),
+            PasteButton::Cancel => {}
         }
     }
 
@@ -106,23 +187,25 @@ impl App {
         let Some(c) = self.paste_confirm.as_mut() else { return };
         self.dirty = true;
         match key {
-            Key::Escape => self.finish_paste(2),
+            Key::Escape => self.finish_paste(PasteButton::Cancel),
             Key::Enter | Key::Space => {
-                let b = c.button;
+                let b = c.buttons[c.button];
                 self.finish_paste(b);
             }
-            Key::Left | Key::Up => c.button = (c.button + 2) % 3,
-            Key::Right | Key::Down | Key::Tab => c.button = (c.button + 1) % 3,
+            Key::Left | Key::Up => c.button = (c.button + c.buttons.len() - 1) % c.buttons.len(),
+            Key::Right | Key::Down | Key::Tab => c.button = (c.button + 1) % c.buttons.len(),
             _ => {}
         }
     }
 
     pub(crate) fn paste_click(&mut self, x: f32, y: f32) {
         let Some(geo) = self.paste_geometry() else { return };
+        let Some(confirm) = &self.paste_confirm else { return };
         if let Some(i) = geo.buttons.iter().position(|b| b.contains(x, y)) {
-            self.finish_paste(i);
+            let button = confirm.buttons[i];
+            self.finish_paste(button);
         } else if !geo.frame.contains(x, y) {
-            self.finish_paste(2);
+            self.finish_paste(PasteButton::Cancel);
         }
     }
 }

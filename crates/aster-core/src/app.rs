@@ -219,7 +219,7 @@ impl Tab {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Drag {
     None,
-    Select { pane: PaneId, open_link: bool },
+    Select { pane: PaneId, open_link: bool, scroll: Option<crate::selection_scroll::SelectionScroll> },
     TerminalScrollbar { pane: PaneId, grab: f32 },
     Report { pane: PaneId, button: MouseButton },
     Splitter { path: Vec<bool>, axis: Axis, span: Rect },
@@ -1440,8 +1440,8 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
-        if self.needs_paste_warning(&text, self.paste_mode()) {
-            return self.ask_paste(text);
+        if let Some(reason) = self.needs_paste_warning(&text, self.paste_mode()) {
+            return self.ask_paste(text, reason);
         }
         self.paste_now(&text);
     }
@@ -2035,6 +2035,7 @@ impl App {
             self.poll_background_activity(now);
         }
         self.resume_connections(now);
+        self.tick_selection_scroll(now);
         let animate = self.animations();
         if let Some(toast) = self.tab_toast.as_ref().filter(|toast| now >= toast.fade_at) {
             if now >= toast.expires(animate) {
@@ -2295,6 +2296,7 @@ impl App {
                 if !f {
                     self.cancel_quick_selection();
                     self.mru.cancel();
+                    if matches!(self.drag, Drag::Select { .. }) { self.drag = Drag::None; }
                     self.dirty = true;
                 }
                 self.focused = f;
@@ -2675,7 +2677,7 @@ impl App {
         }
     }
 
-    fn cell_at(&self, pane: PaneId, rect: Rect, x: f32, y: f32) -> (usize, usize, aster_vt::Side) {
+    pub(crate) fn cell_at(&self, pane: PaneId, rect: Rect, x: f32, y: f32) -> (usize, usize, aster_vt::Side) {
         let Some(m) = self.metrics else { return (0, 0, aster_vt::Side::Left) };
         let inner = view::pane_inner_with(self.pane_terminal_rect(pane, rect), self.ui(), &self.config.terminal);
         let size = self.panes.get(&pane).map(|p| p.size).unwrap_or(Size::new(1, 1));
@@ -2748,16 +2750,7 @@ impl App {
             Drag::TerminalScrollbar { pane, grab } => return self.drag_terminal_scrollbar(pane, grab, y),
             Drag::Select { pane, .. } => {
                 self.set_cursor(CursorIcon::Default);
-                if let Some(rect) = self.layout.panes.iter().find(|(id, _)| *id == pane).map(|(_, r)| *r) {
-                    let (line, col, side) = self.cell_at(pane, rect, x, y);
-                    if let Some(p) = self.panes.get(&pane) {
-                        let mut t = p.terminal.lock();
-                        let point = t.viewport_point(line, col);
-                        t.update_selection(point, side);
-                    }
-                    self.dirty = true;
-                }
-                return;
+                return self.move_selection(pane, x, y);
             }
             Drag::Report { pane, button } => {
                 if let Some(rect) = self.layout.panes.iter().find(|(id, _)| *id == pane).map(|(_, r)| *r) {
@@ -3112,7 +3105,7 @@ impl App {
                 if open_link {
                     self.hover_link = self.link_at(x, y);
                 }
-                self.drag = Drag::Select { pane, open_link };
+                self.drag = Drag::Select { pane, open_link, scroll: None };
             }
             MouseButton::Right => match self.config.terminal.right_click {
                 RightClick::Menu => self.open_terminal_menu(x, y),
@@ -3136,7 +3129,7 @@ impl App {
             self.dirty = true;
             return;
         }
-        if matches!(self.drag, Drag::SettingsScrollbar { .. } | Drag::TerminalScrollbar { .. }) && button != MouseButton::Left { return; }
+        if matches!(self.drag, Drag::Select { .. } | Drag::SettingsScrollbar { .. } | Drag::TerminalScrollbar { .. }) && button != MouseButton::Left { return; }
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         self.dirty = true;
         match drag {
@@ -3145,7 +3138,7 @@ impl App {
             Drag::Tab { index, moved, .. } if button == MouseButton::Left => self.finish_tab_drag(index, moved, x, y),
             Drag::SettingsScrollbar { page, grab } => self.drag_settings_scrollbar(page, grab, y),
             Drag::TerminalScrollbar { pane, grab } => self.drag_terminal_scrollbar(pane, grab, y),
-            Drag::Select { pane, open_link } => {
+            Drag::Select { pane, open_link, .. } => {
                 let has = self.panes.get(&pane).is_some_and(|p| p.terminal.lock().has_selection());
                 if !has {
                     self.clear_selection(pane);
@@ -3451,6 +3444,7 @@ impl App {
             self.output_watch_deadline(now),
             self.panes.values().filter_map(|p| p.reconnect_at).min(),
             self.session_search.due,
+            self.selection_scroll_deadline(),
         ].into_iter().flatten().min();
         if let Some(due) = next.filter(|&due| self.timer_due.is_none_or(|armed| due < armed)) {
             let left = due.saturating_duration_since(now).as_millis().max(1) as u32;

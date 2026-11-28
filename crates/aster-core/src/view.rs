@@ -1,6 +1,6 @@
 use crate::app::{App, Drag, Effect, Metrics};
 use crate::hover::{fill as hover_fill, opacity, TabHover};
-use crate::i18n::{t, tf, tn};
+use crate::i18n::{t, tf};
 use crate::input::HitArea;
 use crate::overlay::{Overlay, OverlayKind, VISIBLE};
 use crate::busy::{Busy, ProgressBar};
@@ -1453,11 +1453,11 @@ impl App {
     }
 
     fn draw_paste<B: TextBackend>(&mut self, g: &mut Gfx<B>, m: Metrics) {
-        use crate::paste::{BUTTONS, PREVIEW_LINES};
+        use crate::paste::PREVIEW_LINES;
         let layer = Layer::Paste;
         let from = self.layers.start(&mut g.dl, layer, self.paste_confirm.as_ref().map(|confirm| confirm.opened_at), POP);
         let Some(geo) = self.paste_geometry() else { return };
-        let Some(confirm) = self.paste_confirm.clone() else { return };
+        let Some(confirm) = self.paste_confirm.as_ref() else { return };
         let s = self.ui();
         let theme = self.theme;
         let radius = (8.0 * s).round();
@@ -1466,26 +1466,30 @@ impl App {
         g.dl.shadow(Rect::new(geo.frame.x, geo.frame.y + 6.0 * s, geo.frame.w, geo.frame.h), theme.shadow, radius, (18.0 * s).round());
         g.dl.round_rect(geo.frame, theme.overlay, radius);
         g.dl.outline(geo.frame, theme.overlay_border, radius, line);
-        let lines = confirm.lines();
         let title = FontStyle::new(FontFamily::Ui, (14.0 * s).round(), true);
+        let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
         let ty = baseline(g, geo.title, title);
-        g.text(geo.title.x, ty, &tn("Paste {n} line?|Paste {n} lines?", lines.len() as u64), title, theme.text, geo.title.w);
+        g.text(geo.title.x, ty, &confirm.title(), title, theme.text, geo.title.w);
+        if let Some(details) = geo.details {
+            let y = baseline(g, details, ui);
+            g.text(details.x, y, &confirm.size_details(), ui, theme.text_dim, details.w);
+        }
         g.dl.round_rect(geo.preview, theme.surface, (5.0 * s).round());
         g.dl.outline(geo.preview, theme.overlay_border, (5.0 * s).round(), line);
         let mono = FontStyle::new(FontFamily::Mono, m.px, false);
         let inner = geo.preview.inset((10.0 * s).round(), (8.0 * s).round());
-        for (k, text) in lines.iter().take(PREVIEW_LINES).enumerate() {
+        for (k, text) in confirm.lines().enumerate() {
             let y = inner.y + k as f32 * m.h + m.baseline;
             g.text(inner.x, y.round(), &text.replace('\t', "    "), mono, theme.text, inner.w);
         }
-        if lines.len() > PREVIEW_LINES {
+        let remaining = confirm.remaining_lines();
+        if remaining > 0 {
             let y = inner.y + PREVIEW_LINES as f32 * m.h + m.baseline;
             let ui = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
-            g.text(inner.x, y.round(), &tf("and {count} more", &[("count", &(lines.len() - PREVIEW_LINES).to_string())]), ui, theme.text_dim, inner.w);
+            g.text(inner.x, y.round(), &tf("and {count} more", &[("count", &remaining.to_string())]), ui, theme.text_dim, inner.w);
         }
-        let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
         let (mx, my) = self.mouse;
-        for (i, r) in geo.buttons.iter().enumerate() {
+        for (i, (r, button)) in geo.buttons.iter().zip(confirm.buttons).enumerate() {
             let chosen = confirm.button == i;
             if chosen {
                 g.dl.round_rect(*r, theme.accent, (5.0 * s).round());
@@ -1493,7 +1497,7 @@ impl App {
                 g.dl.round_rect(*r, if r.contains(mx, my) { theme.button_hover } else { theme.tab_active }, (5.0 * s).round());
                 g.dl.outline(*r, theme.overlay_border, (5.0 * s).round(), line);
             }
-            centered(g, *r, t(BUTTONS[i]), ui, if chosen { theme.on_accent } else { theme.text });
+            centered(g, *r, button.label(), ui, if chosen { theme.on_accent } else { theme.text });
         }
         self.layers.pop(&mut g.dl, layer, from, geo.frame, 1, POP);
     }

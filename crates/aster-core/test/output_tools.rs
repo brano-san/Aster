@@ -277,3 +277,44 @@ fn neither_output_picker_sends_dropped_files_or_motion_to_the_shell() {
         app.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
     }
 }
+
+fn quick_targets(text: &[u8], open: bool) -> Vec<String> {
+    let app = app();
+    let terminal = app.focused_terminal().unwrap();
+    let mut terminal = terminal.lock();
+    terminal.resize(aster_vt::Size::new(120, 10));
+    terminal.feed(text);
+    super::collect(&terminal, open).into_iter().map(|target| target.text).collect()
+}
+
+#[test]
+fn quick_select_keeps_existing_urls_paths_and_hashes() {
+    assert_eq!(quick_targets(b"see https://example.test/a and src/main.rs at 0123abcd.", false), ["https://example.test/a", "src/main.rs", "0123abcd"]);
+}
+
+#[test]
+fn quick_select_finds_uuids_in_either_case_and_inside_braces() {
+    assert_eq!(
+        quick_targets(b"id 123E4567-e89b-12d3-A456-426614174000 and {00000000-0000-0000-0000-000000000000}", false),
+        ["123E4567-e89b-12d3-A456-426614174000", "00000000-0000-0000-0000-000000000000"]
+    );
+    assert!(quick_targets(b"123e4567-e89b-12d3-a456-42661417400", false).is_empty());
+}
+
+#[test]
+fn quick_select_finds_ipv4_and_ipv6_addresses_with_ports() {
+    assert_eq!(
+        quick_targets(b"listen 10.0.0.1:8080. peer 192.168.1.20, v6 [fe80::1]:443 and 2001:db8::42!", false),
+        ["10.0.0.1:8080", "192.168.1.20", "[fe80::1]:443", "2001:db8::42"]
+    );
+}
+
+#[test]
+fn quick_select_rejects_lookalike_addresses() {
+    assert_eq!(quick_targets(b"time 12:30:45 ver 1.2.3 bad 300.1.1.1 port 10.0.0.1:99999", false), Vec::<String>::new());
+}
+
+#[test]
+fn quick_open_skips_uuids_and_addresses() {
+    assert_eq!(quick_targets(b"123e4567-e89b-12d3-a456-426614174000 10.0.0.1 src/lib.rs", true), ["src/lib.rs"]);
+}

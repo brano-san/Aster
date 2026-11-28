@@ -201,7 +201,6 @@ fn the_scanner_handles_escapes_and_char_literals() {
 #[test]
 fn every_label_drawn_from_constants_has_a_russian_entry() {
     let mut texts: Vec<String> = vec![SHORTCUTS.into(), PROFILES.into()];
-    texts.extend(crate::paste::BUTTONS.iter().map(|b| b.to_string()));
     for s in SETTINGS {
         texts.extend([s.section, s.label, s.hint].map(str::to_owned));
         if let Control::Choice(options) = s.control {

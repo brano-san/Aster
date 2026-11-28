@@ -1547,6 +1547,119 @@ fn alt_drag_selects_a_block_and_shift_click_extends_the_selection() {
 }
 
 #[test]
+fn selecting_below_the_pane_scrolls_and_moves_the_endpoint_on_timer_ticks() {
+    let (mut a, mut g) = app();
+    a.set_system_animations(false);
+    a.open_default_tab();
+    a.frame(&mut g, false);
+    let terminal = a.focused_terminal().unwrap().clone();
+    let output = (0..100).map(|i| format!("row-{i:03}")).collect::<Vec<_>>().join("\r\n");
+    terminal.lock().feed(output.as_bytes());
+    terminal.lock().scroll(Scroll::Delta(3));
+    a.frame(&mut g, false);
+    a.take_effects();
+
+    let rect = a.layout.panes[0].1;
+    let inner = view::pane_inner(rect, 1.0);
+    let m = a.metrics.unwrap();
+    let x = inner.x + m.w * 6.75;
+    let start_y = inner.y + m.h;
+    let y = rect.bottom() + 1.0;
+    let button = MouseButton::Left;
+    a.on_event(Event::MouseDown { x, y: start_y, button, clicks: 1 });
+    a.on_event(Event::MouseMove { x, y });
+    let first = a.clock() + Duration::from_millis(50);
+    assert!(a.take_effects().iter().any(|effect| matches!(effect, Effect::Timer(1..=50))));
+    assert!(selected(&a).ends_with("row-096"));
+
+    a.on_timer_at(first);
+    assert_eq!(terminal.lock().display_offset(), 2);
+    assert!(selected(&a).ends_with("row-097"));
+    a.on_timer_at(first + Duration::from_millis(50));
+    assert_eq!(terminal.lock().display_offset(), 1);
+    assert!(selected(&a).ends_with("row-098"));
+    a.on_timer_at(first + Duration::from_millis(100));
+    assert_eq!(terminal.lock().display_offset(), 0);
+    assert!(selected(&a).ends_with("row-099"));
+    a.take_effects();
+    a.on_timer_at(first + Duration::from_millis(150));
+    assert!(!a.take_effects().iter().any(|effect| matches!(effect, Effect::Timer(_))));
+}
+
+#[test]
+fn selection_scroll_stops_when_reentering_releasing_or_losing_the_pane() {
+    let (mut a, mut g) = app();
+    a.set_system_animations(false);
+    a.open_default_tab();
+    a.frame(&mut g, false);
+    let pane = a.focused_pane().unwrap();
+    let terminal = a.terminal(pane).unwrap().clone();
+    terminal.lock().feed(&b"history\r\n".repeat(128));
+    let rect = a.layout.panes[0].1;
+    let x = rect.x + 32.0;
+    let inside = rect.y + 40.0;
+    let outside = rect.y - 1.0;
+    let button = MouseButton::Left;
+    a.take_effects();
+
+    a.on_event(Event::MouseDown { x, y: inside, button, clicks: 1 });
+    a.on_event(Event::MouseMove { x, y: outside });
+    a.on_timer_at(a.clock() + Duration::from_millis(50));
+    assert_eq!(terminal.lock().display_offset(), 1);
+    a.on_event(Event::MouseMove { x, y: inside });
+    a.take_effects();
+    a.on_timer_at(a.clock() + Duration::from_millis(200));
+    assert_eq!(terminal.lock().display_offset(), 1);
+    assert!(!a.take_effects().iter().any(|effect| matches!(effect, Effect::Timer(_))));
+
+    a.on_event(Event::MouseMove { x, y: outside });
+    a.on_event(Event::MouseUp { x, y: outside, button });
+    a.take_effects();
+    a.on_timer_at(a.clock() + Duration::from_millis(200));
+    assert_eq!(terminal.lock().display_offset(), 1);
+    assert!(!a.take_effects().iter().any(|effect| matches!(effect, Effect::Timer(_))));
+
+    a.on_event(Event::MouseDown { x, y: inside, button, clicks: 1 });
+    a.on_event(Event::MouseMove { x, y: outside });
+    a.close_pane(pane);
+    a.take_effects();
+    a.on_timer_at(a.clock() + Duration::from_millis(200));
+    assert_eq!(terminal.lock().display_offset(), 1);
+    assert!(!a.take_effects().iter().any(|effect| matches!(effect, Effect::Timer(_))));
+}
+
+#[test]
+fn alternate_screen_selection_and_mouse_reporting_do_not_arm_autoscroll() {
+    let (mut a, mut g) = app();
+    a.set_system_animations(false);
+    a.open_default_tab();
+    a.frame(&mut g, false);
+    let terminal = a.focused_terminal().unwrap().clone();
+    terminal.lock().feed(&b"history\r\n".repeat(128));
+    let rect = a.layout.panes[0].1;
+    let x = rect.x + 32.0;
+    let inside = rect.y + 40.0;
+    let outside = rect.y - 1.0;
+    let button = MouseButton::Left;
+    a.take_effects();
+
+    terminal.lock().feed(b"\x1b[?1049h");
+    a.on_event(Event::MouseDown { x, y: inside, button, clicks: 1 });
+    a.on_event(Event::MouseMove { x, y: outside });
+    assert!(!a.take_effects().iter().any(|effect| matches!(effect, Effect::Timer(_))));
+    a.on_event(Event::MouseUp { x, y: outside, button });
+
+    terminal.lock().feed(b"\x1b[?1049l\x1b[?1002h\x1b[?1006h");
+    a.take_effects();
+    a.on_event(Event::MouseDown { x, y: inside, button, clicks: 1 });
+    a.on_event(Event::MouseMove { x, y: outside });
+    let effects = a.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes.starts_with(b"\x1b[<32;"))));
+    assert!(!effects.iter().any(|effect| matches!(effect, Effect::Timer(_))));
+    assert_eq!(terminal.lock().display_offset(), 0);
+}
+
+#[test]
 fn double_click_words_stop_at_the_configured_separators() {
     let (mut a, mut g) = app();
     a.open_default_tab();
