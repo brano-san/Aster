@@ -1184,9 +1184,11 @@ impl App {
             }
         }
         if let Some(link) = self.hover_link.as_ref().filter(|l| l.pane == id) {
-            let x = ox + link.start as f32 * m.w;
-            let w = (link.end.saturating_sub(link.start)) as f32 * m.w;
-            g.dl.rect(Rect::new(x, oy + link.line as f32 * m.h + under_y, w, thin), theme.accent);
+            for &(line, start, end) in &link.segments {
+                let x = ox + start as f32 * m.w;
+                let w = (end.saturating_sub(start)) as f32 * m.w;
+                g.dl.rect(Rect::new(x, oy + line as f32 * m.h + under_y, w, thin), theme.accent);
+            }
         }
         if focused && self.pane_rename.is_none() && !self.sidebar_focused() && !self.preedit.is_empty() {
             let style = FontStyle::new(FontFamily::Mono, px, false);

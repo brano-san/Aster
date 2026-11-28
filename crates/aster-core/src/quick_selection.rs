@@ -1,6 +1,6 @@
 use crate::app::{App, Drag, Effect, open_target};
 use crate::i18n::t;
-use crate::links::{Link, find_links};
+use crate::links::{Link, find_links, has_file_suffix};
 use crate::notices::Toast;
 use crate::panes::PaneId;
 
@@ -34,14 +34,6 @@ pub(crate) struct QuickSelection {
 
 fn is_url(text: &str) -> bool {
     text.split_once("://").is_some_and(|(scheme, _)| ["http", "https", "ftp"].iter().any(|s| s.eq_ignore_ascii_case(scheme)))
-}
-
-fn has_file_suffix(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(name, ext)| {
-        !name.is_empty() && ext.len() <= 12
-            && ext.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-    })
 }
 
 fn is_uuid(text: &str) -> bool {
@@ -258,18 +250,21 @@ impl App {
         } else if target.kind == Kind::Url {
             self.push(Effect::Open(target.text));
         } else {
-            let Some(pane) = self.panes.get(&selection.pane).filter(|pane| pane.profile.is_local() && !pane.profile.is_wsl()) else {
+            let Some(effect) = self.open_output_path(selection.pane, target.text) else {
                 let now = self.clock();
                 self.tab_toast = Some(Toast::new(t("This path belongs to another environment").to_owned(), now, crate::app::TOAST, false));
                 return;
             };
-            let terminal = pane.terminal.lock();
-            let reported_cwd = terminal.reported_cwd().map(str::to_owned);
-            let initial_cwd = terminal.cwd().map(str::to_owned).or_else(|| pane.profile.cwd.clone());
-            let pid = pane.pid;
-            drop(terminal);
-            self.push(Effect::OpenOutputPath { target: target.text, reported_cwd, initial_cwd, pid });
+            self.push(effect);
         }
+    }
+
+    pub(crate) fn open_output_path(&self, pane: PaneId, target: String) -> Option<Effect> {
+        let pane = self.panes.get(&pane).filter(|pane| pane.profile.is_local() && !pane.profile.is_wsl())?;
+        let terminal = pane.terminal.lock();
+        let reported_cwd = terminal.reported_cwd().map(str::to_owned);
+        let initial_cwd = terminal.cwd().map(str::to_owned).or_else(|| pane.profile.cwd.clone());
+        Some(Effect::OpenOutputPath { target, reported_cwd, initial_cwd, pid: pane.pid, editor: self.config.terminal.file_editor.clone() })
     }
 
     pub fn output_path_failed(&mut self) {

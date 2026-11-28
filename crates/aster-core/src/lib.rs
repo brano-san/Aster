@@ -17,6 +17,7 @@ mod config_schema;
 pub mod extensions;
 mod extensions_page;
 pub mod files;
+pub mod file_location;
 pub mod fuzzy;
 mod hover;
 pub mod i18n;

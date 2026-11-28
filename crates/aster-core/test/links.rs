@@ -26,3 +26,30 @@ fn link_positions_are_char_indices() {
     let l = &find_links("日本 https://a.b/c")[0];
     assert_eq!((l.start, l.end), (3, 16));
 }
+
+fn local(text: &str) -> Vec<String> {
+    find_local_links(text).into_iter().map(|l| l.target).collect()
+}
+
+#[test]
+fn local_links_add_relative_paths_with_positions() {
+    assert_eq!(local("error: src/main.rs:12:5: mismatched types"), ["src/main.rs:12:5"]);
+    assert_eq!(local(r"crates\x\y.rs(3,9): warning"), [r"crates\x\y.rs(3,9)"]);
+    assert_eq!(local("main.c:7: note"), ["main.c:7"]);
+    assert_eq!(local("(see lib.rs:4)."), ["lib.rs:4"]);
+    assert_eq!(local(r"at C:\src\main.rs:12 and b.rs:2"), [r"C:\src\main.rs:12", "b.rs:2"]);
+}
+
+#[test]
+fn local_links_skip_relative_paths_without_positions_and_lookalikes() {
+    assert!(local("src/main.rs and notes.txt").is_empty());
+    assert!(local("time 12:30:45 ver 1.2:3").is_empty());
+    assert!(local("main.rs:0").is_empty());
+}
+
+#[test]
+fn link_segments_follow_rows_and_wide_cells() {
+    let cells = [(0, 6), (0, 7), (0, 8), (0, 9), (1, 0), (1, 2), (1, 3)];
+    assert_eq!(segments(&cells, 1, 6), [(0, 7, 10), (1, 0, 3)]);
+    assert_eq!(segments(&cells, 0, 2), [(0, 6, 8)]);
+}

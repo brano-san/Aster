@@ -1330,6 +1330,78 @@ fn wsl_profiles_receive_a_unix_directory_through_their_cd_argument() {
     assert_eq!(inherit_cwd(&cmd, None, Some("H".into())).1.as_deref(), Some("H"));
 }
 
+fn hover_at(a: &mut App, g: &mut Gfx<Mono>, line: usize, col: usize) -> Option<crate::app::HoverLink> {
+    a.frame(g, false);
+    let inner = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let m = a.metrics.unwrap();
+    a.on_event(Event::MouseMove { x: inner.x + (col as f32 + 0.5) * m.w, y: inner.y + (line as f32 + 0.5) * m.h });
+    a.hover_link.clone()
+}
+
+#[test]
+fn a_link_wrapped_by_the_terminal_is_one_link_on_both_rows() {
+    let (mut a, mut g) = app();
+    a.open_default_tab();
+    a.frame(&mut g, false);
+    let pane = spawns(&a.take_effects())[0].0;
+    let cols = a.panes[&pane].terminal.lock().size().cols;
+    let url = format!("https://aster.dev/{}", "a".repeat(cols));
+    a.panes[&pane].terminal.lock().feed(format!("> {url} done").as_bytes());
+    let first = hover_at(&mut a, &mut g, 0, 5).unwrap();
+    assert_eq!(first.target, url);
+    assert_eq!(first.segments.len(), 2);
+    assert_eq!(first.segments[0], (0, 2, cols));
+    let second = hover_at(&mut a, &mut g, 1, 1).unwrap();
+    assert_eq!(second, first);
+}
+
+#[test]
+fn a_hard_line_break_does_not_join_links() {
+    let (mut a, mut g) = app();
+    a.open_default_tab();
+    a.frame(&mut g, false);
+    let pane = spawns(&a.take_effects())[0].0;
+    a.panes[&pane].terminal.lock().feed(b"https://aster.dev/one\r\nmore");
+    let link = hover_at(&mut a, &mut g, 0, 3).unwrap();
+    assert_eq!(link.target, "https://aster.dev/one");
+    assert!(hover_at(&mut a, &mut g, 1, 1).is_none());
+}
+
+#[test]
+fn clicking_a_relative_build_error_location_opens_it_in_the_file_editor() {
+    let (mut a, mut g) = app();
+    let mut config = Config::default();
+    config.terminal.file_editor = "code -g {path}:{line}:{column}".into();
+    a.set_config(config);
+    a.open_default_tab();
+    a.frame(&mut g, false);
+    let pane = spawns(&a.take_effects())[0].0;
+    a.panes[&pane].terminal.lock().feed(b"error at src/main.rs:12:5: oops");
+    let link = hover_at(&mut a, &mut g, 0, 12).unwrap();
+    assert_eq!(link.target, "src/main.rs:12:5");
+    let inner = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let m = a.metrics.unwrap();
+    let (x, y) = (inner.x + 12.5 * m.w, inner.y + 0.5 * m.h);
+    a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
+    a.on_event(Event::MouseUp { x, y, button: MouseButton::Left });
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::OpenOutputPath { target, editor, .. } if target == "src/main.rs:12:5" && editor == "code -g {path}:{line}:{column}")));
+}
+
+#[test]
+fn relative_locations_are_not_links_in_remote_panes() {
+    let (mut a, mut g) = app();
+    let mut ssh = profile("ssh:box");
+    ssh.ssh = Some("me@box".into());
+    a.open_tab(ssh);
+    a.frame(&mut g, false);
+    let pane = a.focused_pane().unwrap();
+    a.panes.get_mut(&pane).unwrap().pending = None;
+    a.panes[&pane].terminal.lock().feed(b"\r\n\r\n\r\nerror at src/main.rs:12:5 and /etc/hosts");
+    let at = |a: &mut App, g: &mut Gfx<Mono>, col: usize| (0..8).filter_map(|line| hover_at(a, g, line, col).map(|h| h.target)).collect::<Vec<_>>();
+    assert!(at(&mut a, &mut g, 12).is_empty());
+    assert_eq!(at(&mut a, &mut g, 32), ["/etc/hosts"]);
+}
+
 #[test]
 fn hovering_a_link_underlines_it_and_a_plain_click_opens_it() {
     let (mut a, mut g) = app();
@@ -1341,7 +1413,7 @@ fn hovering_a_link_underlines_it_and_a_plain_click_opens_it() {
     let inner = view::pane_inner(a.layout.panes[0].1, 1.0);
     let (x, y) = (inner.x + 8.0 * 6.5, inner.y + 8.0);
     a.on_event(Event::MouseMove { x, y });
-    assert_eq!(a.hover_link.as_ref().map(|l| (l.start, l.end)), Some((4, 23)));
+    assert_eq!(a.hover_link.as_ref().map(|l| l.segments.clone()), Some(vec![(0, 4, 23)]));
     a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
     a.on_event(Event::MouseUp { x, y, button: MouseButton::Left });
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Open(t) if t == "https://aster.dev/x")));

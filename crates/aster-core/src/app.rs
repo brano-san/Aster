@@ -96,7 +96,7 @@ pub enum Effect {
     SaveRawConfig { text: String, expected: Option<String> },
     Restart,
     Open(String),
-    OpenOutputPath { target: String, reported_cwd: Option<String>, initial_cwd: Option<String>, pid: Option<u32> },
+    OpenOutputPath { target: String, reported_cwd: Option<String>, initial_cwd: Option<String>, pid: Option<u32>, editor: String },
     SearchSessions(crate::search_sessions::Request),
     OpenLog,
     StartMenuShortcut(bool),
@@ -2877,18 +2877,18 @@ impl App {
         }
         let (line, col, _) = self.cell_at(pane, rect, x, y);
         let p = self.panes.get(&pane)?;
-        let (text, cols) = {
+        let lines = {
             let t = p.terminal.lock();
             if t.mode().intersects(TermMode::MOUSE_MODE) {
                 return None;
             }
-            t.line_text(line)
+            t.visible_logical_lines()
         };
-        let at = cols.iter().position(|c| *c >= col)?;
-        let link = crate::links::find_links(&text).into_iter().find(|l| (l.start..l.end).contains(&at))?;
-        let start = cols[link.start];
-        let end = cols.get(link.end).copied().unwrap_or_else(|| cols.last().map_or(0, |c| c + 1));
-        Some(HoverLink { pane, line, start, end, target: link.target })
+        let logical = lines.into_iter().find(|l| l.cells.iter().any(|&(row, _)| row == line))?;
+        let at = logical.cells.iter().position(|&(row, c)| row == line && c >= col)?;
+        let links = if p.profile.is_local() && !p.profile.is_wsl() { crate::links::find_local_links(&logical.text) } else { crate::links::find_links(&logical.text) };
+        let link = links.into_iter().find(|l| (l.start..l.end).contains(&at))?;
+        Some(HoverLink { pane, segments: crate::links::segments(&logical.cells, link.start, link.end), target: link.target })
     }
 
     fn click_count(&mut self, x: f32, y: f32, clicks: u8) -> u8 {
@@ -3160,7 +3160,8 @@ impl App {
                     self.clear_selection(pane);
                     if open_link && button == MouseButton::Left {
                         if let Some(link) = self.link_at(x, y).filter(|l| self.hover_link.as_ref() == Some(l)) {
-                            self.effects.push(Effect::Open(open_target(&link.target)));
+                            let effect = if link.target.contains("://") { None } else { self.open_output_path(pane, link.target.clone()) };
+                            self.effects.push(effect.unwrap_or_else(|| Effect::Open(open_target(&link.target))));
                         }
                     }
                 } else if self.config.terminal.copy_on_select {
@@ -3520,9 +3521,7 @@ pub fn wsl_path(path: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HoverLink {
     pub pane: PaneId,
-    pub line: usize,
-    pub start: usize,
-    pub end: usize,
+    pub segments: Vec<(usize, usize, usize)>,
     pub target: String,
 }
 
@@ -3533,18 +3532,7 @@ pub fn is_program_path(title: &str) -> bool {
 }
 
 pub fn open_target(target: &str) -> String {
-    if target.contains("://") {
-        return target.to_owned();
-    }
-    let mut t = target;
-    for _ in 0..2 {
-        if let Some((head, tail)) = t.rsplit_once(':') {
-            if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) && head.len() > 1 {
-                t = head;
-            }
-        }
-    }
-    t.to_owned()
+    crate::file_location::split(target).0.to_owned()
 }
 
 pub fn inherit_cwd(profile: &Profile, inherited: Option<String>, home: Option<String>) -> (Vec<String>, Option<String>) {

@@ -184,6 +184,8 @@
 "Open the default profile when no session is restored" = "Открывать профиль по умолчанию, если сессия не восстановлена"
 "Modifier for opening links" = "Клавиша для открытия ссылок"
 "Hold this key when clicking a link" = "Удерживайте эту клавишу при щелчке по ссылке"
+"File editor" = "Редактор файлов"
+"Command that opens files from terminal output at their line; {path}, {line} and {column} are replaced. Empty uses the system editor." = "Команда, которая открывает файлы из вывода терминала на нужной строке; {path}, {line} и {column} заменяются. Пусто — системный редактор."
 "Paste line breaks as spaces" = "Заменять переносы строк пробелами"
 "Replace each line break with a space before pasting" = "Заменять каждый перенос строки одним пробелом перед вставкой"
 "Acrylic" = "Акрил"

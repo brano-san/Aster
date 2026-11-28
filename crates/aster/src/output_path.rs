@@ -2,27 +2,27 @@ use aster_platform::Platform;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn open<P: Platform>(target: &str, cwd: Option<&str>) -> bool {
-    let plain = aster_core::app::open_target(target);
+pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str) -> bool {
     let (path, location) = if let Some(uri) = target.strip_prefix("file://") {
         let Some(local) = local_uri(uri) else { return false };
         (local, None)
     } else {
-        let mut position = target[plain.len()..].split(':').skip(1);
-        let line = position.next().and_then(|s| s.parse::<u32>().ok()).filter(|&n| n > 0);
-        let column = position.next().and_then(|s| s.parse::<u32>().ok()).filter(|&n| n > 0);
-        (PathBuf::from(plain), line.map(|line| (line, column.unwrap_or(1))))
+        let (plain, location) = aster_core::file_location::split(target);
+        (PathBuf::from(plain), location)
     };
     let Some(path) = resolve(path, cwd) else { return false };
     let Ok(real_path) = path.canonicalize() else { return false };
     let Ok(metadata) = real_path.metadata() else { return false };
     let Some(path) = display_path(&real_path) else { return false };
     if metadata.is_file() {
+        if let Some((program, args)) = aster_core::file_location::editor_command(template, path, location) {
+            return Command::new(program).args(args).spawn().is_ok();
+        }
         let editor = std::env::var_os("ASTER_FILE_EDITOR").filter(|editor| !editor.is_empty());
         if let Some(editor) = editor {
             let mut command = Command::new(editor);
-            if let Some((line, column)) = location {
-                command.arg("--goto").arg(format!("{path}:{line}:{column}"));
+            if let Some(location) = location {
+                command.arg("--goto").arg(format!("{path}:{}:{}", location.line, location.column.unwrap_or(1)));
             } else {
                 command.arg(path);
             }
@@ -41,7 +41,19 @@ pub fn open<P: Platform>(target: &str, cwd: Option<&str>) -> bool {
     false
 }
 
+fn wsl_mount_path(path: &str) -> Option<PathBuf> {
+    let rest = path.strip_prefix("/mnt/")?;
+    let mut chars = rest.chars();
+    let drive = chars.next().filter(char::is_ascii_alphabetic)?;
+    let tail = chars.as_str();
+    if !(tail.is_empty() || tail.starts_with('/')) {
+        return None;
+    }
+    Some(PathBuf::from(format!("{}:\\{}", drive.to_ascii_uppercase(), tail.trim_start_matches('/').replace('/', "\\"))))
+}
+
 fn resolve(path: PathBuf, cwd: Option<&str>) -> Option<PathBuf> {
+    let path = if cfg!(windows) { path.to_str().and_then(wsl_mount_path).unwrap_or(path) } else { path };
     let expanded = if let Ok(rest) = path.strip_prefix("~") {
         PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?).join(rest)
     } else if path.is_absolute() {
@@ -112,29 +124,5 @@ fn open_text_editor(path: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn file_urls_only_resolve_local_paths() {
-        let (uri, expected) = if cfg!(windows) {
-            ("localhost/C:/work/tree%20name/main.rs", "C:/work/tree name/main.rs")
-        } else {
-            ("localhost/work/tree%20name/main.rs", "/work/tree name/main.rs")
-        };
-        assert_eq!(local_uri(uri).as_deref(), Some(Path::new(expected)));
-        assert!(local_uri("remote.example/work/main.rs").is_none());
-        assert!(local_uri("/work/bad%zz").is_none());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn output_paths_reject_device_remote_and_stream_names() {
-        assert!(local_windows_path(Path::new(r"C:\work\main.rs")));
-        assert!(!local_windows_path(Path::new(r"\\remote\share\main.rs")));
-        assert!(!local_windows_path(Path::new(r"\\?\GLOBALROOT\Device\NamedPipe\something")));
-        assert!(!local_windows_path(Path::new(r"C:\work\main.rs:secret")));
-        assert!(display_path(Path::new(r"\\?\UNC\remote\share\main.rs")).is_none());
-        assert_eq!(display_path(Path::new(r"\\?\C:\work\main.rs")), Some(r"C:\work\main.rs"));
-    }
-}
+#[path = "../test/output_path.rs"]
+mod tests;

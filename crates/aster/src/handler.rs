@@ -929,13 +929,13 @@ impl<P: Platform> Handler<P> {
             Effect::ConfigSync(operation) => self.request_config_sync(operation),
             Effect::Restart => self.request_restart(id),
             Effect::Open(target) => P::open(&target),
-            Effect::OpenOutputPath { target, reported_cwd, initial_cwd, pid } => {
+            Effect::OpenOutputPath { target, reported_cwd, initial_cwd, pid, editor } => {
                 let events = self.store_events.clone();
                 let result = std::thread::Builder::new().name("aster-open-path".into()).spawn(move || {
                     let cwd = reported_cwd.filter(|cwd| std::path::Path::new(cwd).is_absolute())
                         .or_else(|| pid.and_then(P::process_cwd))
                         .or(initial_cwd);
-                    if !crate::output_path::open::<P>(&target, cwd.as_deref()) {
+                    if !crate::output_path::open::<P>(&target, cwd.as_deref(), &editor) {
                         events.post(StoreEvent::OutputPathError(id));
                     }
                 });

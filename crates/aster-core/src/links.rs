@@ -71,6 +71,75 @@ pub fn find_links(text: &str) -> Vec<Link> {
     out
 }
 
+pub(crate) fn has_file_suffix(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(name, ext)| {
+        !name.is_empty() && ext.len() <= 12
+            && ext.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+fn relative_locations(text: &str) -> Vec<Link> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if stops(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < chars.len() && !stops(chars[end]) {
+            end += 1;
+        }
+        let mut start = i;
+        while start < end && matches!(chars[start], '(' | '[' | '{') {
+            start += 1;
+        }
+        let mut stop = end;
+        while stop > start && (matches!(chars[stop - 1], '.' | ',' | ';' | ':' | '!' | '?') || matches!(chars[stop - 1], ')' | ']' | '}') && trim_tail(&chars, start, stop) < stop) {
+            stop -= 1;
+        }
+        let token: String = chars[start..stop].iter().collect();
+        let (path, location) = crate::file_location::split(&token);
+        if location.is_some() && !path.contains("://") && (path.contains(['/', '\\']) || has_file_suffix(path)) {
+            out.push(Link { start, end: stop, target: token });
+        }
+        i = end;
+    }
+    out
+}
+
+pub fn find_local_links(text: &str) -> Vec<Link> {
+    let mut links = find_links(text);
+    for link in relative_locations(text) {
+        if !links.iter().any(|existing| link.start < existing.end && existing.start < link.end) {
+            links.push(link);
+        }
+    }
+    links.sort_unstable_by_key(|link| link.start);
+    links
+}
+
+pub(crate) fn segments(cells: &[(usize, usize)], start: usize, end: usize) -> Vec<(usize, usize, usize)> {
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
+    for &(line, col) in cells.get(start..end).unwrap_or_default() {
+        match out.last_mut() {
+            Some(last) if last.0 == line => {
+                last.1 = last.1.min(col);
+                last.2 = last.2.max(col + 1);
+            }
+            _ => out.push((line, col, col + 1)),
+        }
+    }
+    if let (Some(last), Some(&(line, col))) = (out.last_mut(), cells.get(end)) {
+        if last.0 == line && col > last.2 {
+            last.2 = col;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[path = "../test/links.rs"]
 mod tests;

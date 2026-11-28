@@ -205,6 +205,7 @@ pub struct Terminal {
     pub bell_attention: bool,
     pub draw_bold_text_in_bright_colors: bool,
     pub word_separator: String,
+    pub file_editor: String,
     pub scroll_on_input: bool,
     pub profile: String,
     #[serde(rename = "env")]
@@ -256,6 +257,7 @@ impl Default for Terminal {
             bell_attention: true,
             draw_bold_text_in_bright_colors: true,
             word_separator: " ()[]{}'\"".into(),
+            file_editor: String::new(),
             scroll_on_input: true,
             profile: String::new(),
             environment: BTreeMap::new(),
