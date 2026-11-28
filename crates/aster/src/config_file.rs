@@ -47,8 +47,34 @@ pub fn read_initial(path: &Path) -> io::Result<String> {
     }
 }
 
-fn parse(text: &str) -> io::Result<Config> {
-    Config::parse(text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+pub fn include_paths(path: &Path, text: &str) -> Vec<(String, std::path::PathBuf)> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    aster_core::config::include_names(text).into_iter().map(|name| {
+        let file = Path::new(&name);
+        let full = if file.is_absolute() { file.to_path_buf() } else { dir.join(file) };
+        (name, full)
+    }).collect()
+}
+
+pub fn read_includes(path: &Path, text: &str) -> Result<Vec<aster_core::config::IncludedFile>, String> {
+    include_paths(path, text).into_iter().map(|(name, full)| {
+        let source = fs::read_to_string(&full).map_err(|error| format!("{name}: {error}"))?;
+        aster_core::config::IncludedFile::parse(&name, &source)
+    }).collect()
+}
+
+pub fn parse_at(path: &Path, text: &str) -> Result<Config, String> {
+    Config::parse_with(text, read_includes(path, text)?)
+}
+
+pub fn config_stamp(path: &Path) -> Option<std::time::SystemTime> {
+    let main = fs::metadata(path).and_then(|metadata| metadata.modified()).ok()?;
+    let text = fs::read_to_string(path).ok().filter(|text| !is_encrypted(text)).unwrap_or_default();
+    Some(include_paths(path, &text).into_iter().filter_map(|(_, full)| fs::metadata(full).and_then(|metadata| metadata.modified()).ok()).fold(main, std::cmp::max))
+}
+
+fn parse(path: &Path, text: &str) -> io::Result<Config> {
+    parse_at(path, text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 pub fn vault_issue(error: VaultError) -> VaultIssue {
@@ -71,8 +97,8 @@ impl ConfigAccess {
         }
     }
 
-    fn parse_document(&self, text: &str) -> Result<Config, String> {
-        let mut config = Config::parse(text)?;
+    fn parse_document(&self, path: &Path, text: &str) -> Result<Config, String> {
+        let mut config = parse_at(path, text)?;
         config.vault.encrypt_config = self.cipher.is_some();
         Ok(config)
     }
@@ -80,7 +106,7 @@ impl ConfigAccess {
     pub fn load_document(&self, path: &Path) -> io::Result<(String, Result<Config, String>)> {
         let disk = fs::read_to_string(path)?;
         let text = self.plain_text(&disk)?.into_owned();
-        let config = self.parse_document(&text);
+        let config = self.parse_document(path, &text);
         Ok((text, config))
     }
 
@@ -94,7 +120,7 @@ impl ConfigAccess {
         }
         let text = fs::read_to_string(path).map_err(|_| VaultIssue::ConfigReadFailed)?;
         let (clear, cipher) = ConfigCipher::open(&text, passphrase).map_err(vault_issue)?;
-        let mut config = parse(&clear).map_err(|_| VaultIssue::ConfigReadFailed)?;
+        let mut config = parse(path, &clear).map_err(|_| VaultIssue::ConfigReadFailed)?;
         config.vault.encrypt_config = true;
         self.cipher = Some(cipher);
         Ok(config)
@@ -119,7 +145,7 @@ impl ConfigAccess {
         let existing = source(path)?;
         config.vault.sealed = match &existing {
             Some(disk) => {
-                let disk = self.read_writable(disk)?;
+                let disk = self.read_writable(path, disk)?;
                 if let Some(base) = base.filter(|base| self.sync_written && *base != &disk) {
                     *config = aster_core::sync::rebase_settings(base, config, &disk).map_err(invalid_data)?;
                 }
@@ -137,7 +163,7 @@ impl ConfigAccess {
         let _lock = lock_config(path)?;
         let disk = fs::read_to_string(path)?;
         let text = self.plain_text(&disk)?;
-        let mut config = self.parse_document(&text).map_err(invalid_data)?;
+        let mut config = self.parse_document(path, &text).map_err(invalid_data)?;
         ensure_writable(&config)?;
         if config.vault.sealed != expected {
             return Err(io::Error::other("vault changed on disk"));
@@ -163,7 +189,7 @@ impl ConfigAccess {
         self.writable().map_err(|_| VaultIssue::SaveFailed)?;
         let _lock = lock_config(path).map_err(|_| VaultIssue::SaveFailed)?;
         let disk = fs::read_to_string(path).map_err(|_| VaultIssue::ConfigReadFailed)?;
-        let mut config = self.read_writable(&disk).map_err(|_| VaultIssue::ConfigReadFailed)?;
+        let mut config = self.read_writable(path, &disk).map_err(|_| VaultIssue::ConfigReadFailed)?;
         if sealed.is_empty() || config.vault.sealed != sealed {
             return Err(VaultIssue::NotConfigured);
         }
@@ -191,8 +217,8 @@ fn ensure_writable(config: &Config) -> io::Result<()> {
 }
 
 impl ConfigAccess {
-    fn read_writable(&self, disk: &str) -> io::Result<Config> {
-        let config = self.parse_document(&self.plain_text(disk)?).map_err(invalid_data)?;
+    fn read_writable(&self, path: &Path, disk: &str) -> io::Result<Config> {
+        let config = self.parse_document(path, &self.plain_text(disk)?).map_err(invalid_data)?;
         ensure_writable(&config)?;
         Ok(config)
     }
@@ -208,12 +234,12 @@ impl ConfigAccess {
 
     pub fn save_sync(&mut self, path: &Path, expected: &str, text: &str) -> io::Result<()> {
         self.writable()?;
-        ensure_writable(&self.parse_document(text).map_err(invalid_data)?)?;
+        ensure_writable(&self.parse_document(path, text).map_err(invalid_data)?)?;
         let _lock = lock_config(path)?;
         let disk = fs::read_to_string(path)?;
         let current = self.plain_text(&disk)?;
         expect_source(Some(&current), Some(expected))?;
-        ensure_writable(&self.parse_document(&current).map_err(invalid_data)?)?;
+        ensure_writable(&self.parse_document(path, &current).map_err(invalid_data)?)?;
         if current != text {
             write_document(path, text, self.cipher.as_ref(), Some(Some(&disk)))?;
             self.sync_written = true;
@@ -223,7 +249,7 @@ impl ConfigAccess {
 
     pub fn save_raw(&self, path: &Path, expected: Option<&str>, text: &str) -> io::Result<Config> {
         self.writable()?;
-        let config = self.parse_document(text).map_err(invalid_data)?;
+        let config = self.parse_document(path, text).map_err(invalid_data)?;
         ensure_writable(&config)?;
         let _lock = lock_config(path)?;
         let disk = source(path)?;
@@ -231,7 +257,7 @@ impl ConfigAccess {
             return Err(io::Error::new(io::ErrorKind::NotFound, "encrypted configuration is missing"));
         }
         let existing = disk.as_deref().map(|disk| self.plain_text(disk)).transpose()?;
-        if let Some(old) = existing.as_deref().and_then(|source| self.parse_document(source).ok()) {
+        if let Some(old) = existing.as_deref().and_then(|source| self.parse_document(path, source).ok()) {
             ensure_writable(&old)?;
             if self.cipher.is_some() && old.vault.sealed != config.vault.sealed {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, VaultIssue::SaveFailed.message()));

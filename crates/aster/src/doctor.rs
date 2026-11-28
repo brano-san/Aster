@@ -101,7 +101,7 @@ pub fn config_checks(path: Option<&Path>, text: Option<std::io::Result<String>>)
             out.push(check("config", "file", Status::Ok, format!("{} (encrypted, contents not checked)", path.display())));
             Config::default()
         }
-        Some(Ok(text)) => match Config::parse(&text) {
+        Some(Ok(text)) => match crate::config_file::parse_at(path, &text) {
             Ok(config) => {
                 out.push(check("config", "file", Status::Ok, path.display().to_string()));
                 let written = text.lines().find_map(|line| line.trim().strip_prefix("version").map(str::trim).and_then(|rest| rest.strip_prefix('=')).and_then(|v| v.trim().parse::<u32>().ok()));

@@ -282,3 +282,22 @@ fn concurrent_settings_save_cannot_overwrite_a_new_encrypted_config() {
     other.join().unwrap();
     assert!(is_encrypted(&fs::read_to_string(path).unwrap()));
 }
+
+#[test]
+fn included_files_are_read_next_to_the_config_and_change_the_stamp() {
+    let dir = ConfigDir::new("include");
+    let shared = dir.0.join("shared.toml");
+    fs::write(&shared, "[terminal]\nfont-size = 17\n").unwrap();
+    let text = "include = [\"shared.toml\"]\n";
+    fs::write(dir.file(), text).unwrap();
+    let config = parse_at(&dir.file(), text).unwrap();
+    assert_eq!(config.terminal.font_size, 17.0);
+    assert_eq!(config.included[0].name, "shared.toml");
+    let before = config_stamp(&dir.file()).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    fs::File::options().write(true).open(&shared).unwrap().set_modified(later).unwrap();
+    assert!(config_stamp(&dir.file()).unwrap() > before);
+    fs::remove_file(&shared).unwrap();
+    let error = parse_at(&dir.file(), text).unwrap_err();
+    assert!(error.starts_with("shared.toml: "), "{error}");
+}

@@ -13,7 +13,15 @@ pub fn os_default_keys() -> &'static [&'static str] {
 
 pub fn overrides(config: &Config) -> Result<Table, toml::ser::Error> {
     let mut settings = Table::try_from(config)?;
-    let defaults = Table::try_from(Config::default())?;
+    let mut defaults = Table::try_from(Config::default())?;
+    if !config.included.is_empty() {
+        for file in &config.included {
+            crate::config::merge_tables(&mut defaults, &file.table);
+        }
+        if let Ok(normalized) = Value::Table(defaults.clone()).try_into::<Config>().and_then(|base| Table::try_from(base).map_err(serde::de::Error::custom)) {
+            defaults = normalized;
+        }
+    }
     without_defaults(&mut settings, &defaults);
     Ok(settings)
 }

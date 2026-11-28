@@ -3433,6 +3433,7 @@ impl App {
                     let tw = (row.control.x - tx - 16.0 * s).max(0.0);
                     let label_w = g.text(tx, row.rect.y + (25.0 * s).round(), t(setting.label), ui, theme.text, tw);
                     if let Some(source) = sources.of(setting.key).label().filter(|_| !matches!(setting.control, Control::ReadOnly(_) | Control::Run { .. })) {
+                        let source = source.as_str();
                         let gap = (10.0 * s).round();
                         if label_w + gap + 40.0 * s < tw {
                             g.text(tx + label_w + gap, row.rect.y + (25.0 * s).round(), source, small, theme.accent, tw - label_w - gap);

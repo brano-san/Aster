@@ -41,6 +41,7 @@ pub mod notifications;
 mod floating;
 mod layout_presets;
 mod output_watch;
+mod scheme_transfer;
 pub mod output_views;
 pub mod overlay;
 mod palette;

@@ -7,7 +7,7 @@ fn settings_report_the_config_file_only_when_they_differ_from_defaults() {
     assert_eq!(setting_source(&config, "terminal.font-size"), Source::ConfigFile);
     assert_eq!(setting_source(&config, "terminal.copy-on-select"), Source::Default);
     assert_eq!(setting_source(&config, "terminal.cursor"), Source::Default);
-    assert_eq!(Source::ConfigFile.label(), Some("Set in config file"));
+    assert_eq!(Source::ConfigFile.label().as_deref(), Some("Set in config file"));
     assert_eq!(Source::Default.label(), None);
 }
 
@@ -65,4 +65,13 @@ fn the_profile_editor_shows_where_inherited_values_come_from() {
     let shown: Vec<_> = editor.tabs.iter().flat_map(|tab| tab.fields.iter()).map(|field| (field.label.clone(), field.display().to_owned())).collect();
     assert!(shown.contains(&("Ignore tab titles from terminal output".into(), "Inherit · On from group Outer".into())), "{shown:?}");
     assert!(shown.contains(&("Clear the terminal after connecting".into(), "Inherit · On from SSH defaults".into())), "{shown:?}");
+}
+
+#[test]
+fn values_from_included_files_name_the_file() {
+    let files = vec![crate::config::IncludedFile::parse("work.toml", "[terminal]\nscrollback-lines = 5000\nfont-size = 15\n").unwrap()];
+    let config = Config::parse_with("include = [\"work.toml\"]\n[terminal]\nfont-size = 16\n", files).unwrap();
+    assert_eq!(setting_source(&config, "terminal.scrollback-lines"), Source::Included("work.toml".into()));
+    assert_eq!(setting_source(&config, "terminal.font-size"), Source::ConfigFile);
+    assert_eq!(Source::Included("work.toml".into()).label().as_deref(), Some("Set in work.toml"));
 }

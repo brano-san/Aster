@@ -215,3 +215,44 @@ fn serial_defaults_read_integer_and_fractional_stop_bits() {
         assert_eq!(Config::parse(&config.to_text()).unwrap(), config);
     }
 }
+
+fn included(name: &str, text: &str) -> IncludedFile {
+    IncludedFile::parse(name, text).unwrap()
+}
+
+#[test]
+fn included_files_merge_in_order_under_the_main_file() {
+    let files = vec![
+        included("base.toml", "version = 9\n[terminal]\nfont-size = 11\nscrollback-lines = 5000\n"),
+        included("machine.toml", "[terminal]\nfont-size = 13\n[appearance]\nopacity = 0.9\n"),
+    ];
+    let config = Config::parse_with("version = 1\ninclude = [\"base.toml\", \"machine.toml\"]\n[terminal]\nscrollback-lines = 7000\n", files).unwrap();
+    assert_eq!(config.terminal.font_size, 13.0);
+    assert_eq!(config.terminal.scrollback_lines, 7000);
+    assert_eq!(config.appearance.opacity, 0.9);
+    assert_eq!(config.include, ["base.toml", "machine.toml"]);
+    assert_eq!(config.version, crate::config_schema::CURRENT);
+}
+
+#[test]
+fn saving_keeps_included_values_out_of_the_main_file() {
+    let files = vec![included("shared.toml", "[terminal]\nfont-size = 13\nscrollback-lines = 5000\n")];
+    let mut config = Config::parse_with("include = [\"shared.toml\"]\n[terminal]\ncursor-blink = false\n", files.clone()).unwrap();
+    config.terminal.scrollback_lines = 25000;
+    let text = config.to_text();
+    assert!(text.contains("include = [\"shared.toml\"]"), "{text}");
+    assert!(!text.contains("font-size"), "{text}");
+    assert!(text.contains("scrollback-lines = 25000"), "{text}");
+    assert!(text.contains("cursor-blink = false"), "{text}");
+    let again = Config::parse_with(&text, files).unwrap();
+    assert_eq!(again.terminal.font_size, 13.0);
+    assert_eq!(again.terminal.scrollback_lines, 25000);
+}
+
+#[test]
+fn include_names_and_broken_includes_are_reported() {
+    assert_eq!(include_names("include = [\"a.toml\", \"\", \"b.toml\"]\n"), ["a.toml", "b.toml"]);
+    assert!(include_names("include = 3").is_empty());
+    let error = IncludedFile::parse("bad.toml", "[terminal\n").unwrap_err();
+    assert!(error.starts_with("bad.toml: "), "{error}");
+}

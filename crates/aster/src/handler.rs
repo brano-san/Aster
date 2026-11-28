@@ -39,6 +39,7 @@ struct State<P: Platform> {
 enum StoreEvent {
     SessionSearch(WindowId, aster_core::search_sessions::Reply),
     OutputPathError(WindowId),
+    SchemeFiles(WindowId, Vec<(String, Result<String, String>)>),
     Extensions(crate::extensions::Event),
     Launcher(Option<WindowId>, std::io::Result<bool>),
     BackgroundImage { window: WindowId, revision: u64, bitmap: Option<aster_core::background::Bitmap> },
@@ -403,7 +404,7 @@ impl<P: Platform> Handler<P> {
             self.show_config_status(Some(aster_core::i18n::t("Saving configuration…").into()));
             return;
         }
-        let Ok(mut config) = Config::parse(&text) else { return };
+        let Ok(mut config) = Config::parse_with(&text, self.config.included.clone()) else { return };
         if self.config.read_only() || config.read_only() { return; }
         config.vault.sealed.clone_from(&self.config.vault.sealed);
         config.vault.encrypt_config = self.config.vault.encrypt_config;
@@ -693,7 +694,7 @@ impl<P: Platform> Handler<P> {
         let previous = self.config_stamp;
         let access = self.config_access.clone();
         self.secrets.sync_config(move |_| {
-            let stamp = std::fs::metadata(&path).and_then(|metadata| metadata.modified()).ok();
+            let stamp = crate::config_file::config_stamp(&path);
             if !force && stamp.is_some() && stamp == previous {
                 return None;
             }
@@ -982,6 +983,17 @@ impl<P: Platform> Handler<P> {
                 }
             }
             Effect::RevealFile(path) => self.desktop.send(move || P::reveal_file(&path)),
+            Effect::ReadSchemeFiles { paths } => {
+                let folder = self.config_path.as_deref().and_then(|p| p.parent()).map(|dir| dir.join("schemes"));
+                let events = self.store_events.clone();
+                let spawned = std::thread::Builder::new().name("aster-schemes".into()).spawn(move || {
+                    let files = crate::scheme_files::read(paths, folder.as_deref(), |dir| P::open(&dir.to_string_lossy()));
+                    events.post(StoreEvent::SchemeFiles(id, files));
+                });
+                if let Err(error) = spawned {
+                    tracing::error!("scheme import: {error}");
+                }
+            }
             Effect::OpenText { name, text } => {
                 let Some(dir) = self.config_path.as_deref().and_then(|p| p.parent()).map(|dir| dir.join("exports")) else { return };
                 let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
@@ -1464,6 +1476,11 @@ impl<P: Platform> Handler<P> {
                 StoreEvent::SessionSearch(id, reply) => {
                     if let Some(state) = self.windows.get_mut(&id) {
                         state.app.session_search_reply(reply);
+                    }
+                }
+                StoreEvent::SchemeFiles(id, files) => {
+                    if let Some(state) = self.windows.get_mut(&id) {
+                        state.app.import_scheme_files(files);
                     }
                 }
                 StoreEvent::OutputPathError(id) => {

@@ -7,6 +7,7 @@ mod desktop;
 mod extension_package;
 mod extension_process;
 mod doctor;
+mod scheme_files;
 mod extensions;
 mod handler;
 mod log;
@@ -49,7 +50,7 @@ fn load_config<P: Platform>() -> (Config, bool) {
     let Some(path) = config_path::<P>() else { return (Config::default(), false) };
     match config_file::read_initial(&path) {
         Ok(text) if aster_vault::config::is_encrypted(&text) => (Config::default(), true),
-        Ok(text) => (Config::parse(&text).map(|mut config| {
+        Ok(text) => (config_file::parse_at(&path, &text).map(|mut config| {
             config.vault.encrypt_config = false;
             config
         }).unwrap_or_else(|e| {

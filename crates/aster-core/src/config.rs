@@ -525,6 +525,10 @@ pub struct Extensions {
 pub struct Config {
     #[serde(skip)]
     pub version: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(skip)]
+    pub included: Vec<IncludedFile>,
     pub palette: Palette,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub snippets: BTreeMap<String, Snippet>,
@@ -552,6 +556,38 @@ pub struct Config {
     pub profile_defaults: BTreeMap<String, ProfileDefaults>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IncludedFile {
+    pub name: String,
+    pub table: toml::Table,
+}
+
+impl IncludedFile {
+    pub fn parse(name: &str, text: &str) -> Result<Self, String> {
+        let mut table: toml::Table = toml::from_str(text).map_err(|e| format!("{name}: {}", format_error(text, e)))?;
+        table.remove("include");
+        table.remove("version");
+        Ok(Self { name: name.to_owned(), table })
+    }
+}
+
+pub fn merge_tables(base: &mut toml::Table, top: &toml::Table) {
+    for (key, value) in top {
+        match (base.get_mut(key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(top)) => merge_tables(base, top),
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+pub fn include_names(text: &str) -> Vec<String> {
+    toml::from_str::<toml::Table>(text).ok().and_then(|table| table.get("include").and_then(toml::Value::as_array).cloned())
+        .map(|items| items.iter().filter_map(toml::Value::as_str).map(str::to_owned).filter(|name| !name.trim().is_empty()).collect())
+        .unwrap_or_default()
+}
+
 impl Default for Config {
     fn default() -> Self {
         let terminal = Terminal::default();
@@ -559,6 +595,8 @@ impl Default for Config {
         let system = System::default();
         Self {
             version: crate::config_schema::CURRENT,
+            include: Vec::new(),
+            included: Vec::new(),
             terminal,
             appearance,
             colors: Colors::default(),
@@ -608,8 +646,24 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Config, String> {
+        Self::parse_with(text, Vec::new())
+    }
+
+    pub fn parse_with(text: &str, included: Vec<IncludedFile>) -> Result<Config, String> {
         let value: toml::Value = toml::from_str(text).map_err(|e| format_error(text, e))?;
-        Self::from_value(text, value)
+        if included.is_empty() {
+            return Self::from_value(text, value);
+        }
+        let mut merged = toml::Table::new();
+        for file in &included {
+            merge_tables(&mut merged, &file.table);
+        }
+        if let toml::Value::Table(main) = &value {
+            merge_tables(&mut merged, main);
+        }
+        let mut config = Self::from_value(text, toml::Value::Table(merged))?;
+        config.included = included;
+        Ok(config)
     }
 
     pub(crate) fn from_value(text: &str, value: toml::Value) -> Result<Config, String> {

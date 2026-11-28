@@ -98,6 +98,7 @@ pub enum Effect {
     Restart,
     Open(String),
     OpenText { name: String, text: String },
+    ReadSchemeFiles { paths: Vec<String> },
     OpenOutputPath { target: String, reported_cwd: Option<String>, initial_cwd: Option<String>, pid: Option<u32>, editor: String },
     SearchSessions(crate::search_sessions::Request),
     OpenLog,
@@ -252,7 +253,7 @@ pub struct App {
     pub(crate) restart_baseline: crate::settings::RestartSettings,
     pub(crate) profiles: Vec<Profile>,
     detected: Vec<Profile>,
-    schemes: Vec<Scheme>,
+    pub(crate) schemes: Vec<Scheme>,
     extension_color_schemes: Vec<(Scheme, String)>,
     scheme_before: Option<String>,
     pub(crate) keymap: Keymap,
@@ -1670,6 +1671,8 @@ impl App {
             NotifyOutput => self.toggle_output_watch(),
             NewPrivateTab => self.open_private_tab(),
             ToggleFloating => self.toggle_floating(),
+            ImportColorSchemes => self.request_scheme_import(Vec::new()),
+            ExportColorSchemes => self.export_schemes(),
             CycleLayout => self.cycle_layout(),
             OpenBufferTab => self.open_buffer_in_tab(),
             NextBookmark => self.jump_bookmark(false),
@@ -2429,6 +2432,11 @@ impl App {
                     self.menu_hover(self.mouse.0, self.mouse.1);
                 }
                 self.dirty = true;
+            }
+            Event::DroppedFiles(paths) if self.colors_page_open() => self.request_scheme_import(paths),
+            Event::FilesDropped { paths, .. } if self.colors_page_open() => {
+                self.file_drag_leave();
+                self.request_scheme_import(paths);
             }
             Event::DroppedFiles(paths) => {
                 if self.quick_selection.is_some() || self.overlay.as_ref().is_some_and(|o| o.kind.has_detail_rows()) || self.global_transfers_open() {

@@ -2,19 +2,21 @@ use crate::config::Config;
 use crate::i18n::{t, tf};
 use crate::profile::{group_chain, Profile, ProfileDefaults};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Default,
     PlatformDefault,
     ConfigFile,
+    Included(String),
 }
 
 impl Source {
-    pub fn label(self) -> Option<&'static str> {
+    pub fn label(&self) -> Option<String> {
         match self {
             Self::Default => None,
-            Self::PlatformDefault => Some(t("Default for this system")),
-            Self::ConfigFile => Some(t("Set in config file")),
+            Self::PlatformDefault => Some(t("Default for this system").to_owned()),
+            Self::ConfigFile => Some(t("Set in config file").to_owned()),
+            Self::Included(name) => Some(tf("Set in {file}", &[("file", name)])),
         }
     }
 }
@@ -24,6 +26,7 @@ pub struct Sources {
     defaults: Option<toml::Value>,
     sync: Vec<crate::sync::Part>,
     default_sync: Vec<crate::sync::Part>,
+    included: Vec<crate::config::IncludedFile>,
 }
 
 fn lookup<'a>(root: Option<&'a toml::Value>, key: &str) -> Option<&'a toml::Value> {
@@ -33,7 +36,7 @@ fn lookup<'a>(root: Option<&'a toml::Value>, key: &str) -> Option<&'a toml::Valu
 impl Sources {
     pub fn new(config: &Config) -> Self {
         let defaults = Config::default();
-        Self { current: toml::Value::try_from(config).ok(), defaults: toml::Value::try_from(&defaults).ok(), sync: config.sync.parts.clone(), default_sync: defaults.sync.parts }
+        Self { current: toml::Value::try_from(config).ok(), defaults: toml::Value::try_from(&defaults).ok(), sync: config.sync.parts.clone(), default_sync: defaults.sync.parts, included: config.included.clone() }
     }
 
     pub fn of(&self, key: &str) -> Source {
@@ -41,7 +44,17 @@ impl Sources {
             Some(part) => self.sync.contains(&part) != self.default_sync.contains(&part),
             None => lookup(self.current.as_ref(), key) != lookup(self.defaults.as_ref(), key),
         };
-        if changed {
+        let current = lookup(self.current.as_ref(), key);
+        let from_include = self.included.iter().rev().find_map(|file| {
+            let value = key.split('.').try_fold(None::<&toml::Value>, |at, part| match at {
+                None => file.table.get(part).map(Some),
+                Some(value) => value.get(part).map(Some),
+            }).flatten()?;
+            Some((file.name.clone(), Some(value) == current))
+        });
+        if let Some((name, true)) = from_include.filter(|_| changed) {
+            Source::Included(name)
+        } else if changed {
             Source::ConfigFile
         } else if crate::config_defaults::os_default_keys().contains(&key) {
             Source::PlatformDefault
