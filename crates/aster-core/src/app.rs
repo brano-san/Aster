@@ -1317,8 +1317,8 @@ impl App {
 
     pub fn tab_progress(&self, index: usize) -> Option<aster_vt::Progress> {
         let tab = self.tabs.get(index)?;
-        let focused = self.panes.get(&tab.focus).and_then(|p| p.terminal.lock().progress());
-        focused.or_else(|| tab.root.panes().iter().filter_map(|id| self.panes.get(id)).find_map(|p| p.terminal.lock().progress()))
+        let focused = self.panes.get(&tab.focus).filter(|p| p.exited.is_none()).and_then(|p| p.terminal.lock().progress());
+        focused.or_else(|| tab.root.panes().iter().filter_map(|id| self.panes.get(id)).filter(|p| p.exited.is_none()).find_map(|p| p.terminal.lock().progress()))
     }
 
     pub(crate) fn mark_seen(&mut self) {
@@ -1682,6 +1682,8 @@ impl App {
             }
             NotifyCommand => self.toggle_command_watch(),
             NotifyOutput => self.toggle_output_watch(),
+            TerminalInspector => self.open_inspector(),
+            RunMacro(index) => self.run_macro(index),
             NewPrivateTab => self.open_private_tab(),
             ToggleFloating => self.toggle_floating(),
             CopyMode => self.start_copy_mode(),
@@ -1954,7 +1956,7 @@ impl App {
                 self.choose_tab_pick(&value);
             }
             OverlayKind::Commands => {
-                if self.choose_tab_pick(&value) || self.choose_snippet(&value) {
+                if self.choose_tab_pick(&value) || self.choose_snippet(&value) || self.choose_macro(&value) {
                     return;
                 }
                 if let Some(a) = Action::from_id(&value) {

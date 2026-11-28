@@ -621,3 +621,18 @@ fn a_prompt_without_an_end_mark_drops_the_open_command() {
     assert_eq!(history.len(), 1);
     assert_eq!(terminal.command_output(history[0].id).as_deref(), Some("done\n"));
 }
+
+#[test]
+fn progress_is_kept_while_a_command_runs_and_cleared_when_the_shell_returns() {
+    let (mut t, _) = term(20, 3);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07build\r\n\x1b]133;C\x07\x1b]9;4;3\x07");
+    assert_eq!(t.progress().map(|p| p.state), Some(ProgressState::Indeterminate));
+    t.feed(b"\x1b]9;4;3\x07\x1b]9;4;4;60\x07");
+    assert_eq!(t.progress(), Some(Progress { state: ProgressState::Paused, percent: 60 }));
+    t.feed(b"\x1b]9;4;2\x07");
+    assert_eq!(t.progress(), Some(Progress { state: ProgressState::Error, percent: 0 }));
+    t.feed(b"\x1b]133;D;1\x07");
+    assert_eq!(t.progress(), None);
+    t.feed(b"\x1b]9;4;1;10\x07\x1b]133;A\x07$ ");
+    assert_eq!(t.progress(), None);
+}

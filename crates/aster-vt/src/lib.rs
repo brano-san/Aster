@@ -377,6 +377,9 @@ impl Terminal {
                 *progress = state;
             }
             if let Some(mark) = osc::command_mark(payload, saved) {
+                if matches!(mark, osc::CommandMark::Prompt | osc::CommandMark::Done(_)) {
+                    *progress = None;
+                }
                 parser.advance(&mut handler, &bytes[consumed..end]);
                 consumed = end;
                 if parser.sync_bytes_count() == 0 {

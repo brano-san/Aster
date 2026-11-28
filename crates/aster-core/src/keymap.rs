@@ -22,6 +22,7 @@ pub enum Action {
     MoveTabLeft,
     MoveTabRight,
     Tab(u8),
+    RunMacro(usize),
     SplitRight,
     SplitBottom,
     SplitLeft,
@@ -106,6 +107,7 @@ pub enum Action {
     ExportBuffer,
     NotifyCommand,
     NotifyOutput,
+    TerminalInspector,
     NewPrivateTab,
     ToggleFloating,
     CopyMode,
@@ -243,6 +245,7 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::ExportBuffer, "export-buffer", "Save the buffer to a file"),
     (Action::NotifyCommand, "notify-command", "Notify when the command finishes"),
     (Action::NotifyOutput, "notify-output", "Notify on next output"),
+    (Action::TerminalInspector, "terminal-inspector", "Inspect the terminal"),
     (Action::NewPrivateTab, "new-private-tab", "New private tab"),
     (Action::ToggleFloating, "toggle-floating-pane", "Show or hide the floating pane"),
     (Action::CopyMode, "copy-mode", "Select with the keyboard"),
@@ -301,6 +304,7 @@ impl Action {
     pub fn id(&self) -> String {
         match self {
             Action::Tab(n) => format!("tab-{n}"),
+            Action::RunMacro(n) => format!("macro.{n}"),
             Action::OpenProfile(id) => format!("profile.{id}"),
             Action::SelectProfileSection(section) => format!("profile-selector.{}", section.id()),
             Action::SelectProfileGroup(id) => format!("group-selector.{id}"),
@@ -312,6 +316,7 @@ impl Action {
     fn label_template(&self) -> &'static str {
         match self {
             Action::Tab(_) => "Switch to tab {n}",
+            Action::RunMacro(_) => "Run macro {n}",
             Action::OpenProfile(_) => "Open profile {n}",
             Action::SelectProfileSection(_) | Action::SelectProfileGroup(_) => "Show profiles in {n}",
             a => NAMED.iter().find(|(x, _, _)| x == a).map_or("", |(_, _, l)| l),
@@ -321,6 +326,7 @@ impl Action {
     fn label_argument(&self, name: Option<&str>, translated: bool) -> String {
         match self {
             Action::Tab(n) => n.to_string(),
+            Action::RunMacro(n) => (n + 1).to_string(),
             Action::OpenProfile(id) | Action::SelectProfileGroup(id) => name.unwrap_or(id).to_owned(),
             Action::SelectProfileSection(section) => {
                 let label = section.source_label();
@@ -355,6 +361,7 @@ impl Action {
             }
             return match kind {
                 "profile" => Some(Action::OpenProfile(target.to_owned())),
+                "macro" => target.parse::<usize>().ok().map(Action::RunMacro),
                 "profile-selector" => ProfileSection::from_id(target).map(Action::SelectProfileSection),
                 "group-selector" => Some(Action::SelectProfileGroup(target.to_owned())),
                 "extension" => target.split_once(':').filter(|(extension, command)| aster_ext::valid_id(extension) && !command.is_empty())

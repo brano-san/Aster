@@ -315,6 +315,13 @@ fn quick_select_rejects_lookalike_addresses() {
 }
 
 #[test]
-fn quick_open_skips_uuids_and_addresses() {
+fn quick_open_skips_uuids_and_bare_addresses() {
     assert_eq!(quick_targets(b"123e4567-e89b-12d3-a456-426614174000 10.0.0.1 src/lib.rs", true), ["src/lib.rs"]);
+}
+
+#[test]
+fn quick_open_offers_addresses_with_a_port_as_web_pages() {
+    assert_eq!(quick_targets(b"listening on 127.0.0.1:8080 and [::1]:3000, peer 10.0.0.1", true), ["127.0.0.1:8080", "[::1]:3000"]);
+    assert_eq!(super::address_url("127.0.0.1:8080"), "http://127.0.0.1:8080");
+    assert!(super::has_port("[fe80::1]:443") && !super::has_port("fe80::1") && !super::has_port("10.0.0.1"));
 }

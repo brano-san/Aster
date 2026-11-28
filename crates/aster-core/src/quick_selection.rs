@@ -36,6 +36,14 @@ fn is_url(text: &str) -> bool {
     text.split_once("://").is_some_and(|(scheme, _)| ["http", "https", "ftp"].iter().any(|s| s.eq_ignore_ascii_case(scheme)))
 }
 
+pub(crate) fn has_port(address: &str) -> bool {
+    address.rsplit_once(']').map_or_else(|| address.matches(':').count() == 1, |(_, rest)| rest.starts_with(':'))
+}
+
+pub(crate) fn address_url(address: &str) -> String {
+    format!("http://{address}")
+}
+
 fn is_uuid(text: &str) -> bool {
     text.len() == 36 && text.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
 }
@@ -160,7 +168,7 @@ fn collect(terminal: &aster_vt::Terminal, open: bool) -> Vec<Target> {
         }
         objects.sort_unstable_by_key(|(link, _)| link.start);
         for (link, kind) in objects {
-            if open && matches!(kind, Kind::Hash | Kind::Uuid | Kind::Address) {
+            if open && (matches!(kind, Kind::Hash | Kind::Uuid) || (kind == Kind::Address && !has_port(&link.target))) {
                 continue;
             }
             if let Some(&(line, column)) = line.cells.get(link.start) {
@@ -249,6 +257,8 @@ impl App {
             self.push(Effect::SetClipboard(target.text));
         } else if target.kind == Kind::Url {
             self.push(Effect::Open(target.text));
+        } else if target.kind == Kind::Address {
+            self.push(Effect::Open(address_url(&target.text)));
         } else {
             let Some(effect) = self.open_output_path(selection.pane, target.text) else {
                 let now = self.clock();
