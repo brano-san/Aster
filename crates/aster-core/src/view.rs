@@ -365,8 +365,13 @@ impl App {
             self.draw_pane_header(g, *id, *rect, focus == Some(*id), show_pane_busy, now);
             let layer = Layer::SshAuth(*id);
             let panel = self.ssh_auth.get(id);
-            let from = self.layers.start(&mut g.dl, layer, panel.map(|panel| panel.opened_at), POP);
-            if let Some(panel) = panel {
+            let host_key = self.ssh_host_keys.get(id);
+            let from = self.layers.start(&mut g.dl, layer, host_key.map(|panel| panel.opened_at).or(panel.map(|panel| panel.opened_at)), POP);
+            if let Some(host_key) = host_key {
+                let pane = self.pane_terminal_rect(*id, *rect);
+                let frame = self.draw_ssh_host_key(g, pane, host_key, focus == Some(*id));
+                self.layers.pop(&mut g.dl, layer, from, frame, 1, POP);
+            } else if let Some(panel) = panel {
                 let pane = self.pane_terminal_rect(*id, *rect);
                 let geo = panel.geometry(pane, s);
                 let phase = (panel.pending && show_pane_busy && geo.entries.first().is_some_and(|(_, row)| row.w >= 24.0 * s))
@@ -1602,6 +1607,55 @@ impl App {
         button(g, geo.cancel, t("Cancel"), false, form.focus == CANCEL);
         button(g, geo.add, t("Add"), true, form.focus == ADD);
         ime
+    }
+
+    fn draw_ssh_host_key<B: TextBackend>(&self, g: &mut Gfx<B>, pane: Rect, panel: &crate::ssh_host_key::Panel, focused: bool) -> Rect {
+        let s = self.ui();
+        let theme = self.theme;
+        let ui = FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false);
+        let heading = FontStyle::new(FontFamily::Ui, (15.0 * s).round(), true);
+        let mono = FontStyle::new(FontFamily::Mono, (13.0 * s).round(), false);
+        let line = s.round().max(1.0);
+        let radius = 7.0 * s;
+        let (mx, my) = self.mouse;
+        let first = g.dl.instances.len();
+        let width = panel.geometry(pane, s).body.w.max(1.0);
+        let before = wrapped_info(g, &panel.text_before(), ui, width);
+        let after = wrapped_info(g, &panel.text_after(), ui, width);
+        panel.rows.set(before.len() + after.len() + 1);
+        let geo = panel.geometry(pane, s);
+        let warning = theme.accent;
+        g.dl.rect(pane, theme.dim);
+        g.dl.round_rect(geo.frame, theme.overlay, radius);
+        g.dl.outline(geo.frame, if panel.changed() { warning } else { theme.overlay_border }, radius, line);
+        let y = baseline(g, geo.title, heading);
+        g.text(geo.title.x, y, panel.title(), heading, theme.text, geo.title.w);
+        let row_h = 18.0 * s;
+        for (k, text) in before.iter().enumerate() {
+            let r = Rect::new(geo.body.x, geo.body.y + k as f32 * row_h, geo.body.w, row_h);
+            let y = baseline(g, r, ui);
+            g.text(r.x, y, text, ui, theme.text_dim, r.w);
+        }
+        g.dl.round_rect(geo.fingerprint, theme.surface, 4.0 * s);
+        g.dl.outline(geo.fingerprint, theme.overlay_border, 4.0 * s, line);
+        let inner = geo.fingerprint.inset(8.0 * s, 0.0);
+        let y = baseline(g, inner, mono);
+        g.text(inner.x, y, &panel.prompt.fingerprint, mono, theme.text, inner.w);
+        let after_top = geo.fingerprint.bottom() + 6.0 * s;
+        for (k, text) in after.iter().enumerate() {
+            let r = Rect::new(geo.body.x, after_top + k as f32 * row_h, geo.body.w, row_h);
+            let y = baseline(g, r, ui);
+            g.text(r.x, y, text, ui, theme.text_dim, r.w);
+        }
+        for (index, (button, kind)) in geo.buttons.iter().zip(panel.buttons()).enumerate() {
+            let chosen = focused && panel.focus == index;
+            let fill = if chosen { theme.accent.alpha(0x42) } else if button.contains(mx, my) { theme.button_hover } else { theme.surface };
+            g.dl.round_rect(*button, fill, 5.0 * s);
+            g.dl.outline(*button, if chosen { theme.accent } else { theme.overlay_border }, 5.0 * s, line);
+            centered(g, *button, kind.label(), ui, theme.text);
+        }
+        g.dl.confine(first, pane);
+        geo.frame
     }
 
     fn draw_ssh_auth<B: TextBackend>(&self, g: &mut Gfx<B>, pane: Rect, panel: &crate::ssh_auth::Panel, geo: crate::ssh_auth::Geometry, focused: bool, phase: Option<f32>) -> Rect {

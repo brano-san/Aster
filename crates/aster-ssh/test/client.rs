@@ -592,8 +592,7 @@ fn a_profile_forward_uses_the_shell_connection_and_carries_data() {
         kind: ForwardKind::Local, listen: "127.0.0.1:0".into(), destination: Some(format!("127.0.0.1:{echo}")), description: "Local test".into(),
     }]);
     let mut pane = Pane { conn: start(req), seen: String::new() };
-    pane.wait_for("(yes/no)? ");
-    pane.send("yes\r");
+    pane.trust_host_key();
     pane.wait_for("password: ");
     pane.send("secret\r");
     pane.wait_for("welcome");
@@ -619,8 +618,7 @@ fn live_forward_commands_reach_a_shared_connection_through_a_jump_host() {
     req.interactive_panel = true;
     let mut first = Pane { conn: start(req.clone()), seen: String::new() };
     for _ in 0..2 {
-        first.wait_for("(yes/no)? ");
-        first.send("yes\r");
+        first.trust_host_key();
         first.wait_for("password: ");
         first.send("secret\r");
         first.seen.clear();
@@ -663,4 +661,67 @@ fn live_forward_commands_reach_a_shared_connection_through_a_jump_host() {
     }
     first.send("still connected\r");
     first.wait_for("still connected");
+}
+
+#[test]
+fn typed_host_key_answers_map_to_decisions() {
+    use crate::console::HostKeyDecision;
+    assert_eq!(typed_host_key_decision(Some(" YES ")), Some(HostKeyDecision::Trust));
+    assert_eq!(typed_host_key_decision(Some("no")), Some(HostKeyDecision::Cancel));
+    assert_eq!(typed_host_key_decision(None), Some(HostKeyDecision::Cancel));
+    assert_eq!(typed_host_key_decision(Some("maybe")), None);
+    assert!(HostKeyDecision::Once.accepts() && !HostKeyDecision::Once.remembers());
+    assert!(HostKeyDecision::Trust.accepts() && HostKeyDecision::Trust.remembers());
+    assert!(!HostKeyDecision::Cancel.accepts());
+}
+
+async fn panel_host_key(decision: crate::console::HostKeyDecision) -> (Result<bool, russh::Error>, bool, crate::console::HostKeyPrompt) {
+    use russh::client::Handler;
+    let dir = temp_ssh_dir();
+    let req = request("ann@host".into(), dir.clone());
+    let (out, _messages) = crossbeam_channel::unbounded();
+    let (input, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (events_tx, events) = crossbeam_channel::unbounded();
+    let mut console = Console::new(out, rx, (80, 24));
+    console.interactive = Some(events_tx);
+    let console = Arc::new(Mutex::new(console));
+    let dest = context_destination(&req.destination, &req, &req.profile, &console).await.unwrap();
+    let (ready, pending) = tokio::sync::oneshot::channel();
+    ready.send(()).unwrap();
+    let mut handler = Client::new(&dest, &req, console.clone(), pending);
+    let key = PublicKey::from_openssh(CLIENT_PUB).unwrap().into();
+    let check = handler.check_server_key(&key);
+    tokio::pin!(check);
+    let prompt = loop {
+        tokio::select! {
+            biased;
+            _ = &mut check => panic!("the new key requires confirmation"),
+            _ = tokio::task::yield_now() => {}
+        }
+        if let Ok(SshEvent::HostKey(prompt)) = events.try_recv() { break prompt; }
+    };
+    input.send(Input::HostKey(crate::console::HostKeyAnswer { id: prompt.id + 1000, decision: crate::console::HostKeyDecision::Trust })).unwrap();
+    input.send(Input::HostKey(crate::console::HostKeyAnswer { id: prompt.id, decision })).unwrap();
+    let result = check.await;
+    (result, dir.join("known_hosts").exists(), prompt)
+}
+
+#[tokio::test]
+async fn the_host_key_panel_connects_once_without_remembering_the_key() {
+    let (result, written, prompt) = panel_host_key(crate::console::HostKeyDecision::Once).await;
+    assert!(matches!(result, Ok(true)));
+    assert!(!written);
+    assert!(prompt.fingerprint.starts_with("SHA256:"));
+    assert_eq!(prompt.changed_line, None);
+    assert!(prompt.known_hosts.ends_with("known_hosts"));
+}
+
+#[tokio::test]
+async fn the_host_key_panel_can_trust_or_cancel() {
+    let (result, written, _) = panel_host_key(crate::console::HostKeyDecision::Trust).await;
+    assert!(matches!(result, Ok(true)));
+    assert!(written);
+    let (result, written, _) = panel_host_key(crate::console::HostKeyDecision::Cancel).await;
+    assert!(matches!(result, Ok(false)));
+    assert!(!written);
 }

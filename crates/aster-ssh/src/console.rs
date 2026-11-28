@@ -1,5 +1,5 @@
 use aster_proto::input::{InputMode, InputProcessor};
-pub use aster_proto::ssh::{InteractiveAnswer, InteractiveChallenge, SshEvent, InteractivePrompt};
+pub use aster_proto::ssh::{HostKeyAnswer, HostKeyDecision, HostKeyPrompt, InteractiveAnswer, InteractiveChallenge, SshEvent, InteractivePrompt};
 use crossbeam_channel::Sender;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -10,6 +10,7 @@ pub enum Input {
     Close,
     Sftp(crate::sftp::Request),
     Interactive(InteractiveAnswer),
+    HostKey(HostKeyAnswer),
     Forward(aster_proto::ssh_forward::Command),
 }
 
@@ -103,7 +104,7 @@ impl Console {
                         return Some(String::from_utf8_lossy(line).into_owned());
                     }
                 }
-                Input::Resize(..) | Input::Sftp(_) | Input::Interactive(_) | Input::Forward(_) => {}
+                Input::Resize(..) | Input::Sftp(_) | Input::Interactive(_) | Input::HostKey(_) | Input::Forward(_) => {}
                 Input::Close => return None,
             }
         }
@@ -134,6 +135,25 @@ impl Console {
             answers.push(self.ask(&prompt.label, prompt.echo).await?);
         }
         Some(InteractiveAnswer { id, answers: Some(answers), remember: false })
+    }
+
+    pub(crate) fn has_panel(&self) -> bool {
+        self.interactive.is_some()
+    }
+
+    pub(crate) fn show_host_key(&self, prompt: HostKeyPrompt) -> bool {
+        self.interactive.as_ref().is_some_and(|tx| tx.send(SshEvent::HostKey(prompt)).is_ok())
+    }
+
+    pub(crate) async fn host_key_answer(&mut self, id: u64) -> HostKeyDecision {
+        loop {
+            match self.next().await {
+                Some(Input::HostKey(answer)) if answer.id == id => return answer.decision,
+                Some(Input::Data(bytes)) if bytes.contains(&3) => return HostKeyDecision::Cancel,
+                Some(Input::Close) | None => return HostKeyDecision::Cancel,
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn finish_interactive(&self) {

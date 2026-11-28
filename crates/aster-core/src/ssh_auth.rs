@@ -118,18 +118,23 @@ impl App {
         if !matches!(event, SshEvent::Forwards(_)) { self.ssh_auth_paste = None; }
         let now = self.clock();
         match event {
+            SshEvent::HostKey(prompt) => self.show_ssh_host_key(pane, prompt),
             SshEvent::Challenge(challenge) => { self.ssh_auth.insert(pane, Panel::new(challenge, now)); }
-            SshEvent::Finished => { self.ssh_auth.remove(&pane); }
+            SshEvent::Finished => {
+                self.ssh_auth.remove(&pane);
+                self.finish_ssh_host_key_prompt(pane);
+            }
             SshEvent::Forwards(statuses) => self.set_ssh_forwards(pane, statuses),
         }
         self.dirty = true;
     }
 
     pub(crate) fn ssh_auth_active(&self) -> bool {
-        self.focused_pane().is_some_and(|pane| self.ssh_auth.contains_key(&pane))
+        self.focused_pane().is_some_and(|pane| self.ssh_auth.contains_key(&pane) || self.ssh_host_keys.contains_key(&pane))
     }
 
     pub(crate) fn ssh_auth_key(&mut self, key: Key, mods: Mods) {
+        if self.ssh_host_key_key(key, mods) { return; }
         let Some(pane) = self.focused_pane() else { return };
         let bounds = self.pane_terminal_rect(pane, self.layout.panes.iter().find(|(id, _)| *id == pane).map_or(self.chrome.content, |(_, rect)| *rect));
         let s = self.ui();
@@ -165,6 +170,7 @@ impl App {
     }
 
     pub(crate) fn ssh_auth_text(&mut self, text: &str) -> bool {
+        if self.focused_pane().is_some_and(|pane| self.ssh_host_keys.contains_key(&pane)) { return true; }
         let Some(panel) = self.focused_pane().and_then(|pane| self.ssh_auth.get_mut(&pane)) else { return false };
         panel.insert(text);
         self.dirty = true;
@@ -185,6 +191,7 @@ impl App {
     }
 
     pub(crate) fn ssh_auth_click(&mut self, pane: PaneId, bounds: Rect, x: f32, y: f32, button: MouseButton) -> bool {
+        if let Some(handled) = self.ssh_host_key_click(pane, bounds, x, y, button) { return handled; }
         let s = self.ui();
         let Some(panel) = self.ssh_auth.get_mut(&pane) else { return false };
         if button != MouseButton::Left { return true; }

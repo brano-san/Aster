@@ -107,7 +107,41 @@ pub struct InteractiveChallenge {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostKeyPrompt {
+    pub id: u64,
+    pub host: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub known_hosts: String,
+    pub changed_line: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostKeyDecision {
+    Once,
+    Trust,
+    Cancel,
+}
+
+impl HostKeyDecision {
+    pub fn accepts(self) -> bool {
+        self != Self::Cancel
+    }
+
+    pub fn remembers(self) -> bool {
+        self == Self::Trust
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostKeyAnswer {
+    pub id: u64,
+    pub decision: HostKeyDecision,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SshEvent {
+    HostKey(HostKeyPrompt),
     Challenge(InteractiveChallenge),
     Finished,
     Forwards(Vec<crate::ssh_forward::ForwardStatus>),

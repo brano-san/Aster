@@ -275,6 +275,17 @@ impl Pane {
         self.conn.input.send(Input::Data(text.as_bytes().to_vec())).unwrap();
     }
 
+    pub fn trust_host_key(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let crate::console::SshEvent::HostKey(prompt) = self.conn.events.recv_deadline(deadline).expect("a host key prompt") {
+                let answer = crate::console::HostKeyAnswer { id: prompt.id, decision: crate::console::HostKeyDecision::Trust };
+                self.conn.input.send(Input::HostKey(answer)).unwrap();
+                return;
+            }
+        }
+    }
+
     pub fn exit(&self) -> u32 {
         self.conn.exit.recv_timeout(Duration::from_secs(10)).unwrap()
     }

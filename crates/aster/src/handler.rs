@@ -1083,6 +1083,11 @@ impl<P: Platform> Handler<P> {
                     let _ = input.send(message);
                 }
             }
+            Effect::SshHostKey { pane, answer } => {
+                if let Some(input) = self.remotes.get(&(id, pane)) {
+                    let _ = input.send(aster_ssh::console::Input::HostKey(answer));
+                }
+            }
             Effect::SshForward { pane, command } => {
                 if let Some(input) = self.remotes.get(&(id, pane)) {
                     let _ = input.send(aster_ssh::console::Input::Forward(command));

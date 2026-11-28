@@ -396,7 +396,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                         f.handle(request);
                     }
                 }
-                Some(Input::Interactive(_)) => {}
+                Some(Input::Interactive(_) | Input::HostKey(_)) => {}
                 Some(Input::Forward(command)) => { let _ = conn.forwards.commands.send(command); }
                 Some(Input::Close) | None => {
                     if let Some(files) = &files { files.cancel_all(); }
@@ -695,6 +695,7 @@ impl client::Handler for Client {
             }
             Err(russh::keys::Error::KeyChanged { line }) => {
                 if let Some(Ok(c)) = console.as_ref().map(|c| c.try_lock()) {
+                    c.show_host_key(self.host_key_prompt(key, &fingerprint, Some(line)));
                     c.warn(&format!(
                         "WARNING: the host key of {} has changed.\nSomeone could be intercepting the connection, or the host key was replaced.\nThe {} key fingerprint is {fingerprint}.\nThe stored key is on line {line} of {}.\nRemove that line to connect anyway.",
                         self.label(),
@@ -712,42 +713,92 @@ impl client::Handler for Client {
             }
             Ok(false) => {
                 let Some(Ok(mut c)) = console.as_ref().map(|c| c.try_lock()) else { return Ok(false) };
-                c.warn(&format!(
-                    "The authenticity of host '{}' can't be established.\n{} key fingerprint is {fingerprint}.",
-                    self.label(),
-                    key.algorithm()
-                ));
-                loop {
-                    let prompt = "Are you sure you want to continue connecting (yes/no)? ";
-                    let answer = if let Some(pending) = &mut self.pending {
-                        tokio::select! {
-                            biased;
-                            ready = pending => {
-                                ready.map_err(|_| russh::Error::ConnectionTimeout)?;
-                                self.pending = None;
-                                continue;
+                let decision = if c.has_panel() {
+                    let prompt = self.host_key_prompt(key, &fingerprint, None);
+                    let id = prompt.id;
+                    c.show_host_key(prompt);
+                    loop {
+                        let decision = if let Some(pending) = &mut self.pending {
+                            tokio::select! {
+                                biased;
+                                ready = pending => {
+                                    ready.map_err(|_| russh::Error::ConnectionTimeout)?;
+                                    self.pending = None;
+                                    continue;
+                                }
+                                decision = c.host_key_answer(id) => decision,
                             }
-                            answer = c.ask(prompt, true) => answer,
-                        }
-                    } else { c.ask(prompt, true).await };
-                    match answer.map(|a| a.trim().to_ascii_lowercase()) {
-                        Some(a) if a == "yes" => break,
-                        Some(a) if a == "no" => return Ok(false),
-                        Some(_) => continue,
-                        None => return Ok(false),
+                        } else { c.host_key_answer(id).await };
+                        break decision;
                     }
+                } else {
+                    c.warn(&format!(
+                        "The authenticity of host '{}' can't be established.\n{} key fingerprint is {fingerprint}.",
+                        self.label(),
+                        key.algorithm()
+                    ));
+                    self.typed_host_key_answer(&mut c).await?
+                };
+                if !decision.accepts() {
+                    return Ok(false);
                 }
-                if let Some(dir) = self.known_hosts.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                match russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, &self.known_hosts) {
-                    Ok(()) => c.note(&format!("Permanently added '{}' to the list of known hosts.", self.label())),
-                    Err(e) => c.warn(&format!("Could not save the host key: {e}")),
+                if decision.remembers() {
+                    if let Some(dir) = self.known_hosts.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    match russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, &self.known_hosts) {
+                        Ok(()) => c.note(&format!("Permanently added '{}' to the list of known hosts.", self.label())),
+                        Err(e) => c.warn(&format!("Could not save the host key: {e}")),
+                    }
                 }
                 self.accepted = Some(key.clone());
                 Ok(true)
             }
         }
+    }
+}
+
+impl Client {
+    fn host_key_prompt(&self, key: &PublicKey, fingerprint: &impl std::fmt::Display, changed_line: Option<usize>) -> crate::console::HostKeyPrompt {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        crate::console::HostKeyPrompt {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            host: self.label(),
+            algorithm: key.algorithm().to_string(),
+            fingerprint: fingerprint.to_string(),
+            known_hosts: self.known_hosts.display().to_string(),
+            changed_line,
+        }
+    }
+
+    async fn typed_host_key_answer(&mut self, c: &mut Console) -> Result<crate::console::HostKeyDecision, russh::Error> {
+        loop {
+            let prompt = "Are you sure you want to continue connecting (yes/no)? ";
+            let answer = if let Some(pending) = &mut self.pending {
+                tokio::select! {
+                    biased;
+                    ready = pending => {
+                        ready.map_err(|_| russh::Error::ConnectionTimeout)?;
+                        self.pending = None;
+                        continue;
+                    }
+                    answer = c.ask(prompt, true) => answer,
+                }
+            } else { c.ask(prompt, true).await };
+            match typed_host_key_decision(answer.as_deref()) {
+                Some(decision) => return Ok(decision),
+                None => continue,
+            }
+        }
+    }
+}
+
+fn typed_host_key_decision(answer: Option<&str>) -> Option<crate::console::HostKeyDecision> {
+    use crate::console::HostKeyDecision;
+    match answer.map(|a| a.trim().to_ascii_lowercase()).as_deref() {
+        Some("yes") => Some(HostKeyDecision::Trust),
+        Some("no") | None => Some(HostKeyDecision::Cancel),
+        Some(_) => None,
     }
 }
 

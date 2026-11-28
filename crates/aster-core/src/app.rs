@@ -140,6 +140,7 @@ pub enum Effect {
     SshPassword { request: u64, destination: String, options: Box<crate::profile::SshOptions>, value: Option<String> },
     BrowseSshKeys { request: u64, directory: Option<std::path::PathBuf>, import: bool },
     SshInteractive { pane: PaneId, answer: aster_proto::ssh::InteractiveAnswer },
+    SshHostKey { pane: PaneId, answer: aster_proto::ssh::HostKeyAnswer },
     SshForward { pane: PaneId, command: aster_proto::ssh_forward::Command },
     ImportSshIdentity { request: u64, path: std::path::PathBuf },
     VaultCreate { passphrase: String },
@@ -311,6 +312,7 @@ pub struct App {
     pub(crate) vault_input_id: u64,
     pub(crate) ssh_editor_request: u64,
     pub(crate) ssh_auth: BTreeMap<PaneId, crate::ssh_auth::Panel>,
+    pub(crate) ssh_host_keys: BTreeMap<PaneId, crate::ssh_host_key::Panel>,
     pub(crate) ssh_forwards: BTreeMap<PaneId, Vec<aster_proto::ssh_forward::ForwardStatus>>,
     pub(crate) ssh_forward_form: Option<crate::ssh_forward_form::ForwardForm>,
     pub(crate) ssh_auth_paste: Option<(u64, PaneId, u64, usize)>,
@@ -388,6 +390,7 @@ impl App {
             vault_input_id: 0,
             ssh_editor_request: 0,
             ssh_auth: BTreeMap::new(),
+            ssh_host_keys: BTreeMap::new(),
             ssh_forwards: BTreeMap::new(),
             ssh_forward_form: None,
             ssh_auth_paste: None,
@@ -1064,6 +1067,7 @@ impl App {
         self.offers.remove(&pane);
         self.prompts.remove(&pane);
         self.ssh_auth.remove(&pane);
+        self.ssh_host_keys.remove(&pane);
         self.ssh_forwards.remove(&pane);
         self.ssh_forward_form.take_if(|form| form.pane == pane);
         self.ssh_auth_paste.take_if(|(_, target, _, _)| *target == pane);
@@ -2097,6 +2101,7 @@ impl App {
         p.command_started = None;
         p.queued.clear();
         self.ssh_auth.remove(&pane);
+        self.ssh_host_keys.remove(&pane);
         self.ssh_forwards.remove(&pane);
         self.ssh_forward_form.take_if(|form| form.pane == pane);
         self.offers.remove(&pane);
@@ -3247,7 +3252,7 @@ impl App {
             self.non_keyboard_shortcut(chord);
             return;
         }
-        if self.ssh_auth.contains_key(&pane) {
+        if self.ssh_auth.contains_key(&pane) || self.ssh_host_keys.contains_key(&pane) {
             if vertical { self.ssh_auth_wheel(pane, self.pane_terminal_rect(pane, rect), dy); }
             return;
         }
@@ -3356,6 +3361,7 @@ impl App {
         p.command_started = None;
         p.ssh_connecting = false;
         self.ssh_auth.remove(&pane);
+        self.ssh_host_keys.retain(|id, panel| *id != pane || panel.changed());
         self.ssh_forwards.remove(&pane);
         self.ssh_forward_form.take_if(|form| form.pane == pane);
         if self.overlay.as_ref().is_some_and(|overlay| overlay.kind == OverlayKind::SshPorts(pane)) { self.overlay = None; }
