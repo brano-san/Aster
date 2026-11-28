@@ -32,6 +32,15 @@ pub enum RightClick {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+pub enum ClipboardWrite {
+    #[default]
+    Allow,
+    Ask,
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum LinkModifier {
     #[default]
     None,
@@ -200,6 +209,7 @@ pub struct Terminal {
     pub paste_newlines_as_spaces: bool,
     pub warn_on_multiline_paste: bool,
     pub large_paste_warning_kib: u32,
+    pub clipboard_write: ClipboardWrite,
     pub sudo_passwords: bool,
     pub bell: Bell,
     pub bell_attention: bool,
@@ -252,6 +262,7 @@ impl Default for Terminal {
             paste_newlines_as_spaces: false,
             warn_on_multiline_paste: true,
             large_paste_warning_kib: 5,
+            clipboard_write: ClipboardWrite::Allow,
             sudo_passwords: true,
             bell: Bell::Visual,
             bell_attention: true,

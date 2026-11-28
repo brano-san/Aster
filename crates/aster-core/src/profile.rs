@@ -31,6 +31,7 @@ pub struct ProfileDefaults {
     pub color: Option<String>,
     pub keep_tab_title: Option<bool>,
     pub clear_after_connect: Option<bool>,
+    pub clipboard_write: Option<crate::config::ClipboardWrite>,
     pub stream: Option<Stream>,
     pub on_exit: Option<OnExit>,
     pub ssh_options: Option<SshOptions>,
@@ -175,6 +176,8 @@ pub struct Profile {
     pub keep_tab_title: Option<bool>,
     #[serde(rename = "clear-after-connect", skip_serializing_if = "Option::is_none")]
     pub clear_after_connect: Option<bool>,
+    #[serde(rename = "clipboard-write", skip_serializing_if = "Option::is_none")]
+    pub clipboard_write: Option<crate::config::ClipboardWrite>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,6 +251,7 @@ impl Profile {
         fill(&mut self.color, &defaults.color);
         fill(&mut self.keep_tab_title, &defaults.keep_tab_title);
         fill(&mut self.clear_after_connect, &defaults.clear_after_connect);
+        fill(&mut self.clipboard_write, &defaults.clipboard_write);
         if let Some(stream) = &defaults.stream {
             self.stream.get_or_insert_default().inherit(stream);
         }

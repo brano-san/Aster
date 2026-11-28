@@ -21,7 +21,7 @@ type Choices = Vec<(String, String)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
-    Name, Group, Icon, Color, Scheme, Exit, Hidden, KeepTitle, ClearAfterConnect, Command, Cwd, Admin, Env, Destination, User, Port,
+    Name, Group, Icon, Color, Scheme, Exit, Hidden, KeepTitle, ClearAfterConnect, ClipboardWrite, Command, Cwd, Admin, Env, Destination, User, Port,
     Identity, Keepalive, Count, Timeout, Banner, Remember, X11, Term, Device, Speed, Bits, Parity,
     Stop, Flow, Slow, Address, Input, Output, InLines, OutLines, Backspace, Expect, Send, Regex, Optional,
     ProxyMethod, ProxyTarget, Auth, Password, SetPassword, ForgetPassword, BrowseKey, ImportKey, VaultKey,
@@ -36,6 +36,7 @@ impl Field {
             Self::Name => t("Name"), Self::Group => t("Group"), Self::Color => t("Color"),
             Self::Icon => t("Icon"), Self::KeepTitle => t("Ignore tab titles from terminal output"),
             Self::ClearAfterConnect => t("Clear the terminal after connecting"),
+            Self::ClipboardWrite => t("Programs may write the clipboard"),
             Self::Scheme => t("Color scheme"), Self::Exit => t("When the session ends"), Self::Hidden => t("Hidden"),
             Self::Command => t("Command line"), Self::Cwd => t("Start folder"), Self::Admin => t("Run as administrator"),
             Self::Env => t("Environment (key=value)"), Self::Destination => t("SSH destination"), Self::User => t("User"),
@@ -181,6 +182,7 @@ fn enum_value<T: DeserializeOwned>(value: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(value.into())).ok()
 }
 
+const CLIPBOARD_WRITES: &[(&str, &str)] = &[("allow", "Allow"), ("ask", "Ask"), ("deny", "Deny")];
 const EXITS: &[(&str, &str)] = &[("auto", "Automatic"), ("keep", "Keep open"), ("reconnect", "Reconnect"), ("close", "Close")];
 const INPUTS: &[(&str, &str)] = &[("normal", "Normal"), ("echo", "Local echo"), ("line", "Line"), ("line-hex", "Hex line")];
 const OUTPUTS: &[(&str, &str)] = &[("normal", "Normal"), ("hex", "Hex")];
@@ -209,7 +211,7 @@ impl ProfileEditor {
         let kind = match kind { "ssh" => "ssh", "serial" => "serial", "socket" | "network" => "socket", _ => "local" };
         let p = Profile {
             env: d.env.clone(), cwd: d.cwd.clone(), color: d.color.clone(), scheme: d.scheme.clone(),
-            keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect,
+            keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect, clipboard_write: d.clipboard_write,
             stream: d.stream.clone(), on_exit: d.on_exit.unwrap_or_default(), ssh_options: d.ssh_options.clone(),
             ssh: d.ssh.clone(), socket: d.socket.clone(), admin: d.admin, ..Profile::default()
         };
@@ -239,6 +241,7 @@ impl ProfileEditor {
         if !is_defaults { fields.push(Field::Hidden.toggle(Some(p.hidden), false)); }
         fields.push(Field::KeepTitle.toggle(p.keep_tab_title, true));
         fields.push(Field::ClearAfterConnect.toggle(p.clear_after_connect, true));
+        fields.push(Field::ClipboardWrite.choice(enum_text(p.clipboard_write), options(CLIPBOARD_WRITES, true), false));
         let mut tabs = vec![EditorTab::new("General", fields)];
         match kind {
             "local" => tabs.push(command_tab(&p, is_defaults)),
@@ -557,6 +560,7 @@ impl ProfileEditor {
         }
         d.keep_tab_title = self.flag(Field::KeepTitle);
         d.clear_after_connect = self.flag(Field::ClearAfterConnect);
+        d.clipboard_write = enum_value(self.value(Field::ClipboardWrite));
         d.on_exit = enum_value(self.value(Field::Exit));
         match self.kind {
             "local" => {
@@ -592,7 +596,7 @@ impl ProfileEditor {
         let d = self.attributes()?;
         let mut p = Profile {
             name, group: self.opt(Field::Group), color: d.color, scheme: d.scheme, on_exit: d.on_exit.unwrap_or_default(),
-            icon: self.opt(Field::Icon), keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect,
+            icon: self.opt(Field::Icon), keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect, clipboard_write: d.clipboard_write,
             hidden: self.flag(Field::Hidden) == Some(true), builtin: false, elevated: false, admin: d.admin,
             cwd: d.cwd, env: d.env, stream: d.stream, ssh_options: d.ssh_options, ..self.source.clone()
         };

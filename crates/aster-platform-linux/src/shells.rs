@@ -25,12 +25,16 @@ pub(crate) fn startup(req: &SpawnRequest, args: &mut Vec<String>, env: &mut Vec<
         }
         return None;
     }
-    if !args.iter().all(|arg| matches!(arg.as_str(), "-i" | "-l" | "-il" | "-li" | "--login")) {
+    let fish = shell == "fish";
+    if fish {
+        aster_platform::shell_hooks::interactive_fish_args(args, "")?;
+    } else if !args.iter().all(|arg| matches!(arg.as_str(), "-i" | "-l" | "-il" | "-li" | "--login")) {
         return None;
     }
     let (file, script) = match shell {
         "bash" => ("bashrc", aster_platform::BASH_MARKS),
         "zsh" => (".zshenv", aster_platform::ZSH_MARKS),
+        "fish" => ("marks.fish", aster_platform::FISH_MARKS),
         _ => return None,
     };
     let prefix = std::env::temp_dir().join("aster-shell-XXXXXX");
@@ -45,7 +49,9 @@ pub(crate) fn startup(req: &SpawnRequest, args: &mut Vec<String>, env: &mut Vec<
         tracing::warn!("could not prepare shell integration: {error}");
         return None;
     }
-    if shell == "bash" {
+    if fish {
+        *args = aster_platform::shell_hooks::interactive_fish_args(args, startup.file.to_str()?)?;
+    } else if shell == "bash" {
         let path = startup.file.to_str()?.to_owned();
         let login = args.iter().any(|arg| arg != "-i");
         if login {

@@ -11,6 +11,7 @@ pub const PREVIEW_LINES: usize = 8;
 pub(crate) enum PasteReason {
     Multiline,
     Large,
+    Clipboard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +19,9 @@ pub(crate) enum PasteButton {
     Paste,
     OneLine,
     Cancel,
+    Allow,
+    AllowPane,
+    Deny,
 }
 
 impl PasteButton {
@@ -26,12 +30,15 @@ impl PasteButton {
             Self::Paste => t("Paste"),
             Self::OneLine => t("Paste as one line"),
             Self::Cancel => t("Cancel"),
+            Self::Allow => t("Allow"),
+            Self::AllowPane => t("Always for this pane"),
+            Self::Deny => t("Deny"),
         }
     }
 
     fn width(self) -> f32 {
         match self {
-            Self::OneLine => 150.0,
+            Self::OneLine | Self::AllowPane => 150.0,
             _ => 96.0,
         }
     }
@@ -44,6 +51,7 @@ pub struct PasteConfirm {
     pub button: usize,
     pub(crate) reason: PasteReason,
     pub(crate) buttons: &'static [PasteButton],
+    pub(crate) source: Option<(crate::panes::PaneId, String)>,
     line_count: usize,
     preview: Vec<String>,
 }
@@ -57,6 +65,7 @@ impl PasteConfirm {
         match self.reason {
             PasteReason::Multiline => tn("Paste {n} line?|Paste {n} lines?", self.line_count as u64),
             PasteReason::Large => t("Paste a large amount of text?").to_owned(),
+            PasteReason::Clipboard => tf("{pane} wants to write to the clipboard", &[("pane", self.source.as_ref().map_or("", |(_, name)| name.as_str()))]),
         }
     }
 
@@ -74,6 +83,25 @@ impl PasteConfirm {
     pub(crate) fn remaining_lines(&self) -> usize {
         self.line_count.saturating_sub(PREVIEW_LINES)
     }
+}
+
+fn visible_control(c: char) -> char {
+    match c {
+        '\t' => c,
+        '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}'),
+        '\u{7f}' => '\u{2421}',
+        c if c.is_control() => '\u{fffd}',
+        c => c,
+    }
+}
+
+fn preview(text: &str) -> (Vec<String>, usize) {
+    let mut lines = paste_lines(text.trim_end_matches(['\r', '\n', ' ', '\t']));
+    let preview = lines.by_ref().take(PREVIEW_LINES).map(|line| {
+        line.char_indices().nth(1024).map_or(line, |(end, _)| &line[..end]).chars().map(visible_control).collect()
+    }).collect::<Vec<_>>();
+    let line_count = (preview.len() + lines.count()).max(1);
+    (preview, line_count)
 }
 
 fn line_count(text: &str) -> usize {
@@ -120,7 +148,7 @@ pub fn geometry(content: Rect, s: f32, line_h: f32, confirm: &PasteConfirm) -> P
     let w = (560.0 * s).min(content.w - 32.0 * s).max(220.0 * s).round();
     let pad = (16.0 * s).round();
     let title_h = (28.0 * s).round();
-    let details_h = if confirm.reason == PasteReason::Large { (20.0 * s).round() } else { 0.0 };
+    let details_h = if confirm.reason != PasteReason::Multiline { (20.0 * s).round() } else { 0.0 };
     let preview_h = (shown as f32 * line_h + 16.0 * s).round();
     let button_h = (32.0 * s).round();
     let h = pad + title_h + details_h + (8.0 * s).round() + preview_h + pad + button_h + pad;
@@ -158,13 +186,16 @@ impl App {
 
     pub(crate) fn ask_paste(&mut self, text: String, reason: PasteReason) {
         use PasteButton::{Cancel, OneLine, Paste};
-        let mut lines = paste_lines(text.trim_end_matches(['\r', '\n', ' ', '\t']));
-        let preview = lines.by_ref().take(PREVIEW_LINES).map(|line| {
-            line.char_indices().nth(1024).map_or(line, |(end, _)| &line[..end]).to_owned()
-        }).collect::<Vec<_>>();
-        let line_count = (preview.len() + lines.count()).max(1);
+        let (preview, line_count) = preview(&text);
         let buttons: &[_] = if line_count > 1 { &[Paste, OneLine, Cancel] } else { &[Paste, Cancel] };
-        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, line_count, preview });
+        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, source: None, line_count, preview });
+        self.dirty = true;
+    }
+
+    pub(crate) fn ask_clipboard_write(&mut self, pane: crate::panes::PaneId, name: String, text: String) {
+        use PasteButton::{Allow, AllowPane, Deny};
+        let (preview, line_count) = preview(&text);
+        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason: PasteReason::Clipboard, buttons: &[Allow, AllowPane, Deny], source: Some((pane, name)), line_count, preview });
         self.dirty = true;
     }
 
@@ -179,15 +210,24 @@ impl App {
         match button {
             PasteButton::Paste => self.paste_now(&c.text),
             PasteButton::OneLine => self.paste_now(&one_line(&c.text)),
-            PasteButton::Cancel => {}
+            PasteButton::Cancel | PasteButton::Deny => {}
+            PasteButton::Allow | PasteButton::AllowPane => {
+                if let Some((pane, _)) = c.source {
+                    self.allow_clipboard_write(pane, c.text, button == PasteButton::AllowPane);
+                }
+            }
         }
+        self.show_next_clipboard_write();
     }
 
     pub(crate) fn paste_key(&mut self, key: Key) {
         let Some(c) = self.paste_confirm.as_mut() else { return };
         self.dirty = true;
         match key {
-            Key::Escape => self.finish_paste(PasteButton::Cancel),
+            Key::Escape => {
+                let button = if c.reason == PasteReason::Clipboard { PasteButton::Deny } else { PasteButton::Cancel };
+                self.finish_paste(button);
+            }
             Key::Enter | Key::Space => {
                 let b = c.buttons[c.button];
                 self.finish_paste(b);
@@ -205,7 +245,7 @@ impl App {
             let button = confirm.buttons[i];
             self.finish_paste(button);
         } else if !geo.frame.contains(x, y) {
-            self.finish_paste(PasteButton::Cancel);
+            self.finish_paste(if confirm.reason == PasteReason::Clipboard { PasteButton::Deny } else { PasteButton::Cancel });
         }
     }
 }

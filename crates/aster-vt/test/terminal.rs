@@ -488,3 +488,136 @@ fn progress_reports_set_and_clear_the_state_and_count_as_output() {
     t.feed(b"\x1b]9;9;C:/work\x07");
     assert_eq!(t.progress(), None);
 }
+
+
+struct GraphemeCase {
+    text: &'static str,
+    cols: &'static [usize],
+    cursor: usize,
+}
+
+const GRAPHEME_CASES: &[GraphemeCase] = &[
+    GraphemeCase { text: "\u{263a}\u{fe0e}", cols: &[0, 0], cursor: 1 },
+    GraphemeCase { text: "\u{263a}\u{fe0f}", cols: &[0, 0], cursor: 1 },
+    GraphemeCase { text: "\u{2764}\u{fe0f}", cols: &[0, 0], cursor: 1 },
+    GraphemeCase { text: "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", cols: &[0, 0, 2, 2, 4], cursor: 6 },
+    GraphemeCase { text: "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}", cols: &[0, 0, 0, 1], cursor: 3 },
+    GraphemeCase { text: "\u{1f44d}\u{1f3fd}", cols: &[0, 2], cursor: 4 },
+    GraphemeCase { text: "e\u{301}", cols: &[0, 0], cursor: 1 },
+    GraphemeCase { text: "\u{1100}\u{1161}\u{11a8}", cols: &[0, 0, 0], cursor: 2 },
+    GraphemeCase { text: "\u{915}\u{94d}\u{937}\u{93f}", cols: &[0, 0, 1, 2], cursor: 3 },
+    GraphemeCase { text: "\u{6f22}\u{5b57}", cols: &[0, 2], cursor: 4 },
+    GraphemeCase { text: "\u{ff21}", cols: &[0], cursor: 2 },
+    GraphemeCase { text: "\u{1f1eb}\u{1f1ee}", cols: &[0, 1], cursor: 2 },
+];
+
+fn grapheme_line(t: &Terminal, line: usize) -> (String, Vec<usize>) {
+    let (text, cols) = t.line_text(line);
+    let keep = text.trim_end_matches(' ').chars().count();
+    (text.chars().take(keep).collect(), cols[..keep].to_vec())
+}
+
+fn recorded(cols: usize, rows: usize, bytes: &[u8]) -> Terminal {
+    let (mut t, _) = term(cols, rows);
+    assert!(t.enable_fixture_recording());
+    t.feed(bytes);
+    t
+}
+
+fn assert_same_grid_for_every_chunking(t: &Terminal, name: &str) {
+    let fixture = t.capture_fixture().unwrap();
+    for chunking in crate::fixture::Chunking::ALL {
+        fixture.verify(chunking).unwrap_or_else(|err| panic!("{name:?}, {chunking:?}: {err}"));
+    }
+}
+
+#[test]
+fn grapheme_cells_cursor_and_text_mapping_stay_consistent() {
+    for case in GRAPHEME_CASES {
+        let t = recorded(10, 3, case.text.as_bytes());
+        let (text, cols) = grapheme_line(&t, 0);
+        assert_eq!(text, case.text, "{:?}", case.text);
+        assert_eq!(cols, case.cols, "{:?}", case.text);
+        assert_eq!(t.cursor().col, case.cursor, "{:?}", case.text);
+        assert_same_grid_for_every_chunking(&t, case.text);
+    }
+}
+
+#[test]
+fn grapheme_selection_copies_the_original_text() {
+    for case in GRAPHEME_CASES {
+        let (mut t, _) = term(10, 3);
+        t.feed(format!("a{}b", case.text).as_bytes());
+        t.select_all();
+        assert_eq!(t.selection_text().unwrap().trim_end(), format!("a{}b", case.text), "{:?}", case.text);
+    }
+}
+
+#[test]
+fn every_grapheme_case_survives_splits_inside_its_bytes() {
+    let all: String = GRAPHEME_CASES.iter().map(|case| case.text).collect::<Vec<_>>().join(" ");
+    let t = recorded(12, 8, all.as_bytes());
+    assert_same_grid_for_every_chunking(&t, "all cases");
+}
+
+#[test]
+fn a_wide_character_that_does_not_fit_wraps_and_leaves_a_spacer() {
+    let t = recorded(5, 3, "abcd\u{6f22}".as_bytes());
+    assert_eq!(grapheme_line(&t, 0), ("abcd".to_owned(), vec![0, 1, 2, 3]));
+    assert_eq!(grapheme_line(&t, 1), ("\u{6f22}".to_owned(), vec![0]));
+    assert_eq!((t.cursor().line, t.cursor().col), (1, 2));
+    assert_same_grid_for_every_chunking(&t, "wrap");
+    let mut t = t;
+    t.select_all();
+    assert_eq!(t.selection_text().unwrap().trim_end(), "abcd\u{6f22}");
+}
+
+#[test]
+fn a_wide_character_written_into_the_last_two_columns_stays_on_the_row() {
+    let t = recorded(5, 3, "abc\u{6f22}".as_bytes());
+    assert_eq!(grapheme_line(&t, 0), ("abc\u{6f22}".to_owned(), vec![0, 1, 2, 3]));
+    assert_eq!(grapheme_line(&t, 1), (String::new(), vec![]));
+    assert_same_grid_for_every_chunking(&t, "last two columns");
+}
+
+fn finished(events: &Arc<Mutex<Vec<VtEvent>>>) -> Vec<Option<i32>> {
+    events.lock().unwrap().iter().filter_map(|event| if let VtEvent::CommandFinished { code, .. } = event { Some(*code) } else { None }).collect()
+}
+
+#[test]
+fn a_non_numeric_exit_code_finishes_the_command_with_an_unknown_status() {
+    let (mut terminal, events) = term(20, 6);
+    terminal.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07out\r\n\x1b]133;D;oops\x07\x1b]133;A\x07$ ");
+    assert_eq!(finished(&events), [None]);
+    assert!(!terminal.shell_command_running());
+    let history = terminal.command_history();
+    assert_eq!(history.len(), 1);
+    assert_eq!((history[0].command.as_str(), history[0].status), ("run", None));
+}
+
+#[test]
+fn stray_marks_are_ignored_without_corrupting_command_ranges() {
+    let (mut terminal, events) = term(20, 12);
+    terminal.feed(b"\x1b]133;D;3\x07");
+    assert!(finished(&events).is_empty());
+    terminal.feed(b"\x1b]133;A\x07$ \x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07first\r\n\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07");
+    terminal.feed(b"\x1b]133;A\x07$ \x1b]133;C\x07second\r\n\x1b]133;D;1\x07\x1b]133;A\x07$ ");
+    assert_eq!(finished(&events), [Some(0), Some(1)]);
+    let history = terminal.command_history();
+    assert_eq!(history.iter().map(|c| (c.command.as_str(), c.status)).collect::<Vec<_>>(), [("", Some(1)), ("one", Some(0))]);
+    assert_eq!(terminal.command_output(history[1].id).as_deref(), Some("first\n"));
+    assert_eq!(terminal.command_output(history[0].id).as_deref(), Some("second\n"));
+}
+
+#[test]
+fn a_prompt_without_an_end_mark_drops_the_open_command() {
+    let (mut terminal, events) = term(20, 8);
+    terminal.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07sleep\r\n\x1b]133;C\x07partial\r\n");
+    assert!(terminal.shell_command_running());
+    terminal.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07next\r\n\x1b]133;C\x07done\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+    assert!(!terminal.shell_command_running());
+    assert_eq!(finished(&events), [Some(0)]);
+    let history = terminal.command_history();
+    assert_eq!(history.len(), 1);
+    assert_eq!(terminal.command_output(history[0].id).as_deref(), Some("done\n"));
+}

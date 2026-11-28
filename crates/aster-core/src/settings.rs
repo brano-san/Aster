@@ -111,6 +111,7 @@ pub(crate) const CONFIG_FILE: &str = "Config file";
 const CURSORS: &[(&str, &str)] = &[("block", "Block"), ("beam", "Beam"), ("underline", "Underline")];
 const CURSOR_BLINK_STYLES: &[(&str, &str)] = &[("step", "Step"), ("smooth", "Smooth")];
 const LINK_MODIFIERS: &[(&str, &str)] = &[("none", "None"), ("ctrl", "Ctrl"), ("shift", "Shift")];
+const CLIPBOARD_WRITES: &[(&str, &str)] = &[("allow", "Allow"), ("ask", "Ask"), ("deny", "Deny")];
 const RIGHT_CLICK: &[(&str, &str)] = &[("off", "Nothing"), ("menu", "Context menu"), ("paste", "Paste"), ("clipboard", "Copy or paste")];
 const SCHEME_MODES: &[(&str, &str)] = &[("auto", "Follow the system"), ("dark", "Always dark"), ("light", "Always light")];
 const BACKGROUND_FITS: &[(&str, &str)] = &[("cover", "Cover pane"), ("contain", "Fit inside pane"), ("stretch", "Stretch to pane"), ("tile", "Tile image")];
@@ -164,6 +165,7 @@ pub const SETTINGS: &[Setting] = &[
     item(INPUT, "terminal.trim-whitespace-on-paste", "Trim pasted text", "Remove trailing whitespace from pasted text", Control::Toggle),
     item(INPUT, "terminal.warn-on-multiline-paste", "Confirm multiline paste", "Ask before pasting several lines into a program that would run each one", Control::Toggle),
     item(INPUT, "terminal.large-paste-warning-kib", "Warn when pasting more than", "Kilobytes. 0 turns it off. Applies to single-line text and to bracketed paste too.", Control::Number { min: 0.0, max: 10240.0, step: 1.0 }),
+    item(INPUT, "terminal.clipboard-write", "Programs may write the clipboard", "Applies to OSC 52 clipboard writes, including from SSH sessions. Profiles can override it.", Control::Choice(CLIPBOARD_WRITES)),
     item(INPUT, "terminal.sudo-passwords", "Saved passwords at prompts", "At a sudo or other password prompt, Ctrl+Shift+Enter types a saved password or saves one that worked", Control::Toggle),
     item(INPUT, "terminal.word-separator", "Word separators", "Characters that end a word on double click", Control::Text),
     item(SEARCH, "terminal.search-options.case-sensitive", "Match case", "Search tells upper and lower case apart", Control::Toggle),

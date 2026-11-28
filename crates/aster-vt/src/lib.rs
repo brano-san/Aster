@@ -312,6 +312,10 @@ impl Terminal {
             }
             text.push(cell.c);
             cols.push(col);
+            for &c in cell.zerowidth().unwrap_or_default() {
+                text.push(c);
+                cols.push(col);
+            }
         }
         (text, cols)
     }

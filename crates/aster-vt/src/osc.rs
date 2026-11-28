@@ -67,9 +67,8 @@ pub(crate) fn command_mark(payload: &[u8], saved: bool) -> Option<CommandMark> {
         b"B" => Some(CommandMark::Input),
         b"C" => Some(CommandMark::Output(if saved { fields.next().and_then(saved_command) } else { None })),
         b"D" => {
-            let code = fields.next().filter(|code| !code.is_empty())
-                .map(|code| std::str::from_utf8(code).ok()?.parse().ok());
-            Some(CommandMark::Done(match code { Some(code) => Some(code?), None => None }))
+            let code = fields.next().and_then(|code| std::str::from_utf8(code).ok()?.parse().ok());
+            Some(CommandMark::Done(code))
         }
         _ => None,
     }

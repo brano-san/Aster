@@ -324,6 +324,7 @@ pub struct App {
     pub(crate) list_motion: crate::list_motion::Lists,
     pub(crate) rearrange: Option<crate::rearrange::Rearrange>,
     pub(crate) paste_confirm: Option<crate::paste::PasteConfirm>,
+    pub(crate) clipboard_writes: crate::clipboard_write::ClipboardWrites,
     pub(crate) files: Option<crate::files::FilesPage>,
     pub(crate) transfers: Vec<crate::files::Transfer>,
     pub(crate) sftp_transfers: Option<crate::files::TransfersPanel>,
@@ -462,6 +463,7 @@ impl App {
             list_motion: Default::default(),
             rearrange: None,
             paste_confirm: None,
+            clipboard_writes: Default::default(),
             files: None,
             transfers: Vec::new(),
             sftp_transfers: None,
@@ -1051,6 +1053,7 @@ impl App {
     pub(crate) fn release_pane(&mut self, pane: PaneId) {
         self.clear_command_watch(pane);
         self.forget_output_watch_pane(pane);
+        self.forget_clipboard_writes(pane);
         self.background_launches.retain(|&id| id != pane);
         self.end_file_transfers(pane);
         self.last_dirs.remove(&pane);
@@ -3326,7 +3329,7 @@ impl App {
                     }
                 }
                 VtEvent::Bell => self.ring(pane),
-                VtEvent::Clipboard(text) => self.effects.push(Effect::SetClipboard(text)),
+                VtEvent::Clipboard(text) => self.program_clipboard_write(pane, text),
                 VtEvent::CommandStarted { .. } => self.shell_command_started(pane),
                 VtEvent::CommandFinished { code, output_seq } => self.shell_command_finished(pane, code, output_seq),
             }

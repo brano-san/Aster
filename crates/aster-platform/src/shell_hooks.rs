@@ -28,3 +28,29 @@ pub fn interactive_powershell_args(args: &[String]) -> Option<Vec<String>> {
     args.extend(["-EncodedCommand".into(), encode_powershell_command(POWERSHELL_MARKS)]);
     Some(args)
 }
+
+pub fn fish_quote(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    for c in text.chars() {
+        if matches!(c, '\'' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+pub fn interactive_fish_args(args: &[String], script: &str) -> Option<Vec<String>> {
+    if !args.iter().all(|arg| matches!(arg.as_str(), "-i" | "-l" | "-il" | "-li" | "--login" | "--interactive")) {
+        return None;
+    }
+    let mut args = args.to_vec();
+    args.extend(["--init-command".into(), format!("source {}", fish_quote(script))]);
+    Some(args)
+}
+
+#[cfg(test)]
+#[path = "../test/shell_hooks.rs"]
+mod tests;
