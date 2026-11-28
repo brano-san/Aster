@@ -3728,6 +3728,7 @@ impl App {
             let r = Rect::new(geo.frame.x, geo.input.bottom(), geo.frame.w, geo.frame.bottom() - geo.input.bottom());
             let message = match o.kind {
                 OverlayKind::WorkspaceName { .. } => t("Choose a unique workspace name"),
+                OverlayKind::SnapshotName => t("An existing snapshot with this name is replaced"),
                 OverlayKind::SerialSpeed(_) => t("Enter a speed from 50 to 4000000 baud"),
                 OverlayKind::SshPorts(pane) if !self.ssh_forwards.get(&pane).is_some_and(|items| !items.is_empty()) => t("No SSH port forwards"),
                 kind if kind.searches_output() => self.session_search_status(),

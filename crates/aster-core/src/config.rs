@@ -225,6 +225,7 @@ pub struct Terminal {
     pub identification: Identification,
     pub search_options: SearchOptions,
     pub recover_tabs: bool,
+    pub remember_closed_tabs: bool,
     pub persistent_sessions: bool,
     pub open_on_start: bool,
     pub confirm_close: bool,
@@ -277,6 +278,7 @@ impl Default for Terminal {
             identification: Identification::Aster,
             search_options: SearchOptions::default(),
             recover_tabs: true,
+            remember_closed_tabs: false,
             persistent_sessions: false,
             open_on_start: true,
             confirm_close: true,
@@ -464,11 +466,13 @@ pub struct Updates {
 pub struct Picker {
     pub show_builtin_profiles: bool,
     pub quick_connect: crate::quick_connect::Provider,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub new_tab_menu: Vec<String>,
 }
 
 impl Default for Picker {
     fn default() -> Self {
-        Self { show_builtin_profiles: true, quick_connect: crate::quick_connect::Provider::default() }
+        Self { show_builtin_profiles: true, quick_connect: crate::quick_connect::Provider::default(), new_tab_menu: Vec::new() }
     }
 }
 
@@ -558,6 +562,8 @@ pub struct Config {
     pub highlights: Vec<crate::highlights::HighlightRule>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub macros: Vec<crate::macros::Macro>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<crate::snapshots::WindowSnapshot>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -603,6 +609,7 @@ impl Default for Config {
             included: Vec::new(),
             highlights: Vec::new(),
             macros: Vec::new(),
+            snapshots: Vec::new(),
             terminal,
             appearance,
             colors: Colors::default(),

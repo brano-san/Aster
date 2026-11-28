@@ -6,6 +6,7 @@ use crate::overlay::{Pick, CLEAR_RECENT, MANAGE};
 use crate::profile::Profile;
 
 pub const RECENT: &str = "recent:";
+pub(crate) const MORE_PROFILES: &str = "more-profiles:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProfileSection {
@@ -172,6 +173,9 @@ impl App {
 
     pub(crate) fn filtered_profile_picks(&self, filter: ProfileFilter<'_>) -> Vec<Pick> {
         let visible = |p: &Profile| self.config.profile_in_picker(p) && filter.includes(p, &self.config);
+        if matches!(filter, ProfileFilter::TabMenu) && !self.config.picker.new_tab_menu.is_empty() {
+            return self.custom_tab_menu(&visible);
+        }
         let mut picks = Vec::new();
         let recent: Vec<&Profile> = self.recent.iter().filter_map(|id| self.profiles.iter().find(|p| &p.id == id && visible(p))).take(self.config.terminal.recent_profiles).collect();
         for p in &recent {
@@ -195,6 +199,24 @@ impl App {
         if matches!(filter, ProfileFilter::All) {
             picks.push(Pick { label: t("Manage profiles").to_owned(), value: MANAGE.into(), rank: 9, badge: "\u{2699}".into(), ..Pick::default() });
         }
+        picks
+    }
+
+    fn custom_tab_menu(&self, visible: &dyn Fn(&Profile) -> bool) -> Vec<Pick> {
+        let mut picks: Vec<Pick> = Vec::new();
+        for entry in &self.config.picker.new_tab_menu {
+            let chosen: Vec<&Profile> = match entry.strip_prefix("group:") {
+                Some(group) => self.profiles.iter().filter(|p| visible(p) && p.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(group.trim()))).collect(),
+                None => self.profiles.iter().filter(|p| visible(p) && (p.id == *entry || p.name.eq_ignore_ascii_case(entry.trim()))).take(1).collect(),
+            };
+            let group = entry.strip_prefix("group:").map(str::trim).unwrap_or_default().to_owned();
+            for profile in chosen {
+                if !picks.iter().any(|pick| pick.value == profile.id) {
+                    picks.push(pick(&crate::profile::effective(profile, &self.config), group.clone(), 1, profile.id.clone()));
+                }
+            }
+        }
+        picks.push(Pick { label: t("More profiles…").to_owned(), value: MORE_PROFILES.into(), rank: 9, ..Pick::default() });
         picks
     }
 

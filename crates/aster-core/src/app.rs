@@ -25,7 +25,7 @@ pub type ChildrenProbe = Arc<dyn Fn(u32) -> Vec<String> + Send + Sync>;
 pub use crate::cursor_motion::BLINK;
 const BELL_FLASH: Duration = Duration::from_millis(150);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
-const CLOSED_TABS: usize = 10;
+pub(crate) const CLOSED_TABS: usize = 10;
 pub(crate) const SETTINGS_PANE: PaneId = PaneId::MAX;
 
 pub const TAB_COLORS: [(&str, &str); 9] = [("No color", ""), ("Red", "#E5534B"), ("Orange", "#E0823D"), ("Yellow", "#D4B13B"), ("Green", "#57AB5A"), ("Teal", "#39B6A8"), ("Blue", "#4C8DF6"), ("Purple", "#9D6CE0"), ("Pink", "#D9619F")];
@@ -1683,6 +1683,7 @@ impl App {
             NotifyCommand => self.toggle_command_watch(),
             NotifyOutput => self.toggle_output_watch(),
             TerminalInspector => self.open_inspector(),
+            SaveWindowSnapshot => self.ask_snapshot_name(),
             RunMacro(index) => self.run_macro(index),
             NewPrivateTab => self.open_private_tab(),
             ToggleFloating => self.toggle_floating(),
@@ -1883,7 +1884,7 @@ impl App {
             OverlayKind::SessionSearch | OverlayKind::CommandOutput(..) => Vec::new(),
             OverlayKind::CommandHistory(pane) => self.command_history_picks(pane),
             OverlayKind::Workspaces => self.workspace_picks(),
-            OverlayKind::WorkspaceName { .. } => Vec::new(),
+            OverlayKind::WorkspaceName { .. } | OverlayKind::SnapshotName => Vec::new(),
             OverlayKind::Profiles => self.profile_picks(),
             OverlayKind::TabProfiles => self.filtered_profile_picks(crate::picker::ProfileFilter::TabMenu),
             OverlayKind::PaneProfile(_) => self.filtered_profile_picks(crate::picker::ProfileFilter::SinglePane),
@@ -1931,6 +1932,9 @@ impl App {
         if let OverlayKind::WorkspaceName { rename } = kind {
             return self.submit_workspace_name(rename, &value);
         }
+        if kind == OverlayKind::SnapshotName {
+            return self.save_snapshot(&value);
+        }
         self.overlay = None;
         self.dirty = true;
         match kind {
@@ -1938,7 +1942,7 @@ impl App {
             OverlayKind::ProfileTemplates => self.edit_profile_template(&value),
             OverlayKind::SshKeys(_) => self.choose_ssh_key(value),
             OverlayKind::SshPorts(_) => {}
-            OverlayKind::SessionSearch | OverlayKind::CommandOutput(..) | OverlayKind::WorkspaceName { .. } => {}
+            OverlayKind::SessionSearch | OverlayKind::CommandOutput(..) | OverlayKind::WorkspaceName { .. } | OverlayKind::SnapshotName => {}
             OverlayKind::CommandHistory(pane) => self.search_command_output(pane, &value),
             OverlayKind::Workspaces => self.choose_workspace(&value),
             OverlayKind::ProfileIcons => self.set_profile_icon(value),
@@ -1956,7 +1960,7 @@ impl App {
                 self.choose_tab_pick(&value);
             }
             OverlayKind::Commands => {
-                if self.choose_tab_pick(&value) || self.choose_snippet(&value) || self.choose_macro(&value) {
+                if self.choose_tab_pick(&value) || self.choose_snippet(&value) || self.choose_macro(&value) || self.choose_snapshot(&value) {
                     return;
                 }
                 if let Some(a) = Action::from_id(&value) {
@@ -1974,6 +1978,7 @@ impl App {
             }
             OverlayKind::Profiles if value == crate::overlay::MANAGE => self.run(Action::ManageProfiles),
             OverlayKind::Profiles if value == crate::overlay::CLEAR_RECENT => self.run(Action::ClearRecentProfiles),
+            OverlayKind::TabProfiles if value == crate::picker::MORE_PROFILES => self.open_overlay(OverlayKind::Profiles),
             OverlayKind::Profiles | OverlayKind::TabProfiles => {
                 self.open_profile_by_id(value.strip_prefix(crate::picker::RECENT).unwrap_or(&value));
             }

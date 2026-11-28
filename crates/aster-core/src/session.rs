@@ -24,6 +24,8 @@ pub struct WindowState {
     pub workspace: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workspaces: Vec<WorkspaceState>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<TabState>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -161,7 +163,7 @@ impl App {
         }
     }
 
-    fn capture_layout(&self, node: &Node, layout_id: &str, config: &mut crate::config::Config) -> Option<ProfileLayout> {
+    pub(crate) fn capture_layout(&self, node: &Node, layout_id: &str, config: &mut crate::config::Config) -> Option<ProfileLayout> {
         Some(match node {
             Node::Leaf(id) => {
                 let pane = self.panes.get(id)?;
@@ -279,7 +281,8 @@ impl App {
         let workspaces = self.workspaces.iter().map(|workspace| {
             self.capture_workspace(workspace.name.as_deref(), &workspace.tabs, workspace.active, checkpoint)
         }).collect();
-        WindowState { tabs: workspace.tabs, active: workspace.active, workspace: workspace.name, workspaces }
+        let closed = if !checkpoint && self.config.terminal.remember_closed_tabs { self.closed_tabs.clone() } else { Vec::new() };
+        WindowState { tabs: workspace.tabs, active: workspace.active, workspace: workspace.name, workspaces, closed }
     }
 
     fn capture_workspace(&self, name: Option<&str>, tabs: &[Tab], active: usize, checkpoint: bool) -> WorkspaceState {
@@ -330,6 +333,9 @@ impl App {
         self.tabs = tabs;
         self.active = active;
         self.workspace.clone_from(&state.workspace);
+        if self.config.terminal.remember_closed_tabs && self.closed_tabs.is_empty() {
+            self.closed_tabs = state.closed.iter().rev().take(crate::app::CLOSED_TABS).rev().cloned().collect();
+        }
         for workspace in &state.workspaces {
             let (tabs, active) = self.restore_tabs(Vec::new(), &workspace.tabs, workspace.active);
             self.workspaces.push(crate::workspaces::Workspace { name: workspace.name.clone(), tabs, active, ..Default::default() });

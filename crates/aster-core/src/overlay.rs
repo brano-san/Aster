@@ -12,6 +12,7 @@ pub enum OverlayKind {
     SessionSearch,
     Workspaces,
     WorkspaceName { rename: bool },
+    SnapshotName,
     CommandHistory(PaneId),
     CommandOutput(PaneId, u64),
     Profiles,
@@ -128,6 +129,7 @@ impl Overlay {
             OverlayKind::SessionSearch => t("Find in open sessions"),
             OverlayKind::Workspaces => t("Select a workspace"),
             OverlayKind::WorkspaceName { .. } => t("Enter a workspace name"),
+            OverlayKind::SnapshotName => crate::snapshots::name_placeholder(),
             OverlayKind::CommandHistory(_) => t("Find a command"),
             OverlayKind::CommandOutput(..) => t("Find in this command’s output"),
             OverlayKind::Profiles => t("Select a profile or enter an address"),
@@ -147,13 +149,13 @@ impl Overlay {
     fn refilter(&mut self) {
         self.scroll_offset = None;
         self.items.truncate(self.base);
-        if let OverlayKind::WorkspaceName { rename } = self.kind {
+        if let Some(rename) = match self.kind { OverlayKind::WorkspaceName { rename } => Some(Some(rename)), OverlayKind::SnapshotName => Some(None), _ => None } {
             let name = self.query.trim();
             self.shown.clear();
             self.selected = 0;
             self.scroll = 0;
             if !name.is_empty() {
-                let label = t(if rename { "Rename workspace" } else { "Create workspace" });
+                let label = t(match rename { Some(true) => "Rename workspace", Some(false) => "Create workspace", None => "Save window snapshot" });
                 self.shown.push((self.items.len(), Vec::new()));
                 self.items.push(Pick { label: label.into(), value: name.into(), ..Pick::default() });
             }
@@ -233,6 +235,8 @@ impl Overlay {
             Some(crate::search_sessions::MAX_QUERY_CHARS)
         } else if matches!(self.kind, OverlayKind::WorkspaceName { .. }) {
             Some(crate::workspaces::MAX_NAME_CHARS)
+        } else if self.kind == OverlayKind::SnapshotName {
+            Some(crate::snapshots::MAX_NAME_CHARS)
         } else {
             None
         };

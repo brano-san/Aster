@@ -302,7 +302,7 @@ impl<P: Platform> Handler<P> {
         let saved = load_session::<P>();
         let recent = saved.recent;
         let recent_folders = saved.recent_folders;
-        let pending = if encrypted || config.terminal.recover_tabs || config.terminal.persistent_sessions || crate::update::restarted() { saved.windows } else { Vec::new() };
+        let pending = if encrypted || config.terminal.recover_tabs || config.terminal.persistent_sessions || crate::update::restarted() { saved.windows } else if config.terminal.remember_closed_tabs { closed_only(saved.windows) } else { Vec::new() };
         if !encrypted && config.terminal.persistent_sessions && !capturing() {
             local_spawns.prepare_restore::<P>(pending.clone());
         }
@@ -488,7 +488,7 @@ impl<P: Platform> Handler<P> {
         self.startup_config = None;
         if let Some(config) = config {
             if !config.terminal.recover_tabs && !config.terminal.persistent_sessions && !crate::update::restarted() {
-                self.pending.clear();
+                self.pending = if config.terminal.remember_closed_tabs { closed_only(std::mem::take(&mut self.pending)) } else { Vec::new() };
             }
             if config.terminal.persistent_sessions && !capturing() {
                 self.local_spawns.prepare_restore::<P>(self.pending.clone());
@@ -2126,6 +2126,11 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         for pane in remaining { self.stop_session(id, pane, None); }
         self.checkpoint_session();
     }
+}
+
+pub(crate) fn closed_only(windows: Vec<aster_core::session::WindowState>) -> Vec<aster_core::session::WindowState> {
+    let closed: Vec<_> = windows.into_iter().flat_map(|window| window.closed).collect();
+    if closed.is_empty() { Vec::new() } else { vec![aster_core::session::WindowState { closed, ..Default::default() }] }
 }
 
 #[cfg(test)]

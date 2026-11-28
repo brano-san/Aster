@@ -55,3 +55,10 @@ fn background_wakes_preserve_the_first_request_and_queue_one_window() {
     assert_eq!(Request::decode(&rx.try_recv().unwrap()), Some(next));
     assert!(!queue_background_request(&mut startup, requests));
 }
+
+#[test]
+fn only_closed_tabs_are_kept_from_saved_windows_in_one_window() {
+    use aster_core::session::WindowState;
+    let saved: WindowState = serde_json::from_str(r#"{"tabs":[],"active":0,"closed":[]}"#).unwrap();
+    assert!(closed_only(vec![saved.clone(), saved]).is_empty());
+}

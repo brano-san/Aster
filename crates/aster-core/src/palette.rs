@@ -45,6 +45,7 @@ impl App {
         picks.extend(self.closed_tab_picks());
         picks.extend(self.snippet_picks());
         picks.extend(self.macro_picks());
+        picks.extend(self.snapshot_picks());
         picks.retain(|pick| !self.config.palette.hidden_commands.contains(&pick.value));
         picks
     }
