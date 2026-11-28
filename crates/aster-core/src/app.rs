@@ -53,6 +53,7 @@ pub struct Launch {
     pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
     pub local_environment: Option<Box<crate::environment::LocalEnvironment>>,
+    pub private: bool,
     pub cols: u16,
     pub rows: u16,
 }
@@ -96,6 +97,7 @@ pub enum Effect {
     SaveRawConfig { text: String, expected: Option<String> },
     Restart,
     Open(String),
+    OpenText { name: String, text: String },
     OpenOutputPath { target: String, reported_cwd: Option<String>, initial_cwd: Option<String>, pid: Option<u32>, editor: String },
     SearchSessions(crate::search_sessions::Request),
     OpenLog,
@@ -349,6 +351,7 @@ pub struct App {
     mouse_mods: Mods,
     modifier_gesture: shortcut_input::ModifierGesture,
     pub(crate) closed_tabs: Vec<crate::session::TabState>,
+    pub(crate) command_bookmarks: BTreeMap<PaneId, crate::output_views::Bookmarks>,
     last_tab: Option<PaneId>,
     pub(crate) mru: crate::tabs::MruTabs,
     current_tab: Option<PaneId>,
@@ -491,6 +494,7 @@ impl App {
             mouse_mods: Mods::NONE,
             modifier_gesture: Default::default(),
             closed_tabs: Vec::new(),
+            command_bookmarks: BTreeMap::new(),
             last_tab: None,
             mru: crate::tabs::MruTabs::default(),
             current_tab: None,
@@ -971,7 +975,7 @@ impl App {
         let local_environment = profile.is_local().then(|| Box::new(crate::environment::LocalEnvironment {
             global: self.config.terminal.environment.clone(), profile: profile.env.clone(), refresh: self.config.terminal.refresh_environment, set_comspec: self.config.terminal.set_comspec,
         }));
-        let launch = Launch { delegation: None, local_environment, elevated: profile.elevated, ssh: profile.ssh.clone(), ssh_options: profile.ssh_options.clone().map(Box::new), serial: profile.serial.clone(), socket: profile.socket.clone(), stream: profile.stream.clone(), clear_after_connect: profile.clear_after_connect, command: profile.command.clone(), args, cwd, env, cols: 80, rows: 24 };
+        let launch = Launch { delegation: None, local_environment, elevated: profile.elevated, ssh: profile.ssh.clone(), ssh_options: profile.ssh_options.clone().map(Box::new), serial: profile.serial.clone(), socket: profile.socket.clone(), stream: profile.stream.clone(), clear_after_connect: profile.clear_after_connect, command: profile.command.clone(), args, cwd, env, private: profile.private, cols: 80, rows: 24 };
         self.panes.insert(id, Pane { terminal, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, ssh_connecting: false, reconnect_at: None, generation: 0, queued: Vec::new(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, command_started: None });
         id
     }
@@ -1028,7 +1032,7 @@ impl App {
 
     fn split(&mut self, side: Side) {
         let Some(focus) = self.focused_pane().filter(|p| *p != SETTINGS_PANE) else { return };
-        let profile = self.panes.get(&focus).map(|p| p.source_profile.clone()).or_else(|| self.default_profile());
+        let profile = self.panes.get(&focus).filter(|p| !p.profile.viewer).map(|p| p.source_profile.clone()).or_else(|| self.default_profile());
         if let Some(profile) = profile {
             self.split_with(side, profile);
         }
@@ -1066,6 +1070,7 @@ impl App {
     pub(crate) fn release_pane(&mut self, pane: PaneId) {
         self.clear_command_watch(pane);
         self.forget_output_watch_pane(pane);
+        self.command_bookmarks.remove(&pane);
         self.forget_clipboard_writes(pane);
         self.background_launches.retain(|&id| id != pane);
         self.end_file_transfers(pane);
@@ -1319,6 +1324,10 @@ impl App {
         if let Some(t) = &tab.title {
             return t.clone();
         }
+        if self.panes.get(&tab.focus).is_some_and(|p| p.profile.private && !p.profile.viewer) {
+            let base = self.panes.get(&tab.focus).map(|p| p.title.clone().unwrap_or_else(|| p.profile.name.clone())).unwrap_or_default();
+            return crate::i18n::tf("Private: {title}", &[("title", &base)]);
+        }
         let elevated = self.panes.get(&tab.focus).is_some_and(|p| p.profile.elevated);
         if elevated {
             let base = self.panes.get(&tab.focus).map(|p| p.title.clone().unwrap_or_else(|| p.profile.name.clone())).unwrap_or_default();
@@ -1333,7 +1342,7 @@ impl App {
             return;
         }
         if p.exited.is_some() {
-            if p.task_launch.is_none() { self.close_pane(pane); }
+            if p.task_launch.is_none() && !p.profile.viewer { self.close_pane(pane); }
             return;
         }
         if self.config.terminal.scroll_on_input {
@@ -1646,6 +1655,10 @@ impl App {
             }
             NotifyCommand => self.toggle_command_watch(),
             NotifyOutput => self.toggle_output_watch(),
+            NewPrivateTab => self.open_private_tab(),
+            OpenBufferTab => self.open_buffer_in_tab(),
+            NextBookmark => self.jump_bookmark(false),
+            PreviousBookmark => self.jump_bookmark(true),
             OpenLog => self.effects.push(Effect::OpenLog),
             DiagnosticsReport => self.effects.push(Effect::DiagnosticsReport),
             EditEnvironment => self.edit_environment(),
@@ -1980,6 +1993,17 @@ impl App {
                         self.copy_command_from_history(pane, &value);
                     } else if self.choose_session_match(&value) {
                         self.copy();
+                    }
+                }
+            }
+            Key::Char(c @ ('B' | 'E' | 'O')) if mods.ctrl && !mods.alt && !mods.meta && matches!(o.kind, OverlayKind::CommandHistory(_)) => {
+                self.swallow_chord = Some(key);
+                let kind = o.kind;
+                if let (OverlayKind::CommandHistory(pane), Some(value)) = (kind, o.selected_value()) {
+                    match c {
+                        'B' => self.toggle_command_bookmark(pane, &value),
+                        'E' => self.export_command_markdown(pane, &value),
+                        _ => self.open_command_in_tab(pane, &value),
                     }
                 }
             }

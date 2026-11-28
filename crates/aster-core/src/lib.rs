@@ -39,6 +39,7 @@ mod overlay_list;
 mod panel_motion;
 pub mod notifications;
 mod output_watch;
+pub mod output_views;
 pub mod overlay;
 mod palette;
 mod pane_header;

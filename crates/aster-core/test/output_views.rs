@@ -1,0 +1,126 @@
+use super::*;
+use crate::config::Config;
+use crate::input::{Event, Key, Mods};
+use crate::keymap::Action;
+use crate::overlay::OverlayKind;
+use std::sync::Arc;
+
+fn app() -> (App, PaneId) {
+    let mut a = App::new(Config::default(), vec![Profile::new("local:a", "A", "a.exe", &[])], true, None, Arc::new(|| {}));
+    a.set_viewport(1000, 700, 1.0);
+    a.open_default_tab();
+    a.chrome = a.tab_chrome();
+    let pane = a.focused_pane().unwrap();
+    a.panes.get_mut(&pane).unwrap().pending = None;
+    a.terminal(pane).unwrap().lock().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07make test\r\n\x1b]133;C\x07ok 1\r\nok 2\r\n\x1b]133;D;3\x07\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07a b\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+    a.take_effects();
+    (a, pane)
+}
+
+fn ids(a: &App, pane: PaneId) -> Vec<u64> {
+    a.terminal(pane).unwrap().lock().command_history().into_iter().map(|e| e.id).collect()
+}
+
+const CTRL: Mods = Mods { ctrl: true, shift: false, alt: false, meta: false };
+
+#[test]
+fn markdown_wraps_command_output_and_status_in_a_safe_fence() {
+    assert_eq!(command_markdown("make test", Some(3), "ok 1\nok 2\n"), "```console\n$ make test\nok 1\nok 2\n```\n\nExit code: 3\n");
+    let tricky = command_markdown("", None, "use ```rust\n````\n");
+    assert!(tricky.starts_with("`````console\nuse ```rust\n````\n`````\n"));
+    assert!(!tricky.contains("Exit code"));
+}
+
+#[test]
+fn bookmarks_cycle_in_both_directions() {
+    let marks = [2, 5, 9];
+    assert_eq!(next_bookmark(&marks, None, false), Some(2));
+    assert_eq!(next_bookmark(&marks, None, true), Some(9));
+    assert_eq!(next_bookmark(&marks, Some(5), false), Some(9));
+    assert_eq!(next_bookmark(&marks, Some(9), false), Some(2));
+    assert_eq!(next_bookmark(&marks, Some(2), true), Some(9));
+    assert_eq!(next_bookmark(&[], None, true), None);
+}
+
+#[test]
+fn the_history_overlay_toggles_bookmarks_and_marks_them() {
+    let (mut a, pane) = app();
+    a.run(Action::CommandHistory);
+    assert!(matches!(a.overlay.as_ref().map(|o| o.kind), Some(OverlayKind::CommandHistory(_))));
+    a.on_event(Event::Key { key: Key::Char('B'), mods: CTRL, pressed: true });
+    let o = a.overlay.as_ref().unwrap();
+    assert_eq!(o.items.iter().filter(|p| p.label.starts_with("★ ")).count(), 1);
+    assert_eq!(a.command_bookmarks[&pane].ids.len(), 1);
+    a.on_event(Event::Key { key: Key::Char('B'), mods: CTRL, pressed: true });
+    assert!(a.command_bookmarks[&pane].ids.is_empty());
+}
+
+#[test]
+fn jumping_between_bookmarks_follows_their_order() {
+    let (mut a, pane) = app();
+    let all = ids(&a, pane);
+    for id in &all {
+        a.toggle_command_bookmark(pane, &id.to_string());
+    }
+    a.run(Action::NextBookmark);
+    assert_eq!(a.command_bookmarks[&pane].current, Some(all.iter().copied().min().unwrap()));
+    a.run(Action::NextBookmark);
+    assert_eq!(a.command_bookmarks[&pane].current, Some(all.iter().copied().max().unwrap()));
+    a.run(Action::PreviousBookmark);
+    assert_eq!(a.command_bookmarks[&pane].current, Some(all.iter().copied().min().unwrap()));
+}
+
+#[test]
+fn exporting_a_command_opens_markdown_text() {
+    let (mut a, pane) = app();
+    let id = ids(&a, pane).into_iter().min().unwrap();
+    a.export_command_markdown(pane, &id.to_string());
+    let text = a.take_effects().into_iter().find_map(|e| if let Effect::OpenText { name, text } = e { Some((name, text)) } else { None }).unwrap();
+    assert_eq!(text.0, format!("command-{id}.md"));
+    assert!(text.1.contains("$ make test\nok 1\nok 2\n```"));
+    assert!(text.1.contains("Exit code: 3"));
+}
+
+#[test]
+fn a_viewer_tab_shows_output_ignores_typing_and_is_not_saved() {
+    let (mut a, pane) = app();
+    let id = ids(&a, pane).into_iter().min().unwrap();
+    let tabs = a.tabs.len();
+    a.open_command_in_tab(pane, &id.to_string());
+    assert_eq!(a.tabs.len(), tabs + 1);
+    let viewer = a.focused_pane().unwrap();
+    assert!(a.terminal(viewer).unwrap().lock().buffer_text().contains("ok 2"));
+    a.write(viewer, b"x".to_vec());
+    assert!(a.panes.contains_key(&viewer));
+    assert!(a.take_effects().iter().all(|e| !matches!(e, Effect::Spawn { .. })));
+    assert_eq!(a.snapshot().tabs.len(), tabs);
+}
+
+#[test]
+fn the_whole_buffer_opens_in_a_tab() {
+    let (mut a, _) = app();
+    a.run(Action::OpenBufferTab);
+    let viewer = a.focused_pane().unwrap();
+    let text = a.terminal(viewer).unwrap().lock().buffer_text();
+    assert!(text.contains("make test") && text.contains("a b"));
+}
+
+#[test]
+fn a_private_tab_is_marked_and_left_out_of_the_session() {
+    let (mut a, _) = app();
+    let saved = a.snapshot().tabs.len();
+    a.run(Action::NewPrivateTab);
+    let pane = a.focused_pane().unwrap();
+    assert!(a.panes[&pane].profile.private);
+    assert!(a.tab_title(a.active).starts_with("Private: "));
+    assert_eq!(a.snapshot().tabs.len(), saved);
+    let launch = a.panes[&pane].pending.as_ref().unwrap();
+    assert!(launch.private);
+    a.run(Action::SplitRight);
+    let split = a.focused_pane().unwrap();
+    assert_ne!(split, pane);
+    assert!(a.panes[&split].profile.private);
+    let closed = a.closed_tabs.len();
+    a.run(Action::CloseTab);
+    assert_eq!(a.closed_tabs.len(), closed);
+}

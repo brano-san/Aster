@@ -232,7 +232,7 @@ impl App {
     fn node_state(&self, node: &Node, checkpoint: bool) -> Option<NodeState> {
         Some(match node {
             Node::Leaf(id) => {
-                let pane = self.panes.get(id).filter(|p| !p.profile.hold)?;
+                let pane = self.panes.get(id).filter(|p| !p.profile.hold && !p.profile.private)?;
                 let (cwd, buffer) = if checkpoint {
                     let cwd = pane.terminal.lock().cwd().map(str::to_owned).or_else(|| pane.profile.cwd.clone());
                     (cwd, Vec::new())
@@ -257,7 +257,7 @@ impl App {
 
     fn capture_tab(&self, t: &Tab, checkpoint: bool) -> Option<TabState> {
         let root = self.node_state(&t.root, checkpoint)?;
-        let focus = t.root.panes().into_iter().filter(|id| self.panes.get(id).is_some_and(|pane| !pane.profile.hold))
+        let focus = t.root.panes().into_iter().filter(|id| self.panes.get(id).is_some_and(|pane| !pane.profile.hold && !pane.profile.private))
             .position(|id| id == t.focus).unwrap_or(0);
         Some(TabState { root, focus, title: t.title.clone(), color: t.color.clone(), pinned: t.pinned })
     }

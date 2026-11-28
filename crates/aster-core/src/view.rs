@@ -3741,7 +3741,7 @@ impl App {
                 }
                 let shortcut = if chosen {
                     match o.kind {
-                        OverlayKind::CommandHistory(_) => Some(t("Enter to search · Ctrl+C to copy output")),
+                        OverlayKind::CommandHistory(_) => Some(t("Enter search · Ctrl+C copy · Ctrl+B bookmark · Ctrl+E Markdown · Ctrl+O open in tab")),
                         OverlayKind::CommandOutput(..) => Some(t("Enter to jump · Ctrl+C to copy match")),
                         _ => None,
                     }

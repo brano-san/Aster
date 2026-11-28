@@ -824,7 +824,7 @@ impl<P: Platform> Handler<P> {
             }
             Effect::Spawn { pane, launch, terminal, .. } => {
                 let clear = launch.delegation.is_none() && launch.ssh.is_none() && launch.clear_after_connect == Some(true);
-                let hosted = launch.delegation.is_none() && self.config.terminal.persistent_sessions && launch.local_environment.is_some() && !launch.elevated && !capturing();
+                let hosted = launch.delegation.is_none() && !launch.private && self.config.terminal.persistent_sessions && launch.local_environment.is_some() && !launch.elevated && !capturing();
                 let app = self.windows.get(&id).map(|state| &state.app);
                 if let Some(error) = app.and_then(|app| app.system_ssh_proxy_error(pane)) {
                     if let Some(state) = self.windows.get_mut(&id) {
@@ -982,6 +982,20 @@ impl<P: Platform> Handler<P> {
                 }
             }
             Effect::RevealFile(path) => self.desktop.send(move || P::reveal_file(&path)),
+            Effect::OpenText { name, text } => {
+                let Some(dir) = self.config_path.as_deref().and_then(|p| p.parent()).map(|dir| dir.join("exports")) else { return };
+                let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
+                let path = dir.join(if safe.is_empty() { "export.txt".to_owned() } else { safe });
+                let spawned = std::thread::Builder::new().name("aster-export".into()).spawn(move || {
+                    match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text)) {
+                        Ok(()) => P::open(&path.to_string_lossy()),
+                        Err(error) => tracing::error!("export: {error}"),
+                    }
+                });
+                if let Err(error) = spawned {
+                    tracing::error!("export: {error}");
+                }
+            }
             Effect::DiagnosticsReport => {
                 let Some(path) = self.config_path.as_deref().and_then(|p| p.parent()).map(|dir| dir.join("diagnostics.txt")) else { return };
                 let spawned = std::thread::Builder::new().name("aster-diagnostics".into()).spawn(move || {

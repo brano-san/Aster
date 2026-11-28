@@ -202,6 +202,10 @@ pub struct Profile {
     pub admin: Option<bool>,
     #[serde(skip)]
     pub hold: bool,
+    #[serde(skip)]
+    pub private: bool,
+    #[serde(skip)]
+    pub viewer: bool,
 }
 
 impl Profile {

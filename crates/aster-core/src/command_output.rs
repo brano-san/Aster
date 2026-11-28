@@ -15,6 +15,7 @@ impl App {
             } else {
                 entry.command.split_whitespace().collect::<Vec<_>>().join(" ")
             };
+            let label = if self.is_bookmarked(pane, entry.id) { format!("★ {label}") } else { label };
             let preview = if entry.preview.is_empty() { t("No output").to_owned() } else { entry.preview };
             let hint = if let Some(code) = entry.status { format!("{} {code} · {preview}", t("Exit code")) } else { preview };
             Pick { label, hint, value: number, ..Pick::default() }
