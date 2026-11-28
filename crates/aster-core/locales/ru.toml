@@ -623,6 +623,7 @@
 "Applies to OSC 52 clipboard writes, including from SSH sessions. Profiles can override it." = "Касается записи в буфер обмена через OSC 52, в том числе из SSH-сессий. Профиль может переопределить."
 "{n} line|{n} lines" = "{n} строка|{n} строки|{n} строк"
 "{size} KB" = "{size} КБ"
+"{n} byte|{n} bytes" = "{n} байт|{n} байта|{n} байт"
 "{size} MB" = "{size} МБ"
 "{lines}, {size}" = "{lines}, {size}"
 "and {count} more" = "и ещё {count}"

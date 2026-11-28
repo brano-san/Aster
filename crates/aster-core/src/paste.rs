@@ -74,8 +74,10 @@ impl PasteConfirm {
         let bytes = self.text.len() as f64;
         let size = if bytes >= 1024.0 * 1024.0 {
             tf("{size} MB", &[("size", &format!("{:.1}", bytes / (1024.0 * 1024.0)))])
-        } else {
+        } else if bytes >= 1024.0 {
             tf("{size} KB", &[("size", &format!("{:.1}", bytes / 1024.0))])
+        } else {
+            tn("{n} byte|{n} bytes", self.text.len() as u64)
         };
         tf("{lines}, {size}", &[("lines", &lines), ("size", &size)])
     }
