@@ -11,6 +11,7 @@ const ADD_FORWARD: &str = "add";
 #[derive(Clone, Copy)]
 pub(crate) struct Toolbar {
     pub buttons: [Rect; 3],
+    pub status: Option<Rect>,
 }
 
 impl App {
@@ -29,12 +30,18 @@ impl App {
         let widths = [94.0, 58.0, 64.0].map(|w| w * s * scale);
         let height = (bar.h - 6.0 * s).max(1.0);
         let mut x = bar.right() - widths.iter().sum::<f32>() - 3.0 * gap;
+        let first = x;
         let buttons = widths.map(|width| {
             let button = Rect::new(x, bar.y + 3.0 * s, width, height).snap();
             x += width + gap;
             button
         });
-        Some(Toolbar { buttons })
+        let room = first - gap - (bar.x + title_width);
+        let status = (self.pane_ssh_status(pane).is_some() && room >= 22.0 * s).then(|| {
+            let width = room.min(190.0 * s);
+            Rect::new(first - gap - width, bar.y + 3.0 * s, width, height).snap()
+        });
+        Some(Toolbar { buttons, status })
     }
 
     pub(crate) fn ssh_toolbar_buttons(&self, pane: PaneId) -> [bool; 3] {
@@ -47,6 +54,9 @@ impl App {
     pub(crate) fn ssh_pointer_at(&self, pane: PaneId, rect: Rect, x: f32, y: f32) -> Option<CursorIcon> {
         if self.pane_header(pane, rect).contains(x, y) {
             let toolbar = self.ssh_toolbar(pane, rect)?;
+            if toolbar.status.is_some_and(|status| status.contains(x, y)) {
+                return Some(if self.pane_ssh_status(pane).is_some_and(crate::ssh_status::Status::can_reconnect) { CursorIcon::Hand } else { CursorIcon::Default });
+            }
             let index = toolbar.buttons.iter().position(|button| button.contains(x, y))?;
             return Some(if self.ssh_toolbar_buttons(pane)[index] { CursorIcon::Hand } else { CursorIcon::Default });
         }
@@ -65,6 +75,13 @@ impl App {
     pub(crate) fn ssh_toolbar_click(&mut self, pane: PaneId, rect: Rect, x: f32, y: f32, button: MouseButton) -> bool {
         if button != MouseButton::Left { return false; }
         let Some(toolbar) = self.ssh_toolbar(pane, rect) else { return false };
+        if toolbar.status.is_some_and(|status| status.contains(x, y)) {
+            self.focus_pane(pane);
+            if self.pane_ssh_status(pane).is_some_and(crate::ssh_status::Status::can_reconnect) && self.ssh_toolbar_buttons(pane)[0] {
+                self.reconnect_ssh(pane);
+            }
+            return true;
+        }
         let Some(index) = toolbar.buttons.iter().position(|rect| rect.contains(x, y)) else { return false };
         self.focus_pane(pane);
         if self.ssh_toolbar_buttons(pane)[index] {

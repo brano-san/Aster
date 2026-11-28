@@ -1,0 +1,94 @@
+use super::*;
+use crate::config::Config;
+use crate::profile::{OnExit, Profile};
+use std::sync::Arc;
+
+#[test]
+fn the_tracker_follows_connect_drop_and_reconnect() {
+    let start = Instant::now();
+    let mut tracker = Tracker::default();
+    tracker.connecting(false);
+    assert_eq!(tracker.status, Some(Status::Connecting { attempt: 0 }));
+    tracker.connected(start);
+    assert_eq!(tracker.status.as_ref().map(Status::tone), Some(Tone::Good));
+    let at = start + Duration::from_secs(5);
+    tracker.ended("lost".into(), start, Some(at));
+    assert_eq!(tracker.status, Some(Status::Reconnecting { attempt: 1, at, reason: "lost".into(), ended: start }));
+    tracker.connecting(true);
+    assert_eq!(tracker.status, Some(Status::Connecting { attempt: 1 }));
+    tracker.ended("again".into(), start, Some(at));
+    assert!(matches!(tracker.status, Some(Status::Reconnecting { attempt: 2, .. })));
+    tracker.cancelled();
+    assert_eq!(tracker.status, Some(Status::Disconnected { reason: "again".into(), ended: start }));
+    tracker.connected(start);
+    tracker.ended("x".into(), start, Some(at));
+    assert!(matches!(tracker.status, Some(Status::Reconnecting { attempt: 1, .. })));
+}
+
+#[test]
+fn labels_and_details_describe_each_state() {
+    let now = Instant::now();
+    assert_eq!(Status::Connecting { attempt: 0 }.label(now), "Connecting…");
+    assert_eq!(Status::Connecting { attempt: 2 }.label(now), "Reconnecting… (attempt 2)");
+    assert_eq!(Status::Connected { since: now }.label(now), "Connected");
+    let waiting = Status::Reconnecting { attempt: 2, at: now + Duration::from_millis(4200), reason: "lost".into(), ended: now };
+    assert_eq!(waiting.label(now), "Reconnecting in 5 seconds (attempt 2)");
+    assert_eq!(waiting.details(now).as_deref(), Some("lost · just now"));
+    let down = Status::Disconnected { reason: "refused".into(), ended: now };
+    assert_eq!(down.label(now + Duration::from_secs(120)), "Disconnected");
+    assert_eq!(down.details(now + Duration::from_secs(120)).as_deref(), Some("refused · 2 minutes ago"));
+    assert!(down.can_reconnect() && waiting.can_reconnect());
+    assert!(!Status::Connected { since: now }.can_reconnect());
+    assert_eq!(Status::Connecting { attempt: 0 }.details(now), None);
+}
+
+fn ssh_app(on_exit: OnExit) -> (App, PaneId) {
+    let mut ssh = Profile::new("ssh:box", "Box", "ssh", &[]);
+    ssh.ssh = Some("me@box".into());
+    ssh.on_exit = on_exit;
+    let mut a = App::new(Config::default(), vec![ssh.clone()], true, None, Arc::new(|| {}));
+    a.set_viewport(1000, 700, 1.0);
+    a.open_tab(ssh);
+    a.chrome = a.tab_chrome();
+    let pane = a.focused_pane().unwrap();
+    let launch = a.panes.get_mut(&pane).unwrap().pending.take();
+    a.panes.get_mut(&pane).unwrap().retry_launch = launch.map(Box::new);
+    a.panes.get_mut(&pane).unwrap().ssh_connecting = true;
+    a.ssh_status.entry(pane).or_default().connecting(false);
+    a.take_effects();
+    (a, pane)
+}
+
+#[test]
+fn pane_events_drive_the_status() {
+    let (mut a, pane) = ssh_app(OnExit::Keep);
+    assert_eq!(a.pane_ssh_status(pane), Some(&Status::Connecting { attempt: 0 }));
+    a.set_pane_pid(pane, 42);
+    assert!(matches!(a.pane_ssh_status(pane), Some(Status::Connected { .. })));
+    a.exited(pane, Some(255));
+    assert!(matches!(a.pane_ssh_status(pane), Some(Status::Disconnected { reason, .. }) if reason == "The session ended with code 255"));
+    a.release_pane(pane);
+    assert_eq!(a.pane_ssh_status(pane), None);
+}
+
+#[test]
+fn a_reconnecting_profile_shows_the_countdown_and_a_failed_spawn_shows_its_message() {
+    let (mut a, pane) = ssh_app(OnExit::Reconnect);
+    a.set_pane_pid(pane, 42);
+    a.exited(pane, None);
+    assert!(matches!(a.pane_ssh_status(pane), Some(Status::Reconnecting { attempt: 1, .. })));
+    let (mut a, pane) = ssh_app(OnExit::Keep);
+    a.spawn_failed(pane, "cannot connect to box:22: refused");
+    assert!(matches!(a.pane_ssh_status(pane), Some(Status::Disconnected { reason, .. }) if reason == "cannot connect to box:22: refused"));
+}
+
+#[test]
+fn local_panes_have_no_ssh_status() {
+    let mut a = App::new(Config::default(), vec![Profile::new("local:a", "A", "a.exe", &[])], true, None, Arc::new(|| {}));
+    a.set_viewport(1000, 700, 1.0);
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    a.set_pane_pid(pane, 1);
+    a.exited(pane, Some(1));
+    assert_eq!(a.pane_ssh_status(pane), None);
+}

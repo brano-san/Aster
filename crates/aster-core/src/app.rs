@@ -313,6 +313,7 @@ pub struct App {
     pub(crate) ssh_editor_request: u64,
     pub(crate) ssh_auth: BTreeMap<PaneId, crate::ssh_auth::Panel>,
     pub(crate) ssh_host_keys: BTreeMap<PaneId, crate::ssh_host_key::Panel>,
+    pub(crate) ssh_status: BTreeMap<PaneId, crate::ssh_status::Tracker>,
     pub(crate) ssh_forwards: BTreeMap<PaneId, Vec<aster_proto::ssh_forward::ForwardStatus>>,
     pub(crate) ssh_forward_form: Option<crate::ssh_forward_form::ForwardForm>,
     pub(crate) ssh_auth_paste: Option<(u64, PaneId, u64, usize)>,
@@ -391,6 +392,7 @@ impl App {
             ssh_editor_request: 0,
             ssh_auth: BTreeMap::new(),
             ssh_host_keys: BTreeMap::new(),
+            ssh_status: BTreeMap::new(),
             ssh_forwards: BTreeMap::new(),
             ssh_forward_form: None,
             ssh_auth_paste: None,
@@ -627,9 +629,14 @@ impl App {
     }
 
     pub fn set_pane_pid(&mut self, pane: PaneId, pid: u32) {
+        let now = self.clock();
         if let Some(p) = self.panes.get_mut(&pane) {
             p.pid = Some(pid);
-            self.dirty |= std::mem::take(&mut p.ssh_connecting);
+            let connected = std::mem::take(&mut p.ssh_connecting);
+            self.dirty |= connected;
+            if connected {
+                self.ssh_status.entry(pane).or_default().connected(now);
+            }
         }
     }
 
@@ -1068,6 +1075,7 @@ impl App {
         self.prompts.remove(&pane);
         self.ssh_auth.remove(&pane);
         self.ssh_host_keys.remove(&pane);
+        self.ssh_status.remove(&pane);
         self.ssh_forwards.remove(&pane);
         self.ssh_forward_form.take_if(|form| form.pane == pane);
         self.ssh_auth_paste.take_if(|(_, target, _, _)| *target == pane);
@@ -2081,6 +2089,9 @@ impl App {
                 launch.rows = pane.size.rows as u16;
                 pane.exited = None;
                 pane.ssh_connecting = launch.ssh.is_some();
+                if pane.ssh_connecting {
+                    self.ssh_status.entry(id).or_default().connecting(true);
+                }
                 self.effects.push(Effect::Spawn { pane: id, launch: launch.clone(), terminal: pane.terminal.clone(), reconnecting: true });
                 self.dirty = true;
             }
@@ -2100,6 +2111,7 @@ impl App {
         p.title = None;
         p.command_started = None;
         p.queued.clear();
+        self.ssh_status.remove(&pane);
         self.ssh_auth.remove(&pane);
         self.ssh_host_keys.remove(&pane);
         self.ssh_forwards.remove(&pane);
@@ -3395,6 +3407,9 @@ impl App {
         if let Some(p) = self.panes.get_mut(&pane) {
             p.activity_seq = p.terminal.lock().output_seq();
         }
+        if let Some(reconnect_at) = self.panes.get(&pane).map(|p| p.reconnect_at) {
+            self.ssh_status_ended(pane, crate::ssh_status::exit_reason(code), reconnect_at);
+        }
         self.end_file_transfers(pane);
         if let Some(key) = tab_key {
             self.notify_session_exit(key);
@@ -3403,10 +3418,13 @@ impl App {
     }
 
     fn cancel_focused_reconnect(&mut self) -> bool {
-        let Some(p) = self.focused_pane().and_then(|id| self.panes.get_mut(&id)) else { return false };
+        let Some(pane) = self.focused_pane() else { return false };
+        let Some(p) = self.panes.get_mut(&pane) else { return false };
         if p.reconnect_at.take().is_none() {
             return false;
         }
+        self.ssh_status_cancelled(pane);
+        let Some(p) = self.panes.get_mut(&pane) else { return false };
         let notice = crate::i18n::t("[Reconnect cancelled. Press any key to close.]");
         p.terminal.lock().feed(format!("\r\n\x1b[0;2m{notice}\x1b[0m\r\n").as_bytes());
         self.dirty = true;
@@ -3441,6 +3459,8 @@ impl App {
                 self.exited(pane, None);
             }
         }
+        let reconnect_at = self.panes.get(&pane).and_then(|p| p.reconnect_at);
+        self.ssh_status_ended(pane, message.to_owned(), reconnect_at);
     }
 
     pub fn needs_redraw(&self) -> bool {

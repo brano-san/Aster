@@ -975,6 +975,9 @@ impl App {
             }
             pane.size = size;
             pane.ssh_connecting = launch.ssh.is_some();
+            if pane.ssh_connecting {
+                self.ssh_status.entry(id).or_default().connecting(false);
+            }
             if pane.profile.ssh.is_some() || pane.profile.exit_decision(None) == crate::profile::ExitDecision::Reconnect {
                 pane.retry_launch = Some(Box::new(launch.clone()));
             }
@@ -1522,6 +1525,33 @@ impl App {
             g.dl.round_rect(*button, if active { theme.button_hover } else { theme.surface }, 4.0 * s);
             g.dl.outline(*button, if active { theme.accent } else { theme.overlay_border }, 4.0 * s, line);
             centered(g, *button, label, ui, if enabled { theme.text } else { theme.text_dim });
+        }
+        if let (Some(chip), Some(status)) = (toolbar.status, self.pane_ssh_status(pane)) {
+            use crate::ssh_status::Tone;
+            let now = self.clock();
+            let palette = self.pane_palette(pane);
+            let color = match status.tone() {
+                Tone::Good => crate::theme::color(palette.ansi[2]),
+                Tone::Busy => crate::theme::color(palette.ansi[3]),
+                Tone::Bad => crate::theme::color(palette.ansi[1]),
+            };
+            let hovered = open && chip.contains(mx, my);
+            if hovered && status.can_reconnect() {
+                g.dl.round_rect(chip, theme.button_hover, 4.0 * s);
+            }
+            let dot = (7.0 * s).round();
+            g.dl.circle(Rect::new(chip.x + 6.0 * s, chip.y + (chip.h - dot) / 2.0, dot, dot), color);
+            let tx = chip.x + 6.0 * s + dot + 6.0 * s;
+            let y = baseline(g, chip, ui);
+            g.text(tx, y, &status.label(now), ui, theme.text_dim, (chip.right() - tx).max(0.0));
+            if let Some(details) = status.details(now).filter(|_| hovered) {
+                let w = (g.measure(&details, ui) + 16.0 * s).min(360.0 * s);
+                let tip = Rect::new(chip.x, chip.bottom() + 4.0 * s, w, 24.0 * s).snap();
+                g.dl.round_rect(tip, theme.overlay, 4.0 * s);
+                g.dl.outline(tip, theme.overlay_border, 4.0 * s, line);
+                let y = baseline(g, tip, ui);
+                g.text(tip.x + 8.0 * s, y, &details, ui, theme.text, tip.w - 16.0 * s);
+            }
         }
     }
 
