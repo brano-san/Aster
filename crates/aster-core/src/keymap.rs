@@ -634,6 +634,23 @@ impl Keymap {
         !self.pending.is_empty()
     }
 
+    pub fn pending(&self) -> &[Chord] {
+        &self.pending
+    }
+
+    pub fn continuations(&self) -> Vec<(Vec<Chord>, Action)> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let mut continuations: Vec<_> = self.bindings.iter().filter_map(|(binding, action)| {
+            let remaining = binding.strip_prefix(self.pending())?;
+            (!remaining.is_empty()).then(|| (remaining.to_vec(), action.clone()))
+        }).collect();
+        continuations.sort_by_cached_key(|(remaining, action)| (format_binding(remaining), action.clone()));
+        continuations.dedup();
+        continuations
+    }
+
     pub fn reset(&mut self) {
         self.pending.clear();
     }

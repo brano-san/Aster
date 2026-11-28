@@ -108,6 +108,7 @@ pub(crate) fn vt(o: SearchOptions) -> VtOptions {
 impl App {
     pub fn open_search(&mut self) {
         let Some(pane) = self.focused_pane() else { return };
+        self.reset_shortcut();
         let selected = self.panes.get(&pane).and_then(|p| p.terminal.lock().selection_text()).filter(|t| !t.contains('\n'));
         let query = selected.or_else(|| self.search.as_ref().map(|s| s.query.clone())).unwrap_or_default();
         self.search = Some(SearchBar { pane, query, error: false, missing: false, current: None, count: 0 });

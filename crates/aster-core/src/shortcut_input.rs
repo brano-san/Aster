@@ -50,7 +50,7 @@ impl App {
         {
             return false;
         }
-        match self.keymap.press(chord) {
+        match self.press_chord(chord) {
             Outcome::Action(Action::Settings) if self.settings.is_some() => {
                 self.close_settings();
                 true

@@ -2,6 +2,7 @@ pub mod accessibility;
 pub mod app;
 pub mod background;
 mod busy;
+mod chord_hint;
 mod clipboard;
 mod command_output;
 mod command_timing;

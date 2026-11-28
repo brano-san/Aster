@@ -72,6 +72,99 @@ fn app() -> (App, Gfx<Mono>) {
     (a, Gfx::new(Mono, 1024))
 }
 
+fn app_with_chord() -> (App, Gfx<Mono>) {
+    let (mut a, mut gfx) = app();
+    let mut config = Config::default();
+    config.appearance.animations = false;
+    config.hotkeys.insert("split-right".into(), vec!["Ctrl-K Ctrl-R".into()]);
+    a.set_config(config);
+    a.open_tab(profile("local:a"));
+    a.open_tab(profile("local:b"));
+    a.on_event(Event::Focus(true));
+    a.frame(&mut gfx, false);
+    a.take_effects();
+    (a, gfx)
+}
+
+#[test]
+fn pending_chord_requests_only_one_redraw_after_the_delay() {
+    let (mut a, mut gfx) = app_with_chord();
+    let ctrl = Mods { ctrl: true, ..Mods::NONE };
+    key(&mut a, Key::Char('K'), ctrl);
+    assert!(!a.needs_redraw());
+    assert!(a.take_effects().iter().any(|effect| matches!(effect, Effect::Timer(400))));
+    let due = a.timer_due.unwrap();
+    a.on_timer_at(due - Duration::from_millis(1));
+    assert!(!a.needs_redraw());
+    a.on_timer_at(due);
+    assert!(a.needs_redraw());
+    a.mark_drawn(due);
+    a.on_timer_at(due + Duration::from_secs(1));
+    assert!(!a.needs_redraw());
+    assert!(a.timer_due.is_none());
+
+    let pane_count = a.panes.len();
+    key(&mut a, Key::Char('R'), ctrl);
+    assert_eq!(a.panes.len(), pane_count + 1);
+    assert!(!a.keymap.is_pending());
+    a.frame(&mut gfx, false);
+    assert!(!a.needs_redraw());
+}
+
+#[test]
+fn pending_chord_escape_is_consumed_without_terminal_input() {
+    let (mut a, _) = app_with_chord();
+    key(&mut a, Key::Char('K'), Mods { ctrl: true, ..Mods::NONE });
+    let due = a.timer_due.unwrap();
+    key(&mut a, Key::Escape, Mods::NONE);
+    a.on_event(Event::Char('\x1b'));
+    a.on_timer_at(due);
+    assert!(!a.keymap.is_pending());
+    assert!(!a.needs_redraw());
+    assert!(!a.take_effects().iter().any(|effect| matches!(effect, Effect::Write { .. })));
+}
+
+#[test]
+fn breaking_a_visible_chord_hides_it_and_routes_text_to_the_terminal() {
+    let (mut a, mut gfx) = app_with_chord();
+    key(&mut a, Key::Char('K'), Mods { ctrl: true, ..Mods::NONE });
+    let due = a.timer_due.unwrap();
+    a.on_timer_at(due);
+    a.last_frame = Some(due);
+    a.frame(&mut gfx, false);
+    assert_eq!(a.chord_hint.opened_at(due), Some(due));
+
+    key(&mut a, Key::Char('X'), Mods::NONE);
+    a.on_event(Event::Char('x'));
+    assert!(!a.keymap.is_pending());
+    assert!(a.chord_hint.opened_at(due).is_none());
+    assert!(a.needs_redraw());
+    assert!(a.take_effects().iter().any(|effect| matches!(effect, Effect::Write { bytes, .. } if bytes == b"x")));
+}
+
+#[test]
+fn changing_context_cancels_a_pending_chord() {
+    let (mut a, _) = app_with_chord();
+    let ctrl = Mods { ctrl: true, ..Mods::NONE };
+    key(&mut a, Key::Char('K'), ctrl);
+    a.on_event(Event::Focus(false));
+    assert!(!a.keymap.is_pending());
+
+    a.on_event(Event::Focus(true));
+    key(&mut a, Key::Char('K'), ctrl);
+    a.run(Action::CommandSelector);
+    assert!(!a.keymap.is_pending());
+    key(&mut a, Key::Escape, Mods::NONE);
+
+    key(&mut a, Key::Char('K'), ctrl);
+    let tab = a.chrome.tabs[0].rect;
+    let (x, y) = (tab.x + 20.0, tab.y + tab.h / 2.0);
+    a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
+    a.on_event(Event::MouseUp { x, y, button: MouseButton::Left });
+    assert_eq!(a.active, 0);
+    assert!(!a.keymap.is_pending());
+}
+
 #[test]
 fn accessible_tabs_palette_and_search_follow_the_keyboard_focus() {
     use crate::accessibility::{Action as Accessible, Role};

@@ -412,6 +412,7 @@ impl App {
         self.draw_sliding_files(g, now);
         self.draw_global_transfers(g, content);
         self.draw_quick_selection(g);
+        self.draw_chord_hint(g, now);
         self.draw_overlay(g, now);
         if let Some(form) = &self.ssh_forward_form {
             if let Some(caret) = self.draw_ssh_forward_form(g, content, form) {
@@ -1724,6 +1725,64 @@ impl App {
             centered(g, *r, label, ui, if chosen { theme.on_accent } else { theme.text });
         }
         self.layers.pop(&mut g.dl, layer, from, geo.frame, 1, POP);
+    }
+
+    fn draw_chord_hint<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: Instant) {
+        use crate::chord_hint::{geometry, row_capacity, visible_rows};
+        use crate::keymap::format_binding;
+
+        self.sync_chord_hint();
+        self.chord_hint.reveal(now);
+        let opened = self.chord_hint.opened_at(now);
+        let layer = Layer::ChordHint;
+        let from = self.layers.start(&mut g.dl, layer, opened, TOAST_OUT);
+        if opened.is_none() { return }
+
+        let s = self.ui();
+        let theme = self.theme;
+        let px = (13.0 * s).round();
+        let ui = FontStyle::new(FontFamily::Ui, px, false);
+        let title = FontStyle::new(FontFamily::Ui, px, true);
+        let line_h = [ui, title].into_iter().map(|style| {
+            let m = g.metrics(style);
+            (m.ascent + m.descent + 3.0 * s).ceil()
+        }).fold((20.0 * s).round(), f32::max);
+        let mut content = self.chrome.content;
+        if self.broadcast.is_some() {
+            content.h = (content.h - hint_height(s)).max(0.0);
+        }
+        let capacity = row_capacity(content, s, line_h);
+        if capacity == 0 {
+            self.layers.forget_snapshot(layer);
+            return;
+        }
+        let continuations = self.keymap.continuations();
+        let (shown, more) = visible_rows(continuations.len(), capacity);
+        let heading = format!("{} …", format_binding(&self.keymap.pending().to_vec()));
+        let mut lines = vec![(heading, title, theme.text)];
+        lines.extend(continuations.iter().take(shown).map(|(remaining, action)| {
+            (format!("{} — {}", format_binding(remaining), t(&action.label())), ui, theme.text)
+        }));
+        if more > 0 {
+            lines.push((tf("{count} more", &[("count", &more.to_string())]), ui, theme.text_dim));
+        }
+        lines.push((t("Esc to cancel").to_owned(), ui, theme.text_dim));
+        let width = lines.iter().map(|(text, style, _)| g.measure(text, *style)).fold(0.0, f32::max);
+        let (r, inner) = geometry(content, s, width, line_h, lines.len() - 2);
+        if inner.w <= 0.0 {
+            self.layers.forget_snapshot(layer);
+            return;
+        }
+        let radius = (8.0 * s).round();
+        g.dl.shadow(Rect::new(r.x, r.y + 3.0 * s, r.w, r.h), theme.shadow, radius, (12.0 * s).round());
+        g.dl.round_rect(r, theme.overlay, radius);
+        g.dl.outline(r, theme.overlay_border, radius, s.round().max(1.0));
+        for (i, (text, style, color)) in lines.iter().enumerate() {
+            let row = Rect::new(inner.x, inner.y + i as f32 * line_h, inner.w, line_h);
+            let y = baseline(g, row, *style);
+            g.text(row.x, y, text, *style, *color, row.w);
+        }
+        self.layers.pop(&mut g.dl, layer, from, r, 0, TOAST_IN);
     }
 
     fn draw_tab_toast<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: std::time::Instant) {

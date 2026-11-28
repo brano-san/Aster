@@ -251,6 +251,7 @@ pub struct App {
     extension_color_schemes: Vec<(Scheme, String)>,
     scheme_before: Option<String>,
     pub(crate) keymap: Keymap,
+    pub(crate) chord_hint: crate::chord_hint::ChordHint,
     pub(crate) palette: Palette,
     pub(crate) background: crate::background::State,
     profile_palettes: std::cell::RefCell<HashMap<String, Palette>>,
@@ -396,6 +397,7 @@ impl App {
             schemes: schemes::builtin(),
             scheme_before: None,
             keymap,
+            chord_hint: Default::default(),
             palette: Palette::default(),
             background: Default::default(),
             profile_palettes: Default::default(),
@@ -727,6 +729,7 @@ impl App {
         self.profiles.clone_from(&self.detected);
         self.profiles.extend(self.config.profiles.iter().cloned());
         self.profiles.extend(self.extension_profiles());
+        self.reset_shortcut();
         self.keymap = self.extension_keymap();
         self.sync_profile_page();
         self.sync_profile_sidebar();
@@ -843,6 +846,7 @@ impl App {
         self.profiles.clone_from(&self.detected);
         self.profiles.extend(self.config.profiles.iter().cloned());
         self.profiles.extend(self.extension_profiles());
+        self.reset_shortcut();
         self.keymap = self.extension_keymap();
         if sync_changed { self.sync_settings_changed(); }
         if background_changed { self.request_background_image(); }
@@ -1203,6 +1207,7 @@ impl App {
             }
         }
         if index < self.tabs.len() && index != self.active {
+            self.reset_shortcut();
             self.active = index;
             self.mru.visit(self.tabs[index].key);
             self.overlay = None;
@@ -1782,6 +1787,7 @@ impl App {
             ScrollUp => self.scroll_focused(Scroll::Delta(1)),
             ScrollDown => self.scroll_focused(Scroll::Delta(-1)),
         }
+        self.sync_chord_hint();
     }
 
     fn set_zoom(&mut self, zoom: f32) {
@@ -1791,11 +1797,13 @@ impl App {
     }
 
     fn open_filtered_profiles(&mut self, filter: crate::picker::ProfileFilter<'_>) {
+        self.reset_shortcut();
         self.overlay = Some(Overlay::new(OverlayKind::Profiles, self.filtered_profile_picks(filter)).with_quick_connect(None, self.ssh.is_some()).opened(self.clock()));
         self.dirty = true;
     }
 
     pub(crate) fn open_overlay(&mut self, kind: OverlayKind) {
+        self.reset_shortcut();
         self.cancel_quick_selection();
         if !kind.searches_output() {
             self.session_search = Default::default();
@@ -2029,6 +2037,8 @@ impl App {
 
     fn on_timer_at(&mut self, now: Instant) {
         self.timer_due = None;
+        self.sync_chord_hint();
+        self.dirty |= self.chord_hint.reveal(now);
         self.request_session_search(now);
         self.poll_commands(now);
         if self.has_output_watch() {
@@ -2119,6 +2129,7 @@ impl App {
     pub fn on_event(&mut self, event: Event) {
         self.handle(event);
         self.track_tab();
+        self.sync_chord_hint();
     }
 
     fn track_tab(&mut self) {
@@ -2302,7 +2313,7 @@ impl App {
                 self.focused = f;
                 self.mouse_mods = Mods::NONE;
                 self.modifier_gesture = Default::default();
-                self.keymap.reset();
+                self.reset_shortcut();
                 self.reset_blink();
                 for p in self.panes.values() {
                     p.terminal.lock().set_focus(f);
@@ -2397,6 +2408,11 @@ impl App {
         self.swallow_char = false;
         self.swallow_chord = None;
         self.swallow_control = (modal || self.tabs.is_empty()) && matches!(key, Key::Enter | Key::Escape | Key::Tab | Key::Backspace);
+        if crate::chord_hint::cancels(key, self.keymap.is_pending()) {
+            self.reset_shortcut();
+            self.swallow_chord = Some(key);
+            return;
+        }
         if self.mru.selection().is_some() {
             if key == Key::Escape {
                 self.mru.cancel();
@@ -2412,7 +2428,7 @@ impl App {
         }
         if !modal && self.search.is_none() && self.cancel_focused_reconnect() {
             self.swallow_char = true;
-            self.keymap.reset();
+            self.reset_shortcut();
             return;
         }
         if self.overlay.is_some() {
@@ -2464,7 +2480,7 @@ impl App {
             }
             let editing = page.editing() || page.extensions.editing || self.config_editor_focused();
             if !editing && page.current_shortcut().is_some() && crate::settings::shortcut_edit_key(key, mods) {
-                self.keymap.reset();
+                self.reset_shortcut();
                 return self.settings_key(key, mods);
             }
             match self.keymap.press(Chord { key, mods }) {
@@ -2498,10 +2514,10 @@ impl App {
         if key == Key::Other {
             return;
         }
-        if self.search_key(key, mods) {
+        if !self.keymap.is_pending() && self.search_key(key, mods) {
             return;
         }
-        let outcome = self.keymap.press(Chord { key, mods });
+        let outcome = self.press_chord(Chord { key, mods });
         if outcome != Outcome::Action(Action::FillPassword) && key != Key::Other {
             self.dismiss_offer();
         }
@@ -2511,7 +2527,7 @@ impl App {
                 self.run_shortcut(a, mods);
             }
             Outcome::Pending => self.swallow_chord = Some(key),
-            Outcome::None if self.search.is_some() => {}
+            Outcome::None if self.search.is_some() => { self.search_key(key, mods); }
             Outcome::None if self.sidebar_focused() => {}
             Outcome::None if self.rearranging() => {}
             Outcome::None if self.tabs.is_empty() => {
@@ -3435,7 +3451,7 @@ impl App {
         self.schedule_timer_at(self.clock());
     }
 
-    fn schedule_timer_at(&mut self, now: Instant) {
+    pub(crate) fn schedule_timer_at(&mut self, now: Instant) {
         let next = [
             self.blinking().then(|| self.blink.deadline()),
             self.bell.map(|(_, start)| start + BELL_FLASH),
@@ -3445,6 +3461,7 @@ impl App {
             self.panes.values().filter_map(|p| p.reconnect_at).min(),
             self.session_search.due,
             self.selection_scroll_deadline(),
+            self.chord_hint.deadline(),
         ].into_iter().flatten().min();
         if let Some(due) = next.filter(|&due| self.timer_due.is_none_or(|armed| due < armed)) {
             let left = due.saturating_duration_since(now).as_millis().max(1) as u32;

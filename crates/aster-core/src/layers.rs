@@ -9,6 +9,7 @@ pub(crate) enum Layer {
     Overlay,
     Menu,
     Toast,
+    ChordHint,
     RestartNotice,
     UpdateNotice,
     Close,

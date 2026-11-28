@@ -112,3 +112,47 @@ fn mouse_wheel_and_modifier_only_chords_parse_and_match() {
     }
     assert_eq!(Chord::parse("Ctrl++WheelUp"), None);
 }
+
+#[test]
+fn continuations_are_empty_without_a_pending_chord() {
+    let bindings = BTreeMap::from([("split-right".to_owned(), vec!["Ctrl-K Ctrl-R".to_owned()])]);
+    let keymap = Keymap::new(&bindings);
+    assert!(keymap.pending().is_empty());
+    assert!(keymap.continuations().is_empty());
+}
+
+#[test]
+fn continuations_are_sorted_unique_suffixes_of_the_current_prefix() {
+    let bindings = BTreeMap::from([
+        ("split-right".to_owned(), vec!["Ctrl-K Ctrl-R".to_owned(), "Ctrl+K Ctrl+R".to_owned()]),
+        ("split-bottom".to_owned(), vec!["Ctrl-K Ctrl-B Down".to_owned(), "Ctrl-J Ctrl-B".to_owned()]),
+    ]);
+    let mut keymap = Keymap::new(&bindings);
+    assert_eq!(keymap.press(chord("Ctrl-K")), Outcome::Pending);
+    assert_eq!(keymap.pending(), &[chord("Ctrl-K")]);
+    assert_eq!(keymap.continuations(), vec![
+        (vec![chord("Ctrl-B"), chord("Down")], Action::SplitBottom),
+        (vec![chord("Ctrl-R")], Action::SplitRight),
+    ]);
+
+    assert_eq!(keymap.press(chord("Ctrl-B")), Outcome::Pending);
+    assert_eq!(keymap.pending(), &[chord("Ctrl-K"), chord("Ctrl-B")]);
+    assert_eq!(keymap.continuations(), vec![(vec![chord("Down")], Action::SplitBottom)]);
+}
+
+#[test]
+fn continuations_use_overrides_that_replace_default_bindings() {
+    let bindings = BTreeMap::from([
+        ("split-right".to_owned(), vec!["Ctrl-K Ctrl-R".to_owned()]),
+        ("split-bottom".to_owned(), vec!["Ctrl-K Ctrl-Shift-S".to_owned()]),
+    ]);
+    let mut keymap = Keymap::new(&bindings);
+    assert_eq!(keymap.press(chord("Ctrl-Shift-S")), Outcome::None);
+    assert_eq!(keymap.press(chord("Ctrl-K")), Outcome::Pending);
+    assert_eq!(keymap.continuations(), vec![
+        (vec![chord("Ctrl-R")], Action::SplitRight),
+        (vec![chord("Ctrl-Shift-S")], Action::SplitBottom),
+    ]);
+    assert_eq!(keymap.press(chord("Ctrl-Shift-S")), Outcome::Action(Action::SplitBottom));
+    assert!(keymap.continuations().is_empty());
+}

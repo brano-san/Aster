@@ -635,6 +635,8 @@
 "Enter replace  ·  Insert add  ·  Del clear  ·  Shift+Del restore defaults" = "Enter заменить  ·  Insert добавить  ·  Del очистить  ·  Shift+Del вернуть по умолчанию"
 "Custom" = "Свой"
 "Press the new shortcut" = "Нажмите новое сочетание"
+"Esc to cancel" = "Esc — отмена"
+"{count} more" = "Ещё {count}"
 "No matches" = "Совпадений нет"
 "New administrator tab" = "Новая вкладка администратора"
 "Duplicate tab as administrator" = "Дублировать вкладку от имени администратора"
