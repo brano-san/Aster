@@ -348,7 +348,7 @@ pub struct App {
     translucent: bool,
     backdrop: bool,
     pub(crate) search: Option<crate::search::SearchBar>,
-    swallow_char: bool,
+    pub(crate) swallow_char: bool,
     pub(crate) swallow_chord: Option<Key>,
     mouse_mods: Mods,
     modifier_gesture: shortcut_input::ModifierGesture,
@@ -356,6 +356,7 @@ pub struct App {
     pub(crate) command_bookmarks: BTreeMap<PaneId, crate::output_views::Bookmarks>,
     pub(crate) floating: Option<crate::floating::Floating>,
     pub(crate) highlight_rules: Vec<crate::highlights::Rule>,
+    pub(crate) copy_mode: Option<crate::copy_mode::CopyMode>,
     last_tab: Option<PaneId>,
     pub(crate) mru: crate::tabs::MruTabs,
     current_tab: Option<PaneId>,
@@ -372,7 +373,7 @@ pub struct App {
     pub(crate) profile_collapsed: std::collections::BTreeSet<crate::profiles_page::Header>,
     pub(crate) settings_stash: Option<crate::settings::SettingsPage>,
     pub(crate) shown_progress: Option<Progress>,
-    swallow_control: bool,
+    pub(crate) swallow_control: bool,
     blink: crate::cursor_motion::Blink,
     timer_due: Option<Instant>,
     pub(crate) metrics: Option<Metrics>,
@@ -501,6 +502,7 @@ impl App {
             command_bookmarks: BTreeMap::new(),
             floating: None,
             highlight_rules: Vec::new(),
+            copy_mode: None,
             last_tab: None,
             mru: crate::tabs::MruTabs::default(),
             current_tab: None,
@@ -1085,6 +1087,7 @@ impl App {
         self.clear_command_watch(pane);
         self.forget_output_watch_pane(pane);
         self.command_bookmarks.remove(&pane);
+        self.copy_mode.take_if(|mode| mode.pane == pane);
         self.forget_clipboard_writes(pane);
         self.background_launches.retain(|&id| id != pane);
         self.end_file_transfers(pane);
@@ -1583,6 +1586,9 @@ impl App {
     }
 
     pub(crate) fn focus_pane(&mut self, pane: PaneId) {
+        if self.copy_mode.is_some_and(|mode| mode.pane != pane) {
+            self.stop_copy_mode(false);
+        }
         if let Some(floating) = self.visible_floating() {
             if floating == pane {
                 return;
@@ -1678,6 +1684,7 @@ impl App {
             NotifyOutput => self.toggle_output_watch(),
             NewPrivateTab => self.open_private_tab(),
             ToggleFloating => self.toggle_floating(),
+            CopyMode => self.start_copy_mode(),
             ImportColorSchemes => self.request_scheme_import(Vec::new()),
             ExportColorSchemes => self.export_schemes(),
             CycleLayout => self.cycle_layout(),
@@ -2486,6 +2493,9 @@ impl App {
             }
             return;
         }
+        if self.copy_mode_key(key, mods) {
+            return;
+        }
         let ssh_auth = self.ssh_auth_active();
         let modal = self.overlay.is_some() || self.paste_confirm.is_some() || self.close_confirm.is_some() || self.menu.is_some() || self.rename.is_some() || self.pane_rename.is_some() || self.settings.is_some() || self.files.is_some() || self.global_transfers_open() || self.sidebar_focused() || self.rearranging() || ssh_auth;
         self.swallow_char = false;
@@ -2654,6 +2664,9 @@ impl App {
             if !alt && c.is_ascii_alphabetic() {
                 self.quick_selection_char(c);
             }
+            return;
+        }
+        if !alt && self.copy_mode_char(c) {
             return;
         }
         if let Some(o) = self.overlay.as_mut() {

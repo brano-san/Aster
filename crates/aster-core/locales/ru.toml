@@ -876,6 +876,8 @@
 "New private tab" = "Новая приватная вкладка"
 "Show or hide the floating pane" = "Показать или скрыть плавающую панель"
 "Next pane layout" = "Следующая раскладка панелей"
+"Select with the keyboard" = "Выделение с клавиатуры"
+"Selection mode: arrows or h j k l move · w b words · v select · V lines · Ctrl+V block · y copy · Esc exit" = "Режим выделения: стрелки или h j k l — движение · w b — слова · v — выделить · V — строки · Ctrl+V — блок · y — копировать · Esc — выход"
 "Next highlighted text" = "Следующий подсвеченный текст"
 "Previous highlighted text" = "Предыдущий подсвеченный текст"
 "No highlight rules are set up" = "Правила подсветки не заданы"

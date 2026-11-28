@@ -361,6 +361,8 @@ impl App {
                 if self.broadcast == Some(crate::app::Broadcast::AllTabs) { t("Typing goes to every tab. Click here to stop.") } else { t("Typing goes to every pane of this tab. Click here to stop.") }
             });
             self.draw_popup_hint(g, *rect, Layer::Broadcast(*id), broadcast_hint);
+            let copy_hint = self.copy_mode.is_some_and(|mode| mode.pane == *id).then(|| t("Selection mode: arrows or h j k l move · w b words · v select · V lines · Ctrl+V block · y copy · Esc exit"));
+            self.draw_popup_hint(g, *rect, Layer::CopyMode(*id), copy_hint);
             let layer = Layer::Transfer(*id);
             let transfer = self.offers.get(id);
             let from = self.layers.start(&mut g.dl, layer, self.layers.opened(layer, transfer.is_some()), POP);
@@ -1191,7 +1193,13 @@ impl App {
         run.flush(g);
         let scrollbar = if has_matches { None } else { self.terminal_scrollbar(rect, &t) };
         let scroll = t.history().saturating_sub(t.display_offset()) as f32;
+        let copy_cursor = self.copy_mode.filter(|mode| mode.pane == id).map(|mode| mode.line + t.display_offset() as i32).filter(|row| (0..t.size().rows as i32).contains(row));
         drop(t);
+        if let (Some(row), Some(mode)) = (copy_cursor, self.copy_mode) {
+            let r = Rect::new(ox + mode.col as f32 * m.w, oy + row as f32 * m.h, m.w, m.h);
+            g.dl.rect(r, theme.accent.alpha(0x50));
+            g.dl.outline(r, theme.accent, 0.0, (1.0 * self.scale).round().max(1.0));
+        }
         for (x, y, w, flags, ucolor, fg) in decorations {
             let uy = y + under_y;
             if flags.contains(Flags::UNDERCURL) {

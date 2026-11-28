@@ -20,6 +20,7 @@ pub(crate) enum Layer {
     Broadcast(PaneId),
     Transfer(PaneId),
     SshAuth(PaneId),
+    CopyMode(PaneId),
 }
 
 struct Ghost {

@@ -301,10 +301,29 @@ impl Terminal {
     }
 
     pub fn line_text(&self, line: usize) -> (String, Vec<usize>) {
+        self.row_text(self.viewport_point(line, 0).line.0)
+    }
+
+    pub fn buffer_lines(&self) -> (i32, i32) {
+        (self.term.topmost_line().0, self.term.bottommost_line().0)
+    }
+
+    pub fn reveal_line(&mut self, line: i32) {
+        let rows = self.size.rows as i32;
+        let offset = self.display_offset() as i32;
+        let viewport = line + offset;
+        let target = if viewport < 0 { -line } else if viewport >= rows { rows - 1 - line } else { offset };
+        let target = target.clamp(0, self.history() as i32);
+        if target != offset {
+            self.scroll(Scroll::Delta(target - offset));
+        }
+    }
+
+    pub fn row_text(&self, line: i32) -> (String, Vec<usize>) {
         let mut text = String::new();
         let mut cols = Vec::new();
-        let point = self.viewport_point(line, 0);
-        let row = &self.term.grid()[point.line];
+        let (top, bottom) = self.buffer_lines();
+        let row = &self.term.grid()[Line(line.clamp(top, bottom))];
         for col in 0..self.size.cols {
             let cell = &row[Column(col)];
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
