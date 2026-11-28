@@ -1,5 +1,5 @@
 use crate::app::{App, Effect};
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +42,10 @@ impl Activity {
 }
 
 impl App {
+    pub(crate) fn visible_tab(&self) -> Option<u64> {
+        self.tabs.get(self.active).filter(|_| self.focused).map(|tab| tab.key)
+    }
+
     pub(crate) fn reset_activity_tracking(&mut self) {
         let now = Instant::now();
         for tab in self.all_tabs_mut() {
@@ -53,36 +57,56 @@ impl App {
     }
 
     pub(crate) fn poll_background_activity(&mut self, now: Instant) {
-        if !self.config.notifications.activity {
+        let track_activity = self.config.notifications.activity;
+        if !track_activity && !self.has_output_watch() {
             return;
         }
         let silence = Duration::from_secs(u64::from(self.config.notifications.activity_silence_seconds.clamp(1, 3600)));
         let foreground = self.tabs.get(self.active).map(|tab| tab.key);
+        let visible = self.visible_tab();
         let tabs = self.tabs.iter_mut().chain(self.workspaces.iter_mut().flat_map(|workspace| &mut workspace.tabs));
         let mut notifications = Vec::new();
         for tab in tabs {
+            if !track_activity && tab.output_watch.is_none() {
+                continue;
+            }
             let mut changed = false;
+            let mut output = 0u64;
             for id in tab.root.panes() {
                 if let Some(pane) = self.panes.get_mut(&id) {
                     let seq = pane.terminal.lock().output_seq();
-                    changed |= seq != pane.activity_seq;
-                    pane.activity_seq = seq;
+                    output = output.wrapping_add(seq);
+                    if track_activity {
+                        changed |= seq != pane.activity_seq;
+                        pane.activity_seq = seq;
+                    }
                 }
             }
-            if tab.activity.observe(now, Some(tab.key) != foreground, changed, silence) {
-                notifications.push(tab.key);
+            if tab.output_watch.take_if(|previous| *previous != output).is_some() {
+                self.dirty = true;
+                if Some(tab.key) != visible {
+                    notifications.push((tab.key, t("New output")));
+                }
+            }
+            if track_activity && tab.activity.observe(now, Some(tab.key) != foreground, changed, silence) {
+                notifications.push((tab.key, t("Background tab activity")));
             }
         }
-        for key in notifications {
-            self.notify_tab(key, t("Background tab activity"), None);
+        for (key, title) in notifications {
+            self.notify_tab(key, title, None, None);
         }
     }
 
     pub(crate) fn notify_command_finished(&mut self, key: u64, code: Option<i32>) {
         self.push(Effect::Attention);
         if self.config.notifications.command_finished {
-            self.notify_tab(key, t("Command finished"), code);
+            self.notify_tab(key, t("Command finished"), code, None);
         }
+    }
+
+    pub(crate) fn notify_long_command_finished(&mut self, key: u64, code: Option<i32>, time: &str) {
+        self.push(Effect::Attention);
+        self.notify_tab(key, t("Long command finished"), code, Some(&tf("Ran for {time}", &[("time", time)])));
     }
 
     pub(crate) fn notify_session_exit(&mut self, tab_key: u64) {
@@ -90,15 +114,19 @@ impl App {
             return;
         }
         if self.all_tabs().any(|tab| tab.key == tab_key && tab.command_watch == crate::close::CommandWatch::Off) {
-            self.notify_tab(tab_key, t("Process finished"), None);
+            self.notify_tab(tab_key, t("Process finished"), None, None);
         }
     }
 
-    fn notify_tab(&mut self, key: u64, title: &str, code: Option<i32>) {
+    fn notify_tab(&mut self, key: u64, title: &str, code: Option<i32>, detail: Option<&str>) {
         let Some(tab) = self.all_tabs().find(|tab| tab.key == key) else { return };
         let mut body = self.title_for_tab(tab);
         if let Some(code) = code {
             body.push_str(&format!("\n{} {code}", t("Exit code")));
+        }
+        if let Some(detail) = detail {
+            body.push('\n');
+            body.push_str(detail);
         }
         self.push(Effect::Notify(Notification {
             tab: key,

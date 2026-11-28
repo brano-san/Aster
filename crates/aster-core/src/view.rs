@@ -774,7 +774,7 @@ impl App {
             let text_x = r.x + (12.0 * s).round();
             let text_end = if show_close { close.x - 4.0 * s } else { r.right() - 12.0 * s };
             let y = baseline(g, r, ui);
-            let checking = matches!(self.tabs[i].command_watch, crate::close::CommandWatch::Polling { .. });
+            let checking = self.tabs[i].output_watch.is_some() || matches!(self.tabs[i].command_watch, crate::close::CommandWatch::Polling { .. });
             match self.rename.as_ref().filter(|n| n.tab == i) {
                 Some(edit) => {
                     let field = Rect::new(text_x - (5.0 * s).round(), r.y + (5.0 * s).round(), (text_end - text_x + 8.0 * s).max(0.0).round(), r.h - (10.0 * s).round());

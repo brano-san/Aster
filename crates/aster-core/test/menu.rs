@@ -74,7 +74,7 @@ fn keyboard_navigation_skips_separators_and_disabled_items() {
     let r = a.chrome.tabs[0].rect;
     right_click(&mut a, r.x + 10.0, r.y + 10.0);
     assert!(!labels(&a).iter().any(|(label, _)| *label == "Save the layout as a profile"));
-    for action in [Action::NewTab, Action::DuplicateTab, Action::RenameTab, Action::PinTab, Action::SetTabColor, Action::SaveAsProfile, Action::CloseTab] {
+    for action in [Action::NewTab, Action::DuplicateTab, Action::RenameTab, Action::PinTab, Action::SetTabColor, Action::NotifyOutput, Action::SaveAsProfile, Action::CloseTab] {
         key(&mut a, Key::Down);
         let m = a.menu.as_ref().unwrap();
         assert_eq!(m.action(m.selected.unwrap()), Some(action));
@@ -173,6 +173,30 @@ fn command_notification_menu_follows_the_tab_shell_and_watch_state() {
     a.run_menu(i);
     a.open_tab_menu(0, 25.0, 20.0);
     assert!(labels(&a).contains(&("Cancel command notification", true)));
+}
+
+#[test]
+fn output_notification_can_be_armed_and_cancelled_from_the_tab_menu() {
+    let mut a = app(1);
+    let pane = a.focused_pane().unwrap();
+    let output_item = |a: &App| a.menu.as_ref().unwrap().entries.iter()
+        .position(|entry| matches!(entry, Entry::Item { action: Action::NotifyOutput, .. })).unwrap();
+    a.open_tab_menu(0, 25.0, 20.0);
+    let index = output_item(&a);
+    assert!(matches!(a.menu.as_ref().unwrap().entries[index - 1], Entry::Item { action: Action::NotifyCommand, .. }));
+    assert!(labels(&a).contains(&("Notify on next output", true)));
+    a.run_menu(index);
+    a.open_tab_menu(0, 25.0, 20.0);
+    assert!(labels(&a).contains(&("Cancel output notification", true)));
+    a.run_menu(output_item(&a));
+    assert!(a.tabs[0].output_watch.is_none());
+    a.open_default_tab();
+    a.terminal(pane).unwrap().lock().feed(b"new output");
+    a.woken();
+    assert!(!a.take_effects().iter().any(|effect| matches!(effect, Effect::Notify(_))));
+    a.run(Action::Settings);
+    a.open_tab_menu(a.active, 25.0, 20.0);
+    assert!(labels(&a).contains(&("Notify on next output", false)));
 }
 
 #[test]

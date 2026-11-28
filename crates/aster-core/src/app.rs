@@ -185,11 +185,13 @@ pub(crate) struct Pane {
     pub scroll_acc: f32,
     pub seen: u64,
     pub activity_seq: u64,
+    pub command_started: Option<Instant>,
 }
 
 pub(crate) struct Tab {
     pub key: u64,
     pub command_watch: crate::close::CommandWatch,
+    pub output_watch: Option<u64>,
     pub activity: crate::notifications::Activity,
     pub pinned: bool,
     pub root: Node,
@@ -203,7 +205,7 @@ impl Tab {
     pub(crate) fn new(root: Node, focus: PaneId) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self { key: NEXT.fetch_add(1, Ordering::Relaxed), root, focus, zoomed: None, title: None, color: None, pinned: false, command_watch: Default::default(), activity: crate::notifications::Activity::new(Instant::now()) }
+        Self { key: NEXT.fetch_add(1, Ordering::Relaxed), root, focus, zoomed: None, title: None, color: None, pinned: false, command_watch: Default::default(), output_watch: None, activity: crate::notifications::Activity::new(Instant::now()) }
     }
 }
 
@@ -946,7 +948,7 @@ impl App {
             global: self.config.terminal.environment.clone(), profile: profile.env.clone(), refresh: self.config.terminal.refresh_environment, set_comspec: self.config.terminal.set_comspec,
         }));
         let launch = Launch { delegation: None, local_environment, elevated: profile.elevated, ssh: profile.ssh.clone(), ssh_options: profile.ssh_options.clone().map(Box::new), serial: profile.serial.clone(), socket: profile.socket.clone(), stream: profile.stream.clone(), clear_after_connect: profile.clear_after_connect, command: profile.command.clone(), args, cwd, env, cols: 80, rows: 24 };
-        self.panes.insert(id, Pane { terminal, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, ssh_connecting: false, reconnect_at: None, generation: 0, queued: Vec::new(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0 });
+        self.panes.insert(id, Pane { terminal, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, ssh_connecting: false, reconnect_at: None, generation: 0, queued: Vec::new(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, command_started: None });
         id
     }
 
@@ -1039,6 +1041,7 @@ impl App {
 
     pub(crate) fn release_pane(&mut self, pane: PaneId) {
         self.clear_command_watch(pane);
+        self.forget_output_watch_pane(pane);
         self.background_launches.retain(|&id| id != pane);
         self.end_file_transfers(pane);
         self.last_dirs.remove(&pane);
@@ -1613,6 +1616,7 @@ impl App {
                 }
             }
             NotifyCommand => self.toggle_command_watch(),
+            NotifyOutput => self.toggle_output_watch(),
             OpenLog => self.effects.push(Effect::OpenLog),
             EditEnvironment => self.edit_environment(),
             StartMenuShortcut => self.effects.push(Effect::StartMenuShortcut(!self.start_menu_shortcut)),
@@ -2014,6 +2018,9 @@ impl App {
         self.timer_due = None;
         self.request_session_search(now);
         self.poll_commands(now);
+        if self.has_output_watch() {
+            self.poll_background_activity(now);
+        }
         self.resume_connections(now);
         let animate = self.animations();
         if let Some(toast) = self.tab_toast.as_ref().filter(|toast| now >= toast.fade_at) {
@@ -2058,6 +2065,7 @@ impl App {
         p.terminal = Arc::new(FairMutex::new(terminal));
         p.pid = None;
         p.title = None;
+        p.command_started = None;
         p.queued.clear();
         self.ssh_auth.remove(&pane);
         self.ssh_forwards.remove(&pane);
@@ -2162,6 +2170,7 @@ impl App {
             return;
         }
         let (focus, color, pinned) = (tab.focus, tab.color.clone(), tab.pinned);
+        tab.exclude_output_panes(&self.panes, rest.iter().copied());
         tab.root = Node::Leaf(first);
         tab.focus = first;
         tab.zoomed = None;
@@ -2185,6 +2194,7 @@ impl App {
         let mut combined = first;
         let mut count = 1.0;
         for tab in tabs {
+            combined.include_output_tree(&self.panes, &tab.root);
             let root = std::mem::replace(&mut combined.root, Node::Leaf(0));
             combined.root = Node::Split { axis: Axis::Horizontal, ratio: count / (count + 1.0), a: Box::new(root), b: Box::new(tab.root) };
             count += 1.0;
@@ -3288,6 +3298,7 @@ impl App {
                 }
                 VtEvent::Bell => self.ring(pane),
                 VtEvent::Clipboard(text) => self.effects.push(Effect::SetClipboard(text)),
+                VtEvent::CommandStarted { .. } => self.shell_command_started(pane),
                 VtEvent::CommandFinished { code, output_seq } => self.shell_command_finished(pane, code, output_seq),
             }
         }
@@ -3308,6 +3319,7 @@ impl App {
             return;
         }
         p.exited = Some(code);
+        p.command_started = None;
         p.ssh_connecting = false;
         self.ssh_auth.remove(&pane);
         self.ssh_forwards.remove(&pane);
@@ -3417,6 +3429,7 @@ impl App {
             self.bell.map(|(_, start)| start + BELL_FLASH),
             self.tab_toast.as_ref().map(|toast| toast.deadline(now, self.animations())),
             self.all_tabs().filter_map(|t| t.command_watch.deadline()).min(),
+            self.output_watch_deadline(now),
             self.panes.values().filter_map(|p| p.reconnect_at).min(),
             self.session_search.due,
         ].into_iter().flatten().min();

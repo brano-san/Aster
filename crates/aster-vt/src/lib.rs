@@ -36,6 +36,7 @@ pub enum VtEvent {
     ResetTitle,
     Bell,
     Clipboard(String),
+    CommandStarted { output_seq: u64 },
     CommandFinished { code: Option<i32>, output_seq: u64 },
 }
 

@@ -149,6 +149,19 @@ fn command_history_keeps_status_labels_and_empty_output() {
 }
 
 #[test]
+fn command_start_is_emitted_once_for_live_output() {
+    let (mut terminal, events) = term(20, 3);
+    terminal.feed_replay(b"\x1b]133;C\x07saved\x1b]133;D;0\x07");
+    terminal.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07");
+    let started = terminal.output_seq();
+    terminal.feed(b"\x1b]133;C\x07result\x1b]133;D;7\x07");
+    assert_eq!(*events.lock().unwrap(), [
+        VtEvent::CommandStarted { output_seq: started },
+        VtEvent::CommandFinished { code: Some(7), output_seq: terminal.output_seq() },
+    ]);
+}
+
+#[test]
 fn saved_commands_keep_identity_when_the_input_line_is_cut_off() {
     let (mut terminal, _) = term(28, 3);
     terminal.feed(b"\x1b]133;C\x07obsolete\r\n\x1b]133;D\x07\x1b]133;A\x07$ \x1b]133;B\x07echo hello\r\n\x1b]133;C\x07hello\r\n\x1b]133;D;9\x07\x1b]133;A\x07$ \x1b]133;B\x07true\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ ");

@@ -1,4 +1,4 @@
-use crate::command_marks::Marks;
+use crate::command_marks::{CommandEvent, Marks};
 use crate::osc::CommandMark;
 use crate::{Line, Listener, TermMode, VtEvent};
 use alacritty_terminal::grid::{BidirectionalIterator, Dimensions, GridCell};
@@ -27,9 +27,13 @@ pub(crate) struct DeferredMarks(VecDeque<(u64, CommandMark, bool)>);
 
 impl HandlerWithMarks<'_> {
     pub(crate) fn command_mark(&mut self, mark: CommandMark, notify: bool) {
-        if let Some(code) = self.marks.event(self.term, mark).filter(|_| notify) {
-            (self.listener.sink)(VtEvent::CommandFinished { code, output_seq: self.output_seq });
-        }
+        let Some(event) = self.marks.event(self.term, mark).filter(|_| notify) else { return };
+        let output_seq = self.output_seq;
+        let event = match event {
+            CommandEvent::Started => VtEvent::CommandStarted { output_seq },
+            CommandEvent::Finished(code) => VtEvent::CommandFinished { code, output_seq },
+        };
+        (self.listener.sink)(event);
     }
 
     pub(crate) fn defer_command_mark(&mut self, mark: CommandMark, notify: bool) -> Vec<u8> {

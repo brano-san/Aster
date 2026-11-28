@@ -128,6 +128,7 @@ impl App {
         let name = old.name.clone();
         let new = self.new_pane_in(profile, None);
         self.panes.get_mut(&new).unwrap().name = name;
+        self.forget_output_watch_pane(pane);
         let tab = &mut self.tabs[index];
         tab.root.replace_pane(pane, new);
         if tab.focus == pane {

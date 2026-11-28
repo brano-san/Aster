@@ -219,15 +219,12 @@ impl App {
         self.dirty = true;
     }
 
-    pub(crate) fn shell_command_finished(&mut self, pane: PaneId, code: Option<i32>, seq: u64) {
-        let finished = self.all_tabs_mut().find(|tab| tab.command_watch.accepts(pane, seq)).map(|tab| {
-            tab.command_watch = CommandWatch::Finished;
-            tab.key
-        });
-        if let Some(key) = finished {
-            self.notify_command_finished(key, code);
-            self.dirty = true;
-        }
+    pub(crate) fn finish_command_watch(&mut self, pane: PaneId, seq: u64) -> Option<u64> {
+        let tab = self.all_tabs_mut().find(|tab| tab.command_watch.accepts(pane, seq))?;
+        tab.command_watch = CommandWatch::Finished;
+        let key = tab.key;
+        self.dirty = true;
+        Some(key)
     }
 
     pub(crate) fn clear_command_watch(&mut self, pane: PaneId) {

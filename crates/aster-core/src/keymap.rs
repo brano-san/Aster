@@ -104,6 +104,7 @@ pub enum Action {
     DebugSaveFixture,
     ExportBuffer,
     NotifyCommand,
+    NotifyOutput,
     OpenLog,
     StartMenuShortcut,
     InstallForUser,
@@ -227,6 +228,7 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::DebugSaveFixture, "debug-save-fixture", "Save the terminal replay fixture"),
     (Action::ExportBuffer, "export-buffer", "Save the buffer to a file"),
     (Action::NotifyCommand, "notify-command", "Notify when the command finishes"),
+    (Action::NotifyOutput, "notify-output", "Notify on next output"),
     (Action::OpenLog, "open-log", "Open the log folder"),
     (Action::EditEnvironment, "edit-environment", "Edit environment variables"),
     #[cfg(windows)]

@@ -397,6 +397,43 @@ fn shell_command_notification_uses_only_the_watched_pane_and_reports_the_exit_co
 }
 
 #[test]
+fn long_shell_commands_notify_once_and_respect_the_explicit_watch() {
+    for (armed, command_finished, title) in [
+        (false, false, "Long command finished"),
+        (true, false, "Long command finished"),
+        (true, true, "Command finished"),
+    ] {
+        let (mut app, _) = app();
+        app.config.notifications.long_command_seconds = 60;
+        app.config.notifications.command_finished = command_finished;
+        app.open_default_tab();
+        let pane = app.focused_pane().unwrap();
+        let key = app.tabs[0].key;
+        let start = app.clock();
+        app.mark_drawn(start + Duration::from_secs(1));
+        app.terminal(pane).unwrap().lock().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07");
+        app.woken();
+        if armed { app.run(Action::NotifyCommand); }
+        app.open_default_tab();
+        app.take_effects();
+        app.mark_drawn(start + Duration::from_secs(66));
+        app.terminal(pane).unwrap().lock().feed(b"result\r\n\x1b]133;D;7\x07\x1b]133;D;8\x07");
+        app.woken();
+        let effects = app.take_effects();
+        assert_eq!(effects.iter().filter(|effect| matches!(effect, Effect::Attention)).count(), 1);
+        let notes: Vec<_> = effects.iter().filter_map(|effect| {
+            if let Effect::Notify(note) = effect { Some(note) } else { None }
+        }).collect();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].tab, key);
+        assert_eq!(notes[0].title, title);
+        assert!(notes[0].body.contains("\nExit code 7"));
+        assert_eq!(notes[0].body.ends_with("\nRan for 1 min 5 s"), title == "Long command finished");
+        assert!(app.panes[&pane].command_started.is_none());
+    }
+}
+
+#[test]
 fn arming_a_shell_command_notification_ignores_completions_already_received() {
     let (mut app, _) = app();
     app.config.notifications.command_finished = true;

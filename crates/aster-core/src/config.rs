@@ -290,13 +290,14 @@ impl Default for Panes {
 #[serde(default, rename_all = "kebab-case")]
 pub struct Notifications {
     pub command_finished: bool,
+    pub long_command_seconds: u32,
     pub activity: bool,
     pub activity_silence_seconds: u32,
 }
 
 impl Default for Notifications {
     fn default() -> Self {
-        Self { command_finished: false, activity: false, activity_silence_seconds: 10 }
+        Self { command_finished: false, long_command_seconds: 0, activity: false, activity_silence_seconds: 10 }
     }
 }
 

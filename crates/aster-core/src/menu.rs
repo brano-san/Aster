@@ -157,6 +157,7 @@ impl App {
             item(if tab.is_some_and(|t| t.pinned) { "Unpin tab" } else { "Pin tab" }, Action::PinTab, true),
             item("Color", Action::SetTabColor, true),
             item(if tab.is_some_and(|t| t.command_watch.armed()) { "Cancel command notification" } else { "Notify when the command finishes" }, Action::NotifyCommand, tab.is_some() && self.can_watch_command(index)),
+            item(if tab.is_some_and(|t| t.output_watch.is_some()) { "Cancel output notification" } else { "Notify on next output" }, Action::NotifyOutput, self.can_watch_output(index)),
         ];
         if self.focused_pane().is_some_and(|id| self.panes.contains_key(&id)) {
             entries.push(item("Save as a profile", Action::SaveAsProfile, true));

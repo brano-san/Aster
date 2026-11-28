@@ -21,6 +21,11 @@ const COMMAND_CHARS: usize = 480;
 const PREVIEW_CHARS: usize = 120;
 const PREVIEW_ROWS: i32 = 8;
 
+pub(crate) enum CommandEvent {
+    Started,
+    Finished(Option<i32>),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandSummary {
@@ -72,7 +77,7 @@ impl Marks {
         *self = Self { last_id: self.last_id, ..Self::default() };
     }
 
-    pub(crate) fn event(&mut self, term: &Term<Listener>, mark: CommandMark) -> Option<Option<i32>> {
+    pub(crate) fn event(&mut self, term: &Term<Listener>, mark: CommandMark) -> Option<CommandEvent> {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return None;
         }
@@ -102,11 +107,12 @@ impl Marks {
                     (None, command)
                 };
                 self.running = Some(Pending { output: Some(position), command, saved_id });
+                return Some(CommandEvent::Started);
             }
             CommandMark::Done(status) => {
                 let running = self.running.take()?;
                 let Some(id) = running.saved_id.filter(|&id| id > self.last_id)
-                    .or_else(|| self.last_id.checked_add(1)) else { return Some(status) };
+                    .or_else(|| self.last_id.checked_add(1)) else { return Some(CommandEvent::Finished(status)) };
                 self.last_id = id;
                 if let Some(start) = running.output.filter(|start| *start <= position) {
                     let range = start..position;
@@ -125,7 +131,7 @@ impl Marks {
                     }
                     self.limit_commands(term.history_size(), term.screen_lines());
                 }
-                return Some(status);
+                return Some(CommandEvent::Finished(status));
             }
             CommandMark::Output(_) => {}
         }

@@ -264,6 +264,7 @@ impl App {
                     self.mru.remove(source.key);
                     self.active -= usize::from(index < self.active);
                     let destination = &mut self.tabs[self.active];
+                    destination.include_output_tree(&self.panes, &source.root);
                     destination.root.split_tree(pane, side, source.root);
                     destination.zoomed = None;
                     destination.focus = source.focus;
@@ -288,6 +289,7 @@ impl App {
         if !tab.root.remove(pane) {
             return;
         }
+        tab.exclude_output_panes(&self.panes, [pane]);
         let remaining = order.into_iter().filter(|&id| id != pane).collect::<Vec<_>>();
         let origin = remaining[index.saturating_sub(1)];
         tab.focus = origin;
