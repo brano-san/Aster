@@ -316,6 +316,12 @@ impl App {
         let tab = self.tabs.get(self.active);
         let animate_panes = self.animations() && !matches!(self.drag, Drag::Splitter { .. } | Drag::SidebarResize { .. });
         self.motion |= self.pane_motion.settle(tab.map(|t| t.key), content, &layout, tab.and_then(|t| t.zoomed), animate_panes, now);
+        let floating = self.visible_floating();
+        let mut layout = layout;
+        if let Some(pane) = floating {
+            layout.panes.push((pane, crate::floating::floating_rect(content, s)));
+            self.layout = layout.clone();
+        }
         let focus = self.focused_pane();
         let split = layout.panes.len() > 1;
         let broadcast = self.broadcast_targets();
@@ -324,7 +330,17 @@ impl App {
         let blink = self.cursor_blink(now);
         self.panel_motion.headers.retain(|id, _| self.panes.contains_key(id));
         for (id, rect) in &layout.panes {
-            let visual = self.pane_motion.pane(*id, now);
+            let visual = if floating == Some(*id) {
+                let radius = (8.0 * s).round();
+                let line = (1.0 * s).round().max(1.0);
+                g.dl.rect(content, theme.shadow.alpha(0x50));
+                g.dl.shadow(Rect::new(rect.x, rect.y + 6.0 * s, rect.w, rect.h), theme.shadow, radius, (22.0 * s).round());
+                g.dl.outline(Rect::new(rect.x - line, rect.y - line, rect.w + 2.0 * line, rect.h + 2.0 * line), theme.overlay_border, 0.0, line);
+                g.dl.rect(*rect, theme.background);
+                *rect
+            } else {
+                self.pane_motion.pane(*id, now)
+            };
             let pane_from = g.dl.instances.len();
             let gap = if rect.x == content.x { sidebar_gap } else { 0.0 };
             self.draw_pane(g, *id, (*rect, visual), focus == Some(*id), (m, gap, closing_sidebar_right), blink);

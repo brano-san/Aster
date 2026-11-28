@@ -38,6 +38,8 @@ mod list_motion;
 mod overlay_list;
 mod panel_motion;
 pub mod notifications;
+mod floating;
+mod layout_presets;
 mod output_watch;
 pub mod output_views;
 pub mod overlay;

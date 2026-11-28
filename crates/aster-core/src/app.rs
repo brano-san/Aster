@@ -210,13 +210,14 @@ pub(crate) struct Tab {
     pub zoomed: Option<PaneId>,
     pub title: Option<String>,
     pub color: Option<String>,
+    pub layout_preset: Option<usize>,
 }
 
 impl Tab {
     pub(crate) fn new(root: Node, focus: PaneId) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self { key: NEXT.fetch_add(1, Ordering::Relaxed), root, focus, zoomed: None, title: None, color: None, pinned: false, command_watch: Default::default(), output_watch: None, activity: crate::notifications::Activity::new(Instant::now()) }
+        Self { key: NEXT.fetch_add(1, Ordering::Relaxed), root, focus, zoomed: None, title: None, color: None, layout_preset: None, pinned: false, command_watch: Default::default(), output_watch: None, activity: crate::notifications::Activity::new(Instant::now()) }
     }
 }
 
@@ -352,6 +353,7 @@ pub struct App {
     modifier_gesture: shortcut_input::ModifierGesture,
     pub(crate) closed_tabs: Vec<crate::session::TabState>,
     pub(crate) command_bookmarks: BTreeMap<PaneId, crate::output_views::Bookmarks>,
+    pub(crate) floating: Option<crate::floating::Floating>,
     last_tab: Option<PaneId>,
     pub(crate) mru: crate::tabs::MruTabs,
     current_tab: Option<PaneId>,
@@ -495,6 +497,7 @@ impl App {
             modifier_gesture: Default::default(),
             closed_tabs: Vec::new(),
             command_bookmarks: BTreeMap::new(),
+            floating: None,
             last_tab: None,
             mru: crate::tabs::MruTabs::default(),
             current_tab: None,
@@ -935,7 +938,7 @@ impl App {
         Options { scrollback: self.config.terminal.scrollback_lines, cursor, blink: self.cursor_blink_enabled(), word_separators: self.config.terminal.word_separator.clone() }
     }
 
-    fn inherited_cwd(&self, profile: &Profile) -> Option<String> {
+    pub(crate) fn inherited_cwd(&self, profile: &Profile) -> Option<String> {
         let id = self.focused_pane()?;
         let source = &self.panes.get(&id)?.profile;
         if profile.ssh.is_some() && (source.ssh != profile.ssh || source.ssh_options != profile.ssh_options) {
@@ -994,7 +997,7 @@ impl App {
     }
 
     pub(crate) fn focused_pane(&self) -> Option<PaneId> {
-        self.tabs.get(self.active).map(|t| t.focus)
+        self.visible_floating().or_else(|| self.tabs.get(self.active).map(|t| t.focus))
     }
 
     pub(crate) fn serial_pane(&self) -> Option<PaneId> {
@@ -1054,6 +1057,9 @@ impl App {
     }
 
     pub fn close_pane(&mut self, pane: PaneId) {
+        if self.close_floating_pane(pane) {
+            return;
+        }
         let Some(ti) = self.tabs.iter().position(|t| t.root.contains(pane)) else {
             return self.close_hidden_pane(pane);
         };
@@ -1166,6 +1172,7 @@ impl App {
         self.cancel_quick_selection();
         self.effects.extend(self.panes.iter().filter(|(_, p)| p.exited.is_none()).map(|(&pane, p)| Effect::Kill { pane, host_id: p.host_id }));
         self.panes.clear();
+        self.floating = None;
         self.ssh_auth.clear();
         self.ssh_forwards.clear();
         self.ssh_forward_form = None;
@@ -1568,6 +1575,12 @@ impl App {
     }
 
     pub(crate) fn focus_pane(&mut self, pane: PaneId) {
+        if let Some(floating) = self.visible_floating() {
+            if floating == pane {
+                return;
+            }
+            self.hide_floating();
+        }
         if let Some(tab) = self.tabs.get_mut(self.active) {
             if tab.root.contains(pane) && tab.focus != pane {
                 tab.focus = pane;
@@ -1656,6 +1669,8 @@ impl App {
             NotifyCommand => self.toggle_command_watch(),
             NotifyOutput => self.toggle_output_watch(),
             NewPrivateTab => self.open_private_tab(),
+            ToggleFloating => self.toggle_floating(),
+            CycleLayout => self.cycle_layout(),
             OpenBufferTab => self.open_buffer_in_tab(),
             NextBookmark => self.jump_bookmark(false),
             PreviousBookmark => self.jump_bookmark(true),
@@ -2052,7 +2067,7 @@ impl App {
         self.reset_blink();
     }
 
-    fn reset_blink(&mut self) {
+    pub(crate) fn reset_blink(&mut self) {
         self.blink = crate::cursor_motion::Blink::new(self.clock());
         self.dirty = true;
     }
@@ -2686,7 +2701,7 @@ impl App {
     }
 
     pub(crate) fn pane_at(&self, x: f32, y: f32) -> Option<(PaneId, Rect)> {
-        self.layout.panes.iter().find(|(_, r)| r.contains(x, y)).copied()
+        self.layout.panes.iter().rev().find(|(_, r)| r.contains(x, y)).copied()
     }
 
     fn terminal_scrollbar_track(&self, rect: Rect) -> Rect {

@@ -1,0 +1,65 @@
+use super::*;
+use crate::app::Effect;
+use crate::config::Config;
+use crate::keymap::Action;
+use crate::profile::Profile;
+use std::sync::Arc;
+
+fn app() -> App {
+    let mut a = App::new(Config::default(), vec![Profile::new("local:a", "A", "a.exe", &[])], true, None, Arc::new(|| {}));
+    a.set_viewport(1000, 700, 1.0);
+    a.open_default_tab();
+    a.chrome = a.tab_chrome();
+    a.take_effects();
+    a
+}
+
+#[test]
+fn the_floating_pane_keeps_its_process_while_hidden() {
+    let mut a = app();
+    let tiled = a.focused_pane().unwrap();
+    a.run(Action::ToggleFloating);
+    let floating = a.focused_pane().unwrap();
+    assert_ne!(floating, tiled);
+    assert_eq!(a.visible_floating(), Some(floating));
+    assert!(!a.tabs[a.active].root.contains(floating));
+    a.run(Action::ToggleFloating);
+    assert_eq!(a.focused_pane(), Some(tiled));
+    assert!(a.panes.contains_key(&floating));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Kill { pane, .. } if *pane == floating)));
+    a.run(Action::ToggleFloating);
+    assert_eq!(a.focused_pane(), Some(floating));
+}
+
+#[test]
+fn focusing_a_tiled_pane_hides_the_floating_one_and_closing_it_forgets_it() {
+    let mut a = app();
+    let tiled = a.focused_pane().unwrap();
+    a.run(Action::ToggleFloating);
+    let floating = a.focused_pane().unwrap();
+    a.focus_pane(tiled);
+    assert_eq!(a.visible_floating(), None);
+    a.run(Action::ToggleFloating);
+    a.close_pane(floating);
+    assert!(a.floating.is_none());
+    assert!(!a.panes.contains_key(&floating));
+    assert_eq!(a.tabs.len(), 1);
+    assert_eq!(a.focused_pane(), Some(tiled));
+}
+
+#[test]
+fn the_floating_pane_is_not_saved_with_the_session() {
+    let mut a = app();
+    a.run(Action::ToggleFloating);
+    assert_eq!(a.snapshot().tabs.len(), 1);
+}
+
+#[test]
+fn the_floating_rectangle_stays_inside_the_content() {
+    let content = Rect::new(0.0, 40.0, 1000.0, 660.0);
+    let r = floating_rect(content, 1.0);
+    assert!(r.x >= content.x && r.right() <= content.right() && r.y >= content.y && r.bottom() <= content.bottom());
+    assert!(r.w > content.w / 2.0);
+    let tiny = floating_rect(Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
+    assert!(tiny.w <= 200.0 && tiny.h <= 100.0);
+}
