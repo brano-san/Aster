@@ -1341,7 +1341,13 @@ impl App {
                 draw_busy_spinner(&mut g.dl, &mut self.busy, area, s, theme.accent);
                 x += (17.0 * s).round();
             }
-            g.text(x, y, title, ui, if focused { theme.text } else { theme.text_dim }, (right - x - 8.0 * s).max(0.0));
+            let w = g.text(x, y, title, ui, if focused { theme.text } else { theme.text_dim }, (right - x - 8.0 * s).max(0.0));
+            if let Some(git) = self.pane_git(id) {
+                let gx = x + w + (10.0 * s).round();
+                if right - gx > 40.0 * s {
+                    g.text(gx, y, &git.label(), ui, theme.text_dim, (right - gx - 8.0 * s).max(0.0));
+                }
+            }
         }
         g.dl.set_clip(None);
     }

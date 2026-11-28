@@ -30,7 +30,10 @@ impl App {
     }
 
     pub(crate) fn shell_command_finished(&mut self, pane: PaneId, code: Option<i32>, seq: u64) {
-        let started = self.panes.get_mut(&pane).and_then(|pane| pane.command_started.take());
+        let started = self.panes.get_mut(&pane).and_then(|pane| {
+            pane.command_seq = pane.command_seq.wrapping_add(1);
+            pane.command_started.take()
+        });
         let watched = self.finish_command_watch(pane, seq);
         if let Some(key) = watched.filter(|_| self.config.notifications.command_finished) {
             return self.notify_command_finished(key, code);

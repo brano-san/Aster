@@ -52,6 +52,7 @@ pub const USAGE: &str = "Usage:
   aster --replay-vt-fixture FILE
                             verify a terminal fixture without opening a window
   aster doctor              print a diagnostics report
+  aster --safe-mode ...     start a separate instance without extensions
   aster --version | --help";
 
 pub fn parse(args: &[String], cwd: Option<&Path>) -> Parsed {

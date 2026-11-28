@@ -1,0 +1,18 @@
+use aster_core::git_status::{parse_branch, GitInfo};
+use aster_platform::Platform;
+use std::process::{Command, Stdio};
+
+fn git<P: Platform>(dir: &str, args: &[&str]) -> Option<String> {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(dir).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env("GIT_OPTIONAL_LOCKS", "0");
+    let output = P::spawn_extension(&mut command).ok()?.wait_with_output().ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn read<P: Platform>(dir: &str) -> Option<GitInfo> {
+    let head = git::<P>(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let branch = parse_branch(&head)?;
+    let branch = if branch == "HEAD" { git::<P>(dir, &["rev-parse", "--short", "HEAD"]).and_then(|hash| parse_branch(&hash)).unwrap_or(branch) } else { branch };
+    let dirty = git::<P>(dir, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|status| !status.trim().is_empty());
+    Some(GitInfo { branch, dirty })
+}

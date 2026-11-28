@@ -7,6 +7,8 @@ mod desktop;
 mod extension_package;
 mod extension_process;
 mod doctor;
+mod git_info;
+mod profile_files;
 mod scheme_files;
 mod extensions;
 mod handler;
@@ -105,7 +107,7 @@ fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::Pla
     update::on_start::<P>();
     let windows = P::Windows::new()?;
     let waker = windows.waker();
-    let alone = std::env::var_os("ASTER_CAPTURE").is_some() && std::env::var_os("ASTER_INSTANCE").is_none();
+    let alone = (std::env::var_os("ASTER_CAPTURE").is_some() && std::env::var_os("ASTER_INSTANCE").is_none()) || safe_mode();
     let delegated = matches!(request.command, cli::Command::DelegatedConsole { .. });
     let wake = waker.clone();
     let requests = if alone { None } else { P::instance_listen(std::sync::Arc::new(move || wake.wake())) };
@@ -159,8 +161,18 @@ fn host<P: Platform>(base: &str, token: &str) -> i32 {
     }
 }
 
+static SAFE_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn safe_mode() -> bool {
+    SAFE_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    if let Some(index) = args.iter().skip(1).position(|arg| arg == "--safe-mode") {
+        args.remove(index + 1);
+        SAFE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(windows)]
     if args.get(1).is_some_and(|arg| arg == aster_platform_windows::defterm::SERVER_ARG) {
         use aster_platform_windows::{defterm, Windows};

@@ -28,6 +28,7 @@ impl App {
         line("progress", terminal.progress().map_or_else(|| "none".to_owned(), |p| format!("{:?} {}%", p.state, p.percent)));
         line("output sequence", terminal.output_seq().to_string());
         line("modes", format!("{:?}", terminal.mode()));
+        line("git", self.pane_git(pane_id).map_or_else(|| "not a repository or not checked".to_owned(), crate::git_status::GitInfo::label));
         line("font", format!("{} {} px", self.config.terminal.font, self.config.terminal.font_size));
         Some(out)
     }

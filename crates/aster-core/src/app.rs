@@ -98,6 +98,7 @@ pub enum Effect {
     Restart,
     Open(String),
     OpenText { name: String, text: String },
+    GitStatus { pane: PaneId, dir: String },
     ReadSchemeFiles { paths: Vec<String> },
     OpenOutputPath { target: String, reported_cwd: Option<String>, initial_cwd: Option<String>, pid: Option<u32>, editor: String },
     SearchSessions(crate::search_sessions::Request),
@@ -191,6 +192,7 @@ pub(crate) struct Pane {
     pub seen: u64,
     pub activity_seq: u64,
     pub command_started: Option<Instant>,
+    pub command_seq: u64,
 }
 
 impl Pane {
@@ -357,6 +359,7 @@ pub struct App {
     pub(crate) floating: Option<crate::floating::Floating>,
     pub(crate) highlight_rules: Vec<crate::highlights::Rule>,
     pub(crate) copy_mode: Option<crate::copy_mode::CopyMode>,
+    pub(crate) git_status: BTreeMap<PaneId, crate::git_status::PaneGit>,
     last_tab: Option<PaneId>,
     pub(crate) mru: crate::tabs::MruTabs,
     current_tab: Option<PaneId>,
@@ -503,6 +506,7 @@ impl App {
             floating: None,
             highlight_rules: Vec::new(),
             copy_mode: None,
+            git_status: BTreeMap::new(),
             last_tab: None,
             mru: crate::tabs::MruTabs::default(),
             current_tab: None,
@@ -753,6 +757,19 @@ impl App {
         self.sync_scheme_rows();
     }
 
+    pub fn set_detected_profiles(&mut self, profiles: Vec<Profile>) {
+        if self.detected != profiles {
+            self.detected = profiles;
+            self.refresh_extension_contributions();
+            self.dirty = true;
+        }
+    }
+
+    pub fn notify_safe_mode(&mut self) {
+        self.tab_toast = Some(crate::notices::Toast::new(crate::i18n::t("Safe mode: extensions are turned off for this session").to_owned(), self.clock(), Duration::from_secs(12), false));
+        self.dirty = true;
+    }
+
     pub(crate) fn refresh_extension_contributions(&mut self) {
         self.profiles.clone_from(&self.detected);
         self.profiles.extend(self.config.profiles.iter().cloned());
@@ -989,7 +1006,7 @@ impl App {
             global: self.config.terminal.environment.clone(), profile: profile.env.clone(), refresh: self.config.terminal.refresh_environment, set_comspec: self.config.terminal.set_comspec,
         }));
         let launch = Launch { delegation: None, local_environment, elevated: profile.elevated, ssh: profile.ssh.clone(), ssh_options: profile.ssh_options.clone().map(Box::new), serial: profile.serial.clone(), socket: profile.socket.clone(), stream: profile.stream.clone(), clear_after_connect: profile.clear_after_connect, command: profile.command.clone(), args, cwd, env, private: profile.private, cols: 80, rows: 24 };
-        self.panes.insert(id, Pane { terminal, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, ssh_connecting: false, reconnect_at: None, generation: 0, queued: Vec::new(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, command_started: None });
+        self.panes.insert(id, Pane { terminal, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, ssh_connecting: false, reconnect_at: None, generation: 0, queued: Vec::new(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, command_started: None, command_seq: 0 });
         id
     }
 
@@ -1088,6 +1105,7 @@ impl App {
         self.forget_output_watch_pane(pane);
         self.command_bookmarks.remove(&pane);
         self.copy_mode.take_if(|mode| mode.pane == pane);
+        self.git_status.remove(&pane);
         self.forget_clipboard_writes(pane);
         self.background_launches.retain(|&id| id != pane);
         self.end_file_transfers(pane);
@@ -3406,6 +3424,7 @@ impl App {
         self.poll_tab_pick_probe();
         self.scan_prompts();
         self.poll_background_activity(Instant::now());
+        self.poll_git_status();
         self.dirty = true;
     }
 

@@ -1,0 +1,73 @@
+use crate::app::{App, Effect};
+use crate::panes::PaneId;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitInfo {
+    pub branch: String,
+    pub dirty: bool,
+}
+
+impl GitInfo {
+    pub fn label(&self) -> String {
+        format!("\u{2387} {}{}", self.branch, if self.dirty { "*" } else { "" })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PaneGit {
+    dir: String,
+    seq: u64,
+    pub(crate) info: Option<GitInfo>,
+}
+
+pub fn parse_branch(head: &str) -> Option<String> {
+    let head = head.trim();
+    (!head.is_empty() && !head.contains(char::is_whitespace)).then(|| head.to_owned())
+}
+
+impl App {
+    fn wants_git(&self, pane: PaneId) -> bool {
+        self.panes.get(&pane).is_some_and(|p| {
+            p.profile.is_local() && !p.profile.is_wsl() && !p.profile.viewer && p.exited.is_none()
+                && (self.config.appearance.pane_titles || p.name.is_some())
+        })
+    }
+
+    pub(crate) fn poll_git_status(&mut self) {
+        let panes: Vec<PaneId> = self.panes.keys().copied().collect();
+        for pane in panes {
+            if !self.wants_git(pane) {
+                self.git_status.remove(&pane);
+                continue;
+            }
+            let Some(dir) = self.pane_cwd(pane).filter(|dir| !dir.is_empty()) else { continue };
+            let seq = self.panes.get(&pane).map_or(0, |p| p.command_seq);
+            let entry = self.git_status.entry(pane).or_default();
+            if entry.dir != dir || entry.seq != seq {
+                if entry.dir != dir {
+                    entry.info = None;
+                }
+                entry.dir.clone_from(&dir);
+                entry.seq = seq;
+                self.effects.push(Effect::GitStatus { pane, dir });
+            }
+        }
+    }
+
+    pub fn set_git_status(&mut self, pane: PaneId, dir: &str, info: Option<GitInfo>) {
+        if let Some(entry) = self.git_status.get_mut(&pane).filter(|entry| entry.dir == dir) {
+            if entry.info != info {
+                entry.info = info;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn pane_git(&self, pane: PaneId) -> Option<&GitInfo> {
+        self.git_status.get(&pane).and_then(|entry| entry.info.as_ref())
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/git_status.rs"]
+mod tests;

@@ -334,6 +334,7 @@
 "{hours} h {minutes} min" = "{hours} ч {minutes} мин"
 "Notify on next output" = "Уведомить при следующем выводе"
 "Inspect the terminal" = "Осмотреть терминал"
+"Safe mode: extensions are turned off for this session" = "Безопасный режим: расширения отключены на этот сеанс"
 "Save the window as a snapshot" = "Сохранить окно как снимок"
 "Enter a name for the window snapshot" = "Введите имя снимка окна"
 "An existing snapshot with this name is replaced" = "Снимок с таким именем будет заменён"

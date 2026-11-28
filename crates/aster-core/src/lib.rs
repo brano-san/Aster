@@ -44,6 +44,7 @@ pub mod highlights;
 mod copy_mode;
 pub mod macros;
 mod inspector;
+pub mod git_status;
 mod output_watch;
 pub mod snapshots;
 mod scheme_transfer;

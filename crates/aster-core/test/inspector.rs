@@ -36,3 +36,14 @@ fn a_finished_process_no_longer_shows_tab_progress() {
         assert!(a.tab_progress(a.active).is_none());
     }
 }
+
+#[test]
+fn safe_mode_and_file_profiles_reach_the_window() {
+    let mut a = App::new(Config::default(), vec![Profile::new("local:a", "A", "a.exe", &[])], true, None, Arc::new(|| {}));
+    a.notify_safe_mode();
+    assert_eq!(a.tab_toast.as_ref().unwrap().text, "Safe mode: extensions are turned off for this session");
+    let mut extra = Profile::new("file:hosts:box", "Box", "ssh", &[]);
+    extra.ssh = Some("me@box".into());
+    a.set_detected_profiles(vec![Profile::new("local:a", "A", "a.exe", &[]), extra]);
+    assert!(a.find_profile("file:hosts:box").is_some());
+}
