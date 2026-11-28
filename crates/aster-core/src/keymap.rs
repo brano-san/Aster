@@ -107,6 +107,7 @@ pub enum Action {
     NotifyCommand,
     NotifyOutput,
     OpenLog,
+    DiagnosticsReport,
     StartMenuShortcut,
     InstallForUser,
     DefaultTerminal(bool),
@@ -232,6 +233,7 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::NotifyCommand, "notify-command", "Notify when the command finishes"),
     (Action::NotifyOutput, "notify-output", "Notify on next output"),
     (Action::OpenLog, "open-log", "Open the log folder"),
+    (Action::DiagnosticsReport, "diagnostics-report", "Open a diagnostics report"),
     (Action::EditEnvironment, "edit-environment", "Edit environment variables"),
     #[cfg(windows)]
     (Action::StartMenuShortcut, "start-menu-shortcut", "Toggle Start menu shortcut"),

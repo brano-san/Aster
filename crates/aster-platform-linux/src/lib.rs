@@ -43,6 +43,12 @@ impl Platform for Linux {
         Ok(LinuxText::new())
     }
 
+    fn os_version() -> String {
+        std::fs::read_to_string("/etc/os-release").ok().and_then(|text| {
+            text.lines().find_map(|line| line.strip_prefix("PRETTY_NAME=")).map(|name| name.trim_matches('"').to_owned())
+        }).unwrap_or_default()
+    }
+
     fn font_families(monospace: bool) -> Vec<String> {
         fonts::fonts().wait().fc.as_ref().map(|fc| fc.families(monospace)).unwrap_or_default()
     }

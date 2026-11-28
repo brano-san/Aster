@@ -61,7 +61,7 @@ impl Field {
     }
 
     fn text(self, value: impl Into<String>) -> EditorField {
-        EditorField { id: self, label: self.label().into(), value: value.into(), choices: Vec::new(), editable: true }
+        EditorField { id: self, label: self.label().into(), value: value.into(), choices: Vec::new(), editable: true, inherited: None }
     }
 
     fn choice(self, value: impl Into<String>, choices: Choices, editable: bool) -> EditorField {
@@ -82,6 +82,7 @@ pub struct EditorField {
     pub value: String,
     pub choices: Choices,
     pub editable: bool,
+    pub inherited: Option<String>,
 }
 
 impl std::fmt::Debug for EditorField {
@@ -118,6 +119,7 @@ impl EditorField {
         if self.id == Field::ForwardDestination && !self.editable { return ""; }
         if self.id == Field::Color { return &self.value; }
         if self.is_icon() && self.value.is_empty() { return t("Automatic"); }
+        if let Some(inherited) = self.inherited.as_deref().filter(|_| self.value.is_empty()) { return inherited; }
         self.choices.iter().find(|(k, _)| k == &self.value).map_or(&self.value, |(_, v)| v)
     }
 
@@ -255,7 +257,25 @@ impl ProfileEditor {
         let algorithm_options = p.ssh_options.as_ref().and_then(|s| s.algorithms.clone()).unwrap_or_default();
         let mut editor = Self { original, error: None, tab: 0, focus: 0, tabs, choice: None, source: p, defaults, kind, groups: config.groups.clone(), global: config.profile_defaults.clone(), jump_choices: Vec::new(), proxy_arguments: BTreeMap::new(), algorithm_catalog: Default::default(), algorithm_options };
         editor.set_jump_profiles(&config.profiles);
+        if !is_defaults { editor.mark_inherited(config); }
         editor
+    }
+
+    fn mark_inherited(&mut self, config: &Config) {
+        use crate::value_source::profile_origin;
+        let p = &self.source;
+        let origins = [
+            (Field::Exit, profile_origin(p, config, |d| d.on_exit.map(|v| enum_text(Some(v))))),
+            (Field::KeepTitle, profile_origin(p, config, |d| d.keep_tab_title.map(|v| v.to_string()))),
+            (Field::ClearAfterConnect, profile_origin(p, config, |d| d.clear_after_connect.map(|v| v.to_string()))),
+            (Field::Admin, profile_origin(p, config, |d| d.admin.map(|v| v.to_string()))),
+            (Field::Scheme, profile_origin(p, config, |d| d.scheme.clone())),
+        ];
+        for field in self.tabs.iter_mut().flat_map(|tab| tab.fields.iter_mut()) {
+            let Some((_, Some((value, origin)))) = origins.iter().find(|(id, _)| *id == field.id) else { continue };
+            let label = field.choices.iter().find(|(key, _)| key == value).map_or(value.as_str(), |(_, label)| label.as_str());
+            field.inherited = Some(origin.describe(label));
+        }
     }
 
     pub(crate) fn global_environment(env: &BTreeMap<String, String>) -> Self {

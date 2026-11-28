@@ -982,6 +982,19 @@ impl<P: Platform> Handler<P> {
                 }
             }
             Effect::RevealFile(path) => self.desktop.send(move || P::reveal_file(&path)),
+            Effect::DiagnosticsReport => {
+                let Some(path) = self.config_path.as_deref().and_then(|p| p.parent()).map(|dir| dir.join("diagnostics.txt")) else { return };
+                let spawned = std::thread::Builder::new().name("aster-diagnostics".into()).spawn(move || {
+                    let (report, _) = crate::doctor::report::<P>();
+                    match std::fs::write(&path, report) {
+                        Ok(()) => P::open(&path.to_string_lossy()),
+                        Err(error) => tracing::error!("diagnostics report: {error}"),
+                    }
+                });
+                if let Err(error) = spawned {
+                    tracing::error!("diagnostics report: {error}");
+                }
+            }
             Effect::OpenLog | Effect::OpenConfigFolder => {
                 if let Some(dir) = self.config_path.as_deref().and_then(|p| p.parent()) {
                     P::open(&dir.to_string_lossy());

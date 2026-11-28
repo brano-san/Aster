@@ -30,6 +30,7 @@ pub struct Request {
 pub enum Parsed {
     Request(Command),
     ReplayFixture(String),
+    Doctor,
     Version,
     Help,
     Error(String),
@@ -50,6 +51,7 @@ pub const USAGE: &str = "Usage:
                             open a tab with terminal fixture recording enabled
   aster --replay-vt-fixture FILE
                             verify a terminal fixture without opening a window
+  aster doctor              print a diagnostics report
   aster --version | --help";
 
 pub fn parse(args: &[String], cwd: Option<&Path>) -> Parsed {
@@ -79,6 +81,7 @@ pub fn parse(args: &[String], cwd: Option<&Path>) -> Parsed {
         None => Parsed::Request(Command::Window),
         Some("--new-window") if args.len() == 1 => Parsed::Request(Command::Window),
         Some("--version" | "-V") => Parsed::Version,
+        Some("doctor" | "--doctor") if args.len() == 1 => Parsed::Doctor,
         Some("--help" | "-h") => Parsed::Help,
         Some("--hidden") if args.len() == 1 => Parsed::Request(Command::Hidden),
         Some("--record-vt-fixtures") if args.len() == 1 => Parsed::Request(Command::RecordVtFixture),

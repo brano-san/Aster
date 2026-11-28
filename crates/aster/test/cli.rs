@@ -14,6 +14,9 @@ fn no_arguments_open_a_window_and_flags_print_information() {
     assert_eq!(parsed(&[]), Parsed::Request(Command::Window));
     assert_eq!(parsed(&["--new-window"]), Parsed::Request(Command::Window));
     assert_eq!(parsed(&["--version"]), Parsed::Version);
+    assert_eq!(parsed(&["doctor"]), Parsed::Doctor);
+    assert_eq!(parsed(&["--doctor"]), Parsed::Doctor);
+    assert!(matches!(parsed(&["doctor", "x"]), Parsed::Error(_)));
     assert_eq!(parsed(&["-h"]), Parsed::Help);
     assert!(matches!(parsed(&["--bogus"]), Parsed::Error(_)));
 }

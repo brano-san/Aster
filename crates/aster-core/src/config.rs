@@ -591,6 +591,8 @@ fn format_error(text: &str, e: toml::de::Error) -> String {
     crate::i18n::tf("Line {line}, column {column}: {error}", &[("line", &line.to_string()), ("column", &column.to_string()), ("error", e.message())])
 }
 
+pub const SCHEMA_VERSION: u32 = crate::config_schema::CURRENT;
+
 impl Config {
     pub(crate) fn profile_in_picker(&self, profile: &Profile) -> bool {
         !self.profile_hidden(profile) && (self.picker.show_builtin_profiles || !profile.builtin

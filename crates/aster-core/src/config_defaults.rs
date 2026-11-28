@@ -7,6 +7,10 @@ pub fn apply_os_defaults(terminal: &mut Terminal) {
     }
 }
 
+pub fn os_default_keys() -> &'static [&'static str] {
+    if cfg!(windows) { &["terminal.font"] } else { &[] }
+}
+
 pub fn overrides(config: &Config) -> Result<Table, toml::ser::Error> {
     let mut settings = Table::try_from(config)?;
     let defaults = Table::try_from(Config::default())?;

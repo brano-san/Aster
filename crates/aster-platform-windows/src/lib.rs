@@ -83,6 +83,10 @@ impl Platform for Windows {
     type Renderer = D3dRenderer;
     type Text = DWriteText;
 
+    fn os_version() -> String {
+        defterm_registration::os_version()
+    }
+
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
         use std::os::windows::process::CommandExt;
         use windows::Win32::System::Threading::CREATE_NO_WINDOW;

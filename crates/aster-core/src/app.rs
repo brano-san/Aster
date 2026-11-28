@@ -99,6 +99,7 @@ pub enum Effect {
     OpenOutputPath { target: String, reported_cwd: Option<String>, initial_cwd: Option<String>, pid: Option<u32>, editor: String },
     SearchSessions(crate::search_sessions::Request),
     OpenLog,
+    DiagnosticsReport,
     StartMenuShortcut(bool),
     InstallForUser,
     DefaultTerminal(bool),
@@ -1632,6 +1633,7 @@ impl App {
             NotifyCommand => self.toggle_command_watch(),
             NotifyOutput => self.toggle_output_watch(),
             OpenLog => self.effects.push(Effect::OpenLog),
+            DiagnosticsReport => self.effects.push(Effect::DiagnosticsReport),
             EditEnvironment => self.edit_environment(),
             StartMenuShortcut => self.effects.push(Effect::StartMenuShortcut(!self.start_menu_shortcut)),
             InstallForUser => {

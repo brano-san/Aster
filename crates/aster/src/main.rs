@@ -6,6 +6,7 @@ mod config_file;
 mod desktop;
 mod extension_package;
 mod extension_process;
+mod doctor;
 mod extensions;
 mod handler;
 mod log;
@@ -222,6 +223,14 @@ fn main() {
         cli::Parsed::Version => {
             say(&format!("Aster {}", env!("CARGO_PKG_VERSION")));
             return;
+        }
+        cli::Parsed::Doctor => {
+            #[cfg(windows)]
+            let (report, code) = doctor::report::<aster_platform_windows::Windows>();
+            #[cfg(target_os = "linux")]
+            let (report, code) = doctor::report::<aster_platform_linux::Linux>();
+            say(report.trim_end());
+            std::process::exit(code);
         }
         cli::Parsed::Help => {
             say(cli::USAGE);

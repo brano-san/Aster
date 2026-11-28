@@ -267,6 +267,7 @@ pub const SETTINGS: &[Setting] = &[
     item(SYSTEM, "system.explorer-menu", "Explorer menu", "Add Aster commands to file and folder menus in Windows Explorer", Control::Toggle),
     item(SYSTEM, "updates.check-automatically", "Check for updates automatically", "Look for a new version each time Aster starts", Control::Toggle),
     item(SYSTEM, "action.open-log", "Log", "Open the folder with the log file", Control::Run { action: &Action::OpenLog, label: "Open folder" }),
+    item(SYSTEM, "action.diagnostics-report", "Diagnostics report", "Check the system, config, shells and fonts, and edit the report before attaching it to a bug report", Control::Run { action: &Action::DiagnosticsReport, label: "Open" }),
     item(SYSTEM, "action.open-config-file", "Config file", "Open the config file in the system editor", Control::Run { action: &Action::OpenConfigFile, label: "Edit" }),
     item(SYSTEM, "system.autostart", "Start at sign-in", "Launch Aster automatically for your user account", Control::Toggle),
     item(SYSTEM, "action.install-launcher", "Add to the applications menu", "Create a launcher for Aster and its profiles", Control::Run { action: &Action::ApplicationsMenu(true), label: "Add" }),

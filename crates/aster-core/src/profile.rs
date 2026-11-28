@@ -224,7 +224,7 @@ impl Profile {
         self.id.starts_with("local:wsl") || self.command.rsplit(['/', '\\']).next().is_some_and(|name| name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wsl"))
     }
 
-    fn defaults_kind(&self) -> Option<&'static str> {
+    pub(crate) fn defaults_kind(&self) -> Option<&'static str> {
         if self.layout.is_some() {
             None
         } else if self.ssh.is_some() {

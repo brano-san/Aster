@@ -77,3 +77,4 @@ pub mod theme;
 pub mod update;
 pub mod view;
 mod workspaces;
+pub mod value_source;

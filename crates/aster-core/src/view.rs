@@ -3032,6 +3032,7 @@ impl App {
             let inset = if setting.key == "info.sync-status" { 43.0 } else { 28.0 };
             Some((index, wrapped_info(g, &self.setting_text(setting), small, (width - inset * s).max(1.0))))
         }).collect();
+        let sources = crate::value_source::Sources::new(&self.config);
         let Some(page) = self.settings.as_mut() else { return };
         page.info_rows = info_rows;
         page.shortcut_rows.clear();
@@ -3310,7 +3311,13 @@ impl App {
                         continue;
                     }
                     let tw = (row.control.x - tx - 16.0 * s).max(0.0);
-                    g.text(tx, row.rect.y + (25.0 * s).round(), t(setting.label), ui, theme.text, tw);
+                    let label_w = g.text(tx, row.rect.y + (25.0 * s).round(), t(setting.label), ui, theme.text, tw);
+                    if let Some(source) = sources.of(setting.key).label().filter(|_| !matches!(setting.control, Control::ReadOnly(_) | Control::Run { .. })) {
+                        let gap = (10.0 * s).round();
+                        if label_w + gap + 40.0 * s < tw {
+                            g.text(tx + label_w + gap, row.rect.y + (25.0 * s).round(), source, small, theme.accent, tw - label_w - gap);
+                        }
+                    }
                     let notice = if setting.key == "appearance.background-image" && self.background.failed {
                         Some(t("Could not load the background image"))
                     } else if selected && setting.key == "vault.remember-minutes" {

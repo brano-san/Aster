@@ -69,6 +69,14 @@ extern "system" {
     fn RtlGetVersion(version: *mut OSVERSIONINFOW) -> i32;
 }
 
+pub(crate) fn os_version() -> String {
+    let mut version = OSVERSIONINFOW { dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+    if unsafe { RtlGetVersion(&mut version) } < 0 {
+        return String::new();
+    }
+    format!("{}.{}.{}", version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber)
+}
+
 fn supported() -> bool {
     let mut version = OSVERSIONINFOW { dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
     if unsafe { RtlGetVersion(&mut version) } < 0 || version.dwBuildNumber < 22000 {
