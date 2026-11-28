@@ -1098,6 +1098,12 @@ impl App {
             }
         });
         let dpi = self.scale;
+        for hl in crate::highlights::visible(&t, &self.highlight_rules) {
+            let r = cell_rect(hl.line, hl.start, hl.end.saturating_sub(hl.start).max(1));
+            g.dl.rect(r, rgb(hl.color).alpha(0x38));
+            let thick = (1.0 * dpi).round().max(1.0);
+            g.dl.rect(Rect::new(r.x, r.bottom() - thick, r.w, thick), rgb(hl.color));
+        }
         for mt in &matches {
             let r = cell_rect(mt.line, mt.start, mt.end.saturating_sub(mt.start).max(1));
             if mt.current {

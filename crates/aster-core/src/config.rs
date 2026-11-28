@@ -554,6 +554,8 @@ pub struct Config {
     pub groups: Vec<ProfileGroup>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub profile_defaults: BTreeMap<String, ProfileDefaults>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<crate::highlights::HighlightRule>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -597,6 +599,7 @@ impl Default for Config {
             version: crate::config_schema::CURRENT,
             include: Vec::new(),
             included: Vec::new(),
+            highlights: Vec::new(),
             terminal,
             appearance,
             colors: Colors::default(),

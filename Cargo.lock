@@ -181,6 +181,7 @@ dependencies = [
  "aster-gfx",
  "aster-proto",
  "aster-vt",
+ "regex",
  "serde",
  "serde_json",
  "toml",

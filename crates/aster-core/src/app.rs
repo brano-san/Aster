@@ -355,6 +355,7 @@ pub struct App {
     pub(crate) closed_tabs: Vec<crate::session::TabState>,
     pub(crate) command_bookmarks: BTreeMap<PaneId, crate::output_views::Bookmarks>,
     pub(crate) floating: Option<crate::floating::Floating>,
+    pub(crate) highlight_rules: Vec<crate::highlights::Rule>,
     last_tab: Option<PaneId>,
     pub(crate) mru: crate::tabs::MruTabs,
     current_tab: Option<PaneId>,
@@ -499,6 +500,7 @@ impl App {
             closed_tabs: Vec::new(),
             command_bookmarks: BTreeMap::new(),
             floating: None,
+            highlight_rules: Vec::new(),
             last_tab: None,
             mru: crate::tabs::MruTabs::default(),
             current_tab: None,
@@ -531,6 +533,7 @@ impl App {
         };
         app.restyle();
         app.apply_language();
+        app.compile_highlights();
         app.sync_profile_sidebar();
         app.effects.push(Effect::Surface { backdrop: app.config.appearance.backdrop, blur: effective_background_blur(&app.config.appearance) });
         app.request_background_image();
@@ -848,6 +851,7 @@ impl App {
     pub fn set_config(&mut self, config: Config) {
         let background_changed = self.config.appearance.background_image != config.appearance.background_image;
         let schemes_changed = self.config.color_schemes != config.color_schemes;
+        let highlights_changed = self.config.highlights != config.highlights;
         let changed_version = config.version != self.config.version;
         let extensions_changed = self.config.extensions.disabled != config.extensions.disabled;
         let extension_index_changed = self.config.extensions.index_url != config.extensions.index_url;
@@ -865,6 +869,9 @@ impl App {
         }
         let sync_changed = !self.config.sync.same_store(&config.sync) || self.config.sync.ready() != config.sync.ready();
         self.config = config;
+        if highlights_changed {
+            self.compile_highlights();
+        }
         if extension_index_changed { self.extension_index_changed(); }
         self.profiles.clone_from(&self.detected);
         self.profiles.extend(self.config.profiles.iter().cloned());
@@ -1674,6 +1681,8 @@ impl App {
             ImportColorSchemes => self.request_scheme_import(Vec::new()),
             ExportColorSchemes => self.export_schemes(),
             CycleLayout => self.cycle_layout(),
+            NextHighlight => self.jump_highlight(false),
+            PreviousHighlight => self.jump_highlight(true),
             OpenBufferTab => self.open_buffer_in_tab(),
             NextBookmark => self.jump_bookmark(false),
             PreviousBookmark => self.jump_bookmark(true),
