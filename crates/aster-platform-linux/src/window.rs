@@ -17,7 +17,7 @@ use winit::data_transfer::{DataTransferSendBuilder, TypeHint};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton as WinitButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::run_on_demand::EventLoopExtRunOnDemand;
-use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle};
+use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, ControlFlow, DndAction, EventLoop, EventLoopProxy, OwnedDisplayHandle};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::monitor::Fullscreen;
 use winit::platform::{wayland::WindowAttributesWayland, x11::WindowAttributesX11};
@@ -536,7 +536,7 @@ impl WindowSystem for LinuxWindows {
             ready.store(true, Ordering::Release);
             ready_waker.wake();
         }));
-        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, notification_tx, notification_clicks, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, pastes: HashMap::new(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
+        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, notification_tx, notification_clicks, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, pastes: HashMap::new(), drags: HashMap::new(), drag_fetches: HashMap::new(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
         self.event_loop.run_app_on_demand(&mut app).map_err(|e| PlatformError::new(-1, format!("event loop: {e}")))?;
         app.error.map_or(Ok(()), Err)
     }
@@ -564,6 +564,8 @@ struct Loop<H> {
     monitors: Vec<Monitor>,
     next_monitor_scan: Option<Instant>,
     pastes: HashMap<AsyncRequestSerial, (WindowId, Option<PasteTarget>)>,
+    drags: HashMap<winit::data_transfer::DataTransferId, FileDrag>,
+    drag_fetches: HashMap<AsyncRequestSerial, winit::data_transfer::DataTransferId>,
     pending: Arc<AtomicBool>,
     next_id: WindowId,
     mods: ModifiersState,
@@ -571,7 +573,102 @@ struct Loop<H> {
     error: Option<PlatformError>,
 }
 
+struct FileDrag {
+    window: WindowId,
+    position: (f32, f32),
+    paths: Option<Vec<String>>,
+    dropped: bool,
+}
+
+pub(crate) fn file_uri_path(uri: &str) -> Option<String> {
+    let rest = uri.trim().strip_prefix("file://")?;
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut iter = path.bytes();
+    while let Some(b) = iter.next() {
+        if b == b'%' {
+            let hi = (iter.next()? as char).to_digit(16)?;
+            let lo = (iter.next()? as char).to_digit(16)?;
+            bytes.push((hi * 16 + lo) as u8);
+        } else {
+            bytes.push(b);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
 impl<H: WindowHandler<LinuxWindows>> Loop<H> {
+    fn drag_event(&mut self, window: WindowId, event: Event) {
+        if let Some(node) = self.nodes.iter().find(|n| n.window.id == window) {
+            self.handler.event(&node.window, event);
+        }
+    }
+
+    fn file_drag(&mut self, el: &dyn ActiveEventLoop, id: winit::window::WindowId, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::DragEntered { id: transfer, position } => {
+                let Some(window) = self.nodes.iter().find(|n| n.window.raw.id() == id).map(|n| n.window.id) else { return true };
+                let _ = el.set_valid_dnd_actions(*transfer, &[DndAction::Copy]);
+                let position = position.map_or((0.0, 0.0), |p| (p.x as f32, p.y as f32));
+                self.drags.insert(*transfer, FileDrag { window, position, paths: None, dropped: false });
+                match el.fetch_data_transfer(*transfer, &TypeHint::UriList) {
+                    Ok(serial) => { self.drag_fetches.insert(serial, *transfer); }
+                    Err(e) => tracing::debug!("dropped data has no file list: {e}"),
+                }
+                true
+            }
+            WindowEvent::DragPosition { id: transfer, position, .. } => {
+                let Some(drag) = self.drags.get_mut(transfer) else { return true };
+                drag.position = (position.x as f32, position.y as f32);
+                if let Some(count) = drag.paths.as_ref().map(Vec::len).filter(|&n| n > 0) {
+                    let (window, (x, y)) = (drag.window, drag.position);
+                    self.drag_event(window, Event::FileDragOver { x, y, count });
+                }
+                true
+            }
+            WindowEvent::DragDropped { id: transfer, .. } => {
+                let Some(drag) = self.drags.get_mut(transfer) else { return true };
+                if let Some(paths) = drag.paths.take() {
+                    let (window, (x, y)) = (drag.window, drag.position);
+                    self.drags.remove(transfer);
+                    self.drag_event(window, if paths.is_empty() { Event::FileDragLeave } else { Event::FilesDropped { x, y, paths } });
+                } else {
+                    drag.dropped = true;
+                }
+                true
+            }
+            WindowEvent::DragLeft { id: transfer } => {
+                if let Some(drag) = self.drags.get(transfer).filter(|drag| !drag.dropped) {
+                    let window = drag.window;
+                    self.drags.remove(transfer);
+                    self.drag_event(window, Event::FileDragLeave);
+                }
+                true
+            }
+            WindowEvent::DataTransferReceived { serial, value, .. } if self.drag_fetches.contains_key(serial) => {
+                let Some(transfer) = self.drag_fetches.remove(serial) else { return true };
+                let paths: Vec<String> = value.try_as_uris().unwrap_or_default().iter().filter_map(|uri| file_uri_path(uri)).collect();
+                let Some(drag) = self.drags.get_mut(&transfer) else { return true };
+                let (window, (x, y), dropped) = (drag.window, drag.position, drag.dropped);
+                if dropped {
+                    self.drags.remove(&transfer);
+                    self.drag_event(window, if paths.is_empty() { Event::FileDragLeave } else { Event::FilesDropped { x, y, paths } });
+                } else {
+                    let count = paths.len();
+                    drag.paths = Some(paths);
+                    if count > 0 {
+                        self.drag_event(window, Event::FileDragOver { x, y, count });
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn settle(&mut self, el: &dyn ActiveEventLoop) {
         if !self.started {
             return;
@@ -869,6 +966,10 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
     }
 
     fn window_event(&mut self, el: &dyn ActiveEventLoop, id: winit::window::WindowId, event: WindowEvent) {
+        if self.file_drag(el, id, &event) {
+            self.settle(el);
+            return;
+        }
         if let WindowEvent::DataTransferReceived { serial, value, .. } = event {
             if let Some((window, input)) = self.pastes.remove(&serial) {
                 if let Some(node) = self.nodes.iter().find(|n| n.window.id == window) {

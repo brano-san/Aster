@@ -64,6 +64,7 @@ mod settings_colors;
 pub mod vault_settings;
 pub mod ssh;
 mod ssh_auth;
+mod file_drop;
 mod ssh_host_key;
 mod ssh_status;
 mod ssh_forward_form;

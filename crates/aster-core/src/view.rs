@@ -387,6 +387,7 @@ impl App {
             g.dl.rect(self.pane_motion.splitter(&sp.path, now), theme.divider);
         }
         self.draw_pane_rearrangement(g, now);
+        self.draw_drop_hint(g);
         let mut controls = std::mem::take(&mut self.control_motion);
         let mut control_frame = controls.begin(now, self.animations());
         let sidebar_above_settings = sidebar.is_none() && self.settings.as_ref().is_some_and(|page| {
@@ -1639,6 +1640,25 @@ impl App {
         ime
     }
 
+    fn draw_drop_hint<B: TextBackend>(&self, g: &mut Gfx<B>) {
+        let Some(hint) = &self.drop_hint else { return };
+        let s = self.ui();
+        let theme = self.theme;
+        let line = (2.0 * s).round().max(1.0);
+        let radius = 6.0 * s;
+        g.dl.round_rect(hint.area, theme.accent.alpha(0x1c), radius);
+        g.dl.outline(hint.area, theme.accent, radius, line);
+        let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
+        let label = hint.action.label();
+        let w = (g.measure(&label, ui) + 20.0 * s).min(hint.area.w.max(40.0 * s));
+        let h = (26.0 * s).round();
+        let x = (hint.x + 14.0 * s).min(hint.area.right() - w).max(hint.area.x);
+        let y = (hint.y + 18.0 * s).min(hint.area.bottom() - h).max(hint.area.y);
+        let chip = Rect::new(x, y, w, h).snap();
+        g.dl.round_rect(chip, theme.accent, 5.0 * s);
+        centered(g, chip, &label, ui, theme.on_accent);
+    }
+
     fn draw_ssh_host_key<B: TextBackend>(&self, g: &mut Gfx<B>, pane: Rect, panel: &crate::ssh_host_key::Panel, focused: bool) -> Rect {
         let s = self.ui();
         let theme = self.theme;
@@ -1652,7 +1672,8 @@ impl App {
         let width = panel.geometry(pane, s).body.w.max(1.0);
         let before = wrapped_info(g, &panel.text_before(), ui, width);
         let after = wrapped_info(g, &panel.text_after(), ui, width);
-        panel.rows.set(before.len() + after.len() + 1);
+        panel.rows.set((before.len(), after.len()));
+        *panel.button_widths.borrow_mut() = panel.buttons().iter().map(|button| (g.measure(button.label(), ui) + 28.0 * s).max(96.0 * s)).collect();
         let geo = panel.geometry(pane, s);
         let warning = theme.accent;
         g.dl.rect(pane, theme.dim);
@@ -1671,9 +1692,8 @@ impl App {
         let inner = geo.fingerprint.inset(8.0 * s, 0.0);
         let y = baseline(g, inner, mono);
         g.text(inner.x, y, &panel.prompt.fingerprint, mono, theme.text, inner.w);
-        let after_top = geo.fingerprint.bottom() + 6.0 * s;
         for (k, text) in after.iter().enumerate() {
-            let r = Rect::new(geo.body.x, after_top + k as f32 * row_h, geo.body.w, row_h);
+            let r = Rect::new(geo.after.x, geo.after.y + k as f32 * row_h, geo.after.w, row_h);
             let y = baseline(g, r, ui);
             g.text(r.x, y, text, ui, theme.text_dim, r.w);
         }

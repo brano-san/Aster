@@ -752,7 +752,9 @@ impl<H: WindowHandler<Win32>> Shared<H> {
         }
         node.window.dpi.set(GetDpiForWindow(hwnd));
         apply_dark(hwnd, opts.dark);
-        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+        if !crate::drop_target::register(hwnd) {
+            windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+        }
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         update_size(&node.window);
         self.nodes.borrow_mut().push(node.clone());
@@ -1399,6 +1401,12 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             s.send(Event::MouseUp { x, y, button });
             Some(LRESULT(if msg == WM_XBUTTONUP { 1 } else { 0 }))
         }
+        crate::drop_target::WM_DROP_EVENT => {
+            if let Some(event) = crate::drop_target::take_event(lp) {
+                s.send(event);
+            }
+            Some(LRESULT(0))
+        }
         WM_DROPFILES => {
             use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
             let drop = HDROP(wp.0 as _);
@@ -1556,6 +1564,7 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             Some(LRESULT(0))
         }
         WM_DESTROY => {
+            crate::drop_target::revoke(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if let Some(provider) = w.accessibility.get() {
                 provider.disconnect(hwnd);

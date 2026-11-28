@@ -266,7 +266,7 @@ impl App {
                 self.dirty = true;
             }
             Event::Key { .. } | Event::Char(_) | Event::AltChar(_) | Event::MouseDown { .. } | Event::MouseUp { .. }
-                | Event::Wheel { .. } | Event::DroppedFiles(_) => {}
+                | Event::Wheel { .. } | Event::DroppedFiles(_) | Event::FileDragOver { .. } | Event::FileDragLeave | Event::FilesDropped { .. } => {}
             _ => return false,
         }
         true

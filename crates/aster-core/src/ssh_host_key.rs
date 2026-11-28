@@ -4,7 +4,7 @@ use crate::input::{Key, Mods, MouseButton};
 use crate::panes::PaneId;
 use aster_gfx::render::Rect;
 use aster_proto::ssh::{HostKeyAnswer, HostKeyDecision, HostKeyPrompt};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +44,8 @@ pub(crate) struct Panel {
     pub prompt: HostKeyPrompt,
     pub opened_at: Instant,
     pub focus: usize,
-    pub rows: Cell<usize>,
+    pub rows: Cell<(usize, usize)>,
+    pub button_widths: RefCell<Vec<f32>>,
 }
 
 pub(crate) struct Geometry {
@@ -52,12 +53,13 @@ pub(crate) struct Geometry {
     pub title: Rect,
     pub body: Rect,
     pub fingerprint: Rect,
+    pub after: Rect,
     pub buttons: Vec<Rect>,
 }
 
 impl Panel {
     fn new(prompt: HostKeyPrompt, opened_at: Instant) -> Self {
-        Self { prompt, opened_at, focus: 1, rows: Cell::new(3) }
+        Self { prompt, opened_at, focus: 1, rows: Cell::new((2, 2)), button_widths: RefCell::new(Vec::new()) }
     }
 
     pub(crate) fn changed(&self) -> bool {
@@ -92,18 +94,21 @@ impl Panel {
     pub(crate) fn geometry(&self, pane: Rect, s: f32) -> Geometry {
         let pad = 14.0 * s;
         let line = 18.0 * s;
-        let width = (pane.w - 2.0 * pad).clamp(0.0, 600.0 * s);
-        let rows = self.rows.get().max(1) as f32;
-        let height = (pad * 2.0 + 26.0 * s + rows * line + 30.0 * s + 12.0 * s + 30.0 * s).min(pane.h);
+        let width = (pane.w - 2.0 * pad).clamp(0.0, 680.0 * s);
+        let (before, after) = self.rows.get();
+        let (before, after) = (before.max(1) as f32, after as f32);
+        let height = (pad * 2.0 + 26.0 * s + before * line + 34.0 * s + after * line + 14.0 * s + 30.0 * s).min(pane.h);
         let frame = Rect::new(pane.x + (pane.w - width) / 2.0, pane.y + (pane.h - height) / 3.0, width, height).snap();
         let inner = frame.inset(pad, pad);
         let title = Rect::new(inner.x, inner.y, inner.w, 24.0 * s);
-        let body = Rect::new(inner.x, title.bottom() + 2.0 * s, inner.w, rows * line);
+        let body = Rect::new(inner.x, title.bottom() + 2.0 * s, inner.w, before * line);
         let fingerprint = Rect::new(inner.x, body.bottom() + 4.0 * s, inner.w, 26.0 * s);
+        let after = Rect::new(inner.x, fingerprint.bottom() + 4.0 * s, inner.w, after * line);
         let y = inner.bottom() - 30.0 * s;
         let gap = 6.0 * s;
         let buttons = self.buttons();
-        let widths: Vec<f32> = buttons.iter().map(|b| if *b == Button::Trust || *b == Button::Copy { 150.0 * s } else { 120.0 * s }).collect();
+        let measured = self.button_widths.borrow();
+        let widths: Vec<f32> = buttons.iter().enumerate().map(|(i, b)| measured.get(i).copied().unwrap_or(if *b == Button::Cancel || *b == Button::Close { 110.0 } else { 160.0 } * s)).collect();
         let total: f32 = widths.iter().sum::<f32>() + gap * (buttons.len() - 1) as f32;
         let scale = (inner.w / total).min(1.0);
         let mut right = inner.right();
@@ -114,7 +119,7 @@ impl Panel {
             right -= w + gap * scale;
         }
         rects[0] = Rect::new(inner.x, y, (widths[0] * scale).floor(), 30.0 * s);
-        Geometry { frame, title, body, fingerprint, buttons: rects }
+        Geometry { frame, title, body, fingerprint, after, buttons: rects }
     }
 }
 

@@ -314,6 +314,7 @@ pub struct App {
     pub(crate) ssh_auth: BTreeMap<PaneId, crate::ssh_auth::Panel>,
     pub(crate) ssh_host_keys: BTreeMap<PaneId, crate::ssh_host_key::Panel>,
     pub(crate) ssh_status: BTreeMap<PaneId, crate::ssh_status::Tracker>,
+    pub(crate) drop_hint: Option<crate::file_drop::Hint>,
     pub(crate) ssh_forwards: BTreeMap<PaneId, Vec<aster_proto::ssh_forward::ForwardStatus>>,
     pub(crate) ssh_forward_form: Option<crate::ssh_forward_form::ForwardForm>,
     pub(crate) ssh_auth_paste: Option<(u64, PaneId, u64, usize)>,
@@ -393,6 +394,7 @@ impl App {
             ssh_auth: BTreeMap::new(),
             ssh_host_keys: BTreeMap::new(),
             ssh_status: BTreeMap::new(),
+            drop_hint: None,
             ssh_forwards: BTreeMap::new(),
             ssh_forward_form: None,
             ssh_auth_paste: None,
@@ -1352,7 +1354,7 @@ impl App {
         }
     }
 
-    fn write_focused(&mut self, bytes: Vec<u8>) {
+    pub(crate) fn write_focused(&mut self, bytes: Vec<u8>) {
         if self.broadcast.is_some() {
             for p in self.broadcast_targets() {
                 self.write(p, bytes.clone());
@@ -2404,6 +2406,9 @@ impl App {
                     self.write_focused(text.into_bytes());
                 }
             }
+            Event::FileDragOver { x, y, count } => self.file_drag_over(x, y, count),
+            Event::FileDragLeave => self.file_drag_leave(),
+            Event::FilesDropped { x, y, paths } => self.files_dropped_at(x, y, paths),
             Event::CloseRequested => self.request_close(crate::close::CloseTarget::Window),
             Event::SessionEnding => {
                 self.close_all();

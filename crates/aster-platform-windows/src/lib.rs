@@ -22,6 +22,7 @@ mod pty_host;
 mod secrets;
 pub mod serial;
 mod dwrite;
+mod drop_target;
 mod shells;
 mod shell_link;
 mod shell_registry;

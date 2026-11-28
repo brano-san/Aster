@@ -32,3 +32,12 @@ fn resize_edges_and_corners() {
     assert_eq!(resize_edge(798.0, 598.0, size, 5.0), Some(ResizeDirection::SouthEast));
     assert_eq!(resize_edge(400.0, 300.0, size, 5.0), None);
 }
+
+#[test]
+fn dropped_file_uris_become_local_paths() {
+    assert_eq!(file_uri_path("file:///home/me/a%20b.txt").as_deref(), Some("/home/me/a b.txt"));
+    assert_eq!(file_uri_path("file://localhost/tmp/x").as_deref(), Some("/tmp/x"));
+    assert_eq!(file_uri_path("file://remote/tmp/x"), None);
+    assert_eq!(file_uri_path("https://example.test/x"), None);
+    assert_eq!(file_uri_path("file:///bad%zz"), None);
+}
