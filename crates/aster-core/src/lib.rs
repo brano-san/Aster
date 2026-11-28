@@ -67,6 +67,7 @@ pub mod sudo;
 pub mod sync;
 mod sync_settings;
 mod tab_motion;
+mod tab_picks;
 pub mod tabs;
 pub mod theme;
 pub mod update;

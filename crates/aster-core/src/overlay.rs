@@ -8,6 +8,7 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayKind {
     Commands,
+    Tabs,
     SessionSearch,
     Workspaces,
     WorkspaceName { rename: bool },
@@ -123,6 +124,7 @@ impl Overlay {
     pub fn placeholder(&self) -> &'static str {
         match self.kind {
             OverlayKind::Commands => t("Type a command"),
+            OverlayKind::Tabs => t("Find a tab"),
             OverlayKind::SessionSearch => t("Find in open sessions"),
             OverlayKind::Workspaces => t("Select a workspace"),
             OverlayKind::WorkspaceName { .. } => t("Enter a workspace name"),
@@ -167,7 +169,7 @@ impl Overlay {
             self.filter_serial_speeds();
             return;
         }
-        let commands = matches!(self.kind, OverlayKind::Commands);
+        let commands = matches!(self.kind, OverlayKind::Commands | OverlayKind::Tabs);
         let profiles = self.kind.is_profile_picker();
         let source_match = |p: &Pick| {
             if !commands {
@@ -305,6 +307,10 @@ impl Overlay {
 
     pub fn set_query(&mut self, text: &str) {
         self.query = text.to_owned();
+        self.refilter();
+    }
+
+    pub(crate) fn refresh_filter(&mut self) {
         self.refilter();
     }
 

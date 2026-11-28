@@ -6,6 +6,7 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
     CommandSelector,
+    TabSwitcher,
     ProfileSelector,
     ToggleFullscreen,
     NewTab,
@@ -131,6 +132,7 @@ pub enum Action {
 
 const NAMED: &[(Action, &str, &str)] = &[
     (Action::CommandSelector, "command-selector", "Show command selector"),
+    (Action::TabSwitcher, "tab-switcher", "Switch to a tab"),
     (Action::ProfileSelector, "profile-selector", "Profiles and connections"),
     (Action::ToggleFullscreen, "toggle-fullscreen", "Toggle fullscreen"),
     (Action::NewTab, "new-tab", "New tab"),
@@ -260,7 +262,7 @@ impl Action {
         use Action::*;
         matches!(
             self,
-            Tab(_) | NextTab | PreviousTab | NextMruTab | PreviousMruTab | MoveTabLeft | MoveTabRight | NewTab | NewWindow | NewAdminTab | CloseTab | PinTab | ReopenTab | ToggleLastTab | ProfileSelector | CommandSelector | ToggleFullscreen | ToggleTabBar | ToggleProfileSidebar | SelectColorScheme | OpenProfile(_) | SelectProfileSection(_) | SelectProfileGroup(_) | ManageProfiles | ClearRecentProfiles | MinimizeWindow | ToggleMaximize | CloseWindow | Quit
+            Tab(_) | NextTab | PreviousTab | NextMruTab | PreviousMruTab | MoveTabLeft | MoveTabRight | NewTab | NewWindow | NewAdminTab | CloseTab | PinTab | ReopenTab | ToggleLastTab | ProfileSelector | CommandSelector | TabSwitcher | ToggleFullscreen | ToggleTabBar | ToggleProfileSidebar | SelectColorScheme | OpenProfile(_) | SelectProfileSection(_) | SelectProfileGroup(_) | ManageProfiles | ClearRecentProfiles | MinimizeWindow | ToggleMaximize | CloseWindow | Quit
         )
     }
 

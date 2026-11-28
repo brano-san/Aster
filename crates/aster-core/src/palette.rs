@@ -30,7 +30,6 @@ impl App {
             let name = entry.name.as_deref();
             self.command_pick(&entry.action, entry.action.label_for(name), entry.action.source_label_for(name))
         }));
-        picks.extend(self.snippet_picks());
         for (parent, entries) in [("Tab", self.tab_menu_entries(self.active)), ("Terminal", self.terminal_menu_entries())] {
             picks.extend(entries.into_iter().filter_map(|entry| {
                 let Entry::Item { label: std::borrow::Cow::Borrowed(label), action, .. } = entry else { return None };
@@ -42,6 +41,9 @@ impl App {
                 self.command_pick(action, menu_path(&["Aster"], label, t), menu_path(&["Aster"], label, |name| name))
             }));
         }
+        picks.extend(self.tab_picks());
+        picks.extend(self.closed_tab_picks());
+        picks.extend(self.snippet_picks());
         picks.retain(|pick| !self.config.palette.hidden_commands.contains(&pick.value));
         picks
     }

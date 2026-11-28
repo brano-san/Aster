@@ -155,6 +155,10 @@ pub(crate) struct MruTabs {
 }
 
 impl MruTabs {
+    pub(crate) fn rank(&self, key: u64) -> usize {
+        self.order.iter().position(|&entry| entry == key).unwrap_or(usize::MAX)
+    }
+
     pub(crate) fn visit(&mut self, key: u64) {
         if self.order.first() != Some(&key) {
             self.cancel();

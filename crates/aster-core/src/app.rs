@@ -188,6 +188,13 @@ pub(crate) struct Pane {
     pub command_started: Option<Instant>,
 }
 
+impl Pane {
+    pub(crate) fn cwd_probe_pid(&self) -> Option<u32> {
+        let local = self.profile.is_local() && !self.profile.id.starts_with("ssh:") && !self.profile.is_wsl();
+        self.pid.filter(|_| local)
+    }
+}
+
 pub(crate) struct Tab {
     pub key: u64,
     pub command_watch: crate::close::CommandWatch,
@@ -284,6 +291,7 @@ pub struct App {
     pub(crate) tab_strip: crate::tab_motion::TabStrip,
     pub(crate) hover_link: Option<HoverLink>,
     pub(crate) overlay: Option<Overlay>,
+    pub(crate) tab_pick_probe: Option<crate::tab_picks::TabPickProbe>,
     pub(crate) quick_selection: Option<crate::quick_selection::QuickSelection>,
     pub(crate) session_search: crate::search_sessions::SessionSearch,
     pub(crate) settings: Option<crate::settings::SettingsPage>,
@@ -429,6 +437,7 @@ impl App {
             tab_strip: Default::default(),
             hover_link: None,
             overlay: None,
+            tab_pick_probe: None,
             quick_selection: None,
             session_search: Default::default(),
             settings: None,
@@ -625,11 +634,7 @@ impl App {
         if let Some(dir) = pane.terminal.lock().cwd() {
             return Some(dir.to_owned());
         }
-        let remote = !pane.profile.is_local() || pane.profile.id.starts_with("ssh:") || pane.profile.is_wsl();
-        if remote {
-            return None;
-        }
-        let (probe, pid) = (self.cwd_probe.as_ref()?, pane.pid?);
+        let (probe, pid) = (self.cwd_probe.as_ref()?, pane.cwd_probe_pid()?);
         probe(pid)
     }
 
@@ -1552,6 +1557,7 @@ impl App {
         use Action::*;
         match action {
             CommandSelector => self.open_overlay(OverlayKind::Commands),
+            TabSwitcher => self.open_overlay(OverlayKind::Tabs),
             ProfileSelector => self.open_overlay(OverlayKind::Profiles),
             OpenProfile(id) => self.open_profile_by_id(&id),
             Extension { extension, command } => self.run_extension(extension, command),
@@ -1797,6 +1803,7 @@ impl App {
         self.list_motion.overlay = Default::default();
         let items = match kind {
             OverlayKind::Commands => self.command_picks(),
+            OverlayKind::Tabs => self.tab_picks().into_iter().chain(self.closed_tab_picks()).collect(),
             OverlayKind::SessionSearch | OverlayKind::CommandOutput(..) => Vec::new(),
             OverlayKind::CommandHistory(pane) => self.command_history_picks(pane),
             OverlayKind::Workspaces => self.workspace_picks(),
@@ -1831,6 +1838,9 @@ impl App {
             self.scheme_before = Some(current.to_owned());
         }
         self.overlay = Some(overlay.opened(self.clock()));
+        if matches!(kind, OverlayKind::Commands | OverlayKind::Tabs) {
+            self.start_tab_pick_probe(self.cwd_probe.clone(), self.wake.clone());
+        }
         self.dirty = true;
     }
 
@@ -1866,8 +1876,11 @@ impl App {
                     self.effects.push(Effect::SerialControl { pane, control: SerialControl::Baud(baud) });
                 }
             }
+            OverlayKind::Tabs => {
+                self.choose_tab_pick(&value);
+            }
             OverlayKind::Commands => {
-                if self.choose_snippet(&value) {
+                if self.choose_tab_pick(&value) || self.choose_snippet(&value) {
                     return;
                 }
                 if let Some(a) = Action::from_id(&value) {
@@ -2215,7 +2228,12 @@ impl App {
     }
 
     fn reopen_tab(&mut self) {
-        let Some(state) = self.closed_tabs.pop() else { return };
+        self.reopen_closed_tab(0);
+    }
+
+    pub(crate) fn reopen_closed_tab(&mut self, n: usize) {
+        let Some(index) = self.closed_tabs.len().checked_sub(1).and_then(|last| last.checked_sub(n)) else { return };
+        let state = self.closed_tabs.remove(index);
         let root = self.build(&state.root);
         let order = root.panes();
         let focus = order.get(state.focus).or(order.first()).copied().unwrap_or(0);
@@ -3272,6 +3290,7 @@ impl App {
 
     pub fn woken(&mut self) {
         self.drain_terminal_events();
+        self.poll_tab_pick_probe();
         self.scan_prompts();
         self.poll_background_activity(Instant::now());
         self.dirty = true;
