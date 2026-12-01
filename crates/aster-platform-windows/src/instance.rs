@@ -146,12 +146,23 @@ fn send_at(name: &str, message: &str, expected: Option<&DelegatedScope>) -> bool
     }
     for _ in 0..40 {
         match options.open(name) {
-            Ok(mut pipe) => return expected.is_none_or(|scope| scope.allows(&pipe)) && pipe.write_all(message.as_bytes()).and_then(|()| pipe.flush()).is_ok(),
+            Ok(mut pipe) => {
+                if !expected.is_none_or(|scope| scope.allows(&pipe)) { return false; }
+                allow_foreground(&pipe);
+                return pipe.write_all(message.as_bytes()).and_then(|()| pipe.flush()).is_ok();
+            }
             Err(e) if e.raw_os_error() == Some(231) => std::thread::sleep(std::time::Duration::from_millis(25)),
             Err(_) => return false,
         }
     }
     false
+}
+
+fn allow_foreground(pipe: &File) {
+    let mut pid = 0;
+    if unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }.is_ok() {
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) };
+    }
 }
 
 pub(super) fn process_path(process: HANDLE) -> windows::core::Result<PathBuf> {

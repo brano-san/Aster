@@ -30,6 +30,19 @@ const CAPTURE_WAIT_MS: u64 = 1500;
 const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 1;
 
+fn bring_forward(hwnd: HWND) {
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            let input = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
 enum HubEvent {
     Open(WindowOptions),
     Capture(Vec<Event>),
@@ -278,12 +291,7 @@ impl Window for Win32Window {
     }
 
     fn activate(&self) {
-        unsafe {
-            if IsIconic(self.hwnd()).as_bool() {
-                let _ = ShowWindow(self.hwnd(), SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(self.hwnd());
-        }
+        bring_forward(self.hwnd());
     }
 
     fn notify(&self, notification: Notification) {
@@ -464,8 +472,10 @@ impl Window for Win32Window {
         let h = self.hwnd();
         unsafe {
             if visible {
-                let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
-                let _ = SetForegroundWindow(h);
+                if !IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_SHOW);
+                }
+                bring_forward(h);
             } else {
                 let _ = ShowWindow(h, SW_HIDE);
             }
