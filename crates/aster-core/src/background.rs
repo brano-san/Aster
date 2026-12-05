@@ -12,11 +12,7 @@ pub enum Fit {
     Tile,
 }
 
-pub struct Bitmap {
-    pub source_size: [u32; 2],
-    pub size: [u32; 2],
-    pub rgba: Vec<u8>,
-}
+pub use aster_vt::bitmap::Bitmap;
 
 #[derive(Default)]
 pub(crate) struct State {

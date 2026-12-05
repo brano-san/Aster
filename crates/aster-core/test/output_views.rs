@@ -21,6 +21,42 @@ fn ids(a: &App, pane: PaneId) -> Vec<u64> {
     a.terminal(pane).unwrap().lock().command_history().into_iter().map(|e| e.id).collect()
 }
 
+#[test]
+fn command_in_split_keeps_the_shell_and_omits_transient_output_on_restore() {
+    let (mut a, source) = app();
+    let command = ids(&a, source).into_iter().min().unwrap();
+    a.open_command_view(source, &command.to_string(), true);
+    let viewer = a.focused_pane().unwrap();
+    assert_eq!(a.tabs.len(), 1);
+    assert_eq!(a.tabs[0].root.panes(), [source, viewer]);
+    assert!(a.terminal(viewer).unwrap().lock().buffer_text().contains("ok 2"));
+    a.write(viewer, b"x".to_vec());
+    assert!(a.take_effects().iter().all(|effect| !matches!(effect, Effect::Write { .. })));
+    assert!(matches!(a.snapshot().tabs[0].root, crate::session::NodeState::Pane(_)));
+}
+
+#[test]
+fn file_split_preserves_focus_and_rereads_into_the_same_leaf() {
+    use crate::file_viewer::{Document, Source};
+    let (mut a, source) = app();
+    let path = std::path::PathBuf::from("sample.md");
+    a.file_view_loaded(Source::Local(path.clone()), Ok(Arc::new(Document::from_text("old".into(), true))), None, None);
+    let viewer = a.focused_pane().unwrap();
+    a.run(Action::OpenOutputInSplit);
+    assert_eq!(a.tabs[0].root.panes(), [source, viewer]);
+    let state = a.snapshot();
+    let json = serde_json::to_string(&state).unwrap();
+    assert!(json.contains("sample.md") && !json.contains("old"));
+    let (mut restored, _) = app();
+    restored.tabs.clear();
+    assert!(restored.restore(&serde_json::from_str(&json).unwrap()));
+    let id = restored.focused_pane().unwrap();
+    assert!(restored.take_effects().iter().any(|e| matches!(e, Effect::ViewFile { path: p, target: Some(i) } if p == &path && *i == id)));
+    restored.file_view_loaded(Source::Local(path), Ok(Arc::new(Document::from_text("new".into(), true))), None, Some(id));
+    assert_eq!(restored.tabs.len(), 1);
+    assert_eq!(restored.file_viewers[&id].document.as_ref(), &Document::from_text("new".into(), true));
+}
+
 const CTRL: Mods = Mods { ctrl: true, shift: false, alt: false, meta: false };
 
 #[test]
@@ -29,6 +65,24 @@ fn markdown_wraps_command_output_and_status_in_a_safe_fence() {
     let tricky = command_markdown("", None, "use ```rust\n````\n");
     assert!(tricky.starts_with("`````console\nuse ```rust\n````\n`````\n"));
     assert!(!tricky.contains("Exit code"));
+}
+
+#[test]
+fn welcome_lists_live_bindings_and_config_path_beside_the_shell() {
+    let (mut a, shell) = app();
+    let mut config = a.config().clone();
+    config.hotkeys.insert("command-selector".into(), vec!["Ctrl-K Ctrl-P".into()]);
+    a.set_config(config);
+    a.set_config_path(Some("test/config.toml".into()));
+    a.open_welcome();
+    assert_eq!(a.focused_pane(), Some(shell));
+    let viewer = a.panes.values().find(|p| p.profile.viewer).unwrap();
+    let text = viewer.terminal.lock().buffer_text();
+    assert!(text.contains("Ctrl-K Ctrl-P"));
+    assert!(text.contains("test/config.toml"));
+    for action in [Action::NewTab, Action::ProfileSelector, Action::SplitRight, Action::Settings, Action::Search] {
+        assert!(text.contains(&a.shortcut_text(action)));
+    }
 }
 
 #[test]

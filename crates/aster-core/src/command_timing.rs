@@ -34,6 +34,9 @@ impl App {
             pane.command_seq = pane.command_seq.wrapping_add(1);
             pane.command_started.take()
         });
+        if started.is_some_and(|start| self.clock().saturating_duration_since(start) > Duration::from_secs(10)) {
+            if let Some(p) = self.panes.get_mut(&pane) { p.status.long_finished(); }
+        }
         let watched = self.finish_command_watch(pane, seq);
         if let Some(key) = watched.filter(|_| self.config.notifications.command_finished) {
             return self.notify_command_finished(key, code);

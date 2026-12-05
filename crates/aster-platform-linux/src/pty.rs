@@ -4,6 +4,7 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::time::Duration;
+use std::sync::Arc;
 
 const TERM_AFTER: Duration = Duration::from_secs(1);
 const KILL_AFTER: Duration = Duration::from_secs(2);
@@ -43,10 +44,30 @@ fn winsize(cols: u16, rows: u16) -> libc::winsize {
 
 struct UnixPty {
     master: OwnedFd,
+    wake: Option<File>,
+    startup: Option<Arc<crate::shells::ShellStartup>>,
     pid: libc::pid_t,
 }
 
 impl Pty for UnixPty {
+    fn handover_master(&self) -> Option<File> { self.wake.as_ref()?; self.master.try_clone().ok().map(File::from) }
+
+    fn handover_startup(&self) -> Option<&std::path::Path> { self.startup.as_ref().map(|s| s.path()) }
+
+    fn wake_host_reader(&self) {
+        use std::io::Write;
+        if let Some(mut wake) = self.wake.as_ref() { let _ = wake.write(&1u64.to_ne_bytes()); }
+    }
+
+    fn host_readable(&self) -> std::io::Result<bool> {
+        use std::io::Read;
+        let Some(mut wake) = self.wake.as_ref() else { return Ok(true) };
+        let mut fds = [self.master.as_raw_fd(),wake.as_raw_fd()].map(|fd| libc::pollfd { fd,events:libc::POLLIN,revents:0 });
+        if unsafe { libc::poll(fds.as_mut_ptr(),2,-1) } < 0 { return Err(std::io::Error::last_os_error()); }
+        if fds[1].revents != 0 { let mut value = [0;8]; wake.read_exact(&mut value)?; return Ok(false); }
+        Ok(fds[0].revents != 0)
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
         let ws = winsize(cols, rows);
         unsafe {
@@ -158,10 +179,28 @@ pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
     unsafe { libc::close(slave) };
     cloexec(master);
     let master = unsafe { OwnedFd::from_raw_fd(master) };
+    attach(master,pid,startup.map(Arc::new))
+}
+
+pub(crate) fn adopt(master: File,pid: u32,startup: &str) -> std::io::Result<Spawned> {
+    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid inherited pseudo terminal");
+    let mut index: libc::c_uint = 0;
+    if pid <= 1 || pid > i32::MAX as u32 || unsafe { libc::ioctl(master.as_raw_fd(),libc::TIOCGPTN,&mut index) } < 0 { return Err(bad()); }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let parent = stat.rsplit_once(')').and_then(|(_,s)| s.split_ascii_whitespace().nth(1)).and_then(|s| s.parse::<u32>().ok());
+    if parent != Some(std::process::id()) { return Err(bad()); }
+    let setup = crate::shells::ShellStartup::recover(startup)?.map(Arc::new);
+    attach(master.into(),pid as i32,setup).map_err(|e| std::io::Error::other(e.message))
+}
+
+fn attach(master: OwnedFd,pid: libc::pid_t,startup: Option<Arc<crate::shells::ShellStartup>>) -> Result<Spawned,PlatformError> {
+    let wake = unsafe { libc::eventfd(0,libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    let wake = (wake >= 0).then(|| unsafe { File::from_raw_fd(wake) });
+    let cleanup = startup.clone();
     let reader = master.try_clone().map_err(|e| PlatformError::new(-1, format!("dup pty: {e}")))?;
     let writer = master.try_clone().map_err(|e| PlatformError::new(-1, format!("dup pty: {e}")))?;
     let wait = Box::new(move || {
-        let _startup = startup;
+        let _startup = cleanup;
         let mut status = 0;
         loop {
             let r = unsafe { libc::waitpid(pid, &mut status, 0) };
@@ -178,7 +217,7 @@ pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
             Some(128 + libc::WTERMSIG(status) as u32)
         }
     });
-    Ok(Spawned { pty: Box::new(UnixPty { master, pid }), reader: Box::new(File::from(reader)), writer: Box::new(File::from(writer)), raw: None, wait })
+    Ok(Spawned { pty: Box::new(UnixPty { master,pid,wake,startup }), reader: Box::new(File::from(reader)), writer: Box::new(File::from(writer)), raw: None, wait })
 }
 
 #[cfg(test)]

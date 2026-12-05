@@ -2,19 +2,24 @@ use crate::app::{App, Effect, Shared};
 use crate::i18n::t;
 use crate::overlay::{OverlayKind, Pick};
 use crate::panes::PaneId;
-use aster_vt::buffer_text::BufferMatch;
+use aster_vt::buffer_text::{BufferMatch, OutputFilter};
 use aster_vt::search::SearchOptions;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const DEBOUNCE: Duration = Duration::from_millis(100);
+pub(crate) const DEBOUNCE: Duration = Duration::from_millis(100);
 const MAX_PANES: usize = 128;
 const MAX_ROWS_PER_PANE: i32 = 25_000;
 const MAX_ROWS: i32 = 125_000;
 const MAX_RESULTS: usize = 160;
 pub(crate) const MAX_QUERY_CHARS: usize = 256;
+
+pub(crate) fn next_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 struct Source {
     pane: PaneId,
@@ -66,6 +71,7 @@ pub struct Request {
     id: u64,
     query: String,
     options: SearchOptions,
+    filter: OutputFilter,
     cancelled: Arc<AtomicBool>,
     sources: VecDeque<Source>,
 }
@@ -116,7 +122,11 @@ impl Request {
             let rows = chunk.min(allowance);
             let extra = ((2 * MAX_QUERY_CHARS) / terminal.size().cols.max(1)).max(chunk as usize).min(192) as i32;
             let first = terminal.buffer_chunk_start(newest, rows, extra.min(allowance - rows)).max(oldest);
-            let found = terminal.buffer_matches(&mut regex, first, newest, MAX_RESULTS - hits.len(), scope);
+            let limit = MAX_RESULTS - hits.len();
+            let found = match scope {
+                Some(scope) => terminal.filtered_command_matches(&mut regex, first..=newest, limit, scope, self.filter),
+                None => terminal.buffer_matches(&mut regex, first, newest, limit, None),
+            };
             drop(terminal);
             hits.extend(found.into_iter().rev().map(|found| Hit { pane: source.pane, title: source.title.clone(), command: source.command, found }));
             remaining -= newest - first + 1;
@@ -139,6 +149,7 @@ impl Request {
 
 #[derive(Default)]
 pub(crate) struct SessionSearch {
+    pub(crate) filter: OutputFilter,
     id: u64,
     query: String,
     pub(crate) due: Option<Instant>,
@@ -167,15 +178,24 @@ impl App {
         self.session_search.status = Some(search_prompt(kind));
     }
 
-    pub(crate) fn session_search_edited(&mut self) {
+    pub(crate) fn toggle_output_filter(&mut self, invert: bool) {
+        let filter = &mut self.session_search.filter;
+        if invert { filter.invert = !filter.invert; } else { filter.context = match filter.context { 0 => 2, 2 => 5, _ => 0 }; }
+        self.update_output_query(true);
+    }
+
+    pub(crate) fn session_search_edited(&mut self) { self.update_output_query(false); }
+
+    fn update_output_query(&mut self, force: bool) {
         let Some(overlay) = self.overlay.as_mut().filter(|overlay| overlay.kind.searches_output()) else { return };
         let kind = overlay.kind;
         let query = overlay.query.trim().to_owned();
-        if query == self.session_search.query {
+        if !force && query == self.session_search.query {
             return;
         }
         overlay.replace_results(Vec::new());
         let mut search = SessionSearch::default();
+        search.filter = self.session_search.filter;
         search.query = query;
         search.status = if search.query.is_empty() {
             Some(search_prompt(kind))
@@ -210,12 +230,12 @@ impl App {
             }
             _ => self.session_sources(),
         };
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let id = next_id();
         let cancelled = Arc::new(AtomicBool::new(false));
         let request = Request {
             id,
             query: self.session_search.query.clone(),
+            filter: self.session_search.filter,
             options: crate::search::vt(self.config.terminal.search_options),
             cancelled: cancelled.clone(),
             sources,

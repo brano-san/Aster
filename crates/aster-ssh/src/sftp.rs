@@ -1,4 +1,5 @@
 use crossbeam_channel::Sender;
+use aster_proto::download::Collision;
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::{error::Error as SftpError, fs::File as SftpFile};
 use russh_sftp::protocol::{OpenFlags, StatusCode};
@@ -29,7 +30,8 @@ pub struct Entry {
 pub enum Request {
     List { id: u64, paths: Vec<String> },
     OpenLink { id: u64, path: String },
-    Download { id: u64, remote: String, dir: PathBuf },
+    Download { id: u64, remote: String, dir: PathBuf, choice: Collision },
+    View { remote: String, preview: bool, target: Option<u64> },
     Upload { id: u64, local: PathBuf, dir: String },
     Mkdir { path: String },
     Remove { path: String, dir: bool },
@@ -46,6 +48,8 @@ pub enum Reply {
     NavigationFailed { id: u64, error: String },
     Progress { id: u64, done: u64, total: u64 },
     Downloaded { id: u64, local: PathBuf },
+    Collision { id: u64, local: PathBuf, replaceable: bool },
+    Viewed { remote: String, preview: bool, target: Option<u64>, result: Result<Vec<u8>, String> },
     Uploaded { id: u64, remote: String },
     Changed { dir: String },
     Editing { id: u64, local: PathBuf },
@@ -56,6 +60,7 @@ pub enum Reply {
 impl Request {
     pub(crate) fn failure(&self, error: String) -> Reply {
         match self {
+            Self::View { remote, preview, target } => Reply::Viewed { remote: remote.clone(), preview: *preview, target: *target, result: Err(error) },
             Self::List { id, .. } | Self::OpenLink { id, .. } => Reply::NavigationFailed { id: *id, error },
             Self::Download { id, .. } | Self::Upload { id, .. } | Self::Edit { id, .. } | Self::Cancel { id } => Reply::Failed { id: Some(*id), error },
             _ => Reply::Failed { id: None, error },
@@ -270,14 +275,33 @@ impl Files {
                 crate::sftp_tree::chmod(s, path, *mode, *recursive).await?;
                 Ok(Reply::Changed { dir: parent(path) })
             }
-            Request::Download { id, remote, dir } => {
+            Request::View { remote, preview, target } => {
+                let meta = s.metadata(remote).await.map_err(err)?;
+                if !meta.is_regular() { return Err(format!("{remote} is not a regular file")); }
+                let mut file = s.open(remote).await.map_err(err)?;
+                let mut header = [0; 8];
+                let mut count = 0;
+                while count < header.len() {
+                    let read = file.read(&mut header[count..]).await.map_err(|e| e.to_string())?;
+                    if read == 0 { break; }
+                    count += read;
+                }
+                let image = header[..count].starts_with(b"\x89PNG\r\n\x1a\n") || header[..count].starts_with(&[0xff, 0xd8]);
+                let limit: u64 = match (preview, image) { (true, true) => 4 << 20, (true, false) => 256 << 10, (false, true) => 128 << 20, (false, false) => 8 << 20 };
+                if meta.size.is_some_and(|size| size > limit) { return Err(format!("{remote} exceeds {} KiB", limit >> 10)); }
+                let mut bytes = header[..count].to_vec();
+                file.take(limit + 1 - count as u64).read_to_end(&mut bytes).await.map_err(|e| e.to_string())?;
+                if bytes.len() as u64 > limit { return Err(format!("{remote} exceeds {} KiB", limit >> 10)); }
+                Ok(Reply::Viewed { remote: remote.clone(), preview: *preview, target: *target, result: Ok(bytes) })
+            }
+            Request::Download { id, remote, dir, choice } => {
                 let meta = until_cancelled(cancel, async { s.symlink_metadata(remote).await.map_err(err) }).await?;
                 if meta.is_dir() && !meta.is_symlink() {
                     let mut progress = self.progress(*id);
                     let local = crate::sftp_tree::download_with_cancel(s, remote, dir, &mut progress, Some(cancel)).await?;
                     return Ok(Reply::Downloaded { id: *id, local });
                 }
-                self.download(*id, remote, dir, cancel).await
+                self.download(*id, remote, dir, cancel, *choice).await
             }
             Request::Upload { id, local, dir } => self.upload(*id, local, dir, cancel).await,
             Request::Edit { id, remote, dir } => self.edit(*id, remote, dir, cancel).await,
@@ -297,7 +321,7 @@ impl Files {
     }
 
     async fn edit(&self, id: u64, remote: &str, dir: &Path, cancel: &Notify) -> Result<Reply, String> {
-        let Reply::Downloaded { local, .. } = self.download(id, remote, &dir.join(id.to_string()), cancel).await? else {
+        let Reply::Downloaded { local, .. } = self.download(id, remote, &dir.join(id.to_string()), cancel, Collision::KeepBoth).await? else {
             return Err("download failed".into());
         };
         let prepared = until_cancelled(cancel, async {
@@ -336,27 +360,20 @@ impl Files {
         Ok(())
     }
 
-    async fn download(&self, id: u64, remote: &str, dir: &Path, cancel: &Notify) -> Result<Reply, String> {
+    async fn download(&self, id: u64, remote: &str, dir: &Path, cancel: &Notify, choice: Collision) -> Result<Reply, String> {
         let meta = until_cancelled(cancel, async { self.session.metadata(remote).await.map_err(|e| e.to_string()) }).await?;
         if !meta.is_regular() { return Err(format!("{remote} is not a regular file")); }
         let total = meta.size.unwrap_or(0);
         let mut source = until_cancelled(cancel, async { self.session.open(remote).await.map_err(|e| e.to_string()) }).await?;
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let name = local_name(remote);
-        let (local, mut target) = loop {
-            let local = unique(dir, &name);
-            match tokio::fs::File::create_new(&local).await {
-                Ok(file) => break (local, file),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(format!("{}: {error}", local.display())),
-            }
+        use crate::download_target::{Destination, Target};
+        let (target, file) = match Target::reserve(dir, &local_name(remote), choice).map_err(|e| format!("{}: {e}", dir.display()))? {
+            Destination::Collision { local, replaceable } => return Ok(Reply::Collision { id, local, replaceable }),
+            Destination::File(target, file) => (target, file),
         };
-        if let Err(e) = until_cancelled(cancel, self.copy(id, &mut source, &mut target, total)).await {
-            let _ = target.shutdown().await;
-            drop(target);
-            let _ = std::fs::remove_file(&local);
-            return Err(e);
-        }
+        let mut file = tokio::fs::File::from_std(file);
+        until_cancelled(cancel, self.copy(id, &mut source, &mut file, total)).await?;
+        drop(file);
+        let local = target.finish().map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Reply::Downloaded { id, local })
     }
 

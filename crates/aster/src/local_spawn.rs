@@ -26,6 +26,7 @@ pub struct Request {
     pub clear: bool,
     pub hosted: bool,
     pub previous: Option<u64>,
+    pub managed: Option<u64>,
     pub title: String,
 }
 
@@ -67,7 +68,7 @@ impl Drop for Ready {
 #[derive(Default)]
 pub struct Pending {
     pub size: Option<(u16, u16)>,
-    pub input: Vec<Vec<u8>>,
+    pub input: Vec<crate::session::SessionInput>,
     cancelled: Arc<AtomicU8>,
 }
 
@@ -173,7 +174,7 @@ impl LocalSpawns {
     }
 
     pub fn launch<P: Platform>(&mut self, request: Request, wake: impl FnOnce() + Send + 'static) -> io::Result<()> {
-        let Request { key, request, terminal, delegation, stream, elevated, clear, hosted, previous, title } = request;
+        let Request { key, request, terminal, delegation, stream, elevated, clear, hosted, previous, title, managed } = request;
         let claimed = delegation.as_ref().and_then(|token| self.claimed.remove(token));
         let worker_name = if delegation.is_some() { Some("aster-console-attach") } else if elevated { Some("aster-elevate") } else { None };
         let pending = Pending::default();
@@ -200,9 +201,15 @@ impl LocalSpawns {
                 })
             } else if elevated {
                 P::spawn_elevated(&request)
-            } else if hosted {
-                let attach = previous.and_then(|id| restore.lock().unwrap().remove(&id));
-                match crate::pty_host::spawn::<P>(&request, &title, stream.as_ref(), attach) {
+            } else if hosted || managed.is_some() {
+                let result = match managed {
+                    Some(id) => crate::pty_host::resume::<P>(id).map_err(crate::pty_host::SpawnError::Failed),
+                    None => {
+                        let attach = previous.and_then(|id| restore.lock().unwrap().remove(&id));
+                        crate::pty_host::spawn::<P>(&request, &title, stream.as_ref(), attach)
+                    }
+                };
+                match result {
                     Ok(mut connection) => {
                         if let Some((cols, rows)) = connection.previous_size {
                             let mut fresh = terminal.lock().blank_for_replay(Size::new(cols.into(), rows.into()));
@@ -238,6 +245,10 @@ impl LocalSpawns {
 
     pub fn pending(&mut self, key: Key) -> Option<&mut Pending> {
         self.pending.get_mut(&key)
+    }
+
+    pub fn move_pending(&mut self, from: Key, to: Key) {
+        if let Some(pending) = self.pending.remove(&from) { self.pending.insert(to, pending); }
     }
 
     pub fn take_pending(&mut self, key: Key) -> Option<Pending> {

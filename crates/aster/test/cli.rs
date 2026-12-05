@@ -34,8 +34,8 @@ fn folders_are_made_absolute_against_the_callers_folder() {
 
 #[test]
 fn run_profile_and_paste_keep_their_words() {
-    assert_eq!(parsed(&["run", "--", "make", "-j", "8"]), Parsed::Request(Command::Run { command: args(&["make", "-j", "8"]), dir: None }));
-    assert_eq!(parsed(&["run", "tool"]), Parsed::Request(Command::Run { command: args(&["tool"]), dir: None }));
+    assert_eq!(parsed(&["run", "--", "make", "-j", "8"]), Parsed::Request(Command::Run { pause: false, command: args(&["make", "-j", "8"]), dir: None }));
+    assert_eq!(parsed(&["run", "tool"]), Parsed::Request(Command::Run { pause: false, command: args(&["tool"]), dir: None }));
     assert!(matches!(parsed(&["run"]), Parsed::Error(_)));
     assert_eq!(parsed(&["profile", "Git", "Bash"]), Parsed::Request(Command::Profile { name: "Git Bash".into() }));
     assert_eq!(parsed(&["paste", "echo", "hi"]), Parsed::Request(Command::Paste { text: "echo hi".into() }));
@@ -60,11 +60,11 @@ fn exec_working_directory_is_resolved_before_forwarding() {
     let Parsed::Request(command) = parsed(&cli) else { panic!("expected a run request") };
     let request = Request { cwd: Some("/home/me".into()), command };
     let request = Request::decode(&request.encode()).unwrap();
-    let Command::Run { command, dir } = request.command else { panic!("expected a run request") };
+    let Command::Run { command, dir, .. } = request.command else { panic!("expected a run request") };
     assert_eq!(dir.as_deref(), Some(expected.as_str()));
     assert_eq!(command, args(&["tool", "--dir", "literal"]));
-    assert_eq!(parsed(&["--working-directory=sub folder", "--", "tool"]), Parsed::Request(Command::Run { command: args(&["tool"]), dir: Some(expected.clone()) }));
-    assert_eq!(parsed(&["--working-directory", "sub folder", "-e", "tool"]), Parsed::Request(Command::Run { command: args(&["tool"]), dir: Some(expected) }));
+    assert_eq!(parsed(&["--working-directory=sub folder", "--", "tool"]), Parsed::Request(Command::Run { pause: false, command: args(&["tool"]), dir: Some(expected.clone()) }));
+    assert_eq!(parsed(&["--working-directory", "sub folder", "-e", "tool"]), Parsed::Request(Command::Run { pause: false, command: args(&["tool"]), dir: Some(expected) }));
     assert!(matches!(parsed(&["--dir"]), Parsed::Error(_)));
     assert!(matches!(parsed(&["--dir=", "-e", "tool"]), Parsed::Error(_)));
     assert!(matches!(parsed(&["--working-directory", "src"]), Parsed::Error(_)));
@@ -74,7 +74,7 @@ fn exec_working_directory_is_resolved_before_forwarding() {
 fn hidden_is_a_startup_request_and_an_exec_argument_after_the_delimiter() {
     assert_eq!(parsed(&["--hidden"]), Parsed::Request(Command::Hidden));
     assert!(matches!(parsed(&["--hidden", "open"]), Parsed::Error(_)));
-    assert_eq!(parsed(&["-e", "tool", "--hidden"]), Parsed::Request(Command::Run { command: args(&["tool", "--hidden"]), dir: None }));
+    assert_eq!(parsed(&["-e", "tool", "--hidden"]), Parsed::Request(Command::Run { pause: false, command: args(&["tool", "--hidden"]), dir: None }));
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn record_and_replay_fixtures_have_distinct_cli_routes() {
 
 #[test]
 fn requests_survive_the_trip_between_instances() {
-    let request = Request { cwd: Some("/tmp".into()), command: Command::Run { command: args(&["ls", "-la"]), dir: None } };
+    let request = Request { cwd: Some("/tmp".into()), command: Command::Run { pause: false, command: args(&["ls", "-la"]), dir: None } };
     assert_eq!(Request::decode(r#"{"cwd":"/tmp","command":{"kind":"run","command":["ls","-la"]}}"#), Some(request.clone()));
     assert_eq!(Request::decode(&request.encode()), Some(request));
     assert_eq!(Request::decode("garbage"), None);
@@ -121,4 +121,39 @@ fn url_commands_use_the_existing_instance_requests() {
     let dir = PathBuf::from("/home/me").join("work notes").to_string_lossy().into_owned();
     assert_eq!(parsed(&["url", "aster://open?path=work%20notes"]), Parsed::Request(Command::Open { dir }));
     assert!(matches!(parsed(&["url", "aster://profile?profileName=X", "extra"]), Parsed::Error(_)));
+}
+
+#[test]
+fn view_resolves_paths_at_the_calling_instance() {
+    let path = PathBuf::from("/home/me").join("a file.md").to_string_lossy().into_owned();
+    assert_eq!(parsed(&["view", "a file.md"]), Parsed::Request(Command::View { path }));
+    assert!(matches!(parsed(&["view"]), Parsed::Error(_)));
+}
+
+#[test]
+fn pane_recent_and_quick_connect_arguments_round_trip() {
+    assert_eq!(parsed(&["pane", "list"]), Parsed::Query(Query::PaneList));
+    for (id, window) in [("2:9", Some(2)), ("9", None)] {
+        let query = Query::PaneText { window, pane: 9, lines: Some(5) };
+        assert_eq!(parsed(&["pane", "text", id, "--lines", "5"]), Parsed::Query(query.clone()));
+        assert_eq!(serde_json::from_str::<Query>(&serde_json::to_string(&query).unwrap()).unwrap(), query);
+    }
+    assert_eq!(parsed(&["recent"]), Parsed::Query(Query::Recent));
+    assert_eq!(parsed(&["recent", "2"]), Parsed::Request(Command::RecentProfile { number: 2 }));
+    for kind in ["ssh", "telnet", "tcp", "serial"] {
+        let Parsed::Request(command) = parsed(&["quick-connect", kind, "target"]) else { panic!() };
+        let request = Request { command, cwd: None };
+        assert_eq!(Request::decode(&request.encode()), Some(request));
+    }
+    for args in [&["recent", "0"][..], &["pane", "text", "one"], &["pane", "text", "9", "--lines", "-1"], &["quick-connect", "unknown", "x"]] {
+        assert!(matches!(parsed(args), Parsed::Error(_)));
+    }
+}
+#[test]
+fn task_pause_is_parsed_before_the_command_and_survives_ipc() {
+    let Parsed::Request(command) = parsed(&["run", "--pause", "--", "build", "--pause"]) else { panic!() };
+    assert_eq!(command, Command::Run { command: args(&["build", "--pause"]), dir: None, pause: true });
+    let request = Request { command, cwd: Some("/work".into()) };
+    assert_eq!(Request::decode(&request.encode()), Some(request));
+    assert!(matches!(parsed(&["run", "--pause", "--"]), Parsed::Error(_)));
 }

@@ -2,6 +2,22 @@ use super::*;
 use std::time::Duration;
 
 #[test]
+fn duplex_pipe_serves_queries_and_accepts_legacy_commands() {
+    let endpoint = format!(r"\\.\pipe\aster-instance-query-{}", std::process::id());
+    let (tx, rx) = channel();
+    let commands = listen_inner(endpoint.clone(), false, Arc::new(|| {}), Some(tx)).unwrap();
+    let worker = std::thread::spawn(move || {
+        let query = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(query.request, "pane list");
+        query.reply.send(Ok("большой ответ".repeat(8192))).unwrap();
+    });
+    assert_eq!(query_at(&endpoint, "pane list").unwrap(), "большой ответ".repeat(8192));
+    worker.join().unwrap();
+    assert!(send_at(&endpoint, "window", None));
+    assert_eq!(commands.recv_timeout(Duration::from_secs(5)).as_deref(), Ok("window"));
+}
+
+#[test]
 fn the_first_listener_gets_messages_and_a_second_one_is_refused() {
     std::env::set_var("ASTER_INSTANCE", format!("aster-test-{}", std::process::id()));
     let (woke_tx, woke) = channel();

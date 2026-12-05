@@ -9,6 +9,25 @@ pub(crate) struct ShellStartup {
     file: PathBuf,
 }
 
+impl ShellStartup {
+    pub(crate) fn path(&self) -> &Path { &self.file }
+
+    pub(crate) fn recover(file: &str) -> std::io::Result<Option<Self>> {
+        use std::os::unix::fs::MetadataExt;
+        if file.is_empty() { return Ok(None); }
+        let file = PathBuf::from(file);
+        let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid shell startup directory");
+        let directory = file.parent().ok_or_else(invalid)?.to_owned();
+        if directory.parent() != Some(std::env::temp_dir().as_path()) || !matches!(file.file_name().and_then(|n| n.to_str()),Some("bashrc"|".zshenv"|"marks.fish")) { return Err(invalid()); }
+        if !directory.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.strip_prefix("aster-shell-").is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))) { return Err(invalid()); }
+        match directory.symlink_metadata() {
+            Ok(meta) if meta.is_dir() && meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o077 == 0 => Ok(Some(Self {directory,file})),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(invalid()),
+        }
+    }
+}
+
 impl Drop for ShellStartup {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.file);
@@ -17,7 +36,7 @@ impl Drop for ShellStartup {
 }
 
 pub(crate) fn startup(req: &SpawnRequest, args: &mut Vec<String>, env: &mut Vec<CString>) -> Option<ShellStartup> {
-    req.local_environment.as_ref()?;
+    if req.local_environment.as_ref()?.disable_shell_integration { return None; }
     let shell = Path::new(&req.command).file_name()?.to_str()?;
     if matches!(shell, "pwsh" | "powershell") {
         if let Some(integrated) = aster_platform::shell_hooks::interactive_powershell_args(args) {
@@ -102,9 +121,10 @@ pub fn listed_shells(text: &str) -> Vec<String> {
     out
 }
 
+
 pub fn detect() -> Vec<Profile> {
     let mut out = Vec::new();
-    let default = login_shell().unwrap_or_else(|| "/bin/sh".into());
+    let default = std::env::var("SHELL").ok().filter(|s| Path::new(s).is_absolute() && Path::new(s).is_file()).or_else(login_shell).unwrap_or_else(|| "/bin/sh".into());
     let name = Path::new(&default).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "sh".into());
     out.push(Profile::new("local:default", &format!("User default ({name})"), &default, &["-l"]));
     let listed = std::fs::read_to_string("/etc/shells").or_else(|_| std::fs::read_to_string("/usr/share/defaults/etc/shells")).unwrap_or_default();
@@ -117,3 +137,7 @@ pub fn detect() -> Vec<Profile> {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "../test/shells.rs"]
+mod tests;

@@ -73,14 +73,14 @@ fn connect<P: Platform>(start: bool) -> io::Result<Client> {
         Client::connect(connection, &token)
     };
     match attempt() {
-        Err(error) if start && error.kind() != io::ErrorKind::PermissionDenied => {}
+        Err(error) if start && !matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) => {}
         result => return result,
     }
     P::start_pty_host(&endpoint)?;
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
         match attempt() {
-            Err(error) if error.kind() != io::ErrorKind::PermissionDenied && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(30)),
+            Err(error) if !matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(30)),
             result => return result,
         }
     }
@@ -107,17 +107,16 @@ pub fn close_for_uninstall<P: Platform>() -> io::Result<()> {
     Ok(())
 }
 
-fn match_sessions(saved: &[Option<u64>], live: Vec<SessionInfo>) -> (Vec<Option<SessionInfo>>, Vec<u64>) {
+fn match_sessions(saved: &[Option<u64>], live: Vec<SessionInfo>) -> Vec<Option<SessionInfo>> {
     let mut live: HashMap<_, _> = live.into_iter().map(|info| (info.id, info)).collect();
     let mut panes = Vec::with_capacity(saved.len());
     for id in saved { panes.push(id.and_then(|id| live.remove(&id))); }
-    let mut kill: Vec<_> = live.into_keys().collect();
-    kill.sort_unstable();
-    (panes, kill)
+    panes
 }
 
 fn saved_ids(node: &NodeState, ids: &mut Vec<Option<u64>>) {
     match node {
+        NodeState::Viewer { .. } => ids.push(None),
         NodeState::Pane(pane) => ids.push(pane.host_id.filter(|_| pane.profile.is_local() && !pane.profile.elevated)),
         NodeState::Split { a, b, .. } => {
             saved_ids(a, ids);
@@ -130,14 +129,26 @@ pub fn restore<P: Platform>(windows: &[WindowState]) -> io::Result<HashMap<u64, 
     let mut client = connect::<P>(false)?;
     let mut ids = Vec::new();
     for tab in windows.iter().flat_map(WindowState::all_tabs) { saved_ids(&tab.root, &mut ids); }
-    let (panes, kill) = match_sessions(&ids, client.list()?);
-    for id in kill {
-        if let Err(error) = client.kill_detached(id) {
-            tracing::warn!("could not close orphaned terminal session: {error}");
-            break;
-        }
-    }
+    let panes = match_sessions(&ids, client.list()?);
     Ok(panes.into_iter().flatten().map(|info| (info.id, info)).collect())
+}
+
+pub fn manage<P: Platform>(kill: Option<u64>) -> io::Result<Vec<SessionInfo>> {
+    match connect::<P>(false) {
+        Ok(mut client) => {
+            if let Some(id) = kill { client.kill_detached(id)?; }
+            client.detached()
+        },
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn resume<P: Platform>(id: u64) -> io::Result<Hosted> {
+    let mut client = connect::<P>(false)?;
+    let info = client.detached()?.into_iter().find(|s| s.id == id).ok_or_else(|| io::Error::other("terminal session is no longer detached"))?;
+    let (spawned, replay) = client.attach_detached(id)?;
+    Ok(Hosted { spawned, replay, previous_size: Some((info.cols, info.rows)) })
 }
 
 pub struct Hosted {
@@ -185,10 +196,24 @@ pub fn run<P: Platform>(endpoint: &str) -> i32 {
     }
 }
 
-fn serve<P: Platform>(endpoint: &str) -> io::Result<()> {
-    let mut listener = match P::listen_pty_host(endpoint) {
+struct Server {
+    listener: Box<dyn aster_platform::host::persistent::Listener>,
+    token: Arc<str>,
+    host: Arc<Host>,
+}
+
+fn server<P: Platform>(endpoint: &str) -> io::Result<Option<Server>> {
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(3).as_deref() == Some("--handover") {
+        let fd = std::env::args().nth(4).and_then(|v| v.parse().ok()).ok_or(io::ErrorKind::InvalidInput)?;
+        let transfer = aster_platform_linux::handover::restore(endpoint,fd)?;
+        let host = Arc::new(Host::new(transfer.next));
+        for (info,replay,spawned) in transfer.sessions { host.adopt(info,replay,spawned).map_err(|e| io::Error::other(e.message))?; }
+        return Ok(Some(Server { listener:transfer.listener, token:Arc::from(transfer.token),host }));
+    }
+    let listener = match P::listen_pty_host(endpoint) {
         Ok(listener) => listener,
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Ok(None),
         Err(error) => return Err(error),
     };
     let mut random = [0; 40];
@@ -198,10 +223,23 @@ fn serve<P: Platform>(endpoint: &str) -> io::Result<()> {
     publish_token::<P>(&token)?;
     let token: Arc<str> = Arc::from(token);
     let host = Arc::new(Host::new(u64::from_le_bytes(random[32..].try_into().unwrap())));
+    Ok(Some(Server {listener,token,host}))
+}
+
+fn serve<P: Platform>(endpoint: &str) -> io::Result<()> {
+    let Some(Server {mut listener,token,host}) = server::<P>(endpoint)? else { return Ok(()) };
+    #[cfg(target_os = "linux")]
+    let mut upgrade = aster_platform_linux::handover::Upgrade::watch();
     let clients = Arc::new(AtomicUsize::new(0));
     let mut idle = Idle::default();
     tracing::info!("persistent terminal host started");
     loop {
+        #[cfg(target_os = "linux")]
+        if clients.load(Ordering::Acquire) == 0 {
+            if let Some(upgrade) = &mut upgrade {
+                if let Err(e) = upgrade.check(&host,&*listener,endpoint,&token) { tracing::warn!("terminal host replacement deferred: {e}"); }
+            }
+        }
         if let Some(connection) = listener.accept(POLL)? {
             let client = ClientCount::enter(&clients);
             let host = host.clone();

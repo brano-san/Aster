@@ -43,6 +43,11 @@ struct SocketListener {
 }
 
 impl Listener for SocketListener {
+    fn handover_files(&self) -> io::Result<Vec<File>> {
+        let socket: std::os::fd::OwnedFd = self.socket.try_clone()?.into();
+        Ok(vec![File::from(socket),self._lock.try_clone()?])
+    }
+
     fn accept(&mut self, timeout: Duration) -> io::Result<Option<Connection>> {
         let mut events = libc::pollfd { fd: self.socket.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         let ready = unsafe { libc::poll(&mut events, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
@@ -95,6 +100,21 @@ pub fn listen(name: &str) -> io::Result<Box<dyn Listener>> {
     listener.socket.set_nonblocking(true)?;
     std::fs::set_permissions(&listener.name, std::fs::Permissions::from_mode(0o600))?;
     Ok(Box::new(listener))
+}
+
+pub(crate) fn recover_listener(name: &str,socket: File,lock: File) -> io::Result<Box<dyn Listener>> {
+    if name != endpoint()? { return Err(io::ErrorKind::InvalidInput.into()); }
+    let name = PathBuf::from(name);
+    let dir = name.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    require_private(dir)?;
+    let expected = dir.join("pty.lock").symlink_metadata()?;
+    let actual = lock.metadata()?;
+    if !expected.is_file() || (expected.dev(),expected.ino()) != (actual.dev(),actual.ino()) { return Err(io::ErrorKind::PermissionDenied.into()); }
+    let fd: std::os::fd::OwnedFd = socket.into();
+    let socket = UnixListener::from(fd);
+    if socket.local_addr()?.as_pathname() != Some(name.as_path()) { return Err(io::ErrorKind::InvalidData.into()); }
+    socket.set_nonblocking(true)?;
+    Ok(Box::new(SocketListener {name,socket,_lock:lock}))
 }
 
 pub fn connect(name: &str) -> io::Result<Connection> {

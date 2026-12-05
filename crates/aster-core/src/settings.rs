@@ -8,6 +8,7 @@ use crate::profiles_page::{self, GroupEditor, Header, TreeKind, TreeRow};
 use crate::profiles_page::editor::ProfileEditor;
 use crate::settings_colors::{SchemeBar, SchemeTab};
 use std::collections::BTreeSet;
+use crate::shortcut_capture::{Capture, Target, Outcome as CaptureOutcome};
 use aster_gfx::render::Rect;
 use toml::Value;
 
@@ -22,6 +23,7 @@ pub enum Control {
     Color,
     Text,
     StringList,
+    Table,
     Font { monospace: bool },
     Run { action: &'static Action, label: &'static str },
     ReadOnly(Info),
@@ -105,7 +107,7 @@ pub(crate) const APPLICATION_ACTIONS: [&str; 4] = [
     "action.open-repository",
     "action.whats-new",
 ];
-const ACCESSIBILITY_SETTINGS: [&str; 2] = ["appearance.animations", "terminal.minimum-contrast-ratio"];
+const ACCESSIBILITY_SETTINGS: [&str; 3] = ["appearance.animations", "terminal.minimum-contrast-ratio", "accessibility.announce-output"];
 pub(crate) const CONFIG_FILE: &str = "Config file";
 
 const CURSORS: &[(&str, &str)] = &[("block", "Block"), ("beam", "Beam"), ("underline", "Underline")];
@@ -117,6 +119,7 @@ const SCHEME_MODES: &[(&str, &str)] = &[("auto", "Follow the system"), ("dark", 
 const BACKGROUND_FITS: &[(&str, &str)] = &[("cover", "Cover pane"), ("contain", "Fit inside pane"), ("stretch", "Stretch to pane"), ("tile", "Tile image")];
 const BELLS: &[(&str, &str)] = &[("off", "Off"), ("visual", "Flash the pane"), ("audible", "System sound")];
 const IDENTIFICATION: &[(&str, &str)] = &[("aster", "Aster"), ("xterm", "Compatibility")];
+const WINDOW_FRAMES: &[(&str, &str)] = &[("custom", "Custom"), ("system", "System title bar"), ("none", "None")];
 const TAB_BARS: &[(&str, &str)] = &[("always", "Always"), ("auto", "With two or more tabs"), ("never", "Never")];
 const TAB_WIDTHS: &[(&str, &str)] = &[("fit", "Fit"), ("fixed", "Fixed")];
 const TAB_POSITIONS: &[(&str, &str)] = &[("top", "Top"), ("bottom", "Bottom"), ("left", "Left"), ("right", "Right")];
@@ -132,17 +135,24 @@ const PADDING: Control = Control::Number { min: 0.0, max: 64.0, step: 1.0 };
 const BLUR: Control = Control::Percent { min: 0.0, max: 1.0, step: if cfg!(windows) { 0.05 } else { 1.0 } };
 
 pub const SETTINGS: &[Setting] = &[
+    item(SHORTCUTS, "key-tables", "Key tables", "Named shortcut tables in inline TOML format", Control::Table),
     item(SHORTCUTS, "palette.hidden-commands", "Hidden palette commands", "Comma-separated action IDs to hide from the command palette", Control::StringList),
     item(EXTENSIONS, "extensions.index-url", "Extension index URL", "HTTPS address of the extension catalog", Control::Text),
     item(PROFILES, "terminal.profile", "Default profile for new tabs", "Shell for new tabs and windows", Control::Profiles),
     item(PROFILES, "terminal.recent-profiles", "Recent profiles", "Number of recent profiles to show; zero hides the list", Control::Number { min: 0.0, max: 100.0, step: 1.0 }),
     item(PROFILES, "picker.show-builtin-profiles", "Show built-in profiles", "Include built-in shells in the profile picker", Control::Toggle),
     item(PROFILES, "picker.quick-connect", "Default quick connect provider", "Protocol used when an address has no prefix", Control::Choice(QUICK_CONNECT)),
+    item(TERMINAL, "terminal.images", "Terminal images", "Display images sent by terminal programs", Control::Toggle),
+    item(TERMINAL, "terminal.images-memory-mb", "Image memory (MiB)", "Maximum decoded image memory per pane", Control::Number { min: 1.0, max: 4096.0, step: 1.0 }),
+    item(TERMINAL, "terminal.archive-history-mb", "Archived history (MiB)", "Compressed history per pane, zero disables archiving", Control::Number { min: 0.0, max: 1024.0, step: 1.0 }),
     item(TERMINAL, "terminal.scrollback-lines", "Scrollback", "Lines kept above the screen", Control::Number { min: 0.0, max: 1_000_000.0, step: 1000.0 }),
     item(TERMINAL, "terminal.draw-bold-text-in-bright-colors", "Bold text in bright colors", "Bold text uses the bright palette colors", Control::Toggle),
     item(TERMINAL, "terminal.env", "Environment variables", "Set key=value entries for all local shells", Control::Run { action: &Action::EditEnvironment, label: "Edit" }),
     #[cfg(windows)]
     item(TERMINAL, "terminal.refresh-environment", "Refresh environment", "Read Windows environment variables for every new local session", Control::Toggle),
+    item(TERMINAL, "terminal.command-history", "Save command history", "Keep finished shell commands for history search", Control::Toggle),
+    item(TERMINAL, "terminal.multiplexer-integration", "Multiplexer control mode", "Open remote windows and panes when a multiplexer enters control mode", Control::Toggle),
+    item(TERMINAL, "terminal.shell-integration", "Shell integration", "Report commands and folders from new interactive shells", Control::Toggle),
     #[cfg(windows)]
     item(TERMINAL, "terminal.set-comspec", "Aster environment marker", "Set ASTER=1 in new local shells and preserve COMSPEC", Control::Toggle),
     item(TERMINAL, "terminal.identification", "Terminal identification", "Report the Aster name and version to new shells", Control::Choice(IDENTIFICATION)),
@@ -158,6 +168,8 @@ pub const SETTINGS: &[Setting] = &[
     item(INPUT, "terminal.copy-on-select", "Copy on select", "Selected text goes to the clipboard", Control::Toggle),
     item(INPUT, "terminal.copy-as-html", "Copy as HTML", "Include text colors and bold weight when copying a selection", Control::Toggle),
     item(INPUT, "terminal.link-modifier", "Modifier for opening links", "Hold this key when clicking a link", Control::Choice(LINK_MODIFIERS)),
+    item(INPUT, "quick-select.patterns", "Quick select patterns", "TOML array of regular expressions for selecting text in terminal output", Control::StringList),
+    item(INPUT, "terminal.open-files-in-viewer", "Open files in viewer", "Open file paths from terminal output in a read-only tab", Control::Toggle),
     item(INPUT, "terminal.file-editor", "File editor", "Command that opens files from terminal output at their line; {path}, {line} and {column} are replaced. Empty uses the system editor.", Control::Text),
     item(INPUT, "terminal.paste-newlines-as-spaces", "Paste line breaks as spaces", "Replace each line break with a space before pasting", Control::Toggle),
     item(INPUT, "terminal.right-click", "Right click", "What the right mouse button does", Control::Choice(RIGHT_CLICK)),
@@ -174,6 +186,11 @@ pub const SETTINGS: &[Setting] = &[
     item(SEARCH, "terminal.search-options.whole-word", "Whole words", "Search matches whole words only", Control::Toggle),
     item(APPEARANCE, "terminal.font", "Font", "Monospace font family for the terminal", Control::Font { monospace: true }),
     item(APPEARANCE, "terminal.font-size", "Font size", "Size in points before zoom", Control::Number { min: 6.0, max: 48.0, step: 1.0 }),
+    item(APPEARANCE, "terminal.font-stretch", "Font stretch", "Width of terminal font faces", Control::Choice(&[("condensed", "Condensed"), ("semi-condensed", "Semi-condensed"), ("normal", "Normal"), ("semi-expanded", "Semi-expanded"), ("expanded", "Expanded")])),
+    item(APPEARANCE, "terminal.font-bold", "Bold font family", "Family for bold terminal text, empty uses the terminal font", Control::Font { monospace: false }),
+    item(APPEARANCE, "terminal.font-italic", "Italic font family", "Family for italic terminal text, empty uses the terminal font", Control::Font { monospace: false }),
+    item(APPEARANCE, "terminal.font-bold-italic", "Bold italic font family", "Family for bold italic terminal text, empty uses the terminal font", Control::Font { monospace: false }),
+    item(APPEARANCE, "terminal.font-ranges", "Unicode font ranges", "TOML array of ranges with start, end and family", Control::StringList),
     item(APPEARANCE, "terminal.font-weight", "Font weight", "Weight of regular terminal text", Control::Number { min: 100.0, max: 900.0, step: 100.0 }),
     item(APPEARANCE, "terminal.font-weight-bold", "Bold font weight", "Weight of bold terminal text", Control::Number { min: 100.0, max: 900.0, step: 100.0 }),
     item(APPEARANCE, "terminal.line-padding", "Line padding", "Extra pixels between lines", Control::Number { min: 0.0, max: 20.0, step: 1.0 }),
@@ -184,6 +201,7 @@ pub const SETTINGS: &[Setting] = &[
     item(APPEARANCE, "terminal.cursor", "Cursor shape", "Shape of the text cursor", Control::Choice(CURSORS)),
     item(APPEARANCE, "terminal.cursor-blink", "Blinking cursor", "The cursor blinks while the window has focus", Control::Toggle),
     item(APPEARANCE, "terminal.cursor-blink-style", "Cursor blink style", "Switch the cursor on and off or fade it smoothly", Control::Choice(CURSOR_BLINK_STYLES)),
+    item(APPEARANCE, "accessibility.announce-output", "Announce terminal output", "Read new lines from the active pane with a screen reader", Control::Toggle),
     item(APPEARANCE, "terminal.minimum-contrast-ratio", "Minimum contrast ratio", "Adjust text color for readability; 1 disables the adjustment", Control::Number { min: 1.0, max: 21.0, step: 0.5 }),
     item(APPEARANCE, "appearance.ui-font", "Interface font", "Font of tabs and menus; empty uses the system font", Control::Font { monospace: false }),
     item(APPEARANCE, "appearance.ui-from-scheme", "Interface colors from the scheme", "Use the terminal scheme for tabs, settings, menus and dialogs", Control::Toggle),
@@ -196,6 +214,7 @@ pub const SETTINGS: &[Setting] = &[
     item(WINDOW, "appearance.background-blur", "Background blur", if cfg!(windows) { "Blur behind the window on Windows 11 when opacity is below 100%" } else { "Blur on supported Wayland compositors when opacity is below 100%" }, BLUR),
     item(WINDOW, "appearance.backdrop", "Backdrop", "System material behind the window on Windows 11", Control::Choice(BACKDROPS)),
     item(WINDOW, "appearance.density", "Interface density", "Scale tabs, menus, settings and padding", Control::Number { min: 0.6, max: 1.4, step: 0.1 }),
+    item(WINDOW, "appearance.window-frame", "Window frame", "Choose a title bar or hide the window frame and tabs", Control::Choice(WINDOW_FRAMES)),
     item(WINDOW, "appearance.tab-bar", "Tab bar", "Ctrl+Shift+B shows or hides tabs and window buttons", Control::Choice(TAB_BARS)),
     item(WINDOW, "appearance.tab-index", "Show tab numbers", "Display the tab number before its title", Control::Toggle),
     item(WINDOW, "appearance.tab-icon", "Show tab icons", "Show a profile icon on each tab", Control::Toggle),
@@ -218,6 +237,7 @@ pub const SETTINGS: &[Setting] = &[
     item(WINDOW, "notifications.activity", "Notify about tab activity", "Notify once when output resumes in a background tab after a quiet period", Control::Toggle),
     item(WINDOW, "notifications.activity-silence-seconds", "Quiet period for activity notifications", "Seconds without output before new output can trigger a notification", Control::Number { min: 1.0, max: 3600.0, step: 1.0 }),
     item(WINDOW, "appearance.tray", "Notification area icon", "Keep Aster running after its last window closes on Windows. Has no effect on Linux.", Control::Toggle),
+    restart(item(WINDOW, "appearance.software-rendering", "Software rendering", "Use the CPU to draw the window after restart", Control::Toggle)),
     item(COLORS, "appearance.color-scheme-mode", "Theme", "Dark, light or the system setting", Control::Choice(SCHEME_MODES)),
     item(COLORS, "appearance.color-scheme", "Dark color scheme", "Colors of the dark theme", Control::Schemes),
     item(COLORS, "appearance.light-color-scheme", "Light color scheme", "Colors of the light theme", Control::Schemes),
@@ -234,6 +254,7 @@ pub const SETTINGS: &[Setting] = &[
     item(VAULT, "vault.remember-minutes", "Stay unlocked for (minutes)", "Zero asks for the master passphrase each time", Control::Number { min: 0.0, max: 1440.0, step: 1.0 }),
     item(SYNC, "sync.backend", "Sync backend", "Choose where to store configuration snapshots", Control::Choice(crate::sync_settings::BACKENDS)),
     item(SYNC, "sync.folder", "Folder path", "Existing folder that will hold the snapshots", Control::Text),
+    item(SYNC, "sync.url", "HTTPS URL", "Address of the configuration snapshot", Control::Text),
     item(SYNC, "sync.repository", "Repository URL", "Remote Git repository for the snapshots", Control::Text),
     item(SYNC, "info.sync-status", "Sync status", "Connection and last sync result", Control::ReadOnly(Info::SyncStatus)),
     item(SYNC, "sync.name", "Config name", "Name to sync automatically. Uses the computer name when empty.", Control::Text),
@@ -316,10 +337,18 @@ pub fn set(config: &Config, key: &str, value: Value) -> Result<Config, String> {
         at = at.as_table_mut().ok_or_else(|| format!("{key} is not a table path"))?.entry(part).or_insert_with(|| Value::Table(Default::default()));
     }
     *at = value;
-    root.try_into().map_err(|e: toml::de::Error| e.message().to_owned())
+    let mut next: Config = root.try_into().map_err(|e: toml::de::Error| e.message().to_owned())?;
+    next.layers.clone_from(&config.layers);
+    next.included.clone_from(&config.included);
+    next.version = config.version;
+    Ok(next)
 }
 
-pub fn number_text(v: f64) -> String {
+pub fn is_font_weight(key: &str) -> bool {
+    matches!(key, "terminal.font-weight" | "terminal.font-weight-bold")
+}
+
+fn number_text(v: f64) -> String {
     let rounded = (v * 100.0).round() / 100.0;
     if rounded.fract() == 0.0 {
         format!("{}", rounded as i64)
@@ -336,6 +365,7 @@ pub(crate) fn found(hay: &str, query: &str) -> bool {
 pub const SHORTCUTS: &str = "Keyboard shortcuts";
 pub const EXTENSIONS: &str = "Extensions";
 pub const PROFILES: &str = "Profiles";
+pub const PAGE_IDS: [&str; PAGES.len()] = ["system", "appearance", "profiles", "terminal", "input", "colors", "dock", "shortcuts", "extensions", "search", "ssh", "window", "vault", "sync", "config-file"];
 pub const PAGES: [&str; 15] = [SYSTEM, APPEARANCE, PROFILES, TERMINAL, INPUT, COLORS, DOCK, SHORTCUTS, EXTENSIONS, SEARCH, SSH, WINDOW, VAULT, SYNC, CONFIG_FILE];
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProfileRow {
@@ -533,6 +563,16 @@ pub fn section_of(item: usize) -> &'static str {
     }
 }
 
+fn match_rank(query: &str, labels: &[&str], hints: &[&str], key: &str) -> u8 {
+    let labels: Vec<_> = labels.iter().map(|label| label.to_lowercase()).collect();
+    if labels.iter().any(|label| label == query) { return 0; }
+    if labels.iter().any(|label| label.starts_with(query)) { return 1; }
+    if labels.iter().any(|label| query.split_whitespace().all(|word| label.split(|c: char| !c.is_alphanumeric()).any(|part| part.starts_with(word)))) { return 2; }
+    if hints.iter().any(|hint| found(hint, query)) { return 3; }
+    if found(key, query) { return 4; }
+    5
+}
+
 fn item_matches(item: usize, query: &str) -> bool {
     match shortcut(item) {
         Some(a) => found(&format!("{SHORTCUTS} {} hotkey {} {} {}", t(SHORTCUTS), a.source_label(), a.label(), a.id()), query),
@@ -561,7 +601,7 @@ pub struct SettingsPage {
     pub(crate) font_replace: bool,
     pub(crate) choice_menu: Option<ChoiceMenu>,
     pub(crate) editing: Option<InlineEdit>,
-    pub capture: Option<(Action, bool)>,
+    pub(crate) capture: Option<Capture>,
     pub(crate) profile_actions: Vec<crate::picker::ProfileAction>,
     pub(crate) shortcut_rows: std::collections::BTreeMap<usize, ShortcutLayout>,
     pub(crate) info_rows: std::collections::BTreeMap<usize, Vec<String>>,
@@ -611,6 +651,27 @@ impl SettingsPage {
         let mut page = Self::default();
         page.refilter();
         page
+    }
+
+    fn result_rank(&self, item: usize, query: &str) -> (u8, usize) {
+        let rank = if let Some(setting) = SETTINGS.get(item) {
+            match_rank(query, &[setting.label, t(setting.label)], &[setting.hint, t(setting.hint)], setting.key)
+        } else if let Some(action) = self.shortcut(item) {
+            let name = self.shortcut_name(item);
+            let rank = match_rank(query, &[&action.label_for(name), &action.source_label_for(name)], &[], &action.id());
+            return (rank, PAGES.iter().position(|page| *page == SHORTCUTS).unwrap());
+        } else if let Some(profile) = self.profile_at(item) {
+            match_rank(query, &[&profile.name], &[&profile.detail], &profile.id)
+        } else if let Some(scheme) = self.scheme_at(item) {
+            match_rank(query, &[&scheme.name], &[], "")
+        } else if let Some(row) = self.vault_at(item) {
+            let (label, hint) = row.labels(&self.vault);
+            match_rank(query, &[label], &[hint], "")
+        } else if let Some(row) = self.sync_row(item) {
+            let (label, hint) = self.sync.labels(row);
+            match_rank(query, &[&label], &[&hint], "")
+        } else { 5 };
+        (rank, PAGES.iter().position(|page| *page == self.section(item)).unwrap_or(PAGES.len()))
     }
 
     pub(crate) fn refilter(&mut self) {
@@ -678,6 +739,12 @@ impl SettingsPage {
         } else {
             shown
         };
+        if self.searching() {
+            let query = self.query.trim().to_lowercase();
+            let mut rows = std::mem::take(&mut self.shown);
+            rows.sort_by_cached_key(|&item| self.result_rank(item, &query));
+            self.shown = rows;
+        }
         if self.application_page() {
             self.shown.sort_by_key(|&i| APPLICATION_ACTIONS.iter().position(|&key| SETTINGS[i].key == key).unwrap_or(APPLICATION_ACTIONS.len()));
             self.shown.extend(ACCESSIBILITY_SETTINGS.into_iter().filter_map(|key| SETTINGS.iter().position(|setting| setting.key == key)));
@@ -908,7 +975,7 @@ pub fn control_width(control: Control) -> f32 {
     match control {
         Control::Toggle | Control::Number { .. } | Control::Percent { .. } => 132.0,
         Control::Choice(_) | Control::Schemes | Control::Profiles => 220.0,
-        Control::Text | Control::Color | Control::StringList | Control::Font { .. } => 260.0,
+        Control::Text | Control::Color | Control::StringList | Control::Table | Control::Font { .. } => 260.0,
         Control::Run { .. } => 120.0,
         Control::ReadOnly(_) => 0.0,
     }
@@ -926,6 +993,7 @@ pub(crate) struct ShortcutLayout {
     pub label_width: f32,
     pub chips: Vec<(Vec<String>, Rect)>,
     pub hint_top: f32,
+    pub id_width: f32,
     pub hint_lines: Vec<String>,
     pub height: f32,
 }
@@ -960,8 +1028,8 @@ impl ShortcutLayout {
         let mut bottom = y;
         let mut chips = Vec::new();
         for text in bindings {
-            let lines = if measure(&text) + 16.0 * s > inner { wrap(&text, inner - 16.0 * s, &mut measure) } else { vec![text] };
-            let w = (lines.iter().map(|l| measure(l)).fold(0.0, f32::max) + 16.0 * s).ceil().min(inner);
+            let lines = if measure(&text) + 34.0 * s > inner { wrap(&text, inner - 34.0 * s, &mut measure) } else { vec![text] };
+            let w = (lines.iter().map(|l| measure(l)).fold(0.0, f32::max) + 34.0 * s).ceil().min(inner);
             if x + w > width - pad && x > pad {
                 x = pad;
                 y = bottom.max(29.0 * s) + 4.0 * s;
@@ -974,7 +1042,7 @@ impl ShortcutLayout {
         let hint_top = bottom + 4.0 * s;
         let hint_lines = wrap(hint, inner, &mut measure);
         let height = (hint_top + (7.0 + hint_lines.len() as f32 * 16.0) * s).ceil().max((58.0 * s).round());
-        Self { label_width, chips, hint_top, hint_lines, height }
+        Self { label_width, chips, hint_top, id_width: 0.0, hint_lines, height }
     }
 }
 
@@ -1041,6 +1109,10 @@ pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry 
     for (n, &i) in page.shown.iter().enumerate().skip(first) {
         let row_section = if about.is_some() {
             if SETTINGS[i].section == SYSTEM { APPLICATION_SETTINGS } else { ACCESSIBILITY }
+        } else if SETTINGS.get(i).is_some_and(|s| s.key == "appearance.software-rendering") {
+            "Workarounds"
+        } else if SETTINGS.get(i).is_some_and(|s| matches!(s.key,"terminal.images" | "terminal.images-memory-mb")) {
+            "Rendering"
         } else {
             page.section(i)
         };
@@ -1139,6 +1211,15 @@ impl App {
             }
         }
         self.vault = view;
+        if self.overlay.as_ref().is_some_and(|o| matches!(o.kind, crate::overlay::OverlayKind::TypeSecret(_))) {
+            if self.vault.unlocked {
+                let picks = self.secret_picks();
+                if let Some(overlay) = &mut self.overlay { overlay.replace_results(picks); }
+            } else {
+                self.overlay = None;
+                self.type_secret_request = None;
+            }
+        }
         self.reveal_selected();
         self.dirty = true;
     }
@@ -1377,8 +1458,9 @@ impl App {
             Control::ReadOnly(Info::ConfigPath) => return self.config_path.as_deref().unwrap_or_else(|| t("Config folder unavailable")).to_owned(),
             Control::ReadOnly(Info::ConfigStatus) if self.config_encrypted => return t("Encrypted").to_owned(),
             Control::ReadOnly(Info::ConfigStatus) => return match &self.config_status {
-                Some(Ok(())) => t("The config file is valid"),
                 Some(Err(error)) => error,
+                _ if self.invalid_quick_pattern.is_some() => return tf("Invalid quick select pattern: {pattern}", &[("pattern", self.invalid_quick_pattern.as_deref().unwrap_or_default())]),
+                Some(Ok(())) => t("The config file is valid"),
                 None if self.config_path.is_none() => t("Config folder unavailable"),
                 None => t("Checking the config file…"),
             }.to_owned(),
@@ -1396,6 +1478,8 @@ impl App {
             (Control::Choice(_) | Control::Schemes | Control::Profiles, Some(Value::String(v))) => {
                 self.setting_options(setting.control).into_iter().find(|(o, _)| o.eq_ignore_ascii_case(v)).map(|(_, l)| l).unwrap_or_else(|| v.clone())
             }
+            (Control::Table, Some(value)) => value.to_string(),
+            (Control::StringList, Some(value)) if matches!(setting.key, "quick-select.patterns" | "terminal.font-ranges") => value.to_string(),
             (Control::StringList, Some(Value::Array(items))) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
             (_, Some(Value::String(v))) => v.clone(),
             (_, Some(Value::Boolean(b))) => b.to_string(),
@@ -1454,26 +1538,35 @@ impl App {
         }
     }
 
-    fn assign_shortcut(&mut self, action: Action, chord: Chord, append: bool) {
+    fn finish_shortcut_capture(&mut self) {
+        let Some(Capture { action, target, chords, .. }) = self.settings.as_mut().and_then(|p| p.capture.take()) else { return };
+        self.dirty = true;
         if self.config.read_only() {
             if let Some(page) = self.settings.as_mut() { page.capture = None; }
             return self.warn_read_only_config();
         }
-        let text = chord.to_string();
+        let text = format_binding(&chords);
         let mut taken = Vec::new();
         let mut config = self.config.clone();
-        for other in self.keymap.actions_for_chord(chord).filter(|o| **o != action).collect::<BTreeSet<_>>() {
+        for other in self.keymap.actions_for_binding(&chords).filter(|o| **o != action).collect::<BTreeSet<_>>() {
             let current: Vec<String> = self.keymap.bindings_of(other).map(format_binding).collect();
             if current.contains(&text) {
                 config.hotkeys.insert(other.id(), current.into_iter().filter(|b| *b != text).collect());
                 taken.push(other.label());
             }
         }
-        let mut bindings: Vec<String> = if append { self.keymap.bindings_of(&action).map(format_binding).collect() } else { Vec::new() };
-        if !bindings.contains(&text) {
-            bindings.push(text.clone());
-            config.hotkeys.insert(action.id(), bindings);
+        let current: Vec<_> = self.keymap.bindings_of(&action).map(format_binding).collect();
+        let mut bindings = current.clone();
+        match target {
+            Target::Replace => bindings = vec![text.clone()],
+            Target::Add => { if !bindings.contains(&text) { bindings.push(text.clone()); } }
+            Target::Chip(i) => {
+                if let Some(slot) = bindings.get_mut(i) { slot.clone_from(&text); }
+                let mut seen = BTreeSet::new();
+                bindings.retain(|b| seen.insert(b.clone()));
+            }
         }
+        if bindings != current { config.hotkeys.insert(action.id(), bindings); }
         if config != self.config {
             self.set_config(config);
             self.push_save_config();
@@ -1485,20 +1578,25 @@ impl App {
     }
 
     fn capture_key(&mut self, key: Key, mods: Mods) {
-        let Some((action, append)) = self.settings.as_ref().and_then(|p| p.capture.clone()) else { return };
-        match key {
-            Key::Escape if mods == Mods::NONE => {
-                if let Some(p) = self.settings.as_mut() {
-                    p.capture = None;
-                }
-            }
-            Key::Other => {}
-            _ => self.assign_shortcut(action, Chord { key, mods }, append),
+        let now = self.clock();
+        let Some(capture) = self.settings.as_mut().and_then(|p| p.capture.as_mut()) else { return };
+        match capture.press(Chord { key, mods }, now) {
+            CaptureOutcome::Save => self.finish_shortcut_capture(),
+            CaptureOutcome::Cancel => self.settings.as_mut().unwrap().capture = None,
+            CaptureOutcome::Continue => self.schedule_timer(),
         }
         self.dirty = true;
     }
 
-    fn apply_setting(&mut self, key: &str, value: Value) {
+    pub(crate) fn shortcut_capture_deadline(&self) -> Option<std::time::Instant> {
+        self.settings.as_ref()?.capture.as_ref()?.deadline
+    }
+
+    pub(crate) fn expire_shortcut_capture(&mut self, now: std::time::Instant) {
+        if self.shortcut_capture_deadline().is_some_and(|deadline| now >= deadline) { self.finish_shortcut_capture(); }
+    }
+
+    pub(crate) fn apply_setting(&mut self, key: &str, value: Value) {
         if self.config.read_only() { return self.warn_read_only_config(); }
         if key == "vault.encrypt-config" {
             if let Some(on) = value.as_bool().filter(|on| *on != self.config.vault.encrypt_config) {
@@ -1528,6 +1626,13 @@ impl App {
     fn adjust_setting(&mut self, setting: &Setting, delta: i32) {
         if !self.setting_enabled(setting) { return; }
         if delta == 0 && setting.control.dropdown() { return self.open_choice_menu(setting); }
+        if is_font_weight(setting.key) {
+            self.open_choice_menu(setting);
+            let Some(menu) = self.settings.as_ref().and_then(|page| page.choice_menu.as_ref()) else { return };
+            let next = menu.index.saturating_add_signed(delta as isize).min(menu.options.len() - 1);
+            if next != menu.index { self.accept_choice(next); }
+            return;
+        }
         match setting.control {
             Control::Toggle => self.apply_setting(setting.key, Value::Boolean(delta > 0)),
             Control::Choice(_) | Control::Schemes | Control::Profiles => {
@@ -1554,16 +1659,41 @@ impl App {
                 };
                 self.set_number(setting, now + step * delta as f64);
             }
-            Control::Text | Control::Color | Control::StringList | Control::Font { .. } => self.begin_edit(),
+            Control::Text | Control::Color | Control::StringList | Control::Table | Control::Font { .. } => self.begin_edit(),
             Control::Run { action: Action::CheckForUpdates, .. } if self.settings.as_ref().is_some_and(SettingsPage::application_page) => self.application_update(),
             Control::Run { action, .. } => self.run(action.clone()),
             Control::ReadOnly(_) => {}
         }
     }
 
+    pub fn set_font_faces(&mut self, family: String, faces: Vec<crate::font_faces::FontFace>) {
+        if self.font_faces.as_ref().is_none_or(|(requested, _)| requested != &family) { return; }
+        self.font_faces = Some((family, Some(faces)));
+        if let Some(setting) = self.settings.as_ref().filter(|p| p.choice_menu.is_some()).and_then(|p| p.current()).filter(|s| is_font_weight(s.key)) {
+            self.open_choice_menu(setting);
+            self.dirty = true;
+        }
+    }
+
     fn open_choice_menu(&mut self, setting: &Setting) {
         let current = get(&self.config, setting.key);
-        let (options, index) = if setting.control == Control::Toggle {
+        let (options, index) = if is_font_weight(setting.key) {
+            let terminal = &self.config.terminal;
+            let family = if setting.key == "terminal.font-weight-bold" && !terminal.font_bold.is_empty() { &terminal.font_bold } else { &terminal.font };
+            if self.font_faces.as_ref().is_none_or(|(requested, _)| requested != family) {
+                self.font_faces = Some((family.clone(), None));
+                self.push(Effect::ListFontFaces(family.clone()));
+            }
+            let faces = self.font_faces.as_ref().and_then(|(_, faces)| faces.as_deref());
+            let weight = current.as_ref().and_then(Value::as_integer).unwrap_or(400) as u16;
+            let weights = crate::font_faces::weights(faces.unwrap_or_default(), weight);
+            let index = weights.iter().position(|&(w, _)| w == weight).unwrap_or_default();
+            (weights.into_iter().map(|(w, installed)| {
+                let value = w.to_string();
+                let label = if installed || faces.is_none() { value } else { tf("{weight} (not in this font)", &[("weight", &value)]) };
+                (Value::Integer(i64::from(w)), label)
+            }).collect(), index)
+        } else if setting.control == Control::Toggle {
             (vec![(Value::Boolean(false), t("Off").to_owned()), (Value::Boolean(true), t("On").to_owned())], usize::from(current.as_ref().and_then(Value::as_bool) == Some(true)))
         } else if let Some((min, max, step)) = setting.control.number() {
             let integer = matches!(current, Some(Value::Integer(_)));
@@ -1640,7 +1770,7 @@ impl App {
     fn begin_edit(&mut self) {
         let Some(setting) = self.settings.as_ref().and_then(|p| p.current()) else { return };
         let text = match setting.control {
-            Control::Number { .. } | Control::Percent { .. } | Control::Text | Control::Color | Control::StringList | Control::Font { .. } => self.setting_text(setting),
+            Control::Number { .. } | Control::Percent { .. } | Control::Text | Control::Color | Control::StringList | Control::Table | Control::Font { .. } => self.setting_text(setting),
             _ => return,
         };
         if matches!(setting.control, Control::Font { .. }) {
@@ -1696,6 +1826,38 @@ impl App {
         let Some(setting) = page.current() else { return };
         match setting.control {
             Control::Text | Control::Font { .. } => self.apply_setting(setting.key, Value::String(text.trim().to_owned())),
+            Control::Table => {
+                let value = toml::from_str::<toml::Table>(&format!("tables = {text}")).ok()
+                    .filter(|table| table.len() == 1).and_then(|mut t| t.remove("tables"))
+                    .filter(|v| v.clone().try_into::<std::collections::BTreeMap<String, crate::key_tables::KeyTable>>()
+                        .is_ok_and(|tables| tables.iter().all(|(name, table)| !name.trim().is_empty() && table.invalid().next().is_none())));
+                if let Some(value) = value { self.apply_setting(setting.key, value); }
+                else {
+                    page.notice = Some(t("Enter named tables with valid actions and shortcuts").into());
+                    page.editing = Some(InlineEdit::Setting(text));
+                }
+            }
+            Control::StringList if setting.key == "terminal.font-ranges" => {
+                let array = toml::from_str::<toml::Table>(&format!("ranges = {text}")).ok()
+                    .filter(|table| table.len() == 1).and_then(|mut table| table.remove("ranges"))
+                    .filter(|v| v.clone().try_into::<Vec<crate::font_faces::FontRange>>().is_ok_and(|ranges| ranges.iter().all(|r| r.bounds().is_some())));
+                if let Some(array) = array { self.apply_setting(setting.key, array); }
+                else {
+                    page.notice = Some(t("Enter font ranges with valid Unicode bounds and family names").into());
+                    page.editing = Some(InlineEdit::Setting(text));
+                }
+            }
+            Control::StringList if setting.key == "quick-select.patterns" => {
+                let array = toml::from_str::<toml::Table>(&format!("patterns = {text}")).ok()
+                    .filter(|table| table.len() == 1).and_then(|mut table| table.remove("patterns"))
+                    .filter(|v| v.as_array().is_some_and(|items| items.iter().all(Value::is_str)));
+                if let Some(array) = array {
+                    self.apply_setting(setting.key, array);
+                } else {
+                    page.notice = Some(t("Enter a TOML array of quoted patterns").into());
+                    page.editing = Some(InlineEdit::Setting(text));
+                }
+            }
             Control::StringList => {
                 let values = text.split(',').map(str::trim).filter(|value| !value.is_empty()).map(|value| Value::String(value.to_owned())).collect();
                 self.apply_setting(setting.key, Value::Array(values));
@@ -1839,7 +2001,7 @@ impl App {
         if let Some(action) = page.current_shortcut().filter(|_| shortcut_edit_key(key, mods)) {
             match key {
                 Key::Enter | Key::Insert => {
-                    page.capture = Some((action, key == Key::Insert));
+                    page.capture = Some(Capture::new(action, if key == Key::Insert { Target::Add } else { Target::Replace }));
                     return;
                 }
                 Key::Delete if mods.shift => return self.set_shortcuts(action, None),
@@ -2027,6 +2189,7 @@ impl App {
 
     pub(crate) fn settings_click(&mut self, x: f32, y: f32) {
         let Some(geo) = self.settings_geometry() else { return };
+        let scale = self.ui();
         self.dirty = true;
         if self.vault_dialog_click(geo.page, x, y) || self.profile_modal_click(geo.page, x, y) || self.scheme_editor_click(geo.page, x, y) { return; }
         if geo.scheme_bar.is_some_and(|bar| self.scheme_edit_click(bar, x, y)) { return; }
@@ -2093,7 +2256,25 @@ impl App {
             return self.profile_tree_click(item, row.rect, x, y);
         }
         if let Some(action) = page.shortcut(page.shown[n]) {
-            page.capture = Some((action, false));
+            let (dx, dy) = (x - row.rect.x, y - row.rect.y);
+            let mut target = Target::Replace;
+            if let Some(layout) = page.shortcut_rows.get(&item) {
+                if dx >= 14.0 * scale && dx <= 14.0 * scale + layout.id_width && dy >= layout.hint_top && dy <= layout.hint_top + 16.0 * scale {
+                    self.push(Effect::SetClipboard(action.id()));
+                    return self.toast(t("Action ID copied").into(), std::time::Duration::from_secs(2));
+                }
+                if let Some((i, (_, chip))) = layout.chips.iter().enumerate().find(|(_, (_, chip))| chip.contains(dx, dy)) {
+                    let mut keys: Vec<_> = self.keymap.bindings_of(&action).map(format_binding).collect();
+                    if i < keys.len() {
+                        if dx >= chip.right() - 18.0 * scale {
+                            keys.remove(i);
+                            return self.set_shortcuts(action, Some(keys));
+                        }
+                        target = Target::Chip(i);
+                    }
+                }
+            }
+            page.capture = Some(Capture::new(action, target));
             return;
         }
         let setting = &SETTINGS[page.shown[n]];

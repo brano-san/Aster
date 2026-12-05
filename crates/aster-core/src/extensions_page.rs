@@ -40,6 +40,7 @@ pub(crate) struct Page {
 enum Command {
     Toggle(String),
     Confirm(String),
+    Review(String),
     Cancel,
     Request(Request),
 }
@@ -132,6 +133,26 @@ impl Page {
 }
 
 impl App {
+    pub(crate) fn offer_extension_grant(&mut self) {
+        if !self.focused || self.overlay.is_some() || self.vault_prompt.is_some() { return; }
+        let id = self.extension_entries().find(|entry| entry.status == Status::NeedsPermission &&
+            !self.offered_grants.contains(&(&entry.manifest).into())).map(|entry| entry.manifest.id.clone());
+        if let Some(id) = id { self.review_extension_grant(&id); }
+    }
+
+    fn review_extension_grant(&mut self, id: &str) {
+        use crate::overlay::{OverlayKind, Pick};
+        let Some(entry) = self.extensions.installed.iter().find(|e| e.manifest.id == id) else { return };
+        let grant = crate::extensions::Grant::from(&entry.manifest);
+        let title = tf("Permissions for {name}", &[("name", &entry.manifest.name)]);
+        let mut rows = vec![Pick { label: t("Deny").into(), value: "deny".into(), ..Default::default() },
+            Pick { label: t("Allow").into(), value: "allow".into(), ..Default::default() }];
+        rows.extend(grant.permissions.iter().map(|p| Pick { label: p.name().into(), disabled: true, ..Default::default() }));
+        if !self.offered_grants.contains(&grant) { self.offered_grants.push(grant.clone()); }
+        self.open_overlay(OverlayKind::ExtensionPermissions);
+        if let Some(o) = &mut self.overlay { o.question = Some(title); o.extension_grant = Some(grant); o.replace_results(rows); }
+    }
+
     pub(crate) fn extension_rows(&self, page: &SettingsPage) -> Vec<Row> {
         let state = &page.extensions;
         if state.available {
@@ -160,6 +181,8 @@ impl App {
             let mut description = manifest.description.clone();
             let status = match &installed.status {
                 _ if disabled => t("Stopped").into(),
+                Status::NeedsPermission => t("Permission required").into(),
+                Status::Revoked => t("Permissions revoked").into(),
                 Status::Stopped => t("Stopped").into(),
                 Status::Starting => t("Starting…").into(),
                 Status::Running => t("Running").into(),
@@ -172,13 +195,20 @@ impl App {
                     Button::new(t("Cancel"), true, Command::Cancel),
                 ]
             } else {
-                vec![
+                let grant = crate::extensions::Grant::from(manifest);
+                let mut buttons = vec![
                     Button::new(if disabled { t("Enable") } else { t("Disable") }, !state.busy && !self.config.read_only(), Command::Toggle(id.clone())),
                     Button::new(t("Remove"), !state.busy, Command::Confirm(id.clone())),
                     Button::new(t("Open folder"), !state.busy, Command::Request(Request::OpenFolder(Some(id.clone())))),
-                ]
+                ];
+                if matches!(installed.status, Status::NeedsPermission | Status::Revoked) { buttons.push(Button::new(t("Review permissions"), !state.busy, Command::Review(id.clone()))); }
+                else if !grant.permissions.is_empty() { buttons.push(Button::new(t("Revoke permissions"), !state.busy, Command::Request(Request::Permissions(grant, false)))); }
+                buttons
             };
-            Row { title: manifest.name.clone(), metadata: metadata(&manifest.version, &manifest.author), description, status,
+            let names = manifest.requested().iter().map(|p| p.name()).collect::<Vec<_>>().join(", ");
+            let legacy = if manifest.permissions.is_none() { t("Uses legacy permissions") } else { "" };
+            let metadata = [metadata(&manifest.version, &manifest.author), names, legacy.into()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            Row { title: manifest.name.clone(), metadata, description, status,
                 failed: !disabled && matches!(installed.status, Status::Failed(_)), buttons }
         }).collect();
         rows.extend(self.extensions.errors.iter().map(|error| Row {
@@ -282,6 +312,7 @@ impl App {
                     state.confirm = Some(id);
                     if let Target::Row(row, _) = target { state.focus = Some(Target::Row(row, 1)); }
                 }
+                Some(Command::Review(id)) => self.review_extension_grant(&id),
                 Some(Command::Cancel) => state.confirm = None,
                 Some(Command::Request(request)) => {
                     if matches!(request, Request::InstallCatalog(_) | Request::Remove(_)) {

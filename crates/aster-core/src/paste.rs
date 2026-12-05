@@ -18,6 +18,7 @@ pub(crate) enum PasteReason {
 pub(crate) enum PasteButton {
     Paste,
     OneLine,
+    Edit,
     Cancel,
     Allow,
     AllowPane,
@@ -29,6 +30,7 @@ impl PasteButton {
         match self {
             Self::Paste => t("Paste"),
             Self::OneLine => t("Paste as one line"),
+            Self::Edit => t("Edit…"),
             Self::Cancel => t("Cancel"),
             Self::Allow => t("Allow"),
             Self::AllowPane => t("Always for this pane"),
@@ -52,6 +54,7 @@ pub struct PasteConfirm {
     pub(crate) reason: PasteReason,
     pub(crate) buttons: &'static [PasteButton],
     pub(crate) source: Option<(crate::panes::PaneId, String)>,
+    targets: Vec<crate::panes::PaneId>,
     line_count: usize,
     preview: Vec<String>,
 }
@@ -187,17 +190,17 @@ impl App {
     }
 
     pub(crate) fn ask_paste(&mut self, text: String, reason: PasteReason) {
-        use PasteButton::{Cancel, OneLine, Paste};
+        use PasteButton::{Cancel, Edit, OneLine, Paste};
         let (preview, line_count) = preview(&text);
-        let buttons: &[_] = if line_count > 1 { &[Paste, OneLine, Cancel] } else { &[Paste, Cancel] };
-        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, source: None, line_count, preview });
+        let buttons: &[_] = if line_count > 1 { &[Paste, OneLine, Edit, Cancel] } else { &[Paste, Edit, Cancel] };
+        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, source: None, targets: self.paste_targets(), line_count, preview });
         self.dirty = true;
     }
 
     pub(crate) fn ask_clipboard_write(&mut self, pane: crate::panes::PaneId, name: String, text: String) {
         use PasteButton::{Allow, AllowPane, Deny};
         let (preview, line_count) = preview(&text);
-        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason: PasteReason::Clipboard, buttons: &[Allow, AllowPane, Deny], source: Some((pane, name)), line_count, preview });
+        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason: PasteReason::Clipboard, buttons: &[Allow, AllowPane, Deny], source: Some((pane, name)), targets: Vec::new(), line_count, preview });
         self.dirty = true;
     }
 
@@ -210,8 +213,11 @@ impl App {
         let Some(c) = self.paste_confirm.take() else { return };
         self.dirty = true;
         match button {
-            PasteButton::Paste => self.paste_now(&c.text),
-            PasteButton::OneLine => self.paste_now(&one_line(&c.text)),
+            PasteButton::Paste | PasteButton::OneLine => {
+                let text = if button == PasteButton::OneLine { one_line(&c.text) } else { c.text };
+                for pane in c.targets { self.send_paste(pane, &text, 0, 0); }
+            }
+            PasteButton::Edit => self.edit_paste(c.text, c.targets, false),
             PasteButton::Cancel | PasteButton::Deny => {}
             PasteButton::Allow | PasteButton::AllowPane => {
                 if let Some((pane, _)) = c.source {

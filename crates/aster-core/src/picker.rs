@@ -5,6 +5,7 @@ use crate::keymap::Action;
 use crate::overlay::{Pick, CLEAR_RECENT, MANAGE};
 use crate::profile::Profile;
 
+pub(crate) const SYSTEM_SHELL: &str = "system-shell:";
 pub const RECENT: &str = "recent:";
 pub(crate) const MORE_PROFILES: &str = "more-profiles:";
 
@@ -15,10 +16,15 @@ pub enum ProfileSection {
     SshConfig,
     SshFile,
     SerialPorts,
+    Ssh,
+    Telnet,
+    Tcp,
+    Serial,
+    Local,
 }
 
 impl ProfileSection {
-    const ALL: [Self; 5] = [Self::Own, Self::BuiltIn, Self::SshConfig, Self::SshFile, Self::SerialPorts];
+    const ALL: [Self; 10] = [Self::Own, Self::BuiltIn, Self::SshConfig, Self::SshFile, Self::SerialPorts, Self::Ssh, Self::Telnet, Self::Tcp, Self::Serial, Self::Local];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -27,6 +33,11 @@ impl ProfileSection {
             Self::SshConfig => "ssh-config",
             Self::SshFile => "ssh-file",
             Self::SerialPorts => "serial-ports",
+            Self::Ssh => "ssh",
+            Self::Telnet => "telnet",
+            Self::Tcp => "tcp",
+            Self::Serial => "serial",
+            Self::Local => "local",
         }
     }
 
@@ -40,7 +51,23 @@ impl ProfileSection {
             Self::BuiltIn => "Built-in",
             Self::SshConfig => "From ~/.ssh/config",
             Self::SshFile => "From ssh-profiles.yaml",
-            Self::SerialPorts => "Serial ports",
+            Self::SerialPorts | Self::Serial => "Serial ports",
+            Self::Ssh => "SSH",
+            Self::Telnet => "Telnet",
+            Self::Tcp => "TCP",
+            Self::Local => "Local shells",
+        }
+    }
+
+    pub(crate) fn matches_quick(self, target: &crate::quick_connect::QuickTarget) -> bool {
+        use crate::quick_connect::QuickTarget;
+        match self {
+            Self::Ssh => matches!(target, QuickTarget::Ssh(_)),
+            Self::Serial => matches!(target, QuickTarget::Serial { .. }),
+            Self::Tcp => matches!(target, QuickTarget::Socket(a) if a.protocol == aster_proto::address::Protocol::Raw),
+            Self::Telnet => matches!(target, QuickTarget::Socket(a) if a.protocol == aster_proto::address::Protocol::Telnet),
+            Self::Local => false,
+            _ => true,
         }
     }
 
@@ -65,6 +92,7 @@ impl ProfileSection {
             Self::SshConfig => 5,
             Self::SshFile => 5,
             Self::SerialPorts => 6,
+            Self::Ssh | Self::Telnet | Self::Tcp | Self::Serial | Self::Local => 7,
         }
     }
 }
@@ -83,6 +111,13 @@ impl ProfileFilter<'_> {
         match self {
             Self::All | Self::TabMenu => true,
             Self::SinglePane => p.layout.is_none(),
+            Self::Section(ProfileSection::Local) => p.is_local(),
+            Self::Section(ProfileSection::Ssh) => p.ssh.is_some(),
+            Self::Section(ProfileSection::Serial) => p.serial.is_some(),
+            Self::Section(section @ (ProfileSection::Tcp | ProfileSection::Telnet)) => {
+                let protocol = if section == ProfileSection::Tcp { aster_proto::address::Protocol::Raw } else { aster_proto::address::Protocol::Telnet };
+                p.socket.as_deref().and_then(|s| aster_proto::address::parse(s).ok()).is_some_and(|a| a.protocol == protocol)
+            }
             Self::Section(section) => ProfileSection::of(p) == section,
             Self::Group(id) => p.group.as_deref().is_some_and(|name| {
                 crate::profile::group_chain(name.trim(), config).iter().any(|group| group.id == id)
@@ -167,6 +202,15 @@ impl App {
         }
     }
 
+    pub(crate) fn selected_profile(&self, value: &str) -> Option<Profile> {
+        if value == SYSTEM_SHELL { return self.system_shell().cloned(); }
+        if let Some(text) = value.strip_prefix(crate::overlay::QUICK) {
+            return crate::quick_connect::QuickTarget::parse(text, None, self.ssh.is_some())?.0.profile(self.ssh.as_deref());
+        }
+        let id = value.strip_prefix(RECENT).unwrap_or(value);
+        self.profiles.iter().find(|p| p.id == id).cloned()
+    }
+
     pub(crate) fn profile_picks(&self) -> Vec<Pick> {
         self.filtered_profile_picks(ProfileFilter::All)
     }
@@ -194,12 +238,28 @@ impl App {
                 (rank, group, pick)
             })
             .collect();
+        if !matches!(filter, ProfileFilter::SinglePane) {
+            if let Some(shell) = self.system_shell().filter(|p| visible(p)) {
+                let group = t("Built-in").to_owned();
+                let (badge, tint) = badge(shell);
+                rest.insert(0, (4, group.clone(), Pick { value: SYSTEM_SHELL.into(), label: t("Default shell").into(), group, rank: 4, badge, tint: Some(tint), ..Default::default() }));
+            }
+        }
         rest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| if a.0 == 3 { a.1.to_lowercase().cmp(&b.1.to_lowercase()) } else { std::cmp::Ordering::Equal }));
         picks.extend(rest.into_iter().map(|(_, _, p)| p));
         if matches!(filter, ProfileFilter::All) {
             picks.push(Pick { label: t("Manage profiles").to_owned(), value: MANAGE.into(), rank: 9, badge: "\u{2699}".into(), ..Pick::default() });
         }
+        self.mark_default_profile(&mut picks);
         picks
+    }
+
+    fn mark_default_profile(&self, picks: &mut [Pick]) {
+        if let Some(profile) = self.default_profile() {
+            for pick in picks {
+                pick.default_profile = pick.value.strip_prefix(RECENT).unwrap_or(&pick.value) == profile.id;
+            }
+        }
     }
 
     fn custom_tab_menu(&self, visible: &dyn Fn(&Profile) -> bool) -> Vec<Pick> {
@@ -216,6 +276,7 @@ impl App {
                 }
             }
         }
+        self.mark_default_profile(&mut picks);
         picks.push(Pick { label: t("More profiles…").to_owned(), value: MORE_PROFILES.into(), rank: 9, ..Pick::default() });
         picks
     }

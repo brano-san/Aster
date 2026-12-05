@@ -11,10 +11,14 @@ fn failed(e: impl std::fmt::Display) -> PlatformError {
     PlatformError::new(-1, e.to_string())
 }
 
+fn curl() -> std::process::Command {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["--disable", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "30", "--max-time", "900", "-A", concat!("Aster/", env!("CARGO_PKG_VERSION"))]);
+    cmd
+}
+
 fn start_curl(url: &str) -> Result<std::process::Child, PlatformError> {
-    let agent = format!("Aster/{}", env!("CARGO_PKG_VERSION"));
-    std::process::Command::new("curl")
-        .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "30", "--max-time", "900", "-A", &agent, "-D", "/dev/stderr", "--", url])
+    curl().args(["-fsSL", "-D", "/dev/stderr", "--", url])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -73,6 +77,46 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
         return Err(PlatformError::new(status.code().unwrap_or(-1).into(), if message.is_empty() { format!("curl failed on {url}") } else { message }));
     }
     Ok(())
+}
+
+pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<aster_platform::http::Response, PlatformError> {
+    use std::os::{fd::{AsRawFd, FromRawFd}, unix::process::CommandExt};
+    use std::io::{Seek, SeekFrom};
+    use aster_platform::http::{validate, MAX_RESPONSE};
+    validate(method, url, headers, body)?;
+    let mut cmd = curl();
+    cmd.args(["-sS", "--globoff", "--suppress-connect-headers", "--include", "--header", "Expect:", "--header", "@-", "--request", method]);
+    let mut payload = None;
+    if method == "PUT" {
+        let fd = unsafe { libc::memfd_create(c"aster-sync".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 { return Err(failed(std::io::Error::last_os_error())); }
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+        f.write_all(body).and_then(|_| f.seek(SeekFrom::Start(0))).map_err(failed)?;
+        let fd = f.as_raw_fd();
+        cmd.arg("--data-binary").arg(format!("@/proc/self/fd/{fd}"));
+        unsafe { cmd.pre_exec(move || if libc::fcntl(fd, libc::F_SETFD, 0) == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }); }
+        payload = Some(f);
+    }
+    let mut child = cmd.args(["--", url]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(failed)?;
+    drop(payload);
+    let result = (|| {
+        let mut input = child.stdin.take().ok_or_else(|| failed("Missing request input"))?;
+        for (k,v) in headers { writeln!(input, "{k}: {v}").map_err(failed)?; }
+        drop(input);
+        let mut bytes = Vec::new();
+        child.stdout.take().ok_or_else(|| failed("Missing response"))?.take((MAX_RESPONSE + 65537) as u64).read_to_end(&mut bytes).map_err(failed)?;
+        let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").filter(|n| *n <= 65536).ok_or_else(|| failed("Invalid HTTP headers"))?;
+        if bytes.len() - end - 4 > MAX_RESPONSE { return Err(failed("HTTPS response too large")); }
+        let head = String::from_utf8_lossy(&bytes[..end]);
+        let mut lines = head.lines();
+        let code = lines.next().and_then(|s| s.split_whitespace().nth(1)).and_then(|n| n.parse().ok()).ok_or_else(|| failed("Invalid HTTP status"))?;
+        let fields = lines.filter_map(|l| l.split_once(':')).map(|(k,v)| (k.trim().into(), v.trim().into())).collect();
+        Ok((code, fields, bytes.split_off(end + 4)))
+    })();
+    if result.is_err() { let _ = child.kill(); }
+    let status = child.wait().map_err(failed)?;
+    if !status.success() && result.is_ok() { return Err(failed(format!("curl exited with {status}"))); }
+    result
 }
 
 fn alive(pid: u32) -> bool {

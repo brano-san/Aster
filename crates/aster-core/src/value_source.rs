@@ -6,6 +6,7 @@ use crate::profile::{group_chain, Profile, ProfileDefaults};
 pub enum Source {
     Default,
     PlatformDefault,
+    PlatformLayer,
     ConfigFile,
     Included(String),
 }
@@ -14,6 +15,7 @@ impl Source {
     pub fn label(&self) -> Option<String> {
         match self {
             Self::Default => None,
+            Self::PlatformLayer => Some(tf("Value from [{name}]", &[("name", crate::config_layers::SYSTEM)])),
             Self::PlatformDefault => Some(t("Default for this system").to_owned()),
             Self::ConfigFile => Some(t("Set in config file").to_owned()),
             Self::Included(name) => Some(tf("Set in {file}", &[("file", name)])),
@@ -27,6 +29,7 @@ pub struct Sources {
     sync: Vec<crate::sync::Part>,
     default_sync: Vec<crate::sync::Part>,
     included: Vec<crate::config::IncludedFile>,
+    layers: Option<std::sync::Arc<crate::config_layers::Layers>>,
 }
 
 fn lookup<'a>(root: Option<&'a toml::Value>, key: &str) -> Option<&'a toml::Value> {
@@ -36,10 +39,12 @@ fn lookup<'a>(root: Option<&'a toml::Value>, key: &str) -> Option<&'a toml::Valu
 impl Sources {
     pub fn new(config: &Config) -> Self {
         let defaults = Config::default();
-        Self { current: toml::Value::try_from(config).ok(), defaults: toml::Value::try_from(&defaults).ok(), sync: config.sync.parts.clone(), default_sync: defaults.sync.parts, included: config.included.clone() }
+        Self { current: toml::Value::try_from(config).ok(), defaults: toml::Value::try_from(&defaults).ok(), sync: config.sync.parts.clone(), default_sync: defaults.sync.parts, included: config.included.clone(), layers: config.layers.clone() }
     }
 
     pub fn of(&self, key: &str) -> Source {
+        let source_key = if crate::sync_settings::part(key).is_some() { "sync.parts" } else { key };
+        if self.layers.as_ref().is_some_and(|layer| layer.overrides(source_key)) { return Source::PlatformLayer; }
         let changed = match crate::sync_settings::part(key) {
             Some(part) => self.sync.contains(&part) != self.default_sync.contains(&part),
             None => lookup(self.current.as_ref(), key) != lookup(self.defaults.as_ref(), key),

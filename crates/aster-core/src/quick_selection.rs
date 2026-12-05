@@ -14,6 +14,7 @@ enum Kind {
     Hash,
     Uuid,
     Address,
+    Pattern,
 }
 
 pub(crate) struct Target {
@@ -30,6 +31,14 @@ pub(crate) struct QuickSelection {
     pub(crate) prefix: String,
     pub(crate) targets: Vec<Target>,
     seq: u64,
+    patterns: Vec<regex::Regex>,
+}
+
+impl crate::config::Config {
+    pub fn invalid_quick_select_patterns(&self) -> impl Iterator<Item = &String> {
+        self.quick_select.patterns.iter().chain(self.profiles.iter().flat_map(|p| &p.quick_select_patterns))
+            .filter(|pattern| regex::Regex::new(pattern).is_err())
+    }
 }
 
 fn is_url(text: &str) -> bool {
@@ -146,7 +155,7 @@ fn quoted_paths(text: &str) -> Vec<(Link, Kind)> {
     paths
 }
 
-fn collect(terminal: &aster_vt::Terminal, open: bool) -> Vec<Target> {
+fn collect(terminal: &aster_vt::Terminal, open: bool, patterns: &[regex::Regex]) -> Vec<Target> {
     let mut targets = Vec::new();
     for line in terminal.visible_logical_lines() {
         let mut objects = quoted_paths(&line.text);
@@ -164,6 +173,21 @@ fn collect(terminal: &aster_vt::Terminal, open: bool) -> Vec<Target> {
         for (object, kind) in extra_objects(&line.text) {
             if !objects.iter().any(|(existing, _)| object.start < existing.end && existing.start < object.end) {
                 objects.push((object, kind));
+            }
+        }
+        if !open {
+            for pattern in patterns {
+                let mut byte = 0;
+                let mut character = 0;
+                for found in pattern.find_iter(&line.text).filter(|m| !m.is_empty()) {
+                    let start = character + line.text[byte..found.start()].chars().count();
+                    let end = start + found.as_str().chars().count();
+                    byte = found.end();
+                    character = end;
+                    if !objects.iter().any(|(link, _)| start < link.end && link.start < end) {
+                        objects.push((Link { start, end, target: found.as_str().into() }, Kind::Pattern));
+                    }
+                }
             }
         }
         objects.sort_unstable_by_key(|(link, _)| link.start);
@@ -204,9 +228,13 @@ impl App {
     pub(crate) fn start_quick_selection(&mut self, open: bool) {
         let Some(pane) = self.focused_pane() else { return };
         let Some(terminal) = self.terminal(pane) else { return };
+        let profile = &self.panes[&pane].profile;
+        let profile = self.config.profiles.iter().find(|p| p.id == profile.id).unwrap_or(profile);
+        let patterns: Vec<_> = self.config.quick_select.patterns.iter().chain(&profile.quick_select_patterns)
+            .filter_map(|s| regex::Regex::new(s).ok()).collect();
         let (targets, seq) = {
             let terminal = terminal.lock();
-            (collect(&terminal, open), terminal.seq())
+            (collect(&terminal, open, &patterns), terminal.seq())
         };
         self.close_search();
         self.cancel_quick_selection();
@@ -217,7 +245,7 @@ impl App {
             let now = self.clock();
             self.tab_toast = Some(Toast::new(t("No selectable objects in this pane").to_owned(), now, crate::app::TOAST, false));
         } else {
-            self.quick_selection = Some(QuickSelection { pane, open, prefix: String::new(), targets, seq });
+            self.quick_selection = Some(QuickSelection { pane, open, prefix: String::new(), targets, seq, patterns });
         }
     }
 
@@ -244,7 +272,7 @@ impl App {
         }
         let unchanged = self.terminal(selection.pane).is_some_and(|terminal| {
             let terminal = terminal.lock();
-            terminal.seq() == selection.seq || collect(&terminal, selection.open).into_iter().any(|candidate| {
+            terminal.seq() == selection.seq || collect(&terminal, selection.open, &selection.patterns).into_iter().any(|candidate| {
                 candidate.line == target.line && candidate.column == target.column && candidate.text == target.text && candidate.kind == target.kind
             })
         });
@@ -274,7 +302,7 @@ impl App {
         let terminal = pane.terminal.lock();
         let reported_cwd = terminal.reported_cwd().map(str::to_owned);
         let initial_cwd = terminal.cwd().map(str::to_owned).or_else(|| pane.profile.cwd.clone());
-        Some(Effect::OpenOutputPath { target, reported_cwd, initial_cwd, pid: pane.pid, editor: self.config.terminal.file_editor.clone() })
+        Some(Effect::OpenOutputPath { viewer: self.config.terminal.open_files_in_viewer, target, reported_cwd, initial_cwd, pid: pane.pid, editor: self.config.terminal.file_editor.clone() })
     }
 
     pub fn output_path_failed(&mut self) {

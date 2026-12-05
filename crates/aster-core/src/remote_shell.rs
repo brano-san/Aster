@@ -1,0 +1,61 @@
+use crate::app::{App, Effect, TOAST};
+use crate::i18n::{t, tf};
+use crate::input::{Key, Mods};
+use crate::panes::PaneId;
+use aster_proto::remote_shell::{Command, Report};
+
+impl App {
+    pub fn active_ssh_marks(&self) -> Option<bool> {
+        let pane = self.panes.get(&self.focused_pane()?)?;
+        pane.profile.ssh.as_ref()?;
+        Some(pane.terminal.lock().shell_integrated())
+    }
+
+    pub(crate) fn remote_hook_pane(&self) -> Option<PaneId> {
+        self.focused_pane().filter(|id| self.ssh_forwards.contains_key(id) && self.panes.get(id).is_some_and(|p| p.exited.is_none() && p.profile.ssh.is_some()))
+    }
+
+    pub(crate) fn preview_remote_hook(&mut self, install: bool) {
+        if let Some(pane) = self.remote_hook_pane() {
+            self.push(Effect::RemoteShell { pane, command: Command::Preview { install } });
+        }
+    }
+
+    pub(crate) fn remote_shell_report(&mut self, pane: PaneId, report: Report) {
+        match report {
+            Report::Preview { token, file, removed, added } => {
+                let Some(host) = self.panes.get(&pane).and_then(|p| p.profile.ssh.as_deref()) else { return };
+                let host: String = host.chars().filter(|c| !c.is_control()).collect();
+                let title = tf("Changes to {file} on {host}", &[("file", &file), ("host", &host)]);
+                let how = t("Press Ctrl+Enter to apply these changes or Esc to cancel.");
+                let mut lines = vec![title.clone(), how.to_owned(), String::new()];
+                lines.extend(removed.lines().map(|line| format!("- {line}")));
+                lines.extend(added.lines().map(|line| format!("+ {line}")));
+                lines.extend([String::new(), how.to_owned()]);
+                let viewer = self.open_view(title, &lines.join("\n"), None);
+                self.hook_previews.retain(|_, (source, _)| *source != pane);
+                self.hook_previews.insert(viewer, (pane, token));
+            }
+            Report::SessionInfo(text) => self.show_session_info(pane, &text),
+            Report::Applied => self.toast(t("Remote shell startup file updated").into(), TOAST),
+            Report::Unchanged => self.toast(t("Shell integration is already in the requested state").into(), TOAST),
+            Report::Error(message) => self.toast(tf("Remote shell: {error}", &[("error", &message)]), TOAST),
+        }
+    }
+
+    pub(crate) fn hook_preview_key(&mut self, key: Key, mods: Mods) -> bool {
+        let Some(viewer) = self.focused_pane() else { return false };
+        let Some(&(pane, token)) = self.hook_previews.get(&viewer) else { return false };
+        let apply = key == Key::Enter && mods.ctrl && !mods.shift && !mods.alt && !mods.meta;
+        if !apply && key != Key::Escape { return false; }
+        self.close_pane(viewer);
+        self.focus_pane(pane);
+        self.swallow_control = true;
+        if apply { self.push(Effect::RemoteShell { pane, command: Command::Apply(token) }); }
+        true
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/remote_shell.rs"]
+mod tests;

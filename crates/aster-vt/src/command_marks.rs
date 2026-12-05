@@ -23,7 +23,7 @@ const PREVIEW_ROWS: i32 = 8;
 
 pub(crate) enum CommandEvent {
     Started,
-    Finished(Option<i32>),
+    Finished(Option<i32>, Option<Box<CompletedCommand>>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -35,13 +35,40 @@ pub struct CommandSummary {
     pub status: Option<i32>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CommandTiming {
+    pub started: u64,
+    pub duration_ms: u64,
+    pub cwd: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompletedCommand {
+    pub text: String,
+    pub exit: Option<i32>,
+    #[serde(flatten)]
+    pub timing: CommandTiming,
+}
+
+struct MarkedCommand<'a> {
+    id: u64,
+    input: Option<Position>,
+    output: Range<Position>,
+    text: &'a str,
+}
+
 struct Pending {
+    timing: CommandTiming,
+    clock: Option<std::time::Instant>,
+    input: Option<Position>,
     output: Option<Position>,
     command: String,
     saved_id: Option<u64>,
 }
 
 struct Command {
+    timing: CommandTiming,
+    input: Option<Position>,
     range: Range<Position>,
     command: String,
     preview: String,
@@ -50,7 +77,10 @@ struct Command {
 
 #[derive(Default)]
 pub(crate) struct Marks {
+    pub(crate) prompt_serial: u64,
     base: i64,
+    pub(crate) record_commands: bool,
+    matches: BTreeMap<u64, Position>,
     prompts: BTreeSet<Position>,
     navigation: Option<Position>,
     input: Option<Position>,
@@ -63,6 +93,9 @@ pub(crate) struct Marks {
 }
 
 impl Marks {
+    pub(crate) fn anchor_match(&mut self, id: u64, row: i32) { self.matches.insert(id, Position { row: self.base + i64::from(row), column: 0 }); }
+    pub(crate) fn remove_match(&mut self, id: u64) { self.matches.remove(&id); }
+    pub(crate) fn match_row(&self, id: u64) -> Option<i32> { i32::try_from(self.matches.get(&id)?.row - self.base).ok() }
     pub(crate) fn new_session(&mut self) -> Self {
         let mut previous = std::mem::take(self);
         previous.integrated = false;
@@ -74,10 +107,10 @@ impl Marks {
     }
 
     pub(crate) fn reset(&mut self) {
-        *self = Self { last_id: self.last_id, ..Self::default() };
+        *self = Self { last_id: self.last_id, record_commands: self.record_commands, ..Self::default() };
     }
 
-    pub(crate) fn event(&mut self, term: &Term<Listener>, mark: CommandMark) -> Option<CommandEvent> {
+    pub(crate) fn event(&mut self, term: &Term<Listener>, mark: CommandMark, cwd: Option<&str>, protected: Option<&crate::protected_output::ProtectedOutput>) -> Option<CommandEvent> {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return None;
         }
@@ -89,6 +122,7 @@ impl Marks {
         self.integrated = true;
         match mark {
             CommandMark::Prompt => {
+                self.prompt_serial = self.prompt_serial.wrapping_add(1);
                 self.prompts.insert(position);
                 self.input = None;
                 if self.running.as_ref().is_none_or(|running| running.saved_id.is_none()) {
@@ -98,21 +132,27 @@ impl Marks {
             CommandMark::Input => self.input = Some(position),
             CommandMark::Output(saved) if self.running.is_none() => {
                 let input = self.input.take();
-                let (saved_id, command) = if let Some((id, command)) = saved {
-                    (Some(id), command)
+                let (saved_id, command, timing, clock) = if let Some((id, command, timing)) = saved {
+                    (Some(id), command, timing, None)
                 } else {
                     let command = input.filter(|start| *start < position)
                         .and_then(|start| self.bounds(term, &(start..position)))
-                        .map_or_else(String::new, |(start, end)| range_text(term, start, end, COMMAND_CHARS).trim().to_owned());
-                    (None, command)
+                        .map_or_else(String::new, |(start, end)| range_text(term, start, end, usize::MAX).trim().to_owned());
+                    let command = if let Some(filter) = protected { filter.clean_text(&command) } else { command };
+                    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                    (None, command, CommandTiming { started, duration_ms: 0, cwd: cwd.map(str::to_owned) }, Some(std::time::Instant::now()))
                 };
-                self.running = Some(Pending { output: Some(position), command, saved_id });
+                self.running = Some(Pending { timing, clock, input: input.filter(|p| *p <= position), output: Some(position), command, saved_id });
                 return Some(CommandEvent::Started);
             }
             CommandMark::Done(status) => {
-                let running = self.running.take()?;
+                let mut running = self.running.take()?;
+                if let Some(clock) = running.clock { running.timing.duration_ms = clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64; }
+                let record = (self.record_commands && running.clock.is_some() && !running.command.is_empty()).then(|| Box::new(CompletedCommand {
+                    text: running.command.clone(), exit: status, timing: running.timing.clone(),
+                }));
                 let Some(id) = running.saved_id.filter(|&id| id > self.last_id)
-                    .or_else(|| self.last_id.checked_add(1)) else { return Some(CommandEvent::Finished(status)) };
+                    .or_else(|| self.last_id.checked_add(1)) else { return Some(CommandEvent::Finished(status, record)) };
                 self.last_id = id;
                 if let Some(start) = running.output.filter(|start| *start <= position) {
                     let range = start..position;
@@ -121,7 +161,7 @@ impl Marks {
                         let output = range_text(term, first, end, PREVIEW_CHARS);
                         output.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().to_owned()
                     });
-                    self.commands.insert(id, Command { command: running.command, preview, status, range });
+                    self.commands.insert(id, Command { timing: running.timing, input: running.input, command: running.command, preview, status, range });
                     self.commands_by_start.insert((start, id));
                     let mut at_start = self.commands_by_start.range((start, 0)..=(start, u64::MAX));
                     let first = at_start.next().copied().filter(|_| at_start.nth(COMMANDS_PER_POSITION - 1).is_some());
@@ -131,7 +171,7 @@ impl Marks {
                     }
                     self.limit_commands(term.history_size(), term.screen_lines());
                 }
-                return Some(CommandEvent::Finished(status));
+                return Some(CommandEvent::Finished(status, record));
             }
             CommandMark::Output(_) => {}
         }
@@ -148,14 +188,17 @@ impl Marks {
 
     fn remap(&mut self, mut position: impl FnMut(Position) -> Option<Position>) {
         self.prompts = std::mem::take(&mut self.prompts).into_iter().filter_map(&mut position).collect();
+        self.matches.retain(|_, p| if let Some(next) = position(*p) { *p = next; true } else { false });
         self.navigation = self.navigation.and_then(&mut position);
         self.input = self.input.and_then(&mut position);
         if let Some(running) = self.running.as_mut() {
+            running.input = running.input.and_then(&mut position);
             running.output = running.output.and_then(&mut position);
         }
         self.commands.retain(|_, command| {
             let Some(start) = position(command.range.start) else { return false };
             let Some(end) = position(command.range.end) else { return false };
+            command.input = command.input.and_then(&mut position).filter(|p| *p <= start);
             command.range = start..end;
             start <= end
         });
@@ -164,12 +207,14 @@ impl Marks {
 
     pub(crate) fn retain_history(&mut self, history: usize, rows: usize) {
         let oldest = self.base - history as i64;
+        self.matches.retain(|_, p| p.row >= oldest);
         while self.prompts.first().is_some_and(|p| p.row < oldest) {
             self.prompts.pop_first();
         }
         self.navigation = self.navigation.filter(|p| p.row >= oldest);
         self.input = self.input.filter(|p| p.row >= oldest);
         if let Some(running) = self.running.as_mut() {
+            running.input = running.input.filter(|p| p.row >= oldest);
             running.output = running.output.filter(|p| p.row >= oldest);
         }
         while self.commands_by_start.first().is_some_and(|(start, _)| start.row < oldest) {
@@ -206,7 +251,7 @@ impl Marks {
     }
 
     pub(crate) fn positions_present(&self) -> bool {
-        !self.prompts.is_empty() || self.input.is_some() || self.running.as_ref().is_some_and(|running| running.output.is_some())
+        !self.matches.is_empty() || !self.prompts.is_empty() || self.input.is_some() || self.running.as_ref().is_some_and(|running| running.output.is_some())
             || !self.commands.is_empty()
     }
 
@@ -244,8 +289,10 @@ impl Marks {
         }
         let mut cells = HashMap::new();
         let mut anchors = HashMap::new();
-        let points = self.prompts.iter().copied().chain(self.navigation).chain(self.input)
+        let points = self.prompts.iter().copied().chain(self.matches.values().copied()).chain(self.navigation).chain(self.input)
             .chain(self.running.as_ref().and_then(|running| running.output))
+            .chain(self.running.as_ref().and_then(|running| running.input))
+            .chain(self.commands.values().filter_map(|command| command.input))
             .chain(self.commands.values().flat_map(|command| [command.range.start, command.range.end]))
             .chain(selection.into_iter().flatten());
         let grid = term.grid_mut();
@@ -390,10 +437,68 @@ impl Terminal {
         self.command_output(self.marks.last_id).filter(|text| !text.is_empty())
     }
 
+    fn marked_command_at(&self, cursor: Option<Point>) -> Option<MarkedCommand<'_>> {
+        if self.mode().contains(TermMode::ALT_SCREEN) { return None; }
+        let terminal_cursor = &self.term.grid().cursor;
+        let absolute = |p: Point| Position { row: self.marks.base + i64::from(p.line.0), column: p.column.0 };
+        let mut end = absolute(terminal_cursor.point);
+        end.column += usize::from(terminal_cursor.input_needs_wrap);
+        let at = cursor.map_or(end, absolute);
+        if let Some(running) = &self.marks.running {
+            if let Some(start) = running.output {
+                if (running.input.unwrap_or(start)..=end).contains(&at) {
+                    return Some(MarkedCommand { id: running.saved_id.unwrap_or(self.marks.last_id.saturating_add(1)), input: running.input, output: start..end, text: &running.command });
+                }
+            }
+        }
+        let commands = &self.marks.commands;
+        let (&id, command) = commands.iter().rev().find(|(_, c)| (c.input.unwrap_or(c.range.start)..c.range.end).contains(&at))
+            .or_else(|| commands.last_key_value())?;
+        Some(MarkedCommand { id, input: command.input, output: command.range.clone(), text: &command.command })
+    }
+
+    pub fn marked_command_id(&self, cursor: Option<Point>) -> Option<u64> { Some(self.marked_command_at(cursor)?.id) }
+
+    pub(crate) fn search_command_bounds(&self, id: u64) -> Option<(Point, Point)> {
+        let bounds = self.command_bounds(id).or_else(|| {
+            let command = self.marked_command_at(None)?;
+            (command.id == id).then(|| self.marks.bounds(&self.term, &command.output)).flatten()
+        })?;
+        self.inclusive_span(bounds.0, bounds.1)
+    }
+
+    pub fn marked_command_text(&self, cursor: Option<Point>) -> Option<String> {
+        let MarkedCommand { input, output, text: stored, .. } = self.marked_command_at(cursor)?;
+        if let Some((start, end)) = input.and_then(|p| self.marks.bounds(&self.term, &(p..output.start))) {
+            let text = range_text(&self.term, start, end, usize::MAX);
+            return Some(text.trim_end_matches('\n').to_owned()).filter(|s| !s.is_empty());
+        }
+        (!stored.is_empty()).then(|| stored.to_owned())
+    }
+
+    pub fn select_marked_command(&mut self, cursor: Option<Point>, output: bool) -> bool {
+        let Some(MarkedCommand { input, output: range, .. }) = self.marked_command_at(cursor) else { return false };
+        let range = if output { range } else if let Some(start) = input { start..range.start } else { return false };
+        let Some((start, mut end)) = self.marks.bounds(&self.term, &range) else { return false };
+        if !output && end.column.0 == 0 && end.line > start.line {
+            end.line -= 1;
+            end.column = self.term.grid()[end.line].line_length();
+        }
+        let Some((first, last)) = self.inclusive_span(start, end) else { return false };
+        self.start_selection(SelectionType::Simple, first, Side::Left);
+        self.update_selection(last, Side::Right);
+        self.reveal_line(first.line.0);
+        true
+    }
+
     fn command(&self, id: u64) -> Option<&Command> {
         if self.mode().contains(TermMode::ALT_SCREEN) { return None; }
         self.marks.commands.get(&id)
     }
+
+    pub fn record_completed_commands(&mut self, enabled: bool) { self.marks.record_commands = enabled; }
+
+    pub fn command_timing(&self, id: u64) -> Option<&CommandTiming> { Some(&self.command(id)?.timing) }
 
     pub fn command_history(&self) -> Vec<CommandSummary> {
         if self.mode().contains(TermMode::ALT_SCREEN) { return Vec::new(); }
@@ -438,9 +543,19 @@ impl Terminal {
             .map(|p| (p, "\x1b]133;A\x07".to_owned())).collect();
         for (&id, command) in &self.marks.commands {
             if !visible.contains(&command.range.start.row) || !visible.contains(&command.range.end.row) { continue; }
+            if let Some(input) = command.input.filter(|p| visible.contains(&p.row)) {
+                markers.push((input, "\x1b]133;B\x07".to_owned()));
+            }
             let mut start = format!("\x1b]133;C;aster={id},");
-            for byte in command.command.bytes() {
-                write!(start, "{byte:02x}").unwrap();
+            for ch in command.command.chars().take(COMMAND_CHARS) {
+                for byte in ch.encode_utf8(&mut [0; 4]).bytes() { write!(start, "{byte:02x}").unwrap(); }
+            }
+            if command.timing.started != 0 {
+                write!(start, ";time={},{}", command.timing.started, command.timing.duration_ms).unwrap();
+                if let Some(dir) = command.timing.cwd.as_ref().filter(|dir| start.len() + dir.len().saturating_mul(2) + 1 < 4096) {
+                    start.push(',');
+                    for byte in dir.bytes() { write!(start, "{byte:02x}").unwrap(); }
+                }
             }
             start.push('\x07');
             let status = command.status.map_or_else(String::new, |status| format!(";{status}"));

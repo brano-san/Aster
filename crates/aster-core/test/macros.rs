@@ -39,6 +39,60 @@ fn a_macro_runs_its_steps_from_the_palette() {
 }
 
 #[test]
+fn parameter_form_preserves_values_between_fields_and_escape_cancels() {
+    let mut a = app("[[macros]]\nname='build'\nsteps=['text:{{tool:build}} {{target}}']\n");
+    a.run(Action::RunMacro(0));
+    assert_eq!(a.overlay.as_ref().unwrap().query, "build");
+    a.focus_parameter(None, false);
+    a.overlay.as_mut().unwrap().insert("test");
+    a.focus_parameter(None, true);
+    assert_eq!(a.overlay.as_ref().unwrap().query, "build");
+    a.submit_parameters();
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes == b"build test")));
+    a.run(Action::RunMacro(0));
+    a.close_overlay();
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+}
+
+#[test]
+fn macro_waits_for_new_output_across_chunks_then_for_a_new_prompt_and_confirmation() {
+    let mut a = app("[[macros]]\nname='build'\nsteps=[{wait-output='ready [0-9]+'}, {wait-prompt=true}, {confirm='Continue?'}, 'text:finish']\n");
+    let term = a.focused_terminal().unwrap().clone();
+    term.lock().feed(b"ready 1\x1b]133;A\x07");
+    a.run(Action::RunMacro(0));
+    a.woken();
+    assert_eq!(a.running_macro.as_ref().unwrap().label(), "Macro 1/4");
+    term.lock().feed(b"ready ");
+    a.woken();
+    assert_eq!(a.running_macro.as_ref().unwrap().label(), "Macro 1/4");
+    term.lock().feed(b"42");
+    a.woken();
+    assert_eq!(a.running_macro.as_ref().unwrap().label(), "Macro 2/4");
+    term.lock().feed(b"\x1b]133;A\x07");
+    a.woken();
+    assert_eq!(a.overlay.as_ref().unwrap().placeholder(), "Continue?");
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+    a.choose(OverlayKind::MacroConfirm, "Yes".into());
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes == b"finish")));
+    assert!(a.running_macro.is_none());
+}
+
+#[test]
+fn timeout_cancel_and_negative_confirmation_discard_remaining_steps() {
+    let mut a = app("[[macros]]\nname='timeout'\nsteps=[{wait-output='never',timeout-ms=10},'text:unexpected']\n[[macros]]\nname='confirm'\nsteps=[{confirm='Continue?'},'text:unexpected']\n");
+    a.run(Action::RunMacro(0));
+    a.advance_macro(a.clock() + std::time::Duration::from_secs(1));
+    assert_eq!(a.tab_toast.as_ref().unwrap().text, "Macro timed out");
+    a.run(Action::RunMacro(0));
+    a.on_event(crate::input::Event::Key { key: crate::input::Key::Escape, mods: crate::input::Mods::NONE, pressed: true });
+    assert!(a.running_macro.is_none());
+    a.run(Action::RunMacro(1));
+    a.choose(OverlayKind::MacroConfirm, "No".into());
+    assert!(a.running_macro.is_none());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+}
+
+#[test]
 fn a_broken_macro_reports_the_bad_step_and_does_nothing() {
     let mut a = app("[[macros]]\nname = \"Bad\"\nsteps = [\"split-right\", \"oops\"]\n");
     let before = a.tabs[a.active].root.panes().len();

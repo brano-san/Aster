@@ -1,5 +1,6 @@
 use crate::app::{App, Effect, TOAST, Tab};
-use crate::i18n::t;
+use crate::i18n::{t, tf};
+use crate::session::WorkspaceInfo;
 use crate::overlay::{OverlayKind, Pick};
 use crate::panes::PaneId;
 
@@ -7,6 +8,7 @@ pub(crate) const MAX_NAME_CHARS: usize = 80;
 
 #[derive(Default)]
 pub(crate) struct Workspace {
+    pub(crate) info: WorkspaceInfo,
     pub(crate) name: Option<String>,
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
@@ -30,11 +32,144 @@ impl Tab {
     }
 }
 
-fn workspace_label(name: Option<&str>) -> &str {
+pub(crate) fn workspace_label(name: Option<&str>) -> &str {
     name.unwrap_or_else(|| t("Default workspace"))
 }
 
+fn visited_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn workspace_root_depth(cwd: &str, root: &str) -> Option<usize> {
+    if root.is_empty() { return None; }
+    let normalized = |s: &str| if cfg!(windows) { s.replace('/', "\\").to_lowercase() } else { s.to_owned() };
+    let cwd = normalized(cwd);
+    let root = normalized(root);
+    let root = std::path::Path::new(&root);
+    std::path::Path::new(&cwd).starts_with(root).then(|| root.components().count())
+}
+
+fn hue(color: u32) -> f32 {
+    let [_, r, g, b] = color.to_be_bytes();
+    let (r, g, b) = (r as f32, g as f32, b as f32);
+    let max = r.max(g).max(b);
+    let delta = max - r.min(g).min(b);
+    if delta == 0.0 { return 0.0; }
+    let sector = if max == r { (g - b) / delta } else if max == g { 2.0 + (b - r) / delta } else { 4.0 + (r - g) / delta };
+    (sector * 60.0).rem_euclid(360.0)
+}
+
+fn workspace_color(used: &[u32]) -> u32 {
+    let mut best = 0;
+    let mut largest = -1.0;
+    for candidate in crate::app::TAB_COLORS.iter().filter_map(|(_, hex)| u32::from_str_radix(hex.strip_prefix('#')?, 16).ok()) {
+        let angle = hue(candidate);
+        let distance = used.iter().map(|&other| {
+            let difference = (angle - hue(other)).abs();
+            difference.min(360.0 - difference)
+        }).fold(360.0, f32::min);
+        if distance > largest { best = candidate; largest = distance; }
+    }
+    best
+}
+
 impl App {
+    pub(crate) fn set_first_workspace_folder(&mut self, pane: PaneId) {
+        let first = self.tabs.is_empty() && self.workspace_info.root.is_none();
+        if !first && self.workspaces.is_empty() { return; }
+        let Some(p) = self.panes.get(&pane) else { return };
+        if p.profile.private || !p.profile.is_local() || p.profile.is_wsl() || p.profile.viewer { return; }
+        if let Some(cwd) = p.pending.as_ref().and_then(|p| p.cwd.clone()) {
+            if first { self.workspace_info.root = Some(cwd.clone()); }
+            self.push(Effect::WorkspaceRoot(pane, cwd));
+        } else { self.workspace_dirs.insert(pane); }
+    }
+
+    pub(crate) fn poll_new_workspace_folders(&mut self) {
+        for pane in std::mem::take(&mut self.workspace_dirs) {
+            let Some(p) = self.panes.get(&pane).filter(|p| p.exited.is_none()) else { continue };
+            let Some(cwd) = p.terminal.lock().cwd().map(str::to_owned) else { self.workspace_dirs.insert(pane); continue };
+            for (info, tabs) in std::iter::once((&mut self.workspace_info, &self.tabs)).chain(self.workspaces.iter_mut().map(|w| (&mut w.info, &w.tabs))) {
+                if info.root.is_none() && tabs.first().is_some_and(|t| t.root.contains(pane)) { info.root = Some(cwd.clone()); }
+            }
+            self.push(Effect::WorkspaceRoot(pane, cwd));
+        }
+    }
+
+    pub fn workspace_root_resolved(&mut self, pane: PaneId, cwd: &str, root: &str) {
+        for info in self.workspaces.iter_mut().map(|w| &mut w.info).chain(std::iter::once(&mut self.workspace_info)) {
+            if info.root.as_deref() == Some(cwd) { info.root = Some(root.to_owned()); }
+        }
+        self.dirty = true;
+        if self.workspaces.is_empty() || !self.tabs.iter().any(|t| t.root.contains(pane)) { return; }
+        let same = |dir: &str| workspace_root_depth(dir, root).is_some() && workspace_root_depth(root, dir).is_some();
+        if !same(cwd) || self.workspaces.iter().map(|w| &w.info).chain(std::iter::once(&self.workspace_info)).filter_map(|i| i.root.as_deref()).any(same) { return; }
+        let Some(name) = std::path::Path::new(root).file_name().and_then(|f| f.to_str()) else { return };
+        static OFFERED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+        let key = if cfg!(windows) { root.replace('/', "\\").to_lowercase() } else { root.to_owned() };
+        if !OFFERED.lock().unwrap_or_else(|e| e.into_inner()).insert(key) { return; }
+        self.toast(tf("Create workspace «{name}»", &[("name", name)]), std::time::Duration::from_secs(12));
+        self.tab_toast.as_mut().unwrap().workspace = Some((pane, root.into(), name.into()));
+    }
+
+    pub(crate) fn accept_workspace_offer(&mut self, x: f32, y: f32) -> bool {
+        let Some((pane, root, name)) = self.tab_toast.as_ref().filter(|t| t.button.contains(x, y) && self.clock() < t.fade_at).and_then(|t| t.workspace.clone()) else { return false };
+        self.tab_toast = None;
+        let Some(index) = self.tabs.iter().position(|t| t.root.contains(pane)) else { return true };
+        let base: String = name.chars().filter(|c| !c.is_control()).take(MAX_NAME_CHARS - 12).collect();
+        if base.trim().is_empty() { return true; }
+        let mut name = base.clone();
+        let mut suffix = 2;
+        while std::iter::once(&self.workspace).chain(self.workspaces.iter().map(|w| &w.name)).any(|w| workspace_label(w.as_deref()).to_lowercase() == name.trim().to_lowercase()) {
+            name = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        let tab = self.tabs.remove(index);
+        self.mru.remove(tab.key);
+        if index < self.active || self.active >= self.tabs.len() { self.active = self.active.saturating_sub(1); }
+        self.submit_workspace_name(false, &name);
+        self.workspace_info.root = Some(root);
+        self.mru.visit(tab.key);
+        self.tabs.push(tab);
+        self.active = 0;
+        self.dirty = true;
+        true
+    }
+
+    pub(crate) fn request_workspace_delete(&mut self, value: &str) {
+        let Some(workspace) = value.parse::<usize>().ok().and_then(|i| self.workspaces.get(i)) else {
+            self.toast(t("Switch to another workspace before deleting this one").into(), TOAST);
+            return;
+        };
+        let name = workspace.name.clone();
+        self.close_confirm = Some(crate::close::CloseConfirm {
+            target: crate::close::CloseTarget::Workspace(name.clone()), programs: vec![workspace_label(name.as_deref()).into()],
+            ssh: false, button: 1, opened_at: self.clock(),
+        });
+        self.overlay = None;
+        self.dirty = true;
+    }
+
+    pub(crate) fn delete_workspace(&mut self, name: Option<&str>) {
+        if name == self.workspace.as_deref() { return; }
+        let Some(index) = self.workspaces.iter().position(|w| w.name.as_deref() == name) else { return };
+        let removed = self.workspaces.remove(index);
+        for pane in removed.tabs.iter().flat_map(|tab| tab.root.panes()) { self.release_pane(pane); }
+        self.dirty = true;
+    }
+
+    pub(crate) fn restore_workspace_colors(&mut self) {
+        if self.workspaces.is_empty() { return; }
+        let mut used: Vec<_> = self.workspaces.iter().filter_map(|w| w.info.color).chain(self.workspace_info.color).collect();
+        for info in self.workspaces.iter_mut().map(|w| &mut w.info).chain(std::iter::once(&mut self.workspace_info)) {
+            if info.color.is_none() {
+                let color = workspace_color(&used);
+                info.color = Some(color);
+                used.push(color);
+            }
+        }
+    }
+
     pub(crate) fn workspace_window_title(&self, title: String) -> String {
         if self.workspace.is_none() && self.workspaces.is_empty() {
             title
@@ -82,18 +217,22 @@ impl App {
     }
 
     pub(crate) fn workspace_picks(&self) -> Vec<Pick> {
-        let mut others: Vec<_> = self.workspaces.iter().enumerate().map(|(index, workspace)| Pick {
-            label: workspace_label(workspace.name.as_deref()).into(),
-            value: index.to_string(),
-            ..Pick::default()
-        }).collect();
-        others.sort_by_cached_key(|pick| pick.label.to_lowercase());
-        let current = Pick {
-            label: workspace_label(self.workspace.as_deref()).into(),
-            hint: t("Current workspace").into(),
-            ..Pick::default()
-        };
-        std::iter::once(current).chain(others).collect()
+        let mut rows = vec![(true, self.workspace.as_deref(), &self.workspace_info, &self.tabs, String::new())];
+        rows.extend(self.workspaces.iter().enumerate().map(|(index, w)| (false, w.name.as_deref(), &w.info, &w.tabs, index.to_string())));
+        let cwd = self.focused_pane().and_then(|id| self.terminal(id)?.lock().cwd().map(str::to_owned))
+            .or_else(|| self.focused_pane().and_then(|id| self.panes.get(&id)?.pending.as_ref()?.cwd.clone()));
+        rows.sort_by_cached_key(|(_, _, info, _, _)| {
+            let depth = cwd.as_deref().zip(info.root.as_deref()).and_then(|(cwd, root)| workspace_root_depth(cwd, root));
+            std::cmp::Reverse((depth, info.last_used))
+        });
+        rows.into_iter().map(|(current, name, info, tabs, value)| {
+            let count = tf("Tabs: {count}", &[("count", &tabs.len().to_string())]);
+            let unseen = tabs.iter().enumerate().any(|(i, tab)| (!current || i != self.active) && tab.root.panes().iter()
+                .filter_map(|id| self.panes.get(id)).any(|p| p.terminal.lock().output_seq() != p.seen));
+            Pick { label: workspace_label(name).into(), value, tint: info.color, note: info.note.lines().next().unwrap_or_default().into(),
+                badge: if unseen { "●".into() } else { String::new() },
+                hint: if current { format!("{} · {count}", t("Current workspace")) } else { count }, ..Default::default() }
+        }).collect()
     }
 
     pub(crate) fn open_workspace_name(&mut self, rename: bool) {
@@ -116,8 +255,10 @@ impl App {
             self.workspace = Some(name.into());
             self.dirty = true;
         } else {
-            let previous = self.replace_workspace(Workspace { name: Some(name.into()), ..Workspace::default() });
-            self.workspaces.push(previous);
+            if self.workspace_info.last_used == 0 { self.workspace_info.last_used = visited_now(); }
+            let previous = self.replace_workspace(Workspace { name: Some(name.into()), info: WorkspaceInfo { last_used: visited_now(), ..Default::default() }, ..Workspace::default() });
+            self.workspaces.insert(0, previous);
+            self.restore_workspace_colors();
         }
     }
 
@@ -129,8 +270,10 @@ impl App {
 
     fn switch_workspace(&mut self, index: usize) {
         if index < self.workspaces.len() {
-            let target = std::mem::take(&mut self.workspaces[index]);
-            self.workspaces[index] = self.replace_workspace(target);
+            let mut target = self.workspaces.remove(index);
+            target.info.last_used = visited_now();
+            let previous = self.replace_workspace(target);
+            self.workspaces.insert(0, previous);
         }
     }
 
@@ -171,3 +314,7 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../test/workspaces.rs"]
+mod tests;

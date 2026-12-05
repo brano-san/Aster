@@ -128,16 +128,18 @@ pub fn renderer_check(log: Option<&str>) -> Check {
     let backend = if cfg!(windows) { "Direct3D 11" } else { "OpenGL ES 3 through EGL" };
     let last = log.and_then(|log| log.lines().rev().find(|line| line.contains("renderer ready")));
     match last {
-        Some(line) if line.contains("warp=true") || line.contains("software=true") => check("rendering", "backend", Status::Warn, format!("{backend}; the last run fell back to software rendering")),
+        Some(line) if line.contains("requested_software=true") && (line.contains("warp=true") || line.contains(" software=true")) => check("rendering", "backend", Status::Ok, format!("{backend}; the last run used software rendering by request")),
+        Some(line) if line.contains("warp=true") || line.contains(" software=true") => check("rendering", "backend", Status::Warn, format!("{backend}; the last run fell back to software rendering")),
         Some(_) => check("rendering", "backend", Status::Ok, format!("{backend}; the last run used the GPU")),
         None => check("rendering", "backend", Status::Ok, format!("{backend}; no run recorded in the log yet")),
     }
 }
 
-fn integration(profile: &Profile) -> &'static str {
+fn integration(profile: &Profile, enabled: bool) -> &'static str {
     let file = profile.command.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
     let name = file.strip_suffix(".exe").unwrap_or(&file);
     match name {
+        "bash" | "zsh" | "fish" | "pwsh" | "powershell" if !enabled => "shell integration disabled",
         "bash" | "zsh" | "fish" | "pwsh" | "powershell" => "shell integration marks",
         "cmd" => "folder reported through PROMPT",
         "wsl" => "marks need shell integration inside the distribution",
@@ -145,13 +147,14 @@ fn integration(profile: &Profile) -> &'static str {
     }
 }
 
-pub fn shell_checks(profiles: &[Profile]) -> Vec<Check> {
+pub fn shell_checks(profiles: &[Profile], config: &Config) -> Vec<Check> {
     if profiles.is_empty() {
         return vec![check("shells", "detected", Status::Warn, "no local shells were found")];
     }
     profiles.iter().map(|profile| {
         let command = std::iter::once(profile.command.as_str()).chain(profile.args.iter().map(|arg| if arg.chars().count() > 64 { "…" } else { arg.as_str() })).collect::<Vec<_>>().join(" ");
-        check("shells", profile.name.clone(), Status::Ok, format!("{command} · {}", integration(profile)))
+        let enabled = aster_core::profile::effective(profile, config).shell_integration.unwrap_or(config.terminal.shell_integration);
+        check("shells", profile.name.clone(), Status::Ok, format!("{command} · {}", integration(profile, enabled)))
     }).collect()
 }
 
@@ -183,6 +186,27 @@ pub fn collect<P: Platform>() -> Vec<Check> {
     let text = path.as_deref().filter(|path| path.exists()).map(std::fs::read_to_string);
     let (config_checks, config) = config_checks(path.as_deref(), text);
     out.extend(config_checks);
+    if let Ok(dir) = std::env::current_dir() {
+        let request = aster_core::project_commands::Request { cwd: dir.to_str().map(str::to_owned), pid: None, fallback: None, grant: None };
+        match crate::project_commands::load::<P>(request) {
+            Ok(Some(catalog)) => out.push(check("config", "project commands", Status::Ok, format!("{} commands, trusted: {}", catalog.commands.len(), catalog.trusted))),
+            Err(error) => out.push(check("config", "project commands", Status::Warn, error)),
+            Ok(None) => {}
+        }
+    }
+    if config.sync.backend == aster_core::sync::Backend::Https {
+        let result = aster_platform::http::validate("GET", config.sync.url.trim(), &[], &[]);
+        out.push(check("config", "HTTPS sync", if result.is_ok() { Status::Ok } else { Status::Warn }, if result.is_ok() { "HTTPS endpoint configured" } else { "Invalid HTTPS endpoint" }));
+    }
+    for pattern in config.invalid_quick_select_patterns() {
+        out.push(check("config", "quick select", Status::Warn, format!("Invalid quick select pattern: {pattern}")));
+    }
+    for item in &config.macros {
+        for error in item.wait_errors() { out.push(check("config", format!("macro {}", item.name), Status::Warn, error)); }
+    }
+    for error in config.highlight_errors() {
+        out.push(check("config", "highlights", Status::Warn, error));
+    }
     if let Some(dir) = path.as_deref().and_then(Path::parent) {
         out.push(check("config", "data folder", Status::Ok, dir.display().to_string()));
     }
@@ -191,12 +215,19 @@ pub fn collect<P: Platform>() -> Vec<Check> {
     if let Some(path) = &log_path {
         out.push(check("config", "log", Status::Ok, path.display().to_string()));
     }
+    let remote_sessions = config.profiles.iter().any(|p| p.ssh_options.as_ref().and_then(|o| o.remote_session) == Some(true));
+    let control = config.terminal.multiplexer_integration;
+    out.push(check("terminal","multiplexer control mode",if !control && remote_sessions { Status::Warn } else { Status::Ok },
+        if control { "enabled" } else if remote_sessions { "disabled with a persistent remote profile" } else { "disabled" }));
+    out.push(check("rendering", "terminal images", Status::Ok, format!("{} · {} MiB per pane",if config.terminal.images { "on" } else { "off" },config.terminal.images_memory_mb)));
+    out.push(check("rendering", "software rendering setting", Status::Ok, if config.appearance.software_rendering { "on" } else { "off" }));
     out.push(renderer_check(log.as_deref()));
     let terminal = if cfg!(windows) { "ConPTY" } else { "pseudo terminal (openpty)" };
     out.push(check("terminal", "backend", Status::Ok, terminal));
     out.push(check("terminal", "persistent sessions", Status::Ok, if config.terminal.persistent_sessions { "on, shells keep running in the background host" } else { "off" }));
     let shells = P::shells();
-    out.extend(shell_checks(&shells));
+    out.push(check("terminal", "shell integration", Status::Ok, if config.terminal.shell_integration { "on" } else { "off" }));
+    out.extend(shell_checks(&shells, &config));
     if cfg!(windows) {
         let distributions: Vec<_> = shells.iter().filter(|profile| profile.id.starts_with("local:wsl")).map(|profile| profile.name.clone()).collect();
         out.push(if distributions.is_empty() {
@@ -205,7 +236,26 @@ pub fn collect<P: Platform>() -> Vec<Check> {
             check("wsl", "distributions", Status::Ok, distributions.join(", "))
         });
     }
+    for (name, table) in &config.key_tables {
+        let invalid: Vec<_> = table.invalid().collect();
+        out.push(check("input", "key table", if invalid.is_empty() { Status::Ok } else { Status::Warn },
+            if invalid.is_empty() { name.clone() } else { format!("{name}: {}", invalid.join(", ")) }));
+    }
     out.push(font_check(&config, &P::font_families(true)));
+    let terminal = &config.terminal;
+    let families = P::font_families(false);
+    for (label, family) in [("bold family", &terminal.font_bold), ("italic family", &terminal.font_italic), ("bold italic family", &terminal.font_bold_italic)] {
+        if !family.is_empty() {
+            let found = families.iter().any(|f| f.eq_ignore_ascii_case(family.trim()));
+            out.push(check("fonts", label, if found { Status::Ok } else { Status::Warn }, family));
+        }
+    }
+    let valid_stretch = matches!(terminal.font_stretch.as_str(), "condensed" | "semi-condensed" | "normal" | "semi-expanded" | "expanded");
+    out.push(check("fonts", "font stretch", if valid_stretch { Status::Ok } else { Status::Warn }, &terminal.font_stretch));
+    for range in &terminal.font_ranges {
+        let valid = range.bounds().is_some() && families.iter().any(|f| f.eq_ignore_ascii_case(range.family.trim()));
+        out.push(check("fonts", "Unicode range", if valid { Status::Ok } else { Status::Warn }, format!("{}..{} {}", range.start, range.end, range.family)));
+    }
     let extensions = path.as_deref().and_then(Path::parent).map(|dir| dir.join("extensions"));
     out.push(extension_check(extensions.as_deref(), &config.extensions.disabled));
     out

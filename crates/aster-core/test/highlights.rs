@@ -5,7 +5,7 @@ use crate::profile::Profile;
 use std::sync::Arc;
 
 fn rule(pattern: &str, color: &str) -> HighlightRule {
-    HighlightRule { pattern: pattern.into(), color: color.into() }
+    HighlightRule { pattern: pattern.into(), color: color.into(), ..Default::default() }
 }
 
 #[test]
@@ -20,10 +20,45 @@ fn rules_compile_and_report_bad_patterns_and_colors() {
 }
 
 #[test]
+fn match_notifications_require_a_background_tab_and_wait_ten_seconds_per_rule() {
+    let mut a = app("[[highlights]]\npattern='ERROR'\ncolor='#FF0000'\ncollect=true\nnotify=true");
+    let id = a.focused_pane().unwrap();
+    let terminal = a.terminal(id).unwrap().clone();
+    let now = a.clock();
+    let notes = |a: &mut App| a.take_effects().into_iter().filter(|e| matches!(e, crate::app::Effect::Notify(_))).count();
+    terminal.lock().feed(b"ERROR in foreground\r\n");
+    a.poll_match_notifications(now);
+    assert_eq!(notes(&mut a), 0);
+    a.open_default_tab();
+    for (seconds, expected) in [(0, 1), (9, 0), (10, 1)] {
+        terminal.lock().feed(b"ERROR in background\r\n");
+        a.poll_match_notifications(now + std::time::Duration::from_secs(seconds));
+        assert_eq!(notes(&mut a), expected);
+    }
+    let picks = a.matched_picks(id);
+    assert_eq!(picks.len(), 4);
+    assert_eq!(picks[0].label, "ERROR in background");
+}
+
+#[test]
 fn earlier_rules_win_and_positions_count_characters() {
     let (rules, _) = compile(&[rule("ERROR", "#ff0000"), rule("ERR\\w*|42", "#00ff00")]);
     let found = line_matches(&rules, "日本 ERROR code 42");
     assert_eq!(found, [(3, 8, Rgb { r: 255, g: 0, b: 0 }), (14, 16, Rgb { r: 0, g: 255, b: 0 })]);
+}
+
+#[test]
+fn profile_highlights_follow_global_rules_and_refresh_on_config_change() {
+    let mut a = app("[[highlights]]\npattern = 'one'\ncolor = '#ff0000'");
+    let profile = Profile { id: "custom:here".into(), command: "shell".into(), highlights: vec![rule("one|two", "#00ff00")], ..Default::default() };
+    a.open_tab(profile.clone());
+    let pane = a.focused_pane().unwrap();
+    let matches = |a: &App| line_matches(a.highlight_rules.iter().chain(&a.panes[&pane].highlight_rules), "one two");
+    assert_eq!(matches(&a), [(0, 3, Rgb { r: 255, g: 0, b: 0 }), (4, 7, Rgb { r: 0, g: 255, b: 0 })]);
+    let mut config = a.config.clone();
+    config.profiles.push(Profile { highlights: vec![], ..profile });
+    a.set_config(config);
+    assert_eq!(matches(&a).len(), 1);
 }
 
 fn app(rules: &str) -> App {

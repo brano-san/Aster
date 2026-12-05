@@ -1,0 +1,119 @@
+use aster_core::sync::{self, Issue, Operation, Preferences, Report};
+use aster_platform::{Platform, http::{Headers, Response}};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{io, path::Path, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
+
+#[derive(Serialize, Deserialize)]
+struct Baseline { tag: Option<String>, local: String }
+
+struct Document { text: String, tag: Option<String> }
+
+fn digest(value: &str) -> String {
+    use std::fmt::Write;
+    let mut result = String::new();
+    for byte in Sha256::digest(value.as_bytes()) { write!(result, "{byte:02x}").unwrap(); }
+    result
+}
+
+fn key(url: &str) -> String { format!("sync/https/{}", digest(url.trim())) }
+
+pub fn set_token<P: Platform>(url: &str, token: String) -> Result<(), String> {
+    aster_platform::http::validate("GET", url.trim(), &[], &[]).map_err(|e| e.message)?;
+    if token.is_empty() { P::secret_delete(&key(url)); return Ok(()); }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) { return Err("Invalid bearer token".into()); }
+    if P::secret_set(&key(url), &token) { Ok(()) } else { Err("Credential store write failed".into()) }
+}
+
+fn etag(headers: &Headers) -> Option<String> {
+    headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag")).map(|(_, v)| v.trim())
+        .filter(|v| v.len() >= 2 && v.starts_with('"') && v.ends_with('"') && v[1..v.len()-1].bytes().all(|b| b >= 0x21 && b != b'"' && b != 0x7f)).map(str::to_owned)
+}
+
+fn read(request: &impl Fn(&str, Headers, &[u8]) -> Result<Response, Issue>) -> Result<Option<Document>, Issue> {
+    let (status, headers, body) = request("GET", Headers::new(), &[])?;
+    match status {
+        200 => Ok(Some(Document { text: String::from_utf8(body).map_err(|_| Issue::Io("Invalid UTF-8 snapshot".into()))?, tag: etag(&headers) })),
+        404 => Ok(None),
+        status => Err(Issue::Io(format!("HTTP {status}"))),
+    }
+}
+
+fn write(request: &impl Fn(&str, Headers, &[u8]) -> Result<Response, Issue>, text: &str, expected: Option<&str>) -> Result<Option<String>, Issue> {
+    let condition = match expected { Some(tag) => ("If-Match".into(), tag.into()), None => ("If-None-Match".into(), "*".into()) };
+    let (status, headers, _) = request("PUT", vec![condition, ("Content-Type".into(), "application/toml; charset=utf-8".into())], text.as_bytes())?;
+    if status == 412 { return Err(Issue::HttpConflict(read(request)?.and_then(|d| d.tag))); }
+    if !(200..300).contains(&status) { return Err(Issue::Io(format!("HTTP {status}"))); }
+    if let Some(tag) = etag(&headers) { return Ok(Some(tag)); }
+    let doc = read(request)?.ok_or(Issue::Missing)?;
+    if !sync::same_snapshot(&doc.text, text) { return Err(Issue::HttpConflict(doc.tag)); }
+    Ok(doc.tag)
+}
+
+pub fn perform<P: Platform>(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: &str, prefs: &Preferences, operation: Operation) -> Result<Report, Issue> {
+    let url = prefs.url.trim();
+    aster_platform::http::validate("GET", url, &[], &[]).map_err(|e| Issue::Io(e.message))?;
+    let token = P::secret_get(&key(url)).filter(|value| !value.is_empty()).ok_or(Issue::MissingToken)?;
+    let request = |method: &str, mut headers: Headers, body: &[u8]| {
+        headers.push(("Authorization".into(), format!("Bearer {token}")));
+        P::http_request(method, url, &headers, body).map_err(|e| Issue::Io(e.message))
+    };
+    let remote = read(&request)?;
+    if operation == Operation::List {
+        if let Some(d) = remote { sync::metadata(&d.text).map_err(Issue::Snapshot)?; }
+        return Ok(Report::default());
+    }
+    let (local, config, _) = access.lock().unwrap().load_sync(path)?;
+    if !prefs.same_target(&config.sync) || operation == Operation::Automatic && !config.sync.automatic { return Err(Issue::Changed); }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let snapshot = sync::extract_at(&local, &prefs.parts, machine, now).map_err(Issue::Snapshot)?;
+    let fingerprint = |text| sync::extract_at(text, &prefs.parts, "", 0).map(|s| digest(&s)).map_err(Issue::Snapshot);
+    let local_hash = fingerprint(&local)?;
+    let state_path = path.with_file_name(format!("sync-https-{}.json", digest(url)));
+    let baseline: Option<Baseline> = match std::fs::read(&state_path) {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| Issue::Io(e.to_string()))?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let remote_tag = remote.as_ref().and_then(|d| d.tag.clone());
+    let direction = match &operation {
+        Operation::Download(_) => sync::Direction::Download,
+        Operation::Upload { .. } | Operation::KeepLocal(_) => sync::Direction::Upload,
+        Operation::Automatic if remote.as_ref().is_some_and(|d| sync::same_snapshot(&d.text, &snapshot)) => sync::Direction::Nothing,
+        Operation::Automatic => match (&remote, &baseline) {
+            (None, _) => sync::Direction::Upload,
+            (Some(_), None) => sync::Direction::Conflict,
+            (Some(_), Some(base)) => sync::decide(u64::from(base.local != local_hash), u64::from(remote_tag.is_none() || remote_tag != base.tag), 0),
+        },
+        _ => return Err(Issue::Changed),
+    };
+    let mut tag = remote_tag;
+    let mut applied = false;
+    let merged = match direction {
+        sync::Direction::Conflict => return Err(Issue::HttpConflict(tag)),
+        sync::Direction::Download => {
+            applied = true;
+            sync::merge(&local, &remote.ok_or(Issue::Missing)?.text, &prefs.parts).map_err(Issue::Snapshot)?
+        }
+        sync::Direction::Upload => {
+            if remote.is_some() && tag.is_none() { return Err(Issue::Io("A strong ETag is required to update this resource".into())); }
+            let expected = match &operation {
+                Operation::KeepLocal(value) => value.as_deref(),
+                _ => baseline.as_ref().and_then(|b| b.tag.as_deref()).or(tag.as_deref()),
+            };
+            tag = write(&request, &snapshot, expected)?;
+            local.clone()
+        }
+        sync::Direction::Nothing if baseline.as_ref().is_some_and(|b| b.local == local_hash && b.tag == tag) => return Ok(Report::default()),
+        sync::Direction::Nothing => local.clone(),
+    };
+    let merged = sync::checkpoint(&merged, now).map_err(Issue::Snapshot)?;
+    access.lock().unwrap().save_sync(path, &local, &merged)?;
+    let state = Baseline { tag, local: fingerprint(&merged)? };
+    crate::sync::atomic_write(&state_path, &serde_json::to_string(&state).map_err(|e| Issue::Io(e.to_string()))?)?;
+    Ok(Report { saved: Some(now), applied, ..Default::default() })
+}
+
+#[cfg(test)]
+#[path = "../test/https_sync.rs"]
+mod tests;

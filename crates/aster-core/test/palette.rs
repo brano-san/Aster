@@ -117,24 +117,55 @@ fn snippets_match_name_tags_and_body_and_paste_only_into_the_focused_pane() {
     a.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
     a.on_event(Event::Char('\r'));
     assert_eq!(a.panes[&focus].queued, b"git status next");
+    a.panes.get_mut(&focus).unwrap().queued.clear();
+    a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h");
+    a.run(Action::CommandSelector);
+    a.overlay.as_mut().unwrap().set_query("Working tree");
+    a.on_event(Event::Key { key: Key::Enter, mods: Mods { shift: true, ..Mods::NONE }, pressed: true });
+    a.on_event(Event::Char('\r'));
+    assert!(a.overlay.is_none());
+    assert_eq!(a.panes[&focus].queued, b"\x1b[200~git status\rnext\x1b[201~\r");
     assert!(a.panes[&other].queued.is_empty());
 }
 
 #[test]
 fn saving_selection_writes_a_new_named_snippet_to_the_config() {
     let mut a = app();
-    a.set_config(Config::parse("[snippets.'echo abc']\ntext = 'keep me'").unwrap());
+    a.set_config(Config::parse("[snippets.'echo abc']\ntext = 'keep me'\n[snippets.'echo abc (2)']\ntext = 'another'").unwrap());
     a.open_default_tab();
     let terminal = a.focused_terminal().unwrap();
     terminal.lock().feed(b"echo abc");
     terminal.lock().select_all();
     a.run(Action::SaveSelectionAsSnippet);
+    assert_eq!(a.overlay.as_ref().unwrap().query, "echo abc");
+    assert!(!a.take_effects().iter().any(|e| matches!(e, crate::app::Effect::SaveConfig(_))));
+    terminal.lock().clear_selection();
+    a.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
     let saved = a.take_effects().into_iter().find_map(|effect| match effect {
         crate::app::Effect::SaveConfig(text) => Some(Config::parse(&text).unwrap()),
         _ => None,
     }).unwrap();
     assert_eq!(saved.snippets["echo abc"].text, "keep me");
-    assert_eq!(saved.snippets["echo abc (2)"].text, "echo abc");
+    assert_eq!(saved.snippets["echo abc (3)"].text, "echo abc");
+}
+
+#[test]
+fn snippet_name_can_be_edited_or_cancelled_and_prefills_sixty_characters() {
+    let mut a = app();
+    a.open_default_tab();
+    let text = "э".repeat(70);
+    let terminal = a.focused_terminal().unwrap();
+    terminal.lock().feed(text.as_bytes());
+    terminal.lock().select_all();
+    a.run(Action::SaveSelectionAsSnippet);
+    assert_eq!(a.overlay.as_ref().unwrap().query, "э".repeat(60));
+    a.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+    assert!(a.overlay.is_none());
+    assert!(a.config.snippets.is_empty());
+    a.run(Action::SaveSelectionAsSnippet);
+    a.overlay.as_mut().unwrap().set_query("my name");
+    a.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+    assert_eq!(a.config.snippets["my name"].text, text);
 }
 
 #[test]

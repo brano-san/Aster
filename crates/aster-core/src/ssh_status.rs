@@ -54,7 +54,7 @@ impl Status {
     }
 }
 
-fn ago(elapsed: Duration) -> String {
+pub(crate) fn ago(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     if seconds < 60 {
         t("just now").to_owned()

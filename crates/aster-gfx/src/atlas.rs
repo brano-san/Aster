@@ -39,6 +39,8 @@ impl Atlas {
         self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn invalidate_generation(&mut self) { self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed); }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -125,6 +127,7 @@ impl Atlas {
         let last = &self.shelves[i + count - 1];
         let area = Slot { x: 0, y, w: self.size, h: last.y + last.h - y };
         self.shelves.drain(i..i + count);
+        self.invalidate_generation();
         Some(area)
     }
 }

@@ -1,4 +1,5 @@
 use crate::{accessibility, err};
+use aster_core::config::WindowFrame;
 use aster_core::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, PasteTarget, Preedit};
 use aster_core::notifications::Notification;
 use aster_gfx::render::Rect;
@@ -10,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dxgi::{IDXGISwapChain2, DXGI_PRESENT_TEST};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, ScreenToClient, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
@@ -28,6 +30,7 @@ const WM_DESTROY_REQUEST: u32 = WM_APP + 2;
 const WM_HUB_EVENT: u32 = WM_APP + 3;
 const CAPTURE_WAIT_MS: u64 = 1500;
 const TIMER_ID: usize = 1;
+const OCCLUSION_TIMER: usize = 2;
 const HOTKEY_ID: i32 = 1;
 
 fn bring_forward(hwnd: HWND) {
@@ -73,9 +76,30 @@ pub(crate) struct FrameSync {
     pub waitable: Cell<HANDLE>,
     pub waited: Cell<bool>,
     pub composition: RefCell<Option<crate::d3d::Composition>>,
+    occluded: RefCell<Option<IDXGISwapChain2>>,
+}
+
+impl FrameSync {
+    pub(crate) fn wait_for_visibility(&self, hwnd: HWND, swap: &IDXGISwapChain2) {
+        if unsafe { SetTimer(Some(hwnd), OCCLUSION_TIMER, 200, None) } != 0 { *self.occluded.borrow_mut() = Some(swap.clone()); }
+    }
+
+    fn probe(&self, hwnd: HWND) -> bool {
+        let visible = self.occluded.borrow().as_ref().is_none_or(|swap| unsafe { swap.Present(0, DXGI_PRESENT_TEST) } != DXGI_STATUS_OCCLUDED);
+        if visible {
+            self.occluded.borrow_mut().take();
+            unsafe { let _ = KillTimer(Some(hwnd), OCCLUSION_TIMER); }
+        }
+        visible
+    }
+}
+
+fn frame_style(frame: WindowFrame) -> WINDOW_STYLE {
+    if frame == WindowFrame::None { WS_POPUP | WS_THICKFRAME } else { WS_OVERLAPPEDWINDOW }
 }
 
 pub struct Win32Window {
+    frame: Cell<WindowFrame>,
     id: WindowId,
     hub: HWND,
     queue: HubQueue,
@@ -123,8 +147,9 @@ impl Win32Window {
         }
     }
 
-    fn new(id: WindowId, hub: HWND, queue: HubQueue, blur_host: SharedBlurHost) -> Self {
+    fn new(id: WindowId, hub: HWND, queue: HubQueue, blur_host: SharedBlurHost, frame: WindowFrame) -> Self {
         Self {
+            frame: Cell::new(frame),
             id,
             hub,
             queue,
@@ -372,6 +397,11 @@ impl Window for Win32Window {
         }
     }
 
+    fn begin_move(&self) {
+        unsafe { let _ = ReleaseCapture(); }
+        self.post(WM_SYSCOMMAND, (SC_MOVE | HTCAPTION) as usize);
+    }
+
     fn minimize(&self) {
         self.post(WM_SYSCOMMAND, SC_MINIMIZE as usize);
     }
@@ -482,9 +512,29 @@ impl Window for Win32Window {
         }
     }
 
+    fn set_frame(&self, frame: WindowFrame) {
+        if self.frame.replace(frame) == frame { return; }
+        let style = |old: isize| (old & !((WS_OVERLAPPEDWINDOW.0 | WS_POPUP.0) as isize)) | (frame_style(frame).0 as isize);
+        if let Some((placement, old)) = self.restore.take() {
+            self.restore.set(Some((placement, style(old))));
+            return;
+        }
+        let hwnd = self.hwnd();
+        unsafe {
+            let old = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style(old));
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        self.request_redraw();
+    }
+
     fn is_visible(&self) -> bool {
         let h = self.hwnd();
         unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
+    }
+
+    fn can_draw(&self) -> bool {
+        crate::d3d::capture_path().is_some() || (self.is_visible() && self.sync.occluded.borrow().is_none())
     }
 
     fn is_foreground(&self) -> bool {
@@ -730,7 +780,7 @@ impl<H: WindowHandler<Win32>> Shared<H> {
     unsafe fn open(&self, opts: WindowOptions) -> Result<(), PlatformError> {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
-        let node = Rc::new(Node { window: Win32Window::new(id, self.hub, self.queue.clone(), self.blur_host.clone()), queue: RefCell::default(), ready: Cell::new(false), focused_at: Cell::new(None), shared: self });
+        let node = Rc::new(Node { window: Win32Window::new(id, self.hub, self.queue.clone(), self.blur_host.clone(), opts.frame), queue: RefCell::default(), ready: Cell::new(false), focused_at: Cell::new(None), shared: self });
         let sys = GetDpiForSystem() as f32 / 96.0;
         let title = wide(&opts.title);
         let hidden = crate::d3d::hidden();
@@ -741,7 +791,7 @@ impl<H: WindowHandler<Win32>> Shared<H> {
             WS_EX_NOREDIRECTIONBITMAP | ex,
             WINDOW_CLASS,
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW,
+            frame_style(opts.frame),
             at,
             at,
             (width * sys) as i32,
@@ -1272,6 +1322,7 @@ fn utf16_char(w: &Win32Window, u: u16) -> Option<char> {
 
 unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let w = &s.window;
+    if w.frame.get() == WindowFrame::System && !w.full() && matches!(msg, WM_NCCALCSIZE | WM_NCHITTEST | WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCLBUTTONUP | WM_NCMBUTTONDOWN | WM_NCMBUTTONDBLCLK | WM_NCMBUTTONUP) { return None; }
     let client_xy = || {
         let p = lparam_point(lp);
         (p.x as f32, p.y as f32)
@@ -1454,7 +1505,7 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             if key.is_modifier() {
                 s.send(Event::Modifiers(held));
             }
-            s.send(Event::Key { key, mods: held, pressed });
+            s.send(Event::NativeKey { key, mods: held, pressed, details: crate::keyboard::details(vk, lp.0, pressed) });
             Some(LRESULT(0))
         }
         WM_CHAR => {
@@ -1477,10 +1528,16 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             }
             None
         }
+        WM_SHOWWINDOW if wp.0 != 0 => {
+            w.redraw.set(true);
+            None
+        }
         WM_SIZE => {
-            if wp.0 as u32 != SIZE_MINIMIZED && update_size(w) {
-                let (width, height) = w.size.get();
-                s.send(Event::Resized { width, height });
+            if wp.0 as u32 != SIZE_MINIMIZED {
+                if update_size(w) {
+                    let (width, height) = w.size.get();
+                    s.send(Event::Resized { width, height });
+                }
                 s.redraw_now();
             }
             Some(LRESULT(0))
@@ -1580,6 +1637,10 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
                 provider.disconnect(hwnd);
             }
             s.shared().destroyed(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == OCCLUSION_TIMER => {
+            if w.is_visible() && w.sync.probe(hwnd) { s.redraw_now(); }
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_ID => {

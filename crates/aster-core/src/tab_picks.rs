@@ -11,7 +11,8 @@ const CLOSED_TAB: &str = "closed-tab:";
 fn pane_at<'a>(node: &'a NodeState, index: &mut usize) -> Option<&'a PaneState> {
     match node {
         NodeState::Pane(pane) if *index == 0 => Some(pane),
-        NodeState::Pane(_) => {
+        NodeState::Viewer { .. } if *index == 0 => None,
+        NodeState::Viewer { .. } | NodeState::Pane(_) => {
             *index -= 1;
             None
         }

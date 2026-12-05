@@ -1,13 +1,23 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod background;
+mod file_viewer;
+mod file_finder;
 mod cli;
+mod crash;
+mod command_history;
+mod project_commands;
 mod config_file;
+mod config_watch;
 mod desktop;
 mod extension_package;
 mod extension_process;
+mod extension_grants;
+mod https_sync;
+mod extension_output;
 mod doctor;
 mod git_info;
+mod git_diff;
 mod profile_files;
 mod scheme_files;
 mod extensions;
@@ -48,20 +58,20 @@ pub fn config_path<P: Platform>() -> Option<PathBuf> {
     config_dir::<P>().map(|d| d.join("config.toml"))
 }
 
-fn load_config<P: Platform>() -> (Config, bool) {
-    let Some(path) = config_path::<P>() else { return (Config::default(), false) };
+fn load_config<P: Platform>() -> (Config, bool, bool) {
+    let Some(path) = config_path::<P>() else { return (Config::default(), false, false) };
     match config_file::read_initial(&path) {
-        Ok(text) if aster_vault::config::is_encrypted(&text) => (Config::default(), true),
-        Ok(text) => (config_file::parse_at(&path, &text).map(|mut config| {
+        Ok((text, _)) if aster_vault::config::is_encrypted(&text) => (Config::default(), true, false),
+        Ok((text, created)) => (config_file::parse_at(&path, &text).map(|mut config| {
             config.vault.encrypt_config = false;
             config
         }).unwrap_or_else(|e| {
             tracing::error!("{}: {e}", path.display());
             Config::default()
-        }), false),
+        }), false, created),
         Err(error) => {
             tracing::error!("{}: {error}", path.display());
-            (Config::default(), false)
+            (Config::default(), false, false)
         }
     }
 }
@@ -99,6 +109,14 @@ fn background_mode(config: &Config) -> bool {
 }
 
 fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        let software = config_path::<P>().and_then(|path| {
+            let text = std::fs::read_to_string(&path).ok()?;
+            config_file::parse_at(&path, &text).ok()
+        }).is_some_and(|config| config.appearance.software_rendering);
+        aster_platform_linux::prepare_graphics(software);
+    }
     let log = log::open(log_path::<P>().as_deref());
     tracing_subscriber::fmt().with_ansi(false).with_writer(move || log.clone()).with_max_level(tracing::Level::INFO).init();
     tracing::info!("Aster {} on {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
@@ -110,7 +128,8 @@ fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::Pla
     let alone = (std::env::var_os("ASTER_CAPTURE").is_some() && std::env::var_os("ASTER_INSTANCE").is_none()) || safe_mode();
     let delegated = matches!(request.command, cli::Command::DelegatedConsole { .. });
     let wake = waker.clone();
-    let requests = if alone { None } else { P::instance_listen(std::sync::Arc::new(move || wake.wake())) };
+    let (query_tx, query_rx) = std::sync::mpsc::channel();
+    let requests = if alone { None } else { P::instance_queries(std::sync::Arc::new(move || wake.wake()), query_tx) };
     if !alone && !delegated && requests.is_none() && P::instance_send(&request.encode()) {
         return Ok(());
     }
@@ -119,18 +138,25 @@ fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::Pla
     if !alone && delegated && delegated_requests.is_none() && P::delegated_instance_send(&request.encode()) {
         return Ok(());
     }
-    let (config, encrypted) = load_config::<P>();
+    let notice = config_dir::<P>().and_then(|dir| crash::begin(dir, P::create_pty_host_token).map_err(|e| tracing::warn!("crash reports: {e}")).ok()).unwrap_or_default();
+    let offer_safe_mode = notice.offer_safe_mode && !safe_mode();
+    if offer_safe_mode { SAFE_MODE.store(true, std::sync::atomic::Ordering::Relaxed); }
+    let (config, encrypted, first_run) = load_config::<P>();
     aster_core::i18n::set_language(aster_core::i18n::resolve(&config.appearance.language, &system_language));
-    let hidden = !encrypted && starts_hidden(&config, &request.command) && std::env::var_os("ASTER_CAPTURE").is_none() && (cfg!(windows) || requests.is_some());
+    let hidden = !offer_safe_mode && !encrypted && starts_hidden(&config, &request.command) && std::env::var_os("ASTER_CAPTURE").is_none() && (cfg!(windows) || requests.is_some());
     if !hidden && request.command == cli::Command::Hidden {
         request.command = cli::Command::Window;
     }
     let dark = config.appearance.color_scheme_mode != SchemeMode::Light;
+    let frame = config.appearance.window_frame;
     let placement = state_path::<P>().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse_placement(&t));
-    let (mut handler, vault_worker, extensions, local_worker) = handler::Handler::<P>::new(config, waker, encrypted)
+    let (mut handler, (vault_worker, extensions, local_worker, history_worker)) = handler::Handler::<P>::new(config, waker, encrypted, first_run)
         .map_err(|e| aster_platform::PlatformError::new(0, format!("vault worker: {e}")))?;
+    handler.crash = Some(crash::Notice { report: notice.report, offer_safe_mode });
+    handler.set_queries(query_rx);
     handler.set_instance(requests, delegated_requests, (!hidden || cfg!(windows)).then_some(request));
-    let result = windows.run(WindowOptions { title: "Aster".into(), placement, dark, visible: !hidden }, handler);
+    let result = windows.run(WindowOptions { frame, title: "Aster".into(), placement, dark, visible: !hidden }, handler);
+    if history_worker.join().is_err() { tracing::error!("command history worker stopped unexpectedly"); }
     local_worker.finish();
     drop(extensions);
     drop(vault_worker);
@@ -184,6 +210,10 @@ fn main() {
         }
         return;
     }
+    if args.get(1).is_some_and(|s| s == "--pty-host-protocol") {
+        println!("{}",aster_platform::host::PROTOCOL_VERSION);
+        return;
+    }
     if let (Some("--pty-host"), Some(endpoint)) = (args.get(1).map(String::as_str), args.get(2)) {
         #[cfg(windows)]
         let code = pty_host::run::<aster_platform_windows::Windows>(endpoint);
@@ -222,6 +252,20 @@ fn main() {
     let cwd = std::env::current_dir().ok();
     let command = match cli::parse(&args[1..], cwd.as_deref()) {
         cli::Parsed::Request(command) => command,
+        cli::Parsed::Query(query) => {
+            let message = serde_json::to_string(&query).expect("serializable instance query");
+            #[cfg(windows)]
+            let reply = aster_platform_windows::Windows::instance_query(&message);
+            #[cfg(target_os = "linux")]
+            let reply = aster_platform_linux::Linux::instance_query(&message);
+            #[cfg(windows)]
+            aster_platform_windows::attach_console();
+            match reply {
+                Ok(text) => { if !text.is_empty() { print!("{text}"); if !text.ends_with('\n') { println!(); } } }
+                Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+            }
+            return;
+        }
         cli::Parsed::ReplayFixture(path) => {
             match session::verify_fixture_file(std::path::Path::new(&path)) {
                 Ok(()) => say("Terminal fixture verified with all four chunking strategies."),

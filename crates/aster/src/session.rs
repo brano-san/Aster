@@ -16,20 +16,41 @@ const FEED_SLICE: usize = 8 * 1024;
 const RAW_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone, Default)]
-pub struct RawOutput(Arc<Mutex<VecDeque<u8>>>);
+pub struct RawOutput(Arc<Mutex<RawRing>>);
+
+#[derive(Default)]
+pub(crate) struct RawRing {
+    bytes: VecDeque<u8>,
+    end: u64,
+}
+
+pub type OutputReader = std::sync::Weak<Mutex<RawRing>>;
+
+impl RawRing {
+    pub fn end(&self) -> u64 { self.end }
+
+    pub fn since(&self, start: u64, limit: usize) -> (Vec<u8>, u64) {
+        let available = (self.end - start.min(self.end)).min(self.bytes.len() as u64) as usize;
+        let take = available.min(limit);
+        (self.bytes.iter().skip(self.bytes.len() - take).copied().collect(), self.end.saturating_sub(start + take as u64))
+    }
+}
 
 impl RawOutput {
-    fn append(&self, bytes: &[u8]) {
-        let bytes = &bytes[bytes.len().saturating_sub(RAW_LIMIT)..];
+    pub(crate) fn append(&self, bytes: &[u8]) {
         let mut ring = self.0.lock().unwrap();
-        let discard = (ring.len() + bytes.len()).saturating_sub(RAW_LIMIT);
-        ring.drain(..discard);
-        ring.extend(bytes);
+        ring.end += bytes.len() as u64;
+        let bytes = &bytes[bytes.len().saturating_sub(RAW_LIMIT)..];
+        let discard = (ring.bytes.len() + bytes.len()).saturating_sub(RAW_LIMIT);
+        ring.bytes.drain(..discard);
+        ring.bytes.extend(bytes);
     }
 
-    fn snapshot(&self) -> Vec<u8> {
+    pub fn reader(&self) -> (OutputReader, u64) { (Arc::downgrade(&self.0), self.0.lock().unwrap().end) }
+
+    pub fn snapshot(&self) -> Vec<u8> {
         let ring = self.0.lock().unwrap();
-        let (head, tail) = ring.as_slices();
+        let (head, tail) = ring.bytes.as_slices();
         [head, tail].concat()
     }
 
@@ -41,10 +62,15 @@ impl RawOutput {
 pub enum OutputFile {
     Raw(Vec<u8>),
     Buffer(String),
+    Archived(String, aster_vt::archive::Snapshot),
+    State(String),
     Fixture(Vec<u8>),
 }
 
 impl OutputFile {
+    pub fn buffer(text: String, archive: aster_vt::archive::Snapshot) -> Self {
+        if archive.is_empty() { Self::Buffer(text) } else { Self::Archived(text, archive) }
+    }
     pub fn save(self, pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake) {
         save_output(pane, downloads, terminal, wake, move || Ok(self));
     }
@@ -52,7 +78,8 @@ impl OutputFile {
     fn write(&self, dir: &Path, pane: PaneId) -> io::Result<PathBuf> {
         let (name, extension, bytes) = match self {
             Self::Raw(bytes) => ("output", "bin", bytes.as_slice()),
-            Self::Buffer(text) => ("buffer", "txt", text.as_bytes()),
+            Self::State(text) => ("state", "txt", text.as_bytes()),
+            Self::Archived(text, _) | Self::Buffer(text) => ("buffer", "txt", text.as_bytes()),
             Self::Fixture(bytes) => ("fixture", "json", bytes.as_slice()),
         };
         std::fs::create_dir_all(dir)?;
@@ -66,7 +93,8 @@ impl OutputFile {
                 }
                 result => result?,
             };
-            if let Err(e) = file.write_all(bytes) {
+            let prefix = match self { Self::Archived(_, archive) => io::copy(&mut archive.reader(), &mut file).map(|_| ()), _ => Ok(()) };
+            if let Err(e) = prefix.and_then(|_| file.write_all(bytes)) {
                 drop(file);
                 let _ = std::fs::remove_file(&path);
                 return Err(e);
@@ -104,12 +132,39 @@ fn save_output(
     }
 }
 
+pub fn export_inspection(pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, source: Shared, viewer: Shared, wake: Wake) {
+    save_output(pane, downloads, viewer, wake, move || source.lock().inspection_recording().map(OutputFile::Raw).map_err(io::Error::other));
+}
+
 pub fn save_fixture(pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake) {
     let source = terminal.clone();
     save_output(pane, downloads, terminal, wake, move || {
         let fixture = source.lock().capture_fixture().map_err(io::Error::other)?;
         Ok(OutputFile::Fixture(fixture.to_json().map_err(io::Error::other)?))
     });
+}
+
+pub fn load_debug_view(source: aster_core::debug_output::Source, size: aster_vt::Size, options: aster_vt::Options) -> io::Result<Box<aster_vt::Terminal>> {
+    use aster_core::debug_output::Source;
+    let bytes = match source {
+        Source::Fixture(text) => text.into_bytes(),
+        Source::File { path, fixture } => {
+            let mut reader = std::fs::File::open(path)?;
+            if !fixture {
+                let mut terminal = aster_vt::Terminal::new(size, options, Arc::new(|_| {}));
+                let mut chunk = [0; FEED_SLICE];
+                loop {
+                    let count = reader.read(&mut chunk)?;
+                    if count == 0 { return Ok(Box::new(terminal)); }
+                    terminal.feed_replay(&chunk[..count]);
+                }
+            }
+            let mut bytes = Vec::new();
+            reader.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+            bytes
+        }
+    };
+    Fixture::from_json(&bytes).and_then(|f| f.verify_and_replay(Chunking::Captured)).map(Box::new).map_err(io::Error::other)
 }
 
 pub fn verify_fixture_file(path: &Path) -> io::Result<()> {
@@ -174,9 +229,17 @@ pub struct Session {
     pub pty: Box<dyn Pty>,
     writer: Sender<Out>,
     ctx: Ctx,
+    can_type_secret: bool,
+}
+
+pub enum SessionInput {
+    Keys(Vec<u8>),
+    Paste(aster_core::paste_stream::PasteJob),
 }
 
 enum Out {
+    Paste(aster_core::paste_stream::PasteJob),
+    Protected(Vec<u8>),
     Keys(Vec<u8>),
     Transfer(Vec<u8>),
 }
@@ -199,7 +262,7 @@ struct Ctx {
     writer: Sender<Out>,
     pump: Sender<Pump>,
     notes: Sender<TransferNote>,
-    flow: OutputFlow,
+    flow: Arc<Mutex<OutputFlow>>,
     raw_output: RawOutput,
 }
 
@@ -210,14 +273,15 @@ impl Ctx {
             for slice in bytes.chunks(FEED_SLICE) {
                 {
                     let mut terminal = self.terminal.lock();
-                    terminal.feed(slice);
+                    let clean = terminal.feed_session_output(slice);
                     if record {
-                        self.raw_output.append(slice);
+                        self.raw_output.append(&clean);
                     }
                 }
-                (self.flow.wake)();
+                let flow = self.flow.lock().unwrap().clone();
+                (flow.wake)();
                 if reader {
-                    let drawn = *self.flow.drawn.lock().unwrap();
+                    let drawn = *flow.drawn.lock().unwrap();
                     if Pacer::should_yield(Instant::now(), drawn) {
                         std::thread::sleep(Duration::from_millis(1));
                     }
@@ -229,7 +293,7 @@ impl Ctx {
         }
         if let Some(note) = out.note {
             let _ = self.notes.send((self.window, self.pane, self.id, note));
-            (self.flow.wake)();
+            (self.flow.lock().unwrap().wake)();
         }
         if out.pump {
             let _ = self.pump.send(Pump::Advance);
@@ -248,6 +312,8 @@ pub struct Start {
 }
 
 impl Session {
+    pub fn move_output(&self, flow: OutputFlow) { *self.ctx.flow.lock().unwrap() = flow; }
+
     pub fn start(start: Start, spawned: Spawned, terminal: Shared) -> Session {
         static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
@@ -256,7 +322,7 @@ impl Session {
         let Spawned { pty, mut reader, mut writer, mut raw, wait } = spawned;
         let (tx, rx) = unbounded::<Out>();
         let (pump_tx, pump_rx) = unbounded();
-        let ctx = Ctx { window, pane, id, terminal, transfer: Arc::new(Mutex::new(Transfer::new(downloads))), writer: tx.clone(), pump: pump_tx, notes, flow, raw_output };
+        let ctx = Ctx { window, pane, id, terminal, transfer: Arc::new(Mutex::new(Transfer::new(downloads))), writer: tx.clone(), pump: pump_tx, notes, flow: Arc::new(Mutex::new(flow)), raw_output };
         let reading = ctx.clone();
         std::thread::Builder::new()
             .name(format!("aster-pty-read-{pane}"))
@@ -301,11 +367,26 @@ impl Session {
                 }
             })
             .expect("transfer pump thread");
+        let protected_write = pty.protected_writer();
+        let can_type_secret = pty.host_session_id().is_none() || protected_write.is_some();
+        let protected_terminal = ctx.terminal.clone();
         std::thread::Builder::new()
             .name(format!("aster-pty-write-{pane}"))
             .spawn(move || {
                 for out in rx {
                     let (target, bytes): (&mut Box<dyn Write + Send>, Vec<u8>) = match out {
+                        Out::Protected(bytes) => {
+                            protected_terminal.lock().protect_input(&bytes);
+                            if let Some(send) = &protected_write {
+                                if send(bytes).is_err() { break; }
+                                continue;
+                            }
+                            (&mut writer, bytes)
+                        }
+                        Out::Paste(job) => {
+                            if job.send(&mut writer).is_err() { break; }
+                            continue;
+                        }
                         Out::Keys(bytes) => (&mut writer, bytes),
                         Out::Transfer(bytes) => (raw.as_mut().unwrap_or(&mut writer), bytes),
                     };
@@ -323,10 +404,22 @@ impl Session {
                 wake();
             })
             .expect("pty wait thread");
-        Session { pty, writer: tx, ctx }
+        Session { pty, writer: tx, ctx, can_type_secret }
     }
 
     pub fn id(&self) -> u64 { self.ctx.id }
+
+    pub fn type_secret(&self, value: String, enter: bool) -> bool {
+        if !self.can_type_secret { return false; }
+        let mut bytes = value.into_bytes();
+        if enter { bytes.push(b'\r'); }
+        self.writer.send(Out::Protected(bytes)).is_ok()
+    }
+
+    pub fn input(&self, input: SessionInput) {
+        let out = match input { SessionInput::Paste(job) => Out::Paste(job), SessionInput::Keys(bytes) => Out::Keys(bytes) };
+        let _ = self.writer.send(out);
+    }
 
     pub fn write(&self, bytes: Vec<u8>) {
         let _ = self.writer.send(Out::Keys(bytes));

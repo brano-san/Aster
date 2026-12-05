@@ -1,4 +1,6 @@
 pub mod atlas;
+pub mod damage;
+pub mod font_plan;
 pub mod boxdraw;
 pub mod hash;
 pub mod render;

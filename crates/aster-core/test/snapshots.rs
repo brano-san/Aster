@@ -39,6 +39,38 @@ fn a_snapshot_saves_every_tab_and_reopens_the_same_layout() {
 }
 
 #[test]
+fn multi_window_snapshots_round_trip_and_reopen_each_window_with_its_tabs() {
+    let mut first = app(Config::default());
+    let mut other = app(Config::default());
+    first.open_default_tab();
+    other.open_default_tab();
+    other.open_tab(Profile::new("local:b", "B", "b.exe", &[]));
+    other.tabs[1].title = Some("logs".into());
+    let (config, snapshot) = first.build_window_snapshot("Both", Some(vec![&other]));
+    first.store_snapshot(config, snapshot);
+    let restored = Config::parse(&first.config.to_text()).unwrap();
+    let mut target = app(restored);
+    target.open_snapshot(0);
+    let windows: Vec<_> = target.take_effects().into_iter().filter_map(|effect| match effect {
+        Effect::OpenSnapshotWindow(name, window) => Some((name, window)),
+        _ => None,
+    }).collect();
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0].1.tabs.len(), 1);
+    let (name, window) = windows.into_iter().nth(1).unwrap();
+    target.open_snapshot_tabs(&name, window.tabs);
+    assert_eq!(target.tabs.len(), 2);
+    assert_eq!(target.tabs[1].title.as_deref(), Some("logs"));
+}
+
+#[test]
+fn legacy_window_snapshot_reads_without_windows_field() {
+    let snapshot: WindowSnapshot = toml::from_str("name='Old'\ntabs=[]").unwrap();
+    assert!(snapshot.windows.is_empty());
+    assert_eq!(snapshot.name, "Old");
+}
+
+#[test]
 fn saving_again_replaces_and_forgetting_removes_the_snapshot() {
     let mut a = app(Config::default());
     a.open_default_tab();

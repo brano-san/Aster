@@ -57,8 +57,9 @@ impl<'a> OverlayList<'a> {
                     y += header_height;
                 }
             }
-            items.push((block, row(y, item_height)));
-            y += item_height;
+            let height = if overlay.items[*index].note.is_empty() { item_height } else { item_height + (15.0 * s).round() };
+            items.push((block, row(y, height)));
+            y += height;
             previous = group;
             if position < VISIBLE {
                 first_page = y - top;
@@ -146,11 +147,12 @@ impl<'a> OverlayList<'a> {
 
 impl App {
     pub(crate) fn scroll_overlay_key(&mut self, key: Key) -> bool {
+        let page_size = if self.overlay.as_ref().is_some_and(|o| o.kind.is_profile_picker()) { 10 } else { 8 };
         let delta = match key {
             Key::Up => -1,
             Key::Down => 1,
-            Key::PageUp => -8,
-            Key::PageDown => 8,
+            Key::PageUp => -page_size,
+            Key::PageDown => page_size,
             Key::Home => isize::MIN / 2,
             Key::End => isize::MAX / 2,
             _ => return false,

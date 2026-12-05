@@ -87,6 +87,108 @@ fn app_with_chord() -> (App, Gfx<Mono>) {
 }
 
 #[test]
+fn stacking_cycles_by_key_clicks_a_header_and_restores_the_expanded_pane() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    let first = a.focused_pane().unwrap();
+    a.run(Action::SplitBottom);
+    let second = a.focused_pane().unwrap();
+    a.frame(&mut gfx, false);
+    let original = a.tabs[0].root.clone();
+    a.run(Action::StackPanes);
+    a.frame(&mut gfx, false);
+    assert_eq!(a.layout.headers, [first]);
+    let key = Event::Key { key: Key::Down, mods: Mods { ctrl: true, alt: true, ..Mods::NONE }, pressed: true };
+    a.on_event(key);
+    assert_eq!(a.focused_pane(), Some(first));
+    a.frame(&mut gfx, false);
+    let r = a.layout.panes.iter().find(|(id, _)| *id == second).unwrap().1;
+    a.on_down(r.x + 8.0, r.y + r.h * 0.5, MouseButton::Left, 1);
+    assert_eq!(a.focused_pane(), Some(second));
+    let state = a.snapshot();
+    let (mut b, mut gfx) = app();
+    b.restore(&state);
+    b.frame(&mut gfx, false);
+    assert_eq!(b.layout.headers.len(), 1);
+    assert_ne!(b.layout.headers.first().copied(), b.focused_pane());
+    a.run(Action::StackPanes);
+    assert_eq!(a.tabs[0].root, original);
+}
+
+#[test]
+fn overview_renders_live_grids_without_resizing_and_routes_selection_to_the_other_tab() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let first = a.focused_pane().unwrap();
+    let size = a.panes[&first].terminal.lock().size();
+    a.panes[&first].terminal.lock().feed(b"first card");
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    a.run(Action::Overview);
+    a.take_effects();
+    a.frame(&mut gfx, false);
+    let cards = a.overview_cards().1;
+    assert_eq!(cards.len(), 2);
+    assert!(cards[0].rect.right() <= cards[1].rect.x || cards[0].rect.bottom() <= cards[1].rect.y);
+    assert_eq!(a.panes[&first].terminal.lock().size(), size);
+    let key = |key| Event::Key { key, mods: Mods::NONE, pressed: true };
+    a.on_event(key(Key::Left));
+    a.on_event(key(Key::Enter));
+    assert_eq!(a.focused_pane(), Some(first));
+    assert!(a.overview.is_none());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. } | Effect::Resize { .. })));
+}
+
+#[test]
+fn shell_mark_actions_target_the_command_at_the_cursor_or_last_finished() {
+    let (mut a, _) = app();
+    a.open_default_tab();
+    let term = a.focused_terminal().unwrap();
+    term.lock().resize(aster_vt::Size::new(30, 8));
+    for (input, output) in [("one", "first"), ("two", "second"), ("three", "third")] {
+        term.lock().feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07{input}\r\n\x1b]133;C\x07{output}\r\n\x1b]133;D;0\x07").as_bytes());
+    }
+    a.take_effects();
+    a.run(Action::CopyCommandText);
+    assert!(matches!(&a.take_effects()[..], [Effect::SetClipboard(text)] if text == "three"));
+    term.lock().feed(b"\x1b[4;3H");
+    a.run(Action::SelectCommand);
+    assert_eq!(term.lock().selection_text().as_deref(), Some("two"));
+    a.run(Action::SelectOutput);
+    assert_eq!(term.lock().selection_text().as_deref(), Some("second"));
+    a.run(Action::CopyCommandText);
+    assert!(matches!(&a.take_effects()[..], [Effect::SetClipboard(text)] if text == "two"));
+}
+
+#[test]
+fn shell_mark_actions_leave_an_unmarked_pane_alone() {
+    let (mut a, _) = app();
+    a.open_default_tab();
+    let term = a.focused_terminal().unwrap();
+    term.lock().feed(b"plain text");
+    a.take_effects();
+    for action in [Action::CopyCommandText, Action::SelectCommand, Action::SelectOutput] { a.run(action); }
+    assert!(a.take_effects().is_empty());
+    assert!(term.lock().selection_text().is_none());
+}
+
+#[test]
+fn shell_integration_uses_the_profile_override_or_global_setting_at_launch() {
+    let (mut a, _) = app();
+    assert!(a.config.terminal.shell_integration);
+    for (global, local, enabled) in [(true, None, true), (true, Some(false), false), (false, None, false), (false, Some(true), true)] {
+        a.config.terminal.shell_integration = global;
+        let mut profile = Profile::new("custom:test", "Local", "bash", &["-l"]);
+        profile.shell_integration = local;
+        a.open_tab(profile);
+        let launch = a.panes[&a.focused_pane().unwrap()].pending.as_ref().unwrap();
+        assert_eq!(launch.args, ["-l"]);
+        assert_eq!(!launch.local_environment.as_ref().unwrap().disable_shell_integration, enabled);
+    }
+}
+
+#[test]
 fn pending_chord_requests_only_one_redraw_after_the_delay() {
     let (mut a, mut gfx) = app_with_chord();
     let ctrl = Mods { ctrl: true, ..Mods::NONE };
@@ -743,6 +845,32 @@ fn writes(effects: &[Effect]) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn native_keyboard_reports_consume_the_following_text_and_pair_releases_with_presses() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.on_event(Event::Focus(true));
+    a.frame(&mut gfx, false);
+    let source = a.focused_pane().unwrap();
+    a.terminal(source).unwrap().lock().feed(b"\x1b[>31u");
+    a.take_effects();
+    let native = |pressed, repeat| Event::NativeKey {
+        key: Key::Char('A'), mods: Mods::NONE, pressed,
+        details: crate::keyboard_protocol::KeyDetails { repeat, unmodified: Some('a'), text: if pressed { "ab".into() } else { String::new() }, ..Default::default() },
+    };
+    a.on_event(native(true, false));
+    a.on_event(Event::Char('a'));
+    a.on_event(Event::Char('b'));
+    a.on_event(native(true, true));
+    a.on_event(native(false, false));
+    assert_eq!(writes(&a.take_effects()), [b"\x1b[97;1;97:98u".as_slice(), b"\x1b[97;1:2;97:98u", b"\x1b[97;1:3u"]);
+    a.on_event(native(true, false));
+    a.open_default_tab();
+    a.take_effects();
+    a.on_event(native(false, false));
+    assert!(writes(&a.take_effects()).is_empty());
+}
+
+#[test]
 fn alt_letters_use_the_configured_meta_prefix() {
     let (mut a, mut g) = app();
     a.open_default_tab();
@@ -760,6 +888,93 @@ const CTRL_SHIFT: Mods = Mods { ctrl: true, shift: true, alt: false, meta: false
 
 fn key(a: &mut App, k: Key, mods: Mods) {
     a.on_event(Event::Key { key: k, mods, pressed: true });
+}
+
+#[test]
+fn control_session_maps_windows_routes_input_and_releases_only_mapped_tabs_on_exit() {
+    let (mut app,mut gfx) = app();
+    app.open_default_tab();
+    app.frame(&mut gfx,false);
+    app.take_effects();
+    let source = app.focused_pane().unwrap();
+    let original = app.focused_terminal().unwrap();
+    for b in b"\x1bP1000p%session-changed $1 work\n%window-add @3\n%layout-change @3 abcd,80x24,0,0{40x24,0,0,4,39x24,41,0,5}\n%window-renamed @3 remote\n%output %4 hi\\041\n" { original.lock().feed(&[*b]); }
+    app.woken();
+    assert_eq!(app.tabs.len(),2);
+    assert_eq!(app.tabs[app.active].title.as_deref(),Some("remote"));
+    let panes = app.tabs[app.active].root.panes();
+    assert_eq!(panes.len(),2);
+    let deadline = Instant::now()+Duration::from_secs(2);
+    while !app.terminal(panes[0]).unwrap().lock().screen_text().contains("hi!") { assert!(Instant::now()<deadline); std::thread::yield_now(); }
+    app.take_effects();
+    app.write(panes[1],b"ab\n".to_vec());
+    app.run(Action::NewTab);
+    app.close_tab(app.active);
+    let sent = writes(&app.take_effects());
+    assert_eq!(sent,[b"send-keys -H -t %5 61 62 0a\n".as_slice(),b"new-window\n",b"kill-window -t @3\n"]);
+    original.lock().feed(b"%exit\n\x1b\\normal");
+    app.woken();
+    assert_eq!(app.tabs.len(),1);
+    assert_eq!(app.focused_pane(),Some(source));
+    assert!(original.lock().screen_text().contains("normal"));
+}
+
+#[test]
+fn cached_rows_match_a_fresh_draw_after_text_selection_scroll_and_palette_changes() {
+    let (mut app,mut gfx) = app();
+    app.config.appearance.animations = false;
+    app.config.terminal.cursor_blink = false;
+    app.open_default_tab();
+    app.frame(&mut gfx,false);
+    let id = app.focused_pane().unwrap();
+    let terminal = app.focused_terminal().unwrap();
+    let now = Instant::now();
+    for step in 0..6 {
+        {
+            let mut t = terminal.lock();
+            match step {
+                0 => t.feed("row\r\n\x1b[4m下線\x1b[0m\r\nA🙂Z".as_bytes()),
+                1 => t.feed(b"\x1b[2;2H\x1b[31mZ"),
+                2 => { let p = t.viewport_point(0,0); t.start_selection(aster_vt::SelectionType::Simple,p,aster_vt::Side::Left); let end = t.viewport_point(2,2); t.update_selection(end,aster_vt::Side::Right); }
+                3 => t.feed(b"\x1b]4;1;rgb:00/ff/00\x07"),
+                4 => { t.clear_selection(); t.feed(&[b'\n';70]); t.scroll(aster_vt::Scroll::Top); },
+                _ => t.feed(b"\x1b[?1049h\x1b[2Jalternate"),
+            }
+        }
+        app.frame_at(&mut gfx,false,now);
+        let cached = gfx.dl.instances.clone();
+        app.panes.get_mut(&id).unwrap().row_cache = Default::default();
+        app.frame_at(&mut gfx,false,now);
+        assert_eq!(cached,gfx.dl.instances,"step {step}");
+    }
+}
+
+#[test]
+#[ignore]
+fn measure_one_changed_row_in_a_two_hundred_by_sixty_terminal() {
+    let (mut app,mut gfx) = app();
+    app.config.appearance.animations = false;
+    app.config.terminal.cursor_blink = false;
+    app.open_default_tab();
+    app.frame(&mut gfx,false);
+    let terminal = app.focused_terminal().unwrap();
+    let size = terminal.lock().size();
+    let metrics = app.metrics.unwrap();
+    app.set_viewport((1000.0 + (200.0-size.cols as f32)*metrics.w) as u32,(700.0 + (60.0-size.rows as f32)*metrics.h) as u32,1.0);
+    app.frame(&mut gfx,false);
+    assert_eq!(terminal.lock().size(),Size::new(200,60));
+    let line = "x".repeat(200);
+    for row in 1..=60 { terminal.lock().feed(format!("\x1b[{row};1H{line}").as_bytes()); }
+    app.frame(&mut gfx,false);
+    let mut elapsed = std::time::Duration::ZERO;
+    for frame in 0..100 {
+        terminal.lock().feed(format!("\x1b[30;1H{frame:03}").as_bytes());
+        let start = Instant::now();
+        app.frame(&mut gfx,false);
+        elapsed += start.elapsed();
+        assert!(gfx.dl.instances.len() >= 12000);
+    }
+    eprintln!("200x60 one changed row: {:.2} us/frame",elapsed.as_secs_f64()*10000.0);
 }
 
 #[test]
@@ -910,6 +1125,21 @@ fn terminal_identification_in_spawn_preserves_explicit_environment() {
 }
 
 #[test]
+fn disconnected_socket_keeps_the_pane_and_enter_restarts_its_launch() {
+    let (mut a, mut gfx) = app();
+    a.open_tab(Profile { socket: Some("tcp://host:42".into()), ..Default::default() });
+    let pane = a.focused_pane().unwrap();
+    a.frame(&mut gfx, false);
+    a.take_effects();
+    a.run(Action::DisconnectTab);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Kill { pane: p, .. } if *p == pane)));
+    a.write(pane, b"x".to_vec());
+    assert_eq!(a.focused_pane(), Some(pane));
+    assert!(a.task_key(Key::Enter));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Spawn { pane: p, launch, .. } if *p == pane && launch.socket.as_deref() == Some("tcp://host:42"))));
+}
+
+#[test]
 fn debug_actions_target_the_focused_terminal() {
     let (mut a, mut gfx) = app();
     a.open_default_tab();
@@ -921,9 +1151,14 @@ fn debug_actions_target_the_focused_terminal() {
     let pane = a.focused_pane().unwrap();
     a.run(Action::DebugCopyState);
     a.run(Action::DebugSaveOutput);
+    a.run(Action::DebugSaveState);
+    a.on_event(Event::DebugOutputPasted { pane, text: r"\r\nreplayed".into() });
+    assert!(a.focused_terminal().unwrap().lock().buffer_text().contains("replayed"));
     let effects = a.take_effects();
     assert!(effects.iter().any(|e| matches!(e, Effect::SetClipboard(s) if s.contains("second pane") && !s.contains("first pane"))));
     assert!(effects.iter().any(|e| matches!(e, Effect::SaveOutput { pane: id } if *id == pane)));
+    assert!(effects.iter().any(|e| matches!(e, Effect::SaveState { pane: id, text } if *id == pane && text.contains("second pane"))));
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Write { .. })));
 }
 
 #[test]
@@ -957,7 +1192,7 @@ fn export_buffer_snapshots_the_focused_panes_history_and_screen() {
     vt.scroll(Scroll::Top);
     drop(vt);
     a.run(Action::from_id("export-buffer").unwrap());
-    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::ExportBuffer { pane, text } if *pane == id && text == "abcdef\ne\u{301}界\nlast")));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::ExportBuffer { pane, text, .. } if *pane == id && text == "abcdef\ne\u{301}界\nlast")));
 }
 
 #[test]
@@ -1095,6 +1330,37 @@ fn explicitly_started_task_reruns_in_the_same_split_with_its_original_launch() {
     assert!(Arc::ptr_eq(a.terminal(shell).unwrap(), &peer));
     assert!(peer.lock().buffer_text().contains("peer output"));
     assert_eq!(a.tab_count(), 1);
+}
+
+#[test]
+fn task_pause_waits_for_enter_then_can_open_a_shell_or_cancel() {
+    let (mut a, mut gfx) = app();
+    let args = ["build".into(), "with spaces".into()];
+    let cwd = r"D:\work dir";
+    a.run_task(&args, Some(cwd.into()), true);
+    let task = a.focused_pane().unwrap();
+    a.frame(&mut gfx, false);
+    assert!(spawns(&a.take_effects()).is_empty());
+    assert!(a.terminal(task).unwrap().lock().buffer_text().contains("Press Enter to run: build"));
+    key(&mut a, Key::Enter, Mods::NONE);
+    a.frame(&mut gfx, false);
+    assert_eq!(spawns(&a.take_effects())[0].1.command, "build");
+    a.exited(task, Some(1));
+    key(&mut a, Key::Enter, Mods::NONE);
+    a.frame(&mut gfx, false);
+    assert_eq!(spawns(&a.take_effects())[0].0, task);
+    a.exited(task, Some(0));
+    key(&mut a, Key::Char('S'), Mods::NONE);
+    a.on_event(Event::Char('s'));
+    a.frame(&mut gfx, false);
+    let launches = spawns(&a.take_effects());
+    assert_eq!(a.tabs.len(), 1);
+    assert_eq!(launches[0].1.command, "shell.exe");
+    assert_eq!(launches[0].1.cwd.as_deref(), Some(cwd));
+    a.run_task(&args, None, true);
+    key(&mut a, Key::Escape, Mods::NONE);
+    assert_eq!(a.tabs.len(), 1);
+    assert!(spawns(&a.take_effects()).is_empty());
 }
 
 #[test]
@@ -2060,10 +2326,39 @@ fn shift_wheel_scrolls_saved_lines_when_the_terminal_application_captures_the_mo
 }
 
 #[test]
-fn mouse_reporting_wins_except_for_bound_modified_wheel_chords() {
+fn right_drag_selects_from_the_press_and_releases_only_for_its_button() {
+    let (mut a, mut g) = app();
+    let config = Config::parse("[hotkeys]\nselect-word = [{binding='Drag+Right', mouse-reporting='override'}]\nzoom-in=['DoubleClick+Middle']").unwrap();
+    a.set_config(config);
+    a.open_default_tab();
+    a.frame(&mut g, false);
+    let pane = a.focused_pane().unwrap();
+    a.panes[&pane].terminal.lock().feed(b"alpha beta gamma\x1b[?1000h");
+    let r = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let m = a.metrics.unwrap();
+    let (x, y) = (r.x + 1.5 * m.w, r.y + 0.5 * m.h);
+    a.on_down(x, y, MouseButton::Right, 1);
+    a.on_move(x + 6.0 * m.w, y);
+    a.on_up(x, y, MouseButton::Left);
+    assert!(matches!(a.drag, Drag::Select { button: MouseButton::Right, .. }));
+    a.on_up(x + 6.0 * m.w, y, MouseButton::Right);
+    assert_eq!(a.panes[&pane].terminal.lock().selection_text().as_deref(), Some("alpha beta"));
+    assert_eq!(a.drag, Drag::None);
+    let prev = a.zoom;
+    a.on_down(x, y, MouseButton::Middle, 2);
+    a.on_up(x, y, MouseButton::Middle);
+    assert_eq!(prev, a.zoom);
+    a.panes[&pane].terminal.lock().feed(b"\x1b[?1000l");
+    a.last_click = None;
+    a.on_down(x, y, MouseButton::Middle, 2);
+    assert!(a.zoom > prev);
+}
+
+#[test]
+fn mouse_reporting_wins_except_for_bindings_with_explicit_override() {
     let (mut a, mut g) = app();
     let mut config = a.config().clone();
-    config.hotkeys.insert("zoom-in".to_owned(), vec!["MouseMiddle".to_owned(), "WheelDown".to_owned(), "Ctrl+WheelUp".to_owned()]);
+    config.hotkeys = Config::parse("[hotkeys]\nzoom-in = ['MouseMiddle', 'WheelDown', { binding = 'Ctrl+WheelUp', mouse-reporting = 'override' }]").unwrap().hotkeys;
     a.set_config(config);
     a.open_default_tab();
     a.frame(&mut g, false);

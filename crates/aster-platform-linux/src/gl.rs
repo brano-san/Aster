@@ -316,6 +316,7 @@ enum Target {
 }
 
 pub struct GlRenderer {
+    frames: aster_gfx::damage::Frames,
     shared: Rc<Shared>,
     target: Target,
     vao: glow::VertexArray,
@@ -376,6 +377,7 @@ impl GlRenderer {
             let atlas = cleared_texture(gl, atlas_size)?;
             tracing::info!(software = dev.software, "renderer ready");
             Ok(Self {
+                frames: Default::default(),
                 shared: dev.shared.clone(),
                 target,
                 vao,
@@ -401,6 +403,7 @@ impl GlRenderer {
         if (width, height) == self.size {
             return;
         }
+        self.frames = Default::default();
         self.size = (width, height);
         let s = &self.shared;
         match &mut self.target {
@@ -490,7 +493,14 @@ impl GlRenderer {
             }
         }
         match &self.target {
-            Target::Window(surface) => surface.swap_buffers(&s.context).map_err(classify),
+            Target::Window(surface) => {
+                let changes = self.frames.changes(list,self.size);
+                if changes.is_empty() { surface.swap_buffers(&s.context).map_err(classify) }
+                else {
+                    let rects: Vec<_> = changes.iter().map(|r| glutin::surface::Rect::new(r.x,h as i32-r.bottom,r.right-r.x,r.bottom-r.y)).collect();
+                    surface.swap_buffers_with_damage(&s.context,&rects).map_err(classify)
+                }
+            },
             Target::Offscreen(..) => Ok(()),
         }
     }

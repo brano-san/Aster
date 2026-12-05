@@ -21,7 +21,8 @@ fn columns_and_rows_give_every_pane_an_equal_share() {
 fn the_main_layout_keeps_the_first_pane_large() {
     let main = rects(&arrange(&[7, 8, 9], Preset::Main).unwrap());
     assert_eq!(main[0], (7, Rect::new(0.0, 0.0, 720.0, 800.0)));
-    assert!(main[1..].iter().all(|(_, r)| r.x == 720.0 && r.h.round() == 400.0));
+    assert_eq!(main[1], (8, Rect::new(720.0, 0.0, 480.0, 774.0)));
+    assert_eq!(main[2], (9, Rect::new(720.0, 774.0, 480.0, 26.0)));
     assert_eq!(arrange(&[7], Preset::Main), Some(Node::Leaf(7)));
 }
 

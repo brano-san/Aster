@@ -1,5 +1,6 @@
 
 use crate::fonts::{self, FontFile, Pair};
+use aster_gfx::font_plan::FontPlan;
 use aster_gfx::hash::FxHashMap;
 use aster_gfx::text::{FontFamily, FontMetrics, FontStyle, GlyphBitmap, GlyphKey, ShapedGlyph, ShapedText, TextBackend};
 use harfrust::{Buffer, Direction, Feature, Script, ShapeOptions, ShapePlan, ShapePlanKey, ShaperFont, Tag};
@@ -132,6 +133,10 @@ pub struct LinuxText {
     pending_fallback: Option<PendingPair>,
     pending_mono: Option<PendingPair>,
     mono_weights: [u16; 2],
+    plan: FontPlan,
+    styles: [Option<u16>; 3],
+    range_faces: Vec<[Option<u16>; 4]>,
+    pending_configured: Option<mpsc::Receiver<fonts::ConfiguredFaces>>,
     font_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     icons: u16,
     fallback: Vec<FontFile>,
@@ -165,6 +170,10 @@ impl LinuxText {
             pending_fallback: None,
             pending_mono: None,
             mono_weights: [400, 700],
+            plan: FontPlan::default(),
+            styles: Default::default(),
+            range_faces: Vec::new(),
+            pending_configured: None,
             font_waker: None,
             icons: 0,
             fallback: Vec::new(),
@@ -259,7 +268,7 @@ impl LinuxText {
         let b = style.bold as usize;
         match style.family {
             FontFamily::Ui => self.ui[b],
-            FontFamily::Mono => self.mono[b],
+            FontFamily::Mono => FontPlan::style_index(style.bold, style.italic).and_then(|i| self.styles[i]).unwrap_or(self.mono[b]),
             FontFamily::Icons => self.icons,
         }
     }
@@ -300,11 +309,13 @@ impl LinuxText {
         }
     }
 
-    fn itemize(&mut self, text: &str, primary: u16, preferred: Option<u16>, bold: bool) {
+    fn itemize(&mut self, text: &str, primary: u16, preferred: Option<u16>, style: FontStyle) {
         self.runs.clear();
         let run = |start, end, face, level, script| Run { start, end, face, level, script, x: 0.0, width: 0.0, first: 0 };
         let face = &self.faces[primary as usize];
-        if text.bytes().all(|b| b < 128 && face.ascii & 1 << b != 0) {
+        let ranged = style.family == FontFamily::Mono && !self.range_faces.is_empty();
+        let style_index = usize::from(style.bold) + 2 * usize::from(style.italic);
+        if !ranged && text.bytes().all(|b| b < 128 && face.ascii & 1 << b != 0) {
             self.runs.push(run(0, text.len(), primary, Level::ltr(), None));
             return;
         }
@@ -316,9 +327,11 @@ impl LinuxText {
             let joins = |p: u16, faces: &[Face]| {
                 matches!(bidi_class(c), BidiClass::BN) || ('\u{FE00}'..='\u{FE0F}').contains(&c) || (matches!(bidi_class(c), BidiClass::NSM) && faces[p as usize].covers(c))
             };
-            let face = match prev {
-                Some(p) if joins(p, &self.faces) => p,
-                _ => self.face_for(primary, preferred, c, bold),
+            let ranged_face = ranged.then(|| self.plan.ranges_for(c).find_map(|i| self.range_faces.get(i)?[style_index].filter(|&f| self.faces[f as usize].covers(c)))).flatten();
+            let face = match (ranged_face, prev) {
+                (Some(f), _) => f,
+                (_, Some(p)) if joins(p, &self.faces) => p,
+                _ => self.face_for(primary, preferred, c, style.bold && style.family != FontFamily::Icons),
             };
             let script = match harfrust::unicode::script(c as u32) {
                 Script::COMMON | Script::INHERITED | Script::UNKNOWN => None,
@@ -420,12 +433,13 @@ impl TextBackend for LinuxText {
         }
         self.adopt();
         let primary = self.primary(style);
-        let primary = if style.italic { self.oblique(primary) } else { primary };
+        let native_style = style.family == FontFamily::Mono && FontPlan::style_index(style.bold, style.italic).and_then(|i| self.styles[i]).is_some();
+        let primary = if style.italic && !native_style { self.oblique(primary) } else { primary };
         let preferred = self.preferred.filter(|_| style.family == FontFamily::Mono).map(|p| {
             let f = p[style.bold as usize];
             if style.italic { self.oblique(f) } else { f }
         });
-        self.itemize(text, primary, preferred, style.bold && style.family != FontFamily::Icons);
+        self.itemize(text, primary, preferred, style);
         self.shape_runs(text, style);
         self.place(out);
     }
@@ -503,10 +517,18 @@ impl TextBackend for LinuxText {
         fonts::fonts().wait().fc.as_ref().map(|fc| fc.families(false)).unwrap_or_default()
     }
 
+    fn set_terminal_plan(&mut self, plan: &FontPlan) {
+        self.plan = plan.clone();
+    }
+
     fn set_mono_font(&mut self, name: &str, weights: [u16; 2]) -> bool {
         self.mono = self.default_mono;
         self.mono_weights = weights;
-        self.pending_mono = fonts::request_mono(name.to_owned(), weights, self.font_waker.clone());
+        self.styles = Default::default();
+        self.range_faces.clear();
+        self.pending_configured = if self.plan.styles.iter().all(String::is_empty) && self.plan.ranges.is_empty() { None }
+            else { fonts::request_configured(self.plan.clone(), weights, self.font_waker.clone()) };
+        self.pending_mono = fonts::request_mono(name.to_owned(), weights, fonts::fc_width(self.plan.stretch), self.font_waker.clone());
         self.pending_mono.is_some()
     }
 
@@ -522,12 +544,30 @@ impl TextBackend for LinuxText {
 
     fn poll_font_change(&mut self) -> bool {
         let mut changed = false;
+        if let Some(pending) = &self.pending_configured {
+            match pending.try_recv() {
+                Ok(faces) => {
+                    let mut load = |font: Option<fonts::MappedFont>, i: usize| {
+                        let (data, index) = font?;
+                        self.load_styled(data, index, false, false, Some(self.mono_weights[i & 1]))
+                    };
+                    let styles = std::array::from_fn(|i| load(faces.styles[i], i + 1));
+                    let ranges = faces.ranges.iter().map(|faces| std::array::from_fn(|i| load(faces[i], i))).collect();
+                    self.styles = styles;
+                    self.range_faces = ranges;
+                    self.pending_configured = None;
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.pending_configured = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(result) = take_mapped_pair(&mut self.pending_fallback) {
             self.preferred = result.and_then(|[(normal, i), (bold, j)]| {
                 let synthetic = i == j && std::ptr::eq(normal, bold);
                 Some([self.load(normal, i, false)?, self.load(bold, j, synthetic)?])
             });
-            changed = self.preferred.is_some();
+            changed |= self.preferred.is_some();
         }
         if let Some([(normal, i), (bold, j)]) = take_mapped_pair(&mut self.pending_mono).flatten() {
             let [regular, heavy] = self.mono_weights;

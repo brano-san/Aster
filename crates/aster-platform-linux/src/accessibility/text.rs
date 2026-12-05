@@ -144,6 +144,14 @@ impl AccessibleText {
         self.get_attributes(offset)
     }
 
+    fn scroll_substring_to(&self, start_offset: i32, end_offset: i32, scroll_type: u32) -> bool {
+        if start_offset < 0 || end_offset < start_offset || scroll_type > 6 { return false; }
+        let top = match scroll_type { 0 | 2 => Some(true), 1 | 3 => Some(false), _ => None };
+        let offset = if top == Some(false) { (end_offset - 1).max(start_offset) } else { start_offset } as usize;
+        self.0.apply(|node| (node.role == Role::Terminal && offset <= node.text.as_ref()?.value.chars().count())
+            .then_some(Action::RevealText { node: node.id, offset, top }))
+    }
+
     fn get_default_attributes(&self) -> HashMap<String, String> {
         HashMap::new()
     }

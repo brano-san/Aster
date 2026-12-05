@@ -105,7 +105,9 @@ impl App {
         self.dirty = true;
     }
 
-    pub(crate) fn open_command_in_tab(&mut self, pane: PaneId, value: &str) {
+    pub(crate) fn open_command_in_tab(&mut self, pane: PaneId, value: &str) { self.open_command_view(pane, value, false); }
+
+    pub(crate) fn open_command_view(&mut self, pane: PaneId, value: &str, split: bool) {
         let Some(id) = value.parse::<u64>().ok() else { return };
         let Some(terminal) = self.terminal(pane) else { return };
         let (entry, output) = {
@@ -117,17 +119,67 @@ impl App {
         };
         let title = if entry.command.trim().is_empty() { tf("Command {number}", &[("number", &id.to_string())]) } else { entry.command.split_whitespace().collect::<Vec<_>>().join(" ") };
         self.overlay = None;
-        self.open_viewer_tab(title, &output);
+        self.open_view(title, &output, split.then_some(pane));
     }
 
-    pub(crate) fn open_buffer_in_tab(&mut self) {
+    pub fn open_welcome(&mut self) {
+        use crate::keymap::Action;
+        let mut lines = vec![t("Welcome to Aster").to_owned(), String::new()];
+        for action in [Action::CommandSelector, Action::NewTab, Action::ProfileSelector, Action::SplitRight, Action::SplitBottom, Action::Settings, Action::Search] {
+            lines.push(tf("{action} — {keys}", &[("action", &action.label()), ("keys", &self.shortcut_text(action))]));
+        }
+        lines.push(String::new());
+        if let Some(path) = self.config_path.as_deref() {
+            let path: String = path.chars().filter(|c| !c.is_control()).collect();
+            lines.push(tf("Configuration file: {path}", &[("path", &path)]));
+        }
+        lines.push(t("Choose Open settings in the command selector to customize Aster.").to_owned());
+        let focus = self.focused_pane();
+        self.open_viewer_tab(t("Welcome").to_owned(), &lines.join("\n"));
+        if let Some(index) = self.tabs.iter().position(|tab| Some(tab.focus) == focus) { self.activate(index); }
+    }
+
+    pub(crate) fn open_output_in_split(&mut self) {
+        if self.files.is_some() { return self.view_selected_in_split(); }
+        let Some(pane) = self.focused_pane() else { return };
+        if self.panes.get(&pane).is_some_and(|p| p.profile.viewer) && self.tabs[self.active].root == Node::Leaf(pane) {
+            let target = self.tabs.iter().enumerate().filter(|(i, tab)| *i != self.active && self.panes.contains_key(&tab.focus))
+                .min_by_key(|(_, tab)| self.mru.rank(tab.key)).map(|(_, tab)| tab.key);
+            if let Some(key) = target {
+                let moved = self.tabs.remove(self.active);
+                self.mru.remove(moved.key);
+                self.active = self.tabs.iter().position(|tab| tab.key == key).unwrap();
+                let tab = &mut self.tabs[self.active];
+                tab.root.split(tab.focus, crate::panes::Side::Right, pane);
+                tab.zoomed = None;
+                tab.focus = pane;
+                self.mru.visit(key);
+                self.dirty = true;
+                return;
+            }
+        }
+        if self.split_git_view(pane) { return; }
+        if let Some(view) = self.file_viewers.get(&pane) {
+            let (source, document, line) = (view.source.clone(), view.document.clone(), view.top + 1);
+            let id = self.open_view(source.name().to_owned(), "", Some(pane));
+            self.install_file_view(id, source, document, Some(line));
+            return;
+        }
+        self.open_buffer_view(Some(pane));
+    }
+
+    pub(crate) fn open_buffer_in_tab(&mut self) { self.open_buffer_view(None); }
+
+    fn open_buffer_view(&mut self, split: Option<PaneId>) {
         let Some(pane) = self.focused_pane() else { return };
         let Some(text) = self.terminal(pane).map(|terminal| terminal.lock().buffer_text()) else { return };
         let title = self.panes.get(&pane).map(|p| p.name.clone().or_else(|| p.title.clone()).unwrap_or_else(|| p.profile.name.clone())).unwrap_or_default();
-        self.open_viewer_tab(tf("Buffer of {title}", &[("title", &title)]), &text);
+        self.open_view(tf("Buffer of {title}", &[("title", &title)]), &text, split);
     }
 
-    pub(crate) fn open_viewer_tab(&mut self, title: String, text: &str) {
+    pub(crate) fn open_viewer_tab(&mut self, title: String, text: &str) { self.open_view(title, text, None); }
+
+    pub(crate) fn new_viewer(&mut self, title: String, text: &str) -> PaneId {
         let profile = Profile { id: "viewer".into(), name: title.clone(), private: true, viewer: true, hold: true, ..Profile::default() };
         let id = self.new_pane_in(profile, None);
         if let Some(pane) = self.panes.get_mut(&id) {
@@ -138,12 +190,27 @@ impl App {
             let mut terminal = pane.terminal.lock();
             terminal.feed(normalized.as_bytes());
         }
+        id
+    }
+
+    pub(crate) fn open_view(&mut self, title: String, text: &str, split: Option<PaneId>) -> PaneId {
+        let id = self.new_viewer(title, text);
+        if let Some(source) = split {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.root.contains(source)) {
+                tab.root.split(source, crate::panes::Side::Right, id);
+                tab.focus = id;
+                tab.zoomed = None;
+                self.dirty = true;
+                return id;
+            }
+        }
         let tab = Tab::new(Node::Leaf(id), id);
         let at = self.tab_insert_index(false);
         self.tabs.insert(at, tab);
         self.active = at;
         self.mru.visit(self.tabs[at].key);
         self.dirty = true;
+        id
     }
 
     pub(crate) fn open_private_tab(&mut self) {
@@ -162,7 +229,7 @@ impl App {
         }
     }
 
-    fn output_notice(&mut self, message: &str) {
+    pub(crate) fn output_notice(&mut self, message: &str) {
         self.tab_toast = Some(Toast::new(message.to_owned(), self.clock(), TOAST, false));
         self.dirty = true;
     }

@@ -11,6 +11,12 @@ pub(crate) struct CopyMode {
     pub kind: Option<SelectionType>,
 }
 
+#[derive(Default)]
+pub(crate) struct CopySearch {
+    pub prompt: Option<(bool, String)>,
+    last: Option<(bool, String)>,
+}
+
 fn word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -78,12 +84,14 @@ impl App {
             (cursor.line as i32 - terminal.display_offset() as i32, cursor.col)
         };
         self.cancel_quick_selection();
+        self.copy_search = CopySearch::default();
         self.copy_mode = Some(CopyMode { pane, line, col, kind: None });
         self.dirty = true;
     }
 
     pub(crate) fn stop_copy_mode(&mut self, clear: bool) {
         let Some(mode) = self.copy_mode.take() else { return };
+        self.copy_search = CopySearch::default();
         if clear {
             if let Some(terminal) = self.terminal(mode.pane) {
                 terminal.lock().clear_selection();
@@ -159,9 +167,35 @@ impl App {
         }
     }
 
+    fn copy_mode_repeat(&mut self, opposite: bool) {
+        let Some((backwards, query)) = self.copy_search.last.clone() else { return };
+        self.copy_mode_move(|term, line, col| term.selection_search(&query, line, col, backwards ^ opposite)
+            .map_or((line, col), |p| (p.line.0, p.column.0)));
+    }
+
     pub(crate) fn copy_mode_key(&mut self, key: Key, mods: Mods) -> bool {
         if !self.copy_mode_active() {
             return false;
+        }
+        if let Some((_, query)) = &mut self.copy_search.prompt {
+            match key {
+                Key::Escape => self.copy_search.prompt = None,
+                Key::Enter => {
+                    if let Some((backwards, text)) = self.copy_search.prompt.take() {
+                        if !text.is_empty() {
+                            self.copy_search.last = Some((backwards, text));
+                        } else if let Some((direction, _)) = &mut self.copy_search.last {
+                            *direction = backwards;
+                        }
+                        self.copy_mode_repeat(false);
+                    }
+                }
+                Key::Backspace => { query.pop(); }
+                _ => {}
+            }
+            self.swallow_control = true;
+            self.dirty = true;
+            return true;
         }
         match key {
             Key::Escape => self.stop_copy_mode(true),
@@ -190,6 +224,11 @@ impl App {
         if !self.copy_mode_active() {
             return false;
         }
+        if let Some((_, query)) = &mut self.copy_search.prompt {
+            if !c.is_control() { query.push(c); }
+            self.dirty = true;
+            return true;
+        }
         match c {
             'h' => self.copy_mode_move(|_, line, col| (line, col.saturating_sub(1))),
             'l' => self.copy_mode_move(|_, line, col| (line, col + 1)),
@@ -197,6 +236,10 @@ impl App {
             'j' => self.copy_mode_move(|_, line, col| (line + 1, col)),
             'w' => self.copy_mode_move(next_word),
             'b' => self.copy_mode_move(previous_word),
+            '%' => self.copy_mode_move(|t, line, col| t.matching_bracket(Point::new(Line(line), Column(col)))
+                .map_or((line, col), |p| (p.line.0, p.column.0))),
+            'e' | 'E' => self.copy_mode_move(|t, line, col| t.word_end(Point::new(Line(line), Column(col)), c == 'E')
+                .map_or((line, col), |p| (p.line.0, p.column.0))),
             '0' | '^' => self.copy_mode_move(|_, line, _| (line, 0)),
             '$' => self.copy_mode_move(|t, line, _| (line, line_end(t, line))),
             'g' => self.copy_mode_move(|t, _, _| (t.buffer_lines().0, 0)),
@@ -207,10 +250,11 @@ impl App {
             'V' => self.copy_mode_select(SelectionType::Lines),
             'y' => self.copy_mode_yank(),
             'q' => self.stop_copy_mode(true),
-            '/' => {
-                self.stop_copy_mode(false);
-                self.run(crate::keymap::Action::Search);
+            '/' | '?' => {
+                self.copy_search.prompt = Some((c == '?', String::new()));
+                self.dirty = true;
             }
+            'n' | 'N' => self.copy_mode_repeat(c == 'N'),
             _ => {}
         }
         true

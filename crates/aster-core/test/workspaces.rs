@@ -1,0 +1,115 @@
+use super::*;
+use crate::config::Config;
+use crate::input::Key;
+use crate::profile::Profile;
+use std::sync::Arc;
+
+fn app() -> App {
+    App::new(Config::default(), vec![Profile::new("shell", "Shell", "shell", &[])], true, None, Arc::new(|| {}))
+}
+
+#[test]
+fn workspace_ranking_uses_root_components_then_recent_visits() {
+    let mut a = app();
+    a.submit_workspace_name(false, "Tools");
+    a.workspace_info.root = Some("/project".into());
+    a.submit_workspace_name(false, "Build");
+    a.workspace_info.root = Some("/project/build".into());
+    a.submit_workspace_name(false, "Other");
+    a.open_default_tab();
+    a.focused_terminal().unwrap().lock().set_cwd(Some("/project/build/src".into()));
+    let labels = |a: &App| a.workspace_picks().into_iter().map(|p| p.label).collect::<Vec<_>>();
+    assert_eq!(&labels(&a)[..3], ["Build", "Tools", "Other"]);
+    a.focused_terminal().unwrap().lock().set_cwd(Some("/project-copy".into()));
+    assert_eq!(&labels(&a)[..3], ["Other", "Build", "Tools"]);
+    let state = a.snapshot();
+    let mut restored = app();
+    restored.restore(&state);
+    assert_eq!(restored.workspace_info, a.workspace_info);
+    assert_eq!(restored.workspaces[0].info, a.workspaces[0].info);
+}
+
+#[test]
+fn sidebar_edits_the_other_workspace_and_restores_its_pin_note_and_default_profile() {
+    use crate::{keymap::Action, workspace_panel::Id};
+    let mut a = app();
+    let extra = Profile::new("other", "Other shell", "other", &[]);
+    a.profiles.push(extra.clone());
+    a.open_default_tab();
+    let first = a.focused_pane().unwrap();
+    a.submit_workspace_name(false, "Tools");
+    let id = Id(None);
+    a.workspace_action(id.clone(), Action::PinWorkspace);
+    a.workspace_action(id.clone(), Action::WorkspaceProfile);
+    a.choose(OverlayKind::WorkspaceProfile, extra.id.clone());
+    a.workspace_action(id.clone(), Action::WorkspaceColor);
+    a.choose(OverlayKind::WorkspaceColor, "#57AB5A".into());
+    a.workspace_info_mut(&id).unwrap().note = "First line\nSecond line".into();
+    assert_eq!(a.workspace.as_deref(), Some("Tools"));
+    assert!(a.workspace_rows()[0].pinned);
+    assert_eq!(a.workspace_rows()[0].color, Some(0x57ab5a));
+    assert!(a.workspace_picks().iter().any(|r| r.note == "First line"));
+    let state = a.snapshot();
+    let mut b = app();
+    b.profiles.push(extra.clone());
+    b.restore(&state);
+    assert!(b.workspaces.iter().any(|w| w.info.pinned && w.info.note.ends_with("Second line")));
+    assert!(a.activate_workspace_for_pane(first));
+    a.open_default_tab();
+    assert_eq!(a.panes[&a.focused_pane().unwrap()].source_profile.id, extra.id);
+}
+
+#[test]
+fn workspace_suggestion_requires_a_new_git_root_and_keeps_its_live_tab() {
+    let mut a = app();
+    a.submit_workspace_name(false, "Tools");
+    a.open_default_tab();
+    a.workspace_info.root = Some("/other".into());
+    let pane = a.focused_pane().unwrap();
+    let root = "/projects/workspace-offer-fixture";
+    a.workspace_root_resolved(pane, "/projects/workspace-offer-fixture/src", root);
+    assert!(!a.tab_toast.as_ref().is_some_and(|t| t.workspace.is_some()));
+    a.workspace_root_resolved(pane, root, root);
+    let toast = a.tab_toast.as_mut().unwrap();
+    assert!(toast.workspace.is_some());
+    toast.button = aster_gfx::render::Rect::new(0.0, 0.0, 20.0, 20.0);
+    assert!(a.accept_workspace_offer(5.0, 5.0));
+    assert_eq!(a.workspace.as_deref(), Some("workspace-offer-fixture"));
+    assert_eq!(a.workspace_info.root.as_deref(), Some(root));
+    assert_eq!(a.focused_pane(), Some(pane));
+    a.workspace_root_resolved(pane, root, root);
+    assert!(!a.tab_toast.as_ref().is_some_and(|t| t.workspace.is_some()));
+}
+
+#[test]
+fn workspace_color_maximizes_minimum_distance_to_used_hues() {
+    let used = [0xff0000, 0x0080ff];
+    let chosen = workspace_color(&used);
+    let distance = |color| used.iter().map(|other| {
+        let diff = (hue(color) - hue(*other)).abs();
+        diff.min(360.0 - diff)
+    }).fold(360.0, f32::min);
+    for candidate in crate::app::TAB_COLORS.iter().skip(1) {
+        let color = u32::from_str_radix(&candidate.1[1..], 16).unwrap();
+        assert!(distance(chosen) >= distance(color));
+    }
+}
+
+#[test]
+fn workspace_deletion_refuses_active_and_closes_sessions_only_after_confirmation() {
+    let mut a = app();
+    a.open_default_tab();
+    let original = a.focused_pane().unwrap();
+    a.submit_workspace_name(false, "Other");
+    a.request_workspace_delete("");
+    assert!(a.close_confirm.is_none());
+    assert!(a.tab_toast.is_some());
+    a.request_workspace_delete("0");
+    a.close_key(Key::Escape);
+    assert!(a.panes.contains_key(&original));
+    a.request_workspace_delete("0");
+    a.close_key(Key::Left);
+    a.close_key(Key::Enter);
+    assert!(!a.panes.contains_key(&original));
+    assert!(a.workspaces.is_empty());
+}

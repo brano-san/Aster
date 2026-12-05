@@ -1,12 +1,24 @@
 mod indexed_colors;
+mod inspection;
+mod rewind;
+pub mod archive;
+pub mod bitmap;
+pub mod sixel;
+mod graphics;
+mod graphics_stream;
+pub mod multiplexer;
+pub mod matched_lines;
 mod command_handler;
 mod command_marks;
 pub mod buffer_text;
+pub mod protected_output;
 pub mod fixture;
 mod osc;
 mod palette;
+mod selection_motion;
 pub mod schemes;
 pub mod search;
+pub mod search_index;
 
 pub use alacritty_terminal::grid::Scroll;
 pub use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -15,7 +27,7 @@ pub use alacritty_terminal::sync::FairMutex;
 pub use alacritty_terminal::term::cell::{Cell, Flags};
 pub use alacritty_terminal::term::TermMode;
 pub use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
-pub use command_marks::CommandSummary;
+pub use command_marks::{CommandSummary, CommandTiming, CompletedCommand};
 pub use osc::{Progress, ProgressState};
 pub use palette::Palette;
 pub use search::{SearchOverview, SearchStatus, VisibleMatch};
@@ -36,6 +48,8 @@ pub enum VtEvent {
     ResetTitle,
     Bell,
     Clipboard(String),
+    CommandRecorded(Box<CompletedCommand>),
+    Control(multiplexer::Event),
     CommandStarted { output_seq: u64 },
     CommandFinished { code: Option<i32>, output_seq: u64 },
 }
@@ -111,6 +125,8 @@ impl Default for Options {
     }
 }
 
+pub type OutputObserver = Box<dyn FnMut(&[u8]) -> bool + Send + Sync>;
+
 pub struct Terminal {
     term: Term<Listener>,
     parser: Processor<StdSyncHandler>,
@@ -123,6 +139,7 @@ pub struct Terminal {
     sniffer: osc::Sniffer,
     marks: command_marks::Marks,
     deferred_marks: command_handler::DeferredMarks,
+    keyboard: command_handler::KeyboardStacks,
     scroll_region: std::ops::Range<i32>,
     cwd: Option<String>,
     cwd_reported: bool,
@@ -131,6 +148,17 @@ pub struct Terminal {
     options: Options,
     listener: Listener,
     recording: Option<fixture::Recording>,
+    announcements: Option<std::collections::VecDeque<char>>,
+    output_observer: Option<OutputObserver>,
+    inspection: Option<Box<inspection::Inspection>>,
+    rewind: rewind::Ring,
+    archive: archive::Archive,
+    graphics: graphics::Graphics,
+    row_generations: Vec<u64>,
+    graphics_stream: graphics_stream::Stream,
+    pub multiplexer_integration: bool,
+    matched_lines: Option<Box<matched_lines::Monitor>>,
+    protected_output: Option<Box<protected_output::ProtectedOutput>>,
 }
 
 pub struct VisibleCell<'a> {
@@ -155,11 +183,14 @@ impl Terminal {
     pub fn new(size: Size, options: Options, sink: Sink) -> Self {
         let cell = Arc::new(AtomicU32::new(0));
         let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default() };
-        Self { term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, progress: None, sniffer: osc::Sniffer::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, search: None, selection_from_buffer_match: false, options, listener, recording: None }
+        Self { term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, progress: None, sniffer: osc::Sniffer::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, search: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), row_generations: Vec::new(), graphics_stream: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
     }
 
     pub fn blank_for_replay(&self, size: Size) -> Self {
         let mut fresh = Self::new(size, self.options.clone(), self.listener.sink.clone());
+        fresh.graphics.cap = self.graphics.cap;
+        fresh.multiplexer_integration = self.multiplexer_integration;
+        fresh.cell.store(self.cell.load(Ordering::Relaxed), Ordering::Relaxed);
         fresh.cwd.clone_from(&self.cwd);
         fresh.cwd_reported = self.cwd_reported;
         if self.recording.is_some() { fresh.enable_fixture_recording(); }
@@ -182,8 +213,14 @@ impl Terminal {
         fresh.term.is_focused = self.term.is_focused;
         fresh.cell.store(self.cell.load(Ordering::Relaxed), Ordering::Relaxed);
         fresh.title.clone_from(&self.title);
+        fresh.marks.record_commands = self.marks.record_commands;
         fresh.seq = self.seq.wrapping_add(1);
         fresh.output_seq = self.output_seq.wrapping_add(1);
+        fresh.archive = std::mem::take(&mut self.archive);
+        fresh.protected_output = self.protected_output.take();
+        fresh.inspection = self.inspection.take();
+        fresh.matched_lines = self.matched_lines.take();
+        if let Some(monitor) = &mut fresh.matched_lines { monitor.screen_changed(); }
         fresh.search = self.search.take();
         if let Some(found) = fresh.search.as_mut() { found.reset_index(); }
         *self = fresh;
@@ -207,17 +244,32 @@ impl Terminal {
         grid.saved_cursor = grid.cursor.clone();
         std::mem::swap(fresh.term.grid_mut(), grid);
         fresh.term.grid_mut().update_history(fresh.options.scrollback);
+        fresh.multiplexer_integration = self.multiplexer_integration;
+        fresh.graphics = std::mem::take(&mut self.graphics);
+        fresh.graphics.clear(true);
         fresh.marks = self.marks.new_session();
         fresh.recording = self.recording.take();
         fresh.marks.retain_history(fresh.history(), fresh.size.rows);
         fresh.cwd = cwd;
         fresh.seq = self.seq.wrapping_add(1);
         fresh.output_seq = self.output_seq;
+        fresh.archive = std::mem::take(&mut self.archive);
+        fresh.protected_output = self.protected_output.take();
+        fresh.inspection = self.inspection.take();
+        fresh.matched_lines = self.matched_lines.take();
+        if let Some(monitor) = &mut fresh.matched_lines { monitor.screen_changed(); }
         fresh.search = self.search.take();
         if let Some(found) = fresh.search.as_mut() {
             found.reset_index();
         }
         fresh
+    }
+
+    fn refresh_command_scope(&mut self) {
+        if let Some(id) = self.search.as_ref().and_then(|s| s.command) {
+            let bounds = self.search_command_bounds(id);
+            if let Some(search) = &mut self.search { search.set_scope(bounds); }
+        }
     }
 
     pub fn set_search(&mut self, query: &str, options: search::SearchOptions) -> Result<(), String> {
@@ -238,6 +290,7 @@ impl Terminal {
     }
 
     pub fn search_step(&mut self, older: bool) -> bool {
+        self.refresh_command_scope();
         let Some(found) = self.search.as_mut() else { return false };
         found.refresh(&self.term);
         let Some(point) = found.step(older) else { return false };
@@ -248,18 +301,21 @@ impl Terminal {
     }
 
     pub fn search_status(&mut self) -> Option<SearchStatus> {
+        self.refresh_command_scope();
         let found = self.search.as_mut()?;
         found.refresh(&self.term);
         Some(found.status())
     }
 
     pub fn visible_matches(&mut self) -> Vec<VisibleMatch> {
+        self.refresh_command_scope();
         let Some(found) = self.search.as_mut() else { return Vec::new() };
         found.refresh(&self.term);
         found.visible(self.term.grid().display_offset(), self.size.rows, self.size.cols)
     }
 
     pub fn search_overview(&mut self) -> Option<SearchOverview> {
+        self.refresh_command_scope();
         let found = self.search.as_mut()?;
         found.refresh(&self.term);
         let grid = self.term.grid();
@@ -267,6 +323,7 @@ impl Terminal {
     }
 
     pub fn search_jump_to_row(&mut self, row: usize) -> bool {
+        self.refresh_command_scope();
         let Some(found) = self.search.as_mut() else { return false };
         found.refresh(&self.term);
         let grid = self.term.grid();
@@ -282,6 +339,7 @@ impl Terminal {
     }
 
     pub fn search_marks(&mut self) -> Vec<(f32, bool)> {
+        self.refresh_command_scope();
         let Some(found) = self.search.as_mut() else { return Vec::new() };
         found.refresh(&self.term);
         found.marks(self.term.grid().history_size(), self.size.rows)
@@ -345,6 +403,7 @@ impl Terminal {
                 recording.push(fixture::Step::Options { options: options.clone() });
             }
         }
+        self.archive.evicted(&self.term, self.history().saturating_sub(options.scrollback), self.protected_output.as_deref());
         self.term.set_options(config(&options));
         let primary_history = if self.mode().contains(TermMode::ALT_SCREEN) { options.scrollback } else { self.history() };
         self.marks.retain_history(primary_history, self.size.rows);
@@ -355,20 +414,62 @@ impl Terminal {
         self.feed_inner(bytes, false);
     }
 
-    fn feed_inner(&mut self, bytes: &[u8], saved: bool) {
-        if let Some(recording) = &mut self.recording { recording.output(bytes, saved); }
-        let anchor = self.search.as_ref().map(|_| search::Search::anchor(&self.term, self.options.scrollback));
+    pub fn diagnostic_text(&self, text: &str) -> String {
+        self.protected_output.as_ref().map_or_else(|| text.to_owned(), |p| p.clean_text(text))
+    }
+
+    pub fn protect_input(&mut self, bytes: &[u8]) {
+        self.protected_output.get_or_insert_with(Default::default).protect(bytes);
+        if let Some(recording) = &mut self.recording { recording.output(b"<secret>", false); }
+        self.inspection_secret_input();
+    }
+
+    pub fn feed_session_output<'a>(&mut self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        self.feed_inner(bytes, false)
+    }
+
+    fn feed_inner<'a>(&mut self, bytes: &'a [u8], saved: bool) -> std::borrow::Cow<'a, [u8]> {
+        if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(std::time::Instant::now()); }
+        let diagnostic = match &mut self.protected_output {
+            Some(filter) => std::borrow::Cow::Owned(filter.filter(bytes)),
+            None => std::borrow::Cow::Borrowed(bytes),
+        };
+        if !saved && self.output_observer.as_mut().is_some_and(|observer| observer(&diagnostic)) { self.output_observer = None; }
+        if let Some(recording) = &mut self.recording { recording.output(&diagnostic, saved); }
+        if let Some(trace) = &mut self.inspection { trace.output(&diagnostic); }
+        let anchor = self.search.as_ref().filter(|s| !s.building).map(|_| search::Search::anchor(&self.term, self.options.scrollback));
+        let output_seq = self.output_seq.wrapping_add(1);
+        let mut stream = std::mem::take(&mut self.graphics_stream);
+        stream.feed(bytes, self.graphics.cap > 0, self.multiplexer_integration, |part| match part {
+            graphics_stream::Part::Text(text) => self.parse_text(text,saved,output_seq),
+            graphics_stream::Part::Image(kind,prefix,data) => self.receive_image(kind,prefix,data,saved,output_seq),
+            graphics_stream::Part::Query(kind) => self.image_query(kind),
+            graphics_stream::Part::Control(event) => if !saved && !self.listener.replaying.load(Ordering::Relaxed) { (self.listener.sink)(VtEvent::Control(event)); },
+        });
+        self.graphics_stream = stream;
+        if let (Some(found), Some(anchor)) = (self.search.as_mut(), anchor) { found.after_feed(&self.term, anchor); }
+        self.output_seq = output_seq;
+        self.bump();
+        if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(std::time::Instant::now()); }
+        diagnostic
+    }
+
+    fn parse_text(&mut self, bytes: &[u8], saved: bool, output_seq: u64) {
         let (cwd, progress) = (&mut self.cwd, &mut self.progress);
         let cwd_reported = &mut self.cwd_reported;
-        let output_seq = self.output_seq.wrapping_add(1);
         let notify = !self.listener.replaying.load(Ordering::Relaxed);
         let mut handler = command_handler::HandlerWithMarks {
-            term: &mut self.term, marks: &mut self.marks, region: &mut self.scroll_region,
-            deferred: &mut self.deferred_marks, listener: &self.listener, output_seq,
+            term: &mut self.term, graphics: &mut self.graphics, archive: &mut self.archive, scrollback: self.options.scrollback, rewind: &mut self.rewind, marks: &mut self.marks, region: &mut self.scroll_region,
+            deferred: &mut self.deferred_marks, listener: &self.listener, output_seq, announcements: self.announcements.as_mut().filter(|_| notify), keyboard: &mut self.keyboard, inspection: self.inspection.as_deref_mut(), matched: self.matched_lines.as_deref_mut().filter(|_| notify), protected: self.protected_output.as_deref(),
         };
         let parser = &mut self.parser;
         let mut consumed = 0;
         self.sniffer.feed(bytes, |end, payload| {
+            if handler.inspection.is_some() {
+                parser.advance(&mut handler, &bytes[consumed..end]);
+                consumed = end;
+                if let Some(trace) = &mut handler.inspection { trace.osc(payload, handler.protected); }
+            }
             if let Some(dir) = osc::cwd(payload) {
                 *cwd = Some(dir);
                 *cwd_reported = true;
@@ -383,19 +484,16 @@ impl Terminal {
                 parser.advance(&mut handler, &bytes[consumed..end]);
                 consumed = end;
                 if parser.sync_bytes_count() == 0 {
-                    handler.command_mark(mark, notify);
+                    handler.command_mark(mark, notify, cwd.as_deref());
                 } else {
-                    let dispatch = handler.defer_command_mark(mark, notify);
+                    let dispatch = handler.defer_command_mark(mark, notify, cwd.as_deref());
                     parser.advance(&mut handler, &dispatch);
                 }
             }
         });
         parser.advance(&mut handler, &bytes[consumed..]);
-        if let (Some(found), Some(anchor)) = (self.search.as_mut(), anchor) {
-            found.after_feed(&self.term, anchor);
-        }
-        self.output_seq = output_seq;
-        self.bump();
+        handler.observe_line(false);
+
     }
 
     fn bump(&mut self) {
@@ -405,6 +503,16 @@ impl Terminal {
     pub fn seq(&self) -> u64 {
         self.seq
     }
+
+    pub fn announce_lines(&mut self, enabled: bool) { self.announcements = enabled.then(Default::default); }
+
+    pub fn has_announcement(&self) -> bool { self.announcements.as_ref().is_some_and(|q| !q.is_empty()) }
+
+    pub fn take_announcement(&mut self) -> String { self.announcements.as_mut().map_or_else(String::new, |q| q.drain(..).collect()) }
+
+    pub fn set_output_observer(&mut self, observer: Option<OutputObserver>) { self.output_observer = observer; }
+
+    pub fn prompt_serial(&self) -> u64 { self.marks.prompt_serial }
 
     pub fn output_seq(&self) -> u64 {
         self.output_seq
@@ -420,11 +528,24 @@ impl Terminal {
 
     pub fn resize(&mut self, size: Size) {
         if size != self.size {
+            if let Some(trace) = &mut self.inspection { trace.event(format!("resize {} × {}", size.cols, size.rows)); }
             if let Some(recording) = &mut self.recording {
                 recording.push(fixture::Step::Resize { size });
             }
+            let archive_resize = self.archive.enabled() && !self.mode().contains(TermMode::ALT_SCREEN);
+            if archive_resize {
+                let bound = (self.history() + self.size.rows).saturating_mul(self.size.cols.div_ceil(size.cols) + 1);
+                self.term.grid_mut().update_history(bound.max(self.options.scrollback));
+            }
+            self.graphics.anchor_resize(&mut self.marks);
             self.size = size;
             self.marks.resize(&mut self.term, size, self.selection_from_buffer_match);
+            if archive_resize {
+                self.archive.evicted(&self.term, self.history().saturating_sub(self.options.scrollback), self.protected_output.as_deref());
+                self.term.grid_mut().update_history(self.options.scrollback);
+                self.marks.retain_history(self.history(), size.rows);
+            }
+            self.graphics.finish_resize(&mut self.marks,size.rows);
             self.scroll_region = 0..size.rows as i32;
             if let Some(found) = self.search.as_mut() {
                 found.reset_index();
@@ -481,6 +602,38 @@ impl Terminal {
         let shape = if visible { content.cursor.shape } else { CursorShape::Hidden };
         let wide = self.term.grid()[p].flags.contains(Flags::WIDE_CHAR);
         Cursor { line: line.max(0) as usize, col: p.column.0, shape, wide }
+    }
+
+    pub fn row_generations(&mut self) -> &[u64] {
+        use alacritty_terminal::term::TermDamage;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let fresh = NEXT.fetch_add(1,Ordering::Relaxed);
+        self.row_generations.resize(self.size.rows,fresh);
+        match self.term.damage() {
+            TermDamage::Full => self.row_generations.fill(fresh),
+            TermDamage::Partial(lines) => for line in lines { if let Some(slot) = self.row_generations.get_mut(line.line) { *slot = fresh; } },
+        }
+        self.term.reset_damage();
+        &self.row_generations
+    }
+
+    pub fn selected_columns(&self, line: usize) -> Option<(usize,usize)> {
+        let selection = self.term.selection.as_ref()?.to_range(&self.term)?;
+        let row = line as i32 - self.display_offset() as i32;
+        if !(selection.start.line.0..=selection.end.line.0).contains(&row) { return None; }
+        Some((if selection.is_block || row == selection.start.line.0 { selection.start.column.0 } else { 0 },
+            if selection.is_block || row == selection.end.line.0 { selection.end.column.0 } else { self.size.cols-1 }))
+    }
+
+    pub fn visible_row(&self, line: usize, mut f: impl FnMut(VisibleCell<'_>)) {
+        let row = Line(line as i32 - self.display_offset() as i32);
+        let selection = self.term.selection.as_ref().and_then(|s| s.to_range(&self.term));
+        let cells = &self.term.grid()[row];
+        for col in 0..self.size.cols {
+            let column = Column(col);
+            let selected = selection.is_some_and(|s| s.contains(Point::new(row,column)));
+            f(VisibleCell { line,col,cell: &cells[column],selected });
+        }
     }
 
     pub fn visible(&self, mut f: impl FnMut(VisibleCell<'_>)) {
@@ -579,6 +732,7 @@ impl Terminal {
     }
 
     pub fn clear_history(&mut self) {
+        self.archive.clear();
         if let Some(recording) = &mut self.recording {
             recording.push(fixture::Step::ClearHistory);
         }
@@ -647,6 +801,7 @@ impl Terminal {
         for line in self.term.topmost_line().0.max(-200)..0 {
             writeln!(dump, "{}", search::row_text(&self.term, line).trim_end()).unwrap();
         }
+        self.image_dump(&mut dump);
         dump.push_str("Screen:\n");
         dump.push_str(&self.screen_text());
         dump
@@ -655,6 +810,7 @@ impl Terminal {
 
 fn config(options: &Options) -> Config {
     Config {
+        kitty_keyboard: true,
         scrolling_history: options.scrollback,
         default_cursor_style: CursorStyle { shape: options.cursor, blinking: options.blink },
         semantic_escape_chars: options.word_separators.clone(),

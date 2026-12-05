@@ -1,4 +1,5 @@
 use crate::err;
+use aster_gfx::font_plan::FontPlan;
 use aster_gfx::hash::FxHashMap;
 use aster_gfx::text::{FontFamily, FontMetrics, FontStyle, GlyphBitmap, GlyphKey, ShapedGlyph, ShapedText, TextBackend};
 use aster_platform::PlatformError;
@@ -92,6 +93,23 @@ fn system_font_collection(factory: &IDWriteFactory2) -> Result<IDWriteFontCollec
     collection.ok_or_else(|| PlatformError::new(-1, "no system font collection"))
 }
 
+pub fn font_faces(name: &str) -> Option<Vec<aster_platform::FontFace>> {
+    if name.contains('\0') { return None; }
+    unsafe {
+        let factory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+        let collection = system_font_collection(&factory).ok()?;
+        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let (mut index, mut exists) = (0, BOOL(0));
+        collection.FindFamilyName(PCWSTR(wide.as_ptr()), &mut index, &mut exists).ok()?;
+        if !exists.as_bool() { return None; }
+        let family = collection.GetFontFamily(index).ok()?;
+        Some((0..family.GetFontCount()).filter_map(|i| {
+            let face = family.GetFont(i).ok()?;
+            Some(aster_platform::FontFace { weight: face.GetWeight().0 as u16, style: face.GetStyle().0 as u8, stretch: face.GetStretch().0 as u8 })
+        }).collect())
+    }
+}
+
 pub fn font_families(monospace: bool) -> Result<Vec<String>, PlatformError> {
     let factory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.map_err(err)?;
     let collection = system_font_collection(&factory)?;
@@ -119,6 +137,8 @@ fn collection_families(collection: &IDWriteFontCollection, monospace: bool, loca
     names
 }
 
+type RangeFaces = Option<(Vec<u16>, [Option<IDWriteFont>; 4])>;
+
 pub struct DWriteText {
     factory: IDWriteFactory2,
     collection: IDWriteFontCollection,
@@ -128,6 +148,9 @@ pub struct DWriteText {
     default_mono: PCWSTR,
     mono_family: Vec<u16>,
     mono_weights: [u16; 2],
+    plan: FontPlan,
+    styles: [Option<Vec<u16>>; 3],
+    range_faces: Vec<RangeFaces>,
     mono_symbol: Option<IDWriteFont>,
     fallback: Option<Fallback>,
     typography: [IDWriteTypography; 2],
@@ -171,6 +194,9 @@ impl DWriteText {
                 default_mono: mono_family,
                 mono_family: mono_family.as_wide().iter().copied().chain([0]).collect(),
                 mono_weights: [400, 700],
+                plan: FontPlan::default(),
+                styles: Default::default(),
+                range_faces: Vec::new(),
                 mono_symbol: None,
                 fallback: None,
                 typography,
@@ -191,6 +217,55 @@ impl DWriteText {
             FontFamily::Icons => self.icon_family,
             FontFamily::Mono => PCWSTR(self.mono_family.as_ptr()),
         }
+    }
+
+    fn styled_family(&self, family: FontFamily, bold: bool, italic: bool) -> PCWSTR {
+        if family == FontFamily::Mono {
+            if let Some(name) = FontPlan::style_index(bold, italic).and_then(|i| self.styles[i].as_ref()) {
+                return PCWSTR(name.as_ptr());
+            }
+        }
+        self.family(family)
+    }
+
+    fn stretch(&self, family: FontFamily) -> DWRITE_FONT_STRETCH {
+        if family == FontFamily::Mono { DWRITE_FONT_STRETCH(i32::from(self.plan.stretch)) } else { DWRITE_FONT_STRETCH_NORMAL }
+    }
+
+    fn configured_family(&self, name: &str) -> Option<Vec<u16>> {
+        if name.is_empty() || name.contains('\0') { return None; }
+        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+        self.has_family(PCWSTR(wide.as_ptr())).then_some(wide)
+    }
+
+    fn range_face(&self, name: &str) -> RangeFaces {
+        let wide = self.configured_family(name)?;
+        unsafe {
+            let (mut index, mut exists) = (0, BOOL(0));
+            self.collection.FindFamilyName(PCWSTR(wide.as_ptr()), &mut index, &mut exists).ok()?;
+            let family = self.collection.GetFontFamily(index).ok()?;
+            let faces = std::array::from_fn(|i| family.GetFirstMatchingFont(self.weight(FontFamily::Mono, i & 1 != 0), self.stretch(FontFamily::Mono), Self::slant(i & 2 != 0)).ok());
+            Some((wide, faces))
+        }
+    }
+
+    fn apply_ranges(&self, layout: &IDWriteTextLayout, text: &str, style: FontStyle) -> windows_core::Result<()> {
+        if self.range_faces.is_empty() { return Ok(()); }
+        let index = usize::from(style.bold) + 2 * usize::from(style.italic);
+        let mut start = 0;
+        for c in text.chars() {
+            let range = DWRITE_TEXT_RANGE { startPosition: start, length: c.len_utf16() as u32 };
+            start += range.length;
+            for i in self.plan.ranges_for(c) {
+                if let Some((name, faces)) = &self.range_faces[i] {
+                    if faces[index].as_ref().is_some_and(|f| unsafe { f.HasCharacter(c as u32) }.is_ok_and(|v| v.as_bool())) {
+                        unsafe { layout.SetFontFamilyName(PCWSTR(name.as_ptr()), range)?; }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn has_family(&self, name: PCWSTR) -> bool {
@@ -279,7 +354,7 @@ impl DWriteText {
         let f = unsafe {
             let f = self
                 .factory
-                .CreateTextFormat(self.family(style.family), &self.collection, self.weight(style.family, style.bold), Self::slant(style.italic), DWRITE_FONT_STRETCH_NORMAL, style.px().max(1.0), w!("en-us"))
+                .CreateTextFormat(self.styled_family(style.family, style.bold, style.italic), &self.collection, self.weight(style.family, style.bold), Self::slant(style.italic), self.stretch(style.family), style.px().max(1.0), w!("en-us"))
                 .ok()?;
             let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             if let Some(fallback) = self.fallback.as_ref().filter(|_| style.family == FontFamily::Mono) {
@@ -308,8 +383,8 @@ impl DWriteText {
         let m = unsafe {
             (|| {
                 let (mut i, mut exists) = (0u32, BOOL(0));
-                self.collection.FindFamilyName(self.family(family), &mut i, &mut exists).ok()?;
-                let font = self.collection.GetFontFamily(i).ok()?.GetFirstMatchingFont(self.weight(family, bold), DWRITE_FONT_STRETCH_NORMAL, Self::slant(italic)).ok()?;
+                self.collection.FindFamilyName(self.styled_family(family, bold, italic), &mut i, &mut exists).ok()?;
+                let font = self.collection.GetFontFamily(i).ok()?.GetFirstMatchingFont(self.weight(family, bold), self.stretch(family), Self::slant(italic)).ok()?;
                 let mut m = DWRITE_FONT_METRICS::default();
                 font.GetMetrics(&mut m);
                 Some(m)
@@ -321,8 +396,14 @@ impl DWriteText {
 }
 
 impl TextBackend for DWriteText {
+    fn set_terminal_plan(&mut self, plan: &FontPlan) {
+        self.styles = std::array::from_fn(|i| self.configured_family(&plan.styles[i]));
+        self.plan = plan.clone();
+    }
+
     fn set_mono_font(&mut self, name: &str, weights: [u16; 2]) -> bool {
         self.mono_weights = weights;
+        self.range_faces = self.plan.ranges.iter().map(|(_, _, name)| self.range_face(name)).collect();
         self.set_mono_family(name)
     }
 
@@ -376,7 +457,8 @@ impl TextBackend for DWriteText {
             let Ok(layout) = self.factory.CreateTextLayout(&self.wide, &format, 1.0e6, 1.0e6) else { return };
             if style.family == FontFamily::Mono {
                 let range = DWRITE_TEXT_RANGE { startPosition: 0, length: self.wide.len() as u32 };
-                if layout.SetTypography(&self.typography[style.ligatures as usize], range).is_err() || self.apply_symbol_fallback(&layout, text).is_err() {
+                let custom = FontPlan::style_index(style.bold, style.italic).and_then(|i| self.styles[i].as_ref()).is_some();
+                if layout.SetTypography(&self.typography[style.ligatures as usize], range).is_err() || (!custom && self.apply_symbol_fallback(&layout, text).is_err()) || self.apply_ranges(&layout, text, style).is_err() {
                     return;
                 }
             }

@@ -8,12 +8,34 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayKind {
     Commands,
+    Parameters,
+    MacroConfirm,
+    DownloadCollision(u64),
+    RenameSnippet,
+    DeleteSnippet,
+    TypeSecret(PaneId),
     Tabs,
     SessionSearch,
+    FindFile(PaneId),
+    Sessions,
+    SessionActions,
+    KillSession,
+    CrashRecovery,
+    CrashReport,
     Workspaces,
+    DeleteWorkspace,
+    WorkspaceProfile,
+    WorkspaceColor,
+    PaneWindows(PaneId),
+    ExtensionPermissions,
+    HttpsConflict,
     WorkspaceName { rename: bool },
     SnapshotName,
+    AllWindowsSnapshotName,
+    SnippetName,
     CommandHistory(PaneId),
+    Matches(PaneId),
+    SavedCommands(PaneId),
     CommandOutput(PaneId, u64),
     Profiles,
     TabProfiles,
@@ -22,6 +44,7 @@ pub enum OverlayKind {
     ProfileTemplates,
     ProfileIcons,
     Schemes,
+    ImportSchemes,
     TabColors,
     SerialSpeed(PaneId),
     SshKeys(u64),
@@ -34,7 +57,7 @@ impl OverlayKind {
     }
 
     pub(crate) fn scrolls_smoothly(self) -> bool {
-        self.is_profile_picker() || self.has_detail_rows() || matches!(self, Self::Commands | Self::Schemes | Self::Workspaces)
+        self.is_profile_picker() || self.has_detail_rows() || matches!(self, Self::Sessions | Self::Commands | Self::Schemes | Self::ImportSchemes | Self::Workspaces | Self::DeleteWorkspace)
     }
 
     pub(crate) fn searches_output(self) -> bool {
@@ -42,7 +65,7 @@ impl OverlayKind {
     }
 
     pub(crate) fn has_detail_rows(self) -> bool {
-        self.searches_output() || matches!(self, Self::CommandHistory(_))
+        self.searches_output() || matches!(self, Self::FindFile(_) | Self::CommandHistory(_) | Self::Matches(_) | Self::SavedCommands(_))
     }
 }
 
@@ -51,11 +74,14 @@ pub struct Pick {
     pub label: String,
     pub(crate) source_label: String,
     pub hint: String,
+    pub(crate) note: String,
     pub value: String,
     pub group: String,
     pub rank: u32,
     pub badge: String,
     pub tint: Option<u32>,
+    pub(crate) default_profile: bool,
+    pub(crate) disabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +94,16 @@ pub struct Overlay {
     pub selected: usize,
     pub scroll: usize,
     pub(crate) scroll_offset: Option<crate::overlay_list::Position>,
+    pub(crate) scheme_import: Option<std::sync::Arc<crate::scheme_transfer::ImportPreview>>,
+    pub(crate) workspace_target: Option<crate::workspace_panel::Id>,
+    pub(crate) finder: Option<crate::file_finder::Finder>,
+    pub(crate) history: Option<crate::command_history::HistorySearch>,
+    pub(crate) project: Option<crate::project_commands::Project>,
+    pub(crate) extension_grant: Option<crate::extensions::Grant>,
+    pub(crate) question: Option<String>,
+    pub(crate) parameters: Option<crate::parameters::Form>,
+    pub(crate) snippet_text: Option<String>,
+    pub(crate) profile_section: Option<crate::picker::ProfileSection>,
     quick_provider: Option<Provider>,
     quick_ssh: bool,
     base: usize,
@@ -97,7 +133,7 @@ impl Overlay {
 
     pub fn new(kind: OverlayKind, items: Vec<Pick>) -> Self {
         let base = items.len();
-        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), shown: Vec::new(), selected: 0, scroll: 0, scroll_offset: None, quick_provider: None, quick_ssh: false, base };
+        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), shown: Vec::new(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history: None, snippet_text: None, profile_section: None, quick_provider: None, quick_ssh: false, base };
         o.refilter();
         o
     }
@@ -122,15 +158,32 @@ impl Overlay {
         Self::new(OverlayKind::SerialSpeed(pane), SERIAL_SPEEDS.iter().copied().map(speed_pick).collect())
     }
 
-    pub fn placeholder(&self) -> &'static str {
+    pub fn placeholder(&self) -> &str {
         match self.kind {
+            OverlayKind::HttpsConflict => t("The remote configuration changed"),
+            OverlayKind::ExtensionPermissions | OverlayKind::MacroConfirm | OverlayKind::DownloadCollision(_) | OverlayKind::DeleteSnippet => self.question.as_deref().unwrap_or_default(),
+            OverlayKind::Parameters => t("Parameter value"),
             OverlayKind::Commands => t("Type a command"),
+            OverlayKind::TypeSecret(_) => t("Select a secret to type"),
             OverlayKind::Tabs => t("Find a tab"),
+            OverlayKind::FindFile(_) => t("Find file or type > to search contents"),
             OverlayKind::SessionSearch => t("Find in open sessions"),
+            OverlayKind::Sessions => t("Sessions"),
+            OverlayKind::CrashRecovery => t("Start without extensions?"),
+            OverlayKind::CrashReport => t("Aster closed unexpectedly"),
+            OverlayKind::SessionActions => t("Session actions"),
+            OverlayKind::KillSession => self.question.as_deref().unwrap_or_default(),
             OverlayKind::Workspaces => t("Select a workspace"),
+            OverlayKind::PaneWindows(_) => t("Move pane to window"),
+            OverlayKind::WorkspaceProfile => t("Set workspace default profile"),
+            OverlayKind::WorkspaceColor => t("Set workspace color"),
+            OverlayKind::DeleteWorkspace => t("Select a workspace to delete"),
             OverlayKind::WorkspaceName { .. } => t("Enter a workspace name"),
-            OverlayKind::SnapshotName => crate::snapshots::name_placeholder(),
+            OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName => crate::snapshots::name_placeholder(),
+            OverlayKind::SnippetName | OverlayKind::RenameSnippet => t("Enter a snippet name"),
             OverlayKind::CommandHistory(_) => t("Find a command"),
+            OverlayKind::SavedCommands(_) => t("Search command history"),
+            OverlayKind::Matches(_) => t("Search collected matches"),
             OverlayKind::CommandOutput(..) => t("Find in this command’s output"),
             OverlayKind::Profiles => t("Select a profile or enter an address"),
             OverlayKind::TabProfiles => t("Select a profile for the new tab"),
@@ -138,6 +191,7 @@ impl Overlay {
             OverlayKind::ProfileCreate => t("Create"),
             OverlayKind::ProfileTemplates => t("Select a profile template"),
             OverlayKind::ProfileIcons => t("Search profile icons"),
+            OverlayKind::ImportSchemes => t("Filter color schemes to import"),
             OverlayKind::Schemes => t("Select a color scheme"),
             OverlayKind::TabColors => t("Select a tab color"),
             OverlayKind::SerialSpeed(_) => t("Select or enter the serial port speed"),
@@ -148,14 +202,39 @@ impl Overlay {
 
     fn refilter(&mut self) {
         self.scroll_offset = None;
+        if let Some(finder) = &mut self.finder {
+            if finder.edit(&self.query) { self.items.clear(); self.shown.clear(); self.selected = 0; self.scroll = 0; }
+            return;
+        }
+        if let Some(form) = &mut self.parameters {
+            let (active, rows) = form.edit(&self.query);
+            self.items = rows;
+            self.shown = (0..self.items.len()).map(|i| (i, Vec::new())).collect();
+            self.select(active);
+            return;
+        }
+        if let Some(history) = &self.history {
+            self.items = history.picks(&self.query);
+            self.shown = (0..self.items.len()).map(|i| (i, Vec::new())).collect();
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
         self.items.truncate(self.base);
-        if let Some(rename) = match self.kind { OverlayKind::WorkspaceName { rename } => Some(Some(rename)), OverlayKind::SnapshotName => Some(None), _ => None } {
+        if let Some(label) = match self.kind {
+            OverlayKind::WorkspaceName { rename: true } => Some(t("Rename workspace")),
+            OverlayKind::WorkspaceName { rename: false } => Some(t("Create workspace")),
+            OverlayKind::AllWindowsSnapshotName => Some(t("Save all windows as a snapshot")),
+            OverlayKind::SnapshotName => Some(t("Save window snapshot")),
+            OverlayKind::RenameSnippet => Some(t("Rename")),
+            OverlayKind::SnippetName => Some(t("Save snippet")),
+            _ => None,
+        } {
             let name = self.query.trim();
             self.shown.clear();
             self.selected = 0;
             self.scroll = 0;
             if !name.is_empty() {
-                let label = t(match rename { Some(true) => "Rename workspace", Some(false) => "Create workspace", None => "Save window snapshot" });
                 self.shown.push((self.items.len(), Vec::new()));
                 self.items.push(Pick { label: label.into(), value: name.into(), ..Pick::default() });
             }
@@ -204,8 +283,12 @@ impl Overlay {
             scored.sort_by(|a, b| items[a.1].rank.cmp(&items[b.1].rank).then(b.0.cmp(&a.0)).then(a.1.cmp(&b.1)));
         }
         self.shown = scored.into_iter().map(|(_, i, r)| (i, r)).collect();
+        if self.kind == OverlayKind::ImportSchemes && !self.items.is_empty() {
+            self.shown.retain(|(i, _)| *i != 0);
+            self.shown.insert(0, (0, Vec::new()));
+        }
         if profiles && self.kind != OverlayKind::TabProfiles {
-            if let Some((target, explicit)) = QuickTarget::parse(&self.query, self.quick_provider, self.quick_ssh) {
+            if let Some((target, explicit)) = QuickTarget::parse(&self.query, self.quick_provider, self.quick_ssh).filter(|(target, _)| self.profile_section.is_none_or(|s| s.matches_quick(target))) {
                 self.items.push(quick_pick(tf("Connect to {target}", &[("target", &target.label())]), target.provider_label(), format!("{QUICK}{}", target.value())));
                 let at = if explicit { 0 } else { self.shown.len() };
                 self.shown.insert(at, (self.items.len() - 1, Vec::new()));
@@ -231,11 +314,14 @@ impl Overlay {
     }
 
     pub fn insert(&mut self, text: &str) {
-        let limit = if self.kind.searches_output() {
+        if matches!(self.kind, OverlayKind::CrashRecovery | OverlayKind::CrashReport | OverlayKind::KillSession | OverlayKind::SessionActions | OverlayKind::MacroConfirm | OverlayKind::DownloadCollision(_) | OverlayKind::DeleteSnippet) { return; }
+        let limit = if self.kind.searches_output() || matches!(self.kind, OverlayKind::FindFile(_)) {
             Some(crate::search_sessions::MAX_QUERY_CHARS)
         } else if matches!(self.kind, OverlayKind::WorkspaceName { .. }) {
             Some(crate::workspaces::MAX_NAME_CHARS)
-        } else if self.kind == OverlayKind::SnapshotName {
+        } else if matches!(self.kind, OverlayKind::SnippetName | OverlayKind::Parameters | OverlayKind::RenameSnippet) {
+            Some(usize::MAX)
+        } else if matches!(self.kind, OverlayKind::SnapshotName | OverlayKind::AllWindowsSnapshotName) {
             Some(crate::snapshots::MAX_NAME_CHARS)
         } else {
             None

@@ -1,4 +1,5 @@
 use crate::app::{App, Effect};
+use aster_proto::download::Collision;
 use crate::input::{Key, Mods};
 use crate::panes::PaneId;
 use aster_gfx::render::Rect;
@@ -20,7 +21,8 @@ pub struct FileEntry {
 pub enum FileRequest {
     List { id: u64, paths: Vec<String> },
     OpenLink { id: u64, path: String },
-    Download { id: u64, remote: String },
+    Download { id: u64, remote: String, choice: Collision },
+    View { remote: String, preview: bool, target: Option<PaneId> },
     Upload { id: u64, local: PathBuf, dir: String },
     Mkdir(String),
     Remove { path: String, dir: bool },
@@ -37,6 +39,8 @@ pub enum FileReply {
     NavigationFailed { id: u64, error: String },
     Progress { id: u64, done: u64, total: u64 },
     Downloaded { id: u64, local: PathBuf },
+    Collision { id: u64, local: PathBuf, replaceable: bool },
+    Viewed { remote: String, target: Option<PaneId>, result: Result<std::sync::Arc<crate::file_viewer::Document>, String> },
     Uploaded { id: u64, remote: String },
     Changed { dir: String },
     Editing { id: u64, local: PathBuf },
@@ -47,6 +51,7 @@ pub enum FileReply {
 impl FileRequest {
     pub fn failure(&self, error: String) -> FileReply {
         match self {
+            Self::View { remote, target, .. } => FileReply::Viewed { remote: remote.clone(), target: *target, result: Err(error) },
             Self::List { id, .. } | Self::OpenLink { id, .. } => FileReply::NavigationFailed { id: *id, error },
             Self::Download { id, .. } | Self::Upload { id, .. } | Self::Edit { id, .. } | Self::Cancel(id) => FileReply::Failed { id: Some(*id), error },
             _ => FileReply::Failed { id: None, error },
@@ -78,6 +83,10 @@ pub struct Transfer {
     sample_at: Instant,
     sample_bytes: u64,
     cancel_pending: bool,
+    batch: Option<u64>,
+    download: Option<String>,
+    conflict: Option<(PathBuf, bool)>,
+    choice: Collision,
 }
 
 impl Transfer {
@@ -147,6 +156,8 @@ pub struct FilesPage {
     pub query: String,
     pub shown: Vec<usize>,
     pub selected: usize,
+    selection: Option<std::collections::BTreeSet<usize>>,
+    anchor: Option<usize>,
     pub scroll: f32,
     pub loading: bool,
     pub error: Option<String>,
@@ -216,7 +227,7 @@ pub fn date(secs: u64) -> String {
 
 impl FilesPage {
     pub fn new(pane: PaneId, host: String) -> Self {
-        Self { pane, host, path: String::new(), entries: Vec::new(), query: String::new(), shown: Vec::new(), selected: 0, scroll: 0.0, loading: true, error: None, prompt: None, crumb: None, pending: None, deferred_refresh: HashSet::new() }
+        Self { pane, host, path: String::new(), entries: Vec::new(), query: String::new(), shown: Vec::new(), selected: 0, selection: None, anchor: None, scroll: 0.0, loading: true, error: None, prompt: None, crumb: None, pending: None, deferred_refresh: HashSet::new() }
     }
 
     fn take_deferred_refresh(&mut self) -> Option<String> {
@@ -233,6 +244,8 @@ impl FilesPage {
         let q = self.query.to_lowercase();
         self.shown = (0..self.entries.len()).filter(|&i| q.is_empty() || self.entries[i].name.to_lowercase().contains(&q)).collect();
         self.selected = 0;
+        self.selection = None;
+        self.anchor = None;
         self.scroll = 0.0;
     }
 
@@ -249,12 +262,37 @@ impl FilesPage {
         self.with_up() && row == 0
     }
 
-    fn step(&mut self, delta: isize) {
+    pub(crate) fn selected_row(&self, row: usize) -> bool {
+        self.selection.as_ref().map_or(row == self.selected, |rows| rows.contains(&row))
+    }
+
+    fn select_row(&mut self, row: usize, mods: Mods) {
+        if mods.shift {
+            let anchor = *self.anchor.get_or_insert(self.selected);
+            let range = anchor.min(row)..=anchor.max(row);
+            if mods.ctrl { self.selection.get_or_insert_with(Default::default).extend(range); }
+            else { self.selection = Some(range.collect()); }
+        } else if mods.ctrl {
+            let rows = self.selection.get_or_insert_with(|| [self.selected].into_iter().collect());
+            if !rows.remove(&row) { rows.insert(row); }
+            self.anchor = Some(row);
+        } else {
+            self.selection = None;
+            self.anchor = Some(row);
+        }
+        self.selected = row;
+    }
+
+    fn selected_paths(&self) -> Vec<String> {
+        (0..self.rows()).filter(|row| self.selected_row(*row)).filter_map(|row| self.entry(row)).map(|e| join(&self.path, &e.name)).collect()
+    }
+
+    fn step(&mut self, delta: isize, mods: Mods) {
         let n = self.rows();
         if n == 0 {
             return;
         }
-        self.selected = (self.selected as isize + delta).clamp(0, n as isize - 1) as usize;
+        self.select_row((self.selected as isize + delta).clamp(0, n as isize - 1) as usize, mods);
     }
 }
 
@@ -529,6 +567,10 @@ impl App {
 
     fn transfer_action(&mut self, id: u64) {
         let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) else { return };
+        if t.conflict.is_some() {
+            self.resolve_download(id, Collision::Skip);
+            return;
+        }
         if t.active() {
             if t.cancel_pending { return; }
             t.cancel_pending = true;
@@ -627,8 +669,7 @@ impl App {
     }
 
     fn next_id(&mut self) -> u64 {
-        self.transfer_seq += 1;
-        self.transfer_seq
+        self.transfer_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn upload(&mut self, local: PathBuf) {
@@ -639,10 +680,43 @@ impl App {
         self.request(pane, FileRequest::Upload { id, local, dir });
     }
 
-    fn download_selected(&mut self) {
-        if let Some(e) = self.selected_entry() {
-            self.download(&e.name);
+    pub(crate) fn copy_remote_paths(&mut self) {
+        if let Some(paths) = self.files.as_ref().filter(|p| p.prompt.is_none()).map(FilesPage::selected_paths).filter(|paths| !paths.is_empty()) {
+            self.push(Effect::SetClipboard(paths.join("\n")));
         }
+    }
+
+    pub(crate) fn files_context_menu(&mut self, x: f32, y: f32) {
+        let Some(row) = self.files_geometry().filter(|g| g.list.contains(x, y)).and_then(|g| g.rows.into_iter().find(|(_, r)| r.contains(x, y))).map(|(row, _)| row) else { return };
+        let Some(page) = self.files.as_mut().filter(|p| p.prompt.is_none() && p.entry(row).is_some()) else { return };
+        if !page.selected_row(row) { page.select_row(row, Mods::NONE); }
+        self.open_file_path_menu(x, y);
+    }
+
+    pub(crate) fn request_remote_view(&mut self, pane: PaneId, remote: String) {
+        self.request(pane, FileRequest::View { remote, preview: false, target: None });
+    }
+
+    pub(crate) fn view_selected_file(&mut self) {
+        let Some(page) = &self.files else { return };
+        let Some(entry) = page.entry(page.selected).filter(|e| !e.dir) else { return };
+        self.request_remote_view(page.pane, join(&page.path, &entry.name));
+    }
+
+    pub(crate) fn view_selected_in_split(&mut self) {
+        let Some(page) = &self.files else { return };
+        let Some(entry) = page.entry(page.selected).filter(|e| !e.dir) else { return };
+        let (pane, remote, name) = (page.pane, join(&page.path, &entry.name), entry.name.clone());
+        self.close_files();
+        let target = self.open_view(name, "", Some(pane));
+        self.request(pane, FileRequest::View { remote, preview: false, target: Some(target) });
+    }
+
+    fn download_selected(&mut self) {
+        let Some(page) = self.files.as_ref() else { return };
+        let (pane, paths) = (page.pane, page.selected_paths());
+        let batch = (paths.len() > 1).then(|| self.next_id());
+        for path in paths { self.start_download(pane, path, batch); }
     }
 
     fn download(&mut self, name: &str) {
@@ -651,9 +725,69 @@ impl App {
     }
 
     fn download_from(&mut self, pane: PaneId, remote: String) {
+        self.start_download(pane, remote, None);
+    }
+
+    fn start_download(&mut self, pane: PaneId, remote: String, batch: Option<u64>) {
         let name = remote.rsplit('/').next().unwrap_or(&remote).to_owned();
         let id = self.new_transfer(pane, name, false, false, None);
-        self.request(pane, FileRequest::Download { id, remote });
+        let transfer = self.transfers.last_mut().unwrap();
+        transfer.batch = batch;
+        transfer.download = Some(remote.clone());
+        self.request(pane, FileRequest::Download { id, remote, choice: Collision::Ask });
+    }
+
+    pub(crate) fn show_download_conflict(&mut self) {
+        use crate::i18n::{t, tf};
+        use crate::overlay::{Overlay, OverlayKind, Pick};
+        if self.overlay.is_some() || self.close_confirm.is_some() || self.paste_confirm.is_some() { return; }
+        while let Some(transfer) = self.transfers.iter().find(|t| t.active() && t.conflict.is_some()) {
+            let (id, choice) = (transfer.id, transfer.choice);
+            let (path, replaceable) = transfer.conflict.as_ref().unwrap();
+            if choice != Collision::Ask && (choice != Collision::Overwrite || *replaceable) {
+                self.resolve_download(id, choice);
+                continue;
+            }
+            let pick = |label: &str, value: &str| Pick { label: label.to_owned(), value: value.to_owned(), ..Pick::default() };
+            let mut rows = vec![pick(t("Keep both"), "keep"), pick(t("Skip"), "skip")];
+            if *replaceable { rows.push(pick(t("Overwrite"), "overwrite")); }
+            if transfer.batch.is_some() { rows.push(Pick { badge: "☐".into(), ..pick(t("Apply to all"), "all") }); }
+            let mut overlay = Overlay::new(OverlayKind::DownloadCollision(id), rows).opened(self.clock());
+            overlay.question = Some(tf("Download target exists: {path}", &[("path", &path.display().to_string())]));
+            self.overlay = Some(overlay);
+            self.dirty = true;
+            return;
+        }
+    }
+
+    pub(crate) fn choose_download_conflict(&mut self, id: u64, value: &str) {
+        if value == "all" {
+            if let Some(row) = self.overlay.as_mut().and_then(|o| o.items.iter_mut().find(|p| p.value == "all")) {
+                row.badge = if row.badge == "☐" { "☑" } else { "☐" }.into();
+            }
+            self.dirty = true;
+            return;
+        }
+        let choice = match value { "overwrite" => Collision::Overwrite, "keep" => Collision::KeepBoth, "skip" | "cancel" => Collision::Skip, _ => return };
+        let apply = value != "cancel" && self.overlay.take().is_some_and(|o| o.items.iter().any(|p| p.value == "all" && p.badge == "☑"));
+        self.overlay = None;
+        if let Some(batch) = self.transfers.iter().find(|t| t.id == id).and_then(|t| t.batch).filter(|_| apply) {
+            for transfer in self.transfers.iter_mut().filter(|t| t.batch == Some(batch)) { transfer.choice = choice; }
+        }
+        self.resolve_download(id, choice);
+        self.show_download_conflict();
+        self.dirty = true;
+    }
+
+    fn resolve_download(&mut self, id: u64, choice: Collision) {
+        let Some(t) = self.transfers.iter_mut().find(|t| t.id == id && t.active()) else { return };
+        if t.conflict.take().is_none() { return; }
+        if choice == Collision::Skip {
+            t.state = TransferState::Done(crate::i18n::t("Skipped").into());
+        } else if let Some(remote) = t.download.clone() {
+            let pane = t.pane;
+            self.request(pane, FileRequest::Download { id, remote, choice });
+        }
     }
 
     fn edit_locally(&mut self, name: &str) {
@@ -666,7 +800,7 @@ impl App {
     fn new_transfer(&mut self, pane: PaneId, name: String, upload: bool, edit: bool, local: Option<PathBuf>) -> u64 {
         let id = self.next_id();
         let host = self.panes.get(&pane).and_then(|p| p.profile.ssh.clone()).unwrap_or_default();
-        self.transfers.push(Transfer { id, pane, name, upload, edit, done: 0, total: 0, state: TransferState::Running, local, host, bytes_per_second: 0, sample_at: self.clock(), sample_bytes: 0, cancel_pending: false });
+        self.transfers.push(Transfer { id, pane, name, upload, edit, done: 0, total: 0, state: TransferState::Running, local, host, bytes_per_second: 0, sample_at: self.clock(), sample_bytes: 0, cancel_pending: false, batch: None, download: None, conflict: None, choice: Collision::Ask });
         self.dirty = true;
         id
     }
@@ -723,6 +857,10 @@ impl App {
                 self.reveal_file();
                 if let Some(dir) = refresh { self.browse(dir); }
             }
+            FileReply::Viewed { remote, target, result } => {
+                if visible && target.is_none() && result.is_ok() { self.close_files(); }
+                self.file_view_loaded(crate::file_viewer::Source::Remote { pane, path: remote }, result, None, target);
+            }
             FileReply::LinkFile { id, path } => {
                 let Some(page) = self.files.as_mut().filter(|p| visible && p.pending == Some(id)) else { return };
                 page.pending = None;
@@ -746,6 +884,14 @@ impl App {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.pane == pane && t.id == id && t.active()) {
                     t.progress(done, total, now);
                 }
+            }
+            FileReply::Collision { id, local, replaceable } => {
+                if let Some(t) = self.transfers.iter_mut().find(|t| t.pane == pane && t.id == id && t.active()) {
+                    if t.cancel_pending {
+                        t.state = TransferState::Done(crate::i18n::t("Skipped").into());
+                    } else { t.conflict = Some((local, replaceable)); }
+                }
+                self.show_download_conflict();
             }
             FileReply::Downloaded { id, local } => {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
@@ -894,12 +1040,12 @@ impl App {
                 self.list_motion.files = Default::default();
             }
             Key::Escape => return self.close_files(),
-            Key::Up => page.step(-1),
-            Key::Down => page.step(1),
-            Key::PageUp => page.step(-10),
-            Key::PageDown => page.step(10),
-            Key::Home => page.step(isize::MIN / 2),
-            Key::End => page.step(isize::MAX / 2),
+            Key::Up => page.step(-1, mods),
+            Key::Down => page.step(1, mods),
+            Key::PageUp => page.step(-10, mods),
+            Key::PageDown => page.step(10, mods),
+            Key::Home => page.step(isize::MIN / 2, mods),
+            Key::End => page.step(isize::MAX / 2, mods),
             Key::Enter => {
                 let row = page.selected;
                 self.activate_row(row);
@@ -917,12 +1063,20 @@ impl App {
                 let path = page.path.clone();
                 self.browse(path);
             }
+            Key::Space if mods == Mods::NONE => {
+                self.swallow_char = true;
+                if let Some(entry) = page.entry(page.selected).filter(|e| !e.dir) {
+                    let (pane, remote) = (page.pane, join(&page.path, &entry.name));
+                    self.request(pane, FileRequest::View { remote, preview: true, target: None });
+                }
+            }
             Key::F(7) => page.prompt = Some(Prompt::NewFolder(String::new())),
             Key::F(4) => {
                 if let Some(e) = self.selected_entry().filter(|e| !e.dir) {
                     self.edit_locally(&e.name);
                 }
             }
+            Key::Char('C') if mods.ctrl => self.copy_remote_paths(),
             Key::Char('D') if mods.ctrl => self.download_selected(),
             Key::F(9) => {
                 if let Some(e) = self.selected_entry() {
@@ -1020,7 +1174,7 @@ impl App {
         if let Some(page) = self.files.as_mut() {
             page.prompt = None;
             page.crumb = None;
-            page.selected = row;
+            page.select_row(row, self.mouse_mods);
         }
         if clicks >= 2 {
             self.activate_row(row);

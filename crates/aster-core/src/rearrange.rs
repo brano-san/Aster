@@ -58,6 +58,7 @@ impl App {
     }
 
     pub(crate) fn toggle_rearrange(&mut self) {
+        if self.focused_pane().is_some_and(|p| self.multiplexers.routes.contains_key(&p)) { return; }
         if self.rearranging() {
             self.stop_rearranging();
             return;
@@ -120,6 +121,7 @@ impl App {
     }
 
     pub(crate) fn start_pane_drag(&mut self, pane: PaneId, x: f32, y: f32) {
+        if self.mux_source(pane).is_some() { return; }
         self.drag = Drag::Pane { pane, start: (x, y), moved: false };
     }
 
@@ -145,6 +147,10 @@ impl App {
     }
 
     pub(crate) fn finish_pane_drag(&mut self, pane: PaneId, x: f32, y: f32) {
+        if x < 0.0 || y < 0.0 || x >= self.size.0 || y >= self.size.1 {
+            self.push(crate::app::Effect::MovePaneWindow { pane, target: None, point: Some((x.round() as i32, y.round() as i32)) });
+            return;
+        }
         let Some((target, _, zone)) = self.pane_drop_at(Some(pane), x, y) else { return };
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         match zone {

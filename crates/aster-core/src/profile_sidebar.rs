@@ -145,10 +145,11 @@ impl App {
     }
 
     pub(crate) fn sidebar_focused(&self) -> bool {
-        self.profile_sidebar.focus != Focus::None && self.sidebar_geometry().is_some()
+        self.snippet_focused() || (self.profile_sidebar.focus != Focus::None && self.sidebar_geometry().is_some())
     }
 
     pub(crate) fn blur_sidebar(&mut self) {
+        if let Some(p) = self.snippet_panel.as_mut() { p.focus = Focus::None; }
         if self.profile_sidebar.focus != Focus::None {
             self.profile_sidebar.focus = Focus::None;
             self.dirty = true;
@@ -166,6 +167,7 @@ impl App {
     }
 
     pub(crate) fn sidebar_text(&mut self, text: &str) {
+        if self.snippet_focused() { return self.snippet_filter_text(text); }
         let Some(geo) = self.sidebar_geometry() else { return };
         self.profile_sidebar.focus = Focus::Filter;
         self.profile_sidebar.query.extend(text.chars().filter(|c| !c.is_control()));
@@ -173,6 +175,7 @@ impl App {
     }
 
     pub(crate) fn sidebar_key(&mut self, key: Key, mods: Mods) -> bool {
+        if self.snippet_focused() { return self.snippet_key(key, mods); }
         let Some(geo) = self.sidebar_geometry().filter(|_| self.profile_sidebar.focus != Focus::None) else { return false };
         let browser = &mut self.profile_sidebar;
         let previous = browser.scroll;
@@ -235,6 +238,9 @@ impl App {
     }
 
     pub(crate) fn sidebar_down(&mut self, x: f32, y: f32, button: MouseButton, clicks: u8) -> bool {
+        if self.workspace_panel_down(x, y, button) { return true; }
+        if self.snippet_down(x, y, button) { return true; }
+        if let Some(p) = self.snippet_panel.as_mut() { p.focus = Focus::None; }
         let Some(geo) = self.sidebar_geometry().filter(|geo| geo.rect.contains(x, y)) else {
             self.blur_sidebar();
             return false;
@@ -278,6 +284,14 @@ impl App {
     }
 
     pub(crate) fn sidebar_wheel(&mut self, x: f32, y: f32, dy: f32, pixels: Option<f32>) -> bool {
+        if self.workspace_panel_wheel(x, y, dy, pixels) { return true; }
+        if let Some(geo) = self.snippet_geometry().filter(|g| g.rect.contains(x, y)) {
+            let p = self.snippet_panel.as_mut().unwrap();
+            let delta = pixels.map_or(dy * 3.0, |px| px / geo.row_height);
+            p.scroll = p.scroll.saturating_add_signed((-delta).round() as isize).min(p.names.len().saturating_sub(geo.visible()));
+            self.dirty = true;
+            return true;
+        }
         let Some(geo) = self.sidebar_geometry().filter(|geo| geo.rect.contains(x, y)) else { return false };
         let (animate, now) = (self.animations(), self.clock());
         let browser = &mut self.profile_sidebar;

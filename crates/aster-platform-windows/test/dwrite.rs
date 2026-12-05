@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn mixed_script_runs_reuse_the_resolved_faces_across_frames() {
+    struct Count { text: DWriteText, calls: usize, faces: usize }
+    impl TextBackend for Count {
+        fn shape(&mut self, s: &str, style: FontStyle, out: &mut ShapedText) {
+            self.calls += 1;
+            self.text.shape(s,style,out);
+            self.faces = out.glyphs.iter().map(|g| g.font).collect::<std::collections::HashSet<_>>().len();
+        }
+        fn metrics(&mut self, style: FontStyle) -> FontMetrics { self.text.metrics(style) }
+        fn rasterize(&mut self, key: GlyphKey, out: &mut GlyphBitmap) -> bool { self.text.rasterize(key,out) }
+    }
+    use aster_gfx::{render::Color,text::Gfx};
+    let mut text = DWriteText::new().unwrap();
+    text.set_mono_font("Consolas",[400,700]);
+    let mut gfx = Gfx::new(Count { text,calls: 0,faces: 0 },2048);
+    let lines: Vec<_> = (0..60).map(|i| format!("{i:02} {}", "A界🙂木🎨".repeat(12))).collect();
+    let style = FontStyle { ligatures: true,..FontStyle::new(FontFamily::Mono,16.0,false) };
+    let origins: Vec<Vec<_>> = lines.iter().map(|s| s.char_indices().enumerate().map(|(i,(byte,_))| (byte,i as f32 * 12.0)).collect()).collect();
+    let frame = |g: &mut Gfx<Count>| {
+        g.begin(Color::rgb(0));
+        for (row,line) in lines.iter().enumerate() { g.cell_run(line,&origins[row],row as f32*16.0+12.0,style,Color::rgb(0xffffff)); }
+    };
+    frame(&mut gfx);
+    assert_eq!(gfx.text.calls,60);
+    assert!(gfx.text.faces >= 2);
+    let start = std::time::Instant::now();
+    for _ in 0..5 { gfx.with_transient_text(frame); }
+    let cold = start.elapsed();
+    let calls = gfx.text.calls;
+    let start = std::time::Instant::now();
+    for _ in 0..5 { frame(&mut gfx); }
+    let warm = start.elapsed();
+    assert_eq!(gfx.text.calls,calls);
+    assert_eq!(calls,360);
+    eprintln!("60 mixed rows: cold {:.2} us/frame; warm {:.2} us/frame",cold.as_secs_f64()*200000.0,warm.as_secs_f64()*200000.0);
+}
+
+#[test]
 fn terminal_font_weights_invalidate_existing_directwrite_formats() {
     let mut text = DWriteText::new().unwrap();
     let regular = FontStyle::new(FontFamily::Mono, 16.0, false);
@@ -11,6 +49,21 @@ fn terminal_font_weights_invalidate_existing_directwrite_formats() {
     assert_eq!(unsafe { text.format(regular).unwrap().GetFontWeight() }, DWRITE_FONT_WEIGHT(300));
     assert_eq!(unsafe { text.format(bold).unwrap().GetFontWeight() }, DWRITE_FONT_WEIGHT(800));
     assert_eq!(unsafe { text.format(ui).unwrap().GetFontWeight() }, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+}
+
+#[test]
+fn ranges_override_primary_and_bold_uses_its_configured_family_and_stretch() {
+    let mut text = DWriteText::new().unwrap();
+    let plan = FontPlan { stretch: 3, styles: ["Arial".into(), String::new(), String::new()], ranges: vec![('A', 'B', "Times New Roman".into())] };
+    text.set_terminal_plan(&plan);
+    text.set_mono_font("Consolas", [400, 700]);
+    let regular = FontStyle::new(FontFamily::Mono, 16.0, false);
+    let bold = FontStyle::new(FontFamily::Mono, 16.0, true);
+    assert_eq!(family_for(&mut text, regular, "A"), "Times New Roman");
+    assert_eq!(family_for(&mut text, regular, "C"), "Consolas");
+    assert_eq!(family_for(&mut text, bold, "C"), "Arial");
+    assert_eq!(unsafe { text.format(bold).unwrap().GetFontStretch() }, DWRITE_FONT_STRETCH_CONDENSED);
+    assert!(font_faces("Consolas").unwrap().iter().any(|f| f.weight == 700));
 }
 
 #[test]

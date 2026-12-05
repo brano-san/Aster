@@ -45,6 +45,7 @@ impl App {
         if self.pane_header(pane, rect).contains(x, y) {
             return None;
         }
+        if matches!(self.transfer(pane), PaneTransfer::DebugPath { .. }) { return None; }
         if self.offers.contains_key(&pane) && self.transfer(pane) == PaneTransfer::AwaitingFiles {
             return Some((rect, Action::Send { pane, count }));
         }

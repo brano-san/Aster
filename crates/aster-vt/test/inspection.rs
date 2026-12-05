@@ -1,0 +1,35 @@
+use super::*;
+use crate::Size;
+use std::sync::Arc;
+
+#[test]
+fn inspection_observes_events_only_while_open_and_retains_the_last_five_hundred() {
+    let mut term = Terminal::new(Size::new(40, 4), Default::default(), Arc::new(|_| {}));
+    term.feed(b"\x07");
+    assert_eq!(term.inspection_log().count(), 0);
+    term.inspect(true);
+    term.feed(&[7; 510]);
+    term.feed(b"\x1b[?2004h\x1b[?2004l\x1b]2;build\x07");
+    term.resize(Size::new(44, 5));
+    assert_eq!(term.inspection_log().count(), 500);
+    let text = term.inspection_log().collect::<Vec<_>>().join("\n");
+    for label in ["bell", "set", "reset", "title build", "OSC 2 build", "resize 44"] { assert!(text.contains(label), "{text}"); }
+    term.inspect(false);
+    assert_eq!(term.inspection_log().count(), 0);
+}
+
+#[test]
+fn recording_cleans_split_clipboard_sequences_and_echoed_passwords_before_export() {
+    let mut term = Terminal::new(Size::new(40, 4), Default::default(), Arc::new(|_| {}));
+    term.inspect(true);
+    term.toggle_inspection_recording();
+    for b in b"A\x1b]52;c;c2VjcmV0\x1b\\B" { term.feed(&[*b]); }
+    term.inspection_secret_input();
+    term.feed(b"hunt");
+    term.inspection_secret_input();
+    term.feed(b"er2\r\nC");
+    term.toggle_inspection_recording();
+    term.feed(b"outside");
+    assert_eq!(term.inspection_recording().unwrap(), b"A\x1b]52;;<clipboard>\x1b\\B<secret>\nC");
+    assert!(term.inspection_log().all(|l| !l.contains("c2Vj")));
+}

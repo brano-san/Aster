@@ -68,7 +68,7 @@ impl Drop for BashStartup {
 }
 
 pub(crate) fn startup(req: &SpawnRequest) -> Option<(SpawnRequest, Option<BashStartup>)> {
-    req.local_environment.as_ref()?;
+    if req.local_environment.as_ref()?.disable_shell_integration { return None; }
     let shell = Path::new(&req.command).file_stem()?.to_str()?;
     if shell.eq_ignore_ascii_case("bash")
         && req.args.iter().all(|arg| matches!(arg.as_str(), "-i" | "-l" | "-li" | "-il" | "--login"))
@@ -101,7 +101,14 @@ pub(crate) fn startup(req: &SpawnRequest) -> Option<(SpawnRequest, Option<BashSt
         return Some((req, Some(startup)));
     }
     if shell.eq_ignore_ascii_case("pwsh") || shell.eq_ignore_ascii_case("powershell") {
-        let args = interactive_powershell_args(&req.args)?;
+        let args = interactive_powershell_args(&req.args).or_else(|| {
+            let script = PathBuf::from(std::env::var_os("CMDER_ROOT")?).join(r"vendor\profile.ps1");
+            let init = format!(". '{}'", path_str(&script).replace('\'', "''"));
+            if req.args != ["-NoLogo", "-NoProfile", "-NoExit", "-Command", &init] { return None; }
+            let mut args = req.args[..3].to_vec();
+            args.extend(["-EncodedCommand".into(), encode_powershell_command(&format!("{init}\n{POWERSHELL_MARKS}"))]);
+            Some(args)
+        })?;
         let mut req = req.clone();
         req.args = args;
         return Some((req, None));
@@ -144,8 +151,7 @@ fn wsl_distros() -> Vec<String> {
 }
 
 fn powershell(id: &str, name: &str, exe: &Path) -> Profile {
-    let hook = encode_powershell_command(POWERSHELL_MARKS);
-    let mut profile = Profile::new(id, name, &path_str(exe), &["-NoLogo", "-NoExit", "-EncodedCommand", &hook]);
+    let mut profile = Profile::new(id, name, &path_str(exe), &["-NoLogo"]);
     profile.icon = Some("powershell".into());
     profile
 }
@@ -204,8 +210,8 @@ fn cmder(sys: &Path, root: &Path, windows_ps: Option<&Path>) -> Vec<Profile> {
     }
     let script = vendor.join("profile.ps1");
     if let Some(exe) = windows_ps.filter(|_| script.is_file()) {
-        let command = encode_powershell_command(&format!(". '{}'\n{POWERSHELL_MARKS}", path_str(&script).replace('\'', "''")));
-        let mut profile = Profile::new("local:cmder-powershell", "Cmder PowerShell", &path_str(exe), &["-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand", &command]);
+        let command = format!(". '{}'", path_str(&script).replace('\'', "''"));
+        let mut profile = Profile::new("local:cmder-powershell", "Cmder PowerShell", &path_str(exe), &["-NoLogo", "-NoProfile", "-NoExit", "-Command", &command]);
         profile.icon = Some("powershell".into());
         profiles.push(profile);
     }

@@ -12,13 +12,13 @@ pub(crate) struct Rename {
 pub(crate) struct ProfileProbe {
     pub request: u64,
     pub pane: PaneId,
-    pub profile: String,
+    pub target: CloseTarget,
 }
 
 impl App {
     pub(crate) fn pane_header(&self, pane: PaneId, rect: Rect) -> Rect {
         let shown = self.panes.get(&pane).is_some_and(|p| {
-            self.config.appearance.pane_titles || p.name.is_some() || self.can_rerun_task(pane) || self.pane_rename.as_ref().is_some_and(|edit| edit.pane == pane)
+            self.config.appearance.pane_titles || self.running_macro.as_ref().is_some_and(|run| run.pane == Some(pane)) || (self.key_table.is_some() && self.tab_bar_hidden() && self.focused_pane() == Some(pane)) || self.inspectors.contains_key(&pane) || p.name.is_some() || self.can_rerun_task(pane) || self.pane_rename.as_ref().is_some_and(|edit| edit.pane == pane)
         });
         let base = if self.ssh_toolbar_visible(pane, rect) { 30.0 } else if shown { 24.0 } else { 0.0 };
         let height = (base * self.ui()).round().min((rect.h / 2.0).floor());
@@ -30,6 +30,21 @@ impl App {
         if !self.can_rerun_task(pane) || rect.w < 132.0 * s || rect.h < 50.0 * s { return None; }
         let header = self.pane_header(pane, rect);
         Some(Rect::new(header.right() - 110.0 * s, header.y + 2.0 * s, 106.0 * s, header.h - 4.0 * s).snap())
+    }
+
+    pub(crate) fn task_shell_button(&self, pane: PaneId, rect: Rect) -> Option<Rect> {
+        let s = self.ui();
+        let rerun = self.task_rerun_button(pane, rect)?;
+        (rect.w >= 288.0 * s).then(|| Rect::new(rerun.x - 143.0 * s, rerun.y, 139.0 * s, rerun.h).snap())
+    }
+
+    pub(crate) fn macro_chip(&self, pane: PaneId, rect: Rect) -> Option<Rect> {
+        self.running_macro.as_ref().filter(|r| r.pane == Some(pane))?;
+        let header = self.pane_header(pane, rect);
+        let end = self.inspector_buttons(pane, rect).map(|r| r[0].x).or_else(|| self.ssh_toolbar(pane, rect).map(|bar| bar.buttons[0].x))
+            .or_else(|| self.task_shell_button(pane, rect).or_else(|| self.task_rerun_button(pane, rect)).map(|r| r.x)).unwrap_or(header.right());
+        let w = (144.0 * self.ui()).min((end - header.x).max(0.0) * 0.65);
+        Some(Rect::new(end - w, header.y + self.ui(), w, (header.h - 2.0 * self.ui()).max(0.0)))
     }
 
     pub(crate) fn task_rerun_at(&self, x: f32, y: f32) -> Option<PaneId> {
@@ -87,20 +102,25 @@ impl App {
 
     pub(crate) fn request_pane_profile(&mut self, pane: PaneId, profile: String) {
         let profile = profile.strip_prefix(crate::picker::RECENT).unwrap_or(&profile).to_owned();
+        self.request_pane_change(pane, CloseTarget::PaneProfile(pane, profile));
+    }
+
+    pub(crate) fn request_pane_change(&mut self, pane: PaneId, target: CloseTarget) {
         let Some(old) = self.panes.get(&pane).filter(|_| self.focused_pane() == Some(pane)) else { return };
         let pid = old.pid.filter(|&pid| pid != 0 && old.exited.is_none() && self.config.terminal.confirm_close);
         self.pane_profile_probe = None;
         if self.config.ssh.warn_on_close && old.exited.is_none() && old.profile.ssh.is_some() {
-            self.request_close(CloseTarget::PaneProfile(pane, profile));
+            self.close_confirm = Some(CloseConfirm { target, programs: Vec::new(), ssh: true, button: 0, opened_at: self.clock() });
+            self.dirty = true;
             return;
         }
         if let Some(pid) = pid {
             let request = command_probe_id();
-            self.pane_profile_probe = Some(ProfileProbe { request, pane, profile });
+            self.pane_profile_probe = Some(ProfileProbe { request, pane, target });
             self.push(Effect::ProbeCommand { request, pids: vec![pid] });
             self.dirty = true;
         } else {
-            self.replace_pane_profile(pane, &profile);
+            self.close_now(target);
         }
     }
 
@@ -111,20 +131,25 @@ impl App {
             return true;
         }
         if busy == Some(false) || self.panes.get(&probe.pane).is_some_and(|p| p.exited.is_some()) {
-            self.replace_pane_profile(probe.pane, &probe.profile);
+            self.close_now(probe.target);
         } else {
             self.menu = None;
             self.commit_pane_rename();
-            self.close_confirm = Some(CloseConfirm { target: CloseTarget::PaneProfile(probe.pane, probe.profile), programs: Vec::new(), ssh: false, button: 0, opened_at: self.clock() });
+            self.close_confirm = Some(CloseConfirm { target: probe.target, programs: Vec::new(), ssh: false, button: 0, opened_at: self.clock() });
             self.dirty = true;
         }
         true
     }
 
     pub(crate) fn replace_pane_profile(&mut self, pane: PaneId, id: &str) {
+        let Some(profile) = self.profiles.iter().find(|profile| profile.id == id && profile.layout.is_none()).cloned() else { return };
+        self.replace_pane_with(pane, profile);
+        self.note_recent(id);
+    }
+
+    pub(crate) fn replace_pane_with(&mut self, pane: PaneId, profile: crate::profile::Profile) {
         let Some(index) = self.tabs.iter().position(|tab| tab.root.contains(pane)) else { return };
         let Some(old) = self.panes.get(&pane) else { return };
-        let Some(profile) = self.profiles.iter().find(|profile| profile.id == id && profile.layout.is_none()).cloned() else { return };
         let name = old.name.clone();
         let new = self.new_pane_in(profile, None);
         self.panes.get_mut(&new).unwrap().name = name;
@@ -139,7 +164,6 @@ impl App {
         }
         self.update_pane_references(pane, new);
         self.release_pane(pane);
-        self.note_recent(id);
         self.prompt_pending_serial();
         self.dirty = true;
     }

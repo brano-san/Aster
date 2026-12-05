@@ -1,5 +1,24 @@
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    #[serde(rename = "pane.write")] PaneWrite,
+    #[serde(rename = "clipboard.set")] ClipboardSet,
+    #[serde(rename = "pane.output")] PaneOutput,
+    #[serde(rename = "command.run")] CommandRun,
+    #[serde(rename = "profiles.list")] ProfilesList,
+}
+
+impl Permission {
+    pub fn name(self) -> &'static str {
+        match self { Self::PaneWrite => "pane.write", Self::ClipboardSet => "clipboard.set", Self::PaneOutput => "pane.output",
+            Self::CommandRun => "command.run", Self::ProfilesList => "profiles.list" }
+    }
+}
+
+pub type Permissions = BTreeSet<Permission>;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
@@ -11,6 +30,7 @@ pub struct Manifest {
     #[serde(default)]
     pub description: String,
     pub command: Option<String>,
+    pub permissions: Option<Permissions>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
@@ -48,6 +68,9 @@ pub struct Profiles {
 }
 
 impl Manifest {
+    pub fn requested(&self) -> Permissions {
+        self.permissions.clone().unwrap_or_else(|| [Permission::PaneWrite, Permission::ClipboardSet, Permission::CommandRun, Permission::ProfilesList].into_iter().collect())
+    }
     pub fn parse(text: &str) -> Result<Self, String> {
         let manifest: Self = toml::from_str(text).map_err(|error| error.to_string())?;
         if !valid_id(&manifest.id) {

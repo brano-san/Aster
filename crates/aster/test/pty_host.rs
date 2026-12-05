@@ -5,12 +5,11 @@ fn session(id: u64) -> SessionInfo {
 }
 
 #[test]
-fn restore_attaches_each_live_saved_id_once_and_kills_unmatched_sessions() {
+fn restore_claims_saved_ids_once_leaving_unmatched_sessions_available() {
     let saved = [Some(2), None, Some(32), Some(3), Some(2)];
-    let (panes, kill) = match_sessions(&saved, vec![session(17), session(3), session(2), session(8)]);
+    let panes = match_sessions(&saved, vec![session(17), session(3), session(2), session(8)]);
     assert_eq!(panes, [Some(session(2)), None, None, Some(session(3)), None]);
-    assert_eq!(kill, [8, 17]);
-    assert_eq!(match_sessions(&saved, Vec::new()), (vec![None; saved.len()], Vec::new()));
+    assert_eq!(match_sessions(&saved, Vec::new()), vec![None; saved.len()]);
 }
 
 #[test]

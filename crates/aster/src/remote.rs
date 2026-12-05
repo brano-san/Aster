@@ -80,6 +80,12 @@ pub fn file_reply(reply: sftp::Reply) -> FileReply {
         sftp::Reply::LinkFile { id, path } => FileReply::LinkFile { id, path },
         sftp::Reply::NavigationFailed { id, error } => FileReply::NavigationFailed { id, error: aster_core::i18n::ssh_error(&error) },
         sftp::Reply::Progress { id, done, total } => FileReply::Progress { id, done, total },
+        sftp::Reply::Viewed { remote, preview, target, result } => {
+            let decode = if preview { crate::file_viewer::preview } else { crate::file_viewer::decode };
+            let result = result.and_then(|bytes| decode(std::path::Path::new(&remote), bytes));
+            FileReply::Viewed { remote, result, target }
+        }
+        sftp::Reply::Collision { id, local, replaceable } => FileReply::Collision { id, local, replaceable },
         sftp::Reply::Downloaded { id, local } => FileReply::Downloaded { id, local },
         sftp::Reply::Uploaded { id, remote } => FileReply::Uploaded { id, remote },
         sftp::Reply::Changed { dir } => FileReply::Changed { dir },
@@ -93,7 +99,8 @@ pub fn file_request(request: FileRequest, downloads: PathBuf) -> sftp::Request {
     match request {
         FileRequest::List { id, paths } => sftp::Request::List { id, paths },
         FileRequest::OpenLink { id, path } => sftp::Request::OpenLink { id, path },
-        FileRequest::Download { id, remote } => sftp::Request::Download { id, remote, dir: downloads },
+        FileRequest::View { remote, preview, target } => sftp::Request::View { remote, preview, target },
+        FileRequest::Download { id, remote, choice } => sftp::Request::Download { id, remote, dir: downloads, choice },
         FileRequest::Upload { id, local, dir } => sftp::Request::Upload { id, local, dir },
         FileRequest::Mkdir(path) => sftp::Request::Mkdir { path },
         FileRequest::Remove { path, dir } => sftp::Request::Remove { path, dir },
@@ -105,6 +112,7 @@ pub fn file_request(request: FileRequest, downloads: PathBuf) -> sftp::Request {
 }
 
 pub struct Options {
+    pub profile_id: String,
     pub profile: aster_core::profile::SshOptions,
     pub jump_profiles: aster_ssh::client::JumpProfiles,
     pub cwd: Option<String>,
@@ -147,6 +155,7 @@ pub fn key_files(directory: Option<PathBuf>, home: Option<PathBuf>) -> std::io::
 pub fn connect(destination: &str, cols: u16, rows: u16, env_term: Option<&str>, home: Option<PathBuf>, options: Options) -> Remote {
     let home = home.unwrap_or_default();
     let req = Request {
+        profile_id: options.profile_id,
         destination: destination.to_owned(),
         cols,
         rows,

@@ -125,8 +125,19 @@ pub(super) async fn download_with_cancel(s: &SftpSession, remote: &str, into: &P
     let total = cancellable(cancel, size(s, remote)).await?.bytes;
     let entries = cancellable(cancel, remote_tree(s, remote)).await?;
     std::fs::create_dir_all(into).map_err(|e| format!("{}: {e}", into.display()))?;
-    let root = unique(into, &local_name(remote));
+    let name = local_name(remote);
+    let directory = entries.first().is_some_and(|(_, meta)| meta.is_dir() && !meta.is_symlink());
+    let root = loop {
+        let candidate = unique(into, &name);
+        if !directory { break candidate; }
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("{}: {error}", candidate.display())),
+        }
+    };
     let mut created = Vec::new();
+    if directory { created.push((root.clone(), true)); }
     let result = async {
         let mut done = 0;
         for (path, meta) in entries {
@@ -138,6 +149,7 @@ pub(super) async fn download_with_cancel(s: &SftpSession, remote: &str, into: &P
             if relative.split('/').any(|p| p == ".." || p.contains('\\') || p.contains(':')) { return Err(format!("{path}: invalid name")); }
             let local = if relative.is_empty() { root.clone() } else { root.join(relative) };
             if meta.is_dir() {
+                if relative.is_empty() && directory { continue; }
                 std::fs::create_dir(&local).map_err(|e| format!("{}: {e}", local.display()))?;
                 created.push((local, true));
             } else if meta.is_regular() {

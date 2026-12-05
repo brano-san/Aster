@@ -9,6 +9,7 @@ use std::time::Instant;
 pub(crate) struct PaneMotion {
     scope: Option<(u64, Rect)>,
     zoom: Option<PaneId>,
+    headers: Vec<PaneId>,
     panes: BTreeMap<PaneId, RectMotion>,
     splitters: BTreeMap<Vec<bool>, RectMotion>,
 }
@@ -49,7 +50,7 @@ impl PaneMotion {
         let scope = tab.map(|key| (key, bounds));
         let same_panes = self.panes.len() == layout.panes.len() && layout.panes.iter().all(|(id, _)| self.panes.contains_key(id));
         let same_geometry = same_panes && layout.panes.iter().all(|(id, rect)| self.panes[id].to == *rect);
-        let animate = animate && scope.is_some() && self.scope == scope && (!same_panes || same_geometry || self.zoom != zoom);
+        let animate = animate && scope.is_some() && self.scope == scope && (!same_panes || same_geometry || self.zoom != zoom || self.headers != layout.headers);
         let unzoom = self.zoom.filter(|_| zoom.is_none())
             .and_then(|id| layout.panes.iter().find(|(pane, _)| *pane == id).map(|(_, rect)| *rect));
         let sources: Vec<_> = if animate && !same_panes && unzoom.is_none() {
@@ -88,6 +89,7 @@ impl PaneMotion {
         self.panes = panes;
         self.splitters = splitters;
         self.scope = scope;
+        self.headers.clone_from(&layout.headers);
         self.zoom = zoom;
         moving
     }

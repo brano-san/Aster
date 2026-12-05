@@ -29,6 +29,23 @@ fn labels(a: &App) -> Vec<(&str, bool)> {
 }
 
 #[test]
+fn tab_menu_adds_only_the_current_probe_result_as_a_disabled_row() {
+    let mut a = app(2);
+    a.set_pane_pid(a.tabs[0].focus, 41);
+    a.open_tab_menu(0, 0.0, 0.0);
+    let request = a.menu.as_ref().unwrap().process_request.unwrap().0;
+    assert!(labels(&a).contains(&("Change profile…", true)));
+    assert!(!labels(&a).iter().any(|(s, _)| s.starts_with("Running:")));
+    a.open_tab_menu(1, 0.0, 0.0);
+    a.foreground_child_ready(request, 41, Some((52, "build".into())));
+    assert!(!labels(&a).iter().any(|(s, _)| s.starts_with("Running:")));
+    a.open_tab_menu(0, 0.0, 0.0);
+    let request = a.menu.as_ref().unwrap().process_request.unwrap().0;
+    a.foreground_child_ready(request, 41, Some((52, "build".into())));
+    assert!(labels(&a).contains(&("Running: build (52)", false)));
+}
+
+#[test]
 fn menu_item_delay_is_staggered_and_capped() {
     let now = std::time::Instant::now();
     assert_eq!(item_delay(0), std::time::Duration::ZERO);
@@ -74,7 +91,7 @@ fn keyboard_navigation_skips_separators_and_disabled_items() {
     let r = a.chrome.tabs[0].rect;
     right_click(&mut a, r.x + 10.0, r.y + 10.0);
     assert!(!labels(&a).iter().any(|(label, _)| *label == "Save the layout as a profile"));
-    for action in [Action::NewTab, Action::DuplicateTab, Action::RenameTab, Action::PinTab, Action::SetTabColor, Action::NotifyOutput, Action::SaveAsProfile, Action::CloseTab] {
+    for action in [Action::NewTab, Action::DuplicateTab, Action::RenameTab, Action::ChangePaneProfile, Action::PinTab, Action::SetTabColor, Action::NotifyOutput, Action::SaveAsProfile, Action::CloseTab] {
         key(&mut a, Key::Down);
         let m = a.menu.as_ref().unwrap();
         assert_eq!(m.action(m.selected.unwrap()), Some(action));
@@ -123,7 +140,7 @@ fn the_pin_menu_reflects_state_and_skips_protected_close_targets() {
 
 #[test]
 fn the_menu_stays_inside_the_window() {
-    let menu = Menu { entries: vec![Entry::Separator; 3], at: (990.0, 690.0), selected: None, profile: None, opened_at: std::time::Instant::now() };
+    let menu = Menu { entries: vec![Entry::Separator; 3], at: (990.0, 690.0), selected: None, profile: None, snippet: None, workspace: None, process_request: None, opened_at: std::time::Instant::now() };
     let geo = geometry(&menu, 1.0, (1000.0, 700.0));
     assert!(geo.frame.right() <= 1000.0 && geo.frame.bottom() <= 700.0);
 }
@@ -155,7 +172,7 @@ fn the_terminal_menu_appears_when_right_click_is_set_to_menu() {
     config.terminal.right_click = RightClick::Menu;
     a.set_config(config);
     let pane = a.focused_pane().unwrap();
-    a.layout = crate::panes::Layout { panes: vec![(pane, a.chrome.content)], splitters: Vec::new() };
+    a.layout = crate::panes::Layout { panes: vec![(pane, a.chrome.content)], ..Default::default() };
     right_click(&mut a, 500.0, 400.0);
     assert_eq!(labels(&a)[0], ("Copy", false));
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::RequestPaste)));

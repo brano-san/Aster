@@ -4,6 +4,12 @@ use alacritty_terminal::index::Direction;
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 use std::ops::Range;
 
+#[derive(Clone, Copy, Default)]
+pub struct OutputFilter {
+    pub invert: bool,
+    pub context: u8,
+}
+
 #[derive(Default)]
 pub struct VisibleLine {
     pub text: String,
@@ -30,6 +36,22 @@ pub struct MatchPreview {
 }
 
 impl Terminal {
+    pub fn buffer_cells(&self, first: i32, last: i32, mut visit: impl FnMut(crate::VisibleCell<'_>)) {
+        use alacritty_terminal::term::cell::LineLength;
+        let content = self.term.renderable_content();
+        let cursor = content.cursor.point;
+        for line in first.max(self.term.topmost_line().0)..=last.min(self.term.bottommost_line().0) {
+            let row = &self.term.grid()[Line(line)];
+            let length = if content.selection.is_some() { self.size.cols } else {
+                row.line_length().0.max(if cursor.line.0 == line { cursor.column.0 } else { 0 })
+            };
+            for col in 0..length {
+                let point = Point::new(Line(line), Column(col));
+                visit(crate::VisibleCell { line: (line - first) as usize, col, cell: &row[point.column], selected: content.selection.is_some_and(|s| s.contains(point)) });
+            }
+        }
+    }
+
     pub fn visible_hyperlinks(&self) -> Vec<(usize, usize, String)> {
         let mut links = Vec::new();
         let mut last = None;
@@ -122,7 +144,44 @@ impl Terminal {
             .collect()
     }
 
-    fn inclusive_span(&self, mut start: Point, mut end: Point) -> Option<(Point, Point)> {
+    pub fn filtered_command_matches(&self, regex: &mut RegexSearch, rows: std::ops::RangeInclusive<i32>, limit: usize, scope: (Point, Point), filter: OutputFilter) -> Vec<BufferMatch> {
+        if !filter.invert && filter.context == 0 { return self.buffer_matches(regex, *rows.start(), *rows.end(), limit, Some(scope)); }
+        let Some((start, end)) = self.inclusive_span(scope.0, scope.1) else { return Vec::new() };
+        let radius = i32::from(filter.context);
+        let grid = self.term.grid();
+        let lower = (rows.start() - radius).max(start.line.0);
+        let upper = (rows.end() + radius).min(end.line.0);
+        if lower > upper || limit == 0 { return Vec::new(); }
+        let from = self.buffer_chunk_start(lower, 1, 192).max(start.line.0);
+        let mut to = upper;
+        while to < end.line.0.min(upper + 192) && grid[Line(to)][self.term.last_column()].flags.contains(Flags::WRAPLINE) { to += 1; }
+        let first = Point::new(Line(from), Column(0)).max(start);
+        let last = Point::new(Line(to), self.term.last_column()).min(end);
+        let mut matched = vec![None; (upper - lower + 1) as usize];
+        for hit in RegexIter::new(first, last, Direction::Right, &self.term, regex) {
+            if *hit.start() < first || *hit.end() > last { continue; }
+            for line in hit.start().line.0.max(lower)..=hit.end().line.0.min(upper) {
+                matched[(line - lower) as usize].get_or_insert((*hit.start(), *hit.end()));
+            }
+        }
+        let mut results = Vec::new();
+        for line in rows.rev().filter(|line| (lower..=upper).contains(line)) {
+            if !((line - radius).max(lower)..=(line + radius).min(upper)).any(|near| matched[(near - lower) as usize].is_some() != filter.invert) { continue; }
+            let left = Point::new(Line(line), Column(0)).max(start);
+            let right = Point::new(Line(line), self.term.last_column()).min(end);
+            let hit = matched[(line - lower) as usize].filter(|_| !filter.invert);
+            let (a, b) = hit.map_or((left, right), |(a, b)| (a.max(left), b.min(right)));
+            let mut preview = self.match_preview(&a, &b, start, end);
+            if hit.is_none() { preview.highlight = None; preview.text.truncate(preview.text.trim_end().len()); }
+            results.push(BufferMatch { line, first: a.column.0, end_line: line, last: b.column.0, history: grid.history_size(), columns: self.size.cols,
+                text: crate::search::row_text(&self.term, line).trim_end().to_owned(), preview: Some(preview), end_text: None });
+            if results.len() == limit { break; }
+        }
+        results.reverse();
+        results
+    }
+
+    pub(crate) fn inclusive_span(&self, mut start: Point, mut end: Point) -> Option<(Point, Point)> {
         if start.column.0 >= self.size.cols {
             start = Point::new(start.line + 1, Column(0));
         }

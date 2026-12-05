@@ -316,6 +316,9 @@ name = "aster-vt"
 version = "0.14.1"
 dependencies = [
  "alacritty_terminal",
+ "flate2",
+ "jpeg-decoder",
+ "png",
  "serde",
  "serde_json",
  "unicode-width",

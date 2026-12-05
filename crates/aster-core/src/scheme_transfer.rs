@@ -2,6 +2,21 @@ use crate::app::{App, Effect, TOAST};
 use crate::config::CustomScheme;
 use crate::i18n::{t, tf, tn};
 use crate::notices::Toast;
+use crate::overlay::{Overlay, OverlayKind, Pick};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ImportEntry {
+    scheme: CustomScheme,
+    pub palette: Palette,
+    pub checked: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ImportPreview {
+    pub entries: Vec<ImportEntry>,
+    errors: Vec<String>,
+}
 use aster_vt::{Palette, Rgb};
 use serde::{Deserialize, Serialize};
 
@@ -76,34 +91,64 @@ impl App {
         if self.config.read_only() {
             return self.warn_read_only_config();
         }
-        let mut config = self.config.clone();
-        let mut imported = Vec::new();
-        let mut skipped = Vec::new();
+        let mut preview = ImportPreview::default();
+        let mut picks = vec![Pick { label: t("Import").into(), value: "import".into(), ..Default::default() }];
         for (file, text) in files {
             match text.and_then(|text| parse_scheme_file(&file, &text)) {
                 Ok(schemes) => {
-                    for mut scheme in schemes {
-                        let builtin = self.schemes.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
-                        scheme.name = unique_name(scheme.name.trim(), |candidate| {
-                            config.color_schemes.iter().any(|s| s.name.eq_ignore_ascii_case(candidate)) || builtin.iter().any(|s| s.eq_ignore_ascii_case(candidate))
-                        });
-                        imported.push(scheme.name.clone());
-                        config.color_schemes.push(scheme);
+                    for scheme in schemes {
+                        if let Some(palette) = scheme.palette() {
+                            picks.push(Pick { label: scheme.name.clone(), group: file.clone(), value: preview.entries.len().to_string(), ..Default::default() });
+                            preview.entries.push(ImportEntry { scheme, palette, checked: true });
+                        }
                     }
                 }
-                Err(error) => skipped.push(format!("{}: {error}", stem(&file))),
+                Err(error) => preview.errors.push(format!("{}: {error}", stem(&file))),
             }
         }
-        if !imported.is_empty() {
+        if preview.entries.is_empty() {
+            return self.finish_scheme_import(&preview);
+        }
+        let mut overlay = Overlay::new(OverlayKind::ImportSchemes, picks).opened(self.clock());
+        overlay.scheme_import = Some(Arc::new(preview));
+        self.overlay = Some(overlay);
+        self.dirty = true;
+    }
+
+    pub(crate) fn choose_import(&mut self, value: &str) {
+        let Some(preview) = self.overlay.as_mut().and_then(|o| o.scheme_import.as_mut()) else { return };
+        if value == "import" {
+            let preview = Arc::clone(preview);
+            self.overlay = None;
+            self.finish_scheme_import(&preview);
+        } else if let Some(entry) = value.parse::<usize>().ok().and_then(|i| Arc::make_mut(preview).entries.get_mut(i)) {
+            entry.checked = !entry.checked;
+        }
+        self.dirty = true;
+    }
+
+    fn finish_scheme_import(&mut self, preview: &ImportPreview) {
+        if self.config.read_only() { return self.warn_read_only_config(); }
+        let mut config = self.config.clone();
+        let mut imported = 0;
+        for entry in preview.entries.iter().filter(|e| e.checked) {
+            let mut scheme = entry.scheme.clone();
+            scheme.name = unique_name(scheme.name.trim(), |candidate| {
+                config.color_schemes.iter().any(|s| s.name.eq_ignore_ascii_case(candidate)) || self.schemes.iter().any(|s| s.name.eq_ignore_ascii_case(candidate))
+            });
+            config.color_schemes.push(scheme);
+            imported += 1;
+        }
+        if imported > 0 {
             self.set_config(config);
             self.push_save_config();
             if let Some(page) = self.settings.as_mut() {
                 page.refilter();
             }
         }
-        let mut message = tn("Imported {n} color scheme|Imported {n} color schemes", imported.len() as u64);
-        if !skipped.is_empty() {
-            message = tf("{imported}; skipped: {skipped}", &[("imported", &message), ("skipped", &skipped.join("; "))]);
+        let mut message = tn("Imported {n} color scheme|Imported {n} color schemes", imported);
+        if !preview.errors.is_empty() {
+            message = tf("{imported}; skipped: {skipped}", &[("imported", &message), ("skipped", &preview.errors.join("; "))]);
         }
         self.scheme_notice(message);
     }

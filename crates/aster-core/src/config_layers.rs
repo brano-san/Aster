@@ -1,0 +1,105 @@
+use crate::config::{merge_tables, Config};
+use std::collections::BTreeSet;
+use toml::{Table, Value};
+
+pub const SYSTEM: &str = if cfg!(windows) { "windows" } else { "linux" };
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layers {
+    main: Table,
+    active: Table,
+    initial: Table,
+}
+
+fn lookup<'a>(table: &'a Table, path: &[String]) -> Option<&'a Value> {
+    let (key, rest) = path.split_first()?;
+    rest.iter().try_fold(table.get(key)?, |value, key| value.get(key))
+}
+
+fn edit(table: &mut Table, path: &[String], value: Option<&Value>) {
+    let Some((key, rest)) = path.split_first() else { return };
+    if rest.is_empty() {
+        if let Some(value) = value { table.insert(key.clone(), value.clone()); } else { table.remove(key); }
+    } else {
+        if value.is_none() && !table.contains_key(key) { return; }
+        let entry = table.entry(key.clone()).or_insert_with(|| Value::Table(Table::new()));
+        if let Some(child) = entry.as_table_mut() { edit(child, rest, value); }
+    }
+}
+
+fn changes(before: &Table, after: &Table, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, Option<Value>)>) {
+    for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+        let old = before.get(key);
+        let new = after.get(key);
+        if old == new { continue; }
+        path.push(key.clone());
+        match (old, new) {
+            (Some(Value::Table(a)), Some(Value::Table(b))) => changes(a, b, path, out),
+            (None, Some(Value::Table(b))) if !b.is_empty() => changes(&Table::new(), b, path, out),
+            (Some(Value::Table(a)), None) => changes(a, &Table::new(), path, out),
+            _ => out.push((path.clone(), new.cloned())),
+        }
+        path.pop();
+    }
+}
+
+fn migrate_table(table: Table, from: u32) -> Table {
+    let Value::Table(mut table) = crate::config_schema::migrate(Value::Table(table), from) else { unreachable!() };
+    table.remove("version");
+    table
+}
+
+pub fn normalize(mut document: Table, from: u32) -> Table {
+    if from > crate::config_schema::CURRENT { return document; }
+    for name in ["windows", "linux"] {
+        if let Some(Value::Table(layer)) = document.get_mut(name) { *layer = migrate_table(std::mem::take(layer), from); }
+    }
+    let mut result = migrate_table(document, from);
+    result.insert("version".into(), Value::Integer(crate::config_schema::CURRENT.into()));
+    result
+}
+
+pub fn apply(table: &mut Table, system: &str) -> Result<Table, String> {
+    let mut active = Table::new();
+    for name in ["windows", "linux"] {
+        if let Some(value) = table.remove(name) {
+            let Value::Table(layer) = value else { return Err(crate::i18n::tf("Expected a table for [{name}]", &[("name", name)])) };
+            if name == system { active = layer; }
+        }
+    }
+    active.remove("version");
+    merge_tables(table, &active);
+    Ok(active)
+}
+
+impl Layers {
+    pub fn new(mut main: Table, active: Table, config: &Config) -> Result<Self, String> {
+        main.remove("version");
+        Ok(Self { main, active, initial: Table::try_from(config).map_err(|e| e.to_string())? })
+    }
+
+    pub fn overrides(&self, key: &str) -> bool {
+        let mut keys = key.split('.');
+        keys.next().and_then(|first| self.active.get(first)).and_then(|top| keys.try_fold(top, |node, key| node.get(key))).is_some()
+    }
+
+    pub fn document(&self, config: &Config) -> Result<Table, toml::ser::Error> {
+        let edited = Table::try_from(config)?;
+        let mut delta = Vec::new();
+        changes(&self.initial, &edited, &mut Vec::new(), &mut delta);
+        let mut main = self.main.clone();
+        for (path, value) in delta {
+            if lookup(&self.active, &path).is_some() {
+                let layer = main.entry(SYSTEM).or_insert_with(|| Value::Table(Table::new()));
+                if let Some(layer) = layer.as_table_mut() { edit(layer, &path, value.as_ref()); }
+            } else {
+                edit(&mut main, &path, value.as_ref());
+            }
+        }
+        Ok(main)
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/config_layers.rs"]
+mod tests;

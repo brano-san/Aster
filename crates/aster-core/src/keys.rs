@@ -11,6 +11,15 @@ fn modifier(m: Mods) -> u8 {
     1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.ctrl)
 }
 
+pub(crate) fn word_motion(next: bool, windows: bool) -> &'static [u8] {
+    match (next, windows) {
+        (true, true) => b"\x1b[1;5C",
+        (false, true) => b"\x1b[1;5D",
+        (true, false) => b"\x1bf",
+        (false, false) => b"\x1bb",
+    }
+}
+
 fn cursor(letter: u8, m: Mods, mode: TermMode) -> Vec<u8> {
     let n = modifier(m);
     if n > 1 {
@@ -149,17 +158,21 @@ pub fn encode_mouse(action: MouseAction, col: usize, line: usize, m: Mods, mode:
     Some(vec![0x1b, b'[', b'M', 32 + code, 32 + x as u8, 32 + y as u8])
 }
 
-pub fn paste_bytes(text: &str, mode: TermMode, trim: bool) -> Vec<u8> {
+pub(crate) fn paste_payload(text: &str, mode: TermMode, trim: bool) -> String {
     let mut text = text.replace("\r\n", "\r").replace('\n', "\r");
     if trim {
         let trimmed = text.trim_end_matches([' ', '\t', '\r']);
         text = if trimmed.contains('\r') { trimmed.to_owned() } else { trimmed.trim_start_matches([' ', '\t']).to_owned() };
     }
     if mode.contains(TermMode::BRACKETED_PASTE) {
-        let clean = text.replace("\x1b[201~", "");
-        return format!("\x1b[200~{clean}\x1b[201~").into_bytes();
+        text = text.replace("\x1b[201~", "");
     }
-    text.into_bytes()
+    text
+}
+
+pub fn paste_bytes(text: &str, mode: TermMode, trim: bool) -> Vec<u8> {
+    let text = paste_payload(text, mode, trim);
+    if mode.contains(TermMode::BRACKETED_PASTE) { format!("\x1b[200~{text}\x1b[201~").into_bytes() } else { text.into_bytes() }
 }
 
 #[cfg(test)]

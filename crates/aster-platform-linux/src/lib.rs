@@ -13,8 +13,10 @@ mod monitors;
 mod notifications;
 mod pty;
 mod pty_host;
+pub mod handover;
 pub mod serial;
 mod shells;
+mod session_info;
 mod text;
 mod thunar;
 mod update;
@@ -32,6 +34,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
+pub fn prepare_graphics(software: bool) {
+    const DRIVER: &str = "LIBGL_ALWAYS_SOFTWARE";
+    const PREVIOUS: &str = "ASTER_PREVIOUS_LIBGL_ALWAYS_SOFTWARE";
+    let previous = std::env::var_os(PREVIOUS);
+    if software {
+        if previous.is_none() {
+            std::env::set_var(PREVIOUS, std::env::var_os(DRIVER).unwrap_or_default());
+        }
+        std::env::set_var(DRIVER, "1");
+    } else if let Some(previous) = previous {
+        if previous.is_empty() { std::env::remove_var(DRIVER); } else { std::env::set_var(DRIVER, previous); }
+        std::env::remove_var(PREVIOUS);
+    }
+}
+
 pub struct Linux;
 
 impl Platform for Linux {
@@ -43,10 +60,16 @@ impl Platform for Linux {
         Ok(LinuxText::new())
     }
 
+    fn session_info() -> std::io::Result<aster_core::session_info::SystemInfo> { session_info::collect() }
+
     fn os_version() -> String {
         std::fs::read_to_string("/etc/os-release").ok().and_then(|text| {
             text.lines().find_map(|line| line.strip_prefix("PRETTY_NAME=")).map(|name| name.trim_matches('"').to_owned())
         }).unwrap_or_default()
+    }
+
+    fn font_faces(family: &str) -> Vec<aster_platform::FontFace> {
+        fonts::faces(family)
     }
 
     fn font_families(monospace: bool) -> Vec<String> {
@@ -78,6 +101,18 @@ impl Platform for Linux {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().into_owned())
     }
 
+    fn foreground_child(pid: u32) -> Option<(u32, String)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        let shell_group: u32 = fields.nth(2)?.parse().ok()?;
+        let foreground: u32 = fields.nth(2)?.parse().ok()?;
+        if foreground == 0 || foreground == shell_group { return None; }
+        let stat = std::fs::read_to_string(format!("/proc/{foreground}/stat")).ok()?;
+        let (name, rest) = stat.split_once('(')?.1.rsplit_once(')')?;
+        let parent: u32 = rest.split_whitespace().nth(1)?.parse().ok()?;
+        (parent == pid).then(|| (foreground, name.to_owned()))
+    }
+
     fn child_processes(pid: u32) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
         entries
@@ -90,6 +125,12 @@ impl Platform for Linux {
             })
             .collect()
     }
+
+    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: std::sync::mpsc::Sender<aster_platform::instance::Query>) -> Option<std::sync::mpsc::Receiver<String>> {
+        instance::listen_queries(wake, queries)
+    }
+
+    fn instance_query(message: &str) -> std::io::Result<String> { instance::query(message) }
 
     fn instance_listen(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>> {
         instance::listen(wake)
@@ -188,6 +229,10 @@ impl Platform for Linux {
         std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join("ssh")).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
     }
 
+    fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<aster_platform::http::Response, PlatformError> {
+        update::http_request(method, url, headers, body)
+    }
+
     fn download(url: &str, out: &mut dyn std::io::Write, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError> {
         update::download(url, out, progress)
     }
@@ -226,11 +271,12 @@ impl Renderer for LinuxRenderer {
     type Device = GlDevice;
 
     fn device(software: bool) -> Result<GlDevice, PlatformError> {
-        if software {
-            return Err(PlatformError::new(-1, "OpenGL ES has no separate software device, Mesa picks the driver for the display"));
-        }
         let display = window::display().ok_or_else(|| PlatformError::new(-1, "no display connection"))?;
-        GlDevice::new(display.display_handle().map_err(handle_error)?.as_raw())
+        let device = GlDevice::new(display.display_handle().map_err(handle_error)?.as_raw())?;
+        if software && !device.software {
+            return Err(PlatformError::new(-1, "the display driver did not provide a software renderer"));
+        }
+        Ok(device)
     }
 
     fn new(device: &GlDevice, window: &LinuxWindow, atlas_size: u32) -> Result<Self, PlatformError> {

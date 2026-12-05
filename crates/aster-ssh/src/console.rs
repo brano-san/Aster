@@ -6,6 +6,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     Data(Vec<u8>),
+    RemoteShell(aster_proto::remote_shell::Command),
     Resize(u16, u16),
     Close,
     Sftp(crate::sftp::Request),
@@ -104,7 +105,7 @@ impl Console {
                         return Some(String::from_utf8_lossy(line).into_owned());
                     }
                 }
-                Input::Resize(..) | Input::Sftp(_) | Input::Interactive(_) | Input::HostKey(_) | Input::Forward(_) => {}
+                Input::RemoteShell(_) | Input::Resize(..) | Input::Sftp(_) | Input::Interactive(_) | Input::HostKey(_) | Input::Forward(_) => {}
                 Input::Close => return None,
             }
         }

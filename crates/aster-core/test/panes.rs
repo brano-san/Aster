@@ -5,6 +5,15 @@ fn area() -> Rect {
 }
 
 #[test]
+fn mixed_splits_follow_visual_reading_order() {
+    let mut node = Node::Leaf(1);
+    node.split(1, Side::Right, 2);
+    node.split(1, Side::Bottom, 3);
+    node.split(2, Side::Bottom, 4);
+    assert_eq!(node.reading_order(area()), [1, 2, 3, 4]);
+}
+
+#[test]
 fn splitting_places_the_new_pane_on_the_requested_side() {
     let mut n = Node::Leaf(1);
     assert!(n.split(1, Side::Right, 2));
@@ -25,7 +34,7 @@ fn removing_a_pane_collapses_its_split() {
     n.split(1, Side::Bottom, 2);
     n.split(2, Side::Left, 3);
     assert!(n.remove(3));
-    assert_eq!(n, Node::Split { axis: Axis::Vertical, ratio: 0.5, a: Box::new(Node::Leaf(1)), b: Box::new(Node::Leaf(2)) });
+    assert_eq!(n, Node::Split { expanded: None, axis: Axis::Vertical, ratio: 0.5, a: Box::new(Node::Leaf(1)), b: Box::new(Node::Leaf(2)) });
     assert!(n.remove(1));
     assert_eq!(n, Node::Leaf(2));
     assert!(!n.remove(2), "the last pane is never removed by the tree");

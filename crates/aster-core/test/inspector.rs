@@ -12,7 +12,7 @@ fn the_inspector_describes_the_focused_terminal_in_a_viewer_tab() {
     let pane = a.focused_pane().unwrap();
     a.terminal(pane).unwrap().lock().feed(b"\x1b]0;build\x07\x1b]9;4;1;40\x07\x1b[?2004h");
     a.woken();
-    let text = a.inspector_text().unwrap();
+    let text = a.inspector_text(pane).unwrap();
     assert!(text.contains("profile                A (local:a)"), "{text}");
     assert!(text.contains("title                  build"), "{text}");
     assert!(text.contains("progress               Normal 40%"), "{text}");
@@ -21,6 +21,20 @@ fn the_inspector_describes_the_focused_terminal_in_a_viewer_tab() {
     a.run(Action::TerminalInspector);
     assert_eq!(a.tabs.len(), tabs + 1);
     assert!(a.tab_title(a.active).starts_with("Inspector: "));
+    let viewer = a.focused_pane().unwrap();
+    let due = a.inspector_deadline().unwrap();
+    a.terminal(pane).unwrap().lock().feed(b"\x1b]2;live title\x07");
+    let before = a.terminal(viewer).unwrap().lock().seq();
+    a.refresh_inspectors(due - std::time::Duration::from_millis(1));
+    assert_eq!(a.terminal(viewer).unwrap().lock().seq(), before);
+    a.refresh_inspectors(due);
+    assert!(a.terminal(viewer).unwrap().lock().buffer_text().contains("OSC 2 live title"));
+    a.run(Action::InspectorRecord);
+    assert!(a.inspector_recording(viewer));
+    a.run(Action::InspectorExport);
+    assert!(a.take_effects().iter().any(|e| matches!(e, crate::app::Effect::ExportInspection { source, viewer: id } if *source == pane && *id == viewer)));
+    a.release_pane(viewer);
+    assert_eq!(a.terminal(pane).unwrap().lock().inspection_log().count(), 0);
 }
 
 #[test]

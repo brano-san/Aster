@@ -22,6 +22,20 @@ fn commands_are_encoded_as_base64_utf16() {
 }
 
 #[test]
+fn disabled_integration_skips_startup_for_interactive_shells() {
+    let profile = powershell("local:test", "Test", Path::new("pwsh.exe"));
+    assert_eq!(profile.args, ["-NoLogo"]);
+    for (command, args) in [("pwsh.exe", profile.args.as_slice()), ("powershell.exe", &[]), ("bash.exe", &[]), ("zsh.exe", &[]), ("fish.exe", &[])] {
+        let req = SpawnRequest {
+            command: command.into(), args: args.to_vec(),
+            local_environment: Some(Box::new(aster_core::environment::LocalEnvironment { disable_shell_integration: true, ..Default::default() })),
+            ..Default::default()
+        };
+        assert!(startup(&req).is_none());
+    }
+}
+
+#[test]
 fn visual_studio_detects_versions_outside_the_previous_fixed_list() {
     let root = std::env::temp_dir().join(format!("aster-vs-profile-{}", std::process::id()));
     let version = root.join("18");

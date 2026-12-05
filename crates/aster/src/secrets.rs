@@ -51,6 +51,7 @@ type SyncConfig = Box<dyn FnOnce(&str) -> Option<(String, u32)> + Send>;
 
 #[derive(Clone)]
 pub enum SecretUse {
+    ReadEntry(VaultEntry),
     Read(String),
     Write(String, Option<String>),
     ReadPrivateKey(String),
@@ -371,6 +372,15 @@ impl Store {
     fn use_secret(&mut self, action: SecretUse, passphrase: Option<&str>) -> UseResult {
         if self.minutes != 0 || self.sealed.is_empty() {
             return match action {
+                SecretUse::ReadEntry(entry) => {
+                    if self.sealed.is_empty() { return Err(VaultIssue::NotConfigured); }
+                    let opened;
+                    let vault = if let Some((vault, _, _)) = &self.unlocked { vault } else {
+                        opened = open_vault(&self.sealed, passphrase.ok_or(VaultIssue::Locked)?)?;
+                        &opened
+                    };
+                    vault.get(&entry.kind, &entry.key).map(|s| Some(s.to_owned())).ok_or(VaultIssue::EntryMissing)
+                }
                 SecretUse::Read(key) => Ok(self.read(&key)),
                 SecretUse::Write(key, value) => self.write(key, value).then_some(None).ok_or(VaultIssue::SaveFailed),
                 SecretUse::ReadPrivateKey(id) => Ok(self.unlocked.as_ref().and_then(|(vault, _, _)| vault.key_file(&id)).map(str::to_owned)),
@@ -395,6 +405,7 @@ impl Store {
         let mut vault = open_vault(&self.sealed, passphrase)?;
         self.apply_pending(&mut vault);
         let (result, edited) = match action {
+            SecretUse::ReadEntry(entry) => (Some(vault.get(&entry.kind, &entry.key).ok_or(VaultIssue::EntryMissing)?.to_owned()), false),
             SecretUse::Read(key) => (Self::lookup(&vault, &key).map(str::to_owned), false),
             SecretUse::ReadPrivateKey(id) => (vault.key_file(&id).map(str::to_owned), false),
             SecretUse::ImportSshIdentity(path) => {

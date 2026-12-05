@@ -1,0 +1,28 @@
+use super::*;
+
+#[test]
+fn transcripts_preserve_binary_output_and_commit_only_successful_responses() {
+    let data = b"%session-changed $1 work\n%begin 1 4 1\nASTER @1 1234,80x24,0,0,6 main shell\n%end 1 4 1\n%begin 2 5 1\nASTER @9 1234,80x24,0,0,1 nope\n%error 2 5 1\n%output %6 hello\\033\\377\\012\n%window-close @1\n%exit\n";
+    let mut reader = Reader::default();
+    let mut events = Vec::new();
+    for chunk in data.chunks(3) { reader.feed(chunk,|e| events.push(e)); }
+    assert_eq!(events,[Event::Session,Event::Tree(1,Layout::Pane(6)),Event::Name(1,"main shell".into()),Event::Output(6,b"hello\x1b\xff\n".to_vec()),Event::Closed(1),Event::Exit]);
+}
+
+#[test]
+fn initial_capture_is_replayed_as_text_and_cursor_coordinates() {
+    let data = b"%begin 1 4 1\nASTER-CAPTURE %5\n%end 1 4 1\n%begin 1 5 1\nfirst\n%exit\n%end 1 5 1\n%begin 1 6 1\nASTER-CURSOR %5 1 2\n%end 1 6 1\n";
+    let mut reader = Reader::default();
+    let mut events = Vec::new();
+    assert_eq!(reader.feed(data,|e| events.push(e)),(data.len(),false));
+    assert_eq!(events,[Event::Output(5,b"\x1b[2J\x1b[Hfirst\r\n%exit".to_vec()),Event::Output(5,b"\x1b[3;2H".to_vec())]);
+}
+
+#[test]
+fn nested_layout_and_literal_hex_input_are_bounded_and_unambiguous() {
+    let t = layout("abcd,80x24,0,0{40x24,0,0,1,39x24,41,0[39x11,41,0,2,39x12,41,12,3]}").unwrap();
+    assert!(matches!(t,Layout::Split { horizontal:true,first:40,total:80,b,.. } if matches!(*b,Layout::Split { horizontal:false,.. })));
+    assert_eq!(layout(r#"{"V":2,"L":{"t":"p","w":80,"h":24,"i":0,"I":"%9"}}"#), Some(Layout::Pane(9)));
+    assert!(layout("abcd,80x24,0,0{1x1,0,0,4").is_none());
+    assert_eq!(input(8,b" '\n\x00\xff"),b"send-keys -H -t %8 20 27 0a 00 ff\n");
+}

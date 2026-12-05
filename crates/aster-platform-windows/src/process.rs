@@ -48,7 +48,7 @@ pub fn current_directory(pid: u32) -> Option<String> {
 #[path = "../test/process.rs"]
 mod tests;
 
-pub fn children(pid: u32) -> Vec<String> {
+pub fn children(pid: u32) -> Vec<(u32, String)> {
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
     let mut own = String::new();
     let mut children = Vec::new();
@@ -62,12 +62,12 @@ pub fn children(pid: u32) -> Vec<String> {
             if entry.th32ProcessID == pid {
                 own = name;
             } else if entry.th32ParentProcessID == pid {
-                children.push(name);
+                children.push((entry.th32ProcessID, name));
             }
             more = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = CloseHandle(snapshot);
     }
-    children.retain(|name| !name.eq_ignore_ascii_case(&own) && !name.eq_ignore_ascii_case("conhost.exe") && !name.eq_ignore_ascii_case("OpenConsole.exe"));
+    children.retain(|(_, name)| !name.eq_ignore_ascii_case(&own) && !name.eq_ignore_ascii_case("conhost.exe") && !name.eq_ignore_ascii_case("OpenConsole.exe"));
     children
 }

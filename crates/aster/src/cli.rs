@@ -12,10 +12,15 @@ pub enum Command {
     Open { dir: String },
     Run {
         command: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pause: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dir: Option<String>,
     },
+    View { path: String },
     Profile { name: String },
+    RecentProfile { number: usize },
+    QuickConnect { provider: aster_core::quick_connect::Provider, query: String },
     Paste { text: String },
     PastePath { path: String },
 }
@@ -26,8 +31,17 @@ pub struct Request {
     pub command: Command,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "query", rename_all = "kebab-case")]
+pub enum Query {
+    PaneList,
+    PaneText { window: Option<u64>, pane: u64, lines: Option<usize> },
+    Recent,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Parsed {
+    Query(Query),
     Request(Command),
     ReplayFixture(String),
     Doctor,
@@ -39,9 +53,15 @@ pub enum Parsed {
 pub const USAGE: &str = "Usage:
   aster [--new-window]      open a new window
   aster [open] DIR          open a tab in DIR
-  aster run [--] CMD ARGS   open a tab running CMD
+  aster run [--pause] [--] CMD ARGS   open a tab running CMD
   aster [--dir DIR] -e CMD [ARGS...]
   aster [--working-directory DIR] -- CMD [ARGS...]
+  aster view FILE           open a read-only file viewer
+  aster pane list           list panes in all windows
+  aster pane text ID [--lines N]    print text from a pane
+  aster recent [N]          list recent profiles or open profile N
+  aster quick-connect ssh|telnet|tcp|serial ADDRESS
+                            connect using the selected protocol
   aster profile NAME        open a tab with the profile NAME
   aster paste TEXT          paste TEXT into the active tab
   aster paste-path PATH     paste a shell-quoted path into the active pane
@@ -92,12 +112,51 @@ pub fn parse(args: &[String], cwd: Option<&Path>) -> Parsed {
         Some(aster_platform_windows::defterm::CLIENT_ARG) if args.len() == 2 && aster_core::default_terminal::valid_token(&args[1]) => {
             Parsed::Request(Command::DelegatedConsole { token: args[1].clone() })
         }
+        Some("pane") => match &args[1..] {
+            [list] if list == "list" => Parsed::Query(Query::PaneList),
+            [op, id, rest @ ..] if op == "text" => {
+                let (window, pane) = match id.split_once(':') {
+                    Some((w, p)) => match w.parse() { Ok(w) => (Some(w), p), Err(_) => return Parsed::Error("invalid window id".into()) },
+                    None => (None, id.as_str()),
+                };
+                let Ok(pane) = pane.parse() else { return Parsed::Error("invalid pane id".into()) };
+                let lines = match rest {
+                    [] => None,
+                    [flag, n] if flag == "--lines" => match n.parse() { Ok(n) => Some(n), Err(_) => return Parsed::Error("invalid line count".into()) },
+                    _ => return Parsed::Error("expected --lines N".into()),
+                };
+                Parsed::Query(Query::PaneText { window, pane, lines })
+            }
+            _ => Parsed::Error("expected pane list or pane text ID [--lines N]".into()),
+        },
+        Some("recent") => match &args[1..] {
+            [] => Parsed::Query(Query::Recent),
+            [n] => match n.parse::<usize>() {
+                Ok(number) if number > 0 => Parsed::Request(Command::RecentProfile { number }),
+                _ => Parsed::Error("recent takes a positive profile number".into()),
+            },
+            _ => Parsed::Error("recent takes a positive profile number".into()),
+        },
+        Some("quick-connect") => {
+            use aster_core::quick_connect::Provider;
+            let [kind, query] = &args[1..] else { return Parsed::Error("quick-connect requires a protocol and an address".into()) };
+            let provider = match kind.as_str() {
+                "ssh" => Provider::Ssh, "telnet" => Provider::Telnet, "tcp" => Provider::Tcp, "serial" => Provider::Serial,
+                _ => return Parsed::Error("unknown quick-connect protocol".into()),
+            };
+            if query.trim().is_empty() || query.chars().any(char::is_control) { return Parsed::Error("invalid connection address".into()); }
+            Parsed::Request(Command::QuickConnect { provider, query: query.clone() })
+        }
         Some("open") => match args.len() {
             1 => Parsed::Request(Command::Open { dir: absolute(".") }),
             2 => Parsed::Request(Command::Open { dir: absolute(&args[1]) }),
             _ => Parsed::Error("open takes one folder".into()),
         },
         Some("run" | "-e" | "--") => parse_run(args, None),
+        Some("view") => match &args[1..] {
+            [file] => Parsed::Request(Command::View { path: absolute(file) }),
+            _ => Parsed::Error("view requires one file".into()),
+        },
         Some("profile") => match args.get(1..).unwrap_or_default() {
             [] => Parsed::Error("profile needs a name".into()),
             name => Parsed::Request(Command::Profile { name: name.join(" ") }),
@@ -119,12 +178,14 @@ pub fn parse(args: &[String], cwd: Option<&Path>) -> Parsed {
 }
 
 fn parse_run(args: &[String], dir: Option<String>) -> Parsed {
-    let start = if args[0] == "run" && args.get(1).is_some_and(|arg| arg == "--") { 2 } else { 1 };
+    let pause = args[0] == "run" && args.get(1).is_some_and(|arg| arg == "--pause");
+    let mut start = 1 + usize::from(pause);
+    if args[0] == "run" && args.get(start).is_some_and(|arg| arg == "--") { start += 1; }
     let command = &args[start..];
     if command.first().is_none_or(String::is_empty) {
         Parsed::Error(format!("{} needs a command", args[0]))
     } else {
-        Parsed::Request(Command::Run { command: command.to_vec(), dir })
+        Parsed::Request(Command::Run { command: command.to_vec(), dir, pause })
     }
 }
 

@@ -1,0 +1,92 @@
+use crate::app::{App, Effect, Tab, TOAST};
+use crate::i18n::{t, tf};
+use crate::overlay::{OverlayKind, Pick};
+use crate::panes::{Node, PaneId};
+
+impl App {
+    pub fn active_title(&self) -> String { self.workspace_window_title(self.tab_title(self.active)) }
+
+    pub(crate) fn request_pane_windows(&mut self) {
+        if let Some(pane) = self.focused_pane().filter(|p| self.mux_source(*p).is_none() && self.panes.contains_key(p) && self.tabs.iter().any(|t| t.root.contains(*p))) {
+            self.push(Effect::ListPaneWindows(pane));
+        }
+    }
+
+    pub fn pane_windows(&mut self, pane: PaneId, windows: Vec<(u64, String)>) {
+        if !self.panes.contains_key(&pane) { return; }
+        self.open_overlay(OverlayKind::PaneWindows(pane));
+        let rows = std::iter::once(Pick { label: t("New window").into(), value: "new".into(), ..Default::default() })
+            .chain(windows.into_iter().map(|(id, title)| Pick { label: tf("Window {number}", &[("number", &id.to_string())]), hint: title,
+                value: id.to_string(), ..Default::default() })).collect();
+        self.overlay.as_mut().unwrap().replace_results(rows);
+    }
+
+    pub fn pane_move_failed(&mut self) { self.toast(t("The pane or destination window is no longer available").into(), TOAST); }
+
+    pub fn move_live_pane(&mut self, pane: PaneId, dest: &mut App) -> bool {
+        if self.mux_source(pane).is_some() { return false; }
+        let Some(index) = self.tabs.iter().position(|tab| tab.root.contains(pane)) else { return false };
+        if dest.panes.contains_key(&pane) || dest.closing.is_some() || self.closing.is_some() { return false; }
+        let Some(mut item) = self.panes.remove(&pane) else { return false };
+        if self.running_macro.as_ref().is_some_and(|m| m.pane == Some(pane)) { self.stop_macro(t("Macro cancelled")); }
+        let tab = if self.tabs[index].root == Node::Leaf(pane) {
+            let tab = self.tabs.remove(index);
+            self.mru.remove(tab.key);
+            if self.active >= self.tabs.len() || index < self.active { self.active = self.active.saturating_sub(1); }
+            tab
+        } else {
+            self.tabs[index].remove_leaf(pane);
+            Tab::new(Node::Leaf(pane), pane)
+        };
+        let mut other = Vec::new();
+        {
+            let mut route = item.route.write().unwrap();
+            *route = (dest.sender.clone(), dest.wake.clone());
+            while let Ok(event) = self.events.try_recv() {
+                if event.0 == pane { let _ = dest.sender.send(event); } else { other.push(event); }
+            }
+        }
+        for (id, generation, event) in other { self.apply_terminal_event(id, generation, event); }
+        item.status = Default::default();
+        macro_rules! move_entry {
+            ($field:ident) => {
+                if let Some(entry) = self.$field.remove(&pane) { dest.$field.insert(pane, entry); }
+            };
+        }
+        move_entry!(offers);
+        move_entry!(prompts);
+        move_entry!(ssh_auth);
+        move_entry!(ssh_host_keys);
+        move_entry!(ssh_status);
+        move_entry!(ssh_forwards);
+        move_entry!(last_dirs);
+        move_entry!(git_status);
+        move_entry!(command_bookmarks);
+        move_entry!(saved_files);
+        move_entry!(file_viewers);
+        move_entry!(git_views);
+        dest.transfers.extend(self.transfers.extract_if(.., |r| r.pane == pane));
+        if self.workspace_dirs.remove(&pane) { dest.workspace_dirs.insert(pane); }
+        if self.type_secret_request.is_some_and(|r| r.0 == pane) { self.type_secret_request = None; }
+        self.release_pane(pane);
+        dest.panes.insert(pane, item);
+        let at = dest.tab_insert_index(tab.pinned);
+        dest.mru.visit(tab.key);
+        if !dest.tabs.is_empty() && at <= dest.active { dest.active += 1; }
+        dest.tabs.insert(at, tab);
+        dest.activate(at);
+        self.track_tab();
+        dest.track_tab();
+        dest.overlay = None;
+        self.overlay = None;
+        self.close_window_if_no_tabs();
+        self.dirty = true;
+        dest.dirty = true;
+        (dest.wake)();
+        true
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/window_panes.rs"]
+mod tests;

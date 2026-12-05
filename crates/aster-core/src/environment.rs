@@ -8,6 +8,7 @@ pub struct LocalEnvironment {
     pub profile: Variables,
     pub refresh: bool,
     pub set_comspec: bool,
+    pub disable_shell_integration: bool,
 }
 
 pub struct RegistryValue {

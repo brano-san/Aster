@@ -118,6 +118,7 @@ impl App {
         if !matches!(event, SshEvent::Forwards(_)) { self.ssh_auth_paste = None; }
         let now = self.clock();
         match event {
+            SshEvent::RemoteShell(report) => self.remote_shell_report(pane, report),
             SshEvent::HostKey(prompt) => self.show_ssh_host_key(pane, prompt),
             SshEvent::Challenge(challenge) => { self.ssh_auth.insert(pane, Panel::new(challenge, now)); }
             SshEvent::Finished => {

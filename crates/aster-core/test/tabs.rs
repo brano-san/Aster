@@ -763,6 +763,30 @@ fn animations_off_suppresses_tab_toasts_after_a_switch() {
 }
 
 #[test]
+fn system_frame_keeps_tabs_and_temporary_chrome_toggle_preserves_config() {
+    use crate::config::WindowFrame;
+    let mut a = app(2);
+    a.set_config(Config::parse("[appearance]\nwindow-frame = 'system'\nanimations = false").unwrap());
+    a.chrome = a.tab_chrome();
+    assert!(a.chrome.tabs[1].rect.w > 0.0 && a.chrome.settings.w > 0.0);
+    assert_eq!((a.chrome.caption.h, a.chrome.close.w, a.chrome.tab_bar.y), (0.0, 0.0, 0.0));
+    assert_eq!(a.chrome.content.y, a.chrome.tab_bar.bottom());
+    a.run(Action::ToggleChrome);
+    assert_eq!(a.window_frame(), WindowFrame::None);
+    assert_eq!(a.config.appearance.window_frame, WindowFrame::System);
+    assert!(a.tab_chrome().tabs.is_empty());
+    let alt = Mods { alt: true, ..Mods::NONE };
+    key(&mut a, Key::Char('1'), alt);
+    key(&mut a, Key::Char('2'), alt);
+    assert!(a.tab_toast.as_ref().is_some_and(|toast| toast.text.starts_with("2 / 2")));
+    a.run(Action::ToggleChrome);
+    assert_eq!(a.window_frame(), WindowFrame::System);
+    a.set_config(Config::parse("[appearance]\nwindow-frame = 'none'").unwrap());
+    a.run(Action::ToggleChrome);
+    assert!(a.tab_chrome().close.w > 0.0);
+}
+
+#[test]
 fn settings_live_in_their_own_tab_and_come_back_where_they_were() {
     let mut a = app(1);
     key(&mut a, Key::Char(','), Mods { ctrl: true, ..Mods::NONE });

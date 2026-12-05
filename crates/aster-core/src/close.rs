@@ -53,8 +53,10 @@ impl CommandWatch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloseTarget {
     Pane(PaneId),
+    Restart(PaneId),
     PaneProfile(PaneId, String),
     Tabs(Vec<PaneId>),
+    Workspace(Option<String>),
     Window,
 }
 
@@ -108,8 +110,9 @@ impl App {
 
     fn target_panes(&self, target: &CloseTarget) -> Vec<PaneId> {
         match target {
-            CloseTarget::Pane(id) | CloseTarget::PaneProfile(id, _) => vec![*id],
+            CloseTarget::Pane(id) | CloseTarget::Restart(id) | CloseTarget::PaneProfile(id, _) => vec![*id],
             CloseTarget::Tabs(reps) => self.tabs.iter().filter(|t| reps.iter().any(|p| t.root.contains(*p))).flat_map(|t| t.root.panes()).collect(),
+            CloseTarget::Workspace(name) => self.workspaces.iter().filter(|w| &w.name == name).flat_map(|w| &w.tabs).flat_map(|t| t.root.panes()).collect(),
             CloseTarget::Window => self.all_tabs().flat_map(|t| t.root.panes()).collect(),
         }
     }
@@ -282,9 +285,11 @@ impl App {
         self.dirty = true;
     }
 
-    fn close_now(&mut self, target: CloseTarget) {
+    pub(crate) fn close_now(&mut self, target: CloseTarget) {
         match target {
             CloseTarget::Pane(id) => self.close_pane(id),
+            CloseTarget::Restart(id) => self.restart_session(id),
+            CloseTarget::Workspace(name) => self.delete_workspace(name.as_deref()),
             CloseTarget::PaneProfile(pane, profile) => self.replace_pane_profile(pane, &profile),
             CloseTarget::Tabs(reps) => {
                 for rep in reps {

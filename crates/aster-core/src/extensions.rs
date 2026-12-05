@@ -14,6 +14,8 @@ use std::sync::Arc;
 pub enum Status {
     Stopped,
     Starting,
+    NeedsPermission,
+    Revoked,
     Running,
     Failed(String),
 }
@@ -60,7 +62,19 @@ pub enum Request {
     InstallFile(PathBuf),
     InstallCatalog(CatalogEntry),
     Remove(String),
+    Permissions(Grant, bool),
     OpenFolder(Option<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub id: String,
+    pub version: String,
+    pub permissions: aster_ext::Permissions,
+}
+
+impl From<&Manifest> for Grant {
+    fn from(m: &Manifest) -> Self { Self { id: m.id.clone(), version: m.version.clone(), permissions: m.requested() } }
 }
 
 #[derive(Debug)]
@@ -86,8 +100,13 @@ pub enum Action {
 
 impl App {
     pub fn set_extensions(&mut self, snapshot: Arc<Snapshot>) {
+        if self.overlay.as_ref().and_then(|o| o.extension_grant.as_ref()).is_some_and(|grant| !snapshot.installed.iter()
+            .any(|e| matches!(e.status, Status::NeedsPermission | Status::Revoked) && Grant::from(&e.manifest) == *grant)) {
+            self.overlay = None;
+        }
         self.extensions = snapshot;
         self.refresh_extension_contributions();
+        self.offer_extension_grant();
     }
 
     pub(crate) fn extension_entries(&self) -> impl Iterator<Item = &Installed> {
@@ -95,7 +114,7 @@ impl App {
     }
 
     fn extension_commands(&self) -> impl Iterator<Item = (&Manifest, &aster_ext::Command)> {
-        self.extension_entries().filter(|entry| entry.status == Status::Running)
+        self.extension_entries().filter(|entry| entry.status == Status::Running && entry.manifest.requested().contains(&aster_ext::Permission::CommandRun))
             .flat_map(|entry| entry.manifest.commands.iter().map(|command| (&entry.manifest, command)))
     }
 
@@ -106,6 +125,7 @@ impl App {
 
     pub(crate) fn dynamic_actions(&self) -> Vec<ProfileAction> {
         let mut actions = self.profile_actions();
+        actions.extend(self.config.key_tables.keys().map(|name| ProfileAction { action: KeyAction::ActivateKeyTable(name.clone()), name: None }));
         actions.extend(self.extension_commands().map(|(manifest, command)| ProfileAction {
             action: key_action(manifest, command), name: Some(command_label(manifest, command)),
         }));

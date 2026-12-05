@@ -9,7 +9,7 @@ fn request() -> SpawnRequest {
         cwd: Some(PathBuf::from("/srv/app")),
         env: vec![("TERM".into(), "xterm-256color".into()), ("EMPTY".into(), String::new())],
         local_environment: Some(Box::new(aster_core::environment::LocalEnvironment {
-            refresh: true, set_comspec: true, global: [("A".into(), "$HOME".into())].into(), profile: [("A".into(), "$A/bin".into())].into(),
+            refresh: true, set_comspec: true, disable_shell_integration: true, global: [("A".into(), "$HOME".into())].into(), profile: [("A".into(), "$A/bin".into())].into(),
         })),
         cols: 120,
         rows: 40,
@@ -195,6 +195,8 @@ fn persistent_connections_replay_output_and_keep_sessions_independent() {
     pty.resize(90, 25);
     writer.write_all(b"history").unwrap();
     read_some(&mut *reader, "echo:history");
+    pty.protected_writer().unwrap()(b"test-value".to_vec()).unwrap();
+    read_some(&mut *reader, "echo:test-value");
     pty.detach();
     first_connection.join().unwrap().unwrap();
     assert_eq!(wait(), None);
@@ -210,7 +212,7 @@ fn persistent_connections_replay_output_and_keep_sessions_independent() {
     assert!(seen.killed.load(Ordering::SeqCst));
     assert_eq!(client.list().unwrap(), [list.remove(0)]);
     let (mut spawned, replay) = client.attach(first).unwrap();
-    assert_eq!(replay, b"echo:history");
+    assert_eq!(replay, b"echo:historyecho:<secret>");
     let (observer, _) = persistent_connection(host.clone(), seen.clone(), "token");
     observer.unwrap().kill_detached(first).unwrap();
     spawned.pty.force_resize(90, 25);

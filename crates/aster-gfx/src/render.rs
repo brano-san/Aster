@@ -58,7 +58,7 @@ pub mod kind {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Instance {
     pub rect: [f32; 4],
     pub uv: [f32; 4],
@@ -72,6 +72,8 @@ pub struct Instance {
 const NO_CLIP: [f32; 4] = [-1e9, -1e9, 1e9, 1e9];
 
 pub struct DrawList {
+    pub full_damage: bool,
+    pub terminals: Vec<std::ops::Range<usize>>,
     pub clear: Color,
     pub instances: Vec<Instance>,
     pub round: bool,
@@ -80,12 +82,14 @@ pub struct DrawList {
 
 impl Default for DrawList {
     fn default() -> Self {
-        Self { clear: Color::default(), instances: Vec::with_capacity(4096), round: true, clip: NO_CLIP }
+        Self { full_damage: false, terminals: Vec::new(), clear: Color::default(), instances: Vec::with_capacity(4096), round: true, clip: NO_CLIP }
     }
 }
 
 impl DrawList {
     pub fn reset(&mut self, clear: Color) {
+        self.full_damage = false;
+        self.terminals.clear();
         self.clear = clear;
         self.instances.clear();
         self.clip = NO_CLIP;
@@ -188,6 +192,18 @@ impl DrawList {
         for i in self.instances.iter_mut().skip(from) {
             i.rect[0] += dx;
             i.rect[1] += dy;
+        }
+    }
+
+    pub fn fit_preview(&mut self, from: usize, (x, y): (f32, f32), scale: f32, bounds: Rect) {
+        for instance in &mut self.instances[from..] {
+            let [left, top, w, h] = instance.rect;
+            instance.rect = [x + left * scale, y + top * scale, w * scale, h * scale];
+            let [l, t, r, b] = instance.clip;
+            instance.clip = [(x + l * scale).max(bounds.x), (y + t * scale).max(bounds.y),
+                (x + r * scale).min(bounds.right()), (y + b * scale).min(bounds.bottom())];
+            instance.radius *= scale;
+            instance.border *= scale;
         }
     }
 

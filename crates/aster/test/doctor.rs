@@ -57,6 +57,9 @@ fn the_renderer_check_reads_the_last_run_from_the_log() {
     assert_eq!(renderer_check(None).status, Status::Ok);
     let gpu = "x INFO renderer_new{warp=false}: d3d: renderer ready warp=false\n";
     assert!(renderer_check(Some(gpu)).detail.contains("used the GPU"));
+    let explicit = renderer_check(Some("rendering{requested_software=true}: renderer ready warp=true"));
+    assert_eq!(explicit.status, Status::Ok);
+    assert!(explicit.detail.contains("by request"));
     let software = "old renderer ready warp=false\nnew renderer ready warp=true\n";
     assert_eq!(renderer_check(Some(software)).status, Status::Warn);
     assert_eq!(renderer_check(Some("renderer ready software=true")).status, Status::Warn);
@@ -70,12 +73,12 @@ fn shells_report_their_integration() {
         Profile::new("local:nu", "Nu", "nu", &[]),
         Profile::new("local:pwsh", "PowerShell", "pwsh", &["-NoExit", &"A".repeat(80)]),
     ];
-    let checks = shell_checks(&profiles);
+    let checks = shell_checks(&profiles, &Config::default());
     assert_eq!(checks[0].detail, "/bin/bash -l · shell integration marks");
     assert!(checks[1].detail.ends_with("folder reported through PROMPT"));
     assert!(checks[2].detail.ends_with("no shell integration"));
     assert_eq!(checks[3].detail, "pwsh -NoExit … · shell integration marks");
-    assert_eq!(shell_checks(&[])[0].status, Status::Warn);
+    assert_eq!(shell_checks(&[], &Config::default())[0].status, Status::Warn);
 }
 
 #[test]

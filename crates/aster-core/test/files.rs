@@ -50,6 +50,62 @@ fn list_request(a: &mut App) -> (u64, Vec<String>) {
 }
 
 #[test]
+fn preview_and_batch_collision_choices_follow_the_file_selection() {
+    let (mut a, pane) = ssh_app();
+    a.run(Action::OpenFiles);
+    listed(&mut a, pane, "/");
+    requests(&mut a);
+    a.files.as_mut().unwrap().select_row(1, Mods::NONE);
+    key(&mut a, Key::Space);
+    assert_eq!(requests(&mut a), [FileRequest::View { remote: "/notes.txt".into(), preview: true, target: None }]);
+    a.files.as_mut().unwrap().select_row(2, Mods { shift: true, ..Mods::NONE });
+    a.download_selected();
+    let requests_sent = requests(&mut a);
+    let [FileRequest::Download { id: a_id, .. }, FileRequest::Download { id: b_id, .. }] = requests_sent.as_slice() else { panic!("{requests_sent:?}") };
+    a.files_reply(pane, FileReply::Collision { id: *a_id, local: "notes.txt".into(), replaceable: true });
+    a.choose_download_conflict(*a_id, "all");
+    a.choose_download_conflict(*a_id, "overwrite");
+    assert!(matches!(requests(&mut a).as_slice(), [FileRequest::Download { choice: Collision::Overwrite, .. }]));
+    a.files_reply(pane, FileReply::Collision { id: *b_id, local: "photo.jpg".into(), replaceable: false });
+    assert!(a.overlay.as_ref().is_some_and(|o| o.items.iter().all(|p| p.value != "overwrite")));
+    a.close_overlay();
+    assert!(requests(&mut a).is_empty());
+    assert!(a.transfers.iter().any(|t| t.id == *b_id && matches!(t.state, TransferState::Done(_))));
+}
+
+#[test]
+fn restored_sftp_view_uses_its_shell_connection_and_reads_once_after_login() {
+    let (mut a, source) = ssh_app();
+    let profile = a.panes[&source].source_profile.id.clone();
+    let saved = crate::file_viewer::SavedFile::Remote { profile, host: "box".into(), path: "/docs/notes.txt".into(), transient: None };
+    let viewer = a.restore_file_view(&saved);
+    a.bind_restored_file_connections();
+    assert!(a.panes[&viewer].pending.is_none());
+    a.set_ssh_forwards(source, vec![]);
+    assert_eq!(requests(&mut a), [FileRequest::View { remote: "/docs/notes.txt".into(), preview: false, target: Some(viewer) }]);
+    a.set_ssh_forwards(source, vec![]);
+    assert!(requests(&mut a).is_empty());
+}
+
+#[test]
+fn copy_remote_paths_joins_root_and_nested_selections_in_display_order() {
+    let (mut a, pane) = ssh_app();
+    a.run(Action::OpenFiles);
+    listed(&mut a, pane, "/");
+    a.files.as_mut().unwrap().select_row(2, Mods::NONE);
+    a.files.as_mut().unwrap().select_row(0, Mods { ctrl: true, ..Mods::NONE });
+    a.on_event(Event::Key { key: Key::Char('C'), mods: Mods { ctrl: true, ..Mods::NONE }, pressed: true });
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(s) if s == "/docs\n/photo.jpg")));
+    a.browse("/srv/team/".into());
+    listed(&mut a, pane, "/srv/team/");
+    let page = a.files.as_mut().unwrap();
+    page.select_row(1, Mods::NONE);
+    page.select_row(2, Mods { shift: true, ..Mods::NONE });
+    a.run(Action::CopyRemotePath);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(s) if s == "/srv/team/docs\n/srv/team/notes.txt")));
+}
+
+#[test]
 fn remote_files_start_in_the_shell_directory_and_keep_the_last_browsed_path() {
     let (mut a, pane) = ssh_app();
     a.terminal(pane).unwrap().lock().feed(b"\x1b]7;file://box/srv/project\x07");
@@ -210,7 +266,7 @@ fn enter_on_a_file_downloads_it_and_progress_updates_the_transfer() {
     }
     key(&mut a, Key::Enter);
     let reqs = requests(&mut a);
-    let FileRequest::Download { id, remote } = &reqs[0] else { panic!("{reqs:?}") };
+    let FileRequest::Download { id, remote, .. } = &reqs[0] else { panic!("{reqs:?}") };
     assert_eq!(remote, "/srv/notes.txt");
     a.files_reply(pane, FileReply::Progress { id: *id, done: 1024, total: 2048 });
     assert_eq!(a.transfers_of(pane)[0].done, 1024);

@@ -16,6 +16,10 @@ impl App {
 
     pub(crate) fn command_picks(&self) -> Vec<Pick> {
         let mut picks: Vec<_> = Action::all()
+            .filter(|a| !matches!(a, Action::InstallShellIntegration | Action::RemoveShellIntegration) || self.remote_hook_pane().is_some())
+            .filter(|a| !matches!(a, Action::FindFile | Action::GitDiff) || self.finder_pane().is_some())
+            .filter(|a| *a != Action::SessionInfo || self.session_info_pane().is_some())
+            .filter(|a| *a != Action::ShowCrashReport || self.crash.report.is_some())
             .filter(|a| !matches!(a, Action::SerialSpeed | Action::SerialBreak) || self.serial_pane().is_some())
             .filter(|a| *a != Action::SaveLayout || self.can_save_layout())
             .filter(|a| *a != Action::SaveAsProfile || self.focused_pane().is_some_and(|id| self.panes.contains_key(&id)))

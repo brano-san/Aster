@@ -18,6 +18,8 @@ pub struct SessionState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowState {
+    #[serde(flatten)]
+    pub workspace_info: WorkspaceInfo,
     pub tabs: Vec<TabState>,
     pub active: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -31,10 +33,25 @@ pub struct WindowState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceState {
+    #[serde(flatten)]
+    pub info: WorkspaceInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub tabs: Vec<TabState>,
     pub active: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceInfo {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(rename = "default-profile", skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
+    pub pinned: bool,
+    pub last_used: u64,
+    pub root: Option<String>,
+    pub color: Option<u32>,
 }
 
 impl WindowState {
@@ -62,15 +79,16 @@ pub struct TabState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum NodeState {
+    Viewer { file: crate::file_viewer::SavedFile },
     Pane(Box<PaneState>),
-    Split { vertical: bool, ratio: f32, a: Box<NodeState>, b: Box<NodeState> },
+    Split { vertical: bool, ratio: f32, #[serde(default, skip_serializing_if = "Option::is_none")] expanded: Option<usize>, a: Box<NodeState>, b: Box<NodeState> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ProfileLayout {
     Pane { profile: String, cwd: Option<String> },
-    Split { vertical: bool, ratio: f32, a: Box<ProfileLayout>, b: Box<ProfileLayout> },
+    Split { vertical: bool, ratio: f32, #[serde(default, skip_serializing_if = "Option::is_none")] expanded: Option<usize>, a: Box<ProfileLayout>, b: Box<ProfileLayout> },
 }
 
 impl ProfileLayout {
@@ -84,7 +102,7 @@ impl ProfileLayout {
                 }
                 NodeState::Pane(Box::new(PaneState { profile: source, cwd: cwd.clone(), buffer: Vec::new(), name: None, host_id: None }))
             }
-            Self::Split { vertical, ratio, a, b } => NodeState::Split {
+            Self::Split { vertical, ratio, expanded, a, b } => NodeState::Split { expanded: *expanded,
                 vertical: *vertical, ratio: if ratio.is_finite() { *ratio } else { 0.5 },
                 a: Box::new(a.resolve(profiles)?), b: Box::new(b.resolve(profiles)?),
             },
@@ -179,7 +197,8 @@ impl App {
                 };
                 ProfileLayout::Pane { profile, cwd: self.pane_cwd(*id).or_else(|| pane.profile.cwd.clone()) }
             }
-            Node::Split { axis, ratio, a, b } => ProfileLayout::Split {
+            Node::Split { axis, ratio, expanded, a, b } => ProfileLayout::Split {
+                expanded: expanded.and_then(|id| node.panes().iter().position(|&p| p == id)),
                 vertical: *axis == Axis::Vertical, ratio: *ratio,
                 a: Box::new(self.capture_layout(a, layout_id, config)?), b: Box::new(self.capture_layout(b, layout_id, config)?),
             },
@@ -218,6 +237,12 @@ impl App {
         if let Some(pane) = self.panes.get_mut(&pane) { pane.host_id = id; }
     }
 
+    pub fn pane_allows_output_stream(&self, pane: PaneId) -> bool {
+        self.panes.get(&pane).is_some_and(|p| !p.profile.private && !p.profile.viewer)
+    }
+
+    pub fn pane_profile_id(&self, pane: PaneId) -> Option<&str> { self.panes.get(&pane).map(|p| p.profile.id.as_str()) }
+
     pub fn pane_profile_name(&self, pane: PaneId) -> Option<&str> {
         self.panes.get(&pane).map(|pane| pane.profile.name.as_str())
     }
@@ -234,6 +259,7 @@ impl App {
     fn node_state(&self, node: &Node, checkpoint: bool) -> Option<NodeState> {
         Some(match node {
             Node::Leaf(id) => {
+                if let Some(file) = self.saved_files.get(id) { return Some(NodeState::Viewer { file: file.clone() }); }
                 let pane = self.panes.get(id).filter(|p| !p.profile.hold && !p.profile.private)?;
                 let (cwd, buffer) = if checkpoint {
                     let cwd = pane.terminal.lock().cwd().map(str::to_owned).or_else(|| pane.profile.cwd.clone());
@@ -245,8 +271,10 @@ impl App {
                 };
                 NodeState::Pane(Box::new(PaneState { profile: pane.source_profile.clone(), name: pane.name.clone(), cwd, buffer, host_id: pane.host_id }))
             }
-            Node::Split { axis, ratio, a, b } => match (self.node_state(a, checkpoint), self.node_state(b, checkpoint)) {
-                (Some(a), Some(b)) => NodeState::Split { vertical: *axis == Axis::Vertical, ratio: *ratio, a: Box::new(a), b: Box::new(b) },
+            Node::Split { axis, ratio, expanded, a, b } => match (self.node_state(a, checkpoint), self.node_state(b, checkpoint)) {
+                (Some(a), Some(b)) => NodeState::Split {
+                    expanded: expanded.map(|id| node.panes().into_iter().filter(|p| self.saved_files.contains_key(p) || self.panes.get(p).is_some_and(|p| !p.profile.hold && !p.profile.private)).position(|p| p == id).unwrap_or(0)),
+                    vertical: *axis == Axis::Vertical, ratio: *ratio, a: Box::new(a), b: Box::new(b) },
                 (Some(one), None) | (None, Some(one)) => one,
                 (None, None) => return None,
             },
@@ -259,7 +287,7 @@ impl App {
 
     fn capture_tab(&self, t: &Tab, checkpoint: bool) -> Option<TabState> {
         let root = self.node_state(&t.root, checkpoint)?;
-        let focus = t.root.panes().into_iter().filter(|id| self.panes.get(id).is_some_and(|pane| !pane.profile.hold && !pane.profile.private))
+        let focus = t.root.panes().into_iter().filter(|id| self.saved_files.contains_key(id) || self.panes.get(id).is_some_and(|pane| !pane.profile.hold && !pane.profile.private))
             .position(|id| id == t.focus).unwrap_or(0);
         Some(TabState { root, focus, title: t.title.clone(), color: t.color.clone(), pinned: t.pinned })
     }
@@ -277,16 +305,16 @@ impl App {
     }
 
     fn capture_session(&self, checkpoint: bool) -> WindowState {
-        let workspace = self.capture_workspace(self.workspace.as_deref(), &self.tabs, self.active, checkpoint);
+        let workspace = self.capture_workspace(&self.workspace_info, self.workspace.as_deref(), &self.tabs, self.active, checkpoint);
         let workspaces = self.workspaces.iter().map(|workspace| {
-            self.capture_workspace(workspace.name.as_deref(), &workspace.tabs, workspace.active, checkpoint)
+            self.capture_workspace(&workspace.info, workspace.name.as_deref(), &workspace.tabs, workspace.active, checkpoint)
         }).collect();
         let closed = if !checkpoint && self.config.terminal.remember_closed_tabs { self.closed_tabs.clone() } else { Vec::new() };
-        WindowState { tabs: workspace.tabs, active: workspace.active, workspace: workspace.name, workspaces, closed }
+        WindowState { workspace_info: workspace.info, tabs: workspace.tabs, active: workspace.active, workspace: workspace.name, workspaces, closed }
     }
 
-    fn capture_workspace(&self, name: Option<&str>, tabs: &[Tab], active: usize, checkpoint: bool) -> WorkspaceState {
-        let mut state = WorkspaceState { name: name.map(str::to_owned), ..WorkspaceState::default() };
+    fn capture_workspace(&self, info: &WorkspaceInfo, name: Option<&str>, tabs: &[Tab], active: usize, checkpoint: bool) -> WorkspaceState {
+        let mut state = WorkspaceState { info: info.clone(), name: name.map(str::to_owned), ..WorkspaceState::default() };
         for (index, tab) in tabs.iter().enumerate() {
             if let Some(tab) = self.capture_tab(tab, checkpoint) {
                 if index <= active {
@@ -304,6 +332,7 @@ impl App {
 
     fn build_session_node(&mut self, state: &NodeState, mode: RestoreMode) -> Node {
         match state {
+            NodeState::Viewer { file } => Node::Leaf(self.restore_file_view(file)),
             NodeState::Pane(p) => {
                 let profile = Profile { elevated: false, ..p.profile.clone() };
                 let id: PaneId = self.new_pane_in(profile, p.cwd.clone());
@@ -319,10 +348,11 @@ impl App {
                 }
                 Node::Leaf(id)
             }
-            NodeState::Split { vertical, ratio, a, b } => {
+            NodeState::Split { vertical, ratio, expanded, a, b } => {
                 let a = self.build_session_node(a, mode);
                 let b = self.build_session_node(b, mode);
-                Node::Split { axis: if *vertical { Axis::Vertical } else { Axis::Horizontal }, ratio: ratio.clamp(0.05, 0.95), a: Box::new(a), b: Box::new(b) }
+                let expanded = expanded.and_then(|i| a.panes().into_iter().chain(b.panes()).nth(i));
+                Node::Split { expanded, axis: if *vertical { Axis::Vertical } else { Axis::Horizontal }, ratio: ratio.clamp(0.05, 0.95), a: Box::new(a), b: Box::new(b) }
             }
         }
     }
@@ -333,14 +363,16 @@ impl App {
         self.tabs = tabs;
         self.active = active;
         self.workspace.clone_from(&state.workspace);
+        self.workspace_info.clone_from(&state.workspace_info);
         if self.config.terminal.remember_closed_tabs && self.closed_tabs.is_empty() {
             self.closed_tabs = state.closed.iter().rev().take(crate::app::CLOSED_TABS).rev().cloned().collect();
         }
         for workspace in &state.workspaces {
             let (tabs, active) = self.restore_tabs(Vec::new(), &workspace.tabs, workspace.active);
-            self.workspaces.push(crate::workspaces::Workspace { name: workspace.name.clone(), tabs, active, ..Default::default() });
+            self.workspaces.push(crate::workspaces::Workspace { info: workspace.info.clone(), name: workspace.name.clone(), tabs, active, ..Default::default() });
         }
         self.dirty = true;
+        self.restore_workspace_colors();
         !self.tabs.is_empty() || state.has_layout()
     }
 

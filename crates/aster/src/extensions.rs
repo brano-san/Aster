@@ -21,6 +21,7 @@ pub enum Event {
 }
 
 enum Input {
+    Watch(u64, Option<(crate::session::OutputReader, u64)>),
     Scan { disabled: Vec<String>, language: String },
     Request(WindowId, Request),
 }
@@ -38,6 +39,8 @@ struct Mounted {
     installed: Installed,
     generation: u64,
     enabled: bool,
+    permission_status: Option<Status>,
+    stream: Option<crate::extension_output::Stream>,
     process: Option<Process>,
 }
 
@@ -48,9 +51,28 @@ impl Host {
         let (downloaded, downloads) = unbounded();
         let worker = thread::Builder::new().name("aster-extensions".into()).spawn(move || {
             let mut state = State::default();
+            let clock = crossbeam_channel::tick(std::time::Duration::from_millis(50));
+            let idle = crossbeam_channel::never();
+            let mut sources = crate::extension_output::Sources::new();
             loop {
+                let tick = if state.mounted.values().any(|e| e.stream.is_some()) { &clock } else { &idle };
                 select_biased! {
+                    recv(tick) -> _ => {
+                        sources.retain(|_, reader| reader.strong_count() > 0);
+                        let now = std::time::Instant::now();
+                        for entry in state.mounted.values_mut() {
+                            if let (Some(stream), Some(process)) = (&mut entry.stream, &entry.process) {
+                                stream.poll(&sources, now, |p, text, dropped| process.output(p, text, dropped));
+                            }
+                        }
+                    }
                     recv(requests) -> request => match request {
+                        Ok(Input::Watch(pane, reader)) => {
+                            sources.retain(|_, reader| reader.strong_count() > 0);
+                            let pos = reader.as_ref().map(|r| r.1);
+                            if let Some((reader, _)) = reader { sources.insert(pane, reader); } else { sources.remove(&pane); }
+                            for stream in state.mounted.values_mut().filter_map(|e| e.stream.as_mut()) { stream.watch(pane, pos); }
+                        }
                         Ok(Input::Scan { disabled, language }) => {
                             state.disabled = disabled;
                             state.language = language;
@@ -80,6 +102,12 @@ impl Host {
                         }
                         Ok(Input::Request(window, Request::InstallFile(path))) => {
                             let result = read_archive(&path).and_then(|bytes| state.install(root.as_deref(), &bytes, None));
+                            state.reconcile::<P>(root.as_deref(), &updates);
+                            post(state.snapshot());
+                            post(Event::Reply(window, Reply::Operation(result)));
+                        }
+                        Ok(Input::Request(window, Request::Permissions(grant, allow))) => {
+                            let result = state.decide(root.as_deref(), grant, allow);
                             state.reconcile::<P>(root.as_deref(), &updates);
                             post(state.snapshot());
                             post(Event::Reply(window, Reply::Operation(result)));
@@ -114,10 +142,12 @@ impl Host {
                             Update::Ready(profiles) => {
                                 entry.installed.profiles = profiles.into_iter().filter(|p| !p.name.trim().is_empty() && !p.command.trim().is_empty()).collect();
                                 entry.installed.status = Status::Running;
+                                if entry.installed.manifest.requested().contains(&aster_ext::Permission::PaneOutput) { entry.stream = Some(crate::extension_output::Stream::subscribe(&sources)); }
                             }
                             Update::Failed(error) => {
                                 entry.installed.profiles.clear();
                                 entry.installed.status = Status::Failed(error);
+                                entry.stream = None;
                                 entry.process.take();
                             }
                             Update::Action(action) => {
@@ -133,6 +163,8 @@ impl Host {
         })?;
         Ok((Self(input), Worker(Some(worker))))
     }
+
+    pub fn watch(&self, pane: u64, reader: Option<(crate::session::OutputReader, u64)>) { let _ = self.0.send(Input::Watch(pane, reader)); }
 
     pub fn scan(&self, disabled: Vec<String>, language: String) {
         let _ = self.0.send(Input::Scan { disabled, language });
@@ -177,9 +209,10 @@ impl State {
         let mut previous = std::mem::take(&mut self.mounted);
         for entry in registry.entries {
             let id = entry.manifest.id.clone();
-            let schemes = if entry.enabled { load_schemes(&entry, &mut self.errors) } else { Vec::new() };
+            let permission_status = crate::extension_grants::status(root, &entry.manifest);
+            let schemes = if entry.enabled && permission_status.is_none() { load_schemes(&entry, &mut self.errors) } else { Vec::new() };
             if previous.get(&id).is_some_and(|old| old.installed.directory == entry.directory
-                && old.installed.manifest == entry.manifest && old.enabled == entry.enabled) {
+                && old.installed.manifest == entry.manifest && old.enabled == entry.enabled && old.permission_status == permission_status) {
                 let mut old = previous.remove(&id).unwrap();
                 old.installed.schemes = schemes;
                 self.mounted.insert(id, old);
@@ -189,7 +222,8 @@ impl State {
             self.generation += 1;
             let mut installed = Installed { manifest: entry.manifest, directory: entry.directory, status: Status::Stopped, schemes, profiles: Vec::new() };
             let mut process = None;
-            if entry.enabled && installed.manifest.command.is_some() {
+            if let Some(status) = &permission_status { installed.status = status.clone(); }
+            else if entry.enabled && installed.manifest.command.is_some() {
                 match Process::start::<P>(&installed, self.generation, self.language.clone(), updates.clone()) {
                     Ok(started) => {
                         process = Some(started);
@@ -198,9 +232,15 @@ impl State {
                     Err(error) => installed.status = Status::Failed(error.to_string()),
                 }
             }
-            self.mounted.insert(id, Mounted { installed, generation: self.generation, enabled: entry.enabled, process });
+            self.mounted.insert(id, Mounted { installed, generation: self.generation, enabled: entry.enabled, permission_status, stream: None, process });
         }
         stop_all(previous.into_values());
+    }
+
+    fn decide(&self, root: Option<&Path>, grant: aster_core::extensions::Grant, allow: bool) -> Result<(), String> {
+        let current = self.mounted.get(&grant.id).ok_or("Extension no longer installed")?;
+        if grant != (&current.installed.manifest).into() { return Err("Extension permissions changed".into()); }
+        crate::extension_grants::save(root, &grant, allow).map_err(|e| e.to_string())
     }
 
     fn snapshot(&self) -> Event {
@@ -211,6 +251,7 @@ impl State {
 
     fn run(&self, extension: &str, command: &str, title: &str, cwd: Option<&str>) {
         if let Some(entry) = self.mounted.get(extension).filter(|entry| entry.installed.status == Status::Running
+            && entry.installed.manifest.requested().contains(&aster_ext::Permission::CommandRun)
             && entry.installed.manifest.commands.iter().any(|item| item.id == command)) {
             if let Some(process) = &entry.process {
                 process.send(command, title, cwd);

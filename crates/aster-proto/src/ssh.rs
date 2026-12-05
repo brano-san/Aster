@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+pub fn remote_session_command(profile: &str) -> String {
+    use std::fmt::Write;
+    let mut name = String::from("aster-");
+    for b in profile.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' { name.push(char::from(b)); }
+        else { write!(name,"_{b:02x}").unwrap(); }
+    }
+    format!("tmux -CC new-session -A -s {name}")
+}
+
 pub const PRIVATE_KEY_KIND: &str = "key-file";
 pub const VAULT_IDENTITY_PREFIX: &str = "vault:";
 
@@ -22,6 +32,7 @@ pub struct SshOptions {
     pub remember_cwd: Option<bool>,
     pub forward_agent: Option<bool>,
     pub reuse_session: Option<bool>,
+    pub remote_session: Option<bool>,
     pub x11: Option<bool>,
     pub algorithms: Option<AlgorithmOptions>,
 }
@@ -141,6 +152,7 @@ pub struct HostKeyAnswer {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SshEvent {
+    RemoteShell(crate::remote_shell::Report),
     HostKey(HostKeyPrompt),
     Challenge(InteractiveChallenge),
     Finished,

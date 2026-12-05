@@ -1,20 +1,21 @@
 use crate::pty_host::{sid, Security};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+use aster_platform::instance::{self as wire, Query};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, SECURITY_IDENTIFICATION};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, SECURITY_IDENTIFICATION};
 use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject};
 
-const LIMIT: u64 = 1 << 20;
+
 
 fn name() -> String {
     if let Some(own) = std::env::var_os("ASTER_INSTANCE") {
@@ -77,9 +78,10 @@ impl DelegatedScope {
     }
 }
 
-fn create(name: &str, first: bool, private: bool) -> Option<File> {
-    let flags = if first { PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE } else { PIPE_ACCESS_INBOUND };
-    let security = if private { Some(Security::current_user().ok()?) } else { None };
+fn create(name: &str, first: bool, private: bool, duplex: bool) -> Option<File> {
+    let access = if duplex { PIPE_ACCESS_DUPLEX } else { PIPE_ACCESS_INBOUND };
+    let flags = if first { access | FILE_FLAG_FIRST_PIPE_INSTANCE } else { access };
+    let security = if private || duplex { Some(Security::current_user().ok()?) } else { None };
     let attributes = security.as_ref().map(Security::attributes);
     let handle = unsafe { CreateNamedPipeW(&HSTRING::from(name), flags, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, 0, 64 * 1024, 0, attributes.as_ref().map(std::ptr::from_ref)) };
     if handle == INVALID_HANDLE_VALUE || handle.is_invalid() { return None; }
@@ -95,7 +97,16 @@ pub fn delegated_listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<St
 }
 
 fn listen_at(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> {
-    let mut file = create(&name, true, private)?;
+    listen_inner(name, private, wake, None)
+}
+
+pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: Sender<Query>) -> Option<Receiver<String>> {
+    listen_inner(name(), false, wake, Some(queries))
+}
+
+fn listen_inner(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<Sender<Query>>) -> Option<Receiver<String>> {
+    let duplex = queries.is_some();
+    let mut file = create(&name, true, private, duplex)?;
     let (tx, rx) = channel();
     let thread = if private { "aster-defterm-instance" } else { "aster-instance" };
     let spawned = std::thread::Builder::new().name(thread.into()).spawn(move || loop {
@@ -104,23 +115,9 @@ fn listen_at(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>) -> 
             Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult() || e.code() == ERROR_NO_DATA.to_hresult(),
         };
         if connected {
-            let mut bytes = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while (bytes.len() as u64) < LIMIT {
-                match file.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => bytes.extend_from_slice(&chunk[..n]),
-                }
-            }
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            if !text.is_empty() {
-                if tx.send(text).is_err() {
-                    return;
-                }
-                wake();
-            }
+            let _ = wire::receive(&mut file, &tx, queries.as_ref(), &*wake);
         }
-        let next = create(&name, false, private);
+        let next = create(&name, false, private, duplex);
         drop(file);
         match next {
             Some(next) => file = next,
@@ -128,6 +125,24 @@ fn listen_at(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>) -> 
         }
     });
     spawned.ok().map(|_| rx)
+}
+
+pub fn query(message: &str) -> io::Result<String> { query_at(&name(), message) }
+
+fn query_at(endpoint: &str, message: &str) -> io::Result<String> {
+    let owner = InstanceOwner::current()?;
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut pipe = loop {
+        match OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION.0).open(endpoint) {
+            Ok(pipe) => break pipe,
+            Err(e) if e.raw_os_error() == Some(231) && Instant::now() < until => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => return Err(e),
+        }
+    };
+    let process = pipe_process(&pipe, PROCESS_QUERY_LIMITED_INFORMATION, false)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+    if !owner.matches(&pipe, HANDLE(process.as_raw_handle()))? { return Err(io::Error::from(io::ErrorKind::PermissionDenied)); }
+    wire::write_request(&mut pipe, message)?;
+    wire::read_reply(&mut pipe)
 }
 
 pub fn send(message: &str) -> bool {

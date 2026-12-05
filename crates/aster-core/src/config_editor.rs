@@ -161,7 +161,7 @@ pub(crate) struct EditorView {
 }
 
 impl EditorView {
-    fn new(frame: Rect, s: f32, cell_width: f32) -> Self {
+    pub(crate) fn new(frame: Rect, s: f32, cell_width: f32) -> Self {
         let title = Rect::new(frame.x + 10.0 * s, frame.y, (frame.w - 20.0 * s).max(0.0), 28.0 * s);
         let gutter = (50.0 * s).min(frame.w * 0.25);
         let text = Rect::new(frame.x + gutter, title.bottom(), (frame.w - gutter - 6.0 * s).max(0.0), (frame.bottom() - title.bottom() - 5.0 * s).max(0.0));
@@ -171,7 +171,7 @@ impl EditorView {
     pub fn rows(self) -> usize { (self.text.h / self.row_height).floor().max(1.0) as usize }
     pub fn cols(self) -> usize { (self.text.w / self.cell_width).floor().max(1.0) as usize }
 
-    fn position(self, x: f32, y: f32, editor: &TextEditor) -> (usize, usize) {
+    pub(crate) fn position(self, x: f32, y: f32, editor: &TextEditor) -> (usize, usize) {
         let row = ((y - self.text.y) / self.row_height).floor().clamp(0.0, self.rows().saturating_sub(1) as f32) as usize;
         let col = ((x - self.text.x) / self.cell_width).round().clamp(0.0, self.cols() as f32) as usize;
         (editor.top + row, if x < self.text.x { 0 } else { editor.left + col })

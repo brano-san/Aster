@@ -233,10 +233,10 @@ fn editor_tabs_follow_the_connection_and_keep_keyboard_focus_inside_the_tab() {
     use crate::input::{Key, Mods};
     let local = Profile::new("id", "Shell", "cmd", &[]);
     for (profile, expected) in [
-        (local.clone(), vec!["General", "Command", "Colors"]),
+        (local.clone(), vec!["General", "Command", "Advanced", "Colors"]),
         (Profile { ssh: Some("host".into()), ..local.clone() }, vec!["General", "SSH", "Ports", "Advanced", "Algorithms", "Stream", "Colors"]),
-        (Profile { serial: Some("COM3".into()), ..local.clone() }, vec!["General", "Serial", "Stream", "Colors"]),
-        (Profile { socket: Some("tcp://host:3000".into()), ..local }, vec!["General", "Network", "Stream", "Colors"]),
+        (Profile { serial: Some("COM3".into()), ..local.clone() }, vec!["General", "Serial", "Stream", "Advanced", "Colors"]),
+        (Profile { socket: Some("tcp://host:3000".into()), ..local }, vec!["General", "Network", "Stream", "Advanced", "Colors"]),
     ] {
         let mut e = model(profile);
         assert_eq!(e.tabs.iter().map(|tab| tab.label.as_str()).collect::<Vec<_>>(), expected);
@@ -276,6 +276,25 @@ fn environment_and_identity_lists_insert_and_delete_individual_rows() {
     e.key(Key::Up, Mods::NONE);
     e.key(Key::Delete, Mods::NONE);
     assert_eq!(e.profile_result().unwrap().ssh_options.unwrap().identity_files.unwrap(), ["second file"]);
+}
+
+#[test]
+fn profile_highlight_editor_adds_and_deletes_pattern_color_pairs() {
+    use crate::input::{Key, Mods};
+    let mut e = model(Profile::new("id", "Shell", "shell", &[]));
+    focus(&mut e, "Highlight pattern");
+    e.insert("error");
+    e.key(Key::Tab, Mods::NONE);
+    e.insert("#cc3300");
+    e.key(Key::Enter, Mods::NONE);
+    e.insert("notice");
+    e.key(Key::Tab, Mods::NONE);
+    e.insert("#0088cc");
+    assert_eq!(e.profile_result().unwrap().highlights.len(), 2);
+    e.key(Key::Delete, Mods::NONE);
+    let rules = e.profile_result().unwrap().highlights;
+    assert_eq!(rules.len(), 1);
+    assert_eq!((&*rules[0].pattern, &*rules[0].color), ("error", "#cc3300"));
 }
 
 #[test]

@@ -45,12 +45,32 @@ fn importing_several_files_adds_schemes_saves_and_reports() {
         ("readme.txt".into(), Ok("hi".into())),
         ("gone.toml".into(), Err("not found".into())),
     ]);
+    assert!(a.config.color_schemes.is_empty());
+    assert!(a.overlay.as_ref().unwrap().scheme_import.as_ref().unwrap().entries.iter().all(|e| e.checked));
+    a.choose(OverlayKind::ImportSchemes, "import".into());
     let names: Vec<_> = a.config.color_schemes.iter().map(|s| s.name.clone()).collect();
     assert_eq!(names, ["night", "night 2"]);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SaveConfig(_))));
     let toast = a.tab_toast.as_ref().unwrap().text.clone();
     assert!(toast.starts_with("Imported 2 color schemes; skipped: "), "{toast}");
     assert!(toast.contains("readme:") && toast.contains("gone: not found"), "{toast}");
+}
+
+#[test]
+fn scheme_preview_keeps_unchecked_schemes_out_and_cancel_preserves_config() {
+    let mut a = app();
+    let files = || vec![("night".into(), Ok(XRESOURCES.into())), ("day".into(), Ok(XRESOURCES.into()))];
+    a.import_scheme_files(files());
+    a.on_event(crate::input::Event::Key { key: crate::input::Key::Escape, mods: crate::input::Mods::NONE, pressed: true });
+    assert!(a.overlay.is_none());
+    assert!(a.config.color_schemes.is_empty());
+    a.import_scheme_files(files());
+    a.choose(OverlayKind::ImportSchemes, "0".into());
+    a.overlay.as_mut().unwrap().insert("missing");
+    assert_eq!(a.overlay.as_ref().unwrap().selected_value().as_deref(), Some("import"));
+    a.choose(OverlayKind::ImportSchemes, "import".into());
+    assert_eq!(a.config.color_schemes.len(), 1);
+    assert_eq!(a.config.color_schemes[0].name, "day");
 }
 
 #[test]
@@ -61,6 +81,7 @@ fn import_and_export_actions_reach_the_handler() {
     a.run(Action::ExportColorSchemes);
     assert!(a.take_effects().is_empty());
     a.import_scheme_files(vec![("night.Xresources".into(), Ok(XRESOURCES.into()))]);
+    a.choose(OverlayKind::ImportSchemes, "import".into());
     a.take_effects();
     a.run(Action::ExportColorSchemes);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::OpenText { name, text } if name == "color-schemes.toml" && text.contains("night"))));

@@ -9,6 +9,50 @@ fn term(cols: usize, rows: usize) -> (Terminal, Arc<Mutex<Vec<VtEvent>>>) {
 }
 
 #[test]
+#[ignore]
+fn two_hundred_mib_of_output_meets_feed_budget_and_preserves_producer_tail() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    const CHUNK: usize = 64 * 1024;
+    const COUNT: usize = 200 * 1024 * 1024 / CHUNK;
+    let (mut read, mut write) = std::io::pipe().unwrap();
+    let producer = std::thread::spawn(move || {
+        let mut block = vec![b'x'; CHUNK];
+        for line in block.chunks_exact_mut(128) { line[126..].copy_from_slice(b"\r\n"); }
+        for _ in 0..COUNT - 1 { write.write_all(&block).unwrap(); }
+        let tail = b"\r\nproducer completed\r\n";
+        block[CHUNK - tail.len()..].copy_from_slice(tail);
+        write.write_all(&block).unwrap();
+    });
+    let (mut terminal, _) = term(200, 60);
+    let mut block = vec![0; CHUNK];
+    let mut longest = Duration::ZERO;
+    for _ in 0..COUNT {
+        read.read_exact(&mut block).unwrap();
+        let start = Instant::now();
+        terminal.feed(&block);
+        longest = longest.max(start.elapsed());
+    }
+    producer.join().unwrap();
+    assert_eq!(read.read(&mut block).unwrap(), 0);
+    assert!(terminal.buffer_text().trim_end().ends_with("producer completed"));
+    assert!(longest < Duration::from_millis(50), "longest 64 KiB feed: {longest:?}");
+}
+
+#[test]
+fn keyboard_flags_can_be_pushed_modified_queried_and_popped() {
+    let (mut t, received) = term(20, 2);
+    t.feed(b"\x1b[>1u\x1b[=10;2u\x1b[?u");
+    assert!(t.mode().contains(TermMode::REPORT_ALL_KEYS_AS_ESC | TermMode::REPORT_EVENT_TYPES | TermMode::DISAMBIGUATE_ESC_CODES));
+    assert!(received.lock().unwrap().iter().any(|e| matches!(e, VtEvent::Write(b) if b == b"\x1b[?11u")));
+    t.feed(b"\x1b[?1049h\x1b[>4u\x1b[?1049l");
+    assert!(t.mode().contains(TermMode::REPORT_ALL_KEYS_AS_ESC));
+    for _ in 0..50 { t.feed(b"\x1b[>2u"); }
+    t.feed(b"\x1b[<32u");
+    assert!(!t.mode().intersects(TermMode::KITTY_KEYBOARD_PROTOCOL));
+}
+
+#[test]
 fn generated_cube_uses_scheme_primaries_and_keeps_the_first_sixteen_colors() {
     let base = Palette::DARK;
     let generated = base.with_extended_colors(false);
@@ -173,6 +217,32 @@ fn saved_commands_keep_identity_when_the_input_line_is_cut_off() {
     assert_eq!(restored.command_output(expected[1].id).as_deref(), Some("hello\n"));
     assert_eq!(restored.command_output(expected[0].id).as_deref(), Some(""));
     assert!(events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn command_filter_context_crosses_chunks_and_stops_at_command_boundaries() {
+    use crate::buffer_text::OutputFilter;
+    let (mut terminal, _) = term(30, 12);
+    terminal.feed(b"\x1b]133;B\x07secret \x1b]133;C\x07zero\r\none\r\ntwo\r\nmatch\r\nfour\r\nfive\r\nsix\x1b]133;D;0\x07 private");
+    let scope = terminal.command_bounds(1).unwrap();
+    let mut regex = crate::search::compile("match", Default::default()).unwrap();
+    let mut find = |invert, context, rows| terminal.filtered_command_matches(&mut regex, rows, 100, scope, OutputFilter { invert, context })
+        .into_iter().map(|m| m.preview.unwrap().text).collect::<Vec<_>>();
+    assert_eq!(find(true, 0, 0..=6), ["zero", "one", "two", "four", "five", "six"]);
+    assert_eq!(find(false, 2, 0..=2), ["one", "two"]);
+    assert_eq!(find(false, 5, 0..=6), ["zero", "one", "two", "match", "four", "five", "six"]);
+}
+
+#[test]
+fn command_start_folder_and_timing_survive_a_saved_buffer() {
+    let (mut original, _) = term(30, 4);
+    original.feed(b"\x1b]7;file:///first\x07\x1b]133;B\x07echo test\r\n\x1b]133;C\x07ok\r\n\x1b]7;file:///second\x07\x1b]133;D;0\x07");
+    let meta = original.command_timing(1).unwrap().clone();
+    assert_eq!(meta.cwd.as_deref(), Some("/first"));
+    assert!(meta.started > 0);
+    let (mut restored, _) = term(30, 4);
+    restored.feed_saved_output(original.saved_tail(4).join("\r\n").as_bytes());
+    assert_eq!(restored.command_timing(1), Some(&meta));
 }
 
 #[test]

@@ -74,6 +74,7 @@ pub trait TextBackend {
     fn shape(&mut self, text: &str, style: FontStyle, out: &mut ShapedText);
     fn rasterize(&mut self, key: GlyphKey, out: &mut GlyphBitmap) -> bool;
     fn metrics(&mut self, style: FontStyle) -> FontMetrics;
+    fn set_terminal_plan(&mut self, _plan: &crate::font_plan::FontPlan) {}
     fn set_ui_family(&mut self, name: &str) -> bool {
         name.is_empty()
     }
@@ -143,6 +144,7 @@ pub struct Gfx<B: TextBackend> {
     scratch: GlyphBitmap,
     ui_family: String,
     ui_found: bool,
+    plan: Option<std::sync::Arc<crate::font_plan::FontPlan>>,
     mono_family: String,
     mono_weights: Option<[u16; 2]>,
     fallback_family: String,
@@ -164,9 +166,20 @@ impl<B: TextBackend> Gfx<B> {
             ui_family: String::new(),
             ui_found: true,
             mono_family: String::new(),
+            plan: None,
             mono_weights: None,
             fallback_family: String::new(),
         }
+    }
+
+    pub fn set_terminal_plan(&mut self, plan: &std::sync::Arc<crate::font_plan::FontPlan>) {
+        if self.plan.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, plan)) { return; }
+        self.atlas.invalidate_generation();
+        self.text.set_terminal_plan(plan);
+        self.plan = Some(plan.clone());
+        self.mono_weights = None;
+        self.shapes.clear();
+        self.metrics.clear();
     }
 
     pub fn set_mono_family(&mut self, name: &str) {
@@ -174,8 +187,9 @@ impl<B: TextBackend> Gfx<B> {
     }
 
     pub fn set_mono_font(&mut self, name: &str, weights: [u16; 2]) {
-        let weights = weights.map(|weight| (weight.clamp(100, 900) + 50) / 100 * 100);
+        let weights = weights.map(|weight| weight.clamp(1, 1000));
         if self.mono_family != name || self.mono_weights != Some(weights) {
+            self.atlas.invalidate_generation();
             self.text.set_mono_font(name, weights);
             name.clone_into(&mut self.mono_family);
             self.mono_weights = Some(weights);
@@ -196,11 +210,13 @@ impl<B: TextBackend> Gfx<B> {
 
     pub fn set_fallback_family(&mut self, name: &str) {
         if self.fallback_family != name {
+            self.atlas.invalidate_generation();
             self.text.set_fallback_family(name);
             name.clone_into(&mut self.fallback_family);
             self.shapes.clear();
         }
         if self.text.poll_font_change() {
+            self.atlas.invalidate_generation();
             self.shapes.clear();
             self.metrics.clear();
         }
@@ -209,6 +225,7 @@ impl<B: TextBackend> Gfx<B> {
     pub fn begin(&mut self, clear: Color) {
         self.dl.reset(clear);
         self.atlas.begin_frame();
+        self.images.retain(|_,img| !img.rgba.is_empty() || img.slot.is_some());
         if self.shapes.len() > MAX_SHAPES {
             self.shapes.clear();
         }
@@ -346,6 +363,8 @@ impl<B: TextBackend> Gfx<B> {
         true
     }
 
+    pub fn remove_image(&mut self, key: u64) { self.images.remove(&key); }
+
     pub fn has_image(&self, key: u64) -> bool {
         self.images.contains_key(&key)
     }
@@ -357,6 +376,21 @@ impl<B: TextBackend> Gfx<B> {
     pub fn add_image(&mut self, key: u64, w: u32, h: u32, rgba: Vec<u8>) {
         debug_assert_eq!(rgba.len(), (w * h * 4) as usize);
         self.images.insert(key, Image { w, h, rgba, slot: None });
+    }
+
+    pub fn streamed_image(&mut self, key: u64, size: [u32;2], rgba: &[u8], rect: Rect) {
+        let slot = if let Some(slot) = self.images.get(&key).and_then(|image| image.slot) {
+            self.atlas.touch(slot);
+            slot
+        } else {
+            let [w,h] = size;
+            let Some(slot) = self.split().1.allocate(w,h) else { return };
+            self.uploads.rects.push((slot,self.uploads.data.len()));
+            self.uploads.data.extend_from_slice(rgba);
+            self.images.insert(key, Image { w,h,rgba: Vec::new(),slot: Some(slot) });
+            slot
+        };
+        self.dl.image(rect,uv(slot,self.atlas.size()),255);
     }
 
     pub fn image(&mut self, key: u64, r: Rect) -> bool {

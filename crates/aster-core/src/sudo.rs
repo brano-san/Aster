@@ -97,6 +97,8 @@ impl App {
         prompt.submitted = found;
         if !found {
             prompt.saved = Some(false);
+        } else {
+            self.mask_inspection_input(pane, true);
         }
         found
     }
@@ -157,6 +159,7 @@ impl App {
     }
 
     pub(crate) fn note_input(&mut self, pane: PaneId, bytes: &[u8]) {
+        self.mask_inspection_input(pane, false);
         let Some(prompt) = self.prompts.get_mut(&pane) else { return };
         if prompt.pending_fill.take().is_some() {
             prompt.submitted = false;

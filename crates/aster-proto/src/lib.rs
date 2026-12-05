@@ -1,9 +1,11 @@
 pub mod address;
+pub mod download;
 pub mod hex;
 pub mod input;
 pub mod newline;
 pub mod prompt;
 pub mod quote;
+pub mod remote_shell;
 pub mod scripts;
 pub mod serial;
 pub mod ssh;

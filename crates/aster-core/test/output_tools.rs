@@ -284,7 +284,25 @@ fn quick_targets(text: &[u8], open: bool) -> Vec<String> {
     let mut terminal = terminal.lock();
     terminal.resize(aster_vt::Size::new(120, 10));
     terminal.feed(text);
-    super::collect(&terminal, open).into_iter().map(|target| target.text).collect()
+    super::collect(&terminal, open, &[]).into_iter().map(|target| target.text).collect()
+}
+
+#[test]
+fn quick_select_combines_profile_patterns_skips_invalid_and_keeps_builtin_labels() {
+    let mut app = app();
+    let mut config = app.config.clone();
+    config.quick_select.patterns = vec!["[".into(), r"ISSUE-\d{2,4}".into(), "example".into()];
+    let profile = Profile { id: "custom:work".into(), command: "shell".into(), quick_select_patterns: vec![r"JOB_\d+".into()], ..Default::default() };
+    config.profiles.push(profile.clone());
+    assert_eq!(config.invalid_quick_select_patterns().cloned().collect::<Vec<_>>(), ["["]);
+    app.set_config(config);
+    app.open_tab(profile);
+    app.focused_terminal().unwrap().lock().feed("界 ISSUE-42 https://example.test JOB_17".as_bytes());
+    app.run(Action::QuickSelect);
+    let targets = &app.quick_selection.as_ref().unwrap().targets;
+    assert_eq!(targets.iter().map(|t| (t.text.as_str(), t.column)).collect::<Vec<_>>(), [("ISSUE-42", 3), ("https://example.test", 12), ("JOB_17", 33)]);
+    app.on_event(Event::Char('d'));
+    assert!(app.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(text) if text == "JOB_17")));
 }
 
 #[test]

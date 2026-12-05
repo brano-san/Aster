@@ -23,6 +23,7 @@ pub enum Role {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tree {
+    pub announcement: Option<(u64, NodeId, String)>,
     pub nodes: Vec<Node>,
     pub focus: Option<NodeId>,
 }
@@ -68,6 +69,7 @@ pub enum Action {
     Invoke(NodeId),
     SelectItem(NodeId),
     SelectText { node: NodeId, start: usize, end: usize },
+    RevealText { node: NodeId, offset: usize, top: Option<bool> },
 }
 
 const TABS: NodeId = 2;
@@ -107,10 +109,47 @@ fn clipped(bounds: Rect, clip: Rect) -> Rect {
     Rect::new(x, y, (bounds.right().min(clip.right()) - x).max(0.0), (bounds.bottom().min(clip.bottom()) - y).max(0.0))
 }
 
+#[derive(Default)]
+pub(crate) struct Announcer {
+    source: Option<(PaneId, crate::app::Shared)>,
+    pub(crate) due: Option<std::time::Instant>,
+    serial: u64,
+    latest: Option<(u64, NodeId, String)>,
+}
+
 impl App {
+    pub(crate) fn update_announcer(&mut self, now: std::time::Instant) {
+        let focused = self.focused_pane().filter(|_| self.config.accessibility.announce_output && self.terminal_has_focus());
+        let next = focused.and_then(|id| Some((id, self.terminal(id)?.clone())));
+        let changed = match (&self.announcer.source, &next) {
+            (Some((a, old)), Some((b, new))) => a != b || !std::sync::Arc::ptr_eq(old, new),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            if let Some((_, old)) = self.announcer.source.take() { old.lock().announce_lines(false); }
+            if let Some((_, new)) = &next { new.lock().announce_lines(true); }
+            self.announcer.source = next;
+            self.announcer.latest = None;
+            self.announcer.due = None;
+        }
+        let Some((id, source)) = &self.announcer.source else { return };
+        let mut term = source.lock();
+        if !term.has_announcement() { return; }
+        let due = *self.announcer.due.get_or_insert_with(|| now + std::time::Duration::from_millis(500));
+        if now >= due {
+            self.announcer.serial = self.announcer.serial.wrapping_add(1);
+            self.announcer.latest = Some((self.announcer.serial, terminal_id(*id), term.take_announcement()));
+            self.announcer.due = None;
+            self.dirty = true;
+        }
+        drop(term);
+        self.schedule_timer_at(now);
+    }
+
     pub fn accessibility_tree(&self) -> Tree {
         let window = Rect::new(0.0, 0.0, self.size.0, self.size.1);
-        let mut tree = Tree { nodes: vec![Node::new(ROOT, None, Role::Window, "Aster", window)], focus: None };
+        let mut tree = Tree { nodes: vec![Node::new(ROOT, None, Role::Window, "Aster", window)], focus: None, announcement: None };
         if self.accessibility_modal() {
             return tree;
         }
@@ -121,12 +160,13 @@ impl App {
             self.accessible_content(&mut tree.nodes, window)
         };
         tree.focus = focus.filter(|_| self.focused);
+        tree.announcement = self.announcer.latest.as_ref().filter(|(_, node, _)| tree.focus == Some(*node)).cloned();
         tree
     }
 
     fn accessibility_modal(&self) -> bool {
         self.vault_prompt.is_some() || self.ssh_auth_active() || self.ssh_forward_form.is_some()
-            || self.paste_confirm.is_some() || self.close_confirm.is_some() || self.quick_selection.is_some()
+            || self.paste_editor.is_some() || self.paste_confirm.is_some() || self.close_confirm.is_some() || self.quick_selection.is_some()
             || self.rename.is_some() || self.pane_rename.is_some() || self.menu.is_some()
     }
 
@@ -154,8 +194,11 @@ impl App {
         for (position, rect) in geo.items {
             let item = overlay.shown[position].0;
             let mut node = Node::new(result_id(overlay, item), Some(PALETTE_RESULTS), Role::ListItem, &overlay.items[item].label, clipped(rect, list));
+            if let Some(entry) = overlay.scheme_import.as_ref().and_then(|preview| item.checked_sub(1).and_then(|i| preview.entries.get(i))) {
+                node.name = format!("{} · {}", node.name, if entry.checked { t("On") } else { t("Off") });
+            }
             node.selected = position == overlay.selected;
-            node.invokable = true;
+            node.invokable = !overlay.items[item].disabled;
             nodes.push(node);
         }
         Some(PALETTE_INPUT)
@@ -169,7 +212,7 @@ impl App {
         let (bounds, metrics) = self.accessible_terminal_geometry(pane)?;
         let mut node = Node::new(terminal_id(pane), Some(ROOT), Role::Terminal, t("Terminal"), clipped(bounds, window));
         node.focusable = true;
-        node.text = Some(Projection::new(&self.terminal(pane)?.lock(), bounds, metrics).text);
+        node.text = Some(Projection::new(&self.terminal(pane)?.lock(), bounds, metrics, false).text);
         let id = node.id;
         nodes.push(node);
         if let Some((bar, geo)) = self.search.as_ref().zip(self.search_geometry()) {
@@ -194,6 +237,7 @@ impl App {
         match action {
             Action::Invoke(id) | Action::Focus(id) | Action::SelectItem(id) => self.accessibility_activate(id, action),
             Action::SelectText { node, start, end } => self.accessibility_select(node, start, end),
+            Action::RevealText { node, offset, top } => self.accessibility_reveal(node, offset, top),
         }
     }
 
@@ -216,6 +260,26 @@ impl App {
         }
     }
 
+    fn accessibility_reveal(&mut self, node: NodeId, offset: usize, top: Option<bool>) {
+        if self.overlay.is_some() { return; }
+        let Some(pane) = self.focused_pane().filter(|id| terminal_id(*id) == node) else { return };
+        let Some((bounds, metrics)) = self.accessible_terminal_geometry(pane) else { return };
+        let Some(source) = self.terminal(pane) else { return };
+        let mut term = source.lock();
+        let projection = Projection::new(&term, bounds, metrics, false);
+        let lines = &projection.text.lines;
+        if lines.last().is_none_or(|line| offset > line.end) { return; }
+        let row = projection.first + lines.partition_point(|line| line.end <= offset).min(lines.len() - 1) as i32;
+        let old = term.display_offset() as i32;
+        let bottom = term.size().rows as i32 - 1;
+        if top.is_none() && (0..=bottom).contains(&(row + old)) { return; }
+        let align_top = top.unwrap_or(row + old < 0);
+        let target = (if align_top { -row } else { bottom - row }).clamp(0, term.history() as i32);
+        term.scroll(aster_vt::Scroll::Delta(target - old));
+        drop(term);
+        self.dirty = true;
+    }
+
     fn accessibility_select(&mut self, node: NodeId, start: usize, end: usize) {
         if self.overlay.is_some() || self.files.is_some() || self.settings.is_some() || self.global_transfers_open() {
             return;
@@ -224,15 +288,16 @@ impl App {
         let Some((bounds, metrics)) = self.accessible_terminal_geometry(pane) else { return };
         let Some(terminal) = self.terminal(pane) else { return };
         let mut terminal = terminal.lock();
-        let projection = Projection::new(&terminal, bounds, metrics);
+        let projection = Projection::new(&terminal, bounds, metrics, true);
         let Some(positions) = projection.positions.get(start..end) else { return };
         if positions.is_empty() {
             terminal.clear_selection();
         } else {
             let mut cells = positions.iter().flatten();
             let Some(&(line, col)) = cells.next() else { return };
-            let first = terminal.viewport_point(line, col);
-            let last = cells.next_back().map_or(first, |&(line, col)| terminal.viewport_point(line, col));
+            let point = |line: usize, col| aster_vt::Point::new(aster_vt::Line(projection.first + line as i32), aster_vt::Column(col));
+            let first = point(line, col);
+            let last = cells.next_back().map_or(first, |&(line, col)| point(line, col));
             terminal.start_selection(SelectionType::Simple, first, Side::Left);
             terminal.update_selection(last, Side::Right);
         }
@@ -255,16 +320,22 @@ struct CellText {
 }
 
 struct Projection {
+    first: i32,
     text: Text,
     positions: Vec<Option<(usize, usize)>>,
 }
 
 impl Projection {
-    fn new(terminal: &Terminal, bounds: Rect, metrics: Metrics) -> Self {
+    fn new(terminal: &Terminal, bounds: Rect, metrics: Metrics, map_positions: bool) -> Self {
         let size = terminal.size();
         let cursor = terminal.cursor();
-        let mut rows: Vec<Row> = (0..size.rows).map(|_| Row::default()).collect();
-        terminal.visible(|visible| {
+        let viewport = -(terminal.display_offset() as i32);
+        let first = (size.rows as i32 - 10_000).max(-(terminal.history() as i32)).min(viewport);
+        let last = (first + 9999).min(size.rows as i32 - 1);
+        let count = (last - first + 1) as usize;
+        let cursor_line = (viewport - first) as usize + cursor.line;
+        let mut rows: Vec<Row> = (0..count).map(|_| Row::default()).collect();
+        terminal.buffer_cells(first, last, |visible| {
             let Some(row) = rows.get_mut(visible.line) else { return };
             let cell = visible.cell;
             row.wrapped |= cell.flags.contains(Flags::WRAPLINE);
@@ -280,43 +351,50 @@ impl Projection {
         });
         let mut text = Text::default();
         let mut positions = Vec::new();
+        let mut length = 0;
         let mut selection_ended = false;
         for (line, row) in rows.iter_mut().enumerate() {
             if !row.wrapped {
                 while row.cells.last().is_some_and(|cell| {
-                    cell.character == ' ' && !cell.selected && (line != cursor.line || cursor.shape == CursorShape::Hidden || cell.col >= cursor.col)
+                    cell.character == ' ' && !cell.selected && (line != cursor_line || cursor.shape == CursorShape::Hidden || cell.col >= cursor.col)
                 }) {
                     row.cells.pop();
                 }
             }
-            let start = positions.len();
-            if line == cursor.line && cursor.shape != CursorShape::Hidden {
+            let start = length;
+            if line == cursor_line && cursor.shape != CursorShape::Hidden {
                 text.caret = Some(start + row.cells.partition_point(|cell| cell.col < cursor.col));
             }
-            let rect = Rect::new(bounds.x, bounds.y + line as f32 * metrics.h, size.cols as f32 * metrics.w, metrics.h);
+            let rect = Rect::new(bounds.x, bounds.y + (first + line as i32 - viewport) as f32 * metrics.h, size.cols as f32 * metrics.w, metrics.h);
             let line_bounds = clipped(rect, bounds);
             let x = |col| (col as f32 * metrics.w).min(line_bounds.w);
             let mut offsets = Vec::with_capacity(row.cells.len() + 2);
             for cell in &row.cells {
                 if cell.selected && !selection_ended {
-                    let (_, end) = text.selection.get_or_insert((positions.len(), positions.len()));
-                    *end = positions.len() + 1;
+                    let (_, end) = text.selection.get_or_insert((length, length));
+                    *end = length + 1;
                 } else if !cell.selected && text.selection.is_some() {
                     selection_ended = true;
                 }
                 text.value.push(cell.character);
-                positions.push(Some((line, cell.col)));
-                offsets.push(x(cell.col));
+                length += 1;
+                if map_positions { positions.push(Some((line, cell.col))); }
+                if line_bounds.h > 0.0 { offsets.push(x(cell.col)); }
             }
             let end_x = row.cells.last().map_or(0.0, |cell| x(cell.col + cell.width));
-            offsets.push(end_x);
-            if !row.wrapped && line + 1 < size.rows {
+            if line_bounds.h > 0.0 { offsets.push(end_x); }
+            if !row.wrapped && line + 1 < count {
                 text.value.push('\n');
-                positions.push(None);
-                offsets.push(end_x);
+                length += 1;
+                if map_positions { positions.push(None); }
+                if line_bounds.h > 0.0 { offsets.push(end_x); }
             }
-            text.lines.push(TextLine { start, end: positions.len(), bounds: line_bounds, offsets });
+            text.lines.push(TextLine { start, end: length, bounds: line_bounds, offsets });
         }
-        Self { text, positions }
+        Self { first, text, positions }
     }
 }
+
+#[cfg(test)]
+#[path = "../test/accessibility.rs"]
+mod tests;

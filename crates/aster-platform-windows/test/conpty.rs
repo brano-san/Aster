@@ -101,7 +101,7 @@ fn cmd_keeps_a_working_comspec_and_receives_expanded_aster_environment() {
     let spec = aster_core::environment::LocalEnvironment {
         global: [("ASTER_TEST_BASE".into(), "global".into())].into(),
         profile: [("ASTER_ENV_TEST".into(), "$ASTER_TEST_BASE".into())].into(),
-        refresh: true, set_comspec: true,
+        refresh: true, set_comspec: true, disable_shell_integration: false,
     };
     let req = SpawnRequest {
         command: "cmd.exe".into(),

@@ -75,7 +75,7 @@ impl App {
     }
 
     pub(crate) fn show_next_clipboard_write(&mut self) {
-        if self.paste_confirm.is_some() || self.clipboard_writes.pending.is_empty() {
+        if self.paste_editor.is_some() || self.paste_confirm.is_some() || self.clipboard_writes.pending.is_empty() {
             return;
         }
         let (pane, text) = self.clipboard_writes.pending.remove(0);

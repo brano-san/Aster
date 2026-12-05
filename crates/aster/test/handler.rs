@@ -32,7 +32,7 @@ fn startup_paste_opens_a_tab_in_an_empty_restored_workspace() {
     let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "shell", &[])], true, None, Arc::new(|| {}));
     let saved = WindowState { workspace: Some("Build".into()), ..WindowState::default() };
     let request = Request { cwd: None, command: Command::Paste { text: "hello".into() } };
-    populate_window(&mut app, Some(saved), true, Some(request));
+    populate_window(&mut app, Some(saved), true, Some(request), false);
     assert_eq!(app.tab_count(), 1);
     assert_eq!(app.snapshot().workspace.as_deref(), Some("Build"));
 }

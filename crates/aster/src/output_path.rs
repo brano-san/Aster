@@ -2,16 +2,20 @@ use aster_platform::Platform;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str) -> bool {
+pub fn local_target(target: &str, cwd: Option<&str>) -> Option<(PathBuf, Option<aster_core::file_location::Location>)> {
     let (path, location) = if let Some(uri) = target.strip_prefix("file://") {
-        let Some(local) = local_uri(uri) else { return false };
+        let local = local_uri(uri)?;
         (local, None)
     } else {
         let (plain, location) = aster_core::file_location::split(target);
         (PathBuf::from(plain), location)
     };
-    let Some(path) = resolve(path, cwd) else { return false };
-    let Ok(real_path) = path.canonicalize() else { return false };
+    let real_path = resolve(path, cwd)?.canonicalize().ok()?;
+    Some((PathBuf::from(display_path(&real_path)?), location))
+}
+
+pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str) -> bool {
+    let Some((real_path, location)) = local_target(target, cwd) else { return false };
     let Ok(metadata) = real_path.metadata() else { return false };
     let Some(path) = display_path(&real_path) else { return false };
     if metadata.is_file() {

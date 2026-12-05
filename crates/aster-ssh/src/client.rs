@@ -28,6 +28,7 @@ pub type JumpProfiles = Arc<BTreeMap<String, (String, SshOptions)>>;
 
 #[derive(Clone)]
 pub struct Request {
+    pub profile_id: String,
     pub destination: String,
     pub cols: u16,
     pub rows: u16,
@@ -53,7 +54,7 @@ pub struct Request {
 impl Default for Request {
     fn default() -> Self {
         Self {
-            destination: String::new(), cols: 80, rows: 24, profile: Default::default(), jump_profiles: Default::default(), env_term: None,
+            profile_id: String::new(), destination: String::new(), cols: 80, rows: 24, profile: Default::default(), jump_profiles: Default::default(), env_term: None,
             cwd: None, clear_after_connect: true, x11_display: String::new(), ssh_dir: PathBuf::new(), home: PathBuf::new(),
             use_agent: false, share: false, secrets: None, remember: false, forward_agent: false,
             verify_host_keys: true, windows_agent: WindowsAgent::Auto, agent_pipe: String::new(), interactive_panel: false,
@@ -205,7 +206,7 @@ impl Conn {
         Ok(())
     }
 
-    async fn open_session(&self) -> Result<russh::Channel<client::Msg>, String> {
+    pub(super) async fn open_session(&self) -> Result<russh::Channel<client::Msg>, String> {
         let guard = self.handle.lock().await;
         let handle = guard.as_ref().ok_or("the connection is closed")?;
         handle.channel_open_session().await.map_err(|e| format!("cannot open a session: {e}"))
@@ -346,8 +347,9 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     if forwards_agent(dest, req) {
         let _ = tx.agent_forward(false).await;
     }
-    let command = login_shell_in(req.cwd.as_deref());
-    let remembered = command.is_some();
+    let persistent = req.profile.remote_session == Some(true);
+    let command = if persistent { Some(aster_proto::ssh::remote_session_command(&req.profile_id)) } else { login_shell_in(req.cwd.as_deref()) };
+    let remembered = !persistent && command.is_some();
     if let Some(command) = command {
         tx.exec(true, command).await
     } else {
@@ -356,6 +358,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     let mut code = None;
     let mut files: Option<crate::sftp::Files> = None;
     let mut con = console.lock().await;
+    let hooks = con.forwards.clone().map(|events| crate::remote_shell::worker(conn.clone(), events));
     let mut clear = req.clear_after_connect;
     con.forward_status(forwards.borrow_and_update().clone());
     loop {
@@ -381,6 +384,11 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                 }
                 Some(Input::Resize(c, r)) => {
                     let _ = tx.window_change(c as u32, r as u32, 0, 0).await;
+                }
+                Some(Input::RemoteShell(command)) => {
+                    if hooks.as_ref().is_none_or(|worker| worker.try_send(command).is_err()) {
+                        if let Some(events) = &con.forwards { let _ = events.send(SshEvent::RemoteShell(aster_proto::remote_shell::Report::Error("remote operation unavailable".into()))); }
+                    }
                 }
                 Some(Input::Sftp(request)) => {
                     if files.is_none() {

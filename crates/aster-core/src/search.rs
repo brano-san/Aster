@@ -1,4 +1,7 @@
-use crate::app::App;
+use crate::app::{App, Effect, Shared};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::time::Instant;
+use aster_vt::search_index::Update;
 use crate::config::SearchOptions;
 use crate::input::{Key, Mods};
 use crate::panes::PaneId;
@@ -9,8 +12,10 @@ use aster_vt::search::SearchOptions as VtOptions;
 pub struct SearchBar {
     pub pane: PaneId,
     pub query: String,
+    pub command: Option<u64>,
     pub error: bool,
     pub missing: bool,
+    pub pending: bool,
     pub current: Option<usize>,
     pub count: usize,
 }
@@ -21,6 +26,7 @@ pub enum SearchHit {
     Case,
     Regex,
     Word,
+    Command,
     Older,
     Newer,
     Close,
@@ -29,23 +35,24 @@ pub enum SearchHit {
 pub struct SearchGeometry {
     pub frame: Rect,
     pub field: Rect,
-    pub buttons: [(SearchHit, Rect); 6],
+    pub buttons: [(SearchHit, Rect); 7],
 }
 
 pub fn geometry(pane: Rect, s: f32) -> SearchGeometry {
     let margin = (8.0 * s).round().min(pane.w / 8.0).min(pane.h / 8.0);
-    let w = (380.0 * s).round().min(pane.w - 2.0 * margin);
+    let w = (530.0 * s).round().min(pane.w - 2.0 * margin);
     let h = (34.0 * s).round().min(pane.h - 2.0 * margin);
     let frame = Rect::new(pane.right() - w - margin, pane.y + margin, w, h);
-    let control_scale = s.min(w / 250.0);
+    let control_scale = s.min(w / 390.0);
     let b = (26.0 * control_scale).round().min(h);
     let pad = (4.0 * control_scale).round();
-    let order = [SearchHit::Close, SearchHit::Newer, SearchHit::Older, SearchHit::Word, SearchHit::Regex, SearchHit::Case];
-    let mut buttons = [(SearchHit::Close, Rect::default()); 6];
+    let order = [SearchHit::Close, SearchHit::Newer, SearchHit::Older, SearchHit::Command, SearchHit::Word, SearchHit::Regex, SearchHit::Case];
+    let mut buttons = [(SearchHit::Close, Rect::default()); 7];
     let mut x = frame.right() - pad;
     for (i, hit) in order.into_iter().enumerate() {
-        x -= b;
-        buttons[i] = (hit, Rect::new(x, frame.y + (h - b) / 2.0, b, b));
+        let width = if hit == SearchHit::Command { (130.0 * control_scale).round() } else { b };
+        x -= width;
+        buttons[i] = (hit, Rect::new(x, frame.y + (h - b) / 2.0, width, b));
         x -= if i == 2 { 8.0 * control_scale } else { 2.0 * control_scale };
     }
     let field = Rect::new(frame.x + (10.0 * s).round(), frame.y, (x - frame.x - 14.0 * s).max(0.0), h);
@@ -105,17 +112,61 @@ pub(crate) fn vt(o: SearchOptions) -> VtOptions {
     VtOptions { regex: o.regex, case_sensitive: o.case_sensitive, whole_word: o.whole_word }
 }
 
+#[derive(Default)]
+pub(crate) struct PaneSearch {
+    pub(crate) due: Option<Instant>,
+    id: u64,
+    cancelled: Option<Arc<AtomicBool>>,
+    hits: Arc<std::sync::Mutex<crate::archive_search::Hits>>,
+    pub(crate) archived: usize,
+    selected_archive: Option<usize>,
+    reveal: u64,
+}
+
+impl Drop for PaneSearch {
+    fn drop(&mut self) {
+        if let Some(cancelled) = self.cancelled.take() { cancelled.store(true, Ordering::Release); }
+    }
+}
+
+pub struct Request {
+    id: u64,
+    archive: Arc<std::sync::Mutex<crate::archive_search::Hits>>,
+    query: String,
+    options: VtOptions,
+    command: Option<u64>,
+    terminal: Shared,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Request {
+    pub fn run(self, mut notify: impl FnMut(u64, Update)) {
+        aster_vt::search_index::run_scoped(&self.terminal, &self.query, self.options, &self.cancelled, self.command, |mut update| {
+            if update == Update::Complete && self.command.is_none() {
+                let snapshot = self.terminal.lock().archive_snapshot();
+                match crate::archive_search::Hits::scan(snapshot, &self.query, self.options, &self.cancelled) {
+                    Ok(hits) => *self.archive.lock().unwrap() = hits,
+                    Err(_) => update = Update::Invalid,
+                }
+            }
+            if !self.cancelled.load(Ordering::Acquire) { notify(self.id, update); }
+        });
+    }
+}
+
 impl App {
     pub fn open_search(&mut self) {
         let Some(pane) = self.focused_pane() else { return };
         self.reset_shortcut();
         let selected = self.panes.get(&pane).and_then(|p| p.terminal.lock().selection_text()).filter(|t| !t.contains('\n'));
         let query = selected.or_else(|| self.search.as_ref().map(|s| s.query.clone())).unwrap_or_default();
-        self.search = Some(SearchBar { pane, query, error: false, missing: false, current: None, count: 0 });
+        self.close_search();
+        self.search = Some(SearchBar { pane, query, command: None, error: false, missing: false, pending: false, current: None, count: 0 });
         self.rerun_search();
     }
 
     pub fn close_search(&mut self) {
+        self.pane_search = PaneSearch::default();
         if let Some(bar) = self.search.take() {
             if let Some(p) = self.panes.get(&bar.pane) {
                 p.terminal.lock().clear_search();
@@ -125,32 +176,104 @@ impl App {
     }
 
     fn rerun_search(&mut self) {
-        let options = vt(self.config.terminal.search_options);
+        self.pane_search = PaneSearch::default();
+        let now = self.clock();
         let Some(bar) = self.search.as_mut() else { return };
         let Some(p) = self.panes.get(&bar.pane) else { return };
-        let mut t = p.terminal.lock();
-        match t.set_search(&bar.query, options) {
-            Ok(()) => {
-                bar.error = false;
-                bar.missing = !bar.query.is_empty() && !t.search_step(true);
-            }
-            Err(_) => {
-                bar.error = true;
-                bar.missing = false;
-            }
+        p.terminal.lock().clear_search();
+        bar.error = false;
+        bar.missing = false;
+        bar.current = None;
+        bar.count = 0;
+        bar.pending = !bar.query.is_empty();
+        if bar.pending { self.pane_search.due = Some(now + crate::search_sessions::DEBOUNCE); }
+        self.dirty = true;
+        self.schedule_timer();
+    }
+
+    pub(crate) fn request_pane_search(&mut self, now: Instant) {
+        if !self.pane_search.due.is_some_and(|due| now >= due) { return; }
+        self.pane_search.due = None;
+        let Some(bar) = &self.search else { return };
+        let Some(terminal) = self.terminal(bar.pane).cloned() else { return };
+        let id = crate::search_sessions::next_id();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let request = Request { id, archive: self.pane_search.hits.clone(), command: bar.command, query: bar.query.clone(), options: vt(self.config.terminal.search_options), terminal, cancelled: cancelled.clone() };
+        self.pane_search.id = id;
+        self.pane_search.cancelled = Some(cancelled);
+        self.push(Effect::SearchPane(request));
+    }
+
+    pub fn pane_search_update(&mut self, id: u64, update: Update) {
+        if id != self.pane_search.id { return; }
+        if update == Update::Changed { return self.rerun_search(); }
+        let Some(bar) = &mut self.search else { return };
+        bar.pending = matches!(update, Update::Visible | Update::Progress);
+        bar.error = update == Update::Invalid;
+        if update == Update::Complete { self.pane_search.archived = self.pane_search.hits.lock().unwrap().count; }
+        if let Some(pane) = self.panes.get(&bar.pane) {
+            let status = pane.terminal.lock().search_status().unwrap_or_default();
+            bar.count = status.count + self.pane_search.archived;
+            bar.current = status.current.map(|i| i + self.pane_search.archived);
         }
+        bar.missing = !bar.pending && !bar.error && bar.count == 0;
         self.dirty = true;
     }
 
     pub fn search_step(&mut self, older: bool) {
         let Some(bar) = self.search.as_mut() else { return };
         if let Some(p) = self.panes.get(&bar.pane) {
-            bar.missing = !p.terminal.lock().search_step(older);
+            let mut vt = p.terminal.lock();
+            let live = vt.search_status().unwrap_or_default();
+            let archived = self.pane_search.archived;
+            let total = live.count + archived;
+            if archived > 0 {
+                let at = self.pane_search.selected_archive.or_else(|| live.current.map(|i| archived + i - 1));
+                let next = match (at, older) { (None, true) => total - 1, (None, false) => 0,
+                    (Some(i), true) => (i + total - 1) % total, (Some(i), false) => (i + 1) % total };
+                if next < archived {
+                    drop(vt);
+                    let hits = self.pane_search.hits.lock().unwrap();
+                    if let Some(line) = hits.line(next) {
+                        let request = crate::search_sessions::next_id();
+                        self.pane_search.reveal = request;
+                        self.pane_search.selected_archive = Some(next);
+                        self.effects.push(Effect::ReadArchive { pane: bar.pane, request, line, snapshot: hits.snapshot.clone() });
+                        bar.current = Some(next + 1);
+                    }
+                    self.dirty = true;
+                    return;
+                }
+            }
+            self.pane_search.selected_archive = None;
+            bar.missing = !vt.search_step(older) && !bar.pending;
         }
         self.dirty = true;
     }
 
+    pub fn archive_line(&mut self, pane: PaneId, request: u64, line: usize, result: std::io::Result<String>) {
+        if self.pane_search.reveal != request || self.search.as_ref().is_none_or(|b| b.pane != pane) || self.focused_pane() != Some(pane) { return; }
+        match result {
+            Ok(text) => {
+                let title = crate::i18n::tf("Archived history · line {number}", &[("number", &(line + 1).to_string())]);
+                self.close_search();
+                let id = self.open_view(title, &text, None);
+                if let Some(vt) = self.terminal(id) { vt.lock().scroll(aster_vt::Scroll::Top); }
+            }
+            Err(error) => self.output_notice(&error.to_string()),
+        }
+    }
+
     fn toggle(&mut self, hit: SearchHit) {
+        if hit == SearchHit::Command {
+            let Some(bar) = self.search.as_mut() else { return };
+            if bar.command.take().is_none() {
+                let cursor = self.copy_mode.filter(|mode| mode.pane == bar.pane).map(|mode| aster_vt::Point::new(aster_vt::Line(mode.line), aster_vt::Column(mode.col)));
+                bar.command = self.panes.get(&bar.pane).and_then(|p| p.terminal.lock().marked_command_id(cursor));
+                if bar.command.is_none() { return self.output_notice(crate::i18n::t("No command marks in this pane")); }
+            }
+            return self.rerun_search();
+        }
         let o = &mut self.config.terminal.search_options;
         match hit {
             SearchHit::Case => o.case_sensitive = !o.case_sensitive,
@@ -184,6 +307,7 @@ impl App {
             }
             Key::Char('C') if mods.alt => self.toggle(SearchHit::Case),
             Key::Char('R') if mods.alt => self.toggle(SearchHit::Regex),
+            Key::Char('O') if mods.alt => self.toggle(SearchHit::Command),
             Key::Char('W') if mods.alt => self.toggle(SearchHit::Word),
             _ => return false,
         }

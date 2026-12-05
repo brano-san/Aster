@@ -32,7 +32,13 @@ impl ITextProvider_Impl for Provider_Impl {
         if self.0.bounds()?.height <= 0.0 {
             return unknown_array::<ITextRangeProvider>(&[]);
         }
-        unknown_array(&[self.DocumentRange()?])
+        let doc = self.document()?;
+        let text = doc.text();
+        if text.lines.is_empty() { return unknown_array(&[self.DocumentRange()?]); }
+        let mut visible = text.lines.iter().filter(|line| line.bounds.h > 0.0 && line.bounds.w > 0.0);
+        let Some(first) = visible.next() else { return unknown_array::<ITextRangeProvider>(&[]); };
+        let span = first.start..visible.next_back().map_or(first.end, |line| line.end);
+        unknown_array(&[TextRange::create(self.0.clone(), doc, span)])
     }
 
     fn RangeFromChild(&self, _: Ref<IRawElementProviderSimple>) -> Result<ITextRangeProvider> {
@@ -422,7 +428,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         if self.element.bounds()?.height > 0.0 {
             let origin = origin(hwnd)?;
             let span = self.span().clone();
-            for line in &self.document.text().lines {
+            for line in self.document.text().lines.iter().filter(|line| line.bounds.h > 0.0) {
                 let line_end = self.document.line_end(line);
                 let start = span.start.max(line.start);
                 let end = span.end.min(line_end);
@@ -539,9 +545,10 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         Err(invalid_operation())
     }
 
-    fn ScrollIntoView(&self, _: BOOL) -> Result<()> {
-        self.element.snapshot()?;
-        Ok(())
+    fn ScrollIntoView(&self, align_top: BOOL) -> Result<()> {
+        let span = self.span().clone();
+        let offset = if align_top.as_bool() { span.start } else { span.end.saturating_sub(1).max(span.start) };
+        self.element.state.queue_action(PendingAction { action: Action::RevealText { node: self.element.id, offset, top: Some(align_top.as_bool()) }, document: Some(Arc::clone(&self.document.tree)) })
     }
 
     fn GetChildren(&self) -> Result<*mut SAFEARRAY> {

@@ -1,0 +1,22 @@
+use super::*;
+use std::cell::RefCell;
+
+#[test]
+fn conditional_updates_report_the_current_etag_after_a_precondition_failure() {
+    let methods = RefCell::new(Vec::new());
+    let transport = |method: &str, fields: Headers, body: &[u8]| {
+        methods.borrow_mut().push(method.to_owned());
+        if method == "PUT" {
+            assert!(fields.contains(&("If-Match".into(), "\"old\"".into())));
+            assert_eq!(body, b"local");
+            Ok((412, vec![], vec![]))
+        } else { Ok((200, vec![("ETag".into(), "\"new\"".into())], b"remote".to_vec())) }
+    };
+    assert_eq!(write(&transport, "local", Some("\"old\"")), Err(Issue::HttpConflict(Some("\"new\"".into()))));
+    assert_eq!(*methods.borrow(), ["PUT","GET"]);
+    assert_eq!(write(&|_, h, _| {
+        assert!(h.contains(&("If-None-Match".into(), "*".into())));
+        Ok((201, vec![("etag".into(), "\"created\"".into())], vec![]))
+    }, "new", None).unwrap().as_deref(), Some("\"created\""));
+    assert!(etag(&vec![("etag".into(), "W/\"weak\"".into())]).is_none());
+}

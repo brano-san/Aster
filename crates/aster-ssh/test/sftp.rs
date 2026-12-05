@@ -178,9 +178,11 @@ fn files_are_listed_downloaded_uploaded_and_managed_over_the_same_connection() {
     assert!(entries[1].modified.is_some());
 
     let downloads = temp_ssh_dir();
-    ask(&pane, Request::Download { id: 1, remote: "/a.txt".into(), dir: downloads.clone() });
+    ask(&pane, Request::Download { id: 1, remote: "/a.txt".into(), dir: downloads.clone(), choice: aster_proto::download::Collision::Ask });
     assert_eq!(answer(&pane), Reply::Downloaded { id: 1, local: downloads.join("a.txt") });
-    ask(&pane, Request::Download { id: 2, remote: "/a.txt".into(), dir: downloads.clone() });
+    ask(&pane, Request::Download { id: 2, remote: "/a.txt".into(), dir: downloads.clone(), choice: aster_proto::download::Collision::Ask });
+    assert_eq!(answer(&pane), Reply::Collision { id: 2, local: downloads.join("a.txt"), replaceable: true });
+    ask(&pane, Request::Download { id: 2, remote: "/a.txt".into(), dir: downloads.clone(), choice: aster_proto::download::Collision::KeepBoth });
     assert_eq!(answer(&pane), Reply::Downloaded { id: 2, local: downloads.join("a (1).txt") });
     assert_eq!(std::fs::read_to_string(downloads.join("a (1).txt")).unwrap(), "hello");
 
@@ -215,7 +217,7 @@ fn files_are_listed_downloaded_uploaded_and_managed_over_the_same_connection() {
     assert_eq!(answer(&pane), Reply::Changed { dir: "/".into() });
     assert!(!remote.join("a.txt").exists());
 
-    ask(&pane, Request::Download { id: 5, remote: "/missing".into(), dir: downloads.clone() });
+    ask(&pane, Request::Download { id: 5, remote: "/missing".into(), dir: downloads.clone(), choice: aster_proto::download::Collision::Ask });
     assert!(matches!(answer(&pane), Reply::Failed { id: Some(5), .. }));
     assert!(!downloads.join("missing").exists(), "a failed download leaves nothing behind");
     pane.send("exit\r");
@@ -288,7 +290,7 @@ fn folders_download_upload_and_delete_with_their_contents() {
     let (port, _) = serve_files(Some(remote.clone()));
     let pane = logged_in(port);
     let downloads = temp_ssh_dir();
-    ask(&pane, Request::Download { id: 1, remote: "/site".into(), dir: downloads.clone() });
+    ask(&pane, Request::Download { id: 1, remote: "/site".into(), dir: downloads.clone(), choice: aster_proto::download::Collision::Ask });
     assert_eq!(answer(&pane), Reply::Downloaded { id: 1, local: downloads.join("site") });
     assert_eq!(std::fs::read_to_string(downloads.join("site").join("css").join("a.css")).unwrap(), "body{}");
 

@@ -5,6 +5,30 @@ fn chord(s: &str) -> Chord {
 }
 
 #[test]
+fn each_settings_page_and_numbered_pane_resolves_in_the_palette() {
+    for index in 0..crate::settings::PAGES.len() {
+        let action = Action::SettingsTab(index);
+        assert!(Action::all().any(|a| a == action));
+        assert_eq!(Action::from_id(&action.id()), Some(action));
+    }
+    for n in 1..=9 {
+        assert_eq!(Action::from_id(&format!("pane-nav-{n}")), Some(Action::PaneNav(n)));
+    }
+    assert_eq!(Action::from_id("pane-nav-10"), None);
+}
+
+#[test]
+fn word_actions_use_platform_sequences_and_only_linux_default_bindings() {
+    use crate::keys::word_motion;
+    assert_eq!(word_motion(false, true), b"\x1b[1;5D");
+    assert_eq!(word_motion(true, true), b"\x1b[1;5C");
+    assert_eq!(word_motion(false, false), b"\x1bb");
+    assert_eq!(word_motion(true, false), b"\x1bf");
+    assert!(defaults_for(false).contains(&(Action::NextWord, &["Ctrl-Right"][..])));
+    assert!(!defaults_for(true).iter().any(|(a, _)| a == &Action::NextWord || a == &Action::PreviousWord));
+}
+
+#[test]
 fn parses_binding_strings() {
     assert_eq!(chord("Ctrl-Shift-T"), Chord { key: Key::Char('T'), mods: Mods { ctrl: true, shift: true, ..Mods::NONE } });
     assert_eq!(chord("Ctrl--").key, Key::Char('-'));

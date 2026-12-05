@@ -48,7 +48,7 @@ fn zoom_and_unzoom_interpolate_between_split_and_full_rectangles() {
     node.split(1, Side::Right, 2);
     let split = node.layout(BOUNDS, 1.0);
     motion.settle(Some(1), BOUNDS, &split, None, true, now);
-    let zoom = Layout { panes: vec![(2, BOUNDS)], splitters: Vec::new() };
+    let zoom = Layout { panes: vec![(2, BOUNDS)], ..Default::default() };
     assert!(motion.settle(Some(1), BOUNDS, &zoom, Some(2), true, now));
     assert_eq!(motion.pane(2, now), split.panes[1].1);
     assert_eq!(motion.pane(2, now + RESIZE / 2), Rect::new(13.0, 36.0, 188.0, 100.0));

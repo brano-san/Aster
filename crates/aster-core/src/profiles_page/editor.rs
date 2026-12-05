@@ -21,12 +21,12 @@ type Choices = Vec<(String, String)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
-    Name, Group, Icon, Color, Scheme, Exit, Hidden, KeepTitle, ClearAfterConnect, ClipboardWrite, Command, Cwd, Admin, Env, Destination, User, Port,
+    Name, Group, Icon, Color, Scheme, Exit, Hidden, KeepTitle, ClearAfterConnect, ClipboardWrite, Command, Cwd, Admin, ShellIntegration, QuickPattern, HighlightPattern, HighlightColor, HighlightCollect, HighlightNotify, Env, Destination, User, Port,
     Identity, Keepalive, Count, Timeout, Banner, Remember, X11, Term, Device, Speed, Bits, Parity,
     Stop, Flow, Slow, Address, Input, Output, InLines, OutLines, Backspace, Expect, Send, Regex, Optional,
     ProxyMethod, ProxyTarget, Auth, Password, SetPassword, ForgetPassword, BrowseKey, ImportKey, VaultKey,
     ForwardType, ForwardListen, ForwardDestination, ForwardDescription, AddForward,
-    ForwardAgent, ReuseSession,
+    ForwardAgent, ReuseSession, RemoteSession,
     AlgorithmCategory, AlgorithmCheck,
 }
 
@@ -39,6 +39,10 @@ impl Field {
             Self::ClipboardWrite => t("Programs may write the clipboard"),
             Self::Scheme => t("Color scheme"), Self::Exit => t("When the session ends"), Self::Hidden => t("Hidden"),
             Self::Command => t("Command line"), Self::Cwd => t("Start folder"), Self::Admin => t("Run as administrator"),
+            Self::ShellIntegration => t("Shell integration"),
+            Self::QuickPattern => t("Quick select pattern"),
+            Self::HighlightPattern => t("Highlight pattern"), Self::HighlightColor => t("Highlight color"),
+            Self::HighlightCollect => t("Collect matches"), Self::HighlightNotify => t("Notify on matches"),
             Self::Env => t("Environment (key=value)"), Self::Destination => t("SSH destination"), Self::User => t("User"),
             Self::Port => t("Port"), Self::Identity => t("Identity files"), Self::Keepalive => t("Keepalive interval (ms)"),
             Self::Count => t("Keepalive count"), Self::Timeout => t("Ready timeout (ms)"), Self::Banner => t("Skip banner"),
@@ -55,7 +59,7 @@ impl Field {
             Self::ForwardType => t("Forward type"), Self::ForwardListen => t("Listening address"),
             Self::ForwardDestination => t("Forward to"), Self::ForwardDescription => t("Forward description"),
             Self::AddForward => t("Add port forward"),
-            Self::ForwardAgent => t("Forward the SSH agent"), Self::ReuseSession => t("Reuse SSH connection"),
+            Self::ForwardAgent => t("Forward the SSH agent"), Self::ReuseSession => t("Reuse SSH connection"), Self::RemoteSession => t("Keep session on the server"),
             Self::AlgorithmCategory => t("Algorithm category"), Self::AlgorithmCheck => "",
         }
     }
@@ -104,7 +108,7 @@ impl EditorField {
     pub fn list_hint(&self) -> Option<&'static str> {
         if self.id.is_step() {
             Some(t("Enter add step  ·  Del remove step  ·  Ctrl+Enter save"))
-        } else if matches!(self.id, Field::Env | Field::Identity) {
+        } else if matches!(self.id, Field::Env | Field::Identity | Field::QuickPattern | Field::HighlightPattern | Field::HighlightColor) {
             Some(t("Enter add row  ·  Del remove row  ·  Ctrl+Enter save"))
         } else if self.id == Field::User {
             Some(t("Leave the user empty to ask when connecting"))
@@ -136,6 +140,11 @@ impl EditorField {
 pub struct EditorTab {
     pub label: String,
     pub fields: Vec<EditorField>,
+}
+
+fn highlight_fields(rule: &crate::highlights::HighlightRule) -> [EditorField; 4] {
+    [Field::HighlightPattern.text(&rule.pattern), Field::HighlightColor.text(&rule.color),
+        Field::HighlightCollect.toggle(Some(rule.collect), false), Field::HighlightNotify.toggle(Some(rule.notify), false)]
 }
 
 impl EditorTab {
@@ -215,7 +224,7 @@ impl ProfileEditor {
             env: d.env.clone(), cwd: d.cwd.clone(), color: d.color.clone(), scheme: d.scheme.clone(),
             keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect, clipboard_write: d.clipboard_write,
             stream: d.stream.clone(), on_exit: d.on_exit.unwrap_or_default(), ssh_options: d.ssh_options.clone(),
-            ssh: d.ssh.clone(), socket: d.socket.clone(), admin: d.admin, ..Profile::default()
+            ssh: d.ssh.clone(), socket: d.socket.clone(), admin: d.admin, shell_integration: d.shell_integration, ..Profile::default()
         };
         Self::new(p, None, Some(d.clone()), kind, config, schemes, ports)
     }
@@ -244,6 +253,10 @@ impl ProfileEditor {
         fields.push(Field::KeepTitle.toggle(p.keep_tab_title, true));
         fields.push(Field::ClearAfterConnect.toggle(p.clear_after_connect, true));
         fields.push(Field::ClipboardWrite.choice(enum_text(p.clipboard_write), options(CLIPBOARD_WRITES, true), false));
+        if !is_defaults && kind != "layout" {
+            fields.extend(p.quick_select_patterns.iter().map(|pattern| Field::QuickPattern.text(pattern)));
+            fields.push(Field::QuickPattern.text(""));
+        }
         let mut tabs = vec![EditorTab::new("General", fields)];
         match kind {
             "local" => tabs.push(command_tab(&p, is_defaults)),
@@ -253,6 +266,18 @@ impl ProfileEditor {
             _ => {}
         }
         if matches!(kind, "ssh" | "serial" | "socket") { tabs.push(stream_tab(p.stream.as_ref())); }
+        if !is_defaults && kind != "layout" {
+            let advanced = if let Some(at) = tabs.iter().position(|tab| tab.label == t("Advanced")) {
+                &mut tabs[at]
+            } else {
+                tabs.push(EditorTab::new("Advanced", Vec::new()));
+                tabs.last_mut().unwrap()
+            };
+            for rule in &p.highlights {
+                advanced.fields.extend(highlight_fields(rule));
+            }
+            advanced.fields.extend(highlight_fields(&Default::default()));
+        }
         tabs.push(EditorTab::new("Colors", vec![scheme]));
         let algorithm_options = p.ssh_options.as_ref().and_then(|s| s.algorithms.clone()).unwrap_or_default();
         let mut editor = Self { original, error: None, tab: 0, focus: 0, tabs, choice: None, source: p, defaults, kind, groups: config.groups.clone(), global: config.profile_defaults.clone(), jump_choices: Vec::new(), proxy_arguments: BTreeMap::new(), algorithm_catalog: Default::default(), algorithm_options };
@@ -268,6 +293,7 @@ impl ProfileEditor {
             (Field::Exit, profile_origin(p, config, |d| d.on_exit.map(|v| enum_text(Some(v))))),
             (Field::KeepTitle, profile_origin(p, config, |d| d.keep_tab_title.map(|v| v.to_string()))),
             (Field::ClearAfterConnect, profile_origin(p, config, |d| d.clear_after_connect.map(|v| v.to_string()))),
+            (Field::ShellIntegration, profile_origin(p, config, |d| d.shell_integration.map(|v| v.to_string()))),
             (Field::Admin, profile_origin(p, config, |d| d.admin.map(|v| v.to_string()))),
             (Field::Scheme, profile_origin(p, config, |d| d.scheme.clone())),
         ];
@@ -380,10 +406,22 @@ impl ProfileEditor {
             Key::Tab => self.focus = (self.focus + if mods.shift { len - 1 } else { 1 }) % len,
             Key::Up => self.focus = self.focus.saturating_sub(1),
             Key::Down => self.focus = (self.focus + 1).min(len - 1),
-            Key::Enter if matches!(field.id, Field::Env | Field::Identity) => {
+            Key::Enter if matches!(field.id, Field::Env | Field::Identity | Field::QuickPattern) => {
                 let row = field.id.text("");
                 self.focus += 1;
                 fields.insert(self.focus, row);
+            }
+            Key::Enter | Key::Delete if matches!(field.id, Field::HighlightPattern | Field::HighlightColor) => {
+                let start = self.focus - usize::from(field.id == Field::HighlightColor);
+                if key == Key::Enter {
+                    self.focus = start + 4;
+                    fields.splice(self.focus..self.focus, highlight_fields(&Default::default()));
+                } else if fields.iter().filter(|f| f.id == Field::HighlightPattern).count() == 1 {
+                    fields.splice(start..start + 4, highlight_fields(&Default::default()));
+                } else {
+                    fields.drain(start..start + 4);
+                    self.focus = start.min(fields.len() - 1);
+                }
             }
             Key::Enter if field.id.is_step() => {
                 let start = step_start(fields, self.focus);
@@ -397,7 +435,7 @@ impl ProfileEditor {
                 self.focus = start.min(fields.len() - 1);
             }
             Key::Delete if field.id.is_forward() => self.remove_forward(),
-            Key::Delete if matches!(field.id, Field::Env | Field::Identity) => {
+            Key::Delete if matches!(field.id, Field::Env | Field::Identity | Field::QuickPattern) => {
                 let id = field.id;
                 if fields.iter().filter(|f| f.id == id).count() == 1 {
                     fields[self.focus].value.clear();
@@ -443,6 +481,7 @@ fn command_tab(p: &Profile, defaults: bool) -> EditorTab {
     if !defaults { fields.push(Field::Command.text(command_line(p))); }
     fields.push(Field::Cwd.text(optional(p.cwd.as_ref())));
     if cfg!(windows) { fields.push(Field::Admin.toggle(p.admin.or(p.elevated.then_some(true)), true)); }
+    fields.push(Field::ShellIntegration.toggle(p.shell_integration, true));
     fields.extend(env_fields(&p.env));
     EditorTab::new("Command", fields)
 }
@@ -540,7 +579,7 @@ impl ProfileEditor {
             user: self.ssh_user(), port, identity_files, keepalive_ms: self.number(Field::Keepalive)?,
             proxy: self.ssh_proxy()?, auth: enum_value(self.value(Field::Auth)),
             forwards: self.ssh_forwards()?, inherit_forwards: old.is_some_and(|o| o.inherit_forwards),
-            forward_agent: self.flag(Field::ForwardAgent), reuse_session: self.flag(Field::ReuseSession),
+            forward_agent: self.flag(Field::ForwardAgent), reuse_session: self.flag(Field::ReuseSession), remote_session: self.flag(Field::RemoteSession),
             keepalive_count: self.number(Field::Count)?, ready_timeout_ms: self.number(Field::Timeout)?,
             skip_banner: self.flag(Field::Banner), remember_cwd: self.flag(Field::Remember), x11: self.flag(Field::X11),
             term: self.opt(Field::Term), algorithms: self.ssh_algorithm_options(),
@@ -585,6 +624,7 @@ impl ProfileEditor {
         match self.kind {
             "local" => {
                 d.cwd = self.opt(Field::Cwd);
+                d.shell_integration = self.flag(Field::ShellIntegration);
                 d.env = self.environment()?;
                 if cfg!(windows) { d.admin = self.flag(Field::Admin); }
             }
@@ -614,10 +654,20 @@ impl ProfileEditor {
     pub fn profile_result(&self) -> Result<Profile, String> {
         let name = self.opt(Field::Name).unwrap_or_default();
         let d = self.attributes()?;
+        let highlights: Vec<_> = self.fields().filter(|f| f.id == Field::HighlightPattern)
+            .zip(self.fields().filter(|f| f.id == Field::HighlightColor))
+            .zip(self.fields().filter(|f| f.id == Field::HighlightCollect).zip(self.fields().filter(|f| f.id == Field::HighlightNotify)))
+            .filter(|((pattern, color), _)| !pattern.value.is_empty() || !color.value.is_empty())
+            .map(|((pattern, color), (collect, notify))| crate::highlights::HighlightRule {
+                pattern: pattern.value.clone(), color: color.value.clone(), collect: collect.value == "true", notify: notify.value == "true",
+            }).collect();
+        if let Some(error) = crate::highlights::compile(&highlights).1.into_iter().next() { return Err(error); }
         let mut p = Profile {
+            highlights,
+            quick_select_patterns: self.fields().filter(|f| f.id == Field::QuickPattern && !f.value.is_empty()).map(|f| f.value.clone()).collect(),
             name, group: self.opt(Field::Group), color: d.color, scheme: d.scheme, on_exit: d.on_exit.unwrap_or_default(),
             icon: self.opt(Field::Icon), keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect, clipboard_write: d.clipboard_write,
-            hidden: self.flag(Field::Hidden) == Some(true), builtin: false, elevated: false, admin: d.admin,
+            hidden: self.flag(Field::Hidden) == Some(true), builtin: false, elevated: false, admin: d.admin, shell_integration: d.shell_integration,
             cwd: d.cwd, env: d.env, stream: d.stream, ssh_options: d.ssh_options, ..self.source.clone()
         };
         match self.kind {

@@ -29,6 +29,10 @@ impl TextEditor {
         Self { text: text.replace("\r\n", "\n"), ..Self::default() }
     }
 
+    pub fn verbatim(text: String) -> Self { Self { text, ..Self::default() } }
+
+    pub fn replace_selection(&mut self, text: &str) -> bool { self.replace(self.selection(), text) }
+
     pub fn text(&self) -> &str {
         &self.text
     }

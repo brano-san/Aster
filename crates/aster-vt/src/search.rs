@@ -70,6 +70,10 @@ const SIGNATURE_ROWS: usize = 3;
 const MAX_SHIFT_SCAN: usize = 100_000;
 
 pub struct Search {
+    pub(crate) command: Option<u64>,
+    scope: Option<Span>,
+    pub(crate) building: bool,
+    pub(crate) preview: Vec<Span>,
     regex: RegexSearch,
     scrolled: i64,
     history: Vec<Span>,
@@ -98,7 +102,7 @@ pub(crate) struct Anchor {
 
 impl Search {
     pub fn new(regex: RegexSearch) -> Self {
-        Self { regex, scrolled: 0, history: Vec::new(), screen: Vec::new(), indexed_top: None, current: None, dirty: true }
+        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), scrolled: 0, history: Vec::new(), screen: Vec::new(), indexed_top: None, current: None, dirty: true }
     }
 
     pub(crate) fn anchor<T>(term: &Term<T>, max_history: usize) -> Anchor {
@@ -143,6 +147,7 @@ impl Search {
 
     pub(crate) fn reset_index(&mut self) {
         self.history.clear();
+        self.preview.clear();
         self.screen.clear();
         self.indexed_top = None;
         self.current = None;
@@ -153,20 +158,41 @@ impl Search {
         (abs - self.scrolled) as i32
     }
 
+    pub(crate) fn set_scope(&mut self, bounds: Option<(Point, Point)>) {
+        let point = |p: Point| (i64::from(p.line.0) + self.scrolled, p.column.0);
+        let scope = bounds.map(|(first, last)| Span { start: point(first), end: point(last) });
+        if self.scope != scope {
+            self.scope = scope;
+            let inside = |hit: &Span| scope.is_some_and(|s| hit.start >= s.start && hit.end <= s.end);
+            self.history.retain(inside);
+            self.screen.retain(inside);
+            self.preview.retain(inside);
+            self.current = self.current.filter(inside);
+            self.dirty = true;
+        }
+    }
+
     fn scan<T>(&mut self, term: &Term<T>, from: i32, to: i32) -> Vec<Span> {
         if from > to {
             return Vec::new();
         }
-        let start = Point::new(Line(from), Column(0));
-        let end = Point::new(Line(to), term.last_column());
+        let mut start = Point::new(Line(from), Column(0));
+        let mut end = Point::new(Line(to), term.last_column());
+        if self.command.is_some() {
+            let Some(scope) = self.scope else { return Vec::new() };
+            start = start.max(Point::new(Line(self.line_of(scope.start.0)), Column(scope.start.1)));
+            end = end.min(Point::new(Line(self.line_of(scope.end.0)), Column(scope.end.1)));
+            if end < start { return Vec::new(); }
+        }
         let scrolled = self.scrolled;
         RegexIter::new(start, end, Direction::Right, term, &mut self.regex)
+            .filter(|m| self.command.is_none() || (*m.start() >= start && *m.end() <= end))
             .map(|m| Span { start: (m.start().line.0 as i64 + scrolled, m.start().column.0), end: (m.end().line.0 as i64 + scrolled, m.end().column.0) })
             .collect()
     }
 
     pub fn refresh<T>(&mut self, term: &Term<T>) {
-        if !self.dirty {
+        if self.building || !self.dirty {
             return;
         }
         self.dirty = false;
@@ -198,18 +224,37 @@ impl Search {
         }
     }
 
+    pub(crate) fn add_chunk(&mut self, spans: Vec<Span>, end: i64, preview: bool) {
+        if preview {
+            self.preview.extend(spans);
+        } else {
+            let at = spans.partition_point(|span| span.end.0 < 0);
+            self.history.extend_from_slice(&spans[..at]);
+            self.screen.extend_from_slice(&spans[at..]);
+            self.preview.retain(|span| span.end.0 > end);
+        }
+    }
+
+    pub(crate) fn finish_build(&mut self) {
+        self.preview.clear();
+        self.indexed_top = Some(0);
+        self.dirty = false;
+        self.building = false;
+        if self.current.is_some_and(|c| !self.all().any(|s| s == c)) { self.current = None; }
+    }
+
     fn all(&self) -> impl Iterator<Item = Span> + '_ {
-        self.history.iter().chain(self.screen.iter()).copied()
+        self.history.iter().chain(self.screen.iter()).chain(self.preview.iter()).copied()
     }
 
     pub fn status(&self) -> SearchStatus {
-        let count = self.history.len() + self.screen.len();
+        let count = self.history.len() + self.screen.len() + self.preview.len();
         let current = self.current.and_then(|c| self.all().position(|s| s == c)).map(|i| i + 1);
         SearchStatus { current, count }
     }
 
     pub fn step(&mut self, older: bool) -> Option<Point> {
-        let count = self.history.len() + self.screen.len();
+        let count = self.history.len() + self.screen.len() + self.preview.len();
         if count == 0 {
             self.current = None;
             return None;
@@ -257,7 +302,7 @@ impl Search {
 
     pub(crate) fn select_nearest(&mut self, row: usize, history: usize) -> bool {
         let absolute = self.scrolled - history as i64 + row as i64;
-        self.current = [&self.history[..], &self.screen[..]].into_iter().flat_map(|spans| {
+        self.current = [&self.history[..], &self.screen[..], &self.preview[..]].into_iter().flat_map(|spans| {
             let at = spans.partition_point(|span| span.start.0 < absolute);
             [at.checked_sub(1).and_then(|prev| spans.get(prev)), spans.get(at)].into_iter().flatten()
         }).min_by_key(|span| {

@@ -78,7 +78,7 @@ impl App {
         if toolbar.status.is_some_and(|status| status.contains(x, y)) {
             self.focus_pane(pane);
             if self.pane_ssh_status(pane).is_some_and(crate::ssh_status::Status::can_reconnect) && self.ssh_toolbar_buttons(pane)[0] {
-                self.reconnect_ssh(pane);
+                self.restart_session(pane);
             }
             return true;
         }
@@ -86,7 +86,7 @@ impl App {
         self.focus_pane(pane);
         if self.ssh_toolbar_buttons(pane)[index] {
             match index {
-                0 => self.reconnect_ssh(pane),
+                0 => self.restart_session(pane),
                 1 => self.open_files(),
                 _ => self.open_overlay(OverlayKind::SshPorts(pane)),
             }
@@ -96,6 +96,7 @@ impl App {
 
     pub(crate) fn set_ssh_forwards(&mut self, pane: PaneId, statuses: Vec<ForwardStatus>) {
         self.ssh_forwards.insert(pane, statuses);
+        self.load_connected_viewer(pane);
         if let Some(p) = self.panes.get_mut(&pane) {
             p.ssh_connecting = false;
         }

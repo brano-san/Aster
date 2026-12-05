@@ -107,29 +107,37 @@ fn run(stream: TcpStream, shared: &Arc<Shared>, input: &Receiver<Input>) -> u32 
             return 1;
         }
     };
+    if let Err(error) = reader.set_read_timeout(Some(Duration::from_secs(1))) {
+        shared.print(format!("Cannot use the connection: {error}\r\n"));
+        return 1;
+    }
+    let closing = Arc::new(AtomicBool::new(false));
+    let reader_closing = closing.clone();
     let (wire_tx, wire) = unbounded::<Vec<u8>>();
     let (alive_tx, alive) = bounded::<()>(0);
     let reading = shared.clone();
     let reader = thread::Builder::new().name("net-reader".to_owned()).spawn(move || {
-        let code = read_loop(&mut reader, &reading, &wire_tx);
+        let code = read_loop(&mut reader, &reading, &wire_tx, &reader_closing);
         drop(alive_tx);
         code
     });
     let Ok(reader) = reader else { return 1 };
     let mut writer = stream;
     let written = write_loop(&mut writer, shared, input, &wire, &alive);
+    closing.store(true, Ordering::Release);
     let _ = writer.shutdown(Shutdown::Both);
     let read = reader.join().unwrap_or(1);
     written.unwrap_or(read)
 }
 
-fn read_loop(stream: &mut TcpStream, shared: &Shared, wire: &Sender<Vec<u8>>) -> u32 {
+fn read_loop(stream: &mut TcpStream, shared: &Shared, wire: &Sender<Vec<u8>>, closing: &AtomicBool) -> u32 {
     let mut buf = vec![0u8; CHUNK];
     loop {
+        if closing.load(Ordering::Acquire) { return 0; }
         let n = match stream.read(&mut buf) {
             Ok(0) => return 0,
             Ok(n) => n,
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
             Err(error) if matches!(error.kind(), ErrorKind::ConnectionAborted | ErrorKind::NotConnected) => return 0,
             Err(error) => {
                 shared.print(format!("\r\nConnection lost: {error}\r\n"));

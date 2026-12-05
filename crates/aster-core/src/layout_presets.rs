@@ -30,7 +30,7 @@ fn chain(mut nodes: Vec<Node>, axis: Axis) -> Option<Node> {
     let count = nodes.len();
     let first = nodes.remove(0);
     let rest = chain(nodes, axis)?;
-    Some(Node::Split { axis, ratio: 1.0 / count as f32, a: Box::new(first), b: Box::new(rest) })
+    Some(Node::Split { expanded: None, axis, ratio: 1.0 / count as f32, a: Box::new(first), b: Box::new(rest) })
 }
 
 pub(crate) fn arrange(panes: &[PaneId], preset: Preset) -> Option<Node> {
@@ -43,8 +43,9 @@ pub(crate) fn arrange(panes: &[PaneId], preset: Preset) -> Option<Node> {
             if rest.is_empty() {
                 return Some(Node::Leaf(*first));
             }
-            let stack = chain(rest.iter().map(|&id| Node::Leaf(id)).collect(), Axis::Vertical)?;
-            Some(Node::Split { axis: Axis::Horizontal, ratio: 0.6, a: Box::new(Node::Leaf(*first)), b: Box::new(stack) })
+            let mut stack = chain(rest.iter().map(|&id| Node::Leaf(id)).collect(), Axis::Vertical)?;
+            if let Node::Split { expanded, .. } = &mut stack { *expanded = Some(rest[0]); }
+            Some(Node::Split { expanded: None, axis: Axis::Horizontal, ratio: 0.6, a: Box::new(Node::Leaf(*first)), b: Box::new(stack) })
         }
         Preset::Grid => {
             let columns = (panes.len() as f32).sqrt().ceil().max(1.0) as usize;
@@ -56,6 +57,7 @@ pub(crate) fn arrange(panes: &[PaneId], preset: Preset) -> Option<Node> {
 
 impl App {
     pub(crate) fn cycle_layout(&mut self) {
+        if self.focused_pane().is_some_and(|p| self.multiplexers.routes.contains_key(&p)) { return; }
         let Some(tab) = self.tabs.get(self.active) else { return };
         let panes = tab.root.panes();
         if panes.len() < 2 {
@@ -68,6 +70,7 @@ impl App {
         let Some((index, node)) = chosen else { return };
         let tab = &mut self.tabs[self.active];
         tab.root = node;
+        tab.root.reveal_stack(tab.focus);
         tab.zoomed = None;
         tab.layout_preset = Some(index);
         let label = PRESETS[index].label().to_owned();

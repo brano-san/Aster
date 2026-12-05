@@ -1,0 +1,204 @@
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Layout { Pane(u32), Split { horizontal: bool, first: u32, total: u32, a: Box<Self>, b: Box<Self> } }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Enter, Exit, Session, Window(u32), Closed(u32), Name(u32,String), Tree(u32,Layout), Output(u32,Vec<u8>),
+}
+
+fn id(s: &str, prefix: char) -> Option<u32> { s.strip_prefix(prefix)?.parse().ok() }
+
+fn number(p: &mut &[u8]) -> Option<u32> {
+    let n = p.iter().position(|b| !b.is_ascii_digit()).unwrap_or(p.len());
+    let v = std::str::from_utf8(&p[..n]).ok()?.parse().ok()?;
+    *p = &p[n..];
+    Some(v)
+}
+
+fn consume(p: &mut &[u8], b: u8) -> Option<()> { *p = p.strip_prefix(&[b])?; Some(()) }
+
+fn tree(p: &mut &[u8], depth: usize, budget: &mut usize) -> Option<(u32,u32,Layout)> {
+    if depth > 32 { return None; }
+    *budget = budget.checked_sub(1)?;
+    let w = number(p)?; consume(p,b'x')?; let h = number(p)?;
+    if w == 0 || h == 0 { return None; }
+    consume(p,b',')?; number(p)?; consume(p,b',')?; number(p)?;
+    let tree = match p.first()? {
+        b',' => { consume(p,b',')?; Layout::Pane(number(p)?) }
+        b'{' | b'[' => {
+            let horizontal = p[0] == b'{';
+            *p = &p[1..];
+            let mut children = Vec::new();
+            loop {
+                children.push(tree(p,depth+1,budget)?);
+                if p.first() != Some(&b',') { break; }
+                *p = &p[1..];
+            }
+            consume(p,if horizontal { b'}' } else { b']' })?;
+            split(horizontal,children)?
+        }
+        _ => return None,
+    };
+    Some((w,h,tree))
+}
+
+fn split(horizontal: bool,mut children: Vec<(u32,u32,Layout)>) -> Option<Layout> {
+    let (w,h,mut branch) = children.pop()?;
+    let mut span = if horizontal { w } else { h };
+    while let Some((w,h,a)) = children.pop() {
+        let first = if horizontal { w } else { h };
+        span = span.checked_add(first)?.checked_add(1)?;
+        branch = Layout::Split { horizontal,first,total:span,a:Box::new(a),b:Box::new(branch) };
+    }
+    Some(branch)
+}
+
+fn json_tree(v: &serde_json::Value,budget: &mut usize) -> Option<(u32,u32,Layout)> {
+    *budget = budget.checked_sub(1)?;
+    let w = u32::try_from(v.get("w")?.as_u64()?).ok()?;
+    let h = u32::try_from(v.get("h")?.as_u64()?).ok()?;
+    if w == 0 || h == 0 { return None; }
+    let tree = match v.get("t")?.as_str()? {
+        "p" => Layout::Pane(id(v.get("I")?.as_str()?,'%')?),
+        kind @ ("h"|"v") => {
+            let kids = v.get("c")?.as_array()?;
+            if kids.len() > *budget { return None; }
+            split(kind == "h",kids.iter().map(|k| json_tree(k,budget)).collect::<Option<_>>()?)?
+        }
+        _ => return None,
+    };
+    Some((w,h,tree))
+}
+
+pub fn layout(text: &str) -> Option<Layout> {
+    if text.len() > 65536 { return None; }
+    if text.starts_with('{') {
+        let json: serde_json::Value = serde_json::from_str(text).ok()?;
+        if json.get("V")?.as_u64()? != 2 { return None; }
+        return Some(json_tree(json.get("L")?,&mut 256)?.2);
+    }
+    let (checksum,body) = text.split_once(',')?;
+    if checksum.len() != 4 || !checksum.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let mut p = body.as_bytes();
+    let result = tree(&mut p,0,&mut 256)?.2;
+    p.is_empty().then_some(result)
+}
+
+fn unescape(mut p: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(p.len());
+    while let Some((&b,rest)) = p.split_first() {
+        p = rest;
+        if b != b'\\' { out.push(b); continue; }
+        let digits = p.get(..3)?;
+        if digits[0] > b'3' || !digits.iter().all(|b| (b'0'..=b'7').contains(b)) { return None; }
+        out.push((digits[0]-b'0')*64+(digits[1]-b'0')*8+(digits[2]-b'0'));
+        p = &p[3..];
+    }
+    Some(out)
+}
+
+pub fn input(pane: u32, bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(3));
+    for chunk in bytes.chunks(512) {
+        write!(out,"send-keys -H -t %{pane}").unwrap();
+        for b in chunk { write!(out," {b:02x}").unwrap(); }
+        out.push(b'\n');
+    }
+    out
+}
+
+pub const LIST: &[u8] = b"list-windows -F 'ASTER #{window_id} #{window_layout} #{window_name}'\n";
+
+#[derive(Default)]
+pub(crate) struct Reader {
+    line: Vec<u8>,
+    overflow: bool,
+    block: Option<(String, Vec<Event>)>,
+    capture_next: Option<u32>,
+    marker: Option<u32>,
+    capture: Option<(u32,Vec<u8>,bool)>,
+}
+
+impl Reader {
+    pub(crate) fn feed(&mut self, data: &[u8], mut emit: impl FnMut(Event)) -> (usize,bool) {
+        let mut start = 0;
+        while start < data.len() {
+            let len = data[start..].iter().position(|&b| b == b'\n').unwrap_or(data.len()-start);
+            if self.line.len() + len > 4*1024*1024 { self.overflow = true; self.line.clear(); }
+            if !self.overflow { self.line.extend_from_slice(&data[start..start+len]); }
+            start += len;
+            if start == data.len() { break; }
+            start += 1;
+            let mut line = std::mem::take(&mut self.line);
+            if line.last() == Some(&b'\r') { line.pop(); }
+            let exit = !self.overflow && self.message(&line,&mut emit);
+            line.clear();
+            self.line = line;
+            self.overflow = false;
+            if exit { return (start,true); }
+        }
+        (start,false)
+    }
+
+    fn message(&mut self, line: &[u8], emit: &mut impl FnMut(Event)) -> bool {
+        if let Some((key,pending)) = &mut self.block {
+            let end = line.strip_prefix(b"%end ").is_some_and(|s| s == key.as_bytes());
+            if end || line.strip_prefix(b"%error ").is_some_and(|s| s == key.as_bytes()) {
+                let (_,events) = self.block.take().unwrap();
+                if let Some((pane,bytes,_)) = self.capture.take() { if end { emit(Event::Output(pane,bytes)); } }
+                self.capture_next = self.marker.take().filter(|_| end);
+                if end { for event in events { emit(event); } }
+            } else if let Some((_,bytes,first)) = self.capture.as_mut() {
+                if bytes.len().saturating_add(line.len()+2) <= 4*1024*1024 {
+                    if !std::mem::replace(first,false) { bytes.extend_from_slice(b"\r\n"); }
+                    bytes.extend_from_slice(line);
+                }
+            } else if let Some(pane) = line.strip_prefix(b"ASTER-CAPTURE ").and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| id(s,'%')) {
+                self.marker = Some(pane);
+            } else if let Some(cursor) = line.strip_prefix(b"ASTER-CURSOR ").and_then(|b| std::str::from_utf8(b).ok()) {
+                let mut words = cursor.split(' ');
+                if let (Some(pane),Some(x),Some(y)) = (words.next().and_then(|s| id(s,'%')),words.next().and_then(|v| v.parse::<u16>().ok()),words.next().and_then(|v| v.parse::<u16>().ok())) {
+                    pending.push(Event::Output(pane,format!("\x1b[{};{}H",u32::from(y)+1,u32::from(x)+1).into_bytes()));
+                }
+            } else if pending.len() < 2048 {
+                if let Some(result) = line.strip_prefix(b"ASTER ").and_then(|b| std::str::from_utf8(b).ok()) {
+                    let mut words = result.splitn(3,' ');
+                    if let Some((window,tree)) = words.next().and_then(|s| id(s,'@')).zip(words.next().and_then(layout)) {
+                        pending.push(Event::Tree(window,tree));
+                        pending.push(Event::Name(window,words.next().unwrap_or("").chars().take(256).collect()));
+                    }
+                }
+            }
+            return false;
+        }
+        if let Some(b) = line.strip_prefix(b"%output ") {
+            if let Some(pos) = b.iter().position(|&c| c == b' ') {
+                if let Some((pane,data)) = std::str::from_utf8(&b[..pos]).ok().and_then(|s| id(s,'%')).zip(unescape(&b[pos+1..])) { emit(Event::Output(pane,data)); }
+            }
+            return false;
+        }
+        let text = String::from_utf8_lossy(line);
+        let mut words = text.splitn(3,' ');
+        match words.next().unwrap_or("") {
+            "%exit" => { emit(Event::Exit); return true; }
+            "%begin" => if let Some(key) = text.strip_prefix("%begin ").filter(|s| s.len() <= 80) { self.block = Some((key.into(),Vec::new())); self.capture = self.capture_next.take().map(|p| (p,b"\x1b[2J\x1b[H".to_vec(),true)); },
+            "%session-changed" => emit(Event::Session),
+            cmd => if let Some(window) = words.next().and_then(|s| id(s,'@')) {
+                let rest = words.next().unwrap_or("");
+                match cmd {
+                    "%window-add" => emit(Event::Window(window)),
+                    "%window-close" => emit(Event::Closed(window)),
+                    "%window-renamed" => emit(Event::Name(window,rest.chars().take(256).collect())),
+                    "%layout-change" => if let Some(tree) = rest.split_ascii_whitespace().next().and_then(layout) { emit(Event::Tree(window,tree)); },
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/multiplexer.rs"]
+mod tests;

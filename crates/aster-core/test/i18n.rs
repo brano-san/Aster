@@ -210,7 +210,8 @@ fn every_label_drawn_from_constants_has_a_russian_entry() {
             texts.push(label.to_owned());
         }
     }
-    texts.extend(Action::all().filter(|a| !matches!(a, Action::Tab(_))).map(|a| a.source_label()));
+    texts.extend(Action::all().map(|a| a.label_template().to_owned()));
+    texts.extend(crate::settings::PAGES.iter().map(|page| (*page).to_owned()));
     let mut a = app();
     a.open_tab(crate::profile::Profile::new("local:test", "Shell", "shell", &[]));
     a.open_tab_menu(0, 10.0, 10.0);

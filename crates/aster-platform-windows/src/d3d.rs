@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::thread::ThreadId;
 use windows::core::{Interface, HRESULT, PCSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, DXGI_STATUS_OCCLUDED};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
@@ -84,8 +84,11 @@ pub struct D3dRenderer {
     dev: Gpu,
     waitable: Waitable,
     swap: IDXGISwapChain2,
+    hwnd: HWND,
     shown: bool,
     rtv: Option<ID3D11RenderTargetView>,
+    scene: Option<ID3D11Texture2D>,
+    frames: aster_gfx::damage::Frames,
     instances: ID3D11Buffer,
     capacity: usize,
     globals: ID3D11Buffer,
@@ -263,10 +266,15 @@ impl D3dRenderer {
             if !self.sync.waited.replace(false) && !waitable.is_invalid() {
                 WaitForSingleObjectEx(waitable, 100, true);
             }
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(err)?;
             if self.rtv.is_none() {
-                let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(err)?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                back.GetDesc(&mut desc);
+                desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+                desc.MiscFlags = 0;
+                self.dev.device.CreateTexture2D(&desc,None,Some(&mut self.scene)).map_err(err)?;
                 let mut rtv = None;
-                self.dev.device.CreateRenderTargetView(&back, None, Some(&mut rtv)).map_err(err)?;
+                self.dev.device.CreateRenderTargetView(self.scene.as_ref().unwrap(), None, Some(&mut rtv)).map_err(err)?;
                 self.rtv = rtv;
             }
             let n = list.instances.len();
@@ -301,10 +309,26 @@ impl D3dRenderer {
             if n > 0 {
                 ctx.DrawInstanced(4, n as u32, 0, 0);
             }
-            if let Some(path) = capture_path() {
-                self.capture(path)?;
+            let scene = self.scene.as_ref().unwrap();
+            let dirty = self.frames.changes(list,self.size);
+            ctx.OMSetRenderTargets(None,None);
+            let mut rects = Vec::with_capacity(dirty.len());
+            if dirty.is_empty() { ctx.CopyResource(&back,scene); }
+            else {
+                for r in dirty {
+                    let region = D3D11_BOX { left: r.x as u32, top: r.y as u32, front: 0, right: r.right as u32, bottom: r.bottom as u32, back: 1 };
+                    ctx.CopySubresourceRegion(&back,0,region.left,region.top,0,scene,0,Some(&region));
+                    rects.push(windows::Win32::Foundation::RECT { left: r.x,top: r.y,right: r.right,bottom: r.bottom });
+                }
             }
-            self.swap.Present(1, DXGI_PRESENT(0)).ok().map_err(err)?;
+            if let Some(path) = capture_path() { self.capture(path)?; }
+            let params = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: rects.len() as u32, pDirtyRects: if rects.is_empty() { std::ptr::null_mut() } else { rects.as_mut_ptr() }, ..Default::default() };
+            let status = self.swap.Present1(1, DXGI_PRESENT(0),&params);
+            status.ok().map_err(err)?;
+            if status == DXGI_STATUS_OCCLUDED && capture_path().is_none() {
+                self.frames = Default::default();
+                self.sync.wait_for_visibility(self.hwnd, &self.swap);
+            }
             if !self.shown {
                 if let Some(c) = self.sync.composition.borrow().as_ref() {
                     c.show(&self.swap)?;
@@ -324,7 +348,7 @@ impl D3dRenderer {
                 std::process::exit(0);
             });
         });
-        let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(err)?;
+        let back = self.scene.as_ref().unwrap();
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         back.GetDesc(&mut desc);
         desc.Usage = D3D11_USAGE_STAGING;
@@ -334,7 +358,7 @@ impl D3dRenderer {
         let mut staging = None;
         self.dev.device.CreateTexture2D(&desc, None, Some(&mut staging)).map_err(err)?;
         let Some(staging) = staging else { return Ok(()) };
-        self.dev.ctx.CopyResource(&staging, &back);
+        self.dev.ctx.CopyResource(&staging, back);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         self.dev.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).map_err(err)?;
         let (w, h) = (desc.Width as usize, desc.Height as usize);
@@ -420,7 +444,7 @@ impl Renderer for D3dRenderer {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: SWAP_FLAGS.0 as u32,
                 ..Default::default()
@@ -445,8 +469,11 @@ impl Renderer for D3dRenderer {
                 dev: dev.gpu.clone(),
                 waitable,
                 swap,
+                hwnd: window.hwnd(),
                 shown: false,
                 rtv: None,
+                scene: None,
+                frames: Default::default(),
                 instances,
                 capacity,
                 globals,
@@ -465,6 +492,8 @@ impl Renderer for D3dRenderer {
         }
         self.size = (width, height);
         self.rtv = None;
+        self.scene = None;
+        self.frames = Default::default();
         unsafe {
             self.dev.ctx.OMSetRenderTargets(None, None);
             self.dev.ctx.Flush();

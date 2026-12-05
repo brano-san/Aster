@@ -32,7 +32,7 @@ impl Side {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     Leaf(PaneId),
-    Split { axis: Axis, ratio: f32, a: Box<Node>, b: Box<Node> },
+    Split { axis: Axis, ratio: f32, expanded: Option<PaneId>, a: Box<Node>, b: Box<Node> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +47,7 @@ pub struct Splitter {
 pub struct Layout {
     pub panes: Vec<(PaneId, Rect)>,
     pub splitters: Vec<Splitter>,
+    pub headers: Vec<PaneId>,
 }
 
 impl Node {
@@ -88,7 +89,7 @@ impl Node {
         let Some(leaf) = self.leaf_mut(pane) else { return false };
         let (old, fresh) = (Box::new(Node::Leaf(pane)), Box::new(new));
         let (a, b) = if side.before() { (fresh, old) } else { (old, fresh) };
-        *leaf = Node::Split { axis: side.axis(), ratio: 0.5, a, b };
+        *leaf = Node::Split { expanded: None, axis: side.axis(), ratio: 0.5, a, b };
         true
     }
 
@@ -148,7 +149,7 @@ impl Node {
     }
 
     pub fn nudge(&mut self, pane: PaneId, axis: Axis, delta: f32) -> bool {
-        let Node::Split { axis: own, ratio, a, b } = self else { return false };
+        let Node::Split { axis: own, ratio, a, b, expanded: None } = self else { return false };
         if a.nudge(pane, axis, delta) || b.nudge(pane, axis, delta) {
             return true;
         }
@@ -157,6 +158,12 @@ impl Node {
         }
         *ratio = (*ratio + delta).clamp(0.05, 0.95);
         true
+    }
+
+    pub fn reading_order(&self, area: Rect) -> Vec<PaneId> {
+        let mut panes = self.layout(area, 0.0).panes;
+        panes.sort_by(|(_, a), (_, b)| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+        panes.into_iter().map(|(pane, _)| pane).collect()
     }
 
     pub fn layout(&self, r: Rect, gap: f32) -> Layout {
@@ -168,7 +175,18 @@ impl Node {
     fn place(&self, r: Rect, gap: f32, path: &mut Vec<bool>, out: &mut Layout) {
         match self {
             Node::Leaf(id) => out.panes.push((*id, r)),
-            Node::Split { axis, ratio, a, b } => {
+            Node::Split { expanded: Some(expanded), .. } => {
+                let panes = self.panes();
+                let expanded = if panes.contains(expanded) { *expanded } else { panes[0] };
+                let header = (26.0 * gap.max(1.0)).min(r.h / panes.len() as f32);
+                let mut y = r.y;
+                for pane in panes.iter().copied() {
+                    let h = if pane == expanded { (r.h - header * (panes.len() - 1) as f32).max(0.0) } else { out.headers.push(pane); header };
+                    out.panes.push((pane, Rect::new(r.x, y, r.w, h)));
+                    y += h;
+                }
+            }
+            Node::Split { axis, ratio, a, b, expanded: None } => {
                 let (ra, rs, rb) = match axis {
                     Axis::Horizontal => {
                         let gap = gap.min(r.w);

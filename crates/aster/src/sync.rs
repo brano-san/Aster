@@ -19,8 +19,8 @@ pub enum Event {
 }
 
 impl Worker {
-    pub fn start(path: Option<PathBuf>, access: Arc<Mutex<crate::config_file::ConfigAccess>>, post: impl Fn(Event) + Send + 'static) -> io::Result<Self> {
-        let (tx, rx) = crossbeam_channel::unbounded();
+    pub fn start<P: aster_platform::Platform>(path: Option<PathBuf>, access: Arc<Mutex<crate::config_file::ConfigAccess>>, post: impl Fn(Event) + Send + 'static) -> io::Result<Self> {
+        let (tx, rx) = crossbeam_channel::unbounded::<(Preferences, Operation)>();
         std::thread::Builder::new().name("aster-sync".into()).spawn(move || {
             let machine = machine_name();
             post(Event::Machine(machine.clone()));
@@ -33,7 +33,7 @@ impl Worker {
                 }
                 match rx.recv_deadline(next_tick) {
                     Ok((preferences, operation)) => post(Event::Finished(
-                        path.as_deref().ok_or(Issue::Unavailable).and_then(|path| perform(path, &access, &machine, &preferences, operation))
+                        path.as_deref().ok_or(Issue::Unavailable).and_then(|path| if preferences.backend == Backend::Https { crate::https_sync::perform::<P>(path, &access, &machine, &preferences, operation) } else { perform(path, &access, &machine, &preferences, operation) })
                     )),
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -91,7 +91,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
     let store = match preferences.backend {
         Backend::Folder => Store::folder(Path::new(preferences.folder.trim()))?,
         Backend::Git => Store::git(dir, preferences.repository.trim())?,
-        Backend::Off => return Err(Issue::Unavailable),
+        Backend::Off | Backend::Https => return Err(Issue::Unavailable),
     };
     let mut report = Report { git_conflicts: store.recovered.clone(), ..Default::default() };
     if operation == Operation::List {
@@ -167,6 +167,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
             if name == primary { current_remote = Some(fingerprint(&remote)); }
             report.saved = Some(now);
         }
+        Operation::KeepLocal(_) => return Err(Issue::Changed),
         Operation::List | Operation::Delete(_) => unreachable!(),
     }
     report.applied = merge_into.is_some();
@@ -310,7 +311,7 @@ fn read(path: &Path) -> Result<Option<String>, Issue> {
     }
 }
 
-fn atomic_write(path: &Path, text: &str) -> Result<(), Issue> {
+pub(crate) fn atomic_write(path: &Path, text: &str) -> Result<(), Issue> {
     let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), unix_nanos()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);

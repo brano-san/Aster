@@ -24,6 +24,15 @@ impl Drop for ConfigDir {
 }
 
 #[test]
+fn welcome_is_requested_only_by_the_reader_that_created_the_config() {
+    let dir = ConfigDir::new("first-run");
+    let path = dir.file();
+    let (first, created) = read_initial(&path).unwrap();
+    assert!(created);
+    assert_eq!(read_initial(&path).unwrap(), (first, false));
+}
+
+#[test]
 fn stale_settings_and_vault_updates_preserve_each_others_changes() {
     let dir = ConfigDir::new("merge");
     let path = dir.file();

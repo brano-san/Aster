@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn v1_fixture_frames_cover_attach_resize_detach_kill_and_output() {
+    let session = 0x0807060504030201u64.to_le_bytes();
+    let fixtures: &[(u8, &[u8], &[u8])] = &[
+        (ATTACH, &session, &[8,9,0,0,0,1,1,2,3,4,5,6,7,8]),
+        (RESIZE, &[200,0,60,0], &[4,5,0,0,0,1,200,0,60,0]),
+        (DETACH, &session, &[9,9,0,0,0,1,1,2,3,4,5,6,7,8]),
+        (KILL, &session, &[5,9,0,0,0,1,1,2,3,4,5,6,7,8]),
+        (DATA, b"\x1b[0m\r\n", &[3,7,0,0,0,1,27,91,48,109,13,10]),
+    ];
+    for &(kind, payload, wire) in fixtures {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, kind, payload).unwrap();
+        assert_eq!(bytes, wire);
+        assert_eq!(read_frame(&mut &wire[..]).unwrap(), Some((kind, payload.to_vec())));
+    }
+}
+
+#[test]
+fn incompatible_or_unversioned_host_cannot_receive_a_spawn() {
+    for reply in [vec![2,2,0,0,0,2,16], vec![2,1,0,0,0,16], vec![2,0,0,0,0], vec![]] {
+        let (mut sent, output) = io::pipe().unwrap();
+        let conn = Connection::new(Box::new(io::Cursor::new(reply)), Box::new(output), || Ok(()));
+        assert_eq!(Client::connect(conn, "auth").err().unwrap().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(read_frame(&mut sent).unwrap(), Some((HELLO, b"auth".to_vec())));
+        assert!(read_frame(&mut sent).unwrap().is_none());
+    }
+}
+
+#[test]
 fn session_lists_round_trip_and_reject_truncated_records() {
     let sessions = [
         SessionInfo { id: 0xaabb_ccdd_1122_3344, pid: 1, title: "Оболочка".into(), cwd: "D:\\Проект".into(), cols: 120, rows: 38 },
@@ -11,6 +40,31 @@ fn session_lists_round_trip_and_reject_truncated_records() {
     assert_eq!(decode_sessions(&encode_sessions(&[])), Some(Vec::new()));
     assert_eq!(decode_sessions(&encoded[..encoded.len() - 1]), None);
     assert_eq!(decode_sessions(&[0xff; 20]), None);
+}
+
+#[test]
+fn detached_list_and_attach_recheck_live_ownership() {
+    struct Idle;
+    impl Pty for Idle {
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+        fn pid(&self) -> u32 { 12 }
+    }
+    let host = Host::new(1);
+    let info = SessionInfo { id: 1, pid: 12, title: "shell".into(), cwd: String::new(), cols: 80, rows: 24 };
+    let (input, _rx) = channel();
+    let entry = Arc::new(Entry { master: None, pty: Box::new(Idle), input, state: Mutex::new(State {
+        info: info.clone(), replay: Replay::default(), protected: None, protected_origin: None, attached: HashMap::new(), ended: false, exit: None,
+    }) });
+    host.sessions.lock().unwrap().insert(1, entry.clone());
+    assert_eq!(host.list_sessions(true).as_slice(), std::slice::from_ref(&info));
+    entry.state.lock().unwrap().attached.insert(9, sync_channel(1).0);
+    assert!(host.list_sessions(true).is_empty());
+    assert_eq!(host.list_sessions(false), [info]);
+    let (mut read, replies) = io::pipe().unwrap();
+    host.attach(1, entry.clone(), Box::new(io::empty()), Box::new(replies), Box::new(|| {}), Attachment::Detached).unwrap();
+    assert_eq!(read_frame(&mut read).unwrap().unwrap().0, ERROR);
+    assert_eq!(entry.state.lock().unwrap().attached.len(), 1);
 }
 
 #[test]

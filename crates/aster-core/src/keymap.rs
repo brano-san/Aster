@@ -9,6 +9,7 @@ pub enum Action {
     TabSwitcher,
     ProfileSelector,
     ToggleFullscreen,
+    ToggleChrome,
     NewTab,
     NewWindow,
     CloseTab,
@@ -22,7 +23,24 @@ pub enum Action {
     MoveTabLeft,
     MoveTabRight,
     Tab(u8),
+    PaneNav(u8),
+    SettingsTab(usize),
+    ReconnectTab,
+    DisconnectTab,
+    RestartSsh,
+    RestartSerial,
+    RestartTelnet,
+    RestartTab,
+    Home,
+    End,
+    PreviousWord,
+    NextWord,
+    CopyCurrentPath,
+    CopyRemotePath,
+    ViewRemoteFile,
+    SwitchMetaOption,
     RunMacro(usize),
+    ActivateKeyTable(String),
     SplitRight,
     SplitBottom,
     SplitLeft,
@@ -42,7 +60,13 @@ pub enum Action {
     PaneToTab,
     Copy,
     Paste,
+    PasteSpecial,
     SelectAll,
+    SelectText,
+    SelectBlock,
+    SelectWord,
+    SelectLine,
+    MoveWindow,
     Clear,
     ZoomIn,
     ZoomOut,
@@ -61,16 +85,40 @@ pub enum Action {
     SelectColorScheme,
     Search,
     SearchSessions,
+    SessionManager,
+    ShowCrashReport,
+    SessionInfo,
+    FindFile,
+    GitDiff,
+    InstallShellIntegration,
+    RemoveShellIntegration,
     QuickSelect,
     QuickOpen,
     PreviousPrompt,
     NextPrompt,
     CopyCommandOutput,
+    SelectCommand,
+    SelectOutput,
+    CopyCommandText,
     CommandHistory,
+    SearchCommandHistory,
     NewWorkspace,
     RenameWorkspace,
     SwitchWorkspace,
+    DeleteWorkspace,
     ManageSnippets,
+    StackPanes,
+    StackNext,
+    StackPrevious,
+    MovePaneToWindow,
+    RewindScreen,
+    Overview,
+    ToggleWorkspacesPanel,
+    EditWorkspaceNote,
+    PinWorkspace,
+    WorkspaceColor,
+    WorkspaceProfile,
+    ToggleSnippetsPanel,
     SaveSelectionAsSnippet,
     RerunTask,
     Settings,
@@ -84,6 +132,7 @@ pub enum Action {
     SerialSpeed,
     SerialBreak,
     FillPassword,
+    TypeSecret,
     NewAdminTab,
     DuplicateAsAdmin,
     ToggleLastTab,
@@ -100,6 +149,12 @@ pub enum Action {
     ReportProblem,
     OpenRepository,
     HelpTranslate,
+    DebugSaveState,
+    DebugCopyOutput,
+    DebugPasteOutput,
+    DebugLoadOutput,
+    DebugPasteState,
+    DebugLoadState,
     DebugCopyState,
     DebugSaveOutput,
     DebugRecordFixture,
@@ -108,16 +163,21 @@ pub enum Action {
     NotifyCommand,
     NotifyOutput,
     TerminalInspector,
+    InspectorRecord,
+    InspectorExport,
     SaveWindowSnapshot,
+    SaveAllWindowsSnapshot,
     NewPrivateTab,
     ToggleFloating,
     CopyMode,
     ImportColorSchemes,
     ExportColorSchemes,
     CycleLayout,
+    ShowMatches,
     NextHighlight,
     PreviousHighlight,
     OpenBufferTab,
+    OpenOutputInSplit,
     NextBookmark,
     PreviousBookmark,
     OpenLog,
@@ -149,7 +209,22 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::CommandSelector, "command-selector", "Show command selector"),
     (Action::TabSwitcher, "tab-switcher", "Switch to a tab"),
     (Action::ProfileSelector, "profile-selector", "Profiles and connections"),
+    (Action::ToggleChrome, "toggle-chrome", "Toggle window frame"),
     (Action::ToggleFullscreen, "toggle-fullscreen", "Toggle fullscreen"),
+    (Action::ReconnectTab, "reconnect-tab", "Reconnect"),
+    (Action::DisconnectTab, "disconnect-tab", "Disconnect"),
+    (Action::RestartSsh, "restart-ssh-session", "Reconnect SSH sessions"),
+    (Action::RestartSerial, "restart-serial-session", "Reconnect serial sessions"),
+    (Action::RestartTelnet, "restart-telnet-session", "Reconnect Telnet sessions"),
+    (Action::RestartTab, "restart-tab", "Restart session"),
+    (Action::Home, "home", "Send Home"),
+    (Action::End, "end", "Send End"),
+    (Action::PreviousWord, "previous-word", "Previous word"),
+    (Action::NextWord, "next-word", "Next word"),
+    (Action::ViewRemoteFile, "view-remote-file", "Open in viewer"),
+    (Action::CopyRemotePath, "copy-remote-path", "Copy remote paths"),
+    (Action::CopyCurrentPath, "copy-current-path", "Copy current folder"),
+    (Action::SwitchMetaOption, "switch-meta-option", "Toggle Alt as Meta"),
     (Action::NewTab, "new-tab", "New tab"),
     (Action::NewWindow, "new-window", "New window"),
     (Action::CloseTab, "close-tab", "Close tab"),
@@ -181,6 +256,12 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::PaneToTab, "pane-to-tab", "Move pane to a new tab"),
     (Action::Copy, "copy", "Copy"),
     (Action::Paste, "paste", "Paste"),
+    (Action::PasteSpecial, "paste-special", "Paste special…"),
+    (Action::SelectText, "select-text", "Select text"),
+    (Action::SelectBlock, "select-block", "Select rectangular block"),
+    (Action::SelectWord, "select-word", "Select word"),
+    (Action::SelectLine, "select-line", "Select line"),
+    (Action::MoveWindow, "move-window", "Move window"),
     (Action::SelectAll, "select-all", "Select all"),
     (Action::Clear, "clear", "Clear terminal"),
     (Action::ZoomIn, "zoom-in", "Zoom in"),
@@ -199,16 +280,40 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::ScrollDown, "scroll-down", "Scroll down"),
     (Action::SelectColorScheme, "select-color-scheme", "Select color scheme"),
     (Action::Search, "search", "Search"),
+    (Action::InstallShellIntegration, "install-shell-integration", "Install shell integration on this host"),
+    (Action::RemoveShellIntegration, "remove-shell-integration", "Remove shell integration from this host"),
+    (Action::GitDiff, "git-diff", "Show Git changes"),
+    (Action::FindFile, "find-file", "Find file"),
+    (Action::SessionInfo, "session-info", "Session info"),
+    (Action::ShowCrashReport, "show-crash-report", "Aster closed unexpectedly"),
+    (Action::SessionManager, "session-manager", "Sessions"),
     (Action::SearchSessions, "search-sessions", "Search open sessions"),
     (Action::QuickSelect, "quick-select", "Quick select from output"),
     (Action::QuickOpen, "quick-open", "Quick open from output"),
     (Action::PreviousPrompt, "previous-prompt", "Go to previous shell prompt"),
     (Action::NextPrompt, "next-prompt", "Go to next shell prompt"),
     (Action::CopyCommandOutput, "copy-command-output", "Copy last command output"),
+    (Action::SelectCommand, "select-command", "Select command"),
+    (Action::SelectOutput, "select-output", "Select command output"),
+    (Action::CopyCommandText, "copy-command-text", "Copy command text"),
+    (Action::SearchCommandHistory, "search-command-history", "Search command history"),
     (Action::CommandHistory, "command-history", "Command history"),
     (Action::NewWorkspace, "new-workspace", "New workspace"),
     (Action::RenameWorkspace, "rename-workspace", "Rename workspace"),
+    (Action::DeleteWorkspace, "delete-workspace", "Delete workspace"),
     (Action::SwitchWorkspace, "switch-workspace", "Switch workspace"),
+    (Action::StackPanes, "stack-panes", "Toggle pane stack"),
+    (Action::StackNext, "stack-next", "Next pane in stack"),
+    (Action::StackPrevious, "stack-previous", "Previous pane in stack"),
+    (Action::RewindScreen, "rewind-screen", "Rewind screen"),
+    (Action::MovePaneToWindow, "move-pane-to-window", "Move pane to window"),
+    (Action::Overview, "overview", "Pane overview"),
+    (Action::ToggleWorkspacesPanel, "toggle-workspaces-panel", "Toggle workspaces panel"),
+    (Action::EditWorkspaceNote, "edit-workspace-note", "Edit workspace note"),
+    (Action::PinWorkspace, "toggle-workspace-pin", "Toggle workspace pin"),
+    (Action::WorkspaceColor, "set-workspace-color", "Set workspace color"),
+    (Action::WorkspaceProfile, "set-workspace-profile", "Set workspace default profile"),
+    (Action::ToggleSnippetsPanel, "toggle-snippets-panel", "Toggle snippets panel"),
     (Action::ManageSnippets, "manage-snippets", "Manage snippets"),
     (Action::SaveSelectionAsSnippet, "save-selection-as-snippet", "Save selection as snippet"),
     (Action::RerunTask, "rerun-task", "Rerun task"),
@@ -222,6 +327,7 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::SftpTransfers, "sftp-transfers", "SFTP transfers"),
     (Action::SerialSpeed, "serial-speed", "Change the serial port speed"),
     (Action::SerialBreak, "serial-break", "Send a break on the serial line"),
+    (Action::TypeSecret, "type-secret", "Type secret…"),
     (Action::FillPassword, "fill-password", "Type or save the password for this prompt"),
     (Action::NewAdminTab, "new-admin-tab", "New administrator tab"),
     (Action::DuplicateAsAdmin, "duplicate-as-admin", "Duplicate tab as administrator"),
@@ -239,6 +345,12 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::ReportProblem, "report-problem", "Report a problem"),
     (Action::OpenRepository, "open-repository", "GitHub"),
     (Action::HelpTranslate, "help-translate", "Help translate Aster"),
+    (Action::DebugSaveState, "debug-save-state", "Save terminal state"),
+    (Action::DebugCopyOutput, "debug-copy-output", "Copy escaped terminal output"),
+    (Action::DebugPasteOutput, "debug-paste-output", "Paste escaped terminal output"),
+    (Action::DebugLoadOutput, "debug-load-output", "Load terminal output from file"),
+    (Action::DebugPasteState, "debug-paste-state", "Replay fixture from clipboard"),
+    (Action::DebugLoadState, "debug-load-state", "Replay fixture from file"),
     (Action::DebugCopyState, "debug-copy-state", "Copy the terminal state for a bug report"),
     (Action::DebugSaveOutput, "debug-save-output", "Save the raw output of the session"),
     (Action::DebugRecordFixture, "debug-record-fixture", "Open a tab to record a terminal fixture"),
@@ -246,7 +358,10 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::ExportBuffer, "export-buffer", "Save the buffer to a file"),
     (Action::NotifyCommand, "notify-command", "Notify when the command finishes"),
     (Action::NotifyOutput, "notify-output", "Notify on next output"),
+    (Action::InspectorRecord, "inspector-toggle-recording", "Record raw output"),
+    (Action::InspectorExport, "inspector-export-recording", "Export recording"),
     (Action::TerminalInspector, "terminal-inspector", "Inspect the terminal"),
+    (Action::SaveAllWindowsSnapshot, "save-all-windows-snapshot", "Save all windows as a snapshot"),
     (Action::SaveWindowSnapshot, "save-window-snapshot", "Save the window as a snapshot"),
     (Action::NewPrivateTab, "new-private-tab", "New private tab"),
     (Action::ToggleFloating, "toggle-floating-pane", "Show or hide the floating pane"),
@@ -254,8 +369,10 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::ImportColorSchemes, "import-color-schemes", "Import color schemes from the schemes folder"),
     (Action::ExportColorSchemes, "export-color-schemes", "Export custom color schemes"),
     (Action::CycleLayout, "cycle-layout", "Next pane layout"),
+    (Action::ShowMatches, "show-matches", "Show matches"),
     (Action::NextHighlight, "next-highlight", "Next highlighted text"),
     (Action::PreviousHighlight, "previous-highlight", "Previous highlighted text"),
+    (Action::OpenOutputInSplit, "open-output-in-split", "Open in split"),
     (Action::OpenBufferTab, "open-buffer-tab", "Open the buffer in a tab"),
     (Action::NextBookmark, "next-bookmark", "Next bookmarked command"),
     (Action::PreviousBookmark, "previous-bookmark", "Previous bookmarked command"),
@@ -291,12 +408,12 @@ impl Action {
         use Action::*;
         matches!(
             self,
-            Tab(_) | NextTab | PreviousTab | NextMruTab | PreviousMruTab | MoveTabLeft | MoveTabRight | NewTab | NewWindow | NewAdminTab | CloseTab | PinTab | ReopenTab | ToggleLastTab | ProfileSelector | CommandSelector | TabSwitcher | ToggleFullscreen | ToggleTabBar | ToggleProfileSidebar | SelectColorScheme | OpenProfile(_) | SelectProfileSection(_) | SelectProfileGroup(_) | ManageProfiles | ClearRecentProfiles | MinimizeWindow | ToggleMaximize | CloseWindow | Quit
+            Tab(_) | SettingsTab(_) | NextTab | PreviousTab | NextMruTab | PreviousMruTab | MoveTabLeft | MoveTabRight | NewTab | NewWindow | NewAdminTab | CloseTab | PinTab | ReopenTab | ToggleLastTab | ProfileSelector | CommandSelector | TabSwitcher | ToggleChrome | ToggleFullscreen | ToggleTabBar | ToggleProfileSidebar | SelectColorScheme | OpenProfile(_) | SelectProfileSection(_) | SelectProfileGroup(_) | ManageProfiles | ClearRecentProfiles | MinimizeWindow | ToggleMaximize | CloseWindow | Quit
         )
     }
 
     pub fn all() -> impl Iterator<Item = Action> {
-        NAMED.iter().map(|(a, _, _)| a).filter(|a| a.available()).cloned().chain((1..=20).map(Action::Tab))
+        NAMED.iter().map(|(a, _, _)| a).filter(|a| a.available()).cloned().chain((1..=20).map(Action::Tab)).chain((1..=9).map(Action::PaneNav)).chain((0..crate::settings::PAGES.len()).map(Action::SettingsTab))
     }
 
     fn available(&self) -> bool {
@@ -305,7 +422,10 @@ impl Action {
 
     pub fn id(&self) -> String {
         match self {
+            Action::PaneNav(n) => format!("pane-nav-{n}"),
+            Action::SettingsTab(n) => format!("settings-tab.{}", crate::settings::PAGE_IDS.get(*n).unwrap_or(&"")),
             Action::Tab(n) => format!("tab-{n}"),
+            Action::ActivateKeyTable(name) => format!("activate-key-table:{name}"),
             Action::RunMacro(n) => format!("macro.{n}"),
             Action::OpenProfile(id) => format!("profile.{id}"),
             Action::SelectProfileSection(section) => format!("profile-selector.{}", section.id()),
@@ -315,9 +435,12 @@ impl Action {
         }
     }
 
-    fn label_template(&self) -> &'static str {
+    pub(crate) fn label_template(&self) -> &'static str {
         match self {
+            Action::PaneNav(_) => "Focus pane {n}",
+            Action::SettingsTab(_) => "Settings > {n}",
             Action::Tab(_) => "Switch to tab {n}",
+            Action::ActivateKeyTable(_) => "Activate key table {n}",
             Action::RunMacro(_) => "Run macro {n}",
             Action::OpenProfile(_) => "Open profile {n}",
             Action::SelectProfileSection(_) | Action::SelectProfileGroup(_) => "Show profiles in {n}",
@@ -327,7 +450,12 @@ impl Action {
 
     fn label_argument(&self, name: Option<&str>, translated: bool) -> String {
         match self {
-            Action::Tab(n) => n.to_string(),
+            Action::Tab(n) | Action::PaneNav(n) => n.to_string(),
+            Action::SettingsTab(n) => {
+                let page = crate::settings::PAGES.get(*n).copied().unwrap_or_default();
+                if translated { crate::i18n::t(page) } else { page }.to_owned()
+            }
+            Action::ActivateKeyTable(name) => name.clone(),
             Action::RunMacro(n) => (n + 1).to_string(),
             Action::OpenProfile(id) | Action::SelectProfileGroup(id) => name.unwrap_or(id).to_owned(),
             Action::SelectProfileSection(section) => {
@@ -357,11 +485,15 @@ impl Action {
     }
 
     pub fn from_id(id: &str) -> Option<Action> {
+        if let Some(name) = id.strip_prefix("activate-key-table:") {
+            return (!name.trim().is_empty()).then(|| Action::ActivateKeyTable(name.to_owned()));
+        }
         if let Some((kind, target)) = id.split_once('.') {
             if target.trim().is_empty() {
                 return None;
             }
             return match kind {
+                "settings-tab" => crate::settings::PAGE_IDS.iter().position(|page| *page == target).map(Action::SettingsTab),
                 "profile" => Some(Action::OpenProfile(target.to_owned())),
                 "macro" => target.parse::<usize>().ok().map(Action::RunMacro),
                 "profile-selector" => ProfileSection::from_id(target).map(Action::SelectProfileSection),
@@ -370,6 +502,9 @@ impl Action {
                     .map(|(extension, command)| Action::Extension { extension: extension.to_owned(), command: command.to_owned() }),
                 _ => None,
             };
+        }
+        if let Some(n) = id.strip_prefix("pane-nav-").and_then(|n| n.parse::<u8>().ok()) {
+            return (1..=9).contains(&n).then_some(Action::PaneNav(n));
         }
         if let Some(n) = id.strip_prefix("tab-").and_then(|n| n.parse::<u8>().ok()) {
             return (1..=20).contains(&n).then_some(Action::Tab(n));
@@ -444,6 +579,9 @@ fn modifiers(text: &str) -> Option<Mods> {
 impl Chord {
     pub fn parse(text: &str) -> Option<Chord> {
         let text = text.trim();
+        if let Some((gesture, button, prefix)) = crate::mouse_bindings::Gesture::parse(text) {
+            return Some(Chord { key: Key::Gesture(gesture, button), mods: modifiers(prefix)? });
+        }
         if let Some(mods) = modifiers(text).filter(Mods::any) {
             return Some(Chord { key: Key::ModifiersOnly, mods });
         }
@@ -492,6 +630,7 @@ impl fmt::Display for Chord {
             Key::Space => write!(f, "Space"),
             Key::F(n) => write!(f, "F{n}"),
             Key::Mouse(button) => write!(f, "Mouse{button:?}"),
+            Key::Gesture(gesture, button) => write!(f, "{gesture:?}+{button:?}"),
             Key::Wheel(direction) => write!(f, "Wheel{direction:?}"),
             Key::Char(c) => write!(f, "{c}"),
             other => write!(f, "{other:?}"),
@@ -584,6 +723,8 @@ fn defaults_for(windows: bool) -> Vec<(Action, &'static [&'static str])> {
         ]
     } else {
         &[
+            (PreviousWord, &["Ctrl-Left"]),
+            (NextWord, &["Ctrl-Right"]),
             (PaneNavUp, &["Alt-Shift-K"]),
             (PaneNavDown, &["Alt-Shift-J"]),
             (PaneNavLeft, &["Alt-Shift-H"]),
@@ -608,6 +749,16 @@ pub struct Keymap {
 }
 
 impl Keymap {
+    pub(crate) fn table(config: &BTreeMap<String, Vec<String>>) -> Self {
+        let mut map = Self::default();
+        for (id, keys) in config {
+            if let Some(action) = Action::from_id(id) {
+                map.bindings.extend(keys.iter().filter_map(|s| parse_binding(s)).map(|binding| (binding, action.clone())));
+            }
+        }
+        map
+    }
+
     pub fn new(overrides: &BTreeMap<String, Vec<String>>) -> Self {
         Self::with_mru(overrides, false)
     }
@@ -660,8 +811,8 @@ impl Keymap {
         self.bindings.iter().filter(move |(_, a)| a == action).map(|(b, _)| b)
     }
 
-    pub(crate) fn actions_for_chord(&self, chord: Chord) -> impl Iterator<Item = &Action> {
-        self.bindings.iter().filter(move |(binding, _)| binding.as_slice() == [chord]).map(|(_, action)| action)
+    pub(crate) fn actions_for_binding<'a>(&'a self, keys: &'a [Chord]) -> impl Iterator<Item = &'a Action> {
+        self.bindings.iter().filter(move |(binding, _)| binding.as_slice() == keys).map(|(_, action)| action)
     }
 
     pub fn is_pending(&self) -> bool {
@@ -687,6 +838,14 @@ impl Keymap {
 
     pub fn reset(&mut self) {
         self.pending.clear();
+    }
+
+    pub(crate) fn pointer_binding(&self, chord: Chord) -> Option<(&Binding, &Action, bool)> {
+        let find = |prefix: &[Chord]| self.bindings.iter().filter_map(|(seq, action)| {
+            let tail = seq.strip_prefix(prefix)?;
+            (tail.first() == Some(&chord)).then_some((seq, action, tail.len() == 1))
+        }).min_by_key(|(_, _, complete)| !complete);
+        find(self.pending()).or_else(|| find(&[]))
     }
 
     pub(crate) fn accepts(&self, chord: Chord) -> bool {

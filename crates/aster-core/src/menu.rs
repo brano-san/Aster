@@ -18,7 +18,10 @@ pub struct Menu {
     pub at: (f32, f32),
     pub selected: Option<usize>,
     pub(crate) profile: Option<String>,
+    pub(crate) workspace: Option<crate::workspace_panel::Id>,
+    pub(crate) snippet: Option<String>,
     pub(crate) opened_at: Instant,
+    pub(crate) process_request: Option<(u64, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,7 +133,7 @@ impl App {
     fn open_menu(&mut self, entries: Vec<Entry>, x: f32, y: f32) {
         self.overlay = None;
         self.commit_rename();
-        self.menu = Some(Menu { entries, at: (x, y), selected: None, profile: None, opened_at: self.clock() });
+        self.menu = Some(Menu { entries, at: (x, y), selected: None, profile: None, snippet: None, workspace: None, process_request: None, opened_at: self.clock() });
         self.set_cursor(CursorIcon::Default);
         self.hover_state.menu = Default::default();
         self.dirty = true;
@@ -142,6 +145,24 @@ impl App {
         }
         self.activate(index);
         self.open_menu(self.tab_menu_entries(index), x, y);
+        if let Some(pid) = self.panes.get(&self.tabs[index].focus)
+            .filter(|p| p.profile.is_local() && !p.profile.viewer && p.exited.is_none()).and_then(|p| p.pid).filter(|pid| *pid != 0) {
+            let request = crate::close::command_probe_id();
+            self.menu.as_mut().unwrap().process_request = Some((request, pid));
+            self.push(crate::app::Effect::ForegroundChild { request, pid });
+        }
+    }
+
+    pub fn foreground_child_ready(&mut self, request: u64, pid: u32, child: Option<(u32, String)>) {
+        self.program_probe_ready(request, pid, child.as_ref());
+        let live = self.focused_pane().and_then(|pane| self.panes.get(&pane)).is_some_and(|p| p.pid == Some(pid) && p.exited.is_none());
+        let Some(menu) = self.menu.as_mut().filter(|m| m.process_request == Some((request, pid))) else { return };
+        menu.process_request = None;
+        if let Some((child, name)) = child.filter(|_| live) {
+            let label = crate::i18n::tf("Running: {name} ({pid})", &[("name", &name), ("pid", &child.to_string())]);
+            menu.entries.push(Entry::Item { label: Cow::Owned(label), action: Action::ChangePaneProfile, enabled: false });
+            self.dirty = true;
+        }
     }
 
     pub(crate) fn tab_menu_entries(&self, index: usize) -> Vec<Entry> {
@@ -154,6 +175,7 @@ impl App {
             item("Duplicate", Action::DuplicateTab, true),
             item("Duplicate as administrator", Action::DuplicateAsAdmin, self.can_elevate() && self.focused_pane().and_then(|p| self.panes.get(&p)).is_some_and(|p| p.profile.is_local())),
             item("Rename", Action::RenameTab, true),
+            item("Change profile…", Action::ChangePaneProfile, tab.is_some_and(|t| self.panes.get(&t.focus).is_some_and(|p| !p.profile.viewer))),
             item(if tab.is_some_and(|t| t.pinned) { "Unpin tab" } else { "Pin tab" }, Action::PinTab, true),
             item("Color", Action::SetTabColor, true),
             item(if tab.is_some_and(|t| t.command_watch.armed()) { "Cancel command notification" } else { "Notify when the command finishes" }, Action::NotifyCommand, tab.is_some() && self.can_watch_command(index)),
@@ -182,6 +204,11 @@ impl App {
         entries
     }
 
+    pub(crate) fn open_file_path_menu(&mut self, x: f32, y: f32) {
+        let view = self.files.as_ref().and_then(|p| p.entry(p.selected)).is_some_and(|e| !e.dir);
+        self.open_menu(vec![item("Copy path", Action::CopyRemotePath, true), item("Open in viewer", Action::ViewRemoteFile, view), item("Open in split", Action::OpenOutputInSplit, view)], x, y);
+    }
+
     pub(crate) fn open_terminal_menu(&mut self, x: f32, y: f32) {
         self.open_menu(self.terminal_menu_entries(), x, y);
     }
@@ -194,6 +221,7 @@ impl App {
             item("Select all", Action::SelectAll, true),
             item("Clear", Action::Clear, true),
             Entry::Separator,
+            item("Open in split", Action::OpenOutputInSplit, true),
             item("Split to the right", Action::SplitRight, true),
             item("Split to the bottom", Action::SplitBottom, true),
             item("Rename pane", Action::RenamePane, true),
@@ -224,6 +252,20 @@ impl App {
         entries
     }
 
+    pub(crate) fn open_workspace_menu(&mut self, workspace: crate::workspace_panel::Id, pinned: bool, x: f32, y: f32) {
+        self.open_menu(vec![item("Rename", Action::RenameWorkspace, true), item("Color", Action::WorkspaceColor, true),
+            item(if pinned { "Unpin workspace" } else { "Pin workspace" }, Action::PinWorkspace, true),
+            item("Edit workspace note", Action::EditWorkspaceNote, true), item("Set workspace default profile", Action::WorkspaceProfile, true),
+            Entry::Separator, item("Delete", Action::DeleteWorkspace, true)], x, y);
+        self.menu.as_mut().unwrap().workspace = Some(workspace);
+    }
+
+    pub(crate) fn open_snippet_menu(&mut self, snippet: String, x: f32, y: f32) {
+        let writable = !self.config.read_only();
+        self.open_menu(vec![item("Rename", Action::RenameTab, writable), item("Edit", Action::Settings, writable), item("Delete", Action::CloseTab, writable)], x, y);
+        if let Some(menu) = self.menu.as_mut() { menu.snippet = Some(snippet); }
+    }
+
     pub(crate) fn open_sidebar_profile_menu(&mut self, profile: String, x: f32, y: f32) {
         self.open_menu(vec![
             item("Open", Action::NewTab, true),
@@ -243,9 +285,13 @@ impl App {
 
     fn run_menu(&mut self, i: usize) {
         let Some(action) = self.menu.as_ref().and_then(|m| m.action(i)) else { return };
+        let workspace = self.menu.as_mut().and_then(|m| m.workspace.take());
+        let snippet = self.menu.as_mut().and_then(|m| m.snippet.take());
         let profile = self.menu.as_mut().and_then(|m| m.profile.take());
         self.close_menu();
-        if let Some(profile) = profile { self.run_sidebar_profile(&profile, action); } else { self.run(action); }
+        if let Some(workspace) = workspace { self.workspace_action(workspace, action); }
+        else if let Some(snippet) = snippet { self.snippet_menu_action(snippet, action); }
+        else if let Some(profile) = profile { self.run_sidebar_profile(&profile, action); } else { self.run(action); }
     }
 
     pub(crate) fn menu_key(&mut self, key: Key) {

@@ -11,6 +11,7 @@ pub enum Backend {
     Off,
     Folder,
     Git,
+    Https,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +20,7 @@ pub struct Preferences {
     pub backend: Backend,
     pub folder: String,
     pub repository: String,
+    pub url: String,
     pub name: String,
     pub parts: Vec<Part>,
     pub automatic: bool,
@@ -27,7 +29,7 @@ pub struct Preferences {
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { backend: Backend::Off, folder: String::new(), repository: String::new(), name: String::new(),
+        Self { backend: Backend::Off, folder: String::new(), repository: String::new(), url: String::new(), name: String::new(),
             parts: Part::DEFAULT.to_vec(), automatic: false, last_synced: 0 }
     }
 }
@@ -38,6 +40,7 @@ impl Preferences {
             Backend::Off => true,
             Backend::Folder => self.folder == other.folder,
             Backend::Git => self.repository == other.repository,
+            Backend::Https => self.url == other.url,
         }
     }
 
@@ -50,6 +53,7 @@ impl Preferences {
             Backend::Off => false,
             Backend::Folder => !self.folder.trim().is_empty(),
             Backend::Git => !self.repository.trim().is_empty(),
+            Backend::Https => crate::extensions::https_url(self.url.trim()),
         }
     }
 
@@ -66,6 +70,7 @@ pub enum Operation {
     Download(String),
     Upload { name: String, new: bool },
     Delete(String),
+    KeepLocal(Option<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +91,8 @@ pub enum Issue {
     Missing,
     Changed,
     StoreChanged,
+    HttpConflict(Option<String>),
+    MissingToken,
     Io(String),
     Snapshot(String),
 }
@@ -95,6 +102,8 @@ impl Issue {
         match self {
             Self::Unavailable => t("Config sync is unavailable").into(),
             Self::StorePath => t("The sync store path is unavailable").into(),
+            Self::MissingToken => t("Set the sync token in the system credential store").into(),
+            Self::HttpConflict(_) => t("The remote configuration changed").into(),
             Self::GitMissing => t("Git was not found on PATH").into(),
             Self::Git(operation) => tf("Git {operation} failed", &[("operation", operation)]),
             Self::Name => t("Enter a valid configuration name").into(),
@@ -150,6 +159,9 @@ impl crate::app::App {
         if view != self.sync_view {
             self.sync_view = view;
             self.refresh_sync_rows();
+            if self.focused && matches!(self.sync_view.status, Status::Error(Issue::HttpConflict(_))) && self.vault_prompt.is_none() {
+                self.open_overlay(crate::overlay::OverlayKind::HttpsConflict);
+            }
             self.dirty = true;
         }
     }
@@ -372,9 +384,12 @@ pub fn rebase_settings(base: &crate::config::Config, edited: &crate::config::Con
     let checkpoint = edited.sync.last_synced;
     let base = Table::try_from(base).map_err(|_| invalid_document())?;
     let edited = Table::try_from(edited).map_err(|_| invalid_document())?;
-    let mut disk = Table::try_from(disk).map_err(|_| invalid_document())?;
-    apply_edits(&base, &edited, &mut disk);
-    let mut config: crate::config::Config = disk.try_into().map_err(|_| invalid_document())?;
+    let mut document = Table::try_from(disk).map_err(|_| invalid_document())?;
+    apply_edits(&base, &edited, &mut document);
+    let mut config: crate::config::Config = document.try_into().map_err(|_| invalid_document())?;
+    config.layers.clone_from(&disk.layers);
+    config.included.clone_from(&disk.included);
+    config.version = disk.version;
     if reset_checkpoint { config.sync.last_synced = checkpoint; }
     Ok(config)
 }

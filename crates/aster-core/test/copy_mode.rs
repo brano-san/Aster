@@ -128,3 +128,48 @@ fn closing_or_leaving_the_pane_ends_the_mode() {
     a.release_pane(pane);
     assert!(a.copy_mode.is_none());
 }
+
+#[test]
+fn matching_brackets_follow_nested_pairs_in_both_directions_across_lines() {
+    let mut a = app("((foo)\r\n<[]> )");
+    a.run(Action::CopyMode);
+    chars(&mut a, "g%");
+    assert_eq!(a.copy_mode.map(|m| (m.line, m.col)), Some((1, 5)));
+    chars(&mut a, "%");
+    assert_eq!(a.copy_mode.map(|m| (m.line, m.col)), Some((0, 0)));
+    chars(&mut a, "j%");
+    assert_eq!(a.copy_mode.unwrap().col, 3);
+}
+
+#[test]
+fn word_ends_distinguish_punctuation_and_whitespace() {
+    let mut a = app("abc::def ghi\r\nxyz");
+    a.run(Action::CopyMode);
+    chars(&mut a, "ge");
+    assert_eq!(a.copy_mode.unwrap().col, 2);
+    chars(&mut a, "e");
+    assert_eq!(a.copy_mode.unwrap().col, 4);
+    chars(&mut a, "0E");
+    assert_eq!(a.copy_mode.unwrap().col, 7);
+    chars(&mut a, "Ee");
+    assert_eq!(a.copy_mode.map(|m| (m.line, m.col)), Some((1, 2)));
+}
+
+#[test]
+fn selection_search_repeats_reverses_wraps_and_cancels() {
+    let mut a = app(".foo foo\r\nend");
+    a.run(Action::CopyMode);
+    chars(&mut a, "gv/foo");
+    key(&mut a, Key::Enter, NONE);
+    assert_eq!(a.copy_mode.unwrap().col, 1);
+    chars(&mut a, "n");
+    assert_eq!(a.copy_mode.unwrap().col, 5);
+    chars(&mut a, "N?unused");
+    key(&mut a, Key::Escape, NONE);
+    assert_eq!(a.copy_mode.unwrap().col, 1);
+    chars(&mut a, "?foo");
+    key(&mut a, Key::Enter, NONE);
+    assert_eq!(a.copy_mode.unwrap().col, 5);
+    chars(&mut a, "ny");
+    assert_eq!(clipboard(&mut a), [".f"]);
+}

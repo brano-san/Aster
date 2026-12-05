@@ -110,8 +110,9 @@ fn filtering_keeps_groups_together_and_matches_details() {
     assert_eq!(o.selected_value().as_deref(), Some("local:pwsh"), "the command matches too");
     o.set_query("");
     assert_eq!(o.header_before(0), Some("Built-in"));
-    assert_eq!(o.header_before(1), Some("From ~/.ssh/config"));
-    assert_eq!(o.header_before(3), None, "the manage entry has no header");
+    let shell_row = usize::from(o.items.iter().any(|p| p.value == SYSTEM_SHELL));
+    assert_eq!(o.header_before(1 + shell_row), Some("From ~/.ssh/config"));
+    assert_eq!(o.header_before(3 + shell_row), None, "the manage entry has no header");
 }
 
 #[test]
@@ -167,7 +168,9 @@ fn dynamic_actions_find_profiles_and_filter_sections_and_nested_groups() {
         ("group-selector.team", "qa-shell"),
     ] {
         a.run(Action::from_id(id).unwrap());
-        assert_eq!(a.overlay.as_ref().unwrap().items.iter().map(|p| p.value.as_str()).collect::<Vec<_>>(), [expected]);
+        let values = a.overlay.as_ref().unwrap().items.iter().map(|p| p.value.as_str()).collect::<Vec<_>>();
+        let expected = if id == "profile-selector.built-in" && a.system_shell().is_some() { vec![SYSTEM_SHELL, expected] } else { vec![expected] };
+        assert_eq!(values, expected);
     }
     a.run(Action::CommandSelector);
     assert!(a.overlay.as_ref().unwrap().items.iter().any(|p| p.value == "profile.qa-shell" && p.label.contains("QA shell")));
@@ -198,13 +201,38 @@ fn page_keys_move_through_filtered_profiles_and_clamp_at_the_ends() {
     let custom = (0..21).map(|i| Profile { id: format!("test-{i}"), name: format!("Test {i}"), ..Profile::default() }).collect();
     let mut a = app(custom);
     a.run(Action::SelectProfileSection(ProfileSection::Own));
-    for (key, expected) in [(Key::PageUp, 0), (Key::PageDown, 8), (Key::PageDown, 16), (Key::PageDown, 20), (Key::PageUp, 12)] {
+    for (key, expected) in [(Key::PageUp, 0), (Key::PageDown, 10), (Key::PageDown, 20), (Key::PageDown, 20), (Key::PageUp, 10)] {
         a.on_event(Event::Key { key, mods: Mods::NONE, pressed: true });
         let picker = a.overlay.as_ref().unwrap();
         assert_eq!(picker.selected, expected);
         assert_eq!(picker.selected_value().as_deref(), Some(format!("test-{expected}").as_str()));
         assert!((picker.scroll..picker.scroll + crate::overlay::VISIBLE).contains(&picker.selected));
     }
+}
+
+#[test]
+fn profile_types_filter_transport_and_default_label_tracks_only_the_configured_profile() {
+    let custom = ["tcp://host:42", "telnet://host"].into_iter().map(|socket| Profile { id: socket.into(), socket: Some(socket.into()), ..Profile::default() }).collect();
+    let mut a = app(custom);
+    let default = a.default_profile().unwrap().id;
+    let marked: Vec<_> = a.profile_picks().into_iter().filter(|p| p.default_profile).map(|p| p.value).collect();
+    assert_eq!(marked, [default]);
+    for (kind, expected) in [("ssh", "ssh:db"), ("tcp", "tcp://host:42"), ("telnet", "telnet://host"), ("serial", "serial:COM3"), ("local", "local:pwsh")] {
+        a.run(Action::from_id(&format!("profile-selector.{kind}")).unwrap());
+        let items = &a.overlay.as_ref().unwrap().items;
+        assert!(items.iter().any(|p| p.value == expected));
+        assert!(items.iter().all(|p| p.value == expected || (kind == "local" && p.value == SYSTEM_SHELL)));
+    }
+}
+
+#[test]
+fn shift_enter_requests_a_new_window_with_the_selected_profile() {
+    use crate::input::{Event, Key, Mods};
+    let mut a = app(Vec::new());
+    a.run(Action::SelectProfileSection(ProfileSection::Ssh));
+    a.on_event(Event::Key { key: Key::Enter, mods: Mods { shift: true, ..Mods::NONE }, pressed: true });
+    assert!(a.overlay.is_none());
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::NewProfileWindow(profile) if profile.id == "ssh:db")));
 }
 
 #[test]

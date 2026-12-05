@@ -9,6 +9,10 @@ fn git<P: Platform>(dir: &str, args: &[&str]) -> Option<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+pub fn root<P: Platform>(dir: &str) -> Option<String> {
+    git::<P>(dir, &["rev-parse", "--show-toplevel"]).map(|root| root.trim_end_matches(['\r', '\n']).to_owned()).filter(|root| !root.is_empty())
+}
+
 pub fn read<P: Platform>(dir: &str) -> Option<GitInfo> {
     let head = git::<P>(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let branch = parse_branch(&head)?;

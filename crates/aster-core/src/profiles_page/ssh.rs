@@ -46,7 +46,7 @@ pub(super) fn advanced_tab(profile: &Profile) -> EditorTab {
     let s = profile.ssh_options.as_ref().unwrap_or(&defaults);
     EditorTab::new("Advanced", vec![
         Field::X11.toggle(s.x11, true), Field::ForwardAgent.toggle(s.forward_agent, true),
-        Field::Banner.toggle(s.skip_banner, true), Field::ReuseSession.toggle(s.reuse_session, true),
+        Field::Banner.toggle(s.skip_banner, true), Field::ReuseSession.toggle(s.reuse_session, true), Field::RemoteSession.toggle(s.remote_session, true),
         Field::Remember.toggle(s.remember_cwd, true), Field::Term.text(optional(s.term.as_ref())),
         Field::Keepalive.text(optional(s.keepalive_ms)), Field::Count.text(optional(s.keepalive_count)),
         Field::Timeout.text(optional(s.ready_timeout_ms)),

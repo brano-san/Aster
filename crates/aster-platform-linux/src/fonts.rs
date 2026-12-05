@@ -27,8 +27,42 @@ pub fn request_fallback(name: String, wake: Option<Arc<dyn Fn() + Send + Sync>>)
     request_pair(wake, move |fc| fc.family(&name))
 }
 
-pub fn request_mono(name: String, weights: [u16; 2], wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Option<mpsc::Receiver<Option<MappedPair>>> {
-    request_pair(wake, move |fc| fc.mono_family(&name, weights))
+pub fn request_mono(name: String, weights: [u16; 2], width: i32, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Option<mpsc::Receiver<Option<MappedPair>>> {
+    request_pair(wake, move |fc| fc.mono_family(&name, weights, width))
+}
+
+pub type MappedFont = (&'static [u8], u32);
+type StyleFaces = [Option<MappedFont>; 4];
+
+pub struct ConfiguredFaces {
+    pub styles: [Option<MappedFont>; 3],
+    pub ranges: Vec<StyleFaces>,
+}
+
+pub fn request_configured(plan: aster_gfx::font_plan::FontPlan, weights: [u16; 2], wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Option<mpsc::Receiver<ConfiguredFaces>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new().name("aster-configured-fonts".into()).spawn(move || {
+        let Some(fc) = fonts().wait().fc.as_ref() else { return };
+        let pick = |family: &str, style: usize| {
+            if family.is_empty() { return None; }
+            let weight = fc_weight(weights[style & 1]);
+            let slant = if style & 2 != 0 { 100 } else { 0 };
+            let file = fc.match_styled(family, weight, fc_width(plan.stretch), slant, true)?;
+            Some((map_file(&file.path)?, file.index))
+        };
+        let styles = std::array::from_fn(|i| pick(&plan.styles[i], i + 1));
+        let ranges = plan.ranges.iter().map(|(_, _, family)| std::array::from_fn(|i| pick(family, i))).collect();
+        if tx.send(ConfiguredFaces { styles, ranges }).is_ok() { if let Some(wake) = wake { wake(); } }
+    }).ok()?;
+    Some(rx)
+}
+
+pub fn fc_width(stretch: u8) -> i32 {
+    [50, 63, 75, 87, 100, 113, 125, 150, 200].get(usize::from(stretch.saturating_sub(1))).copied().unwrap_or(100)
+}
+
+fn fc_weight(weight: u16) -> i32 {
+    [(100,0), (200,40), (300,50), (350,55), (380,75), (400,80), (500,100), (600,180), (700,200), (800,205), (900,210), (1000,215)].into_iter().min_by_key(|(w, _)| weight.abs_diff(*w)).map_or(80, |(_, fc)| fc)
 }
 
 fn request_pair(wake: Option<Arc<dyn Fn() + Send + Sync>>, pick: impl FnOnce(&Fontconfig) -> Option<Pair> + Send + 'static) -> Option<mpsc::Receiver<Option<MappedPair>>> {
@@ -275,13 +309,14 @@ impl Fontconfig {
         Some(FontFile { path, index: self.integer(p, INDEX).unwrap_or(0) as u32 })
     }
 
-    fn query(&self, family: &str, weight: c_int) -> Option<Pattern<'_>> {
+    fn query(&self, family: &str, weight: c_int, width: c_int, slant: c_int) -> Option<Pattern<'_>> {
         let name = CString::new(family).ok()?;
         let p = Pattern(&self.api, unsafe { (self.api.pattern_create)() });
         unsafe {
             (self.api.add_string)(p.1, key(FAMILY), name.as_ptr() as *const u8);
             (self.api.add_integer)(p.1, key(WEIGHT), weight);
-            (self.api.add_integer)(p.1, key(SLANT), 0);
+            (self.api.add_integer)(p.1, key(SLANT), slant);
+            (self.api.add_integer)(p.1, key("width\0"), width);
             (self.api.add_bool)(p.1, key(OUTLINE), 1);
             (self.api.config_substitute)(self.config, p.1, 0);
             (self.api.default_substitute)(p.1);
@@ -290,7 +325,11 @@ impl Fontconfig {
     }
 
     fn matched(&self, family: &str, weight: c_int, exact: bool) -> Option<FontFile> {
-        let q = self.query(family, weight)?;
+        self.match_styled(family, weight, 100, 0, exact)
+    }
+
+    fn match_styled(&self, family: &str, weight: c_int, width: c_int, slant: c_int, exact: bool) -> Option<FontFile> {
+        let q = self.query(family, weight, width, slant)?;
         let mut result = 0;
         let raw = unsafe { (self.api.font_match)(self.config, q.1, &mut result) };
         if raw.is_null() {
@@ -308,9 +347,9 @@ impl Fontconfig {
         Some([self.matched(family, WEIGHT_REGULAR, true)?, self.matched(family, WEIGHT_SEMIBOLD, true)?])
     }
 
-    fn mono_family(&self, family: &str, weights: [u16; 2]) -> Option<Pair> {
-        let [regular, bold] = weights.map(|weight| [0, 40, 50, 80, 100, 180, 200, 205, 210][usize::from(weight.clamp(100, 900) / 100 - 1)]);
-        let pair = |name: &str, exact| Some([self.matched(name, regular, exact)?, self.matched(name, bold, exact)?]);
+    fn mono_family(&self, family: &str, weights: [u16; 2], width: c_int) -> Option<Pair> {
+        let [regular, bold] = weights.map(fc_weight);
+        let pair = |name: &str, exact| Some([self.match_styled(name, regular, width, 0, exact)?, self.match_styled(name, bold, width, 0, exact)?]);
         (!family.is_empty()).then(|| pair(family, true)).flatten().or_else(|| pair("monospace", false))
     }
 
@@ -319,7 +358,7 @@ impl Fontconfig {
     }
 
     pub fn fallback(&self) -> Vec<FontFile> {
-        let Some(q) = self.query("sans-serif", WEIGHT_REGULAR) else { return Vec::new() };
+        let Some(q) = self.query("sans-serif", WEIGHT_REGULAR, 100, 0) else { return Vec::new() };
         let mut result = 0;
         let set = unsafe { (self.api.font_sort)(self.config, q.1, 1, std::ptr::null_mut(), &mut result) };
         let mut out: Vec<FontFile> = Vec::new();
@@ -404,6 +443,27 @@ impl Fontconfig {
 }
 
 static HINTING: AtomicBool = AtomicBool::new(false);
+
+pub fn faces(family: &str) -> Vec<aster_platform::FontFace> {
+    let output = if family.is_empty() || family == "monospace" {
+        std::process::Command::new("fc-match").args(["--format", "%{family[0]}", "--", "monospace"]).output().ok()
+    } else { None };
+    let family = output.as_ref().and_then(|o| std::str::from_utf8(&o.stdout).ok()).unwrap_or(family);
+    let Ok(list) = std::process::Command::new("fc-list").args(["--format", "%{family}\t%{weight}\t%{slant}\t%{width}\n", "--", family]).output() else { return Vec::new() };
+    String::from_utf8_lossy(&list.stdout).lines().filter_map(|line| {
+        let mut fields = line.split('\t');
+        if !fields.next()?.split(',').any(|name| name.trim().eq_ignore_ascii_case(family)) { return None; }
+        let n = |s: &str| s.split_whitespace().next()?.trim_matches(['[', ']']).parse::<i32>().ok();
+        let weight = n(fields.next()?)?;
+        let slant = n(fields.next()?)?;
+        let width = n(fields.next()?)?;
+        Some(aster_platform::FontFace {
+            weight: [(0,100), (40,200), (50,300), (55,350), (75,380), (80,400), (100,500), (180,600), (200,700), (205,800), (210,900), (215,1000)].into_iter().min_by_key(|(w, _)| (weight - w).abs())?.1,
+            style: if slant == 0 { 0 } else if slant == 110 { 1 } else { 2 },
+            stretch: [50,63,75,87,100,113,125,150,200].iter().enumerate().min_by_key(|(_, w)| (width - **w).abs())?.0 as u8 + 1,
+        })
+    }).collect()
+}
 
 pub fn hinting() -> bool {
     HINTING.load(Ordering::Relaxed)

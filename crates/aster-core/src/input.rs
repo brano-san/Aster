@@ -72,6 +72,7 @@ pub enum Key {
     Alt,
     Meta,
     Mouse(MouseButton),
+    Gesture(crate::mouse_bindings::Gesture, MouseButton),
     Wheel(WheelDirection),
     ModifiersOnly,
     Other,
@@ -104,11 +105,17 @@ impl Preedit {
 pub enum PasteTarget {
     Vault(u64),
     ConfigEditor(u64),
+    PasteEditor(u64),
+    DebugOutput(crate::panes::PaneId),
+    DebugFixture,
 }
 
 impl PasteTarget {
     pub fn event(self, text: String) -> Event {
         match self {
+            Self::PasteEditor(request) => Event::PasteEditorText { request, text },
+            Self::DebugOutput(pane) => Event::DebugOutputPasted { pane, text },
+            Self::DebugFixture => Event::DebugFixturePasted(text),
             Self::Vault(input) => Event::VaultPasted { input, text },
             Self::ConfigEditor(request) => Event::ConfigEditorPasted { request, text },
         }
@@ -127,11 +134,15 @@ pub enum Event {
     PreciseWheel { dx: f32, dy: f32, pixels_per_notch: f32 },
     MouseLeave,
     Key { key: Key, mods: Mods, pressed: bool },
+    NativeKey { key: Key, mods: Mods, pressed: bool, details: crate::keyboard_protocol::KeyDetails },
     Char(char),
     AltChar(char),
     Pasted(String),
     VaultPasted { input: u64, text: String },
     ConfigEditorPasted { request: u64, text: String },
+    DebugOutputPasted { pane: crate::panes::PaneId, text: String },
+    DebugFixturePasted(String),
+    PasteEditorText { request: u64, text: String },
     Preedit(Preedit),
     Focus(bool),
     ThemeChanged { dark: bool },

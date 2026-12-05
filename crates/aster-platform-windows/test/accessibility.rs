@@ -42,6 +42,7 @@ fn native_fragment_exposes_focused_terminal_with_unicode_selection() {
             },
         ],
         focus: Some(2),
+        announcement: None,
     });
     let simple = state.element(ROOT).unwrap();
     let root: IRawElementProviderFragmentRoot = simple.cast().unwrap();

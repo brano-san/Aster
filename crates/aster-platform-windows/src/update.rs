@@ -97,6 +97,39 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
     Ok(())
 }
 
+pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<aster_platform::http::Response, PlatformError> {
+    use aster_platform::http::{validate, MAX_RESPONSE};
+    let ep = validate(method, url, headers, body)?;
+    let agent = HSTRING::from(format!("Aster/{}", env!("CARGO_PKG_VERSION")));
+    let session = Handle::new(unsafe { WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0) }, "WinHttpOpen")?;
+    unsafe { WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS) }.map_err(context("WinHttpSetTimeouts"))?;
+    let conn = Handle::new(unsafe { WinHttpConnect(session.0, &HSTRING::from(ep.host), ep.port, 0) }, ep.host)?;
+    let req = Handle::new(unsafe { WinHttpOpenRequest(conn.0, &HSTRING::from(method), &HSTRING::from(ep.resource), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) }, ep.host)?;
+    let disable = WINHTTP_DISABLE_REDIRECTS;
+    unsafe { WinHttpSetOption(Some(req.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&disable.to_ne_bytes())) }.map_err(context(ep.host))?;
+    let mut fields = String::new();
+    for (name, value) in headers { fields.push_str(&format!("{name}: {value}\r\n")); }
+    let fields = fields.encode_utf16().collect::<Vec<_>>();
+    unsafe { WinHttpSendRequest(req.0, Some(&fields), (!body.is_empty()).then_some(body.as_ptr().cast()), body.len() as u32, body.len() as u32, 0) }.map_err(context(ep.host))?;
+    unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }.map_err(context(ep.host))?;
+    let status = query_number(&req, WINHTTP_QUERY_STATUS_CODE).ok_or_else(|| PlatformError::new(-1, "Missing HTTP status"))? as u16;
+    let mut raw = vec![0u16; 32768];
+    let mut size = (raw.len() * 2) as u32;
+    unsafe { WinHttpQueryHeaders(req.0, WINHTTP_QUERY_RAW_HEADERS_CRLF, PCWSTR::null(), Some(raw.as_mut_ptr().cast()), &mut size, std::ptr::null_mut()) }.map_err(context(ep.host))?;
+    let raw = String::from_utf16_lossy(&raw[..size as usize / 2]);
+    let received = raw.lines().skip(1).filter_map(|line| line.split_once(':')).map(|(k,v)| (k.trim().into(), v.trim().into())).collect();
+    let mut data = Vec::new();
+    let mut chunk = vec![0u8; CHUNK];
+    loop {
+        let mut read = 0;
+        unsafe { WinHttpReadData(req.0, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut read) }.map_err(context(ep.host))?;
+        if read == 0 { break; }
+        if data.len() + read as usize > MAX_RESPONSE { return Err(PlatformError::new(-1, "HTTPS response too large")); }
+        data.extend_from_slice(&chunk[..read as usize]);
+    }
+    Ok((status, received, data))
+}
+
 pub(crate) fn wait_exit(pid: u32, limit: Duration) {
     let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return };
     unsafe {

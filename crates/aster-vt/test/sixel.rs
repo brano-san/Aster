@@ -1,0 +1,13 @@
+use super::*;
+
+#[test]
+fn repeats_registers_transparency_and_multiple_bands() {
+    let bitmap = decode(b"\"1;1;3;12#2;2;100;0;0!3@$#3;1;240;50;100A-#2B", true).unwrap();
+    assert_eq!(bitmap.size, [3,12]);
+    let at = |x: usize,y: usize| &bitmap.rgba[(y*3+x)*4..(y*3+x+1)*4];
+    assert_eq!(at(2,0), [255,0,0,255]);
+    assert_eq!(at(0,1), [0,255,0,255]);
+    assert_eq!(at(2,1), [0;4]);
+    assert_eq!(at(0,7), [255,0,0,255]);
+    assert!(decode(b"!99999999~", false).is_none());
+}

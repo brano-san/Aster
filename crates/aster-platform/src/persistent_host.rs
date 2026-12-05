@@ -2,9 +2,9 @@ use super::{decode_request, encode_request, put, read_frame, take, write_frame, 
 use crate::{PlatformError, Pty, SpawnRequest, Spawned};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool,AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 const ATTACH: u8 = 8;
@@ -15,6 +15,12 @@ const REPLAY: u8 = 12;
 const RAW_DATA: u8 = 13;
 const FORCE_RESIZE: u8 = 14;
 const KILL_DETACHED: u8 = 15;
+const PROTECTED_INPUT: u8 = 16;
+const LIST_DETACHED: u8 = 17;
+const ATTACH_DETACHED: u8 = 18;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attachment { New, Existing, Detached }
 const REPLAY_LIMIT: usize = 2 * 1024 * 1024;
 const OUTPUT_QUEUE: usize = 64;
 
@@ -37,6 +43,7 @@ impl Connection {
 }
 
 pub trait Listener {
+    fn handover_files(&self) -> io::Result<Vec<std::fs::File>> { Err(io::ErrorKind::Unsupported.into()) }
     fn accept(&mut self, timeout: Duration) -> io::Result<Option<Connection>>;
 }
 
@@ -103,27 +110,34 @@ impl Replay {
 struct State {
     info: SessionInfo,
     replay: Replay,
+    protected: Option<Box<aster_core::protected_output::ProtectedOutput>>,
+    protected_origin: Option<u64>,
     attached: HashMap<u64, SyncSender<Arc<[u8]>>>,
     ended: bool,
     exit: Option<u32>,
 }
 
+enum Input { Bytes(u8,Vec<u8>), Flush(SyncSender<()>) }
+
 struct Entry {
+    master: Option<std::fs::File>,
     pty: Box<dyn Pty>,
-    input: Sender<(u8, Vec<u8>)>,
+    input: Sender<Input>,
     state: Mutex<State>,
 }
 
 type Spawn<'a> = dyn Fn(&SpawnRequest, &str) -> Result<Spawned, PlatformError> + 'a;
 
 pub struct Host {
+    transfer: RwLock<()>,
+    freezing: AtomicBool,
     next: AtomicU64,
     sessions: Mutex<HashMap<u64, Arc<Entry>>>,
 }
 
 impl Host {
     pub fn new(first_id: u64) -> Self {
-        Self { next: AtomicU64::new(first_id), sessions: Mutex::new(HashMap::new()) }
+        Self { transfer: RwLock::new(()),freezing: AtomicBool::new(false),next: AtomicU64::new(first_id), sessions: Mutex::new(HashMap::new()) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -134,32 +148,90 @@ impl Host {
         self.sessions.lock().unwrap().get(&id).cloned()
     }
 
-    fn list(&self) -> Vec<SessionInfo> {
+    fn list_sessions(&self, detached: bool) -> Vec<SessionInfo> {
         let sessions = self.sessions.lock().unwrap();
         sessions.values().filter_map(|entry| {
             let state = entry.state.lock().unwrap();
-            (!state.ended).then(|| state.info.clone())
+            (!state.ended && (!detached || state.attached.is_empty())).then(|| state.info.clone())
         }).collect()
     }
 
     fn spawn(self: &Arc<Self>, req: SpawnRequest, title: String, options: String, spawn: &Spawn<'_>) -> Result<(u64, Arc<Entry>), PlatformError> {
-        let Spawned { pty, mut reader, mut writer, mut raw, wait } = spawn(&req, &options)?;
+        let spawned = spawn(&req, &options)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let info = SessionInfo { id, pid: pty.pid(), title, cwd: req.cwd.map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default(), cols: req.cols, rows: req.rows };
-        let (input, incoming) = channel::<(u8, Vec<u8>)>();
-        let entry = Arc::new(Entry { pty, input, state: Mutex::new(State { info, replay: Replay::default(), attached: HashMap::new(), ended: false, exit: None }) });
+        let info = SessionInfo { id, pid: spawned.pty.pid(), title, cwd: req.cwd.map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default(), cols: req.cols, rows: req.rows };
+        self.install(info,Vec::new(),spawned)
+    }
+
+    pub fn adopt(self: &Arc<Self>, info: SessionInfo,replay: Vec<u8>,spawned: Spawned) -> Result<(),PlatformError> {
+        self.install(info,replay,spawned).map(|_| ())
+    }
+
+    pub fn with_handover(&self,token: &str, send: impl FnOnce(crate::host_transfer::Bundle, Vec<std::fs::File>) -> io::Result<()>) -> io::Result<()> {
+        let entries: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        if entries.len() > crate::host_transfer::MAX_SESSIONS || entries.iter().any(|e| e.master.is_none()) { return Err(io::ErrorKind::Unsupported.into()); }
+        self.freezing.store(true,Ordering::Release);
+        for entry in &entries { entry.pty.wake_host_reader(); }
+        let result = (|| {
+            let _guard = self.transfer.write().unwrap();
+            let mut sessions = Vec::new();
+            let mut files = Vec::new();
+            let mut budget = crate::host_transfer::MAX_TOTAL;
+            for entry in entries {
+                let state = entry.state.lock().unwrap();
+                if state.ended { continue; }
+                if !state.attached.is_empty() || state.protected.is_some() { return Err(io::ErrorKind::WouldBlock.into()); }
+                budget = budget.checked_sub(state.replay.0.len()).ok_or(io::ErrorKind::OutOfMemory)?;
+                let (ack,rx) = sync_channel(1);
+                entry.input.send(Input::Flush(ack)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                rx.recv_timeout(Duration::from_secs(2)).map_err(|_| io::ErrorKind::TimedOut)?;
+                let startup = entry.pty.handover_startup().map(|p| p.to_str().ok_or(io::ErrorKind::InvalidData)).transpose()?.unwrap_or("").to_owned();
+                sessions.push(crate::host_transfer::Session { info:state.info.clone(),replay:state.replay.snapshot(),startup });
+                files.push(entry.master.as_ref().unwrap().try_clone()?);
+            }
+            send(crate::host_transfer::Bundle { next:self.next.load(Ordering::Acquire),token:token.into(),sessions },files)
+        })();
+        self.freezing.store(false,Ordering::Release);
+        result
+    }
+
+    fn install(self: &Arc<Self>,info: SessionInfo,replay: Vec<u8>,spawned: Spawned) -> Result<(u64,Arc<Entry>),PlatformError> {
+        let Spawned { pty,mut reader,mut writer,mut raw,wait } = spawned;
+        let id = info.id;
+        let (input, incoming) = channel::<Input>();
+        let master = if raw.is_none() { pty.handover_master() } else { None };
+        let entry = Arc::new(Entry { master,pty, input, state: Mutex::new(State { info, replay: Replay(replay.into()), protected: None, protected_origin: None, attached: HashMap::new(), ended: false, exit: None }) });
         self.sessions.lock().unwrap().insert(id, entry.clone());
         let (drained, drained_rx) = channel::<()>();
         let output = entry.clone();
+        let gating = self.clone();
         let read = std::thread::Builder::new().name("aster-persistent-output".into()).spawn(move || {
             let _drained = drained;
             let mut buf = vec![0; 64 * 1024];
-            while let Ok(n @ 1..) = reader.read(&mut buf) {
+            loop {
+                let _guard = if output.master.is_some() {
+                    if gating.freezing.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(2)); continue; }
+                    let lock = gating.transfer.read().unwrap();
+                    if gating.freezing.load(Ordering::Acquire) { continue; }
+                    match output.pty.host_readable() {
+                        Ok(true) => Some(lock),
+                        Ok(false) => continue,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                } else { None };
+                let n = match reader.read(&mut buf) { Ok(0) => break,Ok(n) => n,Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,Err(_) => break };
                 let mut state = output.state.lock().unwrap();
-                state.replay.push(&buf[..n]);
+                let clean = state.protected.as_mut().map(|filter| filter.filter(&buf[..n]));
+                state.replay.push(clean.as_deref().unwrap_or(&buf[..n]));
                 if !state.attached.is_empty() {
-                    let bytes: Arc<[u8]> = Arc::from(&buf[..n]);
-                    state.attached.retain(|_, tx| tx.try_send(bytes.clone()).is_ok());
+                    let live: Arc<[u8]> = Arc::from(&buf[..n]);
+                    let clean = clean.map(Arc::<[u8]>::from);
+                    let origin = state.protected_origin;
+                    state.attached.retain(|id, tx| {
+                        let bytes = if Some(*id) == origin { &live } else { clean.as_ref().unwrap_or(&live) };
+                        bytes.is_empty() || tx.try_send(bytes.clone()).is_ok()
+                    });
                 }
             }
         });
@@ -178,7 +250,8 @@ impl Host {
             drop(attached);
         });
         let writing = std::thread::Builder::new().name("aster-persistent-input".into()).spawn(move || {
-            for (kind, bytes) in incoming {
+            for input in incoming {
+                let (kind,bytes) = match input { Input::Flush(tx) => { let _ = tx.send(()); continue; }, Input::Bytes(k,b) => (k,b) };
                 let target = if kind == RAW_DATA { raw.as_mut().unwrap_or(&mut writer) } else { &mut writer };
                 if target.write_all(&bytes).and_then(|()| target.flush()).is_err() { break; }
             }
@@ -194,14 +267,14 @@ impl Host {
     pub fn serve(self: &Arc<Self>, connection: Connection, token: &str, spawn: &Spawn<'_>) -> io::Result<()> {
         let Connection { mut reader, mut writer, streaming, abort } = connection;
         match read_frame(&mut *reader)? {
-            Some((HELLO, given)) if given == token.as_bytes() => write_frame(&mut *writer, READY, &[])?,
+            Some((HELLO, given)) if given == token.as_bytes() => write_frame(&mut *writer, READY, &[PROTECTED_INPUT])?,
             None => return Ok(()),
             _ => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong host token")),
         }
         let mut spawned_here = HashMap::new();
         while let Some((kind, payload)) = read_frame(&mut *reader)? {
             match (kind, payload.as_slice()) {
-                (LIST, []) => write_frame(&mut *writer, SESSIONS, &encode_sessions(&self.list()))?,
+                (LIST | LIST_DETACHED, []) => write_frame(&mut *writer, SESSIONS, &encode_sessions(&self.list_sessions(kind == LIST_DETACHED)))?,
                 (SPAWN, mut bytes) => {
                     let result = take(&mut bytes).zip(take(&mut bytes)).zip(decode_request(bytes))
                         .ok_or_else(|| PlatformError::new(-1, "bad spawn request"))
@@ -214,9 +287,9 @@ impl Host {
                         Err(e) => write_frame(&mut *writer, ERROR, e.message.as_bytes())?,
                     }
                 }
-                (ATTACH | KILL | KILL_DETACHED, bytes) if bytes.len() == 8 => {
+                (ATTACH | ATTACH_DETACHED | KILL | KILL_DETACHED, bytes) if bytes.len() == 8 => {
                     let id = u64::from_le_bytes(bytes.try_into().unwrap());
-                    if kind != ATTACH {
+                    if matches!(kind, KILL | KILL_DETACHED) {
                         if let Some(entry) = self.get(id) {
                             let mut state = entry.state.lock().unwrap();
                             if !state.ended && (kind == KILL || state.attached.is_empty()) {
@@ -228,10 +301,10 @@ impl Host {
                         write_frame(&mut *writer, READY, &[])?;
                     } else {
                         let fresh = spawned_here.remove(&id);
-                        let first_attach = fresh.is_some();
+                        let mode = if kind == ATTACH_DETACHED { Attachment::Detached } else if fresh.is_some() { Attachment::New } else { Attachment::Existing };
                         if let Some(entry) = fresh.or_else(|| self.get(id)) {
                             streaming()?;
-                            return self.attach(id, entry, reader, writer, abort, first_attach);
+                            return self.attach(id, entry, reader, writer, abort, mode);
                         }
                         write_frame(&mut *writer, ERROR, b"terminal session has ended")?;
                     }
@@ -242,12 +315,16 @@ impl Host {
         Ok(())
     }
 
-    fn attach(&self, id: u64, entry: Arc<Entry>, mut reader: Reader, mut writer: Writer, abort: Box<dyn FnOnce() + Send>, first_attach: bool) -> io::Result<()> {
+    fn attach(&self, id: u64, entry: Arc<Entry>, mut reader: Reader, mut writer: Writer, abort: Box<dyn FnOnce() + Send>, mode: Attachment) -> io::Result<()> {
         let connection = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = sync_channel(OUTPUT_QUEUE);
         let snapshot = {
             let mut state = entry.state.lock().unwrap();
-            if state.ended && !first_attach {
+            if mode == Attachment::Detached && !state.attached.is_empty() {
+                drop(state);
+                return write_frame(&mut *writer, ERROR, b"terminal session already attached");
+            }
+            if state.ended && mode != Attachment::New {
                 None
             } else {
                 let ended = state.ended.then_some(state.exit);
@@ -280,15 +357,23 @@ impl Host {
             };
             if write().is_err() { abort(); }
         });
-        let result = output.and_then(|_| Self::attached(id, &entry, &mut *reader));
+        let result = output.and_then(|_| Self::attached(id, connection, &entry, &mut *reader));
         entry.state.lock().unwrap().attached.remove(&connection);
         result
     }
 
-    fn attached(id: u64, entry: &Entry, reader: &mut dyn Read) -> io::Result<()> {
+    fn attached(id: u64, connection: u64, entry: &Entry, reader: &mut dyn Read) -> io::Result<()> {
         while let Some((kind, payload)) = read_frame(reader)? {
             match (kind, payload.as_slice()) {
-                (DATA | RAW_DATA, _) => entry.input.send((kind, payload)).map_err(|_| io::ErrorKind::BrokenPipe)?,
+                (PROTECTED_INPUT, bytes) => {
+                    let mut state = entry.state.lock().unwrap();
+                    if state.protected.is_none() { state.protected_origin = Some(connection); }
+                    if state.protected_origin != Some(connection) { state.protected_origin = None; }
+                    state.protected.get_or_insert_with(Default::default).protect(bytes);
+                    drop(state);
+                    entry.input.send(Input::Bytes(DATA, payload)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                }
+                (DATA | RAW_DATA, _) => entry.input.send(Input::Bytes(kind, payload)).map_err(|_| io::ErrorKind::BrokenPipe)?,
                 (RESIZE | FORCE_RESIZE, &[a, b, c, d]) => {
                     let (cols, rows) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
                     {
@@ -309,13 +394,18 @@ impl Host {
 
 pub struct Client {
     connection: Connection,
+    protected: bool,
 }
 
 impl Client {
     pub fn connect(mut connection: Connection, token: &str) -> io::Result<Self> {
         write_frame(&mut *connection.writer, HELLO, token.as_bytes())?;
-        let mut client = Self { connection };
-        client.expect(READY)?;
+        let mut client = Self { connection, protected: false };
+        client.protected = match read_frame(&mut *client.connection.reader)? {
+            Some((READY, features)) => features.contains(&PROTECTED_INPUT),
+            Some((ERROR, payload)) => return Err(io::Error::other(String::from_utf8_lossy(&payload).into_owned())),
+            _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "terminal host did not negotiate the protocol version")),
+        };
         Ok(client)
     }
 
@@ -337,8 +427,12 @@ impl Client {
         id.try_into().map(u64::from_le_bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad terminal session id"))
     }
 
-    pub fn list(&mut self) -> io::Result<Vec<SessionInfo>> {
-        write_frame(&mut *self.connection.writer, LIST, &[])?;
+    pub fn list(&mut self) -> io::Result<Vec<SessionInfo>> { self.session_list(LIST) }
+
+    pub fn detached(&mut self) -> io::Result<Vec<SessionInfo>> { self.session_list(LIST_DETACHED) }
+
+    fn session_list(&mut self, kind: u8) -> io::Result<Vec<SessionInfo>> {
+        write_frame(&mut *self.connection.writer, kind, &[])?;
         decode_sessions(&self.expect(SESSIONS)?).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad terminal session list"))
     }
 
@@ -355,8 +449,12 @@ impl Client {
         self.expect(READY).map(|_| ())
     }
 
-    pub fn attach(mut self, id: u64) -> io::Result<(Spawned, Vec<u8>)> {
-        write_frame(&mut *self.connection.writer, ATTACH, &id.to_le_bytes())?;
+    pub fn attach(self, id: u64) -> io::Result<(Spawned, Vec<u8>)> { self.attach_session(id, ATTACH) }
+
+    pub fn attach_detached(self, id: u64) -> io::Result<(Spawned, Vec<u8>)> { self.attach_session(id, ATTACH_DETACHED) }
+
+    fn attach_session(mut self, id: u64, kind: u8) -> io::Result<(Spawned, Vec<u8>)> {
+        write_frame(&mut *self.connection.writer, kind, &id.to_le_bytes())?;
         let pid = self.expect(READY)?.try_into().map(u32::from_le_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad terminal process id"))?;
         let replay = self.expect(REPLAY)?;
@@ -366,7 +464,7 @@ impl Client {
         let (out_tx, out_rx) = sync_channel(OUTPUT_QUEUE);
         let (exit_tx, exit_rx) = channel();
         std::thread::Builder::new().name("aster-persistent-client-write".into()).spawn(move || {
-            for (kind, bytes) in incoming {
+            for (kind,bytes) in incoming {
                 if kind == EXIT { break; }
                 if write_frame(&mut *writer, kind, &bytes).is_err() {
                     abort();
@@ -376,7 +474,7 @@ impl Client {
             }
         })?;
         let closed: Arc<(Mutex<bool>, Condvar)> = Arc::default();
-        let remote = Remote { commands, id, pid, closed: closed.clone() };
+        let remote = Remote { commands, id, pid, protected: self.protected, closed: closed.clone() };
         let stop = remote.commands.clone();
         std::thread::Builder::new().name("aster-persistent-client-read".into()).spawn(move || {
             let mut code = None;
@@ -421,12 +519,18 @@ impl Write for Keys {
 
 struct Remote {
     commands: Commands,
+    protected: bool,
     id: u64,
     pid: u32,
     closed: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Pty for Remote {
+    fn protected_writer(&self) -> Option<crate::ProtectedWriter> {
+        let commands = self.commands.clone();
+        self.protected.then(|| Box::new(move |bytes| commands.send((PROTECTED_INPUT, bytes)).map_err(|_| io::ErrorKind::BrokenPipe.into())) as crate::ProtectedWriter)
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
         let _ = self.commands.send((RESIZE, [cols.to_le_bytes(), rows.to_le_bytes()].concat()));
     }

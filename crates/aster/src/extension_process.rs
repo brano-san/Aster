@@ -45,6 +45,10 @@ impl Process {
         }
     }
 
+    pub fn output(&self, pane: u64, text: &str, dropped: u64) -> bool {
+        self.input.as_ref().is_some_and(|input| input.try_send(notification("pane/output", Some(json!({ "pane":pane, "text":text, "dropped":dropped })))).is_ok())
+    }
+
     pub fn stop(&mut self) {
         self.input.take();
     }
@@ -64,7 +68,7 @@ fn run<P: Platform>(entry: &Installed, language: &str, input: Receiver<String>, 
     command.args(&entry.manifest.args).current_dir(&entry.directory).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = P::spawn_extension(&mut command).map_err(|error| error.to_string())?;
     let last_stderr = Arc::new(Mutex::new(String::new()));
-    let outcome = communicate(&mut child, entry.manifest.profiles.provider, language, input, post, &last_stderr);
+    let outcome = communicate(&mut child, &entry.manifest, language, input, post, &last_stderr);
     if let Err(error) = outcome {
         let _ = child.kill();
         let _ = child.wait();
@@ -74,7 +78,7 @@ fn run<P: Platform>(entry: &Installed, language: &str, input: Receiver<String>, 
     Ok(())
 }
 
-fn communicate(child: &mut Child, profiles: bool, language: &str, input: Receiver<String>, post: &impl Fn(Update), stderr: &Arc<Mutex<String>>) -> Result<(), String> {
+fn communicate(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, input: Receiver<String>, post: &impl Fn(Update), stderr: &Arc<Mutex<String>>) -> Result<(), String> {
     let (incoming, messages) = bounded(64);
     let (out, outgoing) = bounded(64);
     let stdout = child.stdout.take().ok_or("Extension stdout is unavailable")?;
@@ -110,14 +114,15 @@ fn communicate(child: &mut Child, profiles: bool, language: &str, input: Receive
         }
     }).map_err(error_text)?;
 
-    let result = protocol(child, profiles, language, input, messages, out, post);
+    let result = protocol(child, manifest, language, input, messages, out, post);
     if result.is_err() {
         let _ = stderr_done.recv_timeout(Duration::from_millis(50));
     }
     result
 }
 
-fn protocol(child: &mut Child, profiles: bool, language: &str, input: Receiver<String>, messages: Receiver<String>, out: Sender<String>, post: &impl Fn(Update)) -> Result<(), String> {
+fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, input: Receiver<String>, messages: Receiver<String>, out: Sender<String>, post: &impl Fn(Update)) -> Result<(), String> {
+    let permissions = manifest.requested();
     let mut awaiting = Some(1);
     let mut deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut initialized = false;
@@ -147,7 +152,7 @@ fn protocol(child: &mut Child, profiles: bool, language: &str, input: Receiver<S
                                 return Err("Invalid initialize result".into());
                             }
                             initialized = true;
-                            if profiles {
+                            if manifest.profiles.provider && permissions.contains(&aster_ext::Permission::ProfilesList) {
                                 out.try_send(request(2, "profiles/list", None)).map_err(error_text)?;
                                 awaiting = Some(2);
                                 deadline = Instant::now() + REQUEST_TIMEOUT;
@@ -162,13 +167,13 @@ fn protocol(child: &mut Child, profiles: bool, language: &str, input: Receiver<S
                         }
                     }
                     Message::Notification(note) if initialized => {
-                        if let Ok(action) = action(&note.method, note.params.as_ref()) {
+                        if let Ok(action) = action(&permissions, &note.method, note.params.as_ref()) {
                             post(Update::Action(action));
                         }
                     }
                     Message::Request(call) => {
                         let result = if initialized {
-                            action(&call.method, call.params.as_ref()).map(|action| post(Update::Action(action)))
+                            action(&permissions, &call.method, call.params.as_ref()).map(|action| post(Update::Action(action)))
                         } else {
                             Err(RpcError { code: -32000, message: "Extension is not initialized".into(), data: None })
                         };
@@ -209,7 +214,12 @@ fn read_line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn action(method: &str, params: Option<&Value>) -> Result<Action, RpcError> {
+fn action(permissions: &aster_ext::Permissions, method: &str, params: Option<&Value>) -> Result<Action, RpcError> {
+    use aster_ext::Permission;
+    let required = match method { "pane/write" => Some(Permission::PaneWrite), "clipboard/set" => Some(Permission::ClipboardSet), _ => None };
+    if required.is_some_and(|p| !permissions.contains(&p)) {
+        return Err(RpcError { code: -32003, message: "Permission denied".into(), data: None });
+    }
     let make = match method {
         "pane/write" => Action::Write,
         "notify" => Action::Notify,
@@ -224,3 +234,7 @@ fn action(method: &str, params: Option<&Value>) -> Result<Action, RpcError> {
 fn error_text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
+
+#[cfg(test)]
+#[path = "../test/extension_process.rs"]
+mod tests;

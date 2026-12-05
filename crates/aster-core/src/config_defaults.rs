@@ -12,6 +12,7 @@ pub fn os_default_keys() -> &'static [&'static str] {
 }
 
 pub fn overrides(config: &Config) -> Result<Table, toml::ser::Error> {
+    if let Some(layers) = &config.layers { return layers.document(config); }
     let mut settings = Table::try_from(config)?;
     let mut defaults = Table::try_from(Config::default())?;
     if !config.included.is_empty() {

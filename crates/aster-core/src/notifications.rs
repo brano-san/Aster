@@ -118,7 +118,7 @@ impl App {
         }
     }
 
-    fn notify_tab(&mut self, key: u64, title: &str, code: Option<i32>, detail: Option<&str>) {
+    pub(crate) fn notify_tab(&mut self, key: u64, title: &str, code: Option<i32>, detail: Option<&str>) {
         let Some(tab) = self.all_tabs().find(|tab| tab.key == key) else { return };
         let mut body = self.title_for_tab(tab);
         if let Some(code) = code {

@@ -114,8 +114,10 @@ pub(crate) fn system_shell_in_profile_folder(profile: &Profile) -> Option<Vec<St
     if !(command.eq_ignore_ascii_case("ssh") || command.eq_ignore_ascii_case("ssh.exe")) || profile.args.last() != target.args().last() {
         return None;
     }
-    let cwd = profile.cwd.as_deref().filter(|cwd| cwd.starts_with('/'))?;
-    let shell = aster_proto::quote::login_shell_in(Some(cwd))?;
+    let shell = if profile.ssh_options.as_ref().and_then(|o| o.remote_session) == Some(true) { aster_proto::ssh::remote_session_command(&profile.id) } else {
+        let cwd = profile.cwd.as_deref().filter(|cwd| cwd.starts_with('/'))?;
+        aster_proto::quote::login_shell_in(Some(cwd))?
+    };
     let mut args = profile.args.clone();
     args.insert(0, "-t".into());
     args.push(shell);

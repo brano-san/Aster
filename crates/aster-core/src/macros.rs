@@ -11,17 +11,56 @@ pub(crate) const MACRO: &str = "macro:";
 #[serde(default, rename_all = "kebab-case")]
 pub struct Macro {
     pub name: String,
-    pub steps: Vec<String>,
+    pub steps: Vec<MacroStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum MacroStep {
+    Simple(String),
+    Output { #[serde(rename = "wait-output")] pattern: String, #[serde(rename = "timeout-ms", default, skip_serializing_if = "Option::is_none")] timeout: Option<u64> },
+    Prompt { #[serde(rename = "wait-prompt")] enabled: bool, #[serde(rename = "timeout-ms", default, skip_serializing_if = "Option::is_none")] timeout: Option<u64> },
+    Confirm { confirm: String },
+}
+
+impl From<&str> for MacroStep { fn from(value: &str) -> Self { Self::Simple(value.into()) } }
+
+impl MacroStep {
+    pub(crate) fn text(&self) -> &str {
+        match self { Self::Simple(s) | Self::Output { pattern: s, .. } | Self::Confirm { confirm: s } => s, Self::Prompt { .. } => "" }
+    }
+
+    pub(crate) fn substitute(&self, replace: impl FnOnce(&str) -> String) -> Self {
+        match self {
+            Self::Simple(s) => Self::Simple(replace(s)),
+            Self::Output { pattern, timeout } => Self::Output { pattern: replace(pattern), timeout: *timeout },
+            Self::Confirm { confirm } => Self::Confirm { confirm: replace(confirm) },
+            step => step.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     Action(Action),
     Text(String),
+    Output(String, u64),
+    Prompt(u64),
+    Confirm(String),
 }
 
-pub(crate) fn parse_steps(steps: &[String]) -> Result<Vec<Step>, String> {
+pub(crate) fn parse_steps(steps: &[MacroStep]) -> Result<Vec<Step>, String> {
     steps.iter().map(|step| {
+        let step = match step {
+            MacroStep::Simple(step) => step,
+            MacroStep::Output { pattern, timeout } => {
+                regex::bytes::Regex::new(pattern).map_err(|e| tf("Invalid macro wait pattern: {error}", &[("error", &e.to_string())]))?;
+                return Ok(Step::Output(pattern.clone(), timeout.unwrap_or(30_000)));
+            }
+            MacroStep::Prompt { enabled: true, timeout } => return Ok(Step::Prompt(timeout.unwrap_or(30_000))),
+            MacroStep::Prompt { enabled: false, .. } => return Err(t("A macro prompt wait requires wait-prompt = true").into()),
+            MacroStep::Confirm { confirm } => return Ok(Step::Confirm(confirm.clone())),
+        };
         if let Some(text) = step.strip_prefix("text:") {
             Ok(Step::Text(text.to_owned()))
         } else {
@@ -35,11 +74,21 @@ pub(crate) fn parse_steps(steps: &[String]) -> Result<Vec<Step>, String> {
     }).collect()
 }
 
+impl Macro {
+    pub fn wait_errors(&self) -> impl Iterator<Item = String> + '_ {
+        self.steps.iter().filter_map(|step| match step {
+            MacroStep::Output { pattern, .. } if !pattern.contains("{{") => regex::bytes::Regex::new(pattern).err().map(|error| error.to_string()),
+            MacroStep::Prompt { enabled: false, .. } => Some(t("A macro prompt wait requires wait-prompt = true").into()),
+            _ => None,
+        })
+    }
+}
+
 impl App {
     pub(crate) fn macro_picks(&self) -> impl Iterator<Item = Pick> + '_ {
         self.config.macros.iter().enumerate().filter(|(_, m)| !m.name.trim().is_empty() && !m.steps.is_empty()).map(|(index, m)| Pick {
             label: m.name.clone(),
-            source_label: format!("{} {}", m.name, m.steps.join(" ")),
+            source_label: format!("{} {}", m.name, m.steps.iter().map(MacroStep::text).collect::<Vec<_>>().join(" ")),
             hint: t("Run macro").into(),
             value: format!("{MACRO}{index}"),
             ..Pick::default()
@@ -54,15 +103,14 @@ impl App {
 
     pub(crate) fn run_macro(&mut self, index: usize) {
         let Some(steps) = self.config.macros.get(index).map(|m| m.steps.clone()) else { return };
+        self.invoke_template(crate::parameters::Invocation::Macro(steps));
+    }
+
+    pub(crate) fn run_macro_steps(&mut self, steps: Vec<MacroStep>) {
         match parse_steps(&steps) {
             Ok(steps) => {
                 self.overlay = None;
-                for step in steps {
-                    match step {
-                        Step::Action(action) => self.run(action),
-                        Step::Text(text) => self.write_focused(text.into_bytes()),
-                    }
-                }
+                self.start_macro_steps(steps);
             }
             Err(error) => {
                 self.tab_toast = Some(Toast::new(error, self.clock(), TOAST, false));

@@ -1,0 +1,78 @@
+use std::io::{self, Write};
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+pub const THRESHOLD: usize = 64 * 1024;
+const DEFAULT_CHARS: usize = THRESHOLD / 4;
+
+struct State {
+    stopped: Mutex<bool>,
+    changed: Condvar,
+    sent: AtomicUsize,
+    finished: AtomicBool,
+    total: usize,
+}
+
+pub(crate) struct Progress(Arc<State>);
+
+impl Progress {
+    pub fn fraction(&self) -> Option<f32> {
+        (!self.0.finished.load(Ordering::Acquire)).then(|| self.0.sent.load(Ordering::Relaxed) as f32 / self.0.total.max(1) as f32)
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        *self.0.stopped.lock().unwrap() = true;
+        self.0.changed.notify_all();
+    }
+}
+
+pub struct PasteJob {
+    pub(crate) remote_pane: Option<u32>,
+    state: Arc<State>,
+    text: String,
+    bracketed: bool,
+    chunk: usize,
+    delay: Duration,
+}
+
+impl PasteJob {
+    pub(crate) fn new(text: String, bracketed: bool, chunk: usize, delay: Duration) -> (Self, Progress) {
+        let state = Arc::new(State { stopped: Mutex::new(false), changed: Condvar::new(), sent: AtomicUsize::new(0), finished: AtomicBool::new(false), total: text.len() });
+        (Self { remote_pane: None,state: state.clone(), text, bracketed, chunk: if chunk == 0 { DEFAULT_CHARS } else { chunk }, delay }, Progress(state))
+    }
+
+    fn write_to(&self,writer: &mut dyn Write,bytes: &[u8]) -> io::Result<()> {
+        if let Some(id) = self.remote_pane { writer.write_all(&aster_vt::multiplexer::input(id,bytes)) } else { writer.write_all(bytes) }
+    }
+
+    pub fn send(&self, writer: &mut dyn Write) -> io::Result<()> {
+        let state = &self.state;
+        if *state.stopped.lock().unwrap() { return Ok(()); }
+        if self.bracketed { self.write_to(writer,b"\x1b[200~")?; }
+        let mut rest = self.text.as_str();
+        while !rest.is_empty() && !*state.stopped.lock().unwrap() {
+            let end = rest.char_indices().take_while(|(offset, _)| *offset < THRESHOLD).take(self.chunk).last().map_or(0, |(offset, ch)| offset + ch.len_utf8());
+            self.write_to(writer,&rest.as_bytes()[..end])?;
+            writer.flush()?;
+            state.sent.fetch_add(end, Ordering::Relaxed);
+            rest = &rest[end..];
+            if !rest.is_empty() && !self.delay.is_zero() {
+                let stopped = state.stopped.lock().unwrap();
+                drop(state.changed.wait_timeout_while(stopped, self.delay, |stopped| !*stopped).unwrap());
+            }
+        }
+        if self.bracketed { self.write_to(writer,b"\x1b[201~")?; }
+        writer.flush()
+    }
+}
+
+impl Drop for PasteJob {
+    fn drop(&mut self) { self.state.finished.store(true, Ordering::Release); }
+}
+
+#[cfg(test)]
+#[path = "../test/paste_stream.rs"]
+mod tests;

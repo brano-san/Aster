@@ -9,12 +9,16 @@ use serde::{Deserialize, Serialize};
 pub struct HighlightRule {
     pub pattern: String,
     pub color: String,
+    pub collect: bool,
+    pub notify: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Rule {
     regex: regex::Regex,
     pub(crate) color: Rgb,
+    collect: bool,
+    notify: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,7 +39,7 @@ pub(crate) fn compile(rules: &[HighlightRule]) -> (Vec<Rule>, Vec<String>) {
             continue;
         };
         match regex::Regex::new(&rule.pattern) {
-            Ok(regex) if !rule.pattern.is_empty() && !regex.is_match("") => compiled.push(Rule { regex, color }),
+            Ok(regex) if !rule.pattern.is_empty() && !regex.is_match("") => compiled.push(Rule { regex, color, collect: rule.collect, notify: rule.notify }),
             Ok(_) => errors.push(tf("Highlight rule {number}: the pattern matches empty text", &[("number", &number)])),
             Err(error) => errors.push(tf("Highlight rule {number}: {error}", &[("number", &number), ("error", &error.to_string())])),
         }
@@ -43,7 +47,7 @@ pub(crate) fn compile(rules: &[HighlightRule]) -> (Vec<Rule>, Vec<String>) {
     (compiled, errors)
 }
 
-pub(crate) fn line_matches(rules: &[Rule], text: &str) -> Vec<(usize, usize, Rgb)> {
+pub(crate) fn line_matches<'a>(rules: impl IntoIterator<Item = &'a Rule>, text: &str) -> Vec<(usize, usize, Rgb)> {
     let mut spans: Vec<(usize, usize, Rgb)> = Vec::new();
     for rule in rules {
         for found in rule.regex.find_iter(text) {
@@ -58,13 +62,11 @@ pub(crate) fn line_matches(rules: &[Rule], text: &str) -> Vec<(usize, usize, Rgb
     spans
 }
 
-pub(crate) fn visible(terminal: &Terminal, rules: &[Rule]) -> Vec<Highlight> {
-    if rules.is_empty() {
-        return Vec::new();
-    }
+pub(crate) fn visible<'a>(terminal: &Terminal, rules: impl IntoIterator<Item = &'a Rule> + Clone) -> Vec<Highlight> {
+    if rules.clone().into_iter().next().is_none() { return Vec::new(); }
     let mut out = Vec::new();
     for line in terminal.visible_logical_lines() {
-        for (start, end, color) in line_matches(rules, &line.text) {
+        for (start, end, color) in line_matches(rules.clone(), &line.text) {
             for (row, first, last) in crate::links::segments(&line.cells, start, end) {
                 out.push(Highlight { line: row, start: first, end: last, color });
             }
@@ -73,14 +75,72 @@ pub(crate) fn visible(terminal: &Terminal, rules: &[Rule]) -> Vec<Highlight> {
     out
 }
 
-pub(crate) fn combined_pattern(rules: &[HighlightRule]) -> Option<String> {
-    let parts: Vec<String> = rules.iter().filter(|rule| !rule.pattern.is_empty() && regex::Regex::new(&rule.pattern).is_ok()).map(|rule| format!("(?:{})", rule.pattern)).collect();
+pub(crate) fn combined_pattern<'a>(rules: impl IntoIterator<Item = &'a HighlightRule>) -> Option<String> {
+    let parts: Vec<String> = rules.into_iter().filter(|rule| !rule.pattern.is_empty() && regex::Regex::new(&rule.pattern).is_ok()).map(|rule| format!("(?:{})", rule.pattern)).collect();
     (!parts.is_empty()).then(|| parts.join("|"))
 }
 
+pub(crate) fn watcher(global: &[Rule], profile: &[Rule], id: &str) -> Option<aster_vt::matched_lines::Matcher> {
+    use std::sync::Arc;
+    let watched: Vec<_> = [("", global), (id, profile)].into_iter().flat_map(|(scope, rules)| {
+        rules.iter().enumerate().filter(|(_, rule)| rule.notify || rule.collect).map(move |(i, rule)| {
+            (Arc::<str>::from(format!("{scope}/{i}/{}", rule.regex.as_str())), rule.clone())
+        })
+    }).collect();
+    if watched.is_empty() { return None; }
+    Some(Arc::new(move |text| {
+        watched.iter().flat_map(|(key, rule)| rule.regex.find_iter(text).map(move |hit| aster_vt::matched_lines::Hit {
+            rule: key.clone(), start: hit.start(), collect: rule.collect, notify: rule.notify,
+        })).collect()
+    }))
+}
+
 impl App {
+    pub(crate) fn matched_picks(&self, pane: crate::panes::PaneId) -> Vec<crate::overlay::Pick> {
+        let Some(p) = self.panes.get(&pane) else { return Vec::new() };
+        p.terminal.lock().collected_lines().rev().map(|line| crate::overlay::Pick {
+            label: line.text.to_string(), value: line.id.to_string(),
+            hint: crate::ssh_status::ago(line.time.elapsed().unwrap_or_default()), ..Default::default()
+        }).collect()
+    }
+
+    pub(crate) fn reveal_collected(&mut self, pane: crate::panes::PaneId, value: &str) {
+        let visible = value.parse().ok().zip(self.terminal(pane)).is_some_and(|(id, t)| t.lock().reveal_collected_line(id));
+        if visible { self.focus_pane(pane); } else { self.highlight_notice(t("No longer in the buffer")); }
+    }
+
+    pub(crate) fn poll_match_notifications(&mut self, now: std::time::Instant) {
+        let global = self.highlight_rules.iter().any(|rule| rule.notify);
+        let foreground = self.tabs.get(self.active).map(|tab| tab.key);
+        let mut pending = Vec::new();
+        for tab in self.all_tabs() {
+            for id in tab.root.panes() {
+                let Some(pane) = self.panes.get(&id) else { continue };
+                if !global && !pane.highlight_rules.iter().any(|rule| rule.notify) { continue; }
+                let notices = pane.terminal.lock().take_match_notifications();
+                if Some(tab.key) != foreground {
+                    pending.extend(notices.into_iter().map(|(rule, text)| (tab.key, rule, text)));
+                }
+            }
+        }
+        self.match_notifications.retain(|_, last| now.saturating_duration_since(*last).as_secs() < 10);
+        for (tab, rule, text) in pending {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.match_notifications.entry(rule) {
+                slot.insert(now);
+                self.notify_tab(tab, t("Highlighted text"), None, Some(&text));
+            }
+        }
+    }
+
     pub(crate) fn compile_highlights(&mut self) {
-        let (rules, errors) = compile(&self.config.highlights);
+        let (rules, mut errors) = compile(&self.config.highlights);
+        for pane in self.panes.values_mut() {
+            let profile = self.config.profiles.iter().find(|p| p.id == pane.profile.id).unwrap_or(&pane.profile);
+            let (compiled, invalid) = compile(&profile.highlights);
+            pane.terminal.lock().watch_lines(watcher(&rules, &compiled, &profile.id));
+            pane.highlight_rules = compiled;
+            errors.extend(invalid);
+        }
         self.highlight_rules = rules;
         if let Some(error) = errors.first() {
             self.tab_toast = Some(Toast::new(error.clone(), self.clock(), TOAST, false));
@@ -89,7 +149,9 @@ impl App {
     }
 
     pub(crate) fn jump_highlight(&mut self, older: bool) {
-        let Some(pattern) = combined_pattern(&self.config.highlights) else {
+        let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) else { return };
+        let profile = self.config.profiles.iter().find(|p| p.id == pane.profile.id).unwrap_or(&pane.profile);
+        let Some(pattern) = combined_pattern(self.config.highlights.iter().chain(&profile.highlights)) else {
             return self.highlight_notice(t("No highlight rules are set up"));
         };
         let Some(terminal) = self.focused_terminal() else { return };
@@ -119,9 +181,19 @@ impl App {
         }
     }
 
-    fn highlight_notice(&mut self, message: &str) {
+    pub(crate) fn highlight_notice(&mut self, message: &str) {
         self.tab_toast = Some(Toast::new(message.to_owned(), self.clock(), TOAST, false));
         self.dirty = true;
+    }
+}
+
+impl crate::config::Config {
+    pub fn highlight_errors(&self) -> Vec<String> {
+        let (_, mut errors) = compile(&self.highlights);
+        for profile in &self.profiles {
+            errors.extend(compile(&profile.highlights).1.into_iter().map(|message| format!("{}: {message}", profile.name)));
+        }
+        errors
     }
 }
 

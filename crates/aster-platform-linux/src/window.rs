@@ -1,4 +1,5 @@
 use crate::accessibility::Bridge;
+use aster_core::config::WindowFrame;
 use aster_core::accessibility::{Action as AccessibilityAction, Tree as AccessibilityTree};
 use aster_core::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, PasteTarget, Preedit};
 use aster_core::notifications::Notification;
@@ -46,6 +47,7 @@ enum Command {
 type Commands = Rc<RefCell<Vec<Command>>>;
 
 pub struct LinuxWindow {
+    frame: Cell<WindowFrame>,
     id: WindowId,
     raw: Arc<dyn winit::window::Window>,
     commands: Commands,
@@ -58,6 +60,7 @@ pub struct LinuxWindow {
     cursor: Cell<CursorIcon>,
     edge: Cell<Option<ResizeDirection>>,
     timer: Cell<Option<Instant>>,
+    occluded: Cell<bool>,
     dock_spec: Cell<Option<DockSpec>>,
     dock_slide: Cell<Option<DockSlide>>,
     position: Cell<Option<(i32, i32)>>,
@@ -113,7 +116,7 @@ impl LinuxWindow {
 
     fn track_edge(&self, x: f32, y: f32) {
         let (w, h) = self.size.get();
-        let edge = if self.free_size() { resize_edge(x, y, (w as f32, h as f32), RESIZE_BORDER * self.scale.get()) } else { None };
+        let edge = if self.frame.get() != WindowFrame::System && self.free_size() { resize_edge(x, y, (w as f32, h as f32), RESIZE_BORDER * self.scale.get()) } else { None };
         if edge == self.edge.replace(edge) {
             return;
         }
@@ -156,6 +159,8 @@ impl Window for LinuxWindow {
             self.raw.set_cursor(cursor(icon).into());
         }
     }
+
+    fn begin_move(&self) { let _ = self.raw.drag_window(); }
 
     fn minimize(&self) {
         self.raw.set_minimized(true);
@@ -266,11 +271,25 @@ impl Window for LinuxWindow {
         self.raw.set_visible(visible);
         if visible {
             self.raw.focus_window();
+            self.raw.request_redraw();
+        }
+    }
+
+    fn set_frame(&self, frame: WindowFrame) {
+        if self.frame.replace(frame) != frame {
+            self.raw.set_decorations(frame == WindowFrame::System);
+            self.edge.set(None);
+            self.raw.set_cursor(cursor(self.cursor.get()).into());
+            self.raw.request_redraw();
         }
     }
 
     fn is_visible(&self) -> bool {
         self.raw.is_visible().unwrap_or(true)
+    }
+
+    fn can_draw(&self) -> bool {
+        crate::gl::capture_path().is_some() || (!self.occluded.get() && self.is_visible() && self.raw.is_minimized() != Some(true))
     }
 
     fn is_foreground(&self) -> bool {
@@ -378,8 +397,36 @@ pub(crate) fn map_key(physical: PhysicalKey, unmodified: &WinitKey) -> Key {
     }
 }
 
+fn key_details(event: &winit::event::KeyEvent, key: Key, mods: Mods) -> aster_core::keyboard_protocol::KeyDetails {
+    let char_of = |key: &WinitKey| match key { WinitKey::Character(s) => s.chars().next(), _ => None };
+    let base = match key { Key::Char(c) => Some(c.to_ascii_lowercase()), _ => None };
+    let functional = match event.physical_key {
+        PhysicalKey::Code(code) => match code {
+            KeyCode::Numpad0 | KeyCode::Numpad1 | KeyCode::Numpad2 | KeyCode::Numpad3 | KeyCode::Numpad4 |
+            KeyCode::Numpad5 | KeyCode::Numpad6 | KeyCode::Numpad7 | KeyCode::Numpad8 | KeyCode::Numpad9 => {
+                match key {
+                    Key::Left => Some(57417), Key::Right => Some(57418), Key::Up => Some(57419), Key::Down => Some(57420),
+                    Key::PageUp => Some(57421), Key::PageDown => Some(57422), Key::Home => Some(57423), Key::End => Some(57424),
+                    Key::Insert => Some(57425), _ => Some(57399 + [KeyCode::Numpad0, KeyCode::Numpad1, KeyCode::Numpad2, KeyCode::Numpad3, KeyCode::Numpad4,
+                        KeyCode::Numpad5, KeyCode::Numpad6, KeyCode::Numpad7, KeyCode::Numpad8, KeyCode::Numpad9].iter().position(|k| *k == code).unwrap() as u32),
+                }
+            }
+            KeyCode::NumpadDecimal => Some(if key == Key::Delete { 57426 } else { 57409 }),
+            KeyCode::NumpadEnter => Some(57414), KeyCode::NumpadEqual => Some(57415), KeyCode::NumpadComma => Some(57416),
+            KeyCode::ShiftRight => Some(57447), KeyCode::ControlRight => Some(57448), KeyCode::AltRight => Some(57449), KeyCode::MetaRight => Some(57450),
+            KeyCode::CapsLock => Some(57358), KeyCode::ScrollLock => Some(57359), KeyCode::NumLock => Some(57360), KeyCode::PrintScreen => Some(57361), KeyCode::Pause => Some(57362),
+            KeyCode::MediaPlayPause => Some(57430), KeyCode::MediaStop => Some(57432), KeyCode::MediaTrackNext => Some(57435), KeyCode::MediaTrackPrevious => Some(57436),
+            KeyCode::AudioVolumeDown => Some(57438), KeyCode::AudioVolumeUp => Some(57439), KeyCode::AudioVolumeMute => Some(57440),
+            _ => None,
+        },
+        _ => None,
+    };
+    aster_core::keyboard_protocol::KeyDetails { repeat: event.repeat, unmodified: char_of(&event.key_without_modifiers),
+        shifted: mods.shift.then(|| char_of(&event.logical_key)).flatten(), base, functional, text: event.text.as_deref().unwrap_or_default().into(), ..Default::default() }
+}
+
 fn function_key(named: &NamedKey) -> Option<Key> {
-    const KEYS: [NamedKey; 12] = [NamedKey::F1, NamedKey::F2, NamedKey::F3, NamedKey::F4, NamedKey::F5, NamedKey::F6, NamedKey::F7, NamedKey::F8, NamedKey::F9, NamedKey::F10, NamedKey::F11, NamedKey::F12];
+    const KEYS: [NamedKey; 35] = [NamedKey::F1, NamedKey::F2, NamedKey::F3, NamedKey::F4, NamedKey::F5, NamedKey::F6, NamedKey::F7, NamedKey::F8, NamedKey::F9, NamedKey::F10, NamedKey::F11, NamedKey::F12, NamedKey::F13, NamedKey::F14, NamedKey::F15, NamedKey::F16, NamedKey::F17, NamedKey::F18, NamedKey::F19, NamedKey::F20, NamedKey::F21, NamedKey::F22, NamedKey::F23, NamedKey::F24, NamedKey::F25, NamedKey::F26, NamedKey::F27, NamedKey::F28, NamedKey::F29, NamedKey::F30, NamedKey::F31, NamedKey::F32, NamedKey::F33, NamedKey::F34, NamedKey::F35];
     KEYS.iter().position(|k| k == named).map(|i| Key::F(i as u8 + 1))
 }
 
@@ -727,7 +774,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
         let mut attrs = WindowAttributes::default()
             .with_title(opts.title)
             .with_window_icon(crate::desktop::window_icon())
-            .with_decorations(false)
+            .with_decorations(opts.frame == WindowFrame::System)
             .with_min_surface_size(LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1))
             .with_theme(Some(if opts.dark { Theme::Dark } else { Theme::Light }));
         attrs = match opts.placement.filter(|p| p.width > 100 && p.height > 100) {
@@ -764,6 +811,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
         self.next_id += 1;
         let origin = raw.outer_position().ok().map(|at| (at.x, at.y));
         let window = LinuxWindow {
+            frame: Cell::new(opts.frame),
             id,
             scale: Cell::new(raw.scale_factor() as f32),
             raw,
@@ -776,6 +824,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             cursor: Cell::new(CursorIcon::Default),
             edge: Cell::new(None),
             timer: Cell::new(None),
+            occluded: Cell::new(false),
             dock_spec: Cell::new(None),
             dock_slide: Cell::new(None),
             position: Cell::new(None),
@@ -848,6 +897,9 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
         let w = &node.window;
         match event {
             WindowEvent::RedrawRequested => handler.redraw(w),
+            WindowEvent::Occluded(hidden) => {
+                if w.occluded.replace(hidden) && !hidden { w.request_redraw(); }
+            }
             WindowEvent::Moved(at) => {
                 w.position.set(Some((at.x, at.y)));
                 if !w.is_wayland() && w.accessibility_origin.replace(Some((at.x, at.y))) != Some((at.x, at.y)) && w.accessibility_active() {
@@ -875,7 +927,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                 let pressed = event.state == ElementState::Pressed;
                 let key = map_key(event.physical_key, &event.key_without_modifiers);
                 let m = mods(held);
-                handler.event(w, Event::Key { key, mods: m, pressed });
+                handler.event(w, Event::NativeKey { key, mods: m, pressed, details: key_details(&event, key, m) });
                 if pressed && !key.is_modifier() {
                     for ev in chars_for(key, m, event.text.as_deref()) {
                         handler.event(w, ev);

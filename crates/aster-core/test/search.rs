@@ -37,6 +37,29 @@ fn ready() -> (App, Gfx<Mono>) {
     (a, g)
 }
 
+fn take_request(a: &mut App) -> crate::search::Request {
+    a.request_pane_search(a.clock() + std::time::Duration::from_secs(1));
+    a.take_effects().into_iter().find_map(|e| if let Effect::SearchPane(request) = e { Some(request) } else { None }).unwrap()
+}
+
+fn run_search(a: &mut App) {
+    take_request(a).run(|id, update| a.pane_search_update(id, update));
+}
+
+#[test]
+fn a_new_query_cancels_the_queued_request_and_discards_late_replies() {
+    let (mut a, _) = ready();
+    a.open_search();
+    a.search_paste("error");
+    let stale = take_request(&mut a);
+    a.search_paste(": one");
+    stale.run(|_, _| panic!("cancelled search reported a result"));
+    run_search(&mut a);
+    let bar = a.search.as_ref().unwrap();
+    assert_eq!(bar.count, 1);
+    assert!(!bar.pending);
+}
+
 #[test]
 fn typing_in_the_search_bar_finds_text_without_reaching_the_shell() {
     let (mut a, mut g) = ready();
@@ -45,6 +68,7 @@ fn typing_in_the_search_bar_finds_text_without_reaching_the_shell() {
     for c in "error".chars() {
         a.on_event(Event::Char(c));
     }
+    run_search(&mut a);
     a.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
     a.on_event(Event::Char('\r'));
     assert!(a.take_effects().iter().all(|e| !matches!(e, Effect::Write { .. })), "keys typed into search never reach the pty");
@@ -67,11 +91,13 @@ fn toggles_persist_in_the_config_and_bad_regexes_are_flagged() {
     assert!(a.config().terminal.search_options.regex);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SaveConfig(t) if t.contains("regex = true"))));
     a.on_event(Event::Char('('));
+    run_search(&mut a);
     assert!(a.search.as_ref().unwrap().error);
     a.on_event(Event::Key { key: Key::Backspace, mods: Mods::NONE, pressed: true });
     for c in "nothing here".chars() {
         a.on_event(Event::Char(c));
     }
+    run_search(&mut a);
     assert!(a.search.as_ref().unwrap().missing);
 }
 
@@ -87,6 +113,7 @@ fn dense_matches_draw_marks_along_the_right_edge() {
         text.push_str(&format!("needle {i}\r\n"));
     }
     a.focused_terminal().unwrap().lock().feed(text.as_bytes());
+    run_search(&mut a);
     a.frame(&mut g, false);
     let pane = a.layout.panes[0].1;
     let edge = g.dl.instances.iter().filter(|i| i.rect[0] >= pane.x + pane.w - 7.0 && i.rect[2] <= 7.0 && i.rect[3] <= 5.0).count();
@@ -123,6 +150,7 @@ fn ruler_click_centers_the_clicked_row_and_selects_the_nearest_match() {
     term.lock().feed("\r\n".repeat(150).as_bytes());
     app.open_search();
     app.search_paste("error");
+    run_search(&mut app);
     app.frame(&mut gfx, false);
     let track = app.search_ruler_rect().unwrap();
     let before = term.lock().search_overview().unwrap();

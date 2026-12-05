@@ -38,6 +38,7 @@ fn every_setting_points_at_a_config_value_of_the_matching_type() {
             Control::Number { .. } | Control::Percent { .. } => value.is_integer() || value.is_float(),
             Control::Choice(_) | Control::Schemes | Control::Profiles | Control::Text | Control::Color | Control::Font { .. } => value.is_str(),
             Control::StringList => value.is_array(),
+            Control::Table => value.is_table(),
             Control::Run { .. } | Control::ReadOnly(_) => unreachable!(),
         };
         assert!(fits, "{} holds {value:?}", s.key);
@@ -50,7 +51,8 @@ fn every_setting_points_at_a_config_value_of_the_matching_type() {
 #[test]
 fn window_and_appearance_list_their_own_settings() {
     let keys = |name: &str| SETTINGS.iter().filter(|s| s.section == name).map(|s| s.key).collect::<Vec<_>>();
-    assert_eq!(keys("Window"), ["appearance.opacity", "appearance.background-blur", "appearance.backdrop", "appearance.density", "appearance.tab-bar", "appearance.tab-index", "appearance.tab-icon", "appearance.tab-close-buttons", "appearance.tab-menu-button", "appearance.pane-titles", "panes.resize-step", "panes.focus-follows-mouse", "appearance.profile-sidebar", "appearance.profile-sidebar-width", "appearance.tabs-in-fullscreen", "appearance.tab-width", "appearance.tab-bar-position", "appearance.mru-tabs", "appearance.cycle-tabs", "appearance.animations", "terminal.close-window-with-last-tab", "notifications.command-finished", "notifications.long-command-seconds", "notifications.activity", "notifications.activity-silence-seconds", "appearance.tray"]);
+    assert_eq!(keys("Window"), ["appearance.opacity", "appearance.background-blur", "appearance.backdrop", "appearance.density", "appearance.window-frame", "appearance.tab-bar", "appearance.tab-index", "appearance.tab-icon", "appearance.tab-close-buttons", "appearance.tab-menu-button", "appearance.pane-titles", "panes.resize-step", "panes.focus-follows-mouse", "appearance.profile-sidebar", "appearance.profile-sidebar-width", "appearance.tabs-in-fullscreen", "appearance.tab-width", "appearance.tab-bar-position", "appearance.mru-tabs", "appearance.cycle-tabs", "appearance.animations", "terminal.close-window-with-last-tab", "notifications.command-finished", "notifications.long-command-seconds", "notifications.activity", "notifications.activity-silence-seconds", "appearance.tray", "appearance.software-rendering"]);
+    assert!(SETTINGS.iter().any(|s| s.key == "appearance.software-rendering" && s.restart));
     for key in ["terminal.font", "terminal.font-size", "terminal.line-padding", "terminal.padding-top", "terminal.padding-bottom", "terminal.padding-right", "terminal.padding-left", "terminal.cursor", "terminal.cursor-blink", "terminal.fallback-font", "appearance.ui-font"] {
         assert!(keys(APPEARANCE).contains(&key));
     }
@@ -281,11 +283,40 @@ fn shortcut_capture_adds_without_duplicates_and_replaces_chords() {
     for _ in 0..2 {
         key(&mut a, Key::Insert);
         a.on_event(ctrl(Key::Char('J')));
+        key(&mut a, Key::Enter);
     }
     assert_eq!(a.shortcut_text(Action::NewTab), "Ctrl-K Ctrl-C, Ctrl-J");
     key(&mut a, Key::Enter);
     a.on_event(ctrl(Key::Char('U')));
+    key(&mut a, Key::Enter);
     assert_eq!(saved(&mut a).unwrap().hotkeys["new-tab"], ["Ctrl-U"]);
+}
+
+#[test]
+fn shortcut_sequence_commits_on_inactivity_and_enter_can_be_the_whole_binding() {
+    let mut a = app();
+    select_shortcut(&mut a, "new tab");
+    key(&mut a, Key::Enter);
+    a.on_event(ctrl(Key::Char('K')));
+    a.on_event(ctrl(Key::Char('C')));
+    let due = a.shortcut_capture_deadline().unwrap();
+    a.expire_shortcut_capture(due - std::time::Duration::from_millis(1));
+    assert!(a.settings.as_ref().unwrap().capture.is_some());
+    a.expire_shortcut_capture(due);
+    assert_eq!(a.shortcut_text(Action::NewTab), "Ctrl-K Ctrl-C");
+    key(&mut a, Key::Enter);
+    key(&mut a, Key::Enter);
+    assert_eq!(a.shortcut_text(Action::NewTab), "Enter");
+}
+
+#[test]
+fn shortcut_conflicts_compare_the_entire_sequence() {
+    let mut keys = std::collections::BTreeMap::new();
+    for id in ["new-tab", "new-window"] { keys.insert(id.to_owned(), vec!["Ctrl-K Ctrl-C".to_owned()]); }
+    let map = crate::keymap::Keymap::new(&keys);
+    let seq = crate::keymap::parse_binding("Ctrl-K Ctrl-C").unwrap();
+    assert_eq!(map.actions_for_binding(&seq).count(), 2);
+    assert_eq!(map.actions_for_binding(&seq[..1]).count(), 0);
 }
 
 #[test]
@@ -311,6 +342,7 @@ fn shortcut_editing_keys_work_when_assigned_and_ignore_captured_text() {
     key(&mut a, Key::Space);
     a.on_event(Event::Char(' '));
     assert_eq!(a.settings.as_ref().unwrap().query, "new tab");
+    key(&mut a, Key::Enter);
     assert_eq!(a.shortcut_text(Action::NewTab), "Ctrl-Shift-T, Space");
 }
 
@@ -410,7 +442,7 @@ fn application_page_opens_the_notes_and_checks_for_updates_in_place() {
     let keys: Vec<_> = page.shown.iter().map(|&i| SETTINGS[i].key).collect();
     assert_eq!(keys[..4], APPLICATION_ACTIONS);
     assert_eq!(keys[4], "appearance.language");
-    assert_eq!(keys[keys.len() - 2..], ACCESSIBILITY_SETTINGS);
+    assert_eq!(keys[keys.len() - ACCESSIBILITY_SETTINGS.len()..], ACCESSIBILITY_SETTINGS);
     let geo = a.settings_geometry().unwrap();
     let about = geo.about.unwrap();
     let link = |n| geo.rows.iter().find(|row| row.kind == RowKind::Item(n)).unwrap().control;
@@ -515,6 +547,20 @@ fn numbers_print_without_float_noise() {
 }
 
 #[test]
+fn settings_search_ranks_exact_prefix_word_hint_and_key_before_section_matches() {
+    let query = "font";
+    for (index, (label, hint, key)) in [("Font", "", "a"), ("Font size", "", "b"), ("Fallback font", "", "c"), ("Spacing", "Terminal font spacing", "d"), ("Family", "", "terminal.font"), ("Other", "", "e")].into_iter().enumerate() {
+        assert_eq!(usize::from(match_rank(query, &[label], &[hint], key)), index);
+    }
+    assert_eq!(match_rank("шрифт", &["Font", "Шрифт"], &[], ""), 0);
+    let mut page = SettingsPage::new();
+    page.query = query.into();
+    page.refilter();
+    let ranks: Vec<_> = page.shown.iter().map(|&i| page.result_rank(i, query)).collect();
+    assert!(ranks.len() >= 3 && ranks.windows(2).all(|pair| pair[0] <= pair[1]));
+}
+
+#[test]
 fn the_query_filters_by_every_word_across_label_hint_and_section() {
     let mut page = SettingsPage::new();
     page.vault.configured = true;
@@ -526,6 +572,7 @@ fn the_query_filters_by_every_word_across_label_hint_and_section() {
         (None, Backend::Off, DefaultTerminal::Unavailable),
         (Some(false), Backend::Folder, DefaultTerminal::Available),
         (Some(true), Backend::Git, DefaultTerminal::Selected),
+        (None, Backend::Https, DefaultTerminal::Unavailable),
     ] {
         page.launcher_installed = installed;
         page.sync.backend = backend;
@@ -758,6 +805,7 @@ fn a_captured_shortcut_replaces_the_binding_and_frees_it_elsewhere() {
     key(&mut a, Key::Enter);
     assert!(a.settings.as_ref().unwrap().capture.is_some());
     a.on_event(Event::Key { key: Key::Char('P'), mods: ctrl_shift('P'), pressed: true });
+    key(&mut a, Key::Enter);
     let config = saved(&mut a).expect("saved");
     assert_eq!(config.hotkeys.get("new-tab"), Some(&vec!["Ctrl-Shift-P".to_owned()]));
     assert_eq!(config.hotkeys.get("command-selector"), Some(&Vec::<String>::new()), "the old owner loses it");
@@ -948,7 +996,7 @@ fn editing_a_layout_preserves_its_tree_and_config_only_fields() {
     let original = Profile {
         id: "custom:pair".into(), name: "Pair".into(), hidden: true,
         on_exit: crate::profile::OnExit::Keep,
-        layout: Some(crate::session::ProfileLayout::Split {
+        layout: Some(crate::session::ProfileLayout::Split { expanded: None,
             vertical: false, ratio: 0.4,
             a: Box::new(crate::session::ProfileLayout::Pane { profile: "local:a".into(), cwd: Some("work".into()) }),
             b: Box::new(crate::session::ProfileLayout::Pane { profile: "local:b".into(), cwd: None }),
@@ -1372,7 +1420,7 @@ fn scheme_search_matches_settings_and_only_matching_palette_names() {
     typed(&mut a, "scheme");
     let page = a.settings.as_ref().unwrap();
     let settings: Vec<_> = page.shown.iter().filter_map(|&i| SETTINGS.get(i)).filter(|s| s.section == COLORS).map(|s| s.key).collect();
-    assert_eq!(settings, ["appearance.color-scheme-mode", "appearance.color-scheme", "appearance.light-color-scheme", "colors.generate-256", "colors.harmonious"]);
+    assert_eq!(settings, ["appearance.color-scheme", "appearance.light-color-scheme", "colors.harmonious", "appearance.color-scheme-mode", "colors.generate-256"]);
     let rows: Vec<_> = page.shown.iter().filter_map(|&i| page.scheme_at(i)).collect();
     let expected = a.scheme_names().iter().filter(|name| name.to_lowercase().contains("scheme")).count();
     assert_eq!(rows.len(), expected);
@@ -1401,6 +1449,29 @@ fn unlocked_vault() -> VaultView {
     VaultView {
         configured: true, unlocked: true, entries: vec![VaultEntry { kind: "other".into(), key: "sudo:host".into(), label: "sudo:host".into() }], error: None,
     }
+}
+
+#[test]
+fn type_secret_unlocks_lists_names_and_pins_delivery_to_the_selected_pane() {
+    let mut a = app();
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    a.vault_state(VaultView { configured: true, ..Default::default() });
+    a.run(Action::TypeSecret);
+    assert!(a.vault_prompt.is_some());
+    a.vault_prompt_text("test manifest");
+    a.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+    let request = a.vault_request_id();
+    a.vault_state(unlocked_vault());
+    a.vault_reply(request, Ok(crate::vault_settings::VaultReply::Applied));
+    assert_eq!(a.overlay.as_ref().unwrap().items[0].label, "sudo:host");
+    a.on_event(Event::Key { key: Key::Enter, mods: Mods { shift: true, ..Mods::NONE }, pressed: true });
+    let request = a.take_effects().into_iter().find_map(|e| match e {
+        Effect::TypeSecret { pane: p, enter: true, entry, request } if p == pane && entry.key == "sudo:host" => Some(request),
+        _ => None,
+    }).unwrap();
+    a.open_default_tab();
+    assert!(!a.accept_type_secret(pane, request));
 }
 
 fn vault_labels(a: &App) -> Vec<&str> {
@@ -1634,12 +1705,14 @@ fn shortcut_capture_accepts_buttons_wheels_and_released_modifiers() {
     select_shortcut(&mut a, "new tab");
     key(&mut a, Key::Enter);
     a.on_event(Event::MouseDown { x: 210.0, y: 120.0, button: crate::input::MouseButton::Middle, clicks: 1 });
+    key(&mut a, Key::Enter);
     assert_eq!(a.shortcut_text(Action::NewTab), "MouseMiddle");
 
     key(&mut a, Key::Insert);
     a.on_event(Event::Modifiers(Mods { ctrl: true, ..Mods::NONE }));
     a.on_event(Event::Wheel { dx: 0.0, dy: 1.0 });
     a.on_event(Event::Modifiers(Mods::NONE));
+    key(&mut a, Key::Enter);
     assert_eq!(a.shortcut_text(Action::NewTab), "MouseMiddle, Ctrl-WheelUp");
 
     key(&mut a, Key::Insert);
@@ -1647,6 +1720,7 @@ fn shortcut_capture_accepts_buttons_wheels_and_released_modifiers() {
     a.on_event(Event::Modifiers(Mods { ctrl: true, ..Mods::NONE }));
     assert!(a.settings.as_ref().unwrap().capture.is_some());
     a.on_event(Event::Modifiers(Mods::NONE));
+    key(&mut a, Key::Enter);
     assert_eq!(a.shortcut_text(Action::NewTab), "MouseMiddle, Ctrl-WheelUp, Ctrl-Shift");
 }
 

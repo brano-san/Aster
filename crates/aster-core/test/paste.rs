@@ -33,6 +33,22 @@ fn a_single_line_pastes_at_once() {
 }
 
 #[test]
+fn paste_editor_ignores_late_clipboard_and_sends_only_to_the_original_pane() {
+    let mut a = app();
+    let original = a.focused_pane().unwrap();
+    a.run(crate::keymap::Action::PasteSpecial);
+    let request = a.paste_request;
+    key(&mut a, Key::Escape);
+    a.editor_clipboard(request, "stale".into());
+    assert!(a.paste_editor.is_none());
+    a.run(crate::keymap::Action::PasteSpecial);
+    a.editor_clipboard(a.paste_request, "abc".into());
+    a.open_default_tab();
+    a.on_event(Event::Key { key: Key::Enter, mods: Mods { ctrl: true, ..Mods::NONE }, pressed: true });
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { pane, bytes } if *pane == original && bytes == b"abc")));
+}
+
+#[test]
 fn paste_replaces_each_line_break_before_warning_trimming_and_bracketing() {
     let mut a = app();
     a.set_config(Config::parse("[terminal]\npaste-newlines-as-spaces = true\ntrim-whitespace-on-paste = false").unwrap());
@@ -149,21 +165,23 @@ fn large_paste_uses_a_strict_utf8_byte_limit_in_bracketed_mode() {
 }
 
 #[test]
-fn large_single_line_uses_only_paste_and_cancel_for_navigation_and_clicks() {
+fn large_single_line_offers_edit_and_cancel_for_navigation_and_clicks() {
     let mut a = app();
     let text = "x".repeat(8000);
     a.paste(text.clone());
     let geo = a.paste_geometry().unwrap();
-    assert_eq!(geo.buttons.len(), 2);
+    assert_eq!(geo.buttons.len(), 3);
     key(&mut a, Key::Left);
-    assert_eq!(a.paste_confirm().unwrap().button, 1);
+    assert_eq!(a.paste_confirm().unwrap().button, 2);
     key(&mut a, Key::Tab);
     assert_eq!(a.paste_confirm().unwrap().button, 0);
     key(&mut a, Key::Right);
     key(&mut a, Key::Enter);
     assert!(writes(&mut a).is_empty());
+    assert!(a.paste_editor.is_some());
+    key(&mut a, Key::Escape);
     a.paste(text.clone());
-    let cancel = geo.buttons[1];
+    let cancel = geo.buttons[2];
     a.paste_click(cancel.x + 1.0, cancel.y + 1.0);
     assert!(a.paste_confirm().is_none());
     assert!(writes(&mut a).is_empty());

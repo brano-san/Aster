@@ -16,6 +16,8 @@ enum State {
 const MAX: usize = 4096;
 
 impl Sniffer {
+    pub(crate) fn in_osc(&self) -> bool { matches!(self.state, State::Osc | State::OscEscape) }
+
     pub fn feed(&mut self, bytes: &[u8], mut found: impl FnMut(usize, &[u8])) {
         for (index, &b) in bytes.iter().enumerate() {
             self.state = match (self.state, b) {
@@ -56,7 +58,7 @@ impl Sniffer {
 pub(crate) enum CommandMark {
     Prompt,
     Input,
-    Output(Option<(u64, String)>),
+    Output(Option<(u64, String, crate::CommandTiming)>),
     Done(Option<i32>),
 }
 
@@ -65,7 +67,7 @@ pub(crate) fn command_mark(payload: &[u8], saved: bool) -> Option<CommandMark> {
     match fields.next()? {
         b"A" => Some(CommandMark::Prompt),
         b"B" => Some(CommandMark::Input),
-        b"C" => Some(CommandMark::Output(if saved { fields.next().and_then(saved_command) } else { None })),
+        b"C" => Some(CommandMark::Output(if saved { fields.next().and_then(|field| saved_command(field, fields.next())) } else { None })),
         b"D" => {
             let code = fields.next().and_then(|code| std::str::from_utf8(code).ok()?.parse().ok());
             Some(CommandMark::Done(code))
@@ -74,16 +76,25 @@ pub(crate) fn command_mark(payload: &[u8], saved: bool) -> Option<CommandMark> {
     }
 }
 
-fn saved_command(field: &[u8]) -> Option<(u64, String)> {
+fn saved_command(field: &[u8], meta: Option<&[u8]>) -> Option<(u64, String, crate::CommandTiming)> {
     let field = std::str::from_utf8(field).ok()?.strip_prefix("aster=")?;
     let (id, hex) = field.split_once(',')?;
     let id = id.parse::<u64>().ok().filter(|&id| id < u64::MAX)?;
-    if hex.len() % 2 != 0 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    let command = decode_hex(hex)?;
+    let timing = meta.and_then(|m| std::str::from_utf8(m).ok()?.strip_prefix("time=")).and_then(|s| {
+        let mut parts = s.split(',');
+        Some(crate::CommandTiming { started: parts.next()?.parse().ok()?, duration_ms: parts.next()?.parse().ok()?, cwd: parts.next().and_then(decode_hex) })
+    }).unwrap_or_default();
+    Some((id, command, timing))
+}
+
+fn decode_hex(hex: &str) -> Option<String> {
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let command: Vec<_> = (0..hex.len()).step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16)).collect::<Result<_, _>>().ok()?;
-    Some((id, String::from_utf8(command).ok()?))
+    String::from_utf8(command).ok()
 }
 
 fn percent_decode(s: &str) -> String {

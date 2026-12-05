@@ -183,6 +183,11 @@ pub struct SearchOptions {
 #[serde(default, rename_all = "kebab-case")]
 pub struct Terminal {
     pub font: String,
+    pub font_stretch: String,
+    pub font_bold: String,
+    pub font_italic: String,
+    pub font_bold_italic: String,
+    pub font_ranges: Vec<crate::font_faces::FontRange>,
     pub font_weight: u16,
     pub font_weight_bold: u16,
     pub fallback_font: String,
@@ -195,6 +200,10 @@ pub struct Terminal {
     pub padding_right: f32,
     pub padding_left: f32,
     pub scrollback_lines: usize,
+    pub archive_history_mb: usize,
+    pub images: bool,
+    pub multiplexer_integration: bool,
+    pub images_memory_mb: usize,
     pub cursor: CursorStyle,
     pub cursor_blink: bool,
     pub cursor_blink_style: CursorBlinkStyle,
@@ -215,6 +224,7 @@ pub struct Terminal {
     pub bell_attention: bool,
     pub draw_bold_text_in_bright_colors: bool,
     pub word_separator: String,
+    pub open_files_in_viewer: bool,
     pub file_editor: String,
     pub scroll_on_input: bool,
     pub profile: String,
@@ -222,6 +232,8 @@ pub struct Terminal {
     pub environment: BTreeMap<String, String>,
     pub refresh_environment: bool,
     pub set_comspec: bool,
+    pub shell_integration: bool,
+    pub command_history: bool,
     pub identification: Identification,
     pub search_options: SearchOptions,
     pub recover_tabs: bool,
@@ -237,6 +249,11 @@ impl Default for Terminal {
     fn default() -> Self {
         let mut terminal = Self {
             font: "monospace".into(),
+            font_stretch: "normal".into(),
+            font_bold: String::new(),
+            font_italic: String::new(),
+            font_bold_italic: String::new(),
+            font_ranges: Vec::new(),
             font_weight: 400,
             font_weight_bold: 700,
             fallback_font: String::new(),
@@ -249,6 +266,10 @@ impl Default for Terminal {
             padding_right: 6.0,
             padding_left: 6.0,
             scrollback_lines: 25_000,
+            archive_history_mb: 0,
+            images: true,
+            multiplexer_integration: true,
+            images_memory_mb: 320,
             cursor: CursorStyle::Block,
             cursor_blink: true,
             cursor_blink_style: CursorBlinkStyle::Step,
@@ -269,12 +290,15 @@ impl Default for Terminal {
             bell_attention: true,
             draw_bold_text_in_bright_colors: true,
             word_separator: " ()[]{}'\"".into(),
+            open_files_in_viewer: false,
             file_editor: String::new(),
             scroll_on_input: true,
             profile: String::new(),
             environment: BTreeMap::new(),
             refresh_environment: true,
             set_comspec: false,
+            shell_integration: true,
+            command_history: true,
             identification: Identification::Aster,
             search_options: SearchOptions::default(),
             recover_tabs: true,
@@ -335,6 +359,15 @@ pub enum TabBar {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum WindowFrame {
+    #[default]
+    Custom,
+    System,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TabWidth {
     #[default]
     Fit,
@@ -354,6 +387,8 @@ pub enum TabBarPosition {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Appearance {
+    pub software_rendering: bool,
+    pub window_frame: WindowFrame,
     pub color_scheme_mode: SchemeMode,
     pub color_scheme: String,
     pub light_color_scheme: String,
@@ -393,6 +428,8 @@ pub struct Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self {
+            software_rendering: false,
+            window_frame: WindowFrame::Custom,
             color_scheme_mode: SchemeMode::Dark,
             color_scheme: "Aster Dark".into(),
             light_color_scheme: "Aster Light".into(),
@@ -519,6 +556,18 @@ pub struct Colors {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
+pub struct Accessibility {
+    pub announce_output: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct QuickSelect {
+    pub patterns: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
 pub struct Extensions {
     pub index_url: String,
     pub disabled: Vec<String>,
@@ -527,12 +576,16 @@ pub struct Extensions {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Config {
+    pub accessibility: Accessibility,
+    pub quick_select: QuickSelect,
     #[serde(skip)]
     pub version: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
     #[serde(skip)]
     pub included: Vec<IncludedFile>,
+    #[serde(skip)]
+    pub layers: Option<std::sync::Arc<crate::config_layers::Layers>>,
     pub palette: Palette,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub snippets: BTreeMap<String, Snippet>,
@@ -549,7 +602,8 @@ pub struct Config {
     pub updates: Updates,
     pub extensions: Extensions,
     pub picker: Picker,
-    pub hotkeys: BTreeMap<String, Vec<String>>,
+    pub key_tables: BTreeMap<String, crate::key_tables::KeyTable>,
+    pub hotkeys: crate::mouse_bindings::Hotkeys,
     pub profiles: Vec<Profile>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_profiles: Vec<String>,
@@ -593,7 +647,7 @@ pub fn merge_tables(base: &mut toml::Table, top: &toml::Table) {
 }
 
 pub fn include_names(text: &str) -> Vec<String> {
-    toml::from_str::<toml::Table>(text).ok().and_then(|table| table.get("include").and_then(toml::Value::as_array).cloned())
+    toml::from_str::<toml::Table>(text).ok().and_then(|table| table.get(crate::config_layers::SYSTEM).and_then(|v| v.get("include")).or_else(|| table.get("include")).and_then(toml::Value::as_array).cloned())
         .map(|items| items.iter().filter_map(toml::Value::as_str).map(str::to_owned).filter(|name| !name.trim().is_empty()).collect())
         .unwrap_or_default()
 }
@@ -607,7 +661,10 @@ impl Default for Config {
             version: crate::config_schema::CURRENT,
             include: Vec::new(),
             included: Vec::new(),
+            layers: None,
             highlights: Vec::new(),
+            accessibility: Default::default(),
+            quick_select: QuickSelect::default(),
             macros: Vec::new(),
             snapshots: Vec::new(),
             terminal,
@@ -625,7 +682,8 @@ impl Default for Config {
             picker: Picker::default(),
             palette: Palette::default(),
             snippets: BTreeMap::new(),
-            hotkeys: BTreeMap::new(),
+            key_tables: BTreeMap::new(),
+            hotkeys: Default::default(),
             profiles: Vec::new(),
             hidden_profiles: Vec::new(),
             color_schemes: Vec::new(),
@@ -664,8 +722,16 @@ impl Config {
 
     pub fn parse_with(text: &str, included: Vec<IncludedFile>) -> Result<Config, String> {
         let value: toml::Value = toml::from_str(text).map_err(|e| format_error(text, e))?;
-        if included.is_empty() {
-            return Self::from_value(text, value);
+        Self::from_document(text, value, included)
+    }
+
+    pub(crate) fn from_value(text: &str, value: toml::Value) -> Result<Config, String> {
+        Self::from_document(text, value, Vec::new())
+    }
+
+    fn from_document(text: &str, value: toml::Value, included: Vec<IncludedFile>) -> Result<Config, String> {
+        if included.is_empty() && value.get("windows").is_none() && value.get("linux").is_none() {
+            return Self::decode(text, value);
         }
         let mut merged = toml::Table::new();
         for file in &included {
@@ -674,12 +740,21 @@ impl Config {
         if let toml::Value::Table(main) = &value {
             merge_tables(&mut merged, main);
         }
-        let mut config = Self::from_value(text, toml::Value::Table(merged))?;
+        let layered = merged.contains_key("windows") || merged.contains_key("linux");
+        let from = crate::config_schema::version(&value).ok_or_else(|| crate::i18n::t("The config version must be a nonnegative integer").to_owned())?;
+        if layered { merged = crate::config_layers::normalize(merged, from); }
+        let active = crate::config_layers::apply(&mut merged, crate::config_layers::SYSTEM)?;
+        let mut config = Self::decode(text, toml::Value::Table(merged))?;
         config.included = included;
+        if layered {
+            if let toml::Value::Table(main) = value {
+                config.layers = Some(std::sync::Arc::new(crate::config_layers::Layers::new(crate::config_layers::normalize(main, from), active, &config)?));
+            }
+        }
         Ok(config)
     }
 
-    pub(crate) fn from_value(text: &str, value: toml::Value) -> Result<Config, String> {
+    fn decode(text: &str, value: toml::Value) -> Result<Config, String> {
         use crate::config_schema::{decode_newer, migrate, version, CURRENT};
         let from = version(&value).ok_or_else(|| crate::i18n::t("The config version must be a nonnegative integer").to_owned())?;
         let mut config = if from > CURRENT {

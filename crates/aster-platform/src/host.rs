@@ -17,6 +17,7 @@ pub const EXIT: u8 = 6;
 pub const ERROR: u8 = 7;
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+pub const PROTOCOL_VERSION: u8 = 1;
 
 pub type Reader = Box<dyn Read + Send>;
 pub type Writer = Box<dyn Write + Send>;
@@ -25,9 +26,10 @@ pub fn write_frame(w: &mut dyn Write, kind: u8, payload: &[u8]) -> io::Result<()
     if payload.len() > MAX_FRAME {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
     }
-    let mut frame = Vec::with_capacity(5 + payload.len());
+    let mut frame = Vec::with_capacity(6 + payload.len());
     frame.push(kind);
-    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&(1 + payload.len() as u32).to_le_bytes());
+    frame.push(PROTOCOL_VERSION);
     frame.extend_from_slice(payload);
     w.write_all(&frame)?;
     w.flush()
@@ -44,10 +46,14 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<(u8, Vec<u8>)>> {
         got += n;
     }
     let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
-    if len > MAX_FRAME {
+    if len > MAX_FRAME + 1 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
     }
-    let mut payload = vec![0u8; len];
+    if len == 0 { return Err(io::Error::new(io::ErrorKind::Unsupported, "unversioned terminal host")); }
+    let mut version = [0];
+    r.read_exact(&mut version)?;
+    if version[0] != PROTOCOL_VERSION { return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported terminal host version")); }
+    let mut payload = vec![0u8; len - 1];
     r.read_exact(&mut payload)?;
     Ok(Some((head[0], payload)))
 }
@@ -85,7 +91,7 @@ pub fn encode_request(req: &SpawnRequest) -> Vec<u8> {
     out.extend_from_slice(&req.cols.to_le_bytes());
     out.extend_from_slice(&req.rows.to_le_bytes());
     if let Some(environment) = &req.local_environment {
-        out.push(u8::from(environment.refresh) | (u8::from(environment.set_comspec) << 1));
+        out.push(u8::from(environment.refresh) | (u8::from(environment.set_comspec) << 1) | (u8::from(environment.disable_shell_integration) << 2));
         put_env(&mut out, environment.global.iter());
         put_env(&mut out, environment.profile.iter());
     }
@@ -108,12 +114,12 @@ pub fn decode_request(mut input: &[u8]) -> Option<SpawnRequest> {
     let mut extra = input.get(4..)?;
     let local_environment = match extra.split_first() {
         None => None,
-        Some((&flags, rest)) if flags <= 3 => {
+        Some((&flags, rest)) if flags <= 7 => {
             extra = rest;
             let global = (0..count(&mut extra)?).map(|_| Some((take(&mut extra)?, take(&mut extra)?))).collect::<Option<_>>()?;
             let profile = (0..count(&mut extra)?).map(|_| Some((take(&mut extra)?, take(&mut extra)?))).collect::<Option<_>>()?;
             if !extra.is_empty() { return None; }
-            Some(Box::new(aster_core::environment::LocalEnvironment { global, profile, refresh: flags & 1 != 0, set_comspec: flags & 2 != 0 }))
+            Some(Box::new(aster_core::environment::LocalEnvironment { global, profile, refresh: flags & 1 != 0, set_comspec: flags & 2 != 0, disable_shell_integration: flags & 4 != 0 }))
         }
         _ => return None,
     };

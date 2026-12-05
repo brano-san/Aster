@@ -193,6 +193,17 @@ pub(crate) struct Recording {
 }
 
 impl Recording {
+    pub(crate) fn new(size: Size, options: Options) -> Self {
+        Self { size, options, steps: Some(Vec::new()), bytes: 0 }
+    }
+
+    pub(crate) fn output_bytes(&self) -> Result<Vec<u8>, FixtureError> {
+        let steps = self.steps.as_ref().ok_or(FixtureError::Limit)?;
+        let mut bytes = Vec::with_capacity(self.bytes);
+        for (_, data) in steps.iter().filter_map(Step::output) { bytes.extend_from_slice(data); }
+        Ok(bytes)
+    }
+
     pub(crate) fn push(&mut self, step: Step) {
         let Some(steps) = &mut self.steps else { return };
         let options_too_large = matches!(&step,
@@ -231,12 +242,7 @@ impl Terminal {
         if self.recording.is_some() {
             return true;
         }
-        self.recording = Some(Recording {
-            size: self.size(),
-            options: self.options.clone(),
-            steps: Some(Vec::new()),
-            bytes: 0,
-        });
+        self.recording = Some(Recording::new(self.size(), self.options.clone()));
         true
     }
 
@@ -249,7 +255,9 @@ impl Terminal {
             initial_size: recording.size,
             initial_options: recording.options.clone(),
             steps: steps.clone(),
-            expected: Snapshot::new(self),
+            expected: if self.protected_output.is_some() {
+                Snapshot::new(&Fixture::replay_steps(recording.size, &recording.options, steps, Chunking::Captured))
+            } else { Snapshot::new(self) },
         };
         fixture.validate()?;
         Ok(fixture)
@@ -387,13 +395,17 @@ impl Fixture {
     }
 
     fn replay(&self, chunking: Chunking) -> Terminal {
+        Self::replay_steps(self.initial_size, &self.initial_options, &self.steps, chunking)
+    }
+
+    fn replay_steps(initial_size: Size, initial_options: &Options, steps: &[Step], chunking: Chunking) -> Terminal {
         let mut terminal = Terminal::new(
-            self.initial_size,
-            self.initial_options.clone(),
+            initial_size,
+            initial_options.clone(),
             Arc::new(|_| {}),
         );
         let mut index = 0;
-        while let Some(step) = self.steps.get(index) {
+        while let Some(step) = steps.get(index) {
             index += 1;
             match step {
                 Step::Output { data } | Step::SavedOutput { data } => {
@@ -404,7 +416,7 @@ impl Fixture {
                     }
                     let mut group = data.clone();
                     while let Some((next_saved, data)) =
-                        self.steps.get(index).and_then(Step::output)
+                        steps.get(index).and_then(Step::output)
                     {
                         if next_saved != saved {
                             break;

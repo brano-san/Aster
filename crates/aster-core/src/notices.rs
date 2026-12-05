@@ -7,11 +7,13 @@ pub(crate) struct Toast {
     pub(crate) fade_at: Instant,
     pub(crate) tab_name: bool,
     pub(crate) checking: bool,
+    pub(crate) workspace: Option<(crate::panes::PaneId, String, String)>,
+    pub(crate) button: aster_gfx::render::Rect,
 }
 
 impl Toast {
     pub(crate) fn new(text: String, now: Instant, lasting: Duration, tab_name: bool) -> Self {
-        Self { text, opened_at: now, fade_at: now + lasting, tab_name, checking: false }
+        Self { text, opened_at: now, fade_at: now + lasting, tab_name, checking: false, workspace: None, button: Default::default() }
     }
 
     pub(crate) fn expires(&self, animate: bool) -> Instant {

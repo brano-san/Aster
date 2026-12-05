@@ -17,6 +17,7 @@ pub struct TabSlot {
 pub struct Chrome {
     pub tab_bar: Rect,
     pub caption: Rect,
+    pub key_chip: Rect,
     pub tabs: Vec<TabSlot>,
     pub plus: Rect,
     pub tab_menu: Rect,
@@ -26,6 +27,8 @@ pub struct Chrome {
     pub close: Rect,
     pub content: Rect,
     pub profile_sidebar: Rect,
+    pub snippets: Rect,
+    pub workspaces: Rect,
     pub vertical: bool,
 }
 
@@ -34,35 +37,45 @@ pub fn chrome(w: f32, h: f32, s: f32, tabs: usize, pinned: usize, active: usize,
     let position = appearance.tab_bar_position;
     let vertical = matches!(position, Left | Right);
     let row = (TAB_H * s).round();
-    let caption_h = (if position == Top { row } else { (32.0 * s).round() }).min(h);
+    let system = appearance.window_frame == crate::config::WindowFrame::System;
+    let caption_h = (if system { 0.0 } else if position == Top { row } else { (32.0 * s).round() }).min(h);
     let caption = Rect::new(0.0, 0.0, w, caption_h);
     let button_w = (46.0 * s).round().min((w / 3.0).floor());
     let caption_button = |n| Rect::new(w - n * button_w, 0.0, button_w, caption_h);
-    let (min, max, close) = (caption_button(3.0), caption_button(2.0), caption_button(1.0));
+    let (min, max, close) = if system { Default::default() } else { (caption_button(3.0), caption_button(2.0), caption_button(1.0)) };
     let below = Rect::new(0.0, caption_h, w, h - caption_h);
     let side = (220.0 * s).round().min((w / 2.0).floor());
     let bottom = row.min(below.h);
     let (tab_bar, content) = match position {
+        Top if system => (Rect::new(0.0, 0.0, w, bottom), Rect::new(0.0, bottom, w, h - bottom)),
         Top => (caption, below),
         Bottom => (Rect::new(0.0, h - bottom, w, bottom), Rect::new(0.0, below.y, w, below.h - bottom)),
         Left => (Rect::new(0.0, below.y, side, below.h), Rect::new(side, below.y, w - side, below.h)),
         Right => (Rect::new(w - side, below.y, side, below.h), Rect::new(0.0, below.y, w - side, below.h)),
     };
     let mut layout = Chrome { tab_bar, caption, min, max, close, content, vertical, ..Chrome::default() };
-    layout.place_tabs(s, tabs, pinned, active, appearance);
+    layout.place_tabs(s, tabs, pinned, active, appearance, None);
     layout
 }
 
 impl Chrome {
-    fn place_tabs(&mut self, s: f32, tabs: usize, pinned: usize, active: usize, appearance: &Appearance) {
+    fn place_tabs(&mut self, s: f32, tabs: usize, pinned: usize, active: usize, appearance: &Appearance, table: Option<&str>) {
+        self.tab_menu = Rect::default();
         let tab_bar = self.tab_bar;
         let row = (TAB_H * s).round();
         let top = appearance.tab_bar_position == TabBarPosition::Top;
-        let span = if self.vertical { tab_bar.h } else if top { self.min.x } else { tab_bar.w };
+        let span = if self.vertical { tab_bar.h } else if top && self.min.w > 0.0 { self.min.x } else { tab_bar.w };
         let margin = (8.0 * s).round().min(span);
         let plus_span = row.min(span - margin);
         let settings_span = if span - margin - plus_span >= row { row } else { 0.0 };
-        let remaining = span - margin - plus_span - settings_span;
+        let available = span - margin - plus_span - settings_span;
+        let chip_span = table.map_or(0.0, |name| if self.vertical { row } else { (24.0 + 8.0 * name.chars().take(24).count() as f32) * s }).min(available * 0.4);
+        let remaining = available - chip_span;
+        if chip_span > 0.0 {
+            let start = span - margin - settings_span - chip_span;
+            self.key_chip = if self.vertical { Rect::new(tab_bar.x + margin, tab_bar.y + start, (tab_bar.w - 2.0 * margin).max(0.0), chip_span) }
+                else { Rect::new(tab_bar.x + start, tab_bar.y, chip_span, tab_bar.h) };
+        }
         let menu_width = (24.0 * s).round();
         let menu_span = if appearance.tab_menu_button && remaining >= menu_width { menu_width } else { 0.0 };
         let gap = (4.0 * s).round().min(remaining - menu_span);
@@ -130,7 +143,7 @@ impl Chrome {
             self.settings = if self.vertical {
                 Rect::new(self.plus.x, tab_bar.y + start, self.plus.w, settings_span)
             } else if top {
-                Rect::new(tab_bar.x + start, self.caption.y + (self.caption.h - self.plus.h) / 2.0, settings_span, self.plus.h)
+                Rect::new(tab_bar.x + start, tab_bar.y + (tab_bar.h - self.plus.h) / 2.0, settings_span, self.plus.h)
             } else {
                 Rect::new(tab_bar.x + start, self.plus.y, settings_span, self.plus.h)
             };
@@ -211,7 +224,12 @@ impl App {
         } else {
             chrome(w, h, self.ui(), self.tabs.len(), self.tabs.partition_point(|tab| tab.pinned), self.active, &self.config.appearance)
         };
+        if let Some(table) = self.key_table.as_ref().filter(|_| chrome.tab_bar.h > 0.0) {
+            chrome.place_tabs(self.ui(), self.tabs.len(), self.tabs.partition_point(|tab| tab.pinned), self.active, &self.config.appearance, Some(&table.name));
+        }
+        self.place_workspace_panel(&mut chrome);
         self.place_profile_sidebar(&mut chrome);
+        self.place_snippets(&mut chrome);
         chrome
     }
 
@@ -304,6 +322,7 @@ impl App {
         self.active = at;
         self.stop_rearranging();
         self.prompt_pending_serial();
+        self.update_announcer(self.clock());
         self.dirty = true;
     }
 
@@ -357,6 +376,7 @@ impl App {
         let title = profile.layout.as_ref().map(|_| profile.name.clone());
         let Some(root) = self.profile_tree(profile, cwd) else { return };
         let focus = root.panes()[0];
+        self.set_first_workspace_folder(focus);
         let mut tab = crate::app::Tab::new(root, focus);
         tab.title = title;
         let at = self.tab_insert_index(false);
@@ -365,6 +385,7 @@ impl App {
         self.mru.visit(self.tabs[at].key);
         self.overlay = None;
         self.prompt_pending_serial();
+        self.update_announcer(self.clock());
         self.dirty = true;
     }
 
@@ -381,9 +402,14 @@ impl App {
     }
 
     pub fn run_command(&mut self, command: &[String], cwd: Option<String>) {
+        self.run_task(command, cwd, false);
+    }
+
+    pub fn run_task(&mut self, command: &[String], cwd: Option<String>, pause: bool) {
         let Some((program, args)) = command.split_first() else { return };
         let mut profile = crate::profile::Profile::new("run", &command.join(" "), program, &[]);
         profile.args = args.to_vec();
+        profile.cwd.clone_from(&cwd);
         profile.hold = true;
         self.open_tab_at(profile, cwd.clone());
         let Some(pane) = self.focused_pane().and_then(|id| self.panes.get_mut(&id)) else { return };
@@ -393,6 +419,50 @@ impl App {
             launch.cwd = cwd;
         }
         pane.task_launch = Some(Box::new(launch.clone()));
+        if pause {
+            pane.pending = None;
+            pane.task_paused = true;
+            let command: String = crate::settings::join_args(command).chars().filter(|c| !c.is_control()).collect();
+            let prompt = crate::i18n::tf("Press Enter to run: {command}", &[("command", &command)]);
+            pane.terminal.lock().feed(format!("{prompt}\r\n").as_bytes());
+        }
+    }
+
+    pub(crate) fn task_key(&mut self, key: crate::input::Key) -> bool {
+        use crate::input::Key;
+        let Some(pane) = self.focused_pane() else { return false };
+        let Some(state) = self.panes.get_mut(&pane) else { return false };
+        if state.disconnected {
+            if key != Key::Enter { return false; }
+            self.restart_session(pane);
+        } else if state.task_paused {
+            match key {
+                Key::Escape => self.close_pane(pane),
+                Key::Enter => {
+                    state.task_paused = false;
+                    state.pending = state.task_launch.as_deref().cloned();
+                    self.dirty = true;
+                }
+                _ => return false,
+            }
+        } else if self.can_rerun_task(pane) {
+            match key {
+                Key::Enter => self.rerun_task(),
+                Key::Char('S') => self.open_task_shell(pane),
+                _ => return false,
+            }
+        } else { return false; }
+        true
+    }
+
+    pub(crate) fn open_task_shell(&mut self, pane: crate::panes::PaneId) {
+        if !self.can_rerun_task(pane) { return; }
+        let Some(mut shell) = self.default_profile().filter(|p| p.is_local())
+            .or_else(|| self.profiles.iter().find(|p| p.is_local()).cloned()) else { return };
+        if let Some(cwd) = self.panes[&pane].task_launch.as_ref().and_then(|launch| launch.cwd.clone()) {
+            shell.cwd = Some(cwd);
+        }
+        self.replace_pane_with(pane, shell);
     }
 
     pub fn open_delegated_console(&mut self, token: String) {

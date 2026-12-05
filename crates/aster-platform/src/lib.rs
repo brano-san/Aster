@@ -1,4 +1,7 @@
 pub mod host;
+pub mod http;
+pub mod instance;
+pub use aster_core::font_faces::FontFace;
 pub mod shell_hooks;
 pub const BASH_MARKS: &str = include_str!("bash_marks.sh");
 pub const BASH_LOGIN_BRIDGE: &str = "source \"$ASTER_BASH_RC\"; __aster_prepare_prompt";
@@ -112,6 +115,7 @@ pub fn dock_rect(work: (i32, i32, i32, i32), spec: DockSpec) -> (i32, i32, i32, 
 
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
+    pub frame: aster_core::config::WindowFrame,
     pub title: String,
     pub placement: Option<Placement>,
     pub dark: bool,
@@ -133,6 +137,7 @@ pub trait Window {
     fn request_redraw(&self);
     fn set_title(&self, title: &str);
     fn set_cursor(&self, cursor: CursorIcon);
+    fn begin_move(&self);
     fn minimize(&self);
     fn toggle_maximize(&self);
     fn is_maximized(&self) -> bool;
@@ -154,7 +159,9 @@ pub trait Window {
     fn notify(&self, _notification: aster_core::notifications::Notification) {}
     fn set_surface(&self, backdrop: aster_core::config::Backdrop, blur: f32) -> Surface;
     fn set_visible(&self, visible: bool);
+    fn set_frame(&self, frame: aster_core::config::WindowFrame);
     fn is_visible(&self) -> bool;
+    fn can_draw(&self) -> bool { self.is_visible() }
     fn is_foreground(&self) -> bool;
     fn dock(&self, spec: Option<DockSpec>);
     fn dock_slide(&self) -> Option<DockSlide> { None }
@@ -212,7 +219,16 @@ pub struct SpawnRequest {
     pub rows: u16,
 }
 
+pub type ProtectedWriter = Box<dyn Fn(Vec<u8>) -> std::io::Result<()> + Send>;
+
+pub mod host_transfer;
+
 pub trait Pty: Send + Sync {
+    fn handover_master(&self) -> Option<std::fs::File> { None }
+    fn handover_startup(&self) -> Option<&std::path::Path> { None }
+    fn wake_host_reader(&self) {}
+    fn host_readable(&self) -> std::io::Result<bool> { Ok(true) }
+    fn protected_writer(&self) -> Option<ProtectedWriter> { None }
     fn resize(&self, cols: u16, rows: u16);
     fn force_resize(&self, cols: u16, rows: u16) {
         self.resize(if cols > 2 { cols - 1 } else { cols + 1 }, rows);
@@ -240,6 +256,7 @@ pub trait Platform: 'static {
     type Renderer: Renderer<Window = <Self::Windows as WindowSystem>::Window>;
     type Text: TextBackend;
     fn text() -> Result<Self::Text, PlatformError>;
+    fn font_faces(family: &str) -> Vec<FontFace>;
     fn font_families(monospace: bool) -> Vec<String>;
     fn shells() -> Vec<Profile>;
     fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError>;
@@ -259,7 +276,10 @@ pub trait Platform: 'static {
     fn ssh_command() -> Option<String>;
     fn process_cwd(pid: u32) -> Option<String>;
     fn child_processes(pid: u32) -> Vec<String>;
+    fn foreground_child(pid: u32) -> Option<(u32, String)>;
     fn instance_listen(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>>;
+    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: std::sync::mpsc::Sender<instance::Query>) -> Option<std::sync::mpsc::Receiver<String>>;
+    fn instance_query(message: &str) -> std::io::Result<String>;
     fn instance_send(message: &str) -> bool;
     fn delegated_instance_listen(_wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>> { None }
     fn delegated_instance_send(_message: &str) -> bool { false }
@@ -289,9 +309,11 @@ pub trait Platform: 'static {
     fn secret_set(key: &str, value: &str) -> bool;
     fn secret_delete(key: &str);
     fn ui_language() -> String;
+    fn session_info() -> std::io::Result<aster_core::session_info::SystemInfo>;
     fn os_version() -> String {
         String::new()
     }
+    fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<http::Response, PlatformError>;
     fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError>;
     fn wait_exit(pid: u32, limit: std::time::Duration);
     fn run_elevated(args: &[String]) -> Result<u32, PlatformError>;

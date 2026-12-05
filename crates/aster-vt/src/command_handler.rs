@@ -13,33 +13,73 @@ use unicode_width::UnicodeWidthChar;
 
 pub(crate) struct HandlerWithMarks<'a> {
     pub(crate) term: &'a mut Term<Listener>,
+    pub(crate) graphics: &'a mut crate::graphics::Graphics,
+    pub(crate) archive: &'a mut crate::archive::Archive,
+    pub(crate) scrollback: usize,
+    pub(crate) rewind: &'a mut crate::rewind::Ring,
     pub(crate) marks: &'a mut Marks,
     pub(crate) region: &'a mut Range<i32>,
     pub(crate) deferred: &'a mut DeferredMarks,
     pub(crate) listener: &'a Listener,
     pub(crate) output_seq: u64,
+    pub(crate) keyboard: &'a mut KeyboardStacks,
+    pub(crate) announcements: Option<&'a mut VecDeque<char>>,
+    pub(crate) protected: Option<&'a crate::protected_output::ProtectedOutput>,
+    pub(crate) matched: Option<&'a mut crate::matched_lines::Monitor>,
+    pub(crate) inspection: Option<&'a mut crate::inspection::Inspection>,
 }
 
 const DEFERRED_TITLE: &str = "\u{10ffff}ASTER_OSC_133_";
 
 #[derive(Default)]
-pub(crate) struct DeferredMarks(VecDeque<(u64, CommandMark, bool)>);
+pub(crate) struct DeferredMarks(VecDeque<(u64, CommandMark, bool, Option<String>)>);
+
+#[derive(Default)]
+pub(crate) struct KeyboardStacks([VecDeque<KeyboardModes>; 2]);
 
 impl HandlerWithMarks<'_> {
-    pub(crate) fn command_mark(&mut self, mark: CommandMark, notify: bool) {
-        let Some(event) = self.marks.event(self.term, mark).filter(|_| notify) else { return };
+    pub(crate) fn observe_line(&mut self, end: bool) {
+        if end {
+            if let Some(queue) = self.announcements.as_mut().filter(|queue| queue.len() < 500) {
+                let (_, line) = crate::matched_lines::logical_line(self.term, self.term.grid().cursor.point.line.0);
+                let text = self.protected.map_or(std::borrow::Cow::Borrowed(line.as_str()), |p| std::borrow::Cow::Owned(p.clean_text(&line)));
+                let text = text.trim_end();
+                if !text.is_empty() {
+                    if !queue.is_empty() { queue.push_back('\n'); }
+                    queue.extend(text.chars().take(500 - queue.len()));
+                }
+            }
+        }
+        if let Some(monitor) = &mut self.matched { monitor.observe(self.term, self.marks, self.protected, end); }
+    }
+
+    fn keyboard_stack(&mut self) -> &mut VecDeque<KeyboardModes> {
+        &mut self.keyboard.0[usize::from(self.term.mode().contains(TermMode::ALT_SCREEN))]
+    }
+
+    fn apply_keyboard_top(&mut self) {
+        let mode = self.keyboard_stack().back().copied().unwrap_or(KeyboardModes::NO_MODE);
+        self.term.pop_keyboard_modes(1);
+        self.term.push_keyboard_mode(mode);
+    }
+
+    pub(crate) fn command_mark(&mut self, mark: CommandMark, notify: bool, cwd: Option<&str>) {
+        let Some(event) = self.marks.event(self.term, mark, cwd, self.protected).filter(|_| notify) else { return };
         let output_seq = self.output_seq;
         let event = match event {
             CommandEvent::Started => VtEvent::CommandStarted { output_seq },
-            CommandEvent::Finished(code) => VtEvent::CommandFinished { code, output_seq },
+            CommandEvent::Finished(code, record) => {
+                if let Some(record) = record { (self.listener.sink)(VtEvent::CommandRecorded(record)); }
+                VtEvent::CommandFinished { code, output_seq }
+            }
         };
         (self.listener.sink)(event);
     }
 
-    pub(crate) fn defer_command_mark(&mut self, mark: CommandMark, notify: bool) -> Vec<u8> {
+    pub(crate) fn defer_command_mark(&mut self, mark: CommandMark, notify: bool, cwd: Option<&str>) -> Vec<u8> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.deferred.0.push_back((id, mark, notify));
+        self.deferred.0.push_back((id, mark, notify, cwd.map(str::to_owned)));
         format!("\x1b]2;{DEFERRED_TITLE}{id}\x07").into_bytes()
     }
 
@@ -47,11 +87,20 @@ impl HandlerWithMarks<'_> {
         self.marks.positions_present() && !self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    fn archive_scroll(&mut self, from: i32, rows: usize) {
+        if from == 0 && self.archive.enabled() {
+            let removed = (self.term.history_size() + rows).saturating_sub(self.scrollback);
+            self.archive.evicted(self.term, removed, self.protected);
+        }
+    }
+
     fn at_scroll_bottom(&self) -> bool {
         self.term.grid().cursor.point.line.0 + 1 == self.region.end
     }
 
     fn shift(&mut self, from: i32, delta: i32) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        self.graphics.shift(alt, from..self.region.end, delta, self.term.history_size());
         if self.tracking() {
             let region = from..self.region.end;
             self.marks.shift(region, delta, self.term.history_size(), self.term.screen_lines() as i32);
@@ -74,50 +123,92 @@ macro_rules! forward {
 }
 
 impl Handler for HandlerWithMarks<'_> {
+    fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
+        let stack = self.keyboard_stack();
+        if stack.len() == 32 { stack.pop_front(); }
+        stack.push_back(mode);
+        self.apply_keyboard_top();
+    }
+
+    fn pop_keyboard_modes(&mut self, count: u16) {
+        let stack = self.keyboard_stack();
+        stack.truncate(stack.len().saturating_sub(usize::from(count)));
+        self.apply_keyboard_top();
+    }
+
+    fn set_keyboard_mode(&mut self, flags: KeyboardModes, behavior: KeyboardModesApplyBehavior) {
+        let stack = self.keyboard_stack();
+        let current = stack.pop_back().unwrap_or(KeyboardModes::NO_MODE);
+        stack.push_back(match behavior {
+            KeyboardModesApplyBehavior::Replace => flags,
+            KeyboardModesApplyBehavior::Union => current.union(flags),
+            KeyboardModesApplyBehavior::Difference => current.difference(flags),
+        });
+        self.apply_keyboard_top();
+    }
+
     fn set_title(&mut self, title: Option<String>) {
         let id = title.as_deref().and_then(|title| title.strip_prefix(DEFERRED_TITLE))
             .and_then(|id| id.parse::<u64>().ok());
-        if self.deferred.0.front().is_some_and(|(next, _, _)| Some(*next) == id) {
-            let (_, mark, notify) = self.deferred.0.pop_front().unwrap();
-            self.command_mark(mark, notify);
+        if self.deferred.0.front().is_some_and(|(next, ..)| Some(*next) == id) {
+            let (_, mark, notify, cwd) = self.deferred.0.pop_front().unwrap();
+            self.command_mark(mark, notify, cwd.as_deref());
         } else {
+            if let Some(trace) = &mut self.inspection { trace.event(format!("title {}", crate::inspection::preview(title.as_deref().unwrap_or_default(), self.protected))); }
             self.term.set_title(title);
         }
     }
 
     fn input(&mut self, c: char) {
-        let scrolls = self.tracking() && self.at_scroll_bottom() && self.term.mode().contains(TermMode::LINE_WRAP) && {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let placed = self.graphics.placed(alt);
+        let scrolls = (placed || self.tracking() || self.archive.enabled()) && self.at_scroll_bottom() && self.term.mode().contains(TermMode::LINE_WRAP) && {
             let cursor = &self.term.grid().cursor;
             let at_right = cursor.point.column == self.term.last_column();
             (cursor.input_needs_wrap && c.width().is_some_and(|width| width > 0))
                 || (at_right && c.width() == Some(2))
         };
+        if let Some(monitor) = &mut self.matched { monitor.dirty = true; }
+        if scrolls { self.archive_scroll(self.region.start, 1); }
         self.term.input(c);
         if scrolls { self.shift(self.region.start, -1); }
+        if placed {
+            let cursor = &self.term.grid().cursor;
+            let end = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
+            let width = c.width().unwrap_or(0);
+            self.graphics.overwrite(alt, cursor.point.line.0, end.saturating_sub(width), width);
+        }
     }
 
     fn put_tab(&mut self, count: u16) {
         let scrolls = self.at_scroll_bottom() && self.term.grid().cursor.input_needs_wrap
             && self.term.mode().contains(TermMode::LINE_WRAP);
+        if scrolls { self.archive_scroll(self.region.start, 1); }
         self.term.put_tab(count);
         if scrolls { self.shift(self.region.start, -1); }
     }
 
     fn linefeed(&mut self) {
         let scrolls = self.at_scroll_bottom();
+        self.observe_line(true);
+        if scrolls { self.archive_scroll(self.region.start, 1); }
         self.term.linefeed();
         if scrolls { self.shift(self.region.start, -1); }
     }
 
     fn newline(&mut self) {
         let scrolls = self.at_scroll_bottom();
+        self.observe_line(true);
+        if scrolls { self.archive_scroll(self.region.start, 1); }
         self.term.newline();
         if scrolls { self.shift(self.region.start, -1); }
     }
 
     fn scroll_up(&mut self, count: usize) {
-        self.term.scroll_up(count);
+        self.observe_line(true);
         let count = count.min((self.region.end - self.region.start) as usize);
+        self.archive_scroll(self.region.start, count);
+        self.term.scroll_up(count);
         self.shift(self.region.start, -(count as i32));
     }
 
@@ -143,6 +234,7 @@ impl Handler for HandlerWithMarks<'_> {
 
     fn delete_lines(&mut self, count: usize) {
         let from = self.term.grid().cursor.point.line.0;
+        if self.region.contains(&from) { self.archive_scroll(from, count.min((self.region.end - from) as usize)); }
         self.term.delete_lines(count);
         if self.region.contains(&from) {
             self.shift(from, -(count.min((self.region.end - from) as usize) as i32));
@@ -150,9 +242,11 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn clear_screen(&mut self, mode: ClearMode) {
+        self.observe_line(true);
+        if matches!(mode, ClearMode::All | ClearMode::Saved) { self.graphics.clear(self.term.mode().contains(TermMode::ALT_SCREEN)); }
         let primary = self.tracking();
         let rows = self.term.screen_lines() as i32;
-        let scrolled = if primary && matches!(mode, ClearMode::All) {
+        let scrolled = if (primary || self.archive.enabled()) && matches!(mode, ClearMode::All) {
             let grid = self.term.grid();
             let mut cells = grid.iter_from(Point::new(Line(rows - 1), Column(self.term.columns())));
             while let Some(cell) = cells.prev() {
@@ -163,6 +257,8 @@ impl Handler for HandlerWithMarks<'_> {
             0
         };
         let clears_history = matches!(mode, ClearMode::Saved);
+        self.archive_scroll(0, scrolled.max(0) as usize);
+        if clears_history { self.archive.clear(); }
         self.term.clear_screen(mode);
         if primary {
             self.marks.shift(0..rows, -scrolled, self.term.history_size(), rows);
@@ -171,7 +267,14 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn reset_state(&mut self) {
+        self.observe_line(true);
+        if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
+        *self.rewind = Default::default();
+        self.archive.clear();
+        self.graphics.clear(false);
+        self.graphics.clear(true);
         self.term.reset_state();
+        *self.keyboard = Default::default();
         self.marks.reset();
         *self.region = 0..self.term.screen_lines() as i32;
     }
@@ -186,37 +289,78 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn set_private_mode(&mut self, mode: PrivateMode) {
+        if let Some(trace) = &mut self.inspection { trace.event(format!("set {mode:?}")); }
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.term.set_private_mode(mode);
+        if alt != self.term.mode().contains(TermMode::ALT_SCREEN) {
+            if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
+        }
         self.column_mode(mode);
     }
 
     fn unset_private_mode(&mut self, mode: PrivateMode) {
         let old_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if let Some(trace) = &mut self.inspection { trace.event(format!("reset {mode:?}")); }
         self.term.unset_private_mode(mode);
         if old_alt && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.graphics.clear(true);
+            *self.rewind = Default::default();
+            if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
             self.marks.leave_alt(self.term);
         }
         self.column_mode(mode);
     }
 
+    fn set_mode(&mut self, mode: Mode) {
+        if let Some(trace) = &mut self.inspection { trace.event(format!("set {mode:?}")); }
+        self.term.set_mode(mode);
+    }
+
+    fn unset_mode(&mut self, mode: Mode) {
+        if let Some(trace) = &mut self.inspection { trace.event(format!("reset {mode:?}")); }
+        self.term.unset_mode(mode);
+    }
+
+    fn identify_terminal(&mut self, intermediate: Option<char>) {
+        if intermediate.is_none() && self.graphics.cap != 0 {
+            if !self.listener.replaying.load(Ordering::Relaxed) { (self.listener.sink)(VtEvent::Write(b"\x1b[?6;4c".to_vec())); }
+        } else { self.term.identify_terminal(intermediate); }
+    }
+
+    fn bell(&mut self) {
+        if let Some(trace) = &mut self.inspection { trace.event("bell".into()); }
+        self.term.bell();
+    }
+
+    fn clipboard_store(&mut self, clipboard: u8, data: &[u8]) {
+        if let Some(trace) = &mut self.inspection { trace.event("clipboard write".into()); }
+        self.term.clipboard_store(clipboard, data);
+    }
+
+    fn clipboard_load(&mut self, clipboard: u8, terminator: &str) {
+        if let Some(trace) = &mut self.inspection { trace.event("clipboard read".into()); }
+        self.term.clipboard_load(clipboard, terminator);
+    }
+
+    fn goto(&mut self, line: i32, col: usize) { self.observe_line(true); self.term.goto(line, col); }
+    fn goto_line(&mut self, line: i32) { self.observe_line(true); self.term.goto_line(line); }
+    fn move_up(&mut self, count: usize) { self.observe_line(true); self.term.move_up(count); }
+    fn move_down(&mut self, count: usize) { self.observe_line(true); self.term.move_down(count); }
+    fn move_up_and_cr(&mut self, count: usize) { self.observe_line(true); self.term.move_up_and_cr(count); }
+    fn move_down_and_cr(&mut self, count: usize) { self.observe_line(true); self.term.move_down_and_cr(count); }
+    fn restore_cursor_position(&mut self) { self.observe_line(true); self.term.restore_cursor_position(); }
+
     forward! {
         set_cursor_style(style: Option<CursorStyle>);
         set_cursor_shape(shape: CursorShape);
-        goto(line: i32, col: usize);
-        goto_line(line: i32);
         goto_col(col: usize);
         insert_blank(count: usize);
-        move_up(count: usize);
-        move_down(count: usize);
-        identify_terminal(intermediate: Option<char>);
+
         device_status(status: usize);
         move_forward(count: usize);
         move_backward(count: usize);
-        move_down_and_cr(count: usize);
-        move_up_and_cr(count: usize);
         backspace();
         carriage_return();
-        bell();
         substitute();
         set_horizontal_tabstop();
         erase_chars(count: usize);
@@ -224,13 +368,10 @@ impl Handler for HandlerWithMarks<'_> {
         move_backward_tabs(count: u16);
         move_forward_tabs(count: u16);
         save_cursor_position();
-        restore_cursor_position();
         clear_line(mode: LineClearMode);
         clear_tabs(mode: TabulationClearMode);
         set_tabs(interval: u16);
         terminal_attribute(attr: Attr);
-        set_mode(mode: Mode);
-        unset_mode(mode: Mode);
         report_mode(mode: Mode);
         report_private_mode(mode: PrivateMode);
         set_keypad_application_mode();
@@ -240,8 +381,6 @@ impl Handler for HandlerWithMarks<'_> {
         set_color(index: usize, rgb: Rgb);
         dynamic_color_sequence(prefix: String, index: usize, terminator: &str);
         reset_color(index: usize);
-        clipboard_store(clipboard: u8, data: &[u8]);
-        clipboard_load(clipboard: u8, terminator: &str);
         decaln();
         push_title();
         pop_title();
@@ -250,9 +389,6 @@ impl Handler for HandlerWithMarks<'_> {
         set_hyperlink(link: Option<Hyperlink>);
         set_mouse_cursor_icon(icon: CursorIcon);
         report_keyboard_mode();
-        push_keyboard_mode(mode: KeyboardModes);
-        pop_keyboard_modes(count: u16);
-        set_keyboard_mode(mode: KeyboardModes, behavior: KeyboardModesApplyBehavior);
         set_modify_other_keys(mode: ModifyOtherKeys);
         report_modify_other_keys();
         set_scp(path: ScpCharPath, update: ScpUpdateMode);

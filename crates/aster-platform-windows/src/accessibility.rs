@@ -87,7 +87,13 @@ impl Accessibility {
             }
             if let Ok(element) = self.state.element(id) {
                 unsafe {
-                    if event == UIA_StructureChangedEventId {
+                    if event == UIA_NotificationEventId {
+                        let announcement = self.state.lock().tree.announcement.clone();
+                        if let Some((_, _, text)) = announcement.filter(|(_, node, _)| *node == id) {
+                            let _ = UiaRaiseNotificationEvent(&element, NotificationKind_Other, NotificationProcessing_CurrentThenMostRecent,
+                                &windows::core::BSTR::from(text.as_str()), &windows::core::BSTR::from("aster.terminal.output"));
+                        }
+                    } else if event == UIA_StructureChangedEventId {
                         let _ = UiaRaiseStructureChangedEvent(
                             &element,
                             StructureChangeType_ChildrenInvalidated,
@@ -119,7 +125,7 @@ struct PendingAction {
 
 impl PendingAction {
     fn is_current(&self, tree: &Tree) -> bool {
-        if let (Action::SelectText { node, .. }, Some(document)) = (self.action, &self.document) {
+        if let (Action::SelectText { node, .. } | Action::RevealText { node, .. }, Some(document)) = (self.action, &self.document) {
             return node_text(tree, node) == node_text(document, node);
         }
         true
@@ -150,6 +156,7 @@ impl State {
                     text: None,
                 }],
                 focus: None,
+                announcement: None,
             }),
             events: Vec::new(),
             actions: VecDeque::new(),
@@ -189,6 +196,9 @@ impl State {
             if let Some(focus) = tree.focus {
                 push(focus, UIA_AutomationFocusChangedEventId);
             }
+        }
+        if let Some((_, id, _)) = tree.announcement.as_ref().filter(|a| Some(*a) != old.announcement.as_ref()) {
+            push(*id, UIA_NotificationEventId);
         }
         for node in &tree.nodes {
             let previous = old.node(node.id);
@@ -260,14 +270,14 @@ impl State {
         let hwnd = snapshot.hwnd.ok_or_else(unavailable)?;
         let id = match pending.action {
             Action::Focus(id) | Action::Invoke(id) | Action::SelectItem(id) => id,
-            Action::SelectText { node, .. } => node,
+            Action::SelectText { node, .. } | Action::RevealText { node, .. } => node,
         };
         let node = snapshot.tree.node(id).ok_or_else(unavailable)?;
         let supported = match pending.action {
             Action::Focus(_) => node.focusable || id == ROOT,
             Action::Invoke(_) => node.invokable,
             Action::SelectItem(_) => is_selection_item(node.role),
-            Action::SelectText { .. } => node.role == Role::Terminal && node.text.is_some(),
+            Action::SelectText { .. } | Action::RevealText { .. } => node.role == Role::Terminal && node.text.is_some(),
         };
         if !supported {
             return Err(invalid_operation());

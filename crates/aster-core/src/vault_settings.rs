@@ -22,6 +22,7 @@ pub enum VaultReply {
 pub(crate) enum AfterUnlock {
     #[default]
     Close,
+    TypeSecret(crate::panes::PaneId),
     Change,
     Erase,
 }
@@ -43,6 +44,7 @@ pub(crate) enum DialogKind {
     Startup,
     Authorize,
     Protect(bool),
+    SyncToken(String),
 }
 
 #[derive(Clone, PartialEq)]
@@ -84,6 +86,7 @@ impl DialogKind {
             Self::Import => t("Import key file"),
             Self::Startup => t("Unlock encrypted config"),
             Self::Authorize => t("Authorize vault access"),
+            Self::SyncToken(_) => t("Set HTTPS sync token"),
             Self::Protect(true) => t("Encrypt the entire config"),
             Self::Protect(false) => t("Decrypt the config"),
         }
@@ -94,7 +97,7 @@ impl DialogKind {
             Self::Create | Self::Unlock(_) | Self::Startup | Self::Authorize | Self::Protect(_) => &["Master passphrase"],
             Self::Change => &["Current passphrase", "New passphrase"],
             Self::Rename(_) => &["Secret label"],
-            Self::Replace(_) => &["New secret value"],
+            Self::SyncToken(_) | Self::Replace(_) => &["New secret value"],
             Self::Export(_) => &["Export file path"],
             Self::Import => &["Secret label", "Key file path"],
             _ => &[],
@@ -102,7 +105,7 @@ impl DialogKind {
     }
 
     pub fn sensitive(&self) -> bool {
-        matches!(self, Self::Create | Self::Unlock(_) | Self::Startup | Self::Protect(_) | Self::Change | Self::Replace(_))
+        matches!(self, Self::Create | Self::Unlock(_) | Self::Startup | Self::Protect(_) | Self::Change | Self::Replace(_) | Self::SyncToken(_))
     }
 
     pub fn entry(&self) -> Option<&VaultEntry> {
@@ -240,6 +243,7 @@ pub(crate) fn vault_layout(area: Rect, scale: f32, dialog: &VaultDialog, unlocke
 
 impl App {
     pub fn vault_request_id(&self) -> u64 {
+        if let Some(d) = self.vault_prompt.as_ref().filter(|d| matches!(d.kind, DialogKind::Unlock(AfterUnlock::TypeSecret(_)))) { return d.request; }
         self.settings.as_ref().and_then(|page| page.vault_dialog.as_ref()).map_or(self.vault_input_id, |dialog| dialog.request)
     }
 
@@ -275,6 +279,19 @@ impl App {
     }
 
     pub fn vault_reply(&mut self, request: u64, result: Result<VaultReply, VaultIssue>) {
+        if let Some(dialog) = self.vault_prompt.as_mut().filter(|d| d.waiting && d.request == request) {
+            if let DialogKind::Unlock(AfterUnlock::TypeSecret(pane)) = dialog.kind {
+                match result {
+                    Ok(VaultReply::Applied) => {
+                        self.dismiss_config_unlock();
+                        if self.focused_pane() == Some(pane) && self.vault.unlocked { self.open_overlay(crate::overlay::OverlayKind::TypeSecret(pane)); }
+                    }
+                    Err(issue) => { dialog.issue = Some(issue); dialog.waiting = false; self.dirty = true; }
+                    Ok(VaultReply::Value(_)) => {}
+                }
+                return;
+            }
+        }
         let Some(page) = self.settings.as_mut() else { return };
         let Some(dialog) = page.vault_dialog.as_mut().filter(|dialog| dialog.waiting && dialog.request == request) else { return };
         dialog.waiting = false;
@@ -326,6 +343,13 @@ impl App {
             return;
         }        let field = |i: usize| dialog.fields[i].clone();
         let effect = match &dialog.kind {
+            DialogKind::SyncToken(url) => {
+                let url = url.clone();
+                let token = std::mem::take(&mut dialog.fields[0]);
+                page.vault_dialog = None;
+                self.push(Effect::SetSyncToken { url, token });
+                return;
+            }
             DialogKind::Create => Effect::VaultCreate { passphrase: field(0) },
             DialogKind::Unlock(_) => Effect::VaultUnlock { passphrase: field(0) },
             DialogKind::Change => Effect::VaultChange { old: field(0), new: field(1) },
@@ -441,6 +465,46 @@ impl App {
         self.set_config_encrypted(true);
     }
 
+    pub(crate) fn start_type_secret(&mut self) {
+        self.type_secret_request = None;
+        let Some(pane) = self.focused_pane().filter(|id| self.panes.get(id).is_some_and(|p| p.exited.is_none() && !p.profile.viewer)) else { return };
+        if !self.vault.configured { return self.output_notice(VaultIssue::NotConfigured.message()); }
+        if self.vault.unlocked {
+            self.open_overlay(crate::overlay::OverlayKind::TypeSecret(pane));
+        } else {
+            self.vault_input_id = self.vault_input_id.wrapping_add(1);
+            self.vault_prompt = Some(VaultDialog::new(DialogKind::Unlock(AfterUnlock::TypeSecret(pane)), false, self.clock()));
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn secret_picks(&self) -> Vec<crate::overlay::Pick> {
+        self.vault.entries.iter().map(|e| crate::overlay::Pick {
+            label: e.label.clone(), hint: e.kind_label().into(), value: format!("{}\0{}", e.kind, e.key), ..Default::default()
+        }).collect()
+    }
+
+    pub(crate) fn choose_type_secret(&mut self, pane: crate::panes::PaneId, value: &str, enter: bool) {
+        self.overlay = None;
+        self.dirty = true;
+        if self.focused_pane() != Some(pane) || !self.vault.unlocked { return; }
+        let Some((kind, key)) = value.split_once('\0') else { return };
+        let Some(entry) = self.vault.entries.iter().find(|e| e.kind == kind && e.key == key).cloned() else { return };
+        self.vault_input_id = self.vault_input_id.wrapping_add(1);
+        self.type_secret_request = Some((pane, self.vault_input_id));
+        self.push(Effect::TypeSecret { pane, entry, enter, request: self.vault_input_id });
+    }
+
+    pub fn accept_type_secret(&mut self, pane: crate::panes::PaneId, request: u64) -> bool {
+        if self.type_secret_request != Some((pane, request)) { return false; }
+        self.type_secret_request = None;
+        self.focused_pane() == Some(pane) && self.panes.get(&pane).is_some_and(|p| p.exited.is_none() && !p.profile.viewer)
+    }
+
+    pub fn secret_input_error(&mut self, issue: Option<VaultIssue>) {
+        self.output_notice(issue.map_or_else(|| t("This session cannot accept protected input"), VaultIssue::message));
+    }
+
     pub fn prompt_vault_access(&mut self, issue: Option<VaultIssue>) {
         self.vault_input_id = self.vault_input_id.wrapping_add(1);
         let mut dialog = VaultDialog::new(DialogKind::Authorize, false, self.clock());
@@ -487,6 +551,12 @@ impl App {
         dialog.revealed = false;
         dialog.issue = None;
         let passphrase = std::mem::take(&mut dialog.fields[0]);
+        if matches!(dialog.kind, DialogKind::Unlock(AfterUnlock::TypeSecret(_))) {
+            self.vault_input_id = self.vault_input_id.wrapping_add(1);
+            dialog.request = self.vault_input_id;
+            self.push(Effect::VaultUnlock { passphrase });
+            return;
+        }
         if dialog.kind == DialogKind::Authorize {
             self.dismiss_config_unlock();
             self.push(Effect::VaultAccessInput(Some(passphrase)));
@@ -497,6 +567,10 @@ impl App {
     }
 
     fn cancel_config_password(&mut self) {
+        if self.vault_prompt.as_ref().is_some_and(|d| matches!(d.kind, DialogKind::Unlock(AfterUnlock::TypeSecret(_)))) {
+            self.dismiss_config_unlock();
+            return;
+        }
         let action = if self.vault_prompt.as_ref().is_some_and(|dialog| dialog.kind == DialogKind::Authorize) {
             Effect::VaultAccessInput(None)
         } else {

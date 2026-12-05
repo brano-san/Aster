@@ -36,6 +36,8 @@ pub struct ProfileDefaults {
     pub on_exit: Option<OnExit>,
     pub ssh_options: Option<SshOptions>,
     pub admin: Option<bool>,
+    #[serde(rename = "shell-integration", skip_serializing_if = "Option::is_none")]
+    pub shell_integration: Option<bool>,
     pub ssh: Option<String>,
     pub socket: Option<String>,
     pub serial: Option<aster_proto::serial::Defaults>,
@@ -127,6 +129,7 @@ fn inherit_ssh(options: &mut SshOptions, defaults: &SshOptions) {
         options.inherit_forwards = defaults.inherit_forwards;
     }
     fill(&mut options.forward_agent, &defaults.forward_agent);
+    fill(&mut options.remote_session, &defaults.remote_session);
     fill(&mut options.reuse_session, &defaults.reuse_session);
     fill(&mut options.user, &defaults.user);
     fill(&mut options.port, &defaults.port);
@@ -168,6 +171,10 @@ pub struct Profile {
     pub hidden: bool,
     pub command: String,
     pub args: Vec<String>,
+    #[serde(rename = "quick-select-patterns", skip_serializing_if = "Vec::is_empty")]
+    pub quick_select_patterns: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<crate::highlights::HighlightRule>,
     pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
     pub icon: Option<String>,
@@ -200,6 +207,8 @@ pub struct Profile {
     pub elevated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin: Option<bool>,
+    #[serde(rename = "shell-integration", skip_serializing_if = "Option::is_none")]
+    pub shell_integration: Option<bool>,
     #[serde(skip)]
     pub hold: bool,
     #[serde(skip)]
@@ -244,6 +253,7 @@ impl Profile {
 
     fn inherit(&mut self, defaults: &ProfileDefaults) {
         fill(&mut self.admin, &defaults.admin);
+        fill(&mut self.shell_integration, &defaults.shell_integration);
         for (target, fallback) in [(&mut self.ssh, &defaults.ssh), (&mut self.socket, &defaults.socket)] {
             if target.as_deref() == Some("") && fallback.is_some() { target.clone_from(fallback); }
         }

@@ -20,6 +20,17 @@ provider = true
 "#;
 
 #[test]
+fn explicit_permissions_are_distinct_from_legacy_and_unknown_names_fail() {
+    let m = Manifest::parse(MANIFEST).unwrap();
+    assert!(m.permissions.is_none());
+    assert!(!m.requested().contains(&Permission::PaneOutput));
+    let declared = Manifest::parse(&format!("permissions=['pane.output','profiles.list']\n{MANIFEST}")).unwrap();
+    assert_eq!(declared.requested(), [Permission::PaneOutput, Permission::ProfilesList].into_iter().collect());
+    assert!(Manifest::parse(&format!("permissions=[]\n{MANIFEST}")).unwrap().requested().is_empty());
+    assert!(Manifest::parse(&format!("permissions=['unknown']\n{MANIFEST}")).is_err());
+}
+
+#[test]
 fn parses_process_and_contributions() {
     let manifest = Manifest::parse(MANIFEST).unwrap();
     assert_eq!(manifest.command.as_deref(), Some("bin/hello.exe"));

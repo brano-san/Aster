@@ -1,0 +1,26 @@
+use super::*;
+use crate::config::Config;
+use crate::keymap::Action;
+use crate::profile::Profile;
+use std::sync::Arc;
+
+#[test]
+fn session_manager_preserves_detached_ids_and_requires_explicit_kill_confirmation() {
+    let mut a = App::new(Config::default(), vec![Profile::new("one", "Shell", "shell", &[])], true, None, Arc::new(|| {}));
+    a.open_default_tab();
+    a.run(Action::SessionManager);
+    let req = a.take_effects().into_iter().find_map(|e| match e { Effect::ManagedSessions { request, kill: None } => Some(request), _ => None }).unwrap();
+    a.managed_sessions(req, Ok(vec![Detached { id: 64, title: "Shell".into(), cwd: "folder".into() }]));
+    a.choose(OverlayKind::Sessions, "h:64".into());
+    a.choose(OverlayKind::SessionActions, "kill".into());
+    assert_eq!(a.overlay.as_ref().unwrap().kind, OverlayKind::KillSession);
+    assert_eq!(a.overlay.as_ref().unwrap().selected_value().as_deref(), Some("cancel"));
+    a.close_overlay();
+    assert!(a.take_effects().is_empty());
+    a.choose(OverlayKind::Sessions, "h:64".into());
+    a.choose(OverlayKind::SessionActions, "resume".into());
+    let pane = a.focused_pane().unwrap();
+    assert_eq!(a.take_managed_resume(pane), Some(64));
+    assert_eq!(a.take_managed_resume(pane), None);
+    assert_eq!(a.panes[&pane].pending.as_ref().unwrap().cwd.as_deref(), Some("folder"));
+}

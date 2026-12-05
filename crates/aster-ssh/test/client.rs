@@ -50,11 +50,44 @@ async fn cancelled_handshake_releases_the_unanswered_host_key_prompt() {
 }
 
 #[test]
+fn remote_session_names_are_stable_shell_safe_and_distinguish_profile_ids() {
+    use aster_proto::ssh::remote_session_command;
+    assert_eq!(remote_session_command("office-2"),"tmux -CC new-session -A -s aster-office-2");
+    assert_ne!(remote_session_command("a:b"),remote_session_command("a_3ab"));
+    let cmd = remote_session_command("custom:Б'dev");
+    assert!(cmd.split_ascii_whitespace().last().unwrap().bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'_'|b'-')));
+}
+
+#[test]
 fn remembered_cwd_is_a_single_shell_argument() {
     assert_eq!(login_shell_in(Some("/src/it's $(odd)")), Some(r#"cd '/src/it'\''s $(odd)' && exec "$SHELL" -l"#.into()));
     assert_eq!(login_shell_in(Some("/tmp\0/other")), None);
     assert_eq!(login_shell_in(Some("-")), None);
     assert_eq!(login_shell_in(None), None);
+}
+
+#[test]
+fn session_info_uses_an_independent_channel_and_keeps_the_shell_live() {
+    let (port, _) = serve();
+    let mut pane = connect_to(port, temp_ssh_dir());
+    pane.wait_for("(yes/no)? ");
+    pane.send("yes\r");
+    pane.wait_for("password: ");
+    pane.send("secret\r");
+    pane.wait_for("welcome");
+    pane.conn.input.send(Input::RemoteShell(aster_proto::remote_shell::Command::SessionInfo)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let SshEvent::RemoteShell(result) = pane.conn.events.recv_deadline(deadline).unwrap() {
+            assert_eq!(result, aster_proto::remote_shell::Report::SessionInfo("system information\n".into()));
+            break;
+        }
+    }
+    pane.send("still live\r");
+    pane.wait_for("got:still live");
+    assert!(!pane.seen.contains("system information"));
+    pane.send("exit\r");
+    assert_eq!(pane.exit(), 7);
 }
 
 #[tokio::test]

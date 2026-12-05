@@ -589,6 +589,9 @@ fn change_events(window: WindowId, old: Option<&Snapshot>, new: Option<&Snapshot
             });
         }
     }
+    if let Some((_, id, text)) = new.and_then(|s| s.tree.announcement.as_ref()).filter(|a| Some(*a) != old.and_then(|s| s.tree.announcement.as_ref())) {
+        events.push(Change { object: object(*id), member: "Announcement", detail: "", first: 1, data: Payload::Text(text.clone()) });
+    }
     if let (Some(old), Some(new)) = (old, new) {
         for node in &new.tree.nodes {
             let Some(before) = old.tree.node(node.id) else {

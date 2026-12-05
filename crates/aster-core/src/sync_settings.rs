@@ -5,7 +5,7 @@ use crate::settings::{InlineEdit, Row as SettingRow, SettingsPage, PAGES, SYNC};
 use crate::sync::{self, Backend, Entry, Operation, Part, Status};
 use aster_gfx::render::Rect;
 
-pub(crate) const BACKENDS: &[(&str, &str)] = &[("off", "Off"), ("folder", "Folder"), ("git", "Git")];
+pub(crate) const BACKENDS: &[(&str, &str)] = &[("off", "Off"), ("folder", "Folder"), ("git", "Git"), ("https", "HTTPS")];
 
 pub(crate) fn part(key: &str) -> Option<Part> {
     Some(match key.strip_prefix("sync.parts.")? {
@@ -31,6 +31,7 @@ impl Page {
     pub fn setting_visible(&self, key: &str) -> bool {
         match key {
             "sync.backend" | "info.sync-status" => true,
+            "sync.url" => self.backend == Backend::Https,
             "sync.folder" => self.backend == Backend::Folder,
             "sync.repository" => self.backend == Backend::Git,
             _ => self.backend != Backend::Off,
@@ -39,6 +40,7 @@ impl Page {
 
     pub fn row(&self, index: usize) -> Option<Row> {
         if !self.ready { return None; }
+        if self.backend == Backend::Https { return (index == 0).then_some(Row::Https); }
         match index {
             0 => Some(Row::Store),
             1 => Some(Row::New),
@@ -55,6 +57,7 @@ impl Page {
 
     pub fn labels(&self, row: Row) -> (String, String) {
         match row {
+            Row::Https => (t("HTTPS configuration").into(), t("Credentials are stored by the operating system").into()),
             Row::Store => (t("Stored configurations").into(), if self.entries.is_empty() { t("No snapshots to display").into() } else { String::new() }),
             Row::New => (t("New configuration snapshot").into(), t("Save the selected parts under a new name").into()),
             Row::Entry(index) => {
@@ -69,14 +72,15 @@ impl Page {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Row { Store, New, Entry(usize) }
+pub(crate) enum Row { Store, Https, New, Entry(usize) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Button { Refresh, New, Download, Upload, AskDelete, Delete, Cancel }
+pub(crate) enum Button { Token, Refresh, New, Download, Upload, AskDelete, Delete, Cancel }
 
 impl Button {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Token => t("Set token"),
             Self::Refresh => t("Refresh"),
             Self::New => t("Upload as new"),
             Self::Download => t("Download"),
@@ -91,6 +95,7 @@ impl Button {
 impl Row {
     pub fn buttons(self, confirming: bool, editing: bool) -> &'static [Button] {
         match self {
+            Self::Https => &[Button::Download, Button::Upload, Button::Token],
             Self::Store => &[Button::Refresh],
             Self::New if editing => &[Button::Upload],
             Self::New => &[Button::New],
@@ -102,7 +107,7 @@ impl Row {
     pub fn stacked(self, width: f32, scale: f32) -> bool {
         match self {
             Self::Store => width < 330.0 * scale,
-            Self::New | Self::Entry(_) => width < 560.0 * scale,
+            Self::Https | Self::New | Self::Entry(_) => width < 560.0 * scale,
         }
     }
 
@@ -115,7 +120,7 @@ impl Row {
         let limit = match self {
             Self::Store => 140.0,
             Self::New => 335.0,
-            Self::Entry(_) => 318.0,
+            Self::Https | Self::Entry(_) => 318.0,
         };
         let w = (limit * scale).min(row.w * 0.56).round();
         Rect::new(row.right() - pad - w, row.y + ((row.h - h) / 2.0).round(), w, h)
@@ -134,7 +139,26 @@ pub(crate) fn button_rects(control: Rect, scale: f32, count: usize, editing: boo
 }
 
 impl App {
+    pub(crate) fn https_conflict_choices(&self) -> Vec<crate::overlay::Pick> {
+        [(t("Keep local configuration"), "local"), (t("Take remote configuration"), "remote")].into_iter()
+            .map(|(label, value)| crate::overlay::Pick { label: label.into(), value: value.into(), ..Default::default() }).collect()
+    }
+
+    pub(crate) fn resolve_https_conflict(&mut self, value: &str) {
+        let Status::Error(sync::Issue::HttpConflict(tag)) = &self.sync_view.status else { return };
+        let op = if value == "local" { Operation::KeepLocal(tag.clone()) } else { Operation::Download(self.config.sync.name.clone()) };
+        self.request_sync(op);
+    }
+
+    pub fn sync_token_saved(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => { self.toast(t("Sync token updated").into(), crate::app::TOAST); self.request_sync(Operation::List); }
+            Err(error) => { self.sync_view.status = Status::Error(sync::Issue::Io(error)); self.dirty = true; }
+        }
+    }
+
     pub(crate) fn sync_settings_changed(&mut self) {
+        if self.overlay.as_ref().is_some_and(|o| o.kind == crate::overlay::OverlayKind::HttpsConflict) { self.overlay = None; }
         self.sync_view.entries.clear();
         self.sync_view.status = Status::Idle;
         self.sync_view.conflict = None;
@@ -180,6 +204,9 @@ impl App {
             Status::Idle if self.config.sync.last_synced > 0 => synced_at(self.config.sync.last_synced),
             Status::Idle => t("Ready to sync").into(),
         };
+        let status = if self.config.sync.backend == Backend::Https { match &self.sync_view.status {
+            Status::Error(_) => format!("⚠ {status}"), Status::Synced(_) => format!("✓ {status}"), _ => status,
+        }} else { status };
         if let Some(name) = &self.sync_view.conflict {
             format!("{status} · {}", tf("Remote settings applied. Local settings saved as {name}.", &[("name", name)]))
         } else if !self.sync_view.git_conflicts.is_empty() {
@@ -263,6 +290,9 @@ impl App {
         if self.sync_view.status == Status::Syncing { return; }
         let Some(page) = self.settings.as_mut() else { return };
         let request = match (row, button) {
+            (Row::Https, Button::Download) => Operation::Download(self.config.sync.name.clone()),
+            (Row::Https, Button::Upload) => Operation::Upload { name: self.config.sync.name.clone(), new: false },
+            (Row::Https, Button::Token) => { self.open_vault_dialog(crate::vault_settings::DialogKind::SyncToken(self.config.sync.url.clone())); return; }
             (Row::New, Button::New) => {
                 page.editing = Some(InlineEdit::Setting(String::new()));
                 page.notice = None;

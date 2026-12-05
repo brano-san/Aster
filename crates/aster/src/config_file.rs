@@ -27,7 +27,7 @@ fn lock_config(path: &Path) -> io::Result<fs::File> {
     lock(&path)
 }
 
-pub fn read_initial(path: &Path) -> io::Result<String> {
+pub fn read_initial(path: &Path) -> io::Result<(String, bool)> {
     match fs::read_to_string(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if let Some(dir) = path.parent() {
@@ -38,12 +38,12 @@ pub fn read_initial(path: &Path) -> io::Result<String> {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let config = Config::default();
                     write_config(path, &config, None, None)?;
-                    Ok(config.to_text())
+                    Ok((config.to_text(), true))
                 }
-                result => result,
+                result => result.map(|text| (text, false)),
             }
         }
-        result => result,
+        result => result.map(|text| (text, false)),
     }
 }
 
@@ -310,7 +310,7 @@ fn write_document(path: &Path, text: &str, cipher: Option<&ConfigCipher>, expect
     }
 }
 
-fn write_text(path: &Path, text: &str, expected: Option<Option<&str>>) -> io::Result<()> {
+pub(crate) fn write_text(path: &Path, text: &str, expected: Option<Option<&str>>) -> io::Result<()> {
     let target = match path.canonicalize() {
         Ok(target) => target,
         Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),

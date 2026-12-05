@@ -1,4 +1,5 @@
-use crate::app::{App, TOAST};
+use crate::app::{App, Effect, TOAST};
+use crate::config::Config;
 use crate::i18n::{t, tf};
 use crate::notices::Toast;
 use crate::overlay::{OverlayKind, Pick};
@@ -22,15 +23,23 @@ pub struct SnapshotTab {
 #[serde(rename_all = "kebab-case")]
 pub struct WindowSnapshot {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<SnapshotTab>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SnapshotWindow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotWindow {
     pub tabs: Vec<SnapshotTab>,
 }
 
 impl App {
-    pub(crate) fn ask_snapshot_name(&mut self) {
-        if self.tabs.is_empty() {
+    pub(crate) fn ask_snapshot_name(&mut self, all: bool) {
+        if !all && self.tabs.is_empty() {
             return;
         }
-        self.open_overlay(OverlayKind::SnapshotName);
+        self.open_overlay(if all { OverlayKind::AllWindowsSnapshotName } else { OverlayKind::SnapshotName });
     }
 
     pub(crate) fn save_snapshot(&mut self, name: &str) {
@@ -42,33 +51,53 @@ impl App {
             return self.warn_read_only_config();
         }
         self.overlay = None;
+        let (config, snapshot) = self.build_window_snapshot(name, None);
+        if !snapshot.tabs.is_empty() { self.store_snapshot(config, snapshot); }
+    }
+
+    pub fn build_window_snapshot(&self, name: &str, others: Option<Vec<&App>>) -> (Config, WindowSnapshot) {
         let mut config = self.config.clone();
         let base = format!("snapshot:{}", name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "-"));
         config.profiles.retain(|p| !(p.hidden && p.id.starts_with(&format!("{base}/"))));
-        let roots: Vec<_> = self.tabs.iter().filter(|tab| tab.root.panes().iter().any(|id| self.panes.get(id).is_some_and(|p| !p.profile.private && !p.profile.hold))).map(|tab| (tab.root.clone(), tab.title.clone())).collect();
-        let mut tabs = Vec::new();
-        for (index, (root, title)) in roots.iter().enumerate() {
-            if let Some(layout) = self.capture_layout(root, &format!("{base}/tab-{index}"), &mut config) {
-                tabs.push(SnapshotTab { title: title.clone(), layout });
+        let mut snapshot = WindowSnapshot { name: name.to_owned(), tabs: Vec::new(), windows: Vec::new() };
+        if let Some(others) = others {
+            for (i, app) in std::iter::once(self).chain(others).enumerate() {
+                let tabs = app.snapshot_tabs(app.all_tabs(), &format!("{base}/window-{i}"), &mut config);
+                snapshot.windows.push(SnapshotWindow { tabs });
             }
+        } else {
+            snapshot.tabs = self.snapshot_tabs(self.tabs.iter(), &base, &mut config);
         }
-        if tabs.is_empty() {
-            return;
-        }
-        let count = tabs.len();
-        let snapshot = WindowSnapshot { name: name.to_owned(), tabs };
-        match config.snapshots.iter_mut().find(|s| s.name.eq_ignore_ascii_case(name)) {
+        (config, snapshot)
+    }
+
+    fn snapshot_tabs<'a>(&self, tabs: impl Iterator<Item = &'a crate::app::Tab>, base: &str, config: &mut Config) -> Vec<SnapshotTab> {
+        tabs.enumerate().filter_map(|(i, tab)| {
+            let mut root = tab.root.clone();
+            for id in tab.root.panes() {
+                if !self.panes.get(&id).is_some_and(|p| !p.profile.private && !p.profile.hold) && !root.remove(id) { return None; }
+            }
+            let layout = self.capture_layout(&root, &format!("{base}/tab-{i}"), config)?;
+            Some(SnapshotTab { title: tab.title.clone(), layout })
+        }).collect()
+    }
+
+    pub fn store_snapshot(&mut self, mut config: Config, snapshot: WindowSnapshot) {
+        if self.config.read_only() { return self.warn_read_only_config(); }
+        let name = snapshot.name.clone();
+        let count = snapshot.tabs.len() + snapshot.windows.iter().map(|w| w.tabs.len()).sum::<usize>();
+        match config.snapshots.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&name)) {
             Some(existing) => *existing = snapshot,
             None => config.snapshots.push(snapshot),
         }
         self.set_config(config);
         self.push_save_config();
-        self.snapshot_notice(tf("Saved {count} tabs as \u{201c}{name}\u{201d}", &[("count", &count.to_string()), ("name", name)]));
+        self.snapshot_notice(tf("Saved {count} tabs as \u{201c}{name}\u{201d}", &[("count", &count.to_string()), ("name", &name)]));
     }
 
     pub(crate) fn snapshot_picks(&self) -> impl Iterator<Item = Pick> + '_ {
         self.config.snapshots.iter().enumerate().flat_map(|(index, s)| [
-            Pick { label: tf("Open window snapshot {name}", &[("name", &s.name)]), source_label: format!("Open window snapshot {}", s.name), hint: tf("{count} tabs", &[("count", &s.tabs.len().to_string())]), value: format!("{OPEN}{index}"), ..Pick::default() },
+            Pick { label: tf("Open window snapshot {name}", &[("name", &s.name)]), source_label: format!("Open window snapshot {}", s.name), hint: tf("{count} tabs", &[("count", &(s.tabs.len() + s.windows.iter().map(|w| w.tabs.len()).sum::<usize>()).to_string())]), value: format!("{OPEN}{index}"), ..Pick::default() },
             Pick { label: tf("Forget window snapshot {name}", &[("name", &s.name)]), source_label: format!("Forget window snapshot {}", s.name), value: format!("{FORGET}{index}"), ..Pick::default() },
         ])
     }
@@ -87,9 +116,20 @@ impl App {
 
     pub(crate) fn open_snapshot(&mut self, index: usize) {
         let Some(snapshot) = self.config.snapshots.get(index).cloned() else { return };
-        for tab in snapshot.tabs {
-            let name = tab.title.clone().unwrap_or_else(|| snapshot.name.clone());
-            let profile = Profile { id: format!("snapshot-tab:{index}"), name, layout: Some(tab.layout), ..Profile::default() };
+        if snapshot.windows.is_empty() {
+            self.open_snapshot_tabs(&snapshot.name, snapshot.tabs);
+        } else {
+            for window in snapshot.windows {
+                self.push(Effect::OpenSnapshotWindow(snapshot.name.clone(), window));
+            }
+        }
+    }
+
+    pub fn open_snapshot_tabs(&mut self, name: &str, tabs: Vec<SnapshotTab>) {
+        if tabs.is_empty() && self.tabs.is_empty() { self.open_default_tab(); }
+        for tab in tabs {
+            let name = tab.title.clone().unwrap_or_else(|| name.to_owned());
+            let profile = Profile { id: "snapshot-tab".into(), name, layout: Some(tab.layout), ..Profile::default() };
             self.insert_profile_tab(profile, None);
             if let Some(title) = tab.title {
                 self.tabs[self.active].title = Some(title);
@@ -100,7 +140,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn forget_snapshot(&mut self, index: usize) {
+    pub(crate) fn forget_snapshot(&mut self, index: usize) {
         if self.config.read_only() {
             return self.warn_read_only_config();
         }

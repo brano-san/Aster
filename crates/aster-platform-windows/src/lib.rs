@@ -15,6 +15,7 @@ mod reveal;
 mod instance;
 pub mod installer;
 mod jump_list;
+mod keyboard;
 mod monitors;
 mod notifications;
 mod process;
@@ -24,6 +25,7 @@ pub mod serial;
 mod dwrite;
 mod drop_target;
 mod shells;
+mod session_info;
 mod shell_link;
 mod shell_registry;
 mod shortcut;
@@ -84,6 +86,8 @@ impl Platform for Windows {
     type Renderer = D3dRenderer;
     type Text = DWriteText;
 
+    fn session_info() -> std::io::Result<aster_core::session_info::SystemInfo> { session_info::collect() }
+
     fn os_version() -> String {
         defterm_registration::os_version()
     }
@@ -104,6 +108,10 @@ impl Platform for Windows {
 
     fn text() -> Result<DWriteText, PlatformError> {
         DWriteText::new()
+    }
+
+    fn font_faces(family: &str) -> Vec<aster_platform::FontFace> {
+        dwrite::font_faces(family).unwrap_or_default()
     }
 
     fn font_families(monospace: bool) -> Vec<String> {
@@ -146,8 +154,19 @@ impl Platform for Windows {
     }
 
     fn child_processes(pid: u32) -> Vec<String> {
-        process::children(pid)
+        process::children(pid).into_iter().map(|(_, name)| name).collect()
     }
+
+    fn foreground_child(pid: u32) -> Option<(u32, String)> {
+        let mut children = process::children(pid);
+        if children.len() == 1 { children.pop() } else { None }
+    }
+
+    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: std::sync::mpsc::Sender<aster_platform::instance::Query>) -> Option<std::sync::mpsc::Receiver<String>> {
+        instance::listen_queries(wake, queries)
+    }
+
+    fn instance_query(message: &str) -> std::io::Result<String> { instance::query(message) }
 
     fn instance_listen(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>> {
         instance::listen(wake)
@@ -275,6 +294,10 @@ impl Platform for Windows {
         let bundled = root.join("System32").join("OpenSSH").join("ssh.exe");
         let found = Some(bundled).filter(|p| p.is_file()).or_else(|| std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join("ssh.exe")).find(|p| p.is_file()));
         found.map(|p| p.to_string_lossy().into_owned())
+    }
+
+    fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<aster_platform::http::Response, PlatformError> {
+        update::http_request(method, url, headers, body)
     }
 
     fn download(url: &str, out: &mut dyn std::io::Write, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError> {
