@@ -7,6 +7,7 @@ use crate::busy::{Busy, ProgressBar};
 use crate::layers::Layer;
 use crate::motion::{POP, TOAST_IN, TOAST_OUT, UNFOLD};
 use crate::panes::PaneId;
+use crate::primary_selection::{Field, FieldLayout};
 use crate::tab_motion::{StripFrame, TabGhost};
 use crate::theme::color;
 use aster_gfx::render::{Color, Rect};
@@ -267,6 +268,7 @@ impl App {
 
     pub(crate) fn frame_at<B: TextBackend>(&mut self, g: &mut Gfx<B>, maximized: bool, now: std::time::Instant) {
         self.motion = false;
+        self.primary.layout.get_mut().clear();
         self.check_rewind();
         self.update_announcer(now);
         self.bind_restored_file_connections();
@@ -981,7 +983,7 @@ impl App {
                     let field = Rect::new(text_x - (5.0 * s).round(), r.y + (5.0 * s).round(), (text_end - text_x + 8.0 * s).max(0.0).round(), r.h - (10.0 * s).round());
                     g.dl.round_rect(field, theme.surface, (4.0 * s).round());
                     g.dl.outline(field, theme.accent, (4.0 * s).round(), (1.0 * s).round().max(1.0));
-                    let w = g.text(text_x, y, &edit.text, ui, theme.text, (text_end - text_x).max(0.0));
+                    let w = self.field_text(g, Some(Field::Tab(i)), Rect::new(text_x, field.y, (text_end - text_x).max(0.0), field.h), &edit.text, y, ui);
                     let caret_h = (14.0 * s).round();
                     g.dl.rect(Rect::new(text_x + w + 1.0, field.y + ((field.h - caret_h) / 2.0).round(), (1.0 * s).round().max(1.0), caret_h), theme.accent);
                 }
@@ -1702,11 +1704,11 @@ impl App {
             g.dl.outline(field, theme.accent, radius, line);
             let width = (field.right() - x - 4.0 * s).max(0.0);
             let empty = edit.text.is_empty() && self.preedit.is_empty();
+            let w = self.field_text(g, Some(Field::Pane(id)), Rect::new(x, field.y, width, field.h), &edit.text, y, ui);
             let w = if empty {
                 g.text(x, y, t("Pane name"), ui, theme.text_dim, width);
                 0.0
             } else {
-                let w = g.text(x, y, &edit.text, ui, theme.text, width);
                 g.text(x + w, y, &self.preedit.text, ui, theme.text, (width - w).max(0.0));
                 let cursor = self.preedit.cursor.unwrap_or(self.preedit.text.len());
                 w + g.measure(&self.preedit.text[..cursor], ui)
@@ -1794,7 +1796,7 @@ impl App {
             let cy = baseline(g, geo.field, small);
             g.text(geo.field.right() - cw, cy, c, small, if bar.missing { Color::rgb(0xD9534F) } else { theme.text_dim }, cw + 1.0);
         }
-        let w = g.text(geo.field.x, y, &bar.query, ui, theme.text, (geo.field.w - cw - 8.0 * s).max(0.0));
+        let w = self.field_text(g, open.then_some(Field::Search(bar.pane)), Rect::new(geo.field.x, geo.field.y, (geo.field.w - cw - 8.0 * s).max(0.0), geo.field.h), &bar.query, y, ui);
         let caret_h = (16.0 * s).round();
         g.dl.rect(Rect::new(geo.field.x + w + 1.0, geo.field.y + ((geo.field.h - caret_h) / 2.0).round(), (1.0 * s).round().max(1.0), caret_h), theme.accent);
         let options = self.config.terminal.search_options;
@@ -1903,7 +1905,7 @@ impl App {
             let focus = editor.focus == i + 1;
             if matches!(i, 5 | 6) {
                 let label = if i == 5 { t("Characters per chunk") } else { t("Delay (ms)") };
-                self.draw_editor_field(g, rect, (label, &editor.numbers[i - 5]), ProfileFieldControl::Text, focus);
+                self.draw_editor_field(g, rect, (label, &editor.numbers[i - 5]), ProfileFieldControl::Text, focus, None);
                 continue;
             }
             let label = if i < 5 { crate::paste_editor::Transform::ALL[i].label() } else if i == 7 && editor.document.is_some() { t("Save") } else if i == 7 { t("Paste") } else { t("Cancel") };
@@ -2653,7 +2655,7 @@ impl App {
         }
 
         let caret_h = (16.0 * s).round();
-        let field = |g: &mut Gfx<B>, r: Rect, text: &str, placeholder: &str, focused: bool| {
+        let field = |g: &mut Gfx<B>, r: Rect, text: &str, placeholder: &str, focused: bool, id: Field| {
             g.dl.round_rect(r, theme.overlay, radius);
             g.dl.outline(r, if focused { theme.accent } else { theme.overlay_border }, radius, line);
             let inner = r.inset((10.0 * s).round(), 0.0);
@@ -2661,7 +2663,7 @@ impl App {
             if text.is_empty() {
                 g.text(inner.x, y, placeholder, ui, theme.text_dim, inner.w);
             }
-            let w = g.text(inner.x, y, text, ui, theme.text, inner.w);
+            let w = self.field_text(g, (open && focused).then_some(id), inner, text, y, ui);
             if focused {
                 g.dl.rect(Rect::new(inner.x + w + 1.0, r.y + ((r.h - caret_h) / 2.0).round(), line, caret_h), theme.accent);
             }
@@ -2677,7 +2679,7 @@ impl App {
             None => (page.path.clone(), t("Loading").to_owned(), false),
         };
         if geo.crumbs.is_empty() {
-            field(g, geo.path, &path_text, &path_hint, editing);
+            field(g, geo.path, &path_text, &path_hint, editing, Field::FilePrompt(page.pane));
         } else {
             g.dl.round_rect(geo.path, theme.overlay, radius);
             g.dl.outline(geo.path, theme.overlay_border, radius, line);
@@ -2700,7 +2702,7 @@ impl App {
         if matches!(page.prompt, Some(Prompt::Delete { .. })) {
             g.dl.outline(geo.path, Color::rgb(0xD9534F), radius, line);
         }
-        field(g, geo.filter, &page.query, t("Filter"), page.prompt.is_none() && page.crumb.is_none());
+        field(g, geo.filter, &page.query, t("Filter"), page.prompt.is_none() && page.crumb.is_none(), Field::FileFilter(page.pane));
 
         g.dl.set_clip(Some(geo.list));
         let name_x = geo.list.x + (40.0 * s).round();
@@ -2992,7 +2994,7 @@ impl App {
         }
     }
 
-    fn draw_editor_field<B: TextBackend>(&self, g: &mut Gfx<B>, slot: Rect, field: (&str, &str), control: ProfileFieldControl, focused: bool) {
+    fn draw_editor_field<B: TextBackend>(&self, g: &mut Gfx<B>, slot: Rect, field: (&str, &str), control: ProfileFieldControl, focused: bool, id: Option<Field>) {
         use crate::profiles_page::layout::{choice_trigger, field_control};
         let s = self.ui();
         let theme = self.theme;
@@ -3026,11 +3028,13 @@ impl App {
             let w = g.measure(field.1, ui);
             let caret = s.round().max(1.0);
             let x = inner.x.min(inner.right() - w - caret - 1.0);
-            g.text(x, y, field.1, ui, theme.text, w + 1.0);
-            g.dl.rect(Rect::new(x + w + 1.0, r.y + (r.h - 16.0 * s) * 0.5, caret, 16.0 * s), theme.accent);
+            let caret_x = if id.is_some() && self.primary.enabled {
+                inner.x + self.field_text(g, id, inner, field.1, y, ui)
+            } else { x + g.text(x, y, field.1, ui, theme.text, w + 1.0) };
+            g.dl.rect(Rect::new(caret_x + 1.0, r.y + (r.h - 16.0 * s) * 0.5, caret, 16.0 * s), theme.accent);
             g.dl.confine(first, inner);
         } else {
-            g.text(inner.x, y, field.1, ui, theme.text, inner.w);
+            self.field_text(g, id, inner, field.1, y, ui);
         }
     }
 
@@ -3097,7 +3101,7 @@ impl App {
                     ProfileFieldControl::ReadOnly
                 };
                 let masked = field.masked();
-                self.draw_editor_field(g, slot, (&field.label, masked.as_deref().unwrap_or_else(|| field.display())), control, i == editor.focus);
+                self.draw_editor_field(g, slot, (&field.label, masked.as_deref().unwrap_or_else(|| field.display())), control, i == editor.focus, (field.editable && masked.is_none()).then_some(Field::Profile(editor.tab, i)));
             }
             if let Some(preview) = layout.scheme_preview {
                 let palette = editor.preview_scheme(&self.config).and_then(|name| self.scheme(&name)).unwrap_or(self.palette);
@@ -3115,7 +3119,7 @@ impl App {
                 if i < 4 {
                     let value = if i == 1 { group.parent_label(&page.groups) } else { &group.fields[i] };
                     let control = if i == 1 { ProfileFieldControl::Choice { editable: false, expanded: focused && group.choice.is_some() } } else { ProfileFieldControl::Text };
-                    self.draw_editor_field(g, slot, (labels[i], value), control, focused);
+                    self.draw_editor_field(g, slot, (labels[i], value), control, focused, (i != 1).then_some(Field::Group(i)));
                 } else {
                     let r = slot.inset(0.0, 7.0 * s);
                     g.dl.round_rect(r, if r.contains(mx, my) { theme.button_hover } else { theme.surface }, 5.0 * s);
@@ -3216,7 +3220,7 @@ impl App {
                 let y = baseline(g, inner, ui);
                 g.text(inner.x, y, t(label), ui, theme.text, inner.w);
             } else {
-                self.draw_editor_field(g, slot, (dialog.field_label(i), &dialog.display(i)), ProfileFieldControl::Text, focused);
+                self.draw_editor_field(g, slot, (dialog.field_label(i), &dialog.display(i)), ProfileFieldControl::Text, focused, None);
             }
         }
         if let Some(value) = dialog.value.as_deref() {
@@ -3314,7 +3318,7 @@ impl App {
                 let w = g.measure(value, style).min(width).max(0.0);
                 g.dl.rect(Rect::new(x, input.y + 3.0 * s, w, input.h - 6.0 * s), theme.selection);
             }
-            let text_w = g.text(x, y, value, style, theme.text, width.max(0.0));
+            let text_w = self.field_text(g, Some(Field::Scheme(i)), Rect::new(x, input.y, width.max(0.0), input.h), value, y, style);
             if focused && !editor.replace {
                 g.dl.rect(Rect::new(x + text_w.min(width.max(0.0)), input.y + 5.0 * s, line, input.h - 10.0 * s), theme.accent);
             }
@@ -3485,7 +3489,7 @@ impl App {
             g.dl.outline(layout.tabs[usize::from(tab)], theme.accent, radius, border);
         }
         let field_label = if state.available { t("Extension index URL") } else { t("ZIP archive path") };
-        self.draw_editor_field(g, layout.field, (field_label, &state.input), ProfileFieldControl::Text, state.editing);
+        self.draw_editor_field(g, layout.field, (field_label, &state.input), ProfileFieldControl::Text, state.editing, Some(Field::Extension));
         let submit_label = if state.available { t("Save") } else { t("Install from file…") };
         button(g, layout.submit, submit_label, Target::Submit, !state.busy && (state.available || !state.input.trim().is_empty()));
         if let Some(rect) = layout.root {
@@ -3586,12 +3590,8 @@ impl App {
             let inner = field.inset(8.0 * s, 0.0);
             let y = baseline(g, inner, ui);
             let text = page.edit_text();
-            let width = if text.is_empty() {
-                g.text(inner.x, y, t("Config name"), ui, self.theme.text_dim, inner.w);
-                0.0
-            } else {
-                g.text(inner.x, y, &text, ui, self.theme.text, inner.w)
-            };
+            if text.is_empty() { g.text(inner.x, y, t("Config name"), ui, self.theme.text_dim, inner.w); }
+            let width = self.field_text(g, page.shown.get(page.selected).copied().map(Field::Setting), inner, &text, y, ui);
             g.dl.rect(Rect::new(inner.x + width, field.y + 7.0 * s, line, field.h - 14.0 * s), self.theme.accent);
         }
         for (index, (&button, rect)) in buttons.iter().zip(rects).enumerate() {
@@ -3672,7 +3672,7 @@ impl App {
                 let prompt = if extension_search { t("Search extensions") } else if page.colors_page() { t("Search color schemes") } else if page.searching_vault() { t("Search secrets") } else { t("Search settings") };
                 g.text(field_text.x, fy, prompt, ui, theme.text_dim, field_text.w);
             }
-            let qw = g.text(field_text.x, fy, &page.query, ui, theme.text, field_text.w);
+            let qw = self.field_text(g, Some(Field::SettingsQuery(page.page)), field_text, &page.query, fy, ui);
             if !editing {
                 g.dl.rect(Rect::new(field_text.x + qw + 1.0, geo.field.y + ((geo.field.h - caret_h) / 2.0).round(), line, caret_h), theme.accent);
             }
@@ -3968,8 +3968,10 @@ impl App {
                                     let w = g.measure(&text, ui).min(inner.w);
                                     g.dl.rect(Rect::new(inner.x, c.y + 4.0 * s, w, c.h - 8.0 * s), theme.selection);
                                 }
-                                let w = g.text(inner.x, y, &text, ui, theme.text, inner.w);
+                                let w = self.field_text(g, Some(Field::Setting(item)), inner, &text, y, ui);
                                 g.dl.rect(Rect::new(inner.x + w + 1.0, c.y + ((c.h - caret_h) / 2.0).round(), line, caret_h), theme.accent);
+                            } else if enabled && self.primary.enabled && matches!(control, Control::Text | Control::Color | Control::Font { .. } | Control::Table | Control::StringList) {
+                                self.field_text(g, Some(Field::Setting(item)), inner, &text, y, ui);
                             } else {
                                 g.text(inner.x, y, &text, ui, ink, inner.w);
                             }
@@ -4180,6 +4182,31 @@ impl App {
         self.layers.pop(&mut g.dl, layer, from, geo.frame, 0, POP);
     }
 
+    fn field_text<B: TextBackend>(&self, g: &mut Gfx<B>, field: Option<Field>, bounds: Rect, text: &str, y: f32, font: FontStyle) -> f32 {
+        let Some(field) = field.filter(|_| self.primary.enabled) else {
+            return g.text(bounds.x, y, text, font, self.theme.text, bounds.w);
+        };
+        let positions = self.primary.positions(field, text);
+        let width = g.measure(text, font);
+        let caret = positions.map(|(_, cursor)| g.caret_x(text, font, cursor));
+        let offset = caret.map_or(0.0, |x| (x - bounds.w + 2.0).max(0.0));
+        let origin = bounds.x - offset;
+        let shaped = g.shape(text, font);
+        let mut stops: Vec<_> = shaped.glyphs.iter().map(|glyph| (glyph.cluster as usize, origin + glyph.x)).collect();
+        stops.push((text.len(), origin + width));
+        self.primary.layout.borrow_mut().push(FieldLayout { field, bounds, text: text.to_owned(), stops });
+        let Some((anchor, cursor)) = positions else { return g.text(bounds.x, y, text, font, self.theme.text, bounds.w) };
+        let first = g.dl.instances.len();
+        let start = g.caret_x(text, font, anchor);
+        let end = g.caret_x(text, font, cursor);
+        if start != end {
+            g.dl.rect(Rect::new(origin + start.min(end), bounds.y + 2.0, (end - start).abs(), (bounds.h - 4.0).max(0.0)), self.theme.selection);
+        }
+        g.text(origin, y, text, font, self.theme.text, width + 1.0);
+        g.dl.confine(first, bounds);
+        end - offset
+    }
+
     fn draw_overlay_content<B: TextBackend>(&self, g: &mut Gfx<B>, o: &Overlay, geo: &OverlayGeometry, now: Instant) {
         let (mx, my) = self.mouse;
         let s = self.ui();
@@ -4206,7 +4233,7 @@ impl App {
         if o.query.is_empty() {
             g.text(tx, y, o.placeholder(), ui, theme.text_dim, available);
         }
-        let w = g.text(tx, y, &o.query, ui, theme.text, available);
+        let w = self.field_text(g, o.accepts_input().then_some(Field::Palette(o.kind)), Rect::new(tx, geo.input.y, available, geo.input.h), &o.query, y, ui);
         let caret_h = (18.0 * s).round();
         g.dl.rect(Rect::new(tx + w + 1.0, geo.input.y + ((geo.input.h - caret_h) / 2.0).round(), (1.0 * s).round().max(1.0), caret_h), theme.accent);
         g.dl.rect(Rect::new(geo.frame.x, geo.input.bottom(), geo.frame.w, (1.0 * s).round().max(1.0)), theme.overlay_border);

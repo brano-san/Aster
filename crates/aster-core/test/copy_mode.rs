@@ -84,7 +84,9 @@ fn a_character_selection_is_copied_and_ends_the_mode() {
     chars(&mut a, "0wv");
     chars(&mut a, "llll");
     chars(&mut a, "y");
-    assert_eq!(clipboard(&mut a), ["beta "]);
+    let effects = a.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::SetClipboard(text) if text == "beta ")));
+    assert!(effects.iter().any(|e| matches!(e, Effect::SetPrimarySelection(text) if text == "beta ")));
     assert!(a.copy_mode.is_none());
 }
 

@@ -91,6 +91,8 @@ pub enum Effect {
     Resize { pane: PaneId, cols: u16, rows: u16 },
     Kill { pane: PaneId, host_id: Option<u64> },
     SetClipboard(String),
+    SetPrimarySelection(String),
+    RequestPrimaryPaste(crate::input::PasteTarget),
     SetClipboardHtml { text: String, html: String },
     ProjectCommands(u64, crate::project_commands::Request),
     AppendHistory(crate::command_history::Entry),
@@ -467,6 +469,7 @@ pub struct App {
     pub(crate) pane_motion: crate::pane_motion::PaneMotion,
     pub(crate) rearrange_motion: crate::pane_motion::RearrangeMotion,
     pub(crate) chrome: Chrome,
+    pub(crate) primary: crate::primary_selection::Primary,
     pub(crate) preedit: Preedit,
     title: String,
     cursor_icon: CursorIcon,
@@ -652,6 +655,7 @@ impl App {
             pane_motion: Default::default(),
             rearrange_motion: Default::default(),
             chrome: Chrome::default(),
+            primary: Default::default(),
             preedit: Preedit::default(),
             title: String::new(),
             cursor_icon: CursorIcon::Default,
@@ -1648,16 +1652,19 @@ impl App {
         }
     }
 
+    pub(crate) fn normalize_paste(&self, text: String) -> String {
+        if self.config.terminal.paste_newlines_as_spaces && text.contains(['\r', '\n']) {
+            text.replace("\r\n", " ").replace(['\r', '\n'], " ")
+        } else { text }
+    }
+
     pub fn paste(&mut self, text: String) {
         if text.is_empty() || self.quick_selection.is_some() {
             return;
         }
         if self.ssh_forward_form_text(&text) || self.config_editor_text(&text) { return; }
-        let text = if self.config.terminal.paste_newlines_as_spaces && text.contains(['\r', '\n']) {
-            text.replace("\r\n", " ").replace(['\r', '\n'], " ")
-        } else {
-            text
-        };
+        let text = self.normalize_paste(text);
+        if self.primary.editing() && self.replace_field_selection(&text.replace(['\r', '\n'], " ")) { return; }
         if let Some(o) = self.overlay.as_mut() {
             o.insert(&text.replace(['\r', '\n'], " "));
             self.dirty = true;
@@ -1696,9 +1703,11 @@ impl App {
         if self.search_paste(&text) {
             return;
         }
-        if self.tabs.is_empty() {
-            return;
-        }
+        self.paste_terminal(text);
+    }
+
+    pub(crate) fn paste_terminal(&mut self, text: String) {
+        if self.tabs.is_empty() { return; }
         if let Some(reason) = self.needs_paste_warning(&text, self.paste_mode()) {
             return self.ask_paste(text, reason);
         }
@@ -1791,9 +1800,20 @@ impl App {
 
     fn copy(&mut self) -> bool {
         let Some(pane) = self.focused_pane() else { return false };
+        self.copy_from(pane, false)
+    }
+
+    fn copy_from(&mut self, pane: PaneId, finished: bool) -> bool {
         let Some(shared) = self.terminal(pane).cloned() else { return false };
         let terminal = shared.lock();
         let Some(text) = terminal.selection_text() else { return false };
+        if finished {
+            if !self.config.terminal.copy_on_select {
+                self.effects.push(Effect::SetPrimarySelection(text));
+                return true;
+            }
+            self.effects.push(Effect::SetPrimarySelection(text.clone()));
+        }
         let effect = if self.config.terminal.copy_as_html {
             Effect::SetClipboardHtml { text, html: crate::clipboard::selection_html(&terminal, &self.pane_palette(pane)) }
         } else {
@@ -2168,7 +2188,11 @@ impl App {
             SelectText | SelectBlock | SelectWord | SelectLine => self.pointer_or_cursor_selection(&action),
             SelectAll => {
                 if let Some(p) = self.focused_pane().and_then(|p| self.panes.get(&p)) {
-                    p.terminal.lock().select_all();
+                    let mut t = p.terminal.lock();
+                    t.select_all();
+                    if self.primary.enabled {
+                        if let Some(text) = t.selection_text() { self.effects.push(Effect::SetPrimarySelection(text)); }
+                    }
                     self.dirty = true;
                 }
             }
@@ -2820,6 +2844,10 @@ impl App {
     }
 
     fn handle(&mut self, event: Event) {
+        if matches!(event, Event::MouseDown { .. } | Event::Key { pressed: true, .. } | Event::Char(_) | Event::Focus(false)) {
+            self.primary.cancel_request();
+        }
+        if matches!(event, Event::Focus(false)) { self.primary.reset_field(); }
         if self.rewind.is_some() && self.close_confirm.is_none() && self.vault_prompt.is_none() && self.rewind_event(&event) { return; }
         if let Event::Key { key, mods, pressed } = &event {
             self.protocol_chars = 0;
@@ -2871,6 +2899,7 @@ impl App {
                 self.modifier_gesture.cancel();
                 self.on_char(c, true);
             }
+            Event::PrimaryPasted { request, text } => self.finish_primary_paste(request, text),
             Event::Pasted(t) => self.paste(t),
             Event::VaultPasted { input, text } => self.paste_vault(input, text),
             Event::DebugOutputPasted { pane, text } => self.paste_debug_output(pane, &text),
@@ -3035,6 +3064,7 @@ impl App {
             self.reset_shortcut();
             return;
         }
+        if self.primary_field_key(key, mods) { return; }
         if self.overlay.is_some() {
             self.overlay_key(key, mods);
             return;
@@ -3227,6 +3257,7 @@ impl App {
         if !alt && self.copy_mode_char(c) {
             return;
         }
+        if self.primary.editing() && !c.is_control() && self.replace_field_selection(&c.to_string()) { return; }
         if let Some(o) = self.overlay.as_mut() {
             if !c.is_control() {
                 o.insert(&c.to_string());
@@ -3386,6 +3417,7 @@ impl App {
     }
 
     fn on_move(&mut self, x: f32, y: f32) {
+        if self.primary_field_move(x) { self.mouse = (x, y); return; }
         let previous = self.mouse;
         let was_on_bar = self.chrome.tab_bar.contains(self.mouse.0, self.mouse.1);
         let was_on_sidebar = self.chrome.profile_sidebar.contains(self.mouse.0, self.mouse.1);
@@ -3584,6 +3616,7 @@ impl App {
         if self.capture_shortcut(chord) {
             return;
         }
+        if self.primary_field_down(x, y, button, clicks) { return; }
         if let Some(o) = self.overlay.as_ref() {
             if matches!(o.kind, OverlayKind::SshPorts(_)) && button != MouseButton::Left { return; }
             if button == MouseButton::Left && matches!(o.kind, OverlayKind::CommandOutput(..)) {
@@ -3660,6 +3693,7 @@ impl App {
             return;
         }
         if self.settings.is_some() && self.chrome.content.contains(x, y) {
+            if button == MouseButton::Middle && self.primary.enabled && self.config_editor_primary_click(x, y) { return; }
             if button == MouseButton::Left {
                 self.settings_click(x, y);
             } else {
@@ -3853,12 +3887,13 @@ impl App {
                 RightClick::Paste => self.effects.push(Effect::RequestPaste),
                 RightClick::Off => {}
             },
-            MouseButton::Middle if self.config.terminal.paste_on_middle_click => self.effects.push(Effect::RequestPaste),
+            MouseButton::Middle if self.config.terminal.paste_on_middle_click => self.middle_paste(pane),
             _ => {}
         }
     }
 
     fn on_up(&mut self, x: f32, y: f32, button: MouseButton) {
+        if button == MouseButton::Left && self.primary_field_up() { return; }
         if button == MouseButton::Left && self.config_editor_mouse_up() {
             self.dirty = true;
             return;
@@ -3890,8 +3925,8 @@ impl App {
                             self.effects.push(effect.unwrap_or_else(|| Effect::Open(open_target(&link.target))));
                         }
                     }
-                } else if self.config.terminal.copy_on_select {
-                    self.copy();
+                } else {
+                    self.copy_from(pane, true);
                 }
             }
             Drag::Report { pane, .. } => {

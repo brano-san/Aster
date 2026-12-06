@@ -71,8 +71,10 @@ fn proxy_field(method: &str, argument: String) -> Option<EditorField> {
 }
 
 impl EditorField {
+    pub(crate) fn is_password(&self) -> bool { self.id == Field::Password }
+
     pub(crate) fn masked(&self) -> Option<String> {
-        (self.id == Field::Password).then(|| "•".repeat(self.value.chars().count()))
+        self.is_password().then(|| "•".repeat(self.value.chars().count()))
     }
 
     pub(crate) fn is_button(&self) -> bool {

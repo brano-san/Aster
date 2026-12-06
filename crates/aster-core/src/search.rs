@@ -175,7 +175,7 @@ impl App {
         }
     }
 
-    fn rerun_search(&mut self) {
+    pub(crate) fn rerun_search(&mut self) {
         self.pane_search = PaneSearch::default();
         let now = self.clock();
         let Some(bar) = self.search.as_mut() else { return };

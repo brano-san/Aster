@@ -21,6 +21,7 @@ fn quick_select_copies_a_visible_object_without_sending_input() {
     app.on_event(Event::Char('a'));
     let effects = app.take_effects();
     assert!(effects.iter().any(|e| matches!(e, Effect::SetClipboard(text) if text == "https://example.test")));
+    assert!(effects.iter().any(|e| matches!(e, Effect::SetPrimarySelection(text) if text == "https://example.test")));
     assert!(!effects.iter().any(|e| matches!(e, Effect::Write { .. })));
 }
 

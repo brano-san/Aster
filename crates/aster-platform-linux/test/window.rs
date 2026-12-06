@@ -63,3 +63,18 @@ fn keypad_center_switches_between_begin_and_five() {
     assert_eq!(keypad_center(&WinitKey::Named(NamedKey::Clear)), 57427);
     assert_eq!(keypad_center(&WinitKey::Character("5".into())), 57404);
 }
+
+#[test]
+fn clipboard_offer_serves_plaintext_and_html_from_the_same_selection() {
+    use winit::data_transfer::SendData;
+    let plain = "красный <";
+    let html = "<pre><span style=\"color:#ff0000\">красный &lt;</span></pre>";
+    let offer = clipboard_offer(plain.into(), Some(html.into()));
+    for (hint, value) in [(TypeHint::Html, html), (TypeHint::Plaintext, plain)] {
+        assert!(offer.has_type(&hint));
+        assert!(matches!(offer.data_for_type(&hint), Some(SendData::String(data)) if data == value));
+    }
+    let plain_offer = clipboard_offer(plain.into(), None);
+    assert!(!plain_offer.has_type(&TypeHint::Html));
+    assert!(plain_offer.has_type(&TypeHint::Plaintext));
+}

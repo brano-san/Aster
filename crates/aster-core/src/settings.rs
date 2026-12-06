@@ -173,7 +173,7 @@ pub const SETTINGS: &[Setting] = &[
     item(INPUT, "terminal.file-editor", "File editor", "Command that opens files from terminal output at their line; {path}, {line} and {column} are replaced. Empty uses the system editor.", Control::Text),
     item(INPUT, "terminal.paste-newlines-as-spaces", "Paste line breaks as spaces", "Replace each line break with a space before pasting", Control::Toggle),
     item(INPUT, "terminal.right-click", "Right click", "What the right mouse button does", Control::Choice(RIGHT_CLICK)),
-    item(INPUT, "terminal.paste-on-middle-click", "Paste on middle click", "The middle mouse button pastes", Control::Toggle),
+    item(INPUT, "terminal.paste-on-middle-click", "Paste on middle click", "Paste with the middle mouse button (primary selection on Linux)", Control::Toggle),
     item(INPUT, "terminal.bracketed-paste", "Bracketed paste", "Programs can tell pasted text from typing", Control::Toggle),
     item(INPUT, "terminal.trim-whitespace-on-paste", "Trim pasted text", "Remove trailing whitespace from pasted text", Control::Toggle),
     item(INPUT, "terminal.warn-on-multiline-paste", "Confirm multiline paste", "Ask before pasting several lines into a program that would run each one", Control::Toggle),
@@ -1796,7 +1796,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn filter_fonts(&mut self) {
+    pub(crate) fn filter_fonts(&mut self) {
         let Some(page) = self.settings.as_mut() else { return };
         let Some(Control::Font { monospace }) = page.current().map(|s| s.control) else { return };
         let Some(InlineEdit::Setting(text)) = &page.editing else { return };

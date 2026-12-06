@@ -282,6 +282,7 @@ impl App {
             return;
         }
         if !selection.open {
+            self.push(Effect::SetPrimarySelection(target.text.clone()));
             self.push(Effect::SetClipboard(target.text));
         } else if target.kind == Kind::Url {
             self.push(Effect::Open(target.text));

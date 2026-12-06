@@ -451,6 +451,12 @@ impl Window for Win32Window {
         Placement { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top, maximized: wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 }
     }
 
+    const USES_PRIMARY_SELECTION: bool = false;
+
+    fn set_primary_selection(&self, _: &str) {}
+
+    fn primary_selection_text(&self, _: PasteTarget) -> Option<String> { None }
+
     fn clipboard_text(&self, _target: Option<PasteTarget>) -> Option<String> {
         unsafe {
             if !open_clipboard(self.hwnd()) {

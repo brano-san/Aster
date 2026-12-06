@@ -2648,3 +2648,123 @@ fn persistent_ssh_reconnects_on_transport_loss_and_reports_missing_program() {
     assert!(a.panes[&pane].reconnect_at.is_none());
     assert!(a.panes[&pane].terminal.lock().debug_dump().contains("multiplexer is not installed"));
 }
+
+#[test]
+fn primary_selection_is_published_once_on_release_with_copy_on_select_off() {
+    let (mut a, _, _) = transfer_pane();
+    a.config.terminal.copy_on_select = false;
+    a.set_primary_selection_enabled(true);
+    a.focused_terminal().unwrap().lock().feed(b"hello world");
+    let r = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let m = a.metrics.unwrap();
+    let y = r.y + 0.5 * m.h;
+    a.on_event(Event::MouseDown { x: r.x + 0.2 * m.w, y, button: MouseButton::Left, clicks: 1 });
+    for col in [1.8, 2.8, 4.8] {
+        a.on_event(Event::MouseMove { x: r.x + col * m.w, y });
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SetPrimarySelection(_) | Effect::SetClipboard(_))));
+    }
+    a.on_event(Event::MouseUp { x: r.x + 4.8 * m.w, y, button: MouseButton::Left });
+    let effects = a.take_effects();
+    let primary: Vec<_> = effects.iter().filter_map(|e| if let Effect::SetPrimarySelection(text) = e { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(primary, ["hello"]);
+    assert!(!effects.iter().any(|e| matches!(e, Effect::SetClipboard(_) | Effect::SetClipboardHtml { .. })));
+}
+
+fn primary_request(a: &mut App) -> crate::input::PasteTarget {
+    a.take_effects().into_iter().find_map(|e| if let Effect::RequestPrimaryPaste(target) = e { Some(target) } else { None }).unwrap()
+}
+
+#[test]
+fn middle_paste_uses_primary_with_brackets_and_the_normal_warnings() {
+    let (mut a, _, pane) = transfer_pane();
+    a.set_primary_selection_enabled(true);
+    a.panes.get_mut(&pane).unwrap().pending = None;
+    let r = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let click = Event::MouseDown { x: r.x + 10.0, y: r.y + 10.0, button: MouseButton::Middle, clicks: 1 };
+    a.config.terminal.paste_on_middle_click = false;
+    a.on_event(click.clone());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::RequestPrimaryPaste(_) | Effect::RequestPaste)));
+    a.config.terminal.paste_on_middle_click = true;
+    a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h");
+    a.on_event(click.clone());
+    let target = primary_request(&mut a);
+    a.on_event(target.event("one\ntwo".into()));
+    assert_eq!(writes(&a.take_effects()), [b"\x1b[200~one\rtwo\x1b[201~".to_vec()]);
+    a.on_event(click.clone());
+    let target = primary_request(&mut a);
+    a.on_event(target.event(String::new()));
+    assert!(writes(&a.take_effects()).is_empty());
+    a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004l");
+    a.on_event(click);
+    let target = primary_request(&mut a);
+    a.on_event(target.event("one\ntwo".into()));
+    assert!(a.paste_confirm().is_some());
+    assert!(writes(&a.take_effects()).is_empty());
+}
+
+#[test]
+fn palette_drag_sets_primary_and_middle_click_inserts_at_the_shaped_offset() {
+    let (mut a, mut gfx, _) = transfer_pane();
+    a.set_primary_selection_enabled(true);
+    a.open_overlay(OverlayKind::Commands);
+    a.paste("до猫me".into());
+    a.frame(&mut gfx, false);
+    let r = view::overlay_geometry(&a, a.overlay.as_ref().unwrap()).input;
+    let x = r.x + (14.0 * a.ui()).round();
+    let y = r.y + r.h / 2.0;
+    a.on_event(Event::MouseDown { x: x + 8.0, y, button: MouseButton::Left, clicks: 1 });
+    a.on_event(Event::MouseMove { x: x + 24.0, y });
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SetPrimarySelection(_))));
+    a.on_event(Event::MouseUp { x: x + 24.0, y, button: MouseButton::Left });
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetPrimarySelection(t) if t == "о猫")));
+    let click = Event::MouseDown { x: x + 8.0, y, button: MouseButton::Middle, clicks: 1 };
+    a.on_event(click.clone());
+    let target = primary_request(&mut a);
+    a.on_event(target.event("42".into()));
+    assert_eq!(a.overlay.as_ref().unwrap().query, "д42о猫me");
+    a.frame(&mut gfx, false);
+    a.on_event(click);
+    let target = primary_request(&mut a);
+    a.close_overlay();
+    a.on_event(target.event("stale".into()));
+    assert!(writes(&a.take_effects()).is_empty());
+}
+
+#[test]
+fn primary_paste_targets_search_settings_sftp_and_rename_fields() {
+    fn insert(a: &mut App, r: Rect, padding: f32) {
+        let x = r.x + padding + 8.0;
+        a.on_event(Event::MouseDown { x, y: r.y + r.h / 2.0, button: MouseButton::Middle, clicks: 1 });
+        let target = primary_request(a);
+        a.on_event(target.event("+".into()));
+        assert_eq!(a.active_field().unwrap().1, "a+bc");
+        a.on_event(Event::Key { key: Key::Char('A'), mods: CTRL, pressed: true });
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetPrimarySelection(t) if t == "a+bc")));
+    }
+    let (mut a, mut gfx, pane) = transfer_pane();
+    a.config.appearance.animations = false;
+    a.set_primary_selection_enabled(true);
+    a.open_search();
+    a.paste("abc".into());
+    a.frame(&mut gfx, false);
+    let r = a.search_geometry().unwrap().field;
+    insert(&mut a, r, 0.0);
+    a.close_search();
+    a.start_rename(0);
+    a.rename.as_mut().unwrap().text = "abc".into();
+    a.frame(&mut gfx, false);
+    let r = a.chrome.tabs[0].rect;
+    insert(&mut a, r, 12.0);
+    a.commit_rename();
+    a.files = Some(crate::files::FilesPage::new(pane, "host".into()));
+    a.files.as_mut().unwrap().prompt = Some(crate::files::Prompt::GoTo("abc".into()));
+    a.frame(&mut gfx, false);
+    let r = a.files_geometry().unwrap().path;
+    insert(&mut a, r, 10.0);
+    a.close_files();
+    a.run(Action::Settings);
+    a.paste("abc".into());
+    a.frame(&mut gfx, false);
+    let r = a.settings_geometry().unwrap().field;
+    insert(&mut a, r, 10.0);
+}

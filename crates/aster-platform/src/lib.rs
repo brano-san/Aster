@@ -148,6 +148,9 @@ pub trait Window {
     fn activate(&self);
     fn open_window(&self, opts: WindowOptions);
     fn placement(&self) -> Placement;
+    const USES_PRIMARY_SELECTION: bool;
+    fn set_primary_selection(&self, text: &str);
+    fn primary_selection_text(&self, target: PasteTarget) -> Option<String>;
     fn clipboard_text(&self, target: Option<PasteTarget>) -> Option<String>;
     fn set_clipboard_text(&self, text: &str);
     fn set_clipboard_html(&self, text: &str, html: &str);

@@ -188,7 +188,11 @@ impl App {
                     }
                     Key::Backspace | Key::Delete if matches!(e.focus, 6 | 7) => { e.numbers[e.focus - 6].pop(); }
                     _ if e.focus == 0 => {
+                        let before = e.editor.selection();
                         if e.editor.key(key, mods, geo.view.rows(), true) { e.request = None; }
+                        if before != e.editor.selection() && !e.editor.selection().is_empty() {
+                            self.effects.push(Effect::SetPrimarySelection(e.editor.selected_text().into()));
+                        }
                         e.editor.reveal_cursor(geo.view.rows(), geo.view.cols());
                     }
                     _ => {}
@@ -203,7 +207,16 @@ impl App {
                 }
             }
             Event::Pasted(ref text) if e.focus == 0 => { e.request = None; e.editor.replace_selection(text); e.editor.reveal_cursor(geo.view.rows(), geo.view.cols()); }
+            Event::MouseDown { x, y, button: MouseButton::Middle, .. } if self.primary.enabled && geo.view.frame.contains(x, y) => {
+                e.focus = 0;
+                let (row, col) = geo.view.position(x, y, &e.editor);
+                e.editor.place_cursor(row, col, false);
+                self.paste_request = self.paste_request.wrapping_add(1);
+                e.request = Some(self.paste_request);
+                self.effects.push(Effect::RequestPrimaryPaste(PasteTarget::PasteEditor(self.paste_request)));
+            }
             Event::MouseDown { x, y, button: MouseButton::Left, .. } => {
+                e.request = None;
                 if geo.view.frame.contains(x, y) {
                     e.focus = 0;
                     e.dragging = true;
@@ -221,7 +234,9 @@ impl App {
                     e.editor.place_cursor(row, col, true);
                 }
             }
-            Event::MouseUp { .. } => e.dragging = false,
+            Event::MouseUp { button: MouseButton::Left, .. } if std::mem::take(&mut e.dragging) => {
+                if !e.editor.selection().is_empty() { self.effects.push(Effect::SetPrimarySelection(e.editor.selected_text().into())); }
+            }
             Event::Wheel { dy, .. } => e.editor.scroll((-3.0 * dy).round() as isize, geo.view.rows()),
             Event::PreciseWheel { dy, pixels_per_notch, .. } if pixels_per_notch > 0.0 => e.editor.scroll((-3.0 * dy / pixels_per_notch).round() as isize, geo.view.rows()),
             Event::Focus(false) => { e.dragging = false; return false; }

@@ -1050,6 +1050,12 @@ impl<P: Platform> Handler<P> {
                 self.remotes.remove(&(id, pane));
                 self.stop_session(id, pane, host_id);
             }
+            Effect::SetPrimarySelection(text) => window.set_primary_selection(&text),
+            Effect::RequestPrimaryPaste(target) => {
+                if let Some(text) = window.primary_selection_text(target) {
+                    if let Some(state) = self.windows.get_mut(&window.id()) { state.app.on_event(target.event(text)); }
+                }
+            }
             Effect::SetClipboard(text) => window.set_clipboard_text(&text),
             Effect::SetClipboardHtml { text, html } => window.set_clipboard_html(&text, &html),
             Effect::ExportBuffer { pane, text, archive } => {
@@ -2347,6 +2353,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         let flow = crate::session::OutputFlow::new(move || waker.wake());
         text.set_font_waker(flow.wake.clone());
         let mut app = App::new(self.config.clone(), self.profiles.clone(), window.is_dark_mode(), home, flow.wake.clone());
+        app.set_primary_selection_enabled(Win::<P>::USES_PRIMARY_SELECTION);
         app.local_hms = P::local_hms;
         app.offered_grants = self.offered_grants.clone();
         if crate::safe_mode() {

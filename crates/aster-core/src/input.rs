@@ -103,6 +103,7 @@ impl Preedit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteTarget {
+    Primary(u64),
     Vault(u64),
     ConfigEditor(u64),
     PasteEditor(u64),
@@ -113,6 +114,7 @@ pub enum PasteTarget {
 impl PasteTarget {
     pub fn event(self, text: String) -> Event {
         match self {
+            Self::Primary(request) => Event::PrimaryPasted { request, text },
             Self::PasteEditor(request) => Event::PasteEditorText { request, text },
             Self::DebugOutput(pane) => Event::DebugOutputPasted { pane, text },
             Self::DebugFixture => Event::DebugFixturePasted(text),
@@ -138,6 +140,7 @@ pub enum Event {
     Char(char),
     AltChar(char),
     Pasted(String),
+    PrimaryPasted { request: u64, text: String },
     VaultPasted { input: u64, text: String },
     ConfigEditorPasted { request: u64, text: String },
     DebugOutputPasted { pane: crate::panes::PaneId, text: String },

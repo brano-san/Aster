@@ -313,8 +313,16 @@ impl Overlay {
         }
     }
 
+    pub(crate) fn accepts_input(&self) -> bool {
+        !matches!(self.kind, OverlayKind::CrashRecovery | OverlayKind::CrashReport | OverlayKind::KillSession | OverlayKind::SessionActions | OverlayKind::MacroConfirm | OverlayKind::DownloadCollision(_) | OverlayKind::DeleteSnippet)
+    }
+
     pub fn insert(&mut self, text: &str) {
-        if matches!(self.kind, OverlayKind::CrashRecovery | OverlayKind::CrashReport | OverlayKind::KillSession | OverlayKind::SessionActions | OverlayKind::MacroConfirm | OverlayKind::DownloadCollision(_) | OverlayKind::DeleteSnippet) { return; }
+        self.insert_at(self.query.len()..self.query.len(), text);
+    }
+
+    pub(crate) fn insert_at(&mut self, range: Range<usize>, text: &str) -> usize {
+        if !self.accepts_input() { return range.start; }
         let limit = if self.kind.searches_output() || matches!(self.kind, OverlayKind::FindFile(_)) {
             Some(crate::search_sessions::MAX_QUERY_CHARS)
         } else if matches!(self.kind, OverlayKind::WorkspaceName { .. }) {
@@ -326,13 +334,17 @@ impl Overlay {
         } else {
             None
         };
-        if let Some(limit) = limit {
+        let start = range.start;
+        self.query.replace_range(range, "");
+        let filtered;
+        let insert = if let Some(limit) = limit {
             let left = limit.saturating_sub(self.query.chars().count());
-            self.query.extend(text.chars().filter(|c| !c.is_control()).take(left));
-        } else {
-            self.query.push_str(text);
-        }
+            filtered = text.chars().filter(|c| !c.is_control()).take(left).collect::<String>();
+            &filtered
+        } else { text };
+        self.query.insert_str(start, insert);
         self.refilter();
+        start + insert.len()
     }
 
     pub fn backspace(&mut self, word: bool) {

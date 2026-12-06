@@ -240,7 +240,7 @@ impl FilesPage {
         !self.path.is_empty() && self.path != "/" && self.query.is_empty()
     }
 
-    fn refilter(&mut self) {
+    pub(crate) fn refilter(&mut self) {
         let q = self.query.to_lowercase();
         self.shown = (0..self.entries.len()).filter(|&i| q.is_empty() || self.entries[i].name.to_lowercase().contains(&q)).collect();
         self.selected = 0;

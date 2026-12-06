@@ -413,7 +413,7 @@
 "Right click" = "Правая кнопка"
 "What the right mouse button does" = "Что делает правая кнопка мыши"
 "Paste on middle click" = "Вставка средней кнопкой"
-"The middle mouse button pastes" = "Средняя кнопка мыши вставляет текст"
+"Paste with the middle mouse button (primary selection on Linux)" = "Вставлять средней кнопкой мыши (в Linux — из первичного выделения)"
 "Bracketed paste" = "Помеченная вставка"
 "Programs can tell pasted text from typing" = "Программы отличают вставленный текст от набранного"
 "Trim pasted text" = "Обрезать вставляемый текст"

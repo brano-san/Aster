@@ -48,6 +48,7 @@ pub mod notifications;
 mod floating;
 mod layout_presets;
 pub mod highlights;
+mod primary_selection;
 mod copy_mode;
 pub mod macros;
 mod macro_runner;

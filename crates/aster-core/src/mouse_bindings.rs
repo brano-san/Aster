@@ -172,6 +172,9 @@ impl crate::app::App {
             let point = term.viewport_point(line, col);
             term.start_selection(kind, point, aster_vt::Side::Left);
             term.update_selection(point, aster_vt::Side::Right);
+            if self.primary.enabled {
+                if let Some(text) = term.selection_text() { self.effects.push(crate::app::Effect::SetPrimarySelection(text)); }
+            }
             self.dirty = true;
         }
     }

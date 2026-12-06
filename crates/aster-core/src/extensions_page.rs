@@ -31,7 +31,7 @@ pub(crate) struct Page {
     pub focus: Option<Target>,
     pub busy: bool,
     pub feedback: Option<String>,
-    replace: bool,
+    pub(crate) replace: bool,
     pub(crate) scroll: f32,
     confirm: Option<String>,
     catalog: Catalog,

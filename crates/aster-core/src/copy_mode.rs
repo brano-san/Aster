@@ -144,6 +144,7 @@ impl App {
             terminal.selection_text().unwrap_or_else(|| terminal.row_text(mode.line).0.trim_end().to_owned())
         };
         if !text.is_empty() {
+            self.push(Effect::SetPrimarySelection(text.clone()));
             self.push(Effect::SetClipboard(text));
         }
         self.stop_copy_mode(true);

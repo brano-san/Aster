@@ -340,10 +340,28 @@ impl App {
                 if key == Key::Char('X') && writable && editor.insert("") { self.config_editor.changed(); }
             }
         } else {
+            let before = editor.selection();
             let changed = editor.key(key, mods, view.rows(), writable);
             editor.reveal_cursor(view.rows(), view.cols());
+            if before != editor.selection() && !editor.selection().is_empty() {
+                self.effects.push(Effect::SetPrimarySelection(editor.selected_text().to_owned()));
+            }
             if changed { self.config_editor.changed(); }
         }
+        true
+    }
+
+    pub(crate) fn config_editor_primary_click(&mut self, x: f32, y: f32) -> bool {
+        let Some(layout) = self.config_editor_layout() else { return false };
+        if layout.hit(x, y) != Some(Side::Current) || !self.config_editor.writable(self.config.read_only()) { return false; }
+        let editor = &mut self.config_editor;
+        editor.focus = Some(Side::Current);
+        let (row, col) = layout.file.position(x, y, &editor.file);
+        editor.file.place_cursor(row, col, false);
+        editor.paste_sequence = editor.paste_sequence.wrapping_add(1);
+        editor.pending_paste = Some(editor.paste_sequence);
+        self.effects.push(Effect::RequestPrimaryPaste(crate::input::PasteTarget::ConfigEditor(editor.paste_sequence)));
+        self.dirty = true;
         true
     }
 
@@ -383,7 +401,12 @@ impl App {
     }
 
     pub(crate) fn config_editor_mouse_up(&mut self) -> bool {
-        std::mem::take(&mut self.config_editor.dragging)
+        if !std::mem::take(&mut self.config_editor.dragging) { return false; }
+        if let Some(side) = self.config_editor.focus {
+            let text = self.config_editor.editor_mut(side).selected_text();
+            if !text.is_empty() { self.effects.push(Effect::SetPrimarySelection(text.to_owned())); }
+        }
+        true
     }
 
     pub(crate) fn config_editor_wheel(&mut self, dy: f32) -> bool {

@@ -14,7 +14,7 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::cursor::CursorIcon as WinitCursor;
-use winit::data_transfer::{DataTransferSendBuilder, TypeHint};
+use winit::data_transfer::{DataTransferSend, DataTransferSendBuilder, TypeHint};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton as WinitButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::run_on_demand::EventLoopExtRunOnDemand;
@@ -41,7 +41,26 @@ enum Command {
     Open(WindowOptions),
     Close(WindowId),
     Paste(WindowId, Option<PasteTarget>),
-    Copy(String),
+    Copy(String, Option<String>),
+    PastePrimary(WindowId, PasteTarget),
+    CopyPrimary(String),
+}
+
+fn clipboard_offer(text: String, html: Option<String>) -> Box<dyn DataTransferSend> {
+    let offer = DataTransferSendBuilder::new(text).with_type(TypeHint::Plaintext, |text: &String, _| Some(text.clone()));
+    match html {
+        Some(html) => offer.with_type(TypeHint::Html, move |_, _| Some(html.clone())).build(),
+        None => offer.build(),
+    }
+}
+
+fn primary_selection(el: &dyn ActiveEventLoop) -> Option<&dyn winit::event_loop::primary_selection::PrimarySelectionExt> {
+    let ext = el.primary_selection_ext();
+    if ext.is_none() {
+        static UNAVAILABLE: std::sync::Once = std::sync::Once::new();
+        UNAVAILABLE.call_once(|| tracing::debug!("primary selection is unavailable"));
+    }
+    ext
 }
 
 type Commands = Rc<RefCell<Vec<Command>>>;
@@ -222,6 +241,17 @@ impl Window for LinuxWindow {
         Placement { x: at.x, y: at.y, width: w as i32, height: h as i32, maximized: self.raw.is_maximized() }
     }
 
+    const USES_PRIMARY_SELECTION: bool = true;
+
+    fn set_primary_selection(&self, text: &str) {
+        if !text.is_empty() { self.commands.borrow_mut().push(Command::CopyPrimary(text.to_owned())); }
+    }
+
+    fn primary_selection_text(&self, target: PasteTarget) -> Option<String> {
+        self.commands.borrow_mut().push(Command::PastePrimary(self.id, target));
+        None
+    }
+
     fn clipboard_text(&self, target: Option<PasteTarget>) -> Option<String> {
         self.commands.borrow_mut().push(Command::Paste(self.id, target));
         None
@@ -229,12 +259,12 @@ impl Window for LinuxWindow {
 
     fn set_clipboard_text(&self, text: &str) {
         if !text.is_empty() {
-            self.commands.borrow_mut().push(Command::Copy(text.to_owned()));
+            self.commands.borrow_mut().push(Command::Copy(text.to_owned(), None));
         }
     }
 
-    fn set_clipboard_html(&self, text: &str, _: &str) {
-        self.set_clipboard_text(text);
+    fn set_clipboard_html(&self, text: &str, html: &str) {
+        if !text.is_empty() { self.commands.borrow_mut().push(Command::Copy(text.to_owned(), Some(html.to_owned()))); }
     }
 
     fn set_ime_area(&self, area: Rect) {
@@ -767,9 +797,22 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                             }
                         }
                     }
-                    Command::Copy(text) => {
-                        let data = DataTransferSendBuilder::new(text).with_type(TypeHint::Plaintext, |text: &String, _| Some(text.clone())).build();
-                        if let Err(e) = el.set_clipboard(data) {
+                    Command::PastePrimary(window, target) => {
+                        if let Some(ext) = primary_selection(el) {
+                            match ext.primary_selection().and_then(|id| id.map(|id| el.fetch_data_transfer(id, &TypeHint::Plaintext)).transpose()) {
+                                Ok(Some(serial)) => { self.pastes.insert(serial, (window, Some(target))); }
+                                Ok(None) => {}
+                                Err(e) => tracing::debug!("cannot read primary selection: {e}"),
+                            }
+                        }
+                    }
+                    Command::CopyPrimary(text) => {
+                        if let Some(ext) = primary_selection(el) {
+                            if let Err(e) = ext.set_primary_selection(clipboard_offer(text, None)) { tracing::debug!("cannot set primary selection: {e}"); }
+                        }
+                    }
+                    Command::Copy(text, html) => {
+                        if let Err(e) = el.set_clipboard(clipboard_offer(text, html)) {
                             tracing::warn!("cannot set the clipboard: {e}");
                         }
                     }
