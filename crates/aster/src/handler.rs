@@ -929,7 +929,7 @@ impl<P: Platform> Handler<P> {
                     remember: self.config.ssh.remember_passwords,
                     secrets: Arc::new(self.window_secrets(id)),
                 };
-                let remote = crate::remote::connect(&destination, launch.cols, launch.rows, launch.env.get("TERM").map(String::as_str), P::home_dir(), options);
+                let remote = crate::remote::connect::<P>(&destination, launch.cols, launch.rows, launch.env.get("TERM").map(String::as_str), P::home_dir(), options);
                 let (files, tx, waker) = (remote.files, self.file_tx.clone(), self.waker.clone());
                 let ssh_events = remote.events;
                 let events = self.store_events.clone();

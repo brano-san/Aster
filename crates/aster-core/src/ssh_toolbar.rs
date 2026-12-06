@@ -98,6 +98,7 @@ impl App {
         self.ssh_forwards.insert(pane, statuses);
         self.load_connected_viewer(pane);
         if let Some(p) = self.panes.get_mut(&pane) {
+            p.ssh_retry.connected(std::time::Instant::now());
             p.ssh_connecting = false;
         }
         if let Some(previous) = self.overlay.as_ref().filter(|overlay| overlay.kind == OverlayKind::SshPorts(pane)) {

@@ -221,6 +221,7 @@ pub(crate) struct Pane {
     pub(crate) workspace_cwd_probed: bool,
     pub(crate) disconnected: bool,
     pub ssh_connecting: bool,
+    pub(crate) ssh_retry: crate::ssh_status::Retry,
     reconnect_at: Option<Instant>,
     generation: u64,
     pub queued: Vec<u8>,
@@ -1165,7 +1166,7 @@ impl App {
         terminal.lock().record_completed_commands(self.config.terminal.command_history && !profile.private && !profile.viewer);
         terminal.lock().watch_lines(crate::highlights::watcher(&self.highlight_rules, &highlight_rules, &profile.id));
         if let Some(error) = errors.first() { self.highlight_notice(error); }
-        self.panes.insert(id, Pane { terminal, fixed_grid: false, row_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes.insert(id, Pane { terminal, fixed_grid: false, row_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
         id
     }
 
@@ -2616,6 +2617,7 @@ impl App {
         if p.exited.is_none() { self.effects.push(Effect::Kill { pane, host_id: p.host_id }); }
         p.host_id = None;
         p.disconnected = !restart;
+        p.ssh_retry = Default::default();
         p.ssh_connecting = false;
         p.generation += 1;
         let sink = Self::terminal_sink(p.route.clone(), pane, p.generation);
@@ -4107,7 +4109,9 @@ impl App {
         let persistent = p.profile.ssh.is_some() && p.profile.ssh_options.as_ref().and_then(|o| o.remote_session) == Some(true);
         let link_lost = persistent && code.is_none();
         let decision = p.profile.exit_decision(code);
-        match if link_lost { ExitDecision::Reconnect } else if persistent && (code == Some(127) || decision == ExitDecision::Reconnect) { ExitDecision::Keep } else { decision } {
+        let failed = persistent && code == Some(255);
+        if failed { p.disconnected = true; }
+        match if link_lost { ExitDecision::Reconnect } else if failed || persistent && (code == Some(127) || decision == ExitDecision::Reconnect) { ExitDecision::Keep } else { decision } {
             ExitDecision::Close => self.close_pane(pane),
             ExitDecision::Reconnect if p.retry_launch.is_some() => {
                 let cwd = p.retry_launch.as_ref().and_then(|launch| launch.cwd.clone());
@@ -4118,11 +4122,14 @@ impl App {
                 terminal.feed(format!("\r\n\x1b[0;2m{notice}\x1b[0m\r\n").as_bytes());
                 p.terminal = Arc::new(FairMutex::new(terminal));
                 p.title = None;
-                p.reconnect_at = Some(Instant::now() + RECONNECT_DELAY);
+                let now = Instant::now();
+                let delay = if link_lost { p.ssh_retry.delay(now) } else { RECONNECT_DELAY };
+                p.reconnect_at = Some(now + delay);
                 self.schedule_timer();
             }
             _ => {
                 let notice = match (p.task_launch.is_some(), code) {
+                    (_, _) if failed => crate::i18n::t("Disconnected — Enter to reconnect").to_owned(),
                     (_, Some(127)) if persistent => crate::i18n::t("The multiplexer is not installed on the server").to_owned(),
                     (true, Some(c)) => crate::i18n::tf("[Process exited with code {code}. Enter to rerun, S to open shell here.]", &[("code", &c.to_string())]),
                     (true, None) => crate::i18n::t("[Process exited. Enter to rerun, S to open shell here.]").to_owned(),

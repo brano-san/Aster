@@ -118,6 +118,33 @@ fn stacking_cycles_by_key_clicks_a_header_and_restores_the_expanded_pane() {
 }
 
 #[test]
+fn overview_frame_places_each_split_panes_first_glyph_at_the_card_origin() {
+    use aster_gfx::render::{kind, Color};
+    let (mut app, mut gfx) = app();
+    app.config.appearance.animations = false;
+    app.set_viewport(1100, 700, 1.0);
+    app.open_default_tab();
+    let left = app.focused_pane().unwrap();
+    app.run(Action::SplitRight);
+    let right = app.focused_pane().unwrap();
+    app.frame(&mut gfx, false);
+    app.panes[&left].terminal.lock().feed(b"\x1b[38;2;234;173;93mL");
+    app.panes[&right].terminal.lock().feed(b"\x1b[38;2;89;218;243mR");
+    app.run(Action::Overview);
+    app.frame(&mut gfx, false);
+    let cards = app.overview_cards().1;
+    assert_eq!(cards.len(), 2);
+    for (pane, color) in [(left, Color::rgb(0xeaad5d)), (right, Color::rgb(0x59daf3))] {
+        let card = cards.iter().find(|c| c.pane == pane).unwrap();
+        let inner = card.rect.inset(4.0 * app.ui(), 4.0 * app.ui());
+        let glyph = gfx.dl.instances.iter().find(|i| i.kind == kind::GLYPH && i.color == color.0
+            && i.clip[0] >= inner.x && i.clip[1] >= inner.y && i.clip[2] <= inner.right() && i.clip[3] <= inner.bottom()).unwrap();
+        assert!((glyph.rect[0] - inner.x).abs() <= 2.0 && (glyph.rect[1] - inner.y).abs() <= 2.0,
+            "pane {pane:?}: glyph {:?}, card {inner:?}", glyph.rect);
+    }
+}
+
+#[test]
 fn overview_renders_live_grids_without_resizing_and_routes_selection_to_the_other_tab() {
     let (mut a, mut gfx) = app();
     a.open_default_tab();
@@ -2607,7 +2634,7 @@ fn multiplexer_mapping_requires_our_listing_and_obeys_the_window_limit() {
     a.mux_event(source, Mux::Exit);
     a.take_effects();
     a.mux_event(source, Mux::Enter);
-    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write {..})));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write {bytes,..} if bytes.starts_with(b"list-windows"))));
 }
 
 #[test]

@@ -22,3 +22,19 @@ fn timed_out_decode_keeps_its_slot_and_only_two_jobs_wait() {
     assert_eq!(next.wait(Duration::from_secs(2)), Some(2));
     assert_eq!(last.wait(Duration::from_secs(2)), Some(3));
 }
+
+#[test]
+fn a_panicking_decode_releases_the_worker_for_queued_and_later_images() {
+    let decoder = Decoder::default();
+    let (release, gate) = mpsc::channel();
+    let failing = decoder.submit(move |_| {
+        gate.recv().unwrap();
+        panic!("test decode failed");
+    });
+    let queued = decoder.submit(|_| 7);
+    release.send(()).unwrap();
+    let timeout = Duration::from_secs(2);
+    assert_eq!(failing.wait(timeout), None::<()>);
+    assert_eq!(queued.wait(timeout), Some(7));
+    assert_eq!(decoder.submit(|_| 8).wait(timeout), Some(8));
+}

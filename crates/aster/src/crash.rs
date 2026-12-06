@@ -94,6 +94,10 @@ pub fn begin(dir: &Path, create_private: fn(&Path) -> io::Result<File>) -> io::R
     let dir = dir.to_owned();
     let prior = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("aster-image-decode") {
+            tracing::warn!("image decoder panicked: {info}");
+            return;
+        }
         let at = timestamp();
         if let Ok(mut report) = create_private(&dir.join(format!("crash-{at}.txt"))) {
             let active = EXTENSIONS.get().and_then(|e| e.try_lock().ok()).map(|e| e.join(", ")).unwrap_or_default();

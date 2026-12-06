@@ -66,7 +66,7 @@ fn run<P: Platform>(entry: &Installed, language: &str, input: Receiver<String>, 
     let file = super::extensions::entry_path(&entry.directory, entry.manifest.command.as_deref().unwrap_or_default()).map_err(|e| e.message())?;
     let mut command = Command::new(file);
     command.args(&entry.manifest.args).current_dir(&entry.directory).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = P::spawn_extension(&mut command).map_err(|error| error.to_string())?;
+    let mut child = P::spawn_extension(&mut command).map_err(io_message)?;
     let last_stderr = Arc::new(Mutex::new(String::new()));
     let outcome = communicate(&mut child, &entry.manifest, language, input, post, &last_stderr);
     if let Err(error) = outcome {
@@ -89,7 +89,7 @@ fn communicate(child: &mut Child, manifest: &aster_ext::Manifest, language: &str
                 break;
             }
         }
-    }).map_err(error_text)?;
+    }).map_err(io_message)?;
     let last = stderr.clone();
     let stderr = child.stderr.take().ok_or("Extension stderr is unavailable")?;
     let (stderr_closed, stderr_done) = bounded::<()>(0);
@@ -103,7 +103,7 @@ fn communicate(child: &mut Child, manifest: &aster_ext::Manifest, language: &str
                 *last.lock().unwrap_or_else(|e| e.into_inner()) = line.to_owned();
             }
         }
-    }).map_err(error_text)?;
+    }).map_err(io_message)?;
     let mut stdin = child.stdin.take().ok_or("Extension stdin is unavailable")?;
     thread::Builder::new().spawn(move || {
         for line in outgoing.iter() {
@@ -112,7 +112,7 @@ fn communicate(child: &mut Child, manifest: &aster_ext::Manifest, language: &str
                 break;
             }
         }
-    }).map_err(error_text)?;
+    }).map_err(io_message)?;
 
     let result = protocol(child, manifest, language, input, messages, out, post);
     if result.is_err() {
@@ -128,7 +128,7 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
     let mut initialized = false;
     out.try_send(request(1, "initialize", Some(json!({"version": env!("CARGO_PKG_VERSION"), "language": language})))).map_err(error_text)?;
     loop {
-        if let Some(status) = child.try_wait().map_err(error_text)? {
+        if let Some(status) = child.try_wait().map_err(io_message)? {
             return Err(format!("Extension exited ({status})"));
         }
         if awaiting.is_some() && Instant::now() >= deadline {
@@ -190,14 +190,14 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
 fn finish(child: &mut Child) -> Result<(), String> {
     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
     while Instant::now() < deadline {
-        if child.try_wait().map_err(error_text)?.is_some() {
+        if child.try_wait().map_err(io_message)?.is_some() {
             return Ok(());
         }
         thread::sleep(POLL);
     }
-    if child.try_wait().map_err(error_text)?.is_none() {
+    if child.try_wait().map_err(io_message)?.is_none() {
         let _ = child.kill();
-        child.wait().map_err(error_text)?;
+        child.wait().map_err(io_message)?;
     }
     Ok(())
 }
@@ -229,6 +229,10 @@ fn action(permissions: &aster_ext::Permissions, method: &str, params: Option<&Va
     let text = params.and_then(|params| params.get("text")).and_then(Value::as_str)
         .ok_or_else(|| RpcError { code: -32602, message: "Expected text".into(), data: None })?;
     Ok(make(text.to_owned()))
+}
+
+fn io_message(error: std::io::Error) -> String {
+    aster_core::extension_error::ExtensionError::Io(error).message()
 }
 
 fn error_text(error: impl std::fmt::Display) -> String {

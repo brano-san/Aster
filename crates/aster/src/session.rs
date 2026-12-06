@@ -21,13 +21,24 @@ pub struct RawOutput(Arc<Mutex<RawRing>>);
 #[derive(Default)]
 pub(crate) struct RawRing {
     output: Buffer,
-    stream: Option<Buffer>,
+    stream_end: u64,
+    tails: VecDeque<PublishedTail>,
     pending: Vec<u8>,
     published: usize,
     idle_since: Option<Instant>,
 }
 
-#[derive(Clone, Default)]
+struct PublishedTail {
+    stream_at: u64,
+    raw_at: u64,
+    bytes: Vec<u8>,
+}
+
+impl PublishedTail {
+    fn end(&self) -> u64 { self.stream_at + self.bytes.len() as u64 }
+}
+
+#[derive(Default)]
 struct Buffer {
     bytes: VecDeque<u8>,
     end: u64,
@@ -44,37 +55,68 @@ impl Buffer {
         self.bytes.extend(bytes);
     }
 
-    pub fn since(&self, start: u64, limit: usize) -> (Vec<u8>, u64) {
-        let available = (self.end - start.min(self.end)).min(self.bytes.len() as u64) as usize;
-        let take = available.min(limit);
-        (self.bytes.iter().skip(self.bytes.len() - take).copied().collect(), self.end.saturating_sub(start + take as u64))
+    fn copy_backwards(&self, end: u64, count: u64, out: &mut Vec<u8>) {
+        let first = self.end - self.bytes.len() as u64;
+        let start = end.saturating_sub(count).saturating_sub(first) as usize;
+        let stop = end.saturating_sub(first) as usize;
+        out.extend(self.bytes.range(start..stop).rev().copied());
     }
 }
 
 impl RawRing {
-    pub fn end(&self) -> u64 { self.stream.as_ref().unwrap_or(&self.output).end }
+    pub fn end(&self) -> u64 { self.stream_end }
 
     pub fn since(&self, start: u64, limit: usize) -> (Vec<u8>, u64) {
-        self.stream.as_ref().unwrap_or(&self.output).since(start, limit)
+        let requested = self.stream_end.saturating_sub(start);
+        let count = requested.min(limit.min(RAW_LIMIT) as u64);
+        let first = self.stream_end - count;
+        let mut bytes = Vec::with_capacity(count as usize);
+        let mut stream = self.stream_end;
+        let mut raw = self.output.end;
+        for tail in self.tails.iter().rev() {
+            if tail.end() <= first { break; }
+            self.output.copy_backwards(raw, stream - tail.end(), &mut bytes);
+            let skip = first.saturating_sub(tail.stream_at) as usize;
+            bytes.extend(tail.bytes[skip..].iter().rev().copied());
+            stream = tail.stream_at;
+            raw = tail.raw_at;
+        }
+        self.output.copy_backwards(raw, stream.saturating_sub(first), &mut bytes);
+        bytes.reverse();
+        let skipped = requested - bytes.len() as u64;
+        (bytes, skipped)
+    }
+
+    fn prune_tails(&mut self) {
+        let first = self.stream_end.saturating_sub(RAW_LIMIT as u64);
+        while self.tails.front().is_some_and(|tail| tail.end() <= first) { self.tails.pop_front(); }
     }
 
     pub fn publish_idle(&mut self, now: Instant) {
         if self.published < self.pending.len() && self.idle_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(200)) {
-            self.stream.get_or_insert_with(|| self.output.clone()).append(&self.pending[self.published..]);
+            let suffix = &self.pending[self.published..];
+            if let Some(tail) = self.tails.back_mut().filter(|tail| tail.end() == self.stream_end && tail.raw_at == self.output.end && tail.bytes.len() + suffix.len() <= FEED_SLICE) {
+                tail.bytes.extend_from_slice(suffix);
+            } else {
+                let discard = suffix.len().saturating_sub(RAW_LIMIT);
+                self.tails.push_back(PublishedTail { stream_at: self.stream_end + discard as u64, raw_at: self.output.end, bytes: suffix[discard..].to_vec() });
+            }
+            self.stream_end += suffix.len() as u64;
             self.published = self.pending.len();
+            self.prune_tails();
         }
     }
 
     fn update(&mut self, bytes: &[u8], pending: Vec<u8>, now: Instant) {
-        if let Some(stream) = &mut self.stream {
-            let previous = &self.pending[..self.published];
-            let skip = bytes.iter().zip(previous).take_while(|(a,b)| a == b).count();
-            stream.append(&bytes[skip..]);
-            self.published = if skip == bytes.len() {
-                pending.iter().zip(&previous[skip..]).take_while(|(a,b)| a == b).count()
-            } else { 0 };
-        }
+        let previous = &self.pending[..self.published];
+        let skip = bytes.iter().zip(previous).take_while(|(a,b)| a == b).count();
+        self.published = if skip == bytes.len() {
+            pending.iter().zip(&previous[skip..]).take_while(|(a,b)| a == b).count()
+        } else { 0 };
         self.output.append(bytes);
+        self.stream_end += (bytes.len() - skip) as u64;
+        if self.stream_end == self.output.end { self.tails.clear(); }
+        else { self.prune_tails(); }
         self.pending = pending;
         self.idle_since = (!self.pending.is_empty()).then_some(now);
     }

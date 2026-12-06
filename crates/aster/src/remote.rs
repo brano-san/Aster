@@ -157,9 +157,10 @@ pub fn key_files(directory: Option<PathBuf>, home: Option<PathBuf>) -> std::io::
     Ok((directory, entries))
 }
 
-pub fn connect(destination: &str, cols: u16, rows: u16, env_term: Option<&str>, home: Option<PathBuf>, options: Options) -> Remote {
+pub fn connect<P: aster_platform::Platform>(destination: &str, cols: u16, rows: u16, env_term: Option<&str>, home: Option<PathBuf>, options: Options) -> Remote {
     let home = home.unwrap_or_default();
     let req = Request {
+        resolve: P::resolve_host,
         profile_id: options.profile_id,
         destination: destination.to_owned(),
         cols,

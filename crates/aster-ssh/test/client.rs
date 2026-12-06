@@ -182,7 +182,9 @@ fn a_changed_host_key_is_refused_with_a_warning() {
     let (port, _) = serve();
     let dir = temp_ssh_dir();
     std::fs::write(dir.join("known_hosts"), format!("[127.0.0.1]:{port} {}\n", CLIENT_PUB.trim())).unwrap();
-    let mut pane = connect_to(port, dir);
+    let mut req = request(format!("ann@127.0.0.1:{port}"), dir);
+    req.profile.remote_session = Some(true);
+    let mut pane = Pane { conn: start(req), seen: String::new() };
     pane.wait_for("has changed");
     assert_eq!(pane.exit(), FAILED);
     assert!(!pane.seen.contains("password"));
@@ -784,4 +786,77 @@ fn persistent_reconnects_require_an_explicit_remote_exit_status() {
         pane.send(input);
         assert_eq!(pane.conn.exit.recv_timeout(Duration::from_secs(10)).unwrap(), expected);
     }
+}
+
+#[test]
+fn persistent_failures_distinguish_permanent_decisions_from_transport() {
+    use russh::Error;
+    use std::io::ErrorKind;
+    for error in [Error::UnknownKey, Error::KeyChanged { line: 1 }, Error::RequestDenied, Error::UnknownAlgo, Error::InvalidConfig(String::new())] {
+        assert_eq!(SessionError::from(error).exit(true), Some(FAILED));
+    }
+    for reason in [Diagnostic::Denied("test".into()), Diagnostic::Cancelled, Diagnostic::NoAlgorithms("cipher"), Diagnostic::Jumps] {
+        assert_eq!(SessionError::from(reason.english()).exit(true), Some(FAILED));
+    }
+    for kind in [ErrorKind::ConnectionRefused, ErrorKind::TimedOut, ErrorKind::WouldBlock, ErrorKind::NetworkUnreachable] {
+        let failure = SessionError::from(Error::IO(kind.into()));
+        assert_eq!(failure.exit(true), None);
+        assert_eq!(failure.exit(false), Some(FAILED));
+    }
+    assert_eq!(SessionError::from(Error::IO(ErrorKind::NotFound.into())).exit(true), Some(FAILED));
+    assert_eq!(SessionError::from(Error::Disconnect).exit(true), None);
+}
+
+#[test]
+fn persistent_server_rejection_and_cancel_end_the_connection() {
+    let (port, _) = serve();
+    let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+    req.profile.remote_session = Some(true);
+    for trust in [false, true] {
+        let mut pane = Pane { conn: start(req.clone()), seen: String::new() };
+        pane.wait_for("(yes/no)? ");
+        if trust {
+            pane.send("yes\r");
+            for _ in 0..3 {
+                pane.wait_for("password: ");
+                pane.seen.clear();
+                pane.send("wrong\r");
+            }
+        } else { pane.send("no\r"); }
+        assert_eq!(pane.conn.exit.recv_timeout(Duration::from_secs(8)).unwrap(), Some(FAILED));
+    }
+}
+
+#[test]
+fn persistent_dns_and_invalid_algorithms_reach_the_correct_exit_path() {
+    let mut req = request("ann@host".into(), temp_ssh_dir());
+    req.profile.remote_session = Some(true);
+    req.resolve = |_, _| Err(std::io::ErrorKind::WouldBlock.into());
+    assert_eq!(start(req.clone()).exit.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+    req.resolve = |_, _| Err(std::io::ErrorKind::NotFound.into());
+    assert_eq!(start(req.clone()).exit.recv_timeout(Duration::from_secs(5)).unwrap(), Some(FAILED));
+    req.resolve = |_, _| panic!("invalid algorithms must be rejected before connecting");
+    req.profile.algorithms.get_or_insert_with(Default::default).kex = Some(vec!["invalid".into()]);
+    assert_eq!(start(req).exit.recv_timeout(Duration::from_secs(5)).unwrap(), Some(FAILED));
+}
+
+#[test]
+fn persistent_prompt_cancellation_and_jump_cycles_end_without_retry() {
+    let (port, _) = serve();
+    let mut req = request(format!("127.0.0.1:{port}"), temp_ssh_dir());
+    req.profile.remote_session = Some(true);
+    req.verify_host_keys = false;
+    for prompt in ["Login as: ", "password: "] {
+        let mut pane = Pane { conn: start(req.clone()), seen: String::new() };
+        pane.wait_for(prompt);
+        pane.send("\x03");
+        pane.wait_for("SSH connection cancelled");
+        assert_eq!(pane.exit(), FAILED);
+        req.profile.user = Some("ann".into());
+    }
+    req.profile.proxy = Some(SshProxy::Jump { profile: "cycle".into() });
+    req.jump_profiles = Arc::new([("cycle".into(), (req.destination.clone(), req.profile.clone()))].into());
+    let mut pane = Pane { conn: start(req), seen: String::new() };
+    pane.wait_for("too many jump hosts");
+    assert_eq!(pane.exit(), FAILED);
 }

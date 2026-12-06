@@ -117,3 +117,29 @@ fn idle_tail_is_published_once_and_discarded_after_unrecorded_output() {
     output.record_slice(b"service message",b"unrecorded prefix".to_vec(),false);
     assert_eq!(output.snapshot(),b"user s!");
 }
+
+#[test]
+fn idle_publication_stores_only_new_tail_bytes_and_reuses_committed_history() {
+    let now = Instant::now();
+    let idle = now + Duration::from_millis(200);
+    let mut ring = RawRing::default();
+    ring.update(&vec![b'a'; RAW_LIMIT], b"s".to_vec(), now);
+    ring.publish_idle(idle);
+    ring.update(b"", b"se".to_vec(), now);
+    ring.publish_idle(idle);
+    ring.publish_idle(idle);
+    assert_eq!(ring.tails.iter().map(|t| t.bytes.len()).sum::<usize>(), 2);
+    assert_eq!(ring.since(RAW_LIMIT as u64 - 2, 8), (b"aase".to_vec(), 0));
+    ring.update(b"se!", Vec::new(), now);
+    assert!(ring.tails.is_empty());
+    assert_eq!(ring.since(RAW_LIMIT as u64 + 2, 8), (b"!".to_vec(), 0));
+
+    let start = ring.end();
+    ring.update(b"", b"sec".to_vec(), now);
+    ring.publish_idle(idle);
+    ring.update(b"<secret>", Vec::new(), now);
+    assert_eq!(ring.since(start, 32), (b"sec<secret>".to_vec(), 0));
+    assert_eq!(ring.since(start, 5), (b"cret>".to_vec(), 6));
+    ring.update(&vec![b'z'; RAW_LIMIT], Vec::new(), now);
+    assert!(ring.tails.is_empty());
+}

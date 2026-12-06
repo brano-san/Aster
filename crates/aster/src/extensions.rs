@@ -90,7 +90,7 @@ impl Host {
                                 let result = download::<P>(&url, 1024 * 1024).and_then(|bytes| catalog(&bytes));
                                 Download::Catalog(window, url, result)
                             }) {
-                                post(Event::Reply(window, Reply::Catalog { url: reply_url, result: Err(error.to_string()) }));
+                                post(Event::Reply(window, Reply::Catalog { url: reply_url, result: Err(Error::Io(error).message()) }));
                             }
                         }
                         Ok(Input::Request(window, Request::InstallCatalog(entry))) => {
@@ -98,7 +98,7 @@ impl Host {
                                 let result = download::<P>(&entry.url, MAX_ARCHIVE);
                                 Download::Package(window, entry, result)
                             }) {
-                                post(Event::Reply(window, Reply::Operation(Err(error.to_string()))));
+                                post(Event::Reply(window, Reply::Operation(Err(Error::Io(error).message()))));
                             }
                         }
                         Ok(Input::Request(window, Request::InstallFile(path))) => {
@@ -230,7 +230,7 @@ impl State {
                         process = Some(started);
                         installed.status = Status::Starting;
                     }
-                    Err(error) => installed.status = Status::Failed(error.to_string()),
+                    Err(error) => installed.status = Status::Failed(Error::Io(error).message()),
                 }
             }
             self.mounted.insert(id, Mounted { installed, generation: self.generation, enabled: entry.enabled, permission_status, stream: None, process });
@@ -352,7 +352,7 @@ fn scan(root: &Path, disabled: &[String]) -> Registry {
     let dirs = match fs::read_dir(root) {
         Ok(dirs) => dirs,
         Err(error) if error.kind() == ErrorKind::NotFound => return Registry::default(),
-        Err(error) => return Registry { errors: vec![ScanError { directory: root.into(), error: error.to_string() }], ..Registry::default() },
+        Err(error) => return Registry { errors: vec![ScanError { directory: root.into(), error: Error::Io(error).message() }], ..Registry::default() },
     };
     let mut sources = Vec::new();
     let mut errors = Vec::new();
@@ -361,7 +361,7 @@ fn scan(root: &Path, disabled: &[String]) -> Registry {
             Ok(dir) if dir.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink()) => dir.path(),
             Ok(_) => continue,
             Err(error) => {
-                errors.push(ScanError { directory: root.into(), error: error.to_string() });
+                errors.push(ScanError { directory: root.into(), error: Error::Io(error).message() });
                 continue;
             }
         };

@@ -73,6 +73,23 @@ pub(crate) fn exit_reason(code: Option<u32>) -> String {
 }
 
 #[derive(Default)]
+pub(crate) struct Retry {
+    failures: u8,
+    online: Option<Instant>,
+}
+
+impl Retry {
+    pub(crate) fn connected(&mut self, now: Instant) { self.online.get_or_insert(now); }
+
+    pub(crate) fn delay(&mut self, now: Instant) -> Duration {
+        if self.online.take().is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_secs(60)) { self.failures = 0; }
+        let seconds = (1_u64 << self.failures).min(30);
+        self.failures = (self.failures + 1).min(5);
+        Duration::from_secs(seconds)
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Tracker {
     pub(crate) status: Option<Status>,
     attempts: u32,

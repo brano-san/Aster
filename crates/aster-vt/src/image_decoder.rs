@@ -45,7 +45,7 @@ impl Decoder {
             if std::thread::Builder::new().name("aster-image-decode".into()).spawn(move || {
                 let mut next = work;
                 loop {
-                    next();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(next));
                     let mut state = shared.0.lock().unwrap();
                     if let Some(work) = state.queue.pop_front() { next = work; }
                     else { state.running = false; break; }

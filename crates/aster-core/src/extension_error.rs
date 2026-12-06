@@ -83,7 +83,11 @@ impl ExtensionError {
                 aster_ext::ManifestError::Path(path) => tf("Invalid extension path: {path}", &[("path",path)]),
             },
             Self::Catalog(reason) => tf("Cannot read the extension catalog: {reason}", &[("reason", reason)]),
-            Self::Io(error) => crate::i18n::platform_error(error.kind(), &error.to_string()),
+            Self::Io(error) => match error.kind() {
+                std::io::ErrorKind::NotFound => t("Extension file or program not found"),
+                std::io::ErrorKind::PermissionDenied => t("Extension access denied"),
+                _ => t("Extension I/O error"),
+            }.into(),
         }
     }
 }

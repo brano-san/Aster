@@ -60,7 +60,7 @@ fn edit(original: &str, block: Option<&str>) -> Result<(String, String, String),
 
 pub(super) async fn execute(conn: &Conn, command: &str, input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let exchange = async {
-        let channel = conn.open_session().await.map_err(Error::Detail)?;
+        let channel = conn.open_session().await.map_err(|e| Error::Detail(e.to_string()))?;
         let (mut rx, tx) = channel.split();
         tx.exec(true, command).await.map_err(|e| Error::Detail(e.to_string()))?;
         let send = async {

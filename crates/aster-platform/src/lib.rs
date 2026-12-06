@@ -256,6 +256,10 @@ pub trait Platform: 'static {
     type Renderer: Renderer<Window = <Self::Windows as WindowSystem>::Window>;
     type Text: TextBackend;
     fn text() -> Result<Self::Text, PlatformError>;
+    fn resolve_host(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map(Iterator::collect)
+    }
+
     fn prepare_child(_command: &mut std::process::Command) {}
     fn prepare_relaunch(command: &mut std::process::Command) { Self::prepare_child(command); }
     fn child_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {

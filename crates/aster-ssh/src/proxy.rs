@@ -1,21 +1,22 @@
+use crate::client::{Resolver, SessionError};
 use aster_proto::ssh::{proxy_endpoint, SshProxy};
 use std::io::{self, ErrorKind};
 use std::net::IpAddr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-pub(crate) async fn connect(proxy: &SshProxy, host: &str, port: u16) -> Result<TcpStream, String> {
+pub(crate) async fn connect(proxy: &SshProxy, host: &str, port: u16, resolve: Resolver) -> Result<TcpStream, SessionError> {
     let address = match proxy {
         SshProxy::Socks { address } | SshProxy::Http { address } => address,
         _ => return Err("invalid proxy transport".into()),
     };
     let endpoint = proxy_endpoint(address).ok_or("the proxy address must be host:port")?;
-    let mut stream = TcpStream::connect(endpoint).await.map_err(|e| format!("cannot connect to the proxy {address}: {e}"))?;
+    let mut stream = crate::client::connect_tcp(endpoint.0, endpoint.1, resolve).await?;
     let handshake = match proxy {
         SshProxy::Socks { .. } => socks5_connect(&mut stream, host, port).await,
         _ => http_connect(&mut stream, host, port).await,
     };
-    handshake.map_err(|e| format!("proxy {address} could not open {host}:{port}: {e}"))?;
+    handshake.map_err(|e| SessionError::io(&e, format!("proxy {address} could not open {host}:{port}: {e}")))?;
     Ok(stream)
 }
 

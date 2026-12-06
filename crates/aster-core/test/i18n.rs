@@ -339,3 +339,15 @@ fn transfer_ssh_git_and_package_errors_preserve_values_in_russian() {
     assert!(crate::transfer_message::TransferMessage::Write("a".into()).message().contains("записать a"));
     set_language("en");
 }
+
+#[test]
+fn extension_io_errors_show_the_localized_reason_for_each_kind() {
+    use crate::extension_error::ExtensionError;
+    use std::io::{Error, ErrorKind};
+    set_language("ru");
+    for (kind, expected) in [(ErrorKind::NotFound, "Файл или программа расширения не найдены"),
+        (ErrorKind::PermissionDenied, "Доступ к расширению запрещён"), (ErrorKind::Other, "Ошибка ввода-вывода расширения")] {
+        assert_eq!(ExtensionError::from(Error::new(kind, "system detail")).message(), expected);
+    }
+    set_language("en");
+}

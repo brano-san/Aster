@@ -22,6 +22,7 @@ struct Group {
     listing: bool,
     token: u64,
     verified: bool,
+    successful_listing: bool,
     warned: bool,
     truncated: bool,
     queued: HashSet<u32>,
@@ -48,6 +49,7 @@ impl App {
                 group.token = std::collections::hash_map::RandomState::new().hash_one(source);
                 group.listing = true;
                 group.verified = false;
+                group.successful_listing = false;
                 group.found.clear();
                 group.queued.clear();
                 group.relist = false;
@@ -61,7 +63,7 @@ impl App {
             }).is_err() { return; }
             use std::hash::BuildHasher;
             let token = std::collections::hash_map::RandomState::new().hash_one(source);
-            self.multiplexers.groups.insert(source,Group { windows: Default::default(),names: Default::default(),leaves: Default::default(),waiting: Default::default(),waiting_bytes:0,output,size:None,listing:true,token,verified:false,warned:false,truncated:false,queued:Default::default(),relist:false,found:Vec::new() });
+            self.multiplexers.groups.insert(source,Group { windows: Default::default(),names: Default::default(),leaves: Default::default(),waiting: Default::default(),waiting_bytes:0,output,size:None,listing:true,token,verified:false,successful_listing:false,warned:false,truncated:false,queued:Default::default(),relist:false,found:Vec::new() });
             self.effects.push(Effect::Write {pane:source,bytes:multiplexer::list(token)});
             return;
         }
@@ -69,6 +71,7 @@ impl App {
         match event {
             Event::Enter => {}
             Event::Exit => {
+                if group.successful_listing { self.multiplexers.entered.remove(&source); }
                 self.effects.retain(|e| !matches!(e,Effect::Write {pane,..} if *pane == source || self.multiplexers.routes.get(pane).is_some_and(|p| p.0 == source)));
                 let windows: Vec<_> = group.windows.values().copied().collect();
                 for tab in windows { self.remove_mux_tab(tab); }
@@ -97,6 +100,7 @@ impl App {
                 group.listing = false;
                 let found = std::mem::take(&mut group.found);
                 let complete = !std::mem::take(&mut group.truncated) && success && token == Some(group.token);
+                group.successful_listing |= success && token == Some(group.token);
                 if !found.is_empty() || group.verified && complete {
                     group.verified = true;
                     let ids: HashSet<_> = found.iter().map(|f| f.0).collect();
@@ -257,3 +261,7 @@ impl App {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "../test/multiplexer.rs"]
+mod tests;

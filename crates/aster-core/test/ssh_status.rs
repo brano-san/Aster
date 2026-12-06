@@ -92,3 +92,28 @@ fn local_panes_have_no_ssh_status() {
     a.exited(pane, Some(1));
     assert_eq!(a.pane_ssh_status(pane), None);
 }
+
+#[test]
+fn persistent_retry_caps_and_resets_only_after_a_minute_online() {
+    let start = Instant::now();
+    let mut retry = Retry::default();
+    for seconds in [1, 2, 4, 8, 16, 30, 30] {
+        assert_eq!(retry.delay(start), Duration::from_secs(seconds));
+    }
+    retry.connected(start);
+    assert_eq!(retry.delay(start + Duration::from_secs(59)), Duration::from_secs(30));
+    retry.connected(start);
+    retry.connected(start + Duration::from_secs(59));
+    assert_eq!(retry.delay(start + Duration::from_secs(60)), Duration::from_secs(1));
+}
+
+#[test]
+fn persistent_auth_failure_waits_for_manual_enter() {
+    let (mut app, pane) = ssh_app(OnExit::Reconnect);
+    app.panes.get_mut(&pane).unwrap().profile.ssh_options.get_or_insert_with(Default::default).remote_session = Some(true);
+    app.exited(pane, Some(255));
+    assert!(app.panes[&pane].disconnected);
+    assert!(matches!(app.pane_ssh_status(pane), Some(Status::Disconnected { .. })));
+    assert!(app.task_key(crate::input::Key::Enter));
+    assert!(app.take_effects().iter().any(|e| matches!(e, crate::app::Effect::Spawn { .. })));
+}

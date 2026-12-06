@@ -5,6 +5,7 @@ mod animations;
 mod autostart;
 mod child_env;
 mod desktop;
+mod dns;
 mod explorer;
 mod fonts;
 mod gl;
@@ -80,6 +81,8 @@ impl Platform for Linux {
     fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
         pty::spawn(req)
     }
+
+    fn resolve_host(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { dns::resolve(host, port) }
 
     fn prepare_child(command: &mut std::process::Command) { child_env::restore(command); }
     fn prepare_relaunch(command: &mut std::process::Command) { child_env::relaunch(command); }
