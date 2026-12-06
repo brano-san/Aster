@@ -384,6 +384,46 @@ pub enum TabBarPosition {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Animations {
+    #[default]
+    System,
+    On,
+    Off,
+}
+
+impl Animations {
+    pub fn enabled(self, system: bool) -> bool {
+        match self {
+            Self::System => system,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Animations {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Value {
+            Flag(bool),
+            Mode(String),
+        }
+        match Value::deserialize(deserializer)? {
+            Value::Flag(true) => Ok(Self::System),
+            Value::Flag(false) => Ok(Self::Off),
+            Value::Mode(mode) => match mode.to_ascii_lowercase().as_str() {
+                "system" => Ok(Self::System),
+                "on" => Ok(Self::On),
+                "off" => Ok(Self::Off),
+                _ => Err(serde::de::Error::unknown_variant(&mode, &["system", "on", "off"])),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Appearance {
@@ -393,7 +433,7 @@ pub struct Appearance {
     pub color_scheme: String,
     pub light_color_scheme: String,
     pub cycle_tabs: bool,
-    pub animations: bool,
+    pub animations: Animations,
     pub tray: bool,
     pub ui_font: String,
     pub ui_from_scheme: bool,
@@ -434,7 +474,7 @@ impl Default for Appearance {
             color_scheme: "Aster Dark".into(),
             light_color_scheme: "Aster Light".into(),
             cycle_tabs: true,
-            animations: true,
+            animations: Animations::System,
             tray: false,
             ui_font: String::new(),
             ui_from_scheme: true,

@@ -221,14 +221,10 @@ fn restart_button_tracks_startup_changes_and_uses_the_restart_effect() {
     assert!(a.settings_geometry().unwrap().restart.is_none());
     typed(&mut a, "terminal.open-on-start");
     key(&mut a, Key::Enter);
-    key(&mut a, Key::Home);
-    key(&mut a, Key::Enter);
     assert!(!saved(&mut a).unwrap().terminal.open_on_start);
     let r = a.settings_geometry().unwrap().restart.unwrap();
     a.settings_click(r.x + 4.0, r.y + 4.0);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Restart)));
-    key(&mut a, Key::Enter);
-    key(&mut a, Key::End);
     key(&mut a, Key::Enter);
     assert!(a.settings_geometry().unwrap().restart.is_none());
 }
@@ -624,16 +620,21 @@ fn install_action_is_visible_only_for_an_unpacked_nonportable_copy() {
 }
 
 #[test]
-fn boolean_options_save_only_after_choosing_an_item() {
+fn boolean_options_switch_with_one_key_press() {
     let mut a = app();
     a.run(Action::Settings);
     typed(&mut a, "blinking");
-    key(&mut a, Key::Enter);
     assert!(a.config().terminal.cursor_blink);
-    key(&mut a, Key::Home);
     key(&mut a, Key::Enter);
     assert!(!a.config().terminal.cursor_blink);
+    assert!(a.settings.as_ref().unwrap().choice_menu.is_none());
     assert_eq!(saved(&mut a).map(|c| c.terminal.cursor_blink), Some(false));
+    key(&mut a, Key::Right);
+    assert!(a.config().terminal.cursor_blink);
+    key(&mut a, Key::Left);
+    assert!(!a.config().terminal.cursor_blink);
+    key(&mut a, Key::Enter);
+    assert!(a.config().terminal.cursor_blink);
     key(&mut a, Key::Escape);
     assert!(a.settings_open(), "the first escape clears the query");
     key(&mut a, Key::Escape);
@@ -762,16 +763,63 @@ fn moving_the_selection_scrolls_it_into_view() {
 }
 
 #[test]
-fn clicking_a_boolean_option_applies_it() {
+fn clicking_a_boolean_switch_or_its_card_flips_it_once() {
     let mut a = app();
     a.chrome = a.tab_chrome();
     a.run(Action::Settings);
     typed(&mut a, "copy on select");
     let row = a.settings_geometry().unwrap().rows.into_iter().find(|r| matches!(r.kind, RowKind::Item(_))).unwrap();
-    a.settings_click(row.control.x + 20.0, row.control.y + 10.0);
-    let off = a.settings_geometry().unwrap().suggestions[0].1;
-    a.settings_click(off.x + 5.0, off.y + 5.0);
+    assert!(a.config().terminal.copy_on_select);
+    a.settings_click(row.control.right() - 10.0, row.control.y + 10.0);
     assert!(!a.config().terminal.copy_on_select);
+    assert!(a.settings_geometry().unwrap().suggestions.is_empty());
+    a.on_event(Event::MouseUp { button: crate::input::MouseButton::Left, x: row.control.right() - 10.0, y: row.control.y + 10.0 });
+    a.settings_click(row.rect.x + 30.0, row.rect.y + row.rect.h / 2.0);
+    assert!(a.config().terminal.copy_on_select);
+}
+
+#[test]
+fn action_cards_run_when_clicked_anywhere_and_only_once() {
+    let mut a = app();
+    a.chrome = a.tab_chrome();
+    a.run(Action::Settings);
+    typed(&mut a, "action.open-log");
+    a.take_effects();
+    let row = a.settings_geometry().unwrap().rows.into_iter().find(|r| matches!(r.kind, RowKind::Item(_))).unwrap();
+    a.settings_click(row.rect.x + 30.0, row.rect.y + row.rect.h / 2.0);
+    let opened = a.take_effects().iter().filter(|e| matches!(e, Effect::OpenLog)).count();
+    assert_eq!(opened, 1);
+    a.on_event(Event::MouseUp { button: crate::input::MouseButton::Left, x: row.rect.x + 30.0, y: row.rect.y + row.rect.h / 2.0 });
+    a.settings_click(row.control.x + 10.0, row.control.y + 10.0);
+    let opened = a.take_effects().iter().filter(|e| matches!(e, Effect::OpenLog)).count();
+    assert_eq!(opened, 1);
+}
+
+#[test]
+fn every_setting_has_an_icon_and_controls_share_one_width() {
+    for setting in SETTINGS {
+        assert!(!crate::settings::setting_icon(setting).is_empty(), "{}", setting.key);
+        let width = control_width(setting.control);
+        match setting.control {
+            Control::Toggle => assert_eq!(width, crate::settings::TOGGLE_WIDTH),
+            Control::ReadOnly(_) => assert_eq!(width, 0.0),
+            _ => assert_eq!(width, crate::settings::CONTROL_WIDTH, "{}", setting.key),
+        }
+    }
+}
+
+#[test]
+fn long_descriptions_grow_the_card_instead_of_overflowing() {
+    let mut page = SettingsPage::new();
+    page.show_page(PAGES.iter().position(|&page| page == SYSTEM).unwrap());
+    let content = Rect::new(0.0, 0.0, 1000.0, 2000.0);
+    let item = page.shown[page.shown.len() - 1];
+    let before = geometry(content, 1.0, &page);
+    let height = |geo: &SettingsGeometry| geo.rows.iter().find(|r| matches!(r.kind, RowKind::Item(n) if page.shown[n] == item)).unwrap().rect.h;
+    page.hint_rows.insert(item, vec!["one".into(), "two".into(), "three".into()]);
+    let after = geometry(content, 1.0, &page);
+    assert!(height(&after) > height(&before));
+    assert!(height(&before) >= 64.0);
 }
 
 #[test]

@@ -288,6 +288,7 @@ pub(crate) enum Drag {
     SnippetResize,
     Plus,
     SettingsScrollbar { page: usize, grab: f32 },
+    SettingsCard(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -974,7 +975,7 @@ impl App {
     }
 
     pub fn animations(&self) -> bool {
-        self.config.appearance.animations && self.system_animations
+        self.config.appearance.animations.enabled(self.system_animations)
     }
 
     pub fn clock(&self) -> Instant {
@@ -3947,6 +3948,7 @@ impl App {
                 self.run(Action::Settings);
             }
             Drag::Plus if self.chrome.plus.contains(x, y) => self.open_default_tab(),
+            Drag::SettingsCard(_) => self.dirty = true,
             _ => {}
         }
     }

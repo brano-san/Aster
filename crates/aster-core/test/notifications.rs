@@ -42,7 +42,7 @@ fn background_notification_click_selects_the_tab_after_it_moves() {
 
 fn output_watch_app() -> App {
     let mut config = Config::default();
-    config.appearance.animations = false;
+    config.appearance.animations = crate::config::Animations::Off;
     let mut app = App::new(config, vec![Profile::new("local", "Shell", "shell", &[])], true, None, Arc::new(|| {}));
     app.open_default_tab();
     app.take_effects();

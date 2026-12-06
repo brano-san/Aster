@@ -75,7 +75,7 @@ fn app() -> (App, Gfx<Mono>) {
 fn app_with_chord() -> (App, Gfx<Mono>) {
     let (mut a, mut gfx) = app();
     let mut config = Config::default();
-    config.appearance.animations = false;
+    config.appearance.animations = crate::config::Animations::Off;
     config.hotkeys.insert("split-right".into(), vec!["Ctrl-K Ctrl-R".into()]);
     a.set_config(config);
     a.open_tab(profile("local:a"));
@@ -121,7 +121,7 @@ fn stacking_cycles_by_key_clicks_a_header_and_restores_the_expanded_pane() {
 fn overview_frame_places_each_split_panes_first_glyph_at_the_card_origin() {
     use aster_gfx::render::{kind, Color};
     let (mut app, mut gfx) = app();
-    app.config.appearance.animations = false;
+    app.config.appearance.animations = crate::config::Animations::Off;
     app.set_viewport(1100, 700, 1.0);
     app.open_default_tab();
     let left = app.focused_pane().unwrap();
@@ -500,7 +500,7 @@ fn spawns(effects: &[Effect]) -> Vec<(PaneId, Launch)> {
 #[test]
 fn moving_over_a_palette_row_starts_the_hover_transition() {
     let (mut a, mut gfx) = app();
-    a.config.appearance.animations = true;
+    a.config.appearance.animations = crate::config::Animations::System;
     a.open_default_tab();
     a.open_overlay(OverlayKind::Commands);
     a.overlay.as_mut().unwrap().opened_at -= std::time::Duration::from_secs(1);
@@ -517,7 +517,7 @@ fn moving_over_a_palette_row_starts_the_hover_transition() {
 #[test]
 fn pane_transition_resizes_the_terminal_once_and_snaps_when_disabled() {
     let (mut a, mut gfx) = app();
-    a.config.appearance.animations = true;
+    a.config.appearance.animations = crate::config::Animations::System;
     a.open_default_tab();
     a.frame(&mut gfx, false);
     let original = a.focused_pane().unwrap();
@@ -810,13 +810,33 @@ fn system_preference_clears_animations_and_combines_with_config() {
     assert!(a.bell.is_none() && a.tab_toast.is_none());
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Timer(_))));
 
-    config.appearance.animations = false;
+    config.appearance.animations = crate::config::Animations::Off;
     a.set_config(config.clone());
     a.on_event(Event::Animations(true));
     assert!(!a.animations());
-    config.appearance.animations = true;
+    config.appearance.animations = crate::config::Animations::System;
+    a.set_config(config.clone());
+    assert!(a.animations() && a.cursor_blink_enabled());
+    a.on_event(Event::Animations(false));
+    assert!(!a.animations());
+    config.appearance.animations = crate::config::Animations::On;
     a.set_config(config);
     assert!(a.animations() && a.cursor_blink_enabled());
+}
+
+#[test]
+fn animation_settings_read_old_switches_and_the_three_modes() {
+    use crate::config::Animations;
+    let read = |text: &str| Config::parse(&format!("[appearance]\nanimations = {text}")).unwrap().appearance.animations;
+    assert_eq!(read("true"), Animations::System);
+    assert_eq!(read("false"), Animations::Off);
+    assert_eq!(read("'system'"), Animations::System);
+    assert_eq!(read("'on'"), Animations::On);
+    assert_eq!(read("'off'"), Animations::Off);
+    assert_eq!(Config::default().appearance.animations, Animations::System);
+    let mut config = Config::default();
+    config.appearance.animations = Animations::On;
+    assert_eq!(Config::parse(&toml::to_string(&config).unwrap()).unwrap().appearance.animations, Animations::On);
 }
 
 #[test]
@@ -971,7 +991,7 @@ fn control_session_maps_windows_routes_input_and_releases_only_mapped_tabs_on_ex
 #[test]
 fn cached_rows_match_a_fresh_draw_after_text_selection_scroll_and_palette_changes() {
     let (mut app,mut gfx) = app();
-    app.config.appearance.animations = false;
+    app.config.appearance.animations = crate::config::Animations::Off;
     app.config.terminal.cursor_blink = false;
     app.open_default_tab();
     app.frame(&mut gfx,false);
@@ -1002,7 +1022,7 @@ fn cached_rows_match_a_fresh_draw_after_text_selection_scroll_and_palette_change
 #[ignore]
 fn measure_one_changed_row_in_a_two_hundred_by_sixty_terminal() {
     let (mut app,mut gfx) = app();
-    app.config.appearance.animations = false;
+    app.config.appearance.animations = crate::config::Animations::Off;
     app.config.terminal.cursor_blink = false;
     app.open_default_tab();
     app.frame(&mut gfx,false);
@@ -1415,7 +1435,7 @@ fn task_pause_waits_for_enter_then_can_open_a_shell_or_cancel() {
 #[test]
 fn reconnect_reuses_the_launch_and_preserves_output_in_a_background_pane() {
     let (mut a, mut g) = app();
-    a.config.appearance.animations = false;
+    a.config.appearance.animations = crate::config::Animations::Off;
     a.open_tab(Profile { on_exit: crate::profile::OnExit::Reconnect, ..serial_profile("device:?,8N1") });
     key(&mut a, Key::Enter, Mods::NONE);
     a.frame(&mut g, false);
@@ -2742,7 +2762,7 @@ fn primary_paste_targets_search_settings_sftp_and_rename_fields() {
         assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetPrimarySelection(t) if t == "a+bc")));
     }
     let (mut a, mut gfx, pane) = transfer_pane();
-    a.config.appearance.animations = false;
+    a.config.appearance.animations = crate::config::Animations::Off;
     a.set_primary_selection_enabled(true);
     a.open_search();
     a.paste("abc".into());

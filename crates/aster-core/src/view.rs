@@ -144,6 +144,30 @@ fn wrapped_info<B: TextBackend>(g: &mut Gfx<B>, text: &str, style: FontStyle, wi
     lines
 }
 
+fn setting_card<B: TextBackend>(g: &mut Gfx<B>, card: Rect, theme: crate::theme::Theme, s: f32, hover: Option<Color>, pressed: bool, focused: bool) {
+    let radius = (crate::settings::CARD_RADIUS * s).round();
+    let line = (1.0 * s).round().max(1.0);
+    g.dl.round_rect(card, theme.overlay, radius);
+    if pressed {
+        g.dl.round_rect(card, theme.button_press, radius);
+    } else if let Some(fill) = hover {
+        g.dl.round_rect(card, fill, radius);
+    }
+    if focused {
+        g.dl.outline(card, theme.accent, radius, 2.0 * line);
+    } else {
+        g.dl.outline(card, theme.overlay_border, radius, line);
+    }
+}
+
+fn control_box<B: TextBackend>(g: &mut Gfx<B>, rect: Rect, theme: crate::theme::Theme, s: f32, hovered: bool, active: bool) {
+    let radius = (4.0 * s).round();
+    let line = (1.0 * s).round().max(1.0);
+    g.dl.round_rect(rect, theme.overlay, radius);
+    g.dl.round_rect(rect, if hovered { theme.button_press } else { theme.button_hover }, radius);
+    g.dl.outline(rect, if active { theme.accent } else { theme.overlay_border }, radius, line);
+}
+
 fn color_field<B: TextBackend>(g: &mut Gfx<B>, rect: Rect, text: &str, theme: crate::theme::Theme, s: f32) -> Rect {
     let size = (16.0 * s).round().min(rect.w);
     let chip = Rect::new(rect.x, rect.y + (rect.h - size) / 2.0, size, size);
@@ -3604,11 +3628,26 @@ impl App {
         }
     }
 
+    fn setting_detail<'a>(&self, page: &'a crate::settings::SettingsPage, setting: &crate::settings::Setting, selected: bool) -> (&'a str, bool) {
+        let notice = if setting.key == "appearance.background-image" && self.background.failed {
+            Some(t("Could not load the background image"))
+        } else if selected && setting.key == "vault.remember-minutes" {
+            page.vault_notice()
+        } else if selected {
+            page.notice.as_deref()
+        } else {
+            None
+        };
+        notice.map_or_else(|| (t(setting.hint), false), |notice| (notice, true))
+    }
+
     fn draw_settings<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: Instant, controls: &mut crate::control_motion::Frame<'_>) {
-        use crate::settings::{Control, RowKind, VaultRow, SETTINGS};
+        use crate::settings::{Control, RowKind, VaultRow, SETTINGS, CARD_PAD, CARD_TEXT, HINT_LINE, NAME_LINE};
         let s = self.ui();
-        let ui = FontStyle::new(FontFamily::Ui, (13.5 * s).round(), false);
-        let small = FontStyle::new(FontFamily::Ui, (11.5 * s).round(), false);
+        let ui = FontStyle::new(FontFamily::Ui, (14.0 * s).round(), false);
+        let small = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
+        let icons = FontStyle::new(FontFamily::Icons, (20.0 * s).round(), false);
+        let link_icon = FontStyle::new(FontFamily::Icons, (12.0 * s).round(), false);
         let (_, _, width) = crate::settings::column_widths(self.chrome.content, s);
         let Some(page) = self.settings.as_ref() else {
             self.layers.start(&mut g.dl, Layer::RestartNotice, None, TOAST_OUT);
@@ -3617,12 +3656,17 @@ impl App {
         };
         let info_rows = page.shown.iter().filter_map(|&index| {
             let setting = SETTINGS.get(index).filter(|setting| matches!(setting.control, Control::ReadOnly(_)))?;
-            let inset = if setting.key == "info.sync-status" { 43.0 } else { 28.0 };
-            Some((index, wrapped_info(g, &self.setting_text(setting), small, (width - inset * s).max(1.0))))
+            let inset = if setting.key == "info.sync-status" { 15.0 } else { 0.0 };
+            Some((index, wrapped_info(g, &self.setting_text(setting), small, (crate::settings::card_text_width(None, width, s) - inset * s).max(1.0))))
         }).collect();
-        let sources = crate::value_source::Sources::new(&self.config);
+        let hint_rows = page.shown.iter().enumerate().filter_map(|(n, &index)| {
+            let setting = SETTINGS.get(index).filter(|setting| !matches!(setting.control, Control::ReadOnly(_)))?;
+            let (detail, _) = self.setting_detail(page, setting, n == page.selected);
+            Some((index, wrapped_info(g, detail, small, crate::settings::card_text_width(Some(setting.control), width, s))))
+        }).collect();
         let Some(page) = self.settings.as_mut() else { return };
         page.info_rows = info_rows;
+        page.hint_rows = hint_rows;
         page.shortcut_rows.clear();
         for (n, &index) in page.shown.iter().enumerate() {
             if let Some(action) = page.shortcut(index) {
@@ -3654,8 +3698,9 @@ impl App {
         let line = (1.0 * s).round().max(1.0);
         let (mx, my) = self.mouse;
         g.dl.rect(geo.page, theme.surface);
-        let title = FontStyle::new(FontFamily::Ui, (20.0 * s).round(), true);
-        let section = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), true);
+        let title = FontStyle::new(FontFamily::Ui, (27.0 * s).round(), true);
+        let section = FontStyle::new(FontFamily::Ui, (15.0 * s).round(), true);
+        let control_radius = (4.0 * s).round();
         let ty = baseline(g, geo.title, title);
         g.text(geo.title.x, ty, t("Settings"), title, theme.text, geo.title.w);
         let radius = (6.0 * s).round();
@@ -3763,52 +3808,65 @@ impl App {
             }
             match row.kind {
                 RowKind::Section(name) => {
-                    let r = Rect::new(row.rect.x + (14.0 * s).round(), row.rect.y + (10.0 * s).round(), (row.rect.w - 28.0 * s).max(0.0), (28.0 * s).round());
+                    let h = (22.0 * s).round();
+                    let r = Rect::new(row.rect.x + (2.0 * s).round(), row.rect.bottom() - h - (6.0 * s).round(), (row.rect.w - 4.0 * s).max(0.0), h);
                     let y = baseline(g, r, section);
-                    g.text(r.x, y, t(name), section, theme.accent, r.w);
+                    g.text(r.x, y, t(name), section, theme.text, r.w);
                 }
                 RowKind::Item(n) => {
                     let selected = n == page.selected;
+                    let item = page.shown[n];
+                    let focused = selected && page.focus_visible;
+                    let pressed = self.drag == Drag::SettingsCard(item) && hot == Some(item);
                     if geo.about.is_some() && n < crate::settings::APPLICATION_ACTIONS.len() {
                         let card = row.rect;
-                        let hovered = hot == Some(page.shown[n]);
-                        let fill = if hovered { theme.button_hover } else { theme.overlay };
-                        g.dl.round_rect(card, fill, radius);
-                        g.dl.outline(card, if selected { theme.accent } else { theme.overlay_border }, radius, line);
+                        let hover = (hot == Some(item)).then_some(theme.button_hover);
+                        setting_card(g, card, theme, s, hover, pressed, focused);
                         if n == 0 {
                             centered(g, card, self.application_update_label(), ui, theme.text);
                         } else {
-                            let icon_box = Rect::new(card.x + (12.0 * s).round(), card.y, (30.0 * s).round(), card.h);
-                            let icons = FontStyle::new(FontFamily::Icons, (17.0 * s).round(), false);
-                            let icon = ["\u{E946}", "\u{E8EC}", "\u{E8A5}"][n - 1];
-                            centered(g, icon_box, icon, icons, theme.accent);
-                            let setting = &SETTINGS[page.shown[n]];
-                            let tx = icon_box.right() + (10.0 * s).round();
-                            let w = (card.right() - tx - 12.0 * s).max(0.0);
-                            g.text(tx, card.y + (23.0 * s).round(), t(setting.label), ui, theme.text, w);
-                            g.text(tx, card.y + (41.0 * s).round(), t(setting.hint), small, theme.text_dim, w);
+                            let icon_box = Rect::new(card.x + (CARD_PAD * s).round(), card.y, (20.0 * s).round(), card.h);
+                            let setting = &SETTINGS[item];
+                            centered(g, icon_box, crate::settings::setting_icon(setting), icons, theme.text);
+                            let link = Rect::new(card.right() - (CARD_PAD * s).round() - (16.0 * s).round(), card.y, (16.0 * s).round(), card.h);
+                            if setting.control.external() {
+                                centered(g, link, "\u{E8A7}", link_icon, theme.text_dim);
+                            }
+                            let tx = card.x + (CARD_TEXT * s).round();
+                            let w = (link.x - tx - 8.0 * s).max(0.0);
+                            let top = card.y + ((card.h - (NAME_LINE + HINT_LINE) * s) / 2.0).round();
+                            let name = Rect::new(tx, top, w, (NAME_LINE * s).round());
+                            let y = baseline(g, name, ui);
+                            g.text(tx, y, t(setting.label), ui, theme.text, w);
+                            let hint = Rect::new(tx, name.bottom(), w, (HINT_LINE * s).round());
+                            let y = baseline(g, hint, small);
+                            g.text(tx, y, t(setting.hint), small, theme.text_dim, w);
                         }
                         continue;
                     }
                     let card = row.rect.inset(0.0, inset);
-                    if selected {
-                        g.dl.round_rect(card, theme.accent.alpha(0x26), radius);
-                    } else if let Some(fill) = hover_fill(&self.hover_state.settings, page.shown[n], now, theme.button_hover) {
-                        g.dl.round_rect(card, fill, radius);
+                    if page.tree_at(item).is_some() {
+                        if selected {
+                            g.dl.round_rect(card, theme.accent.alpha(0x26), radius);
+                        } else if let Some(fill) = hover_fill(&self.hover_state.settings, item, now, theme.button_hover) {
+                            g.dl.round_rect(card, fill, radius);
+                        }
+                    } else {
+                        setting_card(g, card, theme, s, hover_fill(&self.hover_state.settings, item, now, theme.button_hover), pressed, focused);
                     }
-                    if let Some(action) = page.shortcut(page.shown[n]) {
+                    if let Some(action) = page.shortcut(item) {
                         let tx = row.rect.x + (14.0 * s).round();
-                        let layout = &page.shortcut_rows[&page.shown[n]];
+                        let layout = &page.shortcut_rows[&item];
                         let capturing = page.capture.as_ref().is_some_and(|capture| capture.action == action);
-                        g.text(tx, row.rect.y + (24.0 * s).round(), &action.label_for(page.shortcut_name(page.shown[n])), ui, theme.text, layout.label_width);
+                        g.text(tx, row.rect.y + (24.0 * s).round(), &action.label_for(page.shortcut_name(item)), ui, theme.text, layout.label_width);
                         let mut bindings = self.keymap.bindings_of(&action);
                         for (lines, local) in &layout.chips {
                             let binding = if capturing { None } else { bindings.next() };
                             let conflict = binding.and_then(|b| self.keymap.actions_for_binding(b).find(|a| *a != &action));
                             let c = Rect::new(row.rect.x + local.x, row.rect.y + local.y, local.w, local.h);
-                            g.dl.round_rect(c, theme.overlay, radius);
+                            g.dl.round_rect(c, theme.button_hover, control_radius);
                             let ink = if conflict.is_some() { Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 }) } else { theme.text };
-                            g.dl.outline(c, if conflict.is_some() { ink } else if capturing { theme.accent } else { theme.overlay_border }, radius, line);
+                            g.dl.outline(c, if conflict.is_some() { ink } else if capturing { theme.accent } else { theme.overlay_border }, control_radius, line);
                             let remove = if binding.is_some() { 18.0 * s } else { 0.0 };
                             if remove > 0.0 {
                                 centered(g, Rect::new(c.right() - remove, c.y, remove, c.h), "×", small, theme.text_dim);
@@ -3829,26 +3887,33 @@ impl App {
                         }
                         continue;
                     }
-                    let item = page.shown[n];
                     if let Some(sync_row) = page.sync_row(item) {
                         self.draw_sync_row(g, page, row, sync_row, ui, small);
                         continue;
                     }
                     if let Some(vault_row) = page.vault_at(item) {
                         let (label, hint) = vault_row.labels(&page.vault);
-                        let mut tx = row.rect.x + (14.0 * s).round();
+                        let mut tx = card.x + (CARD_TEXT * s).round();
                         let c = row.control;
                         if let VaultRow::Entry(i) = vault_row {
+                            tx = card.x + (CARD_PAD * s).round();
                             self.draw_vault_icon(g, tx, row.rect.y + (row.rect.h - 30.0 * s) * 0.5, &page.vault.entries[i].kind);
                             tx += (40.0 * s).round();
+                        } else {
+                            centered(g, Rect::new(card.x + (CARD_PAD * s).round(), card.y, (20.0 * s).round(), card.h), "\u{E72E}", icons, theme.text);
                         }
-                        let tw = (c.x - tx - 16.0 * s).max(0.0);
+                        let tw = (c.x - tx - 24.0 * s).max(0.0);
                         let notice = selected.then(|| page.vault_notice()).flatten();
                         let detail = notice.unwrap_or(hint);
-                        let y = if detail.is_empty() { baseline(g, row.rect, ui) } else { row.rect.y + (25.0 * s).round() };
+                        let lines = usize::from(!detail.is_empty());
+                        let top = card.y + ((card.h - (NAME_LINE + HINT_LINE * lines as f32) * s) / 2.0).round();
+                        let name = Rect::new(tx, top, tw, (NAME_LINE * s).round());
+                        let y = baseline(g, name, ui);
                         g.text(tx, y, label, ui, theme.text, tw);
                         if !detail.is_empty() {
-                            g.text(tx, row.rect.y + (43.0 * s).round(), detail, small, if notice.is_some() { theme.accent } else { theme.text_dim }, tw);
+                            let r = Rect::new(tx, name.bottom(), tw, (HINT_LINE * s).round());
+                            let y = baseline(g, r, small);
+                            g.text(tx, y, detail, small, if notice.is_some() { theme.accent } else { theme.text_dim }, tw);
                         }
                         let button = match vault_row {
                             VaultRow::Create => t("Set password"),
@@ -3856,21 +3921,24 @@ impl App {
                             VaultRow::Manage | VaultRow::Entry(_) => t("Actions…"),
                             VaultRow::Import => t("Import"),
                         };
-                        g.dl.round_rect(c, if c.contains(mx, my) { theme.button_hover } else { theme.overlay }, radius);
-                        g.dl.outline(c, if selected { theme.accent } else { theme.overlay_border }, radius, line);
+                        control_box(g, c, theme, s, c.contains(mx, my), false);
                         centered(g, c, button, ui, theme.text);
                         continue;
                     }
                     if let Some(scheme) = page.scheme_at(item) {
                         let c = row.control;
-                        let tx = row.rect.x + (14.0 * s).round();
-                        let tw = (c.x - tx - 16.0 * s).max(0.0);
-                        g.text(tx, row.rect.y + (25.0 * s).round(), &scheme.name, ui, theme.text, tw);
+                        let tx = row.rect.x + (CARD_PAD * s).round();
+                        let tw = (c.x - tx - 24.0 * s).max(0.0);
                         let marked = current_scheme == Some(item);
-                        let detail_y = row.rect.y + (43.0 * s).round();
+                        let detail = !page.colors_page() || marked || scheme.source.is_some() || scheme.custom;
+                        let top = card.y + ((card.h - (NAME_LINE + if detail { HINT_LINE } else { 0.0 }) * s) / 2.0).round();
+                        let name = Rect::new(tx, top, tw, (NAME_LINE * s).round());
+                        let y = baseline(g, name, ui);
+                        g.text(tx, y, &scheme.name, ui, theme.text, tw);
+                        let detail_y = baseline(g, Rect::new(tx, name.bottom(), tw, (HINT_LINE * s).round()), small);
                         if page.colors_page() {
                             if marked {
-                                g.dl.check(Rect::new(tx, row.rect.y + (32.0 * s).round(), 14.0 * s, 14.0 * s), theme.accent);
+                                g.dl.check(Rect::new(tx, name.bottom() + ((HINT_LINE - 14.0) * s / 2.0).round(), 14.0 * s, 14.0 * s), theme.accent);
                             }
                             if let Some(source) = scheme.source.as_deref().or_else(|| scheme.custom.then(|| t("Custom scheme"))) {
                                 let offset = if marked { 20.0 * s } else { 0.0 };
@@ -3891,69 +3959,92 @@ impl App {
                         self.draw_profile_tree_row(g, page, tree, row.rect, (selected, (mx, my)), controls);
                         continue;
                     }
-                    let setting = &SETTINGS[page.shown[n]];
-                    let tx = row.rect.x + (14.0 * s).round();
-                    if let Some(lines) = page.info_rows.get(&page.shown[n]) {
-                        let tw = (row.rect.w - 28.0 * s).max(1.0);
-                        g.text(tx, row.rect.y + (25.0 * s).round(), t(setting.label), ui, theme.text, tw);
-                        let inset = if setting.key == "info.sync-status" {
-                            let color = match &self.sync_view.status {
-                                crate::sync::Status::Error(_) if self.config.sync.ready() => theme.close_hover,
-                                crate::sync::Status::Syncing | crate::sync::Status::Synced(_) if self.config.sync.ready() => theme.accent,
-                                _ if self.config.sync.ready() && self.config.sync.last_synced > 0 => theme.accent,
-                                _ => theme.text_dim,
-                            };
-                            g.dl.circle(Rect::new(tx, row.rect.y + 36.0 * s, 7.0 * s, 7.0 * s), color);
-                            15.0 * s
-                        } else { 0.0 };
-                        for (k, text) in lines.iter().enumerate() {
-                            g.text(tx + inset, row.rect.y + (43.0 * s).round() + k as f32 * (16.0 * s).round(), text, small, theme.text_dim, (tw - inset).max(1.0));
-                        }
-                        continue;
+                    let setting = &SETTINGS[item];
+                    let enabled = self.setting_enabled(setting);
+                    let ink = if enabled { theme.text } else { theme.text_dim.alpha(0x80) };
+                    let icon_box = Rect::new(card.x + (CARD_PAD * s).round(), card.y, (20.0 * s).round(), card.h);
+                    centered(g, icon_box, crate::settings::setting_icon(setting), icons, ink);
+                    let tx = card.x + (CARD_TEXT * s).round();
+                    let read_only = matches!(setting.control, Control::ReadOnly(_));
+                    let tw = if read_only { (card.right() - tx - CARD_PAD * s).max(1.0) } else { (row.control.x - tx - 24.0 * s).max(0.0) };
+                    let lines = page.info_rows.get(&item).or_else(|| page.hint_rows.get(&item)).map_or(&[][..], Vec::as_slice);
+                    let top = card.y + ((card.h - (NAME_LINE + HINT_LINE * lines.len() as f32) * s) / 2.0).round();
+                    let name = Rect::new(tx, top, tw, (NAME_LINE * s).round());
+                    let y = baseline(g, name, ui);
+                    g.text(tx, y, t(setting.label), ui, ink, tw);
+                    let (_, notice) = self.setting_detail(page, setting, selected);
+                    let mut detail_x = tx;
+                    if setting.key == "info.sync-status" {
+                        let color = match &self.sync_view.status {
+                            crate::sync::Status::Error(_) if self.config.sync.ready() => theme.close_hover,
+                            crate::sync::Status::Syncing | crate::sync::Status::Synced(_) if self.config.sync.ready() => theme.accent,
+                            _ if self.config.sync.ready() && self.config.sync.last_synced > 0 => theme.accent,
+                            _ => theme.text_dim,
+                        };
+                        let dot = (7.0 * s).round();
+                        g.dl.circle(Rect::new(tx, name.bottom() + ((HINT_LINE * s - dot) / 2.0).round(), dot, dot), color);
+                        detail_x += (15.0 * s).round();
                     }
-                    let tw = (row.control.x - tx - 16.0 * s).max(0.0);
-                    let label_w = g.text(tx, row.rect.y + (25.0 * s).round(), t(setting.label), ui, theme.text, tw);
-                    if let Some(source) = sources.of(setting.key).label().filter(|_| !matches!(setting.control, Control::ReadOnly(_) | Control::Run { .. })) {
-                        let source = source.as_str();
-                        let gap = (10.0 * s).round();
-                        if label_w + gap + 40.0 * s < tw {
-                            g.text(tx + label_w + gap, row.rect.y + (25.0 * s).round(), source, small, theme.accent, tw - label_w - gap);
-                        }
+                    let detail_ink = if notice { theme.accent } else if enabled { theme.text_dim } else { theme.text_dim.alpha(0x80) };
+                    for (k, text) in lines.iter().enumerate() {
+                        let r = Rect::new(detail_x, name.bottom() + k as f32 * (HINT_LINE * s).round(), (tw - (detail_x - tx)).max(1.0), (HINT_LINE * s).round());
+                        let y = baseline(g, r, small);
+                        g.text(r.x, y, text, small, detail_ink, r.w);
                     }
-                    let notice = if setting.key == "appearance.background-image" && self.background.failed {
-                        Some(t("Could not load the background image"))
-                    } else if selected && setting.key == "vault.remember-minutes" {
-                        page.vault_notice()
-                    } else if selected {
-                        page.notice.as_deref()
-                    } else {
-                        None
-                    };
-                    let hint = notice.unwrap_or_else(|| t(setting.hint));
-                    g.text(tx, row.rect.y + (43.0 * s).round(), hint, small, if notice.is_some() { theme.accent } else { theme.text_dim }, tw);
                     let c = row.control;
                     match setting.control {
                         Control::ReadOnly(_) => {}
                         Control::Run { action, label } => {
-                            g.dl.round_rect(c, if c.contains(mx, my) { theme.button_hover } else { theme.overlay }, radius);
-                            g.dl.outline(c, if selected { theme.accent } else { theme.overlay_border }, radius, line);
+                            control_box(g, c, theme, s, c.contains(mx, my) || pressed, false);
                             let label = if self.start_menu_shortcut && *action == crate::keymap::Action::StartMenuShortcut {
                                 t("Remove shortcut")
                             } else {
                                 t(label)
                             };
-                            centered(g, c, label, ui, theme.text);
+                            if setting.control.external() {
+                                let icon_w = (12.0 * s).round();
+                                let gap = (8.0 * s).round();
+                                let w = g.measure(label, ui).min(c.w - icon_w - gap - 16.0 * s);
+                                let x = c.x + ((c.w - w - gap - icon_w) / 2.0).round();
+                                let y = baseline(g, c, ui);
+                                g.text(x, y, label, ui, theme.text, w);
+                                centered(g, Rect::new(x + w + gap, c.y, icon_w, c.h), "\u{E8A7}", link_icon, theme.text_dim);
+                            } else {
+                                centered(g, c, label, ui, theme.text);
+                            }
+                        }
+                        Control::Toggle => {
+                            let on = crate::settings::get(&self.config, setting.key).and_then(|value| value.as_bool()) == Some(true);
+                            let k = controls.switch(item, on);
+                            let track = Rect::new(c.right() - (40.0 * s).round(), c.y + ((c.h - (20.0 * s).round()) / 2.0).round(), (40.0 * s).round(), (20.0 * s).round());
+                            let round = track.h / 2.0;
+                            let accent = if enabled { theme.accent } else { theme.text_dim.alpha(0x80) };
+                            let off_ink = if enabled { theme.text_dim } else { theme.text_dim.alpha(0x80) };
+                            let alpha = |color: Color, amount: f32| color.alpha((amount.clamp(0.0, 1.0) * (color.0 >> 24) as f32).round() as u8);
+                            if enabled && hot == Some(item) {
+                                g.dl.round_rect(track, theme.button_hover, round);
+                            }
+                            g.dl.outline(track, alpha(off_ink, 1.0 - k), round, line);
+                            g.dl.round_rect(track, alpha(accent, k), round);
+                            let knob = (if enabled && hot == Some(item) { 14.0 } else { 12.0 } * s).round();
+                            let travel = track.w - knob - (8.0 * s).round();
+                            let knob_rect = Rect::new(track.x + (4.0 * s).round() + travel * k, track.y + ((track.h - knob) / 2.0).round(), knob, knob);
+                            g.dl.circle(knob_rect, if k >= 0.5 { theme.on_accent } else { off_ink });
+                            let state = if on { t("On") } else { t("Off") };
+                            let w = g.measure(state, ui).min((track.x - c.x - 12.0 * s).max(0.0));
+                            let y = baseline(g, c, ui);
+                            g.text(track.x - (12.0 * s).round() - w, y, state, ui, ink, w);
+                            if focused {
+                                g.dl.outline(Rect::new(track.x - 3.0 * s, track.y - 3.0 * s, track.w + 6.0 * s, track.h + 6.0 * s), theme.text, round + 3.0 * s, line);
+                            }
                         }
                         control => {
-                            let enabled = self.setting_enabled(setting);
                             let editing = selected && page.editing();
                             let open = selected && (page.choice_menu.is_some() || !page.font_matches.is_empty());
                             let dropdown = control.dropdown() || matches!(control, Control::Font { .. });
-                            g.dl.round_rect(c, if enabled && c.contains(mx, my) { theme.button_hover } else { theme.overlay }, radius);
-                            g.dl.outline(c, if editing || open { theme.accent } else { theme.overlay_border }, radius, line);
+                            control_box(g, c, theme, s, enabled && c.contains(mx, my), editing || open);
                             let right = if dropdown { 28.0 } else { 10.0 } * s;
                             let mut inner = Rect::new(c.x + 10.0 * s, c.y, (c.w - 10.0 * s - right).max(0.0), c.h);
-                            let ink = if enabled { theme.text } else { theme.text_dim.alpha(0x80) };
                             if dropdown {
                                 let arrow = if enabled { theme.text_dim } else { ink };
                                 g.dl.chevron((c.right() - 14.0 * s, c.y + c.h / 2.0), 9.0 * s, if open { 270.0 } else { 90.0 }, 1.4 * s, arrow);

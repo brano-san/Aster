@@ -19,6 +19,7 @@ pub(crate) enum Control {
     Check(usize, usize),
     Group(bool, Header),
     Indicator(Tabs, bool),
+    Switch(usize),
 }
 
 #[derive(Default)]
@@ -51,6 +52,10 @@ impl Frame<'_> {
 
     pub fn check(&mut self, tab: usize, field: usize, checked: bool) -> f32 {
         self.value(Control::Check(tab, field), u8::from(checked) as f32, CHECK_IN)
+    }
+
+    pub fn switch(&mut self, item: usize, on: bool) -> f32 {
+        self.value(Control::Switch(item), u8::from(on) as f32, SLIDE)
     }
 
     pub fn angle(&mut self, key: Control, open: bool) -> f32 {

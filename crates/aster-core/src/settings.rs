@@ -75,8 +75,116 @@ impl Control {
 
 impl Control {
     pub(crate) fn dropdown(self) -> bool {
-        self.number().is_some() || matches!(self, Self::Toggle | Self::Choice(_) | Self::Schemes | Self::Profiles)
+        self.number().is_some() || matches!(self, Self::Choice(_) | Self::Schemes | Self::Profiles)
     }
+
+    pub(crate) fn external(self) -> bool {
+        matches!(self, Self::Run { action: Action::ReportProblem | Action::OpenRepository | Action::WhatsNew | Action::HelpTranslate, .. })
+    }
+
+    pub(crate) fn whole_card(self) -> bool {
+        matches!(self, Self::Toggle | Self::Run { .. })
+    }
+}
+
+pub(crate) fn setting_icon(setting: &Setting) -> &'static str {
+    let key = setting.key;
+    let by_key = match key {
+        "key-tables" | "terminal.alt-is-meta" | "appearance.global-hotkey" | "sync.parts.shortcuts" => "\u{E765}",
+        "palette.hidden-commands" | "appearance.dock-hide-on-blur" => "\u{E890}",
+        "extensions.index-url" | "terminal.link-modifier" | "sync.url" | "sync.repository" | "system.url-scheme" => "\u{E71B}",
+        "terminal.profile" | "terminal.shell-integration" | "sync.parts.profiles" | "sync.parts.terminal" | "ssh.clear-after-connect" | "action.set-default-terminal" | "action.restore-default-terminal" => "\u{E756}",
+        "terminal.recent-profiles" | "terminal.scrollback-lines" | "terminal.command-history" | "appearance.mru-tabs" => "\u{E81C}",
+        "picker.show-builtin-profiles" => "\u{E8FD}",
+        "picker.quick-connect" | "ssh.client" | "ssh.share-connections" => "\u{E968}",
+        "terminal.images" | "terminal.images-memory-mb" | "appearance.background-image" | "appearance.background-image-opacity" | "appearance.background-image-fit" => "\u{E91B}",
+        "terminal.archive-history-mb" => "\u{E7B8}",
+        "terminal.env" => "\u{E943}",
+        "terminal.refresh-environment" => "\u{E72C}",
+        "terminal.multiplexer-integration" => "\u{E8A9}",
+        "terminal.set-comspec" | "sync.name" => "\u{E8EC}",
+        "terminal.identification" | "info.ssh-profiles" | "info.config-status" => "\u{E946}",
+        "terminal.recover-tabs" | "action.show-default-config" => "\u{E777}",
+        "terminal.remember-closed-tabs" => "\u{E7A7}",
+        "terminal.persistent-sessions" | "system.autostart" => "\u{E7E8}",
+        "terminal.confirm-close" | "terminal.warn-on-multiline-paste" | "terminal.large-paste-warning-kib" | "ssh.warn-on-close" => "\u{E7BA}",
+        "terminal.bell" | "terminal.bell-attention" | "notifications.command-finished" | "notifications.activity" => "\u{EA8F}",
+        "terminal.open-on-start" => "\u{E768}",
+        "terminal.scroll-on-input" | "updates.check-automatically" | "action.install-for-user" => "\u{E896}",
+        "terminal.copy-on-select" | "terminal.copy-as-html" | "terminal.clipboard-write" => "\u{E8C8}",
+        "quick-select.patterns" => "\u{E8B3}",
+        "terminal.open-files-in-viewer" | "action.open-config-file" | "action.edit-config" => "\u{E8A5}",
+        "terminal.file-editor" | "terminal.word-separator" | "terminal.cursor" | "terminal.cursor-blink" | "terminal.cursor-blink-style" => "\u{E8AC}",
+        "terminal.paste-newlines-as-spaces" | "terminal.bracketed-paste" | "terminal.trim-whitespace-on-paste" => "\u{E77F}",
+        "terminal.right-click" | "terminal.paste-on-middle-click" | "panes.focus-follows-mouse" => "\u{E962}",
+        "terminal.sudo-passwords" | "ssh.remember-passwords" | "ssh.forward-agent" | "ssh.windows-agent" | "ssh.agent-pipe" => "\u{E8D7}",
+        "terminal.font-size" => "\u{E8E9}",
+        "terminal.line-padding" | "terminal.padding-top" | "terminal.padding-bottom" | "terminal.padding-right" | "terminal.padding-left" | "panes.resize-step" | "appearance.dock-fill" | "appearance.dock-space" | "appearance.profile-sidebar-width" => "\u{E799}",
+        "accessibility.announce-output" => "\u{E767}",
+        "terminal.minimum-contrast-ratio" | "appearance.color-scheme-mode" => "\u{E793}",
+        "appearance.ui-from-scheme" | "appearance.color-scheme" | "colors.generate-256" | "colors.harmonious" | "sync.parts.appearance" => "\u{E790}",
+        "appearance.light-color-scheme" => "\u{E706}",
+        "appearance.opacity" | "appearance.background-blur" | "appearance.backdrop" => "\u{E81E}",
+        "appearance.density" => "\u{E9E9}",
+        "appearance.window-frame" | "appearance.pane-titles" | "terminal.close-window-with-last-tab" => "\u{E737}",
+        "appearance.tab-bar" | "appearance.tab-index" | "appearance.tab-icon" | "appearance.tab-close-buttons" | "appearance.tab-menu-button" | "appearance.tabs-in-fullscreen" | "appearance.tab-width" | "appearance.tab-bar-position" => "\u{E7C4}",
+        "appearance.profile-sidebar" => "\u{E8A0}",
+        "appearance.cycle-tabs" | "sync.backend" | "sync.automatic" | "info.sync-status" => "\u{E895}",
+        "appearance.animations" => "\u{E945}",
+        "notifications.long-command-seconds" => "\u{E916}",
+        "notifications.activity-silence-seconds" => "\u{E823}",
+        "appearance.tray" | "appearance.software-rendering" | "dock.screen" | "ssh.x11-display" => "\u{E7F4}",
+        "appearance.dock" | "appearance.dock-always-on-top" => "\u{E718}",
+        "vault.encrypt-config" | "vault.remember-minutes" | "sync.parts.vault" => "\u{E72E}",
+        "sync.folder" | "info.config-path" | "action.open-config-folder" => "\u{E8B7}",
+        "ssh.verify-host-keys" => "\u{E7EF}",
+        "appearance.language" => "\u{E774}",
+        "action.check-for-updates" => "\u{E895}",
+        "action.report-problem" => "\u{E946}",
+        "action.open-repository" => "\u{E8EC}",
+        "action.whats-new" => "\u{E8A5}",
+        "terminal.draw-bold-text-in-bright-colors" => "\u{E8D2}",
+        "action.help-translate" => "\u{E8C1}",
+        "system.explorer-menu" => "\u{E8DE}",
+        "action.open-log" => "\u{E9F9}",
+        "action.diagnostics-report" => "\u{E9D9}",
+        "action.install-launcher" | "action.remove-launcher" | "action.start-menu-shortcut" => "\u{E8FC}",
+        _ => "",
+    };
+    if !by_key.is_empty() {
+        return by_key;
+    }
+    match setting.section {
+        SEARCH => "\u{E721}",
+        APPEARANCE => "\u{E8D2}",
+        _ => "\u{E713}",
+    }
+}
+
+pub(crate) const CONTROL_WIDTH: f32 = 220.0;
+pub(crate) const CONTROL_HEIGHT: f32 = 32.0;
+pub(crate) const TOGGLE_WIDTH: f32 = 96.0;
+pub(crate) const CARD_PAD: f32 = 16.0;
+pub(crate) const CARD_TEXT: f32 = 52.0;
+pub(crate) const CARD_GAP: f32 = 4.0;
+pub(crate) const CARD_RADIUS: f32 = 7.0;
+pub(crate) const CARD_MIN_HEIGHT: f32 = 64.0;
+pub(crate) const NAME_LINE: f32 = 20.0;
+pub(crate) const HINT_LINE: f32 = 16.0;
+
+pub(crate) fn control_size(control: Control, width: f32, s: f32) -> f32 {
+    (control_width(control) * s).min(width * 0.45).round()
+}
+
+pub(crate) fn card_text_width(control: Option<Control>, width: f32, s: f32) -> f32 {
+    let control = control.map_or(0.0, |c| control_size(c, width, s));
+    let gap = if control > 0.0 { 24.0 * s } else { 0.0 };
+    (width - (CARD_TEXT + CARD_PAD) * s - control - gap).max(40.0 * s)
+}
+
+pub(crate) fn card_height(lines: usize, s: f32) -> f32 {
+    let content = (2.0 * 12.0 + NAME_LINE + HINT_LINE * lines as f32) * s;
+    content.max(CARD_MIN_HEIGHT * s).round() + (CARD_GAP * s).round()
 }
 
 pub(crate) fn color_value(text: &str) -> Option<aster_gfx::render::Color> {
@@ -115,6 +223,7 @@ const CURSOR_BLINK_STYLES: &[(&str, &str)] = &[("step", "Step"), ("smooth", "Smo
 const LINK_MODIFIERS: &[(&str, &str)] = &[("none", "None"), ("ctrl", "Ctrl"), ("shift", "Shift")];
 const CLIPBOARD_WRITES: &[(&str, &str)] = &[("allow", "Allow"), ("ask", "Ask"), ("deny", "Deny")];
 const RIGHT_CLICK: &[(&str, &str)] = &[("off", "Nothing"), ("menu", "Context menu"), ("paste", "Paste"), ("clipboard", "Copy or paste")];
+const ANIMATION_MODES: &[(&str, &str)] = &[("system", "Follow the system"), ("on", "On"), ("off", "Off")];
 const SCHEME_MODES: &[(&str, &str)] = &[("auto", "Follow the system"), ("dark", "Always dark"), ("light", "Always light")];
 const BACKGROUND_FITS: &[(&str, &str)] = &[("cover", "Cover pane"), ("contain", "Fit inside pane"), ("stretch", "Stretch to pane"), ("tile", "Tile image")];
 const BELLS: &[(&str, &str)] = &[("off", "Off"), ("visual", "Flash the pane"), ("audible", "System sound")];
@@ -230,7 +339,7 @@ pub const SETTINGS: &[Setting] = &[
     item(WINDOW, "appearance.tab-bar-position", "Tab bar position", "Choose the edge of the window for the tab bar", Control::Choice(TAB_POSITIONS)),
     item(WINDOW, "appearance.mru-tabs", "Switch tabs in order of recent use", "Hold Ctrl and press Tab to choose a recently used tab", Control::Toggle),
     item(WINDOW, "appearance.cycle-tabs", "Cycle tabs", "Switching past the last tab wraps around", Control::Toggle),
-    item(WINDOW, "appearance.animations", "Animations", "Animate menus, dialogs, tabs, panes and other interface elements", Control::Toggle),
+    item(WINDOW, "appearance.animations", "Animations", "Motion in menus, dialogs, tabs and panes", Control::Choice(ANIMATION_MODES)),
     item(WINDOW, "terminal.close-window-with-last-tab", "Last tab closes the window", "Closing the only tab closes its window", Control::Toggle),
     item(WINDOW, "notifications.command-finished", "Notify when a command finishes", "Show system notifications for watched commands and finished sessions that stay open", Control::Toggle),
     item(WINDOW, "notifications.long-command-seconds", "Notify when a command runs longer than", "Seconds. 0 turns it off. Needs shell integration marks; works without arming the tab.", Control::Number { min: 0.0, max: 86400.0, step: 1.0 }),
@@ -281,32 +390,32 @@ pub const SETTINGS: &[Setting] = &[
     item(SYSTEM, "action.report-problem", "Report a problem", "Open a prefilled issue with the version and system", Control::Run { action: &Action::ReportProblem, label: "Open form" }),
     item(SYSTEM, "action.open-repository", "GitHub", "Source code", Control::Run { action: &Action::OpenRepository, label: "Open" }),
     item(SYSTEM, "action.whats-new", "What's new", "Read the notes for this version", Control::Run { action: &Action::WhatsNew, label: "Read" }),
-    item(SYSTEM, "appearance.language", "Language", "Language of menus, settings and hints; automatic follows the system", Control::Choice(LANGUAGES)),
-    item(SYSTEM, "action.help-translate", "Help translate Aster", "Open the translation files on GitHub", Control::Run { action: &Action::HelpTranslate, label: "Open" }),
+    item(SYSTEM, "appearance.language", "Interface language", "Menus, settings and hints; automatic follows the system", Control::Choice(LANGUAGES)),
+    item(SYSTEM, "action.help-translate", "Contribute translations", "Translation files on GitHub", Control::Run { action: &Action::HelpTranslate, label: "Open" }),
     #[cfg(not(windows))]
-    item(SYSTEM, "system.explorer-menu", "File manager menu", "Add \"Open in Aster\" to the context menu for folders", Control::Toggle),
+    item(SYSTEM, "system.explorer-menu", "File manager context menu", "Adds \"Open in Aster\" for folders", Control::Toggle),
     #[cfg(windows)]
-    item(SYSTEM, "system.explorer-menu", "Explorer menu", "Add Aster commands to file and folder menus in Windows Explorer", Control::Toggle),
-    item(SYSTEM, "updates.check-automatically", "Check for updates automatically", "Look for a new version each time Aster starts", Control::Toggle),
-    item(SYSTEM, "action.open-log", "Log", "Open the folder with the log file", Control::Run { action: &Action::OpenLog, label: "Open folder" }),
-    item(SYSTEM, "action.diagnostics-report", "Diagnostics report", "Check the system, config, shells and fonts, and edit the report before attaching it to a bug report", Control::Run { action: &Action::DiagnosticsReport, label: "Open" }),
-    item(SYSTEM, "action.open-config-file", "Config file", "Open the config file in the system editor", Control::Run { action: &Action::OpenConfigFile, label: "Edit" }),
-    item(SYSTEM, "system.autostart", "Start at sign-in", "Launch Aster automatically for your user account", Control::Toggle),
+    item(SYSTEM, "system.explorer-menu", "Explorer context menu", "Aster commands for files and folders", Control::Toggle),
+    item(SYSTEM, "updates.check-automatically", "Automatic updates", "Look for a new version at startup", Control::Toggle),
+    item(SYSTEM, "action.open-log", "Application log", "Folder with the log files", Control::Run { action: &Action::OpenLog, label: "Open folder" }),
+    item(SYSTEM, "action.diagnostics-report", "Diagnostics report", "System, config, shells and fonts, ready to review and attach to a bug report", Control::Run { action: &Action::DiagnosticsReport, label: "Open" }),
+    item(SYSTEM, "action.open-config-file", "Config file", "Opens in the system editor", Control::Run { action: &Action::OpenConfigFile, label: "Edit" }),
+    item(SYSTEM, "system.autostart", "Autostart", "Launch Aster when you sign in", Control::Toggle),
     item(SYSTEM, "action.install-launcher", "Add to the applications menu", "Create a launcher for Aster and its profiles", Control::Run { action: &Action::ApplicationsMenu(true), label: "Add" }),
     item(SYSTEM, "action.remove-launcher", "Remove from the applications menu", "Remove the launcher and its icon", Control::Run { action: &Action::ApplicationsMenu(false), label: "Remove" }),
     #[cfg(windows)]
     item(SYSTEM, "system.url-scheme", "Aster links", "Allow aster:// links to open profiles and folders", Control::Toggle),
     #[cfg(windows)]
-    item(SYSTEM, "action.start-menu-shortcut", "Start menu shortcut", "Show Aster in the Windows Start menu", Control::Run { action: &Action::StartMenuShortcut, label: "Create shortcut" }),
+    item(SYSTEM, "action.start-menu-shortcut", "Start menu shortcut", "Aster in the Windows Start menu", Control::Run { action: &Action::StartMenuShortcut, label: "Create shortcut" }),
     #[cfg(windows)]
     item(SYSTEM, "action.install-for-user", "Install for this user", "Copy Aster to your programs folder and register it in Windows", Control::Run { action: &Action::InstallForUser, label: "Install" }),
     #[cfg(windows)]
-    item(SYSTEM, "action.set-default-terminal", "Make Aster the default terminal", "Open Windows console applications in Aster tabs", Control::Run { action: &Action::DefaultTerminal(true), label: "Set as default" }),
+    item(SYSTEM, "action.set-default-terminal", "Default terminal", "Console applications open in another terminal", Control::Run { action: &Action::DefaultTerminal(true), label: "Use Aster" }),
     #[cfg(windows)]
-    item(SYSTEM, "action.restore-default-terminal", "Restore the previous default terminal", "Stop opening Windows console applications in Aster tabs by default", Control::Run { action: &Action::DefaultTerminal(false), label: "Restore" }),
+    item(SYSTEM, "action.restore-default-terminal", "Default terminal", "Console applications open in Aster tabs", Control::Run { action: &Action::DefaultTerminal(false), label: "Restore previous" }),
     item(CONFIG_FILE, "info.config-path", "File path", "Location of the active configuration", Control::ReadOnly(Info::ConfigPath)),
-    item(CONFIG_FILE, "action.edit-config", "Open in the editor", "Open the config file in the system editor", Control::Run { action: &Action::OpenConfigFile, label: "Edit" }),
-    item(CONFIG_FILE, "action.open-config-folder", "Open the folder", "Open the folder containing the config file", Control::Run { action: &Action::OpenConfigFolder, label: "Open folder" }),
+    item(CONFIG_FILE, "action.edit-config", "Open in the editor", "Opens in the system editor", Control::Run { action: &Action::OpenConfigFile, label: "Edit" }),
+    item(CONFIG_FILE, "action.open-config-folder", "Open the folder", "Folder with the config file", Control::Run { action: &Action::OpenConfigFolder, label: "Open folder" }),
     item(CONFIG_FILE, "info.config-status", "File status", "Check the configuration on disk", Control::ReadOnly(Info::ConfigStatus)),
     item(CONFIG_FILE, "action.show-default-config", "Show the defaults", "Open a copy of the default settings", Control::Run { action: &Action::ShowDefaultConfig, label: "Show" }),
 ];
@@ -605,6 +714,8 @@ pub struct SettingsPage {
     pub(crate) profile_actions: Vec<crate::picker::ProfileAction>,
     pub(crate) shortcut_rows: std::collections::BTreeMap<usize, ShortcutLayout>,
     pub(crate) info_rows: std::collections::BTreeMap<usize, Vec<String>>,
+    pub(crate) hint_rows: std::collections::BTreeMap<usize, Vec<String>>,
+    pub(crate) focus_visible: bool,
     pub notice: Option<String>,
     pub profiles: Vec<ProfileRow>,
     pub(crate) vault: VaultView,
@@ -973,11 +1084,9 @@ impl SettingsGeometry {
 
 pub fn control_width(control: Control) -> f32 {
     match control {
-        Control::Toggle | Control::Number { .. } | Control::Percent { .. } => 132.0,
-        Control::Choice(_) | Control::Schemes | Control::Profiles => 220.0,
-        Control::Text | Control::Color | Control::StringList | Control::Table | Control::Font { .. } => 260.0,
-        Control::Run { .. } => 120.0,
+        Control::Toggle => TOGGLE_WIDTH,
         Control::ReadOnly(_) => 0.0,
+        _ => CONTROL_WIDTH,
     }
 }
 
@@ -1051,7 +1160,7 @@ pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry 
     let x0 = (content.x + (content.w - total) / 2.0).round();
     let x = x0 + total - width;
     let top = content.y + (18.0 * s).round();
-    let header_h = (36.0 * s).round();
+    let header_h = (40.0 * s).round();
     let close_w = header_h;
     let close = Rect::new(x0 + total - close_w, top, close_w, header_h);
     let field_w = (300.0 * s).min(width * 0.5).round();
@@ -1077,9 +1186,9 @@ pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry 
     let list = Rect::new(x, rows_top, width, (list_bottom - rows_top).max(0.0));
     let page_h = (34.0 * s).min((bottom - list_top).max(0.0) / PAGES.len() as f32).floor().max(1.0);
     let pages = if side_w > 0.0 { (0..PAGES.len()).map(|k| Rect::new(x0, list_top + k as f32 * page_h, side_w, page_h - (2.0 * s).round())).collect() } else { Vec::new() };
-    let section_h = (38.0 * s).round();
-    let item_h = (58.0 * s).round();
-    let control_h = (30.0 * s).round();
+    let section_h = (52.0 * s).round();
+    let first_section_h = (32.0 * s).round();
+    let control_h = (CONTROL_HEIGHT * s).round();
     let mut rows = Vec::new();
     let mut y = list.y;
     let mut section = "";
@@ -1119,8 +1228,9 @@ pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry 
         if row_section != section {
             section = row_section;
             if section != PROFILES || profile_tabs.is_none() {
-                rows.push(Row { kind: RowKind::Section(section), rect: Rect::new(x, y, width, section_h), control: Rect::default() });
-                y += section_h;
+                let h = if y == list.y { first_section_h } else { section_h };
+                rows.push(Row { kind: RowKind::Section(section), rect: Rect::new(x, y, width, h), control: Rect::default() });
+                y += h;
             }
         }
         let sync_row = page.sync_row(i);
@@ -1128,15 +1238,19 @@ pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry 
             Some(TreeKind::Profile(_)) => (50.0 * s).round(),
             Some(_) => (38.0 * s).round(),
             None if sync_row.is_some_and(|row| row.stacked(width, s)) => (86.0 * s).round(),
-            None => page.shortcut_rows.get(&i).map_or(item_h, |r| r.height) + page.info_rows.get(&i).map_or(0, |lines| lines.len().saturating_sub(1)) as f32 * (16.0 * s).round(),
+            None => match page.shortcut_rows.get(&i) {
+                Some(layout) => layout.height,
+                None => card_height(page.info_rows.get(&i).or_else(|| page.hint_rows.get(&i)).map_or(1, |lines| lines.len().max(1)), s),
+            },
         };
         let rect = Rect::new(x, y, width, item_h);
         let (cw, ch) = match SETTINGS.get(i).map(|s| s.control) {
-            Some(c) => ((control_width(c) * s).min(width * 0.45).round(), control_h),
+            Some(Control::Toggle) => (control_size(Control::Toggle, width, s), (20.0 * s).round()),
+            Some(c) => (control_size(c, width, s), control_h),
             None if page.scheme_at(i).is_some() => ((300.0 * s).min(width * 0.45).round(), (36.0 * s).round()),
-            None => ((240.0 * s).min(width * 0.45).round(), control_h),
+            None => ((CONTROL_WIDTH * s).min(width * 0.45).round(), control_h),
         };
-        let control = sync_row.map_or_else(|| Rect::new(rect.right() - cw - (14.0 * s).round(), rect.y + ((item_h - ch) / 2.0).round(), cw, ch), |row| row.control(rect, s));
+        let control = sync_row.map_or_else(|| Rect::new(rect.right() - cw - (CARD_PAD * s).round(), rect.y + ((item_h - ch) / 2.0).round(), cw, ch), |row| row.control(rect, s));
         rows.push(Row { kind: RowKind::Item(n), rect, control });
         y += item_h;
     }
@@ -1635,7 +1749,10 @@ impl App {
             return;
         }
         match setting.control {
-            Control::Toggle => self.apply_setting(setting.key, Value::Boolean(delta > 0)),
+            Control::Toggle => {
+                let on = if delta == 0 { get(&self.config, setting.key).and_then(|v| v.as_bool()) != Some(true) } else { delta > 0 };
+                self.apply_setting(setting.key, Value::Boolean(on));
+            }
             Control::Choice(_) | Control::Schemes | Control::Profiles => {
                 let options = self.setting_options(setting.control);
                 if options.is_empty() {
@@ -1695,8 +1812,6 @@ impl App {
                 let label = if installed || faces.is_none() { value } else { tf("{weight} (not in this font)", &[("weight", &value)]) };
                 (Value::Integer(i64::from(w)), label)
             }).collect(), index)
-        } else if setting.control == Control::Toggle {
-            (vec![(Value::Boolean(false), t("Off").to_owned()), (Value::Boolean(true), t("On").to_owned())], usize::from(current.as_ref().and_then(Value::as_bool) == Some(true)))
         } else if let Some((min, max, step)) = setting.control.number() {
             let integer = matches!(current, Some(Value::Integer(_)));
             let now = match current { Some(Value::Integer(n)) => n as f64, Some(Value::Float(n)) => n, _ => min };
@@ -1968,6 +2083,9 @@ impl App {
         if key != Key::Other {
             page.notice = None;
         }
+        if matches!(key, Key::Up | Key::Down | Key::Tab | Key::PageUp | Key::PageDown | Key::Home | Key::End) {
+            page.focus_visible = true;
+        }
         if page.editing.is_some() {
             match key {
                 Key::Escape => {
@@ -2199,6 +2317,7 @@ impl App {
         if let Some(page) = self.settings.as_mut() {
             page.capture = None;
             page.vault_input_interrupted = false;
+            page.focus_visible = false;
         }
         if let Some(&(index, _)) = geo.suggestions.iter().find(|(_, r)| r.contains(x, y)) {
             return if self.settings.as_ref().is_some_and(|page| page.choice_menu.is_some()) { self.accept_choice(index) } else { self.accept_font(index) };
@@ -2280,7 +2399,8 @@ impl App {
             return;
         }
         let setting = &SETTINGS[page.shown[n]];
-        if row.control.contains(x, y) { self.adjust_setting(setting, 0); }
+        if setting.control.whole_card() && self.drag == Drag::None { self.drag = Drag::SettingsCard(item); }
+        if row.control.contains(x, y) || setting.control.whole_card() { self.adjust_setting(setting, 0); }
     }
 
     pub(crate) fn settings_wheel(&mut self, dy: f32, pixels: Option<f32>) {
