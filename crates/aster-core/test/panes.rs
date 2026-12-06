@@ -88,3 +88,29 @@ fn moving_panes_collapses_empty_branches_and_swapping_preserves_split_ratios() {
     assert_eq!(layout.splitters.len(), 2);
     assert!(layout.panes.iter().all(|(_, pane)| pane.w > 0.0 && pane.h > 0.0 && pane.right() <= rect.right() && pane.bottom() <= rect.bottom()));
 }
+#[test]
+fn two_and_three_member_stacks_have_a_separate_header_for_each_pane() {
+    for count in [2, 3] {
+        let mut tree = Node::Leaf(1);
+        for id in 2..=count { tree.split(id - 1, Side::Right, id); }
+        let Node::Split { expanded, .. } = &mut tree else { unreachable!() };
+        *expanded = Some(2);
+        let layout = tree.layout(area(), 1.0);
+        assert_eq!(layout.stack_headers.len(), count as usize);
+        assert!(layout.stack_headers.iter().all(|(_, r)| r.h > 0.0 && r.w > 0.0));
+        assert!(layout.stack_headers.windows(2).all(|pair| pair[0].1.bottom() <= pair[1].1.y));
+    }
+}
+
+
+#[test]
+fn stack_header_scales_at_fractional_dpi() {
+    let mut tree = Node::Leaf(1);
+    tree.split(1, Side::Bottom, 2);
+    let Node::Split { expanded, .. } = &mut tree else { unreachable!() };
+    *expanded = Some(1);
+    for (scale, height) in [(1.0_f32, 26.0), (1.25, 33.0), (1.5, 39.0)] {
+        let headers = tree.layout_scaled(area(), scale.round(), scale).stack_headers;
+        assert!(headers.iter().all(|(_, r)| r.h == height));
+    }
+}

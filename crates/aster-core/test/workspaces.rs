@@ -68,17 +68,18 @@ fn workspace_suggestion_requires_a_new_git_root_and_keeps_its_live_tab() {
     let pane = a.focused_pane().unwrap();
     let root = "/projects/workspace-offer-fixture";
     a.workspace_root_resolved(pane, "/projects/workspace-offer-fixture/src", root);
-    assert!(!a.tab_toast.as_ref().is_some_and(|t| t.workspace.is_some()));
+    assert!(a.workspace_offers.is_empty());
     a.workspace_root_resolved(pane, root, root);
-    let toast = a.tab_toast.as_mut().unwrap();
-    assert!(toast.workspace.is_some());
-    toast.button = aster_gfx::render::Rect::new(0.0, 0.0, 20.0, 20.0);
+    a.toast("Other notice".into(), TOAST);
+    let offer = a.workspace_offers.front_mut().unwrap();
+    assert!(offer.until.is_none());
+    offer.button = aster_gfx::render::Rect::new(0.0, 0.0, 20.0, 20.0);
     assert!(a.accept_workspace_offer(5.0, 5.0));
     assert_eq!(a.workspace.as_deref(), Some("workspace-offer-fixture"));
     assert_eq!(a.workspace_info.root.as_deref(), Some(root));
     assert_eq!(a.focused_pane(), Some(pane));
     a.workspace_root_resolved(pane, root, root);
-    assert!(!a.tab_toast.as_ref().is_some_and(|t| t.workspace.is_some()));
+    assert!(a.workspace_offers.is_empty());
 }
 
 #[test]
@@ -112,4 +113,17 @@ fn workspace_deletion_refuses_active_and_closes_sessions_only_after_confirmation
     a.close_key(Key::Enter);
     assert!(!a.panes.contains_key(&original));
     assert!(a.workspaces.is_empty());
+}
+
+#[test]
+fn first_workspace_folder_uses_the_process_without_an_osc_cwd() {
+    let mut a = app();
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    a.panes.get_mut(&pane).unwrap().pid = Some(42);
+    a.poll_new_workspace_folders();
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::WorkspaceRoot(id, None, Some(42)) if *id == pane)));
+    a.workspace_folder_found(pane, "/work/sub");
+    a.workspace_root_resolved(pane, "/work/sub", "/work");
+    assert_eq!(a.workspace_info.root.as_deref(), Some("/work"));
 }

@@ -28,6 +28,7 @@ pub struct Request {
     pub previous: Option<u64>,
     pub managed: Option<u64>,
     pub title: String,
+    pub profile_id: Option<String>,
 }
 
 pub struct Ready {
@@ -174,7 +175,7 @@ impl LocalSpawns {
     }
 
     pub fn launch<P: Platform>(&mut self, request: Request, wake: impl FnOnce() + Send + 'static) -> io::Result<()> {
-        let Request { key, request, terminal, delegation, stream, elevated, clear, hosted, previous, title, managed } = request;
+        let Request { key, request, terminal, delegation, stream, elevated, clear, hosted, previous, title, profile_id, managed } = request;
         let claimed = delegation.as_ref().and_then(|token| self.claimed.remove(token));
         let worker_name = if delegation.is_some() { Some("aster-console-attach") } else if elevated { Some("aster-elevate") } else { None };
         let pending = Pending::default();
@@ -206,7 +207,7 @@ impl LocalSpawns {
                     Some(id) => crate::pty_host::resume::<P>(id).map_err(crate::pty_host::SpawnError::Failed),
                     None => {
                         let attach = previous.and_then(|id| restore.lock().unwrap().remove(&id));
-                        crate::pty_host::spawn::<P>(&request, &title, stream.as_ref(), attach)
+                        crate::pty_host::spawn::<P>(&request, &title, profile_id.as_deref(), stream.as_ref(), attach)
                     }
                 };
                 match result {

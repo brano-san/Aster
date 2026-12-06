@@ -30,7 +30,7 @@ impl App {
         let Some(panel) = &mut self.snippet_panel else { return };
         let query = panel.query.to_lowercase();
         panel.names = self.config.snippets.iter().filter(|(name, snippet)| !name.trim().is_empty() &&
-            (name.to_lowercase().contains(&query) || snippet.tags.iter().any(|tag| tag.to_lowercase().contains(&query))))
+            (name.to_lowercase().contains(&query) || snippet.text.to_lowercase().contains(&query) || snippet.tags.iter().any(|tag| tag.to_lowercase().contains(&query))))
             .map(|(name, _)| name.clone()).collect();
         panel.selected = panel.selected.min(panel.names.len().saturating_sub(1));
         panel.scroll = panel.scroll.min(panel.selected);

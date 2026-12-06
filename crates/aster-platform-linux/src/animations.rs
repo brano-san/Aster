@@ -1,5 +1,3 @@
-use std::process::Command;
-
 const SCHEMA: &str = "org.gnome.desktop.interface";
 const KEY: &str = "enable-animations";
 
@@ -15,7 +13,7 @@ pub(crate) fn read() -> bool {
 }
 
 fn query(program: &str, args: &[&str]) -> Option<bool> {
-    let output = Command::new(program).args(args).output().ok()?;
+    let output = crate::child_env::command(program).args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }

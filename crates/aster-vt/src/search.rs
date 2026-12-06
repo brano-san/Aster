@@ -66,21 +66,19 @@ pub struct SearchOverview {
 }
 
 const OVERVIEW_LIMIT: usize = 10_000;
-const SIGNATURE_ROWS: usize = 3;
-const MAX_SHIFT_SCAN: usize = 100_000;
-
 pub struct Search {
     pub(crate) command: Option<u64>,
     scope: Option<Span>,
     pub(crate) building: bool,
     pub(crate) preview: Vec<Span>,
     regex: RegexSearch,
-    scrolled: i64,
+    pub(crate) scrolled: i64,
+    pub(crate) generation: u64,
     history: Vec<Span>,
     screen: Vec<Span>,
     indexed_top: Option<i64>,
     current: Option<Span>,
-    dirty: bool,
+    pub(crate) dirty: bool,
 }
 
 pub(crate) fn row_text<T>(term: &Term<T>, line: i32) -> String {
@@ -95,57 +93,13 @@ pub(crate) fn row_text<T>(term: &Term<T>, line: i32) -> String {
     s
 }
 
-pub(crate) struct Anchor {
-    history: usize,
-    signature: Option<(i32, Vec<String>)>,
-}
-
 impl Search {
     pub fn new(regex: RegexSearch) -> Self {
-        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), scrolled: 0, history: Vec::new(), screen: Vec::new(), indexed_top: None, current: None, dirty: true }
-    }
-
-    pub(crate) fn anchor<T>(term: &Term<T>, max_history: usize) -> Anchor {
-        let history = term.grid().history_size();
-        let signature = (history >= max_history).then(|| {
-            let rows = term.screen_lines() as i32;
-            (0..rows.saturating_sub(SIGNATURE_ROWS as i32 - 1)).find_map(|top| {
-                let texts: Vec<String> = (0..SIGNATURE_ROWS as i32).map(|k| row_text(term, top + k)).collect();
-                texts.iter().any(|t| !t.trim().is_empty()).then_some((top, texts))
-            })
-        });
-        Anchor { history, signature: signature.flatten() }
-    }
-
-    pub(crate) fn after_feed<T>(&mut self, term: &Term<T>, anchor: Anchor) {
-        self.dirty = true;
-        let history = term.grid().history_size();
-        if history > anchor.history {
-            self.scrolled += (history - anchor.history) as i64;
-            return;
-        }
-        if history < anchor.history {
-            self.reset_index();
-            return;
-        }
-        let Some((top, texts)) = anchor.signature else { return };
-        let topmost = -(history as i32);
-        let mut shift = 0i32;
-        loop {
-            let at = top - shift;
-            if at < topmost || shift as usize > MAX_SHIFT_SCAN {
-                self.reset_index();
-                return;
-            }
-            if (0..SIGNATURE_ROWS as i32).all(|k| row_text(term, at + k) == texts[k as usize]) {
-                break;
-            }
-            shift += 1;
-        }
-        self.scrolled += shift as i64;
+        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: 0, scrolled: 0, history: Vec::new(), screen: Vec::new(), indexed_top: None, current: None, dirty: true }
     }
 
     pub(crate) fn reset_index(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.history.clear();
         self.preview.clear();
         self.screen.clear();
@@ -224,21 +178,20 @@ impl Search {
         }
     }
 
-    pub(crate) fn add_chunk(&mut self, spans: Vec<Span>, end: i64, preview: bool) {
+    pub(crate) fn add_chunk(&mut self, spans: Vec<Span>, end: i64, preview: bool, indexed_top: i64) {
         if preview {
             self.preview.extend(spans);
         } else {
-            let at = spans.partition_point(|span| span.end.0 < 0);
+            let at = spans.partition_point(|span| span.end.0 < indexed_top);
             self.history.extend_from_slice(&spans[..at]);
             self.screen.extend_from_slice(&spans[at..]);
             self.preview.retain(|span| span.end.0 > end);
         }
     }
 
-    pub(crate) fn finish_build(&mut self) {
+    pub(crate) fn finish_build(&mut self, indexed_top: i64) {
         self.preview.clear();
-        self.indexed_top = Some(0);
-        self.dirty = false;
+        self.indexed_top = Some(indexed_top);
         self.building = false;
         if self.current.is_some_and(|c| !self.all().any(|s| s == c)) { self.current = None; }
     }

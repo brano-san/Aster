@@ -82,7 +82,12 @@ pub fn file_reply(reply: sftp::Reply) -> FileReply {
         sftp::Reply::Progress { id, done, total } => FileReply::Progress { id, done, total },
         sftp::Reply::Viewed { remote, preview, target, result } => {
             let decode = if preview { crate::file_viewer::preview } else { crate::file_viewer::decode };
-            let result = result.and_then(|bytes| decode(std::path::Path::new(&remote), bytes));
+            use aster_core::file_viewer::FileError;
+            let result = result.map_err(|e| match e {
+                sftp::ViewError::RegularFile => FileError::RegularFile,
+                sftp::ViewError::Limit(kib) => FileError::RemoteLimit(kib),
+                sftp::ViewError::Remote(error) => FileError::Io(aster_core::i18n::ssh_error(&error)),
+            }).and_then(|bytes| decode(std::path::Path::new(&remote), bytes)).map_err(|e| e.message());
             FileReply::Viewed { remote, result, target }
         }
         sftp::Reply::Collision { id, local, replaceable } => FileReply::Collision { id, local, replaceable },
@@ -184,7 +189,11 @@ pub fn connect(destination: &str, cols: u16, rows: u16, env_term: Option<&str>, 
         reader: Box::new(Output { rx: conn.output, buf: Vec::new(), at: 0 }),
         writer: Box::new(Keys(conn.input.clone())),
         raw: None,
-        wait: Box::new(move || exit.recv().ok()),
+        wait: Box::new(move || exit.recv().ok().flatten()),
     };
     Remote { spawned, input: conn.input, files: conn.files, events: conn.events }
 }
+
+#[cfg(test)]
+#[path = "../test/remote.rs"]
+mod tests;

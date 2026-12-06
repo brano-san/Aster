@@ -164,7 +164,7 @@ impl AccessibleText {
 impl AccessibleText {
     fn read<T: Default>(&self, read: impl FnOnce(&Text) -> T) -> T {
         self.0
-            .read(|_, node| node.text.as_ref().map(read).unwrap_or_default())
+            .read(|_, node| node.text.as_deref().map(read).unwrap_or_default())
     }
 
     fn select(&self, start: i32, end: i32, existing: bool) -> bool {

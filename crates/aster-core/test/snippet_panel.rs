@@ -15,6 +15,9 @@ fn snippet_panel_filters_pastes_runs_and_saves_confirmed_changes() {
     a.run(Action::ToggleSnippetsPanel);
     a.chrome = a.tab_chrome();
     assert_eq!(a.chrome.snippets.x, a.chrome.content.right());
+    a.snippet_filter_text("TEST");
+    assert_eq!(a.snippet_panel.as_ref().unwrap().names, ["check"]);
+    a.snippet_panel.as_mut().unwrap().query.clear();
     a.snippet_filter_text("BUILD");
     let panel = a.snippet_panel.as_ref().unwrap();
     assert_eq!(panel.names, ["check"]);

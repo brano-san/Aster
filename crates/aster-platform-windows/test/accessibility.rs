@@ -38,7 +38,7 @@ fn native_fragment_exposes_focused_terminal_with_unicode_selection() {
                         bounds: Rect::new(0.0, 10.0, 30.0, 10.0),
                         offsets: vec![0.0, 5.0, 15.0, 25.0, 25.0],
                     }],
-                }),
+                }.into()),
             },
         ],
         focus: Some(2),
@@ -87,7 +87,7 @@ fn native_text_range_reports_search_input_as_editable() {
         text: Some(Text {
             value: "query".into(),
             ..Text::default()
-        }),
+        }.into()),
     });
     state.update(tree);
     let edit = state.element(2).unwrap();

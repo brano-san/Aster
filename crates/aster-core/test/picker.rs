@@ -246,3 +246,10 @@ fn backspace_edits_the_selected_serial_profile_in_a_filtered_picker() {
     assert!(overlay.selected_value().unwrap().starts_with("quick:serial:COM3:115200"));
     assert!(overlay.items.iter().all(|p| p.value == "serial:COM3" || p.value.starts_with("quick:serial:")));
 }
+
+#[test]
+fn profile_type_and_source_selectors_have_distinct_palette_titles() {
+    let labels: std::collections::BTreeSet<_> = ProfileSection::ALL.into_iter().map(|section| Action::SelectProfileSection(section).label()).collect();
+    assert_eq!(labels.len(), ProfileSection::ALL.len());
+    assert_eq!(Action::SelectProfileSection(ProfileSection::Serial).source_label(), "Serial profiles");
+}

@@ -1,5 +1,5 @@
 use crate::client::Conn;
-use aster_proto::remote_shell::{Command, Report};
+use aster_proto::remote_shell::{Command, Error, Report};
 use aster_proto::ssh::SshEvent;
 use russh::ChannelMsg;
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 
 const START: &str = "# >>> aster >>>";
 const END: &str = "# <<< aster <<<";
+const SESSION_INFO: &str = "sh -c 'uname -a; uptime; free -h 2>/dev/null; df -h . 2>/dev/null; exit 0'";
 const LIMIT: usize = 1024 * 1024;
 static TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -18,18 +19,18 @@ struct Plan {
     after: String,
 }
 
-fn hook(shell: &str) -> Result<(&'static str, String), String> {
+fn hook(shell: &str) -> Result<(&'static str, String), Error> {
     let (path, body) = match shell.trim().rsplit('/').next() {
-        Some("bash") => (".bashrc", include_str!("../../aster-platform/src/bash_marks.sh").split_once("__aster_command_status()").map(|(_, tail)| format!("__aster_command_status(){tail}"))),
+        Some("bash") => (".bashrc", include_str!("../../aster-platform/src/bash_marks.sh").split_once("__aster_command_status()").map(|(_, tail)| format!("if [[ $- == *i* && -z ${{ASTER_SHELL_INTEGRATION-}} ]]; then\nASTER_SHELL_INTEGRATION=1\n__aster_command_status(){tail}\nfi"))),
         Some("zsh") => (".zshrc", include_str!("../../aster-platform/src/zsh_marks.sh").split_once("if [[ -o interactive ]]").map(|(_, tail)| format!("if [[ -o interactive ]]{tail}"))),
         Some("fish") => (".config/fish/conf.d/aster.fish", Some(include_str!("../../aster-platform/src/fish_marks.fish").to_owned())),
-        _ => return Err("unsupported remote shell".into()),
+        _ => return Err(Error::Unsupported),
     };
-    let body = body.ok_or("shell marks unavailable")?.replace("\r\n", "\n");
+    let body = body.ok_or(Error::MarksUnavailable)?.replace("\r\n", "\n");
     Ok((path, format!("{START}\n{}\n{END}\n", body.trim_end())))
 }
 
-fn edit(original: &str, block: Option<&str>) -> Result<(String, String, String), String> {
+fn edit(original: &str, block: Option<&str>) -> Result<(String, String, String), Error> {
     let mut begin = None;
     let mut range = None;
     let mut pos = 0;
@@ -38,16 +39,16 @@ fn edit(original: &str, block: Option<&str>) -> Result<(String, String, String),
         match line.trim_end_matches(['\r','\n']) {
             START if begin.is_none() && range.is_none() => begin = Some(pos),
             END if begin.is_some() => range = Some(begin.take().unwrap()..next),
-            START | END => return Err("ambiguous shell integration markers".into()),
+            START | END => return Err(Error::Ambiguous),
             _ => {}
         }
         pos = next;
     }
-    if begin.is_some() { return Err("incomplete shell integration markers".into()); }
+    if begin.is_some() { return Err(Error::Incomplete); }
     let range = range.unwrap_or(original.len()..original.len());
     let removed = original[range.clone()].to_owned();
     if removed.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || removed.replace("\r\n", "\n").contains('\r') {
-        return Err("unexpected control character in shell integration block".into());
+        return Err(Error::Control);
     }
     let mut added = block.unwrap_or_default().to_owned();
     if !added.is_empty() && range.start > 0 && !original[..range.start].ends_with('\n') { added.insert(0, '\n'); }
@@ -57,14 +58,14 @@ fn edit(original: &str, block: Option<&str>) -> Result<(String, String, String),
     Ok((after, removed, added))
 }
 
-pub(super) async fn execute(conn: &Conn, command: &str, input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+pub(super) async fn execute(conn: &Conn, command: &str, input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let exchange = async {
-        let channel = conn.open_session().await?;
+        let channel = conn.open_session().await.map_err(Error::Detail)?;
         let (mut rx, tx) = channel.split();
-        tx.exec(true, command).await.map_err(|e| e.to_string())?;
+        tx.exec(true, command).await.map_err(|e| Error::Detail(e.to_string()))?;
         let send = async {
-            for block in input.chunks(32 * 1024) { tx.data_bytes(block.to_vec()).await.map_err(|e| e.to_string())?; }
-            tx.eof().await.map_err(|e| e.to_string())
+            for block in input.chunks(32 * 1024) { tx.data_bytes(block.to_vec()).await.map_err(|e| Error::Detail(e.to_string()))?; }
+            tx.eof().await.map_err(|e| Error::Detail(e.to_string()))
         };
         let receive = async {
             let mut out = Vec::new();
@@ -73,34 +74,34 @@ pub(super) async fn execute(conn: &Conn, command: &str, input: &[u8], limit: usi
             while let Some(message) = rx.wait().await {
                 match message {
                     ChannelMsg::Data { data } if out.len() + data.len() <= limit => out.extend_from_slice(&data),
-                    ChannelMsg::Data { .. } => return Err("remote output exceeds the size limit".to_owned()),
+                    ChannelMsg::Data { .. } => return Err(Error::Limit),
                     ChannelMsg::ExtendedData { data, .. } => err.extend(data.iter().take(2048usize.saturating_sub(err.len()))),
                     ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
-                    ChannelMsg::Failure | ChannelMsg::ExitSignal { .. } => return Err("remote command failed".into()),
+                    ChannelMsg::Failure | ChannelMsg::ExitSignal { .. } => return Err(Error::Command),
                     ChannelMsg::Close => break,
                     _ => {}
                 }
             }
             if status == Some(0) { Ok(out) } else {
                 let message: String = String::from_utf8_lossy(&err).chars().filter(|c| !c.is_control()).collect();
-                Err(if message.is_empty() { format!("remote command failed ({status:?})") } else { message })
+                Err(if message.is_empty() { Error::Command } else { Error::Detail(message) })
             }
         };
         let ((), output) = tokio::try_join!(send, receive)?;
         Ok(output)
     };
-    tokio::time::timeout(Duration::from_secs(30), exchange).await.map_err(|_| "remote command timed out")?
+    tokio::time::timeout(Duration::from_secs(30), exchange).await.map_err(|_| Error::Timeout)?
 }
 
-async fn preview(conn: &Conn, install: bool) -> Result<(Option<Plan>, Report), String> {
+async fn preview(conn: &Conn, install: bool) -> Result<(Option<Plan>, Report), Error> {
     let shell = execute(conn, "echo $SHELL", &[], 1024).await?;
-    let (file, block) = hook(std::str::from_utf8(&shell).map_err(|e| e.to_string())?)?;
+    let (file, block) = hook(std::str::from_utf8(&shell).map_err(|_| Error::Encoding)?)?;
     let read = format!(r#"sh -c 'cd "$HOME" || exit 1; f={file}; if test -f "$f"; then printf 1 && cat "$f"; elif test -e "$f" || test -L "$f"; then exit 1; else printf 0; fi'"#);
     let bytes = execute(conn, &read, &[], LIMIT + 1).await?;
     let before = match bytes.split_first() {
         Some((b'0', [])) => None,
-        Some((b'1', tail)) => Some(std::str::from_utf8(tail).map_err(|e| e.to_string())?.to_owned()),
-        _ => return Err("unexpected remote startup file response".into()),
+        Some((b'1', tail)) => Some(std::str::from_utf8(tail).map_err(|_| Error::Encoding)?.to_owned()),
+        _ => return Err(Error::Startup),
     };
     let (after, removed, added) = edit(before.as_deref().unwrap_or_default(), install.then_some(&block))?;
     if removed == added { return Ok((None, Report::Unchanged)); }
@@ -108,7 +109,34 @@ async fn preview(conn: &Conn, install: bool) -> Result<(Option<Plan>, Report), S
     Ok((Some(Plan { token, file, before, after }), Report::Preview { token, file: format!("~/{file}"), removed, added }))
 }
 
-async fn apply(conn: &Conn, plan: Plan) -> Result<Report, String> {
+fn update_script(file: &str, exists: bool, len: usize, size: usize) -> String {
+    let dir = file.rsplit_once('/').map_or(".", |(dir, _)| dir);
+    format!(r#"sh -c 'set -eu
+cd "$HOME"
+umask 077
+mkdir -p {dir}
+f={file}
+links=0
+while test -L "$f"; do
+    links=$((links + 1))
+    test "$links" -le 40 || exit 1
+    d=$(cd -P "$(dirname "$f")" && pwd -P)
+    target=$(readlink "$d/$(basename "$f")")
+    case "$target" in /*) f=$target ;; *) f=$d/$target ;; esac
+done
+d=$(cd -P "$(dirname "$f")" && pwd -P)
+f=$d/$(basename "$f")
+w=$(mktemp -d "$d/.aster-hook.XXXXXXXX")
+trap "rm -f -- \"\$w/before\" \"\$w/next\"; rmdir -- \"\$w\"" EXIT
+dd bs=1 count={len} 2>/dev/null > "$w/before"
+if {exists}; then cp -p "$f" "$w/next"; fi
+cat > "$w/next"
+test "$(wc -c < "$w/next")" -eq {size} || exit 1
+if {exists}; then cmp -s "$w/before" "$f" || {{ echo "startup file changed" >&2; exit 1; }}; mv -f "$w/next" "$f"
+else ln "$w/next" "$f"; fi'"#)
+}
+
+async fn apply(conn: &Conn, plan: Plan) -> Result<Report, Error> {
     let file = plan.file;
     let exists = plan.before.is_some();
     let before = plan.before.unwrap_or_default();
@@ -116,22 +144,7 @@ async fn apply(conn: &Conn, plan: Plan) -> Result<Report, String> {
     let size = plan.after.len();
     let mut input = before.into_bytes();
     input.extend_from_slice(plan.after.as_bytes());
-    let dir = file.rsplit_once('/').map_or(".", |(dir, _)| dir);
-    let script = format!(r#"sh -c 'set -eu
-cd "$HOME"
-umask 077
-mkdir -p {dir}
-f={file}
-if test -L "$f"; then f=$(realpath "$f"); fi
-d=$(dirname "$f")
-w=$(mktemp -d "$d/.aster-hook.XXXXXXXX")
-trap "rm -f -- \"\$w/before\" \"\$w/next\"; rmdir -- \"\$w\"" EXIT
-head -c {len} > "$w/before"
-if {exists}; then cp -p "$f" "$w/next"; fi
-cat > "$w/next"
-test "$(wc -c < "$w/next")" -eq {size} || exit 1
-if {exists}; then cmp -s "$w/before" "$f" || {{ echo "startup file changed" >&2; exit 1; }}; mv -f "$w/next" "$f"
-else ln "$w/next" "$f"; fi'"#);
+    let script = update_script(file, exists, len, size);
     execute(conn, &script, &input, 4096).await?;
     Ok(Report::Applied)
 }
@@ -146,10 +159,10 @@ pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent
                     pending = None;
                     preview(&conn, install).await.map(|(plan, report)| { pending = plan; report })
                 }
-                Command::SessionInfo => execute(&conn, "sh -c 'uname -a; uptime; free -h 2>/dev/null; df -h . 2>/dev/null'", &[], 65536).await.map(|out| Report::SessionInfo(String::from_utf8_lossy(&out).into_owned())),
+                Command::SessionInfo => execute(&conn, SESSION_INFO, &[], 65536).await.map(|out| Report::SessionInfo(String::from_utf8_lossy(&out).into_owned())),
                 Command::Apply(token) => match pending.take().filter(|p| p.token == token) {
                     Some(plan) => apply(&conn, plan).await,
-                    None => Err("shell integration preview expired".into()),
+                    None => Err(Error::Expired),
                 },
             };
             if events.send(SshEvent::RemoteShell(result.unwrap_or_else(Report::Error))).is_err() { break; }

@@ -380,6 +380,7 @@ fn range_text(term: &Term<Listener>, start: Point, end: Point, mut remaining: us
                 return text;
             }
             if !cell.flags.intersects(Flags::LEADING_WIDE_CHAR_SPACER | Flags::WIDE_CHAR_SPACER) {
+                if crate::protected_output::masked(cell, &mut text) { continue; }
                 text.push(cell.c);
                 remaining -= 1;
                 for combining in cell.zerowidth().into_iter().flatten().take(remaining) {

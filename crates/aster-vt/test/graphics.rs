@@ -91,3 +91,59 @@ fn decoded_memory_evicts_the_oldest_image() {
     assert_eq!(t.visible_images().count(),1);
     assert_eq!(t.visible_images().next().unwrap().bitmap.rgba,[4,5,6,255]);
 }
+
+#[test]
+fn shared_output_places_each_decoded_image_before_feeding_its_tail() {
+    let shared = crate::FairMutex::new(terminal());
+    let mut decodes = 0;
+    let input = b"A\x1bPq~\x1b\\B\x1bPq~\x1b\\C";
+    Terminal::feed_shared_with(&shared,input,|_,_| {},|job| {
+        let term = shared.lock();
+        assert_eq!(term.visible_images().count(), decodes);
+        assert!(!term.debug_dump().contains("ABC"));
+        decodes += 1;
+        Some(job.decode())
+    });
+    let term = shared.lock();
+    assert_eq!(decodes, 2);
+    let placements: Vec<_> = term.visible_images().map(|p| (p.row,p.column)).collect();
+    assert_eq!(placements, [(0,1),(1,1)]);
+    assert!(term.debug_dump().contains('C'));
+    drop(term);
+    Terminal::feed_shared_with(&shared,b"\x1bPq~\x1b\\tail",|_,_| {},|_| None);
+    assert_eq!(shared.lock().visible_images().count(), 2);
+    assert!(shared.lock().debug_dump().contains("tail"));
+}
+
+#[test]
+fn anonymous_apc_errors_are_silent_except_for_queries() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let output = events.clone();
+    let mut term = Terminal::new(Size::new(4,4),Options::default(),Arc::new(move |e| if let VtEvent::Write(b) = e { output.lock().unwrap().push(b); }));
+    term.feed(b"\x1b_Gf=99;AA==\x1b\\\x1b_Ga=q,f=99,q=2;AA==\x1b\\");
+    assert!(events.lock().unwrap().is_empty());
+    term.feed(b"\x1b_Ga=q,f=99;AA==\x1b\\\x1b_GI=9,f=99;AA==\x1b\\");
+    let replies = events.lock().unwrap();
+    assert_eq!(replies.len(), 2);
+    assert!(replies[1].starts_with(b"\x1b_GI=9;"));
+}
+
+#[test]
+fn image_ids_survive_screen_switches_and_placements_stay_on_their_screen() {
+    let mut t = terminal();
+    t.feed(b"\x1b_Ga=t,i=5,f=24,s=1,v=1;AQID\x1b\\\x1b[?1049h\x1b_Ga=p,i=5\x1b\\");
+    assert_eq!(t.visible_images().count(), 1);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.visible_images().count(), 0);
+    t.feed(b"\x1b_Ga=p,i=5\x1b\\");
+    assert_eq!(t.visible_images().next().unwrap().bitmap.rgba, [1,2,3,255]);
+}
+
+#[test]
+fn reducing_history_removes_images_anchored_in_trimmed_lines() {
+    let mut t = terminal();
+    t.feed(b"\x1bPq~\x1b\\\n\n\n");
+    assert!(t.image_memory() > 0);
+    t.set_options(Options {scrollback:0,..Default::default()});
+    assert_eq!(t.image_memory(),0);
+}

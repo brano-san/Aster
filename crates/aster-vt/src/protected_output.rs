@@ -1,107 +1,150 @@
 use std::collections::{hash_map::RandomState, VecDeque};
 use std::hash::BuildHasher;
+use std::time::{Duration, Instant};
 
-#[derive(Default)]
-struct Prefix {
-    edges: Vec<(u64, usize)>,
-    fallback: usize,
-    depth: usize,
-    complete: bool,
+pub(crate) const PRIVATE: crate::Flags = crate::Flags::from_bits_retain(1 << 15);
+const _: () = assert!(crate::Flags::all().bits() & PRIVATE.bits() == 0);
+
+pub(crate) fn masked(cell: &crate::Cell, text: &mut String) -> bool {
+    if !cell.flags.contains(PRIVATE) { return false; }
+    if !text.ends_with("<secret>") { text.push_str("<secret>"); }
+    true
+}
+
+struct EchoWindow {
+    parser: crate::osc::Sniffer,
+    last: Instant,
+    newline: bool,
+    prompt: bool,
+    marked: bool,
+}
+
+struct Pattern {
+    symbols: Vec<u64>,
+    fallback: Vec<usize>,
+    expires: Instant,
     matched: usize,
+}
+
+impl Pattern {
+    fn new(symbols: Vec<u64>, expires: Instant) -> Self {
+        let mut fallback = vec![0; symbols.len()];
+        for i in 1..symbols.len() {
+            let mut j = fallback[i-1];
+            while j > 0 && symbols[j] != symbols[i] { j = fallback[j-1]; }
+            fallback[i] = j + usize::from(symbols[j] == symbols[i]);
+        }
+        Self { symbols, fallback, expires, matched: 0 }
+    }
+
+    fn advance(&self, mut i: usize, symbol: u64) -> usize {
+        while i > 0 && self.symbols[i] != symbol { i = self.fallback[i-1]; }
+        i + usize::from(self.symbols[i] == symbol)
+    }
 }
 
 pub struct ProtectedOutput {
     symbols: [u64; 256],
-    prefixes: Vec<Prefix>,
-    stream: Stream,
-}
-
-#[derive(Default)]
-struct Stream {
-    state: usize,
+    patterns: Vec<Pattern>,
     pending: VecDeque<u8>,
+    window: Option<EchoWindow>,
+    pub(crate) withheld: usize,
 }
 
 impl Default for ProtectedOutput {
     fn default() -> Self {
         let key = RandomState::new();
-        Self { symbols: std::array::from_fn(|b| key.hash_one(b)), prefixes: vec![Prefix::default()], stream: Stream::default() }
+        Self { symbols: std::array::from_fn(|b| key.hash_one(b)), patterns: Vec::new(), pending: VecDeque::new(), window: None, withheld: 0 }
     }
 }
 
 impl ProtectedOutput {
-    fn edge(&self, state: usize, symbol: u64) -> Option<usize> {
-        self.prefixes[state].edges.iter().find(|(edge, _)| *edge == symbol).map(|(_, next)| *next)
-    }
-
-    fn advance(&self, mut state: usize, symbol: u64) -> usize {
-        loop {
-            if let Some(next) = self.edge(state, symbol) { return next; }
-            if state == 0 { return 0; }
-            state = self.prefixes[state].fallback;
-        }
-    }
-
     pub fn protect(&mut self, value: &[u8]) {
-        let mut added = false;
-        for line in value.split(|&b| matches!(b, b'\r' | b'\n')).filter(|line| !line.is_empty()) {
-            let mut state = 0;
-            for &byte in line {
-                let symbol = self.symbols[byte as usize];
-                state = if let Some(next) = self.edge(state, symbol) { next } else {
-                    let next = self.prefixes.len();
-                    let depth = self.prefixes[state].depth + 1;
-                    self.prefixes.push(Prefix { depth, ..Default::default() });
-                    self.prefixes[state].edges.push((symbol, next));
-                    next
-                };
-            }
-            added |= !self.prefixes[state].complete;
-            self.prefixes[state].complete = true;
-        }
-        if !added { return; }
-        let mut queue = VecDeque::from([0]);
-        while let Some(parent) = queue.pop_front() {
-            for i in 0..self.prefixes[parent].edges.len() {
-                let (symbol, child) = self.prefixes[parent].edges[i];
-                let fallback = if parent == 0 { 0 } else { self.advance(self.prefixes[parent].fallback, symbol) };
-                self.prefixes[child].fallback = fallback;
-                self.prefixes[child].matched = if self.prefixes[child].complete { self.prefixes[child].depth } else { self.prefixes[fallback].matched };
-                queue.push_back(child);
-            }
+        let now = Instant::now();
+        self.patterns.retain(|p| p.expires > now);
+        let expires = now + Duration::from_secs(60);
+        for line in value.split(|&b| matches!(b, b'\r' | b'\n')).filter(|line| line.len() >= 6) {
+            let symbols: Vec<_> = line.iter().map(|b| self.symbols[*b as usize]).collect();
+            if let Some(p) = self.patterns.iter_mut().find(|p| p.symbols == symbols) { p.expires = expires; }
+            else { self.patterns.push(Pattern::new(symbols, expires)); }
         }
     }
 
-    pub fn filter(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut stream = std::mem::take(&mut self.stream);
-        let clean = self.filter_stream(bytes, &mut stream);
-        self.stream = stream;
+    pub fn begin_echo(&mut self, value: &[u8]) {
+        self.protect(value);
+        self.pending.clear();
+        for p in &mut self.patterns { p.matched = 0; }
+        self.window = Some(EchoWindow { parser: Default::default(), last: Instant::now(), newline: false, prompt: false, marked: false });
+    }
+
+    pub fn retired(&self, now: Instant) -> bool {
+        self.patterns.iter().all(|pattern| now >= pattern.expires) &&
+            self.window.as_ref().is_none_or(|w| w.newline && now.saturating_duration_since(w.last) >= Duration::from_secs(2))
+    }
+
+    pub fn pending(&self) -> Vec<u8> { self.pending.iter().copied().collect() }
+
+    pub fn filter(&mut self, bytes: &[u8]) -> Vec<u8> { self.filter_at(bytes, Instant::now()) }
+
+    fn filter_at(&mut self, bytes: &[u8], now: Instant) -> Vec<u8> {
+        self.patterns.retain(|p| p.expires > now);
+        self.withheld = 0;
+        let mut clean = Vec::new();
+        if self.window.as_ref().is_some_and(|w| w.newline && now.duration_since(w.last) >= Duration::from_secs(2)) { self.window = None; }
+        for &byte in bytes {
+            let symbol = self.symbols[byte as usize];
+            let mut prefix = 0;
+            let mut matched = 0;
+            for p in &mut self.patterns {
+                p.matched = p.advance(p.matched, symbol);
+                prefix = prefix.max(p.matched);
+                if p.matched == p.symbols.len() { matched = matched.max(p.matched); }
+            }
+            if matched != 0 {
+                self.patterns.retain(|p| p.matched != p.symbols.len());
+                for p in &mut self.patterns { p.matched = 0; }
+            }
+            if let Some(w) = &mut self.window {
+                self.withheld += 1;
+                if !w.marked { clean.extend_from_slice(b"<secret>"); w.marked = true; }
+                w.last = now;
+                w.newline |= byte == b'\n';
+                w.parser.feed(&[byte], |_, data| {
+                    w.prompt |= matches!(crate::osc::command_mark(data, false), Some(crate::osc::CommandMark::Prompt));
+                });
+                if w.prompt { self.patterns.clear(); }
+                if w.newline && w.prompt { self.window = None; }
+                continue;
+            }
+            self.pending.push_back(byte);
+            let keep = if matched > 0 { matched } else { prefix };
+            clean.extend(self.pending.drain(..self.pending.len().saturating_sub(keep)));
+            if matched > 0 { self.pending.clear(); clean.extend_from_slice(b"<secret>"); }
+        }
         clean
     }
 
     pub(crate) fn clean_text(&self, text: &str) -> String {
-        let mut stream = Stream::default();
-        let mut clean = self.filter_stream(text.as_bytes(), &mut stream);
-        if !stream.pending.is_empty() { clean.extend_from_slice(b"<secret>"); }
-        String::from_utf8_lossy(&clean).into_owned()
-    }
-
-    fn filter_stream(&self, bytes: &[u8], stream: &mut Stream) -> Vec<u8> {
-        let mut clean = Vec::with_capacity(bytes.len());
-        for &byte in bytes {
-            stream.state = self.advance(stream.state, self.symbols[byte as usize]);
-            stream.pending.push_back(byte);
-            let prefix = &self.prefixes[stream.state];
-            let keep = if prefix.matched > 0 { prefix.matched } else { prefix.depth };
-            clean.extend(stream.pending.drain(..stream.pending.len() - keep));
-            if prefix.matched > 0 {
-                stream.pending.make_contiguous().fill(0);
-                stream.pending.clear();
-                stream.state = 0;
+        let now = Instant::now();
+        let mut patterns: Vec<_> = self.patterns.iter().filter(|p| p.expires > now).map(|p| (p, 0)).collect();
+        if patterns.is_empty() { return text.to_owned(); }
+        let mut clean = Vec::new();
+        let mut start = 0;
+        for (i, &byte) in text.as_bytes().iter().enumerate() {
+            let mut matched = 0;
+            for (p, j) in &mut patterns {
+                *j = p.advance(*j, self.symbols[byte as usize]);
+                if *j == p.symbols.len() { matched = matched.max(*j); }
+            }
+            if matched > 0 {
+                clean.extend_from_slice(&text.as_bytes()[start..i+1-matched]);
                 clean.extend_from_slice(b"<secret>");
+                start = i+1;
+                for (_, j) in &mut patterns { *j = 0; }
             }
         }
-        clean
+        clean.extend_from_slice(&text.as_bytes()[start..]);
+        String::from_utf8_lossy(&clean).into_owned()
     }
 }
 

@@ -123,3 +123,35 @@ fn a_custom_new_tab_menu_lists_chosen_profiles_and_groups() {
     a.choose(OverlayKind::TabProfiles, crate::picker::MORE_PROFILES.into());
     assert_eq!(a.overlay.as_ref().map(|o| o.kind), Some(OverlayKind::Profiles));
 }
+
+#[test]
+fn all_windows_require_a_trimmed_name_and_at_least_one_saved_tab() {
+    let mut a = app(Config::default());
+    a.choose(OverlayKind::AllWindowsSnapshotName, "   ".into());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SaveAllWindowsSnapshot(_))));
+    a.choose(OverlayKind::AllWindowsSnapshotName, "  Work  ".into());
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SaveAllWindowsSnapshot(name) if name == "Work")));
+    let (config, snapshot) = a.build_window_snapshot("Work", Some(vec![]));
+    a.store_snapshot(config, snapshot);
+    assert!(a.config.snapshots.is_empty());
+}
+
+
+#[test]
+fn all_window_capture_uses_each_windows_active_workspace() {
+    let mut first = app(Config::default());
+    let mut other = app(Config::default());
+    for window in [&mut first, &mut other] {
+        window.open_default_tab();
+        window.tabs[0].title = Some("inactive".into());
+        window.submit_workspace_name(false, "Tools");
+        window.open_default_tab();
+        window.tabs[0].title = Some("active".into());
+    }
+    let (_, snapshot) = first.build_window_snapshot("Both", Some(vec![&other]));
+    assert_eq!(snapshot.windows.len(), 2);
+    for window in snapshot.windows {
+        assert_eq!(window.tabs.len(), 1);
+        assert_eq!(window.tabs[0].title.as_deref(), Some("active"));
+    }
+}

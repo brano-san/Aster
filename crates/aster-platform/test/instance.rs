@@ -22,3 +22,12 @@ fn framed_queries_return_unicode_results_errors_and_reject_truncation() {
         assert_eq!(read_reply(&mut stream).unwrap_err().kind(), ErrorKind::UnexpectedEof);
     }
 }
+
+#[test]
+fn eight_instance_workers_release_their_slots_on_drop() {
+    let workers = Workers::default();
+    let mut active: Vec<_> = (0..8).map(|_| workers.acquire().unwrap()).collect();
+    assert!(workers.acquire().is_none());
+    active.pop();
+    assert!(workers.acquire().is_some());
+}

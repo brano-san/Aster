@@ -6,6 +6,8 @@ impl Terminal {
     pub fn matching_bracket(&self, origin: Point) -> Option<Point> {
         let grid = self.term.grid();
         let origin = origin.grid_clamp(&self.term, Boundary::Grid);
+        let origin = (origin.column.0..self.term.columns()).map(|col| Point::new(origin.line, Column(col)))
+            .find(|&point| "()[]{}<>".contains(grid[point].c))?;
         let start = grid[origin].c;
         let (mate, forward) = match start {
             '(' => (')', true), ')' => ('(', false),

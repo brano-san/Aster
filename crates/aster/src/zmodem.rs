@@ -1,3 +1,5 @@
+use aster_proto::download::Collision;
+use aster_ssh::download_target::{Destination, Target};
 use aster_zmodem::frame::{detect, Detected};
 use aster_zmodem::receive::{Receiver, RxEvent};
 use aster_zmodem::send::{SendFile, Sender, Source, TxEvent};
@@ -45,7 +47,7 @@ impl Outcome {
 
 struct Incoming {
     file: std::fs::File,
-    path: PathBuf,
+    target: Target,
     name: String,
     written: u64,
     size: Option<u64>,
@@ -54,7 +56,7 @@ struct Incoming {
 enum Mode {
     Idle,
     Asking { waiting: Vec<u8> },
-    Receiving { rx: Receiver, file: Option<Incoming>, shown: Instant },
+    Receiving { rx: Receiver, file: Option<Box<Incoming>>, shown: Instant },
     Offered { waiting: Vec<u8> },
     Sending { tx: Box<Sender>, names: Vec<String>, sizes: Vec<u64>, shown: Instant },
 }
@@ -199,12 +201,11 @@ impl Transfer {
             match event {
                 RxEvent::Send(b) => out.write.push(b),
                 RxEvent::FileStart { name, size } => {
-                    let _ = std::fs::create_dir_all(&self.downloads);
-                    let path = aster_ssh::sftp::unique(&self.downloads, &aster_ssh::sftp::local_name(&name));
-                    match std::fs::File::create(&path) {
-                        Ok(f) => {
+                    match Target::reserve(&self.downloads, &aster_ssh::sftp::local_name(&name), Collision::KeepBoth) {
+                        Ok(Destination::Collision { .. }) => unreachable!(),
+                        Ok(Destination::File(target, f)) => {
                             out.say(&format!("Receiving {name}{}", size.map(|s| format!(" ({})", human(s))).unwrap_or_default()));
-                            *file = Some(Incoming { file: f, path, name, written: 0, size });
+                            *file = Some(Box::new(Incoming { file: f, target, name, written: 0, size }));
                         }
                         Err(e) => {
                             out.say(&format!("Cannot save {name}: {e}"));
@@ -217,9 +218,8 @@ impl Transfer {
                 RxEvent::Data(data) => {
                     if let Some(f) = file.as_mut() {
                         if f.file.write_all(&data).is_err() {
-                            out.say(&format!("Cannot write {}", f.path.display()));
+                            out.say(&format!("Cannot write {}", f.name));
                             out.write.push(rx.abort());
-                            let _ = std::fs::remove_file(&f.path);
                             *file = None;
                             ended = Some(&[][..]);
                             break;
@@ -235,7 +235,10 @@ impl Transfer {
                 RxEvent::FileEnd => {
                     if let Some(f) = file.take() {
                         drop(f.file);
-                        out.say(&format!("Saved {} to {}", f.name, f.path.display()));
+                        match f.target.finish() {
+                            Ok(path) => out.say(&format!("Saved {} to {}", f.name, path.display())),
+                            Err(e) => { out.say(&format!("Cannot save {}: {e}", f.name)); out.write.push(rx.abort()); ended = Some(&[][..]); break; }
+                        }
                     }
                 }
                 RxEvent::Done => {
@@ -243,10 +246,7 @@ impl Transfer {
                     ended = Some(&GOODBYE[..]);
                 }
                 RxEvent::Aborted => {
-                    if let Some(f) = file.take() {
-                        drop(f.file);
-                        let _ = std::fs::remove_file(&f.path);
-                    }
+                    drop(file.take());
                     out.say("Transfer cancelled");
                     ended = Some(&CANCEL_TAIL[..]);
                 }
@@ -324,10 +324,7 @@ impl Transfer {
         let (abort, text) = match &mut self.mode {
             Mode::Idle => return out,
             Mode::Receiving { rx, file, .. } => {
-                if let Some(f) = file.take() {
-                    drop(f.file);
-                    let _ = std::fs::remove_file(&f.path);
-                }
+                drop(file.take());
                 (rx.abort(), "Transfer cancelled")
             }
             Mode::Sending { tx, .. } => (tx.abort(), "Transfer cancelled"),

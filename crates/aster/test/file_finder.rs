@@ -7,10 +7,19 @@ fn git_index_is_relative_to_the_pane_folder_within_the_worktree() {
     type Native = aster_platform_windows::Windows;
     #[cfg(target_os = "linux")]
     type Native = aster_platform_linux::Linux;
-    let cwd = Path::new(env!("CARGO_MANIFEST_DIR")).join("test");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp").join(format!("finder-git-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let cwd = repo.join("nested");
+    fs::create_dir_all(&cwd).unwrap();
+    let init = Command::new("git").current_dir(&repo).args(["init", "--quiet"]).status();
+    if init.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) { fs::remove_dir_all(&repo).unwrap(); return; }
+    assert!(init.unwrap().success());
+    fs::write(cwd.join("cli.rs"), b"tracked").unwrap();
+    fs::write(repo.join("outside"), b"outside").unwrap();
+    assert!(Command::new("git").current_dir(&repo).args(["add", "--", "nested/cli.rs", "outside"]).status().unwrap().success());
     let root = crate::git_info::root::<Native>(cwd.to_str().unwrap()).unwrap();
     let files = git_files::<Native>(Path::new(&root), &cwd, &AtomicU64::new(1)).unwrap();
-    assert!(files.iter().any(|f| f == "cli.rs"));
+    assert_eq!(files, ["cli.rs"]);
+    fs::remove_dir_all(&repo).unwrap();
     assert!(files.iter().all(|f| !Path::new(f).is_absolute() && !f.starts_with("..")));
 }
 

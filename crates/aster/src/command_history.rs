@@ -23,7 +23,7 @@ pub enum Reply {
 pub fn start(path: Option<PathBuf>, reply: impl Fn(Reply) + Send + 'static) -> io::Result<(Sender<Job>, std::thread::JoinHandle<()>)> {
     let (tx, rx) = unbounded();
     let worker = std::thread::Builder::new().name("aster-command-history".into()).spawn(move || {
-        let mut store = path.map(|path| Store { path, stamp: None });
+        let mut store = path.map(|path| Store { path, stamp: None, reported_bad: 0 });
         for job in rx {
             let store = store.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "data directory unavailable"));
             match job {
@@ -39,6 +39,7 @@ pub fn start(path: Option<PathBuf>, reply: impl Fn(Reply) + Send + 'static) -> i
 
 struct Records {
     rows: VecDeque<Entry>,
+    bad: usize,
     valid: u64,
     newline: bool,
 }
@@ -47,6 +48,7 @@ impl Records {
     fn load(file: &File) -> io::Result<Self> {
         let mut rows = VecDeque::new();
         let mut valid = 0;
+        let mut bad = 0;
         let mut newline = true;
         let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
@@ -57,19 +59,20 @@ impl Records {
             let entry = match serde_json::from_slice(&bytes) {
                 Ok(entry) => entry,
                 Err(_) if !terminated => break,
-                Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+                Err(_) => { bad += 1; valid += bytes.len() as u64; newline = true; continue; }
             };
             if rows.len() == CAP { rows.pop_front(); }
             rows.push_back(entry);
             valid += bytes.len() as u64;
             newline = terminated;
         }
-        Ok(Self { rows, valid, newline })
+        Ok(Self { rows, bad, valid, newline })
     }
 }
 
 struct Store {
     path: PathBuf,
+    reported_bad: usize,
     stamp: Option<(u64, SystemTime, usize)>,
 }
 
@@ -83,10 +86,17 @@ impl Store {
         lock(&self.path.with_extension("jsonl.lock"))
     }
 
-    fn read(&self) -> io::Result<Vec<Entry>> {
+    fn records(&mut self, file: &File) -> io::Result<Records> {
+        let records = Records::load(file)?;
+        if records.bad != 0 && records.bad != self.reported_bad { tracing::warn!(count = records.bad, "skipping invalid command history records"); }
+        self.reported_bad = records.bad;
+        Ok(records)
+    }
+
+    fn read(&mut self) -> io::Result<Vec<Entry>> {
         let _lock = self.lock()?;
         match File::open(&self.path) {
-            Ok(file) => Ok(Records::load(&file)?.rows.into()),
+            Ok(file) => Ok(self.records(&file)?.rows.into()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error),
         }
@@ -105,7 +115,7 @@ impl Store {
         let meta = file.metadata()?;
         let mut count = self.stamp.take().filter(|(len, modified, _)| *len == meta.len() && Some(*modified) == meta.modified().ok()).map(|(_, _, n)| n);
         if count.is_none_or(|n| n >= CAP) {
-            let mut records = Records::load(&file)?;
+            let mut records = self.records(&file)?;
             count = Some(records.rows.len());
             if records.rows.len() >= CAP {
                 records.rows.drain(..PRUNE);
@@ -117,6 +127,7 @@ impl Store {
                 }
                 drop(file);
                 crate::config_file::write_text(&self.path, &text, None)?;
+                self.reported_bad = 0;
                 let meta = self.path.metadata()?;
                 self.stamp = meta.modified().ok().map(|time| (meta.len(), time, records.rows.len()));
                 return Ok(());

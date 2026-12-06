@@ -32,14 +32,15 @@ fn incompatible_or_unversioned_host_cannot_receive_a_spawn() {
 #[test]
 fn session_lists_round_trip_and_reject_truncated_records() {
     let sessions = [
-        SessionInfo { id: 0xaabb_ccdd_1122_3344, pid: 1, title: "Оболочка".into(), cwd: "D:\\Проект".into(), cols: 120, rows: 38 },
-        SessionInfo { id: 28, pid: u32::MAX, title: String::new(), cwd: String::new(), cols: 75, rows: 20 },
+        SessionInfo { id: 0xaabb_ccdd_1122_3344, pid: 1, profile_id: Some("example".into()), title: "Оболочка".into(), cwd: "D:\\Проект".into(), cols: 120, rows: 38 },
+        SessionInfo { id: 28, pid: u32::MAX, profile_id: None, title: String::new(), cwd: String::new(), cols: 75, rows: 20 },
     ];
-    let encoded = encode_sessions(&sessions);
-    assert_eq!(decode_sessions(&encoded).as_deref(), Some(sessions.as_slice()));
-    assert_eq!(decode_sessions(&encode_sessions(&[])), Some(Vec::new()));
-    assert_eq!(decode_sessions(&encoded[..encoded.len() - 1]), None);
-    assert_eq!(decode_sessions(&[0xff; 20]), None);
+    let encoded = encode_sessions(&sessions, true);
+    assert!(decode_sessions(&encode_sessions(&sessions, false), false).unwrap().iter().all(|s| s.profile_id.is_none()));
+    assert_eq!(decode_sessions(&encoded, true).as_deref(), Some(sessions.as_slice()));
+    assert_eq!(decode_sessions(&encode_sessions(&[], true), true), Some(Vec::new()));
+    assert_eq!(decode_sessions(&encoded[..encoded.len() - 1], true), None);
+    assert_eq!(decode_sessions(&[0xff; 20], true), None);
 }
 
 #[test]
@@ -51,7 +52,7 @@ fn detached_list_and_attach_recheck_live_ownership() {
         fn pid(&self) -> u32 { 12 }
     }
     let host = Host::new(1);
-    let info = SessionInfo { id: 1, pid: 12, title: "shell".into(), cwd: String::new(), cols: 80, rows: 24 };
+    let info = SessionInfo { id: 1, pid: 12, profile_id: None, title: "shell".into(), cwd: String::new(), cols: 80, rows: 24 };
     let (input, _rx) = channel();
     let entry = Arc::new(Entry { master: None, pty: Box::new(Idle), input, state: Mutex::new(State {
         info: info.clone(), replay: Replay::default(), protected: None, protected_origin: None, attached: HashMap::new(), ended: false, exit: None,
@@ -109,4 +110,20 @@ fn a_quick_shell_exit_can_be_attached_with_its_output() {
     assert_eq!(replay, b"completed");
     assert_eq!((spawned.wait)(), Some(17));
     worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn session_flushes_share_an_absolute_deadline() {
+    let (a, ar) = channel();
+    let (b, br) = channel();
+    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    let worker = std::thread::spawn(move || {
+        let Input::Flush(first) = ar.recv().unwrap() else { panic!() };
+        let Input::Flush(_second) = br.recv().unwrap() else { panic!() };
+        first.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(180));
+    });
+    let result = flush_inputs([&a,&b], deadline);
+    worker.join().unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }

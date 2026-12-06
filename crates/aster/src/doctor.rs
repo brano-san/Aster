@@ -130,6 +130,7 @@ pub fn renderer_check(log: Option<&str>) -> Check {
     match last {
         Some(line) if line.contains("requested_software=true") && (line.contains("warp=true") || line.contains(" software=true")) => check("rendering", "backend", Status::Ok, format!("{backend}; the last run used software rendering by request")),
         Some(line) if line.contains("warp=true") || line.contains(" software=true") => check("rendering", "backend", Status::Warn, format!("{backend}; the last run fell back to software rendering")),
+        Some(line) if line.contains("requested_software=true") && line.contains("software=false") => check("rendering", "backend", Status::Warn, format!("{backend}; software rendering was requested but the driver ignored it")),
         Some(_) => check("rendering", "backend", Status::Ok, format!("{backend}; the last run used the GPU")),
         None => check("rendering", "backend", Status::Ok, format!("{backend}; no run recorded in the log yet")),
     }
@@ -198,6 +199,7 @@ pub fn collect<P: Platform>() -> Vec<Check> {
         let result = aster_platform::http::validate("GET", config.sync.url.trim(), &[], &[]);
         out.push(check("config", "HTTPS sync", if result.is_ok() { Status::Ok } else { Status::Warn }, if result.is_ok() { "HTTPS endpoint configured" } else { "Invalid HTTPS endpoint" }));
     }
+    for warning in config.hotkeys.reporting_warnings() { out.push(check("config", "shortcuts", Status::Warn, warning)); }
     for pattern in config.invalid_quick_select_patterns() {
         out.push(check("config", "quick select", Status::Warn, format!("Invalid quick select pattern: {pattern}")));
     }
@@ -219,6 +221,8 @@ pub fn collect<P: Platform>() -> Vec<Check> {
     let control = config.terminal.multiplexer_integration;
     out.push(check("terminal","multiplexer control mode",if !control && remote_sessions { Status::Warn } else { Status::Ok },
         if control { "enabled" } else if remote_sessions { "disabled with a persistent remote profile" } else { "disabled" }));
+    #[cfg(windows)]
+    out.push(check("rendering", "local console images", Status::Ok, "System ConPTY filters Sixel and APC in local console sessions. SSH, Telnet, TCP and serial sessions receive both protocols directly."));
     out.push(check("rendering", "terminal images", Status::Ok, format!("{} · {} MiB per pane",if config.terminal.images { "on" } else { "off" },config.terminal.images_memory_mb)));
     out.push(check("rendering", "software rendering setting", Status::Ok, if config.appearance.software_rendering { "on" } else { "off" }));
     out.push(renderer_check(log.as_deref()));

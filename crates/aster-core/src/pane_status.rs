@@ -30,14 +30,14 @@ impl Status {
     fn observe(&mut self, now: Instant, terminal: &aster_vt::Terminal, focused: bool, background: bool) {
         let seq = terminal.output_seq();
         let prompt = terminal.prompt_serial();
-        if focused {
+        if focused || !background {
             self.clear_focus();
         } else {
             if self.seq != seq {
                 self.due = Some(now + Duration::from_secs(3));
             }
             if self.long_prompt.is_some_and(|start| start != prompt) {
-                self.needs_input |= background;
+                self.needs_input = true;
                 self.long_prompt = None;
             }
             if self.due.is_some_and(|time| now >= time) {
@@ -60,7 +60,7 @@ impl App {
                 continue;
             }
             let previous = pane.status.needs_input;
-            pane.status.observe(now, &pane.terminal.lock(), Some(id) == focus, !self.focused || !active.contains(&id));
+            pane.status.observe(now, &pane.terminal.lock(), Some(id) == focus, !active.contains(&id));
             self.dirty |= previous != pane.status.needs_input;
         }
     }

@@ -29,6 +29,7 @@ impl Image {
         let mut oversized = false;
         t.visible(|v| {
             let c = v.cell;
+            if c.flags.contains(crate::protected_output::PRIVATE) { oversized = true; return; }
             if let Some(chars) = c.zerowidth() {
                 if chars.len() <= extra.saturating_sub(combining.len()) {
                     combining.extend(chars.iter().map(|&ch| (cells.len(), ch)));

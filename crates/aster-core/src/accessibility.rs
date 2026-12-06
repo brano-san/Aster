@@ -29,6 +29,13 @@ pub struct Tree {
 }
 
 impl Tree {
+    pub fn fresh_announcement(&self, last: &mut Option<u64>) -> Option<(NodeId, &str)> {
+        let (serial, id, text) = self.announcement.as_ref()?;
+        if self.focus != Some(*id) || *last == Some(*serial) { return None; }
+        *last = Some(*serial);
+        Some((*id, text))
+    }
+
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.iter().find(|node| node.id == id)
     }
@@ -44,7 +51,23 @@ pub struct Node {
     pub focusable: bool,
     pub selected: bool,
     pub invokable: bool,
-    pub text: Option<Text>,
+    pub text: Option<Document>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Document(std::sync::Arc<Text>);
+
+impl From<Text> for Document {
+    fn from(text: Text) -> Self { Self(std::sync::Arc::new(text)) }
+}
+
+impl std::ops::Deref for Document {
+    type Target = Text;
+    fn deref(&self) -> &Text { &self.0 }
+}
+
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0 }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -88,7 +111,7 @@ impl Node {
         let mut node = Self::new(id, Some(parent), Role::Edit, name, bounds);
         let end = value.chars().count();
         node.focusable = true;
-        node.text = Some(Text { value: value.into(), selection: None, caret: Some(end), lines: vec![TextLine { start: 0, end, bounds, offsets: Vec::new() }] });
+        node.text = Some(Text { value: value.into(), selection: None, caret: Some(end), lines: vec![TextLine { start: 0, end, bounds, offsets: Vec::new() }] }.into());
         node
     }
 }
@@ -107,6 +130,46 @@ fn clipped(bounds: Rect, clip: Rect) -> Rect {
     let x = bounds.x.max(clip.x);
     let y = bounds.y.max(clip.y);
     Rect::new(x, y, (bounds.right().min(clip.right()) - x).max(0.0), (bounds.bottom().min(clip.bottom()) - y).max(0.0))
+}
+
+#[derive(PartialEq)]
+struct Geometry { size: aster_vt::Size, offset: usize, bounds: Rect, metrics: Metrics }
+
+struct CachedDocument {
+    source: std::sync::Weak<aster_vt::FairMutex<Terminal>>,
+    geometry: Geometry,
+    seq: u64,
+    output: u64,
+    at: std::time::Instant,
+    document: Document,
+}
+
+#[derive(Default)]
+pub(crate) struct DocumentCache {
+    cached: Option<CachedDocument>,
+    pub(crate) due: Option<std::time::Instant>,
+}
+
+impl DocumentCache {
+    fn document(&mut self, source: &crate::app::Shared, bounds: Rect, metrics: Metrics, now: std::time::Instant) -> Document {
+        let term = source.lock();
+        let geometry = Geometry { size: term.size(), offset: term.display_offset(), bounds, metrics };
+        let weak = std::sync::Arc::downgrade(source);
+        self.due = None;
+        if let Some(old) = &self.cached {
+            if old.source.ptr_eq(&weak) && old.geometry == geometry {
+                if old.seq == term.seq() { return old.document.clone(); }
+                let due = old.at + std::time::Duration::from_millis(250);
+                if old.output != term.output_seq() && now < due {
+                    self.due = Some(due);
+                    return old.document.clone();
+                }
+            }
+        }
+        let document = Document::from(Projection::new(&term, bounds, metrics, false).text);
+        self.cached = Some(CachedDocument { source: weak, geometry, seq: term.seq(), output: term.output_seq(), at: now, document: document.clone() });
+        document
+    }
 }
 
 #[derive(Default)]
@@ -147,7 +210,7 @@ impl App {
         self.schedule_timer_at(now);
     }
 
-    pub fn accessibility_tree(&self) -> Tree {
+    pub fn accessibility_tree(&mut self) -> Tree {
         let window = Rect::new(0.0, 0.0, self.size.0, self.size.1);
         let mut tree = Tree { nodes: vec![Node::new(ROOT, None, Role::Window, "Aster", window)], focus: None, announcement: None };
         if self.accessibility_modal() {
@@ -204,7 +267,7 @@ impl App {
         Some(PALETTE_INPUT)
     }
 
-    fn accessible_content(&self, nodes: &mut Vec<Node>, window: Rect) -> Option<NodeId> {
+    fn accessible_content(&mut self, nodes: &mut Vec<Node>, window: Rect) -> Option<NodeId> {
         if self.settings.is_some() || self.files.is_some() || self.global_transfers_open() {
             return None;
         }
@@ -212,7 +275,10 @@ impl App {
         let (bounds, metrics) = self.accessible_terminal_geometry(pane)?;
         let mut node = Node::new(terminal_id(pane), Some(ROOT), Role::Terminal, t("Terminal"), clipped(bounds, window));
         node.focusable = true;
-        node.text = Some(Projection::new(&self.terminal(pane)?.lock(), bounds, metrics, false).text);
+        let source = self.terminal(pane)?.clone();
+        let now = self.clock();
+        node.text = Some(self.document_cache.document(&source, bounds, metrics, now));
+        if self.document_cache.due.is_some() { self.schedule_timer_at(now); }
         let id = node.id;
         nodes.push(node);
         if let Some((bar, geo)) = self.search.as_ref().zip(self.search_geometry()) {

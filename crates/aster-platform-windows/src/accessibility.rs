@@ -88,10 +88,12 @@ impl Accessibility {
             if let Ok(element) = self.state.element(id) {
                 unsafe {
                     if event == UIA_NotificationEventId {
-                        let announcement = self.state.lock().tree.announcement.clone();
-                        if let Some((_, _, text)) = announcement.filter(|(_, node, _)| *node == id) {
+                        let tree = self.state.lock().tree.clone();
+                        if tree.focus != Some(id) { continue; }
+                        let announcement = tree.fresh_announcement(&mut self.state.lock().last_announcement);
+                        if let Some((_, text)) = announcement {
                             let _ = UiaRaiseNotificationEvent(&element, NotificationKind_Other, NotificationProcessing_CurrentThenMostRecent,
-                                &windows::core::BSTR::from(text.as_str()), &windows::core::BSTR::from("aster.terminal.output"));
+                                &windows::core::BSTR::from(text), &windows::core::BSTR::from("aster.terminal.output"));
                         }
                     } else if event == UIA_StructureChangedEventId {
                         let _ = UiaRaiseStructureChangedEvent(
@@ -115,6 +117,7 @@ struct Snapshot {
     hwnd: Option<isize>,
     tree: Arc<Tree>,
     events: Vec<(NodeId, UIA_EVENT_ID)>,
+    last_announcement: Option<u64>,
     actions: VecDeque<PendingAction>,
 }
 
@@ -159,6 +162,7 @@ impl State {
                 announcement: None,
             }),
             events: Vec::new(),
+            last_announcement: None,
             actions: VecDeque::new(),
         })))
     }

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn handover_preserves_identity_dimensions_and_replay_and_rejects_another_version() {
-    let item = Session { info: SessionInfo { id: 8,pid: 300,cols: 120,rows: 40,title:"work".into(),cwd:"/src".into() },replay:b"\x1b[32mready".to_vec(),startup:String::new() };
+    let item = Session { info: SessionInfo { id: 8,profile_id:Some("local:original".into()),pid: 300,cols: 120,rows: 40,title:"work".into(),cwd:"/src".into() },replay:b"\x1b[32mready".to_vec(),startup:String::new() };
     let bundle = Bundle { next:9,token:"ab".repeat(32),sessions:vec![item] };
     let mut bytes = Vec::new();
     bundle.write(&mut bytes).unwrap();

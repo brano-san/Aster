@@ -18,6 +18,7 @@ const KILL_DETACHED: u8 = 15;
 const PROTECTED_INPUT: u8 = 16;
 const LIST_DETACHED: u8 = 17;
 const ATTACH_DETACHED: u8 = 18;
+const PROFILE_SPAWN: u8 = 19;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Attachment { New, Existing, Detached }
@@ -51,6 +52,7 @@ pub trait Listener {
 pub struct SessionInfo {
     pub id: u64,
     pub pid: u32,
+    pub profile_id: Option<String>,
     pub title: String,
     pub cwd: String,
     pub cols: u16,
@@ -63,7 +65,7 @@ fn number<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
     head.try_into().ok()
 }
 
-fn encode_sessions(sessions: &[SessionInfo]) -> Vec<u8> {
+fn encode_sessions(sessions: &[SessionInfo], profiles: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     for session in sessions {
         bytes.extend(session.id.to_le_bytes());
@@ -72,11 +74,12 @@ fn encode_sessions(sessions: &[SessionInfo]) -> Vec<u8> {
         put(&mut bytes, &session.cwd);
         bytes.extend(session.cols.to_le_bytes());
         bytes.extend(session.rows.to_le_bytes());
+        if profiles { put(&mut bytes, session.profile_id.as_deref().unwrap_or_default()); }
     }
     bytes
 }
 
-fn decode_sessions(mut bytes: &[u8]) -> Option<Vec<SessionInfo>> {
+fn decode_sessions(mut bytes: &[u8], profiles: bool) -> Option<Vec<SessionInfo>> {
     let mut sessions = Vec::new();
     while !bytes.is_empty() {
         sessions.push(SessionInfo {
@@ -86,6 +89,7 @@ fn decode_sessions(mut bytes: &[u8]) -> Option<Vec<SessionInfo>> {
             cwd: take(&mut bytes)?,
             cols: u16::from_le_bytes(number(&mut bytes)?),
             rows: u16::from_le_bytes(number(&mut bytes)?),
+            profile_id: if profiles { Some(take(&mut bytes)?).filter(|id| !id.is_empty()) } else { None },
         });
     }
     Some(sessions)
@@ -117,7 +121,30 @@ struct State {
     exit: Option<u32>,
 }
 
+impl State {
+    fn replay_snapshot(&self) -> Vec<u8> {
+        let mut replay = self.replay.snapshot();
+        if let Some(filter) = &self.protected { replay.extend(filter.pending()); }
+        replay.drain(..replay.len().saturating_sub(REPLAY_LIMIT));
+        replay
+    }
+}
+
 enum Input { Bytes(u8,Vec<u8>), Flush(SyncSender<()>) }
+
+fn flush_inputs<'a>(inputs: impl IntoIterator<Item = &'a Sender<Input>>, deadline: std::time::Instant) -> io::Result<()> {
+    let mut replies = Vec::new();
+    for input in inputs {
+        let (ack,rx) = sync_channel(1);
+        input.send(Input::Flush(ack)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        replies.push(rx);
+    }
+    for rx in replies {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now()).ok_or(io::ErrorKind::TimedOut)?;
+        rx.recv_timeout(remaining).map_err(|_| io::ErrorKind::TimedOut)?;
+    }
+    Ok(())
+}
 
 struct Entry {
     master: Option<std::fs::File>,
@@ -156,10 +183,10 @@ impl Host {
         }).collect()
     }
 
-    fn spawn(self: &Arc<Self>, req: SpawnRequest, title: String, options: String, spawn: &Spawn<'_>) -> Result<(u64, Arc<Entry>), PlatformError> {
+    fn spawn(self: &Arc<Self>, req: SpawnRequest, profile_id: Option<String>, title: String, options: String, spawn: &Spawn<'_>) -> Result<(u64, Arc<Entry>), PlatformError> {
         let spawned = spawn(&req, &options)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let info = SessionInfo { id, pid: spawned.pty.pid(), title, cwd: req.cwd.map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default(), cols: req.cols, rows: req.rows };
+        let info = SessionInfo { id, profile_id, pid: spawned.pty.pid(), title, cwd: req.cwd.map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default(), cols: req.cols, rows: req.rows };
         self.install(info,Vec::new(),spawned)
     }
 
@@ -170,21 +197,24 @@ impl Host {
     pub fn with_handover(&self,token: &str, send: impl FnOnce(crate::host_transfer::Bundle, Vec<std::fs::File>) -> io::Result<()>) -> io::Result<()> {
         let entries: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
         if entries.len() > crate::host_transfer::MAX_SESSIONS || entries.iter().any(|e| e.master.is_none()) { return Err(io::ErrorKind::Unsupported.into()); }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         self.freezing.store(true,Ordering::Release);
         for entry in &entries { entry.pty.wake_host_reader(); }
         let result = (|| {
             let _guard = self.transfer.write().unwrap();
+            flush_inputs(entries.iter().filter(|e| !e.state.lock().unwrap().ended).map(|e| &e.input),deadline)?;
             let mut sessions = Vec::new();
             let mut files = Vec::new();
             let mut budget = crate::host_transfer::MAX_TOTAL;
             for entry in entries {
-                let state = entry.state.lock().unwrap();
+                let mut state = entry.state.lock().unwrap();
                 if state.ended { continue; }
+                if let Some(filter) = state.protected.take_if(|filter| filter.retired(std::time::Instant::now())) {
+                    state.replay.push(&filter.pending());
+                    state.protected_origin = None;
+                }
                 if !state.attached.is_empty() || state.protected.is_some() { return Err(io::ErrorKind::WouldBlock.into()); }
                 budget = budget.checked_sub(state.replay.0.len()).ok_or(io::ErrorKind::OutOfMemory)?;
-                let (ack,rx) = sync_channel(1);
-                entry.input.send(Input::Flush(ack)).map_err(|_| io::ErrorKind::BrokenPipe)?;
-                rx.recv_timeout(Duration::from_secs(2)).map_err(|_| io::ErrorKind::TimedOut)?;
                 let startup = entry.pty.handover_startup().map(|p| p.to_str().ok_or(io::ErrorKind::InvalidData)).transpose()?.unwrap_or("").to_owned();
                 sessions.push(crate::host_transfer::Session { info:state.info.clone(),replay:state.replay.snapshot(),startup });
                 files.push(entry.master.as_ref().unwrap().try_clone()?);
@@ -267,18 +297,21 @@ impl Host {
     pub fn serve(self: &Arc<Self>, connection: Connection, token: &str, spawn: &Spawn<'_>) -> io::Result<()> {
         let Connection { mut reader, mut writer, streaming, abort } = connection;
         match read_frame(&mut *reader)? {
-            Some((HELLO, given)) if given == token.as_bytes() => write_frame(&mut *writer, READY, &[PROTECTED_INPUT])?,
+            Some((HELLO, given)) if given == token.as_bytes() => write_frame(&mut *writer, READY, &[PROTECTED_INPUT, PROFILE_SPAWN])?,
             None => return Ok(()),
             _ => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong host token")),
         }
         let mut spawned_here = HashMap::new();
         while let Some((kind, payload)) = read_frame(&mut *reader)? {
             match (kind, payload.as_slice()) {
-                (LIST | LIST_DETACHED, []) => write_frame(&mut *writer, SESSIONS, &encode_sessions(&self.list_sessions(kind == LIST_DETACHED)))?,
-                (SPAWN, mut bytes) => {
+                (LIST | LIST_DETACHED, [] | [PROFILE_SPAWN]) => write_frame(&mut *writer, SESSIONS, &encode_sessions(&self.list_sessions(kind == LIST_DETACHED), !payload.is_empty()))?,
+                (SPAWN | PROFILE_SPAWN, mut bytes) => {
+                    let profile_id = if kind == PROFILE_SPAWN {
+                        Some(take(&mut bytes).ok_or(io::ErrorKind::InvalidData)?).filter(|id| !id.is_empty())
+                    } else { None };
                     let result = take(&mut bytes).zip(take(&mut bytes)).zip(decode_request(bytes))
                         .ok_or_else(|| PlatformError::new(-1, "bad spawn request"))
-                        .and_then(|((title, options), req)| self.spawn(req, title, options, spawn));
+                        .and_then(|((title, options), req)| self.spawn(req, profile_id, title, options, spawn));
                     match result {
                         Ok((id, entry)) => {
                             spawned_here.insert(id, entry);
@@ -329,7 +362,7 @@ impl Host {
             } else {
                 let ended = state.ended.then_some(state.exit);
                 if ended.is_none() { state.attached.insert(connection, tx); }
-                Some((state.info.pid, state.replay.snapshot(), ended))
+                Some((state.info.pid, state.replay_snapshot(), ended))
             }
         };
         let Some((pid, replay, ended)) = snapshot else { return write_frame(&mut *writer, ERROR, b"terminal session has ended") };
@@ -369,7 +402,7 @@ impl Host {
                     let mut state = entry.state.lock().unwrap();
                     if state.protected.is_none() { state.protected_origin = Some(connection); }
                     if state.protected_origin != Some(connection) { state.protected_origin = None; }
-                    state.protected.get_or_insert_with(Default::default).protect(bytes);
+                    state.protected.get_or_insert_with(Default::default).begin_echo(bytes);
                     drop(state);
                     entry.input.send(Input::Bytes(DATA, payload)).map_err(|_| io::ErrorKind::BrokenPipe)?;
                 }
@@ -395,14 +428,15 @@ impl Host {
 pub struct Client {
     connection: Connection,
     protected: bool,
+    profiles: bool,
 }
 
 impl Client {
     pub fn connect(mut connection: Connection, token: &str) -> io::Result<Self> {
         write_frame(&mut *connection.writer, HELLO, token.as_bytes())?;
-        let mut client = Self { connection, protected: false };
+        let mut client = Self { connection, protected: false, profiles: false };
         client.protected = match read_frame(&mut *client.connection.reader)? {
-            Some((READY, features)) => features.contains(&PROTECTED_INPUT),
+            Some((READY, features)) => { client.profiles = features.contains(&PROFILE_SPAWN); features.contains(&PROTECTED_INPUT) },
             Some((ERROR, payload)) => return Err(io::Error::other(String::from_utf8_lossy(&payload).into_owned())),
             _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "terminal host did not negotiate the protocol version")),
         };
@@ -418,11 +452,16 @@ impl Client {
     }
 
     pub fn spawn(&mut self, req: &SpawnRequest, title: &str, options: &str) -> io::Result<u64> {
+        self.spawn_profile(req, title, options, None)
+    }
+
+    pub fn spawn_profile(&mut self, req: &SpawnRequest, title: &str, options: &str, profile: Option<&str>) -> io::Result<u64> {
         let mut payload = Vec::new();
+        let kind = if let Some(id) = profile.filter(|_| self.profiles) { put(&mut payload, id); PROFILE_SPAWN } else { SPAWN };
         put(&mut payload, title);
         put(&mut payload, options);
         payload.extend(encode_request(req));
-        write_frame(&mut *self.connection.writer, SPAWN, &payload)?;
+        write_frame(&mut *self.connection.writer, kind, &payload)?;
         let id = self.expect(READY)?;
         id.try_into().map(u64::from_le_bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad terminal session id"))
     }
@@ -432,8 +471,8 @@ impl Client {
     pub fn detached(&mut self) -> io::Result<Vec<SessionInfo>> { self.session_list(LIST_DETACHED) }
 
     fn session_list(&mut self, kind: u8) -> io::Result<Vec<SessionInfo>> {
-        write_frame(&mut *self.connection.writer, kind, &[])?;
-        decode_sessions(&self.expect(SESSIONS)?).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad terminal session list"))
+        write_frame(&mut *self.connection.writer, kind, if self.profiles { &[PROFILE_SPAWN] } else { &[] })?;
+        decode_sessions(&self.expect(SESSIONS)?, self.profiles).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad terminal session list"))
     }
 
     pub fn kill(&mut self, id: u64) -> io::Result<()> {

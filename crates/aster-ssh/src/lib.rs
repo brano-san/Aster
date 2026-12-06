@@ -8,7 +8,7 @@ pub mod console;
 pub mod destination;
 pub mod secrets;
 pub mod sftp;
-mod download_target;
+pub mod download_target;
 pub mod sftp_tree;
 pub mod socks;
 pub mod forward;

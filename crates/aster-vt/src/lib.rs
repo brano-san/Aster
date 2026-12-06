@@ -14,6 +14,7 @@ pub mod buffer_text;
 pub mod protected_output;
 pub mod fixture;
 mod osc;
+mod output_text;
 mod palette;
 mod selection_motion;
 pub mod schemes;
@@ -156,6 +157,7 @@ pub struct Terminal {
     graphics: graphics::Graphics,
     row_generations: Vec<u64>,
     graphics_stream: graphics_stream::Stream,
+    image_decode: graphics::DecodeMode,
     pub multiplexer_integration: bool,
     matched_lines: Option<Box<matched_lines::Monitor>>,
     protected_output: Option<Box<protected_output::ProtectedOutput>>,
@@ -183,7 +185,7 @@ impl Terminal {
     pub fn new(size: Size, options: Options, sink: Sink) -> Self {
         let cell = Arc::new(AtomicU32::new(0));
         let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default() };
-        Self { term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, progress: None, sniffer: osc::Sniffer::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, search: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), row_generations: Vec::new(), graphics_stream: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
+        Self { term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, progress: None, sniffer: osc::Sniffer::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, search: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
     }
 
     pub fn blank_for_replay(&self, size: Size) -> Self {
@@ -224,6 +226,7 @@ impl Terminal {
         fresh.search = self.search.take();
         if let Some(found) = fresh.search.as_mut() { found.reset_index(); }
         *self = fresh;
+        if self.graphics_stream.in_control_mode() { (self.listener.sink)(VtEvent::Control(multiplexer::Event::Enter)); }
     }
 
     pub fn next_session(&mut self, options: Options, sink: Sink, cwd: Option<String>) -> Self {
@@ -407,6 +410,7 @@ impl Terminal {
         self.term.set_options(config(&options));
         let primary_history = if self.mode().contains(TermMode::ALT_SCREEN) { options.scrollback } else { self.history() };
         self.marks.retain_history(primary_history, self.size.rows);
+        self.graphics.retain_history(primary_history);
         self.options = options;
     }
 
@@ -414,14 +418,14 @@ impl Terminal {
         self.feed_inner(bytes, false);
     }
 
+    pub fn diagnostic_tail(&self) -> Vec<u8> { self.protected_output.as_ref().map_or_else(Vec::new, |p| p.pending()) }
+
     pub fn diagnostic_text(&self, text: &str) -> String {
         self.protected_output.as_ref().map_or_else(|| text.to_owned(), |p| p.clean_text(text))
     }
 
     pub fn protect_input(&mut self, bytes: &[u8]) {
-        self.protected_output.get_or_insert_with(Default::default).protect(bytes);
-        if let Some(recording) = &mut self.recording { recording.output(b"<secret>", false); }
-        self.inspection_secret_input();
+        self.protected_output.get_or_insert_with(Default::default).begin_echo(bytes);
     }
 
     pub fn feed_session_output<'a>(&mut self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
@@ -437,29 +441,42 @@ impl Terminal {
         if !saved && self.output_observer.as_mut().is_some_and(|observer| observer(&diagnostic)) { self.output_observer = None; }
         if let Some(recording) = &mut self.recording { recording.output(&diagnostic, saved); }
         if let Some(trace) = &mut self.inspection { trace.output(&diagnostic); }
-        let anchor = self.search.as_ref().filter(|s| !s.building).map(|_| search::Search::anchor(&self.term, self.options.scrollback));
+        if let Some(search) = &mut self.search { search.dirty = true; }
         let output_seq = self.output_seq.wrapping_add(1);
-        let mut stream = std::mem::take(&mut self.graphics_stream);
-        stream.feed(bytes, self.graphics.cap > 0, self.multiplexer_integration, |part| match part {
-            graphics_stream::Part::Text(text) => self.parse_text(text,saved,output_seq),
-            graphics_stream::Part::Image(kind,prefix,data) => self.receive_image(kind,prefix,data,saved,output_seq),
-            graphics_stream::Part::Query(kind) => self.image_query(kind),
-            graphics_stream::Part::Control(event) => if !saved && !self.listener.replaying.load(Ordering::Relaxed) { (self.listener.sink)(VtEvent::Control(event)); },
-        });
-        self.graphics_stream = stream;
-        if let (Some(found), Some(anchor)) = (self.search.as_mut(), anchor) { found.after_feed(&self.term, anchor); }
+        let withheld = self.protected_output.as_ref().map_or(0, |p| p.withheld);
+        if withheld > 0 {
+            let inspection = self.inspection.take();
+            self.parse_output(&bytes[..withheld], saved, output_seq, true);
+            self.inspection = inspection;
+        }
+        if withheld < bytes.len() { self.parse_output(&bytes[withheld..], saved, output_seq, false); }
         self.output_seq = output_seq;
         self.bump();
         if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(std::time::Instant::now()); }
         diagnostic
     }
 
+    fn parse_output(&mut self, bytes: &[u8], saved: bool, output_seq: u64, private: bool) {
+        let mut stream = std::mem::take(&mut self.graphics_stream);
+        stream.feed(bytes, self.graphics.cap > 0, self.multiplexer_integration, |part| match part {
+            graphics_stream::Part::Text(text) => self.parse_text_private(text,saved,output_seq,private),
+            graphics_stream::Part::Image(kind,prefix,data) => self.receive_image(kind,prefix,data,saved,output_seq),
+            graphics_stream::Part::Query(kind) => self.image_query(kind),
+            graphics_stream::Part::Control(event) => if !saved && !self.listener.replaying.load(Ordering::Relaxed) { (self.listener.sink)(VtEvent::Control(event)); },
+        });
+        self.graphics_stream = stream;
+    }
+
     fn parse_text(&mut self, bytes: &[u8], saved: bool, output_seq: u64) {
+        self.parse_text_private(bytes, saved, output_seq, false);
+    }
+
+    fn parse_text_private(&mut self, bytes: &[u8], saved: bool, output_seq: u64, private: bool) {
         let (cwd, progress) = (&mut self.cwd, &mut self.progress);
         let cwd_reported = &mut self.cwd_reported;
         let notify = !self.listener.replaying.load(Ordering::Relaxed);
         let mut handler = command_handler::HandlerWithMarks {
-            term: &mut self.term, graphics: &mut self.graphics, archive: &mut self.archive, scrollback: self.options.scrollback, rewind: &mut self.rewind, marks: &mut self.marks, region: &mut self.scroll_region,
+            private, search: self.search.as_mut(), term: &mut self.term, graphics: &mut self.graphics, archive: &mut self.archive, scrollback: self.options.scrollback, rewind: &mut self.rewind, marks: &mut self.marks, region: &mut self.scroll_region,
             deferred: &mut self.deferred_marks, listener: &self.listener, output_seq, announcements: self.announcements.as_mut().filter(|_| notify), keyboard: &mut self.keyboard, inspection: self.inspection.as_deref_mut(), matched: self.matched_lines.as_deref_mut().filter(|_| notify), protected: self.protected_output.as_deref(),
         };
         let parser = &mut self.parser;
@@ -510,7 +527,7 @@ impl Terminal {
 
     pub fn take_announcement(&mut self) -> String { self.announcements.as_mut().map_or_else(String::new, |q| q.drain(..).collect()) }
 
-    pub fn set_output_observer(&mut self, observer: Option<OutputObserver>) { self.output_observer = observer; }
+    pub fn set_output_observer(&mut self, observer: Option<OutputObserver>) { self.output_observer = observer.map(output_text::observe); }
 
     pub fn prompt_serial(&self) -> u64 { self.marks.prompt_serial }
 
@@ -798,13 +815,22 @@ impl Terminal {
         let p = self.term.grid().cursor.point;
         let mut dump = format!("Grid: {}x{}\nCursor (row, column; 1-based): {}, {}\nModes: {:?}\nScrollback:\n",
             self.size.cols, self.size.rows, p.line.0 + 1, p.column.0 + 1, self.mode());
+        let row = |line| {
+            let mut s = String::new();
+            for cell in &self.term.grid()[Line(line)][..] {
+                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && !protected_output::masked(cell, &mut s) { s.push(cell.c); }
+            }
+            s.truncate(s.trim_end().len());
+            s
+        };
         for line in self.term.topmost_line().0.max(-200)..0 {
-            writeln!(dump, "{}", search::row_text(&self.term, line).trim_end()).unwrap();
+            writeln!(dump, "{}", row(line)).unwrap();
         }
         self.image_dump(&mut dump);
         dump.push_str("Screen:\n");
-        dump.push_str(&self.screen_text());
-        dump
+        let screen = (0..self.size.rows).map(|i| row(self.viewport_point(i, 0).line.0)).collect::<Vec<_>>().join("\n");
+        dump.push_str(screen.trim_end_matches('\n'));
+        self.diagnostic_text(&dump)
     }
 }
 

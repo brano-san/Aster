@@ -93,7 +93,7 @@ impl Pty for UnixPty {
 }
 
 pub fn environment(overrides: &[(String, String)]) -> Vec<CString> {
-    let mut vars: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os().filter(|(k, _)| !matches!(k.as_bytes(), b"TERM_PROGRAM" | b"TERM_PROGRAM_VERSION"))
+    let mut vars: Vec<(Vec<u8>, Vec<u8>)> = crate::child_env::inherited().filter(|(k, _)| !matches!(k.as_bytes(), b"TERM_PROGRAM" | b"TERM_PROGRAM_VERSION"))
         .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())).collect();
     for (k, v) in overrides {
         vars.retain(|(name, _)| name != k.as_bytes());
@@ -122,7 +122,7 @@ fn cloexec(fd: RawFd) {
 pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
     let program = cstr(&req.command)?;
     let mut env = if let Some(spec) = &req.local_environment {
-        let inherited = std::env::vars_os().filter(|(key, _)| !matches!(key.as_bytes(), b"TERM_PROGRAM" | b"TERM_PROGRAM_VERSION"))
+        let inherited = crate::child_env::inherited().filter(|(key, _)| !matches!(key.as_bytes(), b"TERM_PROGRAM" | b"TERM_PROGRAM_VERSION"))
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?))).collect();
         let vars: Vec<_> = spec.apply(inherited, &req.env, false).into_iter().collect();
         environment(&vars)

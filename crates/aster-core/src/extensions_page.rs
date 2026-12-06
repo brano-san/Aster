@@ -136,7 +136,7 @@ impl App {
     pub(crate) fn offer_extension_grant(&mut self) {
         if !self.focused || self.overlay.is_some() || self.vault_prompt.is_some() { return; }
         let id = self.extension_entries().find(|entry| entry.status == Status::NeedsPermission &&
-            !self.offered_grants.contains(&(&entry.manifest).into())).map(|entry| entry.manifest.id.clone());
+            !self.offered_grants.borrow().contains(&(&entry.manifest).into())).map(|entry| entry.manifest.id.clone());
         if let Some(id) = id { self.review_extension_grant(&id); }
     }
 
@@ -148,7 +148,7 @@ impl App {
         let mut rows = vec![Pick { label: t("Deny").into(), value: "deny".into(), ..Default::default() },
             Pick { label: t("Allow").into(), value: "allow".into(), ..Default::default() }];
         rows.extend(grant.permissions.iter().map(|p| Pick { label: p.name().into(), disabled: true, ..Default::default() }));
-        if !self.offered_grants.contains(&grant) { self.offered_grants.push(grant.clone()); }
+        if !self.offered_grants.borrow().contains(&grant) { self.offered_grants.borrow_mut().push(grant.clone()); }
         self.open_overlay(OverlayKind::ExtensionPermissions);
         if let Some(o) = &mut self.overlay { o.question = Some(title); o.extension_grant = Some(grant); o.replace_results(rows); }
     }

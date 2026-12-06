@@ -159,3 +159,21 @@ fn extensions_page_requires_confirmation_to_remove_an_extension() {
     app.settings_click(confirm.x + 1.0, confirm.y + 1.0);
     assert!(app.take_effects().iter().any(|effect| matches!(effect, Effect::Extension(Request::Remove(id)) if id == "hello")));
 }
+
+#[test]
+fn permission_offer_is_shared_by_two_windows() {
+    let mut first = app();
+    let mut second = app();
+    second.offered_grants = first.offered_grants.clone();
+    let mut snapshot = (*first.extensions).clone();
+    snapshot.installed[0].status = Status::NeedsPermission;
+    let snapshot = Arc::new(snapshot);
+    first.focused = true;
+    second.focused = true;
+    first.set_extensions(snapshot.clone());
+    second.set_extensions(snapshot);
+    first.offer_extension_grant();
+    second.offer_extension_grant();
+    assert!(first.overlay.is_some());
+    assert!(second.overlay.is_none());
+}

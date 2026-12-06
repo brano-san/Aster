@@ -6,10 +6,28 @@ pub enum Command {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Unsupported,
+    MarksUnavailable,
+    Ambiguous,
+    Incomplete,
+    Control,
+    Limit,
+    Command,
+    Timeout,
+    Startup,
+    Expired,
+    Unavailable,
+    Encoding,
+    Closed,
+    Detail(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Report {
     Preview { token: u64, file: String, removed: String, added: String },
     Unchanged,
     Applied,
     SessionInfo(String),
-    Error(String),
+    Error(Error),
 }

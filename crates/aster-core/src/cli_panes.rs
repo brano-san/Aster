@@ -43,7 +43,7 @@ impl App {
         for tab in self.all_tabs() {
             let title = self.title_for_tab(tab);
             for id in tab.root.panes() {
-                if let Some(p) = self.panes.get(&id) {
+                if let Some(p) = self.panes.get(&id).filter(|p| !p.profile.private) {
                     rows.push(CliPane { id, title: title.clone(), profile: p.source_profile.name.clone(), cwd: p.profile.cwd.clone(),
                         pid: p.cwd_probe_pid(), terminal: p.terminal.clone(), document: self.file_viewers.get(&id).map(|v| v.document.clone()) });
                 }

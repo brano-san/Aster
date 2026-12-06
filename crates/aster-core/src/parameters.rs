@@ -16,8 +16,9 @@ fn placeholders(text: &str) -> impl Iterator<Item = (Range<usize>, &str, &str)> 
         let body = open + 2;
         let end = body + text.get(body..)?.find("}}")?;
         let (name, value) = text[body..end].split_once(':').unwrap_or((&text[body..end], ""));
-        let name = name.trim();
-        if name.is_empty() || name.contains(['{', '}']) || name.chars().any(char::is_control) { at = body; continue; }
+        let mut letters = name.bytes();
+        if !letters.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !letters.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) { at = body; continue; }
         at = end + 2;
         return Some((open..at, name, value));
     })

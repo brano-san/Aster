@@ -94,3 +94,14 @@ fn installation_stop_test_child() {
     std::fs::write(ready, []).unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(15)).as_deref(), Ok(aster_platform::INSTALLATION_QUIT));
 }
+
+#[test]
+fn a_launch_written_before_accept_is_drained_after_the_client_closes() {
+    let endpoint = format!(r"\\.\pipe\aster-instance-early-{}", std::process::id());
+    let mut pipe = PipeIo::timed(create(&endpoint, true, false, false).unwrap(), 30_000).unwrap();
+    assert!(send_at(&endpoint, "early launch", None));
+    pipe.accept().unwrap();
+    let mut message = String::new();
+    std::io::Read::read_to_string(&mut pipe, &mut message).unwrap();
+    assert_eq!(message, "early launch");
+}

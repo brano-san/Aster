@@ -93,15 +93,22 @@ fn system_font_collection(factory: &IDWriteFactory2) -> Result<IDWriteFontCollec
     collection.ok_or_else(|| PlatformError::new(-1, "no system font collection"))
 }
 
+fn default_mono_family(has: impl Fn(PCWSTR) -> bool) -> PCWSTR {
+    if has(w!("Cascadia Mono")) { w!("Cascadia Mono") } else { w!("Consolas") }
+}
+
 pub fn font_faces(name: &str) -> Option<Vec<aster_platform::FontFace>> {
-    if name.contains('\0') { return None; }
     unsafe {
         let factory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
         let collection = system_font_collection(&factory).ok()?;
+        let find = |name| {
+            let (mut index, mut exists) = (0, BOOL(0));
+            collection.FindFamilyName(name, &mut index, &mut exists).ok()?;
+            exists.as_bool().then_some(index)
+        };
         let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
-        let (mut index, mut exists) = (0, BOOL(0));
-        collection.FindFamilyName(PCWSTR(wide.as_ptr()), &mut index, &mut exists).ok()?;
-        if !exists.as_bool() { return None; }
+        let index = (!name.contains('\0')).then(|| find(PCWSTR(wide.as_ptr()))).flatten()
+            .or_else(|| find(default_mono_family(|name| find(name).is_some())))?;
         let family = collection.GetFontFamily(index).ok()?;
         Some((0..family.GetFontCount()).filter_map(|i| {
             let face = family.GetFont(i).ok()?;
@@ -174,7 +181,7 @@ impl DWriteText {
             };
             let default_ui = if has(w!("Segoe UI Variable Text")) { w!("Segoe UI Variable Text") } else { w!("Segoe UI") };
             let icon_family = if has(w!("Segoe Fluent Icons")) { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
-            let mono_family = if has(w!("Cascadia Mono")) { w!("Cascadia Mono") } else { w!("Consolas") };
+            let mono_family = default_mono_family(has);
             let typography = |parameter| -> windows_core::Result<IDWriteTypography> {
                 let typography = factory.CreateTypography()?;
                 for tag in [DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES] {

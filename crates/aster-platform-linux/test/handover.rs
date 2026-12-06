@@ -38,3 +38,19 @@ fn an_unversioned_datagram_cannot_supply_a_transfer() {
     sender.send(&[PROTOCOL_VERSION.wrapping_add(1)]).unwrap();
     assert_eq!(receive_files(&receiver).unwrap_err().kind(),io::ErrorKind::InvalidData);
 }
+
+#[test]
+fn one_failed_adoption_keeps_other_results() {
+    let outcomes = [Ok(3), Err(io::Error::from(io::ErrorKind::InvalidData)), Ok(5)];
+    let kept: Vec<_> = outcomes.into_iter().enumerate().filter_map(|(id,result)| adopted(id as u64,result)).collect();
+    assert_eq!(kept,[3,5]);
+}
+
+#[test]
+fn a_missing_upgrade_binary_uses_the_error_backoff() {
+    let now = Instant::now();
+    let mut upgrade = Upgrade { path: PathBuf::from("/dev/null/missing"), old:(0,0,0), next_check:now };
+    assert!(upgrade.replacement(now).is_err());
+    assert_eq!(upgrade.next_check, now + Duration::from_secs(30));
+    assert!(upgrade.replacement(now + Duration::from_secs(3)).unwrap().is_none());
+}

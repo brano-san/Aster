@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PUMP_QUEUE: usize = 64;
@@ -22,6 +22,7 @@ pub struct RawOutput(Arc<Mutex<RawRing>>);
 pub(crate) struct RawRing {
     bytes: VecDeque<u8>,
     end: u64,
+    pending: Vec<u8>,
 }
 
 pub type OutputReader = std::sync::Weak<Mutex<RawRing>>;
@@ -37,8 +38,12 @@ impl RawRing {
 }
 
 impl RawOutput {
-    pub(crate) fn append(&self, bytes: &[u8]) {
+    #[cfg(test)]
+    pub(crate) fn append(&self, bytes: &[u8]) { self.append_with_tail(bytes, Vec::new()); }
+
+    fn append_with_tail(&self, bytes: &[u8], pending: Vec<u8>) {
         let mut ring = self.0.lock().unwrap();
+        ring.pending = pending;
         ring.end += bytes.len() as u64;
         let bytes = &bytes[bytes.len().saturating_sub(RAW_LIMIT)..];
         let discard = (ring.bytes.len() + bytes.len()).saturating_sub(RAW_LIMIT);
@@ -51,7 +56,8 @@ impl RawOutput {
     pub fn snapshot(&self) -> Vec<u8> {
         let ring = self.0.lock().unwrap();
         let (head, tail) = ring.bytes.as_slices();
-        [head, tail].concat()
+        let bytes = [head, tail, &ring.pending].concat();
+        bytes[bytes.len().saturating_sub(RAW_LIMIT)..].to_vec()
     }
 
     pub fn save(&self, pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake) {
@@ -144,7 +150,8 @@ pub fn save_fixture(pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + 
     });
 }
 
-pub fn load_debug_view(source: aster_core::debug_output::Source, size: aster_vt::Size, options: aster_vt::Options) -> io::Result<Box<aster_vt::Terminal>> {
+pub fn load_debug_view(source: aster_core::debug_output::Source, size: aster_vt::Size, options: aster_vt::Options) -> io::Result<aster_core::debug_output::Loaded> {
+    use aster_core::debug_output::Loaded;
     use aster_core::debug_output::Source;
     let bytes = match source {
         Source::Fixture(text) => text.into_bytes(),
@@ -155,7 +162,7 @@ pub fn load_debug_view(source: aster_core::debug_output::Source, size: aster_vt:
                 let mut chunk = [0; FEED_SLICE];
                 loop {
                     let count = reader.read(&mut chunk)?;
-                    if count == 0 { return Ok(Box::new(terminal)); }
+                    if count == 0 { return Ok(Loaded { terminal: Box::new(terminal), mismatch: false, fixture: false }); }
                     terminal.feed_replay(&chunk[..count]);
                 }
             }
@@ -164,7 +171,10 @@ pub fn load_debug_view(source: aster_core::debug_output::Source, size: aster_vt:
             bytes
         }
     };
-    Fixture::from_json(&bytes).and_then(|f| f.verify_and_replay(Chunking::Captured)).map(Box::new).map_err(io::Error::other)
+    let fixture = Fixture::from_json(&bytes).map_err(io::Error::other)?;
+    let terminal = fixture.replay(Chunking::Captured);
+    let mismatch = fixture.verify_screen(&terminal).is_err();
+    Ok(Loaded { terminal: Box::new(terminal), mismatch, fixture: true })
 }
 
 pub fn verify_fixture_file(path: &Path) -> io::Result<()> {
@@ -191,8 +201,8 @@ impl Pacer {
         self.next = Some(now + Duration::from_millis(8));
     }
 
-    fn should_yield(now: Instant, drawn: Instant) -> bool {
-        now.saturating_duration_since(drawn) >= Duration::from_millis(100)
+    fn should_yield(now: Instant, drawn: Instant, cannot_draw: bool) -> bool {
+        !cannot_draw && now.saturating_duration_since(drawn) >= Duration::from_millis(100)
     }
 }
 
@@ -200,6 +210,7 @@ impl Pacer {
 pub struct OutputFlow {
     pub wake: Wake,
     drawn: Arc<Mutex<Instant>>,
+    cannot_draw: Arc<AtomicBool>,
 }
 
 impl OutputFlow {
@@ -217,8 +228,10 @@ impl OutputFlow {
                 wake();
             }
         }).expect("output wake thread");
-        Self { wake: Arc::new(move || { let _ = tx.try_send(()); }), drawn: Arc::new(Mutex::new(Instant::now())) }
+        Self { wake: Arc::new(move || { let _ = tx.try_send(()); }), drawn: Arc::new(Mutex::new(Instant::now())), cannot_draw: Default::default() }
     }
+
+    pub fn set_drawable(&self, drawable: bool) { self.cannot_draw.store(!drawable, Ordering::Relaxed); }
 
     pub fn frame_drawn(&self) {
         *self.drawn.lock().unwrap() = Instant::now();
@@ -271,18 +284,14 @@ impl Ctx {
         let raw = out.raw;
         for (bytes, record) in [(&out.terminal[..raw.start], false), (&out.terminal[raw.clone()], true), (&out.terminal[raw.end..], false)] {
             for slice in bytes.chunks(FEED_SLICE) {
-                {
-                    let mut terminal = self.terminal.lock();
-                    let clean = terminal.feed_session_output(slice);
-                    if record {
-                        self.raw_output.append(&clean);
-                    }
-                }
+                aster_vt::Terminal::feed_shared(&self.terminal,slice,|clean,tail| {
+                    if record { self.raw_output.append_with_tail(clean,tail); }
+                });
                 let flow = self.flow.lock().unwrap().clone();
                 (flow.wake)();
                 if reader {
                     let drawn = *flow.drawn.lock().unwrap();
-                    if Pacer::should_yield(Instant::now(), drawn) {
+                    if Pacer::should_yield(Instant::now(), drawn, flow.cannot_draw.load(Ordering::Relaxed)) {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }

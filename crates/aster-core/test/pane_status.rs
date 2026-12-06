@@ -21,3 +21,15 @@ fn quiet_question_and_long_command_prompt_mark_need_input_until_focus() {
     assert!(state.needs_input);
     assert!(!question("saved."));
 }
+
+#[test]
+fn active_tab_in_an_unfocused_window_does_not_need_input() {
+    let mut terminal = Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}));
+    let now = Instant::now();
+    let mut state = Status::default();
+    state.long_finished();
+    terminal.feed(b"\x1b]133;A\x07Password:");
+    state.observe(now, &terminal, false, false);
+    state.observe(now + Duration::from_secs(4), &terminal, false, false);
+    assert!(!state.needs_input);
+}

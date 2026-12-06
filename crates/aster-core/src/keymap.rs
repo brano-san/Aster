@@ -443,6 +443,7 @@ impl Action {
             Action::ActivateKeyTable(_) => "Activate key table {n}",
             Action::RunMacro(_) => "Run macro {n}",
             Action::OpenProfile(_) => "Open profile {n}",
+            Action::SelectProfileSection(section @ ProfileSection::Serial) => section.source_label(),
             Action::SelectProfileSection(_) | Action::SelectProfileGroup(_) => "Show profiles in {n}",
             a => NAMED.iter().find(|(x, _, _)| x == a).map_or("", |(_, _, l)| l),
         }

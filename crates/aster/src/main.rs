@@ -140,7 +140,7 @@ fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::Pla
     }
     let notice = config_dir::<P>().and_then(|dir| crash::begin(dir, P::create_pty_host_token).map_err(|e| tracing::warn!("crash reports: {e}")).ok()).unwrap_or_default();
     let offer_safe_mode = notice.offer_safe_mode && !safe_mode();
-    if offer_safe_mode { SAFE_MODE.store(true, std::sync::atomic::Ordering::Relaxed); }
+    let extension_startup = crash::ExtensionStartup::new(safe_mode(), offer_safe_mode);
     let (config, encrypted, first_run) = load_config::<P>();
     aster_core::i18n::set_language(aster_core::i18n::resolve(&config.appearance.language, &system_language));
     let hidden = !offer_safe_mode && !encrypted && starts_hidden(&config, &request.command) && std::env::var_os("ASTER_CAPTURE").is_none() && (cfg!(windows) || requests.is_some());
@@ -150,7 +150,7 @@ fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::Pla
     let dark = config.appearance.color_scheme_mode != SchemeMode::Light;
     let frame = config.appearance.window_frame;
     let placement = state_path::<P>().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse_placement(&t));
-    let (mut handler, (vault_worker, extensions, local_worker, history_worker)) = handler::Handler::<P>::new(config, waker, encrypted, first_run)
+    let (mut handler, (vault_worker, extensions, local_worker, history_worker)) = handler::Handler::<P>::new(config, waker, encrypted, first_run, extension_startup)
         .map_err(|e| aster_platform::PlatformError::new(0, format!("vault worker: {e}")))?;
     handler.crash = Some(crash::Notice { report: notice.report, offer_safe_mode });
     handler.set_queries(query_rx);

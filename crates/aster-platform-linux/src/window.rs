@@ -397,13 +397,41 @@ pub(crate) fn map_key(physical: PhysicalKey, unmodified: &WinitKey) -> Key {
     }
 }
 
-fn key_details(event: &winit::event::KeyEvent, key: Key, mods: Mods) -> aster_core::keyboard_protocol::KeyDetails {
+fn update_locks(mut locks: u8, physical: PhysicalKey, plain: &WinitKey, resolved: &WinitKey, shift: bool, first_press: bool) -> u8 {
+    if first_press {
+        match resolved {
+            WinitKey::Named(NamedKey::CapsLock) => locks ^= 64,
+            WinitKey::Named(NamedKey::NumLock) => locks ^= 128,
+            _ => {}
+        }
+    }
+    if let (WinitKey::Character(base), WinitKey::Character(text)) = (plain, resolved) {
+        let lower = base.to_lowercase();
+        let upper = base.to_uppercase();
+        if upper != lower && (text.as_str() == upper || text.as_str() == lower) {
+            locks = (locks & !64) | (u8::from((text.as_str() == upper) ^ shift) * 64);
+        }
+    }
+    if matches!(physical, PhysicalKey::Code(KeyCode::Numpad0 | KeyCode::Numpad1 | KeyCode::Numpad2 | KeyCode::Numpad3 | KeyCode::Numpad4 |
+        KeyCode::Numpad5 | KeyCode::Numpad6 | KeyCode::Numpad7 | KeyCode::Numpad8 | KeyCode::Numpad9)) && !shift {
+        let numeric = matches!(resolved, WinitKey::Character(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_digit());
+        locks = (locks & !128) | (u8::from(numeric) * 128);
+    }
+    locks
+}
+
+fn keypad_center(resolved: &WinitKey) -> u32 {
+    if matches!(resolved, WinitKey::Character(s) if s == "5") { 57404 } else { 57427 }
+}
+
+fn key_details(event: &winit::event::KeyEvent, key: Key, mods: Mods, locks: u8) -> aster_core::keyboard_protocol::KeyDetails {
     let char_of = |key: &WinitKey| match key { WinitKey::Character(s) => s.chars().next(), _ => None };
     let base = match key { Key::Char(c) => Some(c.to_ascii_lowercase()), _ => None };
     let functional = match event.physical_key {
         PhysicalKey::Code(code) => match code {
+            KeyCode::Numpad5 => Some(keypad_center(&event.logical_key)),
             KeyCode::Numpad0 | KeyCode::Numpad1 | KeyCode::Numpad2 | KeyCode::Numpad3 | KeyCode::Numpad4 |
-            KeyCode::Numpad5 | KeyCode::Numpad6 | KeyCode::Numpad7 | KeyCode::Numpad8 | KeyCode::Numpad9 => {
+            KeyCode::Numpad6 | KeyCode::Numpad7 | KeyCode::Numpad8 | KeyCode::Numpad9 => {
                 match key {
                     Key::Left => Some(57417), Key::Right => Some(57418), Key::Up => Some(57419), Key::Down => Some(57420),
                     Key::PageUp => Some(57421), Key::PageDown => Some(57422), Key::Home => Some(57423), Key::End => Some(57424),
@@ -421,8 +449,8 @@ fn key_details(event: &winit::event::KeyEvent, key: Key, mods: Mods) -> aster_co
         },
         _ => None,
     };
-    aster_core::keyboard_protocol::KeyDetails { repeat: event.repeat, unmodified: char_of(&event.key_without_modifiers),
-        shifted: mods.shift.then(|| char_of(&event.logical_key)).flatten(), base, functional, text: event.text.as_deref().unwrap_or_default().into(), ..Default::default() }
+    aster_core::keyboard_protocol::KeyDetails { locks, repeat: event.repeat, unmodified: char_of(&event.key_without_modifiers),
+        shifted: mods.shift.then(|| char_of(&event.logical_key)).flatten(), base, functional, text: event.text.as_deref().unwrap_or_default().into() }
 }
 
 fn function_key(named: &NamedKey) -> Option<Key> {
@@ -583,7 +611,7 @@ impl WindowSystem for LinuxWindows {
             ready.store(true, Ordering::Release);
             ready_waker.wake();
         }));
-        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, notification_tx, notification_clicks, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, pastes: HashMap::new(), drags: HashMap::new(), drag_fetches: HashMap::new(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
+        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, notification_tx, notification_clicks, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, pastes: HashMap::new(), drags: HashMap::new(), drag_fetches: HashMap::new(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
         self.event_loop.run_app_on_demand(&mut app).map_err(|e| PlatformError::new(-1, format!("event loop: {e}")))?;
         app.error.map_or(Ok(()), Err)
     }
@@ -616,6 +644,8 @@ struct Loop<H> {
     pending: Arc<AtomicBool>,
     next_id: WindowId,
     mods: ModifiersState,
+    locks: u8,
+    keyboard_locks: crate::keyboard_locks::KeyboardLocks,
     started: bool,
     error: Option<PlatformError>,
 }
@@ -916,6 +946,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             }
             WindowEvent::CloseRequested => handler.event(w, Event::CloseRequested),
             WindowEvent::Focused(focused) => {
+                if focused { self.keyboard_locks.refresh(); }
                 self.mods = ModifiersState::empty();
                 handler.event(w, Event::Focus(focused));
             }
@@ -927,7 +958,9 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                 let pressed = event.state == ElementState::Pressed;
                 let key = map_key(event.physical_key, &event.key_without_modifiers);
                 let m = mods(held);
-                handler.event(w, Event::NativeKey { key, mods: m, pressed, details: key_details(&event, key, m) });
+                self.locks = update_locks(self.keyboard_locks.take(self.locks), event.physical_key, &event.key_without_modifiers, &event.logical_key, m.shift, pressed && !event.repeat);
+                if !pressed && matches!(event.logical_key, WinitKey::Named(NamedKey::CapsLock | NamedKey::NumLock)) { self.keyboard_locks.refresh(); }
+                handler.event(w, Event::NativeKey { key, mods: m, pressed, details: key_details(&event, key, m, self.locks) });
                 if pressed && !key.is_modifier() {
                     for ev in chars_for(key, m, event.text.as_deref()) {
                         handler.event(w, ev);

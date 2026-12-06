@@ -9,9 +9,10 @@ fn wakes_at_frame_intervals_and_only_yields_for_a_stale_frame() {
     pacer.woke(start);
     assert_eq!(pacer.delay(start + ms(3)), ms(5));
     assert_eq!(pacer.delay(start + ms(8)), Duration::ZERO);
-    assert!(!Pacer::should_yield(start + ms(99), start));
-    assert!(Pacer::should_yield(start + ms(100), start));
-    assert!(!Pacer::should_yield(start + ms(101), start + ms(100)));
+    assert!(!Pacer::should_yield(start + ms(99), start, false));
+    assert!(Pacer::should_yield(start + ms(100), start, false));
+    assert!(!Pacer::should_yield(start + ms(101), start + ms(100), false));
+    assert!(!Pacer::should_yield(start + ms(5000), start, true));
 }
 
 #[test]
@@ -89,4 +90,12 @@ fn fixture_export_writes_a_self_contained_replay_file() {
     assert!(terminal.lock().screen_text().contains("[saved to "));
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn mismatching_fixture_still_returns_a_replayed_grid() {
+    let source = include_str!("../../aster-vt/test/fixtures/reflow.json").replace("abcdefgh", "abcdxfgh");
+    let view = load_debug_view(aster_core::debug_output::Source::Fixture(source), aster_vt::Size::new(80, 24), Default::default()).unwrap();
+    assert!(view.mismatch);
+    assert!(view.terminal.debug_dump().contains("abcdefgh"));
 }

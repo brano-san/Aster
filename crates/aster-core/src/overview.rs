@@ -10,6 +10,10 @@ pub(crate) struct Card {
     pub rect: Rect,
 }
 
+pub(crate) fn preview_scale(area: Rect, source: Rect) -> f32 {
+    (area.w / source.w).min(area.h / source.h).clamp(0.0, 0.78)
+}
+
 impl App {
     pub(crate) fn overview_cards(&self) -> (usize, Vec<Card>) {
         let panes: Vec<_> = self.tabs.iter().flat_map(|tab| tab.root.panes().into_iter().map(move |pane| (tab, pane))).collect();
@@ -17,9 +21,12 @@ impl App {
         let columns = ((panes.len() as f32 * w / h.max(1.0) / 1.6).sqrt().ceil() as usize).clamp(1, panes.len().max(1));
         let rows = panes.len().div_ceil(columns).max(1);
         let (cw, ch) = (w / columns as f32, h / rows as f32);
-        let pad = (5.0 * self.ui()).min(cw * 0.1).min(ch * 0.1);
+        let pad = (8.0 * self.ui()).min(cw * 0.1).min(ch * 0.1);
+        let margin = (cw * 0.055).max(pad);
+        let card_w = (cw - margin * 2.0).min(w * 0.45);
+        let card_h = (ch - pad * 2.0).min(card_w * 0.78 + 32.0 * self.ui());
         let cards = panes.into_iter().enumerate().map(|(i, (tab, pane))| {
-            let rect = Rect::new((i % columns) as f32 * cw, (i / columns) as f32 * ch, cw, ch).inset(pad, pad);
+            let rect = Rect::new((i % columns) as f32 * cw + (cw - card_w) * 0.5, (i / columns) as f32 * ch + (ch - card_h) * 0.5, card_w, card_h);
             let mut title = self.title_for_tab(tab);
             if let Some(p) = self.panes.get(&pane) {
                 let name = p.name.as_ref().or(p.title.as_ref()).unwrap_or(&p.profile.name);

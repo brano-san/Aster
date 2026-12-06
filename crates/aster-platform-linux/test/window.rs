@@ -41,3 +41,25 @@ fn dropped_file_uris_become_local_paths() {
     assert_eq!(file_uri_path("https://example.test/x"), None);
     assert_eq!(file_uri_path("file:///bad%zz"), None);
 }
+
+#[test]
+fn locks_follow_resolved_xkb_symbols_and_ignore_repeats() {
+    let code = PhysicalKey::Code;
+    let named = WinitKey::Named;
+    let symbol = |s: &str| WinitKey::Character(s.into());
+    let mut locks = update_locks(0, code(KeyCode::KeyX), &symbol("x"), &symbol("X"), false, false);
+    assert_eq!(locks, 64);
+    locks = update_locks(locks, code(KeyCode::Numpad2), &named(NamedKey::ArrowDown), &symbol("2"), false, false);
+    assert_eq!(locks, 192);
+    locks = update_locks(locks, code(KeyCode::CapsLock), &named(NamedKey::CapsLock), &named(NamedKey::CapsLock), false, false);
+    assert_eq!(locks, 192);
+    locks = update_locks(locks, code(KeyCode::CapsLock), &named(NamedKey::CapsLock), &named(NamedKey::CapsLock), false, true);
+    assert_eq!(locks, 128);
+}
+
+
+#[test]
+fn keypad_center_switches_between_begin_and_five() {
+    assert_eq!(keypad_center(&WinitKey::Named(NamedKey::Clear)), 57427);
+    assert_eq!(keypad_center(&WinitKey::Character("5".into())), 57404);
+}

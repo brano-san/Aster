@@ -1460,6 +1460,7 @@ impl App {
             Control::ReadOnly(Info::ConfigStatus) => return match &self.config_status {
                 Some(Err(error)) => error,
                 _ if self.invalid_quick_pattern.is_some() => return tf("Invalid quick select pattern: {pattern}", &[("pattern", self.invalid_quick_pattern.as_deref().unwrap_or_default())]),
+                _ if !self.config.hotkeys.misplaced_is_empty() => return self.config.hotkeys.reporting_warnings().collect::<Vec<_>>().join("\n"),
                 Some(Ok(())) => t("The config file is valid"),
                 None if self.config_path.is_none() => t("Config folder unavailable"),
                 None => t("Checking the config file…"),
@@ -1679,6 +1680,7 @@ impl App {
         let current = get(&self.config, setting.key);
         let (options, index) = if is_font_weight(setting.key) {
             let terminal = &self.config.terminal;
+            let stretch = terminal.stretch_value();
             let family = if setting.key == "terminal.font-weight-bold" && !terminal.font_bold.is_empty() { &terminal.font_bold } else { &terminal.font };
             if self.font_faces.as_ref().is_none_or(|(requested, _)| requested != family) {
                 self.font_faces = Some((family.clone(), None));
@@ -1686,7 +1688,7 @@ impl App {
             }
             let faces = self.font_faces.as_ref().and_then(|(_, faces)| faces.as_deref());
             let weight = current.as_ref().and_then(Value::as_integer).unwrap_or(400) as u16;
-            let weights = crate::font_faces::weights(faces.unwrap_or_default(), weight);
+            let weights = crate::font_faces::weights(faces.unwrap_or_default(), weight, stretch);
             let index = weights.iter().position(|&(w, _)| w == weight).unwrap_or_default();
             (weights.into_iter().map(|(w, installed)| {
                 let value = w.to_string();

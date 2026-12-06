@@ -22,36 +22,41 @@ struct Placement {
 }
 
 #[derive(Default)]
-struct Screen { sources: VecDeque<Source>, placements: Vec<Placement> }
-
-impl Screen {
-    fn prune(&mut self) {
-        self.sources.retain(|source| source.id != 0 || self.placements.iter().any(|p| p.key == source.key));
-    }
-
-    fn remove(&mut self, key: u64) {
-        self.placements.retain(|p| p.key != key);
-        self.sources.retain(|s| s.key != key);
-    }
-
-    fn usage(&self) -> usize {
-        self.sources.iter().map(|s| s.bitmap.rgba.capacity() + std::mem::size_of::<Source>()).sum::<usize>()
-            + self.placements.iter().map(|p| p.written.capacity() * 8 + std::mem::size_of::<Placement>()).sum::<usize>()
-    }
-}
+struct Screen { placements: Vec<Placement> }
 
 pub(crate) struct Graphics {
     screens: [Screen; 2],
+    sources: VecDeque<Source>,
     partial: Option<(HashMap<String,String>, Vec<u8>)>,
     pub(crate) cap: usize,
 }
 
 impl Default for Graphics {
-    fn default() -> Self { Self { screens: Default::default(), partial: None, cap: 320*MIB } }
+    fn default() -> Self { Self { screens: Default::default(), sources: VecDeque::new(), partial: None, cap: 320*MIB } }
 }
 
 impl Graphics {
-    pub(crate) fn clear(&mut self, alt: bool) { self.screens[usize::from(alt)] = Screen::default(); self.partial = None; }
+    fn prune(&mut self) {
+        self.sources.retain(|source| source.id != 0 || self.screens.iter().any(|s| s.placements.iter().any(|p| p.key == source.key)));
+    }
+
+    fn remove(&mut self, key: u64) {
+        for screen in &mut self.screens { screen.placements.retain(|p| p.key != key); }
+        self.sources.retain(|s| s.key != key);
+    }
+
+    fn usage(&self) -> usize {
+        self.sources.iter().map(|s| s.bitmap.rgba.capacity() + std::mem::size_of::<Source>()).sum::<usize>() +
+            self.screens.iter().flat_map(|s| &s.placements).map(|p| p.written.capacity() * 8 + std::mem::size_of::<Placement>()).sum::<usize>()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.screens = Default::default();
+        self.sources.clear();
+        self.partial = None;
+    }
+
+    pub(crate) fn clear(&mut self, alt: bool) { self.screens[usize::from(alt)] = Screen::default(); self.partial = None; self.prune(); }
     pub(crate) fn placed(&self, alt: bool) -> bool { !self.screens[usize::from(alt)].placements.is_empty() }
 
     pub(crate) fn shift(&mut self, alt: bool, range: std::ops::Range<i32>, delta: i32, history: usize) {
@@ -64,7 +69,7 @@ impl Graphics {
                 (top..range.end).contains(&p.row)
             } else { true }
         });
-        screen.prune();
+        self.prune();
     }
 
     pub(crate) fn overwrite(&mut self, alt: bool, row: i32, col: usize, width: usize) {
@@ -81,7 +86,12 @@ impl Graphics {
             }
             p.remaining > 0
         });
-        if old != screen.placements.len() { screen.prune(); }
+        if old != screen.placements.len() { self.prune(); }
+    }
+
+    pub(crate) fn retain_history(&mut self, lines: usize) {
+        self.screens[0].placements.retain(|p| i64::from(p.row) >= -(lines.min(i32::MAX as usize) as i64));
+        self.prune();
     }
 
     pub(crate) fn anchor_resize(&self, marks: &mut crate::command_marks::Marks) {
@@ -98,16 +108,13 @@ impl Graphics {
             if let Some(row) = row { p.row = row; true } else { false }
         });
         self.screens[1].placements.retain(|p| p.row < rows as i32);
-        for screen in &mut self.screens { screen.prune(); }
+        self.prune();
     }
 
     fn trim(&mut self) {
-        let mut used = self.screens.iter().map(Screen::usage).sum::<usize>();
-        while used > self.cap {
-            let Some((i, key)) = self.screens.iter().enumerate().filter_map(|(i,s)| Some((i,s.sources.front()?.key))).min_by_key(|e| e.1) else { break };
-            let old = self.screens[i].usage();
-            self.screens[i].remove(key);
-            used -= old - self.screens[i].usage();
+        while self.usage() > self.cap {
+            let Some(source) = self.sources.front() else { break };
+            self.remove(source.key);
         }
     }
 }
@@ -128,6 +135,47 @@ fn base64(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 type Fields = HashMap<String,String>;
+
+enum Protocol { Sixel(bool), Inline(Fields), Apc(Fields) }
+
+pub(crate) struct ImageJob {
+    protocol: Protocol,
+    data: Vec<u8>,
+    start: usize,
+    point: crate::Point,
+    screen: usize,
+    saved: bool,
+    seq: u64,
+}
+
+#[derive(Default)]
+pub(crate) enum DecodeMode { #[default] Immediate, Defer, Pending(Box<ImageJob>) }
+
+type Decoded = (ImageJob, Result<Bitmap, &'static str>);
+
+impl ImageJob {
+    fn decode(mut self) -> Decoded {
+        let bytes = &self.data[self.start..];
+        let result = match &self.protocol {
+            Protocol::Sixel(transparent) => crate::sixel::decode(bytes,*transparent).ok_or("EINVAL:invalid image"),
+            Protocol::Inline(_) => base64(bytes).and_then(|b| bitmap::decode(Cursor::new(b),2048).ok()).ok_or("EINVAL:invalid image"),
+            Protocol::Apc(f) => decode_apc(f,bytes),
+        };
+        self.data = Vec::new();
+        (self,result)
+    }
+}
+
+fn decode_apc(f: &Fields, bytes: &[u8]) -> Result<Bitmap, &'static str> {
+    let action = value(f,"a","t");
+    if !matches!(action,"t"|"T"|"q") || value(f,"t","d") != "d" { return Err("ENOTSUP:unsupported command"); }
+    let data = base64(bytes).ok_or("EINVAL:invalid encoding")?;
+    match value(f,"f","32") {
+        "100" => bitmap::png(Cursor::new(data),2048),
+        "24" | "32" => bitmap::raw([n(f,"s"),n(f,"v")],&data,value(f,"f","32") == "32"),
+        _ => return Err("ENOTSUP:unsupported format"),
+    }.map_err(|_| "EINVAL:invalid image")
+}
 
 fn fields(bytes: &[u8], sep: char) -> Option<Fields> {
     if bytes.len() > 4096 { return None; }
@@ -161,11 +209,11 @@ pub struct VisibleImage<'a> {
 impl Terminal {
     pub fn configure_images(&mut self, enabled: bool, mib: usize) {
         self.graphics.cap = if enabled { mib.min(4096).saturating_mul(MIB) } else { 0 };
-        if self.graphics.cap == 0 { self.graphics.clear(false); self.graphics.clear(true); }
+        if self.graphics.cap == 0 { self.graphics.reset(); }
         self.graphics.trim();
     }
 
-    pub fn image_memory(&self) -> usize { self.graphics.screens.iter().map(Screen::usage).sum() }
+    pub fn image_memory(&self) -> usize { self.graphics.usage() }
 
     fn image_screen(&self) -> usize { usize::from(self.mode().contains(TermMode::ALT_SCREEN)) }
 
@@ -175,7 +223,7 @@ impl Terminal {
         screen.placements.iter().filter_map(move |p| {
             let row = p.row + offset;
             if row >= self.size.rows as i32 || row + p.cells[1] as i32 <= 0 { return None; }
-            let source = screen.sources.iter().find(|s| s.key == p.key)?;
+            let source = self.graphics.sources.iter().find(|s| s.key == p.key)?;
             Some(VisibleImage { key: p.key, row, column: p.column, pixels: p.pixels, bitmap: &source.bitmap })
         })
     }
@@ -207,23 +255,20 @@ impl Terminal {
 
     fn store_bitmap(&mut self, id: u32, bitmap: Bitmap) -> Option<u64> {
         if bitmap.rgba.len() + std::mem::size_of::<Source>() > self.graphics.cap { return None; }
-        let i = self.image_screen();
-        let screen = &mut self.graphics.screens[i];
         if id != 0 {
-            if let Some(key) = screen.sources.iter().find(|s| s.id == id).map(|s| s.key) { screen.remove(key); }
+            if let Some(key) = self.graphics.sources.iter().find(|s| s.id == id).map(|s| s.key) { self.graphics.remove(key); }
         }
         let key = NEXT_TEXTURE.fetch_add(1,Ordering::Relaxed);
-        screen.sources.push_back(Source { key, id, bitmap });
+        self.graphics.sources.push_back(Source { key, id, bitmap });
         self.graphics.trim();
         Some(key)
     }
 
-    fn place_bitmap(&mut self, key: u64, placement: u32, pixels: [u32;2]) -> Option<[usize;2]> {
+    fn place_bitmap(&mut self, key: u64, placement: u32, pixels: [u32;2], cursor: crate::Point) -> Option<[usize;2]> {
         let cell = self.cell_px();
         let cells = [pixels[0].div_ceil(cell[0]) as usize,pixels[1].div_ceil(cell[1]) as usize];
         let count = cells[0].checked_mul(cells[1])?;
         if count == 0 || count > 4*MIB { return None; }
-        let cursor = self.term.grid().cursor.point;
         let i = self.image_screen();
         let screen = &mut self.graphics.screens[i];
         if placement != 0 { screen.placements.retain(|p| p.key != key || p.placement != placement); }
@@ -240,55 +285,111 @@ impl Terminal {
         self.parse_text(format!("\x1b[{}G",column+1).as_bytes(),saved,seq);
     }
 
-    pub(crate) fn receive_image(&mut self, kind: Kind, prefix: &[u8], bytes: &[u8], saved: bool, seq: u64) {
-        if kind == Kind::Apc { self.apc(bytes,saved,seq); return; }
-        let (bitmap,requested,preserve) = if kind == Kind::Sixel {
-            let params = &prefix[2..prefix.len()-1];
-            let transparent = params.split(|&b| b == b';').nth(1) == Some(b"1".as_slice());
-            let Some(bitmap) = crate::sixel::decode(bytes,transparent) else { return };
-            (bitmap,[None,None],true)
-        } else {
-            let Some(colon) = bytes.iter().position(|&b| b == b':') else { return };
-            let Some(f) = fields(&bytes[..colon],';') else { return };
-            if n(&f,"inline") != 1 { return; }
-            let Some(data) = base64(&bytes[colon+1..]) else { return };
-            let Ok(bitmap) = bitmap::decode(Cursor::new(data),2048) else { return };
-            let [w,h] = self.cell_px();
-            (bitmap,[dimension(value(&f,"width","auto"),w,self.size.cols),dimension(value(&f,"height","auto"),h,self.size.rows)],value(&f,"preserveAspectRatio","1") != "0")
+    pub fn feed_shared(shared: &crate::FairMutex<Self>, bytes: &[u8], diagnostic: impl FnMut(&[u8],Vec<u8>)) {
+        Self::feed_shared_with(shared,bytes,diagnostic,|job| {
+            let (send,recv) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new().name("aster-image-decode".into()).spawn(move || { let _ = send.send(job.decode()); }).ok()?;
+            recv.recv_timeout(std::time::Duration::from_secs(2)).ok()
+        });
+    }
+
+    fn feed_shared_with(shared: &crate::FairMutex<Self>, mut bytes: &[u8], mut diagnostic: impl FnMut(&[u8],Vec<u8>), mut decode: impl FnMut(ImageJob) -> Option<Decoded>) {
+        while !bytes.is_empty() {
+            let job = {
+                let mut terminal = shared.lock();
+                let end = terminal.graphics_stream.next_image_boundary(bytes);
+                terminal.image_decode = DecodeMode::Defer;
+                let clean = terminal.feed_session_output(&bytes[..end]);
+                diagnostic(&clean,terminal.diagnostic_tail());
+                bytes = &bytes[end..];
+                std::mem::take(&mut terminal.image_decode)
+            };
+            if let DecodeMode::Pending(job) = job {
+                if let Some((job,result)) = decode(*job) {
+                    let mut terminal = shared.lock();
+                    if terminal.graphics.cap > 0 && terminal.image_screen() == job.screen {
+                        terminal.finish_image(job,result);
+                        terminal.bump();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn receive_image(&mut self, kind: Kind, prefix: &[u8], mut data: Vec<u8>, saved: bool, seq: u64) {
+        let (protocol,start) = match kind {
+            Kind::Sixel => {
+                let params = &prefix[2..prefix.len()-1];
+                (Protocol::Sixel(params.split(|&b| b == b';').nth(1) == Some(b"1".as_slice())),0)
+            }
+            Kind::Inline => {
+                let Some(colon) = data.iter().position(|&b| b == b':') else { return };
+                let Some(f) = fields(&data[..colon],';') else { return };
+                if n(&f,"inline") != 1 { return; }
+                (Protocol::Inline(f),colon+1)
+            }
+            Kind::Apc => {
+                let mid = data.iter().position(|&b| b == b';').unwrap_or(data.len());
+                let Some(mut f) = fields(&data[..mid],',') else { return };
+                let more = n(&f,"m") == 1;
+                let mut start = (mid+1).min(data.len());
+                if let Some((original,mut partial)) = self.graphics.partial.take() {
+                    if partial.len().saturating_add(data.len()-start) > 48*MIB { return; }
+                    partial.extend_from_slice(&data[start..]);
+                    f = original;
+                    data = partial;
+                    start = 0;
+                }
+                if more {
+                    data.drain(..start);
+                    self.graphics.partial = Some((f,data));
+                    return;
+                }
+                (Protocol::Apc(f),start)
+            }
         };
+        let immediate = matches!(&protocol,Protocol::Apc(f) if matches!(value(f,"a","t"), "p"|"d"));
+        let job = ImageJob { protocol,data,start,saved,seq,point:self.term.grid().cursor.point,screen:self.image_screen() };
+        if immediate { self.finish_image(job,Err("EINVAL:no payload")); }
+        else if matches!(self.image_decode,DecodeMode::Defer) { self.image_decode = DecodeMode::Pending(Box::new(job)); }
+        else { let (job,result) = job.decode(); self.finish_image(job,result); }
+    }
+
+    fn finish_image(&mut self, job: ImageJob, result: Result<Bitmap,&'static str>) {
+        let ImageJob { protocol, point, saved, seq, .. } = job;
+        let (requested,preserve) = match protocol {
+            Protocol::Sixel(_) => ([None,None],true),
+            Protocol::Inline(f) => {
+                let [w,h] = self.cell_px();
+                ([dimension(value(&f,"width","auto"),w,self.size.cols),dimension(value(&f,"height","auto"),h,self.size.rows)],value(&f,"preserveAspectRatio","1") != "0")
+            }
+            Protocol::Apc(f) => {
+                let id = n(&f,"i");
+                let number = f.get("I").and_then(|v| v.parse::<u32>().ok());
+                let p = n(&f,"p");
+                let quiet = n(&f,"q");
+                let result = self.apply_apc(&f,result,point,saved,seq);
+                if quiet < 2 && (quiet == 0 || result.is_err()) && (f.contains_key("i") || number.is_some() || value(&f,"a","t") == "q") {
+                    let placement = if p == 0 { String::new() } else { format!(",p={p}") };
+                    let identifier = number.filter(|_| !f.contains_key("i")).map_or_else(|| format!("i={id}"), |n| format!("I={n}"));
+                    self.reply_image(format!("\x1b_G{identifier}{placement};{}\x1b\\",result.err().unwrap_or("OK")));
+                }
+                return;
+            }
+        };
+        let Ok(bitmap) = result else { return };
         let pixels = scaled(bitmap.source_size,requested,preserve);
         if let Some(key) = self.store_bitmap(0,bitmap) {
-            if let Some(cells) = self.place_bitmap(key,0,pixels) { self.advance_image(cells[1],0,saved,seq); }
-            else { let i = self.image_screen(); self.graphics.screens[i].remove(key); }
+            if let Some(cells) = self.place_bitmap(key,0,pixels,point) { self.advance_image(cells[1],0,saved,seq); }
+            else { self.graphics.remove(key); }
         }
     }
 
-    fn apc(&mut self, data: &[u8], saved: bool, seq: u64) {
-        let mid = data.iter().position(|&b| b == b';').unwrap_or(data.len());
-        let Some(mut f) = fields(&data[..mid],',') else { return };
-        let more = n(&f,"m") == 1;
-        let payload = data.get(mid+1..).unwrap_or_default();
-        let mut bytes = Vec::new();
-        if let Some((original,partial)) = self.graphics.partial.take() { f = original; bytes = partial; }
-        if bytes.len().saturating_add(payload.len()) > 48*MIB { return; }
-        bytes.extend_from_slice(payload);
-        if more { self.graphics.partial = Some((f,bytes)); return; }
-        let id = n(&f,"i");
-        let p = n(&f,"p");
-        let quiet = n(&f,"q");
-        let result = self.apply_apc(&f,&bytes,saved,seq);
-        if quiet < 2 && (quiet == 0 || result.is_err()) && (id != 0 || result.is_err() || value(&f,"a","t") == "q") {
-            let placement = if p == 0 { String::new() } else { format!(",p={p}") };
-            self.reply_image(format!("\x1b_Gi={id}{placement};{}\x1b\\",result.err().unwrap_or("OK")));
-        }
-    }
-
-    fn apply_apc(&mut self, f: &Fields, bytes: &[u8], saved: bool, seq: u64) -> Result<(), &'static str> {
+    fn apply_apc(&mut self, f: &Fields, bitmap: Result<Bitmap,&'static str>, point: crate::Point, saved: bool, seq: u64) -> Result<(), &'static str> {
         let i = self.image_screen();
         let id = n(f,"i");
         let placement = n(f,"p");
         let action = value(f,"a","t");
-        let point = self.term.grid().cursor.point;
         if action == "d" {
             let mode = value(f,"d","a");
             let screen = &mut self.graphics.screens[i];
@@ -296,28 +397,27 @@ impl Terminal {
             screen.placements.retain(|p| {
                 let remove = match mode {
                     "a" | "A" => true,
-                    "i" | "I" => screen.sources.iter().any(|s| s.key == p.key && s.id == id) && (placement == 0 || placement == p.placement),
+                    "i" | "I" => self.graphics.sources.iter().any(|s| s.key == p.key && s.id == id) && (placement == 0 || placement == p.placement),
                     "c" | "C" => (p.row..p.row+p.cells[1] as i32).contains(&point.line.0) && (p.column..p.column+p.cells[0]).contains(&point.column.0),
                     _ => false,
                 };
                 if remove { keys.insert(p.key); }
                 !remove
             });
-            if matches!(mode,"A"|"I"|"C") { screen.sources.retain(|s| !(mode == "A" || (mode == "I" && s.id == id && placement == 0) || keys.contains(&s.key)) || screen.placements.iter().any(|p| p.key == s.key)); }
-            screen.prune();
+            if matches!(mode,"A"|"I"|"C") {
+                self.graphics.sources.retain(|s| {
+                    let delete = mode == "A" || (mode == "I" && s.id == id && placement == 0) || keys.contains(&s.key);
+                    !delete || self.graphics.screens.iter().any(|screen| screen.placements.iter().any(|p| p.key == s.key))
+                });
+            }
+            self.graphics.prune();
             return Ok(());
         }
         let (key,size) = if action == "p" {
-            let src = self.graphics.screens[i].sources.iter().rev().find(|s| s.id == id).ok_or("ENOENT:image not found")?;
+            let src = self.graphics.sources.iter().rev().find(|s| s.id == id).ok_or("ENOENT:image not found")?;
             (src.key,src.bitmap.source_size)
         } else {
-            if !matches!(action,"t"|"T"|"q") || value(f,"t","d") != "d" { return Err("ENOTSUP:unsupported command"); }
-            let data = base64(bytes).ok_or("EINVAL:invalid encoding")?;
-            let bitmap = match value(f,"f","32") {
-                "100" => bitmap::png(Cursor::new(data),2048),
-                "24" | "32" => bitmap::raw([n(f,"s"),n(f,"v")],&data,value(f,"f","32") == "32"),
-                _ => return Err("ENOTSUP:unsupported format"),
-            }.map_err(|_| "EINVAL:invalid image")?;
+            let bitmap = bitmap?;
             if action == "q" { return Ok(()); }
             let size = bitmap.source_size;
             (self.store_bitmap(id,bitmap).ok_or("ENOMEM:image limit")?,size)
@@ -325,7 +425,7 @@ impl Terminal {
         if matches!(action,"T"|"p") {
             let cell = self.cell_px();
             let requested = [n(f,"c").checked_mul(cell[0]).filter(|&v| v>0),n(f,"r").checked_mul(cell[1]).filter(|&v| v>0)];
-            let cells = self.place_bitmap(key,placement,scaled(size,requested,false)).ok_or("EINVAL:invalid placement")?;
+            let cells = self.place_bitmap(key,placement,scaled(size,requested,false),point).ok_or("EINVAL:invalid placement")?;
             if n(f,"C") != 1 { self.advance_image(cells[1]-1,(point.column.0 + cells[0]).min(self.size.cols-1),saved,seq); }
         }
         Ok(())

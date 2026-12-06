@@ -4,6 +4,26 @@ use crate::input::{Key, Mods};
 use crate::panes::PaneId;
 use aster_proto::remote_shell::{Command, Report};
 
+fn remote_error(error: aster_proto::remote_shell::Error) -> String {
+    use aster_proto::remote_shell::Error;
+    match error {
+            Error::Unsupported => t("unsupported remote shell").into(),
+            Error::MarksUnavailable => t("shell marks unavailable").into(),
+            Error::Ambiguous => t("ambiguous shell integration markers").into(),
+            Error::Incomplete => t("incomplete shell integration markers").into(),
+            Error::Control => t("unexpected control character in shell integration block").into(),
+            Error::Limit => t("remote output exceeds the size limit").into(),
+            Error::Command => t("remote command failed").into(),
+            Error::Timeout => t("remote command timed out").into(),
+            Error::Startup => t("unexpected remote startup file response").into(),
+            Error::Expired => t("shell integration preview expired").into(),
+            Error::Unavailable => t("remote operation unavailable").into(),
+            Error::Encoding => t("Remote startup data is not UTF-8").into(),
+        Error::Detail(message) => crate::i18n::ssh_error(&message),
+        Error::Closed => t("the connection is closed").into(),
+    }
+}
+
 impl App {
     pub fn active_ssh_marks(&self) -> Option<bool> {
         let pane = self.panes.get(&self.focused_pane()?)?;
@@ -39,7 +59,7 @@ impl App {
             Report::SessionInfo(text) => self.show_session_info(pane, &text),
             Report::Applied => self.toast(t("Remote shell startup file updated").into(), TOAST),
             Report::Unchanged => self.toast(t("Shell integration is already in the requested state").into(), TOAST),
-            Report::Error(message) => self.toast(tf("Remote shell: {error}", &[("error", &message)]), TOAST),
+            Report::Error(message) => self.toast(tf("Remote shell: {error}", &[("error", &remote_error(message))]), TOAST),
         }
     }
 

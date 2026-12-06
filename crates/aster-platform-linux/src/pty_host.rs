@@ -6,7 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -124,7 +124,7 @@ pub fn connect(name: &str) -> io::Result<Connection> {
 }
 
 pub fn start(endpoint: &str) -> io::Result<()> {
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = crate::child_env::command(std::env::current_exe()?);
     command.args(["--pty-host", endpoint]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     unsafe {
         command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });

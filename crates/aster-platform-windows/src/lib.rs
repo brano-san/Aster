@@ -110,6 +110,20 @@ impl Platform for Windows {
         DWriteText::new()
     }
 
+    fn local_hms(epoch: u64) -> Option<[u16; 3]> {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
+        let ticks = epoch.checked_add(11644473600)?.checked_mul(10000000)?;
+        let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        unsafe {
+            FileTimeToSystemTime(&file, &mut utc).ok()?;
+            SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local).ok()?;
+        }
+        Some([local.wHour, local.wMinute, local.wSecond])
+    }
+
     fn font_faces(family: &str) -> Vec<aster_platform::FontFace> {
         dwrite::font_faces(family).unwrap_or_default()
     }

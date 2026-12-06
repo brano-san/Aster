@@ -32,3 +32,8 @@ fn real_git_index_worktree_and_untracked_changes_have_separate_diff_inputs() {
         else { for line in ["+staged", "-staged", "+changed"] { assert!(lines.iter().any(|l| l == line)); } }
     }
 }
+
+#[test]
+fn malformed_status_reports_a_typed_error() {
+    assert!(matches!(parse(b"?"), Err(DiffError::Status)));
+}

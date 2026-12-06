@@ -33,3 +33,21 @@ fn recording_cleans_split_clipboard_sequences_and_echoed_passwords_before_export
     assert_eq!(term.inspection_recording().unwrap(), b"A\x1b]52;;<clipboard>\x1b\\B<secret>\nC");
     assert!(term.inspection_log().all(|l| !l.contains("c2Vj")));
 }
+
+#[test]
+fn utf8_continuation_does_not_start_a_clipboard_sequence() {
+    let source = "\u{41d}52;\u{442}\u{435}\u{43a}\u{441}\u{442}";
+    let mut cleaner = Cleaner::default();
+    let mut bytes = Vec::new();
+    for b in source.as_bytes() { cleaner.feed(&[*b], &mut bytes); }
+    assert_eq!(bytes, source.as_bytes());
+}
+
+#[test]
+fn an_escape_after_clipboard_data_preserves_the_next_sequence() {
+    let mut cleaner = Cleaner::default();
+    let mut bytes = Vec::new();
+    cleaner.feed(b"\x1b]52;c;hidden\x1b", &mut bytes);
+    cleaner.feed(b"[31mvisible", &mut bytes);
+    assert_eq!(bytes, b"\x1b]52;;<clipboard>\x1b[31mvisible");
+}

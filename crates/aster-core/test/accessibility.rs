@@ -44,3 +44,35 @@ fn accessible_document_covers_history_and_maps_offscreen_unicode_to_cells() {
     assert!(recent.positions.is_empty());
     assert!(recent.text.value.ends_with("row"));
 }
+
+#[test]
+fn projected_document_reuses_unchanged_text_and_throttles_only_output() {
+    let source = Arc::new(aster_vt::FairMutex::new(Terminal::new(aster_vt::Size::new(12, 3), Default::default(), Arc::new(|_| {}))));
+    let now = std::time::Instant::now();
+    let mut cache = DocumentCache::default();
+    let bounds = Rect::new(0.0, 0.0, 120.0, 48.0);
+    let metrics = Metrics { w: 10.0, h: 16.0, px: 12.0, baseline: 12.0 };
+    let original = cache.document(&source, bounds, metrics, now);
+    source.lock().feed(b"new");
+    assert!(Arc::ptr_eq(&original.0, &cache.document(&source, bounds, metrics, now).0));
+    let due = cache.due.unwrap();
+    let updated = cache.document(&source, bounds, metrics, due);
+    assert!(updated.value.starts_with("new"));
+    assert!(Arc::ptr_eq(&updated.0, &cache.document(&source, bounds, metrics, due).0));
+    source.lock().resize(aster_vt::Size::new(10, 4));
+    assert!(!Arc::ptr_eq(&updated.0, &cache.document(&source, bounds, metrics, due).0));
+}
+
+
+#[test]
+fn one_announcement_is_delivered_once_across_focus_changes() {
+    let mut last = None;
+    let mut tree = Tree { focus: Some(5), announcement: Some((4, 5, "ready".into())), ..Default::default() };
+    assert_eq!(tree.fresh_announcement(&mut last), Some((5, "ready")));
+    tree.focus = None;
+    assert_eq!(tree.fresh_announcement(&mut last), None);
+    tree.focus = Some(5);
+    assert_eq!(tree.fresh_announcement(&mut last), None);
+    tree.announcement = Some((5, 5, "again".into()));
+    assert_eq!(tree.fresh_announcement(&mut last), Some((5, "again")));
+}

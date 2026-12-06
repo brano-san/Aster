@@ -24,18 +24,21 @@ impl Cleaner {
     fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) {
         for &b in data {
             if self.clipboard {
-                if matches!(b, 7 | 0x9c | 0x18 | 0x1a) || (self.escape && b == b'\\') {
-                    if self.escape && b == b'\\' { out.push(27); }
-                    out.push(b);
+                if self.escape {
+                    self.escape = false;
                     self.clipboard = false;
+                    out.push(27);
+                    self.prefix = 1;
+                } else {
+                    if matches!(b, 7 | 0x18 | 0x1a) { out.push(b); self.clipboard = false; }
+                    self.escape = b == 27;
+                    continue;
                 }
-                self.escape = b == 27;
-                continue;
             }
             out.push(b);
             self.prefix = match (self.prefix, b) {
                 (_, 27) => 1,
-                (1, b']') | (_, 0x9d) => 2,
+                (1, b']') => 2,
                 (2, b'0') => 2,
                 (2, b'5') => 3,
                 (3, b'2') => 4,
@@ -97,6 +100,10 @@ impl Terminal {
 
     pub fn toggle_inspection_recording(&mut self) {
         let Some(trace) = self.inspection.as_mut() else { return };
+        if trace.running && !trace.secret_line && !trace.clean.clipboard {
+            let tail = self.protected_output.as_ref().map_or_else(Vec::new, |p| p.pending());
+            trace.output(&tail);
+        }
         trace.running = !trace.running;
         if trace.running {
             trace.capture = Some(Recording::new(self.size, self.options.clone()));
@@ -114,7 +121,10 @@ impl Terminal {
     }
 
     pub fn inspection_recording(&self) -> Result<Vec<u8>, FixtureError> {
-        self.inspection.as_ref().and_then(|i| i.capture.as_ref()).ok_or(FixtureError::Inactive)?.output_bytes()
+        let trace = self.inspection.as_ref().ok_or(FixtureError::Inactive)?;
+        let mut bytes = trace.capture.as_ref().ok_or(FixtureError::Inactive)?.output_bytes()?;
+        if trace.running && !trace.secret_line && !trace.clean.clipboard { bytes.extend(self.diagnostic_tail()); }
+        Ok(bytes)
     }
 }
 

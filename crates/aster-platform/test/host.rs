@@ -185,7 +185,7 @@ fn persistent_connections_replay_output_and_keep_sessions_independent() {
     assert!(client.is_err());
     let (client, first_connection) = persistent_connection(host.clone(), seen.clone(), "token");
     let mut client = client.unwrap();
-    let first = client.spawn(&request(), "Shell 🌿", "options").unwrap();
+    let first = client.spawn_profile(&request(), "Shell 🌿", "options", Some("shell-id")).unwrap();
     let second = client.spawn(&request(), "Other shell", "options").unwrap();
     assert_ne!(first, second);
     let (spawned, replay) = client.attach(first).unwrap();
@@ -197,6 +197,8 @@ fn persistent_connections_replay_output_and_keep_sessions_independent() {
     read_some(&mut *reader, "echo:history");
     pty.protected_writer().unwrap()(b"test-value".to_vec()).unwrap();
     read_some(&mut *reader, "echo:test-value");
+    writer.write_all(b"\r\n\x1b]133;A\x07").unwrap();
+    read_some(&mut *reader, "\x1b]133;A\x07");
     pty.detach();
     first_connection.join().unwrap().unwrap();
     assert_eq!(wait(), None);
@@ -207,12 +209,12 @@ fn persistent_connections_replay_output_and_keep_sessions_independent() {
     let mut list = client.list().unwrap();
     list.sort_by_key(|entry| entry.id);
     assert_eq!(list.len(), 2);
-    assert_eq!(list[0], persistent::SessionInfo { id: first, pid: 4242, title: "Shell 🌿".into(), cwd: "/srv/app".into(), cols: 90, rows: 25 });
+    assert_eq!(list[0], persistent::SessionInfo { id: first, pid: 4242, profile_id: Some("shell-id".into()), title: "Shell 🌿".into(), cwd: "/srv/app".into(), cols: 90, rows: 25 });
     client.kill(second).unwrap();
     assert!(seen.killed.load(Ordering::SeqCst));
     assert_eq!(client.list().unwrap(), [list.remove(0)]);
     let (mut spawned, replay) = client.attach(first).unwrap();
-    assert_eq!(replay, b"echo:historyecho:<secret>");
+    assert_eq!(replay, b"echo:history<secret>");
     let (observer, _) = persistent_connection(host.clone(), seen.clone(), "token");
     observer.unwrap().kill_detached(first).unwrap();
     spawned.pty.force_resize(90, 25);

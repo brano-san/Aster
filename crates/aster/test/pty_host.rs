@@ -1,7 +1,7 @@
 use super::*;
 
 fn session(id: u64) -> SessionInfo {
-    SessionInfo { id, pid: 124, title: "Shell".into(), cwd: "work".into(), cols: 120, rows: 40 }
+    SessionInfo { id, profile_id: None, pid: 124, title: "Shell".into(), cwd: "work".into(), cols: 120, rows: 40 }
 }
 
 #[test]

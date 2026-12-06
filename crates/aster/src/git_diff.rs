@@ -1,4 +1,4 @@
-use aster_core::git_diff::{Change, Job, ResultData, Target};
+use aster_core::git_diff::{Change, DiffError, Job, ResultData, Target};
 use aster_platform::Platform;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 const LIMIT: usize = 8 * 1024 * 1024;
 
-fn git<P: Platform>(cwd: &Path, args: &[&str], paths: &[&Path], diff_exit: bool) -> io::Result<Vec<u8>> {
+fn git<P: Platform>(cwd: &Path, args: &[&str], paths: &[&Path], diff_exit: bool) -> Result<Vec<u8>, DiffError> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(cwd).args(["--literal-pathspecs", "--no-pager"]).args(args).args(paths)
         .env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -24,18 +24,18 @@ fn git<P: Platform>(cwd: &Path, args: &[&str], paths: &[&Path], diff_exit: bool)
         let read = stdout.take((LIMIT + 1) as u64).read_to_end(&mut bytes);
         if bytes.len() > LIMIT || read.is_err() { let _ = child.kill(); }
         let status = child.wait()?;
-        let error = err.join().map_err(|_| io::Error::other("git stderr unavailable"))??;
+        let error = err.join().map_err(|_| DiffError::Stderr)??;
         read?;
-        if bytes.len() > LIMIT { return Err(io::Error::other("git output exceeds 8 MiB")); }
+        if bytes.len() > LIMIT { return Err(DiffError::Limit); }
         if !status.success() && !(diff_exit && status.code() == Some(1)) {
             let message = String::from_utf8_lossy(&error);
-            return Err(io::Error::other(format!("git {status}: {}", message.trim())));
+            return Err(DiffError::Exit(format!("{status}: {}", message.trim())));
         }
         Ok(bytes)
     })
 }
 
-fn relative(bytes: &[u8]) -> io::Result<PathBuf> {
+fn relative(bytes: &[u8]) -> Result<PathBuf, DiffError> {
     #[cfg(unix)]
     let path = {
         use std::os::unix::ffi::OsStrExt;
@@ -44,31 +44,31 @@ fn relative(bytes: &[u8]) -> io::Result<PathBuf> {
     #[cfg(not(unix))]
     let path = PathBuf::from(std::str::from_utf8(bytes).map_err(io::Error::other)?);
     if path.as_os_str().is_empty() || path.components().any(|c| !matches!(c, Component::Normal(_))) {
-        return Err(io::Error::other("invalid repository path"));
+        return Err(DiffError::Path);
     }
     Ok(path)
 }
 
-fn parse(bytes: &[u8]) -> io::Result<Vec<Change>> {
+fn parse(bytes: &[u8]) -> Result<Vec<Change>, DiffError> {
     let mut records = bytes.split(|&b| b == 0);
     let mut changes = vec![];
     while let Some(record) = records.next().filter(|r| !r.is_empty()) {
-        if record.len() < 4 || record[2] != b' ' { return Err(io::Error::other("invalid git status")); }
+        if record.len() < 4 || record[2] != b' ' { return Err(DiffError::Status); }
         let status = [record[0], record[1]];
         let path = relative(&record[3..])?;
         let old = if status.iter().any(|b| matches!(b, b'R' | b'C')) {
-            Some(relative(records.next().ok_or_else(|| io::Error::other("missing original path"))?)?)
+            Some(relative(records.next().ok_or(DiffError::Original)?)?)
         } else { None };
         changes.push(Change { status, path, old });
     }
     Ok(changes)
 }
 
-fn read<P: Platform>(job: Job) -> io::Result<ResultData> {
+fn read<P: Platform>(job: Job) -> Result<ResultData, DiffError> {
     match job {
         Job::List(Target { cwd, pid, fallback }) => {
             let cwd = cwd.filter(|p| p.is_absolute()).or_else(|| pid.and_then(P::process_cwd).map(PathBuf::from)).or(fallback)
-                .filter(|p| p.is_absolute()).ok_or_else(|| io::Error::other("working directory unavailable"))?;
+                .filter(|p| p.is_absolute()).ok_or(DiffError::Cwd)?;
             let path = git::<P>(&cwd, &["rev-parse", "--show-toplevel"], &[], false)?;
             let root = PathBuf::from(std::str::from_utf8(&path).map_err(io::Error::other)?.trim_end_matches(['\r', '\n']));
             let bytes = git::<P>(&root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], &[], false)?;
@@ -93,7 +93,7 @@ fn read<P: Platform>(job: Job) -> io::Result<ResultData> {
     }
 }
 
-pub fn run<P: Platform>(job: Job) -> Result<ResultData, String> { read::<P>(job).map_err(|e| e.to_string()) }
+pub fn run<P: Platform>(job: Job) -> Result<ResultData, DiffError> { read::<P>(job) }
 
 #[cfg(test)]
 #[path = "../test/git_diff.rs"]

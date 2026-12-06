@@ -9,7 +9,7 @@ use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::{Path,PathBuf};
-use std::process::{Command,Stdio};
+use std::process::Stdio;
 use std::time::{Duration,Instant};
 
 const SEALS: libc::c_int = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
@@ -68,6 +68,16 @@ pub struct Restored {
     pub sessions: Vec<(SessionInfo,Vec<u8>,Spawned)>,
 }
 
+fn adopted<T>(id: u64, result: io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(session = id, %error, "could not adopt shell");
+            None
+        }
+    }
+}
+
 pub fn restore(endpoint: &str, fd: RawFd) -> io::Result<Restored> {
     if fd < 3 || endpoint != crate::pty_host::endpoint()? { return Err(bad()); }
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
@@ -86,10 +96,8 @@ pub fn restore(endpoint: &str, fd: RawFd) -> io::Result<Restored> {
     let listener = crate::pty_host::recover_listener(endpoint,socket,lock)?;
     let mut sessions = Vec::new();
     for (record,master) in bundle.sessions.into_iter().zip(files) {
-        match crate::pty::adopt(master,record.info.pid,&record.startup) {
-            Ok(spawned) => sessions.push((record.info,record.replay,spawned)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if let Some(spawned) = adopted(record.info.id,crate::pty::adopt(master,record.info.pid,&record.startup)) {
+            sessions.push((record.info,record.replay,spawned));
         }
     }
     Ok(Restored { listener,token:bundle.token,next:bundle.next,sessions })
@@ -104,15 +112,21 @@ impl Upgrade {
         Some(Self {path,old:(current.dev(),current.ino(),current.uid()),next_check:Instant::now()})
     }
 
-    pub fn check(&mut self,host: &Host,listener: &dyn Listener,endpoint: &str,token: &str) -> io::Result<()> {
-        let now = Instant::now();
-        if now < self.next_check { return Ok(()); }
-        self.next_check = now + Duration::from_secs(2);
+    fn replacement(&mut self, now: Instant) -> io::Result<Option<File>> {
+        if now < self.next_check { return Ok(None); }
+        self.next_check = now + Duration::from_secs(30);
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&self.path)?;
         let meta = file.metadata()?;
-        if (meta.dev(),meta.ino()) == (self.old.0,self.old.1) { return Ok(()); }
-        self.next_check = now + Duration::from_secs(30);
+        if (meta.dev(),meta.ino()) == (self.old.0,self.old.1) {
+            self.next_check = now + Duration::from_secs(2);
+            return Ok(None);
+        }
         if !meta.is_file() || meta.uid() != self.old.2 || meta.mode() & 0o022 != 0 || meta.mode() & 0o111 == 0 { return Err(io::ErrorKind::PermissionDenied.into()); }
+        Ok(Some(file))
+    }
+
+    pub fn check(&mut self,host: &Host,listener: &dyn Listener,endpoint: &str,token: &str) -> io::Result<()> {
+        let Some(file) = self.replacement(Instant::now())? else { return Ok(()) };
         let exe = PathBuf::from(format!("/proc/self/fd/{}",file.as_raw_fd()));
         check_version(&exe)?;
         host.with_handover(token,|bundle,masters| replace(&exe,listener,endpoint,bundle,masters))
@@ -120,7 +134,7 @@ impl Upgrade {
 }
 
 fn check_version(exe: &Path) -> io::Result<()> {
-    let mut child = Command::new(exe).arg("--pty-host-protocol").stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    let mut child = crate::child_env::command(exe).arg("--pty-host-protocol").stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn()?;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         if let Some(status) = child.try_wait()? {
@@ -156,7 +170,7 @@ fn replace(exe: &Path,listener: &dyn Listener,endpoint: &str,bundle: Bundle,mast
     let (send,recv) = UnixDatagram::pair()?;
     send_files(&send,&fds)?;
     let fd = recv.as_raw_fd();
-    let mut command = Command::new(exe);
+    let mut command = crate::child_env::command(exe);
     command.arg("--pty-host").arg(endpoint).arg("--handover").arg(fd.to_string());
     if unsafe { libc::fcntl(fd,libc::F_SETFD,0) } < 0 { return Err(io::Error::last_os_error()); }
     Err(command.exec())

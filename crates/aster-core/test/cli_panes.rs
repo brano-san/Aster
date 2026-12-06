@@ -18,3 +18,13 @@ fn cli_lists_panes_reads_the_tail_and_opens_recent_and_tcp_profiles() {
     assert!(a.cli_quick_connect(Provider::Tcp, "localhost:8080"));
     assert!(!a.cli_quick_connect(Provider::Tcp, "ssh://example.test"));
 }
+
+#[test]
+fn private_panes_are_absent_from_cli_listing_and_text_lookup() {
+    let mut profile = Profile::new("private", "Private", "shell", &[]);
+    profile.private = true;
+    let mut app = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
+    app.open_named_profile("private");
+    let private = app.focused_pane().unwrap();
+    assert!(app.cli_panes().iter().all(|p| p.id != private));
+}

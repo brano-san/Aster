@@ -26,6 +26,7 @@ impl Gesture {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hotkeys {
     bindings: BTreeMap<String, Vec<String>>,
+    misplaced: Vec<(String, String)>,
     overrides: HashSet<(String, Vec<Chord>)>,
 }
 
@@ -33,7 +34,7 @@ pub struct Hotkeys {
 #[serde(untagged)]
 enum Entry {
     Simple(String),
-    Detailed { binding: String, #[serde(rename = "mouse-reporting", default)] reporting: Reporting },
+    Detailed { binding: String, #[serde(rename = "mouse-reporting", default)] reporting: Option<Reporting> },
 }
 
 #[derive(Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -47,13 +48,21 @@ impl Deref for Hotkeys {
 
 impl Hotkeys {
     pub fn insert(&mut self, id: String, keys: Vec<String>) -> Option<Vec<String>> {
+        self.misplaced.retain(|(owner, binding)| owner != &id || keys.contains(binding));
         self.overrides.retain(|(owner, seq)| owner != &id || keys.iter().any(|s| parse_binding(s).as_ref() == Some(seq)));
         self.bindings.insert(id, keys)
     }
 
     pub fn remove(&mut self, id: &str) -> Option<Vec<String>> {
+        self.misplaced.retain(|(owner, _)| owner != id);
         self.overrides.retain(|(owner, _)| owner != id);
         self.bindings.remove(id)
+    }
+
+    pub(crate) fn misplaced_is_empty(&self) -> bool { self.misplaced.is_empty() }
+
+    pub fn reporting_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.misplaced.iter().map(|(action, binding)| crate::i18n::tf("Mouse reporting applies only to pointer bindings ({action}, {binding})", &[("action", action), ("binding", binding)]))
     }
 
     pub(crate) fn overrides(&self, action: &Action, binding: &[Chord]) -> bool {
@@ -63,18 +72,18 @@ impl Hotkeys {
 
 impl<'de> Deserialize<'de> for Hotkeys {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
         let entries = BTreeMap::<String, Vec<Entry>>::deserialize(deserializer)?;
         let mut hotkeys = Self::default();
         for (id, entries) in entries {
             let mut keys = Vec::new();
             for entry in entries {
                 match entry {
-                    Entry::Simple(text) | Entry::Detailed { binding: text, reporting: Reporting::Respect } => keys.push(text),
-                    Entry::Detailed { binding, reporting: Reporting::Override } => {
-                        let seq = parse_binding(&binding).filter(|s| s.iter().any(|c| matches!(c.key, Key::Mouse(_) | Key::Gesture(_, _) | Key::Wheel(_))))
-                            .ok_or_else(|| D::Error::custom("mouse-reporting override requires a pointer binding"))?;
-                        hotkeys.overrides.insert((id.clone(), seq));
+                    Entry::Simple(text) | Entry::Detailed { binding: text, reporting: None } => keys.push(text),
+                    Entry::Detailed { binding, reporting: Some(reporting) } => {
+                        let sequence = parse_binding(&binding).filter(|s| s.iter().any(|c| matches!(c.key, Key::Mouse(_) | Key::Gesture(_, _) | Key::Wheel(_))));
+                        if let Some(seq) = sequence {
+                            if reporting == Reporting::Override { hotkeys.overrides.insert((id.clone(), seq)); }
+                        } else { hotkeys.misplaced.push((id.clone(), binding.clone())); }
                         keys.push(binding);
                     }
                 }
@@ -92,7 +101,7 @@ impl Serialize for Hotkeys {
         for (id, keys) in &self.bindings {
             let entries: Vec<_> = keys.iter().map(|binding| {
                 if self.overrides.iter().any(|(owner, seq)| owner == id && parse_binding(binding).as_ref() == Some(seq)) {
-                    Entry::Detailed { binding: binding.clone(), reporting: Reporting::Override }
+                    Entry::Detailed { binding: binding.clone(), reporting: Some(Reporting::Override) }
                 } else { Entry::Simple(binding.clone()) }
             }).collect();
             map.serialize_entry(id, &entries)?;

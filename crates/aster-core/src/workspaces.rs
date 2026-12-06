@@ -4,6 +4,17 @@ use crate::session::WorkspaceInfo;
 use crate::overlay::{OverlayKind, Pick};
 use crate::panes::PaneId;
 
+static OFFERED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) struct WorkspaceOffer {
+    pane: PaneId,
+    root: String,
+    key: String,
+    pub name: String,
+    pub button: aster_gfx::render::Rect,
+    pub until: Option<std::time::Instant>,
+}
+
 pub(crate) const MAX_NAME_CHARS: usize = 80;
 
 #[derive(Default)]
@@ -79,20 +90,33 @@ impl App {
         if !first && self.workspaces.is_empty() { return; }
         let Some(p) = self.panes.get(&pane) else { return };
         if p.profile.private || !p.profile.is_local() || p.profile.is_wsl() || p.profile.viewer { return; }
-        if let Some(cwd) = p.pending.as_ref().and_then(|p| p.cwd.clone()) {
+        if let Some(cwd) = p.pending.as_ref().and_then(|p| p.cwd.clone()).or_else(|| p.profile.cwd.clone()) {
             if first { self.workspace_info.root = Some(cwd.clone()); }
-            self.push(Effect::WorkspaceRoot(pane, cwd));
+            self.push(Effect::WorkspaceRoot(pane, Some(cwd), None));
         } else { self.workspace_dirs.insert(pane); }
     }
 
     pub(crate) fn poll_new_workspace_folders(&mut self) {
         for pane in std::mem::take(&mut self.workspace_dirs) {
-            let Some(p) = self.panes.get(&pane).filter(|p| p.exited.is_none()) else { continue };
-            let Some(cwd) = p.terminal.lock().cwd().map(str::to_owned) else { self.workspace_dirs.insert(pane); continue };
-            for (info, tabs) in std::iter::once((&mut self.workspace_info, &self.tabs)).chain(self.workspaces.iter_mut().map(|w| (&mut w.info, &w.tabs))) {
-                if info.root.is_none() && tabs.first().is_some_and(|t| t.root.contains(pane)) { info.root = Some(cwd.clone()); }
+            let Some(p) = self.panes.get_mut(&pane).filter(|p| p.exited.is_none()) else { continue };
+            let cwd = p.terminal.lock().cwd().map(str::to_owned).or_else(|| p.profile.cwd.clone());
+            if let Some(cwd) = cwd {
+                self.workspace_folder_found(pane, &cwd);
+                self.push(Effect::WorkspaceRoot(pane, Some(cwd), None));
+            } else {
+                if let Some(pid) = p.cwd_probe_pid().filter(|_| !p.workspace_cwd_probed) {
+                    p.workspace_cwd_probed = true;
+                    self.effects.push(Effect::WorkspaceRoot(pane, None, Some(pid)));
+                }
+                self.workspace_dirs.insert(pane);
             }
-            self.push(Effect::WorkspaceRoot(pane, cwd));
+        }
+    }
+
+    pub fn workspace_folder_found(&mut self, pane: PaneId, cwd: &str) {
+        self.workspace_dirs.remove(&pane);
+        for (info, tabs) in std::iter::once((&mut self.workspace_info, &self.tabs)).chain(self.workspaces.iter_mut().map(|w| (&mut w.info, &w.tabs))) {
+            if info.root.is_none() && tabs.first().is_some_and(|t| t.root.contains(pane)) { info.root = Some(cwd.to_owned()); }
         }
     }
 
@@ -105,16 +129,23 @@ impl App {
         let same = |dir: &str| workspace_root_depth(dir, root).is_some() && workspace_root_depth(root, dir).is_some();
         if !same(cwd) || self.workspaces.iter().map(|w| &w.info).chain(std::iter::once(&self.workspace_info)).filter_map(|i| i.root.as_deref()).any(same) { return; }
         let Some(name) = std::path::Path::new(root).file_name().and_then(|f| f.to_str()) else { return };
-        static OFFERED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
         let key = if cfg!(windows) { root.replace('/', "\\").to_lowercase() } else { root.to_owned() };
-        if !OFFERED.lock().unwrap_or_else(|e| e.into_inner()).insert(key) { return; }
-        self.toast(tf("Create workspace «{name}»", &[("name", name)]), std::time::Duration::from_secs(12));
-        self.tab_toast.as_mut().unwrap().workspace = Some((pane, root.into(), name.into()));
+        if OFFERED.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) || self.workspace_offers.iter().any(|offer| offer.key == key) { return; }
+        self.workspace_offers.push_back(WorkspaceOffer { pane, key, root: root.into(), name: name.into(), button: Default::default(), until: None });
+    }
+
+    pub(crate) fn expire_workspace_offers(&mut self, now: std::time::Instant) {
+        let mut offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
+        while self.workspace_offers.front().is_some_and(|offer| offered.contains(&offer.key) || offer.until.is_some_and(|until| now >= until)) {
+            offered.insert(self.workspace_offers.pop_front().unwrap().key);
+            self.dirty = true;
+        }
     }
 
     pub(crate) fn accept_workspace_offer(&mut self, x: f32, y: f32) -> bool {
-        let Some((pane, root, name)) = self.tab_toast.as_ref().filter(|t| t.button.contains(x, y) && self.clock() < t.fade_at).and_then(|t| t.workspace.clone()) else { return false };
-        self.tab_toast = None;
+        if !self.workspace_offers.front().is_some_and(|offer| offer.button.contains(x, y)) { return false; }
+        let WorkspaceOffer { pane, root, name, key, .. } = self.workspace_offers.pop_front().unwrap();
+        OFFERED.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
         let Some(index) = self.tabs.iter().position(|t| t.root.contains(pane)) else { return true };
         let base: String = name.chars().filter(|c| !c.is_control()).take(MAX_NAME_CHARS - 12).collect();
         if base.trim().is_empty() { return true; }

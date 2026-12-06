@@ -99,6 +99,7 @@ struct Snapshot {
 #[derive(Default)]
 struct State {
     windows: BTreeMap<WindowId, Snapshot>,
+    announcements: HashMap<WindowId, Option<u64>>,
     parent: Option<ObjectRef>,
 }
 
@@ -445,8 +446,12 @@ async fn publish(
         _ => {}
     }
     let events = {
-        let state = service.state.read().unwrap();
-        change_events(window, old.as_ref(), state.windows.get(&window))
+        let mut state = service.state.write().unwrap();
+        let State { windows, announcements, .. } = &mut *state;
+        let new = windows.get(&window);
+        let events = change_events(window, old.as_ref(), new, announcements.entry(window).or_default());
+        if new.is_none() { announcements.remove(&window); }
+        events
     };
     for event in events {
         event.send(connection, service).await?;
@@ -564,7 +569,7 @@ async fn emit(
         .await
 }
 
-fn change_events(window: WindowId, old: Option<&Snapshot>, new: Option<&Snapshot>) -> Vec<Change> {
+fn change_events(window: WindowId, old: Option<&Snapshot>, new: Option<&Snapshot>, last_announcement: &mut Option<u64>) -> Vec<Change> {
     let mut events = Vec::new();
     let object = |id| Object::Widget(window, id);
     let before_focus = old.and_then(|snapshot| snapshot.tree.focus);
@@ -589,8 +594,8 @@ fn change_events(window: WindowId, old: Option<&Snapshot>, new: Option<&Snapshot
             });
         }
     }
-    if let Some((_, id, text)) = new.and_then(|s| s.tree.announcement.as_ref()).filter(|a| Some(*a) != old.and_then(|s| s.tree.announcement.as_ref())) {
-        events.push(Change { object: object(*id), member: "Announcement", detail: "", first: 1, data: Payload::Text(text.clone()) });
+    if let Some((id, text)) = new.and_then(|s| s.tree.fresh_announcement(last_announcement)) {
+        events.push(Change { object: object(id), member: "Announcement", detail: "", first: 1, data: Payload::Text(text.to_owned()) });
     }
     if let (Some(old), Some(new)) = (old, new) {
         for node in &new.tree.nodes {
@@ -645,8 +650,8 @@ fn change_events(window: WindowId, old: Option<&Snapshot>, new: Option<&Snapshot
             }
             text_events(
                 source,
-                before.text.as_ref(),
-                node.text.as_ref(),
+                before.text.as_deref(),
+                node.text.as_deref(),
                 &mut events,
             );
         }

@@ -132,3 +132,10 @@ fn missing_symbol_font_glyph_uses_requested_fallback() {
     assert!(text.set_fallback_family("Segoe MDL2 Assets"));
     assert_ne!(family_for(&mut text, style, "Ж"), "Segoe MDL2 Assets");
 }
+
+#[test]
+fn missing_family_enumerates_the_renderer_default_faces() {
+    let faces = font_faces("Aster Missing Font Fixture").unwrap();
+    assert!(!faces.is_empty());
+    assert_eq!(faces, font_faces("").unwrap());
+}

@@ -57,6 +57,9 @@ fn the_renderer_check_reads_the_last_run_from_the_log() {
     assert_eq!(renderer_check(None).status, Status::Ok);
     let gpu = "x INFO renderer_new{warp=false}: d3d: renderer ready warp=false\n";
     assert!(renderer_check(Some(gpu)).detail.contains("used the GPU"));
+    let ignored = renderer_check(Some("rendering{requested_software=true}: renderer ready software=false"));
+    assert_eq!(ignored.status, Status::Warn);
+    assert!(ignored.detail.contains("driver ignored it"));
     let explicit = renderer_check(Some("rendering{requested_software=true}: renderer ready warp=true"));
     assert_eq!(explicit.status, Status::Ok);
     assert!(explicit.detail.contains("by request"));

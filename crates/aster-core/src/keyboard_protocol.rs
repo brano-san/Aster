@@ -45,7 +45,7 @@ pub(crate) fn encode(key: Key, mods: Mods, mode: TermMode, details: &KeyDetails,
     let printable = details.functional.is_none() && matches!(key, Key::Char(_) | Key::Space | Key::Other);
     let modified = mods.alt || mods.ctrl || mods.meta;
     let disambiguate = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
-    if !all && printable && (!disambiguate || !modified) { return None; }
+    if !release && !(events && details.repeat) && !all && printable && (!disambiguate || !modified) { return None; }
     if !all && details.functional.is_none() && matches!(key, Key::Enter | Key::Tab | Key::Backspace) && (!mods.any() || !disambiguate || release) { return None; }
     if !all && !disambiguate && !events { return None; }
     let mut buffer = format!("\x1b[{number}");

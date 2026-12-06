@@ -1,4 +1,4 @@
-use crate::pty_host::{sid, Security};
+use crate::pty_host::{sid, PipeIo, Security};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use aster_platform::instance::{self as wire, Query};
@@ -10,9 +10,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PWSTR};
-use windows::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, SECURITY_IDENTIFICATION};
-use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT};
+use windows::Win32::Foundation::{ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, SECURITY_IDENTIFICATION};
+use windows::Win32::System::Pipes::{CreateNamedPipeW, GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject};
 
 
@@ -79,7 +79,7 @@ impl DelegatedScope {
 }
 
 fn create(name: &str, first: bool, private: bool, duplex: bool) -> Option<File> {
-    let access = if duplex { PIPE_ACCESS_DUPLEX } else { PIPE_ACCESS_INBOUND };
+    let access = FILE_FLAG_OVERLAPPED | if duplex { PIPE_ACCESS_DUPLEX } else { PIPE_ACCESS_INBOUND };
     let flags = if first { access | FILE_FLAG_FIRST_PIPE_INSTANCE } else { access };
     let security = if private || duplex { Some(Security::current_user().ok()?) } else { None };
     let attributes = security.as_ref().map(Security::attributes);
@@ -106,23 +106,21 @@ pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: Sender<Query>)
 
 fn listen_inner(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<Sender<Query>>) -> Option<Receiver<String>> {
     let duplex = queries.is_some();
-    let mut file = create(&name, true, private, duplex)?;
+    let mut file = PipeIo::timed(create(&name, true, private, duplex)?, 30_000).ok()?;
+    let workers = wire::Workers::default();
     let (tx, rx) = channel();
     let thread = if private { "aster-defterm-instance" } else { "aster-instance" };
     let spawned = std::thread::Builder::new().name(thread.into()).spawn(move || loop {
-        let connected = match unsafe { ConnectNamedPipe(HANDLE(file.as_raw_handle()), None) } {
-            Ok(()) => true,
-            Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult() || e.code() == ERROR_NO_DATA.to_hresult(),
-        };
-        if connected {
-            let _ = wire::receive(&mut file, &tx, queries.as_ref(), &*wake);
-        }
-        let next = create(&name, false, private, duplex);
-        drop(file);
-        match next {
-            Some(next) => file = next,
-            None => return,
-        }
+        let connected = file.accept().is_ok();
+        let Some(next) = create(&name, false, private, duplex).and_then(|f| PipeIo::timed(f, 30_000).ok()) else { return };
+        let client = std::mem::replace(&mut file, next);
+        if !connected { continue; }
+        let Some(slot) = workers.acquire() else { continue };
+        let (tx, queries, wake) = (tx.clone(), queries.clone(), wake.clone());
+        let _ = std::thread::Builder::new().name("aster-instance-client".into()).spawn(move || {
+            let _slot = slot;
+            let _ = wire::receive(client, &tx, queries.as_ref(), &*wake);
+        });
     });
     spawned.ok().map(|_| rx)
 }
@@ -132,8 +130,8 @@ pub fn query(message: &str) -> io::Result<String> { query_at(&name(), message) }
 fn query_at(endpoint: &str, message: &str) -> io::Result<String> {
     let owner = InstanceOwner::current()?;
     let until = Instant::now() + Duration::from_secs(5);
-    let mut pipe = loop {
-        match OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION.0).open(endpoint) {
+    let pipe = loop {
+        match OpenOptions::new().read(true).write(true).custom_flags(FILE_FLAG_OVERLAPPED.0).security_qos_flags(SECURITY_IDENTIFICATION.0).open(endpoint) {
             Ok(pipe) => break pipe,
             Err(e) if e.raw_os_error() == Some(231) && Instant::now() < until => std::thread::sleep(Duration::from_millis(25)),
             Err(e) => return Err(e),
@@ -141,6 +139,7 @@ fn query_at(endpoint: &str, message: &str) -> io::Result<String> {
     };
     let process = pipe_process(&pipe, PROCESS_QUERY_LIMITED_INFORMATION, false)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
     if !owner.matches(&pipe, HANDLE(process.as_raw_handle()))? { return Err(io::Error::from(io::ErrorKind::PermissionDenied)); }
+    let mut pipe = PipeIo::timed(pipe, 30_000)?;
     wire::write_request(&mut pipe, message)?;
     wire::read_reply(&mut pipe)
 }
@@ -155,15 +154,16 @@ pub fn delegated_send(message: &str) -> bool {
 
 fn send_at(name: &str, message: &str, expected: Option<&DelegatedScope>) -> bool {
     let mut options = OpenOptions::new();
-    options.write(true);
+    options.write(true).custom_flags(FILE_FLAG_OVERLAPPED.0);
     if expected.is_some() {
         options.security_qos_flags(SECURITY_IDENTIFICATION.0);
     }
     for _ in 0..40 {
         match options.open(name) {
-            Ok(mut pipe) => {
+            Ok(pipe) => {
                 if !expected.is_none_or(|scope| scope.allows(&pipe)) { return false; }
                 allow_foreground(&pipe);
+                let Ok(mut pipe) = PipeIo::timed(pipe, 30_000) else { return false };
                 return pipe.write_all(message.as_bytes()).and_then(|()| pipe.flush()).is_ok();
             }
             Err(e) if e.raw_os_error() == Some(231) => std::thread::sleep(std::time::Duration::from_millis(25)),
@@ -225,8 +225,8 @@ fn quit_timeout() -> io::Error {
 
 fn stop_at(name: &str, deadline: Instant, eligible: impl FnOnce(&File, HANDLE) -> io::Result<bool>) -> io::Result<()> {
     let mut options = OpenOptions::new();
-    options.write(true).security_qos_flags(SECURITY_IDENTIFICATION.0);
-    let mut pipe = loop {
+    options.write(true).custom_flags(FILE_FLAG_OVERLAPPED.0).security_qos_flags(SECURITY_IDENTIFICATION.0);
+    let pipe = loop {
         match options.open(name) {
             Ok(pipe) => break pipe,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -242,6 +242,7 @@ fn stop_at(name: &str, deadline: Instant, eligible: impl FnOnce(&File, HANDLE) -
     let handle = HANDLE(process.as_raw_handle());
     if !eligible(&pipe, handle)? { return Ok(()); }
     if Instant::now() >= deadline { return Err(quit_timeout()); }
+    let mut pipe = PipeIo::timed(pipe, deadline.saturating_duration_since(Instant::now()).as_millis() as u32)?;
     pipe.write_all(aster_platform::INSTALLATION_QUIT.as_bytes())?;
     drop(pipe);
     let remaining = deadline.saturating_duration_since(Instant::now());

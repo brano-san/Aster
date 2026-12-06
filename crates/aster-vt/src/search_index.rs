@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 pub enum Update { Visible, Progress, Complete, Invalid, Changed }
 
 #[derive(PartialEq)]
-struct Version(u64, Size, usize);
+struct Version(Option<u64>, Size);
 
 impl Version {
-    fn of(term: &Terminal) -> Self { Self(term.output_seq(), term.size(), term.history()) }
+    fn of(term: &Terminal) -> Self { Self(term.search.as_ref().map(|s| s.generation), term.size()) }
 }
 
 struct Scanner<'a> {
@@ -22,6 +22,7 @@ struct Scanner<'a> {
     cancelled: &'a AtomicBool,
     listener: Listener,
     version: Version,
+    indexed_top: i64,
     regex: RegexSearch,
     scope: Option<(Point, Point)>,
 }
@@ -29,20 +30,31 @@ struct Scanner<'a> {
 impl Scanner<'_> {
     fn stopped(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
 
-    fn scan(&mut self, start: i32, end: i32, preview: bool, update: &mut impl FnMut(Update)) -> bool {
+    fn scan(&mut self, start: i64, end: i64, preview: bool, update: &mut impl FnMut(Update)) -> bool {
         let cols = self.version.1.cols;
-        let chunk = (8192 / cols).clamp(1, 128) as i32;
+        let chunk = (8192 / cols).clamp(1, 128) as i64;
         let mut pending = Vec::new();
         let mut base = start;
         let mut line = start;
         let mut last_update = Instant::now();
         while line <= end && !self.stopped() {
-            let last = (line + chunk - 1).min(end);
-            let previous = pending.len();
+            let last;
+            let previous;
             {
                 let terminal = self.terminal.lock();
                 if Version::of(&terminal) != self.version { return false; }
-                pending.extend((line..=last).map(|i| terminal.term.grid()[Line(i)].clone()));
+                let top = terminal.search.as_ref().unwrap().scrolled;
+                let oldest = top - terminal.history() as i64;
+                if base < oldest {
+                    let lost = (oldest - base).min(pending.len() as i64) as usize;
+                    pending.drain(..lost);
+                    base = oldest;
+                    line = line.max(oldest);
+                }
+                if line > end { break; }
+                last = (line + chunk - 1).min(end);
+                previous = pending.len();
+                pending.extend((line..=last).map(|i| terminal.term.grid()[Line((i - top) as i32)].clone()));
             }
             line = last + 1;
             let complete = if last == end { pending.len() } else {
@@ -59,16 +71,18 @@ impl Scanner<'_> {
             let mut spans = Vec::new();
             for found in RegexIter::new(from, to, Direction::Right, &copy, &mut self.regex) {
                 if self.cancelled.load(Ordering::Relaxed) { return false; }
-                let absolute = |p: &Point| ((base + p.line.0) as i64, p.column.0);
+                let absolute = |p: &Point| (base + i64::from(p.line.0), p.column.0);
                 let span = Span { start: absolute(found.start()), end: absolute(found.end()) };
                 if self.scope.is_none_or(|(a, b)| span.start >= (i64::from(a.line.0), a.column.0) && span.end <= (i64::from(b.line.0), b.column.0)) { spans.push(span); }
             }
-            base += complete as i32;
+            base += complete as i64;
             {
                 let mut terminal = self.terminal.lock();
                 if self.stopped() || Version::of(&terminal) != self.version { return false; }
+                let history = terminal.history() as i64;
                 let Some(search) = terminal.search.as_mut().filter(|s| s.building) else { return false };
-                search.add_chunk(spans, i64::from(base - 1), preview);
+                spans.retain(|span| span.start.0 >= search.scrolled - history);
+                search.add_chunk(spans, base - 1, preview, self.indexed_top);
                 terminal.bump();
             }
             if !preview && last_update.elapsed() >= Duration::from_millis(32) {
@@ -87,7 +101,7 @@ pub fn run(terminal: &FairMutex<Terminal>, query: &str, options: SearchOptions, 
 pub fn run_scoped(terminal: &FairMutex<Terminal>, query: &str, options: SearchOptions, cancelled: &AtomicBool, command: Option<u64>, mut update: impl FnMut(Update)) {
     if cancelled.load(Ordering::Acquire) { return; }
     let Ok(regex) = compile(query, options) else { update(Update::Invalid); return };
-    let (version, offset, listener, scope) = {
+    let (version, offset, history, listener, scope) = {
         let mut term = terminal.lock();
         if cancelled.load(Ordering::Acquire) { return; }
         let mut search = Search::new(regex.clone());
@@ -96,12 +110,12 @@ pub fn run_scoped(terminal: &FairMutex<Terminal>, query: &str, options: SearchOp
         search.set_scope(scope);
         search.building = true;
         term.search = Some(search);
-        (Version::of(&term), term.display_offset() as i32, term.listener.clone(), scope)
+        (Version::of(&term), term.display_offset() as i64, term.history(), term.listener.clone(), scope)
     };
-    let bottom = version.1.rows as i32 - 1;
-    let oldest = -(version.2 as i32);
-    let (from, to) = scope.map_or(if command.is_some() { (0, -1) } else { (oldest, bottom) }, |(a, b)| (a.line.0, b.line.0));
-    let mut scan = Scanner { terminal, cancelled, listener, version, regex, scope };
+    let bottom = version.1.rows as i64 - 1;
+    let oldest = -(history as i64);
+    let (from, to) = scope.map_or(if command.is_some() { (0, -1) } else { (oldest, bottom) }, |(a, b)| (i64::from(a.line.0), i64::from(b.line.0)));
+    let mut scan = Scanner { terminal, cancelled, listener, version, regex, scope, indexed_top: 0 };
     if scan.scan(from.max(-offset), to.min(bottom - offset), true, &mut update) {
         {
             let mut term = terminal.lock();
@@ -109,12 +123,17 @@ pub fn run_scoped(terminal: &FairMutex<Terminal>, query: &str, options: SearchOp
             if Version::of(&term) == scan.version { term.search_step(true); }
         }
         update(Update::Visible);
-        if scan.scan(from, to, false, &mut update) {
+        let end = {
+            let term = terminal.lock();
+            scan.indexed_top = term.search.as_ref().map_or(0, |search| search.scrolled);
+            if command.is_none() { scan.indexed_top + bottom } else { to }
+        };
+        if scan.scan(from, end, false, &mut update) {
             let mut term = terminal.lock();
             if cancelled.load(Ordering::Acquire) { return; }
             if Version::of(&term) == scan.version {
                 if let Some(search) = &mut term.search {
-                    search.finish_build();
+                    search.finish_build(scan.indexed_top);
                     if search.current_point().is_none() { term.search_step(true); }
                 }
                 term.bump();

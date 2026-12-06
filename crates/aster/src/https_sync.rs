@@ -18,11 +18,11 @@ fn digest(value: &str) -> String {
 
 fn key(url: &str) -> String { format!("sync/https/{}", digest(url.trim())) }
 
-pub fn set_token<P: Platform>(url: &str, token: String) -> Result<(), String> {
-    aster_platform::http::validate("GET", url.trim(), &[], &[]).map_err(|e| e.message)?;
+pub fn set_token<P: Platform>(url: &str, token: String) -> Result<(), Issue> {
+    aster_platform::http::validate("GET", url.trim(), &[], &[]).map_err(|_| Issue::Request)?;
     if token.is_empty() { P::secret_delete(&key(url)); return Ok(()); }
-    if !token.bytes().all(|b| b.is_ascii_graphic()) { return Err("Invalid bearer token".into()); }
-    if P::secret_set(&key(url), &token) { Ok(()) } else { Err("Credential store write failed".into()) }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) { return Err(Issue::Token); }
+    if P::secret_set(&key(url), &token) { Ok(()) } else { Err(Issue::CredentialWrite) }
 }
 
 fn etag(headers: &Headers) -> Option<String> {
@@ -33,9 +33,9 @@ fn etag(headers: &Headers) -> Option<String> {
 fn read(request: &impl Fn(&str, Headers, &[u8]) -> Result<Response, Issue>) -> Result<Option<Document>, Issue> {
     let (status, headers, body) = request("GET", Headers::new(), &[])?;
     match status {
-        200 => Ok(Some(Document { text: String::from_utf8(body).map_err(|_| Issue::Io("Invalid UTF-8 snapshot".into()))?, tag: etag(&headers) })),
+        200 => Ok(Some(Document { text: String::from_utf8(body).map_err(|_| Issue::Encoding)?, tag: etag(&headers) })),
         404 => Ok(None),
-        status => Err(Issue::Io(format!("HTTP {status}"))),
+        status => Err(Issue::Http(status)),
     }
 }
 
@@ -43,7 +43,7 @@ fn write(request: &impl Fn(&str, Headers, &[u8]) -> Result<Response, Issue>, tex
     let condition = match expected { Some(tag) => ("If-Match".into(), tag.into()), None => ("If-None-Match".into(), "*".into()) };
     let (status, headers, _) = request("PUT", vec![condition, ("Content-Type".into(), "application/toml; charset=utf-8".into())], text.as_bytes())?;
     if status == 412 { return Err(Issue::HttpConflict(read(request)?.and_then(|d| d.tag))); }
-    if !(200..300).contains(&status) { return Err(Issue::Io(format!("HTTP {status}"))); }
+    if !(200..300).contains(&status) { return Err(Issue::Http(status)); }
     if let Some(tag) = etag(&headers) { return Ok(Some(tag)); }
     let doc = read(request)?.ok_or(Issue::Missing)?;
     if !sync::same_snapshot(&doc.text, text) { return Err(Issue::HttpConflict(doc.tag)); }
@@ -52,11 +52,11 @@ fn write(request: &impl Fn(&str, Headers, &[u8]) -> Result<Response, Issue>, tex
 
 pub fn perform<P: Platform>(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: &str, prefs: &Preferences, operation: Operation) -> Result<Report, Issue> {
     let url = prefs.url.trim();
-    aster_platform::http::validate("GET", url, &[], &[]).map_err(|e| Issue::Io(e.message))?;
+    aster_platform::http::validate("GET", url, &[], &[]).map_err(|_| Issue::Request)?;
     let token = P::secret_get(&key(url)).filter(|value| !value.is_empty()).ok_or(Issue::MissingToken)?;
     let request = |method: &str, mut headers: Headers, body: &[u8]| {
         headers.push(("Authorization".into(), format!("Bearer {token}")));
-        P::http_request(method, url, &headers, body).map_err(|e| Issue::Io(e.message))
+        P::http_request(method, url, &headers, body).map_err(|_| Issue::Transport)
     };
     let remote = read(&request)?;
     if operation == Operation::List {
@@ -96,7 +96,7 @@ pub fn perform<P: Platform>(path: &Path, access: &Mutex<crate::config_file::Conf
             sync::merge(&local, &remote.ok_or(Issue::Missing)?.text, &prefs.parts).map_err(Issue::Snapshot)?
         }
         sync::Direction::Upload => {
-            if remote.is_some() && tag.is_none() { return Err(Issue::Io("A strong ETag is required to update this resource".into())); }
+            if remote.is_some() && tag.is_none() { return Err(Issue::StrongTag); }
             let expected = match &operation {
                 Operation::KeepLocal(value) => value.as_deref(),
                 _ => baseline.as_ref().and_then(|b| b.tag.as_deref()).or(tag.as_deref()),

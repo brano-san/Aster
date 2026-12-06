@@ -15,6 +15,36 @@ pub enum SavedFile {
     Remote { profile: String, host: String, path: String, #[serde(default, skip_serializing_if = "Option::is_none")] transient: Option<Box<crate::profile::Profile>> },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileError {
+    Image,
+    TextLimit,
+    PreviewImageLimit,
+    PreviewTextLimit,
+    Binary,
+    RegularFile,
+    FileLimit(usize),
+    RemoteLimit(u64),
+    Io(String),
+}
+
+impl FileError {
+    pub fn message(&self) -> String {
+        use crate::i18n::t;
+        match self {
+            Self::Image => t("Could not decode the image").into(),
+            Self::TextLimit => t("Text file exceeds 8 MiB").into(),
+            Self::PreviewImageLimit => t("Image preview exceeds 4 MiB").into(),
+            Self::PreviewTextLimit => t("Text preview exceeds 256 KiB").into(),
+            Self::Binary => t("Binary files cannot be previewed as text").into(),
+            Self::RegularFile => t("Choose a regular file").into(),
+            Self::FileLimit(limit) => tf("File exceeds {limit} MiB", &[("limit", &limit.to_string())]),
+            Self::RemoteLimit(limit) => tf("File exceeds {limit} KiB", &[("limit", &limit.to_string())]),
+            Self::Io(reason) => reason.clone(),
+        }
+    }
+}
+
 pub const TEXT_LIMIT: usize = 8 * 1024 * 1024;
 const IMAGE_KEY: u64 = 1 << 60;
 

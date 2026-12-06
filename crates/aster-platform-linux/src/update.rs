@@ -12,7 +12,7 @@ fn failed(e: impl std::fmt::Display) -> PlatformError {
 }
 
 fn curl() -> std::process::Command {
-    let mut cmd = std::process::Command::new("curl");
+    let mut cmd = crate::child_env::command("curl");
     cmd.args(["--disable", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "30", "--max-time", "900", "-A", concat!("Aster/", env!("CARGO_PKG_VERSION"))]);
     cmd
 }

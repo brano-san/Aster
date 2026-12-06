@@ -88,6 +88,7 @@ impl Archive {
             for col in 0..row.line_length().0 {
                 let cell = &row[Column(col)];
                 if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
+                if crate::protected_output::masked(cell, &mut text) { continue; }
                 text.push(cell.c);
                 if let Some(extra) = cell.zerowidth() { text.extend(extra); }
             }

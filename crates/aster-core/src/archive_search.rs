@@ -29,7 +29,7 @@ impl Hits {
 
 pub fn context(snapshot: &Snapshot, target: usize) -> io::Result<String> {
     let mut text = String::new();
-    for line in BufReader::new(snapshot.reader()).split(b'\n').skip(target).take(100) {
+    for line in BufReader::new(snapshot.reader()).split(b'\n').skip(target.saturating_sub(5)).take(105) {
         let line = line?;
         text.push_str(&String::from_utf8_lossy(&line));
         text.push('\n');

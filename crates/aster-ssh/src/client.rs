@@ -65,7 +65,7 @@ impl Default for Request {
 pub struct Connection {
     pub output: Receiver<Vec<u8>>,
     pub input: UnboundedSender<Input>,
-    pub exit: Receiver<u32>,
+    pub exit: Receiver<Option<u32>>,
     pub files: Receiver<crate::sftp::Reply>,
     pub events: Receiver<SshEvent>,
 }
@@ -92,7 +92,7 @@ pub fn start_with_error_formatter(req: Request, format_error: fn(&str) -> String
         }
         None => {
             console.error("cannot start the SSH client");
-            let _ = exit_tx.send(FAILED);
+            let _ = exit_tx.send(Some(FAILED));
         }
     }
     Connection { output, input, exit, files, events }
@@ -294,7 +294,7 @@ async fn connection(dest: Destination, req: &Request, console: &Shared) -> Resul
 
 type Shared = Arc<Mutex<Console>>;
 
-async fn run(req: Request, console: Console, files: crossbeam_channel::Sender<crate::sftp::Reply>) -> u32 {
+async fn run(req: Request, console: Console, files: crossbeam_channel::Sender<crate::sftp::Reply>) -> Option<u32> {
     let console = Arc::new(Mutex::new(console));
     match session(&req, &console, files).await {
         Ok(code) => code,
@@ -303,7 +303,7 @@ async fn run(req: Request, console: Console, files: crossbeam_channel::Sender<cr
             if !c.closed && !e.is_empty() {
                 c.error(&e);
             }
-            FAILED
+            Some(FAILED)
         }
     }
 }
@@ -316,7 +316,7 @@ async fn context_destination(spec: &str, req: &Request, profile: &SshOptions, co
     Ok(dest)
 }
 
-async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Sender<crate::sftp::Reply>) -> Result<u32, String> {
+async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Sender<crate::sftp::Reply>) -> Result<Option<u32>, String> {
     let dest = context_destination(&req.destination, req, &req.profile, console).await?;
     let (mut conn, shared) = connection(dest.clone(), req, console).await?;
     let dest = &dest;
@@ -387,7 +387,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                 }
                 Some(Input::RemoteShell(command)) => {
                     if hooks.as_ref().is_none_or(|worker| worker.try_send(command).is_err()) {
-                        if let Some(events) = &con.forwards { let _ = events.send(SshEvent::RemoteShell(aster_proto::remote_shell::Report::Error("remote operation unavailable".into()))); }
+                        if let Some(events) = &con.forwards { let _ = events.send(SshEvent::RemoteShell(aster_proto::remote_shell::Report::Error(aster_proto::remote_shell::Error::Unavailable))); }
                     }
                 }
                 Some(Input::Sftp(request)) => {
@@ -409,13 +409,13 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                 Some(Input::Close) | None => {
                     if let Some(files) = &files { files.cancel_all(); }
                     let _ = tx.close().await;
-                    return Ok(0);
+                    return Ok(Some(0));
                 }
             },
         }
     }
     if let Some(files) = &files { files.cancel_all(); }
-    Ok(code.unwrap_or(0))
+    Ok(if code.is_some() || conn.closed().await { code } else { Some(0) })
 }
 
 async fn request_x11(channel: &mut russh::Channel<client::Msg>, grants: &crate::x11::Grants, req: &Request, timeout_ms: u64, console: &Shared) -> Result<Option<Arc<crate::x11::X11>>, String> {

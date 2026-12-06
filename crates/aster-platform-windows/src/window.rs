@@ -95,7 +95,7 @@ impl FrameSync {
 }
 
 fn frame_style(frame: WindowFrame) -> WINDOW_STYLE {
-    if frame == WindowFrame::None { WS_POPUP | WS_THICKFRAME } else { WS_OVERLAPPEDWINDOW }
+    if frame == WindowFrame::None { WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX } else { WS_OVERLAPPEDWINDOW }
 }
 
 pub struct Win32Window {
@@ -534,7 +534,7 @@ impl Window for Win32Window {
     }
 
     fn can_draw(&self) -> bool {
-        crate::d3d::capture_path().is_some() || (self.is_visible() && self.sync.occluded.borrow().is_none())
+        crate::d3d::capture_path().is_some() || (!unsafe { IsIconic(self.hwnd()).as_bool() } && self.sync.occluded.borrow().is_none())
     }
 
     fn is_foreground(&self) -> bool {

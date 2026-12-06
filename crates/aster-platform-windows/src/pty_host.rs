@@ -100,12 +100,30 @@ fn disconnected(error: &io::Error) -> bool {
     matches!(error.raw_os_error().map(|code| code as u32), Some(code) if [ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED].iter().any(|e| e.0 == code))
 }
 
-struct PipeIo {
+pub(super) struct PipeIo {
+    timeout_ms: u32,
     pipe: Arc<OwnedHandle>,
     event: OwnedHandle,
 }
 
 impl PipeIo {
+    pub(super) fn timed(file: File, timeout_ms: u32) -> io::Result<Self> {
+        Ok(Self { pipe: Arc::new(file.into()), event: event()?, timeout_ms })
+    }
+
+    pub(super) fn accept(&self) -> io::Result<()> {
+        match self.transfer(INFINITE, |handle, state| unsafe { ConnectNamedPipe(handle, Some(state)) }) {
+            Err(e) if matches!(e.raw_os_error(), Some(code) if code == ERROR_PIPE_CONNECTED.0 as i32 || code == ERROR_NO_DATA.0 as i32) => Ok(()),
+            result => result.map(|_| ()),
+        }
+    }
+
+    fn read_timed(&self, ms: u32, bytes: &mut [u8]) -> io::Result<usize> {
+        match self.transfer(ms, |pipe, io| unsafe { ReadFile(pipe, Some(bytes), None, Some(io)) }) {
+            Err(error) if disconnected(&error) => Ok(0),
+            result => result,
+        }
+    }
     fn transfer(&self, ms: u32, start: impl FnOnce(HANDLE, &mut OVERLAPPED) -> windows::core::Result<()>) -> io::Result<usize> {
         let handle = raw(&self.pipe);
         unsafe { ResetEvent(raw(&self.event)) }.map_err(os_error)?;
@@ -132,16 +150,17 @@ struct PipeReader(PipeIo, Arc<AtomicBool>);
 impl Read for PipeReader {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let ms = if self.1.load(Ordering::Relaxed) { INFINITE } else { IO_TIMEOUT_MS };
-        match self.0.transfer(ms, |pipe, io| unsafe { ReadFile(pipe, Some(bytes), None, Some(io)) }) {
-            Err(error) if disconnected(&error) => Ok(0),
-            result => result,
-        }
+        self.0.read_timed(ms, bytes)
     }
+}
+
+impl Read for PipeIo {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> { self.read_timed(self.timeout_ms, bytes) }
 }
 
 impl Write for PipeIo {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.transfer(IO_TIMEOUT_MS, |pipe, io| unsafe { WriteFile(pipe, Some(bytes), None, Some(io)) })
+        self.transfer(self.timeout_ms, |pipe, io| unsafe { WriteFile(pipe, Some(bytes), None, Some(io)) })
     }
 
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
@@ -150,8 +169,8 @@ impl Write for PipeIo {
 fn connection(pipe: OwnedHandle, server: bool) -> io::Result<Connection> {
     let pipe = Arc::new(pipe);
     let streaming = Arc::new(AtomicBool::new(false));
-    let reader = PipeReader(PipeIo { pipe: pipe.clone(), event: event()? }, streaming.clone());
-    let writer = PipeIo { pipe: pipe.clone(), event: event()? };
+    let reader = PipeReader(PipeIo { pipe: pipe.clone(), event: event()?, timeout_ms: IO_TIMEOUT_MS }, streaming.clone());
+    let writer = PipeIo { pipe: pipe.clone(), event: event()?, timeout_ms: IO_TIMEOUT_MS };
     Ok(Connection::new(Box::new(reader), Box::new(writer), move || {
         streaming.store(true, Ordering::Relaxed);
         Ok(())

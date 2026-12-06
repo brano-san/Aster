@@ -4,6 +4,16 @@ use crate::notices::Toast;
 use crate::overlay::{OverlayKind, Pick};
 use crate::panes::PaneId;
 
+pub(crate) fn duration(ms: u64) -> String {
+    let sec = ms / 1000;
+    match sec {
+        0 => tf("{n} ms", &[("n", &ms.to_string())]),
+        1..60 => tf("{n} s", &[("n", &format!("{:.1}", ms as f64 / 1000.0))]),
+        60..3600 => tf("{m} min {s} s", &[("m", &(sec / 60).to_string()), ("s", &(sec % 60).to_string())]),
+        _ => tf("{h} h {m} min", &[("h", &(sec / 3600).to_string()), ("m", &(sec / 60 % 60).to_string())]),
+    }
+}
+
 impl App {
     pub(crate) fn marked_command_action(&mut self, action: crate::keymap::Action) {
         use crate::keymap::Action;
@@ -35,10 +45,9 @@ impl App {
             let preview = if entry.preview.is_empty() { t("No output").to_owned() } else { entry.preview };
             let hint = if let Some(code) = entry.status { format!("{} {code} · {preview}", t("Exit code")) } else { preview };
             let hint = if let Some(timing) = terminal.command_timing(entry.id).filter(|timing| timing.started != 0) {
-                let sec = timing.started % 86400;
-                let start = format!("{:02}:{:02}:{:02} UTC", sec / 3600, sec / 60 % 60, sec % 60);
-                let elapsed = tf("{n} ms", &[("n", &timing.duration_ms.to_string())]);
-                [Some(start.as_str()), Some(elapsed.as_str()), timing.cwd.as_deref(), Some(&hint)].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                let start = (self.local_hms)(timing.started).map(|[h, m, s]| format!("{h:02}:{m:02}:{s:02}"));
+                let elapsed = duration(timing.duration_ms);
+                [start.as_deref(), Some(elapsed.as_str()), timing.cwd.as_deref(), Some(&hint)].into_iter().flatten().collect::<Vec<_>>().join(" · ")
             } else { hint };
             Pick { label, hint, value: number, ..Pick::default() }
         }).collect()

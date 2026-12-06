@@ -3,12 +3,15 @@
 mod accessibility;
 mod animations;
 mod autostart;
+mod child_env;
 mod desktop;
 mod explorer;
 mod fonts;
 mod gl;
 pub mod config_lock;
 mod instance;
+mod keyboard_locks;
+mod wayland_locks;
 mod monitors;
 mod notifications;
 mod pty;
@@ -34,20 +37,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
-pub fn prepare_graphics(software: bool) {
-    const DRIVER: &str = "LIBGL_ALWAYS_SOFTWARE";
-    const PREVIOUS: &str = "ASTER_PREVIOUS_LIBGL_ALWAYS_SOFTWARE";
-    let previous = std::env::var_os(PREVIOUS);
-    if software {
-        if previous.is_none() {
-            std::env::set_var(PREVIOUS, std::env::var_os(DRIVER).unwrap_or_default());
-        }
-        std::env::set_var(DRIVER, "1");
-    } else if let Some(previous) = previous {
-        if previous.is_empty() { std::env::remove_var(DRIVER); } else { std::env::set_var(DRIVER, previous); }
-        std::env::remove_var(PREVIOUS);
-    }
-}
+pub use child_env::prepare_graphics;
 
 pub struct Linux;
 
@@ -68,6 +58,13 @@ impl Platform for Linux {
         }).unwrap_or_default()
     }
 
+    fn local_hms(epoch: u64) -> Option<[u16; 3]> {
+        let epoch = epoch.try_into().ok()?;
+        let mut result = std::mem::MaybeUninit::uninit();
+        let local = unsafe { libc::localtime_r(&epoch, result.as_mut_ptr()).as_ref()? };
+        Some([local.tm_hour as u16, local.tm_min as u16, local.tm_sec as u16])
+    }
+
     fn font_faces(family: &str) -> Vec<aster_platform::FontFace> {
         fonts::faces(family)
     }
@@ -85,6 +82,7 @@ impl Platform for Linux {
     }
 
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+        child_env::restore(command);
         command.spawn()
     }
 
@@ -177,14 +175,14 @@ impl Platform for Linux {
     }
 
     fn secret_get(key: &str) -> Option<String> {
-        let out = std::process::Command::new("secret-tool").args(["lookup", "service", "aster", "account", key]).stderr(std::process::Stdio::null()).output().ok()?;
+        let out = crate::child_env::command("secret-tool").args(["lookup", "service", "aster", "account", key]).stderr(std::process::Stdio::null()).output().ok()?;
         let value = String::from_utf8(out.stdout).ok()?;
         (out.status.success() && !value.is_empty()).then_some(value)
     }
 
     fn secret_set(key: &str, value: &str) -> bool {
         use std::io::Write;
-        let child = std::process::Command::new("secret-tool")
+        let child = crate::child_env::command("secret-tool")
             .args(["store", &format!("--label=Aster {key}"), "service", "aster", "account", key])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
@@ -196,7 +194,7 @@ impl Platform for Linux {
     }
 
     fn secret_delete(key: &str) {
-        let _ = std::process::Command::new("secret-tool").args(["clear", "service", "aster", "account", key]).stderr(std::process::Stdio::null()).status();
+        let _ = crate::child_env::command("secret-tool").args(["clear", "service", "aster", "account", key]).stderr(std::process::Stdio::null()).status();
     }
 
     fn can_elevate() -> bool {
@@ -250,7 +248,7 @@ impl Platform for Linux {
     fn open(target: &str) {
         let target = target.to_owned();
         let _ = std::thread::Builder::new().name("aster-open".into()).spawn(move || {
-            if let Err(e) = std::process::Command::new("xdg-open").arg(&target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
+            if let Err(e) = crate::child_env::command("xdg-open").arg(&target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
                 tracing::warn!("xdg-open {target}: {e}");
             }
         });
@@ -274,7 +272,7 @@ impl Renderer for LinuxRenderer {
         let display = window::display().ok_or_else(|| PlatformError::new(-1, "no display connection"))?;
         let device = GlDevice::new(display.display_handle().map_err(handle_error)?.as_raw())?;
         if software && !device.software {
-            return Err(PlatformError::new(-1, "the display driver did not provide a software renderer"));
+            tracing::warn!("software rendering was requested but the driver ignored it");
         }
         Ok(device)
     }

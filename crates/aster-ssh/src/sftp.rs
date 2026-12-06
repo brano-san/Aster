@@ -42,6 +42,9 @@ pub enum Request {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewError { RegularFile, Limit(u64), Remote(String) }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
     Listing { id: u64, path: String, entries: Vec<Entry> },
     LinkFile { id: u64, path: String },
@@ -49,7 +52,7 @@ pub enum Reply {
     Progress { id: u64, done: u64, total: u64 },
     Downloaded { id: u64, local: PathBuf },
     Collision { id: u64, local: PathBuf, replaceable: bool },
-    Viewed { remote: String, preview: bool, target: Option<u64>, result: Result<Vec<u8>, String> },
+    Viewed { remote: String, preview: bool, target: Option<u64>, result: Result<Vec<u8>, ViewError> },
     Uploaded { id: u64, remote: String },
     Changed { dir: String },
     Editing { id: u64, local: PathBuf },
@@ -60,7 +63,7 @@ pub enum Reply {
 impl Request {
     pub(crate) fn failure(&self, error: String) -> Reply {
         match self {
-            Self::View { remote, preview, target } => Reply::Viewed { remote: remote.clone(), preview: *preview, target: *target, result: Err(error) },
+            Self::View { remote, preview, target } => Reply::Viewed { remote: remote.clone(), preview: *preview, target: *target, result: Err(ViewError::Remote(error)) },
             Self::List { id, .. } | Self::OpenLink { id, .. } => Reply::NavigationFailed { id: *id, error },
             Self::Download { id, .. } | Self::Upload { id, .. } | Self::Edit { id, .. } | Self::Cancel { id } => Reply::Failed { id: Some(*id), error },
             _ => Reply::Failed { id: None, error },
@@ -277,7 +280,8 @@ impl Files {
             }
             Request::View { remote, preview, target } => {
                 let meta = s.metadata(remote).await.map_err(err)?;
-                if !meta.is_regular() { return Err(format!("{remote} is not a regular file")); }
+                let refusal = |error| Ok(Reply::Viewed { remote: remote.clone(), preview: *preview, target: *target, result: Err(error) });
+                if !meta.is_regular() { return refusal(ViewError::RegularFile); }
                 let mut file = s.open(remote).await.map_err(err)?;
                 let mut header = [0; 8];
                 let mut count = 0;
@@ -288,10 +292,10 @@ impl Files {
                 }
                 let image = header[..count].starts_with(b"\x89PNG\r\n\x1a\n") || header[..count].starts_with(&[0xff, 0xd8]);
                 let limit: u64 = match (preview, image) { (true, true) => 4 << 20, (true, false) => 256 << 10, (false, true) => 128 << 20, (false, false) => 8 << 20 };
-                if meta.size.is_some_and(|size| size > limit) { return Err(format!("{remote} exceeds {} KiB", limit >> 10)); }
+                if meta.size.is_some_and(|size| size > limit) { return refusal(ViewError::Limit(limit >> 10)); }
                 let mut bytes = header[..count].to_vec();
                 file.take(limit + 1 - count as u64).read_to_end(&mut bytes).await.map_err(|e| e.to_string())?;
-                if bytes.len() as u64 > limit { return Err(format!("{remote} exceeds {} KiB", limit >> 10)); }
+                if bytes.len() as u64 > limit { return refusal(ViewError::Limit(limit >> 10)); }
                 Ok(Reply::Viewed { remote: remote.clone(), preview: *preview, target: *target, result: Ok(bytes) })
             }
             Request::Download { id, remote, dir, choice } => {

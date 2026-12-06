@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_width::UnicodeWidthChar;
 
 pub(crate) struct HandlerWithMarks<'a> {
+    pub(crate) private: bool,
+    pub(crate) search: Option<&'a mut crate::search::Search>,
     pub(crate) term: &'a mut Term<Listener>,
     pub(crate) graphics: &'a mut crate::graphics::Graphics,
     pub(crate) archive: &'a mut crate::archive::Archive,
@@ -100,6 +102,9 @@ impl HandlerWithMarks<'_> {
 
     fn shift(&mut self, from: i32, delta: i32) {
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if !alt && from == 0 && delta < 0 {
+            if let Some(search) = &mut self.search { search.scrolled -= i64::from(delta); }
+        }
         self.graphics.shift(alt, from..self.region.end, delta, self.term.history_size());
         if self.tracking() {
             let region = from..self.region.end;
@@ -155,14 +160,14 @@ impl Handler for HandlerWithMarks<'_> {
             self.command_mark(mark, notify, cwd.as_deref());
         } else {
             if let Some(trace) = &mut self.inspection { trace.event(format!("title {}", crate::inspection::preview(title.as_deref().unwrap_or_default(), self.protected))); }
-            self.term.set_title(title);
+            self.term.set_title(if self.private { Some("<secret>".into()) } else { title });
         }
     }
 
     fn input(&mut self, c: char) {
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         let placed = self.graphics.placed(alt);
-        let scrolls = (placed || self.tracking() || self.archive.enabled()) && self.at_scroll_bottom() && self.term.mode().contains(TermMode::LINE_WRAP) && {
+        let scrolls = (placed || self.search.is_some() || self.tracking() || self.archive.enabled()) && self.at_scroll_bottom() && self.term.mode().contains(TermMode::LINE_WRAP) && {
             let cursor = &self.term.grid().cursor;
             let at_right = cursor.point.column == self.term.last_column();
             (cursor.input_needs_wrap && c.width().is_some_and(|width| width > 0))
@@ -171,6 +176,14 @@ impl Handler for HandlerWithMarks<'_> {
         if let Some(monitor) = &mut self.matched { monitor.dirty = true; }
         if scrolls { self.archive_scroll(self.region.start, 1); }
         self.term.input(c);
+        if self.private {
+            let grid = self.term.grid_mut();
+            let point = grid.cursor.point;
+            let end = point.column.0 + usize::from(grid.cursor.input_needs_wrap);
+            for column in end.saturating_sub(c.width().unwrap_or(1).max(1))..end {
+                grid[point.line][Column(column)].flags.insert(crate::protected_output::PRIVATE);
+            }
+        }
         if scrolls { self.shift(self.region.start, -1); }
         if placed {
             let cursor = &self.term.grid().cursor;
@@ -246,7 +259,7 @@ impl Handler for HandlerWithMarks<'_> {
         if matches!(mode, ClearMode::All | ClearMode::Saved) { self.graphics.clear(self.term.mode().contains(TermMode::ALT_SCREEN)); }
         let primary = self.tracking();
         let rows = self.term.screen_lines() as i32;
-        let scrolled = if (primary || self.archive.enabled()) && matches!(mode, ClearMode::All) {
+        let scrolled = if (!self.term.mode().contains(TermMode::ALT_SCREEN) && (primary || self.search.is_some() || self.archive.enabled())) && matches!(mode, ClearMode::All) {
             let grid = self.term.grid();
             let mut cells = grid.iter_from(Point::new(Line(rows - 1), Column(self.term.columns())));
             while let Some(cell) = cells.prev() {
@@ -260,6 +273,9 @@ impl Handler for HandlerWithMarks<'_> {
         self.archive_scroll(0, scrolled.max(0) as usize);
         if clears_history { self.archive.clear(); }
         self.term.clear_screen(mode);
+        if let Some(search) = &mut self.search {
+            if clears_history { search.reset_index(); } else { search.scrolled += i64::from(scrolled.max(0)); }
+        }
         if primary {
             self.marks.shift(0..rows, -scrolled, self.term.history_size(), rows);
             if clears_history { self.marks.retain_history(0, rows as usize); }
@@ -271,8 +287,8 @@ impl Handler for HandlerWithMarks<'_> {
         if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
         *self.rewind = Default::default();
         self.archive.clear();
-        self.graphics.clear(false);
-        self.graphics.clear(true);
+        self.graphics.reset();
+        if let Some(search) = &mut self.search { search.reset_index(); }
         self.term.reset_state();
         *self.keyboard = Default::default();
         self.marks.reset();
@@ -293,6 +309,7 @@ impl Handler for HandlerWithMarks<'_> {
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.term.set_private_mode(mode);
         if alt != self.term.mode().contains(TermMode::ALT_SCREEN) {
+            if let Some(search) = &mut self.search { search.reset_index(); }
             if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
         }
         self.column_mode(mode);
@@ -303,6 +320,7 @@ impl Handler for HandlerWithMarks<'_> {
         if let Some(trace) = &mut self.inspection { trace.event(format!("reset {mode:?}")); }
         self.term.unset_private_mode(mode);
         if old_alt && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            if let Some(search) = &mut self.search { search.reset_index(); }
             self.graphics.clear(true);
             *self.rewind = Default::default();
             if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }

@@ -3,6 +3,12 @@ use crate::i18n::{t, tf};
 use std::fmt::Write;
 use std::path::PathBuf;
 
+pub struct Loaded {
+    pub terminal: Box<aster_vt::Terminal>,
+    pub mismatch: bool,
+    pub fixture: bool,
+}
+
 pub enum Source {
     File { path: PathBuf, fixture: bool },
     Fixture(String),
@@ -19,11 +25,16 @@ pub fn escape(bytes: &[u8]) -> String {
             _ => { let _ = write!(text, "\\x{byte:02x}"); }
         }
     }
+    if text.ends_with(' ') {
+        let trailing = text.len() - text.trim_end_matches(' ').len();
+        text.truncate(text.len() - trailing);
+        for _ in 0..trailing { text.push_str("\\x20"); }
+    }
     text
 }
 
 fn unescape(text: &str) -> Option<Vec<u8>> {
-    let mut bytes = text.bytes();
+    let mut bytes = text.trim_end_matches(['\r', '\n', ' ', '\t']).bytes().filter(|b| !matches!(b, b'\r' | b'\n'));
     let mut output = Vec::new();
     while let Some(byte) = bytes.next() {
         output.push(match byte {
@@ -58,11 +69,13 @@ impl App {
         self.push(crate::app::Effect::LoadDebug { source, size, options: self.options() });
     }
 
-    pub fn debug_view_ready(&mut self, result: Result<Box<aster_vt::Terminal>, String>) {
+    pub fn debug_view_ready(&mut self, result: Result<Loaded, String>) {
         match result {
-            Ok(terminal) => {
+            Ok(Loaded { terminal, mismatch, fixture }) => {
                 self.open_viewer_tab(t("Terminal replay").to_owned(), "");
                 if let Some(viewer) = self.focused_pane().and_then(|id| self.panes.get_mut(&id)) {
+                    if mismatch { viewer.name = Some(t("Replay differs from the recorded screen").to_owned()); }
+                    viewer.fixed_grid = fixture;
                     viewer.size = terminal.size();
                     *viewer.terminal.lock() = *terminal;
                 }

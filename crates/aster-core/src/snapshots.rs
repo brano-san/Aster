@@ -62,7 +62,7 @@ impl App {
         let mut snapshot = WindowSnapshot { name: name.to_owned(), tabs: Vec::new(), windows: Vec::new() };
         if let Some(others) = others {
             for (i, app) in std::iter::once(self).chain(others).enumerate() {
-                let tabs = app.snapshot_tabs(app.all_tabs(), &format!("{base}/window-{i}"), &mut config);
+                let tabs = app.snapshot_tabs(app.tabs.iter(), &format!("{base}/window-{i}"), &mut config);
                 snapshot.windows.push(SnapshotWindow { tabs });
             }
         } else {
@@ -86,6 +86,7 @@ impl App {
         if self.config.read_only() { return self.warn_read_only_config(); }
         let name = snapshot.name.clone();
         let count = snapshot.tabs.len() + snapshot.windows.iter().map(|w| w.tabs.len()).sum::<usize>();
+        if count == 0 || name.trim().is_empty() { return; }
         match config.snapshots.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&name)) {
             Some(existing) => *existing = snapshot,
             None => config.snapshots.push(snapshot),

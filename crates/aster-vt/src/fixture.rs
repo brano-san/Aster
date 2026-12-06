@@ -250,14 +250,17 @@ impl Terminal {
         let recording = self.recording.as_ref().ok_or(FixtureError::Inactive)?;
         let steps = recording.steps.as_ref().ok_or(FixtureError::Limit)?;
         validate_size(self.size(), &self.options)?;
+        let mut steps = steps.clone();
+        let pending = self.diagnostic_tail();
+        if !pending.is_empty() { steps.push(Step::Output { data: pending }); }
         let fixture = Fixture {
             version: VERSION,
             initial_size: recording.size,
             initial_options: recording.options.clone(),
-            steps: steps.clone(),
             expected: if self.protected_output.is_some() {
-                Snapshot::new(&Fixture::replay_steps(recording.size, &recording.options, steps, Chunking::Captured))
+                Snapshot::new(&Fixture::replay_steps(recording.size, &recording.options, &steps, Chunking::Captured))
             } else { Snapshot::new(self) },
+            steps,
         };
         fixture.validate()?;
         Ok(fixture)
@@ -303,7 +306,12 @@ impl Fixture {
 
     pub fn verify_and_replay(&self, chunking: Chunking) -> Result<Terminal, FixtureError> {
         let terminal = self.replay(chunking);
-        let actual = Snapshot::new(&terminal);
+        self.verify_screen(&terminal)?;
+        Ok(terminal)
+    }
+
+    pub fn verify_screen(&self, terminal: &Terminal) -> Result<(), FixtureError> {
+        let actual = Snapshot::new(terminal);
         let expected = &self.expected;
         let mismatch = if actual.size != expected.size {
             "grid dimensions".into()
@@ -323,7 +331,7 @@ impl Fixture {
         } else if actual.commands != expected.commands || actual.integrated != expected.integrated {
             "shell integration or command history".into()
         } else {
-            return Ok(terminal);
+            return Ok(());
         };
         Err(FixtureError::Mismatch(mismatch))
     }
@@ -394,7 +402,7 @@ impl Fixture {
         Ok(())
     }
 
-    fn replay(&self, chunking: Chunking) -> Terminal {
+    pub fn replay(&self, chunking: Chunking) -> Terminal {
         Self::replay_steps(self.initial_size, &self.initial_options, &self.steps, chunking)
     }
 

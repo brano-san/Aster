@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 #[test]
 fn session_manager_preserves_detached_ids_and_requires_explicit_kill_confirmation() {
-    let mut a = App::new(Config::default(), vec![Profile::new("one", "Shell", "shell", &[])], true, None, Arc::new(|| {}));
+    let mut a = App::new(Config::default(), vec![Profile::new("one", "Shell", "shell", &[]), Profile::new("two", "Renamed", "other", &[])], true, None, Arc::new(|| {}));
     a.open_default_tab();
     a.run(Action::SessionManager);
     let req = a.take_effects().into_iter().find_map(|e| match e { Effect::ManagedSessions { request, kill: None } => Some(request), _ => None }).unwrap();
-    a.managed_sessions(req, Ok(vec![Detached { id: 64, title: "Shell".into(), cwd: "folder".into() }]));
+    a.managed_sessions(req, Ok(vec![Detached { id: 64, profile_id: Some("two".into()), title: "Shell".into(), cwd: "folder".into() }]));
     a.choose(OverlayKind::Sessions, "h:64".into());
     a.choose(OverlayKind::SessionActions, "kill".into());
     assert_eq!(a.overlay.as_ref().unwrap().kind, OverlayKind::KillSession);
@@ -20,6 +20,7 @@ fn session_manager_preserves_detached_ids_and_requires_explicit_kill_confirmatio
     a.choose(OverlayKind::Sessions, "h:64".into());
     a.choose(OverlayKind::SessionActions, "resume".into());
     let pane = a.focused_pane().unwrap();
+    assert_eq!(a.pane_profile_id(pane), Some("two"));
     assert_eq!(a.take_managed_resume(pane), Some(64));
     assert_eq!(a.take_managed_resume(pane), None);
     assert_eq!(a.panes[&pane].pending.as_ref().unwrap().cwd.as_deref(), Some("folder"));

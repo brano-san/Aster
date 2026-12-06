@@ -98,6 +98,8 @@ fn stacking_cycles_by_key_clicks_a_header_and_restores_the_expanded_pane() {
     a.run(Action::StackPanes);
     a.frame(&mut gfx, false);
     assert_eq!(a.layout.headers, [first]);
+    let expanded = a.layout.panes.iter().find(|p| p.0 == second).unwrap().1;
+    assert!(a.pane_terminal_rect(second, expanded).y > expanded.y);
     let key = Event::Key { key: Key::Down, mods: Mods { ctrl: true, alt: true, ..Mods::NONE }, pressed: true };
     a.on_event(key);
     assert_eq!(a.focused_pane(), Some(first));
@@ -130,6 +132,8 @@ fn overview_renders_live_grids_without_resizing_and_routes_selection_to_the_othe
     a.frame(&mut gfx, false);
     let cards = a.overview_cards().1;
     assert_eq!(cards.len(), 2);
+    assert!(cards.iter().all(|c| c.rect.w <= a.size.0 * 0.45 && c.rect.h < a.size.1));
+    assert!(crate::overview::preview_scale(cards[0].rect, cards[0].rect) < 1.0);
     assert!(cards[0].rect.right() <= cards[1].rect.x || cards[0].rect.bottom() <= cards[1].rect.y);
     assert_eq!(a.panes[&first].terminal.lock().size(), size);
     let key = |key| Event::Key { key, mods: Mods::NONE, pressed: true };
@@ -898,7 +902,16 @@ fn control_session_maps_windows_routes_input_and_releases_only_mapped_tabs_on_ex
     app.take_effects();
     let source = app.focused_pane().unwrap();
     let original = app.focused_terminal().unwrap();
-    for b in b"\x1bP1000p%session-changed $1 work\n%window-add @3\n%layout-change @3 abcd,80x24,0,0{40x24,0,0,4,39x24,41,0,5}\n%window-renamed @3 remote\n%output %4 hi\\041\n" { original.lock().feed(&[*b]); }
+    original.lock().feed(b"\x1bP1000p%session-changed $1 work\n%window-add @3\n");
+    app.woken();
+    assert_eq!(app.tabs.len(),1);
+    let list = app.take_effects().into_iter().find_map(|e| match e {
+        Effect::Write { bytes, .. } if bytes.starts_with(b"list-windows") => String::from_utf8(bytes).ok(),
+        _ => None,
+    }).unwrap();
+    let marker = list.split('\'').nth(1).unwrap().split_whitespace().next().unwrap();
+    let listing = format!("%begin 1 4 1\n{marker} @3 abcd,80x24,0,0{{40x24,0,0,4,39x24,41,0,5}} remote\n%end 1 4 1\n%output %4 hi\\041\n");
+    for &byte in listing.as_bytes() { original.lock().feed(&[byte]); }
     app.woken();
     assert_eq!(app.tabs.len(),2);
     assert_eq!(app.tabs[app.active].title.as_deref(),Some("remote"));
@@ -2450,4 +2463,133 @@ fn paste_path_quotes_for_the_active_shell_and_only_writes_to_its_pane() {
     let pane = app.focused_pane().unwrap();
     app.paste_path(r"C:\Work & Notes\a.txt");
     assert!(app.take_effects().into_iter().any(|effect| matches!(effect, Effect::Write { pane: target, bytes } if target == pane && bytes == br#""C:\Work & Notes\a.txt""#)));
+}
+
+#[test]
+fn printable_altgr_reaches_the_pane_under_disambiguation() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.on_event(Event::Focus(true));
+    a.frame(&mut gfx, false);
+    let native = |key, mods, pressed, character, text: &str| Event::NativeKey {
+        key: Key::Char(key), mods, pressed, details: crate::keyboard_protocol::KeyDetails { unmodified: Some(character), text: text.into(), ..Default::default() },
+    };
+    a.focused_terminal().unwrap().lock().feed(b"\x1b[>1u");
+    a.take_effects();
+    a.on_event(native('Q', Mods { alt: true, ctrl: true, ..Mods::NONE }, true, 'q', "@"));
+    a.on_event(Event::Char('@'));
+    assert_eq!(writes(&a.take_effects()), [b"@"]);
+}
+
+
+#[test]
+fn reported_letter_releases_after_control_is_up() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.on_event(Event::Focus(true));
+    a.frame(&mut gfx, false);
+    let native = |key, mods, pressed, character, text: &str| Event::NativeKey {
+        key: Key::Char(key), mods, pressed, details: crate::keyboard_protocol::KeyDetails { unmodified: Some(character), text: text.into(), ..Default::default() },
+    };
+    a.focused_terminal().unwrap().lock().feed(b"\x1b[>3u");
+    a.take_effects();
+    a.on_event(native('J', Mods { ctrl: true, ..Mods::NONE }, true, 'j', "\n"));
+    a.on_event(native('J', Mods::NONE, false, 'j', ""));
+    assert_eq!(writes(&a.take_effects()), [b"\x1b[106;5u".as_slice(), b"\x1b[106;1:3u"]);
+}
+
+
+#[test]
+fn plain_text_keys_report_release_with_only_the_event_flag() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.on_event(Event::Focus(true));
+    a.frame(&mut gfx, false);
+    let native = |key, mods, pressed, character, text: &str| Event::NativeKey {
+        key: Key::Char(key), mods, pressed, details: crate::keyboard_protocol::KeyDetails { unmodified: Some(character), text: text.into(), ..Default::default() },
+    };
+    a.focused_terminal().unwrap().lock().feed(b"\x1b[>2u");
+    a.take_effects();
+    a.on_event(native('J', Mods::NONE, true, 'j', "j"));
+    a.on_event(Event::Char('j'));
+    a.on_event(native('J', Mods::NONE, false, 'j', ""));
+    assert_eq!(writes(&a.take_effects()), [b"j".as_slice(), b"\x1b[106;1:3u"]);
+}
+
+
+#[test]
+fn fixture_view_preserves_its_grid_when_the_pane_resizes() {
+    let (mut a, mut gfx) = app();
+    let size = Size::new(12, 3);
+    let terminal = Terminal::new(size, Default::default(), Arc::new(|_| {}));
+    a.debug_view_ready(Ok(crate::debug_output::Loaded { terminal: Box::new(terminal), fixture: true, mismatch: false }));
+    for width in [1100, 360] {
+        a.set_viewport(width, 420, 1.0);
+        a.frame(&mut gfx, false);
+        assert_eq!(a.focused_terminal().unwrap().lock().size(), size);
+    }
+}
+
+
+#[test]
+fn command_history_duration_units_follow_the_elapsed_time() {
+    let duration = crate::command_output::duration;
+    assert_eq!([850, 12400, 185000, 3720000].map(duration), ["850 ms", "12.4 s", "3 min 5 s", "1 h 2 min"]);
+}
+
+#[test]
+fn routed_terminal_replies_do_not_become_multiplexer_input() {
+    let (mut app, _) = app();
+    app.open_default_tab();
+    let pane = app.focused_pane().unwrap();
+    let generation = app.panes[&pane].generation;
+    app.multiplexers.routes.insert(pane, (pane + 1, 2));
+    app.take_effects();
+    app.apply_terminal_event(pane, generation, VtEvent::Write(b"reply".to_vec()));
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+}
+
+#[test]
+fn multiplexer_mapping_requires_our_listing_and_obeys_the_window_limit() {
+    use aster_vt::multiplexer::{Event as Mux, Layout};
+    let (mut a, _) = app();
+    a.open_default_tab();
+    let source = a.focused_pane().unwrap();
+    a.mux_event(source, Mux::Enter);
+    let list = a.take_effects().into_iter().find_map(|e| match e {
+        Effect::Write { bytes, .. } if bytes.starts_with(b"list-windows") => String::from_utf8(bytes).ok(),
+        _ => None,
+    }).unwrap();
+    let nonce = list.split("ASTER:").nth(1).unwrap().split_whitespace().next().unwrap().parse::<u64>().unwrap();
+    a.mux_event(source, Mux::Tree(1, Layout::Pane(1)));
+    a.mux_event(source, Mux::Listed(nonce.wrapping_add(1), 1, Layout::Pane(1), "wrong".into()));
+    assert_eq!(a.tabs.len(), 1);
+    a.mux_event(source, Mux::Listed(nonce, 1, Layout::Pane(1), "valid".into()));
+    a.mux_event(source, Mux::ListEnd(Some(nonce), true));
+    for id in 2..40 { a.mux_event(source, Mux::Tree(id, Layout::Pane(id))); }
+    assert_eq!(a.tabs.len(), 33);
+    assert_eq!(a.multiplexers.routes.len(), 32);
+    a.take_effects();
+    a.mux_event(source, Mux::Session);
+    a.mux_event(source, Mux::Window(41));
+    a.mux_event(source, Mux::Listed(nonce, 2, Layout::Pane(2), "retained".into()));
+    a.mux_event(source, Mux::ListEnd(Some(nonce), true));
+    assert_eq!(a.multiplexers.routes.len(), 1);
+    assert_eq!(a.tabs.len(), 2);
+    assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Write {bytes,..} if bytes.starts_with(b"display-message"))).count(), 2);
+    a.mux_event(source, Mux::ListEnd(Some(nonce), false));
+    a.mux_event(source, Mux::Window(41));
+    assert!(!a.take_effects().is_empty());
+}
+
+#[test]
+fn persistent_ssh_reconnects_on_transport_loss_and_reports_missing_program() {
+    let (mut a, _) = app();
+    let mut profile = Profile { name: "Remote".into(), ssh: Some("user@host".into()), ..Default::default() };
+    profile.ssh_options.get_or_insert_with(Default::default).remote_session = Some(true);
+    a.open_tab(profile);
+    let pane = a.focused_pane().unwrap();
+    a.exited(pane, Some(127));
+    assert!(a.panes[&pane].reconnect_at.is_none());
+    assert!(a.panes[&pane].terminal.lock().debug_dump().contains("multiplexer is not installed"));
 }

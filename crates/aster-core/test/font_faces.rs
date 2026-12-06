@@ -16,6 +16,9 @@ fn ranges_parse_unicode_bounds_and_try_matching_families_in_config_order() {
 #[test]
 fn face_weights_are_sorted_and_include_a_missing_current_weight_once() {
     let faces = [700, 400, 400].map(|weight| FontFace { weight, style: 0, stretch: 5 });
-    assert_eq!(weights(&faces, 350), [(350, false), (400, true), (700, true)]);
-    assert_eq!(weights(&faces, 400), [(400, true), (700, true)]);
+    let mut faces = faces.to_vec();
+    faces.extend([FontFace { weight: 900, style: 2, stretch: 5 }, FontFace { weight: 600, style: 0, stretch: 3 }]);
+    assert_eq!(weights(&faces, 600, 3), [(600, true)]);
+    assert_eq!(weights(&faces, 350, 5), [(350, false), (400, true), (700, true)]);
+    assert_eq!(weights(&faces, 400, 5), [(400, true), (700, true)]);
 }

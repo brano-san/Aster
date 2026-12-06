@@ -17,6 +17,9 @@ pub(crate) struct ProfileProbe {
 
 impl App {
     pub(crate) fn pane_header(&self, pane: PaneId, rect: Rect) -> Rect {
+        if let Some((_, header)) = self.layout.stack_headers.iter().find(|(id, _)| *id == pane) {
+            return Rect::new(rect.x, rect.y, rect.w, header.h.min(rect.h));
+        }
         let shown = self.panes.get(&pane).is_some_and(|p| {
             self.config.appearance.pane_titles || self.running_macro.as_ref().is_some_and(|run| run.pane == Some(pane)) || (self.key_table.is_some() && self.tab_bar_hidden() && self.focused_pane() == Some(pane)) || self.inspectors.contains_key(&pane) || p.name.is_some() || self.can_rerun_task(pane) || self.pane_rename.as_ref().is_some_and(|edit| edit.pane == pane)
         });

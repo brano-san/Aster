@@ -8,6 +8,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 static EXTENSIONS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 const SECOND: u128 = 1_000_000_000;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExtensionStartup { Enabled, AwaitingAnswer, SafeMode }
+
+impl ExtensionStartup {
+    pub fn new(safe: bool, offer: bool) -> Self {
+        if safe { Self::SafeMode } else if offer { Self::AwaitingAnswer } else { Self::Enabled }
+    }
+
+    pub fn answer(self, yes: bool) -> Self {
+        if self != Self::AwaitingAnswer { self } else if yes { Self::SafeMode } else { Self::Enabled }
+    }
+}
+
 #[derive(Default)]
 pub struct Notice {
     pub report: Option<PathBuf>,
@@ -45,6 +58,12 @@ fn history(dir: &Path) -> io::Result<Notice> {
             starts.push(start);
         } else if let Some(stamp) = name.strip_prefix("crash-").and_then(|s| s.strip_suffix(".txt")).and_then(|s| s.parse::<u128>().ok()) {
             files.push((stamp, entry.path()));
+        }
+    }
+    files.sort_unstable_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
+    for (_, path) in files.drain(20.min(files.len())..) {
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != io::ErrorKind::NotFound { tracing::warn!(?path, %error, "could not prune crash report"); }
         }
     }
     starts.sort_unstable();

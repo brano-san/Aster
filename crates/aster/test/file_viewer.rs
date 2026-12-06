@@ -19,11 +19,12 @@ fn preview_accepts_latin1_and_rejects_binary_or_oversized_text() {
 fn viewer_decodes_png_by_content() {
     let mut bytes = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+        let mut encoder = png::Encoder::new(&mut bytes, 2048, 1);
         encoder.set_color(png::ColorType::Rgb);
-        encoder.write_header().unwrap().write_image_data(&[0, 0, 0, 255, 0, 0]).unwrap();
+        encoder.write_header().unwrap().write_image_data(&[0; 2048 * 3]).unwrap();
     }
     let document = decode(Path::new("picture"), bytes).unwrap();
     let Document::Image(bitmap) = &*document else { panic!() };
-    assert_eq!(bitmap.source_size, [2, 1]);
+    assert_eq!(bitmap.size, [2048, 1]);
+    assert_eq!(decode(Path::new("bad.png"), b"\x89PNG\r\n\x1a\n".to_vec()).unwrap_err(), FileError::Image);
 }

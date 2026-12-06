@@ -30,3 +30,11 @@ fn chunks_follow_characters_and_cancel_balances_the_paste_markers() {
     job.send(&mut sink).unwrap();
     assert_eq!(sink.writes, ["\x1b[200~", "aб", "\x1b[201~"]);
 }
+
+#[test]
+fn delayed_chunks_preserve_marks_variation_selectors_and_joined_emoji() {
+    let (job, _progress) = PasteJob::new("xA\u{301}👩\u{200d}🔬⚙\u{fe0f}z".into(), false, 2, Duration::ZERO);
+    let mut sink = Sink::default();
+    job.send(&mut sink).unwrap();
+    assert_eq!(sink.writes, ["x", "A\u{301}", "👩\u{200d}🔬", "⚙\u{fe0f}", "z"]);
+}

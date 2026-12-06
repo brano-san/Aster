@@ -39,7 +39,8 @@ fn rgb(mode: usize, a: usize, b: usize, c: usize) -> Option<[u8; 4]> {
     Some([r,g,b,255])
 }
 
-fn walk(data: &[u8], mut paint: impl FnMut(usize, usize, usize, u8, [u8; 4])) -> Option<[u32; 2]> {
+fn walk(data: &[u8], mut paint: impl FnMut(usize, usize, usize, u8, [u8; 4])) -> Option<([u32; 2], [u8; 4])> {
+    let mut background = None;
     let mut colors = [[0,0,0,255]; 256];
     for (slot, &v) in colors.iter_mut().zip(&PALETTE) { *slot = [(v >> 16) as u8,(v >> 8) as u8,v as u8,255]; }
     let (mut width, mut height, mut x, mut y, mut index, mut at) = (0usize,0usize,0usize,0usize,0usize,0usize);
@@ -62,6 +63,7 @@ fn walk(data: &[u8], mut paint: impl FnMut(usize, usize, usize, u8, [u8; 4])) ->
                 let end = x.checked_add(count)?;
                 if end > MAX_AXIS || y + 6 > MAX_AXIS { return None; }
                 budget = budget.checked_sub(count.checked_mul(bits.count_ones() as usize)?)?;
+                background.get_or_insert(colors[0]);
                 paint(x,y,count,bits,colors[index]);
                 x = end;
                 width = width.max(x);
@@ -71,14 +73,14 @@ fn walk(data: &[u8], mut paint: impl FnMut(usize, usize, usize, u8, [u8; 4])) ->
         }
         if width > MAX_AXIS || height > MAX_AXIS || width.saturating_mul(height) > PIXELS { return None; }
     }
-    (width > 0 && height > 0).then_some([width as u32, height as u32])
+    (width > 0 && height > 0).then_some(([width as u32, height as u32],background.unwrap_or(colors[0])))
 }
 
 pub fn decode(data: &[u8], transparent: bool) -> Option<Bitmap> {
-    let size = walk(data, |_,_,_,_,_| {})?;
+    let (size,background) = walk(data, |_,_,_,_,_| {})?;
     let [w,h] = size.map(|n| n as usize);
     let mut pixels = vec![0u8; w*h*4];
-    if !transparent { for p in pixels.chunks_exact_mut(4) { p[3] = 255; } }
+    if !transparent { for p in pixels.chunks_exact_mut(4) { p.copy_from_slice(&background); } }
     walk(data, |x,y,count,bits,color| {
         for bit in 0..6 {
             if bits & (1 << bit) == 0 { continue; }

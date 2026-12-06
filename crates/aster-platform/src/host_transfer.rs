@@ -54,6 +54,10 @@ impl Bundle {
             put(w,&session.replay,MAX_REPLAY.min(budget))?;
             budget -= session.replay.len();
         }
+        if self.sessions.iter().any(|s| s.info.profile_id.is_some()) {
+            w.write_all(b"P")?;
+            for session in &self.sessions { put(w, session.info.profile_id.as_deref().unwrap_or_default().as_bytes(), 16384)?; }
+        }
         Ok(())
     }
 
@@ -76,9 +80,14 @@ impl Bundle {
             let title = string(r,16384)?; let cwd = string(r,65536)?; let startup = string(r,65536)?;
             let replay = bytes(r,MAX_REPLAY.min(budget))?;
             budget -= replay.len();
-            sessions.push(Session { info: SessionInfo {id,pid,cols,rows,title,cwd},startup,replay });
+            sessions.push(Session { info: SessionInfo {id,pid,cols,rows,title,cwd,profile_id:None},startup,replay });
         }
-        if r.read(&mut [0u8;1])? != 0 { return Err(invalid()); }
+        let mut extension = [0];
+        if r.read(&mut extension)? != 0 {
+            if extension != *b"P" { return Err(invalid()); }
+            for session in &mut sessions { session.info.profile_id = Some(string(r, 16384)?).filter(|id| !id.is_empty()); }
+            if r.read(&mut extension)? != 0 { return Err(invalid()); }
+        }
         Ok(Self { next,token,sessions })
     }
 }

@@ -42,11 +42,18 @@ fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<Sender<Query>
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok()?;
     let (tx, rx) = channel();
     let spawned = std::thread::Builder::new().name("aster-instance".into()).spawn(move || {
+        let workers = wire::Workers::default();
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             if same_user(&stream).is_err() { continue; }
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-            let _ = wire::receive(stream, &tx, queries.as_ref(), &*wake);
+            let Some(slot) = workers.acquire() else { continue };
+            let timeout = Some(std::time::Duration::from_secs(30));
+            if stream.set_read_timeout(timeout).and_then(|_| stream.set_write_timeout(timeout)).is_err() { continue; }
+            let (tx, queries, wake) = (tx.clone(), queries.clone(), wake.clone());
+            let _ = std::thread::Builder::new().name("aster-instance-client".into()).spawn(move || {
+                let _slot = slot;
+                let _ = wire::receive(stream, &tx, queries.as_ref(), &*wake);
+            });
         }
     });
     spawned.ok().map(|_| rx)
@@ -55,7 +62,8 @@ fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<Sender<Query>
 pub fn query(message: &str) -> io::Result<String> {
     let mut stream = UnixStream::connect(path())?;
     same_user(&stream)?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(32)))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
     wire::write_request(&mut stream, message)?;
     stream.shutdown(std::net::Shutdown::Write)?;
     wire::read_reply(&mut stream)
@@ -63,7 +71,7 @@ pub fn query(message: &str) -> io::Result<String> {
 
 pub fn send(message: &str) -> bool {
     match UnixStream::connect(path()) {
-        Ok(mut stream) => stream.write_all(message.as_bytes()).and_then(|()| stream.flush()).is_ok(),
+        Ok(mut stream) => stream.set_write_timeout(Some(std::time::Duration::from_secs(30))).and_then(|_| stream.write_all(message.as_bytes())).and_then(|()| stream.flush()).is_ok(),
         Err(_) => false,
     }
 }

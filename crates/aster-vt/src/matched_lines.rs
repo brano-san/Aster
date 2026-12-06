@@ -49,6 +49,7 @@ pub(crate) fn logical_line(term: &Term<Listener>, at: i32) -> (i32, String) {
         for col in 0..line.line_length().0 {
             let cell = &line[Column(col)];
             if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
+            if crate::protected_output::masked(cell, &mut text) { continue; }
             text.push(cell.c);
             if let Some(extra) = cell.zerowidth() { text.extend(extra); }
         }

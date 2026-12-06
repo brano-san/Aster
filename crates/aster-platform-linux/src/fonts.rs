@@ -445,11 +445,10 @@ impl Fontconfig {
 static HINTING: AtomicBool = AtomicBool::new(false);
 
 pub fn faces(family: &str) -> Vec<aster_platform::FontFace> {
-    let output = if family.is_empty() || family == "monospace" {
-        std::process::Command::new("fc-match").args(["--format", "%{family[0]}", "--", "monospace"]).output().ok()
-    } else { None };
-    let family = output.as_ref().and_then(|o| std::str::from_utf8(&o.stdout).ok()).unwrap_or(family);
-    let Ok(list) = std::process::Command::new("fc-list").args(["--format", "%{family}\t%{weight}\t%{slant}\t%{width}\n", "--", family]).output() else { return Vec::new() };
+    let requested = if family.is_empty() { "monospace" } else { family };
+    let output = crate::child_env::command("fc-match").args(["--format", "%{family[0]}", "--", requested]).output().ok();
+    let family = output.as_ref().filter(|o| o.status.success()).and_then(|o| std::str::from_utf8(&o.stdout).ok()).filter(|s| !s.is_empty()).unwrap_or(requested);
+    let Ok(list) = crate::child_env::command("fc-list").args(["--format", "%{family}\t%{weight}\t%{slant}\t%{width}\n", "--", family]).output() else { return Vec::new() };
     String::from_utf8_lossy(&list.stdout).lines().filter_map(|line| {
         let mut fields = line.split('\t');
         if !fields.next()?.split(',').any(|name| name.trim().eq_ignore_ascii_case(family)) { return None; }
@@ -497,7 +496,7 @@ fn ini_value(text: &str, key: &str) -> Option<String> {
 }
 
 fn gsettings(args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("gsettings").arg("get").args(args).stderr(std::process::Stdio::null()).output().ok()?;
+    let out = crate::child_env::command("gsettings").arg("get").args(args).stderr(std::process::Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 

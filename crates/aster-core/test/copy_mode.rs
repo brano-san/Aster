@@ -173,3 +173,11 @@ fn selection_search_repeats_reverses_wraps_and_cancels() {
     chars(&mut a, "ny");
     assert_eq!(clipboard(&mut a), [".f"]);
 }
+
+#[test]
+fn percent_finds_the_next_bracket_on_the_cursor_line() {
+    let mut a = app("before (one)\r\nnext");
+    a.run(Action::CopyMode);
+    chars(&mut a, "g%");
+    assert_eq!(a.copy_mode.map(|m| (m.line, m.col)), Some((0, 11)));
+}

@@ -19,23 +19,42 @@ struct Group {
     output: Sender<(Shared,Vec<u8>)>,
     size: Option<(usize,usize)>,
     listing: bool,
+    token: u64,
+    verified: bool,
+    warned: bool,
+    queued: HashSet<u32>,
+    relist: bool,
+    found: Vec<(u32, Layout, String)>,
 }
 
 impl App {
     pub(crate) fn mux_source(&self,pane: PaneId) -> Option<PaneId> {
-        self.multiplexers.routes.get(&pane).map(|p| p.0).or_else(|| self.multiplexers.groups.contains_key(&pane).then_some(pane))
+        self.multiplexers.routes.get(&pane).map(|p| p.0).or_else(|| self.multiplexers.groups.get(&pane).is_some_and(|g| g.verified).then_some(pane))
     }
 
     pub(crate) fn mux_event(&mut self,source: PaneId,event: Event) {
         if event == Event::Enter {
-            if self.multiplexers.routes.contains_key(&source) || self.multiplexers.groups.contains_key(&source) { return; }
+            if self.multiplexers.routes.contains_key(&source) { return; }
+            if let Some(group) = self.multiplexers.groups.get_mut(&source) {
+                use std::hash::BuildHasher;
+                group.token = std::collections::hash_map::RandomState::new().hash_one(source);
+                group.listing = true;
+                group.verified = false;
+                group.found.clear();
+                group.queued.clear();
+                group.relist = false;
+                self.effects.push(Effect::Write {pane:source,bytes:multiplexer::list(group.token)});
+                return;
+            }
             let (output,rx) = channel::<(Shared,Vec<u8>)>();
             let wake = self.wake.clone();
             if std::thread::Builder::new().name("aster-control-output".into()).spawn(move || {
-                while let Ok((terminal,data)) = rx.recv() { terminal.lock().feed_session_output(&data); wake(); }
+                while let Ok((terminal,data)) = rx.recv() { aster_vt::Terminal::feed_shared(&terminal,&data,|_,_| {}); wake(); }
             }).is_err() { return; }
-            self.multiplexers.groups.insert(source,Group { windows: Default::default(),names: Default::default(),leaves: Default::default(),waiting: Default::default(),waiting_bytes:0,output,size:None,listing:true });
-            self.effects.push(Effect::Write {pane:source,bytes:multiplexer::LIST.to_vec()});
+            use std::hash::BuildHasher;
+            let token = std::collections::hash_map::RandomState::new().hash_one(source);
+            self.multiplexers.groups.insert(source,Group { windows: Default::default(),names: Default::default(),leaves: Default::default(),waiting: Default::default(),waiting_bytes:0,output,size:None,listing:true,token,verified:false,warned:false,queued:Default::default(),relist:false,found:Vec::new() });
+            self.effects.push(Effect::Write {pane:source,bytes:multiplexer::list(token)});
             return;
         }
         let Some(mut group) = self.multiplexers.groups.remove(&source) else { return };
@@ -50,8 +69,38 @@ impl App {
                 self.dirty = true;
                 return;
             }
+            Event::Listed(token,window,tree,name) if group.token == token && (group.listing || !group.verified) => {
+                group.listing = true;
+                if group.found.len() <= 32 { group.found.push((window,tree,name)); }
+            }
+            Event::ListEnd(token,success) if group.listing && (token == Some(group.token) || (!group.verified && token.is_none())) => {
+                group.listing = false;
+                let found = std::mem::take(&mut group.found);
+                if success && (group.verified || !found.is_empty()) {
+                    group.verified = true;
+                    let ids: HashSet<_> = found.iter().map(|f| f.0).collect();
+                    group.windows.retain(|id,key| {
+                        if ids.contains(id) { return true; }
+                        self.remove_mux_tab(*key);
+                        false
+                    });
+                    group.leaves.retain(|_,p| self.panes.contains_key(p));
+                    group.names.retain(|id,_| ids.contains(id));
+                    for (id,tree,name) in found {
+                        group.names.insert(id,name);
+                        self.mux_layout(source,&mut group,id,&tree);
+                    }
+                }
+                let again = std::mem::take(&mut group.relist) || group.queued.iter().any(|id| !group.windows.contains_key(id));
+                group.queued.clear();
+                if again && group.verified { self.mux_list(source,&mut group); }
+            }
+            Event::ListEnd(..) | Event::Listed(..) => {}
+            _ if !group.verified => {}
             Event::Window(_) | Event::Session => {
-                if !group.listing { self.effects.push(Effect::Write {pane:source,bytes:multiplexer::LIST.to_vec()}); group.listing = true; }
+                if !group.listing { self.mux_list(source,&mut group); }
+                else if let Event::Window(id) = event { if group.queued.len() < 32 { group.queued.insert(id); } }
+                else { group.relist = true; }
             }
             Event::Closed(window) => {
                 if let Some(key) = group.windows.remove(&window) { self.remove_mux_tab(key); }
@@ -67,8 +116,7 @@ impl App {
                 }
             }
             Event::Tree(window,tree) => {
-                group.listing = false;
-                if group.windows.len() < 256 || group.windows.contains_key(&window) { self.mux_layout(source,&mut group,window,&tree); }
+                self.mux_layout(source,&mut group,window,&tree);
             }
             Event::Output(remote,bytes) => {
                 if let Some(terminal) = group.leaves.get(&remote).and_then(|p| self.terminal(*p)) {
@@ -83,6 +131,13 @@ impl App {
         self.dirty = true;
     }
 
+    fn mux_list(&mut self, source: PaneId, group: &mut Group) {
+        group.listing = true;
+        let mut bytes = format!("display-message -p 'ASTER-LIST {}'\n",group.token).into_bytes();
+        bytes.extend(multiplexer::list(group.token));
+        self.effects.push(Effect::Write {pane:source,bytes});
+    }
+
     fn mux_layout(&mut self,source: PaneId,group: &mut Group,window: u32,tree: &Layout) {
         fn build(tree: &Layout, leaf: &mut impl FnMut(u32)->PaneId) -> Node {
             match tree {
@@ -93,7 +148,17 @@ impl App {
         fn distinct(tree: &Layout, seen: &mut HashSet<u32>) -> bool {
             match tree { Layout::Pane(id) => seen.insert(*id), Layout::Split {a,b,..} => distinct(a,seen) && distinct(b,seen) }
         }
-        if !distinct(tree,&mut HashSet::new()) { return; }
+        let mut members = HashSet::new();
+        if !distinct(tree,&mut members) { return; }
+        let existing = group.windows.get(&window).and_then(|key| self.all_tabs().find(|t| t.key == *key)).map(|t| t.root.panes()).unwrap_or_default();
+        let other = group.leaves.values().filter(|p| !existing.contains(p)).count();
+        if (!group.windows.contains_key(&window) && group.windows.len() >= 32) || other + members.len() > 64 {
+            if !group.warned {
+                self.toast(crate::i18n::t("Multiplexer window or pane limit reached").into(),crate::app::TOAST);
+                group.warned = true;
+            }
+            return;
+        }
         let title = group.names.get(&window).cloned().unwrap_or_else(|| crate::i18n::tf("Multiplexer window {id}",&[("id",&window.to_string())]));
         let root = build(tree,&mut |remote| {
             if let Some(&pane) = group.leaves.get(&remote).filter(|p| self.panes.contains_key(p)) { return pane; }

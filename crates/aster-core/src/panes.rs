@@ -48,6 +48,7 @@ pub struct Layout {
     pub panes: Vec<(PaneId, Rect)>,
     pub splitters: Vec<Splitter>,
     pub headers: Vec<PaneId>,
+    pub stack_headers: Vec<(PaneId, Rect)>,
 }
 
 impl Node {
@@ -167,21 +168,26 @@ impl Node {
     }
 
     pub fn layout(&self, r: Rect, gap: f32) -> Layout {
+        self.layout_scaled(r, gap, 1.0)
+    }
+
+    pub fn layout_scaled(&self, r: Rect, gap: f32, scale: f32) -> Layout {
         let mut out = Layout::default();
-        self.place(r, gap, &mut Vec::new(), &mut out);
+        self.place(r, gap, scale, &mut Vec::new(), &mut out);
         out
     }
 
-    fn place(&self, r: Rect, gap: f32, path: &mut Vec<bool>, out: &mut Layout) {
+    fn place(&self, r: Rect, gap: f32, scale: f32, path: &mut Vec<bool>, out: &mut Layout) {
         match self {
             Node::Leaf(id) => out.panes.push((*id, r)),
             Node::Split { expanded: Some(expanded), .. } => {
                 let panes = self.panes();
                 let expanded = if panes.contains(expanded) { *expanded } else { panes[0] };
-                let header = (26.0 * gap.max(1.0)).min(r.h / panes.len() as f32);
+                let header = (26.0 * scale).round().min(r.h / panes.len() as f32);
                 let mut y = r.y;
                 for pane in panes.iter().copied() {
                     let h = if pane == expanded { (r.h - header * (panes.len() - 1) as f32).max(0.0) } else { out.headers.push(pane); header };
+                    out.stack_headers.push((pane, Rect::new(r.x, y, r.w, header)));
                     out.panes.push((pane, Rect::new(r.x, y, r.w, h)));
                     y += h;
                 }
@@ -201,10 +207,10 @@ impl Node {
                 };
                 out.splitters.push(Splitter { rect: rs, axis: *axis, path: path.clone(), span: r });
                 path.push(false);
-                a.place(ra, gap, path, out);
+                a.place(ra, gap, scale, path, out);
                 path.pop();
                 path.push(true);
-                b.place(rb, gap, path, out);
+                b.place(rb, gap, scale, path, out);
                 path.pop();
             }
         }

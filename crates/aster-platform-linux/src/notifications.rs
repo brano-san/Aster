@@ -1,6 +1,6 @@
 use aster_core::notifications::Notification;
 use std::io;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 pub(crate) fn show(notification: &Notification) -> io::Result<bool> {
@@ -13,7 +13,7 @@ pub(crate) fn show(notification: &Notification) -> io::Result<bool> {
             _ => body.push(c),
         }
     }
-    let mut child = Command::new("notify-send")
+    let mut child = crate::child_env::command("notify-send")
         .args(["--app-name=Aster", "--wait", "--expire-time=12000"])
         .arg(format!("--action=default={}", notification.action))
         .arg("--")

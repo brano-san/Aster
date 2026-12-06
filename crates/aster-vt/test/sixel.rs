@@ -11,3 +11,10 @@ fn repeats_registers_transparency_and_multiple_bands() {
     assert_eq!(at(0,7), [255,0,0,255]);
     assert!(decode(b"!99999999~", false).is_none());
 }
+
+#[test]
+fn opaque_gaps_use_register_zero_at_the_first_raster_column() {
+    let image = decode(b"#0;2;0;100;0#1;2;100;0;0@#0;2;0;0;100?",false).unwrap();
+    assert_eq!(&image.rgba[..8], &[255,0,0,255,0,255,0,255]);
+    assert_eq!(&decode(b"#0;2;0;100;0?",true).unwrap().rgba[..4], &[0;4]);
+}

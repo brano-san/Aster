@@ -10,3 +10,9 @@ fn escaped_output_round_trips_every_byte_and_literal_escape_looking_text() {
         assert_eq!(unescape(invalid), None);
     }
 }
+
+#[test]
+fn pasted_output_accepts_wrapped_escape_sequences_and_trailing_whitespace() {
+    assert_eq!(unescape("ab\r\n\\x1\nb\\n \t\r\n").unwrap(), b"ab\x1b\n");
+    assert_eq!(unescape(&escape(b"keep  ")).unwrap(), b"keep  ");
+}

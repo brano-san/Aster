@@ -5,6 +5,37 @@ use crate::panes::PaneId;
 use aster_gfx::render::Rect;
 use std::path::PathBuf;
 
+#[derive(Debug)]
+pub enum DiffError {
+    Stderr,
+    Limit,
+    Path,
+    Status,
+    Original,
+    Cwd,
+    Exit(String),
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for DiffError {
+    fn from(error: std::io::Error) -> Self { Self::Io(error) }
+}
+
+impl DiffError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Stderr => t("Could not read Git diagnostics").into(),
+            Self::Limit => t("Git output exceeds 8 MiB").into(),
+            Self::Path => t("Invalid repository path").into(),
+            Self::Status => t("Invalid Git status data").into(),
+            Self::Original => t("Missing original path").into(),
+            Self::Cwd => t("Working directory unavailable").into(),
+            Self::Exit(reason) => tf("Git command failed: {reason}", &[("reason", reason)]),
+            Self::Io(error) => error.to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Target { pub cwd: Option<PathBuf>, pub pid: Option<u32>, pub fallback: Option<PathBuf> }
 

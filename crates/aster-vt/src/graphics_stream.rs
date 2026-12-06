@@ -4,7 +4,7 @@ const LIMIT: usize = 48 * 1024 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind { Sixel, Inline, Apc }
 
-pub(crate) enum Part<'a> { Text(&'a [u8]), Image(Kind, &'a [u8], &'a [u8]), Query(u8), Control(crate::multiplexer::Event) }
+pub(crate) enum Part<'a> { Text(&'a [u8]), Image(Kind, &'a [u8], Vec<u8>), Query(u8), Control(crate::multiplexer::Event) }
 
 #[derive(Default)]
 pub(crate) struct Stream {
@@ -17,6 +17,13 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+    pub(crate) fn next_image_boundary(&self, bytes: &[u8]) -> usize {
+        if self.image.is_none() && self.prefix.is_empty() && !bytes.contains(&ESC) { return bytes.len(); }
+        bytes.iter().enumerate().find(|&(i, &b)| b == 7 || b == b'\\' && (i == 0 && self.escaped || i > 0 && bytes[i - 1] == ESC)).map_or(bytes.len(), |(i, _)| i + 1)
+    }
+
+    pub(crate) fn in_control_mode(&self) -> bool { self.control.is_some() }
+
     pub(crate) fn feed(&mut self, mut bytes: &[u8], enabled: bool, multiplexer: bool, mut emit: impl FnMut(Part<'_>)) {
         while !bytes.is_empty() {
             if let Some(reader) = &mut self.control {
@@ -39,7 +46,7 @@ impl Stream {
                 if b == ESC { continue; }
                 let complete = (was_escaped && b == b'\\') || (kind == Kind::Inline && b == 7);
                 if complete || was_escaped || matches!(b, 24 | 26) {
-                    if complete && enabled && !self.dropped { emit(Part::Image(kind, &self.prefix, &self.data)); }
+                    if complete && enabled && !self.dropped { emit(Part::Image(kind, &self.prefix, std::mem::take(&mut self.data))); }
                     self.image = None;
                     self.prefix.clear();
                     self.data = Vec::new();

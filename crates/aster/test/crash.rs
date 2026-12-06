@@ -37,3 +37,25 @@ fn panic_report_child() {
     begin(Path::new(&dir), |p| File::create_new(p)).unwrap();
     panic!("fixture panic");
 }
+
+#[test]
+fn extension_startup_waits_for_an_explicit_recovery_decision() {
+    let pending = ExtensionStartup::new(false, true);
+    assert_eq!(pending, ExtensionStartup::AwaitingAnswer);
+    assert_eq!(pending.answer(true), ExtensionStartup::SafeMode);
+    assert_eq!(pending.answer(false), ExtensionStartup::Enabled);
+    assert_eq!(ExtensionStartup::new(true, true).answer(false), ExtensionStartup::SafeMode);
+}
+
+
+#[test]
+fn startup_keeps_twenty_newest_numeric_crash_reports() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp").join(format!("prune-{}-{}", std::process::id(), timestamp()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in 1..=24 { File::create(dir.join(format!("crash-{n}.txt"))).unwrap(); }
+    File::create(dir.join("crash-notes.txt")).unwrap();
+    assert_eq!(history(&dir).unwrap().report, Some(dir.join("crash-24.txt")));
+    for n in 1..=24 { assert_eq!(dir.join(format!("crash-{n}.txt")).exists(), n > 4); }
+    assert!(dir.join("crash-notes.txt").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}

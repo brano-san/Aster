@@ -67,9 +67,9 @@ enum StoreEvent {
     LocalSessionInfo(WindowId, PaneId, Result<aster_core::session_info::SystemInfo, String>),
     CrashClipboard(WindowId, Result<String, String>),
     ManagedSessions(WindowId, u64, Result<Vec<aster_core::session_manager::Detached>, String>),
-    DebugViewer(WindowId, Result<Box<aster_vt::Terminal>, String>),
+    DebugViewer(WindowId, Result<aster_core::debug_output::Loaded, String>),
     SchemeFiles(WindowId, Vec<(String, Result<String, String>)>),
-    WorkspaceRoot(WindowId, PaneId, String, String),
+    WorkspaceRoot(WindowId, PaneId, String, Option<String>),
     GitStatus(WindowId, PaneId, String, Option<aster_core::git_status::GitInfo>),
     Extensions(crate::extensions::Event),
     Launcher(Option<WindowId>, std::io::Result<bool>),
@@ -129,6 +129,7 @@ struct AccessPrompt {
 
 pub struct Handler<P: Platform> {
     extensions: crate::extensions::Host,
+    offered_grants: std::rc::Rc<std::cell::RefCell<Vec<aster_core::extensions::Grant>>>,
     installed_extensions: Arc<aster_core::extensions::Snapshot>,
     desktop: crate::desktop::Worker,
     launcher_installed: Option<bool>,
@@ -182,6 +183,7 @@ pub struct Handler<P: Platform> {
     applied: Option<(String, Option<DockSpec>)>,
     window_prefs_dirty: bool,
     pub(crate) crash: Option<crate::crash::Notice>,
+    extension_startup: crate::crash::ExtensionStartup,
     queries: Option<std::sync::mpsc::Receiver<aster_platform::instance::Query>>,
     requests: Option<std::sync::mpsc::Receiver<String>>,
     delegated_requests: Option<std::sync::mpsc::Receiver<String>>,
@@ -299,7 +301,7 @@ fn load_session<P: Platform>() -> SessionState {
 }
 
 impl<P: Platform> Handler<P> {
-    pub fn new(config: Config, waker: <P::Windows as WindowSystem>::Waker, encrypted: bool, first_run: bool) -> std::io::Result<(Self, Workers)> {
+    pub fn new(config: Config, waker: <P::Windows as WindowSystem>::Waker, encrypted: bool, first_run: bool, extension_startup: crate::crash::ExtensionStartup) -> std::io::Result<(Self, Workers)> {
         let mut profiles = P::shells();
         let ssh = P::ssh_command().or_else(|| (config.ssh.client == SshClient::Native).then(|| "ssh".to_owned()));
         if let Some(cmd) = &ssh {
@@ -387,7 +389,7 @@ impl<P: Platform> Handler<P> {
         let extension_events = store_events.clone();
         let root = config_path.as_deref().and_then(std::path::Path::parent).map(|path| path.join("extensions"));
         let (extensions, extension_worker) = crate::extensions::Host::start::<P>(root, move |event| extension_events.post(StoreEvent::Extensions(event)))?;
-        let handler = Self { history_jobs, search_requests, extensions, installed_extensions: Default::default(), desktop, launcher_installed, default_terminal: Default::default(), shell_integration, start_menu_shortcut: false, installation: P::installation_state(), installation_quit: false, font_families: None, software_rendering: config.appearance.software_rendering, config, restart_baseline, profiles, base_profiles, profile_files, waker, device: None, windows: HashMap::new(), pane_ids: Arc::new(1.into()), transfer_ids: Arc::new(1.into()), sessions: HashMap::new(), serials: HashMap::new(), exits, remotes: HashMap::new(), file_tx, file_rx, note_tx, note_rx, local_spawns, exit_tx, config_path, config_access, config_startup, startup_config: None, config_watch, config_stamp: None, settings_revision: 0, raw_save_pending: false, secrets, vault_view, vault_access: HashMap::new(), store_events, store_rx, ssh, pending, window_content: VecDeque::new(), first_run, session_saved: false, checkpoint: None, applied: None, window_prefs_dirty: false, crash: None, queries: None, requests: None, delegated_requests: None, deferred_requests: Vec::new(), startup: None, last_focused: None, recent, recent_folders, jump_list: None, sync, sync_view: Default::default(), sync_requested: None, updates, update_window: None, restarting: false, restart_preparing: false };
+        let handler = Self { history_jobs, search_requests, extensions, offered_grants: Default::default(), installed_extensions: Default::default(), desktop, launcher_installed, default_terminal: Default::default(), shell_integration, start_menu_shortcut: false, installation: P::installation_state(), installation_quit: false, font_families: None, software_rendering: config.appearance.software_rendering, config, restart_baseline, profiles, base_profiles, profile_files, waker, device: None, windows: HashMap::new(), pane_ids: Arc::new(1.into()), transfer_ids: Arc::new(1.into()), sessions: HashMap::new(), serials: HashMap::new(), exits, remotes: HashMap::new(), file_tx, file_rx, note_tx, note_rx, local_spawns, exit_tx, config_path, config_access, config_startup, startup_config: None, config_watch, config_stamp: None, settings_revision: 0, raw_save_pending: false, secrets, vault_view, vault_access: HashMap::new(), store_events, store_rx, ssh, pending, window_content: VecDeque::new(), first_run, session_saved: false, checkpoint: None, applied: None, window_prefs_dirty: false, crash: None, extension_startup, queries: None, requests: None, delegated_requests: None, deferred_requests: Vec::new(), startup: None, last_focused: None, recent, recent_folders, jump_list: None, sync, sync_view: Default::default(), sync_requested: None, updates, update_window: None, restarting: false, restart_preparing: false };
         if !encrypted {
             handler.scan_extensions(&handler.config);
             handler.update_launcher(&handler.config, None);
@@ -413,7 +415,7 @@ impl<P: Platform> Handler<P> {
     }
 
     fn scan_extensions(&self, config: &Config) {
-        if crate::safe_mode() {
+        if self.extension_startup != crate::crash::ExtensionStartup::Enabled {
             return;
         }
         let language = aster_core::i18n::resolve(&config.appearance.language, &P::ui_language());
@@ -464,7 +466,7 @@ impl<P: Platform> Handler<P> {
                                 let mut matching = panes.into_iter().filter(|(w, p)| window.is_none_or(|id| id == *w) && p.id == pane);
                                 match (matching.next(), matching.next()) {
                                     (Some((_, p)), None) => Ok(p.text(lines)),
-                                    (None, _) => Err("unknown pane id".into()),
+                                    (None, _) => Err("pane not found".into()),
                                     _ => Err("ambiguous pane id, use WINDOW:PANE from pane list".into()),
                                 }
                             }
@@ -872,7 +874,9 @@ impl<P: Platform> Handler<P> {
             if !state.app.animations() {
                 state.quake.advance(window, false, state.app.clock());
             }
-            if state.app.needs_redraw() && window.can_draw() {
+            let drawable = window.can_draw();
+            state.flow.set_drawable(drawable);
+            if state.app.needs_redraw() && drawable {
                 window.request_redraw();
             }
         }
@@ -964,6 +968,7 @@ impl<P: Platform> Handler<P> {
                     return;
                 }
                 let previous = app.and_then(|app| app.pane_host_id(pane));
+                let profile_id = app.and_then(|app| app.pane_profile_id(pane)).map(str::to_owned);
                 let title = app.and_then(|app| app.pane_profile_name(pane)).unwrap_or(&launch.command).to_owned();
                 let req = SpawnRequest {
                     command: launch.command,
@@ -974,7 +979,7 @@ impl<P: Platform> Handler<P> {
                     cols: launch.cols,
                     rows: launch.rows,
                 };
-                let request = crate::local_spawn::Request { key: (id, pane), request: req, terminal, delegation: launch.delegation, stream: launch.stream, elevated: launch.elevated, clear, hosted, previous, title, managed };
+                let request = crate::local_spawn::Request { key: (id, pane), request: req, terminal, delegation: launch.delegation, stream: launch.stream, elevated: launch.elevated, clear, hosted, previous, title, profile_id, managed };
                 let waker = self.waker.clone();
                 if let Err(error) = self.local_spawns.launch::<P>(request, move || waker.wake()) {
                     tracing::error!("local spawn worker: {error}");
@@ -1115,7 +1120,7 @@ impl<P: Platform> Handler<P> {
             Effect::SetSyncToken { url, token } => {
                 let events = self.store_events.clone();
                 std::thread::spawn(move || {
-                    let result = crate::https_sync::set_token::<P>(&url, token);
+                    let result = crate::https_sync::set_token::<P>(&url, token).map_err(|issue| issue.message());
                     events.post(StoreEvent::SyncToken(id, url, result));
                 });
             }
@@ -1123,8 +1128,10 @@ impl<P: Platform> Handler<P> {
             Effect::Restart => self.request_restart(id),
             Effect::Open(target) => P::open(&target),
             Effect::CrashSafeMode(safe) => {
-                crate::SAFE_MODE.store(safe, std::sync::atomic::Ordering::Relaxed);
+                if self.extension_startup != crate::crash::ExtensionStartup::AwaitingAnswer { return; }
+                self.extension_startup = self.extension_startup.answer(safe);
                 if safe {
+                    crate::SAFE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
                     if let Some(s) = self.windows.get_mut(&id) { s.app.notify_safe_mode(); }
                 } else if self.config_startup != ConfigStartup::Prompt { self.scan_extensions(&self.config); }
             }
@@ -1151,7 +1158,7 @@ impl<P: Platform> Handler<P> {
                 let events = self.store_events.clone();
                 let job = std::thread::Builder::new().name("aster-session-manager".into()).spawn(move || {
                     let result = crate::pty_host::manage::<P>(kill).map(|sessions| sessions.into_iter().map(|s| aster_core::session_manager::Detached {
-                        id: s.id, title: s.title, cwd: s.cwd,
+                        id: s.id, title: s.title, profile_id: s.profile_id, cwd: s.cwd,
                     }).collect()).map_err(|e| e.to_string());
                     events.post(StoreEvent::ManagedSessions(id, request, result));
                 });
@@ -1165,12 +1172,12 @@ impl<P: Platform> Handler<P> {
             }
             Effect::ReadGit { pane, version, job } => {
                 let events = self.store_events.clone();
-                std::thread::spawn(move || events.post(StoreEvent::GitDiff(id, pane, version, crate::git_diff::run::<P>(job))));
+                std::thread::spawn(move || events.post(StoreEvent::GitDiff(id, pane, version, crate::git_diff::run::<P>(job).map_err(|e| e.message()))));
             }
             Effect::ViewFile { path, target } => {
                 let events = self.store_events.clone();
                 std::thread::spawn(move || {
-                    let result = crate::file_viewer::local(&path);
+                    let result = crate::file_viewer::local(&path).map_err(|e| e.message());
                     events.post(StoreEvent::FileViewer(id, aster_core::file_viewer::Source::Local(path), result, None, target));
                 });
             }
@@ -1182,7 +1189,7 @@ impl<P: Platform> Handler<P> {
                         .or(initial_cwd);
                     if viewer {
                         if let Some((path, location)) = crate::output_path::local_target(&target, cwd.as_deref()).filter(|(p, _)| p.is_file()) {
-                            let result = crate::file_viewer::local(&path);
+                            let result = crate::file_viewer::local(&path).map_err(|e| e.message());
                             events.post(StoreEvent::FileViewer(id, aster_core::file_viewer::Source::Local(path), result, location.map(|l| l.line as usize), None));
                             return;
                         }
@@ -1402,7 +1409,7 @@ impl<P: Platform> Handler<P> {
             }
             Effect::RemoteShell { pane, command } => {
                 if !self.remotes.get(&(id, pane)).is_some_and(|input| input.send(aster_ssh::console::Input::RemoteShell(command)).is_ok()) {
-                    if let Some(w) = self.windows.get_mut(&id) { w.app.ssh_event(pane, aster_proto::ssh::SshEvent::RemoteShell(aster_proto::remote_shell::Report::Error(aster_core::i18n::t("the connection is closed").into()))); }
+                    if let Some(w) = self.windows.get_mut(&id) { w.app.ssh_event(pane, aster_proto::ssh::SshEvent::RemoteShell(aster_proto::remote_shell::Report::Error(aster_proto::remote_shell::Error::Closed))); }
                 }
             }
             Effect::SshHostKey { pane, answer } => {
@@ -1426,10 +1433,11 @@ impl<P: Platform> Handler<P> {
                 self.window_content.push_back(WindowContent::Pane(id, pane));
                 window.open_window(WindowOptions { frame: self.config.appearance.window_frame, title: "Aster".into(), placement, dark: window.is_dark_mode(), visible: true });
             }
-            Effect::WorkspaceRoot(pane, dir) => {
+            Effect::WorkspaceRoot(pane, dir, pid) => {
                 let events = self.store_events.clone();
                 std::thread::spawn(move || {
-                    if let Some(root) = crate::git_info::root::<P>(&dir) {
+                    if let Some(dir) = dir.or_else(|| pid.and_then(P::process_cwd)) {
+                        let root = crate::git_info::root::<P>(&dir);
                         events.post(StoreEvent::WorkspaceRoot(id, pane, dir, root));
                     }
                 });
@@ -1838,7 +1846,10 @@ impl<P: Platform> Handler<P> {
                     }
                 }
                 StoreEvent::WorkspaceRoot(id, pane, dir, root) => {
-                    if let Some(state) = self.windows.get_mut(&id) { state.app.workspace_root_resolved(pane, &dir, &root); }
+                    if let Some(state) = self.windows.get_mut(&id) {
+                        state.app.workspace_folder_found(pane, &dir);
+                        if let Some(root) = root { state.app.workspace_root_resolved(pane, &dir, &root); }
+                    }
                 }
                 StoreEvent::GitStatus(id, pane, dir, info) => {
                     if let Some(state) = self.windows.get_mut(&id) {
@@ -2336,6 +2347,8 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         let flow = crate::session::OutputFlow::new(move || waker.wake());
         text.set_font_waker(flow.wake.clone());
         let mut app = App::new(self.config.clone(), self.profiles.clone(), window.is_dark_mode(), home, flow.wake.clone());
+        app.local_hms = P::local_hms;
+        app.offered_grants = self.offered_grants.clone();
         if crate::safe_mode() {
             app.notify_safe_mode();
         }
@@ -2411,7 +2424,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
 
     fn event(&mut self, window: &Win<P>, event: Event) {
         if matches!(event, Event::AccessibilityRefresh) {
-            if let Some(state) = self.windows.get(&window.id()).filter(|_| window.accessibility_active()) {
+            if let Some(state) = self.windows.get_mut(&window.id()).filter(|_| window.accessibility_active()) {
                 window.update_accessibility(state.app.accessibility_tree());
                 window.request_redraw();
             }
@@ -2471,8 +2484,11 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
     }
 
     fn redraw(&mut self, window: &Win<P>) {
-        if !window.can_draw() { return; }
         let id = window.id();
+        if !window.can_draw() {
+            if let Some(state) = self.windows.get(&id) { state.flow.set_drawable(false); }
+            return;
+        }
         if !self.windows.contains_key(&id) {
             return;
         }

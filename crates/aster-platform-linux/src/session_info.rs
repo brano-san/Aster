@@ -13,7 +13,7 @@ fn parse(os: String, cpu: &str, memory: &str, uptime: &str) -> io::Result<System
     let bytes = |key| value(memory, key).and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)).ok_or_else(invalid);
     let uptime_seconds = uptime.split_whitespace().next().and_then(|s| s.split('.').next()?.parse::<u64>().ok()).ok_or_else(invalid)?;
     Ok(SystemInfo { os, cpu: name.to_owned(), cores: if cores == 0 { std::thread::available_parallelism()?.get() } else { cores },
-        total_bytes: bytes("MemTotal")?, free_bytes: bytes("MemFree")?, uptime_seconds })
+        total_bytes: bytes("MemTotal")?, free_bytes: bytes("MemAvailable").or_else(|_| bytes("MemFree"))?, uptime_seconds })
 }
 
 pub(crate) fn collect() -> io::Result<SystemInfo> {

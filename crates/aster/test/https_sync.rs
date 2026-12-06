@@ -20,3 +20,9 @@ fn conditional_updates_report_the_current_etag_after_a_precondition_failure() {
     }, "new", None).unwrap().as_deref(), Some("\"created\""));
     assert!(etag(&vec![("etag".into(), "W/\"weak\"".into())]).is_none());
 }
+
+#[test]
+fn sync_rejections_keep_their_kind_until_display() {
+    assert!(matches!(read(&|_, _, _| Ok((200, vec![], vec![255]))), Err(Issue::Encoding)));
+    assert!(matches!(read(&|_, _, _| Ok((403, vec![], vec![]))), Err(Issue::Http(403))));
+}

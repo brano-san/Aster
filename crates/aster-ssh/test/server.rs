@@ -172,7 +172,7 @@ impl server::Handler for Server {
 
     async fn exec_request(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
-        if data == b"sh -c 'uname -a; uptime; free -h 2>/dev/null; df -h . 2>/dev/null'" {
+        if data == b"sh -c 'uname -a; uptime; free -h 2>/dev/null; df -h . 2>/dev/null; exit 0'" {
             session.data(channel, &b"system information\n"[..])?;
             session.exit_status_request(channel, 0)?;
             session.close(channel)?;
@@ -293,7 +293,7 @@ impl Pane {
     }
 
     pub fn exit(&self) -> u32 {
-        self.conn.exit.recv_timeout(Duration::from_secs(10)).unwrap()
+        self.conn.exit.recv_timeout(Duration::from_secs(10)).unwrap().unwrap_or(crate::client::FAILED)
     }
 }
 

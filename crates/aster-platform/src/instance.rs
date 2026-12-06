@@ -4,6 +4,23 @@ use std::time::Duration;
 
 const LIMIT: usize = 1 << 20;
 
+#[derive(Default)]
+pub struct Workers(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+pub struct Slot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Workers {
+    pub fn acquire(&self) -> Option<Slot> {
+        use std::sync::atomic::Ordering;
+        self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 8).then_some(n + 1)).ok()?;
+        Some(Slot(self.0.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) { self.0.fetch_sub(1, std::sync::atomic::Ordering::Release); }
+}
+
 pub struct Query {
     pub request: String,
     pub reply: Sender<Result<String, String>>,

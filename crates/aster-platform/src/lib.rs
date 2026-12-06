@@ -256,6 +256,7 @@ pub trait Platform: 'static {
     type Renderer: Renderer<Window = <Self::Windows as WindowSystem>::Window>;
     type Text: TextBackend;
     fn text() -> Result<Self::Text, PlatformError>;
+    fn local_hms(epoch: u64) -> Option<[u16; 3]>;
     fn font_faces(family: &str) -> Vec<FontFace>;
     fn font_families(monospace: bool) -> Vec<String>;
     fn shells() -> Vec<Profile>;

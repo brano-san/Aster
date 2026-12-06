@@ -28,6 +28,9 @@ fn files_sent_by_the_remote_side_land_in_the_downloads_folder() {
         SendFile { name: "dir/report.bin".into(), modified: 0, source: Box::new(body.clone()) },
         SendFile { name: "empty.txt".into(), modified: 0, source: Box::new(Vec::new()) },
     ]);
+    let Destination::File(reservation, reserved_file) = Target::reserve(&downloads, "report.bin", Collision::KeepBoth).unwrap() else { panic!() };
+    drop(reserved_file);
+    std::fs::rename(downloads.join("report.bin"), downloads.join("moved.bin")).unwrap();
     let mut t = Transfer::new(downloads.clone());
     let start = [b"sending\r\n".to_vec(), hex_header(Header::new(ZRQINIT, [0; 4]))].concat();
     let out = t.input(&start);
@@ -54,7 +57,9 @@ fn files_sent_by_the_remote_side_land_in_the_downloads_folder() {
         }
     }
     assert!(!t.active() && remote.finished(), "{}", text(&shown));
-    assert_eq!(std::fs::read(downloads.join("report.bin")).unwrap(), body);
+    assert_eq!(std::fs::read(downloads.join("report (1).bin")).unwrap(), body);
+    assert!(!downloads.join("report.bin").exists());
+    drop(reservation);
     assert_eq!(std::fs::read(downloads.join("empty.txt")).unwrap(), b"");
     let log = text(&shown);
     assert!(log.contains("Saved report.bin") && log.contains("Transfer complete"), "{log}");

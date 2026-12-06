@@ -164,6 +164,13 @@ fn tab_badge_style(s: f32) -> FontStyle {
     FontStyle::new(FontFamily::Ui, (8.5 * s).round(), true)
 }
 
+fn stack_title_start<B: TextBackend>(g: &mut Gfx<B>, area: Rect, profile: &crate::profile::Profile, s: f32) -> f32 {
+    let (badge, tint) = crate::picker::badge(profile);
+    let mark = Rect::new(area.x + 7.0 * s, area.y + (area.h - 16.0 * s) * 0.5, (g.measure(&badge, tab_badge_style(s)) + 8.0 * s).round(), 16.0 * s);
+    draw_tab_badge(g, mark, &badge, tint, s);
+    mark.right() + 8.0 * s
+}
+
 fn draw_tab_badge<B: TextBackend>(g: &mut Gfx<B>, r: Rect, label: &str, tint: u32, s: f32) {
     g.dl.round_rect(r, Color::rgb(tint), (3.0 * s).round());
     centered(g, r, label, tab_badge_style(s), Color::rgb(0xFFFFFF));
@@ -326,7 +333,7 @@ impl App {
         let layout = match self.tabs.get(self.active) {
             Some(tab) => match tab.zoomed {
                 Some(z) => crate::panes::Layout { panes: vec![(z, content)], ..Default::default() },
-                None => tab.root.layout(content, gap),
+                None => tab.root.layout_scaled(content, gap, s),
             },
             None => crate::panes::Layout::default(),
         };
@@ -361,7 +368,6 @@ impl App {
             };
             if layout.headers.contains(id) {
                 if let Some(size) = self.panes.get(id).filter(|p| p.pending.is_some()).map(|p| p.size) { self.prepare_pane(*id, size, m); }
-                self.draw_stack_header(g, *id, visual);
                 continue;
             }
             let pane_from = g.dl.instances.len();
@@ -436,6 +442,9 @@ impl App {
                 g.dl.confine(pane_from, visual);
             }
         }
+        for &id in &layout.headers {
+            self.draw_stack_header(g, id, self.pane_motion.pane(id, now));
+        }
         for sp in &layout.splitters {
             g.dl.rect(self.pane_motion.splitter(&sp.path, now), theme.divider);
         }
@@ -492,6 +501,7 @@ impl App {
         self.draw_paste_editor(g);
         self.draw_close(g);
         self.draw_tab_toast(g, now);
+        self.draw_workspace_offer(g, now);
         self.draw_crash_notice(g);
         self.draw_window_vault(g, content);
         g.dl.confine(dialogs, content);
@@ -607,7 +617,7 @@ impl App {
                 let rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
                 let grid = pane_inner_with(self.pane_terminal_rect(card.pane, rect), s, &self.config.terminal);
                 let source = Rect::new(0.0, 0.0, m.w * size.cols as f32 + rect.w - grid.w, m.h * size.rows as f32 + rect.h - grid.h);
-                let scale = (area.w / source.w).min(area.h / source.h).max(0.0);
+                let scale = crate::overview::preview_scale(area, source);
                 let origin = (area.x + (area.w - scale * source.w) * 0.5, area.y + (area.h - scale * source.h) * 0.5);
                 let from = g.dl.instances.len();
                 g.dl.rect(source, theme.background);
@@ -624,14 +634,10 @@ impl App {
         let Some(p) = self.panes.get(&id) else { return };
         let s = self.ui();
         let theme = self.theme;
-        let (badge, tint) = crate::picker::badge(&p.profile);
-        let style = tab_badge_style(s);
         let ui = FontStyle::new(FontFamily::Ui, 12.0 * s, false);
         g.dl.set_clip(Some(area));
         g.dl.rect(area, if area.contains(self.mouse.0, self.mouse.1) { theme.button_hover } else { theme.surface });
-        let mark = Rect::new(area.x + 7.0 * s, area.y + (area.h - 16.0 * s) * 0.5, (g.measure(&badge, style) + 8.0 * s).round(), 16.0 * s);
-        draw_tab_badge(g, mark, &badge, tint, s);
-        let x = mark.right() + 8.0 * s;
+        let x = stack_title_start(g, area, &p.profile, s);
         let y = baseline(g, area, ui);
         g.text(x, y, p.name.as_ref().or(p.title.as_ref()).unwrap_or(&p.profile.name), ui, theme.text, (area.right() - x - 5.0 * s).max(0.0));
         g.dl.rect(Rect::new(area.x, area.bottom() - s, area.w, s), theme.divider);
@@ -1185,7 +1191,7 @@ impl App {
             if !pane.queued.is_empty() {
                 self.effects.push(Effect::Write { pane: id, bytes: std::mem::take(&mut pane.queued) });
             }
-        } else if pane.size != size {
+        } else if !pane.fixed_grid && pane.size != size {
             {
                 let mut t = pane.terminal.lock();
                 t.resize(size);
@@ -1209,7 +1215,7 @@ impl App {
                 continue;
             }
             let Some(tab) = self.all_tabs().find(|t| t.root.contains(id)) else { continue };
-            if let Some((_, rect)) = tab.root.layout(content, gap).panes.into_iter().find(|(p, _)| *p == id) {
+            if let Some((_, rect)) = tab.root.layout_scaled(content, gap, s).panes.into_iter().find(|(p, _)| *p == id) {
                 let inner = pane_inner_with(self.pane_terminal_rect(id, rect), s, &self.config.terminal);
                 let size = Size::new((inner.w / m.w).floor().max(2.0) as usize, (inner.h / m.h).floor().max(1.0) as usize);
                 self.prepare_pane(id, size, m);
@@ -1710,7 +1716,7 @@ impl App {
             self.set_ime_area(caret);
         } else {
             let title = pane.name.as_deref().or(pane.title.as_deref()).unwrap_or(&pane.profile.name);
-            let mut x = x;
+            let mut x = if self.layout.stack_headers.iter().any(|(pane, _)| *pane == id) { stack_title_start(g, header, &pane.profile, s) } else { x };
             if busy && right - x >= 15.0 * s {
                 let area = Rect::new(x, header.y, 12.0 * s, header.h);
                 draw_busy_spinner(&mut g.dl, &mut self.busy, area, s, theme.accent);
@@ -2352,6 +2358,23 @@ impl App {
         }
     }
 
+    fn draw_workspace_offer<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: std::time::Instant) {
+        let s = self.ui();
+        let content = self.chrome.content;
+        let Some(offer) = self.workspace_offers.front_mut() else { return };
+        let text = tf("Create workspace «{name}»", &[("name", &offer.name)]);
+        let font = FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false);
+        let width = (g.measure(&text, font) + 28.0 * s).min((content.w - 24.0 * s).max(0.0));
+        let rect = Rect::new(content.x + (content.w - width) / 2.0, content.bottom() - 46.0 * s, width, 32.0 * s).snap();
+        offer.button = rect;
+        let first = offer.until.is_none();
+        offer.until.get_or_insert(now + std::time::Duration::from_secs(12));
+        g.dl.round_rect(rect, self.theme.overlay, 8.0 * s);
+        g.dl.outline(rect, self.theme.overlay_border, 8.0 * s, s.max(1.0));
+        centered(g, rect, &text, font, self.theme.accent);
+        if first { self.schedule_timer(); }
+    }
+
     fn draw_tab_toast<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: std::time::Instant) {
         let layer = Layer::Toast;
         let toast = self.tab_toast.as_ref();
@@ -2382,8 +2405,7 @@ impl App {
             label.x += spinner_space;
             label.w -= spinner_space;
         }
-        centered(g, label, text, ui, if toast.workspace.is_some() { theme.accent } else { theme.text });
-        if let Some(toast) = self.tab_toast.as_mut() { toast.button = r; }
+        centered(g, label, text, ui, theme.text);
         g.dl.pop_in(from, opening, (r.x + r.w / 2.0, r.y + r.h / 2.0));
         g.dl.fade(from, alpha);
         self.layers.save(&g.dl, layer, from);

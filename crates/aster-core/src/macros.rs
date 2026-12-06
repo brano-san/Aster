@@ -18,6 +18,7 @@ pub struct Macro {
 #[serde(untagged, deny_unknown_fields)]
 pub enum MacroStep {
     Simple(String),
+    Action { action: String, #[serde(rename = "timeout-ms", default, skip_serializing_if = "Option::is_none")] timeout: Option<u64> },
     Output { #[serde(rename = "wait-output")] pattern: String, #[serde(rename = "timeout-ms", default, skip_serializing_if = "Option::is_none")] timeout: Option<u64> },
     Prompt { #[serde(rename = "wait-prompt")] enabled: bool, #[serde(rename = "timeout-ms", default, skip_serializing_if = "Option::is_none")] timeout: Option<u64> },
     Confirm { confirm: String },
@@ -27,12 +28,13 @@ impl From<&str> for MacroStep { fn from(value: &str) -> Self { Self::Simple(valu
 
 impl MacroStep {
     pub(crate) fn text(&self) -> &str {
-        match self { Self::Simple(s) | Self::Output { pattern: s, .. } | Self::Confirm { confirm: s } => s, Self::Prompt { .. } => "" }
+        match self { Self::Simple(s) | Self::Action { action: s, .. } | Self::Output { pattern: s, .. } | Self::Confirm { confirm: s } => s, Self::Prompt { .. } => "" }
     }
 
     pub(crate) fn substitute(&self, replace: impl FnOnce(&str) -> String) -> Self {
         match self {
             Self::Simple(s) => Self::Simple(replace(s)),
+            Self::Action { action, timeout } => Self::Action { action: replace(action), timeout: *timeout },
             Self::Output { pattern, timeout } => Self::Output { pattern: replace(pattern), timeout: *timeout },
             Self::Confirm { confirm } => Self::Confirm { confirm: replace(confirm) },
             step => step.clone(),
@@ -42,7 +44,7 @@ impl MacroStep {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    Action(Action),
+    Action(Action, u64),
     Text(String),
     Output(String, u64),
     Prompt(u64),
@@ -51,8 +53,9 @@ pub(crate) enum Step {
 
 pub(crate) fn parse_steps(steps: &[MacroStep]) -> Result<Vec<Step>, String> {
     steps.iter().map(|step| {
-        let step = match step {
-            MacroStep::Simple(step) => step,
+        let (step, timeout) = match step {
+            MacroStep::Simple(step) => (step, 30_000),
+            MacroStep::Action { action, timeout } => (action, timeout.unwrap_or(30_000)),
             MacroStep::Output { pattern, timeout } => {
                 regex::bytes::Regex::new(pattern).map_err(|e| tf("Invalid macro wait pattern: {error}", &[("error", &e.to_string())]))?;
                 return Ok(Step::Output(pattern.clone(), timeout.unwrap_or(30_000)));
@@ -67,7 +70,7 @@ pub(crate) fn parse_steps(steps: &[MacroStep]) -> Result<Vec<Step>, String> {
             let id = step.trim();
             match Action::from_id(id) {
                 Some(Action::RunMacro(_)) => Err(tf("Macros cannot run other macros: {step}", &[("step", id)])),
-                Some(action) => Ok(Step::Action(action)),
+                Some(action) => Ok(Step::Action(action, timeout)),
                 None => Err(tf("Unknown command in macro: {step}", &[("step", id)])),
             }
         }

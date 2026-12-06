@@ -118,7 +118,7 @@ pub enum Effect {
     Restart,
     Open(String),
     OpenText { name: String, text: String },
-    WorkspaceRoot(PaneId, String),
+    WorkspaceRoot(PaneId, Option<String>, Option<u32>),
     ListPaneWindows(PaneId),
     MovePaneWindow { pane: PaneId, target: Option<u64>, point: Option<(i32, i32)> },
     GitStatus { pane: PaneId, dir: String },
@@ -206,6 +206,7 @@ fn effective_background_blur(appearance: &crate::config::Appearance) -> f32 {
 pub(crate) struct Pane {
     pub terminal: Shared,
     pub(crate) row_cache: crate::row_cache::Cache,
+    pub(crate) fixed_grid: bool,
     pub(crate) route: EventRoute,
     pub source_profile: Profile,
     pub highlight_rules: Vec<crate::highlights::Rule>,
@@ -217,6 +218,7 @@ pub(crate) struct Pane {
     pub retry_launch: Option<Box<Launch>>,
     pub task_launch: Option<Box<Launch>>,
     pub task_paused: bool,
+    pub(crate) workspace_cwd_probed: bool,
     pub(crate) disconnected: bool,
     pub ssh_connecting: bool,
     reconnect_at: Option<Instant>,
@@ -294,6 +296,7 @@ pub(crate) struct Metrics {
 }
 
 pub struct App {
+    pub local_hms: fn(u64) -> Option<[u16; 3]>,
     pub(crate) font_plan: std::sync::Arc<aster_gfx::font_plan::FontPlan>,
     pub(crate) config: Config,
     pub(crate) restart_baseline: crate::settings::RestartSettings,
@@ -326,7 +329,7 @@ pub struct App {
     system_dark: bool,
     system_animations: bool,
     pub(crate) effects: Vec<Effect>,
-    pub(crate) offered_grants: Vec<crate::extensions::Grant>,
+    pub offered_grants: std::rc::Rc<std::cell::RefCell<Vec<crate::extensions::Grant>>>,
     pub(crate) extensions: std::sync::Arc<crate::extensions::Snapshot>,
     pub(crate) dirty: bool,
     pub(crate) motion: bool,
@@ -423,6 +426,7 @@ pub struct App {
     pub(crate) crash: crate::crash_notice::Notice,
     pub(crate) manager: crate::session_manager::Manager,
     pub(crate) file_viewers: BTreeMap<PaneId, crate::file_viewer::Viewer>,
+    pub(crate) document_cache: crate::accessibility::DocumentCache,
     pub(crate) announcer: crate::accessibility::Announcer,
     pub(crate) running_macro: Option<crate::macro_runner::Running>,
     pub(crate) inspectors: BTreeMap<PaneId, crate::inspector::Inspector>,
@@ -444,6 +448,7 @@ pub struct App {
     frame_override: Option<crate::config::WindowFrame>,
     pub(crate) tab_bar_override: Option<bool>,
     fullscreen: bool,
+    pub(crate) workspace_offers: std::collections::VecDeque<crate::workspaces::WorkspaceOffer>,
     pub(crate) tab_toast: Option<crate::notices::Toast>,
     pub(crate) update_notice: Option<crate::update::UpdateNotice>,
     pub(crate) font_faces: Option<(String, Option<Vec<crate::font_faces::FontFace>>)>,
@@ -522,7 +527,7 @@ impl App {
             system_animations: true,
             effects: Vec::new(),
             extensions: Default::default(),
-            offered_grants: Vec::new(),
+            offered_grants: Default::default(),
             dirty: true,
             motion: false,
             layers: crate::layers::Layers::default(),
@@ -605,6 +610,7 @@ impl App {
             viewer_reads: Default::default(),
             restored_file_connections: Vec::new(),
             waiting_file_views: BTreeMap::new(),
+            document_cache: Default::default(),
             announcer: Default::default(),
             running_macro: None,
             inspectors: BTreeMap::new(),
@@ -626,6 +632,8 @@ impl App {
             frame_override: None,
             tab_bar_override: None,
             fullscreen: false,
+            workspace_offers: Default::default(),
+            local_hms: |_| None,
             tab_toast: None,
             update_notice: None,
             font_faces: None,
@@ -1157,7 +1165,7 @@ impl App {
         terminal.lock().record_completed_commands(self.config.terminal.command_history && !profile.private && !profile.viewer);
         terminal.lock().watch_lines(crate::highlights::watcher(&self.highlight_rules, &highlight_rules, &profile.id));
         if let Some(error) = errors.first() { self.highlight_notice(error); }
-        self.panes.insert(id, Pane { terminal, row_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, disconnected: false, ssh_connecting: false, reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes.insert(id, Pane { terminal, fixed_grid: false, row_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
         id
     }
 
@@ -2307,9 +2315,11 @@ impl App {
             return self.choose_import(&value);
         }
         if kind == OverlayKind::AllWindowsSnapshotName {
+            let name = value.trim();
+            if name.is_empty() { return; }
             if self.config.read_only() { return self.warn_read_only_config(); }
             self.overlay = None;
-            self.push(Effect::SaveAllWindowsSnapshot(value));
+            self.push(Effect::SaveAllWindowsSnapshot(name.to_owned()));
             return;
         }
         if kind == OverlayKind::SnapshotName {
@@ -2391,7 +2401,7 @@ impl App {
     }
 
     pub(crate) fn close_overlay(&mut self) {
-        if self.overlay.as_ref().is_some_and(|o| o.kind == OverlayKind::CrashRecovery) { return self.choose_crash_action("yes"); }
+        if self.overlay.as_ref().is_some_and(|o| o.kind == OverlayKind::CrashRecovery) { return self.choose_crash_action("no"); }
         if self.overlay.as_ref().is_some_and(|o| matches!(o.kind, OverlayKind::SessionActions | OverlayKind::KillSession)) { return self.open_overlay(OverlayKind::Sessions); }
         if let Some(OverlayKind::DownloadCollision(id)) = self.overlay.as_ref().map(|o| o.kind) { return self.choose_download_conflict(id, "cancel"); }
         if self.overlay.as_ref().is_some_and(|o| o.kind == OverlayKind::MacroConfirm) { return self.answer_macro(false); }
@@ -2537,6 +2547,7 @@ impl App {
             self.dirty = true;
         }
         self.timer_due = None;
+        if self.document_cache.due.is_some_and(|due| now >= due) { self.document_cache.due = None; self.dirty = true; }
         self.dirty |= self.rewind.is_some();
         self.sync_chord_hint();
         self.dirty |= self.chord_hint.reveal(now);
@@ -2548,6 +2559,7 @@ impl App {
         self.offer_crash_recovery();
         self.offer_extension_grant();
         self.update_announcer(now);
+        self.expire_workspace_offers(now);
         self.refresh_inspectors(now);
         self.update_pane_status(now);
         self.poll_foreground_programs(now);
@@ -2665,7 +2677,12 @@ impl App {
 
     pub fn on_event(&mut self, event: Event) {
         match event {
-            Event::NativeKey { key, mods, pressed, details } => {
+            Event::NativeKey { key, mut mods, pressed, details } => {
+                if pressed && mods.ctrl && mods.alt && details.functional.is_none() && !details.text.is_empty()
+                    && details.text.chars().all(|c| !c.is_control()) && self.mode().intersects(TermMode::KITTY_KEYBOARD_PROTOCOL) {
+                    mods.ctrl = false;
+                    mods.alt = false;
+                }
                 self.key_details = details;
                 self.handle(Event::Key { key, mods, pressed });
                 self.key_details = Default::default();
@@ -3155,10 +3172,13 @@ impl App {
 
     fn protocol_press(&mut self, key: Key, mods: Mods) -> bool {
         let mode = self.mode();
-        let Some(encoded) = crate::keyboard_protocol::encode(key, mods, mode, &self.key_details, false) else { return false };
+        let encoded = crate::keyboard_protocol::encode(key, mods, mode, &self.key_details, false);
+        let text_key = matches!(key, Key::Char(_) | Key::Other | Key::Space) && !self.key_details.text.is_empty();
+        if encoded.is_none() && !text_key { return false; }
         if let Some(pane) = self.focused_pane().filter(|_| mode.contains(TermMode::REPORT_EVENT_TYPES)) {
             self.reported_keys.insert((key, self.key_details.functional), pane);
         }
+        let Some(encoded) = encoded else { return false };
         self.protocol_chars = if encoded.swallows_char { self.key_details.text.chars().count().max(1) } else { 0 };
         self.swallow_char = false;
         self.write_focused(encoded.bytes);
@@ -4037,7 +4057,7 @@ impl App {
         match ev {
                 VtEvent::Control(event) => self.mux_event(pane,event),
                 VtEvent::Write(bytes) => {
-                    self.effects.push(Effect::Write { pane, bytes });
+                    if !self.multiplexers.routes.contains_key(&pane) { self.effects.push(Effect::Write { pane, bytes }); }
                 }
                 VtEvent::Title(t) => {
                     if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.profile.keep_tab_title != Some(true)) {
@@ -4084,15 +4104,17 @@ impl App {
         p.pid = None;
         self.offers.remove(&pane);
         self.prompts.remove(&pane);
-        let persistent = p.profile.ssh.is_some() && p.profile.ssh_options.as_ref().and_then(|o| o.remote_session) == Some(true) && code != Some(0);
-        match if persistent { ExitDecision::Reconnect } else { p.profile.exit_decision(code) } {
+        let persistent = p.profile.ssh.is_some() && p.profile.ssh_options.as_ref().and_then(|o| o.remote_session) == Some(true);
+        let link_lost = persistent && code.is_none();
+        let decision = p.profile.exit_decision(code);
+        match if link_lost { ExitDecision::Reconnect } else if persistent && (code == Some(127) || decision == ExitDecision::Reconnect) { ExitDecision::Keep } else { decision } {
             ExitDecision::Close => self.close_pane(pane),
             ExitDecision::Reconnect if p.retry_launch.is_some() => {
                 let cwd = p.retry_launch.as_ref().and_then(|launch| launch.cwd.clone());
                 p.generation += 1;
                 let sink = Self::terminal_sink(p.route.clone(), pane, p.generation);
                 let mut terminal = p.terminal.lock().next_session(options, sink, cwd);
-                let notice = if persistent { crate::i18n::t("Link lost — reconnecting, programs keep running on the server") } else { crate::i18n::t("[Reconnecting in 1 second. Press any key to cancel.]") };
+                let notice = if link_lost { crate::i18n::t("Link lost — reconnecting, programs keep running on the server") } else { crate::i18n::t("[Reconnecting in 1 second. Press any key to cancel.]") };
                 terminal.feed(format!("\r\n\x1b[0;2m{notice}\x1b[0m\r\n").as_bytes());
                 p.terminal = Arc::new(FairMutex::new(terminal));
                 p.title = None;
@@ -4101,6 +4123,7 @@ impl App {
             }
             _ => {
                 let notice = match (p.task_launch.is_some(), code) {
+                    (_, Some(127)) if persistent => crate::i18n::t("The multiplexer is not installed on the server").to_owned(),
                     (true, Some(c)) => crate::i18n::tf("[Process exited with code {code}. Enter to rerun, S to open shell here.]", &[("code", &c.to_string())]),
                     (true, None) => crate::i18n::t("[Process exited. Enter to rerun, S to open shell here.]").to_owned(),
                     (false, Some(c)) => crate::i18n::tf("[Process exited with code {code}. Press any key to close.]", &[("code", &c.to_string())]),
@@ -4192,12 +4215,14 @@ impl App {
         let next = [
             self.blinking().then(|| self.blink.deadline()),
             self.bell.map(|(_, start)| start + BELL_FLASH),
+            self.workspace_offers.front().and_then(|offer| offer.until),
             self.tab_toast.as_ref().map(|toast| toast.deadline(now, self.animations())),
             self.all_tabs().filter_map(|t| t.command_watch.deadline()).min(),
             self.output_watch_deadline(now),
             self.panes.values().filter_map(|p| p.reconnect_at).min(),
             self.running_macro.as_ref().and_then(|run| run.timer(now)),
             self.announcer.due,
+            self.document_cache.due,
             self.session_search.due,
             self.pane_search.due,
             self.shortcut_capture_deadline(),

@@ -3,7 +3,7 @@ pub enum Layout { Pane(u32), Split { horizontal: bool, first: u32, total: u32, a
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    Enter, Exit, Session, Window(u32), Closed(u32), Name(u32,String), Tree(u32,Layout), Output(u32,Vec<u8>),
+    ListEnd(Option<u64>,bool), Listed(u64,u32,Layout,String), Enter, Exit, Session, Window(u32), Closed(u32), Name(u32,String), Tree(u32,Layout), Output(u32,Vec<u8>),
 }
 
 fn id(s: &str, prefix: char) -> Option<u32> { s.strip_prefix(prefix)?.parse().ok() }
@@ -53,30 +53,8 @@ fn split(horizontal: bool,mut children: Vec<(u32,u32,Layout)>) -> Option<Layout>
     Some(branch)
 }
 
-fn json_tree(v: &serde_json::Value,budget: &mut usize) -> Option<(u32,u32,Layout)> {
-    *budget = budget.checked_sub(1)?;
-    let w = u32::try_from(v.get("w")?.as_u64()?).ok()?;
-    let h = u32::try_from(v.get("h")?.as_u64()?).ok()?;
-    if w == 0 || h == 0 { return None; }
-    let tree = match v.get("t")?.as_str()? {
-        "p" => Layout::Pane(id(v.get("I")?.as_str()?,'%')?),
-        kind @ ("h"|"v") => {
-            let kids = v.get("c")?.as_array()?;
-            if kids.len() > *budget { return None; }
-            split(kind == "h",kids.iter().map(|k| json_tree(k,budget)).collect::<Option<_>>()?)?
-        }
-        _ => return None,
-    };
-    Some((w,h,tree))
-}
-
 pub fn layout(text: &str) -> Option<Layout> {
     if text.len() > 65536 { return None; }
-    if text.starts_with('{') {
-        let json: serde_json::Value = serde_json::from_str(text).ok()?;
-        if json.get("V")?.as_u64()? != 2 { return None; }
-        return Some(json_tree(json.get("L")?,&mut 256)?.2);
-    }
     let (checksum,body) = text.split_once(',')?;
     if checksum.len() != 4 || !checksum.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
     let mut p = body.as_bytes();
@@ -108,12 +86,16 @@ pub fn input(pane: u32, bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-pub const LIST: &[u8] = b"list-windows -F 'ASTER #{window_id} #{window_layout} #{window_name}'\n";
+pub fn list(token: u64) -> Vec<u8> {
+    format!("list-windows -F 'ASTER:{token} #{{window_id}} #{{window_layout}} #{{window_name}}'\n").into_bytes()
+}
 
 #[derive(Default)]
 pub(crate) struct Reader {
     line: Vec<u8>,
     overflow: bool,
+    next_list: Option<u64>,
+    first_reply: bool,
     block: Option<(String, Vec<Event>)>,
     capture_next: Option<u32>,
     marker: Option<u32>,
@@ -145,15 +127,26 @@ impl Reader {
         if let Some((key,pending)) = &mut self.block {
             let end = line.strip_prefix(b"%end ").is_some_and(|s| s == key.as_bytes());
             if end || line.strip_prefix(b"%error ").is_some_and(|s| s == key.as_bytes()) {
-                let (_,events) = self.block.take().unwrap();
+                let (key,events) = self.block.take().unwrap();
+                let initial = !self.first_reply && key.split_whitespace().nth(2) == Some("1");
+                self.first_reply |= initial;
                 if let Some((pane,bytes,_)) = self.capture.take() { if end { emit(Event::Output(pane,bytes)); } }
                 self.capture_next = self.marker.take().filter(|_| end);
-                if end { for event in events { emit(event); } }
+                let listed = events.iter().find_map(|e| if let Event::Listed(n, ..) = e { Some(*n) } else { None });
+                let marker = events.iter().find_map(|e| if let Event::ListEnd(Some(n), false) = e { Some(*n) } else { None });
+                let token = self.next_list.take().or(listed);
+                if marker.is_some() && end { self.next_list = marker; } else {
+                    let events_empty = events.is_empty() && self.capture_next.is_none();
+                    if end { for event in events { emit(event); } }
+                    if token.is_some() || !end || initial && events_empty { emit(Event::ListEnd(token,end)); }
+                }
             } else if let Some((_,bytes,first)) = self.capture.as_mut() {
                 if bytes.len().saturating_add(line.len()+2) <= 4*1024*1024 {
                     if !std::mem::replace(first,false) { bytes.extend_from_slice(b"\r\n"); }
                     bytes.extend_from_slice(line);
                 }
+            } else if let Some(token) = line.strip_prefix(b"ASTER-LIST ").and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| s.parse().ok()) {
+                pending.push(Event::ListEnd(Some(token),false));
             } else if let Some(pane) = line.strip_prefix(b"ASTER-CAPTURE ").and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| id(s,'%')) {
                 self.marker = Some(pane);
             } else if let Some(cursor) = line.strip_prefix(b"ASTER-CURSOR ").and_then(|b| std::str::from_utf8(b).ok()) {
@@ -162,16 +155,17 @@ impl Reader {
                     pending.push(Event::Output(pane,format!("\x1b[{};{}H",u32::from(y)+1,u32::from(x)+1).into_bytes()));
                 }
             } else if pending.len() < 2048 {
-                if let Some(result) = line.strip_prefix(b"ASTER ").and_then(|b| std::str::from_utf8(b).ok()) {
-                    let mut words = result.splitn(3,' ');
+                if let Some(result) = line.strip_prefix(b"ASTER:").and_then(|b| std::str::from_utf8(b).ok()) {
+                    let mut words = result.splitn(4,' ');
+                    let Some(token) = words.next().and_then(|s| s.parse().ok()) else { return false };
                     if let Some((window,tree)) = words.next().and_then(|s| id(s,'@')).zip(words.next().and_then(layout)) {
-                        pending.push(Event::Tree(window,tree));
-                        pending.push(Event::Name(window,words.next().unwrap_or("").chars().take(256).collect()));
+                        pending.push(Event::Listed(token,window,tree,words.next().unwrap_or("").chars().take(256).collect()));
                     }
                 }
             }
             return false;
         }
+        if !line.is_empty() && !line.starts_with(b"%") { emit(Event::Exit); return true; }
         if let Some(b) = line.strip_prefix(b"%output ") {
             if let Some(pos) = b.iter().position(|&c| c == b' ') {
                 if let Some((pane,data)) = std::str::from_utf8(&b[..pos]).ok().and_then(|s| id(s,'%')).zip(unescape(&b[pos+1..])) { emit(Event::Output(pane,data)); }

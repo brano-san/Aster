@@ -54,3 +54,23 @@ fn capture_can_hold_move_and_release_a_pane_drag() {
         Event::MouseUp { x: 80.0, y: 85.0, button: MouseButton::Left },
     ]);
 }
+
+#[test]
+fn a_hidden_window_can_draw_its_first_frame() {
+    let (tx, _) = mpsc::channel();
+    let hwnd = unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP,
+        0, 0, 10, 10, None, None, None, None) }.unwrap();
+    let window = Win32Window::new(1, hwnd, HubQueue { hwnd: 0, tx }, Default::default(), WindowFrame::Custom);
+    assert!(!window.is_visible());
+    let drawable = window.can_draw();
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+    assert!(drawable);
+}
+
+
+#[test]
+fn chromeless_window_keeps_system_menu_and_taskbar_operations() {
+    let style = frame_style(WindowFrame::None);
+    assert!(style.contains(WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX));
+    assert!(!style.contains(WS_CAPTION));
+}

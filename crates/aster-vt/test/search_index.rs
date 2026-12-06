@@ -38,12 +38,17 @@ fn command_search_clips_shared_rows_and_stays_scoped_after_output() {
 }
 
 #[test]
-fn changing_the_buffer_after_the_preview_requests_a_fresh_index() {
+fn appended_lines_keep_preview_hits_and_complete_the_index() {
     let term = FairMutex::new(Terminal::new(Size::new(12, 3), Default::default(), Arc::new(|_| {})));
+    term.lock().feed(b"key before\r\n");
     let mut notices = Vec::new();
     run(&term, "key", Default::default(), &AtomicBool::new(false), |update| {
         notices.push(update);
-        if update == Update::Visible { term.lock().feed(b"key"); }
+        if update == Update::Visible {
+            for _ in 0..4 { term.lock().feed(b"key new\r\n"); }
+            assert_eq!(term.lock().search_status().unwrap().count, 1);
+        }
     });
-    assert_eq!(notices, [Update::Visible, Update::Changed]);
+    assert_eq!(notices.last(), Some(&Update::Complete));
+    assert_eq!(term.lock().search_status().unwrap().count, 5);
 }

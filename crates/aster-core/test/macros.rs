@@ -18,7 +18,7 @@ fn app(config: &str) -> App {
 #[test]
 fn steps_parse_commands_and_text() {
     let steps = parse_steps(&["split-right".into(), "text:make test\r".into()]).unwrap();
-    assert_eq!(steps, [Step::Action(Action::SplitRight), Step::Text("make test\r".into())]);
+    assert_eq!(steps, [Step::Action(Action::SplitRight, 30_000), Step::Text("make test\r".into())]);
     assert_eq!(parse_steps(&["no-such-command".into()]).unwrap_err(), "Unknown command in macro: no-such-command");
     assert!(parse_steps(&["macro.0".into()]).unwrap_err().starts_with("Macros cannot run other macros"));
     assert_eq!(Action::from_id("macro.2"), Some(Action::RunMacro(2)));
@@ -62,7 +62,7 @@ fn macro_waits_for_new_output_across_chunks_then_for_a_new_prompt_and_confirmati
     a.run(Action::RunMacro(0));
     a.woken();
     assert_eq!(a.running_macro.as_ref().unwrap().label(), "Macro 1/4");
-    term.lock().feed(b"ready ");
+    term.lock().feed(b"\x1b[32mready \x1b[0m");
     a.woken();
     assert_eq!(a.running_macro.as_ref().unwrap().label(), "Macro 1/4");
     term.lock().feed(b"42");
@@ -75,6 +75,21 @@ fn macro_waits_for_new_output_across_chunks_then_for_a_new_prompt_and_confirmati
     a.choose(OverlayKind::MacroConfirm, "Yes".into());
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes == b"finish")));
     assert!(a.running_macro.is_none());
+}
+
+#[test]
+fn action_waiting_for_its_pane_to_regain_focus_times_out() {
+    let mut a = app("[[macros]]\nname='build'\nsteps=[{wait-output='ready'}, {action='split-right',timeout-ms=10}]\n");
+    a.run(Action::RunMacro(0));
+    let source = a.focused_terminal().unwrap().clone();
+    a.open_default_tab();
+    source.lock().feed(b"ready");
+    let now = a.clock();
+    a.advance_macro(now);
+    assert!(a.running_macro.is_some());
+    a.advance_macro(now + std::time::Duration::from_millis(11));
+    assert!(a.running_macro.is_none());
+    assert_eq!(a.tab_toast.as_ref().unwrap().text, "Macro timed out");
 }
 
 #[test]
@@ -99,4 +114,20 @@ fn a_broken_macro_reports_the_bad_step_and_does_nothing() {
     a.run(Action::RunMacro(0));
     assert_eq!(a.tabs[a.active].root.panes().len(), before);
     assert_eq!(a.tab_toast.as_ref().unwrap().text, "Unknown command in macro: oops");
+}
+
+#[test]
+fn wait_output_bounds_old_regex_context_and_finds_cross_chunk_matches() {
+    let mut a = app("[[macros]]\nname='build'\nsteps=[{wait-output='(start.+end|new ready)'}]\n");
+    a.run(Action::RunMacro(0));
+    let term = a.focused_terminal().unwrap().clone();
+    term.lock().feed(b"start");
+    for _ in 0..18 { term.lock().feed(&[b'x'; 4096]); }
+    term.lock().feed(b"end");
+    a.woken();
+    assert!(a.running_macro.is_some());
+    term.lock().feed(b"new ");
+    term.lock().feed(b"ready");
+    a.woken();
+    assert!(a.running_macro.is_none());
 }

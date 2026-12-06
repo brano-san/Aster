@@ -162,7 +162,7 @@ pub enum SpawnError {
     Failed(io::Error),
 }
 
-pub fn spawn<P: Platform>(request: &SpawnRequest, title: &str, stream: Option<&Stream>, previous: Option<SessionInfo>) -> Result<Hosted, SpawnError> {
+pub fn spawn<P: Platform>(request: &SpawnRequest, title: &str, profile: Option<&str>, stream: Option<&Stream>, previous: Option<SessionInfo>) -> Result<Hosted, SpawnError> {
     if let Some(info) = previous {
         match connect::<P>(false).and_then(|client| client.attach(info.id)) {
             Ok((spawned, replay)) => return Ok(Hosted { spawned, replay, previous_size: Some((info.cols, info.rows)) }),
@@ -171,7 +171,7 @@ pub fn spawn<P: Platform>(request: &SpawnRequest, title: &str, stream: Option<&S
     }
     let mut client = connect::<P>(true).map_err(SpawnError::Unavailable)?;
     let options = stream.map(serde_json::to_string).transpose().map_err(|error| SpawnError::Failed(error.into()))?.unwrap_or_default();
-    let id = client.spawn(request, title, &options).map_err(SpawnError::Failed)?;
+    let id = client.spawn_profile(request, title, &options, profile).map_err(SpawnError::Failed)?;
     match client.attach(id) {
         Ok((spawned, replay)) => Ok(Hosted { spawned, replay, previous_size: None }),
         Err(error) => {
@@ -208,7 +208,10 @@ fn server<P: Platform>(endpoint: &str) -> io::Result<Option<Server>> {
         let fd = std::env::args().nth(4).and_then(|v| v.parse().ok()).ok_or(io::ErrorKind::InvalidInput)?;
         let transfer = aster_platform_linux::handover::restore(endpoint,fd)?;
         let host = Arc::new(Host::new(transfer.next));
-        for (info,replay,spawned) in transfer.sessions { host.adopt(info,replay,spawned).map_err(|e| io::Error::other(e.message))?; }
+        for (info,replay,spawned) in transfer.sessions {
+            let id = info.id;
+            if let Err(error) = host.adopt(info,replay,spawned) { tracing::warn!(session = id, reason = %error.message, "could not install transferred shell"); }
+        }
         return Ok(Some(Server { listener:transfer.listener, token:Arc::from(transfer.token),host }));
     }
     let listener = match P::listen_pty_host(endpoint) {
