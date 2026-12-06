@@ -105,3 +105,21 @@ fn a_launch_written_before_accept_is_drained_after_the_client_closes() {
     std::io::Read::read_to_string(&mut pipe, &mut message).unwrap();
     assert_eq!(message, "early launch");
 }
+
+#[test]
+fn stalled_query_clients_still_allow_a_launch_handoff() {
+    let endpoint = format!(r"\\.\pipe\aster-instance-overflow-{}", std::process::id());
+    let (tx, rx) = channel();
+    let commands = listen_inner(endpoint.clone(), false, Arc::new(|| {}), Some(tx)).unwrap();
+    let mut queries = Vec::new();
+    let clients: Vec<_> = (0..8).map(|_| {
+        let endpoint = endpoint.clone();
+        let client = std::thread::spawn(move || query_at(&endpoint,"pane list"));
+        queries.push(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        client
+    }).collect();
+    assert!(send_at(&endpoint,"window",None));
+    assert_eq!(commands.recv_timeout(Duration::from_secs(5)).as_deref(),Ok("window"));
+    for query in queries { query.reply.send(Ok(String::new())).unwrap(); }
+    for client in clients { assert!(client.join().unwrap().is_ok()); }
+}

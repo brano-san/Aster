@@ -32,7 +32,8 @@ impl Stream {
         use std::ops::Bound::{Excluded, Unbounded};
         for (&pane, weak) in sources.range((Excluded(pivot), Unbounded)).chain(sources.range(..=pivot)) {
             let Some(source) = weak.upgrade() else { continue };
-            let ring = source.lock().unwrap();
+            let mut ring = source.lock().unwrap();
+            ring.publish_idle(now);
             let (cursor, lost) = self.positions.entry(pane).or_insert((ring.end(), 0));
             let end = ring.end();
             if !capacity || budget == 0 { *lost += end.saturating_sub(*cursor); *cursor = end; continue; }

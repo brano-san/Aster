@@ -107,7 +107,7 @@ pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: Sender<Query>)
 fn listen_inner(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<Sender<Query>>) -> Option<Receiver<String>> {
     let duplex = queries.is_some();
     let mut file = PipeIo::timed(create(&name, true, private, duplex)?, 30_000).ok()?;
-    let workers = wire::Workers::default();
+    let server = wire::Server::default();
     let (tx, rx) = channel();
     let thread = if private { "aster-defterm-instance" } else { "aster-instance" };
     let spawned = std::thread::Builder::new().name(thread.into()).spawn(move || loop {
@@ -115,12 +115,7 @@ fn listen_inner(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>, 
         let Some(next) = create(&name, false, private, duplex).and_then(|f| PipeIo::timed(f, 30_000).ok()) else { return };
         let client = std::mem::replace(&mut file, next);
         if !connected { continue; }
-        let Some(slot) = workers.acquire() else { continue };
-        let (tx, queries, wake) = (tx.clone(), queries.clone(), wake.clone());
-        let _ = std::thread::Builder::new().name("aster-instance-client".into()).spawn(move || {
-            let _slot = slot;
-            let _ = wire::receive(client, &tx, queries.as_ref(), &*wake);
-        });
+        server.serve(client, tx.clone(), queries.clone(), wake.clone(), |pipe, timeout| { pipe.set_timeout(timeout); Ok(()) });
     });
     spawned.ok().map(|_| rx)
 }
@@ -141,6 +136,7 @@ fn query_at(endpoint: &str, message: &str) -> io::Result<String> {
     if !owner.matches(&pipe, HANDLE(process.as_raw_handle()))? { return Err(io::Error::from(io::ErrorKind::PermissionDenied)); }
     let mut pipe = PipeIo::timed(pipe, 30_000)?;
     wire::write_request(&mut pipe, message)?;
+    pipe.set_timeout(wire::CLIENT_READ_TIMEOUT);
     wire::read_reply(&mut pipe)
 }
 

@@ -106,3 +106,30 @@ fn protection_can_retire_after_prompt_or_after_idle_and_pattern_expiry() {
     filter.filter(b"redrawn\n");
     assert!(filter.retired(Instant::now() + Duration::from_secs(61)));
 }
+
+#[test]
+fn starting_an_echo_preserves_the_previous_prompt_tail_once() {
+    let mut filter = ProtectedOutput::default();
+    filter.protect(b"secret");
+    assert_eq!(filter.filter(b"user@host s"), b"user@host ");
+    filter.begin_echo(b"second");
+    assert_eq!(filter.pending(), b"s");
+    assert_eq!(filter.filter(b"second"), b"s<secret>");
+    assert!(filter.pending().is_empty());
+}
+
+#[test]
+fn echo_without_newline_retires_on_idle_or_alternate_screen_exit() {
+    let now = Instant::now();
+    let mut filter = ProtectedOutput::default();
+    filter.begin_echo(b"secret");
+    assert_eq!(filter.filter_at(b"input",now),b"<secret>");
+    assert!(filter.filter_at(b"again",now + Duration::from_secs(8)).is_empty());
+    assert!(!filter.retired(now + Duration::from_secs(17)));
+    assert!(filter.retired(now + Duration::from_secs(18)));
+    assert_eq!(filter.filter_at(b"ready",now + Duration::from_secs(18)),b"ready");
+    filter.begin_echo(b"another");
+    assert_eq!(filter.filter(b"\x1b[?25l\x1b[?104"),b"<secret>");
+    assert_eq!(filter.filter(b"9lready"),b"ready");
+    assert!(filter.retired(Instant::now()));
+}

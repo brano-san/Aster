@@ -27,6 +27,7 @@ fn source_texts() -> Vec<(PathBuf, String)> {
     sources(&manifest.join("src"), &mut files);
     sources(&manifest.join("../aster-serial/src"), &mut files);
     files.push(manifest.join("../aster-proto/src/serial.rs"));
+    files.push(manifest.join("../aster-proto/src/ssh_diagnostic.rs"));
     files.into_iter().map(|p| {
         let text = std::fs::read_to_string(&p).expect("readable source");
         (p, text)
@@ -323,5 +324,18 @@ fn settings_search_matches_english_and_russian_text_while_russian_is_active() {
     page.query = "новая вкладка".into();
     page.refilter();
     assert!(page.shown.iter().any(|&i| crate::settings::shortcut(i) == Some(Action::NewTab)));
+    set_language("en");
+}
+
+#[test]
+fn transfer_ssh_git_and_package_errors_preserve_values_in_russian() {
+    set_language("ru");
+    let ssh = aster_proto::ssh_diagnostic::Diagnostic::Unknown("cipher", "abc".into());
+    assert_eq!(ssh_diagnostic(&ssh), "Неподдерживаемый алгоритм SSH cipher: abc");
+    assert!(crate::git_diff::DiffError::Exit(Some(7), String::new()).message().contains("код выхода 7"));
+    assert!(crate::extension_error::ExtensionError::DuplicateEntry("a".into()).message().contains("запись архива: a"));
+    let invalid = aster_ext::Manifest::parse_checked("id='INVALID'\nname='extension'\nversion='1'").unwrap_err();
+    assert_eq!(crate::extension_error::ExtensionError::Manifest(invalid).message(), "Некорректный идентификатор расширения: INVALID");
+    assert!(crate::transfer_message::TransferMessage::Write("a".into()).message().contains("записать a"));
     set_language("en");
 }

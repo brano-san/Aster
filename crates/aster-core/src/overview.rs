@@ -14,6 +14,10 @@ pub(crate) fn preview_scale(area: Rect, source: Rect) -> f32 {
     (area.w / source.w).min(area.h / source.h).clamp(0.0, 0.78)
 }
 
+pub(crate) fn preview_origin(area: Rect, grid: Rect, scale: f32) -> (f32, f32) {
+    (area.x - grid.x * scale, area.y - grid.y * scale)
+}
+
 impl App {
     pub(crate) fn overview_cards(&self) -> (usize, Vec<Card>) {
         let panes: Vec<_> = self.tabs.iter().flat_map(|tab| tab.root.panes().into_iter().map(move |pane| (tab, pane))).collect();

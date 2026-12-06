@@ -1,6 +1,53 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(35);
+
+struct Timed<S, F> {
+    stream: S,
+    timeout: F,
+    until: Instant,
+}
+
+impl<S, F: Fn(&mut S, Duration) -> io::Result<()>> Timed<S, F> {
+    fn prepare(&mut self) -> io::Result<()> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(ErrorKind::TimedOut.into()); }
+        (self.timeout)(&mut self.stream, left.min(Duration::from_secs(30)))
+    }
+}
+
+impl<S: Read, F: Fn(&mut S, Duration) -> io::Result<()>> Read for Timed<S, F> {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> { self.prepare()?; self.stream.read(data) }
+}
+
+impl<S: Write, F: Fn(&mut S, Duration) -> io::Result<()>> Write for Timed<S, F> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> { self.prepare()?; self.stream.write(data) }
+    fn flush(&mut self) -> io::Result<()> { self.prepare()?; self.stream.flush() }
+}
+
+#[derive(Default)]
+pub struct Server { queries: Workers, launches: Workers }
+
+impl Server {
+    pub fn serve<S: Read + Write + Send + 'static>(&self, stream: S, commands: Sender<String>, queries: Option<Sender<Query>>,
+        wake: std::sync::Arc<dyn Fn() + Send + Sync>, timeout: impl Fn(&mut S, Duration) -> io::Result<()> + Send + 'static) {
+        let start = Instant::now();
+        let (slot, queries, limit) = if let Some(slot) = self.queries.acquire() { (slot, queries, 60) } else {
+            let slot = loop {
+                if let Some(slot) = self.launches.acquire() { break slot; }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            (slot, None, 2)
+        };
+        let until = start + Duration::from_secs(limit);
+        let _ = std::thread::Builder::new().name("aster-instance-client".into()).spawn(move || {
+            let _slot = slot;
+            let _ = receive_until(Timed { stream, timeout, until }, &commands, queries.as_ref(), &*wake, until);
+        });
+    }
+}
 
 const LIMIT: usize = 1 << 20;
 
@@ -12,8 +59,14 @@ pub struct Slot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl Workers {
     pub fn acquire(&self) -> Option<Slot> {
         use std::sync::atomic::Ordering;
-        self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 8).then_some(n + 1)).ok()?;
-        Some(Slot(self.0.clone()))
+        let mut count = self.0.load(Ordering::Acquire);
+        while count < 8 {
+            match self.0.compare_exchange_weak(count, count + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Slot(self.0.clone())),
+                Err(current) => count = current,
+            }
+        }
+        None
     }
 }
 
@@ -48,7 +101,7 @@ pub fn read_reply(reader: &mut impl Read) -> io::Result<String> {
     }
 }
 
-pub fn receive(mut stream: impl Read + Write, commands: &Sender<String>, queries: Option<&Sender<Query>>, wake: &dyn Fn()) -> io::Result<()> {
+fn receive_until(mut stream: impl Read + Write, commands: &Sender<String>, queries: Option<&Sender<Query>>, wake: &dyn Fn(), until: Instant) -> io::Result<()> {
     let mut first = [0];
     if stream.read(&mut first)? == 0 { return Ok(()); }
     if first[0] != 0 {
@@ -71,7 +124,7 @@ pub fn receive(mut stream: impl Read + Write, commands: &Sender<String>, queries
     let (reply, result) = mpsc::channel();
     queries.send(Query { request, reply }).map_err(io::Error::other)?;
     wake();
-    let result = result.recv_timeout(Duration::from_secs(30)).map_err(io::Error::other)?;
+    let result = result.recv_timeout(until.saturating_duration_since(Instant::now()).min(Duration::from_secs(30))).map_err(io::Error::other)?;
     let status = result.is_err() as u8;
     let text = result.unwrap_or_else(|error| error);
     stream.write_all(&[status])?;

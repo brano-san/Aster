@@ -1,3 +1,4 @@
+use aster_core::git_diff::DiffError;
 use aster_core::file_finder::{Hit, Update, Work, RESULT_LIMIT, compile_content};
 use aster_platform::Platform;
 use std::fs;
@@ -32,10 +33,10 @@ fn walk(root: &Path, closed: impl Fn() -> bool) -> io::Result<Vec<String>> {
     Ok(files)
 }
 
-fn git_files<P: Platform>(root: &Path, cwd: &Path, generation: &AtomicU64) -> io::Result<Vec<String>> {
+fn git_files<P: Platform>(root: &Path, cwd: &Path, generation: &AtomicU64) -> Result<Vec<String>, DiffError> {
     let canonical = fs::canonicalize(root)?;
     let cwd = fs::canonicalize(cwd)?;
-    let prefix = cwd.strip_prefix(&canonical).map_err(io::Error::other)?;
+    let prefix = cwd.strip_prefix(&canonical).map_err(|_| DiffError::Path)?;
     let mut command = Command::new("git");
     command.arg("-C").arg(root).args(["--literal-pathspecs", "ls-files", "-co", "--exclude-standard", "-z", "--"]);
     if !prefix.as_os_str().is_empty() { command.arg(prefix); }
@@ -59,19 +60,19 @@ fn git_files<P: Platform>(root: &Path, cwd: &Path, generation: &AtomicU64) -> io
             if generation.load(Ordering::Acquire) == u64::MAX { let _ = child.kill(); break; }
             std::thread::sleep(Duration::from_millis(15));
         }
-        let files = reader.join().map_err(|_| io::Error::other("file list reader stopped"))??;
+        let files = reader.join().map_err(|_| DiffError::Reader)??;
         if files.len() == FILE_LIMIT { let _ = child.kill(); }
         let exit = child.wait()?;
         if exit.success() || files.len() == FILE_LIMIT || generation.load(Ordering::Acquire) == u64::MAX { Ok(files) }
-        else { Err(io::Error::other(format!("git ls-files: {exit}"))) }
+        else { Err(DiffError::Exit(exit.code(), String::new())) }
     })
 }
 
-fn index<P: Platform>(work: &Work) -> io::Result<(PathBuf, Vec<String>)> {
+fn index<P: Platform>(work: &Work) -> Result<(PathBuf, Vec<String>), DiffError> {
     let absolute = |value: &str| Path::new(value).is_absolute().then(|| PathBuf::from(value));
     let cwd = work.cwd.as_deref().and_then(absolute)
         .or_else(|| work.pid.and_then(P::process_cwd).as_deref().and_then(absolute))
-        .or_else(|| work.fallback.as_deref().and_then(absolute)).ok_or_else(|| io::Error::other("working directory unavailable"))?;
+        .or_else(|| work.fallback.as_deref().and_then(absolute)).ok_or(DiffError::Cwd)?;
     let mut list = match cwd.to_str().and_then(crate::git_info::root::<P>) {
         Some(root) => git_files::<P>(Path::new(&root), &cwd, &work.generation)?,
         None => walk(&cwd, || work.generation.load(Ordering::Acquire) == u64::MAX)?,
@@ -145,7 +146,7 @@ pub fn run<P: Platform>(work: Work, post: impl Fn(Update)) {
         let update = |hits, done, error| post(Update { id: work.id, generation, cwd: cwd.clone(), hits, done, error });
         let result = match &index {
             Ok((_, list)) => search(&cwd, list, &query, stale, |hits| { if !stale() { update(hits, false, None); } }),
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(error.message()),
         };
         if !stale() { update(Vec::new(), true, result.err()); }
     }

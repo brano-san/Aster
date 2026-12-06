@@ -160,7 +160,7 @@ fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::Pla
     local_worker.finish();
     drop(extensions);
     drop(vault_worker);
-    update::relaunch_if_requested();
+    update::relaunch_if_requested::<P>();
     result
 }
 

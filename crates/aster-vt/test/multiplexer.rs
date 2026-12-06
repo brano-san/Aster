@@ -48,6 +48,18 @@ fn empty_or_malformed_first_client_reply_finishes_the_initial_listing() {
         let mut reader = Reader::default();
         let mut events = Vec::new();
         reader.feed(data, |e| events.push(e));
-        assert_eq!(events, [Event::ListEnd(None,true)]);
+        assert_eq!(events, [Event::ListEnd(None,!data.windows(3).any(|w| w == b"bad"))]);
     }
+}
+
+#[test]
+fn listing_markers_correlate_empty_failed_and_incomplete_replies() {
+    let events = |data: &[u8]| {
+        let mut events = Vec::new();
+        Reader::default().feed(data, |e| events.push(e));
+        events
+    };
+    assert_eq!(events(b"%begin 1\nASTER-LIST 7\n%end 1\n%begin 2\n%end 2\n"), [Event::ListStart(7),Event::ListEnd(Some(7),true)]);
+    assert_eq!(events(b"%begin 1\nASTER-LIST 7\n%error 1\n%begin 2\n%end 2\n"), [Event::ListEnd(Some(7),false),Event::ListEnd(None,true)]);
+    assert_eq!(events(b"%begin 1\nASTER:7 @1 abcd,80x24,0,0,1 live\nASTER:7 @2 bad ignored\n%end 1\n"), [Event::Listed(7,1,Layout::Pane(1),"live".into()),Event::ListEnd(Some(7),false)]);
 }

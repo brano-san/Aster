@@ -1,3 +1,4 @@
+use aster_core::extension_error::ExtensionError as Error;
 use crate::extension_package::{MAX_ARCHIVE, STAGING_PREFIX, Package};
 use crate::extension_process::{Process, Update};
 use aster_core::config::CustomScheme;
@@ -27,8 +28,8 @@ enum Input {
 }
 
 enum Download {
-    Catalog(WindowId, String, Result<Vec<CatalogEntry>, String>),
-    Package(WindowId, CatalogEntry, Result<Vec<u8>, String>),
+    Catalog(WindowId, String, Result<Vec<CatalogEntry>, Error>),
+    Package(WindowId, CatalogEntry, Result<Vec<u8>, Error>),
 }
 
 pub struct Host(Sender<Input>);
@@ -104,34 +105,34 @@ impl Host {
                             let result = read_archive(&path).and_then(|bytes| state.install(root.as_deref(), &bytes, None));
                             state.reconcile::<P>(root.as_deref(), &updates);
                             post(state.snapshot());
-                            post(Event::Reply(window, Reply::Operation(result)));
+                            post(Event::Reply(window, Reply::Operation(result.map_err(|e| e.message()))));
                         }
                         Ok(Input::Request(window, Request::Permissions(grant, allow))) => {
                             let result = state.decide(root.as_deref(), grant, allow);
                             state.reconcile::<P>(root.as_deref(), &updates);
                             post(state.snapshot());
-                            post(Event::Reply(window, Reply::Operation(result)));
+                            post(Event::Reply(window, Reply::Operation(result.map_err(|e| e.message()))));
                         }
                         Ok(Input::Request(window, Request::Remove(id))) => {
                             let result = state.remove(root.as_deref(), &id);
                             state.reconcile::<P>(root.as_deref(), &updates);
                             post(state.snapshot());
-                            post(Event::Reply(window, Reply::Operation(result)));
+                            post(Event::Reply(window, Reply::Operation(result.map_err(|e| e.message()))));
                         }
                         Ok(Input::Request(window, Request::OpenFolder(id))) => {
                             if let Err(error) = state.open_folder::<P>(root.as_deref(), id.as_deref()) {
-                                post(Event::Reply(window, Reply::Operation(Err(error))));
+                                post(Event::Reply(window, Reply::Operation(Err(error.message()))));
                             }
                         }
                         Err(_) => break,
                     },
                     recv(downloads) -> event => match event {
-                        Ok(Download::Catalog(window, url, result)) => post(Event::Reply(window, Reply::Catalog { url, result })),
+                        Ok(Download::Catalog(window, url, result)) => post(Event::Reply(window, Reply::Catalog { url, result: result.map_err(|e| e.message()) })),
                         Ok(Download::Package(window, entry, bytes)) => {
                             let result = bytes.and_then(|bytes| state.install(root.as_deref(), &bytes, Some((&entry.id, &entry.version))));
                             state.reconcile::<P>(root.as_deref(), &updates);
                             post(state.snapshot());
-                            post(Event::Reply(window, Reply::Operation(result)));
+                            post(Event::Reply(window, Reply::Operation(result.map_err(|e| e.message()))));
                         }
                         Err(_) => {}
                     },
@@ -237,10 +238,10 @@ impl State {
         stop_all(previous.into_values());
     }
 
-    fn decide(&self, root: Option<&Path>, grant: aster_core::extensions::Grant, allow: bool) -> Result<(), String> {
-        let current = self.mounted.get(&grant.id).ok_or("Extension no longer installed")?;
-        if grant != (&current.installed.manifest).into() { return Err("Extension permissions changed".into()); }
-        crate::extension_grants::save(root, &grant, allow).map_err(|e| e.to_string())
+    fn decide(&self, root: Option<&Path>, grant: aster_core::extensions::Grant, allow: bool) -> Result<(), Error> {
+        let current = self.mounted.get(&grant.id).ok_or(Error::NotInstalled)?;
+        if grant != (&current.installed.manifest).into() { return Err(Error::Permission); }
+        crate::extension_grants::save(root, &grant, allow).map_err(Error::Io)
     }
 
     fn snapshot(&self) -> Event {
@@ -259,13 +260,13 @@ impl State {
         }
     }
 
-    fn install(&mut self, root: Option<&Path>, bytes: &[u8], expected: Option<(&str, &str)>) -> Result<(), String> {
-        let root = root.ok_or("Extensions folder is unavailable")?;
+    fn install(&mut self, root: Option<&Path>, bytes: &[u8], expected: Option<(&str, &str)>) -> Result<(), Error> {
+        let root = root.ok_or(Error::Folder)?;
         let package = Package::read(bytes)?;
         let id = package.manifest.id.clone();
         let registry = scan(root, &self.disabled);
         if registry.duplicate_ids.contains(&id) {
-            return Err(format!("Duplicate extension id: {id}"));
+            return Err(Error::DuplicateId(id));
         }
         let existing = registry.entries.iter().find(|entry| entry.manifest.id == id);
         package.check_version(existing.map(|entry| entry.manifest.version.as_str()), expected)?;
@@ -275,28 +276,28 @@ impl State {
         stage.place(root, &destination, existing.is_some())
     }
 
-    fn remove(&mut self, root: Option<&Path>, id: &str) -> Result<(), String> {
-        let root = root.ok_or("Extensions folder is unavailable")?;
+    fn remove(&mut self, root: Option<&Path>, id: &str) -> Result<(), Error> {
+        let root = root.ok_or(Error::Folder)?;
         let path = self.directory(id)?.to_owned();
         if !direct_subdirectory(root, &path) {
-            return Err("Extension directory is outside the extensions folder".into());
+            return Err(Error::Outside);
         }
-        let manifest = aster_ext::Manifest::parse(&read_text(&path, MANIFEST)?)?;
-        if manifest.id != id { return Err("The extension directory has changed".into()); }
+        let manifest = aster_ext::Manifest::parse_checked(&read_text(&path, MANIFEST)?).map_err(Error::Manifest)?;
+        if manifest.id != id { return Err(Error::Changed); }
         stop_all(self.mounted.remove(id));
-        fs::remove_dir_all(path).map_err(|error| error.to_string())
+        fs::remove_dir_all(path).map_err(Error::Io)
     }
 
-    fn open_folder<P: Platform>(&self, root: Option<&Path>, id: Option<&str>) -> Result<(), String> {
-        let root = root.ok_or("Extensions folder is unavailable")?;
-        fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    fn open_folder<P: Platform>(&self, root: Option<&Path>, id: Option<&str>) -> Result<(), Error> {
+        let root = root.ok_or(Error::Folder)?;
+        fs::create_dir_all(root)?;
         let path = match id { Some(id) => self.directory(id)?, None => root };
         P::open(&path.to_string_lossy());
         Ok(())
     }
 
-    fn directory(&self, id: &str) -> Result<&Path, String> {
-        self.mounted.get(id).map(|entry| entry.installed.directory.as_path()).ok_or_else(|| "Extension is no longer installed".into())
+    fn directory(&self, id: &str) -> Result<&Path, Error> {
+        self.mounted.get(id).map(|entry| entry.installed.directory.as_path()).ok_or(Error::NotInstalled)
     }
 }
 
@@ -307,35 +308,35 @@ fn fetch(out: &Sender<Download>, job: impl FnOnce() -> Download + Send + 'static
     }).map(|_| ())
 }
 
-fn download<P: Platform>(url: &str, limit: u64) -> Result<Vec<u8>, String> {
-    if !https_url(url) { return Err("Only HTTPS addresses are supported".into()); }
+fn download<P: Platform>(url: &str, limit: u64) -> Result<Vec<u8>, Error> {
+    if !https_url(url) { return Err(Error::Https); }
     let mut bytes = Vec::new();
     let mut within_limit = true;
     let result = P::download(url, &mut bytes, &mut |received, total| {
         within_limit = received <= limit && total.is_none_or(|total| total <= limit);
         within_limit
     });
-    if !within_limit { return Err("Extension download is too large".into()); }
-    result.map_err(|error| error.to_string())?;
+    if !within_limit { return Err(Error::DownloadSize); }
+    result.map_err(|e| Error::Download(e.localized()))?;
     Ok(bytes)
 }
 
-fn read_archive(path: &Path) -> Result<Vec<u8>, String> {
+fn read_archive(path: &Path) -> Result<Vec<u8>, Error> {
     if !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zip")) {
-        return Err("Choose a .zip extension archive".into());
+        return Err(Error::Zip);
     }
     let mut bytes = Vec::new();
-    fs::File::open(path).and_then(|file| file.take(MAX_ARCHIVE + 1).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
+    fs::File::open(path).and_then(|file| file.take(MAX_ARCHIVE + 1).read_to_end(&mut bytes))?;
     Ok(bytes)
 }
 
-fn catalog(bytes: &[u8]) -> Result<Vec<CatalogEntry>, String> {
-    let mut entries: Vec<CatalogEntry> = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+fn catalog(bytes: &[u8]) -> Result<Vec<CatalogEntry>, Error> {
+    let mut entries: Vec<CatalogEntry> = serde_json::from_slice(bytes).map_err(|e| Error::Catalog(e.to_string()))?;
     let mut ids = HashSet::new();
     for entry in &entries {
         if !aster_ext::valid_id(&entry.id) || entry.name.trim().is_empty() || entry.version.trim().is_empty()
             || !https_url(&entry.url) || !ids.insert(&entry.id) {
-            return Err(format!("Invalid or duplicate catalog entry: {}", entry.id));
+            return Err(Error::InvalidCatalog(entry.id.clone()));
         }
     }
     entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
@@ -369,20 +370,20 @@ fn scan(root: &Path, disabled: &[String]) -> Registry {
         }
         match read_text(&path, MANIFEST) {
             Ok(text) => sources.push((path, text)),
-            Err(error) => errors.push(ScanError { directory: path, error }),
+            Err(error) => errors.push(ScanError { directory: path, error: error.message() }),
         }
     }
-    let mut registry = Registry::scan(sources, disabled);
+    let mut registry = Registry::scan_with(sources, disabled, |error| Error::Manifest(error).message());
     registry.errors.append(&mut errors);
     registry
 }
 
 fn load_schemes(entry: &aster_ext::Entry, errors: &mut Vec<ScanError>) -> Vec<CustomScheme> {
     entry.manifest.schemes.iter().filter_map(|scheme| {
-        match read_text(&entry.directory, &scheme.file).and_then(|text| toml::from_str::<CustomScheme>(&text).map_err(|error| error.to_string())) {
+        match read_text(&entry.directory, &scheme.file).and_then(|text| toml::from_str::<CustomScheme>(&text).map_err(|_| Error::Scheme(scheme.file.clone()))) {
             Ok(scheme) if !scheme.name.trim().is_empty() && scheme.palette().is_some() => Some(scheme),
             result => {
-                let error = result.err().unwrap_or_else(|| "Invalid extension color scheme".into());
+                let error = result.err().unwrap_or_else(|| Error::Scheme(scheme.file.clone())).message();
                 errors.push(ScanError { directory: entry.directory.join(&scheme.file), error });
                 None
             }
@@ -390,22 +391,22 @@ fn load_schemes(entry: &aster_ext::Entry, errors: &mut Vec<ScanError>) -> Vec<Cu
     }).collect()
 }
 
-pub fn entry_path(directory: &Path, relative: &str) -> Result<PathBuf, String> {
-    aster_ext::relative_path(relative)?;
-    let base = directory.canonicalize().map_err(|error| error.to_string())?;
+pub fn entry_path(directory: &Path, relative: &str) -> Result<PathBuf, Error> {
+    aster_ext::relative_path(relative).map_err(|_| Error::Path(relative.into()))?;
+    let base = directory.canonicalize()?;
     let file = relative.split(['/', '\\']).fold(base.clone(), |path, part| path.join(part))
-        .canonicalize().map_err(|error| error.to_string())?;
+        .canonicalize()?;
     if !file.starts_with(&base) || !file.is_file() {
-        return Err(format!("Extension file is outside its directory or is not a file: {relative}"));
+        return Err(Error::OutsideFile(relative.into()));
     }
     Ok(file)
 }
 
-fn read_text(directory: &Path, relative: &str) -> Result<String, String> {
-    let file = fs::File::open(entry_path(directory, relative)?).map_err(|error| error.to_string())?;
+fn read_text(directory: &Path, relative: &str) -> Result<String, Error> {
+    let file = fs::File::open(entry_path(directory, relative)?)?;
     let mut text = String::new();
     const LIMIT: u64 = 1024 * 1024;
-    file.take(LIMIT + 1).read_to_string(&mut text).map_err(|error| error.to_string())?;
-    if text.len() as u64 > LIMIT { return Err(format!("Extension file is too large: {relative}")); }
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT { return Err(Error::FileSize(relative.into())); }
     Ok(text)
 }

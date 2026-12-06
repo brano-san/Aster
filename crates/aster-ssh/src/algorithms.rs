@@ -1,17 +1,18 @@
+use aster_proto::ssh_diagnostic::Diagnostic;
 use aster_proto::ssh::{AlgorithmCatalog, Algorithms};
 use russh::{cipher, compression, kex, mac, Preferred};
 use std::borrow::Cow;
 
 fn select<T: Clone + Eq>(
-    list: &mut Cow<'static, [T]>, names: &[String], kind: &str, warnings: &mut Vec<String>,
+    list: &mut Cow<'static, [T]>, names: &[String], kind: &'static str, warnings: &mut Vec<Diagnostic>,
     parse: impl Fn(&str) -> Option<T>,
-) -> Result<(), String> {
+) -> Result<(), Diagnostic> {
     if names.is_empty() {
         return Ok(());
     }
     if names.len() == 1 && names[0].starts_with(['+', '-', '^']) {
-        warnings.push(format!("Unsupported SSH {kind} list modifier in {:?}. Use an explicit list of algorithm names.", names.join(",")));
-        return Err(format!("Cannot apply the configured SSH {kind} list"));
+        warnings.push(Diagnostic::Modifier(kind,names.join(",")));
+        return Err(Diagnostic::InvalidList(kind));
     }
     let mut selected = Vec::new();
     for name in names {
@@ -20,17 +21,17 @@ fn select<T: Clone + Eq>(
                 selected.push(algorithm);
             }
         } else {
-            warnings.push(format!("Unsupported SSH {kind} algorithm {name:?}"));
+            warnings.push(Diagnostic::Unknown(kind,name.clone()));
         }
     }
     if selected.is_empty() {
-        return Err(format!("No supported SSH {kind} algorithm in the configured list"));
+        return Err(Diagnostic::NoAlgorithms(kind));
     }
     *list = Cow::Owned(selected);
     Ok(())
 }
 
-pub(crate) fn preferred(options: &Algorithms) -> (Result<Preferred, String>, Vec<String>) {
+pub(crate) fn preferred(options: &Algorithms) -> (Result<Preferred, Diagnostic>, Vec<Diagnostic>) {
     let mut p = Preferred::default();
     let mut warnings = Vec::new();
     let results = [

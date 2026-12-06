@@ -84,7 +84,7 @@ pub(super) async fn execute(conn: &Conn, command: &str, input: &[u8], limit: usi
             }
             if status == Some(0) { Ok(out) } else {
                 let message: String = String::from_utf8_lossy(&err).chars().filter(|c| !c.is_control()).collect();
-                Err(if message.is_empty() { Error::Command } else { Error::Detail(message) })
+                Err(match status { Some(code) => Error::Exit(code,message), None if message.is_empty() => Error::Command, None => Error::Detail(message) })
             }
         };
         let ((), output) = tokio::try_join!(send, receive)?;
@@ -132,7 +132,7 @@ dd bs=1 count={len} 2>/dev/null > "$w/before"
 if {exists}; then cp -p "$f" "$w/next"; fi
 cat > "$w/next"
 test "$(wc -c < "$w/next")" -eq {size} || exit 1
-if {exists}; then cmp -s "$w/before" "$f" || {{ echo "startup file changed" >&2; exit 1; }}; mv -f "$w/next" "$f"
+if {exists}; then cmp -s "$w/before" "$f" || exit 3; mv -f "$w/next" "$f"
 else ln "$w/next" "$f"; fi'"#)
 }
 
@@ -145,7 +145,10 @@ async fn apply(conn: &Conn, plan: Plan) -> Result<Report, Error> {
     let mut input = before.into_bytes();
     input.extend_from_slice(plan.after.as_bytes());
     let script = update_script(file, exists, len, size);
-    execute(conn, &script, &input, 4096).await?;
+    execute(conn, &script, &input, 4096).await.map_err(|error| match error {
+        Error::Exit(3,_) => Error::StartupChanged,
+        other => other,
+    })?;
     Ok(Report::Applied)
 }
 

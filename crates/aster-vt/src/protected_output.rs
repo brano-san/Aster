@@ -13,10 +13,45 @@ pub(crate) fn masked(cell: &crate::Cell, text: &mut String) -> bool {
 
 struct EchoWindow {
     parser: crate::osc::Sniffer,
+    mode: ModeReset,
     last: Instant,
     newline: bool,
     prompt: bool,
     marked: bool,
+}
+
+#[derive(Default)]
+enum ModeReset {
+    #[default] Ground,
+    Escape,
+    Csi,
+    Private { value: u16, alternate: bool },
+}
+
+impl ModeReset {
+    fn feed(&mut self, byte: u8) -> bool {
+        let mut exit = false;
+        *self = match (&*self, byte) {
+            (_, 27) => Self::Escape,
+            (Self::Escape, b'[') => Self::Csi,
+            (Self::Csi, b'?') => Self::Private { value: 0, alternate: false },
+            (&Self::Private { value, alternate }, b'0'..=b'9') => Self::Private {
+                value: value.saturating_mul(10).saturating_add(u16::from(byte - b'0')), alternate,
+            },
+            (&Self::Private { value, alternate }, b';' | b'l') => {
+                let alternate = alternate || matches!(value, 47 | 1047 | 1049);
+                if byte == b';' { Self::Private { value: 0, alternate } }
+                else { exit = alternate; Self::Ground }
+            }
+            _ => Self::Ground,
+        };
+        exit
+    }
+}
+
+impl EchoWindow {
+    fn idle_limit(&self, now: Instant) -> bool { now.saturating_duration_since(self.last) >= Duration::from_secs(10) }
+    fn idle(&self, now: Instant) -> bool { self.idle_limit(now) || self.newline && now.saturating_duration_since(self.last) >= Duration::from_secs(2) }
 }
 
 struct Pattern {
@@ -46,7 +81,9 @@ impl Pattern {
 pub struct ProtectedOutput {
     symbols: [u64; 256],
     patterns: Vec<Pattern>,
+    title_patterns: Vec<Pattern>,
     pending: VecDeque<u8>,
+    committed: Vec<u8>,
     window: Option<EchoWindow>,
     pub(crate) withheld: usize,
 }
@@ -54,7 +91,7 @@ pub struct ProtectedOutput {
 impl Default for ProtectedOutput {
     fn default() -> Self {
         let key = RandomState::new();
-        Self { symbols: std::array::from_fn(|b| key.hash_one(b)), patterns: Vec::new(), pending: VecDeque::new(), window: None, withheld: 0 }
+        Self { symbols: std::array::from_fn(|b| key.hash_one(b)), patterns: Vec::new(), title_patterns: Vec::new(), pending: VecDeque::new(), committed: Vec::new(), window: None, withheld: 0 }
     }
 }
 
@@ -72,25 +109,34 @@ impl ProtectedOutput {
 
     pub fn begin_echo(&mut self, value: &[u8]) {
         self.protect(value);
-        self.pending.clear();
+        let expires = Instant::now() + Duration::from_secs(60);
+        self.title_patterns.retain(|p| self.window.is_some() && p.expires > Instant::now());
+        for line in value.split(|&b| matches!(b, b'\r' | b'\n')).filter(|line| !line.is_empty()) {
+            let symbols = line.iter().map(|b| self.symbols[*b as usize]).collect();
+            if !self.title_patterns.iter().any(|p| p.symbols == symbols) { self.title_patterns.push(Pattern::new(symbols, expires)); }
+        }
+        self.committed.extend(self.pending.drain(..));
         for p in &mut self.patterns { p.matched = 0; }
-        self.window = Some(EchoWindow { parser: Default::default(), last: Instant::now(), newline: false, prompt: false, marked: false });
+        self.window = Some(EchoWindow { parser: Default::default(), mode: Default::default(), last: Instant::now(), newline: false, prompt: false, marked: false });
     }
 
     pub fn retired(&self, now: Instant) -> bool {
-        self.patterns.iter().all(|pattern| now >= pattern.expires) &&
-            self.window.as_ref().is_none_or(|w| w.newline && now.saturating_duration_since(w.last) >= Duration::from_secs(2))
+        self.window.as_ref().is_some_and(|w| w.idle_limit(now)) ||
+            self.patterns.iter().all(|pattern| now >= pattern.expires) && self.window.as_ref().is_none_or(|w| w.idle(now))
     }
 
-    pub fn pending(&self) -> Vec<u8> { self.pending.iter().copied().collect() }
+    pub fn pending(&self) -> Vec<u8> { self.committed.iter().chain(&self.pending).copied().collect() }
 
     pub fn filter(&mut self, bytes: &[u8]) -> Vec<u8> { self.filter_at(bytes, Instant::now()) }
 
     fn filter_at(&mut self, bytes: &[u8], now: Instant) -> Vec<u8> {
         self.patterns.retain(|p| p.expires > now);
         self.withheld = 0;
-        let mut clean = Vec::new();
-        if self.window.as_ref().is_some_and(|w| w.newline && now.duration_since(w.last) >= Duration::from_secs(2)) { self.window = None; }
+        let mut clean = std::mem::take(&mut self.committed);
+        if let Some(window) = self.window.take_if(|w| w.idle(now)) {
+            if window.idle_limit(now) { self.patterns.clear(); }
+            self.title_patterns.clear();
+        }
         for &byte in bytes {
             let symbol = self.symbols[byte as usize];
             let mut prefix = 0;
@@ -112,8 +158,9 @@ impl ProtectedOutput {
                 w.parser.feed(&[byte], |_, data| {
                     w.prompt |= matches!(crate::osc::command_mark(data, false), Some(crate::osc::CommandMark::Prompt));
                 });
-                if w.prompt { self.patterns.clear(); }
-                if w.newline && w.prompt { self.window = None; }
+                let alternate_exit = w.mode.feed(byte);
+                if w.prompt || alternate_exit { self.patterns.clear(); }
+                if alternate_exit || w.newline && w.prompt { self.window = None; }
                 continue;
             }
             self.pending.push_back(byte);
@@ -126,7 +173,15 @@ impl ProtectedOutput {
 
     pub(crate) fn clean_text(&self, text: &str) -> String {
         let now = Instant::now();
-        let mut patterns: Vec<_> = self.patterns.iter().filter(|p| p.expires > now).map(|p| (p, 0)).collect();
+        self.clean_with(text, self.patterns.iter().filter(|p| p.expires > now))
+    }
+
+    pub(crate) fn clean_title(&self, text: &str) -> String {
+        self.clean_with(text, self.title_patterns.iter())
+    }
+
+    fn clean_with<'a>(&self, text: &str, patterns: impl Iterator<Item=&'a Pattern>) -> String {
+        let mut patterns: Vec<_> = patterns.map(|p| (p, 0)).collect();
         if patterns.is_empty() { return text.to_owned(); }
         let mut clean = Vec::new();
         let mut start = 0;

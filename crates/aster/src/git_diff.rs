@@ -29,7 +29,7 @@ fn git<P: Platform>(cwd: &Path, args: &[&str], paths: &[&Path], diff_exit: bool)
         if bytes.len() > LIMIT { return Err(DiffError::Limit); }
         if !status.success() && !(diff_exit && status.code() == Some(1)) {
             let message = String::from_utf8_lossy(&error);
-            return Err(DiffError::Exit(format!("{status}: {}", message.trim())));
+            return Err(DiffError::Exit(status.code(), message.trim().into()));
         }
         Ok(bytes)
     })
@@ -42,7 +42,7 @@ fn relative(bytes: &[u8]) -> Result<PathBuf, DiffError> {
         PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
     };
     #[cfg(not(unix))]
-    let path = PathBuf::from(std::str::from_utf8(bytes).map_err(io::Error::other)?);
+    let path = PathBuf::from(std::str::from_utf8(bytes).map_err(|_| DiffError::Path)?);
     if path.as_os_str().is_empty() || path.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(DiffError::Path);
     }
@@ -70,7 +70,7 @@ fn read<P: Platform>(job: Job) -> Result<ResultData, DiffError> {
             let cwd = cwd.filter(|p| p.is_absolute()).or_else(|| pid.and_then(P::process_cwd).map(PathBuf::from)).or(fallback)
                 .filter(|p| p.is_absolute()).ok_or(DiffError::Cwd)?;
             let path = git::<P>(&cwd, &["rev-parse", "--show-toplevel"], &[], false)?;
-            let root = PathBuf::from(std::str::from_utf8(&path).map_err(io::Error::other)?.trim_end_matches(['\r', '\n']));
+            let root = PathBuf::from(std::str::from_utf8(&path).map_err(|_| DiffError::Path)?.trim_end_matches(['\r', '\n']));
             let bytes = git::<P>(&root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], &[], false)?;
             Ok(ResultData::Files(root, parse(&bytes)?))
         }

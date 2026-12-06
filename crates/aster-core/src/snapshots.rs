@@ -63,7 +63,7 @@ impl App {
         if let Some(others) = others {
             for (i, app) in std::iter::once(self).chain(others).enumerate() {
                 let tabs = app.snapshot_tabs(app.tabs.iter(), &format!("{base}/window-{i}"), &mut config);
-                snapshot.windows.push(SnapshotWindow { tabs });
+                if !tabs.is_empty() { snapshot.windows.push(SnapshotWindow { tabs }); }
             }
         } else {
             snapshot.tabs = self.snapshot_tabs(self.tabs.iter(), &base, &mut config);

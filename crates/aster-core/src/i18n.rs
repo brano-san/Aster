@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 mod errors;
 pub use errors::{platform_error, ssh_error};
 
+pub fn ssh_diagnostic(error: &aster_proto::ssh_diagnostic::Diagnostic) -> String { error.render(tf) }
+
 const EN: u8 = 0;
 const RU: u8 = 1;
 
@@ -44,6 +46,8 @@ mod current {
 pub fn set_language(code: &str) {
     current::put(if code == "ru" { RU } else { EN });
 }
+
+pub fn decimal_separator() -> char { if current::get() == RU { ',' } else { '.' } }
 
 pub fn language() -> &'static str {
     match current::get() {

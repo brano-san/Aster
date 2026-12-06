@@ -182,7 +182,7 @@ pub fn connect(destination: &str, cols: u16, rows: u16, env_term: Option<&str>, 
         agent_pipe: options.agent_pipe,
         interactive_panel: true,
     };
-    let conn = client::start_with_error_formatter(req, aster_core::i18n::ssh_error);
+    let conn = client::start_with_formatters(req, aster_core::i18n::ssh_error, aster_core::i18n::ssh_diagnostic);
     let exit = conn.exit;
     let spawned = Spawned {
         pty: Box::new(Channel(conn.input.clone())),

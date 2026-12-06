@@ -27,6 +27,7 @@ fn startup_update_uses_exact_reads_and_physical_directories() {
         let script = update_script(".bashrc", true, size, 4);
         assert!(script.contains(&format!("dd bs=1 count={size} 2>/dev/null")));
         assert!(script.contains("cd -P") && script.contains("pwd -P"));
+        assert!(script.contains("cmp -s \"$w/before\" \"$f\" || exit 3"));
         assert!(!script.contains("head -c") && !script.contains("realpath"));
     }
 }

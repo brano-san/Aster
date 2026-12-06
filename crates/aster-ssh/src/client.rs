@@ -1,3 +1,4 @@
+use aster_proto::ssh_diagnostic::Diagnostic;
 use crate::client_forwards::{ForwardWorker, LiveForwards};
 use crate::console::{Console, Input, InteractiveChallenge, SshEvent, InteractivePrompt};
 use crate::destination::{self, Destination};
@@ -75,12 +76,17 @@ pub fn start(req: Request) -> Connection {
 }
 
 pub fn start_with_error_formatter(req: Request, format_error: fn(&str) -> String) -> Connection {
+    start_with_formatters(req, format_error, Diagnostic::english)
+}
+
+pub fn start_with_formatters(req: Request, format_error: fn(&str) -> String, diagnostic: fn(&Diagnostic) -> String) -> Connection {
     let (out_tx, output) = crossbeam_channel::unbounded();
     let (input, in_rx) = tokio::sync::mpsc::unbounded_channel();
     let (exit_tx, exit) = crossbeam_channel::bounded(1);
     let (files_tx, files) = crossbeam_channel::unbounded();
     let (event_tx, events) = crossbeam_channel::unbounded();
     let mut console = Console::new(out_tx, in_rx, (req.cols, req.rows)).with_error_formatter(format_error);
+    console.diagnostic = diagnostic;
     console.interactive = req.interactive_panel.then(|| event_tx.clone());
     console.forwards = Some(event_tx);
     match runtime() {
@@ -303,7 +309,7 @@ async fn run(req: Request, console: Console, files: crossbeam_channel::Sender<cr
             if !c.closed && !e.is_empty() {
                 c.error(&e);
             }
-            Some(FAILED)
+            (req.profile.remote_session != Some(true)).then_some(FAILED)
         }
     }
 }
@@ -372,7 +378,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                     con.write(data.to_vec());
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
-                Some(ChannelMsg::ExitSignal { .. }) => code = code.or(Some(FAILED)),
+                Some(ChannelMsg::ExitSignal { .. }) if !persistent => code = code.or(Some(FAILED)),
                 Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
             },
@@ -415,7 +421,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
         }
     }
     if let Some(files) = &files { files.cancel_all(); }
-    Ok(if code.is_some() || conn.closed().await { code } else { Some(0) })
+    Ok(if persistent || code.is_some() || conn.closed().await { code } else { Some(0) })
 }
 
 async fn request_x11(channel: &mut russh::Channel<client::Msg>, grants: &crate::x11::Grants, req: &Request, timeout_ms: u64, console: &Shared) -> Result<Option<Arc<crate::x11::X11>>, String> {
@@ -428,21 +434,22 @@ async fn request_x11(channel: &mut russh::Channel<client::Msg>, grants: &crate::
     };
     grants.register(&grant);
     channel.request_x11(true, false, "MIT-MAGIC-COOKIE-1", grant.cookie_hex(), grant.screen()).await.map_err(|e| e.to_string())?;
+    let diagnostic = console.lock().await.diagnostic;
     let reply = async {
         loop {
             match channel.wait().await {
                 Some(ChannelMsg::Success) => return Ok(true),
                 Some(ChannelMsg::Failure) => return Ok(false),
-                Some(ChannelMsg::Close) | None => return Err("Session closed during X11 setup".to_owned()),
+                Some(ChannelMsg::Close) | None => return Err(Diagnostic::X11Closed),
                 _ => {}
             }
         }
     };
-    if tokio::time::timeout(Duration::from_millis(timeout_ms), reply).await.map_err(|_| "The server did not answer the X11 request")?? {
-        console.lock().await.note("X11 forwarding enabled.");
+    if tokio::time::timeout(Duration::from_millis(timeout_ms), reply).await.map_err(|_| Diagnostic::X11Timeout).and_then(|r| r).map_err(|e| diagnostic(&e))? {
+        console.lock().await.note(&diagnostic(&Diagnostic::X11Enabled));
         Ok(Some(grant))
     } else {
-        console.lock().await.warn("The server refused X11 forwarding.");
+        console.lock().await.warn(&diagnostic(&Diagnostic::X11Refused));
         Ok(None)
     }
 }
@@ -456,15 +463,16 @@ async fn open_files(conn: &Conn, replies: crossbeam_channel::Sender<crate::sftp:
 
 fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, depth: usize) -> Pin<Box<dyn Future<Output = Result<Arc<Conn>, String>> + Send + 'a>> {
     Box::pin(async move {
+        let diagnostic = console.lock().await.diagnostic;
         if depth > MAX_JUMPS {
-            return Err("too many jump hosts".into());
+            return Err(diagnostic(&Diagnostic::Jumps));
         }
         let (preferred, warnings) = crate::algorithms::preferred(&dest.algorithms);
         for warning in warnings {
-            console.lock().await.warn(&warning);
+            console.lock().await.warn(&diagnostic(&warning));
         }
         let config = Arc::new(client::Config {
-            preferred: preferred?,
+            preferred: preferred.map_err(|e| diagnostic(&e))?,
             keepalive_interval: (dest.keepalive_ms != 0).then(|| Duration::from_millis(dest.keepalive_ms)),
             keepalive_max: dest.keepalive_count,
             nodelay: true,
@@ -939,7 +947,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
         for attempt in 0..3 {
             let mut c = console.lock().await;
             if attempt > 0 {
-                c.warn("Permission denied, please try again.");
+                c.warn(&(c.diagnostic)(&Diagnostic::Retry));
             }
             let password = c.ask(&format!("{user}@{}'s password: ", dest.host), false).await.ok_or_else(String::new)?;
             drop(c);
@@ -950,7 +958,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
             }
         }
     }
-    Err(format!("{user}@{}: permission denied", dest.host))
+    Err((console.lock().await.diagnostic)(&Diagnostic::Denied(format!("{user}@{}",dest.host))))
 }
 
 fn vault_identity(path: &std::path::Path) -> Option<&str> {

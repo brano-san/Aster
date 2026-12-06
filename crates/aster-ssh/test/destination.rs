@@ -77,7 +77,7 @@ fn modified_algorithm_lists_fail_closed_unless_overridden() {
         let inherited = resolve("web", &cx);
         let (result, warnings) = crate::algorithms::preferred(&inherited.algorithms);
         assert!(result.is_err());
-        assert!(warnings.iter().any(|w| w.contains(&format!("{prefix}absent,aes128-ctr")) && w.contains("explicit list")));
+        assert!(warnings.iter().any(|w| *w == aster_proto::ssh_diagnostic::Diagnostic::Modifier("cipher",format!("{prefix}absent,aes128-ctr"))));
         let profile = SshOptions { algorithms: Some(AlgorithmOptions { cipher: Some(vec!["aes128-ctr".into()]), ..Default::default() }), ..Default::default() };
         let (result, warnings) = crate::algorithms::preferred(&resolve_options("web", &cx, &profile).algorithms);
         assert!(result.is_ok() && warnings.is_empty());

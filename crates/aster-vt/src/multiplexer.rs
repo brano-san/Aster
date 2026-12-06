@@ -3,7 +3,7 @@ pub enum Layout { Pane(u32), Split { horizontal: bool, first: u32, total: u32, a
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    ListEnd(Option<u64>,bool), Listed(u64,u32,Layout,String), Enter, Exit, Session, Window(u32), Closed(u32), Name(u32,String), Tree(u32,Layout), Output(u32,Vec<u8>),
+    ListStart(u64), ListEnd(Option<u64>,bool), Listed(u64,u32,Layout,String), Enter, Exit, Session, Window(u32), Closed(u32), Name(u32,String), Tree(u32,Layout), Output(u32,Vec<u8>),
 }
 
 fn id(s: &str, prefix: char) -> Option<u32> { s.strip_prefix(prefix)?.parse().ok() }
@@ -95,7 +95,7 @@ pub(crate) struct Reader {
     line: Vec<u8>,
     overflow: bool,
     next_list: Option<u64>,
-    first_reply: bool,
+    incomplete: bool,
     block: Option<(String, Vec<Event>)>,
     capture_next: Option<u32>,
     marker: Option<u32>,
@@ -114,6 +114,7 @@ impl Reader {
             start += 1;
             let mut line = std::mem::take(&mut self.line);
             if line.last() == Some(&b'\r') { line.pop(); }
+            if self.overflow && self.block.is_some() { self.incomplete = true; }
             let exit = !self.overflow && self.message(&line,&mut emit);
             line.clear();
             self.line = line;
@@ -127,18 +128,21 @@ impl Reader {
         if let Some((key,pending)) = &mut self.block {
             let end = line.strip_prefix(b"%end ").is_some_and(|s| s == key.as_bytes());
             if end || line.strip_prefix(b"%error ").is_some_and(|s| s == key.as_bytes()) {
-                let (key,events) = self.block.take().unwrap();
-                let initial = !self.first_reply && key.split_whitespace().nth(2) == Some("1");
-                self.first_reply |= initial;
+                let (_,events) = self.block.take().unwrap();
+                let complete = end && !std::mem::take(&mut self.incomplete);
+                let captured = self.capture.is_some();
                 if let Some((pane,bytes,_)) = self.capture.take() { if end { emit(Event::Output(pane,bytes)); } }
                 self.capture_next = self.marker.take().filter(|_| end);
                 let listed = events.iter().find_map(|e| if let Event::Listed(n, ..) = e { Some(*n) } else { None });
                 let marker = events.iter().find_map(|e| if let Event::ListEnd(Some(n), false) = e { Some(*n) } else { None });
-                let token = self.next_list.take().or(listed);
-                if marker.is_some() && end { self.next_list = marker; } else {
+                let token = self.next_list.take().or(listed).or(marker);
+                if let Some(marker) = marker.filter(|_| end) {
+                    self.next_list = Some(marker);
+                    emit(Event::ListStart(marker));
+                } else {
                     let events_empty = events.is_empty() && self.capture_next.is_none();
                     if end { for event in events { emit(event); } }
-                    if token.is_some() || !end || initial && events_empty { emit(Event::ListEnd(token,end)); }
+                    if token.is_some() || !end || events_empty && !captured { emit(Event::ListEnd(token,complete)); }
                 }
             } else if let Some((_,bytes,first)) = self.capture.as_mut() {
                 if bytes.len().saturating_add(line.len()+2) <= 4*1024*1024 {
@@ -154,14 +158,13 @@ impl Reader {
                 if let (Some(pane),Some(x),Some(y)) = (words.next().and_then(|s| id(s,'%')),words.next().and_then(|v| v.parse::<u16>().ok()),words.next().and_then(|v| v.parse::<u16>().ok())) {
                     pending.push(Event::Output(pane,format!("\x1b[{};{}H",u32::from(y)+1,u32::from(x)+1).into_bytes()));
                 }
-            } else if pending.len() < 2048 {
-                if let Some(result) = line.strip_prefix(b"ASTER:").and_then(|b| std::str::from_utf8(b).ok()) {
-                    let mut words = result.splitn(4,' ');
-                    let Some(token) = words.next().and_then(|s| s.parse().ok()) else { return false };
-                    if let Some((window,tree)) = words.next().and_then(|s| id(s,'@')).zip(words.next().and_then(layout)) {
-                        pending.push(Event::Listed(token,window,tree,words.next().unwrap_or("").chars().take(256).collect()));
-                    }
-                }
+            } else {
+                let listed = (pending.len() < 2048 && line.len() <= 65536).then_some(line)
+                    .and_then(|b| b.strip_prefix(b"ASTER:")).and_then(|b| std::str::from_utf8(b).ok()).and_then(|result| {
+                        let mut words = result.splitn(4,' ');
+                        Some(Event::Listed(words.next()?.parse().ok()?,id(words.next()?,'@')?,layout(words.next()?)?,words.next().unwrap_or("").chars().take(256).collect()))
+                    });
+                if let Some(event) = listed { pending.push(event); } else { self.incomplete = true; }
             }
             return false;
         }

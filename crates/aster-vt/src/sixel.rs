@@ -1,4 +1,5 @@
 use crate::bitmap::Bitmap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PIXELS: usize = 32 * 1024 * 1024;
 const MAX_AXIS: usize = 32768;
@@ -39,13 +40,14 @@ fn rgb(mode: usize, a: usize, b: usize, c: usize) -> Option<[u8; 4]> {
     Some([r,g,b,255])
 }
 
-fn walk(data: &[u8], mut paint: impl FnMut(usize, usize, usize, u8, [u8; 4])) -> Option<([u32; 2], [u8; 4])> {
+fn walk(data: &[u8], cancel: &AtomicBool, mut paint: impl FnMut(usize, usize, usize, u8, [u8; 4])) -> Option<([u32; 2], [u8; 4])> {
     let mut background = None;
     let mut colors = [[0,0,0,255]; 256];
     for (slot, &v) in colors.iter_mut().zip(&PALETTE) { *slot = [(v >> 16) as u8,(v >> 8) as u8,v as u8,255]; }
     let (mut width, mut height, mut x, mut y, mut index, mut at) = (0usize,0usize,0usize,0usize,0usize,0usize);
     let mut budget = PIXELS * 4;
     while let Some(&op) = data.get(at) {
+        if cancel.load(Ordering::Relaxed) { return None; }
         at += 1;
         match op {
             b'"' => { let (v, n) = fields(data, &mut at); if n >= 4 { width = width.max(v[2]); height = height.max(v[3]); } }
@@ -76,19 +78,24 @@ fn walk(data: &[u8], mut paint: impl FnMut(usize, usize, usize, u8, [u8; 4])) ->
     (width > 0 && height > 0).then_some(([width as u32, height as u32],background.unwrap_or(colors[0])))
 }
 
-pub fn decode(data: &[u8], transparent: bool) -> Option<Bitmap> {
-    let (size,background) = walk(data, |_,_,_,_,_| {})?;
+pub fn decode(data: &[u8], transparent: bool, cancel: &AtomicBool) -> Option<Bitmap> {
+    let (size,background) = walk(data, cancel, |_,_,_,_,_| {})?;
     let [w,h] = size.map(|n| n as usize);
     let mut pixels = vec![0u8; w*h*4];
-    if !transparent { for p in pixels.chunks_exact_mut(4) { p.copy_from_slice(&background); } }
-    walk(data, |x,y,count,bits,color| {
+    if !transparent {
+        for row in pixels.chunks_exact_mut(w*4) {
+            if cancel.load(Ordering::Relaxed) { return None; }
+            for p in row.chunks_exact_mut(4) { p.copy_from_slice(&background); }
+        }
+    }
+    walk(data, cancel, |x,y,count,bits,color| {
         for bit in 0..6 {
             if bits & (1 << bit) == 0 { continue; }
             let start = ((y+bit)*w+x)*4;
             for dest in pixels[start..start+count*4].chunks_exact_mut(4) { dest.copy_from_slice(&color); }
         }
     })?;
-    crate::bitmap::raw(size, &pixels, true).ok()
+    crate::bitmap::raw(size, &pixels, true, cancel).ok()
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use super::*;
+use std::process::Command;
 
 struct TempDir(PathBuf);
 

@@ -160,7 +160,11 @@ impl Handler for HandlerWithMarks<'_> {
             self.command_mark(mark, notify, cwd.as_deref());
         } else {
             if let Some(trace) = &mut self.inspection { trace.event(format!("title {}", crate::inspection::preview(title.as_deref().unwrap_or_default(), self.protected))); }
-            self.term.set_title(if self.private { Some("<secret>".into()) } else { title });
+            let title = match self.protected.filter(|_| self.private) {
+                Some(filter) => title.map(|s| filter.clean_title(&s)),
+                None => title,
+            };
+            self.term.set_title(title);
         }
     }
 

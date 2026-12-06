@@ -99,3 +99,21 @@ fn mismatching_fixture_still_returns_a_replayed_grid() {
     assert!(view.mismatch);
     assert!(view.terminal.debug_dump().contains("abcdefgh"));
 }
+
+#[test]
+fn idle_tail_is_published_once_and_discarded_after_unrecorded_output() {
+    let output = RawOutput::default();
+    let now = Instant::now();
+    let mut ring = output.0.lock().unwrap();
+    ring.update(b"user ",b"s".to_vec(),now);
+    ring.publish_idle(now + Duration::from_millis(199));
+    assert_eq!(ring.since(0,100).0,b"user ");
+    ring.publish_idle(now + Duration::from_millis(200));
+    assert_eq!(ring.since(5,100).0,b"s");
+    ring.update(b"s!",Vec::new(),now);
+    assert_eq!(ring.since(0,100).0,b"user s!");
+    ring.update(b"",b"x".to_vec(),now);
+    drop(ring);
+    output.record_slice(b"service message",b"unrecorded prefix".to_vec(),false);
+    assert_eq!(output.snapshot(),b"user s!");
+}

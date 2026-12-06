@@ -1,3 +1,4 @@
+use aster_core::extension_error::ExtensionError as Error;
 use aster_core::config::CustomScheme;
 use aster_core::update::newer;
 use aster_ext::{Manifest, relative_path};
@@ -30,38 +31,38 @@ pub struct Package<'a> {
 }
 
 impl<'a> Package<'a> {
-    pub fn read(bytes: &'a [u8]) -> Result<Self, String> {
-        if bytes.len() as u64 > MAX_ARCHIVE { return Err("Extension archive is too large".into()); }
-        let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(text)?;
-        if archive.len() > MAX_ENTRIES { return Err("Extension archive contains too many entries".into()); }
+    pub fn read(bytes: &'a [u8]) -> Result<Self, Error> {
+        if bytes.len() as u64 > MAX_ARCHIVE { return Err(Error::ArchiveSize); }
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(archive_error)?;
+        if archive.len() > MAX_ENTRIES { return Err(Error::Entries); }
         let mut entries = HashSet::new();
         let mut paths = HashMap::new();
         let mut files = Vec::new();
         let mut dirs = HashSet::new();
         let mut total = 0u64;
         for index in 0..archive.len() {
-            let entry = archive.by_index(index).map_err(text)?;
+            let entry = archive.by_index(index).map_err(archive_error)?;
             let mut path = entry.name().replace('\\', "/");
             let directory = entry.is_dir();
             if directory { path = path.trim_end_matches('/').into(); }
-            relative_path(&path)?;
+            relative_path(&path).map_err(|_| Error::Path(path.clone()))?;
             let kind = entry.unix_mode().unwrap_or_default() & 0o170000;
             if !matches!(kind, 0 | 0o100000 | 0o040000) || entry.is_symlink() {
-                return Err(format!("Unsupported archive entry: {path}"));
+                return Err(Error::UnsupportedEntry(path));
             }
             if !entries.insert(path.clone()) {
-                return Err(format!("Duplicate archive entry: {path}"));
+                return Err(Error::DuplicateEntry(path));
             }
             for i in path.match_indices('/').map(|(i, _)| i).chain(std::iter::once(path.len())) {
                 let component = &path[..i];
                 if paths.insert(component.to_lowercase(), component.to_owned()).is_some_and(|known| known != component) {
-                    return Err(format!("Conflicting archive path: {path}"));
+                    return Err(Error::Conflict(path));
                 }
                 if i < path.len() || directory { dirs.insert(component.to_owned()); }
             }
             if directory { continue; }
             total = total.saturating_add(entry.size());
-            if total > MAX_EXTRACTED { return Err("Unpacked extension is too large".into()); }
+            if total > MAX_EXTRACTED { return Err(Error::ExpandedSize); }
             files.push(File {
                 path, index, size: entry.size(),
                 #[cfg(unix)]
@@ -69,71 +70,71 @@ impl<'a> Package<'a> {
             });
         }
         if files.iter().any(|file| dirs.contains(&file.path)) {
-            return Err("An archive path is both a file and a directory".into());
+            return Err(Error::FileDirectory);
         }
         if !files.iter().any(|file| file.path == MANIFEST) {
             let prefix = files.first().and_then(|file| file.path.split_once('/')).map(|(prefix, _)| format!("{prefix}/"))
-                .ok_or("Missing extension.toml")?;
+                .ok_or(Error::ManifestMissing)?;
             for file in &mut files {
-                file.path = file.path.strip_prefix(&prefix).ok_or("Expected one extension directory in the archive")?.into();
+                file.path = file.path.strip_prefix(&prefix).ok_or(Error::SingleDirectory)?.into();
             }
         }
-        let manifest = Manifest::parse(&Self::read_text(&mut archive, &files, MANIFEST)?)?;
+        let manifest = Manifest::parse_checked(&Self::read_text(&mut archive, &files, MANIFEST)?).map_err(Error::Manifest)?;
         if let Some(command) = &manifest.command {
             let command = command.replace('\\', "/");
             if !files.iter().any(|file| file.path == command) {
-                return Err(format!("Missing extension executable: {command}"));
+                return Err(Error::Executable(command));
             }
         }
         for scheme in &manifest.schemes {
             let source = Self::read_text(&mut archive, &files, &scheme.file)?;
-            let scheme_data: CustomScheme = toml::from_str(&source).map_err(text)?;
+            let scheme_data: CustomScheme = toml::from_str(&source).map_err(|_| Error::Scheme(scheme.file.clone()))?;
             if scheme_data.name.trim().is_empty() || scheme_data.palette().is_none() {
-                return Err(format!("Invalid extension color scheme: {}", scheme.file));
+                return Err(Error::Scheme(scheme.file.clone()));
             }
         }
         Ok(Self { manifest, archive, files })
     }
 
-    fn read_text(archive: &mut ZipArchive<Cursor<&[u8]>>, files: &[File], path: &str) -> Result<String, String> {
+    fn read_text(archive: &mut ZipArchive<Cursor<&[u8]>>, files: &[File], path: &str) -> Result<String, Error> {
         let normalized = path.replace('\\', "/");
-        let file = files.iter().find(|file| file.path == normalized).ok_or_else(|| format!("Missing extension file: {path}"))?;
+        let file = files.iter().find(|file| file.path == normalized).ok_or_else(|| Error::FileMissing(path.into()))?;
         let mut content = String::new();
-        archive.by_index(file.index).map_err(text)?.take(MAX_TEXT + 1).read_to_string(&mut content).map_err(text)?;
-        if content.len() as u64 > MAX_TEXT { return Err(format!("Extension file is too large: {path}")); }
+        archive.by_index(file.index).map_err(archive_error)?.take(MAX_TEXT + 1).read_to_string(&mut content)?;
+        if content.len() as u64 > MAX_TEXT { return Err(Error::FileSize(path.into())); }
         Ok(content)
     }
 
-    pub fn check_version(&self, installed: Option<&str>, expected: Option<(&str, &str)>) -> Result<(), String> {
+    pub fn check_version(&self, installed: Option<&str>, expected: Option<(&str, &str)>) -> Result<(), Error> {
         if expected.is_some_and(|(id, version)| self.manifest.id != id || self.manifest.version != version) {
-            return Err("The extension manifest does not match the catalog".into());
+            return Err(Error::Mismatch);
         }
         if installed.is_some_and(|version| !newer(&self.manifest.version, version)) {
-            return Err("The extension is already installed at this version or a newer version".into());
+            return Err(Error::Installed);
         }
         Ok(())
     }
 
-    pub fn stage(mut self, root: &Path) -> Result<Staging, String> {
+    pub fn stage(mut self, root: &Path) -> Result<Staging, Error> {
         let stage = Staging::new(root)?;
         for file in self.files {
             let path = stage.0.join(&file.path);
-            if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(text)?; }
-            let mut output = fs::File::options().create_new(true).write(true).open(&path).map_err(text)?;
-            let mut input = self.archive.by_index(file.index).map_err(text)?.take(file.size + 1);
-            if io::copy(&mut input, &mut output).map_err(text)? != file.size {
-                return Err(format!("Archive entry size does not match: {}", file.path));
+            if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+            let mut output = fs::File::options().create_new(true).write(true).open(&path)?;
+            let mut input = self.archive.by_index(file.index).map_err(archive_error)?.take(file.size + 1);
+            if io::copy(&mut input, &mut output)? != file.size {
+                return Err(Error::EntrySize(file.path));
             }
             #[cfg(unix)]
             if file.executable_bits != 0 {
                 use std::os::unix::fs::PermissionsExt;
-                output.set_permissions(fs::Permissions::from_mode(0o644 | file.executable_bits)).map_err(text)?;
+                output.set_permissions(fs::Permissions::from_mode(0o644 | file.executable_bits))?;
             }
         }
         #[cfg(unix)]
         if let Some(command) = self.manifest.command {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(stage.0.join(command.replace('\\', "/")), fs::Permissions::from_mode(0o755)).map_err(text)?;
+            fs::set_permissions(stage.0.join(command.replace('\\', "/")), fs::Permissions::from_mode(0o755))?;
         }
         Ok(stage)
     }
@@ -142,34 +143,34 @@ impl<'a> Package<'a> {
 pub struct Staging(PathBuf);
 
 impl Staging {
-    fn new(root: &Path) -> Result<Self, String> {
+    fn new(root: &Path) -> Result<Self, Error> {
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(root).map_err(text)?;
+        fs::create_dir_all(root)?;
         loop {
             let path = root.join(format!("{STAGING_PREFIX}{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error.into()),
             }
         }
     }
 
-    pub fn place(self, root: &Path, destination: &Path, updating: bool) -> Result<(), String> {
+    pub fn place(self, root: &Path, destination: &Path, updating: bool) -> Result<(), Error> {
         if !updating {
-            if destination.symlink_metadata().is_ok() { return Err("The extension directory already exists".into()); }
-            return fs::rename(&self.0, destination).map_err(text);
+            if destination.symlink_metadata().is_ok() { return Err(Error::Exists); }
+            return fs::rename(&self.0, destination).map_err(Error::Io);
         }
         let backup = Self::new(root)?;
         let original = backup.0.join("original");
-        fs::rename(destination, &original).map_err(text)?;
+        fs::rename(destination, &original)?;
         if let Err(error) = fs::rename(&self.0, destination) {
             if let Err(rollback) = fs::rename(&original, destination) {
                 let path = backup.0.display().to_string();
                 std::mem::forget(backup);
-                return Err(format!("{error}. Could not restore the extension from {path}: {rollback}"));
+                return Err(Error::Restore(path,format!("{error}, {rollback}")));
             }
-            return Err(error.to_string());
+            return Err(error.into());
         }
         Ok(())
     }
@@ -185,8 +186,8 @@ impl Drop for Staging {
     }
 }
 
-fn text(error: impl std::fmt::Display) -> String {
-    error.to_string()
+fn archive_error(error: zip::result::ZipError) -> Error {
+    Error::Archive(error.to_string())
 }
 
 #[cfg(test)]

@@ -618,7 +618,7 @@ impl App {
                 let grid = pane_inner_with(self.pane_terminal_rect(card.pane, rect), s, &self.config.terminal);
                 let source = Rect::new(0.0, 0.0, m.w * size.cols as f32 + rect.w - grid.w, m.h * size.rows as f32 + rect.h - grid.h);
                 let scale = crate::overview::preview_scale(area, source);
-                let origin = (area.x + (area.w - scale * source.w) * 0.5, area.y + (area.h - scale * source.h) * 0.5);
+                let origin = crate::overview::preview_origin(area, grid, scale);
                 let from = g.dl.instances.len();
                 g.dl.rect(source, theme.background);
                 self.draw_pane(g, card.pane, (source, source), false, (m, 0.0, 0.0), (1.0, false));

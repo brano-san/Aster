@@ -202,16 +202,21 @@ struct Server {
     host: Arc<Host>,
 }
 
+#[cfg(any(test,target_os = "linux"))]
+fn adopt_transferred<T>(sessions: impl IntoIterator<Item=(SessionInfo,Vec<u8>,T)>, mut adopt: impl FnMut(SessionInfo,Vec<u8>,T) -> Result<(),PlatformError>) {
+    for (info,replay,spawned) in sessions {
+        let id = info.id;
+        if let Err(error) = adopt(info,replay,spawned) { tracing::warn!(session = id, reason = %error.message, "could not install transferred shell"); }
+    }
+}
+
 fn server<P: Platform>(endpoint: &str) -> io::Result<Option<Server>> {
     #[cfg(target_os = "linux")]
     if std::env::args().nth(3).as_deref() == Some("--handover") {
         let fd = std::env::args().nth(4).and_then(|v| v.parse().ok()).ok_or(io::ErrorKind::InvalidInput)?;
         let transfer = aster_platform_linux::handover::restore(endpoint,fd)?;
         let host = Arc::new(Host::new(transfer.next));
-        for (info,replay,spawned) in transfer.sessions {
-            let id = info.id;
-            if let Err(error) = host.adopt(info,replay,spawned) { tracing::warn!(session = id, reason = %error.message, "could not install transferred shell"); }
-        }
+        adopt_transferred(transfer.sessions, |info,replay,spawned| host.adopt(info,replay,spawned));
         return Ok(Some(Server { listener:transfer.listener, token:Arc::from(transfer.token),host }));
     }
     let listener = match P::listen_pty_host(endpoint) {

@@ -127,3 +127,31 @@ fn first_workspace_folder_uses_the_process_without_an_osc_cwd() {
     a.workspace_root_resolved(pane, "/work/sub", "/work");
     assert_eq!(a.workspace_info.root.as_deref(), Some("/work"));
 }
+
+#[test]
+fn workspace_offer_records_acceptance_and_expiry_but_survives_other_toasts() {
+    let mut a = app();
+    a.open_default_tab();
+    a.submit_workspace_name(false, "Tools");
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    let now = std::time::Instant::now();
+    for (root, accept) in [("/projects/r2-expired", false), ("/projects/r2-accepted", true)] {
+        a.workspace_root_resolved(pane,root,root);
+        let key = a.workspace_offers.front().unwrap().key.clone();
+        a.toast("other".into(),TOAST);
+        a.expire_workspace_offers(now);
+        assert_eq!(a.workspace_offers.front().unwrap().key,key);
+        assert!(!OFFERED.lock().unwrap().contains(&key));
+        let offer = a.workspace_offers.front_mut().unwrap();
+        if accept {
+            offer.button = aster_gfx::render::Rect::new(4.0,4.0,30.0,20.0);
+            assert!(a.accept_workspace_offer(8.0,8.0));
+        } else {
+            offer.until = Some(now);
+            a.expire_workspace_offers(now);
+        }
+        assert!(a.workspace_offers.is_empty());
+        assert!(OFFERED.lock().unwrap().contains(&key));
+    }
+}

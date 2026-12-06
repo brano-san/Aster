@@ -1,3 +1,4 @@
+use aster_core::transfer_message::TransferMessage as Message;
 use aster_proto::download::Collision;
 use aster_ssh::download_target::{Destination, Target};
 use aster_zmodem::frame::{detect, Detected};
@@ -36,7 +37,8 @@ impl Outcome {
         self.terminal.extend_from_slice(bytes);
     }
 
-    fn say(&mut self, text: &str) {
+    fn say(&mut self, message: Message) {
+        let text = message.message();
         self.terminal.extend_from_slice(format!("\r\n\x1b[1m[{text}]\x1b[0m\r\n").as_bytes());
     }
 
@@ -162,12 +164,12 @@ impl Transfer {
                 self.trailer.clear();
                 match kind {
                     Detected::Receive => {
-                        out.say("The remote side wants to send files: Enter receives them into Downloads, Esc refuses");
+                        out.say(Message::Incoming);
                         self.mode = Mode::Asking { waiting: bytes[at..].to_vec() };
                         out.note = Some(Note::Incoming);
                     }
                     Detected::Send => {
-                        out.say("The remote side is waiting for files: drop them onto the window or type a path and press Enter; Esc cancels");
+                        out.say(Message::Offered);
                         self.mode = Mode::Offered { waiting: bytes[at..].to_vec() };
                         out.note = Some(Note::AwaitingFiles);
                     }
@@ -187,7 +189,7 @@ impl Transfer {
         let mut out = Outcome::default();
         let Mode::Asking { waiting } = &mut self.mode else { return out };
         let waiting = std::mem::take(waiting);
-        out.say("Receiving files");
+        out.say(Message::Receiving);
         self.mode = Mode::Receiving { rx: Receiver::new(), file: None, shown: Instant::now() };
         out.note = Some(Note::Running);
         self.receive(&waiting, &mut out);
@@ -204,11 +206,11 @@ impl Transfer {
                     match Target::reserve(&self.downloads, &aster_ssh::sftp::local_name(&name), Collision::KeepBoth) {
                         Ok(Destination::Collision { .. }) => unreachable!(),
                         Ok(Destination::File(target, f)) => {
-                            out.say(&format!("Receiving {name}{}", size.map(|s| format!(" ({})", human(s))).unwrap_or_default()));
+                            out.say(Message::Receive(format!("{name}{}",size.map(|s| format!(" ({})",human(s))).unwrap_or_default())));
                             *file = Some(Box::new(Incoming { file: f, target, name, written: 0, size }));
                         }
                         Err(e) => {
-                            out.say(&format!("Cannot save {name}: {e}"));
+                            out.say(Message::Save(name,e.to_string()));
                             out.write.push(rx.abort());
                             ended = Some(&[][..]);
                             break;
@@ -218,7 +220,7 @@ impl Transfer {
                 RxEvent::Data(data) => {
                     if let Some(f) = file.as_mut() {
                         if f.file.write_all(&data).is_err() {
-                            out.say(&format!("Cannot write {}", f.name));
+                            out.say(Message::Write(f.name.clone()));
                             out.write.push(rx.abort());
                             *file = None;
                             ended = Some(&[][..]);
@@ -236,18 +238,18 @@ impl Transfer {
                     if let Some(f) = file.take() {
                         drop(f.file);
                         match f.target.finish() {
-                            Ok(path) => out.say(&format!("Saved {} to {}", f.name, path.display())),
-                            Err(e) => { out.say(&format!("Cannot save {}: {e}", f.name)); out.write.push(rx.abort()); ended = Some(&[][..]); break; }
+                            Ok(path) => out.say(Message::Saved(f.name,path.display().to_string())),
+                            Err(e) => { out.say(Message::Save(f.name,e.to_string())); out.write.push(rx.abort()); ended = Some(&[][..]); break; }
                         }
                     }
                 }
                 RxEvent::Done => {
-                    out.say("Transfer complete");
+                    out.say(Message::Complete);
                     ended = Some(&GOODBYE[..]);
                 }
                 RxEvent::Aborted => {
                     drop(file.take());
-                    out.say("Transfer cancelled");
+                    out.say(Message::Cancelled);
                     ended = Some(&CANCEL_TAIL[..]);
                 }
             }
@@ -270,14 +272,14 @@ impl Transfer {
                         out.status(&format!("{} {}%", names.get(file).cloned().unwrap_or_default(), sent * 100 / total));
                     }
                 }
-                TxEvent::FileDone(i) => out.say(&format!("Sent {}", names.get(i).cloned().unwrap_or_default())),
-                TxEvent::Skipped(i) => out.say(&format!("The remote side skipped {}", names.get(i).cloned().unwrap_or_default())),
+                TxEvent::FileDone(i) => out.say(Message::Sent(names.get(i).cloned().unwrap_or_default())),
+                TxEvent::Skipped(i) => out.say(Message::Skipped(names.get(i).cloned().unwrap_or_default())),
                 TxEvent::Done => {
-                    out.say("Transfer complete");
+                    out.say(Message::Complete);
                     ended = Some(&LINE_END[..]);
                 }
                 TxEvent::Aborted => {
-                    out.say("Transfer cancelled");
+                    out.say(Message::Cancelled);
                     ended = Some(&CANCEL_TAIL[..]);
                 }
             }
@@ -305,14 +307,14 @@ impl Transfer {
                     sizes.push(file.source.len());
                     files.push(file);
                 }
-                Err(e) => out.say(&e),
+                Err(e) => out.say(e),
             }
         }
         if files.is_empty() {
             self.mode = Mode::Offered { waiting };
             return out;
         }
-        out.say(&format!("Sending {}", names.join(", ")));
+        out.say(Message::Sending(names.join(", ")));
         self.mode = Mode::Sending { tx: Box::new(Sender::new(files)), names, sizes, shown: Instant::now() };
         out.note = Some(Note::Running);
         self.send(&waiting, &mut out);
@@ -325,11 +327,11 @@ impl Transfer {
             Mode::Idle => return out,
             Mode::Receiving { rx, file, .. } => {
                 drop(file.take());
-                (rx.abort(), "Transfer cancelled")
+                (rx.abort(), Message::Cancelled)
             }
-            Mode::Sending { tx, .. } => (tx.abort(), "Transfer cancelled"),
-            Mode::Offered { .. } => (abort_sequence(), "Transfer cancelled"),
-            Mode::Asking { .. } => (abort_sequence(), "Refused the files"),
+            Mode::Sending { tx, .. } => (tx.abort(), Message::Cancelled),
+            Mode::Offered { .. } => (abort_sequence(), Message::Cancelled),
+            Mode::Asking { .. } => (abort_sequence(), Message::Refused),
         };
         out.write.push(abort);
         out.say(text);
@@ -347,12 +349,12 @@ impl Transfer {
     }
 }
 
-fn open(path: &Path) -> Result<SendFile, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn open(path: &Path) -> Result<SendFile, Message> {
+    let meta = std::fs::metadata(path).map_err(|e| Message::Read(path.display().to_string(), e.to_string()))?;
     if !meta.is_file() {
-        return Err(format!("{} is not a file; only files can be sent", path.display()));
+        return Err(Message::NotFile(path.display().to_string()));
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = std::fs::File::open(path).map_err(|e| Message::Read(path.display().to_string(), e.to_string()))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     Ok(SendFile { name, modified, source: Box::new(LocalFile(file, meta.len())) })

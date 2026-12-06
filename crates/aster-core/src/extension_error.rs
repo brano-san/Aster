@@ -1,0 +1,93 @@
+use crate::i18n::{t, tf};
+
+#[derive(Debug)]
+pub enum ExtensionError {
+    ArchiveSize,
+    Entries,
+    UnsupportedEntry(String),
+    DuplicateEntry(String),
+    Conflict(String),
+    ExpandedSize,
+    FileDirectory,
+    ManifestMissing,
+    SingleDirectory,
+    Executable(String),
+    Scheme(String),
+    FileMissing(String),
+    FileSize(String),
+    Mismatch,
+    Installed,
+    EntrySize(String),
+    Exists,
+    NotInstalled,
+    Permission,
+    Folder,
+    DuplicateId(String),
+    Outside,
+    Changed,
+    Https,
+    DownloadSize,
+    Download(String),
+    Zip,
+    InvalidCatalog(String),
+    OutsideFile(String),
+    Restore(String, String),
+    Archive(String),
+    Path(String),
+    Manifest(aster_ext::ManifestError),
+    Catalog(String),
+    Io(std::io::Error),
+}
+
+impl ExtensionError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::ArchiveSize => t("Extension archive is too large").into(),
+            Self::Entries => t("Extension archive contains too many entries").into(),
+            Self::UnsupportedEntry(path) => tf("Unsupported archive entry: {path}", &[("path", path)]),
+            Self::DuplicateEntry(path) => tf("Duplicate archive entry: {path}", &[("path", path)]),
+            Self::Conflict(path) => tf("Conflicting archive path: {path}", &[("path", path)]),
+            Self::ExpandedSize => t("Unpacked extension is too large").into(),
+            Self::FileDirectory => t("An archive path is both a file and a directory").into(),
+            Self::ManifestMissing => t("Missing extension.toml").into(),
+            Self::SingleDirectory => t("Expected one extension directory in the archive").into(),
+            Self::Executable(path) => tf("Missing extension executable: {path}", &[("path", path)]),
+            Self::Scheme(path) => tf("Invalid extension color scheme: {path}", &[("path", path)]),
+            Self::FileMissing(path) => tf("Missing extension file: {path}", &[("path", path)]),
+            Self::FileSize(path) => tf("Extension file is too large: {path}", &[("path", path)]),
+            Self::Mismatch => t("The extension manifest does not match the catalog").into(),
+            Self::Installed => t("The extension is already installed at this version or a newer version").into(),
+            Self::EntrySize(path) => tf("Archive entry size does not match: {path}", &[("path", path)]),
+            Self::Exists => t("The extension directory already exists").into(),
+            Self::NotInstalled => t("Extension is no longer installed").into(),
+            Self::Permission => t("Extension permissions changed").into(),
+            Self::Folder => t("Extensions folder is unavailable").into(),
+            Self::DuplicateId(id) => tf("Duplicate extension id: {id}", &[("id", id)]),
+            Self::Outside => t("Extension directory is outside the extensions folder").into(),
+            Self::Changed => t("The extension directory has changed").into(),
+            Self::Https => t("Only HTTPS addresses are supported").into(),
+            Self::Download(reason) => tf("Extension download failed: {reason}", &[("reason",reason)]),
+            Self::DownloadSize => t("Extension download is too large").into(),
+            Self::Zip => t("Choose a .zip extension archive").into(),
+            Self::InvalidCatalog(id) => tf("Invalid or duplicate catalog entry: {id}", &[("id", id)]),
+            Self::OutsideFile(path) => tf("Extension file is outside its directory or is not a file: {path}", &[("path", path)]),
+            Self::Restore(path, reason) => tf("Could not restore the extension from {path}: {reason}", &[("path", path), ("reason", reason)]),
+            Self::Archive(reason) => tf("Cannot read the extension archive: {reason}", &[("reason", reason)]),
+            Self::Path(path) => tf("Invalid extension path: {path}", &[("path", path)]),
+            Self::Manifest(error) => match error {
+                aster_ext::ManifestError::Syntax(reason) => tf("Invalid extension manifest: {reason}", &[("reason", reason.message())]),
+                aster_ext::ManifestError::Id(id) => tf("Invalid extension id: {id}", &[("id",id)]),
+                aster_ext::ManifestError::Duplicate(id) => tf("Duplicate extension id: {id}", &[("id",id)]),
+                aster_ext::ManifestError::Identity => t("Extension name and version must not be empty").into(),
+                aster_ext::ManifestError::Command(id) => tf("Invalid or repeated command id or title: {id}", &[("id",id)]),
+                aster_ext::ManifestError::Path(path) => tf("Invalid extension path: {path}", &[("path",path)]),
+            },
+            Self::Catalog(reason) => tf("Cannot read the extension catalog: {reason}", &[("reason", reason)]),
+            Self::Io(error) => crate::i18n::platform_error(error.kind(), &error.to_string()),
+        }
+    }
+}
+
+impl From<std::io::Error> for ExtensionError {
+    fn from(error: std::io::Error) -> Self { Self::Io(error) }
+}

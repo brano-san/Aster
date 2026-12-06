@@ -13,7 +13,8 @@ pub enum DiffError {
     Status,
     Original,
     Cwd,
-    Exit(String),
+    Reader,
+    Exit(Option<i32>, String),
     Io(std::io::Error),
 }
 
@@ -30,7 +31,12 @@ impl DiffError {
             Self::Status => t("Invalid Git status data").into(),
             Self::Original => t("Missing original path").into(),
             Self::Cwd => t("Working directory unavailable").into(),
-            Self::Exit(reason) => tf("Git command failed: {reason}", &[("reason", reason)]),
+            Self::Reader => t("Could not read the file list").into(),
+            Self::Exit(code, detail) => {
+                let reason = code.map_or_else(|| t("process terminated").to_owned(), |n| tf("exit code {code}", &[("code",&n.to_string())]));
+                let reason = if detail.is_empty() { reason } else { format!("{reason}: {detail}") };
+                tf("Git command failed: {reason}", &[("reason",&reason)])
+            }
             Self::Io(error) => error.to_string(),
         }
     }

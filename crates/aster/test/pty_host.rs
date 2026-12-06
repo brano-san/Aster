@@ -23,3 +23,16 @@ fn idle_exit_requires_thirty_continuous_seconds_without_clients_or_sessions() {
     assert!(!idle.expired(now + Duration::from_secs(60), true));
     assert!(idle.expired(now + Duration::from_secs(61), true));
 }
+
+#[test]
+fn failed_adoption_preserves_earlier_sessions_and_installs_later_ones() {
+    let sessions = [1,2,3].map(|id| (session(id),vec![id as u8],id));
+    let mut installed = Vec::new();
+    adopt_transferred(sessions, |info,replay,spawned| {
+        assert_eq!((info.id,replay),(spawned,vec![spawned as u8]));
+        if spawned == 2 { return Err(PlatformError::new(-1,"unavailable")); }
+        installed.push(spawned);
+        Ok(())
+    });
+    assert_eq!(installed,[1,3]);
+}

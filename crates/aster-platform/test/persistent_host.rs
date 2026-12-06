@@ -116,14 +116,18 @@ fn a_quick_shell_exit_can_be_attached_with_its_output() {
 fn session_flushes_share_an_absolute_deadline() {
     let (a, ar) = channel();
     let (b, br) = channel();
-    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    let (c, cr) = channel();
+    let start = std::time::Instant::now();
     let worker = std::thread::spawn(move || {
-        let Input::Flush(first) = ar.recv().unwrap() else { panic!() };
-        let Input::Flush(_second) = br.recv().unwrap() else { panic!() };
-        first.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(180));
+        for request in [ar,br,cr] {
+            let Input::Flush(ack) = request.recv().unwrap() else { panic!() };
+            std::thread::sleep(Duration::from_millis(960));
+            let _ = ack.send(());
+        }
     });
-    let result = flush_inputs([&a,&b], deadline);
+    let result = flush_inputs([&a,&b,&c], start + Duration::from_secs(2));
+    let elapsed = start.elapsed();
     worker.join().unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(elapsed < Duration::from_millis(2700), "{elapsed:?}");
 }

@@ -124,6 +124,7 @@ fn overview_renders_live_grids_without_resizing_and_routes_selection_to_the_othe
     a.frame(&mut gfx, false);
     let first = a.focused_pane().unwrap();
     let size = a.panes[&first].terminal.lock().size();
+    let source = a.layout.panes.iter().find(|(pane,_)| *pane == first).unwrap().1;
     a.panes[&first].terminal.lock().feed(b"first card");
     a.open_default_tab();
     a.frame(&mut gfx, false);
@@ -133,7 +134,15 @@ fn overview_renders_live_grids_without_resizing_and_routes_selection_to_the_othe
     let cards = a.overview_cards().1;
     assert_eq!(cards.len(), 2);
     assert!(cards.iter().all(|c| c.rect.w <= a.size.0 * 0.45 && c.rect.h < a.size.1));
-    assert!(crate::overview::preview_scale(cards[0].rect, cards[0].rect) < 1.0);
+    let area = cards[0].rect;
+    assert!(source.w > area.w && source.h > area.h);
+    let scale = crate::overview::preview_scale(area, source);
+    assert!((scale - (area.w / source.w).min(area.h / source.h)).abs() < 0.001);
+    let inner = area.inset(4.0,4.0);
+    let grid = crate::view::pane_inner_with(source, a.ui(), &a.config.terminal);
+    let (x,y) = crate::overview::preview_origin(inner,grid,scale);
+    assert!((x + grid.x * scale - inner.x).abs() < 0.001);
+    assert!((y + grid.y * scale - inner.y).abs() < 0.001);
     assert!(cards[0].rect.right() <= cards[1].rect.x || cards[0].rect.bottom() <= cards[1].rect.y);
     assert_eq!(a.panes[&first].terminal.lock().size(), size);
     let key = |key| Event::Key { key, mods: Mods::NONE, pressed: true };
@@ -2472,13 +2481,15 @@ fn printable_altgr_reaches_the_pane_under_disambiguation() {
     a.on_event(Event::Focus(true));
     a.frame(&mut gfx, false);
     let native = |key, mods, pressed, character, text: &str| Event::NativeKey {
-        key: Key::Char(key), mods, pressed, details: crate::keyboard_protocol::KeyDetails { unmodified: Some(character), text: text.into(), ..Default::default() },
+        key: Key::Char(key), mods, pressed, details: crate::keyboard_protocol::KeyDetails { altgr: key == 'Q', unmodified: Some(character), text: text.into(), ..Default::default() },
     };
     a.focused_terminal().unwrap().lock().feed(b"\x1b[>1u");
     a.take_effects();
     a.on_event(native('Q', Mods { alt: true, ctrl: true, ..Mods::NONE }, true, 'q', "@"));
     a.on_event(Event::Char('@'));
     assert_eq!(writes(&a.take_effects()), [b"@"]);
+    a.on_event(native('1', Mods { alt: true, ctrl: true, ..Mods::NONE }, true, '1', "1"));
+    assert_eq!(writes(&a.take_effects()), [b"\x1b[49;7u"]);
 }
 
 
@@ -2512,8 +2523,12 @@ fn plain_text_keys_report_release_with_only_the_event_flag() {
     a.take_effects();
     a.on_event(native('J', Mods::NONE, true, 'j', "j"));
     a.on_event(Event::Char('j'));
+    let mut repeat = native('J', Mods::NONE, true, 'j', "j");
+    if let Event::NativeKey { details, .. } = &mut repeat { details.repeat = true; }
+    a.on_event(repeat);
+    a.on_event(Event::Char('j'));
     a.on_event(native('J', Mods::NONE, false, 'j', ""));
-    assert_eq!(writes(&a.take_effects()), [b"j".as_slice(), b"\x1b[106;1:3u"]);
+    assert_eq!(writes(&a.take_effects()), [b"j".as_slice(), b"j", b"\x1b[106;1:3u"]);
 }
 
 
@@ -2535,6 +2550,10 @@ fn fixture_view_preserves_its_grid_when_the_pane_resizes() {
 fn command_history_duration_units_follow_the_elapsed_time() {
     let duration = crate::command_output::duration;
     assert_eq!([850, 12400, 185000, 3720000].map(duration), ["850 ms", "12.4 s", "3 min 5 s", "1 h 2 min"]);
+    assert_eq!([59949,59950,59999,60000].map(duration), ["59.9 s","1 min 0 s","1 min 0 s","1 min 0 s"]);
+    crate::i18n::set_language("ru");
+    assert!(duration(12400).starts_with("12,4 "));
+    crate::i18n::set_language("en");
 }
 
 #[test]
@@ -2580,6 +2599,15 @@ fn multiplexer_mapping_requires_our_listing_and_obeys_the_window_limit() {
     a.mux_event(source, Mux::ListEnd(Some(nonce), false));
     a.mux_event(source, Mux::Window(41));
     assert!(!a.take_effects().is_empty());
+    a.mux_event(source, Mux::ListEnd(None,true));
+    a.mux_event(source, Mux::ListStart(nonce));
+    a.mux_event(source, Mux::Listed(nonce, 3, Layout::Pane(3), "new".into()));
+    a.mux_event(source, Mux::ListEnd(Some(nonce), false));
+    assert_eq!(a.tabs.len(), 3);
+    a.mux_event(source, Mux::Exit);
+    a.take_effects();
+    a.mux_event(source, Mux::Enter);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write {..})));
 }
 
 #[test]

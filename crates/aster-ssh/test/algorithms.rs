@@ -32,17 +32,17 @@ fn configured_algorithms_preserve_order_and_protocol_extensions() {
     assert_eq!(p.key.iter().map(|k| k.as_str()).collect::<Vec<_>>(), ["rsa-sha2-512", "ssh-ed25519"]);
     assert_eq!(p.compression.as_ref(), &[compression::ZLIB_LEGACY, compression::NONE]);
     assert_eq!(warnings.len(), 2);
-    assert!(warnings[0].contains("absent-cipher"));
-    assert!(warnings[1].contains("absent-key"));
+    assert!(warnings.contains(&Diagnostic::Unknown("cipher","absent-cipher".into())));
+    assert!(warnings.contains(&Diagnostic::Unknown("host-key","absent-key".into())));
 }
 
 #[test]
 fn entirely_unsupported_list_rejects_connection() {
     let options = Algorithms { kex: vec!["unknown".into()], ..Algorithms::default() };
     let (result, warnings) = preferred(&options);
-    assert!(result.unwrap_err().contains("kex"));
+    assert!(result.unwrap_err() == Diagnostic::NoAlgorithms("kex"));
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("unknown"));
+    assert!(warnings[0] == Diagnostic::Unknown("kex","unknown".into()));
 }
 
 #[test]

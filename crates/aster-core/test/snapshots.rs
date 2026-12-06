@@ -155,3 +155,17 @@ fn all_window_capture_uses_each_windows_active_workspace() {
         assert_eq!(window.tabs[0].title.as_deref(), Some("active"));
     }
 }
+
+#[test]
+fn all_windows_snapshot_omits_windows_with_only_private_or_held_tabs() {
+    let mut skipped = app(Config::default());
+    skipped.open_tab(Profile { private: true, ..Default::default() });
+    skipped.open_tab(Profile { hold: true, ..Default::default() });
+    let mut saved = app(Config::default());
+    saved.open_default_tab();
+    for (first, other) in [(&skipped,&saved),(&saved,&skipped)] {
+        let (_,snapshot) = first.build_window_snapshot("Public",Some(vec![other]));
+        assert_eq!(snapshot.windows.len(),1);
+        assert_eq!(snapshot.windows[0].tabs.len(),1);
+    }
+}

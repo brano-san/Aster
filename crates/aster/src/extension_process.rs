@@ -63,7 +63,7 @@ fn request(id: u64, method: &str, params: Option<Value>) -> String {
 }
 
 fn run<P: Platform>(entry: &Installed, language: &str, input: Receiver<String>, post: &impl Fn(Update)) -> Result<(), String> {
-    let file = super::extensions::entry_path(&entry.directory, entry.manifest.command.as_deref().unwrap_or_default())?;
+    let file = super::extensions::entry_path(&entry.directory, entry.manifest.command.as_deref().unwrap_or_default()).map_err(|e| e.message())?;
     let mut command = Command::new(file);
     command.args(&entry.manifest.args).current_dir(&entry.directory).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = P::spawn_extension(&mut command).map_err(|error| error.to_string())?;

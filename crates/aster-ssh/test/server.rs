@@ -195,7 +195,12 @@ impl server::Handler for Server {
         if !self.sessions.contains(&channel) {
             return Ok(());
         }
-        if data == b"exit\r" {
+        if data == b"close without status\r" {
+            session.close(channel)?;
+        } else if data == b"clean exit\r" {
+            session.exit_status_request(channel, 0)?;
+            session.close(channel)?;
+        } else if data == b"exit\r" {
             session.exit_status_request(channel, 7)?;
             session.close(channel)?;
         } else {

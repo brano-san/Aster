@@ -706,3 +706,14 @@ fn progress_is_kept_while_a_command_runs_and_cleared_when_the_shell_returns() {
     t.feed(b"\x1b]9;4;1;10\x07\x1b]133;A\x07$ ");
     assert_eq!(t.progress(), None);
 }
+
+#[test]
+fn echo_window_masks_only_the_secret_in_a_title() {
+    let (mut terminal, events) = term(40, 5);
+    terminal.protect_input(b"secret\n123");
+    terminal.feed(b"secret\x1b]2;project\x07\x1b]2;job se");
+    terminal.feed(b"cret 123\x07\r\n\x1b]133;A\x07");
+    let events = events.lock().unwrap();
+    assert!(events.contains(&VtEvent::Title("project".into())));
+    assert!(events.contains(&VtEvent::Title("job <secret> <secret>".into())));
+}

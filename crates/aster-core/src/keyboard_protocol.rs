@@ -6,6 +6,7 @@ use std::fmt::Write;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyDetails {
     pub repeat: bool,
+    pub altgr: bool,
     pub unmodified: Option<char>,
     pub shifted: Option<char>,
     pub base: Option<char>,
@@ -45,7 +46,8 @@ pub(crate) fn encode(key: Key, mods: Mods, mode: TermMode, details: &KeyDetails,
     let printable = details.functional.is_none() && matches!(key, Key::Char(_) | Key::Space | Key::Other);
     let modified = mods.alt || mods.ctrl || mods.meta;
     let disambiguate = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
-    if !release && !(events && details.repeat) && !all && printable && (!disambiguate || !modified) { return None; }
+    let report_modified = modified && (disambiguate || events && details.repeat);
+    if !release && !all && printable && !report_modified { return None; }
     if !all && details.functional.is_none() && matches!(key, Key::Enter | Key::Tab | Key::Backspace) && (!mods.any() || !disambiguate || release) { return None; }
     if !all && !disambiguate && !events { return None; }
     let mut buffer = format!("\x1b[{number}");

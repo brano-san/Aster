@@ -3,7 +3,7 @@ use crate::graphics_stream::Kind;
 use crate::{Size, TermMode, Terminal, VtEvent};
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MIB: usize = 1024 * 1024;
 static NEXT_TEXTURE: AtomicU64 = AtomicU64::new(1 << 59);
@@ -25,6 +25,7 @@ struct Placement {
 struct Screen { placements: Vec<Placement> }
 
 pub(crate) struct Graphics {
+    decoder: crate::image_decoder::Decoder,
     screens: [Screen; 2],
     sources: VecDeque<Source>,
     partial: Option<(HashMap<String,String>, Vec<u8>)>,
@@ -32,7 +33,7 @@ pub(crate) struct Graphics {
 }
 
 impl Default for Graphics {
-    fn default() -> Self { Self { screens: Default::default(), sources: VecDeque::new(), partial: None, cap: 320*MIB } }
+    fn default() -> Self { Self { decoder: Default::default(), screens: Default::default(), sources: VecDeque::new(), partial: None, cap: 320*MIB } }
 }
 
 impl Graphics {
@@ -119,10 +120,11 @@ impl Graphics {
     }
 }
 
-fn base64(bytes: &[u8]) -> Option<Vec<u8>> {
+fn base64(bytes: &[u8], cancel: &AtomicBool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len()/4*3);
     let (mut value, mut bits, mut padding) = (0u16, 0, 0);
-    for &b in bytes {
+    for (i,&b) in bytes.iter().enumerate() {
+        if i % 4096 == 0 && cancel.load(Ordering::Relaxed) { return None; }
         if b.is_ascii_whitespace() { continue; }
         if b == b'=' { padding += 1; if padding > 2 { return None; } continue; }
         if padding > 0 { return None; }
@@ -154,25 +156,25 @@ pub(crate) enum DecodeMode { #[default] Immediate, Defer, Pending(Box<ImageJob>)
 type Decoded = (ImageJob, Result<Bitmap, &'static str>);
 
 impl ImageJob {
-    fn decode(mut self) -> Decoded {
+    fn decode(mut self, cancel: &AtomicBool) -> Decoded {
         let bytes = &self.data[self.start..];
         let result = match &self.protocol {
-            Protocol::Sixel(transparent) => crate::sixel::decode(bytes,*transparent).ok_or("EINVAL:invalid image"),
-            Protocol::Inline(_) => base64(bytes).and_then(|b| bitmap::decode(Cursor::new(b),2048).ok()).ok_or("EINVAL:invalid image"),
-            Protocol::Apc(f) => decode_apc(f,bytes),
+            Protocol::Sixel(transparent) => crate::sixel::decode(bytes,*transparent,cancel).ok_or("EINVAL:invalid image"),
+            Protocol::Inline(_) => base64(bytes,cancel).and_then(|b| bitmap::decode_with_cancel(Cursor::new(b),2048,cancel).ok()).ok_or("EINVAL:invalid image"),
+            Protocol::Apc(f) => decode_apc(f,bytes,cancel),
         };
         self.data = Vec::new();
         (self,result)
     }
 }
 
-fn decode_apc(f: &Fields, bytes: &[u8]) -> Result<Bitmap, &'static str> {
+fn decode_apc(f: &Fields, bytes: &[u8], cancel: &AtomicBool) -> Result<Bitmap, &'static str> {
     let action = value(f,"a","t");
     if !matches!(action,"t"|"T"|"q") || value(f,"t","d") != "d" { return Err("ENOTSUP:unsupported command"); }
-    let data = base64(bytes).ok_or("EINVAL:invalid encoding")?;
+    let data = base64(bytes,cancel).ok_or("EINVAL:invalid encoding")?;
     match value(f,"f","32") {
-        "100" => bitmap::png(Cursor::new(data),2048),
-        "24" | "32" => bitmap::raw([n(f,"s"),n(f,"v")],&data,value(f,"f","32") == "32"),
+        "100" => bitmap::png_with_cancel(Cursor::new(data),2048,cancel),
+        "24" | "32" => bitmap::raw([n(f,"s"),n(f,"v")],&data,value(f,"f","32") == "32",cancel),
         _ => return Err("ENOTSUP:unsupported format"),
     }.map_err(|_| "EINVAL:invalid image")
 }
@@ -287,9 +289,8 @@ impl Terminal {
 
     pub fn feed_shared(shared: &crate::FairMutex<Self>, bytes: &[u8], diagnostic: impl FnMut(&[u8],Vec<u8>)) {
         Self::feed_shared_with(shared,bytes,diagnostic,|job| {
-            let (send,recv) = std::sync::mpsc::sync_channel(1);
-            std::thread::Builder::new().name("aster-image-decode".into()).spawn(move || { let _ = send.send(job.decode()); }).ok()?;
-            recv.recv_timeout(std::time::Duration::from_secs(2)).ok()
+            let decoder = shared.lock().graphics.decoder.clone();
+            decoder.submit(move |cancel| job.decode(cancel)).wait(std::time::Duration::from_secs(2))
         });
     }
 
@@ -352,7 +353,7 @@ impl Terminal {
         let job = ImageJob { protocol,data,start,saved,seq,point:self.term.grid().cursor.point,screen:self.image_screen() };
         if immediate { self.finish_image(job,Err("EINVAL:no payload")); }
         else if matches!(self.image_decode,DecodeMode::Defer) { self.image_decode = DecodeMode::Pending(Box::new(job)); }
-        else { let (job,result) = job.decode(); self.finish_image(job,result); }
+        else { let (job,result) = job.decode(&AtomicBool::new(false)); self.finish_image(job,result); }
     }
 
     fn finish_image(&mut self, job: ImageJob, result: Result<Bitmap,&'static str>) {

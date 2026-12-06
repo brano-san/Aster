@@ -395,9 +395,11 @@ pub fn schedule_relaunch(exe: PathBuf) {
     let _ = RELAUNCH.set(exe);
 }
 
-pub fn relaunch_if_requested() {
+pub fn relaunch_if_requested<P: Platform>() {
     let Some(exe) = RELAUNCH.get() else { return };
-    if let Err(e) = std::process::Command::new(exe).env(RESTARTED_FROM, std::process::id().to_string()).spawn() {
+    let mut command = std::process::Command::new(exe);
+    P::prepare_relaunch(&mut command);
+    if let Err(e) = command.env(RESTARTED_FROM, std::process::id().to_string()).spawn() {
         tracing::error!("cannot restart Aster {}: {e}", exe.display());
     }
 }

@@ -16,6 +16,8 @@ pub enum Error {
     Command,
     Timeout,
     Startup,
+    StartupChanged,
+    Exit(u32,String),
     Expired,
     Unavailable,
     Encoding,

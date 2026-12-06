@@ -449,7 +449,7 @@ fn key_details(event: &winit::event::KeyEvent, key: Key, mods: Mods, locks: u8) 
         },
         _ => None,
     };
-    aster_core::keyboard_protocol::KeyDetails { locks, repeat: event.repeat, unmodified: char_of(&event.key_without_modifiers),
+    aster_core::keyboard_protocol::KeyDetails { locks, altgr: false, repeat: event.repeat, unmodified: char_of(&event.key_without_modifiers),
         shifted: mods.shift.then(|| char_of(&event.logical_key)).flatten(), base, functional, text: event.text.as_deref().unwrap_or_default().into() }
 }
 

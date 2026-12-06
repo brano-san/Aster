@@ -5,10 +5,11 @@ use crate::overlay::{OverlayKind, Pick};
 use crate::panes::PaneId;
 
 pub(crate) fn duration(ms: u64) -> String {
-    let sec = ms / 1000;
+    if ms < 1000 { return tf("{n} ms", &[("n", &ms.to_string())]); }
+    let tenths = ms / 100 + u64::from(ms % 100 >= 50);
+    let sec = tenths / 10;
     match sec {
-        0 => tf("{n} ms", &[("n", &ms.to_string())]),
-        1..60 => tf("{n} s", &[("n", &format!("{:.1}", ms as f64 / 1000.0))]),
+        0..60 => tf("{n} s", &[("n", &format!("{}{}{}", sec, crate::i18n::decimal_separator(), tenths % 10))]),
         60..3600 => tf("{m} min {s} s", &[("m", &(sec / 60).to_string()), ("s", &(sec % 60).to_string())]),
         _ => tf("{h} h {m} min", &[("h", &(sec / 3600).to_string()), ("m", &(sec / 60 % 60).to_string())]),
     }

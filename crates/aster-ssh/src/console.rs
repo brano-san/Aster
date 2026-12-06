@@ -22,6 +22,7 @@ pub struct Console {
     pub closed: bool,
     pub(crate) interactive: Option<Sender<SshEvent>>,
     pub(crate) forwards: Option<Sender<SshEvent>>,
+    pub(crate) diagnostic: fn(&aster_proto::ssh_diagnostic::Diagnostic) -> String,
     format_error: fn(&str) -> String,
 }
 
@@ -31,7 +32,7 @@ pub fn crlf(text: &str) -> String {
 
 impl Console {
     pub fn new(out: Sender<Vec<u8>>, input: UnboundedReceiver<Input>, size: (u16, u16)) -> Self {
-        Self { out, input, size, closed: false, interactive: None, forwards: None, format_error: str::to_owned }
+        Self { out, input, size, closed: false, interactive: None, forwards: None, format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
     }
 
     pub fn with_error_formatter(mut self, format_error: fn(&str) -> String) -> Self {

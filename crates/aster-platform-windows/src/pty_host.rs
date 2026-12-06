@@ -111,6 +111,8 @@ impl PipeIo {
         Ok(Self { pipe: Arc::new(file.into()), event: event()?, timeout_ms })
     }
 
+    pub(super) fn set_timeout(&mut self, timeout: std::time::Duration) { self.timeout_ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32; }
+
     pub(super) fn accept(&self) -> io::Result<()> {
         match self.transfer(INFINITE, |handle, state| unsafe { ConnectNamedPipe(handle, Some(state)) }) {
             Err(e) if matches!(e.raw_os_error(), Some(code) if code == ERROR_PIPE_CONNECTED.0 as i32 || code == ERROR_NO_DATA.0 as i32) => Ok(()),

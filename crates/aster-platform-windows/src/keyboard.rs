@@ -42,9 +42,15 @@ pub fn details(vk: u16, flags: isize, pressed: bool) -> KeyDetails {
     let locks = (state[VK_CAPITAL.0 as usize] & 1) * 64 + (state[VK_NUMLOCK.0 as usize] & 1) * 128;
     let mut clean = [0; 256];
     let text = if pressed { translated(vk, scan, &state, layout) } else { String::new() };
+    let altgr = pressed && state[VK_RMENU.0 as usize] & 128 != 0 && state[VK_CONTROL.0 as usize] & 128 != 0
+        && !text.is_empty() && text.chars().all(|c| !c.is_control()) && {
+            let mut plain = state;
+            for modifier in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU] { plain[modifier.0 as usize] = 0; }
+            text != translated(vk, scan, &plain, layout)
+        };
     let unmodified = translated(vk, scan, &clean, layout).chars().next().filter(|c| !c.is_control());
     clean[VK_SHIFT.0 as usize] = 128;
     let shifted = if state[VK_SHIFT.0 as usize] & 128 != 0 { translated(vk, scan, &clean, layout).chars().next() } else { None };
-    KeyDetails { repeat: pressed && flags & (1 << 30) != 0, unmodified, shifted, base: us_position(scan),
+    KeyDetails { altgr, repeat: pressed && flags & (1 << 30) != 0, unmodified, shifted, base: us_position(scan),
         functional: functional(VIRTUAL_KEY(vk), scan, extended), locks, text }
 }

@@ -9,6 +9,7 @@ pub mod remote_shell;
 pub mod scripts;
 pub mod serial;
 pub mod ssh;
+pub mod ssh_diagnostic;
 pub mod ssh_forward;
 pub mod stream;
 pub mod telnet;

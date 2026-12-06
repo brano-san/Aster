@@ -256,6 +256,13 @@ pub trait Platform: 'static {
     type Renderer: Renderer<Window = <Self::Windows as WindowSystem>::Window>;
     type Text: TextBackend;
     fn text() -> Result<Self::Text, PlatformError>;
+    fn prepare_child(_command: &mut std::process::Command) {}
+    fn prepare_relaunch(command: &mut std::process::Command) { Self::prepare_child(command); }
+    fn child_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        Self::prepare_child(&mut command);
+        command
+    }
     fn local_hms(epoch: u64) -> Option<[u16; 3]>;
     fn font_faces(family: &str) -> Vec<FontFace>;
     fn font_families(monospace: bool) -> Vec<String>;

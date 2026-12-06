@@ -49,7 +49,7 @@ fn inline_dimensions_and_png_survive_stream_boundaries() {
         let v = u32::from_be_bytes([0,b[0],*b.get(1).unwrap_or(&0),*b.get(2).unwrap_or(&0)]);
         for (i,shift) in [18,12,6,0].into_iter().enumerate() { valid.push(if i <= b.len() { alphabet[(v >> shift & 63) as usize] } else { b'=' }); }
     }
-    assert!(base64(encoded).is_some());
+    assert!(base64(encoded,&AtomicBool::new(false)).is_some());
     t.feed(b"pre\x1b]1337;File=inline=1;width=50%;height=7px;preserveAspectRatio=0:");
     for bytes in valid.chunks(3) { t.feed(bytes); }
     t.feed(b"\x07post");
@@ -102,7 +102,7 @@ fn shared_output_places_each_decoded_image_before_feeding_its_tail() {
         assert_eq!(term.visible_images().count(), decodes);
         assert!(!term.debug_dump().contains("ABC"));
         decodes += 1;
-        Some(job.decode())
+        Some(job.decode(&AtomicBool::new(false)))
     });
     let term = shared.lock();
     assert_eq!(decodes, 2);

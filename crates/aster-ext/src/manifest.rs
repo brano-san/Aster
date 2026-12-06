@@ -67,31 +67,58 @@ pub struct Profiles {
     pub provider: bool,
 }
 
+#[derive(Debug)]
+pub enum ManifestError {
+    Syntax(toml::de::Error),
+    Id(String),
+    Duplicate(String),
+    Identity,
+    Command(String),
+    Path(String),
+}
+
+impl std::fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Syntax(error) => write!(f,"{error}"),
+            Self::Id(id) => write!(f,"Invalid extension id: {id}"),
+            Self::Duplicate(id) => write!(f,"Duplicate extension id: {id}"),
+            Self::Identity => f.write_str("Extension name and version must not be empty"),
+            Self::Command(id) => write!(f,"Invalid or repeated command id or title: {id}"),
+            Self::Path(path) => write!(f,"Invalid extension path: {path}"),
+        }
+    }
+}
+
 impl Manifest {
     pub fn requested(&self) -> Permissions {
         self.permissions.clone().unwrap_or_else(|| [Permission::PaneWrite, Permission::ClipboardSet, Permission::CommandRun, Permission::ProfilesList].into_iter().collect())
     }
     pub fn parse(text: &str) -> Result<Self, String> {
-        let manifest: Self = toml::from_str(text).map_err(|error| error.to_string())?;
+        Self::parse_checked(text).map_err(|error| error.to_string())
+    }
+
+    pub fn parse_checked(text: &str) -> Result<Self, ManifestError> {
+        let manifest: Self = toml::from_str(text).map_err(ManifestError::Syntax)?;
         if !valid_id(&manifest.id) {
-            return Err(format!("Invalid extension id: {}", manifest.id));
+            return Err(ManifestError::Id(manifest.id));
         }
         if manifest.name.trim().is_empty() || manifest.version.trim().is_empty() {
-            return Err("Extension name and version must not be empty".into());
+            return Err(ManifestError::Identity);
         }
         if let Some(command) = &manifest.command {
-            relative_path(command)?;
+            relative_path(command).map_err(|_| ManifestError::Path(command.clone()))?;
         }
         let prefix = format!("{}.", manifest.id);
         let mut commands = HashSet::new();
         for command in &manifest.commands {
             if !command.id.strip_prefix(&prefix).is_some_and(|suffix| !suffix.trim().is_empty())
                 || command.title.trim().is_empty() || !commands.insert(&command.id) {
-                return Err(format!("Invalid or repeated command id or title: {}", command.id));
+                return Err(ManifestError::Command(command.id.clone()));
             }
         }
         for scheme in &manifest.schemes {
-            relative_path(&scheme.file)?;
+            relative_path(&scheme.file).map_err(|_| ManifestError::Path(scheme.file.clone()))?;
         }
         Ok(manifest)
     }

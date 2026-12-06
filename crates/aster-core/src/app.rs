@@ -2678,7 +2678,7 @@ impl App {
     pub fn on_event(&mut self, event: Event) {
         match event {
             Event::NativeKey { key, mut mods, pressed, details } => {
-                if pressed && mods.ctrl && mods.alt && details.functional.is_none() && !details.text.is_empty()
+                if pressed && details.altgr && mods.ctrl && mods.alt && details.functional.is_none() && !details.text.is_empty()
                     && details.text.chars().all(|c| !c.is_control()) && self.mode().intersects(TermMode::KITTY_KEYBOARD_PROTOCOL) {
                     mods.ctrl = false;
                     mods.alt = false;

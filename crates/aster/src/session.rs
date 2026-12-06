@@ -20,15 +20,29 @@ pub struct RawOutput(Arc<Mutex<RawRing>>);
 
 #[derive(Default)]
 pub(crate) struct RawRing {
+    output: Buffer,
+    stream: Option<Buffer>,
+    pending: Vec<u8>,
+    published: usize,
+    idle_since: Option<Instant>,
+}
+
+#[derive(Clone, Default)]
+struct Buffer {
     bytes: VecDeque<u8>,
     end: u64,
-    pending: Vec<u8>,
 }
 
 pub type OutputReader = std::sync::Weak<Mutex<RawRing>>;
 
-impl RawRing {
-    pub fn end(&self) -> u64 { self.end }
+impl Buffer {
+    fn append(&mut self, bytes: &[u8]) {
+        self.end += bytes.len() as u64;
+        let bytes = &bytes[bytes.len().saturating_sub(RAW_LIMIT)..];
+        let discard = (self.bytes.len() + bytes.len()).saturating_sub(RAW_LIMIT);
+        self.bytes.drain(..discard);
+        self.bytes.extend(bytes);
+    }
 
     pub fn since(&self, start: u64, limit: usize) -> (Vec<u8>, u64) {
         let available = (self.end - start.min(self.end)).min(self.bytes.len() as u64) as usize;
@@ -37,25 +51,52 @@ impl RawRing {
     }
 }
 
+impl RawRing {
+    pub fn end(&self) -> u64 { self.stream.as_ref().unwrap_or(&self.output).end }
+
+    pub fn since(&self, start: u64, limit: usize) -> (Vec<u8>, u64) {
+        self.stream.as_ref().unwrap_or(&self.output).since(start, limit)
+    }
+
+    pub fn publish_idle(&mut self, now: Instant) {
+        if self.published < self.pending.len() && self.idle_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(200)) {
+            self.stream.get_or_insert_with(|| self.output.clone()).append(&self.pending[self.published..]);
+            self.published = self.pending.len();
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8], pending: Vec<u8>, now: Instant) {
+        if let Some(stream) = &mut self.stream {
+            let previous = &self.pending[..self.published];
+            let skip = bytes.iter().zip(previous).take_while(|(a,b)| a == b).count();
+            stream.append(&bytes[skip..]);
+            self.published = if skip == bytes.len() {
+                pending.iter().zip(&previous[skip..]).take_while(|(a,b)| a == b).count()
+            } else { 0 };
+        }
+        self.output.append(bytes);
+        self.pending = pending;
+        self.idle_since = (!self.pending.is_empty()).then_some(now);
+    }
+}
+
 impl RawOutput {
     #[cfg(test)]
     pub(crate) fn append(&self, bytes: &[u8]) { self.append_with_tail(bytes, Vec::new()); }
 
-    fn append_with_tail(&self, bytes: &[u8], pending: Vec<u8>) {
-        let mut ring = self.0.lock().unwrap();
-        ring.pending = pending;
-        ring.end += bytes.len() as u64;
-        let bytes = &bytes[bytes.len().saturating_sub(RAW_LIMIT)..];
-        let discard = (ring.bytes.len() + bytes.len()).saturating_sub(RAW_LIMIT);
-        ring.bytes.drain(..discard);
-        ring.bytes.extend(bytes);
+    fn record_slice(&self, bytes: &[u8], pending: Vec<u8>, record: bool) {
+        if record { self.append_with_tail(bytes, pending); } else { self.append_with_tail(&[],Vec::new()); }
     }
 
-    pub fn reader(&self) -> (OutputReader, u64) { (Arc::downgrade(&self.0), self.0.lock().unwrap().end) }
+    fn append_with_tail(&self, bytes: &[u8], pending: Vec<u8>) {
+        self.0.lock().unwrap().update(bytes, pending, Instant::now());
+    }
+
+    pub fn reader(&self) -> (OutputReader, u64) { (Arc::downgrade(&self.0), self.0.lock().unwrap().end()) }
 
     pub fn snapshot(&self) -> Vec<u8> {
         let ring = self.0.lock().unwrap();
-        let (head, tail) = ring.bytes.as_slices();
+        let (head, tail) = ring.output.bytes.as_slices();
         let bytes = [head, tail, &ring.pending].concat();
         bytes[bytes.len().saturating_sub(RAW_LIMIT)..].to_vec()
     }
@@ -285,7 +326,7 @@ impl Ctx {
         for (bytes, record) in [(&out.terminal[..raw.start], false), (&out.terminal[raw.clone()], true), (&out.terminal[raw.end..], false)] {
             for slice in bytes.chunks(FEED_SLICE) {
                 aster_vt::Terminal::feed_shared(&self.terminal,slice,|clean,tail| {
-                    if record { self.raw_output.append_with_tail(clean,tail); }
+                    self.raw_output.record_slice(clean,tail,record);
                 });
                 let flow = self.flow.lock().unwrap().clone();
                 (flow.wake)();

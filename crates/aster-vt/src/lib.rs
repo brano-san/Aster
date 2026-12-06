@@ -5,6 +5,7 @@ pub mod archive;
 pub mod bitmap;
 pub mod sixel;
 mod graphics;
+mod image_decoder;
 mod graphics_stream;
 pub mod multiplexer;
 pub mod matched_lines;

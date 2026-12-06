@@ -81,8 +81,11 @@ impl Platform for Linux {
         pty::spawn(req)
     }
 
+    fn prepare_child(command: &mut std::process::Command) { child_env::restore(command); }
+    fn prepare_relaunch(command: &mut std::process::Command) { child_env::relaunch(command); }
+
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
-        child_env::restore(command);
+        Self::prepare_child(command);
         command.spawn()
     }
 

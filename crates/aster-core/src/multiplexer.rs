@@ -7,6 +7,7 @@ use std::sync::mpsc::{channel, Sender};
 #[derive(Default)]
 pub(crate) struct Groups {
     groups: HashMap<PaneId,Group>,
+    entered: HashMap<PaneId,std::time::Instant>,
     pub(crate) routes: HashMap<PaneId,(PaneId,u32)>,
 }
 
@@ -22,6 +23,7 @@ struct Group {
     token: u64,
     verified: bool,
     warned: bool,
+    truncated: bool,
     queued: HashSet<u32>,
     relist: bool,
     found: Vec<(u32, Layout, String)>,
@@ -35,7 +37,13 @@ impl App {
     pub(crate) fn mux_event(&mut self,source: PaneId,event: Event) {
         if event == Event::Enter {
             if self.multiplexers.routes.contains_key(&source) { return; }
+            let now = std::time::Instant::now();
+            let entered = &mut self.multiplexers.entered;
+            entered.retain(|_,time| now.duration_since(*time) < std::time::Duration::from_secs(5));
+            if entered.contains_key(&source) { return; }
+            entered.insert(source,now);
             if let Some(group) = self.multiplexers.groups.get_mut(&source) {
+                group.truncated = false;
                 use std::hash::BuildHasher;
                 group.token = std::collections::hash_map::RandomState::new().hash_one(source);
                 group.listing = true;
@@ -53,7 +61,7 @@ impl App {
             }).is_err() { return; }
             use std::hash::BuildHasher;
             let token = std::collections::hash_map::RandomState::new().hash_one(source);
-            self.multiplexers.groups.insert(source,Group { windows: Default::default(),names: Default::default(),leaves: Default::default(),waiting: Default::default(),waiting_bytes:0,output,size:None,listing:true,token,verified:false,warned:false,queued:Default::default(),relist:false,found:Vec::new() });
+            self.multiplexers.groups.insert(source,Group { windows: Default::default(),names: Default::default(),leaves: Default::default(),waiting: Default::default(),waiting_bytes:0,output,size:None,listing:true,token,verified:false,warned:false,truncated:false,queued:Default::default(),relist:false,found:Vec::new() });
             self.effects.push(Effect::Write {pane:source,bytes:multiplexer::list(token)});
             return;
         }
@@ -69,23 +77,36 @@ impl App {
                 self.dirty = true;
                 return;
             }
+            Event::ListStart(token) if token == group.token => {
+                group.listing = true;
+                group.found.clear();
+                group.truncated = false;
+            }
             Event::Listed(token,window,tree,name) if group.token == token && (group.listing || !group.verified) => {
                 group.listing = true;
-                if group.found.len() <= 32 { group.found.push((window,tree,name)); }
+                if group.found.len() < 32 { group.found.push((window,tree,name)); }
+                else {
+                    group.truncated = true;
+                    if !group.warned {
+                        self.toast(crate::i18n::t("Multiplexer window or pane limit reached").into(),crate::app::TOAST);
+                        group.warned = true;
+                    }
+                }
             }
-            Event::ListEnd(token,success) if group.listing && (token == Some(group.token) || (!group.verified && token.is_none())) => {
+            Event::ListEnd(token,success) if group.listing && token.is_none_or(|t| t == group.token) => {
                 group.listing = false;
                 let found = std::mem::take(&mut group.found);
-                if success && (group.verified || !found.is_empty()) {
+                let complete = !std::mem::take(&mut group.truncated) && success && token == Some(group.token);
+                if !found.is_empty() || group.verified && complete {
                     group.verified = true;
                     let ids: HashSet<_> = found.iter().map(|f| f.0).collect();
                     group.windows.retain(|id,key| {
-                        if ids.contains(id) { return true; }
+                        if !complete || ids.contains(id) { return true; }
                         self.remove_mux_tab(*key);
                         false
                     });
                     group.leaves.retain(|_,p| self.panes.contains_key(p));
-                    group.names.retain(|id,_| ids.contains(id));
+                    if complete { group.names.retain(|id,_| ids.contains(id)); }
                     for (id,tree,name) in found {
                         group.names.insert(id,name);
                         self.mux_layout(source,&mut group,id,&tree);
@@ -95,7 +116,7 @@ impl App {
                 group.queued.clear();
                 if again && group.verified { self.mux_list(source,&mut group); }
             }
-            Event::ListEnd(..) | Event::Listed(..) => {}
+            Event::ListStart(_) | Event::ListEnd(..) | Event::Listed(..) => {}
             _ if !group.verified => {}
             Event::Window(_) | Event::Session => {
                 if !group.listing { self.mux_list(source,&mut group); }

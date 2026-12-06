@@ -1,25 +1,40 @@
 use super::*;
 use std::cell::Cell;
 
+struct Repository(PathBuf);
+
+impl Repository {
+    fn new() -> Self {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("aster-finder-{}-{stamp}",std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Repository {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
 #[test]
 fn git_index_is_relative_to_the_pane_folder_within_the_worktree() {
     #[cfg(windows)]
     type Native = aster_platform_windows::Windows;
     #[cfg(target_os = "linux")]
     type Native = aster_platform_linux::Linux;
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp").join(format!("finder-git-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let repository = Repository::new();
+    let repo = repository.0.as_path();
     let cwd = repo.join("nested");
     fs::create_dir_all(&cwd).unwrap();
-    let init = Command::new("git").current_dir(&repo).args(["init", "--quiet"]).status();
-    if init.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) { fs::remove_dir_all(&repo).unwrap(); return; }
+    let init = Command::new("git").current_dir(repo).args(["init", "--quiet"]).status();
+    if init.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) { return; }
     assert!(init.unwrap().success());
     fs::write(cwd.join("cli.rs"), b"tracked").unwrap();
     fs::write(repo.join("outside"), b"outside").unwrap();
-    assert!(Command::new("git").current_dir(&repo).args(["add", "--", "nested/cli.rs", "outside"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(repo).args(["add", "--", "nested/cli.rs", "outside"]).status().unwrap().success());
     let root = crate::git_info::root::<Native>(cwd.to_str().unwrap()).unwrap();
     let files = git_files::<Native>(Path::new(&root), &cwd, &AtomicU64::new(1)).unwrap();
     assert_eq!(files, ["cli.rs"]);
-    fs::remove_dir_all(&repo).unwrap();
     assert!(files.iter().all(|f| !Path::new(f).is_absolute() && !f.starts_with("..")));
 }
 
@@ -53,4 +68,20 @@ fn walker_and_content_search_skip_excluded_directories_binary_and_oversized_file
     assert!(hits.iter().all(|h| h.relative.ends_with("code.txt")));
     assert!(walk(&base, || true).unwrap().is_empty());
     fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn temporary_repository_is_removed_on_unwind() {
+    let path = {
+        let repo = Repository::new();
+        let path = repo.0.clone();
+        let result = std::panic::catch_unwind(move || {
+            let _guard = repo;
+            panic!("test interrupted");
+        });
+        assert!(result.is_err());
+        path
+    };
+    assert_eq!(path.parent(),Some(std::env::temp_dir().as_path()));
+    assert!(!path.exists());
 }

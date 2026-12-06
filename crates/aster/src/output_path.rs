@@ -1,6 +1,5 @@
 use aster_platform::Platform;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub fn local_target(target: &str, cwd: Option<&str>) -> Option<(PathBuf, Option<aster_core::file_location::Location>)> {
     let (path, location) = if let Some(uri) = target.strip_prefix("file://") {
@@ -20,11 +19,11 @@ pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str) -> boo
     let Some(path) = display_path(&real_path) else { return false };
     if metadata.is_file() {
         if let Some((program, args)) = aster_core::file_location::editor_command(template, path, location) {
-            return Command::new(program).args(args).spawn().is_ok();
+            return P::child_command(program).args(args).spawn().is_ok();
         }
         let editor = std::env::var_os("ASTER_FILE_EDITOR").filter(|editor| !editor.is_empty());
         if let Some(editor) = editor {
-            let mut command = Command::new(editor);
+            let mut command = P::child_command(editor);
             if let Some(location) = location {
                 command.arg("--goto").arg(format!("{path}:{}:{}", location.line, location.column.unwrap_or(1)));
             } else {
@@ -32,7 +31,7 @@ pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str) -> boo
             }
             return command.spawn().is_ok();
         }
-        if !open_text_editor(path) {
+        if !open_text_editor::<P>(path) {
             let Some(parent) = Path::new(path).parent().and_then(Path::to_str) else { return false };
             P::open(parent);
         }
@@ -115,15 +114,15 @@ fn local_uri(uri: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn open_text_editor(path: &str) -> bool {
+fn open_text_editor<P: Platform>(path: &str) -> bool {
     ["gnome-text-editor", "kate", "mousepad", "gedit", "xed", "kwrite", "pluma"]
-        .iter().any(|editor| Command::new(Path::new("/usr/bin").join(editor)).arg(path).spawn().is_ok())
+        .iter().any(|editor| P::child_command(Path::new("/usr/bin").join(editor)).arg(path).spawn().is_ok())
 }
 
 #[cfg(windows)]
-fn open_text_editor(path: &str) -> bool {
+fn open_text_editor<P: Platform>(path: &str) -> bool {
     std::env::var_os("SystemRoot").is_some_and(|root| {
-        Command::new(PathBuf::from(root).join("System32").join("notepad.exe")).arg(path).spawn().is_ok()
+        P::child_command(PathBuf::from(root).join("System32").join("notepad.exe")).arg(path).spawn().is_ok()
     })
 }
 

@@ -7,18 +7,23 @@ use aster_proto::remote_shell::{Command, Report};
 fn remote_error(error: aster_proto::remote_shell::Error) -> String {
     use aster_proto::remote_shell::Error;
     match error {
-            Error::Unsupported => t("unsupported remote shell").into(),
-            Error::MarksUnavailable => t("shell marks unavailable").into(),
-            Error::Ambiguous => t("ambiguous shell integration markers").into(),
-            Error::Incomplete => t("incomplete shell integration markers").into(),
-            Error::Control => t("unexpected control character in shell integration block").into(),
-            Error::Limit => t("remote output exceeds the size limit").into(),
-            Error::Command => t("remote command failed").into(),
-            Error::Timeout => t("remote command timed out").into(),
-            Error::Startup => t("unexpected remote startup file response").into(),
-            Error::Expired => t("shell integration preview expired").into(),
-            Error::Unavailable => t("remote operation unavailable").into(),
-            Error::Encoding => t("Remote startup data is not UTF-8").into(),
+        Error::Unsupported => t("unsupported remote shell").into(),
+        Error::MarksUnavailable => t("shell marks unavailable").into(),
+        Error::Ambiguous => t("ambiguous shell integration markers").into(),
+        Error::Incomplete => t("incomplete shell integration markers").into(),
+        Error::Control => t("unexpected control character in shell integration block").into(),
+        Error::Limit => t("remote output exceeds the size limit").into(),
+        Error::Command => t("remote command failed").into(),
+        Error::Timeout => t("remote command timed out").into(),
+        Error::Exit(code, detail) => {
+            let status = tf("Remote command exited with code {code}", &[("code",&code.to_string())]);
+            if detail.is_empty() { status } else { format!("{status}: {detail}") }
+        }
+        Error::StartupChanged => t("The remote startup file has changed").into(),
+        Error::Startup => t("unexpected remote startup file response").into(),
+        Error::Expired => t("shell integration preview expired").into(),
+        Error::Unavailable => t("remote operation unavailable").into(),
+        Error::Encoding => t("Remote startup data is not UTF-8").into(),
         Error::Detail(message) => crate::i18n::ssh_error(&message),
         Error::Closed => t("the connection is closed").into(),
     }

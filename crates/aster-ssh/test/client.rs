@@ -758,3 +758,30 @@ async fn the_host_key_panel_can_trust_or_cancel() {
     assert!(matches!(result, Ok(false)));
     assert!(!written);
 }
+
+#[test]
+fn persistent_reconnects_require_an_explicit_remote_exit_status() {
+    let dir = temp_ssh_dir();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut req = request(format!("ann@{}", listener.local_addr().unwrap()), dir);
+    req.profile.remote_session = Some(true);
+    drop(listener);
+    for _ in 0..2 {
+        let connection = start(req.clone());
+        assert_eq!(connection.exit.recv_timeout(Duration::from_secs(10)).unwrap(), None);
+    }
+    let (port, _) = serve();
+    req.destination = format!("ann@127.0.0.1:{port}");
+    for (input, expected) in [("close without status\r", None), ("clean exit\r", Some(0))] {
+        let mut pane = Pane { conn: start(req.clone()), seen: String::new() };
+        if !req.ssh_dir.join("known_hosts").exists() {
+            pane.wait_for("(yes/no)? ");
+            pane.send("yes\r");
+        }
+        pane.wait_for("password: ");
+        pane.send("secret\r");
+        pane.wait_for("new-session");
+        pane.send(input);
+        assert_eq!(pane.conn.exit.recv_timeout(Duration::from_secs(10)).unwrap(), expected);
+    }
+}

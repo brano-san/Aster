@@ -1,4 +1,6 @@
-use super::*;
+use super::{decode as sixel, *};
+
+fn decode(data: &[u8], transparent: bool) -> Option<Bitmap> { sixel(data, transparent, &AtomicBool::new(false)) }
 
 #[test]
 fn repeats_registers_transparency_and_multiple_bands() {
