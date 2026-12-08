@@ -61,7 +61,7 @@ impl Marks {
                 if cell.flags.contains(Flags::DIM) || reference.is_none_or(|left| !same_input_style(left, cell)) { break 'suffix visible; }
                 if cell.c != ' ' || cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     let at = column + index;
-                    if blanks >= 2 && at >= term.columns().div_ceil(2) {
+                    if blanks >= 2 && at >= term.columns().div_ceil(2) && (Position { row: absolute, column: at - blanks }) >= previous {
                         self.right_prompt = Some(Position { row: absolute, column: at });
                         break 'suffix visible;
                     }
@@ -79,8 +79,9 @@ impl Marks {
         };
         if end.row == previous.row && end.column < previous.column && previous.column <= term.columns() && !self.erased_input_rows.contains(&end.row) {
             let row = &term.grid()[Line((end.row - self.base) as i32)];
-            if reference.is_some_and(|left| row[..][end.column..previous.column].iter().all(|cell|
-                cell.c == ' ' && !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::DIM) && same_input_style(left, cell))) {
+            let plain = crate::Cell::default();
+            if reference.is_some() && row[..][end.column..previous.column].iter().all(|cell|
+                cell.c == ' ' && !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::DIM) && same_input_style(&plain, cell)) {
                 *end = previous;
             }
         }
@@ -182,7 +183,9 @@ impl Terminal {
             if from < prefix || line == last.line && last.column.0 < prefix { return None; }
             let to = if line == last.line { last.column.0 } else { length(line) };
             let cells = &row[..][from.min(to)..to];
-            if sign > 0 && cells.iter().any(|c| c.flags.contains(Flags::DIM) || reference.is_none_or(|left| !same_input_style(left, c))) { return None; }
+            let plain = crate::Cell::default();
+            let blank = |c: &crate::Cell| c.c == ' ' && same_input_style(&plain, c);
+            if sign > 0 && cells.iter().any(|c| c.flags.contains(Flags::DIM) || !blank(c) && reference.is_none_or(|left| !same_input_style(left, c))) { return None; }
             count += cells.iter().filter(|c| !c.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)).count() as isize;
             if line != last.line && !row[self.term.last_column()].flags.contains(Flags::WRAPLINE) { count += 1; }
         }

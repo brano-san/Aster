@@ -1014,6 +1014,22 @@ fn prompt_click_preserves_typed_trailing_spaces_across_cursor_moves() {
 }
 
 #[test]
+fn prompt_click_keeps_double_spaces_inside_the_input() {
+    let (mut t, _) = term(24, 4);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07abcdefgh  xyz");
+    t.feed(b"\x1b[4G");
+    assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(13)), Side::Left), Some(10));
+}
+
+#[test]
+fn prompt_click_keeps_a_trailing_space_after_a_highlighted_word() {
+    let (mut t, _) = term(20, 4);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b[32mls\x1b[0m ");
+    t.feed(b"\x1b[D");
+    assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(15)), Side::Left), Some(1));
+}
+
+#[test]
 fn prompt_click_forgets_trailing_spaces_on_erased_input_rows_only() {
     for erase in [b"\x08 \x08".as_slice(), b"\x1b[D\x1b[K", b"\x1b[D\x1b[J", b"\x1b[D\x1b[X", b"\x1b[D\x1b[P"] {
         for split in 0..=erase.len() {
