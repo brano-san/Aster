@@ -3974,7 +3974,7 @@ impl App {
         if vertical && self.scroll_overlay_wheel(dy, pixels) { return; }
         if let Some(o) = self.overlay.as_mut() {
             if vertical {
-                o.step(if dy > 0.0 { -3 } else { 3 });
+                o.step(if dy > 0.0 { -1 } else { 1 });
                 self.dirty = true;
             }
             return;

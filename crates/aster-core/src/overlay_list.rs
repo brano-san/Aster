@@ -175,7 +175,7 @@ impl App {
         let Some(overlay) = self.overlay.as_mut().filter(|o| o.kind.scrolls_smoothly()) else { return false };
         let layout = OverlayList::new(self.chrome.content, scale, overlay, overlay.tab_anchor(self.chrome.tab_menu));
         let previous = layout.target(overlay);
-        let steps = dy * 3.0;
+        let steps = dy;
         let target = self.list_motion.overlay.wheel(previous, layout.max, steps * layout.item_height, pixels, animate, now);
         let selected = (overlay.selected as isize).saturating_sub(steps.round() as isize).clamp(0, overlay.shown.len().saturating_sub(1) as isize) as usize;
         let next = layout.limit_selection(if pixels.is_some() { overlay.selected } else { selected }, target);

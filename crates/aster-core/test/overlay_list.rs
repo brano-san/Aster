@@ -40,3 +40,24 @@ fn shrinking_the_picker_keeps_the_keyboard_selection_in_view() {
     let (_, selected) = visible.items.iter().find(|(i, _)| *i == overlay.selected).unwrap();
     assert!(selected.y >= visible.list.y && selected.bottom() <= visible.list.bottom());
 }
+
+#[test]
+fn one_wheel_notch_moves_the_profile_picker_by_one_row() {
+    use crate::input::Event;
+    use crate::picker::ProfileSection;
+    use crate::profile::Profile;
+    let custom = (0..30).map(|i| Profile { id: format!("test-{i}"), name: format!("Test {i}"), ..Profile::default() }).collect();
+    let config = crate::config::Config { profiles: custom, ..crate::config::Config::default() };
+    let mut a = App::new(config, Vec::new(), true, None, std::sync::Arc::new(|| {}));
+    a.set_viewport(1000, 700, 1.0);
+    a.chrome = a.tab_chrome();
+    a.run(crate::keymap::Action::SelectProfileSection(ProfileSection::Own));
+    for expected in 1..=3 {
+        a.on_event(Event::Wheel { dx: 0.0, dy: -1.0 });
+        assert_eq!(a.overlay.as_ref().unwrap().selected, expected);
+    }
+    a.on_event(Event::Wheel { dx: 0.0, dy: 1.0 });
+    assert_eq!(a.overlay.as_ref().unwrap().selected, 2);
+    a.on_event(Event::PreciseWheel { dx: 0.0, dy: -10.0, pixels_per_notch: 120.0 });
+    assert_eq!(a.overlay.as_ref().unwrap().selected, 2);
+}
