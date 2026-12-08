@@ -68,11 +68,13 @@ impl Terminal {
     }
 
     pub fn visible_logical_lines(&self) -> Vec<VisibleLine> {
-        let mut lines = Vec::new();
+        let mut lines = Vec::with_capacity(self.size.rows);
         let mut logical = VisibleLine::default();
         for line in 0..self.size.rows {
             let row = &self.term.grid()[self.viewport_point(line, 0).line];
             let wraps = row[Column(self.size.cols - 1)].flags.contains(Flags::WRAPLINE);
+            logical.text.reserve(self.size.cols);
+            logical.cells.reserve(self.size.cols);
             for col in 0..self.size.cols {
                 let cell = &row[Column(col)];
                 if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {

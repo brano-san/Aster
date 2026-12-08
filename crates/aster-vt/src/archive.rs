@@ -12,6 +12,7 @@ pub(crate) struct Archive {
     blocks: VecDeque<Arc<[u8]>>,
     stored: usize,
     pending: Vec<u8>,
+    line: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -81,10 +82,11 @@ impl Archive {
     pub(crate) fn evicted(&mut self, term: &Term<Listener>, count: usize, protected: Option<&crate::protected_output::ProtectedOutput>) {
         if !self.enabled() || term.mode().contains(TermMode::ALT_SCREEN) { return; }
         let first = term.topmost_line().0;
+        let mut text = std::mem::take(&mut self.line);
         for line in first..first + count as i32 {
             let row = &term.grid()[Line(line)];
             let wrap = row[term.last_column()].flags.contains(Flags::WRAPLINE);
-            let mut text = String::new();
+            text.clear();
             for col in 0..row.line_length().0 {
                 let cell = &row[Column(col)];
                 if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
@@ -92,10 +94,13 @@ impl Archive {
                 text.push(cell.c);
                 if let Some(extra) = cell.zerowidth() { text.extend(extra); }
             }
-            if let Some(secret) = protected { text = secret.clean_text(&text); }
-            self.append(&text);
+            match protected {
+                Some(secret) => self.append(&secret.clean_text(&text)),
+                None => self.append(&text),
+            }
             if !wrap { self.append("\n"); }
         }
+        self.line = text;
     }
 }
 

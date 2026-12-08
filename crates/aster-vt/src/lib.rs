@@ -382,8 +382,8 @@ impl Terminal {
     }
 
     pub fn row_text(&self, line: i32) -> (String, Vec<usize>) {
-        let mut text = String::new();
-        let mut cols = Vec::new();
+        let mut text = String::with_capacity(self.size.cols);
+        let mut cols = Vec::with_capacity(self.size.cols);
         let (top, bottom) = self.buffer_lines();
         let row = &self.term.grid()[Line(line.clamp(top, bottom))];
         for col in 0..self.size.cols {
@@ -774,25 +774,27 @@ impl Terminal {
 
     pub fn tail_lines(&self, max: usize) -> Vec<String> {
         let top = self.term.topmost_line().0;
-        let bottom = self.term.bottommost_line().0;
+        let grid = self.term.grid();
+        let wrapped = |line: i32| grid[Line(line)][Column(self.size.cols - 1)].flags.contains(Flags::WRAPLINE);
         let mut lines: Vec<String> = Vec::new();
-        let mut joining = false;
-        for line in top..=bottom {
-            let row = &self.term.grid()[Line(line)];
-            let wrapped = row[Column(self.size.cols - 1)].flags.contains(Flags::WRAPLINE);
-            let text = search::row_text(&self.term, line);
-            let text = if wrapped { text } else { text.trim_end().to_owned() };
-            match (joining, lines.last_mut()) {
-                (true, Some(last)) => last.push_str(&text),
-                _ => lines.push(text),
+        let mut end = self.term.bottommost_line().0;
+        while lines.len() < max && end >= top {
+            let mut start = end;
+            while start > top && wrapped(start - 1) {
+                start -= 1;
             }
-            joining = wrapped;
+            let mut text = String::new();
+            for line in start..=end {
+                let row = search::row_text(&self.term, line);
+                text.push_str(if wrapped(line) { &row } else { row.trim_end() });
+            }
+            if !text.is_empty() || !lines.is_empty() {
+                lines.push(text);
+            }
+            end = start - 1;
         }
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
-        let skip = lines.len().saturating_sub(max);
-        lines.split_off(skip)
+        lines.reverse();
+        lines
     }
 
     pub fn screen_text(&self) -> String {

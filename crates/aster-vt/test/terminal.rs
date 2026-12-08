@@ -717,3 +717,19 @@ fn echo_window_masks_only_the_secret_in_a_title() {
     assert!(events.contains(&VtEvent::Title("project".into())));
     assert!(events.contains(&VtEvent::Title("job <secret> <secret>".into())));
 }
+
+#[test]
+fn tail_lines_joins_wrapped_rows_and_skips_trailing_blank_lines() {
+    let (mut t, _) = term(5, 4);
+    t.feed(b"first\r\nabcdefgh  \r\n\r\nmid  \r\nlast \r\n\r\n");
+    assert_eq!(t.tail_lines(0), Vec::<String>::new());
+    assert_eq!(t.tail_lines(1), vec!["last"]);
+    assert_eq!(t.tail_lines(3), vec!["", "mid", "last"]);
+    assert_eq!(t.tail_lines(4), vec!["abcdefgh", "", "mid", "last"]);
+    assert_eq!(t.tail_lines(10), vec!["first", "abcdefgh", "", "mid", "last"]);
+    let (mut wrapped, _) = term(4, 2);
+    wrapped.feed(b"abcdefghij");
+    assert_eq!(wrapped.tail_lines(5), vec!["abcdefghij"]);
+    let (blank, _) = term(4, 2);
+    assert!(blank.tail_lines(3).is_empty());
+}

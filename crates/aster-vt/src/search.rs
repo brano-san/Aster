@@ -196,7 +196,7 @@ impl Search {
         if self.current.is_some_and(|c| !self.all().any(|s| s == c)) { self.current = None; }
     }
 
-    fn all(&self) -> impl Iterator<Item = Span> + '_ {
+    fn all(&self) -> impl DoubleEndedIterator<Item = Span> + '_ {
         self.history.iter().chain(self.screen.iter()).chain(self.preview.iter()).copied()
     }
 
@@ -212,12 +212,12 @@ impl Search {
             self.current = None;
             return None;
         }
-        let all: Vec<Span> = self.all().collect();
+        let newest = || self.all().next_back();
         let next = match (self.current, older) {
-            (None, _) => all[count - 1],
-            (Some(c), true) => all.iter().rev().find(|s| s.start < c.start).copied().unwrap_or(all[count - 1]),
-            (Some(c), false) => all.iter().find(|s| s.start > c.start).copied().unwrap_or(all[0]),
-        };
+            (None, _) => newest(),
+            (Some(c), true) => self.all().rev().find(|s| s.start < c.start).or_else(newest),
+            (Some(c), false) => self.all().find(|s| s.start > c.start).or_else(|| self.all().next()),
+        }?;
         self.current = Some(next);
         Some(Point::new(Line(self.line_of(next.start.0)), Column(next.start.1)))
     }

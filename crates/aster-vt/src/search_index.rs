@@ -1,6 +1,6 @@
 use crate::search::{compile, Search, SearchOptions, Span};
 use crate::{Cell, Column, FairMutex, Flags, Line, Listener, Point, Size, Terminal};
-use alacritty_terminal::grid::Row;
+use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::index::Direction;
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 use alacritty_terminal::term::Term;
@@ -37,6 +37,7 @@ impl Scanner<'_> {
         let mut base = start;
         let mut line = start;
         let mut last_update = Instant::now();
+        let mut scratch = None;
         while line <= end && !self.stopped() {
             let last;
             let previous;
@@ -62,14 +63,16 @@ impl Scanner<'_> {
             };
             if complete == 0 { continue; }
             let tail = pending.split_off(complete);
-            let size = Size::new(cols, complete);
-            let mut copy = Term::new(Default::default(), &size, self.listener.clone());
+            if scratch.as_ref().is_none_or(|copy: &Term<Listener>| copy.screen_lines() != complete) {
+                scratch = Some(Term::new(Default::default(), &Size::new(cols, complete), self.listener.clone()));
+            }
+            let copy = scratch.as_mut().unwrap();
             for (i, row) in pending.drain(..).enumerate() { copy.grid_mut()[Line(i as i32)] = row; }
             pending = tail;
             let from = Point::new(Line(0), Column(0));
             let to = Point::new(Line(complete as i32 - 1), Column(cols - 1));
             let mut spans = Vec::new();
-            for found in RegexIter::new(from, to, Direction::Right, &copy, &mut self.regex) {
+            for found in RegexIter::new(from, to, Direction::Right, copy, &mut self.regex) {
                 if self.cancelled.load(Ordering::Relaxed) { return false; }
                 let absolute = |p: &Point| (base + i64::from(p.line.0), p.column.0);
                 let span = Span { start: absolute(found.start()), end: absolute(found.end()) };

@@ -56,7 +56,7 @@ impl Stream {
                 continue;
             }
             if self.prefix.is_empty() {
-                let end = bytes.iter().position(|&b| b == ESC).unwrap_or(bytes.len());
+                let end = plain_text_len(bytes);
                 if end != 0 { emit(Part::Text(&bytes[..end])); bytes = &bytes[end..]; continue; }
             }
             let b = bytes[0];
@@ -73,9 +73,38 @@ impl Stream {
                 if params == b"1000p" && multiplexer { self.prefix.clear(); self.control = Some(Default::default()); emit(Part::Control(crate::multiplexer::Event::Enter)); }
                 else if params.last() == Some(&b'q') { self.image = Some(Kind::Sixel); }
                 else if params.len() >= 64 || !params.iter().all(|b| b.is_ascii_digit() || *b == b';') { emit(Part::Text(p)); self.prefix.clear(); }
-            } else if ![b"\x1b_G".as_slice(), b"\x1b]1337;File=", b"\x1b[?1;1S", b"\x1b[?2;1S", b"\x1bP"].iter().any(|key| key.starts_with(p)) {
+            } else if !KEYS.iter().any(|key| key.starts_with(p)) {
                 emit(Part::Text(p)); self.prefix.clear();
             }
         }
     }
 }
+
+const KEYS: [&[u8]; 5] = [b"\x1b_G", b"\x1b]1337;File=", b"\x1b[?1;1S", b"\x1b[?2;1S", b"\x1bP"];
+
+fn plain_escape(rest: &[u8]) -> bool {
+    match rest.get(1) {
+        None | Some(b'P') => return false,
+        Some(b'_' | b']' | b'[') => {}
+        Some(_) => return true,
+    }
+    for end in 3..=rest.len() {
+        let p = &rest[..end];
+        if KEYS.contains(&p) { return false; }
+        if !KEYS.iter().any(|key| key.starts_with(p)) { return true; }
+    }
+    false
+}
+
+fn plain_text_len(bytes: &[u8]) -> usize {
+    let mut at = 0;
+    while let Some(found) = bytes[at..].iter().position(|&b| b == ESC) {
+        if !plain_escape(&bytes[at + found..]) { return at + found; }
+        at += found + 1;
+    }
+    bytes.len()
+}
+
+#[cfg(test)]
+#[path = "../test/graphics_stream.rs"]
+mod tests;

@@ -19,7 +19,15 @@ impl Sniffer {
     pub(crate) fn in_osc(&self) -> bool { matches!(self.state, State::Osc | State::OscEscape) }
 
     pub fn feed(&mut self, bytes: &[u8], mut found: impl FnMut(usize, &[u8])) {
-        for (index, &b) in bytes.iter().enumerate() {
+        let mut index = 0;
+        while index < bytes.len() {
+            if self.state == State::Ground {
+                match bytes[index..].iter().position(|&b| b == 0x1b) {
+                    Some(skip) => index += skip,
+                    None => return,
+                }
+            }
+            let b = bytes[index];
             self.state = match (self.state, b) {
                 (State::Ground, 0x1b) => State::Escape,
                 (State::Ground, _) => State::Ground,
@@ -51,6 +59,7 @@ impl Sniffer {
                 }
                 (State::OscEscape, _) => State::Ground,
             };
+            index += 1;
         }
     }
 }
