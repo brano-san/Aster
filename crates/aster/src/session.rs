@@ -363,8 +363,8 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn deliver(&self, out: Outcome, reader: bool) {
-        let raw = out.raw;
+    fn deliver(&self, out: &mut Outcome, reader: bool) {
+        let raw = out.raw.clone();
         for (bytes, record) in [(&out.terminal[..raw.start], false), (&out.terminal[raw.clone()], true), (&out.terminal[raw.end..], false)] {
             for slice in bytes.chunks(FEED_SLICE) {
                 aster_vt::Terminal::feed_shared(&self.terminal,slice,|clean,tail| {
@@ -380,7 +380,7 @@ impl Ctx {
                 }
             }
         }
-        for bytes in out.write {
+        for bytes in out.write.drain(..) {
             let _ = self.writer.send(Out::Transfer(bytes));
         }
         if let Some(note) = out.note {
@@ -390,6 +390,7 @@ impl Ctx {
         if out.pump {
             let _ = self.pump.send(Pump::Advance);
         }
+        out.clear();
     }
 }
 
@@ -420,15 +421,16 @@ impl Session {
             .name(format!("aster-pty-read-{pane}"))
             .spawn(move || {
                 let mut buf = vec![0u8; 64 * 1024];
+                let mut out = Outcome::default();
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let out = match reading.transfer.lock() {
-                                Ok(mut t) => t.input(&buf[..n]),
-                                Err(_) => Outcome { terminal: buf[..n].to_vec(), raw: 0..n, ..Outcome::default() },
-                            };
-                            reading.deliver(out, true);
+                            match reading.transfer.lock() {
+                                Ok(mut t) => t.input_into(&buf[..n], &mut out),
+                                Err(_) => out.passthrough(&buf[..n]),
+                            }
+                            reading.deliver(&mut out, true);
                         }
                     }
                 }
@@ -518,18 +520,18 @@ impl Session {
     }
 
     pub fn send_files(&self, files: &[PathBuf]) {
-        let out = self.ctx.transfer.lock().map(|mut t| t.send_files(files)).unwrap_or_default();
-        self.ctx.deliver(out, false);
+        let mut out = self.ctx.transfer.lock().map(|mut t| t.send_files(files)).unwrap_or_default();
+        self.ctx.deliver(&mut out, false);
     }
 
     pub fn accept_transfer(&self) {
-        let out = self.ctx.transfer.lock().map(|mut t| t.accept()).unwrap_or_default();
-        self.ctx.deliver(out, false);
+        let mut out = self.ctx.transfer.lock().map(|mut t| t.accept()).unwrap_or_default();
+        self.ctx.deliver(&mut out, false);
     }
 
     pub fn cancel_transfer(&self) {
-        let out = self.ctx.transfer.lock().map(|mut t| t.cancel()).unwrap_or_default();
-        self.ctx.deliver(out, false);
+        let mut out = self.ctx.transfer.lock().map(|mut t| t.cancel()).unwrap_or_default();
+        self.ctx.deliver(&mut out, false);
     }
 
     pub fn abandon_transfer(&self) {

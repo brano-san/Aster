@@ -63,15 +63,22 @@ impl Telnet {
     pub fn receive(&mut self, bytes: &[u8]) -> Vec<TelnetEvent> {
         let mut events = Vec::new();
         let mut data = Vec::new();
-        for &byte in bytes {
-            match self.state {
-                ParseState::Data => {
-                    if byte == IAC {
-                        self.state = ParseState::Command;
-                    } else {
-                        data.push(byte);
-                    }
+        let mut i = 0;
+        while i < bytes.len() {
+            if matches!(self.state, ParseState::Data) {
+                let run = bytes[i..].iter().position(|&b| b == IAC).unwrap_or(bytes.len() - i);
+                data.extend_from_slice(&bytes[i..i + run]);
+                i += run;
+                if i < bytes.len() {
+                    self.state = ParseState::Command;
+                    i += 1;
                 }
+                continue;
+            }
+            let byte = bytes[i];
+            i += 1;
+            match self.state {
+                ParseState::Data => {}
                 ParseState::Command => {
                     if byte == IAC {
                         data.push(IAC);

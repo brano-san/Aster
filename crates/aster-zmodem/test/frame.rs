@@ -180,3 +180,22 @@ fn counted_items_report_how_far_the_input_was_read() {
     let cancel_end = 2 + fin.len() + 2 + 5;
     assert_eq!(Decoder::new().feed_counted(&bytes), vec![(header_end, Item::Header(Header::new(ZFIN, [0; 4]))), (cancel_end, Item::Cancel)]);
 }
+
+#[test]
+fn detection_finds_starts_on_every_offset_across_scan_blocks() {
+    let reference = |bytes: &[u8]| bytes.windows(6).enumerate().find_map(|(i, w)| match w {
+        b"**\x18B00" => Some((i, Detected::Receive)),
+        b"**\x18B01" => Some((i, Detected::Send)),
+        _ => None,
+    });
+    for at in 0..200 {
+        for tail in [b"**\x18B00".as_slice(), b"**\x18B01", b"**\x18B0", b"*\x18B00", b"***\x18B01"] {
+            let mut bytes = vec![b'*'; at / 3];
+            bytes.resize(at, b'x');
+            bytes.extend_from_slice(tail);
+            bytes.extend_from_slice(b"rest*");
+            assert_eq!(detect(&bytes), reference(&bytes), "{at} {tail:?}");
+            assert_eq!(detect(&bytes[..at + tail.len() - 1]), reference(&bytes[..at + tail.len() - 1]));
+        }
+    }
+}

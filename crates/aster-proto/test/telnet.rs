@@ -268,3 +268,28 @@ fn malformed_terminal_type_request_is_ignored() {
         .receive(&[255, 250, 24, 0, 255, 240])
         .is_empty());
 }
+
+#[test]
+fn data_runs_match_byte_by_byte_parsing_around_every_command() {
+    let mut stream = b"abc".to_vec();
+    stream.extend([255, 255, b'd', 255, 251, 1, b'e', b'f', 255, 250, 24, 1, 255, 240, 255, 241, b'g', 255, 255, 255, 253, 31, b'h', 255]);
+    stream.extend([255, b'i', b'j']);
+    let merged = |events: Vec<TelnetEvent>| events.into_iter().fold(Vec::new(), |mut all: Vec<TelnetEvent>, event| {
+        match (all.last_mut(), event) {
+            (Some(TelnetEvent::Data(last)), TelnetEvent::Data(more)) => last.extend(more),
+            (_, event) => all.push(event),
+        }
+        all
+    });
+    let expected = {
+        let mut telnet = connection();
+        merged(stream.iter().flat_map(|&byte| telnet.receive(&[byte])).collect())
+    };
+    for split in 0..=stream.len() {
+        let mut telnet = connection();
+        let mut events = telnet.receive(&stream[..split]);
+        events.extend(telnet.receive(&stream[split..]));
+        assert_eq!(merged(events), expected, "split at {split}");
+    }
+    assert_eq!(merged(connection().receive(&stream)), expected);
+}

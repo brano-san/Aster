@@ -32,7 +32,15 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn passthrough(&mut self, bytes: &[u8]) {
+    pub fn clear(&mut self) {
+        self.terminal.clear();
+        self.raw = 0..0;
+        self.write.clear();
+        self.note = None;
+        self.pump = false;
+    }
+
+    pub fn passthrough(&mut self, bytes: &[u8]) {
         self.raw = self.terminal.len()..self.terminal.len() + bytes.len();
         self.terminal.extend_from_slice(bytes);
     }
@@ -120,11 +128,17 @@ impl Transfer {
         !matches!(self.mode, Mode::Idle)
     }
 
+    #[cfg(test)]
     pub fn input(&mut self, bytes: &[u8]) -> Outcome {
         let mut out = Outcome::default();
+        self.input_into(bytes, &mut out);
+        out
+    }
+
+    pub fn input_into(&mut self, bytes: &[u8], out: &mut Outcome) {
         match &mut self.mode {
-            Mode::Idle => self.idle(bytes, &mut out),
-            Mode::Receiving { .. } => self.receive(bytes, &mut out),
+            Mode::Idle => self.idle(bytes, out),
+            Mode::Receiving { .. } => self.receive(bytes, out),
             Mode::Asking { waiting } | Mode::Offered { waiting } => {
                 waiting.extend_from_slice(bytes);
                 if waiting.len() > MAX_WAITING {
@@ -134,9 +148,8 @@ impl Transfer {
                     out.note = Some(Note::Ended);
                 }
             }
-            Mode::Sending { .. } => self.send(bytes, &mut out),
+            Mode::Sending { .. } => self.send(bytes, out),
         }
-        out
     }
 
     fn strip<'a>(&mut self, mut bytes: &'a [u8]) -> &'a [u8] {

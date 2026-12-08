@@ -234,12 +234,23 @@ impl Default for Decoder { fn default() -> Self { Self::new() } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Detected { Receive, Send }
 
+const DETECT_BLOCK: usize = 64;
+
 pub fn detect(bytes: &[u8]) -> Option<(usize, Detected)> {
-    bytes.windows(6).enumerate().find_map(|(i, bytes)| match bytes {
-        b"**\x18B00" => Some((i, Detected::Receive)),
-        b"**\x18B01" => Some((i, Detected::Send)),
-        _ => None,
-    })
+    let mut start = 0;
+    for block in bytes.chunks(DETECT_BLOCK) {
+        if block.contains(&ZPAD) {
+            for i in start..start + block.len() {
+                match bytes.get(i..i + 6) {
+                    Some(b"**\x18B00") => return Some((i, Detected::Receive)),
+                    Some(b"**\x18B01") => return Some((i, Detected::Send)),
+                    _ => {}
+                }
+            }
+        }
+        start += block.len();
+    }
+    None
 }
 
 #[cfg(test)]

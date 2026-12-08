@@ -333,3 +333,22 @@ fn output_after_a_remote_cancel_reaches_the_terminal_without_the_cancel_bytes() 
     assert!(text(&out.terminal).ends_with(&text(PROMPT)));
     assert!(!out.terminal.contains(&0x08) && !out.terminal.contains(&0x18));
 }
+
+#[test]
+fn a_reused_outcome_matches_a_fresh_one_for_every_chunk() {
+    let dir = temp_dir("reuse");
+    let chunks = [b"ls\r\n".to_vec(), [b"before".to_vec(), hex_header(Header::new(ZRQINIT, [0; 4]))].concat(), vec![b'x'; MAX_WAITING + 10], b"$ ".to_vec(), hex_header(Header::new(ZRINIT, [0, 0, 0, CANFC32])), b"after".to_vec()];
+    let (mut fresh, mut reused) = (Transfer::new(dir.clone()), Transfer::new(dir));
+    let mut out = Outcome::default();
+    for chunk in &chunks {
+        let expected = fresh.input(chunk);
+        reused.input_into(chunk, &mut out);
+        assert_eq!(out, expected);
+        out.clear();
+        assert_eq!(out, Outcome::default());
+    }
+    let cancel = reused.cancel();
+    assert_eq!(cancel, fresh.cancel());
+    reused.input_into(b"$ ", &mut out);
+    assert_eq!((out.terminal.as_slice(), out.raw.clone(), out.note), (b"$ ".as_slice(), 0..2, None));
+}
