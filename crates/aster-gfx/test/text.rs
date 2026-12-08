@@ -194,3 +194,71 @@ fn a_colour_glyph_with_short_pixel_data_is_dropped_instead_of_corrupting_the_atl
     assert_eq!(g.dl.instances.len(), 1, "only the plain glyph is drawn");
     assert_eq!(g.uploads.data.len(), 16);
 }
+
+#[test]
+fn cached_cells_draw_the_same_quads_and_uploads_as_shaped_cells_under_atlas_pressure() {
+    let mono = FontStyle::new(FontFamily::Mono, 12.0, false);
+    let bold = FontStyle::new(FontFamily::Mono, 12.0, true);
+    let (mut cached, mut shaped) = (Gfx::new(Mono, 24), Gfx::new(Mono, 24));
+    let frames = ["abab", "aaaa", "cdab", "efgh", "a a", "hgfe", "abcd", "dcba"];
+    for (n, text) in frames.iter().enumerate() {
+        for g in [&mut cached, &mut shaped] {
+            g.begin(Color::default());
+            g.uploads.clear();
+        }
+        for (i, c) in text.chars().enumerate() {
+            let x = i as f32 * 9.0 + [0.0, 0.25, 0.5, 0.0][(i + n) % 4];
+            let style = if (i + n) % 3 == 0 { bold } else { mono };
+            let color = Color(0xFF00_0000 | i as u32);
+            cached.cell(x, 10.0, c, style, color);
+            let mut buf = [0u8; 4];
+            shaped.cell_run(c.encode_utf8(&mut buf), &[(0, x)], 10.0, style, color);
+        }
+        assert_eq!(cached.dl.instances, shaped.dl.instances, "frame {n}");
+        assert_eq!(cached.uploads.rects, shaped.uploads.rects, "frame {n}");
+    }
+}
+
+#[test]
+fn cached_cells_upload_again_after_an_atlas_reset_and_a_ui_font_change() {
+    struct Family(u16);
+    impl TextBackend for Family {
+        fn shape(&mut self, text: &str, style: FontStyle, out: &mut ShapedText) {
+            Mono.shape(text, style, out);
+            for g in &mut out.glyphs {
+                g.id += self.0;
+            }
+        }
+        fn rasterize(&mut self, key: GlyphKey, out: &mut GlyphBitmap) -> bool {
+            Mono.rasterize(key, out)
+        }
+        fn metrics(&mut self, style: FontStyle) -> FontMetrics {
+            Mono.metrics(style)
+        }
+        fn set_ui_family(&mut self, name: &str) -> bool {
+            self.0 = name.len() as u16 * 100;
+            true
+        }
+    }
+    let mut g = Gfx::new(Family(0), 256);
+    g.begin(Color::default());
+    g.cell(0.0, 10.0, 'a', style(), Color::default());
+    g.cell(10.0, 10.0, 'a', style(), Color::default());
+    assert_eq!(g.uploads.rects.len(), 1);
+    assert_eq!(g.dl.instances[0].uv, g.dl.instances[1].uv);
+    g.reset_atlas();
+    g.begin(Color::default());
+    g.cell(0.0, 10.0, 'a', style(), Color::default());
+    assert_eq!(g.uploads.rects.len(), 1);
+    g.uploads.clear();
+    g.set_ui_family("Other");
+    g.begin(Color::default());
+    g.cell(0.0, 10.0, 'a', style(), Color::default());
+    assert_eq!(g.uploads.rects.len(), 1, "the new family's glyph is rasterized");
+    let fresh = g.dl.instances[0].uv;
+    g.begin(Color::default());
+    g.uploads.clear();
+    g.cell(0.0, 10.0, 'a', style(), Color::default());
+    assert!(g.uploads.rects.is_empty());
+    assert_eq!(g.dl.instances[0].uv, fresh);
+}

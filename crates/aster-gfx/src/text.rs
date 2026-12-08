@@ -118,6 +118,23 @@ struct GlyphSlot {
     color: bool,
 }
 
+#[derive(Clone, Copy)]
+struct CellGlyph {
+    c: char,
+    style: FontStyle,
+    generation: u64,
+    subpx: u8,
+    offset: (f32, f32),
+    glyph: GlyphSlot,
+    uv: [f32; 4],
+}
+
+const CELL_SLOTS: usize = 1024;
+
+fn cell_index(c: char, style: FontStyle) -> usize {
+    (c as usize).wrapping_add(usize::from(style.size_q).wrapping_mul(97) + usize::from(style.bold) * 251 + usize::from(style.italic) * 509) & (CELL_SLOTS - 1)
+}
+
 struct Image {
     w: u32,
     h: u32,
@@ -138,6 +155,7 @@ pub struct Gfx<B: TextBackend> {
     atlas: Atlas,
     shapes: Shapes,
     glyphs: FxHashMap<GlyphKey, Option<GlyphSlot>>,
+    cells: Vec<Option<CellGlyph>>,
     images: FxHashMap<u64, Image>,
     background_revision: Option<u64>,
     metrics: FxHashMap<FontStyle, FontMetrics>,
@@ -159,6 +177,7 @@ impl<B: TextBackend> Gfx<B> {
             atlas: Atlas::new(atlas_size),
             shapes: Default::default(),
             glyphs: Default::default(),
+            cells: Vec::new(),
             images: Default::default(),
             background_revision: None,
             metrics: Default::default(),
@@ -203,6 +222,7 @@ impl<B: TextBackend> Gfx<B> {
             self.ui_found = self.text.set_ui_family(name);
             self.ui_family = name.to_owned();
             self.shapes.clear();
+            self.cells.clear();
             self.metrics.clear();
         }
         self.ui_found
@@ -237,8 +257,10 @@ impl<B: TextBackend> Gfx<B> {
 
     pub fn retain_instances<'a>(&mut self, instances: impl Iterator<Item = &'a Instance>) {
         let size = self.atlas.size() as f32;
+        let mut last = None;
         for i in instances {
-            if matches!(i.kind, kind::GLYPH | kind::IMAGE | kind::TILED_IMAGE) {
+            if matches!(i.kind, kind::GLYPH | kind::IMAGE | kind::TILED_IMAGE) && last != Some(i.uv[1]) {
+                last = Some(i.uv[1]);
                 self.atlas.retain_row((i.uv[1] * size).round() as u32);
             }
         }
@@ -296,13 +318,12 @@ impl<B: TextBackend> Gfx<B> {
 
     pub fn text(&mut self, x: f32, y: f32, s: &str, style: FontStyle, color: Color, max_w: f32) -> f32 {
         let (shapes, mut ctx) = self.split();
-        let width = shape(shapes, ctx.text, s, style).width;
-        if width <= max_w {
-            let t = &shapes[&key(s, style)].1;
+        let t = shape(shapes, ctx.text, s, style);
+        if t.width <= max_w {
             for g in &t.glyphs {
                 ctx.draw(x + g.x, y + g.y, g, style, color);
             }
-            return width;
+            return t.width;
         }
         let ell_w = shape(shapes, ctx.text, ELLIPSIS, style).width;
         let avail = max_w - ell_w;
@@ -325,12 +346,40 @@ impl<B: TextBackend> Gfx<B> {
     }
 
     pub fn cell(&mut self, x: f32, baseline: f32, c: char, style: FontStyle, color: Color) {
+        let index = cell_index(c, style);
+        let (generation, frame) = (self.atlas.generation(), self.atlas.frame());
+        if let Some(hit) = self.cells.get_mut(index).and_then(Option::as_mut).filter(|e| e.c == c && e.style == style && e.generation == generation) {
+            let px = x + hit.offset.0;
+            let ix = px.floor();
+            if ((px - ix) * 4.0) as u8 & 3 == hit.subpx {
+                if hit.glyph.last_used != frame {
+                    self.atlas.touch(hit.glyph.slot);
+                    hit.glyph.last_used = frame;
+                }
+                let gs = hit.glyph;
+                let r = Rect::new(ix + gs.left as f32, (baseline + hit.offset.1).round() - gs.top as f32, gs.slot.w as f32, gs.slot.h as f32);
+                if gs.color {
+                    self.dl.image(r, hit.uv, (color.0 >> 24) as u8);
+                } else {
+                    self.dl.glyph(r, hit.uv, color);
+                }
+                return;
+            }
+        }
         let mut buf = [0u8; 4];
         let s = c.encode_utf8(&mut buf);
         let (shapes, mut ctx) = self.split();
         let t = shape(shapes, ctx.text, s, style);
+        let mut drawn = None;
         for g in &t.glyphs {
-            ctx.draw(x + g.x, baseline + g.y, g, style, color);
+            drawn = ctx.draw(x + g.x, baseline + g.y, g, style, color).map(|(subpx, glyph)| (subpx, glyph, (g.x, g.y)));
+        }
+        if let (1, Some((subpx, glyph, offset))) = (t.glyphs.len(), drawn) {
+            if self.cells.is_empty() {
+                self.cells.resize(CELL_SLOTS, None);
+            }
+            let uv = uv(glyph.slot, self.atlas.size());
+            self.cells[index] = Some(CellGlyph { c, style, generation: self.atlas.generation(), subpx, offset, glyph, uv });
         }
     }
 
@@ -481,19 +530,18 @@ struct GlyphCtx<'a, B> {
 }
 
 impl<B: TextBackend> GlyphCtx<'_, B> {
-    fn draw(&mut self, px: f32, py: f32, g: &ShapedGlyph, style: FontStyle, color: Color) {
+    fn draw(&mut self, px: f32, py: f32, g: &ShapedGlyph, style: FontStyle, color: Color) -> Option<(u8, GlyphSlot)> {
         let ix = px.floor();
         let subpx = ((px - ix) * 4.0) as u8 & 3;
         let key = GlyphKey { font: g.font, id: g.id, size_q: style.size_q, subpx };
-        let gs = self.glyph(key, B::rasterize);
-        if let Some(gs) = gs {
-            let r = Rect::new(ix + gs.left as f32, py.round() - gs.top as f32, gs.slot.w as f32, gs.slot.h as f32);
-            if gs.color {
-                self.dl.image(r, uv(gs.slot, self.atlas.size()), (color.0 >> 24) as u8);
-            } else {
-                self.dl.glyph(r, uv(gs.slot, self.atlas.size()), color);
-            }
+        let gs = self.glyph(key, B::rasterize)?;
+        let r = Rect::new(ix + gs.left as f32, py.round() - gs.top as f32, gs.slot.w as f32, gs.slot.h as f32);
+        if gs.color {
+            self.dl.image(r, uv(gs.slot, self.atlas.size()), (color.0 >> 24) as u8);
+        } else {
+            self.dl.glyph(r, uv(gs.slot, self.atlas.size()), color);
         }
+        Some((subpx, gs))
     }
 
     fn allocate(&mut self, w: u32, h: u32) -> Option<Slot> {

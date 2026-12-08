@@ -22,6 +22,7 @@ pub(crate) struct Style {
 #[derive(Default)]
 pub(crate) struct Row {
     pub(crate) generation: u64,
+    pub(crate) dirty: bool,
     pub(crate) selection: Option<(usize,usize)>,
     pub(crate) matches: Vec<aster_vt::VisibleMatch>,
     pub(crate) background: Vec<Instance>,

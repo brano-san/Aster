@@ -185,6 +185,28 @@ fn centered<B: TextBackend>(g: &mut Gfx<B>, r: Rect, text: &str, style: FontStyl
     g.text((r.x + (r.w - w) / 2.0).round(), y, text, style, c, r.w);
 }
 
+fn contrasted(memo: &mut Option<(Rgb, Rgb, Rgb)>, fg: Rgb, bg: Rgb, ratio: f32) -> Rgb {
+    if ratio <= 1.0 {
+        return fg;
+    }
+    match *memo {
+        Some((f, b, ink)) if f == fg && b == bg => ink,
+        _ => {
+            let ink = crate::theme::ensure_contrast(fg, bg, ratio);
+            *memo = Some((fg, bg, ink));
+            ink
+        }
+    }
+}
+
+fn toggle_on(config: &crate::config::Config, root: &mut Option<Option<toml::Value>>, key: &str) -> bool {
+    if let Some(part) = crate::sync_settings::part(key) {
+        return config.sync.parts.contains(&part);
+    }
+    let root = root.get_or_insert_with(|| toml::Value::try_from(config).ok());
+    root.as_ref().and_then(|root| key.split('.').try_fold(root, |at, part| at.get(part))).and_then(toml::Value::as_bool) == Some(true)
+}
+
 fn tab_badge_style(s: f32) -> FontStyle {
     FontStyle::new(FontFamily::Ui, (8.5 * s).round(), true)
 }
@@ -1428,19 +1450,22 @@ impl App {
         };
         g.dl.full_damage |= cache.prepare(style,cache_enabled) || visual != pane_rect;
         let terminal_from = g.dl.instances.len();
-        let generations = t.row_generations().to_vec();
         let cursor = t.cursor();
-        let dirty: Vec<_> = cache.rows.iter_mut().zip(&generations).enumerate().map(|(line,(row,generation))| {
+        for (line,row) in cache.rows.iter_mut().enumerate() {
             let selection = t.selected_columns(line);
             let start = matches.partition_point(|m| m.line < line);
             let end = start + matches[start..].partition_point(|m| m.line == line);
             let changed = row.selection != selection || row.matches != matches[start..end];
             if changed { row.selection = selection; row.matches.clear(); row.matches.extend_from_slice(&matches[start..end]); }
-            changed || row.generation != *generation || (line == cursor.line && cursor.shape != CursorShape::Hidden)
-        }).collect();
-        for (row, changed) in cache.rows.iter().zip(&dirty) { if !changed { g.retain_instances(row.text.iter()); } }
+            row.dirty = changed || (line == cursor.line && cursor.shape != CursorShape::Hidden);
+        }
+        for (row,generation) in cache.rows.iter_mut().zip(t.row_generations()) {
+            row.dirty |= row.generation != *generation;
+            if row.dirty { row.generation = *generation; }
+        }
+        for row in &cache.rows { if !row.dirty { g.retain_instances(row.text.iter()); } }
         for (line,row) in cache.rows.iter_mut().enumerate() {
-            if !dirty[line] { g.dl.instances.extend_from_slice(&row.background); continue; }
+            if !row.dirty { g.dl.instances.extend_from_slice(&row.background); continue; }
             let start = g.dl.instances.len();
             t.visible_row(line,|v| {
             if v.cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
@@ -1504,8 +1529,10 @@ impl App {
         let ligatures = self.config.terminal.ligatures;
         let mut run = CellRun::default();
         let mut decorations = Vec::new();
+        let mut contrast = None;
+        let fonts: [FontStyle; 4] = std::array::from_fn(|i| FontStyle { ligatures, ..FontStyle::new(FontFamily::Mono, px, i & 1 != 0).italic(i & 2 != 0) });
         for (line,row) in cache.rows.iter_mut().enumerate() {
-            if !dirty[line] {
+            if !row.dirty {
                 g.dl.instances.extend_from_slice(&row.text);
                 decorations.extend_from_slice(&row.decorations);
                 continue;
@@ -1539,13 +1566,12 @@ impl App {
                     }
                 }
                 let backdrop = if at_cursor { crate::theme::mix(backdrop, cursor_color, cursor_alpha) } else { backdrop };
-                let ink = rgb(crate::theme::ensure_contrast(fg, backdrop, min_contrast));
+                let ink = rgb(contrasted(&mut contrast, fg, backdrop, min_contrast));
                 if ligatures && aster_gfx::boxdraw::is_procedural(c) {
                     run.flush(g);
                 }
                 if !g.cell_box(x, y, c, m.w as u32, m.h as u32, ink) {
-                    let mut font = FontStyle::new(FontFamily::Mono, px, flags.contains(Flags::BOLD)).italic(flags.contains(Flags::ITALIC));
-                    font.ligatures = ligatures;
+                    let font = fonts[usize::from(flags.contains(Flags::BOLD)) | usize::from(flags.contains(Flags::ITALIC)) << 1];
                     let paint = RunPaint { font, ink, background: backdrop, flags: flags - (Flags::WIDE_CHAR | Flags::WRAPLINE), selected: v.selected, cursor: at_cursor };
                     let width = if flags.contains(Flags::WIDE_CHAR) { 2.0 * m.w } else { m.w };
                     run.append(g, v.cell, x, y + m.baseline, width, paint);
@@ -1563,7 +1589,7 @@ impl App {
             row.text.extend_from_slice(&g.dl.instances[start..]);
             row.decorations.clear();
             row.decorations.extend_from_slice(&decorations[decor..]);
-            row.generation = if block && cursor.line == line { 0 } else { generations[line] };
+            if block && cursor.line == line { row.generation = 0; }
         }
         self.panes.get_mut(&id).unwrap().row_cache = cache;
         g.dl.terminals.push(terminal_from..g.dl.instances.len());
@@ -3810,6 +3836,7 @@ impl App {
                 centered(g, version_line, &version, ui, theme.text_dim);
             }
         }
+        let mut config_value = None;
         for row in &geo.rows {
             let row = crate::settings::Row {
                 rect: Rect::new(row.rect.x, row.rect.y + offset, row.rect.w, row.rect.h),
@@ -4027,7 +4054,7 @@ impl App {
                             }
                         }
                         Control::Toggle => {
-                            let on = crate::settings::get(&self.config, setting.key).and_then(|value| value.as_bool()) == Some(true);
+                            let on = toggle_on(&self.config, &mut config_value, setting.key);
                             let k = controls.switch(item, on);
                             let track = Rect::new(c.right() - (40.0 * s).round(), c.y + ((c.h - (20.0 * s).round()) / 2.0).round(), (40.0 * s).round(), (20.0 * s).round());
                             let round = track.h / 2.0;

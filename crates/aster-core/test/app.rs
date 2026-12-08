@@ -1019,6 +1019,37 @@ fn cached_rows_match_a_fresh_draw_after_text_selection_scroll_and_palette_change
 }
 
 #[test]
+fn cached_rows_with_contrast_styles_and_a_moving_block_cursor_match_a_fresh_draw() {
+    let (mut app,mut gfx) = app();
+    app.config.appearance.animations = crate::config::Animations::Off;
+    app.config.terminal.cursor_blink = false;
+    app.config.terminal.minimum_contrast_ratio = 4.5;
+    app.on_event(Event::Focus(true));
+    app.open_default_tab();
+    app.frame(&mut gfx,false);
+    let id = app.focused_pane().unwrap();
+    let terminal = app.focused_terminal().unwrap();
+    let now = Instant::now();
+    let steps: [&[u8]; 5] = [
+        b"\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[1;3mboth\x1b[0m\r\n\x1b[38;2;30;30;30mdim ink\x1b[0m",
+        b"\x1b[1;3H",
+        b"\x1b[2;1H\x1b[48;2;200;200;200m\x1b[38;2;210;210;210mlow contrast\x1b[0m",
+        b"\x1b[3;5Hx",
+        b"\r\n\r\n",
+    ];
+    for (step,bytes) in steps.iter().enumerate() {
+        terminal.lock().feed(bytes);
+        app.frame_at(&mut gfx,false,now);
+        let cached = gfx.dl.instances.clone();
+        app.panes.get_mut(&id).unwrap().row_cache = Default::default();
+        app.frame_at(&mut gfx,false,now);
+        assert_eq!(cached,gfx.dl.instances,"step {step}");
+        app.frame_at(&mut gfx,false,now);
+        assert_eq!(cached,gfx.dl.instances,"step {step} redrawn from the cache");
+    }
+}
+
+#[test]
 #[ignore]
 fn measure_one_changed_row_in_a_two_hundred_by_sixty_terminal() {
     let (mut app,mut gfx) = app();
