@@ -30,7 +30,7 @@ fn hex(c: Rgb) -> String {
     format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
 }
 
-fn from_palette(name: &str, palette: &Palette) -> CustomScheme {
+pub fn from_palette(name: &str, palette: &Palette) -> CustomScheme {
     CustomScheme {
         name: name.to_owned(),
         foreground: hex(palette.foreground),

@@ -6,11 +6,16 @@ pub mod bitmap;
 pub mod sixel;
 mod graphics;
 mod image_decoder;
+mod image_animation;
+mod graphemes;
+mod image_placeholder;
+pub use image_placeholder::CHARACTER as IMAGE_PLACEHOLDER;
 mod graphics_stream;
 pub mod multiplexer;
 pub mod matched_lines;
 mod command_handler;
 mod color_queries;
+mod capabilities;
 mod command_marks;
 pub mod buffer_text;
 pub mod protected_output;
@@ -18,6 +23,7 @@ pub mod fixture;
 mod osc;
 mod program_notifications;
 mod output_text;
+mod output_progress;
 mod palette;
 mod selection_motion;
 pub mod schemes;
@@ -61,6 +67,7 @@ pub enum VtEvent {
     CloseNotification(String),
     ProgramWaiting(String),
     Clipboard(String),
+    ClipboardRead { selection: u8, bell: bool },
     CommandRecorded(Box<CompletedCommand>),
     Control(multiplexer::Event),
     CommandStarted { output_seq: u64 },
@@ -147,6 +154,7 @@ impl Default for Options {
 pub type OutputObserver = Box<dyn FnMut(&[u8]) -> bool + Send + Sync>;
 
 pub struct Terminal {
+    history_coordinates: Option<(u64, i64)>,
     term: Term<Listener>,
     parser: Processor<StdSyncHandler>,
     size: Size,
@@ -156,7 +164,9 @@ pub struct Terminal {
     output_seq: u64,
     new_output: bool,
     transport_repaints: bool,
-    progress: Option<osc::Progress>,
+    progress: output_progress::OutputProgress,
+    detect_progress: bool,
+    clusters: graphemes::Clusters,
     explicit_state: Option<ProgramState>,
     progress_working: bool,
     sniffer: osc::Sniffer,
@@ -167,6 +177,9 @@ pub struct Terminal {
     scroll_region: std::ops::Range<i32>,
     cwd: Option<String>,
     cwd_reported: bool,
+    cwd_host: String,
+    user_vars: std::collections::BTreeMap<String, String>,
+    context_generation: u64,
     search: Option<search::Search>,
     selection_from_buffer_match: bool,
     options: Options,
@@ -178,6 +191,7 @@ pub struct Terminal {
     rewind: rewind::Ring,
     archive: archive::Archive,
     graphics: graphics::Graphics,
+    pub graphics_file: Option<graphics::FileReader>,
     row_generations: Vec<u64>,
     graphics_stream: graphics_stream::Stream,
     image_decode: graphics::DecodeMode,
@@ -208,17 +222,21 @@ impl Terminal {
     pub fn new(size: Size, options: Options, sink: Sink) -> Self {
         let cell = Arc::new(AtomicU32::new(0));
         let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default(), colors: Arc::default() };
-        Self { term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: None, explicit_state: None, progress_working: false, sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, search: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
+        Self { history_coordinates: None, term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
     }
 
     pub fn blank_for_replay(&self, size: Size) -> Self {
         let mut fresh = Self::new(size, self.options.clone(), self.listener.sink.clone());
         fresh.set_palette(self.listener.colors.read().unwrap().palette);
         fresh.graphics.cap = self.graphics.cap;
+        fresh.clusters.forced = self.clusters.forced;
         fresh.multiplexer_integration = self.multiplexer_integration;
         fresh.cell.store(self.cell.load(Ordering::Relaxed), Ordering::Relaxed);
         fresh.cwd.clone_from(&self.cwd);
         fresh.cwd_reported = self.cwd_reported;
+        fresh.cwd_host.clone_from(&self.cwd_host);
+        fresh.user_vars.clone_from(&self.user_vars);
+        fresh.context_generation = self.context_generation;
         if self.recording.is_some() { fresh.enable_fixture_recording(); }
         fresh
     }
@@ -249,6 +267,8 @@ impl Terminal {
         fresh.seq = self.seq.wrapping_add(1);
         fresh.output_seq = self.output_seq.wrapping_add(1);
         fresh.transport_repaints = self.transport_repaints;
+        fresh.graphics_file = self.graphics_file;
+        fresh.set_detect_progress(self.detect_progress);
         fresh.archive = std::mem::take(&mut self.archive);
         fresh.protected_output = self.protected_output.take();
         fresh.inspection = self.inspection.take();
@@ -385,9 +405,17 @@ impl Terminal {
     }
 
     pub fn set_cwd(&mut self, cwd: Option<String>) {
+        self.context_generation = self.context_generation.wrapping_add(1);
+        self.cwd_host.clear();
         self.cwd = cwd;
         self.cwd_reported = false;
     }
+
+    pub fn cwd_host(&self) -> &str { &self.cwd_host }
+
+    pub fn user_vars(&self) -> &std::collections::BTreeMap<String, String> { &self.user_vars }
+
+    pub fn context_generation(&self) -> u64 { self.context_generation }
 
     pub fn reported_cwd(&self) -> Option<&str> {
         if self.cwd_reported { self.cwd() } else { None }
@@ -399,6 +427,10 @@ impl Terminal {
 
     pub fn buffer_lines(&self) -> (i32, i32) {
         (self.term.topmost_line().0, self.term.bottommost_line().0)
+    }
+
+    pub fn history_coordinates(&mut self) -> (u64, i64) {
+        *self.history_coordinates.get_or_insert((0, 0))
     }
 
     pub fn reveal_line(&mut self, line: i32) {
@@ -461,6 +493,8 @@ impl Terminal {
         self.protected_output.as_ref().map_or_else(|| text.to_owned(), |p| p.clean_text(text))
     }
 
+    pub fn private_input(&self) -> bool { self.protected_output.as_ref().is_some_and(|p| p.awaiting_echo()) }
+
     pub fn protect_input(&mut self, bytes: &[u8]) {
         self.protected_output.get_or_insert_with(Default::default).begin_echo(bytes);
     }
@@ -512,18 +546,31 @@ impl Terminal {
     }
 
     fn parse_text_private(&mut self, bytes: &[u8], saved: bool, output_seq: u64, private: bool) {
-        let (cwd, progress) = (&mut self.cwd, &mut self.progress);
+        let cwd = &mut self.cwd;
         let cwd_reported = &mut self.cwd_reported;
         let notify = !self.listener.replaying.load(Ordering::Relaxed);
         let mut handler = command_handler::HandlerWithMarks {
+            clusters: &mut self.clusters, progress: &mut self.progress, detect_progress: self.detect_progress && notify && !saved && !private,
             private, search: self.search.as_mut(), term: &mut self.term, graphics: &mut self.graphics, archive: &mut self.archive, scrollback: self.options.scrollback, rewind: &mut self.rewind, marks: &mut self.marks, region: &mut self.scroll_region,
-            deferred: &mut self.deferred_marks, listener: &self.listener, output_seq, announcements: self.announcements.as_mut().filter(|_| notify), keyboard: &mut self.keyboard, inspection: self.inspection.as_deref_mut(), matched: self.matched_lines.as_deref_mut().filter(|_| notify), protected: self.protected_output.as_deref(),
+            history_coordinates: &mut self.history_coordinates, deferred: &mut self.deferred_marks, listener: &self.listener, output_seq, announcements: self.announcements.as_mut().filter(|_| notify), keyboard: &mut self.keyboard, inspection: self.inspection.as_deref_mut(), matched: self.matched_lines.as_deref_mut().filter(|_| notify), protected: self.protected_output.as_deref(),
         };
         let parser = &mut self.parser;
         let mut consumed = 0;
         self.sniffer.scan(bytes, |end, sequence| {
             let payload = match sequence {
                 osc::Sequence::Osc(payload) => payload,
+                osc::Sequence::Version | osc::Sequence::Capabilities(_) => {
+                    parser.advance(&mut handler, &bytes[consumed..end]);
+                    consumed = end;
+                    if notify && !saved {
+                        let bytes = match sequence {
+                            osc::Sequence::Capabilities(names) => capabilities::answers(names),
+                            _ => concat!("\x1bP>|Aster ", env!("CARGO_PKG_VERSION"), "\x1b\\").as_bytes().to_vec(),
+                        };
+                        (handler.listener.sink)(VtEvent::Write(bytes));
+                    }
+                    return;
+                }
                 osc::Sequence::SchemeQuery => {
                     parser.advance(&mut handler, &bytes[consumed..end]);
                     consumed = end;
@@ -540,11 +587,27 @@ impl Terminal {
                 if let Some(trace) = &mut handler.inspection { trace.osc(payload, handler.protected); }
             }
             if let Some(dir) = osc::cwd(payload) {
+                let host = payload.strip_prefix(b"7;file://").and_then(|uri| uri.split(|&b| b == b'/').next())
+                    .and_then(|host| std::str::from_utf8(host).ok()).unwrap_or_default();
+                if cwd.as_ref() != Some(&dir) || self.cwd_host != host {
+                    self.context_generation = self.context_generation.wrapping_add(1);
+                    self.cwd_host = host.to_owned();
+                }
                 *cwd = Some(dir);
                 *cwd_reported = true;
             }
+            if !private && !saved {
+                if let Some((key, value)) = osc::user_var(payload) {
+                    if (self.user_vars.len() < 64 || self.user_vars.contains_key(key)) && self.user_vars.get(key) != Some(&value) {
+                        self.user_vars.insert(key.to_owned(), value);
+                        self.context_generation = self.context_generation.wrapping_add(1);
+                    }
+                }
+            }
             if let Some(state) = osc::progress(payload) {
-                *progress = state;
+                parser.advance(&mut handler, &bytes[consumed..end]);
+                consumed = end;
+                handler.progress.explicit(state, std::time::Instant::now());
                 self.progress_working = state.is_some_and(|p| p.state == ProgressState::Indeterminate);
             }
             if !private {
@@ -557,13 +620,13 @@ impl Terminal {
                 }
             }
             if let Some(mark) = osc::command_mark(payload, saved) {
-                if matches!(mark, osc::CommandMark::Prompt { .. }) { self.explicit_state = None; }
-                if matches!(mark, osc::CommandMark::Prompt { .. } | osc::CommandMark::Done(_)) {
-                    *progress = None;
-                    self.progress_working = false;
-                }
                 parser.advance(&mut handler, &bytes[consumed..end]);
                 consumed = end;
+                if matches!(mark, osc::CommandMark::Prompt { .. }) { self.explicit_state = None; }
+                if matches!(mark, osc::CommandMark::Prompt { .. } | osc::CommandMark::Done(_)) {
+                    *handler.progress = Default::default();
+                    self.progress_working = false;
+                }
                 if parser.sync_bytes_count() == 0 {
                     handler.command_mark(mark, notify, cwd.as_deref());
                 } else {
@@ -601,8 +664,18 @@ impl Terminal {
     }
 
     pub fn progress(&self) -> Option<Progress> {
-        self.progress
+        self.progress.value()
     }
+
+    pub fn force_graphemes(&mut self, enabled: bool) { self.clusters.forced = enabled; }
+
+    pub fn set_detect_progress(&mut self, enabled: bool) {
+        self.detect_progress = enabled;
+        if !enabled { self.progress.clear_detected(); }
+    }
+
+    pub fn progress_deadline(&self) -> Option<std::time::Instant> { self.progress.deadline() }
+    pub fn expire_progress(&mut self, now: std::time::Instant) -> bool { self.progress.expire(now) }
 
     pub fn program_state(&self) -> Option<ProgramState> {
         self.explicit_state.or(self.progress_working.then_some(ProgramState::Working))
@@ -630,6 +703,8 @@ impl Terminal {
 
     fn resize_inner(&mut self, size: Size, redraw_prompt: bool) {
         if size != self.size {
+            self.clusters.last = None;
+            if let Some((epoch, _)) = &mut self.history_coordinates { *epoch += 1; }
             if let Some(trace) = &mut self.inspection { trace.event(format!("resize {} × {}", size.cols, size.rows)); }
             if let Some(recording) = &mut self.recording {
                 recording.push(fixture::Step::Resize { size, redraw_prompt });
@@ -743,6 +818,12 @@ impl Terminal {
         }
     }
 
+    pub fn blank_cell(&self, row: usize, column: usize) -> bool {
+        if row >= self.size.rows || column >= self.size.cols { return false; }
+        let cell = &self.term.grid()[self.viewport_point(row, column)];
+        cell.c == ' ' && cell.zerowidth().is_none() && !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+    }
+
     pub fn visible(&self, mut f: impl FnMut(VisibleCell<'_>)) {
         let content = self.term.renderable_content();
         let offset = content.display_offset as i32;
@@ -804,6 +885,10 @@ impl Terminal {
     }
 
     pub fn selected_cells(&self, mut visit: impl FnMut(Option<&Cell>)) {
+        self.selected_cells_at(|entry| visit(entry.map(|(_, cell)| cell)));
+    }
+
+    pub fn selected_cells_at(&self, mut visit: impl FnMut(Option<(Point, &Cell)>)) {
         let Some(selection) = &self.term.selection else { return };
         let Some(range) = selection.to_range(&self.term) else { return };
         let last = self.term.last_column();
@@ -820,14 +905,15 @@ impl Terminal {
                 let used = cells.iter().rposition(|c| !c.c.is_whitespace() || c.zerowidth().is_some()).map_or(0, |i| i + 1);
                 cells = &cells[..used];
             }
-            for cell in cells {
+            for (offset, cell) in cells.iter().enumerate() {
                 if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                    visit(Some(cell));
+                    visit(Some((Point::new(line, Column(start + offset)), cell)));
                 }
             }
             if end == last && row[last].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && line < self.term.bottommost_line()
                 && (line == range.end.line || range.is_block && range.start.column.0 != 0) {
-                visit(Some(&self.term.grid()[line + 1i32][Column(0)]));
+                let point = Point::new(line + 1i32, Column(0));
+                visit(Some((point, &self.term.grid()[point])));
             }
             if line != range.end.line && (range.is_block || !row[last].flags.contains(Flags::WRAPLINE)) {
                 visit(None);
@@ -839,6 +925,7 @@ impl Terminal {
     }
 
     pub fn clear_history(&mut self) {
+        if let Some((epoch, _)) = &mut self.history_coordinates { *epoch += 1; }
         self.archive.clear();
         if let Some(recording) = &mut self.recording {
             recording.push(fixture::Step::ClearHistory);

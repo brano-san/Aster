@@ -24,6 +24,8 @@ impl OnExit {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct ProfileDefaults {
+    #[serde(skip_serializing_if = "crate::logging::Overrides::empty")]
+    pub logging: crate::logging::Overrides,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     pub cwd: Option<String>,
@@ -161,6 +163,8 @@ pub(crate) enum ExitDecision {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
+    #[serde(skip_serializing_if = "crate::logging::Overrides::empty")]
+    pub logging: crate::logging::Overrides,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
     pub id: String,
@@ -268,6 +272,7 @@ impl Profile {
         fill(&mut self.keep_tab_title, &defaults.keep_tab_title);
         fill(&mut self.clear_after_connect, &defaults.clear_after_connect);
         fill(&mut self.clipboard_write, &defaults.clipboard_write);
+        self.logging.inherit(&defaults.logging);
         if let Some(stream) = &defaults.stream {
             self.stream.get_or_insert_default().inherit(stream);
         }
@@ -343,6 +348,7 @@ pub struct LoginStep {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Stream {
+    pub timestamps: Option<bool>,
     pub input: Option<InputMode>,
     pub output: Option<OutputMode>,
     pub newlines_in: Option<Newlines>,
@@ -358,6 +364,7 @@ impl Stream {
         fill(&mut self.newlines_in, &defaults.newlines_in);
         fill(&mut self.newlines_out, &defaults.newlines_out);
         fill(&mut self.backspace, &defaults.backspace);
+        fill(&mut self.timestamps, &defaults.timestamps);
         fill(&mut self.login, &defaults.login);
     }
 
@@ -383,6 +390,7 @@ impl Stream {
                 InputMode::Line => input::InputMode::Readline,
                 InputMode::LineHex => input::InputMode::ReadlineHex,
             },
+            timestamps: self.timestamps.unwrap_or(false),
             hex_output: self.output == Some(OutputMode::Hex),
             newlines_in: newlines(self.newlines_in.unwrap_or_default()),
             newlines_out: newlines(self.newlines_out.unwrap_or_default()),

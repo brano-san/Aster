@@ -28,3 +28,34 @@ fn private_panes_are_absent_from_cli_listing_and_text_lookup() {
     let private = app.focused_pane().unwrap();
     assert!(app.cli_panes().iter().all(|p| p.id != private));
 }
+
+#[test]
+fn cli_send_refuses_password_prompts_and_private_echo_unless_forced() {
+    let mut a = App::new(Config::default(), vec![Profile::new("one", "One", "shell", &[])], true, None, Arc::new(|| {}));
+    a.open_default_tab();
+    let pane = a.cli_focused_id().unwrap();
+    assert_eq!(a.cli_send_policy(pane, false), Some(false));
+    a.terminal(pane).unwrap().lock().feed(b"Password: ");
+    assert_eq!(a.cli_send_policy(pane, false), None);
+    assert_eq!(a.cli_send_policy(pane, true), Some(true));
+    let mut vt = a.terminal(pane).unwrap().lock();
+    vt.feed(b"\r\n");
+    vt.protect_input(b"test value");
+    drop(vt);
+    assert_eq!(a.cli_send_policy(pane, false), None);
+}
+
+#[test]
+fn pane_json_and_splits_use_stable_ids_and_preserve_explicit_arguments() {
+    let mut a = App::new(Config::default(), vec![Profile::new("one", "One", "shell", &[])], true, None, Arc::new(|| {}));
+    a.open_default_tab();
+    let pane = a.cli_focused_id().unwrap();
+    a.terminal(pane).unwrap().lock().feed(b"\x1b]1337;SetUserVar=stage=dGVzdA==\x07");
+    let row = a.cli_panes().remove(0).json(3, |_| None);
+    assert_eq!(row, serde_json::json!({"id":format!("3:{pane}"), "window":3, "tab":a.tabs[0].key, "profile":"One", "title":a.tab_title(0), "process":"shell", "cwd":"", "pid":null, "user_vars":{"stage":"test"}}));
+    let args = ["tool".to_owned(), "a b".to_owned(), "".to_owned()];
+    let new = a.cli_split(pane,true,Some("One"),&args).unwrap();
+    assert_eq!(a.panes[&new].pending.as_ref().unwrap().args, args[1..]);
+    assert!(a.cli_focus(pane));
+    assert_eq!(a.cli_focused_id(), Some(pane));
+}

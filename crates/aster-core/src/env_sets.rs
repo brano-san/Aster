@@ -1,0 +1,103 @@
+use crate::app::{App, Effect};
+use crate::overlay::{OverlayKind, Pick};
+use crate::panes::PaneId;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Value { Literal(String), Vault { vault: String }, Command { command: String } }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Set {
+    pub name: String,
+    pub vars: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shell { Posix, Fish, PowerShell, Cmd }
+
+impl Shell {
+    pub fn from_command(command: &str) -> Self {
+        match aster_proto::quote::shell_kind(command) {
+            aster_proto::quote::ShellKind::PowerShell => Self::PowerShell,
+            aster_proto::quote::ShellKind::Cmd => Self::Cmd,
+            _ if command.rsplit(['/', '\\']).next().is_some_and(|n| n.eq_ignore_ascii_case("fish") || n.eq_ignore_ascii_case("fish.exe")) => Self::Fish,
+            _ => Self::Posix,
+        }
+    }
+
+    pub fn literal(self, name: &str, value: &str) -> Option<String> {
+        if !valid_name(name) || !valid_value(value) { return None; }
+        Some(match self {
+            Self::Posix => format!("export {name}='{}'", value.replace('\'', "'\\''")),
+            Self::Fish => format!("set -gx {name} '{}'", value.replace('\\', "\\\\").replace('\'', "\\'")),
+            Self::PowerShell => format!("$env:{name} = '{}'", value.replace('\'', "''")),
+            Self::Cmd if value.contains(['"', '%', '!']) => return None,
+            Self::Cmd => format!("set \"{name}={value}\""),
+        })
+    }
+
+    pub fn read(self, name: &str, marker: &str) -> String {
+        match self {
+            Self::Posix => format!(" printf '%s' '{marker}'; IFS= read -r {name} && export {name}"),
+            Self::Fish => format!(" read --silent --prompt-str '{marker}' {name}; and set -gx {name} \"${name}\""),
+            Self::PowerShell => format!("$env:{name} = [System.Net.NetworkCredential]::new('', (Read-Host '{marker}' -AsSecureString)).Password"),
+            Self::Cmd => format!("set /p \"{name}={marker}\""),
+        }
+    }
+
+    pub fn separator(self) -> &'static str { if self == Self::Cmd { " & " } else { "; " } }
+}
+
+pub fn valid_value(s: &str) -> bool { s.len() <= 65536 && !s.chars().any(char::is_control) }
+
+fn valid_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+impl Set {
+    pub fn valid(&self) -> bool {
+        !self.name.trim().is_empty() && !self.vars.is_empty() && self.vars.iter().all(|(name, value)| valid_name(name) && match value {
+            Value::Literal(s) => valid_value(s),
+            Value::Vault { vault } => !vault.trim().is_empty(),
+            Value::Command { command } => !command.trim().is_empty() && !command.chars().any(char::is_control),
+        })
+    }
+}
+
+impl App {
+    pub(crate) fn pick_env_set(&mut self) {
+        if self.config.env_sets.is_empty() { return self.output_notice(crate::i18n::t("No environment sets configured")); }
+        if let Some(pane) = self.focused_pane() { self.open_overlay(OverlayKind::EnvSets(pane)); }
+    }
+
+    pub(crate) fn env_picks(&self) -> Vec<Pick> {
+        self.config.env_sets.iter().enumerate().map(|(i,set)| Pick { label: set.name.clone(), value: i.to_string(), ..Default::default() }).collect()
+    }
+
+    pub(crate) fn apply_env_set(&mut self, pane: PaneId, value: &str) {
+        self.overlay = None;
+        let Some(p) = self.panes.get(&pane) else { return };
+        let Some(set) = value.parse::<usize>().ok().and_then(|i| self.config.env_sets.get(i)) else { return };
+        if !set.valid() { return self.env_set_failed(); }
+        if !self.env_target(pane, p.generation) { return self.env_set_failed(); }
+        let shell = if p.profile.ssh.is_some() || p.profile.is_wsl() {
+            Shell::from_command(p.status.program.as_deref().unwrap_or("sh"))
+        } else { Shell::from_command(&p.profile.command) };
+        self.effects.push(Effect::ApplyEnvSet { pane, generation: p.generation, shell, set: set.clone() });
+        self.dirty = true;
+    }
+
+    pub fn env_target(&self, pane: PaneId, generation: u64) -> bool {
+        self.focused_pane() == Some(pane) && self.panes.get(&pane).is_some_and(|p| p.generation == generation && !p.profile.viewer && !p.disconnected && p.exited.is_none())
+            && !self.pane_connecting(pane) && self.cli_send_policy(pane, false).is_some() && self.mux_source(pane).is_none()
+    }
+
+    pub fn env_set_failed(&mut self) { self.output_notice(crate::i18n::t("Could not apply the environment set")); }
+}
+
+#[cfg(test)]
+#[path = "../test/env_sets.rs"]
+mod tests;

@@ -90,6 +90,7 @@ pub fn encode_request(req: &SpawnRequest) -> Vec<u8> {
     put_env(&mut out, req.env.iter().map(|(key, value)| (key, value)));
     out.extend_from_slice(&req.cols.to_le_bytes());
     out.extend_from_slice(&req.rows.to_le_bytes());
+    if req.system_console { out.push(0x80); }
     if let Some(environment) = &req.local_environment {
         out.push(u8::from(environment.refresh) | (u8::from(environment.set_comspec) << 1) | (u8::from(environment.disable_shell_integration) << 2));
         put_env(&mut out, environment.global.iter());
@@ -112,6 +113,8 @@ pub fn decode_request(mut input: &[u8]) -> Option<SpawnRequest> {
     let cols = u16::from_le_bytes(input.get(..2)?.try_into().ok()?);
     let rows = u16::from_le_bytes(input.get(2..4)?.try_into().ok()?);
     let mut extra = input.get(4..)?;
+    let system_console = extra.first() == Some(&0x80);
+    if system_console { extra = &extra[1..]; }
     let local_environment = match extra.split_first() {
         None => None,
         Some((&flags, rest)) if flags <= 7 => {
@@ -123,7 +126,7 @@ pub fn decode_request(mut input: &[u8]) -> Option<SpawnRequest> {
         }
         _ => return None,
     };
-    Some(SpawnRequest { command, args, cwd: (!cwd.is_empty()).then(|| PathBuf::from(cwd)), env, local_environment, cols, rows })
+    Some(SpawnRequest { system_console, command, args, cwd: (!cwd.is_empty()).then(|| PathBuf::from(cwd)), env, local_environment, cols, rows })
 }
 
 type Shared = Arc<Mutex<Writer>>;

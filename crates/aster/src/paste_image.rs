@@ -1,0 +1,171 @@
+use aster_platform::{ClipboardData, MAX_CLIPBOARD_IMAGE};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub enum Content { Text(String), Image(PathBuf) }
+
+fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid clipboard image") }
+
+fn word(bytes: &[u8], at: usize) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(bytes.get(at..at+4).ok_or_else(invalid)?.try_into().unwrap()))
+}
+
+fn channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 { return 255; }
+    let shift = mask.trailing_zeros();
+    let max = u64::from(mask >> shift);
+    ((u64::from((pixel & mask) >> shift) * 255 + max / 2) / max) as u8
+}
+
+fn dib_rgba(bytes: &[u8]) -> io::Result<(u32, u32, Vec<u8>)> {
+    let header = word(bytes, 0)? as usize;
+    if !matches!(header, 40 | 52 | 56 | 108 | 124) || bytes.len() < header { return Err(invalid()); }
+    let (width, height) = (word(bytes, 4)? as i32, word(bytes, 8)? as i32);
+    let dimensions = word(bytes, 12)?;
+    let bpp = dimensions >> 16;
+    let compression = word(bytes, 16)?;
+    if width <= 0 || height == 0 || dimensions as u16 != 1 || !matches!((bpp, compression), (24 | 32, 0) | (32, 3 | 6)) { return Err(invalid()); }
+    let bottom_up = height > 0;
+    let (width, height) = (width as u32, height.unsigned_abs());
+    let size = u64::from(width) * u64::from(height) * 4;
+    if size > MAX_CLIPBOARD_IMAGE as u64 { return Err(invalid()); }
+    let mut offset = header;
+    let masks = if compression == 0 { [0xff0000, 0xff00, 0xff, 0] } else {
+        let alpha = if header >= 56 || compression == 6 { word(bytes, 52)? } else { 0 };
+        if header == 40 { offset += if compression == 6 { 16 } else { 12 }; }
+        let masks = [word(bytes, 40)?, word(bytes, 44)?, word(bytes, 48)?, alpha];
+        if masks[..3].contains(&0) { return Err(invalid()); }
+        let mut used = 0;
+        for mask in masks.into_iter().filter(|&m| m != 0) {
+            let bits = mask >> mask.trailing_zeros();
+            if bits & bits.wrapping_add(1) != 0 || used & mask != 0 { return Err(invalid()); }
+            used |= mask;
+        }
+        masks
+    };
+    offset = offset.checked_add((word(bytes, 32)? as usize).checked_mul(4).ok_or_else(invalid)?).ok_or_else(invalid)?;
+    if header == 124 && word(bytes, 112)? as usize == offset {
+        offset = offset.checked_add(word(bytes, 116)? as usize).ok_or_else(invalid)?;
+    }
+    let step = (bpp / 8) as usize;
+    let stride = (width as usize * step).next_multiple_of(4);
+    let source = bytes.get(offset..).and_then(|b| b.get(..stride * height as usize)).ok_or_else(invalid)?;
+    let mut out = Vec::with_capacity(size as usize);
+    for y in 0..height as usize {
+        let row = if bottom_up { height as usize - 1 - y } else { y };
+        for px in source[row*stride..row*stride+width as usize*step].chunks_exact(step) {
+            let pixel = u32::from_le_bytes([px[0], px[1], px[2], px.get(3).copied().unwrap_or(0)]);
+            out.extend(masks.map(|m| channel(pixel, m)));
+        }
+    }
+    Ok((width, height, out))
+}
+
+fn png_from_dib(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let (w, h, rgba) = dib_rgba(bytes)?;
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&rgba)?;
+    writer.finish()?;
+    Ok(out)
+}
+
+fn validate_png(bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > MAX_CLIPBOARD_IMAGE { return Err(invalid()); }
+    let mut reader = png::Decoder::new(bytes).read_info()?;
+    let size = reader.output_buffer_size();
+    if size > MAX_CLIPBOARD_IMAGE { return Err(invalid()); }
+    reader.next_frame(&mut vec![0; size])?;
+    Ok(())
+}
+
+fn directory() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from("/tmp"));
+    #[cfg(not(target_os = "linux"))]
+    let base = std::env::temp_dir();
+    base.join("aster-paste")
+}
+
+fn check_directory(dir: &Path) -> io::Result<()> {
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() { return Err(io::Error::other("invalid paste directory")); }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o077 != 0 || meta.uid() != fs::metadata("/proc/self")?.uid() { return Err(io::Error::other("paste directory is not private")); }
+    }
+    Ok(())
+}
+
+fn reserve(dir: &Path, time: SystemTime) -> io::Result<(PathBuf, File)> {
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(dir);
+    if let Err(e) = created {
+        if e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
+    }
+    check_directory(dir)?;
+    let timestamp = time.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    for serial in 0..1000 {
+        let path = dir.join(format!("aster-paste-{}.png", timestamp + serial));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("could not reserve an image file"))
+}
+
+pub fn prepare(data: ClipboardData) -> io::Result<Content> {
+    let png = match data {
+        ClipboardData::Text(text) => return Ok(Content::Text(text)),
+        ClipboardData::Png(bytes) => { validate_png(&bytes)?; bytes }
+        ClipboardData::Dib(bytes) => png_from_dib(&bytes)?,
+    };
+    let (path, mut file) = reserve(&directory(), SystemTime::now())?;
+    if let Err(e) = file.write_all(&png).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(Content::Image(path))
+}
+
+fn expired(name: &str, modified: SystemTime, now: SystemTime) -> bool {
+    name.strip_prefix("aster-paste-").and_then(|n| n.strip_suffix(".png")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && now.duration_since(modified).is_ok_and(|age| age > Duration::from_secs(86400))
+}
+
+pub fn cleanup() {
+    let dir = directory();
+    if check_directory(&dir).is_err() { return; }
+    let now = SystemTime::now();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.path().symlink_metadata() {
+                if meta.is_file() && meta.modified().is_ok_and(|m| expired(&entry.file_name().to_string_lossy(), m, now)) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/paste_image.rs"]
+mod tests;

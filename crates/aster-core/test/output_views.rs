@@ -68,6 +68,19 @@ fn markdown_wraps_command_output_and_status_in_a_safe_fence() {
 }
 
 #[test]
+fn markdown_export_applies_configured_patterns_to_command_and_output() {
+    let (mut a, pane) = app();
+    let mut config = a.config().clone();
+    config.privacy.mask_secrets = crate::config::MaskSecrets::CopiesAndExports;
+    config.privacy.secret_patterns = vec!["make test|ok [12]".into()];
+    a.set_config(config);
+    let command = ids(&a, pane).into_iter().min().unwrap();
+    a.export_command_markdown(pane, &command.to_string());
+    assert!(a.take_effects().iter().any(|effect| matches!(effect, Effect::OpenText { text, .. }
+        if text.contains("$ [redacted]\n[redacted]\n[redacted]") && !text.contains("make test"))));
+}
+
+#[test]
 fn welcome_lists_live_bindings_and_config_path_beside_the_shell() {
     let (mut a, shell) = app();
     let mut config = a.config().clone();

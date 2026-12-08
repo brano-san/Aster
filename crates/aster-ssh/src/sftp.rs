@@ -34,6 +34,7 @@ pub enum Request {
     Download { id: u64, remote: String, dir: PathBuf, choice: Collision },
     View { remote: String, preview: bool, target: Option<u64> },
     Upload { id: u64, local: PathBuf, dir: String, choice: Collision },
+    PasteImage { id: u64, local: PathBuf },
     Mkdir { path: String },
     Remove { path: String, dir: bool },
     Rename { from: String, to: String },
@@ -68,7 +69,7 @@ impl Request {
         match self {
             Self::View { remote, preview, target } => Reply::Viewed { remote: remote.clone(), preview: *preview, target: *target, result: Err(ViewError::Remote(error)) },
             Self::List { id, .. } | Self::OpenLink { id, .. } => Reply::NavigationFailed { id: *id, error },
-            Self::Download { id, .. } | Self::Upload { id, .. } | Self::Edit { id, .. } | Self::Cancel { id } => Reply::Failed { id: Some(*id), error },
+            Self::Download { id, .. } | Self::Upload { id, .. } | Self::PasteImage { id, .. } | Self::Edit { id, .. } | Self::Cancel { id } => Reply::Failed { id: Some(*id), error },
             _ => Reply::Failed { id: None, error },
         }
     }
@@ -222,7 +223,7 @@ impl Files {
             return;
         }
         let id = match &request {
-            Request::Download { id, .. } | Request::Upload { id, .. } | Request::Edit { id, .. } => Some(*id),
+            Request::Download { id, .. } | Request::Upload { id, .. } | Request::PasteImage { id, .. } | Request::Edit { id, .. } => Some(*id),
             _ => None,
         };
         let cancel = Arc::new(Notify::new());
@@ -328,7 +329,8 @@ impl Files {
                 }
                 self.download(*id, remote, dir, cancel, *choice).await
             }
-            Request::Upload { id, local, dir, choice } => self.upload(*id, local, dir, cancel, *choice).await,
+            Request::Upload { id, local, dir, choice } => self.upload(*id, local, dir, cancel, *choice, false).await,
+            Request::PasteImage { id, local } => self.upload(*id, local, "/tmp", cancel, Collision::KeepBoth, true).await,
             Request::Edit { id, remote, dir } => self.edit(*id, remote, dir, cancel).await,
             Request::Cancel { .. } => Err("nothing to cancel".into()),
         }
@@ -439,7 +441,7 @@ impl Files {
         Ok(Reply::Downloaded { id, local })
     }
 
-    async fn upload(&self, id: u64, local: &Path, dir: &str, cancel: &Notify, choice: Collision) -> Result<Reply, String> {
+    async fn upload(&self, id: u64, local: &Path, dir: &str, cancel: &Notify, choice: Collision, private: bool) -> Result<Reply, String> {
         let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or("not a file")?;
         let meta = std::fs::metadata(local).map_err(|e| format!("{}: {e}", local.display()))?;
         if !meta.is_file() && !meta.is_dir() {
@@ -455,7 +457,9 @@ impl Files {
             let opened = if meta.is_dir() {
                 self.session.create_dir(&remote).await.map(|()| None)
             } else {
-                self.session.open_with_flags(&remote, flags).await.map(Some)
+                let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+                if private { attrs.permissions = Some(0o600); }
+                self.session.open_with_flags_and_attributes(&remote, flags, attrs).await.map(Some)
             };
             match opened {
                 Ok(None) => crate::sftp_tree::upload_reserved(&self.session, local, &remote, &mut self.progress(id), cancel).await?,

@@ -1,0 +1,25 @@
+[font]
+normal.family = "Example Mono"
+size = 14
+[colors.primary]
+background = "#101010"
+foreground = "#eeeeee"
+[colors.normal]
+red = "#cc1122"
+[colors.bright]
+magenta = "0xff22aa"
+[window]
+opacity = 0.85
+padding = { x = 9, y = 12 }
+[terminal.shell]
+program = "/bin/sh"
+args = ["-l"]
+[[keyboard.bindings]]
+key = "F"
+mods = "Control | Shift"
+action = "SearchForward"
+[[keyboard.bindings]]
+key = "Q"
+action = "Unsupported"
+[other]
+field = 1

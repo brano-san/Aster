@@ -24,10 +24,10 @@ fn line_mode_echoes_and_sends_whole_lines_with_converted_newlines() {
     let mut outgoing = Outgoing::new(&options);
     let typed = outgoing.feed(b"shw\x7fow");
     assert!(typed.send.is_empty());
-    assert_eq!(typed.echo, b"shw\x08 \x08ow");
+    assert_eq!(typed.echo, b"\r> show\x1b[K");
     let entered = outgoing.feed(b"\r");
     assert_eq!(entered.send, b"show\r\n");
-    assert_eq!(entered.echo, b"\r\n");
+    assert_eq!(entered.echo, b"\r> show\x1b[K\r\n\r> \x1b[K");
 }
 
 #[test]
@@ -75,4 +75,29 @@ fn a_bad_login_pattern_is_reported() {
     assert!(error.is_some_and(|e| e.starts_with("Script 0")));
     assert_eq!(incoming.feed(b"(").display, b"(");
     assert!(incoming.start().is_empty());
+}
+
+#[test]
+fn timestamps_mark_first_bytes_and_empty_lines_without_splitting_crlf() {
+    let mut incoming = Incoming::new(&StreamOptions { timestamps: true, ..Default::default() }).0;
+    let a = "\x1b[2m[01:02:03.004] \x1b[22m";
+    let b = "\x1b[2m[11:22:33.444] \x1b[22m";
+    assert!(incoming.feed_timed(&[], || panic!()).display.is_empty());
+    assert_eq!(incoming.feed_timed(b"a", || [1,2,3,4]).display, format!("{a}a").as_bytes());
+    assert_eq!(incoming.feed_timed(b"bc\r", || panic!()).display, b"bc\r");
+    assert_eq!(incoming.feed_timed(b"\n\nb\rc\n", || [11,22,33,444]).display, format!("\n{b}\n{b}b\r{b}c\n").as_bytes());
+}
+
+#[test]
+fn conversion_precedes_timestamps_and_hex_rows_each_get_one_prefix() {
+    let options = StreamOptions { timestamps: true, newlines_in: Newlines::Strip, ..Default::default() };
+    let mut incoming = Incoming::new(&options).0;
+    let prefix = "\x1b[2m[23:59:58.999] \x1b[22m";
+    let clock = || [23,59,58,999];
+    assert_eq!(incoming.feed_timed(b"a\r\nb", clock).display, format!("{prefix}ab").as_bytes());
+    let mut hex = Incoming::new(&StreamOptions { hex_output: true, ..options }).0;
+    let text = String::from_utf8(hex.feed_timed(&[0x41; 19], clock).display).unwrap();
+    assert!(text.starts_with(&format!("{prefix}00000000")));
+    assert!(text.contains(&format!("\r\n{prefix}00000010")));
+    assert_eq!(text.matches(prefix).count(), 2);
 }

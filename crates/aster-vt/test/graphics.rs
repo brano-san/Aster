@@ -9,6 +9,72 @@ fn terminal() -> Terminal {
 }
 
 #[test]
+fn visible_animation_obeys_frame_gaps_composition_and_memory_limits() {
+    use std::time::{Duration, Instant};
+    let mut t = terminal();
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=9,C=1;AQIDBAUG\x1b\\");
+    t.feed(b"\x1b_Ga=f,f=24,s=1,v=1,i=9,x=1,c=1,z=30;BwgJ\x1b\\");
+    t.feed(b"\x1b_Ga=a,i=9,r=1,z=10,s=3\x1b\\");
+    let now = Instant::now();
+    assert_eq!(t.animate_images(now), Some(now + Duration::from_millis(10)));
+    assert_eq!(t.visible_images().next().unwrap().bitmap.rgba,[1,2,3,255,4,5,6,255]);
+    assert_eq!(t.animate_images(now + Duration::from_millis(10)),Some(now + Duration::from_millis(40)));
+    assert_eq!(t.visible_images().next().unwrap().bitmap.rgba,[1,2,3,255,7,8,9,255]);
+    t.feed(b"\x1b_Ga=c,c=1,r=2,i=9,X=1,w=1,h=1\x1b\\\x1b_Ga=a,c=1,s=1,i=9\x1b\\");
+    assert_eq!(t.animate_images(now), None);
+    assert_eq!(t.visible_images().next().unwrap().bitmap.rgba,[7,8,9,255,4,5,6,255]);
+    for _ in 0..70 { t.feed(b"\x1b_Ga=f,f=24,s=1,v=1,i=9;BwgJ\x1b\\"); }
+    let full = t.image_memory();
+    t.feed(b"\x1b_Ga=f,f=24,s=1,v=1,i=9;BwgJ\x1b\\");
+    assert_eq!(t.image_memory(), full);
+    t.feed(b"\x1b_Ga=a,r=65,c=65,i=9\x1b\\");
+    assert_eq!(t.visible_images().next().unwrap().bitmap.rgba,[7,8,9,255,4,5,6,255]);
+    t.feed(b"\x1b_Ga=a,s=3,i=9\x1b\\\x1b[?1049h");
+    assert_eq!(t.animate_images(now), None);
+}
+
+#[test]
+fn file_transfers_use_the_session_reader_and_return_one_error_for_unreadable_data() {
+    fn read(path: &std::path::Path, remove: bool, limit: usize) -> std::io::Result<Vec<u8>> {
+        assert_eq!(path, std::path::Path::new("/test"));
+        assert_eq!(limit, 36*MIB);
+        Ok(if remove { vec![1,2,3] } else { vec![] })
+    }
+    let cancel = AtomicBool::new(false);
+    let mut f = fields(b"t=t,f=24,s=1,v=1", ',').unwrap();
+    assert_eq!(decode_apc(&f,b"L3Rlc3Q=",&cancel,Some(read)).unwrap().rgba,[1,2,3,255]);
+    assert_eq!(decode_apc(&f,b"L3Rlc3Q=",&cancel,None),Err("EBADF:invalid image file"));
+    f.insert("t".into(),"f".into());
+    assert_eq!(decode_apc(&f,b"L3Rlc3Q=",&cancel,Some(read)),Err("EBADF:invalid image file"));
+}
+
+#[test]
+fn placements_crop_scale_offset_and_sort_against_text() {
+    let mut t = terminal();
+    t.feed(b"\x1b_Ga=t,f=24,s=2,v=1,i=3;AQIDBAUG\x1b\\");
+    t.feed(b"\x1b_Ga=p,i=3,p=1,x=1,w=1,h=1,c=2,r=1,X=2,Y=3,z=12,C=1\x1b\\");
+    t.feed(b"\x1b_Ga=p,i=3,p=2,z=-4,C=1\x1b\\text");
+    let images: Vec<_> = t.visible_images().collect();
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0].z, -4);
+    assert_eq!((images[1].z,images[1].offset,images[1].pixels,images[1].uv), (12,[2,3],[14,13],[0.5,0.0,1.0,1.0]));
+}
+
+#[test]
+fn placeholder_tiles_decode_color_high_id_and_inherit_the_next_column() {
+    let mut t = terminal();
+    let id = (2 << 24) + 42;
+    t.feed(format!("\x1b_Ga=T,U=1,f=24,s=2,v=1,i={id},c=2,r=1;AQIDBAUG\x1b\\").as_bytes());
+    assert_eq!(t.visible_images().count(), 0);
+    t.feed("\x1b[38;2;0;0;42m\u{10eeee}\u{305}\u{305}\u{30e}\u{10eeee}".as_bytes());
+    let images: Vec<_> = t.visible_images().collect();
+    assert_eq!(images.len(), 2);
+    assert_eq!((images[0].column, images[1].column), (0,1));
+    assert_eq!(images[0].uv, [0.0,0.0,0.5,1.0]);
+    assert_eq!(images[1].uv, [0.5,0.0,1.0,1.0]);
+}
+
+#[test]
 fn direct_graphics_handles_chunks_queries_placements_and_deletion() {
     let replies = Arc::new(Mutex::new(Vec::new()));
     let output = replies.clone();

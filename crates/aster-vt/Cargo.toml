@@ -14,3 +14,4 @@ jpeg-decoder = { version = "0.3", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 unicode-width = "0.2"
+unicode-segmentation = "1"

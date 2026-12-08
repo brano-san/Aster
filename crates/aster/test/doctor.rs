@@ -100,3 +100,10 @@ fn fonts_and_extensions_are_counted() {
     assert_eq!(extension_check(None, &[]).detail, "0 installed, 0 disabled");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn logging_checks_reject_invalid_profile_templates() {
+    let source = "[logging]\nmode='plain-text'\n[[profiles]]\nname='serial'\n[profiles.logging]\nfile-name='{bad}.log'\n";
+    let (checks, _) = config_checks(Some(std::path::Path::new("config.toml")), Some(Ok(source.into())));
+    assert!(checks.iter().any(|c| c.status == Status::Warn && c.detail.contains("template")));
+}

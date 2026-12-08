@@ -21,7 +21,7 @@ impl App {
             return Rect::new(rect.x, rect.y, rect.w, header.h.min(rect.h));
         }
         let shown = self.panes.get(&pane).is_some_and(|p| {
-            self.config.appearance.pane_titles || self.running_macro.as_ref().is_some_and(|run| run.pane == Some(pane)) || (self.key_table.is_some() && self.tab_bar_hidden() && self.focused_pane() == Some(pane)) || self.inspectors.contains_key(&pane) || p.name.is_some() || self.can_rerun_task(pane) || self.pane_rename.as_ref().is_some_and(|edit| edit.pane == pane)
+            self.config.appearance.pane_titles || p.logging || !p.tab_rule.header.is_empty() || self.running_macro.as_ref().is_some_and(|run| run.pane == Some(pane)) || (self.key_table.is_some() && self.tab_bar_hidden() && self.focused_pane() == Some(pane)) || self.inspectors.contains_key(&pane) || p.name.is_some() || self.can_rerun_task(pane) || self.pane_rename.as_ref().is_some_and(|edit| edit.pane == pane)
         });
         let base = if self.ssh_toolbar_visible(pane, rect) { 30.0 } else if shown { 24.0 } else { 0.0 };
         let height = (base * self.ui()).round().min((rect.h / 2.0).floor());

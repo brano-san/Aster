@@ -1,0 +1,178 @@
+use crate::input::{parse_hex, Processed};
+use std::collections::VecDeque;
+
+pub(crate) struct Editor {
+    hex: bool,
+    line: String,
+    cursor: usize,
+    history: VecDeque<String>,
+    entry: Option<usize>,
+    draft: (String, usize),
+    utf8: Vec<u8>,
+    sequence: Option<String>,
+    device_cursor: bool,
+}
+
+impl Editor {
+    pub fn new(hex: bool) -> Self {
+        Self { hex, line: String::new(), cursor: 0, history: VecDeque::new(), entry: None, draft: Default::default(),
+            utf8: Vec::new(), sequence: None, device_cursor: false }
+    }
+
+    fn prompt(&self) -> &[u8] { if self.hex { b"hex> " } else { b"> " } }
+
+    pub fn draw(&self, out: &mut Vec<u8>) {
+        out.push(b'\r');
+        out.extend_from_slice(self.prompt());
+        out.extend_from_slice(self.line.as_bytes());
+        out.extend_from_slice(b"\x1b[K");
+        if self.cursor < self.line.len() {
+            out.push(b'\r');
+            out.extend_from_slice(self.prompt());
+            out.extend_from_slice(&self.line.as_bytes()[..self.cursor]);
+        }
+    }
+
+    pub fn device_output(&mut self, data: Vec<u8>) -> Vec<u8> {
+        if data.is_empty() { return data; }
+        let mut out = b"\r\x1b[K".to_vec();
+        if self.device_cursor { out.extend_from_slice(b"\x1b8"); }
+        out.extend_from_slice(&data);
+        self.device_cursor = !data.ends_with(b"\n");
+        if self.device_cursor { out.extend_from_slice(b"\x1b7\r\n"); }
+        self.draw(&mut out);
+        out
+    }
+
+    fn previous(&self) -> usize {
+        self.line[..self.cursor].char_indices().next_back().map_or(0, |(pos, _)| pos)
+    }
+
+    fn next(&self) -> usize {
+        self.line[self.cursor..].chars().next().map_or(self.cursor, |c| self.cursor + c.len_utf8())
+    }
+
+    fn history(&mut self, older: bool) -> bool {
+        if self.history.is_empty() { return false; }
+        let index = match (self.entry, older) {
+            (None, false) | (Some(0), true) => return false,
+            (None, true) => {
+                self.draft = (self.line.clone(), self.cursor);
+                self.history.len() - 1
+            }
+            (Some(current), true) => current - 1,
+            (Some(current), false) => current + 1,
+        };
+        if let Some(line) = self.history.get(index) {
+            self.entry = Some(index);
+            self.line.clone_from(line);
+            self.cursor = self.line.len();
+        } else {
+            self.entry = None;
+            (self.line, self.cursor) = std::mem::take(&mut self.draft);
+        }
+        true
+    }
+
+    fn erase_to(&mut self, start: usize) -> bool {
+        if start == self.cursor { return false; }
+        self.line.replace_range(start..self.cursor, "");
+        self.cursor = start;
+        true
+    }
+
+    fn control(&mut self, key: char) -> bool {
+        match key {
+            '\u{1}' => self.cursor = 0,
+            '\u{5}' => self.cursor = self.line.len(),
+            '\u{b}' => self.line.truncate(self.cursor),
+            '\u{15}' => return self.erase_to(0),
+            '\u{17}' => {
+                let left = self.line[..self.cursor].trim_end();
+                let start = left.trim_end_matches(|c: char| !c.is_whitespace()).len();
+                return self.erase_to(start);
+            }
+            '\u{8}' | '\u{7f}' => return self.erase_to(self.previous()),
+            _ => return false,
+        }
+        true
+    }
+
+    fn sequence(&mut self, seq: &str) -> bool {
+        match seq {
+            "A" => return self.history(true),
+            "B" => return self.history(false),
+            "C" => self.cursor = self.next(),
+            "D" => self.cursor = self.previous(),
+            "H" | "1~" | "7~" => self.cursor = 0,
+            "F" | "4~" | "8~" => self.cursor = self.line.len(),
+            "3~" => { let end = self.next(); self.line.replace_range(self.cursor..end, ""); }
+            _ => return false,
+        }
+        true
+    }
+
+    fn submit(&mut self, interrupt: bool, result: &mut Processed) {
+        self.device_cursor = false;
+        self.cursor = self.line.len();
+        self.draw(&mut result.echo);
+        if interrupt {
+            result.send.push(3);
+            result.echo.extend_from_slice(b"^C");
+        } else {
+            if self.hex {
+                if let Some(bytes) = parse_hex(&self.line) { result.send.extend(bytes); }
+                else { result.echo.extend_from_slice(b"\r\n[invalid hex]"); }
+            } else {
+                result.send.extend_from_slice(self.line.as_bytes());
+                result.send.push(b'\r');
+            }
+            if !self.line.is_empty() && self.history.back() != Some(&self.line) {
+                if self.history.len() == 100 { self.history.pop_front(); }
+                self.history.push_back(self.line.clone());
+            }
+        }
+        result.echo.extend_from_slice(b"\r\n");
+        self.line.clear();
+        self.cursor = 0;
+        self.entry = None;
+        self.draft = Default::default();
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Processed {
+        self.utf8.extend_from_slice(bytes);
+        let mut text = String::new();
+        crate::utf8::decode(&mut self.utf8, &mut text);
+        let mut result = Processed::default();
+        let mut changed = false;
+        for c in text.chars() {
+            if c == '\u{1b}' { self.sequence = Some(String::new()); continue; }
+            if let Some(seq) = &mut self.sequence {
+                if seq.is_empty() {
+                    if matches!(c, '[' | 'O') { seq.push(c); } else { self.sequence = None; }
+                } else if ('@'..='~').contains(&c) {
+                    let mut seq = self.sequence.take().unwrap();
+                    seq.push(c);
+                    changed |= self.sequence(&seq[1..]);
+                } else if seq.len() < 32 && c.is_ascii() { seq.push(c); } else { self.sequence = None; }
+                continue;
+            }
+            if matches!(c, '\r' | '\n' | '\u{3}') {
+                self.submit(c == '\u{3}', &mut result);
+                changed = true;
+            } else if c.is_control() {
+                changed |= self.control(c);
+            } else {
+                self.line.insert(self.cursor, c);
+                self.cursor += c.len_utf8();
+                changed = true;
+            }
+        }
+        if changed { self.draw(&mut result.echo); }
+        result
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/line_editor.rs"]
+mod tests;

@@ -373,8 +373,8 @@ fn layouts_with_a_missing_leaf_leave_the_existing_tab_intact() {
     let (mut a, _) = app();
     a.open_default_tab();
     let old = a.focused_pane();
-    let leaf = |id: &str| Box::new(ProfileLayout::Pane { profile: id.into(), cwd: None });
-    let layout = ProfileLayout::Split { expanded: None, vertical: false, ratio: 0.5, a: leaf("local:a"), b: leaf("missing") };
+    let leaf = |id: &str| Box::new(ProfileLayout::Pane { options: Default::default(), profile: id.into(), cwd: None });
+    let layout = ProfileLayout::Split { options: Default::default(), expanded: None, vertical: false, ratio: 0.5, a: leaf("local:a"), b: leaf("missing") };
     a.open_tab(Profile { layout: Some(layout), ..Default::default() });
     assert_eq!((a.tab_count(), a.panes.len(), a.focused_pane()), (1, 1, old));
     assert!(a.tab_toast.as_ref().unwrap().text.contains("missing"));

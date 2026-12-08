@@ -6,7 +6,8 @@ use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::sync::{Arc, Mutex};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON};
+use windows::Win32::System::Console::{COORD, HPCON};
+use crate::console_api::Console;
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT,
@@ -17,6 +18,7 @@ const INHERIT_CURSOR: u32 = 0x1;
 const RESIZE_QUIRK: u32 = 0x2;
 
 struct Inner {
+    console: Console,
     pcon: Mutex<Option<HPCON>>,
     process: HANDLE,
     pid: u32,
@@ -28,7 +30,7 @@ unsafe impl Sync for Inner {}
 impl Inner {
     fn close_console(&self) {
         if let Some(pcon) = self.pcon.lock().ok().and_then(|mut p| p.take()) {
-            unsafe { ClosePseudoConsole(pcon) };
+            self.console.close(pcon);
         }
     }
 }
@@ -50,7 +52,7 @@ impl Pty for ConPty {
     fn resize(&self, cols: u16, rows: u16) {
         if let Ok(p) = self.0.pcon.lock() {
             if let Some(pcon) = *p {
-                let _ = unsafe { ResizePseudoConsole(pcon, COORD { X: cols.max(1) as i16, Y: rows.max(1) as i16 }) };
+                self.0.console.resize(pcon, COORD { X: cols.max(1) as i16, Y: rows.max(1) as i16 });
             }
         }
     }
@@ -136,15 +138,27 @@ unsafe fn file(h: HANDLE) -> File {
     File::from_raw_handle(h.0 as RawHandle)
 }
 
+pub fn console_backend(enabled: bool) -> Result<&'static str, PlatformError> {
+    let (read, write) = pipe()?;
+    let (read, write) = unsafe { (file(read), file(write)) };
+    let (out_read, out_write) = pipe()?;
+    let (out_read, out_write) = unsafe { (file(out_read), file(out_write)) };
+    use std::os::windows::io::AsRawHandle;
+    let (api, handle) = Console::create(enabled, COORD { X: 80, Y: 24 }, HANDLE(read.as_raw_handle()), HANDLE(out_write.as_raw_handle()), 0).map_err(err)?;
+    drop((read, write, out_read, out_write));
+    api.close(handle);
+    Ok(if api.bundled() { "bundled" } else { "system" })
+}
+
 pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
     unsafe {
         let (in_read, in_write) = pipe()?;
         let (out_read, out_write) = pipe()?;
         let size = COORD { X: req.cols.max(1) as i16, Y: req.rows.max(1) as i16 };
-        let pcon = CreatePseudoConsole(size, in_read, out_write, INHERIT_CURSOR | RESIZE_QUIRK);
+        let pcon = Console::create(!req.system_console, size, in_read, out_write, INHERIT_CURSOR | RESIZE_QUIRK);
         let _ = CloseHandle(in_read);
         let _ = CloseHandle(out_write);
-        let pcon = match pcon {
+        let (console, pcon) = match pcon {
             Ok(p) => p,
             Err(e) => {
                 let _ = CloseHandle(in_write);
@@ -157,13 +171,13 @@ pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
         let (process, pid) = match launched {
             Ok(v) => v,
             Err(e) => {
-                ClosePseudoConsole(pcon);
+                console.close(pcon);
                 let _ = CloseHandle(in_write);
                 let _ = CloseHandle(out_read);
                 return Err(e);
             }
         };
-        let inner = Arc::new(Inner { pcon: Mutex::new(Some(pcon)), process, pid });
+        let inner = Arc::new(Inner { console, pcon: Mutex::new(Some(pcon)), process, pid });
         let waiter = inner.clone();
         let wait = Box::new(move || {
             let _startup = startup;

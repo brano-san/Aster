@@ -121,7 +121,7 @@ impl App {
                             if let Some(tab) = s.tabs.first().or_else(|| s.windows.iter().find_map(|w| w.tabs.first())) {
                                 let mut layout = &tab.layout;
                                 while let ProfileLayout::Split { a, .. } = layout { layout = a; }
-                                if let ProfileLayout::Pane { profile, cwd } = layout {
+                                if let ProfileLayout::Pane { profile, cwd, .. } = layout {
                                     if let Some(p) = self.find_profile(profile) { self.open_tab_at(p, cwd.clone()); }
                                     else { self.toast(tf("Profile unavailable: {profile}", &[("profile", profile)]), TOAST); }
                                 }

@@ -11,6 +11,7 @@ pub(crate) struct Status {
     pub needs_input: bool,
     probe: Option<(u64, u32)>,
     next_probe: Option<Instant>,
+    progress_due: Option<Instant>,
     pub program: Option<String>,
     pub state: Option<ProgramState>,
 }
@@ -55,6 +56,7 @@ impl Status {
 
 impl App {
     pub(crate) fn update_pane_status(&mut self, now: Instant) {
+        self.start_layout_commands(now);
         let focus = self.focused.then(|| self.focused_pane()).flatten();
         let active = self.tabs.get(self.active).map(|t| &t.root);
         for (&id, pane) in &mut self.panes {
@@ -65,6 +67,8 @@ impl App {
             }
             let previous = (pane.status.needs_input, pane.status.state);
             let mut terminal = pane.terminal.lock();
+            self.dirty |= terminal.expire_progress(now);
+            pane.status.progress_due = terminal.progress_deadline();
             if Some(id) == focus { terminal.acknowledge_done(); }
             pane.status.observe(now, &terminal, Some(id) == focus, !active.is_some_and(|root| root.contains(id)));
             self.dirty |= previous != (pane.status.needs_input, pane.status.state);
@@ -85,7 +89,7 @@ impl App {
         let programs = self.tabs.iter().filter(|_| self.focused).filter_map(|t| self.panes.get(&t.focus))
             .filter(|p| p.exited.is_none() && p.profile.is_local() && !p.profile.viewer && p.pid.is_some_and(|pid| pid != 0) && p.status.probe.is_none())
             .map(|p| p.status.next_probe.unwrap_or(now)).min();
-        needs_input.into_iter().chain(programs).min()
+        needs_input.into_iter().chain(programs).chain(self.panes.values().filter_map(|p| p.status.progress_due)).min()
     }
 
     pub(crate) fn poll_foreground_programs(&mut self, now: Instant) {
@@ -97,7 +101,8 @@ impl App {
             let request = crate::close::command_probe_id();
             p.status.probe = Some((request, pid));
             p.status.next_probe = Some(now + Duration::from_secs(2));
-            self.effects.push(Effect::ForegroundChild { request, pid });
+            let folder = (self.tab_matchers.iter().any(crate::tab_rules::Matcher::uses_folder) && p.cwd_probe_pid().is_some() && p.terminal.lock().reported_cwd().is_none()).then_some(tab.focus);
+            self.effects.push(Effect::ForegroundChild { request, pid, folder });
         }
     }
 

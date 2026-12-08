@@ -4,6 +4,7 @@ mod background;
 mod file_viewer;
 mod file_finder;
 mod cli;
+mod cli_control;
 mod crash;
 mod command_history;
 mod project_commands;
@@ -17,6 +18,8 @@ mod https_sync;
 mod extension_output;
 mod doctor;
 mod git_info;
+mod executable_names;
+mod environment_set;
 mod git_diff;
 mod profile_files;
 mod scheme_files;
@@ -26,12 +29,15 @@ mod log;
 mod local_spawn;
 mod net;
 mod output_path;
+mod paste_image;
+mod terminal_import;
 mod pty_host;
 mod quake;
 mod remote;
 mod secrets;
 mod serial;
 mod session;
+mod session_log;
 mod shell_integration;
 mod ssh_profiles;
 mod stream;
@@ -130,6 +136,13 @@ fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::Pla
     let wake = waker.clone();
     let (query_tx, query_rx) = std::sync::mpsc::channel();
     let requests = if alone { None } else { P::instance_queries(std::sync::Arc::new(move || wake.wake()), query_tx) };
+    if !alone && requests.is_none() && matches!(request.command, cli::Command::Run { .. } | cli::Command::Profile { .. }) {
+        let control = cli_control::Control::Launch { command: request.command.clone(), cwd: request.cwd.clone() };
+        let query = serde_json::to_string(&cli::Query::Control(control)).expect("serializable launch");
+        let result = P::instance_query(&query).map_err(|e| aster_platform::PlatformError::new(-1, e.to_string()))?;
+        say(&result);
+        return Ok(());
+    }
     if !alone && !delegated && requests.is_none() && P::instance_send(&request.encode()) {
         return Ok(());
     }
@@ -156,6 +169,7 @@ fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::Pla
     handler.set_queries(query_rx);
     handler.set_instance(requests, delegated_requests, (!hidden || cfg!(windows)).then_some(request));
     let result = windows.run(WindowOptions { frame, title: "Aster".into(), placement, dark, visible: !hidden }, handler);
+    session_log::shutdown();
     if history_worker.join().is_err() { tracing::error!("command history worker stopped unexpectedly"); }
     local_worker.finish();
     drop(extensions);

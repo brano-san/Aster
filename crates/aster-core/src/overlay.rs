@@ -14,6 +14,7 @@ pub enum OverlayKind {
     RenameSnippet,
     DeleteSnippet,
     TypeSecret(PaneId),
+    EnvSets(PaneId),
     Tabs,
     SessionSearch,
     FindFile(PaneId),
@@ -45,6 +46,7 @@ pub enum OverlayKind {
     ProfileIcons,
     Schemes,
     ImportSchemes,
+    TerminalImport(u64),
     TabColors,
     SerialSpeed(PaneId),
     SshKeys(u64),
@@ -57,7 +59,7 @@ impl OverlayKind {
     }
 
     pub(crate) fn scrolls_smoothly(self) -> bool {
-        self.is_profile_picker() || self.has_detail_rows() || matches!(self, Self::Sessions | Self::Commands | Self::Schemes | Self::ImportSchemes | Self::Workspaces | Self::DeleteWorkspace)
+        self.is_profile_picker() || self.has_detail_rows() || matches!(self, Self::Sessions | Self::Commands | Self::Schemes | Self::ImportSchemes | Self::TerminalImport(_) | Self::Workspaces | Self::DeleteWorkspace)
     }
 
     pub(crate) fn searches_output(self) -> bool {
@@ -94,6 +96,7 @@ pub struct Overlay {
     pub selected: usize,
     pub scroll: usize,
     pub(crate) scroll_offset: Option<crate::overlay_list::Position>,
+    pub(crate) terminal_import: Option<std::sync::Arc<crate::terminal_import::Preview>>,
     pub(crate) scheme_import: Option<std::sync::Arc<crate::scheme_transfer::ImportPreview>>,
     pub(crate) workspace_target: Option<crate::workspace_panel::Id>,
     pub(crate) finder: Option<crate::file_finder::Finder>,
@@ -134,7 +137,7 @@ impl Overlay {
 
     pub fn new(kind: OverlayKind, items: Vec<Pick>) -> Self {
         let base = items.len();
-        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), shown: Vec::new(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history: None, snippet_text: None, profile_section: None, profile_group: None, quick_provider: None, quick_ssh: false, base };
+        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), shown: Vec::new(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history: None, snippet_text: None, profile_section: None, profile_group: None, quick_provider: None, quick_ssh: false, base };
         o.refilter();
         o
     }
@@ -165,6 +168,7 @@ impl Overlay {
             OverlayKind::ExtensionPermissions | OverlayKind::MacroConfirm | OverlayKind::TransferCollision(_) | OverlayKind::DeleteSnippet => self.question.as_deref().unwrap_or_default(),
             OverlayKind::Parameters => t("Parameter value"),
             OverlayKind::Commands => t("Type a command"),
+            OverlayKind::EnvSets(_) => t("Select an environment set"),
             OverlayKind::TypeSecret(_) => t("Select a secret to type"),
             OverlayKind::Tabs => t("Find a tab"),
             OverlayKind::FindFile(_) => t("Find file or type > to search contents"),
@@ -192,6 +196,7 @@ impl Overlay {
             OverlayKind::ProfileCreate => t("Create"),
             OverlayKind::ProfileTemplates => t("Select a profile template"),
             OverlayKind::ProfileIcons => t("Search profile icons"),
+            OverlayKind::TerminalImport(_) => t("Import from a terminal configuration file"),
             OverlayKind::ImportSchemes => t("Filter color schemes to import"),
             OverlayKind::Schemes => t("Select a color scheme"),
             OverlayKind::TabColors => t("Select a tab color"),
@@ -284,7 +289,14 @@ impl Overlay {
             scored.sort_by(|a, b| items[a.1].rank.cmp(&items[b.1].rank).then(b.0.cmp(&a.0)).then(a.1.cmp(&b.1)));
         }
         self.shown = scored.into_iter().map(|(_, i, r)| (i, r)).collect();
-        if self.kind == OverlayKind::ImportSchemes && !self.items.is_empty() {
+        if matches!(self.kind, OverlayKind::TerminalImport(_)) && self.terminal_import.is_none() {
+            let path = self.query.trim();
+            if std::path::Path::new(path).is_absolute() {
+                self.shown.insert(0, (self.items.len(), Vec::new()));
+                self.items.push(Pick { label: path.into(), value: format!("open:{path}"), ..Default::default() });
+            }
+        }
+        if (self.kind == OverlayKind::ImportSchemes || self.terminal_import.is_some()) && !self.items.is_empty() {
             self.shown.retain(|(i, _)| *i != 0);
             self.shown.insert(0, (0, Vec::new()));
         }

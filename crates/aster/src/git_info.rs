@@ -9,6 +9,16 @@ fn git<P: Platform>(dir: &str, args: &[&str]) -> Option<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+pub fn worktree<P: Platform>(folder: &str, branch: &str) -> Result<String, String> {
+    let root = root::<P>(folder).ok_or("repository root unavailable")?;
+    let (path, args) = aster_core::layout_start::worktree_args(std::path::Path::new(&root), branch).ok_or("invalid worktree path")?;
+    let mut command = Command::new("git");
+    command.current_dir(&root).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let result = P::spawn_extension(&mut command).and_then(|child| child.wait_with_output()).map_err(|e| e.to_string())?;
+    if !result.status.success() { return Err(String::from_utf8_lossy(&result.stderr).trim().chars().take(400).collect()); }
+    Ok(path.to_string_lossy().into_owned())
+}
+
 pub fn root<P: Platform>(dir: &str) -> Option<String> {
     git::<P>(dir, &["rev-parse", "--show-toplevel"]).map(|root| root.trim_end_matches(['\r', '\n']).to_owned()).filter(|root| !root.is_empty())
 }

@@ -14,6 +14,8 @@ pub(crate) struct Style {
     pub(crate) size: Size,
     pub(crate) offset: usize,
     pub(crate) ligatures: bool,
+    pub(crate) fit_icons: bool,
+    pub(crate) blend: aster_gfx::text_blend::TextBlend,
     pub(crate) contrast: f32,
     pub(crate) atlas: u64,
     pub(crate) search_colors: [Rgb;2],
@@ -21,6 +23,7 @@ pub(crate) struct Style {
 
 #[derive(Default)]
 pub(crate) struct Row {
+    pub(crate) secrets: Vec<crate::secret_mask::CellSecret>,
     pub(crate) generation: u64,
     pub(crate) dirty: bool,
     pub(crate) selection: Option<(usize,usize)>,

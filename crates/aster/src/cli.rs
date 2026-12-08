@@ -34,7 +34,9 @@ pub struct Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "query", rename_all = "kebab-case")]
 pub enum Query {
+    Control(crate::cli_control::Control),
     PaneList,
+    PaneListJson,
     PaneText { window: Option<u64>, pane: u64, lines: Option<usize> },
     Recent,
 }
@@ -57,8 +59,14 @@ pub const USAGE: &str = "Usage:
   aster [--dir DIR] -e CMD [ARGS...]
   aster [--working-directory DIR] -- CMD [ARGS...]
   aster view FILE           open a read-only file viewer
-  aster pane list           list panes in all windows
+  aster pane list [--json]  list panes in all windows
   aster pane text ID [--lines N]    print text from a pane
+  aster pane send ID [--enter] [--force] TEXT
+  aster pane focus|close ID
+  aster pane split ID [--right|--down] [--profile NAME] [-- CMD ARGS]
+  aster tab rename ID TITLE
+  aster tab color ID #rrggbb|none
+  aster action ACTION-ID
   aster recent [N]          list recent profiles or open profile N
   aster quick-connect ssh|telnet|tcp|serial ADDRESS
                             connect using the selected protocol
@@ -114,6 +122,7 @@ pub fn parse(args: &[String], cwd: Option<&Path>) -> Parsed {
         }
         Some("pane") => match &args[1..] {
             [list] if list == "list" => Parsed::Query(Query::PaneList),
+            [list, flag] if list == "list" && flag == "--json" => Parsed::Query(Query::PaneListJson),
             [op, id, rest @ ..] if op == "text" => {
                 let (window, pane) = match id.split_once(':') {
                     Some((w, p)) => match w.parse() { Ok(w) => (Some(w), p), Err(_) => return Parsed::Error("invalid window id".into()) },
@@ -127,8 +136,9 @@ pub fn parse(args: &[String], cwd: Option<&Path>) -> Parsed {
                 };
                 Parsed::Query(Query::PaneText { window, pane, lines })
             }
-            _ => Parsed::Error("expected pane list or pane text ID [--lines N]".into()),
+            _ => crate::cli_control::parse("pane", &args[1..]),
         },
+        Some(group @ ("tab" | "action")) => crate::cli_control::parse(group, &args[1..]),
         Some("recent") => match &args[1..] {
             [] => Parsed::Query(Query::Recent),
             [n] => match n.parse::<usize>() {

@@ -211,7 +211,7 @@ fn overview_frame_places_each_split_panes_first_glyph_at_the_card_origin() {
     for (pane, color) in [(left, Color::rgb(0xeaad5d)), (right, Color::rgb(0x59daf3))] {
         let card = cards.iter().find(|c| c.pane == pane).unwrap();
         let inner = card.rect.inset(4.0 * app.ui(), 4.0 * app.ui());
-        let glyph = gfx.dl.instances.iter().find(|i| i.kind == kind::GLYPH && i.color == color.0
+        let glyph = gfx.dl.instances.iter().find(|i| i.kind == kind::TERMINAL_GLYPH && i.color == color.0
             && i.clip[0] >= inner.x && i.clip[1] >= inner.y && i.clip[2] <= inner.right() && i.clip[3] <= inner.bottom()).unwrap();
         assert!((glyph.rect[0] - inner.x).abs() <= 2.0 && (glyph.rect[1] - inner.y).abs() <= 2.0,
             "pane {pane:?}: glyph {:?}, card {inner:?}", glyph.rect);
@@ -1886,6 +1886,32 @@ fn link_menu_uses_clicked_target_and_checks_the_scheme_before_opening() {
     a.use_link(link, false);
     assert!(a.tab_toast.is_some());
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Open(_) | Effect::OpenOutputPath { .. })));
+}
+
+#[test]
+fn secret_menu_copies_only_the_clicked_value_and_toggle_remembers_the_mode() {
+    use crate::config::MaskSecrets;
+    let (mut a, mut g) = app();
+    a.open_default_tab();
+    a.run(Action::ToggleSecretMask);
+    assert_eq!(a.config.privacy.mask_secrets, MaskSecrets::ScreenAndCopies);
+    a.frame(&mut g, false);
+    let pane = a.focused_pane().unwrap();
+    a.panes[&pane].terminal.lock().feed(b"token=example rest");
+    hover_at(&mut a, &mut g, 0, 7);
+    let (x, y) = a.mouse;
+    a.open_terminal_menu(x, y);
+    assert_eq!(a.menu.as_ref().unwrap().secret.as_deref(), Some("example"));
+    a.menu.as_mut().unwrap().selected = Some(0);
+    a.menu_key(Key::Enter);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(text) if text == "example")));
+    a.apply_setting("privacy.mask-secrets", "copies-and-exports".into());
+    a.run(Action::ToggleSecretMask);
+    assert_eq!(a.config.privacy.mask_secrets, MaskSecrets::Off);
+    a.run(Action::ToggleSecretMask);
+    assert_eq!(a.config.privacy.mask_secrets, MaskSecrets::CopiesAndExports);
+    a.open_terminal_menu(x, y);
+    assert!(a.menu.as_ref().unwrap().secret.is_none());
 }
 
 #[test]

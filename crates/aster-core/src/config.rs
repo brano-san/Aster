@@ -41,6 +41,15 @@ pub enum ClipboardWrite {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+pub enum ClipboardRead {
+    Off,
+    #[default]
+    Ask,
+    Allow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum LinkModifier {
     #[default]
     None,
@@ -55,6 +64,14 @@ pub enum Bell {
     #[default]
     Visual,
     Audible,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphemeClusters {
+    #[default]
+    Auto,
+    Always,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -182,6 +199,7 @@ pub struct SearchOptions {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Terminal {
+    pub header_user_vars: Vec<String>,
     pub font: String,
     pub font_stretch: String,
     pub font_bold: String,
@@ -221,6 +239,7 @@ pub struct Terminal {
     pub warn_on_multiline_paste: bool,
     pub large_paste_warning_kib: u32,
     pub clipboard_write: ClipboardWrite,
+    pub clipboard_read: ClipboardRead,
     pub sudo_passwords: bool,
     pub bell: Bell,
     pub bell_attention: bool,
@@ -237,6 +256,9 @@ pub struct Terminal {
     pub shell_integration: bool,
     pub command_history: bool,
     pub command_status_strip: bool,
+    pub detect_progress: bool,
+    pub suggest_corrections: bool,
+    pub grapheme_clusters: GraphemeClusters,
     pub click_moves_cursor: bool,
     pub sticky_command: bool,
     pub new_output_chip: bool,
@@ -244,6 +266,8 @@ pub struct Terminal {
     pub search_options: SearchOptions,
     pub recover_tabs: bool,
     pub remember_closed_tabs: bool,
+    pub undo_close_seconds: u32,
+    pub bundled_console: bool,
     pub persistent_sessions: bool,
     pub open_on_start: bool,
     pub confirm_close: bool,
@@ -254,6 +278,7 @@ pub struct Terminal {
 impl Default for Terminal {
     fn default() -> Self {
         let mut terminal = Self {
+            header_user_vars: Vec::new(),
             font: "monospace".into(),
             font_stretch: "normal".into(),
             font_bold: String::new(),
@@ -293,6 +318,7 @@ impl Default for Terminal {
             warn_on_multiline_paste: true,
             large_paste_warning_kib: 5,
             clipboard_write: ClipboardWrite::Allow,
+            clipboard_read: ClipboardRead::Ask,
             sudo_passwords: true,
             bell: Bell::Visual,
             bell_attention: true,
@@ -308,6 +334,9 @@ impl Default for Terminal {
             shell_integration: true,
             command_history: true,
             command_status_strip: true,
+            detect_progress: true,
+            suggest_corrections: true,
+            grapheme_clusters: GraphemeClusters::Auto,
             click_moves_cursor: true,
             sticky_command: true,
             new_output_chip: true,
@@ -315,6 +344,8 @@ impl Default for Terminal {
             search_options: SearchOptions::default(),
             recover_tabs: true,
             remember_closed_tabs: false,
+            undo_close_seconds: 10,
+            bundled_console: true,
             persistent_sessions: false,
             open_on_start: true,
             confirm_close: true,
@@ -641,6 +672,64 @@ pub struct QuickSelect {
     pub patterns: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MaskSecrets {
+    #[default]
+    Off,
+    ScreenAndCopies,
+    CopiesAndExports,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Privacy {
+    pub mask_secrets: MaskSecrets,
+    pub secret_patterns: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Font {
+    pub fit_icons: bool,
+    pub blending: Blending,
+    pub thicken: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Clipboard { pub paste_images: bool }
+
+impl Default for Clipboard {
+    fn default() -> Self { Self { paste_images: true } }
+}
+
+impl Default for Font {
+    fn default() -> Self { Self { fit_icons: true, blending: Blending::default(), thicken: false } }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Blending { #[default] LinearWithCorrection, Linear, Classic }
+
+impl Font {
+    pub fn text_blend(&self) -> aster_gfx::text_blend::TextBlend {
+        use aster_gfx::text_blend;
+        let mode = match self.blending {
+            Blending::LinearWithCorrection => text_blend::Blending::Corrected,
+            Blending::Linear => text_blend::Blending::Linear,
+            Blending::Classic => text_blend::Blending::Classic,
+        };
+        text_blend::TextBlend { mode, thicken: self.thicken }
+    }
+}
+
+impl Privacy {
+    pub fn patterns(&self) -> Option<std::sync::Arc<crate::secret_mask::Patterns>> {
+        (self.mask_secrets != MaskSecrets::Off).then(|| std::sync::Arc::new(crate::secret_mask::Patterns::compile(&self.secret_patterns).0))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Extensions {
@@ -651,6 +740,13 @@ pub struct Extensions {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Config {
+    pub clipboard: Clipboard,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tab_rules: Vec<crate::tab_rules::Rule>,
+    pub tab_rules_override_profile: bool,
+    pub font: Font,
+    pub privacy: Privacy,
+    pub logging: crate::logging::Settings,
     pub accessibility: Accessibility,
     pub quick_select: QuickSelect,
     #[serde(skip)]
@@ -692,6 +788,8 @@ pub struct Config {
     pub highlights: Vec<crate::highlights::HighlightRule>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub macros: Vec<crate::macros::Macro>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub env_sets: Vec<crate::env_sets::Set>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub snapshots: Vec<crate::snapshots::WindowSnapshot>,
 }
@@ -739,10 +837,17 @@ impl Default for Config {
             include: Vec::new(),
             included: Vec::new(),
             layers: None,
+            tab_rules: Vec::new(),
+            tab_rules_override_profile: true,
             highlights: Vec::new(),
             accessibility: Default::default(),
+            privacy: Default::default(),
+            logging: Default::default(),
+            clipboard: Default::default(),
+            font: Default::default(),
             quick_select: QuickSelect::default(),
             macros: Vec::new(),
+            env_sets: Vec::new(),
             snapshots: Vec::new(),
             terminal,
             appearance,

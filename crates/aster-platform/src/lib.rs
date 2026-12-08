@@ -1,4 +1,5 @@
 pub mod host;
+pub mod graphics_file;
 pub mod http;
 pub mod instance;
 pub use aster_core::font_faces::FontFace;
@@ -128,6 +129,11 @@ pub trait Waker: Clone + Send + Sync + 'static {
     fn wake(&self);
 }
 
+pub const MAX_CLIPBOARD_IMAGE: usize = 64 * 1024 * 1024;
+
+pub enum ClipboardData { Text(String), Png(Vec<u8>), Dib(Vec<u8>) }
+pub type ClipboardReceiver = Box<dyn FnOnce(std::io::Result<ClipboardData>) + Send>;
+
 pub trait Window {
     fn id(&self) -> WindowId;
     fn accessibility_active(&self) -> bool { false }
@@ -152,6 +158,10 @@ pub trait Window {
     fn set_primary_selection(&self, text: &str);
     fn primary_selection_text(&self, target: PasteTarget) -> Option<String>;
     fn clipboard_text(&self, target: Option<PasteTarget>) -> Option<String>;
+    fn terminal_clipboard(&self, _images: bool, receive: ClipboardReceiver) -> std::io::Result<()> {
+        if let Some(text) = self.clipboard_text(None) { receive(Ok(ClipboardData::Text(text))); }
+        Ok(())
+    }
     fn set_clipboard_text(&self, text: &str);
     fn set_clipboard_html(&self, text: &str, html: &str);
     fn set_ime_area(&self, area: Rect);
@@ -214,6 +224,7 @@ pub trait Renderer: Sized {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpawnRequest {
+    pub system_console: bool,
     pub command: String,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
@@ -264,6 +275,8 @@ pub trait Platform: 'static {
     fn resolve_host(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
         std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map(Iterator::collect)
     }
+
+    fn read_graphics_file(path: &std::path::Path, remove: bool, limit: usize) -> std::io::Result<Vec<u8>>;
 
     fn prepare_child(_command: &mut std::process::Command) {}
     fn prepare_relaunch(command: &mut std::process::Command) { Self::prepare_child(command); }

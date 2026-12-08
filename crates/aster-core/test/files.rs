@@ -402,6 +402,20 @@ fn dropped_paths_are_quoted_for_the_shell_of_the_pane() {
 }
 
 #[test]
+fn pasted_remote_image_waits_for_upload_and_quotes_the_returned_path_once() {
+    let (mut a, pane) = ssh_app();
+    a.panes.get_mut(&pane).unwrap().pending = None;
+    let generation = a.panes[&pane].generation;
+    a.image_paste_saved(pane, generation, "aster-paste-123.png".into());
+    let [FileRequest::PasteImage { id, .. }] = requests(&mut a)[..] else { panic!() };
+    let remote = "/tmp/aster-paste-123 (1).png";
+    a.files_reply(pane, FileReply::Uploaded { id, remote: remote.into() });
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { pane: p, bytes } if *p == pane && bytes == b"'/tmp/aster-paste-123 (1).png'")));
+    a.files_reply(pane, FileReply::Uploaded { id, remote: remote.into() });
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+}
+
+#[test]
 fn f4_edits_a_file_locally_opens_it_and_counts_saves_until_stopped() {
     let (mut a, pane) = ssh_app();
     a.run(Action::OpenFiles);

@@ -74,13 +74,20 @@ impl Source {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Style { Plain, Body, Heading(u8), Bullet, Code }
+pub(crate) enum Style { Plain, Body, Heading(u8), Bullet, Code, Fence(usize) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Line { from: u32, to: u32, style: Style }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct DocumentText { text: String, lines: Vec<Line> }
+pub struct DocumentText { text: String, lines: Vec<Line>, blocks: Vec<std::ops::Range<usize>> }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockAction { Copy, Insert, Run }
+
+pub(crate) fn shell_block(language: &str) -> bool {
+    ["sh", "bash", "zsh", "fish", "powershell", "pwsh", "console", "shell", "cmd"].iter().any(|name| language.eq_ignore_ascii_case(name))
+}
 
 impl DocumentText {
     pub(crate) fn source_text(&self) -> &str { &self.text }
@@ -101,6 +108,7 @@ impl Document {
         let mut lines = Vec::new();
         let mut offset = 0;
         let mut fence = None;
+        let mut blocks = Vec::new();
         for line in text.split('\n') {
             let raw = line.trim_end_matches('\r');
             let mut shown = raw;
@@ -110,11 +118,18 @@ impl Document {
                 let marker = trimmed.as_bytes().first().copied().filter(|c| matches!(c, b'`' | b'~'));
                 let n = trimmed.bytes().take_while(|c| Some(*c) == marker).count();
                 if marker.is_some() && n >= 3 && (fence.is_none() || fence.is_some_and(|(m, len)| Some(m) == marker && n >= len && trimmed[n..].trim().is_empty())) {
-                    fence = if fence.is_some() { None } else { marker.map(|m| (m, n)) };
+                    if fence.take().is_none() {
+                        let language = trimmed[n..].split_whitespace().next().unwrap_or("");
+                        let from = offset + (trimmed.as_ptr() as usize - raw.as_ptr() as usize) + n + trimmed[n..].len() - trimmed[n..].trim_start().len();
+                        let start = (offset + line.len() + 1).min(text.len());
+                        lines.push(Line { from: from as u32, to: (from+language.len()) as u32, style: Style::Fence(blocks.len()) });
+                        blocks.push(start..start);
+                        fence = marker.map(|m| (m, n));
+                    }
                     offset += line.len() + 1;
                     continue;
                 }
-                if fence.is_some() { style = Style::Code; } else {
+                if fence.is_some() { style = Style::Code; blocks.last_mut().unwrap().end = offset + raw.len(); } else {
                     let level = trimmed.bytes().take_while(|c| *c == b'#').count();
                     if (1..=6).contains(&level) && trimmed[level..].starts_with(' ') {
                         style = Style::Heading(level as u8);
@@ -129,7 +144,7 @@ impl Document {
             lines.push(Line { from: from as u32, to: (from + shown.len()) as u32, style });
             offset += line.len() + 1;
         }
-        Self::Text(DocumentText { text, lines })
+        Self::Text(DocumentText { text, lines, blocks })
     }
 }
 
@@ -150,6 +165,8 @@ pub(crate) struct Viewer {
     pub page: usize,
     pub zoom: f32,
     pub links: Vec<(Rect, String)>,
+    pub origin: Option<PaneId>,
+    pub buttons: Vec<(Rect, usize, BlockAction)>,
 }
 
 impl Viewer {
@@ -175,15 +192,22 @@ impl App {
             };
             if let Some(saved) = saved { self.saved_files.insert(pane, saved); }
         }
-        self.file_viewers.insert(pane, Viewer { source, document, top: line.unwrap_or(1).saturating_sub(1), left: 0, page: 1, zoom: 1.0, links: Vec::new() });
+        let origin = match &source { Source::Remote { pane, .. } => Some(*pane), Source::Local(_) => self.block_origin() };
+        self.file_viewers.insert(pane, Viewer { origin, buttons: Vec::new(), source, document, top: line.unwrap_or(1).saturating_sub(1), left: 0, page: 1, zoom: 1.0, links: Vec::new() });
     }
 
     pub fn file_view_loaded(&mut self, source: Source, result: Result<Arc<Document>, String>, line: Option<usize>, target: Option<PaneId>) {
+        self.file_view_from(source, result, line, target, self.block_origin());
+    }
+
+    pub fn file_view_from(&mut self, source: Source, result: Result<Arc<Document>, String>, line: Option<usize>, target: Option<PaneId>, origin: Option<PaneId>) {
         if target.is_some_and(|p| !self.panes.get(&p).is_some_and(|p| p.profile.viewer)) { return; }
         match result {
             Ok(document) => {
                 let id = target.unwrap_or_else(|| self.open_view(source.name().to_owned(), "", None));
+                let local = matches!(source, Source::Local(_));
                 self.install_file_view(id, source, document, line);
+                if local { self.file_viewers.get_mut(&id).unwrap().origin = origin; }
             }
             Err(error) => {
                 let message = tf("Could not open {file}: {error}", &[("file", source.name()), ("error", &error)]);
@@ -288,9 +312,54 @@ impl App {
         true
     }
 
+    fn block_target(&self, origin: Option<PaneId>) -> Option<PaneId> {
+        let live = |id: &PaneId| self.panes.get(id).is_some_and(|p| !p.profile.viewer && !p.disconnected && p.exited.is_none())
+            && self.tabs.iter().any(|t| t.root.contains(*id));
+        origin.filter(live).or_else(|| self.tabs.iter().filter_map(|tab| {
+            let id = Some(tab.focus).filter(live).or_else(|| tab.root.panes().into_iter().find(live))?;
+            Some((self.mru.rank(tab.key), id))
+        }).min().map(|(_, id)| id))
+    }
+
+    pub fn block_origin(&self) -> Option<PaneId> {
+        let focused = self.focused_pane();
+        self.block_target(focused.and_then(|id| self.file_viewers.get(&id).and_then(|v| v.origin).or(Some(id))))
+    }
+
+    pub(crate) fn use_code_block(&mut self, pane: PaneId, block: usize, action: BlockAction) {
+        let Some(view) = self.file_viewers.get(&pane) else { return };
+        let Document::Text(doc) = &*view.document else { return };
+        let Some(range) = doc.blocks.get(block) else { return };
+        let text = doc.text[range.clone()].to_owned();
+        if action == BlockAction::Copy { self.push(Effect::SetClipboard(text)); return; }
+        let Some(id) = self.block_target(view.origin) else {
+            return self.toast(crate::i18n::t("No terminal pane available").into(), TOAST);
+        };
+        let p = &self.panes[&id];
+        let generation = p.generation;
+        if action == BlockAction::Run {
+            self.ask_block_run(id, generation, text);
+        } else {
+            let bracketed = self.config.terminal.bracketed_paste && p.terminal.lock().mode().contains(aster_vt::TermMode::BRACKETED_PASTE);
+            self.focus_block_target(id);
+            if !bracketed && text.contains(['\n','\r']) { self.edit_paste(text, vec![id], false); }
+            else { self.send_paste(id, &text, 0, 0); }
+        }
+    }
+
+    pub(crate) fn focus_block_target(&mut self, id: PaneId) -> bool {
+        let Some(index) = self.tabs.iter().position(|tab| tab.root.contains(id)) else { return false };
+        self.activate(index);
+        self.focus_pane(id);
+        true
+    }
+
     pub(crate) fn viewer_click(&mut self, pane: PaneId, x: f32, y: f32) {
         self.focus_pane(pane);
         let Some(viewer) = self.file_viewers.get(&pane) else { return };
+        if let Some(&(_, block, action)) = viewer.buttons.iter().find(|(r, _, _)| r.contains(x, y)) {
+            return self.use_code_block(pane, block, action);
+        }
         let Some((_, link)) = viewer.links.iter().find(|(r, _)| r.contains(x, y)) else { return };
         if link.starts_with("https://") || link.starts_with("http://") || link.starts_with("mailto:") {
             self.push(Effect::Open(link.clone()));

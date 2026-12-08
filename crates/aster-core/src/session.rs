@@ -87,22 +87,23 @@ pub enum NodeState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ProfileLayout {
-    Pane { profile: String, cwd: Option<String> },
-    Split { vertical: bool, ratio: f32, #[serde(default, skip_serializing_if = "Option::is_none")] expanded: Option<usize>, a: Box<ProfileLayout>, b: Box<ProfileLayout> },
+    Pane { profile: String, cwd: Option<String>, #[serde(flatten)] options: Box<crate::layout_start::Options> },
+    Split { vertical: bool, ratio: f32, #[serde(flatten)] options: Box<crate::layout_start::Options>, #[serde(default, skip_serializing_if = "Option::is_none")] expanded: Option<usize>, a: Box<ProfileLayout>, b: Box<ProfileLayout> },
 }
 
 impl ProfileLayout {
     fn resolve(&self, profiles: &[Profile]) -> Result<NodeState, String> {
         Ok(match self {
-            Self::Pane { profile, cwd } => {
+            Self::Pane { profile, cwd, options } => {
                 let source = profiles.iter().find(|p| &p.id == profile && p.layout.is_none()).ok_or_else(|| profile.clone())?;
                 let mut source = source.clone();
                 if cwd.is_some() {
                     source.cwd.clone_from(cwd);
                 }
-                NodeState::Pane(Box::new(PaneState { profile: source, cwd: cwd.clone(), buffer: Vec::new(), name: None, host_id: None }))
+                if options.color.is_some() { source.color.clone_from(&options.color); }
+                NodeState::Pane(Box::new(PaneState { profile: source, cwd: cwd.clone(), buffer: Vec::new(), name: options.title.clone(), host_id: None }))
             }
-            Self::Split { vertical, ratio, expanded, a, b } => NodeState::Split { expanded: *expanded,
+            Self::Split { vertical, ratio, expanded, a, b, .. } => NodeState::Split { expanded: *expanded,
                 vertical: *vertical, ratio: if ratio.is_finite() { *ratio } else { 0.5 },
                 a: Box::new(a.resolve(profiles)?), b: Box::new(b.resolve(profiles)?),
             },
@@ -169,10 +170,22 @@ impl Pane {
 }
 
 impl App {
-    pub(crate) fn profile_tree(&mut self, profile: Profile, cwd: Option<String>) -> Option<Node> {
-        let Some(layout) = profile.layout.as_ref() else { return Some(Node::Leaf(self.new_pane_in(profile, cwd))) };
+    pub(crate) fn profile_tree(&mut self, profile: Profile, cwd: Option<String>, side: Option<crate::panes::Side>) -> Option<(Node, PaneId)> {
+        let Some(layout) = profile.layout.as_ref() else { let id = self.new_pane_in(profile, cwd); return Some((Node::Leaf(id), id)) };
+        if layout.options().worktree || !layout.options().params.is_empty() {
+            let folder = cwd.or_else(|| profile.cwd.clone()).or_else(|| self.focused_pane().and_then(|id| self.pane_cwd(id)));
+            let request = crate::layout_start::Request { profile, folder, split: side.zip(self.focused_pane()) };
+            self.invoke_template(crate::parameters::Invocation::Layout(Box::new(request)));
+            return None;
+        }
         match layout.resolve(&self.profiles) {
-            Ok(state) => Some(self.build(&state)),
+            Ok(state) => {
+                let root = self.build(&state);
+                let mut focus = None;
+                layout.configure(&root, self, &mut focus);
+                let focus = focus.unwrap_or_else(|| root.panes()[0]);
+                Some((root, focus))
+            }
             Err(id) => {
                 self.toast(crate::i18n::tf("Layout profile unavailable: {id}", &[("id", &id)]), crate::app::TOAST);
                 self.dirty = true;
@@ -195,9 +208,9 @@ impl App {
                     config.profiles.push(Profile { id: id.clone(), hidden: true, builtin: false, elevated: false, hold: false, ..source.clone() });
                     id
                 };
-                ProfileLayout::Pane { profile, cwd: self.pane_cwd(*id).or_else(|| pane.profile.cwd.clone()) }
+                ProfileLayout::Pane { options: Default::default(), profile, cwd: self.pane_cwd(*id).or_else(|| pane.profile.cwd.clone()) }
             }
-            Node::Split { axis, ratio, expanded, a, b } => ProfileLayout::Split {
+            Node::Split { axis, ratio, expanded, a, b } => ProfileLayout::Split { options: Default::default(),
                 expanded: expanded.and_then(|id| node.panes().iter().position(|&p| p == id)),
                 vertical: *axis == Axis::Vertical, ratio: *ratio,
                 a: Box::new(self.capture_layout(a, layout_id, config)?), b: Box::new(self.capture_layout(b, layout_id, config)?),
@@ -285,7 +298,7 @@ impl App {
         self.capture_tab(self.tabs.get(index)?, false)
     }
 
-    fn capture_tab(&self, t: &Tab, checkpoint: bool) -> Option<TabState> {
+    pub(crate) fn capture_tab(&self, t: &Tab, checkpoint: bool) -> Option<TabState> {
         let root = self.node_state(&t.root, checkpoint)?;
         let focus = t.root.panes().into_iter().filter(|id| self.saved_files.contains_key(id) || self.panes.get(id).is_some_and(|pane| !pane.profile.hold && !pane.profile.private))
             .position(|id| id == t.focus).unwrap_or(0);
@@ -309,7 +322,7 @@ impl App {
         let workspaces = self.workspaces.iter().map(|workspace| {
             self.capture_workspace(&workspace.info, workspace.name.as_deref(), &workspace.tabs, workspace.active, checkpoint)
         }).collect();
-        let closed = if !checkpoint && self.config.terminal.remember_closed_tabs { self.closed_tabs.clone() } else { Vec::new() };
+        let closed = if !checkpoint && self.config.terminal.remember_closed_tabs { self.saved_closed_tabs() } else { Vec::new() };
         WindowState { workspace_info: workspace.info, tabs: workspace.tabs, active: workspace.active, workspace: workspace.name, workspaces, closed }
     }
 

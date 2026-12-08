@@ -111,7 +111,7 @@ pub enum Effect {
     CopyRawOutput(PaneId),
     TypeSecret { pane: PaneId, entry: crate::settings::VaultEntry, enter: bool, request: u64 },
     ExportInspection { source: PaneId, viewer: PaneId },
-    ForegroundChild { request: u64, pid: u32 },
+    ForegroundChild { request: u64, pid: u32, folder: Option<PaneId> },
     LoadDebug { source: crate::debug_output::Source, size: Size, options: Options },
     SaveConfig(String),
     ConfigSync(crate::sync::Operation),
@@ -123,7 +123,11 @@ pub enum Effect {
     WorkspaceRoot(PaneId, Option<String>, Option<u32>),
     ListPaneWindows(PaneId),
     MovePaneWindow { pane: PaneId, target: Option<u64>, point: Option<(i32, i32)> },
+    LayoutWorktree(Box<crate::layout_start::Worktree>),
+    ApplyEnvSet { pane: PaneId, generation: u64, shell: crate::env_sets::Shell, set: crate::env_sets::Set },
+    FindExecutable { pane: PaneId, generation: u64, seq: u64, word: String },
     GitStatus { pane: PaneId, dir: String },
+    TerminalImport { id: u64, request: crate::terminal_import::Request },
     ReadSchemeFiles { paths: Vec<String> },
     ReadGit { pane: PaneId, version: u64, job: crate::git_diff::Job },
     ViewFile { path: std::path::PathBuf, target: Option<PaneId> },
@@ -138,7 +142,9 @@ pub enum Effect {
     DefaultTerminal(bool),
     SaveOutput { pane: PaneId },
     SaveFixture { pane: PaneId },
-    ExportBuffer { pane: PaneId, text: String, archive: aster_vt::archive::Snapshot },
+    SessionLog(PaneId, Option<crate::logging::Job>),
+    LogMask(Option<Arc<crate::secret_mask::Patterns>>),
+    ExportBuffer { pane: PaneId, text: String, archive: aster_vt::archive::Snapshot, patterns: Option<std::sync::Arc<crate::secret_mask::Patterns>> },
     ReadArchive { pane: PaneId, request: u64, line: usize, snapshot: Arc<aster_vt::archive::Snapshot> },
     RecentProfiles(Vec<String>),
     OpenConfigFile,
@@ -153,6 +159,7 @@ pub enum Effect {
     Minimize,
     MoveWindow,
     ToggleMaximize,
+    ToggleWindow,
     ToggleFullscreen,
     WindowFrame(crate::config::WindowFrame),
     Close,
@@ -211,6 +218,11 @@ pub(crate) struct Pane {
     pub(crate) decoration_text: crate::command_blocks::TextCache,
     pub(crate) row_cache: crate::row_cache::Cache,
     pub(crate) highlight_cache: crate::highlights::Cache,
+    pub(crate) logging: bool,
+    pub(crate) log_serial: u64,
+    pub(crate) on_ssh_connect: Option<String>,
+    pub(crate) tab_rule: crate::tab_rules::PaneRules,
+    pub(crate) screen_mask: crate::secret_mask::Screen,
     pub(crate) fixed_grid: bool,
     pub(crate) route: EventRoute,
     pub source_profile: Profile,
@@ -243,6 +255,9 @@ pub(crate) struct Pane {
     pub status: crate::pane_status::Status,
     pub command_started: Option<Instant>,
     pub command_seq: u64,
+    pub(crate) layout_commands: Vec<String>,
+    pub(crate) layout_due: Option<Instant>,
+    pub(crate) correction: Option<crate::corrections::Offer>,
 }
 
 impl Pane {
@@ -307,6 +322,8 @@ pub struct App {
     pub local_hms: fn(u64) -> Option<[u16; 3]>,
     pub(crate) font_plan: std::sync::Arc<aster_gfx::font_plan::FontPlan>,
     pub(crate) config: Config,
+    pub(crate) secret_patterns: Option<std::sync::Arc<crate::secret_mask::Patterns>>,
+    pub(crate) last_mask_mode: crate::config::MaskSecrets,
     pub(crate) restart_baseline: crate::settings::RestartSettings,
     pub(crate) profiles: Vec<Profile>,
     detected: Vec<Profile>,
@@ -317,6 +334,8 @@ pub struct App {
     pub(crate) chord_hint: crate::chord_hint::ChordHint,
     pub(crate) palette: Palette,
     pub(crate) background: crate::background::State,
+    pub(crate) tab_matchers: Vec<crate::tab_rules::Matcher>,
+    pub(crate) local_hostname: Option<String>,
     profile_palettes: std::cell::RefCell<HashMap<String, Palette>>,
     pub(crate) theme: Theme,
     pub(crate) tabs: Vec<Tab>,
@@ -341,6 +360,7 @@ pub struct App {
     pub(crate) extensions: std::sync::Arc<crate::extensions::Snapshot>,
     pub(crate) dirty: bool,
     pub(crate) motion: bool,
+    pub(crate) image_deadline: Option<Instant>,
     pub(crate) layers: crate::layers::Layers,
     pub(crate) busy: crate::busy::Busy,
     last_frame: Option<Instant>,
@@ -461,6 +481,7 @@ pub struct App {
     pub(crate) tab_bar_override: Option<bool>,
     fullscreen: bool,
     pub(crate) workspace_offers: std::collections::VecDeque<crate::workspaces::WorkspaceOffer>,
+    pub(crate) pending_closes: Vec<crate::undo_close::Pending>,
     pub(crate) tab_toast: Option<crate::notices::Toast>,
     pub(crate) update_notice: Option<crate::update::UpdateNotice>,
     pub(crate) font_faces: Option<(String, Option<Vec<crate::font_faces::FontFace>>)>,
@@ -509,6 +530,13 @@ impl App {
             restart_baseline: crate::settings::RestartSettings::from_config(&config),
             invalid_quick_pattern,
             font_plan: std::sync::Arc::new(config.terminal.font_plan()),
+            tab_matchers: crate::tab_rules::compile(&config.tab_rules),
+            local_hostname: None,
+            secret_patterns: config.privacy.patterns(),
+            last_mask_mode: match config.privacy.mask_secrets {
+                crate::config::MaskSecrets::Off => crate::config::MaskSecrets::ScreenAndCopies,
+                mode => mode,
+            },
             config,
             profiles,
             detected,
@@ -543,6 +571,7 @@ impl App {
             offered_grants: Default::default(),
             dirty: true,
             motion: false,
+            image_deadline: None,
             layers: crate::layers::Layers::default(),
             busy: crate::busy::Busy::default(),
             last_frame: None,
@@ -651,6 +680,7 @@ impl App {
             fullscreen: false,
             workspace_offers: Default::default(),
             local_hms: |_| None,
+            pending_closes: Vec::new(),
             tab_toast: None,
             update_notice: None,
             font_faces: None,
@@ -932,7 +962,7 @@ impl App {
     }
 
     pub(crate) fn pane_palette(&self, id: PaneId) -> Palette {
-        let Some(name) = self.panes.get(&id).and_then(|p| p.profile.scheme.as_deref()).filter(|n| !n.is_empty()) else { return self.palette };
+        let Some(name) = self.panes.get(&id).and_then(|p| p.tab_rule.index.and_then(|i| self.config.tab_rules.get(i)).and_then(|r| r.scheme.as_deref()).or(p.profile.scheme.as_deref())).filter(|n| !n.is_empty()) else { return self.palette };
         let cached = self.profile_palettes.borrow().get(name).copied();
         let mut palette = match cached {
             Some(palette) => palette,
@@ -1047,7 +1077,18 @@ impl App {
             self.frame_override = None;
             self.effects.push(Effect::WindowFrame(config.appearance.window_frame));
         }
+        if self.config.privacy != config.privacy {
+            self.secret_patterns = config.privacy.patterns();
+            self.effects.push(Effect::LogMask(self.secret_patterns.clone()));
+            if config.privacy.mask_secrets != crate::config::MaskSecrets::Off { self.last_mask_mode = config.privacy.mask_secrets; }
+            for pane in self.panes.values_mut() { pane.screen_mask = Default::default(); }
+        }
+        let tab_rules_changed = self.config.tab_rules != config.tab_rules || self.config.terminal.header_user_vars != config.terminal.header_user_vars;
         self.config = config;
+        if tab_rules_changed {
+            self.tab_matchers = crate::tab_rules::compile(&self.config.tab_rules);
+            self.refresh_tab_rules(true);
+        }
         if highlights_changed || profiles_changed {
             self.compile_highlights();
         }
@@ -1087,6 +1128,8 @@ impl App {
         for (&pane_id,p) in &self.panes {
             let mut vt = p.terminal.lock();
             vt.multiplexer_integration = self.config.terminal.multiplexer_integration && !self.multiplexers.routes.contains_key(&pane_id);
+            vt.force_graphemes(self.config.terminal.grapheme_clusters == crate::config::GraphemeClusters::Always);
+            vt.set_detect_progress(self.config.terminal.detect_progress);
             vt.configure_images(self.config.terminal.images,self.config.terminal.images_memory_mb);
             vt.archive_limit(self.config.terminal.archive_history_mb);
             if *vt.options() != options { vt.set_options(options.clone()); }
@@ -1162,6 +1205,8 @@ impl App {
         let sink = Self::terminal_sink(route.clone(), id, 0);
         let terminal = Arc::new(FairMutex::new(Terminal::new(size, self.options(), sink)));
         terminal.lock().multiplexer_integration = self.config.terminal.multiplexer_integration;
+        terminal.lock().force_graphemes(self.config.terminal.grapheme_clusters == crate::config::GraphemeClusters::Always);
+        terminal.lock().set_detect_progress(self.config.terminal.detect_progress);
         terminal.lock().configure_images(self.config.terminal.images,self.config.terminal.images_memory_mb);
         terminal.lock().archive_limit(self.config.terminal.archive_history_mb);
         let mut env = self.config.terminal.environment.clone();
@@ -1192,8 +1237,9 @@ impl App {
         terminal.lock().record_completed_commands(self.config.terminal.command_history && !profile.private && !profile.viewer);
         terminal.lock().watch_lines(crate::highlights::watcher(&self.highlight_rules, &highlight_rules, &profile.id));
         if let Some(error) = errors.first() { self.highlight_notice(error); }
-        self.panes.insert(id, Pane { terminal, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes.insert(id, Pane { terminal, logging: false, log_serial: 0, on_ssh_connect: None, tab_rule: Default::default(), screen_mask: Default::default(), layout_commands: Vec::new(), layout_due: None, correction: None, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
         self.panes[&id].terminal.lock().set_palette(self.pane_palette(id));
+        self.refresh_pane_rule(id, true);
         id
     }
 
@@ -1267,8 +1313,7 @@ impl App {
         let effective = crate::profile::effective(&profile, &self.config);
         let same_profile = self.panes.get(&focus).is_some_and(|p| p.profile.id == profile.id);
         let cwd = if same_profile || effective.cwd.is_none() { self.inherited_cwd(&effective) } else { None };
-        let Some(root) = self.profile_tree(profile, cwd) else { return };
-        let id = root.panes()[0];
+        let Some((root, id)) = self.profile_tree(profile, cwd, Some(side)) else { return };
         let tab = &mut self.tabs[self.active];
         tab.zoomed = None;
         tab.root.split_tree(focus, side, root);
@@ -1368,6 +1413,10 @@ impl App {
         for id in tab.root.panes() {
             self.release_pane(id);
         }
+        self.after_tab_removed(index);
+    }
+
+    pub(crate) fn after_tab_removed(&mut self, index: usize) {
         if self.tabs.is_empty() {
             if !self.close_window_if_no_tabs() {
                 self.active = 0;
@@ -1406,6 +1455,7 @@ impl App {
     }
 
     pub fn close_all(&mut self) {
+        self.pending_closes.clear();
         self.multiplexers = Default::default();
         self.session_search = Default::default();
         self.cancel_quick_selection();
@@ -1540,9 +1590,13 @@ impl App {
 
     pub(crate) fn tab_color(&self, index: usize) -> Option<aster_gfx::render::Color> {
         let tab = self.tabs.get(index)?;
-        let own = tab.color.clone();
-        let hex = own.or_else(|| self.panes.get(&tab.focus).and_then(|p| p.profile.color.clone()))?;
-        aster_vt::schemes::parse_hex(&hex).map(crate::theme::color)
+        let hex = tab.color.as_deref().or_else(|| {
+            let pane = self.panes.get(&tab.focus)?;
+            let rule = pane.tab_rule.index.and_then(|i| self.config.tab_rules.get(i)).and_then(|r| r.color.as_deref());
+            let profile = pane.profile.color.as_deref();
+            if self.config.tab_rules_override_profile { rule.or(profile) } else { profile.or(rule) }
+        })?;
+        aster_vt::schemes::parse_hex(hex).map(crate::theme::color)
     }
 
     pub(crate) fn tab_activity(&self, index: usize) -> bool {
@@ -1773,11 +1827,16 @@ impl App {
         if text.len() <= crate::paste_stream::THRESHOLD && chars == 0 && delay_ms == 0 {
             return self.write(pane, paste_bytes_with_controls(text, mode, trim, raw_controls));
         }
+        let payload = crate::keys::paste_payload(text, trim, raw_controls);
+        self.stream_paste_payload(pane, payload, mode.contains(TermMode::BRACKETED_PASTE), chars, delay_ms);
+    }
+
+    pub(crate) fn stream_paste_payload(&mut self, pane: PaneId, payload: String, bracketed: bool, chars: usize, delay_ms: u32) {
+        let Some(p) = self.panes.get(&pane) else { return };
         if p.reconnect_at.is_some() || p.disconnected || p.exited.is_some() || p.task_paused || p.profile.viewer { return; }
         if self.config.terminal.scroll_on_input { p.terminal.lock().scroll(Scroll::Bottom); }
-        let payload = crate::keys::paste_payload(text, trim, raw_controls);
         self.note_input(pane, payload.as_bytes());
-        let (job, progress) = crate::paste_stream::PasteJob::new(payload, mode.contains(TermMode::BRACKETED_PASTE), chars, Duration::from_millis(delay_ms.into()));
+        let (job, progress) = crate::paste_stream::PasteJob::new(payload, bracketed, chars, Duration::from_millis(delay_ms.into()));
         let p = self.panes.get_mut(&pane).unwrap();
         p.paste_progress.push_back(progress);
         let effect = Effect::StreamPaste { pane, job };
@@ -1839,7 +1898,8 @@ impl App {
     fn copy_from(&mut self, pane: PaneId, finished: bool) -> bool {
         let Some(shared) = self.terminal(pane).cloned() else { return false };
         let terminal = shared.lock();
-        let Some(text) = terminal.selection_text() else { return false };
+        let mask = self.selection_mask(&terminal);
+        let Some(text) = mask.text(&terminal) else { return false };
         if finished {
             if !self.config.terminal.copy_on_select {
                 self.effects.push(Effect::SetPrimarySelection(text));
@@ -1848,7 +1908,7 @@ impl App {
             self.effects.push(Effect::SetPrimarySelection(text.clone()));
         }
         let effect = if self.config.terminal.copy_as_html {
-            Effect::SetClipboardHtml { text, html: crate::clipboard::selection_html(&terminal, &self.pane_palette(pane)) }
+            Effect::SetClipboardHtml { text, html: crate::clipboard::selection_html(&terminal, &self.pane_palette(pane), &mask) }
         } else {
             Effect::SetClipboard(text)
         };
@@ -1990,6 +2050,8 @@ impl App {
                     self.effects.push(Effect::SetClipboard(terminal.lock().debug_dump()));
                 }
             }
+            StartLogging => self.set_session_logging(true),
+            StopLogging => self.set_session_logging(false),
             DebugSaveOutput => {
                 if let Some(pane) = self.focused_pane().filter(|p| self.panes.contains_key(p)) {
                     self.effects.push(Effect::SaveOutput { pane });
@@ -2004,13 +2066,14 @@ impl App {
             ExportBuffer => {
                 if let Some(pane) = self.focused_pane() {
                     if let Some(terminal) = self.terminal(pane) {
-                        let (text, archive) = { let vt = terminal.lock(); (vt.buffer_text(), vt.archive_snapshot()) };
-                        self.effects.push(Effect::ExportBuffer { pane, text, archive });
+                        let (text, archive) = { let vt = terminal.lock(); (vt.protected_buffer_text(), vt.archive_snapshot()) };
+                        self.effects.push(Effect::ExportBuffer { pane, text, archive, patterns: self.secret_patterns.clone() });
                     }
                 }
             }
             NotifyCommand => self.toggle_command_watch(),
             NotifyOutput => self.toggle_output_watch(),
+            ApplyEnvSet => self.pick_env_set(),
             TypeSecret => self.start_type_secret(),
             TerminalInspector => self.open_inspector(),
             InspectorRecord | InspectorExport => {
@@ -2023,6 +2086,7 @@ impl App {
             NewPrivateTab => self.open_private_tab(),
             ToggleFloating => self.toggle_floating(),
             CopyMode => self.start_copy_mode(),
+            ImportTerminalSettings => self.request_terminal_import(crate::terminal_import::Request::Discover),
             ImportColorSchemes => self.request_scheme_import(Vec::new()),
             ExportColorSchemes => self.export_schemes(),
             CycleLayout => self.cycle_layout(),
@@ -2063,6 +2127,7 @@ impl App {
             ManageProfiles => self.open_profile_settings(),
             ClearRecentProfiles => self.clear_recent(),
             MinimizeWindow => self.effects.push(Effect::Minimize),
+            ToggleWindow => self.effects.push(Effect::ToggleWindow),
             ToggleMaximize => self.effects.push(Effect::ToggleMaximize),
             CloseWindow => self.request_close(crate::close::CloseTarget::Window),
             Quit => self.effects.push(Effect::Quit),
@@ -2130,6 +2195,7 @@ impl App {
             CombineTabs => self.combine_tabs(),
             ToggleLastTab => self.toggle_last_tab(),
             ReopenTab => self.reopen_tab(),
+            UndoClose => { self.undo_close(); }
             NextTab => self.cycle(1),
             PreviousTab => self.cycle(-1),
             NextMruTab | PreviousMruTab => self.switch_mru(action, false),
@@ -2195,6 +2261,11 @@ impl App {
             OpenLink | CopyLink => {
                 if let Some(link) = self.link_at(self.mouse.0, self.mouse.1) { self.use_link(link, action == CopyLink); }
             }
+            InsertCorrection => { if let Some(id) = self.focused_pane() { self.correction_key(id, Key::Enter); } }
+            ToggleSecretMask => self.toggle_secret_mask(),
+            CopySecret => {
+                if let Some(value) = self.secret_at(self.mouse.0, self.mouse.1) { self.push(Effect::SetClipboard(value)); }
+            }
             CopyCurrentPath => {
                 if let Some(cwd) = self.focused_pane().and_then(|p| self.pane_cwd(p).or_else(|| self.panes.get(&p)?.profile.cwd.clone())) {
                     self.push(Effect::SetClipboard(cwd));
@@ -2227,7 +2298,7 @@ impl App {
                     let mut t = p.terminal.lock();
                     t.select_all();
                     if self.primary.enabled {
-                        if let Some(text) = t.selection_text() { self.effects.push(Effect::SetPrimarySelection(text)); }
+                        if let Some(text) = self.selection_mask(&t).text(&t) { self.effects.push(Effect::SetPrimarySelection(text)); }
                     }
                     self.dirty = true;
                 }
@@ -2299,9 +2370,10 @@ impl App {
             OverlayKind::CommandHistory(pane) => self.command_history_picks(pane),
             OverlayKind::Matches(pane) => self.matched_picks(pane),
             OverlayKind::SavedCommands(_) => Vec::new(),
+            OverlayKind::EnvSets(_) => self.env_picks(),
             OverlayKind::TypeSecret(_) => self.secret_picks(),
             OverlayKind::Workspaces | OverlayKind::DeleteWorkspace => self.workspace_picks(),
-            OverlayKind::WorkspaceName { .. } | OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName | OverlayKind::SnippetName | OverlayKind::TransferCollision(_) | OverlayKind::MacroConfirm | OverlayKind::RenameSnippet | OverlayKind::DeleteSnippet | OverlayKind::Parameters | OverlayKind::ImportSchemes => Vec::new(),
+            OverlayKind::WorkspaceName { .. } | OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName | OverlayKind::SnippetName | OverlayKind::TransferCollision(_) | OverlayKind::MacroConfirm | OverlayKind::RenameSnippet | OverlayKind::DeleteSnippet | OverlayKind::Parameters | OverlayKind::ImportSchemes | OverlayKind::TerminalImport(_) => Vec::new(),
             OverlayKind::Profiles => self.profile_picks(),
             OverlayKind::TabProfiles => self.filtered_profile_picks(crate::picker::ProfileFilter::TabMenu),
             OverlayKind::PaneProfile(_) => self.filtered_profile_picks(crate::picker::ProfileFilter::SinglePane),
@@ -2341,6 +2413,7 @@ impl App {
     }
 
     pub(crate) fn choose(&mut self, kind: OverlayKind, value: String) {
+        if let OverlayKind::EnvSets(pane) = kind { return self.apply_env_set(pane, &value); }
         if let OverlayKind::FindFile(pane) = kind { return self.choose_file_hit(pane, &value, false); }
         if let OverlayKind::SavedCommands(pane) = kind { return self.choose_saved_command(pane, &value, false, false); }
         if let OverlayKind::SshPorts(pane) = kind {
@@ -2373,6 +2446,7 @@ impl App {
         if let OverlayKind::TypeSecret(pane) = kind {
             return self.choose_type_secret(pane, &value, false);
         }
+        if matches!(kind, OverlayKind::TerminalImport(_)) { return self.choose_terminal_import(&value); }
         if kind == OverlayKind::ImportSchemes {
             return self.choose_import(&value);
         }
@@ -2390,12 +2464,12 @@ impl App {
         self.overlay = None;
         self.dirty = true;
         match kind {
-            OverlayKind::ExtensionPermissions | OverlayKind::WorkspaceProfile | OverlayKind::WorkspaceColor | OverlayKind::FindFile(_) | OverlayKind::TypeSecret(_) | OverlayKind::SavedCommands(_) => {}
+            OverlayKind::ExtensionPermissions | OverlayKind::WorkspaceProfile | OverlayKind::WorkspaceColor | OverlayKind::FindFile(_) | OverlayKind::TypeSecret(_) | OverlayKind::EnvSets(_) | OverlayKind::SavedCommands(_) => {}
             OverlayKind::ProfileCreate => self.create_profile_item(&value),
             OverlayKind::ProfileTemplates => self.edit_profile_template(&value),
             OverlayKind::SshKeys(_) => self.choose_ssh_key(value),
             OverlayKind::SshPorts(_) => {}
-            OverlayKind::SessionSearch | OverlayKind::CommandOutput(..) | OverlayKind::WorkspaceName { .. } | OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName | OverlayKind::SnippetName | OverlayKind::TransferCollision(_) | OverlayKind::MacroConfirm | OverlayKind::RenameSnippet | OverlayKind::DeleteSnippet | OverlayKind::Parameters | OverlayKind::ImportSchemes => {}
+            OverlayKind::SessionSearch | OverlayKind::CommandOutput(..) | OverlayKind::WorkspaceName { .. } | OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName | OverlayKind::SnippetName | OverlayKind::TransferCollision(_) | OverlayKind::MacroConfirm | OverlayKind::RenameSnippet | OverlayKind::DeleteSnippet | OverlayKind::Parameters | OverlayKind::ImportSchemes | OverlayKind::TerminalImport(_) => {}
             OverlayKind::CommandHistory(pane) => self.search_command_output(pane, &value),
             OverlayKind::Matches(pane) => self.reveal_collected(pane, &value),
             OverlayKind::Workspaces => self.choose_workspace(&value),
@@ -2609,6 +2683,8 @@ impl App {
             self.dirty = true;
         }
         self.timer_due = None;
+        self.dirty |= self.image_deadline.take_if(|due| now >= *due).is_some();
+        self.expire_closed(now);
         if self.document_cache.due.is_some_and(|due| now >= due) { self.document_cache.due = None; self.dirty = true; }
         self.dirty |= self.rewind.is_some();
         self.sync_chord_hint();
@@ -2864,7 +2940,7 @@ impl App {
     }
 
     fn reopen_tab(&mut self) {
-        self.reopen_closed_tab(0);
+        if !self.undo_close() { self.reopen_closed_tab(0); }
     }
 
     pub(crate) fn reopen_closed_tab(&mut self, n: usize) {
@@ -2939,6 +3015,7 @@ impl App {
             Event::PrimaryPasted { request, text } => self.finish_primary_paste(request, text),
             Event::Pasted(t) => self.paste(t),
             Event::VaultPasted { input, text } => self.paste_vault(input, text),
+            Event::ProgramClipboard { pane, generation, selection, bell, text } => self.finish_program_read(pane, generation, selection, bell, text),
             Event::DebugOutputPasted { pane, text } => self.paste_debug_output(pane, &text),
             Event::PasteEditorText { request, text } => self.editor_clipboard(request, text),
             Event::DebugFixturePasted(text) => self.load_debug_output(crate::debug_output::Source::Fixture(text)),
@@ -2988,6 +3065,7 @@ impl App {
                     self.finish_mru();
                 }
                 let update_link = self.link_modifier_held(self.mouse_mods) != self.link_modifier_held(mods);
+                self.dirty |= update_link && self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies;
                 self.mouse_mods = mods;
                 if update_link && self.drag == Drag::None && self.terminal_has_focus() {
                     let (x, y) = self.mouse;
@@ -3080,6 +3158,10 @@ impl App {
         self.swallow_char = false;
         self.swallow_chord = None;
         self.swallow_control = (modal || self.tabs.is_empty()) && matches!(key, Key::Enter | Key::Escape | Key::Tab | Key::Backspace);
+        if !modal && !mods.any() && self.protocol_focus() && matches!(key, Key::Enter | Key::Escape) && self.focused_pane().is_some_and(|id| self.correction_key(id, key)) {
+            self.swallow_control = true;
+            return;
+        }
         if crate::chord_hint::cancels(key, self.keymap.is_pending()) {
             self.reset_shortcut();
             self.swallow_chord = Some(key);
@@ -3531,6 +3613,7 @@ impl App {
             Drag::Tab { index, start, grab, moved } => return self.drag_tab(index, start, grab, moved, x, y),
             _ => {}
         }
+        if self.undo_hit(x, y) { self.hover_link = None; self.set_cursor(CursorIcon::Hand); return; }
         if self.sidebar_move(x, y) {
             self.hover_link = None;
             return;
@@ -3587,6 +3670,7 @@ impl App {
             self.dirty |= self.terminal_scrollbar_at(previous.0, previous.1).is_some();
         }
         self.update_hover_link(x, y);
+        self.dirty |= self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies && previous != self.mouse;
         if self.hover_link.is_some() && self.config.terminal.link_tooltip && previous != self.mouse { self.dirty = true; }
         let icon = if self.pane_header_at(x, y).is_some() {
             if self.pane_rename.is_some() { CursorIcon::Text } else { CursorIcon::Hand }
@@ -3615,7 +3699,7 @@ impl App {
         true
     }
 
-    fn link_modifier_held(&self, held: Mods) -> bool {
+    pub(crate) fn link_modifier_held(&self, held: Mods) -> bool {
         match self.config.terminal.link_modifier {
             LinkModifier::None => true,
             LinkModifier::Ctrl => held.ctrl,
@@ -3625,7 +3709,7 @@ impl App {
 
     pub(crate) fn use_link(&mut self, link: HoverLink, copy: bool) {
         if copy {
-            self.push(Effect::SetClipboard(link.target));
+            self.push(Effect::SetClipboard(self.redact_output(link.target)));
         } else if link.target.chars().any(char::is_control) {
             self.output_path_failed();
         } else if crate::quick_selection::is_url(&link.target) {
@@ -3671,6 +3755,10 @@ impl App {
             return;
         }
         self.dirty = true;
+        if button == MouseButton::Left && self.undo_hit(x, y) {
+            self.undo_close();
+            return;
+        }
         if self.quick_selection.is_some() {
             self.cancel_quick_selection();
             return;
@@ -4136,6 +4224,7 @@ impl App {
     }
 
     pub fn woken(&mut self) {
+        self.refresh_tab_rules(false);
         self.drain_terminal_events();
         self.advance_macro(self.clock());
         self.update_announcer(self.clock());
@@ -4176,6 +4265,7 @@ impl App {
                 VtEvent::Notify { title, body, id, report } => self.program_notify(pane, title, body, id, report, true),
                 VtEvent::ProgramWaiting(body) => self.program_notify(pane, crate::i18n::t("Waiting for input").into(), body, String::new(), Default::default(), false),
                 VtEvent::CloseNotification(id) => self.close_program_note(pane, &id),
+                VtEvent::ClipboardRead { selection, bell } => self.program_clipboard_read(pane, generation, selection, bell),
                 VtEvent::Clipboard(text) => self.program_clipboard_write(pane, text),
                 VtEvent::CommandRecorded(command) => self.record_command(pane, *command),
                 VtEvent::CommandStarted { .. } => self.shell_command_started(pane),
@@ -4192,6 +4282,7 @@ impl App {
         self.poll_background_activity(Instant::now());
         self.mux_event(pane,aster_vt::multiplexer::Event::Exit);
         self.shell_command_session_ended(pane, code);
+        let hidden = self.awaiting_undo(pane);
         let tab_key = self.all_tabs().find(|tab| tab.root.contains(pane)).map(|tab| tab.key);
         let options = self.options();
         let Some(p) = self.panes.get_mut(&pane) else { return };
@@ -4199,6 +4290,9 @@ impl App {
             return;
         }
         p.exited = Some(code);
+        p.logging = false;
+        p.layout_commands.clear();
+        p.layout_due = None;
         p.status = Default::default();
         p.paste_progress.clear();
         p.command_started = None;
@@ -4211,6 +4305,7 @@ impl App {
         p.pid = None;
         self.offers.remove(&pane);
         self.prompts.remove(&pane);
+        if hidden { return; }
         let persistent = p.profile.ssh.is_some() && p.profile.ssh_options.as_ref().and_then(|o| o.remote_session) == Some(true);
         let link_lost = persistent && code.is_none();
         let decision = p.profile.exit_decision(code);
@@ -4328,6 +4423,7 @@ impl App {
             self.blinking().then(|| self.blink.deadline()),
             self.bell.map(|(_, start)| start + BELL_FLASH),
             self.workspace_offers.front().and_then(|offer| offer.until),
+            self.pending_closes.iter().map(|pending| pending.until).min(),
             self.tab_toast.as_ref().map(|toast| toast.deadline(now, self.animations())),
             self.all_tabs().filter_map(|t| t.command_watch.deadline()).min(),
             self.output_watch_deadline(now),
@@ -4342,6 +4438,8 @@ impl App {
             self.inspector_deadline(),
             self.rewind.as_ref().map(|_| now + Duration::from_secs(1)),
             self.pane_status_deadline(now),
+            self.panes.values().filter_map(|p| p.layout_due).min(),
+            self.image_deadline,
             self.selection_scroll_deadline(),
             self.panes.values().any(|p| !p.paste_progress.is_empty()).then(|| now + Duration::from_millis(60)),
             self.chord_hint.deadline(),

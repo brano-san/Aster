@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_width::UnicodeWidthChar;
 
 pub(crate) struct HandlerWithMarks<'a> {
+    pub(crate) clusters: &'a mut crate::graphemes::Clusters,
+    pub(crate) progress: &'a mut crate::output_progress::OutputProgress,
+    pub(crate) detect_progress: bool,
+    pub(crate) history_coordinates: &'a mut Option<(u64, i64)>,
     pub(crate) private: bool,
     pub(crate) search: Option<&'a mut crate::search::Search>,
     pub(crate) term: &'a mut Term<Listener>,
@@ -40,6 +44,37 @@ pub(crate) struct DeferredMarks(VecDeque<(u64, CommandMark, bool, Option<String>
 pub(crate) struct KeyboardStacks([VecDeque<KeyboardModes>; 2]);
 
 impl HandlerWithMarks<'_> {
+    fn input_cell(&mut self, c: char) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let placed = self.graphics.placed(alt);
+        let scrolls = (placed || self.search.is_some() || self.tracking() || self.archive.enabled() || self.history_coordinates.is_some()) && self.at_scroll_bottom() && self.term.mode().contains(TermMode::LINE_WRAP) && {
+            let cursor = &self.term.grid().cursor;
+            let at_right = cursor.point.column == self.term.last_column();
+            (cursor.input_needs_wrap && c.width().is_some_and(|width| width > 0))
+                || (at_right && c.width() == Some(2))
+        };
+        if let Some(monitor) = &mut self.matched { monitor.dirty = true; }
+        if scrolls { self.archive_scroll(self.region.start, 1); }
+        if self.detect_progress && !alt { self.progress.input(self.term, c); }
+        self.marks.printed_input(self.term, c);
+        self.term.input(c);
+        if self.private {
+            let grid = self.term.grid_mut();
+            let point = grid.cursor.point;
+            let end = point.column.0 + usize::from(grid.cursor.input_needs_wrap);
+            for column in end.saturating_sub(c.width().unwrap_or(1).max(1))..end {
+                grid[point.line][Column(column)].flags.insert(crate::protected_output::PRIVATE);
+            }
+        }
+        if scrolls { self.shift(self.region.start, -1); }
+        if placed {
+            let cursor = &self.term.grid().cursor;
+            let end = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
+            let width = c.width().unwrap_or(0);
+            self.graphics.overwrite(alt, cursor.point.line.0, end.saturating_sub(width), width);
+        }
+    }
+
     pub(crate) fn observe_line(&mut self, end: bool) {
         if end {
             if let Some(queue) = self.announcements.as_mut().filter(|queue| queue.len() < 500) {
@@ -103,6 +138,7 @@ impl HandlerWithMarks<'_> {
     fn shift(&mut self, from: i32, delta: i32) {
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         if !alt && from == 0 && delta < 0 {
+            if let Some((_, scrolled)) = self.history_coordinates { *scrolled -= i64::from(delta); }
             if let Some(search) = &mut self.search { search.scrolled -= i64::from(delta); }
         }
         self.graphics.shift(alt, from..self.region.end, delta, self.term.history_size());
@@ -169,36 +205,38 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn input(&mut self, c: char) {
-        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
-        let placed = self.graphics.placed(alt);
-        let scrolls = (placed || self.search.is_some() || self.tracking() || self.archive.enabled()) && self.at_scroll_bottom() && self.term.mode().contains(TermMode::LINE_WRAP) && {
-            let cursor = &self.term.grid().cursor;
-            let at_right = cursor.point.column == self.term.last_column();
-            (cursor.input_needs_wrap && c.width().is_some_and(|width| width > 0))
-                || (at_right && c.width() == Some(2))
-        };
-        if let Some(monitor) = &mut self.matched { monitor.dirty = true; }
-        if scrolls { self.archive_scroll(self.region.start, 1); }
-        self.marks.printed_input(self.term, c);
-        self.term.input(c);
-        if self.private {
-            let grid = self.term.grid_mut();
-            let point = grid.cursor.point;
-            let end = point.column.0 + usize::from(grid.cursor.input_needs_wrap);
-            for column in end.saturating_sub(c.width().unwrap_or(1).max(1))..end {
-                grid[point.line][Column(column)].flags.insert(crate::protected_output::PRIVATE);
+        use crate::graphemes::Clusters;
+        if !self.clusters.enabled() { self.input_cell(c); return; }
+        if let Some((point, width)) = self.clusters.continuation(self.term, c) {
+            let old = &self.term.grid()[point];
+            let wide = old.flags.contains(crate::Flags::WIDE_CHAR);
+            if wide == (width == 2) {
+                let cell = &mut self.term.grid_mut()[point];
+                cell.push_zerowidth(c);
+                if self.private { cell.flags.insert(crate::protected_output::PRIVATE); }
+            } else {
+                let mut cell = old.clone();
+                cell.push_zerowidth(c);
+                cell.flags.set(crate::Flags::WIDE_CHAR, width == 2);
+                if self.private { cell.flags.insert(crate::protected_output::PRIVATE); }
+                self.term.grid_mut().cursor.point = point;
+                self.term.grid_mut().cursor.input_needs_wrap = false;
+                self.input_cell(if width == 2 { '\u{3000}' } else { ' ' });
+                if let Some(start) = Clusters::previous(self.term) {
+                    self.term.grid_mut()[start] = cell;
+                    self.clusters.last = Some(start);
+                }
             }
-        }
-        if scrolls { self.shift(self.region.start, -1); }
-        if placed {
-            let cursor = &self.term.grid().cursor;
-            let end = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
-            let width = c.width().unwrap_or(0);
-            self.graphics.overwrite(alt, cursor.point.line.0, end.saturating_sub(width), width);
+        } else {
+            self.input_cell(c);
+            self.clusters.last = Clusters::previous(self.term);
         }
     }
 
+    fn carriage_return(&mut self) { self.clusters.last = None; self.progress.boundary(); self.term.carriage_return(); }
+
     fn put_tab(&mut self, count: u16) {
+        self.progress.boundary();
         let scrolls = self.at_scroll_bottom() && self.term.grid().cursor.input_needs_wrap
             && self.term.mode().contains(TermMode::LINE_WRAP);
         if scrolls { self.archive_scroll(self.region.start, 1); }
@@ -207,6 +245,7 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn linefeed(&mut self) {
+        self.progress.boundary();
         let scrolls = self.at_scroll_bottom();
         self.observe_line(true);
         if scrolls { self.archive_scroll(self.region.start, 1); }
@@ -215,6 +254,7 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn newline(&mut self) {
+        self.progress.boundary();
         let scrolls = self.at_scroll_bottom();
         self.observe_line(true);
         if scrolls { self.archive_scroll(self.region.start, 1); }
@@ -264,7 +304,7 @@ impl Handler for HandlerWithMarks<'_> {
         if matches!(mode, ClearMode::All | ClearMode::Saved) { self.graphics.clear(self.term.mode().contains(TermMode::ALT_SCREEN)); }
         let primary = self.tracking();
         let rows = self.term.screen_lines() as i32;
-        let scrolled = if (!self.term.mode().contains(TermMode::ALT_SCREEN) && (primary || self.search.is_some() || self.archive.enabled())) && matches!(mode, ClearMode::All) {
+        let scrolled = if (!self.term.mode().contains(TermMode::ALT_SCREEN) && (primary || self.search.is_some() || self.archive.enabled() || self.history_coordinates.is_some())) && matches!(mode, ClearMode::All) {
             let grid = self.term.grid();
             let mut cells = grid.iter_from(Point::new(Line(rows - 1), Column(self.term.columns())));
             while let Some(cell) = cells.prev() {
@@ -275,6 +315,10 @@ impl Handler for HandlerWithMarks<'_> {
             0
         };
         let clears_history = matches!(mode, ClearMode::Saved);
+        if let Some((epoch, offset)) = self.history_coordinates {
+            *offset += i64::from(scrolled.max(0));
+            if clears_history { *epoch += 1; }
+        }
         self.archive_scroll(0, scrolled.max(0) as usize);
         if clears_history { self.archive.clear(); }
         let below = matches!(mode, ClearMode::Below);
@@ -297,6 +341,9 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn reset_state(&mut self) {
+        self.clusters.set(false);
+        *self.progress = Default::default();
+        if let Some((epoch, _)) = self.history_coordinates { *epoch += 1; }
         self.listener.colors.write().unwrap().subscribed = false;
         self.observe_line(true);
         if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
@@ -320,19 +367,28 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn report_private_mode(&mut self, mode: PrivateMode) {
-        if mode != PrivateMode::Unknown(2031) { return self.term.report_private_mode(mode); }
+        if mode == PrivateMode::Unknown(2031) {
+            if !self.listener.replaying.load(Ordering::Relaxed) {
+                let reply = if self.listener.colors.read().unwrap().subscribed { b"\x1b[?2031;1$y" } else { b"\x1b[?2031;2$y" };
+                (self.listener.sink)(VtEvent::Write(reply.to_vec()));
+            }
+            return;
+        }
+        if mode != PrivateMode::Unknown(2027) { self.term.report_private_mode(mode); return; }
         if !self.listener.replaying.load(Ordering::Relaxed) {
-            let reply = if self.listener.colors.read().unwrap().subscribed { b"\x1b[?2031;1$y" } else { b"\x1b[?2031;2$y" };
-            (self.listener.sink)(VtEvent::Write(reply.to_vec()));
+            let state = if self.clusters.enabled() { 1 } else { 2 };
+            (self.listener.sink)(VtEvent::Write(format!("\x1b[?2027;{state}$y").into_bytes()));
         }
     }
 
     fn set_private_mode(&mut self, mode: PrivateMode) {
+        if mode == PrivateMode::Unknown(2027) { self.clusters.set(true); return; }
         if mode == PrivateMode::Unknown(2031) { self.listener.colors.write().unwrap().subscribed = true; return; }
         if let Some(trace) = &mut self.inspection { trace.event(format!("set {mode:?}")); }
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.term.set_private_mode(mode);
         if alt != self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.progress.clear_detected();
             if let Some(search) = &mut self.search { search.reset_index(); }
             if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
         }
@@ -340,6 +396,7 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn unset_private_mode(&mut self, mode: PrivateMode) {
+        if mode == PrivateMode::Unknown(2027) { self.clusters.set(false); return; }
         if mode == PrivateMode::Unknown(2031) { self.listener.colors.write().unwrap().subscribed = false; return; }
         let old_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         if let Some(trace) = &mut self.inspection { trace.event(format!("reset {mode:?}")); }
@@ -392,7 +449,9 @@ impl Handler for HandlerWithMarks<'_> {
 
     fn clipboard_load(&mut self, clipboard: u8, terminator: &str) {
         if let Some(trace) = &mut self.inspection { trace.event("clipboard read".into()); }
-        self.term.clipboard_load(clipboard, terminator);
+        if matches!(clipboard, b'c' | b'p' | b's') && !self.listener.replaying.load(Ordering::Relaxed) {
+            (self.listener.sink)(VtEvent::ClipboardRead { selection: clipboard, bell: terminator == "\x07" });
+        }
     }
 
     fn goto(&mut self, line: i32, col: usize) {
@@ -452,7 +511,6 @@ impl Handler for HandlerWithMarks<'_> {
 
         device_status(status: usize);
         move_backward(count: usize);
-        carriage_return();
         substitute();
         set_horizontal_tabstop();
         move_backward_tabs(count: u16);

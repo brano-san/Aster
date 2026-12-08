@@ -15,6 +15,8 @@ pub struct HostEntry {
     pub ready_timeout_ms: Option<u64>,
     pub skip_banner: Option<bool>,
     pub term: Option<String>,
+    pub send_env: Vec<String>,
+    pub set_env: std::collections::BTreeMap<String, String>,
     pub x11: Option<bool>,
     pub algorithms: AlgorithmOptions,
     pub proxy_jump: Option<String>,
@@ -236,7 +238,7 @@ fn matches_patterns(patterns: &[String], alias: &str) -> bool {
     positive
 }
 
-fn wildcard_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let (mut p, mut t) = (0, 0);
@@ -275,7 +277,20 @@ fn apply(entry: &mut HostEntry, key: &str, value: &str, home: &Path) {
         "serveralivecountmax" => set_once(&mut entry.keepalive_count, first.and_then(|n| n.parse().ok())),
         "connecttimeout" => set_once(&mut entry.ready_timeout_ms, seconds_to_ms(first.as_deref())),
         "loglevel" => set_once(&mut entry.skip_banner, first.map(|s| s.eq_ignore_ascii_case("quiet"))),
-        "setenv" => set_once(&mut entry.term, tokens.iter().find_map(|s| s.strip_prefix("TERM=")).map(str::to_owned)),
+        "sendenv" => {
+            for token in tokens {
+                if let Some(remove) = token.strip_prefix('-') { entry.send_env.retain(|name| !wildcard_match(remove, name)); }
+                else { entry.send_env.push(token); }
+            }
+        }
+        "setenv" => {
+            for token in tokens {
+                if let Some((name, value)) = token.split_once('=').filter(|(name, _)| !name.is_empty()) {
+                    if name == "TERM" { set_once(&mut entry.term, Some(value.to_owned())); }
+                    else { entry.set_env.entry(name.to_owned()).or_insert_with(|| value.to_owned()); }
+                }
+            }
+        }
         "forwardx11" => set_once(&mut entry.x11, yes_no(first.as_deref())),
         "kexalgorithms" => set_once(&mut entry.algorithms.kex, names(first.as_deref())),
         "ciphers" => set_once(&mut entry.algorithms.cipher, names(first.as_deref())),

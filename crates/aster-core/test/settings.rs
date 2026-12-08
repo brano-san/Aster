@@ -51,7 +51,7 @@ fn every_setting_points_at_a_config_value_of_the_matching_type() {
 #[test]
 fn window_and_appearance_list_their_own_settings() {
     let keys = |name: &str| SETTINGS.iter().filter(|s| s.section == name).map(|s| s.key).collect::<Vec<_>>();
-    assert_eq!(keys("Window"), ["appearance.opacity", "appearance.background-blur", "appearance.backdrop", "appearance.density", "appearance.window-frame", "appearance.tab-bar", "appearance.tab-index", "appearance.tab-icon", "appearance.tab-close-buttons", "appearance.tab-menu-button", "appearance.pane-titles", "panes.resize-step", "panes.focus-follows-mouse", "appearance.profile-sidebar", "appearance.profile-sidebar-width", "appearance.tabs-in-fullscreen", "appearance.tab-width", "appearance.tab-bar-position", "appearance.mru-tabs", "appearance.cycle-tabs", "appearance.animations", "terminal.close-window-with-last-tab", "notifications.from-programs", "notifications.command-finished", "notifications.long-command-seconds", "notifications.activity", "notifications.activity-silence-seconds", "appearance.tray", "appearance.software-rendering"]);
+    assert_eq!(keys("Window"), ["appearance.opacity", "appearance.background-blur", "appearance.backdrop", "appearance.density", "appearance.window-frame", "appearance.tab-bar", "appearance.tab-index", "appearance.tab-icon", "appearance.tab-close-buttons", "appearance.tab-menu-button", "tab-rules-override-profile", "appearance.pane-titles", "panes.resize-step", "panes.focus-follows-mouse", "appearance.profile-sidebar", "appearance.profile-sidebar-width", "appearance.tabs-in-fullscreen", "appearance.tab-width", "appearance.tab-bar-position", "appearance.mru-tabs", "appearance.cycle-tabs", "appearance.animations", "terminal.close-window-with-last-tab", "notifications.from-programs", "notifications.command-finished", "notifications.long-command-seconds", "notifications.activity", "notifications.activity-silence-seconds", "appearance.tray", "appearance.software-rendering"]);
     assert!(SETTINGS.iter().any(|s| s.key == "appearance.software-rendering" && s.restart));
     for key in ["terminal.font", "terminal.font-size", "terminal.line-padding", "terminal.padding-top", "terminal.padding-bottom", "terminal.padding-right", "terminal.padding-left", "terminal.cursor", "terminal.cursor-blink", "terminal.fallback-font", "appearance.ui-font"] {
         assert!(keys(APPEARANCE).contains(&key));
@@ -1044,10 +1044,10 @@ fn editing_a_layout_preserves_its_tree_and_config_only_fields() {
     let original = Profile {
         id: "custom:pair".into(), name: "Pair".into(), hidden: true,
         on_exit: crate::profile::OnExit::Keep,
-        layout: Some(crate::session::ProfileLayout::Split { expanded: None,
+        layout: Some(crate::session::ProfileLayout::Split { options: Default::default(), expanded: None,
             vertical: false, ratio: 0.4,
-            a: Box::new(crate::session::ProfileLayout::Pane { profile: "local:a".into(), cwd: Some("work".into()) }),
-            b: Box::new(crate::session::ProfileLayout::Pane { profile: "local:b".into(), cwd: None }),
+            a: Box::new(crate::session::ProfileLayout::Pane { options: Default::default(), profile: "local:a".into(), cwd: Some("work".into()) }),
+            b: Box::new(crate::session::ProfileLayout::Pane { options: Default::default(), profile: "local:b".into(), cwd: None }),
         }),
         ..Default::default()
     };

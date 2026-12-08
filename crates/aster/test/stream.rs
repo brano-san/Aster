@@ -82,9 +82,9 @@ fn keys_are_edited_while_transfers_and_login_replies_go_raw() {
     let fake = fake();
     let mut spawned = wrap(fake.spawned, Some(&line_mode()));
     spawned.writer.write_all(b"ab").unwrap();
-    let mut shown = [0u8; 2];
+    let mut shown = [0u8; b"\r> \x1b[K\r> ab\x1b[K".len()];
     spawned.reader.read_exact(&mut shown).unwrap();
-    assert_eq!(&shown, b"ab");
+    assert_eq!(&shown, b"\r> \x1b[K\r> ab\x1b[K");
     assert!(fake.keys.try_recv().is_err());
     spawned.writer.write_all(b"\r").unwrap();
     assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), b"ab\r");
@@ -103,6 +103,6 @@ fn output_ends_when_the_session_does() {
     drop(fake.output);
     let mut text = Vec::new();
     spawned.reader.read_to_end(&mut text).unwrap();
-    assert_eq!(text, b"bye");
+    assert_eq!(text, b"\r> \x1b[K\r\x1b[Kbye\x1b7\r\n\r> \x1b[K");
     assert_eq!((spawned.wait)(), Some(0));
 }

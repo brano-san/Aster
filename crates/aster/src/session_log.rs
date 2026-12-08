@@ -1,0 +1,279 @@
+use aster_core::logging::{Job, Mode, Settings};
+use aster_core::secret_mask::{Patterns, PemState};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const LIMIT: usize = 1024 * 1024;
+static NEXT: AtomicU64 = AtomicU64::new(1);
+static WORKERS: Mutex<Vec<(Sender<Message>, JoinHandle<()>)>> = Mutex::new(Vec::new());
+pub type Status = Arc<dyn Fn(u64, bool, Option<String>) + Send + Sync>;
+
+enum Message { Data(Vec<u8>), Mask(Option<Arc<Patterns>>), End }
+
+struct Writer {
+    tx: Sender<Message>,
+    overflow: Arc<AtomicBool>,
+    serial: u64,
+}
+
+#[derive(Clone)]
+pub struct Log {
+    writer: Arc<Mutex<Option<Writer>>>,
+    directory: Option<PathBuf>,
+    status: Status,
+}
+
+impl Log {
+    pub fn new(directory: Option<PathBuf>, status: Status) -> Self {
+        Self { writer: Default::default(), directory, status }
+    }
+
+    pub fn set(&self, job: Option<Job>, pid: u32) {
+        let mut writer = self.writer.lock().unwrap();
+        let Some(job) = job else {
+            if let Some(old) = writer.take() {
+                if old.tx.try_send(Message::End).is_err() { old.overflow.store(true, Ordering::Release); }
+                (self.status)(NEXT.fetch_add(1, Ordering::Relaxed), false, None);
+            }
+            return;
+        };
+        if writer.as_ref().is_some_and(|w| !w.overflow.load(Ordering::Acquire)) { return; }
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = bounded(512);
+        let status = self.status.clone();
+        let folder = self.directory.clone();
+        let overflow = Arc::new(AtomicBool::new(false));
+        let failed = overflow.clone();
+        let handle = std::thread::Builder::new().name("aster-session-log".into()).spawn(move || {
+            let result = run(job, folder.as_deref(), pid, rx, &failed, || status(serial, true, None));
+            failed.store(true, Ordering::Release);
+            status(serial, false, result.err().map(|e| e.to_string()));
+        });
+        match handle {
+            Ok(handle) => {
+                let mut workers = WORKERS.lock().unwrap();
+                workers.retain(|(_, handle)| !handle.is_finished());
+                workers.push((tx.clone(), handle));
+                *writer = Some(Writer { tx, overflow, serial });
+            }
+            Err(error) => (self.status)(serial, false, Some(error.to_string())),
+        }
+    }
+
+    fn send(&self, make: impl FnOnce() -> Message) {
+        if let Some(writer) = self.writer.lock().unwrap().as_ref() {
+            if !writer.overflow.load(Ordering::Acquire) && writer.tx.try_send(make()).is_err() {
+                writer.overflow.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn record(&self, clean: &[u8]) {
+        if !clean.is_empty() { self.send(|| Message::Data(clean.to_vec())); }
+    }
+
+    pub fn mask(&self, patterns: Option<Arc<Patterns>>) { self.send(|| Message::Mask(patterns)); }
+
+    pub fn finish(&self) {
+        if let Some(writer) = self.writer.lock().unwrap().take() {
+            if writer.tx.try_send(Message::End).is_err() { writer.overflow.store(true, Ordering::Release); }
+            (self.status)(writer.serial, false, None);
+        }
+    }
+}
+
+pub fn shutdown() {
+    for (tx, handle) in std::mem::take(&mut *WORKERS.lock().unwrap()) {
+        let _ = tx.send(Message::End);
+        let _ = handle.join();
+    }
+}
+
+fn run(job: Job, base: Option<&Path>, pid: u32, rx: Receiver<Message>, failed: &AtomicBool, opened: impl FnOnce()) -> io::Result<()> {
+    let dir = directory(&job.settings, base)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let name = file_name(&job.settings.file_name, &job.profile, &job.host, now, pid)?;
+    std::fs::create_dir_all(&dir)?;
+    let mut out = BufWriter::new(create(&dir, &name)?);
+    let mut stream = Stream::new(job.settings.mode, job.patterns);
+    opened();
+    let mut next = Instant::now() + Duration::from_secs(1);
+    while !failed.load(Ordering::Acquire) {
+        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(Message::Data(bytes)) => stream.feed(&bytes, &mut out)?,
+            Ok(Message::Mask(patterns)) => stream.set_mask(patterns),
+            Ok(Message::End) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if Instant::now() >= next { out.flush()?; next = Instant::now() + Duration::from_secs(1); }
+    }
+    stream.finish(&mut out)?;
+    out.flush()?;
+    if failed.load(Ordering::Acquire) { return Err(io::Error::other("session log queue is full")); }
+    Ok(())
+}
+
+pub fn directory(settings: &Settings, base: Option<&Path>) -> io::Result<PathBuf> {
+    let dir = Path::new(&settings.folder);
+    if dir.is_absolute() { return Ok(dir.into()); }
+    let base = base.ok_or_else(|| io::Error::other("data directory unavailable"))?;
+    Ok(base.join(if settings.folder.is_empty() { Path::new("logs") } else { dir }))
+}
+
+pub fn file_name(template: &str, profile: &str, host: &str, seconds: u64, pid: u32) -> io::Result<String> {
+    let valid = |c: char| !c.is_control() && !r#"<>:"/\|?*"#.contains(c);
+    let safe = |s: &str| s.chars().map(|c| if valid(c) { c } else { '_' }).collect::<String>();
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid log file name template");
+    if !template.chars().all(valid) { return Err(invalid()); }
+    let mut rest = template;
+    let mut out = String::new();
+    while let Some(at) = rest.find(['{', '}']) {
+        out.push_str(&rest[..at]);
+        let (key, tail) = rest[at..].strip_prefix('{').and_then(|s| s.split_once('}')).ok_or_else(invalid)?;
+        out.push_str(&match key {
+            "profile" => safe(profile), "host" => safe(host), "pid" => pid.to_string(), "date" => aster_core::sync::date(seconds),
+            "time" => format!("{:02}{:02}{:02}", seconds / 3600 % 24, seconds / 60 % 60, seconds % 60),
+            _ => return Err(invalid()),
+        });
+        rest = tail;
+    }
+    out.push_str(rest);
+    if out.trim_end_matches([' ', '.']).is_empty() || out.ends_with([' ', '.']) { return Err(invalid()); }
+    Ok(out)
+}
+
+fn create(dir: &Path, name: &str) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let extension = path.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    for index in 0..10000 {
+        let path = if index == 0 { dir.join(name) } else { dir.join(format!("{stem} ({index}){extension}")) };
+        match options.open(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            result => return result,
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not reserve a session log name"))
+}
+
+#[derive(Clone, Copy, Default)]
+enum Escape { #[default] Text, Start, Intermediate, Csi, String, Terminator }
+
+struct Stream {
+    mode: Mode,
+    mask: Option<Arc<Patterns>>,
+    line_mask: Option<Arc<Patterns>>,
+    pem: PemState,
+    escape: Escape,
+    line: Vec<u8>,
+    oversized: bool,
+}
+
+impl Stream {
+    fn new(mode: Mode, mask: Option<Arc<Patterns>>) -> Self {
+        Self { mode, line_mask: mask.clone(), mask, pem: Default::default(), escape: Escape::Text, line: Vec::new(), oversized: false }
+    }
+
+    fn set_mask(&mut self, mask: Option<Arc<Patterns>>) {
+        if mask.is_some() || self.line.is_empty() { self.line_mask.clone_from(&mask); }
+        self.mask = mask;
+    }
+
+    fn feed(&mut self, bytes: &[u8], out: &mut impl Write) -> io::Result<()> {
+        if self.mode == Mode::RawBytes && self.line_mask.is_none() { return out.write_all(bytes); }
+        for &b in bytes {
+            if self.mode == Mode::PlainText && !self.printable(b) { continue; }
+            if b == b'\n' {
+                self.commit(out)?;
+                out.write_all(b"\n")?;
+            } else if self.mode == Mode::RawBytes && self.line_mask.is_none() {
+                out.write_all(&[b])?;
+            } else if self.line.len() < LIMIT {
+                self.line.push(b);
+            } else { self.oversized = true; }
+        }
+        Ok(())
+    }
+
+    fn printable(&mut self, b: u8) -> bool {
+        use Escape::*;
+        self.escape = match (self.escape, b) {
+            (Terminator, b'\\') | (String, 7) => Text,
+            (String | Terminator, 27) => Terminator,
+            (String | Terminator, _) => String,
+            (_, 27) => Start,
+            (Start, b'[') => Csi,
+            (Start, b']' | b'P' | b'^' | b'_' | b'X') => String,
+            (Start | Intermediate, 32..=47) => Intermediate,
+            (Start | Intermediate, _) | (Csi, 64..=126) => Text,
+            (Csi, _) => Csi,
+            (Text, _) => return b >= 32 && b != 127 || matches!(b, b'\n' | b'\r' | b'\t' | 8),
+        };
+        false
+    }
+
+    fn commit(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.oversized { return Err(io::Error::other("session log line exceeds size limit")); }
+        if self.mode == Mode::PlainText {
+            let text = String::from_utf8_lossy(&self.line);
+            let mut cells = Vec::new();
+            let mut pos = 0usize;
+            for ch in text.chars() {
+                match ch {
+                    '\r' => pos = 0,
+                    '\u{8}' => pos = pos.saturating_sub(1),
+                    ch => {
+                        if pos == cells.len() { cells.push(ch); } else { cells[pos] = ch; }
+                        pos += 1;
+                    }
+                }
+            }
+            let line: String = cells.into_iter().collect();
+            if let Some(mask) = &self.line_mask { out.write_all(mask.redact_line(&line, &mut self.pem).as_bytes())?; }
+            else { out.write_all(line.as_bytes())?; }
+        } else if let Some(mask) = &self.line_mask {
+            let mut line = String::new();
+            let mut offsets = Vec::new();
+            for chunk in self.line.utf8_chunks() {
+                let start = offsets.last().copied().unwrap_or(0);
+                if offsets.is_empty() { offsets.push(0); }
+                line.push_str(chunk.valid());
+                offsets.extend((start+1)..=(start+chunk.valid().len()));
+                if !chunk.invalid().is_empty() {
+                    let end = start + chunk.valid().len();
+                    line.push('\u{fffd}');
+                    offsets.extend([end, end, end + chunk.invalid().len()]);
+                }
+            }
+            let mut last = 0;
+            for span in mask.stream_spans(&line, &mut self.pem) {
+                out.write_all(&self.line[last..offsets[span.start]])?;
+                out.write_all(b"[redacted]")?;
+                last = offsets[span.end];
+            }
+            out.write_all(&self.line[last..])?;
+        } else { out.write_all(&self.line)?; }
+        self.line.clear();
+        self.line_mask.clone_from(&self.mask);
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut impl Write) -> io::Result<()> { self.commit(out) }
+}
+
+#[cfg(test)]
+#[path = "../test/session_log.rs"]
+mod tests;

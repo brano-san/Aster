@@ -15,6 +15,8 @@ pub struct Destination {
     pub ready_timeout_ms: u64,
     pub skip_banner: bool,
     pub term: String,
+    pub send_env: Vec<String>,
+    pub set_env: std::collections::BTreeMap<String, String>,
     pub remember_cwd: bool,
     pub x11: bool,
     pub algorithms: Algorithms,
@@ -123,6 +125,8 @@ pub fn resolve_options(spec: &str, cx: &Context, profile: &SshOptions) -> Destin
         ready_timeout_ms: profile.ready_timeout_ms.or(entry.ready_timeout_ms).unwrap_or(20000),
         skip_banner: profile.skip_banner.or(entry.skip_banner).unwrap_or(false),
         term: profile.term.clone().or(entry.term).unwrap_or_else(|| if cx.default_term.is_empty() { "xterm-256color" } else { cx.default_term }.to_owned()),
+        send_env: entry.send_env,
+        set_env: entry.set_env,
         remember_cwd: profile.remember_cwd.unwrap_or(false),
         x11: profile.x11.or(entry.x11).unwrap_or(false),
         algorithms: resolve_algorithms(profile.algorithms.as_ref(), entry.algorithms),
@@ -164,6 +168,18 @@ fn resolve_algorithms(profile: Option<&AlgorithmOptions>, config: AlgorithmOptio
 }
 
 impl Destination {
+    pub fn environment(&self, local: impl Iterator<Item = (String, String)>) -> std::collections::BTreeMap<String, String> {
+        let mut env = std::collections::BTreeMap::from([
+            ("COLORTERM".into(), "truecolor".into()), ("TERM_PROGRAM".into(), "Aster".into()),
+            ("TERM_PROGRAM_VERSION".into(), env!("CARGO_PKG_VERSION").into()),
+        ]);
+        if !self.send_env.is_empty() {
+            env.extend(local.filter(|(key, _)| key != "TERM" && self.send_env.iter().any(|pattern| config::wildcard_match(pattern, key))));
+        }
+        env.extend(self.set_env.clone());
+        env
+    }
+
     pub fn proxy_command_line(&self) -> Option<String> {
         let template = self.proxy_command.as_ref()?;
         let mut out = String::new();

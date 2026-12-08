@@ -22,6 +22,7 @@ pub enum Event {
 }
 
 enum Input {
+    Privacy(aster_core::config::Privacy),
     Watch(u64, Option<(crate::session::OutputReader, u64)>),
     Scan { disabled: Vec<String>, language: String },
     Request(WindowId, Request),
@@ -55,6 +56,8 @@ impl Host {
             let clock = crossbeam_channel::tick(std::time::Duration::from_millis(50));
             let idle = crossbeam_channel::never();
             let mut sources = crate::extension_output::Sources::new();
+            let mut privacy = aster_core::config::Privacy::default();
+            let mut patterns = None;
             loop {
                 let tick = if state.mounted.values().any(|e| e.stream.is_some()) { &clock } else { &idle };
                 select_biased! {
@@ -63,11 +66,18 @@ impl Host {
                         let now = std::time::Instant::now();
                         for entry in state.mounted.values_mut() {
                             if let (Some(stream), Some(process)) = (&mut entry.stream, &entry.process) {
-                                stream.poll(&sources, now, |p, text, dropped| process.output(p, text, dropped));
+                                stream.poll(&sources, patterns.as_deref(), now, |p, text, dropped| process.output(p, text, dropped));
                             }
                         }
                     }
                     recv(requests) -> request => match request {
+                        Ok(Input::Privacy(next)) => {
+                            if privacy != next {
+                                for stream in state.mounted.values_mut().filter_map(|e| e.stream.as_mut()) { stream.privacy_changed(); }
+                                privacy = next;
+                                patterns = privacy.patterns();
+                            }
+                        }
                         Ok(Input::Watch(pane, reader)) => {
                             sources.retain(|_, reader| reader.strong_count() > 0);
                             let pos = reader.as_ref().map(|r| r.1);
@@ -170,6 +180,8 @@ impl Host {
     pub fn scan(&self, disabled: Vec<String>, language: String) {
         let _ = self.0.send(Input::Scan { disabled, language });
     }
+
+    pub fn privacy(&self, privacy: &aster_core::config::Privacy) { let _ = self.0.send(Input::Privacy(privacy.clone())); }
 
     pub fn send(&self, window: WindowId, request: Request) {
         let _ = self.0.send(Input::Request(window, request));

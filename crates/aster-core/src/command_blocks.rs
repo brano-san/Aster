@@ -98,6 +98,9 @@ impl App {
         if self.rewind.as_ref().is_some_and(|v| v.pane == pane) { return false; }
         let scale = self.ui();
         let grid = crate::view::pane_inner_with(self.pane_terminal_rect(pane, rect), scale, &self.config.terminal);
+        if self.correction_chip(pane, grid, m.h, scale).is_some_and(|(r, _)| r.contains(x, y)) {
+            return self.correction_key(pane, crate::input::Key::Enter);
+        }
         let Some(terminal) = self.terminal(pane) else { return false };
         let mut t = terminal.lock();
         if self.config.terminal.new_output_chip && chip_rect(grid, scale).is_some_and(|r| r.contains(x, y)) && t.has_new_output() {

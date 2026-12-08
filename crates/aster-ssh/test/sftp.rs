@@ -138,6 +138,27 @@ fn cancelling_a_directory_download_removes_the_partial_copy() {
 }
 
 #[test]
+fn clipboard_upload_returns_the_reserved_remote_name_after_writing_the_entire_image() {
+    let dir = temp_ssh_dir();
+    let local = dir.join("aster-paste-123.png");
+    let remote = dir.join("remote");
+    std::fs::create_dir_all(remote.join("tmp")).unwrap();
+    let bytes = vec![37; 75000];
+    std::fs::write(&local, &bytes).unwrap();
+    std::fs::write(remote.join("tmp/aster-paste-123.png"), b"keep").unwrap();
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let (client, server) = tokio::io::duplex(65536);
+        let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(remote.clone())));
+        let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
+        let result = files.run(&Request::PasteImage { id: 8, local }, &Notify::new()).await.unwrap();
+        assert_eq!(result, Reply::Uploaded { id: 8, remote: "/tmp/aster-paste-123 (1).png".into() });
+        assert_eq!(std::fs::read(remote.join("tmp/aster-paste-123 (1).png")).unwrap(), bytes);
+        assert_eq!(std::fs::read(remote.join("tmp/aster-paste-123.png")).unwrap(), b"keep");
+        task.abort();
+    });
+}
+
+#[test]
 fn simultaneous_uploads_with_the_same_name_never_overwrite_the_winner() {
     let root = temp_ssh_dir();
     let left = root.join("left/file");
@@ -152,7 +173,7 @@ fn simultaneous_uploads_with_the_same_name_never_overwrite_the_winner() {
         let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(remote.clone())));
         let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
         let cancel = Notify::new();
-        let (first, second) = tokio::join!(files.upload(1, &left, "/", &cancel, Collision::Ask), files.upload(2, &right, "/", &cancel, Collision::Ask));
+        let (first, second) = tokio::join!(files.upload(1, &left, "/", &cancel, Collision::Ask, false), files.upload(2, &right, "/", &cancel, Collision::Ask, false));
         let won = matches!(first, Ok(Reply::Uploaded { .. }));
         assert_ne!(won, matches!(second, Ok(Reply::Uploaded { .. })));
         assert!(matches!(if won { second } else { first }, Ok(Reply::UploadCollision { .. })));
@@ -457,7 +478,7 @@ fn overwrite_upload_preserves_the_file_when_replacement_is_unavailable() {
             let (client, server) = tokio::io::duplex(65536);
             let task = tokio::spawn(russh_sftp::server::run(server, fs));
             let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-            let reply = files.upload(3, &local, "/", &Notify::new(), Collision::Overwrite).await.unwrap();
+            let reply = files.upload(3, &local, "/", &Notify::new(), Collision::Overwrite, false).await.unwrap();
             assert_eq!(reply, Reply::Uploaded { id: 3, remote: "/conf".into() });
             assert_eq!(std::fs::read(root.join("alias")).unwrap(), b"uploaded");
             assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);

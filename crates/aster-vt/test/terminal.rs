@@ -9,6 +9,28 @@ fn term(cols: usize, rows: usize) -> (Terminal, Arc<Mutex<Vec<VtEvent>>>) {
 }
 
 #[test]
+fn user_vars_span_chunks_and_limit_decoded_bytes_and_new_names() {
+    let (mut t, _) = term(20, 4);
+    let send = |t: &mut Terminal, name: &str, value: &str| {
+        let payload = format!("\x1b]1337;SetUserVar={name}={value}\x1b\\");
+        for chunk in payload.as_bytes().chunks(97) { t.feed(chunk); }
+    };
+    let max = "YWFh".repeat(1365) + "YQ==";
+    send(&mut t, "full", &max);
+    assert_eq!(t.user_vars()["full"], "a".repeat(4096));
+    let generation = t.context_generation();
+    send(&mut t, "full", &max);
+    send(&mut t, "large", &"YWFh".repeat(1366));
+    send(&mut t, "invalid", "!!!");
+    assert_eq!(t.context_generation(), generation);
+    for i in 1..=64 { send(&mut t, &format!("v{i}"), "YQ=="); }
+    assert_eq!(t.user_vars().len(), 64);
+    assert!(!t.user_vars().contains_key("v64"));
+    send(&mut t, "full", "Yg==");
+    assert_eq!(t.user_vars()["full"], "b");
+}
+
+#[test]
 #[ignore]
 fn two_hundred_mib_of_output_meets_feed_budget_and_preserves_producer_tail() {
     use std::io::{Read, Write};
@@ -481,6 +503,54 @@ fn bell_and_osc52_are_forwarded() {
     let (mut t, events) = term(10, 3);
     t.feed(b"\x07\x1b]52;c;aGk=\x07");
     assert_eq!(events.lock().unwrap().as_slice(), [VtEvent::Bell, VtEvent::Clipboard("hi".into())]);
+}
+
+#[test]
+fn version_capabilities_and_clipboard_queries_span_single_byte_reads() {
+    let (mut t, events) = term(10, 3);
+    let version = concat!("\x1bP>|Aster ", env!("CARGO_PKG_VERSION"), "\x1b\\").as_bytes();
+    let values = [("544E", "Aster"), ("436F", "256"), ("636F6C6F7273", "256"), ("524742", "8/8/8"),
+        ("536D756C78", "\x1b[4:%p1%dm"), ("536574756C63", "\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%dm"),
+        ("5373", "\x1b[%p1%d q"), ("5365", "\x1b[0 q")];
+    let mut keys = Vec::new();
+    let mut expected = String::new();
+    for (name, value) in values {
+        keys.push(name);
+        let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();
+        expected.push_str(&format!("\x1bP1+r{name}={hex}\x1b\\"));
+    }
+    keys.extend(["5463", "xxx", "4142"]);
+    expected.push_str("\x1bP1+r5463\x1b\\\x1bP0+r\x1b\\\x1bP0+r\x1b\\");
+    for byte in format!("\x1b[>q\x1b[>0q\x1bP+q{}\x1b\\\x1b]52;c;?\x07\x1b]52;p;?\x1b\\", keys.join(";")).bytes() { t.feed(&[byte]); }
+    assert_eq!(events.lock().unwrap().as_slice(), [VtEvent::Write(version.into()), VtEvent::Write(version.into()),
+        VtEvent::Write(expected.into_bytes()), VtEvent::ClipboardRead { selection: b'c', bell: true }, VtEvent::ClipboardRead { selection: b'p', bell: false }]);
+}
+
+#[test]
+fn grapheme_mode_groups_emoji_across_chunks_with_two_cell_advance() {
+    for s in ["👨‍👩‍👧‍👦","🇫🇮","❤️","👍🏽"] {
+        let (mut t, events) = term(8,3);
+        t.feed(b"\x1b[?2027$p\x1b[?2027h\x1b[?2027$p");
+        for byte in s.bytes() { t.feed(&[byte]); }
+        assert_eq!(t.cursor().col, 2, "{s}");
+        t.feed(b"!");
+        assert_eq!(t.row_text(0).0.trim_end(), format!("{s}!"));
+        assert_eq!(t.term.grid()[Line(0)][Column(1)].flags & Flags::WIDE_CHAR_SPACER, Flags::WIDE_CHAR_SPACER);
+        t.feed(b"\x1b[?2027l\x1b[?2027$p");
+        assert_eq!(events.lock().unwrap().as_slice(), [VtEvent::Write(b"\x1b[?2027;2$y".to_vec()), VtEvent::Write(b"\x1b[?2027;1$y".to_vec()), VtEvent::Write(b"\x1b[?2027;2$y".to_vec())]);
+    }
+}
+
+#[test]
+fn forced_clusters_widen_at_the_right_margin_and_survive_a_mode_reset() {
+    let (mut t, _) = term(4,3);
+    t.force_graphemes(true);
+    t.feed("abc❤️x".as_bytes());
+    assert_eq!(t.row_text(0).0.trim_end(), "abc");
+    assert_eq!(t.row_text(1).0.trim_end(), "❤️x");
+    assert_eq!(t.cursor().col, 3);
+    t.feed("\x1b[?2027l\r🇫🇮".as_bytes());
+    assert_eq!(t.cursor().col, 2);
 }
 
 #[test]

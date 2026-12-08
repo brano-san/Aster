@@ -107,6 +107,8 @@ impl ProtectedOutput {
         }
     }
 
+    pub(crate) fn awaiting_echo(&self) -> bool { self.window.as_ref().is_some_and(|w| !w.idle(Instant::now())) }
+
     pub fn begin_echo(&mut self, value: &[u8]) {
         self.protect(value);
         let expires = Instant::now() + Duration::from_secs(60);

@@ -2,6 +2,7 @@ pub mod address;
 pub mod download;
 pub mod hex;
 pub mod input;
+mod line_editor;
 pub mod newline;
 pub mod prompt;
 pub mod quote;

@@ -114,6 +114,7 @@ impl App {
     }
 
     pub fn workspace_folder_found(&mut self, pane: PaneId, cwd: &str) {
+        self.tab_folder_found(pane, cwd);
         self.workspace_dirs.remove(&pane);
         for (info, tabs) in std::iter::once((&mut self.workspace_info, &self.tabs)).chain(self.workspaces.iter_mut().map(|w| (&mut w.info, &w.tabs))) {
             if info.root.is_none() && tabs.first().is_some_and(|t| t.root.contains(pane)) { info.root = Some(cwd.to_owned()); }
@@ -219,7 +220,7 @@ impl App {
     }
 
     pub(crate) fn close_window_if_no_tabs(&mut self) -> bool {
-        if self.config.terminal.close_window_with_last_tab && self.all_tabs().next().is_none() {
+        if self.pending_closes.is_empty() && self.config.terminal.close_window_with_last_tab && self.all_tabs().next().is_none() {
             self.push(Effect::Close);
             true
         } else {
@@ -299,7 +300,7 @@ impl App {
         }
     }
 
-    fn switch_workspace(&mut self, index: usize) {
+    pub(crate) fn switch_workspace(&mut self, index: usize) {
         if index < self.workspaces.len() {
             let mut target = self.workspaces.remove(index);
             target.info.last_used = visited_now();

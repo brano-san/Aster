@@ -16,6 +16,20 @@ pub struct VisibleLine {
     pub cells: Vec<(usize, usize)>,
 }
 
+pub struct LogicalCell {
+    pub private: bool,
+    pub bytes: Range<usize>,
+    pub row: i32,
+    pub columns: Range<usize>,
+}
+
+pub struct LogicalLine {
+    pub first: i32,
+    pub last: i32,
+    pub text: String,
+    pub cells: Vec<LogicalCell>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisibleHyperlink {
     pub uri: String,
@@ -43,6 +57,53 @@ pub struct MatchPreview {
 }
 
 impl Terminal {
+    pub fn logical_start(&self, mut row: i32) -> i32 {
+        let top = self.term.topmost_line().0;
+        let grid = self.term.grid();
+        while row > top && grid[Line(row - 1)][self.term.last_column()].flags.contains(Flags::WRAPLINE) { row -= 1; }
+        row
+    }
+
+    pub fn logical_line_at(&self, at: i32) -> Option<LogicalLine> {
+        use alacritty_terminal::term::cell::LineLength;
+        let (top, bottom) = self.buffer_lines();
+        if !(top..=bottom).contains(&at) { return None; }
+        let grid = self.term.grid();
+        let last = self.term.last_column();
+        let first = self.logical_start(at);
+        let mut result = LogicalLine { first, last: first, text: String::new(), cells: Vec::new() };
+        for row in first..=bottom {
+            let line = &grid[Line(row)];
+            for col in 0..line.line_length().0 {
+                let cell = &line[Column(col)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
+                let start = result.text.len();
+                if !crate::protected_output::masked(cell, &mut result.text) {
+                    result.text.push(cell.c);
+                    if let Some(extra) = cell.zerowidth() { result.text.extend(extra); }
+                }
+                let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+                result.cells.push(LogicalCell { private: cell.flags.contains(crate::protected_output::PRIVATE), bytes: start..result.text.len(), row, columns: col..col + width });
+            }
+            result.last = row;
+            if !line[last].flags.contains(Flags::WRAPLINE) { break; }
+        }
+        Some(result)
+    }
+
+    pub fn protected_buffer_text(&self) -> String {
+        if self.protected_output.is_none() { return self.buffer_text(); }
+        let (mut row, last) = self.buffer_lines();
+        let mut text = String::new();
+        while let Some(line) = self.logical_line_at(row) {
+            text.push_str(&line.text);
+            row = line.last + 1;
+            if row > last { break; }
+            text.push('\n');
+        }
+        text
+    }
+
     pub fn hyperlink_at(&self, line: usize, column: usize) -> Option<VisibleHyperlink> {
         if line >= self.size.rows || column >= self.size.cols { return None; }
         let cell = &self.term.grid()[self.viewport_point(line, column)];

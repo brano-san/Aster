@@ -50,9 +50,35 @@ float rounded_box(float2 p, float2 half_size, float r) {
     return length(max(q, 0)) + min(max(q.x, q.y), 0) - r;
 }
 
+float3 linear_rgb(float3 c) {
+    return lerp(c / 12.92, pow((c + 0.055) / 1.055, 2.4), step(0.04045, c));
+}
+
+float3 encoded_rgb(float3 c) {
+    return lerp(12.92 * c, 1.055 * pow(c, 1.0 / 2.4) - 0.055, step(0.0031308, c));
+}
+
+float4 terminal_glyph(PSIn i, float a) {
+    if (a <= 0.0 || a >= 1.0 || i.color.a <= 0.0) return i.color * a;
+    uint flags = (uint)i.params.y;
+    if ((flags & 4u) != 0u) a += 0.18 * a * (1.0 - a);
+    uint mode = flags & 3u;
+    if (mode == 0u) return i.color * (a * (text_contrast + 1.0) / (a * text_contrast + 1.0));
+    uint packed = (uint)i.params.x;
+    float3 bg = float3(packed & 255u, (packed >> 8u) & 255u, packed >> 16u) / 255.0;
+    float3 background = linear_rgb(bg);
+    float3 foreground = linear_rgb(saturate(i.color.rgb / i.color.a));
+    if (mode == 2u) a += 0.7 * dot(background - foreground, float3(0.2126, 0.7152, 0.0722)) * a * (1.0 - a);
+    float3 mixed = encoded_rgb(lerp(background, foreground, a));
+    float3 weights = max((mixed - bg) / max(1.0 - bg, 0.00001), (bg - mixed) / max(bg, 0.00001));
+    float alpha = saturate(max(a, max(weights.r, max(weights.g, weights.b))));
+    return float4(saturate(mixed - bg * (1.0 - alpha)), alpha) * i.color.a;
+}
+
 float4 ps_main(PSIn i) : SV_Target {
     float2 px = i.pos.xy;
     if (px.x < i.clip.x || px.y < i.clip.y || px.x >= i.clip.z || px.y >= i.clip.w) discard;
+    if (i.kind == 6) return terminal_glyph(i, atlas.Sample(samp, i.uv).a);
     if (i.kind == 1) {
         float a = atlas.Sample(samp, i.uv).a;
         float k = text_contrast;

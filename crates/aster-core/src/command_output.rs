@@ -25,7 +25,7 @@ impl App {
         if action == Action::CopyCommandText {
             let text = terminal.lock().marked_command_text(cursor);
             if let Some(text) = text {
-                self.push(Effect::SetClipboard(text));
+                self.push(Effect::SetClipboard(self.redact_output(text)));
             }
         } else if terminal.lock().select_marked_command(cursor, action == Action::SelectOutput) {
             self.dirty = true;
@@ -71,7 +71,7 @@ impl App {
         match output {
             Some(output) if !output.is_empty() => {
                 self.overlay = None;
-                self.push(Effect::SetClipboard(output));
+                self.push(Effect::SetClipboard(self.redact_output(output)));
                 self.dirty = true;
             }
             Some(_) => self.command_output_notice(t("No output")),

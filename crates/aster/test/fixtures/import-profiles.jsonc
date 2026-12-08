@@ -1,0 +1,12 @@
+{
+  // Preserve the text inside quoted fields.
+  "profiles": {"defaults":{"font":{"face":"Example Mono","size":13}}, "list":[
+    {"name":"Release","commandline":"\"D:\\Tools and Data\\shell.exe\" --login", "font":{"size":15},
+     "startingDirectory":"D:\\work", "colorScheme":"Night", "icon":"icon.png","hidden":true,"unmapped":1,},
+  ]},
+  "schemes":[{"name":"Night","background":"#050609","foreground":"#ebebeb","selectionBackground":"#224466","cursorColor":"#abcdef","brightPurple":"#aabbcc"}],
+  /* A command can also be referenced by id. */
+  "actions":[{"command":{"action":"splitPane","split":"down"},"id":"splitDown"},{"keys":"ctrl+shift+c","command":"copy"},],
+  "keybindings":[{"keys":"ctrl+alt+d","id":"splitDown"},{"keys":"ctrl+shift+h","command":"unknown"}],
+  "ignored":"https://example.test/a,}/*x*/",
+}

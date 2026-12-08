@@ -67,6 +67,9 @@ pub enum Action {
     CopyRemotePath,
     OpenLink,
     CopyLink,
+    CopySecret,
+    ToggleSecretMask,
+    InsertCorrection,
     ViewRemoteFile,
     SwitchMetaOption,
     RunMacro(usize),
@@ -163,10 +166,12 @@ pub enum Action {
     SerialBreak,
     FillPassword,
     TypeSecret,
+    ApplyEnvSet,
     NewAdminTab,
     DuplicateAsAdmin,
     ToggleLastTab,
     ReopenTab,
+    UndoClose,
     PaneResizeLeft,
     PaneResizeRight,
     PaneResizeUp,
@@ -187,6 +192,8 @@ pub enum Action {
     DebugLoadState,
     DebugCopyState,
     DebugSaveOutput,
+    StartLogging,
+    StopLogging,
     DebugRecordFixture,
     DebugSaveFixture,
     ExportBuffer,
@@ -201,6 +208,7 @@ pub enum Action {
     ToggleFloating,
     CopyMode,
     ImportColorSchemes,
+    ImportTerminalSettings,
     ExportColorSchemes,
     CycleLayout,
     ShowMatches,
@@ -227,6 +235,7 @@ pub enum Action {
     ClearRecentProfiles,
     MinimizeWindow,
     ToggleMaximize,
+    ToggleWindow,
     CloseWindow,
     Quit,
     OpenProfile(String),
@@ -255,6 +264,9 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::CopyRemotePath, "copy-remote-path", "Copy remote paths"),
     (Action::OpenLink, "open-link", "Open link"),
     (Action::CopyLink, "copy-link", "Copy link"),
+    (Action::CopySecret, "copy-secret", "Copy secret"),
+    (Action::InsertCorrection, "insert-correction", "Insert suggested correction"),
+    (Action::ToggleSecretMask, "toggle-secret-mask", "Toggle secret masking"),
     (Action::CopyCurrentPath, "copy-current-path", "Copy current folder"),
     (Action::SwitchMetaOption, "switch-meta-option", "Toggle Alt as Meta"),
     (Action::NewTab, "new-tab", "New tab"),
@@ -359,11 +371,13 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::SftpTransfers, "sftp-transfers", "SFTP transfers"),
     (Action::SerialSpeed, "serial-speed", "Change the serial port speed"),
     (Action::SerialBreak, "serial-break", "Send a break on the serial line"),
+    (Action::ApplyEnvSet, "apply-env-set", "Apply environment set…"),
     (Action::TypeSecret, "type-secret", "Type secret…"),
     (Action::FillPassword, "fill-password", "Type or save the password for this prompt"),
     (Action::NewAdminTab, "new-admin-tab", "New administrator tab"),
     (Action::DuplicateAsAdmin, "duplicate-as-admin", "Duplicate tab as administrator"),
     (Action::ToggleLastTab, "toggle-last-tab", "Switch to the last used tab"),
+    (Action::UndoClose, "undo-close", "Undo close"),
     (Action::ReopenTab, "reopen-tab", "Reopen closed tab"),
     (Action::PaneResizeLeft, "pane-resize-left", "Move the pane divider to the left"),
     (Action::PaneResizeRight, "pane-resize-right", "Move the pane divider to the right"),
@@ -384,6 +398,8 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::DebugPasteState, "debug-paste-state", "Replay fixture from clipboard"),
     (Action::DebugLoadState, "debug-load-state", "Replay fixture from file"),
     (Action::DebugCopyState, "debug-copy-state", "Copy the terminal state for a bug report"),
+    (Action::StartLogging, "start-logging", "Start session logging"),
+    (Action::StopLogging, "stop-logging", "Stop session logging"),
     (Action::DebugSaveOutput, "debug-save-output", "Save the raw output of the session"),
     (Action::DebugRecordFixture, "debug-record-fixture", "Open a tab to record a terminal fixture"),
     (Action::DebugSaveFixture, "debug-save-fixture", "Save the terminal replay fixture"),
@@ -398,6 +414,7 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::NewPrivateTab, "new-private-tab", "New private tab"),
     (Action::ToggleFloating, "toggle-floating-pane", "Show or hide the floating pane"),
     (Action::CopyMode, "copy-mode", "Select with the keyboard"),
+    (Action::ImportTerminalSettings, "import-terminal-settings", "Import terminal settings"),
     (Action::ImportColorSchemes, "import-color-schemes", "Import color schemes from the schemes folder"),
     (Action::ExportColorSchemes, "export-color-schemes", "Export custom color schemes"),
     (Action::CycleLayout, "cycle-layout", "Next pane layout"),
@@ -428,6 +445,7 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::ManageProfiles, "manage-profiles", "Manage profiles"),
     (Action::ClearRecentProfiles, "clear-recent-profiles", "Clear recent profiles"),
     (Action::MinimizeWindow, "minimize-window", "Minimize window"),
+    (Action::ToggleWindow, "toggle-window", "Show or hide window"),
     (Action::ToggleMaximize, "toggle-maximize", "Maximize or restore window"),
     (Action::CloseWindow, "close-window", "Close window"),
     (Action::Quit, "quit", "Quit"),
@@ -440,7 +458,7 @@ impl Action {
         use Action::*;
         matches!(
             self,
-            Tab(_) | SettingsTab(_) | NextTab | PreviousTab | NextMruTab | PreviousMruTab | MoveTabLeft | MoveTabRight | NewTab | NewWindow | NewAdminTab | CloseTab | PinTab | ReopenTab | ToggleLastTab | ProfileSelector | CommandSelector | TabSwitcher | ToggleChrome | ToggleFullscreen | ToggleTabBar | ToggleProfileSidebar | SelectColorScheme | OpenProfile(_) | SelectProfileSection(_) | SelectProfileGroup(_) | ManageProfiles | ClearRecentProfiles | MinimizeWindow | ToggleMaximize | CloseWindow | Quit
+            Tab(_) | SettingsTab(_) | NextTab | PreviousTab | NextMruTab | PreviousMruTab | MoveTabLeft | MoveTabRight | NewTab | NewWindow | NewAdminTab | CloseTab | PinTab | ReopenTab | UndoClose | ToggleLastTab | ProfileSelector | CommandSelector | TabSwitcher | ToggleChrome | ToggleFullscreen | ToggleTabBar | ToggleProfileSidebar | SelectColorScheme | OpenProfile(_) | SelectProfileSection(_) | SelectProfileGroup(_) | ManageProfiles | ClearRecentProfiles | MinimizeWindow | ToggleMaximize | ToggleWindow | CloseWindow | Quit
         )
     }
 
@@ -516,6 +534,10 @@ impl Action {
         if let Self::Extension { command, .. } = self { return name.unwrap_or(command).to_owned(); }
         let template = self.label_template();
         if template.contains("{n}") { template.replace("{n}", &self.label_argument(name, false)) } else { template.to_owned() }
+    }
+
+    pub fn named(id: &str) -> Option<Action> {
+        named_by_id(id).cloned()
     }
 
     pub fn from_id(id: &str) -> Option<Action> {
@@ -702,6 +724,7 @@ fn defaults_for(windows: bool) -> Vec<(Action, &'static [&'static str])> {
         (NewTab, &["Ctrl-Shift-T"]),
         (NewWindow, &["Ctrl-Shift-N"]),
         (CloseTab, &["Ctrl-Shift-W"]),
+        (UndoClose, &["Ctrl-Shift-Z"]),
         (NextTab, &["Ctrl-Shift-Right", "Ctrl-Tab"]),
         (PreviousTab, &["Ctrl-Shift-Left", "Ctrl-Shift-Tab"]),
         (MoveTabLeft, &["Ctrl-Shift-PageUp"]),

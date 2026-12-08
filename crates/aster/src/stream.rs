@@ -1,7 +1,7 @@
 use aster_core::profile::Stream;
 use aster_platform::Spawned;
 use aster_proto::stream::{Incoming, Outgoing};
-use crossbeam_channel::{select, unbounded, Receiver, Sender};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
@@ -11,16 +11,18 @@ type Line =Arc<Mutex<Box<dyn Write + Send>>>;
 
 struct Keys {
     line: Line,
-    outgoing: Outgoing,
-    echo: Sender<Vec<u8>>,
+    outgoing: Arc<Mutex<Outgoing>>,
+    display: Sender<Option<Vec<u8>>>,
 }
 
 impl Write for Keys {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let processed = self.outgoing.feed(buf);
-        if !processed.echo.is_empty() {
-            let _ = self.echo.send(processed.echo);
-        }
+        let processed = {
+            let mut outgoing = self.outgoing.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+            let mut processed = outgoing.feed(buf);
+            if !processed.echo.is_empty() { let _ = self.display.send(Some(std::mem::take(&mut processed.echo))); }
+            processed
+        };
         if !processed.send.is_empty() {
             let mut line = self.line.lock().map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
             line.write_all(&processed.send)?;
@@ -35,33 +37,17 @@ impl Write for Keys {
 }
 
 struct Shown {
-    data: Receiver<Vec<u8>>,
-    echo: Option<Receiver<Vec<u8>>>,
+    data: Receiver<Option<Vec<u8>>>,
     buf: Vec<u8>,
     at: usize,
     drained: Option<Sender<()>>,
 }
 
-impl Shown {
-    fn next(&mut self) -> Option<Vec<u8>> {
-        let Some(echo) = &self.echo else { return self.data.recv().ok() };
-        select! {
-            recv(self.data) -> bytes => bytes.ok(),
-            recv(echo) -> bytes => match bytes {
-                Ok(bytes) => Some(bytes),
-                Err(_) => {
-                    self.echo = None;
-                    self.data.recv().ok()
-                }
-            },
-        }
-    }
-}
-
 impl Read for Shown {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.drained.is_none() || out.is_empty() { return Ok(0); }
         while self.at >= self.buf.len() {
-            match self.next() {
+            match self.data.recv().ok().flatten() {
                 Some(bytes) => {
                     self.buf = bytes;
                     self.at = 0;
@@ -87,6 +73,18 @@ fn send_reply(line: &Line, reply: &[u8]) -> bool {
     line.write_all(reply).and_then(|()| line.flush()).is_ok()
 }
 
+fn local_timestamp(received: std::time::SystemTime) -> [u16; 4] {
+    use aster_platform::Platform;
+    #[cfg(windows)]
+    use aster_platform_windows::Windows as Native;
+    #[cfg(target_os = "linux")]
+    use aster_platform_linux::Linux as Native;
+    let time = received.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let seconds = time.as_secs();
+    let [h, m, s] = Native::local_hms(seconds).unwrap_or([(seconds / 3600 % 24) as u16, (seconds / 60 % 60) as u16, (seconds % 60) as u16]);
+    [h, m, s, time.subsec_millis() as u16]
+}
+
 pub fn wrap(spawned: Spawned, stream: Option<&Stream>) -> Spawned {
     wrap_with_drain(spawned, stream, Some(DRAIN))
 }
@@ -100,13 +98,18 @@ pub fn wrap_with_drain(spawned: Spawned, stream: Option<&Stream>, timeout: Optio
     let line: Line = Arc::new(Mutex::new(writer));
     let raw: Line = raw.map_or_else(|| line.clone(), |raw| Arc::new(Mutex::new(raw)));
     let (data_tx, data) = unbounded();
-    let (echo_tx, echo) = unbounded();
+    let outgoing = Arc::new(Mutex::new(Outgoing::new(&options)));
+    let prompt = outgoing.lock().unwrap().prompt();
+    if !prompt.is_empty() { let _ = data_tx.send(Some(prompt)); }
     let (mut incoming, error) = Incoming::new(&options);
     if let Some(error) = error {
-        let _ = data_tx.send(format!("\x1b[31mLogin script: {error}\x1b[0m\r\n").into_bytes());
+        let _ = data_tx.send(Some(format!("\x1b[31mLogin script: {error}\x1b[0m\r\n").into_bytes()));
     }
     let replies = raw.clone();
-    let started = std::thread::Builder::new().name("aster-stream".into()).spawn(move || {
+    let timestamps = options.timestamps;
+    let display = data_tx.clone();
+    let input = outgoing.clone();
+    let receive = move || {
         if !send_reply(&replies, &incoming.start()) {
             return;
         }
@@ -116,23 +119,34 @@ pub fn wrap_with_drain(spawned: Spawned, stream: Option<&Stream>, timeout: Optio
                 Ok(0) | Err(_) => return,
                 Ok(n) => n,
             };
-            let received = incoming.feed(&buf[..n]);
-            if !received.display.is_empty() && data_tx.send(received.display).is_err() {
-                return;
+            let received = if timestamps {
+                let received_at = std::time::SystemTime::now();
+                incoming.feed_timed(&buf[..n], || local_timestamp(received_at))
+            } else { incoming.feed(&buf[..n]) };
+            if !received.display.is_empty() {
+                let mut editor = input.lock().unwrap();
+                if data_tx.send(Some(editor.device_output(received.display))).is_err() { return; }
             }
             if !send_reply(&replies, &received.reply) {
                 return;
             }
         }
+    };
+    let end = display.clone();
+    let started = std::thread::Builder::new().name("aster-stream".into()).spawn(move || {
+        let mut receive = receive;
+        receive();
+        let _ = end.send(None);
     });
     if let Err(error) = started {
+        let _ = display.send(None);
         tracing::error!("stream thread: {error}");
     }
     let (drained, finished) = crossbeam_channel::bounded::<()>(0);
     Spawned {
         pty,
-        reader: Box::new(Shown { data, echo: Some(echo), buf: Vec::new(), at: 0, drained: Some(drained) }),
-        writer: Box::new(Keys { line, outgoing: Outgoing::new(&options), echo: echo_tx }),
+        reader: Box::new(Shown { data, buf: Vec::new(), at: 0, drained: Some(drained) }),
+        writer: Box::new(Keys { line, outgoing, display }),
         raw: Some(Box::new(Locked(raw))),
         wait: Box::new(move || {
             let code = wait();

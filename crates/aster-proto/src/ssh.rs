@@ -152,6 +152,7 @@ pub struct HostKeyAnswer {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SshEvent {
+    ConnectedHost(String),
     RemoteShell(crate::remote_shell::Report),
     HostKey(HostKeyPrompt),
     Challenge(InteractiveChallenge),

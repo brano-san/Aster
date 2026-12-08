@@ -55,6 +55,7 @@ pub mod kind {
     pub const SHADOW: u32 = 3;
     pub const UNDERCURL: u32 = 4;
     pub const TILED_IMAGE: u32 = 5;
+    pub const TERMINAL_GLYPH: u32 = 6;
 }
 
 #[repr(C)]
@@ -169,7 +170,7 @@ impl DrawList {
         for i in &mut self.instances[range] {
             let [x, y, w, h] = i.rect;
             i.rect = [scale(x, center.0), scale(y, center.1), w * k, h * k];
-            i.radius *= k;
+            if i.kind != kind::TERMINAL_GLYPH { i.radius *= k; }
             i.color = times_alpha(i.color, t);
         }
     }
@@ -202,8 +203,10 @@ impl DrawList {
             let [l, t, r, b] = instance.clip;
             instance.clip = [(x + l * scale).max(bounds.x), (y + t * scale).max(bounds.y),
                 (x + r * scale).min(bounds.right()), (y + b * scale).min(bounds.bottom())];
-            instance.radius *= scale;
-            instance.border *= scale;
+            if instance.kind != kind::TERMINAL_GLYPH {
+                instance.radius *= scale;
+                instance.border *= scale;
+            }
         }
     }
 

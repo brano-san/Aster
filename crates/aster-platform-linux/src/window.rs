@@ -41,6 +41,7 @@ enum Command {
     Open(WindowOptions),
     Close(WindowId),
     Paste(WindowId, Option<PasteTarget>),
+    TerminalClipboard(bool, aster_platform::ClipboardReceiver),
     Copy(String, Option<String>),
     PastePrimary(WindowId, PasteTarget),
     CopyPrimary(String),
@@ -66,6 +67,8 @@ fn primary_selection(el: &dyn ActiveEventLoop) -> Option<&dyn winit::event_loop:
 type Commands = Rc<RefCell<Vec<Command>>>;
 
 pub struct LinuxWindow {
+    shortcut: RefCell<Option<crate::global_shortcut::Shortcut>>,
+    hotkey_tx: mpsc::Sender<WindowId>,
     frame: Cell<WindowFrame>,
     id: WindowId,
     raw: Arc<dyn winit::window::Window>,
@@ -85,6 +88,10 @@ pub struct LinuxWindow {
     position: Cell<Option<(i32, i32)>>,
     translucent: bool,
     blur_requested: Cell<bool>,
+}
+
+impl Drop for LinuxWindow {
+    fn drop(&mut self) { crate::launcher_progress::set(self.id, None); }
 }
 
 impl LinuxWindow {
@@ -257,6 +264,11 @@ impl Window for LinuxWindow {
         None
     }
 
+    fn terminal_clipboard(&self, images: bool, receive: aster_platform::ClipboardReceiver) -> std::io::Result<()> {
+        self.commands.borrow_mut().push(Command::TerminalClipboard(images, receive));
+        Ok(())
+    }
+
     fn set_clipboard_text(&self, text: &str) {
         if !text.is_empty() {
             self.commands.borrow_mut().push(Command::Copy(text.to_owned(), None));
@@ -354,11 +366,16 @@ impl Window for LinuxWindow {
         true
     }
 
-    fn set_global_hotkey(&self, _key: Option<(Key, Mods)>) -> bool {
-        false
+    fn set_global_hotkey(&self, key: Option<(Key, Mods)>) -> bool {
+        let tx = self.hotkey_tx.clone();
+        let wake = self.notification_waker.clone();
+        let id = self.id;
+        crate::global_shortcut::Shortcut::set(&mut self.shortcut.borrow_mut(), key, move || {
+            if tx.send(id).is_ok() { wake.wake(); }
+        })
     }
 
-    fn set_progress(&self, _progress: Option<aster_core::app::Progress>) {}
+    fn set_progress(&self, progress: Option<aster_core::app::Progress>) { crate::launcher_progress::set(self.id, progress); }
 }
 
 fn cursor(icon: CursorIcon) -> WinitCursor {
@@ -619,6 +636,8 @@ impl WindowSystem for LinuxWindows {
             (Vec::new(), Some(WindowOptions { visible: true, ..first }))
         };
         let commands = Rc::new(RefCell::new(commands));
+        crate::global_shortcut::probe();
+        let (hotkey_tx, hotkeys) = mpsc::channel();
         let (notification_tx, notification_events) = mpsc::channel();
         let (animation_tx, animation_result) = mpsc::channel();
         let waker = self.waker();
@@ -641,7 +660,7 @@ impl WindowSystem for LinuxWindows {
             ready.store(true, Ordering::Release);
             ready_waker.wake();
         }));
-        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, notification_tx, notification_events, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, pastes: HashMap::new(), drags: HashMap::new(), drag_fetches: HashMap::new(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
+        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, hotkey_tx, hotkeys, notification_tx, notification_events, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, terminal_pastes: HashMap::new(), pastes: HashMap::new(), drags: HashMap::new(), drag_fetches: HashMap::new(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
         self.event_loop.run_app_on_demand(&mut app).map_err(|e| PlatformError::new(-1, format!("event loop: {e}")))?;
         app.error.map_or(Ok(()), Err)
     }
@@ -654,6 +673,8 @@ struct Node {
 }
 
 struct Loop<H> {
+    hotkey_tx: mpsc::Sender<WindowId>,
+    hotkeys: mpsc::Receiver<WindowId>,
     handler: H,
     nodes: Vec<Node>,
     commands: Commands,
@@ -668,6 +689,7 @@ struct Loop<H> {
     system_animations: bool,
     monitors: Vec<Monitor>,
     next_monitor_scan: Option<Instant>,
+    terminal_pastes: HashMap<AsyncRequestSerial, (bool, aster_platform::ClipboardReceiver)>,
     pastes: HashMap<AsyncRequestSerial, (WindowId, Option<PasteTarget>)>,
     drags: HashMap<winit::data_transfer::DataTransferId, FileDrag>,
     drag_fetches: HashMap<AsyncRequestSerial, winit::data_transfer::DataTransferId>,
@@ -789,6 +811,18 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                 match command {
                     Command::Open(opts) => self.open(el, opts),
                     Command::Close(id) => self.close(id),
+                    Command::TerminalClipboard(images, receive) => {
+                        if let Ok(Some(id)) = el.clipboard() {
+                            let png = TypeHint::Image { extension_hint: Some("png") };
+                            if let Some((serial, image)) = [(TypeHint::Plaintext, false), (png, true)].into_iter()
+                                .filter(|(_, image)| images || !image)
+                                .find_map(|(hint, image)| el.fetch_data_transfer(id, &hint).ok().map(|serial| (serial, image))) {
+                                self.terminal_pastes.insert(serial, (image, receive));
+                                continue;
+                            }
+                        }
+                        if !images { receive(Ok(aster_platform::ClipboardData::Text(String::new()))); }
+                    }
                     Command::Paste(window, input) => {
                         if let Ok(Some(id)) = el.clipboard() {
                             match el.fetch_data_transfer(id, &TypeHint::Plaintext) {
@@ -889,6 +923,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             scale: Cell::new(raw.scale_factor() as f32),
             raw,
             commands: self.commands.clone(),
+            shortcut: Default::default(), hotkey_tx: self.hotkey_tx.clone(),
             notification_tx: self.notification_tx.clone(),
             notification_waker: self.notification_waker.clone(),
             accessibility: self.accessibility.clone(),
@@ -1069,6 +1104,9 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
         if self.waiting.is_some() && self.handler.background_woken() {
             self.commands.borrow_mut().extend(self.waiting.take().map(Command::Open));
         }
+        for window in self.hotkeys.try_iter() {
+            if let Some(node) = self.nodes.iter().find(|n| n.window.id == window) { self.handler.event(&node.window, Event::GlobalHotkey); }
+        }
         for (window, event) in self.notification_events.try_iter() {
             if let Some(node) = self.nodes.iter().find(|node| node.window.id == window) {
                 self.handler.event(&node.window, event);
@@ -1099,7 +1137,22 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
             return;
         }
         if let WindowEvent::DataTransferReceived { serial, value, .. } = event {
-            if let Some((window, input)) = self.pastes.remove(&serial) {
+            if let Some((image, receive)) = self.terminal_pastes.remove(&serial) {
+                let job = std::thread::Builder::new().name("aster-clipboard".into()).spawn(move || {
+                    use aster_platform::{ClipboardData, MAX_CLIPBOARD_IMAGE};
+                    use std::io::Read;
+                    let data = if image {
+                        value.try_read().ok_or_else(|| std::io::Error::other("clipboard image is unreadable")).and_then(|reader| {
+                            let mut bytes = Vec::new();
+                            reader.take(MAX_CLIPBOARD_IMAGE as u64 + 1).read_to_end(&mut bytes)?;
+                            if bytes.len() > MAX_CLIPBOARD_IMAGE { return Err(std::io::Error::other("clipboard image exceeds size limit")); }
+                            Ok(ClipboardData::Png(bytes))
+                        })
+                    } else { value.try_as_string().map(ClipboardData::Text) };
+                    receive(data);
+                });
+                if let Err(e) = job { tracing::warn!("cannot read clipboard: {e}"); }
+            } else if let Some((window, input)) = self.pastes.remove(&serial) {
                 if let Some(node) = self.nodes.iter().find(|n| n.window.id == window) {
                     match value.try_as_string() {
                         Ok(text) => self.handler.event(&node.window, match input {

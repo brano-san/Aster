@@ -7,6 +7,7 @@ use std::ops::Range;
 pub(crate) enum Invocation {
     Paste { text: String, run: bool },
     Macro(Vec<crate::macros::MacroStep>),
+    Layout(Box<crate::layout_start::Request>),
 }
 
 fn placeholders(text: &str) -> impl Iterator<Item = (Range<usize>, &str, &str)> {
@@ -34,7 +35,11 @@ pub(crate) struct Form {
 
 impl Form {
     fn new(pane: Option<PaneId>, invocation: Invocation) -> Self {
-        let texts = match &invocation { Invocation::Paste { text, .. } => vec![text.as_str()], Invocation::Macro(steps) => steps.iter().map(crate::macros::MacroStep::text).collect() };
+        if let Invocation::Layout(request) = &invocation {
+            let fields = request.fields();
+            return Self { pane, invocation, fields, active: 0 };
+        }
+        let texts = match &invocation { Invocation::Layout(_) => unreachable!(), Invocation::Paste { text, .. } => vec![text.as_str()], Invocation::Macro(steps) => steps.iter().map(crate::macros::MacroStep::text).collect() };
         let mut fields = Vec::new();
         for (_, name, default) in texts.iter().flat_map(|text| placeholders(text)) {
             if !fields.iter().any(|(n, _)| n == name) { fields.push((name.to_owned(), default.to_owned())); }
@@ -65,6 +70,7 @@ impl Form {
     fn execute(self, app: &mut App) {
         if app.focused_pane() != self.pane { return; }
         match &self.invocation {
+            Invocation::Layout(request) => app.submit_layout(request.as_ref().clone(), self.fields.into_iter().collect()),
             Invocation::Paste { text, run } => app.paste_snippet_text(&self.expand(text), *run),
             Invocation::Macro(steps) => app.run_macro_steps(steps.iter().map(|s| s.substitute(|text| self.expand(text))).collect()),
         }

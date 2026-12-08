@@ -133,6 +133,7 @@ fn view_resolves_paths_at_the_calling_instance() {
 #[test]
 fn pane_recent_and_quick_connect_arguments_round_trip() {
     assert_eq!(parsed(&["pane", "list"]), Parsed::Query(Query::PaneList));
+    assert_eq!(parsed(&["pane", "list", "--json"]), Parsed::Query(Query::PaneListJson));
     for (id, window) in [("2:9", Some(2)), ("9", None)] {
         let query = Query::PaneText { window, pane: 9, lines: Some(5) };
         assert_eq!(parsed(&["pane", "text", id, "--lines", "5"]), Parsed::Query(query.clone()));
@@ -156,4 +157,30 @@ fn task_pause_is_parsed_before_the_command_and_survives_ipc() {
     let request = Request { command, cwd: Some("/work".into()) };
     assert_eq!(Request::decode(&request.encode()), Some(request));
     assert!(matches!(parsed(&["run", "--pause", "--"]), Parsed::Error(_)));
+}
+
+#[test]
+fn control_commands_validate_targets_flags_actions_and_round_trip_on_the_wire() {
+    use crate::cli_control::{Control, Target};
+    let t = Target { window: Some(3), id: 8 };
+    let cases = [
+        (args(&["pane","send","3:8","--enter","--force","--","two words","--enter"]), Control::Send { target: t.clone(), text:"two words --enter".into(), enter:true, force:true }),
+        (args(&["pane","focus","3:8"]), Control::Focus { target:t.clone() }),
+        (args(&["pane","close","3:8"]), Control::Close { target:t.clone() }),
+        (args(&["pane","split","3:8","--down","--profile","Build","--","task","a b"]), Control::Split { target:t.clone(), down:true, profile:Some("Build".into()), command:args(&["task","a b"]) }),
+        (args(&["pane","split","3:8","--right"]), Control::Split { target:t.clone(), down:false, profile:None, command:vec![] }),
+        (args(&["tab","color","3:8","none"]), Control::Color { target:t.clone(), color:None }),
+        (args(&["tab","color","3:8","#a0FE58"]), Control::Color { target:t.clone(), color:Some("#a0FE58".into()) }),
+        (args(&["tab","rename","3:8","Two","words"]), Control::Rename { target:t, title:"Two words".into() }),
+        (args(&["action","toggle-window"]), Control::Action { id:"toggle-window".into() }),
+    ];
+    for (argv, op) in cases {
+        let q = Query::Control(op);
+        assert_eq!(parse(&argv,None), Parsed::Query(q.clone()));
+        assert_eq!(serde_json::from_str::<Query>(&serde_json::to_string(&q).unwrap()).unwrap(), q);
+    }
+    for argv in [args(&["action","unknown"]), args(&["action","profile.example"]), args(&["pane","focus","x"]),
+        args(&["pane","split","1","--right","--down"]), args(&["tab","color","0","red"]), args(&["pane","split","2","--profile"])] {
+        assert!(matches!(parse(&argv,None), Parsed::Error(_)));
+    }
 }

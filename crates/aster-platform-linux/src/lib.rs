@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 mod accessibility;
+mod graphics_file;
 mod animations;
 mod autostart;
 mod child_env;
@@ -9,9 +10,11 @@ mod dns;
 mod explorer;
 mod fonts;
 mod gl;
+pub mod global_shortcut;
 pub mod config_lock;
 mod instance;
 mod keyboard_locks;
+mod launcher_progress;
 mod wayland_locks;
 mod monitors;
 mod notifications;
@@ -46,6 +49,8 @@ impl Platform for Linux {
     type Windows = LinuxWindows;
     type Renderer = LinuxRenderer;
     type Text = LinuxText;
+
+    fn read_graphics_file(path: &std::path::Path, remove: bool, limit: usize) -> std::io::Result<Vec<u8>> { graphics_file::load(path, remove, limit) }
 
     fn text() -> Result<LinuxText, PlatformError> {
         Ok(LinuxText::new())

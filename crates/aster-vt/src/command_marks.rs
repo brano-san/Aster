@@ -537,6 +537,15 @@ impl Terminal {
         self.marks.commands.get(&id)
     }
 
+    pub fn failed_command_context(&self) -> Option<(String, String)> {
+        let id = self.marks.last_id;
+        let command = self.command(id)?;
+        if self.private_input() || command.status.unwrap_or(0) == 0 { return None; }
+        let (mut start, end) = self.command_bounds(id)?;
+        if end.line.0 - start.line.0 > 24 { start = Point::new(Line(end.line.0 - 24), Column(0)); }
+        Some((command.command.clone(), range_text(&self.term, start, end, 4096)))
+    }
+
     pub fn record_completed_commands(&mut self, enabled: bool) { self.marks.record_commands = enabled; }
 
     pub fn command_timing(&self, id: u64) -> Option<&CommandTiming> { Some(&self.command(id)?.timing) }

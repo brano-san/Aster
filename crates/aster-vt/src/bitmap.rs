@@ -20,7 +20,7 @@ impl<R: Seek> Seek for Input<'_, R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> { self.0.seek(pos) }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bitmap {
     pub source_size: [u32; 2],
     pub size: [u32; 2],

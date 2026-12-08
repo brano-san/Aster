@@ -48,6 +48,7 @@ socket = "telnet://switch.lan:23"
 [profiles.stream]
 input = "line"
 output = "hex"
+timestamps = true
 newlines-in = "implicit-cr"
 newlines-out = "crlf"
 backspace = "ctrl-?"
@@ -66,6 +67,7 @@ regex = true
     let options = stream.options();
     assert_eq!(options.input, aster_proto::input::InputMode::Readline);
     assert!(options.hex_output);
+    assert!(options.timestamps);
     assert_eq!(options.newlines_in, aster_proto::newline::Newlines::ImplicitCr);
     assert_eq!(options.newlines_out, aster_proto::newline::Newlines::CrLf);
     assert_eq!(options.backspace, aster_proto::input::Backspace::CtrlQuestion);

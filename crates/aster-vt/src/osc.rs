@@ -13,9 +13,12 @@ enum State {
     Osc,
     OscEscape,
     SchemeQuery(usize),
+    Version(bool),
+    Dcs,
+    DcsEscape,
 }
 
-pub(crate) enum Sequence<'a> { Osc(&'a [u8]), SchemeQuery }
+pub(crate) enum Sequence<'a> { Osc(&'a [u8]), SchemeQuery, Version, Capabilities(&'a [u8]) }
 
 const MAX: usize = 4096;
 
@@ -47,6 +50,25 @@ impl Sniffer {
                 (State::Escape, 0x1b) => State::Escape,
                 (State::Escape, b'[') => State::SchemeQuery(0),
                 (State::SchemeQuery(_), 0x1b) => State::Escape,
+                (State::SchemeQuery(0), b'>') => State::Version(false),
+                (State::Version(false), b'0') => State::Version(true),
+                (State::Version(_), b'q') => { found(index + 1, Sequence::Version); State::Ground }
+                (State::Version(_), 0x1b) => State::Escape,
+                (State::Version(_), _) => State::Ground,
+                (State::Escape, b'P') => { self.buf.clear(); State::Dcs }
+                (State::Dcs, 0x1b) => State::DcsEscape,
+                (State::Dcs, 0x18 | 0x1a) => State::Ground,
+                (State::Dcs, _) => {
+                    if self.buf.len() <= MAX { self.buf.push(b); }
+                    State::Dcs
+                }
+                (State::DcsEscape, b'\\') => {
+                    if let Some(names) = self.buf.strip_prefix(b"+q").filter(|_| self.buf.len() <= MAX) {
+                        found(index + 1, Sequence::Capabilities(names));
+                    }
+                    State::Ground
+                }
+                (State::DcsEscape, _) => State::Ground,
                 (State::SchemeQuery(n), b) if b == b"?996n"[n] => {
                     if n == 4 { found(index + 1, Sequence::SchemeQuery); State::Ground } else { State::SchemeQuery(n + 1) }
                 }
@@ -61,6 +83,9 @@ impl Sniffer {
                 (State::Osc, _) => {
                     if self.buf.len() < self.limit {
                         self.buf.push(b);
+                        if self.buf.len() == MAX && self.buf.starts_with(b"1337;SetUserVar=") {
+                            self.limit = USER_VAR_LIMIT + 1;
+                        }
                         if self.buf.len() == MAX && (self.buf.starts_with(b"9;") || self.buf.starts_with(b"777;notify;") || self.buf.starts_with(b"99;")) {
                             let header = self.buf.iter().enumerate().filter(|(_, byte)| **byte == b';').nth(1).map_or(0, |(i, _)| i + 1);
                             self.limit = 16384 + header;
@@ -117,7 +142,7 @@ fn saved_command(field: &[u8], meta: Option<&[u8]>) -> Option<(u64, String, crat
     Some((id, command, timing))
 }
 
-fn decode_hex(hex: &str) -> Option<String> {
+pub(crate) fn decode_hex(hex: &str) -> Option<String> {
     if !hex.len().is_multiple_of(2) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
@@ -132,7 +157,7 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(v) = std::str::from_utf8(&bytes[i+1..i+3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -142,6 +167,20 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+const USER_VAR_LIMIT: usize = b"1337;SetUserVar=".len() + 128 + 1 + 5464;
+
+pub(crate) fn user_var(payload: &[u8]) -> Option<(&str, String)> {
+    let args = payload.strip_prefix(b"1337;SetUserVar=")?;
+    if payload.len() > USER_VAR_LIMIT { return None; }
+    let split = args.iter().position(|&b| b == b'=')?;
+    let name = std::str::from_utf8(&args[..split]).ok()?;
+    let encoded = &args[split+1..];
+    if name.is_empty() || name.len() > 128 || name.contains(char::is_control) || encoded.len() > 5464 { return None; }
+    let bytes = crate::graphics::base64(encoded, &std::sync::atomic::AtomicBool::new(false))?;
+    if bytes.len() > 4096 { return None; }
+    Some((name, String::from_utf8(bytes).ok()?))
 }
 
 pub fn cwd(payload: &[u8]) -> Option<String> {

@@ -382,8 +382,7 @@ impl App {
 
     pub(crate) fn insert_profile_tab(&mut self, profile: crate::profile::Profile, cwd: Option<String>) {
         let title = profile.layout.as_ref().map(|_| profile.name.clone());
-        let Some(root) = self.profile_tree(profile, cwd) else { return };
-        let focus = root.panes()[0];
+        let Some((root, focus)) = self.profile_tree(profile, cwd, None) else { return };
         self.set_first_workspace_folder(focus);
         let mut tab = crate::app::Tab::new(root, focus);
         tab.title = title;

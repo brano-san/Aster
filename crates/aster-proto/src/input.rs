@@ -147,7 +147,7 @@ impl InputProcessor {
     }
 }
 
-fn parse_hex(line: &str) -> Option<Vec<u8>> {
+pub(crate) fn parse_hex(line: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     for token in line.split(' ').filter(|token| !token.is_empty()) {
         let digits = token

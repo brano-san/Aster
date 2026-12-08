@@ -259,7 +259,7 @@ impl<B: TextBackend> Gfx<B> {
         let size = self.atlas.size() as f32;
         let mut last = None;
         for i in instances {
-            if matches!(i.kind, kind::GLYPH | kind::IMAGE | kind::TILED_IMAGE) && last != Some(i.uv[1]) {
+            if matches!(i.kind, kind::GLYPH | kind::TERMINAL_GLYPH | kind::IMAGE | kind::TILED_IMAGE) && last != Some(i.uv[1]) {
                 last = Some(i.uv[1]);
                 self.atlas.retain_row((i.uv[1] * size).round() as u32);
             }
@@ -427,7 +427,7 @@ impl<B: TextBackend> Gfx<B> {
         self.images.insert(key, Image { w, h, rgba, slot: None });
     }
 
-    pub fn streamed_image(&mut self, key: u64, size: [u32;2], rgba: &[u8], rect: Rect) {
+    pub fn streamed_image(&mut self, key: u64, size: [u32;2], rgba: &[u8], rect: Rect, crop: [f32;4]) {
         let slot = if let Some(slot) = self.images.get(&key).and_then(|image| image.slot) {
             self.atlas.touch(slot);
             slot
@@ -439,7 +439,11 @@ impl<B: TextBackend> Gfx<B> {
             self.images.insert(key, Image { w,h,rgba: Vec::new(),slot: Some(slot) });
             slot
         };
-        self.dl.image(rect,uv(slot,self.atlas.size()),255);
+        let [x,y,right,bottom] = uv(slot,self.atlas.size());
+        let half = 0.5 / self.atlas.size() as f32;
+        let (w,h) = (right-x-2.0*half,bottom-y-2.0*half);
+        let (x,y) = (x+half,y+half);
+        self.dl.image(rect,[x+w*crop[0], y+h*crop[1], x+w*crop[2], y+h*crop[3]],255);
     }
 
     pub fn image(&mut self, key: u64, r: Rect) -> bool {

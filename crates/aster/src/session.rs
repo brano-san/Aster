@@ -151,14 +151,14 @@ impl RawOutput {
 pub enum OutputFile {
     Raw(Vec<u8>),
     Buffer(String),
-    Archived(String, aster_vt::archive::Snapshot),
+    Archived(String, aster_vt::archive::Snapshot, Option<Arc<aster_core::secret_mask::Patterns>>),
     State(String),
     Fixture(Vec<u8>),
 }
 
 impl OutputFile {
-    pub fn buffer(text: String, archive: aster_vt::archive::Snapshot) -> Self {
-        if archive.is_empty() { Self::Buffer(text) } else { Self::Archived(text, archive) }
+    pub fn buffer(text: String, archive: aster_vt::archive::Snapshot, patterns: Option<Arc<aster_core::secret_mask::Patterns>>) -> Self {
+        if archive.is_empty() && patterns.is_none() { Self::Buffer(text) } else { Self::Archived(text, archive, patterns) }
     }
     pub fn save(self, pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake) {
         save_output(pane, downloads, terminal, wake, move || Ok(self));
@@ -168,7 +168,7 @@ impl OutputFile {
         let (name, extension, bytes) = match self {
             Self::Raw(bytes) => ("output", "bin", bytes.as_slice()),
             Self::State(text) => ("state", "txt", text.as_bytes()),
-            Self::Archived(text, _) | Self::Buffer(text) => ("buffer", "txt", text.as_bytes()),
+            Self::Archived(text, ..) | Self::Buffer(text) => ("buffer", "txt", text.as_bytes()),
             Self::Fixture(bytes) => ("fixture", "json", bytes.as_slice()),
         };
         std::fs::create_dir_all(dir)?;
@@ -182,8 +182,17 @@ impl OutputFile {
                 }
                 result => result?,
             };
-            let prefix = match self { Self::Archived(_, archive) => io::copy(&mut archive.reader(), &mut file).map(|_| ()), _ => Ok(()) };
-            if let Err(e) = prefix.and_then(|_| file.write_all(bytes)) {
+            let result = match self {
+                Self::Archived(_, archive, patterns) => {
+                    let mut reader = archive.reader().chain(bytes);
+                    match patterns {
+                        Some(mask) => mask.write_redacted(io::BufReader::new(reader), &mut file),
+                        None => io::copy(&mut reader, &mut file).map(|_| ()),
+                    }
+                }
+                _ => file.write_all(bytes),
+            };
+            if let Err(e) = result {
                 drop(file);
                 let _ = std::fs::remove_file(&path);
                 return Err(e);
@@ -360,6 +369,7 @@ struct Ctx {
     notes: Sender<TransferNote>,
     flow: Arc<Mutex<OutputFlow>>,
     raw_output: RawOutput,
+    log: crate::session_log::Log,
 }
 
 impl Ctx {
@@ -368,6 +378,7 @@ impl Ctx {
         for (bytes, record) in [(&out.terminal[..raw.start], false), (&out.terminal[raw.clone()], true), (&out.terminal[raw.end..], false)] {
             for slice in bytes.chunks(FEED_SLICE) {
                 aster_vt::Terminal::feed_shared(&self.terminal,slice,|clean,tail| {
+                    if record { self.log.record(clean); }
                     self.raw_output.record_slice(clean,tail,record);
                 });
                 let flow = self.flow.lock().unwrap().clone();
@@ -395,6 +406,8 @@ impl Ctx {
 }
 
 pub struct Start {
+    pub log: crate::session_log::Log,
+    pub log_job: Option<aster_core::logging::Job>,
     pub flow: OutputFlow,
     pub raw_output: RawOutput,
     pub window: WindowId,
@@ -410,13 +423,14 @@ impl Session {
     pub fn start(start: Start, spawned: Spawned, terminal: Shared) -> Session {
         static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-        let Start { window, pane, downloads, exits, notes, flow, raw_output } = start;
+        let Start { window, pane, downloads, exits, notes, flow, raw_output, log, log_job } = start;
         let wake = flow.wake.clone();
         let Spawned { pty, mut reader, mut writer, mut raw, wait } = spawned;
+        if log_job.is_some() { log.set(log_job, pty.pid()); }
         terminal.lock().set_transport_repaints(pty.repaints_on_resize());
         let (tx, rx) = unbounded::<Out>();
         let (pump_tx, pump_rx) = unbounded();
-        let ctx = Ctx { window, pane, id, terminal, transfer: Arc::new(Mutex::new(Transfer::new(downloads))), writer: tx.clone(), pump: pump_tx, notes, flow: Arc::new(Mutex::new(flow)), raw_output };
+        let ctx = Ctx { window, pane, id, terminal, transfer: Arc::new(Mutex::new(Transfer::new(downloads))), writer: tx.clone(), pump: pump_tx, notes, flow: Arc::new(Mutex::new(flow)), raw_output, log };
         let reading = ctx.clone();
         std::thread::Builder::new()
             .name(format!("aster-pty-read-{pane}"))
@@ -435,6 +449,7 @@ impl Session {
                         }
                     }
                 }
+                reading.log.finish();
             })
             .expect("pty reader thread");
         let transfer = ctx.transfer.clone();
@@ -503,6 +518,32 @@ impl Session {
     }
 
     pub fn id(&self) -> u64 { self.ctx.id }
+
+    pub fn set_log(&self, job: Option<aster_core::logging::Job>) { self.ctx.log.set(job, self.pty.pid()); }
+
+    pub fn log_mask(&self, patterns: Option<Arc<aster_core::secret_mask::Patterns>>) { self.ctx.log.mask(patterns); }
+
+    pub fn apply_environment(&self, env: crate::environment_set::Prepared, failed: impl FnOnce() + Send + 'static) -> bool {
+        if env.reads.is_empty() { return self.writer.send(Out::Keys(env.command.into_bytes())).is_ok(); }
+        if !self.can_type_secret { return false; }
+        let terminal = self.ctx.terminal.clone();
+        let writer = self.writer.clone();
+        std::thread::Builder::new().name("aster-env-input".into()).spawn(move || {
+            if writer.send(Out::Keys(env.command.into_bytes())).is_err() { return failed(); }
+            for (marker, value) in env.reads {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let line = terminal.lock().prompt_line().0;
+                    if line.trim().trim_end_matches(':') == marker { break; }
+                    if std::time::Instant::now() >= deadline { return failed(); }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                let mut bytes = value.into_bytes();
+                bytes.push(b'\r');
+                if writer.send(Out::Protected(bytes)).is_err() { return failed(); }
+            }
+        }).is_ok()
+    }
 
     pub fn type_secret(&self, value: String, enter: bool) -> bool {
         if !self.can_type_secret { return false; }

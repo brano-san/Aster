@@ -112,7 +112,7 @@ pub(crate) fn setting_icon(setting: &Setting) -> &'static str {
         "terminal.bell" | "terminal.bell-attention" | "notifications.command-finished" | "notifications.activity" => "\u{EA8F}",
         "terminal.open-on-start" => "\u{E768}",
         "terminal.scroll-on-input" | "updates.check-automatically" | "action.install-for-user" => "\u{E896}",
-        "terminal.copy-on-select" | "terminal.copy-as-html" | "terminal.clipboard-write" => "\u{E8C8}",
+        "clipboard.paste-images" | "terminal.copy-on-select" | "terminal.copy-as-html" | "terminal.clipboard-write" | "terminal.clipboard-read" => "\u{E8C8}",
         "quick-select.patterns" => "\u{E8B3}",
         "terminal.open-files-in-viewer" | "action.open-config-file" | "action.edit-config" => "\u{E8A5}",
         "terminal.file-editor" | "terminal.word-separator" | "terminal.cursor" | "terminal.cursor-blink" | "terminal.cursor-blink-style" => "\u{E8AC}",
@@ -223,6 +223,8 @@ const CURSORS: &[(&str, &str)] = &[("block", "Block"), ("beam", "Beam"), ("under
 const CURSOR_BLINK_STYLES: &[(&str, &str)] = &[("step", "Step"), ("smooth", "Smooth")];
 const LINK_MODIFIERS: &[(&str, &str)] = &[("none", "None"), ("ctrl", "Ctrl"), ("shift", "Shift")];
 const CLIPBOARD_WRITES: &[(&str, &str)] = &[("allow", "Allow"), ("ask", "Ask"), ("deny", "Deny")];
+const SECRET_MASK_MODES: &[(&str, &str)] = &[("off", "Off"), ("screen-and-copies", "Mask on screen and in copies"), ("copies-and-exports", "Only in copies and exports")];
+const TEXT_BLENDING: &[(&str, &str)] = &[("linear-with-correction","Linear with correction"), ("linear","Linear"), ("classic","Classic")];
 const RIGHT_CLICK: &[(&str, &str)] = &[("off", "Nothing"), ("menu", "Context menu"), ("paste", "Paste"), ("clipboard", "Copy or paste")];
 const ANIMATION_MODES: &[(&str, &str)] = &[("system", "Follow the system"), ("on", "On"), ("off", "Off")];
 const SCHEME_MODES: &[(&str, &str)] = &[("auto", "Follow the system"), ("dark", "Always dark"), ("light", "Always light")];
@@ -264,6 +266,9 @@ pub const SETTINGS: &[Setting] = &[
     item(PROFILES, "picker.quick-connect", "Default quick connect provider", "Protocol used when an address has no prefix", Control::Choice(QUICK_CONNECT)),
     item(TERMINAL, "terminal.images", "Terminal images", "Display images sent by terminal programs", Control::Toggle),
     item(TERMINAL, "terminal.images-memory-mb", "Image memory (MiB)", "Maximum decoded image memory per pane", Control::Number { min: 1.0, max: 4096.0, step: 1.0 }),
+    item(TERMINAL, "logging.mode", "Session logging", "Save output from new sessions to a log file", Control::Choice(crate::logging::MODES)),
+    item(TERMINAL, "logging.folder", "Log folder", "Leave empty to use the logs folder in the data directory", Control::Text),
+    item(TERMINAL, "logging.file-name", "Log file name", "Use {profile}, {host}, {date}, {time} and {pid} in the file name", Control::Text),
     item(TERMINAL, "terminal.archive-history-mb", "Archived history (MiB)", "Compressed history per pane, zero disables archiving", Control::Number { min: 0.0, max: 1024.0, step: 1.0 }),
     item(TERMINAL, "terminal.scrollback-lines", "Scrollback", "Lines kept above the screen", Control::Number { min: 0.0, max: 1_000_000.0, step: 1000.0 }),
     item(TERMINAL, "terminal.draw-bold-text-in-bright-colors", "Bold text in bright colors", "Bold text uses the bright palette colors", Control::Toggle),
@@ -271,6 +276,8 @@ pub const SETTINGS: &[Setting] = &[
     #[cfg(windows)]
     item(TERMINAL, "terminal.refresh-environment", "Refresh environment", "Read Windows environment variables for every new local session", Control::Toggle),
     item(TERMINAL, "terminal.command-history", "Save command history", "Keep finished shell commands for history search", Control::Toggle),
+    item(TERMINAL, "terminal.suggest-corrections", "Suggest command corrections", "Offer an editable correction after a failed command", Control::Toggle),
+    item(TERMINAL, "terminal.detect-progress", "Detect progress in output", "Show percentages printed by programs on the tab and taskbar", Control::Toggle),
     item(TERMINAL, "terminal.command-status-strip", "Command status strip", "Mark command rows and show failures on the scrollbar", Control::Toggle),
     item(TERMINAL, "terminal.sticky-command", "Pin command while scrolling", "Show the command above its output when its prompt is out of view", Control::Toggle),
     item(TERMINAL, "terminal.new-output-chip", "Show new output button", "Offer to scroll to the bottom when more output arrives", Control::Toggle),
@@ -281,7 +288,9 @@ pub const SETTINGS: &[Setting] = &[
     item(TERMINAL, "terminal.set-comspec", "Aster environment marker", "Set ASTER=1 in new local shells and preserve COMSPEC", Control::Toggle),
     item(TERMINAL, "terminal.identification", "Terminal identification", "Report the Aster name and version to new shells", Control::Choice(IDENTIFICATION)),
     item(TERMINAL, "terminal.recover-tabs", "Restore tabs", "Reopen tabs, splits and their folders on start", Control::Toggle),
+    item(TERMINAL, "terminal.undo-close-seconds", "Undo close timeout", "Seconds to keep a closed session running for undo, zero disables undo", Control::Number { min: 0.0, max: 3600.0, step: 1.0 }),
     item(TERMINAL, "terminal.remember-closed-tabs", "Remember closed tabs", "Keep the last closed tabs with their recent output after a restart so they can be reopened", Control::Toggle),
+    item(TERMINAL, "terminal.bundled-console", "Use bundled console on Windows", "Use the console shipped with Aster for new local shells when available", Control::Toggle),
     item(TERMINAL, "terminal.persistent-sessions", "Keep shells running when the window restarts", "Reconnect local shells after a restart or crash", Control::Toggle),
     item(TERMINAL, "terminal.confirm-close", "Confirm closing running programs", "Ask before closing a tab, pane or window where a program is still running", Control::Toggle),
     item(TERMINAL, "terminal.bell", "Bell", "What happens when a program rings the bell", Control::Choice(BELLS)),
@@ -289,6 +298,7 @@ pub const SETTINGS: &[Setting] = &[
     item(TERMINAL, "terminal.bell-attention", "Request attention on bell", "Flash the taskbar when an unfocused window rings", Control::Toggle),
     restart(item(TERMINAL, "terminal.open-on-start", "Open a terminal on start", "Open the default profile when no session is restored", Control::Toggle)),
     item(TERMINAL, "terminal.scroll-on-input", "Scroll on input", "Typing scrolls back to the bottom", Control::Toggle),
+    item(INPUT, "clipboard.paste-images", "Paste clipboard images", "Save an image as PNG and insert its path in the terminal", Control::Toggle),
     item(INPUT, "terminal.copy-on-select", "Copy on select", "Selected text goes to the clipboard", Control::Toggle),
     item(INPUT, "terminal.copy-as-html", "Copy as HTML", "Include text colors and bold weight when copying a selection", Control::Toggle),
     item(INPUT, "terminal.link-modifier", "Modifier for opening links", "Hold this key when clicking a link", Control::Choice(LINK_MODIFIERS)),
@@ -303,7 +313,9 @@ pub const SETTINGS: &[Setting] = &[
     item(INPUT, "terminal.trim-whitespace-on-paste", "Trim pasted text", "Remove trailing whitespace from pasted text", Control::Toggle),
     item(INPUT, "terminal.warn-on-multiline-paste", "Confirm multiline paste", "Ask before pasting several lines into a program that would run each one", Control::Toggle),
     item(INPUT, "terminal.large-paste-warning-kib", "Warn when pasting more than", "Kilobytes. 0 turns it off. Applies to single-line text and to bracketed paste too.", Control::Number { min: 0.0, max: 10240.0, step: 1.0 }),
+    item(INPUT, "terminal.clipboard-read", "Programs may read the clipboard", "Allow a program to request clipboard text with OSC 52.", Control::Choice(&[("off", "Off"), ("ask", "Ask"), ("allow", "Allow")])),
     item(INPUT, "terminal.clipboard-write", "Programs may write the clipboard", "Applies to OSC 52 clipboard writes, including from SSH sessions. Profiles can override it.", Control::Choice(CLIPBOARD_WRITES)),
+    item(INPUT, "privacy.mask-secrets", "Mask secrets", "Hide recognized secrets in output, copies and exports", Control::Choice(SECRET_MASK_MODES)),
     item(INPUT, "terminal.sudo-passwords", "Saved passwords at prompts", "At a sudo or other password prompt, Ctrl+Shift+Enter types a saved password or saves one that worked", Control::Toggle),
     item(INPUT, "terminal.word-separator", "Word separators", "Characters that end a word on double click", Control::Text),
     item(SEARCH, "terminal.search-options.case-sensitive", "Match case", "Search tells upper and lower case apart", Control::Toggle),
@@ -332,6 +344,9 @@ pub const SETTINGS: &[Setting] = &[
     item(APPEARANCE, "appearance.ui-from-scheme", "Interface colors from the scheme", "Use the terminal scheme for tabs, settings, menus and dialogs", Control::Toggle),
     item(APPEARANCE, "terminal.fallback-font", "Fallback font", "Font to try for missing terminal characters before system fallback", Control::Font { monospace: true }),
     item(APPEARANCE, "terminal.ligatures", "Font ligatures", "Allow the terminal font to join adjacent characters", Control::Toggle),
+    item(APPEARANCE, "font.fit-icons", "Fit icons to cells", "Center icons and allow them to extend into a following space", Control::Toggle),
+    item(APPEARANCE, "font.blending", "Text blending", "Choose how glyph edges blend with the cell background", Control::Choice(TEXT_BLENDING)),
+    item(APPEARANCE, "font.thicken", "Thicken text", "Increase coverage along glyph edges", Control::Toggle),
     item(APPEARANCE, "appearance.background-image", "Background image", "Path to a PNG or JPEG image", Control::Text),
     item(APPEARANCE, "appearance.background-image-opacity", "Background image opacity", "Blend the image with the terminal background", Control::Percent { min: 0.0, max: 1.0, step: 0.01 }),
     item(APPEARANCE, "appearance.background-image-fit", "Background image fit", "Choose how the image fills each pane", Control::Choice(BACKGROUND_FITS)),
@@ -345,6 +360,7 @@ pub const SETTINGS: &[Setting] = &[
     item(WINDOW, "appearance.tab-icon", "Show tab icons", "Show a profile icon on each tab", Control::Toggle),
     item(WINDOW, "appearance.tab-close-buttons", "Show close buttons on tabs", "Show a close button on unpinned tabs", Control::Toggle),
     item(WINDOW, "appearance.tab-menu-button", "Show profile menu button", "Show the profile picker next to the new tab button", Control::Toggle),
+    item(WINDOW, "tab-rules-override-profile", "Prefer tab rule colors", "Give a matching tab rule priority over the profile color", Control::Toggle),
     item(WINDOW, "appearance.pane-titles", "Always show pane titles", "Show a header even on panes without a custom name", Control::Toggle),
     item(WINDOW, "panes.resize-step", "Pane resize step", "Share of the split moved by a resize shortcut", Control::Number { min: 0.1, max: 0.9, step: 0.1 }),
     item(WINDOW, "panes.focus-follows-mouse", "Focus follows the mouse", "Moving the pointer over a pane makes it the active one", Control::Toggle),
@@ -416,6 +432,7 @@ pub const SETTINGS: &[Setting] = &[
     item(SYSTEM, "updates.check-automatically", "Automatic updates", "Look for a new version at startup", Control::Toggle),
     item(SYSTEM, "action.open-log", "Application log", "Folder with the log files", Control::Run { action: &Action::OpenLog, label: "Open folder" }),
     item(SYSTEM, "action.diagnostics-report", "Diagnostics report", "System, config, shells and fonts, ready to review and attach to a bug report", Control::Run { action: &Action::DiagnosticsReport, label: "Open" }),
+    item(SYSTEM, "action.import-terminal-settings", "Import terminal settings", "Import from a terminal configuration file", Control::Run { action: &Action::ImportTerminalSettings, label: "Import…" }),
     item(SYSTEM, "action.open-config-file", "Config file", "Opens in the system editor", Control::Run { action: &Action::OpenConfigFile, label: "Edit" }),
     item(SYSTEM, "system.autostart", "Autostart", "Launch Aster when you sign in", Control::Toggle),
     item(SYSTEM, "action.install-launcher", "Add to the applications menu", "Create a launcher for Aster and its profiles", Control::Run { action: &Action::ApplicationsMenu(true), label: "Add" }),

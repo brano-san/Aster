@@ -115,9 +115,14 @@ fn add_text(rows: &mut Vec<Row>, text: &[char]) {
 impl App {
     pub fn ssh_event(&mut self, pane: PaneId, event: SshEvent) {
         if !self.panes.get(&pane).is_some_and(|pane| pane.exited.is_none()) { return; }
-        if !matches!(event, SshEvent::Forwards(_)) { self.ssh_auth_paste = None; }
+        if !matches!(event, SshEvent::Forwards(_) | SshEvent::ConnectedHost(_)) { self.ssh_auth_paste = None; }
         let now = self.clock();
         match event {
+            SshEvent::ConnectedHost(host) => {
+                if let Some(p) = self.panes.get_mut(&pane) { p.tab_rule.ssh_host = Some(host); }
+                self.refresh_pane_rule(pane, true);
+                if let Some(command) = self.panes.get_mut(&pane).and_then(|p| p.on_ssh_connect.take()) { self.write(pane, command.into_bytes()); }
+            }
             SshEvent::RemoteShell(report) => self.remote_shell_report(pane, report),
             SshEvent::HostKey(prompt) => self.show_ssh_host_key(pane, prompt),
             SshEvent::Challenge(challenge) => { self.ssh_auth.insert(pane, Panel::new(challenge, now)); }

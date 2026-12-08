@@ -52,12 +52,39 @@ fn rounded_box(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+fn linear_rgb(c: vec3<f32>) -> vec3<f32> {
+    return select(c / 12.92, pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c >= vec3<f32>(0.04045));
+}
+
+fn encoded_rgb(c: vec3<f32>) -> vec3<f32> {
+    return select(12.92 * c, 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c >= vec3<f32>(0.0031308));
+}
+
+fn terminal_glyph(i: PsIn, coverage: f32) -> vec4<f32> {
+    var a = coverage;
+    if (a <= 0.0 || a >= 1.0 || i.color.a <= 0.0) { return i.color * a; }
+    let flags = u32(i.params.y);
+    if ((flags & 4u) != 0u) { a += 0.18 * a * (1.0 - a); }
+    let mode = flags & 3u;
+    if (mode == 0u) { return i.color * (a * (globals.text_contrast + 1.0) / (a * globals.text_contrast + 1.0)); }
+    let packed = u32(i.params.x);
+    let bg = vec3<f32>(vec3<u32>(packed & 255u, (packed >> 8u) & 255u, packed >> 16u)) / 255.0;
+    let background = linear_rgb(bg);
+    let foreground = linear_rgb(saturate(i.color.rgb / i.color.a));
+    if (mode == 2u) { a += 0.7 * dot(background - foreground, vec3<f32>(0.2126, 0.7152, 0.0722)) * a * (1.0 - a); }
+    let mixed = encoded_rgb(mix(background, foreground, a));
+    let weights = max((mixed - bg) / max(1.0 - bg, vec3<f32>(0.00001)), (bg - mixed) / max(bg, vec3<f32>(0.00001)));
+    let alpha = saturate(max(a, max(weights.r, max(weights.g, weights.b))));
+    return vec4<f32>(saturate(mixed - bg * (1.0 - alpha)), alpha) * i.color.a;
+}
+
 @fragment
 fn fs_main(i: PsIn) -> @location(0) vec4<f32> {
     let px = vec2<f32>(i.pos.x, globals.viewport.y - i.pos.y);
     if (px.x < i.clip.x || px.y < i.clip.y || px.x >= i.clip.z || px.y >= i.clip.w) {
         discard;
     }
+    if (i.kind == 6u) { return terminal_glyph(i, textureSampleLevel(atlas, samp, i.uv, 0.0).a); }
     if (i.kind == 1u) {
         var a = textureSampleLevel(atlas, samp, i.uv, 0.0).a;
         let k = globals.text_contrast;

@@ -24,6 +24,7 @@ pub enum FileRequest {
     Download { id: u64, remote: String, choice: Collision },
     View { remote: String, preview: bool, target: Option<PaneId> },
     Upload { id: u64, local: PathBuf, dir: String, choice: Collision },
+    PasteImage { id: u64, local: PathBuf },
     Mkdir(String),
     Remove { path: String, dir: bool },
     Rename { from: String, to: String },
@@ -54,7 +55,7 @@ impl FileRequest {
         match self {
             Self::View { remote, target, .. } => FileReply::Viewed { remote: remote.clone(), target: *target, result: Err(error) },
             Self::List { id, .. } | Self::OpenLink { id, .. } => FileReply::NavigationFailed { id: *id, error },
-            Self::Download { id, .. } | Self::Upload { id, .. } | Self::Edit { id, .. } | Self::Cancel(id) => FileReply::Failed { id: Some(*id), error },
+            Self::Download { id, .. } | Self::Upload { id, .. } | Self::PasteImage { id, .. } | Self::Edit { id, .. } | Self::Cancel(id) => FileReply::Failed { id: Some(*id), error },
             _ => FileReply::Failed { id: None, error },
         }
     }
@@ -81,6 +82,7 @@ pub struct Transfer {
     pub local: Option<PathBuf>,
     pub host: String,
     pub bytes_per_second: u64,
+    paste_session: Option<u64>,
     sample_at: Instant,
     sample_bytes: u64,
     cancel_pending: bool,
@@ -677,6 +679,13 @@ impl App {
         self.start_upload(local, None);
     }
 
+    pub(crate) fn upload_paste_image(&mut self, pane: PaneId, session: u64, local: PathBuf) {
+        let name = local.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let id = self.new_transfer(pane, name, true, false, Some(local.clone()));
+        self.transfers.last_mut().unwrap().paste_session = Some(session);
+        self.request(pane, FileRequest::PasteImage { id, local });
+    }
+
     fn start_upload(&mut self, local: PathBuf, batch: Option<u64>) {
         let Some(page) = self.files.as_ref().filter(|page| !page.path.is_empty()) else { return };
         let (pane, dir) = (page.pane, page.path.clone());
@@ -818,7 +827,7 @@ impl App {
     fn new_transfer(&mut self, pane: PaneId, name: String, upload: bool, edit: bool, local: Option<PathBuf>) -> u64 {
         let id = self.next_id();
         let host = self.panes.get(&pane).and_then(|p| p.profile.ssh.clone()).unwrap_or_default();
-        self.transfers.push(Transfer { id, pane, name, upload, edit, done: 0, total: 0, state: TransferState::Running, local, host, bytes_per_second: 0, sample_at: self.clock(), sample_bytes: 0, cancel_pending: false, batch: None, retry: None, conflict: None, choice: Collision::Ask });
+        self.transfers.push(Transfer { id, pane, name, upload, edit, done: 0, total: 0, state: TransferState::Running, local, host, paste_session: None, bytes_per_second: 0, sample_at: self.clock(), sample_bytes: 0, cancel_pending: false, batch: None, retry: None, conflict: None, choice: Collision::Ask });
         self.dirty = true;
         id
     }
@@ -919,6 +928,9 @@ impl App {
                 }
             }
             FileReply::Uploaded { id, remote } => {
+                if let Some(session) = self.transfers.iter_mut().find(|t| t.id == id && t.pane == pane && !t.cancel_pending).and_then(|t| t.paste_session.take()) {
+                    self.insert_image_path(pane, session, &remote);
+                }
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
                     t.done = t.total.max(t.done);
                     t.state = TransferState::Done(crate::i18n::tf("uploaded to {path}", &[("path", &remote)]));
@@ -950,6 +962,9 @@ impl App {
                 }
             }
             FileReply::Failed { id: Some(id), error } => {
+                if self.transfers.iter_mut().find(|t| t.id == id && t.pane == pane && !t.cancel_pending).and_then(|t| t.paste_session.take()).is_some() {
+                    self.image_paste_failed(&error);
+                }
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
                     t.state = match (&t.state, error.as_str()) {
                         (TransferState::Editing { saves }, "cancelled") => TransferState::Done(crate::i18n::tf("editing stopped after {saves} saves", &[("saves", &saves.to_string())])),

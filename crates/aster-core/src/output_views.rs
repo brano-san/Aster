@@ -101,7 +101,7 @@ impl App {
             return self.output_notice(t("This command is no longer in the buffer"));
         };
         self.overlay = None;
-        self.push(Effect::OpenText { name: format!("command-{id}.md"), text: command_markdown(&entry.command, entry.status, &output) });
+        self.push(Effect::OpenText { name: format!("command-{id}.md"), text: command_markdown(&self.redact_output(entry.command), entry.status, &self.redact_output(output)) });
         self.dirty = true;
     }
 

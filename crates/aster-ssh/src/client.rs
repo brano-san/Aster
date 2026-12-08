@@ -415,6 +415,8 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     let (mut rx, tx) = channel.split();
     let (cols, rows) = console.lock().await.size;
     tx.request_pty(false, &dest.term, cols as u32, rows as u32, 0, 0, &[]).await?;
+    let local = std::env::vars_os().filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)));
+    for (name, value) in dest.environment(local) { tx.set_env(false, name, value).await?; }
     if forwards_agent(dest, req) {
         let _ = tx.agent_forward(false).await;
     }
@@ -432,6 +434,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     let hooks = con.forwards.clone().map(|events| crate::remote_shell::worker(conn.clone(), events));
     let mut clear = req.clear_after_connect;
     con.forward_status(forwards.borrow_and_update().clone());
+    if let Some(events) = &con.forwards { let _ = events.send(SshEvent::ConnectedHost(dest.host.clone())); }
     loop {
         tokio::select! {
             Ok(()) = forwards.changed() => con.forward_status(forwards.borrow_and_update().clone()),

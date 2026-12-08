@@ -291,6 +291,36 @@ unsafe fn offer_clipboard(format: u32, bytes: &[u8]) {
     let _ = GlobalFree(Some(memory));
 }
 
+fn clipboard_data(hwnd: HWND, images: bool) -> Option<std::io::Result<aster_platform::ClipboardData>> {
+    use aster_platform::{ClipboardData, MAX_CLIPBOARD_IMAGE};
+    use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5};
+    unsafe {
+        if !open_clipboard(hwnd) { return None; }
+        let png = RegisterClipboardFormatW(w!("PNG"));
+        let formats = [CF_UNICODETEXT.0 as u32, png, CF_DIBV5.0 as u32, CF_DIB.0 as u32];
+        let result = formats.into_iter().filter(|&f| f != 0 && (images || f == CF_UNICODETEXT.0 as u32)).find_map(|format| {
+            let memory = HGLOBAL(GetClipboardData(format).ok()?.0);
+            let len = GlobalSize(memory);
+            let unicode = format == CF_UNICODETEXT.0 as u32;
+            if !unicode && len > MAX_CLIPBOARD_IMAGE { return Some(Err(std::io::Error::other("clipboard image exceeds size limit"))); }
+            let src = GlobalLock(memory);
+            if src.is_null() { return None; }
+            let data = if unicode {
+                let units = std::slice::from_raw_parts(src.cast::<u16>(), len / 2);
+                let end = units.iter().position(|&n| n == 0).unwrap_or(units.len());
+                (end != 0).then(|| ClipboardData::Text(String::from_utf16_lossy(&units[..end])))
+            } else {
+                let bytes = std::slice::from_raw_parts(src.cast::<u8>(), len).to_vec();
+                Some(if format == png { ClipboardData::Png(bytes) } else { ClipboardData::Dib(bytes) })
+            };
+            let _ = GlobalUnlock(memory);
+            data.map(Ok)
+        });
+        let _ = CloseClipboard();
+        result
+    }
+}
+
 unsafe fn open_clipboard(hwnd: HWND) -> bool {
     for _ in 0..10 {
         if OpenClipboard(Some(hwnd)).is_ok() {
@@ -489,6 +519,14 @@ impl Window for Win32Window {
             let _ = CloseClipboard();
             text
         }
+    }
+
+    fn terminal_clipboard(&self, images: bool, receive: aster_platform::ClipboardReceiver) -> std::io::Result<()> {
+        let hwnd = self.hwnd().0 as usize;
+        std::thread::Builder::new().name("aster-clipboard".into()).spawn(move || {
+            if let Some(data) = clipboard_data(HWND(hwnd as *mut _), images) { receive(data); }
+            else if !images { receive(Ok(aster_platform::ClipboardData::Text(String::new()))); }
+        }).map(|_| ())
     }
 
     fn set_clipboard_text(&self, text: &str) {

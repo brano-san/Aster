@@ -6,6 +6,21 @@ fn resolve_with(spec: &str, config: &str) -> Destination {
 }
 
 #[test]
+fn environment_selects_only_requested_local_names_and_honours_explicit_values() {
+    let d = resolve_with("demo", "Host demo\nSendEnv LANG LC_* DROP\nSendEnv -DROP\nSetEnv LC_TIME=\"local time\" TERM=vt100\nHost *\nSetEnv LC_TIME=other\n");
+    let values = [("LANG", "aa"), ("LC_TIME", "bb"), ("LC_TYPE", "cc"), ("DROP", "dd"), ("PRIVATE", "ee")];
+    let env = d.environment(values.into_iter().map(|(k, v)| (k.into(), v.into())));
+    assert_eq!(env.len(), 6);
+    assert_eq!(env["LC_TIME"], "local time");
+    assert_eq!(env["LANG"], "aa");
+    assert_eq!(env["LC_TYPE"], "cc");
+    assert_eq!(env["COLORTERM"], "truecolor");
+    assert_eq!(env["TERM_PROGRAM"], "Aster");
+    assert_eq!(env["TERM_PROGRAM_VERSION"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(d.term, "vt100");
+}
+
+#[test]
 fn destinations_split_into_user_host_and_port() {
     assert_eq!(split("root@example.com:2222"), (Some("root".into()), "example.com".into(), Some(2222)));
     assert_eq!(split("[::1]:22"), (None, "::1".into(), Some(22)));

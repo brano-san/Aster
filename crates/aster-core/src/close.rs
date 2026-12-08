@@ -287,14 +287,14 @@ impl App {
 
     pub(crate) fn close_now(&mut self, target: CloseTarget) {
         match target {
-            CloseTarget::Pane(id) => self.close_pane(id),
+            CloseTarget::Pane(id) => self.close_user_pane(id),
             CloseTarget::Restart(id) => self.restart_session(id),
             CloseTarget::Workspace(name) => self.delete_workspace(name.as_deref()),
             CloseTarget::PaneProfile(pane, profile) => self.replace_pane_profile(pane, &profile),
             CloseTarget::Tabs(reps) => {
                 for rep in reps {
                     if let Some(i) = self.tabs.iter().position(|t| t.root.contains(rep)) {
-                        self.close_tab(i);
+                        self.close_user_tab(i);
                     }
                 }
             }

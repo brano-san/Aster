@@ -140,8 +140,13 @@ impl App {
         let Some(mode) = self.copy_mode else { return };
         let Some(terminal) = self.terminal(mode.pane) else { return };
         let text = {
-            let terminal = terminal.lock();
-            terminal.selection_text().unwrap_or_else(|| terminal.row_text(mode.line).0.trim_end().to_owned())
+            let mut terminal = terminal.lock();
+            if self.secret_patterns.is_some() && !terminal.has_selection() {
+                let end = line_end(&terminal, mode.line);
+                terminal.start_selection(SelectionType::Simple, Point::new(Line(mode.line), Column(0)), Side::Left);
+                terminal.update_selection(Point::new(Line(mode.line), Column(end)), Side::Right);
+            }
+            self.selection_mask(&terminal).text(&terminal).unwrap_or_else(|| terminal.row_text(mode.line).0.trim_end().to_owned())
         };
         if !text.is_empty() {
             self.push(Effect::SetPrimarySelection(text.clone()));

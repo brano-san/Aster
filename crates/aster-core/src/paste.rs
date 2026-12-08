@@ -10,14 +10,17 @@ pub const PREVIEW_LINES: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PasteReason {
     Multiline,
+    RunBlock(u64),
     Large,
     Controls,
     Clipboard,
+    ClipboardRead,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PasteButton {
     Paste,
+    Run,
     OneLine,
     Edit,
     Cancel,
@@ -30,6 +33,7 @@ impl PasteButton {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Paste => t("Paste"),
+            Self::Run => t("Run"),
             Self::OneLine => t("Paste as one line"),
             Self::Edit => t("Edit…"),
             Self::Cancel => t("Cancel"),
@@ -55,6 +59,7 @@ pub struct PasteConfirm {
     pub(crate) reason: PasteReason,
     pub(crate) buttons: &'static [PasteButton],
     pub(crate) source: Option<(crate::panes::PaneId, String)>,
+    pub(crate) read: Option<crate::input::PasteTarget>,
     targets: Vec<crate::panes::PaneId>,
     filter_controls: bool,
     line_count: usize,
@@ -68,14 +73,17 @@ impl PasteConfirm {
 
     pub(crate) fn title(&self) -> String {
         match self.reason {
+            PasteReason::RunBlock(_) => t("Run this code in the terminal?").into(),
             PasteReason::Multiline => tn("Paste {n} line?|Paste {n} lines?", self.line_count as u64),
             PasteReason::Large => t("Paste a large amount of text?").to_owned(),
             PasteReason::Controls => t("The text contains control characters").to_owned(),
+            PasteReason::ClipboardRead => t("This program wants to read the clipboard").to_owned(),
             PasteReason::Clipboard => tf("{pane} wants to write to the clipboard", &[("pane", self.source.as_ref().map_or("", |(_, name)| name.as_str()))]),
         }
     }
 
     pub(crate) fn size_details(&self) -> String {
+        if self.read.is_some() { return self.source.as_ref().map(|(_, name)| name.clone()).unwrap_or_default(); }
         let lines = tn("{n} line|{n} lines", self.line_count as u64);
         let bytes = self.text.len() as f64;
         let size = if bytes >= 1024.0 * 1024.0 {
@@ -157,7 +165,7 @@ pub fn geometry(content: Rect, s: f32, line_h: f32, confirm: &PasteConfirm) -> P
     let pad = (16.0 * s).round();
     let title_h = (28.0 * s).round();
     let details_h = if confirm.reason != PasteReason::Multiline { (20.0 * s).round() } else { 0.0 };
-    let preview_h = (shown as f32 * line_h + 16.0 * s).round();
+    let preview_h = if confirm.read.is_some() { 0.0 } else { (shown as f32 * line_h + 16.0 * s).round() };
     let button_h = (32.0 * s).round();
     let h = pad + title_h + details_h + (8.0 * s).round() + preview_h + pad + button_h + pad;
     let x = (content.x + (content.w - w) / 2.0).round();
@@ -181,6 +189,31 @@ pub fn geometry(content: Rect, s: f32, line_h: f32, confirm: &PasteConfirm) -> P
 }
 
 impl App {
+    pub fn image_paste_target(&self) -> Option<(crate::panes::PaneId, u64)> {
+        if !self.config.clipboard.paste_images || !self.terminal_has_focus() || self.rewind.is_some() || self.search.is_some()
+            || self.vault_prompt.is_some() || self.ssh_auth_active() || self.ssh_forward_form.is_some() || self.offered_pane().is_some() { return None; }
+        let pane = self.focused_pane()?;
+        let p = self.panes.get(&pane)?;
+        (!p.profile.viewer && p.exited.is_none() && !p.disconnected).then_some((pane, p.generation))
+    }
+
+    pub fn image_paste_failed(&mut self, error: &str) {
+        self.toast(tf("Could not paste the image: {error}", &[("error", error)]), crate::app::TOAST);
+    }
+
+    pub fn image_paste_saved(&mut self, pane: crate::panes::PaneId, session: u64, local: std::path::PathBuf) {
+        if !self.panes.get(&pane).is_some_and(|p| p.generation == session && p.exited.is_none()) { return; }
+        if self.can_browse(pane) { self.upload_paste_image(pane, session, local); }
+        else { self.insert_image_path(pane, session, &local.to_string_lossy()); }
+    }
+
+    pub(crate) fn insert_image_path(&mut self, pane: crate::panes::PaneId, session: u64, path: &str) {
+        let Some(p) = self.panes.get(&pane).filter(|p| p.generation == session && p.exited.is_none() && !p.disconnected) else { return };
+        let text = crate::app::dropped_text(&p.profile, &[path.to_owned()]);
+        self.send_paste(pane, &text, 0, 0);
+        self.toast(tf("Image saved to {path}", &[("path", path)]), crate::app::TOAST);
+    }
+
     pub fn paste_confirm(&self) -> Option<&PasteConfirm> {
         self.paste_confirm.as_ref()
     }
@@ -201,14 +234,20 @@ impl App {
         use PasteButton::{Cancel, Edit, OneLine, Paste};
         let (preview, line_count) = preview(&text);
         let buttons: &[_] = if line_count > 1 { &[Paste, OneLine, Edit, Cancel] } else { &[Paste, Edit, Cancel] };
-        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, source: None, targets, filter_controls, line_count, preview });
+        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, source: None, read: None, targets, filter_controls, line_count, preview });
+        self.dirty = true;
+    }
+
+    pub(crate) fn ask_block_run(&mut self, pane: crate::panes::PaneId, generation: u64, text: String) {
+        let (preview, line_count) = preview(&text);
+        self.paste_confirm = Some(PasteConfirm { text, opened_at: self.clock(), button: 0, reason: PasteReason::RunBlock(generation), buttons: &[PasteButton::Cancel, PasteButton::Run], targets: vec![pane], source: None, read: None, filter_controls: true, line_count, preview });
         self.dirty = true;
     }
 
     pub(crate) fn ask_clipboard_write(&mut self, pane: crate::panes::PaneId, name: String, text: String) {
         use PasteButton::{Allow, AllowPane, Deny};
         let (preview, line_count) = preview(&text);
-        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason: PasteReason::Clipboard, buttons: &[Allow, AllowPane, Deny], source: Some((pane, name)), targets: Vec::new(), filter_controls: false, line_count, preview });
+        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason: PasteReason::Clipboard, buttons: &[Allow, AllowPane, Deny], source: Some((pane, name)), read: None, targets: Vec::new(), filter_controls: false, line_count, preview });
         self.dirty = true;
     }
 
@@ -221,7 +260,22 @@ impl App {
         let Some(mut c) = self.paste_confirm.take() else { return };
         if c.filter_controls { c.text = c.text.replace(crate::keys::paste_control, " "); }
         self.dirty = true;
+        if let Some(target) = c.read {
+            self.decide_program_read(target, button);
+            self.show_next_clipboard_write();
+            return;
+        }
         match button {
+            PasteButton::Run => {
+                if let PasteReason::RunBlock(generation) = c.reason {
+                    for pane in c.targets {
+                        if self.panes.get(&pane).is_some_and(|p| p.generation == generation && p.exited.is_none() && !p.disconnected) && self.focus_block_target(pane) {
+                            self.send_paste(pane, &c.text, 0, 0);
+                            self.write(pane, vec![b'\r']);
+                        }
+                    }
+                }
+            }
             PasteButton::Paste | PasteButton::OneLine => {
                 let text = if button == PasteButton::OneLine { one_line(&c.text) } else { c.text };
                 for pane in c.targets { self.send_paste(pane, &text, 0, 0); }

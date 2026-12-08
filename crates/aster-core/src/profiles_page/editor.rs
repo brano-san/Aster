@@ -27,7 +27,7 @@ enum Field {
     ProxyMethod, ProxyTarget, Auth, Password, SetPassword, ForgetPassword, BrowseKey, ImportKey, VaultKey,
     ForwardType, ForwardListen, ForwardDestination, ForwardDescription, AddForward,
     ForwardAgent, ReuseSession, RemoteSession,
-    AlgorithmCategory, AlgorithmCheck,
+    AlgorithmCategory, AlgorithmCheck, Timestamps, LogMode, LogFolder, LogName,
 }
 
 impl Field {
@@ -36,6 +36,8 @@ impl Field {
             Self::Name => t("Name"), Self::Group => t("Group"), Self::Color => t("Color"),
             Self::Icon => t("Icon"), Self::KeepTitle => t("Ignore tab titles from terminal output"),
             Self::ClearAfterConnect => t("Clear the terminal after connecting"),
+            Self::Timestamps => t("Timestamp received lines"),
+            Self::LogMode => t("Session logging"), Self::LogFolder => t("Log folder"), Self::LogName => t("Log file name"),
             Self::ClipboardWrite => t("Programs may write the clipboard"),
             Self::Scheme => t("Color scheme"), Self::Exit => t("When the session ends"), Self::Hidden => t("Hidden"),
             Self::Command => t("Command line"), Self::Cwd => t("Start folder"), Self::Admin => t("Run as administrator"),
@@ -221,7 +223,7 @@ impl ProfileEditor {
     pub fn defaults(kind: &str, d: &ProfileDefaults, config: &Config, schemes: &[String], ports: &[String]) -> Self {
         let kind = match kind { "ssh" => "ssh", "serial" => "serial", "socket" | "network" => "socket", _ => "local" };
         let p = Profile {
-            env: d.env.clone(), cwd: d.cwd.clone(), color: d.color.clone(), scheme: d.scheme.clone(),
+            logging: d.logging.clone(), env: d.env.clone(), cwd: d.cwd.clone(), color: d.color.clone(), scheme: d.scheme.clone(),
             keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect, clipboard_write: d.clipboard_write,
             stream: d.stream.clone(), on_exit: d.on_exit.unwrap_or_default(), ssh_options: d.ssh_options.clone(),
             ssh: d.ssh.clone(), socket: d.socket.clone(), admin: d.admin, shell_integration: d.shell_integration, ..Profile::default()
@@ -253,6 +255,11 @@ impl ProfileEditor {
         fields.push(Field::KeepTitle.toggle(p.keep_tab_title, true));
         fields.push(Field::ClearAfterConnect.toggle(p.clear_after_connect, true));
         fields.push(Field::ClipboardWrite.choice(enum_text(p.clipboard_write), options(CLIPBOARD_WRITES, true), false));
+        if kind != "layout" {
+            fields.push(Field::LogMode.choice(enum_text(p.logging.mode), options(crate::logging::MODES, true), false));
+            fields.push(Field::LogFolder.text(optional(p.logging.folder.as_deref())));
+            fields.push(Field::LogName.text(optional(p.logging.file_name.as_deref())));
+        }
         if !is_defaults && kind != "layout" {
             fields.extend(p.quick_select_patterns.iter().map(|pattern| Field::QuickPattern.text(pattern)));
             fields.push(Field::QuickPattern.text(""));
@@ -501,6 +508,7 @@ fn stream_tab(stream: Option<&Stream>) -> EditorTab {
         Field::Output.choice(enum_text(s.output), options(OUTPUTS, true), false),
         Field::InLines.choice(enum_text(s.newlines_in), options(NEWLINES, true), false),
         Field::OutLines.choice(enum_text(s.newlines_out), options(NEWLINES, true), false),
+        Field::Timestamps.toggle(s.timestamps, true),
         Field::Backspace.choice(enum_text(s.backspace), options(BACKSPACES, true), false),
     ];
     fields.extend(s.login.unwrap_or_default().iter().flat_map(step_fields));
@@ -596,6 +604,7 @@ impl ProfileEditor {
         }
         let keep_empty = self.source.stream.as_ref().and_then(|s| s.login.as_ref()).is_some_and(Vec::is_empty);
         let stream = Stream {
+            timestamps: self.flag(Field::Timestamps),
             input: enum_value(self.value(Field::Input)), output: enum_value(self.value(Field::Output)),
             newlines_in: enum_value(self.value(Field::InLines)), newlines_out: enum_value(self.value(Field::OutLines)),
             backspace: enum_value(self.value(Field::Backspace)), login: (!steps.is_empty() || keep_empty).then_some(steps),
@@ -620,6 +629,7 @@ impl ProfileEditor {
         d.keep_tab_title = self.flag(Field::KeepTitle);
         d.clear_after_connect = self.flag(Field::ClearAfterConnect);
         d.clipboard_write = enum_value(self.value(Field::ClipboardWrite));
+        d.logging = crate::logging::Overrides { mode: enum_value(self.value(Field::LogMode)), folder: self.opt(Field::LogFolder), file_name: self.opt(Field::LogName) };
         d.on_exit = enum_value(self.value(Field::Exit));
         match self.kind {
             "local" => {
@@ -666,7 +676,7 @@ impl ProfileEditor {
             highlights,
             quick_select_patterns: self.fields().filter(|f| f.id == Field::QuickPattern && !f.value.is_empty()).map(|f| f.value.clone()).collect(),
             name, group: self.opt(Field::Group), color: d.color, scheme: d.scheme, on_exit: d.on_exit.unwrap_or_default(),
-            icon: self.opt(Field::Icon), keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect, clipboard_write: d.clipboard_write,
+            logging: d.logging, icon: self.opt(Field::Icon), keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect, clipboard_write: d.clipboard_write,
             hidden: self.flag(Field::Hidden) == Some(true), builtin: false, elevated: false, admin: d.admin, shell_integration: d.shell_integration,
             cwd: d.cwd, env: d.env, stream: d.stream, ssh_options: d.ssh_options, ..self.source.clone()
         };

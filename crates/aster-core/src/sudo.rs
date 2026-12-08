@@ -161,6 +161,7 @@ impl App {
     }
 
     pub(crate) fn note_input(&mut self, pane: PaneId, bytes: &[u8]) {
+        if self.panes.get_mut(&pane).and_then(|p| p.correction.take()).is_some() { self.dirty = true; }
         self.mask_inspection_input(pane, false);
         let Some(prompt) = self.prompts.get_mut(&pane) else { return };
         if prompt.pending_fill.take().is_some() {

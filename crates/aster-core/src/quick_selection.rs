@@ -284,8 +284,12 @@ impl App {
             return;
         }
         if !selection.open {
-            self.push(Effect::SetPrimarySelection(target.text.clone()));
-            self.push(Effect::SetClipboard(target.text));
+            let text = match (&self.secret_patterns, self.terminal(selection.pane)) {
+                (Some(patterns), Some(terminal)) => patterns.fragment(&terminal.lock(), target.line, target.column, &target.text),
+                _ => target.text,
+            };
+            self.push(Effect::SetPrimarySelection(text.clone()));
+            self.push(Effect::SetClipboard(text));
         } else if target.kind == Kind::Url {
             self.push(Effect::Open(target.text));
         } else if target.kind == Kind::Address {

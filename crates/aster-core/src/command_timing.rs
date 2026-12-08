@@ -25,6 +25,7 @@ impl App {
     pub(crate) fn shell_command_started(&mut self, pane: PaneId) {
         let now = self.clock();
         if let Some(pane) = self.panes.get_mut(&pane).filter(|pane| pane.exited.is_none()) {
+            pane.correction = None;
             pane.command_started = Some(now);
         }
     }
@@ -37,6 +38,7 @@ impl App {
         if started.is_some_and(|start| self.clock().saturating_duration_since(start) > Duration::from_secs(10)) {
             if let Some(p) = self.panes.get_mut(&pane) { p.status.long_finished(); }
         }
+        self.offer_correction(pane, code);
         let watched = self.finish_command_watch(pane, seq);
         if let Some(key) = watched.filter(|_| self.config.notifications.command_finished) {
             return self.notify_command_finished(key, code);

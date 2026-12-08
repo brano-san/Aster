@@ -29,6 +29,38 @@ fn write(a: &mut App, pane: PaneId, text: &str) {
 }
 
 #[test]
+fn clipboard_reads_require_separate_session_consent_and_ignore_stale_replies() {
+    let mut a = app_with("");
+    let pane = a.focused_pane().unwrap();
+    let generation = a.panes[&pane].generation;
+    a.terminal(pane).unwrap().lock().feed(b"\x1b]52;c;?\x1b\\");
+    a.woken();
+    assert_eq!(a.paste_confirm().unwrap().reason, PasteReason::ClipboardRead);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::RequestTargetedPaste(_))));
+    key(&mut a, Key::Left);
+    key(&mut a, Key::Enter);
+    let read = a.take_effects().into_iter().find_map(|e| if let Effect::RequestTargetedPaste(target) = e { Some(target) } else { None }).unwrap();
+    a.on_event(read.event("sample".into()));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write {pane: id, bytes} if *id == pane && bytes == b"\x1b]52;c;c2FtcGxl\x1b\\")));
+    a.program_clipboard_read(pane, generation, b'p', true);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::RequestPrimaryPaste(_))));
+    a.panes.get_mut(&pane).unwrap().generation += 1;
+    a.on_event(read.event("old".into()));
+    assert!(a.take_effects().is_empty());
+    a.program_clipboard_read(pane, generation + 1, b'c', false);
+    key(&mut a, Key::Enter);
+    a.program_clipboard_read(pane, generation + 1, b'c', false);
+    assert!(a.paste_confirm().is_none());
+    assert!(a.take_effects().is_empty());
+    a.config.terminal.clipboard_read = ClipboardRead::Allow;
+    a.program_clipboard_read(pane, generation + 1, b'c', false);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::RequestTargetedPaste(_))));
+    a.config.terminal.clipboard_read = ClipboardRead::Off;
+    a.program_clipboard_read(pane, generation + 1, b'c', false);
+    assert!(a.take_effects().is_empty());
+}
+
+#[test]
 fn decisions_follow_the_policy_and_the_size_cap() {
     assert_eq!(decide(ClipboardWrite::Allow, false, 10), Decision::Write);
     assert_eq!(decide(ClipboardWrite::Deny, true, 10), Decision::Drop);

@@ -97,7 +97,7 @@ impl App {
         let text = self.overlay.as_ref().and_then(|o| o.history.as_ref()).and_then(|h| h.entries.get(value.parse::<usize>().ok()?)).map(|e| e.command.text.clone());
         self.close_overlay();
         if let Some(text) = text {
-            if copy { self.effects.push(Effect::SetClipboard(text)); }
+            if copy { self.effects.push(Effect::SetClipboard(self.redact_output(text))); }
             else {
                 self.send_paste(pane, &text, 0, 0);
                 if run { self.write(pane, vec![b'\r']); }

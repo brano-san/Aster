@@ -191,7 +191,7 @@ impl crate::app::App {
             term.start_selection(kind, point, aster_vt::Side::Left);
             term.update_selection(point, aster_vt::Side::Right);
             if self.primary.enabled {
-                if let Some(text) = term.selection_text() { self.effects.push(crate::app::Effect::SetPrimarySelection(text)); }
+                if let Some(text) = self.selection_mask(&term).text(&term) { self.effects.push(crate::app::Effect::SetPrimarySelection(text)); }
             }
             self.dirty = true;
         }

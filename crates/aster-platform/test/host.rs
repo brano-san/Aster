@@ -4,6 +4,7 @@ use std::time::Duration;
 
 fn request() -> SpawnRequest {
     SpawnRequest {
+        system_console: false,
         command: "shell".into(),
         args: vec!["-l".into(), "two words".into()],
         cwd: Some(PathBuf::from("/srv/app")),
@@ -102,6 +103,7 @@ fn spawn_requests_survive_encoding() {
     assert_eq!(decode_request(&encode_request(&request())), Some(request()));
     let mut bare = request();
     bare.cwd = None;
+    bare.system_console = true;
     bare.env.clear();
     assert_eq!(decode_request(&encode_request(&bare)), Some(bare));
     assert_eq!(decode_request(&[1, 2, 3]), None);

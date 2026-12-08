@@ -1,9 +1,12 @@
 #![cfg(windows)]
 
 mod accessibility;
+mod graphics_file;
 mod autostart;
 mod blur;
 mod conpty;
+mod console_api;
+pub use conpty::console_backend;
 mod d3d;
 pub mod defterm;
 mod defterm_registration;
@@ -105,6 +108,8 @@ impl Platform for Windows {
             }
         }
     }
+
+    fn read_graphics_file(path: &std::path::Path, remove: bool, limit: usize) -> std::io::Result<Vec<u8>> { graphics_file::load(path, remove, limit) }
 
     fn text() -> Result<DWriteText, PlatformError> {
         DWriteText::new()

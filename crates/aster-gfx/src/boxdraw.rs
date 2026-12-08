@@ -1,3 +1,6 @@
+mod mosaics;
+mod shapes;
+
 const LINES: [&str; 128] = [
     "0101", "0202", "1010", "2020", "0101", "0202", "1010", "2020", "0101", "0202", "1010", "2020", "0110", "0210", "0120", "0220", "0011", "0012", "0021", "0022", "1100", "1200", "2100", "2200", "1001", "1002",
     "2001", "2002", "1110", "1210", "2110", "1120", "2120", "2210", "1220", "2220", "1011", "1012", "2011", "1021", "2021", "2012", "1022", "2022", "0111", "0112", "0211", "0212", "0121", "0122", "0221", "0222",
@@ -9,8 +12,9 @@ const LINES: [&str; 128] = [
 pub fn is_procedural(c: char) -> bool {
     match c as u32 {
         code @ 0x2500..=0x257F => !LINES[(code - 0x2500) as usize].contains('3'),
-        0x2580..=0x259F | 0xE0B0..=0xE0B3 => true,
-        _ => false,
+        0x2580..=0x259F | 0x2800..=0x28FF | 0xE0B0..=0xE0BF | 0xE0D2 | 0xE0D4 |
+        0x1FB00..=0x1FB92 | 0x1FB94..=0x1FBAF | 0x1CD00..=0x1CDE5 => true,
+        code => shapes::supported(code),
     }
 }
 
@@ -170,7 +174,13 @@ pub fn rasterize(c: char, w: u32, h: u32) -> Option<Vec<u8>> {
             spec => arms(&mut m, spec.as_bytes(), light),
         },
         0x2580..=0x259F => blocks(&mut m, code),
-        _ => powerline(&mut m, code, light),
+        0x2800..=0x28FF => mosaics::braille(&mut m, code),
+        0x1FB00..=0x1FB3B => mosaics::sextant(&mut m, code),
+        0x1CD00..=0x1CDE5 => mosaics::octant(&mut m, code),
+        0x1FB3C..=0x1FBAF => mosaics::legacy(&mut m, code, light),
+        0xE0B0..=0xE0B3 => powerline(&mut m, code, light),
+        0xE0B4..=0xE0D4 => shapes::separator(&mut m, code, light),
+        _ => shapes::geometric(&mut m, code, light),
     }
     Some(m.data)
 }

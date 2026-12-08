@@ -121,6 +121,18 @@ pub fn config_checks(path: Option<&Path>, text: Option<std::io::Result<String>>)
             }
         },
     };
+    for (profile, settings) in (config.logging != Default::default()).then(|| ("default", config.logging.clone())).into_iter().chain(config.profiles.iter()
+        .filter(|p| !p.logging.empty()).map(|p| (p.name.as_str(), aster_core::profile::effective(p, &config).logging.resolve(&config.logging)))) {
+        let detail = crate::session_log::file_name(&settings.file_name, profile, "host", 0, 0)
+            .and_then(|_| crate::session_log::directory(&settings, path.parent()))
+            .and_then(|dir| if dir.ancestors().find(|p| p.exists()).is_some_and(|p| !p.is_dir()) {
+                Err(std::io::Error::other("path contains a non-directory"))
+            } else { Ok(dir) });
+        match detail {
+            Ok(dir) => out.push(check("config", format!("session log ({profile})"), Status::Ok, dir.display().to_string())),
+            Err(error) => out.push(check("config", format!("session log ({profile})"), Status::Warn, error.to_string())),
+        }
+    }
     (out, config)
 }
 
@@ -153,6 +165,11 @@ pub fn shell_checks(profiles: &[Profile], config: &Config) -> Vec<Check> {
         return vec![check("shells", "detected", Status::Warn, "no local shells were found")];
     }
     profiles.iter().map(|profile| {
+        if let Some(layout) = &profile.layout {
+            let missing = layout.invalid_profile(profiles);
+            return check("layouts", profile.name.clone(), if missing.is_some() { Status::Warn } else { Status::Ok },
+                missing.map_or_else(|| "pane profiles available".into(), |id| format!("missing pane profile {id}")));
+        }
         let command = std::iter::once(profile.command.as_str()).chain(profile.args.iter().map(|arg| if arg.chars().count() > 64 { "…" } else { arg.as_str() })).collect::<Vec<_>>().join(" ");
         let enabled = aster_core::profile::effective(profile, config).shell_integration.unwrap_or(config.terminal.shell_integration);
         check("shells", profile.name.clone(), Status::Ok, format!("{command} · {}", integration(profile, enabled)))
@@ -181,12 +198,21 @@ pub fn collect<P: Platform>() -> Vec<Check> {
         check("system", "version", Status::Ok, format!("Aster {}", env!("CARGO_PKG_VERSION"))),
         check("system", "os", Status::Ok, format!("{} {} {}", std::env::consts::OS, P::os_version(), std::env::consts::ARCH).replace("  ", " ")),
     ];
+    #[cfg(target_os = "linux")]
+    if !aster_platform_linux::global_shortcut::available() {
+        out.push(check("system", "global shortcut", Status::Warn, "Bind aster action toggle-window in the desktop settings"));
+    }
     let path = crate::config_path::<P>();
     let portable = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("data"))).is_some_and(|dir| dir.is_dir());
     out.push(check("system", "portable", Status::Ok, if portable { "yes, data folder next to the executable" } else { "no" }));
     let text = path.as_deref().filter(|path| path.exists()).map(std::fs::read_to_string);
     let (config_checks, config) = config_checks(path.as_deref(), text);
     out.extend(config_checks);
+    #[cfg(windows)]
+    match aster_platform_windows::console_backend(config.terminal.bundled_console) {
+        Ok(which) => out.push(check("system", "pseudo-console", Status::Ok, which)),
+        Err(error) => out.push(check("system", "pseudo-console", Status::Fail, error.to_string())),
+    }
     if let Ok(dir) = std::env::current_dir() {
         let request = aster_core::project_commands::Request { cwd: dir.to_str().map(str::to_owned), pid: None, fallback: None, grant: None };
         match crate::project_commands::load::<P>(request) {
@@ -202,6 +228,19 @@ pub fn collect<P: Platform>() -> Vec<Check> {
     for warning in config.hotkeys.reporting_warnings() { out.push(check("config", "shortcuts", Status::Warn, warning)); }
     for pattern in config.invalid_quick_select_patterns() {
         out.push(check("config", "quick select", Status::Warn, format!("Invalid quick select pattern: {pattern}")));
+    }
+    for (index, rule) in config.tab_rules.iter().enumerate() {
+        let detail = rule.error().unwrap_or("valid");
+        out.push(check("config", format!("tab rule {}", index + 1), if detail == "valid" { Status::Ok } else { Status::Warn }, detail));
+    }
+    if !config.privacy.secret_patterns.is_empty() {
+        let (_, invalid) = aster_core::secret_mask::Patterns::compile(&config.privacy.secret_patterns);
+        for index in invalid {
+            out.push(check("config", "secret patterns", Status::Warn, format!("Invalid privacy.secret-patterns entry {}", index + 1)));
+        }
+    }
+    for set in &config.env_sets {
+        out.push(check("config", format!("environment set {}", set.name), if set.valid() { Status::Ok } else { Status::Warn }, if set.valid() { "valid" } else { "invalid name or value source" }));
     }
     for item in &config.macros {
         for error in item.wait_errors() { out.push(check("config", format!("macro {}", item.name), Status::Warn, error)); }

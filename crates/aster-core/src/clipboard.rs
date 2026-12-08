@@ -1,11 +1,11 @@
 use aster_vt::{Flags, Palette, Terminal};
 use std::fmt::Write;
 
-pub(crate) fn selection_html(terminal: &Terminal, palette: &Palette) -> String {
+pub(crate) fn selection_html(terminal: &Terminal, palette: &Palette, mask: &crate::secret_mask::SelectionMask) -> String {
     let mut html = String::from("<pre>");
     let mut previous = None;
-    terminal.selected_cells(|cell| {
-        let Some(cell) = cell else {
+    terminal.selected_cells_at(|cell| {
+        let Some((point, cell)) = cell else {
             html.push('\n');
             return;
         };
@@ -18,6 +18,10 @@ pub(crate) fn selection_html(terminal: &Terminal, palette: &Palette) -> String {
             let weight = if bold { "bold" } else { "normal" };
             write!(html, "<span style=\"color:#{:02x}{:02x}{:02x};background-color:#{:02x}{:02x}{:02x};font-weight:{weight}\">", fg.r, fg.g, fg.b, bg.r, bg.g, bg.b).unwrap();
             previous = Some((fg, bg, bold));
+        }
+        if let Some(replacement) = mask.replacement(point) {
+            html.push_str(replacement);
+            return;
         }
         for c in std::iter::once(cell.c).chain(cell.zerowidth().into_iter().flatten().copied()) {
             match c {
