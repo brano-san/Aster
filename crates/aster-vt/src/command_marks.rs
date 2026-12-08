@@ -93,6 +93,7 @@ pub(crate) struct Marks {
     prompt_open: bool,
     redraw_prompt: Option<Position>,
     input_end: Option<Position>,
+    right_prompt: Option<Position>,
     running: Option<Pending>,
     commands: BTreeMap<u64, Command>,
     commands_by_start: BTreeSet<(Position, u64)>,
@@ -137,6 +138,7 @@ impl Marks {
             CommandMark::Prompt { redraw } => {
                 self.prompt_open = true;
                 self.redraw_prompt = redraw.then_some(position);
+                self.right_prompt = None;
                 self.input_end = None;
                 self.prompt_serial = self.prompt_serial.wrapping_add(1);
                 self.prompts.insert(position);
@@ -219,6 +221,7 @@ impl Marks {
         self.input = self.input.and_then(&mut position);
         self.redraw_prompt = self.redraw_prompt.and_then(&mut position);
         self.input_end = self.input_end.and_then(&mut position);
+        self.right_prompt = self.right_prompt.and_then(&mut position);
         if let Some(running) = self.running.as_mut() {
             running.input = running.input.and_then(&mut position);
             running.output = running.output.and_then(&mut position);
@@ -320,7 +323,7 @@ impl Marks {
         }
         let mut cells = HashMap::new();
         let mut anchors = HashMap::new();
-        let points = self.prompts.iter().copied().chain(self.matches.values().copied()).chain(self.navigation).chain(self.input).chain(self.input_end).chain(self.redraw_prompt)
+        let points = self.prompts.iter().copied().chain(self.matches.values().copied()).chain(self.navigation).chain(self.input).chain(self.input_end).chain(self.right_prompt).chain(self.redraw_prompt)
             .chain(self.running.as_ref().and_then(|running| running.output))
             .chain(self.running.as_ref().and_then(|running| running.input))
             .chain(self.commands.values().filter_map(|command| command.input))

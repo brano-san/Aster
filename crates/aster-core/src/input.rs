@@ -158,7 +158,7 @@ pub enum Event {
     Timer,
     SessionEnding,
     GlobalHotkey,
-    NotificationDismissed(crate::notifications::Target),
+    NotificationEnded(crate::notifications::Target, crate::notifications::NotificationEnd),
     NotificationClicked(crate::notifications::Target),
     Accessibility(crate::accessibility::Action),
     AccessibilityRefresh,

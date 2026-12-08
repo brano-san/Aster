@@ -265,6 +265,7 @@ fn localized_diagnostics_preserve_targets_and_driver_details() {
     assert_eq!(ssh_error("deploy@prod: permission denied"), "deploy@prod: доступ запрещён");
     assert_eq!(ssh_error("SSH handshake with host:2222 timed out after 800 ms"), "Истекло время установки SSH-соединения с host:2222 (800 мс)");
     assert_eq!(ssh_error("Cannot check the host key of node:2222: driver message"), "Не удалось проверить ключ узла node:2222: driver message");
+    assert_eq!(ssh_error("The remote file may be incomplete: /conf: failure"), "Удалённый файл может быть записан не полностью: /conf: failure");
     assert_eq!(ssh_error("unclassified detail"), "unclassified detail");
     assert_eq!(platform_error(std::io::ErrorKind::PermissionDenied, "detail 17"), "Доступ запрещён: detail 17");
     assert_eq!(platform_error(std::io::ErrorKind::Other, "The administrator request was declined"), "Запрос прав администратора отклонён");

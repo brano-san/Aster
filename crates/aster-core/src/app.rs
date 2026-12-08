@@ -3049,7 +3049,7 @@ impl App {
             }
             Event::Timer => self.on_timer(),
             Event::GlobalHotkey => {}
-            Event::NotificationDismissed(target) => self.notification_dismissed(target),
+            Event::NotificationEnded(target, reason) => self.notification_ended(target, reason),
             Event::NotificationClicked(tab) => self.notification_clicked(tab),
         }
     }
@@ -3632,7 +3632,7 @@ impl App {
             self.push(Effect::Open(link.target));
         } else if !link.explicit || link.target.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://")) {
             if let Some(effect) = self.open_output_path(link.pane, link.target.clone()) { self.push(effect); }
-            else if !link.explicit { self.push(Effect::Open(link.target)); }
+            else if !link.explicit { self.push(Effect::Open(open_target(&link.target))); }
             else { self.output_path_failed(); }
         } else { self.output_path_failed(); }
     }

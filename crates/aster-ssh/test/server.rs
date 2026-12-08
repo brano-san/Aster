@@ -317,6 +317,7 @@ pub struct Fs {
     files: HashMap<String, std::fs::File>,
     next: u64,
     pub publish_fault: Option<PublishFault>,
+    pub fail_writes: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -324,7 +325,7 @@ pub enum PublishFault { Overwrite, Install, Write, DirectoryDenied, ReadOnly, Fo
 
 impl Fs {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, publish_fault: None }
+        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, publish_fault: None, fail_writes: None }
     }
 
     fn local(&self, path: &str) -> PathBuf {
@@ -436,6 +437,9 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn write(&mut self, id: u32, handle: String, offset: u64, data: Vec<u8>) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        if self.fail_writes.as_ref().is_some_and(|count| count.load(std::sync::atomic::Ordering::SeqCst) > 0 && count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0) {
+            return Err(Self::Error::Failure);
+        }
         if self.publish_fault == Some(PublishFault::Write) { return Err(Self::Error::Failure); }
         use std::io::{Seek, SeekFrom, Write};
         let file = self.files.get_mut(&handle).ok_or(russh_sftp::protocol::StatusCode::Failure)?;

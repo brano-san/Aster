@@ -22,12 +22,35 @@ impl Marks {
         if term.mode().contains(TermMode::ALT_SCREEN) { return; }
         let c = &term.grid().cursor;
         let cursor = Position { row: self.base + i64::from(c.point.line.0), column: c.point.column.0 + usize::from(c.input_needs_wrap) };
-        if cursor >= *end { *end = cursor; return; }
         if self.input.is_none_or(|start| cursor < start) { return; }
-        let row = &term.grid()[c.point.line];
-        let limit = if cursor.row == end.row { end.column.min(term.columns()) } else { term.columns() };
-        if let Some(index) = row[..][cursor.column..limit].iter().position(|cell| cell.flags.contains(Flags::DIM)) {
-            *end = Position { row: cursor.row, column: cursor.column + index };
+        let mut visible = cursor;
+        let mut line = c.point.line;
+        let mut column = cursor.column;
+        loop {
+            let row = &term.grid()[line];
+            let absolute = self.base + i64::from(line.0);
+            let stop = self.right_prompt.filter(|p| p.row == absolute && p.column > column && p.column <= term.columns()
+                && row[Column(p.column - 1)].c == ' ').map_or(term.columns(), |p| p.column);
+            for (index, cell) in row[..][column..stop].iter().enumerate() {
+                if cell.flags.contains(Flags::DIM) { *end = visible; return; }
+                if cell.c != ' ' || cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    visible = Position { row: absolute, column: column + index + 1 };
+                }
+            }
+            if stop < term.columns() || line == term.bottommost_line() || !row[term.last_column()].flags.contains(Flags::WRAPLINE) {
+                if end.row <= absolute { *end = visible; }
+                return;
+            }
+            line += 1;
+            column = 0;
+        }
+    }
+
+    pub(crate) fn horizontal_jump(&mut self, term: &Term<Listener>, from: Point) {
+        let to = term.grid().cursor.point;
+        if self.prompt_open && !term.mode().contains(TermMode::ALT_SCREEN) && from.line == to.line && from.column < to.column
+            && term.grid()[to.line][Column(to.column.0 - 1)].c == ' ' && to.column.0 >= term.grid()[to.line].line_length().0 {
+            self.right_prompt = Some(Position { row: self.base + i64::from(to.line.0), column: to.column.0 });
         }
     }
 

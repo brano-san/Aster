@@ -11,6 +11,13 @@ pub enum Target {
     Program { pane: PaneId, ticket: u64 },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotificationEnd {
+    TimedOut,
+    Dismissed,
+    Forgotten,
+}
+
 #[derive(Clone, Debug)]
 pub struct Notification {
     pub target: Target,
@@ -213,12 +220,13 @@ impl App {
         }
     }
 
-    pub(crate) fn notification_dismissed(&mut self, target: Target) {
+    pub(crate) fn notification_ended(&mut self, target: Target, reason: NotificationEnd) {
+        if reason == NotificationEnd::TimedOut { return; }
         let Target::Program { pane, ticket } = target else { return };
         let Some(p) = self.panes.get_mut(&pane) else { return };
         let Some(pos) = p.notes.live.iter().position(|n| n.ticket == ticket && n.generation == p.generation) else { return };
         let note = p.notes.live.remove(pos).unwrap();
-        if note.report.close && p.exited.is_none() && !p.disconnected {
+        if reason == NotificationEnd::Dismissed && note.report.close && p.exited.is_none() && !p.disconnected {
             self.push(Effect::Write { pane, bytes: format!("\x1b]99;i={}:p=close;\x1b\\", note.id).into_bytes() });
         }
     }

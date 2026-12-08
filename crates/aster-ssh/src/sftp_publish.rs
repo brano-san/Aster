@@ -3,6 +3,19 @@ use russh_sftp::client::{error::Error, fs::File, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::AsyncWriteExt;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SaveRisk { Unchanged, Busy, Incomplete }
+
+#[derive(Debug)]
+pub(super) struct SaveError {
+    pub message: String,
+    pub risk: SaveRisk,
+}
+
+impl From<String> for SaveError {
+    fn from(message: String) -> Self { Self { message, risk: SaveRisk::Unchanged } }
+}
+
 fn sibling(remote: &str, role: &str, nonce: u32) -> String {
     join(&parent(remote), &format!(".{}.aster-{role}-{nonce:08x}", file_name(remote)))
 }
@@ -63,7 +76,7 @@ async fn write_and_close(mut file: File, path: &str, write: impl AsyncFnOnce(&mu
     written.and(file.shutdown().await.map_err(|e| format!("{path}: {e}")))
 }
 
-async fn in_place(session: &SftpSession, remote: &str, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, String> {
+async fn in_place(session: &SftpSession, remote: &str, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, SaveError> {
     let file = match metadata(session, remote).await? {
         Some(attrs) => {
             ensure_writable(remote, &attrs)?;
@@ -71,12 +84,14 @@ async fn in_place(session: &SftpSession, remote: &str, write: impl AsyncFnOnce(&
         }
         None => session.open_with_flags(remote, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE).await,
     }.map_err(|e| format!("{remote}: {e}"))?;
-    write_and_close(file, remote, write).await?;
+    write_and_close(file, remote, write).await.map_err(|error| SaveError {
+        message: format!("The remote file may be incomplete: {error}"), risk: SaveRisk::Incomplete,
+    })?;
     tracing::warn!("saved {remote} in place without atomic replacement");
     Ok(false)
 }
 
-pub(super) async fn publish(session: &SftpSession, remote: &str, allow_in_place: bool, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, String> {
+pub(super) async fn publish(session: &SftpSession, remote: &str, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, SaveError> {
     let old = metadata(session, remote).await?;
     if let Some(attrs) = &old { ensure_writable(remote, attrs)?; }
     let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
@@ -86,9 +101,9 @@ pub(super) async fn publish(session: &SftpSession, remote: &str, allow_in_place:
         attrs.permissions = Some(if old.is_some() { 0o600 } else { 0o666 });
         match session.open_with_flags_and_attributes(&path, flags, attrs).await {
             Ok(file) => break (path, file),
-            Err(Error::Status(s)) if allow_in_place && s.status_code == StatusCode::PermissionDenied => return in_place(session, remote, write).await,
+            Err(Error::Status(s)) if s.status_code == StatusCode::PermissionDenied => return in_place(session, remote, write).await,
             Err(e) => {
-                if metadata(session, &path).await?.is_none() { return Err(format!("{path}: {e}")); }
+                if metadata(session, &path).await?.is_none() { return Err(format!("{path}: {e}").into()); }
             }
         }
     };
@@ -99,7 +114,6 @@ pub(super) async fn publish(session: &SftpSession, remote: &str, allow_in_place:
             if created.and_then(|attrs| attrs.uid).is_some_and(|uid| uid != owner) {
                 let mut file = file;
                 file.shutdown().await.map_err(|e| format!("{temp}: {e}"))?;
-                if !allow_in_place { return Err(format!("{remote}: replacement would change owner")); }
                 return in_place(session, remote, write).await;
             }
         }
@@ -111,7 +125,10 @@ pub(super) async fn publish(session: &SftpSession, remote: &str, allow_in_place:
     if !installed {
         if let Err(cleanup) = session.remove_file(&temp).await {
             if !file_is_missing(&cleanup) {
-                if let Err(error) = result { return Err(format!("{error}; {temp}: {cleanup}")); }
+                if let Err(mut error) = result {
+                    error.message.push_str(&format!("; {temp}: {cleanup}"));
+                    return Err(error);
+                }
                 tracing::warn!("saved {remote}, could not remove temporary file {temp}: {cleanup}");
             }
         }

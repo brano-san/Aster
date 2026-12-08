@@ -2988,11 +2988,13 @@ fn snippets_always_filter_controls_in_raw_paste_mode() {
 }
 
 #[test]
-fn detected_path_uses_system_opener_when_pane_has_no_local_path_context() {
+fn detected_path_fallback_strips_line_and_column_without_local_context() {
     let (mut a, mut gfx) = app();
     a.open_tab(Profile { ssh: Some("user@host".into()), ..Default::default() });
     a.frame(&mut gfx, false);
     let pane = a.focused_pane().unwrap();
-    a.use_link(HoverLink { pane, target: "/srv/log".into(), explicit: false, segments: Vec::new() }, false);
-    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Open(path) if path == "/srv/log")));
+    for target in ["/srv/log.txt", "/srv/log.txt:12:3"] {
+        a.use_link(HoverLink { pane, target: target.into(), explicit: false, segments: Vec::new() }, false);
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Open(path) if path == "/srv/log.txt")));
+    }
 }

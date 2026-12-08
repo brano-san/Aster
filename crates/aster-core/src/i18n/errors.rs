@@ -2,6 +2,12 @@ use super::{t, tf};
 use std::io::ErrorKind;
 
 pub fn ssh_error(message: &str) -> String {
+    if let Some(detail) = message.strip_prefix("The remote file may be incomplete: ") {
+        return tf("The remote file may be incomplete: {error}", &[("error", detail)]);
+    }
+    if let Some(target) = message.strip_suffix(": upload in progress") {
+        return tf("{target}: upload in progress", &[("target", target)]);
+    }
     if let Some(target) = message.strip_suffix(": permission denied") {
         return tf("{target}: permission denied", &[("target", target)]);
     }

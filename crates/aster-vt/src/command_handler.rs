@@ -387,7 +387,24 @@ impl Handler for HandlerWithMarks<'_> {
         self.term.clipboard_load(clipboard, terminator);
     }
 
-    fn goto(&mut self, line: i32, col: usize) { self.observe_line(true); self.term.goto(line, col); }
+    fn goto(&mut self, line: i32, col: usize) {
+        self.observe_line(true);
+        let from = self.term.grid().cursor.point;
+        self.term.goto(line, col);
+        self.marks.horizontal_jump(self.term, from);
+    }
+
+    fn goto_col(&mut self, col: usize) {
+        let from = self.term.grid().cursor.point;
+        self.term.goto_col(col);
+        self.marks.horizontal_jump(self.term, from);
+    }
+
+    fn move_forward(&mut self, count: usize) {
+        let from = self.term.grid().cursor.point;
+        self.term.move_forward(count);
+        self.marks.horizontal_jump(self.term, from);
+    }
     fn clear_line(&mut self, mode: LineClearMode) {
         let right = matches!(mode, LineClearMode::Right | LineClearMode::All);
         self.term.clear_line(mode);
@@ -408,11 +425,9 @@ impl Handler for HandlerWithMarks<'_> {
     forward! {
         set_cursor_style(style: Option<CursorStyle>);
         set_cursor_shape(shape: CursorShape);
-        goto_col(col: usize);
         insert_blank(count: usize);
 
         device_status(status: usize);
-        move_forward(count: usize);
         move_backward(count: usize);
         backspace();
         carriage_return();

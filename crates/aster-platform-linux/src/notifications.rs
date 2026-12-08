@@ -55,7 +55,7 @@ pub(crate) fn show(notification: &Notification) -> io::Result<Option<Event>> {
         return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
     }
     let clicked = reader.join().map_err(|_| io::Error::other("notification reader stopped"))??;
-    Ok(Some(if clicked { Event::NotificationClicked(notification.target) } else { Event::NotificationDismissed(notification.target) }))
+    Ok(clicked.then_some(Event::NotificationClicked(notification.target)))
 }
 
 fn close(id: u32) -> io::Result<()> {

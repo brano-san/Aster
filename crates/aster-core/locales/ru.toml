@@ -193,6 +193,8 @@
 "XANY flow control is unavailable on this platform." = "Управление потоком XANY недоступно на этой платформе."
 "Mark and space parity are unavailable on this platform." = "Режимы чётности Mark и Space недоступны на этой платформе."
 "1.5 stop bits are unavailable on this platform." = "Полтора стоп-бита недоступны на этой платформе."
+"The remote file may be incomplete: {error}" = "Удалённый файл может быть записан не полностью: {error}"
+"{target}: upload in progress" = "{target}: идёт загрузка файла"
 "{target}: permission denied" = "{target}: доступ запрещён"
 "Cannot connect to {target}: {error}" = "Не удалось подключиться к {target}: {error}"
 "SSH handshake with {host} failed: {error}" = "Не удалось установить SSH-соединение с {host}: {error}"

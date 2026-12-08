@@ -169,7 +169,42 @@ fn notification_dismissal_reports_once_to_the_originating_pane() {
     app.terminal(pane).unwrap().lock().feed(b"\x1b]99;i=build:c=1:d=0;Build\x07\x1b]99;i=build:p=body;Done\x07");
     app.woken();
     let note = app.take_effects().into_iter().find_map(|e| if let Effect::Notify(n) = e { Some(n) } else { None }).unwrap();
-    for _ in 0..2 { app.on_event(Event::NotificationDismissed(note.target)); }
+    for _ in 0..2 { app.on_event(Event::NotificationEnded(note.target, NotificationEnd::Dismissed)); }
     assert_eq!(app.focused_pane(), focus);
     assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::Write { pane: p, bytes } if *p == pane && bytes == b"\x1b]99;i=build:p=close;\x1b\\")).count(), 1);
+}
+
+#[test]
+fn timeout_preserves_notification_for_activation_or_explicit_dismissal() {
+    for outcome in [NotificationEnd::Dismissed, NotificationEnd::Forgotten, NotificationEnd::TimedOut] {
+        let mut app = output_watch_app();
+        let pane = app.focused_pane().unwrap();
+        app.run(Action::SplitRight);
+        let other = app.focused_pane();
+        app.program_notify(pane, "title".into(), "body".into(), "id".into(), aster_vt::NotificationReports { activation: true, close: true }, false);
+        let target = app.take_effects().into_iter().find_map(|e| if let Effect::Notify(n) = e { Some(n.target) } else { None }).unwrap();
+        app.on_event(Event::NotificationEnded(target, NotificationEnd::TimedOut));
+        assert!(app.take_effects().is_empty());
+        assert_eq!(app.focused_pane(), other);
+        for _ in 0..2 { app.on_event(Event::NotificationEnded(target, outcome)); }
+        for _ in 0..2 { app.on_event(Event::NotificationClicked(target)); }
+        let writes: Vec<_> = app.take_effects().into_iter().filter_map(|e| match e {
+            Effect::Write { pane: p, bytes } if p == pane => Some(bytes),
+            _ => None,
+        }).collect();
+        match outcome {
+            NotificationEnd::TimedOut => {
+                assert_eq!(app.focused_pane(), Some(pane));
+                assert_eq!(writes, [b"\x1b]99;i=id;\x1b\\".to_vec()]);
+            }
+            NotificationEnd::Dismissed => {
+                assert_eq!(app.focused_pane(), other);
+                assert_eq!(writes, [b"\x1b]99;i=id:p=close;\x1b\\".to_vec()]);
+            }
+            NotificationEnd::Forgotten => {
+                assert_eq!(app.focused_pane(), other);
+                assert!(writes.is_empty());
+            }
+        }
+    }
 }

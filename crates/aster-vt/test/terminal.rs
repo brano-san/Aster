@@ -932,3 +932,22 @@ fn unchanged_sticky_command_reuses_text_across_frames() {
     let next = t.visible_command_blocks();
     assert_eq!(first[0].sticky.as_ref().unwrap().command.as_ptr(), next[0].sticky.as_ref().unwrap().command.as_ptr());
 }
+
+#[test]
+fn prompt_click_tracks_inserted_and_reprinted_input_suffixes() {
+    for edit in [b"\x1b[@X".as_slice(), b"Xbc\x1b[2D"] {
+        let (mut t, _) = term(16, 4);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07abc");
+        t.feed(b"\x1b[2D");
+        t.feed(edit);
+        assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(14)), Side::Left), Some(2));
+    }
+}
+
+#[test]
+fn prompt_click_follows_a_reprinted_suffix_onto_a_wrapped_row() {
+    let (mut t, _) = term(6, 4);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07abcd");
+    t.feed(b"\x1b[4GXbcd\x1b[A\x1b[5G");
+    assert_eq!(t.input_cursor_delta(Point::new(Line(1), Column(4)), Side::Left), Some(3));
+}

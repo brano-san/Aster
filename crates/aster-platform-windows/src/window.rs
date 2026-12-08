@@ -1,7 +1,7 @@
 use crate::{accessibility, err};
 use aster_core::config::WindowFrame;
 use aster_core::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, PasteTarget, Preedit};
-use aster_core::notifications::Notification;
+use aster_core::notifications::{Notification, NotificationEnd};
 use aster_gfx::render::Rect;
 use aster_platform::{DockSlide, DockSpec, Placement, PlatformError, Waker, Window, WindowHandler, WindowId, WindowOptions, WindowSystem};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -52,7 +52,7 @@ enum HubEvent {
     ContinueQuit,
     Balloon(WindowId, Notification),
     WithdrawBalloon(u64),
-    Toast(windows::UI::Notifications::ToastNotification),
+    Toast(crate::notifications::TrackedToast),
     NotificationEvent(WindowId, Event),
 }
 
@@ -330,8 +330,8 @@ impl Window for Win32Window {
             let target = notification.target;
             match crate::notifications::toast(&notification,
                 move || activate.post(HubEvent::NotificationEvent(window, Event::NotificationClicked(target))),
-                move || dismiss.post(HubEvent::NotificationEvent(window, Event::NotificationDismissed(target)))) {
-                Ok(Some(toast)) => queue.post(HubEvent::Toast(toast)),
+                move |reason| dismiss.post(HubEvent::NotificationEvent(window, Event::NotificationEnded(target, reason)))) {
+                Ok(Some(toast)) => queue.post(HubEvent::Toast(crate::notifications::TrackedToast::new(window, target, toast))),
                 Ok(None) => queue.post(HubEvent::Balloon(window, notification)),
                 Err(error) => {
                     tracing::debug!("toast notification: {error}");
@@ -685,7 +685,7 @@ pub(crate) struct Node<H> {
 
 struct Shared<H> {
     tray: crate::tray::Tray,
-    toasts: RefCell<VecDeque<windows::UI::Notifications::ToastNotification>>,
+    toasts: OnceCell<mpsc::Sender<crate::notifications::TrackedToast>>,
     new_window: WindowOptions,
     quit_window: Cell<Option<WindowId>>,
     queue: HubQueue,
@@ -1042,9 +1042,13 @@ unsafe fn hub_dispatch<H: WindowHandler<Win32>>(ctx: *const (), msg: u32, wp: WP
         }
         Ok(HubEvent::WithdrawBalloon(ticket)) => sh.tray.withdraw(ticket),
         Ok(HubEvent::Toast(toast)) => {
-            let mut toasts = sh.toasts.borrow_mut();
-            if toasts.len() >= 64 { toasts.pop_front(); }
-            toasts.push_back(toast);
+            let history = sh.toasts.get_or_init(|| {
+                let queue = sh.queue.clone();
+                crate::notifications::track_history(move |window, target| {
+                    queue.post(HubEvent::NotificationEvent(window, Event::NotificationEnded(target, NotificationEnd::Forgotten)));
+                })
+            });
+            let _ = history.send(toast);
         }
         Ok(HubEvent::NotificationEvent(window, event)) => {
             if let Some(n) = sh.nodes().iter().find(|n| n.window.id == window) {
@@ -1104,7 +1108,7 @@ impl WindowSystem for Win32 {
                 queue: HubQueue { hwnd: self.hub.0 as isize, tx },
                 events,
                 tray: crate::tray::Tray::new(self.hub, self.hinst),
-                toasts: RefCell::default(),
+                toasts: OnceCell::new(),
                 quit_window: Cell::new(None),
                 new_window: WindowOptions { placement: None, visible: true, ..first.clone() },
                 handler: RefCell::new(handler),
