@@ -1,6 +1,7 @@
 pub mod accessibility;
 pub mod app;
 pub mod background;
+pub mod builtin_sources;
 mod busy;
 mod chord_hint;
 mod clipboard_write;

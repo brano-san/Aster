@@ -1,3 +1,4 @@
+use crate::builtin_sources::BuiltinSource;
 use crate::config::Config;
 use crate::i18n::t;
 use crate::profile::{ProfileDefaults, ProfileGroup};
@@ -49,10 +50,7 @@ fn can_parent(groups: &[ProfileGroup], child: Option<usize>, mut parent: usize) 
 pub(crate) enum Header {
     Group(String),
     Ungrouped,
-    Builtin,
-    Imported,
-    ImportedFile,
-    Serial,
+    Source(BuiltinSource),
 }
 
 impl Header {
@@ -64,10 +62,7 @@ impl Header {
         match self {
             Self::Group(key) => self.group_index(groups).map_or(key, |i| &groups[i].name),
             Self::Ungrouped => t("Ungrouped"),
-            Self::Builtin => t("Built-in"),
-            Self::Imported => t("From ~/.ssh/config"),
-            Self::ImportedFile => t("From ssh-profiles.yaml"),
-            Self::Serial => t("Serial ports"),
+            Self::Source(source) => source.label(),
         }
     }
 }
@@ -95,25 +90,19 @@ impl TreeRow {
 }
 
 fn profile_header(groups: &[ProfileGroup], row: &ProfileRow) -> Header {
-    if row.custom {
-        let group = row.group.as_deref().and_then(|name| groups.iter().find(|g| g.name == name.trim()));
-        group.map_or(Header::Ungrouped, |g| Header::Group(group_key(g).into()))
-    } else if row.id.starts_with("ssh:") {
-        Header::Imported
-    } else if row.id.starts_with("file-config:") {
-        Header::ImportedFile
-    } else if row.id.starts_with("serial:") {
-        Header::Serial
-    } else {
-        Header::Builtin
-    }
+    if let Some(source) = row.source { return Header::Source(source); }
+    let group = row.group.as_deref().and_then(|name| groups.iter().find(|g| g.name == name.trim()));
+    group.map_or(Header::Ungrouped, |g| Header::Group(group_key(g).into()))
 }
 
-pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: &BTreeSet<Header>, query: &str) -> Vec<TreeRow> {
+pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: &BTreeSet<Header>, query: &str, show_hidden: bool) -> Vec<TreeRow> {
     let mut rows = Vec::new();
     let mut members = BTreeMap::<_, Vec<_>>::new();
     for (i, p) in profiles.iter().enumerate() {
-        members.entry(profile_header(groups, p)).or_default().push(i);
+        let group = members.entry(profile_header(groups, p)).or_default();
+        if show_hidden || p.source.is_none() || !p.hidden || p.default {
+            group.push(i);
+        }
     }
     let mut sorted: Vec<_> = (0..groups.len()).collect();
     sorted.sort_by_cached_key(|&i| groups[i].name.to_lowercase());
@@ -141,7 +130,7 @@ pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: 
         }
     }
     rows.push(TreeRow { kind: TreeKind::NewGroup, depth: 0 });
-    for header in [Header::Ungrouped, Header::Builtin, Header::Imported, Header::ImportedFile, Header::Serial] {
+    for header in std::iter::once(Header::Ungrouped).chain(BuiltinSource::ALL.map(Header::Source)) {
         let ungrouped = header == Header::Ungrouped;
         if let Some(profiles) = members.remove(&header) {
             rows.push(TreeRow { kind: TreeKind::Header(header), depth: 0 });
@@ -202,7 +191,7 @@ pub(crate) fn reveal_profile(id: &str, groups: &[ProfileGroup], profiles: &[Prof
     if collapsed.is_empty() { return false; }
     let Some(index) = profiles.iter().position(|p| p.id == id) else { return false };
     let mut ancestors = Vec::new();
-    for row in tree(groups, profiles, &BTreeSet::new(), "") {
+    for row in tree(groups, profiles, &BTreeSet::new(), "", true) {
         ancestors.truncate(row.depth);
         match row.kind {
             TreeKind::Header(h) => ancestors.push(h),

@@ -6,7 +6,7 @@ fn group(id: &str, name: &str, parent: &str) -> ProfileGroup {
 }
 
 fn profile(id: &str, group: &str, custom: bool) -> ProfileRow {
-    ProfileRow { id: id.into(), name: id.into(), custom, group: (!group.is_empty()).then(|| group.into()), ..ProfileRow::default() }
+    ProfileRow { id: id.into(), name: id.into(), source: (!custom).then(|| BuiltinSource::from_builtin_id(id)), group: (!group.is_empty()).then(|| group.into()), ..ProfileRow::default() }
 }
 
 fn fixture() -> (Vec<ProfileGroup>, Vec<ProfileRow>) {
@@ -22,12 +22,12 @@ fn header(key: &str) -> TreeKind {
 #[test]
 fn tree_orders_groups_by_name_and_indents_nested_profiles() {
     let (groups, profiles) = fixture();
-    let rows = tree(&groups, &profiles, &BTreeSet::new(), "");
+    let rows = tree(&groups, &profiles, &BTreeSet::new(), "", false);
     use TreeKind::*;
     assert_eq!(rows.iter().map(|r| r.kind.clone()).collect::<Vec<_>>(), [
         header("a"), header("rack"), Profile(1), header("z"), NewGroup,
         Header(super::Header::Ungrouped), Profile(2), NewProfile,
-        Header(super::Header::Builtin), Profile(3), Header(super::Header::Imported), Profile(4), Header(super::Header::Serial), Profile(0),
+        Header(super::Header::Source(BuiltinSource::Shells)), Profile(3), Header(super::Header::Source(BuiltinSource::SshConfig)), Profile(4), Header(super::Header::Source(BuiltinSource::SerialPorts)), Profile(0),
         DefaultsHeader, Defaults("local"), Defaults("ssh"), Defaults("serial"), Defaults("socket"),
     ]);
     assert_eq!((rows[0].indent(1.5), rows[1].indent(1.5), rows[2].indent(1.5)), (0.0, 24.0, 48.0));
@@ -36,22 +36,22 @@ fn tree_orders_groups_by_name_and_indents_nested_profiles() {
 #[test]
 fn search_reveals_matching_profiles_and_ancestors_without_changing_collapse() {
     let (groups, profiles) = fixture();
-    let collapsed = BTreeSet::from([Header::Group("a".into()), Header::Imported]);
-    let visible = tree(&groups, &profiles, &collapsed, "");
+    let collapsed = BTreeSet::from([Header::Group("a".into()), Header::Source(BuiltinSource::SshConfig)]);
+    let visible = tree(&groups, &profiles, &collapsed, "", false);
     assert!(!visible.iter().any(|r| r.kind == header("rack") || r.kind == TreeKind::Profile(4)));
-    let matches = tree(&groups, &profiles, &collapsed, "host profile");
+    let matches = tree(&groups, &profiles, &collapsed, "test-host profile", false);
     assert_eq!(matches.into_iter().map(|r| r.kind).collect::<Vec<_>>(), [header("a"), header("rack"), TreeKind::Profile(1)]);
-    let ssh = tree(&groups, &profiles, &collapsed, "ssh:web");
-    assert_eq!(ssh[0].kind, TreeKind::Header(Header::Imported));
+    let ssh = tree(&groups, &profiles, &collapsed, "ssh:web", false);
+    assert_eq!(ssh[0].kind, TreeKind::Header(Header::Source(BuiltinSource::SshConfig)));
     assert_eq!(ssh[1].kind, TreeKind::Profile(4));
-    assert_eq!(visible, tree(&groups, &profiles, &collapsed, ""));
+    assert_eq!(visible, tree(&groups, &profiles, &collapsed, "", false));
 }
 
 #[test]
 fn invalid_parent_links_keep_groups_and_profiles_reachable_once() {
     let groups = vec![group("a", "Alpha", "b"), group("b", "Beta", "Alpha"), group("c", "Gamma", "missing")];
     let profiles = vec![profile("shell", "Unknown", true), profile("remote", "Beta", true)];
-    let rows = tree(&groups, &profiles, &BTreeSet::new(), "");
+    let rows = tree(&groups, &profiles, &BTreeSet::new(), "", false);
     for key in ["a", "b", "c"] {
         assert_eq!(rows.iter().filter(|r| r.kind == header(key)).count(), 1);
     }
@@ -63,14 +63,14 @@ fn invalid_parent_links_keep_groups_and_profiles_reachable_once() {
 #[test]
 fn revealing_a_profile_expands_only_its_path() {
     let (groups, profiles) = fixture();
-    let other = BTreeSet::from([Header::Group("z".into()), Header::Imported]);
+    let other = BTreeSet::from([Header::Group("z".into()), Header::Source(BuiltinSource::SshConfig)]);
     let mut collapsed = other.clone();
     collapsed.extend([Header::Group("a".into()), Header::Group("rack".into())]);
     assert!(!reveal_profile("missing", &groups, &profiles, &mut collapsed));
     assert!(reveal_profile("test-host", &groups, &profiles, &mut collapsed));
     assert_eq!(collapsed, other);
     assert!(!reveal_profile("test-host", &groups, &profiles, &mut collapsed));
-    assert!(tree(&groups, &profiles, &collapsed, "").iter().any(|r| r.kind == TreeKind::Profile(1)));
+    assert!(tree(&groups, &profiles, &collapsed, "", false).iter().any(|r| r.kind == TreeKind::Profile(1)));
     assert!(reveal_profile("ssh:web", &groups, &profiles, &mut collapsed));
     assert_eq!(collapsed, BTreeSet::from([Header::Group("z".into())]));
 }

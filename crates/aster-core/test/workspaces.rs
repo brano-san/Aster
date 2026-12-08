@@ -155,3 +155,15 @@ fn workspace_offer_records_acceptance_and_expiry_but_survives_other_toasts() {
         assert!(OFFERED.lock().unwrap().contains(&key));
     }
 }
+
+#[test]
+fn workspace_excludes_hidden_choices_and_opens_its_saved_default() {
+    let mut a = app();
+    let p = Profile::new("local:wsl:Test", "Test", "wsl", &[]);
+    a.workspace_info.default_profile = Some(p.id.clone());
+    a.profiles.push(p);
+    a.config.builtin_profiles.wsl = false;
+    assert!(!a.workspace_profile_picks().iter().any(|p| p.value == "local:wsl:Test"));
+    a.open_default_tab();
+    assert_eq!(a.tab_title(0), "Test");
+}

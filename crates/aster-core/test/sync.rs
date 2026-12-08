@@ -26,7 +26,7 @@ portable-path = "private path"
 fn extract_includes_only_selected_shareable_settings() {
     let text = extract_at(LOCAL, &[Part::Appearance, Part::Shortcuts], "desk", 101).unwrap();
     let table = text.parse::<toml::Table>().unwrap();
-    assert_eq!(metadata(&text).unwrap(), Metadata { machine: "desk".into(), saved: 101, schema: 1 });
+    assert_eq!(metadata(&text).unwrap(), Metadata { machine: "desk".into(), saved: 101, schema: CURRENT });
     assert_eq!(table["appearance"]["opacity"].as_float(), Some(0.8));
     assert!(table["appearance"].get("background-image").is_none());
     assert_eq!(table["window"]["tab-index"].as_bool(), Some(true));
@@ -42,7 +42,7 @@ fn merge_keeps_local_only_settings_and_resets_omitted_shared_values() {
     let remote = extract("[appearance]\nopacity = 0.6\n[terminal]\n", &[Part::Appearance, Part::Terminal]);
     let merged = merge(LOCAL, &remote, &[Part::Appearance, Part::Terminal, Part::Shortcuts]).unwrap();
     let table = merged.parse::<toml::Table>().unwrap();
-    assert!(merged.starts_with("version = 1\n\n"));
+    assert!(merged.starts_with(&format!("version = {CURRENT}\n\n")));
     assert_eq!(table["appearance"]["opacity"].as_float(), Some(0.6));
     assert_eq!(table["appearance"]["background-image"].as_str(), Some(r"C:\local.png"));
     assert_eq!(table["window"]["width"].as_integer(), Some(900));
@@ -100,4 +100,13 @@ fn rebasing_a_profile_edit_preserves_other_downloaded_profiles() {
     let merged = rebase_settings(&base, &local, &disk).unwrap();
     let profiles: Vec<_> = merged.profiles.iter().map(|p| (p.id.as_str(), p.name.as_str())).collect();
     assert_eq!(profiles, [("two", "Local edit"), ("one", "Remote edit")]);
+}
+
+#[test]
+fn profiles_sync_includes_source_visibility() {
+    let source = "[builtin-profiles]\nserial-ports = false";
+    let shared = extract(source, &[Part::Profiles]);
+    assert!(!extract(source, &[Part::Terminal]).contains("builtin-profiles"));
+    let merged = merge("", &shared, &[Part::Profiles]).unwrap();
+    assert!(!crate::config::Config::parse(&merged).unwrap().builtin_profiles.serial_ports);
 }

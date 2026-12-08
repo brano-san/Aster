@@ -33,3 +33,14 @@ fn folders_keep_windows_paths_in_recent_order_and_drop_duplicates() {
     assert_eq!(items[0].args, ["open", "c:/Work Notes/"]);
     assert_eq!(items[1].args, ["open", r"D:\project"]);
 }
+
+#[test]
+fn jump_list_excludes_recent_profiles_from_hidden_sources() {
+    let mut config = Config::default();
+    config.builtin_profiles.wsl = false;
+    let profiles = [Profile::new("local:wsl:Test", "Test", "", &[]), Profile::new("local:cmd", "Shell", "", &[])];
+    let recent = profiles.each_ref().map(|p| p.id.clone());
+    let list = build(&config, &profiles, &recent, &[]);
+    assert_eq!(list.categories[0].items.len(), 1);
+    assert_eq!(list.categories[0].items[0].args[1], "local:cmd");
+}

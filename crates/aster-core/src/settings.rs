@@ -95,7 +95,7 @@ pub(crate) fn setting_icon(setting: &Setting) -> &'static str {
         "extensions.index-url" | "terminal.link-modifier" | "sync.url" | "sync.repository" | "system.url-scheme" => "\u{E71B}",
         "terminal.profile" | "terminal.shell-integration" | "sync.parts.profiles" | "sync.parts.terminal" | "ssh.clear-after-connect" | "action.set-default-terminal" | "action.restore-default-terminal" => "\u{E756}",
         "terminal.recent-profiles" | "terminal.scrollback-lines" | "terminal.command-history" | "appearance.mru-tabs" => "\u{E81C}",
-        "picker.show-builtin-profiles" => "\u{E8FD}",
+        key if key.starts_with("builtin-profiles.") => "\u{E8FD}",
         "picker.quick-connect" | "ssh.client" | "ssh.share-connections" => "\u{E968}",
         "terminal.images" | "terminal.images-memory-mb" | "appearance.background-image" | "appearance.background-image-opacity" | "appearance.background-image-fit" => "\u{E91B}",
         "terminal.archive-history-mb" => "\u{E7B8}",
@@ -249,7 +249,17 @@ pub const SETTINGS: &[Setting] = &[
     item(EXTENSIONS, "extensions.index-url", "Extension index URL", "HTTPS address of the extension catalog", Control::Text),
     item(PROFILES, "terminal.profile", "Default profile for new tabs", "Shell for new tabs and windows", Control::Profiles),
     item(PROFILES, "terminal.recent-profiles", "Recent profiles", "Number of recent profiles to show; zero hides the list", Control::Number { min: 0.0, max: 100.0, step: 1.0 }),
-    item(PROFILES, "picker.show-builtin-profiles", "Show built-in profiles", "Include built-in shells in the profile picker", Control::Toggle),
+    item(PROFILES, "builtin-profiles.show", "Show built-in profiles", "Show built-in shells, serial ports and imported SSH hosts in lists", Control::Toggle),
+    item(PROFILES, "builtin-profiles.shells", "Shells", "Include locally detected shells in profile lists", Control::Toggle),
+    #[cfg(windows)]
+    item(PROFILES, "builtin-profiles.wsl", "WSL", "Include installed WSL distributions in profile lists", Control::Toggle),
+    #[cfg(windows)]
+    item(PROFILES, "builtin-profiles.vs-dev-prompt", "VS Developer Prompt", "Include detected developer shells in profile lists", Control::Toggle),
+    item(PROFILES, "builtin-profiles.serial-ports", "Serial ports", "Include detected serial ports in profile lists", Control::Toggle),
+    item(PROFILES, "builtin-profiles.ssh-config", "Hosts from ~/.ssh/config", "Include hosts imported from ~/.ssh/config in profile lists", Control::Toggle),
+    item(PROFILES, "builtin-profiles.ssh-profiles-file", "ssh-profiles.yaml", "Include hosts imported from ssh-profiles.yaml in profile lists", Control::Toggle),
+    item(PROFILES, "builtin-profiles.profile-files", "Profile files", "Include profiles loaded from the profiles folder in lists", Control::Toggle),
+    item(PROFILES, "builtin-profiles.extensions", "Extensions", "Include profiles provided by extensions in lists", Control::Toggle),
     item(PROFILES, "picker.quick-connect", "Default quick connect provider", "Protocol used when an address has no prefix", Control::Choice(QUICK_CONNECT)),
     item(TERMINAL, "terminal.images", "Terminal images", "Display images sent by terminal programs", Control::Toggle),
     item(TERMINAL, "terminal.images-memory-mb", "Image memory (MiB)", "Maximum decoded image memory per pane", Control::Number { min: 1.0, max: 4096.0, step: 1.0 }),
@@ -484,7 +494,7 @@ pub struct ProfileRow {
     pub id: String,
     pub name: String,
     pub detail: String,
-    pub custom: bool,
+    pub source: Option<crate::builtin_sources::BuiltinSource>,
     pub default: bool,
     pub hidden: bool,
 }
@@ -738,6 +748,7 @@ pub struct SettingsPage {
     pub deleting: Option<String>,
     pub page: usize,
     pub(crate) profiles_advanced: bool,
+    pub(crate) show_hidden_profiles: bool,
     pub(crate) extensions: crate::extensions_page::Page,
     pub(crate) restart_pending: bool,
 }
@@ -789,7 +800,7 @@ impl SettingsPage {
         self.choice_menu = None;
         let colors_page = self.colors_page();
         let query = if colors_page { "" } else { &self.query };
-        self.tree = profiles_page::tree(&self.groups, &self.profiles, &self.collapsed, query);
+        self.tree = profiles_page::tree(&self.groups, &self.profiles, &self.collapsed, query, self.show_hidden_profiles);
         let base = self.profile_base();
         let mut shown: Vec<_> = (0..SETTINGS.len()).filter(|&i| {
             let available = match SETTINGS[i].control {
@@ -1033,6 +1044,7 @@ pub struct SettingsGeometry {
     pub suggestions: Vec<(usize, Rect)>,
     pub restart: Option<Rect>,
     pub profile_tabs: Option<[Rect; 2]>,
+    pub show_hidden: Option<Rect>,
     pub height: f32,
     pub(crate) scroll: f32,
     pub(crate) scheme_bar: Option<SchemeBar>,
@@ -1165,8 +1177,16 @@ pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry 
     let close = Rect::new(x0 + total - close_w, top, close_w, header_h);
     let field_w = (300.0 * s).min(width * 0.5).round();
     let field = Rect::new(close.x - field_w - (8.0 * s).round(), top, field_w, header_h);
-    let title = Rect::new(x0, top, (field.x - x0 - 8.0 * s).max(0.0), header_h);
-    let list_top = top + header_h + (14.0 * s).round();
+    let show_filter = PAGES.get(page.page) == Some(&PROFILES) && !page.profiles_advanced;
+    let stacked = show_filter && total < 620.0 * s;
+    let field = if stacked { Rect::new(x0, close.bottom() + 6.0 * s, total * 0.48, header_h) } else { field };
+    let show_hidden = show_filter.then(|| {
+        let w = (200.0 * s).min(total - field.w - 8.0 * s);
+        Rect::new(if stacked { field.right() + 8.0 * s } else { field.x - w - 8.0 * s }, field.y, w, header_h)
+    });
+    let title_end = if stacked { close.x } else { show_hidden.map_or(field.x, |r| r.x) };
+    let title = Rect::new(x0, top, (title_end - x0 - 8.0 * s).max(0.0), header_h);
+    let list_top = field.bottom() + (14.0 * s).round();
     let bottom = content.bottom() - 12.0 * s;
     let restart = (page.restart_pending && bottom >= list_top + 38.0 * s).then(|| {
         let w = (242.0 * s).min(width);
@@ -1284,7 +1304,7 @@ pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry 
             }
         }
     }
-    SettingsGeometry { page: content, title, field, close, list, rows, pages, suggestions, height, scroll, scheme_bar, font_sample, about, restart, profile_tabs }
+    SettingsGeometry { page: content, title, field, close, list, rows, pages, suggestions, height, scroll, scheme_bar, font_sample, about, restart, profile_tabs, show_hidden }
 }
 
 impl App {
@@ -1356,6 +1376,7 @@ impl App {
         if let Some(page) = self.settings.as_mut() {
             page.profiles = profiles;
             if let Some(id) = select {
+                if page.profiles.iter().any(|p| p.id == id && p.hidden && !p.default && p.source.is_some()) { page.show_hidden_profiles = true; }
                 profiles_page::reveal_profile(id, &page.groups, &page.profiles, &mut page.collapsed);
                 self.profile_collapsed.clone_from(&page.collapsed);
             }
@@ -1398,6 +1419,16 @@ impl App {
         self.visit_extensions_page();
         self.reveal_selected();
         self.refresh_sync_page();
+    }
+
+    fn toggle_hidden_profile_filter(&mut self) {
+        self.commit_edit();
+        if let Some(page) = &mut self.settings {
+            page.show_hidden_profiles = !page.show_hidden_profiles;
+            page.refilter();
+        }
+        self.list_motion.settings = Default::default();
+        self.dirty = true;
     }
 
     fn show_profiles_tab(&mut self, advanced: bool) {
@@ -1561,7 +1592,7 @@ impl App {
             Control::Profiles => {
                 let fallback;
                 let rows = if let Some(page) = &self.settings { &page.profiles } else { fallback = self.profile_rows(); &fallback };
-                std::iter::once((String::new(), t("First available").into())).chain(rows.iter().map(|p| (p.id.clone(), p.name.clone()))).collect()
+                std::iter::once((String::new(), t("First available").into())).chain(rows.iter().filter(|p| !p.hidden).map(|p| (p.id.clone(), p.name.clone()))).collect()
             }
             _ => Vec::new(),
         }
@@ -1590,6 +1621,7 @@ impl App {
             (Control::Number { .. }, Some(Value::Integer(n))) => n.to_string(),
             (Control::Number { .. }, Some(Value::Float(f))) => number_text(*f),
             (Control::Percent { .. }, Some(Value::Float(f))) => format!("{:.0}%", f * 100.0),
+            (Control::Profiles, Some(Value::String(v))) if !v.is_empty() => self.find_profile(v).map_or_else(|| v.clone(), |p| p.name),
             (Control::Choice(_) | Control::Schemes | Control::Profiles, Some(Value::String(v))) => {
                 self.setting_options(setting.control).into_iter().find(|(o, _)| o.eq_ignore_ascii_case(v)).map(|(_, l)| l).unwrap_or_else(|| v.clone())
             }
@@ -1603,7 +1635,12 @@ impl App {
     }
 
     pub(crate) fn setting_enabled(&self, setting: &Setting) -> bool {
-        setting.key != "appearance.background-blur" || self.config.appearance.opacity < 1.0
+        match setting.key {
+            "appearance.background-blur" => self.config.appearance.opacity < 1.0,
+            "builtin-profiles.show" => true,
+            key if key.starts_with("builtin-profiles.") => self.config.builtin_profiles.show,
+            _ => true,
+        }
     }
 
     pub fn set_restart_baseline(&mut self, baseline: RestartSettings) {
@@ -2059,6 +2096,10 @@ impl App {
             return self.scheme_editor_key(key, mods);
         }
         if self.choice_menu_key(key) { return; }
+        if key == Key::Char('H') && mods.ctrl && self.settings.as_ref().is_some_and(|p| PAGES.get(p.page) == Some(&PROFILES) && !p.profiles_advanced && !p.editing()) {
+            self.swallow_chord = Some(key);
+            return self.toggle_hidden_profile_filter();
+        }
         if self.scheme_bar_key(key, mods) {
             return;
         }
@@ -2325,6 +2366,7 @@ impl App {
         if geo.close.contains(x, y) {
             return self.close_settings();
         }
+        if geo.show_hidden.is_some_and(|r| r.contains(x, y)) { return self.toggle_hidden_profile_filter(); }
         if geo.field.contains(x, y) {
             self.extension_search_focus();
             self.config_editor.focus = None;

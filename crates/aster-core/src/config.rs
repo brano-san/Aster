@@ -540,17 +540,30 @@ pub struct Updates {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
+pub struct BuiltinProfiles {
+    pub show: bool,
+    pub shells: bool,
+    pub wsl: bool,
+    pub vs_dev_prompt: bool,
+    pub serial_ports: bool,
+    pub ssh_config: bool,
+    pub ssh_profiles_file: bool,
+    pub profile_files: bool,
+    pub extensions: bool,
+}
+
+impl Default for BuiltinProfiles {
+    fn default() -> Self {
+        Self { show: true, shells: true, wsl: true, vs_dev_prompt: true, serial_ports: true, ssh_config: true, ssh_profiles_file: true, profile_files: true, extensions: true }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
 pub struct Picker {
-    pub show_builtin_profiles: bool,
     pub quick_connect: crate::quick_connect::Provider,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub new_tab_menu: Vec<String>,
-}
-
-impl Default for Picker {
-    fn default() -> Self {
-        Self { show_builtin_profiles: true, quick_connect: crate::quick_connect::Provider::default(), new_tab_menu: Vec::new() }
-    }
 }
 
 impl Default for Updates {
@@ -647,6 +660,7 @@ pub struct Config {
     pub profiles: Vec<Profile>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_profiles: Vec<String>,
+    pub builtin_profiles: BuiltinProfiles,
     pub color_schemes: Vec<CustomScheme>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<ProfileGroup>,
@@ -670,7 +684,8 @@ impl IncludedFile {
     pub fn parse(name: &str, text: &str) -> Result<Self, String> {
         let mut table: toml::Table = toml::from_str(text).map_err(|e| format!("{name}: {}", format_error(text, e)))?;
         table.remove("include");
-        table.remove("version");
+        let version = table.remove("version").and_then(|v| v.as_integer()).unwrap_or(0);
+        if version < 2 { crate::config_schema::migrate_builtin_visibility(&mut table); }
         Ok(Self { name: name.to_owned(), table })
     }
 }
@@ -726,6 +741,7 @@ impl Default for Config {
             hotkeys: Default::default(),
             profiles: Vec::new(),
             hidden_profiles: Vec::new(),
+            builtin_profiles: BuiltinProfiles::default(),
             color_schemes: Vec::new(),
             groups: Vec::new(),
             profile_defaults: BTreeMap::new(),
@@ -744,13 +760,12 @@ pub const SCHEMA_VERSION: u32 = crate::config_schema::CURRENT;
 
 impl Config {
     pub(crate) fn profile_in_picker(&self, profile: &Profile) -> bool {
-        !self.profile_hidden(profile) && (self.picker.show_builtin_profiles || !profile.builtin
-            || ["ssh:", "file-config:", "serial:"].iter().any(|prefix| profile.id.starts_with(prefix)))
+        !self.profile_hidden(profile)
     }
 
     pub fn profile_hidden(&self, profile: &Profile) -> bool {
-        if profile.builtin {
-            self.hidden_profiles.contains(&profile.id)
+        if let Some(source) = crate::builtin_sources::BuiltinSource::of(profile) {
+            !self.builtin_profiles.show || !source.enabled(&self.builtin_profiles) || self.hidden_profiles.contains(&profile.id)
         } else {
             profile.hidden
         }
@@ -769,9 +784,13 @@ impl Config {
         Self::from_document(text, value, Vec::new())
     }
 
-    fn from_document(text: &str, value: toml::Value, included: Vec<IncludedFile>) -> Result<Config, String> {
+    fn from_document(text: &str, mut value: toml::Value, included: Vec<IncludedFile>) -> Result<Config, String> {
         if included.is_empty() && value.get("windows").is_none() && value.get("linux").is_none() {
             return Self::decode(text, value);
+        }
+        let from = crate::config_schema::version(&value).ok_or_else(|| crate::i18n::t("The config version must be a nonnegative integer").to_owned())?;
+        if from < 2 && !included.is_empty() {
+            if let Some(main) = value.as_table_mut() { crate::config_schema::migrate_builtin_visibility(main); }
         }
         let mut merged = toml::Table::new();
         for file in &included {
@@ -781,7 +800,6 @@ impl Config {
             merge_tables(&mut merged, main);
         }
         let layered = merged.contains_key("windows") || merged.contains_key("linux");
-        let from = crate::config_schema::version(&value).ok_or_else(|| crate::i18n::t("The config version must be a nonnegative integer").to_owned())?;
         if layered { merged = crate::config_layers::normalize(merged, from); }
         let active = crate::config_layers::apply(&mut merged, crate::config_layers::SYSTEM)?;
         let mut config = Self::decode(text, toml::Value::Table(merged))?;

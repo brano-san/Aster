@@ -63,7 +63,7 @@ fn picker_preferences_hide_shells_and_recents_but_keep_discovered_connections() 
     a.set_recent(vec!["ssh:db".into(), "local:pwsh".into()]);
     let mut config = a.config().clone();
     config.terminal.recent_profiles = 0;
-    config.picker.show_builtin_profiles = false;
+    config.builtin_profiles.shells = false;
     a.set_config(config);
     let picks = a.profile_picks();
     assert!(!picks.iter().any(|p| p.value == "local:pwsh" || p.group == "Recent"));
@@ -252,4 +252,45 @@ fn profile_type_and_source_selectors_have_distinct_palette_titles() {
     let labels: std::collections::BTreeSet<_> = ProfileSection::ALL.into_iter().map(|section| Action::SelectProfileSection(section).label()).collect();
     assert_eq!(labels.len(), ProfileSection::ALL.len());
     assert_eq!(Action::SelectProfileSection(ProfileSection::Serial).source_label(), "Serial profiles");
+}
+
+#[test]
+fn source_visibility_filters_recent_type_and_group_pickers() {
+    let mut shells = profiles();
+    shells[0].group = Some("Team".into());
+    let mut config = Config::parse("[[groups]]\nid='team'\nname='Team'").unwrap();
+    let mut a = App::new(config.clone(), shells, true, None, Arc::new(|| {}));
+    a.set_recent(vec!["local:pwsh".into()]);
+    for visible in [true, false] {
+        config.builtin_profiles.shells = visible;
+        a.set_config(config.clone());
+        for filter in [ProfileFilter::All, ProfileFilter::SinglePane, ProfileFilter::Group("team"), ProfileFilter::Section(ProfileSection::Local), ProfileFilter::Section(ProfileSection::BuiltIn)] {
+            let picks = a.filtered_profile_picks(filter);
+            for id in ["local:pwsh", "recent:local:pwsh"] {
+                assert_eq!(picks.iter().any(|p| p.value == id), visible);
+            }
+        }
+    }
+}
+
+#[test]
+fn palette_omits_commands_for_hidden_sources() {
+    let mut a = app(vec![]);
+    a.config.builtin_profiles.serial_ports = false;
+    let actions = a.profile_actions();
+    assert!(actions.iter().any(|p| p.action.id() == "profile.ssh:db"));
+    assert!(!actions.iter().any(|p| p.action.id() == "profile.serial:COM3"));
+}
+
+#[test]
+fn standard_and_custom_tab_menus_omit_hidden_sources() {
+    let mut a = app(vec![]);
+    a.set_recent(vec!["local:pwsh".into()]);
+    a.config.builtin_profiles.shells = false;
+    for menu in [vec![], vec!["local:pwsh".into(), "PowerShell".into(), "ssh:db".into()]] {
+        a.config.picker.new_tab_menu = menu;
+        let picks = a.filtered_profile_picks(ProfileFilter::TabMenu);
+        assert!(picks.iter().any(|p| p.value == "ssh:db"));
+        assert!(!picks.iter().any(|p| matches!(p.value.as_str(), "local:pwsh" | "recent:local:pwsh" | SYSTEM_SHELL)));
+    }
 }

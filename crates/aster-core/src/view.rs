@@ -2953,7 +2953,7 @@ impl App {
                 g.text(mark.x + (mark.w - badge_width) * 0.5, by, &profile.badge, font, color(ink), mark.w);
                 x = mark.right() + (10.0 * s).round();
                 let mut right = action.x - 8.0 * s;
-                for (enabled, text, accent) in [(profile.default, t("Default"), true), (profile.hidden, t("Hidden"), false), (!profile.custom, t("Built-in"), false)] {
+                for (enabled, text, accent) in [(profile.default, t("Default"), true), (profile.hidden, t("Hidden"), false), (profile.source.is_some(), t("Built-in"), false)] {
                     if !enabled {
                         continue;
                     }
@@ -2961,17 +2961,18 @@ impl App {
                     if right - w < x + 62.0 * s {
                         continue;
                     }
-                    let tag = Rect::new(right - w, rect.y + (rect.h - 20.0 * s) * 0.5, w, 20.0 * s).snap();
+                    let tag = Rect::new(right - w, rect.y + 5.0 * s, w, 20.0 * s).snap();
                     g.dl.round_rect(tag, if accent { theme.accent.alpha(0x30) } else { theme.overlay }, 4.0 * s);
                     centered(g, tag, text, small, if accent { theme.text } else { theme.text_dim });
                     right = tag.x - 5.0 * s;
                 }
                 let label = Rect::new(x, rect.y + 3.0 * s, (right - x).max(0.0), rect.h * 0.51);
                 let y = baseline(g, label, ui);
-                g.text(x, y, &profile.name, ui, theme.text, label.w);
+                g.text(x, y, &profile.name, ui, if profile.hidden { theme.text_dim } else { theme.text }, label.w);
                 let detail = Rect::new(x, label.bottom() - s, (action.x - x - 8.0 * s).max(0.0), rect.bottom() - label.bottom() - 3.0 * s);
                 let y = baseline(g, detail, small);
-                g.text(x, y, hint.unwrap_or(&profile.detail), small, if hint.is_some() { theme.accent } else { theme.text_dim }, detail.w);
+                let text = if profile.hidden && profile.default { t("The + button still opens this profile") } else { &profile.detail };
+                g.text(x, y, hint.unwrap_or(text), small, if hint.is_some() { theme.accent } else { theme.text_dim }, detail.w);
                 action_button(g, "▶");
             }
             TreeKind::Header(header) => {
@@ -2983,8 +2984,10 @@ impl App {
                 if let Some(group) = group {
                     x = self.draw_profile_group_mark(g, rect, x, group, bold);
                     action_button(g, t("Edit"));
+                } else if let crate::profiles_page::Header::Source(source) = header {
+                    action_button(g, if self.config.builtin_profiles.show && source.enabled(&self.config.builtin_profiles) { t("Hide") } else { t("Show") });
                 }
-                let end = if group.is_some() { action.x } else { rect.right() } - 10.0 * s;
+                let end = if matches!(header, crate::profiles_page::Header::Ungrouped) { rect.right() } else { action.x } - 10.0 * s;
                 let y = baseline(g, rect, bold);
                 let w = g.text(x, y, header.label(&page.groups), bold, theme.text, (end - x).max(0.0));
                 if let Some(notice) = hint {
@@ -3705,6 +3708,16 @@ impl App {
         g.text(geo.title.x, ty, t("Settings"), title, theme.text, geo.title.w);
         let radius = (6.0 * s).round();
         let mut shortcut_tip = None;
+        if let Some(r) = geo.show_hidden {
+            let checked = page.show_hidden_profiles;
+            g.dl.round_rect(r, if r.contains(mx, my) { theme.button_hover } else { theme.overlay }, radius);
+            g.dl.outline(r, if checked { theme.accent } else { theme.overlay_border }, radius, line);
+            let mark = Rect::new(r.x + 8.0 * s, r.y + (r.h - 16.0 * s) * 0.5, 16.0 * s, 16.0 * s);
+            g.dl.outline(mark, if checked { theme.accent } else { theme.text_dim }, 3.0 * s, line);
+            if checked { g.dl.check(mark.inset(2.0 * s, 2.0 * s), theme.accent); }
+            let y = baseline(g, r, ui);
+            g.text(mark.right() + 6.0 * s, y, t("Show hidden"), ui, theme.text, (r.right() - mark.right() - 10.0 * s).max(0.0));
+        }
         let extension_search = page.extensions_page() && page.extensions.available;
         let caret_h = (16.0 * s).round();
         if !page.extensions_page() || extension_search {

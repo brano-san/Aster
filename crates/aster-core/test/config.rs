@@ -25,7 +25,7 @@ fn an_empty_file_gives_the_defaults() {
 #[test]
 fn defaults_serialize_to_only_the_version_and_round_trip() {
     let config = Config::default();
-    assert_eq!(config.to_text(), "version = 1\n");
+    assert_eq!(config.to_text(), "version = 2\n");
     assert_eq!(Config::parse(&config.to_text()).unwrap(), config);
 }
 
@@ -140,7 +140,7 @@ fn unversioned_config_migrates_camel_case_paste_settings_and_writes_version_firs
     assert!(!config.terminal.bracketed_paste);
     assert!(!config.terminal.trim_whitespace_on_paste);
     assert!(config.terminal.paste_newlines_as_spaces);
-    assert!(config.to_text().starts_with("version = 1\n"));
+    assert!(config.to_text().starts_with("version = 2\n"));
     assert_eq!(Config::parse(&config.to_text()).unwrap(), config);
     let canonical = Config::parse("[terminal]\nbracketedPaste = false\nbracketed-paste = true").unwrap();
     assert!(canonical.terminal.bracketed_paste);

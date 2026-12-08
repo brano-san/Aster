@@ -70,3 +70,15 @@ fn sidebar_context_edit_opens_the_profile_editor_in_settings() {
     assert!(a.settings.as_ref().is_some_and(|page| page.editor.is_some()));
     assert_eq!(a.tab_chrome().profile_sidebar.w, 0.0);
 }
+
+#[test]
+fn sidebar_refreshes_when_source_visibility_changes() {
+    let mut config = Config::default();
+    config.appearance.profile_sidebar = true;
+    let mut a = App::new(config.clone(), vec![Profile::new("ssh:host", "Host", "", &[])], true, None, Arc::new(|| {}));
+    for enabled in [false, true] {
+        config.builtin_profiles.ssh_config = enabled;
+        a.set_config(config.clone());
+        assert_eq!(a.profile_sidebar.profiles.iter().any(|p| p.id == "ssh:host"), enabled);
+    }
+}

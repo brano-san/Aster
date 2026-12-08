@@ -11,7 +11,7 @@ fn temp(name: &str) -> PathBuf {
 fn profiles_get_stable_ids_and_duplicates_are_rejected() {
     let profiles = parse("Work Hosts", "[[profiles]]\nname = \"Build box\"\nssh = \"me@build\"\n[[profiles]]\nid = \"custom:db\"\nname = \"DB\"\nssh = \"me@db\"\n").unwrap();
     assert_eq!(profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["file:work-hosts:build-box", "custom:db"]);
-    assert!(profiles.iter().all(|p| p.builtin));
+    assert!(profiles.iter().all(|p| aster_core::builtin_sources::BuiltinSource::of(p) == Some(aster_core::builtin_sources::BuiltinSource::ProfileFiles)));
     assert!(parse("x", "[[profiles]]\nname = \"A\"\n[[profiles]]\nname = \"A\"\n").unwrap_err().contains("duplicate"));
     assert!(parse("x", "[[profiles]\n").is_err());
 }

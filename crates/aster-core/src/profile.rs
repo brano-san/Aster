@@ -204,6 +204,8 @@ pub struct Profile {
     #[serde(skip)]
     pub builtin: bool,
     #[serde(skip)]
+    pub builtin_source: Option<crate::builtin_sources::BuiltinSource>,
+    #[serde(skip)]
     pub elevated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin: Option<bool>,

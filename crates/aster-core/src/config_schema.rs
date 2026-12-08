@@ -1,7 +1,7 @@
 use toml::Value;
 use crate::config::Config;
 
-pub const CURRENT: u32 = 1;
+pub const CURRENT: u32 = 2;
 
 pub fn version(value: &Value) -> Option<u32> {
     match value.get("version") {
@@ -12,6 +12,9 @@ pub fn version(value: &Value) -> Option<u32> {
 
 pub fn migrate(mut value: Value, from: u32) -> Value {
     for version in from..CURRENT {
+        if version == 1 {
+            if let Some(table) = value.as_table_mut() { migrate_builtin_visibility(table); }
+        }
         if version == 0 {
             if let Some(terminal) = value.get_mut("terminal").and_then(Value::as_table_mut) {
                 for (old, current) in [
@@ -46,6 +49,20 @@ pub fn migrate(mut value: Value, from: u32) -> Value {
         }
     }
     value
+}
+
+pub(crate) fn migrate_builtin_visibility(document: &mut toml::Table) {
+    fn migrate_layer(layer: &mut toml::Table) {
+        let Some(setting) = layer.get_mut("picker").and_then(Value::as_table_mut).and_then(|p| p.remove("show-builtin-profiles")) else { return };
+        let Some(sources) = layer.entry("builtin-profiles").or_insert_with(|| Value::Table(Default::default())).as_table_mut() else { return };
+        for key in ["shells", "wsl", "vs-dev-prompt", "profile-files", "extensions"] {
+            sources.entry(key).or_insert_with(|| setting.clone());
+        }
+    }
+    migrate_layer(document);
+    for os in ["windows", "linux"] {
+        if let Some(layer) = document.get_mut(os).and_then(Value::as_table_mut) { migrate_layer(layer); }
+    }
 }
 
 fn move_setting(value: &mut Value, old_section: &str, old_key: &str, section: &str, key: &str) {

@@ -59,7 +59,7 @@ impl Geometry {
 
 impl ProfileSidebar {
     fn refilter(&mut self, groups: &[ProfileGroup]) {
-        self.rows = profiles_page::tree(groups, &self.profiles, &self.collapsed, &self.query);
+        self.rows = profiles_page::tree(groups, &self.profiles, &self.collapsed, &self.query, false);
         self.rows.retain(|r| matches!(r.kind, TreeKind::Header(_) | TreeKind::Profile(_)));
         if let Some(index) = self.rows.iter().position(|row| row.kind == TreeKind::Header(Header::Ungrouped)) {
             if self.rows.get(index + 1).is_none_or(|row| row.depth == 0) && !self.collapsed.contains(&Header::Ungrouped) {

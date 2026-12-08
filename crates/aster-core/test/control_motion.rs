@@ -5,16 +5,16 @@ fn profile_group_expand_arrow_follows_turn() {
     let mut controls = Controls::default();
     let now = Instant::now();
     let mut frame = controls.begin(now, true);
-    assert_eq!(frame.angle(Control::Group(false, Header::Builtin), false), 0.0);
+    assert_eq!(frame.angle(Control::Group(false, Header::Ungrouped), false), 0.0);
     assert!(!frame.finish());
     let mut frame = controls.begin(now, true);
-    frame.angle(Control::Group(false, Header::Builtin), true);
+    frame.angle(Control::Group(false, Header::Ungrouped), true);
     assert!(frame.finish());
     let mut frame = controls.begin(now + TURN / 2, true);
-    assert_eq!(frame.angle(Control::Group(false, Header::Builtin), true), 78.75);
+    assert_eq!(frame.angle(Control::Group(false, Header::Ungrouped), true), 78.75);
     assert!(frame.finish());
     let mut frame = controls.begin(now + TURN / 2, false);
-    assert_eq!(frame.angle(Control::Group(false, Header::Builtin), true), 90.0);
+    assert_eq!(frame.angle(Control::Group(false, Header::Ungrouped), true), 90.0);
     assert!(!frame.finish());
 }
 

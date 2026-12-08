@@ -909,6 +909,7 @@ impl App {
         self.keymap = self.extension_keymap();
         self.sync_profile_page();
         self.sync_profile_sidebar();
+        self.refresh_profile_choices();
         self.refresh_extension_schemes();
         self.restyle();
     }
@@ -1006,7 +1007,8 @@ impl App {
         let extensions_changed = self.config.extensions.disabled != config.extensions.disabled;
         let extension_index_changed = self.config.extensions.index_url != config.extensions.index_url;
         let profiles_changed = extensions_changed || self.config.groups != config.groups || self.config.profiles != config.profiles || self.config.hidden_profiles != config.hidden_profiles || self.config.profile_defaults != config.profile_defaults || self.config.terminal.profile != config.terminal.profile;
-        let sidebar_changed = profiles_changed || self.config.appearance.profile_sidebar != config.appearance.profile_sidebar;
+        let visibility_changed = self.config.builtin_profiles != config.builtin_profiles;
+        let sidebar_changed = profiles_changed || visibility_changed || self.config.appearance.profile_sidebar != config.appearance.profile_sidebar;
         let blink_changed = self.config.appearance.animations != config.appearance.animations
             || self.config.terminal.cursor_blink != config.terminal.cursor_blink
             || self.config.terminal.cursor_blink_style != config.terminal.cursor_blink_style;
@@ -1044,7 +1046,10 @@ impl App {
         if sync_changed { self.sync_settings_changed(); }
         if background_changed { self.request_background_image(); }
         self.update_restart_pending();
-        if profiles_changed { self.sync_profile_page(); }
+        if profiles_changed || visibility_changed {
+            self.sync_profile_page();
+            self.refresh_profile_choices();
+        }
         if sidebar_changed { self.sync_profile_sidebar(); }
         self.refresh_snippets();
         self.update_announcer(self.clock());
@@ -2241,6 +2246,7 @@ impl App {
         self.reset_shortcut();
         let mut overlay = Overlay::new(OverlayKind::Profiles, self.filtered_profile_picks(filter));
         if let crate::picker::ProfileFilter::Section(section) = filter { overlay.profile_section = Some(section); }
+        if let crate::picker::ProfileFilter::Group(group) = filter { overlay.profile_group = Some(group.to_owned()); }
         self.overlay = Some(overlay.with_quick_connect(None, self.ssh.is_some()).opened(self.clock()));
         self.dirty = true;
     }

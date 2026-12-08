@@ -103,6 +103,7 @@ pub struct Overlay {
     pub(crate) question: Option<String>,
     pub(crate) parameters: Option<crate::parameters::Form>,
     pub(crate) snippet_text: Option<String>,
+    pub(crate) profile_group: Option<String>,
     pub(crate) profile_section: Option<crate::picker::ProfileSection>,
     quick_provider: Option<Provider>,
     quick_ssh: bool,
@@ -133,7 +134,7 @@ impl Overlay {
 
     pub fn new(kind: OverlayKind, items: Vec<Pick>) -> Self {
         let base = items.len();
-        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), shown: Vec::new(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history: None, snippet_text: None, profile_section: None, quick_provider: None, quick_ssh: false, base };
+        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), shown: Vec::new(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history: None, snippet_text: None, profile_section: None, profile_group: None, quick_provider: None, quick_ssh: false, base };
         o.refilter();
         o
     }

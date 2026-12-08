@@ -180,3 +180,18 @@ fn bracketed_snippet_input_preserves_lines_without_a_final_enter_or_control_byte
     a.on_event(Event::Char('\r'));
     assert_eq!(a.panes[&a.focused_pane().unwrap()].queued, b"\x1b[200~one\rtwo\x1b[201~");
 }
+
+#[test]
+fn open_palette_refreshes_profile_commands_when_visibility_changes() {
+    let mut a = app();
+    a.run(Action::CommandSelector);
+    a.overlay.as_mut().unwrap().set_query("Shell");
+    let mut config = a.config.clone();
+    for visible in [false, true] {
+        config.builtin_profiles.show = visible;
+        a.set_config(config.clone());
+        let overlay = a.overlay.as_ref().unwrap();
+        assert_eq!(overlay.query, "Shell");
+        assert_eq!(overlay.items.iter().any(|p| p.value == "profile.shell"), visible);
+    }
+}

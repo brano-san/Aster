@@ -810,3 +810,28 @@ fn settings_live_in_their_own_tab_and_come_back_where_they_were() {
     assert_eq!(a.tabs.len(), 2, "the settings tab is never split or combined");
     assert_eq!(a.snapshot().tabs.len(), 1, "the settings tab is not saved in the session");
 }
+
+#[test]
+fn hidden_profile_opens_by_cli_name_and_id() {
+    let mut a = app(0);
+    a.config.builtin_profiles.show = false;
+    assert!(a.open_named_profile(" sHeLl "));
+    a.open_profile_by_id("local:a");
+    assert_eq!(a.tab_count(), 2);
+    assert_eq!(a.tab_title(1), "Shell");
+}
+
+#[test]
+fn plus_and_new_tab_shortcut_open_hidden_named_default() {
+    let mut a = app(0);
+    a.profiles.push(Profile::new("local:b", "Chosen", "b", &[]));
+    a.config.terminal.profile = "Chosen".into();
+    a.config.builtin_profiles.shells = false;
+    let plus = a.chrome.plus;
+    let (x, y) = (plus.x + plus.w / 2.0, plus.y + plus.h / 2.0);
+    a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
+    a.on_event(Event::MouseUp { x, y, button: MouseButton::Left });
+    key(&mut a, Key::Char('T'), Mods { ctrl: true, shift: true, ..Mods::NONE });
+    assert_eq!(a.tab_count(), 2);
+    assert!((0..2).all(|i| a.tab_title(i) == "Chosen"));
+}

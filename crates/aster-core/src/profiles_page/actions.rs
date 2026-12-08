@@ -2,6 +2,7 @@ use super::editor::ProfileEditor;
 use super::layout::{choice_trigger, editor_layout, field_control, profile_editor_layout, row_action, EditorHit, EditorLayout};
 use super::{delete_group, kind_label, ChoiceMenu, GroupEditor, Header, TreeKind, KINDS};
 use crate::app::{App, Effect, SETTINGS_PANE};
+use crate::builtin_sources::BuiltinSource;
 use crate::config::Config;
 use crate::i18n::{t, tf};
 use crate::input::{Key, Mods};
@@ -84,11 +85,11 @@ impl App {
             };
             ProfileRow {
                 id: p.id.clone(), name: p.name.clone(), group: p.group.clone(), badge, tint, detail,
-                custom: self.config.profiles.iter().any(|c| c.id == p.id),
+                source: BuiltinSource::of(p),
                 default: default.as_deref() == Some(&p.id), hidden: self.config.profile_hidden(p),
             }
         }).collect();
-        rows.sort_by_key(|r| !r.custom);
+        rows.sort_by_key(|r| r.source.is_some());
         rows
     }
 
@@ -208,7 +209,11 @@ impl App {
             }
             TreeKind::Header(h) => {
                 if action {
-                    if let Some(i) = h.group_index(&page.groups) { self.edit_group(Some(i)); }
+                    if let Header::Source(source) = h {
+                        self.toggle_profile_source(source);
+                    } else if let Some(i) = h.group_index(&page.groups) {
+                        self.edit_group(Some(i));
+                    }
                 } else {
                     if !page.collapsed.remove(&h) { page.collapsed.insert(h.clone()); }
                     self.profile_collapsed.clone_from(&page.collapsed);
@@ -222,6 +227,26 @@ impl App {
             TreeKind::Defaults(kind) => self.open_defaults(kind),
             TreeKind::DefaultsHeader => {}
         }
+    }
+
+    fn toggle_profile_source(&mut self, source: BuiltinSource) {
+        let mut config = self.config.clone();
+        let show = !config.builtin_profiles.show || !source.enabled(&config.builtin_profiles);
+        if show { self.reveal_profile_source(&mut config, source); }
+        else { source.set_enabled(&mut config.builtin_profiles, false); }
+        self.persist_profiles(config);
+    }
+
+    fn reveal_profile_source(&mut self, config: &mut Config, source: BuiltinSource) {
+        if config.read_only() { return; }
+        let builtin = &mut config.builtin_profiles;
+        if !builtin.show {
+            self.toast(t("Built-in profiles are enabled again").into(), crate::app::TOAST);
+        } else if !source.enabled(builtin) {
+            self.toast(tf("Showing profiles from {source}", &[("source", source.label())]), crate::app::TOAST);
+        }
+        builtin.show = true;
+        source.set_enabled(builtin, true);
     }
 
     fn persist_profiles(&mut self, config: Config) {
@@ -245,7 +270,7 @@ impl App {
 
     pub(crate) fn profile_tree_click(&mut self, item: usize, row: Rect, x: f32, y: f32) {
         let action = row_action(row, self.ui()).contains(x, y) && self.settings.as_ref().and_then(|p| p.tree_at(item)).is_some_and(|r| {
-            matches!(r.kind, TreeKind::Profile(_) | TreeKind::Header(Header::Group(_)))
+            matches!(r.kind, TreeKind::Profile(_) | TreeKind::Header(Header::Group(_) | Header::Source(_)))
         });
         self.activate_tree(item, action);
     }
@@ -265,10 +290,21 @@ impl App {
                 let row = &page.profiles[i];
                 self.swallow_chord = Some(key);
                 let mut config = self.config.clone();
-                if let Some(p) = config.profiles.iter_mut().find(|p| p.id == row.id) { p.hidden = !row.hidden; }
-                else if row.hidden { config.hidden_profiles.retain(|id| id != &row.id); }
-                else { config.hidden_profiles.push(row.id.clone()); }
+                match row.source {
+                    Some(source) if row.hidden => {
+                        config.hidden_profiles.retain(|id| id != &row.id);
+                        self.reveal_profile_source(&mut config, source);
+                    }
+                    Some(_) => config.hidden_profiles.push(row.id.clone()),
+                    None => {
+                        if let Some(p) = config.profiles.iter_mut().find(|p| p.id == row.id) { p.hidden = !row.hidden; }
+                    }
+                }
                 self.persist_profiles(config);
+            }
+            (Key::Char('H'), TreeKind::Header(Header::Source(source))) if mods == Mods::NONE => {
+                self.swallow_chord = Some(key);
+                self.toggle_profile_source(source);
             }
             (Key::Char('E'), TreeKind::Header(Header::Group(_))) if mods == Mods::NONE => {
                 self.swallow_chord = Some(key);
@@ -278,7 +314,7 @@ impl App {
             (Key::Enter, _) => self.activate_tree(item, false),
             (Key::Delete, TreeKind::Profile(i)) => {
                 let row = page.profiles[i].clone();
-                if !row.custom {
+                if row.source.is_some() {
                     page.notice = Some(t("Detected profiles cannot be deleted; copy one with Enter instead").into());
                 } else if self.confirm_profile_delete(format!("profile/{}", row.id), tf("Press Del again to delete {name}", &[("name", &row.name)])) {
                     let mut config = self.config.clone();

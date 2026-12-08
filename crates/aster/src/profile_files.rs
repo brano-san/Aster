@@ -28,6 +28,7 @@ pub fn parse(stem: &str, text: &str) -> Result<Vec<Profile>, String> {
         }
         seen.push(profile.id.clone());
         profile.builtin = true;
+        profile.builtin_source = Some(aster_core::builtin_sources::BuiltinSource::ProfileFiles);
         profile.elevated = false;
         profile.hold = false;
         Ok(profile)

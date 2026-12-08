@@ -1091,7 +1091,7 @@ fn a_detected_profile_is_copied_into_an_editable_custom_one() {
     assert_eq!(custom.env.get("MARK").map(String::as_str), Some("1"), "the copy keeps the environment of its source");
     let page = a.settings.as_ref().unwrap();
     assert!(page.editor.is_none());
-    assert_eq!(page.profile_at(page.shown[page.selected]).map(|p| p.custom), Some(true));
+    assert_eq!(page.profile_at(page.shown[page.selected]).map(|p| p.source.is_none()), Some(true));
 }
 
 #[test]
@@ -1876,9 +1876,75 @@ fn profile_advanced_tab_holds_picker_settings_and_type_defaults() {
     let page = a.settings.as_ref().unwrap();
     assert!(page.profiles_advanced);
     let keys: Vec<_> = page.shown.iter().filter_map(|&i| SETTINGS.get(i).map(|s| s.key)).collect();
-    assert_eq!(keys, ["terminal.recent-profiles", "picker.show-builtin-profiles", "picker.quick-connect"]);
+    assert_eq!(keys, ["terminal.recent-profiles", "builtin-profiles.show", "builtin-profiles.shells",
+        #[cfg(windows)] "builtin-profiles.wsl", #[cfg(windows)] "builtin-profiles.vs-dev-prompt",
+        "builtin-profiles.serial-ports", "builtin-profiles.ssh-config", "builtin-profiles.ssh-profiles-file",
+        "builtin-profiles.profile-files", "builtin-profiles.extensions", "picker.quick-connect"]);
     assert!(page.shown.iter().any(|&i| page.tree_at(i).is_some_and(|row| row.kind == TreeKind::Defaults("ssh"))));
     assert!(page.shown.iter().all(|&i| page.profile_at(i).is_none()));
     a.on_event(ctrl(Key::Left));
     assert!(!a.settings.as_ref().unwrap().profiles_advanced);
+}
+
+#[test]
+fn source_switches_depend_on_master_and_retain_their_values() {
+    let mut a = app();
+    let setting = |key| SETTINGS.iter().find(|s| s.key == key).unwrap();
+    let master = setting("builtin-profiles.show");
+    let source = setting("builtin-profiles.serial-ports");
+    a.apply_setting(source.key, Value::Boolean(false));
+    a.apply_setting(master.key, Value::Boolean(false));
+    assert!(a.setting_enabled(master));
+    assert!(!a.setting_enabled(source));
+    a.apply_setting(master.key, Value::Boolean(true));
+    assert!(a.setting_enabled(source));
+    assert!(!a.config.builtin_profiles.serial_ports);
+}
+
+#[test]
+fn show_hidden_filter_and_header_change_the_profile_tree() {
+    use crate::builtin_sources::BuiltinSource;
+    let mut a = app();
+    a.chrome = a.tab_chrome();
+    a.open_profile_settings();
+    let row_names = |a: &App| {
+        let page = a.settings.as_ref().unwrap();
+        page.shown.iter().filter_map(|&i| page.profile_at(i)).map(|p| (p.name.clone(), p.hidden, p.default)).collect::<Vec<_>>()
+    };
+    let page = a.settings.as_ref().unwrap();
+    let at = page.shown.iter().position(|&i| page.tree_at(i).is_some_and(|r| r.kind == TreeKind::Header(Header::Source(BuiltinSource::Shells)))).unwrap();
+    let geo = a.settings_geometry().unwrap();
+    let row = geo.rows.iter().find(|r| r.kind == RowKind::Item(at)).unwrap().rect;
+    let button = crate::profiles_page::layout::row_action(row, a.ui());
+    a.settings_click(button.x + 2.0, button.y + 2.0);
+    assert!(!a.config.builtin_profiles.shells);
+    assert_eq!(row_names(&a), [("Alpha".into(), true, true)]);
+    assert!(a.setting_options(Control::Profiles).iter().all(|(id, _)| id.is_empty()));
+    let toggle = geo.show_hidden.unwrap();
+    a.settings_click(toggle.x + 5.0, toggle.y + 5.0);
+    assert_eq!(row_names(&a), [("Alpha".into(), true, true), ("Beta".into(), true, false)]);
+    a.on_event(ctrl(Key::Char('H')));
+    assert_eq!(row_names(&a).len(), 1);
+    a.settings.as_mut().unwrap().selected = at;
+    key(&mut a, Key::Char('H'));
+    assert!(a.config.builtin_profiles.shells);
+    assert!(row_names(&a).iter().all(|(_, hidden, _)| !hidden));
+}
+
+#[test]
+fn unhiding_one_profile_enables_its_source_and_preserves_other_individual_hides() {
+    let mut a = app();
+    let mut config = a.config.clone();
+    config.builtin_profiles.show = false;
+    config.builtin_profiles.shells = false;
+    config.builtin_profiles.extensions = false;
+    config.hidden_profiles = vec!["local:a".into(), "local:b".into()];
+    a.set_config(config);
+    select_profile(&mut a, "Alpha");
+    key(&mut a, Key::Char('H'));
+    assert!(a.config.builtin_profiles.show && a.config.builtin_profiles.shells);
+    assert!(!a.config.builtin_profiles.extensions);
+    assert_eq!(a.config.hidden_profiles, ["local:b"]);
+    assert!(!a.config.profile_hidden(&a.find_profile("Alpha").unwrap()));
+    assert!(a.config.profile_hidden(&a.find_profile("Beta").unwrap()));
 }

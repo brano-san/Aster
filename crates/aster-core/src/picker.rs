@@ -73,16 +73,13 @@ impl ProfileSection {
     }
 
     fn of(p: &Profile) -> Self {
-        if !p.builtin {
-            Self::Own
-        } else if p.id.starts_with("ssh:") {
-            Self::SshConfig
-        } else if p.id.starts_with("file-config:") {
-            Self::SshFile
-        } else if p.id.starts_with("serial:") {
-            Self::SerialPorts
-        } else {
-            Self::BuiltIn
+        use crate::builtin_sources::BuiltinSource;
+        match BuiltinSource::of(p) {
+            None => Self::Own,
+            Some(BuiltinSource::SshConfig) => Self::SshConfig,
+            Some(BuiltinSource::SshProfilesFile) => Self::SshFile,
+            Some(BuiltinSource::SerialPorts) => Self::SerialPorts,
+            Some(_) => Self::BuiltIn,
         }
     }
 
@@ -210,6 +207,33 @@ impl App {
         }
         let id = value.strip_prefix(RECENT).unwrap_or(value);
         self.profiles.iter().find(|p| p.id == id).cloned()
+    }
+
+    pub(crate) fn refresh_profile_choices(&mut self) {
+        use crate::overlay::OverlayKind;
+        let Some(overlay) = &self.overlay else { return };
+        let items = match overlay.kind {
+            OverlayKind::Profiles => {
+                let filter = overlay.profile_group.as_deref().map(ProfileFilter::Group)
+                    .or_else(|| overlay.profile_section.map(ProfileFilter::Section)).unwrap_or(ProfileFilter::All);
+                self.filtered_profile_picks(filter)
+            }
+            OverlayKind::TabProfiles => self.filtered_profile_picks(ProfileFilter::TabMenu),
+            OverlayKind::PaneProfile(_) => self.filtered_profile_picks(ProfileFilter::SinglePane),
+            OverlayKind::WorkspaceProfile => self.workspace_profile_picks(),
+            OverlayKind::Commands => {
+                let mut items = overlay.items.clone();
+                let at = items.iter().position(|p| p.value.starts_with("profile.")).unwrap_or(items.len());
+                items.retain(|p| !p.value.starts_with("profile."));
+                items.splice(at..at, self.command_picks().into_iter().filter(|p| p.value.starts_with("profile.")));
+                items
+            }
+            _ => return,
+        };
+        let selected = overlay.selected_value();
+        let overlay = self.overlay.as_mut().unwrap();
+        overlay.replace_results(items);
+        if let Some(at) = overlay.shown.iter().position(|(i, _)| Some(&overlay.items[*i].value) == selected.as_ref()) { overlay.select(at); }
     }
 
     pub(crate) fn profile_picks(&self) -> Vec<Pick> {
