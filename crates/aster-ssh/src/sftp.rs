@@ -160,7 +160,7 @@ fn entry(name: String, meta: &russh_sftp::client::fs::Metadata) -> Entry {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct EditStamp {
     modified: Option<SystemTime>,
     size: u64,
@@ -365,7 +365,8 @@ impl Files {
         };
         let _ = self.replies.send(Reply::Editing { id, local: local.clone() });
         let mut last_error = None;
-        let mut pending = None;
+        let mut last_seen = observed;
+        let mut retries_left = None;
         let report_error = |last_error: &mut Option<String>, error: String| {
             if last_error.as_ref() != Some(&error) {
                 let _ = self.replies.send(Reply::SaveFailed { id, error: error.clone() });
@@ -379,16 +380,15 @@ impl Files {
                 Ok(None) => continue,
                 Err(error) => { report_error(&mut last_error, error); continue; }
             };
-            if observed.as_ref() == Some(&now) {
-                pending = None;
-                continue;
+            if last_seen.replace(now) != Some(now) {
+                last_error = None;
+                retries_left = None;
             }
-            let retries = match &pending {
-                Some((stamp, remaining)) if stamp == &now => {
-                    if *remaining == 0 { continue; }
-                    remaining - 1
-                }
-                _ => {
+            if observed == Some(now) { continue; }
+            let retries = match retries_left {
+                Some(0) => continue,
+                Some(remaining) => remaining - 1,
+                None => {
                     until_cancelled(cancel, async { tokio::time::sleep(EDIT_POLL).await; Ok(()) }).await?;
                     match edit_stamp(&local).await {
                         Ok(stable) if stable.as_ref() == Some(&now) => {}
@@ -401,13 +401,13 @@ impl Files {
             match self.put(&local, &destination).await {
                 Ok(atomic) => {
                     observed = Some(now);
-                    pending = None;
+                    retries_left = None;
                     last_error = None;
                     let _ = self.replies.send(Reply::Saved { id, remote: remote.to_owned(), atomic });
                 }
                 Err(error) => {
                     if error.risk == SaveRisk::Incomplete { observed = None; }
-                    pending = Some((now, if error.risk == SaveRisk::Unchanged { 0 } else { retries }));
+                    retries_left = Some(if error.risk == SaveRisk::Unchanged { 0 } else { retries });
                     report_error(&mut last_error, error.message);
                 }
             }

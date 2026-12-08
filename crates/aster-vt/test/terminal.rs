@@ -951,3 +951,81 @@ fn prompt_click_follows_a_reprinted_suffix_onto_a_wrapped_row() {
     t.feed(b"\x1b[4GXbcd\x1b[A\x1b[5G");
     assert_eq!(t.input_cursor_delta(Point::new(Line(1), Column(4)), Side::Left), Some(3));
 }
+
+#[test]
+fn prompt_click_refuses_styled_suggestions_and_highlighted_arguments() {
+    for sgr in ["38;5;8", "31", "44", "1", "2", "3", "4", "4:3"] {
+        let (mut t, _) = term(24, 4);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd");
+        t.feed(format!("x\x1b[{sgr}ma g\x1b[0m\x1b[4D").as_bytes());
+        assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(5)), Side::Right), Some(1));
+        for col in 6..9 {
+            assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(col)), Side::Left), None, "{sgr} at {col}");
+        }
+    }
+}
+
+#[test]
+fn prompt_click_requires_a_reference_cell_inside_the_input() {
+    let (mut t, _) = term(24, 4);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07maybe\x1b[5D");
+    assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(3)), Side::Left), None);
+}
+
+#[test]
+fn prompt_click_after_a_trailing_space_does_not_create_a_right_prompt() {
+    for movement in ["\x1b[C", "\x1b[6G", "\x1b[1;6H"] {
+        let (mut t, _) = term(24, 4);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls ");
+        t.feed(b"\x1b[D");
+        t.feed(movement.as_bytes());
+        t.feed(b"-la");
+        t.feed(b"\x1b[4G");
+        assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(7)), Side::Right), Some(5));
+    }
+}
+
+#[test]
+fn prompt_click_excludes_positioned_and_space_padded_right_prompts() {
+    for paint in ["\x1b[17Gclock", "           clock"] {
+        let (mut t, _) = term(24, 4);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07abc");
+        t.feed(format!("{paint}\x1b[6G").as_bytes());
+        assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(17)), Side::Left), None);
+        assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(23)), Side::Left), Some(0));
+        t.feed(b"0123456789 real");
+        t.feed(b"\x1b[6G");
+        assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(18)), Side::Right), Some(14));
+    }
+}
+
+#[test]
+fn prompt_click_preserves_typed_trailing_spaces_across_cursor_moves() {
+    for movement in [b"\x1b[D".as_slice(), b"\x08"] {
+        let (mut t, _) = term(20, 4);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls ");
+        t.feed(movement);
+        t.feed(b"\x1b[0m");
+        assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(15)), Side::Left), Some(1));
+        t.feed(b"\x1b[C  ");
+        t.feed(movement);
+        assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(15)), Side::Left), Some(1));
+    }
+}
+
+#[test]
+fn prompt_click_forgets_trailing_spaces_on_erased_input_rows_only() {
+    for erase in [b"\x08 \x08".as_slice(), b"\x1b[D\x1b[K", b"\x1b[D\x1b[J", b"\x1b[D\x1b[X", b"\x1b[D\x1b[P"] {
+        for split in 0..=erase.len() {
+            let (mut t, _) = term(20, 4);
+            t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls ");
+            t.feed(&erase[..split]);
+            t.feed(&erase[split..]);
+            assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(15)), Side::Left), Some(0), "{erase:?} at {split}");
+        }
+    }
+    let (mut t, _) = term(20, 4);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls ");
+    t.feed(b"\x1b[2;1H\x1b[K\x1b[1;5H");
+    assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(15)), Side::Left), Some(1));
+}

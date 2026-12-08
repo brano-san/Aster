@@ -94,6 +94,8 @@ pub(crate) struct Marks {
     redraw_prompt: Option<Position>,
     input_end: Option<Position>,
     right_prompt: Option<Position>,
+    overwritten_space: Option<Position>,
+    erased_input_rows: BTreeSet<i64>,
     running: Option<Pending>,
     commands: BTreeMap<u64, Command>,
     commands_by_start: BTreeSet<(Position, u64)>,
@@ -133,12 +135,14 @@ impl Marks {
             row: self.base + i64::from(cursor.point.line.0),
             column: cursor.point.column.0 + usize::from(cursor.input_needs_wrap),
         };
+        self.overwritten_space = None;
         self.integrated = true;
         match mark {
             CommandMark::Prompt { redraw } => {
                 self.prompt_open = true;
                 self.redraw_prompt = redraw.then_some(position);
                 self.right_prompt = None;
+                self.erased_input_rows.clear();
                 self.input_end = None;
                 self.prompt_serial = self.prompt_serial.wrapping_add(1);
                 self.prompts.insert(position);
@@ -222,6 +226,8 @@ impl Marks {
         self.redraw_prompt = self.redraw_prompt.and_then(&mut position);
         self.input_end = self.input_end.and_then(&mut position);
         self.right_prompt = self.right_prompt.and_then(&mut position);
+        self.overwritten_space = self.overwritten_space.and_then(&mut position);
+        self.erased_input_rows = std::mem::take(&mut self.erased_input_rows).into_iter().filter_map(|row| position(Position { row, column: 0 }).map(|p| p.row)).collect();
         if let Some(running) = self.running.as_mut() {
             running.input = running.input.and_then(&mut position);
             running.output = running.output.and_then(&mut position);

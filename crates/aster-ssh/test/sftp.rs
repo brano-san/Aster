@@ -493,6 +493,7 @@ fn edit_watch_limits_incomplete_writes_and_reports_a_later_failure_again() {
         assert_eq!(failures.load(Ordering::SeqCst), 1);
         assert!(receive.is_empty());
         std::fs::write(&local, "second edit").unwrap();
+        assert_eq!(next_edit_reply(&receive).await, warning);
         assert!(matches!(next_edit_reply(&receive).await, Reply::Saved { id: 8, atomic: false, .. }));
         assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"second edit");
         failures.store(1, Ordering::SeqCst);

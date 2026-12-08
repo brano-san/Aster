@@ -481,6 +481,7 @@ impl Terminal {
         if let Some(trace) = &mut self.inspection { trace.output(&diagnostic); }
         if let Some(search) = &mut self.search { search.dirty = true; }
         let output_seq = self.output_seq.wrapping_add(1);
+        self.marks.begin_input_chunk();
         let withheld = self.protected_output.as_ref().map_or(0, |p| p.withheld);
         if withheld > 0 {
             let inspection = self.inspection.take();

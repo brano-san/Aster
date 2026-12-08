@@ -179,6 +179,7 @@ impl Handler for HandlerWithMarks<'_> {
         };
         if let Some(monitor) = &mut self.matched { monitor.dirty = true; }
         if scrolls { self.archive_scroll(self.region.start, 1); }
+        self.marks.printed_input(self.term, c);
         self.term.input(c);
         if self.private {
             let grid = self.term.grid_mut();
@@ -277,6 +278,13 @@ impl Handler for HandlerWithMarks<'_> {
         self.archive_scroll(0, scrolled.max(0) as usize);
         if clears_history { self.archive.clear(); }
         let below = matches!(mode, ClearMode::Below);
+        let line = self.term.grid().cursor.point.line;
+        match mode {
+            ClearMode::Below => self.marks.erase_input_rows(self.term, line, self.term.bottommost_line()),
+            ClearMode::Above => self.marks.erase_input_rows(self.term, Line(0), line),
+            ClearMode::All => self.marks.erase_input_rows(self.term, Line(0), self.term.bottommost_line()),
+            ClearMode::Saved => {}
+        }
         self.term.clear_screen(mode);
         if below { self.marks.trim_input(self.term, true); }
         if let Some(search) = &mut self.search {
@@ -405,13 +413,28 @@ impl Handler for HandlerWithMarks<'_> {
         self.term.move_forward(count);
         self.marks.horizontal_jump(self.term, from);
     }
+    fn backspace(&mut self) {
+        self.term.backspace();
+        self.marks.backspaced(self.term);
+    }
+
+    fn erase_chars(&mut self, count: usize) {
+        self.term.erase_chars(count);
+        let line = self.term.grid().cursor.point.line;
+        self.marks.erase_input_rows(self.term, line, line);
+    }
+
     fn clear_line(&mut self, mode: LineClearMode) {
+        let line = self.term.grid().cursor.point.line;
+        self.marks.erase_input_rows(self.term, line, line);
         let right = matches!(mode, LineClearMode::Right | LineClearMode::All);
         self.term.clear_line(mode);
         if right { self.marks.trim_input(self.term, false); }
     }
 
     fn delete_chars(&mut self, count: usize) {
+        let line = self.term.grid().cursor.point.line;
+        self.marks.erase_input_rows(self.term, line, line);
         self.term.delete_chars(count);
         self.marks.trim_input(self.term, false);
     }
@@ -429,11 +452,9 @@ impl Handler for HandlerWithMarks<'_> {
 
         device_status(status: usize);
         move_backward(count: usize);
-        backspace();
         carriage_return();
         substitute();
         set_horizontal_tabstop();
-        erase_chars(count: usize);
         move_backward_tabs(count: u16);
         move_forward_tabs(count: u16);
         save_cursor_position();
