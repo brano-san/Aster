@@ -71,16 +71,26 @@ fn closing_the_pane_drops_the_panel() {
 }
 
 #[test]
-fn a_changed_key_warning_stays_after_the_session_ends_and_only_closes() {
+fn a_changed_key_defaults_to_cancel_and_can_replace_the_stored_key() {
     let (mut a, pane) = app();
     a.ssh_event(pane, SshEvent::HostKey(prompt(Some(4))));
     let panel = &a.ssh_host_keys[&pane];
-    assert_eq!(panel.buttons(), [Button::Copy, Button::Close]);
+    assert_eq!(panel.buttons(), [Button::Copy, Button::Once, Button::Replace, Button::Cancel]);
     assert!(panel.text_after().contains("line 4"));
-    a.exited(pane, Some(1));
-    assert!(a.ssh_host_keys.contains_key(&pane));
     key(&mut a, Key::Enter, Mods::NONE);
-    assert!(answers(&mut a).is_empty());
+    assert_eq!(answers(&mut a), [HostKeyDecision::Cancel]);
+    a.ssh_event(pane, SshEvent::HostKey(prompt(Some(4))));
+    key(&mut a, Key::Left, Mods::NONE);
+    key(&mut a, Key::Enter, Mods::NONE);
+    assert_eq!(answers(&mut a), [HostKeyDecision::Trust]);
+    assert!(a.ssh_host_keys.is_empty());
+}
+
+#[test]
+fn a_changed_key_prompt_disappears_when_the_session_ends() {
+    let (mut a, pane) = app();
+    a.ssh_event(pane, SshEvent::HostKey(prompt(Some(4))));
+    a.exited(pane, Some(1));
     assert!(a.ssh_host_keys.is_empty());
 }
 

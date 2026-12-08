@@ -287,12 +287,16 @@ impl Pane {
     }
 
     pub fn trust_host_key(&self) {
+        self.answer_host_key(crate::console::HostKeyDecision::Trust);
+    }
+
+    pub fn answer_host_key(&self, decision: crate::console::HostKeyDecision) -> crate::console::HostKeyPrompt {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let crate::console::SshEvent::HostKey(prompt) = self.conn.events.recv_deadline(deadline).expect("a host key prompt") {
-                let answer = crate::console::HostKeyAnswer { id: prompt.id, decision: crate::console::HostKeyDecision::Trust };
+                let answer = crate::console::HostKeyAnswer { id: prompt.id, decision };
                 self.conn.input.send(Input::HostKey(answer)).unwrap();
-                return;
+                return prompt;
             }
         }
     }

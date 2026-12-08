@@ -2,6 +2,7 @@ use aster_proto::ssh_diagnostic::Diagnostic;
 use crate::client_forwards::{ForwardWorker, LiveForwards};
 use crate::console::{Console, Input, InteractiveChallenge, SshEvent, InteractivePrompt};
 use crate::destination::{self, Destination};
+use crate::known_hosts::Known;
 use aster_proto::quote::login_shell_in;
 use aster_proto::ssh::{SshAuth, SshOptions, SshProxy, WindowsAgent, VAULT_IDENTITY_PREFIX};
 use aster_proto::ssh_forward::ForwardStatus;
@@ -766,75 +767,76 @@ impl client::Handler for Client {
         if self.accepted.as_ref() == Some(key) {
             return Ok(true);
         }
-        let known = russh::keys::check_known_hosts_path(&self.host, self.port, key, &self.known_hosts);
         let fingerprint = key.fingerprint(HashAlg::Sha256);
-        match known {
-            Ok(true) => {
+        let changed_line = match crate::known_hosts::check(&self.host, self.port, key, &self.known_hosts) {
+            Ok(Known::Trusted) => {
                 self.accepted = Some(key.clone());
-                Ok(true)
+                return Ok(true);
             }
-            Err(russh::keys::Error::KeyChanged { line }) => {
-                if let Some(Ok(c)) = console.as_ref().map(|c| c.try_lock()) {
-                    c.show_host_key(self.host_key_prompt(key, &fingerprint, Some(line)));
-                    c.warn(&format!(
-                        "WARNING: the host key of {} has changed.\nSomeone could be intercepting the connection, or the host key was replaced.\nThe {} key fingerprint is {fingerprint}.\nThe stored key is on line {line} of {}.\nRemove that line to connect anyway.",
-                        self.label(),
-                        key.algorithm(),
-                        self.known_hosts.display()
-                    ));
-                }
-                Ok(false)
-            }
+            Ok(Known::Unknown) => None,
+            Ok(Known::Changed { line }) => Some(line),
             Err(e) => {
                 if let Some(Ok(c)) = console.as_ref().map(|c| c.try_lock()) {
                     c.error(&format!("Cannot check the host key of {}: {e}", self.label()));
                 }
-                Ok(false)
+                return Ok(false);
             }
-            Ok(false) => {
-                let Some(Ok(mut c)) = console.as_ref().map(|c| c.try_lock()) else { return Ok(false) };
-                let decision = if c.has_panel() {
-                    let prompt = self.host_key_prompt(key, &fingerprint, None);
-                    let id = prompt.id;
-                    c.show_host_key(prompt);
-                    loop {
-                        let decision = if let Some(pending) = &mut self.pending {
-                            tokio::select! {
-                                biased;
-                                ready = pending => {
-                                    ready.map_err(|_| russh::Error::ConnectionTimeout)?;
-                                    self.pending = None;
-                                    continue;
-                                }
-                                decision = c.host_key_answer(id) => decision,
-                            }
-                        } else { c.host_key_answer(id).await };
-                        break decision;
+        };
+        let Some(Ok(mut c)) = console.as_ref().map(|c| c.try_lock()) else { return Ok(false) };
+        let decision = if c.has_panel() {
+            let prompt = self.host_key_prompt(key, &fingerprint, changed_line);
+            let id = prompt.id;
+            c.show_host_key(prompt);
+            loop {
+                let decision = if let Some(pending) = &mut self.pending {
+                    tokio::select! {
+                        biased;
+                        ready = pending => {
+                            ready.map_err(|_| russh::Error::ConnectionTimeout)?;
+                            self.pending = None;
+                            continue;
+                        }
+                        decision = c.host_key_answer(id) => decision,
                     }
-                } else {
-                    c.warn(&format!(
-                        "The authenticity of host '{}' can't be established.\n{} key fingerprint is {fingerprint}.",
-                        self.label(),
-                        key.algorithm()
-                    ));
-                    self.typed_host_key_answer(&mut c).await?
-                };
-                if !decision.accepts() {
-                    return Ok(false);
-                }
-                if decision.remembers() {
-                    if let Some(dir) = self.known_hosts.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    match russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, &self.known_hosts) {
-                        Ok(()) => c.note(&format!("Permanently added '{}' to the list of known hosts.", self.label())),
-                        Err(e) => c.warn(&format!("Could not save the host key: {e}")),
-                    }
-                }
-                self.accepted = Some(key.clone());
-                Ok(true)
+                } else { c.host_key_answer(id).await };
+                break decision;
+            }
+        } else if let Some(line) = changed_line {
+            c.warn(&format!(
+                "WARNING: the host key of {} has changed.\nSomeone could be intercepting the connection, or the host key was replaced.\nThe {} key fingerprint is {fingerprint}.\nThe stored key is on line {line} of {}.\nRemove that line to connect anyway.",
+                self.label(),
+                key.algorithm(),
+                self.known_hosts.display()
+            ));
+            return Ok(false);
+        } else {
+            c.warn(&format!(
+                "The authenticity of host '{}' can't be established.\n{} key fingerprint is {fingerprint}.",
+                self.label(),
+                key.algorithm()
+            ));
+            self.typed_host_key_answer(&mut c).await?
+        };
+        if !decision.accepts() {
+            return Ok(false);
+        }
+        if decision.remembers() {
+            if let Some(dir) = self.known_hosts.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let saved = if changed_line.is_some() {
+                crate::known_hosts::replace(&self.host, self.port, key, &self.known_hosts)
+            } else {
+                russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, &self.known_hosts)
+            };
+            match saved {
+                Ok(()) if changed_line.is_some() => c.note(&format!("Replaced the stored host key of '{}' in the list of known hosts.", self.label())),
+                Ok(()) => c.note(&format!("Permanently added '{}' to the list of known hosts.", self.label())),
+                Err(e) => c.warn(&format!("Could not save the host key: {e}")),
             }
         }
+        self.accepted = Some(key.clone());
+        Ok(true)
     }
 }
 

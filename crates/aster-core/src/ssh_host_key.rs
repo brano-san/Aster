@@ -12,8 +12,8 @@ pub(crate) enum Button {
     Copy,
     Once,
     Trust,
+    Replace,
     Cancel,
-    Close,
 }
 
 impl Button {
@@ -22,23 +22,23 @@ impl Button {
             Self::Copy => t("Copy fingerprint"),
             Self::Once => t("Connect once"),
             Self::Trust => t("Trust and connect"),
+            Self::Replace => t("Replace and connect"),
             Self::Cancel => t("Cancel"),
-            Self::Close => t("Close"),
         }
     }
 
     fn decision(self) -> Option<HostKeyDecision> {
         match self {
             Self::Once => Some(HostKeyDecision::Once),
-            Self::Trust => Some(HostKeyDecision::Trust),
+            Self::Trust | Self::Replace => Some(HostKeyDecision::Trust),
             Self::Cancel => Some(HostKeyDecision::Cancel),
-            Self::Copy | Self::Close => None,
+            Self::Copy => None,
         }
     }
 }
 
 const ASK: &[Button] = &[Button::Copy, Button::Once, Button::Trust, Button::Cancel];
-const CHANGED: &[Button] = &[Button::Copy, Button::Close];
+const CHANGED: &[Button] = &[Button::Copy, Button::Once, Button::Replace, Button::Cancel];
 
 pub(crate) struct Panel {
     pub prompt: HostKeyPrompt,
@@ -59,7 +59,8 @@ pub(crate) struct Geometry {
 
 impl Panel {
     fn new(prompt: HostKeyPrompt, opened_at: Instant) -> Self {
-        Self { prompt, opened_at, focus: 1, rows: Cell::new((2, 2)), button_widths: RefCell::new(Vec::new()) }
+        let focus = if prompt.changed_line.is_some() { CHANGED.len() - 1 } else { 1 };
+        Self { prompt, opened_at, focus, rows: Cell::new((2, 2)), button_widths: RefCell::new(Vec::new()) }
     }
 
     pub(crate) fn changed(&self) -> bool {
@@ -86,7 +87,7 @@ impl Panel {
 
     pub(crate) fn text_after(&self) -> String {
         match self.prompt.changed_line {
-            Some(line) => tf("The stored key is on line {line} of {path}. Remove that line to connect anyway.", &[("line", &line.to_string()), ("path", &self.prompt.known_hosts)]),
+            Some(line) => tf("The stored key is on line {line} of {path}. Replace and connect writes the new key in its place. Connect once leaves the file as it is.", &[("line", &line.to_string()), ("path", &self.prompt.known_hosts)]),
             None => tf("Trust and connect adds the key to {path}. Connect once keeps it for this connection only.", &[("path", &self.prompt.known_hosts)]),
         }
     }
@@ -108,7 +109,7 @@ impl Panel {
         let gap = 6.0 * s;
         let buttons = self.buttons();
         let measured = self.button_widths.borrow();
-        let widths: Vec<f32> = buttons.iter().enumerate().map(|(i, b)| measured.get(i).copied().unwrap_or(if *b == Button::Cancel || *b == Button::Close { 110.0 } else { 160.0 } * s)).collect();
+        let widths: Vec<f32> = buttons.iter().enumerate().map(|(i, b)| measured.get(i).copied().unwrap_or(if *b == Button::Cancel { 110.0 } else { 160.0 } * s)).collect();
         let total: f32 = widths.iter().sum::<f32>() + gap * (buttons.len() - 1) as f32;
         let scale = (inner.w / total).min(1.0);
         let mut right = inner.right();
@@ -131,9 +132,7 @@ impl App {
     }
 
     pub(crate) fn finish_ssh_host_key_prompt(&mut self, pane: PaneId) {
-        if self.ssh_host_keys.get(&pane).is_some_and(|panel| !panel.changed()) {
-            self.ssh_host_keys.remove(&pane);
-        }
+        self.ssh_host_keys.remove(&pane);
     }
 
     pub(crate) fn press_ssh_host_key(&mut self, pane: PaneId, button: Button) {
@@ -157,10 +156,7 @@ impl App {
         let buttons = panel.buttons();
         self.dirty = true;
         match key {
-            Key::Escape => {
-                let button = if panel.changed() { Button::Close } else { Button::Cancel };
-                self.press_ssh_host_key(pane, button);
-            }
+            Key::Escape => self.press_ssh_host_key(pane, Button::Cancel),
             Key::Enter | Key::Space => {
                 let button = buttons[panel.focus.min(buttons.len() - 1)];
                 self.press_ssh_host_key(pane, button);

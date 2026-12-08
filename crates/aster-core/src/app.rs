@@ -4136,7 +4136,7 @@ impl App {
         p.command_started = None;
         p.ssh_connecting = false;
         self.ssh_auth.remove(&pane);
-        self.ssh_host_keys.retain(|id, panel| *id != pane || panel.changed());
+        self.ssh_host_keys.remove(&pane);
         self.ssh_forwards.remove(&pane);
         self.ssh_forward_form.take_if(|form| form.pane == pane);
         if self.overlay.as_ref().is_some_and(|overlay| overlay.kind == OverlayKind::SshPorts(pane)) { self.overlay = None; }

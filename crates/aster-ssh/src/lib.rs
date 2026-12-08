@@ -13,6 +13,7 @@ pub mod sftp_tree;
 pub mod socks;
 pub mod forward;
 mod proxy;
+mod known_hosts;
 pub(crate) mod x11;
 
 #[cfg(test)]

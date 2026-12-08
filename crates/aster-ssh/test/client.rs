@@ -190,6 +190,40 @@ fn a_changed_host_key_is_refused_with_a_warning() {
     assert!(!pane.seen.contains("password"));
 }
 
+fn changed_key_pane(port: u16) -> (Pane, PathBuf, String) {
+    let dir = temp_ssh_dir();
+    let stored = format!("# comment\nother.example {}\n[127.0.0.1]:{port} {}\n", CLIENT_PUB.trim(), CLIENT_PUB.trim());
+    std::fs::write(dir.join("known_hosts"), &stored).unwrap();
+    let mut req = request(format!("ann@127.0.0.1:{port}"), dir.clone());
+    req.interactive_panel = true;
+    (Pane { conn: start(req), seen: String::new() }, dir, stored)
+}
+
+#[test]
+fn a_changed_host_key_offers_the_panel_and_cancel_keeps_the_stored_key() {
+    let (port, _) = serve();
+    let (pane, dir, stored) = changed_key_pane(port);
+    let prompt = pane.answer_host_key(crate::console::HostKeyDecision::Cancel);
+    assert_eq!(prompt.changed_line, Some(3));
+    assert_eq!(pane.exit(), FAILED);
+    assert_eq!(std::fs::read_to_string(dir.join("known_hosts")).unwrap(), stored);
+}
+
+#[test]
+fn replacing_a_changed_host_key_rewrites_only_its_line() {
+    let (port, _) = serve();
+    let (mut pane, dir, _) = changed_key_pane(port);
+    pane.answer_host_key(crate::console::HostKeyDecision::Trust);
+    pane.wait_for("Replaced the stored host key");
+    let known = std::fs::read_to_string(dir.join("known_hosts")).unwrap();
+    let lines: Vec<&str> = known.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0], "# comment");
+    assert_eq!(lines[1], format!("other.example {}", CLIENT_PUB.trim()));
+    assert!(lines[2].starts_with(&format!("[127.0.0.1]:{port} ssh-ed25519 ")));
+    assert!(!lines[2].contains(CLIENT_PUB.split_whitespace().nth(1).unwrap()));
+}
+
 #[test]
 fn disabling_host_key_checks_does_not_write_a_known_hosts_entry() {
     let (port, _) = serve();
