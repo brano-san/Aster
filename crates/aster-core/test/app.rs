@@ -2819,3 +2819,41 @@ fn primary_paste_targets_search_settings_sftp_and_rename_fields() {
     let r = a.settings_geometry().unwrap().field;
     insert(&mut a, r, 10.0);
 }
+
+#[test]
+fn hidden_tabs_keep_row_caches_for_quick_switches_and_release_them_later() {
+    let (mut a, mut gfx) = app();
+    a.open_tab(profile("local:a"));
+    a.open_tab(profile("local:b"));
+    a.activate(0);
+    a.frame(&mut gfx, false);
+    let first = a.focused_pane().unwrap();
+    assert!(!a.panes[&first].row_cache.rows.is_empty());
+    a.activate(1);
+    a.frame(&mut gfx, false);
+    a.frame(&mut gfx, false);
+    let second = a.focused_pane().unwrap();
+    assert!(!a.panes[&first].row_cache.rows.is_empty());
+    let later = a.clock() + Duration::from_secs(31);
+    a.frame_at(&mut gfx, false, later);
+    assert!(a.panes[&first].row_cache.rows.is_empty());
+    assert!(!a.panes[&second].row_cache.rows.is_empty());
+    a.frame_at(&mut gfx, false, later + Duration::from_secs(60));
+    assert!(!a.panes[&second].row_cache.rows.is_empty());
+}
+
+#[test]
+fn set_config_rebuilds_profiles_and_bindings_when_their_settings_change() {
+    let (mut a, _) = app();
+    let mut config = a.config().clone();
+    config.profiles.push(profile("custom"));
+    a.set_config(config.clone());
+    assert!(a.profiles.iter().any(|p| p.id == "custom"));
+    config.hotkeys.insert("split-right".into(), vec!["Ctrl-K Ctrl-R".into()]);
+    a.set_config(config.clone());
+    assert!(a.keymap.bindings_of(&Action::SplitRight).any(|b| crate::keymap::format_binding(b) == "Ctrl-K Ctrl-R"));
+    config.profiles.clear();
+    a.set_config(config);
+    assert!(!a.profiles.iter().any(|p| p.id == "custom"));
+    assert!(a.keymap.bindings_of(&Action::SplitRight).any(|b| crate::keymap::format_binding(b) == "Ctrl-K Ctrl-R"));
+}

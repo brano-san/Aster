@@ -16,6 +16,7 @@ use aster_vt::{CursorShape, Flags, Rgb, Size};
 use std::time::Instant;
 
 pub use crate::tabs::{bare_chrome, chrome, Chrome, TabSlot, TAB_H};
+const HIDDEN_CACHE_LIFETIME: std::time::Duration = std::time::Duration::from_secs(30);
 const PAD: f32 = 6.0;
 const G_CLOSE: &str = "\u{E8BB}";
 const G_PLUS: &str = "\u{E710}";
@@ -199,13 +200,6 @@ fn contrasted(memo: &mut Option<(Rgb, Rgb, Rgb)>, fg: Rgb, bg: Rgb, ratio: f32) 
     }
 }
 
-fn toggle_on(config: &crate::config::Config, root: &mut Option<Option<toml::Value>>, key: &str) -> bool {
-    if let Some(part) = crate::sync_settings::part(key) {
-        return config.sync.parts.contains(&part);
-    }
-    let root = root.get_or_insert_with(|| toml::Value::try_from(config).ok());
-    root.as_ref().and_then(|root| key.split('.').try_fold(root, |at, part| at.get(part))).and_then(toml::Value::as_bool) == Some(true)
-}
 
 fn tab_badge_style(s: f32) -> FontStyle {
     FontStyle::new(FontFamily::Ui, (8.5 * s).round(), true)
@@ -314,6 +308,7 @@ impl App {
 
     pub(crate) fn frame_at<B: TextBackend>(&mut self, g: &mut Gfx<B>, maximized: bool, now: std::time::Instant) {
         self.motion = false;
+        self.release_hidden_caches(now);
         self.primary.layout.get_mut().clear();
         self.check_rewind();
         self.update_announcer(now);
@@ -993,7 +988,8 @@ impl App {
             let slot = &c.tabs[i];
             let key = self.tabs[i].key;
             let Some(r) = self.tab_strip.rect(key, now) else { continue };
-            let paint = self.tab_ghost(i);
+            let label = self.tab_strip.recycle_label(key);
+            let paint = self.tab_ghost(i, label);
             if r.w <= 0.0 || r.h <= 0.0 {
                 self.tab_strip.remember(key, paint);
                 continue;
@@ -1155,12 +1151,12 @@ impl App {
         }
     }
 
-    fn tab_ghost(&self, index: usize) -> TabGhost {
+    fn tab_ghost(&self, index: usize, mut label: String) -> TabGhost {
         let pinned = self.tabs[index].pinned;
         let badge = self.tab_badge(index);
-        let mut label = self.tab_label(index);
+        self.write_tab_label(index, &mut label);
         if pinned && badge.is_none() && label.is_empty() {
-            label = self.tab_title(index);
+            self.write_tab_title(&self.tabs[index], &mut label);
         }
         TabGhost { label, color: self.tab_color(index), badge, pinned }
     }
@@ -1192,7 +1188,7 @@ impl App {
         }
     }
 
-    fn tab_badge(&self, index: usize) -> Option<(String, u32)> {
+    fn tab_badge(&self, index: usize) -> Option<(std::borrow::Cow<'static, str>, u32)> {
         if !self.config.appearance.tab_icon {
             return None;
         }
@@ -1386,7 +1382,22 @@ impl App {
         g.dl.set_clip(None);
     }
 
+    pub(crate) fn release_hidden_caches(&mut self, now: std::time::Instant) {
+        let previous = self.frame_stamp.0;
+        self.frame_stamp = (previous + 1, Some(now));
+        let panes = &self.panes;
+        self.drawn_panes.retain(|id, _| panes.contains_key(id));
+        for (id, pane) in &mut self.panes {
+            let fresh = self.drawn_panes.get(id).is_some_and(|(frame, at)| *frame == previous || now.saturating_duration_since(*at) < HIDDEN_CACHE_LIFETIME);
+            if !fresh && !pane.row_cache.rows.is_empty() {
+                pane.row_cache = Default::default();
+                pane.highlight_cache = Default::default();
+            }
+        }
+    }
+
     fn draw_pane<B: TextBackend>(&mut self, g: &mut Gfx<B>, id: PaneId, (pane_rect, visual): (Rect, Rect), focused: bool, (m, sidebar_gap, show_from): (Metrics, f32, f32), (blink_alpha, blinking): (f32, bool)) {
+        if let (frame, Some(at)) = self.frame_stamp { self.drawn_panes.insert(id, (frame, at)); }
         let s = self.ui();
         let rect = self.pane_terminal_rect(id, pane_rect);
         let inner = pane_inner_with(rect, s, &self.config.terminal);
@@ -1486,7 +1497,9 @@ impl App {
             g.streamed_image(image.key,image.bitmap.size,&image.bitmap.rgba,target);
         }
         let dpi = self.scale;
-        for hl in crate::highlights::visible(&t, self.highlight_rules.iter().chain(&self.panes[&id].highlight_rules)) {
+        let pane = self.panes.get_mut(&id).unwrap();
+        let highlights = pane.highlight_cache.visible(&t, self.highlight_generation, self.highlight_rules.iter().chain(&pane.highlight_rules));
+        for hl in highlights {
             let r = cell_rect(hl.line, hl.start, hl.end.saturating_sub(hl.start).max(1));
             g.dl.rect(r, rgb(hl.color).alpha(0x38));
             let thick = (1.0 * dpi).round().max(1.0);
@@ -3683,10 +3696,11 @@ impl App {
             self.hover_state.settings = Default::default();
             return;
         };
+        let mut values = crate::settings::ConfigValues::new(&self.config);
         let info_rows = page.shown.iter().filter_map(|&index| {
             let setting = SETTINGS.get(index).filter(|setting| matches!(setting.control, Control::ReadOnly(_)))?;
             let inset = if setting.key == "info.sync-status" { 15.0 } else { 0.0 };
-            Some((index, wrapped_info(g, &self.setting_text(setting), small, (crate::settings::card_text_width(None, width, s) - inset * s).max(1.0))))
+            Some((index, wrapped_info(g, &self.setting_text_from(setting, &mut values), small, (crate::settings::card_text_width(None, width, s) - inset * s).max(1.0))))
         }).collect();
         let hint_rows = page.shown.iter().enumerate().filter_map(|(n, &index)| {
             let setting = SETTINGS.get(index).filter(|setting| !matches!(setting.control, Control::ReadOnly(_)))?;
@@ -3836,7 +3850,7 @@ impl App {
                 centered(g, version_line, &version, ui, theme.text_dim);
             }
         }
-        let mut config_value = None;
+        let mut values = crate::settings::ConfigValues::new(&self.config);
         for row in &geo.rows {
             let row = crate::settings::Row {
                 rect: Rect::new(row.rect.x, row.rect.y + offset, row.rect.w, row.rect.h),
@@ -4054,7 +4068,7 @@ impl App {
                             }
                         }
                         Control::Toggle => {
-                            let on = toggle_on(&self.config, &mut config_value, setting.key);
+                            let on = values.get(setting.key).and_then(|v| v.as_bool()) == Some(true);
                             let k = controls.switch(item, on);
                             let track = Rect::new(c.right() - (40.0 * s).round(), c.y + ((c.h - (20.0 * s).round()) / 2.0).round(), (40.0 * s).round(), (20.0 * s).round());
                             let round = track.h / 2.0;
@@ -4089,7 +4103,7 @@ impl App {
                                 let arrow = if enabled { theme.text_dim } else { ink };
                                 g.dl.chevron((c.right() - 14.0 * s, c.y + c.h / 2.0), 9.0 * s, if open { 270.0 } else { 90.0 }, 1.4 * s, arrow);
                             }
-                            let text = if editing { page.edit_text() } else { self.setting_text(setting) };
+                            let text = if editing { page.edit_text() } else { self.setting_text_from(setting, &mut values) };
                             if matches!(control, Control::Color) {
                                 inner = color_field(g, inner, &text, theme, s);
                             }

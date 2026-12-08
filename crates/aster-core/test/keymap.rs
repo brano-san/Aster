@@ -180,3 +180,24 @@ fn continuations_use_overrides_that_replace_default_bindings() {
     assert_eq!(keymap.press(chord("Ctrl-Shift-S")), Outcome::Action(Action::SplitBottom));
     assert!(keymap.continuations().is_empty());
 }
+
+#[test]
+fn named_actions_resolve_through_the_index_like_the_first_table_entry() {
+    for (action, id, label) in NAMED {
+        let first = NAMED.iter().find(|(a, _, _)| a == action).unwrap();
+        assert_eq!(action.id(), first.1);
+        assert_eq!(action.label_template(), first.2);
+        if action.available() {
+            let by_id = NAMED.iter().find(|(a, x, _)| x == id && a.available()).map(|(a, _, _)| a.clone());
+            assert_eq!(Action::from_id(id), by_id, "{id}");
+        }
+        assert!(!label.is_empty());
+    }
+}
+
+#[test]
+fn plain_action_labels_are_their_templates() {
+    assert_eq!(Action::SplitRight.source_label(), Action::SplitRight.label_template());
+    assert_eq!(Action::Tab(3).source_label(), "Switch to tab 3");
+    assert_eq!(format_binding(&vec![chord("Ctrl-K"), chord("Ctrl-R")]), "Ctrl-K Ctrl-R");
+}

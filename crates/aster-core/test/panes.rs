@@ -114,3 +114,15 @@ fn stack_header_scales_at_fractional_dpi() {
         assert!(headers.iter().all(|(_, r)| r.h == height));
     }
 }
+
+#[test]
+fn pane_walks_visit_in_tree_order_and_stop_at_the_first_hit() {
+    let mut node = Node::Leaf(1);
+    node.split(1, Side::Right, 2);
+    node.split(2, Side::Bottom, 3);
+    let mut seen = Vec::new();
+    assert_eq!(node.find_pane(&mut |id| { seen.push(id); (id == 2).then_some(id * 10) }), Some(20));
+    assert_eq!(seen, [1, 2]);
+    assert!(node.any_pane(|id| id == 3));
+    assert!(!node.any_pane(|id| id == 4));
+}

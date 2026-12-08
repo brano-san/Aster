@@ -20,8 +20,17 @@ fn pane_at<'a>(node: &'a NodeState, index: &mut usize) -> Option<&'a PaneState> 
     }
 }
 
+fn join_present(parts: &[&str], separator: &str) -> String {
+    let mut out = String::with_capacity(parts.iter().map(|part| part.len() + separator.len()).sum());
+    for part in parts.iter().filter(|part| !part.is_empty()) {
+        if !out.is_empty() { out.push_str(separator); }
+        out.push_str(part);
+    }
+    out
+}
+
 fn tab_source_label(title: &str, profile: &str, cwd: &str) -> String {
-    [title, profile, cwd].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+    join_present(&[title, profile, cwd], " ")
 }
 
 struct ProbedDirectory {
@@ -46,15 +55,17 @@ impl App {
 
     fn tab_pick(&self, tab: &Tab, probed_cwd: Option<&str>) -> Pick {
         let label = self.title_for_tab(tab);
-        let (profile, cwd) = self.panes.get(&tab.focus).map_or(("", String::new()), |pane| {
-            let terminal = pane.terminal.lock();
-            let cwd = terminal.reported_cwd().or(probed_cwd).or_else(|| terminal.cwd()).or_else(|| {
-                pane.pending.as_ref().and_then(|launch| launch.cwd.as_deref())
-            });
-            (pane.profile.name.as_str(), cwd.unwrap_or_default().to_owned())
-        });
-        let hint = [profile, &cwd].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-        let source_label = tab_source_label(&label, profile, &cwd);
+        let (hint, source_label) = match self.panes.get(&tab.focus) {
+            Some(pane) => {
+                let terminal = pane.terminal.lock();
+                let cwd = terminal.reported_cwd().or(probed_cwd).or_else(|| terminal.cwd()).or_else(|| {
+                    pane.pending.as_ref().and_then(|launch| launch.cwd.as_deref())
+                }).unwrap_or_default();
+                let profile = pane.profile.name.as_str();
+                (join_present(&[profile, cwd], " · "), tab_source_label(&label, profile, cwd))
+            }
+            None => (String::new(), tab_source_label(&label, "", "")),
+        };
         Pick { label, source_label, hint, value: format!("{TAB}{}", tab.key), ..Pick::default() }
     }
 
@@ -67,7 +78,7 @@ impl App {
             });
             let label = tab.title.as_deref().filter(|title| !title.is_empty()).unwrap_or(profile).to_owned();
             let source_label = tab_source_label(&label, profile, cwd);
-            let hint = [t("Reopen closed tab"), cwd].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            let hint = join_present(&[t("Reopen closed tab"), cwd], " · ");
             Pick { label, source_label, hint, value: format!("{CLOSED_TAB}{index}"), ..Pick::default() }
         })
     }

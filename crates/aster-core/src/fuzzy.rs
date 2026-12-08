@@ -49,25 +49,47 @@ fn subsequence(query: &str, text: &str) -> bool {
     false
 }
 
+#[derive(Default)]
+struct Scratch {
+    query: Vec<char>,
+    cells: Vec<(usize, usize, char, i32)>,
+    dp: Vec<(i32, usize)>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+}
+
 pub fn fuzzy(query: &str, text: &str) -> Option<Match> {
     if !subsequence(query, text) {
         return None;
     }
-    let q: Vec<char> = query_chars(query).collect();
-    if q.is_empty() {
+    if query_chars(query).next().is_none() {
         return Some(Match { score: 0, ranges: Vec::new() });
     }
+    SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
+        Ok(mut scratch) => score(query, text, &mut scratch),
+        Err(_) => score(query, text, &mut Scratch::default()),
+    })
+}
+
+fn score(query: &str, text: &str, scratch: &mut Scratch) -> Option<Match> {
+    let Scratch { query: q, cells, dp } = scratch;
+    q.clear();
+    q.extend(query_chars(query));
     let mut previous = None;
-    let cells: Vec<(usize, usize, char, i32)> = text.char_indices().take(MAX_LEN).map(|(start, c)| {
+    cells.clear();
+    cells.extend(text.char_indices().take(MAX_LEN).map(|(start, c)| {
         let bonus = if word_start(previous.replace(c), c) { WORD } else { 0 };
         (start, start + c.len_utf8(), fold(c), bonus)
-    }).collect();
+    }));
     let n = cells.len();
     if q.len() > n {
         return None;
     }
     let m = q.len();
-    let mut dp = vec![(NONE, usize::MAX); m * n];
+    dp.clear();
+    dp.resize(m * n, (NONE, usize::MAX));
     for (i, &qc) in q.iter().enumerate() {
         let (mut best, mut best_at) = (NONE, usize::MAX);
         for j in 0..n {

@@ -1,6 +1,6 @@
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Flags, LineLength};
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 use alacritty_terminal::term::Term;
 
@@ -82,15 +82,19 @@ pub struct Search {
 }
 
 pub(crate) fn row_text<T>(term: &Term<T>, line: i32) -> String {
-    let row = &term.grid()[Line(line)];
     let mut s = String::with_capacity(term.columns());
-    for col in 0..term.columns() {
-        let cell = &row[Column(col)];
+    push_row_text(term, line, &mut s);
+    s
+}
+
+pub(crate) fn push_row_text<T>(term: &Term<T>, line: i32, out: &mut String) {
+    let row = &term.grid()[Line(line)];
+    let len = row.line_length().0.min(term.columns());
+    for cell in row[..].iter().take(len) {
         if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-            s.push(cell.c);
+            out.push(cell.c);
         }
     }
-    s
 }
 
 impl Search {

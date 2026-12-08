@@ -75,6 +75,23 @@ pub(crate) fn visible<'a>(terminal: &Terminal, rules: impl IntoIterator<Item = &
     out
 }
 
+#[derive(Default)]
+pub(crate) struct Cache {
+    key: Option<(u64, usize, aster_vt::Size, u64)>,
+    spans: Vec<Highlight>,
+}
+
+impl Cache {
+    pub(crate) fn visible<'a>(&mut self, terminal: &Terminal, generation: u64, rules: impl IntoIterator<Item = &'a Rule> + Clone) -> &[Highlight] {
+        let key = (terminal.seq(), terminal.display_offset(), terminal.size(), generation);
+        if self.key != Some(key) {
+            self.spans = visible(terminal, rules);
+            self.key = Some(key);
+        }
+        &self.spans
+    }
+}
+
 pub(crate) fn combined_pattern<'a>(rules: impl IntoIterator<Item = &'a HighlightRule>) -> Option<String> {
     let parts: Vec<String> = rules.into_iter().filter(|rule| !rule.pattern.is_empty() && regex::Regex::new(&rule.pattern).is_ok()).map(|rule| format!("(?:{})", rule.pattern)).collect();
     (!parts.is_empty()).then(|| parts.join("|"))
@@ -111,17 +128,19 @@ impl App {
 
     pub(crate) fn poll_match_notifications(&mut self, now: std::time::Instant) {
         let global = self.highlight_rules.iter().any(|rule| rule.notify);
+        let notifies = |pane: &crate::app::Pane| global || pane.highlight_rules.iter().any(|rule| rule.notify);
+        if !self.panes.values().any(notifies) && self.match_notifications.is_empty() { return; }
         let foreground = self.tabs.get(self.active).map(|tab| tab.key);
         let mut pending = Vec::new();
         for tab in self.all_tabs() {
-            for id in tab.root.panes() {
-                let Some(pane) = self.panes.get(&id) else { continue };
-                if !global && !pane.highlight_rules.iter().any(|rule| rule.notify) { continue; }
+            tab.root.any_pane(|id| {
+                let Some(pane) = self.panes.get(&id).filter(|pane| notifies(pane)) else { return false };
                 let notices = pane.terminal.lock().take_match_notifications();
                 if Some(tab.key) != foreground {
                     pending.extend(notices.into_iter().map(|(rule, text)| (tab.key, rule, text)));
                 }
-            }
+                false
+            });
         }
         self.match_notifications.retain(|_, last| now.saturating_duration_since(*last).as_secs() < 10);
         for (tab, rule, text) in pending {
@@ -142,6 +161,7 @@ impl App {
             errors.extend(invalid);
         }
         self.highlight_rules = rules;
+        self.highlight_generation += 1;
         if let Some(error) = errors.first() {
             self.tab_toast = Some(Toast::new(error.clone(), self.clock(), TOAST, false));
             self.dirty = true;

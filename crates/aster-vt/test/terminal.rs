@@ -733,3 +733,23 @@ fn tail_lines_joins_wrapped_rows_and_skips_trailing_blank_lines() {
     let (blank, _) = term(4, 2);
     assert!(blank.tail_lines(3).is_empty());
 }
+
+#[test]
+fn tail_lines_keep_spaces_inside_wrapped_rows_and_skip_wide_spacers() {
+    let (mut t, _) = term(4, 3);
+    t.feed("ab  cd  \r\n日本語\r\n".as_bytes());
+    assert_eq!(t.tail_lines(5), vec!["ab  cd", "日本語"]);
+}
+
+#[test]
+fn unchanged_options_leave_the_terminal_alone() {
+    let (mut t, events) = term(10, 3);
+    t.feed(b"x");
+    events.lock().unwrap().clear();
+    t.set_options(t.options().clone());
+    assert!(events.lock().unwrap().is_empty());
+    let options = Options { scrollback: 5, ..t.options().clone() };
+    t.set_options(options.clone());
+    assert_eq!(t.options(), &options);
+    assert!(!events.lock().unwrap().is_empty());
+}

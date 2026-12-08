@@ -58,6 +58,17 @@ impl Node {
         out
     }
 
+    pub fn find_pane<T>(&self, f: &mut impl FnMut(PaneId) -> Option<T>) -> Option<T> {
+        match self {
+            Node::Leaf(id) => f(*id),
+            Node::Split { a, b, .. } => a.find_pane(f).or_else(|| b.find_pane(f)),
+        }
+    }
+
+    pub fn any_pane(&self, mut f: impl FnMut(PaneId) -> bool) -> bool {
+        self.find_pane(&mut |id| f(id).then_some(())).is_some()
+    }
+
     fn collect(&self, out: &mut Vec<PaneId>) {
         match self {
             Node::Leaf(id) => out.push(*id),

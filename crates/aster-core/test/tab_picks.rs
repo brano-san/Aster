@@ -199,3 +199,10 @@ fn tab_switcher_is_bindable_without_a_default_and_opens_with_no_matching_tabs() 
     assert!(overlay.items.is_empty() && overlay.shown.is_empty());
     assert_eq!(overlay.selected_value(), None);
 }
+
+#[test]
+fn present_parts_are_joined_without_empty_gaps() {
+    assert_eq!(super::join_present(&["", "a", "", "b"], " · "), "a · b");
+    assert_eq!(super::join_present(&["", ""], " "), "");
+    assert_eq!(super::tab_source_label("title", "", "/home/dir"), "title /home/dir");
+}

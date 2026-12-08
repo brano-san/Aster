@@ -1,10 +1,9 @@
 pub fn is_password_prompt(line: &str) -> bool {
-    let line = line
-        .rsplit('\n')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_lowercase();
+    let line = line.rsplit('\n').next().unwrap_or("").trim_end();
+    if !line.ends_with([':', '：']) {
+        return false;
+    }
+    let line = line.to_lowercase();
     let Some(text) = line.strip_suffix([':', '：']) else {
         return false;
     };

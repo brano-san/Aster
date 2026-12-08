@@ -67,3 +67,13 @@ fn folding_matches_the_first_lowercase_char_everywhere() {
         assert_eq!(fold(c), c.to_lowercase().next().unwrap_or(c), "{c:?}");
     }
 }
+
+#[test]
+fn reused_buffers_give_the_same_results_as_fresh_ones() {
+    let long = fuzzy("splt", "Split the pane to the right").unwrap();
+    let short = fuzzy("ab", "a b").unwrap();
+    assert_eq!(fuzzy("ab", "a b"), Some(short));
+    assert_eq!(fuzzy("splt", "Split the pane to the right"), Some(long));
+    assert_eq!(fuzzy("zz", "a b"), None);
+    assert_eq!(fuzzy("  ", "anything"), Some(Match { score: 0, ranges: Vec::new() }));
+}

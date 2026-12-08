@@ -59,9 +59,9 @@ impl PaneMotion {
             Vec::new()
         };
         let mut moving = false;
-        let mut panes = BTreeMap::new();
+        self.panes.retain(|id, _| layout.panes.iter().any(|(pane, _)| pane == id));
         for &(id, rect) in &layout.panes {
-            let mut tween = self.panes.remove(&id).unwrap_or_else(|| {
+            let tween = self.panes.entry(id).or_insert_with(|| {
                 let from = if let Some(zoomed) = unzoom {
                     reveal(rect, zoomed)
                 } else {
@@ -71,23 +71,25 @@ impl PaneMotion {
                 RectMotion::at(from)
             });
             moving |= tween.aim(rect, animate, now, RESIZE);
-            panes.insert(id, tween);
         }
-        let splitters = layout.splitters.iter().map(|splitter| {
-            let mut tween = if let Some((_, at)) = sources.iter().find(|(sp, _)| sp.path == splitter.path) {
-                RectMotion::at(collapsed(splitter.rect, splitter.axis, *at))
+        self.splitters.retain(|path, _| layout.splitters.iter().any(|splitter| &splitter.path == path));
+        for splitter in &layout.splitters {
+            let fresh = if let Some((_, at)) = sources.iter().find(|(sp, _)| sp.path == splitter.path) {
+                Some(RectMotion::at(collapsed(splitter.rect, splitter.axis, *at)))
             } else if let Some(zoomed) = unzoom.filter(|zoomed| contains(splitter.span, *zoomed)) {
                 let before = leading(zoomed, splitter.axis) < leading(splitter.rect, splitter.axis);
                 let at = if before { trailing(splitter.span, splitter.axis) } else { leading(splitter.span, splitter.axis) };
-                RectMotion::at(collapsed(splitter.rect, splitter.axis, at))
+                Some(RectMotion::at(collapsed(splitter.rect, splitter.axis, at)))
             } else {
-                self.splitters.remove(&splitter.path).unwrap_or_else(|| RectMotion::at(splitter.rect))
+                None
             };
-            moving |= tween.aim(splitter.rect, animate, now, RESIZE);
-            (splitter.path.clone(), tween)
-        }).collect();
-        self.panes = panes;
-        self.splitters = splitters;
+            if fresh.is_some() || !self.splitters.contains_key(&splitter.path) {
+                self.splitters.insert(splitter.path.clone(), fresh.unwrap_or_else(|| RectMotion::at(splitter.rect)));
+            }
+            if let Some(tween) = self.splitters.get_mut(&splitter.path) {
+                moving |= tween.aim(splitter.rect, animate, now, RESIZE);
+            }
+        }
         self.scope = scope;
         self.headers.clone_from(&layout.headers);
         self.zoom = zoom;

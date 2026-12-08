@@ -112,3 +112,16 @@ fn jumping_finds_highlighted_lines_in_both_directions() {
     empty.run(Action::NextHighlight);
     assert_eq!(empty.tab_toast.as_ref().unwrap().text, "No highlight rules are set up");
 }
+
+#[test]
+fn cached_highlights_follow_new_output_and_rule_changes() {
+    let a = app("[[highlights]]\npattern='ERROR'\ncolor='#FF0000'");
+    let terminal = a.terminal(a.focused_pane().unwrap()).unwrap().clone();
+    let mut cache = Cache::default();
+    terminal.lock().feed(b"ERROR one\r\n");
+    assert_eq!(cache.visible(&terminal.lock(), 0, a.highlight_rules.iter()).len(), 1);
+    assert_eq!(cache.visible(&terminal.lock(), 0, a.highlight_rules.iter()).len(), 1);
+    terminal.lock().feed(b"ERROR two\r\n");
+    assert_eq!(cache.visible(&terminal.lock(), 0, a.highlight_rules.iter()).len(), 2);
+    assert!(cache.visible(&terminal.lock(), 1, std::iter::empty()).is_empty());
+}

@@ -294,3 +294,14 @@ fn standard_and_custom_tab_menus_omit_hidden_sources() {
         assert!(!picks.iter().any(|p| matches!(p.value.as_str(), "local:pwsh" | "recent:local:pwsh" | SYSTEM_SHELL)));
     }
 }
+
+#[test]
+fn built_in_badges_are_borrowed_and_custom_icons_are_owned() {
+    let mut p = Profile::new("local:x", "X", "x.exe", &[]);
+    assert!(matches!(badge(&p), (std::borrow::Cow::Borrowed("$"), 0x3C7A3C)));
+    p.icon = Some("powershell".into());
+    assert!(matches!(badge(&p).0, std::borrow::Cow::Borrowed("PS")));
+    p.icon = Some("★".into());
+    p.color = Some("#102030".into());
+    assert_eq!(badge(&p), (std::borrow::Cow::Owned("★".to_owned()), 0x102030));
+}

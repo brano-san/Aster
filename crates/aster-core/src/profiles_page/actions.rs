@@ -84,7 +84,7 @@ impl App {
                 })).collect::<Vec<_>>().join(" "),
             };
             ProfileRow {
-                id: p.id.clone(), name: p.name.clone(), group: p.group.clone(), badge, tint, detail,
+                id: p.id.clone(), name: p.name.clone(), group: p.group.clone(), badge: badge.into_owned(), tint, detail,
                 source: BuiltinSource::of(p),
                 default: default.as_deref() == Some(&p.id), hidden: self.config.profile_hidden(p),
             }

@@ -208,6 +208,7 @@ fn effective_background_blur(appearance: &crate::config::Appearance) -> f32 {
 pub(crate) struct Pane {
     pub terminal: Shared,
     pub(crate) row_cache: crate::row_cache::Cache,
+    pub(crate) highlight_cache: crate::highlights::Cache,
     pub(crate) fixed_grid: bool,
     pub(crate) route: EventRoute,
     pub source_profile: Profile,
@@ -439,6 +440,9 @@ pub struct App {
     pub(crate) floating: Option<crate::floating::Floating>,
     pub(crate) match_notifications: HashMap<Arc<str>, Instant>,
     pub(crate) highlight_rules: Vec<crate::highlights::Rule>,
+    pub(crate) highlight_generation: u64,
+    pub(crate) drawn_panes: HashMap<PaneId, (u64, Instant)>,
+    pub(crate) frame_stamp: (u64, Option<Instant>),
     pub(crate) copy_mode: Option<crate::copy_mode::CopyMode>,
     pub(crate) copy_search: crate::copy_mode::CopySearch,
     pub(crate) multiplexers: crate::multiplexer::Groups,
@@ -625,6 +629,9 @@ impl App {
             floating: None,
             match_notifications: HashMap::new(),
             highlight_rules: Vec::new(),
+            highlight_generation: 0,
+            drawn_panes: HashMap::new(),
+            frame_stamp: (0, None),
             copy_mode: None,
             copy_search: Default::default(),
             git_views: Default::default(),
@@ -1010,6 +1017,7 @@ impl App {
         let extension_index_changed = self.config.extensions.index_url != config.extensions.index_url;
         let profiles_changed = extensions_changed || self.config.groups != config.groups || self.config.profiles != config.profiles || self.config.hidden_profiles != config.hidden_profiles || self.config.profile_defaults != config.profile_defaults || self.config.terminal.profile != config.terminal.profile;
         let visibility_changed = self.config.builtin_profiles != config.builtin_profiles;
+        let keymap_changed = extensions_changed || self.config.hotkeys != config.hotkeys || self.config.appearance.mru_tabs != config.appearance.mru_tabs;
         let sidebar_changed = profiles_changed || visibility_changed || self.config.appearance.profile_sidebar != config.appearance.profile_sidebar;
         let blink_changed = self.config.appearance.animations != config.appearance.animations
             || self.config.terminal.cursor_blink != config.terminal.cursor_blink
@@ -1040,11 +1048,13 @@ impl App {
             self.compile_highlights();
         }
         if extension_index_changed { self.extension_index_changed(); }
-        self.profiles.clone_from(&self.detected);
-        self.profiles.extend(self.config.profiles.iter().cloned());
-        self.profiles.extend(self.extension_profiles());
+        if profiles_changed {
+            self.profiles.clone_from(&self.detected);
+            self.profiles.extend(self.config.profiles.iter().cloned());
+            self.profiles.extend(self.extension_profiles());
+        }
         self.reset_shortcut();
-        self.keymap = self.extension_keymap();
+        if keymap_changed { self.keymap = self.extension_keymap(); }
         if sync_changed { self.sync_settings_changed(); }
         if background_changed { self.request_background_image(); }
         self.update_restart_pending();
@@ -1075,7 +1085,7 @@ impl App {
             vt.multiplexer_integration = self.config.terminal.multiplexer_integration && !self.multiplexers.routes.contains_key(&pane_id);
             vt.configure_images(self.config.terminal.images,self.config.terminal.images_memory_mb);
             vt.archive_limit(self.config.terminal.archive_history_mb);
-            vt.set_options(options.clone());
+            if *vt.options() != options { vt.set_options(options.clone()); }
         }
     }
 
@@ -1178,7 +1188,7 @@ impl App {
         terminal.lock().record_completed_commands(self.config.terminal.command_history && !profile.private && !profile.viewer);
         terminal.lock().watch_lines(crate::highlights::watcher(&self.highlight_rules, &highlight_rules, &profile.id));
         if let Some(error) = errors.first() { self.highlight_notice(error); }
-        self.panes.insert(id, Pane { terminal, fixed_grid: false, row_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes.insert(id, Pane { terminal, fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
         id
     }
 
@@ -1532,22 +1542,24 @@ impl App {
 
     pub(crate) fn tab_activity(&self, index: usize) -> bool {
         self.tabs.get(index).is_some_and(|t| t.command_watch == crate::close::CommandWatch::Finished || (index != self.active
-            && t.root.panes().iter().filter_map(|id| self.panes.get(id)).any(|p| p.exited.is_none() && p.terminal.lock().output_seq() != p.seen)))
+            && t.root.any_pane(|id| self.panes.get(&id).is_some_and(|p| p.exited.is_none() && p.terminal.lock().output_seq() != p.seen))))
     }
 
     pub fn tab_progress(&self, index: usize) -> Option<aster_vt::Progress> {
         let tab = self.tabs.get(index)?;
         let focused = self.panes.get(&tab.focus).filter(|p| p.exited.is_none()).and_then(|p| p.terminal.lock().progress());
-        focused.or_else(|| tab.root.panes().iter().filter_map(|id| self.panes.get(id)).filter(|p| p.exited.is_none()).find_map(|p| p.terminal.lock().progress()))
+        focused.or_else(|| tab.root.find_pane(&mut |id| self.panes.get(&id).filter(|p| p.exited.is_none()).and_then(|p| p.terminal.lock().progress())))
     }
 
     pub(crate) fn mark_seen(&mut self) {
         let Some(tab) = self.tabs.get(self.active) else { return };
-        for id in tab.root.panes() {
-            if let Some(p) = self.panes.get_mut(&id) {
+        let panes = &mut self.panes;
+        tab.root.any_pane(|id| {
+            if let Some(p) = panes.get_mut(&id) {
                 p.seen = p.terminal.lock().output_seq();
             }
-        }
+            false
+        });
     }
 
     pub fn tab_title(&self, index: usize) -> String {
@@ -1556,22 +1568,29 @@ impl App {
     }
 
     pub(crate) fn title_for_tab(&self, tab: &Tab) -> String {
+        let mut title = String::new();
+        self.write_tab_title(tab, &mut title);
+        title
+    }
+
+    pub(crate) fn write_tab_title(&self, tab: &Tab, out: &mut String) {
         if tab.focus == SETTINGS_PANE {
-            return crate::i18n::t("Settings").to_owned();
+            out.push_str(crate::i18n::t("Settings"));
+            return;
         }
         if let Some(t) = &tab.title {
-            return t.clone();
+            out.push_str(t);
+            return;
         }
-        if self.panes.get(&tab.focus).is_some_and(|p| p.profile.private && !p.profile.viewer) {
-            let base = self.panes.get(&tab.focus).map(|p| p.title.clone().unwrap_or_else(|| p.profile.name.clone())).unwrap_or_default();
-            return crate::i18n::tf("Private: {title}", &[("title", &base)]);
+        let Some(pane) = self.panes.get(&tab.focus) else { return };
+        let base = pane.title.as_deref().unwrap_or(&pane.profile.name);
+        if pane.profile.private && !pane.profile.viewer {
+            out.push_str(&crate::i18n::tf("Private: {title}", &[("title", base)]));
+        } else if pane.profile.elevated {
+            out.push_str(&crate::i18n::tf("Administrator: {title}", &[("title", base)]));
+        } else {
+            out.push_str(base);
         }
-        let elevated = self.panes.get(&tab.focus).is_some_and(|p| p.profile.elevated);
-        if elevated {
-            let base = self.panes.get(&tab.focus).map(|p| p.title.clone().unwrap_or_else(|| p.profile.name.clone())).unwrap_or_default();
-            return crate::i18n::tf("Administrator: {title}", &[("title", &base)]);
-        }
-        self.panes.get(&tab.focus).map(|p| p.title.clone().unwrap_or_else(|| p.profile.name.clone())).unwrap_or_default()
     }
 
     pub(crate) fn write(&mut self, pane: PaneId, bytes: Vec<u8>) {

@@ -60,7 +60,8 @@ pub struct RestartSettings(Vec<Option<Value>>);
 
 impl RestartSettings {
     pub fn from_config(config: &Config) -> Self {
-        Self(SETTINGS.iter().filter(|s| s.restart).map(|s| get(config, s.key)).collect())
+        let mut values = ConfigValues::new(config);
+        Self(SETTINGS.iter().filter(|s| s.restart).map(|s| values.get(s.key).map(std::borrow::Cow::into_owned)).collect())
     }
 }
 
@@ -431,15 +432,67 @@ pub const SETTINGS: &[Setting] = &[
 ];
 
 pub fn get(config: &Config, key: &str) -> Option<Value> {
-    if let Some(part) = crate::sync_settings::part(key) {
-        return Some(Value::Boolean(config.sync.parts.contains(&part)));
+    ConfigValues::new(config).get(key).map(std::borrow::Cow::into_owned)
+}
+
+pub(crate) struct ConfigValues<'a> {
+    config: &'a Config,
+    root: Option<Option<Value>>,
+    sections: Vec<(&'static str, Option<Value>)>,
+}
+
+fn config_section(config: &Config, name: &str) -> Option<(&'static str, Option<Value>)> {
+    fn value(section: &impl serde::Serialize) -> Option<Value> {
+        Value::try_from(section).ok()
     }
-    let root = Value::try_from(config).ok()?;
-    let mut at = &root;
-    for part in key.split('.') {
-        at = at.get(part)?;
+    Some(match name {
+        "accessibility" => ("accessibility", value(&config.accessibility)),
+        "quick-select" => ("quick-select", value(&config.quick_select)),
+        "palette" => ("palette", value(&config.palette)),
+        "terminal" => ("terminal", value(&config.terminal)),
+        "appearance" => ("appearance", value(&config.appearance)),
+        "colors" => ("colors", value(&config.colors)),
+        "panes" => ("panes", value(&config.panes)),
+        "notifications" => ("notifications", value(&config.notifications)),
+        "dock" => ("dock", value(&config.dock)),
+        "vault" => ("vault", value(&config.vault)),
+        "sync" => ("sync", value(&config.sync)),
+        "ssh" => ("ssh", value(&config.ssh)),
+        "system" => ("system", value(&config.system)),
+        "updates" => ("updates", value(&config.updates)),
+        "extensions" => ("extensions", value(&config.extensions)),
+        "picker" => ("picker", value(&config.picker)),
+        "builtin-profiles" => ("builtin-profiles", value(&config.builtin_profiles)),
+        _ => return None,
+    })
+}
+
+impl<'a> ConfigValues<'a> {
+    pub(crate) fn new(config: &'a Config) -> Self {
+        Self { config, root: None, sections: Vec::new() }
     }
-    Some(at.clone())
+
+    pub(crate) fn get(&mut self, key: &str) -> Option<std::borrow::Cow<'_, Value>> {
+        if let Some(part) = crate::sync_settings::part(key) {
+            return Some(std::borrow::Cow::Owned(Value::Boolean(self.config.sync.parts.contains(&part))));
+        }
+        let config = self.config;
+        let (top, rest) = key.split_once('.').map_or((key, None), |(top, rest)| (top, Some(rest)));
+        let at = match self.sections.iter().position(|(name, _)| *name == top) {
+            Some(index) => self.sections[index].1.as_ref(),
+            None => match config_section(config, top) {
+                Some(section) => {
+                    self.sections.push(section);
+                    self.sections.last().and_then(|(_, value)| value.as_ref())
+                }
+                None => {
+                    let root = self.root.get_or_insert_with(|| Value::try_from(config).ok()).as_ref()?;
+                    return key.split('.').try_fold(root, |at, part| at.get(part)).map(std::borrow::Cow::Borrowed);
+                }
+            },
+        }?;
+        rest.map_or(Some(at), |rest| rest.split('.').try_fold(at, |at, part| at.get(part))).map(std::borrow::Cow::Borrowed)
+    }
 }
 
 pub fn set(config: &Config, key: &str, value: Value) -> Result<Config, String> {
@@ -1599,6 +1652,10 @@ impl App {
     }
 
     pub fn setting_text(&self, setting: &Setting) -> String {
+        self.setting_text_from(setting, &mut ConfigValues::new(&self.config))
+    }
+
+    pub(crate) fn setting_text_from(&self, setting: &Setting, values: &mut ConfigValues) -> String {
         match setting.control {
             Control::ReadOnly(Info::ConfigPath) => return self.config_path.as_deref().unwrap_or_else(|| t("Config folder unavailable")).to_owned(),
             Control::ReadOnly(Info::ConfigStatus) if self.config_encrypted => return t("Encrypted").to_owned(),
@@ -1615,14 +1672,15 @@ impl App {
             Control::Text if setting.key == "sync.name" => return self.config.sync.name(&self.sync_view.machine).into(),
             _ => {}
         }
-        let value = get(&self.config, setting.key);
-        match (setting.control, &value) {
+        let value = values.get(setting.key);
+        match (setting.control, value.as_deref()) {
             (Control::Toggle, Some(Value::Boolean(on))) => if *on { t("On") } else { t("Off") }.to_owned(),
             (Control::Number { .. }, Some(Value::Integer(n))) => n.to_string(),
             (Control::Number { .. }, Some(Value::Float(f))) => number_text(*f),
             (Control::Percent { .. }, Some(Value::Float(f))) => format!("{:.0}%", f * 100.0),
-            (Control::Profiles, Some(Value::String(v))) if !v.is_empty() => self.find_profile(v).map_or_else(|| v.clone(), |p| p.name),
-            (Control::Choice(_) | Control::Schemes | Control::Profiles, Some(Value::String(v))) => {
+            (Control::Profiles, Some(Value::String(v))) if !v.is_empty() => self.profile_named(v).map_or_else(|| v.clone(), |p| p.name.clone()),
+            (Control::Choice(list), Some(Value::String(v))) => list.iter().find(|(o, _)| o.eq_ignore_ascii_case(v)).map_or_else(|| v.clone(), |(_, l)| t(l).to_owned()),
+            (Control::Schemes | Control::Profiles, Some(Value::String(v))) => {
                 self.setting_options(setting.control).into_iter().find(|(o, _)| o.eq_ignore_ascii_case(v)).map(|(_, l)| l).unwrap_or_else(|| v.clone())
             }
             (Control::Table, Some(value)) => value.to_string(),

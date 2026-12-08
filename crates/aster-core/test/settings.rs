@@ -1948,3 +1948,20 @@ fn unhiding_one_profile_enables_its_source_and_preserves_other_individual_hides(
     assert!(!a.config.profile_hidden(&a.find_profile("Alpha").unwrap()));
     assert!(a.config.profile_hidden(&a.find_profile("Beta").unwrap()));
 }
+
+#[test]
+fn section_values_match_the_whole_config_for_every_setting() {
+    let mut config = Config::default();
+    config.terminal.font_size = 15.0;
+    config.appearance.opacity = 0.8;
+    config.profiles.push(crate::profile::Profile::new("local:x", "X", "x.exe", &[]));
+    let root = toml::Value::try_from(&config).unwrap();
+    let whole = |key: &str| key.split('.').try_fold(&root, |at, part| at.get(part)).cloned();
+    let mut values = ConfigValues::new(&config);
+    for setting in SETTINGS.iter().filter(|s| crate::sync_settings::part(s.key).is_none()) {
+        assert_eq!(values.get(setting.key).map(std::borrow::Cow::into_owned), whole(setting.key), "{}", setting.key);
+    }
+    for key in ["terminal", "profiles", "hotkeys", "missing.key", "terminal.missing"] {
+        assert_eq!(values.get(key).map(std::borrow::Cow::into_owned), whole(key), "{key}");
+    }
+}

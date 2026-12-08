@@ -34,6 +34,7 @@ impl App {
     }
 
     pub(crate) fn poll_git_status(&mut self) {
+        if self.git_status.is_empty() && !self.panes.keys().any(|&pane| self.wants_git(pane)) { return; }
         let panes: Vec<PaneId> = self.panes.keys().copied().collect();
         for pane in panes {
             if !self.wants_git(pane) {

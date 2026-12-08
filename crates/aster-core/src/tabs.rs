@@ -234,14 +234,22 @@ impl App {
     }
 
     pub(crate) fn tab_label(&self, index: usize) -> String {
-        if self.tabs[index].pinned && self.config.appearance.tab_index {
-            (index + 1).to_string()
-        } else if self.tabs[index].pinned && self.config.appearance.tab_icon {
-            String::new()
+        let mut label = String::new();
+        self.write_tab_label(index, &mut label);
+        label
+    }
+
+    pub(crate) fn write_tab_label(&self, index: usize, out: &mut String) {
+        use std::fmt::Write;
+        let tab = &self.tabs[index];
+        if tab.pinned && self.config.appearance.tab_index {
+            let _ = write!(out, "{}", index + 1);
+        } else if tab.pinned && self.config.appearance.tab_icon {
         } else if self.config.appearance.tab_index {
-            format!("{}  {}", index + 1, self.tab_title(index))
+            let _ = write!(out, "{}  ", index + 1);
+            self.write_tab_title(tab, out);
         } else {
-            self.tab_title(index)
+            self.write_tab_title(tab, out);
         }
     }
 
@@ -397,8 +405,12 @@ impl App {
     }
 
     pub fn find_profile(&self, name: &str) -> Option<crate::profile::Profile> {
+        self.profile_named(name).cloned()
+    }
+
+    pub(crate) fn profile_named(&self, name: &str) -> Option<&crate::profile::Profile> {
         let name = name.trim();
-        self.profiles.iter().find(|p| p.id == name).or_else(|| self.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(name))).cloned()
+        self.profiles.iter().find(|p| p.id == name).or_else(|| self.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(name)))
     }
 
     pub fn run_command(&mut self, command: &[String], cwd: Option<String>) {

@@ -401,11 +401,16 @@ impl Terminal {
         (text, cols)
     }
 
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
     pub fn set_options(&mut self, options: Options) {
-        if self.options != options {
-            if let Some(recording) = &mut self.recording {
-                recording.push(fixture::Step::Options { options: options.clone() });
-            }
+        if self.options == options {
+            return;
+        }
+        if let Some(recording) = &mut self.recording {
+            recording.push(fixture::Step::Options { options: options.clone() });
         }
         self.archive.evicted(&self.term, self.history().saturating_sub(options.scrollback), self.protected_output.as_deref());
         self.term.set_options(config(&options));
@@ -777,19 +782,24 @@ impl Terminal {
         let grid = self.term.grid();
         let wrapped = |line: i32| grid[Line(line)][Column(self.size.cols - 1)].flags.contains(Flags::WRAPLINE);
         let mut lines: Vec<String> = Vec::new();
+        let mut text = String::new();
         let mut end = self.term.bottommost_line().0;
         while lines.len() < max && end >= top {
             let mut start = end;
             while start > top && wrapped(start - 1) {
                 start -= 1;
             }
-            let mut text = String::new();
+            text.clear();
             for line in start..=end {
-                let row = search::row_text(&self.term, line);
-                text.push_str(if wrapped(line) { &row } else { row.trim_end() });
+                let from = text.len();
+                search::push_row_text(&self.term, line, &mut text);
+                if !wrapped(line) {
+                    let kept = text[from..].trim_end().len();
+                    text.truncate(from + kept);
+                }
             }
             if !text.is_empty() || !lines.is_empty() {
-                lines.push(text);
+                lines.push(text.as_str().to_owned());
             }
             end = start - 1;
         }

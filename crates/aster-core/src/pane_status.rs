@@ -53,20 +53,20 @@ impl Status {
 impl App {
     pub(crate) fn update_pane_status(&mut self, now: Instant) {
         let focus = self.focused.then(|| self.focused_pane()).flatten();
-        let active = self.tabs.get(self.active).map(|t| t.root.panes()).unwrap_or_default();
+        let active = self.tabs.get(self.active).map(|t| &t.root);
         for (&id, pane) in &mut self.panes {
             if pane.profile.viewer || pane.exited.is_some() {
                 pane.status = Status::default();
                 continue;
             }
             let previous = pane.status.needs_input;
-            pane.status.observe(now, &pane.terminal.lock(), Some(id) == focus, !active.contains(&id));
+            pane.status.observe(now, &pane.terminal.lock(), Some(id) == focus, !active.is_some_and(|root| root.contains(id)));
             self.dirty |= previous != pane.status.needs_input;
         }
     }
 
     pub(crate) fn tab_needs_input(&self, index: usize) -> bool {
-        self.tabs.get(index).is_some_and(|t| t.root.panes().iter().any(|id| self.panes.get(id).is_some_and(|p| p.status.needs_input)))
+        self.tabs.get(index).is_some_and(|t| t.root.any_pane(|id| self.panes.get(&id).is_some_and(|p| p.status.needs_input)))
     }
 
     pub(crate) fn pane_status_deadline(&self, now: Instant) -> Option<Instant> {

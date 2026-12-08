@@ -16,7 +16,7 @@ pub(crate) struct StripFrame {
 pub(crate) struct TabGhost {
     pub label: String,
     pub color: Option<Color>,
-    pub badge: Option<(String, u32)>,
+    pub badge: Option<(std::borrow::Cow<'static, str>, u32)>,
     pub pinned: bool,
 }
 
@@ -33,6 +33,7 @@ pub(crate) struct TabStrip {
     indicator: Option<RectMotion>,
     plus: RectMotion,
     menu: RectMotion,
+    targets: HashMap<u64, Rect>,
 }
 
 fn visible(r: Rect) -> bool {
@@ -56,7 +57,9 @@ impl TabStrip {
         let StripFrame { bar, vertical, plus, menu, animate, now } = frame;
         let animate = animate && self.bar == Some((bar, vertical));
         self.bar = Some((bar, vertical));
-        let targets: HashMap<_, _> = tabs.iter().copied().collect();
+        let mut targets = std::mem::take(&mut self.targets);
+        targets.clear();
+        targets.extend(tabs.iter().copied());
         let mut moving = false;
         self.slots.retain(|key, slot| {
             if let Some(rect) = targets.get(key) { return visible(*rect); }
@@ -75,6 +78,7 @@ impl TabStrip {
             moving |= still;
             still
         });
+        self.targets = targets;
         let mut previous = None;
         for (i, &(key, target)) in tabs.iter().enumerate().filter(|(_, (_, rect))| visible(*rect)) {
             let dragging = drag.filter(|(dragged, _)| *dragged == key);
@@ -95,7 +99,7 @@ impl TabStrip {
             moving |= slot.rect.aim(rect, animate && dragging.is_none(), now, SLIDE);
             previous = Some(end(slot.rect.value(now, SLIDE), vertical));
         }
-        if let Some((key, target)) = active.and_then(|key| targets.get(&key).filter(|&&r| visible(r)).map(|&r| (key, r))) {
+        if let Some((key, target)) = active.and_then(|key| tabs.iter().rev().find(|(tab, _)| *tab == key).filter(|(_, r)| visible(*r)).copied()) {
             let dragging = drag.is_some_and(|(dragged, _)| dragged == key);
             let target = if dragging { self.rect(key, now).unwrap_or(target) } else { target };
             moving |= self.indicator.get_or_insert_with(|| RectMotion::at(target)).aim(target, animate && !dragging, now, SLIDE);
@@ -117,6 +121,12 @@ impl TabStrip {
 
     pub fn buttons(&self, now: Instant) -> (Rect, Rect) {
         (self.plus.value(now, SLIDE), self.menu.value(now, SLIDE))
+    }
+
+    pub fn recycle_label(&mut self, key: u64) -> String {
+        let mut label = self.slots.get_mut(&key).and_then(|slot| slot.ghost.take()).map(|ghost| ghost.label).unwrap_or_default();
+        label.clear();
+        label
     }
 
     pub fn remember(&mut self, key: u64, ghost: TabGhost) {

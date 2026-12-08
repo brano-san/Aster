@@ -1,7 +1,35 @@
 use crate::input::{Key, Mods, MouseButton, WheelDirection};
 use crate::picker::ProfileSection;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::OnceLock;
+
+fn named(action: &Action) -> Option<&'static (Action, &'static str, &'static str)> {
+    static INDEX: OnceLock<HashMap<Action, usize>> = OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut index = HashMap::with_capacity(NAMED.len());
+        for (i, (action, _, _)) in NAMED.iter().enumerate() {
+            index.entry(action.clone()).or_insert(i);
+        }
+        index
+    });
+    index.get(action).map(|&i| &NAMED[i])
+}
+
+fn named_by_id(id: &str) -> Option<&'static Action> {
+    static INDEX: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut index = HashMap::with_capacity(NAMED.len());
+        for (i, (action, id, _)) in NAMED.iter().enumerate() {
+            if action.available() {
+                index.entry(*id).or_insert(i);
+            }
+        }
+        index
+    });
+    index.get(id).map(|&i| &NAMED[i].0)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
@@ -431,7 +459,7 @@ impl Action {
             Action::SelectProfileSection(section) => format!("profile-selector.{}", section.id()),
             Action::SelectProfileGroup(id) => format!("group-selector.{id}"),
             Action::Extension { extension, command } => format!("extension.{extension}:{command}"),
-            a => NAMED.iter().find(|(x, _, _)| x == a).map_or("", |(_, id, _)| id).to_owned(),
+            a => named(a).map_or("", |(_, id, _)| id).to_owned(),
         }
     }
 
@@ -445,25 +473,25 @@ impl Action {
             Action::OpenProfile(_) => "Open profile {n}",
             Action::SelectProfileSection(section @ ProfileSection::Serial) => section.source_label(),
             Action::SelectProfileSection(_) | Action::SelectProfileGroup(_) => "Show profiles in {n}",
-            a => NAMED.iter().find(|(x, _, _)| x == a).map_or("", |(_, _, l)| l),
+            a => named(a).map_or("", |(_, _, l)| l),
         }
     }
 
-    fn label_argument(&self, name: Option<&str>, translated: bool) -> String {
+    fn label_argument<'a>(&'a self, name: Option<&'a str>, translated: bool) -> Cow<'a, str> {
         match self {
-            Action::Tab(n) | Action::PaneNav(n) => n.to_string(),
+            Action::Tab(n) | Action::PaneNav(n) => Cow::Owned(n.to_string()),
             Action::SettingsTab(n) => {
                 let page = crate::settings::PAGES.get(*n).copied().unwrap_or_default();
-                if translated { crate::i18n::t(page) } else { page }.to_owned()
+                Cow::Borrowed(if translated { crate::i18n::t(page) } else { page })
             }
-            Action::ActivateKeyTable(name) => name.clone(),
-            Action::RunMacro(n) => (n + 1).to_string(),
-            Action::OpenProfile(id) | Action::SelectProfileGroup(id) => name.unwrap_or(id).to_owned(),
+            Action::ActivateKeyTable(name) => Cow::Borrowed(name),
+            Action::RunMacro(n) => Cow::Owned((n + 1).to_string()),
+            Action::OpenProfile(id) | Action::SelectProfileGroup(id) => Cow::Borrowed(name.unwrap_or(id)),
             Action::SelectProfileSection(section) => {
                 let label = section.source_label();
-                if translated { crate::i18n::t(label) } else { label }.to_owned()
+                Cow::Borrowed(if translated { crate::i18n::t(label) } else { label })
             }
-            _ => String::new(),
+            _ => Cow::Borrowed(""),
         }
     }
 
@@ -482,7 +510,8 @@ impl Action {
 
     pub(crate) fn source_label_for(&self, name: Option<&str>) -> String {
         if let Self::Extension { command, .. } = self { return name.unwrap_or(command).to_owned(); }
-        self.label_template().replace("{n}", &self.label_argument(name, false))
+        let template = self.label_template();
+        if template.contains("{n}") { template.replace("{n}", &self.label_argument(name, false)) } else { template.to_owned() }
     }
 
     pub fn from_id(id: &str) -> Option<Action> {
@@ -510,7 +539,7 @@ impl Action {
         if let Some(n) = id.strip_prefix("tab-").and_then(|n| n.parse::<u8>().ok()) {
             return (1..=20).contains(&n).then_some(Action::Tab(n));
         }
-        NAMED.iter().find(|(a, x, _)| *x == id && a.available()).map(|(a, _, _)| a.clone())
+        named_by_id(id).cloned()
     }
 }
 
@@ -647,7 +676,13 @@ pub fn parse_binding(text: &str) -> Option<Binding> {
 }
 
 pub fn format_binding(b: &Binding) -> String {
-    b.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ")
+    use std::fmt::Write;
+    let mut text = String::with_capacity(16 * b.len());
+    for (i, chord) in b.iter().enumerate() {
+        if i > 0 { text.push(' '); }
+        let _ = write!(text, "{chord}");
+    }
+    text
 }
 
 pub fn defaults() -> Vec<(Action, &'static [&'static str])> {
@@ -810,6 +845,14 @@ impl Keymap {
 
     pub fn bindings_of<'a>(&'a self, action: &'a Action) -> impl Iterator<Item = &'a Binding> {
         self.bindings.iter().filter(move |(_, a)| a == action).map(|(b, _)| b)
+    }
+
+    pub(crate) fn first_bindings(&self) -> std::collections::HashMap<&Action, &Binding> {
+        let mut first = std::collections::HashMap::with_capacity(self.bindings.len());
+        for (binding, action) in &self.bindings {
+            first.entry(action).or_insert(binding);
+        }
+        first
     }
 
     pub(crate) fn actions_for_binding<'a>(&'a self, keys: &'a [Chord]) -> impl Iterator<Item = &'a Action> {

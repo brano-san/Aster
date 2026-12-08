@@ -130,7 +130,7 @@ pub(crate) struct ProfileAction {
     pub name: Option<String>,
 }
 
-pub fn badge(p: &Profile) -> (String, u32) {
+pub fn badge(p: &Profile) -> (std::borrow::Cow<'static, str>, u32) {
     let fallback = if p.ssh.is_some() {
         ("SSH", 0x2F8F83)
     } else if p.serial.is_some() {
@@ -153,12 +153,15 @@ pub fn badge(p: &Profile) -> (String, u32) {
         Some("msys2") => ("M2", 0x7B4FA0),
         Some("vs") => ("VS", 0x68217A),
         Some("ssh") => ("SSH", 0x2F8F83),
-        Some(icon) if !icon.is_empty() => (icon, fallback.1),
+        Some(icon) if !icon.is_empty() => return (std::borrow::Cow::Owned(icon.to_owned()), tint(p, fallback.1)),
         _ if p.layout.is_some() => ("▦", 0x5A6B7D),
         _ => fallback,
     };
-    let tint = p.color.as_deref().and_then(aster_vt::schemes::parse_hex).map(|c| u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b)).unwrap_or(color);
-    (text.to_owned(), tint)
+    (std::borrow::Cow::Borrowed(text), tint(p, color))
+}
+
+fn tint(p: &Profile, color: u32) -> u32 {
+    p.color.as_deref().and_then(aster_vt::schemes::parse_hex).map(|c| u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b)).unwrap_or(color)
 }
 
 pub fn detail(p: &Profile) -> String {
@@ -178,7 +181,7 @@ fn group_of(p: &Profile, config: &crate::config::Config) -> (u32, String) {
 
 fn pick(p: &Profile, group: String, rank: u32, value: String) -> Pick {
     let (badge, tint) = badge(p);
-    Pick { label: p.name.clone(), hint: detail(p), value, group, rank, badge, tint: Some(tint), ..Pick::default() }
+    Pick { label: p.name.clone(), hint: detail(p), value, group, rank, badge: badge.into_owned(), tint: Some(tint), ..Pick::default() }
 }
 
 impl App {
@@ -259,18 +262,18 @@ impl App {
             .filter(|p| visible(p))
             .map(|p| {
                 let (rank, group) = self.extension_profile_group(&p.id).map_or_else(|| group_of(p, &self.config), |group| (7, group.to_owned()));
-                let pick = pick(&crate::profile::effective(p, &self.config), group.clone(), rank, p.id.clone());
-                (rank, group, pick)
+                let key = if rank == 3 { group.to_lowercase() } else { String::new() };
+                (rank, key, pick(&crate::profile::effective(p, &self.config), group, rank, p.id.clone()))
             })
             .collect();
         if !matches!(filter, ProfileFilter::SinglePane) {
             if let Some(shell) = self.system_shell().filter(|p| visible(p)) {
                 let group = t("Built-in").to_owned();
                 let (badge, tint) = badge(shell);
-                rest.insert(0, (4, group.clone(), Pick { value: SYSTEM_SHELL.into(), label: t("Default shell").into(), group, rank: 4, badge, tint: Some(tint), ..Default::default() }));
+                rest.insert(0, (4, String::new(), Pick { value: SYSTEM_SHELL.into(), label: t("Default shell").into(), group, rank: 4, badge: badge.into_owned(), tint: Some(tint), ..Default::default() }));
             }
         }
-        rest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| if a.0 == 3 { a.1.to_lowercase().cmp(&b.1.to_lowercase()) } else { std::cmp::Ordering::Equal }));
+        rest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         picks.extend(rest.into_iter().map(|(_, _, p)| p));
         if matches!(filter, ProfileFilter::All) {
             picks.push(Pick { label: t("Manage profiles").to_owned(), value: MANAGE.into(), rank: 9, badge: "\u{2699}".into(), ..Pick::default() });
