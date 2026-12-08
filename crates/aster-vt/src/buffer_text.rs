@@ -16,6 +16,13 @@ pub struct VisibleLine {
     pub cells: Vec<(usize, usize)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleHyperlink {
+    pub uri: String,
+    pub id: String,
+    pub segments: Vec<(usize, usize, usize)>,
+}
+
 #[derive(Clone)]
 pub struct BufferMatch {
     pub line: i32,
@@ -36,6 +43,21 @@ pub struct MatchPreview {
 }
 
 impl Terminal {
+    pub fn hyperlink_at(&self, line: usize, column: usize) -> Option<VisibleHyperlink> {
+        if line >= self.size.rows || column >= self.size.cols { return None; }
+        let cell = &self.term.grid()[self.viewport_point(line, column)];
+        if cell.flags.contains(crate::protected_output::PRIVATE) { return None; }
+        let link = cell.hyperlink()?;
+        let mut segments: Vec<(usize, usize, usize)> = Vec::new();
+        self.visible(|cell| {
+            if cell.cell.flags.contains(crate::protected_output::PRIVATE) || cell.cell.hyperlink().as_ref() != Some(&link) { return; }
+            if let Some(last) = segments.last_mut().filter(|last| last.0 == cell.line && last.2 == cell.col) {
+                last.2 += 1;
+            } else { segments.push((cell.line, cell.col, cell.col + 1)); }
+        });
+        Some(VisibleHyperlink { uri: link.uri().to_owned(), id: link.id().to_owned(), segments })
+    }
+
     pub fn buffer_cells(&self, first: i32, last: i32, mut visit: impl FnMut(crate::VisibleCell<'_>)) {
         use alacritty_terminal::term::cell::LineLength;
         let content = self.term.renderable_content();
@@ -256,3 +278,7 @@ impl Terminal {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "../test/buffer_text.rs"]
+mod tests;

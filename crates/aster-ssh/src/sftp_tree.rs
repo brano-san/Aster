@@ -188,17 +188,28 @@ pub async fn upload(s: &SftpSession, local: &Path, into: &str, progress: &mut dy
 }
 
 pub(super) async fn upload_with_cancel(s: &SftpSession, local: &Path, into: &str, progress: &mut dyn Progress, cancel: Option<&Notify>) -> Result<String, String> {
-    let total = local_size(local).await?.bytes;
-    let entries = local_tree(local)?;
     let name = local.file_name().ok_or_else(|| format!("{}: missing name", local.display()))?.to_string_lossy();
     let root = join(into, &name);
+    upload_tree(s, local, &root, progress, cancel, false).await?;
+    Ok(root)
+}
+
+pub(super) async fn upload_reserved(s: &SftpSession, local: &Path, root: &str, progress: &mut dyn Progress, cancel: &Notify) -> Result<(), String> {
+    upload_tree(s, local, root, progress, Some(cancel), true).await
+}
+
+async fn upload_tree(s: &SftpSession, local: &Path, root: &str, progress: &mut dyn Progress, cancel: Option<&Notify>, reserved: bool) -> Result<(), String> {
     let mut created = Vec::new();
+    if reserved { created.push((root.to_owned(), true)); }
     let result = async {
+        let entries = local_tree(local)?;
+        let total = entries.iter().filter(|(_, meta)| meta.is_file()).map(|(_, meta)| meta.len()).sum();
         let mut done = 0;
         for (path, meta) in entries {
             if meta.is_symlink() { continue; }
             cancellable(cancel, async { Ok(()) }).await?;
-            let mut remote = root.clone();
+            if reserved && path == local { continue; }
+            let mut remote = root.to_owned();
             for part in path.strip_prefix(local).map_err(|e| format!("{}: {e}", path.display()))?.components() { remote = join(&remote, &part.as_os_str().to_string_lossy()); }
             if meta.is_dir() {
                 if let Err(error) = s.create_dir(&remote).await {
@@ -231,7 +242,7 @@ pub(super) async fn upload_with_cancel(s: &SftpSession, local: &Path, into: &str
         }
         return Err(error);
     }
-    Ok(root)
+    Ok(())
 }
 
 #[cfg(test)]

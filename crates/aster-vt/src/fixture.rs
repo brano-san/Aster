@@ -78,6 +78,8 @@ pub(crate) enum Step {
     },
     Resize {
         size: Size,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        redraw_prompt: bool,
     },
     View {
         offset: usize,
@@ -352,7 +354,7 @@ impl Fixture {
                         return Err(FixtureError::Limit);
                     }
                 }
-                Step::Resize { size: next } => {
+                Step::Resize { size: next, .. } => {
                     size = *next;
                     validate_size(size, options)?;
                 }
@@ -434,7 +436,7 @@ impl Fixture {
                     }
                     feed_chunks(&mut terminal, &group, saved, chunking);
                 }
-                Step::Resize { size } => terminal.resize(*size),
+                Step::Resize { size, redraw_prompt } => terminal.resize_inner(*size, *redraw_prompt),
                 Step::View { offset } => terminal.scroll(Scroll::Delta(
                     *offset as i32 - terminal.display_offset() as i32,
                 )),

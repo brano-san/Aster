@@ -160,6 +160,7 @@ pub trait Window {
     fn set_timer(&self, ms: u32);
     fn request_attention(&self);
     fn notify(&self, _notification: aster_core::notifications::Notification) {}
+    fn withdraw_notification(&self, _ticket: u64) {}
     fn set_surface(&self, backdrop: aster_core::config::Backdrop, blur: f32) -> Surface;
     fn set_visible(&self, visible: bool);
     fn set_frame(&self, frame: aster_core::config::WindowFrame);
@@ -227,6 +228,7 @@ pub type ProtectedWriter = Box<dyn Fn(Vec<u8>) -> std::io::Result<()> + Send>;
 pub mod host_transfer;
 
 pub trait Pty: Send + Sync {
+    fn repaints_on_resize(&self) -> bool { false }
     fn handover_master(&self) -> Option<std::fs::File> { None }
     fn handover_startup(&self) -> Option<&std::path::Path> { None }
     fn wake_host_reader(&self) {}

@@ -1,13 +1,50 @@
 use crate::app::{App, Effect};
 use crate::i18n::{t, tf};
 use std::time::{Duration, Instant};
+use std::collections::VecDeque;
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
+use crate::panes::PaneId;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Tab(u64),
+    Program { pane: PaneId, ticket: u64 },
+}
+
+#[derive(Clone, Debug)]
 pub struct Notification {
-    pub tab: u64,
+    pub target: Target,
+    pub withdrawn: Option<Arc<AtomicBool>>,
     pub title: String,
     pub body: String,
     pub action: String,
+}
+
+impl Notification {
+    pub fn is_withdrawn(&self) -> bool { self.withdrawn.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) }
+}
+
+struct Live {
+    id: String,
+    ticket: u64,
+    generation: u64,
+    report: bool,
+    withdrawn: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub(crate) struct ProgramNotes {
+    last: Option<Instant>,
+    live: VecDeque<Live>,
+    pub attention: bool,
+}
+
+impl ProgramNotes {
+    fn admit(&mut self, now: Instant) -> bool {
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(2)) { return false; }
+        self.last = Some(now);
+        true
+    }
 }
 
 pub(crate) struct Activity {
@@ -129,15 +166,69 @@ impl App {
             body.push_str(detail);
         }
         self.push(Effect::Notify(Notification {
-            tab: key,
+            target: Target::Tab(key),
+            withdrawn: None,
             title: title.to_owned(),
             body,
             action: t("Open").to_owned(),
         }));
     }
 
-    pub(crate) fn notification_clicked(&mut self, key: u64) {
-        self.show_tab_by_key(key);
+    pub(crate) fn program_notify(&mut self, pane: PaneId, title: String, body: String, id: String, report: bool, mark_attention: bool) {
+        use crate::config::ProgramNotifications;
+        let focused = self.focused && self.focused_pane() == Some(pane);
+        match self.config.notifications.from_programs {
+            ProgramNotifications::Off => return,
+            ProgramNotifications::WhenNotFocused if focused => return,
+            _ => {}
+        }
+        let Some(tab) = self.all_tabs().find(|t| t.root.contains(pane)) else { return };
+        let title = if title.is_empty() { self.title_for_tab(tab) } else { title };
+        let now = self.clock();
+        let Some(p) = self.panes.get_mut(&pane) else { return };
+        if !p.notes.admit(now) { return; }
+        if !id.is_empty() { self.close_program_note(pane, &id); }
+        let p = self.panes.get_mut(&pane).unwrap();
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+        let withdrawn = Arc::new(AtomicBool::new(false));
+        if p.notes.live.len() >= 64 {
+            if let Some(old) = p.notes.live.pop_front() {
+                old.withdrawn.store(true, Ordering::Release);
+                self.effects.push(Effect::WithdrawNotification(old.ticket));
+            }
+        }
+        p.notes.live.push_back(Live { id, ticket, generation: p.generation, report, withdrawn: withdrawn.clone() });
+        p.notes.attention |= mark_attention && !focused;
+        self.dirty = true;
+        self.push(Effect::Notify(Notification { target: Target::Program { pane, ticket }, withdrawn: Some(withdrawn), title, body, action: t("Open").into() }));
+    }
+
+    pub(crate) fn close_program_note(&mut self, pane: PaneId, id: &str) {
+        let Some(p) = self.panes.get_mut(&pane) else { return };
+        if let Some(pos) = p.notes.live.iter().position(|n| !id.is_empty() && n.id == id && n.generation == p.generation) {
+            let note = p.notes.live.remove(pos).unwrap();
+            note.withdrawn.store(true, Ordering::Release);
+            self.push(Effect::WithdrawNotification(note.ticket));
+        }
+    }
+
+    pub(crate) fn notification_clicked(&mut self, target: Target) {
+        let (pane, ticket) = match target {
+            Target::Tab(key) => return self.show_tab_by_key(key),
+            Target::Program { pane, ticket } => (pane, ticket),
+        };
+        let Some(p) = self.panes.get_mut(&pane) else { return };
+        let Some(pos) = p.notes.live.iter().position(|n| n.ticket == ticket && n.generation == p.generation) else { return };
+        let note = p.notes.live.remove(pos).unwrap();
+        let key = self.all_tabs().find(|t| t.root.contains(pane)).map(|t| t.key);
+        if let Some(key) = key {
+            self.show_tab_by_key(key);
+            self.focus_pane(pane);
+            if note.report && self.panes.get(&pane).is_some_and(|p| p.exited.is_none() && !p.disconnected) {
+                self.push(Effect::Write { pane, bytes: format!("\x1b]99;i={};\x1b\\", note.id).into_bytes() });
+            }
+        }
     }
 }
 

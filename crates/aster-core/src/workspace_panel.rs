@@ -48,7 +48,7 @@ impl App {
                 for id in tab.root.panes() {
                     let focused = active && tab.focus == id;
                     let pane = self.panes.get(&id);
-                    let needs_input = pane.is_some_and(|p| p.status.needs_input);
+                    let needs_input = pane.is_some_and(|p| p.status.needs_input || p.status.state == Some(aster_vt::ProgramState::Waiting) || p.notes.attention);
                     let activity = !focused && pane.is_some_and(|p| p.terminal.lock().output_seq() != p.seen);
                     let title = pane.map_or_else(|| self.title_for_tab(tab), |p| p.name.as_ref().unwrap_or(&p.profile.name).clone());
                     rows.push(Row { workspace: workspace.clone(), target: Target::Pane(tab.key, id), title,

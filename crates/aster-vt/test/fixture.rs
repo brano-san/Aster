@@ -42,6 +42,28 @@ fn fixture_capture_is_opt_in_and_replays_screen_after_a_session_change() {
 }
 
 #[test]
+fn live_resize_erases_only_an_opted_in_prompt_and_replays_both_directions() {
+    for (width, eligible, mode, transport_repaints) in [
+        (8, true, "", false), (24, true, "", false), (8, false, "", false),
+        (8, true, "\x1b]133;C\x07", false), (24, true, "\x1b[?1049h", false),
+        (24, true, "", true), (24, true, "\x1b[2A", false),
+    ] {
+        let mut t = Terminal::new(Size::new(15, 5), Options::default(), Arc::new(|_| {}));
+        t.set_transport_repaints(transport_repaints);
+        assert!(t.enable_fixture_recording());
+        let flag = if eligible { ";redraw=1" } else { "" };
+        t.feed(format!("first\r\nsecond\r\nthird\r\nfourth\r\nfifth\r\n\x1b]133;A{flag}\x07$ \x1b]133;B\x07input{mode}").as_bytes());
+        t.resize_session(Size::new(width, 5));
+        if mode.contains("1049") { t.feed(b"\x1b[?1049l"); }
+        let text = t.tail_lines(50).join("\n");
+        assert!(text.contains("first") && text.contains("fifth"), "{text:?}");
+        assert_eq!(text.contains("input"), !eligible || !mode.is_empty() || transport_repaints, "{text:?}");
+        let fixture = t.capture_fixture().unwrap();
+        for chunking in Chunking::ALL { fixture.verify(chunking).unwrap(); }
+    }
+}
+
+#[test]
 fn fixture_capture_rejects_missing_prefixes() {
     let mut terminal = Terminal::new(Size::new(10, 3), Options::default(), Arc::new(|_| {}));
     terminal.feed(b"already running");

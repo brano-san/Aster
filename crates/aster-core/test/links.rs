@@ -53,3 +53,11 @@ fn link_segments_follow_rows_and_wide_cells() {
     assert_eq!(segments(&cells, 1, 6), [(0, 7, 10), (1, 0, 3)]);
     assert_eq!(segments(&cells, 0, 2), [(0, 6, 8)]);
 }
+
+#[test]
+fn tooltip_keeps_both_ends_and_counts_unicode_characters() {
+    let prefix = "界".repeat(40);
+    let suffix = "🙂".repeat(39);
+    assert_eq!(tooltip(&format!("{prefix}X{suffix}")), format!("{prefix}X{suffix}"));
+    assert_eq!(tooltip(&format!("{prefix}12{suffix}")), format!("{prefix}…{suffix}"));
+}

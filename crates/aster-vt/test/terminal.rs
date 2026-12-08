@@ -120,6 +120,118 @@ fn evicted_output_is_unavailable_at_the_scrollback_limit() {
 }
 
 #[test]
+fn prompt_click_offsets_count_wide_wrapped_and_hard_lines() {
+    let (mut t, _) = term(8, 6);
+    t.feed("\x1b]133;A\x07$ \x1b]133;B\x07ab界cdxy".as_bytes());
+    let pos = |row, col| Point::new(Line(row), Column(col));
+    assert_eq!(t.input_cursor_delta(pos(0, 0), Side::Left), None);
+    assert_eq!(t.input_cursor_delta(pos(0, 4), Side::Left), Some(-5));
+    assert_eq!(t.input_cursor_delta(pos(0, 5), Side::Right), Some(-4));
+    assert_eq!(t.input_cursor_delta(pos(1, 0), Side::Left), Some(-2));
+    t.feed(b"\r\nnext\x1b[1A\r");
+    assert_eq!(t.input_cursor_delta(pos(2, 4), Side::Left), Some(7));
+    assert_eq!(t.input_cursor_delta(pos(2, 6), Side::Left), None);
+    t.feed(b"\x1b[?1000h");
+    assert_eq!(t.input_cursor_delta(pos(2, 1), Side::Left), None);
+    t.feed(b"\x1b[?1000l\x1b[?1049h");
+    assert_eq!(t.input_cursor_delta(pos(0, 3), Side::Left), None);
+    t.feed(b"\x1b[?1049l\x1b]133;C\x07");
+    assert_eq!(t.input_cursor_delta(pos(2, 1), Side::Left), None);
+    t.feed(b"\x1b]133;D;0\x07\x1b]133;B\x07more");
+    assert_eq!(t.input_cursor_delta(pos(1, 0), Side::Left), None);
+}
+
+#[test]
+fn command_blocks_map_visible_rows_sticky_edges_and_new_output() {
+    let (mut t, _) = term(24, 6);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07check\r\n\x1b]133;C\x071\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n\x1b]133;D;2\x07\x1b]133;A\x07$ ");
+    t.scroll(Scroll::Top);
+    let blocks = t.visible_command_blocks();
+    assert_eq!(blocks[0].rows, 0..6);
+    assert_eq!(blocks[0].status, Some(2));
+    assert!(blocks[0].sticky.is_none());
+    t.scroll(Scroll::Delta(-1));
+    assert_eq!(t.visible_command_blocks()[0].sticky.as_ref().unwrap().command, "check");
+    assert_eq!(t.failed_command_rows(), [1]);
+    assert!(!t.has_new_output());
+    t.feed(b"more");
+    assert!(t.has_new_output());
+    t.scroll(Scroll::Bottom);
+    assert!(!t.has_new_output());
+    assert!(t.visible_command_blocks()[0].sticky.is_none());
+}
+
+#[test]
+fn sticky_command_hides_in_short_panes_and_for_long_input() {
+    for (rows, length, sticky) in [(5, 3, false), (6, 3, true), (6, 25, false)] {
+        let (mut t, _) = term(10, rows);
+        let bytes = format!("\x1b]133;A\x07$ \x1b]133;B\x07{}\r\n\x1b]133;C\x07{}", "x".repeat(length), "a\r\n".repeat(20));
+        t.feed(bytes.as_bytes());
+        t.scroll(Scroll::Delta(3));
+        assert_eq!(t.visible_command_blocks()[0].sticky.is_some(), sticky);
+    }
+}
+
+#[test]
+fn color_queries_use_the_active_scheme_and_overrides_in_wire_order() {
+    let (mut term, events) = term(20, 3);
+    term.set_palette(Palette::LIGHT);
+    term.feed(b"\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]4;1;#123456\x07\x1b]4;1;?\x07\x1b]12;#123456\x07\x1b]12;?\x07\x1b]104;1\x07\x1b]4;1;?\x07");
+    let replies: Vec<_> = events.lock().unwrap().iter().filter_map(|e| if let VtEvent::Write(b) = e { Some(b.clone()) } else { None }).collect();
+    assert_eq!(replies, [b"\x1b]10;rgb:4d4d/4d4d/4c4c\x07".as_slice(), b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\", b"\x1b]4;1;rgb:1212/3434/5656\x07", b"\x1b]12;rgb:1212/3434/5656\x07", b"\x1b]4;1;rgb:c8c8/2828/2929\x07"]);
+}
+
+#[test]
+fn scheme_queries_subscription_reset_and_replay_are_stream_safe() {
+    let (mut term, events) = term(20, 3);
+    for byte in b"\x1b[?996n\x1b[?2031h" { term.feed(&[*byte]); }
+    term.set_palette(Palette::LIGHT);
+    term.set_palette(Palette::LIGHT);
+    term.feed(b"\x1b[?1049h\x1b[?1049l");
+    term.set_palette(Palette::DARK);
+    term.feed(b"\x1b[?2031l");
+    term.set_palette(Palette::LIGHT);
+    term.feed_replay(b"\x1b[?996n\x1b]10;?\x07");
+    term.feed(b"\x1b[?2031h\x1bc");
+    term.set_palette(Palette::DARK);
+    let replies: Vec<_> = events.lock().unwrap().iter().filter_map(|e| if let VtEvent::Write(b) = e { Some(b.clone()) } else { None }).collect();
+    assert_eq!(replies, [b"\x1b[?997;1n", b"\x1b[?997;2n", b"\x1b[?997;1n"]);
+}
+
+#[test]
+fn program_status_follows_explicit_marks_progress_and_prompt() {
+    let (mut term, events) = term(20, 3);
+    for (record, expected) in [
+        ("9;4;3", Some(ProgramState::Working)), ("9;4;0", None),
+        ("777;aster-status;working", Some(ProgramState::Working)),
+        ("777;aster-status;waiting;Review; now", Some(ProgramState::Waiting)),
+        ("777;aster-status;error", Some(ProgramState::Error)),
+        ("777;aster-status;done", Some(ProgramState::Done)), ("133;A", None),
+        ("777;aster-status;working", Some(ProgramState::Working)), ("777;aster-status;idle", None),
+    ] {
+        term.feed(format!("\x1b]{record}\x07").as_bytes());
+        assert_eq!(term.program_state(), expected);
+    }
+    let events = events.lock().unwrap();
+    assert_eq!(events.iter().filter(|e| matches!(e, VtEvent::ProgramWaiting(_))).count(), 1);
+    assert!(events.contains(&VtEvent::ProgramWaiting("Review; now".into())));
+}
+
+#[test]
+fn program_notifications_observe_chunk_boundaries_size_limit_and_replay() {
+    let (mut terminal, events) = term(20, 3);
+    let message = format!("\x1b]9;{}\x07", "🙂".repeat(1026));
+    for chunk in message.as_bytes().chunks(31) { terminal.feed(chunk); }
+    let expected = format!("{}…", "🙂".repeat(1023));
+    assert!(matches!(&events.lock().unwrap()[..], [VtEvent::Notify { body, .. }] if body == &expected));
+    events.lock().unwrap().clear();
+    terminal.feed_saved_output(message.as_bytes());
+    let mut replay = terminal.blank_for_replay(Size::new(20, 3));
+    replay.feed_replay(message.as_bytes());
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[test]
 fn replay_restores_marks_and_suppresses_command_notifications() {
     let (mut terminal, events) = term(12, 3);
     let mut replay = terminal.blank_for_replay(Size::new(20, 3));

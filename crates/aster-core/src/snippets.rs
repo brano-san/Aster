@@ -1,7 +1,7 @@
 use crate::app::{App, TOAST};
 use crate::config::Snippet;
 use crate::i18n::{t, tf};
-use crate::keys::paste_bytes;
+use crate::keys::paste_bytes_with_controls;
 use crate::overlay::Pick;
 use aster_vt::TermMode;
 
@@ -41,13 +41,12 @@ impl App {
             return;
         };
         let mode = self.paste_mode();
-        let mut text: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\r' | '\n' | '\t')).collect();
-        text.truncate(text.trim_end_matches(['\r', '\n']).len());
+        let mut text = text.trim_end_matches(['\r', '\n']).to_owned();
         if self.config.terminal.paste_newlines_as_spaces || !mode.contains(TermMode::BRACKETED_PASTE) {
             text = text.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ");
         }
         if !text.trim().is_empty() {
-            let mut bytes = paste_bytes(&text, mode, self.config.terminal.trim_whitespace_on_paste);
+            let mut bytes = paste_bytes_with_controls(&text, mode, self.config.terminal.trim_whitespace_on_paste, self.config.terminal.paste_raw_controls);
             if run {
                 bytes.push(b'\r');
                 if mode.contains(TermMode::LINE_FEED_NEW_LINE) { bytes.push(b'\n'); }

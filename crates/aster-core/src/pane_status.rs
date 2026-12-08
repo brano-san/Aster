@@ -1,4 +1,5 @@
 use crate::app::{App, Effect};
+use aster_vt::ProgramState;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -11,6 +12,7 @@ pub(crate) struct Status {
     probe: Option<(u64, u32)>,
     next_probe: Option<Instant>,
     pub program: Option<String>,
+    pub state: Option<ProgramState>,
 }
 
 fn question(line: &str) -> bool {
@@ -30,7 +32,8 @@ impl Status {
     fn observe(&mut self, now: Instant, terminal: &aster_vt::Terminal, focused: bool, background: bool) {
         let seq = terminal.output_seq();
         let prompt = terminal.prompt_serial();
-        if focused || !background {
+        self.state = terminal.program_state();
+        if focused || !background || self.state.is_some() {
             self.clear_focus();
         } else {
             if self.seq != seq {
@@ -55,18 +58,26 @@ impl App {
         let focus = self.focused.then(|| self.focused_pane()).flatten();
         let active = self.tabs.get(self.active).map(|t| &t.root);
         for (&id, pane) in &mut self.panes {
+            if Some(id) == focus && pane.notes.attention { pane.notes.attention = false; self.dirty = true; }
             if pane.profile.viewer || pane.exited.is_some() {
                 pane.status = Status::default();
                 continue;
             }
-            let previous = pane.status.needs_input;
-            pane.status.observe(now, &pane.terminal.lock(), Some(id) == focus, !active.is_some_and(|root| root.contains(id)));
-            self.dirty |= previous != pane.status.needs_input;
+            let previous = (pane.status.needs_input, pane.status.state);
+            let mut terminal = pane.terminal.lock();
+            if Some(id) == focus { terminal.acknowledge_done(); }
+            pane.status.observe(now, &terminal, Some(id) == focus, !active.is_some_and(|root| root.contains(id)));
+            self.dirty |= previous != (pane.status.needs_input, pane.status.state);
         }
     }
 
     pub(crate) fn tab_needs_input(&self, index: usize) -> bool {
-        self.tabs.get(index).is_some_and(|t| t.root.any_pane(|id| self.panes.get(&id).is_some_and(|p| p.status.needs_input)))
+        self.tabs.get(index).is_some_and(|t| t.root.any_pane(|id| self.panes.get(&id).is_some_and(|p| p.status.needs_input || p.status.state == Some(ProgramState::Waiting) || p.notes.attention)))
+    }
+
+    pub(crate) fn tab_program_state(&self, index: usize) -> Option<ProgramState> {
+        self.tabs.get(index)?.root.panes().into_iter().filter_map(|id| self.panes.get(&id)?.status.state)
+            .min_by_key(|s| match s { ProgramState::Waiting => 0, ProgramState::Error => 1, ProgramState::Working => 2, ProgramState::Done => 3 })
     }
 
     pub(crate) fn pane_status_deadline(&self, now: Instant) -> Option<Instant> {

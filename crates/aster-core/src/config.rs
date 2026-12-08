@@ -212,8 +212,10 @@ pub struct Terminal {
     pub copy_as_html: bool,
     pub right_click: RightClick,
     pub link_modifier: LinkModifier,
+    pub link_tooltip: bool,
     pub paste_on_middle_click: bool,
     pub bracketed_paste: bool,
+    pub paste_raw_controls: bool,
     pub trim_whitespace_on_paste: bool,
     pub paste_newlines_as_spaces: bool,
     pub warn_on_multiline_paste: bool,
@@ -234,6 +236,10 @@ pub struct Terminal {
     pub set_comspec: bool,
     pub shell_integration: bool,
     pub command_history: bool,
+    pub command_status_strip: bool,
+    pub click_moves_cursor: bool,
+    pub sticky_command: bool,
+    pub new_output_chip: bool,
     pub identification: Identification,
     pub search_options: SearchOptions,
     pub recover_tabs: bool,
@@ -278,8 +284,10 @@ impl Default for Terminal {
             copy_as_html: false,
             right_click: RightClick::Clipboard,
             link_modifier: LinkModifier::None,
+            link_tooltip: true,
             paste_on_middle_click: false,
             bracketed_paste: true,
+            paste_raw_controls: false,
             trim_whitespace_on_paste: true,
             paste_newlines_as_spaces: false,
             warn_on_multiline_paste: true,
@@ -299,6 +307,10 @@ impl Default for Terminal {
             set_comspec: false,
             shell_integration: true,
             command_history: true,
+            command_status_strip: true,
+            click_moves_cursor: true,
+            sticky_command: true,
+            new_output_chip: true,
             identification: Identification::Aster,
             search_options: SearchOptions::default(),
             recover_tabs: true,
@@ -330,6 +342,7 @@ impl Default for Panes {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Notifications {
+    pub from_programs: ProgramNotifications,
     pub command_finished: bool,
     pub long_command_seconds: u32,
     pub activity: bool,
@@ -338,8 +351,17 @@ pub struct Notifications {
 
 impl Default for Notifications {
     fn default() -> Self {
-        Self { command_finished: false, long_command_seconds: 0, activity: false, activity_silence_seconds: 10 }
+        Self { from_programs: ProgramNotifications::default(), command_finished: false, long_command_seconds: 0, activity: false, activity_silence_seconds: 10 }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProgramNotifications {
+    Off,
+    #[default]
+    WhenNotFocused,
+    Always,
 }
 
 impl Panes {

@@ -1,7 +1,7 @@
 use crate::{accessibility, err};
 use aster_core::config::WindowFrame;
 use aster_core::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, PasteTarget, Preedit};
-use aster_core::notifications::Notification;
+use aster_core::notifications::{Notification, Target};
 use aster_gfx::render::Rect;
 use aster_platform::{DockSlide, DockSpec, Placement, PlatformError, Waker, Window, WindowHandler, WindowId, WindowOptions, WindowSystem};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -51,8 +51,9 @@ enum HubEvent {
     Capture(Vec<Event>),
     ContinueQuit,
     Balloon(WindowId, Notification),
+    WithdrawBalloon(u64),
     Toast(windows::UI::Notifications::ToastNotification),
-    NotificationClicked(WindowId, u64),
+    NotificationClicked(WindowId, Target),
 }
 
 #[derive(Clone)]
@@ -325,7 +326,7 @@ impl Window for Win32Window {
         let fallback = notification.clone();
         let started = std::thread::Builder::new().name("aster-notification".into()).spawn(move || {
             let activate = queue.clone();
-            let tab = notification.tab;
+            let tab = notification.target;
             match crate::notifications::toast(&notification, move || activate.post(HubEvent::NotificationClicked(window, tab))) {
                 Ok(Some(toast)) => queue.post(HubEvent::Toast(toast)),
                 Ok(None) => queue.post(HubEvent::Balloon(window, notification)),
@@ -338,6 +339,13 @@ impl Window for Win32Window {
         if started.is_err() {
             self.queue.post(HubEvent::Balloon(window, fallback));
         }
+    }
+
+    fn withdraw_notification(&self, ticket: u64) {
+        self.queue.post(HubEvent::WithdrawBalloon(ticket));
+        std::thread::spawn(move || {
+            if let Err(e) = crate::notifications::withdraw(ticket) { tracing::debug!("withdraw notification: {e}"); }
+        });
     }
 
     fn set_surface(&self, backdrop: aster_core::config::Backdrop, blur: f32) -> aster_platform::Surface {
@@ -1025,10 +1033,11 @@ unsafe fn hub_dispatch<H: WindowHandler<Win32>>(ctx: *const (), msg: u32, wp: WP
             }
         }
         Ok(HubEvent::Balloon(window, notification)) => {
-            if sh.nodes().iter().any(|n| n.window.id == window) {
+            if !notification.is_withdrawn() && sh.nodes().iter().any(|n| n.window.id == window) {
                 sh.tray.balloon(window, notification);
             }
         }
+        Ok(HubEvent::WithdrawBalloon(ticket)) => sh.tray.withdraw(ticket),
         Ok(HubEvent::Toast(toast)) => {
             let mut toasts = sh.toasts.borrow_mut();
             if toasts.len() >= 64 { toasts.pop_front(); }

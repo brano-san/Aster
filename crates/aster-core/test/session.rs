@@ -275,7 +275,7 @@ fn background_activity_notifications_reopen_their_workspace() {
     app.terminal(pane).unwrap().lock().feed(b"new output");
     app.poll_background_activity(Instant::now() + Duration::from_secs(2));
     let key = app.take_effects().into_iter().find_map(|effect| match effect {
-        Effect::Notify(notification) => Some(notification.tab),
+        Effect::Notify(notification) => Some(notification.target),
         _ => None,
     }).unwrap();
     app.on_event(Event::NotificationClicked(key));

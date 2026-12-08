@@ -20,7 +20,7 @@ if status is-interactive; and not set -q __aster_marks
             printf '\e]133;D;%s\a' $__aster_status
             set -g __aster_ran 0
         end
-        printf '\e]133;A\a'
+        printf '\e]133;A;redraw=1\a'
     end
 
     functions -q fish_prompt; or function fish_prompt; printf '%s> ' (prompt_pwd); end

@@ -1,4 +1,4 @@
-use aster_core::notifications::Notification;
+use aster_core::notifications::{Notification, Target};
 use aster_platform::WindowId;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -48,7 +48,7 @@ pub struct Tray {
 
 struct Balloon {
     window: WindowId,
-    tab: u64,
+    tab: Target,
     data: NOTIFYICONDATAW,
 }
 
@@ -106,14 +106,14 @@ impl Tray {
             copy_text(&notification.title, &mut data.szInfoTitle);
             copy_text(&notification.body, &mut data.szInfo);
             if Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
-                balloons.insert(id, Balloon { window, tab: notification.tab, data });
+                balloons.insert(id, Balloon { window, tab: notification.target, data });
             } else {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &data);
             }
         }
     }
 
-    pub fn balloon_click(&self, wp: WPARAM, lp: LPARAM) -> Option<(WindowId, u64)> {
+    pub fn balloon_click(&self, wp: WPARAM, lp: LPARAM) -> Option<(WindowId, Target)> {
         let event = lp.0 as u32 & 0xffff;
         if !matches!(event, NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT | NIN_BALLOONUSERCLICK) {
             return None;
@@ -122,6 +122,15 @@ impl Tray {
         let balloon = self.balloons.borrow_mut().remove(&if id == 0 { wp.0 as u16 } else { id })?;
         unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &balloon.data); }
         (event == NIN_BALLOONUSERCLICK).then_some((balloon.window, balloon.tab))
+    }
+
+    pub fn withdraw(&self, ticket: u64) {
+        self.balloons.borrow_mut().retain(|_, balloon| {
+            if matches!(balloon.tab, Target::Program { ticket: sent, .. } if sent == ticket) {
+                unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &balloon.data); }
+                false
+            } else { true }
+        });
     }
 
     pub fn set_enabled(&self, enabled: bool) {

@@ -90,7 +90,8 @@ pub fn file_reply(reply: sftp::Reply) -> FileReply {
             }).and_then(|bytes| decode(std::path::Path::new(&remote), bytes)).map_err(|e| e.message());
             FileReply::Viewed { remote, result, target }
         }
-        sftp::Reply::Collision { id, local, replaceable } => FileReply::Collision { id, local, replaceable },
+        sftp::Reply::Collision { id, local, replaceable } => FileReply::Collision { id, path: local.display().to_string(), replaceable },
+        sftp::Reply::UploadCollision { id, remote, replaceable } => FileReply::Collision { id, path: remote, replaceable },
         sftp::Reply::Downloaded { id, local } => FileReply::Downloaded { id, local },
         sftp::Reply::Uploaded { id, remote } => FileReply::Uploaded { id, remote },
         sftp::Reply::Changed { dir } => FileReply::Changed { dir },
@@ -106,7 +107,7 @@ pub fn file_request(request: FileRequest, downloads: PathBuf) -> sftp::Request {
         FileRequest::OpenLink { id, path } => sftp::Request::OpenLink { id, path },
         FileRequest::View { remote, preview, target } => sftp::Request::View { remote, preview, target },
         FileRequest::Download { id, remote, choice } => sftp::Request::Download { id, remote, dir: downloads, choice },
-        FileRequest::Upload { id, local, dir } => sftp::Request::Upload { id, local, dir },
+        FileRequest::Upload { id, local, dir, choice } => sftp::Request::Upload { id, local, dir, choice },
         FileRequest::Mkdir(path) => sftp::Request::Mkdir { path },
         FileRequest::Remove { path, dir } => sftp::Request::Remove { path, dir },
         FileRequest::Rename { from, to } => sftp::Request::Rename { from, to },

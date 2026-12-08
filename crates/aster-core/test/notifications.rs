@@ -33,10 +33,10 @@ fn background_notification_click_selects_the_tab_after_it_moves() {
     app.poll_background_activity(now);
     app.terminal(pane).unwrap().lock().feed(b"finished");
     app.poll_background_activity(now + Duration::from_secs(12));
-    assert!(app.take_effects().into_iter().any(|effect| matches!(effect, Effect::Notify(notification) if notification.tab == tab)));
+    assert!(app.take_effects().into_iter().any(|effect| matches!(effect, Effect::Notify(notification) if notification.target == Target::Tab(tab))));
     app.tabs.swap(0, 1);
     app.active = 0;
-    app.on_event(Event::NotificationClicked(tab));
+    app.on_event(Event::NotificationClicked(Target::Tab(tab)));
     assert_eq!(app.focused_pane(), Some(pane));
 }
 
@@ -47,6 +47,55 @@ fn output_watch_app() -> App {
     app.open_default_tab();
     app.take_effects();
     app
+}
+
+#[test]
+fn program_notification_click_focuses_the_requesting_split() {
+    let mut app = output_watch_app();
+    app.on_event(Event::Focus(true));
+    let pane = app.focused_pane().unwrap();
+    app.run(Action::SplitRight);
+    app.take_effects();
+    app.terminal(pane).unwrap().lock().feed(b"\x1b]777;notify;Ready;Input needed\x07");
+    app.woken();
+    let note = app.take_effects().into_iter().find_map(|e| if let Effect::Notify(n) = e { Some(n) } else { None }).unwrap();
+    assert_eq!(note.title, "Ready");
+    assert_eq!(note.body, "Input needed");
+    app.on_event(Event::NotificationClicked(note.target));
+    assert_eq!(app.focused_pane(), Some(pane));
+}
+
+#[test]
+fn program_notifications_obey_focus_policy_and_pane_rate_limit() {
+    let mut notes = ProgramNotes::default();
+    let now = Instant::now();
+    assert!(notes.admit(now));
+    assert!(!notes.admit(now + Duration::from_millis(1999)));
+    assert!(notes.admit(now + Duration::from_secs(2)));
+    use crate::config::ProgramNotifications::*;
+    for (policy, focused, count) in [(Off, false, 0), (WhenNotFocused, true, 0), (WhenNotFocused, false, 1), (Always, true, 1)] {
+        let mut app = output_watch_app();
+        let pane = app.focused_pane().unwrap();
+        app.config.notifications.from_programs = policy;
+        app.on_event(Event::Focus(focused));
+        for _ in 0..2 { app.program_notify(pane, String::new(), "body".into(), "id".into(), false, true); }
+        assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::Notify(_))).count(), count);
+    }
+}
+
+#[test]
+fn program_notification_click_reports_once_and_close_invalidates_clicks() {
+    for close in [true, false] {
+        let mut app = output_watch_app();
+        let pane = app.focused_pane().unwrap();
+        app.on_event(Event::Focus(false));
+        app.program_notify(pane, "title".into(), "body".into(), "test".into(), true, true);
+        let note = app.take_effects().into_iter().find_map(|e| if let Effect::Notify(note) = e { Some(note) } else { None }).unwrap();
+        if close { app.close_program_note(pane, "test"); }
+        assert_eq!(note.is_withdrawn(), close);
+        for _ in 0..2 { app.notification_clicked(note.target); }
+        assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::Write { pane: p, bytes } if *p == pane && bytes == b"\x1b]99;i=test;\x1b\\")).count(), usize::from(!close));
+    }
 }
 
 #[test]
@@ -74,7 +123,7 @@ fn next_output_watch_notifies_once_for_any_pane_in_a_background_tab() {
         if let Effect::Notify(note) = effect { Some(note) } else { None }
     }).collect();
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].tab, tab);
+    assert_eq!(notes[0].target, Target::Tab(tab));
     assert_eq!(notes[0].title, "New output");
 }
 
@@ -89,7 +138,7 @@ fn next_output_watch_uses_window_focus_for_the_active_tab() {
         app.terminal(pane).unwrap().lock().feed(b"new output");
         app.woken();
         assert!(app.tabs[0].output_watch.is_none());
-        assert_eq!(app.take_effects().iter().filter(|effect| matches!(effect, Effect::Notify(note) if note.tab == key)).count(), usize::from(!focused));
+        assert_eq!(app.take_effects().iter().filter(|effect| matches!(effect, Effect::Notify(note) if note.target == Target::Tab(key))).count(), usize::from(!focused));
     }
 }
 

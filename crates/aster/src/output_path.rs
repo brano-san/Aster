@@ -2,7 +2,7 @@ use aster_platform::Platform;
 use std::path::{Path, PathBuf};
 
 pub fn local_target(target: &str, cwd: Option<&str>) -> Option<(PathBuf, Option<aster_core::file_location::Location>)> {
-    let (path, location) = if let Some(uri) = target.strip_prefix("file://") {
+    let (path, location) = if let Some(uri) = target.get(7..).filter(|_| target[..7].eq_ignore_ascii_case("file://")) {
         let local = local_uri(uri)?;
         (local, None)
     } else {
@@ -96,7 +96,7 @@ fn display_path(path: &Path) -> Option<&str> {
 
 fn local_uri(uri: &str) -> Option<PathBuf> {
     let (host, encoded) = uri.split_once('/')?;
-    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") && !crate::sync::local_hostname().is_some_and(|name| host.eq_ignore_ascii_case(&name)) {
         return None;
     }
     let mut path = vec![b'/'];

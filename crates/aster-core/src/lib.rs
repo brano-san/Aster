@@ -7,6 +7,7 @@ mod chord_hint;
 mod clipboard_write;
 mod clipboard;
 mod command_output;
+mod command_blocks;
 mod command_timing;
 pub mod close;
 pub mod config;

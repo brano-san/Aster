@@ -1,7 +1,7 @@
 use crate::config::{Bell, Config, CursorStyle, LinkModifier, RightClick, SchemeMode};
 use crate::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, Preedit};
 use crate::keymap::{Action, Chord, Keymap, Outcome};
-use crate::keys::{encode_alt_char, encode_key, encode_mouse, paste_bytes, MouseAction};
+use crate::keys::{encode_alt_char, encode_key, encode_mouse, paste_bytes_with_controls, MouseAction};
 use crate::overlay::{Overlay, OverlayKind, Pick};
 use crate::panes::{neighbor, Axis, Layout, Node, PaneId, Side};
 use crate::profile::{ExitDecision, OnExit, Profile};
@@ -164,6 +164,7 @@ pub enum Effect {
     Timer(u32),
     Attention,
     Notify(crate::notifications::Notification),
+    WithdrawNotification(u64),
     ProbeCommand { request: u64, pids: Vec<u32> },
     Beep,
     Surface { backdrop: crate::config::Backdrop, blur: f32 },
@@ -226,7 +227,7 @@ pub(crate) struct Pane {
     pub ssh_connecting: bool,
     pub(crate) ssh_retry: crate::ssh_status::Retry,
     reconnect_at: Option<Instant>,
-    generation: u64,
+    pub(crate) generation: u64,
     pub queued: Vec<u8>,
     pub queued_inputs: Vec<Effect>,
     pub paste_progress: std::collections::VecDeque<crate::paste_stream::Progress>,
@@ -237,6 +238,7 @@ pub(crate) struct Pane {
     pub scroll_acc: f32,
     pub seen: u64,
     pub activity_seq: u64,
+    pub notes: crate::notifications::ProgramNotes,
     pub status: crate::pane_status::Status,
     pub command_started: Option<Instant>,
     pub command_seq: u64,
@@ -275,7 +277,7 @@ impl Tab {
 pub(crate) enum Drag {
     None,
     Pointer(crate::mouse_bindings::Press, Action),
-    Select { pane: PaneId, button: MouseButton, open_link: bool, scroll: Option<crate::selection_scroll::SelectionScroll> },
+    Select { pane: PaneId, button: MouseButton, open_link: bool, prompt_click: Option<(f32, f32)>, scroll: Option<crate::selection_scroll::SelectionScroll> },
     TerminalScrollbar { pane: PaneId, grab: f32 },
     Report { pane: PaneId, button: MouseButton },
     Splitter { path: Vec<bool>, axis: Axis, span: Rect },
@@ -855,6 +857,7 @@ impl App {
         let mut palette = self.extended_palette(self.scheme(&name).unwrap_or(fallback));
         palette.bold_is_bright = self.config.terminal.draw_bold_text_in_bright_colors;
         self.palette = palette;
+        for (&id, pane) in &self.panes { pane.terminal.lock().set_palette(self.pane_palette(id)); }
         let mut theme = if self.config.appearance.ui_from_scheme { Theme::from_palette(&palette) } else { Theme::fixed(&palette, dark) };
         let opacity = if self.translucent { self.config.appearance.opacity.clamp(0.2, 1.0) } else { 1.0 };
         let alpha = (opacity * 255.0).round() as u8;
@@ -1188,7 +1191,8 @@ impl App {
         terminal.lock().record_completed_commands(self.config.terminal.command_history && !profile.private && !profile.viewer);
         terminal.lock().watch_lines(crate::highlights::watcher(&self.highlight_rules, &highlight_rules, &profile.id));
         if let Some(error) = errors.first() { self.highlight_notice(error); }
-        self.panes.insert(id, Pane { terminal, fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes.insert(id, Pane { terminal, notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes[&id].terminal.lock().set_palette(self.pane_palette(id));
         id
     }
 
@@ -1674,7 +1678,7 @@ impl App {
         }
         if let Some((id, pane)) = self.focused_pane().and_then(|id| self.panes.get(&id).map(|pane| (id, pane))) {
             let text = dropped_text(&pane.profile, &[path.to_owned()]);
-            let bytes = paste_bytes(&text, self.paste_mode(), false);
+            let bytes = paste_bytes_with_controls(&text, self.paste_mode(), false, self.config.terminal.paste_raw_controls);
             self.write(id, bytes);
         }
     }
@@ -1764,12 +1768,13 @@ impl App {
         let mut mode = p.terminal.lock().mode();
         if !self.config.terminal.bracketed_paste { mode.remove(TermMode::BRACKETED_PASTE); }
         let trim = self.config.terminal.trim_whitespace_on_paste;
+        let raw_controls = self.config.terminal.paste_raw_controls;
         if text.len() <= crate::paste_stream::THRESHOLD && chars == 0 && delay_ms == 0 {
-            return self.write(pane, paste_bytes(text, mode, trim));
+            return self.write(pane, paste_bytes_with_controls(text, mode, trim, raw_controls));
         }
         if p.reconnect_at.is_some() || p.disconnected || p.exited.is_some() || p.task_paused || p.profile.viewer { return; }
         if self.config.terminal.scroll_on_input { p.terminal.lock().scroll(Scroll::Bottom); }
-        let payload = crate::keys::paste_payload(text, mode, trim);
+        let payload = crate::keys::paste_payload(text, trim, raw_controls);
         self.note_input(pane, payload.as_bytes());
         let (job, progress) = crate::paste_stream::PasteJob::new(payload, mode.contains(TermMode::BRACKETED_PASTE), chars, Duration::from_millis(delay_ms.into()));
         let p = self.panes.get_mut(&pane).unwrap();
@@ -2186,6 +2191,9 @@ impl App {
             PreviousWord | NextWord => self.write_focused(crate::keys::word_motion(action == NextWord, cfg!(windows)).to_vec()),
             ViewRemoteFile => self.view_selected_file(),
             CopyRemotePath => self.copy_remote_paths(),
+            OpenLink | CopyLink => {
+                if let Some(link) = self.link_at(self.mouse.0, self.mouse.1) { self.use_link(link, action == CopyLink); }
+            }
             CopyCurrentPath => {
                 if let Some(cwd) = self.focused_pane().and_then(|p| self.pane_cwd(p).or_else(|| self.panes.get(&p)?.profile.cwd.clone())) {
                     self.push(Effect::SetClipboard(cwd));
@@ -2292,7 +2300,7 @@ impl App {
             OverlayKind::SavedCommands(_) => Vec::new(),
             OverlayKind::TypeSecret(_) => self.secret_picks(),
             OverlayKind::Workspaces | OverlayKind::DeleteWorkspace => self.workspace_picks(),
-            OverlayKind::WorkspaceName { .. } | OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName | OverlayKind::SnippetName | OverlayKind::DownloadCollision(_) | OverlayKind::MacroConfirm | OverlayKind::RenameSnippet | OverlayKind::DeleteSnippet | OverlayKind::Parameters | OverlayKind::ImportSchemes => Vec::new(),
+            OverlayKind::WorkspaceName { .. } | OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName | OverlayKind::SnippetName | OverlayKind::TransferCollision(_) | OverlayKind::MacroConfirm | OverlayKind::RenameSnippet | OverlayKind::DeleteSnippet | OverlayKind::Parameters | OverlayKind::ImportSchemes => Vec::new(),
             OverlayKind::Profiles => self.profile_picks(),
             OverlayKind::TabProfiles => self.filtered_profile_picks(crate::picker::ProfileFilter::TabMenu),
             OverlayKind::PaneProfile(_) => self.filtered_profile_picks(crate::picker::ProfileFilter::SinglePane),
@@ -2350,7 +2358,7 @@ impl App {
         if kind == OverlayKind::Sessions && value.is_empty() { return; }
         if kind == OverlayKind::Commands && self.choose_project_command(&value) { return; }
         if matches!(kind, OverlayKind::RenameSnippet | OverlayKind::DeleteSnippet) { return self.submit_snippet_change(kind, &value); }
-        if let OverlayKind::DownloadCollision(id) = kind { return self.choose_download_conflict(id, &value); }
+        if let OverlayKind::TransferCollision(id) = kind { return self.choose_transfer_conflict(id, &value); }
         if kind == OverlayKind::ExtensionPermissions {
             if let Some(grant) = self.overlay.take().and_then(|o| o.extension_grant) { self.push(Effect::Extension(crate::extensions::Request::Permissions(grant, value == "allow"))); }
             self.dirty = true;
@@ -2386,7 +2394,7 @@ impl App {
             OverlayKind::ProfileTemplates => self.edit_profile_template(&value),
             OverlayKind::SshKeys(_) => self.choose_ssh_key(value),
             OverlayKind::SshPorts(_) => {}
-            OverlayKind::SessionSearch | OverlayKind::CommandOutput(..) | OverlayKind::WorkspaceName { .. } | OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName | OverlayKind::SnippetName | OverlayKind::DownloadCollision(_) | OverlayKind::MacroConfirm | OverlayKind::RenameSnippet | OverlayKind::DeleteSnippet | OverlayKind::Parameters | OverlayKind::ImportSchemes => {}
+            OverlayKind::SessionSearch | OverlayKind::CommandOutput(..) | OverlayKind::WorkspaceName { .. } | OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName | OverlayKind::SnippetName | OverlayKind::TransferCollision(_) | OverlayKind::MacroConfirm | OverlayKind::RenameSnippet | OverlayKind::DeleteSnippet | OverlayKind::Parameters | OverlayKind::ImportSchemes => {}
             OverlayKind::CommandHistory(pane) => self.search_command_output(pane, &value),
             OverlayKind::Matches(pane) => self.reveal_collected(pane, &value),
             OverlayKind::Workspaces => self.choose_workspace(&value),
@@ -2456,7 +2464,7 @@ impl App {
     pub(crate) fn close_overlay(&mut self) {
         if self.overlay.as_ref().is_some_and(|o| o.kind == OverlayKind::CrashRecovery) { return self.choose_crash_action("no"); }
         if self.overlay.as_ref().is_some_and(|o| matches!(o.kind, OverlayKind::SessionActions | OverlayKind::KillSession)) { return self.open_overlay(OverlayKind::Sessions); }
-        if let Some(OverlayKind::DownloadCollision(id)) = self.overlay.as_ref().map(|o| o.kind) { return self.choose_download_conflict(id, "cancel"); }
+        if let Some(OverlayKind::TransferCollision(id)) = self.overlay.as_ref().map(|o| o.kind) { return self.choose_transfer_conflict(id, "cancel"); }
         if self.overlay.as_ref().is_some_and(|o| o.kind == OverlayKind::MacroConfirm) { return self.answer_macro(false); }
         self.session_search = Default::default();
         if let Some(OverlayKind::SerialSpeed(pane)) = self.overlay.take().map(|o| o.kind) {
@@ -2608,7 +2616,7 @@ impl App {
         self.request_pane_search(now);
         self.expire_table(now);
         self.advance_macro(now);
-        self.show_download_conflict();
+        self.show_transfer_conflict();
         self.offer_crash_recovery();
         self.offer_extension_grant();
         self.update_announcer(now);
@@ -2978,7 +2986,14 @@ impl App {
                 if !mods.ctrl {
                     self.finish_mru();
                 }
+                let update_link = self.link_modifier_held(self.mouse_mods) != self.link_modifier_held(mods);
                 self.mouse_mods = mods;
+                if update_link && self.drag == Drag::None && self.terminal_has_focus() {
+                    let (x, y) = self.mouse;
+                    if self.update_hover_link(x, y) {
+                        self.set_cursor(if self.hover_link.is_some() { CursorIcon::Hand } else { CursorIcon::Default });
+                    }
+                }
                 if let Some(mods) = self.modifier_gesture.change(mods) {
                     let chord = Chord { key: Key::ModifiersOnly, mods };
                     if !self.capture_shortcut(chord) {
@@ -3021,7 +3036,7 @@ impl App {
                     self.files_dropped(paths);
                 } else if let Some(profile) = self.focused_pane().and_then(|p| self.panes.get(&p)).map(|p| p.profile.clone()) {
                     let text = dropped_text(&profile, &paths);
-                    self.write_focused(text.into_bytes());
+                    self.paste_terminal(text);
                 }
             }
             Event::FileDragOver { x, y, count } => self.file_drag_over(x, y, count),
@@ -3488,7 +3503,10 @@ impl App {
             Drag::Pane { pane, start, moved } => return self.drag_pane(pane, start, moved, x, y),
             Drag::SettingsScrollbar { page, grab } => return self.drag_settings_scrollbar(page, grab, y),
             Drag::TerminalScrollbar { pane, grab } => return self.drag_terminal_scrollbar(pane, grab, y),
-            Drag::Select { pane, .. } => {
+            Drag::Select { pane, prompt_click, .. } => {
+                if prompt_click.is_some_and(|(sx, sy)| (sx-x).abs().max((sy-y).abs()) >= 3.0*self.ui()) {
+                    if let Drag::Select { prompt_click, .. } = &mut self.drag { *prompt_click = None; }
+                }
                 self.set_cursor(CursorIcon::Default);
                 return self.move_selection(pane, x, y);
             }
@@ -3567,11 +3585,8 @@ impl App {
             }
             self.dirty |= self.terminal_scrollbar_at(previous.0, previous.1).is_some();
         }
-        let link = self.link_at(x, y);
-        if link != self.hover_link {
-            self.hover_link = link;
-            self.dirty = true;
-        }
+        self.update_hover_link(x, y);
+        if self.hover_link.is_some() && self.config.terminal.link_tooltip && previous != self.mouse { self.dirty = true; }
         let icon = if self.pane_header_at(x, y).is_some() {
             if self.pane_rename.is_some() { CursorIcon::Text } else { CursorIcon::Hand }
         } else if let Some(s) = self.splitter_at(x, y) {
@@ -3591,7 +3606,36 @@ impl App {
         }
     }
 
-    fn link_at(&mut self, x: f32, y: f32) -> Option<HoverLink> {
+    fn update_hover_link(&mut self, x: f32, y: f32) -> bool {
+        let link = if self.link_modifier_held(self.mouse_mods) { self.link_at(x, y) } else { None };
+        if self.hover_link == link { return false; }
+        self.hover_link = link;
+        self.dirty = true;
+        true
+    }
+
+    fn link_modifier_held(&self, held: Mods) -> bool {
+        match self.config.terminal.link_modifier {
+            LinkModifier::None => true,
+            LinkModifier::Ctrl => held.ctrl,
+            LinkModifier::Shift => held.shift,
+        }
+    }
+
+    pub(crate) fn use_link(&mut self, link: HoverLink, copy: bool) {
+        if copy {
+            self.push(Effect::SetClipboard(link.target));
+        } else if link.target.chars().any(char::is_control) {
+            self.output_path_failed();
+        } else if crate::quick_selection::is_url(&link.target) {
+            self.push(Effect::Open(link.target));
+        } else if !link.explicit || link.target.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://")) {
+            if let Some(effect) = self.open_output_path(link.pane, link.target) { self.push(effect); }
+            else { self.output_path_failed(); }
+        } else { self.output_path_failed(); }
+    }
+
+    pub(crate) fn link_at(&mut self, x: f32, y: f32) -> Option<HoverLink> {
         if self.overlay.is_some() || !matches!(self.drag, Drag::None) {
             return None;
         }
@@ -3836,6 +3880,7 @@ impl App {
             return;
         }
         self.focus_pane(pane);
+        if button == MouseButton::Left && self.command_block_click(pane, rect, x, y) { return; }
         if button == MouseButton::Left && self.start_terminal_scrollbar_drag(x, y) { return; }
         let count = self.click_count(x, y, clicks, button);
         let press = crate::mouse_bindings::Press { pane, start: (x, y), button, clicks: count, mods: self.mouse_mods };
@@ -3882,15 +3927,12 @@ impl App {
                         }
                     }
                 }
-                let open_link = match self.config.terminal.link_modifier {
-                    LinkModifier::None => true,
-                    LinkModifier::Ctrl => held.ctrl,
-                    LinkModifier::Shift => held.shift,
-                };
+                let open_link = self.link_modifier_held(held);
                 if open_link {
                     self.hover_link = self.link_at(x, y);
                 }
-                self.drag = Drag::Select { pane, button, open_link, scroll: None };
+                let prompt_click = (n == 1 && held == Mods::NONE && self.config.terminal.click_moves_cursor).then_some((x, y));
+                self.drag = Drag::Select { pane, button, open_link, prompt_click, scroll: None };
             }
             MouseButton::Right => match self.config.terminal.right_click {
                 RightClick::Menu => self.open_terminal_menu(x, y),
@@ -3932,15 +3974,17 @@ impl App {
             Drag::Tab { index, moved, .. } if button == MouseButton::Left => self.finish_tab_drag(index, moved, x, y),
             Drag::SettingsScrollbar { page, grab } => self.drag_settings_scrollbar(page, grab, y),
             Drag::TerminalScrollbar { pane, grab } => self.drag_terminal_scrollbar(pane, grab, y),
-            Drag::Select { pane, open_link, .. } => {
+            Drag::Select { pane, open_link, prompt_click, .. } => {
                 let has = self.panes.get(&pane).is_some_and(|p| p.terminal.lock().has_selection());
                 if !has {
                     self.clear_selection(pane);
                     if open_link && button == MouseButton::Left {
                         if let Some(link) = self.link_at(x, y).filter(|l| self.hover_link.as_ref() == Some(l)) {
-                            let effect = if link.target.contains("://") { None } else { self.open_output_path(pane, link.target.clone()) };
-                            self.effects.push(effect.unwrap_or_else(|| Effect::Open(open_target(&link.target))));
+                            return self.use_link(link, false);
                         }
+                    }
+                    if prompt_click.is_some_and(|(sx, sy)| (sx-x).abs().max((sy-y).abs()) < 3.0*self.ui()) {
+                        self.click_input_cursor(pane, x, y);
                     }
                 } else {
                     self.copy_from(pane, true);
@@ -4125,6 +4169,9 @@ impl App {
                     }
                 }
                 VtEvent::Bell => self.ring(pane),
+                VtEvent::Notify { title, body, id, report } => self.program_notify(pane, title, body, id, report, true),
+                VtEvent::ProgramWaiting(body) => self.program_notify(pane, crate::i18n::t("Waiting for input").into(), body, String::new(), false, false),
+                VtEvent::CloseNotification(id) => self.close_program_note(pane, &id),
                 VtEvent::Clipboard(text) => self.program_clipboard_write(pane, text),
                 VtEvent::CommandRecorded(command) => self.record_command(pane, *command),
                 VtEvent::CommandStarted { .. } => self.shell_command_started(pane),
@@ -4148,6 +4195,7 @@ impl App {
             return;
         }
         p.exited = Some(code);
+        p.status = Default::default();
         p.paste_progress.clear();
         p.command_started = None;
         p.ssh_connecting = false;
@@ -4358,6 +4406,7 @@ pub fn wsl_path(path: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HoverLink {
+    pub explicit: bool,
     pub pane: PaneId,
     pub segments: Vec<(usize, usize, usize)>,
     pub target: String,

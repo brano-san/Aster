@@ -41,7 +41,7 @@ impl crate::config::Config {
     }
 }
 
-fn is_url(text: &str) -> bool {
+pub(crate) fn is_url(text: &str) -> bool {
     text.split_once("://").is_some_and(|(scheme, _)| ["http", "https", "ftp"].iter().any(|s| s.eq_ignore_ascii_case(scheme)))
 }
 
@@ -207,9 +207,11 @@ fn collect(terminal: &aster_vt::Terminal, open: bool, patterns: &[regex::Regex])
         }
     }
     for (line, column, text) in terminal.visible_hyperlinks() {
-        if targets.len() == MAX_TARGETS { break; }
         let kind = if is_url(&text) { Kind::Url } else if text.starts_with("file://") { Kind::Path } else { continue };
-        if !targets.iter().any(|target| (target.line, target.column) == (line, column)) {
+        if let Some(target) = targets.iter_mut().find(|target| (target.line, target.column) == (line, column)) {
+            target.text = text;
+            target.kind = kind;
+        } else if targets.len() < MAX_TARGETS {
             targets.push(Target { line, column, label: String::new(), text, kind });
         }
     }

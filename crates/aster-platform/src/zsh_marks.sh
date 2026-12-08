@@ -15,7 +15,7 @@ if [[ -o interactive ]]; then
     }
     function __aster_precmd {
         local exit_code=$?
-        printf '\033]133;D;%s\007\033]133;A\007' "$exit_code"
+        printf '\033]133;D;%s\007\033]133;A;redraw=1\007' "$exit_code"
         local -r end=$'%{\033]133;B\007%}'
         local -r before_eol=$'%{\033]133;D;%?\007%}'
         PROMPT=${PROMPT%"$end"}$end

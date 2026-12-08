@@ -43,6 +43,7 @@ pub(crate) struct LinkCache {
     key: Option<LinkKey>,
     lines: Vec<VisibleLine>,
     links: Vec<Option<Vec<Link>>>,
+    explicit: Option<HoverLink>,
 }
 
 impl LinkCache {
@@ -57,10 +58,19 @@ impl LinkCache {
                 key.pane == pane && std::ptr::eq(key.terminal.as_ptr(), Arc::as_ptr(source)) && key.seq == seq && key.offset == offset && key.size == size && key.local == local
             });
             if !fresh {
+                self.explicit = None;
                 self.lines = t.visible_logical_lines();
                 self.links.clear();
                 self.links.resize_with(self.lines.len(), || None);
                 self.key = Some(LinkKey { terminal: Arc::downgrade(source), pane, seq, offset, size, local });
+            }
+            if let Some(link) = &self.explicit {
+                if link.segments.iter().any(|&(row, start, end)| line == row && (start..end).contains(&col)) { return Some(link.clone()); }
+            }
+            if let Some(found) = t.hyperlink_at(line, col) {
+                let link = HoverLink { pane, target: found.uri, segments: found.segments, explicit: true };
+                self.explicit = Some(link.clone());
+                return Some(link);
             }
         }
         let index = self.lines.iter().position(|l| l.cells.iter().any(|&(row, _)| row == line))?;
@@ -68,7 +78,7 @@ impl LinkCache {
         let at = logical.cells.iter().position(|&(row, c)| row == line && c >= col)?;
         let links = self.links[index].get_or_insert_with(|| if local { crate::links::find_local_links(&logical.text) } else { crate::links::find_links(&logical.text) });
         let link = links.iter().find(|l| (l.start..l.end).contains(&at))?;
-        Some(HoverLink { pane, segments: crate::links::segments(&logical.cells, link.start, link.end), target: link.target.clone() })
+        Some(HoverLink { pane, segments: crate::links::segments(&logical.cells, link.start, link.end), target: link.target.clone(), explicit: false })
     }
 }
 

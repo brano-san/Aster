@@ -271,8 +271,12 @@ pub const SETTINGS: &[Setting] = &[
     #[cfg(windows)]
     item(TERMINAL, "terminal.refresh-environment", "Refresh environment", "Read Windows environment variables for every new local session", Control::Toggle),
     item(TERMINAL, "terminal.command-history", "Save command history", "Keep finished shell commands for history search", Control::Toggle),
+    item(TERMINAL, "terminal.command-status-strip", "Command status strip", "Mark command rows and show failures on the scrollbar", Control::Toggle),
+    item(TERMINAL, "terminal.sticky-command", "Pin command while scrolling", "Show the command above its output when its prompt is out of view", Control::Toggle),
+    item(TERMINAL, "terminal.new-output-chip", "Show new output button", "Offer to scroll to the bottom when more output arrives", Control::Toggle),
     item(TERMINAL, "terminal.multiplexer-integration", "Multiplexer control mode", "Open remote windows and panes when a multiplexer enters control mode", Control::Toggle),
     item(TERMINAL, "terminal.shell-integration", "Shell integration", "Report commands and folders from new interactive shells", Control::Toggle),
+    item(TERMINAL, "terminal.click-moves-cursor", "Move input cursor on click", "Click the current shell input to move its cursor", Control::Toggle),
     #[cfg(windows)]
     item(TERMINAL, "terminal.set-comspec", "Aster environment marker", "Set ASTER=1 in new local shells and preserve COMSPEC", Control::Toggle),
     item(TERMINAL, "terminal.identification", "Terminal identification", "Report the Aster name and version to new shells", Control::Choice(IDENTIFICATION)),
@@ -288,6 +292,7 @@ pub const SETTINGS: &[Setting] = &[
     item(INPUT, "terminal.copy-on-select", "Copy on select", "Selected text goes to the clipboard", Control::Toggle),
     item(INPUT, "terminal.copy-as-html", "Copy as HTML", "Include text colors and bold weight when copying a selection", Control::Toggle),
     item(INPUT, "terminal.link-modifier", "Modifier for opening links", "Hold this key when clicking a link", Control::Choice(LINK_MODIFIERS)),
+    item(INPUT, "terminal.link-tooltip", "Show link target", "Show the link address beside the pointer", Control::Toggle),
     item(INPUT, "quick-select.patterns", "Quick select patterns", "TOML array of regular expressions for selecting text in terminal output", Control::StringList),
     item(INPUT, "terminal.open-files-in-viewer", "Open files in viewer", "Open file paths from terminal output in a read-only tab", Control::Toggle),
     item(INPUT, "terminal.file-editor", "File editor", "Command that opens files from terminal output at their line; {path}, {line} and {column} are replaced. Empty uses the system editor.", Control::Text),
@@ -352,6 +357,7 @@ pub const SETTINGS: &[Setting] = &[
     item(WINDOW, "appearance.cycle-tabs", "Cycle tabs", "Switching past the last tab wraps around", Control::Toggle),
     item(WINDOW, "appearance.animations", "Animations", "Motion in menus, dialogs, tabs and panes", Control::Choice(ANIMATION_MODES)),
     item(WINDOW, "terminal.close-window-with-last-tab", "Last tab closes the window", "Closing the only tab closes its window", Control::Toggle),
+    item(WINDOW, "notifications.from-programs", "Notifications from programs", "Choose when a program can send a desktop notification", Control::Choice(&[("off", "Off"), ("when-not-focused", "When not focused"), ("always", "Always")])),
     item(WINDOW, "notifications.command-finished", "Notify when a command finishes", "Show system notifications for watched commands and finished sessions that stay open", Control::Toggle),
     item(WINDOW, "notifications.long-command-seconds", "Notify when a command runs longer than", "Seconds. 0 turns it off. Needs shell integration marks; works without arming the tab.", Control::Number { min: 0.0, max: 86400.0, step: 1.0 }),
     item(WINDOW, "notifications.activity", "Notify about tab activity", "Notify once when output resumes in a background tab after a quiet period", Control::Toggle),

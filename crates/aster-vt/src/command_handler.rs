@@ -189,6 +189,7 @@ impl Handler for HandlerWithMarks<'_> {
             }
         }
         if scrolls { self.shift(self.region.start, -1); }
+        self.marks.extend_input(self.term);
         if placed {
             let cursor = &self.term.grid().cursor;
             let end = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
@@ -211,6 +212,7 @@ impl Handler for HandlerWithMarks<'_> {
         if scrolls { self.archive_scroll(self.region.start, 1); }
         self.term.linefeed();
         if scrolls { self.shift(self.region.start, -1); }
+        self.marks.extend_input(self.term);
     }
 
     fn newline(&mut self) {
@@ -219,6 +221,7 @@ impl Handler for HandlerWithMarks<'_> {
         if scrolls { self.archive_scroll(self.region.start, 1); }
         self.term.newline();
         if scrolls { self.shift(self.region.start, -1); }
+        self.marks.extend_input(self.term);
     }
 
     fn scroll_up(&mut self, count: usize) {
@@ -276,7 +279,9 @@ impl Handler for HandlerWithMarks<'_> {
         let clears_history = matches!(mode, ClearMode::Saved);
         self.archive_scroll(0, scrolled.max(0) as usize);
         if clears_history { self.archive.clear(); }
+        let below = matches!(mode, ClearMode::Below);
         self.term.clear_screen(mode);
+        if below { self.marks.trim_input(self.term, true); }
         if let Some(search) = &mut self.search {
             if clears_history { search.reset_index(); } else { search.scrolled += i64::from(scrolled.max(0)); }
         }
@@ -287,6 +292,7 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn reset_state(&mut self) {
+        self.listener.colors.write().unwrap().subscribed = false;
         self.observe_line(true);
         if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
         *self.rewind = Default::default();
@@ -309,6 +315,7 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn set_private_mode(&mut self, mode: PrivateMode) {
+        if mode == PrivateMode::Unknown(2031) { self.listener.colors.write().unwrap().subscribed = true; return; }
         if let Some(trace) = &mut self.inspection { trace.event(format!("set {mode:?}")); }
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.term.set_private_mode(mode);
@@ -320,6 +327,7 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn unset_private_mode(&mut self, mode: PrivateMode) {
+        if mode == PrivateMode::Unknown(2031) { self.listener.colors.write().unwrap().subscribed = false; return; }
         let old_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         if let Some(trace) = &mut self.inspection { trace.event(format!("reset {mode:?}")); }
         self.term.unset_private_mode(mode);
@@ -354,6 +362,16 @@ impl Handler for HandlerWithMarks<'_> {
         self.term.bell();
     }
 
+    fn set_color(&mut self, index: usize, rgb: Rgb) {
+        self.term.set_color(index, rgb);
+        self.listener.colors.write().unwrap().overrides[index] = Some(rgb);
+    }
+
+    fn reset_color(&mut self, index: usize) {
+        self.term.reset_color(index);
+        self.listener.colors.write().unwrap().overrides[index] = None;
+    }
+
     fn clipboard_store(&mut self, clipboard: u8, data: &[u8]) {
         if let Some(trace) = &mut self.inspection { trace.event("clipboard write".into()); }
         self.term.clipboard_store(clipboard, data);
@@ -365,6 +383,16 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn goto(&mut self, line: i32, col: usize) { self.observe_line(true); self.term.goto(line, col); }
+    fn clear_line(&mut self, mode: LineClearMode) {
+        let right = matches!(mode, LineClearMode::Right | LineClearMode::All);
+        self.term.clear_line(mode);
+        if right { self.marks.trim_input(self.term, false); }
+    }
+
+    fn delete_chars(&mut self, count: usize) {
+        self.term.delete_chars(count);
+        self.marks.trim_input(self.term, false);
+    }
     fn goto_line(&mut self, line: i32) { self.observe_line(true); self.term.goto_line(line); }
     fn move_up(&mut self, count: usize) { self.observe_line(true); self.term.move_up(count); }
     fn move_down(&mut self, count: usize) { self.observe_line(true); self.term.move_down(count); }
@@ -386,11 +414,9 @@ impl Handler for HandlerWithMarks<'_> {
         substitute();
         set_horizontal_tabstop();
         erase_chars(count: usize);
-        delete_chars(count: usize);
         move_backward_tabs(count: u16);
         move_forward_tabs(count: u16);
         save_cursor_position();
-        clear_line(mode: LineClearMode);
         clear_tabs(mode: TabulationClearMode);
         set_tabs(interval: u16);
         terminal_attribute(attr: Attr);
@@ -400,9 +426,7 @@ impl Handler for HandlerWithMarks<'_> {
         unset_keypad_application_mode();
         set_active_charset(index: CharsetIndex);
         configure_charset(index: CharsetIndex, charset: StandardCharset);
-        set_color(index: usize, rgb: Rgb);
         dynamic_color_sequence(prefix: String, index: usize, terminator: &str);
-        reset_color(index: usize);
         decaln();
         push_title();
         pop_title();

@@ -2,7 +2,7 @@ use crate::accessibility::Bridge;
 use aster_core::config::WindowFrame;
 use aster_core::accessibility::{Action as AccessibilityAction, Tree as AccessibilityTree};
 use aster_core::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, PasteTarget, Preedit};
-use aster_core::notifications::Notification;
+use aster_core::notifications::{Notification, Target};
 use aster_gfx::render::Rect;
 use aster_platform::monitors::{choose_monitor, correct_offscreen, monitor_at, Bounds, Monitor};
 use aster_platform::{dock_rect, DockSlide, DockSpec, Edge, Placement, PlatformError, Waker, Window, WindowHandler, WindowId, WindowOptions, WindowSystem};
@@ -70,7 +70,7 @@ pub struct LinuxWindow {
     id: WindowId,
     raw: Arc<dyn winit::window::Window>,
     commands: Commands,
-    notification_tx: mpsc::Sender<(WindowId, u64)>,
+    notification_tx: mpsc::Sender<(WindowId, Target)>,
     notification_waker: LinuxWaker,
     accessibility: Arc<Bridge>,
     accessibility_origin: Cell<Option<(i32, i32)>>,
@@ -220,7 +220,7 @@ impl Window for LinuxWindow {
         let started = std::thread::Builder::new().name("aster-notification".into()).spawn(move || {
             match crate::notifications::show(&notification) {
                 Ok(true) => {
-                    if tx.send((window, notification.tab)).is_ok() { waker.wake(); }
+                    if tx.send((window, notification.target)).is_ok() { waker.wake(); }
                 }
                 Ok(false) => {}
                 Err(error) => tracing::warn!("desktop notification: {error}"),
@@ -658,8 +658,8 @@ struct Loop<H> {
     nodes: Vec<Node>,
     commands: Commands,
     waiting: Option<WindowOptions>,
-    notification_tx: mpsc::Sender<(WindowId, u64)>,
-    notification_clicks: mpsc::Receiver<(WindowId, u64)>,
+    notification_tx: mpsc::Sender<(WindowId, Target)>,
+    notification_clicks: mpsc::Receiver<(WindowId, Target)>,
     notification_waker: LinuxWaker,
     accessibility: Arc<Bridge>,
     accessibility_actions: mpsc::Receiver<(WindowId, AccessibilityAction)>,

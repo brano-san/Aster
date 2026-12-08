@@ -152,9 +152,11 @@ fn simultaneous_uploads_with_the_same_name_never_overwrite_the_winner() {
         let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(remote.clone())));
         let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
         let cancel = Notify::new();
-        let (first, second) = tokio::join!(files.upload(1, &left, "/", &cancel), files.upload(2, &right, "/", &cancel));
-        assert_ne!(first.is_ok(), second.is_ok());
-        let expected = if first.is_ok() { b"left".as_slice() } else { b"right".as_slice() };
+        let (first, second) = tokio::join!(files.upload(1, &left, "/", &cancel, Collision::Ask), files.upload(2, &right, "/", &cancel, Collision::Ask));
+        let won = matches!(first, Ok(Reply::Uploaded { .. }));
+        assert_ne!(won, matches!(second, Ok(Reply::Uploaded { .. })));
+        assert!(matches!(if won { second } else { first }, Ok(Reply::UploadCollision { .. })));
+        let expected = if won { b"left".as_slice() } else { b"right".as_slice() };
         assert_eq!(std::fs::read(remote.join("file")).unwrap(), expected);
         task.abort();
     });
@@ -189,7 +191,7 @@ fn files_are_listed_downloaded_uploaded_and_managed_over_the_same_connection() {
     let local = downloads.join("big.bin");
     let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(&local, &body).unwrap();
-    ask(&pane, Request::Upload { id: 3, local: local.clone(), dir: "/docs".into() });
+    ask(&pane, Request::Upload { id: 3, local: local.clone(), dir: "/docs".into(), choice: Collision::Ask });
     let mut progressed = false;
     let done = loop {
         match pane.conn.files.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
@@ -203,8 +205,17 @@ fn files_are_listed_downloaded_uploaded_and_managed_over_the_same_connection() {
     assert_eq!(done, Reply::Uploaded { id: 3, remote: "/docs/big.bin".into() });
     assert!(progressed);
     assert_eq!(std::fs::read(remote.join("docs").join("big.bin")).unwrap(), body);
-    ask(&pane, Request::Upload { id: 4, local, dir: "/docs".into() });
-    assert!(matches!(answer(&pane), Reply::Failed { id: Some(4), error } if error.contains("already exists")));
+    std::fs::write(&local, b"new").unwrap();
+    for (choice, expected) in [(Collision::Ask, None), (Collision::KeepBoth, Some("big (1).bin")), (Collision::Overwrite, Some("big.bin"))] {
+        ask(&pane, Request::Upload { id: 4, local: local.clone(), dir: "/docs".into(), choice });
+        if let Some(name) = expected {
+            assert_eq!(answer(&pane), Reply::Uploaded { id: 4, remote: format!("/docs/{name}") });
+            assert_eq!(std::fs::read(remote.join("docs").join(name)).unwrap(), b"new");
+        } else {
+            assert_eq!(answer(&pane), Reply::UploadCollision { id: 4, remote: "/docs/big.bin".into(), replaceable: true });
+        }
+        if choice != Collision::Overwrite { assert_eq!(std::fs::read(remote.join("docs/big.bin")).unwrap(), body); }
+    }
 
     ask(&pane, Request::Mkdir { path: "/new".into() });
     assert_eq!(answer(&pane), Reply::Changed { dir: "/".into() });
@@ -232,6 +243,30 @@ fn a_server_without_sftp_reports_it_once_asked() {
     assert!(matches!(answer(&pane), Reply::NavigationFailed { id: 11, error } if error.contains("SFTP")));
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "requires the Windows application and an explicit capture path"]
+fn capture_upload_collision_on_a_local_server() {
+    let exe = std::env::var_os("ASTER_SSH_CAPTURE_EXE").unwrap();
+    let shot = PathBuf::from(std::env::var_os("ASTER_CAPTURE").unwrap());
+    let scratch = shot.parent().unwrap().join("A2");
+    let remote = scratch.join("remote");
+    let config = scratch.join("Aster");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&remote).unwrap();
+    let name = "settings.txt";
+    let local = scratch.join(name);
+    std::fs::write(&local, b"local").unwrap();
+    std::fs::write(remote.join(name), b"remote").unwrap();
+    let (port, _) = serve_files(Some(remote));
+    std::fs::write(config.join("config.toml"), format!("[appearance]\nlanguage = 'ru'\n[ssh]\nverify-host-keys = false\nremember-passwords = false\n[[profiles]]\nid = 'custom:capture'\nname = 'SFTP'\nssh = 'ann@127.0.0.1:{port}'\n[profiles.ssh-options]\nauth = 'password'\nreuse-session = false\n")).unwrap();
+    let keys = format!(";Wait;Wait;'secret;Enter;Wait;Ctrl+Shift+O;Wait;Ctrl+U;'{};Enter;Wait", local.display());
+    let exit = std::process::Command::new(exe).env("APPDATA", &scratch).env("USERPROFILE", &scratch)
+        .env("ASTER_CAPTURE_KEYS", keys).env("ASTER_CAPTURE_MS", "10500").env("ASTER_CAPTURE_SIZE", "1100,700")
+        .args(["profile", "SFTP"]).status().unwrap();
+    assert!(exit.success() && shot.is_file());
+}
+
 #[test]
 fn a_file_edited_locally_is_uploaded_after_each_save_until_editing_stops() {
     let remote = temp_ssh_dir();
@@ -256,6 +291,29 @@ fn a_file_edited_locally_is_uploaded_after_each_save_until_editing_stops() {
     assert_eq!(answer(&pane), Reply::Failed { id: Some(9), error: "cancelled".into() });
     std::fs::write(&local, "a=5").unwrap();
     assert_eq!(std::fs::read_to_string(remote.join("conf.ini")).unwrap(), "a=4", "nothing is uploaded after editing stops");
+}
+
+#[test]
+fn publish_preserves_the_original_on_failed_write_or_install_and_cleans_up() {
+    let local = temp_ssh_dir().join("changed");
+    std::fs::write(&local, b"replacement").unwrap();
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        for fault in [PublishFault::Write, PublishFault::Install, PublishFault::Overwrite] {
+            let remote = temp_ssh_dir();
+            std::fs::write(remote.join("conf"), b"original").unwrap();
+            let mut fs = Fs::new(remote.clone());
+            fs.publish_fault = Some(fault);
+            let (client, server) = tokio::io::duplex(65536);
+            let task = tokio::spawn(russh_sftp::server::run(server, fs));
+            let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
+            let result = files.put(&local, "/conf").await;
+            let success = fault == PublishFault::Overwrite;
+            assert_eq!(std::fs::read(remote.join("conf")).unwrap(), if success { &b"replacement"[..] } else { &b"original"[..] });
+            assert_eq!(result.is_ok(), success, "{result:?}");
+            assert_eq!(std::fs::read_dir(remote).unwrap().count(), 1);
+            task.abort();
+        }
+    });
 }
 
 #[test]
@@ -294,10 +352,10 @@ fn folders_download_upload_and_delete_with_their_contents() {
     assert_eq!(answer(&pane), Reply::Downloaded { id: 1, local: downloads.join("site") });
     assert_eq!(std::fs::read_to_string(downloads.join("site").join("css").join("a.css")).unwrap(), "body{}");
 
-    ask(&pane, Request::Upload { id: 2, local: downloads.join("site"), dir: "/backup".into() });
+    ask(&pane, Request::Upload { id: 2, local: downloads.join("site"), dir: "/backup".into(), choice: Collision::Ask });
     assert!(matches!(answer(&pane), Reply::Failed { id: Some(2), .. }), "the target folder must exist");
     std::fs::create_dir(remote.join("backup")).unwrap();
-    ask(&pane, Request::Upload { id: 3, local: downloads.join("site"), dir: "/backup".into() });
+    ask(&pane, Request::Upload { id: 3, local: downloads.join("site"), dir: "/backup".into(), choice: Collision::Ask });
     assert_eq!(answer(&pane), Reply::Uploaded { id: 3, remote: "/backup/site".into() });
     assert_eq!(std::fs::read_to_string(remote.join("backup").join("site").join("index.html")).unwrap(), "<h1>hi</h1>");
 

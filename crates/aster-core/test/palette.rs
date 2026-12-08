@@ -178,7 +178,7 @@ fn bracketed_snippet_input_preserves_lines_without_a_final_enter_or_control_byte
     a.overlay.as_mut().unwrap().set_query("Script");
     a.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
     a.on_event(Event::Char('\r'));
-    assert_eq!(a.panes[&a.focused_pane().unwrap()].queued, b"\x1b[200~one\rtwo\x1b[201~");
+    assert_eq!(a.panes[&a.focused_pane().unwrap()].queued, b"\x1b[200~one\rtwo \x1b[201~");
 }
 
 #[test]

@@ -120,7 +120,7 @@ impl Graphics {
     }
 }
 
-fn base64(bytes: &[u8], cancel: &AtomicBool) -> Option<Vec<u8>> {
+pub(crate) fn base64(bytes: &[u8], cancel: &AtomicBool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len()/4*3);
     let (mut value, mut bits, mut padding) = (0u16, 0, 0);
     for (i,&b) in bytes.iter().enumerate() {

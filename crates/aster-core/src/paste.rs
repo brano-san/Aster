@@ -11,6 +11,7 @@ pub const PREVIEW_LINES: usize = 8;
 pub(crate) enum PasteReason {
     Multiline,
     Large,
+    Controls,
     Clipboard,
 }
 
@@ -68,6 +69,7 @@ impl PasteConfirm {
         match self.reason {
             PasteReason::Multiline => tn("Paste {n} line?|Paste {n} lines?", self.line_count as u64),
             PasteReason::Large => t("Paste a large amount of text?").to_owned(),
+            PasteReason::Controls => t("The text contains control characters").to_owned(),
             PasteReason::Clipboard => tf("{pane} wants to write to the clipboard", &[("pane", self.source.as_ref().map_or("", |(_, name)| name.as_str()))]),
         }
     }
@@ -183,6 +185,7 @@ impl App {
     }
 
     pub(crate) fn needs_paste_warning(&self, text: &str, mode: TermMode) -> Option<PasteReason> {
+        if text.chars().any(crate::keys::paste_control) { return Some(PasteReason::Controls); }
         let terminal = &self.config.terminal;
         let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
         let lines = if terminal.warn_on_multiline_paste && !bracketed { line_count(text) } else { 0 };

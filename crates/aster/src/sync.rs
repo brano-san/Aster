@@ -203,9 +203,12 @@ fn seconds(time: SystemTime) -> u64 {
 }
 
 fn machine_name() -> String {
+    local_hostname().unwrap_or_else(|| "Aster".into())
+}
+
+pub(crate) fn local_hostname() -> Option<String> {
     ["COMPUTERNAME", "HOSTNAME"].into_iter().find_map(|key| std::env::var(key).ok().filter(|v| sync::valid_name(v)))
         .or_else(|| fs::read_to_string("/etc/hostname").ok().map(|v| v.trim().into()).filter(|v: &String| sync::valid_name(v)))
-        .unwrap_or_else(|| "Aster".into())
 }
 
 fn git<I, S>(dir: &Path, operation: &'static str, args: I) -> Result<Output, Issue>

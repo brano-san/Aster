@@ -64,3 +64,15 @@ fn link_cache_follows_terminal_changes() {
     other.lock().feed(b"https://c.example/z");
     assert_eq!(cache.link(1, &other, false, 0, 3).map(|l| l.target), Some("https://c.example/z".to_owned()));
 }
+
+#[test]
+fn explicit_link_wins_over_detected_url_and_groups_separate_rows() {
+    let terminal: Shared = Arc::new(FairMutex::new(Terminal::new(Size::new(40, 4), Default::default(), Arc::new(|_| {}))));
+    terminal.lock().feed(b"\x1b]8;id=first;https://target.test\x07https://label.test\x1b]8;;\x07\r\n.\x1b]8;id=first;https://target.test\x07two\x1b]8;;\x07.\r\n\x1b]8;id=other;https://target.test\x07third");
+    let mut cache = LinkCache::default();
+    let link = cache.link(1, &terminal, false, 0, 5).unwrap();
+    assert_eq!(link.target, "https://target.test");
+    assert_eq!(link.segments, [(0, 0, 18), (1, 1, 4)]);
+    assert_eq!(cache.link(1, &terminal, false, 1, 3), Some(link));
+    assert!(cache.link(1, &terminal, false, 1, 4).is_none());
+}

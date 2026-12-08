@@ -22,6 +22,7 @@ pub struct Menu {
     pub(crate) snippet: Option<String>,
     pub(crate) opened_at: Instant,
     pub(crate) process_request: Option<(u64, u32)>,
+    pub(crate) link: Option<crate::app::HoverLink>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -133,7 +134,7 @@ impl App {
     fn open_menu(&mut self, entries: Vec<Entry>, x: f32, y: f32) {
         self.overlay = None;
         self.commit_rename();
-        self.menu = Some(Menu { entries, at: (x, y), selected: None, profile: None, snippet: None, workspace: None, process_request: None, opened_at: self.clock() });
+        self.menu = Some(Menu { entries, at: (x, y), selected: None, profile: None, snippet: None, workspace: None, process_request: None, link: None, opened_at: self.clock() });
         self.set_cursor(CursorIcon::Default);
         self.hover_state.menu = Default::default();
         self.dirty = true;
@@ -210,7 +211,13 @@ impl App {
     }
 
     pub(crate) fn open_terminal_menu(&mut self, x: f32, y: f32) {
-        self.open_menu(self.terminal_menu_entries(), x, y);
+        let link = self.link_at(x, y);
+        let mut entries = self.terminal_menu_entries();
+        if link.is_some() {
+            entries.splice(0..0, [item("Open link", Action::OpenLink, true), item("Copy link", Action::CopyLink, true), Entry::Separator]);
+        }
+        self.open_menu(entries, x, y);
+        self.menu.as_mut().unwrap().link = link;
     }
 
     pub(crate) fn terminal_menu_entries(&self) -> Vec<Entry> {
@@ -288,7 +295,12 @@ impl App {
         let workspace = self.menu.as_mut().and_then(|m| m.workspace.take());
         let snippet = self.menu.as_mut().and_then(|m| m.snippet.take());
         let profile = self.menu.as_mut().and_then(|m| m.profile.take());
+        let link = self.menu.as_mut().and_then(|m| m.link.take());
         self.close_menu();
+        if matches!(action, Action::OpenLink | Action::CopyLink) {
+            if let Some(link) = link { self.use_link(link, action == Action::CopyLink); }
+            return;
+        }
         if let Some(workspace) = workspace { self.workspace_action(workspace, action); }
         else if let Some(snippet) = snippet { self.snippet_menu_action(snippet, action); }
         else if let Some(profile) = profile { self.run_sidebar_profile(&profile, action); } else { self.run(action); }

@@ -402,6 +402,7 @@ impl Drop for AttachedPty {
 struct PtyHandle(Arc<AttachedPty>);
 
 impl Pty for PtyHandle {
+    fn repaints_on_resize(&self) -> bool { true }
     fn resize(&self, cols: u16, rows: u16) { self.0.signal.resize(cols, rows, false); }
     fn force_resize(&self, cols: u16, rows: u16) { self.0.signal.resize(cols, rows, true); }
     fn kill(&self) { self.0.signal.stop(); }

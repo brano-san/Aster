@@ -1,5 +1,5 @@
 use aster_gfx::render::Color;
-use aster_vt::{Palette, Rgb};
+use aster_vt::{luminance, Palette, Rgb};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
@@ -34,19 +34,6 @@ pub fn color(c: Rgb) -> Color {
 pub(crate) fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
     Rgb { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b) }
-}
-
-fn luminance(c: Rgb) -> f32 {
-    static LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    let ch = LINEAR.get_or_init(|| std::array::from_fn(|v| {
-        let v = v as f32 / 255.0;
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    }));
-    0.2126 * ch[c.r as usize] + 0.7152 * ch[c.g as usize] + 0.0722 * ch[c.b as usize]
 }
 
 fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {

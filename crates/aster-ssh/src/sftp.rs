@@ -3,7 +3,7 @@ use aster_proto::download::Collision;
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::{error::Error as SftpError, fs::File as SftpFile};
 use russh_sftp::protocol::{OpenFlags, StatusCode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ pub enum Request {
     OpenLink { id: u64, path: String },
     Download { id: u64, remote: String, dir: PathBuf, choice: Collision },
     View { remote: String, preview: bool, target: Option<u64> },
-    Upload { id: u64, local: PathBuf, dir: String },
+    Upload { id: u64, local: PathBuf, dir: String, choice: Collision },
     Mkdir { path: String },
     Remove { path: String, dir: bool },
     Rename { from: String, to: String },
@@ -52,6 +52,7 @@ pub enum Reply {
     Progress { id: u64, done: u64, total: u64 },
     Downloaded { id: u64, local: PathBuf },
     Collision { id: u64, local: PathBuf, replaceable: bool },
+    UploadCollision { id: u64, remote: String, replaceable: bool },
     Viewed { remote: String, preview: bool, target: Option<u64>, result: Result<Vec<u8>, ViewError> },
     Uploaded { id: u64, remote: String },
     Changed { dir: String },
@@ -110,14 +111,16 @@ pub fn unique(dir: &Path, name: &str) -> PathBuf {
     if first.symlink_metadata().is_err() {
         return first;
     }
-    let (stem, ext) = match name.rfind('.').filter(|&i| i > 0) {
-        Some(i) => (&name[..i], &name[i..]),
-        None => (name, ""),
-    };
     (1..)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .map(|n| dir.join(numbered_name(name, n)))
         .find(|p| p.symlink_metadata().is_err())
         .unwrap_or(first)
+}
+
+pub(super) fn numbered_name(name: &str, index: u64) -> String {
+    if index == 0 { return name.to_owned(); }
+    let (stem, ext) = name.rfind('.').filter(|&i| i > 0).map_or((name, ""), |i| name.split_at(i));
+    format!("{stem} ({index}){ext}")
 }
 
 pub(super) async fn exclusive_upload(session: &SftpSession, path: &str) -> Result<SftpFile, String> {
@@ -187,11 +190,27 @@ pub struct Files {
     session: Arc<SftpSession>,
     replies: Sender<Reply>,
     running: Arc<Mutex<HashMap<u64, Arc<Notify>>>>,
+    writing: Arc<Mutex<HashSet<String>>>,
+}
+
+struct Writing<'a> {
+    paths: &'a Mutex<HashSet<String>>,
+    path: &'a str,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) { self.paths.lock().unwrap_or_else(|e| e.into_inner()).remove(self.path); }
 }
 
 impl Files {
     pub fn new(session: SftpSession, replies: Sender<Reply>) -> Self {
-        Self { session: Arc::new(session), replies, running: Arc::default() }
+        Self { session: Arc::new(session), replies, running: Arc::default(), writing: Arc::default() }
+    }
+
+    fn reserve_write<'a>(&'a self, path: &'a str) -> Option<Writing<'a>> {
+        if self.writing.lock().unwrap_or_else(|e| e.into_inner()).insert(path.into()) {
+            Some(Writing { paths: &self.writing, path })
+        } else { None }
     }
 
     pub fn handle(&self, request: Request) {
@@ -307,7 +326,7 @@ impl Files {
                 }
                 self.download(*id, remote, dir, cancel, *choice).await
             }
-            Request::Upload { id, local, dir } => self.upload(*id, local, dir, cancel).await,
+            Request::Upload { id, local, dir, choice } => self.upload(*id, local, dir, cancel, *choice).await,
             Request::Edit { id, remote, dir } => self.edit(*id, remote, dir, cancel).await,
             Request::Cancel { .. } => Err("nothing to cancel".into()),
         }
@@ -325,6 +344,9 @@ impl Files {
     }
 
     async fn edit(&self, id: u64, remote: &str, dir: &Path, cancel: &Notify) -> Result<Reply, String> {
+        let destination = if self.session.symlink_metadata(remote).await.map_err(|e| format!("{remote}: {e}"))?.is_symlink() {
+            self.session.canonicalize(remote).await.map_err(|e| format!("{remote}: {e}"))?
+        } else { remote.to_owned() };
         let Reply::Downloaded { local, .. } = self.download(id, remote, &dir.join(id.to_string()), cancel, Collision::KeepBoth).await? else {
             return Err("download failed".into());
         };
@@ -350,18 +372,18 @@ impl Files {
             if edit_stamp(&local).await?.as_ref() != Some(&now) {
                 continue;
             }
-            self.put(&local, remote).await?;
+            self.put(&local, &destination).await?;
             saved = now;
             let _ = self.replies.send(Reply::Saved { id, remote: remote.to_owned() });
         }
     }
 
     async fn put(&self, local: &Path, remote: &str) -> Result<(), String> {
+        let _reservation = self.reserve_write(remote).ok_or_else(|| format!("{remote}: upload in progress"))?;
         let mut source = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
-        let mut target = self.session.create(remote.to_owned()).await.map_err(|e| format!("{remote}: {e}"))?;
-        tokio::io::copy(&mut source, &mut target).await.map_err(|e| format!("{remote}: {e}"))?;
-        target.shutdown().await.map_err(|e| e.to_string())?;
-        Ok(())
+        crate::sftp_publish::publish(&self.session, remote, async |target| {
+            tokio::io::copy(&mut source, target).await.map(|_| ()).map_err(|e| format!("{remote}: {e}"))
+        }).await
     }
 
     async fn download(&self, id: u64, remote: &str, dir: &Path, cancel: &Notify, choice: Collision) -> Result<Reply, String> {
@@ -381,33 +403,61 @@ impl Files {
         Ok(Reply::Downloaded { id, local })
     }
 
-    async fn upload(&self, id: u64, local: &Path, dir: &str, cancel: &Notify) -> Result<Reply, String> {
+    async fn upload(&self, id: u64, local: &Path, dir: &str, cancel: &Notify, choice: Collision) -> Result<Reply, String> {
         let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or("not a file")?;
         let meta = std::fs::metadata(local).map_err(|e| format!("{}: {e}", local.display()))?;
-        if meta.is_dir() {
-            let mut progress = self.progress(id);
-            let remote = crate::sftp_tree::upload_with_cancel(&self.session, local, dir, &mut progress, Some(cancel)).await?;
-            return Ok(Reply::Uploaded { id, remote });
-        }
-        if !meta.is_file() {
+        if !meta.is_file() && !meta.is_dir() {
             return Err(format!("{name} is not a regular file"));
         }
-        let remote = join(dir, &name);
-        let mut source = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
-        let mut target = exclusive_upload(&self.session, &remote).await?;
+        for index in 0.. {
+            let remote = join(dir, &numbered_name(&name, index));
+            let Some(reservation) = self.reserve_write(&remote) else {
+                if choice == Collision::KeepBoth { continue; }
+                return Ok(Reply::UploadCollision { id, remote, replaceable: false });
+            };
+            let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+            let opened = if meta.is_dir() {
+                self.session.create_dir(&remote).await.map(|()| None)
+            } else {
+                self.session.open_with_flags(&remote, flags).await.map(Some)
+            };
+            match opened {
+                Ok(None) => crate::sftp_tree::upload_reserved(&self.session, local, &remote, &mut self.progress(id), cancel).await?,
+                Ok(Some(target)) => self.upload_new_file(id, local, &remote, target, meta.len(), cancel).await?,
+                Err(e) => {
+                    let old = self.session.symlink_metadata(&remote).await.map_err(|_| format!("{remote}: {e}"))?;
+                    if choice == Collision::KeepBoth { continue; }
+                    let replaceable = meta.is_file() && old.is_regular() && !old.is_symlink();
+                    if !replaceable || choice != Collision::Overwrite {
+                        return Ok(Reply::UploadCollision { id, remote: remote.clone(), replaceable });
+                    }
+                    let mut source = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
+                    crate::sftp_publish::publish(&self.session, &remote, async |target| {
+                        until_cancelled(cancel, self.copy(id, &mut source, target, meta.len())).await
+                    }).await?;
+                }
+            }
+            drop(reservation);
+            return Ok(Reply::Uploaded { id, remote });
+        }
+        unreachable!()
+    }
+
+    async fn upload_new_file(&self, id: u64, local: &Path, remote: &str, mut target: SftpFile, total: u64, cancel: &Notify) -> Result<(), String> {
         let result = until_cancelled(cancel, async {
-            self.copy(id, &mut source, &mut target, meta.len()).await?;
+            let mut source = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
+            self.copy(id, &mut source, &mut target, total).await?;
             target.shutdown().await.map_err(|e| e.to_string())
         }).await;
         if let Err(e) = result {
             let _ = target.shutdown().await;
             drop(target);
-            if let Err(cleanup) = self.session.remove_file(&remote).await {
+            if let Err(cleanup) = self.session.remove_file(remote).await {
                 if !file_is_missing(&cleanup) { return Err(format!("{e}; {remote}: cleanup failed: {cleanup}")); }
             }
             return Err(e);
         }
-        Ok(Reply::Uploaded { id, remote })
+        Ok(())
     }
 
     async fn copy<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(&self, id: u64, from: &mut R, to: &mut W, total: u64) -> Result<(), String> {

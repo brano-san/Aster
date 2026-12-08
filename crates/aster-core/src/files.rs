@@ -23,7 +23,7 @@ pub enum FileRequest {
     OpenLink { id: u64, path: String },
     Download { id: u64, remote: String, choice: Collision },
     View { remote: String, preview: bool, target: Option<PaneId> },
-    Upload { id: u64, local: PathBuf, dir: String },
+    Upload { id: u64, local: PathBuf, dir: String, choice: Collision },
     Mkdir(String),
     Remove { path: String, dir: bool },
     Rename { from: String, to: String },
@@ -39,7 +39,7 @@ pub enum FileReply {
     NavigationFailed { id: u64, error: String },
     Progress { id: u64, done: u64, total: u64 },
     Downloaded { id: u64, local: PathBuf },
-    Collision { id: u64, local: PathBuf, replaceable: bool },
+    Collision { id: u64, path: String, replaceable: bool },
     Viewed { remote: String, target: Option<PaneId>, result: Result<std::sync::Arc<crate::file_viewer::Document>, String> },
     Uploaded { id: u64, remote: String },
     Changed { dir: String },
@@ -84,8 +84,8 @@ pub struct Transfer {
     sample_bytes: u64,
     cancel_pending: bool,
     batch: Option<u64>,
-    download: Option<String>,
-    conflict: Option<(PathBuf, bool)>,
+    retry: Option<FileRequest>,
+    conflict: Option<(String, bool)>,
     choice: Collision,
 }
 
@@ -568,7 +568,7 @@ impl App {
     fn transfer_action(&mut self, id: u64) {
         let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) else { return };
         if t.conflict.is_some() {
-            self.resolve_download(id, Collision::Skip);
+            self.resolve_transfer_conflict(id, Collision::Skip);
             return;
         }
         if t.active() {
@@ -673,11 +673,19 @@ impl App {
     }
 
     pub(crate) fn upload(&mut self, local: PathBuf) {
+        self.start_upload(local, None);
+    }
+
+    fn start_upload(&mut self, local: PathBuf, batch: Option<u64>) {
         let Some(page) = self.files.as_ref().filter(|page| !page.path.is_empty()) else { return };
         let (pane, dir) = (page.pane, page.path.clone());
         let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| local.display().to_string());
         let id = self.new_transfer(pane, name, true, false, Some(local.clone()));
-        self.request(pane, FileRequest::Upload { id, local, dir });
+        let request = FileRequest::Upload { id, local, dir, choice: Collision::Ask };
+        let transfer = self.transfers.last_mut().unwrap();
+        transfer.batch = batch;
+        transfer.retry = Some(request.clone());
+        self.request(pane, request);
     }
 
     pub(crate) fn copy_remote_paths(&mut self) {
@@ -733,11 +741,12 @@ impl App {
         let id = self.new_transfer(pane, name, false, false, None);
         let transfer = self.transfers.last_mut().unwrap();
         transfer.batch = batch;
-        transfer.download = Some(remote.clone());
-        self.request(pane, FileRequest::Download { id, remote, choice: Collision::Ask });
+        let request = FileRequest::Download { id, remote, choice: Collision::Ask };
+        transfer.retry = Some(request.clone());
+        self.request(pane, request);
     }
 
-    pub(crate) fn show_download_conflict(&mut self) {
+    pub(crate) fn show_transfer_conflict(&mut self) {
         use crate::i18n::{t, tf};
         use crate::overlay::{Overlay, OverlayKind, Pick};
         if self.overlay.is_some() || self.close_confirm.is_some() || self.paste_confirm.is_some() { return; }
@@ -745,22 +754,26 @@ impl App {
             let (id, choice) = (transfer.id, transfer.choice);
             let (path, replaceable) = transfer.conflict.as_ref().unwrap();
             if choice != Collision::Ask && (choice != Collision::Overwrite || *replaceable) {
-                self.resolve_download(id, choice);
+                self.resolve_transfer_conflict(id, choice);
                 continue;
             }
             let pick = |label: &str, value: &str| Pick { label: label.to_owned(), value: value.to_owned(), ..Pick::default() };
             let mut rows = vec![pick(t("Keep both"), "keep"), pick(t("Skip"), "skip")];
             if *replaceable { rows.push(pick(t("Overwrite"), "overwrite")); }
             if transfer.batch.is_some() { rows.push(Pick { badge: "☐".into(), ..pick(t("Apply to all"), "all") }); }
-            let mut overlay = Overlay::new(OverlayKind::DownloadCollision(id), rows).opened(self.clock());
-            overlay.question = Some(tf("Download target exists: {path}", &[("path", &path.display().to_string())]));
+            let mut overlay = Overlay::new(OverlayKind::TransferCollision(id), rows).opened(self.clock());
+            overlay.question = Some(if transfer.upload {
+                tf("Upload target exists: {path}", &[("path", path)])
+            } else {
+                tf("Download target exists: {path}", &[("path", path)])
+            });
             self.overlay = Some(overlay);
             self.dirty = true;
             return;
         }
     }
 
-    pub(crate) fn choose_download_conflict(&mut self, id: u64, value: &str) {
+    pub(crate) fn choose_transfer_conflict(&mut self, id: u64, value: &str) {
         if value == "all" {
             if let Some(row) = self.overlay.as_mut().and_then(|o| o.items.iter_mut().find(|p| p.value == "all")) {
                 row.badge = if row.badge == "☐" { "☑" } else { "☐" }.into();
@@ -774,19 +787,23 @@ impl App {
         if let Some(batch) = self.transfers.iter().find(|t| t.id == id).and_then(|t| t.batch).filter(|_| apply) {
             for transfer in self.transfers.iter_mut().filter(|t| t.batch == Some(batch)) { transfer.choice = choice; }
         }
-        self.resolve_download(id, choice);
-        self.show_download_conflict();
+        self.resolve_transfer_conflict(id, choice);
+        self.show_transfer_conflict();
         self.dirty = true;
     }
 
-    fn resolve_download(&mut self, id: u64, choice: Collision) {
+    fn resolve_transfer_conflict(&mut self, id: u64, choice: Collision) {
         let Some(t) = self.transfers.iter_mut().find(|t| t.id == id && t.active()) else { return };
         if t.conflict.take().is_none() { return; }
         if choice == Collision::Skip {
             t.state = TransferState::Done(crate::i18n::t("Skipped").into());
-        } else if let Some(remote) = t.download.clone() {
+        } else if let Some(mut request) = t.retry.clone() {
+            match &mut request {
+                FileRequest::Download { choice: retry, .. } | FileRequest::Upload { choice: retry, .. } => *retry = choice,
+                _ => return,
+            }
             let pane = t.pane;
-            self.request(pane, FileRequest::Download { id, remote, choice });
+            self.request(pane, request);
         }
     }
 
@@ -800,7 +817,7 @@ impl App {
     fn new_transfer(&mut self, pane: PaneId, name: String, upload: bool, edit: bool, local: Option<PathBuf>) -> u64 {
         let id = self.next_id();
         let host = self.panes.get(&pane).and_then(|p| p.profile.ssh.clone()).unwrap_or_default();
-        self.transfers.push(Transfer { id, pane, name, upload, edit, done: 0, total: 0, state: TransferState::Running, local, host, bytes_per_second: 0, sample_at: self.clock(), sample_bytes: 0, cancel_pending: false, batch: None, download: None, conflict: None, choice: Collision::Ask });
+        self.transfers.push(Transfer { id, pane, name, upload, edit, done: 0, total: 0, state: TransferState::Running, local, host, bytes_per_second: 0, sample_at: self.clock(), sample_bytes: 0, cancel_pending: false, batch: None, retry: None, conflict: None, choice: Collision::Ask });
         self.dirty = true;
         id
     }
@@ -885,13 +902,13 @@ impl App {
                     t.progress(done, total, now);
                 }
             }
-            FileReply::Collision { id, local, replaceable } => {
+            FileReply::Collision { id, path, replaceable } => {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.pane == pane && t.id == id && t.active()) {
                     if t.cancel_pending {
                         t.state = TransferState::Done(crate::i18n::t("Skipped").into());
-                    } else { t.conflict = Some((local, replaceable)); }
+                    } else { t.conflict = Some((path, replaceable)); }
                 }
-                self.show_download_conflict();
+                self.show_transfer_conflict();
             }
             FileReply::Downloaded { id, local } => {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
@@ -1191,8 +1208,9 @@ impl App {
     }
 
     pub(crate) fn files_dropped(&mut self, paths: Vec<String>) {
+        let batch = (paths.len() > 1).then(|| self.next_id());
         for p in paths {
-            self.upload(PathBuf::from(p));
+            self.start_upload(PathBuf::from(p), batch);
         }
     }
 }

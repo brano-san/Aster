@@ -1,4 +1,4 @@
-use aster_core::notifications::Notification;
+use aster_core::notifications::{Notification, Target};
 use windows::core::{HSTRING, IInspectable};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
@@ -29,14 +29,24 @@ fn xml_text(text: &str) -> String {
     escaped
 }
 
-pub(crate) fn toast(notification: &Notification, clicked: impl Fn() + Send + 'static) -> windows::core::Result<Option<ToastNotification>> {
+fn app_id() -> windows::core::Result<Option<HSTRING>> {
     let Ok(raw_id) = (unsafe { GetCurrentProcessExplicitAppUserModelID() }) else { return Ok(None) };
     let id = unsafe { HSTRING::from_wide(raw_id.as_wide()) };
     unsafe { CoTaskMemFree(Some(raw_id.0.cast())) };
-    if id.is_empty() {
-        return Ok(None);
-    }
+    Ok((!id.is_empty()).then_some(id))
+}
 
+fn group() -> HSTRING { HSTRING::from(format!("aster-{:x}", std::process::id())) }
+
+pub(crate) fn withdraw(ticket: u64) -> windows::core::Result<()> {
+    let Some(id) = app_id()? else { return Ok(()) };
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
+    let _apartment = Apartment;
+    ToastNotificationManager::History()?.RemoveGroupedTagWithId(&HSTRING::from(format!("{ticket:x}")), &group(), &id)
+}
+
+pub(crate) fn toast(notification: &Notification, clicked: impl Fn() + Send + 'static) -> windows::core::Result<Option<ToastNotification>> {
+    let Some(id) = app_id()? else { return Ok(None) };
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
     let _apartment = Apartment;
     let doc = XmlDocument::new()?;
@@ -44,11 +54,20 @@ pub(crate) fn toast(notification: &Notification, clicked: impl Fn() + Send + 'st
     let body = xml_text(&notification.body);
     doc.LoadXml(&HSTRING::from(format!("<toast><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text></binding></visual></toast>")))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
+    if let Target::Program { ticket, .. } = notification.target {
+        toast.SetTag(&HSTRING::from(format!("{ticket:x}")))?;
+        toast.SetGroup(&group())?;
+    }
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
         clicked();
         Ok(())
     }))?;
-    ToastNotificationManager::CreateToastNotifierWithId(&id)?.Show(&toast)?;
+    if !notification.is_withdrawn() {
+        ToastNotificationManager::CreateToastNotifierWithId(&id)?.Show(&toast)?;
+        if notification.is_withdrawn() {
+            if let Target::Program { ticket, .. } = notification.target { withdraw(ticket)?; }
+        }
+    }
     Ok(Some(toast))
 }
 

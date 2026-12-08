@@ -62,11 +62,11 @@ fn preview_and_batch_collision_choices_follow_the_file_selection() {
     a.download_selected();
     let requests_sent = requests(&mut a);
     let [FileRequest::Download { id: a_id, .. }, FileRequest::Download { id: b_id, .. }] = requests_sent.as_slice() else { panic!("{requests_sent:?}") };
-    a.files_reply(pane, FileReply::Collision { id: *a_id, local: "notes.txt".into(), replaceable: true });
-    a.choose_download_conflict(*a_id, "all");
-    a.choose_download_conflict(*a_id, "overwrite");
+    a.files_reply(pane, FileReply::Collision { id: *a_id, path: "notes.txt".into(), replaceable: true });
+    a.choose_transfer_conflict(*a_id, "all");
+    a.choose_transfer_conflict(*a_id, "overwrite");
     assert!(matches!(requests(&mut a).as_slice(), [FileRequest::Download { choice: Collision::Overwrite, .. }]));
-    a.files_reply(pane, FileReply::Collision { id: *b_id, local: "photo.jpg".into(), replaceable: false });
+    a.files_reply(pane, FileReply::Collision { id: *b_id, path: "photo.jpg".into(), replaceable: false });
     assert!(a.overlay.as_ref().is_some_and(|o| o.items.iter().all(|p| p.value != "overwrite")));
     a.close_overlay();
     assert!(requests(&mut a).is_empty());
@@ -335,6 +335,27 @@ fn dropped_files_upload_into_the_open_folder() {
     let FileRequest::Upload { id, .. } = reqs[0] else { unreachable!() };
     a.files_reply(pane, FileReply::Uploaded { id, remote: "/srv/a.zip".into() });
     assert_eq!(list_request(&mut a).1, ["/srv"], "the folder refreshes after an upload");
+}
+
+#[test]
+fn upload_conflicts_apply_the_choice_to_the_original_batch_and_folder() {
+    let (mut a, pane) = ssh_app();
+    a.run(Action::OpenFiles);
+    listed(&mut a, pane, "/srv");
+    a.take_effects();
+    a.files_dropped(vec!["a.txt".into(), "b.txt".into()]);
+    let sent = requests(&mut a);
+    a.close_files();
+    for (index, request) in sent.iter().enumerate() {
+        let FileRequest::Upload { id, local, .. } = request else { panic!("{request:?}") };
+        a.files_reply(pane, FileReply::Collision { id: *id, path: format!("/srv/{}", local.display()), replaceable: true });
+        if index == 0 {
+            assert!(a.overlay.as_ref().unwrap().items.iter().any(|row| row.value == "all"));
+            a.choose_transfer_conflict(*id, "all");
+            a.choose_transfer_conflict(*id, "keep");
+        }
+        assert_eq!(requests(&mut a), [FileRequest::Upload { id: *id, local: local.clone(), dir: "/srv".into(), choice: Collision::KeepBoth }]);
+    }
 }
 
 #[test]

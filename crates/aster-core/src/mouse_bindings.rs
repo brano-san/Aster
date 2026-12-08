@@ -1,4 +1,4 @@
-use crate::input::{Key, MouseButton};
+use crate::input::{Key, Mods, MouseButton};
 use crate::keymap::{parse_binding, Action, Chord};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, HashSet};
@@ -128,6 +128,24 @@ fn selection(action: &Action) -> Option<aster_vt::SelectionType> {
 }
 
 impl crate::app::App {
+    pub(crate) fn click_input_cursor(&mut self, pane: crate::panes::PaneId, x: f32, y: f32) {
+        let Some((_, rect)) = self.pane_at(x, y).filter(|(id, _)| *id == pane) else { return };
+        let grid = crate::view::pane_inner_with(self.pane_terminal_rect(pane, rect), self.ui(), &self.config.terminal);
+        if !grid.contains(x, y) { return; }
+        let (row, column, side) = self.cell_at(pane, rect, x, y);
+        let Some(p) = self.panes.get(&pane).filter(|p| p.exited.is_none() && !p.profile.viewer) else { return };
+        let terminal = p.terminal.lock();
+        let Some(delta) = terminal.input_cursor_delta(terminal.viewport_point(row, column), side).filter(|delta| *delta != 0) else { return };
+        let mode = terminal.mode();
+        drop(terminal);
+        let key = if delta < 0 { Key::Left } else { Key::Right };
+        let details = crate::keyboard_protocol::KeyDetails::default();
+        let Some(mut press) = crate::keyboard_protocol::encode(key, Mods::NONE, mode, &details, false)
+            .or_else(|| crate::keys::encode_key(key, Mods::NONE, mode)) else { return };
+        if let Some(release) = crate::keyboard_protocol::encode(key, Mods::NONE, mode, &details, true) { press.bytes.extend(release.bytes); }
+        self.write(pane, press.bytes.repeat(delta.unsigned_abs()));
+    }
+
     pub(crate) fn pointer_binding_allowed(&self, chord: Chord, reporting: bool) -> bool {
         !reporting || chord.mods.shift || self.keymap.pointer_binding(chord).is_some_and(|(binding, action, _)| {
             self.config.hotkeys.overrides(action, binding)
@@ -156,7 +174,7 @@ impl crate::app::App {
         let point = terminal.viewport_point(row, col);
         terminal.start_selection(kind, point, side);
         drop(terminal);
-        self.drag = Drag::Select { pane: press.pane, button: press.button, open_link: false, scroll: None };
+        self.drag = Drag::Select { pane: press.pane, button: press.button, open_link: false, prompt_click: None, scroll: None };
         self.move_selection(press.pane, x, y);
         self.dirty = true;
     }

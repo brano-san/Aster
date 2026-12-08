@@ -413,6 +413,7 @@ impl Session {
         let Start { window, pane, downloads, exits, notes, flow, raw_output } = start;
         let wake = flow.wake.clone();
         let Spawned { pty, mut reader, mut writer, mut raw, wait } = spawned;
+        terminal.lock().set_transport_repaints(pty.repaints_on_resize());
         let (tx, rx) = unbounded::<Out>();
         let (pump_tx, pump_rx) = unbounded();
         let ctx = Ctx { window, pane, id, terminal, transfer: Arc::new(Mutex::new(Transfer::new(downloads))), writer: tx.clone(), pump: pump_tx, notes, flow: Arc::new(Mutex::new(flow)), raw_output };

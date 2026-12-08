@@ -19,6 +19,19 @@ const fn rgb(hex: u32) -> Rgb {
     Rgb { r: (hex >> 16) as u8, g: (hex >> 8) as u8, b: hex as u8 }
 }
 
+pub fn luminance(c: Rgb) -> f32 {
+    static LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let ch = LINEAR.get_or_init(|| std::array::from_fn(|v| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }));
+    0.2126 * ch[c.r as usize] + 0.7152 * ch[c.g as usize] + 0.0722 * ch[c.b as usize]
+}
+
 impl Palette {
     pub const DARK: Palette = Palette {
         foreground: rgb(0xcacaca),

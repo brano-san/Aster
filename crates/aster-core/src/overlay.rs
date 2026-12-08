@@ -10,7 +10,7 @@ pub enum OverlayKind {
     Commands,
     Parameters,
     MacroConfirm,
-    DownloadCollision(u64),
+    TransferCollision(u64),
     RenameSnippet,
     DeleteSnippet,
     TypeSecret(PaneId),
@@ -162,7 +162,7 @@ impl Overlay {
     pub fn placeholder(&self) -> &str {
         match self.kind {
             OverlayKind::HttpsConflict => t("The remote configuration changed"),
-            OverlayKind::ExtensionPermissions | OverlayKind::MacroConfirm | OverlayKind::DownloadCollision(_) | OverlayKind::DeleteSnippet => self.question.as_deref().unwrap_or_default(),
+            OverlayKind::ExtensionPermissions | OverlayKind::MacroConfirm | OverlayKind::TransferCollision(_) | OverlayKind::DeleteSnippet => self.question.as_deref().unwrap_or_default(),
             OverlayKind::Parameters => t("Parameter value"),
             OverlayKind::Commands => t("Type a command"),
             OverlayKind::TypeSecret(_) => t("Select a secret to type"),
@@ -315,7 +315,7 @@ impl Overlay {
     }
 
     pub(crate) fn accepts_input(&self) -> bool {
-        !matches!(self.kind, OverlayKind::CrashRecovery | OverlayKind::CrashReport | OverlayKind::KillSession | OverlayKind::SessionActions | OverlayKind::MacroConfirm | OverlayKind::DownloadCollision(_) | OverlayKind::DeleteSnippet)
+        !matches!(self.kind, OverlayKind::CrashRecovery | OverlayKind::CrashReport | OverlayKind::KillSession | OverlayKind::SessionActions | OverlayKind::MacroConfirm | OverlayKind::TransferCollision(_) | OverlayKind::DeleteSnippet)
     }
 
     pub fn insert(&mut self, text: &str) {

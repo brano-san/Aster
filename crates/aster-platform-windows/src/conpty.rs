@@ -45,6 +45,8 @@ impl Drop for Inner {
 struct ConPty(Arc<Inner>);
 
 impl Pty for ConPty {
+    fn repaints_on_resize(&self) -> bool { true }
+
     fn resize(&self, cols: u16, rows: u16) {
         if let Ok(p) = self.0.pcon.lock() {
             if let Some(pcon) = *p {

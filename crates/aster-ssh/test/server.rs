@@ -316,11 +316,15 @@ pub struct Fs {
     dirs: HashMap<String, bool>,
     files: HashMap<String, std::fs::File>,
     next: u64,
+    pub publish_fault: Option<PublishFault>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PublishFault { Overwrite, Install, Write }
 
 impl Fs {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0 }
+        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, publish_fault: None }
     }
 
     fn local(&self, path: &str) -> PathBuf {
@@ -428,6 +432,7 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn write(&mut self, id: u32, handle: String, offset: u64, data: Vec<u8>) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        if self.publish_fault == Some(PublishFault::Write) { return Err(Self::Error::Failure); }
         use std::io::{Seek, SeekFrom, Write};
         let file = self.files.get_mut(&handle).ok_or(russh_sftp::protocol::StatusCode::Failure)?;
         file.seek(SeekFrom::Start(offset)).map_err(code)?;
@@ -466,6 +471,8 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn rename(&mut self, id: u32, oldpath: String, newpath: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        if self.publish_fault.is_some() && self.local(&newpath).exists() { return Err(Self::Error::Failure); }
+        if self.publish_fault == Some(PublishFault::Install) && oldpath.contains(".aster-upload-") { return Err(Self::Error::Failure); }
         std::fs::rename(self.local(&oldpath), self.local(&newpath)).map_err(code)?;
         Ok(status(id))
     }

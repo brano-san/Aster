@@ -156,7 +156,7 @@ impl ProtectedOutput {
                 w.last = now;
                 w.newline |= byte == b'\n';
                 w.parser.feed(&[byte], |_, data| {
-                    w.prompt |= matches!(crate::osc::command_mark(data, false), Some(crate::osc::CommandMark::Prompt));
+                    w.prompt |= matches!(crate::osc::command_mark(data, false), Some(crate::osc::CommandMark::Prompt { .. }));
                 });
                 let alternate_exit = w.mode.feed(byte);
                 if w.prompt || alternate_exit { self.patterns.clear(); }

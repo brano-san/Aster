@@ -68,7 +68,7 @@ fn paste_normalizes_newlines_trims_and_brackets() {
     assert_eq!(paste_bytes("a\r\nb\nc", TermMode::empty(), false), b"a\rb\rc");
     assert_eq!(paste_bytes("  ls -la \n", TermMode::empty(), true), b"ls -la");
     assert_eq!(paste_bytes("a\nb\n", TermMode::empty(), true), b"a\rb", "multi-line text keeps its inner lines");
-    assert_eq!(paste_bytes("x\x1b[201~y", TermMode::BRACKETED_PASTE, false), b"\x1b[200~xy\x1b[201~");
+    assert_eq!(paste_bytes("x\x1b[201~y", TermMode::BRACKETED_PASTE, false), b"\x1b[200~x [201~y\x1b[201~");
 }
 
 #[test]

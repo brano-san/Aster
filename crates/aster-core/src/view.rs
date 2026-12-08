@@ -12,7 +12,7 @@ use crate::tab_motion::{StripFrame, TabGhost};
 use crate::theme::color;
 use aster_gfx::render::{Color, Rect};
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
-use aster_vt::{CursorShape, Flags, Rgb, Size};
+use aster_vt::{CursorShape, Flags, ProgramState, Rgb, Size};
 use std::time::Instant;
 
 pub use crate::tabs::{bare_chrome, chrome, Chrome, TabSlot, TAB_H};
@@ -114,6 +114,22 @@ fn spinner(dl: &mut aster_gfx::render::DrawList, area: Rect, phase: f32, scale: 
 fn draw_busy_spinner(dl: &mut aster_gfx::render::DrawList, busy: &mut Busy, area: Rect, scale: f32, ink: Color) {
     if area.w.min(area.h) >= 8.0 * scale {
         spinner(dl, area, busy.phase(), scale, ink);
+    }
+}
+
+fn draw_program_state(dl: &mut aster_gfx::render::DrawList, busy: &mut Busy, state: ProgramState, area: Rect, s: f32, accent: Color) {
+    let x = area.x + area.w * 0.5;
+    let y = area.y + area.h * 0.5;
+    let stroke = (1.7 * s).max(1.0);
+    match state {
+        ProgramState::Working => draw_busy_spinner(dl, busy, area, s, accent),
+        ProgramState::Waiting => dl.circle(Rect::new(x - 3.0*s, y - 3.0*s, 6.0*s, 6.0*s), Color::rgb(0xe0823d)),
+        ProgramState::Done => dl.polyline(&[(x-5.0*s, y), (x-1.5*s, y+3.0*s), (x+5.0*s, y-4.0*s)], stroke, Color::rgb(0x43a36b)),
+        ProgramState::Error => {
+            let ink = Color::rgb(0xd9534f);
+            dl.polyline(&[(x-3.5*s, y-3.5*s), (x+3.5*s, y+3.5*s)], stroke, ink);
+            dl.polyline(&[(x-3.5*s, y+3.5*s), (x+3.5*s, y-3.5*s)], stroke, ink);
+        }
     }
 }
 
@@ -313,7 +329,16 @@ impl App {
         self.check_rewind();
         self.update_announcer(now);
         self.bind_restored_file_connections();
-        if self.focused { if let Some(p) = self.focused_pane().and_then(|id| self.panes.get_mut(&id)) { p.status.clear_focus(); } }
+        if self.focused {
+            if let Some(p) = self.focused_pane().and_then(|id| self.panes.get_mut(&id)) {
+                p.status.clear_focus();
+                if p.status.state == Some(ProgramState::Done) {
+                    let mut terminal = p.terminal.lock();
+                    terminal.acknowledge_done();
+                    p.status.state = terminal.program_state();
+                }
+            }
+        }
         self.file_viewers.retain(|pane, _| {
             let keep = self.panes.get(pane).is_some_and(|p| p.profile.viewer);
             if !keep { g.remove_image(crate::file_viewer::Viewer::image_key(*pane)); }
@@ -1020,6 +1045,7 @@ impl App {
             let text_end = if show_close { close.x - 4.0 * s } else { r.right() - 12.0 * s };
             let y = baseline(g, r, ui);
             let checking = self.tabs[i].output_watch.is_some() || matches!(self.tabs[i].command_watch, crate::close::CommandWatch::Polling { .. });
+            let state = self.tab_program_state(i);
             match self.rename.as_ref().filter(|n| n.tab == i) {
                 Some(edit) => {
                     let field = Rect::new(text_x - (5.0 * s).round(), r.y + (5.0 * s).round(), (text_end - text_x + 8.0 * s).max(0.0).round(), r.h - (10.0 * s).round());
@@ -1029,17 +1055,21 @@ impl App {
                     let caret_h = (14.0 * s).round();
                     g.dl.rect(Rect::new(text_x + w + 1.0, field.y + ((field.h - caret_h) / 2.0).round(), (1.0 * s).round().max(1.0), caret_h), theme.accent);
                 }
+                None if paint.pinned && state.is_some() => draw_program_state(&mut g.dl, &mut self.busy, state.unwrap(), r, s, theme.accent),
                 None if paint.pinned && checking => draw_busy_spinner(&mut g.dl, &mut self.busy, r, s, theme.accent),
                 None if paint.pinned => self.draw_pinned_tab(g, r, ui, &paint, active, if self.tab_needs_input(i) { Some(Color::rgb(0xe0823d)) } else { self.tab_activity(i).then_some(theme.accent) }),
                 None => {
                     let mut x = text_x;
-                    if checking && text_end - x >= 16.0 * s {
+                    if let Some(state) = state.filter(|_| text_end - x >= 16.0 * s) {
+                        draw_program_state(&mut g.dl, &mut self.busy, state, Rect::new(x, r.y, 14.0*s, r.h), s, theme.accent);
+                        x += (20.0*s).round();
+                    } else if checking && text_end - x >= 16.0 * s {
                         let area = Rect::new(x, r.y, 14.0 * s, r.h);
                         draw_busy_spinner(&mut g.dl, &mut self.busy, area, s, theme.accent);
                         x += (20.0 * s).round();
                     }
                     let needs_input = self.tab_needs_input(i);
-                    if self.tab_activity(i) || needs_input {
+                    if (self.tab_activity(i) || needs_input) && state != Some(ProgramState::Waiting) {
                         let d = (6.0 * s).round();
                         g.dl.circle(Rect::new(x, r.y + ((r.h - d) / 2.0).round(), d, d), if needs_input { Color::rgb(0xe0823d) } else { theme.accent });
                         x += d + (6.0 * s).round();
@@ -1236,13 +1266,14 @@ impl App {
                 self.effects.push(Effect::Write { pane: id, bytes: std::mem::take(&mut pane.queued) });
             }
         } else if !pane.fixed_grid && pane.size != size {
+            let live = !mapped && pane.exited.is_none() && pane.pending.is_none() && !pane.profile.viewer;
             {
                 let mut t = pane.terminal.lock();
-                t.resize(size);
+                if live { t.resize_session(size); } else { t.resize(size); }
                 t.set_cell_pixels(m.w as u16, m.h as u16);
             }
             pane.size = size;
-            if !mapped && pane.exited.is_none() && pane.pending.is_none() {
+            if live {
                 self.effects.push(Effect::Resize { pane: id, cols: size.cols as u16, rows: size.rows as u16 });
             }
         }
@@ -1609,6 +1640,7 @@ impl App {
         let scrollbar = if has_matches { None } else { self.terminal_scrollbar(rect, &t) };
         let scroll = t.history().saturating_sub(t.display_offset()) as f32;
         let copy_cursor = self.copy_mode.filter(|mode| mode.pane == id).map(|mode| mode.line + t.display_offset() as i32).filter(|row| (0..t.size().rows as i32).contains(row));
+        let blocks = stamp.is_none().then(|| crate::command_blocks::Decorations::new(&t, &self.config.terminal, rect, inner, m.h, s));
         drop(t);
         if let (Some(row), Some(mode)) = (copy_cursor, self.copy_mode) {
             let r = Rect::new(ox + mode.col as f32 * m.w, oy + row as f32 * m.h, m.w, m.h);
@@ -1660,11 +1692,52 @@ impl App {
             }
             g.dl.round_rect(thumb, theme.text_dim.alpha(if hot { 0xD0 } else { 0x90 }), thumb.w / 2.0);
         }
+        if let Some(blocks) = blocks {
+            for (strip, ink) in blocks.strips { g.dl.rect(strip, ink); }
+            for tick in blocks.ticks { g.dl.rect(tick.rect, crate::command_blocks::status_color(Some(1))); }
+            if let Some((r, sticky, status)) = blocks.header {
+                let font = FontStyle::new(FontFamily::Mono, px, false);
+                let exit = if sticky.running { crate::i18n::t("Running").to_owned() } else {
+                    tf("exit code {code}", &[("code", &status.map_or_else(|| "—".into(), |code| code.to_string()))])
+                };
+                let detail = format!("{exit} · {}", crate::command_output::duration(sticky.duration_ms));
+                let pad = 5.0 * s;
+                let detail_width = g.measure(&detail, font).min(r.w * 0.5);
+                let detail_x = r.right() - detail_width - pad;
+                g.dl.rect(r, theme.surface);
+                g.dl.rect(Rect::new(r.x, r.bottom()-s, r.w, s), theme.divider);
+                g.text(r.x + pad, r.y + m.baseline, &sticky.command, font, theme.text, (detail_x - r.x - pad*2.0).max(0.0));
+                g.text(detail_x, r.y + m.baseline, &detail, font, theme.text_dim, detail_width);
+            }
+            if let Some(r) = blocks.chip {
+                g.dl.round_rect(r, theme.overlay, 5.0*s);
+                g.dl.outline(r, theme.accent, 5.0*s, s.max(1.0));
+                centered(g, r, crate::i18n::t("New output"), FontStyle::new(FontFamily::Ui, 12.0*s, false), theme.text);
+            }
+        }
         g.dl.set_clip(None);
         if let Some(time) = stamp {
             self.draw_hint(g, rect, &tf("Rewind · {seconds}s ago", &[("seconds", &time.elapsed().as_secs().to_string())]), false);
         } else if focused && self.pane_rename.is_none() && !self.sidebar_focused() {
             self.set_ime_area(cr);
+        }
+        if self.config.terminal.link_tooltip && self.menu.is_none() && self.overlay.is_none() && self.drag == Drag::None {
+            if let Some(link) = self.hover_link.as_ref().filter(|link| link.pane == id) {
+                let text = crate::links::tooltip(&link.target);
+                let scale = self.ui();
+                let style = FontStyle::new(FontFamily::Ui, 12.0 * scale, false);
+                let pad = 7.0 * scale;
+                let width = (g.measure(&text, style) + 2.0 * pad).ceil().min(rect.w);
+                let height = (24.0 * scale).min(rect.h);
+                let x = (self.mouse.0 + pad).min(rect.right() - width).max(rect.x);
+                let below = self.mouse.1 + 18.0 * scale;
+                let y = if below + height <= rect.bottom() { below } else { (self.mouse.1 - pad - height).max(rect.y) };
+                let tip = Rect::new(x.round(), y.round(), width, height);
+                g.dl.round_rect(tip, theme.overlay, 4.0 * scale);
+                g.dl.outline(tip, theme.overlay_border, 4.0 * scale, scale);
+                let base = baseline(g, tip, style);
+                g.text(tip.x + pad, base, &text, style, theme.text, (width - 2.0 * pad).max(0.0));
+            }
         }
     }
 
@@ -1782,7 +1855,10 @@ impl App {
         } else {
             let title = pane.name.as_deref().or(pane.title.as_deref()).unwrap_or(&pane.profile.name);
             let mut x = if self.layout.stack_headers.iter().any(|(pane, _)| *pane == id) { stack_title_start(g, header, &pane.profile, s) } else { x };
-            if busy && right - x >= 15.0 * s {
+            if let Some(state) = pane.status.state.filter(|_| right - x >= 15.0*s) {
+                draw_program_state(&mut g.dl, &mut self.busy, state, Rect::new(x, header.y, 12.0*s, header.h), s, theme.accent);
+                x += (17.0*s).round();
+            } else if busy && right - x >= 15.0 * s {
                 let area = Rect::new(x, header.y, 12.0 * s, header.h);
                 draw_busy_spinner(&mut g.dl, &mut self.busy, area, s, theme.accent);
                 x += (17.0 * s).round();
@@ -4487,7 +4563,7 @@ impl App {
                 }
             }
             let mut right = r.right() - (10.0 * s).round();
-            if matches!(o.kind, OverlayKind::DownloadCollision(_)) && pick.value == "all" {
+            if matches!(o.kind, OverlayKind::TransferCollision(_)) && pick.value == "all" {
                 let side = (16.0 * s).round().min(r.h);
                 let check = Rect::new(x, r.y + ((r.h - side) / 2.0).round(), side, side);
                 let checked = pick.badge == "☑";

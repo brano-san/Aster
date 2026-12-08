@@ -2,6 +2,7 @@
 pub struct Sniffer {
     state: State,
     buf: Vec<u8>,
+    limit: usize,
 }
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
@@ -11,7 +12,10 @@ enum State {
     Escape,
     Osc,
     OscEscape,
+    SchemeQuery(usize),
 }
+
+pub(crate) enum Sequence<'a> { Osc(&'a [u8]), SchemeQuery }
 
 const MAX: usize = 4096;
 
@@ -19,6 +23,10 @@ impl Sniffer {
     pub(crate) fn in_osc(&self) -> bool { matches!(self.state, State::Osc | State::OscEscape) }
 
     pub fn feed(&mut self, bytes: &[u8], mut found: impl FnMut(usize, &[u8])) {
+        self.scan(bytes, |end, item| if let Sequence::Osc(data) = item { found(end, data); });
+    }
+
+    pub(crate) fn scan(&mut self, bytes: &[u8], mut found: impl FnMut(usize, Sequence<'_>)) {
         let mut index = 0;
         while index < bytes.len() {
             if self.state == State::Ground {
@@ -33,28 +41,40 @@ impl Sniffer {
                 (State::Ground, _) => State::Ground,
                 (State::Escape, b']') => {
                     self.buf.clear();
+                    self.limit = MAX;
                     State::Osc
                 }
                 (State::Escape, 0x1b) => State::Escape,
+                (State::Escape, b'[') => State::SchemeQuery(0),
+                (State::SchemeQuery(_), 0x1b) => State::Escape,
+                (State::SchemeQuery(n), b) if b == b"?996n"[n] => {
+                    if n == 4 { found(index + 1, Sequence::SchemeQuery); State::Ground } else { State::SchemeQuery(n + 1) }
+                }
+                (State::SchemeQuery(_), _) => State::Ground,
                 (State::Escape, _) => State::Ground,
                 (State::Osc, 0x07) => {
-                    found(index + 1, &self.buf);
+                    found(index + 1, Sequence::Osc(&self.buf));
                     State::Ground
                 }
                 (State::Osc, 0x1b) => State::OscEscape,
                 (State::Osc, 0x18 | 0x1a) => State::Ground,
                 (State::Osc, _) => {
-                    if self.buf.len() < MAX {
+                    if self.buf.len() < self.limit {
                         self.buf.push(b);
+                        if self.buf.len() == MAX && (self.buf.starts_with(b"9;") || self.buf.starts_with(b"777;notify;") || self.buf.starts_with(b"99;")) {
+                            let header = self.buf.iter().enumerate().filter(|(_, byte)| **byte == b';').nth(1).map_or(0, |(i, _)| i + 1);
+                            self.limit = 16384 + header;
+                        }
                     }
                     State::Osc
                 }
                 (State::OscEscape, b'\\') => {
-                    found(index + 1, &self.buf);
+                    found(index + 1, Sequence::Osc(&self.buf));
                     State::Ground
                 }
                 (State::OscEscape, b']') => {
                     self.buf.clear();
+                    self.limit = MAX;
                     State::Osc
                 }
                 (State::OscEscape, _) => State::Ground,
@@ -65,7 +85,7 @@ impl Sniffer {
 }
 
 pub(crate) enum CommandMark {
-    Prompt,
+    Prompt { redraw: bool },
     Input,
     Output(Option<(u64, String, crate::CommandTiming)>),
     Done(Option<i32>),
@@ -74,7 +94,7 @@ pub(crate) enum CommandMark {
 pub(crate) fn command_mark(payload: &[u8], saved: bool) -> Option<CommandMark> {
     let mut fields = payload.strip_prefix(b"133;")?.split(|&b| b == b';');
     match fields.next()? {
-        b"A" => Some(CommandMark::Prompt),
+        b"A" => Some(CommandMark::Prompt { redraw: !saved && fields.any(|f| f == b"redraw=1") }),
         b"B" => Some(CommandMark::Input),
         b"C" => Some(CommandMark::Output(if saved { fields.next().and_then(|field| saved_command(field, fields.next())) } else { None })),
         b"D" => {
@@ -142,6 +162,19 @@ pub fn cwd(payload: &[u8]) -> Option<String> {
         text.strip_prefix("1337;CurrentDir=")?.to_owned()
     };
     (!path.is_empty()).then_some(path)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramState { Working, Waiting, Done, Error }
+
+pub(crate) fn program_status(payload: &[u8]) -> Option<(Option<ProgramState>, &[u8])> {
+    let mut fields = payload.strip_prefix(b"777;aster-status;")?.splitn(2, |&b| b == b';');
+    let state = match fields.next()? {
+        b"working" => Some(ProgramState::Working), b"waiting" => Some(ProgramState::Waiting),
+        b"done" => Some(ProgramState::Done), b"error" => Some(ProgramState::Error), b"idle" => None,
+        _ => return None,
+    };
+    Some((state, fields.next().unwrap_or_default()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

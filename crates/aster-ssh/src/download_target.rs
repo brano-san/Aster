@@ -29,9 +29,8 @@ impl Target {
     pub fn reserve(dir: &Path, name: &str, choice: Collision) -> io::Result<Destination> {
         std::fs::create_dir_all(dir)?;
         let parent = dir.canonicalize()?;
-        let (stem, ext) = name.rfind('.').filter(|&i| i > 0).map_or((name, ""), |i| name.split_at(i));
         for i in 0u64.. {
-            let candidate = if i == 0 { name.to_owned() } else { format!("{stem} ({i}){ext}") };
+            let candidate = crate::sftp::numbered_name(name, i);
             let key = parent.join(if cfg!(windows) { candidate.to_lowercase() } else { candidate.clone() });
             let local = dir.join(candidate);
             let reservation = {

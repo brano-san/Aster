@@ -80,7 +80,7 @@ impl App {
                 self.focus_pane(pane);
                 if let Some(profile) = self.panes.get(&pane).map(|p| p.profile.clone()) {
                     let text = dropped_text(&profile, &paths);
-                    self.write_focused(text.into_bytes());
+                    self.paste_terminal(text);
                 }
             }
         }

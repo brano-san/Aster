@@ -27,6 +27,80 @@ fn ssh_toolbar_reserves_its_header_and_reconnects_the_existing_pane() {
 }
 
 #[test]
+fn prompt_click_uses_the_active_keyboard_protocol_and_drag_only_selects() {
+    for (mode, arrow) in [("", b"\x1b[D".as_slice()), ("\x1b[?1h", b"\x1bOD"), ("\x1b[>3u", b"\x1b[D\x1b[1;1:3D")] {
+        let (mut a, mut gfx) = app();
+        a.open_default_tab();
+        a.frame(&mut gfx, false);
+        let pane = a.focused_pane().unwrap();
+        a.terminal(pane).unwrap().lock().feed(format!("{mode}\x1b]133;A\x07$ \x1b]133;B\x07abcd").as_bytes());
+        a.take_effects();
+        let rect = a.layout.panes[0].1;
+        let inner = view::pane_inner_with(a.pane_terminal_rect(pane, rect), a.ui(), &a.config.terminal);
+        let m = a.metrics.unwrap();
+        let (x, y) = (inner.x + 3.1 * m.w, inner.y + m.h * 0.5);
+        a.on_down(x, y, MouseButton::Left, 1);
+        a.on_up(x, y, MouseButton::Left);
+        assert_eq!(writes(&a.take_effects()), [arrow.repeat(3)]);
+        a.on_down(x, y, MouseButton::Left, 1);
+        a.on_move(x + m.w * 2.0, y);
+        a.on_up(x + m.w * 2.0, y, MouseButton::Left);
+        assert!(writes(&a.take_effects()).is_empty());
+        a.config.terminal.click_moves_cursor = false;
+        a.on_down(x, y, MouseButton::Left, 1);
+        a.on_up(x, y, MouseButton::Left);
+        assert!(writes(&a.take_effects()).is_empty());
+    }
+}
+
+#[test]
+fn command_header_and_new_output_clicks_reveal_prompt_and_bottom() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let pane = a.focused_pane().unwrap();
+    let terminal = a.terminal(pane).unwrap().clone();
+    let rows = terminal.lock().size().rows;
+    let bytes = format!("\x1b]133;A\x07$ \x1b]133;B\x07check\r\n\x1b]133;C\x07{}\x1b]133;D;1\x07\x1b]133;A\x07$ ", "output\r\n".repeat(rows*3));
+    terminal.lock().feed(bytes.as_bytes());
+    terminal.lock().scroll(Scroll::PageUp);
+    a.frame(&mut gfx, false);
+    let rect = a.layout.panes.iter().find(|(id, _)| *id == pane).unwrap().1;
+    let inner = view::pane_inner_with(a.pane_terminal_rect(pane, rect), a.ui(), &a.config.terminal);
+    a.on_down(inner.x + 10.0, inner.y + 3.0, MouseButton::Left, 1);
+    let history = terminal.lock().history();
+    assert_eq!(terminal.lock().display_offset(), history);
+    terminal.lock().feed(b"new");
+    a.frame(&mut gfx, false);
+    assert!(terminal.lock().has_new_output());
+    a.on_down(inner.right() - 54.0, inner.bottom() - 14.0, MouseButton::Left, 1);
+    assert_eq!(terminal.lock().display_offset(), 0);
+    assert!(!terminal.lock().has_new_output());
+}
+
+#[test]
+fn subscribed_panes_report_their_own_scheme_after_a_system_theme_change() {
+    let (mut a, _) = app();
+    a.config.appearance.color_scheme_mode = SchemeMode::Auto;
+    a.on_event(Event::ThemeChanged { dark: true });
+    a.open_tab(profile("local:following"));
+    let following = a.focused_pane().unwrap();
+    let mut fixed_profile = profile("local:fixed");
+    fixed_profile.scheme = Some("Aster Light".into());
+    a.open_tab(fixed_profile);
+    let fixed = a.focused_pane().unwrap();
+    a.take_effects();
+    for pane in [following, fixed] { a.terminal(pane).unwrap().lock().feed(b"\x1b[?2031h\x1b[?996n"); }
+    a.woken();
+    assert_eq!(writes(&a.take_effects()), [b"\x1b[?997;1n", b"\x1b[?997;2n"]);
+    a.on_event(Event::ThemeChanged { dark: false });
+    a.woken();
+    let effects = a.take_effects();
+    assert_eq!(writes(&effects), [b"\x1b[?997;2n"]);
+    assert!(effects.iter().any(|e| matches!(e, Effect::Write { pane, .. } if *pane == following)));
+}
+
+#[test]
 fn profile_can_keep_its_title_when_the_terminal_issues_osc_title_changes() {
     let (mut a, _) = app();
     let mut profile = Profile::new("custom:fixed", "Fixed", "shell", &[]);
@@ -660,7 +734,7 @@ fn long_shell_commands_notify_once_and_respect_the_explicit_watch() {
             if let Effect::Notify(note) = effect { Some(note) } else { None }
         }).collect();
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].tab, key);
+        assert_eq!(notes[0].target, crate::notifications::Target::Tab(key));
         assert_eq!(notes[0].title, title);
         assert!(notes[0].body.contains("\nExit code 7"));
         assert_eq!(notes[0].body.ends_with("\nRan for 1 min 5 s"), title == "Long command finished");
@@ -1785,6 +1859,33 @@ fn hovering_a_link_underlines_it_and_a_plain_click_opens_it() {
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Open(t) if t == "https://aster.dev/x")));
     assert_eq!(open_target("C:/src/main.rs:12:5"), "C:/src/main.rs");
     assert_eq!(open_target("https://a.b:8080"), "https://a.b:8080");
+}
+
+#[test]
+fn link_menu_uses_clicked_target_and_checks_the_scheme_before_opening() {
+    let (mut a, mut g) = app();
+    a.open_default_tab();
+    a.frame(&mut g, false);
+    let pane = a.focused_pane().unwrap();
+    a.panes[&pane].terminal.lock().feed(b"\x1b]8;id=a;unknown:payload\x07label\x1b]8;;\x07 normal https://sample.test");
+    for (col, expected) in [(2, Some("unknown:payload")), (10, None), (21, Some("https://sample.test"))] {
+        hover_at(&mut a, &mut g, 0, col);
+        let (x, y) = a.mouse;
+        a.open_terminal_menu(x, y);
+        let menu = a.menu.as_ref().unwrap();
+        let row = |action| menu.entries.iter().position(|e| matches!(e, crate::menu::Entry::Item { action: value, .. } if *value == action));
+        assert_eq!(row(Action::OpenLink).is_some(), expected.is_some());
+        assert_eq!(row(Action::CopyLink).is_some(), expected.is_some());
+        if let Some(target) = expected {
+            a.menu.as_mut().unwrap().selected = row(Action::CopyLink);
+            a.menu_key(Key::Enter);
+            assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(text) if text == target)));
+        } else { a.close_menu(); }
+    }
+    let link = hover_at(&mut a, &mut g, 0, 0).unwrap();
+    a.use_link(link, false);
+    assert!(a.tab_toast.is_some());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Open(_) | Effect::OpenOutputPath { .. })));
 }
 
 #[test]

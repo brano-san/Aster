@@ -565,6 +565,8 @@ struct Remote {
 }
 
 impl Pty for Remote {
+    fn repaints_on_resize(&self) -> bool { cfg!(windows) }
+
     fn protected_writer(&self) -> Option<crate::ProtectedWriter> {
         let commands = self.commands.clone();
         self.protected.then(|| Box::new(move |bytes| commands.send((PROTECTED_INPUT, bytes)).map_err(|_| io::ErrorKind::BrokenPipe.into())) as crate::ProtectedWriter)

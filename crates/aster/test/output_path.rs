@@ -8,6 +8,9 @@ fn file_urls_only_resolve_local_paths() {
         ("localhost/work/tree%20name/main.rs", "/work/tree name/main.rs")
     };
     assert_eq!(local_uri(uri).as_deref(), Some(Path::new(expected)));
+    if let Some(host) = crate::sync::local_hostname() {
+        assert_eq!(local_uri(&uri.replacen("localhost", &host, 1)).as_deref(), Some(Path::new(expected)));
+    }
     assert!(local_uri("remote.example/work/main.rs").is_none());
     assert!(local_uri("/work/bad%zz").is_none());
 }

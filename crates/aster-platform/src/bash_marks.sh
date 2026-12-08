@@ -14,9 +14,13 @@ __aster_command_status() {
 
 __aster_prepare_prompt() {
     local status=$?
-    local start='\[\e]133;A\a\]' end='\[\e]133;B\a\]'
+    local start='\[\e]133;A\a\]' redraw='\[\e]133;A;redraw=1\a\]' end='\[\e]133;B\a\]'
     PS1=${PS1#"$start"}
+    PS1=${PS1#"$redraw"}
     PS1=${PS1%"$end"}
+    if (( BASH_VERSINFO[0] > 5 || BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 2 )) && shopt -q checkwinsize; then
+        start=$redraw
+    fi
     PS1=$start$PS1$end
     return "$status"
 }

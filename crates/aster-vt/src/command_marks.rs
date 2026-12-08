@@ -10,6 +10,12 @@ use std::fmt::Write;
 use std::ops::Range;
 use std::sync::Arc;
 
+#[path = "command_blocks.rs"]
+mod blocks;
+#[path = "prompt_cursor.rs"]
+mod prompt_cursor;
+pub use blocks::{CommandBlock, StickyCommand};
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct Position {
     row: i64,
@@ -84,9 +90,13 @@ pub(crate) struct Marks {
     prompts: BTreeSet<Position>,
     navigation: Option<Position>,
     input: Option<Position>,
+    prompt_open: bool,
+    redraw_prompt: Option<Position>,
+    input_end: Option<Position>,
     running: Option<Pending>,
     commands: BTreeMap<u64, Command>,
     commands_by_start: BTreeSet<(Position, u64)>,
+    failures: BTreeSet<(Position, u64)>,
     last_id: u64,
     alt_saved_cursor: Option<Cursor<Cell>>,
     pub(crate) integrated: bool,
@@ -101,6 +111,9 @@ impl Marks {
         previous.integrated = false;
         previous.running = None;
         previous.input = None;
+        previous.prompt_open = false;
+        previous.redraw_prompt = None;
+        previous.input_end = None;
         previous.navigation = None;
         previous.alt_saved_cursor = None;
         previous
@@ -121,7 +134,10 @@ impl Marks {
         };
         self.integrated = true;
         match mark {
-            CommandMark::Prompt => {
+            CommandMark::Prompt { redraw } => {
+                self.prompt_open = true;
+                self.redraw_prompt = redraw.then_some(position);
+                self.input_end = None;
                 self.prompt_serial = self.prompt_serial.wrapping_add(1);
                 self.prompts.insert(position);
                 self.input = None;
@@ -129,8 +145,13 @@ impl Marks {
                     self.running = None;
                 }
             }
-            CommandMark::Input => self.input = Some(position),
+            CommandMark::Input => {
+                self.input = Some(position);
+                self.input_end = self.prompt_open.then_some(position);
+            }
             CommandMark::Output(saved) if self.running.is_none() => {
+                self.prompt_open = false;
+                self.input_end = None;
                 let input = self.input.take();
                 let (saved_id, command, timing, clock) = if let Some((id, command, timing)) = saved {
                     (Some(id), command, timing, None)
@@ -146,6 +167,8 @@ impl Marks {
                 return Some(CommandEvent::Started);
             }
             CommandMark::Done(status) => {
+                self.prompt_open = false;
+                self.input_end = None;
                 let mut running = self.running.take()?;
                 if let Some(clock) = running.clock { running.timing.duration_ms = clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64; }
                 let record = (self.record_commands && running.clock.is_some() && !running.command.is_empty()).then(|| Box::new(CompletedCommand {
@@ -163,10 +186,12 @@ impl Marks {
                     });
                     self.commands.insert(id, Command { timing: running.timing, input: running.input, command: running.command, preview, status, range });
                     self.commands_by_start.insert((start, id));
+                    if status.is_some_and(|code| code != 0) { self.failures.insert((start, id)); }
                     let mut at_start = self.commands_by_start.range((start, 0)..=(start, u64::MAX));
                     let first = at_start.next().copied().filter(|_| at_start.nth(COMMANDS_PER_POSITION - 1).is_some());
                     if let Some(first) = first {
                         self.commands_by_start.remove(&first);
+                        self.failures.remove(&first);
                         self.commands.remove(&first.1);
                     }
                     self.limit_commands(term.history_size(), term.screen_lines());
@@ -183,6 +208,7 @@ impl Marks {
         while self.commands.len() > limit {
             let (id, command) = self.commands.pop_first().unwrap();
             self.commands_by_start.remove(&(command.range.start, id));
+            self.failures.remove(&(command.range.start, id));
         }
     }
 
@@ -191,6 +217,8 @@ impl Marks {
         self.matches.retain(|_, p| if let Some(next) = position(*p) { *p = next; true } else { false });
         self.navigation = self.navigation.and_then(&mut position);
         self.input = self.input.and_then(&mut position);
+        self.redraw_prompt = self.redraw_prompt.and_then(&mut position);
+        self.input_end = self.input_end.and_then(&mut position);
         if let Some(running) = self.running.as_mut() {
             running.input = running.input.and_then(&mut position);
             running.output = running.output.and_then(&mut position);
@@ -203,6 +231,7 @@ impl Marks {
             start <= end
         });
         self.commands_by_start = self.commands.iter().map(|(&id, command)| (command.range.start, id)).collect();
+        self.failures = self.commands.iter().filter(|(_, c)| c.status.is_some_and(|code| code != 0)).map(|(&id, c)| (c.range.start, id)).collect();
     }
 
     pub(crate) fn retain_history(&mut self, history: usize, rows: usize) {
@@ -213,12 +242,14 @@ impl Marks {
         }
         self.navigation = self.navigation.filter(|p| p.row >= oldest);
         self.input = self.input.filter(|p| p.row >= oldest);
+        self.redraw_prompt = self.redraw_prompt.filter(|p| p.row >= oldest);
         if let Some(running) = self.running.as_mut() {
             running.input = running.input.filter(|p| p.row >= oldest);
             running.output = running.output.filter(|p| p.row >= oldest);
         }
         while self.commands_by_start.first().is_some_and(|(start, _)| start.row < oldest) {
-            let (_, id) = self.commands_by_start.pop_first().unwrap();
+            let (start, id) = self.commands_by_start.pop_first().unwrap();
+            self.failures.remove(&(start, id));
             self.commands.remove(&id);
         }
         self.limit_commands(history, rows);
@@ -289,7 +320,7 @@ impl Marks {
         }
         let mut cells = HashMap::new();
         let mut anchors = HashMap::new();
-        let points = self.prompts.iter().copied().chain(self.matches.values().copied()).chain(self.navigation).chain(self.input)
+        let points = self.prompts.iter().copied().chain(self.matches.values().copied()).chain(self.navigation).chain(self.input).chain(self.input_end).chain(self.redraw_prompt)
             .chain(self.running.as_ref().and_then(|running| running.output))
             .chain(self.running.as_ref().and_then(|running| running.input))
             .chain(self.commands.values().filter_map(|command| command.input))

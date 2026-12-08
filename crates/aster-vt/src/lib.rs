@@ -10,11 +10,13 @@ mod graphics_stream;
 pub mod multiplexer;
 pub mod matched_lines;
 mod command_handler;
+mod color_queries;
 mod command_marks;
 pub mod buffer_text;
 pub mod protected_output;
 pub mod fixture;
 mod osc;
+mod program_notifications;
 mod output_text;
 mod palette;
 mod selection_motion;
@@ -29,9 +31,9 @@ pub use alacritty_terminal::sync::FairMutex;
 pub use alacritty_terminal::term::cell::{Cell, Flags};
 pub use alacritty_terminal::term::TermMode;
 pub use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
-pub use command_marks::{CommandSummary, CommandTiming, CompletedCommand};
-pub use osc::{Progress, ProgressState};
-pub use palette::Palette;
+pub use command_marks::{CommandBlock, CommandSummary, CommandTiming, CompletedCommand, StickyCommand};
+pub use osc::{ProgramState, Progress, ProgressState};
+pub use palette::{luminance, Palette};
 pub use search::{SearchOverview, SearchStatus, VisibleMatch};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -49,6 +51,9 @@ pub enum VtEvent {
     Title(String),
     ResetTitle,
     Bell,
+    Notify { title: String, body: String, id: String, report: bool },
+    CloseNotification(String),
+    ProgramWaiting(String),
     Clipboard(String),
     CommandRecorded(Box<CompletedCommand>),
     Control(multiplexer::Event),
@@ -63,6 +68,7 @@ pub struct Listener {
     sink: Sink,
     cell: Arc<AtomicU32>,
     replaying: Arc<AtomicBool>,
+    colors: Arc<std::sync::RwLock<color_queries::QueryColors>>,
 }
 
 impl EventListener for Listener {
@@ -73,6 +79,11 @@ impl EventListener for Listener {
             Event::ResetTitle => VtEvent::ResetTitle,
             Event::Bell => VtEvent::Bell,
             Event::ClipboardStore(_, text) => VtEvent::Clipboard(text),
+            Event::ColorRequest(index, format) => {
+                if self.replaying.load(Ordering::Relaxed) { return; }
+                let Some(color) = self.colors.read().unwrap().get(index) else { return };
+                VtEvent::Write(format(color).into_bytes())
+            }
             Event::TextAreaSizeRequest(format) => {
                 let packed = self.cell.load(Ordering::Relaxed);
                 let size = WindowSize { num_lines: 0, num_cols: 0, cell_width: (packed >> 16) as u16, cell_height: packed as u16 };
@@ -137,8 +148,13 @@ pub struct Terminal {
     title: Option<String>,
     seq: u64,
     output_seq: u64,
+    new_output: bool,
+    transport_repaints: bool,
     progress: Option<osc::Progress>,
+    explicit_state: Option<ProgramState>,
+    progress_working: bool,
     sniffer: osc::Sniffer,
+    notifications: program_notifications::Notifications,
     marks: command_marks::Marks,
     deferred_marks: command_handler::DeferredMarks,
     keyboard: command_handler::KeyboardStacks,
@@ -185,12 +201,13 @@ pub struct Cursor {
 impl Terminal {
     pub fn new(size: Size, options: Options, sink: Sink) -> Self {
         let cell = Arc::new(AtomicU32::new(0));
-        let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default() };
-        Self { term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, progress: None, sniffer: osc::Sniffer::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, search: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
+        let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default(), colors: Arc::default() };
+        Self { term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: None, explicit_state: None, progress_working: false, sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, search: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
     }
 
     pub fn blank_for_replay(&self, size: Size) -> Self {
         let mut fresh = Self::new(size, self.options.clone(), self.listener.sink.clone());
+        fresh.set_palette(self.listener.colors.read().unwrap().palette);
         fresh.graphics.cap = self.graphics.cap;
         fresh.multiplexer_integration = self.multiplexer_integration;
         fresh.cell.store(self.cell.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -212,6 +229,12 @@ impl Terminal {
 
     pub fn replace_with_replay(&mut self, mut fresh: Self) {
         fresh.resize(self.size);
+        {
+            let current = self.listener.colors.read().unwrap();
+            let mut colors = fresh.listener.colors.write().unwrap();
+            colors.palette = current.palette;
+            colors.subscribed = current.subscribed;
+        }
         if fresh.options != self.options { fresh.set_options(self.options.clone()); }
         fresh.term.is_focused = self.term.is_focused;
         fresh.cell.store(self.cell.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -219,6 +242,7 @@ impl Terminal {
         fresh.marks.record_commands = self.marks.record_commands;
         fresh.seq = self.seq.wrapping_add(1);
         fresh.output_seq = self.output_seq.wrapping_add(1);
+        fresh.transport_repaints = self.transport_repaints;
         fresh.archive = std::mem::take(&mut self.archive);
         fresh.protected_output = self.protected_output.take();
         fresh.inspection = self.inspection.take();
@@ -239,6 +263,7 @@ impl Terminal {
             self.marks.leave_alt(&mut self.term);
         }
         let mut fresh = Self::new(self.size, options, sink);
+        fresh.set_palette(self.listener.colors.read().unwrap().palette);
         fresh.term.is_focused = self.term.is_focused;
         fresh.cell.store(self.cell.load(Ordering::Relaxed), Ordering::Relaxed);
         let grid = self.term.grid_mut();
@@ -439,6 +464,7 @@ impl Terminal {
     }
 
     fn feed_inner<'a>(&mut self, bytes: &'a [u8], saved: bool) -> std::borrow::Cow<'a, [u8]> {
+        self.new_output = self.display_offset() > 0 && (self.new_output || !bytes.is_empty() && !saved);
         if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(std::time::Instant::now()); }
         let diagnostic = match &mut self.protected_output {
             Some(filter) => std::borrow::Cow::Owned(filter.filter(bytes)),
@@ -487,7 +513,19 @@ impl Terminal {
         };
         let parser = &mut self.parser;
         let mut consumed = 0;
-        self.sniffer.feed(bytes, |end, payload| {
+        self.sniffer.scan(bytes, |end, sequence| {
+            let payload = match sequence {
+                osc::Sequence::Osc(payload) => payload,
+                osc::Sequence::SchemeQuery => {
+                    parser.advance(&mut handler, &bytes[consumed..end]);
+                    consumed = end;
+                    if notify && !saved { handler.listener.report_scheme(); }
+                    return;
+                }
+            };
+            if notify && !saved && !private {
+                if let Some(ev) = self.notifications.parse(payload) { (handler.listener.sink)(ev); }
+            }
             if handler.inspection.is_some() {
                 parser.advance(&mut handler, &bytes[consumed..end]);
                 consumed = end;
@@ -499,10 +537,22 @@ impl Terminal {
             }
             if let Some(state) = osc::progress(payload) {
                 *progress = state;
+                self.progress_working = state.is_some_and(|p| p.state == ProgressState::Indeterminate);
+            }
+            if !private {
+                if let Some((state, body)) = osc::program_status(payload) {
+                    if notify && !saved && state == Some(ProgramState::Waiting) && self.explicit_state != state {
+                        (handler.listener.sink)(VtEvent::ProgramWaiting(program_notifications::text(body)));
+                    }
+                    self.explicit_state = state;
+                    self.progress_working = false;
+                }
             }
             if let Some(mark) = osc::command_mark(payload, saved) {
-                if matches!(mark, osc::CommandMark::Prompt | osc::CommandMark::Done(_)) {
+                if matches!(mark, osc::CommandMark::Prompt { .. }) { self.explicit_state = None; }
+                if matches!(mark, osc::CommandMark::Prompt { .. } | osc::CommandMark::Done(_)) {
                     *progress = None;
+                    self.progress_working = false;
                 }
                 parser.advance(&mut handler, &bytes[consumed..end]);
                 consumed = end;
@@ -545,16 +595,37 @@ impl Terminal {
         self.progress
     }
 
+    pub fn program_state(&self) -> Option<ProgramState> {
+        self.explicit_state.or(self.progress_working.then_some(ProgramState::Working))
+    }
+
+    pub fn acknowledge_done(&mut self) {
+        if self.explicit_state == Some(ProgramState::Done) { self.explicit_state = None; }
+    }
+
     pub fn size(&self) -> Size {
         self.size
     }
 
     pub fn resize(&mut self, size: Size) {
+        self.resize_inner(size, false);
+    }
+
+    pub fn set_transport_repaints(&mut self, repaints: bool) {
+        self.transport_repaints = repaints;
+    }
+
+    pub fn resize_session(&mut self, size: Size) {
+        self.resize_inner(size, !self.transport_repaints);
+    }
+
+    fn resize_inner(&mut self, size: Size, redraw_prompt: bool) {
         if size != self.size {
             if let Some(trace) = &mut self.inspection { trace.event(format!("resize {} × {}", size.cols, size.rows)); }
             if let Some(recording) = &mut self.recording {
-                recording.push(fixture::Step::Resize { size });
+                recording.push(fixture::Step::Resize { size, redraw_prompt });
             }
+            if redraw_prompt { self.marks.clear_prompt_before_resize(&mut self.term); }
             let archive_resize = self.archive.enabled() && !self.mode().contains(TermMode::ALT_SCREEN);
             if archive_resize {
                 let bound = (self.history() + self.size.rows).saturating_mul(self.size.cols.div_ceil(size.cols) + 1);
@@ -605,10 +676,15 @@ impl Terminal {
         self.term.grid().history_size()
     }
 
+    pub fn has_new_output(&self) -> bool {
+        self.new_output && self.display_offset() > 0 && !self.mode().contains(TermMode::ALT_SCREEN)
+    }
+
     pub fn scroll(&mut self, scroll: Scroll) {
         self.marks.stop_navigation();
         let before = self.display_offset();
         self.term.scroll_display(scroll);
+        if self.display_offset() == 0 { self.new_output = false; }
         if before != self.display_offset() { self.record_fixture_view(); }
         self.bump();
     }

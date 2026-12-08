@@ -1349,6 +1349,7 @@ impl<P: Platform> Handler<P> {
             }
             Effect::Attention => window.request_attention(),
             Effect::Notify(notification) => window.notify(notification),
+            Effect::WithdrawNotification(ticket) => window.withdraw_notification(ticket),
             Effect::ForegroundChild { request, pid } => {
                 let events = self.store_events.clone();
                 if let Err(error) = std::thread::Builder::new().name("aster-foreground-child".into()).spawn(move || {

@@ -33,6 +33,56 @@ fn a_single_line_pastes_at_once() {
 }
 
 #[test]
+fn paste_controls_require_confirmation_and_are_filtered_in_both_modes() {
+    let controls: String = (0u8..=8).chain(11..=12).chain(14..=31).chain(127..=159).map(char::from).collect();
+    for bracketed in [false, true] {
+        let mut a = app();
+        if bracketed { a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h"); }
+        a.paste(format!("a{controls}\tж🙂\rZ\x1b[20\x1b[201~1~"));
+        let dialog = a.paste_confirm().unwrap();
+        assert_eq!(dialog.title(), t("The text contains control characters"));
+        assert!(writes(&mut a).is_empty());
+        key(&mut a, Key::Enter);
+        let payload = format!("a{}\tж🙂\rZ [20 [201~1~", " ".repeat(62));
+        let expected = if bracketed { format!("\x1b[200~{payload}\x1b[201~") } else { payload };
+        assert_eq!(writes(&mut a), [expected.into_bytes()]);
+    }
+}
+
+#[test]
+fn raw_paste_controls_keep_control_keys_and_remove_nested_end_markers() {
+    let mut a = app();
+    a.set_config(Config::parse("[terminal]\npaste-raw-controls = true").unwrap());
+    a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h");
+    a.paste("a\x03\x1b[20\x1b[201~1~z".into());
+    key(&mut a, Key::Enter);
+    assert_eq!(writes(&mut a), [b"\x1b[200~a\x03z\x1b[201~".to_vec()]);
+}
+
+#[test]
+fn streamed_paste_filters_controls_before_splitting_into_chunks() {
+    let mut a = app();
+    let pane = a.focused_pane().unwrap();
+    a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h");
+    a.send_paste(pane, "A\x1b[201~\u{009b}🙂", 1, 0);
+    let mut sent = Vec::new();
+    for effect in a.take_effects() {
+        if let Effect::StreamPaste { job, .. } = effect { job.send(&mut sent).unwrap(); }
+    }
+    assert_eq!(sent, "\x1b[200~A [201~ 🙂\x1b[201~".as_bytes());
+}
+
+#[test]
+fn dropped_paths_with_control_characters_require_confirmation() {
+    let mut a = app();
+    a.on_event(Event::DroppedFiles(vec!["/tmp/a\x15b".into()]));
+    assert_eq!(a.paste_confirm().unwrap().reason, PasteReason::Controls);
+    assert!(writes(&mut a).is_empty());
+    key(&mut a, Key::Enter);
+    assert_eq!(writes(&mut a), [b"'/tmp/a b'".to_vec()]);
+}
+
+#[test]
 fn paste_editor_ignores_late_clipboard_and_sends_only_to_the_original_pane() {
     let mut a = app();
     let original = a.focused_pane().unwrap();

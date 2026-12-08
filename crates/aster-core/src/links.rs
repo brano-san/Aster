@@ -7,6 +7,16 @@ pub struct Link {
 
 const SCHEMES: &[&str] = &["https://", "http://", "ftp://", "file://"];
 
+pub(crate) fn tooltip(target: &str) -> String {
+    let chars = target.chars().filter(|c| !c.is_control());
+    if chars.clone().take(81).count() <= 80 { return chars.collect(); }
+    let mut result: String = chars.clone().take(40).collect();
+    result.push('…');
+    let tail: Vec<_> = chars.rev().take(39).collect();
+    result.extend(tail.into_iter().rev());
+    result
+}
+
 fn stops(c: char) -> bool {
     c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '|' | '\0')
 }

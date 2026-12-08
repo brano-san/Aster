@@ -176,6 +176,8 @@ struct Remote {
 }
 
 impl Pty for Remote {
+    fn repaints_on_resize(&self) -> bool { cfg!(windows) }
+
     fn resize(&self, cols: u16, rows: u16) {
         let mut payload = cols.to_le_bytes().to_vec();
         payload.extend_from_slice(&rows.to_le_bytes());
