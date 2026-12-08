@@ -23,29 +23,56 @@ fn word_start(prev: Option<char>, c: char) -> bool {
 }
 
 fn fold(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
+    match c {
+        'A'..='Z' => c.to_ascii_lowercase(),
+        '\0'..='\u{7f}' | 'а'..='я' => c,
+        'А'..='Я' => char::from_u32(c as u32 + 0x20).unwrap_or(c),
+        _ => c.to_lowercase().next().unwrap_or(c),
+    }
+}
+
+fn query_chars(query: &str) -> impl Iterator<Item = char> + '_ {
+    query.chars().filter(|c| !c.is_whitespace()).map(fold)
+}
+
+fn subsequence(query: &str, text: &str) -> bool {
+    let mut wanted = query_chars(query);
+    let Some(mut next) = wanted.next() else { return true };
+    for c in text.chars().take(MAX_LEN) {
+        if fold(c) == next {
+            match wanted.next() {
+                Some(c) => next = c,
+                None => return true,
+            }
+        }
+    }
+    false
 }
 
 pub fn fuzzy(query: &str, text: &str) -> Option<Match> {
-    let q: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).map(fold).collect();
+    if !subsequence(query, text) {
+        return None;
+    }
+    let q: Vec<char> = query_chars(query).collect();
     if q.is_empty() {
         return Some(Match { score: 0, ranges: Vec::new() });
     }
-    let chars: Vec<(usize, char)> = text.char_indices().take(MAX_LEN).collect();
-    let n = chars.len();
+    let mut previous = None;
+    let cells: Vec<(usize, usize, char, i32)> = text.char_indices().take(MAX_LEN).map(|(start, c)| {
+        let bonus = if word_start(previous.replace(c), c) { WORD } else { 0 };
+        (start, start + c.len_utf8(), fold(c), bonus)
+    }).collect();
+    let n = cells.len();
     if q.len() > n {
         return None;
     }
-    let lower: Vec<char> = chars.iter().map(|&(_, c)| fold(c)).collect();
-    let bonus: Vec<i32> = (0..n).map(|j| if word_start(j.checked_sub(1).map(|p| chars[p].1), chars[j].1) { WORD } else { 0 }).collect();
     let m = q.len();
-    let mut score = vec![NONE; m * n];
-    let mut from = vec![usize::MAX; m * n];
+    let mut dp = vec![(NONE, usize::MAX); m * n];
     for (i, &qc) in q.iter().enumerate() {
         let (mut best, mut best_at) = (NONE, usize::MAX);
         for j in 0..n {
             if i > 0 && j >= 2 {
-                let prev = score[(i - 1) * n + j - 2];
+                let prev = dp[(i - 1) * n + j - 2].0;
                 if prev > NONE && prev - GAP > best - GAP {
                     best_at = j - 2;
                 }
@@ -53,44 +80,36 @@ pub fn fuzzy(query: &str, text: &str) -> Option<Match> {
             } else if i > 0 {
                 best = (best - GAP).max(NONE);
             }
-            if lower[j] != qc {
+            let (_, _, lower, bonus) = cells[j];
+            if lower != qc {
                 continue;
             }
-            let own = HIT + bonus[j];
+            let own = HIT + bonus;
             if i == 0 {
-                score[j] = own + if j == 0 { FIRST } else { -(LEAD * j as i32).min(HIT) };
+                dp[j].0 = own + if j == 0 { FIRST } else { -(LEAD * j as i32).min(HIT) };
                 continue;
             }
-            let run = if j > 0 { score[(i - 1) * n + j - 1] } else { NONE };
+            let run = if j > 0 { dp[(i - 1) * n + j - 1].0 } else { NONE };
             let (via_run, via_gap) = (if run > NONE { run + RUN } else { NONE }, best);
             if via_run == NONE && via_gap <= NONE {
                 continue;
             }
-            let k = i * n + j;
-            if via_run >= via_gap {
-                (score[k], from[k]) = (via_run + own, j - 1);
-            } else {
-                (score[k], from[k]) = (via_gap + own, best_at);
-            }
+            dp[i * n + j] = if via_run >= via_gap { (via_run + own, j - 1) } else { (via_gap + own, best_at) };
         }
     }
     let last = (m - 1) * n;
-    let (end, total) = (0..n).map(|j| (j, score[last + j])).filter(|&(_, s)| s > NONE).max_by_key(|&(j, s)| (s, std::cmp::Reverse(j)))?;
-    let mut at = vec![0; m];
+    let (end, total) = (0..n).map(|j| (j, dp[last + j].0)).filter(|&(_, s)| s > NONE).max_by_key(|&(j, s)| (s, std::cmp::Reverse(j)))?;
+    let mut ranges: Vec<Range<usize>> = Vec::with_capacity(m);
     let mut j = end;
     for i in (0..m).rev() {
-        at[i] = j;
-        j = from[i * n + j];
-    }
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    for &j in &at {
-        let (start, c) = chars[j];
-        let r = start..start + c.len_utf8();
+        let (start, stop, ..) = cells[j];
         match ranges.last_mut() {
-            Some(prev) if prev.end == r.start => prev.end = r.end,
-            _ => ranges.push(r),
+            Some(next) if next.start == stop => next.start = start,
+            _ => ranges.push(start..stop),
         }
+        j = dp[i * n + j].1;
     }
+    ranges.reverse();
     Some(Match { score: total, ranges })
 }
 

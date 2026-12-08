@@ -40,3 +40,30 @@ fn contiguous_runs_and_word_starts_rank_higher() {
     assert!(score("ts", "Toggle Subfolders") > score("ts", "Tests"), "two word starts beat a start and a later letter");
     assert!(score("sp", "Split Right") > score("sp", "Show preview"));
 }
+
+#[test]
+fn quick_rejection_agrees_with_the_full_match() {
+    let long = format!("{}z", "a".repeat(MAX_LEN));
+    assert_eq!(fuzzy("z", &long), None, "letters past the length limit never match");
+    assert!(fuzzy("az", &format!("{}z", "a".repeat(MAX_LEN - 2))).is_some());
+    for (q, text) in [("ab", "ba"), ("aa", "a"), ("Ä", "ä"), ("a b", "ab"), ("ss", "ß"), ("x", ""), ("st", "Size of strings")] {
+        assert_eq!(subsequence(q, text), fuzzy_reference(q, text), "{q:?} in {text:?}");
+        assert_eq!(fuzzy(q, text).is_some(), subsequence(q, text), "{q:?} in {text:?}");
+    }
+}
+
+fn fuzzy_reference(query: &str, text: &str) -> bool {
+    let lower: Vec<char> = text.chars().take(MAX_LEN).map(fold).collect();
+    let mut at = 0;
+    query.chars().filter(|c| !c.is_whitespace()).map(fold).all(|q| match lower[at..].iter().position(|&c| c == q) {
+        Some(found) => { at += found + 1; true }
+        None => false,
+    })
+}
+
+#[test]
+fn folding_matches_the_first_lowercase_char_everywhere() {
+    for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+        assert_eq!(fold(c), c.to_lowercase().next().unwrap_or(c), "{c:?}");
+    }
+}

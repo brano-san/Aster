@@ -111,12 +111,14 @@ impl App {
         let ids: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.exited.is_none() && p.pending.is_none()).map(|(id, _)| *id).collect();
         for pane in ids {
             let Some(p) = self.panes.get(&pane) else { continue };
-            let (line, at, tail) = {
+            let waiting = self.prompts.get(&pane).is_some_and(|prompt| !prompt.offer);
+            let (at, asking, tail) = {
                 let t = p.terminal.lock();
                 let (line, at) = t.prompt_line();
-                (line, at, t.tail_lines(3).join("\n").to_lowercase())
+                let asking = aster_proto::prompt::is_password_prompt(&line);
+                let tail = if waiting && !asking { t.tail_lines(3).join("\n").to_lowercase() } else { String::new() };
+                (at, asking, tail)
             };
-            let asking = aster_proto::prompt::is_password_prompt(&line);
             match self.prompts.get_mut(&pane) {
                 None if asking => {
                     let Some(key) = self.secret_key(pane) else { continue };

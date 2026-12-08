@@ -356,6 +356,7 @@ pub struct App {
     pub(crate) hover_state: crate::hover::HoverState,
     pub(crate) tab_strip: crate::tab_motion::TabStrip,
     pub(crate) hover_link: Option<HoverLink>,
+    pub(crate) link_cache: crate::hover::LinkCache,
     pub(crate) overlay: Option<Overlay>,
     pub(crate) tab_pick_probe: Option<crate::tab_picks::TabPickProbe>,
     pub(crate) quick_selection: Option<crate::quick_selection::QuickSelection>,
@@ -554,6 +555,7 @@ impl App {
             hover_state: Default::default(),
             tab_strip: Default::default(),
             hover_link: None,
+            link_cache: Default::default(),
             overlay: None,
             tab_pick_probe: None,
             quick_selection: None,
@@ -3570,7 +3572,7 @@ impl App {
         }
     }
 
-    fn link_at(&self, x: f32, y: f32) -> Option<HoverLink> {
+    fn link_at(&mut self, x: f32, y: f32) -> Option<HoverLink> {
         if self.overlay.is_some() || !matches!(self.drag, Drag::None) {
             return None;
         }
@@ -3580,18 +3582,7 @@ impl App {
         }
         let (line, col, _) = self.cell_at(pane, rect, x, y);
         let p = self.panes.get(&pane)?;
-        let lines = {
-            let t = p.terminal.lock();
-            if t.mode().intersects(TermMode::MOUSE_MODE) {
-                return None;
-            }
-            t.visible_logical_lines()
-        };
-        let logical = lines.into_iter().find(|l| l.cells.iter().any(|&(row, _)| row == line))?;
-        let at = logical.cells.iter().position(|&(row, c)| row == line && c >= col)?;
-        let links = if p.profile.is_local() && !p.profile.is_wsl() { crate::links::find_local_links(&logical.text) } else { crate::links::find_links(&logical.text) };
-        let link = links.into_iter().find(|l| (l.start..l.end).contains(&at))?;
-        Some(HoverLink { pane, segments: crate::links::segments(&logical.cells, link.start, link.end), target: link.target })
+        self.link_cache.link(pane, &p.terminal, p.profile.is_local() && !p.profile.is_wsl(), line, col)
     }
 
     fn click_count(&mut self, x: f32, y: f32, clicks: u8, button: MouseButton) -> u8 {

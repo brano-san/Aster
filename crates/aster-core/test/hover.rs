@@ -41,3 +41,26 @@ fn hover_commits_the_target_without_motion_when_disabled() {
     assert_eq!(fill(&glow, 1, now, ink), None);
     assert_eq!(fill(&glow, 2, now, ink), Some(ink));
 }
+
+#[test]
+fn link_cache_follows_terminal_changes() {
+    let terminal: Shared = Arc::new(FairMutex::new(Terminal::new(Size::new(40, 3), Default::default(), Arc::new(|_| {}))));
+    terminal.lock().feed(b"see https://a.example/x now");
+    let mut cache = LinkCache::default();
+    let first = cache.link(1, &terminal, false, 0, 6).expect("a link under the pointer");
+    assert_eq!(first.target, "https://a.example/x");
+    assert_eq!(first.segments, vec![(0, 4, 23)]);
+    assert_eq!(cache.link(1, &terminal, false, 0, 1), None);
+    assert_eq!(cache.link(1, &terminal, false, 0, 6), Some(first.clone()));
+    assert_eq!(cache.link(2, &terminal, false, 0, 6).map(|l| l.pane), Some(2));
+    terminal.lock().feed(b"\r\x1b[2Kopen https://b.example/y");
+    assert_eq!(cache.link(1, &terminal, false, 0, 6).map(|l| l.target), Some("https://b.example/y".to_owned()));
+    terminal.lock().feed(b"\r\x1b[2Kmain.rs:12 done");
+    assert_eq!(cache.link(1, &terminal, false, 0, 2), None);
+    assert_eq!(cache.link(1, &terminal, true, 0, 2).map(|l| l.target), Some("main.rs:12".to_owned()));
+    terminal.lock().feed(b"\x1b[?1000h");
+    assert_eq!(cache.link(1, &terminal, true, 0, 2), None);
+    let other: Shared = Arc::new(FairMutex::new(Terminal::new(Size::new(40, 3), Default::default(), Arc::new(|_| {}))));
+    other.lock().feed(b"https://c.example/z");
+    assert_eq!(cache.link(1, &other, false, 0, 3).map(|l| l.target), Some("https://c.example/z".to_owned()));
+}
