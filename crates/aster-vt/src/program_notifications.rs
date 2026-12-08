@@ -1,4 +1,4 @@
-use crate::VtEvent;
+use crate::{NotificationReports, VtEvent};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
@@ -9,7 +9,7 @@ const MAX_PENDING: usize = 32;
 struct Parts {
     title: Vec<u8>,
     body: Vec<u8>,
-    report: bool,
+    report: NotificationReports,
 }
 
 #[derive(Default)]
@@ -30,11 +30,13 @@ impl Notifications {
         if let Some(body) = payload.strip_prefix(b"9;") {
             let first = body.split(|&b| b == b';').next()?;
             if std::str::from_utf8(first).ok().and_then(|v| v.parse::<u8>().ok()).is_some_and(|n| (1..=12).contains(&n)) { return None; }
-            return Some(VtEvent::Notify { title: String::new(), body: text(body), id: String::new(), report: false });
+            let body = text(body);
+            if body.is_empty() { return None; }
+            return Some(VtEvent::Notify { title: String::new(), body, id: String::new(), report: NotificationReports::default() });
         }
         if let Some(fields) = payload.strip_prefix(b"777;notify;") {
-            let separator = fields.iter().position(|&b| b == b';')?;
-            return Some(VtEvent::Notify { title: text(&fields[..separator]), body: text(&fields[separator+1..]), id: String::new(), report: false });
+            let mut fields = fields.splitn(2, |&b| b == b';');
+            return Some(VtEvent::Notify { title: text(fields.next()?), body: text(fields.next().unwrap_or_default()), id: String::new(), report: NotificationReports::default() });
         }
         let fields = payload.strip_prefix(b"99;")?;
         let separator = fields.iter().position(|&b| b == b';')?;
@@ -54,7 +56,7 @@ impl Notifications {
             }
         }
         if id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b)) { return None; }
-        if close || part == "close" {
+        if part == "close" {
             self.pending.remove(id);
             return Some(VtEvent::CloseNotification(id.to_owned()));
         }
@@ -69,9 +71,10 @@ impl Notifications {
         let field = if part == "title" { &mut parts.title } else { &mut parts.body };
         let capacity = (4 * (LIMIT + 1)).saturating_sub(field.len());
         field.extend(bytes.iter().copied().filter(|&b| b >= 32 && b != 127).take(capacity));
-        parts.report |= report;
+        parts.report.activation |= report && !id.is_empty();
+        parts.report.close |= close && !id.is_empty();
         if done {
-            Some(VtEvent::Notify { title: text(&parts.title), body: text(&parts.body), id: id.into(), report: parts.report && !id.is_empty() })
+            Some(VtEvent::Notify { title: text(&parts.title), body: text(&parts.body), id: id.into(), report: parts.report })
         } else {
             self.pending.insert(id.into(), parts);
             None

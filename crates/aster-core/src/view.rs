@@ -1640,7 +1640,7 @@ impl App {
         let scrollbar = if has_matches { None } else { self.terminal_scrollbar(rect, &t) };
         let scroll = t.history().saturating_sub(t.display_offset()) as f32;
         let copy_cursor = self.copy_mode.filter(|mode| mode.pane == id).map(|mode| mode.line + t.display_offset() as i32).filter(|row| (0..t.size().rows as i32).contains(row));
-        let blocks = stamp.is_none().then(|| crate::command_blocks::Decorations::new(&t, &self.config.terminal, rect, inner, m.h, s));
+        let blocks = stamp.is_none().then(|| crate::command_blocks::Decorations::new(&t, &self.config.terminal, rect, inner, m.h, s, &mut self.panes.get_mut(&id).unwrap().decoration_text));
         drop(t);
         if let (Some(row), Some(mode)) = (copy_cursor, self.copy_mode) {
             let r = Rect::new(ox + mode.col as f32 * m.w, oy + row as f32 * m.h, m.w, m.h);
@@ -1695,19 +1695,16 @@ impl App {
         if let Some(blocks) = blocks {
             for (strip, ink) in blocks.strips { g.dl.rect(strip, ink); }
             for tick in blocks.ticks { g.dl.rect(tick.rect, crate::command_blocks::status_color(Some(1))); }
-            if let Some((r, sticky, status)) = blocks.header {
+            if let Some(r) = blocks.header {
                 let font = FontStyle::new(FontFamily::Mono, px, false);
-                let exit = if sticky.running { crate::i18n::t("Running").to_owned() } else {
-                    tf("exit code {code}", &[("code", &status.map_or_else(|| "—".into(), |code| code.to_string()))])
-                };
-                let detail = format!("{exit} · {}", crate::command_output::duration(sticky.duration_ms));
+                let text = &self.panes[&id].decoration_text;
                 let pad = 5.0 * s;
-                let detail_width = g.measure(&detail, font).min(r.w * 0.5);
+                let detail_width = g.measure(&text.detail, font).min(r.w * 0.5);
                 let detail_x = r.right() - detail_width - pad;
                 g.dl.rect(r, theme.surface);
                 g.dl.rect(Rect::new(r.x, r.bottom()-s, r.w, s), theme.divider);
-                g.text(r.x + pad, r.y + m.baseline, &sticky.command, font, theme.text, (detail_x - r.x - pad*2.0).max(0.0));
-                g.text(detail_x, r.y + m.baseline, &detail, font, theme.text_dim, detail_width);
+                g.text(r.x + pad, r.y + m.baseline, &text.title, font, theme.text, (detail_x - r.x - pad*2.0).max(0.0));
+                g.text(detail_x, r.y + m.baseline, &text.detail, font, theme.text_dim, detail_width);
             }
             if let Some(r) = blocks.chip {
                 g.dl.round_rect(r, theme.overlay, 5.0*s);
@@ -1723,11 +1720,11 @@ impl App {
         }
         if self.config.terminal.link_tooltip && self.menu.is_none() && self.overlay.is_none() && self.drag == Drag::None {
             if let Some(link) = self.hover_link.as_ref().filter(|link| link.pane == id) {
-                let text = crate::links::tooltip(&link.target);
                 let scale = self.ui();
+                let text = self.panes.get_mut(&id).unwrap().decoration_text.tooltip(&link.target);
                 let style = FontStyle::new(FontFamily::Ui, 12.0 * scale, false);
                 let pad = 7.0 * scale;
-                let width = (g.measure(&text, style) + 2.0 * pad).ceil().min(rect.w);
+                let width = (g.measure(text, style) + 2.0 * pad).ceil().min(rect.w);
                 let height = (24.0 * scale).min(rect.h);
                 let x = (self.mouse.0 + pad).min(rect.right() - width).max(rect.x);
                 let below = self.mouse.1 + 18.0 * scale;
@@ -1736,7 +1733,7 @@ impl App {
                 g.dl.round_rect(tip, theme.overlay, 4.0 * scale);
                 g.dl.outline(tip, theme.overlay_border, 4.0 * scale, scale);
                 let base = baseline(g, tip, style);
-                g.text(tip.x + pad, base, &text, style, theme.text, (width - 2.0 * pad).max(0.0));
+                g.text(tip.x + pad, base, text, style, theme.text, (width - 2.0 * pad).max(0.0));
             }
         }
     }

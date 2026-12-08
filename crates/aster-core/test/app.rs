@@ -2958,3 +2958,41 @@ fn set_config_rebuilds_profiles_and_bindings_when_their_settings_change() {
     assert!(!a.profiles.iter().any(|p| p.id == "custom"));
     assert!(a.keymap.bindings_of(&Action::SplitRight).any(|b| crate::keymap::format_binding(b) == "Ctrl-K Ctrl-R"));
 }
+
+#[test]
+fn prompt_click_clearing_selection_sends_no_cursor_keys() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let pane = a.focused_pane().unwrap();
+    let terminal = a.terminal(pane).unwrap();
+    terminal.lock().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07abcd");
+    terminal.lock().select_all();
+    let grid = view::pane_inner_with(a.pane_terminal_rect(pane, a.layout.panes[0].1), a.ui(), &a.config.terminal);
+    let m = a.metrics.unwrap();
+    let (x, y) = (grid.x + m.w * 3.1, grid.y + m.h * 0.5);
+    a.on_down(x, y, MouseButton::Left, 1);
+    a.on_up(x, y, MouseButton::Left);
+    assert!(!a.terminal(pane).unwrap().lock().has_selection());
+    assert!(writes(&a.take_effects()).is_empty());
+}
+
+#[test]
+fn snippets_always_filter_controls_in_raw_paste_mode() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    a.config.terminal.paste_raw_controls = true;
+    a.paste_snippet_text("left\x03right", false);
+    assert_eq!(writes(&a.take_effects()), [b"left right".to_vec()]);
+}
+
+#[test]
+fn detected_path_uses_system_opener_when_pane_has_no_local_path_context() {
+    let (mut a, mut gfx) = app();
+    a.open_tab(Profile { ssh: Some("user@host".into()), ..Default::default() });
+    a.frame(&mut gfx, false);
+    let pane = a.focused_pane().unwrap();
+    a.use_link(HoverLink { pane, target: "/srv/log".into(), explicit: false, segments: Vec::new() }, false);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Open(path) if path == "/srv/log")));
+}

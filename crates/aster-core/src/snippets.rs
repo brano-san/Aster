@@ -1,7 +1,7 @@
 use crate::app::{App, TOAST};
 use crate::config::Snippet;
 use crate::i18n::{t, tf};
-use crate::keys::paste_bytes_with_controls;
+use crate::keys::paste_bytes;
 use crate::overlay::Pick;
 use aster_vt::TermMode;
 
@@ -46,7 +46,7 @@ impl App {
             text = text.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ");
         }
         if !text.trim().is_empty() {
-            let mut bytes = paste_bytes_with_controls(&text, mode, self.config.terminal.trim_whitespace_on_paste, self.config.terminal.paste_raw_controls);
+            let mut bytes = paste_bytes(&text, mode, self.config.terminal.trim_whitespace_on_paste);
             if run {
                 bytes.push(b'\r');
                 if mode.contains(TermMode::LINE_FEED_NEW_LINE) { bytes.push(b'\n'); }

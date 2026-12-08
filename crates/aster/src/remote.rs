@@ -96,7 +96,8 @@ pub fn file_reply(reply: sftp::Reply) -> FileReply {
         sftp::Reply::Uploaded { id, remote } => FileReply::Uploaded { id, remote },
         sftp::Reply::Changed { dir } => FileReply::Changed { dir },
         sftp::Reply::Editing { id, local } => FileReply::Editing { id, local },
-        sftp::Reply::Saved { id, remote } => FileReply::Saved { id, remote },
+        sftp::Reply::Saved { id, remote, .. } => FileReply::Saved { id, remote },
+        sftp::Reply::SaveFailed { id, error } => FileReply::SaveFailed { id, error: aster_core::i18n::ssh_error(&error) },
         sftp::Reply::Failed { id, error } => FileReply::Failed { id, error: aster_core::i18n::ssh_error(&error) },
     }
 }

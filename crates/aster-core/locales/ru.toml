@@ -133,6 +133,7 @@
 "Receiving {file}" = "Получение {file}"
 "Cannot save {file}: {reason}" = "Не удалось сохранить {file}: {reason}"
 "Cannot write {file}" = "Не удалось записать {file}"
+"Saved {path}" = "Сохранено в {path}"
 "Saved {file} to {path}" = "Файл {file} сохранён в {path}"
 "Transfer complete" = "Передача завершена"
 "Transfer cancelled" = "Передача отменена"

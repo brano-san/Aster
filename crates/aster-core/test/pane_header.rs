@@ -82,3 +82,19 @@ fn changing_a_busy_pane_profile_asks_asynchronously_and_keeps_its_slot() {
     assert_eq!(a.panes[&new].name.as_deref(), Some("Build output"));
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Kill { pane, .. } if *pane == old)));
 }
+
+#[test]
+fn program_status_preserves_pane_header_height() {
+    let mut a = app();
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    let rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+    for titles in [false, true] {
+        a.config.appearance.pane_titles = titles;
+        let height = a.pane_header(pane, rect).h;
+        for state in [Some(aster_vt::ProgramState::Waiting), None] {
+            a.panes.get_mut(&pane).unwrap().status.state = state;
+            assert_eq!(a.pane_header(pane, rect).h, height);
+        }
+    }
+}

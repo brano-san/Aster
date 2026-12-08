@@ -4,10 +4,49 @@ use crate::panes::PaneId;
 use aster_gfx::render::{Color, Rect};
 use aster_vt::{Scroll, StickyCommand, Terminal};
 
+#[derive(Default)]
+pub(crate) struct TextCache {
+    command_id: Option<u64>,
+    source: String,
+    pub title: String,
+    detail_key: Option<(bool, Option<i32>, u64, &'static str)>,
+    pub detail: String,
+    link: Option<(String, String)>,
+}
+
+impl TextCache {
+    fn header(&mut self, sticky: &StickyCommand<'_>, status: Option<i32>) {
+        if self.command_id != Some(sticky.id) || self.source != sticky.command {
+            self.command_id = Some(sticky.id);
+            self.source.clear();
+            self.source.push_str(sticky.command);
+            self.title = sticky.command.lines().collect::<Vec<_>>().join(" ");
+        }
+        let ms = sticky.duration_ms;
+        let rounded = if ms < 1000 { ms } else { (ms / 100 + u64::from(ms % 100 >= 50)).saturating_mul(100) };
+        let duration = if rounded < 60_000 { rounded } else if rounded < 3_600_000 { rounded / 1000 * 1000 } else { rounded / 60_000 * 60_000 };
+        let key = (sticky.running, status, duration, crate::i18n::language());
+        if self.detail_key != Some(key) {
+            let exit = if sticky.running { crate::i18n::t("Running").to_owned() } else {
+                crate::i18n::tf("exit code {code}", &[("code", &status.map_or_else(|| "—".into(), |code| code.to_string()))])
+            };
+            self.detail = format!("{exit} · {}", crate::command_output::duration(ms));
+            self.detail_key = Some(key);
+        }
+    }
+
+    pub fn tooltip(&mut self, target: &str) -> &str {
+        if self.link.as_ref().is_none_or(|(key, _)| key != target) {
+            self.link = Some((target.to_owned(), crate::links::tooltip(target)));
+        }
+        &self.link.as_ref().unwrap().1
+    }
+}
+
 pub(crate) struct Decorations {
     pub strips: Vec<(Rect, Color)>,
     pub ticks: Vec<crate::search::RulerMark>,
-    pub header: Option<(Rect, StickyCommand, Option<i32>)>,
+    pub header: Option<Rect>,
     pub chip: Option<Rect>,
 }
 
@@ -26,7 +65,9 @@ fn chip_rect(grid: Rect, scale: f32) -> Option<Rect> {
 }
 
 impl Decorations {
-    pub fn new(t: &Terminal, cfg: &config::Terminal, pane: Rect, grid: Rect, row: f32, scale: f32) -> Self {
+    pub fn new(t: &Terminal, cfg: &config::Terminal, pane: Rect, grid: Rect, row: f32, scale: f32, cache: &mut TextCache) -> Self {
+        let chip = (cfg.new_output_chip && t.has_new_output()).then(|| chip_rect(grid, scale)).flatten();
+        if !t.has_command_blocks() { return Self { strips: Vec::new(), ticks: Vec::new(), header: None, chip }; }
         let mut strips = Vec::new();
         let mut header = None;
         if cfg.command_status_strip || cfg.sticky_command && t.display_offset() > 0 {
@@ -35,7 +76,10 @@ impl Decorations {
                     strips.push((Rect::new(pane.x, grid.y + block.rows.start as f32 * row, (3.0 * scale).round().max(1.0), block.rows.len() as f32 * row), status_color(block.status)));
                 }
                 if cfg.sticky_command {
-                    if let Some(sticky) = block.sticky { header = Some((header_rect(grid, row, scale), sticky, block.status)); }
+                    if let Some(sticky) = block.sticky {
+                        cache.header(&sticky, block.status);
+                        header = Some(header_rect(grid, row, scale));
+                    }
                 }
             }
         }
@@ -44,7 +88,6 @@ impl Decorations {
             let track = Rect::new(ruler.x - ruler.w, ruler.y, ruler.w, ruler.h);
             crate::search::ruler_marks(track, &t.failed_command_rows(), None, t.history() + t.size().rows)
         } else { Vec::new() };
-        let chip = (cfg.new_output_chip && t.has_new_output()).then(|| chip_rect(grid, scale)).flatten();
         Self { strips, ticks, header, chip }
     }
 }

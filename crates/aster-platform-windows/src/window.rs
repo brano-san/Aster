@@ -1,7 +1,7 @@
 use crate::{accessibility, err};
 use aster_core::config::WindowFrame;
 use aster_core::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, PasteTarget, Preedit};
-use aster_core::notifications::{Notification, Target};
+use aster_core::notifications::Notification;
 use aster_gfx::render::Rect;
 use aster_platform::{DockSlide, DockSpec, Placement, PlatformError, Waker, Window, WindowHandler, WindowId, WindowOptions, WindowSystem};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -53,7 +53,7 @@ enum HubEvent {
     Balloon(WindowId, Notification),
     WithdrawBalloon(u64),
     Toast(windows::UI::Notifications::ToastNotification),
-    NotificationClicked(WindowId, Target),
+    NotificationEvent(WindowId, Event),
 }
 
 #[derive(Clone)]
@@ -326,8 +326,11 @@ impl Window for Win32Window {
         let fallback = notification.clone();
         let started = std::thread::Builder::new().name("aster-notification".into()).spawn(move || {
             let activate = queue.clone();
-            let tab = notification.target;
-            match crate::notifications::toast(&notification, move || activate.post(HubEvent::NotificationClicked(window, tab))) {
+            let dismiss = queue.clone();
+            let target = notification.target;
+            match crate::notifications::toast(&notification,
+                move || activate.post(HubEvent::NotificationEvent(window, Event::NotificationClicked(target))),
+                move || dismiss.post(HubEvent::NotificationEvent(window, Event::NotificationDismissed(target)))) {
                 Ok(Some(toast)) => queue.post(HubEvent::Toast(toast)),
                 Ok(None) => queue.post(HubEvent::Balloon(window, notification)),
                 Err(error) => {
@@ -995,8 +998,8 @@ unsafe fn hub_dispatch<H: WindowHandler<Win32>>(ctx: *const (), msg: u32, wp: WP
         return;
     }
     if msg == crate::tray::CALLBACK {
-        if let Some((window, tab)) = sh.tray.balloon_click(wp, lp) {
-            sh.queue.post(HubEvent::NotificationClicked(window, tab));
+        if let Some((window, event)) = sh.tray.balloon_event(wp, lp) {
+            sh.queue.post(HubEvent::NotificationEvent(window, event));
         } else if let Some(command) = sh.tray.command(wp, lp) {
             sh.tray_command(command);
         }
@@ -1043,9 +1046,9 @@ unsafe fn hub_dispatch<H: WindowHandler<Win32>>(ctx: *const (), msg: u32, wp: WP
             if toasts.len() >= 64 { toasts.pop_front(); }
             toasts.push_back(toast);
         }
-        Ok(HubEvent::NotificationClicked(window, tab)) => {
+        Ok(HubEvent::NotificationEvent(window, event)) => {
             if let Some(n) = sh.nodes().iter().find(|n| n.window.id == window) {
-                n.send(Event::NotificationClicked(tab));
+                n.send(event);
                 if n.window.redraw.get() {
                     n.redraw_now();
                 }

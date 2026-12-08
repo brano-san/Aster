@@ -45,6 +45,7 @@ pub enum FileReply {
     Changed { dir: String },
     Editing { id: u64, local: PathBuf },
     Saved { id: u64, remote: String },
+    SaveFailed { id: u64, error: String },
     Failed { id: Option<u64>, error: String },
 }
 
@@ -938,9 +939,15 @@ impl App {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
                     if let TransferState::Editing { saves } = &mut t.state {
                         *saves += 1;
+                        self.toast(crate::i18n::tf("Saved {path}", &[("path", &remote)]), crate::app::TOAST);
                     }
                 }
                 self.refresh_files(pane, parent(&remote));
+            }
+            FileReply::SaveFailed { id, error } => {
+                if self.transfers.iter().any(|t| t.pane == pane && t.id == id && matches!(t.state, TransferState::Editing { .. })) {
+                    self.toast(error, crate::app::TOAST);
+                }
             }
             FileReply::Failed { id: Some(id), error } => {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {

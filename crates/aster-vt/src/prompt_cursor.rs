@@ -12,7 +12,6 @@ impl Marks {
         let grid = term.grid_mut();
         let blank = crate::Cell::default();
         for line in first..=last { grid[Line(line)].reset(&blank); }
-        grid.cursor.point = Point::new(Line(first.max(0)), Column(0));
         grid.cursor.input_needs_wrap = false;
         self.input = None;
         self.input_end = None;
@@ -22,7 +21,14 @@ impl Marks {
         let Some(end) = &mut self.input_end else { return };
         if term.mode().contains(TermMode::ALT_SCREEN) { return; }
         let c = &term.grid().cursor;
-        *end = (*end).max(Position { row: self.base + i64::from(c.point.line.0), column: c.point.column.0 + usize::from(c.input_needs_wrap) });
+        let cursor = Position { row: self.base + i64::from(c.point.line.0), column: c.point.column.0 + usize::from(c.input_needs_wrap) };
+        if cursor >= *end { *end = cursor; return; }
+        if self.input.is_none_or(|start| cursor < start) { return; }
+        let row = &term.grid()[c.point.line];
+        let limit = if cursor.row == end.row { end.column.min(term.columns()) } else { term.columns() };
+        if let Some(index) = row[..][cursor.column..limit].iter().position(|cell| cell.flags.contains(Flags::DIM)) {
+            *end = Position { row: cursor.row, column: cursor.column + index };
+        }
     }
 
     pub(crate) fn trim_input(&mut self, term: &Term<Listener>, below: bool) {
@@ -31,7 +37,7 @@ impl Marks {
         let c = &term.grid().cursor;
         let row = self.base + i64::from(c.point.line.0);
         if row == end.row || below && row < end.row {
-            *end = Position { row, column: c.point.column.0.max(term.grid()[c.point.line].line_length().0) };
+            *end = (*end).min(Position { row, column: c.point.column.0.max(term.grid()[c.point.line].line_length().0) });
         }
     }
 }
@@ -47,15 +53,15 @@ impl Terminal {
         let cursor = Point::new(c.point.line, Column(c.point.column.0 + usize::from(c.input_needs_wrap)));
         let position = |point: Point| Position { row: marks.base + i64::from(point.line.0), column: point.column.0 };
         let end = end.max(position(cursor));
-        if target.line < self.term.topmost_line() || target.line > self.term.bottommost_line() || target.column >= Column(self.size.cols) || !(start..=end).contains(&position(target)) || position(cursor) < start { return None; }
+        if target.line < self.term.topmost_line() || target.line > self.term.bottommost_line() || target.column >= Column(self.size.cols) || position(target) < start || position(target).row > end.row || position(cursor) < start { return None; }
         let length = |line: Line| {
             let mut len = grid[line].line_length().0;
             if line == cursor.line { len = len.max(cursor.column.0); }
-            if marks.base + i64::from(line.0) == end.row { len = len.max(end.column); }
+            if marks.base + i64::from(line.0) == end.row { len = end.column; }
             len.min(self.size.cols)
         };
         let len = length(target.line);
-        if target.column.0 > len { return None; }
+        if target.column.0 > len && (position(target).row != end.row || grid[target].c != ' ') { return None; }
         let flags = grid[target].flags;
         let after = flags.contains(Flags::WIDE_CHAR_SPACER) || side == Side::Right && !flags.contains(Flags::WIDE_CHAR);
         target.column.0 = (target.column.0 + usize::from(after)).min(len);
@@ -64,9 +70,20 @@ impl Terminal {
         for y in first.line.0..=last.line.0 {
             let line = Line(y);
             let row = &grid[line];
-            let from = if line == first.line { first.column.0 } else { 0 };
+            let prefix = if marks.base + i64::from(y) == start.row { start.column }
+                else if line > self.term.topmost_line() && grid[Line(y - 1)][self.term.last_column()].flags.contains(Flags::WRAPLINE) { 0 }
+                else {
+                    let original = i32::try_from(start.row - marks.base).ok().map(Line)?;
+                    if original < self.term.topmost_line() || start.column == 0 || start.column > self.size.cols { return None; }
+                    if !row[..][..start.column].iter().zip(&grid[original][..][..start.column]).all(|(a, b)| a.c == b.c) { return None; }
+                    start.column
+                };
+            let from = if line == first.line { first.column.0 } else { prefix };
+            if from < prefix || line == last.line && last.column.0 < prefix { return None; }
             let to = if line == last.line { last.column.0 } else { length(line) };
-            count += row[..][from.min(to)..to].iter().filter(|c| !c.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)).count() as isize;
+            let cells = &row[..][from.min(to)..to];
+            if sign > 0 && cells.iter().any(|c| c.flags.contains(Flags::DIM)) { return None; }
+            count += cells.iter().filter(|c| !c.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)).count() as isize;
             if line != last.line && !row[self.term.last_column()].flags.contains(Flags::WRAPLINE) { count += 1; }
         }
         Some(sign * count)

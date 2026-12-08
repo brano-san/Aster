@@ -78,7 +78,7 @@ fn program_notifications_obey_focus_policy_and_pane_rate_limit() {
         let pane = app.focused_pane().unwrap();
         app.config.notifications.from_programs = policy;
         app.on_event(Event::Focus(focused));
-        for _ in 0..2 { app.program_notify(pane, String::new(), "body".into(), "id".into(), false, true); }
+        for _ in 0..2 { app.program_notify(pane, String::new(), "body".into(), "id".into(), Default::default(), true); }
         assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::Notify(_))).count(), count);
     }
 }
@@ -89,7 +89,7 @@ fn program_notification_click_reports_once_and_close_invalidates_clicks() {
         let mut app = output_watch_app();
         let pane = app.focused_pane().unwrap();
         app.on_event(Event::Focus(false));
-        app.program_notify(pane, "title".into(), "body".into(), "test".into(), true, true);
+        app.program_notify(pane, "title".into(), "body".into(), "test".into(), aster_vt::NotificationReports { activation: true, close: false }, true);
         let note = app.take_effects().into_iter().find_map(|e| if let Effect::Notify(note) = e { Some(note) } else { None }).unwrap();
         if close { app.close_program_note(pane, "test"); }
         assert_eq!(note.is_withdrawn(), close);
@@ -158,4 +158,18 @@ fn next_output_watch_ignores_pane_removal_and_disappears_when_the_tab_closes() {
     app.close_tab(0);
     app.on_timer();
     assert!(!app.take_effects().iter().any(|effect| matches!(effect, Effect::Notify(_))));
+}
+
+#[test]
+fn notification_dismissal_reports_once_to_the_originating_pane() {
+    let mut app = output_watch_app();
+    let pane = app.focused_pane().unwrap();
+    app.run(Action::SplitRight);
+    let focus = app.focused_pane();
+    app.terminal(pane).unwrap().lock().feed(b"\x1b]99;i=build:c=1:d=0;Build\x07\x1b]99;i=build:p=body;Done\x07");
+    app.woken();
+    let note = app.take_effects().into_iter().find_map(|e| if let Effect::Notify(n) = e { Some(n) } else { None }).unwrap();
+    for _ in 0..2 { app.on_event(Event::NotificationDismissed(note.target)); }
+    assert_eq!(app.focused_pane(), focus);
+    assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::Write { pane: p, bytes } if *p == pane && bytes == b"\x1b]99;i=build:p=close;\x1b\\")).count(), 1);
 }

@@ -56,6 +56,7 @@ pub struct PasteConfirm {
     pub(crate) buttons: &'static [PasteButton],
     pub(crate) source: Option<(crate::panes::PaneId, String)>,
     targets: Vec<crate::panes::PaneId>,
+    filter_controls: bool,
     line_count: usize,
     preview: Vec<String>,
 }
@@ -193,17 +194,21 @@ impl App {
     }
 
     pub(crate) fn ask_paste(&mut self, text: String, reason: PasteReason) {
+        self.ask_paste_for(text, reason, self.paste_targets(), false);
+    }
+
+    pub(crate) fn ask_paste_for(&mut self, text: String, reason: PasteReason, targets: Vec<crate::panes::PaneId>, filter_controls: bool) {
         use PasteButton::{Cancel, Edit, OneLine, Paste};
         let (preview, line_count) = preview(&text);
         let buttons: &[_] = if line_count > 1 { &[Paste, OneLine, Edit, Cancel] } else { &[Paste, Edit, Cancel] };
-        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, source: None, targets: self.paste_targets(), line_count, preview });
+        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, source: None, targets, filter_controls, line_count, preview });
         self.dirty = true;
     }
 
     pub(crate) fn ask_clipboard_write(&mut self, pane: crate::panes::PaneId, name: String, text: String) {
         use PasteButton::{Allow, AllowPane, Deny};
         let (preview, line_count) = preview(&text);
-        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason: PasteReason::Clipboard, buttons: &[Allow, AllowPane, Deny], source: Some((pane, name)), targets: Vec::new(), line_count, preview });
+        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason: PasteReason::Clipboard, buttons: &[Allow, AllowPane, Deny], source: Some((pane, name)), targets: Vec::new(), filter_controls: false, line_count, preview });
         self.dirty = true;
     }
 
@@ -213,7 +218,8 @@ impl App {
     }
 
     fn finish_paste(&mut self, button: PasteButton) {
-        let Some(c) = self.paste_confirm.take() else { return };
+        let Some(mut c) = self.paste_confirm.take() else { return };
+        if c.filter_controls { c.text = c.text.replace(crate::keys::paste_control, " "); }
         self.dirty = true;
         match button {
             PasteButton::Paste | PasteButton::OneLine => {

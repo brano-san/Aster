@@ -320,7 +320,7 @@ pub struct Fs {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PublishFault { Overwrite, Install, Write }
+pub enum PublishFault { Overwrite, Install, Write, DirectoryDenied, ReadOnly, ForeignOwner, Cleanup, Restore, NewMode }
 
 impl Fs {
     pub fn new(root: PathBuf) -> Self {
@@ -411,6 +411,10 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn open(&mut self, id: u32, filename: String, pflags: russh_sftp::protocol::OpenFlags, _a: russh_sftp::protocol::FileAttributes) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+        if filename.contains(".aster-upload-") {
+            if self.publish_fault == Some(PublishFault::DirectoryDenied) { return Err(Self::Error::PermissionDenied); }
+            if self.publish_fault == Some(PublishFault::NewMode) && _a.permissions != Some(0o666) { return Err(Self::Error::Failure); }
+        }
         let options: std::fs::OpenOptions = pflags.into();
         let file = options.open(self.local(&filename)).map_err(code)?;
         let handle = format!("f{}", self.handle());
@@ -448,7 +452,13 @@ impl russh_sftp::server::Handler for Fs {
 
     async fn stat(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
         let meta = std::fs::metadata(self.local(&path)).map_err(code)?;
-        Ok(russh_sftp::protocol::Attrs { id, attrs: attrs(&meta) })
+        let mut attrs = attrs(&meta);
+        if path == "/conf" && self.publish_fault == Some(PublishFault::ReadOnly) { attrs.permissions = Some(0o100444); }
+        if self.publish_fault == Some(PublishFault::ForeignOwner) {
+            attrs.uid = Some(if path == "/conf" { 1050 } else { 1000 });
+            attrs.gid = Some(1000);
+        }
+        Ok(russh_sftp::protocol::Attrs { id, attrs })
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
@@ -466,13 +476,15 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        if filename.contains(".aster-backup-") && self.publish_fault == Some(PublishFault::Cleanup) { return Err(Self::Error::PermissionDenied); }
         std::fs::remove_file(self.local(&filename)).map_err(code)?;
         Ok(status(id))
     }
 
     async fn rename(&mut self, id: u32, oldpath: String, newpath: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
         if self.publish_fault.is_some() && self.local(&newpath).exists() { return Err(Self::Error::Failure); }
-        if self.publish_fault == Some(PublishFault::Install) && oldpath.contains(".aster-upload-") { return Err(Self::Error::Failure); }
+        if self.publish_fault == Some(PublishFault::Restore) && oldpath.contains(".aster-backup-") { return Err(Self::Error::Failure); }
+        if matches!(self.publish_fault, Some(PublishFault::Install | PublishFault::Restore)) && oldpath.contains(".aster-upload-") { return Err(Self::Error::Failure); }
         std::fs::rename(self.local(&oldpath), self.local(&newpath)).map_err(code)?;
         Ok(status(id))
     }

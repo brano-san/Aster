@@ -19,10 +19,19 @@ async fn metadata(session: &SftpSession, path: &str) -> Result<Option<FileAttrib
     }
 }
 
-async fn install(session: &SftpSession, temp: &str, remote: &str) -> Result<(), String> {
+fn ensure_writable(remote: &str, attrs: &FileAttributes) -> Result<(), String> {
+    if !attrs.is_regular() { return Err(format!("{remote} is not a regular file")); }
+    if attrs.permissions.is_some_and(|mode| mode & 0o222 == 0) { return Err(format!("{remote}: permission denied")); }
+    Ok(())
+}
+
+async fn install(session: &SftpSession, temp: &str, remote: &str, original: Option<&FileAttributes>) -> Result<bool, String> {
     let old = metadata(session, remote).await?;
+    if old.is_some() != original.is_some() || old.as_ref().and_then(|a| a.uid) != original.and_then(|a| a.uid) {
+        return Err(format!("{remote}: target changed during upload"));
+    }
     if let Some(meta) = &old {
-        if !meta.is_regular() { return Err(format!("{remote} is not a regular file")); }
+        ensure_writable(remote, meta)?;
         if let Some(mode) = meta.permissions {
             let mut attrs = FileAttributes::empty();
             attrs.permissions = Some(mode & 0o7777);
@@ -30,7 +39,7 @@ async fn install(session: &SftpSession, temp: &str, remote: &str) -> Result<(), 
         }
     }
     match session.rename(temp, remote).await {
-        Ok(()) => return Ok(()),
+        Ok(()) => return Ok(true),
         Err(Error::Status(s)) if old.is_some() && matches!(s.status_code, StatusCode::Failure | StatusCode::PermissionDenied) => {}
         Err(e) => return Err(format!("{temp} -> {remote}: {e}")),
     }
@@ -45,36 +54,69 @@ async fn install(session: &SftpSession, temp: &str, remote: &str) -> Result<(), 
         }
         return Err(format!("{temp} -> {remote}: {e}"));
     }
-    session.remove_file(&backup).await.map_err(|e| format!("{backup}: {e}"))
+    if let Err(e) = session.remove_file(&backup).await { tracing::warn!("saved {remote}, could not remove backup {backup}: {e}"); }
+    Ok(false)
 }
 
-pub(super) async fn publish(session: &SftpSession, remote: &str, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<(), String> {
+async fn write_and_close(mut file: File, path: &str, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<(), String> {
+    let written = write(&mut file).await;
+    written.and(file.shutdown().await.map_err(|e| format!("{path}: {e}")))
+}
+
+async fn in_place(session: &SftpSession, remote: &str, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, String> {
+    let file = match metadata(session, remote).await? {
+        Some(attrs) => {
+            ensure_writable(remote, &attrs)?;
+            session.open_with_flags(remote, OpenFlags::WRITE | OpenFlags::TRUNCATE).await
+        }
+        None => session.open_with_flags(remote, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE).await,
+    }.map_err(|e| format!("{remote}: {e}"))?;
+    write_and_close(file, remote, write).await?;
+    tracing::warn!("saved {remote} in place without atomic replacement");
+    Ok(false)
+}
+
+pub(super) async fn publish(session: &SftpSession, remote: &str, allow_in_place: bool, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, String> {
+    let old = metadata(session, remote).await?;
+    if let Some(attrs) = &old { ensure_writable(remote, attrs)?; }
     let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
-    let (temp, mut file) = loop {
+    let (temp, file) = loop {
         let path = random_sibling(remote, "upload")?;
         let mut attrs = FileAttributes::empty();
-        attrs.permissions = Some(0o600);
+        attrs.permissions = Some(if old.is_some() { 0o600 } else { 0o666 });
         match session.open_with_flags_and_attributes(&path, flags, attrs).await {
             Ok(file) => break (path, file),
+            Err(Error::Status(s)) if allow_in_place && s.status_code == StatusCode::PermissionDenied => return in_place(session, remote, write).await,
             Err(e) => {
                 if metadata(session, &path).await?.is_none() { return Err(format!("{path}: {e}")); }
             }
         }
     };
-    let written = write(&mut file).await;
-    let closed = file.shutdown().await.map_err(|e| format!("{temp}: {e}"));
-    drop(file);
-    let result = match written.and(closed) {
-        Ok(()) => install(session, &temp, remote).await,
-        Err(e) => Err(e),
-    };
-    if let Err(error) = result {
-        if let Err(cleanup) = session.remove_file(&temp).await {
-            if !file_is_missing(&cleanup) { return Err(format!("{error}; {temp}: {cleanup}")); }
+    let mut installed = false;
+    let result = async {
+        if let Some(owner) = old.as_ref().and_then(|attrs| attrs.uid) {
+            let created = metadata(session, &temp).await?;
+            if created.and_then(|attrs| attrs.uid).is_some_and(|uid| uid != owner) {
+                let mut file = file;
+                file.shutdown().await.map_err(|e| format!("{temp}: {e}"))?;
+                if !allow_in_place { return Err(format!("{remote}: replacement would change owner")); }
+                return in_place(session, remote, write).await;
+            }
         }
-        return Err(error);
+        write_and_close(file, &temp, write).await?;
+        let atomic = install(session, &temp, remote, old.as_ref()).await?;
+        installed = true;
+        Ok(atomic)
+    }.await;
+    if !installed {
+        if let Err(cleanup) = session.remove_file(&temp).await {
+            if !file_is_missing(&cleanup) {
+                if let Err(error) = result { return Err(format!("{error}; {temp}: {cleanup}")); }
+                tracing::warn!("saved {remote}, could not remove temporary file {temp}: {cleanup}");
+            }
+        }
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]

@@ -64,6 +64,29 @@ fn live_resize_erases_only_an_opted_in_prompt_and_replays_both_directions() {
 }
 
 #[test]
+fn relative_prompt_redraw_after_resize_preserves_previous_output() {
+    for prompt in ["top\r\n$ \x1b]133;B\x07abc", "$ \x1b]133;B\x07abcdefghijk"] {
+        for width in [9, 20] {
+            let mut t = Terminal::new(Size::new(12, 8), Options::default(), Arc::new(|_| {}));
+            assert!(t.enable_fixture_recording());
+            t.feed(b"first\r\nsecond\r\n");
+            let repaint = format!("\x1b]133;A;redraw=1\x07{prompt}");
+            t.feed(repaint.as_bytes());
+            let cursor = t.cursor();
+            t.resize_session(Size::new(width, 8));
+            assert_eq!((t.cursor().line, t.cursor().col), (cursor.line, cursor.col));
+            t.feed(b"\x1b[A\r\x1b[J");
+            t.feed(repaint.as_bytes());
+            let screen = t.tail_lines(16).concat();
+            let expected = if prompt.starts_with("top") { "firstsecondtop$ abc" } else { "firstsecond$ abcdefghijk" };
+            assert_eq!(screen, expected);
+            let fixture = t.capture_fixture().unwrap();
+            for chunking in Chunking::ALL { fixture.verify(chunking).unwrap(); }
+        }
+    }
+}
+
+#[test]
 fn fixture_capture_rejects_missing_prefixes() {
     let mut terminal = Terminal::new(Size::new(10, 3), Options::default(), Arc::new(|_| {}));
     terminal.feed(b"already running");

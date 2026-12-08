@@ -208,6 +208,7 @@ fn effective_background_blur(appearance: &crate::config::Appearance) -> f32 {
 
 pub(crate) struct Pane {
     pub terminal: Shared,
+    pub(crate) decoration_text: crate::command_blocks::TextCache,
     pub(crate) row_cache: crate::row_cache::Cache,
     pub(crate) highlight_cache: crate::highlights::Cache,
     pub(crate) fixed_grid: bool,
@@ -1191,7 +1192,7 @@ impl App {
         terminal.lock().record_completed_commands(self.config.terminal.command_history && !profile.private && !profile.viewer);
         terminal.lock().watch_lines(crate::highlights::watcher(&self.highlight_rules, &highlight_rules, &profile.id));
         if let Some(error) = errors.first() { self.highlight_notice(error); }
-        self.panes.insert(id, Pane { terminal, notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes.insert(id, Pane { terminal, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
         self.panes[&id].terminal.lock().set_palette(self.pane_palette(id));
         id
     }
@@ -3034,9 +3035,8 @@ impl App {
                     }
                 } else if self.files.is_some() {
                     self.files_dropped(paths);
-                } else if let Some(profile) = self.focused_pane().and_then(|p| self.panes.get(&p)).map(|p| p.profile.clone()) {
-                    let text = dropped_text(&profile, &paths);
-                    self.paste_terminal(text);
+                } else if let Some(pane) = self.focused_pane() {
+                    self.insert_dropped_paths(pane, &paths);
                 }
             }
             Event::FileDragOver { x, y, count } => self.file_drag_over(x, y, count),
@@ -3049,6 +3049,7 @@ impl App {
             }
             Event::Timer => self.on_timer(),
             Event::GlobalHotkey => {}
+            Event::NotificationDismissed(target) => self.notification_dismissed(target),
             Event::NotificationClicked(tab) => self.notification_clicked(tab),
         }
     }
@@ -3630,7 +3631,8 @@ impl App {
         } else if crate::quick_selection::is_url(&link.target) {
             self.push(Effect::Open(link.target));
         } else if !link.explicit || link.target.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://")) {
-            if let Some(effect) = self.open_output_path(link.pane, link.target) { self.push(effect); }
+            if let Some(effect) = self.open_output_path(link.pane, link.target.clone()) { self.push(effect); }
+            else if !link.explicit { self.push(Effect::Open(link.target)); }
             else { self.output_path_failed(); }
         } else { self.output_path_failed(); }
     }
@@ -3915,10 +3917,12 @@ impl App {
                     2 => SelectionType::Semantic,
                     _ => SelectionType::Lines,
                 };
+                let mut had_selection = false;
                 if let Some(p) = self.panes.get(&pane) {
                     let mut t = p.terminal.lock();
                     let point = t.viewport_point(line, col);
-                    if n == 1 && held.shift && t.has_selection() {
+                    had_selection = t.has_selection();
+                    if n == 1 && held.shift && had_selection {
                         t.update_selection(point, side);
                     } else {
                         t.start_selection(ty, point, side);
@@ -3931,7 +3935,7 @@ impl App {
                 if open_link {
                     self.hover_link = self.link_at(x, y);
                 }
-                let prompt_click = (n == 1 && held == Mods::NONE && self.config.terminal.click_moves_cursor).then_some((x, y));
+                let prompt_click = (!had_selection && n == 1 && held == Mods::NONE && self.config.terminal.click_moves_cursor).then_some((x, y));
                 self.drag = Drag::Select { pane, button, open_link, prompt_click, scroll: None };
             }
             MouseButton::Right => match self.config.terminal.right_click {
@@ -4170,7 +4174,7 @@ impl App {
                 }
                 VtEvent::Bell => self.ring(pane),
                 VtEvent::Notify { title, body, id, report } => self.program_notify(pane, title, body, id, report, true),
-                VtEvent::ProgramWaiting(body) => self.program_notify(pane, crate::i18n::t("Waiting for input").into(), body, String::new(), false, false),
+                VtEvent::ProgramWaiting(body) => self.program_notify(pane, crate::i18n::t("Waiting for input").into(), body, String::new(), Default::default(), false),
                 VtEvent::CloseNotification(id) => self.close_program_note(pane, &id),
                 VtEvent::Clipboard(text) => self.program_clipboard_write(pane, text),
                 VtEvent::CommandRecorded(command) => self.record_command(pane, *command),

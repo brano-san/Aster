@@ -57,7 +57,8 @@ pub enum Reply {
     Uploaded { id: u64, remote: String },
     Changed { dir: String },
     Editing { id: u64, local: PathBuf },
-    Saved { id: u64, remote: String },
+    Saved { id: u64, remote: String, atomic: bool },
+    SaveFailed { id: u64, error: String },
     Failed { id: Option<u64>, error: String },
 }
 
@@ -353,7 +354,7 @@ impl Files {
         let prepared = until_cancelled(cancel, async {
             edit_stamp(&local).await?.ok_or_else(|| format!("{}: file disappeared", local.display()))
         }).await;
-        let mut saved = match prepared {
+        let mut observed = match prepared {
             Ok(stamp) => stamp,
             Err(error) => {
                 let _ = std::fs::remove_file(&local);
@@ -362,26 +363,41 @@ impl Files {
             }
         };
         let _ = self.replies.send(Reply::Editing { id, local: local.clone() });
+        let mut last_error = None;
+        let mut report_error = |error: String| {
+            if last_error.as_ref() != Some(&error) {
+                let _ = self.replies.send(Reply::SaveFailed { id, error: error.clone() });
+                last_error = Some(error);
+            }
+        };
         loop {
             until_cancelled(cancel, async { tokio::time::sleep(EDIT_POLL).await; Ok(()) }).await?;
-            let Some(now) = edit_stamp(&local).await? else { continue };
-            if now == saved {
+            let now = match edit_stamp(&local).await {
+                Ok(Some(now)) => now,
+                Ok(None) => continue,
+                Err(error) => { report_error(error); continue; }
+            };
+            if now == observed {
                 continue;
             }
             until_cancelled(cancel, async { tokio::time::sleep(EDIT_POLL).await; Ok(()) }).await?;
-            if edit_stamp(&local).await?.as_ref() != Some(&now) {
-                continue;
+            match edit_stamp(&local).await {
+                Ok(stable) if stable.as_ref() == Some(&now) => {}
+                Ok(_) => continue,
+                Err(error) => { report_error(error); continue; }
             }
-            self.put(&local, &destination).await?;
-            saved = now;
-            let _ = self.replies.send(Reply::Saved { id, remote: remote.to_owned() });
+            observed = now;
+            match self.put(&local, &destination).await {
+                Ok(atomic) => { let _ = self.replies.send(Reply::Saved { id, remote: remote.to_owned(), atomic }); }
+                Err(error) => { let _ = self.replies.send(Reply::SaveFailed { id, error }); }
+            }
         }
     }
 
-    async fn put(&self, local: &Path, remote: &str) -> Result<(), String> {
+    async fn put(&self, local: &Path, remote: &str) -> Result<bool, String> {
         let _reservation = self.reserve_write(remote).ok_or_else(|| format!("{remote}: upload in progress"))?;
         let mut source = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
-        crate::sftp_publish::publish(&self.session, remote, async |target| {
+        crate::sftp_publish::publish(&self.session, remote, true, async |target| {
             tokio::io::copy(&mut source, target).await.map(|_| ()).map_err(|e| format!("{remote}: {e}"))
         }).await
     }
@@ -432,7 +448,7 @@ impl Files {
                         return Ok(Reply::UploadCollision { id, remote: remote.clone(), replaceable });
                     }
                     let mut source = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
-                    crate::sftp_publish::publish(&self.session, &remote, async |target| {
+                    crate::sftp_publish::publish(&self.session, &remote, false, async |target| {
                         until_cancelled(cancel, self.copy(id, &mut source, target, meta.len())).await
                     }).await?;
                 }

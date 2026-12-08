@@ -128,9 +128,10 @@ fn prompt_click_offsets_count_wide_wrapped_and_hard_lines() {
     assert_eq!(t.input_cursor_delta(pos(0, 4), Side::Left), Some(-5));
     assert_eq!(t.input_cursor_delta(pos(0, 5), Side::Right), Some(-4));
     assert_eq!(t.input_cursor_delta(pos(1, 0), Side::Left), Some(-2));
-    t.feed(b"\r\nnext\x1b[1A\r");
-    assert_eq!(t.input_cursor_delta(pos(2, 4), Side::Left), Some(7));
-    assert_eq!(t.input_cursor_delta(pos(2, 6), Side::Left), None);
+    t.feed(b"\r\n$ next");
+    t.feed(b"\x1b[1A\r");
+    assert_eq!(t.input_cursor_delta(pos(2, 6), Side::Left), Some(7));
+    assert_eq!(t.input_cursor_delta(pos(2, 7), Side::Left), Some(7));
     t.feed(b"\x1b[?1000h");
     assert_eq!(t.input_cursor_delta(pos(2, 1), Side::Left), None);
     t.feed(b"\x1b[?1000l\x1b[?1049h");
@@ -864,4 +865,70 @@ fn unchanged_options_leave_the_terminal_alone() {
     t.set_options(options.clone());
     assert_eq!(t.options(), &options);
     assert!(!events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn prompt_click_ignores_decorations_and_clamps_blank_space_to_the_end() {
+    for decoration in [b"\x1b[2mmaybe\x1b[0m\x1b[5D".as_slice(), b"\x1b[15Gclock\x1b[6G"] {
+        let (mut t, _) = term(24, 4);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07abc");
+        t.feed(decoration);
+        assert!(t.input_cursor_delta(Point::new(Line(0), Column(16)), Side::Left).unwrap_or_default() == 0);
+        assert!(t.input_cursor_delta(Point::new(Line(0), Column(7)), Side::Right).unwrap_or_default() == 0);
+    }
+    let (mut t, _) = term(24, 4);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07abc");
+    t.feed(b"\x1b[2D");
+    assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(18)), Side::Left), Some(2));
+    t.feed(b"\x1b[6G\x1b[2mmaybe");
+    t.feed(b"\x1b[0m\x1b[5D");
+    assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(8)), Side::Left).unwrap_or_default(), 0);
+    t.feed(b"\x1b[2D");
+    assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(18)), Side::Left), Some(2));
+}
+
+#[test]
+fn prompt_click_skips_matching_continuation_prefixes_and_refuses_unknown_ones() {
+    for prefix in ["$ ", "> "] {
+        let (mut t, _) = term(16, 5);
+        t.feed(format!("\x1b]133;A\x07$ \x1b]133;B\x07ab\r\n{prefix}next").as_bytes());
+        t.feed(b"\x1b[A\x1b[5G");
+        assert_eq!(t.input_cursor_delta(Point::new(Line(1), Column(1)), Side::Left), None);
+        assert_eq!(t.input_cursor_delta(Point::new(Line(1), Column(10)), Side::Left), (prefix == "$ ").then_some(5));
+    }
+}
+
+#[test]
+fn jump_to_live_prompt_acknowledges_new_output() {
+    let (mut t, _) = term(20, 4);
+    t.feed(b"\x1b]133;A\x07first\r\n1\r\n2\r\n3\r\n4\r\n5\r\n\x1b]133;A\x07$ ");
+    t.scroll(Scroll::Top);
+    t.feed(b"x");
+    assert!(t.has_new_output());
+    assert!(t.jump_prompt(false));
+    assert_eq!(t.display_offset(), 0);
+    t.scroll(Scroll::Top);
+    assert!(!t.has_new_output());
+}
+
+#[test]
+fn scheme_mode_queries_and_same_brightness_palette_edits() {
+    let (mut t, events) = term(20, 4);
+    t.feed(b"\x1b[?2031$p\x1b[?2031h\x1b[?2031$p");
+    let mut palette = Palette::DARK;
+    palette.cursor = Palette::LIGHT.cursor;
+    t.set_palette(palette);
+    t.set_palette(Palette::LIGHT);
+    let writes: Vec<_> = events.lock().unwrap().iter().filter_map(|e| if let VtEvent::Write(b) = e { Some(b.clone()) } else { None }).collect();
+    assert_eq!(writes, [b"\x1b[?2031;2$y".as_slice(), b"\x1b[?2031;1$y", b"\x1b[?997;2n"]);
+}
+
+#[test]
+fn unchanged_sticky_command_reuses_text_across_frames() {
+    let (mut t, _) = term(24, 6);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07check\r\n\x1b]133;C\x071\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n");
+    t.scroll(Scroll::Delta(2));
+    let first = t.visible_command_blocks();
+    let next = t.visible_command_blocks();
+    assert_eq!(first[0].sticky.as_ref().unwrap().command.as_ptr(), next[0].sticky.as_ref().unwrap().command.as_ptr());
 }

@@ -28,7 +28,7 @@ struct Live {
     id: String,
     ticket: u64,
     generation: u64,
-    report: bool,
+    report: aster_vt::NotificationReports,
     withdrawn: Arc<AtomicBool>,
 }
 
@@ -174,7 +174,7 @@ impl App {
         }));
     }
 
-    pub(crate) fn program_notify(&mut self, pane: PaneId, title: String, body: String, id: String, report: bool, mark_attention: bool) {
+    pub(crate) fn program_notify(&mut self, pane: PaneId, title: String, body: String, id: String, report: aster_vt::NotificationReports, mark_attention: bool) {
         use crate::config::ProgramNotifications;
         let focused = self.focused && self.focused_pane() == Some(pane);
         match self.config.notifications.from_programs {
@@ -213,6 +213,16 @@ impl App {
         }
     }
 
+    pub(crate) fn notification_dismissed(&mut self, target: Target) {
+        let Target::Program { pane, ticket } = target else { return };
+        let Some(p) = self.panes.get_mut(&pane) else { return };
+        let Some(pos) = p.notes.live.iter().position(|n| n.ticket == ticket && n.generation == p.generation) else { return };
+        let note = p.notes.live.remove(pos).unwrap();
+        if note.report.close && p.exited.is_none() && !p.disconnected {
+            self.push(Effect::Write { pane, bytes: format!("\x1b]99;i={}:p=close;\x1b\\", note.id).into_bytes() });
+        }
+    }
+
     pub(crate) fn notification_clicked(&mut self, target: Target) {
         let (pane, ticket) = match target {
             Target::Tab(key) => return self.show_tab_by_key(key),
@@ -225,7 +235,7 @@ impl App {
         if let Some(key) = key {
             self.show_tab_by_key(key);
             self.focus_pane(pane);
-            if note.report && self.panes.get(&pane).is_some_and(|p| p.exited.is_none() && !p.disconnected) {
+            if note.report.activation && self.panes.get(&pane).is_some_and(|p| p.exited.is_none() && !p.disconnected) {
                 self.push(Effect::Write { pane, bytes: format!("\x1b]99;i={};\x1b\\", note.id).into_bytes() });
             }
         }

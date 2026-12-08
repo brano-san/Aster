@@ -2,7 +2,7 @@ use aster_core::notifications::{Notification, Target};
 use windows::core::{HSTRING, IInspectable};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
-use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+use windows::UI::Notifications::{ToastDismissedEventArgs, ToastNotification, ToastNotificationManager};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Shell::GetCurrentProcessExplicitAppUserModelID;
@@ -45,7 +45,7 @@ pub(crate) fn withdraw(ticket: u64) -> windows::core::Result<()> {
     ToastNotificationManager::History()?.RemoveGroupedTagWithId(&HSTRING::from(format!("{ticket:x}")), &group(), &id)
 }
 
-pub(crate) fn toast(notification: &Notification, clicked: impl Fn() + Send + 'static) -> windows::core::Result<Option<ToastNotification>> {
+pub(crate) fn toast(notification: &Notification, clicked: impl Fn() + Send + 'static, dismissed: impl Fn() + Send + 'static) -> windows::core::Result<Option<ToastNotification>> {
     let Some(id) = app_id()? else { return Ok(None) };
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
     let _apartment = Apartment;
@@ -60,6 +60,10 @@ pub(crate) fn toast(notification: &Notification, clicked: impl Fn() + Send + 'st
     }
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
         clicked();
+        Ok(())
+    }))?;
+    toast.Dismissed(&TypedEventHandler::<ToastNotification, ToastDismissedEventArgs>::new(move |_, _| {
+        dismissed();
         Ok(())
     }))?;
     if !notification.is_withdrawn() {

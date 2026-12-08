@@ -189,7 +189,6 @@ impl Handler for HandlerWithMarks<'_> {
             }
         }
         if scrolls { self.shift(self.region.start, -1); }
-        self.marks.extend_input(self.term);
         if placed {
             let cursor = &self.term.grid().cursor;
             let end = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
@@ -212,7 +211,6 @@ impl Handler for HandlerWithMarks<'_> {
         if scrolls { self.archive_scroll(self.region.start, 1); }
         self.term.linefeed();
         if scrolls { self.shift(self.region.start, -1); }
-        self.marks.extend_input(self.term);
     }
 
     fn newline(&mut self) {
@@ -221,7 +219,6 @@ impl Handler for HandlerWithMarks<'_> {
         if scrolls { self.archive_scroll(self.region.start, 1); }
         self.term.newline();
         if scrolls { self.shift(self.region.start, -1); }
-        self.marks.extend_input(self.term);
     }
 
     fn scroll_up(&mut self, count: usize) {
@@ -312,6 +309,14 @@ impl Handler for HandlerWithMarks<'_> {
             *self.region = (top.saturating_sub(1).min(rows) as i32)..(bottom.min(rows) as i32);
         }
         self.term.set_scrolling_region(top, Some(bottom));
+    }
+
+    fn report_private_mode(&mut self, mode: PrivateMode) {
+        if mode != PrivateMode::Unknown(2031) { return self.term.report_private_mode(mode); }
+        if !self.listener.replaying.load(Ordering::Relaxed) {
+            let reply = if self.listener.colors.read().unwrap().subscribed { b"\x1b[?2031;1$y" } else { b"\x1b[?2031;2$y" };
+            (self.listener.sink)(VtEvent::Write(reply.to_vec()));
+        }
     }
 
     fn set_private_mode(&mut self, mode: PrivateMode) {
@@ -421,7 +426,6 @@ impl Handler for HandlerWithMarks<'_> {
         set_tabs(interval: u16);
         terminal_attribute(attr: Attr);
         report_mode(mode: Mode);
-        report_private_mode(mode: PrivateMode);
         set_keypad_application_mode();
         unset_keypad_application_mode();
         set_active_charset(index: CharsetIndex);

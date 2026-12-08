@@ -9,6 +9,8 @@ pub(crate) struct QueryColors {
     pub subscribed: bool,
 }
 
+fn dark(palette: Palette) -> bool { crate::luminance(palette.background) < 0.4 }
+
 impl QueryColors {
     pub fn get(&self, index: usize) -> Option<Rgb> {
         let fallback = match index {
@@ -25,8 +27,7 @@ impl QueryColors {
 impl Listener {
     pub(crate) fn report_scheme(&self) {
         if self.replaying.load(Ordering::Relaxed) { return; }
-        let background = self.colors.read().unwrap().palette.background;
-        let reply = if crate::luminance(background) < 0.4 { b"\x1b[?997;1n" } else { b"\x1b[?997;2n" };
+        let reply = if dark(self.colors.read().unwrap().palette) { b"\x1b[?997;1n" } else { b"\x1b[?997;2n" };
         (self.sink)(VtEvent::Write(reply.to_vec()));
     }
 }
@@ -35,9 +36,9 @@ impl Terminal {
     pub fn set_palette(&self, palette: Palette) {
         let mut colors = self.listener.colors.write().unwrap();
         if colors.palette == palette { return; }
+        let report = colors.subscribed && dark(colors.palette) != dark(palette);
         colors.palette = palette;
-        let subscribed = colors.subscribed;
         drop(colors);
-        if subscribed { self.listener.report_scheme(); }
+        if report { self.listener.report_scheme(); }
     }
 }

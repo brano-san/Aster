@@ -2,7 +2,7 @@ use crate::accessibility::Bridge;
 use aster_core::config::WindowFrame;
 use aster_core::accessibility::{Action as AccessibilityAction, Tree as AccessibilityTree};
 use aster_core::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, PasteTarget, Preedit};
-use aster_core::notifications::{Notification, Target};
+use aster_core::notifications::Notification;
 use aster_gfx::render::Rect;
 use aster_platform::monitors::{choose_monitor, correct_offscreen, monitor_at, Bounds, Monitor};
 use aster_platform::{dock_rect, DockSlide, DockSpec, Edge, Placement, PlatformError, Waker, Window, WindowHandler, WindowId, WindowOptions, WindowSystem};
@@ -70,7 +70,7 @@ pub struct LinuxWindow {
     id: WindowId,
     raw: Arc<dyn winit::window::Window>,
     commands: Commands,
-    notification_tx: mpsc::Sender<(WindowId, Target)>,
+    notification_tx: mpsc::Sender<(WindowId, Event)>,
     notification_waker: LinuxWaker,
     accessibility: Arc<Bridge>,
     accessibility_origin: Cell<Option<(i32, i32)>>,
@@ -219,10 +219,10 @@ impl Window for LinuxWindow {
         let waker = self.notification_waker.clone();
         let started = std::thread::Builder::new().name("aster-notification".into()).spawn(move || {
             match crate::notifications::show(&notification) {
-                Ok(true) => {
-                    if tx.send((window, notification.target)).is_ok() { waker.wake(); }
+                Ok(Some(event)) => {
+                    if tx.send((window, event)).is_ok() { waker.wake(); }
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(error) => tracing::warn!("desktop notification: {error}"),
             }
         });
@@ -619,7 +619,7 @@ impl WindowSystem for LinuxWindows {
             (Vec::new(), Some(WindowOptions { visible: true, ..first }))
         };
         let commands = Rc::new(RefCell::new(commands));
-        let (notification_tx, notification_clicks) = mpsc::channel();
+        let (notification_tx, notification_events) = mpsc::channel();
         let (animation_tx, animation_result) = mpsc::channel();
         let waker = self.waker();
         let animation_waker = waker.clone();
@@ -641,7 +641,7 @@ impl WindowSystem for LinuxWindows {
             ready.store(true, Ordering::Release);
             ready_waker.wake();
         }));
-        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, notification_tx, notification_clicks, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, pastes: HashMap::new(), drags: HashMap::new(), drag_fetches: HashMap::new(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
+        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, notification_tx, notification_events, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, pastes: HashMap::new(), drags: HashMap::new(), drag_fetches: HashMap::new(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
         self.event_loop.run_app_on_demand(&mut app).map_err(|e| PlatformError::new(-1, format!("event loop: {e}")))?;
         app.error.map_or(Ok(()), Err)
     }
@@ -658,8 +658,8 @@ struct Loop<H> {
     nodes: Vec<Node>,
     commands: Commands,
     waiting: Option<WindowOptions>,
-    notification_tx: mpsc::Sender<(WindowId, Target)>,
-    notification_clicks: mpsc::Receiver<(WindowId, Target)>,
+    notification_tx: mpsc::Sender<(WindowId, Event)>,
+    notification_events: mpsc::Receiver<(WindowId, Event)>,
     notification_waker: LinuxWaker,
     accessibility: Arc<Bridge>,
     accessibility_actions: mpsc::Receiver<(WindowId, AccessibilityAction)>,
@@ -1069,9 +1069,9 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
         if self.waiting.is_some() && self.handler.background_woken() {
             self.commands.borrow_mut().extend(self.waiting.take().map(Command::Open));
         }
-        for (window, tab) in self.notification_clicks.try_iter() {
+        for (window, event) in self.notification_events.try_iter() {
             if let Some(node) = self.nodes.iter().find(|node| node.window.id == window) {
-                self.handler.event(&node.window, Event::NotificationClicked(tab));
+                self.handler.event(&node.window, event);
             }
         }
         if self.accessibility_refresh.swap(false, Ordering::AcqRel) {

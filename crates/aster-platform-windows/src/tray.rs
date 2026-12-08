@@ -1,3 +1,4 @@
+use aster_core::input::Event;
 use aster_core::notifications::{Notification, Target};
 use aster_platform::WindowId;
 use std::cell::{Cell, RefCell};
@@ -113,7 +114,7 @@ impl Tray {
         }
     }
 
-    pub fn balloon_click(&self, wp: WPARAM, lp: LPARAM) -> Option<(WindowId, Target)> {
+    pub fn balloon_event(&self, wp: WPARAM, lp: LPARAM) -> Option<(WindowId, Event)> {
         let event = lp.0 as u32 & 0xffff;
         if !matches!(event, NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT | NIN_BALLOONUSERCLICK) {
             return None;
@@ -121,7 +122,8 @@ impl Tray {
         let id = (lp.0 as u32 >> 16) as u16;
         let balloon = self.balloons.borrow_mut().remove(&if id == 0 { wp.0 as u16 } else { id })?;
         unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &balloon.data); }
-        (event == NIN_BALLOONUSERCLICK).then_some((balloon.window, balloon.tab))
+        let event = if event == NIN_BALLOONUSERCLICK { Event::NotificationClicked(balloon.tab) } else { Event::NotificationDismissed(balloon.tab) };
+        Some((balloon.window, event))
     }
 
     pub fn withdraw(&self, ticket: u64) {

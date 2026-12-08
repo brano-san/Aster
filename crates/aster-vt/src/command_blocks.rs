@@ -2,20 +2,22 @@ use super::{Position, Terminal, TermMode};
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
-pub struct CommandBlock {
+pub struct CommandBlock<'a> {
     pub rows: Range<usize>,
     pub status: Option<i32>,
-    pub sticky: Option<StickyCommand>,
+    pub sticky: Option<StickyCommand<'a>>,
 }
 
-pub struct StickyCommand {
-    pub command: String,
+pub struct StickyCommand<'a> {
+    pub id: u64,
+    pub command: &'a str,
     pub prompt_offset: usize,
     pub duration_ms: u64,
     pub running: bool,
 }
 
 struct Block<'a> {
+    id: u64,
     input: Option<Position>,
     output: Position,
     end: Position,
@@ -26,7 +28,7 @@ struct Block<'a> {
 }
 
 impl Terminal {
-    fn visible_block(&self, block: Block<'_>, top: i64, bottom: i64) -> Option<CommandBlock> {
+    fn visible_block<'a>(&self, block: Block<'a>, top: i64, bottom: i64) -> Option<CommandBlock<'a>> {
         let input = block.input.unwrap_or(block.output);
         let prompt = self.marks.prompts.range(..=input).next_back().copied().unwrap_or(input);
         let start = prompt.row.max(top);
@@ -35,7 +37,7 @@ impl Terminal {
         let sticky = (self.display_offset() > 0 && prompt.row < top && block.output.row <= top && self.size.rows >= 6 && !block.command.is_empty()).then(|| {
             let rows: usize = block.command.lines().map(|s| s.width().max(1).div_ceil(self.size.cols)).sum();
             (rows <= self.size.rows / 3).then(|| StickyCommand {
-                command: block.command.lines().collect::<Vec<_>>().join(" "),
+                id: block.id, command: block.command,
                 prompt_offset: self.marks.base.saturating_sub(prompt.row).max(0) as usize,
                 duration_ms: block.duration_ms, running: block.running,
             })
@@ -43,7 +45,11 @@ impl Terminal {
         Some(CommandBlock { rows: (start - top) as usize..(end - top) as usize, status: block.status, sticky })
     }
 
-    pub fn visible_command_blocks(&self) -> Vec<CommandBlock> {
+    pub fn has_command_blocks(&self) -> bool {
+        !self.mode().contains(TermMode::ALT_SCREEN) && (!self.marks.commands.is_empty() || self.marks.running.is_some())
+    }
+
+    pub fn visible_command_blocks(&self) -> Vec<CommandBlock<'_>> {
         let mut blocks = Vec::new();
         if self.mode().contains(TermMode::ALT_SCREEN) { return blocks; }
         let top = self.marks.base - self.display_offset() as i64;
@@ -53,14 +59,14 @@ impl Terminal {
         let starts = &self.marks.commands_by_start;
         for (_, id) in starts.range(..lower).next_back().into_iter().chain(starts.range(lower..upper)).chain(starts.range(upper..).next()) {
             let c = &self.marks.commands[id];
-            let entry = Block { input: c.input, output: c.range.start, end: c.range.end, command: &c.command, status: c.status, duration_ms: c.timing.duration_ms, running: false };
+            let entry = Block { id: *id, input: c.input, output: c.range.start, end: c.range.end, command: &c.command, status: c.status, duration_ms: c.timing.duration_ms, running: false };
             if let Some(block) = self.visible_block(entry, top, bottom) { blocks.push(block); }
         }
         if let Some(c) = &self.marks.running {
             if let Some(output) = c.output {
                 let cursor = &self.term.grid().cursor.point;
                 let end = Position { row: self.marks.base + i64::from(cursor.line.0), column: cursor.column.0 };
-                let entry = Block { input: c.input, output, end, command: &c.command, status: None, duration_ms: c.clock.map_or(0, |time| time.elapsed().as_millis() as u64), running: true };
+                let entry = Block { id: c.saved_id.unwrap_or(self.marks.last_id.saturating_add(1)), input: c.input, output, end, command: &c.command, status: None, duration_ms: c.clock.map_or(0, |time| time.elapsed().as_millis() as u64), running: true };
                 if let Some(block) = self.visible_block(entry, top, bottom) { blocks.push(block); }
             }
         }

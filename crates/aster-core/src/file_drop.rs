@@ -30,6 +30,17 @@ pub(crate) struct Hint {
 }
 
 impl App {
+    pub(crate) fn insert_dropped_paths(&mut self, pane: PaneId, paths: &[String]) {
+        if let Some(p) = self.panes.get(&pane) {
+            let text = dropped_text(&p.profile, paths);
+            if text.chars().any(crate::keys::paste_control) {
+                self.ask_paste_for(text, crate::paste::PasteReason::Controls, vec![pane], true);
+            } else {
+                self.send_paste(pane, &text, 0, 0);
+            }
+        }
+    }
+
     fn drop_blocked(&self) -> bool {
         self.quick_selection.is_some() || self.overlay.as_ref().is_some_and(|o| o.kind.has_detail_rows()) || self.global_transfers_open() || self.settings.is_some()
     }
@@ -78,10 +89,7 @@ impl App {
             }
             Action::Insert { pane, .. } => {
                 self.focus_pane(pane);
-                if let Some(profile) = self.panes.get(&pane).map(|p| p.profile.clone()) {
-                    let text = dropped_text(&profile, &paths);
-                    self.paste_terminal(text);
-                }
+                self.insert_dropped_paths(pane, &paths);
             }
         }
         self.dirty = true;

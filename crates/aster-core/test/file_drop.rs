@@ -94,3 +94,33 @@ fn upload_and_send_labels_name_the_target() {
     assert_eq!(Action::Send { pane: 0, count: 2 }.label(), "Send 2 files");
     assert_eq!(Action::Send { pane: 0, count: 1 }.label(), "Send file");
 }
+
+#[test]
+fn file_drop_bypasses_size_warnings_and_broadcast_and_filters_controls() {
+    for coordinates in [true, false] {
+        let (mut a, _g, _, right) = split();
+        a.broadcast = Some(crate::app::Broadcast::Tab);
+        a.config.terminal.large_paste_warning_kib = 1;
+        a.config.terminal.paste_raw_controls = true;
+        a.terminal(right).unwrap().lock().feed(b"\x1b[?2004h");
+        let prefix = if coordinates { "prefix\x03" } else { "prefix" };
+        let paths = vec![format!("{prefix}\n{}", "x".repeat(1500))];
+        if coordinates {
+            let (x, y) = center(&a, right);
+            a.on_event(Event::FilesDropped { x, y, paths });
+        } else {
+            a.focus_pane(right);
+            a.on_event(Event::DroppedFiles(paths));
+        }
+        if coordinates {
+            assert_eq!(a.paste_confirm().unwrap().reason, crate::paste::PasteReason::Controls);
+            a.paste_key(crate::input::Key::Enter);
+        }
+        assert!(a.paste_confirm.is_none());
+        let writes: Vec<_> = a.take_effects().into_iter().filter_map(|e| if let Effect::Write { pane, bytes } = e { Some((pane, bytes)) } else { None }).collect();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, right);
+        let bytes = &writes[0].1;
+        assert!(bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") && !bytes.contains(&3));
+    }
+}

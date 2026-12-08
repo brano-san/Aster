@@ -45,13 +45,19 @@ use alacritty_terminal::vte::ansi::{CursorStyle, Processor, StdSyncHandler};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NotificationReports {
+    pub activation: bool,
+    pub close: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VtEvent {
     Write(Vec<u8>),
     Title(String),
     ResetTitle,
     Bell,
-    Notify { title: String, body: String, id: String, report: bool },
+    Notify { title: String, body: String, id: String, report: NotificationReports },
     CloseNotification(String),
     ProgramWaiting(String),
     Clipboard(String),
@@ -482,6 +488,7 @@ impl Terminal {
             self.inspection = inspection;
         }
         if withheld < bytes.len() { self.parse_output(&bytes[withheld..], saved, output_seq, false); }
+        self.marks.extend_input(&self.term);
         self.output_seq = output_seq;
         self.bump();
         if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(std::time::Instant::now()); }
@@ -570,6 +577,7 @@ impl Terminal {
     }
 
     fn bump(&mut self) {
+        if self.new_output && self.display_offset() == 0 { self.new_output = false; }
         self.seq = self.seq.wrapping_add(1);
     }
 
@@ -684,7 +692,6 @@ impl Terminal {
         self.marks.stop_navigation();
         let before = self.display_offset();
         self.term.scroll_display(scroll);
-        if self.display_offset() == 0 { self.new_output = false; }
         if before != self.display_offset() { self.record_fixture_view(); }
         self.bump();
     }

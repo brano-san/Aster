@@ -1,9 +1,10 @@
+use aster_core::input::Event;
 use aster_core::notifications::Notification;
 use std::io::{self, BufRead};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-pub(crate) fn show(notification: &Notification) -> io::Result<bool> {
+pub(crate) fn show(notification: &Notification) -> io::Result<Option<Event>> {
     let mut body = String::new();
     for c in notification.body.chars().take(1024).filter(|c| !c.is_control()) {
         match c {
@@ -38,14 +39,14 @@ pub(crate) fn show(notification: &Notification) -> io::Result<bool> {
                 let result = close(id);
                 let _ = child.kill();
                 let _ = child.wait();
-                return result.map(|()| false);
+                return result.map(|()| None);
             }
         }
         if child.try_wait()?.is_some() { break; }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(false);
+            return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -53,7 +54,8 @@ pub(crate) fn show(notification: &Notification) -> io::Result<bool> {
     if !output.status.success() {
         return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
     }
-    reader.join().map_err(|_| io::Error::other("notification reader stopped"))?
+    let clicked = reader.join().map_err(|_| io::Error::other("notification reader stopped"))??;
+    Ok(Some(if clicked { Event::NotificationClicked(notification.target) } else { Event::NotificationDismissed(notification.target) }))
 }
 
 fn close(id: u32) -> io::Result<()> {
