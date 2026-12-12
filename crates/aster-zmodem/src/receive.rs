@@ -49,6 +49,7 @@ impl Receiver {
                             out.push(RxEvent::FileEnd);
                             out.push(RxEvent::Send(ready()));
                         }
+                        ZFIN if self.file => { out.push(RxEvent::Send(self.abort())); out.push(RxEvent::Aborted); }
                         ZFIN => { out.push(reply(ZFIN, 0)); out.push(RxEvent::Done); self.finished = true; }
                         _ => {}
                     }

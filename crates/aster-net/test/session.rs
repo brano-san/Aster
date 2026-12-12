@@ -137,3 +137,23 @@ fn raw_input_skips_echo_and_newline_conversion() {
     server.write_all(b"end").unwrap();
     assert_eq!(output_until(&connection, b"end"), b"end");
 }
+
+#[test]
+fn close_interrupts_the_socket_without_waiting_for_the_writer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (ready, entered) = bounded(1);
+    let (resume, paused) = bounded(1);
+    let connection = open_with(Address { protocol: Protocol::Raw, host: "127.0.0.1".into(), port }, options(), move || {
+        ready.send(()).unwrap();
+        let _ = paused.recv();
+    });
+    let (mut server, _) = listener.accept().unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+    server.set_read_timeout(Some(WAIT)).unwrap();
+    connection.input.send(Input::Close).unwrap();
+    let end = server.read(&mut [0]);
+    resume.send(()).unwrap();
+    assert_eq!(end.unwrap(), 0);
+    assert_eq!(connection.exit.recv_timeout(WAIT), Ok(0));
+}

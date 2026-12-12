@@ -24,3 +24,13 @@ fn the_working_directory_of_another_process_is_read_from_its_parameters() {
 fn a_missing_process_has_no_directory() {
     assert_eq!(current_directory(0), None);
 }
+
+#[test]
+fn directory_reads_require_whole_utf16_units() {
+    assert_eq!(directory_units(0), None);
+    assert_eq!(directory_units(1), None);
+    assert_eq!(directory_units(2), Some(1));
+    assert_eq!(directory_units(MAX_PATH_BYTES - 1), None);
+    assert_eq!(directory_units(MAX_PATH_BYTES), Some(usize::from(MAX_PATH_BYTES) / 2));
+    assert_eq!(directory_units(MAX_PATH_BYTES + 2), None);
+}

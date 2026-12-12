@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Read;
 
 #[test]
 fn ssh_channel_output_places_sixel_without_a_pseudoconsole() {
@@ -7,7 +8,7 @@ fn ssh_channel_output_places_sixel_without_a_pseudoconsole() {
     let console = aster_ssh::console::Console::new(out,keys,(80,24));
     console.write(b"ab\x1bPq!3~\x1b\\tail".to_vec());
     drop(console);
-    let mut reader = Output { rx, buf:Vec::new(), at:0 };
+    let mut reader = Output::new(rx, None);
     let terminal = aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80,24),Default::default(),Arc::new(|_| {})));
     let mut bytes = [0; 5];
     loop {

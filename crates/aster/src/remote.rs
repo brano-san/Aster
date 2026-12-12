@@ -6,33 +6,10 @@ use aster_ssh::secrets::Secrets;
 use aster_ssh::sftp;
 use std::sync::Arc;
 use crossbeam_channel::Receiver;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+use crate::session_output::Output;
 use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
-
-struct Output {
-    rx: Receiver<Vec<u8>>,
-    buf: Vec<u8>,
-    at: usize,
-}
-
-impl Read for Output {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.at >= self.buf.len() {
-            match self.rx.recv() {
-                Ok(bytes) => {
-                    self.buf = bytes;
-                    self.at = 0;
-                }
-                Err(_) => return Ok(0),
-            }
-        }
-        let n = out.len().min(self.buf.len() - self.at);
-        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
-    }
-}
 
 struct Keys(UnboundedSender<Input>);
 
@@ -190,7 +167,7 @@ pub fn connect<P: aster_platform::Platform>(destination: &str, cols: u16, rows: 
     let exit = conn.exit;
     let spawned = Spawned {
         pty: Box::new(Channel(conn.input.clone())),
-        reader: Box::new(Output { rx: conn.output, buf: Vec::new(), at: 0 }),
+        reader: Box::new(Output::new(conn.output, None)),
         writer: Box::new(Keys(conn.input.clone())),
         raw: None,
         wait: Box::new(move || exit.recv().ok().flatten()),

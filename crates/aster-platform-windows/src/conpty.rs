@@ -2,7 +2,7 @@ use crate::err;
 use aster_platform::{PlatformError, Pty, SpawnRequest, Spawned};
 use std::ffi::c_void;
 use std::fs::File;
-use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::sync::{Arc, Mutex};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -128,10 +128,10 @@ fn environment(overrides: &[(String, String)], local: Option<&aster_core::enviro
     block
 }
 
-fn pipe() -> Result<(HANDLE, HANDLE), PlatformError> {
+fn pipe() -> Result<(File, File), PlatformError> {
     let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
     unsafe { CreatePipe(&mut r, &mut w, None, 0).map_err(err)? };
-    Ok((r, w))
+    Ok(unsafe { (file(r), file(w)) })
 }
 
 unsafe fn file(h: HANDLE) -> File {
@@ -140,10 +140,7 @@ unsafe fn file(h: HANDLE) -> File {
 
 pub fn console_backend(enabled: bool) -> Result<&'static str, PlatformError> {
     let (read, write) = pipe()?;
-    let (read, write) = unsafe { (file(read), file(write)) };
     let (out_read, out_write) = pipe()?;
-    let (out_read, out_write) = unsafe { (file(out_read), file(out_write)) };
-    use std::os::windows::io::AsRawHandle;
     let (api, handle) = Console::create(enabled, COORD { X: 80, Y: 24 }, HANDLE(read.as_raw_handle()), HANDLE(out_write.as_raw_handle()), 0).map_err(err)?;
     drop((read, write, out_read, out_write));
     api.close(handle);
@@ -178,25 +175,14 @@ fn spawn_once(req: &SpawnRequest, enabled: bool) -> Result<Spawned, LaunchError>
         let (in_read, in_write) = pipe()?;
         let (out_read, out_write) = pipe()?;
         let size = COORD { X: req.cols.max(1) as i16, Y: req.rows.max(1) as i16 };
-        let pcon = Console::create(enabled, size, in_read, out_write, INHERIT_CURSOR | RESIZE_QUIRK);
-        let _ = CloseHandle(in_read);
-        let _ = CloseHandle(out_write);
-        let (console, pcon) = match pcon {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = CloseHandle(in_write);
-                let _ = CloseHandle(out_read);
-                return Err(err(e).into());
-            }
-        };
+        let (console, pcon) = Console::create(enabled, size, HANDLE(in_read.as_raw_handle()), HANDLE(out_write.as_raw_handle()), INHERIT_CURSOR | RESIZE_QUIRK).map_err(err)?;
+        drop((in_read, out_write));
         let startup = crate::shells::startup(req);
         let launched = launch(startup.as_ref().map_or(req, |(request, _)| request), pcon, console.bundled());
         let (process, pid) = match launched {
             Ok(v) => v,
             Err(e) => {
                 console.close(pcon);
-                let _ = CloseHandle(in_write);
-                let _ = CloseHandle(out_read);
                 return Err(e);
             }
         };
@@ -213,7 +199,7 @@ fn spawn_once(req: &SpawnRequest, enabled: bool) -> Result<Spawned, LaunchError>
             waiter.close_console();
             code
         });
-        Ok(Spawned { pty: Box::new(ConPty(inner)), reader: Box::new(file(out_read)), writer: Box::new(file(in_write)), raw: None, wait })
+        Ok(Spawned { pty: Box::new(ConPty(inner)), reader: Box::new(out_read), writer: Box::new(in_write), raw: None, wait })
     }
 }
 

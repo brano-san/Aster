@@ -40,6 +40,7 @@ mod secrets;
 mod serial;
 mod session;
 mod session_log;
+mod session_output;
 mod shell_integration;
 mod ssh_profiles;
 mod stream;

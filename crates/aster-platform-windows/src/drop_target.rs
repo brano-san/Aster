@@ -12,6 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_APP};
 pub(crate) const WM_DROP_EVENT: u32 = WM_APP + 6;
 
 thread_local! {
+    static NEXT_EVENT: Cell<isize> = const { Cell::new(0) };
+    static PENDING: RefCell<Option<(HWND, LPARAM, Event)>> = const { RefCell::new(None) };
     static OLE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -23,8 +25,9 @@ struct DropTarget {
 
 impl DropTarget {
     fn post(&self, event: Event) {
-        let event = Box::into_raw(Box::new(event));
-        unsafe { SendMessageW(self.hwnd, WM_DROP_EVENT, Some(WPARAM(0)), Some(LPARAM(event as isize))) };
+        dispatch(self.hwnd, event, |key| {
+            unsafe { SendMessageW(self.hwnd, WM_DROP_EVENT, Some(WPARAM(0)), Some(key)) };
+        });
     }
 
     fn client(&self, pt: &POINTL) -> (f32, f32) {
@@ -121,7 +124,18 @@ pub(crate) fn revoke(hwnd: HWND) {
     }
 }
 
-pub(crate) unsafe fn take_event(lp: LPARAM) -> Option<Event> {
-    let event = lp.0 as *mut Event;
-    (!event.is_null()).then(|| *unsafe { Box::from_raw(event) })
+fn dispatch(hwnd: HWND, event: Event, send: impl FnOnce(LPARAM)) {
+    let key = LPARAM(NEXT_EVENT.get().wrapping_add(1));
+    NEXT_EVENT.set(key.0);
+    let previous = PENDING.replace(Some((hwnd, key, event)));
+    send(key);
+    PENDING.set(previous);
 }
+
+pub(crate) fn take_event(hwnd: HWND, key: LPARAM) -> Option<Event> {
+    PENDING.with_borrow_mut(|pending| pending.take_if(|(window, token, _)| *window == hwnd && *token == key).map(|(_, _, event)| event))
+}
+
+#[cfg(test)]
+#[path = "../test/drop_target.rs"]
+mod tests;

@@ -34,3 +34,31 @@ fn a_broken_file_keeps_its_last_good_profiles() {
     assert!(files.load(None).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn refresh_coalesces_focus_events_and_preserves_the_startup_cache() {
+    let dir = temp("refresh");
+    let path = dir.join("hosts.toml");
+    std::fs::write(&path, "[[profiles]]\nname = 'One'\n").unwrap();
+    let mut files = ProfileFiles::default();
+    let first = files.load(Some(&dir));
+    assert_eq!(first.len(), 1);
+    std::fs::write(&path, "[[profiles]\n").unwrap();
+    let (results, rows) = crossbeam_channel::bounded(1);
+    let (resume, paused) = crossbeam_channel::bounded(1);
+    let refresh = files.start(Some(dir.clone()), move |profiles| {
+        results.send(profiles).unwrap();
+        let _ = paused.recv();
+    }).unwrap();
+    let wait = std::time::Duration::from_secs(5);
+    refresh.try_send(()).unwrap();
+    assert_eq!(rows.recv_timeout(wait).unwrap(), first);
+    refresh.try_send(()).unwrap();
+    assert!(refresh.try_send(()).unwrap_err().is_full());
+    std::fs::write(&path, "[[profiles]]\nname = 'Two'\n").unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(rows.recv_timeout(wait).unwrap()[0].name, "Two");
+    drop(refresh);
+    drop(resume);
+    std::fs::remove_dir_all(dir).unwrap();
+}

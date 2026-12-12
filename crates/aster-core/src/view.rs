@@ -2704,6 +2704,7 @@ impl App {
     fn draw_workspace_offer<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: std::time::Instant) {
         let s = self.ui();
         let content = self.chrome.content;
+        self.retain_workspace_offers();
         let Some(offer) = self.workspace_offers.front_mut() else { return };
         let text = tf("Create workspace «{name}»", &[("name", &offer.name)]);
         let font = FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false);

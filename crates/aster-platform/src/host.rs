@@ -1,7 +1,7 @@
 use crate::{PlatformError, Pty, SpawnRequest, Spawned};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 #[path = "persistent_host.rs"]
@@ -160,11 +160,44 @@ impl Read for Output {
     }
 }
 
-struct Keys(Shared);
+enum Command {
+    Input(Vec<u8>, Sender<io::Result<()>>),
+    Resize(u16, u16),
+    Kill,
+}
+
+fn client_writer(mut writer: Writer) -> io::Result<Sender<Command>> {
+    let (tx, rx) = channel();
+    std::thread::Builder::new().name("aster-host-client-write".into()).spawn(move || {
+        for command in rx {
+            match command {
+                Command::Input(bytes, reply) => {
+                    let result = write_frame(&mut *writer, DATA, &bytes);
+                    let failed = result.is_err();
+                    let _ = reply.send(result);
+                    if failed { break; }
+                }
+                Command::Resize(cols, rows) => {
+                    let size = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
+                    if write_frame(&mut *writer, RESIZE, &size).is_err() { break; }
+                }
+                Command::Kill => {
+                    let _ = write_frame(&mut *writer, KILL, &[]);
+                    break;
+                }
+            }
+        }
+    })?;
+    Ok(tx)
+}
+
+struct Keys(Sender<Command>);
 
 impl Write for Keys {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        send(&self.0, DATA, buf)?;
+        let (reply, result) = channel();
+        self.0.send(Command::Input(buf.to_vec(), reply)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        result.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
         Ok(buf.len())
     }
 
@@ -174,7 +207,7 @@ impl Write for Keys {
 }
 
 struct Remote {
-    writer: Shared,
+    writer: Sender<Command>,
     pid: u32,
 }
 
@@ -182,13 +215,11 @@ impl Pty for Remote {
     fn repaints_on_resize(&self) -> bool { cfg!(windows) }
 
     fn resize(&self, cols: u16, rows: u16) {
-        let mut payload = cols.to_le_bytes().to_vec();
-        payload.extend_from_slice(&rows.to_le_bytes());
-        let _ = send(&self.writer, RESIZE, &payload);
+        let _ = self.writer.send(Command::Resize(cols, rows));
     }
 
     fn kill(&self) {
-        let _ = send(&self.writer, KILL, &[]);
+        let _ = self.writer.send(Command::Kill);
     }
 
     fn pid(&self) -> u32 {
@@ -196,16 +227,16 @@ impl Pty for Remote {
     }
 }
 
-pub fn client(mut reader: Reader, writer: Writer, token: &str, req: &SpawnRequest) -> Result<Spawned, PlatformError> {
+pub fn client(mut reader: Reader, mut writer: Writer, token: &str, req: &SpawnRequest) -> Result<Spawned, PlatformError> {
     let fail = |e: io::Error| PlatformError::new(-1, format!("the terminal host is not responding: {e}"));
-    let writer: Shared = Arc::new(Mutex::new(writer));
-    send(&writer, HELLO, token.as_bytes()).map_err(fail)?;
-    send(&writer, SPAWN, &encode_request(req)).map_err(fail)?;
+    write_frame(&mut *writer, HELLO, token.as_bytes()).map_err(fail)?;
+    write_frame(&mut *writer, SPAWN, &encode_request(req)).map_err(fail)?;
     let pid = match read_frame(&mut *reader).map_err(fail)? {
         Some((READY, payload)) => payload.get(..4).map_or(0, |p| u32::from_le_bytes(p.try_into().unwrap_or_default())),
         Some((ERROR, payload)) => return Err(PlatformError::new(-1, String::from_utf8_lossy(&payload).into_owned())),
         _ => return Err(PlatformError::new(-1, "the terminal host closed the connection")),
     };
+    let writer = client_writer(writer).map_err(fail)?;
     let (out_tx, out_rx) = channel();
     let (exit_tx, exit_rx) = channel();
     std::thread::Builder::new()

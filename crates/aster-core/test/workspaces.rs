@@ -167,3 +167,25 @@ fn workspace_excludes_hidden_choices_and_opens_its_saved_default() {
     a.open_default_tab();
     assert_eq!(a.tab_title(0), "Test");
 }
+
+#[test]
+fn unavailable_workspace_offer_does_not_consume_the_folder() {
+    let mut a = app();
+    a.open_default_tab();
+    a.submit_workspace_name(false, "Tools");
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    let root = "/projects/withdrawn-offer";
+    a.workspace_root_resolved(pane, root, root);
+    let offer = a.workspace_offers.front_mut().unwrap();
+    offer.button = aster_gfx::render::Rect::new(0.0, 0.0, 20.0, 20.0);
+    a.switch_workspace(0);
+    assert!(!a.accept_workspace_offer(5.0, 5.0));
+    assert!(a.workspace_offers.is_empty());
+    a.switch_workspace(0);
+    a.workspace_root_resolved(pane, root, root);
+    assert_eq!(a.workspace_offers.len(), 1);
+    a.close_tab(0);
+    a.expire_workspace_offers(std::time::Instant::now());
+    assert!(a.workspace_offers.is_empty());
+}

@@ -146,3 +146,12 @@ fn nothing_is_left_over_while_the_session_runs() {
     rx.feed(&data(0, b"ab", ZCRCE));
     assert!(rx.rest().is_empty());
 }
+
+#[test]
+fn premature_finish_aborts_an_open_file() {
+    let mut rx = active();
+    rx.feed(&data(0, b"ab", ZCRCE));
+    let events = rx.feed(&hex_header(Header::at(ZFIN, 0)));
+    assert_eq!(events, vec![RxEvent::Send(Receiver::new().abort()), RxEvent::Aborted]);
+    assert!(rx.finished());
+}

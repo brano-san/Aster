@@ -143,3 +143,21 @@ fn idle_publication_stores_only_new_tail_bytes_and_reuses_committed_history() {
     ring.update(&vec![b'z'; RAW_LIMIT], Vec::new(), now);
     assert!(ring.tails.is_empty());
 }
+
+#[test]
+fn transfer_controls_are_processed_even_when_the_writer_is_full() {
+    use aster_zmodem::frame::{hex_header, Header, ZRINIT};
+    let mut transfer = Transfer::new(PathBuf::new());
+    let offer = transfer.input(&hex_header(Header::new(ZRINIT, [0; 4])));
+    assert_eq!(offer.note, Some(Note::AwaitingFiles));
+    let (writer, output) = unbounded();
+    for _ in 0..=PUMP_QUEUE { writer.send(Out::Keys(Vec::new())).unwrap(); }
+    let (commands, rx) = unbounded();
+    commands.send(Pump::SendFiles(vec![PathBuf::from("Cargo.toml")])).unwrap();
+    commands.send(Pump::Cancel).unwrap();
+    commands.send(Pump::Disconnect).unwrap();
+    let (notes, events) = unbounded();
+    pump_transfers(rx, &Mutex::new(transfer), &writer, |out| notes.send(out.note).unwrap());
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), [Some(Note::Running), Some(Note::Ended)]);
+    assert_eq!(output.len(), PUMP_QUEUE + 1);
+}

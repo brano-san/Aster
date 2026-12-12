@@ -42,6 +42,18 @@ pub struct ProfileFiles {
 }
 
 impl ProfileFiles {
+    pub fn start(mut self, dir: Option<PathBuf>, publish: impl Fn(Vec<Profile>) + Send + 'static) -> std::io::Result<crossbeam_channel::Sender<()>> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::Builder::new().name("aster-profile-files".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                let profiles = self.load(dir.as_deref());
+                for error in &self.errors { tracing::warn!("profiles.d: {error}"); }
+                publish(profiles);
+            }
+        })?;
+        Ok(tx)
+    }
+
     pub fn load(&mut self, dir: Option<&Path>) -> Vec<Profile> {
         self.errors.clear();
         let mut files: Vec<PathBuf> = dir.and_then(|dir| std::fs::read_dir(dir).ok()).map(|entries| {

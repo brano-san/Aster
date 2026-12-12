@@ -14,6 +14,10 @@ unsafe fn read<T: Default>(process: windows::Win32::Foundation::HANDLE, at: usiz
     Some(value)
 }
 
+fn directory_units(length: u16) -> Option<usize> {
+    (length != 0 && length <= MAX_PATH_BYTES && length.is_multiple_of(2)).then_some(usize::from(length) / 2)
+}
+
 pub fn current_directory(pid: u32) -> Option<String> {
     if cfg!(not(target_pointer_width = "64")) {
         return None;
@@ -26,15 +30,13 @@ pub fn current_directory(pid: u32) -> Option<String> {
             if status.is_err() || info.PebBaseAddress.is_null() {
                 return None;
             }
-            let params: usize = read(process, info.PebBaseAddress as usize + PEB_PROCESS_PARAMETERS)?;
-            let at = params + PARAMETERS_CURRENT_DIRECTORY;
+            let params: usize = read(process, (info.PebBaseAddress as usize).checked_add(PEB_PROCESS_PARAMETERS)?)?;
+            let at = params.checked_add(PARAMETERS_CURRENT_DIRECTORY)?;
             let length: u16 = read(process, at)?;
-            let buffer: usize = read(process, at + 8)?;
-            if length == 0 || length > MAX_PATH_BYTES || buffer == 0 {
-                return None;
-            }
-            let mut units = vec![0u16; length as usize / 2];
-            ReadProcessMemory(process, buffer as *const c_void, units.as_mut_ptr() as *mut c_void, length as usize, None).ok()?;
+            let buffer: usize = read(process, at.checked_add(8)?)?;
+            if buffer == 0 { return None; }
+            let mut units = vec![0u16; directory_units(length)?];
+            ReadProcessMemory(process, buffer as *const c_void, units.as_mut_ptr() as *mut c_void, size_of_val(units.as_slice()), None).ok()?;
             let path = String::from_utf16_lossy(&units);
             let trimmed = path.trim_end_matches('\\');
             Some(if trimmed.ends_with(':') { format!("{trimmed}\\") } else { trimmed.to_owned() })

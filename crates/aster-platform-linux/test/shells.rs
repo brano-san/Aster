@@ -15,3 +15,8 @@ fn disabled_integration_preserves_each_shells_arguments_and_environment() {
         assert_eq!(env, [CString::new("ZDOTDIR=/existing").unwrap()]);
     }
 }
+
+#[test]
+fn shell_lookup_retries_with_a_larger_private_buffer() {
+    assert_eq!(user_shell(1), user_shell(4096));
+}

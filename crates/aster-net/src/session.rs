@@ -6,7 +6,7 @@ use crossbeam_channel::{bounded, select, unbounded, Receiver, Sender};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -21,9 +21,39 @@ pub enum Input {
     Close,
 }
 
+#[derive(Default)]
+struct ShutdownSignal {
+    requested: AtomicBool,
+    socket: OnceLock<Weak<TcpStream>>,
+}
+
+#[derive(Clone)]
+pub struct InputSender {
+    tx: Sender<Input>,
+    stop: Arc<ShutdownSignal>,
+}
+
+impl From<Sender<Input>> for InputSender {
+    fn from(tx: Sender<Input>) -> Self { Self { tx, stop: Arc::default() } }
+}
+
+impl InputSender {
+    pub fn send(&self, input: Input) -> Result<(), crossbeam_channel::SendError<Input>> {
+        let close = input == Input::Close;
+        if close { self.stop.requested.store(true, Ordering::SeqCst); }
+        let result = self.tx.send(input);
+        if close {
+            if let Some(socket) = self.stop.socket.get().and_then(Weak::upgrade) {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+        result
+    }
+}
+
 pub struct Connection {
     pub output: Receiver<Vec<u8>>,
-    pub input: Sender<Input>,
+    pub input: InputSender,
     pub exit: Receiver<u32>,
 }
 
@@ -56,6 +86,8 @@ pub fn open(address: Address, options: Options) -> Connection {
 pub fn open_with(address: Address, options: Options, connected: impl FnOnce() + Send + 'static) -> Connection {
     let (output_tx, output) = unbounded();
     let (input, input_rx) = unbounded();
+    let input = InputSender::from(input);
+    let stop = input.stop.clone();
     let (exit_tx, exit) = bounded(1);
     let fallback = exit_tx.clone();
     let spawned = thread::Builder::new().name("net-session".to_owned()).spawn(move || {
@@ -68,8 +100,15 @@ pub fn open_with(address: Address, options: Options, connected: impl FnOnce() + 
         });
         let code = match connect(&address) {
             Ok(stream) => {
-                connected();
-                run(stream, &shared, &input_rx)
+                let stream = Arc::new(stream);
+                let _ = stop.socket.set(Arc::downgrade(&stream));
+                if stop.requested.load(Ordering::SeqCst) {
+                    0
+                } else {
+                    connected();
+                    let code = run(&stream, &shared, &input_rx);
+                    if stop.requested.load(Ordering::SeqCst) { 0 } else { code }
+                }
             }
             Err(error) => {
                 shared.print(format!("Cannot connect to {}: {error}\r\n", address.authority()));
@@ -99,7 +138,7 @@ fn connect(address: &Address) -> io::Result<TcpStream> {
     Err(last)
 }
 
-fn run(stream: TcpStream, shared: &Arc<Shared>, input: &Receiver<Input>) -> u32 {
+fn run(stream: &TcpStream, shared: &Arc<Shared>, input: &Receiver<Input>) -> u32 {
     let mut reader = match stream.try_clone() {
         Ok(reader) => reader,
         Err(error) => {
@@ -172,11 +211,11 @@ fn read_loop(stream: &mut TcpStream, shared: &Shared, wire: &Sender<Vec<u8>>, cl
     }
 }
 
-fn write_loop(stream: &mut TcpStream, shared: &Shared, input: &Receiver<Input>, wire: &Receiver<Vec<u8>>, alive: &Receiver<()>) -> Option<u32> {
+fn write_loop(stream: &mut &TcpStream, shared: &Shared, input: &Receiver<Input>, wire: &Receiver<Vec<u8>>, alive: &Receiver<()>) -> Option<u32> {
     let mut echo = InputProcessor::new(InputMode::LocalEcho);
     let mut enter = NewlineConverter::new(Newlines::CrLf);
     let telnet = shared.protocol == Protocol::Telnet;
-    let send = |stream: &mut TcpStream, bytes: &[u8]| {
+    let send = |stream: &mut &TcpStream, bytes: &[u8]| {
         let sent = stream.write_all(bytes).and_then(|()| stream.flush());
         if let Err(error) = &sent {
             shared.print(format!("\r\nConnection lost: {error}\r\n"));

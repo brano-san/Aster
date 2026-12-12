@@ -285,7 +285,14 @@ impl Fontconfig {
         }
         let api = Api::load(lib)?;
         let config = unsafe { (api.init)() };
-        (!config.is_null()).then_some(Self { api, config })
+        if config.is_null() { return None; }
+        Some(Self { api, config })
+    }
+
+    fn pattern(&self) -> Option<Pattern<'_>> {
+        let raw = unsafe { (self.api.pattern_create)() };
+        if raw.is_null() { return None; }
+        Some(Pattern(&self.api, raw))
     }
 
     fn string(&self, p: *mut c_void, obj: &str, n: c_int) -> Option<&[u8]> {
@@ -311,7 +318,7 @@ impl Fontconfig {
 
     fn query(&self, family: &str, weight: c_int, width: c_int, slant: c_int) -> Option<Pattern<'_>> {
         let name = CString::new(family).ok()?;
-        let p = Pattern(&self.api, unsafe { (self.api.pattern_create)() });
+        let p = self.pattern()?;
         unsafe {
             (self.api.add_string)(p.1, key(FAMILY), name.as_ptr() as *const u8);
             (self.api.add_integer)(p.1, key(WEIGHT), weight);
@@ -376,7 +383,7 @@ impl Fontconfig {
                 out.push(f);
             }
         }
-        unsafe { (self.api.font_set_destroy)(set) };
+        if !set.is_null() { unsafe { (self.api.font_set_destroy)(set) }; }
         out.extend(colored);
         out
     }
@@ -391,8 +398,9 @@ impl Fontconfig {
     }
 
     pub fn families(&self, monospace: bool) -> Vec<String> {
-        let p = Pattern(&self.api, unsafe { (self.api.pattern_create)() });
+        let Some(p) = self.pattern() else { return Vec::new() };
         let os = unsafe { (self.api.object_set_create)() };
+        if os.is_null() { return Vec::new(); }
         unsafe {
             (self.api.add_bool)(p.1, key(OUTLINE), 1);
             if monospace {
@@ -423,7 +431,7 @@ impl Fontconfig {
             }
         }
         unsafe {
-            (self.api.font_set_destroy)(set);
+            if !set.is_null() { (self.api.font_set_destroy)(set); }
             (self.api.object_set_destroy)(os);
         }
         out.retain(|s| !s.is_empty());
@@ -601,3 +609,7 @@ impl Fonts {
     }
 }
 
+
+#[cfg(test)]
+#[path = "../test/fonts.rs"]
+mod tests;

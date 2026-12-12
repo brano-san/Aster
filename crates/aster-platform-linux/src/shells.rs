@@ -102,11 +102,27 @@ fn set_env(env: &mut Vec<CString>, name: &[u8], value: &[u8]) {
     }
 }
 
+fn user_shell(mut size: usize) -> Option<String> {
+    let uid = unsafe { libc::getuid() };
+    let mut buffer = Vec::new();
+    loop {
+        buffer.try_reserve(size - buffer.len()).ok()?;
+        buffer.resize(size, 0u8);
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        let status = unsafe { libc::getpwuid_r(uid, entry.as_mut_ptr(), buffer.as_mut_ptr().cast(), size, &mut result) };
+        if status == libc::ERANGE {
+            size = size.checked_mul(2)?;
+            continue;
+        }
+        if status != 0 || result.is_null() { return None; }
+        let shell = unsafe { (*result).pw_shell };
+        return (!shell.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(shell) }.to_string_lossy().into_owned());
+    }
+}
+
 fn login_shell() -> Option<String> {
-    let from_passwd = unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        (!pw.is_null() && !(*pw).pw_shell.is_null()).then(|| std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().into_owned())
-    };
+    let from_passwd = user_shell(1024);
     from_passwd.filter(|s| Path::new(s).is_file()).or_else(|| std::env::var("SHELL").ok().filter(|s| Path::new(s).is_file()))
 }
 

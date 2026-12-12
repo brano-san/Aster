@@ -1,5 +1,6 @@
 use crate::app::{App, Effect};
 use crate::panes::PaneId;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitInfo {
@@ -17,6 +18,7 @@ impl GitInfo {
 pub(crate) struct PaneGit {
     dir: String,
     seq: u64,
+    request: u64,
     pub(crate) info: Option<GitInfo>,
 }
 
@@ -50,13 +52,15 @@ impl App {
                 }
                 entry.dir.clone_from(&dir);
                 entry.seq = seq;
-                self.effects.push(Effect::GitStatus { pane, dir });
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                entry.request = NEXT.fetch_add(1, Ordering::Relaxed);
+                self.effects.push(Effect::GitStatus { pane, dir, request: entry.request });
             }
         }
     }
 
-    pub fn set_git_status(&mut self, pane: PaneId, dir: &str, info: Option<GitInfo>) {
-        if let Some(entry) = self.git_status.get_mut(&pane).filter(|entry| entry.dir == dir) {
+    pub fn set_git_status(&mut self, pane: PaneId, request: u64, info: Option<GitInfo>) {
+        if let Some(entry) = self.git_status.get_mut(&pane).filter(|entry| entry.request == request) {
             if entry.info != info {
                 entry.info = info;
                 self.dirty = true;

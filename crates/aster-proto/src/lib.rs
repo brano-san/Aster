@@ -6,6 +6,7 @@ mod line_editor;
 pub mod newline;
 pub mod prompt;
 pub mod quote;
+pub mod remote_path;
 pub mod remote_shell;
 pub mod scripts;
 pub mod serial;

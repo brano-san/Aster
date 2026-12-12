@@ -4,37 +4,10 @@ use aster_platform::{Pty, Spawned};
 use aster_serial::session::{self, DriverControl, Input};
 use aster_serial::settings::{self, Settings};
 use crossbeam_channel::{bounded, select, unbounded, Receiver, Sender};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+use crate::session_output::Output;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-
-struct Output {
-    rx: Receiver<Vec<u8>>,
-    buf: Vec<u8>,
-    at: usize,
-    drained: Option<Sender<()>>,
-}
-
-impl Read for Output {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.at >= self.buf.len() {
-            match self.rx.recv() {
-                Ok(bytes) => {
-                    self.buf = bytes;
-                    self.at = 0;
-                }
-                Err(_) => {
-                    self.drained = None;
-                    return Ok(0);
-                }
-            }
-        }
-        let n = out.len().min(self.buf.len() - self.at);
-        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
-    }
-}
 
 struct Keys(Sender<Input>);
 
@@ -107,7 +80,7 @@ impl Serial {
         self.input = Some(input.clone());
         let spawned = Spawned {
             pty: Box::new(Line(input.clone())),
-            reader: Box::new(Output { rx, buf: Vec::new(), at: 0, drained: Some(drained) }),
+            reader: Box::new(Output::new(rx, Some(drained))),
             writer: Box::new(Keys(input)),
             raw: None,
             wait: Box::new(move || {

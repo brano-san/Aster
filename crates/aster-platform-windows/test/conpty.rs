@@ -127,3 +127,13 @@ fn only_a_bundled_process_failure_retries_once_on_the_system_console() {
         assert_eq!(calls, expected);
     }
 }
+
+#[test]
+fn pipe_ends_are_owned_before_the_second_pipe_is_created() {
+    fn owned<T>(_: &T) -> bool { std::mem::needs_drop::<T>() }
+    let (reader, writer) = pipe().unwrap();
+    assert!(owned(&reader) && owned(&writer));
+    let mut probe = writer.try_clone().unwrap();
+    drop((reader, writer));
+    assert_eq!(probe.write(b"x").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+}

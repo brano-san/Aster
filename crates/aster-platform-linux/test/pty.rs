@@ -79,3 +79,14 @@ fn a_shell_that_ignores_hangup_exits_on_term() {
     spawned.pty.kill();
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("shell exit"), Some(128 + libc::SIGTERM as u32));
 }
+
+#[test]
+fn attaching_after_fork_does_not_duplicate_the_master() {
+    let (master, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let target = std::fs::read_link(format!("/proc/self/fd/{}", master.as_raw_fd())).unwrap();
+    let _attached = attach(master.into(), 42, None);
+    let count = std::fs::read_dir("/proc/self/fd").unwrap().flatten()
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .filter(|path| path == &target).count();
+    assert_eq!(count, 1);
+}

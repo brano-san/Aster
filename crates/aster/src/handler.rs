@@ -54,6 +54,7 @@ type Workers = (VaultWorker, crate::extensions::Worker, crate::local_spawn::Work
 
 enum StoreEvent {
     Containers(Vec<Profile>),
+    ProfileFiles(Vec<Profile>),
     StreamConnected(WindowId, PaneId),
     SerialPorts(WindowId, PaneId, Vec<(String, String)>),
     SessionLog(WindowId, PaneId, u64, bool, Option<String>),
@@ -81,7 +82,7 @@ enum StoreEvent {
     EnvSet(WindowId, PaneId, u64, Option<crate::environment_set::Prepared>),
     LayoutWorktree(WindowId, Box<aster_core::layout_start::Worktree>, Result<String,String>),
     Executable(WindowId, PaneId, u64, u64, Option<String>),
-    GitStatus(WindowId, PaneId, String, Option<aster_core::git_status::GitInfo>),
+    GitStatus(WindowId, PaneId, u64, Option<aster_core::git_status::GitInfo>),
     Extensions(crate::extensions::Event),
     Launcher(Option<WindowId>, std::io::Result<bool>),
     BackgroundImage { window: WindowId, revision: u64, bitmap: Option<aster_core::background::Bitmap> },
@@ -156,7 +157,7 @@ pub struct Handler<P: Platform> {
     profiles: Vec<Profile>,
     base_profiles: Vec<Profile>,
     scanning_containers: bool,
-    profile_files: crate::profile_files::ProfileFiles,
+    profile_files: Sender<()>,
     waker: <P::Windows as WindowSystem>::Waker,
     device: Option<Device<P>>,
     windows: HashMap<WindowId, State<P>>,
@@ -333,7 +334,8 @@ impl<P: Platform> Handler<P> {
         profiles.extend(crate::serial::profiles());
         let base_profiles = profiles.clone();
         let mut profile_files = crate::profile_files::ProfileFiles::default();
-        profiles.extend(profile_files.load(crate::config_dir::<P>().map(|dir| dir.join("profiles.d")).as_deref()));
+        let profile_dir = crate::config_dir::<P>().map(|dir| dir.join("profiles.d"));
+        profiles.extend(profile_files.load(profile_dir.as_deref()));
         for error in &profile_files.errors {
             tracing::warn!("profiles.d: {error}");
         }
@@ -348,6 +350,8 @@ impl<P: Platform> Handler<P> {
         let config_startup = if encrypted { ConfigStartup::Prompt } else { ConfigStartup::Ready };
         let (tx, store_rx) = unbounded();
         let store_events = StoreEvents { tx, waker: waker.clone() };
+        let profile_events = store_events.clone();
+        let profile_files = profile_files.start(profile_dir, move |rows| profile_events.post(StoreEvent::ProfileFiles(rows)))?;
         let watch_events = store_events.clone();
         let config_watch = crate::config_watch::start(config_path.clone(), move || watch_events.post(StoreEvent::ConfigChanged))?;
         let history_events = store_events.clone();
@@ -421,14 +425,10 @@ impl<P: Platform> Handler<P> {
         Ok((handler, (worker, extension_worker, local_worker, history_worker)))
     }
 
-    fn refresh_profile_files(&mut self) {
-        let dir = crate::config_dir::<P>().map(|dir| dir.join("profiles.d"));
+    fn apply_profile_files(&mut self, profiles: Vec<Profile>) {
         let mut next = self.base_profiles.clone();
-        next.extend(self.profile_files.load(dir.as_deref()));
+        next.extend(profiles);
         next.extend(self.profiles.iter().filter(|p| aster_core::builtin_sources::BuiltinSource::of(p) == Some(aster_core::builtin_sources::BuiltinSource::Containers)).cloned());
-        for error in &self.profile_files.errors {
-            tracing::warn!("profiles.d: {error}");
-        }
         if next != self.profiles {
             self.profiles.clone_from(&next);
             for state in self.windows.values_mut() {
@@ -1639,11 +1639,11 @@ impl<P: Platform> Handler<P> {
                 let events = self.store_events.clone();
                 std::thread::spawn(move || events.post(StoreEvent::Executable(id, pane, generation, seq, crate::executable_names::find(&word))));
             }
-            Effect::GitStatus { pane, dir } => {
+            Effect::GitStatus { pane, dir, request } => {
                 let events = self.store_events.clone();
                 let spawned = std::thread::Builder::new().name("aster-git".into()).spawn(move || {
                     let info = crate::git_info::read::<P>(&dir);
-                    events.post(StoreEvent::GitStatus(id, pane, dir, info));
+                    events.post(StoreEvent::GitStatus(id, pane, request, info));
                 });
                 if let Err(error) = spawned {
                     tracing::error!("git status: {error}");
@@ -1683,7 +1683,7 @@ impl<P: Platform> Handler<P> {
             }
             Effect::SendFiles { pane, files } => {
                 if let Some(s) = self.sessions.get(&(id, pane)) {
-                    s.send_files(&files);
+                    s.send_files(files);
                 }
             }
             Effect::CancelTransfer { pane } => {
@@ -2094,9 +2094,10 @@ impl<P: Platform> Handler<P> {
                 StoreEvent::Executable(id, pane, generation, seq, name) => {
                     if let Some(state) = self.windows.get_mut(&id) { state.app.executable_found(pane, generation, seq, name); }
                 }
-                StoreEvent::GitStatus(id, pane, dir, info) => {
+                StoreEvent::GitStatus(id, pane, request, info) => {
+                    let id = self.pane_owner(id, pane);
                     if let Some(state) = self.windows.get_mut(&id) {
-                        state.app.set_git_status(pane, &dir, info);
+                        state.app.set_git_status(pane, request, info);
                     }
                 }
                 StoreEvent::TerminalImport(id, request, reply) => {
@@ -2218,6 +2219,7 @@ impl<P: Platform> Handler<P> {
                 }
                 StoreEvent::FileSearch(id, update) => { if let Some(state) = self.windows.get_mut(&id) { state.app.file_search_update(update); } }
                 StoreEvent::StreamConnected(id, pane) => { if let Some(s) = self.windows.get_mut(&id) { s.app.group_result(pane, true); } }
+                StoreEvent::ProfileFiles(rows) => self.apply_profile_files(rows),
                 StoreEvent::Containers(rows) => {
                     self.scanning_containers = false;
                     self.profiles.retain(|p| aster_core::builtin_sources::BuiltinSource::of(p) != Some(aster_core::builtin_sources::BuiltinSource::Containers));
@@ -2728,7 +2730,9 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         if matches!(event, Event::Focus(true)) {
             self.last_focused = Some(window.id());
             self.reload_config(false);
-            self.refresh_profile_files();
+            if let Err(crossbeam_channel::TrySendError::Disconnected(())) = self.profile_files.try_send(()) {
+                tracing::error!("profile file worker stopped");
+            }
             if self.windows.keys().min() == Some(&window.id()) {
                 self.apply_window_prefs(window);
             }

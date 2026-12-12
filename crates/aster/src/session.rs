@@ -346,6 +346,7 @@ pub struct Session {
     pub pty: Box<dyn Pty>,
     writer: Sender<Out>,
     ctx: Ctx,
+    pump: Sender<Pump>,
     can_type_secret: bool,
 }
 
@@ -363,6 +364,9 @@ enum Out {
 
 enum Pump {
     Advance,
+    SendFiles(Vec<PathBuf>),
+    Accept,
+    Cancel,
     Disconnect,
 }
 
@@ -375,9 +379,7 @@ struct Ctx {
     pane: PaneId,
     id: u64,
     terminal: Shared,
-    transfer: Arc<Mutex<Transfer>>,
     writer: Sender<Out>,
-    pump: Sender<Pump>,
     notes: Sender<TransferNote>,
     flow: Arc<Mutex<OutputFlow>>,
     raw_output: RawOutput,
@@ -410,10 +412,47 @@ impl Ctx {
             let _ = self.notes.send((self.window, self.pane, self.id, note));
             (self.flow.lock().unwrap().wake)();
         }
-        if out.pump {
-            let _ = self.pump.send(Pump::Advance);
-        }
         out.clear();
+    }
+}
+
+fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Mutex<Transfer>, writer: &Sender<Out>, deliver: impl Fn(&mut Outcome)) {
+    use crossbeam_channel::{RecvTimeoutError, TryRecvError};
+    let mut active = false;
+    loop {
+        let command = if !active {
+            commands.recv().ok()
+        } else if writer.len() > PUMP_QUEUE {
+            match commands.recv_timeout(Duration::from_millis(2)) {
+                Err(RecvTimeoutError::Timeout) => continue,
+                result => result.ok(),
+            }
+        } else {
+            match commands.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    let bytes = transfer.lock().ok().and_then(|mut t| t.poll());
+                    if let Some(bytes) = bytes {
+                        if writer.send(Out::Transfer(bytes)).is_err() { break; }
+                    } else { active = false; }
+                    continue;
+                }
+                result => result.ok(),
+            }
+        };
+        let Some(command) = command else { break };
+        let mut out = {
+            let Ok(mut transfer) = transfer.lock() else { break };
+            match command {
+                Pump::Advance => { active = true; continue; }
+                Pump::SendFiles(files) => transfer.send_files(&files),
+                Pump::Accept => transfer.accept(),
+                Pump::Cancel => transfer.cancel(),
+                Pump::Disconnect => { transfer.cancel(); break; }
+            }
+        };
+        active |= out.pump;
+        if out.note == Some(Note::Ended) { active = false; }
+        deliver(&mut out);
     }
 }
 
@@ -442,7 +481,10 @@ impl Session {
         terminal.lock().set_transport_repaints(pty.repaints_on_resize());
         let (tx, rx) = unbounded::<Out>();
         let (pump_tx, pump_rx) = unbounded();
-        let ctx = Ctx { window, pane, id, terminal, transfer: Arc::new(Mutex::new(Transfer::new(downloads))), writer: tx.clone(), pump: pump_tx, notes, flow: Arc::new(Mutex::new(flow)), raw_output, log };
+        let transfer = Arc::new(Mutex::new(Transfer::new(downloads)));
+        let incoming = transfer.clone();
+        let advance = pump_tx.clone();
+        let ctx = Ctx { window, pane, id, terminal, writer: tx.clone(), notes, flow: Arc::new(Mutex::new(flow)), raw_output, log };
         let reading = ctx.clone();
         std::thread::Builder::new()
             .name(format!("aster-pty-read-{pane}"))
@@ -453,41 +495,23 @@ impl Session {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            match reading.transfer.lock() {
+                            match incoming.lock() {
                                 Ok(mut t) => t.input_into(&buf[..n], &mut out),
                                 Err(_) => out.passthrough(&buf[..n]),
                             }
+                            let pump = out.pump;
                             reading.deliver(&mut out, true);
+                            if pump { let _ = advance.send(Pump::Advance); }
                         }
                     }
                 }
                 reading.log.finish();
             })
             .expect("pty reader thread");
-        let transfer = ctx.transfer.clone();
-        let transfer_writer = tx.clone();
+        let worker = ctx.clone();
         std::thread::Builder::new()
             .name(format!("aster-zmodem-{pane}"))
-            .spawn(move || {
-                for command in pump_rx {
-                    if matches!(command, Pump::Disconnect) {
-                        if let Ok(mut transfer) = transfer.lock() {
-                            transfer.cancel();
-                        }
-                        break;
-                    }
-                    loop {
-                        let next = transfer.lock().ok().and_then(|mut t| t.poll());
-                        let Some(bytes) = next else { break };
-                        while transfer_writer.len() > PUMP_QUEUE {
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                        if transfer_writer.send(Out::Transfer(bytes)).is_err() {
-                            return;
-                        }
-                    }
-                }
-            })
+            .spawn(move || pump_transfers(pump_rx, &transfer, &worker.writer, |out| worker.deliver(out, false)))
             .expect("transfer pump thread");
         let protected_write = pty.protected_writer();
         let can_type_secret = pty.host_session_id().is_none() || protected_write.is_some();
@@ -526,7 +550,7 @@ impl Session {
                 wake();
             })
             .expect("pty wait thread");
-        Session { pty, writer: tx, ctx, can_type_secret }
+        Session { pty, writer: tx, ctx, pump: pump_tx, can_type_secret }
     }
 
     pub fn id(&self) -> u64 { self.ctx.id }
@@ -573,23 +597,20 @@ impl Session {
         let _ = self.writer.send(Out::Keys(bytes));
     }
 
-    pub fn send_files(&self, files: &[PathBuf]) {
-        let mut out = self.ctx.transfer.lock().map(|mut t| t.send_files(files)).unwrap_or_default();
-        self.ctx.deliver(&mut out, false);
+    pub fn send_files(&self, files: Vec<PathBuf>) {
+        let _ = self.pump.send(Pump::SendFiles(files));
     }
 
     pub fn accept_transfer(&self) {
-        let mut out = self.ctx.transfer.lock().map(|mut t| t.accept()).unwrap_or_default();
-        self.ctx.deliver(&mut out, false);
+        let _ = self.pump.send(Pump::Accept);
     }
 
     pub fn cancel_transfer(&self) {
-        let mut out = self.ctx.transfer.lock().map(|mut t| t.cancel()).unwrap_or_default();
-        self.ctx.deliver(&mut out, false);
+        let _ = self.pump.send(Pump::Cancel);
     }
 
     pub fn abandon_transfer(&self) {
-        let _ = self.ctx.pump.send(Pump::Disconnect);
+        let _ = self.pump.send(Pump::Disconnect);
     }
 }
 

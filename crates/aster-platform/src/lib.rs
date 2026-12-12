@@ -1,3 +1,4 @@
+pub mod capture;
 pub mod host;
 pub mod graphics_file;
 pub mod http;

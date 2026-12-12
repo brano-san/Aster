@@ -135,7 +135,13 @@ impl App {
         self.workspace_offers.push_back(WorkspaceOffer { pane, key, root: root.into(), name: name.into(), button: Default::default(), until: None });
     }
 
+    pub(crate) fn retain_workspace_offers(&mut self) {
+        self.workspace_offers.retain(|offer| self.tabs.iter().any(|tab| tab.root.contains(offer.pane)));
+    }
+
     pub(crate) fn expire_workspace_offers(&mut self, now: std::time::Instant) {
+        self.retain_workspace_offers();
+        if self.workspace_offers.is_empty() { return; }
         let mut offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
         while self.workspace_offers.front().is_some_and(|offer| offered.contains(&offer.key) || offer.until.is_some_and(|until| now >= until)) {
             offered.insert(self.workspace_offers.pop_front().unwrap().key);
@@ -144,6 +150,7 @@ impl App {
     }
 
     pub(crate) fn accept_workspace_offer(&mut self, x: f32, y: f32) -> bool {
+        self.retain_workspace_offers();
         if !self.workspace_offers.front().is_some_and(|offer| offer.button.contains(x, y)) { return false; }
         let WorkspaceOffer { pane, root, name, key, .. } = self.workspace_offers.pop_front().unwrap();
         OFFERED.lock().unwrap_or_else(|e| e.into_inner()).insert(key);

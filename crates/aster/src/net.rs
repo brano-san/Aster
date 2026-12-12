@@ -1,37 +1,9 @@
 use aster_net::session::{self, Input, Options};
 use aster_platform::{Pty, Spawned};
-use crossbeam_channel::{Receiver, Sender};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+use crate::session_output::Output;
 
-struct Output {
-    rx: Receiver<Vec<u8>>,
-    buf: Vec<u8>,
-    at: usize,
-    drained: Option<Sender<()>>,
-}
-
-impl Read for Output {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.at >= self.buf.len() {
-            match self.rx.recv() {
-                Ok(bytes) => {
-                    self.buf = bytes;
-                    self.at = 0;
-                }
-                Err(_) => {
-                    self.drained = None;
-                    return Ok(0);
-                }
-            }
-        }
-        let n = out.len().min(self.buf.len() - self.at);
-        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
-    }
-}
-
-struct Keys(Sender<Input>, fn(Vec<u8>) -> Input);
+struct Keys(session::InputSender, fn(Vec<u8>) -> Input);
 
 impl Write for Keys {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -44,7 +16,7 @@ impl Write for Keys {
     }
 }
 
-struct Link(Sender<Input>);
+struct Link(session::InputSender);
 
 impl Pty for Link {
     fn resize(&self, cols: u16, rows: u16) {
@@ -69,7 +41,7 @@ pub fn connect(spec: &str, cols: u16, rows: u16, term: Option<&str>, echo: bool,
             let (exit_tx, exit) = crossbeam_channel::bounded(1);
             let _ = output_tx.send(format!("{message}\r\n").into_bytes());
             let _ = exit_tx.send(1);
-            return spawned(session::Connection { output, input, exit });
+            return spawned(session::Connection { output, input: input.into(), exit });
         }
     };
     let options = Options { term: term.unwrap_or("xterm-256color").to_owned(), cols, rows, echo };
@@ -81,7 +53,7 @@ fn spawned(connection: session::Connection) -> Spawned {
     let exit = connection.exit;
     Spawned {
         pty: Box::new(Link(connection.input.clone())),
-        reader: Box::new(Output { rx: connection.output, buf: Vec::new(), at: 0, drained: Some(drained) }),
+        reader: Box::new(Output::new(connection.output, Some(drained))),
         writer: Box::new(Keys(connection.input.clone(), Input::Data)),
         raw: Some(Box::new(Keys(connection.input, Input::Raw))),
         wait: Box::new(move || {

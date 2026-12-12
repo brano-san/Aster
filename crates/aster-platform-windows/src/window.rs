@@ -1557,7 +1557,7 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             Some(LRESULT(if msg == WM_XBUTTONUP { 1 } else { 0 }))
         }
         crate::drop_target::WM_DROP_EVENT => {
-            if let Some(event) = crate::drop_target::take_event(lp) {
+            if let Some(event) = crate::drop_target::take_event(hwnd, lp) {
                 s.send(event);
             }
             Some(LRESULT(0))

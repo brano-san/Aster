@@ -139,7 +139,7 @@ pub enum Effect {
     LayoutWorktree(Box<crate::layout_start::Worktree>),
     ApplyEnvSet { pane: PaneId, generation: u64, shell: crate::env_sets::Shell, set: crate::env_sets::Set },
     FindExecutable { pane: PaneId, generation: u64, seq: u64, word: String },
-    GitStatus { pane: PaneId, dir: String },
+    GitStatus { pane: PaneId, dir: String, request: u64 },
     TerminalImport { id: u64, request: crate::terminal_import::Request },
     ReadSchemeFiles { paths: Vec<String> },
     ReadGit { pane: PaneId, version: u64, job: crate::git_diff::Job },

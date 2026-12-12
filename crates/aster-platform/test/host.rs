@@ -239,3 +239,27 @@ fn persistent_connections_replay_output_and_keep_sessions_independent() {
     let (client, _) = persistent_connection(host, seen, "token");
     assert!(client.unwrap().list().unwrap().is_empty());
 }
+
+#[test]
+fn resize_uses_a_worker_and_preserves_input_errors() {
+    struct Transport(std::sync::mpsc::Sender<std::thread::ThreadId>);
+    impl Write for Transport {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            match bytes[0] {
+                RESIZE => self.0.send(std::thread::current().id()).unwrap(),
+                DATA => return Err(io::ErrorKind::ConnectionReset.into()),
+                _ => {}
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut replies = Vec::new();
+    write_frame(&mut replies, READY, &42u32.to_le_bytes()).unwrap();
+    let (tx, rx) = channel();
+    let mut spawned = client(Box::new(io::Cursor::new(replies)), Box::new(Transport(tx)), "test", &request()).unwrap();
+    spawned.pty.resize(132, 44);
+    assert_ne!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), std::thread::current().id());
+    assert_eq!(spawned.writer.write_all(b"input").unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+}

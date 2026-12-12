@@ -43,14 +43,14 @@ fn winsize(cols: u16, rows: u16) -> libc::winsize {
 }
 
 struct UnixPty {
-    master: OwnedFd,
+    master: Arc<File>,
     wake: Option<File>,
     startup: Option<Arc<crate::shells::ShellStartup>>,
     pid: libc::pid_t,
 }
 
 impl Pty for UnixPty {
-    fn handover_master(&self) -> Option<File> { self.wake.as_ref()?; self.master.try_clone().ok().map(File::from) }
+    fn handover_master(&self) -> Option<File> { self.wake.as_ref()?; self.master.try_clone().ok() }
 
     fn handover_startup(&self) -> Option<&std::path::Path> { self.startup.as_ref().map(|s| s.path()) }
 
@@ -179,7 +179,7 @@ pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
     unsafe { libc::close(slave) };
     cloexec(master);
     let master = unsafe { OwnedFd::from_raw_fd(master) };
-    attach(master,pid,startup.map(Arc::new))
+    Ok(attach(master,pid,startup.map(Arc::new)))
 }
 
 pub(crate) fn adopt(master: File,pid: u32,startup: &str) -> std::io::Result<Spawned> {
@@ -190,15 +190,14 @@ pub(crate) fn adopt(master: File,pid: u32,startup: &str) -> std::io::Result<Spaw
     let parent = stat.rsplit_once(')').and_then(|(_,s)| s.split_ascii_whitespace().nth(1)).and_then(|s| s.parse::<u32>().ok());
     if parent != Some(std::process::id()) { return Err(bad()); }
     let setup = crate::shells::ShellStartup::recover(startup)?.map(Arc::new);
-    attach(master.into(),pid as i32,setup).map_err(|e| std::io::Error::other(e.message))
+    Ok(attach(master.into(),pid as i32,setup))
 }
 
-fn attach(master: OwnedFd,pid: libc::pid_t,startup: Option<Arc<crate::shells::ShellStartup>>) -> Result<Spawned,PlatformError> {
+fn attach(master: OwnedFd,pid: libc::pid_t,startup: Option<Arc<crate::shells::ShellStartup>>) -> Spawned {
     let wake = unsafe { libc::eventfd(0,libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     let wake = (wake >= 0).then(|| unsafe { File::from_raw_fd(wake) });
     let cleanup = startup.clone();
-    let reader = master.try_clone().map_err(|e| PlatformError::new(-1, format!("dup pty: {e}")))?;
-    let writer = master.try_clone().map_err(|e| PlatformError::new(-1, format!("dup pty: {e}")))?;
+    let master = Arc::new(File::from(master));
     let wait = Box::new(move || {
         let _startup = cleanup;
         let mut status = 0;
@@ -217,7 +216,7 @@ fn attach(master: OwnedFd,pid: libc::pid_t,startup: Option<Arc<crate::shells::Sh
             Some(128 + libc::WTERMSIG(status) as u32)
         }
     });
-    Ok(Spawned { pty: Box::new(UnixPty { master,pid,wake,startup }), reader: Box::new(File::from(reader)), writer: Box::new(File::from(writer)), raw: None, wait })
+    Spawned { reader: Box::new(master.clone()), writer: Box::new(master.clone()), pty: Box::new(UnixPty { master,pid,wake,startup }), raw: None, wait }
 }
 
 #[cfg(test)]
