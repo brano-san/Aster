@@ -11,3 +11,9 @@ fn a_secret_round_trips_through_the_credential_store_and_can_be_removed() {
     delete(&key);
     assert_eq!(get(&key), None);
 }
+
+#[test]
+fn credential_target_rejects_embedded_nul() {
+    assert!(target("prefix\0suffix").is_none());
+    assert_eq!(target("prefix").unwrap().last(), Some(&0));
+}

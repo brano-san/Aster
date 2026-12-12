@@ -12,6 +12,12 @@ use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_core::{implement, ComObject, IUnknown, Ref, BOOL};
 
+fn glyph_extent(r: windows::Win32::Foundation::RECT) -> Option<(u32, u32)> {
+    let width = r.right.checked_sub(r.left)?.max(0) as u32;
+    let height = r.bottom.checked_sub(r.top)?.max(0) as u32;
+    (width <= 4096 && height <= 4096 && r.top != i32::MIN).then_some((width, height))
+}
+
 struct Run {
     face: IDWriteFontFace,
     x: f32,
@@ -54,8 +60,9 @@ impl IDWriteTextRenderer_Impl for Collector_Impl {
         _: Ref<IUnknown>,
     ) -> windows_core::Result<()> {
         unsafe {
-            let run = &*run;
-            let desc = &*desc;
+            let Some(run) = run.as_ref() else { return Ok(()) };
+            let empty = DWRITE_GLYPH_RUN_DESCRIPTION::default();
+            let desc = desc.as_ref().unwrap_or(&empty);
             let Some(face) = (*run.fontFace).clone() else { return Ok(()) };
             let n = run.glyphCount as usize;
             let ids = if n == 0 || run.glyphIndices.is_null() { vec![0; n] } else { from_raw_parts(run.glyphIndices, n).to_vec() };
@@ -565,12 +572,14 @@ impl TextBackend for DWriteText {
                     )
                     .ok()?;
                 let r = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1).ok()?;
-                let (w, h) = ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32);
+                let (w, h) = glyph_extent(r)?;
                 out.left = r.left;
                 out.top = -r.top;
                 out.width = w;
                 out.height = h;
-                out.data.resize(w as usize * h as usize, 0);
+                let bytes = w as usize * h as usize;
+                out.data.try_reserve(bytes.saturating_sub(out.data.len())).ok()?;
+                out.data.resize(bytes, 0);
                 if w > 0 && h > 0 {
                     analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &r, &mut out.data).ok()?;
                 }

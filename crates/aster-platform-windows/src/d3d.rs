@@ -92,9 +92,11 @@ pub struct D3dRenderer {
     instances: ID3D11Buffer,
     capacity: usize,
     globals: ID3D11Buffer,
+    atlas_size: u32,
     atlas: ID3D11Texture2D,
     atlas_srv: ID3D11ShaderResourceView,
     size: (u32, u32),
+    requested: (u32, u32),
     sync: Rc<FrameSync>,
 }
 
@@ -119,8 +121,26 @@ fn texture(device: &ID3D11Device, size: u32) -> Result<(ID3D11Texture2D, ID3D11S
     }
 }
 
-fn update(ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, slot: Slot, rgba: &[u8]) {
-    let b = D3D11_BOX { left: slot.x, top: slot.y, front: 0, right: slot.x + slot.w, bottom: slot.y + slot.h, back: 1 };
+fn grow<T>(capacity: &mut usize, storage: &mut T, n: usize, allocate: impl FnOnce(usize) -> Result<T, PlatformError>) -> Result<(), PlatformError> {
+    if n > *capacity {
+        let next = n.checked_next_power_of_two().ok_or_else(buffer_too_large)?;
+        *storage = allocate(next)?;
+        *capacity = next;
+    }
+    Ok(())
+}
+
+fn buffer_too_large() -> PlatformError { PlatformError::new(-1, "graphics buffer too large") }
+
+fn upload_box(size: u32, slot: Slot, bytes: usize) -> Option<D3D11_BOX> {
+    let pitch = slot.w.checked_mul(4)?;
+    if pitch == 0 || slot.h == 0 || slot.x.checked_add(slot.w)? > size || slot.y.checked_add(slot.h)? > size
+        || (pitch as usize).checked_mul(slot.h as usize)? > bytes { return None; }
+    Some(D3D11_BOX { left: slot.x, top: slot.y, front: 0, right: slot.x + slot.w, bottom: slot.y + slot.h, back: 1 })
+}
+
+fn update(ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, size: u32, slot: Slot, rgba: &[u8]) {
+    let Some(b) = upload_box(size, slot, rgba.len()) else { return };
     unsafe {
         ctx.UpdateSubresource(tex, 0, Some(&b), rgba.as_ptr().cast(), slot.w * 4, 0);
     }
@@ -149,7 +169,7 @@ fn create_device(driver: D3D_DRIVER_TYPE) -> windows::core::Result<(ID3D11Device
 
 fn buffer(device: &ID3D11Device, bytes: usize, bind: D3D11_BIND_FLAG) -> Result<ID3D11Buffer, PlatformError> {
     let desc = D3D11_BUFFER_DESC {
-        ByteWidth: bytes as u32,
+        ByteWidth: bytes.try_into().map_err(|_| buffer_too_large())?,
         Usage: D3D11_USAGE_DYNAMIC,
         BindFlags: bind.0 as u32,
         CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -241,6 +261,14 @@ fn device_lost(code: HRESULT) -> bool {
     code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET || code == DXGI_ERROR_DEVICE_HUNG
 }
 
+fn resize_to(size: &mut (u32, u32), wanted: (u32, u32), apply: impl FnOnce() -> Result<(), PlatformError>) -> Result<(), PlatformError> {
+    if *size != wanted {
+        apply()?;
+        *size = wanted;
+    }
+    Ok(())
+}
+
 impl D3dRenderer {
     fn write<T>(&self, buf: &ID3D11Buffer, data: &[T]) -> Result<(), PlatformError> {
         unsafe {
@@ -262,6 +290,15 @@ impl D3dRenderer {
 
     fn draw(&mut self, list: &DrawList) -> Result<(), PlatformError> {
         unsafe {
+            let (width, height) = self.requested;
+            resize_to(&mut self.size, self.requested, || {
+                self.rtv = None;
+                self.scene = None;
+                self.frames = Default::default();
+                self.dev.ctx.OMSetRenderTargets(None, None);
+                self.dev.ctx.Flush();
+                self.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, SWAP_FLAGS).map_err(err)
+            })?;
             let waitable = self.sync.waitable.get();
             if !self.sync.waited.replace(false) && !waitable.is_invalid() {
                 WaitForSingleObjectEx(waitable, 100, true);
@@ -278,10 +315,9 @@ impl D3dRenderer {
                 self.rtv = rtv;
             }
             let n = list.instances.len();
-            if n > self.capacity {
-                self.capacity = n.next_power_of_two();
-                self.instances = buffer(&self.dev.device, self.capacity * size_of::<Instance>(), D3D11_BIND_VERTEX_BUFFER)?;
-            }
+            grow(&mut self.capacity, &mut self.instances, n, |capacity| {
+                buffer(&self.dev.device, capacity.checked_mul(size_of::<Instance>()).ok_or_else(buffer_too_large)?, D3D11_BIND_VERTEX_BUFFER)
+            })?;
             if n > 0 {
                 self.write(&self.instances, &list.instances)?;
             }
@@ -454,34 +490,22 @@ impl Renderer for D3dRenderer {
                 instances,
                 capacity,
                 globals,
+                atlas_size,
                 atlas,
                 atlas_srv,
                 size: (w.max(1), h.max(1)),
+                requested: (w.max(1), h.max(1)),
                 sync: window.sync.clone(),
             })
         }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        let (width, height) = (width.max(1), height.max(1));
-        if (width, height) == self.size {
-            return;
-        }
-        self.size = (width, height);
-        self.rtv = None;
-        self.scene = None;
-        self.frames = Default::default();
-        unsafe {
-            self.dev.ctx.OMSetRenderTargets(None, None);
-            self.dev.ctx.Flush();
-            if let Err(e) = self.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, SWAP_FLAGS) {
-                tracing::warn!("ResizeBuffers: {e}");
-            }
-        }
+        self.requested = (width.max(1), height.max(1));
     }
 
     fn upload(&mut self, slot: Slot, rgba: &[u8]) {
-        update(&self.dev.ctx, &self.atlas, slot, rgba);
+        update(&self.dev.ctx, &self.atlas, self.atlas_size, slot, rgba);
     }
 
     fn render(&mut self, list: &DrawList) -> Result<(), RenderError> {

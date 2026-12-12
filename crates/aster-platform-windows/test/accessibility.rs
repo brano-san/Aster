@@ -71,8 +71,7 @@ fn native_fragment_exposes_focused_terminal_with_unicode_selection() {
     assert!(unsafe { root.GetFocus() }.is_err());
 }
 
-#[test]
-fn native_text_range_reports_search_input_as_editable() {
+fn editable_pattern() -> (Arc<State>, ITextProvider) {
     let state = State::new(HWND(1 as _));
     let mut tree = (*state.snapshot(ROOT).unwrap().1).clone();
     tree.nodes.push(Node {
@@ -95,6 +94,12 @@ fn native_text_range_reports_search_input_as_editable() {
         .unwrap()
         .cast()
         .unwrap();
+    (state, pattern)
+}
+
+#[test]
+fn native_text_range_reports_search_input_as_editable() {
+    let (_state, pattern) = editable_pattern();
     unsafe {
         let range = pattern.DocumentRange().unwrap();
         let read_only = range.GetAttributeValue(UIA_IsReadOnlyAttributeId).unwrap();
@@ -103,5 +108,15 @@ fn native_text_range_reports_search_input_as_editable() {
             .FindAttribute(UIA_IsReadOnlyAttributeId, &VARIANT::from(false), false)
             .unwrap();
         assert_eq!(editable.GetText(-1).unwrap(), BSTR::from("query"));
+    }
+}
+
+#[test]
+fn enclosing_character_trims_a_multi_character_selection() {
+    let (_state, pattern) = editable_pattern();
+    unsafe {
+        let range = pattern.DocumentRange().unwrap();
+        range.ExpandToEnclosingUnit(TextUnit_Character).unwrap();
+        assert_eq!(range.GetText(-1).unwrap(), BSTR::from("q"));
     }
 }

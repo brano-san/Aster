@@ -82,7 +82,7 @@ pub(super) fn run(
             return Err(io::Error::last_os_error());
         }
     }
-    let state = RefCell::new(Wizard {
+    let state = Wizard {
         installing,
         existing,
         paths,
@@ -92,9 +92,15 @@ pub(super) fn run(
         page: if installing { Page::Welcome } else { Page::Options },
         heading_font: HFONT::default(),
         logo: HICON::default(),
-    });
-    let result = unsafe { DialogBoxParamW(None, TEMPLATE, None, Some(dialog), LPARAM(&state as *const _ as isize)) };
-    if result == -1 { Err(io::Error::last_os_error()) } else { Ok(result as i32) }
+    };
+    DIALOG.with(|slot| {
+        if slot.borrow().is_some() { return Err(io::ErrorKind::AlreadyExists.into()); }
+        slot.replace(Some((None, state)));
+        let result = unsafe { DialogBoxParamW(None, TEMPLATE, None, Some(dialog), LPARAM(0)) };
+        let outcome = if result == -1 { Err(io::Error::last_os_error()) } else { Ok(result as i32) };
+        slot.take();
+        outcome
+    })
 }
 
 impl Wizard {
@@ -265,13 +271,24 @@ impl Wizard {
     }
 }
 
-unsafe extern "system" fn dialog(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
-    if message == WM_INITDIALOG {
-        SetWindowLongPtrW(window, GWLP_USERDATA, lparam.0);
-    }
-    let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const RefCell<Wizard>;
-    let Some(state) = state.as_ref() else { return 0 };
-    let Ok(mut state) = state.try_borrow_mut() else { return 0 };
+thread_local! {
+    static DIALOG: RefCell<Option<(Option<HWND>, Wizard)>> = const { RefCell::new(None) };
+}
+
+pub(super) unsafe extern "system" fn dialog(window: HWND, message: u32, wparam: WPARAM, _: LPARAM) -> isize {
+    DIALOG.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else { return 0 };
+        let Some((owner, state)) = slot.as_mut() else { return 0 };
+        match (*owner, message) {
+            (None, WM_INITDIALOG) => *owner = Some(window),
+            (Some(hwnd), msg) if hwnd == window && msg != WM_INITDIALOG => {}
+            _ => return 0,
+        }
+        dispatch(state, window, message, wparam)
+    })
+}
+
+fn dispatch(state: &mut Wizard, window: HWND, message: u32, wparam: WPARAM) -> isize {
     match message {
         WM_INITDIALOG => state.init(window),
         WM_CLOSE => state.close(window),

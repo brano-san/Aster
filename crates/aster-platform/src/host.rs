@@ -227,7 +227,11 @@ impl Pty for Remote {
     }
 }
 
-pub fn client(mut reader: Reader, mut writer: Writer, token: &str, req: &SpawnRequest) -> Result<Spawned, PlatformError> {
+pub fn client(reader: Reader, writer: Writer, token: &str, req: &SpawnRequest) -> Result<Spawned, PlatformError> {
+    client_with_ready(reader, writer, token, req, || {})
+}
+
+pub fn client_with_ready(mut reader: Reader, mut writer: Writer, token: &str, req: &SpawnRequest, ready: impl FnOnce()) -> Result<Spawned, PlatformError> {
     let fail = |e: io::Error| PlatformError::new(-1, format!("the terminal host is not responding: {e}"));
     write_frame(&mut *writer, HELLO, token.as_bytes()).map_err(fail)?;
     write_frame(&mut *writer, SPAWN, &encode_request(req)).map_err(fail)?;
@@ -236,8 +240,9 @@ pub fn client(mut reader: Reader, mut writer: Writer, token: &str, req: &SpawnRe
         Some((ERROR, payload)) => return Err(PlatformError::new(-1, String::from_utf8_lossy(&payload).into_owned())),
         _ => return Err(PlatformError::new(-1, "the terminal host closed the connection")),
     };
+    ready();
     let writer = client_writer(writer).map_err(fail)?;
-    let (out_tx, out_rx) = channel();
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(64);
     let (exit_tx, exit_rx) = channel();
     std::thread::Builder::new()
         .name("aster-host-client".into())
@@ -270,6 +275,12 @@ pub fn client(mut reader: Reader, mut writer: Writer, token: &str, req: &SpawnRe
     })
 }
 
+struct HostedChild(Box<dyn Pty>);
+
+impl Drop for HostedChild {
+    fn drop(&mut self) { self.0.kill(); }
+}
+
 pub fn serve(mut reader: Reader, writer: Writer, token: &str, spawn: &dyn Fn(&SpawnRequest) -> Result<Spawned, PlatformError>) -> io::Result<()> {
     let writer: Shared = Arc::new(Mutex::new(writer));
     match read_frame(&mut *reader)? {
@@ -287,6 +298,8 @@ pub fn serve(mut reader: Reader, writer: Writer, token: &str, spawn: &dyn Fn(&Sp
             return Ok(());
         }
     };
+    let child = HostedChild(pty);
+    let pty = &child.0;
     send(&writer, READY, &pty.pid().to_le_bytes())?;
     let pump = writer.clone();
     let (drained, drained_rx) = channel::<()>();
@@ -320,12 +333,9 @@ pub fn serve(mut reader: Reader, writer: Writer, token: &str, spawn: &dyn Fn(&Sp
             Ok(Some((RESIZE, payload))) if payload.len() == 4 => {
                 pty.resize(u16::from_le_bytes([payload[0], payload[1]]), u16::from_le_bytes([payload[2], payload[3]]));
             }
-            Ok(Some((KILL, _))) => pty.kill(),
+            Ok(Some((KILL, _))) => break,
             Ok(Some(_)) => {}
-            Ok(None) | Err(_) => {
-                pty.kill();
-                break;
-            }
+            Ok(None) | Err(_) => break,
         }
     }
     Ok(())

@@ -350,12 +350,6 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         self.element.snapshot()?;
         let boundaries = self.document.boundaries(unit)?;
         let mut span = self.span();
-        if !span.is_empty()
-            && boundaries.binary_search(&span.start).is_ok()
-            && boundaries.binary_search(&span.end).is_ok()
-        {
-            return Ok(());
-        }
         let first = boundaries
             .partition_point(|offset| *offset <= span.start)
             .saturating_sub(1)

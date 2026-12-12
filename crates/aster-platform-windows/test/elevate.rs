@@ -12,13 +12,14 @@ fn delayed(script: &str) -> SpawnRequest {
     req
 }
 
-fn in_process_host(base: &str, token: &str) -> Result<(), PlatformError> {
+fn in_process_host(base: &str, token: &str) -> Result<OwnedHandle, PlatformError> {
     let (base, token) = (base.to_owned(), token.to_owned());
     std::thread::spawn(move || {
         let (reader, writer) = connect(&base).expect("the host connects");
         let _ = aster_platform::host::serve(reader, writer, &token, &|req| crate::conpty::spawn(req));
     });
-    Ok(())
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, std::process::id()) }.map_err(fail)?;
+    Ok(unsafe { OwnedHandle::from_raw_handle(process.0) })
 }
 
 fn read_until(reader: &mut dyn Read, writer: &mut dyn Write, want: &str) -> String {
@@ -63,4 +64,15 @@ fn input_reaches_a_hosted_shell() {
 fn a_host_that_never_starts_is_reported() {
     let failed = hosted(&cmd("echo"), |_, _| Err(PlatformError::new(1223, "The administrator request was declined")));
     assert_eq!(failed.err().map(|e| e.code), Some(1223));
+}
+
+#[test]
+fn hosted_pipe_names_have_an_independent_nonce() {
+    let _ = hosted(&SpawnRequest::default(), |base, token| {
+        let nonce = base.rsplit('-').next().unwrap();
+        assert_eq!(nonce.len(), 32);
+        assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(nonce, token);
+        Err(PlatformError::new(-1, "cancel"))
+    });
 }

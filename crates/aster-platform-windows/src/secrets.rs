@@ -1,12 +1,13 @@
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Security::Credentials::{CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC};
 
-fn target(key: &str) -> Vec<u16> {
-    format!("Aster/{key}").encode_utf16().chain([0]).collect()
+fn target(key: &str) -> Option<Vec<u16>> {
+    if key.contains('\0') { return None; }
+    Some(format!("Aster/{key}").encode_utf16().chain([0]).collect())
 }
 
 pub fn get(key: &str) -> Option<String> {
-    let name = target(key);
+    let name = target(key)?;
     let mut found: *mut CREDENTIALW = std::ptr::null_mut();
     unsafe {
         CredReadW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None, &mut found).ok()?;
@@ -19,8 +20,9 @@ pub fn get(key: &str) -> Option<String> {
 }
 
 pub fn set(key: &str, value: &str) -> bool {
-    let mut name = target(key);
+    let Some(mut name) = target(key) else { return false };
     let mut user: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    if value.len() > windows::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE as usize { return false; }
     let mut blob = value.as_bytes().to_vec();
     let cred = CREDENTIALW {
         Type: CRED_TYPE_GENERIC,
@@ -35,7 +37,7 @@ pub fn set(key: &str, value: &str) -> bool {
 }
 
 pub fn delete(key: &str) {
-    let name = target(key);
+    let Some(name) = target(key) else { return };
     unsafe {
         let _ = CredDeleteW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None);
     }

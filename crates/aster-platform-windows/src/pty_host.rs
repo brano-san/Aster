@@ -10,10 +10,10 @@ use std::time::Duration;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, SID_AND_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TokenUser, TokenIntegrityLevel};
 use windows::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT};
+use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT};
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, ResetEvent, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION};
 
 const IO_TIMEOUT_MS: u32 = 5000;
@@ -29,18 +29,22 @@ fn os_error(error: windows::core::Error) -> io::Error {
 
 fn raw(handle: &OwnedHandle) -> HANDLE { HANDLE(handle.as_raw_handle()) }
 
-pub(super) fn sid(process: HANDLE) -> io::Result<String> {
+pub(super) fn sid(process: HANDLE) -> io::Result<String> { token_sid(process, TokenUser) }
+
+pub(super) fn integrity(process: HANDLE) -> io::Result<String> { token_sid(process, TokenIntegrityLevel) }
+
+fn token_sid(process: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<String> {
     let mut token = HANDLE::default();
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.map_err(os_error)?;
     let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
     let mut len = 0;
-    let _ = unsafe { GetTokenInformation(raw(&token), TokenUser, None, 0, &mut len) };
-    if len < size_of::<TOKEN_USER>() as u32 { return Err(io::Error::last_os_error()); }
+    let _ = unsafe { GetTokenInformation(raw(&token), class, None, 0, &mut len) };
+    if len < size_of::<SID_AND_ATTRIBUTES>() as u32 { return Err(io::Error::last_os_error()); }
     let mut data = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-    unsafe { GetTokenInformation(raw(&token), TokenUser, Some(data.as_mut_ptr().cast()), len, &mut len) }.map_err(os_error)?;
-    let user = unsafe { &*data.as_ptr().cast::<TOKEN_USER>() };
+    unsafe { GetTokenInformation(raw(&token), class, Some(data.as_mut_ptr().cast()), len, &mut len) }.map_err(os_error)?;
+    let user = unsafe { &*data.as_ptr().cast::<SID_AND_ATTRIBUTES>() };
     let mut text = PWSTR::null();
-    unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) }.map_err(os_error)?;
+    unsafe { ConvertSidToStringSidW(user.Sid, &mut text) }.map_err(os_error)?;
     let result = unsafe { text.to_string() }.map_err(io::Error::other);
     unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
     result
@@ -113,8 +117,20 @@ impl PipeIo {
 
     pub(super) fn set_timeout(&mut self, timeout: std::time::Duration) { self.timeout_ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32; }
 
+    pub(super) fn handle(&self) -> HANDLE { raw(&self.pipe) }
+
     pub(super) fn accept(&self) -> io::Result<()> {
-        match self.transfer(INFINITE, |handle, state| unsafe { ConnectNamedPipe(handle, Some(state)) }) {
+        self.accept_for(INFINITE)
+    }
+
+    pub(super) fn split(self) -> io::Result<(aster_platform::host::Reader, Self, Arc<AtomicBool>)> {
+        let streaming = Arc::new(AtomicBool::new(false));
+        let reader = PipeReader(Self { pipe: self.pipe.clone(), event: event()?, timeout_ms: self.timeout_ms }, streaming.clone());
+        Ok((Box::new(reader), self, streaming))
+    }
+
+    pub(super) fn accept_for(&self, ms: u32) -> io::Result<()> {
+        match self.transfer(ms, |handle, state| unsafe { ConnectNamedPipe(handle, Some(state)) }) {
             Err(e) if matches!(e.raw_os_error(), Some(code) if code == ERROR_PIPE_CONNECTED.0 as i32 || code == ERROR_NO_DATA.0 as i32) => Ok(()),
             result => result.map(|_| ()),
         }
@@ -151,7 +167,7 @@ struct PipeReader(PipeIo, Arc<AtomicBool>);
 
 impl Read for PipeReader {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let ms = if self.1.load(Ordering::Relaxed) { INFINITE } else { IO_TIMEOUT_MS };
+        let ms = if self.1.load(Ordering::Relaxed) { INFINITE } else { self.0.timeout_ms };
         self.0.read_timed(ms, bytes)
     }
 }
@@ -233,6 +249,18 @@ struct PipeListener {
     pending: Pending,
 }
 
+pub(super) fn pipe_client(pipe: HANDLE) -> io::Result<OwnedHandle> {
+    let mut pid = 0;
+    unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) }.map_err(os_error)?;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(os_error)?;
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+}
+
+fn same_owner(peer: HANDLE) -> io::Result<bool> {
+    let current = unsafe { GetCurrentProcess() };
+    Ok(sid(peer)? == sid(current)? && integrity(peer)? == integrity(current)?)
+}
+
 impl Listener for PipeListener {
     fn accept(&mut self, timeout: Duration) -> io::Result<Option<Connection>> {
         let ready = self.pending.ready(timeout);
@@ -240,7 +268,13 @@ impl Listener for PipeListener {
         let next = Pending::new(&self.name, &self.security, false)?;
         let mut accepted = std::mem::replace(&mut self.pending, next);
         match ready {
-            Ok(_) => connection(accepted.pipe.take().unwrap(), true).map(Some),
+            Ok(_) => {
+                let pipe = accepted.pipe.take().unwrap();
+                if !pipe_client(raw(&pipe)).and_then(|client| same_owner(raw(&client))).unwrap_or(false) {
+                    return Ok(None);
+                }
+                connection(pipe, true).map(Some)
+            }
             Err(error) if disconnected(&error) => Ok(None),
             Err(error) => Err(error),
         }
@@ -264,8 +298,8 @@ pub fn connect(name: &str) -> io::Result<Connection> {
     unsafe { GetNamedPipeServerProcessId(handle, &mut pid) }.map_err(os_error)?;
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(os_error)?;
     let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
-    if sid(raw(&process))? != sid(unsafe { GetCurrentProcess() })? {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "terminal host belongs to a different user"));
+    if !same_owner(raw(&process))? {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "terminal host identity mismatch"));
     }
     connection(pipe, false)
 }

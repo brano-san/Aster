@@ -43,3 +43,32 @@ fn png_round_trips_its_rows_and_a_zero_size_window_gives_one_black_pixel() {
         assert_eq!(stored(&c[1].1), [0, 0, 0, 0]);
     }
 }
+
+#[test]
+fn failed_growth_preserves_capacity_and_retries() {
+    let (mut capacity, mut storage) = (4, 4);
+    assert!(grow(&mut capacity, &mut storage, 7, |_| Err(PlatformError::new(-1, "allocation failed"))).is_err());
+    assert_eq!((capacity, storage), (4, 4));
+    grow(&mut capacity, &mut storage, 7, Ok).unwrap();
+    assert_eq!((capacity, storage), (8, 8));
+}
+
+#[test]
+fn uploads_require_complete_pixels_inside_the_atlas() {
+    let slot = Slot { x: 2, y: 1, w: 2, h: 3 };
+    assert!(upload_box(4, slot, 24).is_some());
+    assert!(upload_box(4, slot, 23).is_none());
+    assert!(upload_box(4, Slot { x: u32::MAX, ..slot }, 24).is_none());
+    assert!(upload_box(4, Slot { w: 0, ..slot }, 0).is_none());
+}
+
+#[test]
+fn failed_resize_keeps_the_old_extent_and_retries() {
+    let mut size = (80, 60);
+    assert!(resize_to(&mut size, (90, 60), || Err(PlatformError::new(-1, "resize failed"))).is_err());
+    assert_eq!(size, (80, 60));
+    let mut retried = false;
+    resize_to(&mut size, (90, 60), || { retried = true; Ok(()) }).unwrap();
+    assert!(retried);
+    assert_eq!(size, (90, 60));
+}

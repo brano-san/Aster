@@ -137,3 +137,20 @@ fn pipe_ends_are_owned_before_the_second_pipe_is_created() {
     drop((reader, writer));
     assert_eq!(probe.write(b"x").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
 }
+
+#[test]
+fn console_coordinates_are_positive_and_bounded() {
+    let size = console_size(0, u16::MAX);
+    assert_eq!((size.X, size.Y), (1, i16::MAX));
+}
+
+#[test]
+fn launch_rejects_embedded_terminators() {
+    let mut req = SpawnRequest { command: "shell".into(), args: vec!["a\0b".into()], ..Default::default() };
+    assert!(validate_launch(&req).is_err());
+    req.args.clear();
+    req.env.push(("K".into(), "v\0OTHER=1".into()));
+    assert!(validate_launch(&req).is_err());
+    req.env.clear();
+    assert!(validate_launch(&req).is_ok());
+}

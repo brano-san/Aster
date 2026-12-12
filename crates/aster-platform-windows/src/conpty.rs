@@ -19,6 +19,7 @@ const RESIZE_QUIRK: u32 = 0x2;
 
 struct Inner {
     console: Console,
+    signal: crate::resize::Signal,
     pcon: Mutex<Option<HPCON>>,
     process: HANDLE,
     pid: u32,
@@ -29,6 +30,7 @@ unsafe impl Sync for Inner {}
 
 impl Inner {
     fn close_console(&self) {
+        self.signal.stop();
         if let Some(pcon) = self.pcon.lock().ok().and_then(|mut p| p.take()) {
             self.console.close(pcon);
         }
@@ -46,16 +48,16 @@ impl Drop for Inner {
 
 struct ConPty(Arc<Inner>);
 
+impl Drop for ConPty {
+    fn drop(&mut self) { self.0.signal.stop(); }
+}
+
 impl Pty for ConPty {
     fn repaints_on_resize(&self) -> bool { true }
 
-    fn resize(&self, cols: u16, rows: u16) {
-        if let Ok(p) = self.0.pcon.lock() {
-            if let Some(pcon) = *p {
-                self.0.console.resize(pcon, COORD { X: cols.max(1) as i16, Y: rows.max(1) as i16 });
-            }
-        }
-    }
+    fn resize(&self, cols: u16, rows: u16) { self.0.signal.resize(cols, rows, false); }
+
+    fn force_resize(&self, cols: u16, rows: u16) { self.0.signal.resize(cols, rows, true); }
 
     fn kill(&self) {
         unsafe {
@@ -147,7 +149,23 @@ pub fn console_backend(enabled: bool) -> Result<&'static str, PlatformError> {
     Ok(if api.bundled() { "bundled" } else { "system" })
 }
 
+fn console_size(cols: u16, rows: u16) -> COORD {
+    COORD { X: cols.clamp(1, i16::MAX as u16) as i16, Y: rows.clamp(1, i16::MAX as u16) as i16 }
+}
+
+fn validate_launch(req: &SpawnRequest) -> Result<(), PlatformError> {
+    let invalid = |key: &str, value: &str| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0');
+    if req.command.contains('\0') || req.args.iter().any(|arg| arg.contains('\0'))
+        || req.cwd.as_ref().is_some_and(|dir| dir.as_os_str().as_encoded_bytes().contains(&0))
+        || req.env.iter().any(|(key, value)| invalid(key, value))
+        || req.local_environment.as_ref().is_some_and(|spec| spec.global.iter().chain(&spec.profile).any(|(key, value)| invalid(key, value))) {
+        return Err(PlatformError::new(-1, "invalid process arguments or environment"));
+    }
+    Ok(())
+}
+
 pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
+    validate_launch(req)?;
     with_console(!req.system_console, |enabled| spawn_once(req, enabled))
 }
 
@@ -174,7 +192,7 @@ fn spawn_once(req: &SpawnRequest, enabled: bool) -> Result<Spawned, LaunchError>
     unsafe {
         let (in_read, in_write) = pipe()?;
         let (out_read, out_write) = pipe()?;
-        let size = COORD { X: req.cols.max(1) as i16, Y: req.rows.max(1) as i16 };
+        let size = console_size(req.cols, req.rows);
         let (console, pcon) = Console::create(enabled, size, HANDLE(in_read.as_raw_handle()), HANDLE(out_write.as_raw_handle()), INHERIT_CURSOR | RESIZE_QUIRK).map_err(err)?;
         drop((in_read, out_write));
         let startup = crate::shells::startup(req);
@@ -186,7 +204,19 @@ fn spawn_once(req: &SpawnRequest, enabled: bool) -> Result<Spawned, LaunchError>
                 return Err(e);
             }
         };
-        let inner = Arc::new(Inner { console, pcon: Mutex::new(Some(pcon)), process, pid });
+        let inner = Arc::new(Inner { console, signal: Default::default(), pcon: Mutex::new(Some(pcon)), process, pid });
+        let worker = inner.clone();
+        let started = std::thread::Builder::new().name("aster-conpty-resize".into()).spawn(move || {
+            let _ = worker.signal.run(|cols, rows| {
+                let pcon = worker.pcon.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(handle) = *pcon { worker.console.resize(handle, console_size(cols, rows)); }
+                Ok(())
+            });
+        });
+        if let Err(error) = started {
+            let _ = TerminateProcess(process, 1);
+            return Err(PlatformError::new(-1, error.to_string()).into());
+        }
         let waiter = inner.clone();
         let wait = Box::new(move || {
             let _startup = startup;
@@ -206,7 +236,7 @@ fn spawn_once(req: &SpawnRequest, enabled: bool) -> Result<Spawned, LaunchError>
 unsafe fn launch(req: &SpawnRequest, pcon: HPCON, bundled: bool) -> Result<(HANDLE, u32), LaunchError> {
     let mut size = 0usize;
     let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
-    let mut attrs = vec![0u8; size];
+    let mut attrs = vec![0usize; size.div_ceil(size_of::<usize>())];
     let list = LPPROC_THREAD_ATTRIBUTE_LIST(attrs.as_mut_ptr() as *mut c_void);
     InitializeProcThreadAttributeList(Some(list), 1, None, &mut size).map_err(err)?;
     let result = (|| {

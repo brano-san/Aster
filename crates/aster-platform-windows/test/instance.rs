@@ -98,8 +98,8 @@ fn installation_stop_test_child() {
 #[test]
 fn a_launch_written_before_accept_is_drained_after_the_client_closes() {
     let endpoint = format!(r"\\.\pipe\aster-instance-early-{}", std::process::id());
-    let mut pipe = PipeIo::timed(create(&endpoint, true, false, false).unwrap(), 30_000).unwrap();
-    assert!(send_at(&endpoint, "early launch", None));
+    let mut pipe = PipeIo::timed(create(&endpoint, true).unwrap(), 30_000).unwrap();
+    OpenOptions::new().write(true).open(&endpoint).unwrap().write_all(b"early launch").unwrap();
     pipe.accept().unwrap();
     let mut message = String::new();
     std::io::Read::read_to_string(&mut pipe, &mut message).unwrap();
@@ -122,4 +122,21 @@ fn stalled_query_clients_still_allow_a_launch_handoff() {
     assert_eq!(commands.recv_timeout(Duration::from_secs(5)).as_deref(),Ok("window"));
     for query in queries { query.reply.send(Ok(String::new())).unwrap(); }
     for client in clients { assert!(client.join().unwrap().is_ok()); }
+}
+
+#[test]
+fn forwarding_requires_a_live_launch_receiver() {
+    let endpoint = format!(r"\\.\pipe\aster-instance-closed-{}", std::process::id());
+    drop(listen_at(endpoint.clone(), false, Arc::new(|| {})).unwrap());
+    assert!(!send_at(&endpoint, "window", None));
+}
+
+#[test]
+fn forwarding_rejects_an_unexpected_integrity_level() {
+    let mut scope = DelegatedScope::current().unwrap();
+    let endpoint = format!(r"\\.\pipe\aster-instance-level-{}", std::process::id());
+    let rx = listen_at(endpoint.clone(), true, Arc::new(|| {})).unwrap();
+    scope.owner.integrity.clear();
+    assert!(!send_at(&endpoint, "window", Some(&scope)));
+    assert!(rx.try_recv().is_err());
 }

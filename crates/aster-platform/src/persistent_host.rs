@@ -132,11 +132,25 @@ impl State {
 
 enum Input { Bytes(u8,Vec<u8>), Flush(SyncSender<()>) }
 
-fn flush_inputs<'a>(inputs: impl IntoIterator<Item = &'a Sender<Input>>, deadline: std::time::Instant) -> io::Result<()> {
+fn queue_input(input: &SyncSender<Input>, mut message: Input, deadline: std::time::Instant) -> io::Result<()> {
+    use std::sync::mpsc::TrySendError;
+    loop {
+        match input.try_send(message) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Disconnected(_)) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Err(TrySendError::Full(pending)) => message = pending,
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+        std::thread::park_timeout(left.min(Duration::from_millis(2)));
+    }
+}
+
+fn flush_inputs<'a>(inputs: impl IntoIterator<Item = &'a SyncSender<Input>>, deadline: std::time::Instant) -> io::Result<()> {
     let mut replies = Vec::new();
     for input in inputs {
         let (ack,rx) = sync_channel(1);
-        input.send(Input::Flush(ack)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        queue_input(input, Input::Flush(ack), deadline)?;
         replies.push(rx);
     }
     for rx in replies {
@@ -149,7 +163,7 @@ fn flush_inputs<'a>(inputs: impl IntoIterator<Item = &'a Sender<Input>>, deadlin
 struct Entry {
     master: Option<std::fs::File>,
     pty: Box<dyn Pty>,
-    input: Sender<Input>,
+    input: SyncSender<Input>,
     state: Mutex<State>,
 }
 
@@ -228,7 +242,7 @@ impl Host {
     fn install(self: &Arc<Self>,info: SessionInfo,replay: Vec<u8>,spawned: Spawned) -> Result<(u64,Arc<Entry>),PlatformError> {
         let Spawned { pty,mut reader,mut writer,mut raw,wait } = spawned;
         let id = info.id;
-        let (input, incoming) = channel::<Input>();
+        let (input, incoming) = sync_channel::<Input>(16);
         let master = if raw.is_none() { pty.handover_master() } else { None };
         let entry = Arc::new(Entry { master,pty, input, state: Mutex::new(State { info, replay: Replay(replay.into()), protected: None, protected_origin: None, attached: HashMap::new(), ended: false, exit: None }) });
         self.sessions.lock().unwrap().insert(id, entry.clone());
@@ -402,6 +416,7 @@ impl Host {
 
     fn attached(id: u64, connection: u64, entry: &Entry, reader: &mut dyn Read) -> io::Result<()> {
         while let Some((kind, payload)) = read_frame(reader)? {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
             match (kind, payload.as_slice()) {
                 (PROTECTED_INPUT, bytes) => {
                     let mut state = entry.state.lock().unwrap();
@@ -409,9 +424,9 @@ impl Host {
                     if state.protected_origin != Some(connection) { state.protected_origin = None; }
                     state.protected.get_or_insert_with(Default::default).begin_echo(bytes);
                     drop(state);
-                    entry.input.send(Input::Bytes(PROTECTED_INPUT, payload)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    queue_input(&entry.input, Input::Bytes(PROTECTED_INPUT, payload), deadline)?;
                 }
-                (DATA | RAW_DATA, _) => entry.input.send(Input::Bytes(kind, payload)).map_err(|_| io::ErrorKind::BrokenPipe)?,
+                (DATA | RAW_DATA, _) => queue_input(&entry.input, Input::Bytes(kind, payload), deadline)?,
                 (RESIZE | FORCE_RESIZE, &[a, b, c, d]) => {
                     let (cols, rows) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
                     {
@@ -504,13 +519,16 @@ impl Client {
         let replay = self.expect(REPLAY)?;
         let Connection { mut reader, mut writer, streaming, abort } = self.connection;
         streaming()?;
-        let (commands, incoming) = channel::<(u8, Vec<u8>)>();
+        let (commands, incoming) = channel::<ClientFrame>();
         let (out_tx, out_rx) = sync_channel(OUTPUT_QUEUE);
         let (exit_tx, exit_rx) = channel();
         std::thread::Builder::new().name("aster-persistent-client-write".into()).spawn(move || {
-            for (kind,bytes) in incoming {
+            for ClientFrame { kind, bytes, reply } in incoming {
                 if kind == EXIT { break; }
-                if write_frame(&mut *writer, kind, &bytes).is_err() {
+                let result = write_frame(&mut *writer, kind, &bytes);
+                let failed = result.is_err();
+                if let Some(reply) = reply { let _ = reply.send(result); }
+                if failed {
                     abort();
                     return;
                 }
@@ -518,7 +536,7 @@ impl Client {
             }
         })?;
         let closed: Arc<(Mutex<bool>, Condvar)> = Arc::default();
-        let remote = Remote { commands, id, pid, protected: self.protected, closed: closed.clone() };
+        let remote = Remote { commands: Commands(commands), id, pid, protected: self.protected, closed: closed.clone() };
         let stop = remote.commands.clone();
         std::thread::Builder::new().name("aster-persistent-client-read".into()).spawn(move || {
             let mut code = None;
@@ -548,13 +566,32 @@ impl Client {
     }
 }
 
-type Commands = Sender<(u8, Vec<u8>)>;
+struct ClientFrame {
+    kind: u8,
+    bytes: Vec<u8>,
+    reply: Option<SyncSender<io::Result<()>>>,
+}
+
+#[derive(Clone)]
+struct Commands(Sender<ClientFrame>);
+
+impl Commands {
+    fn send(&self, (kind, bytes): (u8, Vec<u8>)) -> io::Result<()> {
+        let (reply, result) = if matches!(kind, DATA | RAW_DATA | PROTECTED_INPUT) {
+            let (tx, rx) = sync_channel(1);
+            (Some(tx), Some(rx))
+        } else { (None, None) };
+        self.0.send(ClientFrame { kind, bytes, reply }).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        if let Some(result) = result { result.recv().map_err(|_| io::ErrorKind::BrokenPipe)??; }
+        Ok(())
+    }
+}
 
 struct Keys(Commands, u8);
 
 impl Write for Keys {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.send((self.1, bytes.to_vec())).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        self.0.send((self.1, bytes.to_vec()))?;
         Ok(bytes.len())
     }
 
@@ -574,7 +611,7 @@ impl Pty for Remote {
 
     fn protected_writer(&self) -> Option<crate::ProtectedWriter> {
         let commands = self.commands.clone();
-        self.protected.then(|| Box::new(move |bytes| commands.send((PROTECTED_INPUT, bytes)).map_err(|_| io::ErrorKind::BrokenPipe.into())) as crate::ProtectedWriter)
+        self.protected.then(|| Box::new(move |bytes| commands.send((PROTECTED_INPUT, bytes))) as crate::ProtectedWriter)
     }
 
     fn resize(&self, cols: u16, rows: u16) {

@@ -162,3 +162,13 @@ fn terminal_typography_updates_custom_tags_and_axis_coordinates() {
     assert!(text.axes.is_empty());
     assert_eq!(unsafe { text.typography[0].GetFontFeatureCount() }, 2);
 }
+
+#[test]
+fn glyph_bounds_refuse_overflow_and_excessive_allocations() {
+    use windows::Win32::Foundation::RECT;
+    let ink = RECT { left: -1, top: -12, right: 7, bottom: 1 };
+    assert_eq!(glyph_extent(ink), Some((8, 13)));
+    assert_eq!(glyph_extent(RECT { right: i32::MAX, ..ink }), None);
+    assert_eq!(glyph_extent(RECT { top: i32::MIN, bottom: i32::MIN, ..ink }), None);
+    assert_eq!(glyph_extent(RECT { bottom: 8192, ..ink }), None);
+}

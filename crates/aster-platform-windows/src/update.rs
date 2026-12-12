@@ -56,17 +56,24 @@ fn cancelled() -> PlatformError {
     PlatformError::new(-1, "cancelled")
 }
 
+fn check_download(received: u64, total: Option<u64>, elapsed: Duration) -> Result<(), PlatformError> {
+    const LIMIT: u64 = 256 << 20;
+    if received > LIMIT || total.is_some_and(|size| size > LIMIT || received > size) {
+        return Err(PlatformError::new(-1, "invalid download size"));
+    }
+    if elapsed > Duration::from_secs(600) { return Err(PlatformError::new(-1, "download timed out")); }
+    Ok(())
+}
+
 pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError> {
-    let rest = url.strip_prefix("https://").ok_or_else(|| PlatformError::new(-1, format!("{url}: only https addresses are downloaded")))?;
-    let (host, path) = match rest.find('/') {
-        Some(k) => (&rest[..k], &rest[k..]),
-        None => (rest, "/"),
-    };
+    let started = std::time::Instant::now();
+    let endpoint = aster_platform::http::validate("GET", url, &[], &[]).map_err(|_| PlatformError::new(-1, "invalid https address"))?;
+    let host = endpoint.host;
     let agent = HSTRING::from(format!("Aster/{}", env!("CARGO_PKG_VERSION")));
     let session = Handle::new(unsafe { WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0) }, "WinHttpOpen")?;
     unsafe { WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS) }.map_err(context("WinHttpSetTimeouts"))?;
-    let connection = Handle::new(unsafe { WinHttpConnect(session.0, &HSTRING::from(host), INTERNET_DEFAULT_HTTPS_PORT, 0) }, host)?;
-    let request = Handle::new(unsafe { WinHttpOpenRequest(connection.0, &HSTRING::from("GET"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) }, url)?;
+    let connection = Handle::new(unsafe { WinHttpConnect(session.0, &HSTRING::from(host), endpoint.port, 0) }, host)?;
+    let request = Handle::new(unsafe { WinHttpOpenRequest(connection.0, &HSTRING::from("GET"), &HSTRING::from(endpoint.resource.as_str()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) }, url)?;
     unsafe { WinHttpSendRequest(request.0, None, None, 0, 0, 0) }.map_err(context(host))?;
     unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }.map_err(context(host))?;
     let status = query_number(&request, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
@@ -74,6 +81,7 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
         return Err(PlatformError::new(status as i64, format!("{url}: HTTP {status}")));
     }
     let total = query_number(&request, WINHTTP_QUERY_CONTENT_LENGTH);
+    check_download(0, total, started.elapsed())?;
     let mut buf = vec![0u8; CHUNK];
     let mut received = 0u64;
     if !progress(0, total) {
@@ -82,11 +90,10 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
     loop {
         let mut read = 0u32;
         unsafe { WinHttpReadData(request.0, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut read) }.map_err(context(host))?;
-        if read == 0 {
-            break;
-        }
-        out.write_all(&buf[..read as usize]).map_err(|e| PlatformError::new(-1, e.to_string()))?;
         received += u64::from(read);
+        check_download(received, total, started.elapsed())?;
+        if read == 0 { break; }
+        out.write_all(&buf[..read as usize]).map_err(|e| PlatformError::new(-1, e.to_string()))?;
         if !progress(received, total) {
             return Err(cancelled());
         }
@@ -187,11 +194,21 @@ pub(crate) fn run_elevated(args: &[String]) -> Result<u32, PlatformError> {
             _ => err(e),
         });
     }
-    let mut code = 1u32;
+    wait_for_exit(info.hProcess)
+}
+
+fn wait_for_exit(process: windows::Win32::Foundation::HANDLE) -> Result<u32, PlatformError> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
+    if process.is_invalid() { return Err(PlatformError::new(-1, "missing process handle")); }
+    let _owned = unsafe { OwnedHandle::from_raw_handle(process.0) };
+    let mut code = 0;
     unsafe {
-        WaitForSingleObject(info.hProcess, INFINITE);
-        let _ = GetExitCodeProcess(info.hProcess, &mut code);
-        let _ = CloseHandle(info.hProcess);
+        match WaitForSingleObject(process, INFINITE) {
+            WAIT_OBJECT_0 => GetExitCodeProcess(process, &mut code).map_err(err)?,
+            WAIT_FAILED => return Err(err(windows::core::Error::from_thread())),
+            _ => return Err(PlatformError::new(-1, "unexpected process wait result")),
+        }
     }
     Ok(code)
 }

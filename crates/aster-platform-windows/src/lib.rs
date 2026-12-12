@@ -7,6 +7,7 @@ mod autostart;
 mod blur;
 mod clipboard;
 mod conpty;
+mod resize;
 mod console_api;
 pub use conpty::console_backend;
 mod d3d;
@@ -23,6 +24,7 @@ mod jump_list;
 mod keyboard;
 mod monitors;
 mod notifications;
+mod open;
 mod process;
 mod pty_host;
 mod secrets;
@@ -47,8 +49,7 @@ use aster_core::profile::Profile;
 use aster_platform::{Platform, PlatformError, SpawnRequest, Spawned};
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
 
 // Resource ID from the executable's aster.rc.
 const APP_ICON: PCWSTR = PCWSTR(1 as _);
@@ -341,10 +342,7 @@ impl Platform for Windows {
     }
 
     fn open(target: &str) {
-        let wide: Vec<u16> = target.encode_utf16().chain([0]).collect();
-        unsafe {
-            ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL);
-        }
+        open::enqueue(target);
     }
 }
 

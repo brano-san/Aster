@@ -263,3 +263,16 @@ fn resize_uses_a_worker_and_preserves_input_errors() {
     assert_ne!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), std::thread::current().id());
     assert_eq!(spawned.writer.write_all(b"input").unwrap_err().kind(), io::ErrorKind::ConnectionReset);
 }
+
+#[test]
+fn failed_ready_reply_terminates_the_spawned_process() {
+    let mut input = Vec::new();
+    write_frame(&mut input, HELLO, b"token").unwrap();
+    write_frame(&mut input, SPAWN, &encode_request(&request())).unwrap();
+    let seen = Seen::default();
+    let (reader, writer) = io::pipe().unwrap();
+    drop(reader);
+    let result = serve(Box::new(io::Cursor::new(input)), Box::new(writer), "token", &|_| Ok(fake_shell(seen.clone())));
+    assert!(result.is_err());
+    assert!(seen.killed.load(Ordering::SeqCst));
+}

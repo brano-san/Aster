@@ -14,7 +14,7 @@ impl<S, F: Fn(&mut S, Duration) -> io::Result<()>> Timed<S, F> {
     fn prepare(&mut self) -> io::Result<()> {
         let left = self.until.saturating_duration_since(Instant::now());
         if left.is_zero() { return Err(ErrorKind::TimedOut.into()); }
-        (self.timeout)(&mut self.stream, left.min(Duration::from_secs(30)))
+        (self.timeout)(&mut self.stream, left)
     }
 }
 
@@ -44,7 +44,8 @@ impl Server {
         let until = start + Duration::from_secs(limit);
         let _ = std::thread::Builder::new().name("aster-instance-client".into()).spawn(move || {
             let _slot = slot;
-            let _ = receive_until(Timed { stream, timeout, until }, &commands, queries.as_ref(), &*wake, until);
+            let bounded = move |stream: &mut S, left: Duration| timeout(stream, left.min(Duration::from_secs(30)));
+            let _ = receive_until(Timed { stream, timeout: bounded, until }, &commands, queries.as_ref(), &*wake, until);
         });
     }
 }
@@ -79,18 +80,37 @@ pub struct Query {
     pub reply: Sender<Result<String, String>>,
 }
 
+const LAUNCH: u32 = 1 << 31;
+
+pub fn forward(stream: &mut (impl Read + Write), message: &str) -> io::Result<()> {
+    write_frame(stream, message, LAUNCH)?;
+    let mut ack = [0];
+    stream.read_exact(&mut ack)?;
+    if ack != [1] { return Err(ErrorKind::InvalidData.into()); }
+    Ok(())
+}
+
 pub fn write_request(writer: &mut impl Write, text: &str) -> io::Result<()> {
+    write_frame(writer, text, 0)
+}
+
+fn write_frame(writer: &mut impl Write, text: &str, flags: u32) -> io::Result<()> {
     if text.len() > LIMIT { return Err(io::Error::new(ErrorKind::InvalidInput, "instance request too long")); }
     writer.write_all(&[0])?;
-    writer.write_all(&(text.len() as u32).to_le_bytes())?;
+    writer.write_all(&(flags | text.len() as u32).to_le_bytes())?;
     writer.write_all(text.as_bytes())?;
     writer.flush()
+}
+
+pub fn read_reply_timed<S: Read>(stream: S, timeout: impl Fn(&mut S, Duration) -> io::Result<()>) -> io::Result<String> {
+    read_reply(&mut Timed { stream, timeout, until: Instant::now() + CLIENT_READ_TIMEOUT })
 }
 
 pub fn read_reply(reader: &mut impl Read) -> io::Result<String> {
     let mut header = [0; 9];
     reader.read_exact(&mut header)?;
     let length = u64::from_le_bytes(header[1..].try_into().unwrap());
+    if length > 64 << 20 || header[0] > 1 { return Err(ErrorKind::InvalidData.into()); }
     let mut text = String::new();
     reader.take(length).read_to_string(&mut text)?;
     if text.len() as u64 != length { return Err(io::Error::from(ErrorKind::UnexpectedEof)); }
@@ -113,14 +133,22 @@ fn receive_until(mut stream: impl Read + Write, commands: &Sender<String>, queri
         wake();
         return Ok(());
     }
-    let Some(queries) = queries else { return Ok(()) };
+
     let mut length = [0; 4];
     stream.read_exact(&mut length)?;
-    let length = u32::from_le_bytes(length) as usize;
+    let header = u32::from_le_bytes(length);
+    let length = (header & !LAUNCH) as usize;
     if length > LIMIT { return Err(io::Error::new(ErrorKind::InvalidData, "instance request too long")); }
     let mut bytes = vec![0; length];
     stream.read_exact(&mut bytes)?;
     let request = String::from_utf8(bytes).map_err(io::Error::other)?;
+    if header & LAUNCH != 0 {
+        commands.send(request).map_err(io::Error::other)?;
+        wake();
+        stream.write_all(&[1])?;
+        return stream.flush();
+    }
+    let Some(queries) = queries else { return Ok(()) };
     let (reply, result) = mpsc::channel();
     queries.send(Query { request, reply }).map_err(io::Error::other)?;
     wake();

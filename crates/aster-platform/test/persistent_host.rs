@@ -53,7 +53,7 @@ fn detached_list_and_attach_recheck_live_ownership() {
     }
     let host = Host::new(1);
     let info = SessionInfo { id: 1, pid: 12, profile_id: None, title: "shell".into(), cwd: String::new(), cols: 80, rows: 24 };
-    let (input, _rx) = channel();
+    let (input, _rx) = sync_channel(1);
     let entry = Arc::new(Entry { master: None, pty: Box::new(Idle), input, state: Mutex::new(State {
         info: info.clone(), replay: Replay::default(), protected: None, protected_origin: None, attached: HashMap::new(), ended: false, exit: None,
     }) });
@@ -114,9 +114,9 @@ fn a_quick_shell_exit_can_be_attached_with_its_output() {
 
 #[test]
 fn session_flushes_share_an_absolute_deadline() {
-    let (a, ar) = channel();
-    let (b, br) = channel();
-    let (c, cr) = channel();
+    let (a, ar) = sync_channel(1);
+    let (b, br) = sync_channel(1);
+    let (c, cr) = sync_channel(1);
     let start = std::time::Instant::now();
     let worker = std::thread::spawn(move || {
         for request in [ar,br,cr] {
@@ -130,4 +130,14 @@ fn session_flushes_share_an_absolute_deadline() {
     worker.join().unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     assert!(elapsed < Duration::from_millis(2700), "{elapsed:?}");
+}
+
+#[test]
+fn full_input_queue_obeys_the_deadline_and_detects_disconnect() {
+    let (sender, receiver) = sync_channel(1);
+    let deadline = std::time::Instant::now();
+    queue_input(&sender, Input::Bytes(DATA, vec![1]), deadline).unwrap();
+    assert_eq!(flush_inputs([&sender], deadline).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    drop(receiver);
+    assert_eq!(queue_input(&sender, Input::Bytes(DATA, vec![2]), deadline).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 }

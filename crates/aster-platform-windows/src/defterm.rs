@@ -6,7 +6,8 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Condvar, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use crate::resize::Signal;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
@@ -338,56 +339,6 @@ fn resize_packet(cols: u16, rows: u16) -> [u8; 6] {
     [8, 0, col_low, col_high, row_low, row_high]
 }
 
-struct Resize {
-    cols: u16,
-    rows: u16,
-    repaint: bool,
-}
-
-#[derive(Default)]
-struct SignalState {
-    pending: Option<Resize>,
-    stopped: bool,
-}
-
-#[derive(Default)]
-struct Signal {
-    state: Mutex<SignalState>,
-    wake: Condvar,
-}
-
-impl Signal {
-    fn resize(&self, cols: u16, rows: u16, repaint: bool) {
-        if let Ok(mut state) = self.state.lock() {
-            if !state.stopped {
-                state.pending = Some(Resize { cols, rows, repaint });
-                self.wake.notify_one();
-            }
-        }
-    }
-
-    fn stop(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.stopped = true;
-            self.wake.notify_one();
-        }
-    }
-
-    fn next(&self) -> Option<Resize> {
-        let mut state = self.wake.wait_while(self.state.lock().ok()?, |state| !state.stopped && state.pending.is_none()).ok()?;
-        if state.stopped { None } else { state.pending.take() }
-    }
-
-    fn run(&self, mut pipe: File) -> io::Result<()> {
-        while let Some(Resize { cols, rows, repaint }) = self.next() {
-            if repaint {
-                pipe.write_all(&resize_packet(if cols > 2 { cols - 1 } else { cols + 1 }, rows))?;
-            }
-            pipe.write_all(&resize_packet(cols, rows))?;
-        }
-        Ok(())
-    }
-}
 
 struct AttachedPty {
     signal: Arc<Signal>,
@@ -452,7 +403,10 @@ fn attach_from_pipe(token: &str) -> io::Result<Spawned> {
     let signal = Arc::new(Signal::default());
     let inner = Arc::new(AttachedPty { signal: signal.clone(), client, pid });
     std::thread::Builder::new().name("aster-defterm-signal".into())
-        .spawn(move || { let _ = signal.run(File::from(signal_pipe)); })?;
+        .spawn(move || {
+            let mut pipe = File::from(signal_pipe);
+            let _ = signal.run(|cols, rows| pipe.write_all(&resize_packet(cols, rows)));
+        })?;
     send_exact(handle, deadline, &ACK)?;
     let waiter = PtyHandle(inner.clone());
     let wait = Box::new(move || {

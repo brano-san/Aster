@@ -62,3 +62,10 @@ fn concurrent_admissions_share_eight_slots() {
     assert_eq!(admitted,8);
     assert!(workers.acquire().is_some());
 }
+
+#[test]
+fn oversized_reply_is_refused_before_reading_any_payload() {
+    let mut header = vec![0];
+    header.extend(u64::MAX.to_le_bytes());
+    assert_eq!(read_reply(&mut Cursor::new(header)).unwrap_err().kind(), ErrorKind::InvalidData);
+}

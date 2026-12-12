@@ -123,6 +123,7 @@ pub struct Win32Window {
     blur_host: SharedBlurHost,
     pub(crate) sync: Rc<FrameSync>,
     accessibility: OnceCell<Rc<accessibility::Accessibility>>,
+    taskbar: OnceCell<Option<windows::Win32::UI::Shell::ITaskbarList3>>,
 }
 
 struct SystemClipboard(isize);
@@ -182,6 +183,7 @@ impl Win32Window {
             blur_host,
             sync: Rc::new(FrameSync::default()),
             accessibility: OnceCell::new(),
+            taskbar: OnceCell::new(),
         }
     }
 
@@ -262,10 +264,14 @@ pub struct Win32Waker {
 
 impl Waker for Win32Waker {
     fn wake(&self) {
-        if !self.pending.swap(true, Ordering::AcqRel) {
-            unsafe {
-                let _ = PostMessageW(Some(HWND(self.hwnd as _)), WM_WAKE, WPARAM(0), LPARAM(0));
-            }
+        self.post(|| unsafe { PostMessageW(Some(HWND(self.hwnd as _)), WM_WAKE, WPARAM(0), LPARAM(0)).is_ok() });
+    }
+}
+
+impl Win32Waker {
+    fn post(&self, send: impl FnOnce() -> bool) {
+        if !self.pending.swap(true, Ordering::AcqRel) && !send() {
+            self.pending.store(false, Ordering::Release);
         }
     }
 }
@@ -302,8 +308,15 @@ unsafe fn offer_clipboard(format: u32, bytes: &[u8]) {
     let _ = GlobalFree(Some(memory));
 }
 
+fn clipboard_size(unicode: bool, bytes: usize) -> std::io::Result<()> {
+    const MAX_TEXT: usize = 64 * 1024 * 1024;
+    if unicode && bytes > MAX_TEXT { return Err(std::io::Error::other("clipboard text exceeds size limit")); }
+    if !unicode && bytes > aster_platform::MAX_CLIPBOARD_IMAGE { return Err(std::io::Error::other("clipboard image exceeds size limit")); }
+    Ok(())
+}
+
 fn clipboard_data(images: bool) -> Option<std::io::Result<aster_platform::ClipboardData>> {
-    use aster_platform::{ClipboardData, MAX_CLIPBOARD_IMAGE};
+    use aster_platform::ClipboardData;
     use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5};
     unsafe {
         let png = RegisterClipboardFormatW(w!("PNG"));
@@ -312,7 +325,7 @@ fn clipboard_data(images: bool) -> Option<std::io::Result<aster_platform::Clipbo
             let memory = HGLOBAL(GetClipboardData(format).ok()?.0);
             let len = GlobalSize(memory);
             let unicode = format == CF_UNICODETEXT.0 as u32;
-            if !unicode && len > MAX_CLIPBOARD_IMAGE { return Some(Err(std::io::Error::other("clipboard image exceeds size limit"))); }
+            if let Err(error) = clipboard_size(unicode, len) { return Some(Err(error)); }
             let src = GlobalLock(memory);
             if src.is_null() { return None; }
             let data = if unicode {
@@ -418,8 +431,9 @@ impl Window for Win32Window {
             let mut r = RECT::default();
             if GetWindowRect(self.hwnd(), &mut r).is_err() { return; }
             let (w, h) = self.size();
-            r.right += width as i32 - w as i32;
-            r.bottom += height as i32 - h as i32;
+            let edge = |end: i32, new: u32, old: u32| (i64::from(end) + i64::from(new) - i64::from(old)).clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+            r.right = edge(r.right, width, w);
+            r.bottom = edge(r.bottom, height, h);
             let r = if crate::d3d::hidden() { r } else { within_monitor(r) };
             let _ = SetWindowPos(self.hwnd(), None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             update_size(self);
@@ -427,7 +441,7 @@ impl Window for Win32Window {
     }
 
     fn restore_placement(&self, p: Placement) {
-        let r = within_monitor(RECT { left: p.x, top: p.y, right: p.x.saturating_add(p.width), bottom: p.y.saturating_add(p.height) });
+        let r = within_monitor(saved_rect(p));
         unsafe {
             let _ = SetWindowPos(self.hwnd(), None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
@@ -618,7 +632,7 @@ impl Window for Win32Window {
     fn set_progress(&self, progress: Option<aster_core::app::Progress>) {
         use aster_core::app::ProgressState;
         use windows::Win32::UI::Shell::{TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED};
-        let Some(list) = taskbar() else { return };
+        let Some(list) = self.taskbar.get_or_init(taskbar) else { return };
         let h = self.hwnd();
         unsafe {
             let Some(p) = progress else {
@@ -662,9 +676,17 @@ impl Window for Win32Window {
     }
 }
 
+fn saved_rect(p: Placement) -> RECT {
+    let width = p.width.max(1);
+    let height = p.height.max(1);
+    let left = p.x.min(i32::MAX - width);
+    let top = p.y.min(i32::MAX - height);
+    RECT { left, top, right: left + width, bottom: top + height }
+}
+
 fn fit_rect(r: RECT, area: RECT) -> RECT {
-    let w = (r.right - r.left).clamp(0, (area.right - area.left).max(0));
-    let h = (r.bottom - r.top).clamp(0, (area.bottom - area.top).max(0));
+    let w = r.right.saturating_sub(r.left).clamp(0, area.right.saturating_sub(area.left).max(0));
+    let h = r.bottom.saturating_sub(r.top).clamp(0, area.bottom.saturating_sub(area.top).max(0));
     let left = r.left.clamp(area.left, area.right - w);
     let top = r.top.clamp(area.top, area.bottom - h);
     RECT { left, top, right: left + w, bottom: top + h }
@@ -735,6 +757,7 @@ struct Shared<H> {
     hub: HWND,
     wake_pending: Arc<AtomicBool>,
     blur_host: SharedBlurHost,
+    apartment: Option<crate::drop_target::Apartment>,
 }
 
 impl<H: WindowHandler<Win32>> Node<H> {
@@ -840,7 +863,8 @@ impl<H: WindowHandler<Win32>> Shared<H> {
         let (ex, at) = if hidden { (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, -32000) } else { (WS_EX_APPWINDOW, CW_USEDEFAULT) };
         let wanted = std::env::var("ASTER_CAPTURE_SIZE").ok().filter(|_| hidden).and_then(|v| v.split_once(',').and_then(|(w, h)| Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))));
         let (width, height) = wanted.unwrap_or((1000.0, 640.0));
-        let hwnd = CreateWindowExW(
+        CREATING.set(Some(Rc::as_ptr(&node).cast()));
+        let result = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | ex,
             WINDOW_CLASS,
             PCWSTR(title.as_ptr()),
@@ -852,13 +876,16 @@ impl<H: WindowHandler<Win32>> Shared<H> {
             None,
             None,
             Some(self.hinst),
-            Some(Rc::as_ptr(&node) as *const _),
-        )
-        .map_err(err)?;
+            None,
+        );
+        CREATING.set(None);
+        let hwnd = result.inspect_err(|_| {
+            WINDOWS.with_borrow_mut(|windows| windows.retain(|_, ptr| *ptr != Rc::as_ptr(&node).cast()));
+        }).map_err(err)?;
         let mut maximized = false;
         let placement = opts.placement.filter(|p| !hidden && p.width > 100 && p.height > 100);
         if let Some(p) = placement {
-            let saved = RECT { left: p.x, top: p.y, right: p.x + p.width, bottom: p.y + p.height };
+            let saved = saved_rect(p);
             let room = within_monitor(saved);
             let wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: SW_HIDE.0 as u32, rcNormalPosition: room, ..Default::default() };
             let _ = SetWindowPlacement(hwnd, &wp);
@@ -866,7 +893,7 @@ impl<H: WindowHandler<Win32>> Shared<H> {
         }
         node.window.dpi.set(GetDpiForWindow(hwnd));
         apply_dark(hwnd, opts.dark);
-        if !crate::drop_target::register(hwnd) {
+        if self.apartment.is_none() || !crate::drop_target::register(hwnd) {
             windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
         }
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1014,6 +1041,8 @@ type HubDispatch = unsafe fn(*const (), u32, WPARAM, LPARAM);
 thread_local! {
     static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     static HUB: Cell<Option<(*const (), HubDispatch)>> = const { Cell::new(None) };
+    static CREATING: Cell<Option<*const ()>> = const { Cell::new(None) };
+    static WINDOWS: RefCell<std::collections::HashMap<isize, *const ()>> = RefCell::default();
 }
 
 unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1112,6 +1141,25 @@ pub struct Win32 {
     wake_pending: Arc<AtomicBool>,
 }
 
+impl Drop for Win32 {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.hub), HOTKEY_ID);
+            let _ = DestroyWindow(self.hub);
+        }
+    }
+}
+
+struct WindowClass(HINSTANCE);
+
+impl Drop for WindowClass {
+    fn drop(&mut self) {
+        HUB.set(None);
+        WINDOWS.with_borrow_mut(|windows| windows.clear());
+        unsafe { let _ = UnregisterClassW(WINDOW_CLASS, Some(self.0)); }
+    }
+}
+
 impl WindowSystem for Win32 {
     type Window = Win32Window;
     type Waker = Win32Waker;
@@ -1124,7 +1172,9 @@ impl WindowSystem for Win32 {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let hinst: HINSTANCE = GetModuleHandleW(None).map_err(err)?.into();
             let wc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(hub_proc), hInstance: hinst, lpszClassName: HUB_CLASS, ..Default::default() };
-            RegisterClassExW(&wc);
+            if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(err(windows::core::Error::from_thread()));
+            }
             let hub = CreateWindowExW(WS_EX_TOOLWINDOW, HUB_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst), None).map_err(err)?;
             Ok(Self { hinst, hub, wake_pending: Arc::new(AtomicBool::new(false)) })
         }
@@ -1146,7 +1196,8 @@ impl WindowSystem for Win32 {
                 lpszClassName: WINDOW_CLASS,
                 ..Default::default()
             };
-            RegisterClassExW(&wc);
+            if RegisterClassExW(&wc) == 0 { return Err(err(windows::core::Error::from_thread())); }
+            let _class = WindowClass(self.hinst);
             let (tx, events) = mpsc::channel();
             let clipboard = crate::clipboard::Clipboard::start(SystemClipboard(self.hub.0 as isize))
                 .map_err(|e| PlatformError::new(e.raw_os_error().unwrap_or_default().into(), e.to_string()))?;
@@ -1166,12 +1217,13 @@ impl WindowSystem for Win32 {
                 hub: self.hub,
                 wake_pending: self.wake_pending.clone(),
                 blur_host: Rc::default(),
+                apartment: crate::drop_target::Apartment::enter(),
             };
             HUB.set(Some((&shared as *const Shared<H> as *const (), hub_dispatch::<H> as HubDispatch)));
             let result = shared.open(first).and_then(|()| message_loop(&shared));
             HUB.set(None);
             for n in shared.nodes() {
-                SetWindowLongPtrW(n.window.hwnd(), GWLP_USERDATA, 0);
+                let _ = DestroyWindow(n.window.hwnd());
             }
             result
         }
@@ -1198,6 +1250,10 @@ unsafe fn pump(msg: &mut MSG) -> bool {
     true
 }
 
+fn wait_set(handles: &[HANDLE]) -> (&[HANDLE], u32) {
+    if handles.len() > 63 { (&handles[..63], 16) } else { (handles, 1000) }
+}
+
 unsafe fn message_loop<H: WindowHandler<Win32>>(sh: &Shared<H>) -> Result<(), PlatformError> {
     let mut msg = MSG::default();
     loop {
@@ -1212,9 +1268,11 @@ unsafe fn message_loop<H: WindowHandler<Win32>>(sh: &Shared<H>) -> Result<(), Pl
         let paced: Vec<&Rc<Node<H>>> = dirty.iter().filter(|n| !n.window.sync.waitable.get().is_invalid()).collect();
         if !paced.is_empty() {
             let handles: Vec<HANDLE> = paced.iter().map(|n| n.window.sync.waitable.get()).collect();
-            let r = MsgWaitForMultipleObjectsEx(Some(&handles), 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            let (active, timeout) = wait_set(&handles);
+            let r = MsgWaitForMultipleObjectsEx(Some(active), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if r == WAIT_FAILED { return Err(err(windows::core::Error::from_thread())); }
             let k = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
-            if k == handles.len() {
+            if k == active.len() {
                 continue;
             }
             for (i, n) in paced.iter().enumerate() {
@@ -1228,7 +1286,7 @@ unsafe fn message_loop<H: WindowHandler<Win32>>(sh: &Shared<H>) -> Result<(), Pl
         }
         for n in &dirty {
             let s = &n.window.sync;
-            if n.window.redraw.get() && (s.waited.get() || s.waitable.get().is_invalid()) {
+            if n.ready.get() && n.window.redraw.get() && (s.waited.get() || s.waitable.get().is_invalid()) {
                 n.redraw_now();
             }
         }
@@ -1354,20 +1412,21 @@ fn is_caption_button(wp: WPARAM) -> bool {
 
 unsafe extern "system" fn wndproc<H: WindowHandler<Win32>>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
-        let cs = &*(lp.0 as *const CREATESTRUCTW);
-        let state = cs.lpCreateParams as *const Node<H>;
+        if WINDOWS.with_borrow(|windows| windows.contains_key(&(hwnd.0 as isize))) { return LRESULT(0); }
+        let Some(ptr) = CREATING.take() else { return LRESULT(0) };
+        let state = ptr.cast::<Node<H>>();
         (*state).window.hwnd.set(hwnd);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+        WINDOWS.with_borrow_mut(|windows| windows.insert(hwnd.0 as isize, ptr));
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Node<H>;
-    if ptr.is_null() {
+    let ptr = WINDOWS.with_borrow_mut(|windows| {
+        let key = hwnd.0 as isize;
+        if matches!(msg, WM_DESTROY | WM_NCDESTROY) { windows.remove(&key) } else { windows.get(&key).copied() }
+    });
+    let Some(ptr) = ptr.filter(|_| msg != WM_NCDESTROY) else {
         return DefWindowProcW(hwnd, msg, wp, lp);
-    }
-    if msg == WM_NCDESTROY {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    }
+    };
+    let ptr = ptr.cast::<Node<H>>();
     Rc::increment_strong_count(ptr);
     let node = Rc::from_raw(ptr);
     match handle(&node, hwnd, msg, wp, lp) {
@@ -1382,8 +1441,10 @@ fn utf16_char(w: &Win32Window, u: u16) -> Option<char> {
         None
     } else if (0xDC00..0xE000).contains(&u) {
         let hi = w.high_surrogate.replace(0);
+        if hi == 0 { return None; }
         char::decode_utf16([hi, u]).next().and_then(Result::ok)
     } else {
+        w.high_surrogate.set(0);
         char::from_u32(u as u32)
     }
 }
@@ -1422,13 +1483,12 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             Some(LRESULT(0))
         }
         WM_NCCALCSIZE if wp.0 != 0 => {
-            let p = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
-            let top = p.rgrc[0].top;
+            if lp.0 == 0 { return Some(LRESULT(0)); }
+            let p = lp.0 as *mut NCCALCSIZE_PARAMS;
+            let top = (*p).rgrc[0].top;
             let r = DefWindowProcW(hwnd, msg, wp, lp);
-            p.rgrc[0].top = top;
-            if IsZoomed(hwnd).as_bool() && !w.full() {
-                p.rgrc[0].top += frame_thickness(w.dpi.get());
-            }
+            let inset = if IsZoomed(hwnd).as_bool() && !w.full() { frame_thickness(w.dpi.get()) } else { 0 };
+            (*p).rgrc[0].top = top.saturating_add(inset);
             Some(r)
         }
         WM_NCHITTEST => {
@@ -1537,16 +1597,9 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             Some(LRESULT(0))
         }
         WM_DROPFILES => {
-            use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+            use windows::Win32::UI::Shell::{DragFinish, HDROP};
             let drop = HDROP(wp.0 as _);
-            let count = DragQueryFileW(drop, u32::MAX, None);
-            let mut paths = Vec::new();
-            for i in 0..count {
-                let len = DragQueryFileW(drop, i, None) as usize;
-                let mut buf = vec![0u16; len + 1];
-                let got = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
-                paths.push(String::from_utf16_lossy(&buf[..got]));
-            }
+            let paths = crate::drop_target::paths_from_drop(drop);
             DragFinish(drop);
             if !paths.is_empty() {
                 s.send(Event::DroppedFiles(paths));
@@ -1611,17 +1664,18 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             Some(LRESULT(0))
         }
         WM_DPICHANGED => {
-            if w.positioning.get() { return Some(LRESULT(0)); }
+            if lp.0 == 0 { return Some(LRESULT(0)); }
             let dpi = ((wp.0 >> 16) & 0xFFFF) as u32;
             w.dpi.set(dpi);
             s.send(Event::ScaleChanged(dpi as f32 / 96.0));
-            if !IsZoomed(hwnd).as_bool() {
+            if !w.positioning.get() && !IsZoomed(hwnd).as_bool() {
                 let r = within_monitor(*(lp.0 as *const RECT));
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             Some(LRESULT(0))
         }
         WM_GETMINMAXINFO => {
+            if lp.0 == 0 { return Some(LRESULT(0)); }
             let mmi = &mut *(lp.0 as *mut MINMAXINFO);
             let sc = w.dpi.get() as f32 / 96.0;
             mmi.ptMinTrackSize = POINT { x: (360.0 * sc) as i32, y: (200.0 * sc) as i32 };
@@ -1644,6 +1698,7 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             Some(LRESULT(1))
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
+            w.high_surrogate.set(0);
             if msg == WM_SETFOCUS {
                 s.focused_at.set(Some(std::time::Instant::now()));
             }
@@ -1699,8 +1754,8 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             Some(LRESULT(0))
         }
         WM_DESTROY => {
+            s.ready.set(false);
             crate::drop_target::revoke(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if let Some(provider) = w.accessibility.get() {
                 provider.disconnect(hwnd);
             }
@@ -1720,17 +1775,13 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
     }
 }
 
-thread_local! {
-    static TASKBAR: Option<windows::Win32::UI::Shell::ITaskbarList3> = unsafe {
-        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let list: Option<windows::Win32::UI::Shell::ITaskbarList3> = CoCreateInstance(&windows::Win32::UI::Shell::TaskbarList, None, CLSCTX_INPROC_SERVER).ok();
-        list.filter(|l| l.HrInit().is_ok())
-    };
-}
-
 fn taskbar() -> Option<windows::Win32::UI::Shell::ITaskbarList3> {
-    TASKBAR.with(Clone::clone)
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    unsafe {
+        let list: windows::Win32::UI::Shell::ITaskbarList3 = CoCreateInstance(&windows::Win32::UI::Shell::TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
+        list.HrInit().ok()?;
+        Some(list)
+    }
 }
 
 #[cfg(test)]

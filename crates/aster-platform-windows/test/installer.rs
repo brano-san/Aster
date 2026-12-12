@@ -101,3 +101,45 @@ fn setup_installs_the_console_pair_beside_the_program() {
     fs::remove_file(source).unwrap();
     fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn unsolicited_dialog_init_cannot_replace_window_data() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let hwnd = CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP,
+            0, 0, 10, 10, None, None, None, None).unwrap();
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 5);
+        wizard::dialog(hwnd, WM_INITDIALOG, Default::default(), Default::default());
+        let value = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        DestroyWindow(hwnd).unwrap();
+        assert_eq!(value, 5);
+    }
+}
+
+#[test]
+fn setup_avoids_stale_staging_and_restores_both_console_files() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp").join(format!("setup transaction {}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let stale = dir.join(format!("aster-{}.tmp", std::process::id()));
+    fs::create_dir(&stale).unwrap();
+    let source = dir.join("source");
+    fs::write(&source, b"new").unwrap();
+    let result = install_payload(&dir, &source, None);
+    fs::remove_dir(stale).unwrap();
+    if let Err(error) = result {
+        fs::remove_file(source).unwrap();
+        fs::remove_dir(dir).unwrap();
+        panic!("{error}");
+    }
+    fs::remove_file(dir.join(BINARY)).unwrap();
+    fs::create_dir(dir.join(BINARY)).unwrap();
+    for name in CONSOLE_FILES { fs::write(dir.join(name), name).unwrap(); }
+    assert!(install_payload(&dir, &source, Some([b"new", b"pair"])).is_err());
+    for name in CONSOLE_FILES {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+    fs::remove_dir(dir.join(BINARY)).unwrap();
+    fs::remove_file(source).unwrap();
+    fs::remove_dir(dir).unwrap();
+}

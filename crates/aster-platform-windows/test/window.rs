@@ -75,3 +75,56 @@ fn chromeless_window_keeps_system_menu_and_taskbar_operations() {
     assert!(style.contains(WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX));
     assert!(!style.contains(WS_CAPTION));
 }
+
+#[test]
+fn dropping_unused_system_destroys_its_hub() {
+    let system = Win32::new().unwrap();
+    let hwnd = system.hub;
+    drop(system);
+    assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+}
+
+#[test]
+fn failed_wake_can_be_retried() {
+    let wake = Win32Waker { hwnd: 0, pending: Arc::default() };
+    wake.post(|| false);
+    assert!(!wake.pending.load(Ordering::Acquire));
+    wake.post(|| true);
+    assert!(wake.pending.load(Ordering::Acquire));
+    wake.post(|| panic!("duplicate wake"));
+}
+
+#[test]
+fn extreme_saved_coordinates_keep_the_extent_on_screen() {
+    let saved = saved_rect(Placement { x: i32::MAX, y: i32::MAX, width: 800, height: 600, maximized: false });
+    let area = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+    let r = fit_rect(saved, area);
+    assert_eq!((r.left, r.top, r.right, r.bottom), (-800, 480, 0, 1080));
+    let huge = RECT { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX };
+    assert_eq!(fit_rect(huge, area), area);
+}
+
+#[test]
+fn separate_surrogates_never_inject_nul_or_join_across_text() {
+    let (tx, _) = mpsc::channel();
+    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
+    let w = Win32Window::new(1, HWND::default(), queue, Default::default(), WindowFrame::Custom);
+    let text: String = [0xdc00, 0xd83d, 65, 0xde42, 0xd83d, 0xde42].into_iter().filter_map(|u| utf16_char(&w, u)).collect();
+    assert_eq!(text, "A🙂");
+}
+
+#[test]
+fn frame_wait_reserves_a_slot_for_messages() {
+    let handles = [HANDLE::default(); 64];
+    assert_eq!(wait_set(&handles[..63]).0.len(), 63);
+    let (active, timeout) = wait_set(&handles);
+    assert_eq!(active.len(), 63);
+    assert!((1..=16).contains(&timeout));
+}
+
+#[test]
+fn oversized_clipboard_blocks_are_rejected_before_copying() {
+    assert!(clipboard_size(true, 64 << 20).is_ok());
+    assert!(clipboard_size(true, (64 << 20) + 1).is_err());
+    assert!(clipboard_size(false, aster_platform::MAX_CLIPBOARD_IMAGE + 1).is_err());
+}

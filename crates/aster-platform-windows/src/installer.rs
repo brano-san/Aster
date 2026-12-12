@@ -7,7 +7,7 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Child, Command};
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, MoveFileExW};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::SHCNE_UPDATEITEM;
@@ -162,62 +162,9 @@ fn check_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-fn replace_executable(stage: &Path, live: &Path) -> io::Result<()> {
-    let result = unsafe { MoveFileExW(&HSTRING::from(stage), &HSTRING::from(live), MOVEFILE_REPLACE_EXISTING) };
-    let Err(error) = result else { return Ok(()) };
-    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
-    let code = error.code();
-    if code != ERROR_ACCESS_DENIED.to_hresult() && code != ERROR_SHARING_VIOLATION.to_hresult() {
-        return Err(io::Error::other(error));
-    }
-    let old = live.with_file_name(format!("{}.old", live.file_name().unwrap().to_string_lossy()));
-    fs::rename(live, &old)?;
-    if let Err(error) = fs::rename(stage, live) {
-        return match fs::rename(&old, live) {
-            Ok(()) => Err(error),
-            Err(restore) => Err(io::Error::other(format!("{error}\n{}: {restore}", old.display()))),
-        };
-    }
-    let _ = fs::remove_file(old);
-    Ok(())
-}
-
-fn install_payload(dir: &Path, source: &Path, console: Option<[&[u8]; 2]>) -> io::Result<()> {
-    let stage = dir.join(format!("aster-{}.tmp", std::process::id()));
-    fs::create_dir(&stage)?;
-    let mut replaced = Vec::new();
-    let result = (|| {
-        fs::copy(source, stage.join(BINARY))?;
-        if let Some(files) = console {
-            for (name, data) in CONSOLE_FILES.into_iter().zip(files) {
-                fs::write(stage.join(name), data)?;
-                let live = dir.join(name);
-                if live.try_exists()? {
-                    if !fs::symlink_metadata(&live)?.is_file() {
-                        return Err(io::Error::new(io::ErrorKind::AlreadyExists, live.display().to_string()));
-                    }
-                    fs::copy(&live, stage.join(format!("{name}.previous")))?;
-                }
-            }
-            for name in CONSOLE_FILES {
-                replace_executable(&stage.join(name), &dir.join(name))?;
-                replaced.push(name);
-            }
-        }
-        replace_executable(&stage.join(BINARY), &dir.join(BINARY))
-    })();
-    if result.is_err() {
-        for name in replaced {
-            let previous = stage.join(format!("{name}.previous"));
-            if previous.try_exists()? { replace_executable(&previous, &dir.join(name))?; }
-            else { fs::remove_file(dir.join(name))?; }
-        }
-    }
-    for name in CONSOLE_FILES { let _ = fs::remove_file(stage.join(format!("{name}.previous"))); }
-    for name in [BINARY].into_iter().chain(CONSOLE_FILES) { let _ = fs::remove_file(stage.join(name)); }
-    let _ = fs::remove_dir(stage);
-    result
-}
+#[path = "installer_payload.rs"]
+mod payload;
+use payload::install_payload;
 
 #[derive(Clone, Copy)]
 struct Shortcuts {
@@ -316,17 +263,16 @@ fn uninstall(paths: &InstallPaths, source: &Path, delete_settings: bool, close_s
             Err(error) => return Err(error),
         }
     }
-    let retired = paths.dir.join(format!("aster-uninstall-{}.exe", std::process::id()));
-    fs::rename(&paths.exe, &retired)?;
-    for name in CONSOLE_FILES { let _ = fs::remove_file(paths.dir.join(name)); }
-    for name in [BINARY].into_iter().chain(CONSOLE_FILES) {
-        let _ = fs::remove_file(paths.dir.join(format!("{name}.old")));
-        for slot in 0..=8 { let _ = fs::remove_file(paths.dir.join(format!("{name}.old{slot}"))); }
-    }
+    let retired = paths.dir.join(format!("aster-uninstall-{:032x}.exe", payload::nonce()?));
+    let retire = |from: &Path, to: &Path| unsafe {
+        MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), Default::default()).map_err(io::Error::other)
+    };
+    retire(&paths.exe, &retired)?;
     if let Err(error) = delete_after_exit(&retired) {
-        fs::rename(&retired, &paths.exe)?;
+        retire(&retired, &paths.exe)?;
         return Err(error);
     }
+    for name in CONSOLE_FILES { let _ = fs::remove_file(paths.dir.join(name)); }
     shell_registry::delete(UNINSTALL_KEY)?;
     Ok(())
 }

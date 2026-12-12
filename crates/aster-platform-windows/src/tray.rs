@@ -85,14 +85,15 @@ impl Tray {
     }
 
     pub fn balloon(&self, window: WindowId, notification: Notification) {
-        let mut balloons = self.balloons.borrow_mut();
-        if balloons.len() >= 64 {
-            if let Some((_, balloon)) = balloons.pop_first() {
-                unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &balloon.data); }
-            }
+        let expired = {
+            let mut balloons = self.balloons.borrow_mut();
+            if balloons.len() >= 64 { balloons.pop_first() } else { None }
+        };
+        if let Some((_, balloon)) = expired {
+            unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &balloon.data); }
         }
         let mut id = self.next_balloon.get();
-        while balloons.contains_key(&id) {
+        while self.balloons.borrow().contains_key(&id) {
             id = id.wrapping_add(1).max(2);
         }
         self.next_balloon.set(id.wrapping_add(1).max(2));
@@ -107,7 +108,7 @@ impl Tray {
             copy_text(&notification.title, &mut data.szInfoTitle);
             copy_text(&notification.body, &mut data.szInfo);
             if Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
-                balloons.insert(id, Balloon { window, tab: notification.target, data });
+                self.balloons.borrow_mut().insert(id, Balloon { window, tab: notification.target, data });
             } else {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &data);
             }
@@ -127,12 +128,18 @@ impl Tray {
     }
 
     pub fn withdraw(&self, ticket: u64) {
+        self.withdraw_with(ticket, |data| unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, data); });
+    }
+
+    fn withdraw_with(&self, ticket: u64, mut remove: impl FnMut(&NOTIFYICONDATAW)) {
+        let mut removed = Vec::new();
         self.balloons.borrow_mut().retain(|_, balloon| {
             if matches!(balloon.tab, Target::Program { ticket: sent, .. } if sent == ticket) {
-                unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &balloon.data); }
+                removed.push(balloon.data);
                 false
             } else { true }
         });
+        for data in removed { remove(&data); }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -214,3 +221,7 @@ impl Drop for Tray {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../test/tray.rs"]
+mod tests;
