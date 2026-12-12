@@ -12,6 +12,17 @@ use crate::shortcut_capture::{Capture, Target, Outcome as CaptureOutcome};
 use aster_gfx::render::Rect;
 use toml::Value;
 
+#[cfg(test)]
+std::thread_local!(pub(crate) static LIST_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) });
+
+#[cfg(test)]
+pub(crate) fn record_list_work(layouts: usize, measurements: usize) {
+    LIST_WORK.with(|work| {
+        let (rows, texts) = work.get();
+        work.set((rows + layouts, texts + measurements));
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Control {
     Toggle,
@@ -37,22 +48,69 @@ pub enum Info {
     SyncStatus,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Os { Windows, Linux }
+
+impl Default for Os {
+    fn default() -> Self {
+        if cfg!(windows) { Self::Windows } else { Self::Linux }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Setting {
+    os: Option<Os>,
     pub section: &'static str,
     pub key: &'static str,
     pub label: &'static str,
     pub hint: &'static str,
+    pub details: Option<&'static str>,
     pub control: Control,
     pub restart: bool,
 }
 
 const fn item(section: &'static str, key: &'static str, label: &'static str, hint: &'static str, control: Control) -> Setting {
-    Setting { section, key, label, hint, control, restart: false }
+    Setting { section, key, label, hint, control, restart: false, os: None, details: None }
+}
+
+impl Setting {
+    const fn details(self, text: &'static str) -> Self { Self { details: Some(text), ..self } }
+    const fn only(self, os: Os) -> Self { Self { os: Some(os), ..self } }
+
+    #[cfg(test)]
+    pub(crate) fn for_this_os(&self) -> bool {
+        self.os.is_none_or(|required| required == Os::default())
+    }
+
+    fn supported(&self, os: Os, tray: bool) -> bool {
+        self.os.is_none_or(|required| required == os) && (self.key != "appearance.tray" || tray)
+    }
 }
 
 const fn restart(setting: Setting) -> Setting {
     Setting { restart: true, ..setting }
+}
+
+#[derive(Default)]
+pub(crate) struct SettingTip {
+    target: Option<usize>,
+    pub due: Option<std::time::Instant>,
+}
+
+impl SettingTip {
+    pub fn track(&mut self, hot: Option<usize>, now: std::time::Instant) -> Option<&'static str> {
+        let target = hot.filter(|&i| SETTINGS.get(i).is_some_and(|s| s.details.is_some()));
+        if self.target != target {
+            self.target = target;
+            self.due = target.map(|_| now + std::time::Duration::from_millis(1200));
+        }
+        if self.due.is_some() { return None; }
+        SETTINGS[target?].details.map(t)
+    }
+
+    pub fn reveal(&mut self, now: std::time::Instant) -> bool {
+        self.due.take_if(|due| now >= *due).is_some()
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -89,75 +147,101 @@ impl Control {
 }
 
 pub(crate) fn setting_icon(setting: &Setting) -> &'static str {
-    let key = setting.key;
-    let by_key = match key {
-        "key-tables" | "terminal.alt-is-meta" | "appearance.global-hotkey" | "sync.parts.shortcuts" => "\u{E765}",
-        "palette.hidden-commands" | "appearance.dock-hide-on-blur" => "\u{E890}",
-        "extensions.index-url" | "terminal.link-modifier" | "sync.url" | "sync.repository" | "system.url-scheme" => "\u{E71B}",
-        "terminal.profile" | "terminal.shell-integration" | "sync.parts.profiles" | "sync.parts.terminal" | "ssh.clear-after-connect" | "action.set-default-terminal" | "action.restore-default-terminal" => "\u{E756}",
-        "terminal.recent-profiles" | "terminal.scrollback-lines" | "terminal.command-history" | "appearance.mru-tabs" => "\u{E81C}",
-        key if key.starts_with("builtin-profiles.") => "\u{E8FD}",
-        "picker.quick-connect" | "ssh.client" | "ssh.share-connections" => "\u{E968}",
-        "terminal.images" | "terminal.images-memory-mb" | "appearance.background-image" | "appearance.background-image-opacity" | "appearance.background-image-fit" => "\u{E91B}",
-        "terminal.archive-history-mb" => "\u{E7B8}",
-        "terminal.env" => "\u{E943}",
-        "terminal.refresh-environment" => "\u{E72C}",
-        "terminal.multiplexer-integration" => "\u{E8A9}",
-        "terminal.set-comspec" | "sync.name" => "\u{E8EC}",
-        "terminal.identification" | "info.ssh-profiles" | "info.config-status" => "\u{E946}",
-        "terminal.recover-tabs" | "action.show-default-config" => "\u{E777}",
-        "terminal.remember-closed-tabs" => "\u{E7A7}",
-        "terminal.persistent-sessions" | "system.autostart" => "\u{E7E8}",
-        "terminal.confirm-close" | "terminal.warn-on-multiline-paste" | "terminal.large-paste-warning-kib" | "ssh.warn-on-close" => "\u{E7BA}",
-        "terminal.bell" | "terminal.bell-attention" | "notifications.command-finished" | "notifications.activity" => "\u{EA8F}",
-        "terminal.open-on-start" => "\u{E768}",
-        "terminal.scroll-on-input" | "updates.check-automatically" | "action.install-for-user" => "\u{E896}",
-        "clipboard.paste-images" | "terminal.copy-on-select" | "terminal.copy-as-html" | "terminal.clipboard-write" | "terminal.clipboard-read" => "\u{E8C8}",
-        "quick-select.patterns" => "\u{E8B3}",
-        "terminal.open-files-in-viewer" | "action.open-config-file" | "action.edit-config" => "\u{E8A5}",
-        "terminal.file-editor" | "terminal.word-separator" | "terminal.cursor" | "terminal.cursor-blink" | "terminal.cursor-blink-style" => "\u{E8AC}",
-        "terminal.paste-newlines-as-spaces" | "terminal.bracketed-paste" | "terminal.trim-whitespace-on-paste" => "\u{E77F}",
-        "terminal.right-click" | "terminal.paste-on-middle-click" | "panes.focus-follows-mouse" => "\u{E962}",
-        "terminal.sudo-passwords" | "ssh.remember-passwords" | "ssh.forward-agent" | "ssh.windows-agent" | "ssh.agent-pipe" => "\u{E8D7}",
-        "terminal.font-size" => "\u{E8E9}",
-        "terminal.line-padding" | "terminal.padding-top" | "terminal.padding-bottom" | "terminal.padding-right" | "terminal.padding-left" | "panes.resize-step" | "appearance.dock-fill" | "appearance.dock-space" | "appearance.profile-sidebar-width" => "\u{E799}",
+    match setting.key {
+        "appearance.tab-menu-button" => "\u{E700}",
+        "appearance.background-image-opacity" | "appearance.light-color-scheme" => "\u{E706}",
+        "font.thicken" => "\u{E70F}",
+        "action.install-launcher" => "\u{E710}",
+        "terminal.close-window-with-last-tab" => "\u{E711}",
+        "terminal.sticky-command" | "appearance.dock-always-on-top" => "\u{E718}",
+        "extensions.index-url" | "terminal.link-modifier" | "terminal.ligatures" | "sync.url" | "ssh.share-connections" | "system.url-scheme" => "\u{E71B}",
+        "terminal.nested-integration-exclusions" | "tab-rules-override-profile" => "\u{E71C}",
+        "picker.quick-connect" => "\u{E721}",
+        "terminal.padding-right" => "\u{E72A}",
+        "terminal.padding-left" => "\u{E72B}",
+        "terminal.refresh-environment" | "updates.check-automatically" => "\u{E72C}",
+        "ssh.forward-agent" => "\u{E72D}",
+        "terminal.image-file-transfer" | "privacy.mask-secrets" | "vault.encrypt-config" | "sync.parts.vault" | "ssh.windows-agent" => "\u{E72E}",
+        "appearance.window-frame" => "\u{E737}",
+        "terminal.suggest-corrections" | "notifications.command-finished" => "\u{E73E}",
+        "appearance.tabs-in-fullscreen" | "appearance.background-image-fit" => "\u{E73F}",
+        "window.resize-overlay" | "appearance.dock-fill" | "terminal.font-stretch" => "\u{E740}",
+        "appearance.tab-bar-position" => "\u{E745}",
+        "terminal.new-output-chip" | "terminal.clipboard-write" | "terminal.padding-top" => "\u{E74A}",
+        "action.remove-launcher" => "\u{E74D}",
+        "window.remember-geometry" => "\u{E74E}",
+        "ssh.clear-after-connect" => "\u{E750}",
+        "terminal.paste-newlines-as-spaces" => "\u{E751}",
+        "terminal.profile" | "terminal.shell-integration" | "sync.parts.terminal" | "action.set-default-terminal" => "\u{E756}",
+        "appearance.dock" => "\u{E759}",
+        "key-tables" | "builtin-profiles.serial-ports" | "terminal.alt-is-meta" | "terminal.bracketed-paste" | "appearance.ui-font" | "appearance.global-hotkey" | "sync.parts.shortcuts" => "\u{E765}",
         "accessibility.announce-output" => "\u{E767}",
-        "terminal.minimum-contrast-ratio" | "appearance.color-scheme-mode" => "\u{E793}",
-        "appearance.ui-from-scheme" | "appearance.color-scheme" | "colors.generate-256" | "colors.harmonious" | "sync.parts.appearance" => "\u{E790}",
-        "appearance.light-color-scheme" => "\u{E706}",
-        "appearance.opacity" | "appearance.background-blur" | "appearance.backdrop" => "\u{E81E}",
-        "appearance.density" => "\u{E9E9}",
-        "appearance.window-frame" | "appearance.pane-titles" | "terminal.close-window-with-last-tab" => "\u{E737}",
-        "appearance.tab-bar" | "appearance.tab-index" | "appearance.tab-icon" | "appearance.tab-close-buttons" | "appearance.tab-menu-button" | "appearance.tabs-in-fullscreen" | "appearance.tab-width" | "appearance.tab-bar-position" => "\u{E7C4}",
-        "appearance.profile-sidebar" => "\u{E8A0}",
-        "appearance.cycle-tabs" | "sync.backend" | "sync.automatic" | "info.sync-status" => "\u{E895}",
-        "appearance.animations" => "\u{E945}",
-        "notifications.long-command-seconds" => "\u{E916}",
-        "notifications.activity-silence-seconds" => "\u{E823}",
-        "appearance.tray" | "appearance.software-rendering" | "dock.screen" | "ssh.x11-display" => "\u{E7F4}",
-        "appearance.dock" | "appearance.dock-always-on-top" => "\u{E718}",
-        "vault.encrypt-config" | "vault.remember-minutes" | "sync.parts.vault" => "\u{E72E}",
-        "sync.folder" | "info.config-path" | "action.open-config-folder" => "\u{E8B7}",
+        "terminal.open-on-start" => "\u{E768}",
+        "appearance.profile-sidebar-width" => "\u{E76C}",
+        "terminal.font-ranges" | "appearance.language" => "\u{E774}",
+        "terminal.recover-tabs" | "action.restore-default-terminal" | "action.show-default-config" => "\u{E777}",
+        "sync.parts.profiles" | "action.install-for-user" => "\u{E77A}",
+        "terminal.paste-on-middle-click" => "\u{E77F}",
+        "terminal.bell-attention" => "\u{E781}",
+        "window.columns" => "\u{E784}",
+        "appearance.ui-from-scheme" | "appearance.color-scheme" | "sync.parts.appearance" => "\u{E790}",
+        "terminal.minimum-contrast-ratio" | "appearance.opacity" | "appearance.color-scheme-mode" => "\u{E793}",
+        "font.fit-icons" | "panes.resize-step" | "appearance.dock-space" => "\u{E799}",
+        "terminal.undo-close-seconds" => "\u{E7A7}",
+        "terminal.cursor-blink" => "\u{E7B3}",
+        "builtin-profiles.containers" | "terminal.archive-history-mb" => "\u{E7B8}",
+        "terminal.confirm-close" | "terminal.warn-on-multiline-paste" | "ssh.warn-on-close" | "action.report-problem" => "\u{E7BA}",
+        "terminal.remember-closed-tabs" | "appearance.tab-bar" => "\u{E7C4}",
+        "terminal.persistent-sessions" | "power.keep-awake-commands" | "system.autostart" => "\u{E7E8}",
         "ssh.verify-host-keys" => "\u{E7EF}",
-        "appearance.language" => "\u{E774}",
-        "action.check-for-updates" => "\u{E895}",
-        "action.report-problem" => "\u{E946}",
-        "action.open-repository" => "\u{E8EC}",
-        "action.whats-new" => "\u{E8A5}",
-        "terminal.draw-bold-text-in-bright-colors" => "\u{E8D2}",
+        "appearance.tray" | "dock.screen" | "ssh.x11-display" => "\u{E7F4}",
+        "terminal.recent-profiles" | "terminal.command-history" | "appearance.mru-tabs" => "\u{E81C}",
+        "font.blending" | "appearance.background-blur" | "colors.harmonious" => "\u{E81E}",
+        "notifications.activity-silence-seconds" | "vault.remember-minutes" => "\u{E823}",
+        "palette.hidden-commands" | "mouse.hide-while-typing" | "appearance.dock-hide-on-blur" => "\u{E890}",
+        "appearance.cycle-tabs" | "sync.automatic" | "action.check-for-updates" => "\u{E895}",
+        "terminal.scroll-on-input" | "terminal.clipboard-read" | "terminal.padding-bottom" | "action.import-terminal-settings" => "\u{E896}",
+        "appearance.profile-sidebar" => "\u{E8A0}",
+        "builtin-profiles.profile-files" | "terminal.open-files-in-viewer" | "action.open-config-file" | "info.config-path" => "\u{E8A5}",
+        "terminal.offer-nested-integration" => "\u{E8A7}",
+        "builtin-profiles.wsl" | "terminal.multiplexer-integration" | "colors.generate-256" => "\u{E8A9}",
+        "appearance.tab-width" => "\u{E8AB}",
+        "logging.file-name" | "terminal.file-editor" | "terminal.search-options.whole-word" | "terminal.cursor" | "appearance.pane-titles" | "action.edit-config" => "\u{E8AC}",
+        "terminal.command-status-strip" | "quick-select.patterns" | "appearance.tab-icon" => "\u{E8B3}",
+        "builtin-profiles.extensions" | "logging.folder" | "sync.folder" | "action.open-config-folder" => "\u{E8B7}",
+        "appearance.tab-close-buttons" => "\u{E8BB}",
         "action.help-translate" => "\u{E8C1}",
-        "system.explorer-menu" => "\u{E8DE}",
-        "action.open-log" => "\u{E9F9}",
+        "terminal.trim-whitespace-on-paste" => "\u{E8C6}",
+        "terminal.copy-on-select" => "\u{E8C8}",
+        "mouse.wheel-lines" | "terminal.line-padding" => "\u{E8CB}",
+        "terminal.font-weight-bold" => "\u{E8D1}",
+        "terminal.search-options.case-sensitive" | "terminal.font" => "\u{E8D2}",
+        "builtin-profiles.ssh-profiles-file" | "terminal.sudo-passwords" | "ssh.remember-passwords" => "\u{E8D7}",
+        "terminal.font-italic" => "\u{E8DB}",
+        "terminal.draw-bold-text-in-bright-colors" | "terminal.font-bold" => "\u{E8DD}",
+        "window.rows" | "system.explorer-menu" => "\u{E8DE}",
+        "terminal.word-separator" => "\u{E8E4}",
+        "terminal.font-bold-italic" => "\u{E8E7}",
+        "terminal.font-size" => "\u{E8E9}",
+        "terminal.set-comspec" | "sync.name" | "ssh.agent-pipe" | "action.open-repository" => "\u{E8EC}",
+        "terminal.bundled-console" | "terminal.fallback-font" | "sync.repository" => "\u{E8F1}",
+        "notifications.from-programs" | "action.whats-new" => "\u{E8F2}",
+        "builtin-profiles.shells" | "action.start-menu-shortcut" => "\u{E8FC}",
+        "builtin-profiles.show" | "terminal.scrollback-lines" | "appearance.tab-index" => "\u{E8FD}",
+        "notifications.long-command-seconds" => "\u{E916}",
+        "terminal.images" | "clipboard.paste-images" | "appearance.background-image" | "appearance.backdrop" => "\u{E91B}",
+        "window.start-state" => "\u{E922}",
+        "builtin-profiles.vs-dev-prompt" | "terminal.env" | "terminal.copy-as-html" | "terminal.search-options.regex" => "\u{E943}",
+        "terminal.cursor-blink-style" | "appearance.animations" => "\u{E945}",
+        "terminal.identification" | "terminal.link-tooltip" | "info.sync-status" | "info.ssh-profiles" | "info.config-status" => "\u{E946}",
+        "terminal.detect-progress" => "\u{E94C}",
+        "terminal.images-memory-mb" | "appearance.software-rendering" => "\u{E950}",
+        "terminal.click-moves-cursor" | "terminal.right-click" | "panes.focus-follows-mouse" => "\u{E962}",
+        "builtin-profiles.ssh-config" | "sync.backend" | "ssh.client" => "\u{E968}",
         "action.diagnostics-report" => "\u{E9D9}",
-        "action.install-launcher" | "action.remove-launcher" | "action.start-menu-shortcut" => "\u{E8FC}",
-        _ => "",
-    };
-    if !by_key.is_empty() {
-        return by_key;
-    }
-    match setting.section {
-        SEARCH => "\u{E721}",
-        APPEARANCE => "\u{E8D2}",
+        "terminal.font-weight" | "appearance.density" => "\u{E9E9}",
+        "logging.mode" | "terminal.large-paste-warning-kib" | "action.open-log" => "\u{E9F9}",
+        "terminal.bell" | "notifications.activity" => "\u{EA8F}",
         _ => "\u{E713}",
     }
 }
@@ -208,7 +292,6 @@ pub(crate) const SYNC: &str = "Config sync";
 const SSH: &str = "SSH";
 pub(crate) const SYSTEM: &str = "Application";
 const APPLICATION_SETTINGS: &str = "Application settings";
-const ACCESSIBILITY: &str = "Accessibility";
 pub const APPLICATION_ICON: u64 = u64::MAX - 1;
 pub(crate) const APPLICATION_ACTIONS: [&str; 4] = [
     "action.check-for-updates",
@@ -216,7 +299,6 @@ pub(crate) const APPLICATION_ACTIONS: [&str; 4] = [
     "action.open-repository",
     "action.whats-new",
 ];
-const ACCESSIBILITY_SETTINGS: [&str; 3] = ["appearance.animations", "terminal.minimum-contrast-ratio", "accessibility.announce-output"];
 pub(crate) const CONFIG_FILE: &str = "Config file";
 
 const CURSORS: &[(&str, &str)] = &[("block", "Block"), ("beam", "Beam"), ("underline", "Underline")];
@@ -231,6 +313,7 @@ const SCHEME_MODES: &[(&str, &str)] = &[("auto", "Follow the system"), ("dark", 
 const BACKGROUND_FITS: &[(&str, &str)] = &[("cover", "Cover pane"), ("contain", "Fit inside pane"), ("stretch", "Stretch to pane"), ("tile", "Tile image")];
 const BELLS: &[(&str, &str)] = &[("off", "Off"), ("visual", "Flash the pane"), ("audible", "System sound")];
 const IDENTIFICATION: &[(&str, &str)] = &[("aster", "Aster"), ("xterm", "Compatibility")];
+const IMAGE_FILE_TRANSFER: &[(&str, &str)] = &[("off", "Off"), ("local-programs-only", "Local programs only"), ("always", "Always")];
 const WINDOW_FRAMES: &[(&str, &str)] = &[("custom", "Custom"), ("system", "System title bar"), ("none", "None")];
 const TAB_BARS: &[(&str, &str)] = &[("always", "Always"), ("auto", "With two or more tabs"), ("never", "Never")];
 const TAB_WIDTHS: &[(&str, &str)] = &[("fit", "Fit"), ("fixed", "Fixed")];
@@ -238,7 +321,6 @@ const TAB_POSITIONS: &[(&str, &str)] = &[("top", "Top"), ("bottom", "Bottom"), (
 const BACKDROPS: &[(&str, &str)] = &[("none", "None"), ("acrylic", "Acrylic"), ("mica", "Mica")];
 const QUICK_CONNECT: &[(&str, &str)] = &[("ssh", "SSH"), ("telnet", "Telnet"), ("tcp", "TCP"), ("serial", "Serial port")];
 const SSH_CLIENTS: &[(&str, &str)] = &[("native", "Built in"), ("system", "System OpenSSH")];
-#[cfg(windows)]
 const SSH_AGENTS: &[(&str, &str)] = &[("auto", "Automatic"), ("pageant", "Pageant"), ("named-pipe", "Named pipe")];
 const LANGUAGES: &[(&str, &str)] = &[("auto", "Automatic"), ("en", "English"), ("ru", "Russian")];
 const EDGES: &[(&str, &str)] = &[("off", "Off"), ("top", "Top"), ("bottom", "Bottom"), ("left", "Left"), ("right", "Right")];
@@ -254,51 +336,51 @@ pub const SETTINGS: &[Setting] = &[
     item(PROFILES, "terminal.recent-profiles", "Recent profiles", "Number of recent profiles to show; zero hides the list", Control::Number { min: 0.0, max: 100.0, step: 1.0 }),
     item(PROFILES, "builtin-profiles.show", "Show built-in profiles", "Show built-in shells, serial ports and imported SSH hosts in lists", Control::Toggle),
     item(PROFILES, "builtin-profiles.shells", "Shells", "Include locally detected shells in profile lists", Control::Toggle),
-    #[cfg(windows)]
-    item(PROFILES, "builtin-profiles.wsl", "WSL", "Include installed WSL distributions in profile lists", Control::Toggle),
-    #[cfg(windows)]
-    item(PROFILES, "builtin-profiles.vs-dev-prompt", "VS Developer Prompt", "Include detected developer shells in profile lists", Control::Toggle),
+    item(PROFILES, "builtin-profiles.wsl", "WSL", "Include installed WSL distributions in profile lists", Control::Toggle).only(Os::Windows),
+    item(PROFILES, "builtin-profiles.vs-dev-prompt", "VS Developer Prompt", "Include detected developer shells in profile lists", Control::Toggle).only(Os::Windows),
     item(PROFILES, "builtin-profiles.serial-ports", "Serial ports", "Include detected serial ports in profile lists", Control::Toggle),
+    item(PROFILES, "builtin-profiles.containers", "Containers", "Find running containers when opening the profile picker", Control::Toggle),
     item(PROFILES, "builtin-profiles.ssh-config", "Hosts from ~/.ssh/config", "Include hosts imported from ~/.ssh/config in profile lists", Control::Toggle),
     item(PROFILES, "builtin-profiles.ssh-profiles-file", "ssh-profiles.yaml", "Include hosts imported from ssh-profiles.yaml in profile lists", Control::Toggle),
     item(PROFILES, "builtin-profiles.profile-files", "Profile files", "Include profiles loaded from the profiles folder in lists", Control::Toggle),
     item(PROFILES, "builtin-profiles.extensions", "Extensions", "Include profiles provided by extensions in lists", Control::Toggle),
     item(PROFILES, "picker.quick-connect", "Default quick connect provider", "Protocol used when an address has no prefix", Control::Choice(QUICK_CONNECT)),
     item(TERMINAL, "terminal.images", "Terminal images", "Display images sent by terminal programs", Control::Toggle),
+    item(TERMINAL, "terminal.image-file-transfer", "Image file access", "Choose which programs can load images from local files", Control::Choice(IMAGE_FILE_TRANSFER)).details("Programs can request an image by its local file path. Restrict this to local programs or disable it when viewing untrusted output."),
     item(TERMINAL, "terminal.images-memory-mb", "Image memory (MiB)", "Maximum decoded image memory per pane", Control::Number { min: 1.0, max: 4096.0, step: 1.0 }),
     item(TERMINAL, "logging.mode", "Session logging", "Save output from new sessions to a log file", Control::Choice(crate::logging::MODES)),
     item(TERMINAL, "logging.folder", "Log folder", "Leave empty to use the logs folder in the data directory", Control::Text),
     item(TERMINAL, "logging.file-name", "Log file name", "Use {profile}, {host}, {date}, {time} and {pid} in the file name", Control::Text),
-    item(TERMINAL, "terminal.archive-history-mb", "Archived history (MiB)", "Compressed history per pane, zero disables archiving", Control::Number { min: 0.0, max: 1024.0, step: 1.0 }),
-    item(TERMINAL, "terminal.scrollback-lines", "Scrollback", "Lines kept above the screen", Control::Number { min: 0.0, max: 1_000_000.0, step: 1000.0 }),
+    item(TERMINAL, "terminal.archive-history-mb", "Archived history (MiB)", "Compressed history per pane, zero disables archiving", Control::Number { min: 0.0, max: 1024.0, step: 1.0 }).details("Keep a compressed copy of older output after it leaves the scrollback buffer. Use this to search longer sessions. Set the limit to zero to disable the archive."),
+    item(TERMINAL, "terminal.scrollback-lines", "Scrollback", "Lines kept above the screen", Control::Number { min: 0.0, max: 1_000_000.0, step: 1000.0 }).details("Choose how many lines you can scroll back in each pane. A larger buffer keeps more output available for selection and uses more memory."),
     item(TERMINAL, "terminal.draw-bold-text-in-bright-colors", "Bold text in bright colors", "Bold text uses the bright palette colors", Control::Toggle),
     item(TERMINAL, "terminal.env", "Environment variables", "Set key=value entries for all local shells", Control::Run { action: &Action::EditEnvironment, label: "Edit" }),
-    #[cfg(windows)]
-    item(TERMINAL, "terminal.refresh-environment", "Refresh environment", "Read Windows environment variables for every new local session", Control::Toggle),
+    item(TERMINAL, "terminal.refresh-environment", "Refresh environment", "Read the environment again for each new local session", Control::Toggle).only(Os::Windows).details("Read updated environment variables when starting a local shell. Enable this to pick up changes to search paths without restarting Aster."),
     item(TERMINAL, "terminal.command-history", "Save command history", "Keep finished shell commands for history search", Control::Toggle),
-    item(TERMINAL, "terminal.suggest-corrections", "Suggest command corrections", "Offer an editable correction after a failed command", Control::Toggle),
-    item(TERMINAL, "terminal.detect-progress", "Detect progress in output", "Show percentages printed by programs on the tab and taskbar", Control::Toggle),
-    item(TERMINAL, "terminal.command-status-strip", "Command status strip", "Mark command rows and show failures on the scrollbar", Control::Toggle),
-    item(TERMINAL, "terminal.sticky-command", "Pin command while scrolling", "Show the command above its output when its prompt is out of view", Control::Toggle),
+    item(TERMINAL, "terminal.suggest-corrections", "Suggest command corrections", "Offer an editable correction after a failed command", Control::Toggle).details("After a failed command, accept a suggestion to put the corrected text at the prompt. You can edit it before running it or dismiss the suggestion by typing."),
+    item(TERMINAL, "terminal.offer-nested-integration", "Nested shell integration", "Offer to insert shell integration when a nested shell has no prompt marks", Control::Toggle).details("When a nested shell stops sending prompt marks, Aster can offer an integration script. Review it before running it on a remote host."),
+    item(TERMINAL, "terminal.nested-integration-exclusions", "Excluded hosts", "Hosts where Aster will not offer nested shell integration", Control::StringList).details("Skip the integration offer on these hosts. Remove a host from this list to see the suggestion again."),
+    item(TERMINAL, "terminal.detect-progress", "Detect progress in output", "Show percentages printed by programs on the tab and taskbar", Control::Toggle).details("Read percentages on the current output line and show progress on the tab. Turn this off if ordinary output is mistaken for progress."),
+    item(TERMINAL, "terminal.command-status-strip", "Command status strip", "Mark command rows and show failures on the scrollbar", Control::Toggle).details("Use shell marks to distinguish successful commands from failures. Look for failure marks on the scrollbar to find errors in long output."),
+    item(TERMINAL, "terminal.sticky-command", "Pin command while scrolling", "Show the command above its output when its prompt is out of view", Control::Toggle).details("Keep the command visible at the top when you scroll through its output. The shell must send command marks."),
     item(TERMINAL, "terminal.new-output-chip", "Show new output button", "Offer to scroll to the bottom when more output arrives", Control::Toggle),
     item(TERMINAL, "terminal.multiplexer-integration", "Multiplexer control mode", "Open remote windows and panes when a multiplexer enters control mode", Control::Toggle),
-    item(TERMINAL, "terminal.shell-integration", "Shell integration", "Report commands and folders from new interactive shells", Control::Toggle),
+    item(TERMINAL, "terminal.shell-integration", "Shell integration", "Report commands and folders from new interactive shells", Control::Toggle).details("Let the shell mark prompts, commands and exit codes. Enable this for command navigation, output selection and completion notifications in new sessions."),
     item(TERMINAL, "terminal.click-moves-cursor", "Move input cursor on click", "Click the current shell input to move its cursor", Control::Toggle),
-    #[cfg(windows)]
-    item(TERMINAL, "terminal.set-comspec", "Aster environment marker", "Set ASTER=1 in new local shells and preserve COMSPEC", Control::Toggle),
+    item(TERMINAL, "terminal.set-comspec", "Aster environment marker", "Set ASTER=1 in new local shells and preserve COMSPEC", Control::Toggle).only(Os::Windows),
     item(TERMINAL, "terminal.identification", "Terminal identification", "Report the Aster name and version to new shells", Control::Choice(IDENTIFICATION)),
     item(TERMINAL, "terminal.recover-tabs", "Restore tabs", "Reopen tabs, splits and their folders on start", Control::Toggle),
-    item(TERMINAL, "terminal.undo-close-seconds", "Undo close timeout", "Seconds to keep a closed session running for undo, zero disables undo", Control::Number { min: 0.0, max: 3600.0, step: 1.0 }),
-    item(TERMINAL, "terminal.remember-closed-tabs", "Remember closed tabs", "Keep the last closed tabs with their recent output after a restart so they can be reopened", Control::Toggle),
-    item(TERMINAL, "terminal.bundled-console", "Use bundled console on Windows", "Use the console shipped with Aster for new local shells when available", Control::Toggle),
-    item(TERMINAL, "terminal.persistent-sessions", "Keep shells running when the window restarts", "Reconnect local shells after a restart or crash", Control::Toggle),
+    item(TERMINAL, "terminal.undo-close-seconds", "Undo close timeout", "Seconds to keep a closed session running for undo, zero disables undo", Control::Number { min: 0.0, max: 3600.0, step: 1.0 }).details("A closed session keeps running for this many seconds so you can undo the close. Use zero to end it immediately."),
+    item(TERMINAL, "terminal.remember-closed-tabs", "Remember closed tabs", "Keep the last closed tabs with their recent output after a restart so they can be reopened", Control::Toggle).details("Keep recent output with closed tabs for reopening after a restart. Disable this when working with sensitive output."),
+    item(TERMINAL, "terminal.bundled-console", "Use bundled console", "Use the console shipped with Aster for new local shells when available", Control::Toggle).only(Os::Windows),
+    item(TERMINAL, "terminal.persistent-sessions", "Keep shells running when the window restarts", "Reconnect local shells after a restart or crash", Control::Toggle).details("Keep local shells alive separately from the window. Enable this to reconnect to running commands after restarting Aster."),
     item(TERMINAL, "terminal.confirm-close", "Confirm closing running programs", "Ask before closing a tab, pane or window where a program is still running", Control::Toggle),
     item(TERMINAL, "terminal.bell", "Bell", "What happens when a program rings the bell", Control::Choice(BELLS)),
     item(TERMINAL, "terminal.alt-is-meta", "Alt sends Meta", "Prefix letters typed with Alt with Escape", Control::Toggle),
     item(TERMINAL, "terminal.bell-attention", "Request attention on bell", "Flash the taskbar when an unfocused window rings", Control::Toggle),
     restart(item(TERMINAL, "terminal.open-on-start", "Open a terminal on start", "Open the default profile when no session is restored", Control::Toggle)),
     item(TERMINAL, "terminal.scroll-on-input", "Scroll on input", "Typing scrolls back to the bottom", Control::Toggle),
-    item(INPUT, "clipboard.paste-images", "Paste clipboard images", "Save an image as PNG and insert its path in the terminal", Control::Toggle),
+    item(INPUT, "clipboard.paste-images", "Paste clipboard images", "Save an image as PNG and insert its path in the terminal", Control::Toggle).details("Save a clipboard image as a local PNG file and insert the file path. A remote session may not have access to that path."),
     item(INPUT, "terminal.copy-on-select", "Copy on select", "Selected text goes to the clipboard", Control::Toggle),
     item(INPUT, "terminal.copy-as-html", "Copy as HTML", "Include text colors and bold weight when copying a selection", Control::Toggle),
     item(INPUT, "terminal.link-modifier", "Modifier for opening links", "Hold this key when clicking a link", Control::Choice(LINK_MODIFIERS)),
@@ -306,16 +388,18 @@ pub const SETTINGS: &[Setting] = &[
     item(INPUT, "quick-select.patterns", "Quick select patterns", "TOML array of regular expressions for selecting text in terminal output", Control::StringList),
     item(INPUT, "terminal.open-files-in-viewer", "Open files in viewer", "Open file paths from terminal output in a read-only tab", Control::Toggle),
     item(INPUT, "terminal.file-editor", "File editor", "Command that opens files from terminal output at their line; {path}, {line} and {column} are replaced. Empty uses the system editor.", Control::Text),
-    item(INPUT, "terminal.paste-newlines-as-spaces", "Paste line breaks as spaces", "Replace each line break with a space before pasting", Control::Toggle),
+    item(INPUT, "terminal.paste-newlines-as-spaces", "Paste line breaks as spaces", "Replace each line break with a space before pasting", Control::Toggle).details("Join pasted lines into one before sending them. This is useful for commands copied from a document, but changes multiline scripts."),
     item(INPUT, "terminal.right-click", "Right click", "What the right mouse button does", Control::Choice(RIGHT_CLICK)),
-    item(INPUT, "terminal.paste-on-middle-click", "Paste on middle click", "Paste with the middle mouse button (primary selection on Linux)", Control::Toggle),
-    item(INPUT, "terminal.bracketed-paste", "Bracketed paste", "Programs can tell pasted text from typing", Control::Toggle),
+    item(INPUT, "mouse.hide-while-typing", "Hide pointer while typing", "Move the mouse to show the pointer again", Control::Toggle),
+    item(INPUT, "mouse.wheel-lines", "Mouse wheel speed", "Lines to scroll per wheel notch, from 1 to 20", Control::Number { min: 1.0, max: 20.0, step: 1.0 }),
+    item(INPUT, "terminal.paste-on-middle-click", "Paste on middle click", if cfg!(windows) { "Paste clipboard text with the middle mouse button" } else { "Paste the primary selection with the middle mouse button" }, Control::Toggle),
+    item(INPUT, "terminal.bracketed-paste", "Bracketed paste", "Programs can tell pasted text from typing", Control::Toggle).details("Wrap pasted text with markers when the running program requests them. This helps the program treat multiple lines as a single edit."),
     item(INPUT, "terminal.trim-whitespace-on-paste", "Trim pasted text", "Remove trailing whitespace from pasted text", Control::Toggle),
-    item(INPUT, "terminal.warn-on-multiline-paste", "Confirm multiline paste", "Ask before pasting several lines into a program that would run each one", Control::Toggle),
-    item(INPUT, "terminal.large-paste-warning-kib", "Warn when pasting more than", "Kilobytes. 0 turns it off. Applies to single-line text and to bracketed paste too.", Control::Number { min: 0.0, max: 10240.0, step: 1.0 }),
-    item(INPUT, "terminal.clipboard-read", "Programs may read the clipboard", "Allow a program to request clipboard text with OSC 52.", Control::Choice(&[("off", "Off"), ("ask", "Ask"), ("allow", "Allow")])),
-    item(INPUT, "terminal.clipboard-write", "Programs may write the clipboard", "Applies to OSC 52 clipboard writes, including from SSH sessions. Profiles can override it.", Control::Choice(CLIPBOARD_WRITES)),
-    item(INPUT, "privacy.mask-secrets", "Mask secrets", "Hide recognized secrets in output, copies and exports", Control::Choice(SECRET_MASK_MODES)),
+    item(INPUT, "terminal.warn-on-multiline-paste", "Confirm multiline paste", "Ask before pasting several lines into a program that would run each one", Control::Toggle).details("Review multiple lines before pasting into a program that could execute each line. Keep this on when copying commands from untrusted sources."),
+    item(INPUT, "terminal.large-paste-warning-kib", "Warn when pasting more than", "Kilobytes. 0 turns it off. Applies to single-line text and to bracketed paste too.", Control::Number { min: 0.0, max: 10240.0, step: 1.0 }).details("Request confirmation above this size even for a single line or a paste with markers. Set zero to disable only the size check."),
+    item(INPUT, "terminal.clipboard-read", "Programs may read the clipboard", "Allow a program to request clipboard text with OSC 52.", Control::Choice(&[("off", "Off"), ("ask", "Ask"), ("allow", "Allow")])).details("A program can ask for text from your system clipboard using OSC 52. Restrict access when the clipboard may contain sensitive data."),
+    item(INPUT, "terminal.clipboard-write", "Programs may write the clipboard", "Applies to OSC 52 clipboard writes, including from SSH sessions. Profiles can override it.", Control::Choice(CLIPBOARD_WRITES)).details("OSC 52 lets programs replace your clipboard, including over a remote connection. Check the profile for a more specific policy."),
+    item(INPUT, "privacy.mask-secrets", "Mask secrets", "Hold Ctrl while hovering to reveal a masked value", Control::Choice(SECRET_MASK_MODES)).details("Hide recognized credentials in copies and exports or also on screen. Hold Ctrl over a masked value to reveal it. Unrecognized formats can remain visible."),
     item(INPUT, "terminal.sudo-passwords", "Saved passwords at prompts", "At a sudo or other password prompt, Ctrl+Shift+Enter types a saved password or saves one that worked", Control::Toggle),
     item(INPUT, "terminal.word-separator", "Word separators", "Characters that end a word on double click", Control::Text),
     item(SEARCH, "terminal.search-options.case-sensitive", "Match case", "Search tells upper and lower case apart", Control::Toggle),
@@ -339,20 +423,20 @@ pub const SETTINGS: &[Setting] = &[
     item(APPEARANCE, "terminal.cursor-blink", "Blinking cursor", "The cursor blinks while the window has focus", Control::Toggle),
     item(APPEARANCE, "terminal.cursor-blink-style", "Cursor blink style", "Switch the cursor on and off or fade it smoothly", Control::Choice(CURSOR_BLINK_STYLES)),
     item(APPEARANCE, "accessibility.announce-output", "Announce terminal output", "Read new lines from the active pane with a screen reader", Control::Toggle),
-    item(APPEARANCE, "terminal.minimum-contrast-ratio", "Minimum contrast ratio", "Adjust text color for readability; 1 disables the adjustment", Control::Number { min: 1.0, max: 21.0, step: 0.5 }),
+    item(APPEARANCE, "terminal.minimum-contrast-ratio", "Minimum contrast ratio", "Adjust text color for readability; 1 disables the adjustment", Control::Number { min: 1.0, max: 21.0, step: 0.5 }).details("Adjust foreground colors that are too close to the background. Set the ratio to 1 to keep the original colors."),
     item(APPEARANCE, "appearance.ui-font", "Interface font", "Font of tabs and menus; empty uses the system font", Control::Font { monospace: false }),
     item(APPEARANCE, "appearance.ui-from-scheme", "Interface colors from the scheme", "Use the terminal scheme for tabs, settings, menus and dialogs", Control::Toggle),
     item(APPEARANCE, "terminal.fallback-font", "Fallback font", "Font to try for missing terminal characters before system fallback", Control::Font { monospace: true }),
-    item(APPEARANCE, "terminal.ligatures", "Font ligatures", "Allow the terminal font to join adjacent characters", Control::Toggle),
-    item(APPEARANCE, "font.fit-icons", "Fit icons to cells", "Center icons and allow them to extend into a following space", Control::Toggle),
+    item(APPEARANCE, "terminal.ligatures", "Font ligatures", "Allow the terminal font to join adjacent characters", Control::Toggle).details("Use combined glyphs for character sequences supported by the font. Copying still gives you the original characters."),
+    item(APPEARANCE, "font.fit-icons", "Fit icons to cells", "Center icons and allow them to extend into a following space", Control::Toggle).details("Center wide symbols in their cells and let them use an adjacent blank cell. Enable this if icons look clipped."),
     item(APPEARANCE, "font.blending", "Text blending", "Choose how glyph edges blend with the cell background", Control::Choice(TEXT_BLENDING)),
     item(APPEARANCE, "font.thicken", "Thicken text", "Increase coverage along glyph edges", Control::Toggle),
     item(APPEARANCE, "appearance.background-image", "Background image", "Path to a PNG or JPEG image", Control::Text),
     item(APPEARANCE, "appearance.background-image-opacity", "Background image opacity", "Blend the image with the terminal background", Control::Percent { min: 0.0, max: 1.0, step: 0.01 }),
     item(APPEARANCE, "appearance.background-image-fit", "Background image fit", "Choose how the image fills each pane", Control::Choice(BACKGROUND_FITS)),
     item(WINDOW, "appearance.opacity", "Opacity", "Background opacity of the terminal", Control::Percent { min: 0.2, max: 1.0, step: 0.05 }),
-    item(WINDOW, "appearance.background-blur", "Background blur", if cfg!(windows) { "Blur behind the window on Windows 11 when opacity is below 100%" } else { "Blur on supported Wayland compositors when opacity is below 100%" }, BLUR),
-    item(WINDOW, "appearance.backdrop", "Backdrop", "System material behind the window on Windows 11", Control::Choice(BACKDROPS)),
+    item(WINDOW, "appearance.background-blur", "Background blur", "Blur behind the window when opacity is below 100%", BLUR),
+    item(WINDOW, "appearance.backdrop", "Backdrop", "System material behind the window", Control::Choice(BACKDROPS)).only(Os::Windows),
     item(WINDOW, "appearance.density", "Interface density", "Scale tabs, menus, settings and padding", Control::Number { min: 0.6, max: 1.4, step: 0.1 }),
     item(WINDOW, "appearance.window-frame", "Window frame", "Choose a title bar or hide the window frame and tabs", Control::Choice(WINDOW_FRAMES)),
     item(WINDOW, "appearance.tab-bar", "Tab bar", "Ctrl+Shift+B shows or hides tabs and window buttons", Control::Choice(TAB_BARS)),
@@ -363,6 +447,12 @@ pub const SETTINGS: &[Setting] = &[
     item(WINDOW, "tab-rules-override-profile", "Prefer tab rule colors", "Give a matching tab rule priority over the profile color", Control::Toggle),
     item(WINDOW, "appearance.pane-titles", "Always show pane titles", "Show a header even on panes without a custom name", Control::Toggle),
     item(WINDOW, "panes.resize-step", "Pane resize step", "Share of the split moved by a resize shortcut", Control::Number { min: 0.1, max: 0.9, step: 0.1 }),
+    item(WINDOW, "window.resize-overlay", "Show pane size", "Show columns and rows while resizing a window or pane", Control::Choice(&[("off", "Off"), ("on", "On")])),
+    item(WINDOW, "window.remember-geometry", "Remember window geometry", "Restore the last window size and state before using startup defaults", Control::Toggle).details("Restore the previous size and window state at startup. Turn this off to always use the configured columns, rows and start state."),
+    item(WINDOW, "window.columns", "Initial columns", "Terminal columns at startup. Use 0 for the default width", Control::Number { min: 0.0, max: 1000.0, step: 1.0 }),
+    item(WINDOW, "window.rows", "Initial rows", "Terminal rows at startup. Use 0 for the default height", Control::Number { min: 0.0, max: 500.0, step: 1.0 }),
+    item(WINDOW, "window.start-state", "Initial window state", "How to open a window without saved geometry", Control::Choice(&[("normal", "Normal"), ("maximized", "Maximized"), ("full-screen", "Full screen")])),
+    item(WINDOW, "power.keep-awake-commands", "Keep awake during commands", "Prevent automatic sleep while a command marked by shell integration runs", Control::Toggle).details("Prevent idle sleep from command start to completion. The shell must report both events. File transfers already prevent idle sleep."),
     item(WINDOW, "panes.focus-follows-mouse", "Focus follows the mouse", "Moving the pointer over a pane makes it the active one", Control::Toggle),
     item(WINDOW, "appearance.profile-sidebar", "Profile sidebar", "Show the profile tree next to the terminal", Control::Toggle),
     item(WINDOW, "appearance.profile-sidebar-width", "Profile sidebar width", "Width of the profile tree in logical pixels", Control::Number { min: crate::profile_sidebar::MIN_WIDTH as f64, max: crate::profile_sidebar::MAX_WIDTH as f64, step: 16.0 }),
@@ -375,10 +465,10 @@ pub const SETTINGS: &[Setting] = &[
     item(WINDOW, "terminal.close-window-with-last-tab", "Last tab closes the window", "Closing the only tab closes its window", Control::Toggle),
     item(WINDOW, "notifications.from-programs", "Notifications from programs", "Choose when a program can send a desktop notification", Control::Choice(&[("off", "Off"), ("when-not-focused", "When not focused"), ("always", "Always")])),
     item(WINDOW, "notifications.command-finished", "Notify when a command finishes", "Show system notifications for watched commands and finished sessions that stay open", Control::Toggle),
-    item(WINDOW, "notifications.long-command-seconds", "Notify when a command runs longer than", "Seconds. 0 turns it off. Needs shell integration marks; works without arming the tab.", Control::Number { min: 0.0, max: 86400.0, step: 1.0 }),
+    item(WINDOW, "notifications.long-command-seconds", "Notify when a command runs longer than", "Seconds. 0 turns it off. Needs shell integration marks; works without arming the tab.", Control::Number { min: 0.0, max: 86400.0, step: 1.0 }).details("Notify when a command takes at least this long, without watching the tab manually. Requires shell integration. Zero disables these notifications."),
     item(WINDOW, "notifications.activity", "Notify about tab activity", "Notify once when output resumes in a background tab after a quiet period", Control::Toggle),
     item(WINDOW, "notifications.activity-silence-seconds", "Quiet period for activity notifications", "Seconds without output before new output can trigger a notification", Control::Number { min: 1.0, max: 3600.0, step: 1.0 }),
-    item(WINDOW, "appearance.tray", "Notification area icon", "Keep Aster running after its last window closes on Windows. Has no effect on Linux.", Control::Toggle),
+    item(WINDOW, "appearance.tray", "Notification area icon", "Keep Aster running after its last window closes", Control::Toggle),
     restart(item(WINDOW, "appearance.software-rendering", "Software rendering", "Use the CPU to draw the window after restart", Control::Toggle)),
     item(COLORS, "appearance.color-scheme-mode", "Theme", "Dark, light or the system setting", Control::Choice(SCHEME_MODES)),
     item(COLORS, "appearance.color-scheme", "Dark color scheme", "Colors of the dark theme", Control::Schemes),
@@ -391,7 +481,7 @@ pub const SETTINGS: &[Setting] = &[
     item(DOCK, "appearance.dock-space", "Length", "Share of the screen along the edge", SHARE),
     item(DOCK, "appearance.dock-always-on-top", "Always on top", "The docked window stays above other windows", Control::Toggle),
     item(DOCK, "appearance.dock-hide-on-blur", "Hide on focus loss", "The docked window hides when another window is activated", Control::Toggle),
-    item(DOCK, "appearance.global-hotkey", "Global hotkey", "Shows and hides the window from anywhere, for example Ctrl-`", Control::Text),
+    item(DOCK, "appearance.global-hotkey", "Global hotkey", "Shows and hides the window from anywhere, for example Ctrl-`", Control::Text).details("Show or hide Aster even while another window has focus. Pick a combination that is free system-wide."),
     item(VAULT, "vault.encrypt-config", "Encrypt the entire config", "Ask for the master passphrase when Aster starts", Control::Toggle),
     item(VAULT, "vault.remember-minutes", "Stay unlocked for (minutes)", "Zero asks for the master passphrase each time", Control::Number { min: 0.0, max: 1440.0, step: 1.0 }),
     item(SYNC, "sync.backend", "Sync backend", "Choose where to store configuration snapshots", Control::Choice(crate::sync_settings::BACKENDS)),
@@ -407,17 +497,15 @@ pub const SETTINGS: &[Setting] = &[
     item(SYNC, "sync.parts.terminal", "Terminal", "Include terminal, input and SSH settings", Control::Toggle),
     item(SYNC, "sync.parts.vault", "Vault", "Include only the encrypted vault data", Control::Toggle),
     item(SSH, "ssh.client", "SSH client", "Built-in client, or the ssh program installed in the system", Control::Choice(SSH_CLIENTS)),
-    item(SSH, "ssh.remember-passwords", "Offer to save passwords", "After a typed password or key passphrase works, offer to save it", Control::Toggle),
-    item(SSH, "ssh.forward-agent", "Forward the SSH agent", "Let servers use your local SSH agent; ForwardAgent in ~/.ssh/config decides per host", Control::Toggle),
+    item(SSH, "ssh.remember-passwords", "Offer to save passwords", "After a typed password or key passphrase works, offer to save it", Control::Toggle).details("After a successful login, Aster can offer to save the password or key passphrase. Disable this on a shared account."),
+    item(SSH, "ssh.forward-agent", "Forward the SSH agent", "Let servers use your local SSH agent; ForwardAgent in ~/.ssh/config decides per host", Control::Toggle).details("Let a remote host request signatures from your local agent. Enable only for trusted hosts and check the per-host forwarding rules."),
     item(SSH, "ssh.share-connections", "Share connections", "New tabs to a host that is already open reuse its login", Control::Toggle),
     item(SSH, "ssh.warn-on-close", "Warn before closing active SSH connections", "Ask before closing a pane, tab or window with an SSH session", Control::Toggle),
-    item(SSH, "ssh.verify-host-keys", "Verify host keys", "Check server keys against known hosts in the built-in client", Control::Toggle),
-    #[cfg(windows)]
-    item(SSH, "ssh.windows-agent", "SSH agent type", "Select the local agent used by the built-in SSH client on Windows", Control::Choice(SSH_AGENTS)),
-    #[cfg(windows)]
-    item(SSH, "ssh.agent-pipe", "SSH agent pipe path", "Leave empty to use the default named pipe", Control::Text),
+    item(SSH, "ssh.verify-host-keys", "Verify host keys", "Check server keys against known hosts in the built-in client", Control::Toggle).details("Compare the server key with saved host keys on connection. Investigate an unexpected key change before trusting the new key."),
+    item(SSH, "ssh.windows-agent", "SSH agent type", "Select the local agent used by the built-in SSH client", Control::Choice(SSH_AGENTS)).only(Os::Windows),
+    item(SSH, "ssh.agent-pipe", "SSH agent pipe path", "Leave empty to use the default named pipe", Control::Text).only(Os::Windows),
     item(SSH, "ssh.clear-after-connect", "Clear after login", "Clear connection messages before the remote shell starts", Control::Toggle),
-    item(SSH, "ssh.x11-display", "Local X11 display", "For X11 forwarding. Leave empty to use DISPLAY", Control::Text),
+    item(SSH, "ssh.x11-display", "Local X11 display", "Leave empty to forward to the display in DISPLAY", Control::Text).only(Os::Linux),
     item(SSH, "info.ssh-profiles", "Connection profiles", "Hosts, authentication, port forwards and algorithms", Control::ReadOnly(Info::SshProfiles)),
     item(SYSTEM, "action.check-for-updates", "Check for updates", "Look for a new version now", Control::Run { action: &Action::CheckForUpdates, label: "Check" }),
     item(SYSTEM, "action.report-problem", "Report a problem", "Open a prefilled issue with the version and system", Control::Run { action: &Action::ReportProblem, label: "Open form" }),
@@ -435,18 +523,13 @@ pub const SETTINGS: &[Setting] = &[
     item(SYSTEM, "action.import-terminal-settings", "Import terminal settings", "Import from a terminal configuration file", Control::Run { action: &Action::ImportTerminalSettings, label: "Import…" }),
     item(SYSTEM, "action.open-config-file", "Config file", "Opens in the system editor", Control::Run { action: &Action::OpenConfigFile, label: "Edit" }),
     item(SYSTEM, "system.autostart", "Autostart", "Launch Aster when you sign in", Control::Toggle),
-    item(SYSTEM, "action.install-launcher", "Add to the applications menu", "Create a launcher for Aster and its profiles", Control::Run { action: &Action::ApplicationsMenu(true), label: "Add" }),
-    item(SYSTEM, "action.remove-launcher", "Remove from the applications menu", "Remove the launcher and its icon", Control::Run { action: &Action::ApplicationsMenu(false), label: "Remove" }),
-    #[cfg(windows)]
-    item(SYSTEM, "system.url-scheme", "Aster links", "Allow aster:// links to open profiles and folders", Control::Toggle),
-    #[cfg(windows)]
-    item(SYSTEM, "action.start-menu-shortcut", "Start menu shortcut", "Aster in the Windows Start menu", Control::Run { action: &Action::StartMenuShortcut, label: "Create shortcut" }),
-    #[cfg(windows)]
-    item(SYSTEM, "action.install-for-user", "Install for this user", "Copy Aster to your programs folder and register it in Windows", Control::Run { action: &Action::InstallForUser, label: "Install" }),
-    #[cfg(windows)]
-    item(SYSTEM, "action.set-default-terminal", "Default terminal", "Console applications open in another terminal", Control::Run { action: &Action::DefaultTerminal(true), label: "Use Aster" }),
-    #[cfg(windows)]
-    item(SYSTEM, "action.restore-default-terminal", "Default terminal", "Console applications open in Aster tabs", Control::Run { action: &Action::DefaultTerminal(false), label: "Restore previous" }),
+    item(SYSTEM, "action.install-launcher", "Add to the applications menu", "Create a launcher for Aster and its profiles", Control::Run { action: &Action::ApplicationsMenu(true), label: "Add" }).only(Os::Linux),
+    item(SYSTEM, "action.remove-launcher", "Remove from the applications menu", "Remove the launcher and its icon", Control::Run { action: &Action::ApplicationsMenu(false), label: "Remove" }).only(Os::Linux),
+    item(SYSTEM, "system.url-scheme", "Aster links", "Allow aster:// links to open profiles and folders", Control::Toggle).details("Register Aster as the system handler for aster:// links. A link in a browser or document can open a folder or a profile, for example aster://profile?profileName=Work."),
+    item(SYSTEM, "action.start-menu-shortcut", "Start menu shortcut", "Add Aster to the Start menu", Control::Run { action: &Action::StartMenuShortcut, label: "Create shortcut" }).only(Os::Windows),
+    item(SYSTEM, "action.install-for-user", "Install for this user", "Copy Aster to your programs folder and register it for your account", Control::Run { action: &Action::InstallForUser, label: "Install" }).only(Os::Windows),
+    item(SYSTEM, "action.set-default-terminal", "Default terminal", "Console applications open in another terminal", Control::Run { action: &Action::DefaultTerminal(true), label: "Use Aster" }).only(Os::Windows),
+    item(SYSTEM, "action.restore-default-terminal", "Default terminal", "Console applications open in Aster tabs", Control::Run { action: &Action::DefaultTerminal(false), label: "Restore previous" }).only(Os::Windows),
     item(CONFIG_FILE, "info.config-path", "File path", "Location of the active configuration", Control::ReadOnly(Info::ConfigPath)),
     item(CONFIG_FILE, "action.edit-config", "Open in the editor", "Opens in the system editor", Control::Run { action: &Action::OpenConfigFile, label: "Edit" }),
     item(CONFIG_FILE, "action.open-config-folder", "Open the folder", "Folder with the config file", Control::Run { action: &Action::OpenConfigFolder, label: "Open folder" }),
@@ -743,8 +826,13 @@ fn slug(name: &str) -> String {
     }
 }
 
+fn shortcut_actions() -> &'static [Action] {
+    static ACTIONS: std::sync::OnceLock<Vec<Action>> = std::sync::OnceLock::new();
+    ACTIONS.get_or_init(|| Action::all().collect())
+}
+
 pub fn shortcut(item: usize) -> Option<Action> {
-    item.checked_sub(SETTINGS.len()).and_then(|k| Action::all().nth(k))
+    shortcut_actions().get(item.checked_sub(SETTINGS.len())?).cloned()
 }
 
 pub(crate) fn shortcut_edit_key(key: Key, mods: Mods) -> bool {
@@ -785,8 +873,25 @@ fn item_matches(item: usize, query: &str) -> bool {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Measurements {
+    pub font: String,
+    pub size: (f32, f32),
+    pub language: &'static str,
+    pub atlas: u64,
+    pub selected: usize,
+    pub notice: Option<String>,
+    pub capture: Option<Capture>,
+    pub background_failed: bool,
+    pub info: Vec<(usize, String)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SettingsPage {
+    pub(crate) measured: Option<Measurements>,
+    row_layout: std::cell::RefCell<Option<RowLayout>>,
+    os: Os,
+    tray_supported: Option<bool>,
     pub query: String,
     pub shown: Vec<usize>,
     pub selected: usize,
@@ -813,6 +918,7 @@ pub struct SettingsPage {
     vault_input_interrupted: bool,
     pub schemes: Vec<SchemeRow>,
     pub(crate) scheme_tab: SchemeTab,
+    pub(crate) effective_scheme: String,
     pub(crate) deleting_scheme: Option<String>,
     pub(crate) scheme_editor: Option<crate::scheme_editor::SchemeEditor>,
     pub(crate) editor: Option<ProfileEditor>,
@@ -873,12 +979,14 @@ impl SettingsPage {
     }
 
     pub(crate) fn refilter(&mut self) {
+        self.invalidate_measurements();
         self.choice_menu = None;
         let colors_page = self.colors_page();
         let query = if colors_page { "" } else { &self.query };
         self.tree = profiles_page::tree(&self.groups, &self.profiles, &self.collapsed, query, self.show_hidden_profiles);
         let base = self.profile_base();
         let mut shown: Vec<_> = (0..SETTINGS.len()).filter(|&i| {
+            if !SETTINGS[i].supported(self.os, self.tray_supported.unwrap_or(self.os == Os::Windows)) { return false; }
             let available = match SETTINGS[i].control {
                 Control::Run { action: Action::ApplicationsMenu(install), .. } => self.launcher_installed == Some(!install),
                 Control::Run { action: Action::InstallForUser, .. } => self.installation == crate::installation::State::Available,
@@ -916,6 +1024,11 @@ impl SettingsPage {
         }).map(|(k, _)| scheme_base + k);
         let after_colors = shown.iter().rposition(|&i| SETTINGS.get(i).is_some_and(|s| s.section == COLORS)).map_or(shown.len(), |n| n + 1);
         shown.splice(after_colors..after_colors, schemes);
+        if colors_page && !self.query.is_empty() {
+            if let Some(item) = self.scheme_item(&self.effective_scheme).filter(|i| !shown.contains(i)) {
+                shown.push(item);
+            }
+        }
         shown.extend((base..base + self.tree.len()).chain(shortcuts));
         self.deleting = None;
         self.shown = if self.extensions_page() {
@@ -945,7 +1058,6 @@ impl SettingsPage {
         }
         if self.application_page() {
             self.shown.sort_by_key(|&i| APPLICATION_ACTIONS.iter().position(|&key| SETTINGS[i].key == key).unwrap_or(APPLICATION_ACTIONS.len()));
-            self.shown.extend(ACCESSIBILITY_SETTINGS.into_iter().filter_map(|key| SETTINGS.iter().position(|setting| setting.key == key)));
         }
         self.deleting_scheme = None;
         self.selected = 0;
@@ -977,7 +1089,7 @@ impl SettingsPage {
     }
 
     fn profile_action(&self, item: usize) -> Option<&crate::picker::ProfileAction> {
-        self.profile_actions.get(item.checked_sub(SETTINGS.len() + Action::all().count())?)
+        self.profile_actions.get(item.checked_sub(SETTINGS.len() + shortcut_actions().len())?)
     }
 
     pub(crate) fn shortcut(&self, item: usize) -> Option<Action> {
@@ -989,7 +1101,7 @@ impl SettingsPage {
     }
 
     fn profile_base(&self) -> usize {
-        SETTINGS.len() + Action::all().count() + self.profile_actions.len()
+        SETTINGS.len() + shortcut_actions().len() + self.profile_actions.len()
     }
 
     pub fn profile_at(&self, item: usize) -> Option<&ProfileRow> {
@@ -1113,7 +1225,7 @@ pub struct SettingsGeometry {
     pub page: Rect,
     pub title: Rect,
     pub field: Rect,
-    pub close: Rect,
+    pub clear: Rect,
     pub list: Rect,
     pub rows: Vec<Row>,
     pub pages: Vec<Rect>,
@@ -1198,7 +1310,7 @@ pub(crate) struct ShortcutLayout {
 impl ShortcutLayout {
     pub fn new(width: f32, s: f32, bindings: Vec<String>, hint: &str, mut measure: impl FnMut(&str) -> f32) -> Self {
         let pad = (14.0 * s).round();
-        let inner = width - 2.0 * pad;
+        let inner = (width - 2.0 * pad).max(1.0);
         let wrap = |text: &str, limit: f32, measure: &mut dyn FnMut(&str) -> f32| {
             let mut lines = Vec::new();
             let mut current = String::new();
@@ -1218,10 +1330,8 @@ impl ShortcutLayout {
             }
             lines
         };
-        let stacked = inner < 420.0 * s;
-        let label_width = if stacked { inner } else { (inner * 0.43).round() };
-        let mut x = if stacked { pad } else { pad + label_width + 8.0 * s };
-        let mut y = if stacked { 32.0 * s } else { 7.0 * s };
+        let mut x = pad;
+        let mut y = 0.0;
         let mut bottom = y;
         let mut chips = Vec::new();
         for text in bindings {
@@ -1229,38 +1339,75 @@ impl ShortcutLayout {
             let w = (lines.iter().map(|l| measure(l)).fold(0.0, f32::max) + 34.0 * s).ceil().min(inner);
             if x + w > width - pad && x > pad {
                 x = pad;
-                y = bottom.max(29.0 * s) + 4.0 * s;
+                y = bottom + 5.0 * s;
             }
             let r = Rect::new(x, y, w, (6.0 + lines.len() as f32 * 16.0) * s);
             chips.push((lines, r));
             bottom = bottom.max(r.bottom());
             x = r.right() + 5.0 * s;
         }
-        let hint_top = bottom + 4.0 * s;
-        let hint_lines = wrap(hint, inner, &mut measure);
-        let height = (hint_top + (7.0 + hint_lines.len() as f32 * 16.0) * s).ceil().max((58.0 * s).round());
+        let mut label_width = inner;
+        for group in chips.chunk_by_mut(|a, b| a.1.y == b.1.y) {
+            let dx = width - pad - group.last().unwrap().1.right();
+            label_width = label_width.min(dx - 12.0 * s);
+            let h = group.iter().map(|(_, r)| r.h).fold(0.0, f32::max);
+            for (_, r) in group {
+                r.x += dx;
+                r.y += ((h - r.h) * 0.5).round();
+            }
+        }
+        let stacked = inner < 420.0 * s || label_width < 220.0 * s;
+        if stacked { label_width = inner; }
+        let hint_lines = wrap(hint, label_width, &mut measure);
+        let hint_height = 16.0 * s * hint_lines.len() as f32;
+        let height = if stacked {
+            32.0 * s + bottom + 6.0 * s + hint_height + 10.0 * s
+        } else {
+            (22.0 * s + hint_height).max(bottom) + 24.0 * s
+        }.ceil();
+        let offset = if stacked { 32.0 * s } else { ((height - bottom) * 0.5).round() };
+        for (_, chip) in &mut chips { chip.y += offset; }
+        let hint_top = if stacked { offset + bottom + 6.0 * s } else { 34.0 * s };
         Self { label_width, chips, hint_top, id_width: 0.0, hint_lines, height }
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct RowLayout {
+    list: Rect,
+    scale: f32,
+    rows: Vec<Row>,
+    height: f32,
+    about: Option<Rect>,
+}
+
+impl SettingsPage {
+    pub(crate) fn invalidate_measurements(&mut self) {
+        self.measured = None;
+        self.row_layout.get_mut().take();
+    }
+
+    pub(crate) fn update_measurements(&mut self, measured: Measurements) {
+        self.measured = Some(measured);
+        self.row_layout.get_mut().take();
+    }
+}
+
 pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry {
+    page_geometry(content, s, page, None)
+}
+
+fn page_geometry(content: Rect, s: f32, page: &SettingsPage, viewport: Option<f32>) -> SettingsGeometry {
     let (total, side_w, width) = column_widths(content, s);
     let x0 = (content.x + (content.w - total) / 2.0).round();
     let x = x0 + total - width;
     let top = content.y + (18.0 * s).round();
     let header_h = (40.0 * s).round();
-    let close_w = header_h;
-    let close = Rect::new(x0 + total - close_w, top, close_w, header_h);
     let field_w = (300.0 * s).min(width * 0.5).round();
-    let field = Rect::new(close.x - field_w - (8.0 * s).round(), top, field_w, header_h);
+    let field = Rect::new(x0 + total - field_w, top, field_w, header_h);
+    let clear = Rect::new(field.right() - header_h, top, header_h, header_h).inset(5.0 * s, 5.0 * s);
     let show_filter = PAGES.get(page.page) == Some(&PROFILES) && !page.profiles_advanced;
-    let stacked = show_filter && total < 620.0 * s;
-    let field = if stacked { Rect::new(x0, close.bottom() + 6.0 * s, total * 0.48, header_h) } else { field };
-    let show_hidden = show_filter.then(|| {
-        let w = (200.0 * s).min(total - field.w - 8.0 * s);
-        Rect::new(if stacked { field.right() + 8.0 * s } else { field.x - w - 8.0 * s }, field.y, w, header_h)
-    });
-    let title_end = if stacked { close.x } else { show_hidden.map_or(field.x, |r| r.x) };
+    let title_end = field.x;
     let title = Rect::new(x0, top, (title_end - x0 - 8.0 * s).max(0.0), header_h);
     let list_top = field.bottom() + (14.0 * s).round();
     let bottom = content.bottom() - 12.0 * s;
@@ -1279,9 +1426,38 @@ pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry 
     let font_sample = (!page.searching() && matches!(PAGES[page.page.min(PAGES.len() - 1)], APPEARANCE | COLORS) && sample_height > 0.0)
         .then(|| Rect::new(x, sample_top, width, sample_height));
     let rows_top = font_sample.map_or_else(|| profile_tabs.map_or(sample_top, |tabs| tabs[0].bottom() + 4.0 * s), |sample| sample.bottom() + (6.0 * s).round());
+    let show_hidden = show_filter.then(|| Rect::new(x, rows_top + 2.0 * s, (200.0 * s).min(width), 32.0 * s));
+    let rows_top = show_hidden.map_or(rows_top, |r| r.bottom() + 4.0 * s);
     let list = Rect::new(x, rows_top, width, (list_bottom - rows_top).max(0.0));
     let page_h = (34.0 * s).min((bottom - list_top).max(0.0) / PAGES.len() as f32).floor().max(1.0);
     let pages = if side_w > 0.0 { (0..PAGES.len()).map(|k| Rect::new(x0, list_top + k as f32 * page_h, side_w, page_h - (2.0 * s).round())).collect() } else { Vec::new() };
+    let mut slot = page.row_layout.borrow_mut();
+    if page.measured.is_none() || slot.as_ref().is_some_and(|layout| layout.list != list || layout.scale != s) { *slot = None; }
+    let layout = slot.get_or_insert_with(|| build_rows(page, list, s));
+    let height = layout.height;
+    let scroll = page.scroll.clamp(0.0, (height - list.h).max(0.0));
+    let snapped = scroll.round();
+    let mut about = layout.about;
+    let mut rows = if let Some(visible) = viewport.filter(|_| about.is_none()) {
+        let visible = visible.clamp(0.0, (height - list.h).max(0.0)).round();
+        let start = layout.rows.partition_point(|r| r.rect.bottom() < list.y + visible);
+        let end = layout.rows.partition_point(|r| r.rect.y <= list.bottom() + visible);
+        layout.rows[start..end.max(start)].to_vec()
+    } else {
+        layout.rows.clone()
+    };
+    drop(slot);
+    if let Some(rect) = &mut about { rect.y -= snapped; }
+    for row in &mut rows {
+        row.rect.y -= snapped;
+        if matches!(row.kind, RowKind::Item(_)) { row.control.y -= snapped; }
+    }
+    let suggestions = suggestions(page, &rows, list, s);
+    SettingsGeometry { page: content, title, field, clear, list, rows, pages, suggestions, height, scroll, scheme_bar, font_sample, about, restart, profile_tabs, show_hidden }
+}
+
+fn build_rows(page: &SettingsPage, list: Rect, s: f32) -> RowLayout {
+    let (x, width) = (list.x, list.w);
     let section_h = (52.0 * s).round();
     let first_section_h = (32.0 * s).round();
     let control_h = (CONTROL_HEIGHT * s).round();
@@ -1312,18 +1488,20 @@ pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry 
         y = brand.bottom().max(card_y);
     }
     for (n, &i) in page.shown.iter().enumerate().skip(first) {
+        #[cfg(test)]
+        record_list_work(1, 0);
         let row_section = if about.is_some() {
-            if SETTINGS[i].section == SYSTEM { APPLICATION_SETTINGS } else { ACCESSIBILITY }
+            APPLICATION_SETTINGS
         } else if SETTINGS.get(i).is_some_and(|s| s.key == "appearance.software-rendering") {
             "Workarounds"
-        } else if SETTINGS.get(i).is_some_and(|s| matches!(s.key,"terminal.images" | "terminal.images-memory-mb")) {
+        } else if SETTINGS.get(i).is_some_and(|s| matches!(s.key,"terminal.images" | "terminal.image-file-transfer" | "terminal.images-memory-mb")) {
             "Rendering"
         } else {
             page.section(i)
         };
         if row_section != section {
             section = row_section;
-            if section != PROFILES || profile_tabs.is_none() {
+            if section != PROFILES || page.searching() || PAGES.get(page.page) != Some(&PROFILES) {
                 let h = if y == list.y { first_section_h } else { section_h };
                 rows.push(Row { kind: RowKind::Section(section), rect: Rect::new(x, y, width, h), control: Rect::default() });
                 y += h;
@@ -1350,18 +1528,10 @@ pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry 
         rows.push(Row { kind: RowKind::Item(n), rect, control });
         y += item_h;
     }
-    let height = y - list.y;
-    let scroll = page.scroll.clamp(0.0, (height - list.h).max(0.0));
-    let snapped = scroll.round();
-    if let Some(rect) = &mut about {
-        rect.y -= snapped;
-    }
-    for row in &mut rows {
-        row.rect.y -= snapped;
-        if matches!(row.kind, RowKind::Item(_)) {
-            row.control.y -= snapped;
-        }
-    }
+    RowLayout { list, scale: s, height: y - list.y, rows, about }
+}
+
+fn suggestions(page: &SettingsPage, rows: &[Row], list: Rect, s: f32) -> Vec<(usize, Rect)> {
     let (count, index, first) = page.choice_menu.as_ref().map_or((page.font_matches.len(), page.font_index, 0), |menu| (menu.options.len(), menu.index, menu.first));
     let mut suggestions = Vec::new();
     if count > 0 {
@@ -1380,7 +1550,7 @@ pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry 
             }
         }
     }
-    SettingsGeometry { page: content, title, field, close, list, rows, pages, suggestions, height, scroll, scheme_bar, font_sample, about, restart, profile_tabs, show_hidden }
+    suggestions
 }
 
 impl App {
@@ -1452,7 +1622,7 @@ impl App {
         if let Some(page) = self.settings.as_mut() {
             page.profiles = profiles;
             if let Some(id) = select {
-                if page.profiles.iter().any(|p| p.id == id && p.hidden && !p.default && p.source.is_some()) { page.show_hidden_profiles = true; }
+                if page.profiles.iter().any(|p| p.id == id && p.hidden && !p.default) { page.show_hidden_profiles = true; }
                 profiles_page::reveal_profile(id, &page.groups, &page.profiles, &mut page.collapsed);
                 self.profile_collapsed.clone_from(&page.collapsed);
             }
@@ -1476,6 +1646,7 @@ impl App {
 
     pub(crate) fn fresh_settings_page(&self) -> SettingsPage {
         let mut page = SettingsPage { profiles: self.profile_rows(), profile_actions: self.dynamic_actions(), groups: self.config.groups.clone(), collapsed: self.profile_collapsed.clone(), schemes: self.scheme_rows(), vault: self.vault.clone(), launcher_installed: self.launcher_installed, default_terminal: self.default_terminal, installation: self.installation, restart_pending: self.restart_pending(), ..SettingsPage::default() };
+        page.tray_supported = Some(self.tray_supported);
         page.sync = crate::sync_settings::Page { backend: self.config.sync.backend, ready: self.config.sync.ready(), entries: self.sync_view.entries.clone(), ..Default::default() };
         page.refilter();
         page
@@ -1562,6 +1733,14 @@ impl App {
     pub fn set_config_status(&mut self, error: Option<String>) {
         self.config_status = Some(error.map_or(Ok(()), Err));
         self.dirty = true;
+    }
+
+    pub fn set_tray_supported(&mut self, supported: bool) {
+        self.tray_supported = supported;
+        for page in self.settings.iter_mut().chain(self.settings_stash.iter_mut()) {
+            page.tray_supported = Some(supported);
+            page.refilter();
+        }
     }
 
     pub fn set_launcher_installed(&mut self, installed: bool) {
@@ -1659,6 +1838,12 @@ impl App {
 
     pub fn settings_geometry(&self) -> Option<SettingsGeometry> {
         self.settings.as_ref().map(|p| geometry(self.chrome.content, self.ui(), p))
+    }
+
+    pub(crate) fn settings_viewport(&self, now: std::time::Instant) -> Option<SettingsGeometry> {
+        let page = self.settings.as_ref()?;
+        let visible = self.list_motion.settings.visible(page.scroll, now);
+        Some(page_geometry(self.chrome.content, self.ui(), page, Some(visible)))
     }
 
     pub fn setting_options(&self, control: Control) -> Vec<(String, String)> {
@@ -2424,7 +2609,7 @@ impl App {
             self.drag = Drag::None;
             return;
         }
-        if let Some((bar, _)) = self.settings_geometry().and_then(|geo| self.settings_scrollbar(&geo)) {
+        if let Some((bar, _)) = self.settings_viewport(self.clock()).and_then(|geo| self.settings_scrollbar(&geo)) {
             self.set_settings_scroll(bar.scroll_at(y, grab));
         }
     }
@@ -2444,15 +2629,21 @@ impl App {
         if let Some(&(index, _)) = geo.suggestions.iter().find(|(_, r)| r.contains(x, y)) {
             return if self.settings.as_ref().is_some_and(|page| page.choice_menu.is_some()) { self.accept_choice(index) } else { self.accept_font(index) };
         }
-        if geo.close.contains(x, y) {
-            return self.close_settings();
-        }
         if geo.show_hidden.is_some_and(|r| r.contains(x, y)) { return self.toggle_hidden_profile_filter(); }
         if geo.field.contains(x, y) {
             self.extension_search_focus();
             self.config_editor.focus = None;
             self.config_editor.cancel_paste();
-            return self.commit_edit();
+            self.commit_edit();
+            if geo.clear.contains(x, y) {
+                if let Some(page) = self.settings.as_mut().filter(|page| !page.query.is_empty()) {
+                    self.primary.reset_field();
+                    page.query.clear();
+                    if page.extensions_page() { page.extensions.scroll = 0.0; }
+                    else { page.refilter(); self.list_motion.settings = Default::default(); }
+                }
+            }
+            return;
         }
         if geo.restart.is_some_and(|r| r.contains(x, y)) {
             self.commit_edit();
@@ -2504,7 +2695,7 @@ impl App {
             let mut target = Target::Replace;
             if let Some(layout) = page.shortcut_rows.get(&item) {
                 if dx >= 14.0 * scale && dx <= 14.0 * scale + layout.id_width && dy >= layout.hint_top && dy <= layout.hint_top + 16.0 * scale {
-                    self.push(Effect::SetClipboard(action.id()));
+                    self.push(Effect::SetClipboard(self.redact_output(action.id())));
                     return self.toast(t("Action ID copied").into(), std::time::Duration::from_secs(2));
                 }
                 if let Some((i, (_, chip))) = layout.chips.iter().enumerate().find(|(_, (_, chip))| chip.contains(dx, dy)) {

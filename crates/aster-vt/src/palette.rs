@@ -12,6 +12,7 @@ pub struct Palette {
     pub selection_text: Option<Rgb>,
     pub ansi: [Rgb; 16],
     pub bold_is_bright: bool,
+    pub(crate) faint_alpha: u8,
     pub(crate) extended: Option<[Rgb; 240]>,
 }
 
@@ -59,6 +60,7 @@ impl Palette {
             rgb(0xffffff),
         ],
         bold_is_bright: true,
+        faint_alpha: 153,
         extended: None,
     };
 
@@ -88,8 +90,14 @@ impl Palette {
             rgb(0xffffff),
         ],
         bold_is_bright: true,
+        faint_alpha: 153,
         extended: None,
     };
+
+    pub fn with_faint_opacity(mut self, opacity: f32) -> Self {
+        self.faint_alpha = if opacity.is_finite() { (opacity.clamp(0.2, 1.0) * 255.0).round() as u8 } else { 153 };
+        self
+    }
 
     pub fn with_extended_colors(mut self, harmonious: bool) -> Self {
         self.extended = Some(crate::indexed_colors::generate(&self, harmonious));
@@ -123,11 +131,11 @@ impl Palette {
         let n = c as usize;
         match c {
             NamedColor::Foreground | NamedColor::BrightForeground => self.foreground,
-            NamedColor::DimForeground => dim(self.foreground),
+            NamedColor::DimForeground => dim(self.foreground, self.background(overrides), self.faint_alpha),
             NamedColor::Background => self.background,
             NamedColor::Cursor => self.cursor,
             _ if n < 16 => self.ansi[n],
-            _ => dim(self.ansi[(n - NamedColor::DimBlack as usize) & 7]),
+            _ => dim(self.ansi[(n - NamedColor::DimBlack as usize) & 7], self.background(overrides), self.faint_alpha),
         }
     }
 
@@ -155,11 +163,11 @@ impl Palette {
         }
         let mut fg = self.resolve(fg_color, overrides);
         let mut bg = self.resolve(cell.bg, overrides);
-        if flags.contains(Flags::DIM) {
-            fg = dim(fg);
-        }
         if flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
+        }
+        if flags.contains(Flags::DIM) {
+            fg = dim(fg, bg, self.faint_alpha);
         }
         if flags.contains(Flags::HIDDEN) {
             fg = bg;
@@ -174,7 +182,8 @@ impl Default for Palette {
     }
 }
 
-fn dim(c: Rgb) -> Rgb {
-    let f = |v: u8| (v as u16 * 2 / 3) as u8;
-    Rgb { r: f(c.r), g: f(c.g), b: f(c.b) }
+fn dim(c: Rgb, bg: Rgb, alpha: u8) -> Rgb {
+    let a = u16::from(alpha);
+    let mix = |x: u8, y: u8| ((u16::from(x) * a + u16::from(y) * (255 - a) + 127) / 255) as u8;
+    Rgb { r: mix(c.r, bg.r), g: mix(c.g, bg.g), b: mix(c.b, bg.b) }
 }

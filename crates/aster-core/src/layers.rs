@@ -16,6 +16,7 @@ pub(crate) enum Layer {
     Paste,
     Vault,
     SettingsVault,
+    SettingsChoice,
     Password(PaneId),
     Broadcast(PaneId),
     Transfer(PaneId),

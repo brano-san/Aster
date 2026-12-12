@@ -11,14 +11,40 @@ const PATTERNS: &[&str] = &[
     r"\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}",
     r"\bAIza[0-9A-Za-z_-]{35}",
     r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+    r#"(?i)[?&](?:token|key|secret|password|sig|signature|access_token)=(?P<query>[^\s&#"'<>]+)"#,
     r#"(?i)\b(?:[a-z0-9]+[_-])*(?:password|passwd|token|secret|api[_-]?key)\s*=\s*(?:"(?P<double>[^"]*)"|'(?P<single>[^']*)'|(?P<bare>[^\s&#;,'"<>]+))"#,
 ];
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct PemState(bool);
 
+const SCAN_LIMIT: usize = 2000;
+const CHECKPOINT_INTERVAL: usize = 128;
+
+fn scan_history(vt: &aster_vt::Terminal, target: i32, budget: usize, mut record: impl FnMut(i32, bool)) -> Option<PemState> {
+    let (mut row, inside) = vt.pem_checkpoint(target);
+    let mut pem = PemState(inside);
+    let mut text = String::new();
+    for step in 1..=budget {
+        if row >= target { break; }
+        row = vt.read_logical_text(row, &mut text);
+        pem.observe(&text);
+        if step % CHECKPOINT_INTERVAL == 0 || step == budget { record(row, pem.0); }
+    }
+    (row >= target).then_some(pem)
+}
+
+fn copy_state(vt: &aster_vt::Terminal, row: i32) -> PemState {
+    scan_history(vt, row, SCAN_LIMIT, |_, _| {}).unwrap_or(PemState(true))
+}
+
+#[cfg(test)]
+thread_local! { static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl PemState {
     pub fn observe(&mut self, line: &str) -> Option<Range<usize>> {
+        #[cfg(test)]
+        VISITS.with(|n| n.set(n.get() + 1));
         let trimmed = line.trim();
         let boundary = |marker| trimmed.strip_prefix(marker).and_then(|s| s.strip_suffix("PRIVATE KEY-----"))
             .is_some_and(|kind| kind.bytes().all(|b| b.is_ascii_uppercase() || b == b' '));
@@ -38,6 +64,10 @@ impl PemState {
 pub struct Patterns {
     set: RegexSet,
     rules: Vec<Regex>,
+}
+
+pub(crate) fn copy(patterns: &Option<std::sync::Arc<Patterns>>, text: &str) -> String {
+    patterns.as_ref().map_or_else(|| text.to_owned(), |mask| mask.redact(text))
 }
 
 impl Patterns {
@@ -73,7 +103,9 @@ impl Patterns {
         let mut spans: Vec<_> = pem.observe(line).into_iter().collect();
         for index in self.set.matches(line) {
             let rule = &self.rules[index];
-            if index == PATTERNS.len() - 1 {
+            if index == PATTERNS.len() - 2 {
+                spans.extend(rule.captures_iter(line).filter_map(|captures| captures.name("query").map(|m| m.range())));
+            } else if index == PATTERNS.len() - 1 {
                 for captures in rule.captures_iter(line) {
                     if let Some(value) = ["double", "single", "bare"].iter().find_map(|name| captures.name(name)).filter(|m| !m.is_empty()) {
                         spans.push(value.range());
@@ -116,6 +148,31 @@ impl Patterns {
         Self::merge(spans)
     }
 
+    pub fn mask_bytes(&self, bytes: &mut [u8]) {
+        let mut pem = PemState::default();
+        for line in bytes.split_mut(|b| *b == b'\n') {
+            if let Ok(text) = std::str::from_utf8(line) {
+                for span in self.stream_spans(text, &mut pem) { line[span].fill(b'*'); }
+            } else {
+                let mut text = String::new();
+                let mut offsets = Vec::new();
+                let mut at = 0;
+                for chunk in line.utf8_chunks() {
+                    text.push_str(chunk.valid());
+                    offsets.extend(at..at + chunk.valid().len());
+                    at += chunk.valid().len();
+                    if !chunk.invalid().is_empty() {
+                        text.push('\u{fffd}');
+                        offsets.extend([at; 3]);
+                        at += chunk.invalid().len();
+                    }
+                }
+                offsets.push(at);
+                for span in self.stream_spans(&text, &mut pem) { line[offsets[span.start]..offsets[span.end]].fill(b'*'); }
+            }
+        }
+    }
+
     pub fn redact_line(&self, line: &str, pem: &mut PemState) -> String {
         let mut result = String::new();
         let mut last = 0;
@@ -147,23 +204,19 @@ impl Patterns {
 
     pub(crate) fn selection(&self, vt: &aster_vt::Terminal) -> SelectionMask {
         let mut masked = SelectionMask::default();
-        let mut row = vt.buffer_lines().0;
+        let mut row = None;
         let mut pem = PemState::default();
         let mut line = None;
         let mut spans = Vec::new();
         let mut previous = None;
         vt.selected_cells_at(|entry| {
             let Some((point, _)) = entry else { previous = None; return };
-            if row <= point.line.0 {
-                while let Some(next) = vt.logical_line_at(row) {
-                    row = next.last + 1;
-                    if row > point.line.0 {
-                        spans = self.spans(&next.text, &mut pem);
-                        line = Some(next);
-                        break;
-                    }
-                    pem.observe(&next.text);
-                }
+            if row.is_none_or(|last| last < point.line.0) {
+                let Some(next) = vt.logical_line_at(point.line.0) else { return };
+                if row != Some(next.first - 1) { pem = copy_state(vt, next.first); }
+                row = Some(next.last);
+                spans = self.spans(&next.text, &mut pem);
+                line = Some(next);
             }
             let Some(logical) = &line else { return };
             let coordinate = (point.line.0, point.column.0);
@@ -182,14 +235,12 @@ impl Patterns {
 
     pub(crate) fn fragment(&self, vt: &aster_vt::Terminal, visible: usize, column: usize, text: &str) -> String {
         let row = vt.viewport_point(visible, column).line.0;
-        let mut at = vt.buffer_lines().0;
-        let mut pem = PemState::default();
-        while let Some(line) = vt.logical_line_at(at) {
-            if line.last < row { pem.observe(&line.text); at = line.last + 1; continue; }
-            let Some(cell) = line.cells.iter().find(|c| c.row == row && c.columns.contains(&column)) else { break };
+        if let Some(line) = vt.logical_line_at(row) {
+            let mut pem = copy_state(vt, line.first);
+            let Some(cell) = line.cells.iter().find(|c| c.row == row && c.columns.contains(&column)) else { return self.redact(text) };
             if cell.private { return "[redacted]".into(); }
             let start = cell.bytes.start;
-            if !line.text[start..].starts_with(text) { break; }
+            if !line.text[start..].starts_with(text) { return self.redact(text); }
             let end = start + text.len();
             let mut last = start;
             let mut result = String::new();
@@ -231,6 +282,8 @@ impl SelectionMask {
 }
 
 impl crate::app::App {
+    pub fn output_patterns(&self) -> Option<std::sync::Arc<Patterns>> { self.secret_patterns.clone() }
+
     pub(crate) fn toggle_secret_mask(&mut self) {
         use crate::config::MaskSecrets;
         let value = match (self.config.privacy.mask_secrets, self.last_mask_mode) {
@@ -241,8 +294,18 @@ impl crate::app::App {
         self.apply_setting("privacy.mask-secrets", value.into());
     }
 
+    pub(crate) fn hovered_secret(&self, (x, y): (f32, f32), ctrl: bool) -> Option<(crate::panes::PaneId, &str)> {
+        if !ctrl || self.config.privacy.mask_secrets != crate::config::MaskSecrets::ScreenAndCopies { return None; }
+        let (pane, rect) = self.pane_at(x, y)?;
+        let inner = crate::view::pane_inner_with(self.pane_terminal_rect(pane, rect), self.ui(), &self.config.terminal);
+        if !inner.contains(x, y) { return None; }
+        let (line, col, _) = self.cell_at(pane, rect, x, y);
+        let hit = self.panes.get(&pane)?.screen_mask.row(line).iter().find(|hit| hit.columns.contains(&col))?;
+        Some((pane, hit.value.as_ref()))
+    }
+
     pub(crate) fn secret_at(&mut self, x: f32, y: f32) -> Option<String> {
-        if self.config.privacy.mask_secrets != crate::config::MaskSecrets::ScreenAndCopies { return None; }
+        if self.config.privacy.mask_secrets == crate::config::MaskSecrets::Off { return None; }
         let (pane, rect) = self.pane_at(x, y)?;
         let inner = crate::view::pane_inner_with(self.pane_terminal_rect(pane, rect), self.ui(), &self.config.terminal);
         if !inner.contains(x, y) || self.file_viewers.contains_key(&pane) || self.git_views.contains_key(&pane) { return None; }
@@ -283,7 +346,8 @@ struct ScreenLine {
 #[derive(Default)]
 pub(crate) struct Screen {
     lines: std::collections::BTreeMap<i64, ScreenLine>,
-    history: std::collections::BTreeMap<i64, PemState>,
+    last_start: Option<(i64, PemState)>,
+    pub(crate) pending: bool,
     view: i64,
     identity: Option<(u64, bool, usize, usize)>,
     output: u64,
@@ -307,35 +371,32 @@ impl Screen {
         &self.sticky.as_ref().unwrap().1
     }
 
-    fn pem_before(&mut self, vt: &aster_vt::Terminal, first: i32, offset: i64) -> PemState {
-        let oldest = offset + i64::from(vt.buffer_lines().0);
+    pub(crate) fn prepare(&mut self, vt: &mut aster_vt::Terminal) -> (i32, PemState) {
+        let (epoch, offset) = vt.history_coordinates();
+        let top = -(vt.display_offset() as i32);
+        let identity = (epoch, vt.mode().contains(aster_vt::TermMode::ALT_SCREEN), vt.size().cols, vt.size().rows);
+        if self.identity != Some(identity) { self.last_start = None; self.lines.clear(); self.identity = Some(identity); }
+        self.view = offset + i64::from(top);
+        let first = vt.logical_start(top);
         let target = offset + i64::from(first);
-        let mut row = oldest;
-        let mut pem = PemState::default();
-        if let Some((&at, &state)) = self.history.range(..=target).next_back() {
-            row = at.max(oldest);
-            pem = state;
+        if let Some((_, state)) = self.last_start.filter(|(at, _)| *at == target) {
+            self.pending = false;
+            return (first, state);
         }
-        self.history = self.history.split_off(&oldest);
-        while row < target {
-            let Some(line) = vt.logical_line_at((row - offset) as i32) else { break };
-            pem.observe(&line.text);
-            row = offset + i64::from(line.last) + 1;
-            if row % 128 == 0 { self.history.insert(row, pem); }
-        }
-        self.history.insert(target, pem);
-        pem
+        let mut checkpoints = Vec::new();
+        let budget = SCAN_LIMIT.saturating_sub(vt.size().rows).max(1);
+        let state = scan_history(vt, first, budget, |row, inside| checkpoints.push((row, inside)));
+        for (row, inside) in checkpoints { vt.record_pem_checkpoint(row, inside); }
+        self.pending = state.is_none();
+        self.last_start = state.map(|state| (target, state));
+        (first, state.unwrap_or_default())
     }
 
     pub(crate) fn update(&mut self, vt: &mut aster_vt::Terminal, patterns: &Patterns, generations: &[u64]) {
-        let (epoch, offset) = vt.history_coordinates();
+        let (mut row, mut pem) = self.prepare(vt);
+        let (_, offset) = vt.history_coordinates();
         let top = -(vt.display_offset() as i32);
         let bottom = top + vt.size().rows as i32;
-        let identity = (epoch, vt.mode().contains(aster_vt::TermMode::ALT_SCREEN), vt.size().cols, vt.size().rows);
-        if self.identity != Some(identity) { self.history.clear(); self.lines.clear(); self.identity = Some(identity); }
-        self.view = offset + i64::from(top);
-        let mut row = vt.logical_start(top);
-        let mut pem = self.pem_before(vt, row, offset);
         let mut previous = std::mem::take(&mut self.lines);
         while row < bottom {
             let key = offset + i64::from(row);

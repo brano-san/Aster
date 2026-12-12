@@ -8,6 +8,7 @@ fn sources_identify_only_builtins_and_control_visibility_independently() {
         ("local:wsl:Debian", BuiltinSource::Wsl),
         ("local:vs2022:community", BuiltinSource::VsDevPrompt),
         ("serial:COM2", BuiltinSource::SerialPorts),
+        ("container:engine:abcdef123456", BuiltinSource::Containers),
         ("ssh:server", BuiltinSource::SshConfig),
         ("file-config:server", BuiltinSource::SshProfilesFile),
         ("file:shell", BuiltinSource::ProfileFiles),

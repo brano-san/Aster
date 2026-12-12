@@ -31,6 +31,7 @@ pub(crate) struct Hint {
 
 impl App {
     pub(crate) fn insert_dropped_paths(&mut self, pane: PaneId, paths: &[String]) {
+        if self.input_blocked(pane) { return; }
         if let Some(p) = self.panes.get(&pane) {
             let text = dropped_text(&p.profile, paths);
             if text.chars().any(crate::keys::paste_control) {
@@ -81,6 +82,9 @@ impl App {
     pub(crate) fn files_dropped_at(&mut self, x: f32, y: f32, paths: Vec<String>) {
         self.file_drag_leave();
         let Some((_, action)) = self.drop_target(x, y, paths.len()) else { return };
+        if let Action::Send { pane, .. } | Action::Insert { pane, .. } = action {
+            if self.input_blocked(pane) { return; }
+        }
         match action {
             Action::Upload { .. } => self.files_dropped(paths),
             Action::Send { pane, .. } => {

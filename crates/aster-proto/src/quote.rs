@@ -34,7 +34,7 @@ pub fn quote_path(path: &str, kind: ShellKind) -> String {
         ShellKind::PowerShell => {
             if !path.is_empty()
                 && !path.contains([
-                    ' ', '\'', '"', '`', '$', '&', '(', ')', '{', '}', ';', '@', '#', ',',
+                    ' ', '\'', '"', '`', '$', '&', '(', ')', '{', '}', ';', '@', '#', ',', '|', '<', '>', '\t', '\n', '\r',
                 ])
             {
                 path.to_owned()
@@ -46,10 +46,10 @@ pub fn quote_path(path: &str, kind: ShellKind) -> String {
             if path.is_empty()
                 || path.contains([
                     ' ', '&', '(', ')', '[', ']', '{', '}', '^', '=', ';', '!', '\'', '+', ',',
-                    '`', '~',
+                    '`', '~', '|', '<', '>', '\t', '\n', '\r', '"',
                 ])
             {
-                format!("\"{path}\"")
+                format!("\"{}\"", path.replace('"', "\"\""))
             } else {
                 path.to_owned()
             }

@@ -37,7 +37,9 @@ fn pane_text_cache_reuses_labels_and_updates_changed_keys() {
     cache.header(&command, Some(2));
     assert_eq!(cache.title, "other");
     assert!(cache.detail.contains("2"));
-    let first = cache.tooltip("/tmp/a").as_ptr();
-    assert_eq!(cache.tooltip("/tmp/a").as_ptr(), first);
-    assert_eq!(cache.tooltip("/tmp/b"), "/tmp/b");
+    let first = cache.tooltip("/tmp/a", None).as_ptr();
+    assert_eq!(cache.tooltip("/tmp/a", None).as_ptr(), first);
+    assert_eq!(cache.tooltip("/tmp/b", None), "/tmp/b");
+    let mask = crate::secret_mask::Patterns::compile(&[]).0;
+    assert_eq!(cache.tooltip("https://example.test/?sig=sample", Some(&mask)), "https://example.test/?sig=[redacted]");
 }

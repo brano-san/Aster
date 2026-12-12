@@ -561,6 +561,7 @@ fn busy_ssh_spinner_moves_until_the_session_opens() {
     assert_eq!(gfx.dl.instances.iter().map(|i| i.rect).collect::<Vec<_>>(), static_geometry);
 
     a.set_system_animations(true);
+    a.ssh_event(pane, aster_proto::ssh::SshEvent::ConnectedHost("box".into()));
     a.ssh_event(pane, aster_proto::ssh::SshEvent::Forwards(Vec::new()));
     a.frame_at(&mut gfx, false, now + Duration::from_millis(150));
     assert!(!a.motion);
@@ -1439,7 +1440,7 @@ fn input_typed_before_the_shell_starts_is_sent_after_the_spawn() {
     a.take_effects();
     a.on_event(Event::Char('l'));
     a.on_event(Event::Char('s'));
-    assert!(a.take_effects().is_empty());
+    assert!(matches!(a.take_effects().as_slice(), [Effect::Cursor(CursorIcon::Hidden)]));
     a.frame(&mut g, false);
     let e = a.take_effects();
     let at_spawn = e.iter().position(|e| matches!(e, Effect::Spawn { .. })).unwrap();
@@ -1910,6 +1911,12 @@ fn secret_menu_copies_only_the_clicked_value_and_toggle_remembers_the_mode() {
     assert_eq!(a.config.privacy.mask_secrets, MaskSecrets::Off);
     a.run(Action::ToggleSecretMask);
     assert_eq!(a.config.privacy.mask_secrets, MaskSecrets::CopiesAndExports);
+    a.open_terminal_menu(x, y);
+    assert_eq!(a.menu.as_ref().unwrap().secret.as_deref(), Some("example"));
+    a.menu.as_mut().unwrap().selected = Some(0);
+    a.menu_key(Key::Enter);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(text) if text == "example")));
+    a.run(Action::ToggleSecretMask);
     a.open_terminal_menu(x, y);
     assert!(a.menu.as_ref().unwrap().secret.is_none());
 }
@@ -3023,4 +3030,507 @@ fn detected_path_fallback_strips_line_and_column_without_local_context() {
         a.use_link(HoverLink { pane, target: target.into(), explicit: false, segments: Vec::new() }, false);
         assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Open(path) if path == "/srv/log.txt")));
     }
+}
+
+#[test]
+fn correction_accepts_only_an_untouched_prompt() {
+    use crate::corrections::Offer;
+    let (mut a, mut gfx) = app();
+    a.config.terminal.suggest_corrections = true;
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let pane = a.focused_pane().unwrap();
+    a.take_effects();
+    for input in 0..6 {
+        a.panes.get_mut(&pane).unwrap().correction = Some(Offer::Ready("fixed".into()));
+        match input {
+            0 => a.on_event(Event::Char('l')),
+            1 => key(&mut a, Key::Left, Mods::NONE),
+            2 => key(&mut a, Key::Backspace, Mods::NONE),
+            3 => a.send_paste(pane, "ls", 0, 0),
+            4 => a.send_paste(pane, "ls", 1, 1),
+            _ => {}
+        }
+        a.take_effects();
+        key(&mut a, Key::Enter, Mods::NONE);
+        assert_eq!(writes(&a.take_effects()), [if input == 5 { b"fixed".to_vec() } else { b"\r".to_vec() }]);
+        assert!(a.panes[&pane].correction.is_none());
+    }
+    let p = a.panes.get_mut(&pane).unwrap();
+    p.correction = Some(Offer::Looking("fixd".into()));
+    let (generation, seq) = (p.generation, p.command_seq);
+    a.on_event(Event::Char('x'));
+    a.executable_found(pane, generation, seq, Some("fixed".into()));
+    assert!(a.panes[&pane].correction.is_none());
+}
+
+#[test]
+fn directory_correction_matches_the_shell_executable() {
+    for (program, expected) in [
+        (r"C:\system\PowerShell.EXE", "New-Item -ItemType Directory -Path logs | Out-Null; Set-Location logs"),
+        ("pwsh.exe", "New-Item -ItemType Directory -Path logs && cd logs"),
+    ] {
+        let (mut a, mut gfx) = app();
+        a.config.terminal.suggest_corrections = true;
+        a.open_tab(Profile::new("local:test", "Shell", program, &[]));
+        a.frame(&mut gfx, false);
+        let id = a.focused_pane().unwrap();
+        a.terminal(id).unwrap().lock().feed(b"\x1b]133;A\x07> \x1b]133;B\x07cd logs\r\n\x1b]133;C\x07Cannot find path\r\n\x1b]133;D;1\x07");
+        a.offer_correction(id, Some(1));
+        let Some(crate::corrections::Offer::Ready(text)) = &a.panes[&id].correction else { panic!() };
+        assert_eq!(text, expected);
+    }
+}
+
+#[test]
+fn secret_hover_needs_ctrl_and_only_changed_targets_redraw() {
+    let (mut a, mut g) = app();
+    a.open_default_tab();
+    a.run(Action::ToggleSecretMask);
+    a.frame(&mut g, false);
+    a.focused_terminal().unwrap().lock().feed(b"token=example rest\r\nhttps://example.test/?key=sample");
+    hover_at(&mut a, &mut g, 0, 7);
+    let (x, y) = a.mouse;
+    let step = a.metrics.unwrap().w;
+    a.dirty = false;
+    a.on_move(x + step, y);
+    assert!(!a.dirty);
+    assert!(a.hovered_secret(a.mouse, a.mouse_mods.ctrl).is_none());
+    a.on_event(Event::Modifiers(Mods { ctrl: true, ..Mods::NONE }));
+    assert_eq!(a.hovered_secret(a.mouse, a.mouse_mods.ctrl).unwrap().1, "example");
+    assert!(a.dirty);
+    a.dirty = false;
+    a.on_move(x, y);
+    assert!(!a.dirty);
+    a.on_move(x + step * 9.0, y);
+    assert!(a.dirty);
+    a.config.terminal.link_modifier = LinkModifier::Shift;
+    a.on_move(x, y);
+    assert_eq!(a.hovered_secret(a.mouse, a.mouse_mods.ctrl).unwrap().1, "example");
+    a.config.terminal.link_modifier = LinkModifier::None;
+    a.on_event(Event::Modifiers(Mods::NONE));
+    assert!(hover_at(&mut a, &mut g, 1, 4).is_some());
+    a.dirty = false;
+    a.on_move(a.mouse.0 + step, a.mouse.1);
+    assert!(!a.dirty);
+}
+
+#[test]
+fn glyphs_use_linear_blending_on_images_and_translucent_surfaces() {
+    use aster_gfx::render::kind;
+    let (mut app, mut gfx) = app();
+    app.open_default_tab();
+    app.frame(&mut gfx, false);
+    app.panes[&app.focused_pane().unwrap()].terminal.lock().feed(b"Text");
+    let mut flags = |app: &mut App| {
+        app.frame(&mut gfx, false);
+        gfx.dl.instances.iter().find(|i| i.kind == kind::TERMINAL_GLYPH).unwrap().border
+    };
+    assert_eq!(flags(&mut app), 2.0);
+    app.config.appearance.background_image_opacity = 0.6;
+    app.background.bitmap = Some(crate::background::Bitmap { source_size: [1, 1], size: [1, 1], rgba: vec![0, 0, 0, 255] });
+    assert_eq!(flags(&mut app), 1.0);
+    app.config.appearance.background_image_opacity = 0.0;
+    assert_eq!(flags(&mut app), 2.0);
+    app.config.appearance.opacity = 0.8;
+    app.set_surface(true, false);
+    assert_eq!(flags(&mut app), 1.0);
+    app.config.font.thicken = true;
+    assert_eq!(flags(&mut app), 5.0);
+    app.set_surface(false, false);
+    assert_eq!(flags(&mut app), 6.0);
+}
+
+#[test]
+fn typing_hides_the_pointer_until_movement_blur_or_disabling_the_setting() {
+    let (mut a, mut gfx) = app_with_chord();
+    a.on_event(Event::Char('x'));
+    a.on_event(Event::Char('y'));
+    assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Cursor(CursorIcon::Hidden))).count(), 1);
+    a.on_event(Event::MouseMove { x: 120.0, y: 180.0 });
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Cursor(CursorIcon::Default))));
+    a.on_event(Event::Preedit(Preedit::new("x".into(), None)));
+    assert!(a.pointer_hidden);
+    a.on_event(Event::Focus(false));
+    assert!(!a.pointer_hidden);
+    a.on_event(Event::Focus(true));
+    a.on_event(Event::Char('x'));
+    assert!(a.pointer_hidden);
+    let mut config = a.config.clone();
+    config.mouse.hide_while_typing = false;
+    a.set_config(config);
+    a.frame(&mut gfx, false);
+    a.on_event(Event::Char('y'));
+    assert!(!a.pointer_hidden);
+}
+
+#[test]
+fn read_only_preserves_mouse_reports_and_local_scroll() {
+    let (mut a, mut g) = app();
+    a.open_default_tab();
+    a.run(Action::ToggleReadOnly);
+    a.frame(&mut g, false);
+    let id = a.focused_pane().unwrap();
+    let vt = a.panes[&id].terminal.clone();
+    vt.lock().feed(&b"data\r\n".repeat(200));
+    let rect = a.layout.panes[0].1;
+    assert!(a.pane_header(id, rect).h > 0.0);
+    let (x, y) = (rect.x + 120.0, rect.y + 120.0);
+    a.on_event(Event::MouseMove { x, y });
+    a.on_event(Event::Wheel { dx: 0.0, dy: 1.0 });
+    assert!(vt.lock().display_offset() > 0);
+    vt.lock().feed(b"\x1b[?1000h\x1b[?1006h");
+    a.take_effects();
+    a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { pane, bytes } if *pane == id && bytes.starts_with(b"\x1b[<"))));
+}
+
+#[test]
+fn wheel_lines_clamp_accumulate_and_leave_precise_scrolling_unchanged() {
+    let (mut a, mut g) = app();
+    a.set_config(Config::parse("[mouse]\nwheel-lines=9").unwrap());
+    a.open_default_tab();
+    a.frame(&mut g, false);
+    let vt = a.focused_terminal().unwrap().clone();
+    vt.lock().feed(&b"data\r\n".repeat(256));
+    let rect = a.layout.panes[0].1;
+    a.on_event(Event::MouseMove { x: rect.x + 20.0, y: rect.y + 50.0 });
+    for expected in [4, 9] {
+        a.on_event(Event::Wheel { dx: 0.0, dy: 0.5 });
+        assert_eq!(vt.lock().display_offset(), expected);
+    }
+    a.on_event(Event::PreciseWheel { dx: 0.0, dy: 120.0, pixels_per_notch: 120.0 });
+    assert_eq!(vt.lock().display_offset(), 12);
+    for (setting, expected) in [(0, 13), (60, 33)] {
+        a.config.mouse.wheel_lines = setting;
+        a.on_event(Event::Wheel { dx: 0.0, dy: 1.0 });
+        assert_eq!(vt.lock().display_offset(), expected);
+    }
+}
+
+#[test]
+fn resize_overlay_tracks_changed_grids_expires_and_respects_the_switch() {
+    let (mut a, mut g) = app();
+    a.open_default_tab();
+    a.run(Action::SplitRight);
+    a.frame(&mut g, false);
+    assert!(a.panes.values().all(|p| p.resize_until.is_none()));
+    let start = a.clock();
+    a.run(Action::PaneResizeLeft);
+    a.frame_at(&mut g, false, start);
+    let end = start + Duration::from_secs(1);
+    assert!(a.panes.values().all(|p| p.resize_until == Some(end)));
+    a.on_timer_at(end);
+    assert!(a.panes.values().all(|p| p.resize_until.is_none()));
+    a.on_event(Event::Resized { width: 1200, height: 800 });
+    a.frame_at(&mut g, false, end);
+    assert!(a.panes.values().all(|p| p.resize_until.is_some()));
+    a.on_timer_at(end + Duration::from_secs(1));
+    a.set_config(Config::parse("[window]\nresize-overlay = 'off'").unwrap());
+    a.run(Action::PaneResizeRight);
+    a.frame(&mut g, false);
+    assert!(a.panes.values().all(|p| p.resize_until.is_none()));
+}
+
+#[test]
+fn initial_window_grid_uses_current_font_chrome_headers_and_padding() {
+    let (mut a, mut g) = app();
+    assert!(a.initial_client_size(&mut g).is_none());
+    let config = Config::parse("[window]\ncolumns=120\nrows=40\nstart-state='full-screen'\nremember-geometry=false\n[appearance]\npane-titles=true\n[terminal]\npadding-left=13\npadding-bottom=9").unwrap();
+    assert_eq!(config.window.start_state, crate::config::StartState::FullScreen);
+    assert!(!config.window.remember_geometry);
+    a.set_config(config);
+    a.open_default_tab();
+    a.set_viewport(1000, 700, 1.25);
+    let (width, height) = a.initial_client_size(&mut g).unwrap();
+    a.set_viewport(width, height, 1.25);
+    a.frame(&mut g, false);
+    assert_eq!(a.panes[&a.focused_pane().unwrap()].size, Size::new(120, 40));
+    a.config.window.columns = 0;
+    a.set_viewport(900, 600, 1.25);
+    assert_eq!(a.initial_client_size(&mut g), Some((900, height)));
+}
+
+#[test]
+fn serial_launch_scans_once_and_chooses_a_port_before_the_speed() {
+    let (mut a, mut gfx) = app();
+    a.open_tab(serial_profile(":?,7E2"));
+    let pane = a.focused_pane().unwrap();
+    a.frame(&mut gfx, false);
+    a.frame(&mut gfx, false);
+    let effects = a.take_effects();
+    assert_eq!(effects.iter().filter(|e| matches!(e, Effect::ListSerialPorts(id) if *id == pane)).count(), 1);
+    assert!(spawns(&effects).is_empty());
+    a.serial_ports_ready(pane, Vec::new());
+    key(&mut a, Key::Enter, Mods::NONE);
+    a.frame(&mut gfx, false);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::ListSerialPorts(_))));
+    a.serial_ports_ready(pane, vec![("COM1".into(), String::new()), ("COM2".into(), "USB".into())]);
+    key(&mut a, Key::Down, Mods::NONE);
+    key(&mut a, Key::Enter, Mods::NONE);
+    a.frame(&mut gfx, false);
+    assert_eq!(a.overlay.as_ref().unwrap().kind, OverlayKind::SerialSpeed(pane));
+    key(&mut a, Key::Enter, Mods::NONE);
+    a.frame(&mut gfx, false);
+    assert_eq!(spawns(&a.take_effects())[0].1.serial.as_deref(), Some("COM2:115200,7E2"));
+    assert_eq!(a.panes[&pane].profile.serial.as_deref(), Some(":?,7E2"));
+}
+
+#[test]
+fn serial_launch_uses_the_only_available_port() {
+    let (mut a, mut gfx) = app();
+    a.open_tab(serial_profile(""));
+    a.frame(&mut gfx, false);
+    a.serial_ports_ready(a.focused_pane().unwrap(), vec![("COM8".into(), String::new())]);
+    a.frame(&mut gfx, false);
+    assert!(a.overlay.is_none());
+    assert_eq!(spawns(&a.take_effects())[0].1.serial.as_deref(), Some("COM8"));
+}
+
+#[test]
+fn topmost_picker_clears_settings_hover_and_owns_window_hit_testing() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.open_settings();
+    a.frame(&mut gfx, false);
+    let geo = a.settings_geometry().unwrap();
+    let row = geo.rows.iter().find(|row| matches!(row.kind, crate::settings::RowKind::Item(_))).unwrap();
+    let crate::settings::RowKind::Item(n) = row.kind else { unreachable!() };
+    let item = a.settings.as_ref().unwrap().shown[n];
+    let (x, y) = (row.rect.x + 45.0, row.rect.y + 14.0);
+    a.on_event(Event::MouseMove { x, y });
+    a.frame(&mut gfx, false);
+    assert!(a.hover_state.settings.alpha(item, a.clock() + Duration::from_secs(2)) > 0.0);
+    a.run(Action::ProfileSelector);
+    a.on_event(Event::MouseMove { x: x + 1.0, y });
+    a.frame(&mut gfx, false);
+    assert_eq!(a.hover_state.settings.alpha(item, a.clock() + Duration::from_secs(2)), 0.0);
+    assert_eq!(a.hit_test(a.chrome.close.x + 1.0, a.chrome.close.y + 1.0), HitArea::Client);
+}
+
+#[test]
+fn opening_a_modal_cancels_an_underlying_drag_and_blocks_wheel() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    a.drag = Drag::Tab { index: 0, start: (20.0, 10.0), grab: (3.0, 3.0), moved: false };
+    a.open_overlay(OverlayKind::Profiles);
+    a.on_event(Event::MouseMove { x: 400.0, y: 380.0 });
+    assert!(a.drag == Drag::None);
+    a.close_overlay();
+    a.open_settings();
+    a.frame(&mut gfx, false);
+    a.ask_paste("first\nsecond".into(), crate::paste::PasteReason::Multiline);
+    a.on_event(Event::Wheel { dx: 0.0, dy: -4.0 });
+    assert_eq!(a.settings.as_ref().unwrap().scroll, 0.0);
+}
+
+#[test]
+fn clear_writes_only_to_a_known_local_line_editor() {
+    let mut actual = Vec::new();
+    for (command, remote) in [("powershell.exe", false), ("pwsh.exe", false), ("cmd.exe", false), ("/bin/bash", false), ("/bin/bash", true)] {
+        let (mut a, mut gfx) = app();
+        let mut p = Profile::new("shell", "Local", command, &[]);
+        if remote { p.ssh = Some("host".into()); }
+        a.open_tab(p);
+        a.frame(&mut gfx, false);
+        a.take_effects();
+        a.run(Action::Clear);
+        let sent = writes(&a.take_effects());
+        println!("clear {command} remote={remote} bytes={sent:02x?}");
+        actual.push(sent);
+    }
+    assert_eq!(actual, [vec![], vec![], vec![], vec![vec![12u8]], vec![]]);
+}
+
+#[test]
+fn clear_preserves_the_local_prompt_and_input_without_replaying_old_output() {
+    let (mut a, mut gfx) = app();
+    a.open_tab(Profile::new("shell", "Local", "powershell.exe", &[]));
+    a.frame(&mut gfx, false);
+    let terminal = a.focused_terminal().unwrap().clone();
+    terminal.lock().feed(b"first\r\nsecond\r\nprompt> abc");
+    terminal.lock().row_generations();
+    a.run(Action::Clear);
+    assert_eq!(terminal.lock().screen_text().trim(), "prompt> abc");
+    terminal.lock().feed("old\r\n".repeat(90).as_bytes());
+    terminal.lock().feed(b"prompt> abc");
+    a.take_effects();
+    a.run(Action::Clear);
+    let mut t = terminal.lock();
+    assert_eq!(t.history(), 0);
+    assert_eq!(t.screen_text().trim(), "prompt> abc");
+    let rows = t.size().rows;
+    t.feed(format!("\x1b[{};12Hx", rows).as_bytes());
+    assert_eq!(t.screen_text().trim(), "prompt> abcx");
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Resize { .. } | Effect::Write { .. })));
+}
+
+#[test]
+fn scrolling_reuses_measured_rows_and_only_places_visible_files_and_snippets() {
+    use crate::overlay::{Overlay, OverlayKind, Pick};
+    use crate::settings::{LIST_WORK, PAGES, PROFILES, SHORTCUTS};
+    let take = || LIST_WORK.with(|work| work.take());
+    let mut measurements = Vec::new();
+    let (mut a, mut gfx) = app();
+    a.set_detected_profiles((0..1000).map(|k| profile(&format!("local:{k}"))).collect());
+    a.run(Action::Settings);
+    for section in [SHORTCUTS, "Window", PROFILES] {
+        a.show_settings_page(PAGES.iter().position(|&s| s == section).unwrap());
+        take();
+        a.frame(&mut gfx, false);
+        let cold = take();
+        a.settings.as_mut().unwrap().scroll = 620.0;
+        a.frame(&mut gfx, false);
+        let warm = take();
+        println!("{section} cold={cold:?} scroll={warm:?}");
+        measurements.push(warm);
+    }
+    for kind in [OverlayKind::Commands, OverlayKind::Profiles, OverlayKind::CommandHistory(1), OverlayKind::SavedCommands(1)] {
+        let items = (0..1000).map(|i| Pick { label: format!("item {i}"), ..Default::default() }).collect();
+        let mut overlay = Overlay::new(kind, items);
+        take();
+        crate::view::overlay_geometry(&a, &overlay);
+        let cold = take();
+        overlay.select(500);
+        crate::view::overlay_geometry(&a, &overlay);
+        let warm = take();
+        println!("{kind:?} cold={cold:?} scroll={warm:?}");
+        measurements.push(warm);
+    }
+    let mut files = crate::files::FilesPage::new(1, "box".into());
+    files.shown = (0..1000).collect();
+    files.scroll = 620.0;
+    let geo = crate::files::geometry(a.chrome.content, 1.0, &files, &[], false);
+    let sftp = take();
+    println!("files scroll={sftp:?}");
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.toggle_snippet_panel();
+    let panel = a.snippet_panel.as_mut().unwrap();
+    panel.names = (0..1000).map(|i| format!("name {i}")).collect();
+    panel.scroll = 500;
+    a.frame(&mut gfx, false);
+    let snippets = take();
+    println!("snippets scroll={snippets:?}");
+    assert!(measurements.iter().all(|&work| work == (0, 0)));
+    assert!(sftp.0 < 30 && geo.rows.first().unwrap().0 > 0);
+    assert!((1..30).contains(&snippets.0));
+}
+
+#[test]
+fn shortcut_rows_are_measured_again_only_after_layout_changes() {
+    use crate::settings::{LIST_WORK, PAGES, SHORTCUTS};
+    let (mut a, mut gfx) = app();
+    a.run(Action::Settings);
+    a.show_settings_page(PAGES.iter().position(|&s| s == SHORTCUTS).unwrap());
+    let mut draw = |app: &mut App| {
+        LIST_WORK.with(|work| work.take());
+        app.frame(&mut gfx, false);
+        LIST_WORK.with(|work| work.take().1)
+    };
+    assert!(draw(&mut a) > 0);
+    assert_eq!(draw(&mut a), 0);
+    a.set_viewport(720, 600, 1.0);
+    assert!(draw(&mut a) > 0);
+    assert_eq!(draw(&mut a), 0);
+    let mut config = a.config().clone();
+    config.appearance.mru_tabs = !config.appearance.mru_tabs;
+    a.set_config(config);
+    assert!(draw(&mut a) > 0);
+    assert_eq!(draw(&mut a), 0);
+    a.settings_text("copy");
+    assert!(draw(&mut a) > 0);
+    assert_eq!(draw(&mut a), 0);
+}
+
+#[test]
+fn hundred_thousand_line_scrolling_and_incremental_search() {
+    use std::fmt::Write;
+    let (mut a, mut gfx) = app();
+    let mut config = a.config().clone();
+    config.terminal.scrollback_lines = 100_000;
+    a.set_config(config);
+    a.set_viewport(420, 600, 1.0);
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let term = a.focused_terminal().unwrap().clone();
+    let mut output = String::new();
+    for i in 0..100_000 {
+        write!(output, "row {i:05} {}\r\n", if i % 100 == 0 { "needle" } else { "value" }).unwrap();
+    }
+    term.lock().feed(output.as_bytes());
+    assert!(term.lock().history() > 99_900);
+    a.frame(&mut gfx, false);
+    let (pane, rect) = a.layout.panes[0];
+    let x = rect.x + 30.0;
+    let y = rect.y + 40.0;
+    a.on_event(Event::MouseMove { x, y });
+    let measure = |a: &mut App, gfx: &mut Gfx<Mono>, drag: bool| {
+        let start = Instant::now();
+        for n in 0..32 {
+            if drag {
+                a.drag_terminal_scrollbar(pane, 0.0, rect.y + (n * 17 % 32) as f32 * rect.h / 32.0);
+            } else {
+                a.on_event(Event::Wheel { dx: 0.0, dy: if n < 16 { 3.0 } else { -3.0 } });
+            }
+            a.frame(gfx, false);
+        }
+        start.elapsed() / 32
+    };
+    println!("100k wheel={:?} drag={:?}", measure(&mut a, &mut gfx, false), measure(&mut a, &mut gfx, true));
+    a.open_search();
+    for (query, regex, expected) in [("needle", false, 1000), ("needle!", false, 0), ("row [0-9]+ needle", true, 1000), ("row", false, 100_000)] {
+        a.config.terminal.search_options.regex = regex;
+        a.search.as_mut().unwrap().query = query.into();
+        a.rerun_search();
+        a.request_pane_search(Instant::now() + Duration::from_secs(2));
+        let request = a.take_effects().into_iter().find_map(|e| if let Effect::SearchPane(r) = e { Some(r) } else { None }).unwrap();
+        let start = Instant::now();
+        request.run(|id, event| a.pane_search_update(id, event));
+        println!("100k {query} {:?}", start.elapsed());
+        assert_eq!(term.lock().search_status().unwrap().count, expected);
+    }
+    println!("100k dense-search wheel={:?} drag={:?}", measure(&mut a, &mut gfx, false), measure(&mut a, &mut gfx, true));
+}
+
+#[test]
+fn command_menu_uses_clicked_block_masks_copies_and_waits_for_a_prompt() {
+    let (mut a, mut gfx) = app();
+    let mut config = a.config().clone();
+    config.privacy.mask_secrets = crate::config::MaskSecrets::CopiesAndExports;
+    config.privacy.secret_patterns = vec!["sample".into()];
+    a.set_config(config);
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let pane = a.focused_pane().unwrap();
+    a.panes.get_mut(&pane).unwrap().pending = None;
+    let vt = a.focused_terminal().unwrap().clone();
+    vt.lock().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07print sample\r\n\x1b]133;C\x07out sample\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07next\r\n\x1b]133;C\x07busy");
+    let inner = view::pane_inner_with(a.pane_terminal_rect(pane, a.layout.panes[0].1), a.ui(), &a.config.terminal);
+    let m = a.metrics.unwrap();
+    let x = inner.x + 3.5 * m.w;
+    let y = inner.y + 1.5 * m.h;
+    let target = a.command_target_at(x, y).unwrap();
+    assert_eq!(a.command_target_at(x, y - m.h), Some(target));
+    assert_ne!(a.command_target_at(x, y + m.h), Some(target));
+    assert_eq!(a.command_target_at(x, y + 4.0 * m.h), None);
+    a.open_terminal_menu(x, y);
+    assert_eq!(a.menu.as_ref().unwrap().command, Some(target));
+    a.close_menu();
+    a.take_effects();
+    for (action, expected) in [(Action::CopyCommandOutput, "out [redacted]\n"), (Action::CopyCommandText, "print [redacted]"), (Action::CopyCommandAndOutput, "print [redacted]\nout [redacted]\n")] {
+        a.command_target_action(target, action);
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(text) if text == expected)));
+    }
+    a.command_target_action(target, Action::SaveCommandOutput);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::ExportBuffer { text, archive, .. } if text == "out [redacted]\n" && archive.is_empty())));
+    a.command_target_action(target, Action::SelectOutput);
+    assert_eq!(vt.lock().selection_text().unwrap().trim(), "out sample");
+    a.command_target_action(target, Action::RunCommandAgain);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+    assert!(a.tab_toast.is_some());
+    vt.lock().feed(b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    a.command_target_action(target, Action::RunCommandAgain);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes == b"print sample\r")));
 }

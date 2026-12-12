@@ -22,3 +22,23 @@ fn face_weights_are_sorted_and_include_a_missing_current_weight_once() {
     assert_eq!(weights(&faces, 350, 5), [(350, false), (400, true), (700, true)]);
     assert_eq!(weights(&faces, 400, 5), [(400, true), (700, true)]);
 }
+
+#[test]
+fn features_obey_ligature_policy_and_axes_accept_integer_or_fractional_values() {
+    let config = crate::config::Config::parse(r#"
+[font]
+features = ["ss01", "cv05", "liga", "-calt", "-zero", "zero", "too-long"]
+variations = { wght = 450, wdth = 92.5, invalid = 1 }
+"#).unwrap();
+    let plan = config.font_plan();
+    assert_eq!(config.font.invalid_tags().count(), 2);
+    assert_eq!(plan.variations, [(*b"wdth", 92.5), (*b"wght", 450.0)]);
+    for enabled in [false, true] {
+        let tags = plan.features_for(enabled).collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(tags.len(), 5);
+        assert_eq!(tags[b"liga"], u32::from(enabled));
+        assert_eq!(tags[b"calt"], 0);
+        assert_eq!(tags[b"zero"], 1);
+    }
+    assert_eq!(crate::config::Config::parse(&config.to_text()).unwrap().font_plan(), plan);
+}

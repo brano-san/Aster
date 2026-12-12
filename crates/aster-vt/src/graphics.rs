@@ -153,7 +153,7 @@ enum Protocol { Sixel(bool), Inline(Fields), Apc(Fields) }
 pub type FileReader = fn(&std::path::Path, bool, usize) -> std::io::Result<Vec<u8>>;
 
 pub(crate) struct ImageJob {
-    reader: Option<FileReader>,
+    reader: Option<crate::image_file::Request>,
     protocol: Protocol,
     data: Vec<u8>,
     start: usize,
@@ -174,7 +174,7 @@ impl ImageJob {
         let result = match &self.protocol {
             Protocol::Sixel(transparent) => crate::sixel::decode(bytes,*transparent,cancel).ok_or("EINVAL:invalid image"),
             Protocol::Inline(_) => base64(bytes,cancel).and_then(|b| bitmap::decode_with_cancel(Cursor::new(b),2048,cancel).ok()).ok_or("EINVAL:invalid image"),
-            Protocol::Apc(f) => decode_apc(f,bytes,cancel,self.reader),
+            Protocol::Apc(f) => decode_apc(f,bytes,cancel,self.reader.take().and_then(crate::image_file::Request::authorize)),
         };
         self.data = Vec::new();
         (self,result)
@@ -432,7 +432,8 @@ impl Terminal {
             }
         };
         let immediate = matches!(&protocol,Protocol::Apc(f) if matches!(value(f,"a","t"), "p"|"d"|"a"|"c"));
-        let reader = if !saved && !self.listener.replaying.load(Ordering::Relaxed) && matches!(self.image_decode,DecodeMode::Defer) { self.graphics_file } else { None };
+        let file = matches!(&protocol, Protocol::Apc(f) if matches!(value(f, "t", "d"), "f" | "t"));
+        let reader = if file && !saved && !self.listener.replaying.load(Ordering::Relaxed) && matches!(self.image_decode,DecodeMode::Defer) { self.image_file_request() } else { None };
         let job = ImageJob { reader,protocol,data,start,saved,seq,point:self.term.grid().cursor.point,screen:self.image_screen() };
         if immediate { self.finish_image(job,Err("EINVAL:no payload")); }
         else if matches!(self.image_decode,DecodeMode::Defer) { self.image_decode = DecodeMode::Pending(Box::new(job)); }

@@ -25,6 +25,7 @@ fn folder_rules_match_components_and_host_and_variable_globs_use_their_own_case(
 fn rule_priority_and_header_follow_changes_to_host_folder_and_variables() {
     let mut profile = Profile::new("local:a", "A", "a", &[]);
     profile.color = Some("#112233".into());
+    profile.scheme = Some("Aster Dark".into());
     let mut config = Config::default();
     config.terminal.header_user_vars.push("stage".into());
     config.tab_rules = vec![
@@ -55,6 +56,9 @@ fn rule_priority_and_header_follow_changes_to_host_folder_and_variables() {
     assert_eq!(app.cli_panes()[0].user_vars()["stage"], "prod");
     app.ssh_event(id, aster_proto::ssh::SshEvent::ConnectedHost("elsewhere".into()));
     assert_eq!(app.panes[&id].tab_rule.index, Some(1));
+    assert_eq!(app.pane_palette(id).background, aster_vt::Palette::DARK.background);
+    app.panes.get_mut(&id).unwrap().profile.scheme = None;
+    assert_eq!(app.pane_palette(id).background, aster_vt::Palette::LIGHT.background);
 }
 
 #[test]

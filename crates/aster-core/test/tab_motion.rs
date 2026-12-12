@@ -76,3 +76,23 @@ fn active_indicator_retargets_from_current_position_and_snaps_when_disabled() {
     assert_eq!(strip.indicator(middle), Some(tab(208.0, 100.0)));
     assert_eq!(strip.rect(1, middle), None);
 }
+
+#[test]
+fn dragged_tab_preserves_grab_point_and_only_lifts_off_the_strip() {
+    let now = Instant::now();
+    let mut strip = TabStrip::default();
+    let slot = tab(150.0, 100.0);
+    let grab = (20.0, 9.0);
+    let (lift, moving) = strip.drag_lift(Some(false), true, now);
+    assert!(!moving);
+    assert_eq!(TabStrip::drag_rect(slot, (170.0, 24.0), grab, lift), slot);
+    assert!(strip.drag_lift(Some(true), true, now).1);
+    let (half, moving) = strip.drag_lift(Some(true), true, now + crate::motion::POP / 2);
+    assert!(moving && half > 0.0 && half < 1.0);
+    let (lift, moving) = strip.drag_lift(Some(true), true, now + crate::motion::POP);
+    assert!(!moving);
+    assert_eq!(TabStrip::drag_rect(slot, (300.0, 209.0), grab, lift), Rect::new(280.0, 200.0, 100.0, 30.0));
+    assert_eq!(strip.drag_lift(Some(false), false, now), (0.0, false));
+    assert_eq!(strip.drag_lift(Some(true), false, now), (1.0, false));
+    assert_eq!(strip.drag_lift(None, true, now), (0.0, false));
+}

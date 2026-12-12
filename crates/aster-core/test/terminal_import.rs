@@ -36,3 +36,25 @@ fn closing_the_picker_discards_late_import_results() {
     assert!(app.overlay.is_none());
     assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::SaveConfig(_))));
 }
+
+#[test]
+fn shortcuts_used_by_programs_require_explicit_selection() {
+    let mut preview = Preview::default();
+    for key in ["Ctrl-C", "Ctrl-V", "Ctrl-[", "Enter", "F1", "x", "Ctrl-Shift-C", "Alt-V", "Ctrl-1"] {
+        preview.add(Change::Binding(Action::Copy, key.into()), "");
+    }
+    for (index, entry) in preview.entries.iter().enumerate() {
+        assert_eq!(entry.checked, index >= 6);
+        assert_eq!(preview.picks()[index + 1].hint.contains(t("Would take the key from programs")), index < 6);
+    }
+    preview.toggle(0);
+    let mut app = App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}));
+    app.run(Action::ImportTerminalSettings);
+    let kind = app.overlay.as_ref().unwrap().kind;
+    let OverlayKind::TerminalImport(id) = kind else { panic!() };
+    app.terminal_import_ready(id, Ok(Reply::Preview(preview)));
+    app.choose(kind, "apply".into());
+    let keys = &app.config.hotkeys[&Action::Copy.id()];
+    assert!(keys.iter().any(|key| key == "Ctrl-C"));
+    assert!(!keys.iter().any(|key| key == "Ctrl-V"));
+}

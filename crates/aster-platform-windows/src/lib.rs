@@ -2,6 +2,7 @@
 
 mod accessibility;
 mod graphics_file;
+mod power;
 mod autostart;
 mod blur;
 mod conpty;
@@ -85,6 +86,9 @@ pub(crate) fn dark_mode() -> bool {
 pub struct Windows;
 
 impl Platform for Windows {
+    const TRAY_SUPPORTED: bool = true;
+    type SleepGuard = power::Guard;
+    fn inhibit_sleep() -> Self::SleepGuard { power::Guard::acquire() }
     type Windows = Win32;
     type Renderer = D3dRenderer;
     type Text = DWriteText;
@@ -115,7 +119,7 @@ impl Platform for Windows {
         DWriteText::new()
     }
 
-    fn local_hms(epoch: u64) -> Option<[u16; 3]> {
+    fn local_datetime(epoch: u64) -> Option<[u16; 6]> {
         use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
         use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
         let ticks = epoch.checked_add(11644473600)?.checked_mul(10000000)?;
@@ -126,7 +130,7 @@ impl Platform for Windows {
             FileTimeToSystemTime(&file, &mut utc).ok()?;
             SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local).ok()?;
         }
-        Some([local.wHour, local.wMinute, local.wSecond])
+        Some([local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond])
     }
 
     fn font_faces(family: &str) -> Vec<aster_platform::FontFace> {

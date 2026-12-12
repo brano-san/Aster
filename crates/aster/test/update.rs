@@ -52,7 +52,7 @@ fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 fn full_archive() -> Vec<u8> {
-    archive(&[(BINARY, b"new build"), ("LICENSE", b"MIT"), ("README.md", b"readme")])
+    archive(&[(BINARY, b"new build"), ("LICENSE", b"MIT"), ("README.md", b"readme"), ("conpty.dll", b"api"), ("OpenConsole.exe", b"host")])
 }
 
 fn release(signature: String) -> Release {
@@ -149,7 +149,7 @@ fn install_swaps_the_binary_keeps_settings_and_the_old_copy_until_next_start() {
     assert!(!t.0.join("LICENSE").exists(), "only the program is replaced");
     assert_eq!(fs::read(t.0.join("data").join("config.toml")).unwrap(), b"[terminal]", "portable settings stay");
     remove_old(&exe);
-    assert_eq!(names(&t.0), [BINARY.to_owned(), "data".to_owned()]);
+    assert_eq!(names(&t.0), installed_names(false));
 }
 
 #[test]
@@ -273,7 +273,7 @@ fn an_elevated_update_removes_old_copies_and_leaves_the_ones_in_use_for_the_next
     assert_eq!(r, Ok(()));
     assert_eq!(scheduled, std::slice::from_ref(&in_use), "only what cannot be removed now waits for the restart");
     assert_eq!(fs::read(&exe).unwrap(), b"new build");
-    assert_eq!(names(&t.0), [BINARY.to_owned(), format!("{BINARY}.old"), "data".to_owned()]);
+    assert_eq!(names(&t.0), installed_names(true));
 }
 
 #[test]
@@ -294,4 +294,33 @@ fn a_rejected_elevated_update_neither_removes_nor_schedules_anything() {
     assert!(scheduled.is_empty());
     assert_eq!(fs::read(&leftover).unwrap(), b"older build", "nothing is cleaned before the signature is trusted");
     assert_eq!(fs::read(&exe).unwrap(), b"old build");
+}
+
+#[cfg(windows)]
+#[test]
+fn update_replaces_the_console_pair_and_cleans_old_files_with_the_executable() {
+    let dir = temp("console");
+    let exe = installed(&dir.0);
+    for name in ["conpty.dll", "OpenConsole.exe"] { fs::write(dir.0.join(name), b"previous").unwrap(); }
+    let package = archive(&[(BINARY, b"new"), ("conpty.dll", b"api"), ("OpenConsole.exe", b"host"), ("other.dll", b"unused")]);
+    unpack(&package, &exe).unwrap();
+    for (name, value) in [("conpty.dll", b"api".as_slice()), ("OpenConsole.exe", b"host")] {
+        assert_eq!(fs::read(dir.0.join(name)).unwrap(), value);
+        assert_eq!(fs::read(dir.0.join(format!("{name}.old"))).unwrap(), b"previous");
+    }
+    remove_old(&exe);
+    assert!(!dir.0.join("other.dll").exists());
+    assert!(!names(&dir.0).iter().any(|name| name.ends_with(".old")));
+    let incomplete = archive(&[(BINARY, b"newer"), ("conpty.dll", b"api2")]);
+    assert!(unpack(&incomplete, &exe).is_err());
+    assert_eq!(fs::read(exe).unwrap(), b"new");
+}
+
+fn installed_names(old: bool) -> Vec<String> {
+    let mut files = vec![BINARY.to_owned(), "data".to_owned()];
+    if old { files.push(format!("{BINARY}.old")); }
+    #[cfg(windows)]
+    files.extend(CONSOLE_FILES.map(str::to_owned));
+    files.sort();
+    files
 }

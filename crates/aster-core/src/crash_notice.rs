@@ -50,7 +50,7 @@ impl App {
 
     pub fn crash_clipboard(&mut self, result: Result<String, String>) {
         match result {
-            Ok(text) => self.push(Effect::SetClipboard(text)),
+            Ok(text) => self.push(Effect::SetClipboard(self.redact_output(text))),
             Err(error) => self.toast(error, TOAST),
         }
     }

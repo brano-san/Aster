@@ -126,3 +126,20 @@ fn pane_walks_visit_in_tree_order_and_stop_at_the_first_hit() {
     assert!(node.any_pane(|id| id == 3));
     assert!(!node.any_pane(|id| id == 4));
 }
+
+#[test]
+fn equalizing_uses_leaf_counts_across_axes_and_preserves_order() {
+    let mut node = Node::Leaf(1);
+    node.split(1, Side::Right, 2);
+    node.split(2, Side::Bottom, 3);
+    node.set_ratio(&[], 0.9);
+    node.set_ratio(&[true], 0.1);
+    assert_eq!(node.equalize(), 3);
+    let panes = node.layout(Rect::new(0.0, 0.0, 300.0, 200.0), 0.0).panes;
+    assert_eq!(panes[0], (1, Rect::new(0.0, 0.0, 100.0, 200.0)));
+    assert_eq!(panes[1], (2, Rect::new(100.0, 0.0, 200.0, 100.0)));
+    assert_eq!(panes[2], (3, Rect::new(100.0, 100.0, 200.0, 100.0)));
+    let previous = node.clone();
+    node.equalize();
+    assert_eq!(node, previous);
+}

@@ -154,3 +154,14 @@ fn osc_52_events_go_through_the_policy() {
     assert!(clipboard(&mut a).is_empty());
     assert_eq!(a.paste_confirm().unwrap().text, "hello");
 }
+
+#[test]
+fn oversized_reads_reply_with_an_empty_selection_and_original_terminator() {
+    let mut a = app_with("");
+    let pane = a.focused_pane().unwrap();
+    let generation = a.panes[&pane].generation;
+    for (selection, bell, expected) in [(b'c', false, b"\x1b]52;c;\x1b\\".as_slice()), (b'p', true, b"\x1b]52;p;\x07")] {
+        a.finish_program_read(pane, generation, selection, bell, "x".repeat(MAX_BYTES + 1));
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write {pane: id, bytes} if *id == pane && bytes == expected)));
+    }
+}

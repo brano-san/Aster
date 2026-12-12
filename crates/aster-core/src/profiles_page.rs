@@ -100,7 +100,7 @@ pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: 
     let mut members = BTreeMap::<_, Vec<_>>::new();
     for (i, p) in profiles.iter().enumerate() {
         let group = members.entry(profile_header(groups, p)).or_default();
-        if show_hidden || p.source.is_none() || !p.hidden || p.default {
+        if show_hidden || !p.hidden || p.default {
             group.push(i);
         }
     }

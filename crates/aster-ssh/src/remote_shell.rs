@@ -20,13 +20,7 @@ struct Plan {
 }
 
 fn hook(shell: &str) -> Result<(&'static str, String), Error> {
-    let (path, body) = match shell.trim().rsplit('/').next() {
-        Some("bash") => (".bashrc", include_str!("../../aster-platform/src/bash_marks.sh").split_once("__aster_command_status()").map(|(_, tail)| format!("if [[ $- == *i* && -z ${{ASTER_SHELL_INTEGRATION-}} ]]; then\nASTER_SHELL_INTEGRATION=1\n__aster_command_status(){tail}\nfi"))),
-        Some("zsh") => (".zshrc", include_str!("../../aster-platform/src/zsh_marks.sh").split_once("if [[ -o interactive ]]").map(|(_, tail)| format!("if [[ -o interactive ]]{tail}"))),
-        Some("fish") => (".config/fish/conf.d/aster.fish", Some(include_str!("../../aster-platform/src/fish_marks.fish").to_owned())),
-        _ => return Err(Error::Unsupported),
-    };
-    let body = body.ok_or(Error::MarksUnavailable)?.replace("\r\n", "\n");
+    let (path, body) = aster_proto::remote_shell::integration(shell)?;
     Ok((path, format!("{START}\n{}\n{END}\n", body.trim_end())))
 }
 

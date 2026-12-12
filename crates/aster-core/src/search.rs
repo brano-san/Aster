@@ -141,7 +141,12 @@ pub struct Request {
 
 impl Request {
     pub fn run(self, mut notify: impl FnMut(u64, Update)) {
-        aster_vt::search_index::run_scoped(&self.terminal, &self.query, self.options, &self.cancelled, self.command, |mut update| {
+        let regex = regex::Regex::new(&aster_vt::search::pattern(&self.query, self.options)).ok();
+        let matcher = |line: &str, hit: &mut dyn FnMut(std::ops::Range<usize>)| {
+            for m in regex.as_ref().unwrap().find_iter(line) { if !m.is_empty() { hit(m.range()); } }
+        };
+        let fast = regex.as_ref().filter(|r| !r.is_match("")).map(|_| &matcher as &aster_vt::search_index::LineMatcher);
+        aster_vt::search_index::run_with_lines(&self.terminal, &self.query, self.options, &self.cancelled, self.command, fast, |mut update| {
             if update == Update::Complete && self.command.is_none() {
                 let snapshot = self.terminal.lock().archive_snapshot();
                 match crate::archive_search::Hits::scan(snapshot, &self.query, self.options, &self.cancelled) {
@@ -180,7 +185,7 @@ impl App {
         let now = self.clock();
         let Some(bar) = self.search.as_mut() else { return };
         let Some(p) = self.panes.get(&bar.pane) else { return };
-        p.terminal.lock().clear_search();
+        if bar.query.is_empty() { p.terminal.lock().clear_search(); } else { p.terminal.lock().restart_search(); }
         bar.error = false;
         bar.missing = false;
         bar.current = None;

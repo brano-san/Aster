@@ -16,6 +16,7 @@ pub(crate) enum Tabs {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Control {
+    ClearQuery,
     Check(usize, usize),
     Group(bool, Header),
     Indicator(Tabs, bool),
@@ -52,6 +53,10 @@ impl Frame<'_> {
 
     pub fn check(&mut self, tab: usize, field: usize, checked: bool) -> f32 {
         self.value(Control::Check(tab, field), u8::from(checked) as f32, CHECK_IN)
+    }
+
+    pub fn clear_query(&mut self, visible: bool) -> f32 {
+        self.value(Control::ClearQuery, u8::from(visible) as f32, CHECK_IN)
     }
 
     pub fn switch(&mut self, item: usize, on: bool) -> f32 {

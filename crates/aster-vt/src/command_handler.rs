@@ -55,9 +55,9 @@ impl HandlerWithMarks<'_> {
         };
         if let Some(monitor) = &mut self.matched { monitor.dirty = true; }
         if scrolls { self.archive_scroll(self.region.start, 1); }
-        if self.detect_progress && !alt { self.progress.input(self.term, c); }
         self.marks.printed_input(self.term, c);
         self.term.input(c);
+        if self.detect_progress && !alt && !self.marks.prompt_open { self.progress.input(self.term, c); }
         if self.private {
             let grid = self.term.grid_mut();
             let point = grid.cursor.point;
@@ -205,31 +205,35 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn input(&mut self, c: char) {
-        use crate::graphemes::Clusters;
+        use crate::graphemes::{Clusters, Input};
         if !self.clusters.enabled() { self.input_cell(c); return; }
-        if let Some((point, width)) = self.clusters.continuation(self.term, c) {
-            let old = &self.term.grid()[point];
-            let wide = old.flags.contains(crate::Flags::WIDE_CHAR);
-            if wide == (width == 2) {
-                let cell = &mut self.term.grid_mut()[point];
-                cell.push_zerowidth(c);
-                if self.private { cell.flags.insert(crate::protected_output::PRIVATE); }
-            } else {
-                let mut cell = old.clone();
-                cell.push_zerowidth(c);
-                cell.flags.set(crate::Flags::WIDE_CHAR, width == 2);
-                if self.private { cell.flags.insert(crate::protected_output::PRIVATE); }
-                self.term.grid_mut().cursor.point = point;
-                self.term.grid_mut().cursor.input_needs_wrap = false;
-                self.input_cell(if width == 2 { '\u{3000}' } else { ' ' });
-                if let Some(start) = Clusters::previous(self.term) {
-                    self.term.grid_mut()[start] = cell;
-                    self.clusters.last = Some(start);
+        match self.clusters.input(self.term, c) {
+            Input::Discard => {}
+            Input::Extend(point, width) => {
+                let old = &self.term.grid()[point];
+                let wide = old.flags.contains(crate::Flags::WIDE_CHAR);
+                if wide == (width == 2) {
+                    let cell = &mut self.term.grid_mut()[point];
+                    cell.push_zerowidth(c);
+                    if self.private { cell.flags.insert(crate::protected_output::PRIVATE); }
+                } else {
+                    let mut cell = old.clone();
+                    cell.push_zerowidth(c);
+                    cell.flags.set(crate::Flags::WIDE_CHAR, width == 2);
+                    if self.private { cell.flags.insert(crate::protected_output::PRIVATE); }
+                    self.term.grid_mut().cursor.point = point;
+                    self.term.grid_mut().cursor.input_needs_wrap = false;
+                    self.input_cell(if width == 2 { '\u{3000}' } else { ' ' });
+                    if let Some(start) = Clusters::previous(self.term) {
+                        self.term.grid_mut()[start] = cell;
+                        self.clusters.last = Some(start);
+                    }
                 }
             }
-        } else {
-            self.input_cell(c);
-            self.clusters.last = Clusters::previous(self.term);
+            Input::Base => {
+                self.input_cell(c);
+                self.clusters.start(self.term);
+            }
         }
     }
 
@@ -245,7 +249,7 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn linefeed(&mut self) {
-        self.progress.boundary();
+        self.progress.clear_detected();
         let scrolls = self.at_scroll_bottom();
         self.observe_line(true);
         if scrolls { self.archive_scroll(self.region.start, 1); }
@@ -254,7 +258,7 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn newline(&mut self) {
-        self.progress.boundary();
+        self.progress.clear_detected();
         let scrolls = self.at_scroll_bottom();
         self.observe_line(true);
         if scrolls { self.archive_scroll(self.region.start, 1); }

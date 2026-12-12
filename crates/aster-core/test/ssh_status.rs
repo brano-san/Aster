@@ -117,3 +117,42 @@ fn persistent_auth_failure_waits_for_manual_enter() {
     assert!(app.task_key(crate::input::Key::Enter));
     assert!(app.take_effects().iter().any(|e| matches!(e, crate::app::Effect::Spawn { .. })));
 }
+
+#[test]
+fn native_session_success_and_manual_retries_follow_session_events() {
+    use aster_proto::ssh::SshEvent;
+    let (mut a, pane) = ssh_app(OnExit::Keep);
+    a.ssh_event(pane, SshEvent::Forwards(Vec::new()));
+    assert!(a.pane_connecting(pane));
+    a.ssh_event(pane, SshEvent::ConnectedHost("node.example".into()));
+    assert!(!a.pane_connecting(pane));
+    assert!(matches!(a.pane_ssh_status(pane), Some(Status::Connected { .. })));
+    assert_eq!(a.panes[&pane].tab_rule.ssh_host.as_deref(), Some("node.example"));
+    assert_eq!(a.ssh_label(pane, a.pane_ssh_status(pane).unwrap(), a.clock()), "Connected · node.example");
+    a.exited(pane, Some(255));
+    for n in 1..=3 {
+        assert!(matches!(a.pane_ssh_status(pane), Some(Status::Disconnected { .. })));
+        a.restart_session(pane);
+        assert_eq!(a.pane_ssh_status(pane), Some(&Status::Connecting { attempt: n }));
+        if n < 3 { a.spawn_failed(pane, "refused"); }
+    }
+    a.ssh_event(pane, SshEvent::ConnectedHost("node.example".into()));
+    let status = a.pane_ssh_status(pane).cloned();
+    assert!(matches!(status, Some(Status::Connected { .. })));
+    a.ssh_event(pane, SshEvent::Forwards(Vec::new()));
+    assert_eq!(a.pane_ssh_status(pane), status.as_ref());
+    a.restart_session(pane);
+    assert_eq!(a.pane_ssh_status(pane), Some(&Status::Connecting { attempt: 1 }));
+}
+
+#[test]
+fn native_retry_keeps_attempts_through_failures_and_manual_disconnect() {
+    let (mut a, pane) = ssh_app(OnExit::Keep);
+    a.spawn_failed(pane, "refused");
+    a.restart_session(pane);
+    a.spawn_failed(pane, "refused again");
+    a.restart_session(pane);
+    assert_eq!(a.pane_ssh_status(pane), Some(&Status::Connecting { attempt: 2 }));
+    a.run(crate::keymap::Action::DisconnectTab);
+    assert!(matches!(a.pane_ssh_status(pane), Some(Status::Disconnected { .. })));
+}

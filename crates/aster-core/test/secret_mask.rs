@@ -99,3 +99,65 @@ fn screen_updates_wrapped_neighbours_and_pem_state_after_scrolling() {
     refresh(&mut screen, &mut vt);
     assert!(screen.row(3).is_empty());
 }
+
+#[test]
+fn masked_recordings_preserve_binary_boundaries_and_verify_after_replay() {
+    let mask = Patterns::compile(&[]).0;
+    let mut raw = b"\xff TOKEN=sample\r\nok".to_vec();
+    mask.mask_bytes(&mut raw);
+    assert_eq!(raw, b"\xff TOKEN=******\r\nok");
+    let mut vt = Terminal::new(Size::new(40, 4), Options::default(), Arc::new(|_| {}));
+    assert!(vt.enable_fixture_recording());
+    vt.feed(b"TOKEN=sa");
+    vt.feed(b"mple\r\nnormal");
+    let mut fixture = vt.capture_fixture().unwrap();
+    fixture.mask_output(|data| mask.mask_bytes(data));
+    for chunking in aster_vt::fixture::Chunking::ALL {
+        let replay = fixture.verify_and_replay(chunking).unwrap();
+        assert_eq!(replay.screen_text(), "TOKEN=******\nnormal");
+    }
+}
+
+#[test]
+fn masked_urls_hide_only_sensitive_query_values() {
+    let mask = Patterns::compile(&[]).0;
+    for key in ["token", "key", "secret", "Password", "sig", "signature", "access_token"] {
+        let url = format!("https://example.test/?q=ok&{key}=sample%20data&visible=yes");
+        assert_eq!(mask.redact(&url), format!("https://example.test/?q=ok&{key}=[redacted]&visible=yes"));
+    }
+}
+
+#[test]
+fn pem_checkpoints_bound_cold_frames_reflow_alt_and_copy() {
+    let mut vt = Terminal::new(Size::new(40, 5), Options { scrollback: 20_000, ..Default::default() }, Arc::new(|_| {}));
+    vt.feed("normal line with wrapping text\r\n".repeat(6100).as_bytes());
+    vt.feed(b"-----BEGIN PRIVATE KEY-----\r\n");
+    vt.feed("YWJjZA==\r\n".repeat(260).as_bytes());
+    let patterns = Patterns::compile(&[]).0;
+    let mut screen = Screen::default();
+    let mut refresh = |v: &mut Terminal, limit: usize| {
+        VISITS.set(0);
+        let gens = v.row_generations().to_vec();
+        screen.update(v, &patterns, &gens);
+        assert!(VISITS.get() <= limit, "{} visits", VISITS.get());
+        !screen.row(0).is_empty()
+    };
+    for _ in 0..3 { refresh(&mut vt, 2000); }
+    assert!(refresh(&mut vt, 2000));
+    vt.resize(Size::new(20, 6));
+    assert!(refresh(&mut vt, 160));
+    vt.feed(b"\x1b[?1049hplain");
+    assert!(!refresh(&mut vt, 160));
+    vt.feed(b"\x1b[?1049l");
+    assert!(refresh(&mut vt, 160));
+    vt.start_selection(aster_vt::SelectionType::Simple, vt.viewport_point(0, 0), aster_vt::Side::Left);
+    vt.update_selection(vt.viewport_point(0, 5), aster_vt::Side::Right);
+    VISITS.set(0);
+    assert_eq!(patterns.selection(&vt).text(&vt).as_deref(), Some("[redacted]"));
+    assert!(VISITS.get() < 160);
+    VISITS.set(0);
+    assert_eq!(patterns.fragment(&vt, 0, 1, "WJj"), "[redacted]");
+    assert!(VISITS.get() < 160);
+    vt.clear_history();
+    refresh(&mut vt, 160);
+}

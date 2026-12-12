@@ -38,6 +38,7 @@ pub(crate) fn display() -> Option<OwnedDisplayHandle> {
 }
 
 enum Command {
+    Shortcut(Option<(Key, Mods)>, Box<dyn FnOnce(bool) + Send>),
     Open(WindowOptions),
     Close(WindowId),
     Paste(WindowId, Option<PasteTarget>),
@@ -67,8 +68,6 @@ fn primary_selection(el: &dyn ActiveEventLoop) -> Option<&dyn winit::event_loop:
 type Commands = Rc<RefCell<Vec<Command>>>;
 
 pub struct LinuxWindow {
-    shortcut: RefCell<Option<crate::global_shortcut::Shortcut>>,
-    hotkey_tx: mpsc::Sender<WindowId>,
     frame: Cell<WindowFrame>,
     id: WindowId,
     raw: Arc<dyn winit::window::Window>,
@@ -168,6 +167,15 @@ impl Window for LinuxWindow {
         self.size.get()
     }
 
+    fn set_client_size(&self, width: u32, height: u32) {
+        let _ = self.raw.request_surface_size(PhysicalSize::new(width, height).into());
+    }
+
+    fn restore_placement(&self, p: Placement) {
+        self.place((p.x, p.y, p.width, p.height));
+        self.raw.set_maximized(p.maximized);
+    }
+
     fn scale(&self) -> f32 {
         self.scale.get()
     }
@@ -181,7 +189,12 @@ impl Window for LinuxWindow {
     }
 
     fn set_cursor(&self, icon: CursorIcon) {
-        if self.cursor.replace(icon) != icon && self.edge.get().is_none() {
+        let previous = self.cursor.replace(icon);
+        if previous == icon { return; }
+        if previous == CursorIcon::Hidden || icon == CursorIcon::Hidden {
+            self.raw.set_cursor_visible(icon != CursorIcon::Hidden);
+        }
+        if icon != CursorIcon::Hidden && self.edge.get().is_none() {
             self.raw.set_cursor(cursor(icon).into());
         }
     }
@@ -366,13 +379,8 @@ impl Window for LinuxWindow {
         true
     }
 
-    fn set_global_hotkey(&self, key: Option<(Key, Mods)>) -> bool {
-        let tx = self.hotkey_tx.clone();
-        let wake = self.notification_waker.clone();
-        let id = self.id;
-        crate::global_shortcut::Shortcut::set(&mut self.shortcut.borrow_mut(), key, move || {
-            if tx.send(id).is_ok() { wake.wake(); }
-        })
+    fn set_global_hotkey(&self, key: Option<(Key, Mods)>, report: Box<dyn FnOnce(bool) + Send>) {
+        self.commands.borrow_mut().push(Command::Shortcut(key, report));
     }
 
     fn set_progress(&self, progress: Option<aster_core::app::Progress>) { crate::launcher_progress::set(self.id, progress); }
@@ -380,7 +388,7 @@ impl Window for LinuxWindow {
 
 fn cursor(icon: CursorIcon) -> WinitCursor {
     match icon {
-        CursorIcon::Default => WinitCursor::Default,
+        CursorIcon::Hidden | CursorIcon::Default => WinitCursor::Default,
         CursorIcon::Text => WinitCursor::Text,
         CursorIcon::Hand => WinitCursor::Pointer,
         CursorIcon::ResizeHorizontal => WinitCursor::EwResize,
@@ -636,7 +644,6 @@ impl WindowSystem for LinuxWindows {
             (Vec::new(), Some(WindowOptions { visible: true, ..first }))
         };
         let commands = Rc::new(RefCell::new(commands));
-        crate::global_shortcut::probe();
         let (hotkey_tx, hotkeys) = mpsc::channel();
         let (notification_tx, notification_events) = mpsc::channel();
         let (animation_tx, animation_result) = mpsc::channel();
@@ -660,9 +667,15 @@ impl WindowSystem for LinuxWindows {
             ready.store(true, Ordering::Release);
             ready_waker.wake();
         }));
-        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, hotkey_tx, hotkeys, notification_tx, notification_events, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, terminal_pastes: HashMap::new(), pastes: HashMap::new(), drags: HashMap::new(), drag_fetches: HashMap::new(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
+        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, shortcut: None, hotkey_tx, hotkeys, notification_tx, notification_events, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, terminal_pastes: HashMap::new(), pastes: HashMap::new(), drags: HashMap::new(), drag_fetches: HashMap::new(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
         self.event_loop.run_app_on_demand(&mut app).map_err(|e| PlatformError::new(-1, format!("event loop: {e}")))?;
         app.error.map_or(Ok(()), Err)
+    }
+}
+
+fn dispatch_hotkeys<T>(events: &mpsc::Receiver<()>, windows: &[T], mut activate: impl FnMut(&T)) {
+    for () in events.try_iter() {
+        if let Some(window) = windows.first() { activate(window); }
     }
 }
 
@@ -673,8 +686,9 @@ struct Node {
 }
 
 struct Loop<H> {
-    hotkey_tx: mpsc::Sender<WindowId>,
-    hotkeys: mpsc::Receiver<WindowId>,
+    shortcut: Option<crate::global_shortcut::Shortcut>,
+    hotkey_tx: mpsc::Sender<()>,
+    hotkeys: mpsc::Receiver<()>,
     handler: H,
     nodes: Vec<Node>,
     commands: Commands,
@@ -810,6 +824,13 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             for command in commands {
                 match command {
                     Command::Open(opts) => self.open(el, opts),
+                    Command::Shortcut(key, report) => {
+                        let tx = self.hotkey_tx.clone();
+                        let wake = self.notification_waker.clone();
+                        crate::global_shortcut::Shortcut::set(&mut self.shortcut, key, report, move || {
+                            if tx.send(()).is_ok() { wake.wake(); }
+                        });
+                    }
                     Command::Close(id) => self.close(id),
                     Command::TerminalClipboard(images, receive) => {
                         if let Ok(Some(id)) = el.clipboard() {
@@ -884,7 +905,8 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             .with_decorations(opts.frame == WindowFrame::System)
             .with_min_surface_size(LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1))
             .with_theme(Some(if opts.dark { Theme::Dark } else { Theme::Light }));
-        attrs = match opts.placement.filter(|p| p.width > 100 && p.height > 100) {
+        let placement = opts.placement.filter(|p| p.width > 100 && p.height > 100);
+        attrs = match placement {
             Some(p) => attrs.with_surface_size(PhysicalSize::new(p.width as u32, p.height as u32)).with_maximized(p.maximized),
             None => attrs.with_surface_size(LogicalSize::new(DEFAULT_SIZE.0, DEFAULT_SIZE.1)),
         };
@@ -923,7 +945,6 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             scale: Cell::new(raw.scale_factor() as f32),
             raw,
             commands: self.commands.clone(),
-            shortcut: Default::default(), hotkey_tx: self.hotkey_tx.clone(),
             notification_tx: self.notification_tx.clone(),
             notification_waker: self.notification_waker.clone(),
             accessibility: self.accessibility.clone(),
@@ -941,7 +962,11 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
         };
         self.nodes.push(Node { window, last_click: None, pointer: (0.0, 0.0) });
         let node = self.nodes.last().expect("node");
-        self.handler.created(&node.window);
+        match self.handler.created(&node.window, placement.is_some()) {
+            aster_core::config::StartState::Normal => {}
+            aster_core::config::StartState::Maximized => node.window.raw.set_maximized(true),
+            aster_core::config::StartState::FullScreen => node.window.raw.set_fullscreen(Some(Fullscreen::Borderless(None))),
+        }
         self.handler.event(&node.window, Event::Animations(self.system_animations));
         if node.window.accessibility_active() {
             self.handler.event(&node.window, Event::AccessibilityRefresh);
@@ -1104,9 +1129,7 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
         if self.waiting.is_some() && self.handler.background_woken() {
             self.commands.borrow_mut().extend(self.waiting.take().map(Command::Open));
         }
-        for window in self.hotkeys.try_iter() {
-            if let Some(node) = self.nodes.iter().find(|n| n.window.id == window) { self.handler.event(&node.window, Event::GlobalHotkey); }
-        }
+        dispatch_hotkeys(&self.hotkeys, &self.nodes, |node| self.handler.event(&node.window, Event::GlobalHotkey));
         for (window, event) in self.notification_events.try_iter() {
             if let Some(node) = self.nodes.iter().find(|node| node.window.id == window) {
                 self.handler.event(&node.window, event);

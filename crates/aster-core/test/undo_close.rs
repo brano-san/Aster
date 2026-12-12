@@ -76,3 +76,48 @@ fn quitting_releases_hidden_sessions_and_zero_timeout_closes_immediately() {
         assert!(!app.undo_close());
     }
 }
+
+#[test]
+fn restart_detaches_only_surviving_persistent_panes() {
+    let mut app = app();
+    app.config.terminal.persistent_sessions = true;
+    let visible = app.tabs[0].focus;
+    app.set_pane_pid(visible, 41);
+    app.set_pane_host_id(visible, Some(11));
+    app.run(Action::SplitRight);
+    let hidden = app.tabs[0].focus;
+    app.set_pane_pid(hidden, 42);
+    app.set_pane_host_id(hidden, Some(12));
+    app.close_user_pane(hidden);
+    let keep = app.restart_panes();
+    assert!(keep.contains(&visible));
+    assert!(!keep.contains(&hidden));
+    assert!(app.undo_close());
+    assert!(app.restart_panes().contains(&hidden));
+    app.close_user_tab(0);
+    assert!(app.restart_panes().is_empty());
+}
+
+#[test]
+fn undo_button_at_the_top_activates_only_on_release_inside() {
+    use crate::input::{Event, MouseButton};
+    let mut a = app();
+    a.set_viewport(900, 600, 1.0);
+    a.open_default_tab();
+    a.chrome = a.tab_chrome();
+    a.set_pane_pid(a.focused_pane().unwrap(), 42);
+    a.close_user_tab(1);
+    let (frame, button) = a.undo_toast_rect(a.clock()).unwrap();
+    assert!(frame.y <= a.chrome.content.y + 13.0);
+    assert!((frame.x + frame.w * 0.5 - 450.0).abs() <= 1.0);
+    let (x, y) = (button.x + 5.0, button.y + 5.0);
+    assert!(!a.undo_hit(frame.x + 1.0, y));
+    let down = Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 };
+    a.on_event(down.clone());
+    assert!(a.undo_pressed && a.tabs.len() == 1);
+    a.on_event(Event::MouseUp { x: 1.0, y, button: MouseButton::Left });
+    assert!(!a.undo_pressed && a.tabs.len() == 1);
+    a.on_event(down);
+    a.on_event(Event::MouseUp { x, y, button: MouseButton::Left });
+    assert_eq!(a.tabs.len(), 2);
+}

@@ -28,6 +28,8 @@ struct Slot {
 
 #[derive(Default)]
 pub(crate) struct TabStrip {
+    lift: Option<crate::motion::Tween>,
+    pub floating: Vec<aster_gfx::render::Instance>,
     bar: Option<(Rect, bool)>,
     slots: BTreeMap<u64, Slot>,
     indicator: Option<RectMotion>,
@@ -53,6 +55,19 @@ fn collapsed(r: Rect, at: f32, vertical: bool) -> Rect {
 }
 
 impl TabStrip {
+    pub fn drag_lift(&mut self, outside: Option<bool>, animate: bool, now: Instant) -> (f32, bool) {
+        let Some(outside) = outside else { self.lift = None; return (0.0, false) };
+        let lift = self.lift.get_or_insert_with(|| crate::motion::Tween::at(0.0));
+        let moving = lift.aim(u8::from(outside) as f32, animate, now, crate::motion::POP);
+        (lift.value(now, crate::motion::POP), moving)
+    }
+
+    pub fn drag_rect(bar_slot: Rect, pointer: (f32, f32), grab: (f32, f32), lift: f32) -> Rect {
+        let x = bar_slot.x + (pointer.0 - grab.0 - bar_slot.x) * lift;
+        let y = bar_slot.y + (pointer.1 - grab.1 - bar_slot.y) * lift;
+        Rect::new(x.round(), y.round(), bar_slot.w, bar_slot.h)
+    }
+
     pub fn settle(&mut self, tabs: &[(u64, Rect)], active: Option<u64>, drag: Option<(u64, f32)>, frame: StripFrame) -> bool {
         let StripFrame { bar, vertical, plus, menu, animate, now } = frame;
         let animate = animate && self.bar == Some((bar, vertical));

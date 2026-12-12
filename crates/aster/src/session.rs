@@ -143,10 +143,13 @@ impl RawOutput {
         bytes[bytes.len().saturating_sub(RAW_LIMIT)..].to_vec()
     }
 
-    pub fn save(&self, pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake) {
-        OutputFile::Raw(self.snapshot()).save(pane, downloads, terminal, wake);
+    pub fn save(&self, pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake, mask: OutputMask) {
+        let bytes = self.snapshot();
+        save_output(pane, downloads, terminal, wake, move || Ok(OutputFile::raw(bytes, mask)));
     }
 }
+
+type OutputMask = Option<Arc<aster_core::secret_mask::Patterns>>;
 
 pub enum OutputFile {
     Raw(Vec<u8>),
@@ -157,6 +160,11 @@ pub enum OutputFile {
 }
 
 impl OutputFile {
+    fn raw(mut data: Vec<u8>, mask: OutputMask) -> Self {
+        if let Some(mask) = mask { mask.mask_bytes(&mut data); }
+        Self::Raw(data)
+    }
+
     pub fn buffer(text: String, archive: aster_vt::archive::Snapshot, patterns: Option<Arc<aster_core::secret_mask::Patterns>>) -> Self {
         if archive.is_empty() && patterns.is_none() { Self::Buffer(text) } else { Self::Archived(text, archive, patterns) }
     }
@@ -230,14 +238,18 @@ fn save_output(
     }
 }
 
-pub fn export_inspection(pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, source: Shared, viewer: Shared, wake: Wake) {
-    save_output(pane, downloads, viewer, wake, move || source.lock().inspection_recording().map(OutputFile::Raw).map_err(io::Error::other));
+pub fn export_inspection(pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, source: Shared, viewer: Shared, wake: Wake, mask: OutputMask) {
+    save_output(pane, downloads, viewer, wake, move || {
+        let data = source.lock().inspection_recording().map_err(io::Error::other)?;
+        Ok(OutputFile::raw(data, mask))
+    });
 }
 
-pub fn save_fixture(pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake) {
+pub fn save_fixture(pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake, mask: OutputMask) {
     let source = terminal.clone();
     save_output(pane, downloads, terminal, wake, move || {
-        let fixture = source.lock().capture_fixture().map_err(io::Error::other)?;
+        let mut fixture = source.lock().capture_fixture().map_err(io::Error::other)?;
+        if let Some(mask) = mask { fixture.mask_output(|bytes| mask.mask_bytes(bytes)); }
         Ok(OutputFile::Fixture(fixture.to_json().map_err(io::Error::other)?))
     });
 }

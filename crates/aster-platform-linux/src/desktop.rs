@@ -92,7 +92,7 @@ pub fn exec(executable: &str, args: &[&str]) -> String {
 
 fn launcher(executable: &str, profiles: &[String]) -> String {
     let command = exec(executable, &[]);
-    let mut text = format!("[Desktop Entry]\nType=Application\nName=Aster\nExec={command}\nIcon=aster\nTerminal=false\nCategories=System;TerminalEmulator;\nStartupWMClass={APP_ID}\nX-TerminalArgExec=-e\nX-TerminalArgDir=--working-directory\nX-Aster-Managed=true\nActions=new-window;");
+    let mut text = format!("[Desktop Entry]\nType=Application\nName=Aster\nExec={command} %u\nMimeType=x-scheme-handler/aster;\nIcon=aster\nTerminal=false\nCategories=System;TerminalEmulator;\nStartupWMClass={APP_ID}\nX-TerminalArgExec=-e\nX-TerminalArgDir=--working-directory\nX-Aster-Managed=true\nActions=new-window;");
     for i in 0..profiles.len() {
         let _ = write!(text, "profile-{i};");
     }
@@ -147,9 +147,82 @@ pub fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
+const HANDLER: &str = "x-scheme-handler/aster";
+const URL_ONLY: &str = "X-Aster-UrlOnly=true";
+static URL_ENABLED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+pub fn url_scheme_registered() -> bool {
+    std::process::Command::new("xdg-mime").args(["query", "default", HANDLER]).output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "aster.desktop")
+}
+
+fn without_handler(text: &str) -> String {
+    let mut defaults = false;
+    let mut output = String::new();
+    for line in text.split_inclusive('\n') {
+        if line.starts_with('[') { defaults = line.trim() == "[Default Applications]"; }
+        if defaults {
+            if let Some((key, entries)) = line.split_once('=').filter(|(key, _)| key.trim() == HANDLER) {
+                let remaining: Vec<_> = entries.trim().split(';').filter(|v| !v.is_empty() && *v != "aster.desktop").collect();
+                if entries.trim().split(';').any(|v| v == "aster.desktop") {
+                    if !remaining.is_empty() { let _ = writeln!(output, "{key}={};", remaining.join(";")); }
+                    continue;
+                }
+            }
+        }
+        output.push_str(line);
+    }
+    output
+}
+
+fn url_launcher(path: &Path) -> io::Result<String> {
+    let command = exec(executable(path)?, &[]);
+    Ok(format!("[Desktop Entry]\nType=Application\nName=Aster\nExec={command} %u\nMimeType={HANDLER};\nNoDisplay=true\n{URL_ONLY}\n"))
+}
+
+pub fn set_url_scheme(enabled: bool) -> io::Result<()> {
+    let mut active = URL_ENABLED.lock().unwrap();
+    let data = xdg_home("XDG_DATA_HOME", ".local/share")?;
+    let entry = data.join(LAUNCHER);
+    let text = match fs::read_to_string(&entry) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let hidden = text.lines().any(|line| line == URL_ONLY);
+    let registration = data.join("aster/url-handler");
+    if !enabled && !hidden && !*active && !registration.try_exists()? { return Ok(()); }
+    if enabled {
+        if hidden || !entry.try_exists()? {
+            write(&entry, url_launcher(&std::env::current_exe()?)?.as_bytes())?;
+        } else if !text.lines().any(|line| line == "X-Aster-Managed=true" || line == "MimeType=x-scheme-handler/aster;") {
+            return Err(io::Error::new(ErrorKind::AlreadyExists, entry.display().to_string()));
+        }
+        let status = std::process::Command::new("xdg-mime").args(["default", "aster.desktop", HANDLER]).status()?;
+        if !status.success() { return Err(io::Error::other("could not register Aster links")); }
+        write(&registration, b"aster.desktop")?;
+    } else {
+        if hidden { remove(&entry)?; }
+        let preferences = xdg_home("XDG_CONFIG_HOME", ".config")?.join("mimeapps.list");
+        if preferences.try_exists()? {
+            let text = fs::read_to_string(&preferences)?;
+            let updated = without_handler(&text);
+            if updated != text {
+                if preferences.is_symlink() || fs::read_to_string(&preferences)? != text { return Err(io::Error::other("cannot safely update MIME preferences")); }
+                write(&preferences, updated.as_bytes())?;
+            }
+        }
+        remove(&registration)?;
+    }
+    *active = enabled;
+    Ok(())
+}
+
 pub fn update_launcher(data: &Path, path: &Path, profiles: &[String], install: Option<bool>) -> io::Result<bool> {
+    let active = URL_ENABLED.lock().unwrap();
     let entry = data.join(LAUNCHER);
     let managed = match fs::read_to_string(&entry) {
+        Ok(text) if text.lines().any(|line| line == URL_ONLY) => false,
         Ok(text) if text.lines().any(|line| line == "X-Aster-Managed=true") => true,
         Ok(_) if install == Some(true) => return Err(io::Error::new(ErrorKind::AlreadyExists, entry.display().to_string())),
         Ok(_) => false,
@@ -167,7 +240,7 @@ pub fn update_launcher(data: &Path, path: &Path, profiles: &[String], install: O
         for &(relative, _) in ICONS {
             remove(&data.join(relative))?;
         }
-        remove(&entry)?;
+        if *active { write(&entry, url_launcher(path)?.as_bytes())?; } else { remove(&entry)?; }
     }
     Ok(installed)
 }

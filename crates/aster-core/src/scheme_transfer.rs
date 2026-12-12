@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Default, Deserialize, Serialize)]
 struct SchemeFile {
+    #[serde(default, alias = "product", skip_serializing)]
+    source: String,
     #[serde(rename = "color-schemes", default)]
     schemes: Vec<CustomScheme>,
 }
@@ -48,17 +50,38 @@ fn stem(file: &str) -> &str {
     base.rsplit_once('.').map_or(base, |(stem, _)| stem)
 }
 
+pub(crate) fn imported_name<'a>(name: &'a str, source: &str) -> &'a str {
+    let name = name.trim();
+    let source = source.trim();
+    if source.is_empty() { return name; }
+    let mut chars = name.chars();
+    for c in source.chars().filter(|c| !c.is_whitespace()) {
+        if !chars.find(|ch| !ch.is_whitespace()).is_some_and(|ch| ch.eq_ignore_ascii_case(&c)) { return name; }
+    }
+    let rest = chars.as_str();
+    let clean = rest.trim_start_matches([' ', '-', '–', '—']);
+    if clean.is_empty() || rest == clean { name } else { clean }
+}
+
 pub(crate) fn parse_scheme_file(file: &str, text: &str) -> Result<Vec<CustomScheme>, String> {
-    if let Ok(parsed) = toml::from_str::<SchemeFile>(text) {
+    if let Ok(mut parsed) = toml::from_str::<SchemeFile>(text) {
         if !parsed.schemes.is_empty() {
             if let Some(bad) = parsed.schemes.iter().find(|scheme| scheme.palette().is_none() || scheme.name.trim().is_empty()) {
                 return Err(tf("The scheme \u{201c}{name}\u{201d} has invalid colors", &[("name", &bad.name)]));
+            }
+            let source = if parsed.source.is_empty() { stem(file) } else { &parsed.source };
+            for scheme in &mut parsed.schemes {
+                scheme.name = imported_name(&scheme.name, source).to_owned();
             }
             return Ok(parsed.schemes);
         }
     }
     if let Some(palette) = aster_vt::schemes::parse_xresources(text) {
-        let name = stem(file).trim();
+        let source = text.lines().find_map(|line| {
+            let (field, value) = line.trim().strip_prefix('!')?.split_once(':')?;
+            field.trim().eq_ignore_ascii_case("source").then_some(value)
+        }).unwrap_or_default();
+        let name = imported_name(stem(file), source);
         return Ok(vec![from_palette(if name.is_empty() { "Imported" } else { name }, &palette)]);
     }
     Err(t("Not a recognized color scheme file").to_owned())
@@ -72,7 +95,7 @@ pub(crate) fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
 }
 
 pub(crate) fn export_text(schemes: &[CustomScheme]) -> String {
-    toml::to_string_pretty(&SchemeFile { schemes: schemes.to_vec() }).unwrap_or_default()
+    toml::to_string_pretty(&SchemeFile { schemes: schemes.to_vec(), ..Default::default() }).unwrap_or_default()
 }
 
 impl App {

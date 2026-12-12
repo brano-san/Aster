@@ -894,3 +894,38 @@ fn persistent_prompt_cancellation_and_jump_cycles_end_without_retry() {
     pane.wait_for("too many jump hosts");
     assert_eq!(pane.exit(), FAILED);
 }
+
+#[test]
+fn files_only_and_refused_shell_sessions_list_files_until_closed() {
+    for explicit in [true, false] {
+        let root = temp_ssh_dir();
+        std::fs::write(root.join("found.txt"), b"file").unwrap();
+        let (port, seen) = serve_files(Some(root));
+        seen.refuse_shell.store(!explicit, std::sync::atomic::Ordering::Relaxed);
+        let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+        req.profile.files_only = Some(explicit);
+        let mut pane = Pane { conn: start(req), seen: String::new() };
+        pane.wait_for("(yes/no)? ");
+        pane.send("yes\r");
+        pane.wait_for("password: ");
+        pane.send("secret\r");
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            if let SshEvent::FilesOnly(_) = pane.conn.events.recv_deadline(deadline).unwrap() { break; }
+        }
+        assert_eq!(seen.terms.lock().unwrap().is_empty(), explicit);
+        assert!(pane.conn.exit.is_empty());
+        pane.conn.input.send(Input::Sftp(crate::sftp::Request::List { id: 2, paths: vec![String::new()] })).unwrap();
+        let response = pane.conn.files.recv_deadline(deadline).unwrap();
+        assert!(matches!(response, crate::sftp::Reply::Listing { id: 2, entries, .. } if entries.iter().any(|e| e.name == "found.txt")));
+        pane.conn.input.send(Input::Close).unwrap();
+        assert_eq!(pane.exit(), 0);
+    }
+}
+
+#[test]
+fn files_only_notice_ignores_shell_output_after_the_greeting() {
+    assert!(files_only_notice(b"\r\nOnly SFTP connections are allowed.\n"));
+    assert!(!files_only_notice(b"welcome\nSFTP only\n"));
+    assert!(!files_only_notice(b"notes on an SFTP-only account"));
+}

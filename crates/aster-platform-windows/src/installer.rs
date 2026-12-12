@@ -18,6 +18,15 @@ use crate::shell_registry::{self, Value};
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Aster";
 const ABOUT: &str = "https://github.com/brano-san/Aster";
 const BINARY: &str = "aster.exe";
+pub const CONSOLE_FILES: [&str; 2] = ["conpty.dll", "OpenConsole.exe"];
+
+#[cfg(aster_setup_console)]
+const CONSOLE: Option<[&[u8]; 2]> = Some([
+    include_bytes!(concat!(env!("OUT_DIR"), "/conpty.dll")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/OpenConsole.exe")),
+]);
+#[cfg(not(aster_setup_console))]
+const CONSOLE: Option<[&[u8]; 2]> = None;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -161,7 +170,7 @@ fn replace_executable(stage: &Path, live: &Path) -> io::Result<()> {
     if code != ERROR_ACCESS_DENIED.to_hresult() && code != ERROR_SHARING_VIOLATION.to_hresult() {
         return Err(io::Error::other(error));
     }
-    let old = live.with_extension("exe.old");
+    let old = live.with_file_name(format!("{}.old", live.file_name().unwrap().to_string_lossy()));
     fs::rename(live, &old)?;
     if let Err(error) = fs::rename(stage, live) {
         return match fs::rename(&old, live) {
@@ -171,6 +180,43 @@ fn replace_executable(stage: &Path, live: &Path) -> io::Result<()> {
     }
     let _ = fs::remove_file(old);
     Ok(())
+}
+
+fn install_payload(dir: &Path, source: &Path, console: Option<[&[u8]; 2]>) -> io::Result<()> {
+    let stage = dir.join(format!("aster-{}.tmp", std::process::id()));
+    fs::create_dir(&stage)?;
+    let mut replaced = Vec::new();
+    let result = (|| {
+        fs::copy(source, stage.join(BINARY))?;
+        if let Some(files) = console {
+            for (name, data) in CONSOLE_FILES.into_iter().zip(files) {
+                fs::write(stage.join(name), data)?;
+                let live = dir.join(name);
+                if live.try_exists()? {
+                    if !fs::symlink_metadata(&live)?.is_file() {
+                        return Err(io::Error::new(io::ErrorKind::AlreadyExists, live.display().to_string()));
+                    }
+                    fs::copy(&live, stage.join(format!("{name}.previous")))?;
+                }
+            }
+            for name in CONSOLE_FILES {
+                replace_executable(&stage.join(name), &dir.join(name))?;
+                replaced.push(name);
+            }
+        }
+        replace_executable(&stage.join(BINARY), &dir.join(BINARY))
+    })();
+    if result.is_err() {
+        for name in replaced {
+            let previous = stage.join(format!("{name}.previous"));
+            if previous.try_exists()? { replace_executable(&previous, &dir.join(name))?; }
+            else { fs::remove_file(dir.join(name))?; }
+        }
+    }
+    for name in CONSOLE_FILES { let _ = fs::remove_file(stage.join(format!("{name}.previous"))); }
+    for name in [BINARY].into_iter().chain(CONSOLE_FILES) { let _ = fs::remove_file(stage.join(name)); }
+    let _ = fs::remove_dir(stage);
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -186,8 +232,11 @@ fn install(paths: &InstallPaths, source: &Path, version: &str, shortcuts: Shortc
     if registered.exe.is_file() && !registered.contains(&paths.exe) {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, aster_core::installation::existing_installation()));
     }
-    if !registered.contains(&paths.exe) && paths.exe.try_exists()? && !paths.contains(source) {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, paths.exe.display().to_string()));
+    if !registered.contains(&paths.exe) && !paths.contains(source) {
+        for name in [BINARY].into_iter().chain(CONSOLE_FILES) {
+            let file = paths.dir.join(name);
+            if file.try_exists()? { return Err(io::Error::new(io::ErrorKind::AlreadyExists, file.display().to_string())); }
+        }
     }
     use aster_platform::Platform;
     let config = crate::Windows::config_dir();
@@ -199,10 +248,7 @@ fn install(paths: &InstallPaths, source: &Path, version: &str, shortcuts: Shortc
     crate::instance::stop_for_installation(&paths.exe, interactive.then_some(source))?;
     if !crate::shortcut::same_path(source, &paths.exe) {
         fs::create_dir_all(&paths.dir)?;
-        let stage = paths.dir.join(format!("aster-{}.exe.tmp", std::process::id()));
-        let result = fs::copy(source, &stage).and_then(|_| replace_executable(&stage, &paths.exe));
-        if result.is_err() { let _ = fs::remove_file(&stage); }
-        result?;
+        install_payload(&paths.dir, source, CONSOLE)?;
         crate::shortcut::notify(&paths.exe, SHCNE_UPDATEITEM);
     }
     shell_registry::write(UNINSTALL_KEY, &uninstall_values(paths, version, fs::metadata(&paths.exe)?.len()))?;
@@ -272,9 +318,10 @@ fn uninstall(paths: &InstallPaths, source: &Path, delete_settings: bool, close_s
     }
     let retired = paths.dir.join(format!("aster-uninstall-{}.exe", std::process::id()));
     fs::rename(&paths.exe, &retired)?;
-    let _ = fs::remove_file(paths.exe.with_extension("exe.old"));
-    for slot in 0..=8 {
-        let _ = fs::remove_file(paths.exe.with_extension(format!("exe.old{slot}")));
+    for name in CONSOLE_FILES { let _ = fs::remove_file(paths.dir.join(name)); }
+    for name in [BINARY].into_iter().chain(CONSOLE_FILES) {
+        let _ = fs::remove_file(paths.dir.join(format!("{name}.old")));
+        for slot in 0..=8 { let _ = fs::remove_file(paths.dir.join(format!("{name}.old{slot}"))); }
     }
     if let Err(error) = delete_after_exit(&retired) {
         fs::rename(&retired, &paths.exe)?;

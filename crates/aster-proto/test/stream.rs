@@ -101,3 +101,13 @@ fn conversion_precedes_timestamps_and_hex_rows_each_get_one_prefix() {
     assert!(text.contains(&format!("\r\n{prefix}00000010")));
     assert_eq!(text.matches(prefix).count(), 2);
 }
+
+#[test]
+fn protected_text_keeps_only_the_device_newline_conversion() {
+    for input in [InputMode::Readline, InputMode::ReadlineHex, InputMode::LocalEcho] {
+        let options = StreamOptions { input, newlines_out: Newlines::CrLf, ..Default::default() };
+        let mut outgoing = Outgoing::new(&options);
+        assert_eq!(outgoing.protected_input(b"private-text\r"), b"private-text\r\n");
+        assert!(!String::from_utf8_lossy(&outgoing.feed(b"\x1b[A").echo).contains("private"));
+    }
+}

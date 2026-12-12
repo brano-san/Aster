@@ -5,6 +5,8 @@ pub mod archive;
 pub mod bitmap;
 pub mod sixel;
 mod graphics;
+mod image_file;
+pub use image_file::ImageFileTransfer;
 mod image_decoder;
 mod image_animation;
 mod graphemes;
@@ -75,6 +77,10 @@ pub enum VtEvent {
 }
 
 pub type Sink = Arc<dyn Fn(VtEvent) + Send + Sync>;
+
+pub fn character_width(c: char) -> usize {
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+}
 
 #[derive(Clone)]
 pub struct Listener {
@@ -181,6 +187,7 @@ pub struct Terminal {
     user_vars: std::collections::BTreeMap<String, String>,
     context_generation: u64,
     search: Option<search::Search>,
+    search_candidates: Option<search_index::Candidates>,
     selection_from_buffer_match: bool,
     options: Options,
     listener: Listener,
@@ -192,6 +199,8 @@ pub struct Terminal {
     archive: archive::Archive,
     graphics: graphics::Graphics,
     pub graphics_file: Option<graphics::FileReader>,
+    pub image_file_transfer: ImageFileTransfer,
+    image_shell: Option<image_file::Shell>,
     row_generations: Vec<u64>,
     graphics_stream: graphics_stream::Stream,
     image_decode: graphics::DecodeMode,
@@ -222,7 +231,7 @@ impl Terminal {
     pub fn new(size: Size, options: Options, sink: Sink) -> Self {
         let cell = Arc::new(AtomicU32::new(0));
         let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default(), colors: Arc::default() };
-        Self { history_coordinates: None, term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
+        Self { history_coordinates: None, term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
     }
 
     pub fn blank_for_replay(&self, size: Size) -> Self {
@@ -231,6 +240,7 @@ impl Terminal {
         fresh.graphics.cap = self.graphics.cap;
         fresh.clusters.forced = self.clusters.forced;
         fresh.multiplexer_integration = self.multiplexer_integration;
+        fresh.image_file_transfer = self.image_file_transfer;
         fresh.cell.store(self.cell.load(Ordering::Relaxed), Ordering::Relaxed);
         fresh.cwd.clone_from(&self.cwd);
         fresh.cwd_reported = self.cwd_reported;
@@ -268,6 +278,8 @@ impl Terminal {
         fresh.output_seq = self.output_seq.wrapping_add(1);
         fresh.transport_repaints = self.transport_repaints;
         fresh.graphics_file = self.graphics_file;
+        fresh.image_file_transfer = self.image_file_transfer;
+        fresh.image_shell = self.image_shell.take();
         fresh.set_detect_progress(self.detect_progress);
         fresh.archive = std::mem::take(&mut self.archive);
         fresh.protected_output = self.protected_output.take();
@@ -300,6 +312,7 @@ impl Terminal {
         std::mem::swap(fresh.term.grid_mut(), grid);
         fresh.term.grid_mut().update_history(fresh.options.scrollback);
         fresh.multiplexer_integration = self.multiplexer_integration;
+        fresh.image_file_transfer = self.image_file_transfer;
         fresh.graphics = std::mem::take(&mut self.graphics);
         fresh.graphics.clear(true);
         fresh.marks = self.marks.new_session();
@@ -340,6 +353,11 @@ impl Terminal {
     }
 
     pub fn clear_search(&mut self) {
+        self.search_candidates = None;
+        self.restart_search();
+    }
+
+    pub fn restart_search(&mut self) {
         self.search = None;
         self.bump();
     }
@@ -504,6 +522,7 @@ impl Terminal {
     }
 
     fn feed_inner<'a>(&mut self, bytes: &'a [u8], saved: bool) -> std::borrow::Cow<'a, [u8]> {
+        self.search_candidates = None;
         self.new_output = self.display_offset() > 0 && (self.new_output || !bytes.is_empty() && !saved);
         if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(std::time::Instant::now()); }
         let diagnostic = match &mut self.protected_output {
@@ -636,6 +655,7 @@ impl Terminal {
             }
         });
         parser.advance(&mut handler, &bytes[consumed..]);
+        handler.progress.finish_chunk(handler.term);
         handler.observe_line(false);
 
     }
@@ -702,6 +722,7 @@ impl Terminal {
     }
 
     fn resize_inner(&mut self, size: Size, redraw_prompt: bool) {
+        self.search_candidates = None;
         if size != self.size {
             self.clusters.last = None;
             if let Some((epoch, _)) = &mut self.history_coordinates { *epoch += 1; }
@@ -924,7 +945,30 @@ impl Terminal {
         }
     }
 
+    pub fn clear_display(&mut self, keep_prompt: bool) {
+        self.clear_selection();
+        self.scroll(Scroll::Bottom);
+        if keep_prompt && !self.mode().contains(TermMode::ALT_SCREEN) {
+            let grid = self.term.grid();
+            let point = grid.cursor.point;
+            let mut first = point.line.0;
+            let mut last = first;
+            let end = Column(self.size.cols - 1);
+            while first > 0 && grid[Line(first - 1)][end].flags.contains(Flags::WRAPLINE) { first -= 1; }
+            while last + 1 < self.size.rows as i32 && grid[Line(last)][end].flags.contains(Flags::WRAPLINE) { last += 1; }
+            if last + 1 < self.size.rows as i32 {
+                self.feed(format!("\x1b[{};1H\x1b[J", last + 2).as_bytes());
+            }
+            if first > 0 { self.feed(format!("\x1b[{first}S\x1b[{first}T").as_bytes()); }
+            self.feed(format!("\x1b[{};{}H", point.line.0 + 1, point.column.0 + 1).as_bytes());
+        } else {
+            self.feed(b"\x1b[H\x1b[2J");
+        }
+        self.clear_history();
+    }
+
     pub fn clear_history(&mut self) {
+        self.search_candidates = None;
         if let Some((epoch, _)) = &mut self.history_coordinates { *epoch += 1; }
         self.archive.clear();
         if let Some(recording) = &mut self.recording {

@@ -9,6 +9,7 @@ pub(crate) struct OutputProgress {
     expires: Option<Instant>,
     explicit_until: Option<Instant>,
     suffix: bool,
+    detected_at: Option<crate::Point>,
 }
 
 impl OutputProgress {
@@ -23,7 +24,17 @@ impl OutputProgress {
 
     pub fn clear_detected(&mut self) {
         if self.expires.take().is_some() { self.value = None; }
+        self.detected_at = None;
         self.suffix = false;
+    }
+
+    pub fn finish_chunk(&mut self, term: &Term<Listener>) {
+        if let Some(point) = self.detected_at {
+            let grid = term.grid();
+            if grid.cursor.point.line != point.line || point.column.0 >= term.columns() || grid[point].c != '%' {
+                self.clear_detected();
+            }
+        }
     }
 
     pub fn explicit(&mut self, value: Option<Progress>, now: Instant) {
@@ -45,7 +56,8 @@ impl OutputProgress {
         let grid = term.grid();
         let cursor = &grid.cursor;
         let mut line = cursor.point.line;
-        let mut column = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
+        let mut column = (cursor.point.column.0 + usize::from(cursor.input_needs_wrap)).saturating_sub(1);
+        let point = crate::Point::new(line, Column(column));
         let mut tail = Vec::new();
         loop {
             if column == 0 {
@@ -61,6 +73,7 @@ impl OutputProgress {
         }
         tail.reverse();
         if let Some(percent) = percentage(&tail) {
+            self.detected_at = Some(point);
             self.value = Some(Progress { state: ProgressState::Normal, percent });
             self.expires = Some(now + Duration::from_secs(5));
             self.suffix = true;

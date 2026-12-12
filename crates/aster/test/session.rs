@@ -45,7 +45,7 @@ fn saving_writes_the_requested_snapshot_and_reports_the_path() {
     let vt = aster_vt::Terminal::new(aster_vt::Size::new(512, 4), Default::default(), Arc::new(|_| {}));
     let terminal = Arc::new(aster_vt::FairMutex::new(vt));
     let (tx, rx) = bounded(1);
-    raw.save(42, move || Some(downloads), terminal.clone(), Arc::new(move || tx.send(()).unwrap()));
+    raw.save(42, move || Some(downloads), terminal.clone(), Arc::new(move || tx.send(()).unwrap()), None);
     raw.append(b"later");
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let path = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
@@ -82,7 +82,7 @@ fn fixture_export_writes_a_self_contained_replay_file() {
     vt.feed(b"live");
     let terminal = Arc::new(aster_vt::FairMutex::new(vt));
     let (tx, rx) = bounded(1);
-    save_fixture(42, move || Some(downloads), terminal.clone(), Arc::new(move || tx.send(()).unwrap()));
+    save_fixture(42, move || Some(downloads), terminal.clone(), Arc::new(move || tx.send(()).unwrap()), None);
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let path = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
     assert!(path.file_name().unwrap().to_str().unwrap().starts_with("aster-fixture-42-"));

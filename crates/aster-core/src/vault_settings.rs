@@ -466,6 +466,7 @@ impl App {
     }
 
     pub(crate) fn start_type_secret(&mut self) {
+        if self.focused_pane().is_some_and(|id| self.input_blocked(id)) { return; }
         self.type_secret_request = None;
         let Some(pane) = self.focused_pane().filter(|id| self.panes.get(id).is_some_and(|p| p.exited.is_none() && !p.profile.viewer)) else { return };
         if !self.vault.configured { return self.output_notice(VaultIssue::NotConfigured.message()); }
@@ -498,7 +499,7 @@ impl App {
     pub fn accept_type_secret(&mut self, pane: crate::panes::PaneId, request: u64) -> bool {
         if self.type_secret_request != Some((pane, request)) { return false; }
         self.type_secret_request = None;
-        self.focused_pane() == Some(pane) && self.panes.get(&pane).is_some_and(|p| p.exited.is_none() && !p.profile.viewer)
+        !self.input_blocked(pane) && self.focused_pane() == Some(pane) && self.panes.get(&pane).is_some_and(|p| p.exited.is_none() && !p.profile.viewer)
     }
 
     pub fn secret_input_error(&mut self, issue: Option<VaultIssue>) {

@@ -103,13 +103,18 @@ const MIN_BAUD: u32 = 50;
 const MAX_BAUD: u32 = 4_000_000;
 
 pub fn parse(spec: &str) -> Result<Settings, String> {
+    let settings = parse_profile(spec)?;
+    if settings.port.is_empty() {
+        return Err("The serial port name is empty.".to_owned());
+    }
+    Ok(settings)
+}
+
+pub fn parse_profile(spec: &str) -> Result<Settings, String> {
     let mut parts = spec.split(',').map(str::trim);
     let head = parts.next().unwrap_or_default();
     let mut settings = Settings::default();
     let (port, baud) = split_port(head);
-    if port.is_empty() {
-        return Err("The serial port name is empty.".to_owned());
-    }
     settings.port = port.to_owned();
     if baud == Some("?") {
         settings.ask_baud = true;
@@ -269,7 +274,7 @@ impl Defaults {
         if self == &Self::default() { return None; }
         let mut options = Self::from_spec(spec).ok()?;
         options.inherit(self);
-        parse(&options.spec()).ok().map(|settings| format(&settings))
+        parse_profile(&options.spec()).ok().map(|settings| format(&settings))
     }
 
     pub fn from_spec(spec: &str) -> Result<Self, String> {

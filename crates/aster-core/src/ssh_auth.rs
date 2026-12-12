@@ -118,9 +118,16 @@ impl App {
         if !matches!(event, SshEvent::Forwards(_) | SshEvent::ConnectedHost(_)) { self.ssh_auth_paste = None; }
         let now = self.clock();
         match event {
+            SshEvent::FilesOnly(host) => {
+                self.ssh_connected(pane, host, now);
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    p.on_ssh_connect = None;
+                    p.files_only = true;
+                }
+                if self.focused_pane() == Some(pane) { self.sync_files_only(); }
+            }
             SshEvent::ConnectedHost(host) => {
-                if let Some(p) = self.panes.get_mut(&pane) { p.tab_rule.ssh_host = Some(host); }
-                self.refresh_pane_rule(pane, true);
+                self.ssh_connected(pane, host, now);
                 if let Some(command) = self.panes.get_mut(&pane).and_then(|p| p.on_ssh_connect.take()) { self.write(pane, command.into_bytes()); }
             }
             SshEvent::RemoteShell(report) => self.remote_shell_report(pane, report),

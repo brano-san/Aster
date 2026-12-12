@@ -198,7 +198,7 @@ impl App {
                 }
             }
             Action::Notify(text) => self.toast(text, TOAST),
-            Action::Clipboard(text) => self.effects.push(Effect::SetClipboard(text)),
+            Action::Clipboard(text) => self.effects.push(Effect::SetClipboard(self.redact_output(text))),
         }
     }
 }

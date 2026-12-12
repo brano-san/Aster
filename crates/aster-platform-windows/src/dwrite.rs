@@ -161,6 +161,7 @@ pub struct DWriteText {
     mono_symbol: Option<IDWriteFont>,
     fallback: Option<Fallback>,
     typography: [IDWriteTypography; 2],
+    axes: Vec<DWRITE_FONT_AXIS_VALUE>,
     formats: FxHashMap<FontStyle, IDWriteTextFormat>,
     primary: FxHashMap<(FontFamily, bool, bool), Option<DWRITE_FONT_METRICS>>,
     faces: Vec<IDWriteFontFace>,
@@ -171,6 +172,20 @@ pub struct DWriteText {
 }
 
 impl DWriteText {
+    fn typography(factory: &IDWriteFactory2, plan: &FontPlan) -> windows_core::Result<[IDWriteTypography; 2]> {
+        let make = |ligatures| -> windows_core::Result<IDWriteTypography> {
+            unsafe {
+                let typography = factory.CreateTypography()?;
+                for (tag, parameter) in plan.features_for(ligatures) {
+                    let name = DWRITE_FONT_FEATURE_TAG(u32::from_le_bytes(tag));
+                    typography.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: name, parameter })?;
+                }
+                Ok(typography)
+            }
+        };
+        Ok([make(false)?, make(true)?])
+    }
+
     pub fn new() -> Result<Self, PlatformError> {
         unsafe {
             let factory: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(err)?;
@@ -182,14 +197,7 @@ impl DWriteText {
             let default_ui = if has(w!("Segoe UI Variable Text")) { w!("Segoe UI Variable Text") } else { w!("Segoe UI") };
             let icon_family = if has(w!("Segoe Fluent Icons")) { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
             let mono_family = default_mono_family(has);
-            let typography = |parameter| -> windows_core::Result<IDWriteTypography> {
-                let typography = factory.CreateTypography()?;
-                for tag in [DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES] {
-                    typography.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: tag, parameter })?;
-                }
-                Ok(typography)
-            };
-            let typography = [typography(0).map_err(err)?, typography(1).map_err(err)?];
+            let typography = Self::typography(&factory, &FontPlan::default()).map_err(err)?;
             let collector = ComObject::new(Collector { runs: RefCell::default() });
             let renderer: IDWriteTextRenderer = collector.to_interface();
             Ok(Self {
@@ -207,6 +215,7 @@ impl DWriteText {
                 mono_symbol: None,
                 fallback: None,
                 typography,
+                axes: Vec::new(),
                 formats: FxHashMap::default(),
                 primary: FxHashMap::default(),
                 faces: Vec::new(),
@@ -404,6 +413,12 @@ impl DWriteText {
 
 impl TextBackend for DWriteText {
     fn set_terminal_plan(&mut self, plan: &FontPlan) {
+        if self.plan.features != plan.features {
+            if let Ok(typography) = Self::typography(&self.factory, plan) { self.typography = typography; }
+        }
+        self.axes = plan.variations.iter().map(|&(tag, value)| DWRITE_FONT_AXIS_VALUE {
+            axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(tag)), value,
+        }).collect();
         self.styles = std::array::from_fn(|i| self.configured_family(&plan.styles[i]));
         self.plan = plan.clone();
     }
@@ -464,6 +479,11 @@ impl TextBackend for DWriteText {
             let Ok(layout) = self.factory.CreateTextLayout(&self.wide, &format, 1.0e6, 1.0e6) else { return };
             if style.family == FontFamily::Mono {
                 let range = DWRITE_TEXT_RANGE { startPosition: 0, length: self.wide.len() as u32 };
+                if !self.axes.is_empty() {
+                    if let Ok(variable) = layout.cast::<IDWriteTextLayout4>() {
+                        let _ = variable.SetFontAxisValues(&self.axes, range);
+                    }
+                }
                 let custom = FontPlan::style_index(style.bold, style.italic).and_then(|i| self.styles[i].as_ref()).is_some();
                 if layout.SetTypography(&self.typography[style.ligatures as usize], range).is_err() || (!custom && self.apply_symbol_fallback(&layout, text).is_err()) || self.apply_ranges(&layout, text, style).is_err() {
                     return;

@@ -114,3 +114,14 @@ fn a_confirmed_window_close_keeps_the_tabs_for_the_session_file() {
     b.run(Action::CloseTab);
     assert!(b.session_snapshot().tabs.is_empty(), "closing the last tab leaves an empty session");
 }
+
+#[test]
+fn masked_last_command_output_never_copies_token_values() {
+    let mut a = app(1);
+    a.apply_setting("privacy.mask-secrets", "copies-and-exports".into());
+    let pane = a.focused_pane().unwrap();
+    a.terminal(pane).unwrap().lock().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07env\r\n\x1b]133;C\x07AUTH_TOKEN=example\r\n\x1b]133;D;0\x07");
+    a.run(Action::CopyCommandOutput);
+    let text = a.take_effects().into_iter().find_map(|e| if let Effect::SetClipboard(s) = e { Some(s) } else { None }).unwrap();
+    assert_eq!(text.trim(), "AUTH_TOKEN=[redacted]");
+}

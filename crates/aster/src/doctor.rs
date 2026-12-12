@@ -256,6 +256,17 @@ pub fn collect<P: Platform>() -> Vec<Check> {
     if let Some(path) = &log_path {
         out.push(check("config", "log", Status::Ok, path.display().to_string()));
     }
+    for profile in config.profiles.iter().filter(|p| p.ssh.is_some()) {
+        let options = aster_core::profile::effective(profile, &config).ssh_options.unwrap_or_default();
+        if options.files_only == Some(true) {
+            let conflict = options.remote_session == Some(true) || options.x11 == Some(true);
+            out.push(check("ssh", format!("{}: SFTP", profile.name), if conflict { Status::Warn } else { Status::Ok },
+                if conflict { "shell session and X11 settings are ignored in files-only mode" } else { "files only, native connection" }));
+        }
+    }
+    if config.builtin_profiles.show && config.builtin_profiles.containers {
+        out.push(check("profiles", "containers", Status::Ok, if crate::containers::available() { "runtime on PATH" } else { "no runtime on PATH" }));
+    }
     let remote_sessions = config.profiles.iter().any(|p| p.ssh_options.as_ref().and_then(|o| o.remote_session) == Some(true));
     let control = config.terminal.multiplexer_integration;
     out.push(check("terminal","multiplexer control mode",if !control && remote_sessions { Status::Warn } else { Status::Ok },
@@ -263,6 +274,12 @@ pub fn collect<P: Platform>() -> Vec<Check> {
     #[cfg(windows)]
     out.push(check("rendering", "local console images", Status::Ok, "System ConPTY filters Sixel and APC in local console sessions. SSH, Telnet, TCP and serial sessions receive both protocols directly."));
     out.push(check("rendering", "terminal images", Status::Ok, format!("{} · {} MiB per pane",if config.terminal.images { "on" } else { "off" },config.terminal.images_memory_mb)));
+    let (status, policy) = match config.terminal.image_file_transfer {
+        aster_vt::ImageFileTransfer::Off => (Status::Ok, "off"),
+        aster_vt::ImageFileTransfer::LocalProgramsOnly => (Status::Ok, "local programs only"),
+        aster_vt::ImageFileTransfer::Always => (Status::Warn, "always, remote programs may request local files"),
+    };
+    out.push(check("rendering", "image file access", status, policy));
     out.push(check("rendering", "software rendering setting", Status::Ok, if config.appearance.software_rendering { "on" } else { "off" }));
     out.push(renderer_check(log.as_deref()));
     let terminal = if cfg!(windows) { "ConPTY" } else { "pseudo terminal (openpty)" };
@@ -270,6 +287,9 @@ pub fn collect<P: Platform>() -> Vec<Check> {
     out.push(check("terminal", "persistent sessions", Status::Ok, if config.terminal.persistent_sessions { "on, shells keep running in the background host" } else { "off" }));
     let shells = P::shells();
     out.push(check("terminal", "shell integration", Status::Ok, if config.terminal.shell_integration { "on" } else { "off" }));
+    out.push(check("terminal", "nested integration offers", Status::Ok, if config.terminal.offer_nested_integration {
+        format!("on, requires prompt marks, {} excluded hosts", config.terminal.nested_integration_exclusions.len())
+    } else { "off".into() }));
     out.extend(shell_checks(&shells, &config));
     if cfg!(windows) {
         let distributions: Vec<_> = shells.iter().filter(|profile| profile.id.starts_with("local:wsl")).map(|profile| profile.name.clone()).collect();
@@ -279,6 +299,18 @@ pub fn collect<P: Platform>() -> Vec<Check> {
             check("wsl", "distributions", Status::Ok, distributions.join(", "))
         });
     }
+    let lines = config.mouse.wheel_lines();
+    let window = config.window;
+    #[cfg(target_os = "linux")]
+    if config.system.url_scheme {
+        let registered = P::url_scheme_registered();
+        out.push(check("system", "Aster links", if registered { Status::Ok } else { Status::Warn }, if registered { "registered" } else { "URL handler unavailable" }));
+    }
+    out.push(check("power", "prevent idle sleep", Status::Ok, if config.power.keep_awake_commands { "transfers and marked commands" } else { "transfers" }));
+    out.push(check("window", "initial grid", if window.columns > 1000 || window.rows > 500 { Status::Warn } else { Status::Ok },
+        format!("{} × {}, {:?}, remember geometry: {}", window.columns, window.rows, window.start_state, window.remember_geometry)));
+    out.push(check("input", "wheel lines", if lines == config.mouse.wheel_lines { Status::Ok } else { Status::Warn },
+        format!("{} configured, {lines} effective (1–20)", config.mouse.wheel_lines)));
     for (name, table) in &config.key_tables {
         let invalid: Vec<_> = table.invalid().collect();
         out.push(check("input", "key table", if invalid.is_empty() { Status::Ok } else { Status::Warn },
@@ -286,6 +318,11 @@ pub fn collect<P: Platform>() -> Vec<Check> {
     }
     out.push(font_check(&config, &P::font_families(true)));
     let terminal = &config.terminal;
+    for tag in config.font.invalid_tags() {
+        out.push(check("fonts", "OpenType", Status::Warn, format!("invalid tag or axis coordinate: {tag:?}")));
+    }
+    let opacity = config.font.faint_opacity;
+    out.push(check("fonts", "faint opacity", if (0.2..=1.0).contains(&opacity) { Status::Ok } else { Status::Warn }, format!("{opacity} (0.2–1.0)")));
     let families = P::font_families(false);
     for (label, family) in [("bold family", &terminal.font_bold), ("italic family", &terminal.font_italic), ("bold italic family", &terminal.font_bold_italic)] {
         if !family.is_empty() {

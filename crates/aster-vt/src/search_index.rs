@@ -10,6 +10,14 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Update { Visible, Progress, Complete, Invalid, Changed }
 
+pub type LineMatcher<'a> = dyn Fn(&str, &mut dyn FnMut(std::ops::Range<usize>)) + 'a;
+
+pub(crate) struct Candidates {
+    query: String,
+    options: SearchOptions,
+    rows: Vec<i64>,
+}
+
 #[derive(PartialEq)]
 struct Version(Option<u64>, Size);
 
@@ -29,6 +37,60 @@ struct Scanner<'a> {
 
 impl Scanner<'_> {
     fn stopped(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
+
+    fn scan_lines(&self, range: std::ops::RangeInclusive<i64>, query: &str, options: SearchOptions, matcher: &LineMatcher) -> bool {
+        let cols = self.version.1.cols;
+        let chunk = (8192 / cols).clamp(1, 128);
+        let end = *range.end();
+        let (seq, previous) = {
+            let mut term = self.terminal.lock();
+            if self.stopped() || Version::of(&term) != self.version { return false; }
+            (term.output_seq(), term.search_candidates.take())
+        };
+        let mut lines: Box<dyn Iterator<Item = i64>> = match previous {
+            Some(c) if c.options == options && query.starts_with(&c.query) => Box::new(c.rows.into_iter()),
+            _ => Box::new(range),
+        };
+        let mut spans = Vec::new();
+        let mut rows = Vec::new();
+        let mut bytes = Vec::with_capacity(chunk * cols);
+        let mut batch = Vec::with_capacity(chunk);
+        loop {
+            batch.clear();
+            batch.extend(lines.by_ref().take(chunk));
+            if batch.is_empty() { break; }
+            bytes.clear();
+            {
+                let term = self.terminal.lock();
+                if self.stopped() || Version::of(&term) != self.version || term.output_seq() != seq { return false; }
+                for &line in &batch {
+                    if line < -(term.history() as i64) { return false; }
+                    let row = &term.term.grid()[Line(line as i32)];
+                    if row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) { return false; }
+                    for col in 0..cols {
+                        let c = row[Column(col)].c;
+                        if !c.is_ascii() { return false; }
+                        bytes.push(c as u8);
+                    }
+                }
+            }
+            for (&line, text) in batch.iter().zip(bytes.chunks_exact(cols)) {
+                let before = spans.len();
+                matcher(std::str::from_utf8(text).unwrap(), &mut |m| {
+                    if !m.is_empty() && m.end <= cols { spans.push(Span { start: (line, m.start), end: (line, m.end - 1) }); }
+                });
+                if spans.len() != before && !options.regex && !options.whole_word { rows.push(line); }
+            }
+        }
+        let mut term = self.terminal.lock();
+        if self.stopped() || Version::of(&term) != self.version || term.output_seq() != seq { return false; }
+        let Some(search) = term.search.as_mut().filter(|s| s.building) else { return false };
+        search.add_chunk(spans, end, false, 0);
+        if !options.regex && !options.whole_word {
+            term.search_candidates = Some(Candidates { query: query.to_owned(), options, rows });
+        }
+        true
+    }
 
     fn scan(&mut self, start: i64, end: i64, preview: bool, update: &mut impl FnMut(Update)) -> bool {
         let cols = self.version.1.cols;
@@ -101,7 +163,11 @@ pub fn run(terminal: &FairMutex<Terminal>, query: &str, options: SearchOptions, 
     run_scoped(terminal, query, options, cancelled, None, update);
 }
 
-pub fn run_scoped(terminal: &FairMutex<Terminal>, query: &str, options: SearchOptions, cancelled: &AtomicBool, command: Option<u64>, mut update: impl FnMut(Update)) {
+pub fn run_scoped(terminal: &FairMutex<Terminal>, query: &str, options: SearchOptions, cancelled: &AtomicBool, command: Option<u64>, update: impl FnMut(Update)) {
+    run_with_lines(terminal, query, options, cancelled, command, None, update);
+}
+
+pub fn run_with_lines(terminal: &FairMutex<Terminal>, query: &str, options: SearchOptions, cancelled: &AtomicBool, command: Option<u64>, matcher: Option<&LineMatcher>, mut update: impl FnMut(Update)) {
     if cancelled.load(Ordering::Acquire) { return; }
     let Ok(regex) = compile(query, options) else { update(Update::Invalid); return };
     let (version, offset, history, listener, scope) = {
@@ -131,7 +197,8 @@ pub fn run_scoped(terminal: &FairMutex<Terminal>, query: &str, options: SearchOp
             scan.indexed_top = term.search.as_ref().map_or(0, |search| search.scrolled);
             if command.is_none() { scan.indexed_top + bottom } else { to }
         };
-        if scan.scan(from, end, false, &mut update) {
+        let quick = command.is_none() && scan.indexed_top == 0 && matcher.is_some_and(|m| scan.scan_lines(from..=end, query, options, m));
+        if quick || scan.scan(from, end, false, &mut update) {
             let mut term = terminal.lock();
             if cancelled.load(Ordering::Acquire) { return; }
             if Version::of(&term) == scan.version {

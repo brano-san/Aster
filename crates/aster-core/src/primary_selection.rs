@@ -143,9 +143,10 @@ impl App {
 
     pub(crate) fn primary_field_down(&mut self, x: f32, y: f32, button: MouseButton, clicks: u8) -> bool {
         self.primary.cancel_request();
-        if !self.primary.enabled || !matches!(button, MouseButton::Left | MouseButton::Middle) { return false; }
+        if button != MouseButton::Left && !(self.primary.enabled && button == MouseButton::Middle) { return false; }
         let hit = self.primary.layout.borrow().iter().rev().find(|l| l.bounds.contains(x, y)).map(|l| (l.field, l.offset(x), l.text.clone()));
         let Some((field, at, text)) = hit else { self.primary.reset_field(); return false };
+        if !self.primary.enabled && !matches!(field, Field::FilePrompt(_)) { return false; }
         if self.active_field() != Some((field, text.as_str())) {
             self.primary.reset_field();
             if !self.focus_clicked_field(field, x, y) || self.active_field() != Some((field, text.as_str())) { return false; }
@@ -212,9 +213,10 @@ impl App {
     }
 
     fn publish_field(&mut self) {
+        if !self.primary.enabled { return; }
         if let Some(s) = &self.primary.selection {
             if self.selection_valid(s.field) && !s.range().is_empty() {
-                self.push(Effect::SetPrimarySelection(s.text[s.range()].to_owned()));
+                self.push(Effect::SetPrimarySelection(self.redact_output(s.text[s.range()].to_owned())));
             }
         }
     }
@@ -226,13 +228,15 @@ impl App {
     }
 
     pub(crate) fn primary_field_key(&mut self, key: Key, mods: Mods) -> bool {
-        if !self.primary.enabled || mods.alt || mods.meta { return false; }
+        if mods.alt || mods.meta { return false; }
         let Some((field, text)) = self.active_field() else { return false };
+        let prompt = matches!(field, Field::FilePrompt(_));
+        if !self.primary.enabled && !prompt { return false; }
         let positions = self.primary.positions(field, text);
         let (mut anchor, mut cursor) = positions.unwrap_or((text.len(), text.len()));
         match key {
             Key::Char('A') if mods.ctrl => { anchor = 0; cursor = text.len(); }
-            Key::Left | Key::Right | Key::Home | Key::End if mods.shift || positions.is_some() && !mods.ctrl => {
+            Key::Left | Key::Right | Key::Home | Key::End if mods.shift || (prompt || positions.is_some()) && !mods.ctrl => {
                 cursor = match key {
                     Key::Home => 0,
                     Key::End => text.len(),
@@ -245,7 +249,7 @@ impl App {
             }
             Key::Char('C' | 'X') if mods.ctrl && anchor != cursor => {
                 let selected = text[anchor.min(cursor)..anchor.max(cursor)].to_owned();
-                self.push(Effect::SetClipboard(selected));
+                self.push(Effect::SetClipboard(self.redact_output(selected)));
                 self.swallow_control = true;
                 if key == Key::Char('X') { self.replace_field_selection(""); }
                 return true;

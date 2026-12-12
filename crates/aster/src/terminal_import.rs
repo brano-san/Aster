@@ -27,7 +27,10 @@ pub fn read<P: aster_platform::Platform>(request: Request) -> Result<Reply, Stri
     let mut text = String::new();
     std::fs::File::open(&path).and_then(|f| f.take(LIMIT + 1).read_to_string(&mut text)).map_err(|e| e.to_string())?;
     if text.len() as u64 > LIMIT { return Err(aster_core::terminal_import::file_error()); }
-    parse(path.file_stem().and_then(|s| s.to_str()).unwrap_or(""), &text).map(Reply::Preview)
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let package = path.parent().filter(|dir| dir.ends_with("LocalState")).and_then(Path::parent)
+        .and_then(Path::file_name).and_then(|s| s.to_str()).and_then(|s| s.split('_').next()).and_then(|s| s.rsplit('.').next());
+    parse(package.unwrap_or(stem), &text).map(Reply::Preview)
 }
 
 fn discover(root: &Path) -> Vec<PathBuf> {
@@ -80,11 +83,17 @@ fn parse(name: &str, text: &str) -> Result<Preview, String> {
     if text.starts_with(['/', '{']) {
         let root: Value = serde_json::from_str(&json_source(text)?).map_err(|e| e.to_string())?;
         if !["profiles","schemes","actions","keybindings"].iter().any(|k| root.get(k).is_some()) { return Err(aster_core::terminal_import::format_error()); }
-        parse_json(&mut preview, &root);
+        parse_json(&mut preview, &root)?;
+        let source = root["product"].as_str().or_else(|| root["source"].as_str()).unwrap_or(name);
+        aster_core::terminal_import::normalize_scheme_names(&mut preview, source);
     } else {
         let document: toml::Table = toml::from_str(text).map_err(|e| e.message().to_owned())?;
         if !["font","colors","window","terminal","keyboard"].iter().any(|k| document.contains_key(*k)) { return Err(aster_core::terminal_import::format_error()); }
-        parse_toml(&mut preview, name, &serde_json::to_value(document).map_err(|e| e.to_string())?);
+        let root = serde_json::to_value(document).map_err(|e| e.to_string())?;
+        parse_toml(&mut preview, name, &root);
+        if let Some(source) = root["product"].as_str().or_else(|| root["source"].as_str()) {
+            aster_core::terminal_import::normalize_scheme_names(&mut preview, source);
+        }
     }
     preview.skipped.sort();
     preview.skipped.dedup();
@@ -190,8 +199,29 @@ fn bind(p: &mut Preview, path: &str, command: Option<Action>, key: &str) {
     } else { p.skipped.push(path.into()); }
 }
 
-fn parse_json(p: &mut Preview, root: &Value) {
-    unknown(p, "", root, &["profiles","schemes","actions","keybindings"]);
+fn expand_variables(mut text: &str, env: &std::collections::BTreeMap<String, String>, skipped: &mut Vec<String>, remaining: &mut usize) -> Result<String, String> {
+    let mut result = String::new();
+    while let Some((before, tail)) = text.split_once('%') {
+        let Some((name, rest)) = tail.split_once('%') else { break };
+        result.push_str(before);
+        if let Some(value) = env.get(&name.to_uppercase()) {
+            *remaining = remaining.checked_sub(value.len()).ok_or_else(aster_core::terminal_import::file_error)?;
+            result.push_str(value);
+        } else {
+            let literal = format!("%{name}%");
+            result.push_str(&literal);
+            if !name.is_empty() { skipped.push(literal); }
+        }
+        text = rest;
+    }
+    result.push_str(text);
+    Ok(result)
+}
+
+fn parse_json(p: &mut Preview, root: &Value) -> Result<(), String> {
+    let env = std::env::vars_os().filter_map(|(name, value)| Some((name.to_str()?.to_uppercase(), value.into_string().ok()?))).collect();
+    let mut remaining = 4 * 1024 * 1024;
+    unknown(p, "", root, &["profiles","schemes","actions","keybindings","product","source"]);
     let profiles = &root["profiles"];
     unknown(p, "profiles", profiles, &["list","defaults"]);
     let defaults = &profiles["defaults"];
@@ -203,10 +233,13 @@ fn parse_json(p: &mut Preview, root: &Value) {
         let Some(name) = string(v, "name") else { p.skipped.push(path); continue };
         font(p, &v["font"], &format!("{path}.font"), &name, true);
         let field = |key| string(v, key).or_else(|| string(defaults, key));
-        let words = field("commandline").map(|s| words(&s)).unwrap_or_default();
+        let mut expanded = |key| field(key).map(|s| expand_variables(&s, &env, &mut p.skipped, &mut remaining)).transpose();
+        let words = expanded("commandline")?.map(|s| words(&s)).unwrap_or_default();
         let Some((command,args)) = words.split_first().filter(|(cmd, _)| !cmd.is_empty()) else { p.skipped.push(path); continue };
-        p.add(Change::Profile(Box::new(Profile { name, command: command.clone(), args: args.to_vec(), cwd: field("startingDirectory"),
-            icon: field("icon"), scheme: field("colorScheme"), hidden: v.get("hidden").or(defaults.get("hidden")).and_then(Value::as_bool).unwrap_or(false), ..Default::default() })), "");
+        let cwd = expanded("startingDirectory")?;
+        let icon = expanded("icon")?;
+        p.add(Change::Profile(Box::new(Profile { name, command: command.clone(), args: args.to_vec(), cwd,
+            icon, scheme: field("colorScheme"), hidden: v.get("hidden").or(defaults.get("hidden")).and_then(Value::as_bool).unwrap_or(false), ..Default::default() })), "");
     }
     let names = ["black","red","green","yellow","blue","purple","cyan","white","brightBlack","brightRed","brightGreen","brightYellow","brightBlue","brightPurple","brightCyan","brightWhite"];
     for (i, v) in array(p, "schemes", &root["schemes"]).iter().enumerate() {
@@ -240,10 +273,11 @@ fn parse_json(p: &mut Preview, root: &Value) {
             else { p.skipped.push(path); }
         }
     }
+    Ok(())
 }
 
 fn parse_toml(p: &mut Preview, name: &str, root: &Value) {
-    unknown(p,"",root,&["font","colors","window","terminal","keyboard"]);
+    unknown(p,"",root,&["font","colors","window","terminal","keyboard","product","source"]);
     font(p,&root["font"],"font","",false);
     let colors = &root["colors"];
     if colors.is_object() {

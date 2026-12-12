@@ -263,6 +263,7 @@ dependencies = [
 name = "aster-proto"
 version = "0.16.0"
 dependencies = [
+ "aster-vt",
  "regex",
  "serde",
 ]

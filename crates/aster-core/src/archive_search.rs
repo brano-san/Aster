@@ -13,12 +13,18 @@ impl Hits {
         let mut hits = Self { snapshot: Arc::new(snapshot), ..Default::default() };
         if hits.snapshot.is_empty() { return Ok(hits); }
         let regex = regex::Regex::new(&aster_vt::search::pattern(query, options)).map_err(io::Error::other)?;
-        for (i, bytes) in BufReader::new(hits.snapshot.reader()).split(b'\n').enumerate() {
-            if cancel.load(Ordering::Acquire) { break; }
-            let bytes = bytes?;
+        let mut reader = BufReader::new(hits.snapshot.reader());
+        let mut bytes = Vec::new();
+        let mut i = 0;
+        while !cancel.load(Ordering::Acquire) {
+            bytes.clear();
+            if reader.read_until(b'\n', &mut bytes)? == 0 { break; }
+            if bytes.last() == Some(&b'\n') { bytes.pop(); }
             let n = regex.find_iter(&String::from_utf8_lossy(&bytes)).filter(|m| !m.is_empty()).count();
             if n > 0 { hits.count += n; hits.lines.push((hits.count, i)); }
+            i += 1;
         }
+        drop(reader);
         Ok(hits)
     }
 

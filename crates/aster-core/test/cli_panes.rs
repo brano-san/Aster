@@ -59,3 +59,16 @@ fn pane_json_and_splits_use_stable_ids_and_preserve_explicit_arguments() {
     assert!(a.cli_focus(pane));
     assert_eq!(a.cli_focused_id(), Some(pane));
 }
+
+#[test]
+fn masked_cli_tail_preserves_private_key_context() {
+    let mut config = Config::default();
+    config.privacy.mask_secrets = crate::config::MaskSecrets::CopiesAndExports;
+    let mut app = App::new(config, vec![Profile::new("one", "One", "shell", &[])], true, None, Arc::new(|| {}));
+    app.open_default_tab();
+    let pane = app.cli_panes().pop().unwrap();
+    pane.terminal.lock().feed(b"TOKEN=sample\r\n-----BEGIN PRIVATE KEY-----\r\nYWJjZA==");
+    assert_eq!(pane.text(Some(1)), "[redacted]");
+    assert_eq!(pane.raw_text(Some(1)), "YWJjZA==");
+    assert!(pane.text(None).contains("TOKEN=[redacted]"));
+}

@@ -53,10 +53,13 @@ pub fn verify(bytes: &[u8], signature: &str, public_key: &str) -> Result<(), Str
 }
 
 #[cfg(windows)]
-pub fn binary(archive: &[u8]) -> Result<Vec<u8>, String> {
+use aster_platform_windows::installer::CONSOLE_FILES;
+
+#[cfg(windows)]
+fn package_file(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut zip = zip::ZipArchive::new(io::Cursor::new(archive)).map_err(|e| e.to_string())?;
-    let index = (0..zip.len()).find(|&i| zip.by_index(i).is_ok_and(|f| f.is_file() && f.name().rsplit(['/', '\\']).next() == Some(BINARY))).ok_or_else(|| error_missing(BINARY))?;
+    let index = (0..zip.len()).find(|&i| zip.by_index(i).is_ok_and(|f| f.is_file() && f.name().rsplit(['/', '\\']).next() == Some(name))).ok_or_else(|| error_missing(name))?;
     let mut file = zip.by_index(index).map_err(|e| e.to_string())?;
     let mut bytes = Vec::with_capacity(file.size() as usize);
     file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -102,7 +105,10 @@ fn old_slot(live: &Path) -> PathBuf {
 }
 
 fn old_files(exe: &Path) -> Vec<PathBuf> {
-    (0..=OLD_SLOTS).map(|k| old_name(exe, k)).collect()
+    let paths = std::iter::once(exe.to_owned());
+    #[cfg(windows)]
+    let paths = paths.chain(CONSOLE_FILES.map(|name| exe.with_file_name(name)));
+    paths.flat_map(|path| (0..=OLD_SLOTS).map(move |k| old_name(&path, k))).collect()
 }
 
 pub fn remove_old(exe: &Path) {
@@ -178,7 +184,17 @@ pub type Elevate<'a> = &'a mut dyn FnMut(&[u8], &str) -> Result<bool, String>;
 fn unpack(archive: &[u8], exe: &Path) -> Result<(), String> {
     let dir = exe.parent().unwrap_or(Path::new("."));
     let name = exe.file_name().map_or_else(|| BINARY.to_owned(), |n| n.to_string_lossy().into_owned());
-    swap(dir, &[(name, binary(archive)?)])
+    #[cfg(windows)]
+    let executable = package_file(archive, BINARY)?;
+    #[cfg(windows)]
+    let files = [
+        (CONSOLE_FILES[0].to_owned(), package_file(archive, CONSOLE_FILES[0])?),
+        (CONSOLE_FILES[1].to_owned(), package_file(archive, CONSOLE_FILES[1])?),
+        (name, executable),
+    ];
+    #[cfg(not(windows))]
+    let files = [(name, binary(archive)?)];
+    swap(dir, &files)
 }
 
 pub fn install(release: &Release, exe: &Path, public_key: &str, download: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>, installing: &mut dyn FnMut(), elevate: Option<Elevate>) -> Result<(), Failure> {

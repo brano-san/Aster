@@ -17,7 +17,7 @@ fn decimal_percentages_respect_word_boundaries_and_range() {
 #[test]
 fn expiry_explicit_reports_prompt_and_alternate_screen_control_progress() {
     let mut t = Terminal::new(Size::new(20, 3), Options::default(), Arc::new(|_| {}));
-    t.feed(b"20%\r\n");
+    t.feed(b"20%\r");
     let due = t.progress_deadline().unwrap();
     assert!(!t.expire_progress(due - Duration::from_millis(1)));
     assert!(t.expire_progress(due));
@@ -35,4 +35,28 @@ fn expiry_explicit_reports_prompt_and_alternate_screen_control_progress() {
     assert_eq!(t.progress(), None);
     t.feed(b"\x1b]9;4;1;20\x07");
     assert_eq!(t.progress().unwrap().percent, 20);
+}
+
+#[test]
+fn prompt_echo_never_reports_progress_before_command_output() {
+    let mut t = Terminal::new(Size::new(32, 3), Options::default(), Arc::new(|_| {}));
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo 50%");
+    assert_eq!(t.progress(), None);
+    t.feed(b"\r\n\x1b]133;C\x07download 40%\rdownload 65%");
+    assert_eq!(t.progress().unwrap().percent, 65);
+    t.feed(b"\rdownload 89%\r");
+    assert_eq!(t.progress().unwrap().percent, 89);
+}
+
+#[test]
+fn percentages_above_the_final_cursor_row_do_not_count() {
+    let mut t = Terminal::new(Size::new(32, 3), Options::default(), Arc::new(|_| {}));
+    t.feed(b"filesystems\r\nvol1 55% /\r\nvol2 78% /data\r\n");
+    assert_eq!(t.progress(), None);
+    t.feed(b"done 75%\x1b[1A");
+    assert_eq!(t.progress(), None);
+    t.feed(b"\r20%");
+    assert_eq!(t.progress().unwrap().percent, 20);
+    t.feed(b"\r\n");
+    assert_eq!(t.progress(), None);
 }

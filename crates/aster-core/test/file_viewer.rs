@@ -25,7 +25,7 @@ fn fenced_blocks_classify_shell_languages_and_exclude_delimiter_newlines() {
     assert!(!shell_block(""));
     let Document::Text(doc) = Document::from_text("~~~SH demo\r\necho one\r\necho two\r\n~~~".into(), true) else { panic!() };
     assert_eq!(doc.line(0), Some((Style::Fence(0), "SH")));
-    assert_eq!(&doc.text[doc.blocks[0].clone()], "echo one\r\necho two");
+    assert_eq!(&doc.text[doc.blocks[0].range.clone()], "echo one\r\necho two");
 }
 
 #[test]
@@ -51,4 +51,50 @@ fn block_actions_prefer_the_origin_and_check_the_session_at_confirmation() {
     assert_eq!(app.panes[&first].queued, b"echo one");
     app.panes.get_mut(&first).unwrap().exited = Some(None);
     assert_eq!(app.block_target(Some(first)), Some(second));
+}
+
+#[test]
+fn console_snippets_strip_prompts_and_name_the_destination() {
+    let profile = crate::profile::Profile::new("local:a","Destination","shell",&[]);
+    let mut app = App::new(Default::default(), vec![profile], true, None, Arc::new(|| {}));
+    app.open_default_tab();
+    let target = app.focused_pane().unwrap();
+    let doc = Arc::new(Document::from_text("~~~console\n$ one\noutput\n# two\n> three\nPS C:\\work> four\nresult\n~~~".into(), true));
+    app.file_view_from(Source::Local("test.md".into()), Ok(doc), None, None, Some(target));
+    let viewer = app.focused_pane().unwrap();
+    app.use_code_block(viewer, 0, BlockAction::Run);
+    let confirm = app.paste_confirm.as_ref().unwrap();
+    assert_eq!(confirm.lines().collect::<Vec<_>>(), ["one", "two", "three", "four"]);
+    assert!(confirm.title().contains("Destination"));
+    app.panes[&target].terminal.lock().feed(b"\x1b]133;C\x07");
+    app.paste_key(Key::Right);
+    app.paste_key(Key::Enter);
+    assert!(app.panes[&target].queued.is_empty());
+}
+
+#[test]
+fn block_insert_and_run_reject_private_busy_and_alternate_targets() {
+    for state in [0, 1, 2, 3] {
+        let profile = crate::profile::Profile::new("local:a","Target","shell",&[]);
+        let mut app = App::new(Default::default(), vec![profile], true, None, Arc::new(|| {}));
+        app.open_default_tab();
+        let target = app.focused_pane().unwrap();
+        let doc = Arc::new(Document::from_text("~~~sh\none\n~~~".into(), true));
+        app.file_view_from(Source::Local("test.md".into()), Ok(doc), None, None, Some(target));
+        let viewer = app.focused_pane().unwrap();
+        {
+            let mut vt = app.panes[&target].terminal.lock();
+            match state {
+                0 => vt.feed(b"\x1b[?1049h"),
+                1 => vt.feed(b"\x1b]133;C\x07"),
+                2 => vt.protect_input(b"test"),
+                _ => vt.feed(b"Password: "),
+            }
+        }
+        app.use_code_block(viewer, 0, BlockAction::Run);
+        assert!(app.paste_confirm.is_none());
+        app.use_code_block(viewer, 0, BlockAction::Insert);
+        assert!(app.panes[&target].queued.is_empty());
+        assert_eq!(app.focused_pane(), Some(viewer));
+    }
 }

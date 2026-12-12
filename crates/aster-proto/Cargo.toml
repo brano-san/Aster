@@ -9,3 +9,6 @@ license.workspace = true
 [dependencies]
 regex.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+aster-vt.workspace = true

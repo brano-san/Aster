@@ -213,3 +213,19 @@ fn reducing_history_removes_images_anchored_in_trimmed_lines() {
     t.set_options(Options {scrollback:0,..Default::default()});
     assert_eq!(t.image_memory(),0);
 }
+
+#[test]
+fn image_file_requests_without_a_local_child_never_read_or_remove() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let output = events.clone();
+    let mut t = Terminal::new(Size::new(80, 8), Options::default(), Arc::new(move |event| {
+        if let VtEvent::Write(bytes) = event { output.lock().unwrap().push(bytes); }
+    }));
+    t.graphics_file = Some(|_, _, _| Ok(vec![1, 2, 3]));
+    let shared = crate::FairMutex::new(t);
+    for medium in ["f", "t"] {
+        let data = format!("\x1b]7;file://remote/tmp\x07\x1b_Ga=q,i=7,t={medium},f=24,s=1,v=1;L3Rlc3Q=\x1b\\");
+        Terminal::feed_shared(&shared, data.as_bytes(), |_, _| {});
+        assert_eq!(events.lock().unwrap().pop().unwrap(), b"\x1b_Gi=7;EBADF:invalid image file\x1b\\");
+    }
+}

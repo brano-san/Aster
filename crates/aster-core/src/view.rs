@@ -1,3 +1,4 @@
+use crate::pointer::Owner;
 use crate::app::{App, Drag, Effect, Metrics};
 use crate::hover::{fill as hover_fill, opacity, TabHover};
 use crate::i18n::{t, tf};
@@ -144,6 +145,8 @@ fn baseline<B: TextBackend>(g: &mut Gfx<B>, r: Rect, style: FontStyle) -> f32 {
 }
 
 fn wrapped_info<B: TextBackend>(g: &mut Gfx<B>, text: &str, style: FontStyle, width: f32) -> Vec<String> {
+    #[cfg(test)]
+    crate::settings::record_list_work(0, 1);
     let mut lines = Vec::new();
     for mut line in text.lines() {
         while !line.is_empty() && g.measure(line, style) > width {
@@ -249,7 +252,7 @@ pub struct OverlayGeometry {
 
 pub fn overlay_geometry(app: &App, o: &Overlay) -> OverlayGeometry {
     if o.kind.scrolls_smoothly() {
-        let layout = crate::overlay_list::OverlayList::new(app.chrome.content, app.ui(), o, o.tab_anchor(app.chrome.tab_menu));
+        let layout = crate::overlay_list::OverlayList::cached(app.chrome.content, app.ui(), o, o.tab_anchor(app.chrome.tab_menu));
         return layout.geometry(layout.target(o));
     }
     let s = app.ui();
@@ -323,12 +326,29 @@ impl App {
         Metrics { w: adv.round().max(1.0), h, baseline, px }
     }
 
+    pub fn initial_client_size<B: TextBackend>(&self, g: &mut Gfx<B>) -> Option<(u32, u32)> {
+        let window = self.config.window;
+        if window.columns == 0 && window.rows == 0 { return None; }
+        let terminal = &self.config.terminal;
+        g.set_terminal_plan(&self.font_plan);
+        g.set_mono_font(&terminal.font, [terminal.font_weight, terminal.font_weight_bold]);
+        let m = self.metrics_for(g);
+        let content = self.tab_chrome().content;
+        let pane = self.focused_pane().map_or(content, |id| self.pane_terminal_rect(id, content));
+        let inner = pane_inner_with(pane, self.ui(), terminal);
+        let pixels = |count: u16, cell: f32, outer: f32, grid: f32| {
+            if count == 0 { outer as u32 } else { (outer - grid + f32::from(count)*cell).ceil().clamp(1.0, 16384.0) as u32 }
+        };
+        Some((pixels(window.columns.min(1000), m.w, self.size.0, inner.w), pixels(window.rows.min(500), m.h, self.size.1, inner.h)))
+    }
+
     pub fn frame<B: TextBackend>(&mut self, g: &mut Gfx<B>, maximized: bool) {
         self.frame_at(g, maximized, self.clock());
     }
 
     pub(crate) fn frame_at<B: TextBackend>(&mut self, g: &mut Gfx<B>, maximized: bool, now: std::time::Instant) {
         self.motion = false;
+        self.mask_pending = false;
         self.release_hidden_caches(now);
         self.image_deadline = None;
         self.primary.layout.get_mut().clear();
@@ -351,6 +371,8 @@ impl App {
             keep
         });
         self.prompt_pending_serial();
+        self.advance_groups();
+        self.sync_pointer_layer();
         let terminal = &self.config.terminal;
         g.set_terminal_plan(&self.font_plan);
         g.set_mono_font(&terminal.font, [terminal.font_weight, terminal.font_weight_bold]);
@@ -445,10 +467,20 @@ impl App {
                 continue;
             }
             let pane_from = g.dl.instances.len();
+            let previous = self.resizing.then(|| self.panes.get(id).filter(|p| p.pending.is_none()).map(|p| p.size)).flatten();
             let gap = if rect.x == content.x { sidebar_gap } else { 0.0 };
             self.draw_pane(g, *id, (*rect, visual), focus == Some(*id), (m, gap, closing_sidebar_right), blink);
             if split && focus != Some(*id) {
                 g.dl.rect(visual, theme.dim);
+            }
+            if self.config.window.resize_overlay == crate::config::ResizeOverlay::On {
+                if let Some(pane) = self.panes.get_mut(id) {
+                    if previous.is_some_and(|size| size != pane.size) { pane.resize_until = Some(now + std::time::Duration::from_secs(1)); }
+                    if pane.resize_until.is_some_and(|end| now < end) {
+                        let size = pane.size;
+                        self.draw_resize_overlay(g, visual, size);
+                    }
+                }
             }
             let password = self.password_prompt(*id).and_then(|prompt| {
                 if prompt.offer {
@@ -548,6 +580,7 @@ impl App {
         let content_layers = g.dl.instances.len();
         self.draw_sliding_search(g, now);
         self.draw_settings(g, now, &mut control_frame);
+        if self.setting_tip.due.is_some() { self.schedule_timer_at(now); }
         if sidebar_above_settings {
             self.draw_sliding_sidebar(g, sidebar_width, now, &mut control_frame);
         }
@@ -576,11 +609,20 @@ impl App {
         self.draw_paste_editor(g);
         self.draw_close(g);
         self.draw_tab_toast(g, now);
-        if let Some(rect) = self.undo_toast_rect(now) {
+        if let Some((rect, button)) = self.undo_toast_rect(now) {
             let scale = self.ui();
+            let hover = button.contains(self.mouse.0, self.mouse.1);
+            let font = FontStyle::new(FontFamily::Ui, (13.0 * scale).round(), false);
+            g.dl.shadow(rect, self.theme.shadow, 8.0 * scale, 10.0 * scale);
             g.dl.round_rect(rect, self.theme.overlay, 8.0 * scale);
             g.dl.outline(rect, self.theme.overlay_border, 8.0 * scale, scale.max(1.0));
-            centered(g, rect, crate::i18n::t("Closed — Undo"), FontStyle::new(FontFamily::Ui, (13.0 * scale).round(), true), self.theme.accent);
+            centered(g, Rect::new(rect.x, rect.y, button.x - rect.x, rect.h), t("Closed"), font, self.theme.text);
+            let fill = if hover && self.undo_pressed { self.theme.accent.alpha(0x66) } else if hover { self.theme.accent.alpha(0x38) } else { self.theme.button_hover };
+            g.dl.round_rect(button, fill, 5.0 * scale);
+            if self.undo_pressed || hover && self.focused {
+                g.dl.outline(button.inset(-2.0 * scale, -2.0 * scale), self.theme.accent, 7.0 * scale, scale.max(1.0));
+            }
+            centered(g, button, t("Undo"), FontStyle::new(FontFamily::Ui, (13.0 * scale).round(), true), self.theme.accent);
         }
         self.draw_workspace_offer(g, now);
         self.draw_crash_notice(g);
@@ -588,6 +630,7 @@ impl App {
         g.dl.confine(dialogs, content);
         self.draw_menu(g, now);
         self.draw_mru(g);
+        g.dl.instances.append(&mut self.tab_strip.floating);
         self.motion |= self.layers.finish() | self.busy.finish();
         self.mark_drawn(now);
     }
@@ -611,7 +654,7 @@ impl App {
             g.dl.set_clip(Some(row));
             if i == page.selected {
                 g.dl.round_rect(row, self.theme.accent.alpha(0x38), 5.0 * s);
-            } else if row.contains(self.mouse.0, self.mouse.1) && self.overlay.is_none() {
+            } else if row.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1) && self.overlay.is_none() {
                 g.dl.round_rect(row, self.theme.button_hover, 5.0 * s);
             }
             let side = (22.0 * s).round();
@@ -665,7 +708,7 @@ impl App {
         self.profile_sidebar.scroll = self.profile_sidebar.scroll.min(max);
         let animate = self.animations();
         let scroll = self.list_motion.sidebar.sample(self.profile_sidebar.scroll, max, animate, now, &mut self.motion);
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
         let hot = if open { geo.hit_row(mx, my, self.profile_sidebar.scroll).filter(|&i| i < self.profile_sidebar.rows.len()) } else { None };
         self.motion |= self.hover_state.profiles.aim(hot, animate, now);
         self.draw_profile_sidebar(g, geo, (open, scroll), now, controls);
@@ -717,7 +760,7 @@ impl App {
         let theme = self.theme;
         let ui = FontStyle::new(FontFamily::Ui, 12.0 * s, false);
         g.dl.set_clip(Some(area));
-        g.dl.rect(area, if area.contains(self.mouse.0, self.mouse.1) { theme.button_hover } else { theme.surface });
+        g.dl.rect(area, if area.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1) { theme.button_hover } else { theme.surface });
         let x = stack_title_start(g, area, &p.profile, s);
         let y = baseline(g, area, ui);
         g.text(x, y, p.name.as_ref().or(p.title.as_ref()).unwrap_or(&p.profile.name), ui, theme.text, (area.right() - x - 5.0 * s).max(0.0));
@@ -745,7 +788,7 @@ impl App {
             let r = geo.row(i, scroll as f32);
             let depth = match row.target { Target::Workspace => 0.0, Target::Tab(_) => 1.0, Target::Pane(..) => 2.0 };
             if row.active && depth == 2.0 { g.dl.round_rect(r, theme.tab_active, 4.0 * s); }
-            else if r.contains(self.mouse.0, self.mouse.1) { g.dl.round_rect(r, theme.button_hover, 4.0 * s); }
+            else if r.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1) { g.dl.round_rect(r, theme.button_hover, 4.0 * s); }
             let mut x = r.x + (7.0 + 13.0 * depth) * s;
             if let Some(color) = row.color {
                 g.dl.circle(Rect::new(x, r.y + r.h * 0.5 - 3.5 * s, 7.0 * s, 7.0 * s), Color::rgb(color));
@@ -783,9 +826,11 @@ impl App {
         let w = g.text(x, y, &panel.query, ui, theme.text, width);
         if focused { g.dl.rect(Rect::new(x + w, geo.filter.y + 6.0 * s, s.max(1.0), (geo.filter.h - 12.0 * s).max(0.0)), theme.accent); }
         for (i, name) in panel.names.iter().enumerate().skip(panel.scroll).take(geo.visible()) {
+            #[cfg(test)]
+            crate::settings::record_list_work(1, 0);
             let r = geo.row(i, panel.scroll as f32);
             if i == panel.selected && panel.focus == crate::profile_sidebar::Focus::Tree { g.dl.round_rect(r, theme.tab_active, 4.0 * s); }
-            else if r.contains(self.mouse.0, self.mouse.1) { g.dl.round_rect(r, theme.button_hover, 4.0 * s); }
+            else if r.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1) { g.dl.round_rect(r, theme.button_hover, 4.0 * s); }
             let y = baseline(g, r, ui);
             g.text(r.x + 8.0 * s, y, name, ui, theme.text, (r.w - 16.0 * s).max(0.0));
         }
@@ -802,7 +847,7 @@ impl App {
         use crate::profiles_page::TreeKind;
         let s = self.ui();
         let theme = self.theme;
-        let (mx, my) = if open { self.mouse } else { (-1.0, -1.0) };
+        let (mx, my) = if open { self.layer_mouse(Owner::Base) } else { (-1.0, -1.0) };
         let line = (1.0 * s).round().max(1.0);
         let ui = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
         let bold = FontStyle::new(FontFamily::Ui, ui.px(), true);
@@ -971,7 +1016,7 @@ impl App {
         let c = self.chrome.clone();
         let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
         let icons = FontStyle::new(FontFamily::Icons, (10.0 * s).round(), false);
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
         let radius = (8.0 * s).round();
         let hot = if c.plus.contains(mx, my) {
             Some(TabHover::Plus)
@@ -999,6 +1044,9 @@ impl App {
             }),
             _ => None,
         };
+        self.tab_strip.floating.clear();
+        let (lift, moving) = self.tab_strip.drag_lift(drag.map(|_| !c.tab_bar.contains(mx, my)), animate, now);
+        self.motion |= moving;
         self.motion |= self.tab_strip.settle(&targets, active, drag.map(|(_, key, at)| (key, at)), StripFrame {
             bar, vertical: c.vertical, plus: c.plus, menu: c.tab_menu, animate, now,
         });
@@ -1032,6 +1080,10 @@ impl App {
                 self.tab_strip.remember(key, paint);
                 continue;
             }
+            let r = match self.drag {
+                Drag::Tab { index, grab, moved: true, .. } if index == i => crate::tab_motion::TabStrip::drag_rect(r, (mx, my), grab, lift),
+                _ => r,
+            };
             g.dl.set_clip(Some(r));
             let active = i == self.active;
             let hovered = slot.rect.contains(mx, my);
@@ -1039,7 +1091,15 @@ impl App {
             let tab_alpha = self.hover_state.tabs.alpha(TabHover::Tab(key), now) + self.hover_state.tabs.alpha(TabHover::Close(key), now);
             if dragging {
                 dragged_instances = Some(g.dl.instances.len());
-                self.draw_active_tab(g, r, radius);
+                if lift > 0.0 {
+                    g.dl.set_clip(None);
+                    g.dl.shadow(Rect::new(r.x, r.y + 3.0 * s, r.w, r.h), theme.shadow, radius, 10.0 * s);
+                    g.dl.set_clip(Some(r));
+                    g.dl.round_rect(r, theme.tab_active, radius);
+                    g.dl.outline(r, theme.overlay_border, radius, s.max(1.0));
+                } else {
+                    self.draw_active_tab(g, r, radius);
+                }
             } else if !active {
                 if let Some(fill) = opacity(theme.tab_hover, tab_alpha) {
                     g.dl.round_rect(Rect::new(r.x + 2.0 * s, r.y + 2.0 * s, r.w - 4.0 * s, r.h - 6.0 * s), fill, (6.0 * s).round());
@@ -1059,6 +1119,8 @@ impl App {
             let y = baseline(g, r, ui);
             let checking = self.tabs[i].output_watch.is_some() || matches!(self.tabs[i].command_watch, crate::close::CommandWatch::Polling { .. });
             let state = self.tab_program_state(i);
+            let locked = self.tabs[i].root.any_pane(|id| self.is_read_only(id));
+            let lock = FontStyle::new(FontFamily::Icons, (13.0 * s).round(), false);
             match self.rename.as_ref().filter(|n| n.tab == i) {
                 Some(edit) => {
                     let field = Rect::new(text_x - (5.0 * s).round(), r.y + (5.0 * s).round(), (text_end - text_x + 8.0 * s).max(0.0).round(), r.h - (10.0 * s).round());
@@ -1068,11 +1130,16 @@ impl App {
                     let caret_h = (14.0 * s).round();
                     g.dl.rect(Rect::new(text_x + w + 1.0, field.y + ((field.h - caret_h) / 2.0).round(), (1.0 * s).round().max(1.0), caret_h), theme.accent);
                 }
+                None if paint.pinned && locked => centered(g, r, "\u{E72E}", lock, theme.accent),
                 None if paint.pinned && state.is_some() => draw_program_state(&mut g.dl, &mut self.busy, state.unwrap(), r, s, theme.accent),
                 None if paint.pinned && checking => draw_busy_spinner(&mut g.dl, &mut self.busy, r, s, theme.accent),
                 None if paint.pinned => self.draw_pinned_tab(g, r, ui, &paint, active, if self.tab_needs_input(i) { Some(Color::rgb(0xe0823d)) } else { self.tab_activity(i).then_some(theme.accent) }),
                 None => {
                     let mut x = text_x;
+                    if locked && text_end - x >= 14.0 * s {
+                        centered(g, Rect::new(x, r.y, 14.0*s, r.h), "\u{E72E}", lock, theme.accent);
+                        x += (19.0*s).round();
+                    }
                     if let Some(state) = state.filter(|_| text_end - x >= 16.0 * s) {
                         draw_program_state(&mut g.dl, &mut self.busy, state, Rect::new(x, r.y, 14.0*s, r.h), s, theme.accent);
                         x += (20.0*s).round();
@@ -1125,6 +1192,12 @@ impl App {
                 centered(g, close, G_CLOSE, FontStyle::new(FontFamily::Icons, (8.0 * s).round(), false), if active { theme.text } else { theme.text_dim });
             }
             self.tab_strip.remember(key, paint);
+        }
+        if lift > 0.0 {
+            if let Some(start) = dragged_instances.take() {
+                g.dl.fade(start, 1.0 - 0.14 * lift);
+                self.tab_strip.floating.extend(g.dl.instances.drain(start..));
+            }
         }
         g.dl.confine(strip_start, bar);
         let tabs_end = g.dl.instances.len();
@@ -1256,7 +1329,7 @@ impl App {
         let entire = pane_inner_with(self.chrome.content,self.ui(),&self.config.terminal);
         let mapped = self.mux_resize(id,Size::new((entire.w/m.w) as usize,(entire.h/m.h) as usize));
         let Some(pane) = self.panes.get_mut(&id) else { return };
-        if let Some(mut launch) = pane.pending.take_if(|launch| launch.baud_placeholder().is_none()) {
+        if let Some(mut launch) = pane.pending.take_if(|launch| !launch.waiting_for_serial()) {
             launch.cols = size.cols as u16;
             launch.rows = size.rows as u16;
             {
@@ -1298,7 +1371,7 @@ impl App {
         let gap = (1.0 * s).round().max(1.0);
         for id in std::mem::take(&mut self.background_launches) {
             let Some(pending) = self.panes.get(&id).and_then(|p| p.pending.as_ref()) else { continue };
-            if pending.baud_placeholder().is_some() {
+            if pending.waiting_for_serial() {
                 self.background_launches.push(id);
                 continue;
             }
@@ -1311,15 +1384,17 @@ impl App {
         }
     }
 
-    fn draw_terminal_background<B: TextBackend>(&self, g: &mut Gfx<B>, rect: Rect) {
-        let Some(bitmap) = &self.background.bitmap else { return };
+    fn draw_terminal_background<B: TextBackend>(&self, g: &mut Gfx<B>, rect: Rect) -> bool {
+        let Some(bitmap) = &self.background.bitmap else { return false };
         let appearance = &self.config.appearance;
         let alpha = (appearance.background_image_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         if alpha > 0 {
             if let Some(placement) = crate::background::placement(rect, bitmap.source_size, appearance.background_image_fit) {
                 g.draw_background_image(placement.rect, placement.tile, alpha);
+                return true;
             }
         }
+        false
     }
 
     fn draw_git_view<B: TextBackend>(&self, g: &mut Gfx<B>, id: PaneId, rect: Rect, m: Metrics) {
@@ -1515,13 +1590,14 @@ impl App {
         }
         let left = rect.x.max(show_from);
         g.dl.set_clip(Some(Rect::new(left, rect.y, (rect.right() - left).max(0.0), rect.h)));
-        self.draw_terminal_background(g, rect);
+        let image = self.draw_terminal_background(g, rect);
         let (ox, oy) = (inner.x, inner.y);
         let cell_rect = |line: usize, col: usize, cols: usize| Rect::new(ox + col as f32 * m.w, oy + line as f32 * m.h, m.w * cols as f32, m.h);
         let selection_bg = palette.selection;
         let mut cache = std::mem::take(&mut self.panes.get_mut(&id).unwrap().row_cache);
         let cache_enabled = !crate::row_cache::full_redraw() && stamp.is_none() && self.overview.is_none();
-        let blend = self.config.font.text_blend();
+        let mut blend = self.config.font.text_blend();
+        if image || self.theme.background.0 >> 24 < 255 { blend.mode = aster_gfx::text_blend::Blending::Linear; }
         let style = crate::row_cache::Style {
             blend,
             fit_icons: self.config.font.fit_icons,
@@ -1541,10 +1617,16 @@ impl App {
             row.dirty = changed || (line == cursor.line && cursor.shape != CursorShape::Hidden);
         }
         let screen_mask = self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies;
+        if self.config.privacy.mask_secrets == crate::config::MaskSecrets::CopiesAndExports {
+            let screen = &mut self.panes.get_mut(&id).unwrap().screen_mask;
+            screen.prepare(&mut t);
+            self.mask_pending |= screen.pending;
+        }
         let mask_generations = screen_mask.then(|| t.row_generations().to_vec());
         if let Some(generations) = mask_generations.as_ref() {
             let screen = &mut self.panes.get_mut(&id).unwrap().screen_mask;
             screen.update(&mut t, self.secret_patterns.as_ref().unwrap(), generations);
+            self.mask_pending |= screen.pending;
             for (index, row) in cache.rows.iter_mut().enumerate() {
                 let hits = screen.row(index);
                 if row.secrets != hits { row.dirty = true; row.secrets.clear(); row.secrets.extend_from_slice(hits); }
@@ -1758,7 +1840,7 @@ impl App {
         }
         if let Some(bar) = scrollbar {
             let thumb = bar.thumb(scroll);
-            let hot = bar.track.contains(self.mouse.0, self.mouse.1) || matches!(self.drag, Drag::TerminalScrollbar { pane, .. } if pane == id);
+            let hot = bar.track.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1) || matches!(self.drag, Drag::TerminalScrollbar { pane, .. } if pane == id);
             if hot {
                 g.dl.round_rect(bar.track, theme.overlay.alpha(0xA0), bar.track.w / 2.0);
             }
@@ -1790,6 +1872,13 @@ impl App {
             }
         }
         g.dl.set_clip(None);
+        if let Some([enable, skip]) = self.nested_chip(id, inner, m.h, s) {
+            for (r, label, border) in [(enable, crate::i18n::t("Enable shell integration here"), theme.accent), (skip, crate::i18n::t("Don't ask for this host"), theme.overlay_border)] {
+                g.dl.round_rect(r, theme.overlay, 4.0*s);
+                g.dl.outline(r, border, 4.0*s, s.max(1.0));
+                centered(g, r, label, FontStyle::new(FontFamily::Ui, 12.0*s, false), theme.text);
+            }
+        }
         if let Some((r, text)) = self.correction_chip(id, inner, m.h, s) {
             let text = if screen_mask { self.secret_patterns.as_ref().unwrap().redact(text) } else { text.to_owned() };
             let label = tf("Did you mean {command}?", &[("command", &text)]);
@@ -1802,22 +1891,19 @@ impl App {
         } else if focused && self.pane_rename.is_none() && !self.sidebar_focused() {
             self.set_ime_area(cr);
         }
-        if self.menu.is_none() && self.overlay.is_none() && self.drag == Drag::None && self.overview.is_none() {
-            let secret = if screen_mask && inner.contains(self.mouse.0, self.mouse.1) && self.link_modifier_held(self.mouse_mods) {
-                let (line, col, _) = self.cell_at(id, pane_rect, self.mouse.0, self.mouse.1);
-                self.panes[&id].screen_mask.row(line).iter().find(|hit| hit.columns.contains(&col)).map(|hit| hit.value.to_string())
-            } else { None };
-            let link = self.hover_link.as_ref().filter(|link| self.config.terminal.link_tooltip && link.pane == id).map(|link| link.target.clone());
-            let tooltip = secret.or_else(|| link.map(|target| self.panes.get_mut(&id).unwrap().decoration_text.tooltip(&target).to_owned()));
+        if self.pointer_layer == Owner::Base && self.drag == Drag::None {
+            let secret = self.hovered_secret(self.layer_mouse(Owner::Base), self.mouse_mods.ctrl).filter(|(pane, _)| *pane == id).map(|(_, text)| text.to_owned());
+            let link = self.hover_link.as_ref().filter(|link| self.config.terminal.link_tooltip && link.pane == id);
+            let tooltip = secret.or_else(|| link.map(|link| self.panes.get_mut(&id).unwrap().decoration_text.tooltip(&link.target, self.secret_patterns.as_deref()).to_owned()));
             if let Some(text) = tooltip.as_deref() {
                 let scale = self.ui();
                 let style = FontStyle::new(FontFamily::Ui, 12.0 * scale, false);
                 let pad = 7.0 * scale;
                 let width = (g.measure(text, style) + 2.0 * pad).ceil().min(rect.w);
                 let height = (24.0 * scale).min(rect.h);
-                let x = (self.mouse.0 + pad).min(rect.right() - width).max(rect.x);
-                let below = self.mouse.1 + 18.0 * scale;
-                let y = if below + height <= rect.bottom() { below } else { (self.mouse.1 - pad - height).max(rect.y) };
+                let x = (self.layer_mouse(Owner::Base).0 + pad).min(rect.right() - width).max(rect.x);
+                let below = self.layer_mouse(Owner::Base).1 + 18.0 * scale;
+                let y = if below + height <= rect.bottom() { below } else { (self.layer_mouse(Owner::Base).1 - pad - height).max(rect.y) };
                 let tip = Rect::new(x.round(), y.round(), width, height);
                 g.dl.round_rect(tip, theme.overlay, 4.0 * scale);
                 g.dl.outline(tip, theme.overlay_border, 4.0 * scale, scale);
@@ -1884,7 +1970,7 @@ impl App {
         let inspection = inspection.map(|[record, export]| [(record, if self.inspector_recording(id) { t("Stop recording") } else { t("Record raw output") }), (export, t("Export recording"))]);
         for (button, label) in rerun.map(|b| (b, t("Rerun task"))).into_iter().chain(shell.map(|b| (b, t("Open shell here")))).chain(inspection.into_iter().flatten()) {
             let style = FontStyle::new(FontFamily::Ui, (11.5 * s).round(), false);
-            let hovered = button.contains(self.mouse.0, self.mouse.1);
+            let hovered = button.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1);
             g.dl.round_rect(button, if hovered { theme.button_hover } else { theme.surface }, 4.0 * s);
             g.dl.outline(button, if hovered { theme.accent } else { theme.overlay_border }, 4.0 * s, s.round().max(1.0));
             centered(g, button, label, style, theme.text);
@@ -1941,6 +2027,10 @@ impl App {
         } else {
             let title = pane.name.as_deref().or(pane.title.as_deref()).unwrap_or(&pane.profile.name);
             let mut x = if self.layout.stack_headers.iter().any(|(pane, _)| *pane == id) { stack_title_start(g, header, &pane.profile, s) } else { x };
+            if pane.read_only && right - x > 14.0 * s {
+                centered(g, Rect::new(x, header.y, 14.0*s, header.h), "\u{E72E}", FontStyle::new(FontFamily::Icons, (13.0*s).round(), false), theme.accent);
+                x += (19.0*s).round();
+            }
             if pane.logging && right - x > 40.0 * s {
                 let w = g.measure(t("Logging"), ui) + 10.0 * s;
                 let badge = Rect::new(x, header.y + 3.0 * s, w, (header.h - 6.0 * s).max(0.0));
@@ -2037,7 +2127,7 @@ impl App {
         g.dl.rect(Rect::new(geo.field.x + w + 1.0, geo.field.y + ((geo.field.h - caret_h) / 2.0).round(), (1.0 * s).round().max(1.0), caret_h), theme.accent);
         let options = self.config.terminal.search_options;
         let icons = FontStyle::new(FontFamily::Icons, (10.0 * s).round(), false);
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
         for (hit, r) in geo.buttons {
             let on = match hit {
                 SearchHit::Case => options.case_sensitive,
@@ -2072,6 +2162,19 @@ impl App {
             let frame = self.draw_hint(g, pane, text, false);
             self.layers.pop(&mut g.dl, layer, from, frame, 0, POP);
         }
+    }
+
+    fn draw_resize_overlay<B: TextBackend>(&self, g: &mut Gfx<B>, pane: Rect, size: Size) {
+        let s = self.ui();
+        let label = tf("{cols} × {rows}", &[("cols", &size.cols.to_string()), ("rows", &size.rows.to_string())]);
+        let ui = FontStyle::new(FontFamily::Ui, (14.0*s).round(), true);
+        let w = (g.measure(&label, ui) + 28.0*s).round();
+        let h = (34.0*s).round();
+        if w > pane.w || h > pane.h { return; }
+        let area = Rect::new(pane.x + (pane.w - w)*0.5, pane.y + (pane.h - h)*0.5, w, h).snap();
+        g.dl.round_rect(area, self.theme.overlay, 8.0*s);
+        g.dl.outline(area, self.theme.overlay_border, 8.0*s, s.max(1.0));
+        centered(g, area, &label, ui, self.theme.text);
     }
 
     fn draw_hint<B: TextBackend>(&self, g: &mut Gfx<B>, pane: Rect, text: &str, busy: bool) -> Rect {
@@ -2145,7 +2248,7 @@ impl App {
                 continue;
             }
             let label = if i < 5 { crate::paste_editor::Transform::ALL[i].label() } else if i == 7 && editor.document.is_some() { t("Save") } else if i == 7 { t("Paste") } else { t("Cancel") };
-            let hover = rect.contains(self.mouse.0, self.mouse.1);
+            let hover = rect.contains(self.layer_mouse(Owner::PasteEditor).0, self.layer_mouse(Owner::PasteEditor).1);
             g.dl.round_rect(rect, if i == 7 { theme.accent } else if hover { theme.button_hover } else { theme.tab_active }, 5.0 * s);
             g.dl.outline(rect, if focus { theme.text } else { theme.overlay_border }, 5.0 * s, s.max(1.0));
             centered(g, rect, label, ui, if i == 7 { theme.on_accent } else { theme.text });
@@ -2191,7 +2294,7 @@ impl App {
             let ui = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
             g.text(inner.x, y.round(), &tf("and {count} more", &[("count", &remaining.to_string())]), ui, theme.text_dim, inner.w);
         }
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Paste);
         for (i, (r, button)) in geo.buttons.iter().zip(confirm.buttons).enumerate() {
             let chosen = confirm.button == i;
             if chosen {
@@ -2210,7 +2313,7 @@ impl App {
         let theme = self.theme;
         let ui = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
         let line = s.round().max(1.0);
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
         let names = [if toolbar.buttons[0].w >= 72.0 * s { t("Reconnect") } else { "↻" }, t("SFTP"), t("Ports")];
         for ((button, label), enabled) in toolbar.buttons.iter().zip(names).zip(self.ssh_toolbar_buttons(pane)) {
             let active = open && enabled && button.contains(mx, my);
@@ -2235,7 +2338,7 @@ impl App {
             g.dl.circle(Rect::new(chip.x + 6.0 * s, chip.y + (chip.h - dot) / 2.0, dot, dot), color);
             let tx = chip.x + 6.0 * s + dot + 6.0 * s;
             let y = baseline(g, chip, ui);
-            g.text(tx, y, &status.label(now), ui, theme.text_dim, (chip.right() - tx).max(0.0));
+            g.text(tx, y, &self.ssh_label(pane, status, now), ui, theme.text_dim, (chip.right() - tx).max(0.0));
             if let Some(details) = status.details(now).filter(|_| hovered) {
                 let w = (g.measure(&details, ui) + 16.0 * s).min(360.0 * s);
                 let tip = Rect::new(chip.x, chip.bottom() + 4.0 * s, w, 24.0 * s).snap();
@@ -2256,7 +2359,7 @@ impl App {
         let small = FontStyle::new(FontFamily::Ui, (11.5 * s).round(), false);
         let heading = FontStyle::new(FontFamily::Ui, (16.0 * s).round(), true);
         let line = s.round().max(1.0);
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Forward);
         g.dl.rect(area, theme.dim);
         g.dl.round_rect(geo.frame, theme.overlay, 8.0 * s);
         g.dl.outline(geo.frame, theme.overlay_border, 8.0 * s, line);
@@ -2358,7 +2461,7 @@ impl App {
         let mono = FontStyle::new(FontFamily::Mono, (13.0 * s).round(), false);
         let line = s.round().max(1.0);
         let radius = 7.0 * s;
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Authentication);
         let first = g.dl.instances.len();
         let width = panel.geometry(pane, s).body.w.max(1.0);
         let before = wrapped_info(g, &panel.text_before(), ui, width);
@@ -2407,7 +2510,7 @@ impl App {
         let heading = FontStyle::new(FontFamily::Ui, (15.0 * s).round(), true);
         let line = s.round().max(1.0);
         let radius = 7.0 * s;
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Authentication);
         let first = g.dl.instances.len();
         g.dl.rect(pane, theme.dim);
         g.dl.round_rect(geo.frame, theme.overlay, radius);
@@ -2511,7 +2614,7 @@ impl App {
             let y = baseline(g, r, ui);
             g.text(r.x + (8.0 * s).round(), y, &tf("and {count} more", &[("count", &(confirm.programs.len() - LISTED).to_string())]), ui, theme.text_dim, r.w);
         }
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Close);
         for (i, r) in geo.buttons.iter().enumerate() {
             let chosen = confirm.button == i;
             if chosen {
@@ -2593,7 +2696,7 @@ impl App {
         g.dl.outline(frame, theme.overlay_border, 8.0 * s, s.round().max(1.0));
         centered(g, Rect::new(frame.x, frame.y, frame.w, 34.0 * s), t("Aster closed unexpectedly"), FontStyle::new(FontFamily::Ui, 14.0 * s, true), theme.text);
         for (rect, (label, _)) in rects.into_iter().zip(crate::crash_notice::buttons()) {
-            g.dl.round_rect(rect, if rect.contains(self.mouse.0, self.mouse.1) { theme.button_hover } else { theme.surface }, 4.0 * s);
+            g.dl.round_rect(rect, if rect.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1) { theme.button_hover } else { theme.surface }, 4.0 * s);
             centered(g, rect, label, ui, theme.text);
         }
     }
@@ -2727,7 +2830,7 @@ impl App {
                 g.dl.round_rect(Rect::new(notes.right() - w - (4.0 * s).round(), thumb_y.round(), w, thumb_h.round()), theme.overlay_border, w / 2.0);
             }
         }
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
         for (i, (button, r)) in geo.buttons.iter().enumerate() {
             let primary = i == 0;
             if primary {
@@ -2846,11 +2949,15 @@ impl App {
             return;
         };
         if width <= 0.0 { return; }
+        let address_font = FontStyle::new(FontFamily::Ui, (13.0 * self.ui()).round(), false);
+        if let Some(page) = self.files.as_mut().filter(|page| page.crumb_widths.is_empty() && !page.path.is_empty()) {
+            page.crumb_widths = crate::files::breadcrumbs(&page.path).iter().map(|crumb| g.measure(&crumb.label, address_font)).collect();
+        }
         let Some(page) = self.files.as_ref().or(self.panel_motion.closed_files.as_ref()) else { return };
         let geo = crate::files::geometry(rect, self.ui(), page, &self.transfers_of(page.pane), self.shell_directory(page.pane).is_some());
         let max_scroll = (geo.height - geo.list.h).max(0.0);
         let scroll = self.list_motion.files.sample(geo.scroll, max_scroll, animate, now, &mut self.motion);
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
         let hot = if open && geo.list.contains(mx, my) {
             geo.rows.iter().find(|(_, r)| r.contains(mx, my)).map(|(row, _)| *row)
         } else {
@@ -2875,7 +2982,7 @@ impl App {
         let theme = self.theme;
         let line = (1.0 * s).round().max(1.0);
         let radius = (6.0 * s).round();
-        let (mx, my) = if open { self.mouse } else { (-1.0, -1.0) };
+        let (mx, my) = if open { self.layer_mouse(Owner::Base) } else { (-1.0, -1.0) };
         g.dl.rect(content, theme.surface);
         let title = FontStyle::new(FontFamily::Ui, (17.0 * s).round(), true);
         let ui = FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false);
@@ -2922,7 +3029,7 @@ impl App {
             g.dl.round_rect(geo.path, theme.overlay, radius);
             g.dl.outline(geo.path, theme.overlay_border, radius, line);
             g.dl.set_clip(Some(geo.path));
-            for (i, crumb, rect) in &geo.crumbs {
+            for (position, (i, crumb, rect)) in geo.crumbs.iter().enumerate() {
                 let focused = page.crumb == Some(*i);
                 if focused || rect.contains(mx, my) {
                     g.dl.round_rect(*rect, if focused { theme.accent.alpha(0x38) } else { theme.button_hover }, (4.0 * s).round());
@@ -2930,8 +3037,20 @@ impl App {
                 if focused { g.dl.outline(*rect, theme.accent, (4.0 * s).round(), line); }
                 let inside = rect.inset((6.0 * s).round(), 0.0);
                 let y = baseline(g, inside, ui);
-                g.text(inside.x, y, &crumb.label, ui, theme.text, inside.w);
-                if *i != 0 {
+                if g.measure(&crumb.label, ui) > inside.w {
+                    let width = (inside.w - g.measure("…", ui)).max(0.0);
+                    let hidden = g.measure(&crumb.label, ui) - width;
+                    let mut at = g.hit(&crumb.label, ui, hidden);
+                    while at < crumb.label.len() && g.measure(&crumb.label[at..], ui) > width {
+                        at += crumb.label[at..].chars().next().unwrap().len_utf8();
+                    }
+                    g.text(inside.x, y, &format!("…{}", &crumb.label[at..]), ui, theme.text, inside.w);
+                } else {
+                    g.text(inside.x, y, &crumb.label, ui, theme.text, inside.w);
+                }
+                if position == 0 && *i > 0 {
+                    centered(g, Rect::new(geo.path.x, rect.y, rect.x - geo.path.x, rect.h), "…", small, theme.text_dim);
+                } else if position > 0 {
                     centered(g, Rect::new(rect.x - (5.0 * s).round(), rect.y, (7.0 * s).round(), rect.h), "›", small, theme.text_dim);
                 }
             }
@@ -2942,15 +3061,20 @@ impl App {
         }
         field(g, geo.filter, &page.query, t("Filter"), page.prompt.is_none() && page.crumb.is_none(), Field::FileFilter(page.pane));
 
-        g.dl.set_clip(Some(geo.list));
         let name_x = geo.list.x + (40.0 * s).round();
-        let date_w = (100.0 * s).round();
-        let size_w = (90.0 * s).round();
-        for (row, hit) in &geo.rows {
-            let r = Rect::new(hit.x, hit.y + geo.scroll.round() - scroll.round(), hit.w, hit.h);
-            if r.bottom() <= geo.list.y || r.y >= geo.list.bottom() {
-                continue;
-            }
+        let icons = FontStyle::new(FontFamily::Icons, (15.0 * s).round(), false);
+        for ((column, r), label) in geo.columns.iter().zip([t("Name"), t("Permissions"), t("Size"), t("Modified")]) {
+            if r.contains(mx, my) { g.dl.round_rect(*r, theme.button_hover, radius); }
+            let active = *column == page.sort;
+            let label = if active { format!("{} {}", label, if page.descending { "↓" } else { "↑" }) } else { label.to_owned() };
+            let x = if *column == crate::files::SortColumn::Name { name_x } else { (r.right() - 10.0 * s - g.measure(&label, small)).max(r.x) };
+            let y = baseline(g, *r, small);
+            g.text(x, y, &label, small, if active { theme.accent } else { theme.text_dim }, r.right() - x);
+        }
+        g.dl.set_clip(Some(geo.list));
+        let animated = (geo.scroll.round() != scroll.round()).then(|| crate::files::visible_rows(geo.list, s, page.rows(), scroll));
+        for (row, r) in animated.as_ref().unwrap_or(&geo.rows) {
+            let r = *r;
             if page.selected_row(*row) {
                 g.dl.round_rect(r, theme.accent.alpha(0x30), radius);
             } else if let Some(fill) = hover_fill(&self.hover_state.files, *row, now, theme.button_hover) {
@@ -2959,38 +3083,21 @@ impl App {
             let y = baseline(g, r, ui);
             let icon = Rect::new(r.x + (14.0 * s).round(), r.y + ((r.h - 14.0 * s) / 2.0).round(), (16.0 * s).round(), (14.0 * s).round());
             if page.is_up(*row) {
-                g.dl.round_rect(icon, theme.text_dim.alpha(0x70), (2.0 * s).round());
+                centered(g, icon, "\u{E74A}", icons, theme.text_dim);
                 g.text(name_x, y, crate::files::UP, ui, theme.text, r.w);
                 continue;
             }
             let Some(entry) = page.entry(*row) else { continue };
-            if entry.dir {
-                g.dl.round_rect(icon, theme.accent, (2.0 * s).round());
-            } else {
-                let paper = Rect::new(icon.x + 2.0 * s, icon.y - 1.0 * s, icon.w - 4.0 * s, icon.h + 2.0 * s);
-                g.dl.outline(paper, theme.text_dim, (2.0 * s).round(), line);
-            }
-            let right = r.right() - (12.0 * s).round();
-            let name_w = (right - date_w - size_w - name_x - 110.0 * s).max(0.0);
+            centered(g, icon, if entry.dir { "\u{E8B7}" } else { "\u{E8A5}" }, icons, if entry.dir { theme.accent } else { theme.text_dim });
+            let name_w = (geo.columns[0].1.right() - name_x - 8.0 * s).max(0.0);
             let name = if entry.link { format!("{} \u{2192}", entry.name) } else { entry.name.clone() };
             g.text(name_x, y, &name, ui, theme.text, name_w);
-            if !entry.dir {
-                let size = human_size(entry.size);
-                let w = g.measure(&size, small);
-                let sy = baseline(g, r, small);
-                g.text(right - date_w - w - 12.0 * s, sy, &size, small, theme.text_dim, size_w);
-            }
-            if let Some(mode) = entry.mode {
-                let p = crate::files::permissions(mode);
-                let py = baseline(g, r, small);
-                let pw = g.measure(&p, small);
-                g.text(right - date_w - size_w - pw - 24.0 * s, py, &p, small, theme.text_dim, pw + 1.0);
-            }
-            if let Some(m) = entry.modified {
-                let d = date(m);
-                let w = g.measure(&d, small);
-                let dy = baseline(g, r, small);
-                g.text(right - w, dy, &d, small, theme.text_dim, date_w);
+            let data = [entry.mode.map(crate::files::permissions), (!entry.dir).then(|| human_size(entry.size)), entry.modified.map(date)];
+            for ((_, column), text) in geo.columns[1..].iter().zip(data) {
+                let Some(text) = text else { continue };
+                let w = (g.measure(&text, small) + 1.0).min(column.w - 10.0 * s);
+                let y = baseline(g, r, small);
+                g.text(column.right() - w - 10.0 * s, y, &text, small, theme.text_dim, w);
             }
         }
         g.dl.set_clip(None);
@@ -3015,7 +3122,19 @@ impl App {
         let radius = (6.0 * s).round();
         let ui = FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false);
         let small = FontStyle::new(FontFamily::Ui, (11.5 * s).round(), false);
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
+        if let Some([header, clear, close]) = geo.history {
+            for r in [header, clear, close] {
+                if open && r.contains(mx, my) { g.dl.round_rect(r, theme.button_hover, radius); }
+            }
+            let icons = FontStyle::new(FontFamily::Icons, (11.0 * s).round(), false);
+            let collapsed = self.files.as_ref().is_some_and(|p| p.history_collapsed);
+            centered(g, Rect::new(header.x, header.y, header.h, header.h), if collapsed { "\u{E76C}" } else { "\u{E70D}" }, icons, theme.text_dim);
+            let y = baseline(g, header, ui);
+            g.text(header.x + header.h, y, t("Transfer history"), ui, theme.text, header.w - header.h);
+            centered(g, clear, t("Clear"), small, theme.text);
+            centered(g, close, G_CLOSE, icons, theme.text);
+        }
         for (id, r) in &geo.transfers {
             let Some(t) = self.transfers.iter().rev().find(|t| t.pane == pane && t.id == *id) else { continue };
             if open && r.contains(mx, my) {
@@ -3083,7 +3202,7 @@ impl App {
         let s = self.ui();
         let radius = (8.0 * s).round();
         let line = s.round().max(1.0);
-        let mouse = self.mouse;
+        let mouse = self.layer_mouse(Owner::Transfers);
         let title = FontStyle::new(FontFamily::Ui, (17.0 * s).round(), true);
         let ui = FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false);
         let small = FontStyle::new(FontFamily::Ui, (11.5 * s).round(), false);
@@ -3255,7 +3374,7 @@ impl App {
             g.dl.chevron((inner.right() - 5.0 * s, r.y + r.h * 0.5), 8.0 * s, 0.0, (1.4 * s).max(1.0), theme.text_dim);
             inner.w = (inner.w - 18.0 * s).max(0.0);
         } else if let ProfileFieldControl::Choice { expanded, .. } = control {
-            let (mx, my) = self.mouse;
+            let (mx, my) = self.layer_mouse(Owner::Settings);
             let arrow = choice_trigger(r, s);
             if expanded || arrow.contains(mx, my) {
                 g.dl.round_rect(arrow.inset(2.0 * s, 3.0 * s), theme.button_hover, 4.0 * s);
@@ -3288,7 +3407,7 @@ impl App {
         let section = FontStyle::new(FontFamily::Ui, (13.0 * s).round(), true);
         let title = FontStyle::new(FontFamily::Ui, (17.0 * s).round(), true);
         let line = s.round().max(1.0);
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Settings);
         let Some(layout) = page.profile_layout(area, s) else { return };
         let (heading, error) = if let Some(editor) = &page.editor {
             (editor.title(), editor.error.as_deref())
@@ -3385,6 +3504,7 @@ impl App {
             centered(g, r, label, ui, theme.text);
         }
         if let Some((focus, menu)) = page.profile_choice() {
+            let (mx, my) = self.layer_mouse(Owner::ProfileChoice);
             let rows = layout.choice_rows(s, focus, menu);
             if let (Some((_, first)), Some((_, last))) = (rows.first(), rows.last()) {
                 let panel = Rect::new(first.x, first.y, first.w, last.bottom() - first.y);
@@ -3432,7 +3552,7 @@ impl App {
     fn draw_vault_dialog_content<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, dialog: &crate::vault_settings::VaultDialog, unlocked: bool, layout: crate::vault_settings::VaultLayout) {
         let s = self.ui();
         let theme = self.theme;
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(if self.vault_prompt.is_some() { Owner::Vault } else { Owner::Settings });
         let frame = layout.frame;
         let radius = (8.0 * s).round();
         let line = s.round().max(1.0);
@@ -3526,7 +3646,7 @@ impl App {
         let mono = FontStyle::new(FontFamily::Mono, (13.0 * s).round(), false);
         let radius = (8.0 * s).round();
         let line = s.round().max(1.0);
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Settings);
         g.dl.rect(area, theme.dim);
         g.dl.shadow(geo.frame, theme.shadow, radius, (18.0 * s).round());
         g.dl.round_rect(geo.frame, theme.overlay, radius);
@@ -3687,7 +3807,7 @@ impl App {
         let radius = if bar == Tabs::ProfileEditor { 5.0 * s } else { (6.0 * s).round() };
         let line = s.round().max(1.0);
         let theme = self.theme;
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
         for &tab in tabs {
             if tab == indicator { continue; }
             let base = if bar == Tabs::ProfileEditor { theme.surface } else { theme.overlay };
@@ -3712,7 +3832,7 @@ impl App {
         let layout = state.layout(area, self.ui(), &rows);
         let s = self.ui();
         let theme = self.theme;
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
         let radius = (6.0 * s).round();
         let border = s.round().max(1.0);
         let error = Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 });
@@ -3777,9 +3897,9 @@ impl App {
         let theme = self.theme;
         let radius = (6.0 * s).round();
         let line = (1.0 * s).round().max(1.0);
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
         let name = page.scheme_tab.name(&self.config.appearance);
-        let scheme = page.scheme_item(name).and_then(|item| page.scheme_at(item));
+        let scheme = page.scheme_item(&page.effective_scheme).and_then(|item| page.scheme_at(item));
         let pending = page.deleting_scheme.as_deref();
         self.draw_page_tabs(g, controls, crate::control_motion::Tabs::Schemes, &bar.tabs, (usize::from(page.scheme_tab == SchemeTab::Light), SchemeTab::ALL.map(SchemeTab::label)), ui);
         let mut current = bar.current;
@@ -3788,7 +3908,11 @@ impl App {
         } else {
             let right = if scheme.is_some_and(|row| row.custom) { bar.cancel.x } else if scheme.is_some() { bar.delete.x } else { bar.delete.right() };
             current.w = (right - current.x).max(0.0);
-            tf("Current color scheme: {name}", &[("name", scheme.map_or(name, |row| &row.name))])
+            if name.eq_ignore_ascii_case(&page.effective_scheme) {
+                tf("Current color scheme: {name}", &[("name", &page.effective_scheme)])
+            } else {
+                tf("{name} is not available, using {effective}", &[("name", name), ("effective", &page.effective_scheme)])
+            }
         };
         let y = baseline(g, current, ui);
         g.text(current.x, y, &caption, ui, theme.text, current.w);
@@ -3838,7 +3962,7 @@ impl App {
         for (index, (&button, rect)) in buttons.iter().zip(rects).enumerate() {
             let enabled = button == Button::Cancel || self.sync_view.status != crate::sync::Status::Syncing && (!self.config.read_only() || button == Button::Refresh);
             let focused = selected && !editing && index == if confirming { 0 } else { page.sync.action.min(buttons.len() - 1) };
-            let hover = enabled && rect.contains(self.mouse.0, self.mouse.1);
+            let hover = enabled && rect.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1);
             g.dl.round_rect(rect, if hover { self.theme.button_hover } else { self.theme.overlay }, radius);
             g.dl.outline(rect, if focused { self.theme.accent } else { self.theme.overlay_border }, radius, line);
             centered(g, rect.inset(3.0 * s, 0.0), button.label(), ui, if enabled { self.theme.text } else { self.theme.text_dim });
@@ -3858,24 +3982,13 @@ impl App {
         notice.map_or_else(|| (t(setting.hint), false), |notice| (notice, true))
     }
 
-    fn draw_settings<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: Instant, controls: &mut crate::control_motion::Frame<'_>) {
-        use crate::settings::{Control, RowKind, VaultRow, SETTINGS, CARD_PAD, CARD_TEXT, HINT_LINE, NAME_LINE};
-        let s = self.ui();
-        let ui = FontStyle::new(FontFamily::Ui, (14.0 * s).round(), false);
-        let small = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
-        let icons = FontStyle::new(FontFamily::Icons, (20.0 * s).round(), false);
-        let link_icon = FontStyle::new(FontFamily::Icons, (12.0 * s).round(), false);
-        let (_, _, width) = crate::settings::column_widths(self.chrome.content, s);
-        let Some(page) = self.settings.as_ref() else {
-            self.layers.start(&mut g.dl, Layer::RestartNotice, None, TOAST_OUT);
-            self.hover_state.settings = Default::default();
-            return;
-        };
-        let mut values = crate::settings::ConfigValues::new(&self.config);
-        let info_rows = page.shown.iter().filter_map(|&index| {
-            let setting = SETTINGS.get(index).filter(|setting| matches!(setting.control, Control::ReadOnly(_)))?;
-            let inset = if setting.key == "info.sync-status" { 15.0 } else { 0.0 };
-            Some((index, wrapped_info(g, &self.setting_text_from(setting, &mut values), small, (crate::settings::card_text_width(None, width, s) - inset * s).max(1.0))))
+    fn measure_settings<B: TextBackend>(&mut self, g: &mut Gfx<B>, small: FontStyle, measured: crate::settings::Measurements) {
+        use crate::settings::{Control, SETTINGS};
+        let Some(page) = self.settings.as_ref() else { return };
+        let (width, s) = measured.size;
+        let info_rows = measured.info.iter().map(|(index, text)| {
+            let inset = if SETTINGS[*index].key == "info.sync-status" { 15.0 } else { 0.0 };
+            (*index, wrapped_info(g, text, small, (crate::settings::card_text_width(None, width, s) - inset * s).max(1.0)))
         }).collect();
         let hint_rows = page.shown.iter().enumerate().filter_map(|(n, &index)| {
             let setting = SETTINGS.get(index).filter(|setting| !matches!(setting.control, Control::ReadOnly(_)))?;
@@ -3888,6 +4001,8 @@ impl App {
         page.shortcut_rows.clear();
         for (n, &index) in page.shown.iter().enumerate() {
             if let Some(action) = page.shortcut(index) {
+                #[cfg(test)]
+                crate::settings::record_list_work(0, 1);
                 let mut bindings: Vec<_> = self.keymap.bindings_of(&action).map(crate::keymap::format_binding).collect();
                 let capturing = page.capture.as_ref().is_some_and(|capture| capture.action == action);
                 if let Some(capture) = page.capture.as_ref().filter(|c| c.action == action) {
@@ -3907,14 +4022,47 @@ impl App {
                 page.shortcut_rows.insert(index, layout);
             }
         }
-        let Some(geo) = self.settings_geometry() else { return };
+        page.update_measurements(measured);
+    }
+
+    fn draw_settings<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: Instant, controls: &mut crate::control_motion::Frame<'_>) {
+        use crate::settings::{Control, RowKind, VaultRow, SETTINGS, CARD_PAD, CARD_TEXT, HINT_LINE, NAME_LINE};
+        let s = self.ui();
+        let ui = FontStyle::new(FontFamily::Ui, (14.0 * s).round(), false);
+        let small = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
+        let icons = FontStyle::new(FontFamily::Icons, (20.0 * s).round(), false);
+        let link_icon = FontStyle::new(FontFamily::Icons, (12.0 * s).round(), false);
+        let (_, _, width) = crate::settings::column_widths(self.chrome.content, s);
+        let Some(page) = self.settings.as_ref() else {
+            self.layers.start(&mut g.dl, Layer::RestartNotice, None, TOAST_OUT);
+            self.hover_state.settings = Default::default();
+            self.setting_tip = Default::default();
+            return;
+        };
+        let info = if let Some(previous) = &page.measured {
+            previous.info.iter().map(|(index, _)| (*index, self.setting_text(&SETTINGS[*index]))).collect()
+        } else {
+            page.shown.iter().filter_map(|&index| {
+                let setting = SETTINGS.get(index).filter(|setting| matches!(setting.control, Control::ReadOnly(_)))?;
+                Some((index, self.setting_text(setting)))
+            }).collect()
+        };
+        let measured = crate::settings::Measurements {
+            size: (width, s), language: crate::i18n::language(), font: self.config.appearance.ui_font.clone(),
+            atlas: g.atlas_generation(), selected: page.selected, notice: page.vault_notice().map(str::to_owned),
+            capture: page.capture.clone(), background_failed: self.background.failed, info,
+        };
+        if page.measured.as_ref() != Some(&measured) {
+            self.measure_settings(g, small, measured);
+        }
+        let Some(geo) = self.settings_viewport(now) else { return };
         let animate = self.animations();
         self.settings.as_mut().unwrap().scroll = geo.scroll;
         let page = self.settings.as_ref().unwrap();
         let scroll = self.list_motion.settings.sample(geo.scroll, (geo.height - geo.list.h).max(0.0), animate && !page.editing() && page.choice_menu.is_none(), now, &mut self.motion);
         let theme = self.theme;
         let line = (1.0 * s).round().max(1.0);
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
         g.dl.rect(geo.page, theme.surface);
         let title = FontStyle::new(FontFamily::Ui, (27.0 * s).round(), true);
         let section = FontStyle::new(FontFamily::Ui, (15.0 * s).round(), true);
@@ -3939,7 +4087,16 @@ impl App {
             g.dl.round_rect(geo.field, theme.overlay, radius);
             let editing = page.editing() || page.extensions.editing || self.config_editor_focused();
             g.dl.outline(geo.field, if editing { theme.overlay_border } else { theme.accent }, radius, line);
-            let field_text = geo.field.inset((10.0 * s).round(), 0.0);
+            let mut field_text = geo.field.inset((10.0 * s).round(), 0.0);
+            let visible = !page.query.is_empty();
+            let fade = controls.clear_query(visible);
+            if visible { field_text.w = (geo.clear.x - field_text.x - 4.0 * s).max(0.0); }
+            if fade > 0.0 {
+                let from = g.dl.instances.len();
+                if visible && geo.clear.contains(mx, my) { g.dl.round_rect(geo.clear, theme.button_hover, radius); }
+                centered(g, geo.clear, G_CLOSE, FontStyle::new(FontFamily::Icons, (10.0 * s).round(), false), theme.text);
+                g.dl.pop_in(from, fade, (geo.clear.x + geo.clear.w * 0.5, geo.clear.y + geo.clear.h * 0.5));
+            }
             let fy = baseline(g, field_text, ui);
             if page.query.is_empty() {
                 let prompt = if extension_search { t("Search extensions") } else if page.colors_page() { t("Search color schemes") } else if page.searching_vault() { t("Search secrets") } else { t("Search settings") };
@@ -3950,10 +4107,6 @@ impl App {
                 g.dl.rect(Rect::new(field_text.x + qw + 1.0, geo.field.y + ((geo.field.h - caret_h) / 2.0).round(), line, caret_h), theme.accent);
             }
         }
-        if geo.close.contains(mx, my) {
-            g.dl.round_rect(geo.close, theme.button_hover, radius);
-        }
-        centered(g, geo.close, G_CLOSE, FontStyle::new(FontFamily::Icons, (10.0 * s).round(), false), theme.text);
         for (k, r) in geo.pages.iter().enumerate() {
             let current = !page.searching() && page.page == k;
             if current {
@@ -3970,7 +4123,7 @@ impl App {
             self.draw_scheme_bar(g, page, bar, ui, controls);
         }
         if let Some(sample) = geo.font_sample {
-            let palette = if page.colors_page() { self.scheme(page.scheme_tab.name(&self.config.appearance)).unwrap_or(self.palette) } else { self.palette };
+            let palette = if page.colors_page() { self.scheme(&page.effective_scheme).unwrap_or(self.palette) } else { self.palette };
             self.draw_font_sample(g, sample, small, palette);
         }
         let layer = Layer::RestartNotice;
@@ -3982,6 +4135,7 @@ impl App {
             self.layers.pop(&mut g.dl, layer, from, button, 0, TOAST_IN);
         }
         if page.extensions_page() {
+            self.setting_tip = Default::default();
             self.draw_extensions_page(g, geo.list, page, ui, small, controls);
             return;
         }
@@ -3989,6 +4143,7 @@ impl App {
             self.draw_page_tabs(g, controls, crate::control_motion::Tabs::Profiles, &tabs, (usize::from(page.profiles_advanced), [t("Profiles"), t("Advanced")]), ui);
         }
         if self.config_editor_layout().is_some() {
+            self.setting_tip = Default::default();
             self.draw_config_editor(g, geo.list);
             return;
         }
@@ -4003,8 +4158,9 @@ impl App {
         });
         let animate = self.animations();
         self.motion |= self.hover_state.settings.aim(hot, animate, now);
+        let details = self.setting_tip.track(if page.editing() || (scroll - geo.scroll).abs() > 0.5 { None } else { hot }, now);
         g.dl.set_clip(Some(geo.list));
-        let current_scheme = page.scheme_item(if page.colors_page() { page.scheme_tab.name(&self.config.appearance) } else { self.current_scheme() });
+        let current_scheme = page.scheme_item(if page.colors_page() { &page.effective_scheme } else { self.current_scheme() });
         let offset = geo.scroll.round() - scroll.round();
         let (mx, my) = if geo.list.contains(mx, my) { (mx, my + offset) } else { (-1.0, -1.0) };
         if let Some(mut about) = geo.about {
@@ -4110,7 +4266,7 @@ impl App {
                         }
                         let ink = if selected && page.notice.is_some() { theme.accent } else { theme.text_dim };
                         for (k, hint) in layout.hint_lines.iter().enumerate() {
-                            let r = Rect::new(tx, row.rect.y + layout.hint_top + k as f32 * 16.0 * s, row.rect.w - 28.0 * s, 16.0 * s);
+                            let r = Rect::new(tx, row.rect.y + layout.hint_top + k as f32 * 16.0 * s, layout.label_width, 16.0 * s);
                             let y = baseline(g, r, small);
                             g.text(r.x, y, hint, small, ink, r.w);
                         }
@@ -4300,7 +4456,10 @@ impl App {
                 }
             }
         }
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Choice);
+        let layer = Layer::SettingsChoice;
+        let opened = self.layers.opened(layer, !geo.suggestions.is_empty());
+        let from = self.layers.start(&mut g.dl, layer, opened, POP);
         for &(index, r) in &geo.suggestions {
             let (selected, label) = if let Some(menu) = &page.choice_menu { (menu.index, &menu.options[index].1) } else { (page.font_index, &page.font_matches[index]) };
             g.dl.rect(r, theme.surface);
@@ -4310,9 +4469,29 @@ impl App {
             g.text(inner.x, y, label, ui, theme.text, inner.w);
         }
         if let (Some((_, first)), Some((_, last))) = (geo.suggestions.first(), geo.suggestions.last()) {
-            g.dl.outline(Rect::new(first.x, first.y, first.w, last.bottom() - first.y), theme.overlay_border, 0.0, line);
+            let rect = Rect::new(first.x, first.y, first.w, last.bottom() - first.y);
+            g.dl.outline(rect, theme.overlay_border, 0.0, line);
+            self.layers.pop(&mut g.dl, layer, from, rect, 0, POP);
         }
         g.dl.set_clip(None);
+        if let Some(text) = details {
+            let (mx, my) = self.layer_mouse(Owner::Base);
+            let pad = (10.0 * s).round();
+            let width = (geo.page.w - 2.0 * pad).clamp(1.0, 360.0 * s);
+            let lines = wrapped_info(g, text, small, (width - 2.0 * pad).max(1.0));
+            let step = (17.0 * s).round();
+            let height = 2.0 * pad + lines.len() as f32 * step;
+            let x = (mx + pad).min(geo.page.right() - width - pad).max(geo.page.x);
+            let y = if my + 2.0 * pad + height < geo.page.bottom() { my + 2.0 * pad } else { (my - height - pad).max(geo.page.y) };
+            let tip = Rect::new(x.round(), y.round(), width, height);
+            g.dl.round_rect(tip, theme.overlay, radius);
+            g.dl.outline(tip, theme.overlay_border, radius, line);
+            for (i, text) in lines.iter().enumerate() {
+                let row = Rect::new(tip.x + pad, tip.y + pad + i as f32 * step, width - 2.0 * pad, step);
+                let y = baseline(g, row, small);
+                g.text(row.x, y, text, small, theme.text, row.w);
+            }
+        }
         if let Some(tip) = shortcut_tip {
             let width = (g.measure(&tip, small) + 16.0 * s).min(geo.page.w);
             let height = 26.0 * s;
@@ -4346,7 +4525,7 @@ impl App {
     }
 
     fn draw_settings_scrollbar(&self, dl: &mut aster_gfx::render::DrawList, bar: crate::settings::Scrollbar, scroll: f32) {
-        let hot = matches!(self.drag, Drag::SettingsScrollbar { .. }) || bar.track.contains(self.mouse.0, self.mouse.1);
+        let hot = matches!(self.drag, Drag::SettingsScrollbar { .. }) || bar.track.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1);
         let thumb = bar.thumb(scroll);
         if hot {
             dl.round_rect(bar.track, self.theme.overlay, bar.track.w / 2.0);
@@ -4367,7 +4546,7 @@ impl App {
         let Some(layout) = self.config_editor_layout() else { return };
         let editor = &self.config_editor;
         let theme = self.theme;
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Base);
         let warning = Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 });
         let line = s.round().max(1.0);
         let radius = 5.0 * s;
@@ -4486,14 +4665,14 @@ impl App {
         };
         let animate = self.animations();
         let (geo, hover) = if o.kind.scrolls_smoothly() {
-            let layout = crate::overlay_list::OverlayList::new(self.chrome.content, self.ui(), o, o.tab_anchor(self.chrome.tab_menu));
+            let layout = crate::overlay_list::OverlayList::cached(self.chrome.content, self.ui(), o, o.tab_anchor(self.chrome.tab_menu));
             let target = layout.target(o);
             let scroll = self.list_motion.overlay.sample(target, layout.max, animate && o.scroll_offset.is_some(), now, &mut self.motion);
-            let hover = layout.hit_row(target, self.mouse);
+            let hover = layout.hit_row(target, self.layer_mouse(Owner::Overlay));
             (layout.geometry(scroll), hover)
         } else {
             let geo = overlay_geometry(self, o);
-            let hover = overlay_row_at(&geo, self.mouse).map(|(i, _)| i);
+            let hover = overlay_row_at(&geo, self.layer_mouse(Owner::Overlay)).map(|(i, _)| i);
             (geo, hover)
         };
         let hot = hover.map(|i| o.shown[i].0);
@@ -4503,10 +4682,10 @@ impl App {
     }
 
     fn field_text<B: TextBackend>(&self, g: &mut Gfx<B>, field: Option<Field>, bounds: Rect, text: &str, y: f32, font: FontStyle) -> f32 {
-        let Some(field) = field.filter(|_| self.primary.enabled) else {
+        let Some(field) = field.filter(|f| self.primary.enabled || matches!(f, Field::FilePrompt(_))) else {
             return g.text(bounds.x, y, text, font, self.theme.text, bounds.w);
         };
-        let positions = self.primary.positions(field, text);
+        let positions = self.primary.positions(field, text).or_else(|| matches!(field, Field::FilePrompt(_)).then_some((text.len(), text.len())));
         let width = g.measure(text, font);
         let caret = positions.map(|(_, cursor)| g.caret_x(text, font, cursor));
         let offset = caret.map_or(0.0, |x| (x - bounds.w + 2.0).max(0.0));
@@ -4528,7 +4707,7 @@ impl App {
     }
 
     fn draw_overlay_content<B: TextBackend>(&self, g: &mut Gfx<B>, o: &Overlay, geo: &OverlayGeometry, now: Instant) {
-        let (mx, my) = self.mouse;
+        let (mx, my) = self.layer_mouse(Owner::Overlay);
         let s = self.ui();
         let theme = self.theme;
         let radius = (8.0 * s).round();
@@ -4563,6 +4742,7 @@ impl App {
                 OverlayKind::WorkspaceName { .. } => t("Choose a unique workspace name"),
                 OverlayKind::SnippetName => t("Enter a snippet name"),
                 OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName => t("An existing snapshot with this name is replaced"),
+                OverlayKind::SerialPort(_) if o.items.is_empty() => t("Searching for serial ports…"),
                 OverlayKind::SerialSpeed(_) => t("Enter a speed from 50 to 4000000 baud"),
                 OverlayKind::SshPorts(pane) if !self.ssh_forwards.get(&pane).is_some_and(|items| !items.is_empty()) => t("No SSH port forwards"),
                 OverlayKind::FindFile(_) => o.finder.as_ref().map_or_else(|| t("Searching files…"), |f| f.status.as_str()),
@@ -4711,7 +4891,7 @@ impl App {
                 right = action.x - 8.0 * s;
             }
             let workspace_hint = (matches!(o.kind, OverlayKind::Workspaces | OverlayKind::DeleteWorkspace | OverlayKind::TerminalImport(_)) && !pick.hint.is_empty())
-                .then(|| g.measure(&pick.hint, small).min((right - x).max(0.0) * 0.42));
+                .then(|| g.measure(&pick.hint, small).min((right - x).max(0.0) * if import_check.is_some() { 0.60 } else { 0.42 }));
             let label_room = if let Some(hint) = workspace_hint {
                 (right - x - hint - 8.0 * s).max(0.0)
             } else if port_action && !pick.hint.is_empty() {

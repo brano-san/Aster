@@ -226,6 +226,7 @@ impl Win32Window {
         unsafe {
             let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
             let _ = GetWindowPlacement(h, &mut wp);
+            if wp.showCmd == SW_HIDE.0 as u32 { wp.showCmd = SW_SHOWNORMAL.0 as u32; }
             let style = GetWindowLongPtrW(h, GWL_STYLE);
             self.restore.set(Some((wp, style)));
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -415,6 +416,27 @@ impl Window for Win32Window {
         self.size.get()
     }
 
+    fn set_client_size(&self, width: u32, height: u32) {
+        unsafe {
+            let mut r = RECT::default();
+            if GetWindowRect(self.hwnd(), &mut r).is_err() { return; }
+            let (w, h) = self.size();
+            r.right += width as i32 - w as i32;
+            r.bottom += height as i32 - h as i32;
+            let r = if crate::d3d::hidden() { r } else { within_monitor(r) };
+            let _ = SetWindowPos(self.hwnd(), None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            update_size(self);
+        }
+    }
+
+    fn restore_placement(&self, p: Placement) {
+        let r = within_monitor(RECT { left: p.x, top: p.y, right: p.x.saturating_add(p.width), bottom: p.y.saturating_add(p.height) });
+        unsafe {
+            let _ = SetWindowPos(self.hwnd(), None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if p.maximized != self.is_maximized() { self.toggle_maximize(); }
+    }
+
     fn scale(&self) -> f32 {
         self.dpi.get() as f32 / 96.0
     }
@@ -433,7 +455,10 @@ impl Window for Win32Window {
     fn set_cursor(&self, cursor: CursorIcon) {
         if self.cursor.replace(cursor) != cursor {
             unsafe {
-                SetCursor(Some(load_cursor(cursor)));
+                let mut pos = POINT::default();
+                if GetCursorPos(&mut pos).is_ok() && WindowFromPoint(pos) == self.hwnd() {
+                    SetCursor(load_cursor(cursor));
+                }
             }
         }
     }
@@ -642,11 +667,11 @@ impl Window for Win32Window {
         }
     }
 
-    fn set_global_hotkey(&self, key: Option<(Key, Mods)>) -> bool {
+    fn set_global_hotkey(&self, key: Option<(Key, Mods)>, report: Box<dyn FnOnce(bool) + Send>) {
         unsafe {
             let _ = UnregisterHotKey(Some(self.hub), HOTKEY_ID);
-            let Some((key, mods)) = key else { return true };
-            let Some(vk) = vk_of(key) else { return false };
+            let Some((key, mods)) = key else { return report(true) };
+            let Some(vk) = vk_of(key) else { return report(false) };
             let mut m = MOD_NOREPEAT;
             if mods.ctrl {
                 m |= MOD_CONTROL;
@@ -660,7 +685,7 @@ impl Window for Win32Window {
             if mods.meta {
                 m |= MOD_WIN;
             }
-            RegisterHotKey(Some(self.hub), HOTKEY_ID, m, vk).is_ok()
+            report(RegisterHotKey(Some(self.hub), HOTKEY_ID, m, vk).is_ok());
         }
     }
 }
@@ -682,15 +707,16 @@ fn within_monitor(r: RECT) -> RECT {
     fit_rect(r, mi.rcWork)
 }
 
-fn load_cursor(c: CursorIcon) -> HCURSOR {
+fn load_cursor(c: CursorIcon) -> Option<HCURSOR> {
     let id = match c {
+        CursorIcon::Hidden => return None,
         CursorIcon::Default => IDC_ARROW,
         CursorIcon::Text => IDC_IBEAM,
         CursorIcon::Hand => IDC_HAND,
         CursorIcon::ResizeHorizontal => IDC_SIZEWE,
         CursorIcon::ResizeVertical => IDC_SIZENS,
     };
-    unsafe { LoadCursorW(None, id).unwrap_or_default() }
+    unsafe { LoadCursorW(None, id).ok() }
 }
 
 fn cloak(hwnd: HWND, on: bool) {
@@ -858,7 +884,8 @@ impl<H: WindowHandler<Win32>> Shared<H> {
         )
         .map_err(err)?;
         let mut maximized = false;
-        if let Some(p) = opts.placement.filter(|p| !hidden && p.width > 100 && p.height > 100) {
+        let placement = opts.placement.filter(|p| !hidden && p.width > 100 && p.height > 100);
+        if let Some(p) = placement {
             let saved = RECT { left: p.x, top: p.y, right: p.x + p.width, bottom: p.y + p.height };
             let room = within_monitor(saved);
             let wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: SW_HIDE.0 as u32, rcNormalPosition: room, ..Default::default() };
@@ -874,7 +901,14 @@ impl<H: WindowHandler<Win32>> Shared<H> {
         update_size(&node.window);
         self.nodes.borrow_mut().push(node.clone());
         if let Ok(mut h) = self.handler.try_borrow_mut() {
-            h.created(&node.window);
+            match h.created(&node.window, placement.is_some()) {
+                aster_core::config::StartState::Normal => {}
+                aster_core::config::StartState::Maximized => maximized = true,
+                aster_core::config::StartState::FullScreen => {
+                    node.window.enter_full();
+                    update_size(&node.window);
+                }
+            }
         }
         node.queue.borrow_mut().push_back(Event::Animations(system_animations()));
         node.ready.set(true);
@@ -1632,7 +1666,7 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
         }
         WM_ERASEBKGND => Some(LRESULT(1)),
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
-            SetCursor(Some(load_cursor(w.cursor.get())));
+            SetCursor(load_cursor(w.cursor.get()));
             Some(LRESULT(1))
         }
         WM_SETFOCUS | WM_KILLFOCUS => {

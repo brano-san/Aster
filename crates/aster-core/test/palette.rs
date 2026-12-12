@@ -45,7 +45,7 @@ fn palette_search_finds_english_paths_in_russian_and_formats_nested_paths() {
 fn settings_run_buttons_and_picker_window_commands_are_listed_and_bindable() {
     use crate::settings::{Control, SETTINGS};
     let mut a = app();
-    let mut actions: Vec<_> = SETTINGS.iter().filter_map(|setting| match setting.control {
+    let mut actions: Vec<_> = SETTINGS.iter().filter(|setting| setting.for_this_os()).filter_map(|setting| match setting.control {
         Control::Run { action, .. } => Some(action.clone()),
         _ => None,
     }).collect();
@@ -55,7 +55,7 @@ fn settings_run_buttons_and_picker_window_commands_are_listed_and_bindable() {
     }
     let picks = a.command_picks();
     for action in actions {
-        assert!(Action::all().any(|candidate| candidate == action));
+        assert!(Action::all().any(|candidate| candidate == action), "{action:?}");
         assert_eq!(Action::from_id(&action.id()), Some(action.clone()));
         if let Action::DefaultTerminal(enable) = &action {
             use crate::default_terminal::State;

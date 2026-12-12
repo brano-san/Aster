@@ -78,3 +78,16 @@ fn clipboard_offer_serves_plaintext_and_html_from_the_same_selection() {
     assert!(!plain_offer.has_type(&TypeHint::Html));
     assert!(plain_offer.has_type(&TypeHint::Plaintext));
 }
+
+#[test]
+fn portal_activation_follows_the_first_remaining_window() {
+    let (tx, rx) = mpsc::channel();
+    let mut windows = vec![3, 5, 6];
+    let mut targets = Vec::new();
+    for _ in 0..4 {
+        tx.send(()).unwrap();
+        dispatch_hotkeys(&rx, &windows, |id| targets.push(*id));
+        if !windows.is_empty() { windows.remove(0); }
+    }
+    assert_eq!(targets, [3, 5, 6]);
+}

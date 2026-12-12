@@ -61,3 +61,17 @@ fn one_wheel_notch_moves_the_profile_picker_by_one_row() {
     a.on_event(Event::PreciseWheel { dx: 0.0, dy: -10.0, pixels_per_notch: 120.0 });
     assert_eq!(a.overlay.as_ref().unwrap().selected, 2);
 }
+
+#[test]
+fn scrolling_reuses_overlay_geometry_but_filtering_or_resizing_rebuilds_it() {
+    let picks = ["first", "second"].map(|label| Pick { label: label.into(), ..Pick::default() });
+    let mut overlay = Overlay::new(OverlayKind::Commands, picks.into());
+    let rect = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let initial = OverlayList::cached(rect, 1.0, &overlay, None);
+    overlay.select(1);
+    assert!(std::sync::Arc::ptr_eq(&initial, &OverlayList::cached(rect, 1.0, &overlay, None)));
+    overlay.set_query("s");
+    let filtered = OverlayList::cached(rect, 1.0, &overlay, None);
+    assert!(!std::sync::Arc::ptr_eq(&initial, &filtered));
+    assert!(!std::sync::Arc::ptr_eq(&filtered, &OverlayList::cached(rect, 1.25, &overlay, None)));
+}

@@ -33,7 +33,7 @@ pub(crate) struct ConfigEditor {
     modified: bool,
     validation: Validation,
     saving: bool,
-    dragging: bool,
+    pub(crate) dragging: bool,
     feedback: Option<String>,
     paste_sequence: u64,
     pending_paste: Option<u64>,
@@ -336,7 +336,7 @@ impl App {
         let editor = self.config_editor.editor_mut(side);
         if mods.ctrl && matches!(key, Key::Char('C') | Key::Char('X')) {
             if !editor.selection().is_empty() {
-                self.effects.push(Effect::SetClipboard(editor.selected_text().into()));
+                self.effects.push(Effect::SetClipboard(crate::secret_mask::copy(&self.secret_patterns, editor.selected_text())));
                 if key == Key::Char('X') && writable && editor.insert("") { self.config_editor.changed(); }
             }
         } else {
@@ -344,7 +344,7 @@ impl App {
             let changed = editor.key(key, mods, view.rows(), writable);
             editor.reveal_cursor(view.rows(), view.cols());
             if before != editor.selection() && !editor.selection().is_empty() {
-                self.effects.push(Effect::SetPrimarySelection(editor.selected_text().to_owned()));
+                self.effects.push(Effect::SetPrimarySelection(crate::secret_mask::copy(&self.secret_patterns, editor.selected_text())));
             }
             if changed { self.config_editor.changed(); }
         }
@@ -404,7 +404,7 @@ impl App {
         if !std::mem::take(&mut self.config_editor.dragging) { return false; }
         if let Some(side) = self.config_editor.focus {
             let text = self.config_editor.editor_mut(side).selected_text();
-            if !text.is_empty() { self.effects.push(Effect::SetPrimarySelection(text.to_owned())); }
+            if !text.is_empty() { self.effects.push(Effect::SetPrimarySelection(crate::secret_mask::copy(&self.secret_patterns, text))); }
         }
         true
     }

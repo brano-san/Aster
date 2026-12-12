@@ -127,6 +127,15 @@ pub fn directory(settings: &Settings, base: Option<&Path>) -> io::Result<PathBuf
 }
 
 pub fn file_name(template: &str, profile: &str, host: &str, seconds: u64, pid: u32) -> io::Result<String> {
+    use aster_platform::Platform;
+    #[cfg(windows)]
+    use aster_platform_windows::Windows as Native;
+    #[cfg(target_os = "linux")]
+    use aster_platform_linux::Linux as Native;
+    file_name_at(template, profile, host, seconds, pid, Native::local_datetime(seconds))
+}
+
+fn file_name_at(template: &str, profile: &str, host: &str, seconds: u64, pid: u32, local: Option<[u16; 6]>) -> io::Result<String> {
     let valid = |c: char| !c.is_control() && !r#"<>:"/\|?*"#.contains(c);
     let safe = |s: &str| s.chars().map(|c| if valid(c) { c } else { '_' }).collect::<String>();
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid log file name template");
@@ -137,8 +146,10 @@ pub fn file_name(template: &str, profile: &str, host: &str, seconds: u64, pid: u
         out.push_str(&rest[..at]);
         let (key, tail) = rest[at..].strip_prefix('{').and_then(|s| s.split_once('}')).ok_or_else(invalid)?;
         out.push_str(&match key {
-            "profile" => safe(profile), "host" => safe(host), "pid" => pid.to_string(), "date" => aster_core::sync::date(seconds),
-            "time" => format!("{:02}{:02}{:02}", seconds / 3600 % 24, seconds / 60 % 60, seconds % 60),
+            "profile" => safe(profile), "host" => safe(host), "pid" => pid.to_string(),
+            "date" => local.map_or_else(|| aster_core::sync::date(seconds), |[y, m, d, ..]| format!("{y:04}-{m:02}-{d:02}")),
+            "time" => local.map_or_else(|| format!("{:02}{:02}{:02}", seconds / 3600 % 24, seconds / 60 % 60, seconds % 60),
+                |[.., h, m, s]| format!("{h:02}{m:02}{s:02}")),
             _ => return Err(invalid()),
         });
         rest = tail;
@@ -178,13 +189,17 @@ struct Stream {
     line_mask: Option<Arc<Patterns>>,
     pem: PemState,
     escape: Escape,
+    csi: Vec<u8>,
+    alternate: bool,
+    carriage_return: bool,
     line: Vec<u8>,
     oversized: bool,
 }
 
 impl Stream {
     fn new(mode: Mode, mask: Option<Arc<Patterns>>) -> Self {
-        Self { mode, line_mask: mask.clone(), mask, pem: Default::default(), escape: Escape::Text, line: Vec::new(), oversized: false }
+        Self { mode, line_mask: mask.clone(), mask, pem: Default::default(), escape: Escape::Text, line: Vec::new(), oversized: false,
+            csi: Vec::new(), alternate: false, carriage_return: false }
     }
 
     fn set_mask(&mut self, mask: Option<Arc<Patterns>>) {
@@ -195,45 +210,81 @@ impl Stream {
     fn feed(&mut self, bytes: &[u8], out: &mut impl Write) -> io::Result<()> {
         if self.mode == Mode::RawBytes && self.line_mask.is_none() { return out.write_all(bytes); }
         for &b in bytes {
-            if self.mode == Mode::PlainText && !self.printable(b) { continue; }
+            let mut b = b;
+            if self.mode == Mode::PlainText {
+                let alternate = self.alternate;
+                let printable = self.plain_byte(b);
+                if self.alternate && !alternate {
+                    if !self.line.is_empty() || self.oversized {
+                        self.commit(out)?;
+                        out.write_all(b"\n")?;
+                    }
+                    out.write_all(b"[full-screen program output omitted]\n")?;
+                }
+                let Some(byte) = printable.filter(|_| !self.alternate) else { continue };
+                b = byte;
+                if b == b'\r' { self.carriage_return = true; continue; }
+                if self.carriage_return && b != b'\n' {
+                    if self.oversized { out.write_all(b"\n")?; self.oversized = false; }
+                    self.line.clear();
+                    self.carriage_return = false;
+                }
+            }
             if b == b'\n' {
                 self.commit(out)?;
                 out.write_all(b"\n")?;
             } else if self.mode == Mode::RawBytes && self.line_mask.is_none() {
                 out.write_all(&[b])?;
-            } else if self.line.len() < LIMIT {
+            } else if !self.oversized {
                 self.line.push(b);
-            } else { self.oversized = true; }
+                if self.line.len() == LIMIT {
+                    self.commit(out)?;
+                    out.write_all(b" [line truncated]")?;
+                    self.oversized = true;
+                }
+            }
         }
         Ok(())
     }
 
-    fn printable(&mut self, b: u8) -> bool {
+    fn plain_byte(&mut self, b: u8) -> Option<u8> {
         use Escape::*;
         self.escape = match (self.escape, b) {
             (Terminator, b'\\') | (String, 7) => Text,
             (String | Terminator, 27) => Terminator,
             (String | Terminator, _) => String,
             (_, 27) => Start,
-            (Start, b'[') => Csi,
+            (Start, b'[') => { self.csi.clear(); Csi }
             (Start, b']' | b'P' | b'^' | b'_' | b'X') => String,
             (Start | Intermediate, 32..=47) => Intermediate,
-            (Start | Intermediate, _) | (Csi, 64..=126) => Text,
-            (Csi, _) => Csi,
-            (Text, _) => return b >= 32 && b != 127 || matches!(b, b'\n' | b'\r' | b'\t' | 8),
+            (Start | Intermediate, _) => Text,
+            (Csi, 64..=126) => {
+                if matches!(b, b'h' | b'l') && self.csi.strip_prefix(b"?").is_some_and(|args|
+                    args.split(|&v| v == b';').any(|mode| matches!(mode, b"47" | b"1047" | b"1049"))) {
+                    self.alternate = b == b'h';
+                }
+                if b == b'K' && matches!(self.csi.as_slice(), b"" | b"0") {
+                    self.escape = Text;
+                    return Some(0);
+                }
+                Text
+            }
+            (Csi, _) => { if self.csi.len() < 64 { self.csi.push(b); } Csi }
+            (Text, _) => return (b >= 32 && b != 127 || matches!(b, b'\n' | b'\r' | b'\t' | 8)).then_some(b),
         };
-        false
+        None
     }
 
     fn commit(&mut self, out: &mut impl Write) -> io::Result<()> {
-        if self.oversized { return Err(io::Error::other("session log line exceeds size limit")); }
+        self.oversized = false;
+        self.carriage_return = false;
         if self.mode == Mode::PlainText {
             let text = String::from_utf8_lossy(&self.line);
             let mut cells = Vec::new();
             let mut pos = 0usize;
             for ch in text.chars() {
                 match ch {
-                    '\r' => pos = 0,
+                    '\0' => cells.truncate(pos),
                     '\u{8}' => pos = pos.saturating_sub(1),
                     ch => {
                         if pos == cells.len() { cells.push(ch); } else { cells[pos] = ch; }

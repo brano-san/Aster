@@ -169,6 +169,7 @@ pub enum Event {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CursorIcon {
+    Hidden,
     Default,
     Text,
     Hand,

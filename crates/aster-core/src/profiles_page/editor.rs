@@ -26,7 +26,7 @@ enum Field {
     Stop, Flow, Slow, Address, Input, Output, InLines, OutLines, Backspace, Expect, Send, Regex, Optional,
     ProxyMethod, ProxyTarget, Auth, Password, SetPassword, ForgetPassword, BrowseKey, ImportKey, VaultKey,
     ForwardType, ForwardListen, ForwardDestination, ForwardDescription, AddForward,
-    ForwardAgent, ReuseSession, RemoteSession,
+    ForwardAgent, ReuseSession, RemoteSession, FilesOnly,
     AlgorithmCategory, AlgorithmCheck, Timestamps, LogMode, LogFolder, LogName,
 }
 
@@ -61,7 +61,7 @@ impl Field {
             Self::ForwardType => t("Forward type"), Self::ForwardListen => t("Listening address"),
             Self::ForwardDestination => t("Forward to"), Self::ForwardDescription => t("Forward description"),
             Self::AddForward => t("Add port forward"),
-            Self::ForwardAgent => t("Forward the SSH agent"), Self::ReuseSession => t("Reuse SSH connection"), Self::RemoteSession => t("Keep session on the server"),
+            Self::ForwardAgent => t("Forward the SSH agent"), Self::ReuseSession => t("Reuse SSH connection"), Self::RemoteSession => t("Keep session on the server"), Self::FilesOnly => t("Files only (SFTP)"),
             Self::AlgorithmCategory => t("Algorithm category"), Self::AlgorithmCheck => "",
         }
     }
@@ -203,7 +203,7 @@ const NEWLINES: &[(&str, &str)] = &[("keep", "Keep"), ("strip", "Strip"), ("cr",
 const BACKSPACES: &[(&str, &str)] = &[("backspace", "Backspace"), ("ctrl-h", "Ctrl+H"), ("ctrl-?", "Ctrl+?"), ("delete", "Delete")];
 const PARITIES: &[(&str, &str)] = &[("none", "None"), ("odd", "Odd"), ("even", "Even")];
 const WINDOWS_PARITIES: &[(&str, &str)] = &[("mark", "Mark"), ("space", "Space")];
-const FLOWS: &[(&str, &str)] = &[("none", "None"), ("software", "XON/XOFF"), ("hardware", "RTS/CTS"), ("xany", "XON/XOFF/XANY")];
+const FLOWS: &[(&str, &str)] = &[("none", "None"), ("software", "XON/XOFF"), ("hardware", "RTS/CTS")];
 
 fn command_line(p: &Profile) -> String {
     if p.command.is_empty() && p.args.is_empty() { return String::new(); }
@@ -525,11 +525,14 @@ fn serial_tab(p: &Profile, defaults: Option<&ProfileDefaults>, ports: &[String])
     };
     let mut speeds = options(&[("?", "Ask when connecting")], true);
     speeds.extend(serial::BAUDS.iter().map(|baud| (baud.to_string(), baud.to_string())));
-    let mut devices = options(&[], true);
+    let mut devices = options(&[("", "Ask every time")], false);
     devices.extend(names(ports));
     let mut parities = options(PARITIES, true);
+    let mut flows = options(FLOWS, true);
     if cfg!(windows) {
         parities.extend(options(WINDOWS_PARITIES, false));
+    } else {
+        flows.extend(options(&[("xany", "XON/XOFF/XANY")], false));
     }
     let digits = |values: &[&str]| {
         let mut choices = options(&[], true);
@@ -541,8 +544,8 @@ fn serial_tab(p: &Profile, defaults: Option<&ProfileDefaults>, ports: &[String])
         Field::Speed.choice(optional(s.speed), speeds, true),
         Field::Bits.choice(optional(s.data_bits), digits(&["5", "6", "7", "8"]), false),
         Field::Parity.choice(enum_text(s.parity), parities, false),
-        Field::Stop.choice(optional(s.stop_bits), digits(&["1", "1.5", "2"]), false),
-        Field::Flow.choice(enum_text(s.flow), options(FLOWS, true), false),
+        Field::Stop.choice(optional(s.stop_bits), digits(if cfg!(windows) { &["1", "1.5", "2"] } else { &["1", "2"] }), false),
+        Field::Flow.choice(enum_text(s.flow), flows, false),
         Field::Slow.toggle(s.slow, true),
     ])
 }
@@ -587,7 +590,7 @@ impl ProfileEditor {
             user: self.ssh_user(), port, identity_files, keepalive_ms: self.number(Field::Keepalive)?,
             proxy: self.ssh_proxy()?, auth: enum_value(self.value(Field::Auth)),
             forwards: self.ssh_forwards()?, inherit_forwards: old.is_some_and(|o| o.inherit_forwards),
-            forward_agent: self.flag(Field::ForwardAgent), reuse_session: self.flag(Field::ReuseSession), remote_session: self.flag(Field::RemoteSession),
+            forward_agent: self.flag(Field::ForwardAgent), reuse_session: self.flag(Field::ReuseSession), remote_session: self.flag(Field::RemoteSession), files_only: self.flag(Field::FilesOnly),
             keepalive_count: self.number(Field::Count)?, ready_timeout_ms: self.number(Field::Timeout)?,
             skip_banner: self.flag(Field::Banner), remember_cwd: self.flag(Field::Remember), x11: self.flag(Field::X11),
             term: self.opt(Field::Term), algorithms: self.ssh_algorithm_options(),
@@ -703,7 +706,7 @@ impl ProfileEditor {
         let required = match self.kind {
             "local" => !p.command.trim().is_empty(),
             "ssh" => resolved.ssh.as_deref().is_some_and(|s| !s.trim().is_empty()),
-            "serial" => resolved.serial.as_deref().is_some_and(|s| serial::parse(s).is_ok()),
+            "serial" => resolved.serial.as_deref().is_some_and(|s| serial::parse_profile(s).is_ok()),
             "socket" => resolved.socket.as_deref().is_some_and(|s| aster_proto::address::parse(s).is_ok()),
             _ => true,
         };
@@ -717,7 +720,7 @@ impl ProfileEditor {
                     }
                     target.display()
                 }).unwrap_or_default(),
-                "serial" => resolved.serial.as_deref().and_then(|spec| serial::parse(spec).ok()).map(|settings| settings.port).unwrap_or_default(),
+                "serial" => resolved.serial.as_deref().and_then(|spec| serial::parse(spec).ok()).map(|settings| settings.port).unwrap_or_else(|| t("Serial").into()),
                 "socket" => resolved.socket.as_deref().and_then(|address| aster_proto::address::parse(address).ok()).map(|address| address.authority()).unwrap_or_default(),
                 "layout" => t("Layout").into(),
                 _ => command_line(&resolved),

@@ -33,6 +33,7 @@ pub struct SshOptions {
     pub forward_agent: Option<bool>,
     pub reuse_session: Option<bool>,
     pub remote_session: Option<bool>,
+    pub files_only: Option<bool>,
     pub x11: Option<bool>,
     pub algorithms: Option<AlgorithmOptions>,
 }
@@ -153,6 +154,7 @@ pub struct HostKeyAnswer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SshEvent {
     ConnectedHost(String),
+    FilesOnly(String),
     RemoteShell(crate::remote_shell::Report),
     HostKey(HostKeyPrompt),
     Challenge(InteractiveChallenge),

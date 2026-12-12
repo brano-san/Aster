@@ -1,5 +1,5 @@
 use aster_core::profile::Stream;
-use aster_platform::Spawned;
+use aster_platform::{ProtectedWriter, Pty, Spawned};
 use aster_proto::stream::{Incoming, Outgoing};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::io::{self, Read, Write};
@@ -13,6 +13,40 @@ struct Keys {
     line: Line,
     outgoing: Arc<Mutex<Outgoing>>,
     display: Sender<Option<Vec<u8>>>,
+}
+
+struct StreamPty {
+    inner: Box<dyn Pty>,
+    line: std::sync::Weak<Mutex<Box<dyn Write + Send>>>,
+    outgoing: std::sync::Weak<Mutex<Outgoing>>,
+}
+
+impl Pty for StreamPty {
+    fn protected_writer(&self) -> Option<ProtectedWriter> {
+        let protected = self.inner.protected_writer();
+        if self.inner.host_session_id().is_some() || protected.is_some() { return protected; }
+        let line = self.line.upgrade()?;
+        let outgoing = self.outgoing.upgrade()?;
+        Some(Box::new(move |bytes| {
+            let bytes = outgoing.lock().map_err(|_| io::ErrorKind::BrokenPipe)?.protected_input(&bytes);
+            let mut writer = line.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+            writer.write_all(&bytes)?;
+            writer.flush()
+        }))
+    }
+
+    fn repaints_on_resize(&self) -> bool { self.inner.repaints_on_resize() }
+    fn handover_master(&self) -> Option<std::fs::File> { self.inner.handover_master() }
+    fn handover_startup(&self) -> Option<&std::path::Path> { self.inner.handover_startup() }
+    fn wake_host_reader(&self) { self.inner.wake_host_reader(); }
+    fn host_readable(&self) -> io::Result<bool> { self.inner.host_readable() }
+    fn resize(&self, cols: u16, rows: u16) { self.inner.resize(cols, rows); }
+    fn force_resize(&self, cols: u16, rows: u16) { self.inner.force_resize(cols, rows); }
+    fn kill(&self) { self.inner.kill(); }
+    fn pid(&self) -> u32 { self.inner.pid() }
+    fn host_session_id(&self) -> Option<u64> { self.inner.host_session_id() }
+    fn detach(&self) { self.inner.detach(); }
+    fn wait_host_close(&self, timeout: std::time::Duration) -> bool { self.inner.wait_host_close(timeout) }
 }
 
 impl Write for Keys {
@@ -125,7 +159,7 @@ pub fn wrap_with_drain(spawned: Spawned, stream: Option<&Stream>, timeout: Optio
             } else { incoming.feed(&buf[..n]) };
             if !received.display.is_empty() {
                 let mut editor = input.lock().unwrap();
-                if data_tx.send(Some(editor.device_output(received.display))).is_err() { return; }
+                if data_tx.send(Some(editor.device_output(received.display, aster_vt::character_width))).is_err() { return; }
             }
             if !send_reply(&replies, &received.reply) {
                 return;
@@ -144,7 +178,7 @@ pub fn wrap_with_drain(spawned: Spawned, stream: Option<&Stream>, timeout: Optio
     }
     let (drained, finished) = crossbeam_channel::bounded::<()>(0);
     Spawned {
-        pty,
+        pty: Box::new(StreamPty { inner: pty, line: Arc::downgrade(&line), outgoing: Arc::downgrade(&outgoing) }),
         reader: Box::new(Shown { data, buf: Vec::new(), at: 0, drained: Some(drained) }),
         writer: Box::new(Keys { line, outgoing, display }),
         raw: Some(Box::new(Locked(raw))),

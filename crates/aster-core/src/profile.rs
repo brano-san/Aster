@@ -131,6 +131,7 @@ fn inherit_ssh(options: &mut SshOptions, defaults: &SshOptions) {
         options.inherit_forwards = defaults.inherit_forwards;
     }
     fill(&mut options.forward_agent, &defaults.forward_agent);
+    fill(&mut options.files_only, &defaults.files_only);
     fill(&mut options.remote_session, &defaults.remote_session);
     fill(&mut options.reuse_session, &defaults.reuse_session);
     fill(&mut options.user, &defaults.user);

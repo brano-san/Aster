@@ -19,13 +19,23 @@ fn request() -> SpawnRequest {
 
 #[derive(Clone, Default)]
 struct Seen {
+    protected: Arc<AtomicBool>,
     sizes: Arc<Mutex<Vec<(u16, u16)>>>,
     killed: Arc<AtomicBool>,
 }
 
-struct FakePty(Seen, Arc<Mutex<Option<std::sync::mpsc::Sender<u32>>>>);
+struct FakePty(Seen, Arc<Mutex<Option<std::sync::mpsc::Sender<u32>>>>, std::io::PipeWriter);
 
 impl Pty for FakePty {
+    fn protected_writer(&self) -> Option<crate::ProtectedWriter> {
+        let seen = self.0.protected.clone();
+        let input = self.2.try_clone().unwrap();
+        Some(Box::new(move |bytes| {
+            seen.store(true, Ordering::SeqCst);
+            (&input).write_all(&bytes)
+        }))
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
         self.0.sizes.lock().unwrap().push((cols, rows));
     }
@@ -67,7 +77,7 @@ fn fake_shell(seen: Seen) -> Spawned {
             }
         }
     });
-    Spawned { pty: Box::new(FakePty(seen, exit)), reader: Box::new(out_read), writer: Box::new(in_write), raw: None, wait: Box::new(move || exit_rx.recv().ok()) }
+    Spawned { pty: Box::new(FakePty(seen, exit, in_write.try_clone().unwrap())), reader: Box::new(out_read), writer: Box::new(in_write), raw: None, wait: Box::new(move || exit_rx.recv().ok()) }
 }
 
 fn connected(token_host: &'static str, token_client: &str, seen: Seen, spawn_fails: bool) -> Result<Spawned, PlatformError> {
@@ -199,6 +209,7 @@ fn persistent_connections_replay_output_and_keep_sessions_independent() {
     read_some(&mut *reader, "echo:history");
     pty.protected_writer().unwrap()(b"test-value".to_vec()).unwrap();
     read_some(&mut *reader, "echo:test-value");
+    assert!(seen.protected.load(Ordering::SeqCst));
     writer.write_all(b"\r\n\x1b]133;A\x07").unwrap();
     read_some(&mut *reader, "\x1b]133;A\x07");
     pty.detach();

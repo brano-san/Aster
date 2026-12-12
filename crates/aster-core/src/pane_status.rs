@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Status {
+    pub nested: Option<crate::nested_shell::Offer>,
     seq: u64,
     prompt: u64,
     due: Option<Instant>,
@@ -67,6 +68,14 @@ impl App {
             }
             let previous = (pane.status.needs_input, pane.status.state);
             let mut terminal = pane.terminal.lock();
+            if let Some(offer) = &mut pane.status.nested {
+                if !offer.active(&terminal, &self.config.terminal, pane.generation) {
+                    pane.status.nested = None;
+                    self.dirty = true;
+                } else {
+                    self.dirty |= offer.observe(now, terminal.output_seq());
+                }
+            }
             self.dirty |= terminal.expire_progress(now);
             pane.status.progress_due = terminal.progress_deadline();
             if Some(id) == focus { terminal.acknowledge_done(); }
@@ -85,7 +94,7 @@ impl App {
     }
 
     pub(crate) fn pane_status_deadline(&self, now: Instant) -> Option<Instant> {
-        let needs_input = self.panes.values().filter_map(|p| p.status.due).min();
+        let needs_input = self.panes.values().flat_map(|p| p.status.due.into_iter().chain(p.status.nested.as_ref().and_then(|o| o.due))).min();
         let programs = self.tabs.iter().filter(|_| self.focused).filter_map(|t| self.panes.get(&t.focus))
             .filter(|p| p.exited.is_none() && p.profile.is_local() && !p.profile.viewer && p.pid.is_some_and(|pid| pid != 0) && p.status.probe.is_none())
             .map(|p| p.status.next_probe.unwrap_or(now)).min();

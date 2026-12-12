@@ -67,6 +67,7 @@ impl App {
     }
 
     fn keep_closed(&mut self, index: usize, place: Place) {
+        self.undo_pressed = false;
         let until = self.clock() + Duration::from_secs(u64::from(self.config.terminal.undo_close_seconds));
         for pane in place.panes() {
             if self.files.as_ref().is_some_and(|f| f.pane == pane) { self.close_files(); }
@@ -108,6 +109,7 @@ impl App {
     }
 
     pub(crate) fn undo_close(&mut self) -> bool {
+        self.undo_pressed = false;
         self.expire_closed(self.clock());
         let Some(pending) = self.pending_closes.pop() else { return false };
         let workspace = match &pending.place {
@@ -174,6 +176,14 @@ impl App {
         }
     }
 
+    pub fn restart_panes(&self) -> std::collections::HashSet<PaneId> {
+        let mut keep: std::collections::HashSet<_> = self.panes.keys().copied().collect();
+        for pending in &self.pending_closes {
+            for pane in pending.place.panes() { keep.remove(&pane); }
+        }
+        keep
+    }
+
     pub(crate) fn awaiting_undo(&self, pane: PaneId) -> bool {
         self.pending_closes.iter().any(|pending| match &pending.place {
             Place::Tab(tab) => tab.root.contains(pane),
@@ -191,18 +201,21 @@ impl App {
         saved
     }
 
-    pub(crate) fn undo_toast_rect(&self, now: Instant) -> Option<Rect> {
-        if !self.pending_closes.iter().any(|p| now < p.until) || self.overlay.is_some() || self.menu.is_some()
-            || self.close_confirm.is_some() || self.vault_prompt.is_some() || self.paste_confirm.is_some() { return None; }
+    pub(crate) fn undo_toast_rect(&self, now: Instant) -> Option<(Rect, Rect)> {
+        if !self.pending_closes.iter().any(|p| now < p.until) || self.pointer_owner() != crate::pointer::Owner::Base { return None; }
         let r = self.chrome.content;
         let s = self.ui();
-        let w = (162.0 * s).min(r.w);
-        let h = (32.0 * s).min(r.h);
-        Some(Rect::new(r.x + (r.w - w) * 0.5, (r.y + r.h - h - 12.0 * s).max(r.y), w, h).snap())
+        let w = (202.0 * s).min(r.w);
+        let h = (44.0 * s).min(r.h);
+        let frame = Rect::new(r.x + (r.w - w) * 0.5, (r.y + 12.0 * s).min(r.bottom() - h), w, h).snap();
+        let pad = (7.0 * s).min(h / 4.0).min(w / 4.0);
+        let width = (98.0 * s).min(w - pad * 2.0);
+        let button = Rect::new(frame.right() - pad - width, frame.y + pad, width, frame.h - pad * 2.0).snap();
+        Some((frame, button))
     }
 
     pub(crate) fn undo_hit(&self, x: f32, y: f32) -> bool {
-        self.undo_toast_rect(self.clock()).is_some_and(|r| r.contains(x, y))
+        self.undo_toast_rect(self.clock()).is_some_and(|(_, button)| button.contains(x, y))
     }
 }
 

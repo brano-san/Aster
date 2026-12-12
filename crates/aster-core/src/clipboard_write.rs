@@ -89,9 +89,9 @@ impl App {
     }
 
     pub(crate) fn finish_program_read(&mut self, pane: PaneId, generation: u64, selection: u8, bell: bool, text: String) {
-        if self.config.terminal.clipboard_read == ClipboardRead::Off || text.len() > MAX_BYTES
+        if self.config.terminal.clipboard_read == ClipboardRead::Off
             || !self.panes.get(&pane).is_some_and(|p| p.generation == generation && p.exited.is_none()) { return; }
-        let encoded = crate::update::base64_encode(text.as_bytes());
+        let encoded = if text.len() > MAX_BYTES { String::new() } else { crate::update::base64_encode(text.as_bytes()) };
         let bytes = format!("\x1b]52;{};{encoded}{}", char::from(selection), if bell { "\x07" } else { "\x1b\\" }).into_bytes();
         self.effects.push(Effect::Write { pane, bytes });
     }
@@ -103,7 +103,7 @@ impl App {
     pub(crate) fn program_clipboard_write(&mut self, pane: PaneId, text: String) {
         let allowed = self.clipboard_writes.allowed.contains(&pane);
         match decide(self.clipboard_write_policy(pane), allowed, text.len()) {
-            Decision::Write => self.effects.push(Effect::SetClipboard(text)),
+            Decision::Write => self.effects.push(Effect::SetClipboard(self.redact_output(text))),
             Decision::Drop => {}
             Decision::TooLarge => self.notify_clipboard_too_large(),
             Decision::Ask => {
@@ -153,7 +153,7 @@ impl App {
         if remember && self.panes.contains_key(&pane) {
             self.clipboard_writes.allowed.insert(pane);
         }
-        self.effects.push(Effect::SetClipboard(text));
+        self.effects.push(Effect::SetClipboard(self.redact_output(text)));
     }
 
     pub(crate) fn forget_clipboard_writes(&mut self, pane: PaneId) {

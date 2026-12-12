@@ -279,7 +279,17 @@ impl App {
                     (cwd, Vec::new())
                 } else {
                     let cwd = self.pane_cwd(*id);
-                    let buffer = pane.restore_buffer.as_deref().map_or_else(|| pane.terminal.lock().saved_tail(BUFFER_LINES), <[String]>::to_vec);
+                    let buffer = if let Some(mask) = &self.secret_patterns {
+                        let lines = pane.restore_buffer.as_deref().map_or_else(
+                            || pane.terminal.lock().saved_tail_with(BUFFER_LINES, |text| std::borrow::Cow::Owned(mask.redact(text))),
+                            <[String]>::to_vec,
+                        );
+                        let mut bytes = lines.join("\n").into_bytes();
+                        mask.mask_bytes(&mut bytes);
+                        if lines.is_empty() { lines } else { String::from_utf8_lossy(&bytes).split('\n').map(str::to_owned).collect() }
+                    } else {
+                        pane.restore_buffer.as_deref().map_or_else(|| pane.terminal.lock().saved_tail(BUFFER_LINES), <[String]>::to_vec)
+                    };
                     (cwd, buffer)
                 };
                 NodeState::Pane(Box::new(PaneState { profile: pane.source_profile.clone(), name: pane.name.clone(), cwd, buffer, host_id: pane.host_id }))

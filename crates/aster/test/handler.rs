@@ -32,7 +32,7 @@ fn startup_paste_opens_a_tab_in_an_empty_restored_workspace() {
     let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "shell", &[])], true, None, Arc::new(|| {}));
     let saved = WindowState { workspace: Some("Build".into()), ..WindowState::default() };
     let request = Request { cwd: None, command: Command::Paste { text: "hello".into() } };
-    populate_window(&mut app, Some(saved), true, Some(request), false);
+    populate_window(&mut app, Some(saved), true, Some(request), false, false);
     assert_eq!(app.tab_count(), 1);
     assert_eq!(app.snapshot().workspace.as_deref(), Some("Build"));
 }
@@ -61,4 +61,23 @@ fn only_closed_tabs_are_kept_from_saved_windows_in_one_window() {
     use aster_core::session::WindowState;
     let saved: WindowState = serde_json::from_str(r#"{"tabs":[],"active":0,"closed":[]}"#).unwrap();
     assert!(closed_only(vec![saved.clone(), saved]).is_empty());
+}
+
+#[test]
+fn first_window_launch_never_prints_to_the_parent_console() {
+    for command in [Command::Profile { name: "Build".into() }, Command::Run { command: vec!["build".into()], pause: false, dir: None }] {
+        let mut app = App::new(Config::default(), vec![Profile::new("local:a", "Build", "shell", &[])], true, None, Arc::new(|| {}));
+        populate_window(&mut app, None, true, Some(Request { command, cwd: None }), false, false);
+        assert!(app.cli_focused_id().is_some());
+        assert_eq!(app.tab_count(), 1);
+    }
+}
+
+#[test]
+fn queued_launch_from_tray_has_no_extra_default_tab() {
+    let mut app = App::new(Config::default(), vec![Profile::new("local:a", "Build", "shell", &[])], true, None, Arc::new(|| {}));
+    populate_window(&mut app, None, true, None, false, true);
+    assert_eq!(app.tab_count(), 0);
+    assert!(app.open_named_profile("Build"));
+    assert_eq!(app.tab_count(), 1);
 }

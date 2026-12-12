@@ -54,7 +54,7 @@ fn terminal_font_weights_invalidate_existing_directwrite_formats() {
 #[test]
 fn ranges_override_primary_and_bold_uses_its_configured_family_and_stretch() {
     let mut text = DWriteText::new().unwrap();
-    let plan = FontPlan { stretch: 3, styles: ["Arial".into(), String::new(), String::new()], ranges: vec![('A', 'B', "Times New Roman".into())] };
+    let plan = FontPlan { stretch: 3, styles: ["Arial".into(), String::new(), String::new()], ranges: vec![('A', 'B', "Times New Roman".into())], ..Default::default() };
     text.set_terminal_plan(&plan);
     text.set_mono_font("Consolas", [400, 700]);
     let regular = FontStyle::new(FontFamily::Mono, 16.0, false);
@@ -138,4 +138,27 @@ fn missing_family_enumerates_the_renderer_default_faces() {
     let faces = font_faces("Aster Missing Font Fixture").unwrap();
     assert!(!faces.is_empty());
     assert_eq!(faces, font_faces("").unwrap());
+}
+
+#[test]
+fn terminal_typography_updates_custom_tags_and_axis_coordinates() {
+    let mut text = DWriteText::new().unwrap();
+    let plan = FontPlan { features: vec![(*b"zero", true), (*b"calt", false)], variations: vec![(*b"wght", 450.0)], ..Default::default() };
+    text.set_terminal_plan(&plan);
+    assert_eq!(text.axes[0].axisTag, DWRITE_FONT_AXIS_TAG_WEIGHT);
+    assert_eq!(text.axes[0].value, 450.0);
+    for (index, typography) in text.typography.iter().enumerate() {
+        unsafe {
+            assert_eq!(typography.GetFontFeatureCount(), 3);
+            assert_eq!(typography.GetFontFeature(0).unwrap().parameter, index as u32);
+            assert_eq!(typography.GetFontFeature(1).unwrap().parameter, 0);
+            assert_eq!(typography.GetFontFeature(2).unwrap().nameTag.0, u32::from_le_bytes(*b"zero"));
+        }
+    }
+    let mut shaped = ShapedText::default();
+    text.shape("000", FontStyle::new(FontFamily::Mono, 16.0, false), &mut shaped);
+    assert!(!shaped.glyphs.is_empty());
+    text.set_terminal_plan(&FontPlan::default());
+    assert!(text.axes.is_empty());
+    assert_eq!(unsafe { text.typography[0].GetFontFeatureCount() }, 2);
 }

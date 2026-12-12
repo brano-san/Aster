@@ -87,10 +87,11 @@ pub(crate) struct Marks {
     base: i64,
     pub(crate) record_commands: bool,
     matches: BTreeMap<u64, Position>,
+    pem: BTreeMap<i64, bool>,
     prompts: BTreeSet<Position>,
     navigation: Option<Position>,
     input: Option<Position>,
-    prompt_open: bool,
+    pub(crate) prompt_open: bool,
     redraw_prompt: Option<Position>,
     input_end: Option<Position>,
     right_prompt: Option<Position>,
@@ -219,6 +220,9 @@ impl Marks {
     }
 
     fn remap(&mut self, mut position: impl FnMut(Position) -> Option<Position>) {
+        self.pem = std::mem::take(&mut self.pem).into_iter().filter_map(|(row, state)| {
+            position(Position { row, column: 0 }).filter(|p| p.column == 0 && p.row <= self.base).map(|p| (p.row, state))
+        }).collect();
         self.prompts = std::mem::take(&mut self.prompts).into_iter().filter_map(&mut position).collect();
         self.matches.retain(|_, p| if let Some(next) = position(*p) { *p = next; true } else { false });
         self.navigation = self.navigation.and_then(&mut position);
@@ -245,6 +249,8 @@ impl Marks {
 
     pub(crate) fn retain_history(&mut self, history: usize, rows: usize) {
         let oldest = self.base - history as i64;
+        if history == 0 { self.pem.clear(); }
+        while self.pem.first_key_value().is_some_and(|(&row, _)| row < oldest) { self.pem.pop_first(); }
         self.matches.retain(|_, p| p.row >= oldest);
         while self.prompts.first().is_some_and(|p| p.row < oldest) {
             self.prompts.pop_first();
@@ -291,7 +297,7 @@ impl Marks {
     }
 
     pub(crate) fn positions_present(&self) -> bool {
-        !self.matches.is_empty() || !self.prompts.is_empty() || self.input.is_some() || self.running.as_ref().is_some_and(|running| running.output.is_some())
+        !self.pem.is_empty() || !self.matches.is_empty() || !self.prompts.is_empty() || self.input.is_some() || self.running.as_ref().is_some_and(|running| running.output.is_some())
             || !self.commands.is_empty()
     }
 
@@ -330,6 +336,7 @@ impl Marks {
         let mut cells = HashMap::new();
         let mut anchors = HashMap::new();
         let points = self.prompts.iter().copied().chain(self.matches.values().copied()).chain(self.navigation).chain(self.input).chain(self.input_end).chain(self.right_prompt).chain(self.redraw_prompt)
+            .chain(self.pem.keys().map(|&row| Position { row, column: 0 }))
             .chain(self.running.as_ref().and_then(|running| running.output))
             .chain(self.running.as_ref().and_then(|running| running.input))
             .chain(self.commands.values().filter_map(|command| command.input))
@@ -359,6 +366,7 @@ impl Marks {
             cells.entry((line.0, col)).or_insert_with(Vec::new).push((p, after));
         }
         let mut markers = HashMap::new();
+        let columns = if cells.keys().all(|&(_, col)| col == 0) && self.pem.len() == cells.len() { 1 } else { size.cols };
         for ((line, col), positions) in cells {
             let cell = &mut grid[Line(line)][Column(col)];
             let original = cell.extra.clone();
@@ -372,7 +380,7 @@ impl Marks {
         let rows = grid.screen_lines() as i32;
         for line in (oldest..rows).map(Line) {
             if markers.is_empty() { break; }
-            for col in 0..size.cols {
+            for col in 0..columns {
                 let key = grid[line][Column(col)].extra.as_ref().map(Arc::<CellExtra>::as_ptr);
                 let Some((original, positions)) = key.and_then(|key| markers.remove(&key)) else { continue };
                 grid[line][Column(col)].extra = original;
@@ -438,12 +446,33 @@ fn range_text(term: &Term<Listener>, start: Point, end: Point, mut remaining: us
 }
 
 impl Terminal {
+    pub fn pem_checkpoint(&self, row: i32) -> (i32, bool) {
+        if self.mode().contains(TermMode::ALT_SCREEN) { return (0, false); }
+        let target = self.marks.base + i64::from(row);
+        self.marks.pem.range(..=target).next_back().map_or((self.term.topmost_line().0, false),
+            |(&at, &inside)| ((at - self.marks.base) as i32, inside))
+    }
+
+    pub fn record_pem_checkpoint(&mut self, row: i32, inside: bool) {
+        if row <= 0 && !self.mode().contains(TermMode::ALT_SCREEN) {
+            self.marks.pem.insert(self.marks.base + i64::from(row), inside);
+        }
+    }
+
     pub fn shell_integrated(&self) -> bool {
         self.marks.integrated
     }
 
     pub fn shell_command_running(&self) -> bool {
         self.marks.running.is_some()
+    }
+
+    pub fn at_shell_prompt(&self) -> bool {
+        (self.marks.prompt_open || self.marks.input.is_some()) && !self.shell_command_running() && !self.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    pub fn running_command(&self) -> Option<&str> {
+        self.marks.running.as_ref().map(|running| running.command.as_str())
     }
 
     pub fn jump_prompt(&mut self, older: bool) -> bool {
@@ -500,6 +529,33 @@ impl Terminal {
 
     pub fn marked_command_id(&self, cursor: Option<Point>) -> Option<u64> { Some(self.marked_command_at(cursor)?.id) }
 
+    pub fn command_block_at(&self, point: Point) -> Option<u64> {
+        let block = self.marked_command_at(Some(point))?;
+        let at = Position { row: self.marks.base + i64::from(point.line.0), column: point.column.0 };
+        (block.input.unwrap_or(block.output.start)..block.output.end).contains(&at).then_some(block.id)
+    }
+
+    fn block(&self, id: u64) -> Option<MarkedCommand<'_>> {
+        if let Some(command) = self.command(id) {
+            return Some(MarkedCommand { id, input: command.input, output: command.range.clone(), text: &command.command });
+        }
+        self.marked_command_at(None).filter(|block| block.id == id)
+    }
+
+    pub fn command_block_text(&self, id: u64) -> Option<&str> {
+        Some(self.block(id)?.text)
+    }
+
+    pub fn command_block_output(&self, id: u64) -> Option<String> {
+        let (start, end) = self.marks.bounds(&self.term, &self.block(id)?.output)?;
+        Some(range_text(&self.term, start, end, usize::MAX))
+    }
+
+    pub fn select_block_output(&mut self, id: u64) -> bool {
+        let Some(block) = self.block(id) else { return false };
+        self.select_command_range(block.output, true)
+    }
+
     pub(crate) fn search_command_bounds(&self, id: u64) -> Option<(Point, Point)> {
         let bounds = self.command_bounds(id).or_else(|| {
             let command = self.marked_command_at(None)?;
@@ -520,6 +576,10 @@ impl Terminal {
     pub fn select_marked_command(&mut self, cursor: Option<Point>, output: bool) -> bool {
         let Some(MarkedCommand { input, output: range, .. }) = self.marked_command_at(cursor) else { return false };
         let range = if output { range } else if let Some(start) = input { start..range.start } else { return false };
+        self.select_command_range(range, output)
+    }
+
+    fn select_command_range(&mut self, range: Range<Position>, output: bool) -> bool {
         let Some((start, mut end)) = self.marks.bounds(&self.term, &range) else { return false };
         if !output && end.column.0 == 0 && end.line > start.line {
             end.line -= 1;
@@ -575,6 +635,10 @@ impl Terminal {
     }
 
     pub fn saved_tail(&self, max: usize) -> Vec<String> {
+        self.saved_tail_with(max, |text| std::borrow::Cow::Borrowed(text))
+    }
+
+    pub fn saved_tail_with(&self, max: usize, clean: impl Fn(&str) -> std::borrow::Cow<'_, str>) -> Vec<String> {
         if max == 0 { return Vec::new(); }
         if !self.marks.positions_present() || self.mode().contains(TermMode::ALT_SCREEN) {
             return self.tail_lines(max);
@@ -597,12 +661,12 @@ impl Terminal {
                 markers.push((input, "\x1b]133;B\x07".to_owned()));
             }
             let mut start = format!("\x1b]133;C;aster={id},");
-            for ch in command.command.chars().take(COMMAND_CHARS) {
+            for ch in clean(&command.command).chars().take(COMMAND_CHARS) {
                 for byte in ch.encode_utf8(&mut [0; 4]).bytes() { write!(start, "{byte:02x}").unwrap(); }
             }
             if command.timing.started != 0 {
                 write!(start, ";time={},{}", command.timing.started, command.timing.duration_ms).unwrap();
-                if let Some(dir) = command.timing.cwd.as_ref().filter(|dir| start.len() + dir.len().saturating_mul(2) + 1 < 4096) {
+                if let Some(dir) = command.timing.cwd.as_deref().map(&clean).filter(|dir| start.len() + dir.len().saturating_mul(2) + 1 < 4096) {
                     start.push(',');
                     for byte in dir.bytes() { write!(start, "{byte:02x}").unwrap(); }
                 }

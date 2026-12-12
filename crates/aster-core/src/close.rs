@@ -260,7 +260,7 @@ impl App {
     pub(crate) fn copy_shell_command_output(&mut self) {
         if let Some(text) = self.focused_pane().and_then(|pane| self.terminal(pane))
             .and_then(|terminal| terminal.lock().latest_command_output()) {
-            self.push(Effect::SetClipboard(text));
+            self.push(Effect::SetClipboard(self.redact_output(text)));
         }
     }
 

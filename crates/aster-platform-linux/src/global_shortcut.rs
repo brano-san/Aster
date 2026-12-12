@@ -13,7 +13,6 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 const INTERFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
-static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 const ACTION: &str = "toggle-window";
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -23,16 +22,18 @@ async fn connect() -> Result<Connection, Error> {
     Ok(zbus::connection::Builder::session()?.method_timeout(Duration::from_secs(3)).build().await?)
 }
 
-pub(crate) fn probe() {
-    let _ = std::thread::Builder::new().name("aster-shortcut-probe".into()).spawn(|| UNAVAILABLE.store(!available(), Ordering::Release));
+async fn probe() -> Result<Connection, Error> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let bus = connect().await?;
+        let portal = Proxy::new(&bus, SERVICE, PATH, INTERFACE).await?;
+        if portal.get_property::<u32>("version").await? == 0 { return Err("unsupported shortcut portal".into()); }
+        drop(portal);
+        Ok::<_, Error>(bus)
+    }).await?
 }
 
 pub fn available() -> bool {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().is_ok_and(|rt| rt.block_on(async {
-        let bus = connect().await?;
-        let portal = Proxy::new(&bus, SERVICE, PATH, INTERFACE).await?;
-        Ok::<_, Error>(portal.get_property::<u32>("version").await? > 0)
-    }).unwrap_or(false))
+    tokio::runtime::Builder::new_current_thread().enable_all().build().is_ok_and(|rt| rt.block_on(probe()).is_ok())
 }
 
 fn trigger(key: Key, mods: Mods) -> Option<String> {
@@ -73,8 +74,16 @@ async fn response<B: zbus::export::serde::Serialize + zbus::zvariant::DynamicTyp
     Ok(properties)
 }
 
-async fn listen(trigger: String, description: String, bound: &AtomicBool, activate: impl Fn()) -> Result<(), Error> {
-    let bus = connect().await?;
+struct Registration(Option<Box<dyn FnOnce(bool) + Send>>);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(report) = self.0.take() { report(false); }
+    }
+}
+
+async fn listen(trigger: String, description: String, bound: &AtomicBool, mut registration: Registration, activate: impl Fn()) -> Result<(), Error> {
+    let bus = probe().await?;
     let portal = Proxy::new(&bus, SERVICE, PATH, INTERFACE).await?;
     let options = HashMap::from([("handle_token", Value::from("create")), ("session_handle_token", Value::from("aster"))]);
     let mut info = response(&bus, &portal, "create", "CreateSession", &(options,)).await?;
@@ -87,6 +96,7 @@ async fn listen(trigger: String, description: String, bound: &AtomicBool, activa
     let shortcuts = Vec::<(String, Properties)>::try_from(info.remove("shortcuts").ok_or("missing shortcut bindings")?)?;
     if !shortcuts.iter().any(|(id, _)| id == ACTION) { return Err("global shortcut was not bound".into()); }
     bound.store(true, Ordering::Release);
+    if let Some(report) = registration.0.take() { report(true); }
     while let Some(signal) = poll_fn(|cx| Pin::new(&mut activations).poll_next(cx)).await {
         let (session, id, _, _): (OwnedObjectPath, String, u64, Properties) = signal.body().deserialize()?;
         if session == path && id == ACTION { activate(); }
@@ -101,25 +111,24 @@ pub(crate) struct Shortcut {
 }
 
 impl Shortcut {
-    pub fn set(slot: &mut Option<Self>, key: Option<(Key, Mods)>, activate: impl Fn() + Send + 'static) -> bool {
-        if let Some(active) = slot.as_ref().filter(|s| Some(s.key) == key) { return active.bound.load(Ordering::Acquire); }
+    pub fn set(slot: &mut Option<Self>, key: Option<(Key, Mods)>, report: Box<dyn FnOnce(bool) + Send>, activate: impl Fn() + Send + 'static) {
+        if slot.as_ref().is_some_and(|s| Some(s.key) == key && s.bound.load(Ordering::Acquire)) { return report(true); }
         *slot = None;
-        let Some((key, mods)) = key else { return true };
-        let Some(trigger) = trigger(key, mods) else { return false };
+        let Some((key, mods)) = key else { return report(true) };
+        let Some(trigger) = trigger(key, mods) else { return report(false) };
+        let registration = Registration(Some(report));
         let description = aster_core::i18n::t("Show or hide window").to_owned();
         let bound = Arc::new(AtomicBool::new(false));
         let state = bound.clone();
         let (cancel, mut done) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new().name("aster-global-shortcut".into()).spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(Error::from).and_then(|rt| rt.block_on(async {
-                let mut worker = std::pin::pin!(listen(trigger, description, &state, activate));
+                let mut worker = std::pin::pin!(listen(trigger, description, &state, registration, activate));
                 poll_fn(|cx| if Pin::new(&mut done).poll(cx).is_ready() { Poll::Ready(Ok(())) } else { worker.as_mut().poll(cx) }).await
             }));
             state.store(false, Ordering::Release);
             if let Err(error) = result { tracing::warn!("global shortcut: {error}"); }
         });
-        if thread.is_err() { return false; }
-        *slot = Some(Self { key: (key, mods), bound, _cancel: cancel });
-        !UNAVAILABLE.load(Ordering::Acquire)
+        if thread.is_ok() { *slot = Some(Self { key: (key, mods), bound, _cancel: cancel }); }
     }
 }

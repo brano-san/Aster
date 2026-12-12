@@ -81,7 +81,7 @@ impl App {
             return false;
         }
         let current = self.config.terminal.sudo_passwords && self.panes.get(&pane).is_some_and(|pane| {
-            if pane.exited.is_some() || pane.pending.is_some() {
+            if pane.read_only || pane.exited.is_some() || pane.pending.is_some() {
                 return false;
             }
             let (text, line) = pane.terminal.lock().prompt_line();
@@ -161,7 +161,10 @@ impl App {
     }
 
     pub(crate) fn note_input(&mut self, pane: PaneId, bytes: &[u8]) {
-        if self.panes.get_mut(&pane).and_then(|p| p.correction.take()).is_some() { self.dirty = true; }
+        if let Some(p) = self.panes.get_mut(&pane) {
+            self.dirty |= p.correction.take().is_some();
+            self.dirty |= p.status.nested.take_if(|offer| offer.ready).is_some();
+        }
         self.mask_inspection_input(pane, false);
         let Some(prompt) = self.prompts.get_mut(&pane) else { return };
         if prompt.pending_fill.take().is_some() {
@@ -195,6 +198,7 @@ impl App {
 
     pub(crate) fn fill_password(&mut self) -> bool {
         let Some(pane) = self.focused_pane() else { return false };
+        if self.input_blocked(pane) { return true; }
         let Some(prompt) = self.prompts.get_mut(&pane) else { return false };
         self.dirty = true;
         if prompt.offer {

@@ -125,6 +125,26 @@ impl Tracker {
 }
 
 impl App {
+    pub(crate) fn ssh_connected(&mut self, pane: PaneId, host: String, now: Instant) {
+        let Some(p) = self.panes.get_mut(&pane) else { return };
+        p.tab_rule.ssh_host = Some(host);
+        p.ssh_connecting = false;
+        p.ssh_retry.connected(now);
+        self.ssh_status.entry(pane).or_default().connected(now);
+        self.group_result(pane, true);
+        self.refresh_pane_rule(pane, true);
+    }
+
+    pub(crate) fn ssh_label(&self, pane: PaneId, status: &Status, now: Instant) -> String {
+        if matches!(status, Status::Connected { .. }) {
+            let p = &self.panes[&pane];
+            if let Some(host) = p.tab_rule.ssh_host.as_deref().or(p.profile.ssh.as_deref()) {
+                return tf("Connected · {host}", &[("host", host)]);
+            }
+        }
+        status.label(now)
+    }
+
     fn ssh_tracker(&mut self, pane: PaneId) -> Option<&mut Tracker> {
         let ssh = self.panes.get(&pane).is_some_and(|p| p.profile.ssh.is_some());
         ssh.then(|| self.ssh_status.entry(pane).or_default())

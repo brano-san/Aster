@@ -41,11 +41,12 @@ fn masked_subscription_waits_for_newline_or_deadline_and_keeps_context_after_flu
     poll(50);
     poll(199);
     poll(200);
+    poll(2050);
     raw.append(b"longer\r\n-----BEGIN PRIVATE KEY-----\r\nYWJ");
-    poll(201);
+    poll(2051);
     raw.append(b"jZA==\r\n-----END PRIVATE KEY-----\r\nplain");
-    poll(210);
-    poll(411);
+    poll(2060);
+    poll(4060);
     assert_eq!(messages, [
         (9, "token=[redacted]".into(), 0),
         (9, "\r\n[redacted]\r\n".into(), 0),
@@ -64,4 +65,29 @@ fn masked_stream_handles_styled_tokens_and_bounds_unterminated_lines() {
     assert_eq!(line.feed(&patterns, &"x".repeat(LIMIT), now, &mut lost), "");
     assert_eq!(line.feed(&patterns, "y\nok\n", now, &mut lost), "\nok\n");
     assert_eq!(lost, LIMIT as u64 + 1);
+}
+
+#[test]
+fn slow_tokens_wait_for_delimiters_or_two_seconds_since_the_last_byte() {
+    let patterns = Patterns::compile(&[]).0;
+    let mut line = PendingLine::default();
+    let mut lost = 0;
+    let start = Instant::now();
+    let mut feed = |ms, text: &str| line.feed(&patterns, text, start + Duration::from_millis(ms), &mut lost);
+    assert_eq!(feed(0, "safe "), "");
+    assert_eq!(feed(120, "eyJ"), "");
+    assert_eq!(feed(200, ""), "");
+    assert_eq!(feed(320, ""), "safe ");
+    assert_eq!(feed(700, "abc.def."), "");
+    assert_eq!(feed(1000, ""), "");
+    assert_eq!(feed(1300, "ghi\nAKIA"), "[redacted]\n");
+    assert_eq!(feed(1700, ""), "");
+    assert_eq!(feed(1900, "AAAAAAAA"), "");
+    assert_eq!(feed(2300, ""), "");
+    assert_eq!(feed(2800, "AAAAAAAA!"), "");
+    assert_eq!(feed(3000, ""), "[redacted]!");
+    assert_eq!(feed(3100, "ok"), "");
+    assert_eq!(feed(5099, ""), "");
+    assert_eq!(feed(5100, ""), "ok");
+    assert_eq!(lost, 0);
 }

@@ -3,6 +3,14 @@ use crate::i18n::{t, tf};
 use crate::notices::Toast;
 use crate::overlay::{OverlayKind, Pick};
 use crate::panes::PaneId;
+use crate::keymap::Action;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommandTarget {
+    pane: PaneId,
+    generation: u64,
+    id: u64,
+}
 
 pub(crate) fn duration(ms: u64) -> String {
     if ms < 1000 { return tf("{n} ms", &[("n", &ms.to_string())]); }
@@ -16,8 +24,70 @@ pub(crate) fn duration(ms: u64) -> String {
 }
 
 impl App {
+    pub(crate) fn command_target_at(&self, x: f32, y: f32) -> Option<CommandTarget> {
+        let (pane, rect) = self.pane_at(x, y)?;
+        let inner = crate::view::pane_inner_with(self.pane_terminal_rect(pane, rect), self.ui(), &self.config.terminal);
+        if !inner.contains(x, y) || self.rewind.is_some() || self.file_viewers.contains_key(&pane) || self.git_views.contains_key(&pane) { return None; }
+        let (line, col, _) = self.cell_at(pane, rect, x, y);
+        let state = self.panes.get(&pane)?;
+        let vt = state.terminal.lock();
+        let id = vt.command_block_at(vt.viewport_point(line, col))?;
+        Some(CommandTarget { pane, generation: state.generation, id })
+    }
+
+    pub(crate) fn current_block_action(&mut self, action: Action) {
+        let Some(pane) = self.focused_pane() else { return };
+        let Some(state) = self.panes.get(&pane) else { return };
+        let cursor = self.copy_mode.filter(|mode| mode.pane == pane)
+            .map(|mode| aster_vt::Point::new(aster_vt::Line(mode.line), aster_vt::Column(mode.col)));
+        let id = state.terminal.lock().marked_command_id(cursor);
+        let Some(id) = id else { return self.command_output_notice(t("No command marks in this pane")) };
+        self.command_target_action(CommandTarget { pane, generation: state.generation, id }, action);
+    }
+
+    pub(crate) fn command_target_action(&mut self, target: CommandTarget, action: Action) {
+        let CommandTarget { pane, generation, id } = target;
+        let Some(state) = self.panes.get(&pane).filter(|p| p.generation == generation && self.focused_pane() == Some(pane)) else { return };
+        let terminal = state.terminal.clone();
+        let mut vt = terminal.lock();
+        if action == Action::SelectOutput {
+            if vt.select_block_output(id) { self.dirty = true; } else { self.command_output_notice(t("No output")); }
+            return;
+        }
+        let Some(command) = vt.command_block_text(id).map(str::to_owned) else {
+            return self.command_output_notice(t("This command is no longer in the buffer"));
+        };
+        if action == Action::RunCommandAgain {
+            if !vt.at_shell_prompt() || vt.private_input() || state.exited.is_some() || state.disconnected {
+                return self.command_output_notice(t("Wait for a shell prompt to run the command again"));
+            }
+            drop(vt);
+            if command.trim().is_empty() || command.chars().any(|c| c.is_control() && c != '\n') {
+                return self.command_output_notice(t("Cannot rerun empty input or control characters"));
+            }
+            if command.contains('\n') {
+                self.send_paste(pane, &command, 0, 0);
+                self.write(pane, vec![b'\r']);
+            } else {
+                self.write(pane, format!("{command}\r").into_bytes());
+            }
+            return;
+        }
+        let text = if action == Action::CopyCommandText { command } else {
+            let Some(output) = vt.command_block_output(id) else { return self.command_output_notice(t("This command is no longer in the buffer")) };
+            if action == Action::CopyCommandAndOutput { format!("{command}\n{output}") } else { output }
+        };
+        drop(vt);
+        if text.is_empty() { return self.command_output_notice(t("No output")); }
+        let text = self.redact_output(text);
+        if action == Action::SaveCommandOutput {
+            self.push(Effect::ExportBuffer { pane, text, archive: Default::default(), patterns: self.secret_patterns.clone() });
+        } else {
+            self.push(Effect::SetClipboard(text));
+        }
+    }
+
     pub(crate) fn marked_command_action(&mut self, action: crate::keymap::Action) {
-        use crate::keymap::Action;
         let Some(pane) = self.focused_pane() else { return };
         let Some(terminal) = self.terminal(pane) else { return };
         let cursor = self.copy_mode.filter(|mode| mode.pane == pane)

@@ -277,6 +277,20 @@ impl Terminal {
 }
 
 impl Fixture {
+    pub fn mask_output(&mut self, mask: impl FnOnce(&mut [u8])) {
+        let mut stream: Vec<u8> = self.steps.iter().filter_map(Step::output).flat_map(|(_, data)| data.iter().copied()).collect();
+        mask(&mut stream);
+        let mut at = 0;
+        for step in &mut self.steps {
+            if let Step::Output { data } | Step::SavedOutput { data } = step {
+                let end = at + data.len();
+                data.copy_from_slice(&stream[at..end]);
+                at = end;
+            }
+        }
+        self.expected = Snapshot::new(&self.replay(Chunking::Captured));
+    }
+
     pub fn from_json(bytes: &[u8]) -> Result<Self, FixtureError> {
         #[derive(Deserialize)]
         struct Header {

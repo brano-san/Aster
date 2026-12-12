@@ -220,6 +220,7 @@ pub struct Terminal {
     pub scrollback_lines: usize,
     pub archive_history_mb: usize,
     pub images: bool,
+    pub image_file_transfer: aster_vt::ImageFileTransfer,
     pub multiplexer_integration: bool,
     pub images_memory_mb: usize,
     pub cursor: CursorStyle,
@@ -258,6 +259,8 @@ pub struct Terminal {
     pub command_status_strip: bool,
     pub detect_progress: bool,
     pub suggest_corrections: bool,
+    pub offer_nested_integration: bool,
+    pub nested_integration_exclusions: Vec<String>,
     pub grapheme_clusters: GraphemeClusters,
     pub click_moves_cursor: bool,
     pub sticky_command: bool,
@@ -299,6 +302,7 @@ impl Default for Terminal {
             scrollback_lines: 25_000,
             archive_history_mb: 0,
             images: true,
+            image_file_transfer: Default::default(),
             multiplexer_integration: true,
             images_memory_mb: 320,
             cursor: CursorStyle::Block,
@@ -336,6 +340,8 @@ impl Default for Terminal {
             command_status_strip: true,
             detect_progress: true,
             suggest_corrections: true,
+            offer_nested_integration: true,
+            nested_integration_exclusions: Vec::new(),
             grapheme_clusters: GraphemeClusters::Auto,
             click_moves_cursor: true,
             sticky_command: true,
@@ -355,6 +361,51 @@ impl Default for Terminal {
         crate::config_defaults::apply_os_defaults(&mut terminal);
         terminal
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResizeOverlay { Off, #[default] On }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartState { #[default] Normal, Maximized, FullScreen }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Power {
+    pub keep_awake_commands: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Window {
+    pub resize_overlay: ResizeOverlay,
+    pub columns: u16,
+    pub rows: u16,
+    pub start_state: StartState,
+    pub remember_geometry: bool,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self { resize_overlay: ResizeOverlay::On, columns: 0, rows: 0, start_state: StartState::Normal, remember_geometry: true }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Mouse {
+    pub hide_while_typing: bool,
+    pub wheel_lines: u32,
+}
+
+impl Default for Mouse {
+    fn default() -> Self { Self { hide_while_typing: true, wheel_lines: 3 } }
+}
+
+impl Mouse {
+    pub fn wheel_lines(self) -> u32 { self.wheel_lines.clamp(1, 20) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -599,6 +650,7 @@ pub struct BuiltinProfiles {
     pub wsl: bool,
     pub vs_dev_prompt: bool,
     pub serial_ports: bool,
+    pub containers: bool,
     pub ssh_config: bool,
     pub ssh_profiles_file: bool,
     pub profile_files: bool,
@@ -607,7 +659,7 @@ pub struct BuiltinProfiles {
 
 impl Default for BuiltinProfiles {
     fn default() -> Self {
-        Self { show: true, shells: true, wsl: true, vs_dev_prompt: true, serial_ports: true, ssh_config: true, ssh_profiles_file: true, profile_files: true, extensions: true }
+        Self { show: true, shells: true, wsl: true, vs_dev_prompt: true, serial_ports: true, containers: true, ssh_config: true, ssh_profiles_file: true, profile_files: true, extensions: true }
     }
 }
 
@@ -691,6 +743,9 @@ pub struct Privacy {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Font {
+    pub faint_opacity: f32,
+    pub features: Vec<String>,
+    pub variations: BTreeMap<String, f32>,
     pub fit_icons: bool,
     pub blending: Blending,
     pub thicken: bool,
@@ -705,7 +760,7 @@ impl Default for Clipboard {
 }
 
 impl Default for Font {
-    fn default() -> Self { Self { fit_icons: true, blending: Blending::default(), thicken: false } }
+    fn default() -> Self { Self { faint_opacity: 0.6, features: Vec::new(), variations: BTreeMap::new(), fit_icons: true, blending: Blending::default(), thicken: false } }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,6 +819,9 @@ pub struct Config {
     pub appearance: Appearance,
     pub colors: Colors,
     pub panes: Panes,
+    pub mouse: Mouse,
+    pub window: Window,
+    pub power: Power,
     pub notifications: Notifications,
     pub dock: DockSettings,
     pub vault: Vault,
@@ -853,6 +911,9 @@ impl Default for Config {
             appearance,
             colors: Colors::default(),
             panes: Panes::default(),
+            mouse: Mouse::default(),
+            window: Window::default(),
+            power: Power::default(),
             notifications: Notifications::default(),
             dock: DockSettings::default(),
             vault: Vault::default(),

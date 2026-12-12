@@ -2,6 +2,7 @@
 
 mod accessibility;
 mod graphics_file;
+mod power;
 mod animations;
 mod autostart;
 mod child_env;
@@ -46,6 +47,9 @@ pub use child_env::prepare_graphics;
 pub struct Linux;
 
 impl Platform for Linux {
+    const TRAY_SUPPORTED: bool = false;
+    type SleepGuard = Option<std::sync::mpsc::Sender<()>>;
+    fn inhibit_sleep() -> Self::SleepGuard { power::acquire() }
     type Windows = LinuxWindows;
     type Renderer = LinuxRenderer;
     type Text = LinuxText;
@@ -64,11 +68,12 @@ impl Platform for Linux {
         }).unwrap_or_default()
     }
 
-    fn local_hms(epoch: u64) -> Option<[u16; 3]> {
+    fn local_datetime(epoch: u64) -> Option<[u16; 6]> {
         let epoch = epoch.try_into().ok()?;
         let mut result = std::mem::MaybeUninit::uninit();
         let local = unsafe { libc::localtime_r(&epoch, result.as_mut_ptr()).as_ref()? };
-        Some([local.tm_hour as u16, local.tm_min as u16, local.tm_sec as u16])
+        Some([local.tm_year.checked_add(1900)?.try_into().ok()?, (local.tm_mon + 1) as u16, local.tm_mday as u16,
+            local.tm_hour as u16, local.tm_min as u16, local.tm_sec as u16])
     }
 
     fn font_faces(family: &str) -> Vec<aster_platform::FontFace> {
@@ -159,6 +164,14 @@ impl Platform for Linux {
                 false
             }
         }
+    }
+
+    fn url_scheme_registered() -> bool {
+        desktop::url_scheme_registered()
+    }
+
+    fn set_url_scheme(enabled: bool) -> bool {
+        desktop::set_url_scheme(enabled).is_ok()
     }
 
     fn update_launcher(profiles: &[String], install: Option<bool>) -> std::io::Result<bool> {

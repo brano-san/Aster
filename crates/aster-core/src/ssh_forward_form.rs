@@ -224,7 +224,7 @@ impl App {
             Key::Char('V') if mods.ctrl && form.focus < form.field_count() => self.push(Effect::RequestPaste),
             Key::Char('C') if mods.ctrl && form.focus < form.field_count() => {
                 let text = form.fields[form.focus].selected_text().to_owned();
-                if !text.is_empty() { self.push(Effect::SetClipboard(text)); }
+                if !text.is_empty() { self.push(Effect::SetClipboard(self.redact_output(text))); }
             }
             _ => {
                 if let Some(field) = form.fields.get_mut(form.focus) {

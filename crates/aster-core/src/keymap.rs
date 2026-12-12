@@ -133,6 +133,9 @@ pub enum Action {
     SelectCommand,
     SelectOutput,
     CopyCommandText,
+    CopyCommandAndOutput,
+    SaveCommandOutput,
+    RunCommandAgain,
     CommandHistory,
     SearchCommandHistory,
     NewWorkspace,
@@ -173,11 +176,13 @@ pub enum Action {
     ReopenTab,
     UndoClose,
     PaneResizeLeft,
+    EqualizeSplits,
     PaneResizeRight,
     PaneResizeUp,
     PaneResizeDown,
     ExplodeTab,
     CombineTabs,
+    ToggleReadOnly,
     BroadcastToTab,
     BroadcastToAllTabs,
     SetTabColor,
@@ -241,6 +246,7 @@ pub enum Action {
     OpenProfile(String),
     SelectProfileSection(ProfileSection),
     SelectProfileGroup(String),
+    OpenProfileGroup(String),
     Extension { extension: String, command: String },
 }
 
@@ -340,6 +346,9 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::SelectCommand, "select-command", "Select command"),
     (Action::SelectOutput, "select-output", "Select command output"),
     (Action::CopyCommandText, "copy-command-text", "Copy command text"),
+    (Action::CopyCommandAndOutput, "copy-command-and-output", "Copy command and output"),
+    (Action::SaveCommandOutput, "save-command-output", "Save output to file…"),
+    (Action::RunCommandAgain, "run-command-again", "Run command again"),
     (Action::SearchCommandHistory, "search-command-history", "Search command history"),
     (Action::CommandHistory, "command-history", "Command history"),
     (Action::NewWorkspace, "new-workspace", "New workspace"),
@@ -380,11 +389,13 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::UndoClose, "undo-close", "Undo close"),
     (Action::ReopenTab, "reopen-tab", "Reopen closed tab"),
     (Action::PaneResizeLeft, "pane-resize-left", "Move the pane divider to the left"),
+    (Action::EqualizeSplits, "equalize-splits", "Equalize splits"),
     (Action::PaneResizeRight, "pane-resize-right", "Move the pane divider to the right"),
     (Action::PaneResizeUp, "pane-resize-up", "Move the pane divider up"),
     (Action::PaneResizeDown, "pane-resize-down", "Move the pane divider down"),
     (Action::ExplodeTab, "explode-tab", "Move each pane of the tab to its own tab"),
     (Action::CombineTabs, "combine-tabs", "Combine all tabs into one"),
+    (Action::ToggleReadOnly, "toggle-read-only", "Toggle read-only pane"),
     (Action::BroadcastToTab, "pane-focus-all", "Type into all panes of the tab"),
     (Action::BroadcastToAllTabs, "focus-all-tabs", "Type into all tabs"),
     (Action::SetTabColor, "set-tab-color", "Set tab color"),
@@ -458,7 +469,7 @@ impl Action {
         use Action::*;
         matches!(
             self,
-            Tab(_) | SettingsTab(_) | NextTab | PreviousTab | NextMruTab | PreviousMruTab | MoveTabLeft | MoveTabRight | NewTab | NewWindow | NewAdminTab | CloseTab | PinTab | ReopenTab | UndoClose | ToggleLastTab | ProfileSelector | CommandSelector | TabSwitcher | ToggleChrome | ToggleFullscreen | ToggleTabBar | ToggleProfileSidebar | SelectColorScheme | OpenProfile(_) | SelectProfileSection(_) | SelectProfileGroup(_) | ManageProfiles | ClearRecentProfiles | MinimizeWindow | ToggleMaximize | ToggleWindow | CloseWindow | Quit
+            Tab(_) | SettingsTab(_) | NextTab | PreviousTab | NextMruTab | PreviousMruTab | MoveTabLeft | MoveTabRight | NewTab | NewWindow | NewAdminTab | CloseTab | PinTab | ReopenTab | UndoClose | ToggleLastTab | ProfileSelector | CommandSelector | TabSwitcher | ToggleChrome | ToggleFullscreen | ToggleTabBar | ToggleProfileSidebar | SelectColorScheme | OpenProfile(_) | SelectProfileSection(_) | SelectProfileGroup(_) | OpenProfileGroup(_) | ManageProfiles | ClearRecentProfiles | MinimizeWindow | ToggleMaximize | ToggleWindow | CloseWindow | Quit
         )
     }
 
@@ -479,6 +490,7 @@ impl Action {
             Action::RunMacro(n) => format!("macro.{n}"),
             Action::OpenProfile(id) => format!("profile.{id}"),
             Action::SelectProfileSection(section) => format!("profile-selector.{}", section.id()),
+            Action::OpenProfileGroup(id) => format!("open-group.{id}"),
             Action::SelectProfileGroup(id) => format!("group-selector.{id}"),
             Action::Extension { extension, command } => format!("extension.{extension}:{command}"),
             a => named(a).map_or("", |(_, id, _)| id).to_owned(),
@@ -493,6 +505,7 @@ impl Action {
             Action::ActivateKeyTable(_) => "Activate key table {n}",
             Action::RunMacro(_) => "Run macro {n}",
             Action::OpenProfile(_) => "Open profile {n}",
+            Action::OpenProfileGroup(_) => "Open all profiles in {n}",
             Action::SelectProfileSection(section @ ProfileSection::Serial) => section.source_label(),
             Action::SelectProfileSection(_) | Action::SelectProfileGroup(_) => "Show profiles in {n}",
             a => named(a).map_or("", |(_, _, l)| l),
@@ -508,7 +521,7 @@ impl Action {
             }
             Action::ActivateKeyTable(name) => Cow::Borrowed(name),
             Action::RunMacro(n) => Cow::Owned((n + 1).to_string()),
-            Action::OpenProfile(id) | Action::SelectProfileGroup(id) => Cow::Borrowed(name.unwrap_or(id)),
+            Action::OpenProfile(id) | Action::OpenProfileGroup(id) | Action::SelectProfileGroup(id) => Cow::Borrowed(name.unwrap_or(id)),
             Action::SelectProfileSection(section) => {
                 let label = section.source_label();
                 Cow::Borrowed(if translated { crate::i18n::t(label) } else { label })
@@ -553,6 +566,7 @@ impl Action {
                 "profile" => Some(Action::OpenProfile(target.to_owned())),
                 "macro" => target.parse::<usize>().ok().map(Action::RunMacro),
                 "profile-selector" => ProfileSection::from_id(target).map(Action::SelectProfileSection),
+                "open-group" => Some(Action::OpenProfileGroup(target.to_owned())),
                 "group-selector" => Some(Action::SelectProfileGroup(target.to_owned())),
                 "extension" => target.split_once(':').filter(|(extension, command)| aster_ext::valid_id(extension) && !command.is_empty())
                     .map(|(extension, command)| Action::Extension { extension: extension.to_owned(), command: command.to_owned() }),

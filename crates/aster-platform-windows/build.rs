@@ -7,6 +7,16 @@ fn main() {
         return;
     }
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    println!("cargo:rustc-check-cfg=cfg(aster_setup_console)");
+    println!("cargo:rerun-if-env-changed=ASTER_SETUP_CONSOLE");
+    if let Some(dir) = env::var_os("ASTER_SETUP_CONSOLE") {
+        for name in ["conpty.dll", "OpenConsole.exe"] {
+            let source = PathBuf::from(&dir).join(name);
+            println!("cargo:rerun-if-changed={}", source.display());
+            assert!(fs::copy(source, out.join(name)).unwrap() > 0);
+        }
+        println!("cargo:rustc-cfg=aster_setup_console");
+    }
     #[cfg(windows)]
     compile_default_terminal_proxy(&out);
     let src = fs::read_to_string("shaders/ui.hlsl").unwrap();

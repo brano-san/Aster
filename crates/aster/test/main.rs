@@ -37,3 +37,31 @@ fn portable_mode_requires_a_data_directory_beside_the_executable() {
     std::fs::remove_dir(data).unwrap();
     std::fs::remove_dir(root).unwrap();
 }
+
+pub(super) fn say(_: &str) {
+    panic!("Unexpected console output from the GUI")
+}
+
+#[test]
+fn launch_queries_are_optional_and_fall_back_to_deferred_messages() {
+    let request = cli::Request { cwd: Some("work".into()), command: cli::Command::Profile { name: "Build".into() } };
+    let send = |text: &str| cli::Request::decode(text).as_ref() == Some(&request);
+    assert!(forward_request(&request, false, |_| panic!(), send, say));
+    assert!(forward_request(&request, true, |_| Err(std::io::Error::other("configuration is locked")), send, say));
+    assert!(!forward_request(&request, true, |_| Err(std::io::ErrorKind::NotFound.into()), |_| false, say));
+    let mut printed = String::new();
+    assert!(forward_request(&request, true, |text| {
+        assert!(matches!(serde_json::from_str(text), Ok(cli::Query::Control(cli_control::Control::Launch { .. }))));
+        Ok("2:17".into())
+    }, |_| panic!(), |id| printed.push_str(id)));
+    assert_eq!(printed, "2:17");
+}
+
+#[test]
+fn geometry_is_optional_and_locked_settings_defer_the_decision() {
+    let saved = Some(Placement { x: 5, y: 7, width: 900, height: 600, maximized: true });
+    assert_eq!(startup_placement(saved, true, false), (saved, None));
+    assert_eq!(startup_placement(saved, false, false), (None, None));
+    assert_eq!(startup_placement(saved, true, true), (None, saved));
+    assert_eq!(startup_placement(Some(Placement::default()), true, false), (None, None));
+}

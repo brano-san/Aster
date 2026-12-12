@@ -151,11 +151,34 @@ pub fn console_backend(enabled: bool) -> Result<&'static str, PlatformError> {
 }
 
 pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
+    with_console(!req.system_console, |enabled| spawn_once(req, enabled))
+}
+
+fn with_console<T>(enabled: bool, mut attempt: impl FnMut(bool) -> Result<T, LaunchError>) -> Result<T, PlatformError> {
+    match attempt(enabled) {
+        Err(error) if enabled && error.bundled_process => {
+            tracing::warn!(code = error.source.code, "bundled console process launch failed, retrying with the system console");
+            attempt(false).map_err(|error| error.source)
+        }
+        result => result.map_err(|error| error.source),
+    }
+}
+
+struct LaunchError {
+    source: PlatformError,
+    bundled_process: bool,
+}
+
+impl From<PlatformError> for LaunchError {
+    fn from(source: PlatformError) -> Self { Self { source, bundled_process: false } }
+}
+
+fn spawn_once(req: &SpawnRequest, enabled: bool) -> Result<Spawned, LaunchError> {
     unsafe {
         let (in_read, in_write) = pipe()?;
         let (out_read, out_write) = pipe()?;
         let size = COORD { X: req.cols.max(1) as i16, Y: req.rows.max(1) as i16 };
-        let pcon = Console::create(!req.system_console, size, in_read, out_write, INHERIT_CURSOR | RESIZE_QUIRK);
+        let pcon = Console::create(enabled, size, in_read, out_write, INHERIT_CURSOR | RESIZE_QUIRK);
         let _ = CloseHandle(in_read);
         let _ = CloseHandle(out_write);
         let (console, pcon) = match pcon {
@@ -163,11 +186,11 @@ pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
             Err(e) => {
                 let _ = CloseHandle(in_write);
                 let _ = CloseHandle(out_read);
-                return Err(err(e));
+                return Err(err(e).into());
             }
         };
         let startup = crate::shells::startup(req);
-        let launched = launch(startup.as_ref().map_or(req, |(request, _)| request), pcon);
+        let launched = launch(startup.as_ref().map_or(req, |(request, _)| request), pcon, console.bundled());
         let (process, pid) = match launched {
             Ok(v) => v,
             Err(e) => {
@@ -194,7 +217,7 @@ pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
     }
 }
 
-unsafe fn launch(req: &SpawnRequest, pcon: HPCON) -> Result<(HANDLE, u32), PlatformError> {
+unsafe fn launch(req: &SpawnRequest, pcon: HPCON, bundled: bool) -> Result<(HANDLE, u32), LaunchError> {
     let mut size = 0usize;
     let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
     let mut attrs = vec![0u8; size];
@@ -222,7 +245,7 @@ unsafe fn launch(req: &SpawnRequest, pcon: HPCON) -> Result<(HANDLE, u32), Platf
             &si.StartupInfo,
             &mut pi,
         )
-        .map_err(|e| PlatformError::new(e.code().0 as i64, format!("cannot start {}: {}", req.command, e.message())))?;
+        .map_err(|e| LaunchError { source: PlatformError::new(e.code().0 as i64, format!("cannot start {}: {}", req.command, e.message())), bundled_process: bundled })?;
         let _ = CloseHandle(pi.hThread);
         Ok((pi.hProcess, pi.dwProcessId))
     })();

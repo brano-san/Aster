@@ -103,6 +103,27 @@ fn output_ends_when_the_session_does() {
     drop(fake.output);
     let mut text = Vec::new();
     spawned.reader.read_to_end(&mut text).unwrap();
-    assert_eq!(text, b"\r> \x1b[K\r\x1b[Kbye\x1b7\r\n\r> \x1b[K");
+    assert_eq!(text, b"\r> \x1b[K\r\x1b[Kbye\r\n\r> \x1b[K");
     assert_eq!((spawned.wait)(), Some(0));
+}
+
+#[test]
+fn protected_input_bypasses_local_echo_and_editor_history() {
+    let fake = fake();
+    let mut spawned = wrap(fake.spawned, Some(&line_mode()));
+    spawned.writer.write_all(b"public\r").unwrap();
+    assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), b"public\r");
+    let protected = spawned.pty.protected_writer();
+    for bytes in [b"private-value\r".as_slice(), b"another-value"] {
+        if let Some(send) = &protected { send(bytes.to_vec()).unwrap(); }
+        else { spawned.writer.write_all(bytes).unwrap(); }
+        assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), bytes);
+    }
+    spawned.writer.write_all(b"\x1b[A\r").unwrap();
+    assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), b"public\r");
+    drop(fake.output);
+    let mut echo = String::new();
+    spawned.reader.read_to_string(&mut echo).unwrap();
+    assert!(!echo.contains("value"));
+    assert!(fake.raw.try_recv().is_err());
 }

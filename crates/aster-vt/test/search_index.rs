@@ -52,3 +52,26 @@ fn appended_lines_keep_preview_hits_and_complete_the_index() {
     assert_eq!(notices.last(), Some(&Update::Complete));
     assert_eq!(term.lock().search_status().unwrap().count, 5);
 }
+
+#[test]
+fn extending_a_literal_revisits_only_candidate_rows_until_output_changes() {
+    let mut term = Terminal::new(Size::new(16, 5), Default::default(), Arc::new(|_| {}));
+    for _ in 0..200 { term.feed(b"skip\r\n"); }
+    term.feed(b"find!\r\nfind");
+    let term = FairMutex::new(term);
+    let search = |query: &str| {
+        let visits = std::cell::Cell::new(0);
+        term.lock().restart_search();
+        run_with_lines(&term, query, Default::default(), &AtomicBool::new(false), None, Some(&|s, hit| {
+            visits.set(visits.get() + 1);
+            for (i, _) in s.match_indices(query) { hit(i..i + query.len()); }
+        }), |_| {});
+        (visits.get(), term.lock().search_status().unwrap().count)
+    };
+    assert_eq!(search("find"), (202, 2));
+    assert_eq!(search("find!"), (2, 1));
+    term.lock().feed(b"!!");
+    assert_eq!(search("find!!"), (202, 1));
+    term.lock().feed(b"\r\n12345678901234find!!");
+    assert_eq!(search("find!!").1, 2);
+}

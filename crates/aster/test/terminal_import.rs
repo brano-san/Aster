@@ -48,3 +48,38 @@ fn toml_import_maps_palette_positions_shell_arguments_window_and_keys() {
     assert!(p.skipped.contains(&"other".into()));
     assert!(p.skipped.contains(&"keyboard.bindings[1]".into()));
 }
+
+#[cfg(windows)]
+#[test]
+fn profiles_expand_environment_in_commands_directories_and_icons() {
+    let source = r#"{"profiles":{"defaults":{"icon":"%SystemRoot%\\icon.png"},"list":[{"name":"Local",
+        "commandline":"\"%systemroot%\\shell.exe\" \"%USERPROFILE%\" %ASTER_UNRESOLVED_TEST_VAR%",
+        "startingDirectory":"%userprofile%\\%ASTER_UNRESOLVED_TEST_VAR%"}]}}"#;
+    let preview = parse("settings", source).unwrap();
+    let Change::Profile(profile) = &preview.entries[0].change else { panic!() };
+    let root = std::env::var("SystemRoot").unwrap();
+    let home = std::env::var("USERPROFILE").unwrap();
+    assert_eq!(profile.command, format!(r"{root}\shell.exe"));
+    assert_eq!(profile.args, [home.clone(), "%ASTER_UNRESOLVED_TEST_VAR%".into()]);
+    assert_eq!(profile.cwd, Some(format!(r"{home}\%ASTER_UNRESOLVED_TEST_VAR%")));
+    assert_eq!(profile.icon, Some(format!(r"{root}\icon.png")));
+    assert_eq!(preview.skipped, ["%ASTER_UNRESOLVED_TEST_VAR%"]);
+}
+
+#[test]
+fn variable_expansion_is_case_insensitive_bounded_and_single_pass() {
+    let env = [("USERPROFILE".to_owned(), "D:\\User One".to_owned()), ("SYSTEMROOT".to_owned(), "%UserProfile%".to_owned())].into();
+    let mut remaining = 32;
+    let mut skipped = Vec::new();
+    assert_eq!(expand_variables("%userprofile%%SystemRoot% %missing% %% 50%", &env, &mut skipped, &mut remaining).unwrap(),
+        "D:\\User One%UserProfile% %missing% %% 50%");
+    assert_eq!(skipped, ["%missing%"]);
+    assert!(expand_variables("%userprofile%", &env, &mut skipped, &mut remaining).is_err());
+}
+
+#[test]
+fn imported_schemes_and_profile_references_share_the_clean_name() {
+    let preview = parse("Sample", r#"{"profiles":{"list":[{"name":"Box","commandline":"sh","colorScheme":"Sample - Sky"}]},"schemes":[{"name":"Sample - Sky"}]}"#).unwrap();
+    assert!(preview.entries.iter().any(|e| matches!(&e.change, Change::Scheme(s) if s.name == "Sky")));
+    assert!(preview.entries.iter().any(|e| matches!(&e.change, Change::Profile(p) if p.scheme.as_deref() == Some("Sky"))));
+}

@@ -22,10 +22,19 @@ fn format_duration(elapsed: Duration) -> String {
 }
 
 impl App {
-    pub(crate) fn shell_command_started(&mut self, pane: PaneId) {
+    pub fn needs_awake(&self) -> bool {
+        self.offers.values().any(|(state, _)| *state == crate::app::PaneTransfer::Running)
+            || self.transfers.iter().rev().any(|transfer| matches!(transfer.state, crate::files::TransferState::Running))
+            || self.config.power.keep_awake_commands && self.panes.values().any(|pane| {
+                pane.command_started.is_some() && pane.exited.is_none() && !pane.disconnected && pane.terminal.lock().shell_command_running()
+            })
+    }
+
+    pub(crate) fn shell_command_started(&mut self, pane: PaneId, output_seq: u64) {
         let now = self.clock();
         if let Some(pane) = self.panes.get_mut(&pane).filter(|pane| pane.exited.is_none()) {
             pane.correction = None;
+            pane.status.nested = crate::nested_shell::Offer::start(pane, &self.config.terminal, now, output_seq);
             pane.command_started = Some(now);
         }
     }
@@ -33,6 +42,7 @@ impl App {
     pub(crate) fn shell_command_finished(&mut self, pane: PaneId, code: Option<i32>, seq: u64) {
         let started = self.panes.get_mut(&pane).and_then(|pane| {
             pane.command_seq = pane.command_seq.wrapping_add(1);
+            pane.status.nested = None;
             pane.command_started.take()
         });
         if started.is_some_and(|start| self.clock().saturating_duration_since(start) > Duration::from_secs(10)) {

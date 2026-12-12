@@ -78,3 +78,26 @@ fn deferred_removal_preserves_other_files_in_a_custom_directory() {
     fs::remove_dir(dir.join("Roaming")).unwrap();
     fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn setup_installs_the_console_pair_beside_the_program() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp").join(format!("L9-setup-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("setup.exe");
+    fs::write(&source, b"program").unwrap();
+    let files = CONSOLE.unwrap_or([b"api", b"host"]);
+    fs::create_dir(dir.join(CONSOLE_FILES[1])).unwrap();
+    assert!(install_payload(&dir, &source, Some(files)).is_err());
+    assert!(!dir.join(CONSOLE_FILES[0]).exists());
+    assert!(!dir.join(BINARY).exists());
+    fs::remove_dir(dir.join(CONSOLE_FILES[1])).unwrap();
+    install_payload(&dir, &source, Some(files)).unwrap();
+    for (name, data) in CONSOLE_FILES.into_iter().zip(files) {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), data);
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+    assert_eq!(fs::read(dir.join(BINARY)).unwrap(), b"program");
+    fs::remove_file(dir.join(BINARY)).unwrap();
+    fs::remove_file(source).unwrap();
+    fs::remove_dir(dir).unwrap();
+}

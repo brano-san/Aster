@@ -256,10 +256,10 @@ impl LocalSpawns {
         self.pending.remove(&key)
     }
 
-    pub fn cancel_window(&mut self, window: WindowId, restarting: bool) {
-        self.pending.retain(|(id, _), pending| {
+    pub fn cancel_window(&mut self, window: WindowId, keep: &std::collections::HashSet<PaneId>) {
+        self.pending.retain(|(id, pane), pending| {
             if *id != window { return true; }
-            if restarting { pending.cancelled.store(RESTARTING, Ordering::Relaxed); }
+            if keep.contains(pane) { pending.cancelled.store(RESTARTING, Ordering::Relaxed); }
             false
         });
     }

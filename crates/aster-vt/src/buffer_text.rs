@@ -64,6 +64,24 @@ impl Terminal {
         row
     }
 
+    pub fn read_logical_text(&self, mut row: i32, text: &mut String) -> i32 {
+        use alacritty_terminal::term::cell::LineLength;
+        text.clear();
+        while row <= self.term.bottommost_line().0 {
+            let line = &self.term.grid()[Line(row)];
+            for cell in &line[..][..line.line_length().0] {
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
+                if !crate::protected_output::masked(cell, text) {
+                    text.push(cell.c);
+                    if let Some(extra) = cell.zerowidth() { text.extend(extra); }
+                }
+            }
+            row += 1;
+            if !line[self.term.last_column()].flags.contains(Flags::WRAPLINE) { break; }
+        }
+        row
+    }
+
     pub fn logical_line_at(&self, at: i32) -> Option<LogicalLine> {
         use alacritty_terminal::term::cell::LineLength;
         let (top, bottom) = self.buffer_lines();

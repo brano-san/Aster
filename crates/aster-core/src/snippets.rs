@@ -65,7 +65,10 @@ impl App {
 
     pub(crate) fn save_selection_as_snippet(&mut self) {
         if self.config.read_only() { return self.warn_read_only_config(); }
-        let Some(text) = self.focused_terminal().and_then(|terminal| terminal.lock().selection_text()) else { return };
+        let Some(text) = self.focused_terminal().and_then(|terminal| {
+            let vt = terminal.lock();
+            self.selection_mask(&vt).text(&vt)
+        }) else { return };
         let text = text.trim_matches(['\r', '\n']);
         if text.trim().is_empty() { return; }
         let base: String = text.lines().next().unwrap_or_default().trim().chars()

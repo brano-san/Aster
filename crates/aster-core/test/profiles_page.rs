@@ -485,3 +485,35 @@ fn admin_preference_can_inherit_or_explicitly_disable_an_elevated_local_default(
     assert_eq!(p.admin, Some(false));
     assert!(!effective(&p, &config).elevated);
 }
+
+#[test]
+fn serial_profile_accepts_an_empty_device_and_preserves_line_options() {
+    let e = model(Profile { serial: Some(":9600,8N1".into()), ..Profile::default() });
+    let profile = e.profile_result().unwrap();
+    assert!(!profile.name.is_empty());
+    assert_eq!(profile.serial.as_deref(), Some(":9600,8N1"));
+    assert!(aster_proto::serial::parse(":9600,8N1").is_err());
+}
+
+#[test]
+fn files_only_profile_round_trips_through_the_ssh_editor() {
+    let mut e = model(Profile { name: "Storage".into(), ssh: Some("example.test".into()), ..Profile::default() });
+    set_field(&mut e, "Files only (SFTP)", "true");
+    let profile = e.profile_result().unwrap();
+    let text = toml::to_string(&profile).unwrap();
+    assert!(text.contains("files-only = true"));
+    let loaded: Profile = toml::from_str(&text).unwrap();
+    assert_eq!(loaded.ssh_options.unwrap().files_only, Some(true));
+}
+
+#[test]
+fn serial_editor_offers_only_supported_framing_and_flow() {
+    let editor = editor::ProfileEditor::defaults("serial", &ProfileDefaults::default(), &Config::default(), &[], &[]);
+    let offers = |field: &str, value: &str| editor.tabs.iter().flat_map(|tab| &tab.fields).find(|f| f.label == field).unwrap().choices.iter().any(|(key, _)| key == value);
+    assert_eq!(offers("Flow control", "xany"), !cfg!(windows));
+    assert_eq!(offers("Stop bits", "1.5"), cfg!(windows));
+    assert_eq!(offers("Parity", "mark"), cfg!(windows));
+    assert_eq!(offers("Parity", "space"), cfg!(windows));
+    let local = editor::ProfileEditor::defaults("local", &ProfileDefaults::default(), &Config::default(), &[], &[]);
+    assert_eq!(local.tabs.iter().flat_map(|tab| &tab.fields).any(|f| f.label == "Run as administrator"), cfg!(windows));
+}

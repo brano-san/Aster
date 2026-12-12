@@ -461,3 +461,185 @@ fn ctrl_d_downloads_folders_and_f9_sets_permissions_from_octal() {
     assert_eq!(requests(&mut a), [FileRequest::Chmod { path: "/srv/docs".into(), mode: 0o700, recursive: true }]);
     assert_eq!(permissions(0o100754), "rwxr-xr--");
 }
+
+#[test]
+fn sleep_is_allowed_only_after_the_last_transfer_or_marked_command() {
+    use crate::app::PaneTransfer;
+    let (mut app, pane) = ssh_app();
+    app.run(Action::OpenFiles);
+    listed(&mut app, pane, "/srv");
+    let vt = app.panes[&pane].terminal.clone();
+    vt.lock().feed(b"\x1b]133;A\x07\x1b]133;B\x07work\r\n\x1b]133;C\x07");
+    app.woken();
+    assert!(!app.needs_awake());
+    app.config.power.keep_awake_commands = true;
+    assert!(app.needs_awake());
+    app.upload("C:/tmp/file.zip".into());
+    let id = app.transfers_of(pane)[0].id;
+    app.close_files();
+    app.open_default_tab();
+    vt.lock().feed(b"\x1b]133;D;0\x07");
+    app.woken();
+    assert!(app.needs_awake());
+    app.transfer_offered(pane, PaneTransfer::Running);
+    app.files_reply(pane, FileReply::Uploaded { id, remote: "/srv/file.zip".into() });
+    assert!(app.needs_awake());
+    app.transfer_offered(pane, PaneTransfer::None);
+    assert!(!app.needs_awake());
+}
+
+#[test]
+fn files_only_connection_opens_when_focused_and_closes_on_disconnect() {
+    let (mut a, pane) = ssh_app();
+    a.track_tab();
+    a.open_tab(Profile::new("other", "Other", "shell", &[]));
+    a.track_tab();
+    a.ssh_event(pane, aster_proto::ssh::SshEvent::FilesOnly("box".into()));
+    assert!(!a.files_open());
+    a.active = 0;
+    a.track_tab();
+    assert_eq!(a.files_page().unwrap().pane, pane);
+    assert!(matches!(requests(&mut a).as_slice(), [FileRequest::List { .. }]));
+    a.write(pane, b"command".to_vec());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+    a.active = 1;
+    a.track_tab();
+    assert!(!a.files_open());
+    a.active = 0;
+    a.track_tab();
+    assert!(a.files_open());
+    a.exited(pane, Some(1));
+    assert!(!a.files_open());
+}
+
+#[test]
+fn file_menu_owns_the_pointer_until_dismissed() {
+    let (mut a, pane) = ssh_app();
+    a.open_files();
+    listed(&mut a, pane, "/");
+    let rows = a.files_geometry().unwrap().rows;
+    let (x, y) = (rows[0].1.x + 5.0, rows[0].1.y + 4.0);
+    a.on_event(Event::MouseDown { x, y, button: MouseButton::Right, clicks: 1 });
+    assert!(a.menu_open());
+    a.on_event(Event::MouseMove { x, y: rows[2].1.y + 3.0 });
+    assert_eq!(a.layer_mouse(crate::pointer::Owner::Base), (-1.0, -1.0));
+    a.on_event(Event::Wheel { dx: 0.0, dy: -2.0 });
+    assert!(!a.menu_open());
+    assert_eq!(a.files_page().unwrap().scroll, 0.0);
+}
+
+#[test]
+fn transfer_modal_returns_with_its_pane_and_activity_stays_on_its_tab() {
+    let (mut a, pane) = ssh_app();
+    a.run(Action::OpenFiles);
+    listed(&mut a, pane, "/srv");
+    a.upload("C:/tmp/file.zip".into());
+    let id = a.transfers_of(pane)[0].id;
+    a.close_files();
+    a.run(Action::SftpTransfers);
+    assert!(a.global_transfers_open());
+    a.open_default_tab();
+    assert!(!a.global_transfers_open());
+    assert!(a.global_transfer_geometry().is_none());
+    assert!(a.tab_progress(0).is_some());
+    assert!(a.tab_progress(1).is_none());
+    a.run(Action::SftpTransfers);
+    a.chrome = a.tab_chrome();
+    let target = a.chrome.tabs[0].rect;
+    a.on_event(Event::MouseDown { x: target.x + 8.0, y: target.y + 8.0, button: MouseButton::Left, clicks: 1 });
+    assert_eq!(a.focused_pane(), Some(pane));
+    assert_eq!(a.global_transfer_selected(), Some(id));
+    a.files_reply(pane, FileReply::Uploaded { id, remote: "/srv/file.zip".into() });
+    assert!(a.tab_progress(0).is_none());
+    key(&mut a, Key::Escape);
+    assert!(!a.global_transfers_open());
+    a.activate(1);
+    assert!(a.global_transfers_open());
+}
+
+#[test]
+fn file_headers_sort_each_column_keep_folders_first_and_preserve_selection() {
+    let (mut a, pane) = ssh_app();
+    a.open_files();
+    listed(&mut a, pane, "/");
+    let page = a.files.as_mut().unwrap();
+    page.selected = 1;
+    page.entries[1].modified = Some(0);
+    page.entries[1].mode = Some(0o600);
+    for (column, rect) in a.files_geometry().unwrap().columns {
+        let click = |app: &mut App| app.files_click(rect.x + 2.0, rect.y + 2.0, 1);
+        if column != SortColumn::Name { click(&mut a); }
+        assert_eq!(a.files_page().unwrap().entry(1).unwrap().name, "notes.txt");
+        click(&mut a);
+        let page = a.files_page().unwrap();
+        assert!(page.entry(0).unwrap().dir && page.descending);
+        assert_eq!(page.sort, column);
+        assert_eq!(page.entry(1).unwrap().name, "photo.jpg");
+        assert_eq!(page.entry(page.selected).unwrap().name, "notes.txt");
+    }
+}
+
+#[test]
+fn measured_breadcrumbs_omit_only_the_leading_components_when_space_runs_out() {
+    let mut page = FilesPage::new(1, String::new());
+    page.path = "/home/team".into();
+    page.crumb_widths = vec![6.0, 43.0, 27.0];
+    let layout = |w| breadcrumb_geometry(Rect::new(0.0, 0.0, w, 32.0), 1.0, &page);
+    let all = layout(180.0);
+    assert_eq!(all.len(), 3);
+    assert!(all[1].2.w >= 55.0);
+    let tail = layout(95.0);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].1.path, page.path);
+}
+
+#[test]
+fn address_field_edits_at_keyboard_and_pointer_caret_without_primary_clipboard() {
+    use crate::primary_selection::{Field, FieldLayout};
+    let (mut a, pane) = ssh_app();
+    a.open_files();
+    listed(&mut a, pane, "/home/я");
+    a.files_key(Key::Char('L'), Mods { ctrl: true, ..Mods::NONE });
+    key(&mut a, Key::Left);
+    a.on_event(Event::Char('a'));
+    key(&mut a, Key::Right);
+    a.on_event(Event::Char('z'));
+    assert_eq!(a.active_field().unwrap().1, "/home/aяz");
+    let geo = a.files_geometry().unwrap();
+    a.primary.layout.borrow_mut().push(FieldLayout { field: Field::FilePrompt(pane), text: "/home/aяz".into(), bounds: geo.path, stops: vec![(1, geo.path.x + 15.0)] });
+    assert!(a.primary_field_down(geo.path.x + 15.0, geo.path.y + 3.0, MouseButton::Left, 1));
+    a.primary_field_up();
+    a.on_event(Event::Char('t'));
+    assert_eq!(a.active_field().unwrap().1, "/thome/aяz");
+    a.files_click(geo.filter.x + 1.0, geo.filter.y + 1.0, 1);
+    assert!(a.files_page().unwrap().prompt.is_none());
+    key(&mut a, Key::Down);
+    assert_eq!(a.files_page().unwrap().selected, 1);
+}
+
+#[test]
+fn transfer_history_is_bounded_collapsible_and_clears_only_finished_rows() {
+    let (mut a, pane) = ssh_app();
+    a.open_files();
+    let active = a.new_transfer(pane, "active".into(), false, false, None);
+    for n in 0..105 {
+        a.new_transfer(pane, n.to_string(), false, false, None);
+        a.transfers.last_mut().unwrap().state = TransferState::Done(String::new());
+    }
+    a.limit_transfer_history();
+    assert_eq!(a.transfers.len(), 101);
+    assert_eq!(a.transfers[1].name, "5");
+    let click = |app: &mut App, index: usize| {
+        let button = app.files_geometry().unwrap().history.unwrap()[index];
+        app.files_click(button.x + 2.0, button.y + 2.0, 1);
+    };
+    click(&mut a, 0);
+    assert!(a.files_geometry().unwrap().transfers.is_empty());
+    click(&mut a, 0);
+    assert!(!a.files_geometry().unwrap().transfers.is_empty());
+    click(&mut a, 1);
+    assert_eq!(a.transfers.len(), 1);
+    assert_eq!(a.transfers[0].id, active);
+    click(&mut a, 2);
+    assert!(a.files_geometry().unwrap().history.is_none());
+}

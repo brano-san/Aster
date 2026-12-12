@@ -204,6 +204,7 @@ fn every_label_drawn_from_constants_has_a_russian_entry() {
     let mut texts: Vec<String> = vec![SHORTCUTS.into(), PROFILES.into()];
     for s in SETTINGS {
         texts.extend([s.section, s.label, s.hint].map(str::to_owned));
+        texts.extend(s.details.map(str::to_owned));
         if let Control::Choice(options) = s.control {
             texts.extend(options.iter().map(|(_, l)| l.to_string()));
         }

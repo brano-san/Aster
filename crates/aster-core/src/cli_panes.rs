@@ -14,6 +14,7 @@ pub struct CliPane {
     pub cwd: Option<String>,
     pub pid: Option<u32>,
     terminal: Shared,
+    patterns: Option<Arc<crate::secret_mask::Patterns>>,
     document: Option<Arc<Document>>,
 }
 
@@ -31,6 +32,18 @@ impl CliPane {
     }
 
     pub fn text(&self, count: Option<usize>) -> String {
+        let Some(patterns) = &self.patterns else { return self.raw_text(count) };
+        if count == Some(0) { return String::new(); }
+        let content = if self.document.is_some() { self.raw_text(None) } else { self.terminal.lock().protected_buffer_text() };
+        let masked = patterns.redact(&content);
+        let Some(n) = count else { return masked };
+        let text = if self.document.is_some() { masked.as_str() } else { masked.trim_end() };
+        let mut lines: Vec<_> = text.lines().rev().take(n).collect();
+        lines.reverse();
+        lines.join("\n")
+    }
+
+    pub fn raw_text(&self, count: Option<usize>) -> String {
         if count == Some(0) { return String::new(); }
         if let Some(doc) = self.document.as_deref() {
             let Document::Text(text) = doc else { return String::new() };
@@ -75,11 +88,12 @@ impl App {
     }
 
     pub fn cli_writable(&self, pane: PaneId) -> bool {
-        self.panes.get(&pane).is_some_and(|p| !p.profile.viewer && !p.profile.private && !p.task_paused && !p.disconnected && p.exited.is_none())
+        self.panes.get(&pane).is_some_and(|p| !p.read_only && !p.profile.viewer && !p.profile.private && !p.task_paused && !p.disconnected && p.exited.is_none())
             && !self.pane_connecting(pane) && self.mux_source(pane) != Some(pane)
     }
 
     pub fn cli_send_policy(&self, pane: PaneId, force: bool) -> Option<bool> {
+        if self.is_read_only(pane) { return None; }
         let private = self.ssh_auth.contains_key(&pane) || self.password_prompt(pane).is_some_and(|p| !p.offer)
             || self.terminal(pane).is_some_and(|t| { let vt = t.lock(); vt.private_input() || aster_proto::prompt::is_password_prompt(&vt.prompt_line().0) });
         (!private || force).then_some(private)
@@ -136,7 +150,7 @@ impl App {
             for id in tab.root.panes() {
                 if let Some(p) = self.panes.get(&id).filter(|p| !p.profile.private) {
                     rows.push(CliPane { id, tab: tab.key, process: p.status.program.clone().unwrap_or_else(|| p.profile.command.clone()), title: title.clone(), profile: p.source_profile.name.clone(), cwd: p.profile.cwd.clone(),
-                        pid: p.cwd_probe_pid(), terminal: p.terminal.clone(), document: self.file_viewers.get(&id).map(|v| v.document.clone()) });
+                        pid: p.cwd_probe_pid(), terminal: p.terminal.clone(), patterns: self.secret_patterns.clone(), document: self.file_viewers.get(&id).map(|v| v.document.clone()) });
                 }
             }
         }

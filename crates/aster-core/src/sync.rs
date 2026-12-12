@@ -229,7 +229,7 @@ impl Part {
             Self::Shortcuts => &["hotkeys"],
             Self::Appearance => &["appearance", "colors", "color-schemes", "window", "dock"],
             Self::Profiles => &["profiles", "hidden-profiles", "builtin-profiles", "groups", "profile-defaults"],
-            Self::Terminal => &["terminal", "input", "ssh", "panes"],
+            Self::Terminal => &["terminal", "input", "ssh", "panes", "mouse"],
             Self::Vault => &["vault"],
         }
     }

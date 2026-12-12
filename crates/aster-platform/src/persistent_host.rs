@@ -279,9 +279,14 @@ impl Host {
             host.sessions.lock().unwrap().remove(&id);
             drop(attached);
         });
+        let protected = entry.pty.protected_writer();
         let writing = std::thread::Builder::new().name("aster-persistent-input".into()).spawn(move || {
             for input in incoming {
                 let (kind,bytes) = match input { Input::Flush(tx) => { let _ = tx.send(()); continue; }, Input::Bytes(k,b) => (k,b) };
+                if let Some(send) = protected.as_ref().filter(|_| kind == PROTECTED_INPUT) {
+                    if send(bytes).is_err() { break; }
+                    continue;
+                }
                 let target = if kind == RAW_DATA { raw.as_mut().unwrap_or(&mut writer) } else { &mut writer };
                 if target.write_all(&bytes).and_then(|()| target.flush()).is_err() { break; }
             }
@@ -404,7 +409,7 @@ impl Host {
                     if state.protected_origin != Some(connection) { state.protected_origin = None; }
                     state.protected.get_or_insert_with(Default::default).begin_echo(bytes);
                     drop(state);
-                    entry.input.send(Input::Bytes(DATA, payload)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    entry.input.send(Input::Bytes(PROTECTED_INPUT, payload)).map_err(|_| io::ErrorKind::BrokenPipe)?;
                 }
                 (DATA | RAW_DATA, _) => entry.input.send(Input::Bytes(kind, payload)).map_err(|_| io::ErrorKind::BrokenPipe)?,
                 (RESIZE | FORCE_RESIZE, &[a, b, c, d]) => {

@@ -21,6 +21,7 @@ pub enum OverlayKind {
     Sessions,
     SessionActions,
     KillSession,
+    OpenGroup,
     CrashRecovery,
     CrashReport,
     Workspaces,
@@ -48,6 +49,7 @@ pub enum OverlayKind {
     ImportSchemes,
     TerminalImport(u64),
     TabColors,
+    SerialPort(PaneId),
     SerialSpeed(PaneId),
     SshKeys(u64),
     SshPorts(PaneId),
@@ -93,6 +95,7 @@ pub struct Overlay {
     pub items: Vec<Pick>,
     pub query: String,
     pub shown: Vec<(usize, Vec<Range<usize>>)>,
+    pub(crate) list_layout: std::cell::RefCell<Option<std::sync::Arc<crate::overlay_list::OverlayList>>>,
     pub selected: usize,
     pub scroll: usize,
     pub(crate) scroll_offset: Option<crate::overlay_list::Position>,
@@ -107,6 +110,7 @@ pub struct Overlay {
     pub(crate) parameters: Option<crate::parameters::Form>,
     pub(crate) snippet_text: Option<String>,
     pub(crate) profile_group: Option<String>,
+    pub(crate) group_members: Vec<String>,
     pub(crate) profile_section: Option<crate::picker::ProfileSection>,
     quick_provider: Option<Provider>,
     quick_ssh: bool,
@@ -137,7 +141,7 @@ impl Overlay {
 
     pub fn new(kind: OverlayKind, items: Vec<Pick>) -> Self {
         let base = items.len();
-        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), shown: Vec::new(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history: None, snippet_text: None, profile_section: None, profile_group: None, quick_provider: None, quick_ssh: false, base };
+        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), shown: Vec::new(), list_layout: Default::default(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history: None, snippet_text: None, profile_section: None, profile_group: None, group_members: Vec::new(), quick_provider: None, quick_ssh: false, base };
         o.refilter();
         o
     }
@@ -177,7 +181,7 @@ impl Overlay {
             OverlayKind::CrashRecovery => t("Start without extensions?"),
             OverlayKind::CrashReport => t("Aster closed unexpectedly"),
             OverlayKind::SessionActions => t("Session actions"),
-            OverlayKind::KillSession => self.question.as_deref().unwrap_or_default(),
+            OverlayKind::OpenGroup | OverlayKind::KillSession => self.question.as_deref().unwrap_or_default(),
             OverlayKind::Workspaces => t("Select a workspace"),
             OverlayKind::PaneWindows(_) => t("Move pane to window"),
             OverlayKind::WorkspaceProfile => t("Set workspace default profile"),
@@ -200,6 +204,7 @@ impl Overlay {
             OverlayKind::ImportSchemes => t("Filter color schemes to import"),
             OverlayKind::Schemes => t("Select a color scheme"),
             OverlayKind::TabColors => t("Select a tab color"),
+            OverlayKind::SerialPort(_) => t("Select a serial port"),
             OverlayKind::SerialSpeed(_) => t("Select or enter the serial port speed"),
             OverlayKind::SshKeys(_) => t("Choose a private key"),
             OverlayKind::SshPorts(_) => t("SSH port forwards"),
@@ -207,6 +212,7 @@ impl Overlay {
     }
 
     fn refilter(&mut self) {
+        self.list_layout.get_mut().take();
         self.scroll_offset = None;
         if let Some(finder) = &mut self.finder {
             if finder.edit(&self.query) { self.items.clear(); self.shown.clear(); self.selected = 0; self.scroll = 0; }
@@ -327,7 +333,7 @@ impl Overlay {
     }
 
     pub(crate) fn accepts_input(&self) -> bool {
-        !matches!(self.kind, OverlayKind::CrashRecovery | OverlayKind::CrashReport | OverlayKind::KillSession | OverlayKind::SessionActions | OverlayKind::MacroConfirm | OverlayKind::TransferCollision(_) | OverlayKind::DeleteSnippet)
+        !matches!(self.kind, OverlayKind::CrashRecovery | OverlayKind::CrashReport | OverlayKind::OpenGroup | OverlayKind::KillSession | OverlayKind::SessionActions | OverlayKind::MacroConfirm | OverlayKind::TransferCollision(_) | OverlayKind::DeleteSnippet)
     }
 
     pub fn insert(&mut self, text: &str) {

@@ -18,6 +18,7 @@ pub const CLIENT_PUB: &str = include_str!("keys/client.pub");
 #[derive(Clone, Default)]
 pub struct Seen {
     pub sizes: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+    pub refuse_shell: Arc<std::sync::atomic::AtomicBool>,
     pub terms: Arc<std::sync::Mutex<Vec<String>>>,
     pub tunnels: Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -166,6 +167,13 @@ impl server::Handler for Server {
     }
 
     async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        if self.seen.refuse_shell.load(Ordering::Relaxed) {
+            session.data(channel, &b"This service allows sftp "[..])?;
+            session.data(channel, &b"connections only.\r\n"[..])?;
+            session.exit_status_request(channel, 1)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         session.data(channel, &b"welcome\r\n"[..])?;
         Ok(())
     }

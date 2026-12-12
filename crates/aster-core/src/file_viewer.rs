@@ -80,7 +80,21 @@ pub(crate) enum Style { Plain, Body, Heading(u8), Bullet, Code, Fence(usize) }
 struct Line { from: u32, to: u32, style: Style }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct DocumentText { text: String, lines: Vec<Line>, blocks: Vec<std::ops::Range<usize>> }
+pub struct DocumentText { text: String, lines: Vec<Line>, blocks: Vec<CodeBlock> }
+
+#[derive(Debug, PartialEq, Eq)]
+struct CodeBlock {
+    range: std::ops::Range<usize>,
+    console: bool,
+}
+
+fn console_commands(text: &str) -> String {
+    text.lines().filter_map(|line| {
+        let line = line.trim_start();
+        ["$ ", "# ", "> "].iter().find_map(|prefix| line.strip_prefix(prefix))
+            .or_else(|| line.strip_prefix("PS ")?.split_once("> ").map(|(_, command)| command))
+    }).collect::<Vec<_>>().join("\n")
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlockAction { Copy, Insert, Run }
@@ -123,13 +137,13 @@ impl Document {
                         let from = offset + (trimmed.as_ptr() as usize - raw.as_ptr() as usize) + n + trimmed[n..].len() - trimmed[n..].trim_start().len();
                         let start = (offset + line.len() + 1).min(text.len());
                         lines.push(Line { from: from as u32, to: (from+language.len()) as u32, style: Style::Fence(blocks.len()) });
-                        blocks.push(start..start);
+                        blocks.push(CodeBlock { range: start..start, console: language.eq_ignore_ascii_case("console") });
                         fence = marker.map(|m| (m, n));
                     }
                     offset += line.len() + 1;
                     continue;
                 }
-                if fence.is_some() { style = Style::Code; blocks.last_mut().unwrap().end = offset + raw.len(); } else {
+                if fence.is_some() { style = Style::Code; blocks.last_mut().unwrap().range.end = offset + raw.len(); } else {
                     let level = trimmed.bytes().take_while(|c| *c == b'#').count();
                     if (1..=6).contains(&level) && trimmed[level..].starts_with(' ') {
                         style = Style::Heading(level as u8);
@@ -326,23 +340,39 @@ impl App {
         self.block_target(focused.and_then(|id| self.file_viewers.get(&id).and_then(|v| v.origin).or(Some(id))))
     }
 
+    pub(crate) fn block_target_ready(&mut self, id: PaneId, generation: u64) -> bool {
+        let ready = self.panes.get(&id).is_some_and(|p| {
+            if p.generation != generation || p.exited.is_some() || p.disconnected { return false; }
+            let vt = p.terminal.lock();
+            !vt.mode().contains(aster_vt::TermMode::ALT_SCREEN) && !vt.shell_command_running()
+        }) && self.cli_send_policy(id, false).is_some();
+        if !ready { self.toast(crate::i18n::t("The target pane is not ready for commands").into(), TOAST); }
+        ready
+    }
+
     pub(crate) fn use_code_block(&mut self, pane: PaneId, block: usize, action: BlockAction) {
         let Some(view) = self.file_viewers.get(&pane) else { return };
         let Document::Text(doc) = &*view.document else { return };
-        let Some(range) = doc.blocks.get(block) else { return };
-        let text = doc.text[range.clone()].to_owned();
-        if action == BlockAction::Copy { self.push(Effect::SetClipboard(text)); return; }
+        let Some(block) = doc.blocks.get(block) else { return };
+        let source = &doc.text[block.range.clone()];
+        let text = if block.console { console_commands(source) } else { source.to_owned() };
+        if block.console && text.trim().is_empty() { return self.toast(crate::i18n::t("No commands in this block").into(), TOAST); }
+        if action == BlockAction::Copy { self.push(Effect::SetClipboard(self.redact_output(text))); return; }
         let Some(id) = self.block_target(view.origin) else {
             return self.toast(crate::i18n::t("No terminal pane available").into(), TOAST);
         };
+        let generation = self.panes[&id].generation;
+        if !self.block_target_ready(id, generation) { return; }
         let p = &self.panes[&id];
-        let generation = p.generation;
         if action == BlockAction::Run {
             self.ask_block_run(id, generation, text);
         } else {
             let bracketed = self.config.terminal.bracketed_paste && p.terminal.lock().mode().contains(aster_vt::TermMode::BRACKETED_PASTE);
             self.focus_block_target(id);
-            if !bracketed && text.contains(['\n','\r']) { self.edit_paste(text, vec![id], false); }
+            if !bracketed && text.contains(['\n','\r']) {
+                self.edit_paste(text, vec![id], false);
+                if let Some(editor) = &mut self.paste_editor { editor.block_generation = Some(generation); }
+            }
             else { self.send_paste(id, &text, 0, 0); }
         }
     }

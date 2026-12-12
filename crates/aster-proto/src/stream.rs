@@ -46,8 +46,8 @@ impl Outgoing {
         bytes
     }
 
-    pub fn device_output(&mut self, bytes: Vec<u8>) -> Vec<u8> {
-        match &mut self.input { Processor::Line(editor) => editor.device_output(bytes), Processor::Direct(_) => bytes }
+    pub fn device_output(&mut self, bytes: Vec<u8>, width: fn(char) -> usize) -> Vec<u8> {
+        match &mut self.input { Processor::Line(editor) => editor.device_output(bytes, width), Processor::Direct(_) => bytes }
     }
 
     pub fn feed(&mut self, keys: &[u8]) -> Processed {
@@ -59,6 +59,10 @@ impl Outgoing {
             send: self.newlines.convert(&processed.send),
             echo: processed.echo,
         }
+    }
+
+    pub fn protected_input(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.newlines.convert(bytes)
     }
 }
 

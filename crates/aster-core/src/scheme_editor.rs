@@ -190,8 +190,7 @@ impl App {
 
     fn current_settings_scheme(&self) -> Option<&crate::settings::SchemeRow> {
         let page = self.settings.as_ref().filter(|p| p.colors_page() && p.deleting_scheme.is_none())?;
-        let name = page.scheme_tab.name(&self.config.appearance);
-        page.scheme_item(name).and_then(|i| page.scheme_at(i))
+        page.scheme_item(&page.effective_scheme).and_then(|i| page.scheme_at(i))
     }
 
     pub(crate) fn scheme_edit_click(&mut self, bar: crate::settings_colors::SchemeBar, x: f32, y: f32) -> bool {

@@ -66,6 +66,8 @@ pub struct SearchOverview {
 }
 
 const OVERVIEW_LIMIT: usize = 10_000;
+#[cfg(test)]
+std::thread_local!(static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 pub struct Search {
     pub(crate) command: Option<u64>,
     scope: Option<Span>,
@@ -77,6 +79,7 @@ pub struct Search {
     history: Vec<Span>,
     screen: Vec<Span>,
     indexed_top: Option<i64>,
+    overview_rows: Option<Vec<usize>>,
     current: Option<Span>,
     pub(crate) dirty: bool,
 }
@@ -99,7 +102,7 @@ pub(crate) fn push_row_text<T>(term: &Term<T>, line: i32, out: &mut String) {
 
 impl Search {
     pub fn new(regex: RegexSearch) -> Self {
-        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: 0, scrolled: 0, history: Vec::new(), screen: Vec::new(), indexed_top: None, current: None, dirty: true }
+        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: 0, scrolled: 0, history: Vec::new(), screen: Vec::new(), indexed_top: None, overview_rows: None, current: None, dirty: true }
     }
 
     pub(crate) fn reset_index(&mut self) {
@@ -154,6 +157,7 @@ impl Search {
             return;
         }
         self.dirty = false;
+        self.overview_rows = None;
         let history = term.grid().history_size() as i64;
         let oldest_line = -(history as i32);
         let screen_top = self.scrolled;
@@ -176,19 +180,24 @@ impl Search {
         let screen = self.scan(term, (-1).max(oldest_line), rows - 1);
         self.screen = screen.into_iter().filter(|s| s.end.0 >= screen_top).collect();
         if let Some(c) = self.current {
-            if !self.all().any(|s| s == c) {
+            if self.position(c).is_none() {
                 self.current = None;
             }
         }
     }
 
-    pub(crate) fn add_chunk(&mut self, spans: Vec<Span>, end: i64, preview: bool, indexed_top: i64) {
+    pub(crate) fn add_chunk(&mut self, mut spans: Vec<Span>, end: i64, preview: bool, indexed_top: i64) {
         if preview {
             self.preview.extend(spans);
         } else {
             let at = spans.partition_point(|span| span.end.0 < indexed_top);
-            self.history.extend_from_slice(&spans[..at]);
             self.screen.extend_from_slice(&spans[at..]);
+            if self.history.is_empty() {
+                spans.truncate(at);
+                self.history = spans;
+            } else {
+                self.history.extend_from_slice(&spans[..at]);
+            }
             self.preview.retain(|span| span.end.0 > end);
         }
     }
@@ -197,7 +206,20 @@ impl Search {
         self.preview.clear();
         self.indexed_top = Some(indexed_top);
         self.building = false;
-        if self.current.is_some_and(|c| !self.all().any(|s| s == c)) { self.current = None; }
+        if self.current.is_some_and(|c| self.position(c).is_none()) { self.current = None; }
+    }
+
+    fn groups(&self) -> [&[Span]; 3] {
+        [&self.history, &self.screen, &self.preview]
+    }
+
+    fn position(&self, current: Span) -> Option<usize> {
+        let mut offset = 0;
+        for group in self.groups() {
+            if let Ok(index) = group.binary_search(&current) { return Some(offset + index); }
+            offset += group.len();
+        }
+        None
     }
 
     fn all(&self) -> impl DoubleEndedIterator<Item = Span> + '_ {
@@ -206,7 +228,7 @@ impl Search {
 
     pub fn status(&self) -> SearchStatus {
         let count = self.history.len() + self.screen.len() + self.preview.len();
-        let current = self.current.and_then(|c| self.all().position(|s| s == c)).map(|i| i + 1);
+        let current = self.current.and_then(|c| self.position(c)).map(|i| i + 1);
         SearchStatus { current, count }
     }
 
@@ -219,8 +241,13 @@ impl Search {
         let newest = || self.all().next_back();
         let next = match (self.current, older) {
             (None, _) => newest(),
-            (Some(c), true) => self.all().rev().find(|s| s.start < c.start).or_else(newest),
-            (Some(c), false) => self.all().find(|s| s.start > c.start).or_else(|| self.all().next()),
+            (Some(c), true) => self.groups().into_iter().rev().find_map(|group| {
+                let at = group.partition_point(|s| s.start < c.start);
+                at.checked_sub(1).map(|i| group[i])
+            }).or_else(newest),
+            (Some(c), false) => self.groups().into_iter().find_map(|group| {
+                group.get(group.partition_point(|s| s.start <= c.start)).copied()
+            }).or_else(|| self.all().next()),
         }?;
         self.current = Some(next);
         Some(Point::new(Line(self.line_of(next.start.0)), Column(next.start.1)))
@@ -230,7 +257,12 @@ impl Search {
         let top = self.scrolled - display_offset as i64;
         let bottom = top + rows as i64 - 1;
         let mut out = Vec::new();
-        for s in self.all().filter(|s| s.end.0 >= top && s.start.0 <= bottom) {
+        for s in self.groups().into_iter().flat_map(|group| {
+            let first = group.partition_point(|s| s.end.0 < top);
+            group[first..].iter().take_while(|s| s.start.0 <= bottom).copied()
+        }) {
+            #[cfg(test)]
+            VISITS.with(|n| n.set(n.get() + 1));
             let current = self.current == Some(s);
             for abs in s.start.0.max(top)..=s.end.0.min(bottom) {
                 let start = if abs == s.start.0 { s.start.1 } else { 0 };
@@ -241,9 +273,19 @@ impl Search {
         out
     }
 
-    pub(crate) fn overview(&self, history: usize, offset: usize, screen_rows: usize) -> SearchOverview {
+    pub(crate) fn overview(&mut self, history: usize, offset: usize, screen_rows: usize) -> SearchOverview {
         let first = self.scrolled - history as i64;
         let total_lines = history + screen_rows;
+        let current_row = self.current.and_then(|span| usize::try_from(span.start.0 - first).ok()).filter(|&row| row < total_lines);
+        let rows = if let Some(rows) = &self.overview_rows { rows.clone() } else {
+            let rows = self.collect_rows(first, total_lines);
+            if !self.building { self.overview_rows = Some(rows.clone()); }
+            rows
+        };
+        SearchOverview { rows, current_row, total_lines, viewport_start: history.saturating_sub(offset), viewport_rows: screen_rows }
+    }
+
+    fn collect_rows(&self, first: i64, total_lines: usize) -> Vec<usize> {
         let mut rows = Vec::with_capacity((self.history.len() + self.screen.len()).min(OVERVIEW_LIMIT));
         let mut next = 0;
         for span in self.all().take(OVERVIEW_LIMIT) {
@@ -253,8 +295,7 @@ impl Search {
             if rows.len() == OVERVIEW_LIMIT { break; }
             next = end.max(next);
         }
-        let current_row = self.current.and_then(|span| usize::try_from(span.start.0 - first).ok()).filter(|&row| row < total_lines);
-        SearchOverview { rows, current_row, total_lines, viewport_start: history.saturating_sub(offset), viewport_rows: screen_rows }
+        rows
     }
 
     pub(crate) fn select_nearest(&mut self, row: usize, history: usize) -> bool {
@@ -279,3 +320,7 @@ impl Search {
         self.current.map(|c| Point::new(Line(self.line_of(c.start.0)), Column(c.start.1)))
     }
 }
+
+#[cfg(test)]
+#[path = "../test/search.rs"]
+mod tests;

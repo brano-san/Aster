@@ -86,3 +86,12 @@ fn import_and_export_actions_reach_the_handler() {
     a.run(Action::ExportColorSchemes);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::OpenText { name, text } if name == "color-schemes.toml" && text.contains("night"))));
 }
+
+#[test]
+fn scheme_files_strip_only_a_known_source_prefix() {
+    let palette = from_palette("Sample - Dusk", &Palette::DARK);
+    let text = format!("source = \"Sample\"\n{}", export_text(&[palette]));
+    assert_eq!(parse_scheme_file("colors.toml", &text).unwrap()[0].name, "Dusk");
+    assert_eq!(parse_scheme_file("Sample Moon.Xresources", &format!("! Source: sample\n{XRESOURCES}")).unwrap()[0].name, "Moon");
+    assert_eq!(parse_scheme_file("SampleMoon.Xresources", &format!("! Source: sample\n{XRESOURCES}")).unwrap()[0].name, "SampleMoon");
+}

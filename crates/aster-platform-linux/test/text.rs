@@ -34,3 +34,28 @@ fn mono_shape_plans_distinguish_enabled_and_disabled_features() {
     }
     assert_eq!(text.faces[sans as usize].plans.len(), 2);
 }
+
+#[test]
+fn mono_features_and_axes_do_not_change_ui_faces() {
+    let mut text = LinuxText::new();
+    let sans = text.load(fonts::SANS, 0, false).unwrap();
+    text.adopted = true;
+    text.mono = [sans; 2];
+    text.ui = [sans; 2];
+    let plan = FontPlan { features: vec![(*b"zero", true)], variations: vec![(WGHT, 450.0)], ..Default::default() };
+    text.set_terminal_plan(&plan);
+    assert_eq!(text.features[0].len(), 3);
+    let mut shaped = ShapedText::default();
+    let mono = FontStyle::new(FontFamily::Mono, 16.0, false);
+    text.shape("0", mono, &mut shaped);
+    let face = shaped.glyphs[0].font;
+    if text.faces[sans as usize].hr.axes().get_by_tag(Tag::new(&WGHT)).is_some() {
+        assert_ne!(face, sans);
+        assert!(text.faces[face as usize].vars.contains(&(u32::from_be_bytes(WGHT), 450.0)));
+    }
+    text.shape("0", FontStyle::new(FontFamily::Ui, 16.0, false), &mut shaped);
+    assert_eq!(shaped.glyphs[0].font, sans);
+    text.set_terminal_plan(&FontPlan::default());
+    text.shape("0", mono, &mut shaped);
+    assert_eq!(shaped.glyphs[0].font, sans);
+}

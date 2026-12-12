@@ -15,6 +15,17 @@ pub fn default_scheme(name: &str) -> CustomScheme {
     crate::scheme_transfer::from_palette(name, &aster_vt::Palette::DARK)
 }
 
+pub fn normalize_scheme_names(preview: &mut Preview, source: &str) {
+    for entry in &mut preview.entries {
+        let name = match &mut entry.change {
+            Change::Scheme(scheme) => &mut scheme.name,
+            Change::Profile(profile) => if let Some(name) = &mut profile.scheme { name } else { continue },
+            _ => continue,
+        };
+        *name = crate::scheme_transfer::imported_name(name, source).to_owned();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Change {
     Profile(Box<Profile>),
@@ -27,6 +38,14 @@ pub enum Change {
 }
 
 impl Change {
+    fn takes_input(&self) -> bool {
+        let Self::Binding(_, text) = self else { return false };
+        let Some(chord) = crate::keymap::Chord::parse(text) else { return false };
+        let mods = chord.mods;
+        !mods.any() || mods.ctrl && !mods.shift && !mods.alt && !mods.meta
+            && matches!(chord.key, crate::input::Key::Char(c) if c.is_alphabetic() || c == '[')
+    }
+
     fn label(&self) -> String {
         match self {
             Self::Profile(profile) => profile.name.clone(),
@@ -43,6 +62,7 @@ impl Change {
         match self {
             Self::Profile(profile) => profile.command.clone(),
             Self::Scheme(_) => t("Color scheme").into(),
+            Self::Binding(_, key) if self.takes_input() => format!("{key} · {}", t("Would take the key from programs")),
             Self::Font(name) | Self::Binding(_, name) => name.clone(),
             Self::Opacity(n) => format!("{:.0}%", n * 100.0),
             Self::Size(n) => n.to_string(),
@@ -72,7 +92,7 @@ pub struct Preview {
 
 impl Preview {
     pub fn add(&mut self, change: Change, source: &str) {
-        let checked = !self.entries.iter().any(|e| e.checked && change.alternative(&e.change));
+        let checked = !change.takes_input() && !self.entries.iter().any(|e| e.checked && change.alternative(&e.change));
         self.entries.push(Entry { change, checked, source: source.into() });
     }
 

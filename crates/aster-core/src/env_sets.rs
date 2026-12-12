@@ -38,13 +38,13 @@ impl Shell {
         })
     }
 
-    pub fn read(self, name: &str, marker: &str) -> String {
-        match self {
-            Self::Posix => format!(" printf '%s' '{marker}'; IFS= read -r {name} && export {name}"),
-            Self::Fish => format!(" read --silent --prompt-str '{marker}' {name}; and set -gx {name} \"${name}\""),
+    pub fn read(self, name: &str, marker: &str) -> Option<String> {
+        Some(match self {
+            Self::Posix => format!(" printf '%s' '{marker}'; IFS= read -rs {name} && export {name}"),
+            Self::Fish => format!(" read -s --prompt-str '{marker}' {name}; and set -gx {name} \"${name}\""),
             Self::PowerShell => format!("$env:{name} = [System.Net.NetworkCredential]::new('', (Read-Host '{marker}' -AsSecureString)).Password"),
-            Self::Cmd => format!("set /p \"{name}={marker}\""),
-        }
+            Self::Cmd => return None,
+        })
     }
 
     pub fn separator(self) -> &'static str { if self == Self::Cmd { " & " } else { "; " } }
@@ -82,16 +82,25 @@ impl App {
         let Some(p) = self.panes.get(&pane) else { return };
         let Some(set) = value.parse::<usize>().ok().and_then(|i| self.config.env_sets.get(i)) else { return };
         if !set.valid() { return self.env_set_failed(); }
-        if !self.env_target(pane, p.generation) { return self.env_set_failed(); }
         let shell = if p.profile.ssh.is_some() || p.profile.is_wsl() {
             Shell::from_command(p.status.program.as_deref().unwrap_or("sh"))
         } else { Shell::from_command(&p.profile.command) };
+        if shell == Shell::Cmd && set.vars.values().any(|v| matches!(v, Value::Vault { .. })) {
+            return self.output_notice(crate::i18n::t("This shell cannot read vault values silently"));
+        }
+        if set.vars.values().all(|v| matches!(v, Value::Literal(_))) && !p.terminal.lock().at_shell_prompt() {
+            return self.output_notice(crate::i18n::t("Apply the environment set at a shell prompt"));
+        }
+        if !self.env_target(pane, p.generation) { return self.env_set_failed(); }
         self.effects.push(Effect::ApplyEnvSet { pane, generation: p.generation, shell, set: set.clone() });
         self.dirty = true;
     }
 
     pub fn env_target(&self, pane: PaneId, generation: u64) -> bool {
-        self.focused_pane() == Some(pane) && self.panes.get(&pane).is_some_and(|p| p.generation == generation && !p.profile.viewer && !p.disconnected && p.exited.is_none())
+        self.panes.get(&pane).is_some_and(|p| p.generation == generation && !p.profile.viewer && !p.disconnected && p.exited.is_none() && {
+            let vt = p.terminal.lock();
+            !vt.shell_integrated() || vt.at_shell_prompt()
+        })
             && !self.pane_connecting(pane) && self.cli_send_policy(pane, false).is_some() && self.mux_source(pane).is_none()
     }
 

@@ -261,6 +261,7 @@ impl App {
             browser.focus = Focus::Tree;
             self.dirty = true;
             match (kind, button) {
+                (TreeKind::Header(Header::Group(key)), MouseButton::Right) => self.open_sidebar_group_menu(key, x, y),
                 (TreeKind::Profile(i), MouseButton::Right) => {
                     let id = browser.profiles[i].id.clone();
                     self.open_sidebar_profile_menu(id, x, y);

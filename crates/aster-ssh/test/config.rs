@@ -238,3 +238,14 @@ fn resolving_an_unlisted_host_applies_wildcards_and_first_values_win() {
     let other = resolve(text, Path::new("/ssh"), Path::new("/home/u"), &|_| None, "example.com");
     assert_eq!((other.user.as_deref(), other.port), (Some("root"), None));
 }
+
+#[test]
+fn only_the_first_matching_setenv_line_applies_including_term_only_lines() {
+    let entries = run("Host excluded\n SetEnv A=wrong\nHost one\n SetEnv A=first B=second\n SetEnv C=ignored\nHost two\n SetEnv TERM=custom\nHost *\n SetEnv A=fallback TERM=other D=extra\n", &[]);
+    let one = entries.iter().find(|e| e.alias == "one").unwrap();
+    let two = entries.iter().find(|e| e.alias == "two").unwrap();
+    assert_eq!(one.set_env, [("A".into(),"first".into()), ("B".into(),"second".into())].into());
+    assert!(one.term.is_none());
+    assert_eq!(two.term.as_deref(), Some("custom"));
+    assert!(two.set_env.is_empty());
+}

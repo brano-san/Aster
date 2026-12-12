@@ -10,13 +10,14 @@ pub(crate) struct Editor {
     draft: (String, usize),
     utf8: Vec<u8>,
     sequence: Option<String>,
-    device_cursor: bool,
+    device_column: Option<usize>,
+    device_pending: Vec<u8>,
 }
 
 impl Editor {
     pub fn new(hex: bool) -> Self {
         Self { hex, line: String::new(), cursor: 0, history: VecDeque::new(), entry: None, draft: Default::default(),
-            utf8: Vec::new(), sequence: None, device_cursor: false }
+            utf8: Vec::new(), sequence: None, device_column: None, device_pending: Vec::new() }
     }
 
     fn prompt(&self) -> &[u8] { if self.hex { b"hex> " } else { b"> " } }
@@ -33,13 +34,45 @@ impl Editor {
         }
     }
 
-    pub fn device_output(&mut self, data: Vec<u8>) -> Vec<u8> {
+    pub fn device_output(&mut self, data: Vec<u8>, width: fn(char) -> usize) -> Vec<u8> {
         if data.is_empty() { return data; }
+        self.device_pending.extend(data);
+        let mut text = String::new();
+        crate::utf8::decode(&mut self.device_pending, &mut text);
+        if text.is_empty() { return Vec::new(); }
         let mut out = b"\r\x1b[K".to_vec();
-        if self.device_cursor { out.extend_from_slice(b"\x1b8"); }
-        out.extend_from_slice(&data);
-        self.device_cursor = !data.ends_with(b"\n");
-        if self.device_cursor { out.extend_from_slice(b"\x1b7\r\n"); }
+        if let Some(column) = self.device_column {
+            out.extend_from_slice(b"\x1b[A\r");
+            if column > 0 { out.extend_from_slice(format!("\x1b[{column}C").as_bytes()); }
+        }
+        let mut column = self.device_column.unwrap_or_default();
+        let mut chars = text.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            if ch == '\x1b' {
+                let complete = match chars.next() {
+                    Some((_, '[')) => chars.by_ref().any(|(_, c)| ('@'..='~').contains(&c)),
+                    Some((_, ']')) => chars.by_ref().any(|(i, c)| c == '\x07' || c == '\\' && text[..i].ends_with('\x1b')),
+                    Some(_) => true,
+                    None => false,
+                };
+                if !complete {
+                    if text.len() - index < 4096 { self.device_pending.splice(..0, text[index..].bytes()); }
+                    text.truncate(index);
+                    break;
+                }
+                continue;
+            }
+            column = match ch {
+                '\r' | '\n' => 0,
+                '\u{8}' => column.saturating_sub(1),
+                '\t' => (column / 8 + 1) * 8,
+                _ => column + width(ch),
+            };
+        }
+        if text.is_empty() { return Vec::new(); }
+        out.extend_from_slice(text.as_bytes());
+        self.device_column = (!text.ends_with('\n')).then_some(column);
+        if self.device_column.is_some() { out.extend_from_slice(b"\r\n"); }
         self.draw(&mut out);
         out
     }
@@ -113,7 +146,7 @@ impl Editor {
     }
 
     fn submit(&mut self, interrupt: bool, result: &mut Processed) {
-        self.device_cursor = false;
+        self.device_column = None;
         self.cursor = self.line.len();
         self.draw(&mut result.echo);
         if interrupt {

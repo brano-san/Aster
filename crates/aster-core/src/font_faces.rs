@@ -16,12 +16,40 @@ impl FontRange {
     }
 }
 
+fn tag(name: &str) -> Option<[u8; 4]> {
+    let bytes: [u8; 4] = name.as_bytes().try_into().ok()?;
+    bytes.iter().all(u8::is_ascii_graphic).then_some(bytes)
+}
+
+impl crate::config::Font {
+    pub fn invalid_tags(&self) -> impl Iterator<Item = &String> {
+        self.features.iter().filter(|s| tag(s.strip_prefix('-').unwrap_or(s)).is_none())
+            .chain(self.variations.iter().filter(|(k, v)| tag(k).is_none() || !v.is_finite()).map(|(k, _)| k))
+    }
+}
+
+impl crate::config::Config {
+    pub fn font_plan(&self) -> aster_gfx::font_plan::FontPlan {
+        let mut plan = self.terminal.font_plan();
+        let mut features = std::collections::BTreeMap::new();
+        for value in &self.font.features {
+            if let Some(name) = tag(value.strip_prefix('-').unwrap_or(value)) {
+                features.insert(name, !value.starts_with('-'));
+            }
+        }
+        plan.features = features.into_iter().collect();
+        plan.variations = self.font.variations.iter().filter(|(_, v)| v.is_finite()).filter_map(|(k, v)| Some((tag(k)?, *v))).collect();
+        plan
+    }
+}
+
 impl crate::config::Terminal {
     pub fn font_plan(&self) -> aster_gfx::font_plan::FontPlan {
         aster_gfx::font_plan::FontPlan {
             stretch: self.stretch_value(),
             styles: [&self.font_bold, &self.font_italic, &self.font_bold_italic].map(|s| s.trim().to_owned()),
             ranges: self.font_ranges.iter().filter_map(|r| r.bounds().map(|(a, b)| (a, b, r.family.trim().to_owned()))).collect(),
+            ..Default::default()
         }
     }
 

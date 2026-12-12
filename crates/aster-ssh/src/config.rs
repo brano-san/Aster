@@ -92,6 +92,7 @@ pub fn resolve(
 }
 
 fn apply_blocks(blocks: &[Block], entry: &mut HostEntry, home: &Path) {
+    let mut set_env = false;
     for block in blocks {
         let applies = match &block.scope {
             Scope::Global => true,
@@ -100,6 +101,10 @@ fn apply_blocks(blocks: &[Block], entry: &mut HostEntry, home: &Path) {
         };
         if applies {
             for (key, value) in &block.options {
+                if key == "setenv" {
+                    if set_env { continue; }
+                    set_env = true;
+                }
                 apply(entry, key, value, home);
             }
         }

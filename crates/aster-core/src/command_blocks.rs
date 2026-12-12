@@ -35,9 +35,10 @@ impl TextCache {
         }
     }
 
-    pub fn tooltip(&mut self, target: &str) -> &str {
+    pub fn tooltip(&mut self, target: &str, mask: Option<&crate::secret_mask::Patterns>) -> &str {
         if self.link.as_ref().is_none_or(|(key, _)| key != target) {
-            self.link = Some((target.to_owned(), crate::links::tooltip(target)));
+            let redacted = mask.map(|patterns| patterns.redact(target));
+            self.link = Some((target.to_owned(), crate::links::tooltip(redacted.as_deref().unwrap_or(target))));
         }
         &self.link.as_ref().unwrap().1
     }
@@ -98,6 +99,10 @@ impl App {
         if self.rewind.as_ref().is_some_and(|v| v.pane == pane) { return false; }
         let scale = self.ui();
         let grid = crate::view::pane_inner_with(self.pane_terminal_rect(pane, rect), scale, &self.config.terminal);
+        if let Some([_, skip]) = self.nested_chip(pane, grid, m.h, scale).filter(|buttons| buttons.iter().any(|r| r.contains(x, y))) {
+            self.choose_nested(pane, skip.contains(x, y));
+            return true;
+        }
         if self.correction_chip(pane, grid, m.h, scale).is_some_and(|(r, _)| r.contains(x, y)) {
             return self.correction_key(pane, crate::input::Key::Enter);
         }

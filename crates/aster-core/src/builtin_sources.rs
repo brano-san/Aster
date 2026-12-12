@@ -8,6 +8,7 @@ pub enum BuiltinSource {
     Wsl,
     VsDevPrompt,
     SerialPorts,
+    Containers,
     SshConfig,
     SshProfilesFile,
     ProfileFiles,
@@ -15,7 +16,7 @@ pub enum BuiltinSource {
 }
 
 impl BuiltinSource {
-    pub(crate) const ALL: [Self; 8] = [Self::Shells, Self::Wsl, Self::VsDevPrompt, Self::ProfileFiles, Self::Extensions, Self::SshConfig, Self::SshProfilesFile, Self::SerialPorts];
+    pub(crate) const ALL: [Self; 9] = [Self::Shells, Self::Wsl, Self::VsDevPrompt, Self::ProfileFiles, Self::Extensions, Self::SshConfig, Self::SshProfilesFile, Self::SerialPorts, Self::Containers];
 
     pub fn of(profile: &Profile) -> Option<Self> {
         profile.builtin.then(|| profile.builtin_source.unwrap_or_else(|| Self::from_builtin_id(&profile.id)))
@@ -26,6 +27,7 @@ impl BuiltinSource {
             Some(("local", rest)) if rest.starts_with("wsl:") => Self::Wsl,
             Some(("local", rest)) if rest.strip_prefix("vs").and_then(|s| s.split_once(':')).is_some_and(|(version, _)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())) => Self::VsDevPrompt,
             Some(("serial", _)) => Self::SerialPorts,
+            Some(("container", _)) => Self::Containers,
             Some(("ssh", _)) => Self::SshConfig,
             Some(("file-config", _)) => Self::SshProfilesFile,
             Some(("file", _)) => Self::ProfileFiles,
@@ -40,6 +42,7 @@ impl BuiltinSource {
             Self::Wsl => "wsl",
             Self::VsDevPrompt => "vs-dev-prompt",
             Self::SerialPorts => "serial-ports",
+            Self::Containers => "containers",
             Self::SshConfig => "ssh-config",
             Self::SshProfilesFile => "ssh-profiles-file",
             Self::ProfileFiles => "profile-files",
@@ -53,6 +56,7 @@ impl BuiltinSource {
             Self::Wsl => t("WSL"),
             Self::VsDevPrompt => t("VS Developer Prompt"),
             Self::SerialPorts => t("Serial ports"),
+            Self::Containers => t("Containers"),
             Self::SshConfig => t("Hosts from ~/.ssh/config"),
             Self::SshProfilesFile => t("ssh-profiles.yaml"),
             Self::ProfileFiles => t("Profile files"),
@@ -66,6 +70,7 @@ impl BuiltinSource {
             Self::Wsl => &mut config.wsl,
             Self::VsDevPrompt => &mut config.vs_dev_prompt,
             Self::SerialPorts => &mut config.serial_ports,
+            Self::Containers => &mut config.containers,
             Self::SshConfig => &mut config.ssh_config,
             Self::SshProfilesFile => &mut config.ssh_profiles_file,
             Self::ProfileFiles => &mut config.profile_files,
@@ -80,6 +85,7 @@ impl BuiltinSource {
             Self::Wsl => config.wsl,
             Self::VsDevPrompt => config.vs_dev_prompt,
             Self::SerialPorts => config.serial_ports,
+            Self::Containers => config.containers,
             Self::SshConfig => config.ssh_config,
             Self::SshProfilesFile => config.ssh_profiles_file,
             Self::ProfileFiles => config.profile_files,

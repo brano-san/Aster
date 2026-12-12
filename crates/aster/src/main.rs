@@ -19,7 +19,9 @@ mod extension_output;
 mod doctor;
 mod git_info;
 mod executable_names;
+mod containers;
 mod environment_set;
+mod process_output;
 mod git_diff;
 mod profile_files;
 mod scheme_files;
@@ -102,6 +104,11 @@ pub fn format_placement(p: &Placement) -> String {
     format!("{} {} {} {} {}", p.x, p.y, p.width, p.height, u8::from(p.maximized))
 }
 
+fn startup_placement(saved: Option<Placement>, remember: bool, encrypted: bool) -> (Option<Placement>, Option<Placement>) {
+    let valid = saved.filter(|p| p.width > 100 && p.height > 100 && p.x.checked_add(p.width).is_some() && p.y.checked_add(p.height).is_some());
+    if encrypted { (None, valid) } else if remember { (valid, None) } else { (None, None) }
+}
+
 pub fn log_path<P: Platform>() -> Option<PathBuf> {
     config_dir::<P>().map(|d| d.join("aster.log"))
 }
@@ -114,7 +121,19 @@ fn background_mode(config: &Config) -> bool {
     config.appearance.tray || config.appearance.dock != aster_core::config::Dock::Off
 }
 
-fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::PlatformError> {
+fn forward_request(request: &cli::Request, print_id: bool, query: impl FnOnce(&str) -> std::io::Result<String>, send: impl FnOnce(&str) -> bool, print: impl FnOnce(&str)) -> bool {
+    if print_id {
+        let control = cli_control::Control::Launch { command: request.command.clone(), cwd: request.cwd.clone() };
+        let message = serde_json::to_string(&cli::Query::Control(control)).expect("serializable launch");
+        if let Ok(result) = query(&message) {
+            if !result.is_empty() { print(&result); }
+            return true;
+        }
+    }
+    send(&request.encode())
+}
+
+fn run<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<(), aster_platform::PlatformError> {
     #[cfg(target_os = "linux")]
     {
         let software = config_path::<P>().and_then(|path| {
@@ -136,14 +155,7 @@ fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::Pla
     let wake = waker.clone();
     let (query_tx, query_rx) = std::sync::mpsc::channel();
     let requests = if alone { None } else { P::instance_queries(std::sync::Arc::new(move || wake.wake()), query_tx) };
-    if !alone && requests.is_none() && matches!(request.command, cli::Command::Run { .. } | cli::Command::Profile { .. }) {
-        let control = cli_control::Control::Launch { command: request.command.clone(), cwd: request.cwd.clone() };
-        let query = serde_json::to_string(&cli::Query::Control(control)).expect("serializable launch");
-        let result = P::instance_query(&query).map_err(|e| aster_platform::PlatformError::new(-1, e.to_string()))?;
-        say(&result);
-        return Ok(());
-    }
-    if !alone && !delegated && requests.is_none() && P::instance_send(&request.encode()) {
+    if !alone && !delegated && requests.is_none() && forward_request(&request, print_id, P::instance_query, P::instance_send, say) {
         return Ok(());
     }
     let wake = waker.clone();
@@ -162,13 +174,20 @@ fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::Pla
     }
     let dark = config.appearance.color_scheme_mode != SchemeMode::Light;
     let frame = config.appearance.window_frame;
-    let placement = state_path::<P>().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse_placement(&t));
+    let state_path = state_path::<P>();
+    let saved = state_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse_placement(&t));
+    let (placement, locked) = startup_placement(saved, config.window.remember_geometry, encrypted);
     let (mut handler, (vault_worker, extensions, local_worker, history_worker)) = handler::Handler::<P>::new(config, waker, encrypted, first_run, extension_startup)
         .map_err(|e| aster_platform::PlatformError::new(0, format!("vault worker: {e}")))?;
+    let pending_placement = handler.pending_placement.clone();
+    handler.locked_placement = locked;
     handler.crash = Some(crash::Notice { report: notice.report, offer_safe_mode });
     handler.set_queries(query_rx);
     handler.set_instance(requests, delegated_requests, (!hidden || cfg!(windows)).then_some(request));
     let result = windows.run(WindowOptions { frame, title: "Aster".into(), placement, dark, visible: !hidden }, handler);
+    if let (Some(path), Some(saved)) = (state_path, *pending_placement.lock().unwrap()) {
+        if let Err(error) = std::fs::write(path, format_placement(&saved)) { tracing::warn!("window geometry: {error}"); }
+    }
     session_log::shutdown();
     if history_worker.join().is_err() { tracing::error!("command history worker stopped unexpectedly"); }
     local_worker.finish();
@@ -178,6 +197,10 @@ fn run<P: Platform>(mut request: cli::Request) -> Result<(), aster_platform::Pla
     result
 }
 
+#[cfg(test)]
+use tests::say;
+
+#[cfg(not(test))]
 fn say(text: &str) {
     #[cfg(windows)]
     aster_platform_windows::attach_console();
@@ -264,8 +287,9 @@ fn main() {
         }
     }
     let cwd = std::env::current_dir().ok();
-    let command = match cli::parse(&args[1..], cwd.as_deref()) {
-        cli::Parsed::Request(command) => command,
+    let (command, print_id) = match cli::parse(&args[1..], cwd.as_deref()) {
+        cli::Parsed::Request(command) => (command, false),
+        cli::Parsed::PrintId(command) => (command, true),
         cli::Parsed::Query(query) => {
             let message = serde_json::to_string(&query).expect("serializable instance query");
             #[cfg(windows)]
@@ -314,9 +338,9 @@ fn main() {
     };
     let request = cli::Request { cwd: cwd.map(|d| d.to_string_lossy().into_owned()), command };
     #[cfg(windows)]
-    let result = run::<aster_platform_windows::Windows>(request);
+    let result = run::<aster_platform_windows::Windows>(request, print_id);
     #[cfg(target_os = "linux")]
-    let result = run::<aster_platform_linux::Linux>(request);
+    let result = run::<aster_platform_linux::Linux>(request, print_id);
     if let Err(e) = result {
         tracing::error!("{} (0x{:08X})", e.localized(), e.code as u32);
         std::process::exit(1);

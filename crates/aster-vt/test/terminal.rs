@@ -1115,3 +1115,44 @@ fn prompt_click_forgets_trailing_spaces_on_erased_input_rows_only() {
     t.feed(b"\x1b[2;1H\x1b[K\x1b[1;5H");
     assert_eq!(t.input_cursor_delta(Point::new(Line(0), Column(15)), Side::Left), Some(1));
 }
+
+#[test]
+fn grapheme_work_stops_at_the_cluster_limit() {
+    let (mut t, _) = term(20, 3);
+    t.force_graphemes(true);
+    t.feed(b"a");
+    let mark = "\u{301}";
+    t.feed(mark.repeat(40).as_bytes());
+    assert_eq!(t.row_text(0).0.trim_end().chars().count(), 32);
+    t.feed(mark.repeat(9960).as_bytes());
+    t.feed("漢字абв".as_bytes());
+    assert_eq!(t.clusters.segmentations, 31);
+    assert_eq!(t.cursor().col, 8);
+    assert_eq!(t.row_text(0).0.trim_end(), format!("a{}漢字абв", mark.repeat(31)));
+}
+
+#[test]
+fn grapheme_limit_survives_cursor_reset_and_allows_the_next_base() {
+    let (mut t, _) = term(20, 3);
+    t.force_graphemes(true);
+    t.feed(format!("a{}\r\x1b[C{}\u{1100}\u{1161}", "\u{301}".repeat(31), "\u{301}".repeat(20)).as_bytes());
+    assert_eq!(t.row_text(0).0.trim_end(), format!("a{}\u{1100}\u{1161}", "\u{301}".repeat(31)));
+    assert_eq!(t.cursor().col, 3);
+}
+
+#[test]
+fn faint_text_blends_toward_the_resolved_background_after_inverse() {
+    let (mut t, _) = term(10, 2);
+    t.feed(b"\x1b[38;2;0;0;0;2ma\x1b[48;2;255;0;0mb\x1b[7mc");
+    let colors = |palette: Palette| {
+        let mut cells = Vec::new();
+        t.visible(|v| {
+            if v.line == 0 && v.col < 3 { cells.push(palette.cell(v.cell, t.colors()).0); }
+        });
+        cells
+    };
+    assert_eq!(colors(Palette::LIGHT), [Rgb { r: 102, g: 102, b: 102 }, Rgb { r: 102, g: 0, b: 0 }, Rgb { r: 153, g: 0, b: 0 }]);
+    assert_eq!(colors(Palette::DARK.with_faint_opacity(1.5))[1].r, 0);
+    assert_eq!(colors(Palette::DARK.with_faint_opacity(0.0))[1].r, 204);
+    assert_eq!(colors(Palette::LIGHT.with_faint_opacity(f32::NAN)), colors(Palette::LIGHT));
+}

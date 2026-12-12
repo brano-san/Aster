@@ -50,12 +50,13 @@ impl Document {
 pub(crate) struct PasteEditor {
     pub document: Option<Document>,
     pub targets: Vec<PaneId>,
+    pub(crate) block_generation: Option<u64>,
     pub editor: TextEditor,
     pub focus: usize,
     pub numbers: [String; 2],
     pub cell_width: f32,
     request: Option<u64>,
-    dragging: bool,
+    pub(crate) dragging: bool,
 }
 
 pub(crate) struct Layout {
@@ -108,7 +109,7 @@ impl App {
     fn open_text_editor(&mut self, text: String, targets: Vec<PaneId>, read_clipboard: bool, document: Option<Document>) {
         self.paste_request = self.paste_request.wrapping_add(1);
         let request = read_clipboard.then_some(self.paste_request);
-        self.paste_editor = Some(PasteEditor { targets, document, editor: TextEditor::verbatim(text), focus: 0, numbers: ["0".into(), "0".into()], cell_width: 8.0 * self.ui(), request, dragging: false });
+        self.paste_editor = Some(PasteEditor { targets, document, block_generation: None, editor: TextEditor::verbatim(text), focus: 0, numbers: ["0".into(), "0".into()], cell_width: 8.0 * self.ui(), request, dragging: false });
         if let Some(request) = request { self.push(Effect::RequestTargetedPaste(PasteTarget::PasteEditor(request))); }
         self.dirty = true;
     }
@@ -148,7 +149,11 @@ impl App {
                 } else if focus == 8 {
                     let chunk = editor.numbers[0].parse().unwrap_or(0);
                     let delay = editor.numbers[1].parse().unwrap_or(0);
-                    for pane in editor.targets { self.send_paste(pane, editor.editor.text(), chunk, delay); }
+                    for pane in editor.targets {
+                        if editor.block_generation.is_none_or(|generation| self.block_target_ready(pane, generation)) {
+                            self.send_paste(pane, editor.editor.text(), chunk, delay);
+                        }
+                    }
                 }
                 self.show_next_clipboard_write();
             }
@@ -182,7 +187,7 @@ impl App {
                     Key::Char('C' | 'X') if mods.ctrl && e.focus == 0 => {
                         let text = e.editor.selected_text().to_owned();
                         if !text.is_empty() {
-                            self.effects.push(Effect::SetClipboard(text));
+                            self.effects.push(Effect::SetClipboard(crate::secret_mask::copy(&self.secret_patterns, &text)));
                             if key == Key::Char('X') { e.request = None; e.editor.replace_selection(""); }
                         }
                     }
@@ -191,7 +196,7 @@ impl App {
                         let before = e.editor.selection();
                         if e.editor.key(key, mods, geo.view.rows(), true) { e.request = None; }
                         if before != e.editor.selection() && !e.editor.selection().is_empty() {
-                            self.effects.push(Effect::SetPrimarySelection(e.editor.selected_text().into()));
+                            self.effects.push(Effect::SetPrimarySelection(crate::secret_mask::copy(&self.secret_patterns, e.editor.selected_text())));
                         }
                         e.editor.reveal_cursor(geo.view.rows(), geo.view.cols());
                     }
@@ -235,7 +240,7 @@ impl App {
                 }
             }
             Event::MouseUp { button: MouseButton::Left, .. } if std::mem::take(&mut e.dragging) => {
-                if !e.editor.selection().is_empty() { self.effects.push(Effect::SetPrimarySelection(e.editor.selected_text().into())); }
+                if !e.editor.selection().is_empty() { self.effects.push(Effect::SetPrimarySelection(crate::secret_mask::copy(&self.secret_patterns, e.editor.selected_text()))); }
             }
             Event::Wheel { dy, .. } => e.editor.scroll((-3.0 * dy).round() as isize, geo.view.rows()),
             Event::PreciseWheel { dy, pixels_per_notch, .. } if pixels_per_notch > 0.0 => e.editor.scroll((-3.0 * dy / pixels_per_notch).round() as isize, geo.view.rows()),

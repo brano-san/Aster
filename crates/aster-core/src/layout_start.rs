@@ -2,6 +2,7 @@ use crate::app::{App, Effect, TOAST};
 use crate::panes::{Node, PaneId, Side};
 use crate::profile::Profile;
 use crate::session::ProfileLayout;
+use aster_proto::quote::{quote_path, shell_kind, ShellKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -49,15 +50,44 @@ impl Request {
     }
 }
 
-fn expand(source: &str, values: &BTreeMap<String, String>) -> String {
+fn quoted_value(prefix: &str, value: &str, shell: ShellKind) -> String {
+    let mut quote = None;
+    let mut chars = prefix.chars();
+    while let Some(c) = chars.next() {
+        match (shell, c, quote) {
+            (ShellKind::Unix, '\\', None | Some('"')) | (ShellKind::PowerShell, '`', None | Some('"')) | (ShellKind::Cmd, '^', None) => { chars.next(); }
+            (_, _, Some(q)) if q == c => quote = None,
+            (_, '"', None) | (ShellKind::Unix | ShellKind::PowerShell, '\'', None) => quote = Some(c),
+            _ => {}
+        }
+    }
+    match (shell, quote) {
+        (ShellKind::Unix, Some('\'')) => value.replace('\'', r"'\''"),
+        (ShellKind::PowerShell, Some('\'')) => value.replace('\'', "''"),
+        (ShellKind::Unix, Some('"')) => value.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"),
+        (ShellKind::PowerShell, Some('"')) => value.replace('`', "``").replace('"', "`\"").replace('$', "`$"),
+        (ShellKind::Cmd, Some('"')) => value.replace('"', "\"\""),
+        _ => quote_path(value, shell),
+    }
+}
+
+fn expand(source: &str, values: &BTreeMap<String, String>, shell: Option<ShellKind>) -> String {
     let mut result = String::new();
     let mut rest = source;
     while let Some(open) = rest.find('{') {
         result.push_str(&rest[..open]);
         rest = &rest[open+1..];
-        if let Some((replacement, tail)) = rest.split_once('}').and_then(|(name, tail)| Some((values.get(name)?, tail))) {
-            result.push_str(replacement);
+        if let Some((field, tail)) = rest.split_once('}') {
+            let raw = field.strip_suffix(":raw");
+            let Some(replacement) = values.get(raw.unwrap_or(field)) else { result.push('{'); continue };
             rest = tail;
+            if let Some(kind) = shell.filter(|_| raw.is_none()) {
+                if let Some(quote) = result.chars().next_back().filter(|c| matches!(c, '\'' | '"') && tail.starts_with(*c)) {
+                    result.pop();
+                    rest = &tail[quote.len_utf8()..];
+                }
+                result.push_str(&quoted_value(&result, replacement, kind));
+            } else { result.push_str(replacement); }
         } else { result.push('{'); }
     }
     result.push_str(rest);
@@ -69,18 +99,20 @@ impl ProfileLayout {
         match self { Self::Pane { options, .. } | Self::Split { options, .. } => options }
     }
 
-    fn substitute(&mut self, values: &BTreeMap<String, String>) {
+    fn substitute(&mut self, values: &BTreeMap<String, String>, profiles: &[Profile]) {
         let options = match self {
-            Self::Pane { cwd, options, .. } => {
-                if let Some(cwd) = cwd { *cwd = expand(cwd, values); }
+            Self::Pane { profile, cwd, options } => {
+                if let Some(cwd) = cwd { *cwd = expand(cwd, values, None); }
+                let kind = profiles.iter().find(|p| p.id == *profile && p.layout.is_none())
+                    .filter(|p| p.ssh.is_none() && !p.is_wsl()).map_or(ShellKind::Unix, |p| shell_kind(&p.command));
+                for command in &mut options.commands { *command = expand(command, values, Some(kind)); }
                 options
             }
-            Self::Split { a, b, options, .. } => { a.substitute(values); b.substitute(values); options }
+            Self::Split { a, b, options, .. } => { a.substitute(values, profiles); b.substitute(values, profiles); options }
         };
         options.params.clear();
         options.worktree = false;
-        if let Some(title) = &mut options.title { *title = expand(title, values); }
-        for command in &mut options.commands { *command = expand(command, values); }
+        if let Some(title) = &mut options.title { *title = expand(title, values, None); }
     }
 
     pub(crate) fn configure(&self, node: &Node, app: &mut App, focus: &mut Option<PaneId>) {
@@ -141,7 +173,7 @@ impl App {
     }
 
     fn open_layout_values(&mut self, mut request: Request, values: BTreeMap<String,String>) {
-        if let Some(layout) = request.profile.layout.as_mut() { layout.substitute(&values); }
+        if let Some(layout) = request.profile.layout.as_mut() { layout.substitute(&values, &self.profiles); }
         if let Some((side, pane)) = request.split {
             if self.cli_focus(pane) { self.split_with(side, request.profile); return; }
         }
@@ -155,10 +187,15 @@ impl App {
             let t = pane.terminal.lock();
             let prompt = t.prompt_serial() != 0;
             if !prompt && pane.profile.is_local() && pane.pid.is_none() { continue; }
-            if !prompt && now < *pane.layout_due.get_or_insert(now + Duration::from_secs(1)) { continue; }
+            let integrated = pane.profile.shell_integration.unwrap_or(pane.profile.is_local() && self.config.terminal.shell_integration);
+            let wait = Duration::from_secs(if integrated { 10 } else { 1 });
+            if !prompt && now < *pane.layout_due.get_or_insert(now + wait) { continue; }
+            if t.private_input() || self.ssh_auth.contains_key(&id) || aster_proto::prompt::is_password_prompt(&t.prompt_line().0) {
+                pane.layout_due = Some(now + Duration::from_millis(250));
+                continue;
+            }
             pane.layout_due = None;
-            let commands = std::mem::take(&mut pane.layout_commands);
-            if !t.private_input() { ready.push((id, commands)); }
+            ready.push((id, std::mem::take(&mut pane.layout_commands)));
         }
         for (pane, commands) in ready {
             for command in commands {

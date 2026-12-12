@@ -11,19 +11,31 @@ pub(crate) struct Position {
     viewport: (f32, f32),
 }
 
-pub(crate) struct OverlayList<'a> {
+#[derive(Debug)]
+pub(crate) struct OverlayList {
+    bounds: (Rect, f32, Option<Rect>),
     pub frame: Rect,
     pub input: Rect,
     pub list: Rect,
     pub max: f32,
     item_height: f32,
     items: Vec<(f32, Rect)>,
-    headers: Vec<(&'a str, Rect)>,
+    headers: Vec<(String, Rect)>,
     dividers: Vec<Rect>,
 }
 
-impl<'a> OverlayList<'a> {
-    pub fn new(content: Rect, s: f32, overlay: &'a Overlay, anchor: Option<Rect>) -> Self {
+impl OverlayList {
+    pub fn cached(content: Rect, s: f32, overlay: &Overlay, anchor: Option<Rect>) -> std::sync::Arc<Self> {
+        let mut slot = overlay.list_layout.borrow_mut();
+        if let Some(layout) = slot.as_ref().filter(|l| l.bounds == (content, s, anchor) && l.items.len() == overlay.shown.len()) {
+            return layout.clone();
+        }
+        let layout = std::sync::Arc::new(Self::new(content, s, overlay, anchor));
+        *slot = Some(layout.clone());
+        layout
+    }
+
+    fn new(content: Rect, s: f32, overlay: &Overlay, anchor: Option<Rect>) -> Self {
         let profiles = overlay.kind.is_profile_picker();
         let width = (if profiles { 520.0 } else { 560.0 } * s).min((content.w - 32.0 * s).max(200.0 * s)).min(content.w).round();
         let x = anchor.map_or(content.x + (content.w - width) / 2.0, |button| {
@@ -45,6 +57,8 @@ impl<'a> OverlayList<'a> {
         let mut headers = Vec::new();
         let mut dividers = Vec::new();
         for (position, (index, _)) in overlay.shown.iter().enumerate() {
+            #[cfg(test)]
+            crate::settings::record_list_work(1, 0);
             let group = overlay.items[*index].group.as_str();
             let block = y;
             if group != previous {
@@ -53,7 +67,7 @@ impl<'a> OverlayList<'a> {
                     dividers.push(row(y + (gap * 0.5).round(), s.round().max(1.0)));
                     y += gap;
                 } else {
-                    headers.push((group, row(y, header_height)));
+                    headers.push((group.to_owned(), row(y, header_height)));
                     y += header_height;
                 }
             }
@@ -69,7 +83,7 @@ impl<'a> OverlayList<'a> {
         let list = Rect::new(x, top, width, first_page.max(item_height).min(available));
         let frame = Rect::new(input.x, input.y, width, list.bottom() + pad - input.y);
         let max = (y - list.bottom()).max(0.0);
-        let mut layout = Self { frame, input, list, max, item_height, items, headers, dividers };
+        let mut layout = Self { bounds: (content, s, anchor), frame, input, list, max, item_height, items, headers, dividers };
         if let Some(button) = anchor {
             let lowest = (content.bottom() - inset - frame.h).max(input.y);
             let target = if button.y >= content.bottom() { lowest } else { button.y.clamp(input.y, lowest) };
@@ -139,8 +153,10 @@ impl<'a> OverlayList<'a> {
         let dress = |r: Rect| Rect::new(r.x, r.y - scroll, r.w, r.h);
         let visible = |r: Rect| r.bottom() > self.list.y + scroll && r.y < self.list.bottom() + scroll;
         let items = self.visible_rows(scroll).map(|i| (i, dress(self.items[i].1))).collect();
-        let headers = self.headers.iter().filter(|(_, r)| visible(*r)).map(|&(title, r)| (title.to_owned(), dress(r))).collect();
-        let dividers = self.dividers.iter().copied().filter(|&r| visible(r)).map(dress).collect();
+        let first = self.headers.partition_point(|(_, r)| r.bottom() <= self.list.y + scroll);
+        let headers = self.headers[first..].iter().take_while(|(_, r)| visible(*r)).map(|(title, r)| (title.clone(), dress(*r))).collect();
+        let first = self.dividers.partition_point(|r| r.bottom() <= self.list.y + scroll);
+        let dividers = self.dividers[first..].iter().copied().take_while(|&r| visible(r)).map(dress).collect();
         OverlayGeometry { frame: self.frame, input: self.input, list: self.list, items, headers, dividers }
     }
 }
@@ -159,7 +175,7 @@ impl App {
         };
         let (animate, now, scale) = (self.animations(), self.clock(), self.ui());
         let Some(overlay) = self.overlay.as_mut().filter(|o| o.kind.scrolls_smoothly()) else { return false };
-        let layout = OverlayList::new(self.chrome.content, scale, overlay, overlay.tab_anchor(self.chrome.tab_menu));
+        let layout = OverlayList::cached(self.chrome.content, scale, overlay, overlay.tab_anchor(self.chrome.tab_menu));
         let previous = layout.target(overlay);
         let target = layout.reveal(overlay.selection_after(delta), previous);
         let position = layout.position(target);
@@ -173,7 +189,7 @@ impl App {
     pub(crate) fn scroll_overlay_wheel(&mut self, dy: f32, pixels: Option<f32>) -> bool {
         let (animate, now, scale) = (self.animations(), self.clock(), self.ui());
         let Some(overlay) = self.overlay.as_mut().filter(|o| o.kind.scrolls_smoothly()) else { return false };
-        let layout = OverlayList::new(self.chrome.content, scale, overlay, overlay.tab_anchor(self.chrome.tab_menu));
+        let layout = OverlayList::cached(self.chrome.content, scale, overlay, overlay.tab_anchor(self.chrome.tab_menu));
         let previous = layout.target(overlay);
         let steps = dy;
         let target = self.list_motion.overlay.wheel(previous, layout.max, steps * layout.item_height, pixels, animate, now);

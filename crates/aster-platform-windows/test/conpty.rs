@@ -114,3 +114,16 @@ fn cmd_keeps_a_working_comspec_and_receives_expanded_aster_environment() {
     assert_eq!(exit, Some(0), "{output:?}");
     assert!(output.contains("aster-1-global"), "{output:?}");
 }
+
+#[test]
+fn only_a_bundled_process_failure_retries_once_on_the_system_console() {
+    for (enabled, bundled, expected) in [(true, true, vec![true, false]), (true, false, vec![true]), (false, false, vec![false])] {
+        let mut calls = Vec::new();
+        let result = with_console(enabled, |prefer| {
+            calls.push(prefer);
+            Err::<(), _>(LaunchError { source: PlatformError::new(1, "failed"), bundled_process: bundled && prefer })
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, expected);
+    }
+}

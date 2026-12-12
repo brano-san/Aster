@@ -151,6 +151,14 @@ impl Node {
         a.remove(pane) || b.remove(pane)
     }
 
+    pub(crate) fn equalize(&mut self) -> usize {
+        let Node::Split { ratio, a, b, .. } = self else { return 1 };
+        let left = a.equalize();
+        let total = left + b.equalize();
+        *ratio = left as f32 / total as f32;
+        total
+    }
+
     pub fn set_ratio(&mut self, path: &[bool], ratio: f32) {
         let Node::Split { ratio: r, a, b, .. } = self else { return };
         match path.split_first() {

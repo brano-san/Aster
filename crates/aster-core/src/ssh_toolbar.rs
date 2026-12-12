@@ -97,10 +97,6 @@ impl App {
     pub(crate) fn set_ssh_forwards(&mut self, pane: PaneId, statuses: Vec<ForwardStatus>) {
         self.ssh_forwards.insert(pane, statuses);
         self.load_connected_viewer(pane);
-        if let Some(p) = self.panes.get_mut(&pane) {
-            p.ssh_retry.connected(std::time::Instant::now());
-            p.ssh_connecting = false;
-        }
         if let Some(previous) = self.overlay.as_ref().filter(|overlay| overlay.kind == OverlayKind::SshPorts(pane)) {
             let mut overlay = Overlay::new(previous.kind, self.ssh_forward_picks(pane));
             overlay.opened_at = previous.opened_at;

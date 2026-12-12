@@ -275,6 +275,23 @@ impl App {
         self.activate_tree(item, action);
     }
 
+    pub(crate) fn toggle_profile_hidden(&mut self, id: &str) {
+        let Some(row) = self.settings.as_ref().and_then(|p| p.profiles.iter().find(|r| r.id == id)) else { return };
+        let mut config = self.config.clone();
+        match row.source {
+            Some(source) if row.hidden => {
+                config.hidden_profiles.retain(|entry| entry != id);
+                self.reveal_profile_source(&mut config, source);
+            }
+            Some(_) => config.hidden_profiles.push(id.to_owned()),
+            None => {
+                let Some(profile) = config.profiles.iter_mut().find(|p| p.id == id) else { return };
+                profile.hidden = !row.hidden;
+            }
+        }
+        self.persist_profiles(config);
+    }
+
     pub(crate) fn profile_tree_key(&mut self, key: Key, mods: Mods) -> bool {
         let Some(page) = &mut self.settings else { return false };
         let Some(item) = page.current_item() else { return false };
@@ -289,18 +306,9 @@ impl App {
             (Key::Char('H'), TreeKind::Profile(i)) if mods == Mods::NONE => {
                 let row = &page.profiles[i];
                 self.swallow_chord = Some(key);
-                let mut config = self.config.clone();
-                match row.source {
-                    Some(source) if row.hidden => {
-                        config.hidden_profiles.retain(|id| id != &row.id);
-                        self.reveal_profile_source(&mut config, source);
-                    }
-                    Some(_) => config.hidden_profiles.push(row.id.clone()),
-                    None => {
-                        if let Some(p) = config.profiles.iter_mut().find(|p| p.id == row.id) { p.hidden = !row.hidden; }
-                    }
-                }
-                self.persist_profiles(config);
+                if !row.hidden && !row.default { page.show_hidden_profiles = true; }
+                let id = row.id.clone();
+                self.toggle_profile_hidden(&id);
             }
             (Key::Char('H'), TreeKind::Header(Header::Source(source))) if mods == Mods::NONE => {
                 self.swallow_chord = Some(key);

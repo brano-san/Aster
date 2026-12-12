@@ -24,6 +24,7 @@ pub struct Menu {
     pub(crate) process_request: Option<(u64, u32)>,
     pub(crate) link: Option<crate::app::HoverLink>,
     pub(crate) secret: Option<String>,
+    pub(crate) command: Option<crate::command_output::CommandTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -135,7 +136,7 @@ impl App {
     fn open_menu(&mut self, entries: Vec<Entry>, x: f32, y: f32) {
         self.overlay = None;
         self.commit_rename();
-        self.menu = Some(Menu { entries, at: (x, y), selected: None, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, opened_at: self.clock() });
+        self.menu = Some(Menu { entries, at: (x, y), selected: None, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: self.clock() });
         self.set_cursor(CursorIcon::Default);
         self.hover_state.menu = Default::default();
         self.dirty = true;
@@ -215,6 +216,18 @@ impl App {
         let link = self.link_at(x, y);
         let secret = self.secret_at(x, y);
         let mut entries = self.terminal_menu_entries();
+        let command = self.command_target_at(x, y);
+        if command.is_some() {
+            entries.splice(0..0, [
+                item("Copy command output", Action::CopyCommandOutput, true),
+                item("Copy command", Action::CopyCommandText, true),
+                item("Copy command and output", Action::CopyCommandAndOutput, true),
+                item("Select output", Action::SelectOutput, true),
+                item("Save output to file…", Action::SaveCommandOutput, true),
+                item("Run command again", Action::RunCommandAgain, true),
+                Entry::Separator,
+            ]);
+        }
         if link.is_some() {
             entries.splice(0..0, [item("Open link", Action::OpenLink, true), item("Copy link", Action::CopyLink, true), Entry::Separator]);
         }
@@ -223,6 +236,7 @@ impl App {
         let menu = self.menu.as_mut().unwrap();
         menu.link = link;
         menu.secret = secret;
+        menu.command = command;
     }
 
     pub(crate) fn terminal_menu_entries(&self) -> Vec<Entry> {
@@ -278,6 +292,24 @@ impl App {
         if let Some(menu) = self.menu.as_mut() { menu.snippet = Some(snippet); }
     }
 
+    pub(crate) fn open_sidebar_group_menu(&mut self, key: String, x: f32, y: f32) {
+        self.open_menu(vec![item("Open all", Action::OpenProfileGroup(key), true)], x, y);
+    }
+
+    pub(crate) fn open_profile_visibility_menu(&mut self, x: f32, y: f32) -> bool {
+        let Some(geo) = self.settings_viewport(self.clock()).filter(|geo| geo.list.contains(x, y)) else { return false };
+        let Some(page) = &self.settings else { return false };
+        let Some(profile) = geo.rows.iter().find_map(|r| match r.kind {
+            crate::settings::RowKind::Item(i) if r.rect.contains(x, y) => page.profile_at(page.shown[i]),
+            _ => None,
+        }) else { return false };
+        let id = profile.id.clone();
+        let label = if profile.hidden { "Show" } else { "Hide" };
+        self.open_menu(vec![item(label, Action::ManageProfiles, !self.config.read_only())], x, y);
+        if let Some(menu) = &mut self.menu { menu.profile = Some(id); }
+        true
+    }
+
     pub(crate) fn open_sidebar_profile_menu(&mut self, profile: String, x: f32, y: f32) {
         self.open_menu(vec![
             item("Open", Action::NewTab, true),
@@ -302,7 +334,11 @@ impl App {
         let profile = self.menu.as_mut().and_then(|m| m.profile.take());
         let link = self.menu.as_mut().and_then(|m| m.link.take());
         let secret = self.menu.as_mut().and_then(|m| m.secret.take());
+        let command = self.menu.as_mut().and_then(|m| m.command.take());
         self.close_menu();
+        if let Some(target) = command.filter(|_| matches!(action, Action::CopyCommandOutput | Action::CopyCommandText | Action::CopyCommandAndOutput | Action::SelectOutput | Action::SaveCommandOutput | Action::RunCommandAgain)) {
+            return self.command_target_action(target, action);
+        }
         if action == Action::CopySecret {
             if let Some(value) = secret { self.push(crate::app::Effect::SetClipboard(value)); }
             return;
@@ -313,7 +349,10 @@ impl App {
         }
         if let Some(workspace) = workspace { self.workspace_action(workspace, action); }
         else if let Some(snippet) = snippet { self.snippet_menu_action(snippet, action); }
-        else if let Some(profile) = profile { self.run_sidebar_profile(&profile, action); } else { self.run(action); }
+        else if let Some(profile) = profile {
+            if action == Action::ManageProfiles { self.toggle_profile_hidden(&profile); }
+            else { self.run_sidebar_profile(&profile, action); }
+        } else { self.run(action); }
     }
 
     pub(crate) fn menu_key(&mut self, key: Key) {

@@ -2,7 +2,8 @@
 Type=Application
 Name=Aster
 Comment=Terminal emulator
-Exec=aster
+Exec=aster %u
+MimeType=x-scheme-handler/aster;
 Icon=aster
 Terminal=false
 Categories=System;TerminalEmulator;

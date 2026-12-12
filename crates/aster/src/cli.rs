@@ -37,12 +37,13 @@ pub enum Query {
     Control(crate::cli_control::Control),
     PaneList,
     PaneListJson,
-    PaneText { window: Option<u64>, pane: u64, lines: Option<usize> },
+    PaneText { window: Option<u64>, pane: u64, lines: Option<usize>, #[serde(default)] raw: bool },
     Recent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Parsed {
+    PrintId(Command),
     Query(Query),
     Request(Command),
     ReplayFixture(String),
@@ -55,12 +56,12 @@ pub enum Parsed {
 pub const USAGE: &str = "Usage:
   aster [--new-window]      open a new window
   aster [open] DIR          open a tab in DIR
-  aster run [--pause] [--] CMD ARGS   open a tab running CMD
-  aster [--dir DIR] -e CMD [ARGS...]
+  aster run [--print-id] [--pause] [--] CMD ARGS   open a tab running CMD
+  aster [--dir DIR] -e [--print-id] CMD [ARGS...]
   aster [--working-directory DIR] -- CMD [ARGS...]
   aster view FILE           open a read-only file viewer
   aster pane list [--json]  list panes in all windows
-  aster pane text ID [--lines N]    print text from a pane
+  aster pane text ID [--lines N] [--raw]    print pane text, --raw bypasses masking
   aster pane send ID [--enter] [--force] TEXT
   aster pane focus|close ID
   aster pane split ID [--right|--down] [--profile NAME] [-- CMD ARGS]
@@ -70,7 +71,8 @@ pub const USAGE: &str = "Usage:
   aster recent [N]          list recent profiles or open profile N
   aster quick-connect ssh|telnet|tcp|serial ADDRESS
                             connect using the selected protocol
-  aster profile NAME        open a tab with the profile NAME
+  aster profile [--print-id] NAME   open a tab with the profile NAME
+  --print-id               print WINDOW:PANE when a running instance replies
   aster paste TEXT          paste TEXT into the active tab
   aster paste-path PATH     paste a shell-quoted path into the active pane
   aster url URL             open an Aster profile or folder URL
@@ -84,6 +86,16 @@ pub const USAGE: &str = "Usage:
   aster --version | --help";
 
 pub fn parse(args: &[String], cwd: Option<&Path>) -> Parsed {
+    if args.first().is_some_and(|s| s == "--print-id") {
+        return match parse_command(&args[1..], cwd) {
+            Parsed::Request(command @ (Command::Run { .. } | Command::Profile { .. })) => Parsed::PrintId(command),
+            _ => Parsed::Error("--print-id requires a command or profile".into()),
+        };
+    }
+    parse_command(args, cwd)
+}
+
+fn parse_command(args: &[String], cwd: Option<&Path>) -> Parsed {
     let absolute = |dir: &str| match cwd {
         Some(base) if Path::new(dir).is_relative() => base.join(dir).to_string_lossy().into_owned(),
         _ => dir.to_owned(),
@@ -129,12 +141,19 @@ pub fn parse(args: &[String], cwd: Option<&Path>) -> Parsed {
                     None => (None, id.as_str()),
                 };
                 let Ok(pane) = pane.parse() else { return Parsed::Error("invalid pane id".into()) };
-                let lines = match rest {
-                    [] => None,
-                    [flag, n] if flag == "--lines" => match n.parse() { Ok(n) => Some(n), Err(_) => return Parsed::Error("invalid line count".into()) },
-                    _ => return Parsed::Error("expected --lines N".into()),
-                };
-                Parsed::Query(Query::PaneText { window, pane, lines })
+                let (mut lines, mut raw) = (None, false);
+                let mut options = rest.iter();
+                while let Some(flag) = options.next() {
+                    match flag.as_str() {
+                        "--raw" if !raw => raw = true,
+                        "--lines" if lines.is_none() => {
+                            let Some(n) = options.next().and_then(|n| n.parse().ok()) else { return Parsed::Error("invalid line count".into()) };
+                            lines = Some(n);
+                        }
+                        _ => return Parsed::Error("expected --lines N or --raw".into()),
+                    }
+                }
+                Parsed::Query(Query::PaneText { window, pane, lines, raw })
             }
             _ => crate::cli_control::parse("pane", &args[1..]),
         },
@@ -167,19 +186,22 @@ pub fn parse(args: &[String], cwd: Option<&Path>) -> Parsed {
             [file] => Parsed::Request(Command::View { path: absolute(file) }),
             _ => Parsed::Error("view requires one file".into()),
         },
-        Some("profile") => match args.get(1..).unwrap_or_default() {
-            [] => Parsed::Error("profile needs a name".into()),
-            name => Parsed::Request(Command::Profile { name: name.join(" ") }),
+        Some("profile") => {
+            let print = args.get(1).is_some_and(|s| s == "--print-id");
+            let name = args[1 + usize::from(print)..].join(" ");
+            if name.trim().is_empty() { return Parsed::Error("profile needs a name".into()); }
+            let command = Command::Profile { name };
+            if print { Parsed::PrintId(command) } else { Parsed::Request(command) }
         },
         Some("paste") => Parsed::Request(Command::Paste { text: rest(1).join(" ") }),
         Some("paste-path") if args.len() == 2 && !args[1].is_empty() && !args[1].chars().any(char::is_control) => {
             Parsed::Request(Command::PastePath { path: args[1].clone() })
         }
         Some("paste-path") => Parsed::Error("paste-path takes one path".into()),
-        Some("url") => match args.get(1).filter(|_| args.len() == 2).and_then(|url| crate::url_scheme::parse(url)) {
-            Some(crate::url_scheme::UrlCommand::Profile(name)) => Parsed::Request(Command::Profile { name }),
-            Some(crate::url_scheme::UrlCommand::Open(dir)) => Parsed::Request(Command::Open { dir: absolute(&dir) }),
-            None => Parsed::Error("invalid Aster URL".into()),
+        Some(word) if word == "url" || word.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("aster://")) => match args {
+            [_, url] if word == "url" => parse_url(url, absolute),
+            [url] if word != "url" => parse_url(url, absolute),
+            _ => Parsed::Error("invalid Aster URL".into()),
         },
         Some(flag) if flag.starts_with('-') => Parsed::Error(format!("unknown option {flag}")),
         Some(dir) if args.len() == 1 => Parsed::Request(Command::Open { dir: absolute(dir) }),
@@ -187,15 +209,31 @@ pub fn parse(args: &[String], cwd: Option<&Path>) -> Parsed {
     }
 }
 
+fn parse_url(url: &str, absolute: impl FnOnce(&str) -> String) -> Parsed {
+    match crate::url_scheme::parse(url) {
+        Some(crate::url_scheme::UrlCommand::Profile(name)) => Parsed::Request(Command::Profile { name }),
+        Some(crate::url_scheme::UrlCommand::Open(dir)) => Parsed::Request(Command::Open { dir: absolute(&dir) }),
+        None => Parsed::Error("invalid Aster URL".into()),
+    }
+}
+
 fn parse_run(args: &[String], dir: Option<String>) -> Parsed {
-    let pause = args[0] == "run" && args.get(1).is_some_and(|arg| arg == "--pause");
-    let mut start = 1 + usize::from(pause);
+    let (mut pause, mut print, mut start) = (false, false, 1);
+    while let Some(flag) = args.get(start) {
+        match flag.as_str() {
+            "--pause" if args[0] == "run" && !pause => pause = true,
+            "--print-id" if args[0] != "--" && !print => print = true,
+            _ => break,
+        }
+        start += 1;
+    }
     if args[0] == "run" && args.get(start).is_some_and(|arg| arg == "--") { start += 1; }
     let command = &args[start..];
     if command.first().is_none_or(String::is_empty) {
         Parsed::Error(format!("{} needs a command", args[0]))
     } else {
-        Parsed::Request(Command::Run { command: command.to_vec(), dir, pause })
+        let command = Command::Run { command: command.to_vec(), dir, pause };
+        if print { Parsed::PrintId(command) } else { Parsed::Request(command) }
     }
 }
 

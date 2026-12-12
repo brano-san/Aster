@@ -63,10 +63,12 @@ impl HistorySearch {
 }
 
 impl App {
-    pub(crate) fn record_command(&mut self, pane: PaneId, command: aster_vt::CompletedCommand) {
+    pub(crate) fn record_command(&mut self, pane: PaneId, mut command: aster_vt::CompletedCommand) {
         let Some(p) = self.panes.get(&pane) else { return };
         if !self.config.terminal.command_history || p.profile.private || p.profile.viewer || command.text.trim().is_empty() { return; }
         let host = p.profile.ssh.as_deref().and_then(crate::ssh::parse_target).map(|target| target.host);
+        command.text = self.redact_output(command.text);
+        command.timing.cwd = command.timing.cwd.map(|dir| self.redact_output(dir));
         self.effects.push(Effect::AppendHistory(Entry { command, profile: p.profile.name.clone(), host }));
     }
 

@@ -305,3 +305,23 @@ fn built_in_badges_are_borrowed_and_custom_icons_are_owned() {
     p.color = Some("#102030".into());
     assert_eq!(badge(&p), (std::borrow::Cow::Owned("★".to_owned()), 0x102030));
 }
+
+#[test]
+fn containers_refresh_in_place_only_when_the_source_is_enabled() {
+    let mut a = app(Vec::new());
+    a.run(Action::ProfileSelector);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::RefreshContainers)));
+    a.overlay.as_mut().unwrap().insert("web");
+    let mut detected = profiles();
+    detected.push(Profile::new("container:engine:abcdef123456", "web", "runtime", &[]));
+    a.set_detected_profiles(detected);
+    let picker = a.overlay.as_ref().unwrap();
+    assert_eq!(picker.query_text(), "web");
+    assert_eq!(picker.selected_pick().unwrap().hint, "abcdef123456");
+    assert_eq!(picker.selected_value().as_deref(), Some("container:engine:abcdef123456"));
+    a.close_overlay();
+    a.config.builtin_profiles.containers = false;
+    a.run(Action::ProfileSelector);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::RefreshContainers)));
+    assert!(a.overlay.as_ref().unwrap().items.iter().all(|p| !p.value.starts_with("container:")));
+}

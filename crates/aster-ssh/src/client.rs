@@ -406,6 +406,10 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
         }
         Err(e) => return Err(e.into()),
     };
+    if req.profile.files_only == Some(true) {
+        let files = start_files(channel, replies).await?;
+        return files_session(&conn, &mut *console.lock().await, files, &dest.host).await;
+    }
     let mut forwards = conn.forwards.statuses.clone();
     let _x11 = if dest.x11 {
         request_x11(&mut channel, &conn.incoming.x11, req, dest.ready_timeout_ms, console).await?
@@ -426,23 +430,37 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     if let Some(command) = command {
         tx.exec(true, command).await
     } else {
-        tx.request_shell(req.clear_after_connect).await
+        tx.request_shell(true).await
     }?;
     let mut code = None;
+    let mut greeting = Vec::new();
+    let mut sent_input = false;
+    let mut refused = false;
     let mut files: Option<crate::sftp::Files> = None;
     let mut con = console.lock().await;
     let hooks = con.forwards.clone().map(|events| crate::remote_shell::worker(conn.clone(), events));
     let mut clear = req.clear_after_connect;
+    let mut connecting = true;
+    let mut ready = |con: &mut Console| {
+        if std::mem::take(&mut connecting) {
+            if let Some(events) = &con.forwards { let _ = events.send(SshEvent::ConnectedHost(dest.host.clone())); }
+        }
+        if std::mem::take(&mut clear) { con.write(b"\x1b[H\x1b[2J".to_vec()); }
+    };
     con.forward_status(forwards.borrow_and_update().clone());
-    if let Some(events) = &con.forwards { let _ = events.send(SshEvent::ConnectedHost(dest.host.clone())); }
     loop {
         tokio::select! {
             Ok(()) = forwards.changed() => con.forward_status(forwards.borrow_and_update().clone()),
             msg = rx.wait() => match msg {
-                Some(ChannelMsg::Failure) => return Err(if remembered { "The server refused to start the remote shell in the remembered folder." } else { "The server refused to start the remote shell." }.into()),
-                Some(ChannelMsg::Success) if std::mem::take(&mut clear) => con.write(b"\x1b[H\x1b[2J".to_vec()),
+                Some(ChannelMsg::Failure) => {
+                    refused = true;
+                    break;
+                }
+                Some(ChannelMsg::Success) => ready(&mut con),
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    if std::mem::take(&mut clear) { con.write(b"\x1b[H\x1b[2J".to_vec()); }
+                    ready(&mut con);
+                    let take = data.len().min(1024 - greeting.len());
+                    greeting.extend_from_slice(&data[..take]);
                     con.write(data.to_vec());
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
@@ -452,6 +470,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
             },
             input = con.next() => match input {
                 Some(Input::Data(bytes)) => {
+                    sent_input = true;
                     if tx.data_bytes(bytes).await.is_err() {
                         break;
                     }
@@ -488,8 +507,51 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
             },
         }
     }
+    if refused || !sent_input && files_only_notice(&greeting) {
+        let _ = tx.close().await;
+        let files = match files {
+            Some(files) => files,
+            None => open_files(&conn, replies).await.map_err(|error| {
+                let reason = if remembered { "The server refused to start the remote shell in the remembered folder." } else { "The server refused to start the remote shell." };
+                format!("{reason} {error}")
+            })?,
+        };
+        return files_session(&conn, &mut con, files, &dest.host).await;
+    }
     if let Some(files) = &files { files.cancel_all(); }
     Ok(if persistent || code.is_some() || conn.closed().await { code } else { Some(0) })
+}
+
+fn files_only_notice(greeting: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(greeting).to_ascii_lowercase();
+    lower.lines().map(str::trim).find(|line| !line.is_empty()).is_some_and(|text| {
+        text.contains("allows sftp connections only") || text.contains("only sftp connections") ||
+            text.contains("only allows sftp") || text.starts_with("sftp only") || text.starts_with("sftp-only")
+    })
+}
+
+async fn files_session(conn: &Conn, con: &mut Console, files: crate::sftp::Files, host: &str) -> Result<Option<u32>, SessionError> {
+    let mut forwards = conn.forwards.statuses.clone();
+    if let Some(events) = &con.forwards { let _ = events.send(SshEvent::FilesOnly(host.to_owned())); }
+    con.forward_status(forwards.borrow_and_update().clone());
+    let mut check = tokio::time::interval(Duration::from_secs(1));
+    let code = loop {
+        tokio::select! {
+            _ = check.tick() => if conn.closed().await { break None; },
+            Ok(()) = forwards.changed() => con.forward_status(forwards.borrow_and_update().clone()),
+            input = con.next() => match input {
+                Some(Input::Sftp(request)) => files.handle(request),
+                Some(Input::Forward(command)) => { let _ = conn.forwards.commands.send(command); }
+                Some(Input::Close) | None => break Some(0),
+                Some(Input::RemoteShell(_)) => {
+                    if let Some(events) = &con.forwards { let _ = events.send(SshEvent::RemoteShell(aster_proto::remote_shell::Report::Error(aster_proto::remote_shell::Error::Unavailable))); }
+                }
+                Some(_) => {}
+            }
+        }
+    };
+    files.cancel_all();
+    Ok(code)
 }
 
 async fn request_x11(channel: &mut russh::Channel<client::Msg>, grants: &crate::x11::Grants, req: &Request, timeout_ms: u64, console: &Shared) -> Result<Option<Arc<crate::x11::X11>>, SessionError> {
@@ -524,6 +586,10 @@ async fn request_x11(channel: &mut russh::Channel<client::Msg>, grants: &crate::
 
 async fn open_files(conn: &Conn, replies: crossbeam_channel::Sender<crate::sftp::Reply>) -> Result<crate::sftp::Files, String> {
     let channel = conn.open_session().await.map_err(|e| format!("cannot open a file channel: {e}"))?;
+    start_files(channel, replies).await
+}
+
+async fn start_files(channel: russh::Channel<client::Msg>, replies: crossbeam_channel::Sender<crate::sftp::Reply>) -> Result<crate::sftp::Files, String> {
     channel.request_subsystem(true, "sftp").await.map_err(|e| format!("the server has no SFTP: {e}"))?;
     let session = russh_sftp::client::SftpSession::new(channel.into_stream()).await.map_err(|e| format!("SFTP failed to start: {e}"))?;
     Ok(crate::sftp::Files::new(session, replies))

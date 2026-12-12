@@ -150,8 +150,16 @@ pub enum Prompt {
     Chmod { name: String, dir: bool, text: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortColumn { Name, Permissions, Size, Modified }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilesPage {
+    pub sort: SortColumn,
+    pub descending: bool,
+    pub(crate) history_collapsed: bool,
+    history_closed: bool,
+    pub(crate) crumb_widths: Vec<f32>,
     pub pane: PaneId,
     pub host: String,
     pub path: String,
@@ -229,8 +237,41 @@ pub fn date(secs: u64) -> String {
 }
 
 impl FilesPage {
+    fn sort_entries(&mut self) {
+        let (column, descending) = (self.sort, self.descending);
+        self.entries.sort_by_cached_key(|e| {
+            let value = match column {
+                SortColumn::Name => None,
+                SortColumn::Permissions => e.mode.map(|mode| u64::from(mode & 0o7777)),
+                SortColumn::Size => Some(e.size),
+                SortColumn::Modified => e.modified,
+            };
+            (!e.dir, value, e.name.to_lowercase(), e.name.clone())
+        });
+        if descending {
+            let split = self.entries.partition_point(|entry| entry.dir);
+            self.entries[..split].reverse();
+            self.entries[split..].reverse();
+        }
+    }
+
+    fn sort_by(&mut self, column: SortColumn) {
+        let name = self.entry(self.selected).map(|entry| entry.name.clone());
+        let selected = self.selection.as_ref().map(|rows| rows.iter().filter_map(|&i| self.entry(i).map(|e| e.name.clone())).collect::<HashSet<_>>());
+        self.descending = self.sort == column && !self.descending;
+        self.sort = column;
+        self.sort_entries();
+        self.refilter();
+        if let Some(name) = name {
+            self.selected = (0..self.rows()).find(|&r| self.entry(r).is_some_and(|e| e.name == name)).unwrap_or(0);
+        }
+        if let Some(names) = selected {
+            self.selection = Some((0..self.rows()).filter(|&r| self.entry(r).is_some_and(|e| names.contains(&e.name))).collect());
+        }
+    }
+
     pub fn new(pane: PaneId, host: String) -> Self {
-        Self { pane, host, path: String::new(), entries: Vec::new(), query: String::new(), shown: Vec::new(), selected: 0, selection: None, anchor: None, scroll: 0.0, loading: true, error: None, prompt: None, crumb: None, pending: None, deferred_refresh: HashSet::new() }
+        Self { sort: SortColumn::Name, descending: false, history_collapsed: false, history_closed: false, crumb_widths: Vec::new(), pane, host, path: String::new(), entries: Vec::new(), query: String::new(), shown: Vec::new(), selected: 0, selection: None, anchor: None, scroll: 0.0, loading: true, error: None, prompt: None, crumb: None, pending: None, deferred_refresh: HashSet::new() }
     }
 
     fn take_deferred_refresh(&mut self) -> Option<String> {
@@ -325,6 +366,8 @@ pub const MAX_TRANSFERS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilesGeometry {
+    pub columns: [(SortColumn, Rect); 4],
+    pub history: Option<[Rect; 3]>,
     pub title: Rect,
     pub close: Rect,
     pub path: Rect,
@@ -338,6 +381,15 @@ pub struct FilesGeometry {
     pub(crate) scroll: f32,
     pub transfers: Vec<(u64, Rect)>,
     pub hint: Rect,
+}
+
+pub(crate) fn visible_rows(list: Rect, s: f32, count: usize, scroll: f32) -> Vec<(usize, Rect)> {
+    let rh = (ROW_H * s).round().max(1.0);
+    let first = (scroll.round() / rh).floor() as usize;
+    let end = (((scroll.round() + list.h) / rh).ceil() as usize).min(count);
+    #[cfg(test)]
+    crate::settings::record_list_work(end.saturating_sub(first), 0);
+    (first..end).map(|r| (r, Rect::new(list.x, list.y + r as f32 * rh - scroll.round(), list.w, rh))).collect()
 }
 
 pub fn geometry(content: Rect, s: f32, page: &FilesPage, transfers: &[&Transfer], shell_directory: bool) -> FilesGeometry {
@@ -359,17 +411,34 @@ pub fn geometry(content: Rect, s: f32, page: &FilesPage, transfers: &[&Transfer]
     let crumbs = breadcrumb_geometry(path, s, page);
     let hint_h = (40.0 * s).round();
     let hint = Rect::new(x, content.bottom() - hint_h - (6.0 * s).round(), width, hint_h);
-    let shown = transfers.len().min(MAX_TRANSFERS);
+    let columns_y = bar_y + bar_h + gap;
+    let heading = (28.0 * s).round();
+    let mut left = x;
+    let detail = ((width - 100.0 * s) / 3.0).clamp(0.0, 110.0 * s).floor();
+    let columns = [SortColumn::Name, SortColumn::Permissions, SortColumn::Size, SortColumn::Modified].map(|column| {
+        let w = if column == SortColumn::Name { width - 3.0 * detail } else { detail };
+        let cell = Rect::new(left, columns_y, w, heading);
+        left += w;
+        (column, cell)
+    });
+    let list_top = columns_y + heading + 2.0 * s;
     let th = (TRANSFER_H * s).round();
-    let transfers_top = hint.y - shown as f32 * th - if shown > 0 { (8.0 * s).round() } else { 0.0 };
-    let transfer_rects = transfers.iter().take(MAX_TRANSFERS).enumerate().map(|(k, t)| (t.id, Rect::new(x, transfers_top + (8.0 * s).round() + k as f32 * th, width, th))).collect();
-    let list_top = bar_y + bar_h + (10.0 * s).round();
+    let capacity = ((hint.y - list_top - heading - ROW_H * s - gap) / th).floor() as usize;
+    let header = !page.history_closed && !transfers.is_empty() && hint.y - list_top > heading + gap;
+    let shown = if !header || page.history_collapsed { 0 } else { transfers.len().min(MAX_TRANSFERS).min(capacity) };
+    let transfers_top = hint.y - shown as f32 * th - if header { heading } else { 0.0 };
+    let transfer_rects = transfers.iter().take(shown).enumerate().map(|(k, t)| (t.id, Rect::new(x, transfers_top + heading + k as f32 * th, width, th))).collect();
+    let history = header.then(|| {
+        let close = Rect::new(x + width - heading, transfers_top, heading, heading);
+        let clear = Rect::new(close.x - 86.0 * s, transfers_top, 86.0 * s, heading);
+        [Rect::new(x, transfers_top, clear.x - x, heading), clear, close]
+    });
     let list = Rect::new(x, list_top, width, (transfers_top - list_top - 6.0 * s).max(0.0));
     let rh = (ROW_H * s).round();
     let height = page.rows() as f32 * rh;
     let scroll = page.scroll.clamp(0.0, (height - list.h).max(0.0));
-    let rows = (0..page.rows()).map(|r| (r, Rect::new(x, list.y + r as f32 * rh - scroll.round(), width, rh))).collect();
-    FilesGeometry { title, close, path, crumbs, shell_directory, transfer_button, filter, list, rows, height, scroll, transfers: transfer_rects, hint }
+    let rows = visible_rows(list, s, page.rows(), scroll);
+    FilesGeometry { columns, history, title, close, path, crumbs, shell_directory, transfer_button, filter, list, rows, height, scroll, transfers: transfer_rects, hint }
 }
 
 fn breadcrumb_geometry(path: Rect, s: f32, page: &FilesPage) -> Vec<(usize, Breadcrumb, Rect)> {
@@ -381,22 +450,21 @@ fn breadcrumb_geometry(path: Rect, s: f32, page: &FilesPage) -> Vec<(usize, Brea
     let focus = page.crumb.unwrap_or(last).min(last);
     let gap = (5.0 * s).round();
     let inner = path.inset(gap, gap);
-    let width = |crumb: &Breadcrumb| ((15.0 + 7.5 * crumb.label.chars().count() as f32) * s).min(inner.w);
+    let width = |i: usize| (page.crumb_widths.get(i).copied().unwrap_or_else(|| 10.0 * s * crumbs[i].label.chars().count() as f32) + 14.0 * s).ceil().min(inner.w);
     let mut start = focus;
     let mut end = focus + 1;
-    let mut remaining = inner.w - width(&crumbs[focus]);
-    while end < crumbs.len() && remaining >= gap + width(&crumbs[end]) {
-        remaining -= gap + width(&crumbs[end]);
+    let mut remaining = inner.w - width(focus);
+    while end < crumbs.len() && remaining >= gap + width(end) {
+        remaining -= gap + width(end);
         end += 1;
     }
-    while start > 0 && remaining >= gap + width(&crumbs[start - 1]) {
+    while start > 0 && remaining >= gap + width(start - 1) {
         start -= 1;
-        remaining -= gap + width(&crumbs[start]);
+        remaining -= gap + width(start);
     }
-    let indices = if start > 0 && remaining >= gap + width(&crumbs[0]) { Some(0) } else { None };
-    let mut x = inner.x;
-    indices.into_iter().chain(start..end).map(|i| {
-        let w = width(&crumbs[i]);
+    let mut x = inner.x + if start > 0 { remaining.min(18.0 * s) } else { 0.0 };
+    (start..end).map(|i| {
+        let w = width(i);
         let rect = Rect::new(x, inner.y, w, inner.h);
         x += w + gap;
         (i, crumbs[i].clone(), rect)
@@ -428,17 +496,39 @@ pub(crate) struct TransferRow {
 }
 
 impl App {
+    pub(crate) fn transfer_progress(&self, index: usize) -> Option<aster_vt::Progress> {
+        use aster_vt::{Progress, ProgressState};
+        let tab = self.tabs.get(index)?;
+        let transfer = self.transfers.iter().find(|t| t.active() && tab.root.contains(t.pane))?;
+        Some(if transfer.total == 0 || transfer.done == 0 {
+            Progress { state: ProgressState::Indeterminate, percent: 0 }
+        } else {
+            Progress { state: ProgressState::Normal, percent: (u128::from(transfer.done) * 100 / u128::from(transfer.total)).clamp(1, 100) as u8 }
+        })
+    }
+
+    fn transfer_panel(&self) -> Option<&TransfersPanel> {
+        self.panes.get(&self.focused_pane()?)?.sftp_transfers.as_ref()
+    }
+
+    fn transfer_panel_mut(&mut self) -> Option<&mut TransfersPanel> {
+        let pane = self.focused_pane()?;
+        self.panes.get_mut(&pane)?.sftp_transfers.as_mut()
+    }
+
     pub(crate) fn global_transfers_open(&self) -> bool {
-        self.sftp_transfers.is_some()
+        self.transfer_panel().is_some()
     }
 
     pub(crate) fn toggle_global_transfers(&mut self) {
-        self.sftp_transfers = if self.sftp_transfers.is_none() {
+        let Some(pane) = self.focused_pane() else { return };
+        let panel = if !self.global_transfers_open() {
             self.overlay = None;
             Some(TransfersPanel { selected: self.global_transfer_ids().first().copied(), ..Default::default() })
         } else {
             None
         };
+        if let Some(p) = self.panes.get_mut(&pane) { p.sftp_transfers = panel; }
         self.dirty = true;
     }
 
@@ -448,7 +538,7 @@ impl App {
     }
 
     pub(crate) fn global_transfer_geometry(&self) -> Option<TransfersGeometry> {
-        let panel = self.sftp_transfers.as_ref()?;
+        let panel = self.transfer_panel()?;
         let content = self.chrome.content;
         let s = self.ui();
         let margin = (12.0 * s).round();
@@ -481,12 +571,12 @@ impl App {
     }
 
     pub(crate) fn global_transfer_selected(&self) -> Option<u64> {
-        self.sftp_transfers.as_ref()?.selected.filter(|id| self.transfers.iter().any(|t| t.id == *id))
+        self.transfer_panel()?.selected.filter(|id| self.transfers.iter().any(|t| t.id == *id))
             .or_else(|| self.global_transfer_ids().first().copied())
     }
 
     pub(crate) fn transfer_action_focused(&self) -> bool {
-        self.sftp_transfers.as_ref().is_some_and(|panel| panel.action_focused)
+        self.transfer_panel().is_some_and(|panel| panel.action_focused)
     }
 
     pub(crate) fn global_transfers_key(&mut self, key: Key) {
@@ -497,7 +587,7 @@ impl App {
         let to = match key {
             Key::Escape => return self.toggle_global_transfers(),
             Key::Tab => {
-                if let Some(panel) = self.sftp_transfers.as_mut() { panel.action_focused = !panel.action_focused; }
+                if let Some(panel) = self.transfer_panel_mut() { panel.action_focused = !panel.action_focused; }
                 return;
             }
             Key::Enter if self.transfer_action_focused() => {
@@ -523,19 +613,22 @@ impl App {
             _ => return,
         }.min(ids.len().saturating_sub(1));
         let capacity = self.global_transfer_geometry().map_or(1, |geo| geo.capacity.max(1));
-        if let Some(panel) = self.sftp_transfers.as_mut() {
+        if let Some(panel) = self.transfer_panel_mut() {
             panel.selected = ids.get(to).copied();
             panel.scroll = panel.scroll.clamp(to.saturating_sub(capacity - 1), to);
         }
     }
 
     pub(crate) fn global_transfers_click(&mut self, x: f32, y: f32) {
+        if let Some(index) = self.chrome.tabs.iter().position(|tab| tab.rect.contains(x, y)) {
+            return self.activate(index);
+        }
         let Some(geo) = self.global_transfer_geometry() else { return };
         if geo.close.contains(x, y) || !geo.frame.contains(x, y) {
             return self.toggle_global_transfers();
         }
         let Some(row) = geo.rows.iter().find(|r| r.details.contains(x, y) || r.source.contains(x, y) || r.action.contains(x, y)) else { return };
-        if let Some(panel) = self.sftp_transfers.as_mut() {
+        if let Some(panel) = self.transfer_panel_mut() {
             panel.selected = Some(row.id);
             panel.action_focused = row.action.contains(x, y);
         }
@@ -550,7 +643,7 @@ impl App {
     pub(crate) fn global_transfers_wheel(&mut self, dy: f32) {
         let Some(geo) = self.global_transfer_geometry() else { return };
         let maximum = self.transfers.len().saturating_sub(geo.capacity);
-        if let Some(panel) = self.sftp_transfers.as_mut() {
+        if let Some(panel) = self.transfer_panel_mut() {
             panel.scroll = if dy > 0.0 { panel.scroll.saturating_sub(3) } else { panel.scroll.saturating_add(3) }.min(maximum);
             self.dirty = true;
         }
@@ -591,6 +684,7 @@ impl App {
         for transfer in self.transfers.iter_mut().filter(|t| t.pane == pane && t.active()) {
             transfer.state = TransferState::Failed(crate::i18n::t("the connection is closed").into());
         }
+        self.limit_transfer_history();
     }
 }
 
@@ -613,7 +707,18 @@ impl App {
     }
 
     pub(crate) fn can_browse(&self, pane: PaneId) -> bool {
-        self.config.ssh.client == crate::config::SshClient::Native && self.panes.get(&pane).is_some_and(|p| p.profile.ssh.is_some() && p.exited.is_none())
+        self.panes.get(&pane).is_some_and(|p| p.profile.ssh.is_some() && p.exited.is_none() &&
+            (p.files_only || self.config.ssh.client == crate::config::SshClient::Native))
+    }
+
+    pub(crate) fn sync_files_only(&mut self) {
+        let focused = self.focused_pane();
+        if self.files.as_ref().is_some_and(|page| Some(page.pane) != focused && self.panes.get(&page.pane).is_some_and(|p| p.files_only)) {
+            self.close_files();
+        }
+        if self.overlay.is_none() && self.files.is_none() && focused.and_then(|id| self.panes.get(&id)).is_some_and(|p| p.files_only && p.exited.is_none()) {
+            self.open_files();
+        }
     }
 
     pub(crate) fn open_files(&mut self) {
@@ -700,11 +805,12 @@ impl App {
 
     pub(crate) fn copy_remote_paths(&mut self) {
         if let Some(paths) = self.files.as_ref().filter(|p| p.prompt.is_none()).map(FilesPage::selected_paths).filter(|paths| !paths.is_empty()) {
-            self.push(Effect::SetClipboard(paths.join("\n")));
+            self.push(Effect::SetClipboard(self.redact_output(paths.join("\n"))));
         }
     }
 
     pub(crate) fn files_context_menu(&mut self, x: f32, y: f32) {
+        if self.files_geometry().is_some_and(|geo| !geo.path.contains(x, y)) { self.leave_address(); }
         let Some(row) = self.files_geometry().filter(|g| g.list.contains(x, y)).and_then(|g| g.rows.into_iter().find(|(_, r)| r.contains(x, y))).map(|(row, _)| row) else { return };
         let Some(page) = self.files.as_mut().filter(|p| p.prompt.is_none() && p.entry(row).is_some()) else { return };
         if !page.selected_row(row) { page.select_row(row, Mods::NONE); }
@@ -825,6 +931,10 @@ impl App {
     }
 
     fn new_transfer(&mut self, pane: PaneId, name: String, upload: bool, edit: bool, local: Option<PathBuf>) -> u64 {
+        if let Some(page) = self.files.as_mut().filter(|page| page.pane == pane && page.history_closed) {
+            page.history_closed = false;
+            page.history_collapsed = false;
+        }
         let id = self.next_id();
         let host = self.panes.get(&pane).and_then(|p| p.profile.ssh.clone()).unwrap_or_default();
         self.transfers.push(Transfer { id, pane, name, upload, edit, done: 0, total: 0, state: TransferState::Running, local, host, paste_session: None, bytes_per_second: 0, sample_at: self.clock(), sample_bytes: 0, cancel_pending: false, batch: None, retry: None, conflict: None, choice: Collision::Ask });
@@ -869,7 +979,9 @@ impl App {
                 self.last_dirs.insert(pane, path.clone());
                 let keep = (page.path == path).then(|| page.entry(page.selected).map(|e| e.name.clone())).flatten();
                 page.path = path;
+                page.crumb_widths.clear();
                 page.entries = entries;
+                page.sort_entries();
                 page.loading = false;
                 page.error = None;
                 page.query.clear();
@@ -979,7 +1091,11 @@ impl App {
                 }
             }
         }
-        const RECENT_LIMIT: usize = 40;
+        self.limit_transfer_history();
+    }
+
+    fn limit_transfer_history(&mut self) {
+        const RECENT_LIMIT: usize = 100;
         if let Some(oldest) = self.transfers.iter().rev().filter(|t| !t.active()).nth(RECENT_LIMIT - 1).map(|t| t.id) {
             self.transfers.retain(|t| t.id >= oldest || t.active());
         }
@@ -1181,9 +1297,34 @@ impl App {
         self.dirty = true;
     }
 
+    fn leave_address(&mut self) {
+        if let Some(page) = &mut self.files {
+            page.crumb = None;
+            if matches!(page.prompt, Some(Prompt::GoTo(_))) {
+                page.prompt = None;
+                self.primary.reset_field();
+                self.dirty = true;
+            }
+        }
+    }
+
     pub(crate) fn files_click(&mut self, x: f32, y: f32, clicks: u8) {
         let Some(geo) = self.files_geometry() else { return };
         self.dirty = true;
+        if !geo.path.contains(x, y) { self.leave_address(); }
+        if let Some((column, _)) = geo.columns.iter().find(|(_, r)| r.contains(x, y)) {
+            if let Some(page) = &mut self.files { page.sort_by(*column); }
+            self.list_motion.files = Default::default();
+            return self.reveal_file();
+        }
+        if let (Some([header, clear, close]), Some(page)) = (geo.history, &mut self.files) {
+            if header.contains(x, y) { page.history_collapsed = !page.history_collapsed; return; }
+            if close.contains(x, y) { page.history_closed = true; return; }
+            if clear.contains(x, y) {
+                self.transfers.retain(|t| t.pane != page.pane || t.active());
+                return;
+            }
+        }
         if geo.close.contains(x, y) {
             return self.close_files();
         }
@@ -1230,6 +1371,7 @@ impl App {
     }
 
     pub(crate) fn files_dropped(&mut self, paths: Vec<String>) {
+        if self.files.as_ref().map(|page| page.pane).is_some_and(|id| self.input_blocked(id)) { return; }
         let batch = (paths.len() > 1).then(|| self.next_id());
         for p in paths {
             self.start_upload(PathBuf::from(p), batch);

@@ -7,10 +7,10 @@ use std::time::Instant;
 
 pub const PREVIEW_LINES: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PasteReason {
     Multiline,
-    RunBlock(u64),
+    RunBlock(u64, String),
     Large,
     Controls,
     Clipboard,
@@ -73,7 +73,7 @@ impl PasteConfirm {
 
     pub(crate) fn title(&self) -> String {
         match self.reason {
-            PasteReason::RunBlock(_) => t("Run this code in the terminal?").into(),
+            PasteReason::RunBlock(_, ref title) => tf("Run this code in {pane}?", &[("pane", title)]),
             PasteReason::Multiline => tn("Paste {n} line?|Paste {n} lines?", self.line_count as u64),
             PasteReason::Large => t("Paste a large amount of text?").to_owned(),
             PasteReason::Controls => t("The text contains control characters").to_owned(),
@@ -194,7 +194,7 @@ impl App {
             || self.vault_prompt.is_some() || self.ssh_auth_active() || self.ssh_forward_form.is_some() || self.offered_pane().is_some() { return None; }
         let pane = self.focused_pane()?;
         let p = self.panes.get(&pane)?;
-        (!p.profile.viewer && p.exited.is_none() && !p.disconnected).then_some((pane, p.generation))
+        (!p.read_only && !p.profile.viewer && p.exited.is_none() && !p.disconnected).then_some((pane, p.generation))
     }
 
     pub fn image_paste_failed(&mut self, error: &str) {
@@ -202,12 +202,14 @@ impl App {
     }
 
     pub fn image_paste_saved(&mut self, pane: crate::panes::PaneId, session: u64, local: std::path::PathBuf) {
+        if self.input_blocked(pane) { return; }
         if !self.panes.get(&pane).is_some_and(|p| p.generation == session && p.exited.is_none()) { return; }
         if self.can_browse(pane) { self.upload_paste_image(pane, session, local); }
         else { self.insert_image_path(pane, session, &local.to_string_lossy()); }
     }
 
     pub(crate) fn insert_image_path(&mut self, pane: crate::panes::PaneId, session: u64, path: &str) {
+        if self.input_blocked(pane) { return; }
         let Some(p) = self.panes.get(&pane).filter(|p| p.generation == session && p.exited.is_none() && !p.disconnected) else { return };
         let text = crate::app::dropped_text(&p.profile, &[path.to_owned()]);
         self.send_paste(pane, &text, 0, 0);
@@ -240,7 +242,9 @@ impl App {
 
     pub(crate) fn ask_block_run(&mut self, pane: crate::panes::PaneId, generation: u64, text: String) {
         let (preview, line_count) = preview(&text);
-        self.paste_confirm = Some(PasteConfirm { text, opened_at: self.clock(), button: 0, reason: PasteReason::RunBlock(generation), buttons: &[PasteButton::Cancel, PasteButton::Run], targets: vec![pane], source: None, read: None, filter_controls: true, line_count, preview });
+        let p = &self.panes[&pane];
+        let title = self.redact_output(p.name.as_ref().or(p.title.as_ref()).unwrap_or(&p.profile.name).clone());
+        self.paste_confirm = Some(PasteConfirm { text, opened_at: self.clock(), button: 0, reason: PasteReason::RunBlock(generation, title), buttons: &[PasteButton::Cancel, PasteButton::Run], targets: vec![pane], source: None, read: None, filter_controls: true, line_count, preview });
         self.dirty = true;
     }
 
@@ -267,9 +271,9 @@ impl App {
         }
         match button {
             PasteButton::Run => {
-                if let PasteReason::RunBlock(generation) = c.reason {
+                if let PasteReason::RunBlock(generation, _) = c.reason {
                     for pane in c.targets {
-                        if self.panes.get(&pane).is_some_and(|p| p.generation == generation && p.exited.is_none() && !p.disconnected) && self.focus_block_target(pane) {
+                        if self.block_target_ready(pane, generation) && self.focus_block_target(pane) {
                             self.send_paste(pane, &c.text, 0, 0);
                             self.write(pane, vec![b'\r']);
                         }

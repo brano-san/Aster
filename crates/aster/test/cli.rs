@@ -135,7 +135,10 @@ fn pane_recent_and_quick_connect_arguments_round_trip() {
     assert_eq!(parsed(&["pane", "list"]), Parsed::Query(Query::PaneList));
     assert_eq!(parsed(&["pane", "list", "--json"]), Parsed::Query(Query::PaneListJson));
     for (id, window) in [("2:9", Some(2)), ("9", None)] {
-        let query = Query::PaneText { window, pane: 9, lines: Some(5) };
+        let query = Query::PaneText { window, pane: 9, lines: Some(5), raw: false };
+        for options in [["--raw", "--lines", "5"], ["--lines", "5", "--raw"]] {
+            assert_eq!(parsed(&[&["pane", "text", id][..], &options].concat()), Parsed::Query(Query::PaneText { window, pane: 9, lines: Some(5), raw: true }));
+        }
         assert_eq!(parsed(&["pane", "text", id, "--lines", "5"]), Parsed::Query(query.clone()));
         assert_eq!(serde_json::from_str::<Query>(&serde_json::to_string(&query).unwrap()).unwrap(), query);
     }
@@ -183,4 +186,28 @@ fn control_commands_validate_targets_flags_actions_and_round_trip_on_the_wire() 
         args(&["pane","split","1","--right","--down"]), args(&["tab","color","0","red"]), args(&["pane","split","2","--profile"])] {
         assert!(matches!(parse(&argv,None), Parsed::Error(_)));
     }
+}
+
+#[test]
+fn print_id_is_a_launch_option_and_never_consumes_child_arguments() {
+    for invocation in [
+        &["--print-id", "profile", "Build"][..], &["profile", "--print-id", "Build"],
+        &["run", "--pause", "--print-id", "--", "build"], &["--dir", ".", "-e", "--print-id", "build"],
+        &["--print-id", "-e", "build"],
+    ] {
+        assert!(matches!(parsed(invocation), Parsed::PrintId(_)), "{invocation:?}");
+    }
+    for invocation in [["run", "--", "build", "--print-id"], ["-e", "build", "--", "--print-id"]] {
+        let Parsed::Request(Command::Run { command, .. }) = parsed(&invocation) else { panic!() };
+        assert_eq!(command.last().unwrap(), "--print-id");
+    }
+}
+
+#[test]
+fn desktop_links_use_the_same_strict_parser_as_explicit_urls() {
+    for url in ["aster://profile?profileName=My%20Shell", "ASTER://open?path=folder"] {
+        assert_eq!(parsed(&[url]), parsed(&["url", url]));
+        assert!(matches!(parsed(&[url, "extra"]), Parsed::Error(_)));
+    }
+    assert!(matches!(parsed(&["aster://run?command=x"]), Parsed::Error(_)));
 }

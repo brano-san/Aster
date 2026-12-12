@@ -16,6 +16,7 @@ pub enum ProfileSection {
     SshConfig,
     SshFile,
     SerialPorts,
+    Containers,
     Ssh,
     Telnet,
     Tcp,
@@ -24,7 +25,7 @@ pub enum ProfileSection {
 }
 
 impl ProfileSection {
-    const ALL: [Self; 10] = [Self::Own, Self::BuiltIn, Self::SshConfig, Self::SshFile, Self::SerialPorts, Self::Ssh, Self::Telnet, Self::Tcp, Self::Serial, Self::Local];
+    const ALL: [Self; 11] = [Self::Own, Self::BuiltIn, Self::SshConfig, Self::SshFile, Self::SerialPorts, Self::Containers, Self::Ssh, Self::Telnet, Self::Tcp, Self::Serial, Self::Local];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -33,6 +34,7 @@ impl ProfileSection {
             Self::SshConfig => "ssh-config",
             Self::SshFile => "ssh-file",
             Self::SerialPorts => "serial-ports",
+            Self::Containers => "containers",
             Self::Ssh => "ssh",
             Self::Telnet => "telnet",
             Self::Tcp => "tcp",
@@ -52,6 +54,7 @@ impl ProfileSection {
             Self::SshConfig => "From ~/.ssh/config",
             Self::SshFile => "From ssh-profiles.yaml",
             Self::SerialPorts => "Serial ports",
+            Self::Containers => "Containers",
             Self::Serial => "Serial profiles",
             Self::Ssh => "SSH",
             Self::Telnet => "Telnet",
@@ -78,6 +81,7 @@ impl ProfileSection {
             None => Self::Own,
             Some(BuiltinSource::SshConfig) => Self::SshConfig,
             Some(BuiltinSource::SshProfilesFile) => Self::SshFile,
+            Some(BuiltinSource::Containers) => Self::Containers,
             Some(BuiltinSource::SerialPorts) => Self::SerialPorts,
             Some(_) => Self::BuiltIn,
         }
@@ -90,6 +94,7 @@ impl ProfileSection {
             Self::SshConfig => 5,
             Self::SshFile => 5,
             Self::SerialPorts => 6,
+            Self::Containers => 8,
             Self::Ssh | Self::Telnet | Self::Tcp | Self::Serial | Self::Local => 7,
         }
     }
@@ -165,6 +170,9 @@ fn tint(p: &Profile, color: u32) -> u32 {
 }
 
 pub fn detail(p: &Profile) -> String {
+    if ProfileSection::of(p) == ProfileSection::Containers {
+        return p.id.rsplit(':').next().unwrap_or_default().into();
+    }
     if p.layout.is_some() {
         return t("Layout").to_owned();
     }
@@ -187,8 +195,9 @@ fn pick(p: &Profile, group: String, rank: u32, value: String) -> Pick {
 impl App {
     pub(crate) fn profile_actions(&self) -> Vec<ProfileAction> {
         let sections = ProfileSection::ALL.into_iter().map(|section| ProfileAction { action: Action::SelectProfileSection(section), name: None });
-        let groups = self.config.groups.iter().filter(|g| !g.id.is_empty()).map(|g| ProfileAction {
-            action: Action::SelectProfileGroup(g.id.clone()), name: Some(crate::profile::group_path(&g.name, &self.config)),
+        let groups = self.config.groups.iter().filter(|g| !g.id.is_empty()).flat_map(|g| {
+            let name = Some(crate::profile::group_path(&g.name, &self.config));
+            [ProfileAction { action: Action::SelectProfileGroup(g.id.clone()), name: name.clone() }, ProfileAction { action: Action::OpenProfileGroup(g.id.clone()), name }]
         });
         let profiles = self.profiles.iter().filter(|p| !p.id.is_empty() && !self.config.profile_hidden(p)).map(|p| ProfileAction {
             action: Action::OpenProfile(p.id.clone()), name: Some(p.name.clone()),
@@ -274,7 +283,18 @@ impl App {
             }
         }
         rest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        picks.extend(rest.into_iter().map(|(_, _, p)| p));
+        let mut rows = rest.into_iter().peekable();
+        while let Some((rank, _, row)) = rows.next() {
+            let last = rank == 3 && rows.peek().is_none_or(|(_, _, next)| next.group != row.group);
+            let multiple = picks.last().is_some_and(|p| p.group == row.group);
+            let action = if last && multiple && !matches!(filter, ProfileFilter::SinglePane | ProfileFilter::Section(_)) {
+                self.profile_group_key(&row.value).map(|key| Pick {
+                    label: t("Open all").into(), group: row.group.clone(), rank, value: format!("{}{key}", crate::profile_group::OPEN), ..Pick::default()
+                })
+            } else { None };
+            picks.push(row);
+            picks.extend(action);
+        }
         if matches!(filter, ProfileFilter::All) {
             picks.push(Pick { label: t("Manage profiles").to_owned(), value: MANAGE.into(), rank: 9, badge: "\u{2699}".into(), ..Pick::default() });
         }

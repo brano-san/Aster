@@ -57,3 +57,22 @@ fn launcher_install_refresh_and_remove_use_only_the_supplied_data_directory() {
     assert_eq!(fs::read_to_string(&icon).unwrap(), "custom logo");
     fs::remove_dir_all(&temp).unwrap();
 }
+
+#[test]
+fn desktop_links_pass_one_url_only_to_the_main_entry() {
+    let text = launcher("/opt/Aster Suite/aster", &["Lab".into()]);
+    assert!(text.contains("Exec=\"/opt/Aster Suite/aster\" %u\nMimeType=x-scheme-handler/aster;\n"));
+    assert_eq!(text.matches("%u").count(), 1);
+    let text = url_launcher(&std::env::current_exe().unwrap()).unwrap();
+    assert!(text.contains(" %u\nMimeType=x-scheme-handler/aster;\nNoDisplay=true\n"));
+    assert!(text.contains(URL_ONLY));
+}
+
+#[test]
+fn disabling_links_preserves_other_handlers_and_sections() {
+    let other = "[Added Associations]\nx-scheme-handler/aster=aster.desktop;\n";
+    let defaults = "[Default Applications]\ntext/plain=unrelated.desktop;\n";
+    let original = format!("{other}{defaults}{HANDLER}=aster.desktop;fallback.desktop;\n");
+    assert_eq!(without_handler(&original), format!("{other}{defaults}{HANDLER}=fallback.desktop;\n"));
+    assert_eq!(without_handler(&format!("{defaults}{HANDLER}=aster.desktop\n")), defaults);
+}

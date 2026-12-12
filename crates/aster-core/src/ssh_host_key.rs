@@ -140,7 +140,7 @@ impl App {
         self.dirty = true;
         if button == Button::Copy {
             let fingerprint = panel.prompt.fingerprint.clone();
-            self.push(Effect::SetClipboard(fingerprint));
+            self.push(Effect::SetClipboard(self.redact_output(fingerprint)));
             return;
         }
         let id = panel.prompt.id;

@@ -1,10 +1,12 @@
 use crate::secrets::{SecretUse, WindowSecrets};
 use aster_core::env_sets::{valid_value, Set, Shell, Value};
 use aster_platform::Platform;
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::collections::BTreeMap;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Prepared {
     pub command: String,
@@ -15,23 +17,22 @@ pub fn prepare<P: Platform>(shell: Shell, set: Set, secrets: WindowSecrets) -> O
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut statements = Vec::new();
     let mut reads = Vec::new();
+    if shell == Shell::Cmd && set.vars.values().any(|v| !matches!(v, Value::Literal(_))) { return None; }
+    let mut commands = command_values(&set, command_value::<P>)?;
     for (name, spec) in set.vars {
         let value = match spec {
-            Value::Literal(value) => {
-                if let Some(line) = shell.literal(&name, &value) { statements.push(line); continue; }
-                value
-            }
+            Value::Literal(value) => { statements.push(shell.literal(&name, &value)?); continue; }
             Value::Vault { vault } => {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 secrets.use_secret(SecretUse::ReadNamed(vault), move |result| { let _ = tx.send(result); });
-                rx.recv().ok()?.ok()??
+                receive(rx, Instant::now() + TIMEOUT)?.ok()??
             }
-            Value::Command { command } => command_value::<P>(&command, Duration::from_secs(10))?,
+            Value::Command { .. } => commands.remove(&name)?,
         };
         if !valid_value(&value) { return None; }
         if value.is_empty() { statements.push(shell.literal(&name, "")?); continue; }
         let marker = format!("Aster-{:x}", NEXT.fetch_add(1, Ordering::Relaxed));
-        statements.push(shell.read(&name, &marker));
+        statements.push(shell.read(&name, &marker)?);
         reads.push((marker, value));
     }
     let mut command = statements.join(shell.separator());
@@ -40,30 +41,31 @@ pub fn prepare<P: Platform>(shell: Shell, set: Set, secrets: WindowSecrets) -> O
     Some(Prepared { command, reads })
 }
 
-fn command_value<P: Platform>(command: &str, timeout: Duration) -> Option<String> {
+fn receive<T>(rx: std::sync::mpsc::Receiver<T>, deadline: Instant) -> Option<T> {
+    rx.recv_timeout(deadline.checked_duration_since(Instant::now())?).ok()
+}
+
+fn command_values(set: &Set, run: impl Fn(&str, Instant) -> Option<String> + Clone + Send + 'static) -> Option<BTreeMap<String, String>> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut jobs = Vec::new();
+    for (name, value) in &set.vars {
+        let Value::Command { command } = value else { continue };
+        let command = command.clone();
+        let run = run.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new().name("aster-env-command".into()).spawn(move || {
+            let _ = tx.send(run(&command, deadline));
+        }).ok()?;
+        jobs.push((name.clone(), rx));
+    }
+    jobs.into_iter().map(|(name, rx)| Some((name, receive(rx, deadline)??))).collect()
+}
+
+fn command_value<P: Platform>(command: &str, deadline: Instant) -> Option<String> {
+    if Instant::now() >= deadline { return None; }
     let args = aster_core::settings::split_args(command);
     let (program, args) = args.split_first()?;
-    let mut child = P::spawn_extension(Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())).ok()?;
-    let stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let reader = std::thread::Builder::new().name("aster-env-value".into()).spawn(move || {
-        let mut bytes = Vec::new();
-        let value = stdout.take(65539).read_to_end(&mut bytes).ok()
-            .and_then(|_| String::from_utf8(bytes).ok())
-            .map(|s| s.trim_end_matches(['\r','\n']).to_owned()).filter(|s| valid_value(s));
-        let _ = tx.send(value);
-    });
-    let deadline = Instant::now()+timeout;
-    while reader.is_ok() && Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success().then(|| rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok().flatten()).flatten(),
-            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
-            Err(_) => break,
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    None
+    crate::process_output::read::<P>(Command::new(program).args(args), 65538, deadline).filter(|s| valid_value(s))
 }
 
 #[cfg(test)]

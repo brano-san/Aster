@@ -12,25 +12,32 @@ struct PendingLine {
     published: usize,
     last_mask_end: usize,
     due: Option<Instant>,
+    release: Option<Instant>,
     pem: PemState,
     discarded: bool,
 }
 
 impl PendingLine {
-    fn flush(&mut self, patterns: &Patterns, output: &mut String, complete: bool) {
+    fn flush(&mut self, patterns: &Patterns, output: &mut String, complete: bool, now: Instant) {
+        let mut end = self.text.len();
+        if !complete && self.release.is_some_and(|release| now < release) {
+            end = self.text.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "_-.=+/".contains(c)).len().max(self.published);
+            if self.text[self.published..].contains('\x1b') && end < self.text.len() { end = self.published; }
+        }
         let body = self.text.trim_end_matches('\r');
         let mut pem = self.pem;
         let mut pos = self.published;
         for span in patterns.stream_spans(body, &mut pem) {
             if span.end <= pos { continue; }
+            if span.end > end { end = end.min(span.start).max(pos); break; }
             if pos < span.start { output.push_str(&self.text[pos..span.start]); }
             if span.start >= self.published || self.last_mask_end != self.published { output.push_str("[redacted]"); }
             pos = span.end;
             self.last_mask_end = pos;
         }
-        output.push_str(&self.text[pos..]);
-        self.published = self.text.len();
-        self.due = None;
+        output.push_str(&self.text[pos..end]);
+        self.published = end;
+        self.due = if end < self.text.len() { self.release } else { None };
         if complete {
             self.pem = pem;
             self.text.clear();
@@ -56,15 +63,16 @@ impl PendingLine {
                 *lost += chunk.len() as u64;
             } else {
                 self.text.push_str(chunk);
-                self.due.get_or_insert(now + Duration::from_millis(200));
+                self.due = Some(now + Duration::from_millis(200));
+                self.release = Some(now + Duration::from_secs(2));
             }
             if body.is_some() {
-                if !self.discarded { self.flush(patterns, &mut output, true); }
+                if !self.discarded { self.flush(patterns, &mut output, true, now); }
                 self.discarded = false;
                 output.push('\n');
             }
         }
-        if self.due.is_some_and(|due| now >= due) { self.flush(patterns, &mut output, false); }
+        if self.due.is_some_and(|due| now >= due) { self.flush(patterns, &mut output, false, now); }
         output
     }
 }

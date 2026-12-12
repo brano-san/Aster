@@ -56,7 +56,20 @@ fn history_is_bounded_and_restores_the_unsent_draft_and_cursor() {
 fn incoming_device_fragments_preserve_the_editor_and_hex_prompt() {
     let mut editor = Editor::new(true);
     editor.feed(b"fa\x1b[D");
-    assert_eq!(editor.device_output(b"rea".to_vec()), b"\r\x1b[Krea\x1b7\r\n\rhex> fa\x1b[K\rhex> f");
-    assert_eq!(editor.device_output(b"dy\r\n".to_vec()), b"\r\x1b[K\x1b8dy\r\n\rhex> fa\x1b[K\rhex> f");
+    assert_eq!(editor.device_output(b"rea".to_vec(), aster_vt::character_width), b"\r\x1b[Krea\r\n\rhex> fa\x1b[K\rhex> f");
+    assert_eq!(editor.device_output(b"dy\r\n".to_vec(), aster_vt::character_width), b"\r\x1b[K\x1b[A\r\x1b[3Cdy\r\n\rhex> fa\x1b[K\rhex> f");
     assert_eq!(editor.feed(b"\r").send, [0xfa]);
+}
+
+#[test]
+fn partial_device_lines_resume_above_the_prompt_after_scrolling() {
+    let mut vt = aster_vt::Terminal::new(aster_vt::Size::new(24, 4), Default::default(), std::sync::Arc::new(|_| {}));
+    let mut editor = Editor::new(false);
+    vt.feed(b"one\r\ntwo\r\nthree\r\n");
+    vt.feed(&editor.feed(b"draft\x1b[D").echo);
+    for chunk in ["abc", "\x1b[34m界\x1b[0m", "def", "!\r\npq", "rs"] {
+        for byte in chunk.bytes() { vt.feed(&editor.device_output(vec![byte], aster_vt::character_width)); }
+    }
+    assert_eq!(vt.tail_lines(4), ["three", "abc界def!", "pqrs", "> draft"]);
+    assert_eq!(editor.cursor, 4);
 }

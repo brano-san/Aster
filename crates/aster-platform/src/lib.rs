@@ -139,6 +139,8 @@ pub trait Window {
     fn accessibility_active(&self) -> bool { false }
     fn update_accessibility(&self, _tree: aster_core::accessibility::Tree) {}
     fn size(&self) -> (u32, u32);
+    fn set_client_size(&self, width: u32, height: u32);
+    fn restore_placement(&self, placement: Placement);
     fn scale(&self) -> f32;
     fn request_redraw(&self);
     fn set_title(&self, title: &str);
@@ -181,7 +183,7 @@ pub trait Window {
     fn dock_slide(&self) -> Option<DockSlide> { None }
     fn screen_position(&self) -> Option<(i32, i32)> { None }
     fn set_position(&self, _x: i32, _y: i32) -> bool { false }
-    fn set_global_hotkey(&self, key: Option<(aster_core::input::Key, aster_core::input::Mods)>) -> bool;
+    fn set_global_hotkey(&self, key: Option<(aster_core::input::Key, aster_core::input::Mods)>, report: Box<dyn FnOnce(bool) + Send>);
     fn set_progress(&self, progress: Option<aster_core::app::Progress>);
 }
 
@@ -190,7 +192,7 @@ pub trait WindowHandler<W: WindowSystem> {
     fn quitting(&mut self, _quitting: bool) {}
     fn confirming_close(&self, _window: &W::Window) -> bool { false }
     fn background_woken(&mut self) -> bool { false }
-    fn created(&mut self, window: &W::Window);
+    fn created(&mut self, window: &W::Window, restored: bool) -> aster_core::config::StartState;
     fn event(&mut self, window: &W::Window, event: Event);
     fn hit_test(&mut self, window: &W::Window, x: f32, y: f32) -> HitArea;
     fn redraw(&mut self, window: &W::Window);
@@ -268,6 +270,9 @@ pub struct Spawned {
 pub const INSTALLATION_QUIT: &str = "aster-installation-quit";
 
 pub trait Platform: 'static {
+    const TRAY_SUPPORTED: bool = false;
+    type SleepGuard;
+    fn inhibit_sleep() -> Self::SleepGuard;
     type Windows: WindowSystem;
     type Renderer: Renderer<Window = <Self::Windows as WindowSystem>::Window>;
     type Text: TextBackend;
@@ -285,7 +290,10 @@ pub trait Platform: 'static {
         Self::prepare_child(&mut command);
         command
     }
-    fn local_hms(epoch: u64) -> Option<[u16; 3]>;
+    fn local_datetime(epoch: u64) -> Option<[u16; 6]>;
+    fn local_hms(epoch: u64) -> Option<[u16; 3]> {
+        Self::local_datetime(epoch).map(|[_, _, _, h, m, s]| [h, m, s])
+    }
     fn font_faces(family: &str) -> Vec<FontFace>;
     fn font_families(monospace: bool) -> Vec<String>;
     fn shells() -> Vec<Profile>;
@@ -323,6 +331,8 @@ pub trait Platform: 'static {
     fn set_default_terminal(_enabled: bool) -> Result<aster_core::default_terminal::State, PlatformError> { Ok(Default::default()) }
     fn start_user_install() -> std::io::Result<()> { Err(std::io::ErrorKind::Unsupported.into()) }
     fn update_install_registration(_path: &std::path::Path, _version: &str) -> std::io::Result<()> { Ok(()) }
+    #[cfg(target_os = "linux")]
+    fn url_scheme_registered() -> bool;
     fn set_url_scheme(_enabled: bool) -> bool { true }
     fn set_jump_list(_list: &aster_core::jump_list::JumpList) -> Result<(), PlatformError> { Ok(()) }
     fn beep() -> bool;

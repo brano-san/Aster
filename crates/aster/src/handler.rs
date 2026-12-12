@@ -3,6 +3,7 @@ use crate::session::{Exit, Session};
 use crate::secrets::{Secrets, Reply, SecretUse, System, VaultCommand, VaultUpdate, VaultWorker, WindowSecrets};
 use aster_core::app::{App, Effect};
 use aster_core::config::Config;
+use aster_core::config::StartState;
 use aster_core::input::{Event, HitArea, PasteTarget};
 use aster_core::panes::PaneId;
 use aster_core::profile::Profile;
@@ -52,6 +53,9 @@ enum SearchWork {
 type Workers = (VaultWorker, crate::extensions::Worker, crate::local_spawn::Worker, std::thread::JoinHandle<()>);
 
 enum StoreEvent {
+    Containers(Vec<Profile>),
+    StreamConnected(WindowId, PaneId),
+    SerialPorts(WindowId, PaneId, Vec<(String, String)>),
     SessionLog(WindowId, PaneId, u64, bool, Option<String>),
     ProjectCommands(WindowId, u64, Result<Option<aster_core::project_commands::Catalog>, String>),
     History(crate::command_history::Reply),
@@ -136,6 +140,9 @@ struct AccessPrompt {
 }
 
 pub struct Handler<P: Platform> {
+    sleep_guard: Option<P::SleepGuard>,
+    pub(crate) pending_placement: Arc<Mutex<Option<aster_platform::Placement>>>,
+    pub(crate) locked_placement: Option<aster_platform::Placement>,
     local_hostname: Option<String>,
     extensions: crate::extensions::Host,
     offered_grants: std::rc::Rc<std::cell::RefCell<Vec<aster_core::extensions::Grant>>>,
@@ -148,6 +155,7 @@ pub struct Handler<P: Platform> {
     restart_baseline: RestartSettings,
     profiles: Vec<Profile>,
     base_profiles: Vec<Profile>,
+    scanning_containers: bool,
     profile_files: crate::profile_files::ProfileFiles,
     waker: <P::Windows as WindowSystem>::Waker,
     device: Option<Device<P>>,
@@ -289,22 +297,21 @@ fn serve_request(app: &mut App, request: crate::cli::Request) -> bool {
     true
 }
 
-fn populate_window(app: &mut App, saved: Option<WindowState>, first: bool, request: Option<crate::cli::Request>, first_run: bool) {
-    initialize_tabs(app, saved, first, request.as_ref().map(|r| &r.command));
+fn populate_window(app: &mut App, saved: Option<WindowState>, first: bool, request: Option<crate::cli::Request>, first_run: bool, queued_launch: bool) {
+    if queued_launch && request.is_none() {
+        if let Some(state) = saved { app.restore(&state); }
+    } else {
+        initialize_tabs(app, saved, first, request.as_ref().map(|r| &r.command));
+    }
     if first_run {
-        if app.tab_count() == 0 { app.open_default_tab(); }
+        if app.tab_count() == 0 && !queued_launch && request.is_none() { app.open_default_tab(); }
         app.open_welcome();
     }
     if first && !crate::update::restarted() {
         app.check_updates_on_start();
     }
     if let Some(request) = request {
-        let print_id = matches!(request.command, crate::cli::Command::Run { .. } | crate::cli::Command::Profile { .. });
-        let previous = app.cli_focused_id();
         serve_request(app, request);
-        if print_id {
-            if let Some(id) = app.cli_focused_id().filter(|id| Some(*id) != previous) { crate::say(&id.to_string()); }
-        }
     }
 }
 
@@ -405,7 +412,7 @@ impl<P: Platform> Handler<P> {
         let extension_events = store_events.clone();
         let root = config_path.as_deref().and_then(std::path::Path::parent).map(|path| path.join("extensions"));
         let (extensions, extension_worker) = crate::extensions::Host::start::<P>(root, move |event| extension_events.post(StoreEvent::Extensions(event)))?;
-        let handler = Self { local_hostname: crate::sync::local_hostname(), history_jobs, search_requests, extensions, offered_grants: Default::default(), installed_extensions: Default::default(), desktop, launcher_installed, default_terminal: Default::default(), shell_integration, start_menu_shortcut: false, installation: P::installation_state(), installation_quit: false, font_families: None, software_rendering: config.appearance.software_rendering, config, restart_baseline, profiles, base_profiles, profile_files, waker, device: None, windows: HashMap::new(), pane_ids: Arc::new(1.into()), transfer_ids: Arc::new(1.into()), sessions: HashMap::new(), serials: HashMap::new(), exits, remotes: HashMap::new(), file_tx, file_rx, note_tx, note_rx, local_spawns, exit_tx, config_path, config_access, config_startup, startup_config: None, config_watch, config_stamp: None, settings_revision: 0, raw_save_pending: false, secrets, vault_view, vault_access: HashMap::new(), store_events, store_rx, ssh, pending, window_content: VecDeque::new(), first_run, session_saved: false, checkpoint: None, applied: None, window_prefs_dirty: false, crash: None, extension_startup, queries: None, requests: None, delegated_requests: None, deferred_requests: Vec::new(), waiting_queries: Vec::new(), startup: None, last_focused: None, recent, recent_folders, jump_list: None, sync, sync_view: Default::default(), sync_requested: None, updates, update_window: None, restarting: false, restart_preparing: false };
+        let handler = Self { sleep_guard: None, pending_placement: Default::default(), locked_placement: None, local_hostname: crate::sync::local_hostname(), history_jobs, search_requests, extensions, offered_grants: Default::default(), installed_extensions: Default::default(), desktop, launcher_installed, default_terminal: Default::default(), shell_integration, start_menu_shortcut: false, installation: P::installation_state(), installation_quit: false, font_families: None, software_rendering: config.appearance.software_rendering, config, restart_baseline, profiles, base_profiles, scanning_containers: false, profile_files, waker, device: None, windows: HashMap::new(), pane_ids: Arc::new(1.into()), transfer_ids: Arc::new(1.into()), sessions: HashMap::new(), serials: HashMap::new(), exits, remotes: HashMap::new(), file_tx, file_rx, note_tx, note_rx, local_spawns, exit_tx, config_path, config_access, config_startup, startup_config: None, config_watch, config_stamp: None, settings_revision: 0, raw_save_pending: false, secrets, vault_view, vault_access: HashMap::new(), store_events, store_rx, ssh, pending, window_content: VecDeque::new(), first_run, session_saved: false, checkpoint: None, applied: None, window_prefs_dirty: false, crash: None, extension_startup, queries: None, requests: None, delegated_requests: None, deferred_requests: Vec::new(), waiting_queries: Vec::new(), startup: None, last_focused: None, recent, recent_folders, jump_list: None, sync, sync_view: Default::default(), sync_requested: None, updates, update_window: None, restarting: false, restart_preparing: false };
         if !encrypted {
             handler.scan_extensions(&handler.config);
             handler.update_launcher(&handler.config, None);
@@ -418,6 +425,7 @@ impl<P: Platform> Handler<P> {
         let dir = crate::config_dir::<P>().map(|dir| dir.join("profiles.d"));
         let mut next = self.base_profiles.clone();
         next.extend(self.profile_files.load(dir.as_deref()));
+        next.extend(self.profiles.iter().filter(|p| aster_core::builtin_sources::BuiltinSource::of(p) == Some(aster_core::builtin_sources::BuiltinSource::Containers)).cloned());
         for error in &self.profile_files.errors {
             tracing::warn!("profiles.d: {error}");
         }
@@ -554,10 +562,10 @@ impl<P: Platform> Handler<P> {
                                 let rows: Vec<_> = panes.into_iter().map(|(w, p)| p.json(w, P::process_cwd)).collect();
                                 serde_json::to_string(&rows).map_err(|e| e.to_string())
                             }
-                            Query::PaneText { window, pane, lines } => {
+                            Query::PaneText { window, pane, lines, raw } => {
                                 let mut matching = panes.into_iter().filter(|(w, p)| window.is_none_or(|id| id == *w) && p.id == pane);
                                 match (matching.next(), matching.next()) {
-                                    (Some((_, p)), None) => Ok(p.text(lines)),
+                                    (Some((_, p)), None) => Ok(if raw { p.raw_text(lines) } else { p.text(lines) }),
                                     (None, _) => Err("pane not found".into()),
                                     _ => Err("ambiguous pane id, use WINDOW:PANE from pane list".into()),
                                 }
@@ -730,10 +738,24 @@ impl<P: Platform> Handler<P> {
             self.recent_folders.clear();
         }
         let (saved, request) = self.take_window_startup();
+        let docked = self.dock_spec().is_some();
         if let Some(state) = self.windows.get_mut(&window.id()) {
             state.app.dismiss_config_unlock();
             state.app.set_recent(self.recent.clone());
-            populate_window(&mut state.app, saved, true, request, std::mem::take(&mut self.first_run));
+            populate_window(&mut state.app, saved, true, request, std::mem::take(&mut self.first_run), !self.waiting_queries.is_empty());
+            if !docked && !capturing() && self.config_startup == ConfigStartup::Ready {
+                if let Some(saved) = self.locked_placement.take().filter(|_| self.config.window.remember_geometry) {
+                    window.restore_placement(saved);
+                } else {
+                    if let Some((w, h)) = state.app.initial_client_size(&mut state.gfx) { window.set_client_size(w, h); }
+                    match self.config.window.start_state {
+                        StartState::Normal => {}
+                        StartState::Maximized if !window.is_maximized() => window.toggle_maximize(),
+                        StartState::FullScreen if !window.is_fullscreen() => window.toggle_fullscreen(),
+                        _ => {}
+                    }
+                }
+            }
             let dark = state.app.is_dark();
             window.set_dark(dark);
             self.open_pending_windows(window, dark, true);
@@ -951,6 +973,14 @@ impl<P: Platform> Handler<P> {
         self.device.as_ref()
     }
 
+    fn sync_sleep_guard(&mut self) {
+        if self.windows.values().any(|s| s.app.needs_awake()) {
+            self.sleep_guard.get_or_insert_with(P::inhibit_sleep);
+        } else {
+            self.sleep_guard = None;
+        }
+    }
+
     fn apply(&mut self, window: &Win<P>) {
         let id = window.id();
         loop {
@@ -974,11 +1004,16 @@ impl<P: Platform> Handler<P> {
                 window.request_redraw();
             }
         }
+        self.sync_sleep_guard();
         self.checkpoint_session();
     }
 
     fn effect(&mut self, window: &Win<P>, effect: Effect) {
         let id = window.id();
+        if let Effect::Spawn { launch, terminal, .. } = &effect {
+            let local = launch.ssh.is_none() && launch.serial.is_none() && launch.socket.is_none() && launch.stream.is_none() && launch.delegation.is_none();
+            terminal.lock().set_image_source(P::read_graphics_file, P::foreground_child, self.local_hostname.clone(), local, &launch.command);
+        }
         match effect {
             Effect::Spawn { pane, launch, terminal, .. } if launch.serial.is_some() => {
                 match crate::serial::Serial::new(launch.serial.as_deref().unwrap_or_default(), launch.stream) {
@@ -995,11 +1030,13 @@ impl<P: Platform> Handler<P> {
             }
             Effect::Spawn { pane, launch, terminal, .. } if launch.socket.is_some() => {
                 let connected = clear_on_connect(&terminal, launch.clear_after_connect == Some(true), self.waker.clone());
+                let events = self.store_events.clone();
+                let connected = move || { connected(); events.post(StoreEvent::StreamConnected(id, pane)); };
                 let spawned = crate::net::connect(launch.socket.as_deref().unwrap_or_default(), launch.cols, launch.rows, launch.env.get("TERM").map(String::as_str), launch.stream.as_ref().is_none_or(|s| s.input_mode() == aster_core::profile::InputMode::Normal), connected);
                 let session = Session::start(self.session_start(id, pane), crate::stream::wrap(spawned, launch.stream.as_ref()), terminal);
                 self.sessions.insert((id, pane), session);
             }
-            Effect::Spawn { pane, launch, terminal, reconnecting } if launch.ssh.is_some() && self.config.ssh.client == SshClient::Native => {
+            Effect::Spawn { pane, launch, terminal, reconnecting } if launch.ssh.is_some() && (self.config.ssh.client == SshClient::Native || launch.ssh_options.as_ref().and_then(|o| o.files_only) == Some(true)) => {
                 let destination = launch.ssh.unwrap_or_default();
                 let profile = launch.ssh_options.map(|o| *o).unwrap_or_default();
                 let jump_profiles = if matches!(profile.proxy, Some(aster_core::profile::SshProxy::Jump { .. })) {
@@ -1064,7 +1101,6 @@ impl<P: Platform> Handler<P> {
                 let previous = app.and_then(|app| app.pane_host_id(pane));
                 let profile_id = app.and_then(|app| app.pane_profile_id(pane)).map(str::to_owned);
                 let title = app.and_then(|app| app.pane_profile_name(pane)).unwrap_or(&launch.command).to_owned();
-                terminal.lock().graphics_file = (launch.ssh.is_none() && launch.stream.is_none() && launch.delegation.is_none()).then_some(P::read_graphics_file);
                 let req = SpawnRequest {
                     system_console: !self.config.terminal.bundled_console,
                     command: launch.command,
@@ -1128,6 +1164,25 @@ impl<P: Platform> Handler<P> {
                     }
                 }
             }
+            Effect::RefreshContainers => {
+                if self.scanning_containers { return; }
+                let events = self.store_events.clone();
+                let job = std::thread::Builder::new().name("aster-containers".into()).spawn(move || {
+                    events.post(StoreEvent::Containers(crate::containers::discover::<P>()));
+                });
+                match job {
+                    Ok(_) => self.scanning_containers = true,
+                    Err(e) => tracing::warn!("container discovery: {e}"),
+                }
+            }
+            Effect::ListSerialPorts(pane) => {
+                let events = self.store_events.clone();
+                let job = std::thread::Builder::new().name("aster-serial-ports".into()).spawn(move || {
+                    let ports = aster_serial::settings::ports().into_iter().map(|p| (p.name, p.description)).collect();
+                    events.post(StoreEvent::SerialPorts(id, pane, ports));
+                });
+                if job.is_err() { self.store_events.post(StoreEvent::SerialPorts(id, pane, Vec::new())); }
+            }
             Effect::SerialControl { pane, control } => {
                 if let Some(serial) = self.serials.get_mut(&(id, pane)) {
                     serial.control(control);
@@ -1144,7 +1199,7 @@ impl<P: Platform> Handler<P> {
                 self.local_spawns.take_pending((id, pane));
                 self.serials.remove(&(id, pane));
                 self.remotes.remove(&(id, pane));
-                self.stop_session(id, pane, host_id);
+                self.stop_session(id, pane, host_id, false);
             }
             Effect::SetPrimarySelection(text) => window.set_primary_selection(&text),
             Effect::RequestPrimaryPaste(target) => {
@@ -1179,13 +1234,15 @@ impl<P: Platform> Handler<P> {
             Effect::ExportInspection { source, viewer } => {
                 if let Some(state) = self.windows.get(&id) {
                     if let (Some(source_term), Some(viewer_term)) = (state.app.terminal(source), state.app.terminal(viewer)) {
-                        crate::session::export_inspection(source, P::downloads_dir, source_term.clone(), viewer_term.clone(), state.flow.wake.clone());
+                        crate::session::export_inspection(source, P::downloads_dir, source_term.clone(), viewer_term.clone(), state.flow.wake.clone(), state.app.output_patterns());
                     }
                 }
             }
             Effect::CopyRawOutput(pane) => {
-                if let Some(raw) = self.windows.get(&id).and_then(|s| s.output.get(&pane)) {
-                    window.set_clipboard_text(&aster_core::debug_output::escape(&raw.snapshot()));
+                if let Some((raw, mask)) = self.windows.get(&id).and_then(|s| Some((s.output.get(&pane)?, s.app.output_patterns()))) {
+                    let mut data = raw.snapshot();
+                    if let Some(mask) = mask { mask.mask_bytes(&mut data); }
+                    window.set_clipboard_text(&aster_core::debug_output::escape(&data));
                 }
             }
             Effect::RequestTargetedPaste(target) => self.request_paste(window, Some(target)),
@@ -1206,14 +1263,14 @@ impl<P: Platform> Handler<P> {
             Effect::SaveOutput { pane } => {
                 if let Some(state) = self.windows.get(&id) {
                     if let Some(terminal) = state.app.terminal(pane) {
-                        state.output.get(&pane).cloned().unwrap_or_default().save(pane, P::downloads_dir, terminal.clone(), state.flow.wake.clone());
+                        state.output.get(&pane).cloned().unwrap_or_default().save(pane, P::downloads_dir, terminal.clone(), state.flow.wake.clone(), state.app.output_patterns());
                     }
                 }
             }
             Effect::SaveFixture { pane } => {
                 if let Some(state) = self.windows.get(&id) {
                     if let Some(terminal) = state.app.terminal(pane) {
-                        crate::session::save_fixture(pane, P::downloads_dir, terminal.clone(), state.flow.wake.clone());
+                        crate::session::save_fixture(pane, P::downloads_dir, terminal.clone(), state.flow.wake.clone(), state.app.output_patterns());
                     }
                 }
             }
@@ -1788,9 +1845,10 @@ impl<P: Platform> Handler<P> {
             if !wanted.0.trim().is_empty() && chord.is_none() {
                 tracing::warn!("global hotkey {:?} is not a valid key", wanted.0);
             }
-            if !window.set_global_hotkey(chord.map(|c| (c.key, c.mods))) && chord.is_some() {
-                tracing::warn!("global hotkey {} is taken by another program or not supported here", wanted.0);
-            }
+            let name = wanted.0;
+            window.set_global_hotkey(chord.map(|c| (c.key, c.mods)), Box::new(move |bound| {
+                if !bound { tracing::warn!("global hotkey {name} is unavailable"); }
+            }));
         }
         if before.map(|b| b.1) != Some(wanted.1) {
             window.dock(wanted.1);
@@ -1831,8 +1889,7 @@ impl<P: Platform> Handler<P> {
         self.queue_session_save(self.session_state(false));
     }
 
-    fn stop_session(&mut self, window: WindowId, pane: PaneId, host_id: Option<u64>) {
-        let detach = self.restarting && self.config.terminal.persistent_sessions;
+    fn stop_session(&mut self, window: WindowId, pane: PaneId, host_id: Option<u64>, detach: bool) {
         if let Some(session) = self.sessions.remove(&(window, pane)) {
             session.abandon_transfer();
             if detach && session.pty.host_session_id().is_some() { session.pty.detach(); }
@@ -1848,6 +1905,8 @@ impl<P: Platform> Handler<P> {
         let screen = terminal.clone();
         let connected = clear_on_connect(&terminal, self.windows.get(&window).is_some_and(|state| state.app.pane_clears_after_connect(pane)), self.waker.clone());
         let serial = self.serials.get_mut(&(window, pane)).expect("serial session");
+        let events = self.store_events.clone();
+        let connected = move || { connected(); events.post(StoreEvent::StreamConnected(window, pane)); };
         let spawned = serial.connect(connected, move |message| {
             let clean: String = message.chars().filter(|c| !c.is_control()).collect();
             screen.lock().feed(format!("\r\n\x1b[2m[{clean}]\x1b[0m\r\n").as_bytes());
@@ -2023,7 +2082,7 @@ impl<P: Platform> Handler<P> {
                 }
                 StoreEvent::EnvSet(id, pane, generation, prepared) => {
                     let Some(state) = self.windows.get_mut(&id) else { continue };
-                    if !state.app.env_target(pane, generation) { continue; }
+                    if !state.app.env_target(pane, generation) { state.app.env_set_failed(); continue; }
                     let events = self.store_events.clone();
                     if !self.sessions.get(&(id, pane)).zip(prepared).is_some_and(|(session, env)| session.apply_environment(env, move || events.post(StoreEvent::EnvSet(id, pane, generation, None)))) {
                         state.app.env_set_failed();
@@ -2158,6 +2217,14 @@ impl<P: Platform> Handler<P> {
                     self.font_families = Some((monospace, all));
                 }
                 StoreEvent::FileSearch(id, update) => { if let Some(state) = self.windows.get_mut(&id) { state.app.file_search_update(update); } }
+                StoreEvent::StreamConnected(id, pane) => { if let Some(s) = self.windows.get_mut(&id) { s.app.group_result(pane, true); } }
+                StoreEvent::Containers(rows) => {
+                    self.scanning_containers = false;
+                    self.profiles.retain(|p| aster_core::builtin_sources::BuiltinSource::of(p) != Some(aster_core::builtin_sources::BuiltinSource::Containers));
+                    self.profiles.extend(rows);
+                    for state in self.windows.values_mut() { state.app.set_detected_profiles(self.profiles.clone()); }
+                }
+                StoreEvent::SerialPorts(id, pane, ports) => { if let Some(s) = self.windows.get_mut(&id) { s.app.serial_ports_ready(pane, ports); } }
                 StoreEvent::LocalSessionInfo(id, pane, result) => { if let Some(s) = self.windows.get_mut(&id) { s.app.local_session_info(pane, result); } }
                 StoreEvent::ProgramClipboard(id, target, text) => {
                     if let Some(s) = self.windows.get_mut(&id) { s.app.on_event(target.event(text)); }
@@ -2406,12 +2473,16 @@ impl<P: Platform> Handler<P> {
         self.waker.wake();
     }
 
+    fn remember_placement(&self, window: &Win<P>) {
+        if self.config.window.remember_geometry && self.config_startup == ConfigStartup::Ready && !capturing() {
+            *self.pending_placement.lock().unwrap() = Some(window.placement());
+        }
+    }
+
     fn close_for_restart(&mut self, window: &Win<P>) {
         let first = self.windows.keys().min() == Some(&window.id());
         if first && !window.is_fullscreen() && self.dock_spec().is_none() {
-            if let Some(path) = crate::state_path::<P>() {
-                let _ = std::fs::write(path, crate::format_placement(&window.placement()));
-            }
+            self.remember_placement(window);
         }
         window.close();
     }
@@ -2430,6 +2501,7 @@ impl<P: Platform> Handler<P> {
             match ready.take() {
                 Ok(spawned) => {
                     state.app.set_pane_pid(pane, spawned.pty.pid());
+                    ready.terminal.lock().set_image_shell_pid(spawned.pty.pid());
                     let hosted = spawned.pty.host_session_id();
                     state.app.set_pane_host_id(pane, hosted);
                     let mut repaint_at = None;
@@ -2540,13 +2612,13 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         pending || !self.waiting_queries.is_empty() || self.startup.as_ref().is_some_and(|r| r.command == crate::cli::Command::Window)
     }
 
-    fn created(&mut self, window: &Win<P>) {
+    fn created(&mut self, window: &Win<P>, restored: bool) -> StartState {
         let mut text = match P::text() {
             Ok(t) => t,
             Err(e) => {
                 tracing::error!("text backend: {e}");
                 window.close();
-                return;
+                return StartState::Normal;
             }
         };
         let waker = self.waker.clone();
@@ -2576,6 +2648,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         }
         app.set_start_menu_shortcut(self.start_menu_shortcut);
         app.set_installation(self.installation);
+        app.set_tray_supported(P::TRAY_SUPPORTED);
         app.set_default_terminal_state(self.default_terminal);
         app.set_system_language(&P::ui_language());
         app.warn_read_only_config();
@@ -2600,13 +2673,21 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
                 Some(WindowContent::Pane(source, pane)) => pane_move = Some((source, pane)),
                 Some(WindowContent::Profile(profile)) => app.open_tab(*profile),
                 Some(WindowContent::Snapshot(name, window)) => app.open_snapshot_tabs(&name, window.tabs),
-                _ => populate_window(&mut app, saved, first, request, std::mem::take(&mut self.first_run)),
+                _ => populate_window(&mut app, saved, first, request, std::mem::take(&mut self.first_run), !self.waiting_queries.is_empty()),
             }
         }
         if let Some(notice) = self.crash.take() { app.crash_notice(notice.report, notice.offer_safe_mode); }
         let dark = app.is_dark();
         window.set_dark(dark);
         let mut gfx = Gfx::new(text, ATLAS);
+        let mut start = StartState::Normal;
+        if !restored && self.dock_spec().is_none() && self.config_startup == ConfigStartup::Ready {
+            if !capturing() || std::env::var_os("ASTER_CAPTURE_SIZE").is_none() {
+                if let Some((w, h)) = app.initial_client_size(&mut gfx) { window.set_client_size(w, h); }
+            }
+            if !capturing() { start = self.config.window.start_state; }
+            app.set_fullscreen(start == StartState::FullScreen);
+        }
         match crate::background::png(&include_bytes!("../../../assets/aster-128.png")[..]) {
             Ok(icon) => gfx.add_image(aster_core::settings::APPLICATION_ICON, icon.size[0], icon.size[1], icon.rgba),
             Err(error) => tracing::error!(%error, "Could not decode the application icon"),
@@ -2629,6 +2710,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             }
         }
         window.request_redraw();
+        start
     }
 
     fn event(&mut self, window: &Win<P>, event: Event) {
@@ -2660,9 +2742,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             self.session_saved = true;
         }
         if matches!(event, Event::CloseRequested) && !window.is_fullscreen() && self.dock_spec().is_none() {
-            if let Some(path) = crate::state_path::<P>() {
-                let _ = std::fs::write(path, crate::format_placement(&window.placement()));
-            }
+            self.remember_placement(window);
         }
         if let Some(s) = self.windows.get_mut(&window.id()) {
             if matches!(event, Event::Resized { .. }) {
@@ -2776,12 +2856,14 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
 
     fn destroyed(&mut self, window: &Win<P>) {
         let id = window.id();
-        self.local_spawns.cancel_window(id, self.restarting && self.config.terminal.persistent_sessions);
+        let keep = self.windows.get(&id).filter(|_| self.restarting && self.config.terminal.persistent_sessions)
+            .map(|state| state.app.restart_panes()).unwrap_or_default();
+        self.local_spawns.cancel_window(id, &keep);
         if let Some(mut s) = self.windows.remove(&id) {
             s.app.close_all();
             for e in s.app.take_effects() {
                 if let Effect::Kill { pane, host_id } = e {
-                    self.stop_session(id, pane, host_id);
+                    self.stop_session(id, pane, host_id, keep.contains(&pane));
                 }
             }
         }
@@ -2789,7 +2871,8 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         self.remotes.retain(|(w, _), _| *w != id);
         self.serials.retain(|(w, _), _| *w != id);
         let remaining: Vec<_> = self.sessions.keys().filter_map(|&(w, pane)| (w == id).then_some(pane)).collect();
-        for pane in remaining { self.stop_session(id, pane, None); }
+        for pane in remaining { self.stop_session(id, pane, None, keep.contains(&pane)); }
+        self.sync_sleep_guard();
         self.checkpoint_session();
     }
 }

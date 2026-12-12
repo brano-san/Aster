@@ -43,7 +43,7 @@ struct Face {
 }
 
 impl Face {
-    fn open(data: &'static [u8], index: u32, bold: bool, oblique: bool, weight: Option<u16>) -> Option<Self> {
+    fn open(data: &'static [u8], index: u32, bold: bool, oblique: bool, weight: Option<u16>, axes: &[([u8; 4], f32)]) -> Option<Self> {
         let (face_index, instance) = (index & 0xFFFF, index >> 16);
         let sw = swash::FontRef::from_index(data, face_index as usize)?;
         let base = harfrust::Font::new(data, face_index)?;
@@ -62,6 +62,15 @@ impl Face {
                 embolden = true;
             }
         }
+        let mut varied = false;
+        for &(name, value) in axes {
+            if base.axes().get_by_tag(Tag::new(&name)).is_none() { continue; }
+            let tag = u32::from_be_bytes(name);
+            vars.retain(|v| v.0 != tag);
+            vars.push((tag, value));
+            varied = true;
+        }
+        if !axes.is_empty() && !varied { return None; }
         let hr = if vars.is_empty() { base } else { base.instance_builder().variations(vars.iter().map(|&(t, v)| (Tag::new(&t.to_be_bytes()), v))).build() };
         let m = sw.metrics(&[]);
         let charmap = sw.charmap();
@@ -123,6 +132,9 @@ fn take_mapped_pair(pending: &mut Option<PendingPair>) -> Option<Option<fonts::M
 }
 
 pub struct LinuxText {
+    features: [Vec<Feature>; 2],
+    varied: FxHashMap<u16, u16>,
+    spare_faces: Vec<u16>,
     faces: Vec<Face>,
     loaded: FxHashMap<FaceKey, u16>,
     default_ui: [u16; 2],
@@ -157,9 +169,16 @@ impl Default for LinuxText {
 }
 
 impl LinuxText {
+    fn features(plan: &FontPlan) -> [Vec<Feature>; 2] {
+        [false, true].map(|enabled| plan.features_for(enabled).map(|(tag, value)| Feature::new(Tag::new(&tag), value, ..)).collect())
+    }
+
     pub fn new() -> Self {
         let shared = fonts::fonts();
         let mut t = Self {
+            features: Self::features(&FontPlan::default()),
+            varied: FxHashMap::default(),
+            spare_faces: Vec::new(),
             faces: Vec::new(),
             loaded: FxHashMap::default(),
             default_ui: [0, 0],
@@ -230,7 +249,7 @@ impl LinuxText {
         if let Some(&f) = self.loaded.get(&key) {
             return (f != NONE).then_some(f);
         }
-        let face = Face::open(data, index, bold, oblique, weight).filter(|_| self.faces.len() < NONE as usize);
+        let face = Face::open(data, index, bold, oblique, weight, &[]).filter(|_| self.faces.len() < NONE as usize);
         let id = match face {
             Some(face) => {
                 self.faces.push(face);
@@ -351,11 +370,24 @@ impl LinuxText {
 
     fn shape_runs(&mut self, text: &str, style: FontStyle) {
         let px = style.px().max(1.0);
-        let ligatures = [b"liga", b"calt"].map(|tag| Feature::new(Tag::new(tag), u32::from(style.ligatures), ..));
-        let features = if style.family == FontFamily::Mono { &ligatures[..] } else { &[] };
+        let features = if style.family == FontFamily::Mono { &self.features[style.ligatures as usize][..] } else { &[] };
         self.placed.clear();
         let mut buffer = self.buffer.take().unwrap_or_default();
         for run in &mut self.runs {
+            if style.family == FontFamily::Mono && !self.plan.variations.is_empty() {
+                let id = run.face;
+                run.face = *self.varied.entry(id).or_insert_with(|| {
+                    let f = &self.faces[id as usize];
+                    let Some(face) = Face::open(f.data, f.index, f.bold, f.oblique, f.weight, &self.plan.variations) else { return id };
+                    if let Some(slot) = self.spare_faces.pop() {
+                        self.faces[slot as usize] = face;
+                        slot
+                    } else if self.faces.len() < NONE as usize {
+                        self.faces.push(face);
+                        (self.faces.len() - 1) as u16
+                    } else { id }
+                });
+            }
             let face = &mut self.faces[run.face as usize];
             let direction = if run.level.is_rtl() { Direction::RightToLeft } else { Direction::LeftToRight };
             buffer.clear();
@@ -518,6 +550,10 @@ impl TextBackend for LinuxText {
     }
 
     fn set_terminal_plan(&mut self, plan: &FontPlan) {
+        self.features = Self::features(plan);
+        if self.plan.variations != plan.variations {
+            self.spare_faces.extend(self.varied.drain().filter_map(|(source, slot)| (source != slot).then_some(slot)));
+        }
         self.plan = plan.clone();
     }
 

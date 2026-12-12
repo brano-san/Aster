@@ -84,6 +84,21 @@ fn replace_config_scheme(config: &mut Config, old: &str, new: Option<&str>) {
     }
 }
 
+impl crate::settings::SettingsPage {
+    pub(crate) fn resolve_scheme(&mut self, appearance: &Appearance) {
+        let name = self.scheme_tab.name(appearance);
+        let fallback = match self.scheme_tab { SchemeTab::Dark => "Aster Dark", SchemeTab::Light => "Aster Light" };
+        let row = self.schemes.iter().find(|row| row.name.eq_ignore_ascii_case(name));
+        self.effective_scheme = row.map_or(fallback, |row| row.name.as_str()).to_owned();
+    }
+
+    pub(crate) fn select_effective_scheme(&mut self) {
+        if let Some(at) = self.scheme_item(&self.effective_scheme).and_then(|item| self.shown.iter().position(|&i| i == item)) {
+            self.selected = at;
+        }
+    }
+}
+
 impl App {
     pub(crate) fn scheme_rows(&self) -> Vec<SchemeRow> {
         let rgb = |c: aster_vt::Rgb| u32::from_be_bytes([0, c.r, c.g, c.b]);
@@ -106,18 +121,19 @@ impl App {
         let rows = self.scheme_rows();
         for page in self.settings.iter_mut().chain(self.settings_stash.iter_mut()) {
             page.schemes.clone_from(&rows);
+            page.resolve_scheme(&self.config.appearance);
             page.refilter();
+            if page.colors_page() { page.select_effective_scheme(); }
         }
     }
 
     pub(crate) fn select_scheme_tab(&mut self, tab: SchemeTab) {
-        let name = tab.name(&self.config.appearance);
         let Some(page) = self.settings.as_mut() else { return };
         page.scheme_tab = tab;
         page.deleting_scheme = None;
-        if let Some(at) = page.scheme_item(name).and_then(|item| page.shown.iter().position(|&i| i == item)) {
-            page.selected = at;
-        }
+        page.resolve_scheme(&self.config.appearance);
+        if !page.query.is_empty() { page.refilter(); }
+        page.select_effective_scheme();
         self.reveal_selected();
     }
 

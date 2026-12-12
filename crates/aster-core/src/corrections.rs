@@ -42,7 +42,8 @@ fn safe_word(s: &str) -> bool {
     !s.is_empty() && s.len() <= 80 && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn suggest(command: &str, output: &str, shell: ShellKind) -> Option<Offer> {
+fn suggest(command: &str, output: &str, executable: &str) -> Option<Offer> {
+    let shell = shell_kind(executable);
     let command = command.trim();
     if command.is_empty() || command.len() > 4096 || command.chars().any(char::is_control) { return None; }
     let diagnostic = output.to_ascii_lowercase();
@@ -61,7 +62,7 @@ fn suggest(command: &str, output: &str, shell: ShellKind) -> Option<Offer> {
                 }
             }
         }
-        if let Some(sub) = arg {
+        if let Some(sub) = arg.filter(|_| diagnostic.contains("is not a git command")) {
             if let Some(name) = closest(sub, PORCELAIN.split_whitespace()) {
                 let rest = command[first.len()..].trim_start();
                 return Some(Offer::Ready(format!("git {name}{}", &rest[sub.len()..])));
@@ -74,7 +75,9 @@ fn suggest(command: &str, output: &str, shell: ShellKind) -> Option<Offer> {
         if bare.is_empty() || bare.starts_with('-') || bare.chars().any(|c| !c.is_alphanumeric() && !"/\\._-: ".contains(c)) || (bare == path && bare.contains(' ')) { return None; }
         return match shell {
             ShellKind::Unix => Some(Offer::Ready(format!("mkdir -p {path} && cd {path}"))),
-            ShellKind::PowerShell => Some(Offer::Ready(format!("New-Item -ItemType Directory -Path {path} && cd {path}"))),
+            ShellKind::PowerShell if executable.rsplit(['/', '\\']).next().is_some_and(|s| s.eq_ignore_ascii_case("pwsh") || s.eq_ignore_ascii_case("pwsh.exe")) =>
+                Some(Offer::Ready(format!("New-Item -ItemType Directory -Path {path} && cd {path}"))),
+            ShellKind::PowerShell => Some(Offer::Ready(format!("New-Item -ItemType Directory -Path {path} | Out-Null; Set-Location {path}"))),
             ShellKind::Cmd => None,
         };
     }
@@ -91,8 +94,7 @@ impl App {
         if !self.config.terminal.suggest_corrections || code.unwrap_or(0) == 0 || p.exited.is_some() { return; }
         let Some((command, output)) = p.terminal.lock().failed_command_context() else { return };
         let local = p.profile.ssh.is_none() && !p.profile.is_wsl();
-        let shell = if local { shell_kind(&p.profile.command) } else { ShellKind::Unix };
-        p.correction = suggest(&command, &output, shell);
+        p.correction = suggest(&command, &output, if local { &p.profile.command } else { "" });
         if let Some(Offer::Looking(command)) = &p.correction {
             if !local { p.correction = None; return; }
             self.effects.push(Effect::FindExecutable { pane, generation: p.generation, seq: p.command_seq, word: command.split_whitespace().next().unwrap().to_owned() });

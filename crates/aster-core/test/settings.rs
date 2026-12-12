@@ -51,7 +51,7 @@ fn every_setting_points_at_a_config_value_of_the_matching_type() {
 #[test]
 fn window_and_appearance_list_their_own_settings() {
     let keys = |name: &str| SETTINGS.iter().filter(|s| s.section == name).map(|s| s.key).collect::<Vec<_>>();
-    assert_eq!(keys("Window"), ["appearance.opacity", "appearance.background-blur", "appearance.backdrop", "appearance.density", "appearance.window-frame", "appearance.tab-bar", "appearance.tab-index", "appearance.tab-icon", "appearance.tab-close-buttons", "appearance.tab-menu-button", "tab-rules-override-profile", "appearance.pane-titles", "panes.resize-step", "panes.focus-follows-mouse", "appearance.profile-sidebar", "appearance.profile-sidebar-width", "appearance.tabs-in-fullscreen", "appearance.tab-width", "appearance.tab-bar-position", "appearance.mru-tabs", "appearance.cycle-tabs", "appearance.animations", "terminal.close-window-with-last-tab", "notifications.from-programs", "notifications.command-finished", "notifications.long-command-seconds", "notifications.activity", "notifications.activity-silence-seconds", "appearance.tray", "appearance.software-rendering"]);
+    assert_eq!(keys("Window"), ["appearance.opacity", "appearance.background-blur", "appearance.backdrop", "appearance.density", "appearance.window-frame", "appearance.tab-bar", "appearance.tab-index", "appearance.tab-icon", "appearance.tab-close-buttons", "appearance.tab-menu-button", "tab-rules-override-profile", "appearance.pane-titles", "panes.resize-step", "window.resize-overlay", "window.remember-geometry", "window.columns", "window.rows", "window.start-state", "power.keep-awake-commands", "panes.focus-follows-mouse", "appearance.profile-sidebar", "appearance.profile-sidebar-width", "appearance.tabs-in-fullscreen", "appearance.tab-width", "appearance.tab-bar-position", "appearance.mru-tabs", "appearance.cycle-tabs", "appearance.animations", "terminal.close-window-with-last-tab", "notifications.from-programs", "notifications.command-finished", "notifications.long-command-seconds", "notifications.activity", "notifications.activity-silence-seconds", "appearance.tray", "appearance.software-rendering"]);
     assert!(SETTINGS.iter().any(|s| s.key == "appearance.software-rendering" && s.restart));
     for key in ["terminal.font", "terminal.font-size", "terminal.line-padding", "terminal.padding-top", "terminal.padding-bottom", "terminal.padding-right", "terminal.padding-left", "terminal.cursor", "terminal.cursor-blink", "terminal.fallback-font", "appearance.ui-font"] {
         assert!(keys(APPEARANCE).contains(&key));
@@ -438,14 +438,13 @@ fn application_page_opens_the_notes_and_checks_for_updates_in_place() {
     let keys: Vec<_> = page.shown.iter().map(|&i| SETTINGS[i].key).collect();
     assert_eq!(keys[..4], APPLICATION_ACTIONS);
     assert_eq!(keys[4], "appearance.language");
-    assert_eq!(keys[keys.len() - ACCESSIBILITY_SETTINGS.len()..], ACCESSIBILITY_SETTINGS);
+    assert!(!keys.contains(&"appearance.animations"));
     let geo = a.settings_geometry().unwrap();
     let about = geo.about.unwrap();
     let link = |n| geo.rows.iter().find(|row| row.kind == RowKind::Item(n)).unwrap().control;
     assert!(link(0).x >= about.x && link(0).right() <= about.right());
     assert!(link(1).x >= about.right());
     assert!(geo.rows.iter().any(|row| row.kind == RowKind::Section(APPLICATION_SETTINGS)));
-    assert!(geo.rows.iter().any(|row| row.kind == RowKind::Section(ACCESSIBILITY)));
     for (n, prefix) in [(1, "https://github.com/brano-san/Aster/issues/new?body="), (2, "https://github.com/brano-san/Aster")] {
         let r = link(n);
         a.settings_click(r.x + 8.0, r.y + 8.0);
@@ -514,6 +513,7 @@ fn autostart_is_off_by_default_and_can_be_toggled_from_application_settings() {
 fn applications_menu_shows_only_the_available_launcher_action() {
     let mut a = app();
     a.run(Action::Settings);
+    a.settings.as_mut().unwrap().os = Os::Linux;
     let launcher_action = |app: &App| app.settings.as_ref().unwrap().shown.iter().position(|&i| {
         matches!(SETTINGS[i].control, Control::Run { action: Action::ApplicationsMenu(_), .. })
     });
@@ -576,8 +576,7 @@ fn the_query_filters_by_every_word_across_label_hint_and_section() {
         page.profiles_advanced = false;
         for (k, name) in PAGES.iter().enumerate() {
             page.show_page(k);
-            assert!(page.shown.iter().all(|&i| page.section(i) == *name
-                || *name == SYSTEM && SETTINGS.get(i).is_some_and(|setting| ACCESSIBILITY_SETTINGS.contains(&setting.key))), "{name} shows only its own items");
+            assert!(page.shown.iter().all(|&i| page.section(i) == *name), "{name} shows only its own items");
             listed.extend(page.shown.iter().copied().filter(|&i| i < SETTINGS.len()));
             if *name == PROFILES {
                 page.profiles_advanced = true;
@@ -589,7 +588,9 @@ fn the_query_filters_by_every_word_across_label_hint_and_section() {
             }
         }
     }
-    let tab_settings: Vec<_> = SETTINGS.iter().enumerate().filter(|(i, _)| !listed.contains(i)).map(|(_, setting)| setting.key).collect();
+    let supported = |s: &Setting| s.supported(page.os, cfg!(windows));
+    let tab_settings: Vec<_> = SETTINGS.iter().enumerate().filter(|(i, s)| supported(s) && !listed.contains(i)).map(|(_, setting)| setting.key).collect();
+    let count = SETTINGS.iter().filter(|s| supported(s)).count();
     assert_eq!(tab_settings, ["extensions.index-url", "appearance.color-scheme", "appearance.light-color-scheme"]);
     for key in tab_settings {
         page.show_page(0);
@@ -599,7 +600,7 @@ fn the_query_filters_by_every_word_across_label_hint_and_section() {
         assert!(page.shown.contains(&index), "{key} is reachable via settings search");
         listed.insert(index);
     }
-    assert_eq!(listed.len(), SETTINGS.len(), "every setting is on some page");
+    assert_eq!(listed.len(), count, "every supported setting is on some page");
     page.query = "dock top".into();
     page.refilter();
     let keys: Vec<_> = page.shown.iter().map(|&i| SETTINGS[i].key).collect();
@@ -888,6 +889,9 @@ fn the_settings_shortcut_itself_can_be_captured() {
 
 fn select_profile(a: &mut App, name: &str) {
     a.run(Action::Settings);
+    if a.settings.as_ref().unwrap().profiles.iter().any(|p| p.name == name && p.hidden) {
+        a.settings.as_mut().unwrap().show_hidden_profiles = true;
+    }
     a.settings.as_mut().unwrap().show_page(PAGES.iter().position(|p| *p == PROFILES).unwrap());
     let page = a.settings.as_ref().unwrap();
     let at = page.shown.iter().position(|&i| match page.profile_at(i) {
@@ -1878,7 +1882,7 @@ fn profile_advanced_tab_holds_picker_settings_and_type_defaults() {
     let keys: Vec<_> = page.shown.iter().filter_map(|&i| SETTINGS.get(i).map(|s| s.key)).collect();
     assert_eq!(keys, ["terminal.recent-profiles", "builtin-profiles.show", "builtin-profiles.shells",
         #[cfg(windows)] "builtin-profiles.wsl", #[cfg(windows)] "builtin-profiles.vs-dev-prompt",
-        "builtin-profiles.serial-ports", "builtin-profiles.ssh-config", "builtin-profiles.ssh-profiles-file",
+        "builtin-profiles.serial-ports", "builtin-profiles.containers", "builtin-profiles.ssh-config", "builtin-profiles.ssh-profiles-file",
         "builtin-profiles.profile-files", "builtin-profiles.extensions", "picker.quick-connect"]);
     assert!(page.shown.iter().any(|&i| page.tree_at(i).is_some_and(|row| row.kind == TreeKind::Defaults("ssh"))));
     assert!(page.shown.iter().all(|&i| page.profile_at(i).is_none()));
@@ -1964,4 +1968,178 @@ fn section_values_match_the_whole_config_for_every_setting() {
     for key in ["terminal", "profiles", "hotkeys", "missing.key", "terminal.missing"] {
         assert_eq!(values.get(key).map(std::borrow::Cow::into_owned), whole(key), "{key}");
     }
+}
+
+#[test]
+fn unavailable_light_scheme_selects_the_effective_palette_even_in_search() {
+    let mut a = app();
+    let mut config = a.config().clone();
+    config.appearance.color_scheme_mode = crate::config::SchemeMode::Light;
+    config.appearance.light_color_scheme = "Old Dawn".to_owned();
+    a.set_config(config);
+    a.run(Action::Settings);
+    a.show_settings_page(PAGES.iter().position(|&p| p == COLORS).unwrap());
+    for query in ["", "Old Dawn"] {
+        typed(&mut a, query);
+        let page = a.settings.as_ref().unwrap();
+        assert_eq!(page.current_item().and_then(|i| page.scheme_at(i)).map(|r| r.name.as_str()), Some("Aster Light"));
+    }
+    assert_eq!(a.config().appearance.light_color_scheme, "Old Dawn");
+}
+
+#[test]
+fn scheme_search_keeps_the_current_scheme_after_matches_once() {
+    let mut a = app();
+    a.run(Action::Settings);
+    a.show_settings_page(PAGES.iter().position(|&p| p == COLORS).unwrap());
+    typed(&mut a, "Aster Light");
+    let page = a.settings.as_ref().unwrap();
+    let names: Vec<_> = page.shown.iter().filter_map(|&i| page.scheme_at(i)).map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["Aster Light", "Aster Dark"]);
+}
+
+#[test]
+fn every_setting_key_has_one_row_and_one_page() {
+    let mut keys = std::collections::BTreeSet::new();
+    for row in SETTINGS {
+        assert!(keys.insert(row.key), "duplicate key {}", row.key);
+        assert_eq!(PAGES.iter().filter(|&&section| section == row.section).count(), 1, "{}", row.key);
+    }
+    let mut page = SettingsPage::new();
+    let mut visible = std::collections::BTreeSet::new();
+    for (index, section) in PAGES.iter().enumerate() {
+        page.show_page(index);
+        for row in page.shown.iter().filter_map(|&item| SETTINGS.get(item)) {
+            assert_eq!(row.section, *section, "wrong page for {}", row.key);
+            assert!(visible.insert(row.key), "repeated row {}", row.key);
+        }
+    }
+}
+
+#[test]
+fn hints_have_no_operating_system_caveats() {
+    for s in SETTINGS {
+        for word in ["Windows", "Wayland", "Linux", "X11"] {
+            assert!(!s.hint.contains(word), "{}: {}", s.key, s.hint);
+        }
+    }
+}
+
+#[test]
+fn platform_settings_filter_page_and_search_together() {
+    let mut page = SettingsPage::new();
+    for (os, tray) in [(Os::Windows, true), (Os::Windows, false), (Os::Linux, false)] {
+        page.os = os;
+        page.tray_supported = Some(tray);
+        for (key, available) in [("terminal.bundled-console", os == Os::Windows), ("appearance.backdrop", os == Os::Windows), ("system.url-scheme", true), ("appearance.tray", tray)] {
+            let index = SETTINGS.iter().position(|row| row.key == key).unwrap();
+            page.show_page(PAGES.iter().position(|&section| section == SETTINGS[index].section).unwrap());
+            assert_eq!(page.shown.contains(&index), available, "{key}");
+            page.query = key.into();
+            page.refilter();
+            assert_eq!(page.shown.contains(&index), available, "{key}");
+        }
+    }
+}
+
+#[test]
+fn local_display_is_searchable_only_on_linux() {
+    for os in [Os::Windows, Os::Linux] {
+        let mut page = SettingsPage { os, ..Default::default() };
+        page.show_page(PAGES.iter().position(|&section| section == SSH).unwrap());
+        for query in ["", "ssh.x11-display"] {
+            page.query = query.into();
+            page.refilter();
+            assert_eq!(page.shown.iter().filter_map(|&i| SETTINGS.get(i)).any(|s| s.key == "ssh.x11-display"), os == Os::Linux);
+        }
+    }
+}
+
+#[test]
+fn setting_details_follow_the_same_row_only_after_a_long_hover() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut tip = SettingTip::default();
+    let links = SETTINGS.iter().position(|s| s.key == "system.url-scheme");
+    assert!(SETTINGS.iter().filter(|s| s.details.is_some()).count() >= 30);
+    assert_eq!(tip.track(links, now), None);
+    assert_eq!(tip.track(links, now + Duration::from_secs(1)), None);
+    assert!(!tip.reveal(now + Duration::from_millis(1199)));
+    let later = now + Duration::from_millis(1200);
+    assert!(tip.reveal(later));
+    assert!(tip.track(links, later).unwrap().contains("aster://"));
+    assert_eq!(tip.track(None, later), None);
+    assert_eq!(tip.track(links, later), None);
+}
+
+#[test]
+fn shortcut_chips_align_right_and_center_in_the_card() {
+    for s in [1.0, 1.5, 2.0] {
+        let row = ShortcutLayout::new(700.0 * s, s, vec!["Ctrl-C".into(), "Ctrl-Insert".into()], "copy", |text| text.len() as f32 * 7.0 * s);
+        assert_eq!(row.chips[1].1.right(), 686.0 * s);
+        for (_, chip) in row.chips {
+            assert!((chip.y + chip.h * 0.5 - row.height * 0.5).abs() <= 0.5);
+            assert!(chip.x > row.label_width + 14.0 * s);
+        }
+    }
+}
+
+#[test]
+fn settings_icons_are_distinct_within_each_page() {
+    let mut seen = std::collections::BTreeMap::new();
+    for row in SETTINGS {
+        let icon = setting_icon(row);
+        assert_eq!(icon.chars().count(), 1, "{}", row.key);
+        assert_ne!(icon, "\u{E713}", "{}", row.key);
+        assert_eq!(seen.insert((row.section, icon), row.key), None, "{}", row.key);
+    }
+}
+
+#[test]
+fn profile_visibility_menu_persists_custom_and_detected_rows_below_the_filter() {
+    let mut a = app();
+    let mut config = a.config().clone();
+    config.profiles.push(Profile { id: "custom:mine".into(), name: "Mine".into(), command: "shell".into(), ..Default::default() });
+    a.set_config(config);
+    a.set_viewport(1100, 900, 1.0);
+    a.chrome = a.tab_chrome();
+    a.open_profile_settings();
+    let geo = a.settings_geometry().unwrap();
+    let filter = geo.show_hidden.unwrap();
+    assert_eq!(filter.x, geo.list.x);
+    assert!(filter.y >= geo.profile_tabs.unwrap()[0].bottom() && filter.bottom() <= geo.list.y);
+    for name in ["Mine", "Beta"] {
+        let find = |app: &App| {
+            let page = app.settings.as_ref().unwrap();
+            page.shown.iter().position(|&i| page.profile_at(i).is_some_and(|p| p.name == name))
+        };
+        for hide in [true, false] {
+            let i = find(&a).unwrap();
+            let rect = a.settings_geometry().unwrap().rows.iter().find(|r| r.kind == RowKind::Item(i)).unwrap().rect;
+            assert!(a.open_profile_visibility_menu(rect.x + 15.0, rect.y + 10.0));
+            a.menu_key(Key::Home);
+            a.menu_key(Key::Enter);
+            let config = saved(&mut a).unwrap();
+            assert_eq!(config.profile_hidden(&a.find_profile(name).unwrap()), hide);
+            assert_eq!(find(&a).is_none(), hide);
+            a.toggle_hidden_profile_filter();
+            assert!(find(&a).is_some());
+        }
+    }
+}
+
+#[test]
+fn clearing_settings_search_keeps_the_field_ready_for_typing() {
+    let mut a = app();
+    a.chrome = a.tab_chrome();
+    a.open_settings();
+    typed(&mut a, "scrollback");
+    let geo = a.settings_geometry().unwrap();
+    assert!(geo.field.contains(geo.clear.x, geo.clear.y));
+    assert!(geo.clear.right() < geo.field.right());
+    a.settings_click(geo.clear.x + 3.0, geo.clear.y + 3.0);
+    let page = a.settings.as_ref().unwrap();
+    assert!(page.query.is_empty() && !page.editing() && page.shown.len() > 1);
+    typed(&mut a, "opacity");
+    assert_eq!(a.settings.as_ref().unwrap().query, "opacity");
 }

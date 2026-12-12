@@ -134,6 +134,7 @@ fn query_at(endpoint: &str, message: &str) -> io::Result<String> {
     };
     let process = pipe_process(&pipe, PROCESS_QUERY_LIMITED_INFORMATION, false)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
     if !owner.matches(&pipe, HANDLE(process.as_raw_handle()))? { return Err(io::Error::from(io::ErrorKind::PermissionDenied)); }
+    allow_foreground(&pipe);
     let mut pipe = PipeIo::timed(pipe, 30_000)?;
     wire::write_request(&mut pipe, message)?;
     pipe.set_timeout(wire::CLIENT_READ_TIMEOUT);
