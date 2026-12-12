@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io;
 use aster_platform::instance::{self as wire, Query};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -91,9 +91,10 @@ pub fn query(message: &str) -> io::Result<String> {
 
 fn deliver(mut stream: UnixStream, message: &str, check: impl FnOnce(&UnixStream) -> io::Result<()>) -> io::Result<()> {
     check(&stream)?;
-    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
-    stream.write_all(message.as_bytes())?;
-    stream.flush()
+    let limit = Some(std::time::Duration::from_secs(2));
+    stream.set_read_timeout(limit)?;
+    stream.set_write_timeout(limit)?;
+    wire::forward(&mut stream, message)
 }
 
 pub fn send(message: &str) -> bool {

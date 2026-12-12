@@ -44,6 +44,19 @@ fn rejected_peer_receives_no_launch_data() {
 }
 
 #[test]
+fn a_launch_is_not_delivered_until_the_instance_acknowledges_it() {
+    use std::io::Read;
+    let (a, mut b) = UnixStream::pair().unwrap();
+    let peer = std::thread::spawn(move || {
+        let mut frame = [0; 12];
+        b.read_exact(&mut frame).unwrap();
+        frame
+    });
+    assert!(deliver(a, "payload", |_| Ok(())).is_err());
+    assert_eq!(&peer.join().unwrap()[5..], b"payload");
+}
+
+#[test]
 fn an_existing_listener_cannot_be_replaced_during_startup() {
     let path = std::env::temp_dir().join(format!("aster-election-{}", std::process::id()));
     let first = bind_listener(&path).unwrap();
