@@ -264,8 +264,11 @@ impl DrawList {
     }
 
     pub fn polyline(&mut self, points: &[(f32, f32)], stroke: f32, color: Color) {
-        for (&from, &to) in points.iter().zip(&points[1..]) {
+        if !stroke.is_finite() || stroke <= 0.0 { return; }
+        for (&from, &to) in points.iter().zip(points.iter().skip(1)) {
+            if ![from.0, from.1, to.0, to.1].into_iter().all(f32::is_finite) { continue; }
             let steps = ((to.0 - from.0).hypot(to.1 - from.1) / (stroke * 0.5)).ceil().max(1.0) as usize;
+            if steps > 65536 { continue; }
             for k in 0..=steps {
                 let t = k as f32 / steps as f32;
                 let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);

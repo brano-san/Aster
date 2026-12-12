@@ -58,7 +58,10 @@ impl HandlerWithMarks<'_> {
         self.marks.printed_input(self.term, c);
         self.term.input(c);
         if self.detect_progress && !alt && !self.marks.prompt_open { self.progress.input(self.term, c); }
-        if self.private {
+        if self.private && c.width() == Some(0) {
+            let at = crate::graphemes::Clusters::previous(self.term).unwrap_or(self.term.grid().cursor.point);
+            self.term.grid_mut()[at].flags.insert(crate::protected_output::PRIVATE);
+        } else if self.private {
             let grid = self.term.grid_mut();
             let point = grid.cursor.point;
             let end = point.column.0 + usize::from(grid.cursor.input_needs_wrap);
@@ -116,6 +119,8 @@ impl HandlerWithMarks<'_> {
     pub(crate) fn defer_command_mark(&mut self, mark: CommandMark, notify: bool, cwd: Option<&str>) -> Vec<u8> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if self.deferred.0.len() >= 1024 { return Vec::new(); }
+        let cwd = cwd.filter(|s| matches!(mark, CommandMark::Output(None)) && s.len() <= 4096);
         self.deferred.0.push_back((id, mark, notify, cwd.map(str::to_owned)));
         format!("\x1b]2;{DEFERRED_TITLE}{id}\x07").into_bytes()
     }
@@ -206,7 +211,6 @@ impl Handler for HandlerWithMarks<'_> {
 
     fn input(&mut self, c: char) {
         use crate::graphemes::{Clusters, Input};
-        if !self.clusters.enabled() { self.input_cell(c); return; }
         match self.clusters.input(self.term, c) {
             Input::Discard => {}
             Input::Extend(point, width) => {
@@ -232,7 +236,7 @@ impl Handler for HandlerWithMarks<'_> {
             }
             Input::Base => {
                 self.input_cell(c);
-                self.clusters.start(self.term);
+                if self.clusters.enabled() { self.clusters.start(self.term); }
             }
         }
     }
@@ -392,6 +396,7 @@ impl Handler for HandlerWithMarks<'_> {
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.term.set_private_mode(mode);
         if alt != self.term.mode().contains(TermMode::ALT_SCREEN) {
+            if let Some((epoch, _)) = self.history_coordinates { *epoch = epoch.wrapping_add(1); }
             self.progress.clear_detected();
             if let Some(search) = &mut self.search { search.reset_index(); }
             if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
@@ -406,6 +411,7 @@ impl Handler for HandlerWithMarks<'_> {
         if let Some(trace) = &mut self.inspection { trace.event(format!("reset {mode:?}")); }
         self.term.unset_private_mode(mode);
         if old_alt && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            if let Some((epoch, _)) = self.history_coordinates { *epoch = epoch.wrapping_add(1); }
             if let Some(search) = &mut self.search { search.reset_index(); }
             self.graphics.clear(true);
             *self.rewind = Default::default();
@@ -423,6 +429,14 @@ impl Handler for HandlerWithMarks<'_> {
     fn unset_mode(&mut self, mode: Mode) {
         if let Some(trace) = &mut self.inspection { trace.event(format!("reset {mode:?}")); }
         self.term.unset_mode(mode);
+    }
+
+    fn text_area_size_pixels(&mut self) {
+        if self.listener.replaying.load(Ordering::Relaxed) { return; }
+        let cell = self.listener.cell.load(Ordering::Relaxed);
+        let width = self.term.columns() as u64 * u64::from(cell >> 16);
+        let height = self.term.screen_lines() as u64 * u64::from(cell & 65535);
+        (self.listener.sink)(VtEvent::Write(format!("\x1b[4;{height};{width}t").into_bytes()));
     }
 
     fn identify_terminal(&mut self, intermediate: Option<char>) {
@@ -476,6 +490,18 @@ impl Handler for HandlerWithMarks<'_> {
         self.term.move_forward(count);
         self.marks.horizontal_jump(self.term, from);
     }
+    fn move_backward_tabs(&mut self, count: u16) {
+        for _ in 0..count {
+            let from = self.term.grid().cursor.point.column;
+            if from.0 == 0 { break; }
+            self.term.move_backward_tabs(1);
+            if self.term.grid().cursor.point.column == from {
+                self.term.goto_col(0);
+                break;
+            }
+        }
+    }
+
     fn backspace(&mut self) {
         self.term.backspace();
         self.marks.backspaced(self.term);
@@ -498,7 +524,15 @@ impl Handler for HandlerWithMarks<'_> {
     fn delete_chars(&mut self, count: usize) {
         let line = self.term.grid().cursor.point.line;
         self.marks.erase_input_rows(self.term, line, line);
-        self.term.delete_chars(count);
+        let cursor = self.term.grid().cursor.point;
+        self.term.delete_chars(count.min(self.term.columns() - cursor.column.0));
+        let row = &mut self.term.grid_mut()[line];
+        if row[cursor.column].flags.contains(crate::Flags::WIDE_CHAR_SPACER) {
+            row[cursor.column] = Default::default();
+        }
+        if cursor.column.0 > 0 && row[cursor.column - 1].flags.contains(crate::Flags::WIDE_CHAR) {
+            row[cursor.column - 1] = Default::default();
+        }
         self.marks.trim_input(self.term, false);
     }
     fn goto_line(&mut self, line: i32) { self.observe_line(true); self.term.goto_line(line); }
@@ -517,7 +551,6 @@ impl Handler for HandlerWithMarks<'_> {
         move_backward(count: usize);
         substitute();
         set_horizontal_tabstop();
-        move_backward_tabs(count: u16);
         move_forward_tabs(count: u16);
         save_cursor_position();
         clear_tabs(mode: TabulationClearMode);
@@ -532,7 +565,6 @@ impl Handler for HandlerWithMarks<'_> {
         decaln();
         push_title();
         pop_title();
-        text_area_size_pixels();
         text_area_size_chars();
         set_hyperlink(link: Option<Hyperlink>);
         set_mouse_cursor_icon(icon: CursorIcon);

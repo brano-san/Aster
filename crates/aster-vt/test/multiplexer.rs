@@ -63,3 +63,28 @@ fn listing_markers_correlate_empty_failed_and_incomplete_replies() {
     assert_eq!(events(b"%begin 1\nASTER-LIST 7\n%error 1\n%begin 2\n%end 2\n"), [Event::ListEnd(Some(7),false),Event::ListEnd(None,true)]);
     assert_eq!(events(b"%begin 1\nASTER:7 @1 abcd,80x24,0,0,1 live\nASTER:7 @2 bad ignored\n%end 1\n"), [Event::Listed(7,1,Layout::Pane(1),"live".into()),Event::ListEnd(Some(7),false)]);
 }
+
+#[test]
+fn cursor_flood_and_incomplete_capture_do_not_escape_response_bounds() {
+    let mut r = Reader::default();
+    let mut events = Vec::new();
+    r.feed(b"%begin 1\n", |_| {});
+    for _ in 0..2050 { r.feed(b"ASTER-CURSOR %2 3 4\n", |_| {}); }
+    assert!(r.block.as_ref().unwrap().1.len() <= 2048);
+    r.feed(b"%error 1\n%begin 2\n%end 2\n", |e| events.push(e));
+    assert_eq!(events.last(), Some(&Event::ListEnd(None,true)));
+    r.feed(b"%begin 3\nASTER-CAPTURE %1\n%end 3\n%begin 4\n", |_| {});
+    r.feed(&vec![b'a';4*1024*1024], |_| {});
+    r.feed(b"\n%end 4\n", |e| events.push(e));
+    assert!(!events.iter().any(|e| matches!(e, Event::Output(..))));
+}
+
+#[test]
+fn successful_end_does_not_publish_overflowed_cursor_prefix() {
+    let mut r = Reader::default();
+    let mut events = Vec::new();
+    r.feed(b"%begin 1\n", |_| {});
+    for _ in 0..2049 { r.feed(b"ASTER-CURSOR %2 3 4\n", |_| {}); }
+    r.feed(b"%end 1\n%begin 2\n%end 2\n", |e| events.push(e));
+    assert_eq!(events, [Event::ListEnd(None,false),Event::ListEnd(None,true)]);
+}

@@ -96,6 +96,7 @@ pub(crate) struct Reader {
     overflow: bool,
     next_list: Option<u64>,
     incomplete: bool,
+    block_overflow: bool,
     block: Option<(String, Vec<Event>)>,
     capture_next: Option<u32>,
     marker: Option<u32>,
@@ -114,7 +115,7 @@ impl Reader {
             start += 1;
             let mut line = std::mem::take(&mut self.line);
             if line.last() == Some(&b'\r') { line.pop(); }
-            if self.overflow && self.block.is_some() { self.incomplete = true; }
+            if self.overflow && self.block.is_some() { self.block_overflow = true; }
             let exit = !self.overflow && self.message(&line,&mut emit);
             line.clear();
             self.line = line;
@@ -129,26 +130,29 @@ impl Reader {
             let end = line.strip_prefix(b"%end ").is_some_and(|s| s == key.as_bytes());
             if end || line.strip_prefix(b"%error ").is_some_and(|s| s == key.as_bytes()) {
                 let (_,events) = self.block.take().unwrap();
-                let complete = end && !std::mem::take(&mut self.incomplete);
+                let overflow = std::mem::take(&mut self.block_overflow);
+                let complete = !std::mem::take(&mut self.incomplete) && end && !overflow;
                 let captured = self.capture.is_some();
-                if let Some((pane,bytes,_)) = self.capture.take() { if end { emit(Event::Output(pane,bytes)); } }
-                self.capture_next = self.marker.take().filter(|_| end);
+                if let Some((pane,bytes,_)) = self.capture.take() { if complete { emit(Event::Output(pane,bytes)); } }
+                self.capture_next = self.marker.take().filter(|_| complete);
                 let listed = events.iter().find_map(|e| if let Event::Listed(n, ..) = e { Some(*n) } else { None });
                 let marker = events.iter().find_map(|e| if let Event::ListEnd(Some(n), false) = e { Some(*n) } else { None });
                 let token = self.next_list.take().or(listed).or(marker);
-                if let Some(marker) = marker.filter(|_| end) {
+                if let Some(marker) = marker.filter(|_| complete) {
                     self.next_list = Some(marker);
                     emit(Event::ListStart(marker));
                 } else {
                     let events_empty = events.is_empty() && self.capture_next.is_none();
-                    if end { for event in events { emit(event); } }
-                    if token.is_some() || !end || events_empty && !captured { emit(Event::ListEnd(token,complete)); }
+                    if end && !overflow { for event in events { emit(event); } }
+                    if token.is_some() || !end || overflow || events_empty && !captured { emit(Event::ListEnd(token,complete)); }
                 }
             } else if let Some((_,bytes,first)) = self.capture.as_mut() {
                 if bytes.len().saturating_add(line.len()+2) <= 4*1024*1024 {
                     if !std::mem::replace(first,false) { bytes.extend_from_slice(b"\r\n"); }
                     bytes.extend_from_slice(line);
-                }
+                } else { self.block_overflow = true; }
+            } else if pending.len() >= 2048 {
+                self.block_overflow = true;
             } else if let Some(token) = line.strip_prefix(b"ASTER-LIST ").and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| s.parse().ok()) {
                 pending.push(Event::ListEnd(Some(token),false));
             } else if let Some(pane) = line.strip_prefix(b"ASTER-CAPTURE ").and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| id(s,'%')) {
@@ -159,7 +163,7 @@ impl Reader {
                     pending.push(Event::Output(pane,format!("\x1b[{};{}H",u32::from(y)+1,u32::from(x)+1).into_bytes()));
                 }
             } else {
-                let listed = (pending.len() < 2048 && line.len() <= 65536).then_some(line)
+                let listed = (line.len() <= 65536).then_some(line)
                     .and_then(|b| b.strip_prefix(b"ASTER:")).and_then(|b| std::str::from_utf8(b).ok()).and_then(|result| {
                         let mut words = result.splitn(4,' ');
                         Some(Event::Listed(words.next()?.parse().ok()?,id(words.next()?,'@')?,layout(words.next()?)?,words.next().unwrap_or("").chars().take(256).collect()))

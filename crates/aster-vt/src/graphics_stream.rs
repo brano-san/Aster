@@ -8,6 +8,7 @@ pub(crate) enum Part<'a> { Text(&'a [u8]), Image(Kind, &'a [u8], Vec<u8>), Query
 
 #[derive(Default)]
 pub(crate) struct Stream {
+    pub(crate) replaying: bool,
     prefix: Vec<u8>,
     control: Option<crate::multiplexer::Reader>,
     image: Option<Kind>,
@@ -17,9 +18,26 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+    pub(crate) fn finish_replay(&mut self) {
+        self.prefix.clear();
+        if self.image.is_some() {
+            self.dropped = true;
+            self.data = Vec::new();
+        }
+        self.replaying = false;
+    }
+
     pub(crate) fn next_image_boundary(&self, bytes: &[u8]) -> usize {
         if self.image.is_none() && self.prefix.is_empty() && !bytes.contains(&ESC) { return bytes.len(); }
         bytes.iter().enumerate().find(|&(i, &b)| b == 7 || b == b'\\' && (i == 0 && self.escaped || i > 0 && bytes[i - 1] == ESC)).map_or(bytes.len(), |(i, _)| i + 1)
+    }
+
+    pub(crate) fn osc_prefix(&self) -> u8 {
+        match self.prefix.as_slice() {
+            b"\x1b" => 1,
+            b"\x1b]" => 2,
+            _ => 0,
+        }
     }
 
     pub(crate) fn in_control_mode(&self) -> bool { self.control.is_some() }

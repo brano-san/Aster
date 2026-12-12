@@ -13,3 +13,21 @@ fn hyperlink_lookup_returns_the_id_and_visible_parts_of_a_wrapped_link() {
         assert!(t.hyperlink_at(row, col).is_none());
     }
 }
+
+#[test]
+fn full_history_uses_exact_scroll_distance_and_rejects_replaced_middle() {
+    let mut t = Terminal::new(Size::new(4, 4), crate::Options { scrollback: 80, ..Default::default() }, Arc::new(|_| {}));
+    for _ in 0..90 { t.feed(b"x\r\n"); }
+    t.feed(b"abcdefghi");
+    let mut regex = crate::search::compile("abcdefghi", Default::default()).unwrap();
+    let hits = t.buffer_matches(&mut regex, -80, 3, 1, None);
+    assert_eq!(hits.len(), 1);
+    let mut changed = t.blank_for_replay(t.size());
+    changed.feed(b"abcdefghi");
+    let earlier = changed.buffer_matches(&mut regex, 0, 3, 1, None);
+    changed.feed(b"\x1b[2;1HX");
+    assert!(!changed.reveal_buffer_match(&earlier[0], None));
+    for _ in 0..40 { t.feed(b"\r\nx"); }
+    assert!(t.reveal_buffer_match(&hits[0], None));
+    assert_eq!(t.selection_text().as_deref(), Some("abcdefghi"));
+}

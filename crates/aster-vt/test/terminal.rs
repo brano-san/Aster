@@ -1156,3 +1156,126 @@ fn faint_text_blends_toward_the_resolved_background_after_inverse() {
     assert_eq!(colors(Palette::DARK.with_faint_opacity(0.0))[1].r, 204);
     assert_eq!(colors(Palette::LIGHT.with_faint_opacity(f32::NAN)), colors(Palette::LIGHT));
 }
+
+#[test]
+fn deleting_wide_leader_keeps_prompt_reflow_safe() {
+    let (mut t, _) = term(8, 3);
+    t.feed("\x1b]133;A\x07界x\r\x1b[P".as_bytes());
+    assert!(!t.term.grid()[Line(0)][Column(0)].flags.contains(Flags::WIDE_CHAR_SPACER));
+    t.resize(Size::new(4, 3));
+    assert!(t.screen_text().contains('x'));
+}
+
+#[test]
+fn legacy_combining_input_is_bounded_at_left_edge_and_wide_wrap() {
+    for prefix in ["", "a", "界", "ab界"] {
+        let (mut t, _) = term(4, 2);
+        t.feed(prefix.as_bytes());
+        t.feed("\u{301}".repeat(512).as_bytes());
+        let col = if prefix == "ab界" { 2 } else { 0 };
+        assert_eq!(t.term.grid()[Line(0)][Column(col)].zerowidth().unwrap().len(), 31);
+    }
+}
+
+#[test]
+fn oversized_osc_is_discarded_before_dispatch_and_resynchronizes() {
+    for start in [b"\x1b]2;".as_slice(), b"\x1b\x00]2;"] {
+        let (mut t, events) = term(8, 3);
+        t.feed(start);
+        for _ in 0..32 { t.feed(&[b'a';1024]); }
+        t.feed(b"\x1b\\ok\x1b]2;next\x07");
+        assert_eq!(events.lock().unwrap().len(), 1);
+        assert!(t.screen_text().contains("ok"));
+    }
+    let (mut t, events) = term(8,3);
+    t.feed(b"\x1b]52;c;");
+    t.feed("YWFh".repeat(8192).as_bytes());
+    t.feed(b"\x07");
+    assert!(matches!(events.lock().unwrap().first(), Some(VtEvent::Clipboard(text)) if text.len() == 24576));
+}
+
+#[test]
+fn backward_tabs_stop_at_left_margin_after_all_stops_are_cleared() {
+    let (mut t, _) = term(120, 2);
+    t.feed(b"\x1b[3g\x1b[120G\x1b[65535Zx");
+    assert_eq!(t.term.grid()[Line(0)][Column(0)].c, 'x');
+}
+
+#[test]
+fn replay_cannot_defer_replies_into_live_output() {
+    let (mut t, events) = term(16, 2);
+    t.feed_replay(b"\x1b[?2026hhello\x1b[6n\x1b]52;c;?\x07");
+    t.feed(b"\x1b[?2026l");
+    assert!(events.lock().unwrap().is_empty());
+    assert!(t.screen_text().contains("hello"));
+    t.feed_replay(b"\x1b[6");
+    t.feed(b"n");
+    assert!(events.lock().unwrap().is_empty());
+    t.feed(b"\x1b[6n");
+    assert_eq!(events.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn private_echo_inside_synchronized_output_stays_private() {
+    let (mut t, _) = term(32, 3);
+    t.feed(b"\x1b[?2026h");
+    t.protect_input(b"hidden-value");
+    t.feed_session_output(b"hidden-value\r\n");
+    t.feed(b"\x1b[?2026l");
+    assert!(t.buffer_text().contains("hidden-value"));
+    assert!(!t.saved_tail(3).join("").contains("hidden-value"));
+}
+
+#[test]
+fn pixel_size_report_uses_wide_products_and_current_grid() {
+    let (mut t, events) = term(120, 25);
+    t.set_cell_pixels(800, 16);
+    t.feed(b"\x1b[14t");
+    t.resize(Size::new(80, 30));
+    t.feed(b"\x1b[14t");
+    t.feed_replay(b"\x1b[14t");
+    assert_eq!(*events.lock().unwrap(), [VtEvent::Write(b"\x1b[4;400;96000t".to_vec()), VtEvent::Write(b"\x1b[4;480;64000t".to_vec())]);
+}
+
+#[test]
+fn oversized_command_preserves_status_without_recording_a_prefix() {
+    let (mut t, events) = term(100, 4);
+    t.record_completed_commands(true);
+    t.feed(b"\x1b]133;A\x07\x1b]133;B\x07");
+    t.feed(&vec![b'a';17000]);
+    t.feed(b"\r\n\x1b]133;C\x07out\r\n\x1b]133;D;4\x07");
+    let history = t.command_history();
+    assert_eq!(history[0].status, Some(4));
+    assert!(history[0].command.is_empty());
+    assert!(!events.lock().unwrap().iter().any(|e| matches!(e, VtEvent::CommandRecorded(_))));
+}
+
+#[test]
+fn saved_command_metadata_never_turns_a_long_command_into_a_prefix() {
+    let (mut t, _) = term(100, 4);
+    t.feed(b"\x1b]133;A\x07\x1b]133;B\x07");
+    t.feed(&[b'a';530]);
+    t.feed(b"\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+    let mut next = t.blank_for_replay(t.size());
+    next.feed_saved_output(t.saved_tail(20).join("\r\n").as_bytes());
+    assert!(next.command_history()[0].command.is_empty());
+}
+
+#[test]
+fn oversized_delete_never_clears_the_prefix() {
+    let (mut t, _) = term(8, 2);
+    t.feed(b"abcdefg\x1b[5G\x1b[65535P");
+    assert_eq!(t.screen_text().trim(), "abcd");
+}
+
+#[test]
+fn public_size_fields_cannot_bypass_minimum_grid_dimensions() {
+    let empty = Size { cols: 0, rows: 0 };
+    let mut t = Terminal::new(empty, Options::default(), Arc::new(|_| {}));
+    assert_eq!(t.size(), Size::new(2,1));
+    t.resize(Size::new(8,3));
+    t.archive_limit(1);
+    t.resize(empty);
+    t.feed(b"ok");
+    assert_eq!(t.screen_text().trim(), "ok");
+}

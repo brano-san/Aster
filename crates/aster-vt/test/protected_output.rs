@@ -133,3 +133,18 @@ fn echo_without_newline_retires_on_idle_or_alternate_screen_exit() {
     assert_eq!(filter.filter(b"9lready"),b"ready");
     assert!(filter.retired(Instant::now()));
 }
+
+#[test]
+fn saved_tail_masks_echo_with_and_without_command_marks() {
+    for marked in [false, true] {
+        let mut t = crate::Terminal::new(crate::Size::new(32, 4), Default::default(), std::sync::Arc::new(|_| {}));
+        if marked { t.feed(b"\x1b]133;A\x07\x1b]133;B\x07go\x1b]133;C\x07\r\n"); }
+        t.protect_input(b"hidden-value");
+        t.feed_session_output(b"hidden-value\r\n");
+        if marked { t.feed(b"\x1b]133;D;0\x07"); }
+        assert!(t.buffer_text().contains("hidden-value"));
+        let saved = t.saved_tail(4).join("\n");
+        assert!(!saved.contains("hidden-value"));
+        assert!(saved.contains("<secret>"));
+    }
+}

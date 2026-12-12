@@ -5,6 +5,10 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+const MAX_SOURCES: usize = 1024;
+const MAX_PLACEMENTS: usize = 1024;
+const MAX_VIRTUALS: usize = 256;
+const MAX_ADVANCE: usize = 4096;
 const MIB: usize = 1024 * 1024;
 static NEXT_TEXTURE: AtomicU64 = AtomicU64::new(1 << 59);
 
@@ -35,19 +39,26 @@ struct Screen { placements: Vec<Placement> }
 
 pub(crate) struct Graphics {
     decoder: crate::image_decoder::Decoder,
+    generation: u64,
     screens: [Screen; 2],
     sources: VecDeque<Source>,
-    partial: Option<(HashMap<String,String>, Vec<u8>)>,
+    pub(crate) partial: Option<(HashMap<String,String>, Vec<u8>)>,
     pub(crate) cap: usize,
 }
 
 impl Default for Graphics {
-    fn default() -> Self { Self { decoder: Default::default(), screens: Default::default(), sources: VecDeque::new(), partial: None, cap: 320*MIB } }
+    fn default() -> Self { Self { generation: NEXT_TEXTURE.fetch_add(1,Ordering::Relaxed), decoder: Default::default(), screens: Default::default(), sources: VecDeque::new(), partial: None, cap: 320*MIB } }
 }
 
 impl Graphics {
     fn prune(&mut self) {
-        self.sources.retain(|source| source.id != 0 || self.screens.iter().any(|s| s.placements.iter().any(|p| p.key == source.key)));
+        if self.sources.iter().all(|s| s.id != 0) { return; }
+        let placed = self.placed_keys();
+        self.sources.retain(|source| source.id != 0 || placed.contains(&source.key));
+    }
+
+    fn placed_keys(&self) -> std::collections::HashSet<u64> {
+        self.screens.iter().flat_map(|s| s.placements.iter().map(|p| p.key)).collect()
     }
 
     fn remove(&mut self, key: u64) {
@@ -60,7 +71,12 @@ impl Graphics {
             self.screens.iter().flat_map(|s| &s.placements).map(|p| p.written.capacity() * 8 + std::mem::size_of::<Placement>()).sum::<usize>()
     }
 
+    pub(crate) fn invalidate_decode(&mut self) {
+        self.generation = NEXT_TEXTURE.fetch_add(1,Ordering::Relaxed);
+    }
+
     pub(crate) fn reset(&mut self) {
+        self.invalidate_decode();
         self.screens = Default::default();
         self.sources.clear();
         self.partial = None;
@@ -73,13 +89,14 @@ impl Graphics {
         let screen = &mut self.screens[usize::from(alt)];
         if screen.placements.is_empty() { return; }
         let top = if range.start == 0 && delta < 0 && !alt { -(history as i32) } else { range.start };
+        let old = screen.placements.len();
         screen.placements.retain_mut(|p| {
             if (range.contains(&p.row) || (p.row < 0 && top < 0)) && delta != 0 {
                 p.row += delta;
                 (top..range.end).contains(&p.row)
             } else { true }
         });
-        self.prune();
+        if old != screen.placements.len() { self.prune(); }
     }
 
     pub(crate) fn overwrite(&mut self, alt: bool, row: i32, col: usize, width: usize) {
@@ -123,7 +140,7 @@ impl Graphics {
     }
 
     fn trim(&mut self) {
-        while self.usage() > self.cap {
+        while self.sources.len() > MAX_SOURCES || self.usage() > self.cap {
             let Some(source) = self.sources.front() else { break };
             self.remove(source.key);
         }
@@ -159,6 +176,7 @@ pub(crate) struct ImageJob {
     start: usize,
     point: crate::Point,
     screen: usize,
+    generation: u64,
     saved: bool,
     seq: u64,
 }
@@ -273,20 +291,22 @@ impl Terminal {
     pub fn visible_images(&self) -> impl Iterator<Item=VisibleImage<'_>> {
         let screen = &self.graphics.screens[self.image_screen()];
         let offset = self.display_offset() as i32;
+        let sources: HashMap<_,_> = self.graphics.sources.iter().map(|s| (s.key,s)).collect();
         let mut images: Vec<_> = screen.placements.iter().filter_map(move |p| {
             let row = p.row + offset;
             if row >= self.size.rows as i32 || row + p.cells[1] as i32 <= 0 { return None; }
-            let source = self.graphics.sources.iter().find(|s| s.key == p.key)?;
+            let source = sources.get(&p.key)?;
             Some(VisibleImage { source: source.key, key: source.animation.frame().key, row, column: p.column, pixels: p.pixels, bitmap: &source.animation.frame().bitmap, uv: p.region.uv, z: p.region.z, offset: p.region.offset })
         }).collect();
         if self.graphics.sources.iter().any(|source| !source.virtuals.is_empty()) {
+            let virtuals: HashMap<_,_> = self.graphics.sources.iter().filter(|s| !s.virtuals.is_empty()).map(|s| (s.id,s)).collect();
             let cell = self.cell_px();
             for row in 0..self.size.rows {
                 let mut previous = None;
                 self.visible_row(row, |v| {
                     previous = crate::image_placeholder::decode(v.cell, previous);
                     let Some(tile) = previous else { return };
-                    let Some(source) = self.graphics.sources.iter().find(|source| source.id == tile.id) else { return };
+                    let Some(source) = virtuals.get(&tile.id) else { return };
                     let Some(proto) = source.virtuals.iter().rev().find(|p| tile.placement == 0 || p.placement == tile.placement) else { return };
                     let origin = [tile.col.saturating_mul(cell[0] as usize), tile.row.saturating_mul(cell[1] as usize)];
                     let mut pixels = cell;
@@ -296,7 +316,7 @@ impl Terminal {
                         let start = origin[axis].saturating_sub(proto.region.offset[axis] as usize);
                         offset[axis] = (proto.region.offset[axis] as usize).saturating_sub(origin[axis]) as u32;
                         let available = (proto.pixels[axis] as usize).saturating_sub(start);
-                        pixels[axis] = (cell[axis] - offset[axis]).min(available as u32);
+                        pixels[axis] = cell[axis].saturating_sub(offset[axis]).min(available as u32);
                         if pixels[axis] == 0 { return; }
                         let step = (uv[axis+2] - uv[axis]) / proto.pixels[axis] as f32;
                         uv[axis] += step * start as f32;
@@ -343,7 +363,7 @@ impl Terminal {
         let key = NEXT_TEXTURE.fetch_add(1,Ordering::Relaxed);
         self.graphics.sources.push_back(Source { key, id, animation: crate::image_animation::Animation::new(key, bitmap), virtuals: Vec::new() });
         self.graphics.trim();
-        Some(key)
+        self.graphics.sources.back().filter(|s| s.key == key).map(|s| s.key)
     }
 
     fn place_bitmap(&mut self, key: u64, placement: u32, pixels: [u32;2], cursor: crate::Point, region: Option<Region>) -> Option<[usize;2]> {
@@ -352,13 +372,14 @@ impl Terminal {
         let region = region.unwrap_or(ENTIRE);
         let cells = [pixels[0].saturating_add(region.offset[0]).div_ceil(cell[0]) as usize,pixels[1].saturating_add(region.offset[1]).div_ceil(cell[1]) as usize];
         let count = cells[0].checked_mul(cells[1])?;
-        if count == 0 || count > 4*MIB { return None; }
+        if count == 0 || count > 4*MIB || (!persistent && cells[1] > MAX_ADVANCE) { return None; }
         let i = self.image_screen();
         let screen = &mut self.graphics.screens[i];
         if placement != 0 { screen.placements.retain(|p| p.key != key || p.placement != placement); }
-        screen.placements.push(Placement { region, persistent, key, placement, row: cursor.line.0, column: cursor.column.0, cells, pixels, written: vec![0;count.div_ceil(64)], remaining: count });
+        if screen.placements.len() >= MAX_PLACEMENTS { return None; }
+        screen.placements.push(Placement { region, persistent, key, placement, row: cursor.line.0, column: cursor.column.0, cells, pixels, written: if persistent { Vec::new() } else { vec![0;count.div_ceil(64)] }, remaining: count });
         self.graphics.trim();
-        Some(cells)
+        self.graphics.screens[i].placements.last().filter(|p| p.key == key).map(|_| cells)
     }
 
     fn advance_image(&mut self, rows: usize, column: usize, saved: bool, seq: u64) {
@@ -390,7 +411,8 @@ impl Terminal {
             if let DecodeMode::Pending(job) = job {
                 if let Some((job,result)) = decode(*job) {
                     let mut terminal = shared.lock();
-                    if terminal.graphics.cap > 0 && terminal.image_screen() == job.screen {
+                    if terminal.graphics.cap > 0 && terminal.image_screen() == job.screen
+                        && terminal.graphics.generation == job.generation && terminal.output_seq == job.seq {
                         terminal.finish_image(job,result);
                         terminal.bump();
                     }
@@ -434,7 +456,7 @@ impl Terminal {
         let immediate = matches!(&protocol,Protocol::Apc(f) if matches!(value(f,"a","t"), "p"|"d"|"a"|"c"));
         let file = matches!(&protocol, Protocol::Apc(f) if matches!(value(f, "t", "d"), "f" | "t"));
         let reader = if file && !saved && !self.listener.replaying.load(Ordering::Relaxed) && matches!(self.image_decode,DecodeMode::Defer) { self.image_file_request() } else { None };
-        let job = ImageJob { reader,protocol,data,start,saved,seq,point:self.term.grid().cursor.point,screen:self.image_screen() };
+        let job = ImageJob { generation:self.graphics.generation,reader,protocol,data,start,saved,seq,point:self.term.grid().cursor.point,screen:self.image_screen() };
         if immediate { self.finish_image(job,Err("EINVAL:no payload")); }
         else if matches!(self.image_decode,DecodeMode::Defer) { self.image_decode = DecodeMode::Pending(Box::new(job)); }
         else { let (job,result) = job.decode(&AtomicBool::new(false)); self.finish_image(job,result); }
@@ -477,12 +499,13 @@ impl Terminal {
         let action = value(f,"a","t");
         if action == "d" {
             let mode = value(f,"d","a");
+            let matching: std::collections::HashSet<_> = self.graphics.sources.iter().filter(|s| s.id == id).map(|s| s.key).collect();
             let screen = &mut self.graphics.screens[i];
             let mut keys = std::collections::HashSet::new();
             screen.placements.retain(|p| {
                 let remove = match mode {
                     "a" | "A" => true,
-                    "i" | "I" => self.graphics.sources.iter().any(|s| s.key == p.key && s.id == id) && (placement == 0 || placement == p.placement),
+                    "i" | "I" => matching.contains(&p.key) && (placement == 0 || placement == p.placement),
                     "c" | "C" => (p.row..p.row+p.cells[1] as i32).contains(&point.line.0) && (p.column..p.column+p.cells[0]).contains(&point.column.0),
                     _ => false,
                 };
@@ -495,9 +518,10 @@ impl Terminal {
                 }
             }
             if matches!(mode,"A"|"I"|"C") {
+                let placed = self.graphics.placed_keys();
                 self.graphics.sources.retain(|s| {
                     let delete = mode == "A" || (mode == "I" && s.id == id && placement == 0) || keys.contains(&s.key);
-                    !delete || !s.virtuals.is_empty() || self.graphics.screens.iter().any(|screen| screen.placements.iter().any(|p| p.key == s.key))
+                    !delete || !s.virtuals.is_empty() || placed.contains(&s.key)
                 });
             }
             self.graphics.prune();
@@ -530,9 +554,13 @@ impl Terminal {
             if n(f,"U") == 1 {
                 let src = self.graphics.sources.iter_mut().find(|s| s.key == key).ok_or("ENOENT:image not found")?;
                 src.virtuals.retain(|p| p.placement != placement);
+                if src.virtuals.len() >= MAX_VIRTUALS { return Err("ENOMEM:placement limit"); }
                 src.virtuals.push(Prototype { placement, region, pixels });
                 self.graphics.trim();
-                return Ok(());
+                return self.graphics.sources.iter().any(|s| s.key == key).then_some(()).ok_or("ENOMEM:image limit");
+            }
+            if n(f,"C") != 1 && pixels[1].saturating_add(region.offset[1]).div_ceil(cell[1]) as usize > MAX_ADVANCE {
+                return Err("EINVAL:invalid placement");
             }
             let cells = self.place_bitmap(key,placement,pixels,point,Some(region)).ok_or("EINVAL:invalid placement")?;
             if n(f,"C") != 1 { self.advance_image(cells[1]-1,(point.column.0 + cells[0]).min(self.size.cols-1),saved,seq); }

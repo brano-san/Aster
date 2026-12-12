@@ -44,7 +44,7 @@ pub use osc::{ProgramState, Progress, ProgressState};
 pub use palette::{luminance, Palette};
 pub use search::{SearchOverview, SearchStatus, VisibleMatch};
 
-use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::selection::Selection;
 use alacritty_terminal::term::cell::LineLength;
@@ -102,11 +102,6 @@ impl EventListener for Listener {
                 if self.replaying.load(Ordering::Relaxed) { return; }
                 let Some(color) = self.colors.read().unwrap().get(index) else { return };
                 VtEvent::Write(format(color).into_bytes())
-            }
-            Event::TextAreaSizeRequest(format) => {
-                let packed = self.cell.load(Ordering::Relaxed);
-                let size = WindowSize { num_lines: 0, num_cols: 0, cell_width: (packed >> 16) as u16, cell_height: packed as u16 };
-                VtEvent::Write(format(size).into_bytes())
             }
             _ => return,
         };
@@ -175,6 +170,7 @@ pub struct Terminal {
     clusters: graphemes::Clusters,
     explicit_state: Option<ProgramState>,
     progress_working: bool,
+    envelope: osc::Envelope,
     sniffer: osc::Sniffer,
     notifications: program_notifications::Notifications,
     marks: command_marks::Marks,
@@ -229,9 +225,10 @@ pub struct Cursor {
 
 impl Terminal {
     pub fn new(size: Size, options: Options, sink: Sink) -> Self {
+        let size = Size::new(size.cols, size.rows);
         let cell = Arc::new(AtomicU32::new(0));
         let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default(), colors: Arc::default() };
-        Self { history_coordinates: None, term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
+        Self { history_coordinates: Some((0, 0)), term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
     }
 
     pub fn blank_for_replay(&self, size: Size) -> Self {
@@ -288,6 +285,7 @@ impl Terminal {
         if let Some(monitor) = &mut fresh.matched_lines { monitor.screen_changed(); }
         fresh.search = self.search.take();
         if let Some(found) = fresh.search.as_mut() { found.reset_index(); }
+        fresh.history_coordinates = Some((self.history_coordinates().0.wrapping_add(1), 0));
         *self = fresh;
         if self.graphics_stream.in_control_mode() { (self.listener.sink)(VtEvent::Control(multiplexer::Event::Enter)); }
     }
@@ -310,17 +308,21 @@ impl Terminal {
         grid.cursor.point = point;
         grid.saved_cursor = grid.cursor.clone();
         std::mem::swap(fresh.term.grid_mut(), grid);
+        self.archive.evicted(&fresh.term, fresh.history().saturating_sub(fresh.options.scrollback), self.protected_output.as_deref());
         fresh.term.grid_mut().update_history(fresh.options.scrollback);
         fresh.multiplexer_integration = self.multiplexer_integration;
         fresh.image_file_transfer = self.image_file_transfer;
         fresh.graphics = std::mem::take(&mut self.graphics);
+        fresh.graphics.invalidate_decode();
         fresh.graphics.clear(true);
+        fresh.graphics.retain_history(fresh.history());
         fresh.marks = self.marks.new_session();
         fresh.recording = self.recording.take();
         fresh.marks.retain_history(fresh.history(), fresh.size.rows);
         fresh.cwd = cwd;
         fresh.seq = self.seq.wrapping_add(1);
         fresh.output_seq = self.output_seq;
+        fresh.history_coordinates = Some((self.history_coordinates().0.wrapping_add(1), 0));
         fresh.archive = std::mem::take(&mut self.archive);
         fresh.protected_output = self.protected_output.take();
         fresh.inspection = self.inspection.take();
@@ -493,12 +495,19 @@ impl Terminal {
         if let Some(recording) = &mut self.recording {
             recording.push(fixture::Step::Options { options: options.clone() });
         }
-        self.archive.evicted(&self.term, self.history().saturating_sub(options.scrollback), self.protected_output.as_deref());
+        if options.scrollback < self.options.scrollback {
+            self.search_candidates = None;
+            if let Some(found) = &mut self.search { found.reset_index(); }
+            if self.archive.enabled() {
+                self.with_primary(|t| t.archive.evicted(&t.term, t.history().saturating_sub(options.scrollback), t.protected_output.as_deref()));
+            }
+        }
         self.term.set_options(config(&options));
         let primary_history = if self.mode().contains(TermMode::ALT_SCREEN) { options.scrollback } else { self.history() };
         self.marks.retain_history(primary_history, self.size.rows);
         self.graphics.retain_history(primary_history);
         self.options = options;
+        self.bump();
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -550,6 +559,19 @@ impl Terminal {
     }
 
     fn parse_output(&mut self, bytes: &[u8], saved: bool, output_seq: u64, private: bool) {
+        let replaying = self.listener.replaying.load(Ordering::Relaxed);
+        if self.graphics_stream.replaying && !replaying {
+            self.listener.replaying.store(true, Ordering::Relaxed);
+            self.dispatch_text(&[], true, output_seq, false);
+            self.listener.replaying.store(false, Ordering::Relaxed);
+            self.parser = Processor::new();
+            self.sniffer = Default::default();
+            self.envelope = Default::default();
+            self.deferred_marks = Default::default();
+            self.graphics_stream.finish_replay();
+            self.graphics.partial = None;
+        }
+        self.graphics_stream.replaying = replaying;
         let mut stream = std::mem::take(&mut self.graphics_stream);
         stream.feed(bytes, self.graphics.cap > 0, self.multiplexer_integration, |part| match part {
             graphics_stream::Part::Text(text) => self.parse_text_private(text,saved,output_seq,private),
@@ -565,6 +587,12 @@ impl Terminal {
     }
 
     fn parse_text_private(&mut self, bytes: &[u8], saved: bool, output_seq: u64, private: bool) {
+        let mut envelope = std::mem::take(&mut self.envelope);
+        envelope.feed(bytes, private, |part, protected| self.dispatch_text(part, saved, output_seq, protected));
+        self.envelope = envelope;
+    }
+
+    fn dispatch_text(&mut self, bytes: &[u8], saved: bool, output_seq: u64, private: bool) {
         let cwd = &mut self.cwd;
         let cwd_reported = &mut self.cwd_reported;
         let notify = !self.listener.replaying.load(Ordering::Relaxed);
@@ -655,6 +683,7 @@ impl Terminal {
             }
         });
         parser.advance(&mut handler, &bytes[consumed..]);
+        if (bytes.is_empty() || private) && parser.sync_bytes_count() != 0 { parser.stop_sync(&mut handler); }
         handler.progress.finish_chunk(handler.term);
         handler.observe_line(false);
 
@@ -722,8 +751,10 @@ impl Terminal {
     }
 
     fn resize_inner(&mut self, size: Size, redraw_prompt: bool) {
+        let size = Size::new(size.cols, size.rows);
         self.search_candidates = None;
         if size != self.size {
+            self.graphics.invalidate_decode();
             self.clusters.last = None;
             if let Some((epoch, _)) = &mut self.history_coordinates { *epoch += 1; }
             if let Some(trace) = &mut self.inspection { trace.event(format!("resize {} × {}", size.cols, size.rows)); }
@@ -731,26 +762,32 @@ impl Terminal {
                 recording.push(fixture::Step::Resize { size, redraw_prompt });
             }
             if redraw_prompt { self.marks.clear_prompt_before_resize(&mut self.term); }
-            let archive_resize = self.archive.enabled() && !self.mode().contains(TermMode::ALT_SCREEN);
-            if archive_resize {
-                let bound = (self.history() + self.size.rows).saturating_mul(self.size.cols.div_ceil(size.cols) + 1);
-                self.term.grid_mut().update_history(bound.max(self.options.scrollback));
+            if self.archive.enabled() && self.mode().contains(TermMode::ALT_SCREEN) {
+                self.with_primary(|t| t.resize_grid(size));
+            } else {
+                self.resize_grid(size);
             }
-            self.graphics.anchor_resize(&mut self.marks);
-            self.size = size;
-            self.marks.resize(&mut self.term, size, self.selection_from_buffer_match);
-            if archive_resize {
-                self.archive.evicted(&self.term, self.history().saturating_sub(self.options.scrollback), self.protected_output.as_deref());
-                self.term.grid_mut().update_history(self.options.scrollback);
-                self.marks.retain_history(self.history(), size.rows);
-            }
-            self.graphics.finish_resize(&mut self.marks,size.rows);
             self.scroll_region = 0..size.rows as i32;
-            if let Some(found) = self.search.as_mut() {
-                found.reset_index();
-            }
+            if let Some(found) = self.search.as_mut() { found.reset_index(); }
             self.bump();
         }
+    }
+
+    fn resize_grid(&mut self, size: Size) {
+        let archive_resize = self.archive.enabled();
+        if archive_resize {
+            let bound = (self.history() + self.size.rows).saturating_mul(self.size.cols.div_ceil(size.cols) + 1);
+            self.term.grid_mut().update_history(bound.max(self.options.scrollback));
+        }
+        self.graphics.anchor_resize(&mut self.marks);
+        self.size = size;
+        self.marks.resize(&mut self.term, size, self.selection_from_buffer_match);
+        if archive_resize {
+            self.archive.evicted(&self.term, self.history().saturating_sub(self.options.scrollback), self.protected_output.as_deref());
+            self.term.grid_mut().update_history(self.options.scrollback);
+            self.marks.retain_history(self.history(), size.rows);
+        }
+        self.graphics.finish_resize(&mut self.marks,size.rows);
     }
 
     pub fn set_cell_pixels(&mut self, w: u16, h: u16) {
@@ -977,6 +1014,7 @@ impl Terminal {
         self.term.grid_mut().clear_history();
         if !self.mode().contains(TermMode::ALT_SCREEN) {
             self.marks.retain_history(0, self.size.rows);
+            self.graphics.retain_history(0);
         }
         if let Some(found) = self.search.as_mut() {
             found.reset_index();
@@ -1007,7 +1045,7 @@ impl Terminal {
             text.clear();
             for line in start..=end {
                 let from = text.len();
-                search::push_row_text(&self.term, line, &mut text);
+                for cell in &grid[Line(line)][..] { command_marks::append_cell(&mut text, cell); }
                 if !wrapped(line) {
                     let kept = text[from..].trim_end().len();
                     text.truncate(from + kept);

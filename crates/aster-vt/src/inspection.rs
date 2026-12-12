@@ -39,6 +39,8 @@ impl Cleaner {
             self.prefix = match (self.prefix, b) {
                 (_, 27) => 1,
                 (1, b']') => 2,
+                (1, 0..=23 | 25 | 28..=31 | 127..=255) => 1,
+                (2..=4, 0..=6 | 8..=23 | 25 | 28..=31) => self.prefix,
                 (2, b'0') => 2,
                 (2, b'5') => 3,
                 (3, b'2') => 4,
@@ -107,7 +109,8 @@ impl Terminal {
         trace.running = !trace.running;
         if trace.running {
             trace.capture = Some(Recording::new(self.size, self.options.clone()));
-            trace.clean = Cleaner { clipboard: self.sniffer.in_osc(), ..Default::default() };
+            let prefix = self.graphics_stream.osc_prefix().max(u8::from(self.envelope.escape_pending()));
+            trace.clean = Cleaner { prefix, clipboard: self.envelope.active() || self.sniffer.in_osc(), escape: false };
             trace.secret_line = false;
         }
         self.bump();

@@ -47,7 +47,8 @@ pub struct BufferMatch {
     pub columns: usize,
     pub text: String,
     pub preview: Option<MatchPreview>,
-    end_text: Option<String>,
+    coordinates: (u64, i64),
+    fingerprint: u64,
 }
 
 #[derive(Clone)]
@@ -240,7 +241,8 @@ impl Terminal {
                     columns: self.size.cols,
                     text: crate::search::row_text(&self.term, line).trim_end().to_owned(),
                     preview: scope.map(|_| self.match_preview(hit.start(), hit.end(), start, end)),
-                    end_text: (line != end_line).then(|| crate::search::row_text(&self.term, end_line).trim_end().to_owned()),
+                    coordinates: self.history_coordinates.unwrap_or_default(),
+                    fingerprint: self.rows_fingerprint(line, end_line),
                 })
             })
             .take(limit)
@@ -277,7 +279,7 @@ impl Terminal {
             let mut preview = self.match_preview(&a, &b, start, end);
             if hit.is_none() { preview.highlight = None; preview.text.truncate(preview.text.trim_end().len()); }
             results.push(BufferMatch { line, first: a.column.0, end_line: line, last: b.column.0, history: grid.history_size(), columns: self.size.cols,
-                text: crate::search::row_text(&self.term, line).trim_end().to_owned(), preview: Some(preview), end_text: None });
+                text: crate::search::row_text(&self.term, line).trim_end().to_owned(), preview: Some(preview), coordinates: self.history_coordinates.unwrap_or_default(), fingerprint: self.rows_fingerprint(line, line) });
             if results.len() == limit { break; }
         }
         results.reverse();
@@ -321,6 +323,19 @@ impl Terminal {
         MatchPreview { text: preview, highlight }
     }
 
+    fn rows_fingerprint(&self, first: i32, last: i32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        for line in first..=last {
+            for cell in &self.term.grid()[Line(line)][..] {
+                cell.c.hash(&mut hash);
+                cell.zerowidth().hash(&mut hash);
+                cell.flags.contains(Flags::WRAPLINE).hash(&mut hash);
+            }
+        }
+        hash.finish()
+    }
+
     pub fn reveal_buffer_match(&mut self, hit: &BufferMatch, command: Option<u64>) -> bool {
         if self.size.cols != hit.columns {
             return false;
@@ -335,7 +350,9 @@ impl Terminal {
         let history = self.history();
         let top = self.term.topmost_line().0;
         let bottom = self.term.bottommost_line().0;
-        let line = hit.line.saturating_sub(history.saturating_sub(hit.history) as i32);
+        let (epoch, scrolled) = self.history_coordinates();
+        if hit.coordinates.0 != epoch { return false; }
+        let Ok(line) = i32::try_from(i64::from(hit.line) + hit.coordinates.1 - scrolled) else { return false };
         let height = hit.end_line - hit.line;
         let matches = |at| {
             (top..=bottom).contains(&at)
@@ -343,12 +360,9 @@ impl Terminal {
                 && scope.is_none_or(|(start, end)| {
                     start <= Point::new(Line(at), Column(hit.first)) && Point::new(Line(at + height), Column(hit.last)) <= end
                 })
-                && crate::search::row_text(&self.term, at).trim_end() == hit.text
-                && hit.end_text.as_ref().is_none_or(|text| crate::search::row_text(&self.term, at + height).trim_end() == text)
+                && self.rows_fingerprint(at, at + height) == hit.fingerprint
         };
-        let Some(line) = (0..=32).flat_map(|delta| [line - delta, line + delta]).find(|&at| matches(at)) else {
-            return false;
-        };
+        if !matches(line) { return false; }
         let offset = (self.size.rows as i32 / 2 - line).clamp(0, history as i32);
         self.scroll(Scroll::Delta(offset - self.display_offset() as i32));
         self.start_selection(SelectionType::Simple, Point::new(Line(line), Column(hit.first)), Side::Left);

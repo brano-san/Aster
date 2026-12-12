@@ -262,3 +262,55 @@ fn cached_cells_upload_again_after_an_atlas_reset_and_a_ui_font_change() {
     assert!(g.uploads.rects.is_empty());
     assert_eq!(g.dl.instances[0].uv, fresh);
 }
+
+#[test]
+fn variation_change_rasterizes_reused_glyph_id_again() {
+    let mut g = Gfx::new(Mono, 128);
+    for weight in [400.0, 650.0] {
+        let plan = crate::font_plan::FontPlan { variations: vec![(*b"wght", weight)], ..Default::default() };
+        g.set_terminal_plan(&std::sync::Arc::new(plan));
+        g.begin(Color::default());
+        g.text(0.0, 10.0, "a", style(), Color::default(), 100.0);
+        assert_eq!(g.uploads.rects.len(), 1);
+        g.uploads.clear();
+    }
+}
+
+#[test]
+fn retained_cropped_image_blocks_shelf_eviction() {
+    let mut g = Gfx::new(Mono, 16);
+    g.begin(Color::default());
+    g.streamed_image(42, [15,15], &[255;900], Rect::new(0.0,0.0,10.0,10.0), [0.0,0.5,1.0,1.0]);
+    let retained = g.dl.instances.clone();
+    g.begin(Color::default());
+    g.retain_instances(retained.iter());
+    g.text(0.0, 10.0, "a", style(), Color::default(), 100.0);
+    assert!(g.images[&42].slot.is_some());
+}
+
+#[test]
+fn invalid_image_lengths_and_empty_stream_slots_are_not_uploaded() {
+    let mut g = Gfx::new(Mono, 16);
+    let r = Rect::new(0.0,0.0,8.0,8.0);
+    g.streamed_image(1,[2,2], &[0;4], r, [0.0,0.0,1.0,1.0]);
+    assert!(g.uploads.rects.is_empty());
+    g.add_image(2,u32::MAX,u32::MAX,Vec::new());
+    assert!(!g.has_image(2));
+    g.streamed_image(3,[2,2], &[0;16], r, [0.0,0.0,1.0,1.0]);
+    g.reset_atlas();
+    assert!(!g.image(3,r));
+    assert!(g.uploads.rects.is_empty());
+}
+
+#[test]
+fn caches_bound_long_runs_and_missing_glyphs_inside_a_frame() {
+    let mut g = Gfx::new(Mono, 128);
+    let prefix = "a".repeat(4096);
+    for i in 0..512 { g.measure(&format!("{prefix}{i}"), style()); }
+    assert!(g.shapes.len() < 512);
+    for size_q in 0..20000 {
+        g.text(0.0,10.0," ",FontStyle { size_q, ..style() },Color::default(),100.0);
+    }
+    assert!(g.glyphs.len() <= 16384);
+    assert_eq!(g.text(0.0,10.0,&prefix,style(),Color::default(),45.0),40.0);
+}

@@ -135,6 +135,10 @@ fn cell_index(c: char, style: FontStyle) -> usize {
     (c as usize).wrapping_add(usize::from(style.size_q).wrapping_mul(97) + usize::from(style.bold) * 251 + usize::from(style.italic) * 509) & (CELL_SLOTS - 1)
 }
 
+fn valid_rgba(w: u32, h: u32, len: usize) -> bool {
+    len != 0 && (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) == Some(len)
+}
+
 struct Image {
     w: u32,
     h: u32,
@@ -142,7 +146,25 @@ struct Image {
     slot: Option<Slot>,
 }
 
-type Shapes = FxHashMap<u64, (Box<str>, ShapedText)>;
+#[derive(Default)]
+struct Shapes {
+    entries: FxHashMap<u64, (Box<str>, FontStyle, ShapedText)>,
+    bytes: usize,
+    transient: Option<ShapedText>,
+}
+
+impl Shapes {
+    fn len(&self) -> usize { self.entries.len() }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.transient = None;
+    }
+}
+
+const SHAPE_BYTES: usize = 32 * 1024 * 1024;
+const MISS_LIMIT: usize = 16384;
 
 const ELLIPSIS: &str = "…";
 const MAX_SHAPES: usize = 50_000;
@@ -194,6 +216,7 @@ impl<B: TextBackend> Gfx<B> {
     pub fn set_terminal_plan(&mut self, plan: &std::sync::Arc<crate::font_plan::FontPlan>) {
         if self.plan.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, plan)) { return; }
         self.atlas.invalidate_generation();
+        self.glyphs.clear();
         self.text.set_terminal_plan(plan);
         self.plan = Some(plan.clone());
         self.mono_weights = None;
@@ -246,9 +269,7 @@ impl<B: TextBackend> Gfx<B> {
         self.dl.reset(clear);
         self.atlas.begin_frame();
         self.images.retain(|_,img| !img.rgba.is_empty() || img.slot.is_some());
-        if self.shapes.len() > MAX_SHAPES {
-            self.shapes.clear();
-        }
+        self.shapes.transient = None;
     }
 
     pub fn atlas_generation(&self) -> u64 {
@@ -261,7 +282,7 @@ impl<B: TextBackend> Gfx<B> {
         for i in instances {
             if matches!(i.kind, kind::GLYPH | kind::TERMINAL_GLYPH | kind::IMAGE | kind::TILED_IMAGE) && last != Some(i.uv[1]) {
                 last = Some(i.uv[1]);
-                self.atlas.retain_row((i.uv[1] * size).round() as u32);
+                self.atlas.retain_row((i.uv[1] * size).floor() as u32);
             }
         }
     }
@@ -288,6 +309,7 @@ impl<B: TextBackend> Gfx<B> {
 
     pub fn metrics(&mut self, style: FontStyle) -> FontMetrics {
         let text = &mut self.text;
+        if self.metrics.len() >= 4096 && !self.metrics.contains_key(&style) { self.metrics.clear(); }
         *self.metrics.entry(style).or_insert_with(|| text.metrics(style))
     }
 
@@ -327,7 +349,7 @@ impl<B: TextBackend> Gfx<B> {
         }
         let ell_w = shape(shapes, ctx.text, ELLIPSIS, style).width;
         let avail = max_w - ell_w;
-        let t = &shapes[&key(s, style)].1;
+        let t = shape(shapes, ctx.text, s, style);
         let mut end = 0.0;
         for (i, g) in t.glyphs.iter().enumerate() {
             let next = t.glyphs.get(i + 1).map_or(t.width, |n| n.x);
@@ -338,7 +360,7 @@ impl<B: TextBackend> Gfx<B> {
             end = next;
         }
         if avail > 0.0 {
-            for g in &shapes[&key(ELLIPSIS, style)].1.glyphs {
+            for g in &shape(shapes, ctx.text, ELLIPSIS, style).glyphs {
                 ctx.draw(x + end + g.x, y + g.y, g, style, color);
             }
         }
@@ -423,11 +445,12 @@ impl<B: TextBackend> Gfx<B> {
     }
 
     pub fn add_image(&mut self, key: u64, w: u32, h: u32, rgba: Vec<u8>) {
-        debug_assert_eq!(rgba.len(), (w * h * 4) as usize);
+        if !valid_rgba(w,h,rgba.len()) { return; }
         self.images.insert(key, Image { w, h, rgba, slot: None });
     }
 
     pub fn streamed_image(&mut self, key: u64, size: [u32;2], rgba: &[u8], rect: Rect, crop: [f32;4]) {
+        if !valid_rgba(size[0],size[1],rgba.len()) { return; }
         let slot = if let Some(slot) = self.images.get(&key).and_then(|image| image.slot) {
             self.atlas.touch(slot);
             slot
@@ -485,6 +508,7 @@ impl<B: TextBackend> Gfx<B> {
                 s
             }
             None => {
+                if img.rgba.is_empty() { return None; }
                 let (w, h) = (img.w, img.h);
                 let s = self.split().1.allocate(w, h)?;
                 let img = self.images.get_mut(&key).expect("registered image");
@@ -509,13 +533,19 @@ fn shape<'a, B: TextBackend>(
     style: FontStyle,
 ) -> &'a ShapedText {
     let k = key(s, style);
-    let e = shapes.entry(k).or_insert_with(|| (Box::from(""), ShapedText { glyphs: Vec::new(), width: -1.0 }));
-    if e.1.width < 0.0 || &*e.0 != s {
-        e.0 = s.into();
-        e.1.glyphs.clear();
-        text.shape(s, style, &mut e.1);
+    shapes.transient = None;
+    if !shapes.entries.get(&k).is_some_and(|(key, font, _)| &**key == s && *font == style) {
+        let mut run = ShapedText::default();
+        text.shape(s, style, &mut run);
+        let bytes = s.len() + run.glyphs.capacity() * std::mem::size_of::<ShapedGlyph>();
+        if bytes > SHAPE_BYTES { return shapes.transient.insert(run); }
+        if shapes.len() >= MAX_SHAPES || shapes.bytes + bytes > SHAPE_BYTES { shapes.clear(); }
+        if let Some((old, _, run)) = shapes.entries.insert(k, (s.into(), style, run)) {
+            shapes.bytes -= old.len() + run.glyphs.capacity() * std::mem::size_of::<ShapedGlyph>();
+        }
+        shapes.bytes += bytes;
     }
-    &e.1
+    &shapes.entries[&k].2
 }
 
 fn uv(s: Slot, size: u32) -> [f32; 4] {
@@ -577,14 +607,14 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
         self.scratch.data.clear();
         self.scratch.color = false;
         if !rasterize(self.text, key, self.scratch) || self.scratch.width == 0 || self.scratch.height == 0 {
-            self.glyphs.insert(key, None);
+            if self.glyphs.len() < MISS_LIMIT { self.glyphs.insert(key, None); }
             return None;
         }
         let (w, h) = (self.scratch.width, self.scratch.height);
         let per_pixel = if self.scratch.color { 4 } else { 1 };
         let bytes = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(per_pixel));
         if bytes != Some(self.scratch.data.len()) {
-            self.glyphs.insert(key, None);
+            if self.glyphs.len() < MISS_LIMIT { self.glyphs.insert(key, None); }
             return None;
         }
         let slot = self.allocate(w, h)?;

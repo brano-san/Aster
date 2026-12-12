@@ -59,8 +59,9 @@ impl Atlas {
     }
 
     pub(crate) fn retain_row(&mut self, y: u32) {
-        if let Ok(i) = self.shelves.binary_search_by_key(&y, |s| s.y) {
-            self.shelves[i].last_used = self.frame;
+        let end = self.shelves.partition_point(|s| s.y <= y);
+        if let Some(shelf) = self.shelves[..end].last_mut().filter(|s| y - s.y < s.h) {
+            shelf.last_used = self.frame;
         }
     }
 

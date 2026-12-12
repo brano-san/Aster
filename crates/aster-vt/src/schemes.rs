@@ -43,22 +43,27 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     Rgb { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b) }
 }
 
-pub fn parse_xresources(text: &str) -> Option<Palette> {
+fn resource_values(text: &str) -> HashMap<&str, &str> {
     let mut vars = HashMap::new();
     let mut values = HashMap::new();
     for line in text.lines().map(str::trim) {
         if let Some(rest) = line.strip_prefix("#define") {
             let mut parts = rest.split_whitespace();
             if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
-                vars.insert(k.to_owned(), v.to_owned());
+                vars.insert(k, v);
             }
         } else if let Some(rest) = line.strip_prefix("*.").or_else(|| line.strip_prefix('*')) {
             if let Some((k, v)) = rest.split_once(':').or_else(|| rest.split_once(char::is_whitespace)) {
                 let v = v.trim();
-                values.insert(k.trim().to_owned(), vars.get(v).cloned().unwrap_or_else(|| v.to_owned()));
+                values.insert(k.trim(), vars.get(v).copied().unwrap_or(v));
             }
         }
     }
+    values
+}
+
+pub fn parse_xresources(text: &str) -> Option<Palette> {
+    let values = resource_values(text);
     let get = |k: &str| values.get(k).and_then(|v| parse_hex(v));
     let colors: Vec<Rgb> = (0..).map_while(|i| get(&format!("color{i}"))).take(16).collect();
     from_colors(get("foreground")?, get("background")?, get("cursorColor"), &colors)
@@ -69,3 +74,7 @@ pub fn builtin() -> Vec<Scheme> {
     out.extend(COMMUNITY.iter().filter_map(|(name, text)| parse_xresources(text).map(|palette| Scheme { name: (*name).to_owned(), palette })));
     out
 }
+
+#[cfg(test)]
+#[path = "../test/schemes.rs"]
+mod tests;

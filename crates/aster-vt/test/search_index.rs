@@ -75,3 +75,21 @@ fn extending_a_literal_revisits_only_candidate_rows_until_output_changes() {
     term.lock().feed(b"\r\n12345678901234find!!");
     assert_eq!(search("find!!").1, 2);
 }
+
+#[test]
+fn older_scan_cannot_finish_a_newer_query_after_visible_callback() {
+    let terminal = FairMutex::new(Terminal::new(Size::new(16, 3), Default::default(), Arc::new(|_| {})));
+    terminal.lock().feed(b"alpha beta beta");
+    let mut updates = Vec::new();
+    run(&terminal, "alpha", Default::default(), &AtomicBool::new(false), |event| {
+        updates.push(event);
+        if event == Update::Visible {
+            let pause = AtomicBool::new(false);
+            run(&terminal, "beta", Default::default(), &pause, |event| {
+                if event == Update::Visible { pause.store(true, Ordering::Release); }
+            });
+        }
+    });
+    assert_eq!(updates.last(), Some(&Update::Changed));
+    assert_eq!(terminal.lock().search_status().unwrap().count, 2);
+}

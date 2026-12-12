@@ -164,7 +164,8 @@ pub fn rasterize(c: char, w: u32, h: u32) -> Option<Vec<u8>> {
     if !is_procedural(c) || w == 0 || h == 0 {
         return None;
     }
-    let mut m = Mask { w: w as usize, h: h as usize, data: vec![0; (w * h) as usize] };
+    let pixels = w.checked_mul(h).filter(|&n| n <= 16 * 1024 * 1024)?;
+    let mut m = Mask { w: w as usize, h: h as usize, data: vec![0; pixels as usize] };
     let light = (w as f32 / 8.0).round().max(1.0);
     let code = c as u32;
     match code {

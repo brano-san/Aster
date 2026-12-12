@@ -24,6 +24,8 @@ struct Position {
 
 const COMMANDS_PER_POSITION: usize = 16;
 const COMMAND_CHARS: usize = 480;
+const CAPTURE_CHARS: usize = 16384;
+const COMMAND_BYTES: usize = 16 * 1024 * 1024;
 const PREVIEW_CHARS: usize = 120;
 const PREVIEW_ROWS: i32 = 8;
 
@@ -64,6 +66,7 @@ struct MarkedCommand<'a> {
 }
 
 struct Pending {
+    oversized: bool,
     timing: CommandTiming,
     clock: Option<std::time::Instant>,
     input: Option<Position>,
@@ -81,8 +84,15 @@ struct Command {
     status: Option<i32>,
 }
 
+impl Command {
+    fn bytes(&self) -> usize {
+        self.command.capacity() + self.preview.capacity() + self.timing.cwd.as_ref().map_or(0, String::capacity)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Marks {
+    command_bytes: usize,
     pub(crate) prompt_serial: u64,
     base: i64,
     pub(crate) record_commands: bool,
@@ -160,17 +170,22 @@ impl Marks {
                 self.prompt_open = false;
                 self.input_end = None;
                 let input = self.input.take();
+                let mut oversized = false;
                 let (saved_id, command, timing, clock) = if let Some((id, command, timing)) = saved {
                     (Some(id), command, timing, None)
                 } else {
                     let command = input.filter(|start| *start < position)
                         .and_then(|start| self.bounds(term, &(start..position)))
-                        .map_or_else(String::new, |(start, end)| range_text(term, start, end, usize::MAX).trim().to_owned());
+                        .map_or_else(String::new, |(start, end)| {
+                            let text = range_text(term, start, end, CAPTURE_CHARS + 1);
+                            oversized = text.chars().count() > CAPTURE_CHARS;
+                            if oversized { String::new() } else { text.trim().to_owned() }
+                        });
                     let command = if let Some(filter) = protected { filter.clean_text(&command) } else { command };
                     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                     (None, command, CommandTiming { started, duration_ms: 0, cwd: cwd.map(str::to_owned) }, Some(std::time::Instant::now()))
                 };
-                self.running = Some(Pending { timing, clock, input: input.filter(|p| *p <= position), output: Some(position), command, saved_id });
+                self.running = Some(Pending { oversized, timing, clock, input: input.filter(|p| *p <= position), output: Some(position), command, saved_id });
                 return Some(CommandEvent::Started);
             }
             CommandMark::Done(status) => {
@@ -191,7 +206,9 @@ impl Marks {
                         let output = range_text(term, first, end, PREVIEW_CHARS);
                         output.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().to_owned()
                     });
-                    self.commands.insert(id, Command { timing: running.timing, input: running.input, command: running.command, preview, status, range });
+                    let command = Command { timing: running.timing, input: running.input, command: running.command, preview, status, range };
+                    self.command_bytes += command.bytes();
+                    self.commands.insert(id, command);
                     self.commands_by_start.insert((start, id));
                     if status.is_some_and(|code| code != 0) { self.failures.insert((start, id)); }
                     let mut at_start = self.commands_by_start.range((start, 0)..=(start, u64::MAX));
@@ -199,7 +216,7 @@ impl Marks {
                     if let Some(first) = first {
                         self.commands_by_start.remove(&first);
                         self.failures.remove(&first);
-                        self.commands.remove(&first.1);
+                        self.remove_command(first.1);
                     }
                     self.limit_commands(term.history_size(), term.screen_lines());
                 }
@@ -210,10 +227,15 @@ impl Marks {
         None
     }
 
+    fn remove_command(&mut self, id: u64) {
+        if let Some(command) = self.commands.remove(&id) { self.command_bytes -= command.bytes(); }
+    }
+
     fn limit_commands(&mut self, history: usize, rows: usize) {
         let limit = history.saturating_add(rows).max(COMMANDS_PER_POSITION);
-        while self.commands.len() > limit {
+        while self.commands.len() > limit || self.command_bytes > COMMAND_BYTES {
             let (id, command) = self.commands.pop_first().unwrap();
+            self.command_bytes -= command.bytes();
             self.commands_by_start.remove(&(command.range.start, id));
             self.failures.remove(&(command.range.start, id));
         }
@@ -243,6 +265,7 @@ impl Marks {
             command.range = start..end;
             start <= end
         });
+        self.command_bytes = self.commands.values().map(Command::bytes).sum();
         self.commands_by_start = self.commands.iter().map(|(&id, command)| (command.range.start, id)).collect();
         self.failures = self.commands.iter().filter(|(_, c)| c.status.is_some_and(|code| code != 0)).map(|(&id, c)| (c.range.start, id)).collect();
     }
@@ -265,7 +288,7 @@ impl Marks {
         while self.commands_by_start.first().is_some_and(|(start, _)| start.row < oldest) {
             let (start, id) = self.commands_by_start.pop_first().unwrap();
             self.failures.remove(&(start, id));
-            self.commands.remove(&id);
+            self.remove_command(id);
         }
         self.limit_commands(history, rows);
     }
@@ -359,7 +382,7 @@ impl Marks {
                 cells.entry((line.0 + 1, col)).or_insert_with(Vec::new).push((p, after));
                 continue;
             }
-            if flags.contains(Flags::WIDE_CHAR_SPACER) {
+            if col > 0 && flags.contains(Flags::WIDE_CHAR_SPACER) {
                 col -= 1;
                 after += 1;
             }
@@ -446,6 +469,21 @@ fn range_text(term: &Term<Listener>, start: Point, end: Point, mut remaining: us
 }
 
 impl Terminal {
+    pub(crate) fn with_primary(&mut self, work: impl FnOnce(&mut Self)) {
+        if !self.mode().contains(TermMode::ALT_SCREEN) { return work(self); }
+        let size = self.size;
+        let selection = self.term.selection.take();
+        let mut alt = std::mem::replace(self.term.grid_mut(), alacritty_terminal::grid::Grid::new(size.rows, size.cols, 0));
+        self.term.swap_alt();
+        self.marks.leave_alt(&mut self.term);
+        work(self);
+        self.marks.alt_saved_cursor = Some(self.term.grid().saved_cursor.clone());
+        self.term.swap_alt();
+        if self.size != size { alt.resize(false, self.size.rows, self.size.cols); }
+        else { self.term.selection = selection; }
+        *self.term.grid_mut() = alt;
+    }
+
     pub fn pem_checkpoint(&self, row: i32) -> (i32, bool) {
         if self.mode().contains(TermMode::ALT_SCREEN) { return (0, false); }
         let target = self.marks.base + i64::from(row);
@@ -469,6 +507,10 @@ impl Terminal {
 
     pub fn at_shell_prompt(&self) -> bool {
         (self.marks.prompt_open || self.marks.input.is_some()) && !self.shell_command_running() && !self.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    pub(crate) fn command_oversized(&self) -> bool {
+        self.marks.running.as_ref().is_some_and(|running| running.oversized)
     }
 
     pub fn running_command(&self) -> Option<&str> {
@@ -661,7 +703,9 @@ impl Terminal {
                 markers.push((input, "\x1b]133;B\x07".to_owned()));
             }
             let mut start = format!("\x1b]133;C;aster={id},");
-            for ch in clean(&command.command).chars().take(COMMAND_CHARS) {
+            let label = clean(&command.command);
+            let label = if label.chars().count() <= COMMAND_CHARS { label.as_ref() } else { "" };
+            for ch in label.chars() {
                 for byte in ch.encode_utf8(&mut [0; 4]).bytes() { write!(start, "{byte:02x}").unwrap(); }
             }
             if command.timing.started != 0 {
@@ -709,7 +753,8 @@ impl Terminal {
     }
 }
 
-fn append_cell(text: &mut String, cell: &Cell) {
+pub(crate) fn append_cell(text: &mut String, cell: &Cell) {
+    if crate::protected_output::masked(cell, text) { return; }
     if !cell.flags.intersects(Flags::LEADING_WIDE_CHAR_SPACER | Flags::WIDE_CHAR_SPACER) {
         text.push(cell.c);
         text.extend(cell.zerowidth().into_iter().flatten());

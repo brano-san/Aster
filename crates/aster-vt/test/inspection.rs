@@ -51,3 +51,23 @@ fn an_escape_after_clipboard_data_preserves_the_next_sequence() {
     cleaner.feed(b"[31mvisible", &mut bytes);
     assert_eq!(bytes, b"\x1b]52;;<clipboard>\x1b[31mvisible");
 }
+
+#[test]
+fn clipboard_is_redacted_across_ignored_controls_and_recording_start() {
+    for (before, during) in [
+        (b"".as_slice(), b"\x1b\x00]5\x002;c;YWJj\x07".as_slice()),
+        (b"\x1b", b"]52;c;YWJj\x07"),
+        (b"\x1b]", b"52;c;YWJj\x07"),
+    ] {
+        let mut t = Terminal::new(Size::new(12,2), Default::default(), Arc::new(|_| {}));
+        t.inspect(true);
+        t.feed(before);
+        t.toggle_inspection_recording();
+        for b in during { t.feed(&[*b]); }
+        t.feed(b"tail");
+        let bytes = t.inspection_recording().unwrap();
+        assert!(!bytes.windows(4).any(|s| s == b"YWJj"));
+        assert!(bytes.ends_with(b"tail"));
+        assert!(t.inspection_log().any(|e| e == "clipboard write"));
+    }
+}

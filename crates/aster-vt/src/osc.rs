@@ -22,6 +22,67 @@ pub(crate) enum Sequence<'a> { Osc(&'a [u8]), SchemeQuery, Version, Capabilities
 
 const MAX: usize = 4096;
 
+#[derive(Default)]
+pub(crate) struct Envelope {
+    escape: bool,
+    pending: Vec<u8>,
+    discarded: bool,
+    private: bool,
+}
+
+impl Envelope {
+    pub(crate) fn escape_pending(&self) -> bool { self.escape }
+
+    pub(crate) fn active(&self) -> bool { self.discarded || !self.pending.is_empty() }
+
+    pub(crate) fn feed(&mut self, bytes: &[u8], private: bool, mut emit: impl FnMut(&[u8], bool)) {
+        let mut start = 0;
+        let mut at = 0;
+        while at < bytes.len() {
+            if !self.escape && !self.active() {
+                let Some(next) = bytes[at..].iter().position(|&b| b == 27) else { break };
+                at += next + 1;
+                self.escape = true;
+                continue;
+            }
+            let b = bytes[at];
+            if self.escape {
+                if b == b']' {
+                    if start < at { emit(&bytes[start..at], private); }
+                    self.pending.push(b);
+                    self.private = private;
+                    self.escape = false;
+                } else if matches!(b, 24 | 26 | 32..=126) {
+                    self.escape = false;
+                }
+            } else if matches!(b, 7 | 24 | 26 | 27) {
+                if self.discarded || matches!(b, 24 | 26) {
+                    emit(if b == 27 { b"\x18\x1b" } else { b"\x18" }, private);
+                } else {
+                    self.pending.push(b);
+                    emit(&self.pending, self.private || private);
+                }
+                self.pending.clear();
+                if self.pending.capacity() > 32768 { self.pending = Vec::new(); }
+                self.discarded = false;
+                self.escape = b == 27;
+                start = at + 1;
+            } else if !self.discarded {
+                let limit = if self.pending.starts_with(b"]52;") { 1_398_112 } else { 20 * 1024 };
+                if self.pending.len() >= limit {
+                    self.discarded = true;
+                    self.pending = Vec::new();
+                } else {
+                    self.pending.push(b);
+                    self.private |= private;
+                }
+            }
+            at += 1;
+        }
+        if !self.active() && start < bytes.len() { emit(&bytes[start..], private); }
+    }
+}
+
 impl Sniffer {
     pub(crate) fn in_osc(&self) -> bool { matches!(self.state, State::Osc | State::OscEscape) }
 

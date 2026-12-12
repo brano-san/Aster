@@ -66,6 +66,12 @@ pub struct SearchOverview {
 }
 
 const OVERVIEW_LIMIT: usize = 10_000;
+
+fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 #[cfg(test)]
 std::thread_local!(static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 pub struct Search {
@@ -102,11 +108,13 @@ pub(crate) fn push_row_text<T>(term: &Term<T>, line: i32, out: &mut String) {
 
 impl Search {
     pub fn new(regex: RegexSearch) -> Self {
-        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: 0, scrolled: 0, history: Vec::new(), screen: Vec::new(), indexed_top: None, overview_rows: None, current: None, dirty: true }
+        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: next_generation(), scrolled: 0, history: Vec::new(), screen: Vec::new(), indexed_top: None, overview_rows: None, current: None, dirty: true }
     }
 
     pub(crate) fn reset_index(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = next_generation();
+        self.overview_rows = None;
+        self.building = false;
         self.history.clear();
         self.preview.clear();
         self.screen.clear();
@@ -169,16 +177,17 @@ impl Search {
                 topmost
             }
         };
-        self.history.retain(|s| s.start.0 >= topmost && s.end.0 < from);
-        if from < screen_top {
-            let fresh = self.scan(term, (self.line_of(from) - 1).max(oldest_line), -1);
-            let known = self.history.last().copied();
-            self.history.extend(fresh.into_iter().filter(|s| s.end.0 >= from && s.end.0 < screen_top && known.is_none_or(|k| s.start > k.start)));
+        let mut first = self.line_of(from);
+        while first > oldest_line && term.grid()[Line(first - 1)][term.last_column()].flags.contains(Flags::WRAPLINE) {
+            first -= 1;
         }
+        let boundary = screen_top + i64::from(first);
+        self.history.retain(|s| s.start.0 >= topmost && s.end.0 < boundary);
+        let mut fresh = self.scan(term, first, term.bottommost_line().0);
+        let split = fresh.partition_point(|s| s.end.0 < screen_top);
+        self.screen = fresh.split_off(split);
+        if self.history.is_empty() { self.history = fresh; } else { self.history.extend(fresh); }
         self.indexed_top = Some(screen_top);
-        let rows = term.screen_lines() as i32;
-        let screen = self.scan(term, (-1).max(oldest_line), rows - 1);
-        self.screen = screen.into_iter().filter(|s| s.end.0 >= screen_top).collect();
         if let Some(c) = self.current {
             if self.position(c).is_none() {
                 self.current = None;
@@ -288,7 +297,7 @@ impl Search {
     fn collect_rows(&self, first: i64, total_lines: usize) -> Vec<usize> {
         let mut rows = Vec::with_capacity((self.history.len() + self.screen.len()).min(OVERVIEW_LIMIT));
         let mut next = 0;
-        for span in self.all().take(OVERVIEW_LIMIT) {
+        for span in self.all() {
             let start = (span.start.0 - first).max(0) as usize;
             let end = (span.end.0 - first + 1).max(0) as usize;
             rows.extend((start.max(next)..end.min(total_lines)).take(OVERVIEW_LIMIT - rows.len()));

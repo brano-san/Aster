@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 const LIMIT: usize = 1000;
+const LINE_LIMIT: usize = 64 * 1024;
 
 pub struct Hit {
     pub rule: Arc<str>,
@@ -41,18 +42,23 @@ pub(crate) fn logical_line(term: &Term<Listener>, at: i32) -> (i32, String) {
     let grid = term.grid();
     let last = term.last_column();
     let mut row = at;
-    while row > term.topmost_line().0 && grid[Line(row - 1)][last].flags.contains(Flags::WRAPLINE) { row -= 1; }
+    while row > term.topmost_line().0 && grid[Line(row - 1)][last].flags.contains(Flags::WRAPLINE) {
+        row -= 1;
+        if (at - row) as usize > LINE_LIMIT / term.columns() { return (at, String::new()); }
+    }
     let first = row;
     let mut text = String::new();
     loop {
         let line = &grid[Line(row)];
         for col in 0..line.line_length().0 {
+            if text.len() >= LINE_LIMIT { return (first, String::new()); }
             let cell = &line[Column(col)];
             if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
             if crate::protected_output::masked(cell, &mut text) { continue; }
             text.push(cell.c);
             if let Some(extra) = cell.zerowidth() { text.extend(extra); }
         }
+        if text.len() > LINE_LIMIT || (row - first) as usize > LINE_LIMIT / term.columns() { return (first, String::new()); }
         if row == term.bottommost_line().0 || !line[last].flags.contains(Flags::WRAPLINE) { break; }
         row += 1;
     }
@@ -70,9 +76,9 @@ impl Monitor {
         if let Some(matcher) = self.matcher.as_ref().filter(|_| self.dirty) {
             let (row, text) = logical_line(term, term.grid().cursor.point.line.0);
             let text: Arc<str> = match protected { Some(filter) => filter.clean_text(&text), None => text }.into();
-            let hits = matcher(&text);
+            let hits = if text.is_empty() { Vec::new() } else { matcher(&text) };
             let mut active = BTreeMap::new();
-            for hit in hits {
+            for hit in hits.into_iter().take(LIMIT) {
                 let key = (hit.rule.clone(), hit.start);
                 let id = self.last.remove(&key).unwrap_or_else(|| {
                     self.next = self.next.wrapping_add(1);

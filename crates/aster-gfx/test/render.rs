@@ -138,3 +138,13 @@ fn refit_applies_all_edge_deltas_and_idle_translation_keeps_rects_exact() {
     dl.nudge(1, 0.0, 0.0);
     assert_eq!(dl.instances[1].rect, [24.0, 46.0, 54.0, 19.0]);
 }
+
+#[test]
+fn invalid_polyline_and_oversized_mask_are_rejected() {
+    let mut dl = DrawList::default();
+    dl.polyline(&[], 1.0, Color::default());
+    dl.polyline(&[(0.0,0.0),(1.0,1.0)], 0.0, Color::default());
+    dl.polyline(&[(0.0,0.0),(f32::INFINITY,1.0)], 1.0, Color::default());
+    assert!(dl.instances.is_empty());
+    assert!(crate::boxdraw::rasterize('─',65536,65536).is_none());
+}

@@ -17,3 +17,15 @@ fn wrapped_matches_update_across_chunks_expire_on_eviction_and_keep_only_a_thous
     assert_eq!(terminal.take_match_notifications().len(), 1);
     assert!(terminal.take_match_notifications().is_empty());
 }
+
+#[test]
+fn oversized_wrapped_lines_are_skipped_and_matching_resumes() {
+    let mut t = Terminal::new(Size::new(80, 3), Options::default(), Arc::new(|_| {}));
+    t.watch_lines(Some(Arc::new(|s| if s.is_empty() { Vec::new() } else {
+        vec![Hit { rule: "rule".into(), start: 0, collect: true, notify: true }]
+    })));
+    t.feed(&vec![b'a'; 70000]);
+    assert_eq!(t.collected_lines().count(), 0);
+    t.feed(b"\r\nshort");
+    assert_eq!(t.collected_lines().next().unwrap().text.as_ref(), "short");
+}

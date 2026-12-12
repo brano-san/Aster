@@ -28,6 +28,7 @@ fn image_file_requires_foreground_child_and_local_host() {
 #[test]
 fn remote_command_mark_denies_even_with_local_child() {
     for command in ["ssh host", "mosh host", "telnet host", "docker exec -it box sh", "kubectl -n a exec box", "wsl.exe", "/bin/ssh host"] {
+        check_process_path(command);
         let mut t = local(|_| Some((44, "wrapper".into())));
         t.feed(format!("\x1b]133;A\x07> \x1b]133;B\x07{command}\r\n\x1b]133;C\x07").as_bytes());
         assert!(!allowed(&t), "{command}");
@@ -46,4 +47,13 @@ fn image_file_policy_changes_take_effect_without_reopening() {
     assert!(allowed(&t));
     t.image_file_transfer = ImageFileTransfer::Off;
     assert!(!allowed(&t));
+}
+
+fn check_process_path(command: &str) {
+    let (program, args) = command.split_once(' ').unwrap_or((command, ""));
+    let program = program.rsplit('/').next().unwrap();
+    let program = program.trim_end_matches(".exe");
+    let path = format!("C:/Program Files/tools/{program}.exe");
+    assert!(remote(&path, true));
+    assert!(remote(&format!("\"{path}\" {args}"), false));
 }

@@ -51,7 +51,7 @@ impl Animation {
         composite(&mut bitmap, &data, [n(f,"x"),n(f,"y")], [0,0], data.source_size, n(f,"X") == 1)?;
         let gap = gap(f).unwrap_or_else(|| self.frames.get(index).map_or(Duration::from_millis(40), |frame| frame.gap));
         let frame = Frame { key, bitmap, gap };
-        if index == self.frames.len() { self.frames.push(frame); } else { self.frames[index] = frame; }
+        if index == self.frames.len() { self.frames.reserve_exact(1); self.frames.push(frame); } else { self.frames[index] = frame; }
         Ok(())
     }
 

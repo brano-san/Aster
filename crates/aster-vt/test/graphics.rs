@@ -229,3 +229,72 @@ fn image_file_requests_without_a_local_child_never_read_or_remove() {
         assert_eq!(events.lock().unwrap().pop().unwrap(), b"\x1b_Gi=7;EBADF:invalid image file\x1b\\");
     }
 }
+
+#[test]
+fn placeholder_offset_outside_smaller_cell_is_hidden() {
+    let mut t = terminal();
+    t.feed(b"\x1b_Ga=T,U=1,f=24,s=1,v=1,i=42,c=1,r=1,X=7;AQID\x1b\\");
+    t.feed("\x1b[38;2;0;0;42m\u{10eeee}\u{305}\u{305}".as_bytes());
+    assert_eq!(t.visible_images().count(), 1);
+    t.set_cell_pixels(4,8);
+    assert_eq!(t.visible_images().count(), 0);
+    t.set_cell_pixels(8,16);
+    assert_eq!(t.visible_images().count(), 1);
+}
+
+#[test]
+fn tiny_sources_and_repeated_placements_have_object_limits() {
+    let mut t = terminal();
+    for i in 1..=1025 {
+        t.feed(format!("\x1b_Ga=t,f=24,s=1,v=1,i={i};AQID\x1b\\").as_bytes());
+    }
+    assert_eq!(t.graphics.sources.len(), 1024);
+    for _ in 0..1025 { t.feed(b"\x1b_Ga=p,i=1025,C=1\x1b\\"); }
+    assert_eq!(t.graphics.screens[0].placements.len(), 1024);
+    assert!(t.graphics.screens[0].placements[0].written.is_empty());
+    for i in 1..=257 { t.feed(format!("\x1b_Ga=p,U=1,i=1025,p={i},c=1,r=1\x1b\\").as_bytes()); }
+    assert_eq!(t.graphics.sources.back().unwrap().virtuals.len(), 256);
+}
+
+#[test]
+fn rejected_placement_does_not_scroll_or_report_success() {
+    let mut t = terminal();
+    t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=1,r=99999,c=1;AQID\x1b\\");
+    assert_eq!(t.history(), 0);
+    t.graphics.cap = t.image_memory();
+    let f = fields(b"a=p,i=1", ',').unwrap();
+    assert!(t.apply_apc(&f, Err(""), t.term.grid().cursor.point, false, 1).is_err());
+}
+
+#[test]
+fn replayed_file_request_cannot_be_completed_by_live_bytes() {
+    for (first, last) in [
+        (b"\x1b_Ga=q,i=1,t=f,f=24,s=1,v=1,m=1;L3Rl\x1b\\".as_slice(), b"\x1b_Gm=0;c3Q=\x1b\\".as_slice()),
+        (b"\x1b_Ga=q,i=1,t=f,f=24,s=1,v=1;L3Rl", b"c3Q=\x1b\\"),
+        (b"\x1b_", b"Ga=q,i=1,t=f,f=24,s=1,v=1;L3Rlc3Q=\x1b\\"),
+    ] {
+        let mut t = terminal();
+        t.image_file_transfer = crate::image_file::ImageFileTransfer::Always;
+        t.graphics_file = Some(|_,_,_| Ok(vec![1,2,3]));
+        t.feed_replay(first);
+        let shared = crate::FairMutex::new(t);
+        Terminal::feed_shared_with(&shared,last,|_,_| {},|job| {
+            assert!(job.reader.is_none());
+            None
+        });
+    }
+}
+
+#[test]
+fn decoding_cannot_place_an_image_after_resize_or_reconfiguration() {
+    for resize in [false, true] {
+        let shared = crate::FairMutex::new(terminal());
+        Terminal::feed_shared_with(&shared,b"\x1b_Ga=T,f=24,s=1,v=1,i=1,C=1;AQID\x1b\\",|_,_| {},|job| {
+            let mut t = shared.lock();
+            if resize { t.resize(Size::new(6,2)); }
+            else { t.configure_images(false,0); t.configure_images(true,1); }
+            Some(job.decode(&AtomicBool::new(false)))
+        });
+        assert_eq!(shared.lock().image_memory(), 0);
+    }
+}
