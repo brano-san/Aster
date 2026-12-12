@@ -70,6 +70,24 @@ pub fn children(pid: u32) -> Vec<(u32, String)> {
         }
         let _ = CloseHandle(snapshot);
     }
+    let born = created(pid);
     children.retain(|(_, name)| !name.eq_ignore_ascii_case(&own) && !name.eq_ignore_ascii_case("conhost.exe") && !name.eq_ignore_ascii_case("OpenConsole.exe"));
+    children.retain(|&(id, _)| may_be_child(born, created(id)));
     children
+}
+
+fn created(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let result = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user).ok().map(|_| u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime));
+        let _ = CloseHandle(process);
+        result
+    }
+}
+
+fn may_be_child(parent: Option<u64>, child: Option<u64>) -> bool {
+    !matches!((parent, child), (Some(parent), Some(child)) if child < parent)
 }

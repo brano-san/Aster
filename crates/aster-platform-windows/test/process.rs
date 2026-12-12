@@ -34,3 +34,27 @@ fn directory_reads_require_whole_utf16_units() {
     assert_eq!(directory_units(MAX_PATH_BYTES), Some(usize::from(MAX_PATH_BYTES) / 2));
     assert_eq!(directory_units(MAX_PATH_BYTES + 2), None);
 }
+
+#[test]
+fn a_process_created_before_the_parent_is_not_its_child() {
+    assert!(!may_be_child(Some(200), Some(100)));
+    assert!(may_be_child(Some(100), Some(100)));
+    assert!(may_be_child(Some(100), Some(200)));
+    assert!(may_be_child(None, Some(100)));
+    assert!(may_be_child(Some(200), None));
+}
+
+#[test]
+fn a_spawned_process_is_listed_as_a_child_created_after_its_parent() {
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/c", "ping -n 3 127.0.0.1 >nul"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn cmd");
+    let listed = children(std::process::id()).iter().any(|&(id, _)| id == child.id());
+    let order = created(std::process::id()).zip(created(child.id())).map(|(parent, own)| parent <= own);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(listed);
+    assert_eq!(order, Some(true));
+}
