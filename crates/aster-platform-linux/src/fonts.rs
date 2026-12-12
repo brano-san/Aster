@@ -1,13 +1,14 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
-pub const SANS: &[u8] = include_bytes!("../assets/AsterSans.ttf");
-pub const ICONS: &[u8] = include_bytes!("../assets/AsterIcons.ttf");
+pub static SANS: &[u8] = include_bytes!("../assets/AsterSans.ttf");
+pub static ICONS: &[u8] = include_bytes!("../assets/AsterIcons.ttf");
 
 const CACHE_HEADER: &str = "aster-fonts 1";
 const WEIGHT_REGULAR: c_int = 80;
@@ -155,35 +156,48 @@ pub fn cache_file() -> Option<PathBuf> {
 }
 
 pub fn load_cache(path: &Path) -> Option<Resolved> {
-    Resolved::decode(&std::fs::read(path).ok()?)
+    let mut data = Vec::new();
+    regular_file(path)?.take(1024 * 1024 + 1).read_to_end(&mut data).ok()?;
+    if data.len() > 1024 * 1024 { return None; }
+    Resolved::decode(&data)
 }
 
 pub fn save_cache(path: &Path, r: &Resolved) {
-    let Some(dir) = path.parent() else { return };
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let ok = std::fs::create_dir_all(dir).is_ok() && std::fs::write(&tmp, r.encode()).is_ok() && std::fs::rename(&tmp, path).is_ok();
-    if !ok {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(error) = crate::desktop::replace(path, &r.encode()) {
+        tracing::debug!("font cache write failed: {error}");
     }
+}
+
+const MAX_FONT: usize = 128 * 1024 * 1024;
+const MAX_FONTS: usize = 512 * 1024 * 1024;
+
+fn regular_file(path: &Path) -> Option<File> {
+    let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+fn fits_font_budget(used: usize, len: usize) -> bool {
+    (12..=MAX_FONT).contains(&len) && used <= MAX_FONTS - len
 }
 
 pub fn map_file(path: &Path) -> Option<&'static [u8]> {
     static MAPS: Mutex<Vec<(PathBuf, &'static [u8])>> = Mutex::new(Vec::new());
-    if let Some((_, data)) = MAPS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, _)| p == path) {
-        return Some(data);
-    }
-    let file = File::open(path).ok()?;
-    let len = usize::try_from(file.metadata().ok()?.len()).ok().filter(|&n| n >= 12)?;
-    let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
-    if ptr == libc::MAP_FAILED {
-        return None;
-    }
+    let used = {
+        let maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, data)) = maps.iter().find(|(p, _)| p == path) { return Some(data); }
+        maps.iter().map(|(_, data)| data.len()).sum()
+    };
+    let mut file = regular_file(path)?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if !fits_font_budget(used, len) { return None; }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    file.read_exact(&mut bytes).ok()?;
     let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, data)) = maps.iter().find(|(p, _)| p == path) {
-        unsafe { libc::munmap(ptr, len) };
-        return Some(data);
-    }
-    let data: &'static [u8] = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+    if let Some((_, data)) = maps.iter().find(|(p, _)| p == path) { return Some(data); }
+    if !fits_font_budget(maps.iter().map(|(_, data)| data.len()).sum(), len) { return None; }
+    let data = bytes.leak();
     maps.push((path.to_owned(), data));
     Some(data)
 }
@@ -195,6 +209,8 @@ struct FcFontSet {
     fonts: *mut *mut c_void,
 }
 
+use crate::keyboard_locks::{Library, Pointer, symbol};
+
 macro_rules! fc_api {
     ($($field:ident = $sym:literal: fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
         struct Api {
@@ -202,15 +218,9 @@ macro_rules! fc_api {
         }
 
         impl Api {
-            fn load(lib: *mut c_void) -> Option<Self> {
+            fn load(lib: &Library) -> Option<Self> {
                 Some(Self {
-                    $($field: unsafe {
-                        let sym = libc::dlsym(lib, concat!($sym, "\0").as_ptr() as *const c_char);
-                        if sym.is_null() {
-                            return None;
-                        }
-                        std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($arg),*) $(-> $ret)?>(sym)
-                    },)*
+                    $($field: symbol!(lib, $sym, unsafe extern "C" fn($($arg),*) $(-> $ret)?),)*
                 })
             }
         }
@@ -241,6 +251,7 @@ fc_api! {
 
 pub struct Fontconfig {
     api: Api,
+    _library: Library,
     config: *mut c_void,
 }
 
@@ -269,6 +280,26 @@ impl Drop for Fontconfig {
     }
 }
 
+struct FontSet<'a>(&'a Api, *mut FcFontSet);
+
+impl FontSet<'_> {
+    fn patterns(&self) -> impl Iterator<Item = &Pointer> {
+        let fonts = match unsafe { self.1.as_ref() } {
+            Some(set) if set.nfont > 0 && set.nfont <= set.sfont && !set.fonts.is_null()
+                && set.nfont as usize <= isize::MAX as usize / size_of::<Pointer>() =>
+                    unsafe { std::slice::from_raw_parts(set.fonts, set.nfont as usize) },
+            _ => &[],
+        };
+        fonts.iter().filter(|p| !p.is_null())
+    }
+}
+
+impl Drop for FontSet<'_> {
+    fn drop(&mut self) {
+        if !self.1.is_null() { unsafe { (self.0.font_set_destroy)(self.1) }; }
+    }
+}
+
 struct Pattern<'a>(&'a Api, *mut c_void);
 
 impl Drop for Pattern<'_> {
@@ -279,14 +310,11 @@ impl Drop for Pattern<'_> {
 
 impl Fontconfig {
     pub fn load() -> Option<Self> {
-        let lib = unsafe { libc::dlopen(c"libfontconfig.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if lib.is_null() {
-            return None;
-        }
-        let api = Api::load(lib)?;
+        let lib = Library::open(c"libfontconfig.so.1")?;
+        let api = Api::load(&lib)?;
         let config = unsafe { (api.init)() };
         if config.is_null() { return None; }
-        Some(Self { api, config })
+        Some(Self { api, config, _library: lib })
     }
 
     fn pattern(&self) -> Option<Pattern<'_>> {
@@ -295,9 +323,9 @@ impl Fontconfig {
         Some(Pattern(&self.api, raw))
     }
 
-    fn string(&self, p: *mut c_void, obj: &str, n: c_int) -> Option<&[u8]> {
+    fn string<'a>(&self, p: &'a Pointer, obj: &str, n: c_int) -> Option<&'a [u8]> {
         let mut s = std::ptr::null();
-        let found = unsafe { (self.api.get_string)(p, key(obj), n, &mut s) } == 0 && !s.is_null();
+        let found = unsafe { (self.api.get_string)(*p, key(obj), n, &mut s) } == 0 && !s.is_null();
         found.then(|| unsafe { CStr::from_ptr(s as *const c_char) }.to_bytes())
     }
 
@@ -312,7 +340,7 @@ impl Fontconfig {
     }
 
     fn file(&self, p: *mut c_void) -> Option<FontFile> {
-        let path = PathBuf::from(std::ffi::OsStr::from_bytes(self.string(p, FILE, 0)?));
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(self.string(&p, FILE, 0)?));
         Some(FontFile { path, index: self.integer(p, INDEX).unwrap_or(0) as u32 })
     }
 
@@ -320,12 +348,12 @@ impl Fontconfig {
         let name = CString::new(family).ok()?;
         let p = self.pattern()?;
         unsafe {
-            (self.api.add_string)(p.1, key(FAMILY), name.as_ptr() as *const u8);
-            (self.api.add_integer)(p.1, key(WEIGHT), weight);
-            (self.api.add_integer)(p.1, key(SLANT), slant);
-            (self.api.add_integer)(p.1, key("width\0"), width);
-            (self.api.add_bool)(p.1, key(OUTLINE), 1);
-            (self.api.config_substitute)(self.config, p.1, 0);
+            if (self.api.add_string)(p.1, key(FAMILY), name.as_ptr() as *const u8) == 0
+                || (self.api.add_integer)(p.1, key(WEIGHT), weight) == 0
+                || (self.api.add_integer)(p.1, key(SLANT), slant) == 0
+                || (self.api.add_integer)(p.1, key("width\0"), width) == 0
+                || (self.api.add_bool)(p.1, key(OUTLINE), 1) == 0
+                || (self.api.config_substitute)(self.config, p.1, 0) == 0 { return None; }
             (self.api.default_substitute)(p.1);
         }
         Some(p)
@@ -343,7 +371,7 @@ impl Fontconfig {
             return None;
         }
         let m = Pattern(&self.api, raw);
-        let named = (0..).map_while(|n| self.string(m.1, FAMILY, n)).any(|f| f.eq_ignore_ascii_case(family.as_bytes()));
+        let named = (0..).map_while(|n| self.string(&m.1, FAMILY, n)).any(|f| f.eq_ignore_ascii_case(family.as_bytes()));
         if exact && !named {
             return None;
         }
@@ -370,49 +398,39 @@ impl Fontconfig {
         let set = unsafe { (self.api.font_sort)(self.config, q.1, 1, std::ptr::null_mut(), &mut result) };
         let mut out: Vec<FontFile> = Vec::new();
         let mut colored: Vec<FontFile> = Vec::new();
-        for p in self.patterns(set) {
+        let set = FontSet(&self.api, set);
+        for p in set.patterns() {
             let sfnt = matches!(self.string(p, FONTFORMAT, 0), Some(b"TrueType" | b"CFF"));
-            let color = self.boolean(p, COLOR) == Some(true);
-            if !sfnt || (self.boolean(p, OUTLINE) == Some(false) && !color) {
+            let color = self.boolean(*p, COLOR) == Some(true);
+            if !sfnt || (self.boolean(*p, OUTLINE) == Some(false) && !color) {
                 continue;
             }
-            let Some(f) = self.file(p).filter(|f| !out.contains(f) && !colored.contains(f)) else { continue };
+            let Some(f) = self.file(*p).filter(|f| !out.contains(f) && !colored.contains(f)) else { continue };
             if color {
                 colored.push(f);
             } else {
                 out.push(f);
             }
         }
-        if !set.is_null() { unsafe { (self.api.font_set_destroy)(set) }; }
         out.extend(colored);
         out
-    }
-
-    fn patterns(&self, set: *mut FcFontSet) -> impl Iterator<Item = *mut c_void> + '_ {
-        let fonts: &[*mut c_void] = if set.is_null() || unsafe { (*set).nfont <= 0 } {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts((*set).fonts, (*set).nfont.max(0) as usize) }
-        };
-        fonts.iter().copied()
     }
 
     pub fn families(&self, monospace: bool) -> Vec<String> {
         let Some(p) = self.pattern() else { return Vec::new() };
         let os = unsafe { (self.api.object_set_create)() };
         if os.is_null() { return Vec::new(); }
-        unsafe {
-            (self.api.add_bool)(p.1, key(OUTLINE), 1);
-            if monospace {
-                (self.api.add_integer)(p.1, key(SPACING), FC_MONO);
-            }
-            (self.api.object_set_add)(os, key(FAMILY));
-            (self.api.object_set_add)(os, key(FAMILYLANG));
-            (self.api.object_set_add)(os, key(FONTFORMAT));
-        }
-        let set = unsafe { (self.api.font_list)(self.config, p.1, os) };
+        let set = unsafe {
+            let valid = (self.api.add_bool)(p.1, key(OUTLINE), 1) != 0
+                && (!monospace || (self.api.add_integer)(p.1, key(SPACING), FC_MONO) != 0)
+                && [FAMILY, FAMILYLANG, FONTFORMAT].iter().all(|obj| (self.api.object_set_add)(os, key(obj)) != 0);
+            let set = valid.then(|| (self.api.font_list)(self.config, p.1, os));
+            (self.api.object_set_destroy)(os);
+            let Some(set) = set else { return Vec::new() };
+            FontSet(&self.api, set)
+        };
         let mut out = Vec::new();
-        for pat in self.patterns(set) {
+        for pat in set.patterns() {
             if !matches!(self.string(pat, FONTFORMAT, 0), Some(b"TrueType" | b"CFF")) {
                 continue;
             }
@@ -429,10 +447,6 @@ impl Fontconfig {
                     out.push(String::from_utf8_lossy(name).into_owned());
                 }
             }
-        }
-        unsafe {
-            if !set.is_null() { (self.api.font_set_destroy)(set); }
-            (self.api.object_set_destroy)(os);
         }
         out.retain(|s| !s.is_empty());
         out.sort_by_key(|s| s.to_lowercase());
@@ -465,9 +479,9 @@ pub fn faces(family: &str) -> Vec<aster_platform::FontFace> {
         let slant = n(fields.next()?)?;
         let width = n(fields.next()?)?;
         Some(aster_platform::FontFace {
-            weight: [(0,100), (40,200), (50,300), (55,350), (75,380), (80,400), (100,500), (180,600), (200,700), (205,800), (210,900), (215,1000)].into_iter().min_by_key(|(w, _)| (weight - w).abs())?.1,
+            weight: [(0,100), (40,200), (50,300), (55,350), (75,380), (80,400), (100,500), (180,600), (200,700), (205,800), (210,900), (215,1000)].into_iter().min_by_key(|(w, _)| weight.abs_diff(*w))?.1,
             style: if slant == 0 { 0 } else if slant == 110 { 1 } else { 2 },
-            stretch: [50,63,75,87,100,113,125,150,200].iter().enumerate().min_by_key(|(_, w)| (width - **w).abs())?.0 as u8 + 1,
+            stretch: [50,63,75,87,100,113,125,150,200].iter().enumerate().min_by_key(|(_, w)| width.abs_diff(**w))?.0 as u8 + 1,
         })
     }).collect()
 }

@@ -27,7 +27,7 @@ zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 aster-vt.workspace = true
 
-[target.'cfg(target_os = "linux")'.build-dependencies]
+[build-dependencies]
 naga = { version = "30", default-features = false, features = ["wgsl-in", "glsl-out"] }
 
 [[test]]

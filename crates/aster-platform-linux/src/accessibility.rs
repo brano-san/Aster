@@ -569,6 +569,14 @@ async fn emit(
         .await
 }
 
+fn child_index(tree: &Tree) -> HashMap<NodeId, Vec<NodeId>> {
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for node in &tree.nodes {
+        if let Some(parent) = node.parent { children.entry(parent).or_default().push(node.id); }
+    }
+    children
+}
+
 fn change_events(window: WindowId, old: Option<&Snapshot>, new: Option<&Snapshot>, last_announcement: &mut Option<u64>) -> Vec<Change> {
     let mut events = Vec::new();
     let object = |id| Object::Widget(window, id);
@@ -598,16 +606,19 @@ fn change_events(window: WindowId, old: Option<&Snapshot>, new: Option<&Snapshot
         events.push(Change { object: object(id), member: "Announcement", detail: "", first: 1, data: Payload::Text(text.to_owned()) });
     }
     if let (Some(old), Some(new)) = (old, new) {
+        let previous: HashMap<_, _> = old.tree.nodes.iter().map(|node| (node.id, node)).collect();
+        let old_index = child_index(&old.tree);
+        let new_index = child_index(&new.tree);
         for node in &new.tree.nodes {
-            let Some(before) = old.tree.node(node.id) else {
+            let Some(&before) = previous.get(&node.id) else {
                 continue;
             };
             let source = object(node.id);
-            let before_children: Vec<_> = children(Some(old), Some(node.id)).collect();
-            let after_children: Vec<_> = children(Some(new), Some(node.id)).collect();
+            let before_children = old_index.get(&node.id).map(Vec::as_slice).unwrap_or_default();
+            let after_children = new_index.get(&node.id).map(Vec::as_slice).unwrap_or_default();
             for (detail, from, to) in [
-                ("remove", &before_children, &after_children),
-                ("add", &after_children, &before_children),
+                ("remove", before_children, after_children),
+                ("add", after_children, before_children),
             ] {
                 let mut changed: Vec<_> = from
                     .iter()
@@ -863,7 +874,11 @@ impl Accessible {
 
     #[zbus(property)]
     fn child_count(&self) -> i32 {
-        index(self.get_children().len())
+        let state = self.0.service.state.read().unwrap();
+        index(match self.0.object {
+            Object::Application => state.windows.len(),
+            Object::Widget(window, id) => children(state.windows.get(&window), Some(id)).count(),
+        })
     }
 
     #[zbus(property)]

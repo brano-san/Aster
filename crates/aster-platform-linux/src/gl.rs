@@ -14,10 +14,10 @@ use glutin::platform::x11::X11GlConfigExt;
 use glutin::prelude::*;
 use glutin::surface::{SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::CStr;
 use std::num::NonZeroU32;
-use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 use std::thread::ThreadId;
 
 mod shader {
@@ -40,11 +40,11 @@ struct Shared {
     config: Config,
     program: glow::Program,
     reset_status: Option<ResetStatus>,
-    render_thread: Cell<Option<ThreadId>>,
+    render_thread: OnceLock<ThreadId>,
 }
 
 pub struct GlDevice {
-    shared: Rc<Shared>,
+    shared: Arc<Shared>,
     pub software: bool,
 }
 
@@ -98,23 +98,48 @@ unsafe fn program(gl: &glow::Context) -> Result<glow::Program, String> {
     Ok(program)
 }
 
-unsafe fn texture(gl: &glow::Context, w: u32, h: u32) -> Result<glow::Texture, PlatformError> {
-    let t = gl.create_texture().map_err(err)?;
-    gl.bind_texture(glow::TEXTURE_2D, Some(t));
-    gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, w as i32, h as i32);
-    Ok(t)
+fn rgba_len(w: u32, h: u32) -> Option<usize> {
+    let len = w.checked_mul(h)?.checked_mul(4)?;
+    (len > 0 && len <= i32::MAX as u32).then_some(len as usize)
+}
+
+fn upload_bytes(side: u32, slot: Slot, bytes: &[u8]) -> Option<&[u8]> {
+    if slot.x.checked_add(slot.w)? > side || slot.y.checked_add(slot.h)? > side { return None; }
+    bytes.get(..rgba_len(slot.w, slot.h)?)
+}
+
+unsafe fn framebuffer(gl: &glow::Context, w: u32, h: u32) -> Result<(glow::Framebuffer, glow::Texture), PlatformError> {
+    let limit = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
+    if w > limit || h > limit || rgba_len(w, h).is_none() {
+        return Err(err(format!("invalid texture size {w}x{h}, device limit {limit}")));
+    }
+    let tex = gl.create_texture().map_err(err)?;
+    let result = (|| {
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, w as i32, h as i32);
+        let status = gl.get_error();
+        if status != glow::NO_ERROR { return Err(err(format!("texture allocation: {status:#x}"))); }
+        let fbo = gl.create_framebuffer().map_err(err)?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(fbo);
+            return Err(err(format!("incomplete framebuffer: {status:#x}")));
+        }
+        Ok((fbo, tex))
+    })();
+    if result.is_err() { gl.delete_texture(tex); }
+    result
 }
 
 unsafe fn cleared_texture(gl: &glow::Context, side: u32) -> Result<glow::Texture, PlatformError> {
-    let t = texture(gl, side, side)?;
-    let fbo = gl.create_framebuffer().map_err(err)?;
-    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-    gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(t), 0);
+    let (fbo, tex) = framebuffer(gl, side, side)?;
     gl.clear_color(0.0, 0.0, 0.0, 0.0);
     gl.clear(glow::COLOR_BUFFER_BIT);
     gl.bind_framebuffer(glow::FRAMEBUFFER, None);
     gl.delete_framebuffer(fbo);
-    Ok(t)
+    Ok(tex)
 }
 
 unsafe fn update(gl: &glow::Context, tex: glow::Texture, slot: Slot, rgba: &[u8]) {
@@ -128,7 +153,7 @@ unsafe fn update(gl: &glow::Context, tex: glow::Texture, slot: Slot, rgba: &[u8]
         slot.h as i32,
         glow::RGBA,
         glow::UNSIGNED_BYTE,
-        glow::PixelUnpackData::Slice(Some(&rgba[..(slot.w * slot.h * 4) as usize])),
+        glow::PixelUnpackData::Slice(Some(rgba)),
     );
 }
 
@@ -208,7 +233,7 @@ pub(crate) fn window_visual(raw: RawDisplayHandle) -> Option<WindowVisual> {
 }
 
 impl GlDevice {
-    pub fn new(display: RawDisplayHandle) -> Result<Self, PlatformError> {
+    pub(super) fn new(display: RawDisplayHandle) -> Result<Self, PlatformError> {
         let (display, config) = window_config(display)?;
         Self::with_config(display, config)
     }
@@ -256,8 +281,9 @@ impl GlDevice {
                     .map(|p| std::mem::transmute::<*const std::ffi::c_void, ResetStatus>(p))
             })
             .flatten();
-            let program = program(&gl).map_err(|e| PlatformError::new(-1, format!("ui shader: {e}")))?;
-            let sampler = gl.create_sampler().map_err(err)?;
+            let unbind = |_: &String| { let _ = context.make_not_current_in_place(); };
+            let program = program(&gl).inspect_err(unbind).map_err(|e| PlatformError::new(-1, format!("ui shader: {e}")))?;
+            let sampler = gl.create_sampler().inspect_err(unbind).map_err(err)?;
             for (name, value) in [
                 (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
                 (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
@@ -279,16 +305,17 @@ impl GlDevice {
                 config,
                 program,
                 reset_status,
-                render_thread: Cell::new(None),
+                render_thread: OnceLock::new(),
             };
-            Ok(Self { shared: Rc::new(shared), software })
+            #[expect(clippy::arc_with_non_send_sync)]
+            let shared = Arc::new(shared);
+            Ok(Self { shared, software })
         }
     }
 
     fn bind_to_current_thread(&self) -> Result<(), PlatformError> {
         let me = std::thread::current().id();
-        let owner = *self.shared.render_thread.get().get_or_insert(me);
-        self.shared.render_thread.set(Some(owner));
+        let owner = *self.shared.render_thread.get_or_init(|| me);
         if owner != me {
             return Err(PlatformError::new(-1, "the graphics device already renders on another thread"));
         }
@@ -317,17 +344,19 @@ enum Target {
 
 pub struct GlRenderer {
     frames: aster_gfx::damage::Frames,
-    shared: Rc<Shared>,
+    shared: Arc<Shared>,
     target: Target,
     vao: glow::VertexArray,
     instances: glow::Buffer,
     globals: glow::Buffer,
     atlas: glow::Texture,
+    atlas_size: u32,
+    lost: bool,
     size: (u32, u32),
 }
 
 impl GlRenderer {
-    pub fn new(dev: &GlDevice, window: RawWindowHandle, (w, h): (u32, u32), atlas_size: u32) -> Result<Self, PlatformError> {
+    pub(super) fn new(dev: &GlDevice, window: RawWindowHandle, (w, h): (u32, u32), atlas_size: u32) -> Result<Self, PlatformError> {
         let _span = tracing::info_span!("renderer_new", software = dev.software).entered();
         dev.bind_to_current_thread()?;
         let s = &dev.shared;
@@ -342,10 +371,9 @@ impl GlRenderer {
         let s = &dev.shared;
         s.context.make_current_surfaceless().map_err(err)?;
         unsafe {
-            let fbo = s.gl.create_framebuffer().map_err(err)?;
-            let tex = texture(&s.gl, w.max(1), h.max(1))?;
-            s.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            s.gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
+            let (fbo, tex) = framebuffer(&s.gl, w.max(1), h.max(1)).inspect_err(|_| {
+                let _ = s.context.make_not_current_in_place();
+            })?;
             Self::with_target(dev, Target::Offscreen(fbo, tex), (w, h), atlas_size)
         }
     }
@@ -353,9 +381,28 @@ impl GlRenderer {
     fn with_target(dev: &GlDevice, target: Target, (w, h): (u32, u32), atlas_size: u32) -> Result<Self, PlatformError> {
         let gl = &dev.shared.gl;
         unsafe {
-            let instances = gl.create_buffer().map_err(err)?;
-            let globals = gl.create_buffer().map_err(err)?;
-            let vao = gl.create_vertex_array().map_err(err)?;
+            let mut buffers = Vec::with_capacity(2);
+            let mut array = None;
+            let allocate = (|| {
+                for _ in 0..2 { buffers.push(gl.create_buffer().map_err(err)?); }
+                let vao = gl.create_vertex_array().map_err(err)?;
+                array = Some(vao);
+                Ok((vao, cleared_texture(gl, atlas_size)?))
+            })();
+            let (vao, atlas) = match allocate {
+                Ok(pair) => pair,
+                Err(error) => {
+                    for buffer in buffers { gl.delete_buffer(buffer); }
+                    if let Some(vao) = array { gl.delete_vertex_array(vao); }
+                    if let Target::Offscreen(fbo, tex) = target {
+                        gl.delete_framebuffer(fbo);
+                        gl.delete_texture(tex);
+                    }
+                    let _ = dev.shared.context.make_not_current_in_place();
+                    return Err(error);
+                }
+            };
+            let (instances, globals) = (buffers[0], buffers[1]);
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(instances));
             let stride = size_of::<Instance>() as i32;
@@ -374,7 +421,6 @@ impl GlRenderer {
                 gl.vertex_attrib_divisor(loc, 1);
             }
             gl.bind_vertex_array(None);
-            let atlas = cleared_texture(gl, atlas_size)?;
             tracing::info!(software = dev.software, "renderer ready");
             Ok(Self {
                 frames: Default::default(),
@@ -384,6 +430,8 @@ impl GlRenderer {
                 instances,
                 globals,
                 atlas,
+                atlas_size,
+                lost: false,
                 size: (w.max(1), h.max(1)),
             })
         }
@@ -403,37 +451,36 @@ impl GlRenderer {
         if (width, height) == self.size {
             return;
         }
-        self.frames = Default::default();
-        self.size = (width, height);
+        if width > i32::MAX as u32 || height > i32::MAX as u32 { return; }
         let s = &self.shared;
         match &mut self.target {
             Target::Window(surface) => surface.resize(&s.context, size(width), size(height)),
             Target::Offscreen(fbo, tex) => unsafe {
-                if !s.has_context() {
-                    return;
-                }
-                s.gl.delete_texture(*tex);
-                match texture(&s.gl, width, height) {
-                    Ok(t) => *tex = t,
+                if !s.has_context() { self.lost = true; return; }
+                let (next_fbo, next_tex) = match framebuffer(&s.gl, width, height) {
+                    Ok(pair) => pair,
                     Err(e) => return tracing::warn!("offscreen texture: {e}"),
-                }
-                s.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(*fbo));
-                s.gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(*tex), 0);
+                };
+                s.gl.delete_framebuffer(std::mem::replace(fbo, next_fbo));
+                s.gl.delete_texture(std::mem::replace(tex, next_tex));
             },
         }
+        self.frames = Default::default();
+        self.size = (width, height);
     }
 
     pub fn read_pixels(&self) -> Vec<u8> {
         let (w, h) = self.size;
-        let mut out = vec![0u8; (w * h * 4) as usize];
-        if self.make_current().is_err() {
-            return out;
-        }
+        let Some(len) = rgba_len(w, h) else { return Vec::new() };
+        let mut out = Vec::new();
+        if self.make_current().is_err() || out.try_reserve_exact(len).is_err() { return out; }
+        out.resize(len, 0);
         unsafe {
-            if let Target::Offscreen(fbo, _) = &self.target {
-                self.shared.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(*fbo));
-            }
-            self.shared.gl.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut out)));
+            let fbo = match self.target { Target::Offscreen(fbo, _) => Some(fbo), Target::Window(_) => None };
+            let gl = &self.shared.gl;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, fbo);
+            gl.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut out)));
+            if gl.get_error() != glow::NO_ERROR { out.clear(); }
         }
         out
     }
@@ -446,13 +493,14 @@ impl GlRenderer {
     }
 
     pub fn upload(&mut self, slot: Slot, rgba: &[u8]) {
-        if self.shared.has_context() {
-            unsafe { update(&self.shared.gl, self.atlas, slot, rgba) };
-        }
+        let Some(rgba) = upload_bytes(self.atlas_size, slot, rgba) else { return };
+        if !self.shared.has_context() { self.lost = true; return; }
+        unsafe { update(&self.shared.gl, self.atlas, slot, rgba) };
     }
 
     pub fn render(&mut self, list: &DrawList) -> Result<(), RenderError> {
         let _span = tracing::trace_span!("render", n = list.instances.len()).entered();
+        if self.lost { return Err(RenderError::DeviceLost); }
         self.make_current()?;
         let s = &*self.shared;
         let gl = &s.gl;
@@ -485,11 +533,15 @@ impl GlRenderer {
             if s.reset_status.is_some_and(|status| status() != glow::NO_ERROR) {
                 return Err(RenderError::DeviceLost);
             }
-            if let Some(path) = capture_path() {
-                let mut pixels = vec![0u8; (w * h * 4) as usize];
-                gl.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
-                let tmp = path.with_extension("tmp");
-                let _ = std::fs::write(&tmp, aster_platform::capture::bottom_up_rgba(w, h, &pixels)).and_then(|_| std::fs::rename(&tmp, path));
+            match gl.get_error() {
+                glow::NO_ERROR => {}
+                glow::CONTEXT_LOST => return Err(RenderError::DeviceLost),
+                code => return Err(RenderError::Other(err(format!("GL draw: {code:#x}")))),
+            }
+            if let Some(capture) = crate::capture::current() {
+                let pixels = self.read_pixels();
+                if pixels.is_empty() { return Err(RenderError::Other(err("GL capture failed"))); }
+                capture.submit(w, h, pixels);
             }
         }
         match &self.target {
@@ -504,20 +556,6 @@ impl GlRenderer {
             Target::Offscreen(..) => Ok(()),
         }
     }
-}
-
-pub fn capture_path() -> Option<&'static std::path::Path> {
-    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        let path = std::env::var_os("ASTER_CAPTURE").map(std::path::PathBuf::from)?;
-        let ms = std::env::var("ASTER_CAPTURE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-            std::process::exit(0);
-        });
-        Some(path)
-    })
-    .as_deref()
 }
 
 fn bytes<T>(data: &[T]) -> &[u8] {
@@ -540,6 +578,7 @@ impl Drop for GlRenderer {
                 gl.delete_framebuffer(fbo);
                 gl.delete_texture(tex);
             }
+            let _ = s.context.make_not_current_in_place();
         }
     }
 }

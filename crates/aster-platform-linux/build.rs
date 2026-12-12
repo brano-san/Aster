@@ -1,10 +1,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=shaders/ui.wgsl");
-    #[cfg(target_os = "linux")]
-    glsl::generate();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") { glsl::generate(); }
 }
 
-#[cfg(target_os = "linux")]
 mod glsl {
     use naga::back::glsl::{Options, PipelineOptions, Version, Writer, WriterFlags};
     use naga::valid::{Capabilities, ValidationFlags, Validator};

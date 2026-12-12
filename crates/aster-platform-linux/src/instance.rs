@@ -1,9 +1,9 @@
 use std::io::{self, Write};
 use aster_platform::instance::{self as wire, Query};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
@@ -32,14 +32,38 @@ pub fn listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> { l
 
 pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: Sender<Query>) -> Option<Receiver<String>> { listen_inner(wake, Some(queries)) }
 
-fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<Sender<Query>>) -> Option<Receiver<String>> {
-    let path = path();
-    if UnixStream::connect(&path).is_ok() {
-        return None;
+fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    name.into()
+}
+
+fn bind_listener(path: &Path) -> io::Result<UnixListener> {
+    let uid = unsafe { libc::geteuid() };
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(lock_path(path))?;
+    let info = lock.metadata()?;
+    if !info.is_file() || info.uid() != uid { return Err(io::ErrorKind::PermissionDenied.into()); }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Err(io::Error::last_os_error()); }
+    match std::fs::symlink_metadata(path) {
+        Ok(info) if info.file_type().is_socket() && info.uid() == uid => {
+            match UnixStream::connect(path) {
+                Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => std::fs::remove_file(path)?,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).ok()?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok()?;
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<Sender<Query>>) -> Option<Receiver<String>> {
+    let listener = bind_listener(&path()).ok()?;
     let (tx, rx) = channel();
     let spawned = std::thread::Builder::new().name("aster-instance".into()).spawn(move || {
         let server = wire::Server::default();
@@ -65,11 +89,15 @@ pub fn query(message: &str) -> io::Result<String> {
     wire::read_reply(&mut stream)
 }
 
+fn deliver(mut stream: UnixStream, message: &str, check: impl FnOnce(&UnixStream) -> io::Result<()>) -> io::Result<()> {
+    check(&stream)?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+    stream.write_all(message.as_bytes())?;
+    stream.flush()
+}
+
 pub fn send(message: &str) -> bool {
-    match UnixStream::connect(path()) {
-        Ok(mut stream) => stream.set_write_timeout(Some(std::time::Duration::from_secs(30))).and_then(|_| stream.write_all(message.as_bytes())).and_then(|()| stream.flush()).is_ok(),
-        Err(_) => false,
-    }
+    UnixStream::connect(path()).and_then(|stream| deliver(stream, message, same_user)).is_ok()
 }
 
 #[cfg(test)]

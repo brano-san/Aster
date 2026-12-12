@@ -91,3 +91,45 @@ fn portal_activation_follows_the_first_remaining_window() {
     }
     assert_eq!(targets, [3, 5, 6]);
 }
+
+#[test]
+fn file_drop_rejects_controls_and_oversized_lists() {
+    for suffix in ["%00", "%0A", "%0d", "%1B", "%C2%85"] {
+        assert!(file_uri_path(&format!("file:///dir/{suffix}")).is_none());
+    }
+    assert_eq!(drop_paths(b"# note\r\nfile:///a\r\nfile:///b".as_slice()), ["/a", "/b"]);
+    assert!(drop_paths("file:///a\n".repeat(MAX_DROP_FILES + 1).as_bytes()).is_empty());
+    assert!(drop_paths(std::io::Read::take(std::io::repeat(b'a'), MAX_DROP_BYTES + 1)).is_empty());
+}
+
+#[test]
+fn transfer_reuse_close_and_timeout_discard_late_results() {
+    let mut transfers = Transfers::default();
+    let id = winit::data_transfer::DataTransferId::from_raw(1);
+    let deadline = Instant::now();
+    let old = AsyncRequestSerial::get();
+    let next = AsyncRequestSerial::get();
+    for serial in [old, next] {
+        transfers.drags.insert(id, FileDrag { serial, deadline, window: 4, position: (0., 0.), paths: None, dropped: true });
+    }
+    assert_eq!(transfers.drag(old), None);
+    assert_eq!(transfers.drag(next), Some(id));
+    transfers.close(4);
+    assert_eq!(transfers.drag(next), None);
+    let (tx, rx) = mpsc::channel();
+    transfers.clipboard.insert(old, ClipboardRequest { window: 1, deadline,
+        target: ClipboardTarget::Terminal(true, Box::new(move |data| tx.send(data.is_err()).unwrap())) });
+    assert_eq!(transfers.next_deadline(), Some(deadline));
+    transfers.expire(deadline);
+    assert_eq!(rx.try_recv(), Ok(true));
+    assert!(transfers.next_deadline().is_none());
+}
+
+#[test]
+fn abandoned_clipboard_worker_completes_the_request_once() {
+    let (tx, rx) = mpsc::channel();
+    let reply = ClipboardReply(Some(Box::new(move |data| tx.send(data.err().map(|e| e.kind())).unwrap())));
+    drop(reply);
+    assert_eq!(rx.try_recv(), Ok(Some(std::io::ErrorKind::Interrupted)));
+    assert!(rx.try_recv().is_err());
+}

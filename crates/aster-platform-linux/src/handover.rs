@@ -80,11 +80,16 @@ fn adopted<T>(id: u64, result: io::Result<T>) -> Option<T> {
 
 pub fn restore(endpoint: &str, fd: RawFd) -> io::Result<Restored> {
     if fd < 3 || endpoint != crate::pty_host::endpoint()? { return Err(bad()); }
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if copy < 0 { return Err(io::Error::last_os_error()); }
+    let socket = unsafe { UnixDatagram::from_raw_fd(copy) };
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut length = size_of::<libc::ucred>() as libc::socklen_t;
-    if unsafe { libc::getsockopt(fd,libc::SOL_SOCKET,libc::SO_PEERCRED,(&mut cred as *mut libc::ucred).cast(),&mut length) } != 0 ||
-        cred.pid != std::process::id() as i32 || cred.uid != unsafe { libc::geteuid() } { return Err(bad()); }
-    let socket = unsafe { UnixDatagram::from_raw_fd(fd) };
+    if unsafe { libc::getsockopt(copy,libc::SOL_SOCKET,libc::SO_PEERCRED,(&mut cred as *mut libc::ucred).cast(),&mut length) } != 0 ||
+        length as usize != size_of::<libc::ucred>() || cred.pid != std::process::id() as i32 || cred.uid != unsafe { libc::geteuid() } { return Err(bad()); }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 || flags & libc::FD_CLOEXEC != 0 { return Err(bad()); }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 { return Err(io::Error::last_os_error()); }
     let mut files = receive_files(&socket)?.into_iter();
     let mut meta = files.next().ok_or_else(bad)?;
     let seals = unsafe { libc::fcntl(meta.as_raw_fd(),libc::F_GET_SEALS) };

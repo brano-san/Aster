@@ -5,6 +5,7 @@ mod graphics_file;
 mod power;
 mod animations;
 mod autostart;
+mod capture;
 mod child_env;
 mod desktop;
 mod dns;
@@ -205,7 +206,6 @@ impl Platform for Linux {
     }
 
     fn secret_set(key: &str, value: &str) -> bool {
-        use std::io::Write;
         let child = crate::child_env::command("secret-tool")
             .args(["store", &format!("--label=Aster {key}"), "service", "aster", "account", key])
             .stdin(std::process::Stdio::piped())
@@ -213,8 +213,7 @@ impl Platform for Linux {
             .stderr(std::process::Stdio::null())
             .spawn();
         let Ok(mut child) = child else { return false };
-        let wrote = child.stdin.take().is_some_and(|mut i| i.write_all(value.as_bytes()).is_ok());
-        wrote && child.wait().is_ok_and(|s| s.success())
+        store_succeeded(&mut child, value)
     }
 
     fn secret_delete(key: &str) {
@@ -273,7 +272,7 @@ impl Platform for Linux {
         let target = target.to_owned();
         let _ = std::thread::Builder::new().name("aster-open".into()).spawn(move || {
             if let Err(e) = crate::child_env::command("xdg-open").arg(&target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
-                tracing::warn!("xdg-open {target}: {e}");
+                tracing::warn!("cannot open target: {e}");
             }
         });
     }
@@ -323,3 +322,13 @@ impl Renderer for LinuxRenderer {
         self.gl.render(list)
     }
 }
+
+fn store_succeeded(child: &mut std::process::Child, value: &str) -> bool {
+    use std::io::Write;
+    let wrote = child.stdin.take().is_some_and(|mut i| i.write_all(value.as_bytes()).is_ok());
+    child.wait().is_ok_and(|s| s.success()) && wrote
+}
+
+#[cfg(test)]
+#[path = "../test/lib.rs"]
+mod tests;

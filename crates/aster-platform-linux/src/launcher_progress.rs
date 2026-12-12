@@ -28,15 +28,18 @@ async fn publish(mut receiver: watch::Receiver<Windows>) {
     let mut connection = None;
     while receiver.changed().await.is_ok() {
         let progress = receiver.borrow_and_update().values().max_by_key(|p| (p.state == ProgressState::Error, p.percent)).copied();
-        if connection.is_none() { connection = zbus::Connection::session().await.ok(); }
-        let Some(bus) = connection.as_ref() else { continue };
         let properties = std::collections::HashMap::from([
             ("progress-visible", Value::from(progress.is_some())),
             ("progress", Value::from(progress.map_or(0.0, |p| f64::from(p.percent) / 100.0))),
             ("urgent", Value::from(progress.is_some_and(|p| p.state == ProgressState::Error))),
         ]);
-        if bus.emit_signal(None::<&str>, "/org/aster/Launcher", "com.canonical.Unity.LauncherEntry", "Update", &("application://aster.desktop", properties)).await.is_err() {
-            connection = None;
-        }
+        connection = crate::desktop::bus_call(std::time::Duration::from_secs(3), async {
+            let bus = match connection.take() {
+                Some(bus) => bus,
+                None => zbus::Connection::session().await?,
+            };
+            bus.emit_signal(None::<&str>, "/org/aster/Launcher", "com.canonical.Unity.LauncherEntry", "Update", &("application://aster.desktop", properties)).await?;
+            Ok(bus)
+        }).await.ok();
     }
 }

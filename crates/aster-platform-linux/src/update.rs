@@ -13,7 +13,7 @@ fn failed(e: impl std::fmt::Display) -> PlatformError {
 
 fn curl() -> std::process::Command {
     let mut cmd = crate::child_env::command("curl");
-    cmd.args(["--disable", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "30", "--max-time", "900", "-A", concat!("Aster/", env!("CARGO_PKG_VERSION"))]);
+    cmd.args(["--disable", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "30", "--max-time", "900", "-A", concat!("Aster/", env!("CARGO_PKG_VERSION"))]);
     cmd
 }
 
@@ -29,25 +29,31 @@ fn start_curl(url: &str) -> Result<std::process::Child, PlatformError> {
         })
 }
 
+fn read_lengths(headers: impl Read, length: &AtomicU64) {
+    let mut success = false;
+    for line in BufReader::new(headers).lines().map_while(Result::ok) {
+        let line = line.trim();
+        if line.starts_with("HTTP/") {
+            success = line.split_whitespace().nth(1).is_some_and(|code| code.starts_with('2'));
+            length.store(0, Ordering::Release);
+        } else if success {
+            if let Some((key, value)) = line.split_once(':') {
+                if key.eq_ignore_ascii_case("content-length") { length.store(value.trim().parse().unwrap_or(0), Ordering::Release); }
+            }
+        }
+    }
+}
+
 pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError> {
     if !url.starts_with("https://") {
-        return Err(failed(format!("{url}: only https addresses are downloaded")));
+        return Err(failed("only https addresses are downloaded"));
     }
     let mut child = start_curl(url)?;
     let (Some(mut body), Some(headers)) = (child.stdout.take(), child.stderr.take()) else { return Err(failed("curl: no output")) };
     let length = Arc::new(AtomicU64::new(0));
     let seen = length.clone();
     let reader = std::thread::spawn(move || {
-        let mut message = String::new();
-        for line in BufReader::new(headers).lines().map_while(Result::ok) {
-            let line = line.trim();
-            match line.split_once(':') {
-                Some((k, v)) if k.eq_ignore_ascii_case("content-length") => seen.store(v.trim().parse().unwrap_or(0), Ordering::Release),
-                _ if line.starts_with("curl:") => message = line.to_owned(),
-                _ => {}
-            }
-        }
-        message
+        read_lengths(headers, &seen);
     });
     let mut buf = vec![0u8; CHUNK];
     let mut received = 0u64;
@@ -71,10 +77,10 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
         let _ = child.kill();
     }
     let status = child.wait().map_err(failed)?;
-    let message = reader.join().unwrap_or_default();
+    let _ = reader.join();
     outcome?;
     if !status.success() {
-        return Err(PlatformError::new(status.code().unwrap_or(-1).into(), if message.is_empty() { format!("curl failed on {url}") } else { message }));
+        return Err(PlatformError::new(status.code().unwrap_or(-1).into(), format!("download failed ({status})")));
     }
     Ok(())
 }
@@ -82,10 +88,10 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
 pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<aster_platform::http::Response, PlatformError> {
     use std::os::{fd::{AsRawFd, FromRawFd}, unix::process::CommandExt};
     use std::io::{Seek, SeekFrom};
-    use aster_platform::http::{validate, MAX_RESPONSE};
+    use aster_platform::http::validate;
     validate(method, url, headers, body)?;
     let mut cmd = curl();
-    cmd.args(["-sS", "--globoff", "--suppress-connect-headers", "--include", "--header", "Expect:", "--header", "@-", "--request", method]);
+    cmd.args(["-sS", "--suppress-connect-headers", "--include", "--header", "Expect:", "--header", "@-", "--request", method]);
     let mut payload = None;
     if method == "PUT" {
         let fd = unsafe { libc::memfd_create(c"aster-sync".as_ptr(), libc::MFD_CLOEXEC) };
@@ -103,20 +109,25 @@ pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)]
         let mut input = child.stdin.take().ok_or_else(|| failed("Missing request input"))?;
         for (k,v) in headers { writeln!(input, "{k}: {v}").map_err(failed)?; }
         drop(input);
-        let mut bytes = Vec::new();
-        child.stdout.take().ok_or_else(|| failed("Missing response"))?.take((MAX_RESPONSE + 65537) as u64).read_to_end(&mut bytes).map_err(failed)?;
-        let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").filter(|n| *n <= 65536).ok_or_else(|| failed("Invalid HTTP headers"))?;
-        if bytes.len() - end - 4 > MAX_RESPONSE { return Err(failed("HTTPS response too large")); }
-        let head = String::from_utf8_lossy(&bytes[..end]);
-        let mut lines = head.lines();
-        let code = lines.next().and_then(|s| s.split_whitespace().nth(1)).and_then(|n| n.parse().ok()).ok_or_else(|| failed("Invalid HTTP status"))?;
-        let fields = lines.filter_map(|l| l.split_once(':')).map(|(k,v)| (k.trim().into(), v.trim().into())).collect();
-        Ok((code, fields, bytes.split_off(end + 4)))
+        read_response(child.stdout.take().ok_or_else(|| failed("Missing response"))?)
     })();
     if result.is_err() { let _ = child.kill(); }
     let status = child.wait().map_err(failed)?;
     if !status.success() && result.is_ok() { return Err(failed(format!("curl exited with {status}"))); }
     result
+}
+
+fn read_response(reader: impl Read) -> Result<aster_platform::http::Response, PlatformError> {
+    use aster_platform::http::MAX_RESPONSE;
+    let mut bytes = Vec::new();
+    reader.take((MAX_RESPONSE + 65536 + 4 + 1) as u64).read_to_end(&mut bytes).map_err(failed)?;
+    let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").filter(|n| *n <= 65536).ok_or_else(|| failed("Invalid HTTP headers"))?;
+    if bytes.len() - end - 4 > MAX_RESPONSE { return Err(failed("HTTPS response too large")); }
+    let head = String::from_utf8_lossy(&bytes[..end]);
+    let mut lines = head.lines();
+    let code = lines.next().and_then(|s| s.split_whitespace().nth(1)).and_then(|n| n.parse().ok()).ok_or_else(|| failed("Invalid HTTP status"))?;
+    let fields = lines.filter_map(|l| l.split_once(':')).map(|(k,v)| (k.trim().into(), v.trim().into())).collect();
+    Ok((code, fields, bytes.split_off(end + 4)))
 }
 
 fn alive(pid: u32) -> bool {

@@ -2,7 +2,8 @@ use super::*;
 
 #[test]
 fn desktop_exec_escapes_each_argument() {
-    assert_eq!(exec("/opt/Aster $test/aster", &["profile", "a\"b", "a\\b", "a`b", "%f;\n"]), r#""/opt/Aster \\$test/aster" "profile" "a\\"b" "a\\\\b" "a\\`b" "%%f;\n""#);
+    assert_eq!(exec("/opt/Aster $test/aster", &["profile", "a\"b", "a\\b", "a`b", "%f;\n"]), r#""/opt/Aster \\$test/aster" profile "a\\"b" "a\\\\b" "a\\`b" "%%f;\n""#);
+    assert_eq!(exec("/home/ann/.local/bin/aster", &["--hidden", "50%", ""]), r#"/home/ann/.local/bin/aster --hidden 50%% """#);
 }
 
 #[test]
@@ -12,7 +13,7 @@ fn desktop_actions_use_unique_ids_and_exact_profile_names() {
     assert!(text.contains("X-TerminalArgExec=-e\nX-TerminalArgDir=--working-directory\n"));
     assert!(text.contains("Actions=new-window;profile-0;profile-1;\n"));
     assert!(text.contains("[Desktop Action new-window]\nName=New window\n"));
-    assert!(text.contains("[Desktop Action profile-0]\nName=Work; dev\nExec=\"/opt/Aster/aster\" \"profile\" \"Work; dev\"\n"));
+    assert!(text.contains("[Desktop Action profile-0]\nName=Work; dev\nExec=/opt/Aster/aster profile \"Work; dev\"\n"));
     assert!(text.contains(r"Name=Name\n[Entry]"));
     assert!(launcher("/opt/Aster/aster", &[]).contains("Actions=new-window;\n"));
 }
@@ -75,4 +76,32 @@ fn disabling_links_preserves_other_handlers_and_sections() {
     let original = format!("{other}{defaults}{HANDLER}=aster.desktop;fallback.desktop;\n");
     assert_eq!(without_handler(&original), format!("{other}{defaults}{HANDLER}=fallback.desktop;\n"));
     assert_eq!(without_handler(&format!("{defaults}{HANDLER}=aster.desktop\n")), defaults);
+}
+
+#[test]
+fn silent_bus_does_not_block_the_next_update() {
+    use std::time::Duration;
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let stalled = bus_call::<()>(Duration::ZERO, std::future::pending()).await;
+        assert_eq!(stalled.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(bus_call(Duration::ZERO, async { Ok(()) }).await.is_ok());
+    });
+}
+
+#[test]
+fn replacing_a_capture_preserves_neighbors_and_cleans_failed_staging() {
+    let dir = std::env::temp_dir().join(format!("aster-replace-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("shot.png");
+    let neighbor = path.with_extension("tmp");
+    fs::write(&neighbor, b"keep").unwrap();
+    std::os::unix::fs::symlink(&neighbor, &path).unwrap();
+    replace(&path, b"new").unwrap();
+    assert_eq!(fs::read(&neighbor).unwrap(), b"keep");
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    let blocked = dir.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    assert!(replace(&blocked, b"fail").is_err());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    fs::remove_dir_all(dir).unwrap();
 }

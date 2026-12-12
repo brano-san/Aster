@@ -90,3 +90,42 @@ fn attaching_after_fork_does_not_duplicate_the_master() {
         .filter(|path| path == &target).count();
     assert_eq!(count, 1);
 }
+
+#[test]
+fn spawn_reports_exec_failure_before_returning_a_pty() {
+    let req = SpawnRequest { command: "/dev/null/missing".into(), ..Default::default() };
+    assert!(spawn(&req).is_err());
+}
+
+#[test]
+fn launch_uses_the_child_search_path() {
+    let exe = std::env::current_exe().unwrap();
+    let req = SpawnRequest {
+        command: exe.file_name().unwrap().to_string_lossy().into_owned(),
+        args: vec!["--list".into(), "--exact".into(), "no-tests".into()],
+        env: vec![("PATH".into(), exe.parent().unwrap().to_string_lossy().into_owned())],
+        ..Default::default()
+    };
+    assert_eq!((spawn(&req).unwrap().wait)(), Some(0));
+}
+
+#[test]
+fn immediate_exit_is_reaped_with_its_status() {
+    let req = SpawnRequest { command: std::env::current_exe().unwrap().to_string_lossy().into_owned(), args: vec!["--list".into(), "--exact".into(), "no-tests".into()], ..Default::default() };
+    let spawned = spawn(&req).unwrap();
+    assert_eq!((spawned.wait)(), Some(0));
+}
+
+#[test]
+fn both_pty_ends_are_close_on_exec_before_fork() {
+    let (master, slave) = open_pair(&winsize(80, 24)).unwrap();
+    for fd in [master, slave] {
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+    }
+}
+
+#[test]
+fn argument_errors_omit_the_value() {
+    assert!(!cstr("private\0value").unwrap_err().message.contains("private"));
+}

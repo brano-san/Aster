@@ -3,7 +3,7 @@
 use aster_core::app::App;
 use aster_core::config::Config;
 use aster_core::profile::Profile;
-use aster_gfx::text::Gfx;
+use aster_gfx::text::{Gfx, TextBackend};
 use aster_platform_linux::{GlDevice, GlRenderer, LinuxText};
 use aster_vt::fixture::{Chunking, Fixture};
 use std::sync::Arc;
@@ -52,16 +52,23 @@ fn replay_fixture_renders_the_same_pixels_across_read_boundaries() {
     let mut renderer = GlRenderer::offscreen(&device, (w, h), 2048).expect("offscreen renderer");
     let mut gfx = Gfx::new(LinuxText::new(), 2048);
     let mut app = App::new(Config::default(), vec![Profile::new("local:sh", "sh", "/bin/sh", &[])], true, None, Arc::new(|| {}));
+    let (wake, ready) = std::sync::mpsc::channel();
+    gfx.text.set_font_waker(Arc::new(move || { let _ = wake.send(()); }));
     app.set_system_animations(false);
     app.set_viewport(w, h, 1.0);
     app.open_default_tab();
     let terminal = app.focused_terminal().expect("terminal");
-    let blank = render(&mut app, &mut gfx, &mut renderer);
+    let mut settled = |app: &mut App, gfx: &mut Gfx<LinuxText>| loop {
+        let frame = render(app, gfx, &mut renderer);
+        if gfx.text.fonts_ready() { break frame; }
+        ready.recv_timeout(std::time::Duration::from_secs(30)).expect("font readiness");
+    };
+    let blank = settled(&mut app, &mut gfx);
     let fixture = Fixture::from_json(include_bytes!("../../aster-vt/test/fixtures/reflow.json")).unwrap();
     let mut expected = None;
     for chunking in Chunking::ALL {
         *terminal.lock() = fixture.verify_and_replay(chunking).unwrap();
-        let pixels = render(&mut app, &mut gfx, &mut renderer);
+        let pixels = settled(&mut app, &mut gfx);
         if let Some(expected) = &expected {
             assert!(pixels == *expected, "frame pixels differ for {chunking:?}");
         } else {
@@ -69,4 +76,25 @@ fn replay_fixture_renders_the_same_pixels_across_read_boundaries() {
             expected = Some(pixels);
         }
     }
+}
+
+#[test]
+fn a_device_cannot_render_on_a_second_thread_while_a_target_exists() {
+    let Ok(device) = GlDevice::headless() else { return };
+    let renderer = GlRenderer::offscreen(&device, (8, 8), 32).unwrap();
+    let result = std::thread::spawn(move || GlRenderer::offscreen(&device, (8, 8), 32).is_err());
+    drop(renderer);
+    assert!(result.join().unwrap());
+}
+
+#[test]
+fn invalid_texture_sizes_keep_the_previous_target_usable() {
+    let Ok(device) = GlDevice::headless() else { return };
+    assert!(GlRenderer::offscreen(&device, (u32::MAX, 1), 32).is_err());
+    assert!(GlRenderer::offscreen(&device, (8, 8), u32::MAX).is_err());
+    let mut renderer = GlRenderer::offscreen(&device, (8, 8), 32).unwrap();
+    renderer.resize(u32::MAX, 1);
+    assert_eq!(renderer.read_pixels().len(), 8 * 8 * 4);
+    renderer.resize(0, 0);
+    assert_eq!(renderer.read_pixels().len(), 4);
 }

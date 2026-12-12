@@ -40,3 +40,25 @@ fn text_differences_keep_wide_characters_and_combining_marks_at_scalar_offsets()
     let (offset, deleted, inserted) = text_change("a界旧e\u{301}", "a界新しいe\u{301}");
     assert_eq!((offset, deleted, inserted), (2, "旧", "新しい"));
 }
+
+#[test]
+fn scrolling_checks_both_ends_in_scalar_positions() {
+    for kind in 0..=6 {
+        assert_eq!(text::scroll_target("a界", 0, 3, kind), None);
+    }
+    assert_eq!(text::scroll_target("a界", 0, 2, 1), Some((1, Some(false))));
+    assert_eq!(text::scroll_target("", 0, 0, 0), Some((0, Some(true))));
+}
+
+#[test]
+fn child_index_preserves_sibling_order_across_nested_groups() {
+    let node = |id, parent| Node {
+        id, parent, role: Role::List, name: String::new(), bounds: Rect::new(0., 0., 1., 1.),
+        focusable: false, selected: false, invokable: false, text: None,
+    };
+    let tree = Tree {
+        nodes: vec![node(ROOT, None), node(4, Some(ROOT)), node(3, Some(4)), node(2, Some(ROOT))],
+        ..Tree::default()
+    };
+    assert_eq!(child_index(&tree), HashMap::from([(ROOT, vec![4, 2]), (4, vec![3])]));
+}

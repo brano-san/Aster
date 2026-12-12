@@ -145,11 +145,11 @@ impl AccessibleText {
     }
 
     fn scroll_substring_to(&self, start_offset: i32, end_offset: i32, scroll_type: u32) -> bool {
-        if start_offset < 0 || end_offset < start_offset || scroll_type > 6 { return false; }
-        let top = match scroll_type { 0 | 2 => Some(true), 1 | 3 => Some(false), _ => None };
-        let offset = if top == Some(false) { (end_offset - 1).max(start_offset) } else { start_offset } as usize;
-        self.0.apply(|node| (node.role == Role::Terminal && offset <= node.text.as_ref()?.value.chars().count())
-            .then_some(Action::RevealText { node: node.id, offset, top }))
+        self.0.apply(|node| {
+            if node.role != Role::Terminal { return None; }
+            let (offset, top) = scroll_target(&node.text.as_ref()?.value, start_offset, end_offset, scroll_type)?;
+            Some(Action::RevealText { node: node.id, offset, top })
+        })
     }
 
     fn get_default_attributes(&self) -> HashMap<String, String> {
@@ -159,6 +159,13 @@ impl AccessibleText {
     fn get_default_attribute_set(&self) -> HashMap<String, String> {
         self.get_default_attributes()
     }
+}
+
+pub(super) fn scroll_target(value: &str, start: i32, end: i32, kind: u32) -> Option<(usize, Option<bool>)> {
+    if start < 0 || end < start || kind > 6 || end as usize > value.chars().count() { return None; }
+    let top = match kind { 0 | 2 => Some(true), 1 | 3 => Some(false), _ => None };
+    let offset = if top == Some(false) { (end - 1).max(start) } else { start };
+    Some((offset as usize, top))
 }
 
 impl AccessibleText {

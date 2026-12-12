@@ -43,3 +43,24 @@ fn configs_without_eight_bit_color_are_skipped() {
     assert_eq!(pick(&[narrow]), None);
     assert_eq!(pick(&[]), None);
 }
+
+#[test]
+fn pixel_buffers_reject_zero_overflow_and_partial_uploads() {
+    assert_eq!(rgba_len(1, 1), Some(4));
+    assert_eq!(rgba_len(0, 7), None);
+    assert_eq!(rgba_len(32768, 32768), None);
+    assert_eq!(rgba_len(u32::MAX, u32::MAX), None);
+    let slot = Slot { x: 2, y: 1, w: 2, h: 2 };
+    assert_eq!(upload_bytes(4, slot, &[0; 16]).unwrap().len(), 16);
+    assert!(upload_bytes(4, slot, &[0; 15]).is_none());
+    assert!(upload_bytes(3, slot, &[0; 16]).is_none());
+    assert!(upload_bytes(4, Slot { x: u32::MAX, ..slot }, &[0; 16]).is_none());
+}
+
+#[test]
+fn linux_target_has_both_generated_shader_stages() {
+    assert!(shader::VERTEX.contains("void main"));
+    assert!(shader::FRAGMENT.contains("void main"));
+    assert!(!shader::UNIFORM_BLOCKS.is_empty());
+    assert!(shader::SAMPLERS.iter().any(|(_, unit)| *unit == 0));
+}

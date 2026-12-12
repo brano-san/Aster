@@ -54,3 +54,14 @@ fn a_missing_upgrade_binary_uses_the_error_backoff() {
     assert_eq!(upgrade.next_check, now + Duration::from_secs(30));
     assert!(upgrade.replacement(now + Duration::from_secs(3)).unwrap().is_none());
 }
+
+#[test]
+fn rejected_transfer_does_not_consume_a_live_socket() {
+    let (sender, receiver) = UnixDatagram::pair().unwrap();
+    let fd = receiver.as_raw_fd();
+    assert!(restore(&crate::pty_host::endpoint().unwrap(), fd).is_err());
+    let alive = unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0;
+    if !alive { std::mem::forget(receiver); }
+    assert!(alive);
+    sender.send(b"x").unwrap();
+}

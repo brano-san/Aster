@@ -59,3 +59,37 @@ fn mono_features_and_axes_do_not_change_ui_faces() {
     text.shape("0", mono, &mut shaped);
     assert_eq!(shaped.glyphs[0].font, sans);
 }
+
+#[test]
+fn stale_ui_faces_are_discarded_even_when_the_name_returns() {
+    let mut text = LinuxText::new();
+    let original = text.ui;
+    let faces = || Box::new([false, true].map(|bold| Face::open(fonts::ICONS, 0, bold, false, None, &[]).unwrap()));
+    assert!(text.set_ui_family("First"));
+    assert!(text.set_ui_family("Second"));
+    assert!(text.set_ui_family("First"));
+    assert_eq!(text.ui, original);
+    assert!(text.ui_pending);
+    assert!(!text.apply_ready(worker::Ready::Ui(1, Some(faces()))));
+    assert!(!text.apply_ready(worker::Ready::Ui(2, None)));
+    assert!(text.ui_pending);
+    assert!(text.apply_ready(worker::Ready::Ui(3, Some(faces()))));
+    assert!(!text.ui_pending);
+    assert_eq!(text.ui[0], text.icons);
+    assert!(text.set_ui_family(""));
+    assert!(!text.apply_ready(worker::Ready::Ui(3, Some(faces()))));
+    assert_eq!(text.ui, original);
+}
+
+#[test]
+fn late_defaults_and_fallback_invalidate_missing_glyphs() {
+    let mut text = LinuxText::new();
+    text.chars.insert(('A', false), NONE);
+    let faces = Box::new([false, true].map(|bold| Face::open(fonts::ICONS, 0, bold, false, None, &[]).unwrap()));
+    assert!(text.apply_ready(worker::Ready::Defaults { ui: Some(faces), mono: None, fallback: Vec::new() }));
+    assert_eq!(text.ui[0], text.icons);
+    assert!(text.chars.is_empty());
+    let face = Face::open(fonts::SANS, 0, false, false, None, &[]);
+    assert!(text.apply_ready(worker::Ready::Fallback(0, vec![face])));
+    assert_ne!(text.face_for(text.icons, None, 'A', false), text.icons);
+}

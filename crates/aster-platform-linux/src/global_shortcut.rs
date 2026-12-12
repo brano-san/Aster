@@ -59,6 +59,17 @@ fn trigger(key: Key, mods: Mods) -> Option<String> {
     Some(parts.join("+"))
 }
 
+async fn reply_within<T>(reply: impl Future<Output = Option<T>>, limit: Duration) -> Result<T, Error> {
+    tokio::time::timeout(limit, reply).await?.ok_or_else(|| "shortcut request closed".into())
+}
+
+async fn while_open<T>(closed: &mut (impl Stream + Unpin), task: impl Future<Output = T>) -> Option<T> {
+    let mut task = std::pin::pin!(task);
+    poll_fn(|cx| {
+        if Pin::new(&mut *closed).poll_next(cx).is_ready() { Poll::Ready(None) } else { task.as_mut().poll(cx).map(Some) }
+    }).await
+}
+
 async fn response<B: zbus::export::serde::Serialize + zbus::zvariant::DynamicType>(
     bus: &Connection, portal: &Proxy<'_>, token: &str, method: &str, body: &B,
 ) -> Result<Properties, Error> {
@@ -68,7 +79,7 @@ async fn response<B: zbus::export::serde::Serialize + zbus::zvariant::DynamicTyp
     let mut replies = request.receive_signal("Response").await?;
     let handle: OwnedObjectPath = portal.call(method, body).await?;
     if handle.as_str() != path { return Err("unexpected shortcut request handle".into()); }
-    let reply = poll_fn(|cx| Pin::new(&mut replies).poll_next(cx)).await.ok_or("shortcut request closed")?;
+    let reply = reply_within(poll_fn(|cx| Pin::new(&mut replies).poll_next(cx)), Duration::from_secs(120)).await?;
     let (status, properties): (u32, Properties) = reply.body().deserialize()?;
     if status != 0 { return Err("shortcut request declined".into()); }
     Ok(properties)
@@ -89,15 +100,17 @@ async fn listen(trigger: String, description: String, bound: &AtomicBool, mut re
     let mut info = response(&bus, &portal, "create", "CreateSession", &(options,)).await?;
     let handle = String::try_from(info.remove("session_handle").ok_or("missing shortcut session")?)?;
     let path = OwnedObjectPath::try_from(handle)?;
+    let session = Proxy::new(&bus, SERVICE, path.as_str(), "org.freedesktop.portal.Session").await?;
+    let mut closed = session.receive_signal("Closed").await?;
     let mut activations = portal.receive_signal("Activated").await?;
     let shortcut = HashMap::from([("description", Value::from(description)), ("preferred_trigger", Value::from(trigger))]);
     let options = HashMap::from([("handle_token", Value::from("bind"))]);
-    let mut info = response(&bus, &portal, "bind", "BindShortcuts", &(&path, [(ACTION, shortcut)].as_slice(), "", options)).await?;
+    let mut info = while_open(&mut closed, response(&bus, &portal, "bind", "BindShortcuts", &(&path, [(ACTION, shortcut)].as_slice(), "", options))).await.ok_or("shortcut session closed")??;
     let shortcuts = Vec::<(String, Properties)>::try_from(info.remove("shortcuts").ok_or("missing shortcut bindings")?)?;
     if !shortcuts.iter().any(|(id, _)| id == ACTION) { return Err("global shortcut was not bound".into()); }
     bound.store(true, Ordering::Release);
     if let Some(report) = registration.0.take() { report(true); }
-    while let Some(signal) = poll_fn(|cx| Pin::new(&mut activations).poll_next(cx)).await {
+    while let Some(Some(signal)) = while_open(&mut closed, poll_fn(|cx| Pin::new(&mut activations).poll_next(cx))).await {
         let (session, id, _, _): (OwnedObjectPath, String, u64, Properties) = signal.body().deserialize()?;
         if session == path && id == ACTION { activate(); }
     }
@@ -132,3 +145,7 @@ impl Shortcut {
         if thread.is_ok() { *slot = Some(Self { key: (key, mods), bound, _cancel: cancel }); }
     }
 }
+
+#[cfg(test)]
+#[path = "../test/global_shortcut.rs"]
+mod tests;

@@ -4,7 +4,7 @@ use super::*;
 fn autostart_uses_an_independent_desktop_entry() {
     let text = entry("/opt/Aster $test/aster", &["--hidden"]);
     assert!(text.starts_with("[Desktop Entry]\nType=Application\nName=Aster\n"));
-    assert!(text.contains(r#"Exec="/opt/Aster \\$test/aster" "--hidden""#));
+    assert!(text.contains(r#"Exec="/opt/Aster \\$test/aster" --hidden"#));
     assert!(text.contains("Terminal=false\n"));
     assert!(!text.contains("Actions="));
     assert!(!entry("/opt/aster", &[]).contains("--hidden"));

@@ -129,8 +129,9 @@ unsafe extern "C" fn registry_event(data: Pointer, proxy: Pointer, event: u32, _
         let version = (*args.add(2)).uint.min(5);
         let seat = (observer.api.marshal)(proxy, 0, observer.api.seat, version, 0, name, c"wl_seat".as_ptr(), version, null_mut::<c_void>());
         if !seat.is_null() {
-            (observer.api.listener)(seat, seat_event, data, null_mut());
+            observer.remove(name);
             observer.seats.insert(name, Seat { proxy: seat, version, keyboard: null_mut(), state: null_mut(), focused: false });
+            if (observer.api.listener)(seat, seat_event, data, null_mut()) != 0 { observer.remove(name); }
         }
     }
     0
@@ -144,7 +145,9 @@ unsafe extern "C" fn seat_event(data: Pointer, proxy: Pointer, event: u32, _: Po
         if (*args).uint & 2 == 0 { observer.release_keyboard(&mut seat); }
         else if seat.keyboard.is_null() {
             seat.keyboard = (observer.api.marshal)(proxy, 1, observer.api.keyboard, seat.version, 0, null_mut::<c_void>());
-            if !seat.keyboard.is_null() { (observer.api.listener)(seat.keyboard, keyboard_event, data, null_mut()); }
+            if !seat.keyboard.is_null() && (observer.api.listener)(seat.keyboard, keyboard_event, data, null_mut()) != 0 {
+                observer.release_keyboard(&mut seat);
+            }
         }
         observer.seats.insert(name, seat);
     }
@@ -173,6 +176,10 @@ unsafe extern "C" fn keyboard_event(data: Pointer, proxy: Pointer, event: u32, _
     0
 }
 
+fn initialize(listener: c_int, mut roundtrip: impl FnMut() -> c_int) -> bool {
+    listener == 0 && (0..3).all(|_| roundtrip() >= 0)
+}
+
 pub(super) fn watch(display: Pointer, updates: &Receiver<()>, result: &AtomicU8) -> Option<()> {
     let lib = Library::open(c"libwayland-client.so.0")?;
     let xkb_lib = Library::open(c"libxkbcommon.so.0")?;
@@ -193,15 +200,15 @@ pub(super) fn watch(display: Pointer, updates: &Receiver<()>, result: &AtomicU8)
         destroy_wrapper(wrapper);
         if !registry.is_null() {
             let data = (&mut observer as *mut Observer).cast();
-            (observer.api.listener)(registry, registry_event, data, null_mut());
-            for _ in 0..3 { if roundtrip(display, queue) < 0 { break; } }
-            loop {
-                let status = match updates.recv_timeout(std::time::Duration::from_millis(100)) {
-                    Ok(()) => roundtrip(display, queue),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => pending(display, queue),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                if status < 0 { break; }
+            if initialize((observer.api.listener)(registry, registry_event, data, null_mut()), || roundtrip(display, queue)) {
+                loop {
+                    let status = match updates.recv_timeout(std::time::Duration::from_millis(100)) {
+                        Ok(()) => roundtrip(display, queue),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => pending(display, queue),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if status < 0 { break; }
+                }
             }
             for name in observer.seats.keys().copied().collect::<Vec<_>>() { observer.remove(name); }
             (observer.api.destroy)(registry);
@@ -210,3 +217,7 @@ pub(super) fn watch(display: Pointer, updates: &Receiver<()>, result: &AtomicU8)
     }
     Some(())
 }
+
+#[cfg(test)]
+#[path = "../test/wayland_locks.rs"]
+mod tests;

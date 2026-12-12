@@ -33,6 +33,10 @@ const ICONS: &[(&str, &[u8])] = hicolor_icons!(
     "scalable/apps/aster.svg",
 );
 
+pub(super) async fn bus_call<T>(limit: std::time::Duration, call: impl std::future::Future<Output = zbus::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout(limit, call).await.map_err(|_| ErrorKind::TimedOut)?.map_err(io::Error::other)
+}
+
 pub fn window_icon() -> Option<Icon> {
     static ICON_CACHE: OnceLock<Option<Icon>> = OnceLock::new();
     ICON_CACHE.get_or_init(|| match decode_window_icon() {
@@ -75,6 +79,10 @@ pub fn exec(executable: &str, args: &[&str]) -> String {
     for arg in std::iter::once(executable).chain(args.iter().copied()) {
         if !line.is_empty() {
             line.push(' ');
+        }
+        if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:=@%".contains(c)) {
+            line.push_str(&arg.replace('%', "%%"));
+            continue;
         }
         line.push('"');
         for c in arg.chars() {
@@ -120,12 +128,22 @@ pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
     if fs::read(path).is_ok_and(|existing| existing == contents) {
         return Ok(());
     }
+    stage(path, contents, 0o666)
+}
+
+pub(super) fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
+    stage(path, contents, 0o600)
+}
+
+fn stage(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
     fs::create_dir_all(parent)?;
     let (staging, mut file) = loop {
         let staging = parent.join(format!(".aster-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&staging) {
+        if staging == path { continue; }
+        use std::os::unix::fs::OpenOptionsExt;
+        match fs::OpenOptions::new().mode(mode).write(true).create_new(true).open(&staging) {
             Ok(file) => break (staging, file),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),

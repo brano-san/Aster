@@ -7,7 +7,7 @@ fn folder_menu_generators_escape_the_executable_and_label() {
     assert!(nemo(path, "Open\nNow").contains("Name=Open\\nNow\n"));
     assert!(nemo(path, "Open").contains(r"Exec='/opt/Aster '\\'' & %%F/aster' open %F"));
     assert!(service(path, "Open").contains("MimeType=inode/directory;\n"));
-    assert!(service(path, "Open").contains(r#"Exec="/opt/Aster ' & %%F/aster" "open" %f"#));
+    assert!(service(path, "Open").contains(r#"Exec="/opt/Aster ' & %%F/aster" open %f"#));
     assert!(thunar::action(path, "<Open & Go>", false).contains("<name>&lt;Open &amp; Go&gt;</name>"));
     assert!(thunar::action(path, "Open", false).contains(r"<command>exec &apos;/opt/Aster &apos;\&apos;&apos; &amp; %%F/aster&apos; open %f</command>"));
 }

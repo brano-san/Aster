@@ -129,7 +129,23 @@ pub fn start(endpoint: &str) -> io::Result<()> {
     unsafe {
         command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
     }
-    let mut child = command.spawn()?;
-    std::thread::Builder::new().name("aster-pty-host-reap".into()).spawn(move || { let _ = child.wait(); })?;
-    Ok(())
+    start_reaped(command)
 }
+
+fn start_reaped(mut command: std::process::Command) -> io::Result<()> {
+    let (started, result) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().name("aster-pty-host-reap".into()).spawn(move || {
+        match command.spawn() {
+            Ok(mut child) => {
+                let _ = started.send(Ok(()));
+                let _ = child.wait();
+            }
+            Err(error) => { let _ = started.send(Err(error)); }
+        }
+    })?;
+    result.recv().map_err(io::Error::other)?
+}
+
+#[cfg(test)]
+#[path = "../test/pty_host.rs"]
+mod tests;

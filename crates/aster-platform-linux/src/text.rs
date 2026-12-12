@@ -1,4 +1,7 @@
 
+#[path = "font_worker.rs"]
+mod worker;
+
 use crate::fonts::{self, FontFile, Pair};
 use aster_gfx::font_plan::FontPlan;
 use aster_gfx::hash::FxHashMap;
@@ -154,6 +157,11 @@ pub struct LinuxText {
     fallback: Vec<FontFile>,
     fallback_faces: FxHashMap<(usize, bool), u16>,
     adopted: bool,
+    worker: worker::Worker,
+    ui_selected: bool,
+    ui_pending: bool,
+    fallback_loaded: usize,
+    fallback_pending: bool,
     chars: FxHashMap<(char, bool), u16>,
     scale: ScaleContext,
     image: Image,
@@ -174,7 +182,6 @@ impl LinuxText {
     }
 
     pub fn new() -> Self {
-        let shared = fonts::fonts();
         let mut t = Self {
             features: Self::features(&FontPlan::default()),
             varied: FxHashMap::default(),
@@ -198,6 +205,11 @@ impl LinuxText {
             fallback: Vec::new(),
             fallback_faces: FxHashMap::default(),
             adopted: false,
+            worker: worker::Worker::start(),
+            ui_selected: false,
+            ui_pending: false,
+            fallback_loaded: 0,
+            fallback_pending: false,
             chars: FxHashMap::default(),
             scale: ScaleContext::new(),
             image: Image::new(),
@@ -211,17 +223,6 @@ impl LinuxText {
         t.icons = icons;
         t.default_ui = [regular, bold];
         t.mono = [regular, bold];
-        let source = shared.live().map(|l| &l.resolved).or(shared.cached.as_ref());
-        if let Some(r) = source {
-            if let Some(p) = r.ui.as_ref().and_then(|p| t.load_pair(p)) {
-                t.default_ui = p;
-            }
-            if let Some(p) = r.mono.as_ref().and_then(|p| t.load_pair(p)) {
-                t.mono = p;
-            }
-            t.fallback.clone_from(&r.fallback);
-            t.adopted = true;
-        }
         t.default_mono = t.mono;
         t.ui = t.default_ui;
         t
@@ -237,7 +238,8 @@ impl LinuxText {
     }
 
     pub fn fonts_ready(&self) -> bool {
-        self.adopted
+        self.adopted && !self.ui_pending && self.pending_mono.is_none() && self.pending_configured.is_none()
+            && self.pending_fallback.is_none() && !self.fallback_pending
     }
 
     fn load(&mut self, data: &'static [u8], index: u32, bold: bool) -> Option<u16> {
@@ -261,26 +263,55 @@ impl LinuxText {
         (id != NONE).then_some(id)
     }
 
-    fn load_file(&mut self, f: &FontFile, bold: bool) -> Option<u16> {
-        self.load(fonts::map_file(&f.path)?, f.index, bold)
+    fn install(&mut self, face: Face) -> Option<u16> {
+        let key = (face.data.as_ptr() as usize, face.index, face.bold, face.oblique, face.weight);
+        if let Some(&id) = self.loaded.get(&key) { return (id != NONE).then_some(id); }
+        if self.faces.len() >= NONE as usize { return None; }
+        let id = self.faces.len() as u16;
+        self.faces.push(face);
+        self.loaded.insert(key, id);
+        Some(id)
     }
 
-    fn load_pair(&mut self, p: &Pair) -> Option<[u16; 2]> {
-        let regular = self.load_file(&p[0], false)?;
-        let bold = if p[1] == p[0] { self.load_file(&p[0], true)? } else { self.load_file(&p[1], false)? };
-        Some([regular, bold])
+    fn install_pair(&mut self, pair: [Face; 2]) -> Option<[u16; 2]> {
+        let [regular, bold] = pair;
+        Some([self.install(regular)?, self.install(bold)?])
     }
 
-    fn adopt(&mut self) {
-        if self.adopted {
-            return;
+    fn apply_ready(&mut self, ready: worker::Ready) -> bool {
+        match ready {
+            worker::Ready::Defaults { ui, mono, fallback } => {
+                if self.adopted { return false; }
+                if let Some(pair) = ui.and_then(|p| self.install_pair(*p)) {
+                    self.default_ui = pair;
+                    if !self.ui_selected && !self.ui_pending { self.ui = pair; }
+                }
+                if let Some(pair) = mono.and_then(|p| self.install_pair(*p)) {
+                    if self.mono == self.default_mono { self.mono = pair; }
+                    self.default_mono = pair;
+                }
+                self.fallback = fallback;
+                self.chars.clear();
+                self.adopted = true;
+            }
+            worker::Ready::Ui(id, faces) => {
+                if !self.worker.current(id) { return false; }
+                self.ui_pending = false;
+                let selected = faces.and_then(|p| self.install_pair(*p));
+                self.ui_selected = selected.is_some();
+                self.ui = selected.unwrap_or(self.default_ui);
+            }
+            worker::Ready::Fallback(start, batch) => {
+                self.fallback_pending = false;
+                for (offset, face) in batch.into_iter().enumerate() {
+                    let id = face.and_then(|face| self.install(face)).unwrap_or(NONE);
+                    self.fallback_faces.insert((start + offset, false), id);
+                    self.fallback_loaded += 1;
+                }
+                self.chars.clear();
+            }
         }
-        if let Some(live) = fonts::fonts().live() {
-            self.fallback.clone_from(&live.resolved.fallback);
-            self.fallback_faces.clear();
-            self.chars.clear();
-            self.adopted = true;
-        }
+        true
     }
 
     fn primary(&self, style: FontStyle) -> u16 {
@@ -296,8 +327,9 @@ impl LinuxText {
         if let Some(&f) = self.fallback_faces.get(&(i, bold)) {
             return f;
         }
-        let file = self.fallback[i].clone();
-        let f = self.load_file(&file, bold).unwrap_or(NONE);
+        let Some(&base) = self.fallback_faces.get(&(i, false)).filter(|&&id| id != NONE) else { return NONE };
+        let face = &self.faces[base as usize];
+        let f = self.load(face.data, face.index, bold).unwrap_or(base);
         self.fallback_faces.insert((i, bold), f);
         f
     }
@@ -313,12 +345,15 @@ impl LinuxText {
             return if f == NONE { primary } else { f };
         }
         let mut found = NONE;
-        for i in 0..self.fallback.len() {
+        for i in 0..self.fallback_loaded {
             let f = self.fallback_face(i, false);
             if f != NONE && self.faces[f as usize].covers(c) {
                 found = if bold { self.fallback_face(i, true) } else { f };
                 break;
             }
+        }
+        if found == NONE && self.fallback_loaded < self.fallback.len() && !self.fallback_pending {
+            self.fallback_pending = self.worker.missing(self.fallback_loaded, c);
         }
         self.chars.insert((c, bold), found);
         if found == NONE {
@@ -463,7 +498,6 @@ impl TextBackend for LinuxText {
         if text.is_empty() {
             return;
         }
-        self.adopt();
         let primary = self.primary(style);
         let native_style = style.family == FontFamily::Mono && FontPlan::style_index(style.bold, style.italic).and_then(|i| self.styles[i]).is_some();
         let primary = if style.italic && !native_style { self.oblique(primary) } else { primary };
@@ -516,33 +550,22 @@ impl TextBackend for LinuxText {
     }
 
     fn set_ui_family(&mut self, name: &str) -> bool {
-        self.ui = self.default_ui;
         if name.is_empty() {
-            return true;
+            self.ui_selected = false;
+            self.ui = self.default_ui;
         }
-        let shared = fonts::fonts();
-        if let Some(p) = shared.remembered(name).and_then(|p| self.load_pair(&p)) {
-            self.ui = p;
-            return true;
-        }
-        let Some(pair) = shared.wait().fc.as_ref().and_then(|fc| fc.family(name)) else { return false };
-        let Some(p) = self.load_pair(&pair) else { return false };
-        shared.remember(name, &pair);
-        self.ui = p;
-        true
+        let submitted = self.worker.select(name);
+        self.ui_pending = submitted && !name.is_empty();
+        submitted
     }
 
     fn set_mono_family(&mut self, name: &str) -> bool {
-        self.pending_mono = None;
-        self.mono = self.default_mono;
         if name.is_empty() {
+            self.pending_mono = None;
+            self.mono = self.default_mono;
             return true;
         }
-        let shared = fonts::fonts();
-        let Some(pair) = shared.wait().fc.as_ref().and_then(|fc| fc.family(name)) else { return false };
-        let Some(p) = self.load_pair(&pair) else { return false };
-        self.mono = p;
-        true
+        self.set_mono_font(name, self.mono_weights)
     }
 
     fn families(&mut self) -> Vec<String> {
@@ -569,6 +592,7 @@ impl TextBackend for LinuxText {
     }
 
     fn set_font_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.worker.wake.set(wake.clone());
         self.font_waker = Some(wake);
     }
 
@@ -580,6 +604,9 @@ impl TextBackend for LinuxText {
 
     fn poll_font_change(&mut self) -> bool {
         let mut changed = false;
+        while let Ok(ready) = self.worker.ready.try_recv() {
+            changed |= self.apply_ready(ready);
+        }
         if let Some(pending) = &self.pending_configured {
             match pending.try_recv() {
                 Ok(faces) => {

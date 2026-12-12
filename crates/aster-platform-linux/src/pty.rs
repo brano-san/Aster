@@ -109,14 +109,53 @@ pub fn environment(overrides: &[(String, String)]) -> Vec<CString> {
 }
 
 fn cstr(s: &str) -> Result<CString, PlatformError> {
-    CString::new(s).map_err(|_| PlatformError::new(-1, format!("argument contains a NUL byte: {s:?}")))
+    CString::new(s).map_err(|_| PlatformError::new(-1, "argument contains a NUL byte"))
 }
 
-fn cloexec(fd: RawFd) {
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFD);
-        libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+fn owned(fd: RawFd, operation: &str) -> Result<OwnedFd, PlatformError> {
+    if fd < 0 { return Err(last_error(operation)); }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_pair(ws: &libc::winsize) -> Result<(OwnedFd, OwnedFd), PlatformError> {
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let master = owned(unsafe { libc::open(c"/dev/ptmx".as_ptr(), flags) }, "open master")?;
+    let fd = master.as_raw_fd();
+    if unsafe { libc::grantpt(fd) } != 0 || unsafe { libc::unlockpt(fd) } != 0 {
+        return Err(last_error("unlock PTY"));
     }
+    let peer = unsafe { libc::ioctl(fd, libc::TIOCGPTPEER, flags) };
+    let slave = if peer < 0 && matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINVAL | libc::ENOTTY)) {
+        let mut path = [0; 128];
+        let rc = unsafe { libc::ptsname_r(fd, path.as_mut_ptr(), path.len()) };
+        if rc != 0 { return Err(PlatformError::new(rc as i64, "cannot locate PTY")); }
+        owned(unsafe { libc::open(path.as_ptr(), flags) }, "open slave")?
+    } else {
+        owned(peer, "open slave")?
+    };
+    if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, ws) } < 0 { return Err(last_error("PTY size")); }
+    Ok((master, slave))
+}
+
+fn candidates(program: &CString, env: &[CString]) -> Vec<CString> {
+    if program.as_bytes().len() > libc::PATH_MAX as usize { return Vec::new(); }
+    if program.as_bytes().contains(&b'/') { return vec![program.clone()]; }
+    let path = env.iter().find_map(|v| v.as_bytes().strip_prefix(b"PATH=")).unwrap_or(b"/bin:/usr/bin");
+    path.split(|&b| b == b':').filter_map(|dir| {
+        if dir.is_empty() { return Some(program.clone()); }
+        CString::new([dir, b"/", program.as_bytes()].concat()).ok()
+    }).collect()
+}
+
+fn confirm_exec(mut reader: std::io::PipeReader, pid: libc::pid_t) -> Result<(), PlatformError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let result = reader.read_to_end(&mut bytes);
+    if result.is_ok() && bytes.is_empty() { return Ok(()); }
+    if result.is_err() { unsafe { libc::kill(pid, libc::SIGKILL); } }
+    while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
+    let code = result.err().and_then(|e| e.raw_os_error()).or_else(|| bytes.try_into().ok().map(i32::from_ne_bytes)).unwrap_or(libc::EIO);
+    Err(PlatformError::new(code as i64, format!("exec: {}", std::io::Error::from_raw_os_error(code))))
 }
 
 pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
@@ -138,47 +177,53 @@ pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
     let argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
     let env_ptrs: Vec<*const libc::c_char> = env.iter().map(|e| e.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
     let cwd = req.cwd.as_ref().filter(|p| p.is_dir()).and_then(|p| CString::new(p.as_os_str().as_bytes()).ok());
-    let mut master: RawFd = -1;
-    let mut slave: RawFd = -1;
-    let ws = winsize(req.cols, req.rows);
-    if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &ws) } != 0 {
-        return Err(last_error("openpty"));
-    }
+    let paths = candidates(&program, &env);
+    let mut script = vec![c"/bin/sh".as_ptr(), std::ptr::null()];
+    script.extend_from_slice(&argv_ptrs[1..]);
+    let (reader, writer) = std::io::pipe().map_err(|e| PlatformError::new(-1, e.to_string()))?;
+    let (master, slave) = open_pair(&winsize(req.cols, req.rows))?;
     let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
-        return Err(last_error("fork"));
-    }
+    if pid < 0 { return Err(last_error("fork")); }
     if pid == 0 {
         unsafe {
-            libc::setsid();
-            libc::ioctl(slave, libc::TIOCSCTTY, 0);
-            libc::dup2(slave, 0);
-            libc::dup2(slave, 1);
-            libc::dup2(slave, 2);
-            if slave > 2 {
-                libc::close(slave);
-            }
-            libc::close(master);
-            for sig in [libc::SIGCHLD, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE, libc::SIGALRM] {
-                libc::signal(sig, libc::SIG_DFL);
+            let slave = slave.as_raw_fd();
+            let fail = |code: i32| -> ! {
+                let bytes = code.to_ne_bytes();
+                while libc::write(writer.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) < 0 && *libc::__errno_location() == libc::EINTR {}
+                libc::_exit(127);
+            };
+            let check = |rc: i32| { if rc < 0 { fail(*libc::__errno_location()); } };
+            check(libc::setsid());
+            check(libc::ioctl(slave, libc::TIOCSCTTY, 0));
+            for fd in 0..=2 { check(libc::dup2(slave, fd)); }
+            if slave > 2 { libc::close(slave); }
+            for sig in [libc::SIGCHLD, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE, libc::SIGALRM, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+                if libc::signal(sig, libc::SIG_DFL) == libc::SIG_ERR { fail(*libc::__errno_location()); }
             }
             let mut empty: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut empty);
-            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
-            if let Some(dir) = &cwd {
-                libc::chdir(dir.as_ptr());
+            check(libc::sigemptyset(&mut empty));
+            check(libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()));
+            if let Some(dir) = &cwd { check(libc::chdir(dir.as_ptr())); }
+            let mut error = libc::ENOENT;
+            for path in &paths {
+                libc::execve(path.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                match *libc::__errno_location() {
+                    libc::ENOENT | libc::ENOTDIR => {}
+                    libc::EACCES => error = libc::EACCES,
+                    libc::ENOEXEC => {
+                        script[1] = path.as_ptr();
+                        libc::execve(script[0], script.as_ptr(), env_ptrs.as_ptr());
+                        fail(*libc::__errno_location());
+                    }
+                    code => fail(code),
+                }
             }
-            libc::execvpe(program.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
-            libc::_exit(127);
+            fail(error);
         }
     }
-    unsafe { libc::close(slave) };
-    cloexec(master);
-    let master = unsafe { OwnedFd::from_raw_fd(master) };
+    drop(slave);
+    drop(writer);
+    confirm_exec(reader, pid)?;
     Ok(attach(master,pid,startup.map(Arc::new)))
 }
 

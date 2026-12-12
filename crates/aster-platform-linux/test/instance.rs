@@ -24,3 +24,33 @@ fn the_first_listener_gets_messages_and_a_second_one_is_refused() {
         assert!(woke.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 }
+
+#[test]
+fn instance_binding_preserves_non_socket_entries() {
+    let path = std::env::temp_dir().join(format!("aster-regular-{}", std::process::id()));
+    std::fs::File::create_new(&path).unwrap();
+    assert!(bind_listener(&path).is_err());
+    assert!(path.is_file());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(lock_path(&path)).unwrap();
+}
+
+#[test]
+fn rejected_peer_receives_no_launch_data() {
+    use std::io::Read;
+    let (a, mut b) = UnixStream::pair().unwrap();
+    assert!(deliver(a, "payload", |_| Err(io::ErrorKind::PermissionDenied.into())).is_err());
+    assert_eq!(b.read(&mut [0; 1]).unwrap(), 0);
+}
+
+#[test]
+fn an_existing_listener_cannot_be_replaced_during_startup() {
+    let path = std::env::temp_dir().join(format!("aster-election-{}", std::process::id()));
+    let first = bind_listener(&path).unwrap();
+    assert!(bind_listener(&path).is_err());
+    drop(first);
+    let next = bind_listener(&path).unwrap();
+    drop(next);
+    std::fs::remove_file(path.clone()).unwrap();
+    std::fs::remove_file(lock_path(&path)).unwrap();
+}

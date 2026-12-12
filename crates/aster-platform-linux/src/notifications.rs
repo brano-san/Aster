@@ -20,7 +20,7 @@ pub(crate) fn show(notification: &Notification) -> io::Result<Option<Event>> {
         .arg("--")
         .args([&notification.title, &body])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let stdout = child.stdout.take().ok_or_else(|| io::Error::other("missing notification output"))?;
@@ -32,7 +32,7 @@ pub(crate) fn show(notification: &Notification) -> io::Result<Option<Event>> {
         Ok::<_, io::Error>(lines.map_while(Result::ok).any(|line| line.trim() == "default"))
     });
     let mut id = None;
-    loop {
+    let status = loop {
         if id.is_none() { id = receive.try_recv().ok().flatten(); }
         if notification.is_withdrawn() {
             if let Some(id) = id {
@@ -42,17 +42,16 @@ pub(crate) fn show(notification: &Notification) -> io::Result<Option<Event>> {
                 return result.map(|()| None);
             }
         }
-        if child.try_wait()?.is_some() { break; }
+        if let Some(status) = child.try_wait()? { break status; }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(100));
-    }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
+    };
+    if !status.success() {
+        return Err(io::Error::other(format!("notification failed ({status})")));
     }
     let clicked = reader.join().map_err(|_| io::Error::other("notification reader stopped"))??;
     Ok(clicked.then_some(Event::NotificationClicked(notification.target)))
@@ -60,9 +59,9 @@ pub(crate) fn show(notification: &Notification) -> io::Result<Option<Event>> {
 
 fn close(id: u32) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(async {
+    runtime.block_on(crate::desktop::bus_call(Duration::from_secs(3), async {
         let bus = zbus::connection::Builder::session()?.method_timeout(Duration::from_secs(3)).build().await?;
         let proxy = zbus::Proxy::new(&bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications").await?;
         proxy.call::<_, _, ()>("CloseNotification", &(id,)).await
-    }).map_err(io::Error::other)
+    }))
 }
