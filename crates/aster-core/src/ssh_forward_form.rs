@@ -221,7 +221,7 @@ impl App {
             Key::Left | Key::Right | Key::Space if form.focus == KIND => form.cycle_kind(key == Key::Left),
             Key::Enter => self.submit_forward(),
             Key::Tab => form.step(mods.shift, can_save),
-            Key::Char('V') if mods.ctrl && form.focus < form.field_count() => self.push(Effect::RequestPaste),
+            Key::Char('V') if mods.ctrl && form.focus < form.field_count() => self.request_paste(),
             Key::Char('C') if mods.ctrl && form.focus < form.field_count() => {
                 let text = form.fields[form.focus].selected_text().to_owned();
                 if !text.is_empty() { self.push(Effect::SetClipboard(self.redact_output(text))); }

@@ -1,4 +1,4 @@
-use crate::app::{App, Drag, Effect, SETTINGS_PANE};
+use crate::app::{App, Drag, SETTINGS_PANE};
 use crate::input::{CursorIcon, Key, Mods, MouseButton};
 use crate::keymap::Action;
 use crate::panes::Side;
@@ -206,7 +206,7 @@ impl App {
                 self.activate_sidebar_row(visible);
                 return true;
             }
-            Key::Char('V') if mods.ctrl => self.push(Effect::RequestPaste),
+            Key::Char('V') if mods.ctrl => self.request_paste(),
             _ => return false,
         }
         self.profile_sidebar.reveal(visible);

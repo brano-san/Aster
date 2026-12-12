@@ -1,9 +1,8 @@
-use crate::app::{App, CwdProbe, Tab, Wake};
+use crate::app::{App, Tab};
 use crate::i18n::t;
 use crate::overlay::{OverlayKind, Pick};
 use crate::panes::PaneId;
 use crate::session::{NodeState, PaneState};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 const TAB: &str = "tab:";
 const CLOSED_TAB: &str = "closed-tab:";
@@ -33,15 +32,6 @@ fn tab_source_label(title: &str, profile: &str, cwd: &str) -> String {
     join_present(&[title, profile, cwd], " ")
 }
 
-struct ProbedDirectory {
-    key: u64,
-    pane: PaneId,
-    pid: u32,
-    cwd: String,
-}
-
-pub(crate) struct TabPickProbe(Receiver<Vec<ProbedDirectory>>);
-
 impl App {
     fn inactive_tabs(&self) -> impl Iterator<Item = &Tab> {
         self.tabs.iter().enumerate().filter_map(|(i, tab)| (i != self.active).then_some(tab))
@@ -50,15 +40,15 @@ impl App {
     pub(crate) fn tab_picks(&self) -> Vec<Pick> {
         let mut tabs: Vec<_> = self.inactive_tabs().collect();
         tabs.sort_by_cached_key(|tab| self.mru.rank(tab.key));
-        tabs.into_iter().map(|tab| self.tab_pick(tab, None)).collect()
+        tabs.into_iter().map(|tab| self.tab_pick(tab)).collect()
     }
 
-    fn tab_pick(&self, tab: &Tab, probed_cwd: Option<&str>) -> Pick {
+    fn tab_pick(&self, tab: &Tab) -> Pick {
         let label = self.title_for_tab(tab);
         let (hint, source_label) = match self.panes.get(&tab.focus) {
             Some(pane) => {
                 let terminal = pane.terminal.lock();
-                let cwd = terminal.reported_cwd().or(probed_cwd).or_else(|| terminal.cwd()).or_else(|| {
+                let cwd = terminal.reported_cwd().or(pane.folder.cached()).or_else(|| terminal.cwd()).or_else(|| {
                     pane.pending.as_ref().and_then(|launch| launch.cwd.as_deref())
                 }).unwrap_or_default();
                 let profile = pane.profile.name.as_str();
@@ -99,61 +89,17 @@ impl App {
         true
     }
 
-    pub(crate) fn start_tab_pick_probe(&mut self, probe: Option<CwdProbe>, wake: Wake) {
-        self.tab_pick_probe = None;
-        let Some(probe) = probe else { return };
-        let targets: Vec<_> = self.inactive_tabs().filter_map(|tab| {
-            let pane = self.panes.get(&tab.focus)?;
-            if pane.exited.is_some() || pane.terminal.lock().reported_cwd().is_some() {
-                return None;
-            }
-            Some((tab.key, tab.focus, pane.cwd_probe_pid()?))
-        }).collect();
-        if targets.is_empty() {
-            return;
-        }
-        let (send, recv) = mpsc::channel();
-        let worker = std::thread::Builder::new().name("aster-tab-cwd".into()).spawn(move || {
-            let directories = targets.into_iter().filter_map(|(key, pane, pid)| {
-                let cwd = probe(pid)?;
-                Some(ProbedDirectory { key, pane, pid, cwd })
-            }).collect();
-            if send.send(directories).is_ok() {
-                wake();
-            }
-        });
-        if worker.is_ok() {
-            self.tab_pick_probe = Some(TabPickProbe(recv));
-        }
+    pub(crate) fn start_tab_pick_probe(&self) {
+        for tab in self.inactive_tabs() { self.folder_lookup(tab.focus); }
     }
 
-    pub(crate) fn poll_tab_pick_probe(&mut self) {
-        if !self.overlay.as_ref().is_some_and(|o| matches!(o.kind, OverlayKind::Commands | OverlayKind::Tabs)) {
-            self.tab_pick_probe = None;
-            return;
-        }
-        let Some(probe) = &self.tab_pick_probe else { return };
-        let result = probe.0.try_recv();
-        if matches!(result, Err(TryRecvError::Empty)) {
-            return;
-        }
-        self.tab_pick_probe = None;
-        let Ok(directories) = result else { return };
-        let updates: Vec<_> = directories.into_iter().filter_map(|dir| {
-            let tab = self.inactive_tabs().find(|tab| tab.key == dir.key && tab.focus == dir.pane)?;
-            let pane = self.panes.get(&dir.pane)?;
-            (pane.exited.is_none() && pane.pid == Some(dir.pid)).then(|| self.tab_pick(tab, Some(&dir.cwd)))
-        }).collect();
+    pub(crate) fn update_tab_pick(&mut self, pane: PaneId) {
+        if !self.overlay.as_ref().is_some_and(|o| matches!(o.kind, OverlayKind::Commands | OverlayKind::Tabs)) { return; }
+        let Some(update) = self.inactive_tabs().find(|t| t.focus == pane).map(|t| self.tab_pick(t)) else { return };
         let Some(overlay) = self.overlay.as_mut() else { return };
         let selected = overlay.selected_value();
-        let mut changed = false;
-        for update in updates {
-            if let Some(pick) = overlay.items.iter_mut().find(|pick| pick.value == update.value && **pick != update) {
-                *pick = update;
-                changed = true;
-            }
-        }
-        if changed {
+        if let Some(pick) = overlay.items.iter_mut().find(|pick| pick.value == update.value && **pick != update) {
+            *pick = update;
             overlay.refresh_filter();
             if let Some(index) = overlay.shown.iter().position(|(i, _)| Some(&overlay.items[*i].value) == selected.as_ref()) {
                 overlay.select(index);

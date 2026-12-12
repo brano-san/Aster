@@ -91,7 +91,7 @@ impl App {
             Key::Backspace => {
                 edit.text.pop();
             }
-            Key::Char('V') if mods.ctrl => self.push(Effect::RequestPaste),
+            Key::Char('V') if mods.ctrl => self.request_paste(),
             _ => {}
         }
     }

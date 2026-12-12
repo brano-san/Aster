@@ -1,4 +1,4 @@
-use crate::app::{App, Effect};
+use crate::app::App;
 use crate::config::CustomScheme;
 use crate::i18n::{t, tf};
 use crate::input::{Key, Mods};
@@ -268,7 +268,7 @@ impl App {
         match key {
             Key::Escape => page.scheme_editor = None,
             Key::Enter if mods.ctrl => self.save_scheme_editor(),
-            Key::Char('V') if mods.ctrl => self.push(Effect::RequestPaste),
+            Key::Char('V') if mods.ctrl => self.request_paste(),
             _ => {
                 let Some(editor) = page.scheme_editor.as_mut() else { return };
                 match key {

@@ -389,7 +389,7 @@ impl App {
                 state.focus = None;
             }
             Key::Char('A') if mods.ctrl && state.editing => state.replace = true,
-            Key::Char('V') if mods.ctrl => self.effects.push(Effect::RequestPaste),
+            Key::Char('V') if mods.ctrl => self.request_paste(),
             _ => {}
         }
         self.dirty = true;

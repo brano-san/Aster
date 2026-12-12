@@ -103,6 +103,7 @@ impl Preedit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteTarget {
+    Bound(u64),
     Primary(u64),
     ProgramClipboard { pane: crate::panes::PaneId, generation: u64, selection: u8, bell: bool },
     Vault(u64),
@@ -116,6 +117,7 @@ impl PasteTarget {
     pub fn event(self, text: String) -> Event {
         match self {
             Self::ProgramClipboard { pane, generation, selection, bell } => Event::ProgramClipboard { pane, generation, selection, bell, text },
+            Self::Bound(request) => Event::ClipboardText { request, text },
             Self::Primary(request) => Event::PrimaryPasted { request, text },
             Self::PasteEditor(request) => Event::PasteEditorText { request, text },
             Self::DebugOutput(pane) => Event::DebugOutputPasted { pane, text },
@@ -142,6 +144,7 @@ pub enum Event {
     Char(char),
     AltChar(char),
     Pasted(String),
+    ClipboardText { request: u64, text: String },
     PrimaryPasted { request: u64, text: String },
     ProgramClipboard { pane: crate::panes::PaneId, generation: u64, selection: u8, bell: bool, text: String },
     VaultPasted { input: u64, text: String },

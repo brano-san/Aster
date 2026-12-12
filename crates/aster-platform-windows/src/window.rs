@@ -60,6 +60,7 @@ enum HubEvent {
 struct HubQueue {
     hwnd: isize,
     tx: mpsc::Sender<HubEvent>,
+    clipboard: crate::clipboard::Clipboard,
 }
 
 type SharedBlurHost = Rc<RefCell<Option<crate::blur::BlurHost>>>;
@@ -124,17 +125,25 @@ pub struct Win32Window {
     accessibility: OnceCell<Rc<accessibility::Accessibility>>,
 }
 
-impl Win32Window {
-    fn copy_to_clipboard(&self, text: &str, html: Option<&str>) {
-        if text.is_empty() {
-            return;
-        }
+struct SystemClipboard(isize);
+
+impl crate::clipboard::Access for SystemClipboard {
+    fn open(&mut self) -> bool {
+        unsafe { OpenClipboard(Some(HWND(self.0 as _))).is_ok() }
+    }
+
+    fn close(&mut self) {
+        unsafe { let _ = CloseClipboard(); }
+    }
+
+    fn read(&mut self, images: bool) -> Option<std::io::Result<aster_platform::ClipboardData>> {
+        clipboard_data(images)
+    }
+
+    fn write(&mut self, text: String, html: Option<String>) {
         let unicode: Vec<u8> = text.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
-        let html = html.map(clipboard_html);
+        let html = html.as_deref().map(clipboard_html);
         unsafe {
-            if !open_clipboard(self.hwnd()) {
-                return;
-            }
             if EmptyClipboard().is_ok() {
                 if let Some(html) = html {
                     let format = RegisterClipboardFormatW(w!("HTML Format"));
@@ -144,10 +153,11 @@ impl Win32Window {
                 }
                 offer_clipboard(CF_UNICODETEXT.0 as u32, &unicode);
             }
-            let _ = CloseClipboard();
         }
     }
+}
 
+impl Win32Window {
     fn new(id: WindowId, hub: HWND, queue: HubQueue, blur_host: SharedBlurHost, frame: WindowFrame) -> Self {
         Self {
             frame: Cell::new(frame),
@@ -292,14 +302,13 @@ unsafe fn offer_clipboard(format: u32, bytes: &[u8]) {
     let _ = GlobalFree(Some(memory));
 }
 
-fn clipboard_data(hwnd: HWND, images: bool) -> Option<std::io::Result<aster_platform::ClipboardData>> {
+fn clipboard_data(images: bool) -> Option<std::io::Result<aster_platform::ClipboardData>> {
     use aster_platform::{ClipboardData, MAX_CLIPBOARD_IMAGE};
     use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5};
     unsafe {
-        if !open_clipboard(hwnd) { return None; }
         let png = RegisterClipboardFormatW(w!("PNG"));
         let formats = [CF_UNICODETEXT.0 as u32, png, CF_DIBV5.0 as u32, CF_DIB.0 as u32];
-        let result = formats.into_iter().filter(|&f| f != 0 && (images || f == CF_UNICODETEXT.0 as u32)).find_map(|format| {
+        formats.into_iter().filter(|&f| f != 0 && (images || f == CF_UNICODETEXT.0 as u32)).find_map(|format| {
             let memory = HGLOBAL(GetClipboardData(format).ok()?.0);
             let len = GlobalSize(memory);
             let unicode = format == CF_UNICODETEXT.0 as u32;
@@ -316,20 +325,8 @@ fn clipboard_data(hwnd: HWND, images: bool) -> Option<std::io::Result<aster_plat
             };
             let _ = GlobalUnlock(memory);
             data.map(Ok)
-        });
-        let _ = CloseClipboard();
-        result
+        })
     }
-}
-
-unsafe fn open_clipboard(hwnd: HWND) -> bool {
-    for _ in 0..10 {
-        if OpenClipboard(Some(hwnd)).is_ok() {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    false
 }
 
 impl Window for Win32Window {
@@ -523,43 +520,18 @@ impl Window for Win32Window {
 
     fn primary_selection_text(&self, _: PasteTarget) -> Option<String> { None }
 
-    fn clipboard_text(&self, _target: Option<PasteTarget>) -> Option<String> {
-        unsafe {
-            if !open_clipboard(self.hwnd()) {
-                return None;
-            }
-            let text = (|| {
-                let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
-                let units = GlobalSize(HGLOBAL(h.0)) / 2;
-                let p = GlobalLock(HGLOBAL(h.0)) as *const u16;
-                if p.is_null() {
-                    return None;
-                }
-                let all = std::slice::from_raw_parts(p, units);
-                let n = all.iter().position(|&c| c == 0).unwrap_or(units);
-                let s = String::from_utf16_lossy(&all[..n]);
-                let _ = GlobalUnlock(HGLOBAL(h.0));
-                Some(s)
-            })();
-            let _ = CloseClipboard();
-            text
-        }
+    fn terminal_clipboard(&self, images: bool, receive: aster_platform::ClipboardReceiver) -> std::io::Result<()> {
+        self.queue.clipboard.read(images, receive)
     }
 
-    fn terminal_clipboard(&self, images: bool, receive: aster_platform::ClipboardReceiver) -> std::io::Result<()> {
-        let hwnd = self.hwnd().0 as usize;
-        std::thread::Builder::new().name("aster-clipboard".into()).spawn(move || {
-            if let Some(data) = clipboard_data(HWND(hwnd as *mut _), images) { receive(data); }
-            else if !images { receive(Ok(aster_platform::ClipboardData::Text(String::new()))); }
-        }).map(|_| ())
-    }
+    fn clipboard_queue(&self) -> Option<aster_core::folders::ClipboardQueue> { Some(self.queue.clipboard.deferred()) }
 
     fn set_clipboard_text(&self, text: &str) {
-        self.copy_to_clipboard(text, None);
+        self.queue.clipboard.write(text, None);
     }
 
     fn set_clipboard_html(&self, text: &str, html: &str) {
-        self.copy_to_clipboard(text, Some(html));
+        self.queue.clipboard.write(text, Some(html));
     }
 
     fn set_ime_area(&self, area: Rect) {
@@ -1176,8 +1148,10 @@ impl WindowSystem for Win32 {
             };
             RegisterClassExW(&wc);
             let (tx, events) = mpsc::channel();
+            let clipboard = crate::clipboard::Clipboard::start(SystemClipboard(self.hub.0 as isize))
+                .map_err(|e| PlatformError::new(e.raw_os_error().unwrap_or_default().into(), e.to_string()))?;
             let shared = Shared {
-                queue: HubQueue { hwnd: self.hub.0 as isize, tx },
+                queue: HubQueue { hwnd: self.hub.0 as isize, tx, clipboard },
                 events,
                 tray: crate::tray::Tray::new(self.hub, self.hinst),
                 toasts: OnceCell::new(),

@@ -83,13 +83,19 @@ fn tab_search_uses_the_profile_and_the_focused_panes_directory() {
 #[test]
 fn an_unreported_local_directory_is_probed_off_the_ui_thread_and_becomes_searchable() {
     let (wake, woken) = mpsc::channel();
-    let mut a = app_with_wake(&["Deployment", "Active"], Arc::new(move || { let _ = wake.send(()); }));
+    let mut a = app(&["Deployment", "Active"]);
     a.set_pane_pid(a.tabs[0].focus, 42);
     let ui = std::thread::current().id();
-    a.set_cwd_probe(Arc::new(move |pid| {
-        assert_eq!(pid, 42);
-        assert_ne!(std::thread::current().id(), ui);
-        Some("/src/live-build".into())
+    a.set_folder_queue(Arc::new(move |work| {
+        let wake = wake.clone();
+        std::thread::spawn(move || {
+            work.run(|pid| {
+                assert_eq!(pid, 42);
+                assert_ne!(std::thread::current().id(), ui);
+                Some("/src/live-build".into())
+            });
+            wake.send(()).unwrap();
+        });
     }));
     let value = tab_value(&a, 0);
     a.run(Action::CommandSelector);

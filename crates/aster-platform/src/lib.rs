@@ -160,11 +160,8 @@ pub trait Window {
     const USES_PRIMARY_SELECTION: bool;
     fn set_primary_selection(&self, text: &str);
     fn primary_selection_text(&self, target: PasteTarget) -> Option<String>;
-    fn clipboard_text(&self, target: Option<PasteTarget>) -> Option<String>;
-    fn terminal_clipboard(&self, _images: bool, receive: ClipboardReceiver) -> std::io::Result<()> {
-        if let Some(text) = self.clipboard_text(None) { receive(Ok(ClipboardData::Text(text))); }
-        Ok(())
-    }
+    fn terminal_clipboard(&self, images: bool, receive: ClipboardReceiver) -> std::io::Result<()>;
+    fn clipboard_queue(&self) -> Option<aster_core::folders::ClipboardQueue> { None }
     fn set_clipboard_text(&self, text: &str);
     fn set_clipboard_html(&self, text: &str, html: &str);
     fn set_ime_area(&self, area: Rect);

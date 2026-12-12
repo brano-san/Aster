@@ -1329,6 +1329,7 @@ impl App {
         let entire = pane_inner_with(self.chrome.content,self.ui(),&self.config.terminal);
         let mapped = self.mux_resize(id,Size::new((entire.w/m.w) as usize,(entire.h/m.h) as usize));
         let Some(pane) = self.panes.get_mut(&id) else { return };
+        if !pane.prepare_folder(&self.home) { return; }
         if let Some(mut launch) = pane.pending.take_if(|launch| !launch.waiting_for_serial()) {
             launch.cols = size.cols as u16;
             launch.rows = size.rows as u16;
@@ -1371,7 +1372,7 @@ impl App {
         let gap = (1.0 * s).round().max(1.0);
         for id in std::mem::take(&mut self.background_launches) {
             let Some(pending) = self.panes.get(&id).and_then(|p| p.pending.as_ref()) else { continue };
-            if pending.waiting_for_serial() {
+            if pending.waiting_for_serial() || self.panes[&id].folder.inherited.as_ref().is_some_and(|r| !r.ready()) {
                 self.background_launches.push(id);
                 continue;
             }

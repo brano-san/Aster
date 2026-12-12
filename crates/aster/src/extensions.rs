@@ -91,7 +91,7 @@ impl Host {
                             post(state.snapshot());
                         }
                         Ok(Input::Request(_, Request::Run { extension, command, title, cwd, cwd_pid })) => {
-                            let cwd = cwd.or_else(|| cwd_pid.and_then(P::process_cwd));
+                            let cwd = cwd.or_else(|| cwd_pid.and_then(crate::process_folder::current::<P>));
                             state.run(&extension, &command, &title, cwd.as_deref());
                         }
                         Ok(Input::Request(window, Request::Catalog(url))) => {

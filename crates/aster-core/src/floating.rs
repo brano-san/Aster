@@ -29,8 +29,9 @@ impl App {
             _ => {
                 let Some(profile) = self.default_profile() else { return };
                 let effective = crate::profile::effective(&profile, &self.config);
-                let cwd = if effective.cwd.is_some() { None } else { self.inherited_cwd(&effective) };
+                let (cwd, lookup) = if effective.cwd.is_some() { (None, None) } else { self.inherited_folder(&effective) };
                 let pane = self.new_pane_in(profile, cwd);
+                self.panes.get_mut(&pane).unwrap().folder.inherited = lookup;
                 self.floating = Some(Floating { pane, visible: true });
             }
         }

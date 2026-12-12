@@ -2,6 +2,25 @@ use super::*;
 use aster_proto::ssh::InteractivePrompt;
 
 #[test]
+fn a_bound_password_paste_cannot_move_to_the_next_prompt() {
+    let mut a = App::new(crate::config::Config::default(), vec![crate::profile::Profile::new("local:a", "A", "a.exe", &[])], true, None, std::sync::Arc::new(|| {}));
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    let challenge = InteractiveChallenge { id: 9, name: String::new(), instructions: String::new(),
+        prompts: vec![InteractivePrompt { label: "Password".into(), echo: false }, InteractivePrompt { label: "Name".into(), echo: true }], remember: None };
+    a.ssh_auth.insert(pane, Panel::new(challenge, Instant::now()));
+    for advance in [false, true] {
+        a.ssh_auth_key(Key::Char('V'), Mods { ctrl: true, ..Mods::NONE });
+        let target = a.bind_paste(Some(crate::input::PasteTarget::Vault(a.vault_input_id))).unwrap();
+        if advance { a.ssh_auth_key(Key::Tab, Mods::NONE); }
+        a.on_event(crate::input::Event::ClipboardText { request: u64::MAX, text: "ignored".into() });
+        a.on_event(target.event("secret".into()));
+    }
+    assert_eq!(a.ssh_auth[&pane].display(0), "••••••");
+    assert!(a.ssh_auth[&pane].display(1).is_empty());
+}
+
+#[test]
 fn interactive_panel_masks_password_and_resets_for_the_next_round() {
     let challenge = InteractiveChallenge { id: 2, name: "Sign in".into(), instructions: "Go to https://example.test/device before continuing".into(),
         prompts: vec![InteractivePrompt { label: "Name".into(), echo: true }, InteractivePrompt { label: "Password".into(), echo: false }], remember: Some(1) };

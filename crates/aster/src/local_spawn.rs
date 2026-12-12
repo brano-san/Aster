@@ -170,8 +170,37 @@ impl LocalSpawns {
         let _ = self.queue.send(Box::new(move || crate::pty_host::kill_detached::<P>(id)));
     }
 
-    pub fn kill(&self, pty: Box<dyn Pty>) {
-        self.closing.kill(pty);
+    pub fn folder_queue(&self, probe: impl Fn(u32) -> Option<String> + Clone + Send + Sync + 'static, wake: aster_core::app::Wake) -> aster_core::folders::Queue {
+        let queue = self.queue.clone();
+        Arc::new(move |work| {
+            let ready = wake.clone();
+            let probe = probe.clone();
+            if queue.send(Box::new(move || {
+                work.run(probe);
+                ready();
+            })).is_err() {
+                tracing::error!("folder worker stopped");
+                wake();
+            }
+        })
+    }
+
+    pub fn enqueue_save(&self, save: impl FnOnce() + Send + 'static) -> bool {
+        self.closing.used.store(true, Ordering::Relaxed);
+        if self.queue.send(Box::new(save)).is_ok() { return true; }
+        tracing::error!("session save worker stopped");
+        false
+    }
+
+    pub fn stop(&self, session: crate::session::Session, detach: bool) {
+        let closing = self.closing.clone();
+        closing.used.store(true, Ordering::Relaxed);
+        let job: Job = Box::new(move || {
+            session.abandon_transfer();
+            if detach && session.pty.host_session_id().is_some() { session.pty.detach(); }
+            else { closing.kill(session.pty); }
+        });
+        if let Err(failed) = self.queue.send(job) { (failed.0)(); }
     }
 
     pub fn launch<P: Platform>(&mut self, request: Request, wake: impl FnOnce() + Send + 'static) -> io::Result<()> {
@@ -268,3 +297,7 @@ impl LocalSpawns {
         self.ready.try_recv().ok()
     }
 }
+
+#[cfg(test)]
+#[path = "../test/local_spawn.rs"]
+mod tests;

@@ -67,7 +67,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<Change>, DiffError> {
 fn read<P: Platform>(job: Job) -> Result<ResultData, DiffError> {
     match job {
         Job::List(Target { cwd, pid, fallback }) => {
-            let cwd = cwd.filter(|p| p.is_absolute()).or_else(|| pid.and_then(P::process_cwd).map(PathBuf::from)).or(fallback)
+            let cwd = cwd.filter(|p| p.is_absolute()).or_else(|| pid.and_then(crate::process_folder::current::<P>).map(PathBuf::from)).or(fallback)
                 .filter(|p| p.is_absolute()).ok_or(DiffError::Cwd)?;
             let path = git::<P>(&cwd, &["rev-parse", "--show-toplevel"], &[], false)?;
             let root = PathBuf::from(std::str::from_utf8(&path).map_err(|_| DiffError::Path)?.trim_end_matches(['\r', '\n']));

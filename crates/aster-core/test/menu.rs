@@ -175,7 +175,7 @@ fn the_terminal_menu_appears_when_right_click_is_set_to_menu() {
     a.layout = crate::panes::Layout { panes: vec![(pane, a.chrome.content)], ..Default::default() };
     right_click(&mut a, 500.0, 400.0);
     assert_eq!(labels(&a)[0], ("Copy", false));
-    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::RequestPaste)));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::RequestTargetedPaste(_))));
 }
 
 #[test]

@@ -73,7 +73,7 @@ impl App {
             if self.files.as_ref().is_some_and(|f| f.pane == pane) { self.close_files(); }
             if self.search.as_ref().is_some_and(|s| s.pane == pane) { self.close_search(); }
             if self.copy_mode.is_some_and(|mode| mode.pane == pane) { self.stop_copy_mode(false); }
-            if let Some(editor) = &mut self.paste_editor { editor.targets.retain(|&target| target != pane); }
+            if let Some(editor) = &mut self.paste_editor { editor.targets.retain(|target| target.pane != pane); }
         }
         self.paste_editor.take_if(|editor| editor.targets.is_empty());
         self.drag = Drag::None;

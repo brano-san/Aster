@@ -43,6 +43,7 @@ impl App {
                 self.git_status.remove(&pane);
                 continue;
             }
+            self.observe_folder(pane);
             let Some(dir) = self.pane_cwd(pane).filter(|dir| !dir.is_empty()) else { continue };
             let seq = self.panes.get(&pane).map_or(0, |p| p.command_seq);
             let entry = self.git_status.entry(pane).or_default();

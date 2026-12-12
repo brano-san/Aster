@@ -1,3 +1,4 @@
+use crate::app::Effect;
 use super::*;
 use crate::config::Config;
 use crate::input::{Event, MouseButton};

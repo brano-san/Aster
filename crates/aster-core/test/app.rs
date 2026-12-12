@@ -1702,12 +1702,18 @@ fn new_panes_start_in_the_working_directory_of_the_focused_pane() {
 #[test]
 fn a_shell_that_does_not_report_its_directory_is_asked_through_its_process() {
     let (mut a, mut g) = app();
-    a.set_cwd_probe(Arc::new(|pid| (pid == 42).then(|| r"E:\probed".to_owned())));
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.set_folder_queue(Arc::new(move |work| tx.send(work).unwrap()));
     a.open_default_tab();
     a.frame(&mut g, false);
     let pane = spawns(&a.take_effects())[0].0;
     a.set_pane_pid(pane, 42);
     key(&mut a, Key::Char('D'), CTRL_SHIFT);
+    a.frame(&mut g, false);
+    assert!(spawns(&a.take_effects()).is_empty());
+    let work = rx.try_recv().unwrap();
+    std::thread::spawn(move || work.run(|pid| (pid == 42).then(|| r"E:\probed".to_owned()))).join().unwrap();
+    a.woken();
     a.frame(&mut g, false);
     assert_eq!(spawns(&a.take_effects())[0].1.cwd.as_deref(), Some(r"E:\probed"));
     a.panes[&pane].terminal.lock().feed(b"\x1b]7;file://pc/D:/work\x07");
@@ -1767,7 +1773,7 @@ fn wsl_profiles_receive_a_unix_directory_through_their_cd_argument() {
     assert_eq!(dropped_text(&saved, &[r"C:\src".into()]), "/mnt/c/src");
     assert_eq!(inherit_cwd(&saved, None, Some(r"C:\home".into())), (vec!["-d".to_owned(), "Ubuntu".into(), "--cd".into(), "/saved".into()], Some(r"C:\home".into())));
     let cmd = Profile::new("local:cmd", "CMD", "cmd.exe", &[]);
-    assert_eq!(inherit_cwd(&cmd, Some("/srv/app".into()), None).1, None);
+    assert_eq!(inherit_cwd(&cmd, Some("/srv/app".into()), None).1, cfg!(unix).then(|| "/srv/app".to_owned()));
     assert_eq!(inherit_cwd(&cmd, None, Some("H".into())).1.as_deref(), Some("H"));
 }
 
@@ -2868,7 +2874,7 @@ fn middle_paste_uses_primary_with_brackets_and_the_normal_warnings() {
     let click = Event::MouseDown { x: r.x + 10.0, y: r.y + 10.0, button: MouseButton::Middle, clicks: 1 };
     a.config.terminal.paste_on_middle_click = false;
     a.on_event(click.clone());
-    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::RequestPrimaryPaste(_) | Effect::RequestPaste)));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::RequestPrimaryPaste(_) | Effect::RequestTargetedPaste(_))));
     a.config.terminal.paste_on_middle_click = true;
     a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h");
     a.on_event(click.clone());

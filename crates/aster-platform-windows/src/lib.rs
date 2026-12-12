@@ -5,6 +5,7 @@ mod graphics_file;
 mod power;
 mod autostart;
 mod blur;
+mod clipboard;
 mod conpty;
 mod console_api;
 pub use conpty::console_backend;

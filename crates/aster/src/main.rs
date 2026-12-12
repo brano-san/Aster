@@ -22,6 +22,7 @@ mod executable_names;
 mod containers;
 mod environment_set;
 mod process_output;
+mod process_folder;
 mod git_diff;
 mod profile_files;
 mod scheme_files;

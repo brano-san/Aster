@@ -87,7 +87,7 @@ impl App {
 
     pub(crate) fn middle_paste(&mut self, pane: PaneId) {
         if self.primary.enabled { self.request_primary(Destination::Terminal(pane)); }
-        else { self.push(Effect::RequestPaste); }
+        else { self.request_paste(); }
     }
 
     pub(crate) fn finish_primary_paste(&mut self, request: u64, text: String) {

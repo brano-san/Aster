@@ -71,8 +71,7 @@ enum StoreEvent {
     GitDiff(WindowId, PaneId, u64, Result<aster_core::git_diff::ResultData, String>),
     FileSearch(WindowId, aster_core::file_finder::Update),
     LocalSessionInfo(WindowId, PaneId, Result<aster_core::session_info::SystemInfo, String>),
-    ProgramClipboard(WindowId, PasteTarget, String),
-    TerminalClipboard(WindowId, PaneId, u64, std::io::Result<crate::paste_image::Content>),
+    TerminalClipboard(WindowId, PasteTarget, std::io::Result<crate::paste_image::Content>),
     CrashClipboard(WindowId, Result<String, String>),
     ManagedSessions(WindowId, u64, Result<Vec<aster_core::session_manager::Detached>, String>),
     DebugViewer(WindowId, Result<aster_core::debug_output::Loaded, String>),
@@ -90,7 +89,6 @@ enum StoreEvent {
     FontFamilies { monospace: Vec<String>, all: Vec<String> },
     CommandProbe { window: WindowId, request: u64, busy: bool },
     ForegroundChild(WindowId, u64, u32, Option<(u32, String)>),
-    TabFolder(WindowId, PaneId, u32, String),
     Vault(VaultUpdate),
     Sync(crate::sync::Event),
     VaultReply(WindowId, u64, Result<VaultReply, VaultIssue>),
@@ -226,7 +224,8 @@ fn capturing() -> bool {
     std::env::var_os("ASTER_CAPTURE").is_some() && std::env::var_os("ASTER_CAPTURE_SESSION").is_none()
 }
 
-fn persist_session(path: &std::path::Path, state: SessionState) -> std::io::Result<()> {
+fn persist_session(path: &std::path::Path, mut state: SessionState) -> std::io::Result<()> {
+    state.resolve_folders();
     let nonce = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let temp = path.with_extension(format!("json.{}.{nonce}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
@@ -557,9 +556,9 @@ impl<P: Platform> Handler<P> {
                     let reply = message.reply.clone();
                     let job = std::thread::Builder::new().name("aster-pane-query".into()).spawn(move || {
                         let result = match query {
-                            Query::PaneList => Ok(panes.into_iter().map(|(w, p)| format!("{w}:{}\t{w}\t{}\t{}\t{}", p.id, clean(&p.title), clean(&p.profile), clean(&p.folder(P::process_cwd)))).collect::<Vec<_>>().join("\n")),
+                            Query::PaneList => Ok(panes.into_iter().map(|(w, p)| format!("{w}:{}\t{w}\t{}\t{}\t{}", p.id, clean(&p.title), clean(&p.profile), clean(&p.folder(crate::process_folder::current::<P>)))).collect::<Vec<_>>().join("\n")),
                             Query::PaneListJson => {
-                                let rows: Vec<_> = panes.into_iter().map(|(w, p)| p.json(w, P::process_cwd)).collect();
+                                let rows: Vec<_> = panes.into_iter().map(|(w, p)| p.json(w, crate::process_folder::current::<P>)).collect();
                                 serde_json::to_string(&rows).map_err(|e| e.to_string())
                             }
                             Query::PaneText { window, pane, lines, raw } => {
@@ -989,6 +988,10 @@ impl<P: Platform> Handler<P> {
             if effects.is_empty() {
                 break;
             }
+            if self.windows.len() == 1 && !self.session_saved && effects.iter().any(|e| matches!(e, Effect::Close)) {
+                self.save_session();
+                self.session_saved = true;
+            }
             for e in effects {
                 self.effect(window, e);
             }
@@ -1203,6 +1206,7 @@ impl<P: Platform> Handler<P> {
             }
             Effect::SetPrimarySelection(text) => window.set_primary_selection(&text),
             Effect::RequestPrimaryPaste(target) => {
+                let Some(target) = self.windows.get_mut(&id).and_then(|s| s.app.bind_paste(Some(target))) else { return };
                 if let Some(text) = window.primary_selection_text(target) {
                     if let Some(state) = self.windows.get_mut(&window.id()) { state.app.on_event(target.event(text)); }
                 }
@@ -1245,7 +1249,7 @@ impl<P: Platform> Handler<P> {
                     window.set_clipboard_text(&aster_core::debug_output::escape(&data));
                 }
             }
-            Effect::RequestTargetedPaste(target) => self.request_paste(window, Some(target)),
+            Effect::RequestTargetedPaste(target) => self.request_paste(window, target),
             Effect::ListFontFaces(family) => {
                 let events = self.store_events.clone();
                 let _ = std::thread::Builder::new().name("aster-font-faces".into()).spawn(move || {
@@ -1274,9 +1278,8 @@ impl<P: Platform> Handler<P> {
                     }
                 }
             }
-            Effect::RequestPaste => self.request_paste(window, None),
-            Effect::RequestVaultPaste(input) => self.request_paste(window, Some(PasteTarget::Vault(input))),
-            Effect::RequestConfigPaste(request) => self.request_paste(window, Some(PasteTarget::ConfigEditor(request))),
+            Effect::RequestVaultPaste(input) => self.request_paste(window, PasteTarget::Vault(input)),
+            Effect::RequestConfigPaste(request) => self.request_paste(window, PasteTarget::ConfigEditor(request)),
             Effect::SaveConfig(text) => {
                 self.save_config(text);
                 if self.windows.keys().min() == Some(&id) {
@@ -1354,7 +1357,7 @@ impl<P: Platform> Handler<P> {
                 let events = self.store_events.clone();
                 let result = std::thread::Builder::new().name("aster-open-path".into()).spawn(move || {
                     let cwd = reported_cwd.filter(|cwd| std::path::Path::new(cwd).is_absolute())
-                        .or_else(|| pid.and_then(P::process_cwd))
+                        .or_else(|| pid.and_then(crate::process_folder::current::<P>))
                         .or(initial_cwd);
                     if viewer {
                         if let Some((path, location)) = crate::output_path::local_target(&target, cwd.as_deref()).filter(|(p, _)| p.is_file()) {
@@ -1492,12 +1495,7 @@ impl<P: Platform> Handler<P> {
                 }
             }
             Effect::Progress(progress) => window.set_progress(progress),
-            Effect::Close => {
-                if self.windows.len() == 1 && !std::mem::take(&mut self.session_saved) {
-                    self.save_session();
-                }
-                window.close();
-            }
+            Effect::Close => window.close(),
             Effect::SaveAllWindowsSnapshot(name) => {
                 let Some(state) = self.windows.get(&id) else { return };
                 let mut others: Vec<_> = self.windows.iter().filter(|(other, _)| **other != id).collect();
@@ -1521,12 +1519,9 @@ impl<P: Platform> Handler<P> {
             Effect::Attention => window.request_attention(),
             Effect::Notify(notification) => window.notify(notification),
             Effect::WithdrawNotification(ticket) => window.withdraw_notification(ticket),
-            Effect::ForegroundChild { request, pid, folder } => {
+            Effect::ForegroundChild { request, pid } => {
                 let events = self.store_events.clone();
                 if let Err(error) = std::thread::Builder::new().name("aster-foreground-child".into()).spawn(move || {
-                    if let Some((pane, cwd)) = folder.and_then(|pane| P::process_cwd(pid).map(|cwd| (pane, cwd))) {
-                        events.post(StoreEvent::TabFolder(id, pane, pid, cwd));
-                    }
                     events.post(StoreEvent::ForegroundChild(id, request, pid, P::foreground_child(pid)));
                 }) { tracing::warn!(%error, "foreground child lookup failed"); }
             }
@@ -1614,13 +1609,11 @@ impl<P: Platform> Handler<P> {
                 self.window_content.push_back(WindowContent::Pane(id, pane));
                 window.open_window(WindowOptions { frame: self.config.appearance.window_frame, title: "Aster".into(), placement, dark: window.is_dark_mode(), visible: true });
             }
-            Effect::WorkspaceRoot(pane, dir, pid) => {
+            Effect::WorkspaceRoot(pane, dir) => {
                 let events = self.store_events.clone();
                 std::thread::spawn(move || {
-                    if let Some(dir) = dir.or_else(|| pid.and_then(P::process_cwd)) {
-                        let root = crate::git_info::root::<P>(&dir);
-                        events.post(StoreEvent::WorkspaceRoot(id, pane, dir, root));
-                    }
+                    let root = crate::git_info::root::<P>(&dir);
+                    events.post(StoreEvent::WorkspaceRoot(id, pane, dir, root));
                 });
             }
             Effect::ApplyEnvSet { pane, generation, shell, set } => {
@@ -1746,29 +1739,16 @@ impl<P: Platform> Handler<P> {
         }
     }
 
-    fn request_paste(&mut self, window: &Win<P>, target: Option<PasteTarget>) {
+    fn request_paste(&mut self, window: &Win<P>, target: PasteTarget) {
         let id = window.id();
-        if let Some(target @ PasteTarget::ProgramClipboard { .. }) = target {
-            let events = self.store_events.clone();
-            let _ = window.terminal_clipboard(false, Box::new(move |data| {
-                if let Ok(aster_platform::ClipboardData::Text(text)) = data { events.post(StoreEvent::ProgramClipboard(id, target, text)); }
-            }));
-            return;
-        }
-        if let Some((pane, generation)) = self.windows.get(&id).filter(|_| target.is_none()).and_then(|s| s.app.image_paste_target()) {
-            let events = self.store_events.clone();
-            let result = window.terminal_clipboard(true, Box::new(move |data| {
-                events.post(StoreEvent::TerminalClipboard(id, pane, generation, data.and_then(crate::paste_image::prepare)));
-            }));
-            if let Err(e) = result { self.store_events.post(StoreEvent::TerminalClipboard(id, pane, generation, Err(e))); }
-            return;
-        }
-        if let (Some(text), Some(s)) = (window.clipboard_text(target), self.windows.get_mut(&window.id())) {
-            match target {
-                Some(target) => s.app.on_event(target.event(text)),
-                None => s.app.paste(text),
-            }
-        }
+        let Some(state) = self.windows.get_mut(&id) else { return };
+        let Some(target) = state.app.bind_paste(Some(target)) else { return };
+        let images = state.app.wants_clipboard_image(target);
+        let events = self.store_events.clone();
+        let result = window.terminal_clipboard(images, Box::new(move |data| {
+            events.post(StoreEvent::TerminalClipboard(id, target, data.and_then(crate::paste_image::prepare)));
+        }));
+        if let Err(e) = result { self.store_events.post(StoreEvent::TerminalClipboard(id, target, Err(e))); }
     }
 
     fn update_ssh_password(&mut self, id: WindowId, request: u64, destination: String, options: Box<aster_core::profile::SshOptions>, value: Option<String>) {
@@ -1867,9 +1847,8 @@ impl<P: Platform> Handler<P> {
 
     fn queue_session_save(&self, state: SessionState) -> bool {
         let Some(path) = crate::session_path::<P>() else { return false };
-        self.secrets.sync_config(move |_| {
+        self.local_spawns.enqueue_save(move || {
             if let Err(e) = persist_session(&path, state) { tracing::warn!("{}: {e}", path.display()); }
-            None
         })
     }
 
@@ -1891,9 +1870,7 @@ impl<P: Platform> Handler<P> {
 
     fn stop_session(&mut self, window: WindowId, pane: PaneId, host_id: Option<u64>, detach: bool) {
         if let Some(session) = self.sessions.remove(&(window, pane)) {
-            session.abandon_transfer();
-            if detach && session.pty.host_session_id().is_some() { session.pty.detach(); }
-            else { self.local_spawns.kill(session.pty); }
+            self.local_spawns.stop(session, detach);
         } else if let Some(host_id) = host_id.filter(|_| !detach) {
             self.local_spawns.kill_detached::<P>(host_id);
         }
@@ -2075,6 +2052,7 @@ impl<P: Platform> Handler<P> {
                     }
                 }
                 StoreEvent::WorkspaceRoot(id, pane, dir, root) => {
+                    let id = self.pane_owner(id, pane);
                     if let Some(state) = self.windows.get_mut(&id) {
                         state.app.workspace_folder_found(pane, &dir);
                         if let Some(root) = root { state.app.workspace_root_resolved(pane, &dir, &root); }
@@ -2174,9 +2152,6 @@ impl<P: Platform> Handler<P> {
                         state.app.background_image_loaded(revision, bitmap);
                     }
                 }
-                StoreEvent::TabFolder(id, pane, pid, dir) => {
-                    if let Some(s) = self.windows.get_mut(&id) { s.app.tab_folder_probed(pane, pid, &dir); }
-                }
                 StoreEvent::ForegroundChild(id, request, pid, child) => {
                     if let Some(s) = self.windows.get_mut(&id) { s.app.foreground_child_ready(request, pid, child); }
                 }
@@ -2228,16 +2203,13 @@ impl<P: Platform> Handler<P> {
                 }
                 StoreEvent::SerialPorts(id, pane, ports) => { if let Some(s) = self.windows.get_mut(&id) { s.app.serial_ports_ready(pane, ports); } }
                 StoreEvent::LocalSessionInfo(id, pane, result) => { if let Some(s) = self.windows.get_mut(&id) { s.app.local_session_info(pane, result); } }
-                StoreEvent::ProgramClipboard(id, target, text) => {
-                    if let Some(s) = self.windows.get_mut(&id) { s.app.on_event(target.event(text)); }
-                }
-                StoreEvent::TerminalClipboard(id, pane, generation, result) => {
+                StoreEvent::TerminalClipboard(id, target, result) => {
                     if let Some(s) = self.windows.get_mut(&id) {
                         match result {
-                            Ok(crate::paste_image::Content::Text(text)) if s.app.image_paste_target() == Some((pane, generation)) => s.app.paste(text),
-                            Ok(crate::paste_image::Content::Text(_)) => {}
-                            Ok(crate::paste_image::Content::Image(local)) => s.app.image_paste_saved(pane, generation, local),
-                            Err(e) => s.app.image_paste_failed(&e.to_string()),
+                            Ok(crate::paste_image::Content::Text(text)) => s.app.on_event(target.event(text)),
+                            Ok(crate::paste_image::Content::Image(local)) => s.app.clipboard_image(target, Ok(local)),
+                            Err(e) if s.app.wants_clipboard_image(target) => s.app.clipboard_image(target, Err(e)),
+                            Err(e) => tracing::debug!("cannot read clipboard: {e}"),
                         }
                     }
                 }
@@ -2459,10 +2431,9 @@ impl<P: Platform> Handler<P> {
         };
         let state = self.session_state(false);
         let events = self.store_events.clone();
-        if !self.secrets.sync_config(move |_| {
+        if !self.local_spawns.enqueue_save(move || {
             let result = persist_session(&path, state).map(|()| exe).map_err(|error| error.to_string());
             events.post(StoreEvent::RestartSessionSaved(id, result));
-            None
         }) {
             self.restart_error(id, aster_core::settings::restart_unsaved());
         }
@@ -2658,7 +2629,9 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         app.set_sync_view(self.sync_view.clone());
         app.set_config_encrypted(self.config.vault.encrypt_config || self.config_startup != ConfigStartup::Ready);
         app.set_local_hostname(self.local_hostname.clone());
-        app.set_cwd_probe(Arc::new(P::process_cwd));
+        let folder_waker = self.waker.clone();
+        app.set_clipboard_queue(window.clipboard_queue());
+        app.set_folder_queue(self.local_spawns.folder_queue(crate::process_folder::fresh::<P>, Arc::new(move || folder_waker.wake())));
         app.set_children_probe(Arc::new(P::child_processes));
         app.set_can_elevate(P::can_elevate());
         app.set_recent(self.recent.clone());
@@ -2878,6 +2851,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         for pane in remaining { self.stop_session(id, pane, None, keep.contains(&pane)); }
         self.sync_sleep_guard();
         self.checkpoint_session();
+        if self.windows.is_empty() { self.session_saved = false; }
     }
 }
 

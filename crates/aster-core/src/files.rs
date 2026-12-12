@@ -1144,7 +1144,7 @@ impl App {
                         }
                     }
                 }
-                Key::Char('V') if mods.ctrl => self.push(Effect::RequestPaste),
+                Key::Char('V') if mods.ctrl => self.request_paste(),
                 _ => {}
             }
             return;
@@ -1248,7 +1248,7 @@ impl App {
                 page.prompt = Some(Prompt::GoTo(page.path.clone()));
             }
             Key::Char('U') if mods.ctrl => page.prompt = Some(Prompt::Upload(String::new())),
-            Key::Char('V') if mods.ctrl => self.push(Effect::RequestPaste),
+            Key::Char('V') if mods.ctrl => self.request_paste(),
             _ => {}
         }
         self.reveal_file();

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
+    #[serde(skip)]
+    pub(crate) lookup: Option<crate::folders::Lookup>,
     #[serde(skip_serializing_if="Vec::is_empty")]
     pub commands: Vec<String>,
     #[serde(skip_serializing_if="Option::is_none")]

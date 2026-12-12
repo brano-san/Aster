@@ -99,7 +99,7 @@ impl App {
                 if let Some(name) = p.names.get(p.selected).cloned() { self.snippet_menu_action(name, Action::CloseTab); }
                 return true;
             }
-            Key::Char('V') if mods.ctrl => { self.push(crate::app::Effect::RequestPaste); return true; }
+            Key::Char('V') if mods.ctrl => { self.request_paste(); return true; }
             _ => return false,
         }
         p.scroll = p.scroll.min(p.selected).max((p.selected + 1).saturating_sub(page));

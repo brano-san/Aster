@@ -90,31 +90,29 @@ impl App {
         if !first && self.workspaces.is_empty() { return; }
         let Some(p) = self.panes.get(&pane) else { return };
         if p.profile.private || !p.profile.is_local() || p.profile.is_wsl() || p.profile.viewer { return; }
+        if p.folder.inherited.is_some() { self.workspace_dirs.insert(pane); return; }
         if let Some(cwd) = p.pending.as_ref().and_then(|p| p.cwd.clone()).or_else(|| p.profile.cwd.clone()) {
             if first { self.workspace_info.root = Some(cwd.clone()); }
-            self.push(Effect::WorkspaceRoot(pane, Some(cwd), None));
+            self.push(Effect::WorkspaceRoot(pane, cwd));
         } else { self.workspace_dirs.insert(pane); }
     }
 
     pub(crate) fn poll_new_workspace_folders(&mut self) {
         for pane in std::mem::take(&mut self.workspace_dirs) {
-            let Some(p) = self.panes.get_mut(&pane).filter(|p| p.exited.is_none()) else { continue };
-            let cwd = p.terminal.lock().cwd().map(str::to_owned).or_else(|| p.profile.cwd.clone());
+            let Some(p) = self.panes.get(&pane).filter(|p| p.exited.is_none()) else { continue };
+            if p.folder.inherited.is_some() { self.workspace_dirs.insert(pane); continue; }
+            let cwd = p.known_folder().or_else(|| p.profile.cwd.clone());
             if let Some(cwd) = cwd {
                 self.workspace_folder_found(pane, &cwd);
-                self.push(Effect::WorkspaceRoot(pane, Some(cwd), None));
+                self.push(Effect::WorkspaceRoot(pane, cwd));
             } else {
-                if let Some(pid) = p.cwd_probe_pid().filter(|_| !p.workspace_cwd_probed) {
-                    p.workspace_cwd_probed = true;
-                    self.effects.push(Effect::WorkspaceRoot(pane, None, Some(pid)));
-                }
+                self.observe_folder(pane);
                 self.workspace_dirs.insert(pane);
             }
         }
     }
 
     pub fn workspace_folder_found(&mut self, pane: PaneId, cwd: &str) {
-        self.tab_folder_found(pane, cwd);
         self.workspace_dirs.remove(&pane);
         for (info, tabs) in std::iter::once((&mut self.workspace_info, &self.tabs)).chain(self.workspaces.iter_mut().map(|w| (&mut w.info, &w.tabs))) {
             if info.root.is_none() && tabs.first().is_some_and(|t| t.root.contains(pane)) { info.root = Some(cwd.to_owned()); }

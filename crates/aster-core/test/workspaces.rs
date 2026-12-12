@@ -120,10 +120,14 @@ fn first_workspace_folder_uses_the_process_without_an_osc_cwd() {
     let mut a = app();
     a.open_default_tab();
     let pane = a.focused_pane().unwrap();
-    a.panes.get_mut(&pane).unwrap().pid = Some(42);
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.set_folder_queue(std::sync::Arc::new(move |work| tx.send(work).unwrap()));
+    a.set_pane_pid(pane, 42);
     a.poll_new_workspace_folders();
-    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::WorkspaceRoot(id, None, Some(42)) if *id == pane)));
-    a.workspace_folder_found(pane, "/work/sub");
+    let work = rx.try_recv().unwrap();
+    std::thread::spawn(move || work.run(|_| Some("/work/sub".into()))).join().unwrap();
+    a.woken();
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::WorkspaceRoot(id, dir) if *id == pane && dir == "/work/sub")));
     a.workspace_root_resolved(pane, "/work/sub", "/work");
     assert_eq!(a.workspace_info.root.as_deref(), Some("/work"));
 }

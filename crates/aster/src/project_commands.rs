@@ -12,7 +12,7 @@ struct Document {
 }
 
 pub fn load<P: Platform>(request: Request) -> Result<Option<Catalog>, String> {
-    let cwd = request.cwd.or_else(|| request.pid.and_then(P::process_cwd)).or(request.fallback);
+    let cwd = request.cwd.or_else(|| request.pid.and_then(crate::process_folder::current::<P>)).or(request.fallback);
     let Some(root) = cwd.as_deref().and_then(crate::git_info::root::<P>) else { return Ok(None) };
     read(&Path::new(&root).join(".aster").join("commands.toml"), crate::config_dir::<P>(), request.grant.as_ref()).map_err(|e| e.to_string())
 }

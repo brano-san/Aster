@@ -49,7 +49,7 @@ impl Document {
 
 pub(crate) struct PasteEditor {
     pub document: Option<Document>,
-    pub targets: Vec<PaneId>,
+    pub targets: Vec<crate::paste_target::Recipient>,
     pub(crate) block_generation: Option<u64>,
     pub editor: TextEditor,
     pub focus: usize,
@@ -109,14 +109,14 @@ impl App {
     fn open_text_editor(&mut self, text: String, targets: Vec<PaneId>, read_clipboard: bool, document: Option<Document>) {
         self.paste_request = self.paste_request.wrapping_add(1);
         let request = read_clipboard.then_some(self.paste_request);
-        self.paste_editor = Some(PasteEditor { targets, document, block_generation: None, editor: TextEditor::verbatim(text), focus: 0, numbers: ["0".into(), "0".into()], cell_width: 8.0 * self.ui(), request, dragging: false });
+        self.paste_editor = Some(PasteEditor { targets: self.recipients(&targets), document, block_generation: None, editor: TextEditor::verbatim(text), focus: 0, numbers: ["0".into(), "0".into()], cell_width: 8.0 * self.ui(), request, dragging: false });
         if let Some(request) = request { self.push(Effect::RequestTargetedPaste(PasteTarget::PasteEditor(request))); }
         self.dirty = true;
     }
 
     pub(crate) fn editor_clipboard(&mut self, id: u64, text: String) {
         let s = self.ui();
-        if let Some(editor) = self.paste_editor.as_mut().filter(|e| e.request == Some(id)) {
+        if let Some(editor) = self.paste_editor.as_mut().filter(|e| e.focus == 0 && e.request == Some(id)) {
             editor.request = None;
             editor.editor.replace_selection(&text);
             let view = editor.layout(self.chrome.content, s).view;
@@ -149,7 +149,9 @@ impl App {
                 } else if focus == 8 {
                     let chunk = editor.numbers[0].parse().unwrap_or(0);
                     let delay = editor.numbers[1].parse().unwrap_or(0);
-                    for pane in editor.targets {
+                    for target in editor.targets {
+                        let pane = target.pane;
+                        if self.recipient(pane) != Some(target) { continue; }
                         if editor.block_generation.is_none_or(|generation| self.block_target_ready(pane, generation)) {
                             self.send_paste(pane, editor.editor.text(), chunk, delay);
                         }

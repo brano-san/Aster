@@ -41,7 +41,6 @@ enum Command {
     Shortcut(Option<(Key, Mods)>, Box<dyn FnOnce(bool) + Send>),
     Open(WindowOptions),
     Close(WindowId),
-    Paste(WindowId, Option<PasteTarget>),
     TerminalClipboard(bool, aster_platform::ClipboardReceiver),
     Copy(String, Option<String>),
     PastePrimary(WindowId, PasteTarget),
@@ -269,11 +268,6 @@ impl Window for LinuxWindow {
 
     fn primary_selection_text(&self, target: PasteTarget) -> Option<String> {
         self.commands.borrow_mut().push(Command::PastePrimary(self.id, target));
-        None
-    }
-
-    fn clipboard_text(&self, target: Option<PasteTarget>) -> Option<String> {
-        self.commands.borrow_mut().push(Command::Paste(self.id, target));
         None
     }
 
@@ -704,7 +698,7 @@ struct Loop<H> {
     monitors: Vec<Monitor>,
     next_monitor_scan: Option<Instant>,
     terminal_pastes: HashMap<AsyncRequestSerial, (bool, aster_platform::ClipboardReceiver)>,
-    pastes: HashMap<AsyncRequestSerial, (WindowId, Option<PasteTarget>)>,
+    pastes: HashMap<AsyncRequestSerial, (WindowId, PasteTarget)>,
     drags: HashMap<winit::data_transfer::DataTransferId, FileDrag>,
     drag_fetches: HashMap<AsyncRequestSerial, winit::data_transfer::DataTransferId>,
     pending: Arc<AtomicBool>,
@@ -844,18 +838,10 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                         }
                         if !images { receive(Ok(aster_platform::ClipboardData::Text(String::new()))); }
                     }
-                    Command::Paste(window, input) => {
-                        if let Ok(Some(id)) = el.clipboard() {
-                            match el.fetch_data_transfer(id, &TypeHint::Plaintext) {
-                                Ok(serial) => { self.pastes.insert(serial, (window, input)); }
-                                Err(e) => tracing::debug!("clipboard has no text: {e}"),
-                            }
-                        }
-                    }
                     Command::PastePrimary(window, target) => {
                         if let Some(ext) = primary_selection(el) {
                             match ext.primary_selection().and_then(|id| id.map(|id| el.fetch_data_transfer(id, &TypeHint::Plaintext)).transpose()) {
-                                Ok(Some(serial)) => { self.pastes.insert(serial, (window, Some(target))); }
+                                Ok(Some(serial)) => { self.pastes.insert(serial, (window, target)); }
                                 Ok(None) => {}
                                 Err(e) => tracing::debug!("cannot read primary selection: {e}"),
                             }
@@ -1178,10 +1164,7 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
             } else if let Some((window, input)) = self.pastes.remove(&serial) {
                 if let Some(node) = self.nodes.iter().find(|n| n.window.id == window) {
                     match value.try_as_string() {
-                        Ok(text) => self.handler.event(&node.window, match input {
-                            Some(target) => target.event(text),
-                            None => Event::Pasted(text),
-                        }),
+                        Ok(text) => self.handler.event(&node.window, input.event(text)),
                         Err(e) => tracing::debug!("clipboard text is unreadable: {e}"),
                     }
                 }

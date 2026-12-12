@@ -495,7 +495,7 @@ impl App {
                 self.vault_input_id = self.vault_input_id.wrapping_add(1);
                 return self.push(Effect::RequestVaultPaste(self.vault_input_id));
             }
-            return self.push(Effect::RequestPaste);
+            return self.request_paste();
         }
         self.vault_input_id = self.vault_input_id.wrapping_add(1);
         let Some(page) = &mut self.settings else { return };

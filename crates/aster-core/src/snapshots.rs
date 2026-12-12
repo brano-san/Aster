@@ -71,18 +71,32 @@ impl App {
         (config, snapshot)
     }
 
+    pub(crate) fn public_layout(&self, node: &crate::panes::Node) -> Option<crate::panes::Node> {
+        let mut root = node.clone();
+        for id in node.panes() {
+            if !self.panes.get(&id).is_some_and(|p| !p.profile.private && !p.profile.hold) && !root.remove(id) { return None; }
+        }
+        Some(root)
+    }
+
     fn snapshot_tabs<'a>(&self, tabs: impl Iterator<Item = &'a crate::app::Tab>, base: &str, config: &mut Config) -> Vec<SnapshotTab> {
         tabs.enumerate().filter_map(|(i, tab)| {
-            let mut root = tab.root.clone();
-            for id in tab.root.panes() {
-                if !self.panes.get(&id).is_some_and(|p| !p.profile.private && !p.profile.hold) && !root.remove(id) { return None; }
-            }
+            let root = self.public_layout(&tab.root)?;
             let layout = self.capture_layout(&root, &format!("{base}/tab-{i}"), config)?;
             Some(SnapshotTab { title: tab.title.clone(), layout })
         }).collect()
     }
 
-    pub fn store_snapshot(&mut self, mut config: Config, snapshot: WindowSnapshot) {
+    pub fn store_snapshot(&mut self, config: Config, snapshot: WindowSnapshot) {
+        let prefix = format!("snapshot:{}/", snapshot.name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "-"));
+        let hidden = config.profiles.into_iter().filter(|p| p.hidden && p.id.starts_with(&prefix)).collect();
+        self.queue_folder_action(crate::folder_saves::Action::Snapshot(snapshot, prefix, hidden));
+    }
+
+    pub(crate) fn finish_snapshot(&mut self, snapshot: WindowSnapshot, prefix: String, hidden: Vec<Profile>) {
+        let mut config = self.config.clone();
+        config.profiles.retain(|p| !(p.hidden && p.id.starts_with(&prefix)));
+        config.profiles.extend(hidden);
         if self.config.read_only() { return self.warn_read_only_config(); }
         let name = snapshot.name.clone();
         let count = snapshot.tabs.len() + snapshot.windows.iter().map(|w| w.tabs.len()).sum::<usize>();

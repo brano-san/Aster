@@ -110,8 +110,10 @@ impl App {
             let request = crate::close::command_probe_id();
             p.status.probe = Some((request, pid));
             p.status.next_probe = Some(now + Duration::from_secs(2));
-            let folder = (self.tab_matchers.iter().any(crate::tab_rules::Matcher::uses_folder) && p.cwd_probe_pid().is_some() && p.terminal.lock().reported_cwd().is_none()).then_some(tab.focus);
-            self.effects.push(Effect::ForegroundChild { request, pid, folder });
+            if self.tab_matchers.iter().any(crate::tab_rules::Matcher::uses_folder) || self.config.appearance.pane_titles || p.name.is_some() {
+                self.folder_lookup(tab.focus);
+            }
+            self.effects.push(Effect::ForegroundChild { request, pid });
         }
     }
 

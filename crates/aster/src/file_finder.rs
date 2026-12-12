@@ -71,7 +71,7 @@ fn git_files<P: Platform>(root: &Path, cwd: &Path, generation: &AtomicU64) -> Re
 fn index<P: Platform>(work: &Work) -> Result<(PathBuf, Vec<String>), DiffError> {
     let absolute = |value: &str| Path::new(value).is_absolute().then(|| PathBuf::from(value));
     let cwd = work.cwd.as_deref().and_then(absolute)
-        .or_else(|| work.pid.and_then(P::process_cwd).as_deref().and_then(absolute))
+        .or_else(|| work.pid.and_then(crate::process_folder::current::<P>).as_deref().and_then(absolute))
         .or_else(|| work.fallback.as_deref().and_then(absolute)).ok_or(DiffError::Cwd)?;
     let mut list = match cwd.to_str().and_then(crate::git_info::root::<P>) {
         Some(root) => git_files::<P>(Path::new(&root), &cwd, &work.generation)?,

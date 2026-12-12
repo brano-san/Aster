@@ -1,4 +1,4 @@
-use crate::app::{App, Drag, Effect, Tab};
+use crate::app::{App, Drag, Tab};
 use crate::config::{Appearance, TabBarPosition, TabWidth};
 use crate::input::{Key, Mods};
 use crate::panes::{Node, Side};
@@ -381,8 +381,13 @@ impl App {
     }
 
     pub(crate) fn insert_profile_tab(&mut self, profile: crate::profile::Profile, cwd: Option<String>) {
+        self.insert_tab_in_folder(profile, cwd, None);
+    }
+
+    pub(crate) fn insert_tab_in_folder(&mut self, profile: crate::profile::Profile, cwd: Option<String>, lookup: Option<crate::folders::Lookup>) {
         let title = profile.layout.as_ref().map(|_| profile.name.clone());
         let Some((root, focus)) = self.profile_tree(profile, cwd, None) else { return };
+        if let Some(p) = self.panes.get_mut(&focus) { p.folder.inherited = lookup; }
         self.set_first_workspace_folder(focus);
         let mut tab = crate::app::Tab::new(root, focus);
         tab.title = title;
@@ -519,7 +524,7 @@ impl App {
             Key::Backspace => {
                 r.text.pop();
             }
-            Key::Char('V') if mods.ctrl => self.push(Effect::RequestPaste),
+            Key::Char('V') if mods.ctrl => self.request_paste(),
             _ => {}
         }
     }

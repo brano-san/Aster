@@ -86,6 +86,18 @@ fn disk_conflicts_keep_the_draft_until_an_explicit_reload() {
 }
 
 #[test]
+fn a_bound_clipboard_reply_edits_only_the_current_document() {
+    let mut app = open();
+    key(&mut app, Key::Char('V'));
+    let target = app.take_effects().into_iter().find_map(|effect| match effect {
+        Effect::RequestConfigPaste(id) => app.bind_paste(Some(crate::input::PasteTarget::ConfigEditor(id))),
+        _ => None,
+    }).unwrap();
+    app.on_event(target.event("insert".into()));
+    assert!(app.config_editor.file.text().contains("insert"));
+}
+
+#[test]
 fn a_delayed_clipboard_reply_cannot_insert_after_leaving_the_editor() {
     let mut app = open();
     key(&mut app, Key::Char('V'));

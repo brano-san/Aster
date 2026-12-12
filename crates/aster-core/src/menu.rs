@@ -152,7 +152,7 @@ impl App {
             .filter(|p| p.profile.is_local() && !p.profile.viewer && p.exited.is_none()).and_then(|p| p.pid).filter(|pid| *pid != 0) {
             let request = crate::close::command_probe_id();
             self.menu.as_mut().unwrap().process_request = Some((request, pid));
-            self.push(crate::app::Effect::ForegroundChild { request, pid, folder: None });
+            self.push(crate::app::Effect::ForegroundChild { request, pid });
         }
     }
 

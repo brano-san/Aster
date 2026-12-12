@@ -60,7 +60,7 @@ pub struct PasteConfirm {
     pub(crate) buttons: &'static [PasteButton],
     pub(crate) source: Option<(crate::panes::PaneId, String)>,
     pub(crate) read: Option<crate::input::PasteTarget>,
-    targets: Vec<crate::panes::PaneId>,
+    targets: Vec<crate::paste_target::Recipient>,
     filter_controls: bool,
     line_count: usize,
     preview: Vec<String>,
@@ -236,7 +236,7 @@ impl App {
         use PasteButton::{Cancel, Edit, OneLine, Paste};
         let (preview, line_count) = preview(&text);
         let buttons: &[_] = if line_count > 1 { &[Paste, OneLine, Edit, Cancel] } else { &[Paste, Edit, Cancel] };
-        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, source: None, read: None, targets, filter_controls, line_count, preview });
+        self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, source: None, read: None, targets: self.recipients(&targets), filter_controls, line_count, preview });
         self.dirty = true;
     }
 
@@ -244,7 +244,7 @@ impl App {
         let (preview, line_count) = preview(&text);
         let p = &self.panes[&pane];
         let title = self.redact_output(p.name.as_ref().or(p.title.as_ref()).unwrap_or(&p.profile.name).clone());
-        self.paste_confirm = Some(PasteConfirm { text, opened_at: self.clock(), button: 0, reason: PasteReason::RunBlock(generation, title), buttons: &[PasteButton::Cancel, PasteButton::Run], targets: vec![pane], source: None, read: None, filter_controls: true, line_count, preview });
+        self.paste_confirm = Some(PasteConfirm { text, opened_at: self.clock(), button: 0, reason: PasteReason::RunBlock(generation, title), buttons: &[PasteButton::Cancel, PasteButton::Run], targets: self.recipients(&[pane]), source: None, read: None, filter_controls: true, line_count, preview });
         self.dirty = true;
     }
 
@@ -262,6 +262,7 @@ impl App {
 
     fn finish_paste(&mut self, button: PasteButton) {
         let Some(mut c) = self.paste_confirm.take() else { return };
+        let targets = c.targets.into_iter().filter(|r| self.recipient(r.pane) == Some(*r)).map(|r| r.pane).collect::<Vec<_>>();
         if c.filter_controls { c.text = c.text.replace(crate::keys::paste_control, " "); }
         self.dirty = true;
         if let Some(target) = c.read {
@@ -272,7 +273,7 @@ impl App {
         match button {
             PasteButton::Run => {
                 if let PasteReason::RunBlock(generation, _) = c.reason {
-                    for pane in c.targets {
+                    for pane in targets {
                         if self.block_target_ready(pane, generation) && self.focus_block_target(pane) {
                             self.send_paste(pane, &c.text, 0, 0);
                             self.write(pane, vec![b'\r']);
@@ -282,9 +283,9 @@ impl App {
             }
             PasteButton::Paste | PasteButton::OneLine => {
                 let text = if button == PasteButton::OneLine { one_line(&c.text) } else { c.text };
-                for pane in c.targets { self.send_paste(pane, &text, 0, 0); }
+                for pane in targets { self.send_paste(pane, &text, 0, 0); }
             }
-            PasteButton::Edit => self.edit_paste(c.text, c.targets, false),
+            PasteButton::Edit => self.edit_paste(c.text, targets, false),
             PasteButton::Cancel | PasteButton::Deny => {}
             PasteButton::Allow | PasteButton::AllowPane => {
                 if let Some((pane, _)) = c.source {

@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 pub type Shared = Arc<FairMutex<Terminal>>;
 pub(crate) type EventRoute = Arc<std::sync::RwLock<(Sender<(PaneId, u64, VtEvent)>, Wake)>>;
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
-pub type CwdProbe = Arc<dyn Fn(u32) -> Option<String> + Send + Sync>;
 pub type ChildrenProbe = Arc<dyn Fn(u32) -> Vec<String> + Send + Sync>;
 
 pub use crate::cursor_motion::BLINK;
@@ -115,7 +114,6 @@ pub enum Effect {
     LocalSessionInfo(PaneId),
     RemoteShell { pane: PaneId, command: aster_proto::remote_shell::Command },
     ReadHistory(u64),
-    RequestPaste,
     RequestVaultPaste(u64),
     RequestConfigPaste(u64),
     RequestTargetedPaste(crate::input::PasteTarget),
@@ -124,7 +122,7 @@ pub enum Effect {
     CopyRawOutput(PaneId),
     TypeSecret { pane: PaneId, entry: crate::settings::VaultEntry, enter: bool, request: u64 },
     ExportInspection { source: PaneId, viewer: PaneId },
-    ForegroundChild { request: u64, pid: u32, folder: Option<PaneId> },
+    ForegroundChild { request: u64, pid: u32 },
     LoadDebug { source: crate::debug_output::Source, size: Size, options: Options },
     SaveConfig(String),
     ConfigSync(crate::sync::Operation),
@@ -133,7 +131,7 @@ pub enum Effect {
     Restart,
     Open(String),
     OpenText { name: String, text: String },
-    WorkspaceRoot(PaneId, Option<String>, Option<u32>),
+    WorkspaceRoot(PaneId, String),
     ListPaneWindows(PaneId),
     MovePaneWindow { pane: PaneId, target: Option<u64>, point: Option<(i32, i32)> },
     LayoutWorktree(Box<crate::layout_start::Worktree>),
@@ -251,7 +249,7 @@ pub(crate) struct Pane {
     pub retry_launch: Option<Box<Launch>>,
     pub task_launch: Option<Box<Launch>>,
     pub task_paused: bool,
-    pub(crate) workspace_cwd_probed: bool,
+    pub(crate) folder: crate::folders::Folder,
     pub(crate) disconnected: bool,
     pub ssh_connecting: bool,
     pub(crate) ssh_retry: crate::ssh_status::Retry,
@@ -280,7 +278,7 @@ pub(crate) struct Pane {
 impl Pane {
     pub(crate) fn cwd_probe_pid(&self) -> Option<u32> {
         let local = self.profile.is_local() && !self.profile.id.starts_with("ssh:") && !self.profile.is_wsl();
-        self.pid.filter(|_| local)
+        self.pid.filter(|&pid| pid != 0 && local && !self.profile.viewer && self.exited.is_none())
     }
 }
 
@@ -387,9 +385,11 @@ pub struct App {
     pub(crate) events: Receiver<(PaneId, u64, VtEvent)>,
     pub(crate) sender: Sender<(PaneId, u64, VtEvent)>,
     pub(crate) wake: Wake,
-    home: Option<String>,
+    pub(crate) home: Option<String>,
     pub(crate) ssh: Option<String>,
-    cwd_probe: Option<CwdProbe>,
+    pub(crate) folder_queue: Option<crate::folders::Queue>,
+    pub(crate) clipboard_queue: Option<crate::folders::ClipboardQueue>,
+    pub(crate) folder_actions: std::collections::VecDeque<crate::folder_saves::Action>,
     pub(crate) children_probe: Option<ChildrenProbe>,
     pub(crate) close_confirm: Option<crate::close::CloseConfirm>,
     pub(crate) closing: Option<crate::session::WindowState>,
@@ -403,7 +403,6 @@ pub struct App {
     pub(crate) hover_link: Option<HoverLink>,
     pub(crate) link_cache: crate::hover::LinkCache,
     pub(crate) overlay: Option<Overlay>,
-    pub(crate) tab_pick_probe: Option<crate::tab_picks::TabPickProbe>,
     pub(crate) quick_selection: Option<crate::quick_selection::QuickSelection>,
     pub(crate) session_search: crate::search_sessions::SessionSearch,
     pub(crate) settings: Option<crate::settings::SettingsPage>,
@@ -444,6 +443,7 @@ pub struct App {
     pub(crate) rearrange: Option<crate::rearrange::Rearrange>,
     pub(crate) paste_editor: Option<crate::paste_editor::PasteEditor>,
     pub(crate) paste_request: u64,
+    pub(crate) clipboard_requests: crate::paste_target::Requests,
     pub(crate) paste_confirm: Option<crate::paste::PasteConfirm>,
     pub(crate) clipboard_writes: crate::clipboard_write::ClipboardWrites,
     pub(crate) files: Option<crate::files::FilesPage>,
@@ -608,7 +608,9 @@ impl App {
             wake,
             home,
             ssh: None,
-            cwd_probe: None,
+            folder_queue: None,
+            clipboard_queue: None,
+            folder_actions: Default::default(),
             children_probe: None,
             close_confirm: None,
             closing: None,
@@ -622,7 +624,6 @@ impl App {
             hover_link: None,
             link_cache: Default::default(),
             overlay: None,
-            tab_pick_probe: None,
             quick_selection: None,
             session_search: Default::default(),
             settings: None,
@@ -651,6 +652,7 @@ impl App {
             paste_confirm: None,
             paste_editor: None,
             paste_request: 0,
+            clipboard_requests: Default::default(),
             clipboard_writes: Default::default(),
             files: None,
             transfers: Vec::new(),
@@ -835,7 +837,7 @@ impl App {
                     }
                 }
             }
-            Key::Char('V') if mods.ctrl => self.effects.push(Effect::RequestPaste),
+            Key::Char('V') if mods.ctrl => self.request_paste(),
             _ => {}
         }
     }
@@ -850,20 +852,19 @@ impl App {
         }
     }
 
-    pub fn set_cwd_probe(&mut self, probe: CwdProbe) {
-        self.cwd_probe = Some(probe);
-    }
-
     pub fn set_pane_pid(&mut self, pane: PaneId, pid: u32) {
         self.group_result(pane, true);
         let now = self.clock();
         if let Some(p) = self.panes.get_mut(&pane) {
+            p.folder.reset();
+            self.git_status.remove(&pane);
             p.pid = Some(pid);
             let connected = std::mem::take(&mut p.ssh_connecting);
             self.dirty |= connected;
             if connected {
                 self.ssh_status.entry(pane).or_default().connected(now);
             }
+            if !self.tab_matchers.is_empty() { self.refresh_pane_rule(pane, true); }
         }
     }
 
@@ -872,12 +873,7 @@ impl App {
     }
 
     pub(crate) fn pane_cwd(&self, id: PaneId) -> Option<String> {
-        let pane = self.panes.get(&id)?;
-        if let Some(dir) = pane.terminal.lock().cwd() {
-            return Some(dir.to_owned());
-        }
-        let (probe, pid) = (self.cwd_probe.as_ref()?, pane.cwd_probe_pid()?);
-        probe(pid)
+        self.panes.get(&id)?.known_folder()
     }
 
     pub fn set_system_language(&mut self, code: &str) {
@@ -1248,15 +1244,6 @@ impl App {
         Options { scrollback: self.config.terminal.scrollback_lines, cursor, blink: self.cursor_blink_enabled(), word_separators: self.config.terminal.word_separator.clone() }
     }
 
-    pub(crate) fn inherited_cwd(&self, profile: &Profile) -> Option<String> {
-        let id = self.focused_pane()?;
-        let source = &self.panes.get(&id)?.profile;
-        if profile.ssh.is_some() && (source.ssh != profile.ssh || source.ssh_options != profile.ssh_options) {
-            return None;
-        }
-        self.pane_cwd(id)
-    }
-
     pub(crate) fn new_pane_in(&mut self, source_profile: Profile, inherited: Option<String>) -> PaneId {
         let profile = crate::profile::effective(&source_profile, &self.config);
         let native_ssh = profile.ssh.is_some() && (self.config.ssh.client == crate::config::SshClient::Native || profile.ssh_options.as_ref().and_then(|o| o.files_only) == Some(true));
@@ -1300,7 +1287,7 @@ impl App {
         terminal.lock().record_completed_commands(self.config.terminal.command_history && !profile.private && !profile.viewer);
         terminal.lock().watch_lines(crate::highlights::watcher(&self.highlight_rules, &highlight_rules, &profile.id));
         if let Some(error) = errors.first() { self.highlight_notice(error); }
-        self.panes.insert(id, Pane { terminal, read_only: false, sftp_transfers: None, files_only: false, logging: false, log_serial: 0, on_ssh_connect: None, tab_rule: Default::default(), screen_mask: Default::default(), layout_commands: Vec::new(), layout_due: None, correction: None, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, workspace_cwd_probed: false, disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, resize_until: None, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes.insert(id, Pane { terminal, read_only: false, sftp_transfers: None, files_only: false, logging: false, log_serial: 0, on_ssh_connect: None, tab_rule: Default::default(), screen_mask: Default::default(), layout_commands: Vec::new(), layout_due: None, correction: None, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, folder: Default::default(), disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, resize_until: None, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
         self.panes[&id].terminal.lock().set_palette(self.pane_palette(id));
         self.refresh_pane_rule(id, true);
         id
@@ -1321,8 +1308,8 @@ impl App {
 
     pub fn open_tab(&mut self, profile: Profile) {
         let effective = crate::profile::effective(&profile, &self.config);
-        let inherited = if effective.cwd.is_some() { None } else { self.inherited_cwd(&effective) };
-        self.insert_profile_tab(profile, inherited);
+        let (cwd, lookup) = if effective.cwd.is_some() { (None, None) } else { self.inherited_folder(&effective) };
+        self.insert_tab_in_folder(profile, cwd, lookup);
     }
 
     pub(crate) fn focused_pane(&self) -> Option<PaneId> {
@@ -1400,8 +1387,9 @@ impl App {
         let Some(focus) = self.focused_pane().filter(|p| *p != SETTINGS_PANE) else { return self.open_tab(profile) };
         let effective = crate::profile::effective(&profile, &self.config);
         let same_profile = self.panes.get(&focus).is_some_and(|p| p.profile.id == profile.id);
-        let cwd = if same_profile || effective.cwd.is_none() { self.inherited_cwd(&effective) } else { None };
+        let (cwd, lookup) = if same_profile || effective.cwd.is_none() { self.inherited_folder(&effective) } else { (None, None) };
         let Some((root, id)) = self.profile_tree(profile, cwd, Some(side)) else { return };
+        if let Some(p) = self.panes.get_mut(&id) { p.folder.inherited = lookup; }
         let tab = &mut self.tabs[self.active];
         tab.zoomed = None;
         tab.root.split_tree(focus, side, root);
@@ -1430,7 +1418,7 @@ impl App {
 
     pub(crate) fn release_pane(&mut self, pane: PaneId) {
         self.mux_event(pane,aster_vt::multiplexer::Event::Exit);
-        if let Some(editor) = &mut self.paste_editor { editor.targets.retain(|&target| target != pane); }
+        if let Some(editor) = &mut self.paste_editor { editor.targets.retain(|target| target.pane != pane); }
         if self.paste_editor.as_ref().is_some_and(|e| e.targets.is_empty()) { self.paste_editor = None; }
         self.clear_command_watch(pane);
         self.forget_output_watch_pane(pane);
@@ -2385,11 +2373,7 @@ impl App {
             CopySecret => {
                 if let Some(value) = self.secret_at(self.mouse.0, self.mouse.1) { self.push(Effect::SetClipboard(value)); }
             }
-            CopyCurrentPath => {
-                if let Some(cwd) = self.focused_pane().and_then(|p| self.pane_cwd(p).or_else(|| self.panes.get(&p)?.profile.cwd.clone())) {
-                    self.push(Effect::SetClipboard(self.redact_output(cwd)));
-                }
-            }
+            CopyCurrentPath => self.copy_current_folder(),
             SwitchMetaOption => self.apply_setting("terminal.alt-is-meta", toml::Value::Boolean(!self.config.terminal.alt_is_meta)),
             PaneMaximize => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -2409,7 +2393,7 @@ impl App {
                 let targets = self.paste_targets();
                 self.edit_paste(String::new(), targets, true);
             }
-            Paste => self.effects.push(Effect::RequestPaste),
+            Paste => self.request_paste(),
             MoveWindow => self.push(Effect::MoveWindow),
             SelectText | SelectBlock | SelectWord | SelectLine => self.pointer_or_cursor_selection(&action),
             SelectAll => {
@@ -2533,7 +2517,7 @@ impl App {
         self.overlay = Some(overlay.opened(self.clock()));
         if kind == OverlayKind::Commands { self.request_project_palette(); }
         if matches!(kind, OverlayKind::Commands | OverlayKind::Tabs) {
-            self.start_tab_pick_probe(self.cwd_probe.clone(), self.wake.clone());
+            self.start_tab_pick_probe();
         }
         self.dirty = true;
     }
@@ -2772,7 +2756,7 @@ impl App {
                     self.choose(kind, v);
                 }
             }
-            Key::Char('V') if mods.ctrl => self.effects.push(Effect::RequestPaste),
+            Key::Char('V') if mods.ctrl => self.request_paste(),
             _ => {}
         }
         self.preview_scheme();
@@ -2901,6 +2885,7 @@ impl App {
         let sink = Self::terminal_sink(p.route.clone(), pane, p.generation);
         let terminal = p.terminal.lock().next_session(options, sink, launch.cwd.clone());
         p.terminal = Arc::new(FairMutex::new(terminal));
+        p.folder.reset();
         p.pid = None;
         p.title = None;
         p.command_started = None;
@@ -2924,7 +2909,7 @@ impl App {
             p.terminal.lock().feed(format!("\r\n{notice}\r\n").as_bytes());
         }
         self.dirty = true;
-        if let Some(editor) = &mut self.paste_editor { editor.targets.retain(|&target| target != pane); }
+        if let Some(editor) = &mut self.paste_editor { editor.targets.retain(|target| target.pane != pane); }
         if self.paste_editor.as_ref().is_some_and(|e| e.targets.is_empty()) { self.paste_editor = None; }
         self.clear_command_watch(pane);
         self.end_file_transfers(pane);
@@ -2948,6 +2933,7 @@ impl App {
         p.exited = None;
         p.status = Default::default();
         p.title = None;
+        p.folder.reset();
         p.pid = None;
         p.host_id = None;
         p.queued.clear();
@@ -2974,6 +2960,7 @@ impl App {
         self.track_tab();
         self.sync_pointer_layer();
         self.sync_chord_hint();
+        self.check_paste_focus();
     }
 
     pub(crate) fn track_tab(&mut self) {
@@ -3173,6 +3160,7 @@ impl App {
             }
             Event::PrimaryPasted { request, text } => self.finish_primary_paste(request, text),
             Event::Pasted(t) => self.paste(t),
+            Event::ClipboardText { request, text } => self.clipboard_text(request, text),
             Event::VaultPasted { input, text } => self.paste_vault(input, text),
             Event::ProgramClipboard { pane, generation, selection, bell, text } => self.finish_program_read(pane, generation, selection, bell, text),
             Event::DebugOutputPasted { pane, text } => self.paste_debug_output(pane, &text),
@@ -4164,10 +4152,10 @@ impl App {
                     if self.copy() {
                         self.clear_selection(pane);
                     } else {
-                        self.effects.push(Effect::RequestPaste);
+                        self.request_paste();
                     }
                 }
-                RightClick::Paste => self.effects.push(Effect::RequestPaste),
+                RightClick::Paste => self.request_paste(),
                 RightClick::Off => {}
             },
             MouseButton::Middle if self.config.terminal.paste_on_middle_click => self.middle_paste(pane),
@@ -4351,7 +4339,8 @@ impl App {
         self.drain_terminal_events();
         self.advance_macro(self.clock());
         self.update_announcer(self.clock());
-        self.poll_tab_pick_probe();
+        self.poll_folders();
+        self.finish_folder_actions();
         self.poll_match_notifications(self.clock());
         self.scan_prompts();
         self.update_pane_status(self.clock());
@@ -4429,6 +4418,7 @@ impl App {
         self.ssh_forwards.remove(&pane);
         self.ssh_forward_form.take_if(|form| form.pane == pane);
         if self.overlay.as_ref().is_some_and(|overlay| overlay.kind == OverlayKind::SshPorts(pane)) { self.overlay = None; }
+        p.folder.reset();
         p.pid = None;
         self.offers.remove(&pane);
         self.prompts.remove(&pane);
@@ -4609,6 +4599,7 @@ impl App {
     }
 
     pub fn take_effects(&mut self) -> Vec<Effect> {
+        self.check_paste_focus();
         let mut effects = std::mem::take(&mut self.effects);
         for effect in &mut effects {
             match effect {
@@ -4665,7 +4656,7 @@ pub fn inherit_cwd(profile: &Profile, inherited: Option<String>, home: Option<St
         }
     }
     let Some(dir) = inherited else { return (args, profile.cwd.clone().or(home)) };
-    if dir.starts_with('/') {
+    if (cfg!(windows) || !profile.is_local()) && dir.starts_with('/') {
         return (args, profile.cwd.clone().or(home));
     }
     (args, Some(dir))

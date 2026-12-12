@@ -80,7 +80,6 @@ pub(crate) struct PaneRules {
     generation: Option<u64>,
     pub(crate) index: Option<usize>,
     pub(crate) header: String,
-    folder: Option<String>,
     pub(crate) ssh_host: Option<String>,
 }
 
@@ -95,20 +94,6 @@ impl App {
         for pane in self.panes.keys().copied().collect::<Vec<_>>() { self.refresh_pane_rule(pane, force); }
     }
 
-    pub fn tab_folder_probed(&mut self, id: PaneId, pid: u32, dir: &str) {
-        if self.panes.get(&id).is_some_and(|p| p.cwd_probe_pid() == Some(pid) && p.exited.is_none() && p.terminal.lock().reported_cwd().is_none()) {
-            self.tab_folder_found(id, dir);
-        }
-    }
-
-    pub(crate) fn tab_folder_found(&mut self, id: PaneId, dir: &str) {
-        if self.tab_matchers.is_empty() { return; }
-        let Some(p) = self.panes.get_mut(&id) else { return };
-        if p.tab_rule.folder.as_deref() == Some(dir) { return; }
-        p.tab_rule.folder = Some(dir.to_owned());
-        self.refresh_pane_rule(id, true);
-    }
-
     pub(crate) fn refresh_pane_rule(&mut self, id: PaneId, force: bool) {
         let Some(pane) = self.panes.get_mut(&id) else { return };
         let term = pane.terminal.lock();
@@ -119,7 +104,7 @@ impl App {
             let name = term.cwd_host();
             (!name.is_empty() && !name.eq_ignore_ascii_case("localhost") && self.local_hostname.as_deref().is_none_or(|s| !name.eq_ignore_ascii_case(s))).then_some(name)
         });
-        let dir = term.reported_cwd().or(pane.tab_rule.folder.as_deref()).or(term.cwd()).or(pane.profile.cwd.as_deref());
+        let dir = term.reported_cwd().or(pane.folder.cached()).or(term.cwd()).or(pane.profile.cwd.as_deref());
         let index = self.tab_matchers.iter().find(|r| r.matches(dir, host, term.user_vars())).map(|r| r.index);
         pane.tab_rule.header = self.config.terminal.header_user_vars.iter().filter_map(|key| {
             let value = term.user_vars().get(key)?;

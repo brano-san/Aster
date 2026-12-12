@@ -2419,7 +2419,7 @@ impl App {
                     }
                     self.filter_fonts();
                 }
-                Key::Char('V') if mods.ctrl => self.push(Effect::RequestPaste),
+                Key::Char('V') if mods.ctrl => self.request_paste(),
                 _ => {}
             }
             return;
@@ -2490,7 +2490,7 @@ impl App {
                     self.adjust_setting(s, if key == Key::Left { -1 } else { 1 });
                 }
             }
-            Key::Char('V') if mods.ctrl => self.push(Effect::RequestPaste),
+            Key::Char('V') if mods.ctrl => self.request_paste(),
             _ => {}
         }
         self.reveal_selected();

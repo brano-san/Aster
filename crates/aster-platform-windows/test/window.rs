@@ -29,7 +29,7 @@ fn tray_routes_show_open_and_quit_with_or_without_windows() {
 #[test]
 fn tray_prefers_last_focus_among_surviving_windows() {
     let (tx, _events) = mpsc::channel();
-    let queue = HubQueue { hwnd: 0, tx };
+    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
     let mut nodes: Vec<Rc<Node<()>>> = (1..=3).map(|id| Rc::new(Node {
         window: Win32Window::new(id, HWND::default(), queue.clone(), Default::default(), WindowFrame::Custom), queue: RefCell::default(),
         ready: Cell::new(false), focused_at: Cell::new(None), shared: std::ptr::null(),
@@ -60,7 +60,8 @@ fn a_hidden_window_can_draw_its_first_frame() {
     let (tx, _) = mpsc::channel();
     let hwnd = unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP,
         0, 0, 10, 10, None, None, None, None) }.unwrap();
-    let window = Win32Window::new(1, hwnd, HubQueue { hwnd: 0, tx }, Default::default(), WindowFrame::Custom);
+    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
+    let window = Win32Window::new(1, hwnd, queue, Default::default(), WindowFrame::Custom);
     assert!(!window.is_visible());
     let drawable = window.can_draw();
     unsafe { DestroyWindow(hwnd).unwrap(); }
