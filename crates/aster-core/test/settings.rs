@@ -2129,6 +2129,44 @@ fn profile_visibility_menu_persists_custom_and_detected_rows_below_the_filter() 
 }
 
 #[test]
+fn hiding_a_profile_slides_the_rows_below_into_its_place() {
+    use crate::motion::SLIDE;
+    let mut a = app();
+    let mut config = a.config().clone();
+    for name in ["Mine", "Other", "Third"] {
+        config.profiles.push(Profile { id: format!("custom:{}", name.to_lowercase()), name: name.into(), command: "shell".into(), ..Default::default() });
+    }
+    a.set_config(config);
+    a.set_viewport(1100, 900, 1.0);
+    a.chrome = a.tab_chrome();
+    a.open_profile_settings();
+    let top = |app: &App, name: &str| {
+        let page = app.settings.as_ref().unwrap();
+        let i = page.shown.iter().position(|&i| page.profile_at(i).is_some_and(|p| p.name == name))?;
+        app.settings_geometry().unwrap().rows.iter().find(|r| r.kind == RowKind::Item(i)).map(|r| r.rect.y)
+    };
+    let (mine, other, third) = (top(&a, "Mine").unwrap(), top(&a, "Other").unwrap(), top(&a, "Third").unwrap());
+    assert!(mine < other && other < third);
+
+    a.toggle_profile_hidden("custom:mine");
+    assert_eq!(top(&a, "Mine"), None);
+    assert_eq!(top(&a, "Other"), Some(mine));
+    let shift = a.settings.as_ref().unwrap().row_shift.clone().unwrap();
+    assert!(!shift.offsets.contains_key("profile custom:mine"));
+    assert_eq!(shift.offset("profile custom:other", shift.since), other - mine);
+    assert_eq!(shift.offset("profile custom:third", shift.since), third - top(&a, "Third").unwrap());
+    let halfway = shift.offset("profile custom:other", shift.since + SLIDE / 2);
+    assert!(halfway > 0.0 && halfway < other - mine);
+    assert_eq!(shift.offset("profile custom:other", shift.since + SLIDE), 0.0);
+    assert!(shift.done(shift.since + SLIDE) && !shift.done(shift.since + SLIDE / 2));
+
+    a.set_system_animations(false);
+    a.toggle_profile_hidden("custom:other");
+    assert_eq!(top(&a, "Other"), None);
+    assert!(a.settings.as_ref().unwrap().row_shift.is_none());
+}
+
+#[test]
 fn clearing_settings_search_keeps_the_field_ready_for_typing() {
     let mut a = app();
     a.chrome = a.tab_chrome();

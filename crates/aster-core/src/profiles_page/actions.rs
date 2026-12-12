@@ -289,7 +289,9 @@ impl App {
                 profile.hidden = !row.hidden;
             }
         }
+        let before = self.settings_row_tops();
         self.persist_profiles(config);
+        self.slide_settings_rows(before);
     }
 
     pub(crate) fn profile_tree_key(&mut self, key: Key, mods: Mods) -> bool {

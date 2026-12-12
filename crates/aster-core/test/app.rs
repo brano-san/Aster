@@ -492,6 +492,47 @@ fn menu_motion_ends_after_unfold_and_ghost_fade() {
 }
 
 #[test]
+fn profile_editor_pops_in_and_fades_out() {
+    use crate::motion::POP;
+    let (mut a, mut gfx) = app();
+    a.open_profile_settings();
+    let start = a.clock();
+    a.frame_at(&mut gfx, false, start);
+    a.frame_at(&mut gfx, false, start + POP);
+    assert!(!a.motion);
+    let plain = gfx.dl.instances.len();
+
+    a.edit_profile_settings_row("local:a");
+    assert!(a.settings.as_ref().unwrap().editor.is_some());
+    let opened = start + POP;
+    a.frame_at(&mut gfx, false, opened);
+    a.frame_at(&mut gfx, false, opened + POP / 2);
+    assert!(a.motion);
+    a.frame_at(&mut gfx, false, opened + POP);
+    assert!(!a.motion);
+    assert!(gfx.dl.instances.len() > plain);
+
+    a.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+    assert!(a.settings.as_ref().unwrap().editor.is_none());
+    let closed = opened + POP;
+    a.frame_at(&mut gfx, false, closed);
+    assert!(a.motion);
+    assert!(gfx.dl.instances.len() > plain);
+    a.frame_at(&mut gfx, false, closed + POP);
+    assert!(!a.motion);
+    assert_eq!(gfx.dl.instances.len(), plain);
+
+    a.set_system_animations(false);
+    a.edit_profile_settings_row("local:a");
+    a.frame_at(&mut gfx, false, closed + POP);
+    assert!(!a.motion);
+    a.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+    a.frame_at(&mut gfx, false, closed + POP);
+    assert!(!a.motion);
+    assert_eq!(gfx.dl.instances.len(), plain);
+}
+
+#[test]
 fn toast_animates_at_both_deadlines_and_stays_opaque_when_disabled() {
     use crate::motion::{TOAST_IN, TOAST_OUT};
     let (mut a, mut gfx) = app();

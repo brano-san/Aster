@@ -95,11 +95,37 @@ fn profile_header(groups: &[ProfileGroup], row: &ProfileRow) -> Header {
     group.map_or(Header::Ungrouped, |g| Header::Group(group_key(g).into()))
 }
 
+fn shown_groups(groups: &[ProfileGroup], children: &[Vec<usize>], members: &BTreeMap<Header, Vec<usize>>, counts: &BTreeMap<Header, usize>, show_hidden: bool) -> Vec<bool> {
+    if show_hidden {
+        return vec![true; groups.len()];
+    }
+    fn visit(i: usize, groups: &[ProfileGroup], children: &[Vec<usize>], members: &BTreeMap<Header, Vec<usize>>, counts: &BTreeMap<Header, usize>, state: &mut [Option<bool>]) -> bool {
+        if let Some(known) = state[i] {
+            return known;
+        }
+        state[i] = Some(false);
+        let header = Header::Group(group_key(&groups[i]).into());
+        let visible = members.get(&header).is_some_and(|profiles| !profiles.is_empty());
+        let empty = counts.get(&header).is_none_or(|&count| count == 0) && children[i].is_empty();
+        let mut shown = visible || empty;
+        for &child in &children[i] {
+            shown |= visit(child, groups, children, members, counts, state);
+        }
+        state[i] = Some(shown);
+        shown
+    }
+    let mut state = vec![None; groups.len()];
+    (0..groups.len()).map(|i| visit(i, groups, children, members, counts, &mut state)).collect()
+}
+
 pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: &BTreeSet<Header>, query: &str, show_hidden: bool) -> Vec<TreeRow> {
     let mut rows = Vec::new();
     let mut members = BTreeMap::<_, Vec<_>>::new();
+    let mut counts = BTreeMap::<_, usize>::new();
     for (i, p) in profiles.iter().enumerate() {
-        let group = members.entry(profile_header(groups, p)).or_default();
+        let header = profile_header(groups, p);
+        *counts.entry(header.clone()).or_default() += 1;
+        let group = members.entry(header).or_default();
         if show_hidden || !p.hidden || p.default {
             group.push(i);
         }
@@ -115,6 +141,7 @@ pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: 
             roots.push(i);
         }
     }
+    let shown = shown_groups(groups, &children, &members, &counts, show_hidden);
     let mut visited = vec![false; groups.len()];
     for root in roots.into_iter().chain(sorted) {
         let mut pending = vec![(root, 0)];
@@ -124,6 +151,9 @@ pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: 
             }
             let header = Header::Group(group_key(&groups[i]).into());
             let profiles = members.remove(&header).unwrap_or_default();
+            if !shown[i] {
+                continue;
+            }
             rows.push(TreeRow { kind: TreeKind::Header(header), depth });
             rows.extend(profiles.into_iter().map(|i| TreeRow { kind: TreeKind::Profile(i), depth: depth + 1 }));
             pending.extend(children[i].iter().rev().map(|&child| (child, depth + 1)));
@@ -132,7 +162,7 @@ pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: 
     rows.push(TreeRow { kind: TreeKind::NewGroup, depth: 0 });
     for header in std::iter::once(Header::Ungrouped).chain(BuiltinSource::ALL.map(Header::Source)) {
         let ungrouped = header == Header::Ungrouped;
-        if let Some(profiles) = members.remove(&header) {
+        if let Some(profiles) = members.remove(&header).filter(|profiles| ungrouped || !profiles.is_empty()) {
             rows.push(TreeRow { kind: TreeKind::Header(header), depth: 0 });
             rows.extend(profiles.into_iter().map(|i| TreeRow { kind: TreeKind::Profile(i), depth: 1 }));
         } else if ungrouped {

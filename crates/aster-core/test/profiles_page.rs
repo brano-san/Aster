@@ -61,6 +61,30 @@ fn invalid_parent_links_keep_groups_and_profiles_reachable_once() {
 }
 
 #[test]
+fn groups_whose_profiles_are_all_hidden_are_hidden_until_hidden_profiles_are_shown() {
+    let groups = vec![group("ops", "Ops", ""), group("web", "Web", "ops"), group("empty", "Empty", ""), group("keep", "Keep", ""), group("box", "Box", "keep")];
+    let hidden = |id: &str, group: &str| ProfileRow { hidden: true, ..profile(id, group, true) };
+    let profiles = vec![
+        hidden("one", "Ops"), hidden("two", "Web"), hidden("three", "Keep"),
+        ProfileRow { hidden: true, ..profile("ssh:web", "", false) }, profile("shell", "", true),
+    ];
+    let rows: Vec<_> = tree(&groups, &profiles, &BTreeSet::new(), "", false).into_iter().map(|r| r.kind).collect();
+    assert!(!rows.contains(&header("ops")) && !rows.contains(&header("web")));
+    assert!(rows.contains(&header("empty")) && rows.contains(&header("keep")) && rows.contains(&header("box")));
+    assert!(!rows.contains(&TreeKind::Header(Header::Source(BuiltinSource::SshConfig))));
+    assert!(rows.contains(&TreeKind::Header(Header::Ungrouped)));
+
+    let all: Vec<_> = tree(&groups, &profiles, &BTreeSet::new(), "", true).into_iter().map(|r| r.kind).collect();
+    for kind in [header("ops"), header("web"), TreeKind::Profile(0), TreeKind::Profile(1), TreeKind::Header(Header::Source(BuiltinSource::SshConfig)), TreeKind::Profile(3)] {
+        assert!(all.contains(&kind), "{kind:?}");
+    }
+
+    let default = ProfileRow { default: true, ..hidden("main", "Ops") };
+    let rows: Vec<_> = tree(&groups, &[default], &BTreeSet::new(), "", false).into_iter().map(|r| r.kind).collect();
+    assert!(rows.contains(&header("ops")) && rows.contains(&TreeKind::Profile(0)));
+}
+
+#[test]
 fn revealing_a_profile_expands_only_its_path() {
     let (groups, profiles) = fixture();
     let other = BTreeSet::from([Header::Group("z".into()), Header::Source(BuiltinSource::SshConfig)]);

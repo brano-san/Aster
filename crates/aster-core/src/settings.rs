@@ -933,6 +933,24 @@ pub struct SettingsPage {
     pub(crate) show_hidden_profiles: bool,
     pub(crate) extensions: crate::extensions_page::Page,
     pub(crate) restart_pending: bool,
+    pub(crate) row_shift: Option<RowShift>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RowShift {
+    pub offsets: std::collections::HashMap<String, f32>,
+    pub since: std::time::Instant,
+}
+
+impl RowShift {
+    pub(crate) fn offset(&self, key: &str, now: std::time::Instant) -> f32 {
+        let left = 1.0 - crate::motion::eased(self.since, now, crate::motion::SLIDE);
+        self.offsets.get(key).map_or(0.0, |offset| offset * left)
+    }
+
+    pub(crate) fn done(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.since) >= crate::motion::SLIDE
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1113,6 +1131,15 @@ impl SettingsPage {
 
     pub(crate) fn tree_at(&self, item: usize) -> Option<&TreeRow> {
         self.tree.get(item.checked_sub(self.profile_base())?)
+    }
+
+    pub(crate) fn row_key(&self, item: usize) -> String {
+        match self.tree_at(item).map(|row| &row.kind) {
+            Some(TreeKind::Profile(k)) => format!("profile {}", self.profiles[*k].id),
+            Some(kind) => format!("tree {kind:?}"),
+            None if item >= self.scheme_base() => format!("after {}", item - self.scheme_base()),
+            None => format!("item {item}"),
+        }
     }
 
     pub fn is_new_profile(&self, item: usize) -> bool {
@@ -1844,6 +1871,29 @@ impl App {
         let page = self.settings.as_ref()?;
         let visible = self.list_motion.settings.visible(page.scroll, now);
         Some(page_geometry(self.chrome.content, self.ui(), page, Some(visible)))
+    }
+
+    pub(crate) fn settings_row_tops(&self) -> Vec<(String, f32)> {
+        let Some(page) = self.settings.as_ref() else { return Vec::new() };
+        let geo = page_geometry(self.chrome.content, self.ui(), page, None);
+        geo.rows.iter().filter_map(|row| match row.kind {
+            RowKind::Item(n) => page.shown.get(n).map(|&item| (page.row_key(item), row.rect.y)),
+            RowKind::Section(_) => None,
+        }).collect()
+    }
+
+    pub(crate) fn slide_settings_rows(&mut self, before: Vec<(String, f32)>) {
+        let animate = self.animations();
+        let now = self.clock();
+        let after = self.settings_row_tops();
+        let Some(page) = self.settings.as_mut() else { return };
+        let before: std::collections::HashMap<_, _> = before.into_iter().collect();
+        let offsets: std::collections::HashMap<_, _> = after.into_iter().filter_map(|(key, y)| {
+            let offset = before.get(&key)? - y;
+            (offset.abs() > 0.5).then_some((key, offset))
+        }).collect();
+        page.row_shift = (animate && !offsets.is_empty()).then_some(RowShift { offsets, since: now });
+        self.dirty = true;
     }
 
     pub fn setting_options(&self, control: Control) -> Vec<(String, String)> {

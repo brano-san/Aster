@@ -596,8 +596,13 @@ impl App {
         self.draw_quick_selection(g);
         self.draw_chord_hint(g, now);
         self.draw_overlay(g, now);
-        if let Some(form) = &self.ssh_forward_form {
-            if let Some(caret) = self.draw_ssh_forward_form(g, content, form) {
+        let layer = Layer::ForwardForm;
+        let form = self.ssh_forward_form.as_ref();
+        let from = self.layers.start(&mut g.dl, layer, self.layers.opened(layer, form.is_some()), POP);
+        if let Some(form) = form {
+            let (frame, caret) = self.draw_ssh_forward_form(g, content, form);
+            self.layers.pop(&mut g.dl, layer, from, frame, 1, POP);
+            if let Some(caret) = caret {
                 self.set_ime_area(caret);
             }
         }
@@ -2229,6 +2234,8 @@ impl App {
 
     fn draw_paste_editor<B: TextBackend>(&mut self, g: &mut Gfx<B>) {
         let s = self.ui();
+        let layer = Layer::PasteEditor;
+        let from = self.layers.start(&mut g.dl, layer, self.layers.opened(layer, self.paste_editor.is_some()), POP);
         let Some(editor) = self.paste_editor.as_mut() else { return };
         editor.cell_width = g.measure("M", FontStyle::new(FontFamily::Mono, (13.0 * s).round(), false)).max(s);
         let geo = editor.layout(self.chrome.content, s);
@@ -2255,6 +2262,7 @@ impl App {
             centered(g, rect, label, ui, if i == 7 { theme.on_accent } else { theme.text });
         }
         g.dl.set_clip(None);
+        self.layers.pop(&mut g.dl, layer, from, geo.frame, 1, POP);
     }
 
     fn draw_paste<B: TextBackend>(&mut self, g: &mut Gfx<B>, m: Metrics) {
@@ -2351,7 +2359,7 @@ impl App {
         }
     }
 
-    fn draw_ssh_forward_form<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, form: &crate::ssh_forward_form::ForwardForm) -> Option<Rect> {
+    fn draw_ssh_forward_form<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, form: &crate::ssh_forward_form::ForwardForm) -> (Rect, Option<Rect>) {
         use crate::ssh_forward_form::{ADD, CANCEL, SAVE};
         let geo = form.geometry(area, self.ui());
         let s = geo.scale;
@@ -2432,7 +2440,7 @@ impl App {
         }
         button(g, geo.cancel, t("Cancel"), false, form.focus == CANCEL);
         button(g, geo.add, t("Add"), true, form.focus == ADD);
-        ime
+        (geo.frame, ime)
     }
 
     fn draw_drop_hint<B: TextBackend>(&self, g: &mut Gfx<B>) {
@@ -2688,8 +2696,11 @@ impl App {
         self.layers.pop(&mut g.dl, layer, from, r, 0, TOAST_IN);
     }
 
-    fn draw_crash_notice<B: TextBackend>(&self, g: &mut Gfx<B>) {
-        let Some((frame, rects)) = self.crash_geometry() else { return };
+    fn draw_crash_notice<B: TextBackend>(&mut self, g: &mut Gfx<B>) {
+        let layer = Layer::CrashNotice;
+        let geometry = self.crash_geometry();
+        let from = self.layers.start(&mut g.dl, layer, self.layers.opened(layer, geometry.is_some()), POP);
+        let Some((frame, rects)) = geometry else { return };
         let s = self.ui();
         let theme = self.theme;
         let ui = FontStyle::new(FontFamily::Ui, 13.0 * s, false);
@@ -2700,6 +2711,7 @@ impl App {
             g.dl.round_rect(rect, if rect.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1) { theme.button_hover } else { theme.surface }, 4.0 * s);
             centered(g, rect, label, ui, theme.text);
         }
+        self.layers.pop(&mut g.dl, layer, from, frame, 0, POP);
     }
 
     fn draw_workspace_offer<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: std::time::Instant) {
@@ -3199,7 +3211,10 @@ impl App {
 
     fn draw_global_transfers<B: TextBackend>(&mut self, g: &mut Gfx<B>, content: Rect) {
         use crate::files::TransferState;
-        let Some(geo) = self.global_transfer_geometry() else { return };
+        let layer = Layer::Transfers;
+        let geo = self.global_transfer_geometry();
+        let from = self.layers.start(&mut g.dl, layer, self.layers.opened(layer, geo.is_some()), POP);
+        let Some(geo) = geo else { return };
         let theme = self.theme;
         let s = self.ui();
         let radius = (8.0 * s).round();
@@ -3256,6 +3271,7 @@ impl App {
             let y = baseline(g, geo.hint, small);
             g.text(geo.hint.x, y, t("↑ / ↓ select  ·  Tab focus action  ·  Enter activate  ·  Esc close"), small, theme.text_dim, geo.hint.w);
         }
+        self.layers.pop(&mut g.dl, layer, from, geo.frame, 1, POP);
     }
 
     fn draw_profile_tree_row<B: TextBackend>(&self, g: &mut Gfx<B>, page: &crate::settings::SettingsPage, tree: &crate::profiles_page::TreeRow, rect: Rect, (selected, (mx, my)): (bool, (f32, f32)), controls: &mut crate::control_motion::Frame<'_>) {
@@ -3400,7 +3416,7 @@ impl App {
         }
     }
 
-    fn draw_profile_editor<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, page: &crate::settings::SettingsPage, controls: &mut crate::control_motion::Frame<'_>) {
+    fn draw_profile_editor<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, page: &crate::settings::SettingsPage, controls: &mut crate::control_motion::Frame<'_>) -> Option<Rect> {
         use crate::profiles_page::{kind_label, KINDS};
         let s = self.ui();
         let theme = self.theme;
@@ -3410,13 +3426,13 @@ impl App {
         let title = FontStyle::new(FontFamily::Ui, (17.0 * s).round(), true);
         let line = s.round().max(1.0);
         let (mx, my) = self.layer_mouse(Owner::Settings);
-        let Some(layout) = page.profile_layout(area, s) else { return };
+        let layout = page.profile_layout(area, s)?;
         let (heading, error) = if let Some(editor) = &page.editor {
             (editor.title(), editor.error.as_deref())
         } else if let Some(group) = &page.group_editor {
             (if group.original.is_some() { t("Edit group") } else { t("New group") }.to_owned(), (!group.error.is_empty()).then_some(group.error.as_str()))
         } else {
-            return;
+            return None;
         };
         let frame = layout.frame;
         let radius = (8.0 * s).round();
@@ -3524,6 +3540,7 @@ impl App {
                 g.dl.outline(panel, theme.overlay_border, 0.0, line);
             }
         }
+        Some(frame)
     }
 
     fn draw_window_vault<B: TextBackend>(&mut self, g: &mut Gfx<B>, area: Rect) {
@@ -3637,7 +3654,7 @@ impl App {
         }
     }
 
-    fn draw_scheme_editor<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, editor: &crate::scheme_editor::SchemeEditor) {
+    fn draw_scheme_editor<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, editor: &crate::scheme_editor::SchemeEditor) -> Rect {
         use crate::scheme_editor::{geometry, SchemeEditor};
         let s = self.ui();
         let theme = self.theme;
@@ -3702,6 +3719,7 @@ impl App {
             g.dl.outline(rect, if primary { theme.accent } else { theme.overlay_border }, 5.0 * s, line);
             centered(g, rect, label, ui, theme.text);
         }
+        geo.frame
     }
 
     fn draw_palette_sample<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, palette: aster_vt::Palette, font: FontStyle) {
@@ -4184,10 +4202,16 @@ impl App {
             }
         }
         let mut values = crate::settings::ConfigValues::new(&self.config);
+        let shift = page.row_shift.as_ref().filter(|shift| animate && !shift.done(now));
+        self.motion |= shift.is_some();
         for row in &geo.rows {
+            let slide = match (shift, row.kind) {
+                (Some(shift), RowKind::Item(n)) => page.shown.get(n).map_or(0.0, |&item| shift.offset(&page.row_key(item), now)),
+                _ => 0.0,
+            };
             let row = crate::settings::Row {
-                rect: Rect::new(row.rect.x, row.rect.y + offset, row.rect.w, row.rect.h),
-                control: Rect::new(row.control.x, row.control.y + offset, row.control.w, row.control.h),
+                rect: Rect::new(row.rect.x, row.rect.y + offset + slide, row.rect.w, row.rect.h),
+                control: Rect::new(row.control.x, row.control.y + offset + slide, row.control.w, row.control.h),
                 ..*row
             };
             if row.rect.bottom() < geo.list.y || row.rect.y > geo.list.bottom() {
@@ -4513,16 +4537,23 @@ impl App {
             }
             return;
         }
-        if let Some(editor) = &page.scheme_editor {
-            self.draw_scheme_editor(g, geo.page, editor);
-            return;
+        let editing = page.scheme_editor.is_some() || page.editor.is_some() || page.group_editor.is_some();
+        if !editing {
+            if let Some(bar) = geo.scrollbar(s) {
+                self.draw_settings_scrollbar(&mut g.dl, bar, scroll);
+            }
         }
-        if page.editor.is_some() || page.group_editor.is_some() {
-            self.draw_profile_editor(g, geo.page, page, controls);
-            return;
-        }
-        if let Some(bar) = geo.scrollbar(s) {
-            self.draw_settings_scrollbar(&mut g.dl, bar, scroll);
+        let layer = Layer::SettingsEditor;
+        let from = self.layers.start(&mut g.dl, layer, self.layers.opened(layer, editing), POP);
+        let frame = if let Some(editor) = &page.scheme_editor {
+            Some(self.draw_scheme_editor(g, geo.page, editor))
+        } else if editing {
+            self.draw_profile_editor(g, geo.page, page, controls)
+        } else {
+            None
+        };
+        if let Some(frame) = frame {
+            self.layers.pop(&mut g.dl, layer, from, frame, 1, POP);
         }
     }
 
