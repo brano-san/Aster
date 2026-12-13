@@ -47,12 +47,30 @@ fn busy_reads_return_before_the_worker_is_released() {
 }
 
 #[test]
-fn timeout_is_bounded_and_a_closed_receiver_does_not_stop_the_queue() {
-    let (clipboard, release, attempts) = fake(10);
+fn a_clipboard_held_for_a_while_is_read_once_it_is_released() {
+    let (clipboard, release, attempts) = fake(12);
     let events = read(&clipboard, 1);
     release.send(()).unwrap();
-    assert_eq!(events.recv_timeout(Duration::from_secs(3)).unwrap(), (1, String::new()));
-    assert_eq!(attempts.load(Ordering::SeqCst), 10);
+    assert_eq!(events.recv_timeout(Duration::from_secs(3)).unwrap(), (1, "old".into()));
+    assert_eq!(attempts.load(Ordering::SeqCst), 13);
+}
+
+#[test]
+fn a_clipboard_held_past_the_limit_reports_busy_instead_of_empty_text() {
+    let (clipboard, release, attempts) = fake(usize::MAX);
+    let (tx, rx) = mpsc::channel();
+    clipboard.read(false, Box::new(move |data| { let _ = tx.send(data.map(|_| ()).map_err(|e| e.kind())); })).unwrap();
+    release.send(()).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(rx.recv_timeout(BUSY_LIMIT * 3).unwrap(), Err(io::ErrorKind::ResourceBusy));
+    assert!(started.elapsed() < BUSY_LIMIT * 2);
+    assert!(attempts.load(Ordering::SeqCst) > 10);
+}
+
+#[test]
+fn a_closed_receiver_does_not_stop_the_queue() {
+    let (clipboard, release, _) = fake(0);
+    release.send(()).unwrap();
     drop(read(&clipboard, 2));
     assert_eq!(read(&clipboard, 3).recv_timeout(Duration::from_secs(3)).unwrap(), (3, "old".into()));
 }

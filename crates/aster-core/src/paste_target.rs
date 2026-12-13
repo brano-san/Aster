@@ -157,6 +157,16 @@ impl App {
         }
     }
 
+    pub fn clipboard_failed(&mut self, target: PasteTarget, error: &std::io::Error) {
+        let PasteTarget::Bound(id) = target else { return };
+        if self.take_paste(id).is_none() { return; }
+        let message = if error.kind() == std::io::ErrorKind::ResourceBusy {
+            crate::i18n::t("Another program is holding the clipboard; paste again").to_owned()
+        } else {
+            crate::i18n::tf("Cannot read the clipboard: {error}", &[("error", &error.to_string())])
+        };
+        self.toast(message, std::time::Duration::from_secs(4));
+    }
     pub fn clipboard_image(&mut self, target: PasteTarget, result: std::io::Result<std::path::PathBuf>) {
         let PasteTarget::Bound(id) = target else { return };
         if self.take_paste(id) != Some(None) { return; }

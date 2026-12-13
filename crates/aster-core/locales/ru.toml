@@ -1045,6 +1045,8 @@
 "Allow" = "Разрешить"
 "Ask" = "Спрашивать"
 "A program tried to write more than 1 MB to the clipboard; the write was ignored" = "Программа пыталась записать в буфер обмена больше 1 МБ; запись пропущена"
+"Another program is holding the clipboard; paste again" = "Буфер обмена занят другой программой; вставьте ещё раз"
+"Cannot read the clipboard: {error}" = "Не удалось прочитать буфер обмена: {error}"
 "This program wants to read the clipboard" = "Программа запрашивает чтение буфера обмена"
 "Programs may read the clipboard" = "Чтение буфера обмена программами"
 "Allow a program to request clipboard text with OSC 52." = "Разрешать программам запрашивать текст из буфера обмена через OSC 52."

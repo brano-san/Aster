@@ -1,7 +1,9 @@
 use aster_platform::{ClipboardData, ClipboardReceiver};
 use std::io;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub(crate) const BUSY_LIMIT: Duration = Duration::from_secs(1);
 
 pub(crate) trait Access: Send + 'static {
     fn open(&mut self) -> bool;
@@ -31,14 +33,12 @@ impl Clipboard {
                     },
                     other => other,
                 };
-                let opened = (0..10).any(|attempt| {
-                    if attempt > 0 { std::thread::sleep(Duration::from_millis(5)); }
-                    access.open()
-                });
+                let opened = open_within(&mut access, BUSY_LIMIT);
                 match operation {
+                    Operation::Read(_, receive) if !opened => receive(Err(io::Error::new(io::ErrorKind::ResourceBusy, "clipboard busy"))),
                     Operation::Read(images, receive) => {
-                        let data = opened.then(|| access.read(images)).flatten();
-                        if opened { access.close(); }
+                        let data = access.read(images);
+                        access.close();
                         receive(data.unwrap_or_else(|| Ok(ClipboardData::Text(String::new()))));
                     }
                     Operation::Write(text, html) if opened => {
@@ -68,6 +68,17 @@ impl Clipboard {
         if !text.is_empty() && self.0.send(Operation::Write(text.to_owned(), html.map(str::to_owned))).is_err() {
             tracing::warn!("clipboard worker stopped");
         }
+    }
+}
+
+fn open_within(access: &mut impl Access, limit: Duration) -> bool {
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(5);
+    loop {
+        if access.open() { return true; }
+        if started.elapsed() >= limit { return false; }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
     }
 }
 

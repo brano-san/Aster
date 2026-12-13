@@ -2258,8 +2258,9 @@ impl<P: Platform> Handler<P> {
                         match result {
                             Ok(crate::paste_image::Content::Text(text)) => s.app.on_event(target.event(text)),
                             Ok(crate::paste_image::Content::Image(local)) => s.app.clipboard_image(target, Ok(local)),
+                            Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => s.app.clipboard_failed(target, &e),
                             Err(e) if s.app.wants_clipboard_image(target) => s.app.clipboard_image(target, Err(e)),
-                            Err(e) => tracing::debug!("cannot read clipboard: {e}"),
+                            Err(e) => s.app.clipboard_failed(target, &e),
                         }
                     }
                 }

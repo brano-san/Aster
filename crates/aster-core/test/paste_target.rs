@@ -179,3 +179,19 @@ fn special_paste_and_forward_fields_reject_focus_changes() {
     a.on_event(target.event("file".into()));
     assert_eq!(a.offer(pane), Some("file"));
 }
+
+#[test]
+fn a_busy_clipboard_shows_a_notice_for_the_current_paste_only() {
+    let mut a = app();
+    let stale = request(&mut a);
+    let target = request(&mut a);
+    a.clipboard_failed(target, &std::io::Error::new(std::io::ErrorKind::ResourceBusy, "busy"));
+    assert_eq!(a.tab_toast.as_ref().map(|t| t.text.as_str()), Some("Another program is holding the clipboard; paste again"));
+    a.tab_toast = None;
+    a.clipboard_failed(target, &std::io::Error::other("again"));
+    assert!(a.tab_toast.is_none());
+    a.clipboard_failed(PasteTarget::ProgramClipboard { pane: a.focused_pane().unwrap(), generation: 0, selection: b'c', bell: false }, &std::io::Error::other("x"));
+    assert!(a.tab_toast.is_none());
+    a.clipboard_failed(stale, &std::io::Error::other("denied"));
+    assert_eq!(a.tab_toast.as_ref().map(|t| t.text.as_str()), Some("Cannot read the clipboard: denied"));
+}
