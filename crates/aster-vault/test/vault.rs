@@ -121,3 +121,25 @@ fn legacy_entries_get_typed_labels() {
     assert_eq!(vault.key_file("id_ed25519"), Some("private"));
     assert_eq!(Vault::open(&vault.seal("master"), "master").unwrap(), vault);
 }
+
+#[test]
+fn diagnostics_never_include_credentials() {
+    let vault = sample();
+    for secret in &vault.secrets {
+        assert!(!format!("{secret:?}").contains(&secret.value));
+        assert!(!format!("{vault:?}").contains(&secret.value));
+    }
+}
+
+#[test]
+fn wipes_buffers_and_replaces_the_previous_value() {
+    let mut bytes = *b"temporary";
+    wipe(&mut bytes);
+    assert_eq!(bytes, [0; 9]);
+    let mut text = "püss".to_string();
+    erase(&mut text);
+    assert_eq!(text.capacity(), 0);
+    let mut vault = sample();
+    vault.set("ssh:password", "root@example.com", "changed");
+    assert_eq!(vault.secrets[0].value, "changed");
+}

@@ -47,6 +47,7 @@ pub fn redact(text: &str, home: Option<&Path>) -> String {
 }
 
 fn find_path_prefix(text: &str, home: &str) -> Option<usize> {
+    if home.is_empty() { return None; }
     let lower = text.to_ascii_lowercase();
     let needle = home.to_ascii_lowercase();
     let mut from = 0;
@@ -193,6 +194,16 @@ pub fn extension_check(root: Option<&Path>, disabled: &[String]) -> Check {
     check("extensions", "installed", Status::Ok, format!("{installed} installed, {} disabled", disabled.len().min(installed)))
 }
 
+#[cfg(any(test, windows))]
+fn console_images(backend: Option<&str>) -> Check {
+    let (status, local) = match backend {
+        Some("bundled") => (Status::Ok, "The bundled console passes Sixel and APC in local console sessions."),
+        Some("system") => (Status::Ok, "System ConPTY filters Sixel and APC in local console sessions."),
+        _ => (Status::Warn, "Local console image support could not be determined."),
+    };
+    check("rendering", "local console images", status, format!("{local} SSH, Telnet, TCP and serial sessions receive both protocols directly."))
+}
+
 pub fn collect<P: Platform>() -> Vec<Check> {
     let mut out = vec![
         check("system", "version", Status::Ok, format!("Aster {}", env!("CARGO_PKG_VERSION"))),
@@ -209,8 +220,10 @@ pub fn collect<P: Platform>() -> Vec<Check> {
     let (config_checks, config) = config_checks(path.as_deref(), text);
     out.extend(config_checks);
     #[cfg(windows)]
-    match aster_platform_windows::console_backend(config.terminal.bundled_console) {
-        Ok(which) => out.push(check("system", "pseudo-console", Status::Ok, which)),
+    let backend = aster_platform_windows::console_backend(config.terminal.bundled_console);
+    #[cfg(windows)]
+    match &backend {
+        Ok(which) => out.push(check("system", "pseudo-console", Status::Ok, *which)),
         Err(error) => out.push(check("system", "pseudo-console", Status::Fail, error.to_string())),
     }
     if let Ok(dir) = std::env::current_dir() {
@@ -272,7 +285,7 @@ pub fn collect<P: Platform>() -> Vec<Check> {
     out.push(check("terminal","multiplexer control mode",if !control && remote_sessions { Status::Warn } else { Status::Ok },
         if control { "enabled" } else if remote_sessions { "disabled with a persistent remote profile" } else { "disabled" }));
     #[cfg(windows)]
-    out.push(check("rendering", "local console images", Status::Ok, "System ConPTY filters Sixel and APC in local console sessions. SSH, Telnet, TCP and serial sessions receive both protocols directly."));
+    out.push(console_images(backend.ok()));
     out.push(check("rendering", "terminal images", Status::Ok, format!("{} · {} MiB per pane",if config.terminal.images { "on" } else { "off" },config.terminal.images_memory_mb)));
     let (status, policy) = match config.terminal.image_file_transfer {
         aster_vt::ImageFileTransfer::Off => (Status::Ok, "off"),

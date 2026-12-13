@@ -93,7 +93,7 @@ impl Console {
                 Input::Data(bytes) => {
                     let p = editor.feed(&bytes);
                     if p.send == [3] {
-                        self.write(p.echo);
+                        if echo { self.write(p.echo); } else { self.write(b"^C\r\n".to_vec()); }
                         return None;
                     }
                     if echo {

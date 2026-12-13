@@ -13,13 +13,25 @@ pub fn local_target(target: &str, cwd: Option<&str>) -> Option<(PathBuf, Option<
     Some((PathBuf::from(display_path(&real_path)?), location))
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn wait_editor(command: &mut std::process::Command) -> bool {
+    command.status().is_ok()
+}
+
+fn launch_editor(command: &mut std::process::Command) -> bool {
+    #[cfg(target_os = "linux")]
+    { wait_editor(command) }
+    #[cfg(windows)]
+    { command.spawn().is_ok() }
+}
+
 pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str) -> bool {
     let Some((real_path, location)) = local_target(target, cwd) else { return false };
     let Ok(metadata) = real_path.metadata() else { return false };
     let Some(path) = display_path(&real_path) else { return false };
     if metadata.is_file() {
         if let Some((program, args)) = aster_core::file_location::editor_command(template, path, location) {
-            return P::child_command(program).args(args).spawn().is_ok();
+            return launch_editor(P::child_command(program).args(args));
         }
         let editor = std::env::var_os("ASTER_FILE_EDITOR").filter(|editor| !editor.is_empty());
         if let Some(editor) = editor {
@@ -29,7 +41,7 @@ pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str) -> boo
             } else {
                 command.arg(path);
             }
-            return command.spawn().is_ok();
+            return launch_editor(&mut command);
         }
         if !open_text_editor::<P>(path) {
             let Some(parent) = Path::new(path).parent().and_then(Path::to_str) else { return false };
@@ -116,7 +128,7 @@ fn local_uri(uri: &str) -> Option<PathBuf> {
 #[cfg(target_os = "linux")]
 fn open_text_editor<P: Platform>(path: &str) -> bool {
     ["gnome-text-editor", "kate", "mousepad", "gedit", "xed", "kwrite", "pluma"]
-        .iter().any(|editor| P::child_command(Path::new("/usr/bin").join(editor)).arg(path).spawn().is_ok())
+        .iter().any(|editor| launch_editor(P::child_command(Path::new("/usr/bin").join(editor)).arg(path)))
 }
 
 #[cfg(windows)]

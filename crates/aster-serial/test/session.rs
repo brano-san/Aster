@@ -33,6 +33,7 @@ struct State {
     timeouts: usize,
     read_failure: bool,
     write_failure: bool,
+    stall_write: bool,
     clone_failure: bool,
     control_failure: bool,
 }
@@ -110,6 +111,10 @@ impl Read for TestPort {
 
 impl Write for TestPort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0.lock().stall_write {
+            self.0.update(|state| state.stall_write = false);
+            return Err(ErrorKind::TimedOut.into());
+        }
         if self.0.lock().write_failure {
             return Err(io::Error::new(ErrorKind::BrokenPipe, "device removed"));
         }
@@ -350,4 +355,22 @@ fn opening_with_unsupported_data_bits_is_refused_before_touching_the_port() {
     .err()
     .unwrap();
     assert!(error.contains("data bits"), "{error}");
+}
+
+#[test]
+fn timed_out_write_honors_close_and_disconnection_before_retry() {
+    for close in [true, false] {
+        let device = Device::default();
+        device.update(|s| s.stall_write = true);
+        let (tx, rx) = unbounded();
+        let (_live, alive) = bounded(0);
+        tx.send(Input::Data(vec![1])).unwrap();
+        tx.send(Input::Break).unwrap();
+        if close { tx.send(Input::Close).unwrap(); }
+        drop(tx);
+        assert_eq!(write_loop(&mut *device.port(), &rx, &alive, unbounded().0, false), 0);
+        assert!(!device.lock().stall_write);
+        assert!(device.lock().from_host.is_empty());
+        assert_eq!(device.lock().breaks, 0);
+    }
 }

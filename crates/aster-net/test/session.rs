@@ -157,3 +157,21 @@ fn close_interrupts_the_socket_without_waiting_for_the_writer() {
     assert_eq!(end.unwrap(), 0);
     assert_eq!(connection.exit.recv_timeout(WAIT), Ok(0));
 }
+
+#[test]
+fn full_terminal_queue_does_not_prevent_shutdown() {
+    for close in [true, false] {
+        let (connection, mut peer) = serve(Protocol::Raw);
+        let capacity = connection.output.capacity().expect("bounded terminal queue");
+        for _ in 0..capacity {
+            connection.input.send(Input::Data(vec![b'x'])).unwrap();
+            assert_eq!(read_exact(&mut peer, 1), b"x");
+        }
+        assert!(connection.output.is_full());
+        connection.input.send(Input::Data(vec![b'y'])).unwrap();
+        peer.write_all(b"busy").unwrap();
+        if close { connection.input.send(Input::Close).unwrap(); }
+        drop(connection.input);
+        assert_eq!(connection.exit.recv_timeout(WAIT), Ok(0));
+    }
+}

@@ -167,7 +167,15 @@ fn resolve_algorithms(profile: Option<&AlgorithmOptions>, config: AlgorithmOptio
     }
 }
 
+fn proxy_argument(value: &str) -> Option<&str> {
+    (!value.is_empty() && !value.starts_with('-') && value.chars().all(|c| c.is_alphanumeric() || ".-_:@+".contains(c))).then_some(value)
+}
+
 impl Destination {
+    pub(crate) fn checked_proxy_command(&self) -> Result<Option<String>, &'static str> {
+        self.proxy_command.as_ref().map(|_| self.proxy_command_line().ok_or("invalid proxy command argument")).transpose()
+    }
+
     pub fn environment(&self, local: impl Iterator<Item = (String, String)>) -> std::collections::BTreeMap<String, String> {
         let mut env = std::collections::BTreeMap::from([
             ("COLORTERM".into(), "truecolor".into()), ("TERM_PROGRAM".into(), "Aster".into()),
@@ -190,10 +198,10 @@ impl Destination {
                 continue;
             }
             match chars.next() {
-                Some('h') => out.push_str(&self.host),
+                Some('h') => out.push_str(proxy_argument(&self.host)?),
                 Some('p') => out.push_str(&self.port.to_string()),
-                Some('r') => out.push_str(&self.user),
-                Some('n') => out.push_str(&self.name),
+                Some('r') => out.push_str(proxy_argument(&self.user)?),
+                Some('n') => out.push_str(proxy_argument(&self.name)?),
                 Some('%') => out.push('%'),
                 Some(other) => {
                     out.push('%');

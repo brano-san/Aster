@@ -34,6 +34,7 @@ pub struct Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "query", rename_all = "kebab-case")]
 pub enum Query {
+    Forward { request: Request, print_id: bool, deadline: u64 },
     Control(crate::cli_control::Control),
     PaneList,
     PaneListJson,
@@ -51,6 +52,10 @@ pub enum Parsed {
     Version,
     Help,
     Error(String),
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 pub const USAGE: &str = "Usage:

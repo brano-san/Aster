@@ -85,3 +85,14 @@ fn temporary_repository_is_removed_on_unwind() {
     assert_eq!(path.parent(),Some(std::env::temp_dir().as_path()));
     assert!(!path.exists());
 }
+
+#[test]
+fn reader_error_waits_for_the_index_process_before_returning() {
+    let mut child = Command::new(std::env::current_exe().unwrap()).arg("--list")
+        .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let result = finish_index(&mut child, Err(DiffError::Reader), &AtomicU64::new(1));
+    let waited = child.stdin.is_none();
+    child.wait().unwrap();
+    assert!(matches!(result, Err(DiffError::Reader)));
+    assert!(waited);
+}

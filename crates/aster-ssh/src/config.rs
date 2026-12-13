@@ -2,6 +2,15 @@ use std::path::{Path, PathBuf};
 use aster_proto::ssh::AlgorithmOptions;
 
 const MAX_INCLUDE_DEPTH: usize = 16;
+const MAX_INCLUDES: usize = 1024;
+const MAX_INCLUDE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct Includes {
+    active: Vec<PathBuf>,
+    count: usize,
+    bytes: usize,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostEntry {
@@ -49,7 +58,7 @@ pub fn parse(
         scope: Scope::Global,
         options: Vec::new(),
     }];
-    collect(text, ssh_dir, home, read, 0, &mut blocks);
+    collect(text, ssh_dir, home, read, &mut Includes::default(), &mut blocks);
 
     let mut entries: Vec<HostEntry> = Vec::new();
     for block in &blocks {
@@ -82,7 +91,7 @@ pub fn resolve(
         scope: Scope::Global,
         options: Vec::new(),
     }];
-    collect(text, ssh_dir, home, read, 0, &mut blocks);
+    collect(text, ssh_dir, home, read, &mut Includes::default(), &mut blocks);
     let mut entry = HostEntry {
         alias: host.to_owned(),
         ..HostEntry::default()
@@ -116,7 +125,7 @@ fn collect(
     ssh_dir: &Path,
     home: &Path,
     read: &dyn Fn(&Path) -> Option<String>,
-    depth: usize,
+    includes: &mut Includes,
     blocks: &mut Vec<Block>,
 ) {
     for line in text.lines() {
@@ -139,13 +148,26 @@ fn collect(
                 let skipped = blocks
                     .last()
                     .is_some_and(|block| matches!(block.scope, Scope::Skipped));
-                if skipped || depth >= MAX_INCLUDE_DEPTH {
+                if skipped || includes.active.len() >= MAX_INCLUDE_DEPTH || includes.count >= MAX_INCLUDES {
                     continue;
                 }
-                for token in tokenize(rest) {
-                    for path in include_paths(&token, ssh_dir, home) {
+                'tokens: for token in tokenize(rest) {
+                    if includes.count >= MAX_INCLUDES { break; }
+                    let paths = include_paths(&token, ssh_dir, home, MAX_INCLUDES - includes.count);
+                    if paths.is_empty() { includes.count += 1; }
+                    for path in paths {
+                        if includes.count >= MAX_INCLUDES { break 'tokens; }
+                        includes.count += 1;
+                        if includes.active.contains(&path) { continue; }
                         if let Some(content) = read(&path) {
-                            collect(&content, ssh_dir, home, read, depth + 1, blocks);
+                            if content.len() > MAX_INCLUDE_BYTES - includes.bytes {
+                                includes.count = MAX_INCLUDES;
+                                break 'tokens;
+                            }
+                            includes.bytes += content.len();
+                            includes.active.push(path);
+                            collect(&content, ssh_dir, home, read, includes, blocks);
+                            includes.active.pop();
                         }
                     }
                 }
@@ -210,7 +232,7 @@ fn resolve_path(token: &str, ssh_dir: &Path, home: &Path) -> PathBuf {
     }
 }
 
-fn include_paths(token: &str, ssh_dir: &Path, home: &Path) -> Vec<PathBuf> {
+fn include_paths(token: &str, ssh_dir: &Path, home: &Path, limit: usize) -> Vec<PathBuf> {
     if !token.contains(['*', '?', '[']) {
         return vec![resolve_path(token, ssh_dir, home)];
     }
@@ -222,7 +244,7 @@ fn include_paths(token: &str, ssh_dir: &Path, home: &Path) -> Vec<PathBuf> {
         Path::new(&glob::Pattern::escape(base)).join(relative).to_string_lossy().into_owned()
     };
     let options = glob::MatchOptions { require_literal_leading_dot: true, ..glob::MatchOptions::new() };
-    glob::glob_with(&pattern, options).into_iter().flatten().filter_map(Result::ok).filter(|path| path.is_file()).collect()
+    glob::glob_with(&pattern, options).into_iter().flatten().filter_map(Result::ok).filter(|path| path.is_file()).take(limit).collect()
 }
 
 fn is_plain(pattern: &str) -> bool {

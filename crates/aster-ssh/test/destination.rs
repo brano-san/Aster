@@ -170,3 +170,19 @@ fn explicit_profile_agent_forwarding_overrides_the_ssh_configuration() {
     let options = SshOptions { forward_agent: Some(false), ..Default::default() };
     assert_eq!(resolve_options("host", &cx, &options).forward_agent, Some(false));
 }
+
+#[test]
+fn proxy_substitutions_must_be_single_safe_arguments() {
+    let mut dest = resolve_with("box", "Host box\n  ProxyCommand tunnel %h %p %r %n\n");
+    dest.user = "ann".into();
+    for host in ["two words", "a\nb", "-option", "a%b", "a&b", "a'b", ""] {
+        dest.host = host.into();
+        assert!(dest.proxy_command_line().is_none());
+    }
+    dest.host = "2001:db8::1".into();
+    assert!(dest.proxy_command_line().is_some());
+    dest.user = "two words".into();
+    assert!(dest.proxy_command_line().is_none());
+    dest.proxy_command = Some("tunnel %h %p".into());
+    assert!(dest.proxy_command_line().is_some());
+}

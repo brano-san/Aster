@@ -51,3 +51,23 @@ fn no_ui_process_reads_and_closing_a_window_preserves_the_queued_save() {
     drop(spawns);
     worker.finish();
 }
+
+#[test]
+fn old_completion_cannot_consume_replacement_after_move() {
+    let (mut spawns, worker) = LocalSpawns::new().unwrap();
+    let old = Pending::default();
+    let key = (1, 7);
+    let moved = (2, 7);
+    let marker = old.cancelled.clone();
+    spawns.pending.insert(key, old);
+    spawns.move_pending(key, moved);
+    let mut new = Pending::default();
+    new.size = Some((100, 30));
+    let current = new.cancelled.clone();
+    spawns.pending.insert(moved, new);
+    assert_eq!(marker.load(Ordering::Relaxed), CANCELLED);
+    assert!(spawns.take_matching(moved, &marker).is_none());
+    assert_eq!(spawns.take_matching(moved, &current).unwrap().size, Some((100, 30)));
+    drop(spawns);
+    worker.finish();
+}

@@ -1,0 +1,173 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+pub struct Installation(PathBuf);
+
+impl Installation {
+    pub fn begin(dir: &Path) -> io::Result<Self> {
+        let path = dir.join(".aster-update");
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.recursive(false).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir(&self.0) {
+            tracing::warn!("update files retained at {}: {error}", self.0.display());
+        }
+    }
+}
+
+pub fn unique(dir: &Path, suffix: &str) -> io::Result<PathBuf> {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(dir.join(format!("aster-{:032x}{suffix}", u128::from_le_bytes(nonce))))
+}
+
+pub fn exclusive(path: &Path, bytes: &[u8]) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.read(true).write(true).create_new(true).open(path)?;
+    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
+}
+
+struct Entry<'a> {
+    live: PathBuf,
+    staged: PathBuf,
+    handle: Option<File>,
+    bytes: &'a [u8],
+    backup: Option<(PathBuf, PathBuf)>,
+    published: bool,
+}
+
+impl Drop for Entry<'_> {
+    fn drop(&mut self) {
+        self.handle.take();
+        if let Err(error) = fs::remove_file(&self.staged) {
+            tracing::warn!("update cleanup {}: {error}", self.staged.display());
+        }
+    }
+}
+
+fn vacant(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+impl<'a> Entry<'a> {
+    fn stage(lock: &Installation, live: PathBuf, bytes: &'a [u8]) -> io::Result<Self> {
+        let staged = unique(&lock.0, ".new")?;
+        let handle = Some(exclusive(&staged, bytes)?);
+        let entry = Self { live, staged, handle, bytes, backup: None, published: false };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            entry.handle.as_ref().unwrap().set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(entry)
+    }
+
+    fn verify(&self, path: &Path) -> io::Result<()> {
+        let invalid = || io::Error::other(format!("update file changed: {}", path.display()));
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.len() != self.bytes.len() as u64 { return Err(invalid()); }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let source = self.handle.as_ref().unwrap().metadata()?;
+            if (source.dev(), source.ino()) != (meta.dev(), meta.ino()) { return Err(invalid()); }
+        }
+        let mut file = File::open(path)?;
+        let mut buffer = [0; 65536];
+        for chunk in self.bytes.chunks(buffer.len()) {
+            file.read_exact(&mut buffer[..chunk.len()])?;
+            if &buffer[..chunk.len()] != chunk { return Err(invalid()); }
+        }
+        if file.read(&mut buffer[..1])? != 0 { return Err(invalid()); }
+        Ok(())
+    }
+
+    fn publish(&mut self, lock: &Installation) -> io::Result<()> {
+        self.verify(&self.staged)?;
+        if !vacant(&self.live) {
+            if !fs::symlink_metadata(&self.live)?.is_file() { return Err(io::Error::other("invalid update destination")); }
+            let old = (0..=crate::update::OLD_SLOTS).map(|k| crate::update::old_name(&self.live, k))
+                .find(|path| vacant(path)).ok_or_else(|| io::Error::other("no free backup slot"))?;
+            let saved = unique(&lock.0, ".backup")?;
+            fs::rename(&self.live, &saved)?;
+            self.backup = Some((saved, old));
+        }
+        fs::hard_link(&self.staged, &self.live)?;
+        self.published = true;
+        self.verify(&self.live)
+    }
+
+    fn rollback(&mut self) -> io::Result<()> {
+        if self.published {
+            self.verify(&self.live)?;
+            self.handle.take();
+            fs::remove_file(&self.live)?;
+        }
+        if let Some((saved, _)) = &self.backup {
+            if !vacant(&self.live) { return Err(io::ErrorKind::AlreadyExists.into()); }
+            fs::rename(saved, &self.live)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn swap(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let lock = Installation::begin(dir).map_err(|error| format!("{}: {error}", dir.join(".aster-update").display()))?;
+    let mut staged = Vec::new();
+    for (name, bytes) in files {
+        if Path::new(name).file_name() != Some(name.as_ref()) { return Err("invalid installation name".into()); }
+        staged.push(Entry::stage(&lock, dir.join(name), bytes).map_err(|e| format!("{name}: {e}"))?);
+    }
+    for i in 0..staged.len() {
+        if let Err(error) = staged[i].publish(&lock) {
+            let mut reason = format!("{}: {error}", staged[i].live.display());
+            for entry in staged[..=i].iter_mut().rev() {
+                if let Err(error) = entry.rollback() {
+                    reason.push_str(&format!("; rollback {}: {error}", entry.live.display()));
+                    if let Some((saved, _)) = &entry.backup {
+                        reason.push_str(&format!("; backup: {}", saved.display()));
+                    }
+                }
+            }
+            return Err(reason);
+        }
+    }
+    for entry in &staged {
+        if let Some((saved, old)) = &entry.backup {
+            if !vacant(old) || fs::rename(saved, old).is_err() {
+                tracing::warn!("update backup retained: {}", saved.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../test/update_files.rs"]
+mod tests;

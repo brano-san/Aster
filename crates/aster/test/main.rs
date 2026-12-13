@@ -43,17 +43,15 @@ pub(super) fn say(_: &str) {
 }
 
 #[test]
-fn launch_queries_are_optional_and_fall_back_to_deferred_messages() {
+fn launch_queries_require_a_reply_and_print_requested_ids() {
     let request = cli::Request { cwd: Some("work".into()), command: cli::Command::Profile { name: "Build".into() } };
-    let send = |text: &str| cli::Request::decode(text).as_ref() == Some(&request);
-    assert!(forward_request(&request, false, |_| panic!(), send, say));
-    assert!(forward_request(&request, true, |_| Err(std::io::Error::other("configuration is locked")), send, say));
-    assert!(!forward_request(&request, true, |_| Err(std::io::ErrorKind::NotFound.into()), |_| false, say));
+    assert!(forward_request(&request, false, |_| Ok(String::new()), say));
+    assert!(!forward_request(&request, true, |_| Err(std::io::ErrorKind::NotFound.into()), say));
     let mut printed = String::new();
     assert!(forward_request(&request, true, |text| {
-        assert!(matches!(serde_json::from_str(text), Ok(cli::Query::Control(cli_control::Control::Launch { .. }))));
+        assert!(matches!(serde_json::from_str(text), Ok(cli::Query::Forward { print_id: true, .. })));
         Ok("2:17".into())
-    }, |_| panic!(), |id| printed.push_str(id)));
+    }, |id| printed.push_str(id)));
     assert_eq!(printed, "2:17");
 }
 
@@ -64,4 +62,67 @@ fn geometry_is_optional_and_locked_settings_defer_the_decision() {
     assert_eq!(startup_placement(saved, false, false), (None, None));
     assert_eq!(startup_placement(saved, true, true), (None, saved));
     assert_eq!(startup_placement(Some(Placement::default()), true, false), (None, None));
+}
+
+#[test]
+fn cli_output_tolerates_closed_pipes_and_preserves_line_endings() {
+    struct Closed;
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> { Err(std::io::ErrorKind::BrokenPipe.into()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    write_cli(Closed, "version");
+    let mut output = Vec::new();
+    write_cli(&mut output, "version");
+    write_cli(&mut output, "[]\n");
+    assert_eq!(output, b"version\n[]\n");
+}
+
+#[test]
+fn instance_accepts_then_dies_without_answering() {
+    use aster_platform::instance;
+    use std::{net::{TcpListener, TcpStream}, sync::{Arc, mpsc}};
+    let address = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(address.local_addr().unwrap()).unwrap();
+    let (server, _) = address.accept().unwrap();
+    let (commands, incoming) = mpsc::channel();
+    let (queries, pending) = mpsc::channel();
+    instance::Server::default().serve(server, commands, Some(queries), Arc::new(|| {}), |_, _| Ok(()));
+    let request = cli::Request { cwd: None, command: cli::Command::Window };
+    let forwarded = forward_request(&request, false, move |message| {
+        instance::write_request(&mut client, message)?;
+        drop(pending.recv().unwrap());
+        drop(incoming);
+        instance::read_reply(&mut client)
+    }, say);
+    assert!(!forwarded);
+}
+
+#[test]
+fn safe_mode_only_consumes_a_leading_application_option() {
+    for values in [vec!["aster", "run", "--", "task", "--safe-mode"], vec!["aster", "paste", "--safe-mode"]] {
+        let mut args: Vec<_> = values.iter().map(|s| s.to_string()).collect();
+        assert!(!take_safe_mode(&mut args));
+        assert_eq!(args, values);
+        args.insert(1, "--safe-mode".into());
+        assert!(take_safe_mode(&mut args));
+        assert_eq!(args, values);
+    }
+}
+
+#[test]
+fn redirected_json_survives_short_writes() {
+    struct Pipe(Vec<u8>);
+    impl std::io::Write for Pipe {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let count = data.len().min(2);
+            self.0.extend_from_slice(&data[..count]);
+            Ok(count)
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut pipe = Pipe(Vec::new());
+    let json = r#"[{"title":"界"}]"#;
+    write_cli(&mut pipe, json);
+    assert_eq!(pipe.0, format!("{json}\n").as_bytes());
 }

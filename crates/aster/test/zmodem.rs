@@ -26,7 +26,7 @@ fn files_sent_by_the_remote_side_land_in_the_downloads_folder() {
     let body: Vec<u8> = (0..50_000u32).map(|i| (i % 253) as u8).collect();
     let mut remote = Sender::new(vec![
         SendFile { name: "dir/report.bin".into(), modified: 0, source: Box::new(body.clone()) },
-        SendFile { name: "empty.txt".into(), modified: 0, source: Box::new(Vec::new()) },
+        SendFile { name: "empty\x1b.txt".into(), modified: 0, source: Box::new(Vec::new()) },
     ]);
     let Destination::File(reservation, reserved_file) = Target::reserve(&downloads, "report.bin", Collision::KeepBoth).unwrap() else { panic!() };
     drop(reserved_file);
@@ -60,8 +60,9 @@ fn files_sent_by_the_remote_side_land_in_the_downloads_folder() {
     assert_eq!(std::fs::read(downloads.join("report (1).bin")).unwrap(), body);
     assert!(!downloads.join("report.bin").exists());
     drop(reservation);
-    assert_eq!(std::fs::read(downloads.join("empty.txt")).unwrap(), b"");
+    assert_eq!(std::fs::read(downloads.join("empty_.txt")).unwrap(), b"");
     let log = text(&shown);
+    assert!(!log.contains("empty\x1b"));
     assert!(log.contains("Saved report.bin") && log.contains("Transfer complete"), "{log}");
 }
 
@@ -87,7 +88,7 @@ fn a_waiting_remote_side_receives_the_chosen_files() {
     let mut to_remote = std::mem::take(&mut out.write);
     let mut done = false;
     for _ in 0..100_000 {
-        while let Some(b) = t.poll() {
+        while let Some(b) = t.poll(&mut Outcome::default()) {
             to_remote.push(b);
         }
         for w in std::mem::take(&mut to_remote) {
@@ -222,7 +223,7 @@ fn cancelling_while_sending_tells_the_remote_side() {
     let mut to_remote = t.send_files(std::slice::from_ref(&path)).write;
     let mut got = 0;
     for _ in 0..1000 {
-        while let Some(b) = t.poll() {
+        while let Some(b) = t.poll(&mut Outcome::default()) {
             to_remote.push(b);
         }
         for w in std::mem::take(&mut to_remote) {
@@ -241,7 +242,7 @@ fn cancelling_while_sending_tells_the_remote_side() {
     assert!(got > 0 && t.active());
     let out = t.cancel();
     assert_eq!(out.note, Some(Note::Ended));
-    assert!(!t.active() && t.poll().is_none());
+    assert!(!t.active() && t.poll(&mut Outcome::default()).is_none());
     assert!(remote.feed(&out.write[0]).contains(&RxEvent::Aborted));
     assert_eq!(t.input(PROMPT).terminal, PROMPT);
 }
@@ -291,7 +292,7 @@ fn shell_output_after_a_finished_upload_reaches_the_terminal() {
     let mut to_remote = t.send_files(std::slice::from_ref(&path)).write;
     let mut shown = Vec::new();
     for _ in 0..1000 {
-        while let Some(b) = t.poll() {
+        while let Some(b) = t.poll(&mut Outcome::default()) {
             to_remote.push(b);
         }
         for w in std::mem::take(&mut to_remote) {
@@ -351,4 +352,50 @@ fn a_reused_outcome_matches_a_fresh_one_for_every_chunk() {
     assert_eq!(cancel, fresh.cancel());
     reused.input_into(b"$ ", &mut out);
     assert_eq!((out.terminal.as_slice(), out.raw.clone(), out.note), (b"$ ".as_slice(), 0..2, None));
+}
+
+#[test]
+fn silent_sender_expires_only_after_the_last_received_block() {
+    let dir = temp_dir("timeout");
+    let mut t = Transfer::new(dir.clone());
+    t.input(&start());
+    assert_eq!(t.receive_deadline(), None);
+    let mut remote = remote_sender(&vec![7; 300_000]);
+    let offer = t.accept();
+    let first = t.receive_deadline().unwrap();
+    let path = dir.join("big.bin");
+    exchange(&mut t, &mut remote, offer.write, |_, _| path.exists(), |b| b);
+    assert!(path.exists());
+    let deadline = t.receive_deadline().unwrap();
+    assert!(deadline >= first);
+    assert!(t.expire(deadline - Duration::from_millis(1)).is_none());
+    let out = t.expire(deadline).unwrap();
+    assert_eq!(out.note, Some(Note::Ended));
+    assert!(out.write[0].starts_with(&[0x18; 5]));
+    assert!(text(&out.terminal).contains("ZMODEM"));
+    assert!(!path.exists());
+    assert!(t.expire(deadline).is_none());
+    assert_eq!(t.input(PROMPT).terminal, PROMPT);
+}
+
+#[test]
+fn truncated_upload_returns_to_shell_without_another_packet() {
+    use aster_zmodem::frame::ZRPOS;
+    let dir = temp_dir("truncated");
+    let path = dir.join("file");
+    std::fs::write(&path, [1; 2048]).unwrap();
+    let mut t = Transfer::new(dir.clone());
+    t.input(&hex_header(Header::new(ZRINIT, [0; 4])));
+    t.send_files(std::slice::from_ref(&path));
+    t.poll(&mut Outcome::default()).unwrap();
+    t.input(&hex_header(Header::at(ZRPOS, 0)));
+    t.poll(&mut Outcome::default()).unwrap();
+    t.poll(&mut Outcome::default()).unwrap();
+    std::fs::write(&path, []).unwrap();
+    let mut status = Outcome::default();
+    assert!(t.poll(&mut status).is_some());
+    assert_eq!(status.note, Some(Note::Ended));
+    assert!(!t.active());
+    assert_eq!(t.input(b"prompt").terminal, b"prompt");
+    std::fs::remove_dir_all(dir).unwrap();
 }

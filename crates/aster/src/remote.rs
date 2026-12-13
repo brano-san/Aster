@@ -79,12 +79,12 @@ pub fn file_reply(reply: sftp::Reply) -> FileReply {
     }
 }
 
-pub fn file_request(request: FileRequest, downloads: PathBuf) -> sftp::Request {
+pub fn file_request(request: FileRequest, downloads: &std::path::Path) -> sftp::Request {
     match request {
         FileRequest::List { id, paths } => sftp::Request::List { id, paths },
         FileRequest::OpenLink { id, path } => sftp::Request::OpenLink { id, path },
         FileRequest::View { remote, preview, target } => sftp::Request::View { remote, preview, target },
-        FileRequest::Download { id, remote, choice } => sftp::Request::Download { id, remote, dir: downloads, choice },
+        FileRequest::Download { id, remote, choice } => sftp::Request::Download { id, remote, dir: downloads.to_owned(), choice },
         FileRequest::PasteImage { id, local } => sftp::Request::PasteImage { id, local },
         FileRequest::Upload { id, local, dir, choice } => sftp::Request::Upload { id, local, dir, choice },
         FileRequest::Mkdir(path) => sftp::Request::Mkdir { path },

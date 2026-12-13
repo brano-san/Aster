@@ -24,14 +24,14 @@ fn remote_names_become_safe_local_names() {
 #[test]
 fn an_existing_local_file_gets_a_numbered_name() {
     let dir = temp_ssh_dir();
-    assert_eq!(unique(&dir, "a.txt"), dir.join("a.txt"));
+    assert_eq!(unique(&dir, "a.txt").unwrap(), dir.join("a.txt"));
     std::fs::write(dir.join("a.txt"), "1").unwrap();
     std::fs::write(dir.join("a (1).txt"), "2").unwrap();
-    assert_eq!(unique(&dir, "a.txt"), dir.join("a (2).txt"));
+    assert_eq!(unique(&dir, "a.txt").unwrap(), dir.join("a (2).txt"));
     std::fs::write(dir.join("Makefile"), "").unwrap();
-    assert_eq!(unique(&dir, "Makefile"), dir.join("Makefile (1)"));
+    assert_eq!(unique(&dir, "Makefile").unwrap(), dir.join("Makefile (1)"));
     std::fs::write(dir.join(".bashrc"), "").unwrap();
-    assert_eq!(unique(&dir, ".bashrc"), dir.join(".bashrc (1)"));
+    assert_eq!(unique(&dir, ".bashrc").unwrap(), dir.join(".bashrc (1)"));
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn publish_preserves_the_original_on_failed_write_or_install_and_cleans_up() {
             let (client, server) = tokio::io::duplex(65536);
             let task = tokio::spawn(russh_sftp::server::run(server, fs));
             let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-            let result = files.put(&local, "/conf").await;
+            let result = files.put(&local, "/conf", &Notify::new()).await;
             let success = fault == PublishFault::Overwrite;
             assert_eq!(std::fs::read(remote.join("conf")).unwrap(), if success { &b"replacement"[..] } else { &b"original"[..] });
             assert_eq!(result.is_ok(), success, "{result:?}");
@@ -405,7 +405,7 @@ fn save_back_preserves_identity_permissions_and_recovery_files() {
             let (client, server) = tokio::io::duplex(65536);
             let task = tokio::spawn(russh_sftp::server::run(server, fs));
             let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-            let result = files.put(&local, "/conf").await;
+            let result = files.put(&local, "/conf", &Notify::new()).await;
             let backup = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().contains(".aster-backup-"));
             match fault {
                 ReadOnly => {
@@ -526,4 +526,29 @@ fn edit_watch_limits_incomplete_writes_and_reports_a_later_failure_again() {
         assert!(matches!(next_edit_reply(&receive).await, Reply::Failed { id: Some(8), .. }));
         task.abort();
     });
+}
+
+#[test]
+fn device_names_and_control_characters_cannot_be_download_targets() {
+    for name in ["NUL", "con.txt", "aux .dat", "COM1", "lpt².doc", "CONOUT$"] {
+        assert_ne!(local_name(name), name);
+    }
+    assert_eq!(local_name("a\u{1b}b"), "a_b");
+    assert_eq!(local_name("context.txt"), "context.txt");
+}
+
+#[tokio::test]
+async fn cancelled_upload_does_not_report_a_name_collision() {
+    let dir = temp_ssh_dir();
+    let local = dir.join("busy");
+    std::fs::write(&local, b"file").unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(dir.clone())));
+    let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
+    let cancel = Notify::new();
+    cancel.notify_one();
+    assert!(matches!(files.upload(1, &local, "/", &cancel, Collision::Ask, false).await, Err(e) if e == "cancelled"));
+    assert_eq!(std::fs::read(local).unwrap(), b"file");
+    task.abort();
+    std::fs::remove_dir_all(dir).unwrap();
 }

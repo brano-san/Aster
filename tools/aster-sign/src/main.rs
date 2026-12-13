@@ -1,6 +1,7 @@
 use aster_core::update::{base64_decode, base64_encode, platform_of_asset, render_manifest};
 use ed25519_dalek::{Signer, SigningKey, Verifier, SECRET_KEY_LENGTH};
 use std::path::Path;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 const KEY_VAR: &str = "ASTER_UPDATE_KEY";
@@ -14,9 +15,7 @@ fn keygen() -> Result<(), String> {
     let mut seed = [0u8; SECRET_KEY_LENGTH];
     getrandom::fill(&mut seed).map_err(|e| format!("system random source: {e}"))?;
     let key = SigningKey::from_bytes(&seed);
-    println!("public: {}", base64_encode(key.verifying_key().as_bytes()));
-    println!("secret: {}", base64_encode(&seed));
-    Ok(())
+    writeln!(io::stdout().lock(), "public: {}\nsecret: {}", base64_encode(key.verifying_key().as_bytes()), base64_encode(&seed)).map_err(|e| e.to_string())
 }
 
 fn key() -> Result<SigningKey, String> {
@@ -33,6 +32,21 @@ fn sign(key: &SigningKey, file: &Path) -> Result<String, String> {
     Ok(base64_encode(&signature.to_bytes()))
 }
 
+fn signed_manifest(key: &SigningKey, version: &str, notes: &str, date: &str, platforms: &[(&str, String, String)]) -> Result<String, String> {
+    let body = render_manifest(version, notes, date, platforms);
+    let signature = base64_encode(&key.sign(body.as_bytes()).to_bytes());
+    let prefix = body.strip_suffix("\n}\n").ok_or("invalid manifest")?;
+    let mut proofs = Vec::new();
+    for (platform, url, archive) in platforms {
+        if proofs.iter().any(|(known, _)| known == platform) { return Err("duplicate platform".into()); }
+        let payload = format!("aster-update:1\n{version}\n{platform}\n{url}\n{archive}");
+        let proof = format!("{}.{}", base64_encode(payload.as_bytes()), base64_encode(&key.sign(payload.as_bytes()).to_bytes()));
+        proofs.push((*platform, format!("\"{platform}\": \"{proof}\"")));
+    }
+    let proofs = proofs.into_iter().map(|(_, pair)| pair).collect::<Vec<_>>().join(", ");
+    Ok(format!("{prefix},\n  \"manifest_signature\": \"{signature}\",\n  \"proofs\": {{{proofs}}}\n}}\n"))
+}
+
 fn manifest(version: &str, date: &str, base: &str, notes: &Path, archives: &[&str]) -> Result<(), String> {
     let key = key()?;
     let notes = std::fs::read_to_string(notes).map_err(|e| format!("{}: {e}", notes.display()))?;
@@ -43,8 +57,7 @@ fn manifest(version: &str, date: &str, base: &str, notes: &Path, archives: &[&st
         let platform = platform_of_asset(name).ok_or_else(|| format!("{name}: not an Aster release archive"))?;
         platforms.push((platform, format!("{}/{name}", base.trim_end_matches('/')), sign(&key, path)?));
     }
-    print!("{}", render_manifest(version, notes.trim_start_matches('\u{feff}').trim(), date, &platforms));
-    Ok(())
+    write!(io::stdout().lock(), "{}", signed_manifest(&key, version, notes.trim_start_matches('\u{feff}').trim(), date, &platforms)?).map_err(|e| e.to_string())
 }
 
 fn main() -> ExitCode {
@@ -52,15 +65,19 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["keygen"] => keygen(),
-        ["sign", file] => key().and_then(|key| sign(&key, Path::new(file))).map(|s| println!("{s}")),
+        ["sign", file] => key().and_then(|key| sign(&key, Path::new(file))).and_then(|s| writeln!(io::stdout().lock(), "{s}").map_err(|e| e.to_string())),
         ["manifest", version, date, base, notes, archives @ ..] if !archives.is_empty() => manifest(version, date, base, Path::new(notes), archives),
         _ => Err(USAGE.to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("aster-sign: {e}");
+            let _ = writeln!(io::stderr().lock(), "aster-sign: {e}");
             ExitCode::FAILURE
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../test/main.rs"]
+mod tests;

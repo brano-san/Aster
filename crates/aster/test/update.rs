@@ -1,5 +1,5 @@
 use super::*;
-use aster_core::update::{base64_encode, render_manifest, LINUX, WINDOWS};
+use aster_core::update::{base64_encode, render_manifest};
 use ed25519_dalek::{Signer, SigningKey};
 
 struct Temp(PathBuf);
@@ -55,8 +55,23 @@ fn full_archive() -> Vec<u8> {
     archive(&[(BINARY, b"new build"), ("LICENSE", b"MIT"), ("README.md", b"readme"), ("conpty.dll", b"api"), ("OpenConsole.exe", b"host")])
 }
 
+fn source() -> String {
+    let origin = MANIFEST_URL.split_once("/latest/").unwrap().0;
+    let suffix = if cfg!(windows) { "windows.zip" } else { "linux.tar.gz" };
+    format!("{origin}/download/v9.0.0/aster-9.0.0-x86_64-{suffix}")
+}
+
+fn ticket(key: &SigningKey, version: &str, url: &str, archive: &str) -> String {
+    let payload = format!("aster-update:1\n{version}\n{PLATFORM}\n{url}\n{archive}");
+    format!("{}.{}", base64_encode(payload.as_bytes()), sign(key, payload.as_bytes()))
+}
+
+fn proof(key: &SigningKey, bytes: &[u8]) -> String {
+    ticket(key, "9.0.0", &source(), &sign(key, bytes))
+}
+
 fn release(signature: String) -> Release {
-    Release { version: "9.0.0".into(), notes: String::new(), url: "https://example.com/aster.zip".into(), signature }
+    Release { version: "9.0.0".into(), notes: String::new(), url: source(), signature }
 }
 
 fn installed(dir: &Path) -> PathBuf {
@@ -101,10 +116,24 @@ fn shipped_public_key_is_a_valid_key() {
 
 #[test]
 fn check_with_a_fake_description_offers_only_newer_versions() {
-    let manifest = |v: &str| render_manifest(v, "notes", "2026-11-21T00:00:00Z", &[(WINDOWS, "https://x/a.zip".into(), "QUJD".into()), (LINUX, "https://x/a.tar.gz".into(), "QUJD".into())]);
-    assert_eq!(decide(manifest("0.9.0").as_bytes(), PLATFORM, "0.8.0", false).unwrap().map(|r| r.version), Some("0.9.0".into()));
-    assert_eq!(decide(manifest("0.8.0").as_bytes(), PLATFORM, "0.8.0", false).unwrap(), None);
-    assert_eq!(decide(manifest("0.7.1").as_bytes(), PLATFORM, "0.8.0", false).unwrap(), None);
+    let (key, public) = keys(31);
+    let manifest = |v: &str, url: &str| {
+        let archive = sign(&key, b"archive");
+        let body = render_manifest(v, "notes", "today", &[(PLATFORM, url.to_owned(), archive.clone())]);
+        let mut doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+        doc["manifest_signature"] = sign(&key, body.as_bytes()).into();
+        doc["proofs"][PLATFORM] = ticket(&key, v, url, &archive).into();
+        doc.to_string()
+    };
+    let check = |text: &str| crate::update_metadata::decide(text.as_bytes(), PLATFORM, "0.8.0", false, &public);
+    let valid = manifest("0.9.0", &source());
+    assert_eq!(check(&valid).unwrap().map(|r| r.version), Some("0.9.0".into()));
+    assert_eq!(check(&manifest("0.8.0", &source())).unwrap(), None);
+    assert_eq!(check(&manifest("0.7.1", &source())).unwrap(), None);
+    assert!(check(&valid.replace("notes\"", "edited\"")).is_err());
+    assert!(check(&valid.replace("0.9.0", "1.0.0")).is_err());
+    assert!(check(&manifest("9.0.0", "https://example.com/aster-9.0.0-x86_64-windows.zip")).is_err());
+    assert!(authenticate(&ticket(&key, CURRENT, &source(), "old"), &public, None).is_err());
     assert!(decide(b"<html>rate limited</html>", PLATFORM, "0.8.0", false).is_err());
 }
 
@@ -138,12 +167,12 @@ fn install_swaps_the_binary_keeps_settings_and_the_old_copy_until_next_start() {
     let (key, public) = keys(7);
     let bytes = full_archive();
     let (mut asked, mut installing) = (Vec::new(), 0);
-    let r = install(&release(sign(&key, &bytes)), &exe, &public, &mut |url| {
+    let r = install(&release(proof(&key, &bytes)), &exe, &public, &mut |url| {
         asked.push(url.to_owned());
         Ok(bytes.clone())
-    }, &mut || installing += 1, None);
+    }, &mut || { installing += 1; Ok(()) }, None);
     assert_eq!(r, Ok(()));
-    assert_eq!((asked, installing), (vec!["https://example.com/aster.zip".to_owned()], 1));
+    assert_eq!((asked, installing), (vec![source()], 1));
     assert_eq!(fs::read(&exe).unwrap(), b"new build");
     assert_eq!(fs::read(t.0.join(format!("{BINARY}.old"))).unwrap(), b"old build");
     assert!(!t.0.join("LICENSE").exists(), "only the program is replaced");
@@ -164,15 +193,15 @@ fn bad_signature_wrong_key_or_missing_binary_leave_the_install_untouched() {
     let last = tampered.len() - 1;
     tampered[last] ^= 0xFF;
     let incomplete = archive(&[("README.md", b"y")]);
-    let cases = [(tampered, sign(&key, &bytes)), (bytes.clone(), sign(&stranger, &bytes)), (incomplete.clone(), sign(&key, &incomplete))];
+    let cases = [(tampered, proof(&key, &bytes)), (bytes.clone(), proof(&stranger, &bytes)), (incomplete.clone(), proof(&key, &incomplete))];
     for (served, signature) in cases {
-        let r = install(&release(signature), &exe, &public, &mut |_| Ok(served.clone()), &mut || {}, None);
+        let r = install(&release(signature), &exe, &public, &mut |_| Ok(served.clone()), &mut || Ok(()), None);
         assert!(matches!(r, Err(Failure::Failed(_))), "{r:?}");
         assert_eq!(contents(&t.0), before);
     }
-    let r = install(&release(sign(&key, &incomplete)), &exe, &public, &mut |_| Ok(incomplete.clone()), &mut || {}, None);
+    let r = install(&release(proof(&key, &incomplete)), &exe, &public, &mut |_| Ok(incomplete.clone()), &mut || Ok(()), None);
     assert_eq!(r, Err(Failure::Failed(error_missing(BINARY))));
-    let r = install(&release(sign(&key, &bytes)), &exe, &public, &mut |_| Err("offline".into()), &mut || {}, None);
+    let r = install(&release(proof(&key, &bytes)), &exe, &public, &mut |_| Err("offline".into()), &mut || Ok(()), None);
     assert_eq!(r, Err(Failure::Failed("offline".into())));
     assert_eq!(contents(&t.0), before);
 }
@@ -181,7 +210,7 @@ fn bad_signature_wrong_key_or_missing_binary_leave_the_install_untouched() {
 fn missing_folder_is_reported_as_not_writable() {
     let t = temp("readonly");
     let exe = t.0.join("gone").join(BINARY);
-    let r = install(&release(String::new()), &exe, PUBLIC_KEY, &mut |_| panic!("no download into a folder Aster cannot write"), &mut || {}, None);
+    let r = install(&release(String::new()), &exe, PUBLIC_KEY, &mut |_| panic!("no download into a folder Aster cannot write"), &mut || Ok(()), None);
     assert_eq!(r, Err(Failure::ReadOnly(t.0.join("gone").display().to_string())));
 }
 
@@ -192,7 +221,7 @@ fn running_exe_keeps_its_own_name() {
     fs::write(&exe, b"old build").unwrap();
     let (key, public) = keys(7);
     let bytes = full_archive();
-    install(&release(sign(&key, &bytes)), &exe, &public, &mut |_| Ok(bytes.clone()), &mut || {}, None).unwrap();
+    install(&release(proof(&key, &bytes)), &exe, &public, &mut |_| Ok(bytes.clone()), &mut || Ok(()), None).unwrap();
     assert_eq!(fs::read(&exe).unwrap(), b"new build");
     assert!(!t.0.join(BINARY).exists());
 }
@@ -220,13 +249,13 @@ fn a_folder_aster_cannot_write_is_updated_through_an_elevated_copy_of_itself() {
     let exe = installed(&t.0);
     let (key, public) = keys(7);
     let bytes = full_archive();
-    let signature = sign(&key, &bytes);
+    let signature = proof(&key, &bytes);
     let mut handed = Vec::new();
     let mut elevate = |archive: &[u8], signature: &str| {
         handed.push((archive.to_vec(), signature.to_owned()));
         Ok(true)
     };
-    let r = install_into(&release(signature.clone()), &exe, &public, &mut |_| Ok(bytes.clone()), &mut || {}, Some(&mut elevate), false);
+    let r = install_into(&release(signature.clone()), &exe, &public, &mut |_| Ok(bytes.clone()), &mut || Ok(()), Some(&mut elevate), false);
     assert_eq!(r, Ok(()));
     assert_eq!(handed, [(bytes.clone(), signature.clone())], "the verified download goes to the elevated copy");
     assert_eq!(fs::read(&exe).unwrap(), b"old build", "this process does not touch the folder itself");
@@ -243,16 +272,16 @@ fn a_declined_prompt_or_a_tampered_download_leaves_the_folder_alone() {
     let before = contents(&t.0);
     let (key, public) = keys(7);
     let bytes = full_archive();
-    let r = install_into(&release(sign(&key, &bytes)), &exe, &public, &mut |_| Ok(bytes.clone()), &mut || {}, Some(&mut |_: &[u8], _: &str| Ok(false)), false);
+    let r = install_into(&release(proof(&key, &bytes)), &exe, &public, &mut |_| Ok(bytes.clone()), &mut || Ok(()), Some(&mut |_: &[u8], _: &str| Ok(false)), false);
     assert_eq!(r, Err(Failure::ReadOnly(t.0.display().to_string())), "declining the prompt explains the folder is read-only");
-    let r = install_into(&release(sign(&key, &bytes)), &exe, &public, &mut |_| panic!("no download without a way to write"), &mut || {}, None, false);
+    let r = install_into(&release(proof(&key, &bytes)), &exe, &public, &mut |_| panic!("no download without a way to write"), &mut || Ok(()), None, false);
     assert_eq!(r, Err(Failure::ReadOnly(t.0.display().to_string())));
     let archive = t.0.join("download.zip");
     let mut tampered = bytes.clone();
     let last = tampered.len() - 1;
     tampered[last] ^= 0xFF;
     fs::write(&archive, &tampered).unwrap();
-    assert!(install_elevated(&archive, &sign(&key, &bytes), &public, &exe, &mut |p| panic!("{} scheduled", p.display())).is_err(), "the elevated copy checks the signature again");
+    assert!(install_elevated(&archive, &proof(&key, &bytes), &public, &exe, &mut |p| panic!("{} scheduled", p.display())).is_err(), "the elevated copy checks the signature again");
     fs::remove_file(&archive).unwrap();
     assert_eq!(contents(&t.0), before);
 }
@@ -268,7 +297,7 @@ fn an_elevated_update_removes_old_copies_and_leaves_the_ones_in_use_for_the_next
     let archive = std::env::temp_dir().join(format!("aster-update-elevated-old-{}.zip", std::process::id()));
     fs::write(&archive, &bytes).unwrap();
     let mut scheduled = Vec::new();
-    let r = install_elevated(&archive, &sign(&key, &bytes), &public, &exe, &mut |p| scheduled.push(p.to_path_buf()));
+    let r = install_elevated(&archive, &proof(&key, &bytes), &public, &exe, &mut |p| scheduled.push(p.to_path_buf()));
     fs::remove_file(&archive).unwrap();
     assert_eq!(r, Ok(()));
     assert_eq!(scheduled, std::slice::from_ref(&in_use), "only what cannot be removed now waits for the restart");
@@ -288,7 +317,7 @@ fn a_rejected_elevated_update_neither_removes_nor_schedules_anything() {
     let archive = std::env::temp_dir().join(format!("aster-update-elevated-rejected-{}.zip", std::process::id()));
     fs::write(&archive, &bytes).unwrap();
     let mut scheduled = Vec::new();
-    let r = install_elevated(&archive, &sign(&stranger, &bytes), &public, &exe, &mut |p| scheduled.push(p.to_path_buf()));
+    let r = install_elevated(&archive, &proof(&stranger, &bytes), &public, &exe, &mut |p| scheduled.push(p.to_path_buf()));
     fs::remove_file(&archive).unwrap();
     assert!(r.is_err());
     assert!(scheduled.is_empty());
@@ -323,4 +352,51 @@ fn installed_names(old: bool) -> Vec<String> {
     files.extend(CONSOLE_FILES.map(str::to_owned));
     files.sort();
     files
+}
+
+#[test]
+fn existing_probe_and_staging_paths_are_never_overwritten() {
+    let dir = temp("foreign");
+    let probe = dir.0.join(PROBE);
+    let staging = dir.0.join("a.new");
+    fs::write(&probe, b"private").unwrap();
+    fs::write(&staging, b"keep").unwrap();
+    let _ = writable(&dir.0);
+    assert_eq!(fs::read(probe).unwrap(), b"private");
+    swap(&dir.0, &[("a".into(), b"update".to_vec())]).unwrap();
+    assert_eq!(fs::read(staging).unwrap(), b"keep");
+}
+
+#[test]
+fn busy_installation_rejects_another_swap() {
+    let dir = temp("busy");
+    fs::create_dir(dir.0.join(".aster-update")).unwrap();
+    assert!(swap(&dir.0, &[("a".into(), vec![1])]).is_err());
+    assert!(!dir.0.join("a").exists());
+}
+
+#[test]
+fn unsigned_manifest_cannot_relabel_an_archive_or_redirect_downloads() {
+    let (key, _) = keys(11);
+    for url in ["https://example.com/archive.zip", "https://example.com.evil.invalid/archive.zip"] {
+        let manifest = render_manifest("91.0.0", "notes", "today", &[(PLATFORM, url.to_owned(), sign(&key, b"old"))]);
+        assert!(decide(manifest.as_bytes(), PLATFORM, CURRENT, false).is_err());
+    }
+}
+
+#[test]
+fn cancel_before_dequeue_survives_worker_start() {
+    #[cfg(windows)]
+    use aster_platform_windows::Windows as TestPlatform;
+    #[cfg(target_os = "linux")]
+    use aster_platform_linux::Linux as TestPlatform;
+    let (jobs, rx) = unbounded();
+    let (tx, events) = unbounded();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut worker = UpdateWorker { jobs, events: events.clone(), cancel };
+    worker.submit(UpdateRequest::Install(release(String::new())));
+    worker.submit(UpdateRequest::Cancel);
+    drop(worker);
+    run::<TestPlatform>(rx, tx, Arc::new(|| {}));
+    assert!(matches!(events.try_recv(), Ok(Reply::Ui(UpdateEvent::Failed(e))) if e == error_cancelled()));
 }

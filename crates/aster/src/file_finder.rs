@@ -42,7 +42,7 @@ fn git_files<P: Platform>(root: &Path, cwd: &Path, generation: &AtomicU64) -> Re
     if !prefix.as_os_str().is_empty() { command.arg(prefix); }
     command.env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = P::spawn_extension(&mut command)?;
-    let output = child.stdout.take().unwrap();
+    let Some(output) = child.stdout.take() else { return finish_index(&mut child, Err(DiffError::Reader), generation) };
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             let mut files = Vec::new();
@@ -60,12 +60,16 @@ fn git_files<P: Platform>(root: &Path, cwd: &Path, generation: &AtomicU64) -> Re
             if generation.load(Ordering::Acquire) == u64::MAX { let _ = child.kill(); break; }
             std::thread::sleep(Duration::from_millis(15));
         }
-        let files = reader.join().map_err(|_| DiffError::Reader)??;
-        if files.len() == FILE_LIMIT { let _ = child.kill(); }
-        let exit = child.wait()?;
-        if exit.success() || files.len() == FILE_LIMIT || generation.load(Ordering::Acquire) == u64::MAX { Ok(files) }
-        else { Err(DiffError::Exit(exit.code(), String::new())) }
+        finish_index(&mut child, reader.join().map_err(|_| DiffError::Reader).and_then(|result| result.map_err(DiffError::from)), generation)
     })
+}
+
+fn finish_index(child: &mut std::process::Child, files: Result<Vec<String>, DiffError>, generation: &AtomicU64) -> Result<Vec<String>, DiffError> {
+    if !files.as_ref().is_ok_and(|list| list.len() < FILE_LIMIT) { let _ = child.kill(); }
+    let exit = child.wait()?;
+    let files = files?;
+    if exit.success() || files.len() == FILE_LIMIT || generation.load(Ordering::Acquire) == u64::MAX { Ok(files) }
+    else { Err(DiffError::Exit(exit.code(), String::new())) }
 }
 
 fn index<P: Platform>(work: &Work) -> Result<(PathBuf, Vec<String>), DiffError> {

@@ -238,14 +238,29 @@ impl SecretStore for Secrets {
 
 type Persist = Box<dyn Fn(&str, &str, Option<&str>) -> bool + Send>;
 
+struct Sensitive(String);
+
+impl From<&str> for Sensitive {
+    fn from(text: &str) -> Self { Self(text.to_owned()) }
+}
+
+impl std::ops::Deref for Sensitive {
+    type Target = str;
+    fn deref(&self) -> &str { &self.0 }
+}
+
+impl Drop for Sensitive {
+    fn drop(&mut self) { aster_vault::erase(&mut self.0); }
+}
+
 struct Store {
     os: Arc<dyn SecretStore>,
     sealed: String,
     minutes: u32,
-    unlocked: Option<(Vault, String, Instant)>,
+    unlocked: Option<(Vault, Sensitive, Instant)>,
     preview: Option<Vec<VaultEntry>>,
     known: Option<Vec<VaultEntry>>,
-    pending: BTreeMap<String, Option<String>>,
+    pending: BTreeMap<String, Option<Sensitive>>,
     persist: Persist,
     notify: Box<dyn Fn(VaultUpdate) + Send>,
 }
@@ -288,9 +303,9 @@ impl Store {
                     }
                     done(result.map(|()| VaultReply::Applied));
                 }
-                Request::Manage(action, passphrase, done) => done(self.manage(action, passphrase.as_deref())),
+                Request::Manage(action, passphrase, done) => done(self.manage(action, passphrase.map(Sensitive).as_deref())),
                 Request::Read(key, done) => done(self.read(&key)),
-                Request::Use(action, passphrase, done) => done(self.use_secret(action, passphrase.as_deref())),
+                Request::Use(action, passphrase, done) => done(self.use_secret(action, passphrase.map(Sensitive).as_deref())),
                 Request::Write(key, value, done) => done(self.write(key, value)),
                 Request::ResolveKey(resolve, done) => done(Ok(resolve())),
                 Request::SyncConfig(load) => {
@@ -326,7 +341,7 @@ impl Store {
         Some(remaining)
     }
 
-    fn remember(&mut self, vault: Vault, passphrase: String) {
+    fn remember(&mut self, vault: Vault, passphrase: Sensitive) {
         if self.minutes == 0 {
             self.unlocked = None;
             let entries = metadata(&vault);
@@ -432,7 +447,7 @@ impl Store {
                 let kind = kind_for_key(&key);
                 let edited = vault.get(kind, &key) != value.as_deref();
                 match value {
-                    Some(value) => vault.set(kind, &key, &value),
+                    Some(value) => vault.set(kind, &key, &Sensitive(value)),
                     None => { vault.remove(kind, &key); }
                 }
                 (None, edited)
@@ -455,6 +470,7 @@ impl Store {
     }
 
     fn write(&mut self, key: String, value: Option<String>) -> bool {
+        let value = value.map(Sensitive);
         if self.sealed.is_empty() {
             return match value {
                 Some(value) => self.os.set(&key, &value),
@@ -557,7 +573,7 @@ impl Store {
                 }
                 secret.label = label.to_owned();
             }
-            (VaultAction::Replace { value, .. }, Some(secret)) => secret.value = value,
+            (VaultAction::Replace { value, .. }, Some(secret)) => secret.replace_value(value),
             (VaultAction::Export { path, .. }, Some(secret)) => {
                 export_secret(&path, &secret.value).map_err(|_| VaultIssue::ExportFailed)?;
                 return Ok(VaultReply::Applied);
@@ -570,7 +586,7 @@ impl Store {
                 if vault.key_file(label).is_some() {
                     return Err(VaultIssue::DuplicateLabel);
                 }
-                let value = std::fs::read_to_string(path).map_err(|_| VaultIssue::ImportFailed)?;
+                let value = Sensitive(std::fs::read_to_string(path).map_err(|_| VaultIssue::ImportFailed)?);
                 if value.trim().is_empty() {
                     return Err(VaultIssue::ImportFailed);
                 }
@@ -580,7 +596,7 @@ impl Store {
             _ => return Err(VaultIssue::EntryMissing),
         }
         if &next != vault {
-            let password = self.unlocked.as_ref().map(|(_, password, _)| password.as_str()).or(passphrase).ok_or(VaultIssue::Locked)?;
+            let password = self.unlocked.as_ref().map(|(_, password, _)| &**password).or(passphrase).ok_or(VaultIssue::Locked)?;
             self.save(next.seal(password), None)?;
             if let Some((vault, _, _)) = &mut self.unlocked {
                 *vault = next;
@@ -597,6 +613,7 @@ impl Store {
     fn command(&mut self, command: VaultCommand) -> Result<(), VaultIssue> {
         let changed = match command {
             VaultCommand::Create(passphrase) => {
+                let passphrase = Sensitive(passphrase);
                 if !self.sealed.is_empty() {
                     return Err(VaultIssue::AlreadyConfigured);
                 }
@@ -609,6 +626,7 @@ impl Store {
                 true
             }
             VaultCommand::Unlock(passphrase) => {
+                let passphrase = Sensitive(passphrase);
                 if self.sealed.is_empty() {
                     return Err(VaultIssue::NotConfigured);
                 }
@@ -624,7 +642,8 @@ impl Store {
                 false
             }
             VaultCommand::Change { old, new } => {
-                if self.unlocked.as_ref().is_some_and(|(_, passphrase, _)| old != *passphrase) {
+                let (old, new) = (Sensitive(old), Sensitive(new));
+                if self.unlocked.as_ref().is_some_and(|(_, passphrase, _)| old.0 != passphrase.0) {
                     return Err(VaultIssue::WrongPassphrase);
                 }
                 if new.is_empty() {
@@ -646,7 +665,7 @@ impl Store {
                 true
             }
             VaultCommand::Erase(passphrase) => {
-                self.authenticated(passphrase.as_deref(), &mut None)?;
+                self.authenticated(passphrase.map(Sensitive).as_deref(), &mut None)?;
                 self.save(String::new(), None)?;
                 self.unlocked = None;
                 self.preview = None;
@@ -660,13 +679,13 @@ impl Store {
     }
 }
 
-fn read_ssh_identity(path: &Path) -> Option<(String, String)> {
+fn read_ssh_identity(path: &Path) -> Option<(String, Sensitive)> {
     use std::io::Read;
     let limit = 2 * 1024 * 1024;
     let name = path.file_name()?.to_str()?;
     let file = std::fs::File::open(path).ok()?;
-    let mut encoded = String::new();
-    file.take(limit as u64 + 1).read_to_string(&mut encoded).ok()?;
+    let mut encoded = Sensitive(String::new());
+    file.take(limit as u64 + 1).read_to_string(&mut encoded.0).ok()?;
     if encoded.len() > limit { return None; }
     let id = private_key_id(name, &encoded)?;
     Some((id, encoded))

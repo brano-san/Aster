@@ -419,9 +419,22 @@ impl Ctx {
 fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Mutex<Transfer>, writer: &Sender<Out>, deliver: impl Fn(&mut Outcome)) {
     use crossbeam_channel::{RecvTimeoutError, TryRecvError};
     let mut active = false;
+    let mut status = Outcome::default();
     loop {
         let command = if !active {
-            commands.recv().ok()
+            let deadline = transfer.lock().ok().and_then(|t| t.receive_deadline());
+            if let Some(deadline) = deadline {
+                match commands.recv_deadline(deadline) {
+                    Err(RecvTimeoutError::Timeout) => {
+                        let expired = transfer.lock().ok().and_then(|mut t| t.expire(Instant::now()));
+                        if let Some(mut out) = expired { deliver(&mut out); }
+                        continue;
+                    }
+                    result => result.ok(),
+                }
+            } else {
+                commands.recv().ok()
+            }
         } else if writer.len() > PUMP_QUEUE {
             match commands.recv_timeout(Duration::from_millis(2)) {
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -430,10 +443,15 @@ fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Mutex<
         } else {
             match commands.try_recv() {
                 Err(TryRecvError::Empty) => {
-                    let bytes = transfer.lock().ok().and_then(|mut t| t.poll());
+                    let bytes = transfer.lock().ok().and_then(|mut t| t.poll(&mut status));
                     if let Some(bytes) = bytes {
                         if writer.send(Out::Transfer(bytes)).is_err() { break; }
                     } else { active = false; }
+                    if status.note == Some(Note::Ended) {
+                        active = false;
+                        deliver(&mut status);
+                        status.clear();
+                    }
                     continue;
                 }
                 result => result.ok(),
@@ -579,6 +597,10 @@ impl Session {
                 if writer.send(Out::Protected(bytes)).is_err() { return failed(); }
             }
         }).is_ok()
+    }
+
+    pub fn fill_secret(&self, expected: u64, secret: String) -> bool {
+        self.id() == expected && self.type_secret(secret, true)
     }
 
     pub fn type_secret(&self, value: String, enter: bool) -> bool {

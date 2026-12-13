@@ -127,3 +127,24 @@ fn protected_input_bypasses_local_echo_and_editor_history() {
     assert!(!echo.contains("value"));
     assert!(fake.raw.try_recv().is_err());
 }
+
+#[test]
+fn prompt_fill_bypasses_line_editor_echo() {
+    use crate::session::{OutputFlow, RawOutput, Session, Start};
+    let fake = fake();
+    let spawned = wrap_with_drain(fake.spawned, Some(&line_mode()), None);
+    let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+    let (exits, ended) = unbounded();
+    let raw = RawOutput::default();
+    let session = Session::start(Start {
+        log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
+        flow: OutputFlow::new(|| {}), raw_output: raw.clone(), window: 1, pane: 1,
+        downloads: Default::default(), exits, notes: unbounded().0,
+    }, spawned, terminal);
+    assert!(!session.fill_secret(session.id() + 1, "stale".into()));
+    assert!(session.fill_secret(session.id(), "test-value".to_owned()));
+    assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), b"test-value\r");
+    drop(fake.output);
+    ended.recv_timeout(WAIT).unwrap();
+    assert!(!String::from_utf8_lossy(&raw.snapshot()).contains("test-value"));
+}

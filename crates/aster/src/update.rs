@@ -1,5 +1,6 @@
-use aster_core::update::{base64_decode, error_cancelled, error_missing, error_off, error_signature, is_local, local_path, newer, parse_manifest_since, percent, Release, UpdateEvent, UpdateRequest, CURRENT, MANIFEST_URL, PLATFORM};
+use aster_core::update::{base64_decode, error_cancelled, error_missing, error_off, error_signature, is_local, local_path, percent, Release, UpdateEvent, UpdateRequest, CURRENT, MANIFEST_URL, PLATFORM};
 use aster_platform::{Platform, PlatformError};
+use crate::update_metadata::{authenticate, MAX_ARCHIVE, MAX_DESCRIPTION};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::fs;
@@ -15,7 +16,9 @@ pub const INSTALL_ELEVATED: &str = "--install-update";
 const RESTARTED_FROM: &str = "ASTER_RESTARTED_FROM";
 const LOCAL_MANIFEST: &str = "ASTER_UPDATE_MANIFEST";
 const QUIET_RUNS: [&str; 2] = ["ASTER_NO_UPDATE", "ASTER_CAPTURE"];
-const OLD_SLOTS: usize = 8;
+use crate::update_files::{exclusive, unique, swap, Installation};
+
+pub(crate) const OLD_SLOTS: usize = 8;
 const PROBE: &str = ".aster-update-probe";
 const EXIT_WAIT: Duration = Duration::from_secs(30);
 const CANCELLED: i64 = 1223;
@@ -42,8 +45,7 @@ pub fn network_allowed() -> bool {
 }
 
 pub fn decide(manifest: &[u8], platform: &str, current: &str, local: bool) -> Result<Option<Release>, String> {
-    let release = parse_manifest_since(&String::from_utf8_lossy(manifest), platform, current, local)?;
-    Ok(newer(&release.version, current).then_some(release))
+    crate::update_metadata::decide(manifest, platform, current, local, PUBLIC_KEY)
 }
 
 pub fn verify(bytes: &[u8], signature: &str, public_key: &str) -> Result<(), String> {
@@ -89,19 +91,8 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn old_name(live: &Path, k: usize) -> PathBuf {
+pub(crate) fn old_name(live: &Path, k: usize) -> PathBuf {
     with_suffix(live, &if k == 0 { ".old".to_owned() } else { format!(".old{k}") })
-}
-
-fn old_slot(live: &Path) -> PathBuf {
-    for k in 0..OLD_SLOTS {
-        let slot = old_name(live, k);
-        let _ = fs::remove_file(&slot);
-        if !slot.exists() {
-            return slot;
-        }
-    }
-    old_name(live, OLD_SLOTS)
 }
 
 fn old_files(exe: &Path) -> Vec<PathBuf> {
@@ -112,6 +103,7 @@ fn old_files(exe: &Path) -> Vec<PathBuf> {
 }
 
 pub fn remove_old(exe: &Path) {
+    let Ok(_lock) = Installation::begin(exe.parent().unwrap_or(Path::new("."))) else { return };
     for old in old_files(exe) {
         let _ = fs::remove_file(old);
     }
@@ -119,64 +111,9 @@ pub fn remove_old(exe: &Path) {
 
 pub fn writable(dir: &Path) -> bool {
     let probe = dir.join(PROBE);
-    let made = fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
-    let _ = fs::remove_file(&probe);
-    made
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::write(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
-}
-
-fn replace(live: &Path, new: &Path) -> io::Result<Option<PathBuf>> {
-    if !live.exists() {
-        return fs::rename(new, live).map(|()| None);
-    }
-    let old = old_slot(live);
-    fs::rename(live, &old)?;
-    if let Err(e) = fs::rename(new, live) {
-        let _ = fs::rename(&old, live);
-        return Err(e);
-    }
-    Ok(Some(old))
-}
-
-pub fn swap(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    let staged: Vec<(PathBuf, PathBuf)> = files.iter().map(|(name, _)| (dir.join(name), with_suffix(&dir.join(name), ".new"))).collect();
-    let discard = || {
-        for (_, new) in &staged {
-            let _ = fs::remove_file(new);
-        }
-    };
-    for ((_, new), (_, bytes)) in staged.iter().zip(files) {
-        if let Err(e) = write_new(new, bytes) {
-            discard();
-            return Err(format!("{}: {e}", new.display()));
-        }
-    }
-    let mut swapped: Vec<(&Path, Option<PathBuf>)> = Vec::new();
-    for (live, new) in &staged {
-        match replace(live, new) {
-            Ok(old) => swapped.push((live.as_path(), old)),
-            Err(e) => {
-                for (live, old) in swapped.iter().rev() {
-                    let _ = fs::remove_file(live);
-                    if let Some(old) = old {
-                        let _ = fs::rename(old, live);
-                    }
-                }
-                discard();
-                return Err(format!("{}: {e}", live.display()));
-            }
-        }
-    }
-    Ok(())
+    let Ok(file) = fs::OpenOptions::new().write(true).create_new(true).open(&probe) else { return false };
+    drop(file);
+    fs::remove_file(probe).is_ok()
 }
 
 pub type Elevate<'a> = &'a mut dyn FnMut(&[u8], &str) -> Result<bool, String>;
@@ -197,12 +134,12 @@ fn unpack(archive: &[u8], exe: &Path) -> Result<(), String> {
     swap(dir, &files)
 }
 
-pub fn install(release: &Release, exe: &Path, public_key: &str, download: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>, installing: &mut dyn FnMut(), elevate: Option<Elevate>) -> Result<(), Failure> {
+pub fn install(release: &Release, exe: &Path, public_key: &str, download: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>, installing: &mut dyn FnMut() -> Result<(), String>, elevate: Option<Elevate>) -> Result<(), Failure> {
     let can_write = writable(exe.parent().unwrap_or(Path::new(".")));
     install_into(release, exe, public_key, download, installing, elevate, can_write)
 }
 
-pub fn install_into(release: &Release, exe: &Path, public_key: &str, download: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>, installing: &mut dyn FnMut(), elevate: Option<Elevate>, can_write: bool) -> Result<(), Failure> {
+pub fn install_into(release: &Release, exe: &Path, public_key: &str, download: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>, installing: &mut dyn FnMut() -> Result<(), String>, elevate: Option<Elevate>, can_write: bool) -> Result<(), Failure> {
     let dir = exe.parent().unwrap_or(Path::new("."));
     let read_only = || Failure::ReadOnly(dir.display().to_string());
     let elevate = match (can_write, elevate) {
@@ -210,9 +147,10 @@ pub fn install_into(release: &Release, exe: &Path, public_key: &str, download: &
         (false, Some(e)) if dir.is_dir() => Some(e),
         (false, _) => return Err(read_only()),
     };
+    let signature = authenticate(&release.signature, public_key, Some(release)).map_err(Failure::Failed)?;
     let archive = download(&release.url).map_err(Failure::Failed)?;
-    verify(&archive, &release.signature, public_key).map_err(Failure::Failed)?;
-    installing();
+    verify(&archive, &signature, public_key).map_err(Failure::Failed)?;
+    installing().map_err(Failure::Failed)?;
     match elevate {
         None => unpack(&archive, exe).map_err(Failure::Failed),
         Some(e) => match e(&archive, &release.signature) {
@@ -224,9 +162,11 @@ pub fn install_into(release: &Release, exe: &Path, public_key: &str, download: &
 }
 
 pub fn install_elevated(archive: &Path, signature: &str, public_key: &str, exe: &Path, delete_at_reboot: &mut dyn FnMut(&Path)) -> Result<(), String> {
-    let bytes = fs::read(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
-    verify(&bytes, signature, public_key)?;
+    let signature = authenticate(signature, public_key, None)?;
+    let bytes = read_local(archive, &mut |n, _| n <= MAX_ARCHIVE)?;
+    verify(&bytes, &signature, public_key)?;
     unpack(&bytes, exe)?;
+    let Ok(_lock) = Installation::begin(exe.parent().unwrap_or(Path::new("."))) else { return Ok(()) };
     for old in old_files(exe) {
         if fs::remove_file(&old).is_err() && fs::symlink_metadata(&old).is_ok() {
             delete_at_reboot(&old);
@@ -241,7 +181,7 @@ pub fn install_from_command_line<P: Platform>(archive: Option<&String>, signatur
     match result {
         Ok(()) => 0,
         Err(e) => {
-            let _ = fs::write(error_file(&archive), e);
+            let _ = exclusive(&error_file(&archive), e.as_bytes());
             1
         }
     }
@@ -252,11 +192,12 @@ fn error_file(archive: &Path) -> PathBuf {
 }
 
 fn elevated<P: Platform>(archive: &[u8], signature: &str) -> Result<bool, String> {
-    let file = std::env::temp_dir().join(format!("aster-update-{}.zip", std::process::id()));
-    fs::write(&file, archive).map_err(|e| format!("{}: {e}", file.display()))?;
-    let _ = fs::remove_file(error_file(&file));
+    let file = unique(&std::env::temp_dir(), ".zip").map_err(|e| e.to_string())?;
+    let handle = exclusive(&file, archive).map_err(|e| format!("{}: {e}", file.display()))?;
     let ran = P::run_elevated(&[INSTALL_ELEVATED.to_owned(), file.to_string_lossy().into_owned(), signature.to_owned()]);
-    let reason = fs::read_to_string(error_file(&file)).ok();
+    drop(handle);
+    let reason = fs::symlink_metadata(error_file(&file)).ok().filter(|m| m.is_file() && m.len() <= 65536)
+        .and_then(|_| fs::read_to_string(error_file(&file)).ok());
     let _ = fs::remove_file(&file);
     let _ = fs::remove_file(error_file(&file));
     match ran {
@@ -296,9 +237,9 @@ fn fetch<P: Platform>(url: &str, progress: &mut dyn FnMut(u64, Option<u64>) -> b
 
 fn check<P: Platform>() -> Result<Option<Release>, String> {
     let (manifest, local) = match std::env::var_os(LOCAL_MANIFEST) {
-        Some(path) => (fs::read(&path).map_err(|e| format!("{}: {e}", Path::new(&path).display()))?, true),
+        Some(path) => (read_local(Path::new(&path), &mut |n, _| n <= MAX_DESCRIPTION)?, true),
         None if !network_allowed() => return Err(error_off()),
-        None => match fetch::<P>(MANIFEST_URL, &mut |_, _| true) {
+        None => match fetch::<P>(MANIFEST_URL, &mut |n, _| n <= MAX_DESCRIPTION) {
             Err(e) if e.contains("404") => return Ok(None),
             fetched => (fetched?, false),
         },
@@ -311,12 +252,14 @@ pub fn running_exe() -> Result<PathBuf, String> {
     Ok(fs::canonicalize(&exe).unwrap_or(exe))
 }
 
-fn run<P: Platform>(jobs: Receiver<UpdateRequest>, tx: Sender<Reply>, wake: Wake, cancel: Arc<AtomicBool>) {
+type Job = (UpdateRequest, Arc<AtomicBool>);
+
+fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Reply>, wake: Wake) {
     let send = |r: Reply| {
         let _ = tx.send(r);
         wake();
     };
-    for job in jobs {
+    for (job, cancel) in jobs {
         let release = match job {
             UpdateRequest::Install(release) => release,
             UpdateRequest::Check { manual } => {
@@ -325,7 +268,10 @@ fn run<P: Platform>(jobs: Receiver<UpdateRequest>, tx: Sender<Reply>, wake: Wake
             }
             UpdateRequest::Cancel => continue,
         };
-        cancel.store(false, Ordering::Release);
+        if cancel.load(Ordering::Acquire) {
+            send(Reply::Ui(UpdateEvent::Failed(error_cancelled())));
+            continue;
+        }
         let mut shown = None;
         let mut download = |url: &str| {
             if !is_local(url) && !network_allowed() {
@@ -337,14 +283,18 @@ fn run<P: Platform>(jobs: Receiver<UpdateRequest>, tx: Sender<Reply>, wake: Wake
                     shown = Some(step);
                     send(Reply::Ui(UpdateEvent::Progress { received, total }));
                 }
-                !cancel.load(Ordering::Acquire)
+                received <= MAX_ARCHIVE && !cancel.load(Ordering::Acquire)
             })
             .map_err(|e| if cancel.load(Ordering::Acquire) { error_cancelled() } else { e })
         };
         let result = match running_exe() {
             Ok(exe) => {
                 let mut elevate = elevated::<P>;
-                install(&release, &exe, PUBLIC_KEY, &mut download, &mut || send(Reply::Ui(UpdateEvent::Installing)), cfg!(windows).then_some(&mut elevate as Elevate)).map(|()| exe)
+                install(&release, &exe, PUBLIC_KEY, &mut download, &mut || {
+                    if cancel.load(Ordering::Acquire) { return Err(error_cancelled()); }
+                    send(Reply::Ui(UpdateEvent::Installing));
+                    Ok(())
+                }, cfg!(windows).then_some(&mut elevate as Elevate)).map(|()| exe)
             }
             Err(e) => Err(Failure::Failed(e)),
         };
@@ -367,7 +317,7 @@ fn run<P: Platform>(jobs: Receiver<UpdateRequest>, tx: Sender<Reply>, wake: Wake
 }
 
 pub struct UpdateWorker {
-    jobs: Sender<UpdateRequest>,
+    jobs: Sender<Job>,
     pub events: Receiver<Reply>,
     cancel: Arc<AtomicBool>,
 }
@@ -377,16 +327,17 @@ impl UpdateWorker {
         let (jobs, rx) = unbounded();
         let (tx, events) = unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
-        let flag = cancel.clone();
-        std::thread::Builder::new().name("aster-update".into()).spawn(move || run::<P>(rx, tx, wake, flag))?;
+        std::thread::Builder::new().name("aster-update".into()).spawn(move || run::<P>(rx, tx, wake))?;
         Ok(Self { jobs, events, cancel })
     }
 
-    pub fn submit(&self, req: UpdateRequest) {
+    pub fn submit(&mut self, req: UpdateRequest) {
         if req == UpdateRequest::Cancel {
             self.cancel.store(true, Ordering::Release);
+            return;
         }
-        let _ = self.jobs.send(req);
+        if matches!(req, UpdateRequest::Install(_)) { self.cancel = Arc::new(AtomicBool::new(false)); }
+        let _ = self.jobs.send((req, self.cancel.clone()));
     }
 }
 

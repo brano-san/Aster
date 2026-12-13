@@ -21,3 +21,12 @@ fn ssh_channel_output_places_sixel_without_a_pseudoconsole() {
     assert_eq!((img.row,img.column,img.pixels),(0,2,[3,6]));
     assert!(term.screen_text().contains("tail"));
 }
+
+#[test]
+fn downloads_use_the_session_directory_after_navigation() {
+    let path = PathBuf::from("chosen");
+    let list = FileRequest::List { id: 1, paths: vec!["/remote".into()] };
+    assert!(matches!(file_request(list, &path), sftp::Request::List { id: 1, .. }));
+    let get = FileRequest::Download { id: 2, remote: "/remote/file".into(), choice: aster_proto::download::Collision::KeepBoth };
+    assert!(matches!(file_request(get, &path), sftp::Request::Download { dir, id: 2, .. } if dir == path));
+}

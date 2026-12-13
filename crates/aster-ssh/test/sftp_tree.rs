@@ -203,7 +203,7 @@ fn local_links_are_not_counted_or_uploaded() { run(async |dir, s| {
 fn remote_links_are_skipped_and_removed_without_touching_targets() {
     use russh_sftp::protocol::*;
     use std::os::unix::fs::PermissionsExt;
-    struct Links { root: PathBuf, fs: crate::test_server::Fs }
+    struct Links { fs: crate::test_server::Fs }
     macro_rules! delegate {
         ($name:ident, $result:ty, $( $arg:ident: $ty:ty ),*) => {
             async fn $name(&mut self, $( $arg: $ty ),*) -> Result<$result, Self::Error> {
@@ -215,7 +215,7 @@ fn remote_links_are_skipped_and_removed_without_touching_targets() {
         type Error = StatusCode;
         fn unimplemented(&self) -> Self::Error { StatusCode::OpUnsupported }
         async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-            let meta = std::fs::symlink_metadata(self.root.join(path.trim_start_matches('/'))).map_err(|_| StatusCode::NoSuchFile)?;
+            let meta = std::fs::symlink_metadata(self.fs.checked(&path, true)?).map_err(|_| StatusCode::NoSuchFile)?;
             let mut attrs = FileAttributes::empty();
             attrs.permissions = Some(meta.permissions().mode());
             attrs.size = Some(meta.len());
@@ -237,7 +237,7 @@ fn remote_links_are_skipped_and_removed_without_touching_targets() {
     std::os::unix::fs::symlink(root.join("target"), root.join("tree/link")).unwrap();
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let (client, server) = tokio::io::duplex(65536);
-        let task = tokio::spawn(russh_sftp::server::run(server, Links { root: root.clone(), fs: crate::test_server::Fs::new(root.clone()) }));
+        let task = tokio::spawn(russh_sftp::server::run(server, Links { fs: crate::test_server::Fs::new(root.clone()) }));
         let s = SftpSession::new(client).await.unwrap();
         assert_eq!(size(&s, "/tree").await.unwrap(), Size { files: 1, dirs: 1, bytes: 5 });
         let downloaded = download(&s, "/tree", &root.join("out"), &mut |_, _| {}).await.unwrap();
@@ -248,4 +248,25 @@ fn remote_links_are_skipped_and_removed_without_touching_targets() {
         task.abort();
     });
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn traversal_stops_before_excessive_depth() {
+    let dir = temp_ssh_dir();
+    let mut child = dir.clone();
+    for _ in 0..65 { child.push("d"); }
+    std::fs::create_dir_all(&child).unwrap();
+    let rejected = local_tree(&dir).is_err();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(rejected);
+}
+
+#[test]
+fn tree_limits_and_unrepresentable_totals_are_bounded() {
+    let mut meta = russh_sftp::protocol::FileAttributes::empty();
+    meta.permissions = Some(0o100644);
+    meta.size = Some(u64::MAX);
+    assert_eq!(remote_size(&[("a".into(), meta.clone()), ("b".into(), meta)]).bytes, u64::MAX);
+    assert!(TreeBudget { count: 100_000, bytes: 0 }.include(1, 1).is_err());
+    assert!(TreeBudget::default().include(1, usize::MAX).is_err());
 }

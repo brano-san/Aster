@@ -16,6 +16,7 @@ impl Output {
 
 impl Read for Output {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() { return Ok(0); }
         while self.at >= self.buf.len() {
             match self.rx.recv() {
                 Ok(bytes) => {

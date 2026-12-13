@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_WAITING: usize = 64 * 1024;
+const RECEIVE_IDLE: Duration = Duration::from_secs(15);
 const STATUS_EVERY: Duration = Duration::from_millis(250);
 const LINE_END: [&[u8]; 3] = [b"\r", b"\n\x8a", b"\x11"];
 const GOODBYE: [&[u8]; 5] = [b"\r", b"\n\x8a", b"\x11", b"O", b"O"];
@@ -66,7 +67,7 @@ struct Incoming {
 enum Mode {
     Idle,
     Asking { waiting: Vec<u8> },
-    Receiving { rx: Receiver, file: Option<Box<Incoming>>, shown: Instant },
+    Receiving { rx: Receiver, file: Option<Box<Incoming>>, deadline: Instant, shown: Instant },
     Offered { waiting: Vec<u8> },
     Sending { tx: Box<Sender>, names: Vec<String>, sizes: Vec<u64>, shown: Instant },
 }
@@ -203,20 +204,22 @@ impl Transfer {
         let Mode::Asking { waiting } = &mut self.mode else { return out };
         let waiting = std::mem::take(waiting);
         out.say(Message::Receiving);
-        self.mode = Mode::Receiving { rx: Receiver::new(), file: None, shown: Instant::now() };
+        self.mode = Mode::Receiving { rx: Receiver::new(), file: None, deadline: Instant::now() + RECEIVE_IDLE, shown: Instant::now() };
         out.note = Some(Note::Running);
         self.receive(&waiting, &mut out);
         out
     }
 
     fn receive(&mut self, bytes: &[u8], out: &mut Outcome) {
-        let Mode::Receiving { rx, file, shown } = &mut self.mode else { return };
+        let Mode::Receiving { rx, file, shown, deadline } = &mut self.mode else { return };
+        if !bytes.is_empty() { *deadline = Instant::now() + RECEIVE_IDLE; }
         let mut ended = None;
         for event in rx.feed(bytes) {
             match event {
                 RxEvent::Send(b) => out.write.push(b),
                 RxEvent::FileStart { name, size } => {
-                    match Target::reserve(&self.downloads, &aster_ssh::sftp::local_name(&name), Collision::KeepBoth) {
+                    let name = aster_ssh::sftp::local_name(&name);
+                    match Target::reserve(&self.downloads, &name, Collision::KeepBoth) {
                         Ok(Destination::Collision { .. }) => unreachable!(),
                         Ok(Destination::File(target, f)) => {
                             out.say(Message::Receive(format!("{name}{}",size.map(|s| format!(" ({})",human(s))).unwrap_or_default())));
@@ -316,7 +319,7 @@ impl Transfer {
         for path in paths {
             match open(path) {
                 Ok(file) => {
-                    names.push(file.name.clone());
+                    names.push(aster_ssh::sftp::local_name(&file.name));
                     sizes.push(file.source.len());
                     files.push(file);
                 }
@@ -332,6 +335,18 @@ impl Transfer {
         out.note = Some(Note::Running);
         self.send(&waiting, &mut out);
         out
+    }
+
+    pub fn receive_deadline(&self) -> Option<Instant> {
+        if let Mode::Receiving { deadline, .. } = self.mode { Some(deadline) } else { None }
+    }
+
+    pub fn expire(&mut self, now: Instant) -> Option<Outcome> {
+        if now < self.receive_deadline()? { return None; }
+        let mut out = self.cancel();
+        let reason = aster_core::i18n::tf("The operation timed out: {error}", &[("error", "ZMODEM")]);
+        out.terminal.extend_from_slice(format!("[{reason}]\r\n").as_bytes());
+        Some(out)
     }
 
     pub fn cancel(&mut self) -> Outcome {
@@ -354,11 +369,11 @@ impl Transfer {
         out
     }
 
-    pub fn poll(&mut self) -> Option<Vec<u8>> {
-        match &mut self.mode {
-            Mode::Sending { tx, .. } => tx.poll(),
-            _ => None,
-        }
+    pub fn poll(&mut self, out: &mut Outcome) -> Option<Vec<u8>> {
+        let Mode::Sending { tx, .. } = &mut self.mode else { return None };
+        let block = tx.poll();
+        if tx.finished() { self.send(&[], out); }
+        block
     }
 }
 

@@ -39,3 +39,13 @@ fn output_paths_reject_device_remote_and_stream_names() {
     assert!(display_path(Path::new(r"\\?\UNC\remote\share\main.rs")).is_none());
     assert_eq!(display_path(Path::new(r"\\?\C:\work\main.rs")), Some(r"C:\work\main.rs"));
 }
+
+#[test]
+fn editor_worker_waits_and_reports_launch_failures() {
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new(&exe);
+    command.arg("--list").stdout(Stdio::null());
+    assert!(wait_editor(&mut command));
+    assert!(!wait_editor(&mut Command::new(exe.join("missing"))));
+}

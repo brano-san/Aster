@@ -40,6 +40,7 @@ struct State<P: Platform> {
 
 enum WindowContent {
     Default,
+    Forwarded(aster_platform::instance::Query),
     Profile(Box<Profile>),
     Pane(WindowId, PaneId),
     Snapshot(String, aster_core::snapshots::SnapshotWindow),
@@ -109,7 +110,7 @@ enum StoreEvent {
     SshKeyImported(WindowId, u64, Option<String>),
     SshUpdate(WindowId, PaneId, RemoteInput, aster_ssh::console::SshEvent),
     Known { window: WindowId, pane: PaneId, key: String, line: usize, known: bool },
-    Fill { window: WindowId, pane: PaneId, key: String, request: u64, secret: Option<String> },
+    Fill { window: WindowId, pane: PaneId, session: Option<u64>, key: String, request: u64, secret: Option<String> },
 }
 
 #[derive(Clone)]
@@ -140,9 +141,11 @@ struct AccessPrompt {
 
 pub struct Handler<P: Platform> {
     sleep_guard: Option<P::SleepGuard>,
+    geometry_window: Option<WindowId>,
     pub(crate) pending_placement: Arc<Mutex<Option<aster_platform::Placement>>>,
     pub(crate) locked_placement: Option<aster_platform::Placement>,
     local_hostname: Option<String>,
+    downloads: PathBuf,
     extensions: crate::extensions::Host,
     offered_grants: std::rc::Rc<std::cell::RefCell<Vec<aster_core::extensions::Grant>>>,
     installed_extensions: Arc<aster_core::extensions::Snapshot>,
@@ -268,6 +271,11 @@ fn initialize_tabs(app: &mut App, saved: Option<WindowState>, first: bool, comma
     if open_default {
         app.open_default_tab();
     }
+}
+
+fn close_with_placement(primary: bool, fullscreen: bool, docked: bool, save: impl FnOnce(), close: impl FnOnce()) {
+    if primary && !fullscreen && !docked { save(); }
+    close();
 }
 
 fn serve_request(app: &mut App, request: crate::cli::Request) -> bool {
@@ -415,7 +423,7 @@ impl<P: Platform> Handler<P> {
         let extension_events = store_events.clone();
         let root = config_path.as_deref().and_then(std::path::Path::parent).map(|path| path.join("extensions"));
         let (extensions, extension_worker) = crate::extensions::Host::start::<P>(root, move |event| extension_events.post(StoreEvent::Extensions(event)))?;
-        let handler = Self { sleep_guard: None, pending_placement: Default::default(), locked_placement: None, local_hostname: crate::sync::local_hostname(), history_jobs, search_requests, extensions, offered_grants: Default::default(), installed_extensions: Default::default(), desktop, launcher_installed, default_terminal: Default::default(), shell_integration, start_menu_shortcut: false, installation: P::installation_state(), installation_quit: false, font_families: None, software_rendering: config.appearance.software_rendering, config, restart_baseline, profiles, base_profiles, scanning_containers: false, profile_files, waker, device: None, windows: HashMap::new(), pane_ids: Arc::new(1.into()), transfer_ids: Arc::new(1.into()), sessions: HashMap::new(), serials: HashMap::new(), exits, remotes: HashMap::new(), file_tx, file_rx, note_tx, note_rx, local_spawns, exit_tx, config_path, config_access, config_startup, startup_config: None, config_watch, config_stamp: None, settings_revision: 0, raw_save_pending: false, secrets, vault_view, vault_access: HashMap::new(), store_events, store_rx, ssh, pending, window_content: VecDeque::new(), first_run, session_saved: false, checkpoint: None, applied: None, window_prefs_dirty: false, crash: None, extension_startup, queries: None, requests: None, delegated_requests: None, deferred_requests: Vec::new(), waiting_queries: Vec::new(), startup: None, last_focused: None, recent, recent_folders, jump_list: None, sync, sync_view: Default::default(), sync_requested: None, updates, update_window: None, restarting: false, restart_preparing: false };
+        let handler = Self { sleep_guard: None, geometry_window: None, pending_placement: Default::default(), locked_placement: None, local_hostname: crate::sync::local_hostname(), downloads: P::downloads_dir().unwrap_or_else(std::env::temp_dir), history_jobs, search_requests, extensions, offered_grants: Default::default(), installed_extensions: Default::default(), desktop, launcher_installed, default_terminal: Default::default(), shell_integration, start_menu_shortcut: false, installation: P::installation_state(), installation_quit: false, font_families: None, software_rendering: config.appearance.software_rendering, config, restart_baseline, profiles, base_profiles, scanning_containers: false, profile_files, waker, device: None, windows: HashMap::new(), pane_ids: Arc::new(1.into()), transfer_ids: Arc::new(1.into()), sessions: HashMap::new(), serials: HashMap::new(), exits, remotes: HashMap::new(), file_tx, file_rx, note_tx, note_rx, local_spawns, exit_tx, config_path, config_access, config_startup, startup_config: None, config_watch, config_stamp: None, settings_revision: 0, raw_save_pending: false, secrets, vault_view, vault_access: HashMap::new(), store_events, store_rx, ssh, pending, window_content: VecDeque::new(), first_run, session_saved: false, checkpoint: None, applied: None, window_prefs_dirty: false, crash: None, extension_startup, queries: None, requests: None, delegated_requests: None, deferred_requests: Vec::new(), waiting_queries: Vec::new(), startup: None, last_focused: None, recent, recent_folders, jump_list: None, sync, sync_view: Default::default(), sync_requested: None, updates, update_window: None, restarting: false, restart_preparing: false };
         if !encrypted {
             handler.scan_extensions(&handler.config);
             handler.update_launcher(&handler.config, None);
@@ -529,7 +537,7 @@ impl<P: Platform> Handler<P> {
         Ok(opened.map(|pane| format!("{id}:{pane}")).unwrap_or_default())
     }
 
-    fn drain_queries(&mut self) {
+    fn drain_queries(&mut self, window: Option<&Win<P>>) {
         use crate::cli::Query;
         let clean = |text: &str| text.replace(['\n', '\r', '\t'], " ");
         let mut queries = std::mem::take(&mut self.waiting_queries);
@@ -537,7 +545,33 @@ impl<P: Platform> Handler<P> {
         for message in queries {
             let target = self.request_target().and_then(|id| self.windows.get(&id));
             let query = serde_json::from_str::<Query>(&message.request);
+            if self.session_saved || self.installation_quit || self.restarting || self.restart_preparing {
+                continue;
+            }
             let result = match query {
+                Ok(Query::Forward { request, print_id, deadline }) => {
+                    use crate::cli::Command;
+                    if crate::cli::now_ms() >= deadline || matches!(request.command, Command::InstallationQuit | Command::DelegatedConsole { .. }) {
+                        continue;
+                    }
+                    if request.command != Command::Hidden {
+                        let Some(window) = window else {
+                            self.waiting_queries.push(message);
+                            continue;
+                        };
+                        if self.config_startup == ConfigStartup::Prompt {
+                            self.deferred_requests.push(request.encode());
+                        } else if print_id {
+                            let result = self.control(crate::cli_control::Control::Launch { command: request.command, cwd: request.cwd });
+                            let _ = message.reply.send(result);
+                            continue;
+                        } else {
+                            self.dispatch_launch(window, request, Some(message));
+                            continue;
+                        }
+                    }
+                    Ok(String::new())
+                }
                 Ok(_) if self.config_startup == ConfigStartup::Prompt => Err("configuration is locked".into()),
                 Ok(Query::Control(crate::cli_control::Control::Launch { .. })) if target.is_none() => {
                     self.waiting_queries.push(message);
@@ -569,7 +603,7 @@ impl<P: Platform> Handler<P> {
                                     _ => Err("ambiguous pane id, use WINDOW:PANE from pane list".into()),
                                 }
                             }
-                            Query::Recent | Query::Control(_) => unreachable!(),
+                            Query::Recent | Query::Control(_) | Query::Forward { .. } => unreachable!(),
                         };
                         let _ = reply.send(result);
                     });
@@ -585,7 +619,6 @@ impl<P: Platform> Handler<P> {
         if self.request_target() != Some(window.id()) {
             return;
         }
-        self.drain_queries();
         let mut incoming = std::mem::take(&mut self.deferred_requests);
         for requests in self.requests.iter().chain(self.delegated_requests.iter()) {
             incoming.extend(requests.try_iter());
@@ -594,7 +627,10 @@ impl<P: Platform> Handler<P> {
             self.quit_for_installation();
             return;
         }
+        self.drain_queries(Some(window));
+        if self.session_saved || self.installation_quit || self.restarting || self.restart_preparing { return; }
         if self.config_startup == ConfigStartup::Prompt {
+            incoming.append(&mut self.deferred_requests);
             for text in &incoming {
                 if let Some(request) = crate::cli::Request::decode(text) { self.claim_delegation(&request.command); }
             }
@@ -603,18 +639,32 @@ impl<P: Platform> Handler<P> {
         }
         for text in incoming {
             let Some(request) = crate::cli::Request::decode(&text).filter(|r| r.command != crate::cli::Command::Hidden) else { continue };
-            let handled = self.windows.get_mut(&window.id()).is_some_and(|s| serve_request(&mut s.app, request));
-            if !handled {
-                let dark = self.windows.get(&window.id()).is_none_or(|s| s.app.is_dark());
-                self.window_content.push_back(WindowContent::Default);
-                window.open_window(WindowOptions { frame: self.config.appearance.window_frame, title: "Aster".into(), placement: None, dark, visible: true });
-            }
-            self.quake_visibility(window, true);
-            window.request_redraw();
+            self.dispatch_launch(window, request, None);
         }
     }
 
+    fn dispatch_launch(&mut self, window: &Win<P>, request: crate::cli::Request, reply: Option<aster_platform::instance::Query>) {
+        if self.windows.get_mut(&window.id()).is_some_and(|s| serve_request(&mut s.app, request)) {
+            if let Some(message) = reply { let _ = message.reply.send(Ok(String::new())); }
+        } else {
+            let dark = self.windows.get(&window.id()).is_none_or(|s| s.app.is_dark());
+            self.window_content.push_back(reply.map_or(WindowContent::Default, WindowContent::Forwarded));
+            window.open_window(WindowOptions { frame: self.config.appearance.window_frame, title: "Aster".into(), placement: None, dark, visible: true });
+        }
+        self.quake_visibility(window, true);
+        window.request_redraw();
+    }
+
+    fn stop_forwarding(&mut self) {
+        self.queries = None;
+        self.requests = None;
+        self.delegated_requests = None;
+        self.waiting_queries.clear();
+        self.window_content.clear();
+    }
+
     fn quit_for_installation(&mut self) {
+        self.stop_forwarding();
         if !self.session_saved && !self.windows.is_empty() {
             self.save_session();
         }
@@ -1495,7 +1545,7 @@ impl<P: Platform> Handler<P> {
                 }
             }
             Effect::Progress(progress) => window.set_progress(progress),
-            Effect::Close => window.close(),
+            Effect::Close => self.close_window(window),
             Effect::SaveAllWindowsSnapshot(name) => {
                 let Some(state) = self.windows.get(&id) else { return };
                 let mut others: Vec<_> = self.windows.iter().filter(|(other, _)| **other != id).collect();
@@ -1563,8 +1613,9 @@ impl<P: Platform> Handler<P> {
             Effect::FillSecret { pane, key } => {
                 if let Some(request) = self.windows.get(&id).and_then(|s| s.app.pending_secret_fill(pane)) {
                     let events = self.store_events.clone();
+                    let session = self.sessions.get(&(id, pane)).map(Session::id);
                     self.window_secrets(id).use_secret(SecretUse::Read(key.clone()), move |result| {
-                        events.post(StoreEvent::Fill { window: id, pane, key, request, secret: result.ok().flatten() });
+                        events.post(StoreEvent::Fill { window: id, pane, session, key, request, secret: result.ok().flatten() });
                     });
                 }
             }
@@ -1690,9 +1741,8 @@ impl<P: Platform> Handler<P> {
                 }
             }
             Effect::Files { pane, request } => {
-                let downloads = P::downloads_dir().unwrap_or_else(std::env::temp_dir);
                 let failed = request.failure(aster_core::i18n::t("the connection is closed").into());
-                let sent = self.remotes.get(&(id, pane)).is_some_and(|r| r.send(aster_ssh::console::Input::Sftp(crate::remote::file_request(request, downloads))).is_ok());
+                let sent = self.remotes.get(&(id, pane)).is_some_and(|r| r.send(aster_ssh::console::Input::Sftp(crate::remote::file_request(request, &self.downloads))).is_ok());
                 if !sent {
                     if let Some(s) = self.windows.get_mut(&id) {
                         s.app.files_reply(pane, failed);
@@ -1925,7 +1975,7 @@ impl<P: Platform> Handler<P> {
             events.post(StoreEvent::SessionLog(window, pane, serial, active, error));
         }));
         crate::session::Start { log, log_job: state.app.session_log_job(pane, false), flow: state.flow.clone(), raw_output,
-            window, pane, downloads: P::downloads_dir().unwrap_or_else(std::env::temp_dir), exits: self.exit_tx.clone(), notes: self.note_tx.clone() }
+            window, pane, downloads: self.downloads.clone(), exits: self.exit_tx.clone(), notes: self.note_tx.clone() }
     }
 
     fn window_secrets(&self, window: WindowId) -> WindowSecrets {
@@ -2380,14 +2430,13 @@ impl<P: Platform> Handler<P> {
                         Err(issue) => state.app.secret_input_error(Some(issue)),
                     }
                 }
-                StoreEvent::Fill { window, pane, key, request, secret } => {
-                    if self.windows.get_mut(&window).is_some_and(|s| s.app.finish_secret_fill(pane, &key, request, secret.is_some())) {
-                        if let (Some(secret), Some(session)) = (secret, self.sessions.get(&(window, pane))) {
-                            let mut bytes = secret.into_bytes();
-                            bytes.push(b'\r');
-                            session.write(bytes);
-                        }
-                    }
+                StoreEvent::Fill { window, pane, session, key, request, secret } => {
+                    let Some(state) = self.windows.get_mut(&window) else { continue };
+                    if !state.app.finish_secret_fill(pane, &key, request, secret.is_some()) { continue; }
+                    let submitted = session.zip(secret).is_some_and(|(expected, value)| {
+                        self.sessions.get(&(window, pane)).is_some_and(|s| s.fill_secret(expected, value))
+                    });
+                    if !submitted { state.app.secret_input_error(None); }
                 }
             }
         }
@@ -2440,6 +2489,7 @@ impl<P: Platform> Handler<P> {
     }
 
     fn finish_restart(&mut self) {
+        self.stop_forwarding();
         self.restart_preparing = false;
         self.session_saved = true;
         self.restarting = true;
@@ -2452,12 +2502,9 @@ impl<P: Platform> Handler<P> {
         }
     }
 
-    fn close_for_restart(&mut self, window: &Win<P>) {
-        let first = self.windows.keys().min() == Some(&window.id());
-        if first && !window.is_fullscreen() && self.dock_spec().is_none() {
-            self.remember_placement(window);
-        }
-        window.close();
+    fn close_window(&self, window: &Win<P>) {
+        close_with_placement(self.geometry_window == Some(window.id()), window.is_fullscreen(), self.dock_spec().is_some(),
+            || self.remember_placement(window), || window.close());
     }
 
     fn drain_local_spawns(&mut self) {
@@ -2465,7 +2512,7 @@ impl<P: Platform> Handler<P> {
         while let Some(mut ready) = self.local_spawns.next() {
             let (id, pane) = ready.key;
             let id = self.pane_owner(id, pane);
-            let Some(mut pending) = self.local_spawns.take_pending((id, pane)) else { continue };
+            let Some(mut pending) = ready.claim(&mut self.local_spawns, id) else { continue };
             let Some(state) = self.windows.get_mut(&id) else { continue };
             if state.app.terminal(pane).is_none() {
                 continue;
@@ -2571,7 +2618,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
     }
 
     fn background_woken(&mut self) -> bool {
-        self.drain_queries();
+        self.drain_queries(None);
         self.drain_exits();
         self.drain_store();
         self.drain_updates();
@@ -2636,15 +2683,26 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         app.set_can_elevate(P::can_elevate());
         app.set_recent(self.recent.clone());
         let first = self.windows.is_empty();
+        if first { self.geometry_window = Some(window.id()); }
         let mut hidden = false;
         let mut pane_move = None;
+        let mut launch = None;
+        if first && self.waiting_queries.first().is_some_and(|q| matches!(serde_json::from_str(&q.request),
+            Ok(crate::cli::Query::Forward { request: crate::cli::Request { command: crate::cli::Command::Window, .. }, .. }))) {
+            launch = Some(self.waiting_queries.remove(0));
+        }
         if self.config_startup == ConfigStartup::Prompt {
             app.prompt_config_unlock();
+            if !self.waiting_queries.is_empty() { self.waker.wake(); }
         } else {
             let (saved, request) = self.take_window_startup();
             hidden = request.as_ref().is_some_and(|r| r.command == crate::cli::Command::Hidden);
             let content = if saved.is_none() && !first { self.window_content.pop_front() } else { None };
             match content {
+                Some(WindowContent::Forwarded(message)) => {
+                    populate_window(&mut app, saved, first, request, std::mem::take(&mut self.first_run), false);
+                    launch = Some(message);
+                }
                 Some(WindowContent::Pane(source, pane)) => pane_move = Some((source, pane)),
                 Some(WindowContent::Profile(profile)) => app.open_tab(*profile),
                 Some(WindowContent::Snapshot(name, window)) => app.open_snapshot_tabs(&name, window.tabs),
@@ -2668,6 +2726,9 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             Err(error) => tracing::error!(%error, "Could not decode the application icon"),
         }
         self.windows.insert(window.id(), State { app, flow, output: HashMap::new(), gfx, renderer: None, activate_after_move: false, quake: Default::default() });
+        if let Some(message) = launch {
+            let _ = message.reply.send(Ok(String::new()));
+        }
         if let Some((source, pane)) = pane_move {
             if !self.move_window_pane(source, window.id(), pane) { self.windows.get_mut(&window.id()).unwrap().app.open_default_tab(); }
         }
@@ -2715,11 +2776,9 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             self.quake_visibility(window, false);
         }
         if matches!(event, Event::SessionEnding) {
+            self.stop_forwarding();
             self.save_session();
             self.session_saved = true;
-        }
-        if matches!(event, Event::CloseRequested) && !window.is_fullscreen() && self.dock_spec().is_none() {
-            self.remember_placement(window);
         }
         if let Some(s) = self.windows.get_mut(&window.id()) {
             if matches!(event, Event::Resized { .. }) {
@@ -2796,14 +2855,14 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
 
     fn woken(&mut self, window: &Win<P>) {
         if self.installation_quit {
-            return window.close();
+            return self.close_window(window);
         }
         self.drain_updates();
         if self.restarting {
-            return self.close_for_restart(window);
+            return self.close_window(window);
         }
         self.drain_store();
-        if self.restarting { return self.close_for_restart(window); }
+        if self.restarting { return self.close_window(window); }
         if self.startup_config.as_ref().is_some_and(|(id, _)| *id == window.id()) {
             if let Some((_, config)) = self.startup_config.take() {
                 self.finish_config_start(window, Some(*config));
@@ -2815,7 +2874,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         }
         self.drain_requests(window);
         if self.installation_quit {
-            return window.close();
+            return self.close_window(window);
         }
         self.drain_exits();
         if let Some(s) = self.windows.get_mut(&window.id()) {

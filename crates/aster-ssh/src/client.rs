@@ -145,7 +145,8 @@ pub fn start_with_error_formatter(req: Request, format_error: fn(&str) -> String
 
 pub fn start_with_formatters(req: Request, format_error: fn(&str) -> String, diagnostic: fn(&Diagnostic) -> String) -> Connection {
     let (out_tx, output) = crossbeam_channel::unbounded();
-    let (input, in_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (input, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let (relay, in_rx) = tokio::sync::mpsc::unbounded_channel();
     let (exit_tx, exit) = crossbeam_channel::bounded(1);
     let (files_tx, files) = crossbeam_channel::unbounded();
     let (event_tx, events) = crossbeam_channel::unbounded();
@@ -156,7 +157,21 @@ pub fn start_with_formatters(req: Request, format_error: fn(&str) -> String, dia
     match runtime() {
         Some(rt) => {
             rt.spawn(async move {
-                let code = run(req, console, files_tx).await;
+                let session = run(req, console, files_tx);
+                tokio::pin!(session);
+                let code = loop {
+                    tokio::select! {
+                        result = &mut session => break result,
+                        command = commands.recv() => {
+                            let command = command.unwrap_or(Input::Close);
+                            let closing = matches!(command, Input::Close);
+                            if relay.send(command).is_err() { break session.await; }
+                            if closing {
+                                break tokio::time::timeout(Duration::from_millis(250), session).await.unwrap_or(Some(0));
+                            }
+                        }
+                    }
+                };
                 let _ = exit_tx.send(code);
             });
         }
@@ -192,7 +207,8 @@ struct Incoming {
 }
 
 pub(super) struct Conn {
-    handle: Mutex<Option<Handle<Client>>>,
+    handle: Option<Handle<Client>>,
+    timeout: Duration,
     jump: Option<Arc<Conn>>,
     incoming: Incoming,
     forwards: LiveForwards,
@@ -205,9 +221,8 @@ impl crate::forward::Opener for Tunnel {
         let conn = self.0.clone();
         Box::pin(async move {
             let conn = conn.upgrade().ok_or("the connection is closed")?;
-            let guard = conn.handle.lock().await;
-            let handle = guard.as_ref().ok_or("the connection is closed")?;
-            let channel = handle.channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0).await.map_err(|e| e.to_string())?;
+            let handle = conn.handle.as_ref().ok_or("the connection is closed")?;
+            let channel = conn.request(handle.channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)).await.map_err(|e| e.to_string())?;
             Ok(Box::new(channel.into_stream()) as Box<dyn crate::forward::Stream>)
         })
     }
@@ -241,12 +256,12 @@ fn describe(forward: &crate::forward::Forward) -> String {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        let handle = self.handle.get_mut().take();
+        let handle = self.handle.take();
         let jump = self.jump.take();
         if let Some(rt) = runtime() {
             rt.spawn(async move {
                 if let Some(h) = handle {
-                    let _ = h.disconnect(Disconnect::ByApplication, "", "").await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), h.disconnect(Disconnect::ByApplication, "", "")).await;
                 }
                 drop(jump);
             });
@@ -255,35 +270,36 @@ impl Drop for Conn {
 }
 
 impl Conn {
-    fn new(handle: Handle<Client>, jump: Option<Arc<Self>>, incoming: Incoming, forwards: LiveForwards) -> Arc<Self> {
-        Arc::new(Self { handle: Mutex::new(Some(handle)), jump, incoming, forwards })
+    fn new(handle: Handle<Client>, jump: Option<Arc<Self>>, incoming: Incoming, forwards: LiveForwards, timeout: Duration) -> Arc<Self> {
+        Arc::new(Self { handle: Some(handle), jump, incoming, forwards, timeout })
+    }
+
+    async fn request<T>(&self, future: impl Future<Output = Result<T, russh::Error>>) -> Result<T, russh::Error> {
+        tokio::time::timeout(self.timeout, future).await.map_err(|_| russh::Error::ConnectionTimeout)?
     }
 
     pub(super) async fn request_remote_forward(&self, bind: &str, port: u16, host: &str, host_port: u16) -> Result<u32, String> {
-        let guard = self.handle.lock().await;
-        let handle = guard.as_ref().ok_or("the connection is closed")?;
-        let got = handle.tcpip_forward(bind.to_owned(), u32::from(port)).await.map_err(|e| e.to_string())?;
+        let handle = self.handle.as_ref().ok_or("the connection is closed")?;
+        let got = self.request(handle.tcpip_forward(bind.to_owned(), u32::from(port))).await.map_err(|e| e.to_string())?;
         let bound = if port == 0 { got } else { u32::from(port) };
         self.incoming.tcp.lock().unwrap().insert((bind.into(), bound), (host.into(), host_port));
         Ok(bound)
     }
 
     pub(super) async fn cancel_remote_forward(&self, bind: &str, port: u32) -> Result<(), String> {
-        let guard = self.handle.lock().await;
-        let handle = guard.as_ref().ok_or("the connection is closed")?;
-        handle.cancel_tcpip_forward(bind.to_owned(), port).await.map_err(|e| e.to_string())?;
+        let handle = self.handle.as_ref().ok_or("the connection is closed")?;
+        self.request(handle.cancel_tcpip_forward(bind.to_owned(), port)).await.map_err(|e| e.to_string())?;
         self.incoming.tcp.lock().unwrap().remove(&(bind.into(), port));
         Ok(())
     }
 
     pub(super) async fn open_session(&self) -> Result<russh::Channel<client::Msg>, russh::Error> {
-        let guard = self.handle.lock().await;
-        let handle = guard.as_ref().ok_or(russh::Error::Disconnect)?;
-        handle.channel_open_session().await
+        let handle = self.handle.as_ref().ok_or(russh::Error::Disconnect)?;
+        self.request(handle.channel_open_session()).await
     }
 
-    async fn closed(&self) -> bool {
-        self.handle.lock().await.as_ref().is_none_or(|h| h.is_closed())
+    fn closed(&self) -> bool {
+        self.handle.as_ref().is_none_or(|h| h.is_closed())
     }
 }
 
@@ -343,6 +359,7 @@ async fn connection(dest: Destination, req: &Request, console: &Shared) -> Resul
     if !dest.reuse_session.unwrap_or(req.share) {
         return Ok((fresh(dest).await?, false));
     }
+    dest.checked_proxy_command()?;
     let key = pool_key(&dest, req);
     let gate = {
         let mut pool = pool().lock().map_err(|_| "connection pool is broken")?;
@@ -351,7 +368,7 @@ async fn connection(dest: Destination, req: &Request, console: &Shared) -> Resul
     };
     let _turn = gate.lock().await;
     if let Some(conn) = pooled(&key) {
-        if !conn.closed().await {
+        if !conn.closed() {
             return Ok((conn, true));
         }
     }
@@ -407,7 +424,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
         Err(e) => return Err(e.into()),
     };
     if req.profile.files_only == Some(true) {
-        let files = start_files(channel, replies).await?;
+        let files = start_files(channel, replies, conn.timeout).await?;
         return files_session(&conn, &mut *console.lock().await, files, &dest.host).await;
     }
     let mut forwards = conn.forwards.statuses.clone();
@@ -434,9 +451,10 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     }?;
     let mut code = None;
     let mut greeting = Vec::new();
+    let mut greeted = None;
     let mut sent_input = false;
     let mut refused = false;
-    let mut files: Option<crate::sftp::Files> = None;
+    let mut files: Option<SessionFiles> = None;
     let mut con = console.lock().await;
     let hooks = con.forwards.clone().map(|events| crate::remote_shell::worker(conn.clone(), events));
     let mut clear = req.clear_after_connect;
@@ -459,7 +477,8 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                 Some(ChannelMsg::Success) => ready(&mut con),
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                     ready(&mut con);
-                    let take = data.len().min(1024 - greeting.len());
+                    greeted.get_or_insert_with(std::time::Instant::now);
+                    let take = data.len().min(8192 - greeting.len());
                     greeting.extend_from_slice(&data[..take]);
                     con.write(data.to_vec());
                 }
@@ -494,20 +513,19 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                         }
                     }
                     if let Some(f) = &files {
-                        f.handle(request);
+                        f.0.handle(request);
                     }
                 }
                 Some(Input::Interactive(_) | Input::HostKey(_)) => {}
                 Some(Input::Forward(command)) => { let _ = conn.forwards.commands.send(command); }
                 Some(Input::Close) | None => {
-                    if let Some(files) = &files { files.cancel_all(); }
                     let _ = tx.close().await;
                     return Ok(Some(0));
                 }
             },
         }
     }
-    if refused || !sent_input && files_only_notice(&greeting) {
+    if refused || greeted.is_some_and(|start| start.elapsed() <= Duration::from_secs(5)) && files_only_notice(&greeting, sent_input) {
         let _ = tx.close().await;
         let files = match files {
             Some(files) => files,
@@ -518,29 +536,38 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
         };
         return files_session(&conn, &mut con, files, &dest.host).await;
     }
-    if let Some(files) = &files { files.cancel_all(); }
-    Ok(if persistent || code.is_some() || conn.closed().await { code } else { Some(0) })
+    Ok(if persistent || code.is_some() || conn.closed() { code } else { Some(0) })
 }
 
-fn files_only_notice(greeting: &[u8]) -> bool {
+fn files_only_notice(greeting: &[u8], sent_input: bool) -> bool {
     let lower = String::from_utf8_lossy(greeting).to_ascii_lowercase();
-    lower.lines().map(str::trim).find(|line| !line.is_empty()).is_some_and(|text| {
+    let mut lines = lower.lines().map(str::trim).filter(|line| !line.is_empty());
+    if lines.clone().next_back().is_some_and(|text| text.trim_end_matches('.') == "this service allows sftp connections only") {
+        return true;
+    }
+    !sent_input && lines.next().is_some_and(|text| {
         text.contains("allows sftp connections only") || text.contains("only sftp connections") ||
             text.contains("only allows sftp") || text.starts_with("sftp only") || text.starts_with("sftp-only")
     })
 }
 
-async fn files_session(conn: &Conn, con: &mut Console, files: crate::sftp::Files, host: &str) -> Result<Option<u32>, SessionError> {
+struct SessionFiles(crate::sftp::Files);
+
+impl Drop for SessionFiles {
+    fn drop(&mut self) { self.0.cancel_all(); }
+}
+
+async fn files_session(conn: &Conn, con: &mut Console, files: SessionFiles, host: &str) -> Result<Option<u32>, SessionError> {
     let mut forwards = conn.forwards.statuses.clone();
     if let Some(events) = &con.forwards { let _ = events.send(SshEvent::FilesOnly(host.to_owned())); }
     con.forward_status(forwards.borrow_and_update().clone());
     let mut check = tokio::time::interval(Duration::from_secs(1));
     let code = loop {
         tokio::select! {
-            _ = check.tick() => if conn.closed().await { break None; },
+            _ = check.tick() => if conn.closed() { break None; },
             Ok(()) = forwards.changed() => con.forward_status(forwards.borrow_and_update().clone()),
             input = con.next() => match input {
-                Some(Input::Sftp(request)) => files.handle(request),
+                Some(Input::Sftp(request)) => files.0.handle(request),
                 Some(Input::Forward(command)) => { let _ = conn.forwards.commands.send(command); }
                 Some(Input::Close) | None => break Some(0),
                 Some(Input::RemoteShell(_)) => {
@@ -550,7 +577,6 @@ async fn files_session(conn: &Conn, con: &mut Console, files: crate::sftp::Files
             }
         }
     };
-    files.cancel_all();
     Ok(code)
 }
 
@@ -584,15 +610,18 @@ async fn request_x11(channel: &mut russh::Channel<client::Msg>, grants: &crate::
     }
 }
 
-async fn open_files(conn: &Conn, replies: crossbeam_channel::Sender<crate::sftp::Reply>) -> Result<crate::sftp::Files, String> {
+async fn open_files(conn: &Conn, replies: crossbeam_channel::Sender<crate::sftp::Reply>) -> Result<SessionFiles, String> {
     let channel = conn.open_session().await.map_err(|e| format!("cannot open a file channel: {e}"))?;
-    start_files(channel, replies).await
+    start_files(channel, replies, conn.timeout).await
 }
 
-async fn start_files(channel: russh::Channel<client::Msg>, replies: crossbeam_channel::Sender<crate::sftp::Reply>) -> Result<crate::sftp::Files, String> {
-    channel.request_subsystem(true, "sftp").await.map_err(|e| format!("the server has no SFTP: {e}"))?;
-    let session = russh_sftp::client::SftpSession::new(channel.into_stream()).await.map_err(|e| format!("SFTP failed to start: {e}"))?;
-    Ok(crate::sftp::Files::new(session, replies))
+async fn start_files(channel: russh::Channel<client::Msg>, replies: crossbeam_channel::Sender<crate::sftp::Reply>, timeout: Duration) -> Result<SessionFiles, String> {
+    let open = async {
+        channel.request_subsystem(true, "sftp").await.map_err(|e| format!("the server has no SFTP: {e}"))?;
+        russh_sftp::client::SftpSession::new(channel.into_stream()).await.map_err(|e| format!("SFTP failed to start: {e}"))
+    };
+    let session = tokio::time::timeout(timeout, open).await.map_err(|_| "SFTP startup timed out")??;
+    Ok(SessionFiles(crate::sftp::Files::new(session, replies)))
 }
 
 fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, depth: usize) -> Pin<Box<dyn Future<Output = Result<Arc<Conn>, SessionError>> + Send + 'a>> {
@@ -625,9 +654,10 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, depth: usi
             Some(via)
         } else { None };
         let jump = if let Some(via) = via {
+            via.checked_proxy_command()?;
             let cached = via.reuse_session.unwrap_or(req.share).then(|| pool_key(&via, req)).and_then(|key| pooled(&key));
             Some(match cached {
-                Some(conn) if !conn.closed().await => conn,
+                Some(conn) if !conn.closed() => conn,
                 _ => open(via, req, console, depth + 1).await?,
             })
         } else { None };
@@ -636,12 +666,11 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, depth: usi
         let incoming = handler.incoming.clone();
         let handshake = async {
             let stream: Box<dyn crate::forward::Stream> = if let Some(jump) = &jump {
-                let guard = jump.handle.lock().await;
-                let jump = guard.as_ref().ok_or(russh::Error::Disconnect)?;
+                let jump = jump.handle.as_ref().ok_or(russh::Error::Disconnect)?;
                 let channel = jump.channel_open_direct_tcpip(dest.host.clone(), dest.port as u32, "127.0.0.1", 0).await
                     .map_err(|e| { let message = format!("{}:{} is not reachable through the jump host: {e}", dest.host, dest.port); SessionError::ssh(e, message) })?;
                 Box::new(channel.into_stream())
-            } else if let Some(command) = dest.proxy_command_line() {
+            } else if let Some(command) = dest.checked_proxy_command()? {
                 console.lock().await.note(&format!("Connecting to {} through a proxy command", dest.host));
                 Box::new(proxy_stream(&command, &mut handler)?)
             } else if let Some(proxy @ (SshProxy::Socks { .. } | SshProxy::Http { .. })) = &dest.proxy {
@@ -658,7 +687,7 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, depth: usi
         console.lock().await.finish_interactive();
         auth?;
         let (forwards, mut worker) = ForwardWorker::new();
-        let conn = Conn::new(handle, jump, incoming, forwards);
+        let conn = Conn::new(handle, jump, incoming, forwards, Duration::from_millis(dest.ready_timeout_ms));
         if depth == 0 {
             start_forwards(&conn, &mut worker, &dest, console).await;
         }
@@ -837,13 +866,13 @@ impl client::Handler for Client {
             return Ok(true);
         }
         let fingerprint = key.fingerprint(HashAlg::Sha256);
-        let changed_line = match crate::known_hosts::check(&self.host, self.port, key, &self.known_hosts) {
+        let (changed_line, snapshot) = match crate::known_hosts::check(&self.host, self.port, key, &self.known_hosts) {
             Ok(Known::Trusted) => {
                 self.accepted = Some(key.clone());
                 return Ok(true);
             }
-            Ok(Known::Unknown) => None,
-            Ok(Known::Changed { line }) => Some(line),
+            Ok(Known::Unknown) => (None, None),
+            Ok(Known::Changed { line, snapshot }) => (Some(line), Some(snapshot)),
             Err(e) => {
                 if let Some(Ok(c)) = console.as_ref().map(|c| c.try_lock()) {
                     c.error(&format!("Cannot check the host key of {}: {e}", self.label()));
@@ -893,10 +922,10 @@ impl client::Handler for Client {
             if let Some(dir) = self.known_hosts.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let saved = if changed_line.is_some() {
-                crate::known_hosts::replace(&self.host, self.port, key, &self.known_hosts)
+            let saved = if let Some(snapshot) = snapshot {
+                crate::known_hosts::replace(&self.host, self.port, key, &self.known_hosts, &snapshot)
             } else {
-                russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, &self.known_hosts)
+                crate::known_hosts::learn(&self.host, self.port, key, &self.known_hosts)
             };
             match saved {
                 Ok(()) if changed_line.is_some() => c.note(&format!("Replaced the stored host key of '{}' in the list of known hosts.", self.label())),
@@ -967,6 +996,66 @@ fn allows(methods: &Option<MethodSet>, kind: MethodKind) -> bool {
     methods.as_ref().is_none_or(|m| m.contains(&kind))
 }
 
+async fn interactive_auth(handle: &mut Handle<Client>, dest: &Destination, req: &Request, console: &Shared, methods: &mut Option<MethodSet>) -> Result<bool, SessionError> {
+    let user = dest.user.clone();
+    let mut reply = handle.authenticate_keyboard_interactive_start(user.clone(), None).await?;
+    let mut rounds = 0;
+    let mut remembered: Option<String> = None;
+    loop {
+        match reply {
+            KeyboardInteractiveAuthResponse::Success => {
+                if let Some((store, password)) = req.secrets.as_ref().zip(remembered) {
+                    let key = crate::secrets::password_key(&user, &dest.host, dest.port);
+                    if !store.set(&key, &password) { console.lock().await.warn("Could not save the password."); }
+                }
+                return Ok(true);
+            }
+            KeyboardInteractiveAuthResponse::Failure { remaining_methods, partial_success } => {
+                if partial_success {
+                    console.lock().await.note("Further authentication is required.");
+                } else {
+                    console.lock().await.warn("Keyboard-interactive authentication was not accepted.");
+                }
+                *methods = Some(remaining_methods);
+                break;
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest { name, instructions, prompts } => {
+                rounds += 1;
+                if rounds > 10 {
+                    console.lock().await.warn("Too many keyboard-interactive authentication rounds.");
+                    break;
+                }
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static REQUEST: AtomicU64 = AtomicU64::new(1);
+                let id = REQUEST.fetch_add(1, Ordering::Relaxed);
+                let remember = if req.remember && req.secrets.is_some() {
+                    prompts.iter().position(|p| !p.echo && p.prompt.to_ascii_lowercase().contains("password"))
+                } else { None };
+                let prompts = prompts.into_iter().map(|p| InteractivePrompt { label: p.prompt, echo: p.echo }).collect();
+                let challenge = InteractiveChallenge { id, name, instructions, prompts, remember };
+                let answer = console.lock().await.ask_interactive(challenge).await.ok_or_else(String::new)?;
+                let answers = answer.answers.ok_or_else(String::new)?;
+                if answer.remember {
+                    remembered = remember.and_then(|index| answers.get(index)).filter(|password| !password.is_empty()).cloned();
+                }
+                let mut console = console.lock().await;
+                reply = if console.interactive.is_some() {
+                    tokio::select! {
+                        biased;
+                        () = console.wait_for_close() => return Err(String::new().into()),
+                        result = handle.authenticate_keyboard_interactive_respond(answers) => result?,
+                    }
+                } else {
+                    drop(console);
+                    handle.authenticate_keyboard_interactive_respond(answers).await?
+                };
+            }
+        }
+    }
+    console.lock().await.finish_interactive();
+    Ok(false)
+}
+
 async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Request, console: &Shared) -> Result<(), SessionError> {
     let user = dest.user.clone();
     let rsa = match handle.best_supported_rsa_hash().await {
@@ -985,6 +1074,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
 
     if matches!(dest.auth, SshAuth::Auto | SshAuth::Key) && allows(&methods, MethodKind::PublicKey) {
         for path in &dest.identity_files {
+            if !allows(&methods, MethodKind::PublicKey) { break; }
             if vault_identity(path).is_none() && !path.is_file() {
                 if dest.explicit_identities {
                     console.lock().await.warn(&format!("Identity file {} not accessible.", path.display()));
@@ -1005,73 +1095,19 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
         }
     }
 
-    if matches!(dest.auth, SshAuth::Auto | SshAuth::Interactive) && allows(&methods, MethodKind::KeyboardInteractive) {
-        let mut reply = handle.authenticate_keyboard_interactive_start(user.clone(), None).await?;
-        let mut rounds = 0;
-        let mut remembered: Option<String> = None;
-        loop {
-            match reply {
-                KeyboardInteractiveAuthResponse::Success => {
-                    if let Some((store, password)) = req.secrets.as_ref().zip(remembered) {
-                        let key = crate::secrets::password_key(&user, &dest.host, dest.port);
-                        if !store.set(&key, &password) { console.lock().await.warn("Could not save the password."); }
-                    }
-                    return Ok(());
-                }
-                KeyboardInteractiveAuthResponse::Failure { remaining_methods, partial_success } => {
-                    if partial_success {
-                        console.lock().await.note("Further authentication is required.");
-                    } else {
-                        console.lock().await.warn("Keyboard-interactive authentication was not accepted.");
-                    }
-                    methods = Some(remaining_methods);
-                    break;
-                }
-                KeyboardInteractiveAuthResponse::InfoRequest { name, instructions, prompts } => {
-                    rounds += 1;
-                    if rounds > 10 {
-                        console.lock().await.warn("Too many keyboard-interactive authentication rounds.");
-                        break;
-                    }
-                    use std::sync::atomic::{AtomicU64, Ordering};
-                    static REQUEST: AtomicU64 = AtomicU64::new(1);
-                    let id = REQUEST.fetch_add(1, Ordering::Relaxed);
-                    let remember = if req.remember && req.secrets.is_some() {
-                        prompts.iter().position(|p| !p.echo && p.prompt.to_ascii_lowercase().contains("password"))
-                    } else { None };
-                    let prompts = prompts.into_iter().map(|p| InteractivePrompt { label: p.prompt, echo: p.echo }).collect();
-                    let challenge = InteractiveChallenge { id, name, instructions, prompts, remember };
-                    let answer = console.lock().await.ask_interactive(challenge).await.ok_or_else(String::new)?;
-                    let answers = answer.answers.ok_or_else(String::new)?;
-                    if answer.remember {
-                        remembered = remember.and_then(|index| answers.get(index)).filter(|password| !password.is_empty()).cloned();
-                    }
-                    let mut console = console.lock().await;
-                    reply = if console.interactive.is_some() {
-                        tokio::select! {
-                            biased;
-                            () = console.wait_for_close() => return Err(String::new().into()),
-                            result = handle.authenticate_keyboard_interactive_respond(answers) => result?,
-                        }
-                    } else {
-                        drop(console);
-                        handle.authenticate_keyboard_interactive_respond(answers).await?
-                    };
-                }
-            }
-        }
-        console.lock().await.finish_interactive();
-    }
+    if matches!(dest.auth, SshAuth::Auto | SshAuth::Interactive) && allows(&methods, MethodKind::KeyboardInteractive)
+        && interactive_auth(handle, dest, req, console, &mut methods).await? { return Ok(()); }
 
     if matches!(dest.auth, SshAuth::Auto | SshAuth::Password) && allows(&methods, MethodKind::Password) {
         let key = crate::secrets::password_key(&user, &dest.host, dest.port);
+        let mut accepted = false;
         if let Some(stored) = req.secrets.as_ref().and_then(|s| s.get(&key)) {
             let r = handle.authenticate_password(user.clone(), stored).await?;
             if note(&r, &mut methods) {
                 return Ok(());
             }
             if matches!(r, AuthResult::Failure { partial_success: true, .. }) {
-                console.lock().await.note("Password accepted. Further authentication is required.");
+                accepted = true;
             } else {
                 if let Some(s) = &req.secrets {
                     s.delete(&key);
@@ -1080,6 +1116,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
             }
         }
         for attempt in 0..3 {
+            if accepted || !allows(&methods, MethodKind::Password) { break; }
             let mut c = console.lock().await;
             if attempt > 0 {
                 c.warn(&(c.diagnostic)(&Diagnostic::Retry));
@@ -1091,6 +1128,12 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
                 offer_to_save(req, console, &format!("the password for {user}@{}", dest.host), |s| s.set(&key, &password)).await;
                 return Ok(());
             }
+            accepted = matches!(r, AuthResult::Failure { partial_success: true, .. });
+        }
+        if accepted {
+            console.lock().await.note("Password accepted. Further authentication is required.");
+            if dest.auth == SshAuth::Auto && allows(&methods, MethodKind::KeyboardInteractive)
+                && interactive_auth(handle, dest, req, console, &mut methods).await? { return Ok(()); }
         }
     }
     if handle.is_closed() { return Err(russh::Error::Disconnect.into()); }
@@ -1278,7 +1321,9 @@ async fn try_agent<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(handle: &
                 } else {
                     console.lock().await.warn(&format!("The server rejected agent key {fingerprint}."));
                 }
+                let another = remaining_methods.contains(&MethodKind::PublicKey);
                 last = Some(AuthResult::Failure { remaining_methods, partial_success });
+                if !another { break; }
             }
             Err(error) => console.lock().await.warn(&format!("Cannot use agent key {fingerprint}: {error}")),
         }

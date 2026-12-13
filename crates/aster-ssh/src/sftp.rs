@@ -81,25 +81,61 @@ pub fn file_name(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
 }
 
+pub(super) fn remote_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\']) && !name.chars().any(char::is_control)
+}
+
+fn device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
+    let port = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
+        || port.is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
+}
+
 pub fn local_name(remote: &str) -> String {
     let name: String = file_name(remote).chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
     let name = name.trim_end_matches(['.', ' ']).to_owned();
     if name.is_empty() {
         "download".into()
+    } else if device_name(&name) {
+        format!("_{name}")
     } else {
         name
     }
 }
 
-pub fn unique(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if first.symlink_metadata().is_err() {
-        return first;
+pub(super) const NAME_ATTEMPTS: u64 = 4096;
+
+pub(super) fn cancelled(cancel: &Notify) -> bool {
+    let mut pending = std::pin::pin!(cancel.notified());
+    if pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending() { return false; }
+    cancel.notify_one();
+    true
+}
+
+pub fn unique(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    reserve_name(dir, name, false, None)
+}
+
+pub(super) fn reserve_name(dir: &Path, name: &str, directory: bool, cancel: Option<&Notify>) -> std::io::Result<PathBuf> {
+    let safe = local_name(name);
+    for index in 0..NAME_ATTEMPTS {
+        if cancel.is_some_and(cancelled) { return Err(std::io::ErrorKind::Interrupted.into()); }
+        let candidate = dir.join(numbered_name(&safe, index));
+        if directory {
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        match candidate.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => return Err(error),
+        }
     }
-    (1..)
-        .map(|n| dir.join(numbered_name(name, n)))
-        .find(|p| p.symlink_metadata().is_err())
-        .unwrap_or(first)
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 pub(super) fn numbered_name(name: &str, index: u64) -> String {
@@ -232,7 +268,7 @@ impl Files {
         let wanted = if path.is_empty() || path == "~" { "." } else { path };
         let path = self.session.canonicalize(wanted).await.map_err(|e| e.to_string())?;
         let mut entries: Vec<Entry> = self.session.read_dir(path.clone()).await.map_err(|e| e.to_string())?
-            .filter(|e| !matches!(e.file_name().as_str(), "." | ".."))
+            .filter(|e| remote_component(&e.file_name()))
             .map(|e| entry(e.file_name(), &e.metadata())).collect();
         sort(&mut entries);
         Ok(Reply::Listing { id, path, entries })
@@ -382,7 +418,7 @@ impl Files {
                     3
                 }
             };
-            match self.put(&local, &destination).await {
+            match self.put(&local, &destination, cancel).await {
                 Ok(atomic) => {
                     observed = Some(now);
                     retries_left = None;
@@ -390,6 +426,7 @@ impl Files {
                     let _ = self.replies.send(Reply::Saved { id, remote: remote.to_owned(), atomic });
                 }
                 Err(error) => {
+                    if cancelled(cancel) { return Err("cancelled".into()); }
                     if error.risk == SaveRisk::Incomplete { observed = None; }
                     retries_left = Some(if error.risk == SaveRisk::Unchanged { 0 } else { retries });
                     report_error(&mut last_error, error.message);
@@ -398,10 +435,10 @@ impl Files {
         }
     }
 
-    async fn put(&self, local: &Path, remote: &str) -> Result<bool, SaveError> {
+    async fn put(&self, local: &Path, remote: &str, cancel: &Notify) -> Result<bool, SaveError> {
         let _reservation = self.reserve_write(remote).ok_or_else(|| SaveError { message: format!("{remote}: upload in progress"), risk: SaveRisk::Busy })?;
         let mut source = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
-        crate::sftp_publish::publish(&self.session, remote, async |target| {
+        crate::sftp_publish::publish(&self.session, remote, cancel, async |target| {
             tokio::io::copy(&mut source, target).await.map(|_| ()).map_err(|e| format!("{remote}: {e}"))
         }).await
     }
@@ -412,7 +449,8 @@ impl Files {
         let total = meta.size.unwrap_or(0);
         let mut source = until_cancelled(cancel, async { self.session.open(remote).await.map_err(|e| e.to_string()) }).await?;
         use crate::download_target::{Destination, Target};
-        let (target, file) = match Target::reserve(dir, &local_name(remote), choice).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let (target, file) = match Target::reserve_with(dir, &local_name(remote), choice, Some(cancel))
+            .map_err(|e| if cancelled(cancel) { "cancelled".into() } else { format!("{}: {e}", dir.display()) })? {
             Destination::Collision { local, replaceable } => return Ok(Reply::Collision { id, local, replaceable }),
             Destination::File(target, file) => (target, file),
         };
@@ -429,7 +467,8 @@ impl Files {
         if !meta.is_file() && !meta.is_dir() {
             return Err(format!("{name} is not a regular file"));
         }
-        for index in 0.. {
+        for index in 0..NAME_ATTEMPTS {
+            if cancelled(cancel) { return Err("cancelled".into()); }
             let remote = join(dir, &numbered_name(&name, index));
             let Some(reservation) = self.reserve_write(&remote) else {
                 if choice == Collision::KeepBoth { continue; }
@@ -454,7 +493,7 @@ impl Files {
                         return Ok(Reply::UploadCollision { id, remote: remote.clone(), replaceable });
                     }
                     let mut source = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
-                    crate::sftp_publish::publish(&self.session, &remote, async |target| {
+                    crate::sftp_publish::publish(&self.session, &remote, cancel, async |target| {
                         until_cancelled(cancel, self.copy(id, &mut source, target, meta.len())).await
                     }).await.map_err(|error| error.message)?;
                 }
@@ -462,7 +501,7 @@ impl Files {
             drop(reservation);
             return Ok(Reply::Uploaded { id, remote });
         }
-        unreachable!()
+        Err("too many upload name collisions".into())
     }
 
     async fn upload_new_file(&self, id: u64, local: &Path, remote: &str, mut target: SftpFile, total: u64, cancel: &Notify) -> Result<(), String> {

@@ -60,3 +60,10 @@ fn update_must_be_newer_and_match_the_index() {
     assert!(package.check_version(None, Some(("other", "1.2"))).is_err());
     assert!(package.check_version(None, Some(("hello", "1.3"))).is_err());
 }
+
+#[test]
+fn rejects_excessive_path_depth_before_copying_prefixes() {
+    let path = format!("{}f", "a/".repeat(128));
+    let bytes = zip(&[(MANIFEST, MANIFEST_TEXT), ("bin/hello", "ok"), (&path, "")]);
+    assert!(matches!(Package::read(&bytes), Err(Error::Entries)));
+}

@@ -44,6 +44,10 @@ pub struct Ready {
 }
 
 impl Ready {
+    pub fn claim(&self, spawns: &mut LocalSpawns, owner: WindowId) -> Option<Pending> {
+        spawns.take_matching((owner, self.key.1), &self.cancelled)
+    }
+
     pub fn take(&mut self) -> Result<Spawned, PlatformError> {
         self.result.take().expect("local spawn result")
     }
@@ -279,6 +283,11 @@ impl LocalSpawns {
 
     pub fn move_pending(&mut self, from: Key, to: Key) {
         if let Some(pending) = self.pending.remove(&from) { self.pending.insert(to, pending); }
+    }
+
+    fn take_matching(&mut self, key: Key, marker: &Arc<AtomicU8>) -> Option<Pending> {
+        if !Arc::ptr_eq(&self.pending.get(&key)?.cancelled, marker) { return None; }
+        self.take_pending(key)
     }
 
     pub fn take_pending(&mut self, key: Key) -> Option<Pending> {

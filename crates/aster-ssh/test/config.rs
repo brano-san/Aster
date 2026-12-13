@@ -249,3 +249,25 @@ fn only_the_first_matching_setenv_line_applies_including_term_only_lines() {
     assert_eq!(two.term.as_deref(), Some("custom"));
     assert!(two.set_env.is_empty());
 }
+
+#[test]
+fn include_cycles_are_skipped_only_on_the_active_path() {
+    let calls = std::cell::Cell::new(0);
+    let entries = parse("Include loop loop\nHost end", Path::new("/ssh"), Path::new("/home/u"), &|_| {
+        calls.set(calls.get() + 1);
+        (calls.get() < 5).then(|| "Include loop loop".into())
+    });
+    assert_eq!(calls.get(), 2);
+    assert_eq!(aliases(&entries), ["end"]);
+}
+
+#[test]
+fn include_budget_is_shared_across_branches() {
+    let calls = std::cell::Cell::new(0);
+    let entries = parse(&format!("Include {}\nHost end", "branch ".repeat(600)), Path::new("/ssh"), Path::new("/home/u"), &|path| {
+        calls.set(calls.get() + 1);
+        path.ends_with("branch").then(|| "Include leaf".into())
+    });
+    assert_eq!(calls.get(), 1024);
+    assert_eq!(aliases(&entries), ["end"]);
+}

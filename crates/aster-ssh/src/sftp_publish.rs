@@ -1,4 +1,4 @@
-use crate::sftp::{file_is_missing, file_name, join, parent};
+use crate::sftp::{cancelled, file_is_missing, file_name, join, parent};
 use russh_sftp::client::{error::Error, fs::File, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::AsyncWriteExt;
@@ -38,7 +38,7 @@ fn ensure_writable(remote: &str, attrs: &FileAttributes) -> Result<(), String> {
     Ok(())
 }
 
-async fn install(session: &SftpSession, temp: &str, remote: &str, original: Option<&FileAttributes>) -> Result<bool, String> {
+async fn install(session: &SftpSession, cancel: &tokio::sync::Notify, temp: &str, remote: &str, original: Option<&FileAttributes>) -> Result<bool, String> {
     let old = metadata(session, remote).await?;
     if old.is_some() != original.is_some() || old.as_ref().and_then(|a| a.uid) != original.and_then(|a| a.uid) {
         return Err(format!("{remote}: target changed during upload"));
@@ -56,7 +56,11 @@ async fn install(session: &SftpSession, temp: &str, remote: &str, original: Opti
         Err(Error::Status(s)) if old.is_some() && matches!(s.status_code, StatusCode::Failure | StatusCode::PermissionDenied) => {}
         Err(e) => return Err(format!("{temp} -> {remote}: {e}")),
     }
+    let mut attempts = 0;
     let backup = loop {
+        if cancelled(cancel) { return Err("cancelled".into()); }
+        attempts += 1;
+        if attempts > 32 { return Err("too many backup name collisions".into()); }
         let candidate = random_sibling(remote, "backup")?;
         if metadata(session, &candidate).await?.is_none() { break candidate; }
     };
@@ -91,11 +95,15 @@ async fn in_place(session: &SftpSession, remote: &str, write: impl AsyncFnOnce(&
     Ok(false)
 }
 
-pub(super) async fn publish(session: &SftpSession, remote: &str, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, SaveError> {
+pub(super) async fn publish(session: &SftpSession, remote: &str, cancel: &tokio::sync::Notify, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, SaveError> {
     let old = metadata(session, remote).await?;
     if let Some(attrs) = &old { ensure_writable(remote, attrs)?; }
     let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    let mut attempts = 0;
     let (temp, file) = loop {
+        if cancelled(cancel) { return Err("cancelled".to_owned().into()); }
+        attempts += 1;
+        if attempts > 32 { return Err("too many temporary name collisions".to_owned().into()); }
         let path = random_sibling(remote, "upload")?;
         let mut attrs = FileAttributes::empty();
         attrs.permissions = Some(if old.is_some() { 0o600 } else { 0o666 });
@@ -118,7 +126,7 @@ pub(super) async fn publish(session: &SftpSession, remote: &str, write: impl Asy
             }
         }
         write_and_close(file, &temp, write).await?;
-        let atomic = install(session, &temp, remote, old.as_ref()).await?;
+        let atomic = install(session, cancel, &temp, remote, old.as_ref()).await?;
         installed = true;
         Ok(atomic)
     }.await;

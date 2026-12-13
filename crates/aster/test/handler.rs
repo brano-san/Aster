@@ -81,3 +81,15 @@ fn queued_launch_from_tray_has_no_extra_default_tab() {
     assert!(app.open_named_profile("Build"));
     assert_eq!(app.tab_count(), 1);
 }
+
+#[test]
+fn internal_close_records_primary_geometry_before_closing() {
+    let mut app = App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}));
+    app.run(aster_core::keymap::Action::CloseWindow);
+    assert!(app.take_effects().iter().any(|effect| matches!(effect, Effect::Close)));
+    for (primary, fullscreen, docked, expected) in [(true, false, false, true), (true, true, false, false), (true, false, true, false), (false, false, false, false)] {
+        let saved = std::cell::Cell::new(None);
+        let placement = aster_platform::Placement { x: 150, y: 120, width: 1100, height: 700, maximized: false };
+        close_with_placement(primary, fullscreen, docked, || saved.set(Some(placement)), || assert_eq!(saved.get(), expected.then_some(placement)));
+    }
+}

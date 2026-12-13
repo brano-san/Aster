@@ -87,3 +87,11 @@ fn error_formatter_only_receives_service_errors_and_warnings() {
     console.write(b"server output".to_vec());
     assert_eq!(shown(&out), "\x1b[2mnote\x1b[0m\r\n\x1b[33mtranslated warning\x1b[0m\r\n\x1b[31mtranslated failure\x1b[0m\r\n\x1b[31mtranslated second line\x1b[0m\r\nserver output");
 }
+
+#[test]
+fn cancelling_a_hidden_answer_in_one_block_never_echoes_it() {
+    let (mut c, out, tx) = console();
+    tx.send(Input::Data(b"test-value\x03".to_vec())).unwrap();
+    assert_eq!(block(c.ask("? ", false)), None);
+    assert_eq!(shown(&out), "? ^C\r\n");
+}

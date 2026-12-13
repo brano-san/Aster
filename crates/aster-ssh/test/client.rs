@@ -925,7 +925,81 @@ fn files_only_and_refused_shell_sessions_list_files_until_closed() {
 
 #[test]
 fn files_only_notice_ignores_shell_output_after_the_greeting() {
-    assert!(files_only_notice(b"\r\nOnly SFTP connections are allowed.\n"));
-    assert!(!files_only_notice(b"welcome\nSFTP only\n"));
-    assert!(!files_only_notice(b"notes on an SFTP-only account"));
+    assert!(files_only_notice(b"\r\nOnly SFTP connections are allowed.\n", false));
+    assert!(!files_only_notice(b"welcome\nSFTP only\n", false));
+    assert!(!files_only_notice(b"notes on an SFTP-only account", false));
+}
+
+#[test]
+fn files_only_notice_accepts_a_banner_before_the_explicit_refusal() {
+    assert!(files_only_notice(b"This service allows sftp connections only.\r\n", true));
+    assert!(files_only_notice(b"Welcome\r\nThis service allows sftp connections only.\r\n", false));
+    assert!(!files_only_notice(b"Welcome\r\n$ echo This service allows sftp connections only.\r\n", false));
+}
+
+#[test]
+fn accepted_key_stops_key_attempts_when_only_password_remains() {
+    let (port, seen) = serve();
+    seen.key_then_password.store(true, std::sync::atomic::Ordering::Relaxed);
+    let dir = temp_ssh_dir();
+    std::fs::write(dir.join("one"), CLIENT_KEY).unwrap();
+    std::fs::write(dir.join("unused"), "unused").unwrap();
+    let mut req = request(format!("ann@127.0.0.1:{port}"), dir.clone());
+    req.profile.identity_files = Some(vec![dir.join("one").display().to_string(), dir.join("unused").display().to_string()]);
+    req.verify_host_keys = false;
+    req.use_agent = false;
+    let mut pane = Pane { conn: start(req), seen: String::new() };
+    pane.wait_for("Enter passphrase for key");
+    pane.send("pw\r");
+    pane.wait_for("password: ");
+    assert!(!pane.seen.contains("unused"));
+    pane.send("secret\r");
+    pane.wait_for("welcome");
+    pane.send("exit\r");
+    assert_eq!(pane.exit(), 7);
+}
+
+#[test]
+fn password_partial_success_continues_with_the_next_factor() {
+    let (port, seen) = serve();
+    seen.password_then_interactive.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+    req.verify_host_keys = false;
+    req.use_agent = false;
+    let mut pane = Pane { conn: start(req), seen: String::new() };
+    pane.wait_for("password: ");
+    pane.send("secret\r");
+    pane.wait_for("Account label");
+    assert_eq!(pane.seen.matches("password: ").count(), 1);
+    pane.conn.input.send(Input::Close).unwrap();
+    pane.exit();
+}
+
+#[test]
+fn close_interrupts_unanswered_handshake() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let pane = connect_to(listener.local_addr().unwrap().port(), temp_ssh_dir());
+    let (_peer, _) = listener.accept().unwrap();
+    pane.conn.input.send(Input::Close).unwrap();
+    assert_eq!(pane.conn.exit.recv_timeout(Duration::from_secs(2)), Ok(Some(0)));
+}
+
+#[test]
+fn unanswered_channel_does_not_block_another_tab() {
+    let (port, seen) = serve();
+    let dir = temp_ssh_dir();
+    let mut first = shared(port, dir.clone());
+    first.wait_for("(yes/no)? ");
+    first.send("yes\r");
+    first.wait_for("password: ");
+    first.send("secret\r");
+    first.wait_for("welcome");
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    *seen.hold_open.lock().unwrap() = Some(tx);
+    let stalled = shared(port, dir.clone());
+    let _reply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut third = shared(port, dir);
+    third.wait_for("welcome");
+    stalled.conn.input.send(Input::Close).unwrap();
+    assert_eq!(stalled.conn.exit.recv_timeout(Duration::from_secs(2)), Ok(Some(0)));
 }

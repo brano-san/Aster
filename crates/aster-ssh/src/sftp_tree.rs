@@ -1,7 +1,7 @@
 use russh_sftp::client::SftpSession;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use crate::sftp::{exclusive_upload, file_is_missing, join, local_name, unique, until_cancelled, upload_create_error};
+use crate::sftp::{exclusive_upload, file_is_missing, join, local_name, reserve_name, until_cancelled, upload_create_error};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
@@ -20,17 +20,38 @@ impl<F: FnMut(u64, u64) + Send> Progress for F {
     fn advance(&mut self, done: u64, total: u64) { self(done, total); }
 }
 
+#[derive(Default)]
+struct TreeBudget {
+    count: usize,
+    bytes: usize,
+}
+
+impl TreeBudget {
+    fn include(&mut self, depth: usize, length: usize) -> Result<(), String> {
+        self.count += 1;
+        self.bytes = self.bytes.saturating_add(length);
+        if depth > 64 || self.count > 100_000 || self.bytes > 32 * 1024 * 1024 {
+            return Err("file tree limit exceeded".into());
+        }
+        Ok(())
+    }
+}
+
 async fn remote_tree(s: &SftpSession, path: &str) -> Result<Vec<(String, russh_sftp::client::fs::Metadata)>, String> {
-    let mut pending = vec![path.to_owned()];
+    let mut pending = vec![(path.to_owned(), 0)];
+    let mut budget = TreeBudget::default();
+    budget.include(0, path.len())?;
     let mut entries = Vec::new();
-    while let Some(path) = pending.pop() {
+    while let Some((path, depth)) = pending.pop() {
         let meta = s.symlink_metadata(&path).await.map_err(|e| format!("{path}: {e}"))?;
         if meta.is_dir() && !meta.is_symlink() {
             for entry in s.read_dir(&path).await.map_err(|e| format!("{path}: {e}"))? {
                 let name = entry.file_name();
                 if name == "." || name == ".." { continue; }
-                if name.is_empty() || name.contains('/') || name.contains('\\') { return Err(format!("{path}: invalid entry name {name:?}")); }
-                pending.push(join(&path, &name));
+                if !crate::sftp::remote_component(&name) { return Err(format!("{path}: invalid entry name {name:?}")); }
+                let child = join(&path, &name);
+                budget.include(depth + 1, child.len())?;
+                pending.push((child, depth + 1));
             }
         }
         entries.push((path, meta));
@@ -39,13 +60,17 @@ async fn remote_tree(s: &SftpSession, path: &str) -> Result<Vec<(String, russh_s
 }
 
 fn local_tree(path: &Path) -> Result<Vec<(PathBuf, std::fs::Metadata)>, String> {
-    let mut pending = vec![path.to_owned()];
+    let mut pending = vec![(path.to_owned(), 0)];
+    let mut budget = TreeBudget::default();
+    budget.include(0, path.as_os_str().len())?;
     let mut entries = Vec::new();
-    while let Some(path) = pending.pop() {
+    while let Some((path, depth)) = pending.pop() {
         let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if meta.is_dir() && !meta.is_symlink() {
             for entry in std::fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))? {
-                pending.push(entry.map_err(|e| format!("{}: {e}", path.display()))?.path());
+                let child = entry.map_err(|e| format!("{}: {e}", path.display()))?.path();
+                budget.include(depth + 1, child.as_os_str().len())?;
+                pending.push((child, depth + 1));
             }
         }
         entries.push((path, meta));
@@ -54,19 +79,23 @@ fn local_tree(path: &Path) -> Result<Vec<(PathBuf, std::fs::Metadata)>, String> 
 }
 
 pub async fn size(s: &SftpSession, path: &str) -> Result<Size, String> {
+    Ok(remote_size(&remote_tree(s, path).await?))
+}
+
+fn remote_size(entries: &[(String, russh_sftp::client::fs::Metadata)]) -> Size {
     let mut result = Size::default();
-    for (_, meta) in remote_tree(s, path).await? {
+    for (_, meta) in entries {
         if meta.is_symlink() { continue; }
-        if meta.is_dir() { result.dirs += 1; } else if meta.is_regular() { result.files += 1; result.bytes += meta.size.unwrap_or(0); }
+        if meta.is_dir() { result.dirs += 1; } else if meta.is_regular() { result.files += 1; result.bytes = result.bytes.saturating_add(meta.size.unwrap_or(0)); }
     }
-    Ok(result)
+    result
 }
 
 pub async fn local_size(path: &Path) -> Result<Size, String> {
     let mut result = Size::default();
     for (_, meta) in local_tree(path)? {
         if meta.is_symlink() { continue; }
-        if meta.is_dir() { result.dirs += 1; } else if meta.is_file() { result.files += 1; result.bytes += meta.len(); }
+        if meta.is_dir() { result.dirs += 1; } else if meta.is_file() { result.files += 1; result.bytes = result.bytes.saturating_add(meta.len()); }
     }
     Ok(result)
 }
@@ -80,7 +109,7 @@ pub async fn remove(s: &SftpSession, path: &str) -> Result<Size, String> {
         } else {
             s.remove_file(&path).await.map_err(|e| format!("{path}: {e}"))?;
             result.files += 1;
-            if !meta.is_symlink() { result.bytes += meta.size.unwrap_or(0); }
+            if !meta.is_symlink() { result.bytes = result.bytes.saturating_add(meta.size.unwrap_or(0)); }
         }
     }
     Ok(result)
@@ -107,7 +136,7 @@ async fn copy<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>
         let n = from.read(&mut buf).await?;
         if n == 0 { break; }
         to.write_all(&buf[..n]).await?;
-        *done += n as u64;
+        *done = done.saturating_add(n as u64);
         progress.advance(*done, total);
     }
     to.shutdown().await
@@ -122,20 +151,15 @@ async fn cancellable<T>(cancel: Option<&Notify>, task: impl Future<Output = Resu
 }
 
 pub(super) async fn download_with_cancel(s: &SftpSession, remote: &str, into: &Path, progress: &mut dyn Progress, cancel: Option<&Notify>) -> Result<PathBuf, String> {
-    let total = cancellable(cancel, size(s, remote)).await?.bytes;
     let entries = cancellable(cancel, remote_tree(s, remote)).await?;
+    let total = remote_size(&entries).bytes;
     std::fs::create_dir_all(into).map_err(|e| format!("{}: {e}", into.display()))?;
     let name = local_name(remote);
+    if entries.first().is_some_and(|(_, meta)| meta.is_symlink()) { return Err(format!("{remote:?}: symbolic link")); }
     let directory = entries.first().is_some_and(|(_, meta)| meta.is_dir() && !meta.is_symlink());
-    let root = loop {
-        let candidate = unique(into, &name);
-        if !directory { break candidate; }
-        match std::fs::create_dir(&candidate) {
-            Ok(()) => break candidate,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("{}: {error}", candidate.display())),
-        }
-    };
+    let root = reserve_name(into, &name, directory, cancel).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::Interrupted { "cancelled".to_owned() } else { format!("{}: {error}", into.display()) }
+    })?;
     let mut created = Vec::new();
     if directory { created.push((root.clone(), true)); }
     let result = async {
@@ -146,7 +170,7 @@ pub(super) async fn download_with_cancel(s: &SftpSession, remote: &str, into: &P
             let relative = if path == remote { "" } else if remote == "." || remote.is_empty() { &path } else {
                 path.strip_prefix(remote.trim_end_matches('/')).ok_or_else(|| format!("{path}: outside requested tree"))?.trim_start_matches('/')
             };
-            if relative.split('/').any(|p| p == ".." || p.contains('\\') || p.contains(':')) { return Err(format!("{path}: invalid name")); }
+            if !relative.is_empty() && relative.split('/').any(|part| local_name(part) != part) { return Err(format!("{path:?}: invalid name")); }
             let local = if relative.is_empty() { root.clone() } else { root.join(relative) };
             if meta.is_dir() {
                 if relative.is_empty() && directory { continue; }
@@ -203,7 +227,7 @@ async fn upload_tree(s: &SftpSession, local: &Path, root: &str, progress: &mut d
     if reserved { created.push((root.to_owned(), true)); }
     let result = async {
         let entries = local_tree(local)?;
-        let total = entries.iter().filter(|(_, meta)| meta.is_file()).map(|(_, meta)| meta.len()).sum();
+        let total = entries.iter().filter(|(_, meta)| meta.is_file()).map(|(_, meta)| meta.len()).fold(0, u64::saturating_add);
         let mut done = 0;
         for (path, meta) in entries {
             if meta.is_symlink() { continue; }

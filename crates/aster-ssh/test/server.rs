@@ -17,7 +17,10 @@ pub const CLIENT_PUB: &str = include_str!("keys/client.pub");
 
 #[derive(Clone, Default)]
 pub struct Seen {
+    pub hold_open: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<server::ChannelOpenHandle>>>>,
     pub sizes: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+    pub password_then_interactive: Arc<std::sync::atomic::AtomicBool>,
+    pub key_then_password: Arc<std::sync::atomic::AtomicBool>,
     pub refuse_shell: Arc<std::sync::atomic::AtomicBool>,
     pub terms: Arc<std::sync::Mutex<Vec<String>>>,
     pub tunnels: Arc<std::sync::Mutex<Vec<String>>>,
@@ -43,7 +46,14 @@ impl server::Handler for Server {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        Ok(if user == "ann" && password == "secret" { Auth::Accept } else { Auth::reject() })
+        let correct = user == "ann" && password == "secret";
+        if correct && self.seen.password_then_interactive.load(Ordering::Relaxed) {
+            self.interactive = Some(0);
+            return Ok(Auth::Reject { proceed_with_methods: Some(russh::MethodSet::from(&[russh::MethodKind::KeyboardInteractive][..])), partial_success: true });
+        }
+        Ok(if correct { Auth::Accept } else {
+            Auth::Reject { proceed_with_methods: Some(russh::MethodSet::from(&[russh::MethodKind::Password][..])), partial_success: false }
+        })
     }
 
     async fn auth_keyboard_interactive<'a>(&'a mut self, user: &str, _: &str, response: Option<server::Response<'a>>) -> Result<Auth, Self::Error> {
@@ -65,12 +75,19 @@ impl server::Handler for Server {
     }
 
     async fn auth_publickey(&mut self, user: &str, key: server::VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        if user == "ann" && key.public_key.key_data() == self.client_key.key_data() && self.seen.key_then_password.load(Ordering::Relaxed) {
+            return Ok(Auth::Reject { proceed_with_methods: Some(russh::MethodSet::from(&[russh::MethodKind::Password][..])), partial_success: true });
+        }
         Ok(if user == "ann" && key.public_key.key_data() == self.client_key.key_data() { Auth::Accept } else { Auth::reject() })
     }
 
     async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: server::ChannelOpenHandle, _session: &mut Session) -> Result<(), Self::Error> {
         self.sessions.push(channel.id());
         self.channels.insert(channel.id(), channel);
+        if let Some(wait) = self.seen.hold_open.lock().unwrap().take() {
+            let _ = wait.send(reply);
+            return Ok(());
+        }
         reply.accept().await;
         Ok(())
     }
@@ -168,6 +185,8 @@ impl server::Handler for Server {
 
     async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
         if self.seen.refuse_shell.load(Ordering::Relaxed) {
+            session.channel_success(channel)?;
+            session.data(channel, &b"Welcome\r\n"[..])?;
             session.data(channel, &b"This service allows sftp "[..])?;
             session.data(channel, &b"connections only.\r\n"[..])?;
             session.exit_status_request(channel, 1)?;
@@ -336,13 +355,27 @@ impl Fs {
         Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, publish_fault: None, fail_writes: None }
     }
 
-    fn local(&self, path: &str) -> PathBuf {
-        let clean = path.trim_start_matches('/');
-        if clean.is_empty() || clean == "." {
-            self.root.clone()
-        } else {
-            self.root.join(clean)
+    fn local(&self, path: &str) -> Result<PathBuf, russh_sftp::protocol::StatusCode> {
+        self.checked(path, false)
+    }
+
+    pub(crate) fn checked(&self, path: &str, allow_leaf_link: bool) -> Result<PathBuf, russh_sftp::protocol::StatusCode> {
+        use russh_sftp::protocol::StatusCode::PermissionDenied;
+        let mut local = self.root.clone();
+        let mut parts = path.split('/').filter(|s| !matches!(*s, "" | ".")).peekable();
+        while let Some(part) = parts.next() {
+            if crate::sftp::local_name(part) != part { return Err(PermissionDenied); }
+            local.push(part);
+            if allow_leaf_link && parts.peek().is_none() { break; }
+            match local.symlink_metadata() {
+                Ok(meta) if meta.is_symlink() => return Err(PermissionDenied),
+                #[cfg(windows)]
+                Ok(meta) if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 => return Err(PermissionDenied),
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(code(error)),
+                _ => {}
+            }
         }
+        Ok(local)
     }
 
     fn handle(&mut self) -> String {
@@ -378,7 +411,7 @@ impl russh_sftp::server::Handler for Fs {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Some(mode) = attrs.permissions { std::fs::set_permissions(self.local(&path), std::fs::Permissions::from_mode(mode)).map_err(code)?; }
+            if let Some(mode) = attrs.permissions { std::fs::set_permissions(self.local(&path)?, std::fs::Permissions::from_mode(mode)).map_err(code)?; }
         }
         #[cfg(not(unix))]
         let _ = (path, attrs);
@@ -390,12 +423,13 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Name, Self::Error> {
+        self.local(&path)?;
         let path = if path == "." || path.is_empty() { "/".to_owned() } else { path };
         Ok(russh_sftp::protocol::Name { id, files: vec![russh_sftp::protocol::File::dummy(path)] })
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Handle, Self::Error> {
-        let local = self.local(&path);
+        let local = self.local(&path)?;
         if !local.is_dir() {
             return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
         }
@@ -412,7 +446,7 @@ impl russh_sftp::server::Handler for Fs {
         *done = true;
         let path = handle.split_once('\n').map(|(_, p)| p.to_owned()).unwrap_or_default();
         let mut files = Vec::new();
-        for e in std::fs::read_dir(self.local(&path)).map_err(code)?.flatten() {
+        for e in std::fs::read_dir(self.local(&path)?).map_err(code)?.flatten() {
             let meta = e.metadata().map_err(code)?;
             files.push(russh_sftp::protocol::File::new(e.file_name().to_string_lossy().into_owned(), attrs(&meta)));
         }
@@ -425,7 +459,7 @@ impl russh_sftp::server::Handler for Fs {
             if self.publish_fault == Some(PublishFault::NewMode) && _a.permissions != Some(0o666) { return Err(Self::Error::Failure); }
         }
         let options: std::fs::OpenOptions = pflags.into();
-        let file = options.open(self.local(&filename)).map_err(code)?;
+        let file = options.open(self.local(&filename)?).map_err(code)?;
         let handle = format!("f{}", self.handle());
         self.files.insert(handle.clone(), file);
         Ok(russh_sftp::protocol::Handle { id, handle })
@@ -435,6 +469,7 @@ impl russh_sftp::server::Handler for Fs {
         use std::io::{Read, Seek, SeekFrom};
         let file = self.files.get_mut(&handle).ok_or(russh_sftp::protocol::StatusCode::Failure)?;
         file.seek(SeekFrom::Start(offset)).map_err(code)?;
+        if len > 1024 * 1024 { return Err(Self::Error::Failure); }
         let mut data = vec![0u8; len as usize];
         let n = file.read(&mut data).map_err(code)?;
         if n == 0 {
@@ -463,7 +498,7 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
-        let meta = std::fs::metadata(self.local(&path)).map_err(code)?;
+        let meta = std::fs::metadata(self.local(&path)?).map_err(code)?;
         let mut attrs = attrs(&meta);
         if path == "/conf" && self.publish_fault == Some(PublishFault::ReadOnly) { attrs.permissions = Some(0o100444); }
         if self.publish_fault == Some(PublishFault::ForeignOwner) {
@@ -478,26 +513,26 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn mkdir(&mut self, id: u32, path: String, _a: russh_sftp::protocol::FileAttributes) -> Result<russh_sftp::protocol::Status, Self::Error> {
-        std::fs::create_dir(self.local(&path)).map_err(code)?;
+        std::fs::create_dir(self.local(&path)?).map_err(code)?;
         Ok(status(id))
     }
 
     async fn rmdir(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
-        std::fs::remove_dir(self.local(&path)).map_err(code)?;
+        std::fs::remove_dir(self.local(&path)?).map_err(code)?;
         Ok(status(id))
     }
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
         if filename.contains(".aster-backup-") && self.publish_fault == Some(PublishFault::Cleanup) { return Err(Self::Error::PermissionDenied); }
-        std::fs::remove_file(self.local(&filename)).map_err(code)?;
+        std::fs::remove_file(self.checked(&filename, true)?).map_err(code)?;
         Ok(status(id))
     }
 
     async fn rename(&mut self, id: u32, oldpath: String, newpath: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
-        if self.publish_fault.is_some() && self.local(&newpath).exists() { return Err(Self::Error::Failure); }
+        if self.publish_fault.is_some() && self.local(&newpath)?.exists() { return Err(Self::Error::Failure); }
         if self.publish_fault == Some(PublishFault::Restore) && oldpath.contains(".aster-backup-") { return Err(Self::Error::Failure); }
         if matches!(self.publish_fault, Some(PublishFault::Install | PublishFault::Restore)) && oldpath.contains(".aster-upload-") { return Err(Self::Error::Failure); }
-        std::fs::rename(self.local(&oldpath), self.local(&newpath)).map_err(code)?;
+        std::fs::rename(self.local(&oldpath)?, self.local(&newpath)?).map_err(code)?;
         Ok(status(id))
     }
 }
@@ -513,4 +548,24 @@ pub async fn sftp_session(port: u16) -> russh_sftp::client::SftpSession {
     let channel = connection.channel_open_session().await.unwrap();
     channel.request_subsystem(true, "sftp").await.unwrap();
     russh_sftp::client::SftpSession::new(channel.into_stream()).await.unwrap()
+}
+
+#[test]
+fn test_filesystem_bounds_paths_and_read_requests() {
+    use russh_sftp::server::Handler;
+    let root = temp_ssh_dir();
+    let nested = root.join("tree");
+    std::fs::create_dir(&nested).unwrap();
+    let file = nested.join("known");
+    std::fs::write(&file, b"data").unwrap();
+    let mut fs = Fs::new(nested);
+    fs.files.insert("open".into(), std::fs::File::open(file).unwrap());
+    tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+        assert!(fs.stat(0, "/known".into()).await.is_ok());
+        assert!(fs.stat(1, "/../tree/known".into()).await.is_err());
+        assert!(fs.read(2, "open".into(), 0, 1_048_577).await.is_err());
+        assert_eq!(fs.read(3, "open".into(), 0, 4).await.unwrap().data, b"data");
+    });
+    drop(fs);
+    std::fs::remove_dir_all(root).unwrap();
 }

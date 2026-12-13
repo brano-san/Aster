@@ -47,6 +47,8 @@ mod ssh_profiles;
 mod stream;
 mod sync;
 mod update;
+mod update_files;
+mod update_metadata;
 mod url_scheme;
 mod zmodem;
 
@@ -123,16 +125,18 @@ fn background_mode(config: &Config) -> bool {
     config.appearance.tray || config.appearance.dock != aster_core::config::Dock::Off
 }
 
-fn forward_request(request: &cli::Request, print_id: bool, query: impl FnOnce(&str) -> std::io::Result<String>, send: impl FnOnce(&str) -> bool, print: impl FnOnce(&str)) -> bool {
-    if print_id {
-        let control = cli_control::Control::Launch { command: request.command.clone(), cwd: request.cwd.clone() };
-        let message = serde_json::to_string(&cli::Query::Control(control)).expect("serializable launch");
-        if let Ok(result) = query(&message) {
-            if !result.is_empty() { print(&result); }
-            return true;
-        }
-    }
-    send(&request.encode())
+fn forward_request(request: &cli::Request, print_id: bool, query: impl FnOnce(&str) -> std::io::Result<String> + Send + 'static, print: impl FnOnce(&str)) -> bool {
+    let deadline = cli::now_ms().saturating_add(2000);
+    let launch = cli::Query::Forward { request: request.clone(), print_id, deadline };
+    let Ok(message) = serde_json::to_string(&launch) else { return false };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new().name("aster-forward".into()).spawn(move || {
+        let _ = tx.send(query(&message));
+    });
+    if worker.is_err() { return false; }
+    let Ok(Ok(result)) = rx.recv_timeout(std::time::Duration::from_millis(2500)) else { return false };
+    if print_id && !result.is_empty() { print(&result); }
+    true
 }
 
 fn run<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<(), aster_platform::PlatformError> {
@@ -156,9 +160,14 @@ fn run<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<(), ast
     let delegated = matches!(request.command, cli::Command::DelegatedConsole { .. });
     let wake = waker.clone();
     let (query_tx, query_rx) = std::sync::mpsc::channel();
-    let requests = if alone { None } else { P::instance_queries(std::sync::Arc::new(move || wake.wake()), query_tx) };
-    if !alone && !delegated && requests.is_none() && forward_request(&request, print_id, P::instance_query, P::instance_send, say) {
-        return Ok(());
+    let listen = || {
+        let wake = wake.clone();
+        P::instance_queries(std::sync::Arc::new(move || wake.wake()), query_tx.clone())
+    };
+    let mut requests = if alone { None } else { listen() };
+    if !alone && !delegated && requests.is_none() {
+        if forward_request(&request, print_id, P::instance_query, say) { return Ok(()); }
+        requests = listen();
     }
     let wake = waker.clone();
     let delegated_requests = if alone { None } else { P::delegated_instance_listen(std::sync::Arc::new(move || wake.wake())) };
@@ -199,6 +208,10 @@ fn run<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<(), ast
     result
 }
 
+fn write_cli(mut output: impl std::io::Write, text: &str) {
+    let _ = if text.ends_with('\n') { output.write_all(text.as_bytes()) } else { writeln!(output, "{text}") };
+}
+
 #[cfg(test)]
 use tests::say;
 
@@ -206,7 +219,7 @@ use tests::say;
 fn say(text: &str) {
     #[cfg(windows)]
     aster_platform_windows::attach_console();
-    println!("{text}");
+    write_cli(std::io::stdout().lock(), text);
 }
 
 fn host<P: Platform>(base: &str, token: &str) -> i32 {
@@ -232,10 +245,17 @@ pub fn safe_mode() -> bool {
     SAFE_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn take_safe_mode(args: &mut Vec<String>) -> bool {
+    if args.get(1).is_some_and(|arg| arg == "--safe-mode") {
+        args.remove(1);
+        return true;
+    }
+    false
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
-    if let Some(index) = args.iter().skip(1).position(|arg| arg == "--safe-mode") {
-        args.remove(index + 1);
+    if take_safe_mode(&mut args) {
         SAFE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(windows)]
@@ -250,7 +270,7 @@ fn main() {
         return;
     }
     if args.get(1).is_some_and(|s| s == "--pty-host-protocol") {
-        println!("{}",aster_platform::host::PROTOCOL_VERSION);
+        write_cli(std::io::stdout().lock(), &aster_platform::host::PROTOCOL_VERSION.to_string());
         return;
     }
     if let (Some("--pty-host"), Some(endpoint)) = (args.get(1).map(String::as_str), args.get(2)) {
@@ -301,8 +321,8 @@ fn main() {
             #[cfg(windows)]
             aster_platform_windows::attach_console();
             match reply {
-                Ok(text) => { if !text.is_empty() { print!("{text}"); if !text.ends_with('\n') { println!(); } } }
-                Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+                Ok(text) => { if !text.is_empty() { write_cli(std::io::stdout().lock(), &text); } }
+                Err(error) => { write_cli(std::io::stderr().lock(), &error.to_string()); std::process::exit(1); }
             }
             return;
         }

@@ -27,9 +27,15 @@ pub struct Target {
 
 impl Target {
     pub fn reserve(dir: &Path, name: &str, choice: Collision) -> io::Result<Destination> {
+        Self::reserve_with(dir, name, choice, None)
+    }
+
+    pub(super) fn reserve_with(dir: &Path, name: &str, choice: Collision, cancel: Option<&tokio::sync::Notify>) -> io::Result<Destination> {
+        if crate::sftp::local_name(name) != name { return Err(ErrorKind::InvalidInput.into()); }
         std::fs::create_dir_all(dir)?;
         let parent = dir.canonicalize()?;
-        for i in 0u64.. {
+        for i in 0..crate::sftp::NAME_ATTEMPTS {
+            if cancel.is_some_and(crate::sftp::cancelled) { return Err(ErrorKind::Interrupted.into()); }
             let candidate = crate::sftp::numbered_name(name, i);
             let key = parent.join(if cfg!(windows) { candidate.to_lowercase() } else { candidate.clone() });
             let local = dir.join(candidate);
@@ -49,6 +55,8 @@ impl Target {
                     if choice != Collision::Overwrite || !replaceable { return Ok(Destination::Collision { local, replaceable }); }
                     let mut index = 0u64;
                     loop {
+                        if index >= 64 { return Err(ErrorKind::AlreadyExists.into()); }
+                        if cancel.is_some_and(crate::sftp::cancelled) { return Err(ErrorKind::Interrupted.into()); }
                         let directory = dir.join(format!(".aster-download-{}-{index}.part", std::process::id()));
                         match std::fs::create_dir(&directory) {
                             Ok(()) => {
@@ -70,7 +78,7 @@ impl Target {
             };
             return Ok(Destination::File(Self { _reservation: reservation, local, staging, committed: false }, file));
         }
-        unreachable!()
+        Err(ErrorKind::AlreadyExists.into())
     }
 
     pub fn finish(mut self) -> io::Result<PathBuf> {

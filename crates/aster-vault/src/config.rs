@@ -1,7 +1,7 @@
-use crate::{derive_key, random_bytes, VaultError, NONCE_LEN, SALT_LEN, TAG_LEN};
+use crate::{derive_cipher, random_bytes, VaultError, NONCE_LEN, SALT_LEN, TAG_LEN};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::Aead;
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -39,8 +39,7 @@ impl ConfigCipher {
     }
 
     fn from_salt(passphrase: &str, salt: [u8; SALT_LEN]) -> Self {
-        let key = derive_key(passphrase, &salt);
-        Self { salt, cipher: XChaCha20Poly1305::new((&key).into()) }
+        Self { salt, cipher: derive_cipher(passphrase, &salt) }
     }
 
     pub fn open(text: &str, passphrase: &str) -> Result<(String, Self), VaultError> {
@@ -73,6 +72,9 @@ impl ConfigCipher {
         let (nonce, ciphertext) = blob[SALT_LEN..].split_at(NONCE_LEN);
         let nonce = XNonce::try_from(nonce).expect("checked config nonce length");
         let bytes = self.cipher.decrypt(&nonce, ciphertext).map_err(|_| VaultError::WrongPassphrase)?;
-        String::from_utf8(bytes).map_err(|_| VaultError::Corrupted("config is not UTF-8".to_owned()))
+        String::from_utf8(bytes).map_err(|error| {
+            crate::wipe(&mut error.into_bytes());
+            VaultError::Corrupted("config is not UTF-8".to_owned())
+        })
     }
 }

@@ -18,3 +18,15 @@ fn drain_signal_waits_for_the_last_partial_read_and_eof() {
     assert_eq!(output.read(&mut part).unwrap(), 0);
     assert_eq!(finished.try_recv(), Err(TryRecvError::Disconnected));
 }
+
+#[test]
+fn zero_length_reads_do_not_consume_or_wait_for_messages() {
+    let (tx, rx) = bounded(1);
+    let mut reader = Output::new(rx, None);
+    tx.send(vec![42]).unwrap();
+    assert_eq!(reader.read(&mut []).unwrap(), 0);
+    assert!(tx.is_full());
+    let mut out = [0];
+    reader.read_exact(&mut out).unwrap();
+    assert_eq!(out, [42]);
+}

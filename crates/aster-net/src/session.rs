@@ -12,6 +12,8 @@ use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CHUNK: usize = 16 * 1024;
+const QUEUE_BLOCKS: usize = 64;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
@@ -27,26 +29,37 @@ struct ShutdownSignal {
     socket: OnceLock<Weak<TcpStream>>,
 }
 
-#[derive(Clone)]
-pub struct InputSender {
+struct Endpoint {
     tx: Sender<Input>,
     stop: Arc<ShutdownSignal>,
 }
 
+impl Endpoint {
+    fn close(&self) {
+        self.stop.requested.store(true, Ordering::SeqCst);
+        if let Some(socket) = self.stop.socket.get().and_then(Weak::upgrade) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) { self.close(); }
+}
+
+#[derive(Clone)]
+pub struct InputSender(Arc<Endpoint>);
+
 impl From<Sender<Input>> for InputSender {
-    fn from(tx: Sender<Input>) -> Self { Self { tx, stop: Arc::default() } }
+    fn from(tx: Sender<Input>) -> Self { Self(Arc::new(Endpoint { tx, stop: Arc::default() })) }
 }
 
 impl InputSender {
     pub fn send(&self, input: Input) -> Result<(), crossbeam_channel::SendError<Input>> {
         let close = input == Input::Close;
-        if close { self.stop.requested.store(true, Ordering::SeqCst); }
-        let result = self.tx.send(input);
-        if close {
-            if let Some(socket) = self.stop.socket.get().and_then(Weak::upgrade) {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-        }
+        if close { self.0.stop.requested.store(true, Ordering::SeqCst); }
+        let result = self.0.tx.send(input);
+        if close { self.0.close(); }
         result
     }
 }
@@ -71,11 +84,24 @@ struct Shared {
     remote_echo: AtomicBool,
     echo: bool,
     output: Sender<Vec<u8>>,
+    stop: Arc<ShutdownSignal>,
+    closing: AtomicBool,
 }
 
 impl Shared {
     fn print(&self, text: String) {
-        let _ = self.output.send(text.into_bytes());
+        let _ = self.output.try_send(text.into_bytes());
+    }
+
+    fn enqueue(&self, queue: &Sender<Vec<u8>>, mut data: Vec<u8>) -> bool {
+        while !self.closing.load(Ordering::Acquire) && !self.stop.requested.load(Ordering::Acquire) {
+            match queue.send_timeout(data, Duration::from_millis(50)) {
+                Ok(()) => return true,
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+                Err(crossbeam_channel::SendTimeoutError::Timeout(pending)) => data = pending,
+            }
+        }
+        false
     }
 }
 
@@ -84,10 +110,10 @@ pub fn open(address: Address, options: Options) -> Connection {
 }
 
 pub fn open_with(address: Address, options: Options, connected: impl FnOnce() + Send + 'static) -> Connection {
-    let (output_tx, output) = unbounded();
+    let (output_tx, output) = bounded(QUEUE_BLOCKS);
     let (input, input_rx) = unbounded();
     let input = InputSender::from(input);
-    let stop = input.stop.clone();
+    let stop = input.0.stop.clone();
     let (exit_tx, exit) = bounded(1);
     let fallback = exit_tx.clone();
     let spawned = thread::Builder::new().name("net-session".to_owned()).spawn(move || {
@@ -97,6 +123,8 @@ pub fn open_with(address: Address, options: Options, connected: impl FnOnce() + 
             remote_echo: AtomicBool::new(false),
             echo: options.echo,
             output: output_tx,
+            stop: stop.clone(),
+            closing: AtomicBool::new(false),
         });
         let code = match connect(&address) {
             Ok(stream) => {
@@ -146,33 +174,32 @@ fn run(stream: &TcpStream, shared: &Arc<Shared>, input: &Receiver<Input>) -> u32
             return 1;
         }
     };
-    if let Err(error) = reader.set_read_timeout(Some(Duration::from_secs(1))) {
+    if let Err(error) = reader.set_read_timeout(Some(Duration::from_secs(1))).and_then(|_| stream.set_write_timeout(Some(WRITE_TIMEOUT))) {
         shared.print(format!("Cannot use the connection: {error}\r\n"));
         return 1;
     }
-    let closing = Arc::new(AtomicBool::new(false));
-    let reader_closing = closing.clone();
-    let (wire_tx, wire) = unbounded::<Vec<u8>>();
+    let (wire_tx, wire) = bounded::<Vec<u8>>(QUEUE_BLOCKS);
     let (alive_tx, alive) = bounded::<()>(0);
     let reading = shared.clone();
     let reader = thread::Builder::new().name("net-reader".to_owned()).spawn(move || {
-        let code = read_loop(&mut reader, &reading, &wire_tx, &reader_closing);
+        let code = read_loop(&mut reader, &reading, &wire_tx);
+        reading.closing.store(true, Ordering::Release);
         drop(alive_tx);
         code
     });
     let Ok(reader) = reader else { return 1 };
     let mut writer = stream;
     let written = write_loop(&mut writer, shared, input, &wire, &alive);
-    closing.store(true, Ordering::Release);
+    shared.closing.store(true, Ordering::Release);
     let _ = writer.shutdown(Shutdown::Both);
     let read = reader.join().unwrap_or(1);
     written.unwrap_or(read)
 }
 
-fn read_loop(stream: &mut TcpStream, shared: &Shared, wire: &Sender<Vec<u8>>, closing: &AtomicBool) -> u32 {
+fn read_loop(stream: &mut TcpStream, shared: &Shared, wire: &Sender<Vec<u8>>) -> u32 {
     let mut buf = vec![0u8; CHUNK];
     loop {
-        if closing.load(Ordering::Acquire) { return 0; }
+        if shared.closing.load(Ordering::Acquire) { return 0; }
         let n = match stream.read(&mut buf) {
             Ok(0) => return 0,
             Ok(n) => n,
@@ -185,7 +212,7 @@ fn read_loop(stream: &mut TcpStream, shared: &Shared, wire: &Sender<Vec<u8>>, cl
         };
         let bytes = &buf[..n];
         if shared.protocol == Protocol::Raw {
-            let _ = shared.output.send(bytes.to_vec());
+            if !shared.enqueue(&shared.output, bytes.to_vec()) { return 0; }
             continue;
         }
         let events = match shared.telnet.lock() {
@@ -200,10 +227,10 @@ fn read_loop(stream: &mut TcpStream, shared: &Shared, wire: &Sender<Vec<u8>>, cl
         for event in events {
             match event {
                 TelnetEvent::Data(data) => {
-                    let _ = shared.output.send(data);
+                    if !shared.enqueue(&shared.output, data) { return 0; }
                 }
                 TelnetEvent::Send(reply) => {
-                    let _ = wire.send(reply);
+                    if !shared.enqueue(wire, reply) { return 0; }
                 }
                 TelnetEvent::RemoteEcho(_) => {}
             }
@@ -228,9 +255,7 @@ fn write_loop(stream: &mut &TcpStream, shared: &Shared, input: &Receiver<Input>,
                 Ok(Input::Data(keys)) => {
                     if shared.echo && !shared.remote_echo.load(Ordering::SeqCst) {
                         let shown = echo.feed(&keys).echo;
-                        if !shown.is_empty() {
-                            let _ = shared.output.send(shown);
-                        }
+                        if !shown.is_empty() && !shared.enqueue(&shared.output, shown) { return None; }
                     }
                     let mut bytes = enter.convert(&keys);
                     if telnet {

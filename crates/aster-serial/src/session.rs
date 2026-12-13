@@ -211,68 +211,73 @@ fn read_loop(
 
 fn write_loop(port: &mut dyn Port, input: &Receiver<Input>, alive: &Receiver<()>, control: Sender<DriverControl>, slow: bool) -> u32 {
     let mut pending = VecDeque::new();
+    let mut deferred = VecDeque::new();
     let idle = never();
     let mut timer = idle.clone();
     loop {
-        select! {
-            recv(input) -> message => match message {
-                Ok(Input::Data(data)) if slow => {
-                    pending.extend(data);
-                    if !pending.is_empty() && timer.same_channel(&idle) {
-                        timer = after(Duration::ZERO);
+        let message = if let Some(message) = deferred.pop_front() {
+            message
+        } else {
+            select! {
+                recv(input) -> message => match message { Ok(message) => message, Err(_) => return 0 },
+                recv(alive) -> _ => return 1,
+                recv(timer) -> _ => {
+                    if let Some(byte) = pending.pop_front() {
+                        if let Err(code) = write_data(port, &[byte], alive, input, &mut deferred) { return code; }
+                        timer = after(SLOW_BYTE_DELAY);
+                    } else {
+                        timer = idle.clone();
                     }
-                }
-                Ok(Input::Data(data)) => {
-                    if write_data(port, &data, alive).is_err() {
-                        return 1;
-                    }
-                }
-                Ok(Input::Break) => {
-                    if let Err(error) = port.send_break() {
-                        let _ = control.send(DriverControl::BreakFailed(error.to_string()));
-                    }
-                }
-                Ok(Input::SetBaud(baud)) => {
-                    let event = match port.set_baud(baud) {
-                        Ok(()) => DriverControl::Baud(baud),
-                        Err(error) => DriverControl::BaudFailed(baud, error.to_string()),
-                    };
-                    let _ = control.send(event);
-                }
-                Ok(Input::Close) | Err(_) => return 0,
-            },
-            recv(alive) -> _ => return 1,
-            recv(timer) -> _ => {
-                if let Some(byte) = pending.pop_front() {
-                    if write_data(port, &[byte], alive).is_err() {
-                        return 1;
-                    }
-                    timer = after(SLOW_BYTE_DELAY);
-                } else {
-                    timer = idle.clone();
+                    continue;
                 }
             }
+        };
+        match message {
+            Input::Data(data) if slow => {
+                pending.extend(data);
+                if !pending.is_empty() && timer.same_channel(&idle) {
+                    timer = after(Duration::ZERO);
+                }
+            }
+            Input::Data(data) => {
+                if let Err(code) = write_data(port, &data, alive, input, &mut deferred) { return code; }
+            }
+            Input::Break => {
+                if let Err(error) = port.send_break() {
+                    let _ = control.send(DriverControl::BreakFailed(error.to_string()));
+                }
+            }
+            Input::SetBaud(baud) => {
+                let event = match port.set_baud(baud) {
+                    Ok(()) => DriverControl::Baud(baud),
+                    Err(error) => DriverControl::BaudFailed(baud, error.to_string()),
+                };
+                let _ = control.send(event);
+            }
+            Input::Close => return 0,
         }
     }
 }
 
-fn write_data(port: &mut dyn Port, mut data: &[u8], alive: &Receiver<()>) -> io::Result<()> {
+fn write_data(port: &mut dyn Port, mut data: &[u8], alive: &Receiver<()>, input: &Receiver<Input>, deferred: &mut VecDeque<Input>) -> Result<(), u32> {
     while !data.is_empty() {
         match port.write(data) {
-            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(0) => return Err(1),
             Ok(n) => data = &data[n..],
-            Err(error) if is_transient(&error) => {
-                if matches!(alive.try_recv(), Err(TryRecvError::Disconnected)) {
-                    return Err(error);
-                }
+            Err(error) if is_transient(&error) => {}
+            Err(_) => return Err(1),
+        }
+        if data.is_empty() { break; }
+        if matches!(alive.try_recv(), Err(TryRecvError::Disconnected)) { return Err(1); }
+        loop {
+            match input.try_recv() {
+                Ok(Input::Close) | Err(TryRecvError::Disconnected) => return Err(0),
+                Ok(message) => deferred.push_back(message),
+                Err(TryRecvError::Empty) => break,
             }
-            Err(error) => return Err(error),
         }
     }
-    match port.flush() {
-        Err(error) if !is_transient(&error) => Err(error),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 fn is_transient(error: &io::Error) -> bool {

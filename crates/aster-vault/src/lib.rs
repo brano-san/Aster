@@ -16,12 +16,46 @@ const MEMORY_KIB: u32 = 19456;
 const ITERATIONS: u32 = 2;
 const LANES: u32 = 1;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Secret {
     pub kind: String,
     pub key: String,
     pub label: String,
     pub value: String,
+}
+
+fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+}
+
+pub fn erase(value: &mut String) {
+    let mut bytes = std::mem::take(value).into_bytes();
+    bytes.resize(bytes.capacity(), 0);
+    wipe(&mut bytes);
+}
+
+impl Secret {
+    pub fn replace_value(&mut self, value: String) {
+        erase(&mut self.value);
+        self.value = value;
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Secret").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) { erase(&mut self.value); }
+}
+
+struct Plaintext(Vec<u8>);
+
+impl Drop for Plaintext {
+    fn drop(&mut self) { wipe(&mut self.0); }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -55,14 +89,16 @@ fn random_bytes<const N: usize>() -> [u8; N] {
     bytes
 }
 
-fn derive_key(passphrase: &str, salt: &[u8]) -> [u8; KEY_LEN] {
+fn derive_cipher(passphrase: &str, salt: &[u8]) -> XChaCha20Poly1305 {
     let params = Params::new(MEMORY_KIB, ITERATIONS, LANES, Some(KEY_LEN))
         .expect("argon2 parameters are constant and valid");
     let mut key = [0u8; KEY_LEN];
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(passphrase.as_bytes(), salt, &mut key)
         .expect("argon2 inputs are within limits");
-    key
+    let cipher = XChaCha20Poly1305::new((&key).into());
+    wipe(&mut key);
+    cipher
 }
 
 pub fn kind_for_key(key: &str) -> &'static str {
@@ -120,7 +156,7 @@ fn deserialize_secrets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
 
 fn decode_contents(plaintext: &[u8]) -> Result<Vault, VaultError> {
     serde_json::from_slice(plaintext)
-        .map_err(|error| VaultError::Corrupted(format!("invalid contents: {error}")))
+        .map_err(|_| VaultError::Corrupted("invalid contents".to_owned()))
 }
 
 impl Vault {
@@ -152,7 +188,7 @@ impl Vault {
             .iter_mut()
             .find(|secret| secret.kind == kind && secret.key == key)
         {
-            Some(secret) => secret.value = value.to_owned(),
+            Some(secret) => secret.replace_value(value.to_owned()),
             None => self.secrets.push(Secret {
                 kind: kind.to_owned(),
                 key: key.to_owned(),
@@ -173,11 +209,10 @@ impl Vault {
     pub fn seal(&self, passphrase: &str) -> String {
         let salt = random_bytes::<SALT_LEN>();
         let nonce = random_bytes::<NONCE_LEN>();
-        let key = derive_key(passphrase, &salt);
-        let cipher = XChaCha20Poly1305::new((&key).into());
-        let plaintext = serde_json::to_vec(self).expect("vault serializes to JSON");
+        let cipher = derive_cipher(passphrase, &salt);
+        let plaintext = Plaintext(serde_json::to_vec(self).expect("vault serializes to JSON"));
         let ciphertext = cipher
-            .encrypt(&XNonce::from(nonce), plaintext.as_slice())
+            .encrypt(&XNonce::from(nonce), plaintext.0.as_slice())
             .expect("encryption of an in-memory buffer cannot fail");
         let mut blob = Vec::with_capacity(SALT_LEN + NONCE_LEN + ciphertext.len());
         blob.extend_from_slice(&salt);
@@ -207,15 +242,15 @@ impl Vault {
         }
         let (salt, rest) = blob.split_at(SALT_LEN);
         let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
-        let key = derive_key(passphrase, salt);
-        let cipher = XChaCha20Poly1305::new((&key).into());
+        let cipher = derive_cipher(passphrase, salt);
         let plaintext = cipher
             .decrypt(
                 &XNonce::try_from(nonce).expect("nonce length is fixed by split"),
                 ciphertext,
             )
             .map_err(|_| VaultError::WrongPassphrase)?;
-        decode_contents(&plaintext)
+        let plaintext = Plaintext(plaintext);
+        decode_contents(&plaintext.0)
     }
 }
 

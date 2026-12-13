@@ -107,3 +107,16 @@ fn logging_checks_reject_invalid_profile_templates() {
     let (checks, _) = config_checks(Some(std::path::Path::new("config.toml")), Some(Ok(source.into())));
     assert!(checks.iter().any(|c| c.status == Status::Warn && c.detail.contains("template")));
 }
+
+#[test]
+fn local_image_support_matches_the_probed_backend() {
+    assert!(console_images(Some("system")).detail.contains("filters Sixel and APC"));
+    assert!(console_images(Some("bundled")).detail.contains("passes Sixel and APC"));
+    assert_eq!(console_images(None).status, Status::Warn);
+}
+
+#[test]
+fn empty_home_after_trimming_never_matches() {
+    assert_eq!(find_path_prefix("/", ""), None);
+    assert_eq!(redact("a/b", Some(Path::new("//"))), "a/b");
+}

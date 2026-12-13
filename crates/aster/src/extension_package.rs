@@ -13,6 +13,8 @@ pub const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 const MAX_EXTRACTED: u64 = 256 * 1024 * 1024;
 const MAX_TEXT: u64 = 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
+const MAX_DEPTH: usize = 64;
+const MAX_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 const MANIFEST: &str = "extension.toml";
 pub const STAGING_PREFIX: &str = ".aster-stage_";
 
@@ -40,11 +42,13 @@ impl<'a> Package<'a> {
         let mut files = Vec::new();
         let mut dirs = HashSet::new();
         let mut total = 0u64;
+        let mut prefix_bytes = MAX_PREFIX_BYTES;
         for index in 0..archive.len() {
             let entry = archive.by_index(index).map_err(archive_error)?;
             let mut path = entry.name().replace('\\', "/");
             let directory = entry.is_dir();
             if directory { path = path.trim_end_matches('/').into(); }
+            if path.split('/').count() > MAX_DEPTH { return Err(Error::Entries); }
             relative_path(&path).map_err(|_| Error::Path(path.clone()))?;
             let kind = entry.unix_mode().unwrap_or_default() & 0o170000;
             if !matches!(kind, 0 | 0o100000 | 0o040000) || entry.is_symlink() {
@@ -54,6 +58,7 @@ impl<'a> Package<'a> {
                 return Err(Error::DuplicateEntry(path));
             }
             for i in path.match_indices('/').map(|(i, _)| i).chain(std::iter::once(path.len())) {
+                prefix_bytes = prefix_bytes.checked_sub(i).ok_or(Error::ExpandedSize)?;
                 let component = &path[..i];
                 if paths.insert(component.to_lowercase(), component.to_owned()).is_some_and(|known| known != component) {
                     return Err(Error::Conflict(path));
