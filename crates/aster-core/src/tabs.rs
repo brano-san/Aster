@@ -276,7 +276,7 @@ impl App {
 
     fn can_drop_tab(&self, index: usize) -> bool {
         index != self.active && self.files.is_none()
-            && [index, self.active].into_iter().all(|i| self.tabs.get(i).is_some_and(|tab| self.panes.contains_key(&tab.focus)))
+            && [index, self.active].into_iter().all(|i| self.tabs.get(i).is_some_and(|tab| self.panes.contains_key(&tab.focus) && !self.multiplexers.routes.contains_key(&tab.focus)))
     }
 
     pub(crate) fn tab_drag_hover(&self) -> Option<(Rect, DropZone)> {
@@ -314,6 +314,7 @@ impl App {
     pub(crate) fn move_pane_to_tab(&mut self) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let pane = tab.focus;
+        if self.multiplexers.routes.contains_key(&pane) { return; }
         let order = tab.root.panes();
         let Some(index) = order.iter().position(|&id| id == pane) else { return };
         if !tab.root.remove(pane) {
@@ -388,7 +389,10 @@ impl App {
         let title = profile.layout.as_ref().map(|_| profile.name.clone());
         let Some((root, focus)) = self.profile_tree(profile, cwd, None) else { return };
         if let Some(p) = self.panes.get_mut(&focus) { p.folder.inherited = lookup; }
+        self.cancel_tab_interactions();
+        self.hide_floating();
         self.set_first_workspace_folder(focus);
+        self.background_launches.extend(root.panes());
         let mut tab = crate::app::Tab::new(root, focus);
         tab.title = title;
         let at = self.tab_insert_index(false);
@@ -428,7 +432,7 @@ impl App {
         profile.cwd.clone_from(&cwd);
         profile.hold = true;
         self.open_tab_at(profile, cwd.clone());
-        let Some(pane) = self.focused_pane().and_then(|id| self.panes.get_mut(&id)) else { return };
+        let Some(pane) = self.tabs.get(self.active).and_then(|tab| self.panes.get_mut(&tab.focus)) else { return };
         let Some(launch) = pane.pending.as_mut() else { return };
         launch.args.clone_from(&pane.source_profile.args);
         if cwd.is_some() {
@@ -457,6 +461,7 @@ impl App {
                 Key::Enter => {
                     state.task_paused = false;
                     state.pending = state.task_launch.as_deref().cloned();
+                    if !self.background_launches.contains(&pane) { self.background_launches.push(pane); }
                     self.dirty = true;
                 }
                 _ => return false,
@@ -488,9 +493,16 @@ impl App {
         let mut profile = crate::profile::Profile::new("run", crate::i18n::t("Console application"), "cmd.exe", &[]);
         profile.hold = true;
         self.insert_profile_tab(profile, None);
-        if let Some(launch) = self.focused_pane().and_then(|pane| self.panes.get_mut(&pane)).and_then(|pane| pane.pending.as_mut()) {
+        if let Some(launch) = self.tabs.get(self.active).and_then(|tab| self.panes.get_mut(&tab.focus)).and_then(|pane| pane.pending.as_mut()) {
             launch.delegation = Some(token);
         }
+    }
+
+    pub(crate) fn cancel_tab_interactions(&mut self) {
+        if matches!(self.drag, Drag::Tab { .. } | Drag::TabClose(_) | Drag::Splitter { .. }) { self.drag = Drag::None; }
+        self.rename = None;
+        self.menu = None;
+        self.hover_link = None;
     }
 
     pub fn renaming(&self) -> Option<&Rename> {

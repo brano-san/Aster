@@ -98,3 +98,47 @@ fn program_status_preserves_pane_header_height() {
         }
     }
 }
+
+#[test]
+fn old_profile_probe_and_user_input_cannot_follow_a_restarted_session() {
+    let mut a = app();
+    a.open_default_tab();
+    a.chrome = a.tab_chrome();
+    let pane = a.focused_pane().unwrap();
+    let p = a.panes.get_mut(&pane).unwrap();
+    p.retry_launch = p.pending.take().map(Box::new);
+    a.set_pane_pid(pane, 7);
+    a.request_pane_change(pane, CloseTarget::PaneProfile(pane, "local:b".into()));
+    let request = a.take_effects().into_iter().find_map(|e| match e {
+        Effect::ProbeCommand { request, .. } => Some(request),
+        _ => None,
+    }).unwrap();
+    a.start_macro_steps(vec![crate::macros::Step::Prompt(5000)]);
+    a.restart_session(pane);
+    a.command_probe_finished(request, Some(false));
+    assert_eq!(a.focused_pane(), Some(pane));
+    assert!(a.running_macro.is_none());
+    a.invoke_template(crate::parameters::Invocation::Paste { text: "{{name:secret}}".into(), run: false });
+    a.restart_session(pane);
+    a.submit_parameters();
+    assert!(a.panes[&pane].queued.is_empty());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+}
+
+#[test]
+fn pending_primary_paste_cannot_gain_a_new_broadcast_recipient() {
+    let mut a = app();
+    a.open_default_tab();
+    a.run(Action::SplitRight);
+    for p in a.panes.values_mut() { p.pending = None; }
+    let pane = a.focused_pane().unwrap();
+    a.set_primary_selection_enabled(true);
+    a.middle_paste(pane);
+    let request = a.take_effects().into_iter().find_map(|e| match e {
+        Effect::RequestPrimaryPaste(crate::input::PasteTarget::Primary(id)) => Some(id),
+        _ => None,
+    }).unwrap();
+    a.run(Action::BroadcastToTab);
+    a.finish_primary_paste(request, "secret".into());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+}

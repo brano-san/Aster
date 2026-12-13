@@ -74,6 +74,7 @@ pub struct Request {
     filter: OutputFilter,
     cancelled: Arc<AtomicBool>,
     sources: VecDeque<Source>,
+    patterns: Option<Arc<crate::secret_mask::Patterns>>,
 }
 
 pub struct Reply {
@@ -123,10 +124,17 @@ impl Request {
             let extra = ((2 * MAX_QUERY_CHARS) / terminal.size().cols.max(1)).max(chunk as usize).min(192) as i32;
             let first = terminal.buffer_chunk_start(newest, rows, extra.min(allowance - rows)).max(oldest);
             let limit = MAX_RESULTS - hits.len();
-            let found = match scope {
+            let mut found = match scope {
                 Some(scope) => terminal.filtered_command_matches(&mut regex, first..=newest, limit, scope, self.filter),
                 None => terminal.buffer_matches(&mut regex, first, newest, limit, None),
             };
+            if let Some(patterns) = &self.patterns {
+                for hit in &mut found {
+                    let start = scope.filter(|(a, _)| a.line.0 == hit.line).map_or(0, |(a, _)| a.column.0);
+                    let end = scope.filter(|(_, b)| b.line.0 == hit.line).map_or(hit.columns, |(_, b)| b.column.0);
+                    patterns.mask_search_preview(&terminal, hit, start, end);
+                }
+            }
             drop(terminal);
             hits.extend(found.into_iter().rev().map(|found| Hit { pane: source.pane, title: source.title.clone(), command: source.command, found }));
             remaining -= newest - first + 1;
@@ -239,6 +247,7 @@ impl App {
             options: crate::search::vt(self.config.terminal.search_options),
             cancelled: cancelled.clone(),
             sources,
+            patterns: (self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies).then(|| self.secret_patterns.clone()).flatten(),
         };
         self.session_search.id = id;
         self.session_search.cancelled = Some(cancelled);
@@ -291,13 +300,14 @@ impl App {
             Err(SearchError::CommandExpired) => Some("This command is no longer in the buffer"),
         };
         self.session_search.hits = reply.hits.unwrap_or_default();
+        let mask = self.secret_patterns.as_ref().filter(|_| self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies);
         overlay.replace_results(self.session_search.hits.iter().enumerate().map(|(index, hit)| {
             let label = hit.found.preview.as_ref().map(|preview| preview.text.clone()).unwrap_or_else(|| {
                 let context_start = hit.found.first.saturating_sub(32);
                 let label: String = hit.found.text.chars().skip(context_start).take(128).collect();
                 if context_start > 0 { format!("…{label}") } else { label }
             });
-            Pick { label, hint: hit.title.clone(), value: index.to_string(), ..Pick::default() }
+            Pick { label, hint: mask.map_or_else(|| hit.title.clone(), |patterns| patterns.redact(&hit.title)), value: index.to_string(), ..Pick::default() }
         }).collect());
         for ((_, ranges), hit) in overlay.shown.iter_mut().zip(&self.session_search.hits) {
             if let Some(range) = hit.found.preview.as_ref().and_then(|preview| preview.highlight.clone()) {

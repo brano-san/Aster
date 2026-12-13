@@ -136,7 +136,7 @@ impl App {
             tab.root.any_pane(|id| {
                 let Some(pane) = self.panes.get(&id).filter(|pane| notifies(pane)) else { return false };
                 let notices = pane.terminal.lock().take_match_notifications();
-                if Some(tab.key) != foreground {
+                if Some(tab.key) != foreground && !pane.profile.private {
                     pending.extend(notices.into_iter().map(|(rule, text)| (tab.key, rule, text)));
                 }
                 false

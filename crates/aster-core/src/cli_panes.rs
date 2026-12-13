@@ -146,7 +146,7 @@ impl App {
     pub fn cli_panes(&self) -> Vec<CliPane> {
         let mut rows = Vec::new();
         for tab in self.all_tabs() {
-            let title = self.title_for_tab(tab);
+            let title = self.public_tab_title(tab);
             for id in tab.root.panes() {
                 if let Some(p) = self.panes.get(&id).filter(|p| !p.profile.private) {
                     rows.push(CliPane { id, tab: tab.key, process: p.status.program.clone().unwrap_or_else(|| p.profile.command.clone()), title: title.clone(), profile: p.source_profile.name.clone(), cwd: p.profile.cwd.clone(),

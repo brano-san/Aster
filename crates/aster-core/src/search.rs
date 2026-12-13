@@ -123,6 +123,17 @@ pub(crate) struct PaneSearch {
     reveal: u64,
 }
 
+impl PaneSearch {
+    pub(crate) fn current(&self, live: Option<usize>) -> Option<usize> {
+        self.selected_archive.map(|i| i + 1).or_else(|| live.map(|i| i + self.archived))
+    }
+
+    fn cancel_reveal(&mut self) {
+        self.selected_archive = None;
+        self.reveal = 0;
+    }
+}
+
 impl Drop for PaneSearch {
     fn drop(&mut self) {
         if let Some(cancelled) = self.cancelled.take() { cancelled.store(true, Ordering::Release); }
@@ -163,7 +174,11 @@ impl App {
     pub fn open_search(&mut self) {
         let Some(pane) = self.focused_pane() else { return };
         self.reset_shortcut();
-        let selected = self.panes.get(&pane).and_then(|p| p.terminal.lock().selection_text()).filter(|t| !t.contains('\n'));
+        let selected = self.panes.get(&pane).and_then(|p| {
+            let vt = p.terminal.lock();
+            if self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies { self.selection_mask(&vt).text(&vt) }
+            else { vt.selection_text() }
+        }).filter(|t| !t.contains('\n'));
         let query = selected.or_else(|| self.search.as_ref().map(|s| s.query.clone())).unwrap_or_default();
         self.close_search();
         self.search = Some(SearchBar { pane, query, command: None, error: false, missing: false, pending: false, current: None, count: 0 });
@@ -217,9 +232,13 @@ impl App {
         bar.error = update == Update::Invalid;
         if update == Update::Complete { self.pane_search.archived = self.pane_search.hits.lock().unwrap().count; }
         if let Some(pane) = self.panes.get(&bar.pane) {
-            let status = pane.terminal.lock().search_status().unwrap_or_default();
+            let mut terminal = pane.terminal.lock();
+            if matches!(update, Update::Visible | Update::Complete) {
+                crate::command_blocks::uncover_match(&mut terminal, self.config.terminal.sticky_command);
+            }
+            let status = terminal.search_status().unwrap_or_default();
             bar.count = status.count + self.pane_search.archived;
-            bar.current = status.current.map(|i| i + self.pane_search.archived);
+            bar.current = self.pane_search.current(status.current);
         }
         bar.missing = !bar.pending && !bar.error && bar.count == 0;
         self.dirty = true;
@@ -250,14 +269,17 @@ impl App {
                     return;
                 }
             }
-            self.pane_search.selected_archive = None;
-            bar.missing = !vt.search_step(older) && !bar.pending;
+            self.pane_search.cancel_reveal();
+            let found = vt.search_step(older);
+            if found { crate::command_blocks::uncover_match(&mut vt, self.config.terminal.sticky_command); }
+            bar.missing = !found && !bar.pending;
         }
         self.dirty = true;
     }
 
     pub fn archive_line(&mut self, pane: PaneId, request: u64, line: usize, result: std::io::Result<String>) {
-        if self.pane_search.reveal != request || self.search.as_ref().is_none_or(|b| b.pane != pane) || self.focused_pane() != Some(pane) { return; }
+        if request == 0 || self.pane_search.reveal != request || self.search.as_ref().is_none_or(|b| b.pane != pane) || self.focused_pane() != Some(pane) { return; }
+        self.pane_search.cancel_reveal();
         match result {
             Ok(text) => {
                 let title = crate::i18n::tf("Archived history · line {number}", &[("number", &(line + 1).to_string())]);
@@ -302,8 +324,7 @@ impl App {
             Key::Backspace => {
                 if let Some(bar) = self.search.as_mut() {
                     if mods.ctrl {
-                        let cut = bar.query.trim_end().rfind(char::is_whitespace).map_or(0, |i| i + 1);
-                        bar.query.truncate(cut);
+                        crate::text_editor::delete_last_word(&mut bar.query);
                     } else {
                         bar.query.pop();
                     }
@@ -353,6 +374,8 @@ impl App {
         let mut terminal = pane.terminal.lock();
         let Some(row) = ruler_row(track, y, terminal.history() + terminal.size().rows) else { return false };
         if !terminal.search_jump_to_row(row) { return false; }
+        self.pane_search.cancel_reveal();
+        crate::command_blocks::uncover_match(&mut terminal, self.config.terminal.sticky_command);
         self.dirty = true;
         true
     }

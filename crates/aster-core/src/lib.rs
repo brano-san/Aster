@@ -26,6 +26,7 @@ pub mod default_terminal;
 pub mod debug_output;
 pub mod environment;
 mod config_editor;
+mod terminal_events;
 mod text_editor;
 mod config_defaults;
 mod config_layers;

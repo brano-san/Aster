@@ -121,3 +121,22 @@ fn undo_button_at_the_top_activates_only_on_release_inside() {
     a.on_event(Event::MouseUp { x, y, button: MouseButton::Left });
     assert_eq!(a.tabs.len(), 2);
 }
+
+#[test]
+fn an_expiring_tab_does_not_change_the_selected_closed_tab() {
+    let mut a = app();
+    a.open_default_tab();
+    a.tabs[a.active].title = Some("old".into());
+    a.close_tab(a.active);
+    a.open_default_tab();
+    a.tabs[a.active].title = Some("other".into());
+    a.set_pane_pid(a.focused_pane().unwrap(), 9);
+    a.close_user_tab(a.active);
+    let until = a.pending_closes[0].until;
+    a.open_overlay(crate::overlay::OverlayKind::Tabs);
+    a.overlay.as_mut().unwrap().set_query("old");
+    a.expire_closed(until);
+    let value = a.overlay.as_ref().unwrap().selected_value().unwrap();
+    assert!(a.choose_tab_pick(&value));
+    assert_eq!(a.tabs[a.active].title.as_deref(), Some("old"));
+}

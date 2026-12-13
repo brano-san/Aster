@@ -72,3 +72,19 @@ fn masked_cli_tail_preserves_private_key_context() {
     assert_eq!(pane.raw_text(Some(1)), "YWJjZA==");
     assert!(pane.text(None).contains("TOKEN=[redacted]"));
 }
+
+#[test]
+fn private_focus_does_not_name_public_rows_or_saved_layouts() {
+    let profile = Profile::new("one", "Public", "shell", &[]);
+    let mut a = App::new(Config::default(), vec![profile.clone()], true, None, Arc::new(|| {}));
+    a.open_default_tab();
+    a.split_with(crate::panes::Side::Right, Profile { private: true, ..profile });
+    let focus = a.focused_pane().unwrap();
+    a.panes.get_mut(&focus).unwrap().title = Some("sensitive".into());
+    let rows = a.cli_panes();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "Public");
+    a.save_as_profile(true);
+    let saved = a.config.profiles.iter().find(|p| p.layout.is_some()).unwrap();
+    assert!(!saved.name.contains("sensitive"));
+}

@@ -35,3 +35,19 @@ fn shell_marks_only_persist_completed_commands_in_enabled_nonprivate_panes() {
         }
     }
 }
+
+#[test]
+fn history_also_masks_profile_arguments_and_host() {
+    let mut config = crate::config::Config::default();
+    config.terminal.command_history = true;
+    config.privacy.mask_secrets = crate::config::MaskSecrets::CopiesAndExports;
+    config.privacy.secret_patterns = vec!["restricted".into()];
+    let mut app = App::new(config, Vec::new(), true, None, Arc::new(|| {}));
+    app.run_command(&["job".into(), "restricted".into()], None);
+    let id = app.focused_pane().unwrap();
+    app.panes.get_mut(&id).unwrap().profile.ssh = Some("restricted.local".into());
+    app.record_command(id, CompletedCommand { text: "job".into(), exit: None, timing: CommandTiming { started: 0, duration_ms: 0, cwd: None } });
+    let row = app.take_effects().into_iter().find_map(|e| if let Effect::AppendHistory(entry) = e { Some(entry) } else { None }).unwrap();
+    assert!(!row.profile.contains("restricted"));
+    assert!(!row.host.unwrap().contains("restricted"));
+}

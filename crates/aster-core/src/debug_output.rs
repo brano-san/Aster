@@ -72,8 +72,8 @@ impl App {
     pub fn debug_view_ready(&mut self, result: Result<Loaded, String>) {
         match result {
             Ok(Loaded { terminal, mismatch, fixture }) => {
-                self.open_viewer_tab(t("Terminal replay").to_owned(), "");
-                if let Some(viewer) = self.focused_pane().and_then(|id| self.panes.get_mut(&id)) {
+                let id = self.open_viewer_tab(t("Terminal replay").to_owned(), "");
+                if let Some(viewer) = self.panes.get_mut(&id) {
                     if mismatch { viewer.name = Some(t("Replay differs from the recorded screen").to_owned()); }
                     viewer.fixed_grid = fixture;
                     viewer.size = terminal.size();

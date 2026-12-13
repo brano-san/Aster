@@ -862,8 +862,12 @@ impl IncludedFile {
     pub fn parse(name: &str, text: &str) -> Result<Self, String> {
         let mut table: toml::Table = toml::from_str(text).map_err(|e| format!("{name}: {}", format_error(text, e)))?;
         table.remove("include");
-        let version = table.remove("version").and_then(|v| v.as_integer()).unwrap_or(0);
-        if version < 2 { crate::config_schema::migrate_builtin_visibility(&mut table); }
+        let version = match table.remove("version") {
+            Some(value) => value.as_integer().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("{name}: {}", crate::i18n::t("The config version must be a nonnegative integer")))?,
+            None => 0,
+        };
+        let mut table = crate::config_layers::normalize(table, version);
+        table.remove("version");
         Ok(Self { name: name.to_owned(), table })
     }
 }
@@ -977,8 +981,8 @@ impl Config {
             return Self::decode(text, value);
         }
         let from = crate::config_schema::version(&value).ok_or_else(|| crate::i18n::t("The config version must be a nonnegative integer").to_owned())?;
-        if from < 2 && !included.is_empty() {
-            if let Some(main) = value.as_table_mut() { crate::config_schema::migrate_builtin_visibility(main); }
+        if let Some(main) = value.as_table_mut() {
+            *main = crate::config_layers::normalize(std::mem::take(main), from);
         }
         let mut merged = toml::Table::new();
         for file in &included {
@@ -988,13 +992,12 @@ impl Config {
             merge_tables(&mut merged, main);
         }
         let layered = merged.contains_key("windows") || merged.contains_key("linux");
-        if layered { merged = crate::config_layers::normalize(merged, from); }
         let active = crate::config_layers::apply(&mut merged, crate::config_layers::SYSTEM)?;
         let mut config = Self::decode(text, toml::Value::Table(merged))?;
         config.included = included;
         if layered {
             if let toml::Value::Table(main) = value {
-                config.layers = Some(std::sync::Arc::new(crate::config_layers::Layers::new(crate::config_layers::normalize(main, from), active, &config)?));
+                config.layers = Some(std::sync::Arc::new(crate::config_layers::Layers::new(main, active, &config)?));
             }
         }
         Ok(config)
@@ -1010,8 +1013,35 @@ impl Config {
                 toml::from_str::<Self>(text).err().map_or_else(|| e.message().to_owned(), |e| format_error(text, e))
             })?
         };
+        config.normalize_geometry();
         config.version = from.max(CURRENT);
         Ok(config)
+    }
+
+    pub(crate) fn normalize_geometry(&mut self) {
+        fn finite(value: &mut f32, default: f32, min: f32, max: f32) {
+            *value = if value.is_finite() { value.clamp(min, max) } else { default };
+        }
+        let terminal = &mut self.terminal;
+        let defaults = Terminal::default();
+        finite(&mut terminal.font_size, defaults.font_size, 6.0, 48.0);
+        finite(&mut terminal.minimum_contrast_ratio, defaults.minimum_contrast_ratio, 1.0, 21.0);
+        finite(&mut terminal.line_padding, defaults.line_padding, 0.0, 20.0);
+        for padding in [&mut terminal.padding_left, &mut terminal.padding_right, &mut terminal.padding_top, &mut terminal.padding_bottom] {
+            finite(padding, defaults.padding_left, 0.0, 64.0);
+        }
+        let appearance = &mut self.appearance;
+        let defaults = Appearance::default();
+        finite(&mut appearance.density, defaults.density, 0.6, 1.4);
+        finite(&mut appearance.opacity, defaults.opacity, 0.2, 1.0);
+        finite(&mut appearance.background_image_opacity, defaults.background_image_opacity, 0.0, 1.0);
+        finite(&mut appearance.background_blur, defaults.background_blur, 0.0, 1.0);
+        finite(&mut appearance.dock_fill, defaults.dock_fill, 0.1, 1.0);
+        finite(&mut appearance.dock_space, defaults.dock_space, 0.1, 1.0);
+        finite(&mut appearance.profile_sidebar_width, defaults.profile_sidebar_width, crate::profile_sidebar::MIN_WIDTH, crate::profile_sidebar::MAX_WIDTH);
+        self.panes.resize_step = self.panes.resize_step();
+        finite(&mut self.font.faint_opacity, Font::default().faint_opacity, 0.0, 1.0);
+        self.font.variations.retain(|_, value| value.is_finite());
     }
 
     pub fn read_only(&self) -> bool {

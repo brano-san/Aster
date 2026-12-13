@@ -21,19 +21,28 @@ fn stops(c: char) -> bool {
     c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '|' | '\0')
 }
 
+#[cfg(test)]
+thread_local! { static TAIL_INPUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 fn trim_tail(chars: &[char], start: usize, mut end: usize) -> usize {
+    #[cfg(test)]
+    TAIL_INPUT.set(TAIL_INPUT.get() + end - start);
+    let mut excess = [0isize; 3];
+    for c in &chars[start..end] {
+        match c {
+            '(' => excess[0] -= 1, ')' => excess[0] += 1,
+            '[' => excess[1] -= 1, ']' => excess[1] += 1,
+            '{' => excess[2] -= 1, '}' => excess[2] += 1,
+            _ => {}
+        }
+    }
     while end > start {
-        let c = chars[end - 1];
-        let open = |o: char| chars[start..end].iter().filter(|&&x| x == o).count();
-        let unbalanced = match c {
-            ')' => open('(') < open(')'),
-            ']' => open('[') < open(']'),
-            '}' => open('{') < open('}'),
-            '.' | ',' | ';' | ':' | '!' | '?' => true,
-            _ => false,
-        };
-        if !unbalanced {
-            break;
+        match chars[end - 1] {
+            ')' if excess[0] > 0 => excess[0] -= 1,
+            ']' if excess[1] > 0 => excess[1] -= 1,
+            '}' if excess[2] > 0 => excess[2] -= 1,
+            '.' | ',' | ';' | ':' | '!' | '?' => {}
+            _ => break,
         }
         end -= 1;
     }
@@ -106,10 +115,7 @@ fn relative_locations(text: &str) -> Vec<Link> {
         while start < end && matches!(chars[start], '(' | '[' | '{') {
             start += 1;
         }
-        let mut stop = end;
-        while stop > start && (matches!(chars[stop - 1], '.' | ',' | ';' | ':' | '!' | '?') || matches!(chars[stop - 1], ')' | ']' | '}') && trim_tail(&chars, start, stop) < stop) {
-            stop -= 1;
-        }
+        let stop = trim_tail(&chars, start, end);
         let token: String = chars[start..stop].iter().collect();
         let (path, location) = crate::file_location::split(&token);
         if location.is_some() && !path.contains("://") && (path.contains(['/', '\\']) || has_file_suffix(path)) {

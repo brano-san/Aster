@@ -344,3 +344,48 @@ fn quick_open_offers_addresses_with_a_port_as_web_pages() {
     assert_eq!(super::address_url("127.0.0.1:8080"), "http://127.0.0.1:8080");
     assert!(super::has_port("[fe80::1]:443") && !super::has_port("fe80::1") && !super::has_port("10.0.0.1"));
 }
+
+#[test]
+fn masked_search_uses_full_context_for_results_and_selected_fragments() {
+    let mut a = app();
+    let mut config = a.config.clone();
+    config.privacy.mask_secrets = crate::config::MaskSecrets::ScreenAndCopies;
+    config.privacy.secret_patterns = vec!["prefix[a-z]+".into()];
+    a.set_config(config);
+    let text = format!("prefix{} needle", "s".repeat(48));
+    a.focused_terminal().unwrap().lock().feed(text.as_bytes());
+    a.run(Action::SearchSessions);
+    a.paste("needle".into());
+    let reply = request(&mut a).run().unwrap();
+    a.session_search_reply(reply);
+    let label = &a.overlay.as_ref().unwrap().selected_pick().unwrap().label;
+    assert!(label.contains("needle") && !label.contains("sss"));
+    a.close_overlay();
+    {
+        let term = a.focused_terminal().unwrap();
+        let mut vt = term.lock();
+        let start = vt.viewport_point(0, 10);
+        let end = vt.viewport_point(0, 19);
+        vt.start_selection(aster_vt::SelectionType::Simple, start, aster_vt::Side::Left);
+        vt.update_selection(end, aster_vt::Side::Right);
+    }
+    a.open_search();
+    assert!(!a.search.as_ref().unwrap().query.contains("sss"));
+}
+
+#[test]
+fn masked_search_recomputes_highlight_bytes_after_replacement() {
+    let mut a = command_history_app();
+    let mut config = a.config.clone();
+    config.privacy.mask_secrets = crate::config::MaskSecrets::ScreenAndCopies;
+    config.privacy.secret_patterns = vec!["inside".into()];
+    a.set_config(config);
+    enter(&mut a);
+    a.paste("needle".into());
+    let reply = request(&mut a).run().unwrap();
+    a.session_search_reply(reply);
+    let o = a.overlay.as_ref().unwrap();
+    let label = &o.selected_pick().unwrap().label;
+    assert!(!label.contains("inside"));
+    assert_eq!(&label[o.shown[0].1[0].clone()], "needle");
+}

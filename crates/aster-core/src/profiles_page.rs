@@ -99,23 +99,20 @@ fn shown_groups(groups: &[ProfileGroup], children: &[Vec<usize>], members: &BTre
     if show_hidden {
         return vec![true; groups.len()];
     }
-    fn visit(i: usize, groups: &[ProfileGroup], children: &[Vec<usize>], members: &BTreeMap<Header, Vec<usize>>, counts: &BTreeMap<Header, usize>, state: &mut [Option<bool>]) -> bool {
-        if let Some(known) = state[i] {
-            return known;
-        }
-        state[i] = Some(false);
-        let header = Header::Group(group_key(&groups[i]).into());
+    let mut parent = vec![None; groups.len()];
+    let mut shown = vec![false; groups.len()];
+    let mut pending = Vec::new();
+    for (i, group) in groups.iter().enumerate() {
+        for &child in &children[i] { parent[child] = Some(i); }
+        let header = Header::Group(group_key(group).into());
         let visible = members.get(&header).is_some_and(|profiles| !profiles.is_empty());
         let empty = counts.get(&header).is_none_or(|&count| count == 0) && children[i].is_empty();
-        let mut shown = visible || empty;
-        for &child in &children[i] {
-            shown |= visit(child, groups, children, members, counts, state);
-        }
-        state[i] = Some(shown);
-        shown
+        if visible || empty { pending.push(i); }
     }
-    let mut state = vec![None; groups.len()];
-    (0..groups.len()).map(|i| visit(i, groups, children, members, counts, &mut state)).collect()
+    while let Some(i) = pending.pop() {
+        if !std::mem::replace(&mut shown[i], true) { pending.extend(parent[i]); }
+    }
+    shown
 }
 
 pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: &BTreeSet<Header>, query: &str, show_hidden: bool) -> Vec<TreeRow> {

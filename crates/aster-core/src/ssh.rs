@@ -18,16 +18,17 @@ pub struct Target {
 }
 
 fn host_ok(h: &str) -> bool {
-    !h.is_empty() && h.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'))
+    !h.is_empty() && !h.starts_with('-') && h.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'))
 }
 
 pub fn parse_target(text: &str) -> Option<Target> {
+    if text.chars().any(char::is_control) { return None; }
     let text = text.trim();
     if text.is_empty() || text.chars().any(char::is_whitespace) {
         return None;
     }
     let (user, rest) = match text.rsplit_once('@') {
-        Some((u, r)) if !u.is_empty() => (Some(u.to_owned()), r),
+        Some((u, r)) if !u.is_empty() && !u.starts_with('-') => (Some(u.to_owned()), r),
         Some(_) => return None,
         None => (None, text),
     };
@@ -94,6 +95,7 @@ pub fn socket_profile(address: &aster_proto::address::Address) -> Profile {
 pub fn host_profile(alias: &str, ssh: &str) -> Profile {
     let mut p = Profile::new(&format!("ssh:{alias}"), &format!("SSH: {alias}"), ssh, &[alias]);
     p.icon = Some("ssh".into());
+    if alias.starts_with('-') { p.args.insert(0, "--".into()); }
     p.ssh = Some(alias.to_owned());
     p
 }

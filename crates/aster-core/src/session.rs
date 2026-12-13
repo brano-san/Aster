@@ -92,11 +92,12 @@ pub enum ProfileLayout {
 }
 
 impl ProfileLayout {
-    fn resolve(&self, profiles: &[Profile]) -> Result<NodeState, String> {
+    fn resolve(&self, profiles: &[Profile], private: bool) -> Result<NodeState, String> {
         Ok(match self {
             Self::Pane { profile, cwd, options } => {
                 let source = profiles.iter().find(|p| &p.id == profile && p.layout.is_none()).ok_or_else(|| profile.clone())?;
                 let mut source = source.clone();
+                source.private |= private;
                 if cwd.is_some() {
                     source.cwd.clone_from(cwd);
                 }
@@ -105,7 +106,7 @@ impl ProfileLayout {
             }
             Self::Split { vertical, ratio, expanded, a, b, .. } => NodeState::Split { expanded: *expanded,
                 vertical: *vertical, ratio: if ratio.is_finite() { *ratio } else { 0.5 },
-                a: Box::new(a.resolve(profiles)?), b: Box::new(b.resolve(profiles)?),
+                a: Box::new(a.resolve(profiles, private)?), b: Box::new(b.resolve(profiles, private)?),
             },
         })
     }
@@ -181,7 +182,7 @@ impl App {
             self.queue_folder_action(crate::folder_saves::Action::Template(Box::new(request), lookup));
             return None;
         }
-        match layout.resolve(&self.profiles) {
+        match layout.resolve(&self.profiles, profile.private) {
             Ok(state) => {
                 let root = self.build(&state);
                 let mut focus = None;
@@ -229,7 +230,7 @@ impl App {
         if self.config.read_only() { return self.warn_read_only_config(); }
         let Some(tab) = self.tabs.get(self.active) else { return };
         let Some(pane) = self.panes.get(&tab.focus).filter(|p| !p.profile.private || layout) else { return };
-        let name = crate::i18n::tf("{title} (saved)", &[("title", &self.tab_title(self.active))]);
+        let name = crate::i18n::tf("{title} (saved)", &[("title", &self.public_tab_title(tab))]);
         let id = self.custom_profile_id(&name);
         let mut config = self.config.clone();
         let profile = if layout {

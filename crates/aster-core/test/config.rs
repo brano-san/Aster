@@ -256,3 +256,31 @@ fn include_names_and_broken_includes_are_reported() {
     let error = IncludedFile::parse("bad.toml", "[terminal\n").unwrap_err();
     assert!(error.starts_with("bad.toml: "), "{error}");
 }
+
+#[test]
+fn non_finite_geometry_cannot_reach_zoom_or_layout() {
+    let c = Config::parse("[terminal]\nfont-size=nan\npadding-left=inf\nline-padding=-inf\n[appearance]\ndensity=nan\nopacity=nan\n[font.variations]\nwght=nan\n").unwrap();
+    assert_eq!(c.terminal.font_size, Terminal::default().font_size);
+    assert_eq!(c.terminal.padding_left, Terminal::default().padding_left);
+    assert!(c.terminal.line_padding.is_finite() && c.appearance.density.is_finite() && c.appearance.opacity.is_finite());
+    assert!(c.font.variations.is_empty());
+    let mut a = crate::app::App::new(c, Vec::new(), true, None, std::sync::Arc::new(|| {}));
+    let mut imported = a.config().clone();
+    imported.terminal.font_size = f32::NAN;
+    a.set_config(imported);
+    assert!(a.config().terminal.font_size.is_finite());
+}
+
+#[test]
+fn each_include_uses_its_own_version_before_merging() {
+    let old = included("legacy", "[terminal]\nbracketedPaste=false\ntrimWhitespaceOnPaste=false\npadding=15\n");
+    let text = "version=2\ninclude=['legacy']\n[terminal]\npadding-left=11\n";
+    let c = Config::parse_with(text, vec![old.clone()]).unwrap();
+    assert!(!c.terminal.bracketed_paste && !c.terminal.trim_whitespace_on_paste);
+    assert_eq!(c.terminal.padding_left, 11.0);
+    assert_eq!(c.terminal.padding_right, 15.0);
+    assert!(!c.to_text().contains("bracketed-paste"));
+    let c = Config::parse_with("[terminal]\nbracketedPaste=true", vec![old]).unwrap();
+    assert!(c.terminal.bracketed_paste);
+    assert!(IncludedFile::parse("broken", "version=-1").is_err());
+}

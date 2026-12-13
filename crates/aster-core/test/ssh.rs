@@ -28,3 +28,12 @@ fn targets_become_openssh_arguments_and_profiles() {
     let h = host_profile("prod", "/usr/bin/ssh");
     assert_eq!((h.name.as_str(), h.args.as_slice()), ("SSH: prod", &["prod".to_owned()][..]));
 }
+
+#[test]
+fn connection_components_never_become_client_options() {
+    for value in ["-name", "-user@host", "user@-host", "[-name]:22", "u\0ser@host", "user@host\r"] {
+        assert!(parse_target(value).is_none());
+    }
+    assert!(parse_target("build-user@host-name:22").is_some());
+    assert_eq!(host_profile("-alias", "ssh").args, ["--", "-alias"]);
+}

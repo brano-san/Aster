@@ -541,3 +541,13 @@ fn serial_editor_offers_only_supported_framing_and_flow() {
     let local = editor::ProfileEditor::defaults("local", &ProfileDefaults::default(), &Config::default(), &[], &[]);
     assert_eq!(local.tabs.iter().flat_map(|tab| &tab.fields).any(|f| f.label == "Run as administrator"), cfg!(windows));
 }
+
+#[test]
+fn group_visibility_propagates_through_cycles_and_deep_parent_chains() {
+    let mut groups = vec![group("a", "A", "b"), group("b", "B", "a")];
+    let members = BTreeMap::from([(Header::Group("a".into()), vec![0])]);
+    assert_eq!(shown_groups(&groups, &[vec![1], vec![0]], &members, &BTreeMap::new(), false), [true, true]);
+    groups = (0..20_000).map(|i| group(&i.to_string(), "name", "")).collect();
+    let children: Vec<_> = (0..groups.len()).map(|i| (i + 1 < groups.len()).then_some(i + 1).into_iter().collect()).collect();
+    assert!(shown_groups(&groups, &children, &BTreeMap::new(), &BTreeMap::new(), false).into_iter().all(|v| v));
+}

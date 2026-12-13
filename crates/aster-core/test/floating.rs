@@ -63,3 +63,31 @@ fn the_floating_rectangle_stays_inside_the_content() {
     let tiny = floating_rect(Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
     assert!(tiny.w <= 200.0 && tiny.h <= 100.0);
 }
+
+#[test]
+fn splitting_a_floating_pane_never_changes_the_tiled_tree() {
+    for empty in [true, false] {
+        let mut a = app();
+        if empty { a.close_tab(0); }
+        let tiled = a.focused_pane();
+        a.run(Action::ToggleFloating);
+        let before = a.panes.len();
+        a.run(Action::SplitRight);
+        assert_eq!(a.panes.len(), before);
+        assert_eq!(a.tabs.get(a.active).map(|t| t.focus), tiled);
+    }
+}
+
+#[test]
+fn a_new_view_and_tab_receive_focus_over_a_floating_pane() {
+    let mut a = app();
+    a.toggle_floating();
+    let floating = a.focused_pane().unwrap();
+    let view = a.open_view("result".into(), "report", None);
+    assert_eq!(a.focused_pane(), Some(view));
+    a.toggle_floating();
+    assert_eq!(a.focused_pane(), Some(floating));
+    a.open_default_tab();
+    assert_eq!(a.focused_pane(), Some(a.tabs[a.active].focus));
+    assert!(a.panes.contains_key(&floating));
+}

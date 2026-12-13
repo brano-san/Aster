@@ -3367,7 +3367,7 @@ fn opening_a_modal_cancels_an_underlying_drag_and_blocks_wheel() {
     a.close_overlay();
     a.open_settings();
     a.frame(&mut gfx, false);
-    a.ask_paste("first\nsecond".into(), crate::paste::PasteReason::Multiline);
+    a.ask_paste_for("first\nsecond".into(), crate::paste::PasteReason::Multiline, a.paste_targets(), false);
     a.on_event(Event::Wheel { dx: 0.0, dy: -4.0 });
     assert_eq!(a.settings.as_ref().unwrap().scroll, 0.0);
 }
@@ -3580,4 +3580,126 @@ fn command_menu_uses_clicked_block_masks_copies_and_waits_for_a_prompt() {
     vt.lock().feed(b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
     a.command_target_action(target, Action::RunCommandAgain);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes == b"print sample\r")));
+}
+
+#[test]
+fn reconnect_status_fits_before_buttons_and_hover_includes_details() {
+    #[derive(Default)]
+    struct Labels(Vec<String>);
+    impl TextBackend for Labels {
+        fn shape(&mut self, text: &str, style: FontStyle, out: &mut ShapedText) {
+            self.0.push(text.to_owned());
+            Mono.shape(text, style, out);
+        }
+        fn rasterize(&mut self, key: GlyphKey, out: &mut GlyphBitmap) -> bool { Mono.rasterize(key, out) }
+        fn metrics(&mut self, style: FontStyle) -> FontMetrics { Mono.metrics(style) }
+    }
+    crate::i18n::set_language("en");
+    let (mut a, _) = app();
+    a.config.appearance.animations = crate::config::Animations::Off;
+    a.set_viewport(1000, 700, 1.0);
+    a.open_tab(Profile { name: "Remote".repeat(32), ssh: Some("user@host".into()), ..Default::default() });
+    let mut g = Gfx::new(Labels::default(), 1024);
+    a.frame(&mut g, false);
+    let id = a.focused_pane().unwrap();
+    let now = a.clock();
+    a.ssh_status.entry(id).or_default().ended("connection lost".into(), now, Some(now + std::time::Duration::from_secs(1)));
+    let toolbar = a.ssh_toolbar(id, a.layout.panes[0].1).unwrap();
+    let chip = toolbar.status.unwrap();
+    a.mouse = (chip.x + 2.0, chip.y + 2.0);
+    a.frame(&mut g, false);
+    let label = g.text.0.iter().find(|line| line.starts_with("Reconnect") && line.ends_with('…')).unwrap();
+    assert!(chip.x + 19.0 + label.chars().count() as f32 * 8.0 <= chip.right());
+    assert!(chip.right() < toolbar.buttons[0].x);
+    assert!(g.text.0.iter().any(|line| line.contains("attempt 1")));
+    assert!(g.text.0.iter().any(|line| line.contains("connection lost")));
+}
+
+#[test]
+fn closing_an_earlier_tab_never_retargets_rename_close_or_menu() {
+    let (mut a, _) = app();
+    for _ in 0..3 { a.open_default_tab(); }
+    a.start_rename(1);
+    a.rename.as_mut().unwrap().text = "edited".into();
+    a.close_tab(0);
+    a.commit_rename();
+    assert!(a.tabs[1].title.is_none());
+    a.open_default_tab();
+    a.chrome = a.tab_chrome();
+    a.drag = Drag::TabClose(1);
+    a.close_tab(0);
+    assert_eq!(a.drag, Drag::None);
+    a.open_tab_menu(0, 40.0, 10.0);
+    assert!(a.menu.is_some());
+    a.close_tab(0);
+    assert!(a.menu.is_none());
+}
+
+#[test]
+fn keyboard_focus_switches_the_zoomed_leaf_and_drawn_terminal_together() {
+    let (mut a, mut g) = app();
+    a.open_default_tab();
+    let first = a.focused_pane().unwrap();
+    a.run(Action::SplitRight);
+    a.tabs[0].zoomed = a.focused_pane();
+    a.step_pane(1);
+    assert_eq!(a.tabs[0].zoomed, Some(first));
+    a.frame(&mut g, false);
+    assert_eq!(a.layout.panes.len(), 1);
+    assert_eq!(a.layout.panes[0].0, first);
+    assert_eq!(a.focused_pane(), Some(first));
+}
+
+#[test]
+fn a_bell_flood_is_batched_and_the_protocol_reply_survives() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let mut a = App::new(Config::default(), vec![Profile::new("shell", "Shell", "shell", &[])], true, None, std::sync::Arc::new(move || { calls.fetch_add(1, Ordering::Relaxed); }));
+    a.open_default_tab();
+    let vt = a.focused_terminal().unwrap();
+    count.store(0, Ordering::Relaxed);
+    vt.lock().feed(&[7; 8192]);
+    vt.lock().feed(b"\x1b[5n");
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    a.woken();
+    assert!(count.load(Ordering::Relaxed) > 1);
+    for _ in 0..20 { a.woken(); }
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes == b"\x1b[0n")));
+}
+
+#[test]
+fn wrapping_long_unicode_lines_shapes_only_bounded_prefixes() {
+    struct Count(usize);
+    impl TextBackend for Count {
+        fn shape(&mut self, text: &str, style: FontStyle, out: &mut ShapedText) {
+            self.0 = self.0.max(text.len());
+            Mono.shape(text, style, out);
+        }
+        fn rasterize(&mut self, key: GlyphKey, out: &mut GlyphBitmap) -> bool { Mono.rasterize(key, out) }
+        fn metrics(&mut self, style: FontStyle) -> FontMetrics { Mono.metrics(style) }
+    }
+    let mut g = Gfx::new(Count(0), 1024);
+    let text = "аб界".repeat(256);
+    let style = FontStyle::new(aster_gfx::text::FontFamily::Ui, 12.0, false);
+    let rows = crate::view::wrapped_info(&mut g, &text, style, 96.0);
+    assert_eq!(rows.concat(), text);
+    assert!(rows.iter().all(|row| row.chars().count() <= 12));
+    assert!(g.text.0 <= 128);
+    assert_eq!(crate::view::wrapped_info(&mut g, "界а", style, 0.0), ["界", "а"]);
+}
+
+#[test]
+fn localized_ssh_reconnect_label_has_space_inside_its_button() {
+    let (mut a, mut g) = app();
+    crate::i18n::set_language("ru");
+    a.set_viewport(1000, 700, 1.0);
+    a.open_tab(Profile { ssh: Some("user@host".into()), ..Default::default() });
+    a.frame(&mut g, false);
+    let id = a.focused_pane().unwrap();
+    let toolbar = a.ssh_toolbar(id, a.layout.panes[0].1).unwrap();
+    let style = FontStyle::new(aster_gfx::text::FontFamily::Ui, 12.0, false);
+    let width = g.measure(crate::i18n::t("Reconnect"), style);
+    crate::i18n::set_language("en");
+    assert!(toolbar.buttons[0].w >= width + 10.0);
 }

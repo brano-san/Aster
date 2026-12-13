@@ -66,17 +66,17 @@ impl App {
     pub(crate) fn record_command(&mut self, pane: PaneId, mut command: aster_vt::CompletedCommand) {
         let Some(p) = self.panes.get(&pane) else { return };
         if !self.config.terminal.command_history || p.profile.private || p.profile.viewer || command.text.trim().is_empty() { return; }
-        let host = p.profile.ssh.as_deref().and_then(crate::ssh::parse_target).map(|target| target.host);
+        let host = p.profile.ssh.as_deref().and_then(crate::ssh::parse_target).map(|target| self.redact_output(target.host));
         command.text = self.redact_output(command.text);
         command.timing.cwd = command.timing.cwd.map(|dir| self.redact_output(dir));
-        self.effects.push(Effect::AppendHistory(Entry { command, profile: p.profile.name.clone(), host }));
+        self.effects.push(Effect::AppendHistory(Entry { command, profile: self.redact_output(p.profile.name.clone()), host }));
     }
 
     pub(crate) fn search_history(&mut self) {
         let Some(id) = self.focused_pane() else { return };
         let Some(pane) = self.panes.get(&id) else { return };
         let request = crate::search_sessions::next_id();
-        let search = HistorySearch { entries: Default::default(), cwd: pane.terminal.lock().cwd().map(str::to_owned), profile: pane.profile.name.clone(), request };
+        let search = HistorySearch { entries: Default::default(), cwd: pane.terminal.lock().cwd().map(str::to_owned), profile: self.redact_output(pane.profile.name.clone()), request };
         self.open_overlay(OverlayKind::SavedCommands(id));
         self.overlay.as_mut().unwrap().history = Some(search);
         self.effects.push(Effect::ReadHistory(request));

@@ -125,3 +125,15 @@ fn masked_last_command_output_never_copies_token_values() {
     let text = a.take_effects().into_iter().find_map(|e| if let Effect::SetClipboard(s) = e { Some(s) } else { None }).unwrap();
     assert_eq!(text.trim(), "AUTH_TOKEN=[redacted]");
 }
+
+#[test]
+fn hidden_floating_connection_participates_in_window_confirmation() {
+    let mut a = app(1);
+    a.toggle_floating();
+    let id = a.visible_floating().unwrap();
+    a.panes.get_mut(&id).unwrap().profile.ssh = Some("host".into());
+    a.hide_floating();
+    a.on_event(Event::CloseRequested);
+    assert!(a.close_confirm().is_some_and(|c| c.ssh));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+}

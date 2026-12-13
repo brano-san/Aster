@@ -404,3 +404,81 @@ fn a_split_remembers_the_folder_it_inherited_before_the_shell_reports_one() {
     let NodeState::Pane(p) = b.as_ref() else { panic!("pane") };
     assert_eq!(p.cwd.as_deref(), Some(r"D:\work"));
 }
+
+#[test]
+fn rapid_launches_spawn_every_requested_pane_once_across_frame_batches() {
+    for batches in [&[1, 1, 1, 1, 1][..], &[2, 2, 1], &[5]] {
+        let (mut a, mut g) = app();
+        let mut requested = Vec::new();
+        let mut started = Vec::new();
+        for &count in batches.iter().chain([0].iter()) {
+            for _ in 0..count {
+                let arg = requested.len().to_string();
+                a.run_command(&["tool".into(), arg.clone()], None);
+                requested.push((a.focused_pane().unwrap(), vec![arg]));
+            }
+            a.frame(&mut g, false);
+            started.extend(a.take_effects().into_iter().filter_map(|e| match e {
+                Effect::Spawn { pane, launch, .. } => Some((pane, launch.args)),
+                _ => None,
+            }));
+            assert_eq!(started, requested, "{batches:?}");
+        }
+    }
+}
+
+#[test]
+fn rapid_launches_include_inactive_profiles_but_skip_paused_and_closed_panes() {
+    let (mut a, mut g) = app();
+    a.open_default_tab();
+    let first = a.focused_pane().unwrap();
+    a.run_task(&["paused".into()], None, true);
+    a.open_default_tab();
+    a.close_tab(a.active);
+    assert!(a.open_named_profile("local:b"));
+    let last = a.focused_pane().unwrap();
+    a.frame(&mut g, false);
+    let started: Vec<_> = a.take_effects().into_iter().filter_map(|e| match e {
+        Effect::Spawn { pane, .. } => Some(pane),
+        _ => None,
+    }).collect();
+    assert_eq!(started, [first, last]);
+}
+
+#[test]
+fn private_layout_and_split_mark_each_launch_before_session_capture() {
+    let (mut a, _) = app();
+    let leaf = |profile: &str| Box::new(ProfileLayout::Pane { profile: profile.into(), cwd: None, options: Default::default() });
+    let layout = ProfileLayout::Split { vertical: true, ratio: 0.5, expanded: None, options: Default::default(), a: leaf("local:a"), b: leaf("local:b") };
+    a.open_tab(Profile { private: true, layout: Some(layout), ..Default::default() });
+    a.split_with(crate::panes::Side::Right, a.find_profile("local:b").unwrap());
+    assert_eq!(a.panes.len(), 3);
+    assert!(a.panes.values().all(|p| p.profile.private && p.pending.as_ref().unwrap().private));
+    assert!(a.snapshot().tabs.is_empty());
+    assert!(a.cli_panes().is_empty());
+    assert!(!a.find_profile("local:b").unwrap().private);
+}
+
+#[test]
+fn rapid_launches_start_splits_even_after_tab_switch_or_window_transfer() {
+    let (mut a, mut g) = app();
+    let (mut b, mut other) = app();
+    a.open_default_tab();
+    let first = a.focused_pane().unwrap();
+    let split = a.cli_split(first, true, None, &["tool".into(), "split".into()]).unwrap();
+    a.run_command(&["tool".into(), "moved".into()], None);
+    let moved = a.focused_pane().unwrap();
+    assert!(a.move_live_pane(moved, &mut b));
+    a.open_default_tab();
+    b.open_default_tab();
+    for _ in 0..2 {
+        a.frame(&mut g, false);
+        b.frame(&mut other, false);
+    }
+    let started = |a: &mut App| a.take_effects().into_iter().filter_map(|e| match e {
+        Effect::Spawn { pane, launch, .. } if pane == moved || pane == split => Some((pane, launch.args)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(started(&mut a), [(split, vec![String::from("split")])]);
+    assert_eq!(started(&mut b), [(moved, vec![String::from("moved")])]);
+}

@@ -45,6 +45,20 @@ pub(crate) struct Requests {
 }
 
 impl App {
+    pub(crate) fn session_targets(&self) -> Vec<(PaneId, u64)> {
+        self.paste_targets().into_iter().filter_map(|id| self.panes.get(&id).map(|p| (id, p.generation))).collect()
+    }
+
+    pub(crate) fn cancel_session_input(&mut self, pane: PaneId) {
+        use crate::close::CloseTarget;
+        self.cancel_type_secret(pane);
+        self.pane_profile_probe.take_if(|probe| probe.pane == pane);
+        self.close_confirm.take_if(|c| matches!(c.target, CloseTarget::PaneProfile(id, _) | CloseTarget::Restart(id) if id == pane));
+        if self.running_macro.as_ref().is_some_and(|r| r.pane == Some(pane) || r.targets.iter().any(|(id, _)| *id == pane)) {
+            self.stop_macro(crate::i18n::t("Macro cancelled"));
+        }
+    }
+
     pub(crate) fn recipient(&self, pane: PaneId) -> Option<Recipient> {
         let p = self.panes.get(&pane)?;
         if p.exited.is_some() || p.disconnected { return None; }

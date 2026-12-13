@@ -10,15 +10,14 @@ use crate::theme::Theme;
 use crate::view::{self, Chrome};
 use aster_gfx::render::Rect;
 use aster_vt::schemes::{self, Scheme};
-use aster_vt::{CursorShape, FairMutex, Options, Palette, Scroll, SelectionType, Sink, Size, TermMode, Terminal, VtEvent};
+use aster_vt::{CursorShape, FairMutex, Options, Palette, Scroll, SelectionType, Size, TermMode, Terminal, VtEvent};
 pub use aster_vt::{Progress, ProgressState};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use crate::terminal_events::{Queue, Route as EventRoute};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub type Shared = Arc<FairMutex<Terminal>>;
-pub(crate) type EventRoute = Arc<std::sync::RwLock<(Sender<(PaneId, u64, VtEvent)>, Wake)>>;
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub type ChildrenProbe = Arc<dyn Fn(u32) -> Vec<String> + Send + Sync>;
 
@@ -382,8 +381,7 @@ pub struct App {
     pub(crate) busy: crate::busy::Busy,
     last_frame: Option<Instant>,
     pub(crate) resizing: bool,
-    pub(crate) events: Receiver<(PaneId, u64, VtEvent)>,
-    pub(crate) sender: Sender<(PaneId, u64, VtEvent)>,
+    pub(crate) events: Arc<std::sync::Mutex<Queue>>,
     pub(crate) wake: Wake,
     pub(crate) home: Option<String>,
     pub(crate) ssh: Option<String>,
@@ -533,10 +531,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: Config, detected: Vec<Profile>, system_dark: bool, home: Option<String>, wake: Wake) -> App {
+    pub fn new(mut config: Config, detected: Vec<Profile>, system_dark: bool, home: Option<String>, wake: Wake) -> App {
+        config.normalize_geometry();
         let mut profiles = detected.clone();
         profiles.extend(config.profiles.iter().cloned());
-        let (sender, events) = channel();
         let keymap = Keymap::with_mru(&config.hotkeys, config.appearance.mru_tabs);
         let invalid_quick_pattern = config.invalid_quick_select_patterns().next().cloned();
         let mut app = App {
@@ -603,8 +601,7 @@ impl App {
             busy: crate::busy::Busy::default(),
             last_frame: None,
             resizing: false,
-            events,
-            sender,
+            events: Default::default(),
             wake,
             home,
             ssh: None,
@@ -1081,7 +1078,8 @@ impl App {
         self.apply_terminal_options();
     }
 
-    pub fn set_config(&mut self, config: Config) {
+    pub fn set_config(&mut self, mut config: Config) {
+        config.normalize_geometry();
         if !config.mouse.hide_while_typing { self.hide_pointer(false); }
         let background_changed = self.config.appearance.background_image != config.appearance.background_image;
         let schemes_changed = self.config.color_schemes != config.color_schemes;
@@ -1120,6 +1118,7 @@ impl App {
             self.effects.push(Effect::WindowFrame(config.appearance.window_frame));
         }
         if self.config.privacy != config.privacy {
+            if self.overlay.as_ref().is_some_and(|o| o.kind.searches_output()) { self.close_overlay(); }
             self.secret_patterns = config.privacy.patterns();
             self.effects.push(Effect::LogMask(self.secret_patterns.clone()));
             if config.privacy.mask_secrets != crate::config::MaskSecrets::Off { self.last_mask_mode = config.privacy.mask_secrets; }
@@ -1250,7 +1249,7 @@ impl App {
         let inherited = inherited.filter(|_| !native_ssh || profile.ssh_options.as_ref().and_then(|o| o.remember_cwd) == Some(true));
         let id = self.pane_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let size = Size::new(80, 24);
-        let route = Arc::new(std::sync::RwLock::new((self.sender.clone(), self.wake.clone())));
+        let route = Arc::new(std::sync::RwLock::new((Arc::downgrade(&self.events), self.wake.clone())));
         let sink = Self::terminal_sink(route.clone(), id, 0);
         let terminal = Arc::new(FairMutex::new(Terminal::new(size, self.options(), sink)));
         terminal.lock().multiplexer_integration = self.config.terminal.multiplexer_integration;
@@ -1296,14 +1295,6 @@ impl App {
     pub fn share_window_ids(&mut self, panes: Arc<std::sync::atomic::AtomicU64>, transfers: Arc<std::sync::atomic::AtomicU64>) {
         self.pane_ids = panes;
         self.transfer_seq = transfers;
-    }
-
-    fn terminal_sink(route: EventRoute, id: PaneId, generation: u64) -> Sink {
-        Arc::new(move |event| {
-            let target = route.read().unwrap();
-            let _ = target.0.send((id, generation, event));
-            (target.1)();
-        })
     }
 
     pub fn open_tab(&mut self, profile: Profile) {
@@ -1382,14 +1373,17 @@ impl App {
         }
     }
 
-    pub(crate) fn split_with(&mut self, side: Side, profile: Profile) {
+    pub(crate) fn split_with(&mut self, side: Side, mut profile: Profile) {
         if self.focused_pane().is_some_and(|p| self.multiplexers.routes.contains_key(&p)) { return; }
         let Some(focus) = self.focused_pane().filter(|p| *p != SETTINGS_PANE) else { return self.open_tab(profile) };
+        if self.tabs.get(self.active).is_none_or(|tab| !tab.root.contains(focus)) { return; }
         let effective = crate::profile::effective(&profile, &self.config);
+        profile.private |= self.panes.get(&focus).is_some_and(|p| p.profile.private && !p.profile.viewer);
         let same_profile = self.panes.get(&focus).is_some_and(|p| p.profile.id == profile.id);
         let (cwd, lookup) = if same_profile || effective.cwd.is_none() { self.inherited_folder(&effective) } else { (None, None) };
         let Some((root, id)) = self.profile_tree(profile, cwd, Some(side)) else { return };
         if let Some(p) = self.panes.get_mut(&id) { p.folder.inherited = lookup; }
+        self.background_launches.extend(root.panes());
         let tab = &mut self.tabs[self.active];
         tab.zoomed = None;
         tab.root.split_tree(focus, side, root);
@@ -1403,6 +1397,7 @@ impl App {
         if self.close_floating_pane(pane) {
             return;
         }
+        self.mux_event(pane, aster_vt::multiplexer::Event::Exit);
         let Some(ti) = self.tabs.iter().position(|t| t.root.contains(pane)) else {
             return self.close_hidden_pane(pane);
         };
@@ -1418,8 +1413,7 @@ impl App {
 
     pub(crate) fn release_pane(&mut self, pane: PaneId) {
         self.mux_event(pane,aster_vt::multiplexer::Event::Exit);
-        if let Some(editor) = &mut self.paste_editor { editor.targets.retain(|target| target.pane != pane); }
-        if self.paste_editor.as_ref().is_some_and(|e| e.targets.is_empty()) { self.paste_editor = None; }
+        self.remove_paste_target(pane);
         self.clear_command_watch(pane);
         self.forget_output_watch_pane(pane);
         self.command_bookmarks.remove(&pane);
@@ -1456,7 +1450,7 @@ impl App {
             self.close_search();
         }
         self.pane_rename.take_if(|edit| edit.pane == pane);
-        self.pane_profile_probe.take_if(|probe| probe.pane == pane);
+        self.cancel_session_input(pane);
         if let Some(p) = self.panes.remove(&pane) {
             if p.exited.is_none() && !p.task_paused {
                 self.effects.push(Effect::Kill { pane, host_id: p.host_id });
@@ -1480,10 +1474,7 @@ impl App {
     pub(crate) fn remove_tab(&mut self, index: usize) {
         if self.close_mux_window(self.tabs[index].key) { return; }
         if let Some(state) = self.tab_state(index) {
-            if self.closed_tabs.len() == CLOSED_TABS {
-                self.closed_tabs.remove(0);
-            }
-            self.closed_tabs.push(state);
+            self.push_closed_tab(state);
         }
         let tab = self.tabs.remove(index);
         self.mru.remove(tab.key);
@@ -1494,6 +1485,7 @@ impl App {
     }
 
     pub(crate) fn after_tab_removed(&mut self, index: usize) {
+        self.cancel_tab_interactions();
         if self.tabs.is_empty() {
             if !self.close_window_if_no_tabs() {
                 self.active = 0;
@@ -1605,6 +1597,7 @@ impl App {
             }
         }
         if index < self.tabs.len() && index != self.active {
+            self.menu = None;
             self.reset_shortcut();
             if self.global_transfers_open() && self.files.is_some() { self.close_files(); }
             self.active = index;
@@ -1707,6 +1700,14 @@ impl App {
         let mut title = String::new();
         self.write_tab_title(tab, &mut title);
         title
+    }
+
+    pub(crate) fn public_tab_title(&self, tab: &Tab) -> String {
+        if self.panes.get(&tab.focus).is_none_or(|p| !p.profile.private) {
+            return self.title_for_tab(tab);
+        }
+        let Some(pane) = tab.root.panes().into_iter().filter_map(|id| self.panes.get(&id)).find(|p| !p.profile.private) else { return String::new() };
+        pane.title.clone().unwrap_or_else(|| pane.profile.name.clone())
     }
 
     pub(crate) fn write_tab_title(&self, tab: &Tab, out: &mut String) {
@@ -1891,10 +1892,16 @@ impl App {
     pub(crate) fn paste_terminal(&mut self, text: String) {
         if self.tabs.is_empty() { return; }
         if self.broadcast.is_none() && self.focused_pane().is_some_and(|id| self.input_blocked(id)) { return; }
-        if let Some(reason) = self.needs_paste_warning(&text, self.paste_mode()) {
-            return self.ask_paste(text, reason);
+        let targets: Vec<_> = self.paste_targets().into_iter().filter_map(|id| {
+            if self.input_blocked(id) { return None; }
+            self.pane_paste_mode(id).map(|mode| (id, mode))
+        }).collect();
+        if targets.is_empty() { return; }
+        let bracketed = targets.iter().all(|(_, mode)| mode.contains(TermMode::BRACKETED_PASTE));
+        if let Some(reason) = self.needs_paste_warning(&text, bracketed) {
+            return self.ask_paste_for(text, reason, targets.into_iter().map(|(id, _)| id).collect(), false);
         }
-        self.paste_now(&text);
+        for (pane, mode) in targets { self.send_paste_with_mode(pane, &text, 0, 0, mode); }
     }
 
     pub(crate) fn paste_mode(&self) -> TermMode {
@@ -1909,16 +1916,18 @@ impl App {
         if self.broadcast.is_some() { self.broadcast_targets() } else { self.focused_pane().into_iter().collect() }
     }
 
-    pub(crate) fn paste_now(&mut self, text: &str) {
-        let targets = self.paste_targets();
-        for pane in targets { self.send_paste(pane, text, 0, 0); }
+    fn pane_paste_mode(&self, pane: PaneId) -> Option<TermMode> {
+        if self.mux_source(pane) == Some(pane) { return None; }
+        let mut mode = self.panes.get(&pane)?.terminal.lock().mode();
+        if !self.config.terminal.bracketed_paste { mode.remove(TermMode::BRACKETED_PASTE); }
+        Some(mode)
     }
 
     pub(crate) fn send_paste(&mut self, pane: PaneId, text: &str, chars: usize, delay_ms: u32) {
-        if self.mux_source(pane) == Some(pane) { return; }
-        let Some(p) = self.panes.get_mut(&pane) else { return };
-        let mut mode = p.terminal.lock().mode();
-        if !self.config.terminal.bracketed_paste { mode.remove(TermMode::BRACKETED_PASTE); }
+        if let Some(mode) = self.pane_paste_mode(pane) { self.send_paste_with_mode(pane, text, chars, delay_ms, mode); }
+    }
+
+    fn send_paste_with_mode(&mut self, pane: PaneId, text: &str, chars: usize, delay_ms: u32, mode: TermMode) {
         let trim = self.config.terminal.trim_whitespace_on_paste;
         let raw_controls = self.config.terminal.paste_raw_controls;
         if text.len() <= crate::paste_stream::THRESHOLD && chars == 0 && delay_ms == 0 {
@@ -2049,6 +2058,7 @@ impl App {
             if tab.root.reveal_stack(pane) { self.dirty = true; }
             if tab.root.contains(pane) && tab.focus != pane {
                 tab.focus = pane;
+                if tab.zoomed.is_some() { tab.zoomed = Some(pane); }
                 self.update_announcer(self.clock());
                 self.reset_blink();
                 self.dirty = true;
@@ -2871,7 +2881,15 @@ impl App {
         self.reset_session(pane, true);
     }
 
+    fn cancel_session_search(&mut self, pane: PaneId) {
+        if self.search.as_ref().is_some_and(|s| s.pane == pane) { self.close_search(); }
+    }
+
     fn reset_session(&mut self, pane: PaneId, restart: bool) {
+        if self.panes.get(&pane).is_none_or(|p| p.retry_launch.is_none()) { return; }
+        self.mux_event(pane, aster_vt::multiplexer::Event::Exit);
+        self.cancel_session_input(pane);
+        self.cancel_session_search(pane);
         let options = self.options();
         let Some(p) = self.panes.get_mut(&pane) else { return };
         let Some(launch) = p.retry_launch.as_ref() else { return };
@@ -2909,8 +2927,7 @@ impl App {
             p.terminal.lock().feed(format!("\r\n{notice}\r\n").as_bytes());
         }
         self.dirty = true;
-        if let Some(editor) = &mut self.paste_editor { editor.targets.retain(|target| target.pane != pane); }
-        if self.paste_editor.as_ref().is_some_and(|e| e.targets.is_empty()) { self.paste_editor = None; }
+        self.remove_paste_target(pane);
         self.clear_command_watch(pane);
         self.end_file_transfers(pane);
         if self.files.as_ref().is_some_and(|page| page.pane == pane) { self.close_files(); }
@@ -2926,6 +2943,9 @@ impl App {
         let options = self.options();
         let p = self.panes.get_mut(&pane).unwrap();
         let launch = p.task_launch.as_deref().unwrap().clone();
+        self.cancel_session_input(pane);
+        self.cancel_session_search(pane);
+        let p = self.panes.get_mut(&pane).unwrap();
         p.generation += 1;
         let sink = Self::terminal_sink(p.route.clone(), pane, p.generation);
         let terminal = p.terminal.lock().next_session(options, sink, launch.cwd.clone());
@@ -3021,6 +3041,7 @@ impl App {
     }
 
     fn explode_tab(&mut self) {
+        if self.tabs.get(self.active).is_some_and(|t| self.multiplexers.routes.contains_key(&t.focus)) { return; }
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let panes = tab.root.panes();
         let Some((&first, rest)) = panes.split_first() else { return };
@@ -3041,6 +3062,7 @@ impl App {
     }
 
     fn combine_tabs(&mut self) {
+        if self.tabs.iter().any(|t| self.multiplexers.routes.contains_key(&t.focus)) { return; }
         if self.tabs.iter().filter(|t| t.focus != SETTINGS_PANE).count() < 2 {
             return;
         }
@@ -4350,12 +4372,6 @@ impl App {
         self.dirty = true;
     }
 
-    fn drain_terminal_events(&mut self) {
-        while let Ok((pane, generation, ev)) = self.events.try_recv() {
-            self.apply_terminal_event(pane, generation, ev);
-        }
-    }
-
     pub(crate) fn apply_terminal_event(&mut self, pane: PaneId, generation: u64, ev: VtEvent) {
         if self.panes.get(&pane).is_none_or(|p| p.generation != generation) { return; }
         match ev {
@@ -4391,9 +4407,10 @@ impl App {
 
     pub fn exited(&mut self, pane: PaneId, code: Option<u32>) {
         self.group_result(pane, false);
-        self.drain_terminal_events();
+        self.flush_pane_events(pane);
         self.poll_background_activity(Instant::now());
         self.mux_event(pane,aster_vt::multiplexer::Event::Exit);
+        self.cancel_session_input(pane);
         self.shell_command_session_ended(pane, code);
         if self.files.as_ref().is_some_and(|page| page.pane == pane) && self.panes.get(&pane).is_some_and(|p| p.files_only) {
             self.close_files();
@@ -4443,6 +4460,7 @@ impl App {
                 let now = Instant::now();
                 let delay = if link_lost { p.ssh_retry.delay(now) } else { RECONNECT_DELAY };
                 p.reconnect_at = Some(now + delay);
+                self.cancel_session_search(pane);
                 self.schedule_timer();
             }
             _ => {

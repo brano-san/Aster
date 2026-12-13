@@ -64,7 +64,7 @@ pub fn build(config: &Config, detected: &[Profile], recent: &[String], folders: 
 impl App {
     pub fn reported_local_cwd(&self) -> Option<String> {
         let pane = self.panes.get(&self.focused_pane()?)?;
-        if !pane.profile.is_local() || pane.profile.is_wsl() || pane.profile.id.starts_with("ssh:") {
+        if pane.profile.private || !pane.profile.is_local() || pane.profile.is_wsl() || pane.profile.id.starts_with("ssh:") {
             return None;
         }
         pane.terminal.lock().cwd().map(str::to_owned)

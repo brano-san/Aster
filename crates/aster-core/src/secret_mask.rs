@@ -233,6 +233,31 @@ impl Patterns {
         masked
     }
 
+    pub(crate) fn mask_search_preview(&self, vt: &aster_vt::Terminal, hit: &mut aster_vt::buffer_text::BufferMatch, first: usize, last: usize) {
+        use aster_vt::buffer_text::MatchPreview;
+        let highlight = hit.preview.as_ref().is_some_and(|p| p.highlight.is_some());
+        let mut preview = MatchPreview { text: String::new(), highlight: None };
+        if let Some(line) = vt.logical_line_at(hit.line) {
+            let spans = self.spans(&line.text, &mut copy_state(vt, line.first));
+            let start = hit.first.saturating_sub(32).max(first);
+            if start > first { preview.text.push('…'); }
+            let end = (start + 128).min(last);
+            for cell in line.cells.iter().filter(|c| c.row == hit.line && (start..end).contains(&c.columns.start)) {
+                let before = preview.text.len();
+                let i = spans.partition_point(|s| s.end <= cell.bytes.start);
+                if cell.private || spans.get(i).is_some_and(|s| s.start < cell.bytes.end) {
+                    preview.text.push('•');
+                } else {
+                    preview.text.push_str(&line.text[cell.bytes.clone()]);
+                }
+                if highlight && cell.columns.start >= hit.first && (hit.end_line > hit.line || cell.columns.start <= hit.last) {
+                    preview.highlight.get_or_insert(before..before).end = preview.text.len();
+                }
+            }
+        }
+        hit.preview = Some(preview);
+    }
+
     pub(crate) fn fragment(&self, vt: &aster_vt::Terminal, visible: usize, column: usize, text: &str) -> String {
         let row = vt.viewport_point(visible, column).line.0;
         if let Some(line) = vt.logical_line_at(row) {
@@ -389,7 +414,7 @@ impl Screen {
         for (row, inside) in checkpoints { vt.record_pem_checkpoint(row, inside); }
         self.pending = state.is_none();
         self.last_start = state.map(|state| (target, state));
-        (first, state.unwrap_or_default())
+        (first, state.unwrap_or(PemState(true)))
     }
 
     pub(crate) fn update(&mut self, vt: &mut aster_vt::Terminal, patterns: &Patterns, generations: &[u64]) {

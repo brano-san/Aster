@@ -144,13 +144,22 @@ fn baseline<B: TextBackend>(g: &mut Gfx<B>, r: Rect, style: FontStyle) -> f32 {
     (r.y + (r.h + m.ascent - m.descent) / 2.0).round()
 }
 
-fn wrapped_info<B: TextBackend>(g: &mut Gfx<B>, text: &str, style: FontStyle, width: f32) -> Vec<String> {
+pub(crate) fn wrapped_info<B: TextBackend>(g: &mut Gfx<B>, text: &str, style: FontStyle, width: f32) -> Vec<String> {
     #[cfg(test)]
     crate::settings::record_list_work(0, 1);
     let mut lines = Vec::new();
     for mut line in text.lines() {
-        while !line.is_empty() && g.measure(line, style) > width {
-            let mut end = g.hit(line, style, width);
+        while !line.is_empty() {
+            let mut limit = 64usize;
+            let prefix = loop {
+                let mut at = limit.min(line.len());
+                while !line.is_char_boundary(at) { at -= 1; }
+                let prefix = &line[..at];
+                if prefix.len() == line.len() || g.measure(prefix, style) > width { break prefix; }
+                limit = limit.saturating_mul(2);
+            };
+            if g.measure(prefix, style) <= width { break; }
+            let mut end = g.hit(prefix, style, width);
             if end > 0 && g.measure(&line[..end], style) > width {
                 end = line[..end].char_indices().next_back().map_or(0, |(at, _)| at);
             }
@@ -557,6 +566,7 @@ impl App {
         }
         self.draw_pane_rearrangement(g, now);
         self.draw_drop_hint(g);
+        self.draw_ssh_status_tip(g, content, now);
         let mut controls = std::mem::take(&mut self.control_motion);
         let mut control_frame = controls.begin(now, self.animations());
         let sidebar_above_settings = sidebar.is_none() && self.settings.as_ref().is_some_and(|page| {
@@ -1577,7 +1587,7 @@ impl App {
             let status = t.search_status().unwrap_or_default();
             has_matches = status.count != 0;
             if let Some(bar) = &mut self.search {
-                bar.current = status.current.map(|i| i + self.pane_search.archived);
+                bar.current = self.pane_search.current(status.current);
                 bar.count = status.count + self.pane_search.archived;
                 bar.missing = !bar.pending && !bar.error && !bar.query.is_empty() && bar.count == 0;
             }
@@ -1959,7 +1969,7 @@ impl App {
         let shell = self.task_shell_button(id, rect);
         let inspection = self.inspector_buttons(id, rect);
         let macro_chip = self.macro_chip(id, rect);
-        let title_right = macro_chip.map(|r| r.x).or_else(|| inspection.map(|buttons| buttons[0].x).or_else(|| toolbar.filter(|_| open).map(|(_, toolbar)| toolbar.buttons[0].x).or_else(|| shell.or(rerun).map(|button| button.x))));
+        let title_right = macro_chip.map(|r| r.x).or_else(|| inspection.map(|buttons| buttons[0].x).or_else(|| toolbar.filter(|_| open).map(|(_, toolbar)| toolbar.left()).or_else(|| shell.or(rerun).map(|button| button.x))));
         let header = Rect::new(header.x, header.y, header.w, full);
         let from = g.dl.instances.len();
         let chip = if focused && self.tab_bar_hidden() && self.key_table.is_some() {
@@ -2323,7 +2333,7 @@ impl App {
         let ui = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
         let line = s.round().max(1.0);
         let (mx, my) = self.layer_mouse(Owner::Base);
-        let names = [if toolbar.buttons[0].w >= 72.0 * s { t("Reconnect") } else { "↻" }, t("SFTP"), t("Ports")];
+        let names = [if toolbar.buttons[0].w >= g.measure(t("Reconnect"), ui) + 10.0 * s { t("Reconnect") } else { "↻" }, t("SFTP"), t("Ports")];
         for ((button, label), enabled) in toolbar.buttons.iter().zip(names).zip(self.ssh_toolbar_buttons(pane)) {
             let active = open && enabled && button.contains(mx, my);
             g.dl.round_rect(*button, if active { theme.button_hover } else { theme.surface }, 4.0 * s);
@@ -2347,15 +2357,48 @@ impl App {
             g.dl.circle(Rect::new(chip.x + 6.0 * s, chip.y + (chip.h - dot) / 2.0, dot, dot), color);
             let tx = chip.x + 6.0 * s + dot + 6.0 * s;
             let y = baseline(g, chip, ui);
-            g.text(tx, y, &self.ssh_label(pane, status, now), ui, theme.text_dim, (chip.right() - tx).max(0.0));
-            if let Some(details) = status.details(now).filter(|_| hovered) {
-                let w = (g.measure(&details, ui) + 16.0 * s).min(360.0 * s);
-                let tip = Rect::new(chip.x, chip.bottom() + 4.0 * s, w, 24.0 * s).snap();
-                g.dl.round_rect(tip, theme.overlay, 4.0 * s);
-                g.dl.outline(tip, theme.overlay_border, 4.0 * s, line);
-                let y = baseline(g, tip, ui);
-                g.text(tip.x + 8.0 * s, y, &details, ui, theme.text, tip.w - 16.0 * s);
+            let width = (chip.right() - tx - 6.0 * s).max(0.0);
+            let mut label = self.ssh_label(pane, status, now);
+            if g.measure(&label, ui) > width {
+                let dots = g.measure("…", ui);
+                if dots > width { return; }
+                let mut end = g.hit(&label, ui, width - dots);
+                loop {
+                    label.truncate(end);
+                    label.push('…');
+                    if end == 0 || g.measure(&label, ui) <= width { break; }
+                    end = label[..end].char_indices().next_back().map_or(0, |(at, _)| at);
+                }
             }
+            g.text(tx, y, &label, ui, theme.text_dim, width);
+        }
+    }
+
+    fn draw_ssh_status_tip<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, now: Instant) {
+        let (x, y) = self.layer_mouse(Owner::Base);
+        let Some((id, rect)) = self.pane_at(x, y) else { return };
+        let Some(chip) = self.ssh_toolbar(id, rect).and_then(|bar| bar.status).filter(|r| r.contains(x, y)) else { return };
+        let Some(status) = self.pane_ssh_status(id) else { return };
+        let s = self.ui();
+        let style = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
+        let pad = 8.0 * s;
+        let width = (area.w - 2.0 * pad).min(480.0 * s);
+        if width <= 0.0 { return; }
+        let mut text = self.ssh_label(id, status, now);
+        if let Some(details) = status.details(now) { text.push('\n'); text.push_str(&details); }
+        let rows = wrapped_info(g, &text, style, width);
+        let row = 18.0 * s;
+        let w = (rows.iter().map(|line| g.measure(line, style)).fold(0.0, f32::max).ceil() + 2.0 * pad).min(area.w);
+        let h = (row * rows.len() as f32 + pad).min(area.h);
+        let top = if chip.bottom() + 4.0 * s + h <= area.bottom() { chip.bottom() + 4.0 * s } else { (chip.y - h - 4.0 * s).max(area.y) };
+        let tip = Rect::new(chip.x.min(area.right() - w).max(area.x), top, w, h).snap();
+        g.dl.round_rect(tip, self.theme.overlay, 4.0 * s);
+        g.dl.outline(tip, self.theme.overlay_border, 4.0 * s, s.round().max(1.0));
+        for (i, label) in rows.iter().enumerate() {
+            let r = Rect::new(tip.x + pad, tip.y + pad / 2.0 + i as f32 * row, (tip.w - 2.0 * pad).max(0.0), row);
+            if r.bottom() > tip.bottom() { break; }
+            let y = baseline(g, r, style);
+            g.text(r.x, y, label, style, self.theme.text, r.w);
         }
     }
 
@@ -4487,12 +4530,12 @@ impl App {
         let opened = self.layers.opened(layer, !geo.suggestions.is_empty());
         let from = self.layers.start(&mut g.dl, layer, opened, POP);
         for &(index, r) in &geo.suggestions {
-            let (selected, label) = if let Some(menu) = &page.choice_menu { (menu.index, &menu.options[index].1) } else { (page.font_index, &page.font_matches[index]) };
+            let (selected, label) = if let Some(menu) = &page.choice_menu { (menu.index, menu.label(index)) } else { (page.font_index, page.font_matches[index].as_str().into()) };
             g.dl.rect(r, theme.surface);
             g.dl.rect(r, if index == selected { theme.accent.alpha(0x42) } else if r.contains(mx, my) { theme.button_hover } else { theme.overlay });
             let inner = r.inset(10.0 * s, 0.0);
             let y = baseline(g, inner, ui);
-            g.text(inner.x, y, label, ui, theme.text, inner.w);
+            g.text(inner.x, y, &label, ui, theme.text, inner.w);
         }
         if let (Some((_, first)), Some((_, last))) = (geo.suggestions.first(), geo.suggestions.last()) {
             let rect = Rect::new(first.x, first.y, first.w, last.bottom() - first.y);

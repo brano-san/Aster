@@ -2181,3 +2181,71 @@ fn clearing_settings_search_keeps_the_field_ready_for_typing() {
     typed(&mut a, "opacity");
     assert_eq!(a.settings.as_ref().unwrap().query, "opacity");
 }
+
+#[test]
+fn vault_access_masks_the_passphrase_until_revealed() {
+    let mut a = app();
+    a.prompt_vault_access(None);
+    a.vault_prompt_text("abc");
+    let dialog = a.vault_prompt.as_mut().unwrap();
+    assert_eq!(dialog.display(0), "•••");
+    dialog.revealed = true;
+    assert_eq!(dialog.display(0), "abc");
+}
+
+#[test]
+fn a_restarted_session_cannot_accept_a_pending_secret_or_reuse_its_picker() {
+    let mut a = app();
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    let p = a.panes.get_mut(&pane).unwrap();
+    p.retry_launch = p.pending.take().map(Box::new);
+    a.vault_state(unlocked_vault());
+    a.start_type_secret();
+    let value = a.overlay.as_ref().unwrap().items[0].value.clone();
+    a.choose_type_secret(pane, &value, false);
+    let request = a.type_secret_request.unwrap().1;
+    a.restart_session(pane);
+    assert!(!a.accept_type_secret(pane, request));
+    a.start_type_secret();
+    assert!(a.overlay.is_some());
+    a.restart_session(pane);
+    assert!(a.overlay.is_none());
+}
+
+#[test]
+fn invalid_inline_array_cannot_move_into_another_setting() {
+    let mut a = app();
+    a.chrome = a.tab_chrome();
+    a.open_settings();
+    let item = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
+    let page = a.settings.as_mut().unwrap();
+    page.shown = vec![item("quick-select.patterns"), item("appearance.ui-font")];
+    page.selected = 0;
+    page.editing = Some(InlineEdit::Setting("[".into()));
+    let row = a.settings_geometry().unwrap().rows.into_iter().find(|r| r.kind == RowKind::Item(1)).unwrap().rect;
+    a.settings_click(row.x + 8.0, row.y + row.h / 2.0);
+    let page = a.settings.as_ref().unwrap();
+    assert_eq!(page.selected, 0);
+    assert!(page.notice.is_some() && page.editing.is_some());
+    key(&mut a, Key::Enter);
+    assert_ne!(a.config().appearance.ui_font, "[");
+}
+
+#[test]
+fn the_command_duration_menu_does_not_allocate_a_row_for_every_second() {
+    let mut a = app();
+    a.open_settings();
+    let setting = SETTINGS.iter().find(|s| s.key == "notifications.long-command-seconds").unwrap();
+    let page = a.settings.as_mut().unwrap();
+    page.shown = vec![SETTINGS.iter().position(|s| s.key == setting.key).unwrap()];
+    page.selected = 0;
+    a.open_choice_menu(setting);
+    let menu = a.settings.as_ref().unwrap().choice_menu.as_ref().unwrap();
+    assert!(menu.options.len() < 100);
+    a.step_choice_menu(100_000);
+    let index = a.settings.as_ref().unwrap().choice_menu.as_ref().unwrap().index;
+    assert_eq!(index, 86400);
+    a.accept_choice(index);
+    assert_eq!(a.config.notifications.long_command_seconds, 86400);
+}

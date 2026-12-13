@@ -954,8 +954,46 @@ impl RowShift {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+struct NumberOptions {
+    min: f64,
+    max: f64,
+    step: f64,
+    steps: usize,
+    integer: bool,
+    percent: bool,
+}
+
+impl NumberOptions {
+    fn number(&self, index: usize) -> f64 {
+        ((self.min + index as f64 * self.step).min(self.max) * 1000.0).round() / 1000.0
+    }
+}
+
+impl ChoiceMenu {
+    fn len(&self) -> usize {
+        self.numbers.as_ref().map_or(self.options.len(), |range| range.steps + 1)
+    }
+
+    pub(crate) fn label(&self, index: usize) -> std::borrow::Cow<'_, str> {
+        let Some(range) = &self.numbers else { return self.options[index].1.as_str().into() };
+        let n = range.number(index);
+        if range.percent { format!("{:.0}%", n * 100.0).into() } else { number_text(n).into() }
+    }
+
+    fn value(self, index: usize) -> Option<Value> {
+        if let Some(range) = self.numbers {
+            if index > range.steps { return None; }
+            let n = range.number(index);
+            return Some(if range.integer { Value::Integer(n.round() as i64) } else { Value::Float(n) });
+        }
+        self.options.into_iter().nth(index).map(|o| o.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ChoiceMenu {
     pub options: Vec<(Value, String)>,
+    numbers: Option<NumberOptions>,
     pub index: usize,
     first: usize,
 }
@@ -1559,7 +1597,7 @@ fn build_rows(page: &SettingsPage, list: Rect, s: f32) -> RowLayout {
 }
 
 fn suggestions(page: &SettingsPage, rows: &[Row], list: Rect, s: f32) -> Vec<(usize, Rect)> {
-    let (count, index, first) = page.choice_menu.as_ref().map_or((page.font_matches.len(), page.font_index, 0), |menu| (menu.options.len(), menu.index, menu.first));
+    let (count, index, first) = page.choice_menu.as_ref().map_or((page.font_matches.len(), page.font_index, 0), |menu| (menu.len(), menu.index, menu.first));
     let mut suggestions = Vec::new();
     if count > 0 {
         if let Some(row) = rows.iter().find(|r| r.kind == RowKind::Item(page.selected)) {
@@ -2097,7 +2135,7 @@ impl App {
         if is_font_weight(setting.key) {
             self.open_choice_menu(setting);
             let Some(menu) = self.settings.as_ref().and_then(|page| page.choice_menu.as_ref()) else { return };
-            let next = menu.index.saturating_add_signed(delta as isize).min(menu.options.len() - 1);
+            let next = menu.index.saturating_add_signed(delta as isize).min(menu.len() - 1);
             if next != menu.index { self.accept_choice(next); }
             return;
         }
@@ -2148,6 +2186,7 @@ impl App {
 
     fn open_choice_menu(&mut self, setting: &Setting) {
         let current = get(&self.config, setting.key);
+        let mut numbers = None;
         let (options, index) = if is_font_weight(setting.key) {
             let terminal = &self.config.terminal;
             let stretch = terminal.stretch_value();
@@ -2169,30 +2208,25 @@ impl App {
             let integer = matches!(current, Some(Value::Integer(_)));
             let now = match current { Some(Value::Integer(n)) => n as f64, Some(Value::Float(n)) => n, _ => min };
             let steps = ((max - min) / step).ceil() as usize;
-            let options = (0..=steps).map(|index| {
-                let n = ((min + index as f64 * step).min(max) * 1000.0).round() / 1000.0;
-                let value = if integer { Value::Integer(n.round() as i64) } else { Value::Float(n) };
-                let label = if matches!(setting.control, Control::Percent { .. }) { format!("{:.0}%", n * 100.0) } else { number_text(n) };
-                (value, label)
-            }).collect();
-            (options, (((now - min) / step).round() as usize).min(steps))
+            numbers = Some(NumberOptions { min, max, step, steps, integer, percent: matches!(setting.control, Control::Percent { .. }) });
+            (Vec::new(), (((now - min) / step).round() as usize).min(steps))
         } else {
             let options = self.setting_options(setting.control);
             let index = current.as_ref().and_then(Value::as_str).and_then(|v| options.iter().position(|(option, _)| option.eq_ignore_ascii_case(v))).unwrap_or_default();
             (options.into_iter().map(|(value, label)| (Value::String(value), label)).collect::<Vec<_>>(), index)
         };
-        if options.is_empty() { return; }
+        if numbers.is_none() && options.is_empty() { return; }
         self.reveal_selected();
         self.list_motion.settings = Default::default();
         if let Some(page) = self.settings.as_mut() {
-            page.choice_menu = Some(ChoiceMenu { options, index, first: index.saturating_sub(3) });
+            page.choice_menu = Some(ChoiceMenu { options, numbers, index, first: index.saturating_sub(3) });
         }
     }
 
     fn step_choice_menu(&mut self, delta: isize) {
         let visible = self.settings_geometry().map_or(1, |geo| geo.suggestions.len().max(1));
         if let Some(menu) = self.settings.as_mut().and_then(|page| page.choice_menu.as_mut()) {
-            menu.index = menu.index.saturating_add_signed(delta).min(menu.options.len() - 1);
+            menu.index = menu.index.saturating_add_signed(delta).min(menu.len() - 1);
             menu.first = menu.first.min(menu.index).max((menu.index + 1).saturating_sub(visible));
         }
     }
@@ -2200,7 +2234,7 @@ impl App {
     fn accept_choice(&mut self, index: usize) {
         let Some(page) = self.settings.as_mut() else { return };
         let Some(menu) = page.choice_menu.take() else { return };
-        if let Some((setting, (value, _))) = page.current().zip(menu.options.into_iter().nth(index)) {
+        if let Some((setting, value)) = page.current().zip(menu.value(index)) {
             if self.setting_enabled(setting) { self.apply_setting(setting.key, value); }
         }
     }
@@ -2285,6 +2319,11 @@ impl App {
             }
         }
         self.commit_edit();
+    }
+
+    fn finish_inline_edit(&mut self) -> bool {
+        self.commit_edit();
+        !self.settings.as_ref().is_some_and(|page| matches!(page.editing, Some(InlineEdit::Setting(_))))
     }
 
     pub(crate) fn commit_edit(&mut self) {
@@ -2684,7 +2723,7 @@ impl App {
             self.extension_search_focus();
             self.config_editor.focus = None;
             self.config_editor.cancel_paste();
-            self.commit_edit();
+            if !self.finish_inline_edit() { return; }
             if geo.clear.contains(x, y) {
                 if let Some(page) = self.settings.as_mut().filter(|page| !page.query.is_empty()) {
                     self.primary.reset_field();
@@ -2696,12 +2735,12 @@ impl App {
             return;
         }
         if geo.restart.is_some_and(|r| r.contains(x, y)) {
-            self.commit_edit();
+            if !self.finish_inline_edit() { return; }
             if self.restart_pending() { self.push(Effect::Restart); }
             return;
         }
         if let Some(k) = geo.pages.iter().position(|r| r.contains(x, y)) {
-            self.commit_edit();
+            if !self.finish_inline_edit() { return; }
             return self.show_settings_page(k);
         }
         if let Some(k) = geo.profile_tabs.and_then(|tabs| tabs.iter().position(|r| r.contains(x, y))) {
@@ -2722,7 +2761,7 @@ impl App {
         let item = self.settings.as_ref().and_then(|p| p.shown.get(n).copied());
         if self.sync_settings_click(item, row, x, y, editing_same) { return; }
         if editing_same && row.control.contains(x, y) { return; }
-        self.commit_edit();
+        if !self.finish_inline_edit() { return; }
         if menu_same && row.control.contains(x, y) { return; }
         let Some(page) = self.settings.as_mut() else { return };
         let Some(n) = page.shown.iter().position(|i| Some(*i) == item) else { return };

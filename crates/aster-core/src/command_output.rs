@@ -126,7 +126,7 @@ impl App {
 
     pub(crate) fn search_command_output(&mut self, pane: PaneId, value: &str) {
         let Some(command) = value.parse::<u64>().ok() else { return };
-        let available = self.focused_pane() == Some(pane) && self.terminal(pane).is_some_and(|terminal| terminal.lock().reveal_command(command));
+        let available = self.focused_pane() == Some(pane) && self.reveal_command_output(pane, command);
         if available {
             self.open_output_search(OverlayKind::CommandOutput(pane, command));
         } else {

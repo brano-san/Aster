@@ -167,7 +167,7 @@ fn the_warning_can_be_turned_off() {
 
 #[test]
 fn trailing_newlines_alone_do_not_make_text_multiline() {
-    assert_eq!(line_count("echo hi\r\n\n  "), 1);
+    assert_eq!(payload_lines("echo hi\r\n\n  ", true).count(), 1);
     assert_eq!(one_line("a \n\n b\r\n"), "a b");
 }
 
@@ -309,4 +309,35 @@ fn the_bell_flashes_the_pane_once_per_burst_or_asks_for_a_sound() {
     a.panes[&pane].terminal.lock().feed(b"\x07\x07");
     a.woken();
     assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Beep)).count(), 1);
+}
+
+#[test]
+fn mixed_broadcast_modes_require_confirmation_before_any_write() {
+    let mut a = app();
+    a.run(crate::keymap::Action::SplitRight);
+    let pane = a.focused_pane().unwrap();
+    a.panes.get_mut(&pane).unwrap().pending = None;
+    a.panes[&pane].terminal.lock().feed(b"\x1b[?2004h");
+    a.run(crate::keymap::Action::BroadcastToTab);
+    a.paste("one\ntwo".into());
+    assert_eq!(a.paste_confirm().unwrap().reason, PasteReason::Multiline);
+    assert!(writes(&mut a).is_empty());
+    a.paste_confirm = None;
+    for p in a.panes.values() { p.terminal.lock().feed(b"\x1b[?2004h"); }
+    a.paste("one\ntwo".into());
+    assert!(a.paste_confirm().is_none());
+    assert_eq!(writes(&mut a).len(), 2);
+}
+
+#[test]
+fn untrimmed_trailing_enter_requires_confirmation_and_a_visible_empty_line() {
+    for suffix in ["\r", "\n", "\r\n"] {
+        let mut a = app();
+        a.config.terminal.trim_whitespace_on_paste = false;
+        a.paste(format!("one{suffix}"));
+        let confirm = a.paste_confirm().unwrap();
+        assert_eq!(confirm.reason, PasteReason::Multiline);
+        assert!(confirm.lines().eq(["one", ""]));
+        assert!(writes(&mut a).is_empty());
+    }
 }

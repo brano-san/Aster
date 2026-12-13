@@ -2,7 +2,6 @@ use crate::app::App;
 use crate::i18n::{t, tf, tn};
 use crate::input::Key;
 use aster_gfx::render::Rect;
-use aster_vt::TermMode;
 use std::time::Instant;
 
 pub const PREVIEW_LINES: usize = 8;
@@ -111,17 +110,18 @@ fn visible_control(c: char) -> char {
     }
 }
 
-fn preview(text: &str) -> (Vec<String>, usize) {
-    let mut lines = paste_lines(text.trim_end_matches(['\r', '\n', ' ', '\t']));
+fn payload_lines(text: &str, trim: bool) -> impl Iterator<Item = &str> {
+    let text = if trim { text.trim_end_matches(['\r', '\n', ' ', '\t']) } else { text };
+    paste_lines(text).chain(text.ends_with(['\r', '\n']).then_some(""))
+}
+
+fn preview(text: &str, trim: bool) -> (Vec<String>, usize) {
+    let mut lines = payload_lines(text, trim);
     let preview = lines.by_ref().take(PREVIEW_LINES).map(|line| {
         line.char_indices().nth(1024).map_or(line, |(end, _)| &line[..end]).chars().map(visible_control).collect()
     }).collect::<Vec<_>>();
     let line_count = (preview.len() + lines.count()).max(1);
     (preview, line_count)
-}
-
-fn line_count(text: &str) -> usize {
-    paste_lines(text.trim_end_matches(['\r', '\n', ' ', '\t'])).count()
 }
 
 fn paste_warning(text_len: usize, lines: usize, bracketed: bool, warn_multiline: bool, limit_kib: u32) -> Option<PasteReason> {
@@ -220,28 +220,23 @@ impl App {
         self.paste_confirm.as_ref()
     }
 
-    pub(crate) fn needs_paste_warning(&self, text: &str, mode: TermMode) -> Option<PasteReason> {
+    pub(crate) fn needs_paste_warning(&self, text: &str, bracketed: bool) -> Option<PasteReason> {
         if text.chars().any(crate::keys::paste_control) { return Some(PasteReason::Controls); }
         let terminal = &self.config.terminal;
-        let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
-        let lines = if terminal.warn_on_multiline_paste && !bracketed { line_count(text) } else { 0 };
+        let lines = if terminal.warn_on_multiline_paste && !bracketed { payload_lines(text, terminal.trim_whitespace_on_paste).take(2).count() } else { 0 };
         paste_warning(text.len(), lines, bracketed, terminal.warn_on_multiline_paste, terminal.large_paste_warning_kib)
-    }
-
-    pub(crate) fn ask_paste(&mut self, text: String, reason: PasteReason) {
-        self.ask_paste_for(text, reason, self.paste_targets(), false);
     }
 
     pub(crate) fn ask_paste_for(&mut self, text: String, reason: PasteReason, targets: Vec<crate::panes::PaneId>, filter_controls: bool) {
         use PasteButton::{Cancel, Edit, OneLine, Paste};
-        let (preview, line_count) = preview(&text);
+        let (preview, line_count) = preview(&text, self.config.terminal.trim_whitespace_on_paste);
         let buttons: &[_] = if line_count > 1 { &[Paste, OneLine, Edit, Cancel] } else { &[Paste, Edit, Cancel] };
         self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, source: None, read: None, targets: self.recipients(&targets), filter_controls, line_count, preview });
         self.dirty = true;
     }
 
     pub(crate) fn ask_block_run(&mut self, pane: crate::panes::PaneId, generation: u64, text: String) {
-        let (preview, line_count) = preview(&text);
+        let (preview, line_count) = preview(&text, true);
         let p = &self.panes[&pane];
         let title = self.redact_output(p.name.as_ref().or(p.title.as_ref()).unwrap_or(&p.profile.name).clone());
         self.paste_confirm = Some(PasteConfirm { text, opened_at: self.clock(), button: 0, reason: PasteReason::RunBlock(generation, title), buttons: &[PasteButton::Cancel, PasteButton::Run], targets: self.recipients(&[pane]), source: None, read: None, filter_controls: true, line_count, preview });
@@ -250,7 +245,7 @@ impl App {
 
     pub(crate) fn ask_clipboard_write(&mut self, pane: crate::panes::PaneId, name: String, text: String) {
         use PasteButton::{Allow, AllowPane, Deny};
-        let (preview, line_count) = preview(&text);
+        let (preview, line_count) = preview(&text, true);
         self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason: PasteReason::Clipboard, buttons: &[Allow, AllowPane, Deny], source: Some((pane, name)), read: None, targets: Vec::new(), filter_controls: false, line_count, preview });
         self.dirty = true;
     }

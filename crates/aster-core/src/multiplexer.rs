@@ -2,7 +2,37 @@ use crate::app::{App, Effect, Shared, Tab};
 use crate::panes::{Axis, Node, PaneId};
 use aster_vt::multiplexer::{self, Event, Layout};
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Weak, atomic::{AtomicUsize, Ordering}, mpsc::{sync_channel, SyncSender}};
+
+const OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const OUTPUT_MESSAGES: usize = 256;
+
+struct Chunk {
+    terminal: Weak<aster_vt::FairMutex<aster_vt::Terminal>>,
+    data: Box<[u8]>,
+}
+
+struct Output {
+    sender: SyncSender<Chunk>,
+    bytes: Arc<AtomicUsize>,
+    warned: bool,
+}
+
+impl Output {
+    fn send(&mut self, terminal: &Shared, data: Vec<u8>) -> bool {
+        let len = data.len();
+        if len <= OUTPUT_BYTES - self.bytes.load(Ordering::Relaxed) {
+            self.bytes.fetch_add(len, Ordering::Relaxed);
+            let chunk = Chunk { terminal: Arc::downgrade(terminal), data: data.into_boxed_slice() };
+            if self.sender.try_send(chunk).is_ok() {
+                self.warned = false;
+                return false;
+            }
+            self.bytes.fetch_sub(len, Ordering::Relaxed);
+        }
+        !std::mem::replace(&mut self.warned, true)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Groups {
@@ -17,7 +47,7 @@ struct Group {
     leaves: HashMap<u32,PaneId>,
     waiting: HashMap<u32,Vec<u8>>,
     waiting_bytes: usize,
-    output: Sender<(Shared,Vec<u8>)>,
+    output: Output,
     size: Option<(usize,usize)>,
     listing: bool,
     token: u64,
@@ -56,10 +86,18 @@ impl App {
                 self.effects.push(Effect::Write {pane:source,bytes:multiplexer::list(group.token)});
                 return;
             }
-            let (output,rx) = channel::<(Shared,Vec<u8>)>();
+            let (sender, rx) = sync_channel::<Chunk>(OUTPUT_MESSAGES);
+            let bytes = Arc::new(AtomicUsize::new(0));
+            let output = Output { sender, bytes: bytes.clone(), warned: false };
             let wake = self.wake.clone();
             if std::thread::Builder::new().name("aster-control-output".into()).spawn(move || {
-                while let Ok((terminal,data)) = rx.recv() { aster_vt::Terminal::feed_shared(&terminal,&data,|_,_| {}); wake(); }
+                while let Ok(chunk) = rx.recv() {
+                    if let Some(terminal) = chunk.terminal.upgrade() {
+                        aster_vt::Terminal::feed_shared(&terminal, &chunk.data, |_,_| {});
+                        wake();
+                    }
+                    bytes.fetch_sub(chunk.data.len(), Ordering::Relaxed);
+                }
             }).is_err() { return; }
             use std::hash::BuildHasher;
             let token = std::collections::hash_map::RandomState::new().hash_one(source);
@@ -145,7 +183,7 @@ impl App {
             }
             Event::Output(remote,bytes) => {
                 if let Some(terminal) = group.leaves.get(&remote).and_then(|p| self.terminal(*p)) {
-                    let _ = group.output.send((terminal.clone(),bytes));
+                    if group.output.send(terminal, bytes) { self.mux_output_skipped(); }
                 } else if group.waiting_bytes.saturating_add(bytes.len()) <= 4*1024*1024 && group.waiting.len() < 256 {
                     group.waiting_bytes += bytes.len();
                     group.waiting.entry(remote).or_default().extend(bytes);
@@ -154,6 +192,10 @@ impl App {
         }
         self.multiplexers.groups.insert(source,group);
         self.dirty = true;
+    }
+
+    fn mux_output_skipped(&mut self) {
+        self.toast(crate::i18n::t("Some multiplexer output was skipped").into(), crate::app::TOAST);
     }
 
     fn mux_list(&mut self, source: PaneId, group: &mut Group) {
@@ -176,6 +218,7 @@ impl App {
         let mut members = HashSet::new();
         if !distinct(tree,&mut members) { return; }
         let existing = group.windows.get(&window).and_then(|key| self.all_tabs().find(|t| t.key == *key)).map(|t| t.root.panes()).unwrap_or_default();
+        if members.iter().any(|remote| group.leaves.get(remote).is_some_and(|id| !existing.contains(id))) { return; }
         let other = group.leaves.values().filter(|p| !existing.contains(p)).count();
         if (!group.windows.contains_key(&window) && group.windows.len() >= 32) || other + members.len() > 64 {
             if !group.warned {
@@ -197,7 +240,7 @@ impl App {
             self.effects.push(Effect::Write {pane:source,bytes:format!("display-message -p 'ASTER-CAPTURE %{remote}'\ncapture-pane -p -e -t %{remote}\ndisplay-message -p -t %{remote} 'ASTER-CURSOR %{remote} #{{cursor_x}} #{{cursor_y}}'\n").into_bytes()});
             if let Some(bytes) = group.waiting.remove(&remote) {
                 group.waiting_bytes -= bytes.len();
-                let _ = group.output.send((p.terminal.clone(),bytes));
+                if group.output.send(&p.terminal, bytes) { self.mux_output_skipped(); }
             }
             pane
         });

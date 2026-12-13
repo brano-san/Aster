@@ -59,6 +59,17 @@ impl App {
         Pick { label, source_label, hint, value: format!("{TAB}{}", tab.key), ..Pick::default() }
     }
 
+    pub(crate) fn push_closed_tab(&mut self, state: crate::session::TabState) {
+        if self.closed_tabs.len() >= crate::app::CLOSED_TABS { self.closed_tabs.remove(0); }
+        self.closed_tabs.push(state);
+        let Some(overlay) = self.overlay.as_mut().filter(|o| matches!(o.kind, OverlayKind::Commands | OverlayKind::Tabs)) else { return };
+        for pick in &mut overlay.items {
+            if let Some(index) = pick.value.strip_prefix(CLOSED_TAB).and_then(|v| v.parse::<usize>().ok()) {
+                pick.value = format!("{CLOSED_TAB}{}", index.saturating_add(1));
+            }
+        }
+    }
+
     pub(crate) fn closed_tab_picks(&self) -> impl Iterator<Item = Pick> + '_ {
         self.closed_tabs.iter().rev().enumerate().map(|(index, tab)| {
             let mut focus = tab.focus;

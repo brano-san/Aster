@@ -73,9 +73,8 @@ impl App {
             if self.files.as_ref().is_some_and(|f| f.pane == pane) { self.close_files(); }
             if self.search.as_ref().is_some_and(|s| s.pane == pane) { self.close_search(); }
             if self.copy_mode.is_some_and(|mode| mode.pane == pane) { self.stop_copy_mode(false); }
-            if let Some(editor) = &mut self.paste_editor { editor.targets.retain(|target| target.pane != pane); }
+            self.remove_paste_target(pane);
         }
-        self.paste_editor.take_if(|editor| editor.targets.is_empty());
         self.drag = Drag::None;
         self.hover_link = None;
         self.pending_closes.push(Pending { until, index, workspace: self.workspace.clone(), place });
@@ -160,9 +159,9 @@ impl App {
             let pending = self.pending_closes.remove(i);
             let snapshot = match &pending.place { Place::Tab(tab) => self.capture_tab(tab, false), _ => None };
             if let Some(state) = snapshot {
-                let history = if pending.workspace == self.workspace { Some(&mut self.closed_tabs) }
-                    else { self.workspaces.iter_mut().find(|w| w.name == pending.workspace).map(|w| &mut w.closed_tabs) };
-                if let Some(history) = history {
+                if pending.workspace == self.workspace {
+                    self.push_closed_tab(state);
+                } else if let Some(history) = self.workspaces.iter_mut().find(|w| w.name == pending.workspace).map(|w| &mut w.closed_tabs) {
                     if history.len() >= CLOSED_TABS { history.remove(0); }
                     history.push(state);
                 }

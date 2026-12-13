@@ -169,3 +169,35 @@ fn all_windows_snapshot_omits_windows_with_only_private_or_held_tabs() {
         assert_eq!(snapshot.windows[0].tabs.len(),1);
     }
 }
+
+#[test]
+fn similar_snapshot_names_keep_independent_hidden_profiles() {
+    let mut a = app(Config::default());
+    a.open_tab(Profile::new("temporary", "first", "first", &[]));
+    a.save_snapshot("a b");
+    let first = a.config.profiles.iter().find(|p| p.hidden).unwrap().id.clone();
+    a.close_tab(0);
+    a.open_tab(Profile::new("other", "second", "second", &[]));
+    a.save_snapshot("a-b");
+    assert!(a.config.profiles.iter().any(|p| p.id == first && p.name == "first"));
+    a.forget_snapshot(1);
+    assert!(a.config.profiles.iter().any(|p| p.id == first));
+    a.save_snapshot("A B");
+    assert_eq!(a.config.profiles.iter().filter(|p| p.hidden).count(), 1);
+    assert!(a.config.profiles.iter().any(|p| p.hidden && p.name == "second"));
+}
+
+#[test]
+fn legacy_snapshot_profile_lives_until_the_last_reference_is_removed() {
+    let mut a = app(Config::default());
+    let id = "snapshot:a-b/tab-0/pane-1";
+    a.config.profiles.push(Profile { id: id.into(), hidden: true, ..Default::default() });
+    for name in ["a b", "a-b"] {
+        let layout = ProfileLayout::Pane { profile: id.into(), cwd: None, options: Default::default() };
+        a.config.snapshots.push(WindowSnapshot { name: name.into(), tabs: vec![SnapshotTab { title: None, layout }], windows: Vec::new() });
+    }
+    a.forget_snapshot(0);
+    assert!(a.config.profiles.iter().any(|p| p.id == id));
+    a.forget_snapshot(0);
+    assert!(!a.config.profiles.iter().any(|p| p.id == id));
+}

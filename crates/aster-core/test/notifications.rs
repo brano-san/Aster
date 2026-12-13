@@ -208,3 +208,26 @@ fn timeout_preserves_notification_for_activation_or_explicit_dismissal() {
         }
     }
 }
+
+#[test]
+fn notifications_hide_private_context_and_redact_public_content() {
+    for private in [false, true] {
+        let mut a = output_watch_app();
+        let mut config = a.config.clone();
+        config.privacy.mask_secrets = crate::config::MaskSecrets::CopiesAndExports;
+        config.privacy.secret_patterns = vec!["restricted".into()];
+        config.notifications.from_programs = crate::config::ProgramNotifications::Always;
+        a.set_config(config);
+        if private { a.open_private_tab(); }
+        let id = a.focused_pane().unwrap();
+        a.panes.get_mut(&id).unwrap().title = Some("restricted label".into());
+        a.notify_tab(a.tabs[a.active].key, "Activity", None, Some("restricted detail"));
+        a.program_notify(id, "restricted label".into(), "restricted detail".into(), String::new(), Default::default(), false);
+        let notes: Vec<_> = a.take_effects().into_iter().filter_map(|e| if let Effect::Notify(n) = e { Some(n) } else { None }).collect();
+        assert_eq!(notes.len(), 2);
+        for n in notes {
+            assert!(!n.body.contains("restricted") && !n.title.contains("restricted"));
+            assert_eq!(n.body.contains("detail"), !private);
+        }
+    }
+}

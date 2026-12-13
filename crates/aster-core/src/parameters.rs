@@ -28,6 +28,7 @@ fn placeholders(text: &str) -> impl Iterator<Item = (Range<usize>, &str, &str)> 
 #[derive(Clone, Debug)]
 pub(crate) struct Form {
     pane: Option<PaneId>,
+    targets: Vec<(PaneId, u64)>,
     invocation: Invocation,
     fields: Vec<(String, String)>,
     active: usize,
@@ -37,14 +38,14 @@ impl Form {
     fn new(pane: Option<PaneId>, invocation: Invocation) -> Self {
         if let Invocation::Layout(request) = &invocation {
             let fields = request.fields();
-            return Self { pane, invocation, fields, active: 0 };
+            return Self { pane, targets: Vec::new(), invocation, fields, active: 0 };
         }
         let texts = match &invocation { Invocation::Layout(_) => unreachable!(), Invocation::Paste { text, .. } => vec![text.as_str()], Invocation::Macro(steps) => steps.iter().map(crate::macros::MacroStep::text).collect() };
         let mut fields = Vec::new();
         for (_, name, default) in texts.iter().flat_map(|text| placeholders(text)) {
             if !fields.iter().any(|(n, _)| n == name) { fields.push((name.to_owned(), default.to_owned())); }
         }
-        Self { pane, invocation, fields, active: 0 }
+        Self { pane, targets: Vec::new(), invocation, fields, active: 0 }
     }
 
     fn expand(&self, source: &str) -> String {
@@ -68,7 +69,7 @@ impl Form {
     }
 
     fn execute(self, app: &mut App) {
-        if app.focused_pane() != self.pane { return; }
+        if app.focused_pane() != self.pane || app.session_targets() != self.targets { return; }
         match &self.invocation {
             Invocation::Layout(request) => app.submit_layout(request.as_ref().clone(), self.fields.into_iter().collect()),
             Invocation::Paste { text, run } => app.paste_snippet_text(&self.expand(text), *run),
@@ -79,7 +80,8 @@ impl Form {
 
 impl App {
     pub(crate) fn invoke_template(&mut self, invocation: Invocation) {
-        let form = Form::new(self.focused_pane(), invocation);
+        let mut form = Form::new(self.focused_pane(), invocation);
+        form.targets = self.session_targets();
         if form.fields.is_empty() { return form.execute(self); }
         self.open_overlay(OverlayKind::Parameters);
         let overlay = self.overlay.as_mut().unwrap();

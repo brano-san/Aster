@@ -176,6 +176,11 @@ impl TextEditor {
     }
 }
 
+pub(crate) fn delete_last_word(query: &mut String) {
+    let cut = query.trim_end().char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+    query.truncate(cut);
+}
+
 #[cfg(test)]
 #[path = "../test/text_editor.rs"]
 mod tests;

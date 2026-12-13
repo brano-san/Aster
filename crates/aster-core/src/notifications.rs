@@ -164,11 +164,12 @@ impl App {
 
     pub(crate) fn notify_tab(&mut self, key: u64, title: &str, code: Option<i32>, detail: Option<&str>) {
         let Some(tab) = self.all_tabs().find(|tab| tab.key == key) else { return };
-        let mut body = self.title_for_tab(tab);
+        let private = self.panes.get(&tab.focus).is_some_and(|p| p.profile.private);
+        let mut body = if private { t("Private tab").to_owned() } else { self.title_for_tab(tab) };
         if let Some(code) = code {
             body.push_str(&format!("\n{} {code}", t("Exit code")));
         }
-        if let Some(detail) = detail {
+        if let Some(detail) = detail.filter(|_| !private) {
             body.push('\n');
             body.push_str(detail);
         }
@@ -176,7 +177,7 @@ impl App {
             target: Target::Tab(key),
             withdrawn: None,
             title: title.to_owned(),
-            body,
+            body: self.redact_output(body),
             action: t("Open").to_owned(),
         }));
     }
@@ -190,7 +191,12 @@ impl App {
             _ => {}
         }
         let Some(tab) = self.all_tabs().find(|t| t.root.contains(pane)) else { return };
-        let title = if title.is_empty() { self.title_for_tab(tab) } else { title };
+        let (title, body) = if self.panes.get(&pane).is_some_and(|p| p.profile.private) {
+            (t("Private tab").to_owned(), String::new())
+        } else {
+            let title = if title.is_empty() { self.public_tab_title(tab) } else { title };
+            (self.redact_output(title), self.redact_output(body))
+        };
         let now = self.clock();
         let Some(p) = self.panes.get_mut(&pane) else { return };
         if !p.notes.admit(now) { return; }

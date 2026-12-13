@@ -164,3 +164,107 @@ fn ruler_click_centers_the_clicked_row_and_selects_the_nearest_match() {
     app.close_search();
     assert!(app.search_ruler_rect().is_none());
 }
+
+#[test]
+fn unicode_word_deletion_in_search() {
+    let (mut a, _) = ready();
+    a.open_search();
+    a.search_paste("а б");
+    a.search_key(Key::Backspace, Mods { ctrl: true, ..Mods::NONE });
+    assert_eq!(a.search.as_ref().unwrap().query, "а ");
+}
+
+#[test]
+fn sticky_header_never_obscures_plain_or_regex_search_navigation() {
+    for regex in [false, true] {
+        let (mut a, _) = ready();
+        a.config.terminal.sticky_command = true;
+        a.config.terminal.search_options.regex = regex;
+        let term = a.focused_terminal().unwrap().clone();
+        {
+            let mut vt = term.lock();
+            vt.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07produce\r\n\x1b]133;C\x07");
+            vt.feed("before\r\n".repeat(75).as_bytes());
+            vt.feed(b"needle42\r\n");
+            vt.feed("after\r\n".repeat(250).as_bytes());
+        }
+        a.open_search();
+        a.search_paste(if regex { "needle[0-9]+" } else { "needle42" });
+        run_search(&mut a);
+        for step in [false, true] {
+            if step {
+                term.lock().scroll(aster_vt::Scroll::Bottom);
+                a.search_step(true);
+            }
+            let mut vt = term.lock();
+            assert!(vt.visible_command_blocks().iter().any(|block| block.sticky.is_some()));
+            assert!(vt.visible_matches().iter().any(|hit| hit.current && hit.line == 1));
+        }
+    }
+}
+
+#[test]
+fn command_jump_reserves_a_row_only_when_the_header_is_enabled() {
+    let (mut a, _) = ready();
+    let id = a.focused_pane().unwrap();
+    let term = a.focused_terminal().unwrap().clone();
+    let command = {
+        let mut vt = term.lock();
+        vt.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07produce\r\n\x1b]133;C\x07");
+        vt.feed("output\r\n".repeat(200).as_bytes());
+        vt.feed(b"\x1b]133;D;0\x07");
+        vt.command_history()[0].id
+    };
+    for sticky in [false, true] {
+        a.config.terminal.sticky_command = sticky;
+        a.search_command_output(id, &command.to_string());
+        a.close_overlay();
+        let vt = term.lock();
+        let start = vt.command_bounds(command).unwrap().0;
+        assert_eq!(vt.display_offset() as i32 + start.line.0, i32::from(sticky));
+    }
+}
+
+#[test]
+fn archive_selection_survives_frames_but_late_replies_cannot_override_live_navigation() {
+    let (mut a, mut g) = ready();
+    let id = a.focused_pane().unwrap();
+    {
+        let term = a.focused_terminal().unwrap();
+        let mut vt = term.lock();
+        vt.set_options(aster_vt::Options { scrollback: 5, ..Default::default() });
+        vt.archive_limit(1);
+        vt.feed(b"needle old\r\n");
+        vt.feed("other\r\n".repeat(200).as_bytes());
+        vt.feed(b"needle new");
+    }
+    a.open_search();
+    a.search_paste("needle");
+    run_search(&mut a);
+    assert_eq!(a.pane_search.archived, 1);
+    a.search_step(true);
+    let (request, line) = a.take_effects().into_iter().find_map(|e| match e {
+        Effect::ReadArchive { request, line, .. } => Some((request, line)),
+        _ => None,
+    }).unwrap();
+    a.frame(&mut g, false);
+    assert_eq!(a.search.as_ref().unwrap().current, Some(1));
+    a.search_step(false);
+    a.archive_line(id, request, line, Ok("stale".into()));
+    assert_eq!(a.tabs.len(), 1);
+    assert!(a.search.is_some());
+}
+
+#[test]
+fn search_in_retained_output_ends_only_on_session_replacement() {
+    let (mut a, _) = ready();
+    let id = a.focused_pane().unwrap();
+    a.panes.get_mut(&id).unwrap().profile.hold = true;
+    a.open_search();
+    a.search_paste("error");
+    run_search(&mut a);
+    a.exited(id, Some(0));
+    assert_eq!(a.search.as_ref().unwrap().query, "error");
+    a.restart_session(id);
+    assert!(a.search.is_none());
+}

@@ -177,3 +177,19 @@ fn permission_offer_is_shared_by_two_windows() {
     assert!(first.overlay.is_some());
     assert!(second.overlay.is_none());
 }
+
+#[test]
+fn private_context_is_withheld_from_extensions_and_recent_folders() {
+    let mut a = app();
+    a.open_private_tab();
+    let pane = a.focused_pane().unwrap();
+    let p = a.panes.get_mut(&pane).unwrap();
+    p.pid = Some(42);
+    p.title = Some("private title".into());
+    for cwd in [None, Some("private folder".to_owned())] {
+        a.terminal(pane).unwrap().lock().set_cwd(cwd);
+        assert!(a.reported_local_cwd().is_none());
+        a.run_extension("hello".into(), "hello.greet".into());
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Extension(Request::Run { title, cwd: None, cwd_pid: None, .. }) if title.is_empty())));
+    }
+}

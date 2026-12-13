@@ -960,6 +960,7 @@ impl App {
                 page.pending = None;
                 self.last_dirs.insert(pane, path.clone());
                 let keep = (page.path == path).then(|| page.entry(page.selected).map(|e| e.name.clone())).flatten();
+                if page.path != path { page.prompt = None; }
                 page.path = path;
                 page.crumb_widths.clear();
                 page.entries = entries;

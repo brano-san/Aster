@@ -161,3 +161,18 @@ fn pem_checkpoints_bound_cold_frames_reflow_alt_and_copy() {
     vt.clear_history();
     refresh(&mut vt, 160);
 }
+
+#[test]
+fn cold_screen_never_exposes_the_middle_of_a_private_key() {
+    let mut vt = Terminal::new(Size::new(40, 5), Options { scrollback: 10_000, ..Default::default() }, Arc::new(|_| {}));
+    vt.feed(b"-----BEGIN PRIVATE KEY-----\r\n");
+    vt.feed("YWJjZA==\r\n".repeat(4500).as_bytes());
+    let mut screen = Screen::default();
+    let patterns = Patterns::compile(&[]).0;
+    for _ in 0..4 {
+        let gens = vt.row_generations().to_vec();
+        screen.update(&mut vt, &patterns, &gens);
+        assert!(!screen.row(0).is_empty());
+    }
+    assert!(!screen.pending);
+}

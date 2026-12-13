@@ -41,3 +41,14 @@ fn live_move_keeps_the_terminal_and_routes_queued_and_future_events_to_its_windo
     assert!(Arc::ptr_eq(&vt, source.terminal(moved).unwrap()));
     assert!(!dest.move_live_pane(moved, &mut source));
 }
+
+#[test]
+fn moving_a_live_pane_drops_previous_window_render_rows() {
+    let mut a = App::new(Config::default(), vec![Profile::new("shell", "Shell", "shell", &[])], true, None, Arc::new(|| {}));
+    let mut b = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    a.panes.get_mut(&pane).unwrap().row_cache.rows.push(Default::default());
+    assert!(a.move_live_pane(pane, &mut b));
+    assert!(b.panes[&pane].row_cache.rows.is_empty());
+}

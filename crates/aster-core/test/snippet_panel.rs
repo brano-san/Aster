@@ -40,3 +40,13 @@ fn snippet_panel_filters_pastes_runs_and_saves_confirmed_changes() {
     assert!(!a.config.snippets.contains_key("verify"));
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SaveConfig(_))));
 }
+
+#[test]
+fn closing_an_unrelated_pane_preserves_the_document_editor() {
+    let mut a = App::new(Config::default(), vec![Profile::new("local:a", "A", "shell", &[])], true, None, Arc::new(|| {}));
+    a.open_default_tab();
+    a.open_default_tab();
+    a.edit_snippet("name".into(), "unsaved".into());
+    a.close_tab(0);
+    assert_eq!(a.paste_editor.as_ref().unwrap().editor.text(), "unsaved");
+}

@@ -49,7 +49,7 @@ impl ProfileLayout {
 pub(crate) enum Action {
     Template(Box<crate::layout_start::Request>, Option<Lookup>),
     Profile(Box<Profile>, Vec<Profile>, Option<Lookup>),
-    Snapshot(WindowSnapshot, String, Vec<Profile>),
+    Snapshot(WindowSnapshot, Vec<Profile>),
 }
 
 impl Action {
@@ -84,7 +84,7 @@ impl App {
         while self.folder_actions.front_mut().is_some_and(Action::ready) {
             match self.folder_actions.pop_front().unwrap() {
                 Action::Template(request, _) => self.invoke_template(crate::parameters::Invocation::Layout(request)),
-                Action::Snapshot(snapshot, prefix, hidden) => self.finish_snapshot(snapshot, prefix, hidden),
+                Action::Snapshot(snapshot, hidden) => self.finish_snapshot(snapshot, hidden),
                 Action::Profile(mut profile, hidden, _) => {
                     if self.config.read_only() { self.warn_read_only_config(); continue; }
                     let mut config = self.config.clone();

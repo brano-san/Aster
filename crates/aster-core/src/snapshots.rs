@@ -34,6 +34,35 @@ pub struct SnapshotWindow {
     pub tabs: Vec<SnapshotTab>,
 }
 
+fn snapshot_base(name: &str) -> String {
+    use std::fmt::Write;
+    let mut base = String::from("snapshot:v2:");
+    for byte in name.bytes() { write!(base, "{:02x}", byte.to_ascii_lowercase()).unwrap(); }
+    base
+}
+
+fn remove_unused_profiles(config: &mut Config, old: &WindowSnapshot) {
+    use std::collections::HashSet;
+    fn collect<'a>(layout: &'a ProfileLayout, ids: &mut HashSet<&'a str>) {
+        match layout {
+            ProfileLayout::Pane { profile, .. } => { ids.insert(profile); }
+            ProfileLayout::Split { a, b, .. } => { collect(a, ids); collect(b, ids); }
+        }
+    }
+    fn references<'a>(snapshot: &'a WindowSnapshot, ids: &mut HashSet<&'a str>) {
+        for tab in snapshot.tabs.iter().chain(snapshot.windows.iter().flat_map(|w| &w.tabs)) {
+            collect(&tab.layout, ids);
+        }
+    }
+    let mut previous = HashSet::new();
+    let mut current = HashSet::new();
+    references(old, &mut previous);
+    for snapshot in &config.snapshots { references(snapshot, &mut current); }
+    for layout in config.profiles.iter().filter_map(|p| p.layout.as_ref()) { collect(layout, &mut current); }
+    previous.retain(|id| !current.contains(id));
+    config.profiles.retain(|p| !(p.hidden && p.id.starts_with("snapshot:") && previous.contains(p.id.as_str())));
+}
+
 impl App {
     pub(crate) fn ask_snapshot_name(&mut self, all: bool) {
         if !all && self.tabs.is_empty() {
@@ -57,8 +86,7 @@ impl App {
 
     pub fn build_window_snapshot(&self, name: &str, others: Option<Vec<&App>>) -> (Config, WindowSnapshot) {
         let mut config = self.config.clone();
-        let base = format!("snapshot:{}", name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "-"));
-        config.profiles.retain(|p| !(p.hidden && p.id.starts_with(&format!("{base}/"))));
+        let base = snapshot_base(name);
         let mut snapshot = WindowSnapshot { name: name.to_owned(), tabs: Vec::new(), windows: Vec::new() };
         if let Some(others) = others {
             for (i, app) in std::iter::once(self).chain(others).enumerate() {
@@ -88,21 +116,23 @@ impl App {
     }
 
     pub fn store_snapshot(&mut self, config: Config, snapshot: WindowSnapshot) {
-        let prefix = format!("snapshot:{}/", snapshot.name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "-"));
-        let hidden = config.profiles.into_iter().filter(|p| p.hidden && p.id.starts_with(&prefix)).collect();
-        self.queue_folder_action(crate::folder_saves::Action::Snapshot(snapshot, prefix, hidden));
+        let prefix = format!("{}/", snapshot_base(&snapshot.name));
+        let hidden = config.profiles.into_iter().filter(|p| p.hidden && p.id.starts_with(&prefix) && !self.config.profiles.iter().any(|old| old.id == p.id)).collect();
+        self.queue_folder_action(crate::folder_saves::Action::Snapshot(snapshot, hidden));
     }
 
-    pub(crate) fn finish_snapshot(&mut self, snapshot: WindowSnapshot, prefix: String, hidden: Vec<Profile>) {
+    pub(crate) fn finish_snapshot(&mut self, snapshot: WindowSnapshot, hidden: Vec<Profile>) {
         let mut config = self.config.clone();
-        config.profiles.retain(|p| !(p.hidden && p.id.starts_with(&prefix)));
         config.profiles.extend(hidden);
         if self.config.read_only() { return self.warn_read_only_config(); }
         let name = snapshot.name.clone();
         let count = snapshot.tabs.len() + snapshot.windows.iter().map(|w| w.tabs.len()).sum::<usize>();
         if count == 0 || name.trim().is_empty() { return; }
         match config.snapshots.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&name)) {
-            Some(existing) => *existing = snapshot,
+            Some(existing) => {
+                let old = std::mem::replace(existing, snapshot);
+                remove_unused_profiles(&mut config, &old);
+            }
             None => config.snapshots.push(snapshot),
         }
         self.set_config(config);
@@ -164,8 +194,7 @@ impl App {
             return;
         }
         let snapshot = config.snapshots.remove(index);
-        let base = format!("snapshot:{}/", snapshot.name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "-"));
-        config.profiles.retain(|p| !(p.hidden && p.id.starts_with(&base)));
+        remove_unused_profiles(&mut config, &snapshot);
         self.set_config(config);
         self.push_save_config();
     }

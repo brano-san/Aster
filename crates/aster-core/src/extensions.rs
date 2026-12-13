@@ -144,7 +144,7 @@ impl App {
         if !self.extension_commands().any(|(manifest, item)| manifest.id == extension && item.id == command) {
             return;
         }
-        let (title, cwd, cwd_pid) = self.focused_pane().and_then(|id| self.panes.get(&id)).map(|pane| {
+        let (title, cwd, cwd_pid) = self.focused_pane().and_then(|id| self.panes.get(&id)).filter(|p| !p.profile.private).map(|pane| {
             let cwd = pane.terminal.lock().cwd().map(str::to_owned);
             let local = pane.profile.is_local() && !pane.profile.id.starts_with("ssh:") && !pane.profile.is_wsl();
             let cwd_pid = if cwd.is_none() && local { pane.pid } else { None };

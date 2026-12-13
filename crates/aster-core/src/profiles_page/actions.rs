@@ -200,7 +200,6 @@ impl App {
                     let before = self.tabs.len();
                     self.open_tab(p);
                     if self.tabs.len() > before {
-                        self.background_launches.extend(self.tabs[self.active].root.panes());
                         if let Some(i) = self.tabs.iter().position(|t| t.focus == SETTINGS_PANE) { self.active = i; }
                     }
                 } else {

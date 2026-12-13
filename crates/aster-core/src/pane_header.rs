@@ -44,7 +44,7 @@ impl App {
     pub(crate) fn macro_chip(&self, pane: PaneId, rect: Rect) -> Option<Rect> {
         self.running_macro.as_ref().filter(|r| r.pane == Some(pane))?;
         let header = self.pane_header(pane, rect);
-        let end = self.inspector_buttons(pane, rect).map(|r| r[0].x).or_else(|| self.ssh_toolbar(pane, rect).map(|bar| bar.buttons[0].x))
+        let end = self.inspector_buttons(pane, rect).map(|r| r[0].x).or_else(|| self.ssh_toolbar(pane, rect).map(|bar| bar.left()))
             .or_else(|| self.task_shell_button(pane, rect).or_else(|| self.task_rerun_button(pane, rect)).map(|r| r.x)).unwrap_or(header.right());
         let w = (144.0 * self.ui()).min((end - header.x).max(0.0) * 0.65);
         Some(Rect::new(end - w, header.y + self.ui(), w, (header.h - 2.0 * self.ui()).max(0.0)))
@@ -151,6 +151,7 @@ impl App {
     }
 
     pub(crate) fn replace_pane_with(&mut self, pane: PaneId, profile: crate::profile::Profile) {
+        if self.multiplexers.routes.contains_key(&pane) { return; }
         let Some(index) = self.tabs.iter().position(|tab| tab.root.contains(pane)) else { return };
         let Some(old) = self.panes.get(&pane) else { return };
         let name = old.name.clone();

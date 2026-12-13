@@ -48,8 +48,7 @@ impl Selection {
     fn range(&self) -> Range<usize> { self.anchor.min(self.cursor)..self.anchor.max(self.cursor) }
 }
 
-#[derive(Clone, Copy)]
-enum Destination { Terminal(PaneId), Field(Field) }
+enum Destination { Terminal(PaneId, Vec<crate::paste_target::Recipient>), Field(Field) }
 
 #[derive(Default)]
 pub(crate) struct Primary {
@@ -86,7 +85,7 @@ impl App {
     }
 
     pub(crate) fn middle_paste(&mut self, pane: PaneId) {
-        if self.primary.enabled { self.request_primary(Destination::Terminal(pane)); }
+        if self.primary.enabled { self.request_primary(Destination::Terminal(pane, self.recipients(&self.paste_targets()))); }
         else { self.request_paste(); }
     }
 
@@ -95,7 +94,7 @@ impl App {
         let destination = self.primary.pending.take();
         if text.is_empty() { return; }
         match destination {
-            Some(Destination::Terminal(pane)) if self.focused_pane() == Some(pane) && self.terminal_has_focus()
+            Some(Destination::Terminal(pane, targets)) if !targets.is_empty() && targets == self.recipients(&self.paste_targets()) && self.focused_pane() == Some(pane) && self.terminal_has_focus()
                 && self.vault_prompt.is_none() && !self.ssh_auth_active() && self.offered_pane().is_none() => {
                 let text = self.normalize_paste(text);
                 self.paste_terminal(text);

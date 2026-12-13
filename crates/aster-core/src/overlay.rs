@@ -368,9 +368,7 @@ impl Overlay {
 
     pub fn backspace(&mut self, word: bool) {
         if word {
-            let trimmed = self.query.trim_end();
-            let cut = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-            self.query.truncate(cut);
+            crate::text_editor::delete_last_word(&mut self.query);
         } else {
             self.query.pop();
         }

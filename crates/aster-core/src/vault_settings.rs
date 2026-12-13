@@ -105,7 +105,7 @@ impl DialogKind {
     }
 
     pub fn sensitive(&self) -> bool {
-        matches!(self, Self::Create | Self::Unlock(_) | Self::Startup | Self::Protect(_) | Self::Change | Self::Replace(_) | Self::SyncToken(_))
+        matches!(self, Self::Create | Self::Unlock(_) | Self::Startup | Self::Authorize | Self::Protect(_) | Self::Change | Self::Replace(_) | Self::SyncToken(_))
     }
 
     pub fn entry(&self) -> Option<&VaultEntry> {
@@ -463,6 +463,14 @@ impl App {
         self.vault_input_id = self.vault_input_id.wrapping_add(1);
         self.vault_prompt = Some(VaultDialog::new(DialogKind::Startup, false, self.clock()));
         self.set_config_encrypted(true);
+    }
+
+    pub(crate) fn cancel_type_secret(&mut self, pane: crate::panes::PaneId) {
+        self.type_secret_request.take_if(|r| r.0 == pane);
+        self.overlay.take_if(|o| o.kind == crate::overlay::OverlayKind::TypeSecret(pane));
+        if self.vault_prompt.as_ref().is_some_and(|d| matches!(d.kind, DialogKind::Unlock(AfterUnlock::TypeSecret(id)) if id == pane)) {
+            self.dismiss_config_unlock();
+        }
     }
 
     pub(crate) fn start_type_secret(&mut self) {

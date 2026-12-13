@@ -63,11 +63,9 @@ impl App {
             terminal.seq()
         };
         let Some(text) = self.inspector_text(source) else { return };
-        self.open_viewer_tab(tf("Inspector: {title}", &[("title", &title)]), &text);
-        if let Some(viewer) = self.focused_pane() {
-            self.inspectors.insert(viewer, Inspector { source, seq, due: self.clock() + INTERVAL });
-            self.schedule_timer();
-        }
+        let viewer = self.open_viewer_tab(tf("Inspector: {title}", &[("title", &title)]), &text);
+        self.inspectors.insert(viewer, Inspector { source, seq, due: self.clock() + INTERVAL });
+        self.schedule_timer();
     }
 
     pub(crate) fn inspector_deadline(&self) -> Option<Instant> {

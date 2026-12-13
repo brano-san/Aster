@@ -29,6 +29,8 @@ impl App {
         if dest.panes.contains_key(&pane) || dest.closing.is_some() || self.closing.is_some() { return false; }
         let Some(mut item) = self.panes.remove(&pane) else { return false };
         if self.running_macro.as_ref().is_some_and(|m| m.pane == Some(pane)) { self.stop_macro(t("Macro cancelled")); }
+        self.cancel_tab_interactions();
+        dest.cancel_tab_interactions();
         let tab = if self.tabs[index].root == Node::Leaf(pane) {
             let tab = self.tabs.remove(index);
             self.mru.remove(tab.key);
@@ -38,16 +40,12 @@ impl App {
             self.tabs[index].remove_leaf(pane);
             Tab::new(Node::Leaf(pane), pane)
         };
-        let mut other = Vec::new();
-        {
-            let mut route = item.route.write().unwrap();
-            *route = (dest.sender.clone(), dest.wake.clone());
-            while let Ok(event) = self.events.try_recv() {
-                if event.0 == pane { let _ = dest.sender.send(event); } else { other.push(event); }
-            }
-        }
-        for (id, generation, event) in other { self.apply_terminal_event(id, generation, event); }
+        self.transfer_events(&item.route, pane, dest);
         item.status = Default::default();
+        item.row_cache = Default::default();
+        item.screen_mask = Default::default();
+        item.highlight_cache = Default::default();
+        item.decoration_text = Default::default();
         macro_rules! move_entry {
             ($field:ident) => {
                 if let Some(entry) = self.$field.remove(&pane) { dest.$field.insert(pane, entry); }
@@ -68,6 +66,7 @@ impl App {
         dest.transfers.extend(self.transfers.extract_if(.., |r| r.pane == pane));
         if self.workspace_dirs.remove(&pane) { dest.workspace_dirs.insert(pane); }
         if self.type_secret_request.is_some_and(|r| r.0 == pane) { self.type_secret_request = None; }
+        if self.background_launches.contains(&pane) { dest.background_launches.push(pane); }
         self.release_pane(pane);
         dest.panes.insert(pane, item);
         let at = dest.tab_insert_index(tab.pinned);

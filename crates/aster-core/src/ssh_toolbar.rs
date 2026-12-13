@@ -14,6 +14,10 @@ pub(crate) struct Toolbar {
     pub status: Option<Rect>,
 }
 
+impl Toolbar {
+    pub(crate) fn left(&self) -> f32 { self.status.unwrap_or(self.buttons[0]).x }
+}
+
 impl App {
     pub(crate) fn ssh_toolbar_visible(&self, pane: PaneId, rect: Rect) -> bool {
         let s = self.ui();
@@ -26,8 +30,9 @@ impl App {
         let bar = self.pane_header(pane, rect);
         let gap = 5.0 * s;
         let title_width = (bar.w * 0.22).min(72.0 * s);
-        let scale = ((bar.w - title_width - 4.0 * gap) / (216.0 * s)).min(1.0);
-        let widths = [94.0, 58.0, 64.0].map(|w| w * s * scale);
+        let reconnect = (t("Reconnect").chars().count() as f32 * 8.0 + 12.0).clamp(94.0, 160.0);
+        let scale = ((bar.w - title_width - 4.0 * gap) / ((reconnect + 122.0) * s)).min(1.0);
+        let widths = [reconnect, 58.0, 64.0].map(|w| w * s * scale);
         let height = (bar.h - 6.0 * s).max(1.0);
         let mut x = bar.right() - widths.iter().sum::<f32>() - 3.0 * gap;
         let first = x;

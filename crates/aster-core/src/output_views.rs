@@ -82,7 +82,7 @@ impl App {
         };
         let ids: Vec<u64> = marks.ids.iter().copied().collect();
         let Some(target) = next_bookmark(&ids, marks.current, older) else { return };
-        if self.terminal(pane).is_some_and(|terminal| terminal.lock().reveal_command(target)) {
+        if self.reveal_command_output(pane, target) {
             if let Some(marks) = self.command_bookmarks.get_mut(&pane) {
                 marks.current = Some(target);
             }
@@ -143,7 +143,7 @@ impl App {
         if self.files.is_some() { return self.view_selected_in_split(); }
         let Some(pane) = self.focused_pane() else { return };
         if self.panes.get(&pane).is_some_and(|p| p.profile.viewer) && self.tabs[self.active].root == Node::Leaf(pane) {
-            let target = self.tabs.iter().enumerate().filter(|(i, tab)| *i != self.active && self.panes.contains_key(&tab.focus))
+            let target = self.tabs.iter().enumerate().filter(|(i, tab)| *i != self.active && self.panes.contains_key(&tab.focus) && !self.multiplexers.routes.contains_key(&tab.focus))
                 .min_by_key(|(_, tab)| self.mru.rank(tab.key)).map(|(_, tab)| tab.key);
             if let Some(key) = target {
                 let moved = self.tabs.remove(self.active);
@@ -177,7 +177,7 @@ impl App {
         self.open_view(tf("Buffer of {title}", &[("title", &title)]), &text, split);
     }
 
-    pub(crate) fn open_viewer_tab(&mut self, title: String, text: &str) { self.open_view(title, text, None); }
+    pub(crate) fn open_viewer_tab(&mut self, title: String, text: &str) -> PaneId { self.open_view(title, text, None) }
 
     pub(crate) fn new_viewer(&mut self, title: String, text: &str) -> PaneId {
         let profile = Profile { id: "viewer".into(), name: title.clone(), private: true, viewer: true, hold: true, ..Profile::default() };
@@ -195,7 +195,7 @@ impl App {
 
     pub(crate) fn open_view(&mut self, title: String, text: &str, split: Option<PaneId>) -> PaneId {
         let id = self.new_viewer(title, text);
-        if let Some(source) = split {
+        if let Some(source) = split.filter(|id| !self.multiplexers.routes.contains_key(id)) {
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.root.contains(source)) {
                 tab.root.split(source, crate::panes::Side::Right, id);
                 tab.focus = id;
@@ -204,6 +204,8 @@ impl App {
                 return id;
             }
         }
+        self.cancel_tab_interactions();
+        self.hide_floating();
         let tab = Tab::new(Node::Leaf(id), id);
         let at = self.tab_insert_index(false);
         self.tabs.insert(at, tab);

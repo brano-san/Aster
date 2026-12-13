@@ -643,3 +643,20 @@ fn transfer_history_is_bounded_collapsible_and_clears_only_finished_rows() {
     click(&mut a, 2);
     assert!(a.files_geometry().unwrap().history.is_none());
 }
+
+#[test]
+fn listing_cancels_delete_on_directory_change() {
+    let (mut a, pane) = ssh_app();
+    a.run(Action::OpenFiles);
+    listed(&mut a, pane, "/one");
+    a.browse("/two".into());
+    key(&mut a, Key::Down);
+    key(&mut a, Key::Down);
+    key(&mut a, Key::Delete);
+    assert!(matches!(a.files_page().unwrap().prompt, Some(Prompt::Delete { .. })));
+    requests(&mut a);
+    listed(&mut a, pane, "/two");
+    assert!(a.files_page().unwrap().prompt.is_none());
+    key(&mut a, Key::Enter);
+    assert!(!requests(&mut a).iter().any(|r| matches!(r, FileRequest::Remove { .. })));
+}

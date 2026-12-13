@@ -113,7 +113,7 @@ impl App {
             CloseTarget::Pane(id) | CloseTarget::Restart(id) | CloseTarget::PaneProfile(id, _) => vec![*id],
             CloseTarget::Tabs(reps) => self.tabs.iter().filter(|t| reps.iter().any(|p| t.root.contains(*p))).flat_map(|t| t.root.panes()).collect(),
             CloseTarget::Workspace(name) => self.workspaces.iter().filter(|w| &w.name == name).flat_map(|w| &w.tabs).flat_map(|t| t.root.panes()).collect(),
-            CloseTarget::Window => self.all_tabs().flat_map(|t| t.root.panes()).collect(),
+            CloseTarget::Window => self.all_tabs().flat_map(|t| t.root.panes()).chain(self.floating.map(|f| f.pane)).collect(),
         }
     }
 

@@ -65,7 +65,6 @@ impl App {
             }
             for pane in self.tabs[self.active].root.panes() {
                 batch.pending.insert(pane, name.clone());
-                self.background_launches.push(pane);
             }
         }
         self.finish_groups();

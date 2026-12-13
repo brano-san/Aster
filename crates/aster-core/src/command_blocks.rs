@@ -93,7 +93,28 @@ impl Decorations {
     }
 }
 
+fn uncover_top(t: &mut Terminal, enabled: bool) {
+    if enabled && t.display_offset() > 0 && t.display_offset() < t.history()
+        && t.visible_command_blocks().iter().any(|block| block.sticky.is_some()) {
+        t.scroll(Scroll::Delta(1));
+    }
+}
+
+pub(crate) fn uncover_match(t: &mut Terminal, enabled: bool) {
+    if enabled && t.display_offset() > 0 && t.has_command_blocks() && t.visible_matches().iter().any(|hit| hit.current && hit.line == 0) {
+        uncover_top(t, enabled);
+    }
+}
+
 impl App {
+    pub(crate) fn reveal_command_output(&self, pane: PaneId, command: u64) -> bool {
+        let Some(terminal) = self.terminal(pane) else { return false };
+        let mut t = terminal.lock();
+        if !t.reveal_command(command) { return false; }
+        uncover_top(&mut t, self.config.terminal.sticky_command);
+        true
+    }
+
     pub(crate) fn command_block_click(&mut self, pane: PaneId, rect: Rect, x: f32, y: f32) -> bool {
         let Some(m) = self.metrics else { return false };
         if self.rewind.as_ref().is_some_and(|v| v.pane == pane) { return false; }

@@ -16,6 +16,7 @@ enum Wait {
 
 pub(crate) struct Running {
     pub pane: Option<PaneId>,
+    pub(crate) targets: Vec<(PaneId, u64)>,
     steps: VecDeque<Step>,
     total: usize,
     deadline: Option<Instant>,
@@ -60,7 +61,7 @@ fn output_wait(pattern: &str) -> (Wait, aster_vt::OutputObserver) {
 impl App {
     pub(crate) fn start_macro_steps(&mut self, steps: Vec<Step>) {
         if self.running_macro.is_some() { self.stop_macro(t("Macro cancelled")); }
-        self.running_macro = Some(Running { pane: self.focused_pane(), total: steps.len(), steps: steps.into(), wait: None, deadline: None });
+        self.running_macro = Some(Running { pane: self.focused_pane(), targets: self.session_targets(), total: steps.len(), steps: steps.into(), wait: None, deadline: None });
         self.advance_macro(self.clock());
     }
 
@@ -92,7 +93,8 @@ impl App {
         };
         let closed = run.pane.is_some_and(|pane| self.panes.get(&pane).is_none_or(|p| p.exited.is_some()));
         let dismissed = matches!(run.wait, Some(Wait::Confirm)) && !self.overlay.as_ref().is_some_and(|o| o.kind == OverlayKind::MacroConfirm);
-        let error = if closed || dismissed {
+        let changed = self.focused_pane() == run.pane && self.session_targets() != run.targets;
+        let error = if closed || dismissed || changed {
             Some(t("Macro cancelled"))
         } else if outcome == 2 { Some(t("Not enough memory to continue the macro wait")) }
         else if outcome == 0 && run.deadline.is_some_and(|due| now >= due) { Some(t("Macro timed out")) } else { None };
@@ -115,6 +117,7 @@ impl App {
                     }
                     self.run(action);
                     run.pane = self.focused_pane();
+                    run.targets = self.session_targets();
                 }
                 Step::Confirm(question) => {
                     self.open_overlay(OverlayKind::MacroConfirm);

@@ -93,6 +93,13 @@ impl PasteEditor {
 }
 
 impl App {
+    pub(crate) fn remove_paste_target(&mut self, pane: PaneId) {
+        self.paste_editor.take_if(|editor| {
+            editor.targets.retain(|target| target.pane != pane);
+            editor.document.is_none() && editor.targets.is_empty()
+        });
+    }
+
     pub(crate) fn edit_snippet(&mut self, name: String, text: String) {
         self.open_text_editor(text, Vec::new(), false, Some(Document::Snippet(name)));
     }

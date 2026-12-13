@@ -101,3 +101,11 @@ fn quick_connect_offers_telnet_and_tcp_addresses_without_ssh() {
     o.insert("router");
     assert!(o.items.iter().all(|p| !p.value.starts_with(QUICK)), "a bare host needs a scheme or SSH");
 }
+
+#[test]
+fn unicode_word_deletion_in_overlay() {
+    let mut o = Overlay::new(OverlayKind::Commands, items());
+    o.insert("а б ");
+    o.backspace(true);
+    assert_eq!(o.query, "а ");
+}

@@ -38,3 +38,71 @@ fn immediate_reattach_requires_a_successful_listing_in_the_previous_session() {
         assert_eq!(app.take_effects().iter().any(|e| matches!(e, Effect::Write {bytes,..} if bytes.starts_with(b"list-windows"))), success);
     }
 }
+
+#[test]
+fn overloaded_output_warns_without_blocking_or_retaining_the_terminal() {
+    let (mut app, source, token) = entered();
+    app.mux_event(source, Event::Listed(token, 1, Layout::Pane(7), "one".into()));
+    app.mux_event(source, Event::ListEnd(Some(token), true));
+    let leaf = app.multiplexers.groups[&source].leaves[&7];
+    let terminal = app.terminal(leaf).unwrap().clone();
+    let _guard = terminal.lock();
+    let owners = Arc::strong_count(&terminal);
+    app.mux_event(source, Event::Output(7, vec![b'x'; 4 * 1024 * 1024 + 1]));
+    assert!(app.tab_toast.as_ref().is_some_and(|toast| toast.text.contains("skipped")));
+    assert_eq!(Arc::strong_count(&terminal), owners);
+}
+
+#[test]
+fn queued_output_has_byte_and_message_limits_and_weak_ownership() {
+    let (app, source, _) = entered();
+    let terminal = app.terminal(source).unwrap();
+    let owners = Arc::strong_count(terminal);
+    let (sender, rx) = sync_channel(2);
+    let mut output = Output { sender, bytes: Default::default(), warned: false };
+    assert!(!output.send(terminal, vec![1; OUTPUT_BYTES]));
+    assert!(output.send(terminal, vec![2]));
+    assert!(!output.send(terminal, vec![3]));
+    assert_eq!(Arc::strong_count(terminal), owners);
+    assert_eq!(rx.try_recv().unwrap().data.len(), OUTPUT_BYTES);
+    output.bytes.store(0, Ordering::Relaxed);
+    assert!(!output.send(terminal, vec![4]));
+    assert!(!output.send(terminal, vec![5]));
+    assert!(output.send(terminal, vec![6]));
+    assert_eq!(output.bytes.load(Ordering::Relaxed), 2);
+    assert_eq!(rx.try_recv().unwrap().data.as_ref(), [4]);
+    assert_eq!(rx.try_recv().unwrap().data.as_ref(), [5]);
+}
+
+#[test]
+fn remote_panes_cannot_be_shared_with_a_second_window_or_local_tab() {
+    let (mut app, source, token) = entered();
+    app.mux_event(source, Event::Listed(token, 1, Layout::Pane(7), "one".into()));
+    app.mux_event(source, Event::ListEnd(Some(token), true));
+    let leaf = app.multiplexers.groups[&source].leaves[&7];
+    app.mux_event(source, Event::Tree(2, Layout::Pane(7)));
+    assert_eq!(app.tabs.len(), 2);
+    app.mux_event(source, Event::Closed(2));
+    assert!(app.panes.contains_key(&leaf));
+    app.run(crate::keymap::Action::CombineTabs);
+    assert_eq!(app.tabs.len(), 2);
+    app.open_view("preview".into(), "data", Some(leaf));
+    assert_eq!(app.tabs.len(), 3);
+    app.mux_event(source, Event::Closed(1));
+    assert_eq!(app.tabs.len(), 2);
+    assert!(app.panes.contains_key(&source));
+}
+
+#[test]
+fn restarting_a_source_releases_routes_and_reordered_tabs() {
+    let (mut app, source, token) = entered();
+    app.mux_event(source, Event::Listed(token, 1, Layout::Pane(7), "one".into()));
+    app.mux_event(source, Event::ListEnd(Some(token), true));
+    app.tabs.swap(0, 1);
+    let p = app.panes.get_mut(&source).unwrap();
+    p.retry_launch = p.pending.take().map(Box::new);
+    app.restart_session(source);
+    assert!(app.multiplexers.routes.is_empty());
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.focused_pane(), Some(source));
+}

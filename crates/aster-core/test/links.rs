@@ -61,3 +61,11 @@ fn tooltip_keeps_both_ends_and_counts_unicode_characters() {
     assert_eq!(tooltip(&format!("{prefix}X{suffix}")), format!("{prefix}X{suffix}"));
     assert_eq!(tooltip(&format!("{prefix}12{suffix}")), format!("{prefix}…{suffix}"));
 }
+
+#[test]
+fn relative_paths_trim_long_nested_suffixes_in_one_pass() {
+    let line = format!("src/file.rs(2,3){}", ")]}.".repeat(4096));
+    TAIL_INPUT.set(0);
+    assert_eq!(local(&line), ["src/file.rs(2,3)"]);
+    assert!(TAIL_INPUT.get() <= line.len());
+}
