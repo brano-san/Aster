@@ -133,42 +133,18 @@ fn readline_ignores_other_controls() {
 }
 
 #[test]
-fn hex_accepts_prefixes_and_multiple_bytes() {
-    assert_eq!(
-        InputProcessor::new(InputMode::ReadlineHex)
-            .feed(b"0x0a 1B ff 0X0203\r")
-            .send,
-        [10, 27, 255, 2, 3]
-    );
+fn hex_tokens_require_complete_bytes_after_optional_prefixes() {
+    assert_eq!(parse_hex("0x0a 1B ff 0X0203").unwrap(), [10, 27, 255, 2, 3]);
+    assert_eq!(parse_hex(""), Some(Vec::new()));
+    for token in ["aa f", "gg", "0x", "éé"] { assert_eq!(parse_hex(token), None); }
 }
 
 #[test]
-fn hex_rejects_odd_token() {
-    let result = InputProcessor::new(InputMode::ReadlineHex).feed(b"aa f\r");
+fn simple_hex_input_keeps_its_promptless_echo() {
+    let mut input = InputProcessor::new(InputMode::ReadlineHex);
+    let result = input.feed(b"aa f\r");
     assert!(result.send.is_empty());
     assert_eq!(result.echo, b"aa f\r\n[invalid hex]\r\n");
-}
-
-#[test]
-fn hex_rejects_non_hex_and_bare_prefix() {
-    for text in [b"gg\r".as_slice(), b"0x\r", "éé\r".as_bytes()] {
-        let result = InputProcessor::new(InputMode::ReadlineHex).feed(text);
-        assert!(result.send.is_empty());
-        assert!(result.echo.ends_with(b"[invalid hex]\r\n"));
-    }
-}
-
-#[test]
-fn hex_empty_and_error_clear_buffer() {
-    let mut input = InputProcessor::new(InputMode::ReadlineHex);
-    assert_eq!(
-        input.feed(b"\r"),
-        Processed {
-            send: vec![],
-            echo: b"\r\n".to_vec()
-        }
-    );
-    input.feed(b"g\r");
     assert_eq!(input.feed(b"ff\r").send, [255]);
 }
 

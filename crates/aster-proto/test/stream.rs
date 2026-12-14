@@ -111,3 +111,42 @@ fn protected_text_keeps_only_the_device_newline_conversion() {
         assert!(!String::from_utf8_lossy(&outgoing.feed(b"\x1b[A").echo).contains("private"));
     }
 }
+
+#[test]
+fn direct_input_preserves_echo_and_cr_state_across_packets() {
+    use crate::input::{map_backspace, InputProcessor};
+    use crate::newline::NewlineConverter;
+    for mode in [InputMode::Normal, InputMode::LocalEcho] {
+        for backspace in [Backspace::Backspace, Backspace::CtrlH, Backspace::CtrlQuestion, Backspace::Delete] {
+            for newlines_out in [Newlines::Keep, Newlines::CrLf, Newlines::ImplicitLf] {
+                let mut stream = Outgoing::new(&StreamOptions { input: mode, backspace, newlines_out, ..Default::default() });
+                let mut expected = InputProcessor::new(mode);
+                let mut convert = NewlineConverter::new(newlines_out);
+                for part in [b"\xe7".as_slice(), b"\x95\x8c\x1b[", b"Dq\x7f\r", b"", b"\n", b"\rx"] {
+                    let mut reference = expected.feed(&map_backspace(part, backspace));
+                    reference.send = convert.convert(&reference.send);
+                    assert_eq!(stream.feed(part), reference);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hex_stream_validates_tokens_and_restores_prompt_history_and_cancel() {
+    let options = StreamOptions { input: InputMode::ReadlineHex, ..StreamOptions::default() };
+    let mut outgoing = Outgoing::new(&options);
+    let prompt = b"\rhex> \x1b[K";
+    assert_eq!(outgoing.feed(b"\r").echo, b"\rhex> \x1b[K\r\n\rhex> \x1b[K");
+    for text in ["aa f\r", "gg\r", "0x\r", "éé\r"] {
+        let typed = outgoing.feed(text.as_bytes());
+        assert!(typed.send.is_empty());
+        assert!(typed.echo.ends_with(b"\r\n[invalid hex]\r\n\rhex> \x1b[K"));
+        assert_eq!(outgoing.feed(b"ff\r").send, [255]);
+    }
+    assert_eq!(outgoing.feed(b"0x0a 1B ff 0X0203\r").send, [10, 27, 255, 2, 3]);
+    let interrupt = outgoing.feed(b"a\x03");
+    assert_eq!(interrupt.send, [3]);
+    assert!(interrupt.echo.ends_with(prompt));
+    assert_eq!(outgoing.feed(b"\x1b[A\r").send, [10, 27, 255, 2, 3]);
+}

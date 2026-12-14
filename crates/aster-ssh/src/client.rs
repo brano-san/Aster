@@ -144,6 +144,16 @@ pub fn start_with_error_formatter(req: Request, format_error: fn(&str) -> String
 }
 
 pub fn start_with_formatters(req: Request, format_error: fn(&str) -> String, diagnostic: fn(&Diagnostic) -> String) -> Connection {
+    start_session(req, format_error, diagnostic, None)
+}
+
+pub type ProxyFactory = fn(&str) -> std::io::Result<std::process::Command>;
+
+pub fn start_with_proxy_factory(req: Request, format_error: fn(&str) -> String, diagnostic: fn(&Diagnostic) -> String, factory: ProxyFactory) -> Connection {
+    start_session(req, format_error, diagnostic, Some(factory))
+}
+
+fn start_session(req: Request, format_error: fn(&str) -> String, diagnostic: fn(&Diagnostic) -> String, factory: Option<ProxyFactory>) -> Connection {
     let (out_tx, output) = crossbeam_channel::unbounded();
     let (input, mut commands) = tokio::sync::mpsc::unbounded_channel();
     let (relay, in_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -152,6 +162,7 @@ pub fn start_with_formatters(req: Request, format_error: fn(&str) -> String, dia
     let (event_tx, events) = crossbeam_channel::unbounded();
     let mut console = Console::new(out_tx, in_rx, (req.cols, req.rows)).with_error_formatter(format_error);
     console.diagnostic = diagnostic;
+    console.proxy_factory = factory;
     console.interactive = req.interactive_panel.then(|| event_tx.clone());
     console.forwards = Some(event_tx);
     match runtime() {
@@ -316,6 +327,7 @@ struct PoolKey {
     user: String,
     jumps: Vec<String>,
     command: Option<String>,
+    proxy_factory: Option<usize>,
     proxy: Option<SshProxy>,
     jump_profiles: Option<JumpProfiles>,
     auth: SshAuth,
@@ -342,7 +354,7 @@ fn pool() -> &'static std::sync::Mutex<HashMap<PoolKey, Entry>> {
 fn pool_key(dest: &Destination, req: &Request) -> PoolKey {
     PoolKey {
         host: dest.host.clone(), port: dest.port, user: dest.user.clone(),
-        jumps: dest.proxy_jump.clone(), command: dest.proxy_command_line(), ssh_dir: req.ssh_dir.clone(),
+        jumps: dest.proxy_jump.clone(), command: dest.proxy_command_line(), proxy_factory: None, ssh_dir: req.ssh_dir.clone(),
         proxy: dest.proxy.clone(), jump_profiles: matches!(dest.proxy, Some(SshProxy::Jump { .. })).then(|| req.jump_profiles.clone()), auth: dest.auth,
         identities: dest.identity_files.clone(), agent: AgentSource::new(dest, req), use_agent: req.use_agent, verify_host_keys: req.verify_host_keys,
         forward_agent: forwards_agent(dest, req), forwards: dest.forwards.clone(), algorithms: dest.algorithms.clone(),
@@ -360,7 +372,8 @@ async fn connection(dest: Destination, req: &Request, console: &Shared) -> Resul
         return Ok((fresh(dest).await?, false));
     }
     dest.checked_proxy_command()?;
-    let key = pool_key(&dest, req);
+    let mut key = pool_key(&dest, req);
+    key.proxy_factory = console.lock().await.proxy_factory.map(|factory| factory as usize);
     let gate = {
         let mut pool = pool().lock().map_err(|_| "connection pool is broken")?;
         pool.retain(|_, entry| entry.conn.strong_count() > 0 || Arc::strong_count(&entry.gate) > 1);
@@ -397,7 +410,8 @@ async fn run(req: Request, console: Console, files: crossbeam_channel::Sender<cr
 }
 
 async fn context_destination(spec: &str, req: &Request, profile: &SshOptions, console: &Shared) -> Result<Destination, String> {
-    let mut dest = destination::resolve_file(spec, &req.ssh_dir, &req.home, req.env_term.as_deref().unwrap_or("xterm-256color"), profile);
+    let (spec, dir, home, term, profile) = (spec.to_owned(), req.ssh_dir.clone(), req.home.clone(), req.env_term.clone(), profile.clone());
+    let mut dest = crate::file_work::run(move || destination::resolve_file(&spec, &dir, &home, term.as_deref().unwrap_or("xterm-256color"), &profile)).await?;
     while dest.user.trim().is_empty() {
         dest.user = console.lock().await.ask("Login as: ", true).await.ok_or_else(String::new)?.trim().to_owned();
     }
@@ -455,7 +469,12 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     let mut sent_input = false;
     let mut refused = false;
     let mut files: Option<SessionFiles> = None;
+    let mut opening = None;
+    let mut requests = std::collections::VecDeque::<crate::sftp::Request>::new();
+    let mut sending = std::pin::pin!(None);
     let mut con = console.lock().await;
+    let sink = con.sink();
+    let mut delivering = std::pin::pin!(None);
     let hooks = con.forwards.clone().map(|events| crate::remote_shell::worker(conn.clone(), events));
     let mut clear = req.clear_after_connect;
     let mut connecting = true;
@@ -469,7 +488,12 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     loop {
         tokio::select! {
             Ok(()) = forwards.changed() => con.forward_status(forwards.borrow_and_update().clone()),
-            msg = rx.wait() => match msg {
+            result = in_flight(delivering.as_mut()) => {
+                delivering.set(None);
+                let delivered: bool = result;
+                if !delivered { break; }
+            }
+            msg = rx.wait(), if delivering.is_none() => match msg {
                 Some(ChannelMsg::Failure) => {
                     refused = true;
                     break;
@@ -480,22 +504,46 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                     greeted.get_or_insert_with(std::time::Instant::now);
                     let take = data.len().min(8192 - greeting.len());
                     greeting.extend_from_slice(&data[..take]);
-                    con.write(data.to_vec());
+                    let out = &sink;
+                    delivering.set(Some(async move { deliver(out, &data).await }));
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
                 Some(ChannelMsg::ExitSignal { .. }) if !persistent => code = code.or(Some(FAILED)),
                 Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
             },
-            input = con.next() => match input {
-                Some(Input::Data(bytes)) => {
-                    sent_input = true;
-                    if tx.data_bytes(bytes).await.is_err() {
-                        break;
+            result = in_flight(sending.as_mut()) => {
+                sending.set(None);
+                let sent: bool = result;
+                if !sent { break; }
+            }
+            result = in_flight(Pin::new(&mut opening)) => {
+                opening = None;
+                let result: Result<SessionFiles, String> = result;
+                match result {
+                    Ok(opened) => {
+                        for request in requests.drain(..) { opened.0.handle(request); }
+                        files = Some(opened);
+                    }
+                    Err(error) => {
+                        for request in requests.drain(..) { let _ = replies.send(request.failure(error.clone())); }
                     }
                 }
-                Some(Input::Resize(c, r)) => {
-                    let _ = tx.window_change(c as u32, r as u32, 0, 0).await;
+            }
+            input = con.next(), if sending.is_none() && requests.len() < 4096 => match input {
+                Some(command @ (Input::Data(_) | Input::Resize(..))) => {
+                    sent_input |= matches!(command, Input::Data(_));
+                    let writer = &tx;
+                    sending.set(Some(async move {
+                        match command {
+                            Input::Data(bytes) => writer.data_bytes(bytes).await.is_ok(),
+                            Input::Resize(c, r) => {
+                                let _ = writer.window_change(c as u32, r as u32, 0, 0).await;
+                                true
+                            }
+                            _ => unreachable!(),
+                        }
+                    }));
                 }
                 Some(Input::RemoteShell(command)) => {
                     if hooks.as_ref().is_none_or(|worker| worker.try_send(command).is_err()) {
@@ -503,17 +551,11 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                     }
                 }
                 Some(Input::Sftp(request)) => {
-                    if files.is_none() {
-                        match open_files(&conn, replies.clone()).await {
-                            Ok(f) => files = Some(f),
-                            Err(error) => {
-                                let _ = replies.send(request.failure(error));
-                                continue;
-                            }
-                        }
-                    }
                     if let Some(f) = &files {
                         f.0.handle(request);
+                    } else {
+                        requests.push_back(request);
+                        opening.get_or_insert_with(|| Box::pin(open_files(&conn, replies.clone())));
                     }
                 }
                 Some(Input::Interactive(_) | Input::HostKey(_)) => {}
@@ -529,14 +571,39 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
         let _ = tx.close().await;
         let files = match files {
             Some(files) => files,
-            None => open_files(&conn, replies).await.map_err(|error| {
-                let reason = if remembered { "The server refused to start the remote shell in the remembered folder." } else { "The server refused to start the remote shell." };
-                format!("{reason} {error}")
-            })?,
+            None => {
+                let pending = opening.unwrap_or_else(|| Box::pin(open_files(&conn, replies.clone())));
+                let opened = pending.await.map_err(|error| {
+                    for request in requests.drain(..) { let _ = replies.send(request.failure(error.clone())); }
+                    let reason = if remembered { "The server refused to start the remote shell in the remembered folder." } else { "The server refused to start the remote shell." };
+                    format!("{reason} {error}")
+                })?;
+                for request in requests { opened.0.handle(request); }
+                opened
+            }
         };
         return files_session(&conn, &mut con, files, &dest.host).await;
     }
     Ok(if persistent || code.is_some() || conn.closed() { code } else { Some(0) })
+}
+
+async fn deliver(out: &crossbeam_channel::Sender<Vec<u8>>, data: &[u8]) -> bool {
+    for chunk in data.chunks(32 * 1024) {
+        let mut delay = 1;
+        while out.len() >= 64 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            delay = (delay * 2).min(16);
+        }
+        if out.send(chunk.to_vec()).is_err() { return false; }
+    }
+    true
+}
+
+async fn in_flight<F: Future>(slot: Pin<&mut Option<F>>) -> F::Output {
+    match slot.as_pin_mut() {
+        Some(job) => job.await,
+        None => std::future::pending().await,
+    }
 }
 
 fn files_only_notice(greeting: &[u8], sent_input: bool) -> bool {
@@ -581,7 +648,8 @@ async fn files_session(conn: &Conn, con: &mut Console, files: SessionFiles, host
 }
 
 async fn request_x11(channel: &mut russh::Channel<client::Msg>, grants: &crate::x11::Grants, req: &Request, timeout_ms: u64, console: &Shared) -> Result<Option<Arc<crate::x11::X11>>, SessionError> {
-    let grant = match crate::x11::X11::prepare(&req.x11_display, &req.home) {
+    let (display, home) = (req.x11_display.clone(), req.home.clone());
+    let grant = match crate::file_work::run(move || crate::x11::X11::prepare(&display, &home)).await? {
         Ok(grant) => Arc::new(grant),
         Err(e) => {
             console.lock().await.warn(&format!("Cannot forward X11: {e}"));
@@ -672,7 +740,8 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, depth: usi
                 Box::new(channel.into_stream())
             } else if let Some(command) = dest.checked_proxy_command()? {
                 console.lock().await.note(&format!("Connecting to {} through a proxy command", dest.host));
-                Box::new(proxy_stream(&command, &mut handler)?)
+                let factory = console.lock().await.proxy_factory;
+                Box::new(proxy_stream(&command, factory, &mut handler)?)
             } else if let Some(proxy @ (SshProxy::Socks { .. } | SshProxy::Http { .. })) = &dest.proxy {
                 Box::new(crate::proxy::connect(proxy, &dest.host, dest.port, req.resolve).await?)
             } else {
@@ -747,18 +816,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HandshakeStream<S> {
     }
 }
 
-fn proxy_stream(command: &str, handler: &mut Client) -> Result<tokio::io::Join<tokio::process::ChildStdout, tokio::process::ChildStdin>, String> {
+fn default_proxy(command: &str) -> tokio::process::Command {
     #[cfg(windows)]
-    let mut cmd = {
+    let cmd = {
         let mut c = tokio::process::Command::new("cmd.exe");
         c.arg("/C").arg(command).creation_flags(0x0800_0000);
         c
     };
     #[cfg(not(windows))]
-    let mut cmd = {
+    let cmd = {
         let mut c = tokio::process::Command::new("sh");
         c.arg("-c").arg(command);
         c
+    };
+    cmd
+}
+
+fn proxy_stream(command: &str, factory: Option<ProxyFactory>, handler: &mut Client) -> Result<tokio::io::Join<tokio::process::ChildStdout, tokio::process::ChildStdin>, String> {
+    let mut cmd = match factory {
+        Some(prepare) => prepare(command).map(tokio::process::Command::from).map_err(|e| format!("cannot run the proxy command: {e}"))?,
+        None => default_proxy(command),
     };
     let mut child = cmd
         .stdin(std::process::Stdio::piped())
@@ -866,7 +943,9 @@ impl client::Handler for Client {
             return Ok(true);
         }
         let fingerprint = key.fingerprint(HashAlg::Sha256);
-        let (changed_line, snapshot) = match crate::known_hosts::check(&self.host, self.port, key, &self.known_hosts) {
+        let (host, port, public, path) = (self.host.clone(), self.port, key.clone(), self.known_hosts.clone());
+        let checked = crate::file_work::run(move || crate::known_hosts::check(&host, port, &public, &path)).await.map_err(std::io::Error::other)?;
+        let (changed_line, snapshot) = match checked {
             Ok(Known::Trusted) => {
                 self.accepted = Some(key.clone());
                 return Ok(true);
@@ -919,14 +998,17 @@ impl client::Handler for Client {
             return Ok(false);
         }
         if decision.remembers() {
-            if let Some(dir) = self.known_hosts.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let saved = if let Some(snapshot) = snapshot {
-                crate::known_hosts::replace(&self.host, self.port, key, &self.known_hosts, &snapshot)
-            } else {
-                crate::known_hosts::learn(&self.host, self.port, key, &self.known_hosts)
-            };
+            drop(c);
+            let (host, port, public, path) = (self.host.clone(), self.port, key.clone(), self.known_hosts.clone());
+            let saved = crate::file_work::run(move || {
+                if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+                if let Some(snapshot) = snapshot {
+                    crate::known_hosts::replace(&host, port, &public, &path, &snapshot)
+                } else {
+                    crate::known_hosts::learn(&host, port, &public, &path)
+                }
+            }).await.map_err(std::io::Error::other)?;
+            let Some(Ok(c)) = console.as_ref().map(|c| c.try_lock()) else { return Ok(false) };
             match saved {
                 Ok(()) if changed_line.is_some() => c.note(&format!("Replaced the stored host key of '{}' in the list of known hosts.", self.label())),
                 Ok(()) => c.note(&format!("Permanently added '{}' to the list of known hosts.", self.label())),
@@ -996,6 +1078,18 @@ fn allows(methods: &Option<MethodSet>, kind: MethodKind) -> bool {
     methods.as_ref().is_none_or(|m| m.contains(&kind))
 }
 
+async fn with_secrets<T: Send + 'static>(req: &Request, action: impl FnOnce(&dyn crate::secrets::Secrets) -> T + Send + 'static) -> Option<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let secrets = req.secrets.clone()?;
+    let permit = SLOTS.acquire().await.ok()?;
+    let (reply, result) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if !reply.is_closed() { let _ = reply.send(action(secrets.as_ref())); }
+    });
+    result.await.map_err(|_| tracing::error!("SSH secret worker stopped")).ok()
+}
+
 async fn interactive_auth(handle: &mut Handle<Client>, dest: &Destination, req: &Request, console: &Shared, methods: &mut Option<MethodSet>) -> Result<bool, SessionError> {
     let user = dest.user.clone();
     let mut reply = handle.authenticate_keyboard_interactive_start(user.clone(), None).await?;
@@ -1004,9 +1098,9 @@ async fn interactive_auth(handle: &mut Handle<Client>, dest: &Destination, req: 
     loop {
         match reply {
             KeyboardInteractiveAuthResponse::Success => {
-                if let Some((store, password)) = req.secrets.as_ref().zip(remembered) {
+                if let Some(password) = remembered {
                     let key = crate::secrets::password_key(&user, &dest.host, dest.port);
-                    if !store.set(&key, &password) { console.lock().await.warn("Could not save the password."); }
+                    if !with_secrets(req, move |store| store.set(&key, &password)).await.unwrap_or(false) { console.lock().await.warn("Could not save the password."); }
                 }
                 return Ok(true);
             }
@@ -1075,7 +1169,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
     if matches!(dest.auth, SshAuth::Auto | SshAuth::Key) && allows(&methods, MethodKind::PublicKey) {
         for path in &dest.identity_files {
             if !allows(&methods, MethodKind::PublicKey) { break; }
-            if vault_identity(path).is_none() && !path.is_file() {
+            if vault_identity(path).is_none() && !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()) {
                 if dest.explicit_identities {
                     console.lock().await.warn(&format!("Identity file {} not accessible.", path.display()));
                 }
@@ -1101,7 +1195,8 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
     if matches!(dest.auth, SshAuth::Auto | SshAuth::Password) && allows(&methods, MethodKind::Password) {
         let key = crate::secrets::password_key(&user, &dest.host, dest.port);
         let mut accepted = false;
-        if let Some(stored) = req.secrets.as_ref().and_then(|s| s.get(&key)) {
+        let lookup = key.clone();
+        if let Some(stored) = with_secrets(req, move |store| store.get(&lookup)).await.flatten() {
             let r = handle.authenticate_password(user.clone(), stored).await?;
             if note(&r, &mut methods) {
                 return Ok(());
@@ -1109,9 +1204,8 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
             if matches!(r, AuthResult::Failure { partial_success: true, .. }) {
                 accepted = true;
             } else {
-                if let Some(s) = &req.secrets {
-                    s.delete(&key);
-                }
+                let rejected = key.clone();
+                with_secrets(req, move |store| store.delete(&rejected)).await;
                 console.lock().await.warn("The saved password was not accepted.");
             }
         }
@@ -1125,7 +1219,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
             drop(c);
             let r = handle.authenticate_password(user.clone(), password.clone()).await?;
             if note(&r, &mut methods) {
-                offer_to_save(req, console, &format!("the password for {user}@{}", dest.host), |s| s.set(&key, &password)).await;
+                offer_to_save(req, console, &format!("the password for {user}@{}", dest.host), move |s| s.set(&key, &password)).await;
                 return Ok(());
             }
             accepted = matches!(r, AuthResult::Failure { partial_success: true, .. });
@@ -1146,7 +1240,8 @@ fn vault_identity(path: &std::path::Path) -> Option<&str> {
 
 async fn load_key(path: &std::path::Path, console: &Shared, req: &Request) -> Option<russh::keys::PrivateKey> {
     let encoded = if let Some(id) = vault_identity(path) {
-        match req.secrets.as_ref().and_then(|store| store.private_key(id)) {
+        let id = id.to_owned();
+        match with_secrets(req, move |store| store.private_key(&id)).await.flatten() {
             Some(key) => key,
             None => {
                 console.lock().await.warn("The vault key is unavailable. Unlock the vault and check the key reference.");
@@ -1154,7 +1249,7 @@ async fn load_key(path: &std::path::Path, console: &Shared, req: &Request) -> Op
             }
         }
     } else {
-        match std::fs::read_to_string(path) {
+        match tokio::fs::read_to_string(path).await {
             Ok(key) => key,
             Err(e) => {
                 console.lock().await.warn(&format!("Cannot read {}: {e}", path.display()));
@@ -1162,7 +1257,13 @@ async fn load_key(path: &std::path::Path, console: &Shared, req: &Request) -> Op
             }
         }
     };
-    match russh::keys::decode_secret_key(&encoded, None) {
+    let encoded = Arc::new(encoded);
+    let source = encoded.clone();
+    let decoded = match crate::file_work::run(move || russh::keys::decode_secret_key(&source, None)).await {
+        Ok(decoded) => decoded,
+        Err(e) => { console.lock().await.warn(&e); return None; }
+    };
+    match decoded {
         Ok(k) => return Some(k),
         Err(russh::keys::Error::KeyIsEncrypted) => {}
         Err(_) if encoded.trim_start().starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----") => {}
@@ -1171,8 +1272,9 @@ async fn load_key(path: &std::path::Path, console: &Shared, req: &Request) -> Op
             return None;
         }
     }
-    let identity = crate::secrets::EncryptedIdentity::new(&encoded);
-    if let Some(key) = req.secrets.as_deref().and_then(|s| identity.unlock_saved(path, s)) {
+    let saved = encoded.clone();
+    let source = path.to_owned();
+    if let Some(key) = with_secrets(req, move |store| crate::secrets::EncryptedIdentity::new(&saved).unlock_saved(&source, store)).await.flatten() {
         return Some(key);
     }
     for _ in 0..3 {
@@ -1181,27 +1283,36 @@ async fn load_key(path: &std::path::Path, console: &Shared, req: &Request) -> Op
         if pass.is_empty() {
             return None;
         }
-        match russh::keys::decode_secret_key(&encoded, Some(&pass)) {
+        drop(c);
+        let source = encoded.clone();
+        let (decoded, pass) = match crate::file_work::run(move || (russh::keys::decode_secret_key(&source, Some(&pass)), pass)).await {
+            Ok(result) => result,
+            Err(e) => { console.lock().await.warn(&e); return None; }
+        };
+        match decoded {
             Ok(k) => {
-                drop(c);
-                offer_to_save(req, console, &format!("the passphrase for {}", path.display()), |s| identity.save(s, k.public_key(), &pass)).await;
+                let public = k.public_key().clone();
+                offer_to_save(req, console, &format!("the passphrase for {}", path.display()), move |store| {
+                    crate::secrets::EncryptedIdentity::new(&encoded).save(store, &public, &pass)
+                }).await;
                 return Some(k);
             }
-            Err(_) => c.warn("Bad passphrase, try again."),
+            Err(_) => console.lock().await.warn("Bad passphrase, try again."),
         }
     }
     None
 }
 
-async fn offer_to_save(req: &Request, console: &Shared, what: &str, save: impl FnOnce(&dyn crate::secrets::Secrets) -> bool) {
-    let Some(secrets) = req.secrets.as_deref().filter(|_| req.remember) else { return };
+async fn offer_to_save(req: &Request, console: &Shared, what: &str, save: impl FnOnce(&dyn crate::secrets::Secrets) -> bool + Send + 'static) {
+    if !req.remember || req.secrets.is_none() { return; }
     let mut c = console.lock().await;
     let prompt = format!("Save {what} for future connections (yes/no)? ");
     loop {
         match c.ask(&prompt, true).await.map(|a| a.trim().to_ascii_lowercase()) {
             Some(a) if a == "yes" || a == "y" => {
-                if !save(secrets) {
-                    c.warn("Could not save it.");
+                drop(c);
+                if !with_secrets(req, save).await.unwrap_or(false) {
+                    console.lock().await.warn("Could not save it.");
                 }
                 return;
             }

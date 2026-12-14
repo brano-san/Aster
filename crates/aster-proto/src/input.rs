@@ -62,10 +62,19 @@ impl InputProcessor {
     }
 
     pub fn feed(&mut self, keys: &[u8]) -> Processed {
-        let mut result = Processed::default();
+        let mut result = self.process(keys);
         if matches!(self.mode, InputMode::Normal | InputMode::LocalEcho) {
-            result.send.extend_from_slice(keys);
+            result.send = keys.to_vec();
         }
+        result
+    }
+
+    pub fn echo_only(&mut self, keys: &[u8]) -> Vec<u8> {
+        self.process(keys).echo
+    }
+
+    fn process(&mut self, keys: &[u8]) -> Processed {
+        let mut result = Processed::default();
         if self.mode == InputMode::Normal {
             return result;
         }

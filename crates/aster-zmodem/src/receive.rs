@@ -99,9 +99,7 @@ impl Receiver {
 
     pub fn abort(&mut self) -> Vec<u8> {
         self.finished = true;
-        let mut bytes = vec![CAN; 8];
-        bytes.extend([0x08; 8]);
-        bytes
+        abort_sequence().to_vec()
     }
 
     pub fn finished(&self) -> bool { self.finished }

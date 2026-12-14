@@ -3,8 +3,8 @@ use aster_proto::input::{InputMode, InputProcessor};
 use aster_proto::newline::{NewlineConverter, Newlines};
 use aster_proto::telnet::{Telnet, TelnetEvent};
 use crossbeam_channel::{bounded, select, unbounded, Receiver, Sender};
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
@@ -26,6 +26,7 @@ pub enum Input {
 #[derive(Default)]
 struct ShutdownSignal {
     requested: AtomicBool,
+    dial: Arc<crate::connect::Cancel>,
     socket: OnceLock<Weak<TcpStream>>,
 }
 
@@ -37,6 +38,7 @@ struct Endpoint {
 impl Endpoint {
     fn close(&self) {
         self.stop.requested.store(true, Ordering::SeqCst);
+        self.stop.dial.close();
         if let Some(socket) = self.stop.socket.get().and_then(Weak::upgrade) {
             let _ = socket.shutdown(Shutdown::Both);
         }
@@ -119,16 +121,17 @@ pub fn open_with(address: Address, options: Options, connected: impl FnOnce() + 
     let spawned = thread::Builder::new().name("net-session".to_owned()).spawn(move || {
         let shared = Arc::new(Shared {
             protocol: address.protocol,
-            telnet: Mutex::new(Telnet::new(&options.term, options.cols, options.rows)),
+            telnet: Mutex::new(Telnet::new(&options.term, options.cols, options.rows).with_deferred_window()),
             remote_echo: AtomicBool::new(false),
             echo: options.echo,
             output: output_tx,
             stop: stop.clone(),
             closing: AtomicBool::new(false),
         });
-        let code = match connect(&address) {
+        let code = match crate::connect::connect(address.host.clone(), address.port, stop.dial.clone(), CONNECT_TIMEOUT) {
             Ok(stream) => {
                 let stream = Arc::new(stream);
+                let _ = stream.set_nodelay(true);
                 let _ = stop.socket.set(Arc::downgrade(&stream));
                 if stop.requested.load(Ordering::SeqCst) {
                     0
@@ -138,6 +141,7 @@ pub fn open_with(address: Address, options: Options, connected: impl FnOnce() + 
                     if stop.requested.load(Ordering::SeqCst) { 0 } else { code }
                 }
             }
+            Err(_) if stop.requested.load(Ordering::SeqCst) => 0,
             Err(error) => {
                 shared.print(format!("Cannot connect to {}: {error}\r\n", address.authority()));
                 1
@@ -150,20 +154,6 @@ pub fn open_with(address: Address, options: Options, connected: impl FnOnce() + 
         let _ = fallback.send(1);
     }
     Connection { output, input, exit }
-}
-
-fn connect(address: &Address) -> io::Result<TcpStream> {
-    let mut last = io::Error::new(ErrorKind::NotFound, "the host name did not resolve");
-    for target in (address.host.as_str(), address.port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&target, CONNECT_TIMEOUT) {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Err(error) => last = error,
-        }
-    }
-    Err(last)
 }
 
 fn run(stream: &TcpStream, shared: &Arc<Shared>, input: &Receiver<Input>) -> u32 {
@@ -254,7 +244,7 @@ fn write_loop(stream: &mut &TcpStream, shared: &Shared, input: &Receiver<Input>,
             recv(input) -> message => match message {
                 Ok(Input::Data(keys)) => {
                     if shared.echo && !shared.remote_echo.load(Ordering::SeqCst) {
-                        let shown = echo.feed(&keys).echo;
+                        let shown = echo.echo_only(&keys);
                         if !shown.is_empty() && !shared.enqueue(&shared.output, shown) { return None; }
                     }
                     let mut bytes = enter.convert(&keys);
@@ -283,6 +273,10 @@ fn write_loop(stream: &mut &TcpStream, shared: &Shared, input: &Receiver<Input>,
             },
             recv(wire) -> reply => match reply {
                 Ok(reply) => {
+                    let reply = match shared.telnet.lock() {
+                        Ok(mut telnet) => telnet.outgoing_reply(reply),
+                        Err(_) => return Some(1),
+                    };
                     if !send(stream, &reply) {
                         return Some(1);
                     }

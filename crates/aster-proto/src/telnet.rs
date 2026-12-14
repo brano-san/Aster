@@ -23,6 +23,7 @@ pub struct Telnet {
     term: Vec<u8>,
     cols: u16,
     rows: u16,
+    announced_window: Option<bool>,
     remote: [Option<bool>; 256],
     local: [Option<bool>; 256],
     state: ParseState,
@@ -53,11 +54,31 @@ impl Telnet {
                 .collect(),
             cols,
             rows,
+            announced_window: None,
             remote: [None; 256],
             local: [None; 256],
             state: ParseState::Data,
             subnegotiation: Vec::new(),
         }
+    }
+
+    pub fn with_deferred_window(mut self) -> Self {
+        self.announced_window = Some(false);
+        self
+    }
+
+    pub fn outgoing_reply(&mut self, mut reply: Vec<u8>) -> Vec<u8> {
+        if let Some(active) = &mut self.announced_window {
+            match reply.as_slice() {
+                [IAC, WILL, NAWS] => {
+                    *active = true;
+                    reply.extend(self.window_size());
+                }
+                [IAC, WONT, NAWS] => *active = false,
+                _ => {}
+            }
+        }
+        reply
     }
 
     pub fn receive(&mut self, bytes: &[u8]) -> Vec<TelnetEvent> {
@@ -135,7 +156,7 @@ impl Telnet {
     pub fn resize(&mut self, cols: u16, rows: u16) -> Option<Vec<u8>> {
         self.cols = cols;
         self.rows = rows;
-        (self.local[usize::from(NAWS)] == Some(true)).then(|| self.window_size())
+        self.announced_window.unwrap_or(self.local[usize::from(NAWS)] == Some(true)).then(|| self.window_size())
     }
 
     pub fn escape_outgoing(data: &[u8]) -> Vec<u8> {
@@ -189,7 +210,7 @@ impl Telnet {
                         if enabled { WILL } else { WONT },
                         option,
                     ]));
-                    if option == NAWS {
+                    if option == NAWS && self.announced_window.is_none() {
                         events.push(TelnetEvent::Send(self.window_size()));
                     }
                 }

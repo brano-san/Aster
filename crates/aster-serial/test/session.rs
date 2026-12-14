@@ -1,7 +1,7 @@
 use super::*;
 use crossbeam_channel::RecvTimeoutError;
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -26,11 +26,16 @@ fn unavailable_frame_modes_are_reported_before_opening_the_port() {
 #[derive(Default)]
 struct State {
     to_host: VecDeque<u8>,
+    full_reads: bool,
     from_host: Vec<u8>,
     write_sizes: Vec<usize>,
     bauds: Vec<u32>,
+    controls_at: Vec<usize>,
     breaks: usize,
     timeouts: usize,
+    blocked_until: Option<Instant>,
+    read_calls: usize,
+    write_calls: usize,
     read_failure: bool,
     write_failure: bool,
     stall_write: bool,
@@ -85,7 +90,11 @@ struct TestPort(Device);
 impl Read for TestPort {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let line = &self.0 .0;
-        let state = line.state.lock().unwrap();
+        let mut state = line.state.lock().unwrap();
+        if state.blocked_until.is_some_and(|until| Instant::now() < until) {
+            state.read_calls += 1;
+            return Err(ErrorKind::WouldBlock.into());
+        }
         let (mut state, _) = line
             .changed
             .wait_timeout_while(state, Duration::from_millis(10), |s| {
@@ -101,16 +110,24 @@ impl Read for TestPort {
             line.changed.notify_all();
             return Err(ErrorKind::TimedOut.into());
         }
-        let n = buf.len().min(state.to_host.len()).min(3);
+        let n = buf.len().min(state.to_host.len()).min(if state.full_reads { buf.len() } else { 3 });
         for (slot, byte) in buf.iter_mut().zip(state.to_host.drain(..n)) {
             *slot = byte;
         }
+        if state.full_reads { line.changed.notify_all(); }
         Ok(n)
     }
 }
 
 impl Write for TestPort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        {
+            let mut state = self.0.lock();
+            if state.blocked_until.is_some_and(|until| Instant::now() < until) {
+                state.write_calls += 1;
+                return Err(ErrorKind::WouldBlock.into());
+            }
+        }
         if self.0.lock().stall_write {
             self.0.update(|state| state.stall_write = false);
             return Err(ErrorKind::TimedOut.into());
@@ -135,7 +152,10 @@ impl Port for TestPort {
         if self.0.lock().control_failure {
             return Err(io::Error::other("unsupported baud"));
         }
-        self.0.update(|state| state.bauds.push(baud));
+        self.0.update(|state| {
+            state.controls_at.push(state.from_host.len());
+            state.bauds.push(baud);
+        });
         Ok(())
     }
 
@@ -143,7 +163,10 @@ impl Port for TestPort {
         if self.0.lock().control_failure {
             return Err(io::Error::other("break unavailable"));
         }
-        self.0.update(|state| state.breaks += 1);
+        self.0.update(|state| {
+            state.controls_at.push(state.from_host.len());
+            state.breaks += 1;
+        });
         Ok(())
     }
 
@@ -373,4 +396,59 @@ fn timed_out_write_honors_close_and_disconnection_before_retry() {
         assert!(device.lock().from_host.is_empty());
         assert_eq!(device.lock().breaks, 0);
     }
+}
+
+#[test]
+fn slow_send_orders_speed_and_break_between_blocks() {
+    let device = Device::default();
+    let connection = start_with_mode(device.port(), true);
+    for command in [Input::Data(vec![1; 100]), Input::SetBaud(115200), Input::Data(vec![2]), Input::Break] {
+        connection.input.send(command).unwrap();
+    }
+    let offsets = device.wait_for(|s| (s.breaks == 1).then(|| s.controls_at.clone()));
+    assert_eq!(offsets, [100, 101]);
+    connection.input.send(Input::Close).unwrap();
+    assert_ended(&connection, 0);
+}
+
+#[test]
+fn full_serial_queue_limits_bytes_and_interrupts_reader_on_close() {
+    let device = Device::default();
+    let blocks = 1024;
+    device.update(|s| {
+        s.full_reads = true;
+        s.to_host.resize(blocks * CHUNK, 7);
+    });
+    let connection = start(device.port());
+    let limit = connection.output.capacity().unwrap_or(blocks);
+    device.wait_for(|s| (s.to_host.len() == blocks.saturating_sub(limit + 1) * CHUNK && (limit < blocks || s.timeouts > 0)).then_some(()));
+    let bytes = connection.output.len() * std::mem::size_of::<[u8; CHUNK]>();
+    connection.input.send(Input::SetBaud(9600)).unwrap();
+    assert_eq!(connection.control.recv_timeout(WAIT), Ok(DriverControl::Baud(9600)));
+    connection.input.send(Input::Close).unwrap();
+    assert_ended(&connection, 0);
+    assert_eq!(bytes, 262144);
+}
+
+#[test]
+fn would_block_limits_read_and_write_retries() {
+    let device = Device::default();
+    device.update(|s| {
+        s.blocked_until = Some(Instant::now() + Duration::from_millis(500));
+        s.to_host.push_back(1);
+    });
+    let connection = start(device.port());
+    connection.input.send(Input::Data(vec![2])).unwrap();
+    assert_eq!(collect(&connection, 1), [1]);
+    let counts = device.wait_for(|s| (s.from_host == [2]).then_some((s.read_calls, s.write_calls)));
+    connection.input.send(Input::Close).unwrap();
+    assert_ended(&connection, 0);
+    assert!(counts.0 <= 100 && counts.1 <= 100, "{counts:?}");
+}
+
+#[test]
+fn retry_delay_is_bounded_and_starts_over_after_progress() {
+    let mut retry = Retry::default();
+    assert_eq!([(); 7].map(|_| retry.delay().as_millis()), [1, 2, 4, 8, 16, 16, 16]);
+    assert_eq!(Retry::default().delay(), Duration::from_millis(1));
 }

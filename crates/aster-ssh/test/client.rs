@@ -37,12 +37,15 @@ async fn cancelled_handshake_releases_the_unanswered_host_key_prompt() {
     let key = PublicKey::from_openssh(CLIENT_PUB).unwrap().into();
     let check = handler.check_server_key(&key);
     tokio::pin!(check);
-    tokio::select! {
-        biased;
-        _ = &mut check => panic!("the new key requires confirmation"),
-        _ = std::future::ready(()) => {}
-    }
-    assert!(messages.try_iter().any(|b| b.starts_with(b"Are you sure")));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                _ = &mut check => panic!("the new key requires confirmation"),
+                _ = tokio::task::yield_now() => {}
+            }
+            if messages.try_iter().any(|b| b.starts_with(b"Are you sure")) { break; }
+        }
+    }).await.unwrap();
     drop(ready);
     assert!(matches!(check.await, Err(russh::Error::ConnectionTimeout)));
     assert!(console.try_lock().is_ok());
@@ -1002,4 +1005,182 @@ fn unanswered_channel_does_not_block_another_tab() {
     third.wait_for("welcome");
     stalled.conn.input.send(Input::Close).unwrap();
     assert_eq!(stalled.conn.exit.recv_timeout(Duration::from_secs(2)), Ok(Some(0)));
+}
+
+#[test]
+fn vault_waits_do_not_starve_ssh_or_block_close() {
+    struct Locked(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>);
+    impl crate::secrets::Secrets for Locked {
+        fn get(&self, _: &str) -> Option<String> {
+            self.0.send(()).unwrap();
+            let _ = self.1.recv();
+            None
+        }
+        fn set(&self, _: &str, _: &str) -> bool { false }
+        fn delete(&self, _: &str) {}
+    }
+    let (port, _) = serve();
+    let mut peer = connect_to(port, temp_ssh_dir());
+    peer.wait_for("(yes/no)? ");
+    peer.send("yes\r");
+    peer.wait_for("password: ");
+    peer.send("secret\r");
+    peer.wait_for("welcome");
+    let (entered, waiting) = crossbeam_channel::unbounded();
+    let (release, locked) = crossbeam_channel::bounded(0);
+    let mut pending = Vec::new();
+    for _ in 0..2 {
+        let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+        req.verify_host_keys = false;
+        req.profile.auth = Some(SshAuth::Password);
+        req.secrets = Some(Arc::new(Locked(entered.clone(), locked.clone())));
+        pending.push(start(req));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    peer.send("ping\r");
+    pending[0].input.send(Input::Close).unwrap();
+    pending[0].exit.recv_timeout(Duration::from_secs(3)).unwrap();
+    peer.wait_for("got:ping");
+    pending[1].input.send(Input::Close).unwrap();
+    drop(release);
+}
+
+#[tokio::test]
+async fn forward_accept_failure_updates_shared_status() {
+    use crate::forward::{Event, Forward};
+    use aster_proto::ssh_forward::Command;
+    let (forwards, mut worker) = ForwardWorker::new();
+    let conn = Arc::new(Conn { handle: None, jump: None, incoming: Incoming::default(), forwards, timeout: Duration::from_secs(2) });
+    let mut first = conn.forwards.statuses.clone();
+    let mut second = first.clone();
+    let forward = Forward::Dynamic { bind: "127.0.0.1".into(), port: 0 };
+    let (events, seen) = tokio::sync::mpsc::unbounded_channel();
+    let status = worker.start(&conn, forward.clone(), events.clone(), seen).await;
+    assert!(status.bound.is_ok());
+    first.borrow_and_update();
+    second.borrow_and_update();
+    let task = tokio::spawn(worker.run(Arc::downgrade(&conn)));
+    events.send(Event::Failed { forward, error: "accept failed".into() }).unwrap();
+    for receiver in [&mut first, &mut second] {
+        tokio::time::timeout(Duration::from_secs(3), receiver.changed()).await.unwrap().unwrap();
+        assert_eq!(receiver.borrow()[0].bound, Err("accept failed".into()));
+    }
+    conn.forwards.commands.send(Command::StopForward(status.index)).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), first.changed()).await.unwrap().unwrap();
+    assert!(first.borrow().is_empty());
+    drop(conn);
+    task.await.unwrap();
+}
+
+#[test]
+fn shell_stays_interactive_while_sftp_waits_for_its_channel() {
+    let (port, seen) = serve_files(Some(temp_ssh_dir()));
+    let mut pane = connect_to(port, temp_ssh_dir());
+    pane.wait_for("(yes/no)? ");
+    pane.send("yes\r");
+    pane.wait_for("password: ");
+    pane.send("secret\r");
+    pane.wait_for("welcome");
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    *seen.hold_open.lock().unwrap() = Some(tx);
+    pane.conn.input.send(Input::Sftp(crate::sftp::Request::List { id: 1, paths: vec!["/".into()] })).unwrap();
+    let reply = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for i in 0..8 { pane.send(&format!("marker{i}\r")); }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut output = String::new();
+    while let Ok(bytes) = pane.conn.output.recv_deadline(deadline) {
+        output.push_str(&String::from_utf8_lossy(&bytes));
+        if output.contains("got:marker7") { break; }
+    }
+    let delivered = (0..8).filter(|i| output.contains(&format!("got:marker{i}"))).count();
+    assert_eq!(delivered, 8);
+    pane.conn.input.send(Input::Close).unwrap();
+    assert_eq!(pane.conn.exit.recv_timeout(Duration::from_secs(2)), Ok(Some(0)));
+    drop(reply);
+}
+
+#[tokio::test]
+async fn paused_output_bounds_bytes_and_resumes_in_order() {
+    let (sender, output) = crossbeam_channel::unbounded();
+    let (_tx, input) = tokio::sync::mpsc::unbounded_channel();
+    let console = Console::new(sender, input, (80, 24));
+    let sink = console.sink();
+    let block = 32 * 1024;
+    let mut writing = std::pin::pin!(async {
+        for i in 0..2048 {
+            assert!(deliver(&sink, &vec![i as u8; block]).await);
+        }
+    });
+    tokio::select! {
+        biased;
+        _ = &mut writing => {}
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(output.len() * block, 2 * 1024 * 1024);
+    let reading = async {
+        for i in 0..2048 {
+            let bytes = loop {
+                if let Ok(bytes) = output.try_recv() { break bytes; }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(bytes.len(), block);
+            assert!(bytes.iter().all(|&b| b == i as u8));
+        }
+    };
+    tokio::join!(writing, reading);
+    assert!(output.is_empty());
+    assert!(deliver(&sink, &vec![3; block * 2 + 1]).await);
+    assert_eq!(output.try_iter().map(|b| b.len()).collect::<Vec<_>>(), [block, block, 1]);
+    drop(output);
+    assert!(!deliver(&sink, &[1]).await);
+}
+
+#[test]
+fn ssh_output_backpressure_preserves_close_and_peer() {
+    let (port, seen) = serve_files(Some(temp_ssh_dir()));
+    let mut pane = connect_to(port, temp_ssh_dir());
+    pane.wait_for("(yes/no)? ");
+    pane.send("yes\r");
+    pane.wait_for("password: ");
+    pane.send("secret\r");
+    pane.wait_for("welcome");
+    let (sent, received) = crossbeam_channel::bounded(1);
+    *seen.marker.lock().unwrap() = Some(sent);
+    pane.send("pause reader\r");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while pane.conn.output.len() < 64 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    pane.send("marker\r");
+    assert_eq!(received.recv_timeout(Duration::from_secs(3)), Ok(()));
+    let mut peer = connect_to(port, temp_ssh_dir());
+    peer.wait_for("(yes/no)? ");
+    peer.send("yes\r");
+    peer.wait_for("password: ");
+    peer.send("secret\r");
+    peer.wait_for("welcome");
+    peer.send("independent\r");
+    peer.wait_for("got:independent");
+    assert_eq!(pane.conn.output.len(), 64);
+    pane.conn.input.send(Input::Close).unwrap();
+    assert_eq!(pane.conn.exit.recv_timeout(Duration::from_secs(2)), Ok(Some(0)));
+    peer.send("exit\r");
+    assert_eq!(peer.exit(), 7);
+}
+
+#[test]
+fn proxy_factory_receives_expanded_command_once_and_can_refuse_launch() {
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn prepare(command: &str) -> std::io::Result<std::process::Command> {
+        assert_eq!(command, "proxy example.invalid 2201 ann %");
+        CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::other("factory refused"))
+    }
+    let mut req = request("ann@example.invalid:2201".into(), temp_ssh_dir());
+    req.profile.proxy = Some(SshProxy::Command { command: "proxy %h %p %r %%".into() });
+    let mut pane = Pane { conn: start_with_proxy_factory(req, str::to_owned, Diagnostic::english, prepare), seen: String::new() };
+    pane.wait_for("factory refused");
+    assert_eq!(pane.exit(), FAILED);
+    assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

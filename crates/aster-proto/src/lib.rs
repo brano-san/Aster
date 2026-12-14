@@ -15,4 +15,6 @@ pub mod ssh_diagnostic;
 pub mod ssh_forward;
 pub mod stream;
 pub mod telnet;
+#[cfg(feature = "update")]
+pub mod update;
 mod utf8;

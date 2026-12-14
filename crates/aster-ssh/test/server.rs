@@ -17,6 +17,7 @@ pub const CLIENT_PUB: &str = include_str!("keys/client.pub");
 
 #[derive(Clone, Default)]
 pub struct Seen {
+    pub marker: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<()>>>>,
     pub hold_open: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<server::ChannelOpenHandle>>>>,
     pub sizes: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
     pub password_then_interactive: Arc<std::sync::atomic::AtomicBool>,
@@ -222,7 +223,13 @@ impl server::Handler for Server {
         if !self.sessions.contains(&channel) {
             return Ok(());
         }
-        if data == b"close without status\r" {
+        if data == b"pause reader\r" {
+            for i in 0..96 {
+                session.data(channel, vec![i; 8192])?;
+            }
+        } else if data == b"marker\r" {
+            if let Some(tx) = self.seen.marker.lock().unwrap().take() { let _ = tx.send(()); }
+        } else if data == b"close without status\r" {
             session.close(channel)?;
         } else if data == b"clean exit\r" {
             session.exit_status_request(channel, 0)?;
@@ -344,6 +351,8 @@ pub struct Fs {
     files: HashMap<String, std::fs::File>,
     next: u64,
     pub publish_fault: Option<PublishFault>,
+    pub first_change: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>,
+    pub cancel_open: Option<(bool, Arc<tokio::sync::Notify>)>,
     pub fail_writes: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
@@ -352,7 +361,15 @@ pub enum PublishFault { Overwrite, Install, Write, DirectoryDenied, ReadOnly, Fo
 
 impl Fs {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, publish_fault: None, fail_writes: None }
+        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, publish_fault: None, first_change: None, cancel_open: None, fail_writes: None }
+    }
+
+    async fn changed(&mut self) {
+        if let Some(notify) = self.first_change.take() {
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            let _ = notify.send(resume);
+            let _ = wait.await;
+        }
     }
 
     fn local(&self, path: &str) -> Result<PathBuf, russh_sftp::protocol::StatusCode> {
@@ -415,6 +432,7 @@ impl russh_sftp::server::Handler for Fs {
         }
         #[cfg(not(unix))]
         let _ = (path, attrs);
+        self.changed().await;
         Ok(status(id))
     }
 
@@ -454,6 +472,12 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn open(&mut self, id: u32, filename: String, pflags: russh_sftp::protocol::OpenFlags, _a: russh_sftp::protocol::FileAttributes) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+        if let Some((direct, cancel)) = &self.cancel_open {
+            let replacing = pflags.contains(russh_sftp::protocol::OpenFlags::TRUNCATE);
+            if (*direct && replacing) || (!direct && filename.contains(".aster-upload-")) {
+                cancel.notify_one();
+            }
+        }
         if filename.contains(".aster-upload-") {
             if self.publish_fault == Some(PublishFault::DirectoryDenied) { return Err(Self::Error::PermissionDenied); }
             if self.publish_fault == Some(PublishFault::NewMode) && _a.permissions != Some(0o666) { return Err(Self::Error::Failure); }
@@ -525,6 +549,7 @@ impl russh_sftp::server::Handler for Fs {
     async fn remove(&mut self, id: u32, filename: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
         if filename.contains(".aster-backup-") && self.publish_fault == Some(PublishFault::Cleanup) { return Err(Self::Error::PermissionDenied); }
         std::fs::remove_file(self.checked(&filename, true)?).map_err(code)?;
+        self.changed().await;
         Ok(status(id))
     }
 

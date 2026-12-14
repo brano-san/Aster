@@ -256,7 +256,7 @@ fn traversal_stops_before_excessive_depth() {
     let mut child = dir.clone();
     for _ in 0..65 { child.push("d"); }
     std::fs::create_dir_all(&child).unwrap();
-    let rejected = local_tree(&dir).is_err();
+    let rejected = local_tree(&dir, &Notify::new()).is_err();
     std::fs::remove_dir_all(dir).unwrap();
     assert!(rejected);
 }
@@ -269,4 +269,70 @@ fn tree_limits_and_unrepresentable_totals_are_bounded() {
     assert_eq!(remote_size(&[("a".into(), meta.clone()), ("b".into(), meta)]).bytes, u64::MAX);
     assert!(TreeBudget { count: 100_000, bytes: 0 }.include(1, 1).is_err());
     assert!(TreeBudget::default().include(1, usize::MAX).is_err());
+}
+
+#[test]
+fn cancelled_tree_scan_stops_before_reading_the_root() { run(async |dir, s| {
+    let cancel = Notify::new();
+    cancel.notify_one();
+    let result = upload_with_cancel(&s, &dir.join("missing"), "/", &mut |_, _| {}, Some(&cancel)).await;
+    assert_eq!(result.unwrap_err(), "cancelled");
+}); }
+
+#[test]
+fn changed_upload_root_rolls_back_reserved_directory() { run(async |dir, s| {
+    s.create_dir("/reserved").await.unwrap();
+    let result = upload_reserved(&s, &dir.join("tree/a"), "/reserved", &mut |_, _| {}, &Notify::new()).await;
+    assert!(result.is_err());
+    assert!(!dir.join("reserved").exists());
+}); }
+
+#[cfg(unix)]
+#[test]
+fn root_directory_symlink_never_reports_empty_upload() { run(async |dir, s| {
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(dir.join("tree"), &link).unwrap();
+    s.create_dir("/out").await.unwrap();
+    assert!(upload(&s, &link, "/out", &mut |_, _| {}).await.is_err());
+    s.create_dir("/out/link").await.unwrap();
+    assert!(upload_reserved(&s, &link, "/out/link", &mut |_, _| {}, &Notify::new()).await.is_err());
+    assert!(!dir.join("out/link").exists());
+    let (send, receive) = crossbeam_channel::unbounded();
+    let files = crate::sftp::Files::new(s, send);
+    files.handle(crate::sftp::Request::Upload { id: 2, local: link, dir: "/out".into(), choice: aster_proto::download::Collision::KeepBoth });
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(reply) = receive.try_recv() { break reply; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert!(matches!(reply, crate::sftp::Reply::Failed { error, .. } if error.contains("symbolic link")));
+    assert!(!dir.join("out/link").exists());
+}); }
+
+#[tokio::test]
+async fn metadata_batches_bound_inflight_work_and_preserve_order() {
+    let mut pending = (0..1000).rev().collect::<Vec<_>>();
+    let mut ordered = Vec::new();
+    let active = std::cell::Cell::new(0);
+    let peak = std::cell::Cell::new(0);
+    let mut rounds = 0;
+    while !pending.is_empty() {
+        let (active, peak) = (&active, &peak);
+        let results = batch(&mut pending, |value| async move {
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            tokio::task::yield_now().await;
+            active.set(active.get() - 1);
+            Ok(value)
+        }).await.unwrap();
+        ordered.extend(results.into_iter().flatten());
+        rounds += 1;
+    }
+    assert_eq!(ordered, (0..1000).collect::<Vec<_>>());
+    assert_eq!((peak.get(), rounds), (8, 125));
+    let tail = batch(&mut vec![1], |n| async move { Ok(n) }).await.unwrap();
+    assert_eq!(tail.iter().flatten().count(), 1);
+    let bad = batch(&mut vec![1, 2], |n| async move { if n == 1 { Err("failed".into()) } else { Ok(n) } }).await;
+    assert_eq!(bad.unwrap_err(), "failed");
 }

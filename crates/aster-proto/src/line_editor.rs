@@ -1,11 +1,14 @@
 use crate::input::{parse_hex, Processed};
 use std::collections::VecDeque;
 
+const HISTORY_BYTES: usize = 1024 * 1024;
+
 pub(crate) struct Editor {
     hex: bool,
     line: String,
     cursor: usize,
     history: VecDeque<String>,
+    history_bytes: usize,
     entry: Option<usize>,
     draft: (String, usize),
     utf8: Vec<u8>,
@@ -16,7 +19,7 @@ pub(crate) struct Editor {
 
 impl Editor {
     pub fn new(hex: bool) -> Self {
-        Self { hex, line: String::new(), cursor: 0, history: VecDeque::new(), entry: None, draft: Default::default(),
+        Self { hex, line: String::new(), cursor: 0, history: VecDeque::new(), history_bytes: 0, entry: None, draft: Default::default(),
             utf8: Vec::new(), sequence: None, device_column: None, device_pending: Vec::new() }
     }
 
@@ -160,13 +163,17 @@ impl Editor {
                 result.send.extend_from_slice(self.line.as_bytes());
                 result.send.push(b'\r');
             }
-            if !self.line.is_empty() && self.history.back() != Some(&self.line) {
-                if self.history.len() == 100 { self.history.pop_front(); }
+            if !self.line.is_empty() && self.line.len() <= HISTORY_BYTES && self.history.back() != Some(&self.line) {
+                while self.history.len() == 100 || self.history_bytes + self.line.len() > HISTORY_BYTES {
+                    self.history_bytes -= self.history.pop_front().unwrap().len();
+                }
+                self.history_bytes += self.line.len();
                 self.history.push_back(self.line.clone());
             }
         }
         result.echo.extend_from_slice(b"\r\n");
         self.line.clear();
+        if self.line.capacity() > HISTORY_BYTES { self.line = String::new(); }
         self.cursor = 0;
         self.entry = None;
         self.draft = Default::default();
@@ -176,6 +183,12 @@ impl Editor {
         self.utf8.extend_from_slice(bytes);
         let mut text = String::new();
         crate::utf8::decode(&mut self.utf8, &mut text);
+        if self.utf8.capacity() > HISTORY_BYTES { self.utf8.shrink_to_fit(); }
+        if self.cursor > 0 && self.cursor == self.line.len() && self.sequence.is_none() && !text.chars().any(char::is_control) {
+            self.line.push_str(&text);
+            self.cursor = self.line.len();
+            return Processed { send: Vec::new(), echo: text.into_bytes() };
+        }
         let mut result = Processed::default();
         let mut changed = false;
         for c in text.chars() {

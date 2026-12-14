@@ -23,7 +23,12 @@ impl NewlineConverter {
         }
     }
 
+    pub(crate) fn convert_owned(&mut self, input: Vec<u8>) -> Vec<u8> {
+        if self.mode == Newlines::Keep { input } else { self.convert(&input) }
+    }
+
     pub fn convert(&mut self, input: &[u8]) -> Vec<u8> {
+        if self.mode == Newlines::Keep { return input.to_vec(); }
         let mut output = Vec::with_capacity(input.len());
         for &byte in input {
             match self.mode {

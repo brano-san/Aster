@@ -1,4 +1,4 @@
-use aster_core::update::{base64_decode, base64_encode, platform_of_asset, render_manifest};
+use aster_proto::update::{base64_decode, base64_encode, delivery_payload, platform_of_asset, render_manifest};
 use ed25519_dalek::{Signer, SigningKey, Verifier, SECRET_KEY_LENGTH};
 use std::path::Path;
 use std::io::{self, Write};
@@ -39,7 +39,7 @@ fn signed_manifest(key: &SigningKey, version: &str, notes: &str, date: &str, pla
     let mut proofs = Vec::new();
     for (platform, url, archive) in platforms {
         if proofs.iter().any(|(known, _)| known == platform) { return Err("duplicate platform".into()); }
-        let payload = format!("aster-update:1\n{version}\n{platform}\n{url}\n{archive}");
+        let payload = delivery_payload(version, platform, url, archive);
         let proof = format!("{}.{}", base64_encode(payload.as_bytes()), base64_encode(&key.sign(payload.as_bytes()).to_bytes()));
         proofs.push((*platform, format!("\"{platform}\": \"{proof}\"")));
     }

@@ -1,4 +1,5 @@
 mod algorithms;
+mod file_work;
 pub use algorithms::catalog as algorithm_catalog;
 pub mod client;
 mod client_forwards;
@@ -9,6 +10,7 @@ pub mod destination;
 pub mod secrets;
 pub mod sftp;
 mod sftp_publish;
+mod sftp_transfer;
 pub mod download_target;
 pub mod sftp_tree;
 pub mod socks;

@@ -10,6 +10,7 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("ssh/config_parse", |s| hosts(s, false)),
         Bench::new("ssh/config_resolve", |s| hosts(s, true)),
         Bench::new("ssh/sftp_paths", paths),
+        Bench::new("ssh/sftp_sort", listing),
         Bench::new("ssh/forward_parse", forwards),
     ]
 }
@@ -61,4 +62,14 @@ fn forwards(scale: Scale) -> Work {
     Work::new(move || {
         for (kind, spec) in black_box(&specs) { black_box(forward::parse(kind, spec).unwrap()); }
     })
+}
+
+fn listing(scale: Scale) -> Work {
+    use aster_ssh::sftp::{sort, Entry};
+    let n = scale.pick(50_000, 32);
+    let entries: Vec<_> = (0..n).map(|i| Entry {
+        name: format!("Отчёт-{:014}.txt", (i * 37139) % n),
+        dir: i % 4 == 0, link: false, size: 0, modified: None, mode: None,
+    }).collect();
+    Work::prepared(entries.clone(), move |items| items.clone_from(&entries), |items| sort(black_box(items)))
 }

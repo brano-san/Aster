@@ -41,3 +41,22 @@ fn rejects_invalid_frames_and_ambiguous_messages() {
         assert!(decode_message(line).is_err(), "{line}");
     }
 }
+
+#[test]
+fn notification_serialization_borrows_large_params_and_preserves_one_line() {
+    let params = json!({"text": "Я\n\"".repeat(16384)});
+    let original = params["text"].as_str().unwrap();
+    let mut copied = 0;
+    for _ in 0..1000 {
+        let call = method("pane/output", Some(&params));
+        let nested = call.params.unwrap()["text"].as_str().unwrap();
+        if nested.as_ptr() != original.as_ptr() { copied += nested.len(); }
+    }
+    assert_eq!(copied, 0);
+    let note = Notification { method: "pane/output".into(), params: Some(params) };
+    let encoded = encode_notification(&note);
+    assert_eq!(encoded.lines().count(), 1);
+    assert_eq!(decode_message(&encoded).unwrap(), Message::Notification(note));
+    let request = Request { id: Value::Null, method: "empty".into(), params: None };
+    assert_eq!(decode_message(&encode_request(&request)).unwrap(), Message::Request(request));
+}

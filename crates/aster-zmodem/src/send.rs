@@ -150,9 +150,7 @@ impl Sender {
     pub fn abort(&mut self) -> Vec<u8> {
         self.state = State::Ended;
         self.goodbye = false;
-        let mut bytes = vec![CAN; 8];
-        bytes.extend([0x08; 8]);
-        bytes
+        abort_sequence().to_vec()
     }
 
     pub fn finished(&self) -> bool { self.state == State::Ended }

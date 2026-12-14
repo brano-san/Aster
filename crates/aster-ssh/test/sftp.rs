@@ -58,7 +58,7 @@ fn ask(pane: &Pane, request: Request) {
 }
 
 fn answer(pane: &Pane) -> Reply {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let reply = pane.conn.files.recv_deadline(deadline).expect("an SFTP reply within 30 seconds");
         if !matches!(reply, Reply::Progress { .. }) {
@@ -106,11 +106,11 @@ fn opening_a_link_follows_the_target_type() {
         let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
         let cancel = Notify::new();
         let request = Request::OpenLink { id: 20, path: "/folder".into() };
-        assert!(matches!(files.run(&request, &cancel).await, Ok(Reply::Listing { id: 20, path, entries }) if path == "/folder" && entries[0].name == "child"));
+        assert!(matches!(files.run(&request, &cancel, None).await, Ok(Reply::Listing { id: 20, path, entries }) if path == "/folder" && entries[0].name == "child"));
         let request = Request::OpenLink { id: 21, path: "/file".into() };
-        assert_eq!(files.run(&request, &cancel).await.unwrap(), Reply::LinkFile { id: 21, path: "/file".into() });
+        assert_eq!(files.run(&request, &cancel, None).await.unwrap(), Reply::LinkFile { id: 21, path: "/file".into() });
         let request = Request::OpenLink { id: 22, path: "/broken".into() };
-        assert!(files.run(&request, &cancel).await.is_err());
+        assert!(files.run(&request, &cancel, None).await.is_err());
         task.abort();
     });
 }
@@ -150,7 +150,7 @@ fn clipboard_upload_returns_the_reserved_remote_name_after_writing_the_entire_im
         let (client, server) = tokio::io::duplex(65536);
         let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(remote.clone())));
         let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-        let result = files.run(&Request::PasteImage { id: 8, local }, &Notify::new()).await.unwrap();
+        let result = files.run(&Request::PasteImage { id: 8, local }, &Notify::new(), None).await.unwrap();
         assert_eq!(result, Reply::Uploaded { id: 8, remote: "/tmp/aster-paste-123 (1).png".into() });
         assert_eq!(std::fs::read(remote.join("tmp/aster-paste-123 (1).png")).unwrap(), bytes);
         assert_eq!(std::fs::read(remote.join("tmp/aster-paste-123.png")).unwrap(), b"keep");
@@ -551,4 +551,163 @@ async fn cancelled_upload_does_not_report_a_name_collision() {
     assert_eq!(std::fs::read(local).unwrap(), b"file");
     task.abort();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cancel_before_in_place_fallback_preserves_original() {
+    let local = temp_ssh_dir().join("conf");
+    std::fs::write(&local, b"uploaded").unwrap();
+    for fault in [PublishFault::ForeignOwner, PublishFault::DirectoryDenied] {
+        for direct in [false, true] {
+            let root = temp_ssh_dir();
+            std::fs::write(root.join("conf"), b"original").unwrap();
+            let cancel = Arc::new(Notify::new());
+            let mut fs = Fs::new(root.clone());
+            fs.publish_fault = Some(fault);
+            fs.cancel_open = Some((direct, cancel.clone()));
+            let (client, server) = tokio::io::duplex(65536);
+            let task = tokio::spawn(russh_sftp::server::run(server, fs));
+            let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
+            let reply = files.upload(3, &local, "/", &cancel, Collision::Overwrite, false).await;
+            let bytes = std::fs::read(root.join("conf")).unwrap();
+            if direct {
+                assert_eq!(bytes, b"uploaded");
+                assert!(matches!(reply, Ok(Reply::Uploaded { .. })));
+            } else {
+                assert_eq!(bytes, b"original");
+                assert_eq!(reply.unwrap_err(), "cancelled");
+            }
+            assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn closing_owner_stops_recursive_changes_after_the_current_operation() {
+    for remove in [true, false] {
+        let root = temp_ssh_dir();
+        std::fs::create_dir(root.join("tree")).unwrap();
+        for name in ["a", "b"] { std::fs::write(root.join("tree").join(name), name).unwrap(); }
+        let mut fs = Fs::new(root.clone());
+        let (notify, paused) = tokio::sync::oneshot::channel();
+        fs.first_change = Some(notify);
+        let (client, server) = tokio::io::duplex(65536);
+        let task = tokio::spawn(russh_sftp::server::run(server, fs));
+        let (send, receive) = crossbeam_channel::unbounded();
+        let files = Files::new(SftpSession::new(client).await.unwrap(), send);
+        let peer = files.session.clone();
+        let path = "/tree".into();
+        files.handle(if remove { Request::Remove { path, dir: true } } else { Request::Chmod { path, mode: 0o700, recursive: true } });
+        let resume = tokio::time::timeout(Duration::from_secs(5), paused).await.unwrap().unwrap();
+        files.cancel_all();
+        resume.send(()).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(reply) = receive.try_recv() { break reply; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(matches!(reply, Reply::Failed { error, .. } if error.contains("cancelled after 1")));
+        assert_eq!(peer.read_dir("/tree").await.unwrap().count(), if remove { 1 } else { 2 });
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn bulk_upload_uses_one_dispatcher_and_cancels_waiting_jobs() {
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(temp_ssh_dir())));
+    let (send, receive) = crossbeam_channel::unbounded();
+    let files = Files::new(SftpSession::new(client).await.unwrap(), send);
+    let runtime = tokio::runtime::Handle::current();
+    let before = runtime.metrics().num_alive_tasks();
+    for id in 0..4096 {
+        files.handle(Request::Upload { id, local: "missing".into(), dir: "/".into(), choice: Collision::KeepBoth });
+    }
+    assert_eq!(runtime.metrics().num_alive_tasks() - before, 1);
+    files.handle(Request::Cancel { id: 4095 });
+    assert!(matches!(receive.try_recv(), Ok(Reply::Failed { id: Some(4095), .. })));
+    files.cancel_all();
+    task.abort();
+}
+
+#[tokio::test]
+async fn occupied_transfer_slots_leave_navigation_and_cancellation_available() {
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(temp_ssh_dir())));
+    let (send, receive) = crossbeam_channel::unbounded();
+    let files = Files::new(SftpSession::new(client).await.unwrap(), send);
+    let slots = files.slots.available_permits();
+    assert_eq!(slots * std::mem::size_of::<[u8; CHUNK]>(), 524288);
+    let held = files.slots.try_acquire_many(slots as u32).unwrap();
+    files.handle(Request::Upload { id: 1, local: "missing".into(), dir: "/".into(), choice: Collision::KeepBoth });
+    files.handle(Request::List { id: 2, paths: vec!["/".into()] });
+    assert!(matches!(next_edit_reply(&receive).await, Reply::Listing { id: 2, .. }));
+    files.handle(Request::Cancel { id: 1 });
+    assert!(matches!(next_edit_reply(&receive).await, Reply::Failed { id: Some(1), error } if error == "cancelled"));
+    drop(held);
+    assert_eq!(files.slots.available_permits(), slots);
+    task.abort();
+}
+
+thread_local! { pub(super) static WATCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[tokio::test]
+async fn idle_edit_watch_limits_reads_and_finds_same_stamp_changes() {
+    let path = temp_ssh_dir().join("watch");
+    std::fs::write(&path, [1; CHUNK]).unwrap();
+    let saved = edit_stamp(&path).await.unwrap().unwrap();
+    WATCH_BYTES.with(|b| b.set(0));
+    let mut watch = EditWatch::default();
+    for _ in 0..60 {
+        assert!(watch.poll(&path, Some(saved)).await.unwrap() == Some(saved));
+    }
+    let bytes = WATCH_BYTES.with(|b| b.get());
+    assert_eq!(bytes, 4 * CHUNK);
+    std::fs::write(&path, [2; CHUNK]).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(saved.modified.unwrap()).unwrap();
+    let mut detected = false;
+    for _ in 0..15 {
+        if watch.poll(&path, Some(saved)).await.unwrap() != Some(saved) { detected = true; break; }
+    }
+    assert!(detected);
+    std::fs::write(&path, b"new").unwrap();
+    assert_eq!(watch.poll(&path, Some(saved)).await.unwrap().unwrap().size, 3);
+    std::fs::remove_file(&path).unwrap();
+    assert!(watch.poll(&path, Some(saved)).await.unwrap().is_none());
+}
+
+#[test]
+fn listing_sort_preserves_groups_case_ties_and_links() {
+    let mut entries: Vec<_> = (0..512).map(|i| Entry {
+        name: format!("{}{}", ["Я", "я", "A", "a"][i % 4], i * 7 % 13),
+        dir: i % 3 == 0, link: i % 5 == 0, size: i as u64, modified: None, mode: None,
+    }).collect();
+    let mut expected = entries.clone();
+    expected.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.name.cmp(&b.name)));
+    sort(&mut entries);
+    assert_eq!(entries, expected);
+    sort(&mut entries);
+    assert_eq!(entries, expected);
+    sort(&mut []);
+}
+
+#[tokio::test]
+async fn cancelled_temp_write_stays_cancelled_for_edit_owner() {
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"original").unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(root.clone())));
+    let session = SftpSession::new(client).await.unwrap();
+    let cancel = Notify::new();
+    let error = crate::sftp_publish::publish(&session, "/conf", &cancel, async |_| {
+        cancel.notify_one();
+        std::future::pending().await
+    }).await.unwrap_err();
+    assert_eq!(error.message, "cancelled");
+    assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+    assert!(cancelled(&cancel));
+    task.abort();
 }

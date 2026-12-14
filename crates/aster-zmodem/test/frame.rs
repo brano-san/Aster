@@ -199,3 +199,88 @@ fn detection_finds_starts_on_every_offset_across_scan_blocks() {
         }
     }
 }
+
+#[test]
+fn initial_offer_survives_every_read_split() {
+    for (offer, kind) in [(b"**\x18B00", Detected::Receive), (b"**\x18B01", Detected::Send)] {
+        for at in 1..6 {
+            let mut detector = Detector::default();
+            let mut text = Vec::new();
+            assert!(detector.feed(&offer[..at], |_| panic!()).is_none());
+            let mut tail = offer[at..].to_vec();
+            tail.extend_from_slice(b"tail");
+            let (detected, bytes) = detector.feed(&tail, |s| text.extend_from_slice(s)).unwrap();
+            assert!(text.is_empty());
+            assert_eq!(detected, kind);
+            assert_eq!(bytes, [offer.as_slice(), b"tail"].concat());
+            assert!(detector.flush().is_empty());
+        }
+        let mut detector = Detector::default();
+        let mut text = Vec::new();
+        for &byte in b"head***\x18B0" {
+            assert!(detector.feed(&[byte], |s| text.extend_from_slice(s)).is_none());
+        }
+        assert_eq!(detector.feed(&offer[5..], |_| panic!()), Some((kind, offer.to_vec())));
+        assert_eq!(text, b"head*");
+    }
+}
+
+#[test]
+fn false_offer_and_eof_return_text_exactly_once() {
+    for input in [b"prompt*".as_slice(), b"**\x18B0", b"**\x18B2**x****", b"", b"a**\x18B*\x18B00"] {
+        for chunk in 1..=8 {
+            let mut detector = Detector::default();
+            let mut text = Vec::new();
+            for bytes in input.chunks(chunk) {
+                assert!(detector.feed(bytes, |s| text.extend_from_slice(s)).is_none());
+                assert!(detector.feed(&[], |_| panic!()).is_none());
+            }
+            text.extend_from_slice(detector.flush());
+            assert_eq!(text, input);
+            assert!(detector.flush().is_empty());
+        }
+    }
+}
+
+#[test]
+fn subpacket_crc_covers_marker_once_at_every_chunk_size() {
+    for wide in [false, true] {
+        for data in [vec![], vec![ZDLE; 1024], (0..=255).cycle().take(8192).collect()] {
+            for end in [ZCRCE, ZCRCG, ZCRCQ, ZCRCW] {
+                let mut checked = data.clone();
+                checked.push(end);
+                let mut expected = Vec::new();
+                escape(&data, &mut expected);
+                expected.extend([ZDLE, end]);
+                if wide {
+                    escape(&crate::crc::crc32(&checked).to_le_bytes(), &mut expected);
+                } else {
+                    escape(&crate::crc::crc16(&checked).to_be_bytes(), &mut expected);
+                }
+                if end == ZCRCW { expected.push(XON); }
+                assert_eq!(subpacket(&data, end, wide), expected);
+                for size in [1, 17, 8192] {
+                    let mut decoder = Decoder::new();
+                    decoder.feed(&bin_header(Header::at(ZDATA, 0), wide));
+                    let mut items = Vec::new();
+                    for (i, chunk) in expected.chunks(size).enumerate() {
+                        items.extend(decoder.feed_counted(chunk).into_iter().map(|(at, item)| (i * size + at, item)));
+                    }
+                    assert_eq!(items, [(expected.len() - usize::from(end == ZCRCW), Item::Subpacket { data: data.clone(), end })]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sender_and_receiver_repeat_the_same_abort_bytes() {
+    let mut sender = crate::send::Sender::new(Vec::new());
+    let mut receiver = crate::receive::Receiver::new();
+    let expected = [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 8, 8, 8, 8, 8, 8, 8, 8];
+    for _ in 0..2 {
+        assert_eq!(sender.abort(), expected);
+        assert_eq!(receiver.abort(), expected);
+        assert!(sender.finished() && receiver.finished());
+    }
+}

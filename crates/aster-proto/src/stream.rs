@@ -51,13 +51,19 @@ impl Outgoing {
     }
 
     pub fn feed(&mut self, keys: &[u8]) -> Processed {
-        let processed = match &mut self.input {
-            Processor::Direct(input) => input.feed(&map_backspace(keys, self.backspace)),
-            Processor::Line(editor) => editor.feed(keys),
-        };
-        Processed {
-            send: self.newlines.convert(&processed.send),
-            echo: processed.echo,
+        match &mut self.input {
+            Processor::Direct(input) => {
+                if matches!(self.backspace, Backspace::CtrlH | Backspace::Delete) && keys.contains(&0x7f) {
+                    let mapped = map_backspace(keys, self.backspace);
+                    Processed { echo: input.echo_only(&mapped), send: self.newlines.convert_owned(mapped) }
+                } else {
+                    Processed { echo: input.echo_only(keys), send: self.newlines.convert(keys) }
+                }
+            }
+            Processor::Line(editor) => {
+                let Processed { send, echo } = editor.feed(keys);
+                Processed { send: self.newlines.convert_owned(send), echo }
+            }
         }
     }
 

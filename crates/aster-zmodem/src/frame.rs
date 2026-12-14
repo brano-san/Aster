@@ -1,4 +1,4 @@
-use crate::crc::{crc16, crc32};
+use crate::crc::{Crc16, Crc32};
 
 pub const ZPAD: u8 = b'*';
 pub const ZDLE: u8 = 0x18;
@@ -38,6 +38,12 @@ pub const CANFDX: u8 = 0x01;
 pub const CANOVIO: u8 = 0x02;
 pub const CANFC32: u8 = 0x20;
 
+pub fn abort_sequence() -> [u8; 16] {
+    let mut bytes = [0x08; 16];
+    bytes[..8].fill(CAN);
+    bytes
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub kind: u8,
@@ -60,14 +66,25 @@ pub fn escape(data: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn checksum(data: &[u8], wide: bool) -> Vec<u8> {
-    if wide { crc32(data).to_le_bytes().to_vec() } else { crc16(data).to_be_bytes().to_vec() }
+fn checksum(data: &[u8], suffix: &[u8], wide: bool) -> [u8; 4] {
+    if wide {
+        let mut crc = Crc32::new();
+        crc.update(data);
+        crc.update(suffix);
+        crc.finish().to_le_bytes()
+    } else {
+        let mut crc = Crc16::new();
+        crc.update(data);
+        crc.update(suffix);
+        let [high, low] = crc.finish().to_be_bytes();
+        [high, low, 0, 0]
+    }
 }
 
 pub fn hex_header(header: Header) -> Vec<u8> {
     let mut out = vec![ZPAD, ZPAD, ZDLE, ZHEX];
     let mut bytes = header.bytes();
-    bytes.extend(checksum(&bytes, false));
+    bytes.extend_from_slice(&checksum(&bytes, &[], false)[..2]);
     let hex = b"0123456789abcdef";
     for byte in bytes { out.extend([hex[(byte >> 4) as usize], hex[(byte & 15) as usize]]); }
     out.extend([0x0d, 0x8a]);
@@ -78,18 +95,16 @@ pub fn hex_header(header: Header) -> Vec<u8> {
 pub fn bin_header(header: Header, crc32: bool) -> Vec<u8> {
     let mut out = vec![ZPAD, ZDLE, if crc32 { ZBIN32 } else { ZBIN }];
     let mut bytes = header.bytes();
-    bytes.extend(checksum(&bytes, crc32));
+    bytes.extend_from_slice(&checksum(&bytes, &[], crc32)[..if crc32 { 4 } else { 2 }]);
     escape(&bytes, &mut out);
     out
 }
 
 pub fn subpacket(data: &[u8], end: u8, crc32: bool) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(data.len() + data.len() / 16 + 11);
     escape(data, &mut out);
     out.extend([ZDLE, end]);
-    let mut checked = data.to_vec();
-    checked.push(end);
-    escape(&checksum(&checked, crc32), &mut out);
+    escape(&checksum(data, &[end], crc32)[..if crc32 { 4 } else { 2 }], &mut out);
     if end == ZCRCW { out.push(XON); }
     out
 }
@@ -108,7 +123,7 @@ enum State {
     Binary(Vec<u8>),
     Tail(u8),
     Data(Vec<u8>),
-    Check { data: Vec<u8>, end: u8, crc: Vec<u8> },
+    Check { data: Vec<u8>, end: u8, crc: [u8; 4], used: u8 },
 }
 
 pub struct Decoder {
@@ -127,54 +142,58 @@ impl Decoder {
 
     pub fn feed_counted(&mut self, bytes: &[u8]) -> Vec<(usize, Item)> {
         let mut out = Vec::new();
-        let mut items = Vec::new();
         for (i, &byte) in bytes.iter().enumerate() {
             self.cancels = if byte == CAN { self.cancels + 1 } else { 0 };
-            if self.cancels == 5 {
+            let item = if self.cancels == 5 {
                 self.cancels = 0;
                 self.state = State::Seek(0);
                 self.escaped = false;
-                items.push(Item::Cancel);
+                Some(Item::Cancel)
             } else {
-                self.byte(byte, &mut items);
-            }
-            out.extend(items.drain(..).map(|item| (i + 1, item)));
+                self.byte(byte)
+            };
+            if let Some(item) = item { out.push((i + 1, item)); }
         }
         out
     }
 
-    fn bad(&mut self, out: &mut Vec<Item>) {
+    fn bad(&mut self) -> Option<Item> {
         self.state = State::Seek(0);
         self.escaped = false;
-        out.push(Item::BadCrc);
+        Some(Item::BadCrc)
     }
 
-    fn header(&mut self, bytes: &[u8], hex: bool, out: &mut Vec<Item>) {
-        if checksum(&bytes[..5], self.wide) != bytes[5..] { self.bad(out); return; }
+    fn header(&mut self, bytes: &[u8], hex: bool) -> Option<Item> {
+        if checksum(&bytes[..5], &[], self.wide)[..bytes.len() - 5] != bytes[5..] { return self.bad(); }
         let header = Header::new(bytes[0], bytes[1..5].try_into().unwrap());
         self.state = if matches!(header.kind, ZFILE | ZDATA | ZSINIT | ZCOMMAND) {
             if hex { State::Tail(0) } else { State::Data(Vec::new()) }
         } else { State::Seek(0) };
-        out.push(Item::Header(header));
+        Some(Item::Header(header))
     }
 
-    fn byte(&mut self, mut byte: u8, out: &mut Vec<Item>) {
+    fn byte(&mut self, mut byte: u8) -> Option<Item> {
         if matches!(self.state, State::Binary(_) | State::Data(_) | State::Check { .. }) {
-            if matches!(byte, XON | XOFF | 0x91 | 0x93) { return; }
+            if matches!(byte, XON | XOFF | 0x91 | 0x93) { return None; }
             if self.escaped {
                 self.escaped = false;
                 if matches!(byte, ZCRCE | ZCRCG | ZCRCQ | ZCRCW) && matches!(self.state, State::Data(_)) {
                     let State::Data(data) = std::mem::replace(&mut self.state, State::Seek(0)) else { unreachable!() };
-                    self.state = State::Check { data, end: byte, crc: Vec::new() };
-                    return;
+                    self.state = State::Check { data, end: byte, crc: [0; 4], used: 0 };
+                    return None;
                 }
                 byte = match byte {
                     ZRUB0 => 0x7f,
                     ZRUB1 => 0xff,
                     c if c & 0x60 == 0x40 => c ^ 0x40,
-                    _ => { self.bad(out); return; }
+                    _ => { return self.bad(); }
                 };
-            } else if byte == ZDLE { self.escaped = true; return; }
+            } else if byte == ZDLE { self.escaped = true; return None; }
+        }
+        if let State::Data(data) = &mut self.state {
+            if data.len() == 8192 { return self.bad(); }
+            data.push(byte);
+            return None;
         }
         let state = std::mem::replace(&mut self.state, State::Seek(0));
         match state {
@@ -192,13 +211,13 @@ impl Decoder {
                     digits.push(nibble as u8);
                     if digits.len() == 14 {
                         let decoded: Vec<u8> = digits.chunks_exact(2).map(|p| p[0] * 16 + p[1]).collect();
-                        self.header(&decoded, true, out);
+                        return self.header(&decoded, true);
                     } else { self.state = State::Hex(digits); }
-                } else { self.bad(out); }
+                } else { return self.bad(); }
             }
             State::Binary(mut bytes) => {
                 bytes.push(byte);
-                if bytes.len() == if self.wide { 9 } else { 7 } { self.header(&bytes, false, out); }
+                if bytes.len() == if self.wide { 9 } else { 7 } { return self.header(&bytes, false); }
                 else { self.state = State::Binary(bytes); }
             }
             State::Tail(stage) => {
@@ -206,26 +225,22 @@ impl Decoder {
                     (0, b'\r') => self.state = State::Tail(1),
                     (0 | 1, b'\n' | 0x8a) => self.state = State::Tail(2),
                     (_, XON) => self.state = State::Data(Vec::new()),
-                    _ => { self.state = State::Data(Vec::new()); self.byte(byte, out); }
+                    _ => { self.state = State::Data(Vec::new()); return self.byte(byte); }
                 }
             }
-            State::Data(mut data) => {
-                data.push(byte);
-                if data.len() > 8192 { self.bad(out); } else { self.state = State::Data(data); }
-            }
-            State::Check { mut data, end, mut crc } => {
-                crc.push(byte);
-                if crc.len() == if self.wide { 4 } else { 2 } {
-                    data.push(end);
-                    let valid = checksum(&data, self.wide) == crc;
-                    data.pop();
-                    if valid {
-                        self.state = if matches!(end, ZCRCG | ZCRCQ) { State::Data(Vec::new()) } else { State::Seek(0) };
-                        out.push(Item::Subpacket { data, end });
-                    } else { self.bad(out); }
-                } else { self.state = State::Check { data, end, crc }; }
+            State::Data(_) => unreachable!(),
+            State::Check { data, end, mut crc, used } => {
+                crc[used as usize] = byte;
+                let used = used + 1;
+                if used == if self.wide { 4 } else { 2 } {
+                    if checksum(&data, &[end], self.wide) != crc { return self.bad(); }
+                    if matches!(end, ZCRCG | ZCRCQ) { self.state = State::Data(Vec::new()); }
+                    return Some(Item::Subpacket { data, end });
+                }
+                self.state = State::Check { data, end, crc, used };
             }
         }
+        None
     }
 }
 
@@ -233,6 +248,59 @@ impl Default for Decoder { fn default() -> Self { Self::new() } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Detected { Receive, Send }
+
+const PREFIX: &[u8; 5] = b"**\x18B0";
+
+#[derive(Default)]
+pub struct Detector {
+    pending: usize,
+}
+
+impl Detector {
+    pub fn flush(&mut self) -> &'static [u8] {
+        &PREFIX[..std::mem::take(&mut self.pending)]
+    }
+
+    pub fn feed(&mut self, bytes: &[u8], mut text: impl FnMut(&[u8])) -> Option<(Detected, Vec<u8>)> {
+        let saved = self.flush();
+        if !saved.is_empty() {
+            let mut boundary = [0; 10];
+            let take = bytes.len().min(PREFIX.len());
+            boundary[..saved.len()].copy_from_slice(saved);
+            boundary[saved.len()..saved.len() + take].copy_from_slice(&bytes[..take]);
+            let window = &boundary[..saved.len() + take];
+            if let Some((at, kind)) = detect(window) {
+                if at > 0 { text(&saved[..at]); }
+                let mut offer = Vec::with_capacity(saved.len() - at + bytes.len());
+                offer.extend_from_slice(&saved[at..]);
+                offer.extend_from_slice(bytes);
+                return Some((kind, offer));
+            }
+            if take == bytes.len() {
+                let pending = prefix_length(window);
+                if pending > take {
+                    let end = window.len() - pending;
+                    if end > 0 { text(&window[..end]); }
+                    self.pending = pending;
+                    return None;
+                }
+            }
+            text(saved);
+        }
+        if let Some((at, kind)) = detect(bytes) {
+            if at > 0 { text(&bytes[..at]); }
+            return Some((kind, bytes[at..].to_vec()));
+        }
+        self.pending = prefix_length(bytes);
+        let end = bytes.len() - self.pending;
+        if end > 0 { text(&bytes[..end]); }
+        None
+    }
+}
+
+fn prefix_length(bytes: &[u8]) -> usize {
+    (1..=bytes.len().min(PREFIX.len())).rev().find(|&n| bytes.ends_with(&PREFIX[..n])).unwrap_or(0)
+}
 
 const DETECT_BLOCK: usize = 64;
 

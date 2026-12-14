@@ -175,3 +175,30 @@ fn full_terminal_queue_does_not_prevent_shutdown() {
         assert_eq!(connection.exit.recv_timeout(WAIT), Ok(0));
     }
 }
+
+#[test]
+fn resize_between_naws_negotiation_and_publication_sends_only_current_size() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    peer.set_read_timeout(Some(WAIT)).unwrap();
+    let (writer, _) = listener.accept().unwrap();
+    let (tx, input) = unbounded();
+    let (publish, wire) = bounded(1);
+    let (_live, alive) = bounded(0);
+    let shared = Shared {
+        protocol: Protocol::Telnet, telnet: Mutex::new(Telnet::new("aster", 80, 24).with_deferred_window()),
+        remote_echo: AtomicBool::new(false), echo: false, output: unbounded().0,
+        stop: Arc::default(), closing: AtomicBool::new(false),
+    };
+    let pending = shared.telnet.lock().unwrap().receive(&[255, 253, 31]);
+    let worker = thread::spawn(move || write_loop(&mut &writer, &shared, &input, &wire, &alive));
+    tx.send(Input::Resize(132, 43)).unwrap();
+    tx.send(Input::Raw(vec![1])).unwrap();
+    assert_eq!(read_exact(&mut peer, 1), [1]);
+    for event in pending {
+        if let TelnetEvent::Send(bytes) = event { publish.send(bytes).unwrap(); }
+    }
+    assert_eq!(read_exact(&mut peer, 12), [255, 251, 31, 255, 250, 31, 0, 132, 0, 43, 255, 240]);
+    tx.send(Input::Close).unwrap();
+    assert_eq!(worker.join().unwrap(), Some(0));
+}

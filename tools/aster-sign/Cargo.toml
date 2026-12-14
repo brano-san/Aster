@@ -8,6 +8,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
-aster-core.workspace = true
+aster-proto = { workspace = true, features = ["update"] }
 ed25519-dalek.workspace = true
 getrandom.workspace = true
+
+[dev-dependencies]
+aster-core.workspace = true

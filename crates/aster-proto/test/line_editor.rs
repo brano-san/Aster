@@ -73,3 +73,47 @@ fn partial_device_lines_resume_above_the_prompt_after_scrolling() {
     assert_eq!(vt.tail_lines(4), ["three", "abc界def!", "pqrs", "> draft"]);
     assert_eq!(editor.cursor, 4);
 }
+
+#[test]
+fn readline_append_echo_is_linear() {
+    let mut editor = Editor::new(false);
+    let bytes = [b'x'; 16384];
+    let echo: usize = (0..256).map(|_| editor.feed(&bytes).echo.len()).sum();
+    let len = 256 * bytes.len();
+    assert_eq!(echo, len + 6);
+    assert_eq!(editor.cursor, len);
+    let submitted = editor.feed(b"\r");
+    assert_eq!(&submitted.send[..len], vec![b'x'; len]);
+    assert_eq!(&submitted.send[len..], b"\r");
+    assert!(editor.history.is_empty());
+    assert_eq!(editor.line.capacity(), 0);
+}
+
+#[test]
+fn echo_restores_prompt_after_edits_and_split_wide_input() {
+    for hex in [true, false] {
+        let mut editor = Editor::new(hex);
+        editor.feed(b"a");
+        let glyph = "界".as_bytes();
+        assert!(editor.feed(&glyph[..1]).echo.is_empty());
+        assert_eq!(editor.feed(&glyph[1..]).echo, glyph);
+        assert!(editor.feed(b"\x1b[D!").echo.starts_with(b"\r"));
+        assert_eq!(editor.line, "a!界");
+        editor.feed(b"\x05");
+        let restored = editor.device_output(b"ok\r\n".to_vec(), aster_vt::character_width);
+        assert!(restored.ends_with("a!界\x1b[K".as_bytes()));
+        assert_eq!(editor.feed(b"b").echo, b"b");
+    }
+}
+
+#[test]
+fn history_evicts_whole_entries_at_the_byte_limit() {
+    let mut editor = Editor::new(false);
+    for letter in b"abc" {
+        editor.feed(&vec![*letter; HISTORY_BYTES / 2]);
+        editor.feed(b"\r");
+    }
+    assert_eq!(editor.history_bytes, HISTORY_BYTES);
+    assert_eq!(editor.history.len(), 2);
+    assert!(editor.history.front().unwrap().starts_with('b'));
+}

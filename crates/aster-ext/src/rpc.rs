@@ -37,12 +37,12 @@ pub enum Message {
 
 pub fn encode_request(request: &Request) -> String {
     let mut object = method(&request.method, request.params.as_ref());
-    object["id"] = request.id.clone();
-    line(object)
+    object.id = Some(&request.id);
+    object.encode()
 }
 
 pub fn encode_notification(notification: &Notification) -> String {
-    line(method(&notification.method, notification.params.as_ref()))
+    method(&notification.method, notification.params.as_ref()).encode()
 }
 
 pub fn encode_response(response: &Response) -> String {
@@ -52,12 +52,26 @@ pub fn encode_response(response: &Response) -> String {
     })
 }
 
-fn method(name: &str, params: Option<&Value>) -> Value {
-    let mut object = json!({"jsonrpc": "2.0", "method": name});
-    if let Some(params) = params {
-        object["params"] = params.clone();
+#[derive(Serialize)]
+struct Call<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a Value>,
+    jsonrpc: &'static str,
+    method: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<&'a Value>,
+}
+
+impl Call<'_> {
+    fn encode(&self) -> String {
+        let mut line = serde_json::to_string(self).expect("JSON-RPC call contains only JSON values");
+        line.push('\n');
+        line
     }
-    object
+}
+
+fn method<'a>(name: &'a str, params: Option<&'a Value>) -> Call<'a> {
+    Call { id: None, jsonrpc: "2.0", method: name, params }
 }
 
 fn line(object: Value) -> String {

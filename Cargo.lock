@@ -159,7 +159,6 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "getrandom 0.4.3",
- "jpeg-decoder",
  "png",
  "serde",
  "serde_json",
@@ -276,8 +275,10 @@ name = "aster-proto"
 version = "0.17.1"
 dependencies = [
  "aster-vt",
+ "base64 0.23.1",
  "regex",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -294,6 +295,7 @@ name = "aster-sign"
 version = "0.17.1"
 dependencies = [
  "aster-core",
+ "aster-proto",
  "ed25519-dalek",
  "getrandom 0.4.3",
 ]
@@ -2194,7 +2196,6 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
- "getrandom 0.4.3",
  "phc",
 ]
 
@@ -2231,7 +2232,6 @@ checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
 dependencies = [
  "base64ct",
  "ctutils",
- "getrandom 0.4.3",
 ]
 
 [[package]]
