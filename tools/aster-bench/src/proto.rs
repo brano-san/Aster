@@ -1,0 +1,66 @@
+use crate::runner::{Bench, Scale, Work};
+use aster_proto::input::{Backspace, InputMode};
+use aster_proto::newline::Newlines;
+use aster_proto::stream::{Incoming, Outgoing, StreamOptions};
+use aster_proto::telnet::Telnet;
+use std::hint::black_box;
+
+pub fn benchmarks() -> Vec<Bench> {
+    vec![
+        Bench::new("proto/incoming", |s| incoming(s, false)),
+        Bench::new("proto/outgoing", outgoing),
+        Bench::new("proto/telnet_receive", telnet),
+        Bench::new("proto/telnet_escape", |s| {
+            let bytes = binary(s);
+            let len = bytes.len();
+            Work::new(move || Telnet::escape_outgoing(black_box(&bytes))).throughput(len)
+        }),
+        Bench::new("proto/hex_view", |s| incoming(s, true)),
+    ]
+}
+
+pub fn binary(scale: Scale) -> Vec<u8> {
+    (0..=255).cycle().take(scale.pick(4 * 1024 * 1024, 2048)).collect()
+}
+
+fn repeated(scale: Scale, block: &[u8]) -> Vec<u8> {
+    block.repeat(scale.pick(4 * 1024 * 1024, 1024).div_ceil(block.len()))
+}
+
+fn incoming(scale: Scale, hex: bool) -> Work {
+    let (bytes, options) = if hex {
+        (binary(scale), StreamOptions { hex_output: true, ..Default::default() })
+    } else {
+        (repeated(scale, b"000123: response from endpoint\r\nnext record\n"), StreamOptions { timestamps: true, newlines_in: Newlines::CrLf, ..Default::default() })
+    };
+    let len = bytes.len();
+    Work::new(move || {
+        let (mut stream, error) = Incoming::new(&options);
+        assert!(error.is_none());
+        for packet in black_box(&bytes).chunks(8192) {
+            black_box(stream.feed_timed(packet, || [12, 34, 56, 789]));
+        }
+    }).throughput(len)
+}
+
+fn outgoing(scale: Scale) -> Work {
+    let data = repeated(scale, b"set port 100x\x7f1\r\nstatus\n");
+    let len = data.len();
+    let options = StreamOptions { input: InputMode::LocalEcho, newlines_out: Newlines::CrLf, backspace: Backspace::CtrlH, ..Default::default() };
+    Work::new(move || {
+        let mut stream = Outgoing::new(&options);
+        for packet in black_box(&data).chunks(8192) { black_box(stream.feed(packet)); }
+    }).throughput(len)
+}
+
+fn telnet(scale: Scale) -> Work {
+    let mut block = b"\xff\xfb\x01\xff\xfd\x1f\xff\xfd\x18\xff\xfa\x18\x01\xff\xf0".to_vec();
+    block.extend(b"data\xff\xff more data\r\n".repeat(32));
+    block.extend(b"\xff\xfc\x01\xff\xfe\x1f");
+    let data = repeated(scale, &block);
+    let len = data.len();
+    Work::new(move || {
+        let mut parser = Telnet::new("aster", 120, 40);
+        for packet in black_box(&data).chunks(8192) { black_box(parser.receive(packet)); }
+    }).throughput(len)
+}

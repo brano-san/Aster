@@ -1,0 +1,16 @@
+[package]
+name = "aster-bench"
+description = "Headless performance benchmarks for Aster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aster-core.workspace = true
+aster-gfx.workspace = true
+aster-proto.workspace = true
+aster-ssh.workspace = true
+aster-vt.workspace = true
+aster-zmodem.workspace = true

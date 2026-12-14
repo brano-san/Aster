@@ -1,0 +1,100 @@
+mod runner;
+mod vt;
+mod core;
+mod gfx;
+mod proto;
+mod zmodem;
+mod ssh;
+mod report;
+
+use runner::{Bench, Scale, Stats};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const USAGE: &str = "aster-bench [filter] [--samples N] [--repeat K] [--save FILE] [--compare FILE] [--list]";
+
+struct Options {
+    filter: String,
+    samples: usize,
+    repeat: usize,
+    save: Option<PathBuf>,
+    compare: Option<PathBuf>,
+    list: bool,
+}
+
+fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let mut opts = Options { filter: String::new(), samples: 11, repeat: 1, save: None, compare: None, list: false };
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().filter(|s| !s.starts_with("--") && !s.is_empty()).ok_or_else(|| format!("missing value for {arg}"));
+        match arg.as_str() {
+            "--list" => opts.list = true,
+            "--save" => opts.save = Some(value()?.into()),
+            "--compare" => opts.compare = Some(value()?.into()),
+            "--samples" | "--repeat" => {
+                let n = value()?.parse::<usize>().ok().filter(|n| (1..=1_000_000).contains(n))
+                    .ok_or_else(|| format!("{arg} expects an integer from 1 to 1000000"))?;
+                if arg == "--samples" { opts.samples = n; } else { opts.repeat = n; }
+            }
+            _ if !arg.starts_with('-') && opts.filter.is_empty() => opts.filter = arg,
+            _ => return Err(format!("unexpected argument {arg}")),
+        }
+    }
+    Ok(opts)
+}
+
+fn benchmarks() -> Vec<Bench> {
+    [vt::benchmarks(), core::benchmarks(), gfx::benchmarks(), proto::benchmarks(), zmodem::benchmarks(), ssh::benchmarks()].into_iter().flatten().collect()
+}
+
+fn run(opts: Options) -> Result<(), String> {
+    let selected: Vec<_> = benchmarks().into_iter().filter(|b| b.name.contains(&opts.filter)).collect();
+    if selected.is_empty() { return Err(format!("no benchmarks match '{}'", opts.filter)); }
+    if opts.list {
+        for bench in selected { println!("{}", bench.name); }
+        return Ok(());
+    }
+    let old = opts.compare.as_ref().map(|path| {
+        std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|s| report::parse(&s))
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }).transpose()?;
+    let mut best: Vec<(&str, Stats, usize)> = Vec::new();
+    for pass in 0..opts.repeat {
+        if opts.repeat > 1 { eprintln!("Pass {}/{}", pass + 1, opts.repeat); }
+        for (i, bench) in selected.iter().enumerate() {
+            let mut work = (bench.setup)(Scale::FULL);
+            let result = work.measure(opts.samples);
+            if pass == 0 {
+                best.push((bench.name, result, work.input_bytes));
+            } else {
+                best[i].1 = best[i].1.faster(result);
+            }
+        }
+    }
+    println!("{:<30} {:>14} {:>14} {:>14} {:>12} {:>15} {:>10}", "benchmark", "median ns", "min ns", "p90 ns", "allocs/op", "bytes/op", "MiB/s");
+    let mut saved = String::new();
+    for (name, stats, size) in best {
+        let speed = if size == 0 { "-".into() } else { format!("{:.2}", size as f64 * 1e9 / (1048576.0 * stats.median)) };
+        let change = old.as_ref().map(|map| report::compare(map.get(name), &stats)).unwrap_or_default();
+        println!("{name:<30} {:>14.2} {:>14.2} {:>14.2} {:>12.3} {:>15.2} {speed:>10}{change}", stats.median, stats.min, stats.p90, stats.allocs, stats.bytes);
+        saved.push_str(&report::line(name, &stats));
+    }
+    if let Some(path) = opts.save {
+        std::fs::write(&path, saved).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    if std::env::args().skip(1).any(|s| matches!(s.as_str(), "-h" | "--help")) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    match options(std::env::args().skip(1)).and_then(run) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => { eprintln!("{e}\n{USAGE}"); ExitCode::FAILURE }
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/main.rs"]
+mod tests;
