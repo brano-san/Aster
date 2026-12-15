@@ -15,7 +15,7 @@ pub(crate) struct HandlerWithMarks<'a> {
     pub(crate) clusters: &'a mut crate::graphemes::Clusters,
     pub(crate) progress: &'a mut crate::output_progress::OutputProgress,
     pub(crate) detect_progress: bool,
-    pub(crate) history_coordinates: &'a mut Option<(u64, i64)>,
+    pub(crate) history_coordinates: &'a mut (u64, i64),
     pub(crate) private: bool,
     pub(crate) search: Option<&'a mut crate::search::Search>,
     pub(crate) term: &'a mut Term<Listener>,
@@ -47,16 +47,17 @@ impl HandlerWithMarks<'_> {
     fn input_cell(&mut self, c: char) {
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         let placed = self.graphics.placed(alt);
-        let scrolls = (placed || self.search.is_some() || self.tracking() || self.archive.enabled() || self.history_coordinates.is_some()) && self.at_scroll_bottom() && self.term.mode().contains(TermMode::LINE_WRAP) && {
-            let cursor = &self.term.grid().cursor;
-            let at_right = cursor.point.column == self.term.last_column();
-            (cursor.input_needs_wrap && c.width().is_some_and(|width| width > 0))
-                || (at_right && c.width() == Some(2))
-        };
+        let cursor = &self.term.grid().cursor;
+        let scrolls = self.at_scroll_bottom() && (cursor.input_needs_wrap || !c.is_ascii() && cursor.point.column == self.term.last_column())
+            && self.term.mode().contains(TermMode::LINE_WRAP)
+            && (c.is_ascii() || c.width().is_some_and(|width| if cursor.input_needs_wrap { width > 0 } else { width == 2 }));
         if let Some(monitor) = &mut self.matched { monitor.dirty = true; }
         if scrolls { self.archive_scroll(self.region.start, 1); }
         self.marks.printed_input(self.term, c);
-        self.term.input(c);
+        if !c.is_ascii() && c.width() == Some(0) {
+            let at = crate::graphemes::Clusters::previous(self.term).unwrap_or(self.term.grid().cursor.point);
+            self.clusters.combine(&mut self.term.grid_mut()[at],c);
+        } else { self.term.input(c); }
         if self.detect_progress && !alt && !self.marks.prompt_open { self.progress.input(self.term, c); }
         if self.private && c.width() == Some(0) {
             let at = crate::graphemes::Clusters::previous(self.term).unwrap_or(self.term.grid().cursor.point);
@@ -91,6 +92,10 @@ impl HandlerWithMarks<'_> {
             }
         }
         if let Some(monitor) = &mut self.matched { monitor.observe(self.term, self.marks, self.protected, end); }
+    }
+
+    fn before_overwrite(&mut self) {
+        if self.matched.as_ref().is_some_and(|m| m.deferred) { self.observe_line(false); }
     }
 
     fn keyboard_stack(&mut self) -> &mut VecDeque<KeyboardModes> {
@@ -143,7 +148,7 @@ impl HandlerWithMarks<'_> {
     fn shift(&mut self, from: i32, delta: i32) {
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         if !alt && from == 0 && delta < 0 {
-            if let Some((_, scrolled)) = self.history_coordinates { *scrolled -= i64::from(delta); }
+            self.history_coordinates.1 -= i64::from(delta);
             if let Some(search) = &mut self.search { search.scrolled -= i64::from(delta); }
         }
         self.graphics.shift(alt, from..self.region.end, delta, self.term.history_size());
@@ -218,7 +223,7 @@ impl Handler for HandlerWithMarks<'_> {
                 let wide = old.flags.contains(crate::Flags::WIDE_CHAR);
                 if wide == (width == 2) {
                     let cell = &mut self.term.grid_mut()[point];
-                    cell.push_zerowidth(c);
+                    self.clusters.combine(cell,c);
                     if self.private { cell.flags.insert(crate::protected_output::PRIVATE); }
                 } else {
                     let mut cell = old.clone();
@@ -241,7 +246,7 @@ impl Handler for HandlerWithMarks<'_> {
         }
     }
 
-    fn carriage_return(&mut self) { self.clusters.last = None; self.progress.boundary(); self.term.carriage_return(); }
+    fn carriage_return(&mut self) { self.before_overwrite(); self.clusters.last = None; self.progress.boundary(); self.term.carriage_return(); }
 
     fn put_tab(&mut self, count: u16) {
         self.progress.boundary();
@@ -279,18 +284,21 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn scroll_down(&mut self, count: usize) {
+        self.before_overwrite();
         self.term.scroll_down(count);
         let count = count.min((self.region.end - self.region.start) as usize);
         self.shift(self.region.start, count as i32);
     }
 
     fn reverse_index(&mut self) {
+        self.before_overwrite();
         let scrolls = self.term.grid().cursor.point.line.0 == self.region.start;
         self.term.reverse_index();
         if scrolls { self.shift(self.region.start, 1); }
     }
 
     fn insert_blank_lines(&mut self, count: usize) {
+        self.before_overwrite();
         let from = self.term.grid().cursor.point.line.0;
         self.term.insert_blank_lines(count);
         if self.region.contains(&from) {
@@ -299,6 +307,7 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn delete_lines(&mut self, count: usize) {
+        self.before_overwrite();
         let from = self.term.grid().cursor.point.line.0;
         if self.region.contains(&from) { self.archive_scroll(from, count.min((self.region.end - from) as usize)); }
         self.term.delete_lines(count);
@@ -312,7 +321,7 @@ impl Handler for HandlerWithMarks<'_> {
         if matches!(mode, ClearMode::All | ClearMode::Saved) { self.graphics.clear(self.term.mode().contains(TermMode::ALT_SCREEN)); }
         let primary = self.tracking();
         let rows = self.term.screen_lines() as i32;
-        let scrolled = if (!self.term.mode().contains(TermMode::ALT_SCREEN) && (primary || self.search.is_some() || self.archive.enabled() || self.history_coordinates.is_some())) && matches!(mode, ClearMode::All) {
+        let scrolled = if !self.term.mode().contains(TermMode::ALT_SCREEN) && matches!(mode, ClearMode::All) {
             let grid = self.term.grid();
             let mut cells = grid.iter_from(Point::new(Line(rows - 1), Column(self.term.columns())));
             while let Some(cell) = cells.prev() {
@@ -323,10 +332,8 @@ impl Handler for HandlerWithMarks<'_> {
             0
         };
         let clears_history = matches!(mode, ClearMode::Saved);
-        if let Some((epoch, offset)) = self.history_coordinates {
-            *offset += i64::from(scrolled.max(0));
-            if clears_history { *epoch += 1; }
-        }
+        self.history_coordinates.1 += i64::from(scrolled.max(0));
+        if clears_history { self.history_coordinates.0 = self.history_coordinates.0.wrapping_add(1); }
         self.archive_scroll(0, scrolled.max(0) as usize);
         if clears_history { self.archive.clear(); }
         let below = matches!(mode, ClearMode::Below);
@@ -351,7 +358,7 @@ impl Handler for HandlerWithMarks<'_> {
     fn reset_state(&mut self) {
         self.clusters.set(false);
         *self.progress = Default::default();
-        if let Some((epoch, _)) = self.history_coordinates { *epoch += 1; }
+        self.history_coordinates.0 = self.history_coordinates.0.wrapping_add(1);
         self.listener.colors.write().unwrap().subscribed = false;
         self.observe_line(true);
         if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
@@ -390,13 +397,14 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn set_private_mode(&mut self, mode: PrivateMode) {
+        self.before_overwrite();
         if mode == PrivateMode::Unknown(2027) { self.clusters.set(true); return; }
         if mode == PrivateMode::Unknown(2031) { self.listener.colors.write().unwrap().subscribed = true; return; }
         if let Some(trace) = &mut self.inspection { trace.event(format!("set {mode:?}")); }
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.term.set_private_mode(mode);
         if alt != self.term.mode().contains(TermMode::ALT_SCREEN) {
-            if let Some((epoch, _)) = self.history_coordinates { *epoch = epoch.wrapping_add(1); }
+            self.history_coordinates.0 = self.history_coordinates.0.wrapping_add(1);
             self.progress.clear_detected();
             if let Some(search) = &mut self.search { search.reset_index(); }
             if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
@@ -405,13 +413,14 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn unset_private_mode(&mut self, mode: PrivateMode) {
+        self.before_overwrite();
         if mode == PrivateMode::Unknown(2027) { self.clusters.set(false); return; }
         if mode == PrivateMode::Unknown(2031) { self.listener.colors.write().unwrap().subscribed = false; return; }
         let old_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         if let Some(trace) = &mut self.inspection { trace.event(format!("reset {mode:?}")); }
         self.term.unset_private_mode(mode);
         if old_alt && !self.term.mode().contains(TermMode::ALT_SCREEN) {
-            if let Some((epoch, _)) = self.history_coordinates { *epoch = epoch.wrapping_add(1); }
+            self.history_coordinates.0 = self.history_coordinates.0.wrapping_add(1);
             if let Some(search) = &mut self.search { search.reset_index(); }
             self.graphics.clear(true);
             *self.rewind = Default::default();
@@ -480,6 +489,7 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn goto_col(&mut self, col: usize) {
+        self.before_overwrite();
         let from = self.term.grid().cursor.point;
         self.term.goto_col(col);
         self.marks.horizontal_jump(self.term, from);
@@ -491,6 +501,7 @@ impl Handler for HandlerWithMarks<'_> {
         self.marks.horizontal_jump(self.term, from);
     }
     fn move_backward_tabs(&mut self, count: u16) {
+        self.before_overwrite();
         for _ in 0..count {
             let from = self.term.grid().cursor.point.column;
             if from.0 == 0 { break; }
@@ -503,17 +514,20 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn backspace(&mut self) {
+        self.before_overwrite();
         self.term.backspace();
         self.marks.backspaced(self.term);
     }
 
     fn erase_chars(&mut self, count: usize) {
+        self.before_overwrite();
         self.term.erase_chars(count);
         let line = self.term.grid().cursor.point.line;
         self.marks.erase_input_rows(self.term, line, line);
     }
 
     fn clear_line(&mut self, mode: LineClearMode) {
+        self.before_overwrite();
         let line = self.term.grid().cursor.point.line;
         self.marks.erase_input_rows(self.term, line, line);
         let right = matches!(mode, LineClearMode::Right | LineClearMode::All);
@@ -522,6 +536,7 @@ impl Handler for HandlerWithMarks<'_> {
     }
 
     fn delete_chars(&mut self, count: usize) {
+        self.before_overwrite();
         let line = self.term.grid().cursor.point.line;
         self.marks.erase_input_rows(self.term, line, line);
         let cursor = self.term.grid().cursor.point;
@@ -535,6 +550,8 @@ impl Handler for HandlerWithMarks<'_> {
         }
         self.marks.trim_input(self.term, false);
     }
+    fn move_backward(&mut self, count: usize) { self.before_overwrite(); self.term.move_backward(count); }
+    fn insert_blank(&mut self, count: usize) { self.before_overwrite(); self.term.insert_blank(count); }
     fn goto_line(&mut self, line: i32) { self.observe_line(true); self.term.goto_line(line); }
     fn move_up(&mut self, count: usize) { self.observe_line(true); self.term.move_up(count); }
     fn move_down(&mut self, count: usize) { self.observe_line(true); self.term.move_down(count); }
@@ -545,10 +562,10 @@ impl Handler for HandlerWithMarks<'_> {
     forward! {
         set_cursor_style(style: Option<CursorStyle>);
         set_cursor_shape(shape: CursorShape);
-        insert_blank(count: usize);
+
 
         device_status(status: usize);
-        move_backward(count: usize);
+
         substitute();
         set_horizontal_tabstop();
         move_forward_tabs(count: u16);

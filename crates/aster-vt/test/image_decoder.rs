@@ -38,3 +38,13 @@ fn a_panicking_decode_releases_the_worker_for_queued_and_later_images() {
     assert_eq!(queued.wait(timeout), Some(7));
     assert_eq!(decoder.submit(|_| 8).wait(timeout), Some(8));
 }
+
+#[test]
+fn sequential_decodes_share_one_worker() {
+    let decoder = Decoder::default();
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..128 {
+        ids.insert(decoder.submit(|_| std::thread::current().id()).wait(Duration::from_secs(2)).unwrap());
+    }
+    assert_eq!(ids.len(),1);
+}

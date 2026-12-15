@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ struct State {
 }
 
 #[derive(Default, Clone)]
-pub(crate) struct Decoder(Arc<Mutex<State>>);
+pub(crate) struct Decoder(Arc<(Mutex<State>,Condvar)>);
 
 pub(crate) struct Request<T> {
     result: mpsc::Receiver<T>,
@@ -35,10 +35,11 @@ impl Decoder {
         let work: Work = Box::new(move || {
             if !flag.load(Ordering::Acquire) { let _ = send.send(decode(&flag)); }
         });
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.0.lock().unwrap();
         if state.running {
             if state.queue.len() == 2 { state.queue.pop_front(); }
             state.queue.push_back(work);
+            self.0.1.notify_one();
         } else {
             state.running = true;
             let shared = self.clone();
@@ -46,7 +47,11 @@ impl Decoder {
                 let mut next = work;
                 loop {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(next));
-                    let mut state = shared.0.lock().unwrap();
+                    let (lock,ready) = &*shared.0;
+                    let state = lock.lock().unwrap();
+                    let mut state = if state.queue.is_empty() && Arc::strong_count(&shared.0) > 1 {
+                        ready.wait_timeout_while(state,Duration::from_millis(250),|s| s.queue.is_empty()).unwrap().0
+                    } else { state };
                     if let Some(work) = state.queue.pop_front() { next = work; }
                     else { state.running = false; break; }
                 }

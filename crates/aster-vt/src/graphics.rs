@@ -373,6 +373,7 @@ fn placement_geometry(f: &Fields, source: [u32;2], cell: [u32;2]) -> Result<(Reg
     Ok((Region { uv, offset, z }, scaled(crop, requested, n(f,"U") == 1)))
 }
 
+#[derive(Clone,Copy)]
 struct Geometry {
     source: usize,
     row: i32,
@@ -385,7 +386,22 @@ struct ImageLayout {
     seq: u64,
     offset: usize,
     cell: [u32;2],
-    images: Vec<Geometry>,
+    screen: usize,
+    images: std::sync::Arc<Vec<Geometry>>,
+    visible: [u64;MAX_SOURCES/64],
+}
+
+impl ImageLayout {
+    fn new(t: &Terminal, mut images: Vec<Geometry>) -> Self {
+        images.sort_by_key(|image| image.region.z);
+        let mut visible = [0;MAX_SOURCES/64];
+        for image in &images { visible[image.source/64] |= 1u64 << (image.source%64); }
+        Self { seq:t.seq,screen:t.image_screen(),offset:t.display_offset(),cell:t.cell_px(),images:std::sync::Arc::new(images),visible }
+    }
+
+    fn current(&self, t: &Terminal) -> bool {
+        self.seq == t.seq && self.screen == t.image_screen() && self.offset == t.display_offset() && self.cell == t.cell_px()
+    }
 }
 
 pub type VisibleImage<'a> = PlacedImage<&'a Bitmap>;
@@ -399,15 +415,24 @@ pub struct PlacedImage<B> {
 impl Terminal {
     pub fn configure_images(&mut self, enabled: bool, mib: usize) {
         *self.graphics.layout.get_mut().unwrap() = None;
+        let old = self.graphics.cap;
         self.graphics.cap = if enabled { mib.min(4096).saturating_mul(MIB) } else { 0 };
-        if self.graphics.cap == 0 {
+        if self.graphics.cap < old {
             self.graphics_stream.discard_payload();
+            self.graphics.partial = None;
+        }
+        if self.graphics.cap == 0 {
             self.graphics.reset();
         }
         self.graphics.trim();
     }
 
     pub fn animate_images(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if self.graphics.sources.is_empty() { return None; }
+        let visible = self.graphics.layout.lock().unwrap().as_ref().filter(|l| l.current(self)).map(|l| l.visible);
+        if let Some(visible) = visible {
+            return self.graphics.sources.iter_mut().enumerate().filter_map(|(i,s)| s.animation.tick(visible[i/64] & (1u64 << (i%64)) != 0,now)).min();
+        }
         *self.graphics.layout.get_mut().unwrap() = None;
         let mut hidden: std::collections::HashSet<_> = self.graphics.sources.iter().enumerate().filter(|(_,s)| s.animation.running()).map(|(i,_)| i).collect();
         if hidden.is_empty() { return None; }
@@ -423,7 +448,7 @@ impl Terminal {
             true
         });
         if complete {
-            let layout = ImageLayout { seq: self.seq, offset: self.display_offset(), cell: self.cell_px(), images };
+            let layout = ImageLayout::new(self,images);
             *self.graphics.layout.get_mut().unwrap() = Some(layout);
         }
         self.graphics.sources.iter_mut().enumerate().filter_map(|(i,s)| s.animation.tick(!hidden.contains(&i), now)).min()
@@ -442,17 +467,22 @@ impl Terminal {
     }
 
     fn image_placements<'a,B: 'a>(&'a self, pixels: impl Fn(&'a crate::image_animation::Frame) -> B + 'a) -> impl Iterator<Item=PlacedImage<B>> + 'a {
-        let layout = self.graphics.layout.lock().unwrap().take();
-        let mut images = match layout {
-            Some(layout) if layout.seq == self.seq && layout.offset == self.display_offset() && layout.cell == self.cell_px() => layout.images,
-            _ => {
+        let images = if self.graphics.sources.is_empty() { None } else {
+            let mut slot = self.graphics.layout.lock().unwrap();
+            if let Some(layout) = slot.as_ref().filter(|layout| layout.current(self)) {
+                let images = layout.images.clone();
+                if images.capacity() > 8192 { *slot = None; }
+                Some(images)
+            } else {
                 let mut images = Vec::new();
                 self.visit_images(|image| { images.push(image); true });
-                images
+                let layout = ImageLayout::new(self,images);
+                let images = layout.images.clone();
+                *slot = (images.capacity() <= 8192).then_some(layout);
+                Some(images)
             }
         };
-        images.sort_by_key(|image| image.region.z);
-        images.into_iter().map(move |g| {
+        images.into_iter().flat_map(|images| (0..images.len()).map(move |i| images[i])).map(move |g| {
             let frame = self.graphics.sources[g.source].animation.frame();
             PlacedImage { key: frame.key, row: g.row, column: g.column, pixels: g.pixels, bitmap: pixels(frame), uv: g.region.uv, z: g.region.z, offset: g.region.offset }
         })
@@ -461,7 +491,7 @@ impl Terminal {
     fn visit_images(&self, mut visit: impl FnMut(Geometry) -> bool) {
         let screen = &self.graphics.screens[self.image_screen()];
         let offset = self.display_offset() as i32;
-        let sources: HashMap<_,_> = self.graphics.sources.iter().enumerate().map(|(i,s)| (s.key,i)).collect();
+        let sources: HashMap<_,_> = if screen.placements.is_empty() { HashMap::new() } else { self.graphics.sources.iter().enumerate().map(|(i,s)| (s.key,i)).collect() };
         for p in &screen.placements {
             let row = p.row + offset;
             if row >= self.size.rows as i32 || row + p.cells[1] as i32 <= 0 { continue; }
@@ -575,7 +605,7 @@ impl Terminal {
                 let end = terminal.graphics_stream.next_image_boundary(&bytes[..len],continued);
                 terminal.image_decode = DecodeMode::Defer;
                 let clean = terminal.feed_session_output(&bytes[..end]);
-                tail = terminal.diagnostic_tail();
+                tail = terminal.protected_output.as_ref().map_or_else(Vec::new, |p| p.pending());
                 match (&mut cleaned,clean) {
                     (slot @ None,part) => *slot = Some(part),
                     (Some(Cow::Borrowed(prefix)),Cow::Borrowed(part)) if std::ptr::eq(part,&bytes[..end]) && std::ptr::eq(*prefix,&input[..prefix.len()]) => *prefix = &input[..prefix.len()+end],
@@ -622,17 +652,16 @@ impl Terminal {
                 (Protocol::Inline(f),colon+1)
             }
             Kind::Apc => {
-                let mid = data.iter().position(|&b| b == b';').unwrap_or(data.len());
-                let Some(mut f) = fields(&data[..mid],',') else { self.graphics.partial = None; return };
+                let continued = prefix.len() > 3;
+                let (header,start) = if continued {
+                    (prefix[3..].strip_suffix(b";").unwrap_or(&prefix[3..]),0)
+                } else {
+                    let mid = data.iter().position(|&b| b == b';').unwrap_or(data.len());
+                    (&data[..mid],(mid+1).min(data.len()))
+                };
+                let Some(mut f) = fields(header,',') else { self.graphics.partial = None; return };
                 let more = n(&f,"m") == 1;
-                let mut start = (mid+1).min(data.len());
-                if let Some((original,mut partial)) = self.graphics.partial.take() {
-                    if partial.len().saturating_add(data.len()-start) > 48*MIB { return; }
-                    partial.extend_from_slice(&data[start..]);
-                    f = original;
-                    data = partial;
-                    start = 0;
-                }
+                if let Some((original,_)) = self.graphics.partial.take() { f = original; }
                 if more {
                     data.drain(..start);
                     self.graphics.partial = Some((f,data));

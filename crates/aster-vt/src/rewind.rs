@@ -16,7 +16,7 @@ impl From<&Cell> for Pixel {
 
 struct GridSnapshot {
     cells: Box<[Pixel]>,
-    combining: Box<[(usize, char)]>,
+    combining: Box<[(u32, char)]>,
 }
 
 impl GridSnapshot {
@@ -31,7 +31,7 @@ impl GridSnapshot {
                 if self.cells[index] != Pixel::from(cell) { return false; }
                 if let Some(chars) = cell.zerowidth() {
                     for &c in chars {
-                        if combining.next() != Some(&(index,c)) { return false; }
+                        if combining.next().map(|&(i,c)| (i as usize,c)) != Some((index,c)) { return false; }
                     }
                 }
                 index += 1;
@@ -63,7 +63,7 @@ impl Image {
             if cursor == last.cursor && colors == last.colors { return None; }
             return Some(Self { size: t.size, cursor, grid: last.grid.clone(), colors });
         }
-        let extra = CAP.saturating_sub(base + std::mem::size_of_val(&*colors)) / size_of::<(usize, char)>();
+        let extra = CAP.saturating_sub(base + std::mem::size_of_val(&*colors)) / size_of::<(u32, char)>();
         let mut cells = Vec::with_capacity(count);
         let mut combining = Vec::new();
         let mut oversized = false;
@@ -72,7 +72,8 @@ impl Image {
             if c.flags.contains(crate::protected_output::PRIVATE) { oversized = true; return; }
             if let Some(chars) = c.zerowidth() {
                 if chars.len() <= extra.saturating_sub(combining.len()) {
-                    combining.extend(chars.iter().map(|&ch| (cells.len(), ch)));
+                    let Ok(index) = u32::try_from(cells.len()) else { oversized = true; return };
+                    combining.extend(chars.iter().map(|&ch| (index, ch)));
                 } else { oversized = true; }
             }
             cells.push(Pixel::from(c));
@@ -99,7 +100,7 @@ impl Image {
             cell.flags = p.flags;
             if p.underline.is_some() { cell.set_underline_color(p.underline); }
         }
-        for &(i, c) in &self.grid.combining { grid[point(i)].push_zerowidth(c); }
+        for &(i, c) in &self.grid.combining { grid[point(i as usize)].push_zerowidth(c); }
         grid.cursor.point = Point::new(Line(self.cursor.line as i32), Column(self.cursor.col));
         for &(i, rgb) in &self.colors { t.term.set_color(i, rgb); }
         t
@@ -118,10 +119,7 @@ impl Terminal {
     pub fn sample_rewind(&mut self, now: Instant) {
         if !self.mode().contains(TermMode::ALT_SCREEN) || self.rewind.checked.is_some_and(|(t, seq)| seq == self.seq || now.saturating_duration_since(t) < INTERVAL) { return; }
         self.rewind.checked = Some((now, self.seq));
-        if let Some(secret) = &self.protected_output {
-            let text = self.screen_text();
-            if secret.clean_text(&text) != text { return; }
-        }
+        if self.protected_output.as_ref().is_some_and(|p| p.blocks_snapshot(now,|| self.screen_text())) { return; }
         let Some(image) = Image::capture(self) else { return };
         if image.bytes(None) > CAP { return; }
         let ring = &mut self.rewind;

@@ -88,3 +88,19 @@ fn successful_end_does_not_publish_overflowed_cursor_prefix() {
     r.feed(b"%end 1\n%begin 2\n%end 2\n", |e| events.push(e));
     assert_eq!(events, [Event::ListEnd(None,false),Event::ListEnd(None,true)]);
 }
+
+#[test]
+fn bounded_listing_layouts() {
+    let mut r = Reader::default();
+    let children = (0..64).map(|id| format!("1x1,0,0,{id}")).collect::<Vec<_>>().join(",");
+    let line = format!("ASTER:7 @1 abcd,127x1,0,0{{{children}}} name\n");
+    r.feed(b"%begin 1\n",|_| panic!());
+    for _ in 0..2048 { r.feed(line.as_bytes(),|_| panic!()); }
+    let count = r.block.as_ref().unwrap().1.len();
+    let bytes = count * 126 * std::mem::size_of::<Layout>();
+    eprintln!("layout bytes {bytes}");
+    assert_eq!(count,33);
+    let mut events = Vec::new();
+    r.feed(b"%end 1\n%begin 2\nASTER:9 @3 abcd,1x1,0,0,3 one\n%end 2\n",|e| events.push(e));
+    assert_eq!(events[33..],[Event::ListEnd(Some(7),false),Event::Listed(9,3,Layout::Pane(3),"one".into()),Event::ListEnd(Some(9),true)]);
+}

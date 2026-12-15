@@ -187,6 +187,7 @@ impl Marks {
                 self.input_end = None;
                 self.prompt_serial = self.prompt_serial.wrapping_add(1);
                 self.prompts.insert(position);
+                self.limit_prompts(term.history_size(),term.screen_lines(),Some(position));
                 self.input = None;
                 if self.running.as_ref().is_none_or(|running| running.saved_id.is_none()) {
                     self.running = None;
@@ -271,11 +272,24 @@ impl Marks {
         Some(command)
     }
 
+    fn limit_prompts(&mut self, history: usize, rows: usize, current: Option<Position>) {
+        let limit = history.saturating_add(rows).max(COMMANDS_PER_POSITION);
+        if self.prompts.len() <= limit.saturating_mul(3) { return; }
+        let mut keep: BTreeSet<_> = self.prompts.iter().rev().take(limit).copied().collect();
+        let inputs = self.commands.values().map(|c| c.input.unwrap_or(c.range.start))
+            .chain(self.running.as_ref().and_then(|c| c.input.or(c.output))).chain(self.input).chain(current);
+        for at in inputs {
+            if let Some(&prompt) = self.prompts.range(..=at).next_back() { keep.insert(prompt); }
+        }
+        self.prompts = keep;
+    }
+
     fn limit_commands(&mut self, history: usize, rows: usize) {
         let limit = history.saturating_add(rows).max(COMMANDS_PER_POSITION);
         while self.commands.len() > limit || self.command_bytes > COMMAND_BYTES {
             self.remove_command(*self.commands.first_key_value().unwrap().0);
         }
+        self.limit_prompts(history,rows,None);
     }
 
     fn remap(&mut self, rows: Range<i64>, mut position: impl FnMut(Position) -> Option<Position>) {
@@ -403,7 +417,14 @@ impl Marks {
             term.resize(size);
             return;
         }
-        if !alt && size.cols == term.columns() {
+        let mut alt_grid = None;
+        if alt {
+            let size = (term.screen_lines(), term.columns());
+            alt_grid = Some(std::mem::replace(term.grid_mut(), alacritty_terminal::grid::Grid::new(size.0, size.1, 0)));
+            term.swap_alt();
+            self.leave_alt(term);
+        }
+        if size.cols == term.columns() {
             let previous = term.grid().cursor.point.line.0;
             term.resize(size);
             self.base += i64::from(previous - term.grid().cursor.point.line.0);
@@ -412,15 +433,18 @@ impl Marks {
             self.remap(bottom..i64::MAX, |p| (oldest..bottom).contains(&p.row).then_some(p));
             while self.pem.last_key_value().is_some_and(|(&row,_)| row > self.base) { self.pem.pop_last(); }
             self.retain_history(term.history_size(),size.rows);
-            return;
+        } else {
+            self.reflow_marks(term,size,selection);
         }
-        let mut alt_grid = None;
-        if alt {
-            let size = (term.screen_lines(), term.columns());
-            alt_grid = Some(std::mem::replace(term.grid_mut(), alacritty_terminal::grid::Grid::new(size.0, size.1, 0)));
+        if let Some(mut alt_grid) = alt_grid {
+            alt_grid.resize(false, size.rows, size.cols);
+            self.alt_saved_cursor = Some(term.grid().saved_cursor.clone());
             term.swap_alt();
-            self.leave_alt(term);
+            *term.grid_mut() = alt_grid;
         }
+    }
+
+    fn reflow_marks(&mut self, term: &mut Term<Listener>, size: Size, selection: Option<[Position;2]>) {
         let mut cells = Vec::new();
         let points = self.prompts.iter().copied().chain(self.matches.values().copied()).chain(self.navigation).chain(self.input).chain(self.input_end).chain(self.right_prompt).chain(self.redraw_prompt)
             .chain(self.pem.keys().map(|&row| Position { row, column: 0 }))
@@ -492,12 +516,6 @@ impl Marks {
             let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
             selection.update(end, Side::Right);
             term.selection = Some(selection);
-        }
-        if let Some(mut alt_grid) = alt_grid {
-            alt_grid.resize(false, size.rows, size.cols);
-            self.alt_saved_cursor = Some(term.grid().saved_cursor.clone());
-            term.swap_alt();
-            *term.grid_mut() = alt_grid;
         }
     }
 
@@ -770,16 +788,22 @@ impl Terminal {
         let is_wrapped = |line| grid[Line(line)][self.term.last_column()].flags.contains(Flags::WRAPLINE);
         let oldest = self.term.topmost_line().0;
         let newest_marker = self.marks.prompts.last().map(|prompt| prompt.row).into_iter()
-            .chain(self.marks.commands.values().map(|command| command.range.end.row)).max();
+            .chain(self.marks.commands_by_end.last().map(|&(row,_)| row)).max();
         let Some(bottom) = (oldest..=self.term.bottommost_line().0).rev().find(|&line| {
             grid[Line(line)].line_length().0 > 0 || newest_marker == Some(self.marks.base + i64::from(line))
         }) else { return Vec::new() };
         let first = (oldest..bottom).rev().filter(|&line| !is_wrapped(line)).nth(max - 1).map_or(oldest, |line| line + 1);
         let visible = (self.marks.base + i64::from(first))..=(self.marks.base + i64::from(bottom));
-        let mut markers: Vec<_> = self.marks.prompts.iter().copied().filter(|p| visible.contains(&p.row))
+        let lo = Position { row:*visible.start(),column:0 };
+        let hi = Position { row:*visible.end(),column:usize::MAX };
+        let mut markers: Vec<_> = self.marks.prompts.range(lo..=hi).copied()
             .map(|p| (p, "\x1b]133;A\x07".to_owned())).collect();
-        for (&id, command) in &self.marks.commands {
-            if !visible.contains(&command.range.start.row) || !visible.contains(&command.range.end.row) { continue; }
+        let mut ids = Vec::with_capacity(max.min(self.marks.commands.len()));
+        ids.extend(self.marks.commands_by_start.range((lo,0)..=(hi,u64::MAX)).map(|&(_,id)| id));
+        ids.sort_unstable();
+        for id in ids {
+            let command = &self.marks.commands[&id];
+            if !visible.contains(&command.range.end.row) { continue; }
             if let Some(input) = command.input.filter(|p| visible.contains(&p.row)) {
                 markers.push((input, "\x1b]133;B\x07".to_owned()));
             }

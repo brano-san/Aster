@@ -107,3 +107,25 @@ fn rewind_uses_the_same_clock_before_and_after_the_interval_boundary() {
     assert_eq!(t.rewind.frames.len(),3);
     assert_eq!(t.rewind_frame(None,0).unwrap().1.screen_text().trim(),"abc");
 }
+
+#[test]
+fn inactive_rules_skip_screen_text_and_private_cells_stay_blocked() {
+    let mut t = Terminal::new(Size::new(16,3),Default::default(),Arc::new(|_| {}));
+    t.feed(b"\x1b[?1049h");
+    t.protect_input(b"private-input");
+    let now = Instant::now();
+    let filter = t.protected_output.as_ref().unwrap();
+    assert!(filter.blocks_snapshot(now,|| "a private-input".into()));
+    assert!(!filter.blocks_snapshot(now+Duration::from_secs(61),|| panic!()));
+    t.feed(b"private-input");
+    assert!(Image::capture(&t).is_none());
+}
+
+#[test]
+fn compact_combining_indices_round_trip_multiple_marks() {
+    let mut t = Terminal::new(Size::new(160,50),Default::default(),Arc::new(|_| {}));
+    t.feed("e\u{301}\u{300}".repeat(8000).as_bytes());
+    let image = Image::capture(&t).unwrap();
+    assert_eq!(std::mem::size_of_val(&*image.grid.combining),128000);
+    assert!(image.grid.matches(&image.terminal()));
+}

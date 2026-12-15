@@ -11,12 +11,13 @@ struct Block {
     width: usize,
     offset: usize,
     stride: usize,
+    run: usize,
     cells: VecDeque<[u32;2]>,
     wide: VecDeque<Span>,
 }
 
 impl Block {
-    pub fn len(&self) -> usize { self.cells.len() + self.wide.len() }
+    pub fn len(&self) -> usize { self.run.max(self.cells.len()) + self.wide.len() }
 
     fn encode(&self, (line,col): (i64,usize)) -> Option<u32> {
         if col >= self.width { return None; }
@@ -27,6 +28,18 @@ impl Block {
     fn decode(&self, offset: u32) -> (i64,usize) {
         let n = offset as usize - self.offset;
         (self.base + (n / self.width) as i64,n % self.width)
+    }
+
+    fn extend_run(&mut self, span: Span) -> bool {
+        let [a,b] = self.cells[0];
+        let Some(delta) = self.stride.checked_mul(self.run).and_then(|n| u32::try_from(n).ok()) else { return false };
+        if let (Some(start),Some(end)) = (a.checked_add(delta),b.checked_add(delta)) {
+            if self.encode(span.start) == Some(start) && self.encode(span.end) == Some(end) {
+                self.run += 1;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn push(&mut self, span: Span, width: usize) {
@@ -55,9 +68,15 @@ impl Block {
             if let (Some(a),Some(b)) = (self.encode(span.start),self.encode(span.end)) {
                 let len = (b-a) as usize + 1;
                 if let Some(last) = self.cells.back() {
-                    if last[1].checked_add(1) != Some(a) || len != self.stride { self.stride = 0; }
+                    let step = a.saturating_sub(last[0]) as usize;
+                    if b-a != last[1]-last[0] || step < len || self.cells.len() > 1 && self.stride != step { self.stride = 0; }
+                    else { self.stride = step; }
                 } else { self.stride = len; }
                 self.cells.push_back([a,b]);
+                if self.cells.len() == 16 && self.stride != 0 && self.stride <= width / 2 {
+                    self.run = self.cells.len();
+                    self.cells.truncate(1);
+                }
                 return;
             }
             self.wide = self.iter().collect();
@@ -67,10 +86,21 @@ impl Block {
     }
 
     pub fn align_run(&mut self, oldest: i64, edge: i64, len: usize) -> Option<(i64,usize)> {
-        if self.stride != len || self.cells.len() < 2 { return None; }
+        if self.stride != len || self.len() < 2 || !self.wide.is_empty() || (self.cells[0][1]-self.cells[0][0]) as usize != len-1 { return None; }
         let last = self.get(self.len()-1)?.end;
         let gap = usize::try_from(edge-last.0).ok()?.checked_mul(self.width)?.checked_sub(last.1+1)?;
         if gap >= len { return None; }
+        if self.run != 0 {
+            let start = self.cells[0][0] as usize;
+            let lost = usize::try_from(oldest-self.base).ok()?.checked_mul(self.width)?.checked_add(self.offset)?.saturating_sub(start).div_ceil(len);
+            if lost >= self.run { return None; }
+            self.run -= lost;
+            self.base = oldest;
+            self.offset = 0;
+            self.cells[0] = [0,(len-1) as u32];
+            let next = self.run * len;
+            return Some((oldest+(next/self.width) as i64,next%self.width));
+        }
         let first = self.cells.partition_point(|&[a,_]| self.decode(a).0 < oldest);
         let &[start,_] = self.cells.get(first)?;
         self.cells.drain(..first);
@@ -85,13 +115,24 @@ impl Block {
     }
 
     fn get(&self, i: usize) -> Option<Span> {
+        if self.run != 0 {
+            if i >= self.run { return None; }
+            let delta = (i*self.stride) as u32;
+            let [a,b] = self.cells[0];
+            return Some(Span { start:self.decode(a+delta),end:self.decode(b+delta) });
+        }
         if let Some(&[a,b]) = self.cells.get(i) {
             Some(Span { start: self.decode(a), end: self.decode(b) })
         } else { self.wide.get(i).copied() }
     }
 
     fn discard(&mut self, n: usize) {
-        if self.wide.is_empty() { self.cells.drain(..n); } else { self.wide.drain(..n); }
+        if self.run != 0 {
+            let delta = (n*self.stride) as u32;
+            self.cells[0][0] += delta;
+            self.cells[0][1] += delta;
+            self.run -= n;
+        } else if self.wide.is_empty() { self.cells.drain(..n); } else { self.wide.drain(..n); }
         self.first += n as i64;
     }
 }
@@ -109,7 +150,13 @@ impl History {
 
     pub fn push(&mut self, span: Span, width: usize) {
         if self.blocks.is_empty() { self.blocks.push_back(Block::default()); }
-        self.blocks.back_mut().unwrap().push(span,width);
+        let block = self.blocks.back_mut().unwrap();
+        if block.run == 0 { block.push(span,width); }
+        else if !block.extend_run(span) {
+            let mut next = Block { first:block.first+block.len() as i64,..Default::default() };
+            next.push(span,width);
+            self.blocks.push_back(next);
+        }
         self.len += 1;
     }
 
@@ -155,6 +202,7 @@ impl History {
             let remove = self.len-tail;
             if remove < block.len() {
                 let left = block.len()-remove;
+                block.run = block.run.min(left);
                 block.cells.truncate(left);
                 block.wide.truncate(left);
                 self.len = tail;

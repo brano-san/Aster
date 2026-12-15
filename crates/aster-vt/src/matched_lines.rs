@@ -36,33 +36,41 @@ pub(crate) struct Monitor {
     next: u64,
     screen: u64,
     pub dirty: bool,
+    pub deferred: bool,
+    scratch: String,
 }
 
 pub(crate) fn logical_line(term: &Term<Listener>, at: i32) -> (i32, String) {
+    let mut text = String::new();
+    let first = collect_line(term,at,&mut text);
+    (first,text)
+}
+
+fn collect_line(term: &Term<Listener>, at: i32, text: &mut String) -> i32 {
+    text.clear();
     let grid = term.grid();
     let last = term.last_column();
     let mut row = at;
     while row > term.topmost_line().0 && grid[Line(row - 1)][last].flags.contains(Flags::WRAPLINE) {
         row -= 1;
-        if (at - row) as usize > LINE_LIMIT / term.columns() { return (at, String::new()); }
+        if (at - row) as usize > LINE_LIMIT / term.columns() { return at; }
     }
     let first = row;
-    let mut text = String::new();
     loop {
         let line = &grid[Line(row)];
         for col in 0..line.line_length().0 {
-            if text.len() >= LINE_LIMIT { return (first, String::new()); }
+            if text.len() >= LINE_LIMIT { text.clear(); return first; }
             let cell = &line[Column(col)];
             if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
-            if crate::protected_output::masked(cell, &mut text) { continue; }
+            if crate::protected_output::masked(cell, text) { continue; }
             text.push(cell.c);
             if let Some(extra) = cell.zerowidth() { text.extend(extra); }
         }
-        if text.len() > LINE_LIMIT || (row - first) as usize > LINE_LIMIT / term.columns() { return (first, String::new()); }
+        if text.len() > LINE_LIMIT || (row - first) as usize > LINE_LIMIT / term.columns() { text.clear(); return first; }
         if row == term.bottommost_line().0 || !line[last].flags.contains(Flags::WRAPLINE) { break; }
         row += 1;
     }
-    (first, text)
+    first
 }
 
 impl Monitor {
@@ -70,13 +78,17 @@ impl Monitor {
         self.screen = self.screen.wrapping_add(1);
         self.last.clear();
         self.dirty = false;
+        self.deferred = false;
     }
 
     pub(crate) fn observe(&mut self, term: &Term<Listener>, marks: &mut Marks, protected: Option<&crate::protected_output::ProtectedOutput>, end: bool) {
         if let Some(matcher) = self.matcher.as_ref().filter(|_| self.dirty) {
-            let (row, text) = logical_line(term, term.grid().cursor.point.line.0);
-            let text: Arc<str> = match protected { Some(filter) => filter.clean_text(&text), None => text }.into();
-            let hits = if text.is_empty() { Vec::new() } else { matcher(&text) };
+            let row = collect_line(term,term.grid().cursor.point.line.0,&mut self.scratch);
+            let line = self.scratch.as_str();
+            let line = protected.map_or(std::borrow::Cow::Borrowed(line),|p| p.clean_line(line));
+            let hits = if line.is_empty() { Vec::new() } else { matcher(&line) };
+            let mut shared: Option<Arc<str>> = None;
+            let mut text = || shared.get_or_insert_with(|| Arc::from(line.as_ref())).clone();
             let mut active = BTreeMap::new();
             for hit in hits.into_iter().take(LIMIT) {
                 let key = (hit.rule.clone(), hit.start);
@@ -84,13 +96,13 @@ impl Monitor {
                     if let Some(first) = self.entries.front().filter(|_| hit.collect) {
                         let base = first.id;
                         if let Ok(index) = self.entries.binary_search_by_key(&id.wrapping_sub(base), |e| e.id.wrapping_sub(base)) {
-                            self.entries[index].text = text.clone();
+                            self.entries[index].text = text();
                         }
                     }
                     id
                 } else {
                     self.next = self.next.wrapping_add(1);
-                    if hit.notify { self.pending.insert(hit.rule, text.clone()); }
+                    if hit.notify { self.pending.insert(hit.rule, text()); }
                     if hit.collect {
                         if self.entries.len() == LIMIT {
                             let oldest = self.entries.pop_front().unwrap().id;
@@ -98,7 +110,7 @@ impl Monitor {
                         }
                         let alt = term.mode().contains(TermMode::ALT_SCREEN).then_some((self.screen, row));
                         if alt.is_none() { marks.anchor_match(self.next, row); }
-                        self.entries.push_back(MatchedLine { id: self.next, text: text.clone(), time: SystemTime::now(), alt });
+                        self.entries.push_back(MatchedLine { id: self.next, text: text(), time: SystemTime::now(), alt });
                     }
                     self.next
                 };
@@ -107,6 +119,7 @@ impl Monitor {
             self.last = active;
         }
         self.dirty = false;
+        self.deferred = false;
         if end { self.last.clear(); }
     }
 }

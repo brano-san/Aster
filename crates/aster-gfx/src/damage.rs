@@ -115,12 +115,25 @@ impl Frames {
                     }
                 };
                 if a.len() == b.len() {
-                    for (left,right) in a.iter().zip(b) { if left != right { include(left); include(right); } }
+                    let first = self.patches.len();
+                    let mut merged = false;
+                    for (i,(left,right)) in a.iter().zip(b).enumerate() {
+                        if left == right { continue; }
+                        include(left);
+                        include(right);
+                        if !patch { continue; }
+                        let at = prev.start + head + i;
+                        if self.patches.len() > first && (merged || at-self.patches.last().unwrap().end <= 4) {
+                            self.patches.last_mut().unwrap().end = at+1;
+                        } else if self.patches.len() >= first + 8 {
+                            merged = true;
+                            self.patches.truncate(first+1);
+                            self.patches[first].end = at+1;
+                        } else {
+                            self.patches.push(at..at+1);
+                        }
+                    }
                 } else { for i in a.iter().chain(b) { include(i); } }
-                if patch && !b.is_empty() {
-                    let start = prev.start + head;
-                    self.patches.push(start..start+b.len());
-                }
             }
             if rects.len() > 8 { rects = rects.into_iter().reduce(Bounds::union).into_iter().collect(); }
         }

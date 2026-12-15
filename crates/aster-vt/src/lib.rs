@@ -161,7 +161,7 @@ impl Default for Options {
 pub type OutputObserver = Box<dyn FnMut(&[u8]) -> bool + Send + Sync>;
 
 pub struct Terminal {
-    history_coordinates: Option<(u64, i64)>,
+    history_coordinates: (u64, i64),
     term: Term<Listener>,
     parser: Processor<StdSyncHandler>,
     size: Size,
@@ -234,7 +234,7 @@ impl Terminal {
         let size = Size::new(size.cols, size.rows);
         let cell = Arc::new(AtomicU32::new(0));
         let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default(), colors: Arc::default() };
-        Self { history_coordinates: Some((0, 0)), term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
+        Self { history_coordinates: (0, 0), term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
     }
 
     fn copy_input_policy(&self, fresh: &mut Self) {
@@ -296,7 +296,7 @@ impl Terminal {
         if let Some(monitor) = &mut fresh.matched_lines { monitor.screen_changed(); }
         fresh.search = self.search.take();
         if let Some(found) = fresh.search.as_mut() { found.reset_index(); }
-        fresh.history_coordinates = Some((self.history_coordinates().0.wrapping_add(1), 0));
+        fresh.history_coordinates = (self.history_coordinates.0.wrapping_add(1), 0);
         *self = fresh;
         if self.graphics_stream.in_control_mode() { (self.listener.sink)(VtEvent::Control(multiplexer::Event::Enter)); }
     }
@@ -334,7 +334,7 @@ impl Terminal {
         fresh.cwd = cwd;
         fresh.seq = self.seq.wrapping_add(1);
         fresh.output_seq = self.output_seq;
-        fresh.history_coordinates = Some((self.history_coordinates().0.wrapping_add(1), 0));
+        fresh.history_coordinates = (self.history_coordinates.0.wrapping_add(1), 0);
         fresh.archive = std::mem::take(&mut self.archive);
         fresh.protected_output = self.protected_output.take();
         fresh.inspection = self.inspection.take();
@@ -485,7 +485,7 @@ impl Terminal {
     }
 
     pub fn history_coordinates(&mut self) -> (u64, i64) {
-        *self.history_coordinates.get_or_insert((0, 0))
+        self.history_coordinates
     }
 
     pub fn reveal_line(&mut self, line: i32) {
@@ -549,7 +549,7 @@ impl Terminal {
         self.feed_inner(bytes, false);
     }
 
-    pub fn diagnostic_tail(&self) -> Vec<u8> { self.protected_output.as_ref().map_or_else(Vec::new, |p| p.pending()) }
+    pub fn diagnostic_tail(&self) -> Vec<u8> { self.protected_output.as_ref().map_or_else(Vec::new, |p| p.final_tail()) }
 
     pub fn diagnostic_text(&self, text: &str) -> String {
         self.protected_output.as_ref().map_or_else(|| text.to_owned(), |p| p.clean_text(text))
@@ -590,6 +590,9 @@ impl Terminal {
             self.inspection = inspection;
         }
         if withheld < bytes.len() { self.parse_output(&bytes[withheld..], saved, output_seq, false); }
+        if let Some(monitor) = &mut self.matched_lines {
+            monitor.observe(&self.term,&mut self.marks,self.protected_output.as_deref(),false);
+        }
         self.marks.extend_input(&self.term);
         self.output_seq = output_seq;
         self.bump();
@@ -613,6 +616,12 @@ impl Terminal {
         self.graphics_stream.replaying = replaying;
         let mut stream = std::mem::take(&mut self.graphics_stream);
         stream.feed(bytes, self.graphics.cap > 0, self.multiplexer_integration, |part| match part {
+            graphics_stream::Part::Start(kind,data,reserved) => {
+                if let Some((_,partial)) = &mut self.graphics.partial {
+                    if kind == graphics_stream::Kind::Apc { *data = std::mem::take(partial); }
+                    else { *reserved = partial.capacity(); }
+                }
+            }
             graphics_stream::Part::CancelApc => self.graphics.partial = None,
             graphics_stream::Part::Text(text) => self.parse_text_private(text,saved,output_seq,private),
             graphics_stream::Part::Image(kind,prefix,data) => self.receive_image(kind,prefix,data,saved,output_seq),
@@ -726,7 +735,7 @@ impl Terminal {
         parser.advance(&mut handler, &bytes[consumed..]);
         if (bytes.is_empty() || private) && parser.sync_bytes_count() != 0 { parser.stop_sync(&mut handler); }
         handler.progress.finish_chunk(handler.term);
-        handler.observe_line(false);
+        if let Some(monitor) = handler.matched { monitor.deferred = monitor.dirty; }
 
     }
 
@@ -797,7 +806,7 @@ impl Terminal {
         if size != self.size {
             self.graphics.invalidate_decode();
             self.clusters.last = None;
-            if let Some((epoch, _)) = &mut self.history_coordinates { *epoch += 1; }
+            self.history_coordinates.0 = self.history_coordinates.0.wrapping_add(1);
             if let Some(trace) = &mut self.inspection { trace.event(format!("resize {} × {}", size.cols, size.rows)); }
             if let Some(recording) = &mut self.recording {
                 recording.push(fixture::Step::Resize { size, redraw_prompt });
@@ -1047,7 +1056,7 @@ impl Terminal {
 
     pub fn clear_history(&mut self) {
         self.search_candidates = None;
-        if let Some((epoch, _)) = &mut self.history_coordinates { *epoch += 1; }
+        self.history_coordinates.0 = self.history_coordinates.0.wrapping_add(1);
         self.archive.clear();
         if let Some(recording) = &mut self.recording {
             recording.push(fixture::Step::ClearHistory);

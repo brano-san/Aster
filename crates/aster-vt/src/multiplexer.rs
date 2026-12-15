@@ -97,6 +97,8 @@ pub(crate) struct Reader {
     next_list: Option<u64>,
     incomplete: bool,
     block_overflow: bool,
+    listed: std::collections::BTreeMap<u64,usize>,
+    layout_nodes: usize,
     block: Option<(String, Vec<Event>)>,
     capture_next: Option<u32>,
     marker: Option<u32>,
@@ -130,6 +132,8 @@ impl Reader {
             let end = line.strip_prefix(b"%end ").is_some_and(|s| s == key.as_bytes());
             if end || line.strip_prefix(b"%error ").is_some_and(|s| s == key.as_bytes()) {
                 let (_,events) = self.block.take().unwrap();
+                self.listed.clear();
+                self.layout_nodes = 0;
                 let overflow = std::mem::take(&mut self.block_overflow);
                 let complete = !std::mem::take(&mut self.incomplete) && end && !overflow;
                 let captured = self.capture.is_some();
@@ -166,7 +170,16 @@ impl Reader {
                 let listed = (line.len() <= 65536).then_some(line)
                     .and_then(|b| b.strip_prefix(b"ASTER:")).and_then(|b| std::str::from_utf8(b).ok()).and_then(|result| {
                         let mut words = result.splitn(4,' ');
-                        Some(Event::Listed(words.next()?.parse().ok()?,id(words.next()?,'@')?,layout(words.next()?)?,words.next().unwrap_or("").chars().take(256).collect()))
+                        let token = words.next()?.parse().ok()?;
+                        let window = id(words.next()?,'@')?;
+                        let text = words.next()?;
+                        if self.listed.get(&token).copied().unwrap_or(0) >= 33 || self.layout_nodes >= 33*256 { return None; }
+                        let nodes = text.bytes().filter(|&b| matches!(b,b'x')).count();
+                        if nodes > 33*256-self.layout_nodes { return None; }
+                        let tree = layout(text)?;
+                        self.layout_nodes += nodes;
+                        *self.listed.entry(token).or_default() += 1;
+                        Some(Event::Listed(token,window,tree,words.next().unwrap_or("").chars().take(256).collect()))
                     });
                 if let Some(event) = listed { pending.push(event); } else { self.incomplete = true; }
             }

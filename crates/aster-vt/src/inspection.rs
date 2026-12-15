@@ -103,7 +103,7 @@ impl Terminal {
     pub fn toggle_inspection_recording(&mut self) {
         let Some(trace) = self.inspection.as_mut() else { return };
         if trace.running && !trace.secret_line && !trace.clean.clipboard {
-            let tail = self.protected_output.as_ref().map_or_else(Vec::new, |p| p.pending());
+            let tail = self.protected_output.as_ref().map_or_else(Vec::new, |p| p.final_tail());
             trace.output(&tail);
         }
         trace.running = !trace.running;

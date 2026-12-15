@@ -1,5 +1,6 @@
 use crate::{Column, Flags, Listener, Point};
-use alacritty_terminal::term::Term;
+use alacritty_terminal::term::{Term,cell::CellExtra};
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -17,12 +18,27 @@ pub(crate) struct Clusters {
     pub requested: bool,
     pub last: Option<Point>,
     text: String,
+    marks: [Option<(char,Arc<CellExtra>)>;8],
     length: usize,
     #[cfg(test)]
     pub segmentations: usize,
 }
 
 impl Clusters {
+    pub fn combine(&mut self, cell: &mut crate::Cell, c: char) {
+        if cell.extra.is_some() {
+            cell.push_zerowidth(c);
+            return;
+        }
+        let slot = &mut self.marks[c as usize % 8];
+        if let Some((_,extra)) = slot.as_ref().filter(|(mark,_)| *mark == c) {
+            cell.extra = Some(extra.clone());
+        } else {
+            cell.push_zerowidth(c);
+            *slot = Some((c,cell.extra.clone().unwrap()));
+        }
+    }
+
     pub fn enabled(&self) -> bool { self.requested || self.forced }
 
     pub fn set(&mut self, requested: bool) {

@@ -30,7 +30,7 @@ pub struct BufferSnapshot {
 
 impl Terminal {
     pub fn buffer_version(&self) -> BufferVersion {
-        BufferVersion { output:self.output_seq(),history:self.history_coordinates.unwrap_or_default(),size:self.size,top:self.buffer_lines().0,archive:self.archive_generation() }
+        BufferVersion { output:self.output_seq(),history:self.history_coordinates,size:self.size,top:self.buffer_lines().0,archive:self.archive_generation() }
     }
 
     pub fn buffer_fragment(&self, version: BufferVersion, first: i32, rows: usize, map: Range<(i32,usize)>) -> Option<Fragment> {

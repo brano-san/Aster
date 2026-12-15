@@ -204,6 +204,7 @@ impl Terminal {
             if start > end { return Vec::new() }
         }
         let mut last_line = None;
+        let mut cached = None;
         RegexIter::new(start, end, Direction::Right, &self.term, regex)
             .filter(|hit| *hit.start() >= start && *hit.end() <= end)
             .filter_map(|hit| {
@@ -212,6 +213,18 @@ impl Terminal {
                     return None;
                 }
                 let end_line = hit.end().line.0;
+                let read = || {
+                    let mut text = crate::search::row_text(&self.term,line);
+                    text.truncate(text.trim_end().len());
+                    (text,self.rows_fingerprint(line,end_line))
+                };
+                let (text,fingerprint) = if scope.is_some() {
+                    let key = (line,end_line);
+                    let row = cached.take().filter(|(k,_)| *k == key).unwrap_or_else(|| (key,read()));
+                    let result = row.1.clone();
+                    cached = Some(row);
+                    result
+                } else { read() };
                 Some(BufferMatch {
                     line,
                     first: hit.start().column.0,
@@ -219,10 +232,10 @@ impl Terminal {
                     last: hit.end().column.0,
                     history: grid.history_size(),
                     columns: self.size.cols,
-                    text: crate::search::row_text(&self.term, line).trim_end().to_owned(),
+                    text,
                     preview: scope.map(|_| self.match_preview(hit.start(), hit.end(), start, end)),
-                    coordinates: self.history_coordinates.unwrap_or_default(),
-                    fingerprint: self.rows_fingerprint(line, end_line),
+                    coordinates: self.history_coordinates,
+                    fingerprint,
                 })
             })
             .take(limit)
@@ -259,7 +272,7 @@ impl Terminal {
             let mut preview = self.match_preview(&a, &b, start, end);
             if hit.is_none() { preview.highlight = None; preview.text.truncate(preview.text.trim_end().len()); }
             results.push(BufferMatch { line, first: a.column.0, end_line: line, last: b.column.0, history: grid.history_size(), columns: self.size.cols,
-                text: crate::search::row_text(&self.term, line).trim_end().to_owned(), preview: Some(preview), coordinates: self.history_coordinates.unwrap_or_default(), fingerprint: self.rows_fingerprint(line, line) });
+                text: crate::search::row_text(&self.term, line).trim_end().to_owned(), preview: Some(preview), coordinates: self.history_coordinates, fingerprint: self.rows_fingerprint(line, line) });
             if results.len() == limit { break; }
         }
         results.reverse();

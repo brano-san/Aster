@@ -51,9 +51,15 @@ impl Page {
 }
 
 #[derive(Clone,Debug)]
+enum PageState {
+    Rows(Arc<Page>),
+    Packed(Arc<[Block]>),
+}
+
+#[derive(Clone,Debug)]
 struct Block {
     data: Arc<Vec<u8>>,
-    page: Option<Arc<Page>>,
+    page: Option<Arc<Mutex<PageState>>>,
     compressed: bool,
     previous_tail: u32,
     lines: usize,
@@ -64,13 +70,17 @@ impl Block {
     fn cost(&self) -> usize { self.data.capacity() + std::mem::size_of::<Self>() + std::mem::size_of::<Vec<u8>>() + 2 * std::mem::size_of::<usize>() }
 
     fn compress(bytes: &[u8]) -> Self {
+        Self::compress_counted(bytes,bytes.iter().filter(|&&b| b == b'\n').count(),bytes.ends_with(b"\n"))
+    }
+
+    fn compress_counted(bytes: &[u8], lines: usize, ends_line: bool) -> Self {
         #[cfg(test)]
         if let Some(hook) = ON_COMPRESS.take() { hook(); }
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(bytes).expect("in-memory encoder");
         let mut data = encoder.finish().expect("in-memory encoder");
         data.shrink_to_fit();
-        Self { data: Arc::new(data), page: None, compressed: true, previous_tail: 0, lines: bytes.iter().filter(|&&b| b == b'\n').count(), ends_line: bytes.ends_with(b"\n") }
+        Self { data: Arc::new(data), page: None, compressed: true, previous_tail: 0, lines, ends_line }
     }
 }
 
@@ -142,10 +152,14 @@ struct BlockReader<'a,F> {
 }
 
 #[cfg(test)]
+std::thread_local!(static DECODERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+#[cfg(test)]
 std::thread_local!(static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 impl<F: Fn() -> bool> BlockReader<'_,F> {
     fn next_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut previous = None;
         loop {
             if (self.cancelled)() { return Err(io::Error::other("archive read cancelled")); }
             if !self.raw.is_empty() { return self.raw.read(buf); }
@@ -154,14 +168,34 @@ impl<F: Fn() -> bool> BlockReader<'_,F> {
             if let Some(decoder) = &mut self.decoder {
                 let n = decoder.read(buf)?;
                 if n > 0 { return Ok(n); }
-                self.decoder = None;
+                previous = self.decoder.take();
             }
             let Some(block) = self.blocks.next() else { return self.tail.read(buf) };
             if block.compressed {
                 #[cfg(test)]
                 DECODED.set(DECODED.get()+1);
-                self.decoder = Some(ZlibDecoder::new(&block.data));
-            } else if let Some(page) = &block.page { self.page = io::Cursor::new(page.text().into_bytes()); }
+                self.decoder = Some(if let Some(mut decoder) = previous.take() {
+                    decoder.reset(block.data.as_slice());
+                    decoder
+                } else {
+                    #[cfg(test)]
+                    DECODERS.set(DECODERS.get()+1);
+                    ZlibDecoder::new(block.data.as_slice())
+                });
+            } else if let Some(slot) = &block.page {
+                let state = slot.lock().unwrap().clone();
+                self.page = io::Cursor::new(match state {
+                    PageState::Rows(page) => page.text().into_bytes(),
+                    PageState::Packed(parts) => {
+                        let mut text = Vec::new();
+                        for part in parts.iter() {
+                            if (self.cancelled)() { return Err(io::Error::other("archive read cancelled")); }
+                            ZlibDecoder::new(part.data.as_slice()).read_to_end(&mut text)?;
+                        }
+                        text
+                    }
+                });
+            }
             else { self.raw = &block.data; }
         }
     }
@@ -224,9 +258,9 @@ impl Store {
     }
 
     fn drain(shared: &std::sync::Weak<Mutex<Store>>) {
+        let Some(store) = shared.upgrade() else { return };
         loop {
             let jobs: Vec<_> = {
-                let Some(store) = shared.upgrade() else { return };
                 let mut store = store.lock().unwrap();
                 if store.staged.is_empty() {
                     store.running = false;
@@ -235,8 +269,9 @@ impl Store {
                 store.staged.iter().take(MAX_STAGED).cloned().collect()
             };
             for job in jobs {
-                if shared.strong_count() == 0 { return; }
-                if let Some(page) = job.page {
+                if let Some(slot) = job.page {
+                    let PageState::Rows(page) = slot.lock().unwrap().clone() else { unreachable!() };
+                    let bytes = page.bytes();
                     let text = page.text();
                     let mut blocks = Vec::new();
                     let mut rest = text.as_str();
@@ -246,16 +281,16 @@ impl Store {
                         blocks.push(Block::compress(&rest.as_bytes()[..n]));
                         rest = &rest[n..];
                     }
-                    let Some(store) = shared.upgrade() else { return };
+                    *slot.lock().unwrap() = PageState::Packed(Arc::from(blocks.as_slice()));
+                    drop(page);
                     let mut store = store.lock().unwrap();
                     store.staged.pop_front();
-                    store.queued -= page.bytes();
+                    store.queued -= bytes;
                     store.space.notify_all();
                     for block in blocks.into_iter().rev() { store.staged.push_front(block); }
                     store.trim();
                 } else {
-                    let block = Block::compress(&job.data);
-                    let Some(store) = shared.upgrade() else { return };
+                    let block = Block::compress_counted(&job.data,job.lines,job.ends_line);
                     store.lock().unwrap().publish(job.data,block);
                 }
             }
@@ -369,12 +404,12 @@ impl Archive {
         }
         for (page,lines,ends_line) in pages {
             store.queued += page.bytes();
-            store.staged.push_back(Block { data: Arc::default(), page: Some(page), compressed: false, previous_tail: 0, lines, ends_line });
+            store.staged.push_back(Block { data: Arc::default(), page: Some(Arc::new(Mutex::new(PageState::Rows(page)))), compressed: false, previous_tail: 0, lines, ends_line });
         }
         if store.start() {
-            let weak = Arc::downgrade(&self.store);
+            let owner = self.store.clone();
             drop(store);
-            if std::thread::Builder::new().spawn(move || Store::drain(&weak)).is_err() {
+            if std::thread::Builder::new().spawn(move || Store::drain(&Arc::downgrade(&owner))).is_err() {
                 let mut store = self.store.lock().unwrap();
                 store.running = false;
                 store.space.notify_all();
@@ -383,7 +418,7 @@ impl Archive {
     }
 
     pub(crate) fn evicted(&mut self, term: &Term<Listener>, count: usize, protected: Option<&crate::protected_output::ProtectedOutput>) {
-        if !self.enabled() || term.mode().contains(TermMode::ALT_SCREEN) { return; }
+        if !self.enabled() || count == 0 && self.deferred || term.mode().contains(TermMode::ALT_SCREEN) { return; }
         let mut store = self.store.lock().unwrap();
         let first = term.topmost_line().0;
         let mut text = std::mem::take(&mut self.line);

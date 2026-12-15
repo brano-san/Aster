@@ -1,6 +1,7 @@
 
 
 use crate::search::Span;
+use std::sync::atomic::{AtomicBool,Ordering};
 use crate::search_index::LineMatcher;
 use crate::{Cell,Column,Flags,Point};
 use alacritty_terminal::grid::Row;
@@ -34,15 +35,18 @@ impl Wrapped {
         }
     }
 
-    pub fn finish(&mut self, cols: usize, matcher: &LineMatcher, mut hit: impl FnMut(Span)) {
+    pub fn finish(&mut self, cols: usize, matcher: &LineMatcher, cancelled: &AtomicBool, mut hit: impl FnMut(Span)) {
         let mut cells = self.text.char_indices().zip(&self.widths);
         let mut pos = self.start.1;
+        let mut remaining = 4096;
         let mut consumed = 0;
         let absolute = |at:usize| (self.start.0+(at/cols) as i64,at%cols);
         matcher(&self.text,&mut |m| {
-            if m.is_empty() || m.start < consumed || m.end > self.text.len() { return; }
+            if cancelled.load(Ordering::Relaxed) || m.is_empty() || m.start < consumed || m.end > self.text.len() { return; }
             let mut start = None;
             for ((i,c),width) in cells.by_ref() {
+                if remaining == 0 { remaining = 4096; if cancelled.load(Ordering::Relaxed) { return; } }
+                remaining -= 1;
                 if i == m.start { start = Some(absolute(pos)); }
                 pos += usize::from(*width);
                 consumed = i+c.len_utf8();

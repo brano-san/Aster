@@ -57,6 +57,25 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("vt/rewind_cursor", rewind_cursor),
         feed("vt/progress_percent", "50% ", 0),
         feed("vt/report_cwd", "\x1b]7;file://host/src/worker/project/build/release\x07", 0),
+        Bench::new("vt/height_resize_alt_marks", height_resize_alt_marks),
+        Bench::new("vt/watch_osc_append", |s| watch(s,true,false)),
+        Bench::new("vt/watch_miss", |s| watch(s,false,false)),
+        Bench::new("vt/watch_miss_echo", |s| watch(s,false,true)),
+        Bench::new("vt/search_run_bytes", |s| dense_search(s,"a","a")),
+        Bench::new("vt/search_run_gaps", |s| dense_search(s,"aaa b  a","a")),
+        Bench::new("vt/preview_dense_unicode", |s| dense_search(s,"я","я")),
+        Bench::new("vt/search_mixed_prefix", search_mixed_prefix),
+        Bench::new("vt/search_nullable_wrap", search_nullable_wrap),
+        Bench::new("vt/saved_tail_indexed", saved_tail_indexed),
+        Bench::new("vt/command_hits_same_row", command_hits_same_row),
+        Bench::new("vt/decode_burst", decode_burst),
+        Bench::new("vt/tiles_steady", |s| tiles_steady(s,false)),
+        Bench::new("vt/static_tiles_scrolled_out", |s| tiles_steady(s,true)),
+        Bench::new("vt/archive_fill", archive_fill),
+        Bench::new("vt/rewind_after_echo", |s| rewind_changed(s,false)),
+        Bench::new("vt/rewind_combining", |s| rewind_changed(s,true)),
+        Bench::new("vt/title_tables", title_tables),
+        Bench::new("vt/combining_live", |s| stream(s,"e\u{301}",25_000)),
     ]
 }
 
@@ -393,4 +412,140 @@ fn long_literal(scale: Scale) -> Work {
     t.feed(&vec![b'a';rows*16]);
     let query = "b".repeat(scale.pick(1024,32));
     Work::prepared(FairMutex::new(t),|term| term.lock().clear_search(),move |term| assert_eq!(index(term,&query),0))
+}
+
+fn height_resize_alt_marks(scale: Scale) -> Work {
+    let mut t = marked(scale,200);
+    t.feed(b"\x1b[?1049h");
+    Work::new(move || {
+        t.resize(Size::new(200,61));
+        t.resize(Size::new(200,60));
+        black_box(&t);
+    })
+}
+
+fn watch(scale: Scale, osc: bool, echo: bool) -> Work {
+    let mut t = terminal(120,24,1000);
+    if echo {
+        t.protect_input(b"private-input");
+        t.feed(b"\r\n\x1b]133;A\x07");
+    }
+    t.watch_lines(Some(Arc::new(|s| {
+        assert!(!black_box(s).contains("ZZZ"));
+        Vec::new()
+    })));
+    let data = if osc {
+        "x\x1b]8;;\x07".repeat(scale.pick(32768,32)) + "\r\n"
+    } else {
+        ("x".repeat(80) + "\r\n").repeat(scale.pick(100_000,20))
+    };
+    let len = data.len();
+    Work::new(move || {
+        for chunk in data.as_bytes().chunks(8192) { t.feed(chunk); }
+        black_box(&t);
+    }).throughput(len)
+}
+
+fn dense_search(scale: Scale, pattern: &str, query: &'static str) -> Work {
+    let rows = scale.pick(25_000,60);
+    let mut t = terminal(80,24,rows);
+    let row = pattern.repeat(80/pattern.chars().count());
+    t.feed((row+"\r\n").repeat(rows).as_bytes());
+    Work::prepared(FairMutex::new(t),|term| term.lock().clear_search(),move |term| index(term,query))
+}
+
+fn search_mixed_prefix(scale: Scale) -> Work {
+    let rows = scale.pick(100_000,120);
+    let mut t = terminal(48,24,rows);
+    t.feed("界\r\n".as_bytes());
+    t.feed("worker ready\r\n".repeat(rows).as_bytes());
+    Work::prepared(FairMutex::new(t),|term| term.lock().clear_search(),move |term| assert_eq!(index(term,"worker"),rows))
+}
+
+fn search_nullable_wrap(scale: Scale) -> Work {
+    let mut t = terminal(80,24,25_000);
+    t.feed(&vec![b'a';scale.pick(800_000,2400)]);
+    Work::prepared(FairMutex::new(t),|term| term.lock().clear_search(),move |term| {
+        let options = SearchOptions { regex:true,..Default::default() };
+        aster_vt::search_index::run(term,"a*",options,&AtomicBool::new(false),|_| {});
+        black_box(term.lock().search_status())
+    })
+}
+
+fn saved_tail_indexed(scale: Scale) -> Work {
+    let n = scale.pick(100_000,40);
+    let mut t = terminal(24,60,n);
+    t.feed(&b"\x1b]7;file:///work\x07\x1b]133;A\x07$ \x1b]133;B\x07run\x1b]133;C\x07done\x1b]133;D;0\x07\r\n".repeat(n));
+    Work::new(move || t.saved_tail(scale.pick(1000,10)))
+}
+
+fn command_hits_same_row(scale: Scale) -> Work {
+    use aster_vt::{Point,Line,Column};
+    let width = scale.pick(4096,64);
+    let mut t = terminal(width,3,0);
+    t.feed(&vec![b'a';width]);
+    let mut re = aster_vt::search::compile("a",Default::default()).unwrap();
+    let scope = (Point::new(Line(0),Column(0)),Point::new(Line(0),Column(width-1)));
+    Work::new(move || t.buffer_matches(&mut re,0,0,160,Some(scope)))
+}
+
+fn decode_burst(scale: Scale) -> Work {
+    let shared = FairMutex::new(terminal(80,24,0));
+    Work::new(move || {
+        for _ in 0..scale.pick(128,2) {
+            Terminal::feed_shared(&shared,b"\x1b_Ga=T,f=24,s=1,v=1,i=1,C=1;AQID\x1b\\",|_,_| {});
+        }
+        assert!(shared.lock().image_memory() > 0);
+    })
+}
+
+fn tiles_steady(scale: Scale, hidden: bool) -> Work {
+    let mut t = terminal(120,40,100);
+    t.feed(b"\x1b_Ga=T,U=1,f=24,s=1,v=1,i=42,c=1,r=1;AQID\x1b\\\x1b[38;2;0;0;42m");
+    let count = scale.pick(4800,24);
+    t.feed("\u{10eeee}\u{305}\u{305}".repeat(count).as_bytes());
+    if hidden { t.feed(&[b'\n';40]); }
+    Work::new(move || {
+        black_box(t.animate_images(std::time::Instant::now()));
+        assert_eq!(t.visible_images().inspect(|i| { black_box(i); }).count(),if hidden { 0 } else { count });
+    })
+}
+
+fn archive_fill(scale: Scale) -> Work {
+    let rows = scale.pick(100_000,80);
+    let data = ("x".repeat(79)+"\r\n").repeat(rows);
+    Work::prepared(FairMutex::new(terminal(80,24,0)),move |shared| {
+        let mut t = terminal(80,24,rows);
+        t.archive_limit(8);
+        *shared = FairMutex::new(t);
+    },move |shared| {
+        for chunk in data.as_bytes().chunks(8192) { Terminal::feed_shared(shared,chunk,|_,_| {}); }
+    })
+}
+
+fn rewind_changed(scale: Scale, combining: bool) -> Work {
+    let mut t = terminal(scale.pick(160,12),scale.pick(50,4),0);
+    t.protect_input(b"private-input");
+    t.feed(b"\r\n\x1b]133;A\x07\x1b[?1049h");
+    t.feed("e\u{301}".repeat(t.size().rows*t.size().cols).as_bytes());
+    let mut now = std::time::Instant::now();
+    let mut odd = false;
+    Work::new(move || {
+        odd = !odd;
+        t.feed(if odd { b"\x1b[2G" } else { b"\x1b[3G" });
+        if combining { t.feed(if odd { b"\x1b[Ha" } else { b"\x1b[Hb" }); }
+        now += std::time::Duration::from_millis(251);
+        t.sample_rewind(now);
+        black_box(&t);
+    })
+}
+
+fn title_tables(scale: Scale) -> Work {
+    let mut t = terminal(80,24,0);
+    let input = vec![b'a';scale.pick(65536,24)];
+    Work::new(move || {
+        t.protect_input(black_box(&input));
+        t.feed(b"\r\n\x1b]133;A\x07");
+        t.feed(b"next");
+    })
 }

@@ -36,6 +36,8 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("gfx/review_uploads", upload_series),
         Bench::new("gfx/atlas_blocked", atlas_blocked),
         Bench::new("gfx/background", background),
+        Bench::new("gfx/damage_sparse_edges", damage_sparse_edges),
+        Bench::new("gfx/cell_run_clusters", cell_run_clusters),
     ]
 }
 
@@ -137,5 +139,34 @@ fn upload_series(scale: Scale) -> Work {
         gfx.streamed_image(key,[side as u32;2],black_box(&pixels),Rect::new(0.0,0.0,4.0,4.0),[0.0,0.0,1.0,1.0]);
         assert_eq!(gfx.dl.instances.len(),1);
         gfx.uploads.clear();
+    })
+}
+
+fn damage_sparse_edges(scale: Scale) -> Work {
+    let count = scale.pick(19_200,80);
+    let mut list = DrawList::default();
+    let mut frames = aster_gfx::damage::Frames::default();
+    for i in 0..count {
+        list.rect(Rect::new((i%240*8) as f32,(i/240*16) as f32,8.0,16.0),Color::rgb(0x102030));
+    }
+    list.terminals.push(0..count);
+    frames.changes(&list,(1920,1280));
+    Work::new(move || {
+        for i in [0,count-1] { list.instances[i].color ^= 1; }
+        black_box(frames.changes(&list,(1920,1280)))
+    })
+}
+
+fn cell_run_clusters(scale: Scale) -> Work {
+    let mut gfx = Gfx::new(Mono,1024);
+    let style = FontStyle::new(FontFamily::Mono,16.0,false);
+    let text = "ab".repeat(scale.pick(120,12));
+    let origins: Vec<_> = (0..text.len()).map(|i| (i,i as f32*8.0)).collect();
+    Work::new(move || {
+        gfx.begin(Color::default());
+        for i in 0..scale.pick(80,4) {
+            gfx.cell_run(&text,&origins,i as f32*16.0+12.0,style,Color::rgb(0xffffff));
+        }
+        black_box(&gfx.dl.instances);
     })
 }

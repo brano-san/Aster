@@ -12,9 +12,17 @@ pub enum Update { Visible, Progress, Complete, Invalid, Changed }
 
 pub type LineMatcher<'a> = dyn Fn(&str, &mut dyn FnMut(std::ops::Range<usize>)) + 'a;
 
+pub type CancellableMatcher<'a> = dyn Fn(&str, &mut dyn FnMut(std::ops::Range<usize>) -> std::ops::ControlFlow<()>) + 'a;
+
+pub struct LineSearch<'a> {
+    pub matcher: &'a CancellableMatcher<'a>,
+    pub matches_empty: bool,
+}
+
 pub(crate) struct Candidates {
     query: String,
     options: SearchOptions,
+    prefix: std::ops::Range<i64>,
     rows: Vec<i64>,
 }
 
@@ -44,6 +52,7 @@ fn overlap_rows(query: &str, options: SearchOptions, cols: usize) -> Option<usiz
 
 struct Scanner<'a> {
     overlap: Option<usize>,
+    repetition: bool,
     matcher: Option<&'a LineMatcher<'a>>,
     terminal: &'a FairMutex<Terminal>,
     cancelled: &'a AtomicBool,
@@ -72,12 +81,13 @@ impl Scanner<'_> {
         let candidates = previous.filter(|c| !live && self.indexed_top == 0 && c.options == options && query.starts_with(&c.query));
         let refined = candidates.is_some();
         let mut lines: Box<dyn Iterator<Item = i64>> = match candidates {
-            Some(c) => Box::new(c.rows.into_iter()),
+            Some(c) => Box::new(c.prefix.chain(c.rows)),
             _ => Box::new(first..=end),
         };
         let mut history = crate::search_history::History::default();
         let mut screen = Vec::new();
         let mut resume = end + 1;
+        let mut prefix = (first-self.indexed_top)..(first-self.indexed_top);
         let mut rows = Vec::new();
         let mut bytes = Vec::with_capacity(chunk * cols);
         let mut batch = Vec::with_capacity(chunk);
@@ -85,6 +95,7 @@ impl Scanner<'_> {
         let mut tail = crate::search_literal::Tail::default();
         let mut wraps = [false;128];
         let mut wrapped = false;
+        let mut unicode = Vec::new();
         'batches: loop {
             batch.clear();
             batch.extend(lines.by_ref().take(chunk));
@@ -113,29 +124,42 @@ impl Scanner<'_> {
                         cell.c as u8
                     }));
                     if symbols > 127 {
-                        resume = tail.start.unwrap_or(batch[0]);
-                        break 'batches;
+                        if overlap.is_none() || wraps[i] || i == 0 && tail.start.is_some() || i != 0 && wraps[i-1] {
+                            resume = tail.start.unwrap_or(batch[0]);
+                            break 'batches;
+                        }
+                        #[cfg(test)]
+                        COPIED_ROWS.set(COPIED_ROWS.get()+1);
+                        unicode.push((i,row.clone()));
                     }
                 }
             }
+            let mut other = unicode.drain(..).peekable();
             for (i,(&line, text)) in batch.iter().zip(bytes.chunks_exact(cols)).enumerate() {
-                let text = std::str::from_utf8(text).unwrap();
                 let mut found = false;
                 let mut add = |span: Span| {
                     found = true;
                     if span.end.0 < self.indexed_top { history.push(span,cols); } else { screen.push(span); }
                 };
-                if wraps[i] || tail.start.is_some() {
+                if let Some((_,row)) = other.next_if(|(at,_)| *at == i) {
+                    let mut mapped = crate::search_wrapped::Wrapped::default();
+                    mapped.push(line,&row,None);
+                    mapped.finish(cols,matcher,self.cancelled,add);
+                } else if wraps[i] || tail.start.is_some() {
+                    let text = std::str::from_utf8(text).unwrap();
                     wrapped = true;
                     tail.row(line,text,wraps[i] && line < end,overlap.unwrap(),matcher,add);
                 } else {
-                    matcher(text,&mut |m| {
+                    matcher(std::str::from_utf8(text).unwrap(),&mut |m| {
                         if !m.is_empty() && m.end <= cols {
                             add(Span { start: (line,m.start), end: (line,m.end - 1) });
                         }
                     });
                 }
-                if found && !wrapped && !options.regex && !options.whole_word { rows.push(line-self.indexed_top); }
+                if found && !wrapped && !options.regex && !options.whole_word {
+                    let row = line-self.indexed_top;
+                    if row == prefix.end { prefix.end += 1; } else { rows.push(row); }
+                }
             }
         }
         if resume <= end && tail.start.is_some() {
@@ -153,7 +177,7 @@ impl Scanner<'_> {
         search.screen = screen;
         search.preview.retain(|span| span.end.0 >= resume);
         if !changed && resume > end && !wrapped && !options.regex && !options.whole_word {
-            term.search_candidates = Some(Candidates { query: query.to_owned(), options, rows });
+            term.search_candidates = Some(Candidates { query: query.to_owned(), options, prefix, rows });
         }
         Some((resume,end))
     }
@@ -183,6 +207,7 @@ impl Scanner<'_> {
         let mut base = start;
         let mut resume = (start,0);
         let mut wrapped = crate::search_wrapped::Wrapped::default();
+        let mut carry: Option<Span> = None;
         let mut line = start;
         let mut last_update = Instant::now();
         let mut scratch = None;
@@ -194,7 +219,7 @@ impl Scanner<'_> {
                 if Version::of(&terminal) != self.version { return false; }
                 let top = terminal.search.as_ref().unwrap().scrolled;
                 let oldest = top - terminal.history() as i64;
-                if wrapped.first().is_some_and(|first| first < oldest) { return false; }
+                if carry.is_some_and(|span| span.start.0 < oldest) || wrapped.first().is_some_and(|first| first < oldest) { return false; }
                 if base < oldest {
                     let lost = (oldest - base).min(pending.len() as i64) as usize;
                     pending.drain(..lost);
@@ -221,7 +246,7 @@ impl Scanner<'_> {
                     if self.stopped() { return false; }
                     wrapped.push(base,&row,self.scope);
                     if base == end || !row[Column(cols-1)].flags.contains(Flags::WRAPLINE) {
-                        wrapped.finish(cols,matcher,|span| {
+                        wrapped.finish(cols,matcher,self.cancelled,|span| {
                             if !self.stopped() {
                                 if span.end.0 < self.indexed_top { packed.push(span,cols); }
                                 else { spans.push(span); }
@@ -234,6 +259,8 @@ impl Scanner<'_> {
                 if !self.publish(packed,spans,through,false) { return false; }
                 continue;
             }
+            let split_repeat = !preview && self.repetition && complete == 0;
+            let complete = if split_repeat { pending.len() } else { complete };
             let keep = if complete == 0 {
                 let Some(overlap) = self.overlap else { continue };
                 if pending.len() <= overlap { continue; }
@@ -259,21 +286,34 @@ impl Scanner<'_> {
             }
             let mut spans = Vec::new();
             let mut packed = crate::search_history::History::default();
+            let mut add = |span: Span| {
+                if !preview && span.end.0 < self.indexed_top { packed.push(span,cols); }
+                else { spans.push(span); }
+            };
             let matches = (from <= to).then(|| RegexIter::new(from,to,Direction::Right,copy,&mut self.regex));
             for found in matches.into_iter().flatten() {
                 if self.cancelled.load(Ordering::Relaxed) { return false; }
                 let absolute = |p: &Point| (base + i64::from(p.line.0), p.column.0);
-                let span = Span { start: absolute(found.start()), end: absolute(found.end()) };
+                let mut span = Span { start: absolute(found.start()), end: absolute(found.end()) };
                 if span.start.0 >= boundary { break; }
                 if *found.start() < from || *found.end() > to { continue; }
                 if span.end.0 >= boundary {
                     resume = if span.end.1+1 == cols { (span.end.0+1,0) } else { (span.end.0,span.end.1+1) };
                 }
-                if !preview && span.end.0 < self.indexed_top { packed.push(span,cols); }
-                else { spans.push(span); }
+                if let Some(previous) = carry.take() {
+                    if span.start == (base,0) { span.start = previous.start; }
+                    else { add(previous); }
+                }
+                if split_repeat && span.end == (boundary-1,cols-1) {
+                    carry = Some(span);
+                    break;
+                }
+                add(span);
             }
+            if carry.is_some_and(|span| span.end.0 < base) { add(carry.take().unwrap()); }
             base = boundary;
-            if !self.publish(packed,spans,base-1,preview) { return false; }
+            let through = carry.map_or(base,|span| span.start.0)-1;
+            if !self.publish(packed,spans,through,preview) { return false; }
             if !preview && last_update.elapsed() >= Duration::from_millis(32) {
                 update(Update::Progress);
                 last_update = Instant::now();
@@ -291,7 +331,24 @@ pub fn run_scoped(terminal: &FairMutex<Terminal>, query: &str, options: SearchOp
     run_with_lines(terminal, query, options, cancelled, command, None, update);
 }
 
-pub fn run_with_lines(terminal: &FairMutex<Terminal>, query: &str, options: SearchOptions, cancelled: &AtomicBool, command: Option<u64>, matcher: Option<&LineMatcher>, mut update: impl FnMut(Update)) {
+pub fn run_with_lines(terminal: &FairMutex<Terminal>, query: &str, options: SearchOptions, cancelled: &AtomicBool, command: Option<u64>, matcher: Option<&LineMatcher>, update: impl FnMut(Update)) {
+    run_index(terminal,query,options,cancelled,command,(matcher,true),update);
+}
+
+pub fn run_with_cancellable_lines(terminal: &FairMutex<Terminal>, query: &str, options: SearchOptions, cancelled: &AtomicBool, command: Option<u64>, search: LineSearch<'_>, update: impl FnMut(Update)) {
+    use std::ops::ControlFlow;
+    let adapter = |line:&str,hit:&mut dyn FnMut(std::ops::Range<usize>)| {
+        if cancelled.load(Ordering::Acquire) { return; }
+        (search.matcher)(line,&mut |m| {
+            if cancelled.load(Ordering::Acquire) { return ControlFlow::Break(()); }
+            if !m.is_empty() { hit(m); }
+            if cancelled.load(Ordering::Acquire) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        });
+    };
+    run_index(terminal,query,options,cancelled,command,(Some(&adapter),!search.matches_empty),update);
+}
+
+fn run_index(terminal: &FairMutex<Terminal>, query: &str, options: SearchOptions, cancelled: &AtomicBool, command: Option<u64>, (matcher,fast_lines): (Option<&LineMatcher>,bool), mut update: impl FnMut(Update)) {
     if cancelled.load(Ordering::Acquire) { return; }
     let Ok(regex) = compile(query, options) else { update(Update::Invalid); return };
     let (version, offset, history, listener, scope) = {
@@ -310,7 +367,9 @@ pub fn run_with_lines(terminal: &FairMutex<Terminal>, query: &str, options: Sear
     let oldest = -(history as i64);
     let (from, to) = scope.map_or(if command.is_some() { (0, -1) } else { (oldest, bottom) }, |(a, b)| (i64::from(a.line.0), i64::from(b.line.0)));
     let overlap = overlap_rows(query,options,version.1.cols);
-    let mut scan = Scanner { overlap,matcher,terminal, cancelled, listener, version, regex, scope, indexed_top: 0 };
+    let repetition = matcher.is_none() && options.regex && !options.whole_word
+        && matches!(query.as_bytes(),[b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_',b'*' | b'+']);
+    let mut scan = Scanner { overlap,repetition,matcher,terminal, cancelled, listener, version, regex, scope, indexed_top: 0 };
     if scan.scan(from.max(-offset), to.min(bottom - offset), true, &mut update) {
         {
             let mut term = terminal.lock();
@@ -318,7 +377,7 @@ pub fn run_with_lines(terminal: &FairMutex<Terminal>, query: &str, options: Sear
             if Version::of(&term) == scan.version { term.search_step(true); }
         }
         update(Update::Visible);
-        let fast = matcher.filter(|_| command.is_none()).and_then(|m| {
+        let fast = matcher.filter(|_| fast_lines && command.is_none()).and_then(|m| {
             scan.scan_lines(query,options,m,false).or_else(|| scan.scan_lines(query,options,m,true))
         });
         let (resume,end) = fast.unwrap_or_else(|| {

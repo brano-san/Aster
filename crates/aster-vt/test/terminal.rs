@@ -1426,3 +1426,58 @@ fn replay_replacement_uses_live_policy_at_publication() {
     original.feed(b" 45%");
     assert_eq!(original.progress(),None);
 }
+
+#[test]
+fn alternate_height_resize_preserves_both_cursors_and_primary_anchors() {
+    let (mut t,_) = term(20,4);
+    t.feed(b"0\r\n1\r\n2\r\n3\r\n\x1b]133;A\x07$ \x1b]133;C\x07ok\x1b]133;D;0\x07");
+    t.marks.anchor_match(8,3);
+    let primary = t.term.grid().cursor.point;
+    let before = t.marks.command_visits;
+    t.feed(b"\x1b[?1049h\x1b[Halt");
+    let other = t.term.grid().cursor.point;
+    t.resize(Size::new(20,5));
+    t.resize(Size::new(20,4));
+    assert_eq!(t.screen_text(),"alt");
+    assert_eq!(t.term.grid().cursor.point,other);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.term.grid().cursor.point,primary);
+    assert_eq!(t.marks.command_visits,before);
+    assert_eq!(t.marks.match_row(8),Some(3));
+    assert_eq!(t.latest_command_output().as_deref(),Some("ok"));
+}
+
+#[test]
+fn history_coordinates_follow_wrap_without_optional_tracking() {
+    let (mut t,_) = term(4,2);
+    t.feed(b"abcdefgh");
+    assert_eq!(t.history_coordinates(),(0,0));
+    t.feed("\u{301}".as_bytes());
+    assert_eq!(t.history_coordinates(),(0,0));
+    t.feed(b"ijk");
+    t.feed("界".as_bytes());
+    assert_eq!(t.history_coordinates(),(0,2));
+    t.feed(b"\x1b[?1049h123456789\x1b[?1049l");
+    assert_eq!(t.history_coordinates(),(2,2));
+    t.feed(b"\x1b[3J");
+    assert_eq!(t.history_coordinates().0,3);
+}
+
+#[test]
+fn shared_combining_extras_detach_for_second_mark_and_skip_link_metadata() {
+    for clusters in [false,true] {
+        let (mut t,_) = term(40,3);
+        t.clusters.forced = clusters;
+        t.feed("e\u{301}a\u{301}".as_bytes());
+        let row = &t.term.grid()[Line(0)];
+        assert!(Arc::ptr_eq(row[Column(0)].extra.as_ref().unwrap(),row[Column(1)].extra.as_ref().unwrap()));
+        t.feed("\u{300}\x1b]8;;https://example.invalid\x07e\u{301}\x1b]8;;\x07".as_bytes());
+        let row = &t.term.grid()[Line(0)];
+        assert_eq!(row[Column(0)].zerowidth().unwrap(),&['\u{301}']);
+        assert_eq!(row[Column(1)].zerowidth().unwrap(),&['\u{301}','\u{300}']);
+        assert!(t.hyperlink_at(0,2).is_some());
+        assert!(t.hyperlink_at(0,0).is_none());
+        t.resize(Size::new(10,4));
+        assert!(t.buffer_text().contains("e\u{301}a\u{301}\u{300}"));
+    }
+}

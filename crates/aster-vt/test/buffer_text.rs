@@ -31,3 +31,19 @@ fn full_history_uses_exact_scroll_distance_and_rejects_replaced_middle() {
     assert!(t.reveal_buffer_match(&hits[0], None));
     assert_eq!(t.selection_text().as_deref(), Some("abcdefghi"));
 }
+
+#[test]
+fn command_hits_reuse_only_identical_row_ranges() {
+    let mut t = Terminal::new(Size::new(8,3), Default::default(), Arc::new(|_| {}));
+    t.feed(b"aaaaaaaaaabb");
+    let start = crate::Point::new(crate::Line(0),crate::Column(0));
+    let end = crate::Point::new(crate::Line(1),crate::Column(4));
+    let mut re = crate::search::compile("aaa",Default::default()).unwrap();
+    let hits = t.buffer_matches(&mut re,0,1,160,Some((start,end)));
+    assert_eq!(hits.len(),3);
+    assert_eq!(hits[0].text,hits[1].text);
+    assert_eq!(hits[2].end_line,1);
+    t.feed(b"\x1b[2;1Hx");
+    assert!(t.reveal_buffer_match(&hits[0],None));
+    assert!(!t.reveal_buffer_match(&hits[2],None));
+}

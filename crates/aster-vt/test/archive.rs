@@ -382,11 +382,13 @@ fn total_line_seek_skips_prefix_and_counts_from_trimmed_front() {
     let snapshot = a.store.lock().unwrap().snapshot();
     let line = 16 * (BLOCK/16)-1;
     DECODED.set(0);
+    DECODERS.set(0);
     let mut reference = io::BufReader::new(snapshot.reader());
     for _ in 0..line { reference.skip_until(b'\n').unwrap(); }
     let mut expected = String::new();
     reference.read_to_string(&mut expected).unwrap();
     assert_eq!(DECODED.get(),16);
+    assert_eq!(DECODERS.get(),1);
     DECODED.set(0);
     let mut actual = String::new();
     snapshot.reader_from_line(line).read_to_string(&mut actual).unwrap();
@@ -429,4 +431,55 @@ fn total_seek_handles_continuations_raw_tail_and_mid_read_cancel() {
     read(a.store.lock().unwrap().snapshot());
     Store::drain(&Arc::downgrade(&a.store));
     read(a.store.lock().unwrap().snapshot());
+}
+
+#[test]
+fn snapshot_releases_detached_rows_after_compression() {
+    let mut t = Terminal::new(Size::new(120,2),Options { scrollback:25_000,..Default::default() },Arc::new(|_| {}));
+    t.archive_limit(8);
+    t.feed(b"needle\r\n");
+    t.feed(&b"data\r\n".repeat(25_000));
+    let store = t.archive.store.clone();
+    store.lock().unwrap().running = true;
+    t.set_options(Options { scrollback:0,..Default::default() });
+    let snapshot = t.archive_snapshot();
+    let pages: Vec<_> = snapshot.blocks.iter().filter_map(|b| {
+        let state = b.page.as_ref()?.lock().unwrap();
+        if let PageState::Rows(page) = &*state { Some(Arc::downgrade(page)) } else { None }
+    }).collect();
+    let bytes = || pages.iter().filter_map(|p| p.upgrade()).map(|p| p.bytes()).sum::<usize>();
+    let original = bytes();
+    assert_eq!(original,25_000*(std::mem::size_of::<Row<Cell>>()+120*std::mem::size_of::<Cell>()));
+    let mut first = snapshot.reader();
+    let mut prefix = [0;7];
+    first.read_exact(&mut prefix).unwrap();
+    assert_eq!(&prefix,b"needle\n");
+    Store::drain(&Arc::downgrade(&store));
+    assert_eq!(bytes(),0);
+    t.clear_history();
+    let mut rest = String::new();
+    first.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest,"data\n".repeat(24_999));
+    rest.clear();
+    snapshot.reader_from_line(24_999).read_to_string(&mut rest).unwrap();
+    assert_eq!(rest,"data\n");
+}
+
+#[test]
+fn no_eviction_defers_pending_work_until_batch_end() {
+    let mut a = Archive { cap:4*BLOCK,deferred:true,..Default::default() };
+    let t = Terminal::new(Size::new(8,2),Default::default(),Arc::new(|_| {}));
+    a.append(&"ab\nж".repeat(BLOCK/5+1));
+    let before = a.store.lock().unwrap().snapshot();
+    let mut expected = Vec::new();
+    before.reader_from_line(17).read_to_end(&mut expected).unwrap();
+    a.evicted(&t.term,0,None);
+    assert!(!a.store.lock().unwrap().running);
+    a.deferred = false;
+    a.evicted(&t.term,0,None);
+    let after = a.store.lock().unwrap().snapshot();
+    assert!(after.blocks[0].compressed);
+    let mut actual = Vec::new();
+    after.reader_from_line(17).read_to_end(&mut actual).unwrap();
+    assert_eq!(actual,expected);
 }

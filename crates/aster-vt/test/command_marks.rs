@@ -27,3 +27,33 @@ fn total_command_count_and_lookup_respect_screen_and_history_bounds() {
     t.feed(b"\x1b[?1049l");
     assert_eq!(t.command_history_len(),t.command_history().len());
 }
+
+#[test]
+fn prompt_positions_budget_preserves_commands_and_current_input() {
+    let mut t = Terminal::new(Size::new(120,20),crate::Options {scrollback:1000,..Default::default()},Arc::new(|_| {}));
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\x1b]133;C\x07out\x1b]133;D;0\x07\r\n");
+    let first = t.marks.prompts.first().copied().unwrap();
+    t.feed(&b"\x1b]133;A\x07x".repeat(120_000));
+    let bytes = t.marks.prompts.len() * std::mem::size_of::<Position>();
+    eprintln!("prompt key bytes {bytes}");
+    assert!(t.marks.prompts.len() <= 3*(t.history()+20));
+    assert!(t.marks.prompts.contains(&first));
+    assert!(t.jump_prompt(true));
+    t.feed(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07now");
+    t.resize(Size::new(100,20));
+    t.resize(Size::new(120,20));
+    assert!(t.marks.input.is_some());
+    assert!(t.jump_prompt(true));
+}
+
+#[test]
+fn saved_tail_limits_labels_and_preserves_coincident_marks() {
+    let mut t = Terminal::new(Size::new(32,3),Default::default(),Arc::new(|_| {}));
+    t.feed(&b"\x1b]133;A\x07$ \x1b]133;B\x07run\x1b]133;C\x07out\x1b]133;D;0\x07\r\n".repeat(200));
+    t.feed(b"\x1b]133;A\x07\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;C\x07\x1b]133;D;2\x07");
+    let tail = t.saved_tail(2).join("\r\n");
+    assert_eq!(tail.matches("133;A").count(),2);
+    assert_eq!(tail.matches("133;C").count(),3);
+    assert!(tail.find("aster=201,").unwrap() < tail.find("aster=202,").unwrap());
+    assert!(t.saved_tail(0).is_empty());
+}

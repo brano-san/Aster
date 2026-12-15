@@ -13,7 +13,7 @@ fn parts(chunks: &[&[u8]]) -> Vec<Seen> {
                 _ => seen.push(Seen::Text(text.to_vec())),
             },
             Part::Image(kind, prefix, data) => seen.push(Seen::Image(kind as u8, prefix.to_vec(), data)),
-            Part::CancelApc => {},
+            Part::Start(..) | Part::CancelApc => {},
             Part::Query(kind) => seen.push(Seen::Query(kind)),
             Part::Control(event) => seen.push(Seen::Control(event)),
         });
@@ -56,7 +56,7 @@ fn plain_text_stops_only_at_escapes_that_may_start_graphics() {
 #[test]
 fn dropped_payload_releases_capacity_before_the_terminator() {
     let mut s = Stream::default();
-    s.feed(b"\x1b_G", true, true, |_| panic!());
+    s.feed(b"\x1b_G", true, true, |part| assert!(matches!(part,Part::Start(..))));
     for _ in 0..LIMIT / 8192 { s.feed(&[b'a';8192], true, true, |_| panic!()); }
     assert!(s.data.capacity() >= LIMIT);
     s.feed(b"!", true, true, |part| assert!(matches!(part,Part::CancelApc)));
@@ -130,7 +130,26 @@ fn round1_classification_is_shared_across_the_protected_boundary() {
                 });
             }
             assert_eq!(out,chunk);
-            s.feed(b"\x1b_Ga=q;AQID\x1b\\",true,true,|part| assert!(matches!(part,Part::Image(Kind::Apc,_,_))));
+            s.feed(b"\x1b_Ga=q;AQID\x1b\\",true,true,|part| assert!(matches!(part,Part::Start(Kind::Apc,..) | Part::Image(Kind::Apc,..))));
         }
     }
+}
+
+#[test]
+fn multipart_resident_bytes() {
+    let mut t = crate::Terminal::new(crate::Size::new(20,3), Default::default(), std::sync::Arc::new(|_| {}));
+    t.configure_images(true,2);
+    let bytes = |t:&crate::Terminal| t.graphics_stream.data.capacity()+t.graphics.partial.as_ref().map_or(0,|(_,v)| v.capacity());
+    t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=7,m=1;");
+    t.feed(&vec![b'A';40*1024*1024]);
+    t.feed(b"\x1b\\\x1b_Gm=0;");
+    t.feed(&vec![b'A';16*1024*1024]);
+    assert_eq!(bytes(&t),0);
+    t.feed(b"\x1b\\\x1b_Gm=1;AQ\x1b\\");
+    assert!(bytes(&t)>0);
+    t.configure_images(true,1);
+    assert_eq!(bytes(&t),0);
+    t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=8,m=1;A\x1b\\\x1b_Gm=1;Q\x1b\\\x1b_Gm=1;ID\x1b\\\x1b_G\x1b\\");
+    assert!(t.image_memory()>0);
+    assert_eq!(bytes(&t),0);
 }

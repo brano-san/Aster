@@ -4,7 +4,7 @@ const LIMIT: usize = 48 * 1024 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind { Sixel, Inline, Apc }
 
-pub(crate) enum Part<'a> { CancelApc, Text(&'a [u8]), Image(Kind, &'a [u8], Vec<u8>), Query(u8), Control(crate::multiplexer::Event) }
+pub(crate) enum Part<'a> { Start(Kind, &'a mut Vec<u8>, &'a mut usize), CancelApc, Text(&'a [u8]), Image(Kind, &'a [u8], Vec<u8>), Query(u8), Control(crate::multiplexer::Event) }
 
 #[derive(Default)]
 pub(crate) struct Stream {
@@ -13,6 +13,8 @@ pub(crate) struct Stream {
     control: Option<crate::multiplexer::Reader>,
     image: Option<Kind>,
     data: Vec<u8>,
+    continuation: bool,
+    reserved: usize,
     escaped: bool,
     dropped: bool,
     plain: usize,
@@ -71,11 +73,28 @@ impl Stream {
             if let Some(kind) = self.image {
                 let end = bytes.iter().position(|&b| b == ESC || b == 24 || b == 26 || (kind == Kind::Inline && b == 7) || self.escaped).unwrap_or(bytes.len());
                 if end > 0 {
-                    if !self.dropped && (self.data.len().saturating_add(end) > LIMIT || !enabled) {
+                    if self.continuation && !self.dropped && !self.prefix.ends_with(b";") {
+                        let head = bytes[..end].iter().position(|&b| b == b';').map_or(end,|i| i+1);
+                        if self.prefix.len()+head > 3+4097 {
+                            self.discard_payload();
+                            emit(Part::CancelApc);
+                        } else { self.prefix.extend_from_slice(&bytes[..head]); }
+                        bytes = &bytes[head..];
+                        continue;
+                    }
+                    let limit = LIMIT.saturating_sub(self.reserved);
+                    let needed = self.data.len().saturating_add(end);
+                    if !self.dropped && (needed > limit || !enabled) {
                         self.discard_payload();
                         if kind == Kind::Apc { emit(Part::CancelApc); }
                     }
-                    if !self.dropped { self.data.extend_from_slice(&bytes[..end]); }
+                    if !self.dropped {
+                        if needed > self.data.capacity() {
+                            let next = needed.max(self.data.capacity()*2).min(limit);
+                            self.data.reserve_exact(next-self.data.len());
+                        }
+                        self.data.extend_from_slice(&bytes[..end]);
+                    }
                     bytes = &bytes[end..];
                     continue;
                 }
@@ -85,6 +104,7 @@ impl Stream {
                 if b == ESC { continue; }
                 let complete = (was_escaped && b == b'\\') || (kind == Kind::Inline && b == 7);
                 if complete || was_escaped || matches!(b, 24 | 26) {
+                    if self.continuation && self.prefix.len() == 3 { self.prefix.push(b';'); }
                     if complete && enabled && !self.dropped { emit(Part::Image(kind, &self.prefix, std::mem::take(&mut self.data))); }
                     else if kind == Kind::Apc && !self.dropped { emit(Part::CancelApc); }
                     self.image = None;
@@ -115,6 +135,11 @@ impl Stream {
                 else if params.len() >= 64 || !params.iter().all(|b| b.is_ascii_digit() || *b == b';') { emit(Part::Text(p)); self.prefix.clear(); }
             } else if !KEYS.iter().any(|key| key.starts_with(p)) {
                 emit(Part::Text(p)); self.prefix.clear();
+            }
+            if let Some(kind) = self.image {
+                self.reserved = 0;
+                emit(Part::Start(kind,&mut self.data,&mut self.reserved));
+                self.continuation = !self.data.is_empty();
             }
         }
     }

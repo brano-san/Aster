@@ -136,6 +136,15 @@ pub(crate) fn push_row_text<T>(term: &Term<T>, line: i32, out: &mut String) {
     }
 }
 
+#[cfg(test)]
+std::thread_local!(static PREVIEW_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+fn preview_complete(span: &Span, end: i64) -> bool {
+    #[cfg(test)]
+    PREVIEW_CHECKS.set(PREVIEW_CHECKS.get()+1);
+    span.end.0 <= end
+}
+
 impl Search {
     pub fn new(regex: RegexSearch) -> Self {
         Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: next_generation(), scrolled: 0, history: History::default(), screen: Vec::new(), indexed_top: None, literal_overlap: None, repeated: false, wrapped_until: None, overview_rows: None, current: None, dirty: true }
@@ -315,7 +324,10 @@ impl Search {
         } else {
             self.history.append(history);
             if self.screen.is_empty() { self.screen = spans; } else { self.screen.extend(spans); }
-            self.preview.retain(|span| span.end.0 > end);
+            if self.preview.first().is_some_and(|span| preview_complete(span,end)) {
+                let expired = self.preview.partition_point(|span| preview_complete(span,end));
+                self.preview.drain(..expired);
+            }
         }
     }
 

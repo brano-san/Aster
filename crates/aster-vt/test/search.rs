@@ -221,3 +221,25 @@ fn total_bounded_refresh_requests_one_generation_after_complete_resize_and_long_
     t.clear_search();
     assert_eq!(t.search_status_bounded(),Ok(None));
 }
+
+#[test]
+fn preview_discards_only_completed_end_rows() {
+    let mut s = Search::new(compile("x",Default::default()).unwrap());
+    let span = |y,x| Span { start:(y,x),end:(y,x) };
+    s.add_chunk(History::default(),vec![span(0,0),span(0,1),span(2,0)],2,true);
+    for (end,count) in [(-1,3),(0,1),(1,1),(2,0)] {
+        s.add_chunk(History::default(),Vec::new(),end,false);
+        assert_eq!(s.preview.len(),count);
+    }
+}
+
+#[test]
+fn preview_publication_checks_one_end_per_history_chunk() {
+    let mut s = Search::new(compile("x",Default::default()).unwrap());
+    let spans = (0..9600).map(|i| Span { start:(i/160,i as usize%160),end:(i/160,i as usize%160) }).collect();
+    s.add_chunk(History::default(),spans,59,true);
+    PREVIEW_CHECKS.set(0);
+    for end in -490..0 { s.add_chunk(History::default(),Vec::new(),end,false); }
+    assert_eq!(s.preview.len(),9600);
+    assert_eq!(PREVIEW_CHECKS.get(),490);
+}

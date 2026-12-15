@@ -109,7 +109,7 @@ fn mixed_suffix_reuses_only_complete_immutable_batches() {
     let mut t = term.lock();
     assert!(complete);
     assert_eq!(t.search_status().unwrap().count, 258);
-    assert_eq!(COPIED_ROWS.with(|n| n.get()),6);
+    assert_eq!(COPIED_ROWS.with(|n| n.get()),4);
     assert!(t.search_candidates.is_none());
     assert_eq!(t.search_overview().unwrap().rows, (0..259).collect::<Vec<_>>());
 }
@@ -246,4 +246,120 @@ fn total_long_wrapped_index_limits_row_clones_and_preserves_cross_boundary_match
         assert_eq!(term.lock().search_overview().unwrap().rows,expected,"{query}");
         assert!(PEAK_ROWS.get()<=104,"{query} {}",PEAK_ROWS.get());
     }
+}
+
+#[test]
+fn refinement_keeps_a_dense_prefix_without_per_row_coordinates() {
+    let mut t = Terminal::new(Size::new(16,3),Default::default(),Arc::new(|_| {}));
+    t.feed(&b"worker\r\n".repeat(1000));
+    t.feed(b"skip\r\nworker");
+    let term = FairMutex::new(t);
+    for q in ["work","worker"] {
+        let matcher = |s:&str,hit:&mut dyn FnMut(std::ops::Range<usize>)| {
+            for (i,_) in s.match_indices(q) { hit(i..i+q.len()); }
+        };
+        run_with_lines(&term,q,Default::default(),&AtomicBool::new(false),None,Some(&matcher),|_| {});
+        let mut t = term.lock();
+        assert_eq!(t.search_status().unwrap().count,1001);
+        let c = t.search_candidates.as_ref().unwrap();
+        assert_eq!(c.prefix.end-c.prefix.start,1000);
+        assert_eq!(c.rows.len(),1);
+        t.restart_search();
+    }
+    term.lock().feed(b"x");
+    assert!(term.lock().search_candidates.is_none());
+}
+
+#[test]
+fn isolated_wide_row_does_not_force_grid_copies_for_the_remaining_history() {
+    let mut t = Terminal::new(Size::new(48,4),Default::default(),Arc::new(|_| {}));
+    t.feed("界hit\r\n".as_bytes());
+    t.feed(&b"hit\r\n".repeat(1024));
+    let term = FairMutex::new(t);
+    let matcher = |s:&str,hit:&mut dyn FnMut(std::ops::Range<usize>)| {
+        for (i,_) in s.match_indices("hit") { hit(i..i+3); }
+    };
+    COPIED_ROWS.set(0);
+    run_with_lines(&term,"hit",Default::default(),&AtomicBool::new(false),None,Some(&matcher),|_| {});
+    assert_eq!(term.lock().search_status().unwrap().count,1025);
+    assert_eq!(COPIED_ROWS.get(),5);
+    term.lock().scroll(crate::Scroll::Top);
+    assert_eq!(term.lock().visible_matches()[0].start,2);
+}
+
+#[test]
+fn wrapped_cancel_first_hit() {
+    let mut t = Terminal::new(Size::new(80,24),crate::Options {scrollback:25_000,..Default::default()},Arc::new(|_| {}));
+    t.feed(&vec![b'a';2_000_000]);
+    let term = FairMutex::new(t);
+    let cancel = AtomicBool::new(false);
+    let calls = std::cell::Cell::new(0);
+    let matcher = |line:&str,hit:&mut dyn FnMut(std::ops::Range<usize>) -> std::ops::ControlFlow<()>| {
+        for (i,_) in line.match_indices('a') {
+            calls.set(calls.get()+1);
+            cancel.store(true,Ordering::Release);
+            if hit(i..i+1).is_break() { break; }
+        }
+    };
+    let mut updates = Vec::new();
+    run_with_cancellable_lines(&term,"a{1}",SearchOptions {regex:true,..Default::default()},&cancel,None,LineSearch { matcher:&matcher,matches_empty:false },|u| updates.push(u));
+    assert_eq!(calls.get(),1);
+    assert_eq!(updates,[Update::Visible]);
+}
+
+#[test]
+fn nullable_regex_keeps_wrapped_row_storage_bounded() {
+    let mut t = Terminal::new(Size::new(80,24),crate::Options {scrollback:25_000,..Default::default()},Arc::new(|_| {}));
+    t.feed(&vec![b'a';800_000]);
+    let term = FairMutex::new(t);
+    for query in ["a*","a+","z*"] {
+        let options = SearchOptions {regex:true,..Default::default()};
+        let expected = {
+            let mut t = term.lock();
+            t.set_search(query,options).unwrap();
+            (t.search_status().unwrap().count,t.search_overview().unwrap().rows)
+        };
+        PEAK_ROWS.set(0);
+        let mut notices = Vec::new();
+        run(&term,query,options,&AtomicBool::new(false),|u| notices.push(u));
+        assert_eq!(notices.first(),Some(&Update::Visible));
+        assert_eq!(notices.last(),Some(&Update::Complete));
+        let mut t = term.lock();
+        assert_eq!((t.search_status().unwrap().count,t.search_overview().unwrap().rows),expected);
+        assert!(PEAK_ROWS.get()<=204,"{query} {}",PEAK_ROWS.get());
+    }
+}
+
+#[test]
+fn repeated_match_joins_only_adjacent_wrapped_parts() {
+    let mut t = Terminal::new(Size::new(80,4),Default::default(),Arc::new(|_| {}));
+    for n in [8159,8160,8161,16320,20000] {
+        t.feed(&vec![b'a';n]);
+        t.feed("界Aa".as_bytes());
+        t.feed(b"\r\n");
+    }
+    let term = FairMutex::new(t);
+    for query in ["a*","a+","z*","_+"] {
+        let options = SearchOptions {regex:true,..Default::default()};
+        let mut t = term.lock();
+        t.set_search(query,options).unwrap();
+        let count = t.search_status().unwrap().count;
+        let expected = t.search_overview().unwrap().rows;
+        drop(t);
+        run(&term,query,options,&AtomicBool::new(false),|_| {});
+        let mut t = term.lock();
+        assert_eq!(t.search_status().unwrap().count,count,"{query}");
+        assert_eq!(t.search_overview().unwrap().rows,expected,"{query}");
+    }
+}
+
+#[test]
+fn empty_match_regex_peak_rows() {
+    let mut t = Terminal::new(Size::new(80,24),crate::Options {scrollback:25_000,..Default::default()},Arc::new(|_| {}));
+    t.feed(&vec![b'a';2_000_000]);
+    let term = FairMutex::new(t);
+    PEAK_ROWS.set(0);
+    run(&term,"z*",SearchOptions {regex:true,..Default::default()},&AtomicBool::new(false),|_| {});
+    assert_eq!(term.lock().search_status().unwrap().count,0);
+    assert!(PEAK_ROWS.get()<=102);
 }

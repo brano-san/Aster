@@ -121,3 +121,23 @@ fn total_damage_requires_a_successful_frame_and_respects_forced_redraws() {
     list.full_damage = true;
     assert_eq!(frames.prepare(&list,(201,100),false).presented(),Damage::Full);
 }
+
+#[test]
+fn distant_changes_copy_two_instances_and_fragmentation_is_bounded() {
+    let mut list = DrawList::default();
+    let mut frames = Frames::default();
+    for x in 0..19200 { list.rect(Rect::new((x%120) as f32,(x/120) as f32,1.0,1.0),Color::rgb(7)); }
+    list.terminals.push(0..19200);
+    frames.changes(&list,(120,160));
+    for step in [19199,2,12] {
+        for i in (0..19200).step_by(step) { list.instances[i].color ^= 1; }
+        frames.changes(&list,(120,160));
+        if step == 19199 { assert_eq!(frames.copied * std::mem::size_of::<Instance>(),128); }
+        assert!(frames.patches.len() <= 8);
+        assert!(frames.previous == list.instances);
+    }
+    list.instances.pop();
+    list.terminals[0].end -= 1;
+    frames.changes(&list,(120,160));
+    assert!(frames.previous == list.instances);
+}

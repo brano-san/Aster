@@ -39,13 +39,13 @@ fn bounded_text_preserves_an_unmatched_suffix() {
 }
 
 #[test]
-fn an_idle_prompt_prefix_is_visible_in_a_snapshot() {
+fn an_idle_prompt_prefix_is_masked_in_a_snapshot() {
     let mut term = crate::Terminal::new(crate::Size::new(32, 4), Default::default(), std::sync::Arc::new(|_| {}));
     term.enable_fixture_recording();
     term.protected_output.get_or_insert_with(Default::default).protect(b"secret");
     term.feed_session_output(b"user@host s");
     let snapshot = term.capture_fixture().unwrap().verify_and_replay(crate::fixture::Chunking::Captured).unwrap();
-    assert!(snapshot.buffer_text().contains("user@host s"));
+    assert!(snapshot.buffer_text().contains("user@host <secret>"));
     term.feed_session_output(b"ecret!");
     let snapshot = term.capture_fixture().unwrap().verify_and_replay(crate::fixture::Chunking::Captured).unwrap();
     assert!(snapshot.buffer_text().contains("user@host <secret>!"));
@@ -108,13 +108,14 @@ fn protection_can_retire_after_prompt_or_after_idle_and_pattern_expiry() {
 }
 
 #[test]
-fn starting_an_echo_preserves_the_previous_prompt_tail_once() {
+fn starting_an_echo_masks_the_previous_prompt_tail_once() {
     let mut filter = ProtectedOutput::default();
     filter.protect(b"secret");
     assert_eq!(filter.filter(b"user@host s"), b"user@host ");
     filter.begin_echo(b"second");
-    assert_eq!(filter.pending(), b"s");
-    assert_eq!(filter.filter(b"second"), b"s<secret>");
+    assert!(filter.pending().is_empty());
+    assert_eq!(filter.final_tail(),b"<secret>");
+    assert_eq!(filter.filter(b"second"), b"<secret><secret>");
     assert!(filter.pending().is_empty());
 }
 
@@ -176,8 +177,49 @@ fn expired_pending_and_committed_prefixes_are_flushed_before_borrowing() {
         assert!(filter.filter(b"abc").is_empty());
         if repeat { filter.begin_echo(b"again"); }
         let later = Instant::now() + Duration::from_secs(61);
-        assert_eq!(filter.filter_at(b"tail",later).as_ref(),b"abctail");
+        assert_eq!(filter.filter_at(b"tail",later).as_ref(),b"<secret>tail");
         assert!(matches!(filter.filter_at(b"next",later),Cow::Borrowed(b"next")));
         assert_eq!(filter.withheld,0);
+    }
+}
+
+#[test]
+fn split_protected_tail_never_leaves_filter() {
+    for suffix in *b"hx!" {
+        let mut f = ProtectedOutput::default();
+        f.begin_echo(b"abcdefgh");
+        assert_eq!(f.filter(b"\n"),b"<secret>");
+        let now = Instant::now()+Duration::from_millis(2100);
+        assert!(f.filter_at(b"abcdefg",now).is_empty());
+        assert!(f.pending().is_empty());
+        assert!(f.pending().is_empty());
+        if suffix == b'!' { f.begin_echo(b"new-value"); }
+        let bytes = f.filter_at(&[suffix],now+Duration::from_millis(201)).into_owned();
+        assert_eq!(bytes,match suffix {
+            b'h' => b"<secret>".as_slice(),
+            b'x' => b"abcdefgx",
+            _ => b"<secret><secret>",
+        });
+        assert!(f.pending().is_empty());
+    }
+}
+
+#[test]
+fn title_tables_retire_after_prompt() {
+    for end in [b"\n\x1b]133;A\x07".as_slice(),b"\x1b[?1049l"] {
+        let mut f = ProtectedOutput::default();
+        let value = "x".repeat(65536);
+        f.begin_echo(format!("{value}\nabc").as_bytes());
+        let frozen = f.frozen_mask().unwrap();
+        let table = Arc::downgrade(&f.patterns[0].table);
+        assert_eq!(table.strong_count(),3);
+        f.filter(end);
+        assert_eq!(f.clean_title("abc"),"<secret>");
+        f.filter(b"next");
+        assert!(f.title_patterns.is_empty());
+        assert_eq!(table.strong_count(),1);
+        assert_eq!(frozen.clean_frozen(&value),"<secret>");
+        drop(frozen);
+        assert!(table.upgrade().is_none());
     }
 }

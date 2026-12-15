@@ -53,3 +53,22 @@ fn revisiting_matches_across_id_wrap_skips_notifications_and_shares_text() {
     assert_eq!(t.collected_lines().count(),LIMIT);
     assert!(t.collected_lines().rev().take(2).all(|entry| entry.text.as_ref() == "aba!"));
 }
+
+#[test]
+fn osc_appends_observe_once_and_flush_before_overwrite_or_screen_change() {
+    let mut t = Terminal::new(Size::new(120,24),Options::default(),Arc::new(|_| {}));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    t.watch_lines(Some(Arc::new(move |s| {
+        seen.lock().unwrap().push(s.len());
+        s.match_indices("hit").map(|(start,_)| Hit { rule:"rule".into(),start,collect:true,notify:true }).collect()
+    })));
+    t.feed(&b"x\x1b]8;;\x07".repeat(1024));
+    assert_eq!(*calls.lock().unwrap(),[1024]);
+    t.feed(b"\r\nhit\x1b]8;;\x07\rzzz\r\nhit\x1b]8;;\x07\x1b[?1049h");
+    assert_eq!(t.collected_lines().count(),2);
+    assert_eq!(t.take_match_notifications().len(),1);
+    t.feed(b"\x1b[?1049l");
+    t.feed(b"\r\nmiss");
+    assert!(t.matched_lines.as_ref().unwrap().last.is_empty());
+}

@@ -233,6 +233,14 @@ pub struct Gfx<B: TextBackend> {
     fallback_family: String,
 }
 
+fn cluster_end(origins: &[(usize,f32)], mut end: usize, cluster: usize) -> usize {
+    if end > 0 && origins[end-1].0 > cluster {
+        return origins[..end].partition_point(|&(byte,_)| byte <= cluster);
+    }
+    while end < origins.len() && origins[end].0 <= cluster { end += 1; }
+    end
+}
+
 impl<B: TextBackend> Gfx<B> {
     pub fn new(text: B, atlas_size: u32) -> Self {
         Self {
@@ -459,8 +467,9 @@ impl<B: TextBackend> Gfx<B> {
     pub fn cell_run(&mut self, s: &str, origins: &[(usize, f32)], baseline: f32, style: FontStyle, color: Color) {
         let (shapes, mut ctx) = self.split();
         let t = shape(shapes, ctx.text, s, style);
+        let mut end = 0;
         for g in &t.glyphs {
-            let end = origins.partition_point(|&(byte, _)| byte <= g.cluster as usize);
+            end = cluster_end(origins,end,g.cluster as usize);
             if let Some(&(_, x)) = origins[..end].last() {
                 ctx.draw(x + (g.x - g.cluster_x), baseline + g.y, g, style, color);
             }

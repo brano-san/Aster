@@ -70,3 +70,25 @@ fn round1_history_chunks_preserve_order_and_prune_both_ends() {
     h.clear();
     assert_eq!(h.blocks.capacity(),0);
 }
+
+#[test]
+fn arithmetic_runs_trim_both_ends_and_split_on_stride_or_width_overflow() {
+    let point = |n:usize| ((n/80) as i64,n%80);
+    let mut h = History::default();
+    let mut expected = Vec::new();
+    for i in (0..100_000).step_by(2).chain(100_000..101_000) {
+        let span = Span { start:point(i),end:point(i) };
+        expected.push(span);
+        h.push(span,80);
+    }
+    assert_eq!(h.blocks.len(),2);
+    assert!(h.blocks.iter().all(|b| b.cells.capacity() <= 16));
+    let far = Span { start:(i64::from(u32::MAX),0),end:(i64::from(u32::MAX),2) };
+    h.push(far,80);
+    assert_eq!(h.get(expected.len()),Some(far));
+    h.trim(point(199),point(100_035));
+    assert_eq!(Group::History(&h).iter_from(0).collect::<Vec<_>>(),expected[100..50_036]);
+    h.trim(point(400),point(420));
+    assert_eq!(h.len(),11);
+    assert_eq!(h.get(10).unwrap().start,point(420));
+}

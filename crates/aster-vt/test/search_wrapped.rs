@@ -14,7 +14,7 @@ fn total_wrapped_map_tracks_wide_glyphs_and_releases_storage() {
         assert_eq!(s,"abc界xy");
         hit(3..6);
         hit(6..8);
-    },|s| hits.push(s));
+    },&AtomicBool::new(false),|s| hits.push(s));
     assert_eq!(hits,[Span { start:(0,3),end:(1,1) },Span { start:(1,2),end:(1,3) }]);
     assert_eq!(text.text.capacity()+text.widths.capacity(),0);
 }

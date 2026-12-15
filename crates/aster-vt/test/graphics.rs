@@ -556,7 +556,7 @@ fn round1_animation_hidden_source_shares_one_grid_pass_and_shows_current_frame()
             assert_eq!((image.row,image.column),((i/120) as i32,i%120));
             assert_eq!(image.bitmap.rgba[0],if frame == 0 { 1 } else { 7 });
         }
-        assert_eq!(VISITED_TILES.get(),4800);
+        assert_eq!(VISITED_TILES.get(),if frame == 0 { 4800 } else { 0 });
     }
     t.animate_images(now+Duration::from_secs(1));
     t.feed(b"\x1b[?1049h");
@@ -589,4 +589,27 @@ fn total_visible_snapshot_shares_pixels_and_keeps_old_animation_keys() {
     assert_eq!(after[1].bitmap.rgba[0],7);
     t.configure_images(false,0);
     assert_eq!(before[0].bitmap.rgba[0],4);
+}
+
+#[test]
+fn static_tile_layout_survives_frames_but_not_grid_or_cell_changes() {
+    let mut t = Terminal::new(Size::new(8,3),Default::default(),Arc::new(|_| {}));
+    t.set_cell_pixels(8,16);
+    t.feed(b"\x1b_Ga=T,U=1,f=24,s=1,v=1,i=42,c=1,r=1;AQID\x1b\\\x1b[38;2;0;0;42m");
+    t.feed("\u{10eeee}\u{305}\u{305}".as_bytes());
+    VISITED_TILES.set(0);
+    for _ in 0..120 {
+        t.animate_images(std::time::Instant::now());
+        assert_eq!(t.visible_images().count(),1);
+    }
+    assert_eq!(VISITED_TILES.get(),24);
+    t.set_cell_pixels(9,18);
+    assert_eq!(t.visible_images().count(),1);
+    assert_eq!(VISITED_TILES.get(),48);
+    t.feed(b"\r\n\r\n\r\n");
+    assert_eq!(t.visible_images().count(),0);
+    t.scroll(crate::Scroll::Top);
+    assert_eq!(t.visible_images().count(),1);
+    t.feed(b"\x1b_Ga=d,d=I,i=42\x1b\\");
+    assert_eq!(t.visible_images().count(),0);
 }

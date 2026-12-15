@@ -548,3 +548,14 @@ fn total_full_stream_matches_registered_uv_and_reuploads_without_owning_pixels()
     assert!(g.streamed_background_image(None));
     assert!(!g.has_image(BACKGROUND_IMAGE));
 }
+
+#[test]
+fn repeated_and_reversed_clusters_follow_their_cell_origins() {
+    let origins = [(1,0.0),(3,10.0),(6,20.0),(10,30.0)];
+    let mut end = 0;
+    for cluster in [0,1,1,3,5,8,11,6,6,1,10,0] {
+        end = cluster_end(&origins,end,cluster);
+        assert_eq!(end,origins.partition_point(|&(byte,_)| byte <= cluster));
+    }
+    assert_eq!(cluster_end(&[],0,0),0);
+}
