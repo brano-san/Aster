@@ -15,12 +15,11 @@ pub struct Size {
 
 pub trait Progress: Send {
     fn advance(&mut self, done: u64, total: u64);
-    fn finish(&mut self, _done: u64) {}
+    fn finish(&mut self, done: u64) { self.advance(done, done); }
 }
 
 impl<F: FnMut(u64, u64) + Send> Progress for F {
     fn advance(&mut self, done: u64, total: u64) { self(done, total); }
-    fn finish(&mut self, done: u64) { self(done, done); }
 }
 
 #[derive(Default)]

@@ -35,3 +35,29 @@ async fn two_slow_tree_walks_do_not_stop_ssh_or_cancel() {
     assert_eq!(first.unwrap_err(), "cancelled");
     assert_eq!(second.unwrap_err(), "cancelled");
 }
+
+#[tokio::test]
+async fn cancelled_slot_wait_never_starts_the_worker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let slots = Arc::new(Semaphore::new(1));
+    let held = slots.acquire().await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let cancel = Notify::new();
+    let work = TEST_SLOTS.scope(slots.clone(), cancellable(Some(&cancel), move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }));
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        _ = &mut work => panic!(),
+        _ = std::future::ready(()) => {}
+    }
+    cancel.notify_one();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), work).await.unwrap();
+    assert_eq!(result, Err("cancelled".into()));
+    drop(held);
+    assert_eq!(slots.available_permits(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

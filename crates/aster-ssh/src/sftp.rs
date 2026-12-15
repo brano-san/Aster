@@ -16,15 +16,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 const EDIT_POLL: Duration = if cfg!(test) { Duration::from_millis(60) } else { Duration::from_secs(1) };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub name: String,
-    pub dir: bool,
-    pub link: bool,
-    pub size: u64,
-    pub modified: Option<u64>,
-    pub mode: Option<u32>,
-}
+pub use aster_proto::remote_file::{sort_by_name as sort, FileEntry as Entry};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -226,10 +218,6 @@ pub(super) async fn upload_create_error(session: &SftpSession, path: &str, error
 
 pub(super) fn file_is_missing(error: &SftpError) -> bool {
     matches!(error, SftpError::Status(status) if status.status_code == StatusCode::NoSuchFile)
-}
-
-pub fn sort(entries: &mut [Entry]) {
-    entries.sort_by_cached_key(|entry| (!entry.dir, entry.name.to_lowercase(), entry.name.clone()));
 }
 
 fn entry(name: String, meta: &russh_sftp::client::fs::Metadata) -> Entry {

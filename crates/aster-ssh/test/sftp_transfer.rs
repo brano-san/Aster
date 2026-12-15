@@ -61,3 +61,19 @@ async fn progress_closures_receive_actual_totals_at_eof() {
         assert_eq!(events.lock().unwrap().last().copied(), Some((size as u64, size as u64)));
     }
 }
+
+#[test]
+fn default_progress_finishes_with_the_actual_byte_count() {
+    #[derive(Default)]
+    struct Updates(Vec<(u64, u64)>);
+
+    impl Progress for Updates {
+        fn advance(&mut self, done: u64, total: u64) { self.0.push((done, total)); }
+    }
+
+    let mut updates = Updates::default();
+    updates.finish(0);
+    updates.advance(7, 99);
+    updates.finish(7);
+    assert_eq!(updates.0, [(0, 0), (7, 99), (7, 7)]);
+}

@@ -1338,8 +1338,12 @@ fn stalled_shell_write_allows_sftp_cancel() {
     use crate::sftp::{Request as FileRequest, Reply};
     let root = temp_ssh_dir();
     std::fs::write(root.join("conf"), b"content").unwrap();
-    let (port, _seen) = serve_files(Some(root));
-    let (pane, io) = controlled_pane(port);
+    let (port, seen) = serve_files(Some(root));
+    let (mut pane, io) = controlled_pane(port);
+    let (send, receive_channel) = crossbeam_channel::bounded(1);
+    *seen.bulk.lock().unwrap() = Some(send);
+    pane.send("bulk output\r");
+    let channel = receive_channel.recv_timeout(Duration::from_secs(5)).unwrap();
     pane.conn.input.send(Input::Sftp(FileRequest::Edit { id: 8, remote: "/conf".into(), dir: temp_ssh_dir() })).unwrap();
     let receive = || pane.conn.files.recv_timeout(Duration::from_secs(5)).unwrap();
     loop {
@@ -1354,8 +1358,13 @@ fn stalled_shell_write_allows_sftp_cancel() {
     signal(&io.pause);
     pane.conn.input.send(Input::Resize(90, 30)).unwrap();
     pane.send("next\r");
+    runtime().unwrap().block_on(async {
+        for i in 0..8 { channel.data_bytes(format!("marker-{i}\r\n").into_bytes()).await.unwrap(); }
+    });
     pane.conn.input.send(Input::Sftp(FileRequest::Cancel { id: 8 })).unwrap();
     assert_eq!(receive(), Reply::Failed { id: Some(8), error: "cancelled".into() });
+    pane.wait_for("marker-7\r\n");
+    for i in 0..8 { assert_eq!(pane.seen.matches(&format!("marker-{i}\r\n")).count(), 1); }
     pane.conn.input.send(Input::Close).unwrap();
     assert_eq!(pane.exit(), 0);
 }
@@ -1526,8 +1535,8 @@ fn check_shared_output(blocks: usize, expect_immediate_echo: bool) {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        peer.send("independent\r");
-        if expect_immediate_echo { peer.wait_for("got:independent"); }
+        for i in 0..8 { peer.send(&format!("peer-{i}\r")); }
+        if expect_immediate_echo { peer.wait_for("got:peer-7"); }
         assert_eq!(pane.conn.output.len(), 64);
         resume.send(()).unwrap();
         if close {
@@ -1547,7 +1556,8 @@ fn check_shared_output(blocks: usize, expect_immediate_echo: bool) {
         }
         let result = runtime().unwrap().block_on(sender);
         if let Err(error) = result { assert!(close && error.is_cancelled()); }
-        peer.wait_for("got:independent");
+        peer.wait_for("got:peer-7");
+        for i in 0..8 { assert_eq!(peer.seen.matches(&format!("got:peer-{i}")).count(), 1); }
         peer.send("still here\r");
         peer.wait_for("got:still here");
         peer.send("exit\r");
