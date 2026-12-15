@@ -7,16 +7,18 @@ use std::path::Path;
 
 pub fn benchmarks() -> Vec<Bench> {
     vec![
-        Bench::new("ssh/config_parse", |s| hosts(s, false)),
-        Bench::new("ssh/config_resolve", |s| hosts(s, true)),
+        Bench::new("ssh/config_parse_256", |s| hosts(s, 256, false)),
+        Bench::new("ssh/config_parse_512", |s| hosts(s, 512, false)),
+        Bench::new("ssh/config_parse", |s| hosts(s, 1024, false)),
+        Bench::new("ssh/config_resolve", |s| hosts(s, 1024, true)),
         Bench::new("ssh/sftp_paths", paths),
         Bench::new("ssh/sftp_sort", listing),
         Bench::new("ssh/forward_parse", forwards),
     ]
 }
 
-fn hosts(scale: Scale, resolve: bool) -> Work {
-    let count = scale.pick(1024, 8);
+fn hosts(scale: Scale, count: usize, resolve: bool) -> Work {
+    let count = scale.pick(count, 8);
     let mut text = String::new();
     for i in 0..count {
         writeln!(text, "Host node-{i}\n HostName node-{i}.example.invalid\n User user{i}\n Port {}\n SetEnv GROUP=g{}", 2200 + i % 100, i % 10).unwrap();

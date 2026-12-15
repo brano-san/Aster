@@ -64,11 +64,11 @@ impl Bench {
     }
 }
 
-#[derive(Default)]
-struct Batch {
-    elapsed: Duration,
-    allocs: u64,
-    bytes: u64,
+#[derive(Clone, Copy, Default)]
+pub struct Batch {
+    pub elapsed: Duration,
+    pub allocs: u64,
+    pub bytes: u64,
 }
 
 fn calls() -> u64 {
@@ -76,14 +76,15 @@ fn calls() -> u64 {
 }
 
 impl Batch {
-    fn time(&mut self, run: impl FnOnce()) {
+    pub fn time<T>(&mut self, run: impl FnOnce() -> T) -> T {
         let start = Instant::now();
         let allocs = calls();
         let bytes = BYTES.load(Relaxed);
-        run();
+        let result = run();
         self.elapsed += start.elapsed();
         self.allocs += calls().wrapping_sub(allocs);
         self.bytes += BYTES.load(Relaxed).wrapping_sub(bytes);
+        result
     }
 }
 
@@ -159,7 +160,7 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn from_samples(times: &mut [f64], allocs: f64, bytes: f64) -> Self {
+    pub fn from_samples(times: &mut [f64], allocs: f64, bytes: f64) -> Self {
         times.sort_unstable_by(f64::total_cmp);
         let n = times.len();
         let median = (times[(n - 1) / 2] + times[n / 2]) / 2.0;

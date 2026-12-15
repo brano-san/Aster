@@ -7,7 +7,7 @@ use std::hint::black_box;
 
 pub fn benchmarks() -> Vec<Bench> {
     vec![
-        Bench::new("proto/incoming", |s| incoming(s, false)),
+        Bench::new("proto/incoming", |s| incoming(s, false, 8192)),
         Bench::new("proto/outgoing", outgoing),
         Bench::new("proto/outgoing_plain", |s| paste(s, InputMode::Normal, false)),
         Bench::new("proto/readline_append", |s| paste(s, InputMode::Readline, false)),
@@ -19,7 +19,16 @@ pub fn benchmarks() -> Vec<Bench> {
             let len = bytes.len();
             Work::new(move || Telnet::escape_outgoing(black_box(&bytes))).throughput(len)
         }),
-        Bench::new("proto/hex_view", |s| incoming(s, true)),
+        Bench::new("proto/hex_view", |s| incoming(s, true, 8192)),
+        Bench::new("proto/hex_view_1k", |s| incoming(s, true, 1024)),
+        Bench::new("proto/hex_format", |s| {
+            let bytes = binary(s);
+            let len = bytes.len();
+            Work::new(move || {
+                let mut dump = aster_proto::hex::HexDump::new();
+                for packet in black_box(&bytes).chunks(8192) { black_box(dump.format(packet)); }
+            }).throughput(len)
+        }),
     ]
 }
 
@@ -31,7 +40,7 @@ fn repeated(scale: Scale, block: &[u8]) -> Vec<u8> {
     block.repeat(scale.pick(4 * 1024 * 1024, 1024).div_ceil(block.len()))
 }
 
-fn incoming(scale: Scale, hex: bool) -> Work {
+fn incoming(scale: Scale, hex: bool, packet_size: usize) -> Work {
     let (bytes, options) = if hex {
         (binary(scale), StreamOptions { hex_output: true, ..Default::default() })
     } else {
@@ -41,7 +50,7 @@ fn incoming(scale: Scale, hex: bool) -> Work {
     Work::new(move || {
         let (mut stream, error) = Incoming::new(&options);
         assert!(error.is_none());
-        for packet in black_box(&bytes).chunks(8192) {
+        for packet in black_box(&bytes).chunks(packet_size) {
             black_box(stream.feed_timed(packet, || [12, 34, 56, 789]));
         }
     }).throughput(len)

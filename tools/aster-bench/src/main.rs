@@ -1,4 +1,6 @@
 mod runner;
+mod profile;
+mod flow;
 mod vt;
 mod core;
 mod gfx;
@@ -48,35 +50,41 @@ fn benchmarks() -> Vec<Bench> {
 
 fn run(opts: Options) -> Result<(), String> {
     let selected: Vec<_> = benchmarks().into_iter().filter(|b| b.name.contains(&opts.filter)).collect();
-    if selected.is_empty() { return Err(format!("no benchmarks match '{}'", opts.filter)); }
+    let mut cases: Vec<_> = flow::cases().into_iter().filter(|(name, _)| name.contains(&opts.filter)).collect();
+    if selected.is_empty() && cases.is_empty() { return Err(format!("no benchmarks match '{}'", opts.filter)); }
     if opts.list {
         for bench in selected { println!("{}", bench.name); }
+        for (name, _) in cases { println!("{name}"); }
         return Ok(());
     }
     let old = opts.compare.as_ref().map(|path| {
         std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|s| report::parse(&s))
             .map_err(|e| format!("{}: {e}", path.display()))
     }).transpose()?;
-    let mut best: Vec<(&str, Stats, usize)> = Vec::new();
+    let mut best: Vec<(String, Stats, usize)> = Vec::new();
+    let mut profile = profile::Profile::new(Scale::FULL, opts.samples);
     for pass in 0..opts.repeat {
         if opts.repeat > 1 { eprintln!("Pass {}/{}", pass + 1, opts.repeat); }
         for (i, bench) in selected.iter().enumerate() {
             let mut work = (bench.setup)(Scale::FULL);
             let result = work.measure(opts.samples);
             if pass == 0 {
-                best.push((bench.name, result, work.input_bytes));
+                best.push((bench.name.to_owned(), result, work.input_bytes));
             } else {
                 best[i].1 = best[i].1.faster(result);
             }
         }
+        for &(name, run) in &cases { profile.run(name, run); }
+        cases.reverse();
     }
+    best.extend(profile.finish());
     println!("{:<30} {:>14} {:>14} {:>14} {:>12} {:>15} {:>10}", "benchmark", "median ns", "min ns", "p90 ns", "allocs/op", "bytes/op", "MiB/s");
     let mut saved = String::new();
     for (name, stats, size) in best {
         let speed = if size == 0 { "-".into() } else { format!("{:.2}", size as f64 * 1e9 / (1048576.0 * stats.median)) };
-        let change = old.as_ref().map(|map| report::compare(map.get(name), &stats)).unwrap_or_default();
+        let change = old.as_ref().map(|map| report::compare(map.get(&name), &stats)).unwrap_or_default();
         println!("{name:<30} {:>14.2} {:>14.2} {:>14.2} {:>12.3} {:>15.2} {speed:>10}{change}", stats.median, stats.min, stats.p90, stats.allocs, stats.bytes);
-        saved.push_str(&report::line(name, &stats));
+        saved.push_str(&report::line(&name, &stats));
     }
     if let Some(path) = opts.save {
         std::fs::write(&path, saved).map_err(|e| format!("{}: {e}", path.display()))?;

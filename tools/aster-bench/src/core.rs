@@ -101,6 +101,18 @@ struct Scene {
     screens: Vec<(Shared, String)>,
 }
 
+pub fn window(config: Config, wake: aster_core::app::Wake) -> (App, Gfx<Mono>, (u32, u32)) {
+    let profile = Profile::new("local:bench", "Bench", "shell", &[]);
+    let mut app = App::new(config, vec![profile.clone()], true, None, wake);
+    let mut gfx = Gfx::new(Mono, 1024);
+    app.set_viewport(1000, 700, 1.0);
+    app.open_tab(profile);
+    app.on_event(Event::Focus(true));
+    let (w, h) = app.initial_client_size(&mut gfx).unwrap();
+    app.set_viewport(w, h, 1.0);
+    (app, gfx, (w, h))
+}
+
 impl Scene {
     fn new(scale: Scale, kind: Frame) -> Self {
         let mut config = Config::default();
@@ -109,14 +121,7 @@ impl Scene {
         config.window.columns = scale.pick(120, 64) as u16;
         config.window.rows = scale.pick(40, 16) as u16;
         let size = Size::new(config.window.columns.into(), config.window.rows.into());
-        let profile = Profile::new("local:bench", "Bench", "shell", &[]);
-        let mut app = App::new(config, vec![profile.clone()], true, None, Arc::new(|| {}));
-        let mut gfx = Gfx::new(Mono, 1024);
-        app.set_viewport(1000, 700, 1.0);
-        app.open_tab(profile);
-        app.on_event(Event::Focus(true));
-        let (w, h) = app.initial_client_size(&mut gfx).unwrap();
-        app.set_viewport(w, h, 1.0);
+        let (mut app, mut gfx, _) = window(config, Arc::new(|| {}));
         let mut terminals = vec![app.focused_terminal().unwrap()];
         if kind == Frame::Panes {
             for action in [Action::SplitRight, Action::SplitBottom] {
