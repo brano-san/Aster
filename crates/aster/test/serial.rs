@@ -207,3 +207,51 @@ fn queued_serial_commands_cannot_overtake_keys() {
     writer.run(rx, true).unwrap();
     assert_eq!(received.try_iter().collect::<Vec<_>>(), [Input::Data(vec![1]), Input::SetBaud(57600), Input::Data(vec![2]), Input::Break]);
 }
+
+#[test]
+fn manual_disconnect_replaces_terminal_before_prompt() {
+    use aster_core::app::{App, Effect};
+    let mut profile = Profile::new("serial:test", "Test", "", &[]);
+    profile.serial = Some("COM3:19200,8N1".into());
+    let mut app = App::new(Default::default(), vec![], true, None, Arc::new(|| {}));
+    app.set_viewport(1400, 700, 1.0);
+    app.open_tab(profile);
+    app.frame(&mut aster_gfx::text::Gfx::new(crate::handler::Font, 1024), false);
+    let pane = app.take_effects().into_iter().find_map(|e| match e {
+        Effect::Spawn { pane, .. } => Some(pane),
+        _ => None,
+    }).unwrap();
+    let old = app.focused_terminal().unwrap();
+    old.lock().feed(b"previous\r\n\x1b[?1049h\x1b]0;unfinished");
+    prepare_retry_prompt(&mut app, pane);
+    let current = app.terminal(pane).unwrap().clone();
+    assert!(!Arc::ptr_eq(&old, &current));
+    old.lock().feed(b"stale\x07\x1b[6n");
+    app.woken();
+    let output = current.lock().buffer_text();
+    assert!(output.contains("previous"));
+    assert!(output.contains(aster_core::i18n::serial_disconnected()), "{output}");
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+}
+
+#[test]
+fn late_serial_scan_does_not_choose_port() {
+    for late in [true, false] {
+        let mut scans = Scans::default();
+        let key = (1, 7);
+        let old = scans.start(key);
+        let new = scans.start(key);
+        if !late { assert!(!scans.accept(key, old)); }
+        assert!(scans.accept(key, new));
+        assert!(!scans.accept(key, old));
+        assert!(!scans.accept(key, new));
+        let ready = scans.start(key);
+        assert!(scans.accept(key, ready));
+        let moved = scans.start(key);
+        scans.cancel(key);
+        assert!(!scans.accept(key, moved));
+        let closed = scans.start(key);
+        scans.close_window(1);
+        assert!(!scans.accept(key, closed));
+    }
+}

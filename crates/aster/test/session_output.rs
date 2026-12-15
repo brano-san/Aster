@@ -95,3 +95,67 @@ fn display_releases_peak_storage_between_bursts() {
     display.finish();
     assert_eq!(reader.read(&mut block).unwrap(), 0);
 }
+
+#[test]
+fn queued_small_output_coalesces() {
+    let (tx, rx) = unbounded();
+    let mut output = Output::new(rx, None);
+    let expected: Vec<u8> = "λ🦀\x1b[34m".as_bytes().iter().copied().cycle().take(2048).collect();
+    for bytes in expected.chunks(32) { tx.send(bytes.to_vec()).unwrap(); }
+    drop(tx);
+    let mut data = Vec::new();
+    let mut buf = Vec::new();
+    let mut reads = 0;
+    loop {
+        let n = read_block(&mut output, &mut buf).unwrap();
+        if n == 0 { break; }
+        data.extend_from_slice(&buf[..n]);
+        reads += 1;
+    }
+    assert_eq!(data, expected);
+    eprintln!("queued_from=network messages=64 bytes={} deliveries={reads}", data.len());
+    assert_eq!(reads, 1);
+}
+
+#[test]
+fn owned_output_chunks() {
+    let mut total = 0;
+    for size in [32768, 512] {
+        let (tx, rx) = bounded(1);
+        let mut reader = Output::new(rx, None);
+        let mut buffer = vec![0; 64 << 10];
+        let mut copied = 0;
+        for _ in 0..(64 << 20) / size {
+            let bytes = vec![7; size];
+            let original = bytes.as_ptr();
+            tx.send(bytes).unwrap();
+            let n = read_block(&mut reader, &mut buffer).unwrap();
+            assert_eq!(n, size);
+            if buffer.as_ptr() != original { copied += n; }
+        }
+        drop(tx);
+        assert_eq!(read_block(&mut reader, &mut buffer).unwrap(), 0);
+        eprintln!("network_chunk={size} total_bytes=67108864 copied_bytes={copied} idle_bytes={}", buffer.capacity() * std::mem::size_of::<u8>());
+        total += copied;
+    }
+    assert_eq!(total, 0);
+}
+
+#[test]
+fn display_capacity_irregular() {
+    let mut peak = 0;
+    for size in [6000, 8191] {
+        let display = Display::default();
+        let data = vec![3; size];
+        for step in 0..DISPLAY_LIMIT / size {
+            if step % 2 == 0 { display.try_append(&data).unwrap(); }
+            else { assert!(display.stage(data.clone())()); }
+        }
+        let mut pending = display.state.lock().unwrap();
+        let bytes = pending.bytes.capacity() * size_of::<u8>();
+        eprintln!("display_chunk={size} capacity_bytes={bytes}");
+        peak = peak.max(bytes);
+        assert!(pending.bytes.drain(..).all(|b| b == 3));
+    }
+    assert!(peak <= DISPLAY_LIMIT);
+}

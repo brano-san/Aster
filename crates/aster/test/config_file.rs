@@ -1,25 +1,11 @@
 use super::*;
 use std::path::PathBuf;
 
-struct ConfigDir(PathBuf);
+use crate::test_dir::TestDir as ConfigDir;
 
 impl ConfigDir {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("aster-vault-{}-{name}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-
     fn file(&self) -> PathBuf {
-        self.0.join("config.toml")
-    }
-}
-
-impl Drop for ConfigDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(self.file());
-        let _ = fs::remove_file(self.file().with_extension("toml.lock"));
-        let _ = fs::remove_dir(&self.0);
+        self.join("config.toml")
     }
 }
 
@@ -112,7 +98,7 @@ fn atomic_replacement_rechecks_the_staged_source_before_installing_it() {
     let rejected = write_text(&path, "version = 1\n", Some(Some("version = 1\n"))).unwrap_err();
     assert_eq!(rejected.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read_to_string(&path).unwrap(), "version = 42\n");
-    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 }
 
 #[test]
@@ -154,9 +140,9 @@ fn showing_defaults_refreshes_a_separate_file_and_preserves_the_active_config() 
     let path = dir.file();
     let original = "[terminal]\nfont-size = 23";
     fs::write(&path, original).unwrap();
-    let defaults = dir.0.join("defaults.toml");
+    let defaults = dir.join("defaults.toml");
     fs::write(&defaults, "old").unwrap();
-    assert_eq!(write_defaults(&dir.0).unwrap(), defaults);
+    assert_eq!(write_defaults(&dir).unwrap(), defaults);
     assert_eq!(fs::read_to_string(&defaults).unwrap(), Config::defaults_text());
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
     fs::remove_file(defaults).unwrap();
@@ -295,7 +281,7 @@ fn concurrent_settings_save_cannot_overwrite_a_new_encrypted_config() {
 #[test]
 fn included_files_are_read_next_to_the_config_and_change_the_stamp() {
     let dir = ConfigDir::new("include");
-    let shared = dir.0.join("shared.toml");
+    let shared = dir.join("shared.toml");
     fs::write(&shared, "[terminal]\nfont-size = 17\n").unwrap();
     let text = "include = [\"shared.toml\"]\n";
     fs::write(dir.file(), text).unwrap();
@@ -454,4 +440,54 @@ fn independent_profile_insertions_keep_their_neighbors_in_either_order() {
         conflict.profiles[1].name = "two".into();
         assert_eq!(access.save_settings(&path, &mut conflict, "", Some(&saved)).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
     }
+}
+
+#[test]
+fn raw_conflict_after_settings_ack_allows_reload() {
+    for failed in [false, true] {
+        let mut writes = SettingsWrites::default();
+        writes.begin();
+        let form = writes.revision;
+        let read = writes.read_revision;
+        writes.begin_raw();
+        assert_ne!(writes.read_revision, read);
+        assert!(writes.commit(form, failed.then(|| "failed".into())));
+        writes.finish_raw(false);
+        assert_eq!(writes.pending(), failed);
+        assert_eq!(writes.status(None).as_deref(), failed.then_some("failed"));
+        writes.begin_raw();
+        writes.finish_raw(true);
+        assert!(!writes.pending());
+        assert!(!writes.commit(form, Some("stale".into())));
+        assert_eq!(writes.status(None), None);
+    }
+}
+
+#[test]
+fn include_budget_preserves_order() {
+    let dir = ConfigDir::new("include-budget");
+    let path = dir.file();
+    let text = "include = ['a', 'b', 'a']";
+    let mut reads = 0;
+    let files = load_includes(&path, text, |file, _| {
+        reads += 1;
+        Ok(format!("[terminal]\nfont-size = {}\n", if file.ends_with("a") { 17 } else { 18 }))
+    }).unwrap();
+    let config = Config::parse_with(text, files).unwrap();
+    assert_eq!(config.terminal.font_size, 17.0);
+    assert_eq!(config.included.len(), 3);
+    let source = format!("data = '{}'", "x".repeat((1 << 20) - 9));
+    let large = format!("include = [{}]", "'a',".repeat(17));
+    let mut bytes = 0;
+    let result = load_includes(&path, &large, |_, _| {
+        bytes += source.len() * std::mem::size_of::<u8>();
+        Ok(source.clone())
+    });
+    let retained = result.as_ref().map_or(0, |files| files.iter().map(|file| file.table["data"].as_str().unwrap().len()).sum::<usize>());
+    eprintln!("include_reads={reads} source_bytes={bytes} returned_string_bytes={retained}");
+    assert_eq!(reads, 2);
+    assert_eq!(bytes, 1 << 20);
+    assert!(result.is_err());
+    let many = format!("include = [{}]", "'a',".repeat(1024));
+    assert!(load_includes(&path, &many, |_, _| panic!()).is_err());
 }

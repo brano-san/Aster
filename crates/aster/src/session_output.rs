@@ -13,6 +13,15 @@ impl Output {
     }
 }
 
+pub fn read_block(reader: &mut dyn aster_platform::OutputReader, buffer: &mut Vec<u8>) -> io::Result<usize> {
+    if let Some(output) = (reader as &mut dyn std::any::Any).downcast_mut::<Output>() {
+        let n = output.cursor.batch(buffer, || output.rx.recv().ok(), || output.rx.try_recv().ok());
+        if n == 0 { output.drained = None; }
+        return Ok(n);
+    }
+    aster_platform::host::read_output(reader, buffer)
+}
+
 impl Read for Output {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let n = self.cursor.read(out, || self.rx.recv().ok());
@@ -42,22 +51,29 @@ pub struct Display {
 
 impl Display {
     pub fn stage(&self, bytes: Vec<u8>) -> impl FnOnce() -> bool + '_ {
-        let ticket = {
-            let mut state = self.state.lock().unwrap();
-            if state.finished || state.aborted { None } else {
-                let ticket = state.issued;
-                state.issued = ticket.wrapping_add(1);
-                Some(ticket)
-            }
-        };
-        move || ticket.is_some_and(|ticket| self.publish(ticket, &bytes))
+        let ticket = self.ticket();
+        move || ticket.is_some_and(|ticket| self.publish(ticket, std::iter::once(bytes.as_slice())))
     }
 
-    fn publish(&self, ticket: u64, mut bytes: &[u8]) -> bool {
+    pub fn stage_echo(&self, echo: aster_proto::stream::Echo) -> impl FnOnce() -> bool + '_ {
+        let ticket = self.ticket();
+        move || ticket.is_some_and(|ticket| self.publish(ticket, echo.segments()))
+    }
+
+    fn ticket(&self) -> Option<u64> {
         let mut state = self.state.lock().unwrap();
+        if state.finished || state.aborted { return None; }
+        let ticket = state.issued;
+        state.issued = ticket.wrapping_add(1);
+        Some(ticket)
+    }
+
+    fn publish<'a>(&self, ticket: u64, mut segments: impl Iterator<Item = &'a [u8]>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let mut bytes = segments.next().unwrap_or_default();
         loop {
             if state.aborted { return false; }
-            if state.turn != ticket || state.bytes.len() == DISPLAY_LIMIT {
+            if state.turn != ticket || !bytes.is_empty() && state.bytes.len() == DISPLAY_LIMIT {
                 if state.stopping {
                     state.aborted = true;
                     self.writable.notify_all();
@@ -67,15 +83,17 @@ impl Display {
                 state = self.writable.wait(state).unwrap();
                 continue;
             }
-            let n = bytes.len().min(DISPLAY_LIMIT - state.bytes.len());
-            state.bytes.extend(&bytes[..n]);
-            self.readable.notify_one();
-            bytes = &bytes[n..];
             if bytes.is_empty() {
                 state.turn = ticket.wrapping_add(1);
                 self.writable.notify_all();
+                if state.finished { self.readable.notify_one(); }
                 return true;
             }
+            let n = bytes.len().min(DISPLAY_LIMIT - state.bytes.len());
+            let empty = state.bytes.is_empty();
+            aster_platform::chunk_reader::append_bounded(&mut state.bytes, &bytes[..n], DISPLAY_LIMIT);
+            if empty || state.bytes.len() == DISPLAY_LIMIT { self.readable.notify_one(); }
+            bytes = if n == bytes.len() { segments.next().unwrap_or_default() } else { &bytes[n..] };
         }
     }
 
@@ -85,7 +103,7 @@ impl Display {
         if state.turn != state.issued || bytes.len() > DISPLAY_LIMIT - state.bytes.len() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        state.bytes.extend(bytes);
+        aster_platform::chunk_reader::append_bounded(&mut state.bytes, bytes, DISPLAY_LIMIT);
         self.readable.notify_one();
         Ok(())
     }

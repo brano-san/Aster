@@ -99,6 +99,7 @@ struct Snapshot {
 #[derive(Default)]
 struct State {
     windows: BTreeMap<WindowId, Snapshot>,
+    documents: Mutex<HashMap<(WindowId, NodeId), Arc<text::Indexed>>>,
     announcements: HashMap<WindowId, Option<u64>>,
     parent: Option<ObjectRef>,
 }
@@ -387,6 +388,7 @@ async fn publish(
     let (old, exists, root_index) = {
         let mut state = service.state.write().unwrap();
         let root_index = state.windows.range(..window).count();
+        state.documents.get_mut().unwrap().retain(|&(id, _), _| id != window);
         let old = match snapshot {
             Some(snapshot) => state.windows.insert(window, snapshot),
             None => state.windows.remove(&window),

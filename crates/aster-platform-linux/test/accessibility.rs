@@ -23,9 +23,10 @@ fn text_offsets_count_unicode_scalars_and_follow_wrapped_lines() {
             },
         ],
     };
-    assert_eq!(text_slice(&text.value, 1, 4), "界e\u{301}");
-    assert_eq!(text_slice(&text.value, 5, -1), "next");
-    assert_eq!(text_slice(&text.value, 15, -1), "");
+    let text = super::text::Indexed::new(text.into());
+    assert_eq!(text_slice(&text, 1, 4), "界e\u{301}");
+    assert_eq!(text_slice(&text, 5, -1), "next");
+    assert_eq!(text_slice(&text, 15, -1), "");
     assert_eq!(string_at(&text, 3, 0), ("\u{301}".into(), 3, 4));
     assert_eq!(string_at(&text, 4, 3), ("a界e\u{301}\n".into(), 0, 5));
     assert_eq!(string_at(&text, 5, 3), ("next".into(), 5, 9));
@@ -61,4 +62,15 @@ fn child_index_preserves_sibling_order_across_nested_groups() {
         ..Tree::default()
     };
     assert_eq!(child_index(&tree), HashMap::from([(ROOT, vec![4, 2]), (4, vec![3])]));
+}
+
+#[test]
+fn cached_text_boundaries_respect_offsets_and_document_identity() {
+    let a = super::text::Indexed::new(Text { value: "界 word".into(), ..Text::default() }.into());
+    let b = super::text::Indexed::new(Text { value: "abc".into(), ..Text::default() }.into());
+    for _ in 0..2 {
+        assert_eq!(string_at(&a, 3, 1), ("word".into(), 2, 6));
+        assert_eq!(super::text::legacy(&a, 3, 1, 0), ("word".into(), 2, 6));
+        assert_eq!(super::text::legacy(&b, 1, 1, 0), ("abc".into(), 0, 3));
+    }
 }

@@ -98,43 +98,19 @@ impl ITextProvider2_Impl for Provider_Impl {
     }
 }
 
-const STRIDE: usize = 64;
-
-pub(super) struct Index {
-    len: usize,
-    pub(super) bytes: Box<[usize]>,
-}
-
-impl Index {
-    fn new(text: &str) -> Self {
-        if text.is_ascii() { return Self { len: text.len(), bytes: Box::default() }; }
-        let mut bytes = Vec::new();
-        let mut len = 0usize;
-        for (byte, _) in text.char_indices() {
-            if len.is_multiple_of(STRIDE) { bytes.push(byte); }
-            len += 1;
-        }
-        Self { len, bytes: bytes.into_boxed_slice() }
-    }
-
-    fn byte(&self, text: &str, position: usize) -> usize {
-        if self.bytes.is_empty() { return position; }
-        if position == self.len { return text.len(); }
-        let base = self.bytes[position / STRIDE];
-        base + text[base..].char_indices().nth(position % STRIDE).expect("document position").0
-    }
-}
+use aster_platform::text_index::Index;
 
 pub(super) struct Document {
     id: NodeId,
     tree: Arc<Tree>,
     index: std::sync::OnceLock<Index>,
+    units: [std::sync::OnceLock<Arc<Vec<usize>>>; 4],
 }
 
 impl Document {
     fn new(id: NodeId, tree: Arc<Tree>) -> Result<Arc<Self>> {
         tree.node(id).and_then(|node| node.text.as_ref()).ok_or_else(unavailable)?;
-        Ok(Arc::new(Self { id, tree, index: std::sync::OnceLock::new() }))
+        Ok(Arc::new(Self { id, tree, index: std::sync::OnceLock::new(), units: Default::default() }))
     }
 
     fn text(&self) -> &Text {
@@ -217,8 +193,20 @@ impl Document {
 
     pub(super) fn boundaries(&self, unit: TextUnit) -> Result<Boundaries> {
         let text = self.text();
-        let mut offsets = match unit {
+        let slot = match unit {
             TextUnit_Character => return Ok(Boundaries::Characters(self.len())),
+            TextUnit_Format | TextUnit_Word => 0,
+            TextUnit_Line if !text.lines.is_empty() => 1,
+            TextUnit_Line | TextUnit_Paragraph => 2,
+            TextUnit_Page | TextUnit_Document => 3,
+            _ => return Err(E_INVALIDARG.into()),
+        };
+        Ok(Boundaries::Offsets(self.units[slot].get_or_init(|| Arc::new(self.offsets(unit))).clone()))
+    }
+
+    fn offsets(&self, unit: TextUnit) -> Vec<usize> {
+        let text = self.text();
+        let mut offsets = match unit {
             TextUnit_Format | TextUnit_Word => {
                 let mut previous = ' ';
                 text.value
@@ -244,14 +232,13 @@ impl Document {
                 .enumerate()
                 .filter_map(|(index, ch)| (ch == '\n').then_some(index + 1))
                 .collect(),
-            TextUnit_Page | TextUnit_Document => Vec::new(),
-            _ => return Err(E_INVALIDARG.into()),
+            _ => Vec::new(),
         };
         offsets.push(0);
         offsets.push(self.len());
         offsets.sort_unstable();
         offsets.dedup();
-        Ok(Boundaries::Offsets(offsets))
+        offsets
     }
 }
 
@@ -334,7 +321,7 @@ fn set_endpoint(
 
 pub(super) enum Boundaries {
     Characters(usize),
-    Offsets(Vec<usize>),
+    Offsets(Arc<Vec<usize>>),
 }
 
 impl Boundaries {

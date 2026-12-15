@@ -168,6 +168,9 @@ pub struct Secrets {
     pending: Arc<std::sync::Mutex<std::sync::Weak<SettingsSlot>>>,
 }
 
+const SYSTEM_QUEUE: usize = 64;
+const CONFIG_RESERVE: usize = 8;
+
 pub struct VaultWorker {
     tx: Sender<Request>,
     thread: Option<JoinHandle<()>>,
@@ -202,6 +205,8 @@ impl Secrets {
     fn send(&self, request: Request) -> Option<Request> {
         let mut pending = self.pending.lock().unwrap();
         *pending = Default::default();
+        let limit = if matches!(request, Request::SyncConfig(_)) { SYSTEM_QUEUE + CONFIG_RESERVE } else { SYSTEM_QUEUE };
+        if self.tx.len() >= limit { return Some(request); }
         self.tx.send(request).err().map(|failed| failed.0)
     }
 
@@ -214,6 +219,7 @@ impl Secrets {
                 return true;
             }
         }
+        if self.tx.len() >= SYSTEM_QUEUE + CONFIG_RESERVE { return false; }
         let slot = Arc::new(SettingsSlot::new(Some(Box::new(save))));
         *pending = Arc::downgrade(&slot);
         self.tx.send(Request::SyncConfig(Box::new(move |sealed| {
@@ -342,7 +348,9 @@ impl Store {
                     Err(_) => break,
                 },
             };
-            let _ = self.check_expiry();
+            let now = Instant::now();
+            let expiry = self.check_expiry().and_then(|remaining| now.checked_add(remaining));
+            crate::config_file::limit_lock_wait(expiry);
             match request {
                 Request::Vault(command, done) => {
                     let result = self.command(command);
@@ -376,6 +384,7 @@ impl Store {
                 Request::Shutdown => break,
             }
         }
+        crate::config_file::limit_lock_wait(None);
     }
 
     fn check_expiry(&mut self) -> Option<Duration> {
@@ -742,14 +751,8 @@ fn read_ssh_identity(path: &Path) -> Option<(String, Sensitive)> {
 
 fn export_secret(path: &str, value: &str) -> io::Result<()> {
     use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
+    use aster_platform::Platform;
+    let mut file = crate::Native::create_private_file(Path::new(path))?;
     let result = file.write_all(value.as_bytes()).and_then(|()| file.sync_all());
     drop(file);
     if result.is_err() {

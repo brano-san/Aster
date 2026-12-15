@@ -15,6 +15,7 @@ pub struct ConfigAccess {
 #[derive(Default)]
 pub struct SettingsWrites {
     pub revision: u64,
+    pub read_revision: u64,
     error: Option<String>,
     batch: Option<SettingsBatch>,
 }
@@ -35,7 +36,19 @@ impl SettingsBatch {
 impl SettingsWrites {
     pub fn begin(&mut self) -> SettingsBatch {
         self.revision += 1;
+        self.read_revision += 1;
         self.batch.get_or_insert_with(Default::default).clone()
+    }
+
+    pub fn begin_raw(&mut self) { self.read_revision += 1; }
+
+    pub fn finish_raw(&mut self, saved: bool) {
+        self.read_revision += 1;
+        if saved {
+            self.revision += 1;
+            self.batch = None;
+            self.error = None;
+        }
     }
 
     pub fn pending(&self) -> bool { self.batch.is_some() }
@@ -52,7 +65,18 @@ impl SettingsWrites {
     }
 }
 
+thread_local! {
+    static LOCK_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn limit_lock_wait(deadline: Option<std::time::Instant>) {
+    LOCK_DEADLINE.set(deadline);
+}
+
 fn lock_config(path: &Path) -> io::Result<fs::File> {
+    use std::time::{Duration, Instant};
+    let limit = Instant::now() + Duration::from_secs(1);
+    let deadline = LOCK_DEADLINE.get().map_or(limit, |expiry| expiry.min(limit));
     let target = match path.canonicalize() {
         Ok(target) => target,
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_owned(),
@@ -60,10 +84,15 @@ fn lock_config(path: &Path) -> io::Result<fs::File> {
     };
     let path = target.with_extension("toml.lock");
     #[cfg(windows)]
-    use aster_platform_windows::config_lock::lock;
+    use aster_platform_windows::config_lock::try_lock;
     #[cfg(target_os = "linux")]
-    use aster_platform_linux::config_lock::lock;
-    lock(&path)
+    use aster_platform_linux::config_lock::try_lock;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+        if let Some(lock) = try_lock(&path)? { return Ok(lock); }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
 }
 
 pub fn read_initial(path: &Path) -> io::Result<(String, bool)> {
@@ -96,10 +125,36 @@ pub fn include_paths(path: &Path, text: &str) -> Vec<(String, std::path::PathBuf
 }
 
 pub fn read_includes(path: &Path, text: &str) -> Result<Vec<aster_core::config::IncludedFile>, String> {
-    include_paths(path, text).into_iter().map(|(name, full)| {
-        let source = fs::read_to_string(&full).map_err(|error| format!("{name}: {error}"))?;
-        aster_core::config::IncludedFile::parse(&name, &source)
-    }).collect()
+    use std::io::Read;
+    load_includes(path, text, |file, limit| {
+        let mut source = String::new();
+        fs::File::open(file)?.take(limit as u64).read_to_string(&mut source)?;
+        Ok(source)
+    })
+}
+
+fn load_includes(path: &Path, text: &str, mut read: impl FnMut(&Path, usize) -> io::Result<String>) -> Result<Vec<aster_core::config::IncludedFile>, String> {
+    const MAX_COUNT: usize = 256;
+    let paths = include_paths(path, text);
+    if paths.len() > MAX_COUNT { return Err(format!("include: {} > {MAX_COUNT}", paths.len())); }
+    let mut remaining: usize = 16 << 20;
+    let mut cache = std::collections::HashMap::<PathBuf, (usize, usize)>::new();
+    let mut files = Vec::<aster_core::config::IncludedFile>::with_capacity(paths.len());
+    for (name, full) in paths {
+        let over = || format!("include · {name}: {}", aster_core::i18n::tf("File exceeds {limit} MiB", &[("limit", "16")]));
+        if let Some(&(index, size)) = cache.get(&full) {
+            remaining = remaining.checked_sub(size).ok_or_else(over)?;
+            let mut file = files[index].clone();
+            file.name = name;
+            files.push(file);
+        } else {
+            let source = read(&full, remaining + 1).map_err(|error| format!("{name}: {error}"))?;
+            remaining = remaining.checked_sub(source.len()).ok_or_else(over)?;
+            cache.insert(full, (files.len(), source.len()));
+            files.push(aster_core::config::IncludedFile::parse(&name, &source)?);
+        }
+    }
+    Ok(files)
 }
 
 pub fn parse_at(path: &Path, text: &str) -> Result<Config, String> {

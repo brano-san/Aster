@@ -1,38 +1,21 @@
 use aster_core::git_diff::{Change, DiffError, Job, ResultData, Target};
 use aster_platform::Platform;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-
-const LIMIT: usize = 8 * 1024 * 1024;
 
 fn git<P: Platform>(cwd: &Path, args: &[&str], paths: &[&Path], diff_exit: bool) -> Result<Vec<u8>, DiffError> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(cwd).args(["--literal-pathspecs", "--no-pager"]).args(args).args(paths)
-        .env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = P::spawn_extension(&mut cmd)?;
-    let stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    std::thread::scope(|scope| {
-        let err = scope.spawn(move || {
-            let mut message = Vec::new();
-            (&mut stderr).take(8192).read_to_end(&mut message)?;
-            io::copy(&mut stderr, &mut io::sink())?;
-            Ok::<_, io::Error>(message)
-        });
-        let mut bytes = vec![];
-        let read = stdout.take((LIMIT + 1) as u64).read_to_end(&mut bytes);
-        if bytes.len() > LIMIT || read.is_err() { let _ = child.kill(); }
-        let status = child.wait()?;
-        let error = err.join().map_err(|_| DiffError::Stderr)??;
-        read?;
-        if bytes.len() > LIMIT { return Err(DiffError::Limit); }
-        if !status.success() && !(diff_exit && status.code() == Some(1)) {
-            let message = String::from_utf8_lossy(&error);
-            return Err(DiffError::Exit(status.code(), message.trim().into()));
-        }
-        Ok(bytes)
-    })
+        .env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null());
+    let output = crate::command_output::run::<P>(cmd).map_err(|error| {
+        if error.kind() == io::ErrorKind::FileTooLarge { DiffError::Limit } else { error.into() }
+    })?;
+    if !output.status.success() && !(diff_exit && output.status.code() == Some(1)) {
+        let message = String::from_utf8_lossy(&output.stderr);
+        return Err(DiffError::Exit(output.status.code(), message.trim().into()));
+    }
+    Ok(output.stdout)
 }
 
 fn relative(bytes: &[u8]) -> Result<PathBuf, DiffError> {
@@ -93,7 +76,9 @@ fn read<P: Platform>(job: Job) -> Result<ResultData, DiffError> {
     }
 }
 
-pub fn run<P: Platform>(job: Job) -> Result<ResultData, DiffError> { read::<P>(job) }
+pub fn run<P: Platform>(job: Job, closed: impl Fn() -> bool + 'static) -> Result<ResultData, DiffError> {
+    crate::command_output::within(std::time::Duration::from_secs(120), closed, || read::<P>(job))
+}
 
 #[cfg(test)]
 #[path = "../test/git_diff.rs"]

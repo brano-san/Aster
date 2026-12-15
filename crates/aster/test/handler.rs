@@ -283,7 +283,7 @@ fn retry_timer_requests_a_real_frame_and_spawns_the_pending_pane_once() {
 fn connection_survives_backlog_and_is_consumed_once_by_the_current_launch() {
     let (tx, rx) = unbounded();
     let events = StoreEvents { tx, waker: TestWake };
-    for _ in 0..128 { events.post(StoreEvent::SerialPorts(1, 2, Vec::new())); }
+    for _ in 0..128 { events.post(StoreEvent::SerialPorts(1, 2, 1, Ok(Vec::new()))); }
     let notice = crate::session::ConnectionNotice::default();
     let callback = notice.clone();
     let mut owners = HashMap::from([(1, notice)]);
@@ -300,4 +300,104 @@ fn connection_survives_backlog_and_is_consumed_once_by_the_current_launch() {
     callback.connected();
     assert!(matches!(rx.try_recv(), Ok(StoreEvent::StreamConnected(2, 2))));
     assert!(!owners[&3].take());
+}
+
+#[test]
+fn window_close_probes_all_pids_once() {
+    let (wake, ready) = unbounded();
+    let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "shell", &[])], true, None, Arc::new(move || wake.send(()).unwrap()));
+    for _ in 0..33 { app.open_default_tab(); }
+    for (i, pane) in app.cli_panes().iter().enumerate() { app.set_pane_pid(pane.id, (i % 32 + 1) as u32); }
+    let (tx, rx) = unbounded();
+    install_close_probe(&mut app, Arc::new(move |pids| {
+        tx.send(pids.to_vec()).unwrap();
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }));
+    ready.try_iter().for_each(drop);
+    app.on_event(Event::CloseRequested);
+    ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    app.woken();
+    let calls = rx.try_iter().collect::<Vec<_>>();
+    eprintln!("process_snapshots={}", calls.len());
+    assert_eq!(calls, vec![(1..=32).collect::<Vec<_>>()]);
+    assert!(app.close_confirm().is_some());
+    assert_eq!(app.tab_count(), 33);
+}
+
+#[test]
+fn cli_send_before_first_frame_has_one_outcome() {
+    for len in [1, 65537] {
+        let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "shell", &[])], true, None, Arc::new(|| {}));
+        app.set_viewport(1000, 700, 1.0);
+        app.open_default_tab();
+        let pane = app.cli_focused_id().unwrap();
+        app.take_effects();
+        let result = cli_input(&mut app, pane, "x".repeat(len), false);
+        app.frame(&mut Gfx::new(Font, 1024), false);
+        let write = |e: &Effect| matches!(e, Effect::Write { .. } | Effect::StreamPaste { .. });
+        assert!(!app.take_effects().iter().any(write));
+        assert!(result.is_err());
+        let effects = cli_input(&mut app, pane, "x".repeat(len), true).unwrap();
+        assert_eq!(effects.iter().filter(|e| write(e)).count(), 1);
+    }
+}
+
+#[test]
+fn idle_probe_targets_origin() {
+    #[derive(Clone, Default)]
+    struct Sink(Arc<aster_platform::window_wake::Targets>);
+    impl Waker for Sink {
+        fn wake(&self) { self.0.request(None); }
+        fn wake_window(&self, id: WindowId) { self.0.request(Some(id)); }
+        fn wake_effects(&self, id: WindowId) { self.0.effects(id); }
+    }
+    let (tx, rx) = unbounded();
+    let events = StoreEvents { tx, waker: Sink::default() };
+    let (mut full, mut effects) = (0, 0);
+    for id in 0..30 {
+        events.post(StoreEvent::ForegroundChildren(3, vec![(id, 1, None)]));
+        let StoreEvent::ForegroundChildren(3, _) = rx.try_recv().unwrap() else { panic!() };
+        events.waker.0.take().dispatch_with(0..8, |id| *id, |id, normal| {
+            if normal { full += 1; } else { assert_eq!(id, 3); effects += 1; }
+        });
+    }
+    eprintln!("probe_windows=8 replies=30 full_wakes={full} effect_wakes={effects}");
+    assert_eq!((full, effects), (0, 30));
+}
+
+#[test]
+fn cwd_wake_steady() {
+    let open = |private| {
+        let mut profile = Profile::new("local:a", "Shell", "shell", &[]);
+        profile.private = private;
+        let mut app = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
+        app.open_default_tab();
+        app
+    };
+    let app = open(false);
+    let cwd = format!("C:/{}", "x".repeat(117));
+    let terminal = app.focused_terminal().unwrap();
+    terminal.lock().set_cwd(Some(cwd.clone()));
+    let mut folders = vec![cwd.clone()];
+    let mut copies = 0;
+    for _ in 0..10_000 {
+        if let Some(candidate) = folder_candidate(&app, &folders) {
+            assert!(!aster_core::jump_list::remember_folder(&mut folders, &candidate));
+            copies += 1;
+        }
+    }
+    eprintln!("cwd_wakes=10000 folder_copies={copies} copied_bytes={}", copies * cwd.len());
+    assert_eq!(copies, 0);
+    folders.clear();
+    assert_eq!(folder_candidate(&app, &folders), Some(cwd.clone()));
+    folders.push(cwd.clone());
+    terminal.lock().set_cwd(Some(cwd.to_ascii_uppercase().replace('/', "\\")));
+    if let Some(candidate) = folder_candidate(&app, &folders) {
+        assert!(!aster_core::jump_list::remember_folder(&mut folders, &candidate));
+    }
+    let private = open(true);
+    private.focused_terminal().unwrap().lock().set_cwd(Some("C:/private".into()));
+    assert_eq!(folder_candidate(&private, &folders), None);
+    terminal.lock().set_cwd(Some("C:/next".into()));
+    assert_eq!(folder_candidate(&app, &folders).as_deref(), Some("C:/next"));
 }

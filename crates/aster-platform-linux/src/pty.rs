@@ -240,7 +240,13 @@ pub(crate) fn adopt(master: File,pid: u32,startup: &str) -> std::io::Result<Spaw
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let parent = stat.rsplit_once(')').and_then(|(_,s)| s.split_ascii_whitespace().nth(1)).and_then(|s| s.parse::<u32>().ok());
     if parent != Some(std::process::id()) { return Err(bad()); }
-    let setup = crate::shells::ShellStartup::recover(startup)?.map(Arc::new);
+    let setup = match crate::shells::ShellStartup::recover(startup) {
+        Ok(value) => value.map(Arc::new),
+        Err(error) => {
+            tracing::warn!(pid, %error, "could not recover shell startup files");
+            None
+        }
+    };
     Ok(attach(master.into(),pid as i32,setup))
 }
 

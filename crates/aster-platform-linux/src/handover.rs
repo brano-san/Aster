@@ -78,6 +78,12 @@ fn adopted<T>(id: u64, result: io::Result<T>) -> Option<T> {
     }
 }
 
+pub fn restore_inherited(endpoint: &str, fd: RawFd) -> io::Result<Restored> {
+    let transfer = restore(endpoint, fd)?;
+    unsafe { libc::close(fd); }
+    Ok(transfer)
+}
+
 pub fn restore(endpoint: &str, fd: RawFd) -> io::Result<Restored> {
     if fd < 3 || endpoint != crate::pty_host::endpoint()? { return Err(bad()); }
     let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
@@ -162,7 +168,7 @@ fn check_version(exe: &Path) -> io::Result<()> {
     }
 }
 
-fn replace(exe: &Path,listener: &dyn Listener,endpoint: &str,bundle: Bundle,masters: Vec<File>) -> io::Result<()> {
+fn transfer_socket(listener: &dyn Listener, bundle: Bundle, masters: Vec<File>) -> io::Result<UnixDatagram> {
     let memfd = unsafe { libc::memfd_create(c"aster-host-transfer".as_ptr(),libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if memfd < 0 { return Err(io::Error::last_os_error()); }
     let mut metadata = unsafe { File::from_raw_fd(memfd) };
@@ -174,6 +180,11 @@ fn replace(exe: &Path,listener: &dyn Listener,endpoint: &str,bundle: Bundle,mast
     fds.extend(masters);
     let (send,recv) = UnixDatagram::pair()?;
     send_files(&send,&fds)?;
+    Ok(recv)
+}
+
+fn replace(exe: &Path,listener: &dyn Listener,endpoint: &str,bundle: Bundle,masters: Vec<File>) -> io::Result<()> {
+    let recv = transfer_socket(listener, bundle, masters)?;
     let fd = recv.as_raw_fd();
     let mut command = crate::child_env::command(exe);
     command.arg("--pty-host").arg(endpoint).arg("--handover").arg(fd.to_string());

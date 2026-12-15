@@ -45,11 +45,12 @@ pub(crate) fn startup(req: &SpawnRequest, args: &mut Vec<String>, env: &mut Vec<
         return None;
     }
     let fish = shell == "fish";
-    if fish {
+    let plan = if fish {
         aster_platform::shell_hooks::interactive_fish_args(args, "")?;
-    } else if !args.iter().all(|arg| matches!(arg.as_str(), "-i" | "-l" | "-il" | "-li" | "--login")) {
-        return None;
-    }
+        None
+    } else {
+        Some(aster_platform::shell_hooks::startup_plan(args, || false)?)
+    };
     let (file, script) = match shell {
         "bash" => ("bashrc", aster_platform::BASH_MARKS),
         "zsh" => (".zshenv", aster_platform::ZSH_MARKS),
@@ -72,14 +73,13 @@ pub(crate) fn startup(req: &SpawnRequest, args: &mut Vec<String>, env: &mut Vec<
         *args = aster_platform::shell_hooks::interactive_fish_args(args, startup.file.to_str()?)?;
     } else if shell == "bash" {
         let path = startup.file.to_str()?.to_owned();
-        let login = args.iter().any(|arg| arg != "-i");
-        if login {
+        if plan == Some(aster_platform::shell_hooks::StartupPlan::Login) {
             let previous = env.iter().find_map(|entry| entry.as_bytes().strip_prefix(b"PROMPT_COMMAND=")).map(<[u8]>::to_vec);
             set_env(env, b"ASTER_BASH_RC", path.as_bytes());
             set_env(env, b"ASTER_BASH_PREVIOUS_PROMPT", previous.as_deref().unwrap_or_default());
             set_env(env, b"PROMPT_COMMAND", aster_platform::BASH_LOGIN_BRIDGE.as_bytes());
         } else {
-            *args = vec!["--rcfile".into(), path, "-i".into()];
+            *args = aster_platform::shell_hooks::startup_file_args(path);
         }
     } else {
         let previous = env.iter().find_map(|entry| entry.as_bytes().strip_prefix(b"ZDOTDIR=")).map(<[u8]>::to_vec);

@@ -1,3 +1,4 @@
+use aster_platform::http::check_response;
 use aster_platform::PlatformError;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::process::Stdio;
@@ -17,11 +18,11 @@ fn curl() -> std::process::Command {
     cmd
 }
 
-fn start_curl(url: &str) -> Result<std::process::Child, PlatformError> {
+fn start_curl(url: &str, headers: std::io::PipeWriter) -> Result<std::process::Child, PlatformError> {
     curl().args(["-fsSL", "--suppress-connect-headers", "-D", "/dev/stderr", "--", url])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(headers)
         .spawn()
         .map_err(|e| match e.kind() {
             ErrorKind::NotFound => failed("curl is not installed; install it to download updates"),
@@ -54,47 +55,57 @@ fn read_lengths(headers: impl Read, length: &AtomicU64) -> std::io::Result<(Opti
     Ok((status, total))
 }
 
-fn check_response(status: Option<u16>) -> Result<(), PlatformError> {
-    if let Some(code @ 400..=599) = status {
-        return Err(PlatformError::new(i64::from(code), format!("HTTP {code}")));
-    }
-    Ok(())
-}
 
 pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError> {
     if !url.starts_with("https://") {
         return Err(failed("only https addresses are downloaded"));
     }
     let mut download = aster_platform::http::Download::begin(out, progress, None)?;
-    let mut child = start_curl(url)?;
-    let (Some(mut body), Some(headers)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(failed("no download output"));
-    };
+    use std::os::fd::AsRawFd;
     let length = Arc::new(AtomicU64::new(0));
     let seen = length.clone();
-    let reader = std::thread::Builder::new().name("aster-download-headers".into()).spawn(move || read_lengths(headers, &seen)).map_err(|error| {
+    let (headers, writer) = std::io::pipe().map_err(failed)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _reader = crate::child_pipe::open(headers).map_err(failed)?.spawn(move |headers| {
+        let _ = tx.send(read_lengths(headers, &seen));
+    }).map_err(failed)?;
+    let mut child = start_curl(url, writer)?;
+    let started = Instant::now();
+    let deadline = || if started.elapsed() > Duration::from_secs(900) { Err(failed("download timed out")) } else { Ok(()) };
+    let outcome = (|| {
+        let mut body = child.stdout.take().ok_or_else(|| failed("no download output"))?;
+        let mut fd = libc::pollfd { fd: body.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            deadline()?;
+            let ready = unsafe { libc::poll(&mut fd, 1, 100) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == ErrorKind::Interrupted { continue; }
+                return Err(failed(error));
+            }
+            if ready == 0 { download.checkpoint(None)?; continue; }
+            let n = match body.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(failed(e)),
+            };
+            let total = Some(length.load(Ordering::Acquire)).filter(|&t| t > 0);
+            download.chunk(&buf[..n], total)?;
+        }
+        let response = download.wait(&rx, deadline)?.map_err(failed)?;
+        loop {
+            if let Some(status) = child.try_wait().map_err(failed)? { return Ok((status, response)); }
+            deadline()?;
+            download.checkpoint(None)?;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })();
+    let (status, (code, total)) = outcome.inspect_err(|_| {
         let _ = child.kill();
         let _ = child.wait();
-        failed(error)
     })?;
-    let mut buf = vec![0u8; CHUNK];
-    let outcome = loop {
-        let n = match body.read(&mut buf) {
-            Ok(0) => break Ok(()),
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => break Err(failed(e)),
-        };
-        let total = Some(length.load(Ordering::Acquire)).filter(|&t| t > 0);
-        if let Err(e) = download.chunk(&buf[..n], total) { break Err(e); }
-    };
-    if outcome.is_err() { let _ = child.kill(); }
-    let status = child.wait().map_err(failed)?;
-    let response = reader.join().map_err(|_| failed("cannot read response headers"))?;
-    outcome?;
-    let (code, total) = response.map_err(failed)?;
     check_response(code)?;
     if !status.success() {
         return Err(PlatformError::new(status.code().unwrap_or(-1).into(), format!("download failed ({status})")));

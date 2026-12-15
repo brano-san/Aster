@@ -59,9 +59,68 @@ fn a_missing_upgrade_binary_uses_the_error_backoff() {
 fn rejected_transfer_does_not_consume_a_live_socket() {
     let (sender, receiver) = UnixDatagram::pair().unwrap();
     let fd = receiver.as_raw_fd();
-    assert!(restore(&crate::pty_host::endpoint().unwrap(), fd).is_err());
+    assert!(restore_inherited(&crate::pty_host::endpoint().unwrap(), fd).is_err());
     let alive = unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0;
     if !alive { std::mem::forget(receiver); }
     assert!(alive);
     sender.send(b"x").unwrap();
+}
+
+#[test]
+fn invalid_startup_metadata_does_not_orphan_adopted_child() {
+    let mut shells = Vec::new();
+    for (code, startup) in [(17, "/invalid/startup"), (23, "")] {
+        let request = aster_platform::SpawnRequest {
+            command: "/bin/sh".into(), args: vec!["-c".into(), format!("read answer; exit {code}")],
+            cols: 80, rows: 24, ..Default::default()
+        };
+        let original = crate::pty::spawn(&request).unwrap();
+        let pid = original.pty.pid();
+        let master = original.pty.handover_master().unwrap();
+        drop(original);
+        let mut shell = crate::pty::adopt(master, pid, startup).unwrap();
+        assert!(shell.pty.handover_startup().is_none());
+        shell.writer.write_all(b"done\n").unwrap();
+        shells.push((pid, code, shell));
+    }
+    for (pid, code, shell) in shells {
+        assert_eq!((shell.wait)(), Some(code));
+        assert_eq!(unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    }
+}
+
+#[test]
+fn successful_handover_releases_inherited_socket() {
+    use std::os::unix::fs::DirBuilderExt;
+    let exe = std::env::current_exe().unwrap();
+    let test = "handover::tests::successful_handover_releases_inherited_socket";
+    let mut command = std::process::Command::new(exe);
+    command.args(["--exact", test]);
+    let Ok(stage) = std::env::var("ASTER_TEST_TRANSFER_STAGE") else {
+        let dir = std::env::temp_dir().join(format!("aster-fd-test-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let result = command.env("XDG_RUNTIME_DIR", &dir).env("ASTER_TEST_TRANSFER_STAGE", "start").status().unwrap();
+        std::fs::remove_file(dir.join("aster/pty.lock")).unwrap();
+        std::fs::remove_dir(dir.join("aster")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(result.success());
+        return;
+    };
+    let endpoint = crate::pty_host::endpoint().unwrap();
+    if stage == "start" {
+        let listener = crate::pty_host::listen(&endpoint).unwrap();
+        let bundle = Bundle { next: 1, token: "a".repeat(64), sessions: Vec::new() };
+        let socket = transfer_socket(&*listener, bundle, Vec::new()).unwrap();
+        let fd = socket.as_raw_fd();
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        panic!("{}", command.env("ASTER_TEST_TRANSFER_STAGE", fd.to_string()).exec());
+    }
+    let fd = stage.parse().unwrap();
+    let path = format!("/proc/self/fd/{fd}");
+    let before = std::fs::read_link(&path).unwrap();
+    let mut restored = restore_inherited(&endpoint, fd).unwrap();
+    assert_ne!(std::fs::read_link(&path).ok(), Some(before));
+    let _peer = std::os::unix::net::UnixStream::connect(&endpoint).unwrap();
+    assert!(restored.listener.accept(Duration::from_secs(2)).unwrap().is_some());
 }

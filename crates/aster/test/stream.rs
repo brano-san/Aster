@@ -432,3 +432,54 @@ fn writer_flush_failure_disables_input_and_retains_its_category() {
     assert!(!session.accepts_input());
     assert!(matches!(event, SessionEvent::InputFailed(io::ErrorKind::BrokenPipe)));
 }
+
+#[test]
+fn segmented_echo_one_ticket() {
+    let len = 8 * 1024 * 1024;
+    let mut editor = Outgoing::new(&line_mode().options());
+    for block in vec![b'x'; len].chunks(16384) { editor.feed_echo(block); }
+    let (_, edit) = editor.feed_echo(b"\x1b[D");
+    let display = Arc::new(Display::default());
+    let mut reader = display.reader(unbounded().0);
+    let echo = editor.device_echo(b"ok".to_vec(), aster_vt::character_width);
+    let line = edit.segments().find(|s| s.len() == len).unwrap();
+    let shared: usize = echo.segments().filter(|s| s.as_ptr() == line.as_ptr()).map(<[u8]>::len).sum();
+    let total = echo.segments().map(<[u8]>::len).sum::<usize>();
+    eprintln!("echo_shared_bytes={shared} echo_total={total}");
+    assert_eq!(shared, len * 2 - 1);
+    let first = display.stage_echo(echo);
+    let empty = display.stage_echo(Default::default());
+    let second = display.stage(b"tail".to_vec());
+    display.finish();
+    std::thread::scope(|scope| {
+        let late = scope.spawn(move || empty() && second());
+        let early = scope.spawn(first);
+        assert_eq!(display.wait_full(), crate::session_output::DISPLAY_LIMIT);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert!(early.join().unwrap() && late.join().unwrap());
+        assert_eq!(bytes.len(), total + 4);
+        assert!(bytes.ends_with(b"xtail"));
+        assert_eq!(bytes.iter().filter(|&&b| b == b'x').count(), len * 2 - 1);
+    });
+}
+
+#[test]
+fn wrapped_reader_retries_interrupted() {
+    struct Interrupted(u8);
+    impl Read for Interrupted {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            if self.0 == 1 { return Err(io::ErrorKind::Interrupted.into()); }
+            if self.0 > 2 { return Ok(0); }
+            out[..2].copy_from_slice(b"ok");
+            Ok(2)
+        }
+    }
+    let mut fake = fake();
+    fake.spawned.reader = Box::new(Interrupted(0));
+    let mut spawned = wrap(fake.spawned, Some(&line_mode()));
+    let mut output = Vec::new();
+    spawned.reader.read_to_end(&mut output).unwrap();
+    assert!(output.windows(2).any(|s| s == b"ok"));
+}

@@ -41,15 +41,37 @@ impl CommandError {
 
 type Failure = Box<dyn FnOnce() + Send>;
 
+const PIPE_BUDGET: usize = 4 << 20;
+type Bytes = Arc<std::sync::atomic::AtomicUsize>;
+
+struct Incoming {
+    line: String,
+    _credit: crate::byte_credit::Credit,
+}
+
+impl Incoming {
+    fn new(line: String, bytes: &Bytes) -> Result<Self, String> {
+        let credit = crate::byte_credit::Credit::reserve(bytes, line.capacity(), PIPE_BUDGET).ok_or("Extension input queue is full")?;
+        Ok(Self { line, _credit: credit })
+    }
+}
+
 struct Packet {
     line: String,
+    _credit: Option<crate::byte_credit::Credit>,
     used: Option<Arc<std::sync::atomic::AtomicUsize>>,
     failed: Option<Failure>,
 }
 
 impl Packet {
     fn control(line: String) -> Self {
-        Self { line, used: None, failed: None }
+        Self { line, used: None, failed: None, _credit: None }
+    }
+
+    fn response(response: Response, bytes: &Bytes) -> Result<Self, String> {
+        let line = encode_response(&response);
+        let credit = crate::byte_credit::Credit::reserve(bytes, line.capacity(), PIPE_BUDGET).ok_or("Extension response queue is full")?;
+        Ok(Self { line, used: None, failed: None, _credit: Some(credit) })
     }
 
     fn write(mut self, stdin: &mut impl Write) -> std::io::Result<()> {
@@ -106,7 +128,7 @@ impl Process {
             self.used.fetch_sub(1, Relaxed);
             return Err(CommandError::Busy);
         }
-        let packet = Packet { line, used: Some(self.used.clone()), failed };
+        let packet = Packet { line, used: Some(self.used.clone()), failed, _credit: None };
         input.try_send(packet).map_err(|error| {
             let code = if matches!(error, TrySendError::Full(_)) { CommandError::Busy } else { CommandError::Stopped };
             error.into_inner().failed = None;
@@ -207,11 +229,13 @@ fn communicate(child: &mut Child, manifest: &aster_ext::Manifest, language: &str
     let _writer = start_writer(stdin, outgoing).map_err(io_message)?;
 
     let reader = stdout.spawn(move |stream| {
+        let bytes = Bytes::default();
         let mut reader = BufReader::new(stream);
         while let Ok(Some(line)) = read_line(&mut reader) {
-            if String::from_utf8(line).ok().is_none_or(|line| incoming.send(line).is_err()) {
-                break;
-            }
+            let Ok(line) = String::from_utf8(line) else { break };
+            let line = Incoming::new(line, &bytes);
+            let stop = line.is_err();
+            if incoming.send(line).is_err() || stop { break; }
         }
     });
     let _reader = match reader {
@@ -229,8 +253,9 @@ fn protocol_wait(deadline: Option<Instant>, now: Instant) -> Duration {
     deadline.map_or(fallback, |at| at.saturating_duration_since(now).min(fallback))
 }
 
-fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, input: Inbox, messages: Receiver<String>, out: Sender<Packet>, post: &impl Fn(Update)) -> Result<(), String> {
+fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, input: Inbox, messages: Receiver<Result<Incoming, String>>, out: Sender<Packet>, post: &impl Fn(Update)) -> Result<(), String> {
     let permissions = manifest.requested();
+    let response_bytes = Bytes::default();
     let mut awaiting = Some(1);
     let mut deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut initialized = false;
@@ -254,7 +279,8 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
                 }
             },
             recv(messages) -> line => {
-                match decode_message(&line.map_err(|_| "Extension closed stdout")?)? {
+                let incoming = line.map_err(|_| "Extension closed stdout")??;
+                match decode_message(&incoming.line)? {
                     Message::Response(response) if response.id.as_u64().is_some() && response.id.as_u64() == awaiting => {
                         let result = response.result.map_err(|error| error.message)?;
                         if awaiting == Some(1) {
@@ -288,7 +314,8 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
                             Err(RpcError { code: -32000, message: "Extension is not initialized".into(), data: None })
                         };
                         if out.len() >= CAPACITY { return Err("Extension response queue is full".into()); }
-                        out.try_send(Packet::control(encode_response(&Response { id: call.id, result: result.map(|()| json!({})) }))).map_err(error_text)?;
+                        let response = Response { id: call.id, result: result.map(|()| json!({})) };
+                        out.try_send(Packet::response(response, &response_bytes)?).map_err(error_text)?;
                     }
                     _ => {}
                 }

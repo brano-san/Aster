@@ -36,6 +36,21 @@ pub fn closed_only(windows: Vec<aster_core::session::WindowState>) -> Vec<aster_
     closed_tabs(windows.into_iter().flat_map(|window| window.closed))
 }
 
+pub fn saved_windows(windows: impl Iterator<Item = aster_core::session::WindowState>, history: bool) -> Vec<aster_core::session::WindowState> {
+    let mut closed = Vec::new();
+    let mut live: Vec<_> = windows.filter_map(|window| {
+        if window.has_layout() { return Some(window); }
+        if history { closed.extend(window.closed); }
+        None
+    }).collect();
+    if let Some(first) = live.first_mut() {
+        first.closed.extend(closed);
+        live
+    } else {
+        closed_tabs(closed.into_iter())
+    }
+}
+
 pub fn parse_startup(text: &str, restore: bool, closed: bool) -> Option<SessionState> {
     if restore { return SessionState::parse(text); }
     if closed {
@@ -128,7 +143,7 @@ impl Store {
         self.reported = false;
         let (ready, wait) = bounded(1);
         let (done, resume) = bounded::<()>(0);
-        let _ = self.tx.send(Task::Barrier(ready, resume));
+        if self.tx.send(Task::Barrier(ready, resume)).is_err() { return false; }
         jobs.enqueue_save(move || {
             let _ = wait.recv();
             save();
@@ -184,9 +199,9 @@ pub fn restart(result: io::Result<()>, exe: std::path::PathBuf) -> Result<std::p
     result.map(|()| exe).map_err(|error| error.to_string())
 }
 
-pub fn save(path: &Path, mut state: SessionState) -> io::Result<()> {
+pub fn save(path: &Path, state: &mut SessionState) -> io::Result<()> {
     state.resolve_folders();
-    persist(path, &state)
+    persist(path, state)
 }
 
 pub fn persist(path: &Path, state: &SessionState) -> io::Result<()> {

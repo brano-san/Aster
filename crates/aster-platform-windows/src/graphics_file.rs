@@ -14,10 +14,7 @@ fn drive_path(path: &Path) -> bool {
         && path.components().skip(1).all(|c| match c {
             Component::Normal(name) => {
                 let name = name.to_string_lossy();
-                let base = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-                let port = base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT"));
-                !name.contains(':') && !matches!(base.as_str(), "NUL" | "CON" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
-                    && !port.is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
+                !name.contains(':') && !aster_proto::remote_path::device_name(&name)
             }
             Component::RootDir => true,
             _ => false,

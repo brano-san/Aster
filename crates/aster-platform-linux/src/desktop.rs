@@ -216,8 +216,7 @@ pub fn set_url_scheme(enabled: bool) -> io::Result<()> {
         } else if !text.lines().any(|line| line == "X-Aster-Managed=true" || line == "MimeType=x-scheme-handler/aster;") {
             return Err(io::Error::new(ErrorKind::AlreadyExists, entry.display().to_string()));
         }
-        let status = std::process::Command::new("xdg-mime").args(["default", "aster.desktop", HANDLER]).status()?;
-        if !status.success() { return Err(io::Error::other("could not register Aster links")); }
+        crate::system_request::run(std::process::Command::new("xdg-mime").args(["default", "aster.desktop", HANDLER]), false, std::time::Duration::from_secs(5))?;
         write(&registration, b"aster.desktop")?;
     } else {
         if hidden { remove(&entry)?; }

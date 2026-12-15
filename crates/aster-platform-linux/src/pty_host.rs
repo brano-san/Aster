@@ -56,6 +56,7 @@ impl Listener for SocketListener {
             return if error.kind() == io::ErrorKind::Interrupted { Ok(None) } else { Err(error) };
         }
         if ready == 0 { return Ok(None); }
+        if events.revents & libc::POLLNVAL != 0 { return Err(io::ErrorKind::InvalidInput.into()); }
         match self.socket.accept() {
             Ok((stream, _)) => connection(stream).map(Some),
             Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => Ok(None),

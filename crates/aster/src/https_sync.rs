@@ -5,7 +5,21 @@ use sha2::{Digest, Sha256};
 use std::{io, path::Path, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
 
 #[derive(Serialize, Deserialize)]
-struct Baseline { tag: Option<String>, local: String }
+struct Baseline {
+    tag: Option<String>,
+    local: String,
+    #[serde(default)]
+    target: String,
+}
+
+fn target(prefs: &Preferences) -> String {
+    digest(&serde_json::json!([prefs.backend, prefs.url, prefs.name, prefs.parts]).to_string())
+}
+
+fn automatic(remote: &Document, baseline: Option<&Baseline>, local_hash: &str, prefs: &Preferences) -> sync::Direction {
+    let Some(base) = baseline.filter(|b| b.target == target(prefs)) else { return sync::Direction::Conflict };
+    sync::decide(u64::from(base.local != local_hash), u64::from(remote.tag.is_none() || remote.tag != base.tag), 0)
+}
 
 struct Document { text: String, tag: Option<String> }
 
@@ -86,8 +100,7 @@ pub fn perform<P: Platform>(path: &Path, access: &Mutex<crate::config_file::Conf
         Operation::Automatic if remote.as_ref().is_some_and(|d| sync::same_snapshot(&d.text, &snapshot)) => sync::Direction::Nothing,
         Operation::Automatic => match (&remote, &baseline) {
             (None, _) => sync::Direction::Upload,
-            (Some(_), None) => sync::Direction::Conflict,
-            (Some(_), Some(base)) => sync::decide(u64::from(base.local != local_hash), u64::from(remote_tag.is_none() || remote_tag != base.tag), 0),
+            (Some(doc), base) => automatic(doc, base.as_ref(), &local_hash, prefs),
         },
         _ => return Err(Issue::Changed),
     };
@@ -108,12 +121,12 @@ pub fn perform<P: Platform>(path: &Path, access: &Mutex<crate::config_file::Conf
             tag = write(&request, &snapshot, expected)?;
             local.clone()
         }
-        sync::Direction::Nothing if baseline.as_ref().is_some_and(|b| b.local == local_hash && b.tag == tag) => return Ok(Report::default()),
+        sync::Direction::Nothing if baseline.as_ref().is_some_and(|b| b.local == local_hash && b.tag == tag && b.target == target(prefs)) => return Ok(Report::default()),
         sync::Direction::Nothing => local.clone(),
     };
     let merged = sync::checkpoint(&merged, now).map_err(Issue::Snapshot)?;
     access.lock().unwrap().save_sync(path, &local, &merged)?;
-    let state = Baseline { tag, local: fingerprint(&merged)? };
+    let state = Baseline { tag, local: fingerprint(&merged)?, target: target(prefs) };
     crate::sync::atomic_write(&state_path, &serde_json::to_string(&state).map_err(|e| Issue::Io(e.to_string()))?)?;
     Ok(Report { saved: Some(now), applied, ..Default::default() })
 }

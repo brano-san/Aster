@@ -37,3 +37,12 @@ fn real_git_index_worktree_and_untracked_changes_have_separate_diff_inputs() {
 fn malformed_status_reports_a_typed_error() {
     assert!(matches!(parse(b"?"), Err(DiffError::Status)));
 }
+
+#[test]
+fn closing_diff_view_cancels_child_and_both_readers() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let result = crate::command_output::within(std::time::Duration::from_secs(30), || true, || {
+        git::<Native>(dir, &["--version"], &[], false)
+    });
+    assert!(result.is_err());
+}

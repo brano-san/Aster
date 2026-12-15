@@ -172,7 +172,7 @@ fn extension_stop_releases_blocked_stdin() {
     drop(reader);
     let (out, outgoing) = bounded(1);
     let (errors, failures) = bounded(1);
-    let packet = Packet { line: "x".repeat(4 * 1024 * 1024), used: None, failed: Some(Box::new(move || { let _ = errors.send(()); })) };
+    let packet = Packet { line: "x".repeat(4 * 1024 * 1024), _credit: None, used: None, failed: Some(Box::new(move || { let _ = errors.send(()); })) };
     out.send(packet).unwrap();
     drop(out);
     let worker = start_writer(crate::Native::child_input(writer).unwrap(), outgoing).unwrap();
@@ -205,4 +205,32 @@ fn authorized_actions_reuse_decoded_text() {
     assert_eq!((calls, bytes), (0, 0));
     assert_eq!(action(&perms, "pane/write", Some(json!({"text": 1}))).unwrap_err().code, -32602);
     assert_eq!(action(&Permissions::new(), "pane/write", None).unwrap_err().code, -32003);
+}
+
+#[test]
+fn rpc_pipe_bytes_bound() {
+    let mut incoming = Vec::new();
+    let mut responses = Vec::new();
+    let id = "x".repeat(900 * 1024);
+    let input_bytes = Arc::default();
+    let response_bytes = Arc::default();
+    for _ in 0..128 {
+        if let Ok(line) = Incoming::new(encode_request(&Request { id: json!(id), method: "test".into(), params: None }), &input_bytes) {
+            incoming.push(line);
+        }
+        if let Ok(packet) = Packet::response(Response { id: json!(id), result: Ok(json!({})) }, &response_bytes) {
+            responses.push(packet);
+        }
+    }
+    let input = incoming.iter().map(|line| line.line.capacity()).sum::<usize>() * std::mem::size_of::<u8>();
+    let replies = responses.iter().map(|p| p.line.capacity()).sum::<usize>() * std::mem::size_of::<u8>();
+    eprintln!("rpc_input_bytes={input} rpc_response_bytes={replies}");
+    assert!(input > 0 && replies > 0 && input <= 4 << 20 && replies <= 4 << 20);
+    assert_eq!(input_bytes.load(std::sync::atomic::Ordering::Relaxed), input);
+    assert_eq!(response_bytes.load(std::sync::atomic::Ordering::Relaxed), replies);
+    assert!(Packet::control("shutdown".into()).write(&mut std::io::sink()).is_ok());
+    responses.pop().unwrap().write(&mut std::io::sink()).unwrap();
+    drop((responses, incoming));
+    assert_eq!(input_bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(response_bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
 }

@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::mpsc::Sender;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -407,4 +408,89 @@ fn raw_frames_reuse_the_data_buffer_and_skip_protected_input() {
     }
     eprintln!("packs_64MiB_data_raw_mixed={counts:?}");
     assert_eq!(counts, [1, 1, 1]);
+}
+
+#[test]
+fn host_clients_reject_malformed_status_frames() {
+    for len in [0, 3, 4, 5] {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, READY, &vec![1; len]).unwrap();
+        let mut ready = false;
+        let result = client_with_ready(Box::new(io::Cursor::new(wire)), Box::new(io::sink()), "token", &request(), || ready = true);
+        assert_eq!((result.is_ok(), ready), (len == 4, len == 4));
+        for kind in [EXIT, RESIZE] {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, READY, &1u32.to_le_bytes()).unwrap();
+            write_frame(&mut wire, kind, &vec![1; len]).unwrap();
+            write_frame(&mut wire, EXIT, &42u32.to_le_bytes()).unwrap();
+            let remote = client(Box::new(io::Cursor::new(wire)), Box::new(io::sink()), "token", &request()).unwrap();
+            assert_eq!((remote.wait)().is_some(), kind == EXIT && len == 4);
+        }
+    }
+}
+
+#[test]
+fn long_cluster_keeps_host_writer_alive() {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let text = format!("\x1b[200~a{}\x1b[201~", "\u{301}".repeat(8_388_608));
+    let mut expected = text.as_bytes().to_vec();
+    expected.push(b'z');
+    for mode in 0..3 {
+        let (reader, mut reply) = io::pipe().unwrap();
+        let capture = Capture::default();
+        let mut spawned = if mode == 0 {
+            write_frame(&mut reply, READY, &1u32.to_le_bytes()).unwrap();
+            client(Box::new(reader), Box::new(capture.clone()), "token", &request()).unwrap()
+        } else {
+            write_frame(&mut reply, READY, &[]).unwrap();
+            write_frame(&mut reply, READY, &1u32.to_le_bytes()).unwrap();
+            write_frame(&mut reply, 12, &[]).unwrap();
+            let connection = persistent::Connection::new(Box::new(reader), Box::new(capture.clone()), || Ok(()));
+            let (spawned, _) = persistent::Client::connect(connection, "token").unwrap().attach(1).unwrap();
+            spawned
+        };
+        let writer = if mode == 2 { spawned.raw.as_mut().unwrap() } else { &mut spawned.writer };
+        capture.0.lock().unwrap().clear();
+        writer.write_all(text.as_bytes()).unwrap();
+        writer.write_all(b"z").unwrap();
+        let wire = capture.0.lock().unwrap();
+        let mut frames = &wire[..];
+        let mut offset = 0;
+        while let Some((kind, data)) = read_frame(&mut frames).unwrap() {
+            assert_eq!(kind, if mode == 2 { persistent::RAW_DATA } else { DATA });
+            assert!(data.len() <= 65536);
+            assert_eq!(data, &expected[offset..offset+data.len()]);
+            offset += data.len();
+        }
+        assert_eq!(offset, expected.len());
+    }
+}
+
+#[test]
+fn queued_small_output_coalesces() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut output = Output { rx, cursor: Default::default() };
+    let expected: Vec<u8> = "λ🦀\x1b[34m".as_bytes().iter().copied().cycle().take(2048).collect();
+    for bytes in expected.chunks(32) { tx.send(bytes.to_vec()).unwrap(); }
+    drop(tx);
+    let mut data = Vec::new();
+    let mut buf = Vec::new();
+    let mut reads = 0;
+    loop {
+        let n = read_output(&mut output, &mut buf).unwrap();
+        if n == 0 { break; }
+        data.extend_from_slice(&buf[..n]);
+        reads += 1;
+    }
+    assert_eq!(data, expected);
+    eprintln!("queued_from=host messages=64 bytes={} deliveries={reads}", data.len());
+    assert_eq!(reads, 1);
 }

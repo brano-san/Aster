@@ -54,7 +54,7 @@ impl Buffer {
         let bytes = &bytes[bytes.len().saturating_sub(RAW_LIMIT)..];
         let discard = (self.bytes.len() + bytes.len()).saturating_sub(RAW_LIMIT);
         self.bytes.drain(..discard);
-        self.bytes.extend(bytes);
+        aster_platform::chunk_reader::append_bounded(&mut self.bytes, bytes, RAW_LIMIT);
     }
 
     fn copy_backwards(&self, end: u64, count: u64, out: &mut Vec<u8>) {
@@ -114,7 +114,10 @@ impl RawRing {
         while self.tails.front().is_some_and(|tail| tail.end() <= first) { self.tails.pop_front(); }
     }
 
-    pub fn set_signal(&mut self, signal: Option<crate::extension_output::Signal>) { self.signal = signal; }
+    pub fn set_signal(&mut self, signal: Option<crate::extension_output::Signal>) {
+        if let Some(s) = &signal { s.tail(self.published < self.pending.len()); }
+        self.signal = signal;
+    }
 
     pub fn publish_at(&self) -> Option<Instant> {
         self.idle_since.filter(|_| self.published < self.pending.len()).map(|t| t + Duration::from_millis(200))
@@ -131,6 +134,7 @@ impl RawRing {
             }
             self.stream_end += suffix.len() as u64;
             self.published = self.pending.len();
+            if let Some(s) = &self.signal { s.tail(false); }
             self.prune_tails();
         }
     }
@@ -147,7 +151,10 @@ impl RawRing {
         else { self.prune_tails(); }
         self.pending = pending;
         self.idle_since = (!self.pending.is_empty()).then_some(now);
-        if let Some(signal) = self.signal.as_ref().filter(|_| !bytes.is_empty() || !self.pending.is_empty()) { signal.notify(); }
+        if let Some(signal) = &self.signal {
+            signal.tail(self.published < self.pending.len());
+            if !bytes.is_empty() || !self.pending.is_empty() { signal.notify(); }
+        }
     }
 }
 
@@ -199,9 +206,9 @@ impl Exports {
 
     fn release(&self, pane: PaneId) { self.0.lock().unwrap().remove(&pane); }
 
-    pub fn save(&self, pane: PaneId, output: OutputFile, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake) -> bool {
+    pub fn start(&self, pane: PaneId, wake: Wake, save: impl FnOnce(Wake)) -> bool {
         let Some(slot) = self.reserve(pane) else { return false };
-        output.save(pane, downloads, terminal, Arc::new(move || {
+        save(Arc::new(move || {
             let _slot = &slot;
             wake();
         }));
@@ -481,6 +488,7 @@ pub type SessionNote = (WindowId, PaneId, u64, SessionEvent);
 
 #[derive(Clone)]
 struct Ctx {
+    stopped: Arc<crate::pty_read::Stop>,
     window: WindowId,
     pane: PaneId,
     id: u64,
@@ -493,47 +501,19 @@ struct Ctx {
     log: crate::session_log::Log,
 }
 
-struct DiagnosticSlice<'a> {
-    input: &'a [u8],
-    borrowed: usize,
-    filtered: Option<Vec<u8>>,
-    tail: Option<Vec<u8>>,
-}
-
-impl<'a> DiagnosticSlice<'a> {
-    fn new(input: &'a [u8]) -> Self {
-        Self { input, borrowed: 0, filtered: None, tail: None }
-    }
-
-    fn append(&mut self, clean: &[u8], tail: Vec<u8>) {
-        self.tail = Some(tail);
-        if clean.is_empty() { return; }
-        if self.filtered.is_none() && self.input[self.borrowed..].as_ptr() == clean.as_ptr() && clean.len() <= self.input.len() - self.borrowed {
-            self.borrowed += clean.len();
-        } else {
-            let bytes = self.filtered.get_or_insert_with(|| {
-                let mut bytes = Vec::with_capacity(self.input.len());
-                bytes.extend_from_slice(&self.input[..self.borrowed]);
-                bytes
-            });
-            bytes.extend_from_slice(clean);
-        }
-    }
-}
-
 impl Ctx {
     fn deliver_slice(&self, bytes: &[u8], record: bool, reader: bool) {
         for slice in bytes.chunks(FEED_SLICE) {
-            let mut diagnostic = DiagnosticSlice::new(slice);
-            aster_vt::Terminal::feed_shared(&self.terminal, slice, |clean, tail| diagnostic.append(clean, tail));
-            if let Some(tail) = diagnostic.tail {
-                let clean = diagnostic.filtered.as_deref().unwrap_or(&slice[..diagnostic.borrowed]);
+            let publishing = reader.then(|| self.stopped.publishing.lock().unwrap());
+            if reader && self.stopped.stopped() { return; }
+            aster_vt::Terminal::feed_shared(&self.terminal, slice, |clean, tail| {
                 if record { self.log.record(clean); }
                 self.raw_output.record_slice(clean, tail, record);
-            }
+            });
             if reader { self.prompts.output(); }
             let flow = self.flow.lock().unwrap().clone();
             (flow.wake)();
+            drop(publishing);
             if reader {
                 let drawn = *flow.drawn.lock().unwrap();
                 if Pacer::should_yield(Instant::now(), drawn, flow.cannot_draw.load(Ordering::Relaxed)) {
@@ -548,6 +528,8 @@ impl Ctx {
         for (bytes, record) in [(&out.terminal[..raw.start], false), (&out.terminal[raw.clone()], true), (&out.terminal[raw.end..], false)] {
             self.deliver_slice(bytes, record, reader);
         }
+        let _publishing = reader.then(|| self.stopped.publishing.lock().unwrap());
+        if reader && self.stopped.stopped() { out.clear(); return; }
         for bytes in out.write.drain(..) {
             self.prompts.cancel();
             let _ = self.writer.send(Out::Transfer(bytes));
@@ -799,23 +781,23 @@ impl Session {
         let transfer = Arc::new(Transfers::new(Transfer::new(downloads)));
         let incoming = transfer.clone();
         let prompts = Prompts::new();
-        let ctx = Ctx { prompts: prompts.clone(), window, pane, id, terminal, writer: tx.clone(), notes, flow: Arc::new(Mutex::new(flow)), raw_output, log };
+        let pty: Arc<dyn Pty> = pty.into();
+        let stopped = crate::pty_read::Stop::new(&pty);
+        let ctx = Ctx { stopped: stopped.clone(), prompts: prompts.clone(), window, pane, id, terminal, writer: tx.clone(), notes, flow: Arc::new(Mutex::new(flow)), raw_output, log };
         let pump_tx = start_pump(transfer, ctx.clone());
         let advance = pump_tx.clone();
         let reading = ctx.clone();
         let timeout = pty.output_may_stay_open().then_some(Duration::from_secs(2));
         let (lifetime, cancelled) = bounded(0);
         let (done, drained) = bounded(0);
-        let pty: Arc<dyn Pty> = pty.into();
-        let stopped = crate::pty_read::Stop::new(&pty);
         let lifetime = crate::pty_read::Lifetime { stop: stopped.clone(), _alive: lifetime };
         let finishing_log = ctx.log.clone();
         let closing = stopped.clone();
         read_worker.run(move || {
-            let mut buf = vec![0u8; 64 * 1024];
+            let mut buf = Vec::new();
             let mut out = Outcome::default();
             while closing.ready() {
-                match reader.read(&mut buf) {
+                match crate::session_output::read_block(&mut *reader, &mut buf) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
@@ -827,22 +809,20 @@ impl Session {
                         let pump = out.pump;
                         let recheck = prefix || out.note.is_some();
                         let delivery = turn.delivery();
-                        let publishing = closing.publishing.lock().unwrap();
                         if closing.stopped() { break; }
                         if let Some(bytes) = plain {
                             reading.deliver_slice(bytes, true, true);
                         } else {
                             reading.deliver(&mut out, true);
                         }
-                        drop(publishing);
                         drop(delivery);
+                        if closing.stopped() { break; }
                         let scheduled = if pump { advance.send(Pump::Advance) } else { !recheck || advance.send(Pump::Recheck) };
                         if !scheduled {
                             let Some(mut turn) = incoming.turn_until(&closing.cancelled) else { break };
                             turn.flush_prefix(&mut out);
                             let mut cancelled = turn.cancel();
                             let _delivery = turn.delivery();
-                            let _publishing = closing.publishing.lock().unwrap();
                             if closing.stopped() { break; }
                             reading.deliver(&mut out, true);
                             reading.deliver(&mut cancelled, true);
@@ -854,7 +834,6 @@ impl Session {
                 if let Some(mut turn) = incoming.turn_until(&closing.cancelled) {
                     turn.flush_prefix(&mut out);
                     let _delivery = turn.delivery();
-                    let _publishing = closing.publishing.lock().unwrap();
                     if !closing.stopped() && !out.terminal.is_empty() { reading.deliver(&mut out, true); }
                 }
             }

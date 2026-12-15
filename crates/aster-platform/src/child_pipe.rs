@@ -6,6 +6,11 @@ use std::time::Duration;
 
 type Interrupt = Box<dyn Fn(&JoinHandle<()>) + Send>;
 
+pub struct Task {
+    pub child: std::process::Child,
+    pub stop_tree: Box<dyn FnOnce()>,
+}
+
 pub struct Pipe {
     pub input: Box<dyn Read + Send>,
     pub interrupt: Interrupt,

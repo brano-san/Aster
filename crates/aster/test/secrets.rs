@@ -455,3 +455,48 @@ fn adjacent_settings_keep_first_base_last_revision_and_secret_boundaries() {
     }
     assert_eq!(seen.try_iter().collect::<Vec<_>>(), [(0, 49), (50, 99)]);
 }
+
+#[test]
+fn config_contention_keeps_vault_expiry() {
+    let path = std::env::temp_dir().join(format!("aster-{}-contention.toml", std::process::id()));
+    let lock_path = path.with_extension("toml.lock");
+    #[cfg(windows)]
+    let held = aster_platform_windows::config_lock::lock(&lock_path).unwrap();
+    #[cfg(target_os = "linux")]
+    let held = aster_platform_linux::config_lock::lock(&lock_path).unwrap();
+    let (mut store, _, updates) = unlocked_store(Duration::ZERO);
+    let (tx, rx) = unbounded();
+    let (result, read) = bounded(1);
+    let worker_path = path.clone();
+    tx.send(Request::SyncConfig(Box::new(move |_| {
+        let rc = crate::config_file::read_initial(&worker_path);
+        result.send(rc.err().map(|e| e.kind())).unwrap();
+        None
+    }))).unwrap();
+    let worker = thread::spawn(move || {
+        store.unlocked.as_mut().unwrap().2 = Instant::now() - Duration::from_millis(59_900);
+        store.run(rx);
+    });
+    let expired = updates.recv_timeout(Duration::from_secs(2));
+    drop(held);
+    drop(tx);
+    worker.join().unwrap();
+    let _ = std::fs::remove_file(lock_path);
+    let _ = std::fs::remove_file(path);
+    assert!(!expired.unwrap().view.unlocked);
+    assert_eq!(read.recv().unwrap(), Some(io::ErrorKind::TimedOut));
+}
+
+#[test]
+fn flooded_system_store_refuses_more_work_without_blocking_settings() {
+    let (tx, rx) = unbounded();
+    let secrets = Secrets { tx, pending: Arc::default() };
+    let (failed, received) = unbounded();
+    for _ in 0..1000 {
+        let failed = failed.clone();
+        secrets.read("entry".into(), move |_| failed.send(()).unwrap());
+    }
+    assert!(secrets.sync_config(|_| None));
+    println!("pending={} rejected={} request_bytes={} previous_bytes={}", rx.len(), received.len(), rx.len() * size_of::<Request>(), 1001 * size_of::<Request>());
+    assert_eq!((rx.len(), received.len()), (65, 936));
+}

@@ -8,12 +8,15 @@ use std::time::{Duration, Instant};
 
 pub(crate) const BUSY_LIMIT: Duration = Duration::from_secs(1);
 const MAX_OPERATIONS: usize = 32;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) trait Access: Send + 'static {
+    type Text;
+    fn sequence(&self) -> u32 { 0 }
+    fn prepare(&self, text: String, html: Option<String>) -> (Self::Text, Option<String>);
     fn open(&mut self) -> bool;
     fn read(&mut self, images: bool) -> Option<io::Result<ClipboardData>>;
-    fn write(&mut self, text: String, html: Option<String>) -> bool;
+    fn write(&mut self, text: Self::Text, html: Option<String>) -> bool;
     fn close(&mut self);
 }
 
@@ -61,12 +64,14 @@ impl Clipboard {
         let shared = queue.clone();
         std::thread::Builder::new().name("aster-clipboard".into()).spawn(move || {
             let mut folders = Folders::default();
+            let mut failed_at = None;
             while rx.recv().is_ok() {
                 loop {
                     let Some(Job { op, deadline, bytes }) = shared.lock().unwrap().jobs.pop_front() else { break };
                     match op {
                         Operation::Read(images, receive, previous) => {
-                            if previous.is_some_and(|ok| !ok.load(Ordering::Acquire)) || !open_until(&mut access, deadline) {
+                            let stale = failed_at.take().is_some_and(|seq| seq == 0 || seq == access.sequence());
+                            if stale || previous.is_some_and(|ok| !ok.load(Ordering::Acquire)) || !open_until(&mut access, deadline) {
                                 receive(Err(busy()));
                             } else {
                                 let data = access.read(images);
@@ -75,16 +80,20 @@ impl Clipboard {
                             }
                         }
                         Operation::Write(source, receipt, failure) => {
+                            let sequence = access.sequence();
                             let data = match source {
                                 Source::Text(text, html) => Some((text, html)),
                                 Source::Deferred(read) => folders.resolve(read, deadline).map(|text| (text, None)),
                             };
                             let published = data.is_some_and(|(text, html)| {
-                                if text.is_empty() || text.len() > MAX_BYTES || !open_until(&mut access, deadline) { return false; }
+                                if text.is_empty() || text.len() > MAX_BYTES || text.contains('\0') { return false; }
+                                let (text, html) = access.prepare(text, html);
+                                if !open_until(&mut access, deadline) { return false; }
                                 let ok = access.write(text, html);
                                 access.close();
                                 ok
                             });
+                            failed_at = (!published).then_some(sequence);
                             receipt.store(published, Ordering::Release);
                             let mut queue = shared.lock().unwrap();
                             queue.bytes -= bytes;

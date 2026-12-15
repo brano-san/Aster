@@ -1,6 +1,6 @@
 use aster_platform::{Pty, Spawned};
 use aster_ssh::client::{self, Request};
-use aster_core::files::{FileEntry, FileReply, FileRequest};
+use aster_core::files::{FileReply, FileRequest};
 use aster_ssh::console::Input;
 use aster_ssh::secrets::Secrets;
 use aster_ssh::sftp;
@@ -144,11 +144,7 @@ pub fn reply_window(
 
 pub fn file_reply(reply: sftp::Reply) -> FileReply {
     match reply {
-        sftp::Reply::Listing { id, path, entries } => FileReply::Listing {
-            id,
-            path,
-            entries: entries.into_iter().map(|e| FileEntry { name: e.name, dir: e.dir, link: e.link, size: e.size, modified: e.modified, mode: e.mode }).collect(),
-        },
+        sftp::Reply::Listing { id, path, entries } => FileReply::Listing { id, path, entries },
         sftp::Reply::LinkFile { id, path } => FileReply::LinkFile { id, path },
         sftp::Reply::NavigationFailed { id, error } => FileReply::NavigationFailed { id, error: aster_core::i18n::ssh_error(&error) },
         sftp::Reply::Progress { id, done, total } => FileReply::Progress { id, done, total },

@@ -23,7 +23,7 @@ fn tray_routes_show_open_and_quit_with_or_without_windows() {
 #[test]
 fn tray_prefers_last_focus_among_surviving_windows() {
     let (tx, _events) = mpsc::channel();
-    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
+    let queue = HubQueue { hwnd: 0, tx, delivery: Arc::default(), wake: WakeSignal::new().unwrap(), clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
     let mut nodes: Vec<Rc<Node<()>>> = (1..=3).map(|id| Rc::new(Node {
         window: Win32Window::new(id, HWND::default(), queue.clone(), Default::default(), WindowFrame::Custom), queue: RefCell::default(),
         ready: Cell::new(false), focused_at: Cell::new(None), shared: std::ptr::null(),
@@ -47,7 +47,7 @@ pub(crate) fn with_test_window(id: WindowId, run: impl FnOnce(&Win32Window)) {
     let (tx, _) = mpsc::channel();
     let hwnd = Hidden(unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP,
         0, 0, 32, 32, None, None, None, None) }.unwrap());
-    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
+    let queue = HubQueue { hwnd: 0, tx, delivery: Arc::default(), wake: WakeSignal::new().unwrap(), clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
     let window = Win32Window::new(id, HWND::default(), queue, Default::default(), WindowFrame::Custom);
     window.hwnd.set(hwnd.0);
     unsafe { update_size(&window); }
@@ -100,7 +100,7 @@ fn extreme_saved_coordinates_keep_the_extent_on_screen() {
 #[test]
 fn separate_surrogates_never_inject_nul_or_join_across_text() {
     let (tx, _) = mpsc::channel();
-    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
+    let queue = HubQueue { hwnd: 0, tx, delivery: Arc::default(), wake: WakeSignal::new().unwrap(), clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
     let w = Win32Window::new(1, HWND::default(), queue, Default::default(), WindowFrame::Custom);
     let text: String = [0xdc00, 0xd83d, 65, 0xde42, 0xd83d, 0xde42].into_iter().filter_map(|u| utf16_char(&w, u)).collect();
     assert_eq!(text, "A🙂");
@@ -143,7 +143,7 @@ fn hidden_after_occlusion_disarms_probe() {
     let (tx, _) = mpsc::channel();
     let hwnd = unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP,
         0, 0, 10, 10, None, None, None, None) }.unwrap();
-    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
+    let queue = HubQueue { hwnd: 0, tx, delivery: Arc::default(), wake: WakeSignal::new().unwrap(), clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
     let window = Win32Window::new(1, hwnd, queue, Default::default(), WindowFrame::Custom);
     window.hwnd.set(hwnd);
     assert!(window.can_draw());
@@ -161,7 +161,7 @@ fn hidden_after_occlusion_disarms_probe() {
 #[test]
 fn show_after_hide_requests_first_frame() {
     let (tx, _) = mpsc::channel();
-    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
+    let queue = HubQueue { hwnd: 0, tx, delivery: Arc::default(), wake: WakeSignal::new().unwrap(), clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
     let window = Win32Window::new(1, HWND::default(), queue, Default::default(), WindowFrame::Custom);
     window.frame_visibility(false);
     assert!(!window.can_draw());
@@ -183,7 +183,7 @@ fn checkpoint_deadline_preserves_earlier_frame_wake_and_rounds_up() {
 #[test]
 fn window_snapshots_survive_nested_removal_and_frame_lists_reuse_storage() {
     let (tx, _events) = mpsc::channel();
-    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
+    let queue = HubQueue { hwnd: 0, tx, delivery: Arc::default(), wake: WakeSignal::new().unwrap(), clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
     let nodes: Vec<Rc<Node<()>>> = (1..=8).map(|id| Rc::new(Node {
         window: Win32Window::new(id, HWND::default(), queue.clone(), Default::default(), WindowFrame::Custom), queue: RefCell::default(),
         ready: Cell::new(false), focused_at: Cell::new(None), shared: std::ptr::null(),
@@ -259,4 +259,30 @@ fn continuous_wakes_allow_frames_and_deadlines_before_the_queue_empties() {
     system.run(WindowOptions { title: String::new(), frame: WindowFrame::Custom, placement: None, dark: false, visible: false }, handler).unwrap();
     eprintln!("frames_before_empty={} deadline_checks={}", frames.get(), checks.get());
     assert!(frames.get() >= 15 && checks.get() >= 15);
+}
+
+#[test]
+fn message_index_never_marks_truncated_frame_ready() {
+    for count in 62..=64 {
+        let handles = vec![HANDLE::default(); count + 1];
+        let active = wait_set(&handles).0.len();
+        for index in 0..count {
+            for result in [0, active, 258] { assert!(!frame_signaled(index, result, active)); }
+            assert_eq!(frame_signaled(index, active - 1, active), index == active - 2);
+        }
+    }
+}
+
+#[test]
+fn clipboard_roundtrip_size() {
+    let pair = [0xd83d, 0xde00, 0, 0x41];
+    assert_eq!(decode_clipboard(&pair, 4).unwrap(), "😀");
+    assert!(decode_clipboard(&pair, 3).is_err());
+    assert!(decode_clipboard(&[0xd800], 2).is_err());
+    assert_eq!(decode_clipboard(&[0], 0).unwrap(), "");
+    for size in [33 << 20, 64 << 20] {
+        assert!(clipboard_size(true, (size + 1) * 2).is_ok());
+        assert!(clipboard_size(true, (size + 8) * 2).is_ok());
+    }
+    assert!(clipboard_size(true, (128 << 20) + 8192).is_err());
 }

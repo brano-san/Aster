@@ -1,5 +1,29 @@
 use super::{index, Action, Rect, Role, Text, Widget};
-use aster_core::accessibility::TextLine;
+use aster_core::accessibility::{Document, TextLine};
+use aster_platform::text_index::Index;
+use std::sync::{Arc, OnceLock};
+
+pub(super) struct Indexed {
+    text: Document,
+    index: OnceLock<Index>,
+    boundaries: [OnceLock<Vec<usize>>; 6],
+    words: OnceLock<Vec<(usize, usize)>>,
+}
+
+impl Indexed {
+    pub(super) fn new(text: Document) -> Self {
+        Self { text, index: OnceLock::new(), boundaries: Default::default(), words: OnceLock::new() }
+    }
+
+    fn index(&self) -> &Index {
+        self.index.get_or_init(|| Index::new(&self.value))
+    }
+}
+
+impl std::ops::Deref for Indexed {
+    type Target = Text;
+    fn deref(&self) -> &Text { &self.text }
+}
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 use zbus::interface;
@@ -10,7 +34,7 @@ pub(super) struct AccessibleText(pub(super) Widget);
 impl AccessibleText {
     #[zbus(property)]
     fn character_count(&self) -> i32 {
-        self.read(|text| index(text.value.chars().count()))
+        self.read(|text| index(text.index().len))
     }
 
     #[zbus(property)]
@@ -19,14 +43,12 @@ impl AccessibleText {
     }
 
     fn get_text(&self, start: i32, end: i32) -> String {
-        self.read(|text| text_slice(&text.value, start, end).to_owned())
+        self.read(|text| text_slice(text, start, end).to_owned())
     }
 
     fn get_character_at_offset(&self, offset: i32) -> i32 {
         self.read(|text| {
-            text.value
-                .chars()
-                .nth(offset as usize)
+            text.value[text.index().byte(&text.value, offset as usize)..].chars().next()
                 .map_or(0, |ch| ch as i32)
         })
     }
@@ -169,9 +191,15 @@ pub(super) fn scroll_target(value: &str, start: i32, end: i32, kind: u32) -> Opt
 }
 
 impl AccessibleText {
-    fn read<T: Default>(&self, read: impl FnOnce(&Text) -> T) -> T {
-        self.0
-            .read(|_, node| node.text.as_deref().map(read).unwrap_or_default())
+    fn read<T: Default>(&self, read: impl FnOnce(&Indexed) -> T) -> T {
+        let super::Object::Widget(window, id) = self.0.object else { return T::default() };
+        let document = {
+            let state = self.0.service.state.read().unwrap();
+            let Some(text) = state.windows.get(&window).and_then(|snapshot| snapshot.tree.node(id)).and_then(|node| node.text.as_ref()) else { return T::default() };
+            let mut documents = state.documents.lock().unwrap();
+            documents.entry((window, id)).or_insert_with(|| Arc::new(Indexed::new(text.clone()))).clone()
+        };
+        read(&document)
     }
 
     fn select(&self, start: i32, end: i32, existing: bool) -> bool {
@@ -193,23 +221,17 @@ impl AccessibleText {
     }
 }
 
-fn char_byte(text: &str, offset: usize) -> usize {
-    text.char_indices()
-        .nth(offset)
-        .map_or(text.len(), |(byte, _)| byte)
-}
-
-pub(super) fn text_slice(text: &str, start: i32, end: i32) -> &str {
+pub(super) fn text_slice(text: &Indexed, start: i32, end: i32) -> &str {
     if start < 0 || (end != -1 && end < start) {
         return "";
     }
-    let start = char_byte(text, start as usize);
+    let start = text.index().byte(&text.value, start as usize);
     let end = if end == -1 {
-        text.len()
+        text.value.len()
     } else {
-        char_byte(text, end as usize)
+        text.index().byte(&text.value, end as usize)
     };
-    &text[start..end]
+    &text.value[start..end]
 }
 
 pub(super) fn text_change<'a>(old: &'a str, new: &'a str) -> (usize, &'a str, &'a str) {
@@ -263,7 +285,7 @@ fn lines(text: &Text) -> impl Iterator<Item = (usize, usize)> + '_ {
     physical.chain(logical)
 }
 
-fn slice_bounds(text: &str, range: Option<(usize, usize)>) -> (String, i32, i32) {
+fn slice_bounds(text: &Indexed, range: Option<(usize, usize)>) -> (String, i32, i32) {
     range.map_or_else(
         || (String::new(), -1, -1),
         |(start, end)| {
@@ -273,25 +295,28 @@ fn slice_bounds(text: &str, range: Option<(usize, usize)>) -> (String, i32, i32)
     )
 }
 
-pub(super) fn string_at(text: &Text, offset: i32, granularity: u32) -> (String, i32, i32) {
+pub(super) fn string_at(text: &Indexed, offset: i32, granularity: u32) -> (String, i32, i32) {
     if offset < 0 {
         return (String::new(), -1, -1);
     }
     let offset = offset as usize;
     let within = |&(start, end): &(usize, usize)| start <= offset && offset < end;
     let range = match granularity {
-        0 => text.value.chars().nth(offset).map(|_| (offset, offset + 1)),
-        1 => segment_bounds(text.value.split_word_bounds()).find(within),
+        0 => (offset < text.index().len).then_some((offset, offset + 1)),
+        1 => {
+            let words = text.words.get_or_init(|| segment_bounds(text.value.split_word_bounds()).collect());
+            words.get(words.partition_point(|&(_, end)| end <= offset)).copied().filter(within)
+        }
         2 => segment_bounds(text.value.split_sentence_bounds()).find(within),
         3 => lines(text).find(within),
         4 => segment_bounds(text.value.split_inclusive('\n')).find(within),
         _ => None,
     };
-    slice_bounds(&text.value, range)
+    slice_bounds(text, range)
 }
 
-fn legacy(text: &Text, offset: i32, boundary: u32, direction: i32) -> (String, i32, i32) {
-    let length = text.value.chars().count();
+pub(super) fn legacy(text: &Indexed, offset: i32, boundary: u32, direction: i32) -> (String, i32, i32) {
+    let length = text.index().len;
     if offset < 0 || offset as usize > length {
         return (String::new(), -1, -1);
     }
@@ -301,6 +326,19 @@ fn legacy(text: &Text, offset: i32, boundary: u32, direction: i32) -> (String, i
             .contains(&offset)
             .then(|| (offset as usize, offset as usize + 1))
     } else {
+        if boundary > 6 { return (String::new(), -1, -1); }
+        let split = text.boundaries[boundary as usize - 1].get_or_init(|| legacy_points(text, length, boundary));
+        let at = split.partition_point(|&part| part <= offset as usize) as i32 - 1 + direction;
+        let at = at as usize;
+        split
+            .get(at)
+            .zip(split.get(at.saturating_add(1)))
+            .map(|(&start, &end)| (start, end))
+    };
+    slice_bounds(text, range)
+}
+
+fn legacy_points(text: &Text, length: usize, boundary: u32) -> Vec<usize> {
         let mut split = vec![0, length];
         match boundary {
             1 | 2 => {
@@ -324,18 +362,11 @@ fn legacy(text: &Text, offset: i32, boundary: u32, direction: i32) -> (String, i
             )),
             5 | 6 => split
                 .extend(lines(text).map(|(start, end)| if boundary == 5 { start } else { end })),
-            _ => return (String::new(), -1, -1),
+            _ => unreachable!(),
         }
         split.sort_unstable();
         split.dedup();
-        let at = split.partition_point(|&part| part <= offset as usize) as i32 - 1 + direction;
-        let at = at as usize;
         split
-            .get(at)
-            .zip(split.get(at.saturating_add(1)))
-            .map(|(&start, &end)| (start, end))
-    };
-    slice_bounds(&text.value, range)
 }
 
 pub(super) fn range_bounds(text: &Text, start: i32, end: i32) -> Option<Rect> {

@@ -23,25 +23,36 @@ fn hashed_id(prefix: &str, name: &str) -> String {
 
 pub(crate) fn discover<P: Platform>(ssh: &str, app_dir: Option<&Path>) -> Vec<Profile> {
     let home = P::home_dir();
-    let mut profiles = home
+    let profiles = home
         .as_deref()
         .map_or_else(Vec::new, |home| openssh_profiles(ssh, home));
-    let aliases: HashMap<String, String> = profiles
-        .iter()
-        .filter_map(|p| Some((hashed_id("openssh-config:", p.ssh.as_deref()?), p.id.clone())))
-        .collect();
     let extra_dir = std::env::var_os("ASTER_SSH_PROFILES_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute());
+    import_files(profiles, ssh, app_dir, extra_dir.as_deref())
+}
+
+fn aliases(profiles: &[Profile]) -> HashMap<String, String> {
+    #[cfg(test)]
+    tests::ALIASES.set(tests::ALIASES.get() + profiles.len());
+    profiles
+        .iter()
+        .filter_map(|p| Some((hashed_id("openssh-config:", p.ssh.as_deref()?), p.id.clone())))
+        .collect()
+}
+
+fn import_files(mut profiles: Vec<Profile>, ssh: &str, app_dir: Option<&Path>, extra_dir: Option<&Path>) -> Vec<Profile> {
+    let original = profiles.len();
+    let index = std::cell::OnceCell::new();
     let mut seen = HashSet::new();
     for dir in app_dir
         .into_iter()
-        .chain(extra_dir.as_deref())
+        .chain(extra_dir)
         .filter(|dir| seen.insert(dir.to_path_buf()))
     {
         let path = dir.join(FILE);
         match std::fs::read_to_string(&path) {
-            Ok(text) => match parse_file_profiles(&text, ssh, &aliases) {
+            Ok(text) => match parse_file_profiles(&text, ssh, &|jump| index.get_or_init(|| aliases(&profiles[..original])).get(jump).cloned()) {
                 Ok(imported) => {
                     let existing: HashSet<_> = profiles.iter().map(|p| p.id.clone()).collect();
                     profiles.extend(imported.into_iter().filter(|p| !existing.contains(&p.id)));
@@ -164,7 +175,7 @@ impl FileForward {
 fn parse_file_profiles(
     text: &str,
     ssh: &str,
-    aliases: &HashMap<String, String>,
+    resolve: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<Profile>, serde_yaml_ng::Error> {
     let entries =
         serde_yaml_ng::from_str::<Option<Vec<serde_yaml_ng::Value>>>(text)?.unwrap_or_default();
@@ -172,13 +183,13 @@ fn parse_file_profiles(
     Ok(entries
         .into_iter()
         .filter_map(|entry| serde_yaml_ng::from_value::<FileProfile>(entry).ok())
-        .filter_map(|entry| entry.into_profile(ssh, aliases))
+        .filter_map(|entry| entry.into_profile(ssh, resolve))
         .filter(|p| seen.insert(p.id.clone()))
         .collect())
 }
 
 impl FileProfile {
-    fn into_profile(self, ssh: &str, aliases: &HashMap<String, String>) -> Option<Profile> {
+    fn into_profile(self, ssh: &str, resolve: &dyn Fn(&str) -> Option<String>) -> Option<Profile> {
         let name = self.name.trim();
         if name.is_empty() {
             return None;
@@ -208,7 +219,7 @@ impl FileProfile {
             .jump_host
             .filter(|jump| !jump.is_empty())
             .map(|jump| SshProxy::Jump {
-                profile: aliases.get(&jump).cloned().unwrap_or(jump),
+                profile: resolve(&jump).unwrap_or(jump),
             })
             .or_else(|| {
                 options

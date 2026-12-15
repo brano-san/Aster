@@ -5,12 +5,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STORE_DIR: &str = "aster-sync";
 
 #[derive(Clone)]
-pub struct Worker(crossbeam_channel::Sender<(Preferences, Operation)>);
+pub struct Worker(crossbeam_channel::Sender<Request>);
+
+struct Request(Preferences, Operation, Arc<AtomicBool>);
 
 pub enum Event {
     Machine(String),
@@ -20,7 +23,7 @@ pub enum Event {
 
 impl Worker {
     pub fn start<P: aster_platform::Platform>(path: Option<PathBuf>, access: Arc<Mutex<crate::config_file::ConfigAccess>>, post: impl Fn(Event) + Send + 'static) -> io::Result<Self> {
-        let (tx, rx) = crossbeam_channel::unbounded::<(Preferences, Operation)>();
+        let (tx, rx) = crossbeam_channel::unbounded::<Request>();
         std::thread::Builder::new().name("aster-sync".into()).spawn(move || {
             let machine = machine_name();
             post(Event::Machine(machine.clone()));
@@ -32,9 +35,18 @@ impl Worker {
                     next_tick = Instant::now() + interval;
                 }
                 match rx.recv_deadline(next_tick) {
-                    Ok((preferences, operation)) => post(Event::Finished(
-                        path.as_deref().ok_or(Issue::Unavailable).and_then(|path| if preferences.backend == Backend::Https { crate::https_sync::perform::<P>(path, &access, &machine, &preferences, operation) } else { perform(path, &access, &machine, &preferences, operation) })
-                    )),
+                    Ok(Request(preferences, operation, cancelled)) => {
+                        let result = crate::command_output::within(Duration::from_secs(300), move || cancelled.load(Ordering::Acquire), || {
+                            crate::command_output::check().map_err(|_| Issue::Changed)?;
+                            let path = path.as_deref().ok_or(Issue::Unavailable)?;
+                            if preferences.backend == Backend::Https {
+                                crate::https_sync::perform::<P>(path, &access, &machine, &preferences, operation)
+                            } else {
+                                perform(path, &access, &machine, &preferences, operation)
+                            }
+                        });
+                        post(Event::Finished(result));
+                    }
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 }
@@ -43,8 +55,8 @@ impl Worker {
         Ok(Self(tx))
     }
 
-    pub fn request(&self, preferences: Preferences, operation: Operation) -> bool {
-        self.0.send((preferences, operation)).is_ok()
+    pub fn request(&self, preferences: Preferences, operation: Operation, cancelled: Arc<AtomicBool>) -> bool {
+        self.0.send(Request(preferences, operation, cancelled)).is_ok()
     }
 }
 
@@ -174,6 +186,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
     if let Some(saved) = report.saved {
         if report.applied || current_remote.is_some() {
             let merged = sync::checkpoint(merge_into.as_deref().unwrap_or(&local), saved).map_err(Issue::Snapshot)?;
+            crate::command_output::check().map_err(|_| Issue::Changed)?;
             access.lock().expect("config access").save_sync(path, &local, &merged).map_err(|error| {
                 if error.kind() == io::ErrorKind::AlreadyExists { Issue::Changed } else { error.into() }
             })?;
@@ -221,7 +234,7 @@ where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
     command.current_dir(dir).args(["-c", "protocol.ext.allow=never", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"])
         .args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] { command.env_remove(key); }
-    command.output().map_err(|error| if error.kind() == io::ErrorKind::NotFound { Issue::GitMissing } else { Issue::Git(operation) })
+    crate::command_output::run::<Native>(command).map_err(|error| if error.kind() == io::ErrorKind::NotFound { Issue::GitMissing } else { Issue::Git(operation) })
 }
 
 fn git_ok<I, S>(dir: &Path, operation: &'static str, args: I) -> Result<Output, Issue>
@@ -433,6 +446,7 @@ impl Store {
         if new && (existing.is_some() || self.list()?.iter().any(|entry| entry.name.eq_ignore_ascii_case(name))) {
             return Err(Issue::Exists);
         }
+        crate::command_output::check().map_err(|_| Issue::Changed)?;
         if existing.as_deref() != Some(text) { atomic_write(&path, text)?; }
         self.publish(name, machine)
     }
@@ -441,6 +455,7 @@ impl Store {
         let _lock = self.lock_mutation()?;
         let path = self.path(name)?;
         if self.read(name)?.is_none() { return Err(Issue::Missing); }
+        crate::command_output::check().map_err(|_| Issue::Changed)?;
         fs::remove_file(path)?;
         self.publish(name, machine)
     }

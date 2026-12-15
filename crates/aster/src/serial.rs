@@ -9,6 +9,30 @@ use crate::session_output::Display;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
+#[derive(Default)]
+pub struct Scans {
+    next: u64,
+    pending: std::collections::HashMap<(u64, u64), u64>,
+}
+
+impl Scans {
+    pub fn start(&mut self, key: (u64, u64)) -> u64 {
+        self.next += 1;
+        self.pending.insert(key, self.next);
+        self.next
+    }
+
+    pub fn accept(&mut self, key: (u64, u64), scan: u64) -> bool {
+        if self.pending.get(&key) != Some(&scan) { return false; }
+        self.pending.remove(&key);
+        true
+    }
+
+    pub fn cancel(&mut self, key: (u64, u64)) { self.pending.remove(&key); }
+
+    pub fn close_window(&mut self, id: u64) { self.pending.retain(|&(window, _), _| window != id); }
+}
+
 struct Keys(Sender<Input>);
 
 impl Write for Keys {
@@ -205,6 +229,14 @@ fn forward(connection: session::Connection, keys: &Receiver<Input>, output: &Dis
         return Some(1);
     }
     code
+}
+
+pub fn prepare_retry_prompt(app: &mut aster_core::app::App, pane: aster_core::panes::PaneId) {
+    app.prepare_serial_retry(pane);
+    if let Some(terminal) = app.terminal(pane) {
+        let notice = aster_core::i18n::serial_disconnected();
+        terminal.lock().feed(format!("\r\n\x1b[0;2m{notice}\x1b[0m\r\n").as_bytes());
+    }
 }
 
 pub fn profiles() -> Vec<Profile> {

@@ -52,13 +52,62 @@ fn query_number(request: &Handle, info: u32) -> Option<u64> {
     String::from_utf16_lossy(&text[..len as usize / 2]).trim().parse().ok()
 }
 
-fn check_download(received: u64, total: Option<u64>, elapsed: Duration) -> Result<(), PlatformError> {
-    const LIMIT: u64 = 256 << 20;
-    if received > LIMIT || total.is_some_and(|size| size > LIMIT || received > size) {
-        return Err(PlatformError::new(-1, "invalid download size"));
-    }
+fn check_deadline(elapsed: Duration) -> Result<(), PlatformError> {
     if elapsed > Duration::from_secs(600) { return Err(PlatformError::new(-1, "download timed out")); }
     Ok(())
+}
+
+struct Callback {
+    events: std::sync::mpsc::Sender<(u32, u32)>,
+    _storage: Vec<u8>,
+}
+
+unsafe extern "system" fn download_status(_: *mut c_void, context: usize, event: u32, info: *mut c_void, len: u32) {
+    if context == 0 { return; }
+    let pointer = context as *mut Callback;
+    if event == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
+        unsafe { drop(Box::from_raw(pointer)); }
+        return;
+    }
+    let value = if event == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR && !info.is_null() {
+        unsafe { (*info.cast::<WINHTTP_ASYNC_RESULT>()).dwError }
+    } else { len };
+    let _ = unsafe { &*pointer }.events.send((event, value));
+}
+
+struct Pending {
+    events: std::sync::mpsc::Receiver<(u32, u32)>,
+    buffer: *mut u8,
+    context: usize,
+}
+
+impl Pending {
+    fn start(request: &Handle) -> Result<Self, PlatformError> {
+        let (events, rx) = std::sync::mpsc::channel();
+        let mut storage = vec![0; CHUNK];
+        let buffer = storage.as_mut_ptr();
+        let flags = WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE | WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE |
+            WINHTTP_CALLBACK_STATUS_READ_COMPLETE | WINHTTP_CALLBACK_STATUS_REQUEST_ERROR | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+        let old = unsafe { WinHttpSetStatusCallback(request.0, Some(download_status), flags, 0) };
+        if old.is_some_and(|callback| callback as usize == usize::MAX) { return Err(last("request callback")); }
+        let pointer = Box::into_raw(Box::new(Callback { events, _storage: storage }));
+        let value = pointer as usize;
+        if let Err(error) = unsafe { WinHttpSetOption(Some(request.0), WINHTTP_OPTION_CONTEXT_VALUE, Some(&value.to_ne_bytes())) } {
+            unsafe { drop(Box::from_raw(pointer)); }
+            return Err(context("request context")(error));
+        }
+        let context = value;
+        Ok(Self { events: rx, buffer, context })
+    }
+
+    fn wait(&self, expected: u32, transfer: &mut aster_platform::http::Download<'_>, started: std::time::Instant) -> Result<u32, PlatformError> {
+        let (event, value) = transfer.wait(&self.events, || check_deadline(started.elapsed()))?;
+        if event == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR {
+            return Err(PlatformError::new(i64::from(value), format!("HTTP request failed ({value})")));
+        }
+        if event != expected { return Err(PlatformError::new(-1, "unexpected download event")); }
+        Ok(value)
+    }
 }
 
 pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError> {
@@ -66,26 +115,25 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
     let endpoint = aster_platform::http::validate("GET", url, &[], &[]).map_err(|_| PlatformError::new(-1, "invalid https address"))?;
     let host = endpoint.host;
     let agent = HSTRING::from(format!("Aster/{}", env!("CARGO_PKG_VERSION")));
-    let session = Handle::new(unsafe { WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0) }, "WinHttpOpen")?;
+    let session = Handle::new(unsafe { WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), WINHTTP_FLAG_ASYNC) }, "WinHttpOpen")?;
     unsafe { WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS) }.map_err(context("WinHttpSetTimeouts"))?;
     let connection = Handle::new(unsafe { WinHttpConnect(session.0, &HSTRING::from(host), endpoint.port, 0) }, host)?;
     let request = Handle::new(unsafe { WinHttpOpenRequest(connection.0, &HSTRING::from("GET"), &HSTRING::from(endpoint.resource.as_str()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) }, url)?;
-    unsafe { WinHttpSendRequest(request.0, None, None, 0, 0, 0) }.map_err(context(host))?;
+    let pending = Pending::start(&request)?;
+    let mut download = aster_platform::http::Download::begin(out, progress, None)?;
+    unsafe { WinHttpSendRequest(request.0, None, None, 0, 0, pending.context) }.map_err(context(host))?;
+    pending.wait(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, &mut download, started)?;
     unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }.map_err(context(host))?;
-    let status = query_number(&request, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
-    if status != 200 {
-        return Err(PlatformError::new(status as i64, format!("{url}: HTTP {status}")));
-    }
+    pending.wait(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, &mut download, started)?;
+    aster_platform::http::check_response(query_number(&request, WINHTTP_QUERY_STATUS_CODE).and_then(|code| u16::try_from(code).ok()))?;
     let total = query_number(&request, WINHTTP_QUERY_CONTENT_LENGTH);
-    check_download(0, total, started.elapsed())?;
-    let mut buf = vec![0u8; CHUNK];
-    let mut download = aster_platform::http::Download::begin(out, progress, total)?;
+    download.checkpoint(total)?;
     loop {
-        let mut read = 0u32;
-        unsafe { WinHttpReadData(request.0, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut read) }.map_err(context(host))?;
-        check_download(download.received() + u64::from(read), total, started.elapsed())?;
+        unsafe { WinHttpReadData(request.0, pending.buffer.cast(), CHUNK as u32, std::ptr::null_mut()) }.map_err(context(host))?;
+        let read = pending.wait(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, &mut download, started)? as usize;
         if read == 0 { return download.finish(total); }
-        download.chunk(&buf[..read as usize], total)?;
+        if read > CHUNK { return Err(PlatformError::new(-1, "invalid response length")); }
+        download.chunk(unsafe { std::slice::from_raw_parts(pending.buffer, read) }, total)?;
     }
 }
 

@@ -1,0 +1,57 @@
+use super::*;
+use aster_core::{app::App, config::Config, profile::Profile};
+
+fn window() -> WindowState {
+    let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "a", &[])], true, None, Arc::new(|| {}));
+    app.open_default_tab();
+    app.open_default_tab();
+    app.session_checkpoint()
+}
+
+#[test]
+fn two_windows_end_session() {
+    let mut writes = Vec::new();
+    let mut last = None;
+    for count in [2, 1] {
+        let save = FinalSave::capture(last.as_ref(), || SessionState { windows: vec![window(); count], ..Default::default() });
+        save.commit(|state| { writes.push(state.to_text()); Ok(()) }).unwrap();
+        last = Some(save);
+    }
+    assert_eq!(writes.len(), 1);
+    assert_eq!(SessionState::parse(&writes[0]).unwrap().windows.len(), 2);
+}
+
+#[test]
+fn restart_from_tray_preserves_last_window_snapshot() {
+    for success in [true, false] {
+        let initial = FinalSave::capture(None, || SessionState { windows: vec![window()], ..Default::default() });
+        let mut text = None;
+        let result = initial.commit(|state| {
+            if !success { return Err(io::Error::other("write")); }
+            text = Some(state.to_text());
+            Ok(())
+        });
+        assert_eq!(result.is_ok(), success);
+        let tray = FinalSave::capture(Some(&initial), SessionState::default);
+        tray.commit(|state| { text = Some(state.to_text()); Ok(()) }).unwrap();
+        assert_eq!(SessionState::parse(&text.unwrap()).unwrap().windows[0].tabs.len(), 2);
+    }
+}
+
+#[test]
+fn restart_rechecks_layout_after_save() {
+    let mut revision = Revision::default();
+    let layout = |name: &str, pane| {
+        let mut saved = window();
+        saved.tabs[0].title = Some(name.into());
+        Layout(vec![(1, HashSet::from([pane]), saved)])
+    };
+    let first = revision.begin(layout("old", 1));
+    assert_eq!(revision.confirm(first, || layout("new", 1)), Some(false));
+    let second = revision.begin(layout("new", 1));
+    assert_eq!(revision.confirm(first, || panic!()), None);
+    assert_eq!(revision.confirm(second, || layout("new", 2)), Some(false));
+    let third = revision.begin(layout("new", 2));
+    assert_eq!(revision.confirm(third, || layout("new", 2)), Some(true));
+    assert_eq!(revision.confirm(third, || panic!()), None);
+}

@@ -9,13 +9,13 @@ fn no_ui_process_reads_and_closing_a_window_preserves_the_queued_save() {
     let ui = std::thread::current().id();
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
-    let (entered, busy) = bounded(1);
+    let (entered, busy) = unbounded();
     let (resume, gate) = bounded(1);
     app.set_folder_queue(spawns.folder_queue(move |pid| {
         if std::thread::current().id() == ui { counter.fetch_add(1, Ordering::SeqCst); return None; }
         assert_eq!(pid, 42);
         entered.send(()).unwrap();
-        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        if gate.recv_timeout(Duration::from_secs(5)).is_err() { return None; }
         Some("resolved".into())
     }, Arc::new(|| {})));
     app.open_default_tab();
@@ -45,7 +45,7 @@ fn no_ui_process_reads_and_closing_a_window_preserves_the_queued_save() {
     assert!(spawns.enqueue_save(move || stopped.send("stop".into()).unwrap()));
     assert!(read.try_recv().is_err());
     release.send(()).unwrap();
-    resume.send(()).unwrap();
+    drop(resume);
     assert!(read.recv_timeout(Duration::from_secs(5)).unwrap().contains("resolved"));
     assert_eq!(read.recv_timeout(Duration::from_secs(5)).unwrap(), "stop");
     drop(spawns);
@@ -267,4 +267,29 @@ fn blocked_cancelled_wait_does_not_hold_neighboring_closes() {
     worker.finish();
     assert_eq!(first.unwrap(), "detach");
     assert_eq!(second.unwrap(), "kill");
+}
+
+#[test]
+fn full_save_survives_stuck_spawn() {
+    let (spawns, worker) = LocalSpawns::new().unwrap();
+    let (entered, busy) = bounded(1);
+    let (resume, gate) = bounded(1);
+    spawns.queue.send(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = gate.recv();
+    })).unwrap();
+    busy.recv().unwrap();
+    let (events, order) = unbounded();
+    let mut store = crate::session_store::Store::start(|_| Ok(()), |_, _| {}).unwrap();
+    let saved = events.clone();
+    assert!(store.full(&spawns, move || saved.send("save").unwrap()));
+    spawns.stop(active_session(events), false);
+    let first = order.recv_timeout(Duration::from_secs(3));
+    let second = order.recv_timeout(Duration::from_secs(3));
+    resume.send(()).unwrap();
+    drop(store);
+    drop(spawns);
+    worker.finish();
+    assert_eq!(first, Ok("save"));
+    assert_eq!(second, Ok("kill"));
 }

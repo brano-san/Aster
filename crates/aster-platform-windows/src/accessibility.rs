@@ -34,8 +34,8 @@ impl Accessibility {
         Self { state, provider }
     }
 
-    pub(super) fn update(&self, tree: Tree) {
-        self.state.update(tree);
+    pub(super) fn update(&self, tree: Tree) -> bool {
+        self.state.update(tree)
     }
 
     pub(super) fn raw(&self, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -188,12 +188,12 @@ impl State {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn update(&self, tree: Tree) {
+    fn update(&self, tree: Tree) -> bool {
         let mut snapshot = self.lock();
-        let Some(hwnd) = snapshot.hwnd else { return };
+        if snapshot.hwnd.is_none() { return false; }
         let old = Arc::clone(&snapshot.tree);
         if old.as_ref() == &tree {
-            return;
+            return false;
         }
         let events = &mut snapshot.events;
         let wake = events.is_empty();
@@ -240,10 +240,7 @@ impl State {
         let post = wake && !events.is_empty();
         snapshot.documents.clear();
         snapshot.tree = Arc::new(tree);
-        drop(snapshot);
-        if post {
-            let _ = post_message(hwnd);
-        }
+        post
     }
 
     fn close(&self) {

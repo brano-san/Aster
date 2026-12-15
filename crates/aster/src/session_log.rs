@@ -1,7 +1,7 @@
 use aster_core::logging::{Job, Mode, Settings};
 use aster_core::secret_mask::{Patterns, PemState};
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +25,7 @@ struct Writer {
 #[derive(Default)]
 struct State {
     writer: Option<Writer>,
+    running: Option<u64>,
     closed: bool,
 }
 
@@ -48,6 +49,11 @@ impl Log {
             return;
         };
         if state.writer.as_ref().is_some_and(|w| !w.overflow.load(Ordering::Acquire)) { return; }
+        if let Some(serial) = state.running {
+            drop(state);
+            (self.status)(serial, false, Some(aster_core::i18n::t("Please wait…").to_owned()));
+            return;
+        }
         let mut registry = WORKERS.lock().unwrap();
         let Some(workers) = registry.as_mut() else { return };
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -56,15 +62,22 @@ impl Log {
         let folder = self.directory.clone();
         let overflow = Arc::new(AtomicBool::new(false));
         let failed = overflow.clone();
+        let owner = Arc::downgrade(&self.state);
         let handle = std::thread::Builder::new().name("aster-session-log".into()).spawn(move || {
             let result = run(job, folder.as_deref(), pid, rx, &failed, || status(serial, true, None));
             failed.store(true, Ordering::Release);
+            if let Some(owner) = owner.upgrade() {
+                let mut state = owner.lock().unwrap();
+                state.writer = None;
+                state.running = None;
+            }
             status(serial, false, result.err().map(|e| e.to_string()));
         });
         match handle {
             Ok(handle) => {
                 workers.retain(|(_, handle)| !handle.is_finished());
                 workers.push((Arc::downgrade(&self.state), handle));
+                state.running = Some(serial);
                 state.writer = Some(Writer { tx, overflow });
             }
             Err(error) => {
@@ -112,6 +125,10 @@ pub fn shutdown() {
     for (_, handle) in workers { let _ = handle.join(); }
 }
 
+fn flush_deadline(now: Instant, pending: bool) -> Option<Instant> {
+    pending.then(|| now + Duration::from_secs(1))
+}
+
 fn run(job: Job, base: Option<&Path>, pid: u32, rx: Receiver<Message>, failed: &AtomicBool, opened: impl FnOnce()) -> io::Result<()> {
     let dir = directory(&job.settings, base)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -120,15 +137,26 @@ fn run(job: Job, base: Option<&Path>, pid: u32, rx: Receiver<Message>, failed: &
     let mut out = BufWriter::new(create(&dir, &name)?);
     let mut stream = Stream::new(job.settings.mode, job.patterns);
     opened();
-    let mut next = Instant::now() + Duration::from_secs(1);
+    let mut next = None;
     loop {
-        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+        let message = match next {
+            Some(at) => rx.recv_deadline(at),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match message {
             Ok(Message::Data(bytes)) => stream.feed(&bytes, &mut out)?,
             Ok(Message::Mask(patterns)) => stream.set_mask(patterns),
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if Instant::now() >= next { out.flush()?; next = Instant::now() + Duration::from_secs(1); }
+        let now = Instant::now();
+        if next.is_some_and(|at| now >= at) {
+            out.flush()?;
+            next = None;
+        }
+        if next.is_none() || out.buffer().is_empty() {
+            next = flush_deadline(now, !out.buffer().is_empty());
+        }
     }
     stream.finish(&mut out)?;
     out.flush()?;
@@ -177,19 +205,13 @@ fn file_name_at(template: &str, profile: &str, host: &str, seconds: u64, pid: u3
 }
 
 fn create(dir: &Path, name: &str) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
+    use aster_platform::Platform;
     let path = Path::new(name);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let extension = path.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
     for index in 0..10000 {
         let path = if index == 0 { dir.join(name) } else { dir.join(format!("{stem} ({index}){extension}")) };
-        match options.open(path) {
+        match crate::Native::create_private_log(&path) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             result => return result,
         }

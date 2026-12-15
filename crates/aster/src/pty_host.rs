@@ -225,7 +225,7 @@ fn server<P: Platform>(endpoint: &str) -> io::Result<Option<Server>> {
     #[cfg(target_os = "linux")]
     if std::env::args().nth(3).as_deref() == Some("--handover") {
         let fd = std::env::args().nth(4).and_then(|v| v.parse().ok()).ok_or(io::ErrorKind::InvalidInput)?;
-        let transfer = aster_platform_linux::handover::restore(endpoint,fd)?;
+        let transfer = aster_platform_linux::handover::restore_inherited(endpoint,fd)?;
         let host = Arc::new(Host::new(transfer.next));
         adopt_transferred(transfer.sessions, |info,replay,spawned| host.adopt(info,replay,spawned));
         return Ok(Some(Server { listener:transfer.listener, token:Arc::from(transfer.token),host }));
@@ -258,6 +258,7 @@ fn serve<P: Platform>(endpoint: &str) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let mut upgrade = aster_platform_linux::handover::Upgrade::watch();
     let clients = Arc::new(AtomicUsize::new(0));
+    let mut retry = aster_platform::accept::AcceptRetry::default();
     let mut idle = Idle::default();
     tracing::info!("persistent terminal host started");
     loop {
@@ -276,7 +277,15 @@ fn serve<P: Platform>(endpoint: &str) -> io::Result<()> {
         let handover = upgrade.is_some() && clients.load(Ordering::Acquire) == 0;
         #[cfg(not(target_os = "linux"))]
         let handover = false;
-        if let Some(connection) = listener.accept(idle.accept_timeout(Instant::now(), handover))? {
+        let accepted = match listener.accept(idle.accept_timeout(Instant::now(), handover)) {
+            Ok(accepted) => { retry.reset(); accepted }
+            Err(error) => {
+                let kind = error.kind();
+                if retry.wait(error, std::thread::sleep)? { tracing::warn!("terminal host accept deferred: {kind}"); }
+                continue;
+            }
+        };
+        if let Some(connection) = accepted {
             idle.0 = None;
             let host = host.clone();
             let token = token.clone();

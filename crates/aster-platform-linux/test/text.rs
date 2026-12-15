@@ -93,3 +93,17 @@ fn late_defaults_and_fallback_invalidate_missing_glyphs() {
     assert!(text.apply_ready(worker::Ready::Fallback(0, vec![face])));
     assert_ne!(text.face_for(text.icons, None, 'A', false), text.icons);
 }
+
+#[test]
+fn placed_burst_releases_storage() {
+    let glyph = Placed { id: 1, cluster: 0, advance: 1., dx: 0., dy: 0. };
+    let mut placed = Vec::new();
+    for size in std::iter::once(1 << 20).chain(std::iter::repeat_n(80, 200)) {
+        placed.clear();
+        placed.resize(size, glyph);
+        trim_shape(&mut placed);
+    }
+    let bytes = placed.capacity() * size_of::<Placed>();
+    eprintln!("linux_placed_bytes={bytes}");
+    assert!(placed.capacity() <= 65536);
+}

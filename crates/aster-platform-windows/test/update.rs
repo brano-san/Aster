@@ -41,11 +41,14 @@ fn waiting_for_a_process_that_is_gone_returns_at_once() {
 
 #[test]
 fn downloads_limit_actual_bytes_and_duration_without_a_length_header() {
-    assert!(check_download(256 << 20, None, Duration::ZERO).is_ok());
-    assert!(check_download((256 << 20) + 1, None, Duration::ZERO).is_err());
-    assert!(check_download(0, Some(u64::MAX), Duration::ZERO).is_err());
-    assert!(check_download(4, Some(3), Duration::ZERO).is_err());
-    assert!(check_download(0, None, Duration::from_secs(601)).is_err());
+    use aster_platform::http::Download;
+    let mut output = Vec::new();
+    let mut accept = |_, _| true;
+    assert!(Download::begin(&mut output, &mut accept, Some(256 << 20)).is_ok());
+    assert!(Download::begin(&mut output, &mut accept, Some((256 << 20) + 1)).is_err());
+    assert!(Download::begin(&mut output, &mut accept, Some(u64::MAX)).is_err());
+    assert!(Download::begin(&mut output, &mut accept, Some(3)).unwrap().chunk(b"1234", None).is_err());
+    assert!(check_deadline(Duration::from_secs(601)).is_err());
     let mut bytes = Vec::new();
     assert!(download("https://example.com/\0", &mut bytes, &mut |_, _| true).is_err());
 }
@@ -74,4 +77,14 @@ fn launch_with_one_hundred_quoted_arguments_fits_initial_capacity() {
     let joined = crate::conpty::command_line("aster", &args);
     assert_eq!(joined.capacity(), joined.len() + 3);
     assert_eq!(joined, format!("aster {}", command_line(&args)));
+}
+
+#[test]
+fn closing_idle_download_releases_callback_storage() {
+    let session = Handle::new(unsafe { WinHttpOpen(w!("Aster"), WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), WINHTTP_FLAG_ASYNC) }, "session").unwrap();
+    let connection = Handle::new(unsafe { WinHttpConnect(session.0, w!("localhost"), 443, 0) }, "connection").unwrap();
+    let request = Handle::new(unsafe { WinHttpOpenRequest(connection.0, w!("GET"), w!("/"), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) }, "request").unwrap();
+    let pending = Pending::start(&request).unwrap();
+    drop(request);
+    assert_eq!(pending.events.recv_timeout(Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
 }

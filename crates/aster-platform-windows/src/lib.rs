@@ -43,6 +43,7 @@ mod shortcut;
 mod tray;
 mod update;
 mod url_scheme;
+mod hub_queue;
 mod window;
 
 pub use d3d::{D3dDevice, D3dRenderer};
@@ -133,6 +134,32 @@ impl Platform for Windows {
         let mut command = Self::hidden_command("cmd.exe");
         command.arg("/C").arg(script);
         Ok(command)
+    }
+
+    fn file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?; }
+        Ok((u64::from(info.dwVolumeSerialNumber), u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow)))
+    }
+
+    fn spawn_task(command: &mut std::process::Command) -> std::io::Result<aster_platform::child_pipe::Task> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
+        let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0) };
+        let mut child = Self::spawn_extension(command)?;
+        if let Err(error) = unsafe { AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle())) } {
+            if child.try_wait()?.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        }
+        let stop_tree = Box::new(move || unsafe { let _ = TerminateJobObject(HANDLE(job.as_raw_handle()), 1); });
+        Ok(aster_platform::child_pipe::Task { child, stop_tree })
     }
 
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
@@ -325,6 +352,7 @@ impl Platform for Windows {
     fn listen_pty_host(endpoint: &str) -> std::io::Result<Box<dyn aster_platform::host::persistent::Listener>> { pty_host::listen(endpoint) }
     fn connect_pty_host(endpoint: &str) -> std::io::Result<aster_platform::host::persistent::Connection> { pty_host::connect(endpoint) }
     fn start_pty_host(endpoint: &str) -> std::io::Result<()> { pty_host::start(endpoint) }
+    fn create_private_log(path: &std::path::Path) -> std::io::Result<std::fs::File> { pty_host::create_log(path) }
     fn create_pty_host_token(path: &std::path::Path) -> std::io::Result<std::fs::File> { pty_host::create_token(path) }
 
     fn ui_language() -> String {
@@ -382,7 +410,13 @@ impl Platform for Windows {
     }
 
     fn open(target: &str) {
-        open::enqueue(target);
+        Self::open_with(target, Box::new(|result| {
+            if let Err(error) = result { tracing::warn!("cannot open resource: {error}"); }
+        }));
+    }
+
+    fn open_with(target: &str, done: aster_platform::open_queue::Completion) {
+        open::enqueue(target, done);
     }
 }
 

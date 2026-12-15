@@ -12,11 +12,14 @@ const BATCH: Duration = Duration::from_millis(50);
 #[derive(Clone)]
 pub struct Signal {
     changed: Arc<AtomicBool>,
+    tail: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
     wake: crossbeam_channel::Sender<()>,
 }
 
 impl Signal {
+    pub fn tail(&self, pending: bool) { self.tail.store(pending, Ordering::Release); }
+
     pub fn notify(&self) {
         if !self.changed.swap(true, Ordering::Release) && !self.pending.swap(true, Ordering::AcqRel) { let _ = self.wake.try_send(()); }
     }
@@ -54,7 +57,7 @@ impl Schedule {
         self.deadlines.remove(&pane);
         if let Some(ring) = source.upgrade() {
             let signal = self.active.then(|| {
-                let signal = Signal { pending: self.pending.clone(), wake: self.wake.clone(), changed: Arc::default() };
+                let signal = Signal { pending: self.pending.clone(), wake: self.wake.clone(), changed: Arc::default(), tail: Arc::default() };
                 self.signals.insert(pane, signal.clone());
                 signal.notify();
                 signal
@@ -233,6 +236,12 @@ impl Stream {
         let pivot = self.last;
         use std::ops::Bound::{Excluded, Unbounded};
         for &pane in work.ready.range((Excluded(pivot), Unbounded)).chain(work.ready.range(..=pivot)) {
+            if delivered && budget != 0 && work.signals.get(&pane).is_some_and(|s| !s.tail.load(Ordering::Acquire)) {
+                let retry = now + BATCH;
+                let at = self.pending.get(&pane).and_then(|line| line.due).filter(|&at| at > now).unwrap_or(retry);
+                schedule(&mut work.deadlines, pane, at.min(retry));
+                continue;
+            }
             let Some(source) = sources.get(&pane).and_then(|weak| weak.upgrade()) else { continue };
             #[cfg(test)]
             tests::LOCKS.with(|n| n.set(n.get() + 1));

@@ -257,7 +257,15 @@ thread_local! {
 
 fn pump_context() -> Ctx {
     let vt = aster_vt::Terminal::new(aster_vt::Size::new(20, 4), Default::default(), Arc::new(|_| {}));
+    struct Idle;
+    impl Pty for Idle {
+        fn pid(&self) -> u32 { 4 }
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+    }
+    let pty: Arc<dyn Pty> = Arc::new(Idle);
     Ctx {
+        stopped: crate::pty_read::Stop::new(&pty),
         pane: 1, window: 1, id: 1, terminal: Arc::new(aster_vt::FairMutex::new(vt)), writer: unbounded().0,
         notes: unbounded().0, prompts: Prompts::new(), raw_output: RawOutput::default(),
         log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})),
@@ -440,17 +448,33 @@ fn archived_output_uses_one_log_message_per_input_slice() {
 }
 
 #[test]
-fn diagnostic_slice_borrows_plain_fragments_and_keeps_only_the_last_tail() {
-    let input = b"abcXYZ";
-    let mut slice = DiagnosticSlice::new(input);
-    slice.append(&input[..3], vec![1]);
-    slice.append(&input[3..], vec![2]);
-    assert!(slice.filtered.is_none());
-    assert_eq!(slice.borrowed, input.len());
-    slice.append(b"masked", vec![3]);
-    slice.append(&[], vec![4]);
-    assert_eq!(slice.filtered.unwrap(), b"abcXYZmasked");
-    assert_eq!(slice.tail.unwrap(), [4]);
+fn diagnostic_single_filtered_delivery() {
+    let ctx = pump_context();
+    let mut data = b"hidden\r\n\x1b]133;A\x07".to_vec();
+    data.extend(b"\x1b[2S".repeat(12));
+    data.resize(FEED_SLICE, b'x');
+    let reference = pump_context();
+    let log = ctx.log.pause_writer();
+    let mut expected = Vec::new();
+    let mut calls = 0;
+    for _ in 0..128 {
+        reference.terminal.lock().protect_input(b"hidden");
+        ctx.terminal.lock().protect_input(b"hidden");
+        aster_vt::Terminal::feed_shared(&reference.terminal, &data, |clean, tail| {
+            assert!(reference.terminal.try_lock_unfair().is_some());
+            assert!(clean.starts_with(b"<secret>"));
+            assert!(tail.is_empty());
+            expected.extend_from_slice(clean);
+            calls += 1;
+        });
+        ctx.deliver_slice(&data, true, false);
+    }
+    let (messages, written, overflow) = log();
+    assert_eq!((calls, messages, overflow), (128, 128, false));
+    assert!(written == expected);
+    assert!(ctx.raw_output.snapshot() == expected[expected.len().saturating_sub(RAW_LIMIT)..]);
+    ctx.deliver_slice(b"unrecorded", false, false);
+    assert!(!ctx.raw_output.snapshot().ends_with(b"unrecorded"));
 }
 
 #[test]
@@ -465,7 +489,7 @@ fn repeated_export_is_rejected_while_the_destination_is_blocked() {
         let wait = stalled.clone();
         let output = OutputFile::Buffer("x".repeat(1024 * 1024));
         let notify: Wake = Arc::new(move || { let _ = signal.send(()); });
-        if exports.save(42, output, move || { let _ = wait.recv(); None }, terminal.clone(), notify) { accepted += 1; }
+        if exports.start(42, notify, |wake| output.save(42, move || { let _ = wait.recv(); None }, terminal.clone(), wake)) { accepted += 1; }
     }
     eprintln!("MEASURE stalled exports={accepted} payload_bytes={}", accepted * 1024 * 1024);
     drop(release);
@@ -480,4 +504,78 @@ fn export_slots_limit_distinct_panes_and_release_on_failure() {
     assert!(exports.reserve(4).is_none());
     drop(slots);
     assert!(exports.reserve(4).is_some());
+}
+
+#[test]
+fn blocked_diagnostic_exports_share_pane_and_global_limits() {
+    let (release, stalled) = unbounded::<()>();
+    let (wake, finished) = unbounded();
+    let terminal = pump_context().terminal;
+    let raw = RawOutput::default();
+    raw.append(&vec![1; RAW_LIMIT]);
+    let exports = Exports::default();
+    let mut copies = 0;
+    let mut accepted = 0;
+    for pane in std::iter::repeat_n(42, 16).chain(1..=4) {
+        let signal = wake.clone();
+        let wait = stalled.clone();
+        let notify: Wake = Arc::new(move || { let _ = signal.send(()); });
+        SNAPSHOT_COPIES.set(0);
+        if exports.start(pane, notify, |wake| raw.save(pane, move || { let _ = wait.recv(); None }, terminal.clone(), wake, None)) {
+            accepted += 1;
+        }
+        copies += SNAPSHOT_COPIES.get();
+        if pane == 42 { assert_eq!(copies, RAW_LIMIT); }
+    }
+    eprintln!("diagnostics_workers={accepted} copied_bytes={copies}");
+    drop(release);
+    for _ in 0..accepted { finished.recv_timeout(Duration::from_secs(5)).unwrap(); }
+    assert_eq!((accepted, copies), (4, 4 * RAW_LIMIT));
+}
+
+#[test]
+fn exit_between_output_slices_stops_the_rest_of_the_batch() {
+    let ctx = pump_context();
+    let stop = ctx.stopped.clone();
+    ctx.flow.lock().unwrap().wake = Arc::new(move || stop.cancel());
+    ctx.deliver_slice(&vec![b'x'; FEED_SLICE * 3], true, true);
+    assert!(ctx.stopped.stopped());
+    assert_eq!(ctx.raw_output.snapshot().len(), FEED_SLICE);
+    assert!(ctx.stopped.publishing.try_lock().is_ok());
+}
+
+#[test]
+fn one_mib_burst_preserves_final_output_signal() {
+    let (send, wakes) = unbounded();
+    let (release, gate) = bounded::<()>(1);
+    let flow = OutputFlow::new(move || {
+        send.send(()).unwrap();
+        let _ = gate.recv();
+    });
+    (flow.wake)();
+    wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+    for _ in 1..128 { (flow.wake)(); }
+    drop(flow);
+    drop(release);
+    wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(wakes.recv_timeout(Duration::from_secs(5)), Err(crossbeam_channel::RecvTimeoutError::Disconnected)));
+    eprintln!("output_requests=128 window_signals=2");
+}
+
+#[test]
+fn raw_capacity_irregular() {
+    let mut peak = 0;
+    for size in [6000, 8191] {
+        let mut ring = Buffer::default();
+        for step in 0..(RAW_LIMIT * 3 / size) {
+            ring.append(&vec![step as u8; size]);
+            assert_eq!(ring.bytes.back(), Some(&(step as u8)));
+            let first = ((step + 1) * size).saturating_sub(RAW_LIMIT) / size;
+            assert_eq!(ring.bytes.front(), Some(&(first as u8)));
+        }
+        let bytes = ring.bytes.capacity() * size_of::<u8>();
+        eprintln!("raw_chunk={size} capacity_bytes={bytes}");
+        peak = peak.max(bytes);
+    }
+    assert!(peak <= RAW_LIMIT);
 }

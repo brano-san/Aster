@@ -217,3 +217,11 @@ fn sync_fixtures_with_identical_timestamps_are_distinct() {
     drop(first);
     assert!(second.0.is_dir());
 }
+
+#[test]
+fn sync_stalled_backend_releases_request() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let result = crate::command_output::within(Duration::ZERO, || false, || git(dir, "test", ["--version"]));
+    assert!(matches!(result, Err(Issue::Git("test"))));
+    assert!(git(dir, "test", ["--version"]).unwrap().status.success());
+}

@@ -194,3 +194,81 @@ impl Log {
         }
     }
 }
+
+#[test]
+fn blocked_log_restart_bounds_workers_and_drains_accepted_bytes() {
+    let dir = std::env::temp_dir().join(format!("aster-restart-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let (events, rx) = crossbeam_channel::unbounded();
+    let (release, gate) = bounded::<()>(1);
+    let wait = Duration::from_secs(30);
+    let log = Log::new(Some(dir.clone()), Arc::new(move |_, active, error| {
+        events.send((active, error)).unwrap();
+        if active { let _ = gate.recv_timeout(wait); }
+    }));
+    let mut admitted = 0;
+    for _ in 0..16 {
+        log.set(Some(raw_job()), 0);
+        let (active, error) = rx.recv_timeout(wait).unwrap();
+        if active {
+            admitted += 1;
+            for _ in 0..512 { log.record(&[1; 8192]); }
+        } else {
+            assert!(error.is_some());
+        }
+        log.set(None, 0);
+    }
+    let workers = WORKERS.lock().unwrap().as_ref().unwrap().iter().filter(|(state, _)| state.ptr_eq(&Arc::downgrade(&log.state))).count();
+    let queued_bytes = admitted * 512 * 8192 * size_of::<u8>();
+    eprintln!("log_attempts=16 active_workers={workers} queued_bytes={queued_bytes}");
+    drop(release);
+    for _ in 0..admitted { assert_eq!(rx.recv_timeout(wait).unwrap(), (false, None)); }
+    assert_eq!(std::fs::read(dir.join("logs/test.log")).unwrap(), vec![1; 512 * 8192]);
+    log.set(Some(raw_job()), 0);
+    assert_eq!(rx.recv_timeout(wait).unwrap(), (true, None));
+    log.record(b"second");
+    log.finish();
+    assert_eq!(rx.recv_timeout(wait).unwrap(), (false, None));
+    assert_eq!(std::fs::read(dir.join(format!("logs/test ({admitted}).log"))).unwrap(), b"second");
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(workers, 1);
+    assert_eq!(admitted, 1);
+}
+
+#[test]
+fn idle_log_disarms_after_flush() {
+    let start = Instant::now();
+    let mut next = flush_deadline(start, true);
+    let mut flushes = 0;
+    for tick in 1..=60 {
+        let now = start + Duration::from_secs(tick);
+        if next.is_some_and(|at| now >= at) {
+            flushes += 1;
+            next = flush_deadline(now, false);
+        }
+    }
+    eprintln!("idle_seconds=60 scheduled_flushes={flushes}");
+    assert_eq!(flushes, 1);
+    assert_eq!(next, None);
+}
+
+#[test]
+fn private_exports_use_platform_creation() {
+    let dir = std::env::temp_dir().join(format!("aster-sharing-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("session.log");
+    let mut log = create(&dir, "session.log").unwrap();
+    log.write_all(b"active").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"active");
+    #[cfg(windows)]
+    let exclusive = std::fs::OpenOptions::new().write(true).open(&path).is_err();
+    #[cfg(unix)]
+    let exclusive = {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata().unwrap().permissions().mode() & 0o077 == 0
+    };
+    drop(log);
+    drop(create(&dir, "session.log").unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), b"active");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(exclusive);
+}

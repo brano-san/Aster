@@ -29,6 +29,14 @@ pub fn validate<'a>(method: &str, url: &'a str, headers: &[(String, String)], bo
     Ok(Endpoint { host, port, resource })
 }
 
+pub fn check_response(status: Option<u16>) -> Result<(), PlatformError> {
+    match status {
+        Some(200) => Ok(()),
+        Some(code) => Err(PlatformError::new(i64::from(code), format!("HTTP {code}"))),
+        None => Err(PlatformError::new(-1, "missing response status")),
+    }
+}
+
 pub const CANCELLED: i64 = -2;
 pub const TOO_LARGE: i64 = -3;
 
@@ -49,6 +57,8 @@ impl<'a> Download<'a> {
     }
 
     fn check(&mut self, next: u64, total: Option<u64>) -> Result<(), PlatformError> {
+        const LIMIT: u64 = 256 << 20;
+        if next > LIMIT || total.is_some_and(|size| size > LIMIT) { return Err(PlatformError::new(TOO_LARGE, "invalid download size")); }
         if total.is_some() && self.total.is_some() && total != self.total {
             return Err(PlatformError::new(-1, "conflicting download sizes"));
         }
@@ -56,6 +66,22 @@ impl<'a> Download<'a> {
         if self.total.is_some_and(|size| next > size) { return Err(PlatformError::new(-1, "invalid download size")); }
         if !(self.progress)(next, self.total) { return Err(PlatformError::new(CANCELLED, "cancelled")); }
         Ok(())
+    }
+
+    pub fn checkpoint(&mut self, total: Option<u64>) -> Result<(), PlatformError> {
+        self.check(self.received, total)
+    }
+
+    pub fn wait<T>(&mut self, events: &std::sync::mpsc::Receiver<T>, mut deadline: impl FnMut() -> Result<(), PlatformError>) -> Result<T, PlatformError> {
+        use std::sync::mpsc::RecvTimeoutError;
+        loop {
+            deadline()?;
+            match events.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(value) => return Ok(value),
+                Err(RecvTimeoutError::Timeout) => self.checkpoint(None)?,
+                Err(RecvTimeoutError::Disconnected) => return Err(PlatformError::new(-1, "download interrupted")),
+            }
+        }
     }
 
     pub fn received(&self) -> u64 { self.received }
@@ -69,7 +95,7 @@ impl<'a> Download<'a> {
     }
 
     pub fn finish(mut self, total: Option<u64>) -> Result<(), PlatformError> {
-        if total.is_some() && total != self.total { self.check(self.received, total)?; }
+        self.checkpoint(total)?;
         if self.total.is_some_and(|t| t != self.received) {
             return Err(PlatformError::new(-1, format!("the connection closed after {} bytes", self.received)));
         }

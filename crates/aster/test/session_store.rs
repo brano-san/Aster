@@ -144,10 +144,10 @@ fn failed_install_removes_only_staged_file() {
 fn session_replace_keeps_private_mode() {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::temp_dir().join(format!("aster-session-private-{}.json", std::process::id()));
-    let state = drag_state();
+    let mut state = drag_state();
     persist(&path, &state).unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-    save(&path, state).unwrap();
+    save(&path, &mut state).unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     std::fs::remove_file(path).unwrap();
 }
@@ -313,5 +313,23 @@ fn partial_startup_and_unlock_collect_the_same_closed_tabs_in_order() {
         assert_eq!(unlocked.len(), usize::from(count > 0));
         let titles: Vec<_> = unlocked.iter().flat_map(|w| w.closed.iter()).map(|tab| tab.title.as_deref().unwrap()).collect();
         assert_eq!(titles, ["1-0", "1-1", "2-0", "2-1"][..count * 2]);
+    }
+}
+
+#[test]
+fn last_tab_history_survives_restart() {
+    let mut live = drag_state().windows.pop().unwrap();
+    let closed = live.tabs.pop().unwrap();
+    let history = WindowState { closed: vec![closed.clone()], ..Default::default() };
+    assert!(saved_windows([history.clone()].into_iter(), false).is_empty());
+    for with_live in [false, true] {
+        let windows = saved_windows([history.clone()].into_iter().chain(with_live.then(|| live.clone())), true);
+        let text = SessionState { windows, ..Default::default() }.to_text();
+        for restore in [true, false] {
+            let state = parse_startup(&text, restore, true).unwrap();
+            assert_eq!(state.windows.len(), 1);
+            assert_eq!(state.windows[0].has_layout(), with_live && restore);
+            assert_eq!(serde_json::to_value(&state.windows[0].closed).unwrap(), serde_json::json!([closed]));
+        }
     }
 }

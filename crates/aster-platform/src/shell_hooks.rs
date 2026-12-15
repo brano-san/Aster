@@ -29,6 +29,25 @@ pub fn interactive_powershell_args(args: &[String]) -> Option<Vec<String>> {
     Some(args)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StartupPlan { Interactive, Login }
+
+pub fn startup_plan(args: &[String], explicit_prompt: impl FnOnce() -> bool) -> Option<StartupPlan> {
+    let mut plan = StartupPlan::Interactive;
+    for arg in args {
+        match arg.as_str() {
+            "-i" => {}
+            "-l" | "-il" | "-li" | "--login" => plan = StartupPlan::Login,
+            _ => return None,
+        }
+    }
+    (plan != StartupPlan::Login || !explicit_prompt()).then_some(plan)
+}
+
+pub fn startup_file_args(path: String) -> Vec<String> {
+    vec!["--rcfile".into(), path, "-i".into()]
+}
+
 pub fn fish_quote(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
     quoted.push('\'');

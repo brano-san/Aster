@@ -32,3 +32,17 @@ fn powershell_without_a_command_gets_the_marks() {
     assert_eq!(&args[..3], ["-NoLogo", "-NoExit", "-EncodedCommand"]);
     assert_eq!(interactive_powershell_args(&strings(&["-Command", "dir"])), None);
 }
+
+#[test]
+fn interactive_startup_plan_matches_both_adapters() {
+    for args in [&[][..], &["-i"], &["-i", "-i"]] {
+        assert_eq!(startup_plan(&strings(args), || panic!()), Some(StartupPlan::Interactive));
+    }
+    for flag in ["-l", "-il", "-li", "--login"] {
+        let args = strings(&["-i", flag]);
+        assert_eq!(startup_plan(&args, || false), Some(StartupPlan::Login));
+        assert_eq!(startup_plan(&args, || true), None);
+    }
+    assert_eq!(startup_plan(&strings(&["-c", "one"]), || panic!()), None);
+    assert_eq!(startup_file_args("a b".into()), ["--rcfile", "a b", "-i"]);
+}

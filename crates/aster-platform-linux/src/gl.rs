@@ -499,7 +499,21 @@ impl GlRenderer {
     }
 
     pub fn render(&mut self, list: &DrawList) -> Result<(), RenderError> {
+        self.render_with(list, false, || {})
+    }
+
+    pub(crate) fn render_with(&mut self, list: &DrawList, exposed: bool, before_swap: impl FnOnce()) -> Result<(), RenderError> {
         let _span = tracing::trace_span!("render", n = list.instances.len()).entered();
+        let force = exposed || matches!(self.target, Target::Offscreen(..)) || crate::capture::current().is_some();
+        let mut frames = std::mem::take(&mut self.frames);
+        let result = aster_platform::presentation::submit(&mut frames, list, self.size, force, |dirty| {
+            self.draw(list, dirty, before_swap).map(|()| true)
+        });
+        self.frames = frames;
+        result
+    }
+
+    fn draw(&mut self, list: &DrawList, changes: &[aster_gfx::damage::Bounds], before_swap: impl FnOnce()) -> Result<(), RenderError> {
         if self.lost { return Err(RenderError::DeviceLost); }
         self.make_current()?;
         let s = &*self.shared;
@@ -546,7 +560,7 @@ impl GlRenderer {
         }
         match &self.target {
             Target::Window(surface) => {
-                let changes = self.frames.changes(list,self.size);
+                before_swap();
                 if changes.is_empty() { surface.swap_buffers(&s.context).map_err(classify) }
                 else {
                     let rects: Vec<_> = changes.iter().map(|r| glutin::surface::Rect::new(r.x,h as i32-r.bottom,r.right-r.x,r.bottom-r.y)).collect();

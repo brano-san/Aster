@@ -39,12 +39,19 @@ pub(crate) fn display() -> Option<OwnedDisplayHandle> {
 
 enum Command {
     Shortcut(Option<(Key, Mods)>, Box<dyn FnOnce(bool) + Send>),
-    Open(WindowOptions),
+    Open(WindowOptions, Option<aster_platform::OpenId>),
     Close(WindowId),
     TerminalClipboard(WindowId, bool, aster_platform::ClipboardReceiver),
-    Copy(String, Option<String>),
+    Copy(String, Option<String>, Option<aster_platform::ClipboardFailure>),
     PastePrimary(WindowId, PasteTarget),
     CopyPrimary(String),
+}
+
+fn copy_result<T, E: std::fmt::Display>(result: Result<T, E>, failure: Option<aster_platform::ClipboardFailure>) {
+    if let Err(e) = result {
+        tracing::warn!("cannot set the clipboard: {e}");
+        if let Some(report) = failure { report(); }
+    }
 }
 
 fn clipboard_offer(text: String, html: Option<String>) -> Box<dyn DataTransferSend> {
@@ -71,6 +78,7 @@ pub struct LinuxWindow {
     id: WindowId,
     raw: Arc<dyn winit::window::Window>,
     commands: Commands,
+    clipboard_failure: RefCell<Option<aster_platform::ClipboardFailure>>,
     notification_tx: mpsc::Sender<(WindowId, Event)>,
     notification_waker: LinuxWaker,
     accessibility: Arc<Bridge>,
@@ -81,6 +89,8 @@ pub struct LinuxWindow {
     edge: Cell<Option<ResizeDirection>>,
     timer: Cell<Option<Instant>>,
     occluded: Cell<bool>,
+    requested: Cell<bool>,
+    pub(crate) exposed: std::rc::Rc<Cell<bool>>,
     dock_spec: Cell<Option<DockSpec>>,
     dock_slide: Cell<Option<DockSlide>>,
     position: Cell<Option<(i32, i32)>>,
@@ -180,6 +190,7 @@ impl Window for LinuxWindow {
     }
 
     fn request_redraw(&self) {
+        self.requested.set(true);
         self.raw.request_redraw();
     }
 
@@ -251,7 +262,11 @@ impl Window for LinuxWindow {
     }
 
     fn open_window(&self, opts: WindowOptions) {
-        self.commands.borrow_mut().push(Command::Open(opts));
+        self.commands.borrow_mut().push(Command::Open(opts, None));
+    }
+
+    fn open_window_for(&self, request: aster_platform::OpenId, opts: WindowOptions) {
+        self.commands.borrow_mut().push(Command::Open(opts, Some(request)));
     }
 
     fn placement(&self) -> Placement {
@@ -276,14 +291,18 @@ impl Window for LinuxWindow {
         Ok(())
     }
 
+    fn set_clipboard_failure(&self, failure: aster_platform::ClipboardFailure) {
+        self.clipboard_failure.replace(Some(failure));
+    }
+
     fn set_clipboard_text(&self, text: &str) {
         if !text.is_empty() {
-            self.commands.borrow_mut().push(Command::Copy(text.to_owned(), None));
+            self.commands.borrow_mut().push(Command::Copy(text.to_owned(), None, self.clipboard_failure.borrow().clone()));
         }
     }
 
     fn set_clipboard_html(&self, text: &str, html: &str) {
-        if !text.is_empty() { self.commands.borrow_mut().push(Command::Copy(text.to_owned(), Some(html.to_owned()))); }
+        if !text.is_empty() { self.commands.borrow_mut().push(Command::Copy(text.to_owned(), Some(html.to_owned()), self.clipboard_failure.borrow().clone())); }
     }
 
     fn set_ime_area(&self, area: Rect) {
@@ -316,6 +335,7 @@ impl Window for LinuxWindow {
     }
 
     fn set_visible(&self, visible: bool) {
+        self.exposed.set(true);
         self.raw.set_visible(visible);
         if visible {
             self.raw.focus_window();
@@ -583,6 +603,10 @@ impl Waker for LinuxWaker {
         if self.pending.request(None) { self.proxy.wake_up(); }
     }
 
+    fn wake_effects(&self, window: WindowId) {
+        if self.pending.effects(window) { self.proxy.wake_up(); }
+    }
+
     fn wake_window(&self, window: WindowId) {
         if self.pending.request(Some(window)) { self.proxy.wake_up(); }
     }
@@ -609,7 +633,7 @@ impl WindowSystem for LinuxWindows {
 
     fn run<H: WindowHandler<Self>>(mut self, first: WindowOptions, handler: H) -> Result<(), PlatformError> {
         let (commands, waiting) = if first.visible {
-            (vec![Command::Open(first)], None)
+            (vec![Command::Open(first, None)], None)
         } else {
             (Vec::new(), Some(WindowOptions { visible: true, ..first }))
         };
@@ -864,7 +888,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             }
             for command in commands {
                 match command {
-                    Command::Open(opts) => self.open(el, opts),
+                    Command::Open(opts, request) => self.open(el, opts, request),
                     Command::Shortcut(key, report) => {
                         let tx = self.hotkey_tx.clone();
                         let wake = self.notification_waker.clone();
@@ -901,11 +925,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                             if let Err(e) = ext.set_primary_selection(clipboard_offer(text, None)) { tracing::debug!("cannot set primary selection: {e}"); }
                         }
                     }
-                    Command::Copy(text, html) => {
-                        if let Err(e) = el.set_clipboard(clipboard_offer(text, html)) {
-                            tracing::warn!("cannot set the clipboard: {e}");
-                        }
-                    }
+                    Command::Copy(text, html, failure) => copy_result(el.set_clipboard(clipboard_offer(text, html)), failure),
                 }
             }
         }
@@ -933,7 +953,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
         }
     }
 
-    fn open(&mut self, el: &dyn ActiveEventLoop, opts: WindowOptions) {
+    fn open(&mut self, el: &dyn ActiveEventLoop, opts: WindowOptions, request: Option<aster_platform::OpenId>) {
         let mut attrs = WindowAttributes::default()
             .with_title(opts.title)
             .with_window_icon(crate::desktop::window_icon())
@@ -962,6 +982,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
         let raw: Arc<dyn winit::window::Window> = match el.create_window(attrs) {
             Ok(raw) => Arc::from(raw),
             Err(e) => {
+                self.handler.open_failed(request);
                 self.error.get_or_insert_with(|| PlatformError::new(-1, format!("cannot open a window: {e}")));
                 return;
             }
@@ -980,6 +1001,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             scale: Cell::new(raw.scale_factor() as f32),
             raw,
             commands: self.commands.clone(),
+            clipboard_failure: RefCell::default(),
             notification_tx: self.notification_tx.clone(),
             notification_waker: self.notification_waker.clone(),
             accessibility: self.accessibility.clone(),
@@ -989,6 +1011,8 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             edge: Cell::new(None),
             timer: Cell::new(None),
             occluded: Cell::new(false),
+            requested: Cell::new(false),
+            exposed: std::rc::Rc::new(Cell::new(true)),
             dock_spec: Cell::new(None),
             dock_slide: Cell::new(None),
             position: Cell::new(None),
@@ -997,7 +1021,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
         };
         self.nodes.push(Node { window, last_click: None, pointer: (0.0, 0.0) });
         let node = self.nodes.last().expect("node");
-        match self.handler.created(&node.window, placement.is_some()) {
+        match self.handler.created_for(&node.window, placement.is_some(), request) {
             aster_core::config::StartState::Normal => {}
             aster_core::config::StartState::Maximized => node.window.raw.set_maximized(true),
             aster_core::config::StartState::FullScreen => node.window.raw.set_fullscreen(Some(Fullscreen::Borderless(None))),
@@ -1075,8 +1099,12 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
         let (handler, node) = (&mut self.handler, &mut self.nodes[i]);
         let w = &node.window;
         match event {
-            WindowEvent::RedrawRequested => handler.redraw(w),
+            WindowEvent::RedrawRequested => {
+                if !w.requested.replace(false) { w.exposed.set(true); }
+                handler.redraw(w);
+            }
             WindowEvent::Occluded(hidden) => {
+                w.exposed.set(true);
                 if w.occluded.replace(hidden) && !hidden { w.request_redraw(); }
             }
             WindowEvent::Moved(at) => {
@@ -1086,6 +1114,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                 }
             }
             WindowEvent::SurfaceResized(size) => {
+                w.exposed.set(true);
                 w.size.set((size.width, size.height));
                 handler.event(w, Event::Resized { width: size.width, height: size.height });
             }
@@ -1174,10 +1203,11 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
             }
         }
         if self.waiting.is_some() && self.handler.background_woken() {
-            self.commands.borrow_mut().extend(self.waiting.take().map(Command::Open));
+            self.commands.borrow_mut().extend(self.waiting.take().map(|opts| Command::Open(opts, None)));
         }
         dispatch_hotkeys(&self.hotkeys, &self.nodes, |node| self.handler.event(&node.window, Event::GlobalHotkey));
         for (window, event) in self.notification_events.try_iter() {
+            let Some(window) = self.handler.notification_event(window, &event) else { continue };
             if let Some(node) = self.nodes.iter().find(|node| node.window.id == window) {
                 self.handler.event(&node.window, event);
             }
@@ -1196,7 +1226,9 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
             }
         }
         if !self.nodes.is_empty() { self.handler.before_wake(); }
-        targets.dispatch(&self.nodes, |node| node.window.id, |node| self.handler.woken(&node.window));
+        targets.dispatch_with(&self.nodes, |node| node.window.id, |node, full| {
+            if full { self.handler.woken(&node.window); } else { self.handler.effects_ready(&node.window); }
+        });
         self.settle(el);
     }
 
@@ -1233,7 +1265,11 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
                             if bytes.len() > MAX_CLIPBOARD_IMAGE { return Err(std::io::Error::other("clipboard image exceeds size limit")); }
                             Ok(ClipboardData::Png(bytes))
                         })
-                    } else { value.try_as_string().map(ClipboardData::Text) };
+                    } else {
+                        value.try_as_string()
+                            .and_then(|text| crate::transfer_reads::bounded_text(text, 64 << 20))
+                            .map(ClipboardData::Text)
+                    };
                     TransferData::Clipboard(data)
                 }, move || wake.wake());
                 match job {

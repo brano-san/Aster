@@ -210,3 +210,26 @@ fn glyph_runs_reuse_storage_and_keep_cluster_positions() {
     runs.clear();
     assert_eq!((runs.rows.capacity(), runs.glyphs.capacity()), (0, 0));
 }
+
+#[test]
+fn native_shape_burst() {
+    let mut text = DWriteText::new().unwrap();
+    let mut shaped = ShapedText::default();
+    let style = FontStyle::new(FontFamily::Mono, 16.0, false);
+    let long = "x".repeat(1 << 20);
+    let small = "x".repeat(80);
+    let mut retained = 0;
+    for step in 0..2 {
+        let start = std::time::Instant::now();
+        text.shape(&long, style, &mut shaped);
+        let elapsed = start.elapsed();
+        let bytes = || text.wide.capacity() * size_of::<u16>() + text.byte_of.capacity() * size_of::<u32>();
+        let idle = bytes();
+        for _ in 0..200 { text.shape(&small, style, &mut shaped); }
+        assert_eq!(shaped.glyphs.len(), 80);
+        let warm = text.wide.capacity() * size_of::<u16>() + text.byte_of.capacity() * size_of::<u32>();
+        eprintln!("native_shape={step} idle_bytes={idle} warm_bytes={warm} long_us={}", elapsed.as_micros());
+        retained = retained.max(idle.max(warm));
+    }
+    assert!(retained <= 65536 * 6);
+}

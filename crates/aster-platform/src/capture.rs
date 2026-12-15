@@ -78,27 +78,37 @@ fn crc32(data: &[u8]) -> u32 {
 pub fn rgb_rows(w: u32, h: u32, raw: &[u8], crc: fn(&[u8]) -> u32) -> Vec<u8> {
     const ONE_BLACK_PIXEL: [u8; 4] = [0, 0, 0, 0];
     let (w, h, raw) = if w == 0 || h == 0 || raw.is_empty() { (1, 1, &ONE_BLACK_PIXEL[..]) } else { (w, h, raw) };
-    let mut z = vec![0x78, 0x01];
-    let blocks: Vec<&[u8]> = raw.chunks(0xFFFF).collect();
-    for (i, b) in blocks.iter().enumerate() {
-        let n = b.len() as u16;
-        z.push(u8::from(i + 1 == blocks.len()));
-        z.extend(n.to_le_bytes());
-        z.extend((!n).to_le_bytes());
-        z.extend_from_slice(b);
+    let blocks = raw.chunks(0xFFFF);
+    let count = blocks.len();
+    let mut out = Vec::with_capacity(63 + raw.len() + count * 5);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], crc: fn(&[u8]) -> u32, write: impl FnOnce(&mut Vec<u8>)) {
+        let start = out.len();
+        out.extend([0; 4]);
+        out.extend_from_slice(kind);
+        write(out);
+        let len = (out.len() - start - 8) as u32;
+        out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+        out.extend(crc(&out[start + 4..]).to_be_bytes());
     }
-    let (a, b) = raw.iter().fold((1u32, 0u32), |(a, b), &x| ((a + x as u32) % 65521, (b + a + x as u32) % 65521));
-    z.extend(((b << 16) | a).to_be_bytes());
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut chunk = |kind: &[u8], data: &[u8]| {
-        out.extend((data.len() as u32).to_be_bytes());
-        let body = [kind, data].concat();
-        out.extend_from_slice(&body);
-        out.extend(crc(&body).to_be_bytes());
-    };
-    chunk(b"IHDR", &[&w.to_be_bytes()[..], &h.to_be_bytes(), &[8, 2, 0, 0, 0]].concat());
-    chunk(b"IDAT", &z);
-    chunk(b"IEND", &[]);
+    chunk(&mut out, b"IHDR", crc, |out| {
+        out.extend(w.to_be_bytes());
+        out.extend(h.to_be_bytes());
+        out.extend([8, 2, 0, 0, 0]);
+    });
+    chunk(&mut out, b"IDAT", crc, |out| {
+        out.extend([0x78, 0x01]);
+        for (i, block) in blocks.enumerate() {
+            let n = block.len() as u16;
+            out.push(u8::from(i + 1 == count));
+            out.extend(n.to_le_bytes());
+            out.extend((!n).to_le_bytes());
+            out.extend_from_slice(block);
+        }
+        let (a, b) = raw.iter().fold((1u32, 0u32), |(a, b), &x| ((a + x as u32) % 65521, (b + a + x as u32) % 65521));
+        out.extend(((b << 16) | a).to_be_bytes());
+    });
+    chunk(&mut out, b"IEND", crc, |_| {});
     out
 }
 

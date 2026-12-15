@@ -25,7 +25,7 @@ fn launch_editor(command: &mut std::process::Command) -> bool {
     { command.spawn().is_ok() }
 }
 
-pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str) -> bool {
+pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str, open: impl FnOnce(&str)) -> bool {
     let Some((real_path, location)) = local_target(target, cwd) else { return false };
     let Ok(metadata) = real_path.metadata() else { return false };
     let Some(path) = display_path(&real_path) else { return false };
@@ -45,12 +45,12 @@ pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str) -> boo
         }
         if !open_text_editor::<P>(path) {
             let Some(parent) = Path::new(path).parent().and_then(Path::to_str) else { return false };
-            P::open(parent);
+            open(parent);
         }
         return true;
     }
     if metadata.is_dir() {
-        P::open(path);
+        open(path);
         return true;
     }
     false

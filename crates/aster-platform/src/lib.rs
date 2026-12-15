@@ -1,3 +1,4 @@
+pub mod accept;
 pub mod atomic_file;
 pub mod capture;
 pub mod child_pipe;
@@ -15,6 +16,9 @@ pub const BASH_LOGIN_BRIDGE: &str = "source \"$ASTER_BASH_RC\"; __aster_prepare_
 pub const ZSH_MARKS: &str = include_str!("zsh_marks.sh");
 pub const FISH_MARKS: &str = include_str!("fish_marks.fish");
 pub mod monitors;
+pub mod presentation;
+pub mod open_queue;
+pub mod text_index;
 
 use aster_core::input::{CursorIcon, Event, HitArea, PasteTarget};
 use aster_core::profile::Profile;
@@ -130,10 +134,12 @@ pub struct WindowOptions {
 }
 
 pub type WindowId = u64;
+pub type OpenId = u64;
 
 pub trait Waker: Clone + Send + Sync + 'static {
     fn wake(&self);
     fn wake_window(&self, _window: WindowId) { self.wake(); }
+    fn wake_effects(&self, window: WindowId) { self.wake_window(window); }
 }
 
 pub const MAX_CLIPBOARD_IMAGE: usize = 64 * 1024 * 1024;
@@ -163,6 +169,7 @@ pub trait Window {
     fn request_quit(&self) {}
     fn activate(&self);
     fn open_window(&self, opts: WindowOptions);
+    fn open_window_for(&self, _request: OpenId, opts: WindowOptions) { self.open_window(opts); }
     fn placement(&self) -> Placement;
     const USES_PRIMARY_SELECTION: bool;
     fn set_primary_selection(&self, text: &str);
@@ -197,14 +204,27 @@ pub trait WindowHandler<W: WindowSystem> {
     fn tray_enabled(&self) -> bool { false }
     fn quitting(&mut self, _quitting: bool) {}
     fn confirming_close(&self, _window: &W::Window) -> bool { false }
+    fn notification_window(&mut self, original: WindowId, _target: aster_core::notifications::Target, _consume: bool) -> Option<WindowId> { Some(original) }
+    fn notification_event(&mut self, original: WindowId, event: &Event) -> Option<WindowId> {
+        match *event {
+            Event::NotificationClicked(target) => self.notification_window(original, target, true),
+            Event::NotificationEnded(target, reason) => self.notification_window(original, target, reason != aster_core::notifications::NotificationEnd::TimedOut),
+            _ => Some(original),
+        }
+    }
     fn background_woken(&mut self) -> bool { false }
     fn created(&mut self, window: &W::Window, restored: bool) -> aster_core::config::StartState;
+    fn created_for(&mut self, window: &W::Window, restored: bool, _request: Option<OpenId>) -> aster_core::config::StartState {
+        self.created(window, restored)
+    }
+    fn open_failed(&mut self, _request: Option<OpenId>) {}
     fn event(&mut self, window: &W::Window, event: Event);
     fn hit_test(&mut self, window: &W::Window, x: f32, y: f32) -> HitArea;
     fn redraw(&mut self, window: &W::Window);
     fn before_wake(&mut self) {}
     fn before_wait(&mut self, _now: std::time::Instant) -> Option<std::time::Instant> { None }
     fn woken(&mut self, window: &W::Window);
+    fn effects_ready(&mut self, window: &W::Window) { self.woken(window); }
     fn destroyed(&mut self, window: &W::Window);
 }
 
@@ -298,9 +318,13 @@ pub trait Pty: Send + Sync {
     fn wait_host_close(&self, _timeout: std::time::Duration) -> bool { true }
 }
 
+pub trait OutputReader: Read + Send + std::any::Any {}
+
+impl<T: Read + Send + std::any::Any> OutputReader for T {}
+
 pub struct Spawned {
     pub pty: Box<dyn Pty>,
-    pub reader: Box<dyn Read + Send>,
+    pub reader: Box<dyn OutputReader>,
     pub writer: Box<dyn Write + Send>,
     pub raw: Option<Box<dyn Write + Send>>,
     pub wait: Box<dyn FnOnce() -> Option<u32> + Send>,
@@ -350,10 +374,13 @@ pub trait Platform: 'static {
     }
     fn child_pipe(reader: std::io::PipeReader) -> std::io::Result<child_pipe::Pipe>;
     fn child_input(writer: std::io::PipeWriter) -> std::io::Result<child_pipe::Sink>;
+    fn file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)>;
+    fn spawn_task(command: &mut std::process::Command) -> std::io::Result<child_pipe::Task>;
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child>;
     fn config_dir() -> Option<PathBuf>;
     fn home_dir() -> Option<PathBuf>;
     fn open(target: &str);
+    fn open_with(target: &str, done: open_queue::Completion);
 
     fn reveal_file(path: &std::path::Path) {
         if let Some(parent) = path.parent() {
@@ -399,6 +426,7 @@ pub trait Platform: 'static {
     fn connect_pty_host(endpoint: &str) -> std::io::Result<host::persistent::Connection>;
     fn start_pty_host(endpoint: &str) -> std::io::Result<()>;
     fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> { Self::create_pty_host_token(path) }
+    fn create_private_log(path: &std::path::Path) -> std::io::Result<std::fs::File> { Self::create_private_file(path) }
     fn create_pty_host_token(path: &std::path::Path) -> std::io::Result<std::fs::File>;
     fn downloads_dir() -> Option<PathBuf>;
     fn secret_get(key: &str) -> Option<String>;

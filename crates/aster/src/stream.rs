@@ -70,16 +70,15 @@ impl Pty for StreamPty {
 
 impl Write for Keys {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let (processed, echo) = {
+        let (send, echo) = {
             let mut outgoing = self.outgoing.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
-            let mut processed = outgoing.feed(buf);
-            let echo = (!processed.echo.is_empty()).then(|| self.display.stage(std::mem::take(&mut processed.echo)));
-            (processed, echo)
+            let (send, echo) = outgoing.feed_echo(buf);
+            (send, (!echo.is_empty()).then(|| self.display.stage_echo(echo)))
         };
         if let Some(publish) = echo { publish(); }
-        if !processed.send.is_empty() {
+        if !send.is_empty() {
             let mut line = self.line.lock().map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-            line.write_all(&processed.send)?;
+            line.write_all(&send)?;
             line.flush()?;
         }
         Ok(buf.len())
@@ -174,6 +173,7 @@ fn wrap_display(spawned: Spawned, mut options: aster_proto::stream::StreamOption
         let mut buf = vec![0u8; 64 * 1024];
         while reading.ready() {
             let n = match reader.read(&mut buf) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => return,
                 Ok(n) => n,
             };
@@ -184,7 +184,7 @@ fn wrap_display(spawned: Spawned, mut options: aster_proto::stream::StreamOption
             if !received.display.is_empty() {
                 let publish = {
                     let mut editor = input.lock().unwrap();
-                    data_tx.stage(editor.device_output(received.display, aster_vt::character_width))
+                    data_tx.stage_echo(editor.device_echo(received.display, aster_vt::character_width))
                 };
                 if !publish() { return; }
             }

@@ -142,3 +142,14 @@ fn key_file_order_builds_a_bounded_number_of_sort_keys() {
     assert_eq!(list, expected);
     assert!(calls <= list.len() * 2 + 1);
 }
+
+#[test]
+fn listing_passes_entries_without_rebuilding() {
+    let entries = vec![sftp::Entry { name: "notes".into(), dir: false, link: false, size: 12, modified: None, mode: None }; 10000];
+    let storage = entries.as_ptr();
+    let reply = file_reply(sftp::Reply::Listing { id: 8, path: "/".into(), entries });
+    let FileReply::Listing { id, entries, .. } = reply else { panic!() };
+    assert_eq!(id, 8);
+    assert_eq!(entries.as_ptr(), storage);
+    assert_eq!(entries.len(), 10000);
+}

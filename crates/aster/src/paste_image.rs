@@ -1,10 +1,45 @@
 use aster_platform::{ClipboardData, MAX_CLIPBOARD_IMAGE};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use crate::byte_credit::Credit;
 
-pub enum Content { Text(String), Image(PathBuf) }
+pub enum Content { Text(String, Credit), Image(Prepared) }
+
+fn reserve_text(text: String, used: &Arc<AtomicUsize>) -> io::Result<Content> {
+    let credit = Credit::reserve(used, text.capacity(), MAX_PENDING_TEXT).ok_or(io::ErrorKind::ResourceBusy)?;
+    Ok(Content::Text(text, credit))
+}
+
+type Cleanup = crossbeam_channel::Sender<PathBuf>;
+
+pub struct Prepared {
+    path: Option<PathBuf>,
+    cleanup: Cleanup,
+}
+
+impl Prepared {
+    fn new(path: PathBuf, cleanup: Cleanup) -> Self { Self { path: Some(path), cleanup } }
+
+    fn claim(mut self) -> PathBuf { self.path.take().unwrap() }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() { let _ = self.cleanup.send(path); }
+    }
+}
+
+fn discard(path: PathBuf) {
+    if path.parent().is_some_and(|p| check_directory(p).is_ok()) {
+        if let Err(error) = fs::remove_file(path) {
+            if error.kind() != io::ErrorKind::NotFound { tracing::warn!("failed to remove cancelled paste: {error}"); }
+        }
+    }
+}
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid clipboard image") }
 
@@ -118,11 +153,8 @@ fn reserve(dir: &Path, time: SystemTime) -> io::Result<(PathBuf, File)> {
     let timestamp = time.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     for serial in 0..1000 {
         let path = dir.join(format!("aster-paste-{}.png", timestamp + serial));
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-        match options.open(&path) {
+        use aster_platform::Platform;
+        match crate::Native::create_private_file(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -145,7 +177,7 @@ pub struct Order {
 }
 
 fn size(result: &io::Result<Content>) -> usize {
-    match result { Ok(Content::Text(text)) => text.capacity(), _ => 0 }
+    match result { Ok(Content::Text(text, _)) => text.capacity(), _ => 0 }
 }
 
 impl Order {
@@ -182,8 +214,11 @@ impl Order {
 
 pub fn deliver(app: &mut aster_core::app::App, target: PasteTarget, result: io::Result<Content>) {
     match result {
-        Ok(Content::Text(text)) => app.on_event(target.event(text)),
-        Ok(Content::Image(local)) => app.clipboard_image(target, Ok(local)),
+        Ok(Content::Text(text, _credit)) => app.on_event(target.event(text)),
+        Ok(Content::Image(local)) => {
+            let path = if app.wants_clipboard_image(target) { Ok(local.claim()) } else { Err(io::ErrorKind::Interrupted.into()) };
+            app.clipboard_image(target, path);
+        }
         Err(e) if e.kind() == io::ErrorKind::ResourceBusy => app.clipboard_failed(target, &e),
         Err(e) if app.wants_clipboard_image(target) => app.clipboard_image(target, Err(e)),
         Err(e) => app.clipboard_failed(target, &e),
@@ -192,35 +227,59 @@ pub fn deliver(app: &mut aster_core::app::App, target: PasteTarget, result: io::
 
 type Reply = Box<dyn FnOnce(io::Result<Content>) + Send>;
 
+type Job = (ClipboardData, Cleanup, Reply);
+
 #[derive(Clone)]
-pub struct Worker(crossbeam_channel::Sender<(ClipboardData, Reply)>);
+pub struct Worker {
+    jobs: crossbeam_channel::Sender<Job>,
+    text_bytes: Arc<AtomicUsize>,
+    cleanup: Cleanup,
+}
+
+fn work(rx: crossbeam_channel::Receiver<Job>, discarded: crossbeam_channel::Receiver<PathBuf>) {
+    loop {
+        crossbeam_channel::select! {
+            recv(rx) -> job => match job {
+                Ok((data, cleanup, done)) => done(prepare(data, cleanup)),
+                Err(_) => break,
+            },
+            recv(discarded) -> path => match path {
+                Ok(path) => discard(path),
+                Err(_) => return,
+            },
+        }
+    }
+    for path in discarded { discard(path); }
+}
 
 impl Worker {
     pub fn start(init: impl FnOnce() + Send + 'static) -> io::Result<Self> {
-        let (tx, rx) = crossbeam_channel::bounded::<(ClipboardData, Reply)>(1);
+        let (jobs, rx) = crossbeam_channel::bounded(1);
+        let (cleanup, discarded) = crossbeam_channel::unbounded();
         std::thread::Builder::new().name("aster-paste-image".into()).spawn(move || {
             init();
-            for (data, done) in rx { done(prepare(data)); }
+            work(rx, discarded);
         })?;
-        Ok(Self(tx))
+        Ok(Self { jobs, cleanup, text_bytes: Default::default() })
     }
 
     pub fn submit(&self, data: io::Result<ClipboardData>, done: impl FnOnce(io::Result<Content>) + Send + 'static) {
         match data {
             Ok(image @ (ClipboardData::Png(_) | ClipboardData::Dib(_))) => {
-                if let Err(error) = self.0.try_send((image, Box::new(done))) {
-                    let (_, done) = error.into_inner();
+                if let Err(error) = self.jobs.try_send((image, self.cleanup.clone(), Box::new(done))) {
+                    let (_, _, done) = error.into_inner();
                     done(Err(io::Error::new(io::ErrorKind::ResourceBusy, "clipboard image worker busy")));
                 }
             }
-            text => done(text.and_then(prepare)),
+            Ok(ClipboardData::Text(value)) => done(reserve_text(value, &self.text_bytes)),
+            Err(error) => done(Err(error)),
         }
     }
 }
 
-pub fn prepare(data: ClipboardData) -> io::Result<Content> {
+fn prepare(data: ClipboardData, cleanup: Cleanup) -> io::Result<Content> {
     let png = match data {
-        ClipboardData::Text(text) => return Ok(Content::Text(text)),
+        ClipboardData::Text(_) => unreachable!(),
         ClipboardData::Png(bytes) => { validate_png(&bytes)?; bytes }
         ClipboardData::Dib(bytes) => png_from_dib(&bytes)?,
     };
@@ -230,7 +289,7 @@ pub fn prepare(data: ClipboardData) -> io::Result<Content> {
         let _ = fs::remove_file(&path);
         return Err(e);
     }
-    Ok(Content::Image(path))
+    Ok(Content::Image(Prepared::new(path, cleanup)))
 }
 
 fn expired(name: &str, modified: SystemTime, now: SystemTime) -> bool {

@@ -3,11 +3,12 @@ use aster_proto::download::Collision;
 use aster_ssh::download_target::{Destination, Target};
 use aster_zmodem::frame::{abort_sequence, Detected, Detector};
 use aster_zmodem::receive::{Receiver, RxEvent};
-use aster_zmodem::send::{SendFile, Sender, Source, TxEvent};
+use aster_zmodem::send::{Sender, TxEvent};
+use crate::transfer_source::{open, ReadWindow, FILE_BLOCK};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const MAX_WAITING: usize = 64 * 1024;
 const PREFIX_IDLE: Duration = Duration::from_millis(100);
@@ -50,7 +51,10 @@ impl Outcome {
     }
 
     fn say(&mut self, message: Message) {
-        let text = message.message();
+        self.detail(&message.message());
+    }
+
+    fn detail(&mut self, text: &str) {
         self.terminal.extend_from_slice(format!("\r\n\x1b[1m[{text}]\x1b[0m\r\n").as_bytes());
     }
 
@@ -58,8 +62,6 @@ impl Outcome {
         self.terminal.extend_from_slice(format!("\r\x1b[K\x1b[2m[{text}]\x1b[0m").as_bytes());
     }
 }
-
-const FILE_BLOCK: usize = 64 * 1024;
 
 fn receive_file<W: Write>(file: W) -> std::io::BufWriter<W> {
     std::io::BufWriter::with_capacity(FILE_BLOCK, file)
@@ -84,7 +86,7 @@ enum Mode {
     Asking { waiting: Vec<u8> },
     Receiving { rx: Receiver, file: Option<Box<Incoming>>, deadline: Instant, shown: Instant },
     Offered { waiting: Vec<u8> },
-    Sending { tx: Box<Sender>, names: Vec<String>, sizes: Vec<u64>, confirmed: u64, shown: Instant, deadline: Option<Instant> },
+    Sending { tx: Box<Sender>, window: Arc<Mutex<ReadWindow>>, names: Vec<String>, sizes: Vec<u64>, confirmed: u64, shown: Instant, deadline: Option<Instant> },
 }
 
 pub struct Transfer {
@@ -93,59 +95,6 @@ pub struct Transfer {
     trailer: Vec<&'static [u8]>,
     detector: Detector,
     prefix: Option<(usize, Instant)>,
-}
-
-struct LocalFile {
-    file: std::fs::File,
-    len: u64,
-    id: usize,
-    window: Arc<Mutex<ReadWindow>>,
-}
-
-#[derive(Default)]
-struct ReadWindow {
-    file: usize,
-    bytes: Vec<u8>,
-    start: u64,
-    next: u64,
-}
-
-fn read_file(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> usize {
-    #[cfg(test)]
-    tests::READS.with(|n| n.set(n.get() + 1));
-    #[cfg(windows)]
-    let read = std::os::windows::fs::FileExt::seek_read(file, buf, offset);
-    #[cfg(unix)]
-    let read = std::os::unix::fs::FileExt::read_at(file, buf, offset);
-    read.unwrap_or(0)
-}
-
-impl Source for LocalFile {
-    fn len(&self) -> u64 { self.len }
-
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> usize {
-        if buf.is_empty() || offset >= self.len { return 0; }
-        let mut window = self.window.lock().unwrap();
-        let remaining = self.len - offset;
-        if remaining <= 1024 || remaining <= buf.len() as u64 {
-            window.bytes.clear();
-            let count = remaining.min(buf.len() as u64) as usize;
-            return read_file(&self.file, offset, &mut buf[..count]);
-        }
-        if window.file != self.id || offset != window.next || offset < window.start || offset - window.start >= window.bytes.len() as u64 {
-            window.file = self.id;
-            window.start = offset;
-            let block = ((remaining - 1) / 1024 * 1024).min(FILE_BLOCK as u64) as usize;
-            window.bytes.resize(block, 0);
-            let n = read_file(&self.file, offset, &mut window.bytes);
-            window.bytes.truncate(n);
-        }
-        let available = &window.bytes[(offset - window.start) as usize..];
-        let count = buf.len().min(available.len());
-        buf[..count].copy_from_slice(&available[..count]);
-        window.next = offset + count as u64;
-        count
-    }
 }
 
 fn human(bytes: u64) -> String {
@@ -323,6 +272,12 @@ impl Transfer {
                 }
                 RxEvent::FileEnd => {
                     if let Some(f) = file.take() {
+                        if let Some(size) = f.size.filter(|&expected| expected != f.written) {
+                            out.say(Message::Save(f.name, format!("{} ≠ {size}", f.written)));
+                            out.write.push(rx.abort());
+                            ended = Some(&[][..]);
+                            break;
+                        }
                         if finish_file(f.file).is_err() {
                             out.say(Message::Write(f.name));
                             out.write.push(rx.abort());
@@ -353,10 +308,13 @@ impl Transfer {
     }
 
     fn send(&mut self, bytes: &[u8], out: &mut Outcome) {
-        let Mode::Sending { tx, names, sizes, shown, deadline, confirmed } = &mut self.mode else { return };
+        let Mode::Sending { tx, window, names, sizes, shown, deadline, confirmed } = &mut self.mode else { return };
         let mut ended = None;
         for event in tx.feed(bytes) {
-            if matches!(event, TxEvent::Skipped(_) | TxEvent::FileDone(_)) { *confirmed = 0; }
+            if let TxEvent::Skipped(id) | TxEvent::FileDone(id) = event {
+                window.lock().unwrap().finish(id);
+                *confirmed = 0;
+            }
             match event {
                 TxEvent::Progress { file, sent } => {
                     if sent <= *confirmed || sizes.get(file).is_none_or(|&limit| sent > limit) { continue; }
@@ -375,7 +333,13 @@ impl Transfer {
                     ended = Some(&LINE_END[..]);
                 }
                 TxEvent::Aborted => {
-                    out.say(Message::Cancelled);
+                    let failure = window.lock().unwrap().take_error();
+                    if let Some((id, error)) = failure {
+                        let reason = format!("{}: {error}", names[id]);
+                        out.detail(&aster_core::i18n::tf("The remote file may be incomplete: {error}", &[("error", &reason)]));
+                    } else {
+                        out.say(Message::Cancelled);
+                    }
                     ended = Some(&CANCEL_TAIL[..]);
                 }
             }
@@ -397,8 +361,8 @@ impl Transfer {
         let mut files = Vec::new();
         let (mut names, mut sizes) = (Vec::new(), Vec::new());
         let window = Arc::<Mutex<ReadWindow>>::default();
-        for (id, path) in paths.iter().enumerate() {
-            match open(path, id, window.clone()) {
+        for path in paths {
+            match open(path, files.len(), window.clone()) {
                 Ok(file) => {
                     names.push(aster_ssh::sftp::local_name(&file.name));
                     sizes.push(file.source.len());
@@ -412,7 +376,7 @@ impl Transfer {
             return out;
         }
         out.say(Message::Sending(names.join(", ")));
-        self.mode = Mode::Sending { tx: Box::new(Sender::new(files)), names, sizes, confirmed: 0, shown: Instant::now(), deadline: None };
+        self.mode = Mode::Sending { tx: Box::new(Sender::new(files)), window, names, sizes, confirmed: 0, shown: Instant::now(), deadline: None };
         out.note = Some(Note::Running);
         self.send(&waiting, &mut out);
         out
@@ -488,17 +452,6 @@ impl Transfer {
         if tx.finished() { self.send(&[], out); }
         block
     }
-}
-
-fn open(path: &Path, id: usize, window: Arc<Mutex<ReadWindow>>) -> Result<SendFile, Message> {
-    let meta = std::fs::metadata(path).map_err(|e| Message::Read(path.display().to_string(), e.to_string()))?;
-    if !meta.is_file() {
-        return Err(Message::NotFile(path.display().to_string()));
-    }
-    let file = std::fs::File::open(path).map_err(|e| Message::Read(path.display().to_string(), e.to_string()))?;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-    let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    Ok(SendFile { name, modified, source: Box::new(LocalFile { file, len: meta.len(), id, window }) })
 }
 
 #[cfg(test)]

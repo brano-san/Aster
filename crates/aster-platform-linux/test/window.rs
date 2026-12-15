@@ -178,3 +178,22 @@ fn character_iterators_have_no_heap_allocations() {
     assert_eq!(events, 10000 * text.chars().count());
     assert_eq!(counts, (0, 0, 0));
 }
+
+#[test]
+fn copy_failure_notifies_only_origin() {
+    let (send, receive) = std::sync::mpsc::channel();
+    let callback = |id| {
+        let send = send.clone();
+        Arc::new(move || send.send(id).unwrap()) as aster_platform::ClipboardFailure
+    };
+    for html in [None, Some("html".into())] {
+        let original = callback(1);
+        let pending = Command::Copy("text".into(), html, Some(original.clone()));
+        drop(original);
+        let Command::Copy(_, _, failure) = pending else { panic!() };
+        copy_result(Err::<(), _>("busy"), failure);
+        copy_result(Ok::<_, &str>(()), Some(callback(2)));
+        assert_eq!(receive.try_recv(), Ok(1));
+        assert!(receive.try_recv().is_err());
+    }
+}

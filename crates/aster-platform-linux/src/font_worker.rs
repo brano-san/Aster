@@ -68,13 +68,10 @@ impl Worker {
                     }
                 }
                 if let Some((start, c)) = jobs.missing {
-                    let mut batch = Vec::new();
-                    for file in defaults.fallback.iter().skip(start) {
-                        let face = open(file, false);
-                        let found = face.as_ref().is_some_and(|f| f.covers(c));
-                        batch.push(face);
-                        if found || batch.len() >= 16 { break; }
-                    }
+                    let files = defaults.fallback.iter().skip(start).map(|file| open(file, false));
+                    let batch = super::fallback::scan(files, |face| face.as_ref().is_some_and(|f| f.covers(c)), || {
+                        Arc::strong_count(&requests) == 1 || requests.lock().unwrap_or_else(|e| e.into_inner()).ui.is_some()
+                    });
                     if !publish(Ready::Fallback(start, batch)) { break; }
                 }
             }

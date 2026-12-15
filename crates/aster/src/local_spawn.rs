@@ -101,7 +101,6 @@ pub fn claim_host(app: &mut aster_core::app::App, owner: Option<PaneId>, host: u
 
 pub struct LocalSpawns {
     queue: Sender<Job>,
-    saved: Mutex<Option<Receiver<()>>>,
     cleanup: Sender<Job>,
     sender: Sender<Ready>,
     ready: Receiver<Ready>,
@@ -193,7 +192,7 @@ impl LocalSpawns {
             let _ = stopped.send(());
         })?;
         let worker = Worker { done, cleaned, reaped, closing: closing.clone() };
-        Ok((Self { queue, saved: Mutex::default(), cleanup, sender, ready, pending: HashMap::new(), claimed: HashMap::new(), restore: Arc::default(), closing }, worker))
+        Ok((Self { queue, cleanup, sender, ready, pending: HashMap::new(), claimed: HashMap::new(), restore: Arc::default(), closing }, worker))
     }
 
     pub fn claim_delegation<P: Platform>(&mut self, token: &str) -> io::Result<()> {
@@ -242,14 +241,12 @@ impl LocalSpawns {
 
     pub fn enqueue_save(&self, save: impl FnOnce() + Send + 'static) -> bool {
         self.closing.used.store(true, Ordering::Relaxed);
-        let (done, wait) = bounded(0);
-        if self.queue.send(Box::new(move || {
+        let (ready, folders) = bounded(1);
+        let _ = self.queue.send(Box::new(move || { let _ = ready.send(()); }));
+        if self.cleanup.send(Box::new(move || {
+            let _ = folders.recv_timeout(Duration::from_millis(200));
             save();
-            drop(done);
-        })).is_ok() {
-            *self.saved.lock().unwrap() = Some(wait);
-            return true;
-        }
+        })).is_ok() { return true; }
         tracing::error!("session save worker stopped");
         false
     }
@@ -273,9 +270,7 @@ impl LocalSpawns {
         session.close_input();
         let closing = self.closing.clone();
         closing.used.store(true, Ordering::Relaxed);
-        let saved = self.saved.lock().unwrap().clone();
         let job: Job = Box::new(move || {
-            if let Some(wait) = saved { let _ = wait.recv(); }
             session.abandon_transfer();
             if detach && session.pty.host_session_id().is_some() { session.pty.detach(); }
             else { closing.kill(session.pty); }

@@ -506,20 +506,26 @@ impl TextBackend for DWriteText {
             return;
         }
         let Some(format) = self.format(style) else { return };
-        self.wide.clear();
-        self.byte_of.clear();
+        let mut large = (text.len() >= 65536).then(|| (Vec::with_capacity(text.len()), Vec::with_capacity(text.len() + 1)));
+        let (wide, byte_of) = match &mut large {
+            Some((wide, byte_of)) => (wide, byte_of),
+            None => (&mut self.wide, &mut self.byte_of),
+        };
+        wide.clear();
+        byte_of.clear();
         for (b, c) in text.char_indices() {
             let mut buf = [0u16; 2];
             for &u in c.encode_utf16(&mut buf).iter() {
-                self.wide.push(u);
-                self.byte_of.push(b as u32);
+                wide.push(u);
+                byte_of.push(b as u32);
             }
         }
-        self.byte_of.push(text.len() as u32);
+        byte_of.push(text.len() as u32);
+        let wide = large.as_ref().map_or(&self.wide, |pair| &pair.0);
         let mut runs = unsafe {
-            let Ok(layout) = self.factory.CreateTextLayout(&self.wide, &format, 1.0e6, 1.0e6) else { return };
+            let Ok(layout) = self.factory.CreateTextLayout(wide, &format, 1.0e6, 1.0e6) else { return };
             if style.family == FontFamily::Mono {
-                let range = DWRITE_TEXT_RANGE { startPosition: 0, length: self.wide.len() as u32 };
+                let range = DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 };
                 if !self.axes.is_empty() {
                     if let Ok(variable) = layout.cast::<IDWriteTextLayout4>() {
                         let _ = variable.SetFontAxisValues(&self.axes, range);
@@ -532,6 +538,7 @@ impl TextBackend for DWriteText {
             }
             self.collector.runs.borrow_mut().clear();
             if layout.Draw(None, &self.renderer, 0.0, 0.0).is_err() {
+                self.collector.runs.borrow_mut().clear();
                 return;
             }
             let mut m = DWRITE_TEXT_METRICS::default();
@@ -543,6 +550,7 @@ impl TextBackend for DWriteText {
         let base_y = runs.rows.first().map_or(0.0, |r| r.y);
         for r in &runs.rows {
             let font = self.face_index(&r.face);
+            let byte_of = large.as_ref().map_or(&self.byte_of, |pair| &pair.1);
             let glyphs = &runs.glyphs[r.glyphs.clone()];
             let mut cluster = 0u32;
             let mut cluster_x = r.x;
@@ -564,7 +572,7 @@ impl TextBackend for DWriteText {
                 let (ox, oy) = glyph.offset;
                 let x = if r.rtl { r.x - pen - adv - ox } else { r.x + pen + ox };
                 let utf16 = (r.text_pos + cluster) as usize;
-                let byte = self.byte_of.get(utf16).copied().unwrap_or(text.len() as u32);
+                let byte = byte_of.get(utf16).copied().unwrap_or(text.len() as u32);
                 out.glyphs.push(ShapedGlyph { font, id: glyph.id, x, y: r.y - base_y - oy, cluster: byte, cluster_x });
                 pen += adv;
             }

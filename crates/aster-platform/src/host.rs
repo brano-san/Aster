@@ -1,7 +1,13 @@
 use crate::{PlatformError, Pty, SpawnRequest, Spawned};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver};
+use client_io::{blocks, status, Commands, Keys};
+
+#[path = "host_client.rs"]
+mod client_io;
+#[path = "host_input.rs"]
+mod input;
 use std::sync::{Arc, Mutex};
 
 #[path = "persistent_host.rs"]
@@ -60,6 +66,11 @@ fn streaming_reader<R: Read>(reader: R) -> io::BufReader<R> {
 }
 
 pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let Some((kind, size)) = read_header(r)? else { return Ok(None) };
+    Ok(Some((kind, read_payload(r, size)?)))
+}
+
+fn read_header(r: &mut dyn Read) -> io::Result<Option<(u8, usize)>> {
     let mut head = [0u8; 5];
     let mut got = 0;
     while got < head.len() {
@@ -77,9 +88,13 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut version = [0];
     r.read_exact(&mut version)?;
     if version[0] != PROTOCOL_VERSION { return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported terminal host version")); }
-    let mut payload = vec![0u8; len - 1];
+    Ok(Some((head[0], len - 1)))
+}
+
+fn read_payload(r: &mut dyn Read, size: usize) -> io::Result<Vec<u8>> {
+    let mut payload = vec![0u8; size];
     r.read_exact(&mut payload)?;
-    Ok(Some((head[0], payload)))
+    Ok(payload)
 }
 
 fn put(out: &mut Vec<u8>, text: &str) {
@@ -165,61 +180,22 @@ struct Output {
     cursor: crate::chunk_reader::Cursor,
 }
 
+pub fn read_output(reader: &mut dyn crate::OutputReader, buffer: &mut Vec<u8>) -> io::Result<usize> {
+    if let Some(output) = (reader as &mut dyn std::any::Any).downcast_mut::<Output>() {
+        return Ok(output.cursor.batch(buffer, || output.rx.recv().ok(), || output.rx.try_recv().ok()));
+    }
+    buffer.resize(64 << 10, 0);
+    reader.read(buffer)
+}
+
 impl Read for Output {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         Ok(self.cursor.read(out, || self.rx.recv().ok()))
     }
 }
 
-enum Command {
-    Input(Vec<u8>, Sender<io::Result<()>>),
-    Resize(u16, u16),
-    Kill,
-}
-
-fn client_writer(writer: Writer) -> io::Result<Sender<Command>> {
-    let (tx, rx) = channel();
-    std::thread::Builder::new().name("aster-host-client-write".into()).spawn(move || {
-        let mut writer = FrameWriter::new(writer);
-        for command in rx {
-            match command {
-                Command::Input(bytes, reply) => {
-                    let result = writer.send(DATA, &bytes);
-                    let failed = result.is_err();
-                    let _ = reply.send(result);
-                    if failed { break; }
-                }
-                Command::Resize(cols, rows) => {
-                    let size = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
-                    if writer.send(RESIZE, &size).is_err() { break; }
-                }
-                Command::Kill => {
-                    let _ = writer.send(KILL, &[]);
-                    break;
-                }
-            }
-        }
-    })?;
-    Ok(tx)
-}
-
-struct Keys(Sender<Command>);
-
-impl Write for Keys {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let (reply, result) = channel();
-        self.0.send(Command::Input(buf.to_vec(), reply)).map_err(|_| io::ErrorKind::BrokenPipe)?;
-        result.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 struct Remote {
-    writer: Sender<Command>,
+    writer: Commands,
     pid: u32,
 }
 
@@ -227,11 +203,11 @@ impl Pty for Remote {
     fn repaints_on_resize(&self) -> bool { cfg!(windows) }
 
     fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.writer.send(Command::Resize(cols, rows));
+        let _ = self.writer.send((RESIZE, [cols.to_le_bytes(), rows.to_le_bytes()].concat()));
     }
 
     fn kill(&self) {
-        let _ = self.writer.send(Command::Kill);
+        let _ = self.writer.send((KILL, Vec::new()));
     }
 
     fn pid(&self) -> u32 {
@@ -248,12 +224,12 @@ pub fn client_with_ready(mut reader: Reader, mut writer: Writer, token: &str, re
     write_frame(&mut *writer, HELLO, token.as_bytes()).map_err(fail)?;
     write_frame(&mut *writer, SPAWN, &encode_request(req)).map_err(fail)?;
     let pid = match read_frame(&mut *reader).map_err(fail)? {
-        Some((READY, payload)) => payload.get(..4).map_or(0, |p| u32::from_le_bytes(p.try_into().unwrap_or_default())),
+        Some((READY, payload)) => status(&payload).map_err(fail)?,
         Some((ERROR, payload)) => return Err(PlatformError::new(-1, String::from_utf8_lossy(&payload).into_owned())),
         _ => return Err(PlatformError::new(-1, "the terminal host closed the connection")),
     };
     ready();
-    let writer = client_writer(writer).map_err(fail)?;
+    let writer = Commands::start("aster-host-client-write", writer, || {}).map_err(fail)?;
     let (out_tx, out_rx) = std::sync::mpsc::sync_channel(64);
     let (exit_tx, exit_rx) = channel();
     std::thread::Builder::new()
@@ -269,10 +245,10 @@ pub fn client_with_ready(mut reader: Reader, mut writer: Writer, token: &str, re
                         }
                     }
                     EXIT => {
-                        code = payload.get(..4).map(|p| u32::from_le_bytes(p.try_into().unwrap_or_default())).filter(|c| *c != u32::MAX);
+                        code = status(&payload).ok().filter(|c| *c != u32::MAX);
                         break;
                     }
-                    _ => {}
+                    _ => break,
                 }
             }
             drop(out_tx);
@@ -282,7 +258,7 @@ pub fn client_with_ready(mut reader: Reader, mut writer: Writer, token: &str, re
     Ok(Spawned {
         pty: Box::new(Remote { writer: writer.clone(), pid }),
         reader: Box::new(Output { rx: out_rx, cursor: Default::default() }),
-        writer: Box::new(Keys(writer)),
+        writer: Box::new(Keys(writer, DATA)),
         raw: None,
         wait: Box::new(move || exit_rx.recv().ok().flatten()),
     })
@@ -342,34 +318,28 @@ pub fn serve(mut reader: Reader, writer: Writer, token: &str, spawn: &dyn Fn(&Sp
         let _ = drained_rx.recv_timeout(std::time::Duration::from_secs(2));
         let _ = send(&ender, EXIT, &code.unwrap_or(u32::MAX).to_le_bytes());
     })?;
-    let (queue, inputs) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+    let (queue, inputs) = input::channel::<Vec<u8>>(16);
     let running = child.clone();
     let input = std::thread::Builder::new().name("aster-host-input".into()).spawn(move || {
-        for bytes in inputs {
+        for (bytes, _credit) in &inputs.messages {
             if running.stopped.load(std::sync::atomic::Ordering::Acquire) { break; }
             if child_in.write_all(&bytes).and_then(|_| child_in.flush()).is_err() { break; }
         }
         drop(running);
     })?;
     let mut reader = streaming_reader(reader);
-    'connection: loop {
-        match read_frame(&mut reader) {
-            Ok(Some((DATA, payload))) => {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                if payload.len() <= 65536 {
-                    if persistent::queue_input(&queue, payload, deadline).is_err() { break; }
-                } else {
-                    for block in payload.chunks(65536) {
-                        if persistent::queue_input(&queue, block.to_vec(), deadline).is_err() { break 'connection; }
-                    }
-                }
-            }
-            Ok(Some((RESIZE, payload))) if payload.len() == 4 => {
+    while let Ok(Some((kind, size))) = read_header(&mut reader) {
+        if kind == DATA {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let Ok(credit) = queue.reserve(size, deadline, || child.stopped.load(std::sync::atomic::Ordering::Acquire)) else { break };
+            let Ok(payload) = read_payload(&mut reader, size) else { break };
+            if blocks(payload, |data| queue.send(data, credit.clone())).is_err() { break; }
+        } else {
+            let Ok(payload) = read_payload(&mut reader, size) else { break };
+            if kind == KILL { break; }
+            if kind == RESIZE && size == 4 {
                 pty.resize(u16::from_le_bytes([payload[0], payload[1]]), u16::from_le_bytes([payload[2], payload[3]]));
             }
-            Ok(Some((KILL, _))) => break,
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
         }
     }
     drop(child);

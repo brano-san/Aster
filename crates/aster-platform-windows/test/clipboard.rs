@@ -10,6 +10,9 @@ struct Fake {
 }
 
 impl Access for Fake {
+    type Text = String;
+    fn sequence(&self) -> u32 { 1 + self.attempts.load(Ordering::SeqCst) as u32 }
+    fn prepare(&self, text: String, html: Option<String>) -> (String, Option<String>) { (text, html) }
     fn open(&mut self) -> bool {
         let n = self.attempts.fetch_add(1, Ordering::SeqCst);
         if n == 0 { self.gate.recv_timeout(Duration::from_secs(3)).unwrap(); }
@@ -109,6 +112,8 @@ struct CountWrites {
 }
 
 impl Access for CountWrites {
+    type Text = String;
+    fn prepare(&self, text: String, html: Option<String>) -> (String, Option<String>) { (text, html) }
     fn open(&mut self) -> bool {
         if !self.started {
             self.started = true;
@@ -249,4 +254,27 @@ fn reads_separate_copies_without_bypassing_the_byte_limit() {
     }
     release.send(()).unwrap();
     first.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn read_after_failed_worker() {
+    let (mut clipboard, release, attempts) = fake(0);
+    release.send(()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    clipboard.failure = Some(Arc::new(move || tx.send(()).unwrap()));
+    clipboard.deferred()(Box::new(|| None));
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (tx, rx1) = mpsc::channel();
+    clipboard.read(false, Box::new(move |data| tx.send(data.is_err()).unwrap())).unwrap();
+    assert!(rx1.recv_timeout(Duration::from_secs(3)).unwrap());
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(read(&clipboard, 1).recv_timeout(Duration::from_secs(3)).unwrap().1, "old");
+    clipboard.deferred()(Box::new(|| None));
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    attempts.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(read(&clipboard, 1).recv_timeout(Duration::from_secs(3)).unwrap().1, "old");
+    clipboard.deferred()(Box::new(|| None));
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    clipboard.write("new", None);
+    assert_eq!(read(&clipboard, 2).recv_timeout(Duration::from_secs(3)).unwrap().1, "new");
 }

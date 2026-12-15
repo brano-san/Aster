@@ -32,3 +32,23 @@ fn failed_token_clear_is_reported() {
     let result = write_token("https://sync.example/config", String::new(), |_| false, |_, _| unreachable!());
     assert_eq!(result, Err(Issue::CredentialWrite));
 }
+
+#[test]
+fn automatic_parts_change_does_not_replace_remote() {
+    use sync::{Backend, Direction, Part};
+    let mut prefs = Preferences { backend: Backend::Https, url: "https://sync.example/config".into(),
+        parts: vec![Part::Profiles, Part::Appearance], ..Default::default() };
+    let remote = Document { text: String::new(), tag: Some("tag".into()) };
+    let baseline = Baseline { tag: remote.tag.clone(), local: "unchanged".into(), target: target(&prefs) };
+    assert_eq!(automatic(&remote, Some(&baseline), "changed", &prefs), Direction::Upload);
+    prefs.last_synced = 42;
+    prefs.automatic = true;
+    assert_eq!(automatic(&remote, Some(&baseline), "unchanged", &prefs), Direction::Nothing);
+    prefs.name = "another".into();
+    assert_eq!(automatic(&remote, Some(&baseline), "changed", &prefs), Direction::Conflict);
+    prefs.name.clear();
+    prefs.parts.remove(0);
+    assert_eq!(automatic(&remote, Some(&baseline), "changed", &prefs), Direction::Conflict);
+    let old: Baseline = serde_json::from_str(r#"{"local":"unchanged","tag":"tag"}"#).unwrap();
+    assert_eq!(automatic(&remote, Some(&old), "changed", &prefs), Direction::Conflict);
+}

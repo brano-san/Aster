@@ -1,14 +1,15 @@
 use super::{FrameWriter, streaming_reader, decode_request, encode_request, put, read_frame, take, write_frame, Reader, Writer, DATA, ERROR, EXIT, HELLO, KILL, READY, RESIZE, SPAWN};
 use crate::{PlatformError, Pty, SpawnRequest, Spawned};
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
+use super::client_io::{blocks, status, Commands, Keys};
 use std::sync::atomic::{AtomicBool,AtomicU64, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 const ATTACH: u8 = 8;
-const DETACH: u8 = 9;
+pub(super) const DETACH: u8 = 9;
 const LIST: u8 = 10;
 const SESSIONS: u8 = 11;
 const REPLAY: u8 = 12;
@@ -100,10 +101,16 @@ fn decode_sessions(mut bytes: &[u8], profiles: bool) -> Option<Vec<SessionInfo>>
 struct Replay(VecDeque<u8>);
 
 impl Replay {
+    fn restore(mut bytes: Vec<u8>) -> Self {
+        bytes.drain(..bytes.len().saturating_sub(REPLAY_LIMIT));
+        bytes.shrink_to(REPLAY_LIMIT);
+        Self(bytes.into())
+    }
+
     fn push(&mut self, bytes: &[u8]) {
         let bytes = &bytes[bytes.len().saturating_sub(REPLAY_LIMIT)..];
         self.0.drain(..(self.0.len() + bytes.len()).saturating_sub(REPLAY_LIMIT));
-        self.0.extend(bytes);
+        crate::chunk_reader::append_bounded(&mut self.0, bytes, REPLAY_LIMIT);
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -150,25 +157,12 @@ impl State {
 
 enum Input { Bytes(u8,Vec<u8>,Arc<crate::host_backlog::Control>), Flush(SyncSender<()>) }
 
-pub(super) fn queue_input<T>(input: &SyncSender<T>, mut message: T, deadline: std::time::Instant) -> io::Result<()> {
-    use std::sync::mpsc::TrySendError;
-    loop {
-        match input.try_send(message) {
-            Ok(()) => return Ok(()),
-            Err(TrySendError::Disconnected(_)) => return Err(io::ErrorKind::BrokenPipe.into()),
-            Err(TrySendError::Full(pending)) => message = pending,
-        }
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
-        std::thread::park_timeout(left.min(Duration::from_millis(2)));
-    }
-}
-
-fn flush_inputs<'a>(inputs: impl IntoIterator<Item = &'a SyncSender<Input>>, deadline: std::time::Instant) -> io::Result<()> {
+fn flush_inputs<'a>(inputs: impl IntoIterator<Item = &'a super::input::Queue<Input>>, deadline: std::time::Instant) -> io::Result<()> {
     let mut replies = Vec::new();
     for input in inputs {
         let (ack,rx) = sync_channel(1);
-        queue_input(input, Input::Flush(ack), deadline)?;
+        let credit = input.reserve(0, deadline, || false)?;
+        input.send(Input::Flush(ack), credit)?;
         replies.push(rx);
     }
     for rx in replies {
@@ -181,27 +175,55 @@ fn flush_inputs<'a>(inputs: impl IntoIterator<Item = &'a SyncSender<Input>>, dea
 type WaitChild = Box<dyn FnOnce() -> Option<u32> + Send>;
 
 struct Entry {
+    resize: Mutex<()>,
     executing: Arc<RwLock<()>>,
     wait: Mutex<Option<WaitChild>>,
     stop_reader: AtomicBool,
     master: Option<std::fs::File>,
     pty: Box<dyn Pty>,
-    input: SyncSender<Input>,
+    input: super::input::Queue<Input>,
     state: Mutex<State>,
 }
 
 type Spawn<'a> = dyn Fn(&SpawnRequest, &str) -> Result<Spawned, PlatformError> + 'a;
 
+#[cfg(test)]
+thread_local! { static FREEZE_WATCH: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) }; }
+
 pub struct Host {
     transfer: RwLock<()>,
     freezing: AtomicBool,
+    paused: Mutex<()>,
+    resumed: Condvar,
     next: AtomicU64,
     sessions: Mutex<HashMap<u64, Arc<Entry>>>,
 }
 
 impl Host {
     pub fn new(first_id: u64) -> Self {
-        Self { transfer: RwLock::new(()),freezing: AtomicBool::new(false),next: AtomicU64::new(first_id), sessions: Mutex::new(HashMap::new()) }
+        Self { transfer: RwLock::new(()),freezing: AtomicBool::new(false), paused: Mutex::new(()), resumed: Condvar::new(),next: AtomicU64::new(first_id), sessions: Mutex::new(HashMap::new()) }
+    }
+
+    fn thaw(&self) {
+        let _guard = self.paused.lock().unwrap();
+        self.freezing.store(false, Ordering::Release);
+        self.resumed.notify_all();
+    }
+
+    fn wait_until_thawed(&self, stopped: &AtomicBool) {
+        let guard = self.paused.lock().unwrap();
+        #[cfg(test)]
+        FREEZE_WATCH.with_borrow(|watch| { if let Some(tx) = watch { let _ = tx.send(()); } });
+        drop(self.resumed.wait_while(guard, |_| self.freezing.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire)).unwrap());
+    }
+
+    fn stop_reader(&self, entry: &Entry) {
+        {
+            let _guard = self.paused.lock().unwrap();
+            entry.stop_reader.store(true, Ordering::Release);
+            self.resumed.notify_all();
+        }
+        entry.pty.wake_host_reader();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -258,7 +280,7 @@ impl Host {
             }
             send(crate::host_transfer::Bundle { next:self.next.load(Ordering::Acquire),token:token.into(),sessions },files)
         })();
-        self.freezing.store(false,Ordering::Release);
+        self.thaw();
         result
     }
 
@@ -270,10 +292,10 @@ impl Host {
         start_waiter: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>) -> Result<(u64, Arc<Entry>), PlatformError> {
         let Spawned { pty,mut reader,mut writer,mut raw,wait } = spawned;
         let id = info.id;
-        let (input, incoming) = sync_channel::<Input>(16);
+        let (input, incoming) = super::input::channel::<Input>(16);
         let master = if raw.is_none() { pty.handover_master() } else { None };
         let executing = Arc::<RwLock<()>>::default();
-        let entry = Arc::new(Entry { executing: executing.clone(), wait: Mutex::new(Some(wait)), stop_reader: AtomicBool::new(false), master,pty, input, state: Mutex::new(State { info, replay: Replay(replay.into()), protected: None, protected_origin: None, attached: HashMap::new(), claimed: false, ended: false, exit: None }) });
+        let entry = Arc::new(Entry { resize: Mutex::new(()), executing: executing.clone(), wait: Mutex::new(Some(wait)), stop_reader: AtomicBool::new(false), master,pty, input, state: Mutex::new(State { info, replay: Replay::restore(replay), protected: None, protected_origin: None, attached: HashMap::new(), claimed: false, ended: false, exit: None }) });
         if !entry.pty.login_ready() {
             let session = Arc::downgrade(&entry);
             entry.pty.on_login(Box::new(move || {
@@ -291,7 +313,7 @@ impl Host {
             let mut buf = vec![0; 64 * 1024];
             while !output.stop_reader.load(Ordering::Acquire) {
                 let _guard = if output.master.is_some() {
-                    if gating.freezing.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(2)); continue; }
+                    if gating.freezing.load(Ordering::Acquire) { gating.wait_until_thawed(&output.stop_reader); continue; }
                     let lock = gating.transfer.read().unwrap();
                     if output.stop_reader.load(Ordering::Acquire) { break; }
                     if gating.freezing.load(Ordering::Acquire) { continue; }
@@ -315,8 +337,7 @@ impl Host {
             let Some(wait) = ending.wait.lock().unwrap().take() else { return };
             let code = wait();
             if drained_rx.recv_timeout(Duration::from_secs(2)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                ending.stop_reader.store(true, Ordering::Release);
-                ending.pty.wake_host_reader();
+                host.stop_reader(&ending);
             }
             let attached = {
                 let mut state = ending.state.lock().unwrap();
@@ -329,7 +350,7 @@ impl Host {
         }));
         let protected = entry.pty.protected_writer();
         let writing = std::thread::Builder::new().name("aster-persistent-input".into()).spawn(move || {
-            for input in incoming {
+            for (input, _credit) in &incoming.messages {
                 let (kind,bytes,control) = match input { Input::Flush(tx) => { let _ = tx.send(()); continue; }, Input::Bytes(k,b,control) => (k,b,control) };
                 let _access = executing.read().unwrap();
                 if control.revoked() { continue; }
@@ -343,8 +364,7 @@ impl Host {
         });
         if let Err(e) = read.and(waiter).and(writing) {
             self.sessions.lock().unwrap().remove(&id);
-            entry.stop_reader.store(true, Ordering::Release);
-            entry.pty.wake_host_reader();
+            self.stop_reader(&entry);
             entry.pty.kill();
             if let Some(wait) = entry.wait.lock().unwrap().take() { wait(); }
             return Err(PlatformError::new(-1, e.to_string()));
@@ -418,7 +438,8 @@ impl Host {
     fn attach(&self, entry: Arc<Entry>, reader: Reader, mut writer: Writer, abort: Box<dyn FnOnce() + Send>, mode: Attachment, watch_login: bool) -> io::Result<()> {
         let connection = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = crate::host_backlog::subscribe();
-        let control = tx.control(abort);
+        let wake = entry.input.interrupt();
+        let control = tx.control(Box::new(move || { wake(); abort(); }));
         let snapshot = {
             let mut state = entry.state.lock().unwrap();
             if mode == Attachment::Detached && (!state.attached.is_empty() || entry.executing.try_write().is_err()) {
@@ -475,10 +496,18 @@ impl Host {
     }
 
     fn attached(id: u64, connection: u64, entry: &Entry, control: Arc<crate::host_backlog::Control>, reader: &mut dyn Read) -> io::Result<()> {
-        while let Some((kind, payload)) = read_frame(reader)? {
-            let _access = entry.executing.read().unwrap();
+        while let Some((kind, size)) = super::read_header(reader)? {
             if control.revoked() { break; }
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let credit = match kind {
+                PROTECTED_INPUT | DATA | RAW_DATA => Some(entry.input.reserve(size, deadline, || control.revoked())?),
+                RESIZE | FORCE_RESIZE if size == 4 => None,
+                KILL | DETACH if size == 8 => None,
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected terminal attachment request")),
+            };
+            let payload = super::read_payload(reader, size)?;
+            let _access = entry.executing.read().unwrap();
+            if control.revoked() || entry.stop_reader.load(Ordering::Acquire) { break; }
             match (kind, payload.as_slice()) {
                 (PROTECTED_INPUT, bytes) => {
                     let mut state = entry.state.lock().unwrap();
@@ -486,10 +515,11 @@ impl Host {
                     if state.protected_origin != Some(connection) { state.protected_origin = None; }
                     state.protected.get_or_insert_with(Default::default).begin_echo(bytes);
                     drop(state);
-                    queue_input(&entry.input, Input::Bytes(PROTECTED_INPUT, payload, control.clone()), deadline)?;
+                    entry.input.send(Input::Bytes(PROTECTED_INPUT, payload, control.clone()), credit.unwrap())?;
                 }
-                (DATA | RAW_DATA, _) => queue_input(&entry.input, Input::Bytes(kind, payload, control.clone()), deadline)?,
+                (DATA | RAW_DATA, _) => blocks(payload, |data| entry.input.send(Input::Bytes(kind, data, control.clone()), credit.as_ref().unwrap().clone()))?,
                 (RESIZE | FORCE_RESIZE, &[a, b, c, d]) => {
+                    let _resize = entry.resize.lock().unwrap();
                     let (cols, rows) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
                     {
                         let mut state = entry.state.lock().unwrap();
@@ -579,32 +609,17 @@ impl Client {
         let mut request = id.to_le_bytes().to_vec();
         if self.watch_login { request.push(LOGIN_READY); }
         write_frame(&mut *self.connection.writer, kind, &request)?;
-        let pid = self.expect(READY)?.try_into().map(u32::from_le_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad terminal process id"))?;
+        let pid = status(&self.expect(READY)?)?;
         let replay = self.expect(REPLAY)?;
         let Connection { reader, writer, streaming, abort } = self.connection;
         streaming()?;
-        let (commands, incoming) = channel::<ClientFrame>();
+        let commands = Commands::start("aster-persistent-client-write", writer, abort)?;
         let (out_tx, out_rx) = sync_channel(OUTPUT_QUEUE);
         let (exit_tx, exit_rx) = channel();
-        std::thread::Builder::new().name("aster-persistent-client-write".into()).spawn(move || {
-            let mut writer = FrameWriter::new(writer);
-            for ClientFrame { kind, bytes, reply } in incoming {
-                if kind == EXIT { break; }
-                let result = writer.send(kind, &bytes);
-                let failed = result.is_err();
-                if let Some(reply) = reply { let _ = reply.send(result); }
-                if failed {
-                    abort();
-                    return;
-                }
-                if matches!(kind, DETACH | KILL) { break; }
-            }
-        })?;
         let closed: Arc<(Mutex<bool>, Condvar)> = Arc::default();
         let lost = Arc::new(AtomicBool::new(false));
         let login = Arc::<crate::LoginGate>::default();
-        let remote = Remote { login: login.clone(), commands: Commands(commands), id, pid, protected: self.protected, closed: closed.clone(), lost: lost.clone() };
+        let remote = Remote { login: login.clone(), commands, id, pid, protected: self.protected, closed: closed.clone(), lost: lost.clone() };
         let stop = remote.commands.clone();
         std::thread::Builder::new().name("aster-persistent-client-read".into()).spawn(move || {
             let mut exit = None;
@@ -614,7 +629,7 @@ impl Client {
                     LOGIN_READY if self.watch_login && payload.is_empty() => login.complete(),
                     DATA => if out_tx.send(payload).is_err() { break },
                     EXIT => {
-                        exit = payload.try_into().ok().map(u32::from_le_bytes);
+                        exit = status(&payload).ok();
                         break;
                     }
                     _ => break,
@@ -635,38 +650,6 @@ impl Client {
             wait: Box::new(move || exit_rx.recv().ok().flatten()),
         }, replay))
     }
-}
-
-struct ClientFrame {
-    kind: u8,
-    bytes: Vec<u8>,
-    reply: Option<SyncSender<io::Result<()>>>,
-}
-
-#[derive(Clone)]
-struct Commands(Sender<ClientFrame>);
-
-impl Commands {
-    fn send(&self, (kind, bytes): (u8, Vec<u8>)) -> io::Result<()> {
-        let (reply, result) = if matches!(kind, DATA | RAW_DATA | PROTECTED_INPUT) {
-            let (tx, rx) = sync_channel(1);
-            (Some(tx), Some(rx))
-        } else { (None, None) };
-        self.0.send(ClientFrame { kind, bytes, reply }).map_err(|_| io::ErrorKind::BrokenPipe)?;
-        if let Some(result) = result { result.recv().map_err(|_| io::ErrorKind::BrokenPipe)??; }
-        Ok(())
-    }
-}
-
-struct Keys(Commands, u8);
-
-impl Write for Keys {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.send((self.1, bytes.to_vec()))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
 struct Remote {

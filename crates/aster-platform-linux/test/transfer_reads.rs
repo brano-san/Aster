@@ -54,3 +54,14 @@ fn stalled_reads_release_capacity_only_on_completion() {
     }
     assert!(reads.submit(|| 0, || {}).is_ok());
 }
+
+#[test]
+fn decoded_text_counts_bytes_and_releases_excess_capacity() {
+    let mut value = String::with_capacity(4096);
+    value.push('界');
+    let text = bounded_text(value, 3).unwrap();
+    assert_eq!(text, "界");
+    assert_eq!(text.capacity(), 3);
+    assert_eq!(bounded_text(text, 2).unwrap_err().kind(), std::io::ErrorKind::ResourceBusy);
+    assert_eq!(bounded_text(String::new(), 0).unwrap(), "");
+}

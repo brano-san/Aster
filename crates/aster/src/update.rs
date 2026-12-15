@@ -286,8 +286,9 @@ impl Restart {
 type Job = (Target, UpdateRequest, Arc<AtomicBool>);
 type Response = (Target, Reply);
 
-fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Response>, wake: Wake) {
+fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Response>, wake: Wake, publication: Arc<Publication>) {
     for (target, job, cancel) in jobs {
+        if publication.stopped.load(Ordering::Acquire) { break; }
         let send = |r: Reply| {
             let _ = tx.send((target, r));
             wake();
@@ -315,21 +316,24 @@ fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Response>, wake: Wake) {
                     shown = Some(step);
                     send(Reply::Ui(UpdateEvent::Progress { received, total }));
                 }
-                !cancel.load(Ordering::Acquire)
+                !cancel.load(Ordering::Acquire) && !publication.stopped.load(Ordering::Acquire)
             })
             .map_err(|e| if cancel.load(Ordering::Acquire) { error_cancelled() } else { download_error(e) })
         };
+        let mut permit = None;
         let result = match running_exe() {
             Ok(exe) => {
                 let mut elevate = elevated::<P>;
                 install(&release, &exe, PUBLIC_KEY, &mut download, &mut || {
                     if cancel.load(Ordering::Acquire) { return Err(error_cancelled()); }
+                    permit = Some(publication.begin().ok_or_else(error_cancelled)?);
                     send(Reply::Ui(UpdateEvent::Installing));
                     Ok(())
                 }, cfg!(windows).then_some(&mut elevate as Elevate)).map(|()| exe)
             }
             Err(e) => Err(Failure::Failed(e)),
         };
+        drop(permit);
         match result {
             Ok(exe) => {
                 if let Err(error) = P::update_install_registration(&exe, &release.version) {
@@ -376,6 +380,27 @@ pub fn deliver(owner: WindowId, id: WindowId, app: &mut aster_core::app::App, ev
     }
 }
 
+#[derive(Default)]
+pub struct Publication {
+    stopped: AtomicBool,
+    active: std::sync::Mutex<Option<Receiver<()>>>,
+}
+
+impl Publication {
+    pub fn begin(&self) -> Option<Sender<()>> {
+        let mut active = self.active.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire) { return None; }
+        let (done, wait) = crossbeam_channel::bounded(0);
+        *active = Some(wait);
+        Some(done)
+    }
+
+    pub fn close(&self) -> Option<Receiver<()>> {
+        self.stopped.store(true, Ordering::Release);
+        self.active.lock().unwrap().take()
+    }
+}
+
 pub struct UpdateWorker {
     jobs: Sender<Job>,
     events: Receiver<Response>,
@@ -389,10 +414,10 @@ impl UpdateWorker {
         Self { jobs, events, next: 0, installed: None, installs: Default::default() }
     }
 
-    pub fn start<P: Platform>(wake: Wake) -> io::Result<Self> {
+    pub fn start<P: Platform>(wake: Wake, publication: Arc<Publication>) -> io::Result<Self> {
         let (jobs, rx) = unbounded();
         let (tx, events) = unbounded();
-        std::thread::Builder::new().name("aster-update".into()).spawn(move || run::<P>(rx, tx, wake))?;
+        std::thread::Builder::new().name("aster-update".into()).spawn(move || run::<P>(rx, tx, wake, publication))?;
         Ok(Self::new(jobs, events))
     }
 

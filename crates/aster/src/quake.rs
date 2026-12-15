@@ -5,6 +5,21 @@ use std::time::{Duration, Instant};
 const QUAKE_SPAN: Duration = Duration::from_millis(RESIZE.as_millis() as u64 * 3 / 2);
 pub(crate) const FRAME_MS: u32 = 16;
 
+#[derive(Default)]
+pub struct Applied {
+    hotkey: Option<String>,
+    dock: Option<(u64, Option<DockSpec>)>,
+}
+
+impl Applied {
+    pub fn update(&mut self, id: u64, hotkey: &str, dock: Option<DockSpec>) -> (bool, bool) {
+        let chord = self.hotkey.as_deref() != Some(hotkey);
+        if chord { self.hotkey = Some(hotkey.to_owned()); }
+        let changed = self.dock.replace((id, dock)) != Some((id, dock));
+        (chord, changed)
+    }
+}
+
 struct Slide {
     anchor: DockSlide,
     visible: bool,

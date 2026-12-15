@@ -396,7 +396,7 @@ fn cancel_before_dequeue_survives_worker_start() {
     worker.submit(1, UpdateRequest::Install(release(String::new())));
     worker.submit(1, UpdateRequest::Cancel);
     drop(worker);
-    run::<TestPlatform>(rx, tx, Arc::new(|| {}));
+    run::<TestPlatform>(rx, tx, Arc::new(|| {}), Arc::default());
     assert!(matches!(events.try_recv(), Ok((Target { owner: 1, .. }, Reply::Ui(UpdateEvent::Failed(e)))) if e == error_cancelled()));
 }
 

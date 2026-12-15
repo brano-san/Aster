@@ -35,6 +35,12 @@ pub fn drop_paths(reader: impl std::io::Read) -> Vec<String> {
     paths
 }
 
+pub fn bounded_text(mut text: String, limit: usize) -> std::io::Result<String> {
+    if text.len() > limit { return Err(std::io::ErrorKind::ResourceBusy.into()); }
+    if text.capacity() > limit { text.shrink_to_fit(); }
+    Ok(text)
+}
+
 const MAX_READS: usize = 4;
 
 pub struct Reads<T> {

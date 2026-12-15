@@ -13,7 +13,7 @@ fn json_comments_and_trailing_commas_respect_literals_and_escaped_quotes() {
 
 #[test]
 fn command_lines_keep_empty_arguments_literal_quotes_and_trailing_separators() {
-    assert_eq!(words(r#""D:\Tools and Data\sh.exe" "" "one\"two" D:\data\ 'literal'"#),
+    assert_eq!(words(r#""D:\Tools and Data\sh.exe" "" "one\"two" D:\data\ 'literal'"#).unwrap().0,
         [r"D:\Tools and Data\sh.exe", "", "one\"two", r"D:\data\", "'literal'"]);
 }
 
@@ -82,4 +82,37 @@ fn imported_schemes_and_profile_references_share_the_clean_name() {
     let preview = parse("Sample", r#"{"profiles":{"list":[{"name":"Box","commandline":"sh","colorScheme":"Sample - Sky"}]},"schemes":[{"name":"Sample - Sky"}]}"#).unwrap();
     assert!(preview.entries.iter().any(|e| matches!(&e.change, Change::Scheme(s) if s.name == "Sky")));
     assert!(preview.entries.iter().any(|e| matches!(&e.change, Change::Profile(p) if p.scheme.as_deref() == Some("Sky"))));
+}
+
+#[test]
+fn import_literal_defaults_budget() {
+    let source = serde_json::json!({"profiles": {
+        "defaults": {"commandline": "a".repeat(256 * 1024)},
+        "list": (0..1000).map(|id| serde_json::json!({"name": id.to_string()})).collect::<Vec<_>>()
+    }});
+    let mut preview = Preview::default();
+    let result = parse_json(&mut preview, &source);
+    let bytes = preview.entries.iter().map(|e| match &e.change {
+        Change::Profile(p) => p.command.len() * std::mem::size_of::<u8>(),
+        _ => 0,
+    }).sum::<usize>();
+    eprintln!("literal_profiles={} command_bytes={bytes}", preview.entries.len());
+    assert!(result.is_err());
+    assert!(bytes <= 16 << 20);
+}
+
+#[test]
+fn import_overrides_replace_large_defaults_before_charging() {
+    let source = serde_json::json!({"profiles": {
+        "defaults": {"commandline": "a".repeat(256 * 1024), "icon": "shared", "startingDirectory": "home", "colorScheme": "custom"},
+        "list": (0..1000).map(|id| serde_json::json!({"name": id.to_string(), "commandline": "local arg"})).collect::<Vec<_>>()
+    }});
+    let mut preview = Preview::default();
+    parse_json(&mut preview, &source).unwrap();
+    assert_eq!(preview.entries.len(), 1000);
+    let Change::Profile(last) = &preview.entries.last().unwrap().change else { panic!() };
+    assert_eq!((&*last.command, &*last.args[0]), ("local", "arg"));
+    assert_eq!(last.icon.as_deref(), Some("shared"));
+    assert_eq!(last.cwd.as_deref(), Some("home"));
+    assert_eq!(last.scheme.as_deref(), Some("custom"));
 }

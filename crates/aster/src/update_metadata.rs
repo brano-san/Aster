@@ -1,4 +1,4 @@
-use aster_core::update::{base64_decode, error_manifest, error_signature, is_local, newer, parse_manifest_since, platform_of_asset, Release, CURRENT, MANIFEST_URL, PLATFORM};
+use aster_core::update::{base64_decode, error_manifest, error_signature, is_local, newer, parse_manifest_value, platform_of_asset, Release, CURRENT, MANIFEST_URL, PLATFORM};
 use crate::update::verify;
 
 pub const MAX_DESCRIPTION: u64 = 8 * 1024 * 1024;
@@ -38,7 +38,7 @@ pub fn decide(manifest: &[u8], platform: &str, current: &str, local: bool, key: 
     let canonical = serde_json::to_string_pretty(&doc).map_err(|_| error_manifest())? + "\n";
     verify(canonical.as_bytes(), signature.as_str().ok_or_else(error_signature)?, key)?;
     if let Some(history) = history { doc["history"] = history; }
-    let mut release = parse_manifest_since(&doc.to_string(), platform, current, local)?;
+    let mut release = parse_manifest_value(&doc, platform, current, local)?;
     if !valid_source(&release.url, platform, local) { return Err(error_manifest()); }
     let proof = proofs[platform].as_str().ok_or_else(error_signature)?;
     let (encoded, signature) = proof.split_once('.').ok_or_else(error_signature)?;

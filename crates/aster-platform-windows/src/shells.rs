@@ -70,9 +70,12 @@ impl Drop for BashStartup {
 pub(crate) fn startup(req: &SpawnRequest) -> Option<(SpawnRequest, Option<BashStartup>)> {
     if req.local_environment.as_ref()?.disable_shell_integration { return None; }
     let shell = Path::new(&req.command).file_stem()?.to_str()?;
-    if shell.eq_ignore_ascii_case("bash")
-        && req.args.iter().all(|arg| matches!(arg.as_str(), "-i" | "-l" | "-li" | "-il" | "--login"))
-    {
+    if shell.eq_ignore_ascii_case("bash") {
+        let spec = req.local_environment.as_ref()?;
+        let plan = aster_platform::shell_hooks::startup_plan(&req.args, || {
+            spec.profile.keys().chain(spec.global.keys()).chain(req.env.iter().map(|(key, _)| key))
+                .any(|key| key.eq_ignore_ascii_case("PROMPT_COMMAND"))
+        })?;
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).ok()?;
         let directory = std::env::temp_dir().join(format!("aster-shell-{:032x}", u128::from_le_bytes(nonce)));
@@ -84,11 +87,7 @@ pub(crate) fn startup(req: &SpawnRequest) -> Option<(SpawnRequest, Option<BashSt
         }
         let mut req = req.clone();
         let path = startup.file.to_str()?.replace('\\', "/");
-        if req.args.iter().any(|arg| arg != "-i") {
-            let spec = req.local_environment.as_ref()?;
-            let explicit = spec.profile.keys().chain(spec.global.keys()).chain(req.env.iter().map(|(key, _)| key))
-                .any(|key| key.eq_ignore_ascii_case("PROMPT_COMMAND"));
-            if explicit { return None; }
+        if plan == aster_platform::shell_hooks::StartupPlan::Login {
             let previous = std::env::var("PROMPT_COMMAND").unwrap_or_default();
             req.env.extend([
                 ("ASTER_BASH_RC".to_owned(), path),
@@ -96,7 +95,7 @@ pub(crate) fn startup(req: &SpawnRequest) -> Option<(SpawnRequest, Option<BashSt
                 ("PROMPT_COMMAND".to_owned(), aster_platform::BASH_LOGIN_BRIDGE.to_owned()),
             ]);
         } else {
-            req.args = vec!["--rcfile".into(), path, "-i".into()];
+            req.args = aster_platform::shell_hooks::startup_file_args(path);
         }
         return Some((req, Some(startup)));
     }

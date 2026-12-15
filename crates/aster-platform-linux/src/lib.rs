@@ -8,6 +8,7 @@ mod autostart;
 mod capture;
 mod child_env;
 mod child_pipe;
+mod system_request;
 mod desktop;
 mod dns;
 mod explorer;
@@ -107,6 +108,20 @@ impl Platform for Linux {
 
     fn child_input(writer: std::io::PipeWriter) -> std::io::Result<aster_platform::child_pipe::Sink> {
         child_pipe::sink(writer)
+    }
+
+    fn file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    fn spawn_task(command: &mut std::process::Command) -> std::io::Result<aster_platform::child_pipe::Task> {
+        use std::os::unix::process::CommandExt;
+        let child = Self::spawn_extension(command.process_group(0))?;
+        let pid = child.id() as libc::pid_t;
+        let stop_tree = Box::new(move || unsafe { libc::kill(-pid, libc::SIGKILL); });
+        Ok(aster_platform::child_pipe::Task { child, stop_tree })
     }
 
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
@@ -222,9 +237,9 @@ impl Platform for Linux {
     }
 
     fn secret_get(key: &str) -> Option<String> {
-        let out = crate::child_env::command("secret-tool").args(["lookup", "service", "aster", "account", key]).stderr(std::process::Stdio::null()).output().ok()?;
-        let value = String::from_utf8(out.stdout).ok()?;
-        (out.status.success() && !value.is_empty()).then_some(value)
+        let out = system_request::run(crate::child_env::command("secret-tool").args(["lookup", "service", "aster", "account", key]), true, system_request::STORE_TIMEOUT).ok()?;
+        let value = String::from_utf8(out).ok()?;
+        (!value.is_empty()).then_some(value)
     }
 
     fn secret_set(key: &str, value: &str) -> bool {
@@ -239,7 +254,7 @@ impl Platform for Linux {
     }
 
     fn try_secret_delete(key: &str) -> bool {
-        crate::child_env::command("secret-tool").args(["clear", "service", "aster", "account", key]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+        system_request::run(crate::child_env::command("secret-tool").args(["clear", "service", "aster", "account", key]), false, system_request::STORE_TIMEOUT).is_ok()
     }
 
     fn can_elevate() -> bool {
@@ -291,17 +306,25 @@ impl Platform for Linux {
     fn delete_at_reboot(_path: &std::path::Path) {}
 
     fn open(target: &str) {
-        let target = target.to_owned();
-        let _ = std::thread::Builder::new().name("aster-open".into()).spawn(move || {
-            if let Err(e) = crate::child_env::command("xdg-open").arg(&target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
-                tracing::warn!("cannot open target: {e}");
-            }
+        Self::open_with(target, Box::new(|result| {
+            if let Err(error) = result { tracing::warn!("cannot open resource: {error}"); }
+        }));
+    }
+
+    fn open_with(target: &str, done: aster_platform::open_queue::Completion) {
+        use aster_platform::open_queue::Queue;
+        use std::process::Stdio;
+        static QUEUE: Queue<()> = Queue::new(|| Ok(()), |path| {
+            let status = crate::child_env::command("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+            if status.success() { Ok(()) } else { Err(std::io::Error::other(status.to_string())) }
         });
+        QUEUE.submit(target, done);
     }
 }
 
 pub struct LinuxRenderer {
     gl: GlRenderer,
+    exposed: std::rc::Rc<std::cell::Cell<bool>>,
     window: Arc<dyn winit::window::Window>,
 }
 
@@ -328,7 +351,7 @@ impl Renderer for LinuxRenderer {
         if let Err(e) = gl.set_swap_interval(if window.is_wayland() { 0 } else { 1 }) {
             tracing::warn!("swap interval: {e:?}");
         }
-        Ok(Self { gl, window: raw })
+        Ok(Self { gl, window: raw, exposed: window.exposed.clone() })
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -340,15 +363,12 @@ impl Renderer for LinuxRenderer {
     }
 
     fn render(&mut self, list: &DrawList) -> Result<(), RenderError> {
-        self.window.pre_present_notify();
-        self.gl.render(list)
+        self.gl.render_with(list, self.exposed.replace(false), || self.window.pre_present_notify())
     }
 }
 
 fn store_succeeded(child: &mut std::process::Child, value: &str) -> bool {
-    use std::io::Write;
-    let wrote = child.stdin.take().is_some_and(|mut i| i.write_all(value.as_bytes()).is_ok());
-    child.wait().is_ok_and(|s| s.success()) && wrote
+    system_request::finish(child, Some(value.as_bytes()), system_request::STORE_TIMEOUT).is_ok()
 }
 
 #[cfg(test)]

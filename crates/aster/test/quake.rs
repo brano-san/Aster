@@ -34,3 +34,17 @@ fn quake_origin_is_above_the_physical_monitor_edge() {
     assert_eq!(anchor, DockSlide { x: -1800, shown_y: -880, hidden_y: -1300 });
     assert_eq!(QUAKE_SPAN, Duration::from_millis(210));
 }
+
+#[test]
+fn dock_applies_once_per_primary_owner() {
+    use aster_core::config::DockScreen;
+    let mut applied = Applied::default();
+    let mut dock = DockSpec { edge: Edge::Top, fill: 0.5, space: 0.0, on_top: false, screen: DockScreen::Primary };
+    assert_eq!(applied.update(1, "Alt+1", Some(dock)), (true, true));
+    assert_eq!(applied.update(2, "Alt+1", Some(dock)), (false, true));
+    assert_eq!(applied.update(2, "Alt+1", Some(dock)), (false, false));
+    dock.screen = DockScreen::Number(2);
+    assert_eq!(applied.update(2, "Alt+1", Some(dock)), (false, true));
+    assert_eq!(applied.update(2, "Alt+2", Some(dock)), (true, false));
+    assert_eq!(applied.update(2, "Alt+2", None), (false, true));
+}

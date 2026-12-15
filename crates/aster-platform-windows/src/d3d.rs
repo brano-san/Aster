@@ -307,13 +307,12 @@ impl D3dRenderer {
         }
     }
 
-    fn draw(&mut self, list: &DrawList) -> Result<(), PlatformError> {
+    fn draw(&mut self, list: &DrawList, dirty: &[aster_gfx::damage::Bounds]) -> Result<bool, PlatformError> {
         unsafe {
             let (width, height) = self.requested;
             resize_to(&mut self.size, self.requested, || {
                 self.rtv = None;
                 self.scene = None;
-                self.frames = Default::default();
                 self.dev.ctx.OMSetRenderTargets(None, None);
                 self.dev.ctx.Flush();
                 self.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, SWAP_FLAGS).map_err(err)
@@ -365,7 +364,6 @@ impl D3dRenderer {
                 ctx.DrawInstanced(4, n as u32, 0, 0);
             }
             let scene = self.scene.as_ref().unwrap();
-            let dirty = self.frames.changes(list,self.size);
             ctx.OMSetRenderTargets(None,None);
             let mut rects = Vec::with_capacity(dirty.len());
             if dirty.is_empty() { ctx.CopyResource(&back,scene); }
@@ -381,7 +379,6 @@ impl D3dRenderer {
             let status = self.swap.Present1(1, DXGI_PRESENT(0),&params);
             status.ok().map_err(err)?;
             if status == DXGI_STATUS_OCCLUDED && capture_path().is_none() {
-                self.frames = Default::default();
                 self.sync.wait_for_visibility(self.hwnd, &self.swap);
             }
             if !self.shown {
@@ -390,7 +387,7 @@ impl D3dRenderer {
                 }
                 self.shown = true;
             }
-            Ok(())
+            Ok(status != DXGI_STATUS_OCCLUDED)
         }
     }
 
@@ -557,7 +554,11 @@ impl Renderer for D3dRenderer {
 
     fn render(&mut self, list: &DrawList) -> Result<(), RenderError> {
         let _span = tracing::trace_span!("render", n = list.instances.len()).entered();
-        self.draw(list).map_err(|e| self.classify(e))
+        let mut frames = std::mem::take(&mut self.frames);
+        let force = self.sync.exposed.replace(false) || !self.shown || capture_path().is_some();
+        let result = aster_platform::presentation::submit(&mut frames, list, self.requested, force, |dirty| self.draw(list, dirty));
+        self.frames = frames;
+        result.map_err(|e| self.classify(e))
     }
 }
 

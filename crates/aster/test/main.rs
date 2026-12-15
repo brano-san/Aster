@@ -95,7 +95,7 @@ fn instance_accepts_then_dies_without_answering() {
         drop(incoming);
         instance::read_reply(&mut client)
     }, say);
-    assert!(!forwarded.unwrap());
+    assert!(forwarded.is_err());
 }
 
 #[test]
@@ -149,4 +149,22 @@ fn only_live_forwarded_launch_queries_may_use_the_reserve() {
     assert!(cli::pending_launch(&launch(u64::MAX)));
     assert!(!cli::pending_launch(&launch(0)));
     assert!(!cli::pending_launch(&serde_json::to_string(&cli::Query::PaneList).unwrap()));
+}
+
+#[test]
+fn lost_reply_after_accepted_run_does_not_repeat_launch() {
+    for command in [cli::Command::Window, cli::Command::Run { command: vec!["task".into()], pause: false, dir: None }, cli::Command::Profile { name: "Build".into() }] {
+        let request = cli::Request { cwd: None, command };
+        for error in [std::io::ErrorKind::UnexpectedEof, std::io::ErrorKind::TimedOut, std::io::ErrorKind::BrokenPipe] {
+            let (accepted, launches) = std::sync::mpsc::channel();
+            let result = forward_request(&request, false, move |message| {
+                assert!(cli::pending_launch(message));
+                accepted.send(()).unwrap();
+                Err(error.into())
+            }, |_| panic!());
+            assert_eq!(launches.try_iter().count() + usize::from(matches!(result, Ok(false))), 1);
+            assert!(result.is_err());
+        }
+        assert!(!forward_request(&request, false, |_| Err(std::io::ErrorKind::ConnectionRefused.into()), say).unwrap());
+    }
 }

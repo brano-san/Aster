@@ -246,3 +246,35 @@ fn changing_privacy_inside_a_styled_header_protects_the_next_line() {
     stream.poll(&sources, Some(&Patterns::compile(&["other".into()]).0), Instant::now(), &mut send);
     assert_eq!(output, "\n[redacted]\n[redacted]\nplain\n");
 }
+
+#[test]
+fn ready_burst_visits_each_ring_once() {
+    let outputs = (0..20).map(|_| RawOutput::default()).collect::<Vec<_>>();
+    let sources = outputs.iter().enumerate().map(|(i, o)| (i as u64 + 1, o.reader().0)).collect();
+    let mut stream = Stream::subscribe(&sources);
+    let mut work = Schedule::new();
+    let now = Instant::now();
+    work.enable(&sources, true);
+    work.events.try_recv().unwrap();
+    work.notified(now);
+    work.prepare(&sources, now + BATCH);
+    stream.dispatch(&sources, &mut work, None, now + BATCH, |_, _, _| panic!());
+    for output in &outputs { output.append(&[b'x'; 32]); }
+    work.events.try_recv().unwrap();
+    work.notified(now + BATCH);
+    let mut sent = Vec::new();
+    LOCKS.set(0);
+    for step in 2..=21 {
+        let at = now + BATCH * step;
+        work.prepare(&sources, at);
+        stream.dispatch(&sources, &mut work, None, at, |pane, text, dropped| {
+            assert_eq!((text.len(), dropped), (32, 0));
+            sent.push(pane);
+            true
+        });
+    }
+    assert_eq!(sent, (1..=20).collect::<Vec<_>>());
+    assert_eq!(work.next(), None);
+    eprintln!("ready_panes=20 ring_locks={}", LOCKS.get());
+    assert_eq!(LOCKS.get(), 20);
+}

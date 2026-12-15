@@ -1,6 +1,8 @@
 
 #[path = "font_worker.rs"]
 mod worker;
+#[path = "fallback.rs"]
+mod fallback;
 
 use crate::fonts::{self, FontFile, Pair};
 use aster_gfx::font_plan::FontPlan;
@@ -101,6 +103,10 @@ impl Face {
     }
 }
 
+fn trim_shape<T>(scratch: &mut Vec<T>) {
+    if scratch.capacity() > 65536 { *scratch = Vec::new(); }
+}
+
 struct Run {
     start: usize,
     end: usize,
@@ -162,7 +168,7 @@ pub struct LinuxText {
     ui_pending: bool,
     fallback_loaded: usize,
     fallback_pending: bool,
-    chars: FxHashMap<(char, bool), u16>,
+    chars: fallback::Cache,
     scale: ScaleContext,
     image: Image,
     buffer: Option<Buffer>,
@@ -210,7 +216,7 @@ impl LinuxText {
             ui_pending: false,
             fallback_loaded: 0,
             fallback_pending: false,
-            chars: FxHashMap::default(),
+            chars: fallback::Cache::default(),
             scale: ScaleContext::new(),
             image: Image::new(),
             buffer: Some(Buffer::new()),
@@ -451,7 +457,7 @@ impl LinuxText {
             }
         }
         buffer.clear();
-        self.buffer = Some(buffer);
+        if text.len() <= 65536 { self.buffer = Some(buffer); }
     }
 
     fn place(&mut self, out: &mut ShapedText) {
@@ -508,6 +514,8 @@ impl TextBackend for LinuxText {
         self.itemize(text, primary, preferred, style);
         self.shape_runs(text, style);
         self.place(out);
+        trim_shape(&mut self.placed);
+        trim_shape(&mut self.runs);
     }
 
     fn rasterize(&mut self, key: GlyphKey, out: &mut GlyphBitmap) -> bool {

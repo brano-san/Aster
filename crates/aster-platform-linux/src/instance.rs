@@ -70,9 +70,25 @@ fn listen_on(listener: UnixListener, wake: Arc<dyn Fn() + Send + Sync>, queries:
     let (tx, rx) = channel();
     let spawned = std::thread::Builder::new().name("aster-instance".into()).spawn(move || {
         let server = wire::Server::default();
+        let mut retry = aster_platform::accept::AcceptRetry::default();
         for stream in listener.incoming() {
             if !running() { break; }
-            let Ok(stream) = stream else { continue };
+            let stream = match stream {
+                Ok(stream) => { retry.reset(); stream }
+                Err(error) => {
+                    let kind = error.kind();
+                    if matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK)) {
+                        tracing::error!("instance listener stopped: {error}");
+                        break;
+                    }
+                    match retry.wait(error, std::thread::sleep) {
+                        Ok(true) => tracing::warn!("instance accept deferred: {kind}"),
+                        Ok(false) => {}
+                        Err(e) => { tracing::error!("instance listener stopped: {e}"); break; }
+                    }
+                    continue;
+                }
+            };
             if same_user(&stream).is_err() { continue; }
             server.serve(stream, tx.clone(), queries.clone(), wake.clone(), |s, timeout| {
                 s.set_read_timeout(Some(timeout))?;

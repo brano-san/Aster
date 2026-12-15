@@ -1,12 +1,9 @@
 use super::*;
+use aster_zmodem::send::SendFile;
+use crate::transfer_source::READS;
 use aster_zmodem::frame::{hex_header, Header, CANFC32, CANFDX, CANOVIO, ZFIN, ZRINIT, ZRQINIT};
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("aster-zmodem-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+fn temp_dir(tag: &str) -> crate::test_dir::TestDir { crate::test_dir::TestDir::new(tag) }
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
@@ -14,7 +11,8 @@ fn text(bytes: &[u8]) -> String {
 
 #[test]
 fn plain_output_passes_through_untouched() {
-    let mut t = Transfer::new(temp_dir("plain"));
+    let owner = temp_dir("plain");
+    let mut t = Transfer::new(owner.clone());
     let out = t.input(b"ls -la\r\n");
     assert_eq!(out.terminal, b"ls -la\r\n");
     assert!(out.write.is_empty() && out.note.is_none() && !t.active());
@@ -111,7 +109,8 @@ fn a_waiting_remote_side_receives_the_chosen_files() {
 
 #[test]
 fn cancelling_a_waiting_transfer_tells_the_remote_side() {
-    let mut t = Transfer::new(temp_dir("cancel"));
+    let owner = temp_dir("cancel");
+    let mut t = Transfer::new(owner.clone());
     t.input(&hex_header(Header::new(ZRINIT, [0, 0, 0, CANFC32])));
     let out = t.cancel();
     assert_eq!(out.write[0], abort_sequence());
@@ -252,7 +251,8 @@ fn cancelling_while_sending_tells_the_remote_side() {
 fn shell_output_in_the_same_chunk_as_the_final_bytes_reaches_the_terminal() {
     let body = vec![1u8; 5000];
     let mut remote = remote_sender(&body);
-    let mut t = Transfer::new(temp_dir("tail-same"));
+    let owner = temp_dir("tail-same");
+    let mut t = Transfer::new(owner.clone());
     t.input(&start());
     let out = t.accept();
     let fin = hex_header(Header::new(ZFIN, [0; 4]));
@@ -270,7 +270,8 @@ fn shell_output_in_the_same_chunk_as_the_final_bytes_reaches_the_terminal() {
 #[test]
 fn shell_output_after_the_final_bytes_in_later_chunks_is_exact() {
     let mut remote = remote_sender(b"abc");
-    let mut t = Transfer::new(temp_dir("tail-later"));
+    let owner = temp_dir("tail-later");
+    let mut t = Transfer::new(owner.clone());
     t.input(&start());
     let out = t.accept();
     let shown = exchange(&mut t, &mut remote, out.write, |t, _| !t.active(), |b| b);
@@ -340,7 +341,7 @@ fn output_after_a_remote_cancel_reaches_the_terminal_without_the_cancel_bytes() 
 fn a_reused_outcome_matches_a_fresh_one_for_every_chunk() {
     let dir = temp_dir("reuse");
     let chunks = [b"ls\r\n".to_vec(), [b"before".to_vec(), hex_header(Header::new(ZRQINIT, [0; 4]))].concat(), vec![b'x'; MAX_WAITING + 10], b"$ ".to_vec(), hex_header(Header::new(ZRINIT, [0, 0, 0, CANFC32])), b"after".to_vec()];
-    let (mut fresh, mut reused) = (Transfer::new(dir.clone()), Transfer::new(dir));
+    let (mut fresh, mut reused) = (Transfer::new(dir.clone()), Transfer::new(dir.clone()));
     let mut out = Outcome::default();
     for chunk in &chunks {
         let expected = fresh.input(chunk);
@@ -398,7 +399,8 @@ fn truncated_upload_returns_to_shell_without_another_packet() {
     assert_eq!(status.note, Some(Note::Ended));
     assert!(!t.active());
     assert_eq!(t.input(b"prompt").terminal, b"prompt");
-    std::fs::remove_dir_all(dir).unwrap();
+    assert!(text(&status.terminal).contains("file"));
+    assert!(!text(&status.terminal).contains("Transfer cancelled"));
 }
 
 #[test]
@@ -509,10 +511,6 @@ fn plain_reads_reuse_the_source_slice_after_transfer_detection() {
     }
 }
 
-thread_local! {
-    pub static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 #[derive(Default)]
 struct CountWrites {
     writes: usize,
@@ -565,7 +563,6 @@ fn transfer_file_operations_are_batched_without_changing_packets() {
     }
     assert_eq!(file.source.read_at(42, &mut []), 0);
     drop(file);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -579,13 +576,12 @@ fn skipped_files_share_one_read_window() {
     let mut packet = [0; 1024];
     let window = Arc::<Mutex<ReadWindow>>::default();
     for id in 0..64 {
-        let file = std::fs::File::open(if id == 63 { &other } else { &path }).unwrap();
-        let mut source = LocalFile { file, len: (2 * FILE_BLOCK) as u64, id, window: window.clone() };
+        let mut source = open(if id == 63 { &other } else { &path }, id, window.clone()).unwrap().source;
         assert_eq!(source.read_at(0, &mut packet), 1024);
         assert_eq!(packet[0], if id == 63 { 9 } else { 7 });
         files.push(source);
     }
-    let bytes = window.lock().unwrap().bytes.capacity();
+    let bytes = window.lock().unwrap().capacity();
     eprintln!("skipped={} window_bytes={bytes}", files.len());
     assert_eq!(files[0].read_at(1024, &mut packet), 1024);
     assert_eq!(packet, [7; 1024]);
@@ -593,7 +589,6 @@ fn skipped_files_share_one_read_window() {
     assert_eq!(packet, [9; 1024]);
     assert_eq!(files[63].read_at((2 * FILE_BLOCK) as u64, &mut packet), 0);
     drop(files);
-    std::fs::remove_dir_all(dir).unwrap();
     assert_eq!(bytes, FILE_BLOCK);
 }
 
@@ -643,5 +638,28 @@ fn partial_header_is_returned_once_when_cancelled() {
         assert!(transfer.cancel().terminal.is_empty());
         assert!(transfer.receive_deadline().is_none());
         assert_eq!(transfer.input(b"0").terminal, b"0");
+    }
+}
+
+#[test]
+fn declared_size_mismatch_is_not_success() {
+    use aster_zmodem::frame::{bin_header, subpacket, ZFILE, ZDATA, ZEOF, ZCRCW, ZCRCE};
+    for (size, ok) in [("65536", true), ("", true), ("131072", false), ("1", false)] {
+        let dir = temp_dir("size");
+        let mut transfer = Transfer::new(dir.clone());
+        transfer.input(&start());
+        transfer.accept();
+        transfer.input(&bin_header(Header::at(ZFILE, 0), true));
+        transfer.input(&subpacket(format!("report\0{size}\0").as_bytes(), ZCRCW, true));
+        for n in 0..64 {
+            transfer.input(&bin_header(Header::at(ZDATA, n * 1024), true));
+            transfer.input(&subpacket(&[42; 1024], ZCRCE, true));
+        }
+        let status = transfer.input(&hex_header(Header::at(ZEOF, 65536)));
+        let published = dir.join("report").exists();
+        drop(transfer);
+        assert_eq!(text(&status.terminal).contains("Saved report"), ok);
+        assert_eq!(published, ok);
+        if !ok { assert_eq!(status.note, Some(Note::Ended)); }
     }
 }

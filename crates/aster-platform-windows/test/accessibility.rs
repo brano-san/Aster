@@ -208,7 +208,7 @@ fn accessibility_updates_keep_selection_events_for_stable_and_reordered_tabs() {
             }
         }
         let reordered = tree.clone();
-        let counts = crate::allocations(|| state.update(reordered));
+        let counts = crate::allocations(|| { state.update(reordered); });
         eprintln!("reordered nodes={count} allocation_counts={counts:?}");
         assert_eq!(counts.0, if count == 16 { 1 } else { 2 });
         assert_eq!(state.lock().events, [(ROOT, UIA_StructureChangedEventId)]);
@@ -228,4 +228,40 @@ fn accessibility_updates_keep_selection_events_for_stable_and_reordered_tabs() {
         state.update(tree);
         assert_eq!(state.lock().events, [(ROOT, UIA_StructureChangedEventId)]);
     }
+}
+
+#[test]
+fn accessibility_post_failure_retries() {
+    let state = State::new(HWND(1 as _));
+    let mut tree = tab_tree(2);
+    let delivery = crate::hub_queue::Delivery::default();
+    let mut fallback = false;
+    if state.update(tree.clone()) { delivery.post(|| false, || fallback = true); }
+    tree.focus = Some(2);
+    assert!(!state.update(tree));
+    assert!(fallback);
+    let mut events = Vec::new();
+    delivery.drain(|| events.append(&mut state.lock().events), || panic!());
+    assert!(events.contains(&(2, UIA_AutomationFocusChangedEventId)));
+    assert!(state.lock().events.is_empty());
+}
+
+#[test]
+fn accessible_word_walk() {
+    let (state, pattern) = editable_document("ab 界!\n".repeat(200));
+    let _range = unsafe { pattern.DocumentRange().unwrap() };
+    let document = state.lock().documents[&2].clone();
+    let mut previous = None;
+    let mut builds = 0;
+    for step in 0..1000 {
+        let unit = if step % 2 == 0 { TextUnit_Word } else { TextUnit_Format };
+        let text::Boundaries::Offsets(points) = document.boundaries(unit).unwrap() else { panic!() };
+        assert_eq!(&points[..4], &[0, 3, 4, 6]);
+        if previous.as_ref().is_none_or(|old: &text::Boundaries| match old { text::Boundaries::Offsets(last) => last.as_ptr() != points.as_ptr(), _ => true }) {
+            builds += 1;
+        }
+        previous = Some(text::Boundaries::Offsets(points));
+    }
+    eprintln!("word_requests=1000 boundary_builds={builds}");
+    assert_eq!(builds, 1);
 }

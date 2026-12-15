@@ -111,7 +111,8 @@ fn array<'a>(p: &mut Preview, path: &str, v: &'a Value) -> &'a [Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-fn words(commandline: &str) -> Vec<String> {
+fn words(commandline: &str) -> Result<(Vec<String>, usize), String> {
+    let mut bytes = 0;
     let mut chars = commandline.chars().peekable();
     let mut result = Vec::new();
     while chars.peek().is_some() {
@@ -131,9 +132,11 @@ fn words(commandline: &str) -> Vec<String> {
                 if chars.peek().is_some_and(|c| quoted || !matches!(c, ' ' | '\t')) { word.push(chars.next().unwrap()); }
             }
         }
+        bytes += word.len() + std::mem::size_of::<String>();
+        if bytes > PROFILE_BUDGET { return Err(profile_limit()); }
         result.push(word);
     }
-    result
+    Ok((result, bytes))
 }
 
 fn string(v: &Value, key: &str) -> Option<String> { v.get(key)?.as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned) }
@@ -218,13 +221,61 @@ fn expand_variables(mut text: &str, env: &std::collections::BTreeMap<String, Str
     Ok(result)
 }
 
+const PROFILE_BUDGET: usize = 16 << 20;
+
+fn profile_limit() -> String {
+    aster_core::i18n::tf("File exceeds {limit} MiB", &[("limit", "16")])
+}
+
+struct Fields<'a> {
+    env: std::collections::BTreeMap<String, String>,
+    defaults: &'a Value,
+    variables: usize,
+    remaining: usize,
+}
+
+impl Fields<'_> {
+    fn charge(&mut self, size: usize) -> Result<(), String> {
+        self.remaining = self.remaining.checked_sub(size).ok_or_else(profile_limit)?;
+        Ok(())
+    }
+
+    fn value<T: Clone>(&mut self, local: &Value, key: &str, skipped: &mut Vec<String>, cache: &mut Option<(T, usize, usize)>,
+        parse: impl FnOnce(String) -> Result<(T, usize), String>) -> Result<Option<T>, String> {
+        let field = |v: &Value| v.get(key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+        let inherited = !field(local);
+        if inherited {
+            if let Some((value, bytes, variables)) = cache.as_ref() {
+                self.charge(*bytes)?;
+                self.variables = self.variables.checked_sub(*variables).ok_or_else(aster_core::terminal_import::file_error)?;
+                return Ok(Some(value.clone()));
+            }
+            if !field(self.defaults) { return Ok(None); }
+        }
+        let source = if inherited { self.defaults } else { local };
+        let raw = source[key].as_str().unwrap();
+        let before = self.variables;
+        let expanded = if key == "colorScheme" { raw.to_owned() } else { expand_variables(raw, &self.env, skipped, &mut self.variables)? };
+        let (value, bytes) = parse(expanded)?;
+        self.charge(bytes)?;
+        if inherited { *cache = Some((value.clone(), bytes, before - self.variables)); }
+        Ok(Some(value))
+    }
+}
+
+fn plain_field(value: String) -> Result<(String, usize), String> {
+    let len = value.len();
+    Ok((value, len))
+}
+
 fn parse_json(p: &mut Preview, root: &Value) -> Result<(), String> {
     let env = std::env::vars_os().filter_map(|(name, value)| Some((name.to_str()?.to_uppercase(), value.into_string().ok()?))).collect();
-    let mut remaining = 4 * 1024 * 1024;
     unknown(p, "", root, &["profiles","schemes","actions","keybindings","product","source"]);
     let profiles = &root["profiles"];
     unknown(p, "profiles", profiles, &["list","defaults"]);
     let defaults = &profiles["defaults"];
+    let mut fields = Fields { env, defaults, variables: 4 << 20, remaining: PROFILE_BUDGET };
+    let (mut commands, mut folders, mut icons, mut schemes) = (None, None, None, None);
     unknown(p, "profiles.defaults", defaults, &["font","commandline","startingDirectory","icon","colorScheme","hidden"]);
     font(p, &defaults["font"], "profiles.defaults.font", "", true);
     for (i, v) in array(p, "profiles.list", &profiles["list"]).iter().enumerate() {
@@ -232,14 +283,15 @@ fn parse_json(p: &mut Preview, root: &Value) -> Result<(), String> {
         unknown(p, &path, v, &["name","commandline","startingDirectory","icon","colorScheme","font","hidden"]);
         let Some(name) = string(v, "name") else { p.skipped.push(path); continue };
         font(p, &v["font"], &format!("{path}.font"), &name, true);
-        let field = |key| string(v, key).or_else(|| string(defaults, key));
-        let mut expanded = |key| field(key).map(|s| expand_variables(&s, &env, &mut p.skipped, &mut remaining)).transpose();
-        let words = expanded("commandline")?.map(|s| words(&s)).unwrap_or_default();
-        let Some((command,args)) = words.split_first().filter(|(cmd, _)| !cmd.is_empty()) else { p.skipped.push(path); continue };
-        let cwd = expanded("startingDirectory")?;
-        let icon = expanded("icon")?;
-        p.add(Change::Profile(Box::new(Profile { name, command: command.clone(), args: args.to_vec(), cwd,
-            icon, scheme: field("colorScheme"), hidden: v.get("hidden").or(defaults.get("hidden")).and_then(Value::as_bool).unwrap_or(false), ..Default::default() })), "");
+        fields.charge(name.len() + std::mem::size_of::<Profile>() + std::mem::size_of::<aster_core::terminal_import::Entry>())?;
+        let words = fields.value(v, "commandline", &mut p.skipped, &mut commands, |s| words(&s))?.unwrap_or_default();
+        let mut words = words.into_iter();
+        let Some(command) = words.next().filter(|cmd| !cmd.is_empty()) else { p.skipped.push(path); continue };
+        let cwd = fields.value(v, "startingDirectory", &mut p.skipped, &mut folders, plain_field)?;
+        let icon = fields.value(v, "icon", &mut p.skipped, &mut icons, plain_field)?;
+        let scheme = fields.value(v, "colorScheme", &mut p.skipped, &mut schemes, plain_field)?;
+        p.add(Change::Profile(Box::new(Profile { name, command, args: words.collect(), cwd,
+            icon, scheme, hidden: v.get("hidden").or(defaults.get("hidden")).and_then(Value::as_bool).unwrap_or(false), ..Default::default() })), "");
     }
     let names = ["black","red","green","yellow","blue","purple","cyan","white","brightBlack","brightRed","brightGreen","brightYellow","brightBlue","brightPurple","brightCyan","brightWhite"];
     for (i, v) in array(p, "schemes", &root["schemes"]).iter().enumerate() {

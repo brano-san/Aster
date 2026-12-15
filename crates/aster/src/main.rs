@@ -7,7 +7,9 @@ mod file_finder;
 mod cli;
 mod cli_control;
 mod crash;
+mod byte_credit;
 mod command_history;
+mod command_output;
 mod project_commands;
 mod config_file;
 mod config_watch;
@@ -22,6 +24,7 @@ mod diagnostics;
 mod doctor;
 mod foreground_probe;
 mod git_info;
+mod latest;
 mod executable_names;
 mod containers;
 mod environment_set;
@@ -40,6 +43,7 @@ mod output_path;
 mod paste_image;
 mod terminal_import;
 mod transfer_order;
+mod transfer_source;
 mod pty_host;
 mod pty_read;
 mod quake;
@@ -50,7 +54,9 @@ mod secrets;
 mod serial;
 mod session;
 mod session_log;
+mod restart;
 mod session_store;
+mod store_routes;
 mod session_writer;
 mod settings_merge;
 mod session_output;
@@ -62,7 +68,11 @@ mod update;
 mod update_files;
 mod update_metadata;
 mod url_scheme;
+mod window_requests;
 mod worker;
+#[cfg(test)]
+#[path = "../test/test_dir.rs"]
+mod test_dir;
 mod zmodem;
 
 use aster_core::config::{Config, SchemeMode};
@@ -154,7 +164,8 @@ fn forward_request(request: &cli::Request, print_id: bool, query: impl FnOnce(&s
     let result = match rx.recv_timeout(std::time::Duration::from_millis(2500)) {
         Ok(Ok(result)) => result,
         Ok(Err(error)) if error.get_ref().is_some_and(|e| e.is::<aster_platform::instance::Rejected>()) => return Err(error),
-        _ => return Ok(false),
+        Ok(Err(error)) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => return Ok(false),
+        _ => return Err(std::io::Error::other("Launch result unknown. Check the existing window before retrying.")),
     };
     if print_id && !result.is_empty() { print(&result); }
     Ok(true)
@@ -224,7 +235,7 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
     let state_path = state_path::<P>();
     let saved = state_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse_placement(&t));
     let (placement, locked) = startup_placement(saved, config.window.remember_geometry, encrypted);
-    let (mut handler, (vault_worker, extensions, local_worker, history_worker)) = handler::Handler::<P>::new(config, waker, encrypted, first_run, extension_startup)
+    let (mut handler, (vault_worker, extensions, local_worker, history_worker, publication)) = handler::Handler::<P>::new(config, waker, encrypted, first_run, extension_startup)
         .map_err(|e| aster_platform::PlatformError::new(0, format!("vault worker: {e}")))?;
     let pending_placement = handler.pending_placement.clone();
     handler.locked_placement = locked;
@@ -232,6 +243,7 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
     handler.set_queries(query_rx);
     handler.set_instance(requests, delegated_requests, (!hidden || cfg!(windows)).then_some(request));
     let result = windows.run(WindowOptions { frame, title: "Aster".into(), placement, dark, visible: !hidden }, handler);
+    if let Some(done) = publication.close() { let _ = done.recv(); }
     if let (Some(path), Some(saved)) = (state_path, *pending_placement.lock().unwrap()) {
         if let Err(error) = std::fs::write(path, format_placement(&saved)) { tracing::warn!("window geometry: {error}"); }
     }

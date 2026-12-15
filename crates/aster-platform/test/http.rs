@@ -35,3 +35,39 @@ fn missing_short_conflicting_and_late_lengths() {
     assert!(transfer.chunk(b"ab", Some(1)).is_err());
     assert!(output.is_empty());
 }
+
+#[test]
+fn download_policy_matches_across_platforms() {
+    for status in [None, Some(206), Some(302), Some(404)] {
+        assert_eq!(check_response(status).unwrap_err().code, status.map_or(-1, i64::from));
+    }
+    check_response(Some(200)).unwrap();
+    let mut output = Vec::new();
+    let mut progress = |_, _| true;
+    let huge = (256 << 20) + 1;
+    assert_eq!(Download::begin(&mut output, &mut progress, Some(huge)).err().unwrap().code, TOO_LARGE);
+    let mut transfer = Download::begin(&mut output, &mut progress, None).unwrap();
+    transfer.received = huge - 1;
+    assert_eq!(transfer.chunk(b"x", None).unwrap_err().code, TOO_LARGE);
+    assert!(output.is_empty());
+}
+
+#[test]
+fn cancel_stalled_download_releases_next_window_check() {
+    let cancelled = std::cell::Cell::new(false);
+    let mut pending = |_, _| !cancelled.get();
+    let mut output = Vec::new();
+    let mut first = Download::begin(&mut output, &mut pending, None).unwrap();
+    first.chunk(b"a", None).unwrap();
+    cancelled.set(true);
+    let (_tx, stalled) = std::sync::mpsc::channel::<()>();
+    let mut polls = 0;
+    let err = first.wait(&stalled, || { polls += 1; assert_eq!(polls, 1); Ok(()) }).unwrap_err();
+    assert_eq!(err.code, CANCELLED);
+    assert_eq!(first.finish(None).unwrap_err().code, CANCELLED);
+    cancelled.set(false);
+    let mut next = Download::begin(&mut output, &mut pending, Some(1)).unwrap();
+    next.chunk(b"b", None).unwrap();
+    next.finish(None).unwrap();
+    assert_eq!(output, b"ab");
+}

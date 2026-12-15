@@ -75,8 +75,16 @@ impl Drop for Security {
 }
 
 pub fn create_token(path: &Path) -> io::Result<File> {
+    create_private(path, FILE_SHARE_MODE(0))
+}
+
+pub fn create_log(path: &Path) -> io::Result<File> {
+    create_private(path, windows::Win32::Storage::FileSystem::FILE_SHARE_READ)
+}
+
+fn create_private(path: &Path, sharing: FILE_SHARE_MODE) -> io::Result<File> {
     let security = Security::current_user()?;
-    let handle = unsafe { CreateFileW(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0, FILE_SHARE_MODE(0), Some(&security.attributes()), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None) }.map_err(os_error)?;
+    let handle = unsafe { CreateFileW(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0, sharing, Some(&security.attributes()), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None) }.map_err(os_error)?;
     Ok(unsafe { File::from_raw_handle(handle.0) })
 }
 
@@ -247,6 +255,7 @@ struct PipeListener {
     name: HSTRING,
     security: Security,
     pending: Pending,
+    completion_error: Option<io::Error>,
 }
 
 pub(super) fn pipe_client(pipe: HANDLE) -> io::Result<OwnedHandle> {
@@ -263,9 +272,15 @@ fn same_owner(peer: HANDLE) -> io::Result<bool> {
 
 impl Listener for PipeListener {
     fn accept(&mut self, timeout: Duration) -> io::Result<Option<Connection>> {
-        let ready = self.pending.ready(timeout);
+        let ready = self.completion_error.take().map_or_else(|| self.pending.ready(timeout), Err);
         if matches!(ready, Ok(false)) { return Ok(None); }
-        let next = Pending::new(&self.name, &self.security, false)?;
+        let next = match Pending::new(&self.name, &self.security, false) {
+            Ok(next) => next,
+            Err(error) => {
+                self.completion_error = ready.err();
+                return Err(error);
+            }
+        };
         let mut accepted = std::mem::replace(&mut self.pending, next);
         match ready {
             Ok(_) => {
@@ -286,7 +301,7 @@ pub fn listen(name: &str) -> io::Result<Box<dyn Listener>> {
     let name = HSTRING::from(name);
     let security = Security::current_user()?;
     let pending = Pending::new(&name, &security, true)?;
-    Ok(Box::new(PipeListener { name, security, pending }))
+    Ok(Box::new(PipeListener { name, security, pending, completion_error: None }))
 }
 
 pub fn connect(name: &str) -> io::Result<Connection> {

@@ -3,7 +3,13 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 
 #[derive(Default)]
-pub struct Targets(Mutex<Batch>);
+pub struct Targets(Mutex<Pending>);
+
+#[derive(Default)]
+pub struct Pending {
+    normal: Batch,
+    effects: Batch,
+}
 
 #[derive(Default)]
 pub enum Batch {
@@ -18,12 +24,19 @@ pub enum Batch {
 impl Targets {
     pub fn request(&self, window: Option<WindowId>) -> bool {
         let mut batch = self.0.lock().unwrap();
-        let post = matches!(*batch, Batch::Empty);
-        if let Some(id) = window { batch.insert(id); } else { *batch = Batch::All; }
+        let post = batch.empty();
+        if let Some(id) = window { batch.normal.insert(id); } else { batch.normal = Batch::All; }
         post
     }
 
-    pub fn take(&self) -> Batch { std::mem::take(&mut *self.0.lock().unwrap()) }
+    pub fn effects(&self, window: WindowId) -> bool {
+        let mut batch = self.0.lock().unwrap();
+        let post = batch.empty();
+        batch.effects.insert(window);
+        post
+    }
+
+    pub fn take(&self) -> Pending { std::mem::take(&mut *self.0.lock().unwrap()) }
 }
 
 impl Batch {
@@ -56,16 +69,29 @@ impl Batch {
         }
     }
 
+    fn contains(&self, id: WindowId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Empty => false,
+            Self::One(target) => *target == id,
+            Self::Nearby { base, bits } => id.checked_sub(*base).is_some_and(|offset| offset < 64 && bits & (1 << offset) != 0),
+            Self::Several(targets) => targets.contains(&id),
+        }
+    }
+}
+
+impl Pending {
+    fn empty(&self) -> bool { matches!(self.normal, Batch::Empty) && matches!(self.effects, Batch::Empty) }
+
     pub fn dispatch<T>(self, nodes: impl IntoIterator<Item = T>, id: impl Fn(&T) -> WindowId, mut wake: impl FnMut(T)) {
+        self.dispatch_with(nodes, id, |node, _| wake(node));
+    }
+
+    pub fn dispatch_with<T>(self, nodes: impl IntoIterator<Item = T>, id: impl Fn(&T) -> WindowId, mut wake: impl FnMut(T, bool)) {
         for node in nodes {
-            let selected = match &self {
-                Self::All => true,
-                Self::Empty => false,
-                Self::One(target) => *target == id(&node),
-                Self::Nearby { base, bits } => id(&node).checked_sub(*base).is_some_and(|offset| offset < 64 && bits & (1 << offset) != 0),
-                Self::Several(targets) => targets.contains(&id(&node)),
-            };
-            if selected { wake(node); }
+            let window = id(&node);
+            let full = self.normal.contains(window);
+            if full || self.effects.contains(window) { wake(node, full); }
         }
     }
 }

@@ -3,9 +3,12 @@ use super::*;
 #[test]
 fn resources_open_off_thread_in_submission_order() {
     let (tx, rx) = std::sync::mpsc::channel();
-    let queue = start(move |path| tx.send((std::thread::current().id(), path.to_owned())).unwrap()).unwrap();
-    queue.try_send("first path".into()).unwrap();
-    queue.try_send("second path".into()).unwrap();
+    let queue = Queue::new(initialize, |target| Err(io::Error::other(target.to_owned())));
+    for path in ["first path", "second path"] {
+        let reply = tx.clone();
+        queue.submit(path, Box::new(move |result| reply.send((std::thread::current().id(), result.unwrap_err().to_string())).unwrap()));
+    }
+    drop(tx);
     drop(queue);
     let calls: Vec<_> = rx.into_iter().collect();
     assert_eq!(calls.len(), 2);

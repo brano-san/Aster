@@ -2,10 +2,34 @@ use aster_core::git_status::{parse_branch, GitInfo};
 use aster_platform::Platform;
 use std::process::{Command, Stdio};
 
-fn git<P: Platform>(dir: &str, args: &[&str]) -> Option<String> {
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn dirty(reader: &mut dyn std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut buffer = [0; 8192];
+    let mut changed = false;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(if changed { vec![b'*'] } else { Vec::new() }),
+            Ok(n) => changed |= !buffer[..n].trim_ascii().is_empty(),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn status_output<P: Platform>(command: Command) -> std::io::Result<std::process::Output> {
+    crate::command_output::run_with::<P>(command, dirty)
+}
+
+fn query(dir: &str, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env("GIT_OPTIONAL_LOCKS", "0");
-    let output = P::spawn_extension(&mut command).ok()?.wait_with_output().ok()?;
+    command
+}
+
+fn git<P: Platform>(dir: &str, args: &[&str]) -> Option<String> {
+    let output = crate::command_output::run::<P>(query(dir, args)).ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -23,10 +47,18 @@ pub fn root<P: Platform>(dir: &str) -> Option<String> {
     git::<P>(dir, &["rev-parse", "--show-toplevel"]).map(|root| root.trim_end_matches(['\r', '\n']).to_owned()).filter(|root| !root.is_empty())
 }
 
-pub fn read<P: Platform>(dir: &str) -> Option<GitInfo> {
+pub fn read<P: Platform>(dir: &str, cancelled: Arc<AtomicBool>) -> Option<GitInfo> {
+    crate::command_output::within(std::time::Duration::from_secs(30), move || cancelled.load(Ordering::Acquire), || status::<P>(dir))
+}
+
+fn status<P: Platform>(dir: &str) -> Option<GitInfo> {
     let head = git::<P>(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let branch = parse_branch(&head)?;
     let branch = if branch == "HEAD" { git::<P>(dir, &["rev-parse", "--short", "HEAD"]).and_then(|hash| parse_branch(&hash)).unwrap_or(branch) } else { branch };
-    let dirty = git::<P>(dir, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|status| !status.trim().is_empty());
-    Some(GitInfo { branch, dirty })
+    let output = status_output::<P>(query(dir, &["status", "--porcelain", "--untracked-files=no"])).ok()?;
+    output.status.success().then_some(GitInfo { branch, dirty: !output.stdout.is_empty() })
 }
+
+#[cfg(test)]
+#[path = "../test/git_info.rs"]
+mod tests;
