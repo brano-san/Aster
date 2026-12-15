@@ -91,3 +91,33 @@ fn round1_damage_mixed_frame_copies_each_instance_only_once() {
         assert_eq!(frames.copied,0);
     }
 }
+
+#[test]
+fn total_damage_requires_a_successful_frame_and_respects_forced_redraws() {
+    let mut list = DrawList::default();
+    let mut frames = Frames::default();
+    let size = (200,100);
+    list.instances.resize(50_000,Instance { rect:[1.0,2.0,3.0,4.0],..Default::default() });
+    list.terminals.push(0..50_000);
+    assert_eq!(frames.prepare(&list,size,false).presented(),Damage::Full);
+    let bytes = std::mem::size_of_val(&list.instances[..]);
+    assert_eq!(bytes,3_200_000);
+    let mut uploaded = 0;
+    for _ in 0..10 {
+        let pending = frames.prepare(&list,size,false);
+        if pending.damage() != &Damage::Unchanged { uploaded += bytes; }
+    }
+    assert_eq!(uploaded,0);
+    list.instances[14].color = 7;
+    assert!(matches!(frames.prepare(&list,size,false).damage(),Damage::Partial(_)));
+    assert_eq!(frames.prepare(&list,size,false).presented(),Damage::Full);
+    list.instances[14].color = 8;
+    assert!(matches!(frames.prepare(&list,size,false).presented(),Damage::Partial(_)));
+    assert_eq!(frames.copied,1);
+    assert_eq!(frames.prepare(&list,size,true).presented(),Damage::Full);
+    assert_eq!(frames.prepare(&list,(201,100),false).presented(),Damage::Full);
+    frames.invalidate();
+    assert_eq!(frames.prepare(&list,(201,100),false).presented(),Damage::Full);
+    list.full_damage = true;
+    assert_eq!(frames.prepare(&list,(201,100),false).presented(),Damage::Full);
+}

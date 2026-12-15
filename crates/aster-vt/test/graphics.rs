@@ -497,7 +497,8 @@ fn round1_session_stops_old_output_after_decoder_switch() {
     })));
     let input = b"\x1b_Ga=q,f=24,s=1,v=1,i=5;AQID\x1b\\old\x1b_Ga=q,f=24,s=1,v=1,i=6;AQID\x1b\\";
     let mut calls = 0;
-    Terminal::feed_shared_with(&shared,input,|_,_| {},|job| {
+    let mut recorded = Vec::new();
+    Terminal::feed_shared_with(&shared,input,|chunk,_| recorded.extend_from_slice(chunk),|job| {
         calls += 1;
         if calls == 1 {
             let mut t = shared.lock();
@@ -507,6 +508,7 @@ fn round1_session_stops_old_output_after_decoder_switch() {
         Some(job.decode(&AtomicBool::new(false)))
     });
     assert_eq!(calls,1);
+    assert_eq!(recorded,&input[..input.windows(3).position(|p| p == b"old").unwrap()]);
     assert!(!shared.lock().screen_text().contains("old"));
     assert!(events.lock().unwrap().is_empty());
 }
@@ -568,4 +570,23 @@ fn round1_animation_hidden_source_shares_one_grid_pass_and_shows_current_frame()
     t.animate_images(now+Duration::from_secs(3));
     t.configure_images(false,0);
     assert_eq!(t.visible_images().count(),0);
+}
+
+#[test]
+fn total_visible_snapshot_shares_pixels_and_keeps_old_animation_keys() {
+    let mut t = terminal();
+    t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=9,C=1,z=2;AQID\x1b\\\x1b_Ga=T,f=24,s=1,v=1,i=10,C=1,z=-1;BAUG\x1b\\");
+    let before = t.visible_image_snapshot();
+    assert_eq!(before.iter().map(|p| p.z).collect::<Vec<_>>(),[-1,2]);
+    for (p,q) in before.iter().zip(t.visible_images()) {
+        assert!(std::ptr::eq(p.bitmap.as_ref(),q.bitmap));
+        assert_eq!((p.key,p.uv,p.row,p.column),(q.key,q.uv,q.row,q.column));
+    }
+    t.feed(b"\x1b_Ga=f,i=9,r=1,f=24,s=1,v=1;BwgJ\x1b\\");
+    let after = t.visible_image_snapshot();
+    assert_ne!(before[1].key,after[1].key);
+    assert_eq!(before[1].bitmap.rgba[0],1);
+    assert_eq!(after[1].bitmap.rgba[0],7);
+    t.configure_images(false,0);
+    assert_eq!(before[0].bitmap.rgba[0],4);
 }

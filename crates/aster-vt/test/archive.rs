@@ -236,3 +236,197 @@ fn round1_archive_final_charge_does_not_evict_for_a_temporary_block() {
     let store = next.archive.store.lock().unwrap();
     assert!(store.staged.is_empty() && store.stored <= store.cap);
 }
+
+#[test]
+fn total_diagnostic_counts_plain_output_and_split_scroll() {
+    let mut counts = Vec::new();
+    for (size,byte) in [(Size::new(400,160),b'M'),(Size::new(240,100),b'S'),(Size::new(400,160),b'm')] {
+        let mut t = Terminal::new(size,Default::default(),Arc::new(|_| {}));
+        t.archive_limit(1);
+        let shared = crate::FairMutex::new(t);
+        let (send,recv) = std::sync::mpsc::sync_channel(512);
+        let mut calls = 0;
+        let mut batches = 0;
+        let data = [byte;8192];
+        let mut left = &data[..];
+        while !left.is_empty() {
+            left = &left[shared.lock().archive.batch_len(left,size)..];
+            batches += 1;
+        }
+        Terminal::feed_shared(&shared,&data,|chunk,tail| {
+            calls += 1;
+            assert!(tail.is_empty());
+            let _ = send.try_send(chunk.to_vec());
+        });
+        counts.push((batches,calls));
+        assert_eq!(recv.try_recv().unwrap(),data);
+        Terminal::feed_shared(&shared,b"\x1b[10",|_,_| {});
+        let scroll = b"0S\x1b[100S\x1b[100S\x1b[100S\x1b[100S\x1b[100S\x1b[100S\x1b[100S\x1b[100S\x1b[100S\x1b[100Sx";
+        assert!(shared.lock().archive.batch_len(scroll,size) < scroll.len());
+        let mut records = Vec::new();
+        Terminal::feed_shared(&shared,scroll,|chunk,_| records.push(chunk.to_vec()));
+        assert_eq!(records,[scroll.as_slice()]);
+    }
+    assert_eq!(counts,[(1,1);3]);
+}
+
+#[test]
+fn total_diagnostic_consumer_can_take_the_terminal_and_sees_only_clean_output() {
+    let mut t = Terminal::new(Size::new(400,160),Default::default(),Arc::new(|_| {}));
+    t.archive_limit(1);
+    t.protect_input(b"hidden");
+    let shared = crate::FairMutex::new(t);
+    let mut data = b"hidden\r\n\x1b]133;A\x07".to_vec();
+    data.extend(b"\x1b[2S".repeat(12));
+    data.extend_from_slice(b"visible");
+    let mut records = Vec::new();
+    Terminal::feed_shared(&shared,&data,|chunk,tail| {
+        let t = shared.try_lock_unfair().expect("consumer runs outside the parser");
+        assert_eq!(t.diagnostic_tail(),tail);
+        records.push(chunk.to_vec());
+    });
+    let mut reference = Terminal::new(Size::new(400,160),Default::default(),Arc::new(|_| {}));
+    reference.protect_input(b"hidden");
+    assert_eq!(records,[reference.feed_session_output(&data).as_ref()]);
+    assert!(records[0].starts_with(b"<secret>"));
+}
+
+#[test]
+fn total_bulk_eviction_keeps_compression_off_the_caller() {
+    use std::{cell::Cell,rc::Rc};
+    let mut t = Terminal::new(Size::new(16,2),Options { scrollback:100_000,..Default::default() },Arc::new(|_| {}));
+    t.archive_limit(8);
+    let line = "abcdefghijklmno";
+    t.feed(format!("{line}\r\n").repeat(100_001).as_bytes());
+    assert_eq!(t.history(),100_000);
+    let called = Rc::new(Cell::new(0));
+    let observed = called.clone();
+    ON_COMPRESS.set(Some(Box::new(move || observed.set(1))));
+    t.set_options(Options { scrollback:100,..Default::default() });
+    ON_COMPRESS.take();
+    assert_eq!(called.get(),0);
+    let snapshot = t.archive_snapshot();
+    let mut out = String::new();
+    snapshot.reader().read_to_string(&mut out).unwrap();
+    assert_eq!(out.len(),99_900 * 16);
+    assert!(out.lines().all(|s| s == line));
+    t.feed(b"next\r\n");
+    t.set_options(Options { scrollback:1000,..Default::default() });
+    t.feed(&b"more\r\n".repeat(1200));
+    assert!(t.screen_text().contains("more"));
+}
+
+#[test]
+fn total_overflow_does_not_compress_inside_the_parser() {
+    let mut t = Terminal::new(Size::new(16,2),Default::default(),Arc::new(|_| {}));
+    t.archive_limit(1);
+    let shared = Arc::new(crate::FairMutex::new(t));
+    let reader = shared.clone();
+    ON_COMPRESS.set(Some(Box::new(move || {
+        assert!(reader.try_lock_unfair().is_some());
+    })));
+    Terminal::with_archive_batch(&shared,|t| t.archive.append(&"x".repeat(6*BLOCK)));
+    assert_eq!(archived_bytes(&shared).len(),6*BLOCK);
+}
+
+#[test]
+fn total_archive_identity_survives_appends_but_not_clears_or_replacement() {
+    let mut t = Terminal::new(Size::new(16,2),Options { scrollback:0,..Default::default() },Arc::new(|_| {}));
+    t.archive_limit(1);
+    for reset in [b"\x1b[3J".as_slice(),b"\x1bc",b""] {
+        t.feed(b"needle\r\nmore\r\nlast\r\n");
+        let before = t.archive_snapshot();
+        let generation = t.archive_generation();
+        assert_eq!(before.generation(),generation);
+        t.feed(b"tail\r\n");
+        assert_eq!(t.archive_generation(),generation);
+        if reset.is_empty() { t.archive_limit(0); t.archive_limit(1); } else { t.feed(reset); }
+        assert_ne!(t.archive_generation(),generation);
+        assert!(t.archive_snapshot().is_empty());
+        assert!(!before.is_empty());
+    }
+}
+
+#[test]
+fn total_detached_rows_are_masked_in_order_before_and_after_publication() {
+    let mut t = Terminal::new(Size::new(16,2),Default::default(),Arc::new(|_| {}));
+    t.archive_limit(1);
+    t.archive.append("first\n");
+    t.feed(b"secret-value\r\nvisible\r\nlast\r\n");
+    t.protect_input(b"secret-value");
+    let store = t.archive.store.clone();
+    store.lock().unwrap().running = true;
+    t.set_options(Options { scrollback:0,..Default::default() });
+    assert!(store.lock().unwrap().queued >= 32 * std::mem::size_of::<Cell>());
+    t.archive.append("after\n");
+    let before = t.archive_snapshot();
+    let mut next = t.next_session(Default::default(),Arc::new(|_| {}),None);
+    Store::drain(&Arc::downgrade(&store));
+    assert_eq!(store.lock().unwrap().queued,0);
+    for snapshot in [before,next.archive_snapshot()] {
+        let mut out = String::new();
+        snapshot.reader().read_to_string(&mut out).unwrap();
+        assert_eq!(out,"first\n<secret>\nvisible\nafter\n");
+    }
+    next.clear_history();
+    assert!(next.archive_snapshot().is_empty());
+}
+
+#[test]
+fn total_line_seek_skips_prefix_and_counts_from_trimmed_front() {
+    use std::io::BufRead;
+    let mut a = Archive { cap:4*BLOCK,..Default::default() };
+    let block = "0123456789abcde\n".repeat(BLOCK/16);
+    for _ in 0..16 { a.append(&block); }
+    a.append("last\ntail");
+    let snapshot = a.store.lock().unwrap().snapshot();
+    let line = 16 * (BLOCK/16)-1;
+    DECODED.set(0);
+    let mut reference = io::BufReader::new(snapshot.reader());
+    for _ in 0..line { reference.skip_until(b'\n').unwrap(); }
+    let mut expected = String::new();
+    reference.read_to_string(&mut expected).unwrap();
+    assert_eq!(DECODED.get(),16);
+    DECODED.set(0);
+    let mut actual = String::new();
+    snapshot.reader_from_line(line).read_to_string(&mut actual).unwrap();
+    assert_eq!(actual,expected);
+    assert_eq!(DECODED.get(),1);
+    let mut store = a.store.lock().unwrap();
+    store.cap = store.blocks[0].cost() + store.pending.len();
+    store.trim();
+    let trimmed = store.snapshot();
+    assert_eq!(trimmed.blocks.len(),1);
+    for (line,expected) in [(BLOCK/16,"last\ntail"),(BLOCK/16+1,"tail"),(usize::MAX,"")] {
+        actual.clear();
+        trimmed.reader_from_line(line).read_to_string(&mut actual).unwrap();
+        assert_eq!(actual,expected);
+    }
+}
+
+#[test]
+fn total_seek_handles_continuations_raw_tail_and_mid_read_cancel() {
+    let mut a = Archive { cap:4*BLOCK, deferred:true,..Default::default() };
+    let input = "x".repeat(BLOCK-3) + "\nyz" + &"q".repeat(BLOCK*2) + "\ntail";
+    a.append(&input);
+    let read = |s: Snapshot| {
+        let mut line = String::new();
+        s.reader_from_line(1).read_to_string(&mut line).unwrap();
+        assert_eq!(line,input[BLOCK-2..]);
+        let cancel = std::cell::Cell::new(false);
+        let mut reader = s.reader_from_line_cancellable(1,|| cancel.get());
+        let mut first = [0;16];
+        assert_eq!(reader.read(&mut first).unwrap(),2);
+        cancel.set(true);
+        assert!(reader.read(&mut first).is_err());
+        let checks = std::cell::Cell::new(0);
+        let mut skip = s.reader_from_line_cancellable(1,|| {
+            checks.set(checks.get()+1);
+            checks.get() > 2
+        });
+        assert!(skip.read(&mut [0;2]).is_err());
+    };
+    read(a.store.lock().unwrap().snapshot());
+    Store::drain(&Arc::downgrade(&a.store));
+    read(a.store.lock().unwrap().snapshot());
+}

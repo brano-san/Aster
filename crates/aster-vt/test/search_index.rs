@@ -220,3 +220,30 @@ fn round1_history_publication_transfers_packed_matches() {
     assert_eq!(term.lock().search_status().unwrap().count,192000);
     assert_eq!(UNDER_LOCK.get(),0);
 }
+
+#[test]
+fn total_long_wrapped_index_limits_row_clones_and_preserves_cross_boundary_matches() {
+    let mut t = Terminal::new(Size::new(80,4),Default::default(),Arc::new(|_| {}));
+    t.feed("a".repeat(8079).as_bytes());
+    t.feed("界hit".as_bytes());
+    t.feed("x".repeat(80000).as_bytes());
+    t.feed(b"end");
+    let term = FairMutex::new(t);
+    for (query,regex) in [("界hit",false),("界h.t",true),("界.*end",true)] {
+        let options = SearchOptions { regex,..Default::default() };
+        let expected = {
+            let mut t = term.lock();
+            t.set_search(query,options).unwrap();
+            assert_eq!(t.search_status().unwrap().count,1);
+            t.search_overview().unwrap().rows
+        };
+        let matcher = |s:&str,hit:&mut dyn FnMut(std::ops::Range<usize>)| {
+            if let (Some(a),Some(b)) = (s.find('界'),s.find("end")) { hit(a..b+3); }
+        };
+        PEAK_ROWS.set(0);
+        let lines = (query == "界.*end").then_some(&matcher as &LineMatcher);
+        run_with_lines(&term,query,options,&AtomicBool::new(false),None,lines,|_| {});
+        assert_eq!(term.lock().search_overview().unwrap().rows,expected,"{query}");
+        assert!(PEAK_ROWS.get()<=104,"{query} {}",PEAK_ROWS.get());
+    }
+}

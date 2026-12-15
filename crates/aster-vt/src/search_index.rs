@@ -34,7 +34,17 @@ std::thread_local!(static AFTER_ORIGIN: std::cell::RefCell<Option<Box<dyn FnOnce
 #[cfg(test)]
 std::thread_local!(static UNDER_LOCK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
+#[cfg(test)]
+std::thread_local!(static PEAK_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+fn overlap_rows(query: &str, options: SearchOptions, cols: usize) -> Option<usize> {
+    if options.whole_word || options.regex && query.contains(['*','+','{','^','$','\\']) { return None; }
+    Some((3 * query.chars().count()+2).div_ceil(cols))
+}
+
 struct Scanner<'a> {
+    overlap: Option<usize>,
+    matcher: Option<&'a LineMatcher<'a>>,
     terminal: &'a FairMutex<Terminal>,
     cancelled: &'a AtomicBool,
     listener: Listener,
@@ -97,13 +107,14 @@ impl Scanner<'_> {
                         resume = batch[0];
                         break 'batches;
                     }
-                    for col in 0..cols {
-                        let c = row[Column(col)].c;
-                        if !c.is_ascii() {
-                            resume = tail.start.unwrap_or(batch[0]);
-                            break 'batches;
-                        }
-                        bytes.push(c as u8);
+                    let mut symbols = 0;
+                    bytes.extend(row[..Column(cols)].iter().map(|cell| {
+                        symbols |= cell.c as u32;
+                        cell.c as u8
+                    }));
+                    if symbols > 127 {
+                        resume = tail.start.unwrap_or(batch[0]);
+                        break 'batches;
                     }
                 }
             }
@@ -147,11 +158,31 @@ impl Scanner<'_> {
         Some((resume,end))
     }
 
+    fn publish(&self, mut packed: crate::search_history::History, mut spans: Vec<Span>, end: i64, preview: bool) -> bool {
+        let mut terminal = self.terminal.lock();
+        if self.stopped() || Version::of(&terminal) != self.version { return false; }
+        #[cfg(test)]
+        let before = crate::search_history::PUSHES.get();
+        let history = terminal.history() as i64;
+        let Some(search) = terminal.search.as_mut().filter(|s| s.building) else { return false };
+        let oldest = search.scrolled-history;
+        packed.trim((oldest,0),(i64::MAX,usize::MAX));
+        let expired = spans.partition_point(|span| span.start.0 < oldest);
+        spans.drain(..expired);
+        search.add_chunk(packed,spans,end,preview);
+        #[cfg(test)]
+        UNDER_LOCK.set(UNDER_LOCK.get()+crate::search_history::PUSHES.get()-before);
+        terminal.bump();
+        true
+    }
+
     fn scan(&mut self, start: i64, end: i64, preview: bool, update: &mut impl FnMut(Update)) -> bool {
         let cols = self.version.1.cols;
         let chunk = (8192 / cols).clamp(1, 128) as i64;
         let mut pending = Vec::new();
         let mut base = start;
+        let mut resume = (start,0);
+        let mut wrapped = crate::search_wrapped::Wrapped::default();
         let mut line = start;
         let mut last_update = Instant::now();
         let mut scratch = None;
@@ -163,6 +194,7 @@ impl Scanner<'_> {
                 if Version::of(&terminal) != self.version { return false; }
                 let top = terminal.search.as_ref().unwrap().scrolled;
                 let oldest = top - terminal.history() as i64;
+                if wrapped.first().is_some_and(|first| first < oldest) { return false; }
                 if base < oldest {
                     let lost = (oldest - base).min(pending.len() as i64) as usize;
                     pending.drain(..lost);
@@ -180,15 +212,45 @@ impl Scanner<'_> {
             let complete = if last == end { pending.len() } else {
                 pending[previous..].iter().rposition(|r: &Row<Cell>| !r[Column(cols - 1)].flags.contains(Flags::WRAPLINE)).map_or(0, |i| previous + i + 1)
             };
-            if complete == 0 { continue; }
-            let tail = pending.split_off(complete);
+            #[cfg(test)]
+            PEAK_ROWS.set(PEAK_ROWS.get().max(pending.len()));
+            if let Some(matcher) = self.matcher.filter(|_| !preview && self.overlap.is_none() && (complete == 0 || wrapped.first().is_some())) {
+                let mut spans = Vec::new();
+                let mut packed = crate::search_history::History::default();
+                for row in pending.drain(..) {
+                    if self.stopped() { return false; }
+                    wrapped.push(base,&row,self.scope);
+                    if base == end || !row[Column(cols-1)].flags.contains(Flags::WRAPLINE) {
+                        wrapped.finish(cols,matcher,|span| {
+                            if !self.stopped() {
+                                if span.end.0 < self.indexed_top { packed.push(span,cols); }
+                                else { spans.push(span); }
+                            }
+                        });
+                    }
+                    base += 1;
+                }
+                let through = wrapped.first().unwrap_or(base)-1;
+                if !self.publish(packed,spans,through,false) { return false; }
+                continue;
+            }
+            let keep = if complete == 0 {
+                let Some(overlap) = self.overlap else { continue };
+                if pending.len() <= overlap { continue; }
+                overlap
+            } else { 0 };
+            let complete = if keep == 0 { complete } else { pending.len() };
+            let mut tail = pending.split_off(complete);
+            if keep != 0 { tail.extend_from_slice(&pending[complete-keep..]); }
+            let boundary = base + (complete-keep) as i64;
             if scratch.as_ref().is_none_or(|copy: &Term<Listener>| copy.screen_lines() != complete) {
                 scratch = Some(Term::new(Default::default(), &Size::new(cols, complete), self.listener.clone()));
             }
             let copy = scratch.as_mut().unwrap();
             for (i, row) in pending.drain(..).enumerate() { copy.grid_mut()[Line(i as i32)] = row; }
             pending = tail;
-            let mut from = Point::new(Line(0), Column(0));
+            let mut from = if resume.0 < base { Point::new(Line(0),Column(0)) }
+                else { Point::new(Line((resume.0-base) as i32),Column(resume.1)) };
             let mut to = Point::new(Line(complete as i32 - 1), Column(cols - 1));
             if let Some((a,b)) = self.scope {
                 let local = |p: Point| Point::new(Line((i64::from(p.line.0)-base) as i32),p.column);
@@ -202,27 +264,16 @@ impl Scanner<'_> {
                 if self.cancelled.load(Ordering::Relaxed) { return false; }
                 let absolute = |p: &Point| (base + i64::from(p.line.0), p.column.0);
                 let span = Span { start: absolute(found.start()), end: absolute(found.end()) };
+                if span.start.0 >= boundary { break; }
                 if *found.start() < from || *found.end() > to { continue; }
+                if span.end.0 >= boundary {
+                    resume = if span.end.1+1 == cols { (span.end.0+1,0) } else { (span.end.0,span.end.1+1) };
+                }
                 if !preview && span.end.0 < self.indexed_top { packed.push(span,cols); }
                 else { spans.push(span); }
             }
-            base += complete as i64;
-            {
-                let mut terminal = self.terminal.lock();
-                if self.stopped() || Version::of(&terminal) != self.version { return false; }
-                #[cfg(test)]
-                let before = crate::search_history::PUSHES.get();
-                let history = terminal.history() as i64;
-                let Some(search) = terminal.search.as_mut().filter(|s| s.building) else { return false };
-                let oldest = search.scrolled-history;
-                packed.trim((oldest,0),(i64::MAX,usize::MAX));
-                let expired = spans.partition_point(|span| span.start.0 < oldest);
-                spans.drain(..expired);
-                search.add_chunk(packed,spans,base-1,preview);
-                #[cfg(test)]
-                UNDER_LOCK.set(UNDER_LOCK.get()+crate::search_history::PUSHES.get()-before);
-                terminal.bump();
-            }
+            base = boundary;
+            if !self.publish(packed,spans,base-1,preview) { return false; }
             if !preview && last_update.elapsed() >= Duration::from_millis(32) {
                 update(Update::Progress);
                 last_update = Instant::now();
@@ -258,7 +309,8 @@ pub fn run_with_lines(terminal: &FairMutex<Terminal>, query: &str, options: Sear
     let bottom = version.1.rows as i64 - 1;
     let oldest = -(history as i64);
     let (from, to) = scope.map_or(if command.is_some() { (0, -1) } else { (oldest, bottom) }, |(a, b)| (i64::from(a.line.0), i64::from(b.line.0)));
-    let mut scan = Scanner { terminal, cancelled, listener, version, regex, scope, indexed_top: 0 };
+    let overlap = overlap_rows(query,options,version.1.cols);
+    let mut scan = Scanner { overlap,matcher,terminal, cancelled, listener, version, regex, scope, indexed_top: 0 };
     if scan.scan(from.max(-offset), to.min(bottom - offset), true, &mut update) {
         {
             let mut term = terminal.lock();

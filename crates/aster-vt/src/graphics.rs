@@ -388,9 +388,12 @@ struct ImageLayout {
     images: Vec<Geometry>,
 }
 
-pub struct VisibleImage<'a> {
+pub type VisibleImage<'a> = PlacedImage<&'a Bitmap>;
+pub type ImageSnapshot = PlacedImage<std::sync::Arc<Bitmap>>;
+
+pub struct PlacedImage<B> {
     pub uv: [f32;4], pub offset: [u32;2], pub z: i32,
-    pub key: u64, pub row: i32, pub column: usize, pub pixels: [u32;2], pub bitmap: &'a Bitmap,
+    pub key: u64, pub row: i32, pub column: usize, pub pixels: [u32;2], pub bitmap: B,
 }
 
 impl Terminal {
@@ -431,6 +434,14 @@ impl Terminal {
     fn image_screen(&self) -> usize { usize::from(self.mode().contains(TermMode::ALT_SCREEN)) }
 
     pub fn visible_images(&self) -> impl Iterator<Item=VisibleImage<'_>> {
+        self.image_placements(|frame| frame.bitmap.as_ref())
+    }
+
+    pub fn visible_image_snapshot(&self) -> Vec<ImageSnapshot> {
+        self.image_placements(|frame| frame.bitmap.clone()).collect()
+    }
+
+    fn image_placements<'a,B: 'a>(&'a self, pixels: impl Fn(&'a crate::image_animation::Frame) -> B + 'a) -> impl Iterator<Item=PlacedImage<B>> + 'a {
         let layout = self.graphics.layout.lock().unwrap().take();
         let mut images = match layout {
             Some(layout) if layout.seq == self.seq && layout.offset == self.display_offset() && layout.cell == self.cell_px() => layout.images,
@@ -441,9 +452,9 @@ impl Terminal {
             }
         };
         images.sort_by_key(|image| image.region.z);
-        images.into_iter().map(|g| {
+        images.into_iter().map(move |g| {
             let frame = self.graphics.sources[g.source].animation.frame();
-            VisibleImage { key: frame.key, row: g.row, column: g.column, pixels: g.pixels, bitmap: &frame.bitmap, uv: g.region.uv, z: g.region.z, offset: g.region.offset }
+            PlacedImage { key: frame.key, row: g.row, column: g.column, pixels: g.pixels, bitmap: pixels(frame), uv: g.region.uv, z: g.region.z, offset: g.region.offset }
         })
     }
 
@@ -547,7 +558,11 @@ impl Terminal {
     }
 
     fn feed_shared_with(shared: &crate::FairMutex<Self>, mut bytes: &[u8], mut diagnostic: impl FnMut(&[u8],Vec<u8>), mut decode: impl FnMut(ImageJob) -> Option<Decoded>) {
+        use std::borrow::Cow;
+        let input = bytes;
         let mut owner = None;
+        let mut cleaned = None;
+        let mut tail = Vec::new();
         while !bytes.is_empty() {
             let pending = Self::with_archive_batch(shared, |terminal| {
                 let session = owner.get_or_insert_with(|| terminal.listener.replaying.clone());
@@ -560,7 +575,12 @@ impl Terminal {
                 let end = terminal.graphics_stream.next_image_boundary(&bytes[..len],continued);
                 terminal.image_decode = DecodeMode::Defer;
                 let clean = terminal.feed_session_output(&bytes[..end]);
-                diagnostic(&clean,terminal.diagnostic_tail());
+                tail = terminal.diagnostic_tail();
+                match (&mut cleaned,clean) {
+                    (slot @ None,part) => *slot = Some(part),
+                    (Some(Cow::Borrowed(prefix)),Cow::Borrowed(part)) if std::ptr::eq(part,&bytes[..end]) && std::ptr::eq(*prefix,&input[..prefix.len()]) => *prefix = &input[..prefix.len()+end],
+                    (Some(output),part) => output.to_mut().extend_from_slice(&part),
+                }
                 bytes = &bytes[end..];
                 let DecodeMode::Pending(job) = std::mem::take(&mut terminal.image_decode) else { return None };
                 Some((job,terminal.listener.replaying.clone()))
@@ -586,6 +606,7 @@ impl Terminal {
                 if let Some(reply) = reply { reply.send(terminal, Err(error)); }
             });
         }
+        if let Some(clean) = cleaned { diagnostic(&clean,tail); }
     }
 
     pub(crate) fn receive_image(&mut self, kind: Kind, prefix: &[u8], mut data: Vec<u8>, saved: bool, seq: u64) {

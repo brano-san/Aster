@@ -163,10 +163,10 @@ struct Image {
 }
 
 impl Image {
-    fn upload(&self, slot: Slot, uploads: &mut Uploads) {
+    fn upload(&self, slot: Slot, uploads: &mut Uploads, rgba: &[u8]) {
         uploads.rects.push((slot,uploads.data.len()));
         if (self.w,self.h) == (slot.w,slot.h) {
-            uploads.data.extend_from_slice(&self.rgba);
+            uploads.data.extend_from_slice(rgba);
             return;
         }
         let sample = |i: u32, src: u32, dst: u32| ((u64::from(i)*u64::from(src) + u64::from(src/2))/u64::from(dst)) as usize;
@@ -174,7 +174,7 @@ impl Image {
         uploads.data.reserve(slot.w as usize * slot.h as usize * 4);
         for y in 0..slot.h {
             let start = sample(y,self.h,slot.h) * self.w as usize * 4;
-            let row = &self.rgba[start..start+self.w as usize*4];
+            let row = &rgba[start..start+self.w as usize*4];
             for &x in &columns { uploads.data.extend_from_slice(&row[x..x+4]); }
         }
     }
@@ -556,19 +556,45 @@ impl<B: TextBackend> Gfx<B> {
         self.dl.tiled_image(r, uv(slot, self.atlas.size()), tile.unwrap_or([r.w, r.h]), alpha);
     }
 
-    fn image_slot(&mut self, key: u64) -> Option<Slot> {
+    pub fn streamed_full_image(&mut self, key: u64, size: [u32;2], rgba: &[u8], rect: Rect) -> bool {
+        let Some(slot) = self.streamed_slot(key,size,rgba) else { return false };
+        self.dl.image(rect,uv(slot,self.atlas.size()),255);
+        true
+    }
+
+    pub fn streamed_background_image(&mut self, image: Option<(u64,[u32;2],&[u8])>) -> bool {
+        let revision = image.map(|(revision,_,_)| revision);
+        if self.background_revision != revision {
+            self.images.remove(&BACKGROUND_IMAGE);
+            self.background_revision = revision;
+        }
+        image.is_none_or(|(_,size,rgba)| self.streamed_slot(BACKGROUND_IMAGE,size,rgba).is_some())
+    }
+
+    fn streamed_slot(&mut self, key: u64, [w,h]: [u32;2], rgba: &[u8]) -> Option<Slot> {
+        if !valid_rgba(w,h,rgba.len()) { return None; }
+        if self.image_size(key) != Some((w,h)) {
+            self.images.insert(key, Image { w,h,rgba: Vec::new(),slot: None });
+        }
+        self.image_slot_from(key,Some(rgba))
+    }
+
+    fn image_slot(&mut self, key: u64) -> Option<Slot> { self.image_slot_from(key,None) }
+
+    fn image_slot_from(&mut self, key: u64, pixels: Option<&[u8]>) -> Option<Slot> {
         let img = self.images.get(&key)?;
         let resident = img.slot;
+        let empty = pixels.is_none() && img.rgba.is_empty();
         let (w,h) = (img.w,img.h);
         let exact = key == APPLICATION_ICON;
         let target = if exact { Some((w,h)) } else { self.atlas.image_target(w,h) };
         if let Some(slot) = resident {
-            if img.rgba.is_empty() || Some((slot.w,slot.h)) == target {
+            if empty || Some((slot.w,slot.h)) == target {
                 self.atlas.touch(slot);
                 return Some(slot);
             }
         }
-        if img.rgba.is_empty() { return None; }
+        if empty { return None; }
         let fit = if exact { target } else { self.atlas.fit_image(w,h) };
         let larger = fit.filter(|&(width,height)| resident.is_none_or(|s| width > s.w || height > s.h));
         let Some(slot) = larger.and_then(|(width,height)| self.split().1.allocate(width,height)) else {
@@ -577,7 +603,7 @@ impl<B: TextBackend> Gfx<B> {
             return Some(slot);
         };
         let img = self.images.get_mut(&key).expect("registered image");
-        img.upload(slot,&mut self.uploads);
+        img.upload(slot,&mut self.uploads,pixels.unwrap_or(&img.rgba));
         img.slot = Some(slot);
         Some(slot)
     }

@@ -38,3 +38,18 @@ fn small_glyphs_use_space_left_on_a_tall_pinned_shelf() {
     atlas.alloc(7, 15).unwrap();
     assert_eq!(atlas.alloc(7, 3), Some(Slot { x: 8, y: 0, w: 7, h: 3 }));
 }
+
+#[test]
+fn total_cached_shelf_matches_first_best_fit_after_eviction_and_clear() {
+    let mut atlas = Atlas::new(192);
+    let mut reference = Atlas::new(192);
+    for i in 0..8192 {
+        let (w,h) = (i*37%31,1+i*17%26);
+        if i%100 == 0 { atlas.begin_frame(); reference.begin_frame(); }
+        if i%1000 == 0 { atlas.clear(); reference.clear(); }
+        reference.fits.fill((0,0));
+        let next = atlas.alloc(w,h);
+        assert_eq!(next,reference.alloc(w,h));
+        if next.is_none() { assert_eq!(atlas.evict(w,h),reference.evict(w,h)); }
+    }
+}

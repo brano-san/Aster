@@ -1,5 +1,5 @@
-use crate::{Column, Flags, Line, Listener, Terminal};
-use alacritty_terminal::{grid::Dimensions, term::{Term, TermMode, cell::LineLength}};
+use crate::{protected_output::ProtectedOutput, Cell, Column, Flags, Line, Listener, Terminal};
+use alacritty_terminal::{grid::{Dimensions, Row}, term::{Term, TermMode, cell::LineLength}};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use std::{collections::VecDeque, io::{self, Read, Write}, sync::{Arc, Mutex}};
 
@@ -10,11 +10,54 @@ const BLOCK: usize = 256 * 1024;
 const MAX_STAGED: usize = 4;
 const MAX_MB: usize = 1024;
 
+struct Page {
+    rows: Vec<Row<Cell>>,
+    mask: Option<Arc<ProtectedOutput>>,
+}
+
+impl std::fmt::Debug for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Page").field("rows",&self.rows.len()).finish()
+    }
+}
+
+fn row_text(row: &Row<Cell>, text: &mut String) -> bool {
+    text.clear();
+    for col in 0..row.line_length().0 {
+        let cell = &row[Column(col)];
+        if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+            crate::command_marks::append_cell(text,cell);
+        }
+    }
+    !row[..].last().unwrap().flags.contains(Flags::WRAPLINE)
+}
+
+impl Page {
+    fn bytes(&self) -> usize {
+        self.rows.len() * (std::mem::size_of::<Row<Cell>>() + std::mem::size_of_val(&self.rows[0][..]))
+    }
+
+    fn text(&self) -> String {
+        let mut out = String::new();
+        let mut line = String::new();
+        for row in &self.rows {
+            let newline = row_text(row,&mut line);
+            if let Some(mask) = &self.mask { out.push_str(&mask.clean_frozen(&line)); }
+            else { out.push_str(&line); }
+            if newline { out.push('\n'); }
+        }
+        out
+    }
+}
+
 #[derive(Clone,Debug)]
 struct Block {
     data: Arc<Vec<u8>>,
+    page: Option<Arc<Page>>,
     compressed: bool,
     previous_tail: u32,
+    lines: usize,
+    ends_line: bool,
 }
 
 impl Block {
@@ -27,12 +70,23 @@ impl Block {
         encoder.write_all(bytes).expect("in-memory encoder");
         let mut data = encoder.finish().expect("in-memory encoder");
         data.shrink_to_fit();
-        Self { data: Arc::new(data), compressed: true, previous_tail: 0 }
+        Self { data: Arc::new(data), page: None, compressed: true, previous_tail: 0, lines: bytes.iter().filter(|&&b| b == b'\n').count(), ends_line: bytes.ends_with(b"\n") }
+    }
+}
+
+struct Generation(u64);
+
+impl Default for Generation {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64,Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1,Ordering::Relaxed))
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Archive {
+    generation: Generation,
     cap: usize,
     store: Arc<Mutex<Store>>,
     deferred: bool,
@@ -44,7 +98,9 @@ struct Store {
     cap: usize,
     blocks: VecDeque<Block>,
     staged: VecDeque<Block>,
-    jobs: Vec<Arc<Vec<u8>>>,
+    running: bool,
+    queued: usize,
+    space: Arc<std::sync::Condvar>,
     stored: usize,
     pending: Vec<u8>,
     spare: Vec<u8>,
@@ -52,48 +108,99 @@ struct Store {
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    generation: u64,
     blocks: Vec<Block>,
     tail: Vec<u8>,
 }
 
 impl Snapshot {
+    pub fn generation(&self) -> u64 { self.generation }
+
     pub fn is_empty(&self) -> bool { self.blocks.is_empty() && self.tail.is_empty() }
 
-    pub fn reader(&self) -> impl Read + '_ {
-        BlockReader { blocks: self.blocks.iter(), decoder: None, raw: &[] }.chain(self.tail.as_slice())
+    pub fn reader(&self) -> impl Read + '_ { self.reader_from_line(0) }
+
+    pub fn reader_from_line(&self, line: usize) -> impl Read + '_ {
+        self.reader_from_line_cancellable(line,|| false)
+    }
+
+    pub fn reader_from_line_cancellable<'a>(&'a self, line: usize, cancelled: impl Fn() -> bool + 'a) -> impl Read + 'a {
+        let start = self.blocks.partition_point(|b| b.lines < line || b.lines == line && b.ends_line);
+        let skipped = start.checked_sub(1).map_or(0,|i| self.blocks[i].lines);
+        BlockReader { blocks: self.blocks[start..].iter(), decoder: None, raw: &[], page: io::Cursor::default(), tail: &self.tail, skip: line - skipped, cancelled }
     }
 }
 
-struct BlockReader<'a> {
+struct BlockReader<'a,F> {
     blocks: std::slice::Iter<'a, Block>,
     raw: &'a [u8],
+    page: io::Cursor<Vec<u8>>,
     decoder: Option<ZlibDecoder<&'a [u8]>>,
+    tail: &'a [u8],
+    skip: usize,
+    cancelled: F,
 }
 
-impl Read for BlockReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() { return Ok(0); }
+#[cfg(test)]
+std::thread_local!(static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+impl<F: Fn() -> bool> BlockReader<'_,F> {
+    fn next_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            if (self.cancelled)() { return Err(io::Error::other("archive read cancelled")); }
             if !self.raw.is_empty() { return self.raw.read(buf); }
+            let n = self.page.read(buf)?;
+            if n > 0 { return Ok(n); }
             if let Some(decoder) = &mut self.decoder {
                 let n = decoder.read(buf)?;
                 if n > 0 { return Ok(n); }
                 self.decoder = None;
             }
-            let Some(block) = self.blocks.next() else { return Ok(0) };
-            if block.compressed { self.decoder = Some(ZlibDecoder::new(&block.data)); }
+            let Some(block) = self.blocks.next() else { return self.tail.read(buf) };
+            if block.compressed {
+                #[cfg(test)]
+                DECODED.set(DECODED.get()+1);
+                self.decoder = Some(ZlibDecoder::new(&block.data));
+            } else if let Some(page) = &block.page { self.page = io::Cursor::new(page.text().into_bytes()); }
             else { self.raw = &block.data; }
+        }
+    }
+}
+
+impl<F: Fn() -> bool> Read for BlockReader<'_,F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() { return Ok(0); }
+        loop {
+            let n = self.next_bytes(buf)?;
+            if self.skip == 0 || n == 0 { return Ok(n); }
+            for i in 0..n {
+                if buf[i] != b'\n' { continue; }
+                self.skip -= 1;
+                if self.skip == 0 {
+                    buf.copy_within(i+1..n,0);
+                    if i+1 < n { return Ok(n-i-1); }
+                    break;
+                }
+            }
         }
     }
 }
 
 impl Store {
     fn snapshot(&self) -> Snapshot {
-        Snapshot { blocks: self.blocks.iter().chain(&self.staged).cloned().collect(), tail: self.pending.clone() }
+        let mut lines = 0;
+        let blocks = self.blocks.iter().chain(&self.staged).cloned().map(|mut block| {
+            lines += block.lines;
+            block.lines = lines;
+            block
+        }).collect();
+        Snapshot { generation: 0, blocks, tail: self.pending.clone() }
     }
 
     fn publish(&mut self, raw: Arc<Vec<u8>>, compressed: Block) {
         let Some(slot) = self.staged.iter_mut().find(|b| Arc::ptr_eq(&b.data,&raw)) else { return };
+        self.queued -= raw.len();
+        self.space.notify_all();
         *slot = Block { previous_tail: slot.previous_tail, ..compressed };
         if let Ok(mut data) = Arc::try_unwrap(raw) {
             data.clear();
@@ -116,7 +223,58 @@ impl Store {
         }
     }
 
-    fn append(&mut self, mut text: &str, deferred: bool) {
+    fn drain(shared: &std::sync::Weak<Mutex<Store>>) {
+        loop {
+            let jobs: Vec<_> = {
+                let Some(store) = shared.upgrade() else { return };
+                let mut store = store.lock().unwrap();
+                if store.staged.is_empty() {
+                    store.running = false;
+                    return;
+                }
+                store.staged.iter().take(MAX_STAGED).cloned().collect()
+            };
+            for job in jobs {
+                if shared.strong_count() == 0 { return; }
+                if let Some(page) = job.page {
+                    let text = page.text();
+                    let mut blocks = Vec::new();
+                    let mut rest = text.as_str();
+                    while !rest.is_empty() {
+                        let mut n = BLOCK.min(rest.len());
+                        while !rest.is_char_boundary(n) { n -= 1; }
+                        blocks.push(Block::compress(&rest.as_bytes()[..n]));
+                        rest = &rest[n..];
+                    }
+                    let Some(store) = shared.upgrade() else { return };
+                    let mut store = store.lock().unwrap();
+                    store.staged.pop_front();
+                    store.queued -= page.bytes();
+                    store.space.notify_all();
+                    for block in blocks.into_iter().rev() { store.staged.push_front(block); }
+                    store.trim();
+                } else {
+                    let block = Block::compress(&job.data);
+                    let Some(store) = shared.upgrade() else { return };
+                    store.lock().unwrap().publish(job.data,block);
+                }
+            }
+        }
+    }
+
+    fn start(&mut self) -> bool {
+        if self.running || self.staged.is_empty() { return false; }
+        self.running = true;
+        true
+    }
+
+    fn seal(&mut self, previous_tail: u32) {
+        let data = Arc::new(std::mem::take(&mut self.pending));
+        self.queued += data.len();
+        self.staged.push_back(Block { lines: data.iter().filter(|&&b| b == b'\n').count(), ends_line: data.ends_with(b"\n"), data, page: None, compressed: false, previous_tail });
+    }
+
+    fn append(&mut self, mut text: &str) {
         while !text.is_empty() {
             if self.pending.capacity() == 0 {
                 self.pending = std::mem::take(&mut self.spare);
@@ -129,23 +287,7 @@ impl Store {
             while !text.is_char_boundary(n) { n -= 1; }
             self.pending.extend_from_slice(&text.as_bytes()[..n]);
             text = &text[n..];
-            if flush {
-                if deferred && self.jobs.len() == MAX_STAGED {
-                    let raw = self.jobs.remove(0);
-                    let block = Block::compress(&raw);
-                    self.publish(raw,block);
-                }
-                let block = if deferred {
-                    let data = Arc::new(std::mem::take(&mut self.pending));
-                    self.jobs.push(data.clone());
-                    Block { data, compressed: false, previous_tail }
-                } else {
-                    let block = Block::compress(&self.pending);
-                    self.pending.clear();
-                    Block { previous_tail, ..block }
-                };
-                self.staged.push_back(block);
-            }
+            if flush { self.seal(previous_tail); }
             self.trim();
         }
     }
@@ -159,21 +301,31 @@ impl Archive {
         self.store.lock().unwrap().cap = self.cap;
     }
 
+    #[cfg(test)]
     fn pending_blocks(&mut self) -> Vec<Arc<Vec<u8>>> {
         self.deferred = false;
-        std::mem::take(&mut self.store.lock().unwrap().jobs)
+        self.store.lock().unwrap().staged.iter().take(MAX_STAGED).map(|b| b.data.clone()).collect()
     }
 
     pub(crate) fn batch_len(&self, bytes: &[u8], size: crate::Size) -> usize {
         if !self.enabled() { return bytes.len(); }
         let bytes = &bytes[..bytes.len().min(8192)];
         let mut rows = (BLOCK / (size.cols + 1)).max(1);
+        let mut possible_control = true;
         for (i,&byte) in bytes.iter().enumerate() {
-            rows = rows.saturating_sub(match byte {
-                b'\n'..=12 | b'D' | b'E' => 1,
-                b'S' | b'M' => size.rows,
-                _ => continue,
-            });
+            let cost = match byte {
+                b'\n'..=12 => 1,
+                b'D' | b'E' if possible_control => 1,
+                b'S' | b'M' if possible_control => size.rows,
+                _ => 0,
+            };
+            possible_control = match byte {
+                27 | 0x9b => true,
+                b'[' => possible_control,
+                0x40..=0x7e => false,
+                _ => possible_control,
+            };
+            rows = rows.saturating_sub(cost);
             if rows == 0 { return i+1; }
         }
         bytes.len()
@@ -183,7 +335,51 @@ impl Archive {
     fn append(&mut self, text: &str) {
         let mut store = self.store.lock().unwrap();
         store.cap = self.cap;
-        store.append(text,self.deferred);
+        store.append(text);
+        if !self.deferred && store.start() {
+            drop(store);
+            Store::drain(&Arc::downgrade(&self.store));
+        }
+    }
+
+    pub(crate) fn shrink(&mut self, term: &mut Term<Listener>, keep: usize, protected: Option<&ProtectedOutput>) {
+        let count = term.history_size().saturating_sub(keep);
+        if count == 0 || !self.enabled() || term.mode().contains(TermMode::ALT_SCREEN) { return; }
+        let mask = protected.and_then(ProtectedOutput::frozen_mask).map(Arc::new);
+        let chunk = (BLOCK / (4 * term.columns() + 1)).max(1);
+        let first = term.topmost_line().0;
+        let mut pages = Vec::new();
+        for start in (0..count).step_by(chunk) {
+            let mut lines = 0;
+            let mut ends_line = false;
+            let rows = (start..(start+chunk).min(count)).map(|i| {
+                let row = std::mem::take(&mut term.grid_mut()[Line(first+i as i32)]);
+                ends_line = !row[..].last().unwrap().flags.contains(Flags::WRAPLINE);
+                lines += usize::from(ends_line);
+                row
+            }).collect();
+            pages.push((Arc::new(Page { rows, mask: mask.clone() }),lines,ends_line));
+        }
+        term.grid_mut().update_history(keep);
+        term.grid_mut().truncate();
+        let mut store = self.store.lock().unwrap();
+        if !store.pending.is_empty() {
+            let previous = store.pending.len() as u32;
+            store.seal(previous);
+        }
+        for (page,lines,ends_line) in pages {
+            store.queued += page.bytes();
+            store.staged.push_back(Block { data: Arc::default(), page: Some(page), compressed: false, previous_tail: 0, lines, ends_line });
+        }
+        if store.start() {
+            let weak = Arc::downgrade(&self.store);
+            drop(store);
+            if std::thread::Builder::new().spawn(move || Store::drain(&weak)).is_err() {
+                let mut store = self.store.lock().unwrap();
+                store.running = false;
+                store.space.notify_all();
+            }
+        }
     }
 
     pub(crate) fn evicted(&mut self, term: &Term<Listener>, count: usize, protected: Option<&crate::protected_output::ProtectedOutput>) {
@@ -193,20 +389,16 @@ impl Archive {
         let mut text = std::mem::take(&mut self.line);
         for line in first..first + count as i32 {
             let row = &term.grid()[Line(line)];
-            let wrap = row[term.last_column()].flags.contains(Flags::WRAPLINE);
-            text.clear();
-            for col in 0..row.line_length().0 {
-                let cell = &row[Column(col)];
-                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
-                if crate::protected_output::masked(cell, &mut text) { continue; }
-                text.push(cell.c);
-                if let Some(extra) = cell.zerowidth() { text.extend(extra); }
-            }
+            let newline = row_text(row,&mut text);
             match protected {
-                Some(secret) => store.append(&secret.clean_line(&text),self.deferred),
-                None => store.append(&text,self.deferred),
+                Some(secret) => store.append(&secret.clean_line(&text)),
+                None => store.append(&text),
             }
-            if !wrap { store.append("\n",self.deferred); }
+            if newline { store.append("\n"); }
+        }
+        if !self.deferred && store.start() {
+            drop(store);
+            Store::drain(&Arc::downgrade(&self.store));
         }
         self.line = text;
     }
@@ -214,18 +406,22 @@ impl Archive {
 
 impl Terminal {
     pub(crate) fn with_archive_batch<T>(shared: &crate::FairMutex<Self>, feed: impl FnOnce(&mut Self) -> T) -> T {
-        let (output,store,blocks) = {
-            let mut t = shared.lock();
-            t.archive.deferred = t.archive.enabled();
-            let output = feed(&mut t);
-            if !t.archive.deferred { return output; }
-            let jobs = t.archive.pending_blocks();
-            if jobs.is_empty() { return output; }
-            (output,t.archive.store.clone(),jobs)
-        };
-        for raw in blocks {
-            let compressed = Block::compress(&raw);
-            store.lock().unwrap().publish(raw,compressed);
+        let mut t = shared.lock();
+        t.archive.deferred = t.archive.enabled();
+        let output = feed(&mut t);
+        if !std::mem::take(&mut t.archive.deferred) { return output; }
+        let mut store = t.archive.store.lock().unwrap();
+        if store.start() {
+            let weak = Arc::downgrade(&t.archive.store);
+            drop(store);
+            drop(t);
+            Store::drain(&weak);
+        } else if store.queued >= MAX_STAGED * BLOCK {
+            let space = store.space.clone();
+            let pending = t.archive.store.clone();
+            drop(store);
+            drop(t);
+            drop(space.wait_while(pending.lock().unwrap(),|s| s.running && s.queued >= MAX_STAGED * BLOCK).unwrap());
         }
         output
     }
@@ -239,8 +435,10 @@ impl Terminal {
         }
     }
 
+    pub fn archive_generation(&self) -> u64 { self.archive.generation.0 }
+
     pub fn archive_snapshot(&self) -> Snapshot {
-        self.archive.store.lock().unwrap().snapshot()
+        Snapshot { generation: self.archive_generation(), ..self.archive.store.lock().unwrap().snapshot() }
     }
 }
 

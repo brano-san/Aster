@@ -73,6 +73,17 @@ impl Terminal {
         blocks
     }
 
+    pub fn failure_ruler(&mut self) -> Option<crate::search::Ruler> {
+        if self.mode().contains(TermMode::ALT_SCREEN) { return None; }
+        let oldest = self.marks.base - self.history() as i64;
+        if let Some((first,ruler)) = &self.marks.failure_rows {
+            if *first == oldest { return Some(ruler.clone()); }
+        }
+        let ruler = crate::search::Ruler::new(self.failed_command_rows());
+        self.marks.failure_rows = Some((oldest,ruler.clone()));
+        Some(ruler)
+    }
+
     pub fn failed_command_rows(&self) -> Vec<usize> {
         if self.mode().contains(TermMode::ALT_SCREEN) { return Vec::new(); }
         let oldest = self.marks.base - self.history() as i64;

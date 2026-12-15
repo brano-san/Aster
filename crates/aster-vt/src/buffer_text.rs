@@ -84,30 +84,10 @@ impl Terminal {
     }
 
     pub fn logical_line_at(&self, at: i32) -> Option<LogicalLine> {
-        use alacritty_terminal::term::cell::LineLength;
         let (top, bottom) = self.buffer_lines();
         if !(top..=bottom).contains(&at) { return None; }
-        let grid = self.term.grid();
-        let last = self.term.last_column();
         let first = self.logical_start(at);
-        let mut result = LogicalLine { first, last: first, text: String::new(), cells: Vec::new() };
-        for row in first..=bottom {
-            let line = &grid[Line(row)];
-            for col in 0..line.line_length().0 {
-                let cell = &line[Column(col)];
-                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
-                let start = result.text.len();
-                if !crate::protected_output::masked(cell, &mut result.text) {
-                    result.text.push(cell.c);
-                    if let Some(extra) = cell.zerowidth() { result.text.extend(extra); }
-                }
-                let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-                result.cells.push(LogicalCell { private: cell.flags.contains(crate::protected_output::PRIVATE), bytes: start..result.text.len(), row, columns: col..col + width });
-            }
-            result.last = row;
-            if !line[last].flags.contains(Flags::WRAPLINE) { break; }
-        }
-        Some(result)
+        Some(self.mapped_line(first,bottom,(first,0)..(bottom,self.size.cols)))
     }
 
     pub fn protected_buffer_text(&self) -> String {

@@ -118,6 +118,7 @@ pub(crate) struct Marks {
     commands_by_end: BTreeSet<(i64, u64)>,
     commands_by_input: BTreeSet<(i64, u64)>,
     failures: BTreeSet<(Position, u64)>,
+    failure_rows: Option<(i64,crate::search::Ruler)>,
     last_id: u64,
     alt_saved_cursor: Option<Cursor<Cell>>,
     pub(crate) integrated: bool,
@@ -256,7 +257,7 @@ impl Marks {
         self.commands_by_start.insert((command.range.start,id));
         self.commands_by_end.insert((command.range.end.row,id));
         if let Some(p) = command.input { self.commands_by_input.insert((p.row,id)); }
-        if command.status.is_some_and(|code| code != 0) { self.failures.insert((command.range.start,id)); }
+        if command.status.is_some_and(|code| code != 0) { self.failures.insert((command.range.start,id)); self.failure_rows = None; }
         self.commands.insert(id,command);
     }
 
@@ -266,7 +267,7 @@ impl Marks {
         self.commands_by_start.remove(&(command.range.start,id));
         self.commands_by_end.remove(&(command.range.end.row,id));
         if let Some(p) = command.input { self.commands_by_input.remove(&(p.row,id)); }
-        self.failures.remove(&(command.range.start,id));
+        if self.failures.remove(&(command.range.start,id)) { self.failure_rows = None; }
         Some(command)
     }
 
@@ -721,12 +722,23 @@ impl Terminal {
 
     pub fn command_timing(&self, id: u64) -> Option<&CommandTiming> { Some(&self.command(id)?.timing) }
 
+    fn summary(&self, id: u64, command: &Command) -> Option<CommandSummary> {
+        self.marks.bounds(&self.term,&command.range)?;
+        Some(CommandSummary { id, command: command.command.clone(), preview: command.preview.clone(), status: command.status })
+    }
+
+    pub fn command_history_len(&self) -> usize {
+        if self.mode().contains(TermMode::ALT_SCREEN) { return 0; }
+        self.marks.commands.values().filter(|c| self.marks.bounds(&self.term,&c.range).is_some()).count()
+    }
+
+    pub fn command_summary(&self, id: u64) -> Option<CommandSummary> {
+        self.summary(id,self.command(id)?)
+    }
+
     pub fn command_history(&self) -> Vec<CommandSummary> {
         if self.mode().contains(TermMode::ALT_SCREEN) { return Vec::new(); }
-        self.marks.commands.iter().rev().filter_map(|(&id, command)| {
-            self.marks.bounds(&self.term, &command.range)?;
-            Some(CommandSummary { id, command: command.command.clone(), preview: command.preview.clone(), status: command.status })
-        }).collect()
+        self.marks.commands.iter().rev().filter_map(|(&id,command)| self.summary(id,command)).collect()
     }
 
     pub fn command_bounds(&self, id: u64) -> Option<(Point, Point)> {
@@ -829,3 +841,7 @@ pub(crate) fn append_cell(text: &mut String, cell: &Cell) {
         text.extend(cell.zerowidth().into_iter().flatten());
     }
 }
+
+#[cfg(test)]
+#[path = "../test/command_marks.rs"]
+mod tests;

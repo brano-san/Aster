@@ -1,12 +1,15 @@
 use crate::bitmap::Bitmap;
 use crate::graphics::{n, Fields};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) struct Frame {
     pub key: u64,
-    pub bitmap: Bitmap,
+    pub bitmap: Arc<Bitmap>,
     gap: Duration,
 }
+
+const FRAME_BYTES: usize = std::mem::size_of::<Frame>() + std::mem::size_of::<Bitmap>() + 2 * std::mem::size_of::<usize>();
 
 pub(crate) struct Animation {
     frames: Vec<Frame>,
@@ -20,14 +23,14 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 impl Animation {
     pub fn new(key: u64, bitmap: Bitmap) -> Self {
-        Self { frames: vec![Frame { key, bitmap, gap: Duration::ZERO }], current: 0, play: 1, loops: 1, next: None }
+        Self { frames: vec![Frame { key, bitmap: Arc::new(bitmap), gap: Duration::ZERO }], current: 0, play: 1, loops: 1, next: None }
     }
 
     pub fn root(&self) -> &Bitmap { &self.frames[0].bitmap }
     pub fn frame(&self) -> &Frame { &self.frames[self.current] }
     pub fn running(&self) -> bool { self.play >= 2 && self.frames.len() > 1 }
     pub fn usage(&self) -> usize {
-        self.frames.iter().map(|f| f.bitmap.rgba.capacity()).sum::<usize>() + self.frames.capacity() * std::mem::size_of::<Frame>()
+        self.frames.iter().map(|f| f.bitmap.rgba.capacity()).sum::<usize>() + self.frames.capacity() * FRAME_BYTES
     }
 
     fn index(&self, number: u32) -> Result<usize> {
@@ -38,19 +41,19 @@ impl Animation {
         let edit = n(f,"r");
         let index = if edit == 0 { self.frames.len() } else { self.index(edit)? };
         let root = self.root();
-        if index == self.frames.len() && (index >= 64 || root.rgba.len() + std::mem::size_of::<Frame>() > room) { return Err("ENOMEM:frame limit"); }
+        if index == self.frames.len() && (index >= 64 || root.rgba.len() + FRAME_BYTES > room) { return Err("ENOMEM:frame limit"); }
         let base = n(f,"c");
         let at = [n(f,"x"),n(f,"y")];
         let replace = n(f,"X") == 1;
         if edit != 0 && (base == 0 || base == edit) {
             let frame = &mut self.frames[index];
-            composite(&mut frame.bitmap, &data, at, [0,0], data.source_size, replace)?;
+            composite(Arc::make_mut(&mut frame.bitmap), &data, at, [0,0], data.source_size, replace)?;
             frame.key = key;
             if let Some(gap) = gap(f) { frame.gap = gap; }
             return Ok(());
         }
         let mut bitmap = if base != 0 {
-            self.frames[self.index(base)?].bitmap.clone()
+            self.frames[self.index(base)?].bitmap.as_ref().clone()
         } else {
             let [r,g,b,a] = n(f,"Y").to_be_bytes();
             let mul = |v| (u32::from(v) * u32::from(a) / 255) as u8;
@@ -59,7 +62,7 @@ impl Animation {
         };
         composite(&mut bitmap, &data, at, [0,0], data.source_size, replace)?;
         let gap = gap(f).unwrap_or_else(|| self.frames.get(index).map_or(Duration::from_millis(40), |frame| frame.gap));
-        let frame = Frame { key, bitmap, gap };
+        let frame = Frame { key, bitmap: Arc::new(bitmap), gap };
         if index == self.frames.len() { self.frames.reserve_exact(1); self.frames.push(frame); } else { self.frames[index] = frame; }
         Ok(())
     }
@@ -81,7 +84,7 @@ impl Animation {
         let origin = [n(f,"X"), n(f,"Y")];
         let size = [n(f,"w"), n(f,"h")];
         let extent = std::array::from_fn(|i| if size[i] == 0 { data.source_size[i].saturating_sub(origin[i]) } else { size[i] });
-        composite(bitmap, data, [n(f,"x"), n(f,"y")], origin, extent, n(f,"C") == 1)?;
+        composite(Arc::make_mut(bitmap), data, [n(f,"x"), n(f,"y")], origin, extent, n(f,"C") == 1)?;
         self.frames[dest].key = key;
         Ok(())
     }

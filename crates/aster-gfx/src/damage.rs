@@ -19,12 +19,52 @@ fn add(rects: &mut Vec<Bounds>, mut rect: Bounds) {
     rects.push(rect);
 }
 
+#[derive(Debug,PartialEq,Eq)]
+pub enum Damage {
+    Full,
+    Partial(Vec<Bounds>),
+    Unchanged,
+}
+
+pub struct Prepared<'a> {
+    frames: &'a mut Frames,
+    list: &'a DrawList,
+    damage: Damage,
+    patch: bool,
+}
+
+impl Prepared<'_> {
+    pub fn damage(&self) -> &Damage { &self.damage }
+
+    pub fn presented(self) -> Damage {
+        let Self { frames, list, damage, patch } = self;
+        if patch {
+            for range in &frames.patches {
+                frames.previous[range.clone()].copy_from_slice(&list.instances[range.clone()]);
+                #[cfg(test)]
+                { frames.copied += range.len(); }
+            }
+        } else {
+            #[cfg(test)]
+            { frames.copied += list.instances.len(); }
+            frames.previous.clone_from(&list.instances);
+            frames.terminals.clone_from(&list.terminals);
+        }
+        crate::render::trim_instances(&mut frames.previous,&mut frames.small_frames);
+        frames.clear = Some(list.clear);
+        damage
+    }
+}
+
 #[derive(Default)]
 pub struct Frames {
     #[cfg(test)]
     copied: usize,
     small_frames: u8,
     previous: Vec<Instance>,
+    patches: Vec<Range<usize>>,
+    size: (u32,u32),
+    round: bool,
     terminals: Vec<Range<usize>>,
     clear: Option<Color>,
 }
@@ -41,7 +81,18 @@ impl Frames {
     }
 
     pub fn changes(&mut self, list: &DrawList, size: (u32,u32)) -> Vec<Bounds> {
-        let partial = !list.full_damage && self.clear == Some(list.clear) && self.terminals.len() == list.terminals.len() && !list.terminals.is_empty() && self.same_chrome(list);
+        match self.prepare(list,size,false).presented() {
+            Damage::Partial(rects) => rects,
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn invalidate(&mut self) { self.clear = None; }
+
+    pub fn prepare<'a>(&'a mut self, list: &'a DrawList, size: (u32,u32), force: bool) -> Prepared<'a> {
+        let partial = !force && !list.full_damage && self.clear == Some(list.clear) && self.size == size && self.round == list.round
+            && self.terminals.len() == list.terminals.len() && self.same_chrome(list);
+        self.patches.clear();
         let patch = partial && self.terminals == list.terminals && self.previous.len() == list.instances.len();
         #[cfg(test)]
         { self.copied = 0; }
@@ -68,22 +119,18 @@ impl Frames {
                 } else { for i in a.iter().chain(b) { include(i); } }
                 if patch && !b.is_empty() {
                     let start = prev.start + head;
-                    self.previous[start..start+b.len()].copy_from_slice(b);
-                    #[cfg(test)]
-                    { self.copied += b.len(); }
+                    self.patches.push(start..start+b.len());
                 }
             }
             if rects.len() > 8 { rects = rects.into_iter().reduce(Bounds::union).into_iter().collect(); }
         }
-        if !patch {
-            #[cfg(test)]
-            { self.copied += list.instances.len(); }
-            self.previous.clone_from(&list.instances);
-            self.terminals.clone_from(&list.terminals);
-        }
-        crate::render::trim_instances(&mut self.previous,&mut self.small_frames);
-        self.clear = Some(list.clear);
-        rects
+        let damage = if patch && self.patches.is_empty() { Damage::Unchanged }
+            else if rects.is_empty() { Damage::Full }
+            else { Damage::Partial(rects) };
+        if damage != Damage::Unchanged { self.invalidate(); }
+        self.size = size;
+        self.round = list.round;
+        Prepared { frames: self, list, damage, patch }
     }
 }
 

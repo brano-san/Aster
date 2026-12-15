@@ -126,3 +126,98 @@ fn round1_overview_skips_dense_rows_but_includes_wrapped_ends() {
     s.screen.push(Span {start:(3,4),end:(3,5)});
     assert_eq!(s.collect_rows(-3,7),[0,1,2,3,4,6]);
 }
+
+#[test]
+fn total_rulers_share_indices_and_refresh_view_selection_and_history() {
+    use crate::{Size,Terminal,Scroll};
+    use std::sync::Arc;
+    let mut t = Terminal::new(Size::new(160,50),Default::default(),Arc::new(|_| {}));
+    t.feed(&[b'x';8000]);
+    t.set_search("x",Default::default()).unwrap();
+    let mut out = t.visible_matches();
+    assert_eq!(std::mem::size_of_val(&out[..]),8000 * std::mem::size_of::<VisibleMatch>());
+    let ptr = out.as_ptr();
+    let a = t.search_ruler().unwrap();
+    t.search_step(true);
+    let b = t.search_ruler().unwrap();
+    assert!(Arc::ptr_eq(&a.index.rows,&b.index.rows));
+    assert_eq!(a.index.version,b.index.version);
+    t.visible_matches_into(&mut out);
+    assert_eq!(out.as_ptr(),ptr);
+    assert_eq!(out,t.visible_matches());
+    t.feed(b"\r\nx");
+    let c = t.search_ruler().unwrap();
+    assert_ne!(a.index.version,c.index.version);
+    t.scroll(Scroll::Top);
+    let d = t.search_ruler().unwrap();
+    assert_eq!(d.index.version,c.index.version);
+    assert_ne!(d.viewport_start,c.viewport_start);
+    t.resize(Size::new(120,50));
+    assert_ne!(d.index.version,t.search_ruler().unwrap().index.version);
+    t.clear_search();
+    t.visible_matches_into(&mut out);
+    assert!(out.is_empty());
+    let mut search = Search::new(compile("x",Default::default()).unwrap());
+    for row in -10_000..0 { search.history.push(Span { start:(row,0),end:(row,0) },80); }
+    let old = search.overview(10_000,0,50);
+    let index = search.ruler(10_000,0,50).index;
+    assert_eq!(old.rows.len(),10_000);
+    assert_eq!(old.rows,index.rows.as_ref());
+    assert!(Arc::ptr_eq(&index.rows,&search.ruler(10_000,100,50).index.rows));
+}
+
+#[test]
+fn total_failure_ruler_invalidates_on_insert_clear_and_alternate_screen() {
+    let mut t = crate::Terminal::new(crate::Size::new(32,3),Default::default(),std::sync::Arc::new(|_| {}));
+    let before = t.failure_ruler().unwrap();
+    t.feed(b"\x1b]133;B\x07cmd\r\n\x1b]133;C\x07out\r\n\x1b]133;D;1\x07");
+    let ruler = t.failure_ruler().unwrap();
+    assert_ne!(ruler.version,before.version);
+    assert_eq!(ruler.rows.as_ref(),t.failed_command_rows());
+    assert!(std::sync::Arc::ptr_eq(&ruler.rows,&t.failure_ruler().unwrap().rows));
+    t.feed(b"\x1b[?1049h");
+    assert!(t.failure_ruler().is_none());
+    t.feed(b"\x1b[?1049l\r\n\r\n\r\n");
+    t.clear_history();
+    assert!(t.failure_ruler().unwrap().rows.is_empty());
+}
+
+#[test]
+fn total_bounded_refresh_requests_one_generation_after_complete_resize_and_long_output() {
+    use crate::{FairMutex,Size,Terminal,search_index};
+    use std::sync::{Arc,atomic::AtomicBool};
+    let mut t = Terminal::new(Size::new(120,4),Default::default(),Arc::new(|_| {}));
+    t.feed(&b"hit\r\n".repeat(1000));
+    let shared = FairMutex::new(t);
+    let search = || {
+        let mut complete = false;
+        search_index::run(&shared,"h.t",SearchOptions { regex:true,..Default::default() },&AtomicBool::new(false),|u| complete = u == search_index::Update::Complete);
+        assert!(complete);
+    };
+    search();
+    let mut t = shared.lock();
+    assert_eq!(t.search_status_bounded().unwrap().unwrap().count,1000);
+    t.resize(Size::new(112,4));
+    SCAN_ROWS.set(0);
+    let version = t.search_status_bounded().unwrap_err();
+    assert_eq!(t.search_status_bounded(),Err(version));
+    assert_eq!(SCAN_ROWS.get(),0);
+    drop(t);
+    search();
+    let mut t = shared.lock();
+    assert_eq!(t.search_status_bounded().unwrap().unwrap().count,1000);
+    t.feed(&b"ab".repeat(1024*1024));
+    SCAN_ROWS.set(0);
+    assert!(t.search_status_bounded().is_err());
+    assert_eq!(SCAN_ROWS.get(),0);
+    assert_eq!(t.search_status().unwrap().count,1000);
+    assert!(SCAN_ROWS.get()>10_000);
+    t.feed(b"z");
+    SCAN_ROWS.set(0);
+    assert!(t.search_status_bounded().is_err());
+    assert_eq!(SCAN_ROWS.get(),0);
+    t.clear_history();
+    assert!(t.search_status_bounded().is_err());
+    t.clear_search();
+    assert_eq!(t.search_status_bounded(),Ok(None));
+}

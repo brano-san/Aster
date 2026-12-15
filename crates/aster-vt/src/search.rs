@@ -66,6 +66,27 @@ pub struct SearchOverview {
     pub viewport_rows: usize,
 }
 
+#[derive(Clone,Debug)]
+pub struct Ruler {
+    pub version: u64,
+    pub rows: std::sync::Arc<[usize]>,
+}
+
+impl Ruler {
+    pub(crate) fn new(rows: Vec<usize>) -> Self {
+        Self { version: next_generation(), rows: rows.into() }
+    }
+}
+
+#[derive(Clone,Debug)]
+pub struct SearchRuler {
+    pub index: Ruler,
+    pub current_row: Option<usize>,
+    pub total_lines: usize,
+    pub viewport_start: usize,
+    pub viewport_rows: usize,
+}
+
 const OVERVIEW_LIMIT: usize = 10_000;
 
 fn next_generation() -> u64 {
@@ -94,7 +115,7 @@ pub struct Search {
     literal_overlap: Option<usize>,
     repeated: bool,
     wrapped_until: Option<i64>,
-    overview_rows: Option<Vec<usize>>,
+    overview_rows: Option<Ruler>,
     current: Option<Span>,
     pub(crate) dirty: bool,
 }
@@ -148,6 +169,7 @@ impl Search {
         let point = |p: Point| (i64::from(p.line.0) + self.scrolled, p.column.0);
         let scope = bounds.map(|(first, last)| Span { start: point(first), end: point(last) });
         if self.scope != scope {
+            self.overview_rows = None;
             self.scope = scope;
             let inside = |hit: &Span| scope.is_some_and(|s| hit.start >= s.start && hit.end <= s.end);
             if let Some(bounds) = scope { self.history.trim(bounds.start,bounds.end); } else { self.history.clear(); }
@@ -229,6 +251,26 @@ impl Search {
         suffix.prepend(std::mem::take(&mut self.history));
         self.history = suffix;
         None
+    }
+
+    pub(crate) fn over_budget<T>(&self, term: &Term<T>) -> bool {
+        if self.building || !self.dirty { return false; }
+        let Some(indexed) = self.indexed_top else { return true };
+        let limit = (32_768/term.columns()).min(256) as i32;
+        let oldest = self.scrolled + i64::from(term.topmost_line().0);
+        let mut first = self.line_of(indexed.max(oldest));
+        let minimum = term.bottommost_line().0+1-limit;
+        if first < minimum { return true; }
+        let group = Group::History(&self.history);
+        let dropped = group.partition_point(|s| s.start.0 < oldest);
+        if dropped != 0 && group.get(dropped-1).is_some_and(|s| s.end.0 >= oldest) { return true; }
+        if self.literal_overlap.is_some_and(|n| n > 8192) { return true; }
+        if let Some(start) = self.literal_start(term,first) { return start.line.0 < minimum; }
+        while first > term.topmost_line().0 && term.grid()[Line(first-1)][term.last_column()].flags.contains(Flags::WRAPLINE) {
+            if first <= minimum { return true; }
+            first -= 1;
+        }
+        false
     }
 
     pub fn refresh<T>(&mut self, term: &Term<T>) {
@@ -330,9 +372,15 @@ impl Search {
     }
 
     pub fn visible(&self, display_offset: usize, rows: usize, cols: usize) -> Vec<VisibleMatch> {
+        let mut out = Vec::new();
+        self.visible_into(display_offset,rows,cols,&mut out);
+        out
+    }
+
+    pub(crate) fn visible_into(&self, display_offset: usize, rows: usize, cols: usize, out: &mut Vec<VisibleMatch>) {
+        out.clear();
         let top = self.scrolled - display_offset as i64;
         let bottom = top + rows as i64 - 1;
-        let mut out = Vec::new();
         for s in self.groups().into_iter().flat_map(|group| {
             let first = group.partition_point(|s| s.end.0 < top);
             group.iter_from(first).take_while(|s| s.start.0 <= bottom)
@@ -346,19 +394,23 @@ impl Search {
                 out.push(VisibleMatch { line: (abs - top) as usize, start, end, current });
             }
         }
-        out
     }
 
     pub(crate) fn overview(&mut self, history: usize, offset: usize, screen_rows: usize) -> SearchOverview {
+        let SearchRuler { index, current_row, total_lines, viewport_start, viewport_rows } = self.ruler(history,offset,screen_rows);
+        SearchOverview { rows: index.rows.to_vec(), current_row, total_lines, viewport_start, viewport_rows }
+    }
+
+    pub(crate) fn ruler(&mut self, history: usize, offset: usize, screen_rows: usize) -> SearchRuler {
         let first = self.scrolled - history as i64;
         let total_lines = history + screen_rows;
         let current_row = self.current.and_then(|span| usize::try_from(span.start.0 - first).ok()).filter(|&row| row < total_lines);
-        let rows = if let Some(rows) = &self.overview_rows { rows.clone() } else {
-            let rows = self.collect_rows(first, total_lines);
-            if !self.building { self.overview_rows = Some(rows.clone()); }
-            rows
+        let index = if let Some(index) = &self.overview_rows { index.clone() } else {
+            let index = Ruler::new(self.collect_rows(first,total_lines));
+            if !self.building { self.overview_rows = Some(index.clone()); }
+            index
         };
-        SearchOverview { rows, current_row, total_lines, viewport_start: history.saturating_sub(offset), viewport_rows: screen_rows }
+        SearchRuler { index, current_row, total_lines, viewport_start: history.saturating_sub(offset), viewport_rows: screen_rows }
     }
 
     fn collect_rows(&self, first: i64, total_lines: usize) -> Vec<usize> {

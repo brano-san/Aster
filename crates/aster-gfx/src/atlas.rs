@@ -18,6 +18,7 @@ struct Shelf {
 pub struct Atlas {
     size: u32,
     shelves: Vec<Shelf>,
+    fits: [(u32,u32);64],
     frame: u64,
     generation: u64,
 }
@@ -27,7 +28,7 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 impl Atlas {
     pub fn new(size: u32) -> Self {
-        Self { size, shelves: Vec::new(), frame: 0, generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed) }
+        Self { size, shelves: Vec::new(), fits: [(0,0);64], frame: 0, generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed) }
     }
 
     pub fn size(&self) -> u32 {
@@ -36,6 +37,7 @@ impl Atlas {
 
     pub fn clear(&mut self) {
         self.shelves.clear();
+        self.fits.fill((0,0));
         self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -70,9 +72,10 @@ impl Atlas {
         if pw > self.size || ph > self.size {
             return None;
         }
-        let fit = self.shelves.iter().enumerate()
-            .filter(|(_, s)| s.h >= ph && self.size - s.x >= pw)
-            .min_by_key(|(_, s)| s.h).map(|(i, _)| i);
+        let cached = self.fits.get(ph as usize).and_then(|&(index,min)| {
+            (min != 0 && pw >= min && self.size - self.shelves[index as usize].x >= pw).then_some(index as usize)
+        });
+        let fit = cached.or_else(|| self.best_shelf(pw,ph));
         let i = fit.filter(|&i| self.shelves[i].h <= ph.saturating_add(ph / 4 + 1))
             .or_else(|| self.insert_shelf(ph)).or(fit)?;
         let shelf = &mut self.shelves[i];
@@ -80,6 +83,24 @@ impl Atlas {
         shelf.x += pw;
         shelf.last_used = self.frame;
         Some(slot)
+    }
+
+    fn best_shelf(&mut self, pw: u32, ph: u32) -> Option<usize> {
+        let mut fit = None;
+        let mut skipped = 0;
+        for (i,s) in self.shelves.iter().enumerate() {
+            if s.h < ph || fit.is_some_and(|(_,h)| s.h >= h) { continue; }
+            let room = self.size - s.x;
+            if room < pw {
+                skipped = skipped.max(room);
+            } else {
+                fit = Some((i,s.h));
+                if s.h == ph { break; }
+            }
+        }
+        let (index,_) = fit?;
+        if let Some(slot) = self.fits.get_mut(ph as usize) { *slot = (index as u32,skipped+1); }
+        Some(index)
     }
 
     fn insert_shelf(&mut self, h: u32) -> Option<usize> {
@@ -95,6 +116,7 @@ impl Atlas {
         if self.size - y < h {
             return None;
         }
+        self.fits.fill((0,0));
         self.shelves.insert(index, Shelf { y, h, x: 0, last_used: self.frame });
         Some(index)
     }
@@ -167,6 +189,7 @@ impl Atlas {
         let last = &self.shelves[i + count - 1];
         let area = Slot { x: 0, y, w: self.size, h: last.y + last.h - y };
         self.shelves.drain(i..i + count);
+        self.fits.fill((0,0));
         self.invalidate_generation();
         Some(area)
     }

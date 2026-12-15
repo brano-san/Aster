@@ -55,6 +55,7 @@ impl EchoWindow {
     fn idle(&self, now: Instant) -> bool { self.idle_limit(now) || self.newline && now.saturating_duration_since(self.last) >= Duration::from_secs(2) }
 }
 
+#[derive(Clone)]
 struct Pattern {
     symbols: Vec<u64>,
     fallback: Vec<usize>,
@@ -177,6 +178,17 @@ impl ProtectedOutput {
             if matched > 0 { self.pending.clear(); clean.extend_from_slice(b"<secret>"); }
         }
         Cow::Owned(clean)
+    }
+
+    pub(crate) fn frozen_mask(&self) -> Option<Self> {
+        let now = Instant::now();
+        let patterns: Vec<_> = self.patterns.iter().filter(|p| p.expires > now).cloned().collect();
+        if patterns.is_empty() { return None; }
+        Some(Self { patterns, symbols: self.symbols, ..Default::default() })
+    }
+
+    pub(crate) fn clean_frozen(&self, text: &str) -> String {
+        self.clean_with(text,self.patterns.iter())
     }
 
     pub(crate) fn clean_line<'a>(&self, text: &'a str) -> Cow<'a, str> {

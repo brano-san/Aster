@@ -20,6 +20,7 @@ mod color_queries;
 mod capabilities;
 mod command_marks;
 pub mod buffer_text;
+pub mod buffer_snapshot;
 pub mod protected_output;
 pub mod fixture;
 mod osc;
@@ -28,11 +29,14 @@ mod output_text;
 mod output_progress;
 mod palette;
 mod selection_motion;
+pub mod selection_search;
 pub mod schemes;
 pub mod search;
 mod search_history;
 mod search_literal;
+mod search_wrapped;
 pub mod search_index;
+pub mod search_cursor;
 
 pub use alacritty_terminal::grid::Scroll;
 pub use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -316,7 +320,7 @@ impl Terminal {
         grid.cursor.point = point;
         grid.saved_cursor = grid.cursor.clone();
         std::mem::swap(fresh.term.grid_mut(), grid);
-        self.archive.evicted(&fresh.term, fresh.history().saturating_sub(fresh.options.scrollback), self.protected_output.as_deref());
+        self.archive.shrink(&mut fresh.term, fresh.options.scrollback, self.protected_output.as_deref());
         fresh.term.grid_mut().update_history(fresh.options.scrollback);
         fresh.multiplexer_integration = self.multiplexer_integration;
         fresh.image_file_transfer = self.image_file_transfer;
@@ -383,6 +387,14 @@ impl Terminal {
         true
     }
 
+    pub fn search_status_bounded(&mut self) -> Result<Option<SearchStatus>,u64> {
+        self.refresh_command_scope();
+        let Some(found) = self.search.as_mut() else { return Ok(None) };
+        if found.over_budget(&self.term) { return Err(found.generation); }
+        found.refresh(&self.term);
+        Ok(Some(found.status()))
+    }
+
     pub fn search_status(&mut self) -> Option<SearchStatus> {
         self.refresh_command_scope();
         let found = self.search.as_mut()?;
@@ -391,10 +403,25 @@ impl Terminal {
     }
 
     pub fn visible_matches(&mut self) -> Vec<VisibleMatch> {
+        let mut out = Vec::new();
+        self.visible_matches_into(&mut out);
+        out
+    }
+
+    pub fn visible_matches_into(&mut self, out: &mut Vec<VisibleMatch>) {
+        out.clear();
         self.refresh_command_scope();
-        let Some(found) = self.search.as_mut() else { return Vec::new() };
+        let Some(found) = self.search.as_mut() else { return };
         found.refresh(&self.term);
-        found.visible(self.term.grid().display_offset(), self.size.rows, self.size.cols)
+        found.visible_into(self.term.grid().display_offset(), self.size.rows, self.size.cols,out);
+    }
+
+    pub fn search_ruler(&mut self) -> Option<search::SearchRuler> {
+        self.refresh_command_scope();
+        let found = self.search.as_mut()?;
+        found.refresh(&self.term);
+        let grid = self.term.grid();
+        Some(found.ruler(grid.history_size(),grid.display_offset(),self.size.rows))
     }
 
     pub fn search_overview(&mut self) -> Option<SearchOverview> {
@@ -507,7 +534,7 @@ impl Terminal {
             self.search_candidates = None;
             if let Some(found) = &mut self.search { found.reset_index(); }
             if self.archive.enabled() {
-                self.with_primary(|t| t.archive.evicted(&t.term, t.history().saturating_sub(options.scrollback), t.protected_output.as_deref()));
+                self.with_primary(|t| t.archive.shrink(&mut t.term, options.scrollback, t.protected_output.as_deref()));
             }
         }
         self.term.set_options(config(&options));
@@ -797,7 +824,7 @@ impl Terminal {
         self.size = size;
         self.marks.resize(&mut self.term, size, self.selection_from_buffer_match);
         if archive_resize {
-            self.archive.evicted(&self.term, self.history().saturating_sub(self.options.scrollback), self.protected_output.as_deref());
+            self.archive.shrink(&mut self.term, self.options.scrollback, self.protected_output.as_deref());
             self.term.grid_mut().update_history(self.options.scrollback);
             self.marks.retain_history(self.history(), size.rows);
         }

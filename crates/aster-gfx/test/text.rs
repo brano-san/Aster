@@ -518,3 +518,33 @@ fn round1_uploads_idle_release_preserves_pending_data() {
     uploads.release_idle();
     assert_eq!(uploads.data.capacity(),0);
 }
+
+#[test]
+fn total_full_stream_matches_registered_uv_and_reuploads_without_owning_pixels() {
+    let source = vec![47;2048*2048*4];
+    let rect = Rect::new(0.0,0.0,16.0,16.0);
+    let mut reference = Gfx::new(Mono,64);
+    reference.begin(Color::default());
+    reference.add_image(1,2048,2048,source.clone());
+    assert!(reference.image(1,rect));
+    assert_eq!(reference.images[&1].rgba.len(),16_777_216);
+    let mut g = Gfx::new(Mono,64);
+    for _ in 0..2 {
+        g.begin(Color::default());
+        g.uploads.clear();
+        assert!(g.streamed_full_image(1,[2048,2048],&source,rect));
+        assert_eq!(g.images[&1].rgba.capacity(),0);
+        assert_eq!(g.dl.instances,reference.dl.instances);
+        assert_eq!(g.uploads.data,reference.uploads.data);
+        g.reset_atlas();
+    }
+    let mut g = Gfx::new(Mono,16);
+    g.begin(Color::default());
+    assert!(g.streamed_background_image(Some((1,[15,15],&[8;900]))));
+    assert_eq!(g.images[&BACKGROUND_IMAGE].rgba.capacity(),0);
+    assert!(!g.streamed_full_image(1,[2048,2048],&source,rect));
+    g.begin(Color::default());
+    assert!(g.streamed_full_image(1,[2048,2048],&source,rect));
+    assert!(g.streamed_background_image(None));
+    assert!(!g.has_image(BACKGROUND_IMAGE));
+}
