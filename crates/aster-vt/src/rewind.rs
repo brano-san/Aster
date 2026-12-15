@@ -8,12 +8,47 @@ const INTERVAL: Duration = Duration::from_millis(250);
 #[derive(PartialEq)]
 struct Pixel { c: char, fg: Color, bg: Color, flags: Flags, underline: Option<Color> }
 
-#[derive(PartialEq)]
+impl From<&Cell> for Pixel {
+    fn from(c: &Cell) -> Self {
+        Self { c: c.c, fg: c.fg, bg: c.bg, flags: c.flags, underline: c.underline_color() }
+    }
+}
+
+struct GridSnapshot {
+    cells: Box<[Pixel]>,
+    combining: Box<[(usize, char)]>,
+}
+
+impl GridSnapshot {
+    fn matches(&self, t: &Terminal) -> bool {
+        let grid = t.term.grid();
+        let mut combining = self.combining.iter();
+        let mut index = 0;
+        for row in 0..t.size.rows {
+            let line = &grid[Line(row as i32 - t.display_offset() as i32)];
+            for col in 0..t.size.cols {
+                let cell = &line[Column(col)];
+                if self.cells[index] != Pixel::from(cell) { return false; }
+                if let Some(chars) = cell.zerowidth() {
+                    for &c in chars {
+                        if combining.next() != Some(&(index,c)) { return false; }
+                    }
+                }
+                index += 1;
+            }
+        }
+        combining.next().is_none()
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + 2 * size_of::<usize>() + std::mem::size_of_val(&*self.cells) + std::mem::size_of_val(&*self.combining)
+    }
+}
+
 struct Image {
     size: Size,
     cursor: Cursor,
-    cells: Box<[Pixel]>,
-    combining: Box<[(usize, char)]>,
+    grid: Arc<GridSnapshot>,
     colors: Box<[(usize, Rgb)]>,
 }
 
@@ -23,6 +58,11 @@ impl Image {
         let base = count.checked_mul(size_of::<Pixel>())?.checked_add(size_of::<(Instant, Image)>())?;
         if base > CAP { return None; }
         let colors: Box<[_]> = (0..=NamedColor::DimForeground as usize).filter_map(|i| Some((i, t.colors()[i]?))).collect();
+        let cursor = t.cursor();
+        if let Some((_,last)) = t.rewind.frames.back().filter(|(_,last)| last.size == t.size && last.grid.matches(t)) {
+            if cursor == last.cursor && colors == last.colors { return None; }
+            return Some(Self { size: t.size, cursor, grid: last.grid.clone(), colors });
+        }
         let extra = CAP.saturating_sub(base + std::mem::size_of_val(&*colors)) / size_of::<(usize, char)>();
         let mut cells = Vec::with_capacity(count);
         let mut combining = Vec::new();
@@ -35,21 +75,23 @@ impl Image {
                     combining.extend(chars.iter().map(|&ch| (cells.len(), ch)));
                 } else { oversized = true; }
             }
-            cells.push(Pixel { c: c.c, fg: c.fg, bg: c.bg, flags: c.flags, underline: c.underline_color() });
+            cells.push(Pixel::from(c));
         });
         if oversized { return None; }
-        Some(Self { size: t.size, cursor: t.cursor(), cells: cells.into(), combining: combining.into(), colors })
+        let grid = Arc::new(GridSnapshot { cells: cells.into(), combining: combining.into() });
+        Some(Self { size: t.size, cursor, grid, colors })
     }
 
-    fn bytes(&self) -> usize {
-        size_of::<(Instant, Image)>() + std::mem::size_of_val(&*self.cells) + std::mem::size_of_val(&*self.combining) + std::mem::size_of_val(&*self.colors)
+    fn bytes(&self, adjacent: Option<&(Instant, Image)>) -> usize {
+        let shared = adjacent.is_some_and(|(_,other)| Arc::ptr_eq(&self.grid,&other.grid));
+        size_of::<(Instant, Image)>() + std::mem::size_of_val(&*self.colors) + if shared { 0 } else { self.grid.bytes() }
     }
 
     fn terminal(&self) -> Terminal {
         let mut t = Terminal::new(self.size, Options { scrollback: 0, cursor: self.cursor.shape, blink: false, ..Default::default() }, Arc::new(|_| {}));
         let point = |index: usize| Point::new(Line((index / self.size.cols) as i32), Column(index % self.size.cols));
         let grid = t.term.grid_mut();
-        for (i, p) in self.cells.iter().enumerate() {
+        for (i, p) in self.grid.cells.iter().enumerate() {
             let cell = &mut grid[point(i)];
             cell.c = p.c;
             cell.fg = p.fg;
@@ -57,7 +99,7 @@ impl Image {
             cell.flags = p.flags;
             if p.underline.is_some() { cell.set_underline_color(p.underline); }
         }
-        for &(i, c) in &self.combining { grid[point(i)].push_zerowidth(c); }
+        for &(i, c) in &self.grid.combining { grid[point(i)].push_zerowidth(c); }
         grid.cursor.point = Point::new(Line(self.cursor.line as i32), Column(self.cursor.col));
         for &(i, rgb) in &self.colors { t.term.set_color(i, rgb); }
         t
@@ -81,11 +123,13 @@ impl Terminal {
             if secret.clean_text(&text) != text { return; }
         }
         let Some(image) = Image::capture(self) else { return };
-        let bytes = image.bytes();
-        if bytes > CAP || self.rewind.frames.back().is_some_and(|(_, last)| last == &image) { return; }
+        if image.bytes(None) > CAP { return; }
         let ring = &mut self.rewind;
+        let mut bytes = image.bytes(ring.frames.back());
         while ring.frames.len() >= 50 || ring.bytes + bytes > CAP {
-            ring.bytes -= ring.frames.pop_front().unwrap().1.bytes();
+            let (_,removed) = ring.frames.pop_front().unwrap();
+            ring.bytes -= removed.bytes(ring.frames.front());
+            bytes = image.bytes(ring.frames.back());
         }
         ring.epoch.get_or_insert(now);
         ring.frames.push_back((now, image));

@@ -95,7 +95,7 @@ pub fn decode(data: &[u8], transparent: bool, cancel: &AtomicBool) -> Option<Bit
             for dest in pixels[start..start+count*4].chunks_exact_mut(4) { dest.copy_from_slice(&color); }
         }
     })?;
-    crate::bitmap::raw(size, &pixels, true, cancel).ok()
+    crate::bitmap::raw(size, pixels, true, cancel).ok()
 }
 
 #[cfg(test)]

@@ -30,6 +30,8 @@ mod palette;
 mod selection_motion;
 pub mod schemes;
 pub mod search;
+mod search_history;
+mod search_literal;
 pub mod search_index;
 
 pub use alacritty_terminal::grid::Scroll;
@@ -231,11 +233,16 @@ impl Terminal {
         Self { history_coordinates: Some((0, 0)), term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
     }
 
+    fn copy_input_policy(&self, fresh: &mut Self) {
+        fresh.clusters.forced = self.clusters.forced;
+        fresh.set_detect_progress(self.detect_progress);
+    }
+
     pub fn blank_for_replay(&self, size: Size) -> Self {
         let mut fresh = Self::new(size, self.options.clone(), self.listener.sink.clone());
         fresh.set_palette(self.listener.colors.read().unwrap().palette);
         fresh.graphics.cap = self.graphics.cap;
-        fresh.clusters.forced = self.clusters.forced;
+        self.copy_input_policy(&mut fresh);
         fresh.multiplexer_integration = self.multiplexer_integration;
         fresh.image_file_transfer = self.image_file_transfer;
         fresh.cell.store(self.cell.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -277,7 +284,7 @@ impl Terminal {
         fresh.graphics_file = self.graphics_file;
         fresh.image_file_transfer = self.image_file_transfer;
         fresh.image_shell = self.image_shell.take();
-        fresh.set_detect_progress(self.detect_progress);
+        self.copy_input_policy(&mut fresh);
         fresh.archive = std::mem::take(&mut self.archive);
         fresh.protected_output = self.protected_output.take();
         fresh.inspection = self.inspection.take();
@@ -299,6 +306,7 @@ impl Terminal {
             self.marks.leave_alt(&mut self.term);
         }
         let mut fresh = Self::new(self.size, options, sink);
+        self.copy_input_policy(&mut fresh);
         fresh.set_palette(self.listener.colors.read().unwrap().palette);
         fresh.term.is_focused = self.term.is_focused;
         fresh.cell.store(self.cell.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -348,7 +356,7 @@ impl Terminal {
         if query.is_empty() {
             return Ok(());
         }
-        let mut found = search::Search::new(search::compile(query, options)?);
+        let mut found = search::Search::for_query(search::compile(query, options)?, query, options);
         found.refresh(&self.term);
         self.search = Some(found);
         Ok(())
@@ -535,7 +543,7 @@ impl Terminal {
         self.new_output = self.display_offset() > 0 && (self.new_output || !bytes.is_empty() && !saved);
         if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(std::time::Instant::now()); }
         let diagnostic = match &mut self.protected_output {
-            Some(filter) => std::borrow::Cow::Owned(filter.filter(bytes)),
+            Some(filter) => filter.filter_chunk(bytes),
             None => std::borrow::Cow::Borrowed(bytes),
         };
         if !saved && self.output_observer.as_mut().is_some_and(|observer| observer(&diagnostic)) { self.output_observer = None; }
@@ -636,11 +644,12 @@ impl Terminal {
             if let Some(dir) = osc::cwd(payload) {
                 let host = payload.strip_prefix(b"7;file://").and_then(|uri| uri.split(|&b| b == b'/').next())
                     .and_then(|host| std::str::from_utf8(host).ok()).unwrap_or_default();
-                if cwd.as_ref() != Some(&dir) || self.cwd_host != host {
+                let changed = cwd.as_deref() != Some(dir.as_ref());
+                if changed || self.cwd_host != host {
                     self.context_generation = self.context_generation.wrapping_add(1);
-                    self.cwd_host = host.to_owned();
+                    host.clone_into(&mut self.cwd_host);
                 }
-                *cwd = Some(dir);
+                if changed { *cwd = Some(dir.into_owned()); }
                 *cwd_reported = true;
             }
             if !private && !saved {

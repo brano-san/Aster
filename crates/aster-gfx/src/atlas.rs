@@ -99,6 +99,28 @@ impl Atlas {
         Some(index)
     }
 
+    pub(crate) fn image_height(&self) -> u32 {
+        self.size.saturating_sub(PAD + self.size/32)
+    }
+
+    pub(crate) fn fit_image(&self, w: u32, h: u32) -> Option<(u32,u32)> {
+        let mut start = 0;
+        let mut band = 0;
+        for shelf in self.shelves.iter().filter(|s| s.last_used == self.frame) {
+            band = band.max(shelf.y - start);
+            start = shelf.y + shelf.h;
+        }
+        let max_h = band.max(self.size - start).saturating_sub(PAD).min(self.image_height());
+        let max_w = self.size.saturating_sub(PAD);
+        if max_h == 0 || max_w == 0 { return None; }
+        let scaled = |a: u32,b: u32,c: u32| ((u64::from(a)*u64::from(b) + u64::from(c)/2)/u64::from(c)).max(1) as u32;
+        if u64::from(w)*u64::from(max_h) > u64::from(h)*u64::from(max_w) {
+            Some((max_w,scaled(h,max_w,w)))
+        } else {
+            Some((scaled(w,max_h,h),max_h))
+        }
+    }
+
     pub(crate) fn evict(&mut self, w: u32, h: u32) -> Option<Slot> {
         if w.checked_add(PAD)? > self.size || h.checked_add(PAD)? > self.size {
             return None;

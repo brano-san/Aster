@@ -21,6 +21,9 @@ fn add(rects: &mut Vec<Bounds>, mut rect: Bounds) {
 
 #[derive(Default)]
 pub struct Frames {
+    #[cfg(test)]
+    copied: usize,
+    small_frames: u8,
     previous: Vec<Instance>,
     terminals: Vec<Range<usize>>,
     clear: Option<Color>,
@@ -29,6 +32,9 @@ pub struct Frames {
 impl Frames {
     pub fn changes(&mut self, list: &DrawList, size: (u32,u32)) -> Vec<Bounds> {
         let partial = !list.full_damage && self.clear == Some(list.clear) && self.terminals.len() == list.terminals.len() && !list.terminals.is_empty();
+        let mut patch = partial && self.terminals == list.terminals && self.previous.len() == list.instances.len();
+        #[cfg(test)]
+        { self.copied = 0; }
         let mut rects: Vec<Bounds> = Vec::new();
         if partial {
             let (mut old,mut new) = (0,0);
@@ -53,14 +59,25 @@ impl Frames {
                 if a.len() == b.len() {
                     for (left,right) in a.iter().zip(b) { if left != right { include(left); include(right); } }
                 } else { for i in a.iter().chain(b) { include(i); } }
+                if patch && !b.is_empty() {
+                    let start = prev.start + head;
+                    self.previous[start..start+b.len()].copy_from_slice(b);
+                    #[cfg(test)]
+                    { self.copied += b.len(); }
+                }
                 old = prev.end;
                 new = next.end;
             }
-            if chrome_changed || self.previous[old..] != list.instances[new..] { rects.clear(); }
+            if chrome_changed || self.previous[old..] != list.instances[new..] { rects.clear(); patch = false; }
             else if rects.len() > 8 { rects = rects.into_iter().reduce(Bounds::union).into_iter().collect(); }
         }
-        self.previous.clone_from(&list.instances);
-        self.terminals.clone_from(&list.terminals);
+        if !patch {
+            #[cfg(test)]
+            { self.copied += list.instances.len(); }
+            self.previous.clone_from(&list.instances);
+            self.terminals.clone_from(&list.terminals);
+        }
+        crate::render::trim_instances(&mut self.previous,&mut self.small_frames);
         self.clear = Some(list.clear);
         rects
     }

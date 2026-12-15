@@ -84,7 +84,7 @@ fn short_lines_are_ignored_and_a_match_prompt_or_timeout_retires_each_value() {
     filter.filter(b"\n\x1b]133;A\x07");
     assert_eq!(filter.filter(b"another"), b"another");
     filter.protect(b"expired");
-    assert_eq!(filter.filter_at(b"expired", Instant::now()+Duration::from_secs(61)), b"expired");
+    assert_eq!(filter.filter_at(b"expired", Instant::now()+Duration::from_secs(61)).as_ref(), b"expired");
 }
 
 #[test]
@@ -123,11 +123,11 @@ fn echo_without_newline_retires_on_idle_or_alternate_screen_exit() {
     let now = Instant::now();
     let mut filter = ProtectedOutput::default();
     filter.begin_echo(b"secret");
-    assert_eq!(filter.filter_at(b"input",now),b"<secret>");
+    assert_eq!(filter.filter_at(b"input",now).as_ref(),b"<secret>");
     assert!(filter.filter_at(b"again",now + Duration::from_secs(8)).is_empty());
     assert!(!filter.retired(now + Duration::from_secs(17)));
     assert!(filter.retired(now + Duration::from_secs(18)));
-    assert_eq!(filter.filter_at(b"ready",now + Duration::from_secs(18)),b"ready");
+    assert_eq!(filter.filter_at(b"ready",now + Duration::from_secs(18)).as_ref(),b"ready");
     filter.begin_echo(b"another");
     assert_eq!(filter.filter(b"\x1b[?25l\x1b[?104"),b"<secret>");
     assert_eq!(filter.filter(b"9lready"),b"ready");
@@ -146,5 +146,38 @@ fn saved_tail_masks_echo_with_and_without_command_marks() {
         let saved = t.saved_tail(4).join("\n");
         assert!(!saved.contains("hidden-value"));
         assert!(saved.contains("<secret>"));
+    }
+}
+
+#[test]
+fn idle_output_borrows_each_chunk_only_after_private_echo_ends() {
+    let echo = b"private-input\r\n\x1b]133;A\x07";
+    for cut in 0..=echo.len() {
+        let mut t = crate::Terminal::new(crate::Size::new(32, 2), Default::default(), std::sync::Arc::new(|_| {}));
+        t.archive_limit(1);
+        t.protect_input(b"private-input");
+        let (first,last) = echo.split_at(cut);
+        let mut received = t.feed_session_output(first).into_owned();
+        received.extend_from_slice(&t.feed_session_output(last));
+        assert_eq!(received, b"<secret>");
+        let clean = t.feed_session_output(b"visible");
+        assert!(matches!(clean, std::borrow::Cow::Borrowed(b"visible")));
+        assert!(t.debug_dump().contains("<secret>\nvisible"));
+        t.protect_input(b"second");
+        assert_eq!(t.feed_session_output(b"second").as_ref(), b"<secret>");
+    }
+}
+
+#[test]
+fn expired_pending_and_committed_prefixes_are_flushed_before_borrowing() {
+    for repeat in [false,true] {
+        let mut filter = ProtectedOutput::default();
+        filter.protect(b"abcdef");
+        assert!(filter.filter(b"abc").is_empty());
+        if repeat { filter.begin_echo(b"again"); }
+        let later = Instant::now() + Duration::from_secs(61);
+        assert_eq!(filter.filter_at(b"tail",later).as_ref(),b"abctail");
+        assert!(matches!(filter.filter_at(b"next",later),Cow::Borrowed(b"next")));
+        assert_eq!(filter.withheld,0);
     }
 }

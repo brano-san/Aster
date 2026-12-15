@@ -72,7 +72,19 @@ pub struct Instance {
 
 const NO_CLIP: [f32; 4] = [-1e9, -1e9, 1e9, 1e9];
 
+pub(crate) fn trim_instances(instances: &mut Vec<Instance>, small_frames: &mut u8) {
+    let target = instances.len().saturating_mul(2).max(16_384);
+    if instances.capacity() >= target.saturating_mul(2) {
+        *small_frames += 1;
+        if *small_frames == 60 {
+            instances.shrink_to(target);
+            *small_frames = 0;
+        }
+    } else { *small_frames = 0; }
+}
+
 pub struct DrawList {
+    small_frames: u8,
     pub full_damage: bool,
     pub terminals: Vec<std::ops::Range<usize>>,
     pub clear: Color,
@@ -83,7 +95,7 @@ pub struct DrawList {
 
 impl Default for DrawList {
     fn default() -> Self {
-        Self { full_damage: false, terminals: Vec::new(), clear: Color::default(), instances: Vec::with_capacity(4096), round: true, clip: NO_CLIP }
+        Self { small_frames: 0, full_damage: false, terminals: Vec::new(), clear: Color::default(), instances: Vec::with_capacity(4096), round: true, clip: NO_CLIP }
     }
 }
 
@@ -92,6 +104,7 @@ impl DrawList {
         self.full_damage = false;
         self.terminals.clear();
         self.clear = clear;
+        trim_instances(&mut self.instances,&mut self.small_frames);
         self.instances.clear();
         self.clip = NO_CLIP;
     }

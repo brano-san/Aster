@@ -298,3 +298,142 @@ fn decoding_cannot_place_an_image_after_resize_or_reconfiguration() {
         assert_eq!(shared.lock().image_memory(), 0);
     }
 }
+
+#[test]
+fn failed_combined_replacement_preserves_visible_image() {
+    let mut t = terminal();
+    t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=7,C=1;AQID\x1b\\");
+    let key = t.visible_images().next().unwrap().key;
+    let memory = t.image_memory();
+    let cursor = t.cursor();
+    for options in ["r=4097,c=1", "C=1,c=4096,r=4096", "x=1", "U=1,X=8", "C=1"] {
+        if options == "C=1" { t.graphics.cap = memory - 1; }
+        let f = fields(format!("a=T,i=7,{options}").as_bytes(), ',').unwrap();
+        let data = Bitmap { source_size: [1,1], size: [1,1], rgba: vec![4,5,6,255] };
+        assert!(t.apply_apc(&f, Ok(data), t.term.grid().cursor.point, false, 1).is_err());
+        let img = t.visible_images().next().unwrap();
+        assert_eq!(img.key, key);
+        assert_eq!(img.bitmap.rgba, [1,2,3,255]);
+        assert_eq!(t.image_memory(), memory);
+        assert_eq!(t.cursor(), cursor);
+    }
+}
+
+#[test]
+fn resize_during_image_query_returns_single_failure() {
+    for mode in ["resize","timeout","quiet","session"] {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let output = writes.clone();
+        let shared = crate::FairMutex::new(Terminal::new(Size::new(8,4),Options::default(),Arc::new(move |event| {
+            if let VtEvent::Write(bytes) = event { output.lock().unwrap().push(bytes); }
+        })));
+        let quiet = if mode == "quiet" { 2 } else { 1 };
+        let request = format!("\x1b_Ga=q,f=24,s=1,v=1,I=5,p=3,q={quiet};AQID\x1b\\");
+        Terminal::feed_shared_with(&shared,request.as_bytes(),|_,_| {},|job| {
+            if mode == "timeout" { return None; }
+            let mut t = shared.lock();
+            if mode == "session" {
+                let sink = t.listener.sink.clone();
+                *t = t.next_session(Options::default(),sink,None);
+            } else { t.resize(Size::new(9,4)); }
+            Some(job.decode(&AtomicBool::new(false)))
+        });
+        let replies = writes.lock().unwrap();
+        assert_eq!(replies.len(), usize::from(matches!(mode,"resize"|"timeout")), "{mode}");
+        if let Some(reply) = replies.first() {
+            assert!(reply.starts_with(b"\x1b_GI=5,p=3;E"));
+            assert!(reply.ends_with(b"\x1b\\"));
+        }
+        assert_eq!(shared.lock().image_memory(), 0);
+    }
+}
+
+#[test]
+fn overwrite_skips_persistent_and_off_row_images_and_refreshes_after_mutation() {
+    let mut t = terminal();
+    t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=7,C=1;AQID\x1b\\");
+    for id in 1..=16 { t.feed(format!("\x1b_Ga=p,i=7,p={id},C=1\x1b\\").as_bytes()); }
+    t.feed(b"abcdef");
+    assert!(t.graphics.screens[0].overwrite_visits <= 17);
+    t.feed(b"\r\x1bPq~\x1b\\\x1b[H");
+    assert_eq!(t.visible_images().count(),18);
+    t.feed("界".as_bytes());
+    assert_eq!(t.visible_images().count(),17);
+    t.feed(b"\r\x1bPq~\x1b\\\x1b[H\x1b[2Gx");
+    assert_eq!(t.visible_images().count(),18);
+    t.feed(b"\x1b_Ga=d,d=I,i=7\x1b\\\x1b[H\x1b[L\x1b[2;1Hx");
+    assert_eq!(t.visible_images().count(),0);
+    t.feed(b"\x1b[H\x1bPq~\x1b\\\x1b[?1049h\x1b[Hx\x1b[?1049l");
+    t.resize(Size::new(16,5));
+    t.feed(b"\x1b[Hx");
+    assert_eq!(t.visible_images().count(),0);
+}
+
+#[test]
+fn plain_bells_and_links_use_a_single_diagnostic_chunk() {
+    let shared = crate::FairMutex::new(terminal());
+    let mut data = vec![7; 8188];
+    data.extend_from_slice(b"\x1b[0m\x1b]8;;uri\x1b\\x\x1b]8;;\x07");
+    let mut calls = 0;
+    Terminal::feed_shared_with(&shared,&data,|chunk,_| {
+        calls += 1;
+        assert_eq!(chunk.len(), data.len());
+    }, |_| panic!());
+    assert_eq!(calls, 1);
+    let input = b"\x1b]2;name\x07\x1b_Ga=T,f=24,s=1,v=1,i=10,C=1;AQID\x1b\\end";
+    for cut in 0..=input.len() {
+        let term = crate::FairMutex::new(terminal());
+        let mut bytes = Vec::new();
+        let mut decoded = 0;
+        for chunk in [&input[..cut],&input[cut..]] {
+            Terminal::feed_shared_with(&term,chunk,|part,_| bytes.extend_from_slice(part),|job| {
+                decoded += 1;
+                assert!(!term.lock().screen_text().contains("end"));
+                Some(job.decode(&AtomicBool::new(false)))
+            });
+        }
+        assert_eq!(decoded, 1);
+        assert_eq!(bytes, input);
+        assert!(term.lock().screen_text().contains("end"));
+    }
+}
+
+#[test]
+fn animation_stops_at_the_first_visible_tile_and_resumes_after_scrolling() {
+    use std::time::{Duration,Instant};
+    let mut t = terminal();
+    t.feed(b"\x1b_Ga=T,U=1,f=24,s=1,v=1,i=42,c=1,r=1;AQID\x1b\\\x1b_Ga=f,f=24,s=1,v=1,i=42,z=30;BwgJ\x1b\\\x1b_Ga=a,i=42,r=1,z=30,s=3\x1b\\");
+    t.feed("\x1b[38;2;0;0;42m\u{10eeee}\u{305}\u{305}\u{10eeee}\u{305}\u{305}".as_bytes());
+    let now = Instant::now();
+    VISITED_TILES.with(|n| n.set(0));
+    assert_eq!(t.animate_images(now),Some(now+Duration::from_millis(30)));
+    assert_eq!(VISITED_TILES.with(|n| n.get()),1);
+    t.animate_images(now+Duration::from_millis(30));
+    assert_eq!(t.visible_images().map(|img| img.bitmap.rgba[0]).collect::<Vec<_>>(),[7,7]);
+    t.feed(b"\r\n\r\n\r\n\r\n");
+    assert_eq!(t.animate_images(now+Duration::from_secs(1)),None);
+    t.scroll(Scroll::Top);
+    assert_eq!(t.animate_images(now+Duration::from_secs(2)),Some(now+Duration::from_millis(2030)));
+}
+
+#[test]
+fn owned_frame_editing_and_composing_distinct_frames_reuses_the_destination_canvas() {
+    let mut t = terminal();
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=9,C=1;AQIDBAUG\x1b\\");
+    t.feed(b"\x1b_Ga=f,f=24,s=1,v=1,i=9,c=1;BwgJ\x1b\\");
+    let ptr = t.visible_images().next().unwrap().bitmap.rgba.as_ptr();
+    for command in ["a=c,c=1,r=2,i=9,X=1,w=1,h=1","a=f,i=9,r=1,x=1,f=24,s=1,v=1;BwgJ"] {
+        let key = t.visible_images().next().unwrap().key;
+        t.feed(format!("\x1b_G{command}\x1b\\").as_bytes());
+        let img = t.visible_images().next().unwrap();
+        assert_ne!(img.key,key);
+        assert_eq!(img.bitmap.rgba.as_ptr(),ptr);
+    }
+    let img = t.visible_images().next().unwrap();
+    assert_eq!(img.bitmap.rgba, [4,5,6,255,7,8,9,255]);
+    let key = img.key;
+    t.feed(b"\x1b_Ga=c,c=1,r=2,i=9,x=1,w=2,h=1\x1b\\");
+    let img = t.visible_images().next().unwrap();
+    assert_eq!(img.key,key);
+    assert_eq!(img.bitmap.rgba, [4,5,6,255,7,8,9,255]);
+}

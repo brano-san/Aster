@@ -82,7 +82,7 @@ impl HandlerWithMarks<'_> {
         if end {
             if let Some(queue) = self.announcements.as_mut().filter(|queue| queue.len() < 500) {
                 let (_, line) = crate::matched_lines::logical_line(self.term, self.term.grid().cursor.point.line.0);
-                let text = self.protected.map_or(std::borrow::Cow::Borrowed(line.as_str()), |p| std::borrow::Cow::Owned(p.clean_text(&line)));
+                let text = self.protected.map_or(std::borrow::Cow::Borrowed(line.as_str()), |p| p.clean_line(&line));
                 let text = text.trim_end();
                 if !text.is_empty() {
                     if !queue.is_empty() { queue.push_back('\n'); }

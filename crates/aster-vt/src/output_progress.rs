@@ -58,7 +58,8 @@ impl OutputProgress {
         let mut line = cursor.point.line;
         let mut column = (cursor.point.column.0 + usize::from(cursor.input_needs_wrap)).saturating_sub(1);
         let point = crate::Point::new(line, Column(column));
-        let mut tail = Vec::new();
+        let mut tail = [0;48];
+        let mut first = tail.len();
         loop {
             if column == 0 {
                 if line <= term.topmost_line() || !grid[crate::Line(line.0 - 1)][term.last_column()].flags.contains(Flags::WRAPLINE) { break; }
@@ -68,11 +69,11 @@ impl OutputProgress {
             column -= 1;
             let c = grid[line][Column(column)].c;
             if !c.is_alphanumeric() && !matches!(c, '_' | '.' | '-') { break; }
-            if tail.len() >= 48 || !c.is_ascii() { return; }
-            tail.push(c as u8);
+            if first == 0 || !c.is_ascii() { return; }
+            first -= 1;
+            tail[first] = c as u8;
         }
-        tail.reverse();
-        if let Some(percent) = percentage(&tail) {
+        if let Some(percent) = percentage(&tail[first..]) {
             self.detected_at = Some(point);
             self.value = Some(Progress { state: ProgressState::Normal, percent });
             self.expires = Some(now + Duration::from_secs(5));

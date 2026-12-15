@@ -314,3 +314,111 @@ fn caches_bound_long_runs_and_missing_glyphs_inside_a_frame() {
     assert!(g.glyphs.len() <= 16384);
     assert_eq!(g.text(0.0,10.0,&prefix,style(),Color::default(),45.0),40.0);
 }
+
+#[test]
+fn large_upload_storage_is_released_after_submission_and_small_frames_reuse_space() {
+    let mut uploads = Uploads { rects: Vec::new(), data: vec![0; 4*2000*2000*4] };
+    uploads.clear();
+    assert_eq!(uploads.data.capacity(), 0);
+    uploads.data.extend_from_slice(&[42;4096]);
+    let small = uploads.data.capacity();
+    uploads.clear();
+    assert_eq!(uploads.data.capacity(), small);
+    assert!(uploads.data.is_empty());
+}
+
+#[test]
+fn blocked_glyph_rasterizes_once_then_retries_on_the_next_frame() {
+    struct Count(usize);
+    impl TextBackend for Count {
+        fn shape(&mut self, text: &str, style: FontStyle, out: &mut ShapedText) { Mono.shape(text,style,out); }
+        fn metrics(&mut self, style: FontStyle) -> FontMetrics { Mono.metrics(style) }
+        fn rasterize(&mut self, key: GlyphKey, out: &mut GlyphBitmap) -> bool {
+            self.0 += 1;
+            Mono.rasterize(key,out)
+        }
+    }
+    let mut g = Gfx::new(Count(0),32);
+    g.begin(Color::default());
+    g.add_image(1,31,31,vec![255;31*31*4]);
+    let r = Rect::new(0.0,0.0,4.0,4.0);
+    assert!(g.image(1,r));
+    for _ in 0..100 {
+        g.cell(0.0,8.0,'A',style(),Color::default());
+        g.streamed_image(2,[4,4],&[255;64],r,[0.0,0.0,1.0,1.0]);
+    }
+    assert_eq!(g.text.0,1);
+    assert_eq!(g.dl.instances.len(),1);
+    g.begin(Color::default());
+    g.cell(0.0,8.0,'A',style(),Color::default());
+    g.streamed_image(2,[4,4],&[255;64],r,[0.0,0.0,1.0,1.0]);
+    assert_eq!(g.text.0,2);
+    assert_eq!(g.dl.instances.len(),2);
+}
+
+#[test]
+fn atlas_failures_expire_on_reset_and_are_bounded_by_key_and_size() {
+    let mut g = Gfx::new(Mono,32);
+    g.begin(Color::default());
+    let r = Rect::new(0.0,0.0,4.0,4.0);
+    for key in 0..BLOCKED_LIMIT as u64 + 20 {
+        g.streamed_image(key,[32,1],&[255;128],r,[0.0,0.0,1.0,1.0]);
+    }
+    assert_eq!(g.blocked.len(),BLOCKED_LIMIT);
+    g.streamed_image(0,[4,4],&[255;64],r,[0.0,0.0,1.0,1.0]);
+    assert_eq!(g.dl.instances.len(),1);
+    g.reset_atlas();
+    assert!(g.blocked.is_empty());
+}
+
+#[test]
+fn viewer_large_image_fits_atlas_with_padding() {
+    for (w,h) in [(4095,32), (4096,32), (6000,40), (32,4095), (32,4096), (40,6000)] {
+        let mut g = Gfx::new(Mono,4096);
+        let rect = Rect::new(0.0,0.0,600.0,400.0);
+        g.add_image(9,w,h,vec![101;w as usize*h as usize*4]);
+        for _ in 0..2 {
+            g.begin(Color::default());
+            g.cell(0.0,8.0,'A',style(),Color::default());
+            assert!(g.image(9,rect),"{w}x{h}");
+            assert_eq!(g.image_size(9),Some((w,h)));
+            assert_eq!(g.dl.instances.last().unwrap().kind,kind::IMAGE);
+            let (slot,offset) = *g.uploads.rects.last().unwrap();
+            assert!(slot.y >= 9 && slot.x + slot.w < 4096 && slot.y + slot.h < 4096);
+            assert_eq!(g.uploads.data.len() - offset,(slot.w*slot.h*4) as usize);
+            assert!(g.uploads.data[offset..].iter().all(|&b| b == 101));
+            assert!((slot.w*h).abs_diff(slot.h*w) <= w.max(h));
+            g.reset_atlas();
+        }
+    }
+}
+
+#[test]
+fn scaled_upload_samples_the_source_preserves_pins_and_retries_full_atlas() {
+    let mut g = Gfx::new(Mono,16);
+    let r = Rect::new(0.0,0.0,12.0,12.0);
+    g.begin(Color::default());
+    g.add_image(1,15,15,vec![255;15*15*4]);
+    g.add_image(2,32,32,(0..32).flat_map(|i| [i;32*4]).collect());
+    assert!(g.image(1,r));
+    assert!(!g.image(2,r));
+    g.begin(Color::default());
+    assert!(g.image(2,r));
+    let (slot,offset) = *g.uploads.rects.last().unwrap();
+    assert_eq!((slot.w,slot.h),(15,15));
+    assert_eq!((g.uploads.data[offset],*g.uploads.data.last().unwrap()),(1,30));
+    g.begin(Color::default());
+    g.uploads.clear();
+    assert!(g.image(2,r));
+    assert!(g.uploads.rects.is_empty());
+}
+
+#[test]
+fn tall_viewer_image_leaves_space_for_later_chrome() {
+    let mut g = Gfx::new(Mono,512);
+    g.begin(Color::default());
+    g.add_image(1,511,511,vec![255;511*511*4]);
+    assert!(g.image(1,Rect::new(0.0,0.0,500.0,500.0)));
+    g.cell(0.0,8.0,'A',style(),Color::default());
+    assert_eq!(g.dl.instances.len(),2);
+}

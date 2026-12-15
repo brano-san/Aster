@@ -1,5 +1,5 @@
 use crate::atlas::{Atlas, Slot};
-use crate::hash::{self, FxHashMap};
+use crate::hash::{self, FxHashMap, FxHashSet};
 use crate::render::{kind, Color, DrawList, Instance, Rect};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -105,7 +105,8 @@ pub struct Uploads {
 impl Uploads {
     pub fn clear(&mut self) {
         self.rects.clear();
-        self.data.clear();
+        if self.data.capacity() > 16 * 1024 * 1024 { self.data = Vec::new(); }
+        else { self.data.clear(); }
     }
 }
 
@@ -146,6 +147,24 @@ struct Image {
     slot: Option<Slot>,
 }
 
+impl Image {
+    fn upload(&self, slot: Slot, uploads: &mut Uploads) {
+        uploads.rects.push((slot,uploads.data.len()));
+        if (self.w,self.h) == (slot.w,slot.h) {
+            uploads.data.extend_from_slice(&self.rgba);
+            return;
+        }
+        let sample = |i: u32, src: u32, dst: u32| ((u64::from(i)*u64::from(src) + u64::from(src/2))/u64::from(dst)) as usize;
+        let columns: Vec<_> = (0..slot.w).map(|i| sample(i,self.w,slot.w)*4).collect();
+        uploads.data.reserve(slot.w as usize * slot.h as usize * 4);
+        for y in 0..slot.h {
+            let start = sample(y,self.h,slot.h) * self.w as usize * 4;
+            let row = &self.rgba[start..start+self.w as usize*4];
+            for &x in &columns { uploads.data.extend_from_slice(&row[x..x+4]); }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shapes {
     entries: FxHashMap<u64, (Box<str>, FontStyle, ShapedText)>,
@@ -165,6 +184,13 @@ impl Shapes {
 
 const SHAPE_BYTES: usize = 32 * 1024 * 1024;
 const MISS_LIMIT: usize = 16384;
+const BLOCKED_LIMIT: usize = 256;
+
+#[derive(Clone,Copy,Hash,PartialEq,Eq)]
+enum Blocked {
+    Glyph(GlyphKey),
+    Image(u64, [u32;2]),
+}
 
 const ELLIPSIS: &str = "…";
 const MAX_SHAPES: usize = 50_000;
@@ -182,6 +208,7 @@ pub struct Gfx<B: TextBackend> {
     background_revision: Option<u64>,
     metrics: FxHashMap<FontStyle, FontMetrics>,
     scratch: GlyphBitmap,
+    blocked: FxHashSet<Blocked>,
     ui_family: String,
     ui_found: bool,
     plan: Option<std::sync::Arc<crate::font_plan::FontPlan>>,
@@ -204,6 +231,7 @@ impl<B: TextBackend> Gfx<B> {
             background_revision: None,
             metrics: Default::default(),
             scratch: GlyphBitmap::default(),
+            blocked: Default::default(),
             ui_family: String::new(),
             ui_found: true,
             mono_family: String::new(),
@@ -220,6 +248,7 @@ impl<B: TextBackend> Gfx<B> {
         self.text.set_terminal_plan(plan);
         self.plan = Some(plan.clone());
         self.mono_weights = None;
+        self.blocked.clear();
         self.shapes.clear();
         self.metrics.clear();
     }
@@ -235,6 +264,7 @@ impl<B: TextBackend> Gfx<B> {
             self.text.set_mono_font(name, weights);
             name.clone_into(&mut self.mono_family);
             self.mono_weights = Some(weights);
+            self.blocked.clear();
             self.shapes.clear();
             self.metrics.clear();
         }
@@ -244,6 +274,7 @@ impl<B: TextBackend> Gfx<B> {
         if self.ui_family != name {
             self.ui_found = self.text.set_ui_family(name);
             self.ui_family = name.to_owned();
+            self.blocked.clear();
             self.shapes.clear();
             self.cells.clear();
             self.metrics.clear();
@@ -256,10 +287,12 @@ impl<B: TextBackend> Gfx<B> {
             self.atlas.invalidate_generation();
             self.text.set_fallback_family(name);
             name.clone_into(&mut self.fallback_family);
+            self.blocked.clear();
             self.shapes.clear();
         }
         if self.text.poll_font_change() {
             self.atlas.invalidate_generation();
+            self.blocked.clear();
             self.shapes.clear();
             self.metrics.clear();
         }
@@ -268,6 +301,7 @@ impl<B: TextBackend> Gfx<B> {
     pub fn begin(&mut self, clear: Color) {
         self.dl.reset(clear);
         self.atlas.begin_frame();
+        self.blocked.clear();
         self.images.retain(|_,img| !img.rgba.is_empty() || img.slot.is_some());
         self.shapes.transient = None;
     }
@@ -295,6 +329,7 @@ impl<B: TextBackend> Gfx<B> {
 
     pub fn reset_atlas(&mut self) {
         self.atlas.clear();
+        self.blocked.clear();
         self.glyphs.clear();
         for image in self.images.values_mut() {
             image.slot = None;
@@ -303,8 +338,8 @@ impl<B: TextBackend> Gfx<B> {
     }
 
     fn split(&mut self) -> (&mut Shapes, GlyphCtx<'_, B>) {
-        let Self { shapes, text, glyphs, images, atlas, uploads, dl, scratch, .. } = self;
-        (shapes, GlyphCtx { text, glyphs, images, atlas, uploads, dl, scratch })
+        let Self { shapes, text, glyphs, images, atlas, uploads, dl, blocked, scratch, .. } = self;
+        (shapes, GlyphCtx { text, glyphs, images, atlas, uploads, dl, blocked, scratch })
     }
 
     pub fn metrics(&mut self, style: FontStyle) -> FontMetrics {
@@ -456,7 +491,12 @@ impl<B: TextBackend> Gfx<B> {
             slot
         } else {
             let [w,h] = size;
-            let Some(slot) = self.split().1.allocate(w,h) else { return };
+            let blocked = Blocked::Image(key,size);
+            if self.blocked.contains(&blocked) { return; }
+            let Some(slot) = self.split().1.allocate(w,h) else {
+                if self.blocked.len() < BLOCKED_LIMIT { self.blocked.insert(blocked); }
+                return;
+            };
             self.uploads.rects.push((slot,self.uploads.data.len()));
             self.uploads.data.extend_from_slice(rgba);
             self.images.insert(key, Image { w,h,rgba: Vec::new(),slot: Some(slot) });
@@ -510,10 +550,14 @@ impl<B: TextBackend> Gfx<B> {
             None => {
                 if img.rgba.is_empty() { return None; }
                 let (w, h) = (img.w, img.h);
-                let s = self.split().1.allocate(w, h)?;
+                let full = if h <= self.atlas.image_height() { self.split().1.allocate(w,h) } else { None };
+                let s = full.or_else(|| {
+                    if w.max(h) <= self.atlas.size()/2 { return None; }
+                    let (width,height) = self.atlas.fit_image(w,h)?;
+                    self.split().1.allocate(width,height)
+                })?;
                 let img = self.images.get_mut(&key).expect("registered image");
-                self.uploads.rects.push((s, self.uploads.data.len()));
-                self.uploads.data.extend_from_slice(&img.rgba);
+                img.upload(s,&mut self.uploads);
                 img.slot = Some(s);
                 s
             }
@@ -561,6 +605,7 @@ struct GlyphCtx<'a, B> {
     uploads: &'a mut Uploads,
     dl: &'a mut DrawList,
     scratch: &'a mut GlyphBitmap,
+    blocked: &'a mut FxHashSet<Blocked>,
 }
 
 impl<B: TextBackend> GlyphCtx<'_, B> {
@@ -583,6 +628,7 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
             return Some(slot);
         }
         let area = self.atlas.evict(w, h)?;
+        self.blocked.clear();
         let rows = area.y..area.y + area.h;
         self.glyphs.retain(|_, glyph| glyph.is_none_or(|g| !rows.contains(&g.slot.y)));
         for image in self.images.values_mut() {
@@ -604,6 +650,8 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
             }
             return Some(*glyph);
         }
+        let blocked = Blocked::Glyph(key);
+        if self.blocked.contains(&blocked) { return None; }
         self.scratch.data.clear();
         self.scratch.color = false;
         if !rasterize(self.text, key, self.scratch) || self.scratch.width == 0 || self.scratch.height == 0 {
@@ -617,7 +665,10 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
             if self.glyphs.len() < MISS_LIMIT { self.glyphs.insert(key, None); }
             return None;
         }
-        let slot = self.allocate(w, h)?;
+        let Some(slot) = self.allocate(w, h) else {
+            if self.blocked.len() < BLOCKED_LIMIT { self.blocked.insert(blocked); }
+            return None;
+        };
         let bm = &*self.scratch;
         self.uploads.rects.push((slot, self.uploads.data.len()));
         if bm.color {

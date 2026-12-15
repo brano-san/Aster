@@ -1279,3 +1279,112 @@ fn public_size_fields_cannot_bypass_minimum_grid_dimensions() {
     t.feed(b"ok");
     assert_eq!(t.screen_text().trim(), "ok");
 }
+
+#[test]
+fn next_session_keeps_forced_clusters_and_progress_policy() {
+    let (mut original, _) = term(32, 4);
+    original.force_graphemes(true);
+    original.set_detect_progress(false);
+    original.feed("\x1b]9;4;1;70\x07👩\u{200d}".as_bytes());
+    let mut next = original.next_session(Options::default(), Arc::new(|_| {}), None);
+    assert_eq!(next.progress(), None);
+    next.feed("💻".as_bytes());
+    assert_eq!(next.cursor().col, 4);
+    for mut session in [next.blank_for_replay(next.size()), next] {
+        session.feed("\r\n👩\u{200d}".as_bytes());
+        session.feed("💻".as_bytes());
+        assert_eq!(session.cursor().col, 2);
+        session.feed(b" 45%");
+        assert_eq!(session.progress(), None);
+    }
+}
+
+#[test]
+fn partial_scroll_keeps_history_and_only_remaps_commands_reaching_the_region() {
+    let (mut t,_) = term(16,6);
+    t.feed(&b"\x1b]133;A\x07\x1b]133;C\x07past\x1b]133;D;1\x07\r\n".repeat(200));
+    t.feed(b"\x1b[2;5r\x1b[5;1H\n\n\n\n");
+    let before = t.marks.command_visits;
+    t.feed(b"\x1b[1;1H\x1b]133;C\x07new\x1b[4;1Hend\x1b]133;D;0\x07");
+    t.feed(b"\x1b[5;1H\n");
+    assert!(t.marks.command_visits - before <= 1);
+    assert_eq!(t.command_output(1).as_deref(),Some("past"));
+    assert!(t.command_output(201).unwrap().ends_with("end"));
+    t.feed(b"\n\n");
+    assert!(t.command_output(201).is_none());
+    assert_eq!(t.command_output(1).as_deref(),Some("past"));
+}
+
+#[test]
+fn collected_anchors_follow_partial_scroll_resize_and_history_expiry() {
+    let mut t = Terminal::new(Size::new(10,4), Options { scrollback: 3, ..Default::default() }, Arc::new(|_| {}));
+    t.marks.anchor_match(8,2);
+    t.marks.anchor_match(9,3);
+    t.feed(b"\x1b[2;4r\x1b[4;1H\n");
+    assert_eq!(t.marks.match_row(8),Some(1));
+    t.marks.remove_match(8);
+    t.resize(Size::new(12,4));
+    assert_eq!(t.marks.match_row(9),Some(2));
+    t.feed(b"\x1b[r\x1b[4;1H\n\n\n\n\n");
+    assert_eq!(t.marks.match_row(9),Some(-3));
+    t.feed(b"\n");
+    assert_eq!(t.marks.match_row(9),None);
+}
+
+#[test]
+fn height_only_resize_moves_history_and_clips_below_the_cursor_without_reflow() {
+    for history in [0,2,100] {
+        let mut t = Terminal::new(Size::new(10,4), Options { scrollback: history, ..Default::default() }, Arc::new(|_| {}));
+        t.feed(b"0\r\n1\r\n2\r\n3\r\n4\r\n\x1b]133;C\x07five\x1b]133;D;1\x07");
+        let before = t.marks.command_visits;
+        t.marks.anchor_match(8,3);
+        t.resize(Size::new(10,2));
+        assert_eq!(t.marks.match_row(8),Some(1));
+        assert_eq!(t.command_output(1).as_deref(),Some("five"));
+        t.resize(Size::new(10,4));
+        assert_eq!(t.marks.match_row(8),Some(if history == 0 { 1 } else { 3 }));
+        assert_eq!(t.marks.command_visits,before);
+        t.feed(b"\x1b[H");
+        t.resize(Size::new(10,1));
+        assert_eq!(t.marks.match_row(8),None);
+        assert!(t.command_output(1).is_none());
+    }
+}
+
+#[test]
+fn reflow_preserves_coincident_anchors_on_wide_and_combining_cells() {
+    let (mut t,_) = term(12,4);
+    t.feed("\x1b]133;A\x07\x1b]133;C\x07界e\u{301}abcd\x1b]133;D;0\x07".as_bytes());
+    t.marks.anchor_match(5,0);
+    t.marks.anchor_match(6,0);
+    for cols in [5,3,12] {
+        t.resize(Size::new(cols,4));
+        assert_eq!(t.command_output(1).as_deref(),Some("界e\u{301}abcd"));
+        assert_eq!(t.marks.match_row(5),t.marks.match_row(6));
+        assert!(t.marks.match_row(5).is_some());
+    }
+}
+
+#[test]
+fn unchanged_cwd_is_reported_without_replacing_the_path() {
+    let mut t = Terminal::new(Size::new(8,3), Default::default(), std::sync::Arc::new(|_| {}));
+    t.set_cwd(Some("/work".into()));
+    let generation = t.context_generation();
+    let ptr = t.cwd().unwrap().as_ptr();
+    assert_eq!(t.reported_cwd(),None);
+    t.feed(b"\x1b]7;file:///work\x07");
+    assert_eq!(t.reported_cwd(),Some("/work"));
+    assert_eq!(t.cwd().unwrap().as_ptr(),ptr);
+    assert_eq!(t.context_generation(),generation);
+    t.feed(b"\x1b]7;file://host/work\x07");
+    assert_eq!(t.cwd_host(),"host");
+    assert_eq!(t.context_generation(),generation+1);
+    assert_eq!(t.cwd().unwrap().as_ptr(),ptr);
+    t.feed(b"\x1b]7;file://host/C:/a%20b/%ff%zz\x07");
+    assert_eq!(t.cwd(),Some("C:\\a b\\\u{fffd}%zz"));
+    t.feed(b"\x1b]9;9;\"/new\"\x07");
+    assert_eq!(t.cwd_host(),"");
+    assert_eq!(t.cwd(),Some("/new"));
+    t.feed(b"\x1b]1337;CurrentDir=/other\x07");
+    assert_eq!(t.cwd(),Some("/other"));
+}

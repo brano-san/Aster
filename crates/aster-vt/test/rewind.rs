@@ -39,3 +39,50 @@ fn a_small_screen_keeps_at_most_fifty_distinct_frames() {
     }
     assert_eq!(t.rewind.frames.len(), 50);
 }
+
+#[test]
+fn cursor_only_frames_share_pixels_and_preserve_distinct_cursor_positions() {
+    let mut t = Terminal::new(Size::new(160,50), Options::default(), Arc::new(|_| {}));
+    t.feed("\x1b[?1049he\u{301}".as_bytes());
+    let start = t.rewind_oldest().unwrap();
+    let first = t.rewind.bytes;
+    for col in 3..=51 {
+        t.feed(format!("\x1b[{col}G").as_bytes());
+        t.sample_rewind(start + INTERVAL * (col-2));
+    }
+    assert_eq!(t.rewind.frames.len(),50);
+    assert_eq!(t.rewind.bytes, first + 49 * size_of::<(Instant, Image)>());
+    assert!(t.rewind.bytes < first * 2);
+    assert_eq!(t.rewind_frame(None,-1).unwrap().1.cursor().col,49);
+    t.feed(b"Z");
+    t.sample_rewind(start + INTERVAL * 50);
+    assert_eq!(t.rewind.frames.len(),50);
+    assert!(t.rewind_frame(None,0).unwrap().1.screen_text().contains('Z'));
+    assert!(!t.rewind_frame(None,-1).unwrap().1.screen_text().contains('Z'));
+    assert!(t.rewind.bytes > first * 2);
+}
+
+#[test]
+fn palette_combining_private_and_resize_preserve_rewind_isolation() {
+    let mut t = Terminal::new(Size::new(8,3), Default::default(), Arc::new(|_| {}));
+    t.feed("\x1b[?1049he\u{301}".as_bytes());
+    let start = t.rewind_oldest().unwrap();
+    t.feed(b"\x1b]4;1;#123456\x07");
+    t.sample_rewind(start + INTERVAL);
+    assert_eq!(t.rewind.frames.len(),2);
+    assert!(Arc::ptr_eq(&t.rewind.frames[0].1.grid,&t.rewind.frames[1].1.grid));
+    assert_ne!(t.rewind.frames[0].1.colors,t.rewind.frames[1].1.colors);
+    t.feed("\re\u{300}".as_bytes());
+    t.sample_rewind(start + INTERVAL * 2);
+    assert_eq!(t.rewind.frames.len(),3);
+    assert!(!Arc::ptr_eq(&t.rewind.frames[1].1.grid,&t.rewind.frames[2].1.grid));
+    t.feed(b"\x1b[2G");
+    t.term.grid_mut()[Point::new(Line(0),Column(0))].flags.insert(crate::protected_output::PRIVATE);
+    t.sample_rewind(start + INTERVAL * 3);
+    assert_eq!(t.rewind.frames.len(),3);
+    t.term.grid_mut()[Point::new(Line(0),Column(0))].flags.remove(crate::protected_output::PRIVATE);
+    t.resize(Size::new(10,4));
+    t.feed(b"z");
+    t.sample_rewind(start + INTERVAL * 4);
+    assert_eq!(t.rewind.frames.back().unwrap().1.size,Size::new(10,4));
+}

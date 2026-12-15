@@ -31,3 +31,45 @@ fn changed_chrome_or_geometry_requests_a_full_presentation() {
     list.instances[1].color = 10;
     assert!(frames.changes(&list,(100,100)).is_empty());
 }
+
+#[test]
+fn unchanged_ranges_do_not_copy_the_previous_frame_again() {
+    let mut list = DrawList::default();
+    let mut frames = Frames::default();
+    for x in 0..19200 { list.rect(Rect::new((x % 120) as f32,0.0,1.0,1.0),Color::rgb(7)); }
+    list.terminals.push(0..9600);
+    list.terminals.push(9600..19200);
+    frames.changes(&list,(120,400));
+    assert_eq!(frames.copied, 19200);
+    list.instances[10200].color = 11;
+    frames.changes(&list,(120,400));
+    assert_eq!(frames.copied,1);
+    assert_eq!(frames.previous,list.instances);
+    frames.changes(&list,(120,400));
+    assert_eq!(frames.copied,0);
+    list.terminals[0].end -= 1;
+    list.instances[9599].color = 5;
+    assert!(frames.changes(&list,(120,400)).is_empty());
+    assert_eq!(frames.previous,list.instances);
+}
+
+#[test]
+fn reduced_frame_load_releases_both_large_buffers_after_a_grace_period() {
+    let mut list = DrawList::default();
+    let mut frames = Frames::default();
+    let draw = |list: &mut DrawList, frames: &mut Frames, n: usize| {
+        list.reset(Color::default());
+        list.instances.resize(n, crate::render::Instance::default());
+        list.terminals.push(0..n);
+        frames.changes(list,(100,100));
+    };
+    draw(&mut list,&mut frames,262144);
+    for _ in 0..4 {
+        draw(&mut list,&mut frames,4096);
+        draw(&mut list,&mut frames,262144);
+    }
+    let bytes = |list: &DrawList, frames: &Frames| (list.instances.capacity() + frames.previous.capacity()) * std::mem::size_of::<Instance>();
+    assert_eq!(bytes(&list,&frames), 32*1024*1024);
+    for _ in 0..300 { draw(&mut list,&mut frames,4096); }
+    assert!(bytes(&list,&frames) <= 2*1024*1024, "{}", bytes(&list,&frames));
+}

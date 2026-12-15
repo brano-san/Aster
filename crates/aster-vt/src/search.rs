@@ -1,3 +1,4 @@
+use crate::search_history::{Group,History};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::term::cell::{Flags, LineLength};
@@ -73,6 +74,8 @@ fn next_generation() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 #[cfg(test)]
+std::thread_local!(static SCAN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+#[cfg(test)]
 std::thread_local!(static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 pub struct Search {
     pub(crate) command: Option<u64>,
@@ -82,9 +85,10 @@ pub struct Search {
     regex: RegexSearch,
     pub(crate) scrolled: i64,
     pub(crate) generation: u64,
-    history: Vec<Span>,
-    screen: Vec<Span>,
+    pub(crate) history: History,
+    pub(crate) screen: Vec<Span>,
     indexed_top: Option<i64>,
+    literal_overlap: Option<usize>,
     overview_rows: Option<Vec<usize>>,
     current: Option<Span>,
     pub(crate) dirty: bool,
@@ -108,7 +112,13 @@ pub(crate) fn push_row_text<T>(term: &Term<T>, line: i32, out: &mut String) {
 
 impl Search {
     pub fn new(regex: RegexSearch) -> Self {
-        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: next_generation(), scrolled: 0, history: Vec::new(), screen: Vec::new(), indexed_top: None, overview_rows: None, current: None, dirty: true }
+        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: next_generation(), scrolled: 0, history: History::default(), screen: Vec::new(), indexed_top: None, literal_overlap: None, overview_rows: None, current: None, dirty: true }
+    }
+
+    pub(crate) fn for_query(regex: RegexSearch, query: &str, options: SearchOptions) -> Self {
+        let mut search = Self::new(regex);
+        search.literal_overlap = crate::search_literal::overlap(query,options);
+        search
     }
 
     pub(crate) fn reset_index(&mut self) {
@@ -133,7 +143,7 @@ impl Search {
         if self.scope != scope {
             self.scope = scope;
             let inside = |hit: &Span| scope.is_some_and(|s| hit.start >= s.start && hit.end <= s.end);
-            self.history.retain(inside);
+            if let Some(bounds) = scope { self.history.trim(bounds.start,bounds.end); } else { self.history.clear(); }
             self.screen.retain(inside);
             self.preview.retain(inside);
             self.current = self.current.filter(inside);
@@ -141,23 +151,52 @@ impl Search {
         }
     }
 
-    fn scan<T>(&mut self, term: &Term<T>, from: i32, to: i32) -> Vec<Span> {
-        if from > to {
-            return Vec::new();
+    fn literal_start<T>(&self, term: &Term<T>, first: i32, oldest: i64) -> Option<Point> {
+        let overlap = self.literal_overlap?;
+        if self.command.is_some() || self.indexed_top.is_none() { return None; }
+        if first <= term.topmost_line().0 || !term.grid()[Line(first-1)][term.last_column()].flags.contains(Flags::WRAPLINE) { return None; }
+        let history = Group::History(&self.history);
+        let dropped = history.partition_point(|s| s.start.0 < oldest);
+        if dropped > 0 && history.get(dropped-1)?.end.0 >= oldest { return None; }
+        let last = history.len().checked_sub(1).and_then(|i| history.get(i)).map(|span| span.end);
+        let mut start = Point::new(Line(first),Column(0));
+        for _ in 0..overlap {
+            let mut prev = start;
+            if prev.column.0 == 0 {
+                if prev.line <= term.topmost_line() { break; }
+                prev.line.0 -= 1;
+                prev.column = term.last_column();
+                if !term.grid()[prev].flags.contains(Flags::WRAPLINE) { break; }
+            } else { prev.column.0 -= 1; }
+            if last == Some((self.scrolled + i64::from(prev.line.0),prev.column.0)) { break; }
+            let cell = &term.grid()[prev];
+            if !cell.c.is_ascii() || cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { return None; }
+            start = prev;
         }
-        let mut start = Point::new(Line(from), Column(0));
+        Some(start)
+    }
+
+    fn scan<T>(&mut self, term: &Term<T>, mut start: Point, to: i32) {
+        let from = start.line.0;
+        self.screen.clear();
+        if from > to { return; }
+        #[cfg(test)]
+        SCAN_ROWS.with(|n| n.set((to - from + 1) as usize));
         let mut end = Point::new(Line(to), term.last_column());
         if self.command.is_some() {
-            let Some(scope) = self.scope else { return Vec::new() };
+            let Some(scope) = self.scope else { return };
             start = start.max(Point::new(Line(self.line_of(scope.start.0)), Column(scope.start.1)));
             end = end.min(Point::new(Line(self.line_of(scope.end.0)), Column(scope.end.1)));
-            if end < start { return Vec::new(); }
+            if end < start { return; }
         }
         let scrolled = self.scrolled;
-        RegexIter::new(start, end, Direction::Right, term, &mut self.regex)
-            .filter(|m| self.command.is_none() || (*m.start() >= start && *m.end() <= end))
-            .map(|m| Span { start: (m.start().line.0 as i64 + scrolled, m.start().column.0), end: (m.end().line.0 as i64 + scrolled, m.end().column.0) })
-            .collect()
+        for found in RegexIter::new(start, end, Direction::Right, term, &mut self.regex) {
+            if self.command.is_some() && (*found.start() < start || *found.end() > end) { continue; }
+            let point = |p: &Point| (i64::from(p.line.0) + scrolled,p.column.0);
+            let span = Span { start: point(found.start()), end: point(found.end()) };
+            if span.end.0 < scrolled { self.history.push(span,term.columns()); }
+            else { self.screen.push(span); }
+        }
     }
 
     pub fn refresh<T>(&mut self, term: &Term<T>) {
@@ -178,15 +217,15 @@ impl Search {
             }
         };
         let mut first = self.line_of(from);
-        while first > oldest_line && term.grid()[Line(first - 1)][term.last_column()].flags.contains(Flags::WRAPLINE) {
-            first -= 1;
-        }
+        let start = self.literal_start(term,first,topmost).unwrap_or_else(|| {
+            while first > oldest_line && term.grid()[Line(first - 1)][term.last_column()].flags.contains(Flags::WRAPLINE) {
+                first -= 1;
+            }
+            Point::new(Line(first), Column(0))
+        });
         let boundary = screen_top + i64::from(first);
-        self.history.retain(|s| s.start.0 >= topmost && s.end.0 < boundary);
-        let mut fresh = self.scan(term, first, term.bottommost_line().0);
-        let split = fresh.partition_point(|s| s.end.0 < screen_top);
-        self.screen = fresh.split_off(split);
-        if self.history.is_empty() { self.history = fresh; } else { self.history.extend(fresh); }
+        self.history.trim((topmost,0),(boundary-1,usize::MAX));
+        self.scan(term, start, term.bottommost_line().0);
         self.indexed_top = Some(screen_top);
         if let Some(c) = self.current {
             if self.position(c).is_none() {
@@ -195,18 +234,13 @@ impl Search {
         }
     }
 
-    pub(crate) fn add_chunk(&mut self, mut spans: Vec<Span>, end: i64, preview: bool, indexed_top: i64) {
+    pub(crate) fn add_chunk(&mut self, spans: Vec<Span>, end: i64, preview: bool, indexed_top: i64, cols: usize) {
         if preview {
             self.preview.extend(spans);
         } else {
             let at = spans.partition_point(|span| span.end.0 < indexed_top);
             self.screen.extend_from_slice(&spans[at..]);
-            if self.history.is_empty() {
-                spans.truncate(at);
-                self.history = spans;
-            } else {
-                self.history.extend_from_slice(&spans[..at]);
-            }
+            for &span in &spans[..at] { self.history.push(span,cols); }
             self.preview.retain(|span| span.end.0 > end);
         }
     }
@@ -218,21 +252,22 @@ impl Search {
         if self.current.is_some_and(|c| self.position(c).is_none()) { self.current = None; }
     }
 
-    fn groups(&self) -> [&[Span]; 3] {
-        [&self.history, &self.screen, &self.preview]
+    fn groups(&self) -> [Group<'_>; 3] {
+        [Group::History(&self.history), Group::Slice(&self.screen), Group::Slice(&self.preview)]
     }
 
     fn position(&self, current: Span) -> Option<usize> {
         let mut offset = 0;
         for group in self.groups() {
-            if let Ok(index) = group.binary_search(&current) { return Some(offset + index); }
+            let index = group.partition_point(|s| s < current);
+            if group.get(index) == Some(current) { return Some(offset + index); }
             offset += group.len();
         }
         None
     }
 
     fn all(&self) -> impl DoubleEndedIterator<Item = Span> + '_ {
-        self.history.iter().chain(self.screen.iter()).chain(self.preview.iter()).copied()
+        self.groups().into_iter().flat_map(|group| group.iter_from(0))
     }
 
     pub fn status(&self) -> SearchStatus {
@@ -252,10 +287,10 @@ impl Search {
             (None, _) => newest(),
             (Some(c), true) => self.groups().into_iter().rev().find_map(|group| {
                 let at = group.partition_point(|s| s.start < c.start);
-                at.checked_sub(1).map(|i| group[i])
+                at.checked_sub(1).and_then(|i| group.get(i))
             }).or_else(newest),
             (Some(c), false) => self.groups().into_iter().find_map(|group| {
-                group.get(group.partition_point(|s| s.start <= c.start)).copied()
+                group.get(group.partition_point(|s| s.start <= c.start))
             }).or_else(|| self.all().next()),
         }?;
         self.current = Some(next);
@@ -268,7 +303,7 @@ impl Search {
         let mut out = Vec::new();
         for s in self.groups().into_iter().flat_map(|group| {
             let first = group.partition_point(|s| s.end.0 < top);
-            group[first..].iter().take_while(|s| s.start.0 <= bottom).copied()
+            group.iter_from(first).take_while(|s| s.start.0 <= bottom)
         }) {
             #[cfg(test)]
             VISITS.with(|n| n.set(n.get() + 1));
@@ -309,13 +344,13 @@ impl Search {
 
     pub(crate) fn select_nearest(&mut self, row: usize, history: usize) -> bool {
         let absolute = self.scrolled - history as i64 + row as i64;
-        self.current = [&self.history[..], &self.screen[..], &self.preview[..]].into_iter().flat_map(|spans| {
+        self.current = self.groups().into_iter().flat_map(|spans| {
             let at = spans.partition_point(|span| span.start.0 < absolute);
             [at.checked_sub(1).and_then(|prev| spans.get(prev)), spans.get(at)].into_iter().flatten()
         }).min_by_key(|span| {
             let distance = if absolute < span.start.0 { span.start.0 - absolute } else { (absolute - span.end.0).max(0) };
             (distance, span.start)
-        }).copied();
+        });
         self.current.is_some()
     }
 

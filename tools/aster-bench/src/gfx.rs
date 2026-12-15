@@ -31,6 +31,9 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("gfx/atlas_pack", atlas),
         Bench::new("gfx/draw_list", draw),
         Bench::new("gfx/glyph_cache", glyphs),
+        Bench::new("gfx/damage", damage),
+        Bench::new("gfx/atlas_blocked", atlas_blocked),
+        Bench::new("gfx/background", background),
     ]
 }
 
@@ -66,5 +69,53 @@ fn glyphs(scale: Scale) -> Work {
         for &(x, y, c) in black_box(&cells) { gfx.cell(x, y, c, style, Color::rgb(0xffffff)); }
         assert_eq!(gfx.dl.instances.len(), cells.len());
         black_box(&gfx.dl.instances);
+    })
+}
+
+fn damage(scale: Scale) -> Work {
+    let count = scale.pick(19_200, 80);
+    let mut list = DrawList::default();
+    let mut frames = aster_gfx::damage::Frames::default();
+    for i in 0..count {
+        list.rect(Rect::new((i % 240 * 8) as f32, (i / 240 * 16) as f32, 8.0, 16.0), Color::rgb(0x102030));
+    }
+    list.terminals.push(0..count);
+    frames.changes(&list, (1920,1280));
+    Work::new(move || {
+        list.instances[count/2].color ^= 1;
+        black_box(frames.changes(&list,(1920,1280)))
+    })
+}
+
+fn atlas_blocked(scale: Scale) -> Work {
+    let mut gfx = Gfx::new(Mono, 512);
+    let style = FontStyle::new(FontFamily::Mono, 16.0, false);
+    let rect = Rect::new(0.0,0.0,10.0,10.0);
+    let pinned = vec![255;511*511*4];
+    let data = vec![255; 256*256*4];
+    Work::new(move || {
+        gfx.begin(Color::default());
+        gfx.streamed_image(10,[511,511],&pinned,rect,[0.0,0.0,1.0,1.0]);
+        assert_eq!(gfx.dl.instances.len(),1);
+        for _ in 0..scale.pick(2000, 8) {
+            gfx.cell(0.0, 12.0, 'a', style, Color::default());
+            gfx.streamed_image(11, [256,256], &data, rect, [0.0,0.0,1.0,1.0]);
+        }
+        assert_eq!(gfx.dl.instances.len(), 1);
+    })
+}
+
+fn background(scale: Scale) -> Work {
+    let mut gfx = Gfx::new(Mono, 4096);
+    let side = scale.pick(1024, 16);
+    let data = vec![255; side * side * 4];
+    let mut revision = 0;
+    Work::new(move || {
+        gfx.reset_atlas();
+        gfx.begin(Color::default());
+        revision += 1;
+        gfx.set_background_image(Some((revision, [side as u32; 2], black_box(&data))));
+        gfx.prepare_background_image();
+        assert_eq!(gfx.uploads.data.len(), data.len());
     })
 }

@@ -80,7 +80,15 @@ impl Monitor {
             let mut active = BTreeMap::new();
             for hit in hits.into_iter().take(LIMIT) {
                 let key = (hit.rule.clone(), hit.start);
-                let id = self.last.remove(&key).unwrap_or_else(|| {
+                let id = if let Some(id) = self.last.remove(&key) {
+                    if let Some(first) = self.entries.front().filter(|_| hit.collect) {
+                        let base = first.id;
+                        if let Ok(index) = self.entries.binary_search_by_key(&id.wrapping_sub(base), |e| e.id.wrapping_sub(base)) {
+                            self.entries[index].text = text.clone();
+                        }
+                    }
+                    id
+                } else {
                     self.next = self.next.wrapping_add(1);
                     if hit.notify { self.pending.insert(hit.rule, text.clone()); }
                     if hit.collect {
@@ -93,10 +101,7 @@ impl Monitor {
                         self.entries.push_back(MatchedLine { id: self.next, text: text.clone(), time: SystemTime::now(), alt });
                     }
                     self.next
-                });
-                if hit.collect {
-                    if let Some(entry) = self.entries.iter_mut().rev().take_while(|entry| entry.id >= id).find(|entry| entry.id == id) { entry.text = text.clone(); }
-                }
+                };
                 active.insert(key, id);
             }
             self.last = active;

@@ -51,3 +51,32 @@ fn plain_text_stops_only_at_escapes_that_may_start_graphics() {
     assert_eq!(plain_text_len(b"ab\x1b"), 2);
     assert_eq!(plain_text_len(b"ab\x1b]1337;File="), 2);
 }
+
+#[test]
+fn dropped_payload_releases_capacity_before_the_terminator() {
+    let mut s = Stream::default();
+    s.feed(b"\x1b_G", true, true, |_| panic!());
+    for _ in 0..LIMIT / 8192 { s.feed(&[b'a';8192], true, true, |_| panic!()); }
+    assert!(s.data.capacity() >= LIMIT);
+    s.feed(b"!", true, true, |_| panic!());
+    assert_eq!(s.data.capacity(), 0);
+    let mut tail = Vec::new();
+    s.feed(b"hidden\x1b\\visible", true, true, |part| match part {
+        Part::Text(text) => tail.extend_from_slice(text),
+        _ => panic!(),
+    });
+    assert_eq!(tail, b"visible");
+}
+
+#[test]
+fn disabling_images_discards_unfinished_data_until_the_split_terminator() {
+    let mut t = crate::Terminal::new(crate::Size::new(20,3), Default::default(), std::sync::Arc::new(|_| {}));
+    t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=42;AQ");
+    t.configure_images(false,0);
+    assert_eq!(t.graphics_stream.data.capacity(), 0);
+    t.configure_images(true,1);
+    t.feed(b"ID\x1b");
+    t.feed(b"\\visible");
+    assert_eq!(t.image_memory(), 0);
+    assert_eq!(t.screen_text().trim(), "visible");
+}

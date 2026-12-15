@@ -212,8 +212,9 @@ pub(crate) fn decode_hex(hex: &str) -> Option<String> {
     String::from_utf8(command).ok()
 }
 
-fn percent_decode(s: &str) -> String {
+fn percent_decode(s: &str) -> std::borrow::Cow<'_,str> {
     let bytes = s.as_bytes();
+    if !bytes.contains(&b'%') { return s.into(); }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -227,7 +228,7 @@ fn percent_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()).into()
 }
 
 const USER_VAR_LIMIT: usize = b"1337;SetUserVar=".len() + 128 + 1 + 5464;
@@ -244,7 +245,7 @@ pub(crate) fn user_var(payload: &[u8]) -> Option<(&str, String)> {
     Some((name, String::from_utf8(bytes).ok()?))
 }
 
-pub fn cwd(payload: &[u8]) -> Option<String> {
+pub fn cwd(payload: &[u8]) -> Option<std::borrow::Cow<'_,str>> {
     let text = std::str::from_utf8(payload).ok()?;
     let path = if let Some(uri) = text.strip_prefix("7;") {
         let rest = uri.strip_prefix("file://")?;
@@ -252,14 +253,14 @@ pub fn cwd(payload: &[u8]) -> Option<String> {
         let path = percent_decode(path);
         let drive = path.as_bytes();
         if drive.len() >= 3 && drive[0] == b'/' && drive[2] == b':' && drive[1].is_ascii_alphabetic() {
-            path[1..].replace('/', "\\")
+            path[1..].replace('/', "\\").into()
         } else {
             path
         }
     } else if let Some(p) = text.strip_prefix("9;9;") {
-        p.trim_matches('"').to_owned()
+        p.trim_matches('"').into()
     } else {
-        text.strip_prefix("1337;CurrentDir=")?.to_owned()
+        text.strip_prefix("1337;CurrentDir=")?.into()
     };
     (!path.is_empty()).then_some(path)
 }

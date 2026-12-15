@@ -29,3 +29,27 @@ fn oversized_wrapped_lines_are_skipped_and_matching_resumes() {
     t.feed(b"\r\nshort");
     assert_eq!(t.collected_lines().next().unwrap().text.as_ref(), "short");
 }
+
+#[test]
+fn revisiting_matches_across_id_wrap_skips_notifications_and_shares_text() {
+    let mut t = Terminal::new(Size::new(8,3), Options::default(), Arc::new(|_| {}));
+    t.watch_lines(Some(Arc::new(|text| text.match_indices(['a','b']).map(|(start,s)| Hit {
+        rule: s.into(), start, collect: s == "a", notify: s == "b"
+    }).collect())));
+    t.matched_lines.as_mut().unwrap().next = u64::MAX - 1;
+    t.feed(b"aba");
+    t.feed(b"!");
+    let entries: Vec<_> = t.collected_lines().collect();
+    let first = entries[0];
+    let second = entries[1];
+    assert_eq!((first.id,second.id),(u64::MAX,1));
+    assert_eq!(first.text.as_ref(),"aba!");
+    assert!(Arc::ptr_eq(&first.text,&second.text));
+    assert_eq!(entries.len(),2);
+    assert_eq!(t.take_match_notifications().len(),1);
+    for _ in 0..LIMIT { t.feed(b"\ra\r\n"); }
+    t.feed(b"aba");
+    t.feed(b"!");
+    assert_eq!(t.collected_lines().count(),LIMIT);
+    assert!(t.collected_lines().rev().take(2).all(|entry| entry.text.as_ref() == "aba!"));
+}

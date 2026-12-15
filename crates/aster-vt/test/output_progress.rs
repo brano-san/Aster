@@ -60,3 +60,14 @@ fn percentages_above_the_final_cursor_row_do_not_count() {
     t.feed(b"\r\n");
     assert_eq!(t.progress(), None);
 }
+
+#[test]
+fn wrapped_fraction_uses_at_most_forty_eight_bytes() {
+    for (digits,expected) in [(45,Some(8)),(46,None)] {
+        let mut t = Terminal::new(Size::new(8,3),Options::default(),Arc::new(|_| {}));
+        t.feed(format!("7.5{}%", "0".repeat(digits)).as_bytes());
+        assert_eq!(t.progress().map(|p| p.percent),expected);
+        t.feed(b"word");
+        assert_eq!(t.progress(),None);
+    }
+}

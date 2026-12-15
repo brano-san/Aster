@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{hash_map::RandomState, VecDeque};
 use std::hash::BuildHasher;
 use std::time::{Duration, Instant};
@@ -129,16 +130,21 @@ impl ProtectedOutput {
 
     pub fn pending(&self) -> Vec<u8> { self.committed.iter().chain(&self.pending).copied().collect() }
 
-    pub fn filter(&mut self, bytes: &[u8]) -> Vec<u8> { self.filter_at(bytes, Instant::now()) }
+    pub fn filter(&mut self, bytes: &[u8]) -> Vec<u8> { self.filter_chunk(bytes).into_owned() }
 
-    fn filter_at(&mut self, bytes: &[u8], now: Instant) -> Vec<u8> {
+    pub fn filter_chunk<'a>(&mut self, bytes: &'a [u8]) -> Cow<'a, [u8]> { self.filter_at(bytes, Instant::now()) }
+
+    fn filter_at<'a>(&mut self, bytes: &'a [u8], now: Instant) -> Cow<'a, [u8]> {
         self.patterns.retain(|p| p.expires > now);
         self.withheld = 0;
-        let mut clean = std::mem::take(&mut self.committed);
         if let Some(window) = self.window.take_if(|w| w.idle(now)) {
             if window.idle_limit(now) { self.patterns.clear(); }
             self.title_patterns.clear();
         }
+        if self.window.is_none() && self.patterns.is_empty() && self.pending.is_empty() && self.committed.is_empty() {
+            return Cow::Borrowed(bytes);
+        }
+        let mut clean = std::mem::take(&mut self.committed);
         for &byte in bytes {
             let symbol = self.symbols[byte as usize];
             let mut prefix = 0;
@@ -170,7 +176,11 @@ impl ProtectedOutput {
             clean.extend(self.pending.drain(..self.pending.len().saturating_sub(keep)));
             if matched > 0 { self.pending.clear(); clean.extend_from_slice(b"<secret>"); }
         }
-        clean
+        Cow::Owned(clean)
+    }
+
+    pub(crate) fn clean_line<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.patterns.is_empty() { Cow::Borrowed(text) } else { Cow::Owned(self.clean_text(text)) }
     }
 
     pub(crate) fn clean_text(&self, text: &str) -> String {

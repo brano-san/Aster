@@ -28,6 +28,26 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("vt/search_refined", |scale| search(scale, "issue 00", true)),
         Bench::new("vt/search_many", |scale| search(scale, "worker", false)),
         Bench::new("vt/mask_secrets", mask),
+        Bench::new("vt/protected_idle", |s| protected_idle(s, false)),
+        Bench::new("vt/protected_idle_archive", |s| protected_idle(s, true)),
+        Bench::new("vt/search_stream", search_stream),
+        Bench::new("vt/search_mixed", search_mixed),
+        Bench::new("vt/search_pending", search_pending),
+        Bench::new("vt/search_long_tail", search_long_tail),
+        Bench::new("vt/scroll_region", scroll_region),
+        Bench::new("vt/height_resize", height_resize),
+        Bench::new("vt/width_resize", width_resize),
+        Bench::new("vt/match_scroll", |s| matched(s, true)),
+        Bench::new("vt/match_revisit", |s| matched(s, false)),
+        Bench::new("vt/image_overwrite", image_overwrite),
+        Bench::new("vt/stream_boundaries", stream_boundaries),
+        Bench::new("vt/archive_feed", archive_feed),
+        Bench::new("vt/animated_tiles", animated_tiles),
+        Bench::new("vt/decode_rgba", decode_rgba),
+        Bench::new("vt/compose", compose),
+        Bench::new("vt/rewind_cursor", rewind_cursor),
+        feed("vt/progress_percent", "50% ", 0),
+        feed("vt/report_cwd", "\x1b]7;file://host/src/worker/project/build/release\x07", 0),
     ]
 }
 
@@ -144,5 +164,190 @@ fn mask(scale: Scale) -> Work {
             count += black_box(patterns.spans(&text, &mut pem)).len();
         }
         assert_eq!(count, lines / 10);
+    })
+}
+
+fn protected_idle(scale: Scale, archive: bool) -> Work {
+    let mut term = terminal(120, 40, 100);
+    if archive { term.archive_limit(8); }
+    term.protect_input(b"private-input");
+    term.feed(b"private-input\r\n\x1b]133;A\x07\x1b]133;C\x07");
+    let bytes = "worker finished processing the current record\r\n".repeat(scale.pick(8192, 64));
+    let len = bytes.len();
+    Work::new(move || {
+        for chunk in bytes.as_bytes().chunks(8192) {
+            assert_eq!(term.feed_session_output(black_box(chunk)).as_ref(), chunk);
+        }
+    }).throughput(len)
+}
+
+fn search_stream(scale: Scale) -> Work {
+    let lines = scale.pick(25_000, 32);
+    let mut t = terminal(80, 24, lines);
+    let row = "a ".repeat(40) + "\r\n";
+    t.feed(row.repeat(lines + 24).as_bytes());
+    t.set_search("a", SearchOptions::default()).unwrap();
+    let expected = t.search_status().unwrap().count;
+    Work::new(move || {
+        t.feed(row.as_bytes());
+        assert_eq!(t.search_status().unwrap().count, expected);
+        black_box(t.visible_matches());
+    })
+}
+
+fn search_mixed(scale: Scale) -> Work {
+    let lines = scale.pick(100_000, 160);
+    let mut t = terminal(64, 24, lines);
+    t.feed("task ready\r\n".repeat(lines).as_bytes());
+    t.feed("界".as_bytes());
+    Work::prepared(FairMutex::new(t), |term| term.lock().clear_search(),
+        move |term| assert_eq!(index(term, black_box("ready")), lines))
+}
+
+fn search_long_tail(scale: Scale) -> Work {
+    let len = scale.pick(2_000_000, 8000);
+    let mut t = terminal(80, 24, 25_000);
+    t.feed(&vec![b'a';len]);
+    t.set_search("xyz",SearchOptions::default()).unwrap();
+    let chunk = vec![b'a';scale.pick(8192,80)];
+    Work::new(move || {
+        t.feed(black_box(&chunk));
+        assert_eq!(t.search_status().unwrap().count,0);
+    })
+}
+
+fn search_pending(scale: Scale) -> Work {
+    let mut t = terminal(128, 24, 25_000);
+    t.feed(&vec![b'a'; scale.pick(2 * 1024 * 1024, 4096)]);
+    Work::prepared(FairMutex::new(t), |term| term.lock().clear_search(),
+        move |term| assert_eq!(index(term, black_box("xyz")), 0))
+}
+
+fn marked(scale: Scale, cols: usize) -> Terminal {
+    let mut t = terminal(cols, 60, 25_000);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07done\x1b]133;D;0\x07\r\n".repeat(scale.pick(5000, 40)).as_slice());
+    t
+}
+
+fn scroll_region(scale: Scale) -> Work {
+    let mut t = marked(scale, 80);
+    t.feed(b"\x1b[2;23r\x1b[23;1H");
+    Work::new(move || { t.feed(b"\n"); black_box(&t); })
+}
+
+fn height_resize(scale: Scale) -> Work {
+    let mut t = marked(scale, 200);
+    Work::new(move || {
+        t.resize(Size::new(200, 61));
+        t.resize(Size::new(200, 60));
+        black_box(&t);
+    })
+}
+
+fn matched(scale: Scale, scroll: bool) -> Work {
+    let mut t = terminal(120, 24, 25_000);
+    let rule: Arc<str> = "match".into();
+    t.watch_lines(Some(Arc::new(move |text| text.match_indices('a').map(|(start,_)| aster_vt::matched_lines::Hit {
+        rule: rule.clone(), start, collect: true, notify: false
+    }).collect())));
+    let count = scale.pick(1000, 12);
+    t.feed(&vec![b'a'; count]);
+    if scroll { t.feed(b"\r\n"); }
+    let bytes = if scroll { b"\n".repeat(256) } else { b"b\x08".to_vec() };
+    Work::prepared(t, move |t| {
+        if scroll && t.history() >= 20_000 { t.feed(&vec![b'a'; count]); t.feed(b"\r\n"); }
+    }, move |t| {
+        t.feed(black_box(&bytes));
+        black_box(t.collected_lines().next_back());
+    })
+}
+
+fn image_overwrite(scale: Scale) -> Work {
+    let mut t = terminal(120, 40, 1024);
+    t.feed(b"\x1b_Ga=t,f=24,s=1,v=1,i=1;AQID\x1b\\");
+    for id in 1..=scale.pick(256, 4) {
+        t.feed(format!("\x1b_Ga=p,i=1,p={id},C=1\x1b\\").as_bytes());
+    }
+    let bytes = b"\x1b[H".iter().copied().chain(vec![b'x'; 120 * 39]).collect::<Vec<_>>();
+    let len = bytes.len();
+    Work::new(move || { t.feed(black_box(&bytes)); black_box(&t); }).throughput(len)
+}
+
+fn stream_boundaries(scale: Scale) -> Work {
+    let shared = FairMutex::new(terminal(80, 24, 0));
+    let mut data = vec![7; scale.pick(8188, 24)];
+    data.extend_from_slice(b"\x1b[0m");
+    let len = data.len();
+    Work::new(move || Terminal::feed_shared(&shared, black_box(&data), |clean, _| { black_box(clean); })).throughput(len)
+}
+
+fn archive_feed(scale: Scale) -> Work {
+    let mut term = terminal(80, 24, 100);
+    term.archive_limit(8);
+    let shared = FairMutex::new(term);
+    let bytes = b"abc 0123456789 worker finished successfully\r\n".repeat(scale.pick(8192, 32));
+    let len = bytes.len();
+    Work::new(move || {
+        for chunk in bytes.chunks(8192) { Terminal::feed_shared(&shared, black_box(chunk), |_, _| {}); }
+    }).throughput(len)
+}
+
+fn animated_tiles(scale: Scale) -> Work {
+    let mut t = terminal(120, 40, 0);
+    t.feed(b"\x1b_Ga=T,U=1,f=24,s=1,v=1,i=42,c=1,r=1;AQID\x1b\\\x1b_Ga=f,f=24,s=1,v=1,i=42,z=30;BwgJ\x1b\\\x1b_Ga=a,i=42,r=1,z=30,s=3\x1b\\");
+    t.feed(b"\x1b[38;2;0;0;42m");
+    let count = scale.pick(4800, 24);
+    t.feed("\u{10eeee}\u{305}\u{305}".repeat(count).as_bytes());
+    let mut now = std::time::Instant::now();
+    Work::new(move || {
+        now += std::time::Duration::from_millis(32);
+        black_box(t.animate_images(now));
+        assert_eq!(t.visible_images().inspect(|image| { black_box(image); }).count(), count);
+    })
+}
+
+fn raw_image(side: usize) -> String {
+    format!("\x1b_Ga=T,f=32,s={side},v={side},C=1,i=8;{}\x1b\\", "AQID".repeat(side * side * 4 / 3))
+}
+
+fn decode_rgba(scale: Scale) -> Work {
+    let mut t = terminal(80, 24, 0);
+    let data = raw_image(scale.pick(768, 6));
+    Work::new(move || {
+        t.feed(black_box(data.as_bytes()));
+        assert!(t.image_memory() > 0);
+    })
+}
+
+fn compose(scale: Scale) -> Work {
+    let mut t = terminal(80, 24, 0);
+    t.feed(raw_image(scale.pick(1536, 24)).as_bytes());
+    t.feed(b"\x1b_Ga=f,f=24,s=1,v=1,i=8;AQID\x1b\\");
+    Work::new(move || {
+        t.feed(black_box(b"\x1b_Ga=c,c=1,r=2,i=8,w=16,h=16\x1b\\"));
+        black_box(&t);
+    })
+}
+
+fn rewind_cursor(scale: Scale) -> Work {
+    let mut t = terminal(scale.pick(160, 12), scale.pick(50, 4), 0);
+    t.feed(b"\x1b[?1049hframe");
+    let mut now = std::time::Instant::now();
+    let mut odd = false;
+    Work::new(move || {
+        odd = !odd;
+        t.feed(if odd { b"\x1b[2G" } else { b"\x1b[3G" });
+        now += std::time::Duration::from_millis(251);
+        t.sample_rewind(now);
+        black_box(&t);
+    })
+}
+
+fn width_resize(scale: Scale) -> Work {
+    let mut t = marked(scale, 80);
+    Work::new(move || {
+        t.resize(Size::new(72, 60));
+        t.resize(Size::new(80, 60));
+        black_box(&t);
     })
 }

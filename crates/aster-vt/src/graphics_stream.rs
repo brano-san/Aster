@@ -20,16 +20,25 @@ pub(crate) struct Stream {
 impl Stream {
     pub(crate) fn finish_replay(&mut self) {
         self.prefix.clear();
+        self.discard_payload();
+        self.replaying = false;
+    }
+
+    pub(crate) fn discard_payload(&mut self) {
         if self.image.is_some() {
             self.dropped = true;
             self.data = Vec::new();
         }
-        self.replaying = false;
     }
 
     pub(crate) fn next_image_boundary(&self, bytes: &[u8]) -> usize {
-        if self.image.is_none() && self.prefix.is_empty() && !bytes.contains(&ESC) { return bytes.len(); }
-        bytes.iter().enumerate().find(|&(i, &b)| b == 7 || b == b'\\' && (i == 0 && self.escaped || i > 0 && bytes[i - 1] == ESC)).map_or(bytes.len(), |(i, _)| i + 1)
+        let start = if self.image.is_none() && self.prefix.is_empty() { plain_text_len(bytes) } else { 0 };
+        let mut escaped = self.escaped;
+        for (i,&byte) in bytes[start..].iter().enumerate() {
+            if byte == 7 || escaped && byte == b'\\' { return start + i + 1; }
+            escaped = byte == ESC;
+        }
+        bytes.len()
     }
 
     pub(crate) fn osc_prefix(&self) -> u8 {
@@ -53,7 +62,7 @@ impl Stream {
             if let Some(kind) = self.image {
                 let end = bytes.iter().position(|&b| b == ESC || b == 24 || b == 26 || (kind == Kind::Inline && b == 7) || self.escaped).unwrap_or(bytes.len());
                 if end > 0 {
-                    if self.data.len().saturating_add(end) > LIMIT || !enabled { self.dropped = true; self.data.clear(); }
+                    if self.data.len().saturating_add(end) > LIMIT || !enabled { self.discard_payload(); }
                     if !self.dropped { self.data.extend_from_slice(&bytes[..end]); }
                     bytes = &bytes[end..];
                     continue;

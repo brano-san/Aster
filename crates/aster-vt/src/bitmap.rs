@@ -83,7 +83,7 @@ fn atlas_size(size: [u32; 2], edge: u32) -> [u32; 2] {
     size.map(|n| ((u64::from(n) * u64::from(edge) + u64::from(largest / 2)) / u64::from(largest)).max(1) as u32)
 }
 
-fn bitmap(source_size: [u32; 2], decoded: [u32; 2], pixels: &[u8], format: Pixels, edge: u32, cancel: &AtomicBool) -> Result<Bitmap, Box<dyn Error>> {
+fn bitmap(source_size: [u32; 2], decoded: [u32; 2], mut pixels: Vec<u8>, format: Pixels, edge: u32, cancel: &AtomicBool) -> Result<Bitmap, Box<dyn Error>> {
     checked_size(decoded)?;
     let [w, h] = decoded.map(|n| n as usize);
     let stride = format.channels();
@@ -92,6 +92,17 @@ fn bitmap(source_size: [u32; 2], decoded: [u32; 2], pixels: &[u8], format: Pixel
     }
     let size = atlas_size(source_size, edge);
     let [width, height] = size.map(|n| n as usize);
+    if size == decoded && matches!(format,Pixels::Rgba) {
+        for row in pixels.chunks_exact_mut(w * stride) {
+            check(cancel)?;
+            for pixel in row.chunks_exact_mut(4) {
+                let rgba = format.rgba(pixel);
+                pixel.copy_from_slice(&rgba);
+            }
+        }
+        pixels.shrink_to_fit();
+        return Ok(Bitmap { source_size, size, rgba: pixels });
+    }
     let mut rgba = Vec::with_capacity(width * height * 4);
     if size == decoded {
         for row in pixels.chunks_exact(w * stride) {
@@ -143,7 +154,8 @@ pub(crate) fn png_with_cancel(reader: impl Read, edge: u32, cancel: &AtomicBool)
         png::ColorType::Indexed => return Err("unexpanded PNG palette".into()),
     };
     let size = [frame.width, frame.height];
-    bitmap(size, size, &data[..frame.buffer_size()], format, edge, cancel)
+    data.truncate(frame.buffer_size());
+    bitmap(size, size, data, format, edge, cancel)
 }
 
 fn jpeg_precision(reader: &mut (impl Read + Seek)) -> io::Result<u8> {
@@ -201,7 +213,7 @@ fn jpeg(reader: impl Read + Seek, edge: u32, cancel: &AtomicBool) -> Result<Bitm
         jpeg_decoder::PixelFormat::CMYK32 => Pixels::Cmyk,
     };
     let data = decoder.decode()?;
-    bitmap(size, size, &data, format, edge, cancel)
+    bitmap(size, size, data, format, edge, cancel)
 }
 
 pub fn decode(reader: impl BufRead + Seek, edge: u32) -> Result<Bitmap, Box<dyn Error>> {
@@ -219,7 +231,7 @@ pub(crate) fn decode_with_cancel(mut reader: impl BufRead + Seek, edge: u32, can
     }
 }
 
-pub(crate) fn raw(size: [u32; 2], pixels: &[u8], alpha: bool, cancel: &AtomicBool) -> Result<Bitmap, Box<dyn Error>> { bitmap(size, size, pixels, if alpha { Pixels::Rgba } else { Pixels::Rgb }, 2048, cancel) }
+pub(crate) fn raw(size: [u32; 2], pixels: Vec<u8>, alpha: bool, cancel: &AtomicBool) -> Result<Bitmap, Box<dyn Error>> { bitmap(size, size, pixels, if alpha { Pixels::Rgba } else { Pixels::Rgb }, 2048, cancel) }
 
 #[cfg(test)]
 #[path = "../test/bitmap.rs"]

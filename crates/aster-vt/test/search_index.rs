@@ -93,3 +93,61 @@ fn older_scan_cannot_finish_a_newer_query_after_visible_callback() {
     assert_eq!(updates.last(), Some(&Update::Changed));
     assert_eq!(terminal.lock().search_status().unwrap().count, 2);
 }
+
+#[test]
+fn mixed_suffix_reuses_only_complete_immutable_batches() {
+    let mut t = Terminal::new(Size::new(16, 3), Default::default(), Arc::new(|_| {}));
+    t.feed(&b"hit\r\n".repeat(256));
+    t.feed("界hit\r\n12345678901234hit".as_bytes());
+    let term = FairMutex::new(t);
+    let matcher = |line: &str, hit: &mut dyn FnMut(std::ops::Range<usize>)| {
+        for (i, _) in line.match_indices("hit") { hit(i..i+3); }
+    };
+    COPIED_ROWS.with(|n| n.set(0));
+    let mut complete = false;
+    run_with_lines(&term, "hit", Default::default(), &AtomicBool::new(false), None, Some(&matcher), |u| complete = u == Update::Complete);
+    let mut t = term.lock();
+    assert!(complete);
+    assert_eq!(t.search_status().unwrap().count, 258);
+    assert_eq!(COPIED_ROWS.with(|n| n.get()),6);
+    assert!(t.search_candidates.is_none());
+    assert_eq!(t.search_overview().unwrap().rows, (0..259).collect::<Vec<_>>());
+}
+
+#[test]
+fn long_literal_tail_crosses_batches_without_copying_the_whole_grid() {
+    let mut t = Terminal::new(Size::new(64,3), crate::Options { scrollback: 2048, ..Default::default() }, Arc::new(|_| {}));
+    t.feed(&[b'a';8191]);
+    t.feed(b"xyz");
+    t.feed(&[b'a';65536]);
+    t.feed(b"xy\r\nz");
+    let term = FairMutex::new(t);
+    let matcher = |line: &str, hit: &mut dyn FnMut(std::ops::Range<usize>)| {
+        for (i, _) in line.match_indices("xyz") { hit(i..i+3); }
+    };
+    COPIED_ROWS.with(|n| n.set(0));
+    run_with_lines(&term, "xyz", Default::default(), &AtomicBool::new(false), None, Some(&matcher), |_| {});
+    assert_eq!(term.lock().search_status().unwrap().count,1);
+    assert!(COPIED_ROWS.with(|n| n.get()) <= 3);
+}
+
+#[test]
+fn wrapped_literal_rolls_back_partial_ascii_hits_on_unicode_and_stops_when_cancelled() {
+    let mut t = Terminal::new(Size::new(64,3), crate::Options { scrollback: 600, ..Default::default() }, Arc::new(|_| {}));
+    t.feed(&b"hit ".repeat(3000));
+    t.feed("界hit".as_bytes());
+    let term = FairMutex::new(t);
+    let matcher = |line: &str, hit: &mut dyn FnMut(std::ops::Range<usize>)| {
+        for (i, _) in line.match_indices("hit") { hit(i..i+3); }
+    };
+    run_with_lines(&term, "hit", Default::default(), &AtomicBool::new(false), None, Some(&matcher), |_| {});
+    assert_eq!(term.lock().search_status().unwrap().count,3001);
+    term.lock().feed(&[b'a';8192]);
+    let cancelled = AtomicBool::new(false);
+    let calls = std::cell::Cell::new(0);
+    run_with_lines(&term,"absent", Default::default(), &cancelled,None,Some(&|_,_| {
+        calls.set(calls.get()+1);
+        cancelled.store(true,Ordering::Release);
+    }), |u| assert_ne!(u,Update::Complete));
+    assert!((1..=128).contains(&calls.get()));
+}

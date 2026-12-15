@@ -40,15 +40,24 @@ impl Animation {
         let root = self.root();
         if index == self.frames.len() && (index >= 64 || root.rgba.len() + std::mem::size_of::<Frame>() > room) { return Err("ENOMEM:frame limit"); }
         let base = n(f,"c");
-        let mut bitmap = if base != 0 || edit != 0 {
-            self.frames[if base == 0 { index } else { self.index(base)? }].bitmap.clone()
+        let at = [n(f,"x"),n(f,"y")];
+        let replace = n(f,"X") == 1;
+        if edit != 0 && (base == 0 || base == edit) {
+            let frame = &mut self.frames[index];
+            composite(&mut frame.bitmap, &data, at, [0,0], data.source_size, replace)?;
+            frame.key = key;
+            if let Some(gap) = gap(f) { frame.gap = gap; }
+            return Ok(());
+        }
+        let mut bitmap = if base != 0 {
+            self.frames[self.index(base)?].bitmap.clone()
         } else {
             let [r,g,b,a] = n(f,"Y").to_be_bytes();
             let mul = |v| (u32::from(v) * u32::from(a) / 255) as u8;
             let color = [mul(r),mul(g),mul(b),a];
             Bitmap { source_size: root.source_size, size: root.size, rgba: color.repeat(root.rgba.len()/4) }
         };
-        composite(&mut bitmap, &data, [n(f,"x"),n(f,"y")], [0,0], data.source_size, n(f,"X") == 1)?;
+        composite(&mut bitmap, &data, at, [0,0], data.source_size, replace)?;
         let gap = gap(f).unwrap_or_else(|| self.frames.get(index).map_or(Duration::from_millis(40), |frame| frame.gap));
         let frame = Frame { key, bitmap, gap };
         if index == self.frames.len() { self.frames.reserve_exact(1); self.frames.push(frame); } else { self.frames[index] = frame; }
@@ -58,13 +67,21 @@ impl Animation {
     pub fn compose(&mut self, f: &Fields, key: u64) -> Result<()> {
         let dest = self.index(n(f,"c"))?;
         let src = self.index(n(f,"r"))?;
-        let mut bitmap = self.frames[dest].bitmap.clone();
-        let data = &self.frames[src].bitmap;
+        let snapshot;
+        let (bitmap,data) = if src == dest {
+            snapshot = self.frames[src].bitmap.clone();
+            (&mut self.frames[dest].bitmap, &snapshot)
+        } else if src < dest {
+            let (left,right) = self.frames.split_at_mut(dest);
+            (&mut right[0].bitmap, &left[src].bitmap)
+        } else {
+            let (left,right) = self.frames.split_at_mut(src);
+            (&mut left[dest].bitmap, &right[0].bitmap)
+        };
         let origin = [n(f,"X"), n(f,"Y")];
         let size = [n(f,"w"), n(f,"h")];
         let extent = std::array::from_fn(|i| if size[i] == 0 { data.source_size[i].saturating_sub(origin[i]) } else { size[i] });
-        composite(&mut bitmap, data, [n(f,"x"), n(f,"y")], origin, extent, n(f,"C") == 1)?;
-        self.frames[dest].bitmap = bitmap;
+        composite(bitmap, data, [n(f,"x"), n(f,"y")], origin, extent, n(f,"C") == 1)?;
         self.frames[dest].key = key;
         Ok(())
     }
