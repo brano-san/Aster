@@ -88,17 +88,24 @@ pub(crate) struct Hits {
 }
 
 impl Hits {
+    #[cfg(test)]
     pub fn scan(snapshot: Snapshot, query: &str, options: SearchOptions, cancel: &AtomicBool) -> io::Result<Self> {
+        Self::scan_compiled(snapshot, query, options, cancel, regex::Regex::new(&aster_vt::search::pattern(query, options)).as_ref())
+    }
+
+    pub(crate) fn scan_compiled(snapshot: Snapshot, query: &str, options: SearchOptions, cancel: &AtomicBool, compiled: Result<&regex::Regex, &regex::Error>) -> io::Result<Self> {
         let mut hits = Self { snapshot: Arc::new(snapshot), ..Default::default() };
         if hits.snapshot.is_empty() { return Ok(hits); }
-        let regex = regex::Regex::new(&aster_vt::search::pattern(query, options)).map_err(io::Error::other)?;
+        let regex = compiled.map_err(|error| io::Error::other(error.to_string()))?;
         let snapshot = hits.snapshot.clone();
         let mut reader = BufReader::new(snapshot.reader());
         let mut bytes = Vec::new();
         let mut i = 0usize;
         let mut counts = [0; BLOCK];
         let literal = (!options.regex).then(|| query.chars().count());
-        while let Some(n) = crate::archive_lines::count(&mut reader, &mut bytes, &regex, literal, cancel)? {
+        let ascii = (!options.regex && !options.whole_word && query.is_ascii() && (1..=16).contains(&query.len()))
+            .then_some((query.as_bytes(), options.case_sensitive));
+        while let Some(n) = crate::archive_lines::count(&mut reader, &mut bytes, regex, literal, ascii, cancel)? {
             counts[i % BLOCK] = n;
             i += 1;
             if i.is_multiple_of(BLOCK) { hits.add_block(i - BLOCK, &counts); }
@@ -146,13 +153,16 @@ impl Hits {
 }
 
 pub fn context(snapshot: &Snapshot, target: usize) -> io::Result<String> {
-    read_context(BufReader::new(snapshot.reader()), target)
+    context_cancellable(snapshot, target, || false)
+}
+
+pub fn context_cancellable(snapshot: &Snapshot, target: usize, cancelled: impl Fn() -> bool) -> io::Result<String> {
+    let start = target.saturating_sub(5);
+    let reader = snapshot.reader_from_line_cancellable(start, cancelled);
+    read_context(BufReader::new(reader), target - start)
 }
 
 fn read_context(mut reader: impl BufRead, target: usize) -> io::Result<String> {
-    for _ in 0..target.saturating_sub(5) {
-        if reader.skip_until(b'\n')? == 0 { return Ok(String::new()); }
-    }
     use crate::archive_lines::LIMIT;
     use std::io::Read;
     let mut text = Vec::new();

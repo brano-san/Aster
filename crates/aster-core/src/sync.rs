@@ -204,10 +204,7 @@ pub fn valid_name(name: &str) -> bool {
         name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
         return false;
     }
-    let base = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
-    if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") { return false; }
-    let number = base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT"));
-    !matches!(number, Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+    !aster_proto::remote_path::device_name(name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

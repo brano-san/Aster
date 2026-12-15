@@ -40,6 +40,18 @@ pub struct Worktree {
     pub branch: String,
 }
 
+impl crate::app::Pane {
+    pub(crate) fn cancel_layout_commands(&mut self) {
+        self.layout_commands.clear();
+        self.layout_due = None;
+    }
+
+    pub(crate) fn layout_ready(&self) -> bool {
+        !self.layout_commands.is_empty() && self.pending.is_none() && !self.ssh_connecting && self.exited.is_none()
+            && self.reconnect_at.is_none() && !self.disconnected
+    }
+}
+
 impl Request {
     pub(crate) fn fields(&self) -> Vec<(String, String)> {
         let options = self.profile.layout.as_ref().unwrap().options();
@@ -185,7 +197,7 @@ impl App {
     pub(crate) fn start_layout_commands(&mut self, now: Instant) {
         let mut ready = Vec::new();
         for (&id, pane) in &mut self.panes {
-            if pane.layout_commands.is_empty() || pane.pending.is_some() || pane.ssh_connecting || pane.exited.is_some() { continue; }
+            if !pane.layout_ready() { continue; }
             let t = pane.terminal.lock();
             let prompt = t.prompt_serial() != 0;
             if !prompt && pane.profile.is_local() && pane.pid.is_none() { continue; }

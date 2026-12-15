@@ -105,7 +105,11 @@ impl App {
     pub(crate) fn command_history_picks(&self, pane: PaneId) -> (u64, Vec<Pick>) {
         let Some(terminal) = self.terminal(pane) else { return (0, Vec::new()) };
         let terminal = terminal.lock();
-        let items = terminal.command_history().into_iter().map(|entry| {
+        let seq = terminal.seq();
+        let history = terminal.command_history();
+        let timings: Vec<_> = history.iter().map(|entry| terminal.command_timing(entry.id).filter(|timing| timing.started != 0).cloned()).collect();
+        drop(terminal);
+        let items = history.into_iter().zip(timings).map(|(entry, timing)| {
             let number = entry.id.to_string();
             let label = if entry.command.trim().is_empty() {
                 tf("Command {number}", &[("number", &number)])
@@ -115,14 +119,14 @@ impl App {
             let label = if self.is_bookmarked(pane, entry.id) { format!("★ {label}") } else { label };
             let preview = if entry.preview.is_empty() { t("No output").to_owned() } else { entry.preview };
             let hint = if let Some(code) = entry.status { format!("{} {code} · {preview}", t("Exit code")) } else { preview };
-            let hint = if let Some(timing) = terminal.command_timing(entry.id).filter(|timing| timing.started != 0) {
+            let hint = if let Some(timing) = timing {
                 let start = (self.local_hms)(timing.started).map(|[h, m, s]| format!("{h:02}:{m:02}:{s:02}"));
                 let elapsed = duration(timing.duration_ms);
                 [start.as_deref(), Some(elapsed.as_str()), timing.cwd.as_deref(), Some(&hint)].into_iter().flatten().collect::<Vec<_>>().join(" · ")
             } else { hint };
             Pick { label, hint, value: number, ..Pick::default() }
         }).collect();
-        (terminal.seq(), items)
+        (seq, items)
     }
 
     pub(crate) fn search_command_output(&mut self, pane: PaneId, value: &str) {

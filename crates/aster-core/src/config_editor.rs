@@ -34,6 +34,7 @@ pub(crate) struct ConfigEditor {
     due: Option<std::time::Instant>,
     checking: Option<(u64, std::sync::mpsc::Receiver<Validation>)>,
     latest: Option<String>,
+    deferred: bool,
     modified: bool,
     validation: Validation,
     saving: bool,
@@ -64,7 +65,12 @@ impl ConfigEditor {
         self.changed();
     }
 
+    pub(crate) fn load_deferred(&mut self) {
+        if std::mem::take(&mut self.deferred) { self.reset(false); }
+    }
+
     fn receive(&mut self, source: Option<String>) {
+        self.deferred = false;
         let reset = !self.ready || (!self.modified && self.base != source);
         self.ready = true;
         self.available = true;
@@ -293,6 +299,14 @@ impl ConfigLayout {
 impl App {
     pub fn set_config_editor_source(&mut self, source: Result<Option<String>, ()>) {
         match source {
+            Ok(source) if self.settings.is_none() && !self.config_editor.modified && !self.config_editor.saving => {
+                let editor = &mut self.config_editor;
+                editor.cancel_paste();
+                editor.deferred = !editor.ready || editor.base != source;
+                editor.ready = true;
+                editor.available = true;
+                editor.latest = source;
+            }
             Ok(source) => self.config_editor.receive(source),
             Err(()) => {
                 self.config_editor.ready = true;

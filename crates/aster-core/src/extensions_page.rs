@@ -331,15 +331,24 @@ impl App {
         page.extensions.input.clone_from(&url);
         page.extensions.catalog = if url.is_empty() { Catalog::Empty } else { Catalog::Loading };
         page.extensions.scroll = 0.0;
-        if !url.is_empty() {
+        if !url.is_empty() && self.catalog_request.is_none() {
+            self.catalog_request = Some(url.clone());
             self.effects.push(Effect::Extension(Request::Catalog(url)));
         }
     }
 
     pub fn extension_reply(&mut self, reply: Reply) {
+        if let Reply::Catalog { url, .. } = &reply {
+            if self.catalog_request.as_ref() != Some(url) { return; }
+            self.catalog_request = None;
+            if self.config.extensions.index_url.trim() != url {
+                self.extension_index_changed();
+                return;
+            }
+        }
         let page = self.settings.as_mut().or(self.settings_stash.as_mut());
         match reply {
-            Reply::Catalog { url, result } if self.config.extensions.index_url.trim() == url => {
+            Reply::Catalog { result, .. } => {
                 if let Some(page) = page {
                     if matches!(page.extensions.focus, Some(Target::Row(..))) { page.extensions.focus = None; }
                     page.extensions.catalog = match result {
@@ -348,7 +357,6 @@ impl App {
                     };
                 }
             }
-            Reply::Catalog { .. } => {}
             Reply::Operation(result) => {
                 let message = match result {
                     Ok(()) => t("Extensions updated.").into(),

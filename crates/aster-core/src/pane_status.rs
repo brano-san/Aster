@@ -148,11 +148,40 @@ impl App {
 
     pub(crate) fn program_probe_ready(&mut self, request: u64, pid: u32, child: Option<&(u32, String)>) {
         let Some(p) = self.panes.values_mut().find(|p| p.status.probe == Some((request, pid))) else { return };
-        p.status.probe = None;
-        let name = child.filter(|_| p.pid == Some(pid) && p.exited.is_none()).map(|(_, name)| name.clone());
-        self.dirty |= p.status.program != name;
-        p.status.program = name;
+        self.dirty |= p.apply_program(pid, child);
         self.schedule_timer();
+    }
+
+    pub fn foreground_children_ready(&mut self, answers: impl IntoIterator<Item = (u64, u32, Option<(u32, String)>)>) {
+        let mut pending = std::collections::HashMap::new();
+        for (request, pid, child) in answers {
+            pending.entry((request, pid)).or_insert(child);
+        }
+        if pending.is_empty() { return; }
+        let mut update = false;
+        for pane in self.panes.values_mut() {
+            let Some(key) = pane.status.probe else { continue };
+            if let Some(child) = pending.remove(&key) {
+                self.dirty |= pane.apply_program(key.1, child.as_ref());
+                update = true;
+            }
+        }
+        if let Some(key) = self.menu.as_ref().and_then(|menu| menu.process_request) {
+            if let Some(child) = pending.remove(&key) {
+                self.menu_probe_ready(key.0, key.1, child);
+            }
+        }
+        if update { self.schedule_timer(); }
+    }
+}
+
+impl crate::app::Pane {
+    fn apply_program(&mut self, pid: u32, child: Option<&(u32, String)>) -> bool {
+        self.status.probe = None;
+        let name = child.filter(|_| self.pid == Some(pid) && self.exited.is_none()).map(|(_, name)| name);
+        if self.status.program.as_ref() == name { return false; }
+        self.status.program = name.cloned();
+        true
     }
 }
 

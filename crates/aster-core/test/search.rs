@@ -1,7 +1,6 @@
 use crate::app::{App, Effect};
 use crate::config::Config;
 use crate::input::{Event, Key, Mods, MouseButton};
-use crate::profile::Profile;
 use aster_gfx::text::Gfx;
 use std::sync::Arc;
 
@@ -10,11 +9,7 @@ use crate::support::Mono;
 const CTRL_SHIFT: Mods = Mods { ctrl: true, shift: true, alt: false, meta: false };
 
 fn ready() -> (App, Gfx<Mono>) {
-    let mut a = App::new(Config::default(), vec![Profile::new("local:a", "a", "shell.exe", &[])], true, None, Arc::new(|| {}));
-    a.set_viewport(1000, 700, 1.0);
-    a.open_default_tab();
-    let mut g = Gfx::new(Mono, 1024);
-    a.frame(&mut g, false);
+    let (mut a, g) = crate::support::first_frame();
     a.take_effects();
     a.focused_terminal().unwrap().lock().feed(b"error: one\r\nok\r\nerror: two\r\n");
     (a, g)
@@ -414,4 +409,82 @@ fn resizing_a_completed_search_defers_one_rebuild_of_a_hundred_thousand_rows() {
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SearchPane(_))));
     request.run(|id, u| a.pane_search_update(id, u));
     assert_eq!(a.search.as_ref().unwrap().count, 100_000);
+}
+
+#[test]
+fn frame_matches_reuse_storage_and_keep_the_current_cell_separate() {
+    let (mut a, mut gfx) = ready();
+    a.focused_terminal().unwrap().lock().feed(b"xxxxxxxxxx");
+    a.open_search();
+    a.search_paste("x");
+    run_search(&mut a);
+    a.frame(&mut gfx, false);
+    let matches = &a.pane_search.matches;
+    assert!(matches.len() <= 3);
+    assert_eq!(matches.iter().filter(|m| m.current).count(), 1);
+    assert_eq!(matches.iter().map(|m| m.end - m.start).sum::<usize>(), 10);
+    let ptr = matches.as_ptr();
+    let marks = a.pane_search.projection.marks.as_ptr();
+    a.frame(&mut gfx, false);
+    assert_eq!(a.pane_search.matches.as_ptr(), ptr);
+    assert_eq!(a.pane_search.projection.marks.as_ptr(), marks);
+    a.close_search();
+    assert!(a.pane_search.ruler.is_none());
+    assert!(a.pane_search.matches.is_empty());
+}
+
+#[test]
+fn ruler_projection_tracks_version_selection_geometry_and_total() {
+    let mut projection = crate::search::Projection::default();
+    let mut index = aster_vt::search::Ruler { version: 1, rows: vec![1, 3].into() };
+    let mut track = aster_gfx::render::Rect::new(1.0, 0.0, 4.0, 100.0);
+    for (version, current, total, height) in [(1, None, 7, 100.0), (1, Some(1), 7, 100.0), (1, Some(1), 8, 100.0), (1, Some(1), 8, 50.0), (2, None, 8, 50.0)] {
+        track.h = height;
+        index.version = version;
+        if version == 2 { index.rows = vec![2].into(); }
+        assert_eq!(projection.update(track, &index, current, total), crate::search::ruler_marks(track, &index.rows, current, total));
+    }
+}
+
+#[test]
+fn growing_wrapped_search_defers_once_before_navigation_and_drawing() {
+    for step in [false, true] {
+        let (mut a, mut gfx) = ready();
+        let terminal = a.focused_terminal().unwrap();
+        a.config.terminal.search_options.regex = true;
+        a.open_search();
+        a.search_paste("x+y");
+        terminal.lock().feed(&vec![b'x'; 80_000]);
+        run_search(&mut a);
+        terminal.lock().feed(b"y");
+        assert!(terminal.lock().search_status_bounded().is_err());
+        if step { a.search_step(false); } else { a.frame(&mut gfx, false); }
+        assert!(a.search.as_ref().unwrap().pending);
+        let due = a.pane_search.due.unwrap();
+        a.frame(&mut gfx, false);
+        assert_eq!(a.pane_search.due, Some(due));
+        assert!(terminal.lock().search_status_bounded().unwrap().is_none());
+        run_search(&mut a);
+        assert_eq!(a.search.as_ref().unwrap().count, 1);
+    }
+}
+
+#[test]
+fn opening_search_ignores_line_breaks_but_preserves_wrapped_selection() {
+    let (mut a, _) = ready();
+    let term = a.focused_terminal().unwrap();
+    term.lock().select_all();
+    a.open_search();
+    assert!(a.search.as_ref().unwrap().query.is_empty());
+    a.close_search();
+    {
+        let mut vt = term.lock();
+        vt.resize(aster_vt::Size::new(8, 3));
+        vt.feed(b"\x1b[2J\x1b[Habcdefghijkl");
+        let (first, last) = (vt.viewport_point(0, 0), vt.viewport_point(1, 3));
+        vt.start_selection(aster_vt::SelectionType::Simple, first, aster_vt::Side::Left);
+        vt.update_selection(last, aster_vt::Side::Right);
+    }
+    a.open_search();
+    assert_eq!(a.search.as_ref().unwrap().query, "abcdefghijkl");
 }

@@ -16,11 +16,22 @@ impl Node {
     }
 
     pub(crate) fn reveal_stack(&mut self, pane: PaneId) -> bool {
-        let Node::Split { a, b, expanded, .. } = self else { return false };
-        let child = if a.contains(pane) { a } else if b.contains(pane) { b } else { return false };
-        let changed = expanded.is_some_and(|id| id != pane);
-        if changed { *expanded = Some(pane); }
-        child.reveal_stack(pane) || changed
+        self.reveal_path(pane).unwrap_or(false)
+    }
+
+    fn reveal_path(&mut self, pane: PaneId) -> Option<bool> {
+        #[cfg(test)]
+        VISITS.set(VISITS.get() + 1);
+        match self {
+            Self::Leaf(id) => (*id == pane).then_some(false),
+            Self::Split { a, b, expanded, .. } => {
+                let changed = a.reveal_path(pane).or_else(|| b.reveal_path(pane))?;
+                if expanded.is_some_and(|id| id != pane) {
+                    *expanded = Some(pane);
+                    Some(true)
+                } else { Some(changed) }
+            }
+        }
     }
 
     fn stack_neighbor(&self, pane: PaneId, delta: isize) -> Option<PaneId> {
@@ -58,3 +69,10 @@ impl App {
         true
     }
 }
+
+#[cfg(test)]
+thread_local! { static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+#[path = "../test/stacked.rs"]
+mod tests;

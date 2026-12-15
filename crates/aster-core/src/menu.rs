@@ -23,7 +23,7 @@ pub struct Menu {
     pub(crate) opened_at: Instant,
     pub(crate) process_request: Option<(u64, u32)>,
     pub(crate) link: Option<crate::app::HoverLink>,
-    pub(crate) secret: Option<String>,
+    pub(crate) secret: Option<crate::secret_mask::Secret>,
     pub(crate) command: Option<crate::command_output::CommandTarget>,
 }
 
@@ -159,6 +159,10 @@ impl App {
 
     pub fn foreground_child_ready(&mut self, request: u64, pid: u32, child: Option<(u32, String)>) {
         self.program_probe_ready(request, pid, child.as_ref());
+        self.menu_probe_ready(request, pid, child);
+    }
+
+    pub(crate) fn menu_probe_ready(&mut self, request: u64, pid: u32, child: Option<(u32, String)>) {
         let live = self.focused_pane().and_then(|pane| self.panes.get(&pane)).is_some_and(|p| p.pid == Some(pid) && p.exited.is_none());
         let Some(menu) = self.menu.as_mut().filter(|m| m.process_request == Some((request, pid))) else { return };
         menu.process_request = None;
@@ -298,9 +302,9 @@ impl App {
     }
 
     pub(crate) fn open_profile_visibility_menu(&mut self, x: f32, y: f32) -> bool {
-        let Some(geo) = self.settings_viewport(self.clock()).filter(|geo| geo.list.contains(x, y)) else { return false };
+        let Some(geo) = self.presented_settings().filter(|geo| geo.list.contains(x, y)) else { return false };
         let Some(page) = &self.settings else { return false };
-        let Some(profile) = geo.rows.iter().find_map(|r| match r.kind {
+        let Some(profile) = geo.rows.iter().rev().find_map(|r| match r.kind {
             crate::settings::RowKind::Item(i) if r.rect.contains(x, y) => page.profile_at(page.shown[i]),
             _ => None,
         }) else { return false };
@@ -341,7 +345,7 @@ impl App {
             return self.command_target_action(target, action);
         }
         if action == Action::CopySecret {
-            if let Some(value) = secret { self.push(crate::app::Effect::SetClipboard(value)); }
+            if let Some(value) = secret { self.push(crate::app::Effect::SetClipboard(value.to_string())); }
             return;
         }
         if matches!(action, Action::OpenLink | Action::CopyLink) {

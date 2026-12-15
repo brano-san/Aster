@@ -121,3 +121,17 @@ fn prepared_filter_tracks_query_edits_and_preserves_input_order_for_ties() {
         assert_eq!(overlay.shown, expected.into_iter().map(|(_, i, ranges)| (i, ranges)).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn opened_filter_keeps_public_order_without_unpainted_ranges() {
+    let items = ["split", "space", "spring", "split", "unrelated"].map(|label| Pick { label: label.into(), ..Default::default() });
+    let mut public = Overlay::new(OverlayKind::Commands, items.to_vec());
+    let mut ui = public.clone().opened(std::time::Instant::now());
+    for query in ["sp", "s", "", "sp"] {
+        public.set_query(query);
+        ui.set_query(query);
+        assert!(public.shown.iter().map(|v| v.0).eq(ui.shown.iter().map(|v| v.0)));
+        assert!(ui.shown.iter().all(|v| v.1.is_empty()));
+    }
+    assert!(public.shown.iter().all(|v| !v.1.is_empty()));
+}

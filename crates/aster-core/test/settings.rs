@@ -2155,6 +2155,11 @@ fn hiding_a_profile_slides_the_rows_below_into_its_place() {
     assert!(halfway > 0.0 && halfway < other - mine);
     assert_eq!(shift.offset("profile custom:other", shift.since + SLIDE), 0.0);
     assert!(shift.done(shift.since + SLIDE) && !shift.done(shift.since + SLIDE / 2));
+    let geo = a.settings_geometry().unwrap();
+    let max = (geo.height - geo.list.h).max(0.0);
+    a.list_motion.settings.sample(geo.scroll, max, true, shift.since, &mut false);
+    assert!(a.open_profile_visibility_menu(geo.list.x + 20.0, other + 10.0));
+    assert_eq!(a.menu.take().unwrap().profile.as_deref(), Some("custom:other"));
 
     a.set_system_animations(false);
     a.toggle_profile_hidden("custom:other");
@@ -2294,4 +2299,43 @@ fn settings_page_sources_follow_global_and_local_queries() {
     page.refilter();
     assert!(page.tree.is_empty());
     assert!(page.shown.iter().all(|&i| page.section(i) == SEARCH));
+}
+
+#[test]
+fn target_geometry_reveals_offscreen_shortcuts_without_copying_every_row() {
+    let mut a = app();
+    a.run(Action::from_id("settings-tab.shortcuts").unwrap());
+    let full = a.settings_geometry().unwrap();
+    let target = a.settings_target().unwrap();
+    assert!(target.rows.len() < full.rows.len());
+    let last = full.rows.iter().rev().find_map(|r| match r.kind { RowKind::Item(n) => Some(n), _ => None }).unwrap();
+    a.settings.as_mut().unwrap().selected = last;
+    a.reveal_selected();
+    let shown = a.settings_target().unwrap();
+    assert!(shown.scroll > 0.0);
+    assert!(shown.rows.iter().any(|r| r.kind == RowKind::Item(last)));
+    a.settings.as_mut().unwrap().selected = 0;
+    a.reveal_selected();
+    assert_eq!(a.settings_target().unwrap().scroll, 0.0);
+}
+
+#[test]
+fn click_uses_presented_row_mid_scroll_settings() {
+    let mut a = app();
+    a.set_viewport(1000, 400, 1.0);
+    a.chrome = a.tab_chrome();
+    a.run(Action::Settings);
+    let geo = a.settings_geometry().unwrap();
+    let start = std::time::Instant::now();
+    let max = geo.height - geo.list.h;
+    let target = 160.0_f32.min(max);
+    a.settings.as_mut().unwrap().scroll = target;
+    a.list_motion.settings.retarget(0.0, target, true, start);
+    let offset = a.list_motion.settings.sample(target, max, true, start + crate::motion::SLIDE / 8, &mut false);
+    let (item, rect) = geo.rows.iter().find_map(|r| match r.kind {
+        RowKind::Item(i) if r.rect.y > geo.list.y + offset && r.rect.bottom() < geo.list.bottom() + offset => Some((i, r.rect)),
+        _ => None,
+    }).unwrap();
+    a.settings_click(rect.x + 24.0, rect.y + rect.h / 2.0 - offset.round());
+    assert_eq!(a.settings.as_ref().unwrap().selected, item);
 }

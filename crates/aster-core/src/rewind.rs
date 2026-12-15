@@ -1,7 +1,7 @@
 use crate::{app::{App, Effect, Shared, TOAST}, i18n::t, input::{Event, Key}, panes::PaneId};
 use std::{sync::Arc, time::Instant};
 
-pub(crate) struct View { pub pane: PaneId, pub stamp: Instant, epoch: Instant, pub screen: Shared }
+pub(crate) struct View { pub pane: PaneId, pub stamp: Instant, epoch: Instant, pub screen: Shared, pub highlights: crate::highlights::Cache }
 
 impl App {
     pub(crate) fn open_rewind(&mut self) {
@@ -10,7 +10,7 @@ impl App {
         let mut vt = terminal.lock();
         vt.sample_rewind(Instant::now());
         if let Some((stamp, screen)) = vt.rewind_frame(None, 0) {
-            self.rewind = Some(View { pane, stamp, epoch: vt.rewind_epoch().unwrap(), screen: Arc::new(aster_vt::FairMutex::new(screen)) });
+            self.rewind = Some(View { pane, stamp, epoch: vt.rewind_epoch().unwrap(), screen: Arc::new(aster_vt::FairMutex::new(screen)), highlights: Default::default() });
         } else { self.toast(t("No alternate screen snapshots").into(), TOAST); }
         self.dirty = true;
     }
@@ -31,7 +31,7 @@ impl App {
                 Key::Escape => { self.rewind = None; self.swallow_control = true; }
                 Key::Left | Key::Right => {
                     if let Some((stamp, screen)) = self.terminal(view.pane).and_then(|t| t.lock().rewind_frame(Some(view.stamp), if *key == Key::Left { -1 } else { 1 })) {
-                        self.rewind = Some(View { pane: view.pane, stamp, epoch: view.epoch, screen: Arc::new(aster_vt::FairMutex::new(screen)) });
+                        self.rewind = Some(View { pane: view.pane, stamp, epoch: view.epoch, screen: Arc::new(aster_vt::FairMutex::new(screen)), highlights: Default::default() });
                     }
                 }
                 Key::Char('C') if mods.ctrl => {

@@ -25,3 +25,21 @@ fn session_manager_preserves_detached_ids_and_requires_explicit_kill_confirmatio
     assert_eq!(a.take_managed_resume(pane), None);
     assert_eq!(a.panes[&pane].pending.as_ref().unwrap().cwd.as_deref(), Some("folder"));
 }
+
+#[test]
+fn move_before_spawn_resumes_selected_shell() {
+    let make = || App::new(Config::default(), vec![Profile::new("one", "Shell", "shell", &[])], true, None, Arc::new(|| {}));
+    let (mut a, mut b) = (make(), make());
+    a.open_default_tab();
+    b.open_default_tab();
+    a.manager.selected = Some(Target::Shell(Detached { id: 64, profile_id: Some("one".into()), title: "Shell".into(), cwd: "folder".into() }));
+    a.managed_session_action("resume");
+    let pane = a.focused_pane().unwrap();
+    assert!(a.move_live_pane(pane, &mut b));
+    assert_eq!(a.take_managed_resume(pane), None);
+    b.set_viewport(800, 600, 1.0);
+    b.frame(&mut aster_gfx::text::Gfx::new(crate::support::Mono, 1024), false);
+    assert_eq!(b.take_managed_resume(pane), Some(64));
+    assert!(b.move_live_pane(pane, &mut a));
+    assert_eq!(a.take_managed_resume(pane), None);
+}

@@ -6,6 +6,7 @@ use aster_vt::{Scroll, StickyCommand, Terminal};
 
 #[derive(Default)]
 pub(crate) struct TextCache {
+    pub ticks: crate::search::Projection,
     command_id: Option<u64>,
     source: String,
     pub title: String,
@@ -46,7 +47,7 @@ impl TextCache {
 
 pub(crate) struct Decorations {
     pub strips: Vec<(Rect, Color)>,
-    pub ticks: Vec<crate::search::RulerMark>,
+    pub ticks: Option<(Rect, aster_vt::search::Ruler, usize)>,
     pub header: Option<Rect>,
     pub chip: Option<Rect>,
 }
@@ -66,9 +67,9 @@ fn chip_rect(grid: Rect, scale: f32) -> Option<Rect> {
 }
 
 impl Decorations {
-    pub fn new(t: &Terminal, cfg: &config::Terminal, pane: Rect, grid: Rect, row: f32, scale: f32, cache: &mut TextCache) -> Self {
+    pub fn new(t: &mut Terminal, cfg: &config::Terminal, pane: Rect, grid: Rect, row: f32, scale: f32, cache: &mut TextCache) -> Self {
         let chip = (cfg.new_output_chip && t.has_new_output()).then(|| chip_rect(grid, scale)).flatten();
-        if !t.has_command_blocks() { return Self { strips: Vec::new(), ticks: Vec::new(), header: None, chip }; }
+        if !t.has_command_blocks() { return Self { strips: Vec::new(), ticks: None, header: None, chip }; }
         let mut strips = Vec::new();
         let mut header = None;
         if cfg.command_status_strip || cfg.sticky_command && t.display_offset() > 0 {
@@ -87,8 +88,8 @@ impl Decorations {
         let ticks = if cfg.command_status_strip {
             let ruler = crate::search::ruler_track(pane, scale);
             let track = Rect::new(ruler.x - ruler.w, ruler.y, ruler.w, ruler.h);
-            crate::search::ruler_marks(track, &t.failed_command_rows(), None, t.history() + t.size().rows)
-        } else { Vec::new() };
+            t.failure_ruler().map(|index| (track, index, t.history() + t.size().rows))
+        } else { None };
         Self { strips, ticks, header, chip }
     }
 }

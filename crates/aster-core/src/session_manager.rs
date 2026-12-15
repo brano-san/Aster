@@ -147,6 +147,10 @@ impl App {
         self.dirty = true;
     }
 
+    pub(crate) fn move_managed_resume(&mut self, pane: PaneId, dest: &mut App) {
+        if let Some(session) = self.take_managed_resume(pane) { dest.manager.resume.insert(pane, session); }
+    }
+
     pub fn take_managed_resume(&mut self, pane: PaneId) -> Option<u64> { self.manager.resume.remove(&pane) }
 }
 

@@ -110,3 +110,13 @@ fn profiles_sync_includes_source_visibility() {
     let merged = merge("", &shared, &[Part::Profiles]).unwrap();
     assert!(!crate::config::Config::parse(&merged).unwrap().builtin_profiles.serial_ports);
 }
+
+#[test]
+fn sync_names_reject_console_devices_and_keep_similar_names() {
+    for name in ["conin$", "ConOut$.json", "CONOUT$ .txt", "LPT¹.log", "cOm0"] {
+        assert!(!valid_name(name), "{name}");
+    }
+    for name in ["console", "COM10", "CONOUT.safe"] {
+        assert!(valid_name(name), "{name}");
+    }
+}

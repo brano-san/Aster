@@ -33,3 +33,26 @@ fn adjacent_device_replies_are_batched_and_charged_without_reordering() {
     queue.pop();
     assert_eq!(queue.bytes, 0);
 }
+
+#[test]
+fn latest_title_wins() {
+    let mut queue = Queue::default();
+    for i in 0..=MAX_EVENTS {
+        assert_eq!(queue.push((1, 0, VtEvent::Title(i.to_string()))), i == 0);
+    }
+    assert_eq!(queue.messages.len(), 1);
+    assert!(matches!(queue.messages.back(), Some((1, 0, VtEvent::Title(s))) if *s == MAX_EVENTS.to_string()));
+    assert!(!queue.skipped);
+    assert!(!queue.push((1, 0, VtEvent::ResetTitle)));
+    assert_eq!(queue.bytes, 0);
+    queue.push((1, 1, VtEvent::Title("first".into())));
+    queue.push((2, 1, VtEvent::Title("second".into())));
+    queue.push((2, 1, VtEvent::Bell));
+    queue.push((2, 1, VtEvent::Title("last".into())));
+    queue.push((2, 1, VtEvent::Title(String::with_capacity(MAX_BYTES))));
+    assert!(queue.skipped);
+    assert_eq!(queue.messages.len(), 5);
+    assert_eq!(queue.bytes, 15);
+    while queue.pop().is_some() {}
+    assert_eq!(queue.bytes, 0);
+}

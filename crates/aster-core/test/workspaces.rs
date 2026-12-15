@@ -253,3 +253,18 @@ fn workspace_header_and_click_reuse_observed_hidden_output() {
     assert_eq!(a.workspace_row_count(), 202);
     assert_eq!([first, stable, click, output], [0; 4]);
 }
+
+#[test]
+fn session_sources_stops_at_hidden_limit() {
+    let mut a = app();
+    a.open_default_tab();
+    let first = a.focused_pane().unwrap();
+    for _ in 1..32 { a.open_default_tab(); }
+    a.workspaces.push(Workspace { tabs: std::mem::take(&mut a.tabs), ..Workspace::default() });
+    SEARCH_LABELS.set(0);
+    assert!(a.hidden_workspace_search_panes(0).is_empty());
+    let sources = a.hidden_workspace_search_panes(1);
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].0, first);
+    assert_eq!(SEARCH_LABELS.get(), 1);
+}

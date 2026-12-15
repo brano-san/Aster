@@ -75,3 +75,21 @@ fn scrolling_reuses_overlay_geometry_but_filtering_or_resizing_rebuilds_it() {
     assert!(!std::sync::Arc::ptr_eq(&initial, &filtered));
     assert!(!std::sync::Arc::ptr_eq(&filtered, &OverlayList::cached(rect, 1.25, &overlay, None)));
 }
+
+#[test]
+fn click_uses_presented_row_mid_scroll_overlay() {
+    let mut a = crate::app::App::new(Default::default(), vec![], true, None, std::sync::Arc::new(|| {}));
+    a.set_viewport(1000, 520, 1.0);
+    a.chrome = a.tab_chrome();
+    let mut o = Overlay::new(OverlayKind::Commands, (0..80).map(|i| Pick { label: i.to_string(), ..Pick::default() }).collect());
+    let layout = OverlayList::cached(a.chrome.content, a.ui(), &o, None);
+    let target = layout.item_height * 3.0;
+    o.scroll_offset = Some(layout.position(target));
+    let now = std::time::Instant::now();
+    a.list_motion.overlay.retarget(0.0, target, true, now);
+    for elapsed in [std::time::Duration::ZERO, crate::motion::SLIDE / 4, crate::motion::SLIDE] {
+        let scroll = a.list_motion.overlay.sample(target, layout.max, true, now + elapsed, &mut false);
+        let (index, row) = layout.geometry(scroll).items[2];
+        assert_eq!(crate::view::overlay_hit(&a, &o, row.x + 20.0, row.y + row.h / 2.0), Some(Some(index)));
+    }
+}

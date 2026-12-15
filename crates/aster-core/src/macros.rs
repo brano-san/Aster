@@ -42,11 +42,11 @@ impl MacroStep {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum Step {
     Action(Action, u64),
     Text(String),
-    Output(String, u64),
+    Output(regex::bytes::Regex, u64),
     Prompt(u64),
     Confirm(String),
 }
@@ -57,8 +57,8 @@ pub(crate) fn parse_steps(steps: &[MacroStep]) -> Result<Vec<Step>, String> {
             MacroStep::Simple(step) => (step, 30_000),
             MacroStep::Action { action, timeout } => (action, timeout.unwrap_or(30_000)),
             MacroStep::Output { pattern, timeout } => {
-                regex::bytes::Regex::new(pattern).map_err(|e| tf("Invalid macro wait pattern: {error}", &[("error", &e.to_string())]))?;
-                return Ok(Step::Output(pattern.clone(), timeout.unwrap_or(30_000)));
+                let regex = regex::bytes::Regex::new(pattern).map_err(|e| tf("Invalid macro wait pattern: {error}", &[("error", &e.to_string())]))?;
+                return Ok(Step::Output(regex, timeout.unwrap_or(30_000)));
             }
             MacroStep::Prompt { enabled: true, timeout } => return Ok(Step::Prompt(timeout.unwrap_or(30_000))),
             MacroStep::Prompt { enabled: false, .. } => return Err(t("A macro prompt wait requires wait-prompt = true").into()),

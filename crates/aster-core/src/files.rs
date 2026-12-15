@@ -420,6 +420,14 @@ pub struct FilesGeometry {
     pub hint: Rect,
 }
 
+impl FilesGeometry {
+    pub(crate) fn present_rows(&mut self, scale: f32, rows: usize, scroll: f32) {
+        if self.scroll.round() != scroll.round() {
+            self.rows = visible_rows(self.list, scale, rows, scroll);
+        }
+    }
+}
+
 pub(crate) fn visible_rows(list: Rect, s: f32, count: usize, scroll: f32) -> Vec<(usize, Rect)> {
     let rh = (ROW_H * s).round().max(1.0);
     let first = (scroll.round() / rh).floor() as usize;
@@ -740,6 +748,13 @@ impl App {
         self.transfers.iter().rev().filter(|t| t.pane == pane).collect()
     }
 
+    fn presented_files(&self) -> Option<FilesGeometry> {
+        let mut geo = self.files_geometry()?;
+        let scroll = self.list_motion.files.presented(geo.scroll, (geo.height - geo.list.h).max(0.0));
+        geo.present_rows(self.ui(), self.files.as_ref()?.rows(), scroll);
+        Some(geo)
+    }
+
     pub fn files_geometry(&self) -> Option<FilesGeometry> {
         let page = self.files.as_ref()?;
         Some(geometry(self.chrome.content, self.ui(), page, &self.transfers_of(page.pane), self.shell_directory(page.pane).is_some()))
@@ -747,7 +762,7 @@ impl App {
 
     pub(crate) fn can_browse(&self, pane: PaneId) -> bool {
         self.panes.get(&pane).is_some_and(|p| p.profile.ssh.is_some() && p.exited.is_none() &&
-            (p.files_only || self.config.ssh.client == crate::config::SshClient::Native))
+            !self.ssh_auth.contains_key(&pane) && (p.files_only || self.config.ssh.client == crate::config::SshClient::Native && self.ssh_forwards.contains_key(&pane)))
     }
 
     pub(crate) fn sync_files_only(&mut self) {
@@ -851,13 +866,14 @@ impl App {
 
     pub(crate) fn files_context_menu(&mut self, x: f32, y: f32) {
         if self.files_geometry().is_some_and(|geo| !geo.path.contains(x, y)) { self.leave_address(); }
-        let Some(row) = self.files_geometry().filter(|g| g.list.contains(x, y)).and_then(|g| g.rows.into_iter().find(|(_, r)| r.contains(x, y))).map(|(row, _)| row) else { return };
+        let Some(row) = self.presented_files().filter(|g| g.list.contains(x, y)).and_then(|g| g.rows.into_iter().find(|(_, r)| r.contains(x, y))).map(|(row, _)| row) else { return };
         let Some(page) = self.files.as_mut().filter(|p| p.prompt.is_none() && p.entry(row).is_some()) else { return };
         if !page.selected_row(row) { page.select_row(row, Mods::NONE); }
         self.open_file_path_menu(x, y);
     }
 
     fn start_preview(&mut self, pane: PaneId) {
+        if self.viewer_reads.contains(&pane) { return; }
         let Some((id, remote)) = self.files.as_ref().filter(|page| page.pane == pane).and_then(|page| page.preview.as_ref()) else { return };
         let std::collections::btree_map::Entry::Vacant(slot) = self.viewer_requests.previews.entry(pane) else { return };
         slot.insert((*id, remote.clone()));
@@ -1055,7 +1071,13 @@ impl App {
             FileReply::Viewed { remote, target: Some(target), result } if target != pane => {
                 self.viewer_reply(pane, target, &remote, result);
             }
-            FileReply::Viewed { remote, target: Some(_), result } if !self.viewer_reads.contains(&pane) => {
+            FileReply::Viewed { remote, target: Some(_), result } if self.viewer_reads.contains(&pane) => {
+                if !matches!(self.saved_files.get(&pane), Some(crate::file_viewer::SavedFile::Remote { path, .. }) if path == &remote) { return; }
+                self.viewer_reads.remove(&pane);
+                self.file_view_loaded(crate::file_viewer::Source::Remote { pane, path: remote }, result, None, Some(pane));
+                self.start_preview(pane);
+            }
+            FileReply::Viewed { remote, target: Some(_), result } => {
                 let Some((id, path)) = self.viewer_requests.previews.get(&pane) else { return };
                 if path != &remote { return; }
                 let current = self.files.as_mut().filter(|page| visible && page.preview.as_ref().is_some_and(|(active, _)| active == id));
@@ -1375,7 +1397,7 @@ impl App {
     }
 
     pub(crate) fn files_click(&mut self, x: f32, y: f32, clicks: u8) {
-        let Some(geo) = self.files_geometry() else { return };
+        let Some(geo) = self.presented_files() else { return };
         self.dirty = true;
         if !geo.path.contains(x, y) { self.leave_address(); }
         if let Some((column, _)) = geo.columns.iter().find(|(_, r)| r.contains(x, y)) {

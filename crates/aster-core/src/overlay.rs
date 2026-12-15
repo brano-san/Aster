@@ -77,6 +77,7 @@ impl OverlayKind {
 pub struct Pick {
     pub label: String,
     pub(crate) source_label: String,
+    pub(crate) collected: Option<std::sync::Arc<str>>,
     pub hint: String,
     pub(crate) note: String,
     pub value: String,
@@ -88,6 +89,10 @@ pub struct Pick {
     pub(crate) disabled: bool,
 }
 
+impl Pick {
+    pub(crate) fn display_label(&self) -> &str { self.collected.as_deref().unwrap_or(&self.label) }
+}
+
 #[derive(Clone, Debug)]
 pub struct Overlay {
     pub kind: OverlayKind,
@@ -95,6 +100,7 @@ pub struct Overlay {
     pub items: Vec<Pick>,
     pub query: String,
     prepared: Query,
+    score_only: bool,
     pub shown: Vec<(usize, Vec<Range<usize>>)>,
     pub(crate) list_layout: std::cell::RefCell<Option<std::sync::Arc<crate::overlay_list::OverlayList>>>,
     pub selected: usize,
@@ -143,13 +149,14 @@ impl Overlay {
 
     pub fn new(kind: OverlayKind, items: Vec<Pick>) -> Self {
         let base = items.len();
-        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), prepared: Query::default(), shown: Vec::new(), list_layout: Default::default(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history_seq: 0, history: None, snippet_text: None, profile_section: None, profile_group: None, group_members: Vec::new(), quick_provider: None, quick_ssh: false, base };
+        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), prepared: Query::default(), score_only: false, shown: Vec::new(), list_layout: Default::default(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history_seq: 0, history: None, snippet_text: None, profile_section: None, profile_group: None, group_members: Vec::new(), quick_provider: None, quick_ssh: false, base };
         o.refilter();
         o
     }
 
     pub(crate) fn opened(mut self, now: Instant) -> Self {
         self.opened_at = now;
+        self.score_only = true;
         self
     }
 
@@ -281,14 +288,27 @@ impl Overlay {
             .then(|| query.score(&p.hint).or_else(|| query.score(&p.group)))
             .flatten()
             .map(|score| score - 20);
+        let mut previous = None;
         let mut scored: Vec<(i32, usize, Vec<Range<usize>>)> = self
             .items
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
-                query.highlight(&p.label, || self.shown.pop().map(|(_, ranges)| ranges).unwrap_or_default())
-                    .map(|m| (m.score, i, m.ranges))
-                    .or_else(|| source_match(p).map(|score| (score, i, Vec::new())))
+                if let Some(text) = &p.collected {
+                    let score = match previous {
+                        Some((old, score)) if std::sync::Arc::ptr_eq(old, text) => score,
+                        _ => query.score(text),
+                    };
+                    previous = Some((text, score));
+                    return score.map(|score| (score, i, Vec::new()));
+                }
+                let label = if self.score_only {
+                    query.score(&p.label).map(|score| (score, i, Vec::new()))
+                } else {
+                    query.highlight(&p.label, || self.shown.pop().map(|(_, ranges)| ranges).unwrap_or_default())
+                        .map(|m| (m.score, i, m.ranges))
+                };
+                label.or_else(|| source_match(p).map(|score| (score, i, Vec::new())))
                     .or_else(|| extra(p).map(|score| (score, i, Vec::new())))
             })
             .collect();

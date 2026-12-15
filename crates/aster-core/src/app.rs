@@ -254,7 +254,7 @@ pub(crate) struct Pane {
     pub(crate) disconnected: bool,
     pub ssh_connecting: bool,
     pub(crate) ssh_retry: crate::ssh_status::Retry,
-    reconnect_at: Option<Instant>,
+    pub(crate) reconnect_at: Option<Instant>,
     pub(crate) generation: u64,
     pub queued: Vec<u8>,
     pub queued_inputs: Vec<Effect>,
@@ -278,10 +278,16 @@ pub(crate) struct Pane {
 
 impl Pane {
     fn begin_generation(&mut self, pane: PaneId, options: Options, cwd: Option<String>) {
+        self.cancel_layout_commands();
+        self.correction = None;
         self.generation = self.generation.wrapping_add(1);
         let sink = App::terminal_sink(self.route.clone(), pane, self.generation);
         let terminal = self.terminal.lock().next_session(options, sink, cwd);
         self.terminal = Arc::new(FairMutex::new(terminal));
+    }
+
+    pub(crate) fn accepts_text(&self) -> bool {
+        !self.profile.viewer && !self.files_only && self.reconnect_at.is_none() && !self.task_paused && !self.disconnected
     }
 
     pub(crate) fn cwd_probe_pid(&self) -> Option<u32> {
@@ -383,6 +389,7 @@ pub struct App {
     pub(crate) effects: Vec<Effect>,
     pub offered_grants: std::rc::Rc<std::cell::RefCell<Vec<crate::extensions::Grant>>>,
     pub(crate) extensions: std::sync::Arc<crate::extensions::Snapshot>,
+    pub(crate) catalog_request: Option<String>,
     pub(crate) extension_versions: std::collections::HashMap<String, String>,
     pub(crate) dirty: bool,
     pub(crate) motion: bool,
@@ -542,6 +549,7 @@ pub struct App {
     pub(crate) primary: crate::primary_selection::Primary,
     pub(crate) preedit: Preedit,
     title: String,
+    title_buffer: String,
     cursor_icon: CursorIcon,
     pointer_hidden: bool,
     ime_area: Rect,
@@ -614,6 +622,7 @@ impl App {
             system_animations: true,
             effects: Vec::new(),
             extensions: Default::default(),
+            catalog_request: None,
             extension_versions: Default::default(),
             offered_grants: Default::default(),
             dirty: true,
@@ -762,6 +771,7 @@ impl App {
             primary: Default::default(),
             preedit: Preedit::default(),
             title: String::new(),
+            title_buffer: String::new(),
             cursor_icon: CursorIcon::Default,
             pointer_hidden: false,
             ime_area: Rect::default(),
@@ -1758,7 +1768,7 @@ impl App {
         if self.input_blocked(pane) { return; }
         if self.mux_source(pane) == Some(pane) { return; }
         let Some(p) = self.panes.get_mut(&pane) else { return };
-        if p.profile.viewer || p.files_only || p.reconnect_at.is_some() || p.task_paused || p.disconnected {
+        if !p.accepts_text() {
             return;
         }
         if p.exited.is_some() {
@@ -1925,6 +1935,14 @@ impl App {
         if let Some(reason) = self.needs_paste_warning(&text, bracketed) {
             return self.ask_paste_for(text, reason, targets.into_iter().map(|(id, _)| id).collect(), false);
         }
+        if targets.len() == 1 && text.len() <= crate::paste_stream::THRESHOLD {
+            let (pane, mode) = targets[0];
+            if self.panes.get(&pane).is_some_and(|p| !p.files_only) {
+                let terminal = &self.config.terminal;
+                self.write(pane, crate::keys::paste_bytes_with_controls(&text, mode, terminal.trim_whitespace_on_paste, terminal.paste_raw_controls));
+            }
+            return;
+        }
         let mut batch = crate::paste_stream::Batch::new(&text, 0, 0);
         for (pane, mode) in targets { batch.send_with_mode(self, pane, mode); }
     }
@@ -1959,7 +1977,7 @@ impl App {
     pub(crate) fn stream_shared_paste(&mut self, pane: PaneId, payload: Arc<String>, bracketed: bool, chars: usize, delay_ms: u32) {
         if self.input_blocked(pane) { return; }
         let Some(p) = self.panes.get(&pane) else { return };
-        if p.reconnect_at.is_some() || p.disconnected || p.exited.is_some() || p.task_paused || p.profile.viewer { return; }
+        if !p.accepts_text() || p.exited.is_some() { return; }
         if self.config.terminal.scroll_on_input { p.terminal.lock().scroll(Scroll::Bottom); }
         self.note_input(pane, payload.as_bytes());
         let (job, progress) = crate::paste_stream::PasteJob::new(payload, bracketed, chars, Duration::from_millis(delay_ms.into()));
@@ -2026,19 +2044,24 @@ impl App {
         let terminal = shared.lock();
         let mask = self.selection_mask(&terminal);
         let Some(text) = mask.text(&terminal) else { return false };
-        if finished {
-            if !self.config.terminal.copy_on_select {
-                self.effects.push(Effect::SetPrimarySelection(text));
-                return true;
-            }
-            self.effects.push(Effect::SetPrimarySelection(text.clone()));
+        let copy = !finished || self.config.terminal.copy_on_select;
+        let styled = copy && self.config.terminal.copy_as_html;
+        let snapshot = styled.then(|| crate::clipboard::StyledSelection::capture(&terminal, &self.pane_palette(pane), &mask,
+            crate::clipboard::COPY_LIMIT.saturating_sub(text.len()))).flatten();
+        drop(terminal);
+        if !copy {
+            self.effects.push(Effect::SetPrimarySelection(text));
+            return true;
         }
-        let effect = if self.config.terminal.copy_as_html {
-            Effect::SetClipboardHtml { text, html: crate::clipboard::selection_html(&terminal, &self.pane_palette(pane), &mask) }
+        if finished { self.effects.push(Effect::SetPrimarySelection(text.clone())); }
+        if let Some(selection) = snapshot {
+            self.effects.push(Effect::SetClipboardHtml { text, html: selection.html() });
         } else {
-            Effect::SetClipboard(text)
-        };
-        self.effects.push(effect);
+            if styled {
+                self.toast(crate::i18n::t("Formatting exceeds the clipboard limit. Copying plain text.").into(), Duration::from_secs(5));
+            }
+            self.effects.push(Effect::SetClipboard(text));
+        }
         true
     }
 
@@ -2134,6 +2157,7 @@ impl App {
             MovePaneToWindow => self.request_pane_windows(),
             Overview => self.open_overview(),
             ToggleWorkspacesPanel => {
+                self.list_motion.workspaces = Default::default();
                 self.workspace_panel = if self.workspace_panel.is_none() { Some(0) } else { None };
                 *self.workspace_index.get_mut() = Default::default();
                 self.dirty = true;
@@ -2401,7 +2425,7 @@ impl App {
             InsertCorrection => { if let Some(id) = self.focused_pane() { self.correction_key(id, Key::Enter); } }
             ToggleSecretMask => self.toggle_secret_mask(),
             CopySecret => {
-                if let Some(value) = self.secret_at(self.mouse.0, self.mouse.1) { self.push(Effect::SetClipboard(value)); }
+                if let Some(value) = self.secret_at(self.mouse.0, self.mouse.1) { self.push(Effect::SetClipboard(value.to_string())); }
             }
             CopyCurrentPath => self.copy_current_folder(),
             SwitchMetaOption => self.apply_setting("terminal.alt-is-meta", toml::Value::Boolean(!self.config.terminal.alt_is_meta)),
@@ -4476,9 +4500,9 @@ impl App {
             return;
         }
         p.exited = Some(code);
+        p.correction = None;
         p.logging = false;
-        p.layout_commands.clear();
-        p.layout_due = None;
+        p.cancel_layout_commands();
         p.status = Default::default();
         p.paste_progress.clear();
         p.command_started = None;
@@ -4492,7 +4516,10 @@ impl App {
         p.pid = None;
         self.offers.remove(&pane);
         self.prompts.remove(&pane);
-        if hidden { return; }
+        if hidden {
+            self.finish_session_services(pane, code);
+            return;
+        }
         let persistent = !p.files_only && p.profile.ssh.is_some() && p.profile.ssh_options.as_ref().and_then(|o| o.remote_session) == Some(true);
         p.files_only = false;
         let link_lost = persistent && code.is_none();
@@ -4528,10 +4555,7 @@ impl App {
         if let Some(p) = self.panes.get_mut(&pane) {
             p.activity_seq = p.terminal.lock().output_seq();
         }
-        if let Some(reconnect_at) = self.panes.get(&pane).map(|p| p.reconnect_at) {
-            self.ssh_status_ended(pane, crate::ssh_status::exit_reason(code), reconnect_at);
-        }
-        self.end_file_transfers(pane);
+        self.finish_session_services(pane, code);
         if let Some(key) = tab_key {
             self.notify_session_exit(key);
         }
@@ -4573,6 +4597,7 @@ impl App {
         self.group_result(pane, false);
         self.abandon_file_reads(pane);
         if let Some(p) = self.panes.get_mut(&pane) {
+            p.cancel_layout_commands();
             p.ssh_connecting = false;
             p.terminal.lock().feed(format!("\x1b[31m{message}\x1b[0m\r\n").as_bytes());
             if matches!(p.profile.on_exit, OnExit::Auto | OnExit::Inherit) {
@@ -4595,12 +4620,15 @@ impl App {
         self.resizing = false;
         self.last_frame = Some(now);
         self.dirty = self.mask_pending || self.motion && self.animations();
-        let title = self.workspace_window_title(self.tab_title(self.active));
-        let title = if title.is_empty() { "Aster".to_owned() } else { title };
+        let mut title = std::mem::take(&mut self.title_buffer);
+        title.clear();
+        self.write_window_title(&mut title);
+        if title.is_empty() { title.push_str("Aster"); }
         if title != self.title {
-            self.title = title.clone();
-            self.effects.push(Effect::Title(title));
+            self.title.clone_from(&title);
+            self.effects.push(Effect::Title(title.clone()));
         }
+        if title.capacity() <= 4096 { self.title_buffer = title; }
         self.schedule_timer_at(now);
     }
 
@@ -4631,7 +4659,7 @@ impl App {
             self.inspector_deadline(),
             self.rewind.as_ref().map(|_| now + Duration::from_secs(1)),
             self.pane_status_deadline(now),
-            self.panes.values().filter_map(|p| p.layout_due).min(),
+            self.panes.values().filter(|p| p.layout_ready()).filter_map(|p| p.layout_due).min(),
             self.panes.values().filter_map(|p| p.resize_until).min(),
             self.image_deadline,
             self.config_editor.deadline(),
@@ -4677,8 +4705,16 @@ impl App {
         }
     }
 
+    pub fn recycle_effects(&mut self, mut drained: Vec<Effect>) {
+        if drained.is_empty() && drained.capacity() <= 256 && drained.capacity() > self.effects.capacity() {
+            drained.append(&mut self.effects);
+            self.effects = drained;
+        }
+    }
+
     pub fn take_effects(&mut self) -> Vec<Effect> {
         self.check_paste_focus();
+        if self.effects.is_empty() { return Vec::new(); }
         let mut effects = std::mem::take(&mut self.effects);
         for effect in &mut effects {
             match effect {

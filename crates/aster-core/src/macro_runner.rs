@@ -35,23 +35,31 @@ impl Running {
     }
 }
 
-fn output_wait(pattern: &str) -> (Wait, aster_vt::OutputObserver) {
-    let regex = regex::bytes::Regex::new(pattern).expect("validated macro pattern");
+fn output_wait(regex: regex::bytes::Regex) -> (Wait, aster_vt::OutputObserver) {
     const LIMIT: usize = 64 * 1024;
-    const OVERLAP: usize = 4096;
+    const CHUNK: usize = 8192;
+    let pattern = regex.as_str();
+    let overlap = if regex::escape(pattern) == pattern { pattern.len().min(LIMIT) } else { LIMIT };
     let state = Arc::new(AtomicU8::new(0));
     let signal = state.clone();
     let mut buffer = Vec::new();
-    let mut truncated = false;
     let observer = Box::new(move |bytes: &[u8]| {
-        for chunk in bytes.chunks(LIMIT - OVERLAP - 1) {
-            if buffer.len() > OVERLAP + 1 {
-                buffer.drain(..buffer.len() - OVERLAP - 1);
-                truncated = true;
+        for chunk in bytes.chunks(CHUNK) {
+            if buffer.len() > overlap + CHUNK + 4 {
+                let start = buffer.len() - overlap - 4;
+                buffer.copy_within(start.., 0);
+                buffer.truncate(overlap + 4);
             }
+            let mut from = buffer.len().saturating_sub(overlap.saturating_sub(1));
             if buffer.try_reserve(chunk.len()).is_err() { signal.store(2, Ordering::Release); return true; }
             buffer.extend_from_slice(chunk);
-            if regex.is_match_at(&buffer, usize::from(truncated)) { signal.store(1, Ordering::Release); return true; }
+            while let Some(end) = regex.shortest_match_at(&buffer, from) {
+                if end <= from + LIMIT {
+                    signal.store(1, Ordering::Release);
+                    return true;
+                }
+                from = end - LIMIT;
+            }
         }
         false
     });
@@ -130,14 +138,13 @@ impl App {
                 }
                 step => {
                     let Some(term) = run.pane.and_then(|id| self.terminal(id)) else { self.toast(t("Macro cancelled").into(), TOAST); return };
-                    let mut term = term.lock();
                     let (wait, millis) = match step {
                         Step::Output(pattern, millis) => {
-                            let (wait, observer) = output_wait(&pattern);
-                            term.set_output_observer(Some(observer));
+                            let (wait, observer) = output_wait(pattern);
+                            term.lock().set_output_observer(Some(observer));
                             (wait, millis)
                         }
-                        Step::Prompt(millis) => (Wait::Prompt(term.prompt_serial()), millis),
+                        Step::Prompt(millis) => (Wait::Prompt(term.lock().prompt_serial()), millis),
                         _ => unreachable!(),
                     };
                     run.wait = Some(wait);
@@ -150,3 +157,7 @@ impl App {
         self.dirty = true;
     }
 }
+
+#[cfg(test)]
+#[path = "../test/macro_runner.rs"]
+mod tests;

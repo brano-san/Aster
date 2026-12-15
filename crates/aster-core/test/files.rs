@@ -22,6 +22,7 @@ fn ssh_app() -> (App, PaneId) {
     a.open_default_tab();
     a.chrome = a.tab_chrome();
     let pane = a.focused_pane().unwrap();
+    a.set_ssh_forwards(pane, vec![]);
     a.take_effects();
     (a, pane)
 }
@@ -918,7 +919,9 @@ fn preview_burst_keeps_only_the_last_request_and_discards_the_first_error() {
 }
 
 fn click_remote_link(a: &mut App, target: PaneId) {
-    a.file_viewers.get_mut(&target).unwrap().links.push((Rect::new(0.0, 0.0, 20.0, 20.0), "next.md".into()));
+    let viewer = a.file_viewers.get_mut(&target).unwrap();
+    viewer.document = Arc::new(crate::file_viewer::Document::from_text("[next](next.md)".into(), true));
+    viewer.links.push((Rect::new(0.0, 0.0, 20.0, 20.0), 0, 7..14));
     a.viewer_click(target, 5.0, 5.0);
 }
 
@@ -1013,4 +1016,114 @@ fn transfer_index_preserves_latest_ids_and_moves_active_rows() {
     assert!(dest.transfer_progress(0).is_none());
     assert_eq!(dest.transfers.len(), 100);
     assert!(dest.transfers.get(ids[0]).is_none());
+}
+
+fn standalone_viewer() -> (App, PaneId) {
+    let (mut a, pane) = ssh_app();
+    a.panes.get_mut(&pane).unwrap().profile.viewer = true;
+    a.saved_files.insert(pane, crate::file_viewer::SavedFile::Remote { profile: "ssh:box".into(), host: "box".into(), path: "/original".into(), transient: None });
+    a.set_ssh_forwards(pane, vec![]);
+    assert_eq!(requests(&mut a), [FileRequest::View { remote: "/original".into(), preview: false, target: Some(pane) }]);
+    (a, pane)
+}
+
+#[test]
+fn standalone_restored_view_reissues_read_after_reconnect() {
+    let (mut a, pane) = standalone_viewer();
+    a.abandon_file_reads(pane);
+    a.panes.get_mut(&pane).unwrap().generation += 1;
+    a.set_ssh_forwards(pane, vec![]);
+    a.set_ssh_forwards(pane, vec![]);
+    assert_eq!(requests(&mut a), [FileRequest::View { remote: "/original".into(), preview: false, target: Some(pane) }]);
+    let doc = Arc::new(crate::file_viewer::Document::from_text("loaded".into(), false));
+    a.files_reply(pane, FileReply::Viewed { remote: "/original".into(), target: Some(pane), result: Ok(doc.clone()) });
+    a.set_ssh_forwards(pane, vec![]);
+    assert!(Arc::ptr_eq(&a.file_viewers[&pane].document, &doc));
+    assert!(requests(&mut a).is_empty());
+}
+
+#[test]
+fn preview_from_standalone_viewer_preserves_loaded_document_and_releases_slot() {
+    for fail in [true, false] {
+        let (mut a, pane) = standalone_viewer();
+        let doc = Arc::new(crate::file_viewer::Document::from_text("original".into(), false));
+        a.files_reply(pane, FileReply::Viewed { remote: "/original".into(), target: Some(pane), result: Ok(doc.clone()) });
+        a.open_files();
+        listed(&mut a, pane, "/");
+        requests(&mut a);
+        a.files.as_mut().unwrap().select_row(1, Mods::NONE);
+        key(&mut a, Key::Space);
+        let target = preview_target(&mut a);
+        let result = if fail { Err("error".into()) } else { Ok(Arc::new(crate::file_viewer::Document::from_text("preview".into(), false))) };
+        a.files_reply(pane, FileReply::Viewed { remote: "/notes.txt".into(), target, result });
+        assert!(Arc::ptr_eq(&a.file_viewers[&pane].document, &doc));
+        assert!(a.viewer_requests.previews.is_empty());
+        assert_eq!(a.tabs.len(), if fail { 1 } else { 2 });
+        if fail {
+            a.files.as_mut().unwrap().select_row(2, Mods::NONE);
+            key(&mut a, Key::Space);
+            assert_eq!(preview_target(&mut a), Some(pane));
+        }
+    }
+}
+
+#[test]
+fn open_files_during_text_login_does_not_lose_navigation() {
+    let (mut a, pane) = ssh_app();
+    a.ssh_forwards.remove(&pane);
+    a.panes.get_mut(&pane).unwrap().ssh_connecting = true;
+    a.run(Action::OpenFiles);
+    assert!(!a.files_open());
+    assert!(requests(&mut a).is_empty());
+    a.ssh_event(pane, aster_proto::ssh::SshEvent::ConnectedHost("box".into()));
+    a.run(Action::OpenFiles);
+    assert!(!a.files_open());
+    a.set_ssh_forwards(pane, vec![]);
+    a.run(Action::OpenFiles);
+    assert!(matches!(requests(&mut a).as_slice(), [FileRequest::List { .. }]));
+}
+
+#[test]
+fn undo_after_exit_finishes_transfers() {
+    let (mut a, pane) = ssh_app();
+    a.config.terminal.undo_close_seconds = 10;
+    a.panes.get_mut(&pane).unwrap().pending = None;
+    a.run(Action::OpenFiles);
+    listed(&mut a, pane, "/srv");
+    a.upload("tmp/file.zip".into());
+    a.close_files();
+    assert!(a.needs_awake());
+    a.close_user_tab(0);
+    assert!(a.awaiting_undo(pane));
+    a.exited(pane, None);
+    a.run(Action::ReopenTab);
+    assert_eq!(a.focused_pane(), Some(pane));
+    assert!(!a.needs_awake());
+    assert!(matches!(a.transfers_of(pane)[0].state, TransferState::Failed(_)));
+    a.exited(pane, None);
+    assert_eq!(a.transfers_of(pane).len(), 1);
+    assert!(!a.needs_awake());
+}
+
+#[test]
+fn click_uses_presented_row_mid_scroll_files_and_context() {
+    let (mut a, pane) = ssh_app();
+    a.run(Action::OpenFiles);
+    let entries = (0..60).map(|i| entry(&format!("{i:02}.txt"), false, 14)).collect();
+    let (id, _) = list_request(&mut a);
+    a.files_reply(pane, FileReply::Listing { id, path: "/".into(), entries });
+    let geo = a.files_geometry().unwrap();
+    let start = std::time::Instant::now();
+    let target = geo.rows[0].1.h * 3.0;
+    a.files.as_mut().unwrap().scroll = target;
+    a.list_motion.files.retarget(0.0, target, true, start);
+    let offset = a.list_motion.files.sample(target, geo.height - geo.list.h, true, start + crate::motion::SLIDE / 4, &mut false);
+    let rows = visible_rows(geo.list, a.ui(), a.files.as_ref().unwrap().rows(), offset);
+    let (index, rect) = rows[2];
+    let (x, y) = (rect.x + 12.0, rect.y + rect.h / 2.0);
+    a.files_click(x, y, 1);
+    assert!(a.files.as_ref().unwrap().selected_row(index));
+    a.files.as_mut().unwrap().select_row(0, Mods::NONE);
+    a.files_context_menu(x, y);
+    assert!(a.files.as_ref().unwrap().selected_row(index));
 }

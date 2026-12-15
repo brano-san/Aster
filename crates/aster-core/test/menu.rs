@@ -3,14 +3,9 @@ use crate::app::Effect;
 use crate::config::{Config, RightClick};
 use crate::input::{Event, Mods, MouseButton};
 use crate::profile::Profile;
-use std::sync::Arc;
 
 fn app(tabs: usize) -> App {
-    let mut a = App::new(Config::default(), vec![Profile::new("local:a", "A", "a.exe", &[])], true, None, Arc::new(|| {}));
-    a.set_viewport(1000, 700, 1.0);
-    for _ in 0..tabs {
-        a.open_default_tab();
-    }
+    let mut a = crate::support::with_tabs(Profile::new("local:a", "A", "a.exe", &[]), tabs);
     a.chrome = a.tab_chrome();
     a.take_effects();
     a

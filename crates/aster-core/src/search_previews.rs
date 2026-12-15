@@ -7,6 +7,9 @@ use std::sync::Arc;
 #[cfg(test)]
 thread_local! { pub(crate) static CAPTURED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
 
+#[cfg(test)]
+thread_local! { static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 #[derive(Default)]
 pub(crate) struct Cache {
     version: Option<(u64, u64, i64)>,
@@ -16,6 +19,36 @@ pub(crate) struct Cache {
 struct Snapshot {
     line: LogicalLine,
     offsets: Vec<usize>,
+    mask: std::sync::OnceLock<PreviewMask>,
+}
+
+struct PreviewMask {
+    patterns: Arc<Patterns>,
+    pem: Option<Range<usize>>,
+    hidden: Vec<u64>,
+}
+
+impl PreviewMask {
+    fn new(line: &str, patterns: &Arc<Patterns>, pem: Option<Range<usize>>, cancelled: impl Fn() -> bool) -> Option<Self> {
+        #[cfg(test)]
+        SCANNED.set(SCANNED.get() + line.len());
+        let mut hidden = vec![0u64; line.len().div_ceil(64)];
+        patterns.visit_ranges(line, pem.clone(), |mut range| {
+            if cancelled() { return Err(std::io::ErrorKind::Interrupted.into()); }
+            while !range.is_empty() {
+                let offset = range.start % 64;
+                let len = (64 - offset).min(range.len());
+                hidden[range.start / 64] |= (u64::MAX >> (64 - len)) << offset;
+                range.start += len;
+            }
+            Ok(())
+        }).ok()?;
+        Some(Self { patterns: patterns.clone(), pem, hidden })
+    }
+
+    fn masked(&self, mut range: Range<usize>) -> bool {
+        range.any(|byte| self.hidden[byte / 64] & (1 << (byte % 64)) != 0)
+    }
 }
 
 pub(crate) struct PreviewLine {
@@ -53,7 +86,7 @@ impl Snapshot {
         };
         #[cfg(test)]
         CAPTURED.set((CAPTURED.get().0 + 1, CAPTURED.get().1 + line.cells.len()));
-        Some(Self { line, offsets })
+        Some(Self { line, offsets, mask: Default::default() })
     }
 
     fn cells(&self, vt: &Terminal, hits: &[BufferMatch], cells: &mut Vec<LogicalCell>) -> bool {
@@ -104,7 +137,7 @@ impl Cache {
                 let line = vt.logical_line_at(row)?;
                 #[cfg(test)]
                 CAPTURED.set((CAPTURED.get().0 + 1, CAPTURED.get().1 + line.cells.len()));
-                source = Arc::new(Snapshot { line, offsets: Vec::new() });
+                source = Arc::new(Snapshot { line, offsets: Vec::new(), mask: Default::default() });
             }
             #[cfg(test)]
             CAPTURED.set((CAPTURED.get().0, CAPTURED.get().1 + cells.len()));
@@ -136,7 +169,7 @@ impl Cache {
     }
 }
 
-pub(crate) fn apply(batch: Vec<PreviewLine>, patterns: &Patterns, hits: &mut [BufferMatch], scope: Option<(Point, Point)>, cancelled: impl Fn() -> bool) -> Option<()> {
+pub(crate) fn apply(batch: Vec<PreviewLine>, patterns: &Arc<Patterns>, hits: &mut [BufferMatch], scope: Option<(Point, Point)>, cancelled: impl Fn() -> bool) -> Option<()> {
     for PreviewLine { source, cells, pem, hits: group } in batch {
         if cancelled() { return None; }
         let line = &source.line;
@@ -145,7 +178,12 @@ pub(crate) fn apply(batch: Vec<PreviewLine>, patterns: &Patterns, hits: &mut [Bu
         let (a, b) = (rows[0].line, rows[rows.len() - 1].line);
         let start = cells.partition_point(|c| c.row < a.min(b));
         let end = cells.partition_point(|c| c.row <= a.max(b));
-        let spans = patterns.window_spans(&line.text, pem, &cells[start..end]);
+        if line.first < line.last && source.mask.get().is_none() {
+            let mask = PreviewMask::new(&line.text, patterns, pem.clone(), &cancelled)?;
+            let _ = source.mask.set(mask);
+        }
+        let cached = source.mask.get().filter(|mask| Arc::ptr_eq(patterns, &mask.patterns) && mask.pem == pem);
+        let spans = if cached.is_none() { patterns.window_spans(&line.text, pem, &cells[start..end]) } else { Vec::new() };
         for hit in &mut hits[group] {
             let first = scope.filter(|(a, _)| a.line.0 == hit.line).map_or(0, |(a, _)| a.column.0);
             let last = scope.filter(|(_, b)| b.line.0 == hit.line).map_or(hit.columns, |(_, b)| b.column.0);
@@ -158,7 +196,7 @@ pub(crate) fn apply(batch: Vec<PreviewLine>, patterns: &Patterns, hits: &mut [Bu
             for cell in &cells[offset(start)..offset(end.max(start))] {
                 let before = preview.text.len();
                 let i = spans.partition_point(|s| s.end <= cell.bytes.start);
-                if cell.private || spans.get(i).is_some_and(|s| s.start < cell.bytes.end) {
+                if cell.private || cached.is_some_and(|mask| mask.masked(cell.bytes.clone())) || spans.get(i).is_some_and(|s| s.start < cell.bytes.end) {
                     preview.text.push('•');
                 } else {
                     preview.text.push_str(&line.text[cell.bytes.clone()]);
@@ -172,3 +210,7 @@ pub(crate) fn apply(batch: Vec<PreviewLine>, patterns: &Patterns, hits: &mut [Bu
     }
     Some(())
 }
+
+#[cfg(test)]
+#[path = "../test/search_previews.rs"]
+mod tests;

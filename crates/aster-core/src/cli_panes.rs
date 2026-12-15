@@ -72,7 +72,7 @@ impl App {
     }
 
     pub fn cli_writable(&self, pane: PaneId) -> bool {
-        self.panes.get(&pane).is_some_and(|p| !p.read_only && !p.profile.viewer && !p.profile.private && !p.task_paused && !p.disconnected && p.exited.is_none())
+        self.panes.get(&pane).is_some_and(|p| !p.read_only && p.accepts_text() && !p.profile.private && p.exited.is_none())
             && !self.pane_connecting(pane) && self.mux_source(pane) != Some(pane)
     }
 

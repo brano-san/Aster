@@ -1,19 +1,12 @@
 use super::*;
-use crate::config::Config;
 use crate::input::Event;
 use crate::keymap::Action as KeyAction;
-use crate::profile::Profile;
 use aster_gfx::text::Gfx;
-use std::sync::Arc;
 
 use crate::support::Mono;
 
 fn split() -> (App, Gfx<Mono>, PaneId, PaneId) {
-    let mut a = App::new(Config::default(), vec![Profile::new("local:a", "a", "shell.exe", &[])], true, None, Arc::new(|| {}));
-    a.set_viewport(1000, 700, 1.0);
-    a.open_default_tab();
-    let mut g = Gfx::new(Mono, 1024);
-    a.frame(&mut g, false);
+    let (mut a, mut g) = crate::support::first_frame();
     let left = a.focused_pane().unwrap();
     a.run(KeyAction::SplitRight);
     a.frame(&mut g, false);

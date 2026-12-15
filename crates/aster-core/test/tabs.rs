@@ -7,11 +7,7 @@ use crate::profile::Profile;
 use std::sync::Arc;
 
 fn app(tabs: usize) -> App {
-    let mut a = App::new(Config::default(), vec![Profile::new("local:a", "Shell", "a.exe", &[])], true, None, Arc::new(|| {}));
-    a.set_viewport(1000, 700, 1.0);
-    for _ in 0..tabs {
-        a.open_default_tab();
-    }
+    let mut a = crate::support::with_tabs(Profile::new("local:a", "Shell", "a.exe", &[]), tabs);
     a.chrome = a.tab_chrome();
     a.take_effects();
     a
@@ -856,4 +852,20 @@ fn large_mru_preserves_visit_order_then_live_order_after_workspace_changes() {
     mru.step(&[100, 98, 3], true);
     assert_eq!(mru.order, [98, 100, 3]);
     assert_eq!(mru.finish(), Some(3));
+}
+
+#[test]
+fn fixture_preserves_startup_effects() {
+    for count in [0, 1, 3] {
+        let profile = Profile::new("local:a", "Shell", "a.exe", &[]);
+        let mut original = App::new(Config::default(), vec![profile.clone()], true, None, Arc::new(|| {}));
+        original.set_viewport(1000, 700, 1.0);
+        for _ in 0..count { original.open_default_tab(); }
+        let mut shared = crate::support::with_tabs(profile, count);
+        assert_eq!(shared.tabs.len(), count);
+        assert_eq!(shared.focused_pane(), shared.tabs.last().map(|tab| tab.focus));
+        assert!(shared.panes.values().all(|p| p.pending.is_some()));
+        let kinds = |a: &mut App| a.take_effects().iter().map(std::mem::discriminant).collect::<Vec<_>>();
+        assert_eq!(kinds(&mut shared), kinds(&mut original));
+    }
 }

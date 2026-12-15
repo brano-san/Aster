@@ -1,7 +1,6 @@
 use aster_vt::{Flags, Palette, Rgb, Terminal};
 
 pub(crate) struct Ink {
-    pub line: usize,
     pub col: usize,
     pub c: char,
     pub flags: Flags,
@@ -10,13 +9,14 @@ pub(crate) struct Ink {
     pub fg: Rgb,
     pub bg: Rgb,
     pub underline: Option<Rgb>,
-    pub marks_end: usize,
+    pub has_marks: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Cells {
     pub ink: Vec<Ink>,
     pub marks: Vec<char>,
+    pub mark_ends: Vec<usize>,
     pub foreground: Vec<aster_gfx::render::Instance>,
     peak: [usize; 3],
     frames: u8,
@@ -26,6 +26,7 @@ impl Cells {
     pub fn clear(&mut self) {
         self.ink.clear();
         self.marks.clear();
+        self.mark_ends.clear();
     }
 
     pub fn finish_pane(&mut self, instances: &mut Vec<aster_gfx::render::Instance>) {
@@ -44,6 +45,7 @@ impl Cells {
         let [ink, marks, images] = std::mem::take(&mut self.peak);
         trim(&mut self.ink, ink.max(2048));
         trim(&mut self.marks, marks.max(256));
+        trim(&mut self.mark_ends, marks.max(256));
         trim(&mut self.foreground, images.max(16));
     }
 
@@ -71,10 +73,13 @@ impl Cells {
             let marks = v.cell.zerowidth();
             let decorated = flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
             if !masked && !decorated && c == ' ' && marks.is_none() { return; }
-            if let Some(marks) = marks { self.marks.extend_from_slice(marks); }
+            if let Some(marks) = marks {
+                self.marks.extend_from_slice(marks);
+                self.mark_ends.push(self.marks.len());
+            }
             let underline = if decorated { v.cell.underline_color().map(|color| palette.resolve(color, overrides)) } else { None };
             let two = wide || aster_gfx::icon_fit::is_icon(c) && terminal.blank_cell(line, v.col + 1);
-            self.ink.push(Ink { line, col: v.col, c, flags, selected: v.selected, two, fg, bg, underline, marks_end: self.marks.len() });
+            self.ink.push(Ink { col: v.col, c, flags, selected: v.selected, two, fg, bg, underline, has_marks: marks.is_some() });
         });
         if let Some((start, end, color)) = run { paint(start, end - start, color); }
     }

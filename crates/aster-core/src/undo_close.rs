@@ -87,7 +87,8 @@ impl App {
         if !tab.root.panes().iter().any(|&id| self.can_undo_pane(id)) {
             return self.close_tab(index);
         }
-        let tab = self.tabs.remove(index);
+        let mut tab = self.tabs.remove(index);
+        tab.command_watch.rearm(self.clock());
         self.mru.remove(tab.key);
         self.keep_closed(index, Place::Tab(tab));
         self.after_tab_removed(index);
@@ -150,6 +151,7 @@ impl App {
         self.tabs.insert(index, tab);
         self.activate(index);
         self.mru.visit(key);
+        self.schedule_timer();
         true
     }
 
@@ -192,13 +194,13 @@ impl App {
         })
     }
 
-    pub(crate) fn saved_closed_tabs(&self) -> Vec<TabState> {
-        let mut saved = self.closed_tabs.clone();
-        saved.extend(self.pending_closes.iter().filter(|p| p.workspace == self.workspace).filter_map(|p| match &p.place {
+    pub(crate) fn saved_closed_tabs(&self, workspace: &Option<String>, history: &[TabState]) -> Vec<TabState> {
+        let pending = self.pending_closes.iter().rev().filter(|p| &p.workspace == workspace).filter_map(|p| match &p.place {
             Place::Tab(tab) => self.capture_tab(tab, false),
             _ => None,
-        }));
-        saved.drain(..saved.len().saturating_sub(CLOSED_TABS));
+        });
+        let mut saved: Vec<_> = pending.chain(history.iter().rev().cloned()).take(CLOSED_TABS).collect();
+        saved.reverse();
         saved
     }
 

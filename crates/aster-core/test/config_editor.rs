@@ -170,3 +170,22 @@ fn disabled_save_does_not_validate_or_write_but_shortcut_saves_once() {
     key(&mut app, Key::Char('S'));
     assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::SaveRawConfig { .. })).count(), 1);
 }
+
+#[test]
+fn closed_settings_only_load_latest_clean_source_on_open() {
+    let mut app = App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}));
+    app.set_config_editor_source(Ok(Some(ORIGINAL.into())));
+    app.set_config_editor_source(Ok(Some(CHANGED.into())));
+    assert_eq!(app.config_editor.revision, 0);
+    assert_eq!(app.config_editor.file.text(), "");
+    app.run(Action::Settings);
+    assert_eq!(app.config_editor.revision, 1);
+    assert_eq!(app.config_editor.file.text(), CHANGED);
+    app.config_editor.file.insert(" ");
+    app.config_editor.changed();
+    app.settings = None;
+    app.set_config_editor_source(Ok(Some(ORIGINAL.into())));
+    assert!(app.config_editor.conflict());
+    assert!(!app.config_editor.deferred);
+    assert!(app.config_editor.file.text().contains("19"));
+}

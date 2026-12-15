@@ -61,3 +61,17 @@ fn safe_mode_and_file_profiles_reach_the_window() {
     a.set_detected_profiles(vec![Profile::new("local:a", "A", "a.exe", &[]), extra]);
     assert!(a.find_profile("file:hosts:box").is_some());
 }
+
+#[test]
+fn inspector_count_and_single_command_follow_retained_history() {
+    let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "a.exe", &[])], true, None, Arc::new(|| {}));
+    app.open_default_tab();
+    let id = app.focused_pane().unwrap();
+    let terminal = app.terminal(id).unwrap().clone();
+    terminal.lock().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07first\r\n\x1b]133;C\x07one\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07second\r\n\x1b]133;C\x07two\r\n\x1b]133;D;1\x07");
+    assert!(app.inspector_text(id).unwrap().contains("on, 2 commands"));
+    let entries = terminal.lock().command_history();
+    let second = entries.iter().find(|e| e.command == "second").unwrap();
+    app.export_command_markdown(id, &second.id.to_string());
+    assert!(app.take_effects().iter().any(|e| matches!(e, crate::app::Effect::OpenText { text, .. } if text.contains("second") && text.contains("two") && !text.contains("first"))));
+}

@@ -70,6 +70,7 @@ pub(crate) fn line_matches<'a>(rules: impl IntoIterator<Item = &'a Rule>, text: 
     spans
 }
 
+#[cfg(test)]
 pub(crate) fn visible<'a>(terminal: &Terminal, rules: impl IntoIterator<Item = &'a Rule> + Clone) -> Vec<Highlight> {
     if rules.clone().into_iter().next().is_none() { return Vec::new(); }
     let mut out = Vec::new();
@@ -84,19 +85,109 @@ pub(crate) fn visible<'a>(terminal: &Terminal, rules: impl IntoIterator<Item = &
 }
 
 #[derive(Default)]
-pub(crate) struct Cache {
-    key: Option<(u64, usize, aster_vt::Size, u64)>,
+struct Row {
+    generation: u64,
+    text: String,
+    cells: Vec<(usize, usize)>,
+    wraps: bool,
+    dirty: bool,
+    height: usize,
     spans: Vec<Highlight>,
 }
 
+impl Row {
+    fn capture(&mut self, terminal: &Terminal, line: usize, generation: u64) {
+        use aster_vt::Flags;
+        self.generation = generation;
+        self.dirty = true;
+        self.text.clear();
+        self.cells.clear();
+        self.wraps = false;
+        self.text.reserve(terminal.size().cols);
+        self.cells.reserve(terminal.size().cols);
+        terminal.visible_row(line, |v| {
+            self.wraps = v.cell.flags.contains(Flags::WRAPLINE);
+            if v.cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { return; }
+            self.text.push(v.cell.c);
+            self.cells.push((line, v.col));
+            if let Some(extra) = v.cell.zerowidth() {
+                self.text.extend(extra);
+                self.cells.extend(std::iter::repeat_n((line, v.col), extra.len()));
+            }
+        });
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Cache {
+    key: Option<(usize, aster_vt::Size, bool, u64)>,
+    rows: Vec<Row>,
+    text: String,
+    cells: Vec<(usize, usize)>,
+    changed: bool,
+}
+
 impl Cache {
-    pub(crate) fn visible<'a>(&mut self, terminal: &Terminal, generation: u64, rules: impl IntoIterator<Item = &'a Rule> + Clone) -> &[Highlight] {
-        let key = (terminal.seq(), terminal.display_offset(), terminal.size(), generation);
-        if self.key != Some(key) {
-            self.spans = visible(terminal, rules);
-            self.key = Some(key);
+    pub(crate) fn capture(&mut self, terminal: &Terminal, generation: u64, enabled: bool, generations: impl Iterator<Item = u64>) {
+        if !enabled {
+            if self.key.is_some() { *self = Self::default(); }
+            return;
         }
-        &self.spans
+        let key = (terminal.display_offset(), terminal.size(), terminal.mode().contains(aster_vt::TermMode::ALT_SCREEN), generation);
+        let reset = self.key != Some(key);
+        self.key = Some(key);
+        self.rows.resize_with(terminal.size().rows, Row::default);
+        for (line, (row, current)) in self.rows.iter_mut().zip(generations).enumerate() {
+            if reset || current != row.generation {
+                row.capture(terminal, line, current);
+                self.changed = true;
+            }
+        }
+    }
+
+    pub(crate) fn resolve<'a>(&mut self, rules: impl IntoIterator<Item = &'a Rule> + Clone) -> impl Iterator<Item = &Highlight> {
+        if self.changed {
+            let mut first = 0;
+            while first < self.rows.len() {
+                let mut end = first + 1;
+                while end < self.rows.len() && self.rows[end-1].wraps { end += 1; }
+                let group = &mut self.rows[first..end];
+                if group[0].height != group.len() || group.iter().any(|row| row.dirty) {
+                    for row in group.iter_mut() {
+                        row.spans.clear();
+                        row.dirty = false;
+                        row.height = 0;
+                    }
+                    group[0].height = group.len();
+                    if group.len() > 1 {
+                        self.text.clear();
+                        self.cells.clear();
+                        for row in group.iter() {
+                            self.text.push_str(&row.text);
+                            self.cells.extend_from_slice(&row.cells);
+                        }
+                    }
+                    let head = &mut group[0];
+                    let (text, cells) = if head.height == 1 { (&head.text, &head.cells) } else { (&self.text, &self.cells) };
+                    let matches = line_matches(rules.clone(), text);
+                    for (start, end, color) in matches {
+                        for (line, start, end) in crate::links::segments(cells, start, end) {
+                            head.spans.push(Highlight { line, start, end, color });
+                        }
+                    }
+                }
+                first = end;
+            }
+            self.changed = false;
+        }
+        self.rows.iter().flat_map(|row| &row.spans)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible<'a>(&mut self, terminal: &mut Terminal, generation: u64, rules: impl IntoIterator<Item = &'a Rule> + Clone) -> Vec<Highlight> {
+        let gens = terminal.row_generations().to_vec();
+        self.capture(terminal, generation, rules.clone().into_iter().next().is_some(), gens.into_iter());
+        self.resolve(rules).cloned().collect()
     }
 }
 
@@ -150,8 +241,8 @@ impl Jump {
     }
 }
 
-pub(crate) fn combined_pattern<'a>(rules: impl IntoIterator<Item = &'a HighlightRule>) -> Option<String> {
-    let parts: Vec<String> = rules.into_iter().filter(|rule| !rule.pattern.is_empty() && regex::Regex::new(&rule.pattern).is_ok()).map(|rule| format!("(?:{})", rule.pattern)).collect();
+fn combined_pattern<'a>(rules: impl IntoIterator<Item = &'a Rule>) -> Option<String> {
+    let parts: Vec<_> = rules.into_iter().map(|rule| format!("(?:{})", rule.regex.as_str())).collect();
     (!parts.is_empty()).then(|| parts.join("|"))
 }
 
@@ -174,9 +265,10 @@ pub(crate) fn watcher(global: &[Rule], profile: &[Rule], id: &str) -> Option<ast
 impl App {
     pub(crate) fn matched_picks(&self, pane: crate::panes::PaneId) -> Vec<crate::overlay::Pick> {
         let Some(p) = self.panes.get(&pane) else { return Vec::new() };
-        p.terminal.lock().collected_lines().rev().map(|line| crate::overlay::Pick {
-            label: line.text.to_string(), value: line.id.to_string(),
-            hint: crate::ssh_status::ago(line.time.elapsed().unwrap_or_default()), ..Default::default()
+        let matches: Vec<_> = p.terminal.lock().collected_lines().rev().map(|line| (line.text.clone(), line.id, line.time)).collect();
+        matches.into_iter().map(|(text, id, time)| crate::overlay::Pick {
+            collected: Some(text), value: id.to_string(),
+            hint: crate::ssh_status::ago(time.elapsed().unwrap_or_default()), ..Default::default()
         }).collect()
     }
 
@@ -232,7 +324,7 @@ impl App {
         let profile = self.config.profiles.iter().find(|p| p.id == pane.profile.id).unwrap_or(&pane.profile);
         let Some(terminal) = self.focused_terminal() else { return };
         if self.highlight_jump.as_ref().is_none_or(|jump| jump.generation != self.highlight_generation || jump.profile != profile.highlights) {
-            let Some(pattern) = combined_pattern(self.config.highlights.iter().chain(&profile.highlights)) else {
+            let Some(pattern) = combined_pattern(self.highlight_rules.iter().chain(&pane.highlight_rules)) else {
                 return self.highlight_notice(t("No highlight rules are set up"));
             };
             let options = aster_vt::search::SearchOptions { regex: true, case_sensitive: true, whole_word: false };

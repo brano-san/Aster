@@ -52,7 +52,7 @@ impl App {
     pub(crate) fn ssh_toolbar_buttons(&self, pane: PaneId) -> [bool; 3] {
         let reconnect = self.panes.get(&pane).is_some_and(|pane| pane.retry_launch.is_some());
         let native = self.config.ssh.client == crate::config::SshClient::Native;
-        let files = self.can_browse(pane) && self.ssh_forwards.contains_key(&pane) && !self.ssh_auth.contains_key(&pane);
+        let files = self.can_browse(pane);
         [reconnect, files, native]
     }
 

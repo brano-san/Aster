@@ -255,7 +255,8 @@ impl App {
             self.dirty = true;
             return true;
         }
-        if let Some(i) = geo.hit_row(x, y, browser.scroll).filter(|&i| i < browser.rows.len()) {
+        let scroll = self.list_motion.sidebar.presented(browser.scroll, browser.rows.len().saturating_sub(geo.visible()) as f32);
+        if let Some(i) = geo.hit_row(x, y, scroll).filter(|&i| i < browser.rows.len()) {
             let kind = browser.rows[i].kind.clone();
             browser.selected = i;
             browser.focus = Focus::Tree;
@@ -289,8 +290,7 @@ impl App {
         if let Some(geo) = self.snippet_geometry().filter(|g| g.rect.contains(x, y)) {
             let p = self.snippet_panel.as_mut().unwrap();
             let delta = pixels.map_or(dy * 3.0, |px| px / geo.row_height);
-            p.scroll = p.scroll.saturating_add_signed((-delta).round() as isize).min(p.names.len().saturating_sub(geo.visible()));
-            self.dirty = true;
+            self.dirty |= self.list_motion.snippets.wheel(&mut p.scroll, p.names.len().saturating_sub(geo.visible()), delta, pixels.is_some());
             return true;
         }
         let Some(geo) = self.sidebar_geometry().filter(|geo| geo.rect.contains(x, y)) else { return false };

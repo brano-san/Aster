@@ -6,11 +6,7 @@ use crate::profile::Profile;
 use std::sync::Arc;
 
 fn app(tabs: usize) -> App {
-    let mut a = App::new(Config::default(), vec![Profile::new("local:a", "Shell", "a.exe", &[])], true, None, Arc::new(|| {}));
-    a.set_viewport(1000, 700, 1.0);
-    for _ in 0..tabs {
-        a.open_default_tab();
-    }
+    let mut a = crate::support::with_tabs(Profile::new("local:a", "Shell", "a.exe", &[]), tabs);
     a.set_children_probe(Arc::new(|pid| if pid == 7 { vec!["ping.exe".to_owned(), "vim.exe".to_owned()] } else { Vec::new() }));
     a.take_effects();
     a
@@ -192,4 +188,34 @@ fn one_batch_per_close_deduplicates_pids_and_errors_require_confirmation() {
     assert!(!a.close_confirm().unwrap().programs.is_empty());
     key(&mut a, Key::Escape);
     assert!(a.close_confirm().is_none());
+}
+
+#[test]
+fn watch_rearms_after_move_or_undo() {
+    for moving in [true, false] {
+        let mut a = app(2);
+        let mut b = app(0);
+        a.config.terminal.undo_close_seconds = 30;
+        busy(&mut a, 0);
+        let pane = a.tabs[0].focus;
+        let old = command_probe_id();
+        a.tabs[0].command_watch = CommandWatch::Polling { pane, after: 12, busy: true, request: old };
+        let owner = if moving {
+            assert!(a.move_live_pane(pane, &mut b));
+            a.command_probe_finished(old, Some(false));
+            &mut b
+        } else {
+            a.close_user_tab(0);
+            a.command_probe_finished(old, Some(false));
+            assert!(a.undo_close());
+            &mut a
+        };
+        owner.poll_commands(owner.clock());
+        let next = owner.take_effects().into_iter().find_map(|e| match e { Effect::ProbeCommand { request, .. } => Some(request), _ => None }).unwrap();
+        assert_ne!(old, next);
+        owner.command_probe_finished(old, Some(false));
+        assert!(owner.tabs.iter().any(|t| matches!(t.command_watch, CommandWatch::Polling { request, busy: true, after: 12, .. } if request == next)));
+        owner.command_probe_finished(next, Some(false));
+        assert!(owner.tabs.iter().any(|t| t.command_watch == CommandWatch::Finished));
+    }
 }

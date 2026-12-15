@@ -58,6 +58,13 @@ pub(crate) struct Groups {
     pub(crate) routes: HashMap<PaneId,(PaneId,u32)>,
 }
 
+fn distinct(tree: &Layout, seen: &mut HashSet<u32>) -> bool {
+    match tree {
+        Layout::Pane(id) => seen.insert(*id),
+        Layout::Split { a, b, .. } => distinct(a, seen) && distinct(b, seen),
+    }
+}
+
 struct Group {
     windows: HashMap<u32,u64>,
     names: HashMap<u32,String>,
@@ -166,18 +173,7 @@ impl App {
                 group.successful_listing |= success && token == Some(group.token);
                 if !found.is_empty() || group.verified && complete {
                     group.verified = true;
-                    let ids: HashSet<_> = found.iter().map(|f| f.0).collect();
-                    group.windows.retain(|id,key| {
-                        if !complete || ids.contains(id) { return true; }
-                        self.remove_mux_tab(*key);
-                        false
-                    });
-                    group.leaves.retain(|_,p| self.panes.contains_key(p));
-                    if complete { group.names.retain(|id,_| ids.contains(id)); }
-                    for (id,tree,name) in found {
-                        group.names.insert(id,name);
-                        self.mux_layout(source,&mut group,id,&tree);
-                    }
+                    self.mux_listing(source, &mut group, found, complete);
                 }
                 let again = std::mem::take(&mut group.relist) || group.queued.iter().any(|id| !group.windows.contains_key(id));
                 group.queued.clear();
@@ -204,7 +200,7 @@ impl App {
                 }
             }
             Event::Tree(window,tree) => {
-                self.mux_layout(source,&mut group,window,&tree);
+                self.mux_layout(source, &mut group, window, &tree, None, false);
             }
             Event::Output(..) => unreachable!(),
         }
@@ -223,27 +219,70 @@ impl App {
         self.effects.push(Effect::Write {pane:source,bytes});
     }
 
-    fn mux_layout(&mut self,source: PaneId,group: &mut Group,window: u32,tree: &Layout) {
+    fn mux_listing(&mut self, source: PaneId, group: &mut Group, found: Vec<(u32, Layout, String)>, complete: bool) {
+        let mut windows = HashSet::new();
+        let mut members = HashSet::new();
+        if complete && !found.iter().all(|(id, tree, _)| windows.insert(*id) && distinct(tree, &mut members)) { return; }
+        if members.len() > 64 {
+            if !group.warned {
+                self.toast(crate::i18n::t("Multiplexer window or pane limit reached").into(), crate::app::TOAST);
+                group.warned = true;
+            }
+            return;
+        }
+        for (window, tree, name) in found {
+            self.mux_layout(source, group, window, &tree, Some(name), complete);
+        }
+        if !complete { return; }
+        group.names.retain(|id, _| windows.contains(id));
+        group.windows.retain(|id, key| {
+            if windows.contains(id) { return true; }
+            if let Some(i) = self.tabs.iter().position(|t| t.key == *key) {
+                self.tabs.remove(i);
+                self.mru.remove(*key);
+                self.after_tab_removed(i);
+            } else if let Some((space, index)) = self.workspaces.iter_mut().find_map(|space| {
+                let index = space.tabs.iter().position(|t| t.key == *key)?;
+                Some((space, index))
+            }) {
+                space.tabs.remove(index);
+                space.mru.remove(*key);
+                space.active = space.active.saturating_sub(usize::from(index < space.active)).min(space.tabs.len().saturating_sub(1));
+            }
+            false
+        });
+        group.leaves.retain(|remote, pane| {
+            if members.contains(remote) { return true; }
+            self.multiplexers.routes.remove(pane);
+            self.release_pane(*pane);
+            false
+        });
+    }
+
+    fn mux_layout(&mut self, source: PaneId, group: &mut Group, window: u32, tree: &Layout, name: Option<String>, complete: bool) {
         fn build(tree: &Layout, leaf: &mut impl FnMut(u32)->PaneId) -> Node {
             match tree {
                 Layout::Pane(id) => Node::Leaf(leaf(*id)),
                 Layout::Split {horizontal,first,total,a,b} => Node::Split { axis: if *horizontal {Axis::Horizontal} else {Axis::Vertical},ratio:*first as f32 / total.saturating_sub(1).max(1) as f32,expanded:None,a:Box::new(build(a,leaf)),b:Box::new(build(b,leaf)) },
             }
         }
-        fn distinct(tree: &Layout, seen: &mut HashSet<u32>) -> bool {
-            match tree { Layout::Pane(id) => seen.insert(*id), Layout::Split {a,b,..} => distinct(a,seen) && distinct(b,seen) }
-        }
         let mut members = HashSet::new();
         if !distinct(tree,&mut members) { return; }
         let existing = group.windows.get(&window).and_then(|key| self.all_tabs().find(|t| t.key == *key)).map(|t| t.root.panes()).unwrap_or_default();
-        if members.iter().any(|remote| group.leaves.get(remote).is_some_and(|id| !existing.contains(id))) { return; }
+        if !complete && members.iter().any(|remote| group.leaves.get(remote).is_some_and(|id| !existing.contains(id))) { return; }
         let other = group.leaves.values().filter(|p| !existing.contains(p)).count();
-        if (!group.windows.contains_key(&window) && group.windows.len() >= 32) || other + members.len() > 64 {
+        if !complete && ((!group.windows.contains_key(&window) && group.windows.len() >= 32) || other + members.len() > 64) {
             if !group.warned {
                 self.toast(crate::i18n::t("Multiplexer window or pane limit reached").into(),crate::app::TOAST);
                 group.warned = true;
             }
             return;
+        }
+        if let Some(name) = name {
+            if !group.names.contains_key(&window) && group.names.len() >= 1024 {
+                if let Some(id) = group.names.keys().find(|id| !group.windows.contains_key(id)).copied() { group.names.remove(&id); }
+            }
+            group.names.insert(window, name);
         }
         let title = group.names.get(&window).cloned().unwrap_or_else(|| crate::i18n::tf("Multiplexer window {id}",&[("id",&window.to_string())]));
         let root = build(tree,&mut |remote| {
@@ -264,10 +303,12 @@ impl App {
         });
         let panes = root.panes();
         if let Some(tab) = group.windows.get(&window).and_then(|k| self.tabs.iter_mut().chain(self.workspaces.iter_mut().flat_map(|w| &mut w.tabs)).find(|t| t.key == *k)) {
+            if let Some(name) = group.names.get(&window) { tab.title = Some(name.clone()); }
             let removed: Vec<_> = tab.root.panes().into_iter().filter(|p| !panes.contains(p)).collect();
             if !root.contains(tab.focus) { tab.focus = panes[0]; }
             tab.root = root;
             tab.zoomed = None;
+            if complete { return; }
             for p in removed {
                 if self.all_tabs().any(|t| t.root.contains(p)) { continue; }
                 self.multiplexers.routes.remove(&p);

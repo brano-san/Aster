@@ -187,6 +187,18 @@ impl Request {
                 drop(terminal);
                 crate::search_previews::apply(batch, patterns, &mut found, scope, cancelled)?;
             } else {
+                for hit in &mut found {
+                    if hit.first <= 32 || hit.preview.is_some() || hit.text.is_ascii() { continue; }
+                    let from = hit.first - 32;
+                    let mut skip = from;
+                    terminal.buffer_cells(hit.line, hit.line, |v| {
+                        if v.col < from && v.cell.flags.contains(aster_vt::Flags::WIDE_CHAR_SPACER) { skip -= 1; }
+                    });
+                    if skip != from {
+                        let text = std::iter::once('…').chain(hit.text.chars().skip(skip).take(128)).collect();
+                        hit.preview = Some(aster_vt::buffer_text::MatchPreview { text, highlight: None });
+                    }
+                }
                 drop(terminal);
             }
             hits.extend(found.into_iter().rev().map(|found| Hit { pane: source.pane, title: source.title.clone(), command: source.command, found }));
@@ -334,7 +346,7 @@ impl App {
         }
         let remaining = MAX_PANES - sources.len();
         if remaining != 0 {
-            sources.extend(self.hidden_workspace_search_panes().into_iter().take(remaining).filter_map(|(pane, title)| {
+            sources.extend(self.hidden_workspace_search_panes(remaining).into_iter().filter_map(|(pane, title)| {
                 let buffer = SearchBuffer::findable(self.panes.get(&pane)?);
                 Some(Source { previews: Default::default(), pane, buffer, title, command: None, next_line: None, rows: 0 })
             }));

@@ -38,6 +38,28 @@ pub(crate) fn preview_state(vt: &aster_vt::Terminal, row: i32) -> Option<PemStat
     scan_history(vt, row, SCAN_LIMIT, |_, _| {})
 }
 
+fn saved_prefix(vt: &aster_vt::Terminal, lines: &[String]) -> Option<PemState> {
+    let (top, mut row) = vt.buffer_lines();
+    let last = lines.last()?;
+    if last.trim().is_empty() || last.starts_with('\x1b') && last.ends_with('\x07') { return None; }
+    let mut text = String::new();
+    for _ in 0..SCAN_LIMIT {
+        if row < top { return None; }
+        let start = vt.logical_start(row);
+        vt.read_logical_text(start, &mut text);
+        if !text.trim_end().is_empty() {
+            let mut first = start;
+            for _ in 1..lines.len() {
+                if first <= top { return None; }
+                first = vt.logical_start(first - 1);
+            }
+            return preview_state(vt, first);
+        }
+        row = start - 1;
+    }
+    None
+}
+
 fn copy_state(vt: &aster_vt::Terminal, row: i32) -> PemState {
     preview_state(vt, row).unwrap_or(PemState(true))
 }
@@ -140,31 +162,71 @@ impl Patterns {
     }
 
     pub fn stream_spans(&self, line: &str, pem: &mut PemState) -> Vec<Range<usize>> {
-        if !line.as_bytes().contains(&27) { return self.spans(line, pem); }
-        static ESCAPES: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])").unwrap());
-        let mut raw_pem = *pem;
-        let mut spans = self.spans(line, &mut raw_pem);
-        let mut plain = String::new();
-        let mut offsets = Vec::new();
-        let mut last = 0;
-        for escape in ESCAPES.find_iter(line) {
-            plain.push_str(&line[last..escape.start()]);
-            offsets.extend(last..escape.start());
-            last = escape.end();
-        }
-        plain.push_str(&line[last..]);
-        offsets.extend(last..line.len());
-        spans.extend(self.spans(&plain, pem).into_iter().map(|range| offsets[range.start]..offsets[range.end - 1] + 1));
-        Self::merge(spans)
+        self.stream_ranges(line, pem, false)
     }
 
-    pub(crate) fn mask_saved_lines(&self, mut lines: Vec<String>) -> Vec<String> {
+    fn stream_ranges(&self, line: &str, pem: &mut PemState, adjacent: bool) -> Vec<Range<usize>> {
+        static ESCAPES: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])").unwrap());
+        let mut spans: Vec<Range<usize>> = Vec::new();
+        let mut append = |range: Range<usize>| {
+            if let Some(last) = spans.last_mut().filter(|last| range.start < last.end || adjacent && range.start == last.end) {
+                last.end = last.end.max(range.end);
+            } else { spans.push(range); }
+        };
+        if !line.as_bytes().contains(&27) {
+            self.visit_ranges(line, pem.observe(line), |range| { append(range); Ok(()) }).unwrap();
+            return spans;
+        }
+        let mut raw: Vec<Range<usize>> = Vec::new();
+        let mut state = *pem;
+        self.visit_ranges(line, state.observe(line), |range| {
+            if let Some(last) = raw.last_mut().filter(|last| adjacent && last.end == range.start) {
+                last.end = range.end;
+            } else { raw.push(range); }
+            Ok(())
+        }).unwrap();
+        let plain = ESCAPES.replace_all(line, "");
+        let mut escapes = ESCAPES.find_iter(line).peekable();
+        let mut skipped = 0;
+        let mut raw = raw.into_iter().peekable();
+        self.visit_ranges(&plain, pem.observe(&plain), |range| {
+            while escapes.peek().is_some_and(|e| e.start() <= range.start + skipped) {
+                skipped += escapes.next().unwrap().len();
+            }
+            let start = range.start + skipped;
+            while escapes.peek().is_some_and(|e| e.start() < range.end + skipped) {
+                skipped += escapes.next().unwrap().len();
+            }
+            while raw.peek().is_some_and(|r| r.start <= start) { append(raw.next().unwrap()); }
+            append(start..range.end + skipped);
+            Ok(())
+        }).unwrap();
+        raw.for_each(append);
+        spans
+    }
+
+    pub(crate) fn saved_tail(&self, terminal: &crate::app::Shared, limit: usize) -> Vec<String> {
+        let vt = terminal.lock();
+        let lines = vt.saved_tail_with(limit, |text| std::borrow::Cow::Owned(self.redact(text)));
+        let state = if lines.len() < limit || lines.is_empty() {
+            PemState::default()
+        } else {
+            saved_prefix(&vt, &lines).unwrap_or_else(PemState::unknown)
+        };
+        drop(vt);
+        self.mask_saved_from(lines, state)
+    }
+
+    pub(crate) fn mask_saved_lines(&self, lines: Vec<String>) -> Vec<String> {
+        self.mask_saved_from(lines, PemState::default())
+    }
+
+    fn mask_saved_from(&self, mut lines: Vec<String>, mut pem: PemState) -> Vec<String> {
         if lines.iter().any(|line| line.contains('\n')) {
             let mut bytes = lines.join("\n").into_bytes();
-            self.mask_bytes(&mut bytes);
+            self.mask_stream(&mut bytes, &mut pem);
             return String::from_utf8_lossy(&bytes).split('\n').map(str::to_owned).collect();
         }
-        let mut pem = PemState::default();
         for line in &mut lines {
             let mut bytes = std::mem::take(line).into_bytes();
             self.mask_stream(&mut bytes, &mut pem);
@@ -179,25 +241,27 @@ impl Patterns {
 
     fn mask_stream(&self, bytes: &mut [u8], pem: &mut PemState) {
         for line in bytes.split_mut(|b| *b == b'\n') {
-            if let Ok(text) = std::str::from_utf8(line) {
-                for span in self.stream_spans(text, pem) { line[span].fill(b'*'); }
-            } else {
-                let mut text = String::new();
-                let mut offsets = Vec::new();
-                let mut at = 0;
-                for chunk in line.utf8_chunks() {
-                    text.push_str(chunk.valid());
-                    offsets.extend(at..at + chunk.valid().len());
-                    at += chunk.valid().len();
-                    if !chunk.invalid().is_empty() {
-                        text.push('\u{fffd}');
-                        offsets.extend([at; 3]);
-                        at += chunk.invalid().len();
+            let text = String::from_utf8_lossy(line);
+            let mut ranges = self.stream_ranges(&text, pem, true);
+            if matches!(text, std::borrow::Cow::Owned(_)) && !ranges.is_empty() {
+                let mut chunks = line.utf8_chunks().peekable();
+                let (mut original, mut converted) = (0, 0);
+                let mut boundary = |at: usize| {
+                    while let Some(chunk) = chunks.peek() {
+                        let valid = chunk.valid().len();
+                        if at <= converted + valid { break; }
+                        original += valid + chunk.invalid().len();
+                        converted += valid + 3;
+                        chunks.next();
                     }
+                    original + (at - converted)
+                };
+                for span in &mut ranges {
+                    span.start = boundary(span.start);
+                    span.end = boundary(span.end);
                 }
-                offsets.push(at);
-                for span in self.stream_spans(&text, pem) { line[offsets[span.start]..offsets[span.end]].fill(b'*'); }
             }
+            for span in ranges { line[span].fill(b'*'); }
         }
     }
 
@@ -282,7 +346,7 @@ impl Patterns {
         }
     }
 
-    fn visit_ranges(&self, line: &str, pem: Option<Range<usize>>, mut emit: impl FnMut(Range<usize>) -> std::io::Result<()>) -> std::io::Result<()> {
+    pub(crate) fn visit_ranges(&self, line: &str, pem: Option<Range<usize>>, mut emit: impl FnMut(Range<usize>) -> std::io::Result<()>) -> std::io::Result<()> {
         use std::cmp::Reverse;
         let mut pending: Option<Range<usize>> = None;
         let mut streams = Vec::new();
@@ -365,32 +429,58 @@ impl Patterns {
     }
 
     pub(crate) fn selection(&self, vt: &aster_vt::Terminal) -> SelectionMask {
+        let version = vt.buffer_version();
         let mut masked = SelectionMask::default();
-        let mut row = None;
+        let mut text = String::new();
         let mut pem = PemState::default();
-        let mut line = None;
+        let mut logical = None;
+        let mut page = None;
+        let mut page_start = 0;
+        let mut byte_offset = 0;
+        let mut cell_index = 0;
         let mut spans = Vec::new();
+        let mut span = 0;
         let mut previous = None;
+        let mut index = 0;
         vt.selected_cells_at(|entry| {
             let Some((point, _)) = entry else { previous = None; return };
-            if row.is_none_or(|last| last < point.line.0) {
-                let Some(next) = vt.logical_line_at(point.line.0) else { return };
-                if row != Some(next.first - 1) { pem = copy_state(vt, next.first); }
-                row = Some(next.last);
-                spans = self.spans(&next.text, &mut pem);
-                line = Some(next);
+            let row = point.line.0;
+            let col = point.column.0;
+            if logical.is_none_or(|end| row >= end) {
+                let first = vt.logical_start(row);
+                if logical != Some(first) { pem = copy_state(vt, first); }
+                logical = Some(vt.read_logical_text(first, &mut text));
+                spans = self.spans(&text, &mut pem);
+                span = 0;
+                previous = None;
+                page = None;
+                page_start = first;
+                byte_offset = 0;
             }
-            let Some(logical) = &line else { return };
-            let coordinate = (point.line.0, point.column.0);
-            let cell = logical.cells.binary_search_by_key(&coordinate, |cell| (cell.row, cell.columns.start))
-                .ok().map(|index| &logical.cells[index]);
-            let hit = cell.and_then(|cell| {
-                if cell.private { return Some((logical.first, usize::MAX)); }
-                let i = spans.partition_point(|range| range.end <= cell.bytes.start);
-                spans.get(i).filter(|range| range.start < cell.bytes.end).map(|range| (logical.first, range.start))
-            });
-            if let Some(id) = hit { masked.0.insert(coordinate, previous != Some(id)); }
+            while page.as_ref().is_none_or(|p: &aster_vt::buffer_text::LogicalLine| p.last < row) {
+                if let Some(old) = page.take() {
+                    page_start = old.last + 1;
+                    byte_offset += old.text.len();
+                }
+                let fragment = vt.buffer_fragment(version, page_start, 128, (row,col)..(i32::MAX,0)).expect("selection inside locked buffer");
+                page = Some(fragment.line);
+                cell_index = 0;
+            }
+            let cells = &page.as_ref().unwrap().cells;
+            while cells.get(cell_index).is_some_and(|c| (c.row,c.columns.start) < (row,col)) { cell_index += 1; }
+            let hit = match cells.get(cell_index).filter(|c| (c.row,c.columns.start) == (row,col)) {
+                Some(cell) if !cell.private => {
+                    while spans.get(span).is_some_and(|r| r.end <= byte_offset + cell.bytes.start) { span += 1; }
+                    spans.get(span).filter(|r| r.start < byte_offset + cell.bytes.end).map(|r| r.start)
+                }
+                _ => Some(usize::MAX),
+            };
+            if let Some(id) = hit {
+                if previous == Some(id) { masked.0.last_mut().unwrap().end += 1; }
+                else { masked.0.push(index..index + 1); }
+            }
             previous = hit;
+            index += 1;
         });
         masked
     }
@@ -420,19 +510,27 @@ impl Patterns {
 }
 
 #[derive(Default)]
-pub(crate) struct SelectionMask(std::collections::BTreeMap<(i32, usize), bool>);
+pub(crate) struct SelectionMask(Vec<Range<usize>>);
 
 impl SelectionMask {
-    pub(crate) fn replacement(&self, point: aster_vt::Point) -> Option<&'static str> {
-        self.0.get(&(point.line.0, point.column.0)).map(|start| if *start { "[redacted]" } else { "" })
+    pub(crate) fn replacements(&self) -> impl FnMut() -> Option<&'static str> + '_ {
+        let mut ranges = self.0.iter().peekable();
+        let mut index = 0;
+        move || {
+            let at = index;
+            index += 1;
+            if ranges.peek().is_some_and(|range| range.end <= at) { ranges.next(); }
+            ranges.peek().filter(|range| range.start <= at).map(|range| if range.start == at { "[redacted]" } else { "" })
+        }
     }
 
     pub(crate) fn text(&self, vt: &aster_vt::Terminal) -> Option<String> {
         if self.0.is_empty() { return vt.selection_text(); }
         let mut text = String::new();
+        let mut replacement = self.replacements();
         vt.selected_cells_at(|entry| match entry {
             None => text.push('\n'),
-            Some((point, cell)) => match self.replacement(point) {
+            Some((_, cell)) => match replacement() {
                 Some(replacement) => text.push_str(replacement),
                 None => {
                     text.push(cell.c);
@@ -464,10 +562,10 @@ impl crate::app::App {
         if !inner.contains(x, y) { return None; }
         let (line, col, _) = self.cell_at(pane, rect, x, y);
         let hit = self.panes.get(&pane)?.screen_mask.row(line).iter().find(|hit| hit.columns.contains(&col))?;
-        Some((pane, hit.value.as_ref()))
+        Some((pane, &hit.value))
     }
 
-    pub(crate) fn secret_at(&mut self, x: f32, y: f32) -> Option<String> {
+    pub(crate) fn secret_at(&mut self, x: f32, y: f32) -> Option<Secret> {
         if self.config.privacy.mask_secrets == crate::config::MaskSecrets::Off { return None; }
         let (pane, rect) = self.pane_at(x, y)?;
         let inner = crate::view::pane_inner_with(self.pane_terminal_rect(pane, rect), self.ui(), &self.config.terminal);
@@ -476,9 +574,8 @@ impl crate::app::App {
         let state = self.panes.get_mut(&pane)?;
         let terminal = self.rewind.as_ref().filter(|v| v.pane == pane).map_or(&state.terminal, |v| &v.screen);
         let mut vt = terminal.lock();
-        let generations = vt.row_generations().to_vec();
-        state.screen_mask.update(&mut vt, self.secret_patterns.as_ref()?, &generations);
-        state.screen_mask.row(line).iter().find(|hit| hit.columns.contains(&col)).map(|hit| hit.value.to_string())
+        state.screen_mask.refresh(&mut vt, self.secret_patterns.as_ref()?);
+        state.screen_mask.row(line).iter().find(|hit| hit.columns.contains(&col)).map(|hit| hit.value.clone())
     }
 
     pub(crate) fn selection_mask(&self, terminal: &aster_vt::Terminal) -> SelectionMask {
@@ -490,10 +587,32 @@ impl crate::app::App {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
+pub(crate) struct Secret {
+    text: std::sync::Arc<String>,
+    bytes: Range<usize>,
+}
+
+impl std::ops::Deref for Secret {
+    type Target = str;
+
+    fn deref(&self) -> &str { &self.text[self.bytes.clone()] }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("[redacted]") }
+}
+
+impl PartialEq for Secret {
+    fn eq(&self, other: &Self) -> bool {
+        (std::sync::Arc::ptr_eq(&self.text, &other.text) && self.bytes == other.bytes) || **self == **other
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct CellSecret {
     pub columns: Range<usize>,
-    pub value: std::sync::Arc<str>,
+    pub value: Secret,
 }
 
 pub(crate) fn mapped_cells(
@@ -543,7 +662,7 @@ struct ScreenLine {
     before: PemState,
     after: PemState,
     generations: Vec<u64>,
-    text: String,
+    text: std::sync::Arc<String>,
     spans: Vec<Range<usize>>,
     height: usize,
     cells: Vec<Vec<CellSecret>>,
@@ -553,10 +672,12 @@ struct ScreenLine {
 pub(crate) struct Screen {
     lines: std::collections::BTreeMap<i64, ScreenLine>,
     last_start: Option<(i64, PemState)>,
+    prepared: Option<(u64, i32, i64, i32)>,
     pub(crate) pending: bool,
     view: i64,
     identity: Option<(u64, bool, usize, usize)>,
     output: u64,
+    pub(crate) generations: Vec<u64>,
     sticky: Option<(String, String)>,
 }
 
@@ -583,7 +704,15 @@ impl Screen {
         let identity = (epoch, vt.mode().contains(aster_vt::TermMode::ALT_SCREEN), vt.size().cols, vt.size().rows);
         if self.identity != Some(identity) { self.last_start = None; self.lines.clear(); self.identity = Some(identity); }
         self.view = offset + i64::from(top);
-        let first = vt.logical_start(top);
+        let seq = vt.output_seq();
+        let first = match self.prepared {
+            Some((version, viewport, shift, first)) if self.last_start.is_some() && (version, viewport, shift) == (seq, top, offset) => first,
+            _ => {
+                let first = vt.logical_start(top);
+                self.prepared = Some((seq, top, offset, first));
+                first
+            }
+        };
         let target = offset + i64::from(first);
         if let Some((_, state)) = self.last_start.filter(|(at, _)| *at == target) {
             self.pending = false;
@@ -596,6 +725,27 @@ impl Screen {
         self.pending = state.is_none();
         self.last_start = state.map(|state| (target, state));
         (first, state.unwrap_or(PemState(true)))
+    }
+
+    pub(crate) fn has_cache(&self) -> bool {
+        self.identity.is_some() || self.sticky.is_some()
+    }
+
+    pub(crate) fn refresh(&mut self, vt: &mut aster_vt::Terminal, patterns: &Patterns) -> &[u64] {
+        let (epoch, offset) = vt.history_coordinates();
+        let size = vt.size();
+        let identity = (epoch, vt.mode().contains(aster_vt::TermMode::ALT_SCREEN), size.cols, size.rows);
+        let same = self.identity == Some(identity) && !self.pending && self.output == vt.output_seq()
+            && self.view == offset - vt.display_offset() as i64;
+        let current = vt.row_generations();
+        if !same || current != self.generations {
+            let mut generations = std::mem::take(&mut self.generations);
+            generations.clear();
+            generations.extend_from_slice(current);
+            self.update(vt, patterns, &generations);
+            self.generations = generations;
+        }
+        &self.generations
     }
 
     pub(crate) fn update(&mut self, vt: &mut aster_vt::Terminal, patterns: &Patterns, generations: &[u64]) {
@@ -618,7 +768,7 @@ impl Screen {
                 let gens = generations[(row.max(top)-top) as usize..(line.last.min(bottom-1)-top+1) as usize].to_vec();
                 let before = pem;
                 let visible_start = (row.max(top) - row) as usize;
-                let spans = if let Some(entry) = cached.take().filter(|e| e.before == pem && e.text == line.text &&
+                let spans = if let Some(entry) = cached.take().filter(|e| e.before == pem && *e.text == line.text &&
                     e.visible_start == visible_start && e.generations == gens && e.height == height) {
                     pem = entry.after;
                     entry.spans
@@ -628,19 +778,19 @@ impl Screen {
                     patterns.window_spans(&line.text, pem.observe(&line.text), &line.cells[start..end])
                 };
                 let mut cells = vec![Vec::<CellSecret>::new(); gens.len()];
+                let text = std::sync::Arc::new(line.text);
                 for range in &spans {
                     let start = line.cells.partition_point(|cell| cell.bytes.end <= range.start);
                     if line.cells.get(start).is_none_or(|cell| cell.bytes.start >= range.end) { continue; }
-                    let value: std::sync::Arc<str> = line.text[range.clone()].into();
                     for cell in line.cells[start..].iter().take_while(|cell| cell.bytes.start < range.end) {
                         if !(top..bottom).contains(&cell.row) { continue; }
                         let hits = &mut cells[(cell.row-row.max(top)) as usize];
-                        if let Some(hit) = hits.last_mut().filter(|h| std::sync::Arc::ptr_eq(&h.value, &value) && h.columns.end == cell.columns.start) {
+                        if let Some(hit) = hits.last_mut().filter(|h| h.value.bytes == *range && h.columns.end == cell.columns.start) {
                             hit.columns.end = cell.columns.end;
-                        } else { hits.push(CellSecret { columns: cell.columns.clone(), value: value.clone() }); }
+                        } else { hits.push(CellSecret { columns: cell.columns.clone(), value: Secret { text: text.clone(), bytes: range.clone() } }); }
                     }
                 }
-                cached = Some(ScreenLine { visible_start, before, after: pem, text: line.text, height, generations: gens, cells, spans });
+                cached = Some(ScreenLine { visible_start, before, after: pem, text, height, generations: gens, cells, spans });
             }
             let entry = cached.unwrap();
             row += entry.height as i32;

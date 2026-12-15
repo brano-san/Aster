@@ -9,13 +9,27 @@ pub(crate) struct Lists {
     pub settings: Scroll,
     pub sidebar: Scroll,
     pub files: Scroll,
+    pub snippets: RowScroll,
+    pub workspaces: RowScroll,
 }
 
-pub(crate) struct Scroll(Tween);
+#[derive(Default)]
+pub(crate) struct RowScroll(f32);
+
+impl RowScroll {
+    pub fn wheel(&mut self, position: &mut usize, max: usize, delta: f32, precise: bool) -> bool {
+        let amount = if precise { self.0 - delta } else { (-delta).round() };
+        let next = (*position).min(max).saturating_add_signed(amount as isize).min(max);
+        self.0 = if !amount.is_finite() || next == 0 && amount < 0.0 || next == max && amount > 0.0 { 0.0 } else { amount.fract() };
+        std::mem::replace(position, next) != next
+    }
+}
+
+pub(crate) struct Scroll(Tween, Option<(f32, f32, Instant)>);
 
 impl Default for Scroll {
     fn default() -> Self {
-        Self(Tween::at(0.0))
+        Self(Tween::at(0.0), None)
     }
 }
 
@@ -34,7 +48,16 @@ impl Scroll {
         if self.0.target() == target { self.0.value(now, SLIDE) } else { target }
     }
 
+    pub fn presented(&self, target: f32, max: f32) -> f32 {
+        self.last_frame(target).filter(|&(_, bound, _)| bound == max).map_or(target, |(position, _, _)| position)
+    }
+
+    pub fn last_frame(&self, target: f32) -> Option<(f32, f32, Instant)> {
+        self.1.filter(|_| self.0.target() == target)
+    }
+
     pub fn retarget(&mut self, previous: f32, target: f32, animate: bool, now: Instant) {
+        if !animate || self.0.target() != previous { self.1 = None; }
         if self.0.target() != previous {
             self.0 = Tween::at(previous);
         }
@@ -47,7 +70,9 @@ impl Scroll {
         } else {
             self.0 = Tween::at(target);
         }
-        self.0.value(now, SLIDE).clamp(0.0, max)
+        let position = self.0.value(now, SLIDE).clamp(0.0, max);
+        self.1 = Some((position, max, now));
+        position
     }
 }
 

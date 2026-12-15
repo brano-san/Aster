@@ -104,7 +104,7 @@ impl App {
         let Some(terminal) = self.terminal(pane) else { return };
         let (entry, output) = {
             let terminal = terminal.lock();
-            (terminal.command_history().into_iter().find(|entry| entry.id == id), terminal.command_output(id))
+            (terminal.command_summary(id), terminal.command_output(id))
         };
         let (Some(entry), Some(output)) = (entry, output) else {
             return self.output_notice(t("This command is no longer in the buffer"));
@@ -121,7 +121,7 @@ impl App {
         let Some(terminal) = self.terminal(pane) else { return };
         let (entry, output) = {
             let terminal = terminal.lock();
-            (terminal.command_history().into_iter().find(|entry| entry.id == id), terminal.command_output(id))
+            (terminal.command_summary(id), terminal.command_output(id))
         };
         let (Some(entry), Some(output)) = (entry, output) else {
             return self.output_notice(t("This command is no longer in the buffer"));

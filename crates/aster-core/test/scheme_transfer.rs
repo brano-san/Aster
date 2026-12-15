@@ -95,3 +95,21 @@ fn scheme_files_strip_only_a_known_source_prefix() {
     assert_eq!(parse_scheme_file("Sample Moon.Xresources", &format!("! Source: sample\n{XRESOURCES}")).unwrap()[0].name, "Moon");
     assert_eq!(parse_scheme_file("SampleMoon.Xresources", &format!("! Source: sample\n{XRESOURCES}")).unwrap()[0].name, "SampleMoon");
 }
+
+#[test]
+fn import_rejects_an_invalid_middle_color_without_shifting_indices() {
+    let mut scheme = from_palette("Sample", &Palette::LIGHT);
+    scheme.colors[3] = "bad-color".into();
+    assert!(parse_scheme_file("sample.toml", &export_text(&[scheme])).is_err());
+}
+
+#[test]
+fn import_names_keep_suffix_gaps_case_and_independent_bases() {
+    let mut names = ImportNames::default();
+    for name in ["Blue", "blue 3", "Blue 6"] { assert_eq!(names.reserve(name), name); }
+    assert_eq!(names.reserve("BLUE"), "BLUE 2");
+    assert_eq!(names.reserve("Blue 2"), "Blue 2 2");
+    assert_eq!(names.reserve("blue"), "blue 4");
+    assert_eq!(names.reserve("Blue 5"), "Blue 5");
+    for i in 7..=2000 { assert_eq!(names.reserve("Blue"), format!("Blue {i}")); }
+}

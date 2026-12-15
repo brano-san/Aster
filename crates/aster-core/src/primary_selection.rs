@@ -27,7 +27,7 @@ pub(crate) enum Field {
 pub(crate) struct FieldLayout {
     pub field: Field,
     pub bounds: Rect,
-    pub text: String,
+    pub text: std::sync::Arc<str>,
     pub stops: Vec<(usize, f32)>,
 }
 
@@ -54,6 +54,7 @@ enum Destination { Terminal(PaneId, Vec<crate::paste_target::Recipient>), Field(
 pub(crate) struct Primary {
     pub enabled: bool,
     pub layout: RefCell<Vec<FieldLayout>>,
+    pub windows: RefCell<crate::input_layout::Cache>,
     selection: Option<Selection>,
     dragging: bool,
     serial: u64,
@@ -143,7 +144,7 @@ impl App {
     pub(crate) fn primary_field_down(&mut self, x: f32, y: f32, button: MouseButton, clicks: u8) -> bool {
         self.primary.cancel_request();
         if button != MouseButton::Left && !(self.primary.enabled && button == MouseButton::Middle) { return false; }
-        let hit = self.primary.layout.borrow().iter().rev().find(|l| l.bounds.contains(x, y)).map(|l| (l.field, l.offset(x), l.text.clone()));
+        let hit = self.primary.layout.borrow().iter().rev().find(|l| l.bounds.contains(x, y)).map(|l| (l.field, l.offset(x), l.text.to_string()));
         let Some((field, at, text)) = hit else { self.primary.reset_field(); return false };
         if !self.primary.enabled && !matches!(field, Field::FilePrompt(_)) { return false; }
         if self.active_field() != Some((field, text.as_str())) {
@@ -203,7 +204,7 @@ impl App {
     pub(crate) fn primary_field_move(&mut self, x: f32) -> bool {
         if !self.primary.dragging { return false; }
         if let Some(s) = &mut self.primary.selection {
-            if let Some(l) = self.primary.layout.borrow().iter().find(|l| l.field == s.field && l.text == s.text) {
+            if let Some(l) = self.primary.layout.borrow().iter().find(|l| l.field == s.field && l.text.as_ref() == s.text) {
                 s.cursor = l.offset(x);
             }
         }

@@ -24,6 +24,20 @@ impl TextBackend for Mono {
     }
 }
 
+pub(crate) fn with_tabs(profile: Profile, count: usize) -> App {
+    let mut a = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
+    a.set_viewport(1000, 700, 1.0);
+    for _ in 0..count { a.open_default_tab(); }
+    a
+}
+
+pub(crate) fn first_frame() -> (App, aster_gfx::text::Gfx<Mono>) {
+    let mut a = with_tabs(Profile::new("local:a", "a", "shell.exe", &[]), 1);
+    let mut g = aster_gfx::text::Gfx::new(Mono, 1024);
+    a.frame(&mut g, false);
+    (a, g)
+}
+
 pub(crate) fn ready(config: Config) -> App {
     let mut a = App::new(config, vec![Profile::new("local:a", "A", "a.exe", &[])], true, None, Arc::new(|| {}));
     a.set_viewport(1000, 700, 1.0);

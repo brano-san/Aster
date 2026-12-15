@@ -18,7 +18,7 @@ fn app(config: &str) -> App {
 #[test]
 fn steps_parse_commands_and_text() {
     let steps = parse_steps(&["split-right".into(), "text:make test\r".into()]).unwrap();
-    assert_eq!(steps, [Step::Action(Action::SplitRight, 30_000), Step::Text("make test\r".into())]);
+    assert!(matches!(steps.as_slice(), [Step::Action(Action::SplitRight, 30_000), Step::Text(text)] if text == "make test\r"));
     assert_eq!(parse_steps(&["no-such-command".into()]).unwrap_err(), "Unknown command in macro: no-such-command");
     assert!(parse_steps(&["macro.0".into()]).unwrap_err().starts_with("Macros cannot run other macros"));
     assert_eq!(Action::from_id("macro.2"), Some(Action::RunMacro(2)));
@@ -139,7 +139,7 @@ fn moving_waiting_macro_releases_output_observer() {
     let mut dest = app("");
     let id = source.focused_pane().unwrap();
     let term = source.focused_terminal().unwrap();
-    source.start_macro_steps(vec![Step::Output("never".into(), 30_000)]);
+    source.start_macro_steps(vec![Step::Output(regex::bytes::Regex::new("never").unwrap(), 30_000)]);
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     term.lock().set_output_observer(Some(Box::new(move |_| {
@@ -156,4 +156,17 @@ fn moving_waiting_macro_releases_output_observer() {
     assert!(source.running_macro.is_none());
     term.lock().feed(b"after");
     assert_eq!(calls.load(Ordering::Relaxed), before);
+}
+
+#[test]
+fn macro_output_partition_invariant() {
+    let bytes = format!("A{}Z", "x".repeat(5000));
+    for chunk in [bytes.len(), bytes.len() - 1, 1] {
+        let mut a = app("[[macros]]\nname='build'\nsteps=[{wait-output='Ax+Z'}]\n");
+        a.run(Action::RunMacro(0));
+        let term = a.focused_terminal().unwrap().clone();
+        for part in bytes.as_bytes().chunks(chunk) { term.lock().feed(part); }
+        a.woken();
+        assert!(a.running_macro.is_none(), "chunk size {chunk}");
+    }
 }

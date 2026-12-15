@@ -222,7 +222,7 @@ pub(crate) struct Viewer {
     pub left: usize,
     pub page: usize,
     pub zoom: f32,
-    pub links: Vec<(Rect, String)>,
+    pub links: Vec<(Rect, usize, std::ops::Range<usize>)>,
     pub origin: Option<PaneId>,
     pub buttons: Vec<(Rect, usize, BlockAction)>,
 }
@@ -338,6 +338,7 @@ impl App {
     }
 
     pub(crate) fn abandon_file_reads(&mut self, pane: PaneId) {
+        self.viewer_reads.remove(&pane);
         self.viewer_requests.cancel(pane);
         self.poll_viewer_requests();
     }
@@ -440,9 +441,11 @@ impl App {
         if let Some(&(_, block, action)) = viewer.buttons.iter().find(|(r, _, _)| r.contains(x, y)) {
             return self.use_code_block(pane, block, action);
         }
-        let Some((_, link)) = viewer.links.iter().find(|(r, _)| r.contains(x, y)) else { return };
+        let Some((_, row, bytes)) = viewer.links.iter().find(|(r, _, _)| r.contains(x, y)) else { return };
+        let Document::Text(document) = viewer.document.as_ref() else { return };
+        let Some(link) = document.line(*row).and_then(|(_, text)| text.get(bytes.clone())) else { return };
         if link.starts_with("https://") || link.starts_with("http://") || link.starts_with("mailto:") {
-            self.push(Effect::Open(link.clone()));
+            self.push(Effect::Open(link.to_owned()));
         } else if !link.contains("://") && !link.starts_with('#') {
             match viewer.source.relative(link) {
                 Source::Local(path) => self.request_file_view(path),

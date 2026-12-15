@@ -5,11 +5,11 @@ fn ranges_follow_visible_columns_and_keep_exclusive_ends() {
     let mut row = Row::default();
     for (start, end) in [(0, 2), (2, 3), (4, 6), (7, 8)] {
         row.matches.push(aster_vt::VisibleMatch { line: 1, start, end, current: start == 2 });
-        row.secrets.push(crate::secret_mask::CellSecret { columns: start..end, value: "private".into() });
+        row.secrets.push(start..end);
     }
     let mut ranges = row.ranges();
     for column in [0, 2, 3, 5, 6, 8, 1024] {
-        assert_eq!(ranges.masked(column), row.secrets.iter().any(|s| s.columns.contains(&column)));
+        assert_eq!(ranges.masked(column), row.secrets.iter().any(|s| s.contains(&column)));
         assert_eq!(ranges.matched(column), row.matches.iter().find(|m| (m.start..m.end).contains(&column)).map(|m| m.current));
     }
     assert!(ranges.matches.is_empty());
@@ -36,4 +36,23 @@ fn retained_instances_cover_all_text_kinds_and_fall_back_on_overflow() {
     assert_eq!(row.retained_text().count(), 2);
     row.cache_text(&[]);
     assert_eq!(row.retained_text().count(), 0);
+}
+
+#[test]
+fn continuous_decorations_merge_without_joining_dashes_or_color_changes() {
+    let mut out = Vec::new();
+    let fg = Palette::LIGHT.foreground;
+    let other = Palette::LIGHT.background;
+    let solid = Flags::UNDERLINE | Flags::STRIKEOUT;
+    for col in 0..120 { decorate(&mut out, (col as f32 * 8.0, 0.0, 8.0, solid, fg, fg)); }
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].2, 960.0);
+    decorate(&mut out, (960.0, 0.0, 16.0, solid, other, fg));
+    assert_eq!(out.len(), 2);
+    for style in [Flags::UNDERCURL, Flags::DOTTED_UNDERLINE, Flags::DASHED_UNDERLINE] {
+        out.clear();
+        decorate(&mut out, (0.0, 0.0, 16.0, style, fg, fg));
+        decorate(&mut out, (16.0, 0.0, 8.0, style, fg, fg));
+        assert_eq!(out.len(), 2);
+    }
 }

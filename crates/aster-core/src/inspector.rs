@@ -35,7 +35,7 @@ impl App {
         line("scrollback", format!("{} lines kept, {} above the screen, limit {}", terminal.history(), terminal.display_offset(), self.config.terminal.scrollback_lines));
         line("title", pane.title.as_deref().or(terminal.title()).unwrap_or("none").to_owned());
         line("folder", terminal.reported_cwd().map_or_else(|| terminal.cwd().map_or_else(|| "unknown".to_owned(), |cwd| format!("{cwd} (not reported by the shell)")), str::to_owned));
-        line("shell integration", if terminal.shell_integrated() { format!("on, {} commands", terminal.command_history().len()) } else { "off".to_owned() });
+        line("shell integration", if terminal.shell_integrated() { format!("on, {} commands", terminal.command_history_len()) } else { "off".to_owned() });
         line("command running", terminal.shell_command_running().to_string());
         line("progress", terminal.progress().map_or_else(|| "none".to_owned(), |p| format!("{:?} {}%", p.state, p.percent)));
         line("output sequence", terminal.output_seq().to_string());

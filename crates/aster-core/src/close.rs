@@ -26,6 +26,12 @@ pub(crate) enum CommandWatch {
 }
 
 impl CommandWatch {
+    pub(crate) fn rearm(&mut self, now: Instant) {
+        if let Self::Polling { pane, after, busy, .. } = *self {
+            *self = Self::Waiting { pane, after, busy, next: now };
+        }
+    }
+
     pub(crate) fn deadline(self) -> Option<Instant> {
         if let Self::Waiting { next, .. } = self { Some(next) } else { None }
     }

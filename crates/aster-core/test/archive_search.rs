@@ -24,7 +24,7 @@ fn archive_line_bounds_regex_and_never_exports_an_unmasked_tail() {
     let mut bytes = Vec::new();
     let cancel = AtomicBool::new(false);
     let matcher = regex::Regex::new("x+$").unwrap();
-    assert!(crate::archive_lines::count(&mut reader, &mut bytes, &matcher, None, &cancel).is_err());
+    assert!(crate::archive_lines::count(&mut reader, &mut bytes, &matcher, None, None, &cancel).is_err());
     assert_eq!(bytes.capacity(), 8 * 1024 * 1024);
     let mut output = Vec::new();
     let mask = crate::secret_mask::Patterns::compile(&[]).0;
@@ -42,7 +42,7 @@ fn archive_literal_streams_across_utf8_chunks_and_checks_cancel() {
         for query in ["xxx", "яxx", "xxЯ"] {
             let regex = regex::Regex::new(&aster_vt::search::pattern(query, options)).unwrap();
             let mut reader = BufReader::with_capacity(257, source.as_bytes());
-            let n = crate::archive_lines::count(&mut reader, &mut buffer, &regex, Some(query.chars().count()), &cancel).unwrap();
+            let n = crate::archive_lines::count(&mut reader, &mut buffer, &regex, Some(query.chars().count()), None, &cancel).unwrap();
             assert_eq!(n, Some(regex.find_iter(&source).count()));
             assert!(buffer.capacity() < 200_000);
         }
@@ -58,7 +58,7 @@ fn archive_literal_streams_across_utf8_chunks_and_checks_cancel() {
         }
     }
     let mut reader = BufReader::new(Interrupt(&cancel, 0));
-    assert_eq!(crate::archive_lines::count(&mut reader, &mut buffer, &regex::Regex::new("abc").unwrap(), Some(3), &cancel).unwrap(), None);
+    assert_eq!(crate::archive_lines::count(&mut reader, &mut buffer, &regex::Regex::new("abc").unwrap(), Some(3), None, &cancel).unwrap(), None);
     assert_eq!(reader.get_ref().1, 2);
 }
 
@@ -180,4 +180,44 @@ fn empty_search_releases_the_snapshot_even_when_the_archive_is_replaced() {
     vt.archive_limit(0);
     assert_eq!(hits.count, 0);
     assert_eq!(std::io::copy(&mut hits.snapshot.reader(), &mut std::io::sink()).unwrap(), 0);
+}
+
+#[test]
+fn archive_reveal_seeks_and_cancels() {
+    let mut vt = Terminal::new(Size::new(80, 2), Options { scrollback: 0, ..Default::default() }, Arc::new(|_| {}));
+    vt.archive_limit(8);
+    vt.feed(format!("{}\r\n", "a".repeat(78)).repeat(8000).as_bytes());
+    vt.feed(b"target\r\nnext\r\nlast\r\n");
+    let snapshot = vt.archive_snapshot();
+    let calls = std::cell::Cell::new(0);
+    let text = context_cancellable(&snapshot, 8000, || {
+        calls.set(calls.get() + 1);
+        calls.get() > 40
+    }).unwrap();
+    assert_eq!(text.lines().nth(5), Some("target"));
+    assert_eq!(text.lines().last(), Some("next"));
+    assert!(context_cancellable(&snapshot, 8000, || true).is_err());
+    assert_eq!(context(&snapshot, 0).unwrap(), context(&snapshot, 5).unwrap());
+    assert!(context(&snapshot, 9000).unwrap().is_empty());
+}
+
+#[test]
+fn short_archive_lines_match_regex_at_every_buffer_boundary() {
+    let cancel = AtomicBool::new(false);
+    let input = "aaaAaA\n\nKKk\nTASK Task task\nend";
+    for exact in [true, false] {
+        let options = SearchOptions { case_sensitive: exact, ..Default::default() };
+        for query in ["aa", "k", "task", "end"] {
+            let regex = regex::Regex::new(&aster_vt::search::pattern(query, options)).unwrap();
+            for size in 1..=input.len() {
+                let mut reader = BufReader::with_capacity(size, input.as_bytes());
+                let mut bytes = Vec::new();
+                for line in input.lines() {
+                    let actual = crate::archive_lines::count(&mut reader, &mut bytes, &regex, Some(query.len()), Some((query.as_bytes(), exact)), &cancel).unwrap();
+                    assert_eq!(actual, Some(regex.find_iter(line).count()));
+                }
+                assert_eq!(crate::archive_lines::count(&mut reader, &mut bytes, &regex, None, None, &cancel).unwrap(), None);
+            }
+        }
+    }
 }

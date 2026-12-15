@@ -4,6 +4,9 @@ use crate::session::WorkspaceInfo;
 use crate::overlay::{OverlayKind, Pick};
 use crate::panes::PaneId;
 
+#[cfg(test)]
+thread_local! { static SEARCH_LABELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 static OFFERED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
 
 pub(crate) struct WorkspaceOffer {
@@ -207,12 +210,16 @@ impl App {
         }
     }
 
-    pub(crate) fn workspace_window_title(&self, title: String) -> String {
-        if self.workspace.is_none() && self.workspaces.is_empty() {
-            title
-        } else {
-            let name = workspace_label(self.workspace.as_deref());
-            if title.is_empty() { name.into() } else { format!("{name} · {title}") }
+    pub(crate) fn write_window_title(&self, out: &mut String) {
+        if self.workspace.is_some() || !self.workspaces.is_empty() {
+            out.push_str(workspace_label(self.workspace.as_deref()));
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            let prefix = out.len();
+            if prefix != 0 { out.push_str(" · "); }
+            let start = out.len();
+            self.write_tab_title(tab, out);
+            if out.len() == start { out.truncate(prefix); }
         }
     }
 
@@ -325,18 +332,22 @@ impl App {
         false
     }
 
-    pub(crate) fn hidden_workspace_search_panes(&self) -> Vec<(PaneId, String)> {
+    pub(crate) fn hidden_workspace_search_panes(&self, limit: usize) -> Vec<(PaneId, String)> {
         let mut panes = Vec::new();
+        if limit == 0 { return panes; }
         for workspace in &self.workspaces {
             let name = workspace_label(workspace.name.as_deref());
             for tab in &workspace.tabs {
                 let title = self.title_for_tab(tab);
-                for pane in tab.root.panes() {
-                    let Some(state) = self.panes.get(&pane) else { continue };
+                if tab.root.any_pane(|pane| {
+                    let Some(state) = self.panes.get(&pane) else { return false };
                     let label = state.name.as_deref().unwrap_or(&state.profile.name);
                     let source = if title == label { format!("{name} · {title}") } else { format!("{name} · {title} · {label}") };
+                    #[cfg(test)]
+                    SEARCH_LABELS.set(SEARCH_LABELS.get() + 1);
                     panes.push((pane, source));
-                }
+                    panes.len() == limit
+                }) { return panes; }
             }
         }
         panes

@@ -152,3 +152,51 @@ fn pending_listing_blocks_moving_the_source_until_exit() {
     app.mux_event(source, Event::Exit);
     assert!(app.move_live_pane(source, &mut dest));
 }
+
+#[test]
+fn truncated_names_budget() {
+    let (mut app, source, token) = entered();
+    for batch in 0..40 {
+        app.mux_event(source, Event::ListStart(token));
+        for n in 1..=33 {
+            let id = batch * 33 + n;
+            app.mux_event(source, Event::Listed(token, id, Layout::Pane(id), id.to_string()));
+        }
+        app.mux_event(source, Event::ListEnd(Some(token), true));
+    }
+    let group = &app.multiplexers.groups[&source];
+    assert_eq!(group.names.len(), 32);
+    assert_eq!(group.names[&1], "1");
+    assert_eq!(group.windows.len(), 32);
+}
+
+#[test]
+fn complete_listing_can_swap_panes_between_two_live_windows() {
+    for reverse in [true, false] {
+        let (mut app, source, token) = entered();
+        let list = |app: &mut App, mut pairs: [(u32, u32); 2]| {
+            app.mux_event(source, Event::ListStart(token));
+            if reverse { pairs.reverse(); }
+            for (window, remote) in pairs {
+                app.mux_event(source, Event::Listed(token, window, Layout::Pane(remote), window.to_string()));
+            }
+            app.mux_event(source, Event::ListEnd(Some(token), true));
+        };
+        list(&mut app, [(1, 7), (2, 8)]);
+        let leaves = app.multiplexers.groups[&source].leaves.clone();
+        let original = app.terminal(leaves[&7]).unwrap().clone();
+        list(&mut app, [(1, 8), (2, 7)]);
+        for (window, remote) in [(1, 8), (2, 7)] {
+            let group = &app.multiplexers.groups[&source];
+            let tab = app.tabs.iter().find(|t| t.key == group.windows[&window]).unwrap();
+            assert_eq!(tab.focus, leaves[&remote]);
+            assert_eq!(tab.root.panes(), [leaves[&remote]]);
+            assert_eq!(app.multiplexers.routes[&tab.focus], (source, remote));
+        }
+        list(&mut app, [(1, 7), (2, 7)]);
+        assert_eq!(app.multiplexers.groups[&source].leaves, leaves);
+        list(&mut app, [(3, 7), (2, 9)]);
+        assert!(Arc::ptr_eq(&original, app.terminal(leaves[&7]).unwrap()));
+        assert!(!app.panes.contains_key(&leaves[&8]));
+    }
+}

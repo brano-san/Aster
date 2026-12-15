@@ -28,6 +28,7 @@ impl App {
 
     pub(crate) fn refresh_snippets(&mut self) {
         let Some(panel) = &mut self.snippet_panel else { return };
+        self.list_motion.snippets = Default::default();
         let query = panel.query.to_lowercase();
         panel.names = self.config.snippets.iter().filter(|(name, snippet)| !name.trim().is_empty() &&
             (name.to_lowercase().contains(&query) || snippet.text.to_lowercase().contains(&query) || snippet.tags.iter().any(|tag| tag.to_lowercase().contains(&query))))

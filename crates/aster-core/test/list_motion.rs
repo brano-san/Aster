@@ -32,3 +32,45 @@ fn precise_scroll_and_disabled_animations_apply_immediately() {
     assert_eq!(scroll.sample(200.0, 500.0, false, mid, &mut motion), 200.0);
     assert!(!motion);
 }
+
+#[test]
+fn side_lists_accumulate_precise_wheel() {
+    use crate::{app::App, keymap::Action, profile::Profile};
+    let mut a = App::new(Default::default(), vec![Profile::new("one", "Shell", "shell", &[])], true, None, std::sync::Arc::new(|| {}));
+    a.set_viewport(1200, 300, 1.0);
+    for _ in 0..24 { a.open_default_tab(); }
+    a.run(Action::ToggleWorkspacesPanel);
+    a.run(Action::ToggleSnippetsPanel);
+    a.snippet_panel.as_mut().unwrap().names = (0..40).map(|i| i.to_string()).collect();
+    a.chrome = a.tab_chrome();
+    let w = a.sidebar_geometry_at(a.chrome.workspaces);
+    let s = a.snippet_geometry().unwrap();
+    let scroll = |a: &mut App, geo: &crate::profile_sidebar::Geometry, step: f32| {
+        assert!(a.sidebar_wheel(geo.rect.x + 1.0, geo.rect.y + 1.0, step, Some(geo.row_height * step)));
+    };
+    for _ in 0..8 { scroll(&mut a, &w, -0.25); }
+    assert_eq!(a.workspace_panel, Some(2));
+    for _ in 0..3 { scroll(&mut a, &s, -0.25); }
+    for _ in 0..4 { scroll(&mut a, &w, 0.25); }
+    assert_eq!(a.workspace_panel, Some(1));
+    assert_eq!(a.snippet_panel.as_ref().unwrap().scroll, 0);
+    scroll(&mut a, &s, -0.25);
+    assert_eq!(a.snippet_panel.as_ref().unwrap().scroll, 1);
+    for _ in 0..9 { scroll(&mut a, &s, 0.25); }
+    assert_eq!(a.snippet_panel.as_ref().unwrap().scroll, 0);
+    assert!(a.sidebar_wheel(s.rect.x + 1.0, s.rect.y + 1.0, -1.0, None));
+    assert_eq!(a.snippet_panel.as_ref().unwrap().scroll, 3);
+}
+
+#[test]
+fn presented_scroll_expires_after_resize_or_model_change() {
+    let now = Instant::now();
+    let mut scroll = Scroll::default();
+    scroll.sample(0.0, 100.0, true, now, &mut false);
+    scroll.retarget(0.0, 75.0, true, now);
+    assert_eq!(scroll.presented(75.0, 100.0), 0.0);
+    assert_eq!(scroll.presented(75.0, 90.0), 75.0);
+    assert_eq!(scroll.presented(50.0, 100.0), 50.0);
+    scroll.retarget(75.0, 80.0, false, now);
+    assert_eq!(scroll.presented(80.0, 100.0), 80.0);
+}

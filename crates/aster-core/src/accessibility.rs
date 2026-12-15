@@ -198,6 +198,11 @@ pub(crate) struct DocumentCache {
 }
 
 impl DocumentCache {
+    fn stale_text(&self, source: &crate::app::Shared, term: &mut Terminal) -> bool {
+        self.cached.as_ref().is_some_and(|old| !old.source.ptr_eq(&std::sync::Arc::downgrade(source))
+            || old.output != term.output_seq() || old.geometry.size != term.size() || old.coordinates != term.history_coordinates())
+    }
+
     fn current(&self, source: &crate::app::Shared, term: &Terminal, bounds: Rect, metrics: Metrics) -> Option<&CachedDocument> {
         let geometry = Geometry { size: term.size(), offset: term.display_offset(), bounds, metrics };
         self.cached.as_ref().filter(|old| old.source.ptr_eq(&std::sync::Arc::downgrade(source)) && old.geometry == geometry && old.seq == term.seq())
@@ -315,7 +320,7 @@ impl App {
         nodes.push(Node::new(PALETTE_RESULTS, Some(PALETTE), Role::List, t("Results"), list));
         for (position, rect) in geo.items {
             let item = overlay.shown[position].0;
-            let mut node = Node::new(result_id(overlay, item), Some(PALETTE_RESULTS), Role::ListItem, &overlay.items[item].label, clipped(rect, list));
+            let mut node = Node::new(result_id(overlay, item), Some(PALETTE_RESULTS), Role::ListItem, overlay.items[item].display_label(), clipped(rect, list));
             if let Some(entry) = overlay.scheme_import.as_ref().and_then(|preview| item.checked_sub(1).and_then(|i| preview.entries.get(i))) {
                 node.name = format!("{} · {}", node.name, if entry.checked { t("On") } else { t("Off") });
             }
@@ -391,6 +396,7 @@ impl App {
         let Some((bounds, metrics)) = self.accessible_terminal_geometry(pane) else { return };
         let Some(source) = self.terminal(pane) else { return };
         let mut term = source.lock();
+        if self.document_cache.stale_text(source, &mut term) { return; }
         let rebuilt;
         let (first, lines) = if let Some(cached) = self.document_cache.current(source, &term, bounds, metrics) {
             (cached.first, &cached.document.lines)
@@ -418,7 +424,7 @@ impl App {
         let Some((bounds, metrics)) = self.accessible_terminal_geometry(pane) else { return };
         let Some(source) = self.terminal(pane) else { return };
         let mut terminal = source.lock();
-        if start > end { return; }
+        if start > end || self.document_cache.stale_text(source, &mut terminal) { return; }
         let (base, positions) = if let Some(cached) = self.document_cache.current(source, &terminal, bounds, metrics) {
             if cached.document.lines.last().is_none_or(|line| end > line.end) { return; }
             (cached.first, cached.selection(&terminal, start, end))

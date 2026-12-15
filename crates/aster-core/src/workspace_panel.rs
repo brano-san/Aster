@@ -55,8 +55,13 @@ impl Slot {
     }
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static PREPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl Index {
     fn prepare(&mut self, app: &App) {
+        #[cfg(test)]
+        PREPARES.set(PREPARES.get() + 1);
         let count = app.workspaces.len() + 1;
         if self.order.len() == count && self.order.iter().all(|space| {
             let (_, info, tabs) = app.panel_space(space.index);
@@ -137,8 +142,18 @@ impl App {
 
     pub(crate) fn workspace_row_count(&self) -> usize { self.panel_index().rows.len() }
 
+    #[cfg(test)]
     pub(crate) fn workspace_rows(&self, visible: std::ops::Range<usize>) -> Vec<Row> {
+        self.panel_rows(&mut self.panel_index(), visible)
+    }
+
+    pub(crate) fn workspace_window(&self, count: usize) -> (usize, Vec<Row>) {
         let mut index = self.panel_index();
+        let scroll = self.workspace_panel.unwrap_or(0).min(index.rows.len().saturating_sub(count));
+        (scroll, self.panel_rows(&mut index, scroll..scroll + count))
+    }
+
+    fn panel_rows(&self, index: &mut Index, visible: std::ops::Range<usize>) -> Vec<Row> {
         index.refresh(self);
         let end = visible.end.min(index.rows.len());
         index.rows[visible.start.min(end)..end].iter().map(|slot| {
@@ -159,8 +174,7 @@ impl App {
         }).collect()
     }
 
-    fn workspace_hit(&self, i: usize) -> Option<(Id, Target)> {
-        let index = self.panel_index();
+    fn workspace_hit(&self, index: &Index, i: usize) -> Option<(Id, Target)> {
         let slot = index.rows.get(i)?;
         Some((Id(self.panel_space(slot.space).0.clone()), slot.target))
     }
@@ -178,8 +192,10 @@ impl App {
         let rect = self.chrome.workspaces;
         if rect.w <= 0.0 || !rect.contains(x, y) { return false; }
         let geo = self.sidebar_geometry_at(rect);
-        let scroll = self.workspace_panel.unwrap_or(0).min(self.workspace_row_count().saturating_sub(geo.visible()));
-        let Some((workspace, target)) = geo.hit_row(x, y, scroll as f32).and_then(|i| self.workspace_hit(i)) else { return true };
+        let index = self.panel_index();
+        let scroll = self.workspace_panel.unwrap_or(0).min(index.rows.len().saturating_sub(geo.visible()));
+        let Some((workspace, target)) = geo.hit_row(x, y, scroll as f32).and_then(|i| self.workspace_hit(&index, i)) else { return true };
+        drop(index);
         self.blur_sidebar();
         if button == MouseButton::Right {
             let pinned = self.workspace_info_mut(&workspace).is_some_and(|info| info.pinned);
@@ -201,8 +217,7 @@ impl App {
         let geo = self.sidebar_geometry_at(rect);
         let max = self.workspace_row_count().saturating_sub(geo.visible());
         let delta = pixels.map_or(dy * 3.0, |px| px / geo.row_height);
-        self.workspace_panel = Some(self.workspace_panel.unwrap_or(0).min(max).saturating_add_signed((-delta).round() as isize).min(max));
-        self.dirty = true;
+        self.dirty |= self.list_motion.workspaces.wheel(self.workspace_panel.get_or_insert(0), max, delta, pixels.is_some());
         true
     }
 

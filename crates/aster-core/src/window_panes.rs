@@ -4,7 +4,11 @@ use crate::overlay::{OverlayKind, Pick};
 use crate::panes::{Node, PaneId};
 
 impl App {
-    pub fn active_title(&self) -> String { self.workspace_window_title(self.tab_title(self.active)) }
+    pub fn active_title(&self) -> String {
+        let mut title = String::new();
+        self.write_window_title(&mut title);
+        title
+    }
 
     pub(crate) fn request_pane_windows(&mut self) {
         if let Some(pane) = self.focused_pane().filter(|p| !self.mux_owns_pane(*p) && self.panes.contains_key(p) && self.tabs.iter().any(|t| t.root.contains(*p))) {
@@ -33,12 +37,14 @@ impl App {
             self.tabs[index].exclude_output_panes(&self.panes, [pane]);
         }
         if self.search.as_ref().is_some_and(|bar| bar.pane == pane) { self.close_search(); }
+        self.move_managed_resume(pane, dest);
         self.move_viewer_requests(pane, dest);
         let mut item = self.panes.remove(&pane).unwrap();
         self.cancel_tab_interactions();
         dest.cancel_tab_interactions();
         let tab = if self.tabs[index].root == Node::Leaf(pane) {
-            let tab = self.tabs.remove(index);
+            let mut tab = self.tabs.remove(index);
+            tab.command_watch.rearm(dest.clock());
             self.mru.remove(tab.key);
             if self.active >= self.tabs.len() || index < self.active { self.active = self.active.saturating_sub(1); }
             tab
@@ -87,6 +93,7 @@ impl App {
         if !dest.tabs.is_empty() && at <= dest.active { dest.active += 1; }
         dest.tabs.insert(at, tab);
         dest.activate(at);
+        dest.schedule_timer();
         self.track_tab();
         dest.track_tab();
         dest.overlay = None;

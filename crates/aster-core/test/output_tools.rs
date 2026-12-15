@@ -589,3 +589,41 @@ fn session_and_command_search_preserve_matches_at_the_exact_chunk_seam() {
         }
     }
 }
+
+#[test]
+fn session_result_keeps_match_after_wide_text() {
+    let mut a = app();
+    let terminal = a.focused_terminal().unwrap();
+    terminal.lock().resize(aster_vt::Size::new(120, 4));
+    terminal.lock().feed(format!("{}needle", "界".repeat(40)).as_bytes());
+    a.run(Action::SearchSessions);
+    a.paste("needle".into());
+    let reply = request(&mut a).run().unwrap();
+    a.session_search_reply(reply);
+    let pick = a.overlay.as_ref().unwrap().selected_pick().unwrap();
+    assert!(pick.label.ends_with("needle"));
+}
+
+#[test]
+fn command_picker_formats_times_after_unlocking_terminal() {
+    thread_local! {
+        static SOURCE: std::cell::RefCell<Option<crate::app::Shared>> = const { std::cell::RefCell::new(None) };
+        static COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0,0)) };
+    }
+    let mut a = app();
+    let terminal = a.focused_terminal().unwrap();
+    let pane = a.focused_pane().unwrap();
+    terminal.lock().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07output\r\n\x1b]133;D;0\x07".repeat(32).as_slice());
+    SOURCE.set(Some(terminal));
+    a.local_hms = |_| {
+        let locked = SOURCE.with_borrow(|slot| slot.as_ref().unwrap().try_lock_unfair().is_none());
+        let (calls, busy) = COUNTS.get();
+        COUNTS.set((calls + 1, busy + usize::from(locked)));
+        Some([1, 2, 3])
+    };
+    let (_, picks) = a.command_history_picks(pane);
+    SOURCE.set(None);
+    assert_eq!(picks.len(), 32);
+    assert_eq!(COUNTS.get(), (32, 0));
+    assert!(picks.iter().all(|p| p.hint.starts_with("01:02:03")));
+}

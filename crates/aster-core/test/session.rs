@@ -465,3 +465,67 @@ fn rapid_launches_start_splits_even_after_tab_switch_or_window_transfer() {
     assert_eq!(started(&mut a), [(split, vec![String::from("split")])]);
     assert_eq!(started(&mut b), [(moved, vec![String::from("moved")])]);
 }
+
+#[test]
+fn session_tail_inherits_mask() {
+    for marked in [false, true] {
+        let (mut a, _) = app();
+        a.open_default_tab();
+        a.secret_patterns = Some(Arc::new(crate::secret_mask::Patterns::compile(&[]).0));
+        let terminal = a.focused_terminal().unwrap();
+        let mut vt = terminal.lock();
+        if marked { vt.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07print\r\n\x1b]133;C\x07"); }
+        vt.feed(b"-----BEGIN PRIVATE KEY-----\r\n");
+        vt.feed(&b"QkJC\r\n".repeat(BUFFER_LINES + 3));
+        vt.feed(b"-----END PRIVATE KEY-----\r\nvisible");
+        if marked { vt.feed(b"\x1b]133;D;0\x07"); }
+        drop(vt);
+        let mut window = a.snapshot();
+        window.closed.push(a.tab_state(0).unwrap());
+        let serialized = SessionState { windows: vec![window], ..Default::default() }.to_text();
+        assert!(!serialized.contains("QkJC"));
+        assert_eq!(serialized.matches("visible").count(), 2);
+    }
+}
+
+#[test]
+fn closed_history_without_layout_and_inactive_space() {
+    let (mut a, _) = app();
+    a.config.terminal.remember_closed_tabs = true;
+    a.open_default_tab();
+    a.tabs[0].title = Some("previous".into());
+    a.closed_tabs.push(a.tab_state(0).unwrap());
+    let mut inactive = a.replace_workspace(crate::workspaces::Workspace { name: Some("current".into()), ..Default::default() });
+    inactive.tabs.clear();
+    a.workspaces.push(inactive);
+    let state = SessionState { windows: vec![a.snapshot()], ..Default::default() };
+    let serialized = state.to_text();
+    assert!(serialized.contains("previous"));
+    let window = SessionState::parse(&serialized).unwrap().windows.remove(0);
+    let (mut b, _) = app();
+    b.config.terminal.remember_closed_tabs = true;
+    b.restore(&window);
+    assert_eq!(b.workspaces[0].closed_tabs[0].title.as_deref(), Some("previous"));
+    b.config.terminal.remember_closed_tabs = false;
+    assert!(!SessionState { windows: vec![b.snapshot()], ..Default::default() }.to_text().contains("previous"));
+}
+
+#[test]
+fn pending_history_stops_after_ten_successful_snapshots() {
+    let (mut a, _) = app();
+    a.config.terminal.remember_closed_tabs = true;
+    a.config.terminal.undo_close_seconds = 30;
+    for _ in 0..17 { a.open_default_tab(); }
+    for i in 0..16 {
+        let id = a.tabs[0].focus;
+        a.set_pane_pid(id, 17);
+        a.tabs[0].title = Some(i.to_string());
+        a.panes.get_mut(&id).unwrap().restore_buffer = Some(vec!["x".repeat(4096)].into());
+        a.close_user_tab(0);
+    }
+    CAPTURED_BYTES.set(0);
+    let state = a.snapshot();
+    assert_eq!(state.closed.len(), 10);
+    assert_eq!(state.closed[0].title.as_deref(), Some("6"));
+    assert_eq!(CAPTURED_BYTES.get(), 40960);
+}

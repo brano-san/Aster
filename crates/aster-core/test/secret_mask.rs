@@ -199,7 +199,7 @@ fn preview_cache_discards_changed_text_epoch_and_scroll_coordinates() {
 
 #[test]
 fn masked_search_visits_prefix_once_and_reuses_wrapped_lines() {
-    let mask = Patterns::compile(&[]).0;
+    let mask = Arc::new(Patterns::compile(&[]).0);
     for command in [false, true] {
         let mut vt = Terminal::new(Size::new(80, 102), Options { scrollback: 26_000, ..Default::default() }, Arc::new(|_| {}));
         let (query, count) = if command {
@@ -356,7 +356,91 @@ fn reverse_preview_rows_mask_every_wrapped_fragment_in_order() {
     let mut hits = vt.buffer_matches(&mut regex, 0, 2, 20, None);
     hits.reverse();
     let batch = crate::search_previews::Cache::default().capture(&vt, coordinates, &hits, || false).unwrap();
-    crate::search_previews::apply(batch, &patterns, &mut hits, None, || false).unwrap();
+    crate::search_previews::apply(batch, &Arc::new(patterns), &mut hits, None, || false).unwrap();
     assert_eq!(hits.len(), 3);
     for hit in hits { assert_eq!(hit.preview.unwrap().text, "•".repeat(40)); }
+}
+
+#[test]
+fn copy_runs_span_multiple_pages_and_split_adjacent_matches() {
+    let mut vt = Terminal::new(Size::new(100, 8), Options::default(), Arc::new(|_| {}));
+    vt.feed(format!("{}yz", "x".repeat(24000)).as_bytes());
+    vt.select_all();
+    let patterns = Patterns::compile(&["x+".into(), "y".into()]).0;
+    let mask = patterns.selection(&vt);
+    assert_eq!(mask.0, [0..24000,24000..24001]);
+    assert_eq!(mask.text(&vt).unwrap(), "[redacted][redacted]z");
+    let html = crate::clipboard::selection_html(&vt, &aster_vt::Palette::LIGHT, &mask);
+    assert!(html.contains("[redacted][redacted]z"));
+    vt.clear_selection();
+    assert!(patterns.selection(&vt).0.is_empty());
+}
+
+#[test]
+fn shared_screen_value_survives_refresh_and_releases_with_last_reference() {
+    let mut vt = Terminal::new(Size::new(8, 4), Options::default(), Arc::new(|_| {}));
+    let patterns = Patterns::compile(&["x+".into()]).0;
+    let mut screen = Screen::default();
+    vt.feed(&[b'x'; 30]);
+    screen.refresh(&mut vt, &patterns);
+    let value = screen.row(0)[0].value.clone();
+    assert!(Arc::ptr_eq(&value.text, &screen.row(3)[0].value.text));
+    assert_eq!(std::mem::size_of::<Range<usize>>(), 2 * std::mem::size_of::<usize>());
+    let ptr = screen.generations.as_ptr();
+    screen.refresh(&mut vt, &patterns);
+    assert_eq!(ptr, screen.generations.as_ptr());
+    vt.feed(b"\x1b[2J\x1b[Hplain");
+    screen.refresh(&mut vt, &patterns);
+    assert!(screen.row(0).is_empty());
+    assert_eq!(Arc::strong_count(&value.text), 1);
+    assert_eq!(&*value, "x".repeat(30));
+}
+
+#[test]
+fn stream_ranges_preserve_adjacent_edges_across_escapes_and_invalid_utf8() {
+    let patterns = Patterns::compile(&["x".into(), "αβ".into(), "z".into()]).0;
+    let input = "x\x1b[0mxxα\x1b[2mβ\x1b[0mz";
+    let parts: Vec<_> = patterns.stream_spans(input, &mut PemState::default()).into_iter().map(|r| &input[r]).collect();
+    assert_eq!(parts, ["x","x","x","α\x1b[2mβ","z"]);
+    let mut bytes = *b"xxax\xffzzbxx\xe2\x82xx";
+    patterns.mask_bytes(&mut bytes);
+    assert_eq!(&bytes, b"**a*\xff**b**\xe2\x82**");
+    let patterns = Patterns::compile(&["x�x".into()]).0;
+    let mut invalid = *b"ax\xe2\x82xb";
+    patterns.mask_bytes(&mut invalid);
+    assert_eq!(&invalid, b"a****b");
+}
+
+#[test]
+fn dense_mask_bytes_coalesces_only_the_final_write() {
+    let patterns = Patterns::compile(&["x".into()]).0;
+    let text = "x".repeat(65536);
+    assert_eq!(patterns.stream_spans(&text, &mut PemState::default()).len(), text.len());
+    let merged = patterns.stream_ranges(&text, &mut PemState::default(), true);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0], 0..text.len());
+    let mut bytes = text.into_bytes();
+    patterns.mask_bytes(&mut bytes);
+    assert!(bytes.iter().all(|&b| b == b'*'));
+}
+
+#[test]
+fn prepared_chain_start_follows_output_resize_scroll_and_alternate_screen() {
+    let mut vt = Terminal::new(Size::new(12, 4), Options::default(), Arc::new(|_| {}));
+    let mut screen = Screen::default();
+    let check = |vt: &mut Terminal, screen: &mut Screen| {
+        let start = vt.logical_start(-(vt.display_offset() as i32));
+        assert_eq!(screen.prepare(vt).0, start);
+        assert_eq!(screen.prepare(vt).0, start);
+    };
+    vt.feed(&[b'x'; 8000]);
+    check(&mut vt, &mut screen);
+    vt.scroll(aster_vt::Scroll::Delta(24));
+    check(&mut vt, &mut screen);
+    vt.resize(Size::new(17, 7));
+    check(&mut vt, &mut screen);
+    vt.feed(b"\x1b[?1049hother");
+    check(&mut vt, &mut screen);
+    vt.feed(b"\x1b[?1049l\r\nnext");
+    check(&mut vt, &mut screen);
 }

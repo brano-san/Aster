@@ -56,6 +56,18 @@ impl Queue {
             }
         }
         let size = payload(&message.2);
+        if matches!(message.2, VtEvent::Title(_) | VtEvent::ResetTitle) {
+            if let Some((pane, generation, event @ (VtEvent::Title(_) | VtEvent::ResetTitle))) = self.messages.back_mut() {
+                if (*pane, *generation) == (message.0, message.1) {
+                    let retained = self.bytes - payload(event);
+                    if size <= MAX_BYTES.saturating_sub(retained) {
+                        *event = message.2;
+                        self.bytes = retained + size;
+                    } else { self.skipped = true; }
+                    return wake;
+                }
+            }
+        }
         if optional(&message.2) && (self.messages.len() >= MAX_EVENTS || size > MAX_BYTES.saturating_sub(self.bytes)) {
             self.skipped = true;
             return wake;

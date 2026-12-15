@@ -37,7 +37,7 @@ fn match_notifications_require_a_background_tab_and_wait_ten_seconds_per_rule() 
     }
     let picks = a.matched_picks(id);
     assert_eq!(picks.len(), 4);
-    assert_eq!(picks[0].label, "ERROR in background");
+    assert_eq!(picks[0].display_label(), "ERROR in background");
 }
 
 #[test]
@@ -119,11 +119,11 @@ fn cached_highlights_follow_new_output_and_rule_changes() {
     let terminal = a.terminal(a.focused_pane().unwrap()).unwrap().clone();
     let mut cache = Cache::default();
     terminal.lock().feed(b"ERROR one\r\n");
-    assert_eq!(cache.visible(&terminal.lock(), 0, a.highlight_rules.iter()).len(), 1);
-    assert_eq!(cache.visible(&terminal.lock(), 0, a.highlight_rules.iter()).len(), 1);
+    assert_eq!(cache.visible(&mut terminal.lock(), 0, a.highlight_rules.iter()).len(), 1);
+    assert_eq!(cache.visible(&mut terminal.lock(), 0, a.highlight_rules.iter()).len(), 1);
     terminal.lock().feed(b"ERROR two\r\n");
-    assert_eq!(cache.visible(&terminal.lock(), 0, a.highlight_rules.iter()).len(), 2);
-    assert!(cache.visible(&terminal.lock(), 1, std::iter::empty()).is_empty());
+    assert_eq!(cache.visible(&mut terminal.lock(), 0, a.highlight_rules.iter()).len(), 2);
+    assert!(cache.visible(&mut terminal.lock(), 1, std::iter::empty()).is_empty());
 }
 
 #[test]
@@ -244,4 +244,76 @@ fn forward_jump_releases_after_long_line() {
     };
     assert!(jump.reveal(&shared, false));
     assert_eq!(shared.lock().selection_text().as_deref(), Some("AB"));
+}
+
+#[test]
+fn rewind_highlights_follow_snapshot() {
+    let mut a = app("[[highlights]]\npattern='ERROR'\ncolor='#F02347'");
+    let mut gfx = aster_gfx::text::Gfx::new(crate::support::Mono, 1024);
+    a.frame(&mut gfx, false);
+    let term = a.focused_terminal().unwrap();
+    let now = a.clock();
+    {
+        let mut vt = term.lock();
+        vt.feed(b"\x1b[?1049hERROR");
+        vt.sample_rewind(now);
+        vt.feed(b"\x1b[2J\x1b[H    ERROR");
+        vt.sample_rewind(now + std::time::Duration::from_secs(2));
+    }
+    a.open_rewind();
+    let mut position = |key| {
+        if let Some(key) = key {
+            a.on_event(crate::input::Event::Key { key, mods: crate::input::Mods::NONE, pressed: true });
+        }
+        a.frame(&mut gfx, false);
+        let color = aster_gfx::render::Color::rgb(0xf02347).alpha(0x38).0;
+        gfx.dl.instances.iter().find(|i| i.color == color).unwrap().rect[0]
+    };
+    let latest = position(None);
+    assert!(position(Some(crate::input::Key::Left)) < latest);
+    assert_eq!(position(Some(crate::input::Key::Right)), latest);
+    assert_eq!(position(Some(crate::input::Key::Escape)), latest);
+}
+
+#[test]
+fn incremental_highlights_follow_wrap_breaks_scroll_resize_and_alternate_screen() {
+    let rules = compile(&[rule("abc|界|é", "#FF0000")]).0;
+    let mut terminal = Terminal::new(aster_vt::Size::new(6, 4), Default::default(), Arc::new(|_| {}));
+    let mut cache = Cache::default();
+    for input in ["    abc界é", "\x1b[2;1Hx", "\x1b[2;1Hc", "\r\nabc\r\nabc\r\nabc", "\x1b[?1049habc", "\x1b[?1049l", "\x1b[2J"] {
+        terminal.feed(input.as_bytes());
+        assert_eq!(cache.visible(&mut terminal, 1, &rules), visible(&terminal, &rules));
+    }
+    terminal.resize(aster_vt::Size::new(8, 3));
+    terminal.feed(b"      abc");
+    assert_eq!(cache.visible(&mut terminal, 1, &rules), visible(&terminal, &rules));
+    let generations: Vec<_> = cache.rows.iter().map(|row| row.generation).collect();
+    cache.capture(&terminal, 1, true, generations.into_iter());
+    assert!(!cache.changed);
+}
+
+#[test]
+fn collected_picks_share_text_but_keep_independent_ids_and_order() {
+    let a = app("[[highlights]]\npattern='a'\ncolor='#FF0000'\ncollect=true");
+    let id = a.focused_pane().unwrap();
+    a.focused_terminal().unwrap().lock().feed(b"aaaaaaaaa\r\n");
+    let items = a.matched_picks(id);
+    assert_eq!(items.len(), 9);
+    assert!(Arc::ptr_eq(items[0].collected.as_ref().unwrap(), items[8].collected.as_ref().unwrap()));
+    assert_ne!(items[0].value, items[8].value);
+    let last = items[8].value.clone();
+    let mut overlay = crate::overlay::Overlay::new(crate::overlay::OverlayKind::Matches(id), items);
+    overlay.set_query("aaa");
+    overlay.select(8);
+    assert_eq!(overlay.selected_value(), Some(last));
+    overlay.set_query("zzz");
+    assert!(overlay.shown.is_empty());
+}
+
+#[test]
+fn rejected_highlight_rules_are_not_navigation_targets() {
+    let mut a = app("[[highlights]]\npattern='ERROR'\ncolor='bad'\n[[highlights]]\npattern='a*'\ncolor='#FF0000'");
+    assert!(a.highlight_rules.is_empty());
+    a.run(Action::NextHighlight);
+    assert_eq!(a.tab_toast.as_ref().unwrap().text, "No highlight rules are set up");
 }

@@ -1528,6 +1528,24 @@ impl SettingsPage {
     }
 }
 
+impl SettingsGeometry {
+    pub(crate) fn present_rows(&mut self, page: &SettingsPage, scroll: f32, now: std::time::Instant, animate: bool) -> bool {
+        let offset = self.scroll.round() - scroll.round();
+        let shift = page.row_shift.as_ref().filter(|shift| animate && now >= shift.since && !shift.done(now));
+        if offset == 0.0 && shift.is_none() { return false; }
+        for row in &mut self.rows {
+            let slide = match (shift, row.kind) {
+                (Some(shift), RowKind::Item(n)) => page.shown.get(n).map_or(0.0, |&item| shift.offset(&page.row_key(item), now)),
+                _ => 0.0,
+            };
+            row.rect.y += offset + slide;
+            row.control.y += offset + slide;
+        }
+        if let Some(about) = &mut self.about { about.y += offset; }
+        shift.is_some()
+    }
+}
+
 pub fn geometry(content: Rect, s: f32, page: &SettingsPage) -> SettingsGeometry {
     page_geometry(content, s, page, None)
 }
@@ -1825,6 +1843,7 @@ impl App {
     }
 
     pub(crate) fn restore_settings_page(&mut self) {
+        self.config_editor.load_deferred();
         self.list_motion.settings = Default::default();
         self.settings = Some(self.settings_stash.take().unwrap_or_else(|| self.fresh_settings_page()));
         self.effects.push(Effect::CheckConfigFile);
@@ -1969,6 +1988,20 @@ impl App {
 
     pub fn settings_geometry(&self) -> Option<SettingsGeometry> {
         self.settings.as_ref().map(|p| geometry(self.chrome.content, self.ui(), p))
+    }
+
+    fn settings_target(&self) -> Option<SettingsGeometry> {
+        let page = self.settings.as_ref()?;
+        Some(page_geometry(self.chrome.content, self.ui(), page, Some(page.scroll)))
+    }
+
+    pub(crate) fn presented_settings(&self) -> Option<SettingsGeometry> {
+        let page = self.settings.as_ref()?;
+        let Some((visible, max, at)) = self.list_motion.settings.last_frame(page.scroll) else { return self.settings_target() };
+        let mut geo = page_geometry(self.chrome.content, self.ui(), page, Some(visible));
+        if max != (geo.height - geo.list.h).max(0.0) { return self.settings_target(); }
+        geo.present_rows(page, visible, at, self.animations());
+        Some(geo)
     }
 
     pub(crate) fn settings_viewport(&self, now: std::time::Instant) -> Option<SettingsGeometry> {
@@ -2474,21 +2507,27 @@ impl App {
     }
 
     pub(crate) fn reveal_selected(&mut self) {
-        let Some(geo) = self.settings_geometry() else { return };
+        let Some(geo) = self.settings_target() else { return };
         let Some(page) = self.settings.as_mut() else { return };
-        let Some(row) = geo.rows.iter().find(|r| r.kind == RowKind::Item(page.selected)) else { return };
-        let header = geo.rows.iter().position(|r| r.kind == RowKind::Item(page.selected)).filter(|&i| i > 0 && matches!(geo.rows[i - 1].kind, RowKind::Section(_))).map(|i| geo.rows[i - 1].rect.h).unwrap_or(0.0);
-        let top = row.rect.y - header;
+        let colors = page.colors_page();
+        let Some(layout) = page.row_layout.get_mut() else { return };
+        let rows = &layout.rows;
+        let Some(i) = rows.iter().position(|r| r.kind == RowKind::Item(page.selected)) else { return };
+        let header = if i > 0 && matches!(rows[i - 1].kind, RowKind::Section(_)) { rows[i - 1].rect.h } else { 0.0 };
         let old_scroll = geo.scroll;
+        let snapped = old_scroll.round();
+        let mut row = rows[i].rect;
+        row.y -= snapped;
+        let top = row.y - header;
         page.scroll = old_scroll;
         if top < geo.list.y {
             page.scroll -= geo.list.y - top;
-        } else if row.rect.bottom() > geo.list.bottom() {
-            page.scroll += row.rect.bottom() - geo.list.bottom();
+        } else if row.bottom() > geo.list.bottom() {
+            page.scroll += row.bottom() - geo.list.bottom();
         }
-        if page.colors_page() && page.scroll > old_scroll {
-            let list_top = geo.list.y + page.scroll - old_scroll;
-            if let Some(partial) = geo.rows.iter().find(|r| r.rect.y < list_top && list_top < r.rect.bottom() && r.rect.bottom() <= row.rect.y) {
+        if colors && page.scroll > old_scroll {
+            let list_top = geo.list.y + page.scroll - old_scroll + snapped;
+            if let Some(partial) = rows.iter().find(|r| r.rect.y < list_top && list_top < r.rect.bottom() && r.rect.bottom() <= rows[i].rect.y) {
                 page.scroll += partial.rect.bottom() - list_top;
             }
         }
@@ -2775,7 +2814,7 @@ impl App {
     }
 
     pub(crate) fn settings_click(&mut self, x: f32, y: f32) {
-        let Some(geo) = self.settings_geometry() else { return };
+        let Some(geo) = self.presented_settings() else { return };
         let scale = self.ui();
         self.dirty = true;
         if self.vault_dialog_click(geo.page, x, y) || self.profile_modal_click(geo.page, x, y) || self.scheme_editor_click(geo.page, x, y) { return; }
@@ -2822,7 +2861,7 @@ impl App {
             return self.commit_edit();
         }
         if self.extensions_click(geo.list, x, y) || self.config_editor_click(x, y) { return; }
-        let Some(row) = geo.rows.iter().find(|r| r.rect.contains(x, y)).copied() else { return self.commit_edit() };
+        let Some(row) = geo.rows.iter().rev().find(|r| r.rect.contains(x, y)).copied() else { return self.commit_edit() };
         let n = match row.kind {
             RowKind::Item(n) => n,
             RowKind::Section(_) => return self.commit_edit(),
@@ -2885,7 +2924,7 @@ impl App {
             return;
         }
         if self.vault_dialog_wheel(dy) || self.config_editor_wheel(dy) || self.profile_modal_wheel(dy) { return; }
-        let Some(geo) = self.settings_geometry() else { return };
+        let Some(geo) = self.settings_target() else { return };
         if self.scheme_editor_wheel(geo.page, dy) { return; }
         if self.extensions_scroll(geo.list, -dy * 60.0 * self.ui()) { return; }
         let step = 60.0 * self.ui();

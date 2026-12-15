@@ -108,6 +108,31 @@ pub(crate) fn ruler_marks(track: Rect, rows: &[usize], current: Option<usize>, t
     marks
 }
 
+#[derive(Default)]
+pub(crate) struct Projection {
+    key: Option<(u64, Rect, Option<usize>, usize)>,
+    pub marks: Vec<RulerMark>,
+}
+
+impl Projection {
+    pub fn update(&mut self, track: Rect, index: &aster_vt::search::Ruler, current: Option<usize>, total: usize) -> &[RulerMark] {
+        let key = (index.version, track, current, total);
+        if self.key != Some(key) {
+            self.marks = ruler_marks(track, &index.rows, current, total);
+            self.key = Some(key);
+        }
+        &self.marks
+    }
+}
+
+pub(crate) fn compact_matches(matches: &mut Vec<aster_vt::VisibleMatch>) {
+    matches.dedup_by(|next, prior| {
+        if next.line != prior.line || prior.end != next.start || prior.current || next.current { return false; }
+        prior.end = next.end;
+        true
+    });
+}
+
 pub(crate) fn vt(o: SearchOptions) -> VtOptions {
     VtOptions { regex: o.regex, case_sensitive: o.case_sensitive, whole_word: o.whole_word }
 }
@@ -115,6 +140,9 @@ pub(crate) fn vt(o: SearchOptions) -> VtOptions {
 #[derive(Default)]
 pub(crate) struct PaneSearch {
     pub(crate) due: Option<Instant>,
+    pub(crate) matches: Vec<aster_vt::VisibleMatch>,
+    pub(crate) ruler: Option<aster_vt::search::SearchRuler>,
+    pub(crate) projection: Projection,
     id: u64,
     epoch: Option<u64>,
     cancelled: Option<Arc<AtomicBool>>,
@@ -126,7 +154,7 @@ pub(crate) struct PaneSearch {
 
 impl PaneSearch {
     pub(crate) fn stale(&self, vt: &mut aster_vt::Terminal) -> bool {
-        self.epoch.is_some_and(|epoch| vt.history_coordinates().0 != epoch)
+        self.epoch.is_some_and(|epoch| vt.history_coordinates().0 != epoch) || vt.search_status_bounded().is_err()
     }
 
     pub(crate) fn current(&self, live: Option<usize>) -> Option<usize> {
@@ -158,11 +186,12 @@ pub struct Request {
 
 impl Request {
     pub fn run(self, mut notify: impl FnMut(u64, Update)) {
-        let regex = regex::Regex::new(&aster_vt::search::pattern(&self.query, self.options)).ok();
+        if self.cancelled.load(Ordering::Acquire) { return; }
+        let regex = regex::Regex::new(&aster_vt::search::pattern(&self.query, self.options));
         let matcher = |line: &str, hit: &mut dyn FnMut(std::ops::Range<usize>)| {
             for m in regex.as_ref().unwrap().find_iter(line) { if !m.is_empty() { hit(m.range()); } }
         };
-        let fast = regex.as_ref().filter(|r| !r.is_match("")).map(|_| &matcher as &aster_vt::search_index::LineMatcher);
+        let fast = regex.as_ref().ok().filter(|r| !r.is_match("")).map(|_| &matcher as &aster_vt::search_index::LineMatcher);
         aster_vt::search_index::run_with_lines(&self.terminal, &self.query, self.options, &self.cancelled, self.command, fast, |update| {
             if update == Update::Complete && self.command.is_none() {
                 let snapshot = {
@@ -170,7 +199,7 @@ impl Request {
                     if vt.history_coordinates().0 != self.epoch { drop(vt); return notify(self.id, Update::Changed); }
                     vt.archive_snapshot()
                 };
-                match crate::archive_search::Hits::scan(snapshot, &self.query, self.options, &self.cancelled) {
+                match crate::archive_search::Hits::scan_compiled(snapshot, &self.query, self.options, &self.cancelled, regex.as_ref()) {
                     Ok(hits) => *self.archive.lock().unwrap() = hits,
                     Err(error) => self.archive.lock().unwrap().failure = Some(error.to_string()),
                 }
@@ -186,6 +215,10 @@ impl App {
         self.reset_shortcut();
         let selected = self.panes.get(&pane).and_then(|p| {
             let vt = p.terminal.lock();
+            if !vt.has_selection() { return None; }
+            let mut multiline = false;
+            vt.selected_cells_at(|entry| multiline |= entry.is_none());
+            if multiline { return None; }
             if self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies { self.selection_mask(&vt).text(&vt) }
             else { vt.selection_text() }
         }).filter(|t| !t.contains('\n'));

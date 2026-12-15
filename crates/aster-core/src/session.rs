@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 pub const BUFFER_LINES: usize = 1000;
 
+#[cfg(test)]
+thread_local! { static CAPTURED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionState {
@@ -33,6 +36,8 @@ pub struct WindowState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceState {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<TabState>,
     #[serde(flatten)]
     pub info: WorkspaceInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -285,14 +290,15 @@ impl App {
                 } else {
                     let cwd = self.pane_cwd(*id);
                     let buffer = if let Some(mask) = &self.secret_patterns {
-                        let lines = pane.restore_buffer.as_deref().map_or_else(
-                            || pane.terminal.lock().saved_tail_with(BUFFER_LINES, |text| std::borrow::Cow::Owned(mask.redact(text))),
-                            <[String]>::to_vec,
-                        );
-                        mask.mask_saved_lines(lines)
+                        pane.restore_buffer.as_deref().map_or_else(
+                            || mask.saved_tail(&pane.terminal, BUFFER_LINES),
+                            |lines| mask.mask_saved_lines(lines.to_vec()),
+                        )
                     } else {
                         pane.restore_buffer.as_deref().map_or_else(|| pane.terminal.lock().saved_tail(BUFFER_LINES), <[String]>::to_vec)
                     };
+                    #[cfg(test)]
+                    CAPTURED_BYTES.set(CAPTURED_BYTES.get() + buffer.iter().map(String::len).sum::<usize>());
                     (cwd, buffer)
                 };
                 let lookup = if checkpoint { None } else { self.folder_lookup(*id) };
@@ -334,9 +340,13 @@ impl App {
     fn capture_session(&self, checkpoint: bool) -> WindowState {
         let workspace = self.capture_workspace(&self.workspace_info, self.workspace.as_deref(), &self.tabs, self.active, checkpoint);
         let workspaces = self.workspaces.iter().map(|workspace| {
-            self.capture_workspace(&workspace.info, workspace.name.as_deref(), &workspace.tabs, workspace.active, checkpoint)
+            let mut state = self.capture_workspace(&workspace.info, workspace.name.as_deref(), &workspace.tabs, workspace.active, checkpoint);
+            if !checkpoint && self.config.terminal.remember_closed_tabs {
+                state.closed = self.saved_closed_tabs(&workspace.name, &workspace.closed_tabs);
+            }
+            state
         }).collect();
-        let closed = if !checkpoint && self.config.terminal.remember_closed_tabs { self.saved_closed_tabs() } else { Vec::new() };
+        let closed = if !checkpoint && self.config.terminal.remember_closed_tabs { self.saved_closed_tabs(&self.workspace, &self.closed_tabs) } else { Vec::new() };
         WindowState { workspace_info: workspace.info, tabs: workspace.tabs, active: workspace.active, workspace: workspace.name, workspaces, closed }
     }
 
@@ -397,7 +407,10 @@ impl App {
         }
         for workspace in &state.workspaces {
             let (tabs, active) = self.restore_tabs(Vec::new(), &workspace.tabs, workspace.active);
-            self.workspaces.push(crate::workspaces::Workspace { info: workspace.info.clone(), name: workspace.name.clone(), tabs, active, ..Default::default() });
+            let closed_tabs = if self.config.terminal.remember_closed_tabs {
+                workspace.closed.iter().rev().take(crate::app::CLOSED_TABS).rev().cloned().collect()
+            } else { Vec::new() };
+            self.workspaces.push(crate::workspaces::Workspace { info: workspace.info.clone(), name: workspace.name.clone(), tabs, active, closed_tabs, ..Default::default() });
         }
         self.dirty = true;
         self.restore_workspace_colors();

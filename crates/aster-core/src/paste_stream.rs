@@ -46,12 +46,16 @@ impl<'a> Batch<'a> {
     }
 
     pub(crate) fn send_with_mode(&mut self, app: &mut crate::app::App, pane: crate::panes::PaneId, mode: aster_vt::TermMode) {
+        if app.panes.get(&pane).is_none_or(|p| p.files_only) { return; }
         let trim = app.config.terminal.trim_whitespace_on_paste;
         let raw_controls = app.config.terminal.paste_raw_controls;
-        if self.text.len() <= THRESHOLD && self.chars == 0 && self.delay_ms == 0 {
-            return app.write(pane, crate::keys::paste_bytes_with_controls(self.text, mode, trim, raw_controls));
-        }
         let payload = self.payload.get_or_insert_with(|| Arc::new(crate::keys::paste_payload(self.text, trim, raw_controls)));
+        if self.text.len() <= THRESHOLD && self.chars == 0 && self.delay_ms == 0 {
+            let bytes = if mode.contains(aster_vt::TermMode::BRACKETED_PASTE) {
+                format!("\x1b[200~{payload}\x1b[201~").into_bytes()
+            } else { payload.as_bytes().to_vec() };
+            return app.write(pane, bytes);
+        }
         app.stream_shared_paste(pane, payload.clone(), mode.contains(aster_vt::TermMode::BRACKETED_PASTE), self.chars, self.delay_ms);
     }
 }
@@ -95,9 +99,18 @@ impl PasteJob {
         let mut rest = self.text.as_str();
         while !rest.is_empty() && !*state.stopped.lock().unwrap() {
             let end = chunk_end(rest, self.chunk);
-            self.write_to(writer,&rest.as_bytes()[..end])?;
+            let mut offset = 0;
+            while offset < end {
+                if *state.stopped.lock().unwrap() { break; }
+                let mut next = end.min(offset + if self.remote_pane.is_some() { 512 } else { THRESHOLD });
+                if self.remote_pane.is_none() {
+                    while !rest.is_char_boundary(next) { next -= 1; }
+                }
+                self.write_to(writer, &rest.as_bytes()[offset..next])?;
+                state.sent.fetch_add(next - offset, Ordering::Relaxed);
+                offset = next;
+            }
             writer.flush()?;
-            state.sent.fetch_add(end, Ordering::Relaxed);
             rest = &rest[end..];
             if !rest.is_empty() && !self.delay.is_zero() {
                 let stopped = state.stopped.lock().unwrap();

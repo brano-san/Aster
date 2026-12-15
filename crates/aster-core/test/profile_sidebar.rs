@@ -83,3 +83,23 @@ fn sidebar_refreshes_when_source_visibility_changes() {
         assert_eq!(a.profile_sidebar.profiles.iter().any(|p| p.id == "ssh:host"), enabled);
     }
 }
+
+#[test]
+fn click_uses_presented_row_mid_scroll_sidebar() {
+    let mut config = Config::default();
+    config.appearance.profile_sidebar = true;
+    let profiles = (0..60).map(|i| Profile::new(&format!("local:{i}"), &format!("Node {i}"), "shell", &[])).collect();
+    let mut a = App::new(config, profiles, true, None, Arc::new(|| {}));
+    a.set_viewport(1000, 500, 1.0);
+    a.chrome = a.tab_chrome();
+    let geo = a.sidebar_geometry().unwrap();
+    let start = std::time::Instant::now();
+    let max = a.profile_sidebar.rows.len().saturating_sub(geo.visible()) as f32;
+    assert!(max >= 3.0);
+    a.profile_sidebar.scroll = 3.0;
+    a.list_motion.sidebar.retarget(0.0, 3.0, true, start);
+    let offset = a.list_motion.sidebar.sample(3.0, max, true, start + crate::motion::SLIDE / 4, &mut false);
+    let row = geo.row(5, offset);
+    a.sidebar_down(row.x + 10.0, row.y + row.h / 2.0, MouseButton::Right, 1);
+    assert_eq!(a.profile_sidebar.selected, 5);
+}

@@ -77,3 +77,52 @@ fn shared_paste_keeps_brackets_and_cancellation_local_to_the_recipient() {
         else { assert_eq!(bytes, payload.as_bytes()); }
     }
 }
+
+#[test]
+fn giant_cluster_bounds_each_write_and_balances_cancellation() {
+    let source = Arc::new(format!("a{}", "\u{301}".repeat(131072)));
+    let mut peaks = Vec::new();
+    for remote in [None, Some(88)] {
+        let (mut job, _progress) = PasteJob::new(source.clone(), true, 1, Duration::ZERO);
+        job.remote_pane = remote;
+        let mut sink = Sink::default();
+        job.send(&mut sink).unwrap();
+        let max = sink.writes.iter().map(String::len).max().unwrap();
+        peaks.push(max);
+        if let Some(id) = remote {
+            let encoded: Vec<_> = [b"\x1b[200~".as_slice(), source.as_bytes(), b"\x1b[201~"].into_iter()
+                .flat_map(|bytes| aster_vt::multiplexer::input(id, bytes)).collect();
+            assert_eq!(sink.writes.concat().as_bytes(), encoded);
+        } else {
+            assert_eq!(sink.writes.concat(), format!("\x1b[200~{source}\x1b[201~"));
+        }
+    }
+    assert_eq!(peaks, [65536, 1556]);
+    let (job, progress) = PasteJob::new(source, true, 1, Duration::ZERO);
+    let mut sink = Sink { cancel: Some(progress), ..Default::default() };
+    job.send(&mut sink).unwrap();
+    assert_eq!(sink.writes.len(), 3);
+    assert_eq!(sink.writes.last().unwrap(), "\x1b[201~");
+}
+
+#[test]
+fn short_paste_reuses_clean_payload_with_mixed_brackets() {
+    use crate::app::{App, Effect};
+    use crate::config::Config;
+    use crate::profile::Profile;
+    let mut app = App::new(Config::default(), vec![Profile::new("local:a","A","shell",&[])], true, None, Arc::new(|| {}));
+    app.open_default_tab();
+    app.config.terminal.trim_whitespace_on_paste = true;
+    let pane = app.focused_pane().unwrap();
+    app.panes.get_mut(&pane).unwrap().pending = None;
+    let mut batch = Batch::new("a\r\nb  ", 0, 0);
+    batch.send_with_mode(&mut app, pane, aster_vt::TermMode::empty());
+    let payload = batch.payload.clone().unwrap();
+    batch.send_with_mode(&mut app, pane, aster_vt::TermMode::BRACKETED_PASTE);
+    assert!(Arc::ptr_eq(&payload, batch.payload.as_ref().unwrap()));
+    let writes: Vec<_> = app.take_effects().into_iter().filter_map(|e| match e {
+        Effect::Write { bytes, .. } => Some(bytes),
+        _ => None,
+    }).collect();
+    assert_eq!(writes, [b"a\rb".to_vec(), b"\x1b[200~a\rb\x1b[201~".to_vec()]);
+}

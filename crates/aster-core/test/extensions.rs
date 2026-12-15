@@ -199,6 +199,7 @@ fn catalog_layout_only_builds_visible_rows_and_rechecks_focus_after_refresh() {
     use crate::extensions_page::Target;
     use crate::input::{Key, Mods};
     let mut app = app();
+    app.config.extensions.index_url = "https://example.test/index".into();
     app.set_viewport(1100, 700, 1.0);
     app.chrome = app.tab_chrome();
     app.run(KeyAction::from_id("settings-tab.extensions").unwrap());
@@ -219,7 +220,9 @@ fn catalog_layout_only_builds_visible_rows_and_rechecks_focus_after_refresh() {
     let row = layout.first + 1;
     let button = layout.rows[1].1[0];
     app.settings.as_mut().unwrap().extensions.focus = Some(Target::Row(row, 0));
+    app.extension_index_changed();
     app.extension_reply(reply("2"));
+    app.extensions_scroll(area, 20_000.0);
     app.settings_key(Key::Enter, Mods::NONE);
     assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::Extension(Request::InstallCatalog(_)))));
     app.settings_click(button.x + 1.0, button.y + 1.0);
@@ -266,4 +269,32 @@ fn installed_cards_are_only_built_once_for_drawing() {
         }
     }
     assert!(measurements.iter().all(|&(visible, draw, tab)| visible == draw && tab == 0), "cards {measurements:?}");
+}
+
+#[test]
+fn catalog_refresh_rejects_late_failure_for_same_url() {
+    use crate::input::{Key, Mods};
+    let mut app = app();
+    app.config.extensions.index_url = "https://example.test/one".into();
+    app.set_viewport(1100, 700, 1.0);
+    app.chrome = app.tab_chrome();
+    app.run(KeyAction::from_id("settings-tab.extensions").unwrap());
+    app.settings_key(Key::Right, Mods::NONE);
+    let url = app.config().extensions.index_url.trim().to_owned();
+    for _ in 0..30 { app.extension_index_changed(); }
+    let count = |app: &mut crate::app::App| app.take_effects().iter().filter(|e| matches!(e, Effect::Extension(Request::Catalog(_)))).count();
+    assert_eq!(count(&mut app), 1);
+    let entry = CatalogEntry { id: "one".into(), name: "One".into(), version: "2".into(), author: "Sample".into(), description: "Test".into(), url: "https://example.test/one".into() };
+    app.extension_reply(Reply::Catalog { url: url.clone(), result: Ok(vec![entry]) });
+    app.extension_reply(Reply::Catalog { url: url.clone(), result: Err("late".into()) });
+    assert_eq!(app.extension_rows(app.settings.as_ref().unwrap()).len(), 1);
+    app.extension_index_changed();
+    assert_eq!(count(&mut app), 1);
+    for suffix in ["two", "three"] {
+        app.config.extensions.index_url = format!("https://example.test/{suffix}");
+        app.extension_index_changed();
+    }
+    assert_eq!(count(&mut app), 0);
+    app.extension_reply(Reply::Catalog { url, result: Err("old".into()) });
+    assert!(app.take_effects().iter().any(|e| matches!(e, Effect::Extension(Request::Catalog(url)) if url.ends_with("/three"))));
 }

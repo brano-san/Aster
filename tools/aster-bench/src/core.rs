@@ -17,6 +17,25 @@ use std::time::Duration;
 
 pub fn benchmarks() -> Vec<Bench> {
     vec![
+        Bench::new("core/large_field_search", |scale| large_field(scale, true)),
+        Bench::new("core/large_field_palette", |scale| large_field(scale, false)),
+        Bench::new("core/palette_filter", palette_filter),
+        Bench::new("core/broadcast_short", |scale| broadcast(scale, false)),
+        Bench::new("core/matched_picks_shared", matched_picks_shared),
+        Bench::new("core/frame_decorations", frame_decorations),
+        Bench::new("core/frame_long_link", frame_long_link),
+        Bench::new("core/search_large_selection", search_large_selection),
+        Bench::new("core/copy_masked_runs", copy_masked_runs),
+        Bench::new("core/mask_steady", mask_steady),
+        Bench::new("core/mask_prepare", mask_prepare),
+        Bench::new("core/frame_beam", frame_beam),
+        Bench::new("core/mask_tooltip_long", mask_tooltip_long),
+        Bench::new("core/mask_stream_dense", mask_stream_dense),
+        Bench::new("core/frame_fence_label", frame_fence_label),
+        Bench::new("core/highlight_one_row", highlight_one_row),
+        Bench::new("core/inspect_command", inspect_command),
+        Bench::new("core/viewer_resident_rgba", viewer_resident_rgba),
+        Bench::new("core/archive_reveal", archive_reveal),
         Bench::new("core/frame_full", |s| frame(s, Frame::Full)),
         Bench::new("core/frame_steady", |s| frame(s, Frame::Steady)),
         Bench::new("core/key_frame", |s| frame(s, Frame::Key)),
@@ -69,6 +88,10 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/session_masked", session_masked),
         Bench::new("core/cli_tail", cli_tail),
         Bench::new("core/config_typing", config_typing),
+        Bench::new("core/config_receive_windows", config_receive_windows),
+        Bench::new("core/scheme_import_duplicates", scheme_import_duplicates),
+        Bench::new("core/overview_live", overview_live),
+        Bench::new("core/frame_dialogs", frame_dialogs),
         Bench::new("core/overview_motion", overview_motion),
         Bench::new("core/pane_layout", pane_layout),
         Bench::new("core/settings_filter", settings_filter),
@@ -176,9 +199,11 @@ fn frame(scale: Scale, kind: Frame) -> Work {
         Frame::Steady | Frame::Search => Work::new(move || scene.draw()),
         Frame::Key => Work::new(move || {
             scene.app.on_event(Event::Key { key: Key::Up, mods: Mods::NONE, pressed: true });
-            let effects = scene.app.take_effects();
+            let mut effects = scene.app.take_effects();
             assert!(effects.iter().any(|e| matches!(e, Effect::Write { bytes, .. } if !bytes.is_empty())));
-            black_box(effects);
+            black_box(&effects);
+            effects.clear();
+            scene.app.recycle_effects(effects);
             scene.draw();
         }),
     }
@@ -436,6 +461,7 @@ fn files_filter(scale: Scale) -> Work {
     let mut app = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
     app.set_viewport(1000, 700, 1.0);
     app.open_default_tab();
+    app.ssh_event(app.cli_focused_id().unwrap(), aster_proto::ssh::SshEvent::Forwards(Vec::new()));
     app.run(Action::OpenFiles);
     let id = app.take_effects().into_iter().find_map(|e| match e {
         Effect::Files { request: FileRequest::List { id, .. }, .. } => Some(id),
@@ -518,7 +544,9 @@ fn settings_filter(scale: Scale) -> Work {
     })
 }
 
-fn broadcast_paste(scale: Scale) -> Work {
+fn broadcast_paste(scale: Scale) -> Work { broadcast(scale, true) }
+
+fn broadcast(scale: Scale, streamed: bool) -> Work {
     let mut scene = Scene::new(scale, Frame::Steady);
     let count = scale.pick(16, 2);
     let mut config = scene.app.config().clone();
@@ -531,14 +559,14 @@ fn broadcast_paste(scale: Scale) -> Work {
         scene.draw();
     }
     scene.app.run(Action::BroadcastToAllTabs);
-    let text = "sample\r\n".repeat(scale.pick(1_048_576, 10_000));
+    let text = "sample\r\n".repeat(if streamed { scale.pick(1_048_576, 10_000) } else { scale.pick(7000, 100) });
     Work::prepared(scene, |scene| {
         scene.app.on_timer();
         scene.app.take_effects();
     }, move |scene| {
         scene.app.paste(text.clone());
         let effects = scene.app.take_effects();
-        assert_eq!(effects.iter().filter(|e| matches!(e, Effect::StreamPaste { .. })).count(), count);
+        assert_eq!(effects.iter().filter(|e| if streamed { matches!(e, Effect::StreamPaste { .. }) } else { matches!(e, Effect::Write { .. }) }).count(), count);
         black_box(effects);
     })
 }
@@ -790,6 +818,7 @@ fn files_frame(scale: Scale) -> Work {
     let mut app = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
     app.set_viewport(1100, 960, 1.0);
     app.open_default_tab();
+    app.ssh_event(app.cli_focused_id().unwrap(), aster_proto::ssh::SshEvent::Forwards(Vec::new()));
     app.run(Action::OpenFiles);
     let id = app.take_effects().into_iter().find_map(|e| match e {
         Effect::Files { request: FileRequest::List { id, .. }, .. } => Some(id),
@@ -976,6 +1005,7 @@ fn files_listing(scale: Scale) -> Work {
     let mut app = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
     app.set_viewport(1000, 700, 1.0);
     app.open_default_tab();
+    app.ssh_event(app.cli_focused_id().unwrap(), aster_proto::ssh::SshEvent::Forwards(Vec::new()));
     app.run(Action::OpenFiles);
     let pane = app.files_page().unwrap().pane;
     let entries: Vec<_> = (0..scale.pick(50_000, 50)).map(|i| aster_core::files::FileEntry {
@@ -999,6 +1029,7 @@ fn files_batch(scale: Scale) -> Work {
     let mut app = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
     app.set_viewport(1000, 700, 1.0);
     app.open_default_tab();
+    app.ssh_event(app.cli_focused_id().unwrap(), aster_proto::ssh::SshEvent::Forwards(Vec::new()));
     app.run(Action::OpenFiles);
     let pane = app.files_page().unwrap().pane;
     let id = app.take_effects().into_iter().find_map(|e| match e {
@@ -1036,4 +1067,269 @@ fn mask_dense_window(scale: Scale) -> Work {
         term.lock().feed(if flip { b"\x08y" } else { b"\x08x" });
         scene.draw();
     })
+}
+
+fn archive_reveal(scale: Scale) -> Work {
+    let n = scale.pick(100_000, 32);
+    let mut term = aster_vt::Terminal::new(Size::new(80, 2), aster_vt::Options { scrollback: 0, ..Default::default() }, Arc::new(|_| {}));
+    term.archive_limit(32);
+    term.feed(format!("{}\r\n", "a".repeat(78)).repeat(n).as_bytes());
+    let snapshot = term.archive_snapshot();
+    Work::new(move || {
+        let context = aster_core::archive_search::context(&snapshot, n - 10).unwrap();
+        assert_eq!(context.lines().count(), 14);
+        context
+    })
+}
+
+fn viewer_resident_rgba(scale: Scale) -> Work {
+    use aster_core::file_viewer::{Document, Source};
+    let side = scale.pick(1024, 16) as u32;
+    let image = Arc::new(Document::Image(aster_vt::bitmap::Bitmap {
+        source_size: [side; 2], size: [side; 2], rgba: vec![255; 4 * (side * side) as usize],
+    }));
+    let scene = Scene::new(scale, Frame::Steady);
+    Work::prepared(scene, move |scene| {
+        if scene.app.tab_count() > 1 {
+            scene.app.close_tab(1);
+            scene.draw();
+        }
+        scene.app.file_view_loaded(Source::Local("image.png".into()), Ok(image.clone()), None, None);
+        assert_eq!(scene.app.tab_count(), 2);
+    }, Scene::draw)
+}
+
+fn inspect_command(scale: Scale) -> Work {
+    let mut config = Config::default();
+    config.terminal.scrollback_lines = 30_000;
+    config.window.columns = 100;
+    config.window.rows = 30;
+    config.appearance.animations = Animations::Off;
+    let (mut app, mut gfx, _) = window(config, Arc::new(|| {}));
+    app.frame(&mut gfx, false);
+    let terminal = app.focused_terminal().unwrap();
+    let line = b"\x1b]133;A\x07$ \x1b]133;B\x07build\r\n\x1b]133;C\x07output\r\n\x1b]133;D;0\x07";
+    terminal.lock().feed(&line.repeat(scale.pick(10_000, 10)));
+    assert!(terminal.lock().command_history_len() >= 10);
+    Work::prepared(app, |app| {
+        if app.tab_count() > 1 { app.close_tab(1); }
+        app.take_effects();
+    }, |app| {
+        app.run(Action::TerminalInspector);
+        assert_eq!(app.tab_count(), 2);
+    })
+}
+
+fn masked_scene(scale: Scale) -> Scene {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.privacy.mask_secrets = aster_core::config::MaskSecrets::ScreenAndCopies;
+    config.privacy.secret_patterns = vec!["x+".into()];
+    config.terminal.copy_as_html = true;
+    scene.app.set_config(config);
+    let data = format!("\x1b[2J\x1b[H{}", "x".repeat(scale.pick(250_000, 1600)));
+    scene.screens[0].0.lock().feed(data.as_bytes());
+    scene.draw();
+    scene
+}
+
+fn copy_masked_runs(scale: Scale) -> Work {
+    let mut scene = masked_scene(scale);
+    scene.screens[0].0.lock().select_all();
+    let mut copy = move || {
+        scene.app.run(Action::Copy);
+        let effects = scene.app.take_effects();
+        assert!(effects.iter().any(|e| matches!(e, Effect::SetClipboardHtml { text, .. } if text.contains("[redacted]") && !text.contains("xxx"))));
+        black_box(effects);
+    };
+    copy();
+    Work::new(copy)
+}
+
+fn mask_steady(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.privacy.mask_secrets = aster_core::config::MaskSecrets::ScreenAndCopies;
+    config.privacy.secret_patterns = vec!["task".into()];
+    scene.app.set_config(config);
+    scene.draw();
+    Work::new(move || scene.draw())
+}
+
+fn mask_tooltip_long(scale: Scale) -> Work {
+    let mut scene = masked_scene(scale);
+    let (_, h) = scene.app.initial_client_size(&mut scene.gfx).unwrap();
+    scene.app.on_event(Event::MouseMove { x: 100.0, y: h as f32 * 0.6 });
+    scene.app.on_event(Event::Modifiers(Mods { ctrl: true, ..Mods::NONE }));
+    scene.app.run(Action::CopySecret);
+    assert!(scene.app.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(value) if value.len() == scale.pick(250_000, 1600))));
+    Work::new(move || scene.draw())
+}
+
+fn mask_stream_dense(scale: Scale) -> Work {
+    let patterns = aster_core::secret_mask::Patterns::compile(&["x".into(), "x+".into()]).0;
+    let input = "xxxxxxxx\x1b[0m".repeat(scale.pick(16_384, 128)).into_bytes();
+    Work::prepared(input.clone(), move |bytes| bytes.copy_from_slice(&input), move |bytes| {
+        patterns.mask_bytes(bytes);
+        black_box(bytes);
+    })
+}
+
+fn frame_fence_label(scale: Scale) -> Work {
+    use aster_core::file_viewer::{Source, Document};
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let text = format!("~~~{}\nprint\n~~~", "x".repeat(scale.pick(250_000, 200)));
+    scene.app.file_view_loaded(Source::Local("notes.md".into()), Ok(Arc::new(Document::from_text(text, true))), None, None);
+    Work::new(move || scene.draw())
+}
+
+fn highlight_one_row(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.highlights = ["task", "abc", "[0-9]+"].map(|pattern| highlight_rule(pattern, false)).into();
+    scene.app.set_config(config);
+    scene.draw();
+    let mut flip = false;
+    Work::prepared(scene, move |scene| {
+        flip = !flip;
+        scene.screens[0].0.lock().feed(if flip { b"\x1b[6;1Htask" } else { b"\x1b[6;1H1234" });
+    }, Scene::draw)
+}
+
+fn matched_picks_shared(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.highlights = vec![highlight_rule("a", true)];
+    scene.app.set_config(config);
+    let term = scene.screens[0].0.clone();
+    term.lock().feed(format!("\x1b[2J\x1b[H{}\r\n", "a".repeat(scale.pick(60 * 1024, 1024))).as_bytes());
+    assert_eq!(term.lock().collected_lines().count(), 1000);
+    Work::new(move || {
+        scene.app.run(Action::ShowMatches);
+        for c in "aaaaa".chars() { scene.app.on_event(Event::Char(c)); }
+        scene.app.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn frame_decorations(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let size = scene.screens[0].0.lock().size();
+    scene.screens[0].0.lock().feed(format!("\x1b[H\x1b[4;9m{}", "a".repeat(size.rows * size.cols)).as_bytes());
+    scene.draw();
+    Work::new(move || scene.draw())
+}
+
+fn frame_long_link(scale: Scale) -> Work {
+    use aster_core::file_viewer::{Source, Document};
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let text = format!("[link](https://example.test/{})", "x".repeat(scale.pick(1024 * 1024, 200)));
+    scene.app.file_view_loaded(Source::Local("notes.md".into()), Ok(Arc::new(Document::from_text(text, true))), None, None);
+    scene.draw();
+    Work::new(move || scene.draw())
+}
+
+fn search_large_selection(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let term = scene.screens[0].0.clone();
+    term.lock().feed("long line\r\n".repeat(scale.pick(8000, 100)).as_bytes());
+    term.lock().select_all();
+    Work::new(move || {
+        scene.app.open_search();
+        scene.app.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn large_field(scale: Scale, search: bool) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    scene.app.set_primary_selection_enabled(true);
+    if search { scene.app.open_search(); } else { scene.app.run(Action::CommandSelector); }
+    scene.app.paste("x".repeat(scale.pick(128_000, 2048)));
+    scene.app.on_event(Event::Key { key: Key::Char('A'), mods: Mods { ctrl: true, ..Mods::NONE }, pressed: true });
+    scene.draw();
+    Work::new(move || scene.draw())
+}
+
+fn palette_filter(scale: Scale) -> Work {
+    let scene = Scene::new(scale, Frame::Steady);
+    Work::prepared(scene, |scene| {
+        scene.app.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+        scene.app.run(Action::CommandSelector);
+    }, |scene| {
+        scene.app.on_event(Event::Char('s'));
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn config_receive_windows(scale: Scale) -> Work {
+    let mut windows = (0..scale.pick(8, 2)).map(|_| App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}))).collect::<Vec<_>>();
+    let text = format!("version = 1\n#{}\n", "a".repeat(scale.pick(1024 * 1024, 1024)));
+    let mut version = 0u64;
+    Work::new(move || {
+        version += 1;
+        for app in &mut windows {
+            app.set_config_editor_source(Ok(Some(format!("{text}#{version}"))));
+        }
+        black_box(&windows);
+    })
+}
+
+fn scheme_import_duplicates(scale: Scale) -> Work {
+    let scene = Scene::new(scale, Frame::Steady);
+    let count = scale.pick(256, 8);
+    let colors = ["'#777777'"; 16].join(",");
+    let text = format!("[[color-schemes]]\nname = 'Repeated'\nforeground = '#ffffff'\nbackground = '#222222'\ncolors = [{colors}]\n").repeat(count);
+    let config = scene.app.config().clone();
+    Work::prepared(scene, move |scene| {
+        scene.app.set_config(config.clone());
+        scene.app.take_effects();
+    }, move |scene| {
+        scene.app.import_scheme_files(vec![("source.toml".into(), Ok(text.clone()))]);
+        scene.app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+        assert_eq!(scene.app.config().color_schemes.len(), count);
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn overview_live(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Panes);
+    scene.app.run(Action::Overview);
+    let mut right = false;
+    Work::new(move || {
+        right = !right;
+        scene.screens[0].0.lock().feed(b"\rnext");
+        scene.app.on_event(Event::Key { key: if right { Key::Right } else { Key::Left }, mods: Mods::NONE, pressed: true });
+        scene.draw();
+    })
+}
+
+fn frame_dialogs(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.terminal.right_click = aster_core::config::RightClick::Menu;
+    scene.app.set_config(config);
+    scene.draw();
+    scene.app.on_event(Event::MouseDown { x: 220.0, y: 170.0, button: MouseButton::Right, clicks: 1 });
+    scene.draw();
+    Work::new(move || scene.draw())
+}
+
+fn mask_prepare(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.privacy.mask_secrets = aster_core::config::MaskSecrets::CopiesAndExports;
+    scene.app.set_config(config);
+    scene.screens[0].0.lock().feed(&vec![b'x'; scale.pick(500_000, 4096)]);
+    scene.draw();
+    Work::new(move || scene.draw())
+}
+
+fn frame_beam(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Panes);
+    for (terminal, _) in &scene.screens {
+        terminal.lock().feed(b"\x1b[6 q\x1b[H");
+    }
+    scene.draw();
+    Work::new(move || scene.draw())
 }

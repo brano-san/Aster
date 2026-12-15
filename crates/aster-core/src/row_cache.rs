@@ -4,6 +4,17 @@ use aster_vt::{Flags, Palette, Rgb, Size};
 
 pub(crate) type Decoration = (f32,f32,f32,Flags,Rgb,Rgb);
 
+pub(crate) fn decorate(out: &mut Vec<Decoration>, (x, y, w, flags, underline, fg): Decoration) {
+    let style = flags & (Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+    if !style.intersects(Flags::UNDERCURL | Flags::DOTTED_UNDERLINE | Flags::DASHED_UNDERLINE) {
+        if let Some(last) = out.last_mut().filter(|d| d.3 == style && d.4 == underline && d.5 == fg && d.1 == y && (d.0 + d.2 - x).abs() < 0.01) {
+            last.2 = x + w - last.0;
+            return;
+        }
+    }
+    out.push((x, y, w, style, underline, fg));
+}
+
 #[derive(PartialEq)]
 pub(crate) struct Style {
     pub(crate) metrics: Metrics,
@@ -23,9 +34,11 @@ pub(crate) struct Style {
 
 #[derive(Default)]
 pub(crate) struct Row {
-    pub(crate) secrets: Vec<crate::secret_mask::CellSecret>,
+    pub(crate) secrets: Vec<std::ops::Range<usize>>,
     pub(crate) generation: u64,
     pub(crate) dirty: bool,
+    pub(crate) ink_end: usize,
+    pub(crate) block: Option<(usize, u32)>,
     pub(crate) selection: Option<(usize,usize)>,
     pub(crate) matches: Vec<aster_vt::VisibleMatch>,
     pub(crate) background: Vec<Instance>,
@@ -38,6 +51,7 @@ pub(crate) struct Row {
 pub(crate) struct Cache {
     style: Option<Box<Style>>,
     pub(crate) rows: Vec<Row>,
+    pub(crate) sequence: Option<(u64, u64)>,
     columns: usize,
     trim_after: u8,
 }
@@ -81,7 +95,7 @@ pub(crate) fn full_redraw() -> bool {
 
 pub(crate) struct Ranges<'a> {
     matches: &'a [aster_vt::VisibleMatch],
-    secrets: &'a [crate::secret_mask::CellSecret],
+    secrets: &'a [std::ops::Range<usize>],
 }
 
 impl Row {
@@ -115,10 +129,10 @@ impl Row {
 
 impl Ranges<'_> {
     pub(crate) fn masked(&mut self, column: usize) -> bool {
-        while self.secrets.first().is_some_and(|s| s.columns.end <= column) {
+        while self.secrets.first().is_some_and(|s| s.end <= column) {
             self.secrets = &self.secrets[1..];
         }
-        self.secrets.first().is_some_and(|s| s.columns.start <= column)
+        self.secrets.first().is_some_and(|s| s.start <= column)
     }
 
     pub(crate) fn matched(&mut self, column: usize) -> Option<bool> {

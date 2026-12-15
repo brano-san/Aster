@@ -12,6 +12,9 @@ fn capture_keeps_combining_marks_masked_spaces_and_wide_cells() {
     cells.capture(&t, 0, &Palette::DARK, false, |_, _, _| {});
     assert!(cells.ink[0].two);
     assert_eq!(cells.ink[1].col, 2);
+    assert!(!cells.ink[0].has_marks);
+    assert!(cells.ink[1].has_marks);
+    assert_eq!(cells.mark_ends, [1]);
     assert_eq!(cells.ink.last().unwrap().col, 3);
     assert_eq!(cells.marks, ['\u{301}']);
     t.feed(b"\x1b[2J");
@@ -20,6 +23,7 @@ fn capture_keeps_combining_marks_masked_spaces_and_wide_cells() {
     cells.capture(&t, 1, &Palette::DARK, true, |_, _, _| {});
     assert_eq!(cells.ink.len(), 12);
     assert!(cells.marks.is_empty());
+    assert!(cells.mark_ends.is_empty());
     cells.clear();
     cells.capture(&t, 2, &Palette::DARK, false, |_, _, _| {});
     assert!(cells.ink.is_empty());
@@ -42,4 +46,10 @@ fn shared_storage_holds_the_largest_active_pane_across_frames() {
         cells.finish_frame(false);
         assert!(cells.ink.capacity() >= 8000);
     }
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn captured_ink_size_on_64_bit_targets() {
+    assert_eq!(std::mem::size_of::<Ink>(), 32);
 }

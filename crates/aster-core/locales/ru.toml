@@ -450,6 +450,7 @@
 "Save an image as PNG and insert its path in the terminal" = "Сохранить изображение в формате PNG и вставить путь к нему в терминал"
 "Image saved to {path}" = "Изображение сохранено в {path}"
 "Could not paste the image: {error}" = "Не удалось вставить изображение: {error}"
+"Formatting exceeds the clipboard limit. Copying plain text." = "Оформление превышает лимит буфера обмена. Копируется обычный текст."
 "Copy on select" = "Копировать при выделении"
 "Selected text goes to the clipboard" = "Выделенный текст попадает в буфер обмена"
 "Right click" = "Правая кнопка"

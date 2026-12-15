@@ -38,8 +38,35 @@ pub(crate) fn read(reader: &mut impl BufRead, buffer: &mut Vec<u8>, limit: usize
     }
 }
 
-pub(crate) fn count(reader: &mut impl BufRead, buffer: &mut Vec<u8>, regex: &Regex, literal: Option<usize>, cancel: &AtomicBool) -> io::Result<Option<usize>> {
+fn ascii_matches(mut line: &[u8], needle: &[u8], exact: bool) -> usize {
+    let mut count = 0;
+    while line.len() >= needle.len() {
+        let prefix = &line[..needle.len()];
+        if if exact { prefix == needle } else { prefix.eq_ignore_ascii_case(needle) } {
+            count += 1;
+            line = &line[needle.len()..];
+        } else {
+            line = &line[1..];
+        }
+    }
+    count
+}
+
+pub(crate) fn count(reader: &mut impl BufRead, buffer: &mut Vec<u8>, regex: &Regex, literal: Option<usize>, ascii: Option<(&[u8], bool)>, cancel: &AtomicBool) -> io::Result<Option<usize>> {
     buffer.clear();
+    if cancel.load(Ordering::Acquire) { return Ok(None); }
+    let bytes = reader.fill_buf()?;
+    if let Some(end) = bytes[..bytes.len().min(8192)].iter().position(|&b| b == b'\n') {
+        let line = &bytes[..end];
+        let count = if let Some((needle, exact)) = ascii.filter(|_| line.is_ascii()) {
+            ascii_matches(line, needle, exact)
+        } else {
+            let text = std::str::from_utf8(line).map_err(io::Error::other)?;
+            regex.find_iter(text).filter(|m| !m.is_empty()).count()
+        };
+        reader.consume(end + 1);
+        return Ok(Some(count));
+    }
     let mut count = 0;
     let mut from = 0;
     loop {

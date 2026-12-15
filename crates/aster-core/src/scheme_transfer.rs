@@ -66,7 +66,9 @@ pub(crate) fn imported_name<'a>(name: &'a str, source: &str) -> &'a str {
 pub(crate) fn parse_scheme_file(file: &str, text: &str) -> Result<Vec<CustomScheme>, String> {
     if let Ok(mut parsed) = toml::from_str::<SchemeFile>(text) {
         if !parsed.schemes.is_empty() {
-            if let Some(bad) = parsed.schemes.iter().find(|scheme| scheme.palette().is_none() || scheme.name.trim().is_empty()) {
+            if let Some(bad) = parsed.schemes.iter().find(|scheme| {
+                scheme.name.trim().is_empty() || scheme.colors.iter().any(|color| aster_vt::schemes::parse_hex(color).is_none()) || scheme.palette().is_none()
+            }) {
                 return Err(tf("The scheme \u{201c}{name}\u{201d} has invalid colors", &[("name", &bad.name)]));
             }
             let source = if parsed.source.is_empty() { stem(file) } else { &parsed.source };
@@ -85,6 +87,25 @@ pub(crate) fn parse_scheme_file(file: &str, text: &str) -> Result<Vec<CustomSche
         return Ok(vec![from_palette(if name.is_empty() { "Imported" } else { name }, &palette)]);
     }
     Err(t("Not a recognized color scheme file").to_owned())
+}
+
+#[derive(Default)]
+struct ImportNames {
+    used: std::collections::HashSet<String>,
+    next: std::collections::HashMap<String, usize>,
+}
+
+impl ImportNames {
+    fn reserve(&mut self, name: &str) -> String {
+        let key = name.to_ascii_lowercase();
+        if self.used.insert(key.clone()) { return name.to_owned(); }
+        let next = self.next.entry(key).or_insert(2);
+        loop {
+            let candidate = format!("{name} {next}");
+            *next += 1;
+            if self.used.insert(candidate.to_ascii_lowercase()) { return candidate; }
+        }
+    }
 }
 
 pub(crate) fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
@@ -154,11 +175,12 @@ impl App {
         if self.config.read_only() { return self.warn_read_only_config(); }
         let mut config = self.config.clone();
         let mut imported = 0;
+        let mut names = ImportNames::default();
+        names.used.extend(config.color_schemes.iter().map(|s| s.name.to_ascii_lowercase()));
+        names.used.extend(self.schemes.iter().map(|s| s.name.to_ascii_lowercase()));
         for entry in preview.entries.iter().filter(|e| e.checked) {
             let mut scheme = entry.scheme.clone();
-            scheme.name = unique_name(scheme.name.trim(), |candidate| {
-                config.color_schemes.iter().any(|s| s.name.eq_ignore_ascii_case(candidate)) || self.schemes.iter().any(|s| s.name.eq_ignore_ascii_case(candidate))
-            });
+            scheme.name = names.reserve(scheme.name.trim());
             config.color_schemes.push(scheme);
             imported += 1;
         }
