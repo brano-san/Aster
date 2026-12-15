@@ -4484,3 +4484,155 @@ fn shared_match_text_keeps_accessible_name() {
     a.frame(&mut gfx, false);
     assert!(a.accessibility_tree().nodes.iter().any(|node| node.role == crate::accessibility::Role::ListItem && node.name == "shared text"));
 }
+
+#[test]
+fn files_only_is_excluded_before_paste_confirmation() {
+    let (mut a, _) = app();
+    a.config.terminal.warn_on_multiline_paste = true;
+    a.open_default_tab();
+    let id = a.focused_pane().unwrap();
+    a.panes.get_mut(&id).unwrap().pending = None;
+    a.panes.get_mut(&id).unwrap().files_only = true;
+    a.paste_terminal("one\ntwo".into());
+    assert!(a.paste_confirm().is_none());
+    a.open_default_tab();
+    let other = a.focused_pane().unwrap();
+    a.panes.get_mut(&other).unwrap().pending = None;
+    a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h");
+    a.broadcast = Some(Broadcast::AllTabs);
+    a.paste_terminal("one\ntwo".into());
+    assert!(a.paste_confirm().is_none());
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { pane, .. } if *pane == other)));
+}
+
+#[test]
+fn oversized_title_releases_both_buffers() {
+    let (mut a, _) = app();
+    a.open_default_tab();
+    for size in [1 << 20, 12] {
+        a.tabs[0].title = Some("x".repeat(size));
+        a.mark_drawn(a.clock());
+    }
+    assert!(a.title.capacity() <= 4096 && a.title_buffer.capacity() <= 4096);
+}
+
+#[test]
+fn accessible_action_rejects_shifted_projection_without_output() {
+    use crate::accessibility::Action as Accessible;
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.on_event(Event::Focus(true));
+    a.frame(&mut gfx, false);
+    let term = a.focused_terminal().unwrap();
+    term.lock().set_options(aster_vt::Options { scrollback: 13000, ..Default::default() });
+    term.lock().feed(&b"row\r\n".repeat(12000));
+    let node = a.accessibility_tree().focus.unwrap();
+    term.lock().scroll(aster_vt::Scroll::Delta(11000));
+    a.on_event(Event::Accessibility(Accessible::SelectText { node, start: 0, end: 3 }));
+    assert!(!term.lock().has_selection());
+    a.on_event(Event::Accessibility(Accessible::RevealText { node, offset: 100, top: Some(true) }));
+    assert_eq!(term.lock().display_offset(), 11000);
+}
+
+#[test]
+fn idle_workspace_wake_reuses_activity_until_output_changes() {
+    use crate::workspace_panel::REFRESHES;
+    let (mut a, _) = app();
+    for i in 0..10 {
+        if i > 0 {
+            let previous = a.replace_workspace(crate::workspaces::Workspace { name: Some(i.to_string()), ..Default::default() });
+            a.workspaces.push(previous);
+        }
+        for _ in 0..10 {
+            a.open_default_tab();
+            a.run(Action::SplitRight);
+        }
+    }
+    let pane = a.workspaces[0].tabs[0].focus;
+    a.woken();
+    a.workspace_rows(0..10);
+    REFRESHES.set(0);
+    for _ in 0..10 {
+        a.woken();
+        a.workspace_rows(0..10);
+    }
+    assert_eq!(REFRESHES.get(), 0);
+    a.terminal(pane).unwrap().lock().feed(b"changed");
+    a.woken();
+    a.workspace_rows(0..10);
+    assert_eq!(REFRESHES.get(), 1);
+    a.workspaces[0].tabs.swap(0, 1);
+    a.workspace_rows(0..10);
+    assert_eq!(REFRESHES.get(), 2);
+}
+
+#[test]
+fn overview_only_recaptures_changed_rows_across_tabs() {
+    let (mut a, mut gfx) = app();
+    a.config.terminal.cursor_blink = false;
+    a.config.appearance.animations = crate::config::Animations::Off;
+    for _ in 0..32 { a.open_default_tab(); }
+    for pane in a.panes.values() { pane.terminal.lock().feed(b"hello"); }
+    a.run(Action::Overview);
+    a.frame(&mut gfx, false);
+    assert_eq!(a.overview_cards().1.len(), 32);
+    let term = a.focused_terminal().unwrap();
+    let changed = |a: &App| a.panes.values().filter(|p| p.row_cache.rows.iter().any(|r| r.dirty)).count();
+    term.lock().feed(b"\rnext");
+    a.frame(&mut gfx, false);
+    assert_eq!(changed(&a), 1);
+    {
+        let mut vt = term.lock();
+        let start = vt.viewport_point(0, 0);
+        let end = vt.viewport_point(0, 2);
+        vt.start_selection(aster_vt::SelectionType::Simple, start, aster_vt::Side::Left);
+        vt.update_selection(end, aster_vt::Side::Right);
+    }
+    a.frame(&mut gfx, false);
+    assert_eq!(changed(&a), 1);
+    a.frame(&mut gfx, false);
+    assert_eq!(changed(&a), 0);
+}
+
+#[test]
+fn dirty_ligature_runs_reuse_text_and_origins() {
+    let (mut a, mut gfx) = app();
+    a.config.terminal.ligatures = true;
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let terminal = a.focused_terminal().unwrap();
+    terminal.lock().feed("e\u{301}=>".repeat(12).as_bytes());
+    a.frame(&mut gfx, false);
+    let buffers = a.frame_cells.run.buffers();
+    assert!(buffers.2 >= 36);
+    terminal.lock().feed(b"\ra");
+    a.frame(&mut gfx, false);
+    assert_eq!(buffers, a.frame_cells.run.buffers());
+}
+
+#[test]
+fn cold_image_upload_does_not_hold_terminal() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let terminal = a.focused_terminal().unwrap();
+    {
+        let mut term = terminal.lock();
+        term.configure_images(true, 64);
+        term.feed(b"\x1b[H\x1b_Ga=T,f=24,s=1,v=1,i=2,z=-2,C=1;AQID\x1b\\");
+        term.feed(b"\x1b_Ga=T,f=24,s=256,v=256,i=3,z=-1,C=1,m=1;AQID\x1b\\");
+        let packet = format!("\x1b_Gm=1;{}\x1b\\", "AQID".repeat(1024));
+        for _ in 1..64 { term.feed(packet.as_bytes()); }
+        term.feed(format!("\x1b_Gm=0;{}\x1b\\", "AQID".repeat(1023)).as_bytes());
+        term.feed(b"\x1b_Ga=p,i=3,p=1,z=1,C=1\x1b\\");
+        assert_eq!(term.visible_images().count(), 3);
+    }
+    for (reset, expected) in [(false, 1), (false, 1), (true, 2)] {
+        if reset { gfx.reset_atlas(); }
+        gfx.uploads.clear();
+        a.frame(&mut gfx, false);
+        assert_eq!(a.frame_cells.unlocked_uploads, expected);
+        assert!(terminal.lock().visible_images().all(|image| gfx.has_image(image.key)));
+        assert_eq!(gfx.dl.instances.iter().filter(|v| v.kind == aster_gfx::render::kind::IMAGE).count(), 3);
+    }
+}

@@ -74,3 +74,14 @@ fn presented_scroll_expires_after_resize_or_model_change() {
     scroll.retarget(75.0, 80.0, false, now);
     assert_eq!(scroll.presented(80.0, 100.0), 80.0);
 }
+
+#[test]
+fn precise_wheel_keeps_presented_scroll_until_sample() {
+    let now = Instant::now();
+    let mut scroll = Scroll::default();
+    scroll.sample(0.0, 100.0, true, now, &mut false);
+    let next = scroll.wheel(0.0, 100.0, 0.0, Some(-30.0), true, now);
+    assert_eq!(scroll.presented(next, 100.0), 0.0);
+    scroll.sample(next, 100.0, true, now, &mut false);
+    assert_eq!(scroll.presented(next, 100.0), 30.0);
+}

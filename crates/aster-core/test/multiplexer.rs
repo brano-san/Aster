@@ -200,3 +200,44 @@ fn complete_listing_can_swap_panes_between_two_live_windows() {
         assert!(!app.panes.contains_key(&leaves[&8]));
     }
 }
+
+#[test]
+fn oversized_complete_listing_keeps_usable_windows() {
+    let split = |a, b| Layout::Split { horizontal: true, first: 20, total: 40, a: Box::new(a), b: Box::new(b) };
+    for count in [64, 65, 66, 99] {
+        let (mut app, source, token) = entered();
+        for first in (0..count).step_by(3) {
+            let tree = match count - first {
+                1 => Layout::Pane(first),
+                2 => split(Layout::Pane(first), Layout::Pane(first+1)),
+                _ => split(Layout::Pane(first), split(Layout::Pane(first+1), Layout::Pane(first+2))),
+            };
+            app.mux_event(source, Event::Listed(token, first, tree, first.to_string()));
+        }
+        app.mux_event(source, Event::ListEnd(Some(token), true));
+        let group = &app.multiplexers.groups[&source];
+        assert_eq!(group.leaves.len(), if count == 64 { 64 } else { 63 });
+        assert!(group.verified);
+        assert_eq!(group.warned, count > 64);
+    }
+}
+
+#[test]
+fn layout_and_repeated_list_keep_local_title() {
+    let (mut app, source, token) = entered();
+    let list = |app: &mut App, name: &str| {
+        app.mux_event(source, Event::ListStart(token));
+        app.mux_event(source, Event::Listed(token, 1, Layout::Pane(7), name.into()));
+        app.mux_event(source, Event::ListEnd(Some(token), true));
+    };
+    list(&mut app, "one");
+    let key = app.multiplexers.groups[&source].windows[&1];
+    let i = app.tabs.iter().position(|t| t.key == key).unwrap();
+    app.tabs[i].title = Some("local".into());
+    app.mux_event(source, Event::Tree(1, Layout::Pane(7)));
+    assert_eq!(app.tabs[i].title.as_deref(), Some("local"));
+    list(&mut app, "one");
+    assert_eq!(app.tabs[i].title.as_deref(), Some("local"));
+    list(&mut app, "two");
+    assert_eq!(app.tabs[i].title.as_deref(), Some("two"));
+}

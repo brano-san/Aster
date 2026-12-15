@@ -14,6 +14,10 @@ pub(crate) struct Ink {
 
 #[derive(Default)]
 pub(crate) struct Cells {
+    pub run: crate::view::CellRun,
+    pub overview_remaining: usize,
+    #[cfg(test)]
+    pub unlocked_uploads: usize,
     pub ink: Vec<Ink>,
     pub marks: Vec<char>,
     pub mark_ends: Vec<usize>,

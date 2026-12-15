@@ -298,3 +298,32 @@ fn catalog_refresh_rejects_late_failure_for_same_url() {
     app.extension_reply(Reply::Catalog { url, result: Err("old".into()) });
     assert!(app.take_effects().iter().any(|e| matches!(e, Effect::Extension(Request::Catalog(url)) if url.ends_with("/three"))));
 }
+
+#[test]
+fn catalog_followup_preserves_unsaved_url_and_hidden_page() {
+    use crate::input::{Key, Mods};
+    for hidden in [false, true] {
+        let mut a = app();
+        a.config.extensions.index_url = "https://example.test/a".into();
+        a.set_viewport(1100, 700, 1.0);
+        a.chrome = a.tab_chrome();
+        a.run(KeyAction::from_id("settings-tab.extensions").unwrap());
+        a.settings_key(Key::Right, Mods::NONE);
+        a.take_effects();
+        for suffix in ["b", "c"] {
+            a.config.extensions.index_url = format!("https://example.test/{suffix}");
+            a.extension_index_changed();
+        }
+        let page = &mut a.settings.as_mut().unwrap().extensions;
+        page.editing = true;
+        page.input = "draft".into();
+        if hidden { a.settings_stash = a.settings.take(); }
+        a.extension_reply(Reply::Catalog { url: "https://example.test/a".into(), result: Err("old".into()) });
+        if hidden { a.restore_settings_page(); }
+        assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Extension(Request::Catalog(url)) if url.ends_with("/c"))).count(), 1);
+        a.extension_reply(Reply::Catalog { url: "https://example.test/c".into(), result: Ok(Vec::new()) });
+        let page = &a.settings.as_ref().unwrap().extensions;
+        assert!(page.editing);
+        assert_eq!(page.input, "draft");
+    }
+}

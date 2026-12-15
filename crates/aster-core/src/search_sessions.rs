@@ -125,10 +125,11 @@ impl Request {
                 return None;
             }
             source.buffer.prepare();
-            let mut terminal = match &source.buffer {
-                SearchBuffer::Live(terminal) | SearchBuffer::Replay(terminal, _) => terminal.lock(),
+            let shared = match &source.buffer {
+                SearchBuffer::Live(terminal) | SearchBuffer::Replay(terminal, _) => terminal,
                 SearchBuffer::Saved { .. } => unreachable!(),
             };
+            let mut terminal = shared.lock();
             let scope = if let Some(command) = source.command {
                 let Some(bounds) = terminal.command_bounds(command) else {
                     return Some(Reply { id: self.id, snapshots: BTreeMap::new(), changed: false, hits: Err(SearchError::CommandExpired) });
@@ -183,24 +184,33 @@ impl Request {
             }
             let cancelled = || self.cancelled.load(Ordering::Relaxed);
             if let Some(patterns) = &self.patterns {
-                let batch = source.previews.capture(&terminal, (epoch, offset), &found, cancelled)?;
+                let reader = crate::search_previews::Reader::new(shared, terminal.buffer_version(), &cancelled);
                 drop(terminal);
+                let Some(batch) = source.previews.pages(reader, (epoch, offset), &found) else {
+                    if cancelled() { return None; }
+                    snapshots.remove(&source.pane);
+                    hits.retain(|hit: &Hit| hit.pane != source.pane);
+                    changed = true;
+                    continue;
+                };
                 crate::search_previews::apply(batch, patterns, &mut found, scope, cancelled)?;
             } else {
                 for hit in &mut found {
-                    if hit.first <= 32 || hit.preview.is_some() || hit.text.is_ascii() { continue; }
-                    let from = hit.first - 32;
-                    let mut skip = from;
+                    if hit.preview.is_some() { continue; }
+                    let from = hit.first.saturating_sub(32);
+                    let mut text = if from == 0 { String::new() } else { String::from("…") };
                     terminal.buffer_cells(hit.line, hit.line, |v| {
-                        if v.col < from && v.cell.flags.contains(aster_vt::Flags::WIDE_CHAR_SPACER) { skip -= 1; }
+                        if !(from..from+128).contains(&v.col) || v.cell.flags.intersects(aster_vt::Flags::WIDE_CHAR_SPACER | aster_vt::Flags::LEADING_WIDE_CHAR_SPACER) { return; }
+                        if !aster_vt::Flags::all().contains(v.cell.flags) { text.push('•'); return; }
+                        text.push(v.cell.c);
+                        if let Some(extra) = v.cell.zerowidth() { text.extend(extra); }
                     });
-                    if skip != from {
-                        let text = std::iter::once('…').chain(hit.text.chars().skip(skip).take(128)).collect();
-                        hit.preview = Some(aster_vt::buffer_text::MatchPreview { text, highlight: None });
-                    }
+                    text.truncate(text.trim_end().len());
+                    hit.preview = Some(aster_vt::buffer_text::MatchPreview { text, highlight: None });
                 }
                 drop(terminal);
             }
+            for hit in &mut found { if hit.preview.is_some() { hit.text = String::new(); } }
             hits.extend(found.into_iter().rev().map(|found| Hit { pane: source.pane, title: source.title.clone(), command: source.command, found }));
             after_chunk(source.pane);
             remaining -= newest - first + 1;
@@ -370,8 +380,8 @@ impl App {
         self.session_search.hits = reply.hits.unwrap_or_default();
         self.session_search.hits.retain(|hit| reply.snapshots.contains_key(&hit.pane));
         let mask = self.secret_patterns.as_ref().filter(|_| self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies);
-        overlay.replace_results(self.session_search.hits.iter().enumerate().map(|(index, hit)| {
-            let label = hit.found.preview.as_ref().map(|preview| preview.text.clone()).unwrap_or_else(|| {
+        overlay.replace_results(self.session_search.hits.iter_mut().enumerate().map(|(index, hit)| {
+            let label = hit.found.preview.as_mut().map(|preview| std::mem::take(&mut preview.text)).unwrap_or_else(|| {
                 let context_start = hit.found.first.saturating_sub(32);
                 let label: String = hit.found.text.chars().skip(context_start).take(128).collect();
                 if context_start > 0 { format!("…{label}") } else { label }

@@ -135,3 +135,21 @@ fn opened_filter_keeps_public_order_without_unpainted_ranges() {
     }
     assert!(public.shown.iter().all(|v| !v.1.is_empty()));
 }
+
+#[test]
+fn editing_open_palette_reuses_scores_and_restores_order() {
+    let mut lazy = Overlay::new(OverlayKind::Commands, items()).opened(Instant::now());
+    let mut eager = Overlay::new(OverlayKind::Commands, items());
+    lazy.insert("s");
+    let scores = lazy.scores.as_ptr();
+    for q in ["s", "spl", "spl b", "t", "zzz", "", "s"] {
+        for o in [&mut lazy, &mut eager] {
+            o.query = q.to_string();
+            o.refilter();
+        }
+        assert_eq!(scores, lazy.scores.as_ptr());
+        assert!(lazy.shown.iter().all(|row| row.1.is_empty()));
+        assert!(lazy.shown.iter().map(|r| r.0).eq(eager.shown.iter().map(|r| r.0)));
+        if q.is_empty() { assert!(lazy.shown.iter().map(|r| r.0).eq(0..4)); }
+    }
+}

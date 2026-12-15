@@ -69,17 +69,22 @@ pub struct PasteJob {
     delay: Duration,
 }
 
-fn chunk_end(text: &str, chars: usize) -> usize {
+fn chunk_end(text: &str, chars: usize, limit: usize) -> (usize, bool) {
     static MARK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^\p{M}$").unwrap());
     let boundary = |at: usize| {
         if at == 0 || at == text.len() { return true; }
         let next = text[at..].chars().next().unwrap();
         next != '\u{200d}' && !text[..at].ends_with('\u{200d}') && !(next as u32 >= 0x300 && MARK.is_match(next.encode_utf8(&mut [0; 4])))
     };
-    let cut = text.char_indices().take_while(|(offset, _)| *offset < THRESHOLD).take(chars).last().map_or(0, |(offset, ch)| offset + ch.len_utf8());
-    if boundary(cut) { return cut; }
-    text[..cut].char_indices().rev().map(|(at, _)| at).take_while(|&at| at > 0).find(|&at| boundary(at))
-        .or_else(|| text[cut..].char_indices().map(|(at, _)| cut + at).find(|&at| boundary(at))).unwrap_or(text.len())
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) { end -= 1; }
+    let cut = text[..end].char_indices().nth(chars).map_or(end, |(at, _)| at);
+    if boundary(cut) { return (cut, true); }
+    if let Some(at) = text[..cut].char_indices().rev().map(|(at, _)| at).take_while(|&at| at > 0).find(|&at| boundary(at)) {
+        return (at, true);
+    }
+    let at = text[cut..end].char_indices().map(|(at, _)| cut + at).find(|&at| boundary(at)).unwrap_or(end);
+    (at, boundary(at))
 }
 
 impl PasteJob {
@@ -98,21 +103,14 @@ impl PasteJob {
         if self.bracketed { self.write_to(writer,b"\x1b[200~")?; }
         let mut rest = self.text.as_str();
         while !rest.is_empty() && !*state.stopped.lock().unwrap() {
-            let end = chunk_end(rest, self.chunk);
-            let mut offset = 0;
-            while offset < end {
-                if *state.stopped.lock().unwrap() { break; }
-                let mut next = end.min(offset + if self.remote_pane.is_some() { 512 } else { THRESHOLD });
-                if self.remote_pane.is_none() {
-                    while !rest.is_char_boundary(next) { next -= 1; }
-                }
-                self.write_to(writer, &rest.as_bytes()[offset..next])?;
-                state.sent.fetch_add(next - offset, Ordering::Relaxed);
-                offset = next;
-            }
+            let limit = if self.remote_pane.is_some() { DEFAULT_CHARS } else { THRESHOLD };
+            let (end, complete) = chunk_end(rest, self.chunk, limit);
+            if *state.stopped.lock().unwrap() { break; }
+            self.write_to(writer, &rest.as_bytes()[..end])?;
+            state.sent.fetch_add(end, Ordering::Relaxed);
             writer.flush()?;
             rest = &rest[end..];
-            if !rest.is_empty() && !self.delay.is_zero() {
+            if complete && !rest.is_empty() && !self.delay.is_zero() {
                 let stopped = state.stopped.lock().unwrap();
                 drop(state.changed.wait_timeout_while(stopped, self.delay, |stopped| !*stopped).unwrap());
             }

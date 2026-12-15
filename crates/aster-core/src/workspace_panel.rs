@@ -38,7 +38,7 @@ pub(crate) struct Index {
 struct Space {
     index: usize,
     rank: (bool, u64),
-    tabs: Vec<(u64, crate::panes::Node)>,
+    tabs: Vec<(u64, Vec<PaneId>)>,
 }
 
 struct Slot {
@@ -56,6 +56,9 @@ impl Slot {
 }
 
 #[cfg(test)]
+thread_local! { pub(crate) static REFRESHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
 thread_local! { pub(crate) static PREPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 impl Index {
@@ -66,23 +69,23 @@ impl Index {
         if self.order.len() == count && self.order.iter().all(|space| {
             let (_, info, tabs) = app.panel_space(space.index);
             space.rank == (info.pinned, info.last_used) && tabs.len() == space.tabs.len()
-                && tabs.iter().zip(&space.tabs).all(|(tab, (key, root))| tab.key == *key && &tab.root == root)
+                && tabs.iter().zip(&space.tabs).all(|(tab, (key, root))| {
+                    let mut leaves = root.iter();
+                    tab.key == *key && !tab.root.any_pane(|id| leaves.next() != Some(&id)) && leaves.next().is_none()
+                })
         }) { return; }
         self.order.clear();
         self.rows.clear();
         for index in 0..count {
             let (_, info, tabs) = app.panel_space(index);
-            self.order.push(Space { index, rank: (info.pinned, info.last_used), tabs: tabs.iter().map(|tab| (tab.key, tab.root.clone())).collect() });
+            self.order.push(Space { index, rank: (info.pinned, info.last_used), tabs: tabs.iter().map(|tab| (tab.key, tab.root.panes())).collect() });
         }
         self.order.sort_by_key(|space| std::cmp::Reverse(space.rank));
         for space in &self.order {
             self.rows.push(Slot::new(space.index, 0, Target::Workspace));
             for (i, (key, root)) in space.tabs.iter().enumerate() {
                 self.rows.push(Slot::new(space.index, i, Target::Tab(*key)));
-                root.any_pane(|id| {
-                    self.rows.push(Slot::new(space.index, i, Target::Pane(*key, id)));
-                    false
-                });
+                for &id in root { self.rows.push(Slot::new(space.index, i, Target::Pane(*key, id))); }
             }
         }
         self.dirty = true;
@@ -91,6 +94,8 @@ impl Index {
     fn refresh(&mut self, app: &App) {
         let active = app.tabs.get(app.active).map(|t| (t.key, t.focus));
         if !self.dirty && self.active == active { return; }
+        #[cfg(test)]
+        REFRESHES.set(REFRESHES.get() + 1);
         self.active = active;
         self.dirty = false;
         let mut space = 0;
@@ -255,8 +260,7 @@ impl App {
             if std::iter::once(&self.workspace).chain(self.workspaces.iter().map(|w| &w.name)).any(|other| other != &id.0 && workspace_label(other.as_deref()).to_lowercase() == name.to_lowercase()) {
                 return self.toast(t("Workspace name is already in use").into(), TOAST);
             }
-            if id.0 == self.workspace { self.workspace = Some(name.into()); }
-            else if let Some(w) = self.workspaces.iter_mut().find(|w| w.name == id.0) { w.name = Some(name.into()); }
+            self.rename_workspace(id.0, name);
         } else if let Some(info) = self.workspace_info_mut(&id) {
             match kind {
                 OverlayKind::WorkspaceColor => info.color = value.strip_prefix('#').and_then(|s| u32::from_str_radix(s, 16).ok()),

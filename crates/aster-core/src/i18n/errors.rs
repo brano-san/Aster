@@ -1,10 +1,22 @@
 use super::{t, tf};
 use std::io::ErrorKind;
 
+fn transfer_length_error(message: &str) -> Option<String> {
+    let (path, reason) = message.rsplit_once(": ").map_or((None, message), |(path, reason)| (Some(path), reason));
+    let reason = match reason {
+        "source file shrank during transfer" => t("source file shrank during transfer"),
+        "source file grew during transfer" => t("source file grew during transfer"),
+        _ => return None,
+    };
+    Some(path.map_or_else(|| reason.to_owned(), |path| tf("{path}: {error}", &[("path", path), ("error", reason)])))
+}
+
 pub fn ssh_error(message: &str) -> String {
     if let Some(detail) = message.strip_prefix("The remote file may be incomplete: ") {
-        return tf("The remote file may be incomplete: {error}", &[("error", detail)]);
+        let translated = transfer_length_error(detail);
+        return tf("The remote file may be incomplete: {error}", &[("error", translated.as_deref().unwrap_or(detail))]);
     }
+    if let Some(error) = transfer_length_error(message) { return error; }
     if let Some(target) = message.strip_suffix(": upload in progress") {
         return tf("{target}: upload in progress", &[("target", target)]);
     }

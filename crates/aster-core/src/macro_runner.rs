@@ -35,29 +35,73 @@ impl Running {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SEARCHED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn oversized_repeat(pattern: &str, limit: usize) -> bool {
+    let pattern = pattern.strip_prefix("(?-u:").and_then(|s| s.strip_suffix(')')).unwrap_or(pattern);
+    let Some((atom, count)) = pattern.strip_suffix('}').and_then(|s| s.rsplit_once('{')) else { return false };
+    if !count.parse::<usize>().is_ok_and(|n| n > limit) { return false; }
+    atom.len() == 1 && atom.as_bytes()[0].is_ascii_alphanumeric() || atom.strip_prefix('[').and_then(|a| a.strip_suffix(']'))
+        .is_some_and(|class| class.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+}
+
 fn output_wait(regex: regex::bytes::Regex) -> (Wait, aster_vt::OutputObserver) {
     const LIMIT: usize = 64 * 1024;
     const CHUNK: usize = 8192;
     let pattern = regex.as_str();
-    let overlap = if regex::escape(pattern) == pattern { pattern.len().min(LIMIT) } else { LIMIT };
+    let oversized = oversized_repeat(pattern, LIMIT);
+    let boundary = [r"\b", r"\B", r"\z", "$"].iter().any(|token| pattern.contains(token));
+    let body = pattern.strip_suffix(r"\B").or_else(|| pattern.strip_suffix(r"\b")).unwrap_or(pattern);
+    let literal = regex::escape(body) == body;
+    let overlap = if literal { body.len().min(LIMIT) }
+        else if let Some(word) = body.strip_prefix("(?i)").filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric())) {
+            (word.len() * 4).min(LIMIT)
+        } else { LIMIT };
+    let suffix = body.split_once('+').and_then(|(prefix, suffix)| {
+        (prefix.ends_with(|c: char| c.is_ascii_alphanumeric()) && regex::escape(prefix) == prefix
+            && regex::escape(suffix) == suffix).then(|| suffix.as_bytes().last().copied()).flatten()
+    });
     let state = Arc::new(AtomicU8::new(0));
     let signal = state.clone();
     let mut buffer = Vec::new();
     let observer = Box::new(move |bytes: &[u8]| {
         for chunk in bytes.chunks(CHUNK) {
-            if buffer.len() > overlap + CHUNK + 4 {
-                let start = buffer.len() - overlap - 4;
-                buffer.copy_within(start.., 0);
-                buffer.truncate(overlap + 4);
+            if oversized {
+                if buffer.len() + chunk.len() > LIMIT { signal.store(3, Ordering::Release); return true; }
+                buffer.extend_from_slice(chunk);
+                continue;
             }
-            let mut from = buffer.len().saturating_sub(overlap.saturating_sub(1));
+            let context = if boundary { 4 } else { 0 };
+            if buffer.len() > overlap + CHUNK + 8 {
+                let start = buffer.len() - overlap - 8;
+                buffer.copy_within(start.., 0);
+                buffer.truncate(overlap + 8);
+            }
+            let mut from = buffer.len().saturating_sub((overlap + context).saturating_sub(1));
+            let recent = buffer.len().saturating_sub(context);
             if buffer.try_reserve(chunk.len()).is_err() { signal.store(2, Ordering::Release); return true; }
             buffer.extend_from_slice(chunk);
-            while let Some(end) = regex.shortest_match_at(&buffer, from) {
-                if end <= from + LIMIT {
+            if suffix.is_some_and(|byte| !buffer[recent..].contains(&byte)) { continue; }
+            let mut attempts = 0;
+            let find = |at| {
+                #[cfg(test)]
+                SEARCHED.set((SEARCHED.get().0 + 1, SEARCHED.get().1 + buffer.len() - at));
+                regex.shortest_match_at(&buffer, at)
+            };
+            while let Some(end) = find(from) {
+                if boundary {
+                    let right = &buffer[end..];
+                    if right.is_empty() || std::str::from_utf8(&right[..right.len().min(4)]).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none()) { break; }
+                }
+                if end <= from + LIMIT || regex.find_at(&buffer, from).is_some_and(|m| end <= m.start() + LIMIT) {
                     signal.store(1, Ordering::Release);
                     return true;
                 }
+                attempts += 1;
+                if attempts == 8 { signal.store(3, Ordering::Release); return true; }
                 from = end - LIMIT;
             }
         }
@@ -105,6 +149,7 @@ impl App {
         let error = if closed || dismissed || changed {
             Some(t("Macro cancelled"))
         } else if outcome == 2 { Some(t("Not enough memory to continue the macro wait")) }
+        else if outcome == 3 { Some(t("Macro wait exceeded the search limit")) }
         else if outcome == 0 && run.deadline.is_some_and(|due| now >= due) { Some(t("Macro timed out")) } else { None };
         if let Some(message) = error { self.running_macro = Some(run); return self.stop_macro(message); }
         if outcome == 0 { self.running_macro = Some(run); return; }
@@ -140,7 +185,7 @@ impl App {
                     let Some(term) = run.pane.and_then(|id| self.terminal(id)) else { self.toast(t("Macro cancelled").into(), TOAST); return };
                     let (wait, millis) = match step {
                         Step::Output(pattern, millis) => {
-                            let (wait, observer) = output_wait(pattern);
+                            let (wait, observer) = output_wait(pattern.ready());
                             term.lock().set_output_observer(Some(observer));
                             (wait, millis)
                         }

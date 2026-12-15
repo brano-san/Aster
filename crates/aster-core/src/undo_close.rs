@@ -1,3 +1,6 @@
+#[cfg(test)]
+thread_local! { pub(crate) static PENDING_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 use crate::app::{App, Tab, CLOSED_TABS, Drag};
 use crate::panes::{Axis, Node, PaneId};
 use crate::session::TabState;
@@ -194,11 +197,41 @@ impl App {
         })
     }
 
-    pub(crate) fn saved_closed_tabs(&self, workspace: &Option<String>, history: &[TabState]) -> Vec<TabState> {
-        let pending = self.pending_closes.iter().rev().filter(|p| &p.workspace == workspace).filter_map(|p| match &p.place {
-            Place::Tab(tab) => self.capture_tab(tab, false),
-            _ => None,
+    pub(crate) fn rename_workspace(&mut self, old: Option<String>, name: &str) {
+        let target = if old == self.workspace { &mut self.workspace }
+            else if let Some(w) = self.workspaces.iter_mut().find(|w| w.name == old) { &mut w.name }
+            else { return };
+        *target = Some(name.into());
+        for pending in &mut self.pending_closes {
+            if pending.workspace == old { pending.workspace.clone_from(target); }
+        }
+        self.dirty = true;
+    }
+
+    pub(crate) fn discard_pending_workspace(&mut self, name: &Option<String>) {
+        let mut panes = Vec::new();
+        self.pending_closes.retain(|pending| {
+            if &pending.workspace != name { return true; }
+            panes.extend(pending.place.panes());
+            false
         });
+        for pane in panes { self.release_pane(pane); }
+    }
+
+    pub(crate) fn pending_by_workspace(&self) -> std::collections::HashMap<Option<&str>, Vec<&Tab>> {
+        let mut grouped = std::collections::HashMap::new();
+        for pending in self.pending_closes.iter().rev() {
+            #[cfg(test)]
+            PENDING_VISITS.set(PENDING_VISITS.get() + 1);
+            if let Place::Tab(tab) = &pending.place {
+                grouped.entry(pending.workspace.as_deref()).or_insert_with(Vec::new).push(tab);
+            }
+        }
+        grouped
+    }
+
+    pub(crate) fn saved_closed_tabs(&self, tabs: Option<&Vec<&Tab>>, history: &[TabState]) -> Vec<TabState> {
+        let pending = tabs.into_iter().flatten().filter_map(|tab| self.capture_tab(tab, false));
         let mut saved: Vec<_> = pending.chain(history.iter().rev().cloned()).take(CLOSED_TABS).collect();
         saved.reverse();
         saved

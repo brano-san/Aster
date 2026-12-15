@@ -331,6 +331,10 @@ impl App {
         page.extensions.input.clone_from(&url);
         page.extensions.catalog = if url.is_empty() { Catalog::Empty } else { Catalog::Loading };
         page.extensions.scroll = 0.0;
+        self.queue_catalog(url);
+    }
+
+    fn queue_catalog(&mut self, url: String) {
         if !url.is_empty() && self.catalog_request.is_none() {
             self.catalog_request = Some(url.clone());
             self.effects.push(Effect::Extension(Request::Catalog(url)));
@@ -342,7 +346,9 @@ impl App {
             if self.catalog_request.as_ref() != Some(url) { return; }
             self.catalog_request = None;
             if self.config.extensions.index_url.trim() != url {
-                self.extension_index_changed();
+                if self.settings.as_ref().or(self.settings_stash.as_ref()).is_some_and(|p| matches!(p.extensions.catalog, Catalog::Loading)) {
+                    self.queue_catalog(self.config.extensions.index_url.trim().into());
+                }
                 return;
             }
         }

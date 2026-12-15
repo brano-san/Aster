@@ -200,7 +200,7 @@ pub(crate) struct DocumentCache {
 impl DocumentCache {
     fn stale_text(&self, source: &crate::app::Shared, term: &mut Terminal) -> bool {
         self.cached.as_ref().is_some_and(|old| !old.source.ptr_eq(&std::sync::Arc::downgrade(source))
-            || old.output != term.output_seq() || old.geometry.size != term.size() || old.coordinates != term.history_coordinates())
+            || old.first != Projection::first(term) || old.output != term.output_seq() || old.geometry.size != term.size() || old.coordinates != term.history_coordinates())
     }
 
     fn current(&self, source: &crate::app::Shared, term: &Terminal, bounds: Rect, metrics: Metrics) -> Option<&CachedDocument> {
@@ -312,7 +312,7 @@ impl App {
     }
 
     fn accessible_overlay(&self, nodes: &mut Vec<Node>, overlay: &Overlay, window: Rect) -> Option<NodeId> {
-        let geo = crate::view::overlay_geometry(self, overlay);
+        let geo = crate::view::presented_overlay(self, overlay);
         let name = if overlay.kind == OverlayKind::Commands { t("Command palette") } else { overlay.placeholder() };
         nodes.push(Node::new(PALETTE, Some(ROOT), Role::Dialog, name, clipped(geo.frame, window)));
         nodes.push(Node::edit(PALETTE_INPUT, PALETTE, overlay.placeholder(), clipped(geo.input, window), &overlay.query));
@@ -469,11 +469,15 @@ struct Projection {
 }
 
 impl Projection {
+    fn first(terminal: &Terminal) -> i32 {
+        (terminal.size().rows as i32 - 10_000).max(-(terminal.history() as i32)).min(-(terminal.display_offset() as i32))
+    }
+
     fn new(terminal: &Terminal, bounds: Rect, metrics: Metrics, selected: std::ops::Range<usize>, previous: Option<&CachedDocument>) -> Self {
         let size = terminal.size();
         let cursor = terminal.cursor();
         let viewport = -(terminal.display_offset() as i32);
-        let first = (size.rows as i32 - 10_000).max(-(terminal.history() as i32)).min(viewport);
+        let first = Self::first(terminal);
         let last = (first + 9999).min(size.rows as i32 - 1);
         let count = (last - first + 1) as usize;
         let cursor_line = (viewport - first) as usize + cursor.line;

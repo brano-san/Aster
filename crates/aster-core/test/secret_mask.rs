@@ -84,7 +84,7 @@ fn screen_updates_wrapped_neighbours_and_pem_state_after_scrolling() {
     let mut vt = Terminal::new(Size::new(12, 4), Options::default(), Arc::new(|_| {}));
     let patterns = Patterns::compile(&[]).0;
     let mut screen = Screen::default();
-    let refresh = |s: &mut Screen, v: &mut Terminal| { let gens = v.row_generations().to_vec(); s.update(v, &patterns, &gens); };
+    let refresh = |s: &mut Screen, v: &mut Terminal| { s.refresh(v, &patterns); };
     vt.feed(b"token=abcdefgh");
     refresh(&mut screen, &mut vt);
     assert_eq!(&*screen.row(0)[0].value, "abcdefgh");
@@ -137,8 +137,7 @@ fn pem_checkpoints_bound_cold_frames_reflow_alt_and_copy() {
     let mut screen = Screen::default();
     let mut refresh = |v: &mut Terminal, limit: usize| {
         VISITS.set(0);
-        let gens = v.row_generations().to_vec();
-        screen.update(v, &patterns, &gens);
+        screen.refresh(v, &patterns);
         assert!(VISITS.get() <= limit, "{} visits", VISITS.get());
         !screen.row(0).is_empty()
     };
@@ -170,8 +169,7 @@ fn cold_screen_never_exposes_the_middle_of_a_private_key() {
     let mut screen = Screen::default();
     let patterns = Patterns::compile(&[]).0;
     for _ in 0..4 {
-        let gens = vt.row_generations().to_vec();
-        screen.update(&mut vt, &patterns, &gens);
+        screen.refresh(&mut vt, &patterns);
         assert!(!screen.row(0).is_empty());
     }
     assert!(!screen.pending);
@@ -274,14 +272,15 @@ fn wrapped_screen_maps_only_the_window_and_refreshes_when_it_moves() {
         vt.scroll(scroll);
         let top = -(vt.display_offset() as i32);
         let full = vt.logical_line_at(top).unwrap();
-        let visible = screen_line(&vt, full.first, top, top + 4).unwrap();
+        let mut capture = Capture { next: top, ..Capture::default() };
+        while !capture.collect(&mut vt, top, true) {}
+        let visible = &capture.visible[0];
         assert_eq!(visible.text, full.text);
         assert!(visible.cells.len() <= 48);
         let expected = full.cells.iter().filter(|c| (top..top + 4).contains(&c.row));
         let coords = |c: &aster_vt::buffer_text::LogicalCell| (c.row, c.bytes.clone(), c.columns.clone());
         assert!(visible.cells.iter().map(coords).eq(expected.map(coords)));
-        let gens = vt.row_generations().to_vec();
-        screen.update(&mut vt, &patterns, &gens);
+        screen.refresh(&mut vt, &patterns);
         assert!(screen.lines.values().all(|line| line.cells.len() <= 4));
         assert!(!screen.row(0).is_empty());
     }
@@ -332,16 +331,14 @@ fn dense_mask_keeps_only_intersecting_spans_across_scroll_and_reflow() {
     let mut screen = Screen::default();
     for scroll in [aster_vt::Scroll::Bottom, aster_vt::Scroll::Top, aster_vt::Scroll::Bottom] {
         vt.scroll(scroll);
-        let gens = vt.row_generations().to_vec();
-        screen.update(&mut vt, &patterns, &gens);
+        screen.refresh(&mut vt, &patterns);
         let spans = &screen.lines.values().next().unwrap().spans;
         assert_eq!(spans.len() * size_of::<Range<usize>>(), 5120);
         assert_eq!(screen.row(0).len(), 80);
         assert_eq!(screen.row(3).len(), 80);
     }
     vt.resize(Size::new(40, 4));
-    let gens = vt.row_generations().to_vec();
-    screen.update(&mut vt, &patterns, &gens);
+    screen.refresh(&mut vt, &patterns);
     assert_eq!(screen.row(0).len(), 40);
     assert!(screen.lines.values().all(|l| l.spans.len() <= 160));
 }
@@ -368,7 +365,7 @@ fn copy_runs_span_multiple_pages_and_split_adjacent_matches() {
     vt.select_all();
     let patterns = Patterns::compile(&["x+".into(), "y".into()]).0;
     let mask = patterns.selection(&vt);
-    assert_eq!(mask.0, [0..24000,24000..24001]);
+    assert_eq!(mask.0.iter().map(|r| r.start..r.end).collect::<Vec<_>>(), [0..24000,24000..24001]);
     assert_eq!(mask.text(&vt).unwrap(), "[redacted][redacted]z");
     let html = crate::clipboard::selection_html(&vt, &aster_vt::Palette::LIGHT, &mask);
     assert!(html.contains("[redacted][redacted]z"));
@@ -416,7 +413,7 @@ fn dense_mask_bytes_coalesces_only_the_final_write() {
     let patterns = Patterns::compile(&["x".into()]).0;
     let text = "x".repeat(65536);
     assert_eq!(patterns.stream_spans(&text, &mut PemState::default()).len(), text.len());
-    let merged = patterns.stream_ranges(&text, &mut PemState::default(), true);
+    let merged = patterns.write_ranges(&text, &mut PemState::default());
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0], 0..text.len());
     let mut bytes = text.into_bytes();
@@ -443,4 +440,105 @@ fn prepared_chain_start_follows_output_resize_scroll_and_alternate_screen() {
     check(&mut vt, &mut screen);
     vt.feed(b"\x1b[?1049l\r\nnext");
     check(&mut vt, &mut screen);
+}
+
+#[test]
+fn selection_mask_keeps_offsets_after_private_run_crosses_page() {
+    let patterns = Patterns::compile(&[]).0;
+    for pages in [1, 2] {
+        let row = pages * 128;
+        let mut vt = Terminal::new(Size::new(64, row + 2), Options::default(), Arc::new(|_| {}));
+        vt.feed(&vec![b'x'; row * 64 - 1]);
+        vt.protect_input(b"AB");
+        let _ = vt.feed_session_output(format!("AB\r\n\x1b]133;A\x07\x1b[{};2H token=ABCD", row + 1).as_bytes());
+        assert!(vt.logical_line_at(0).unwrap().text.ends_with("<secret> token=ABCD"));
+        vt.select_all();
+        for suffix in [false, true] {
+            if suffix {
+                vt.start_selection(aster_vt::SelectionType::Simple, vt.viewport_point(row, 8), aster_vt::Side::Left);
+                vt.update_selection(vt.viewport_point(row, 11), aster_vt::Side::Right);
+            }
+            let mask = patterns.selection(&vt);
+            let text = mask.text(&vt).unwrap();
+            let html = crate::clipboard::selection_html(&vt, &aster_vt::Palette::LIGHT, &mask);
+            assert!(!text.contains("ABCD") && !html.contains("ABCD"));
+            assert!(text.contains("[redacted]") && html.contains("[redacted]"));
+            if suffix { assert_eq!(text, "[redacted]"); }
+        }
+    }
+}
+
+#[test]
+fn prepared_chain_forgets_evicted_start_without_output() {
+    let mut vt = Terminal::new(Size::new(12, 4), Options::default(), Arc::new(|_| {}));
+    let mut screen = Screen::default();
+    vt.feed(&[b'x'; 8000]);
+    assert!(screen.prepare(&mut vt).0 < 0);
+    vt.set_options(Options { scrollback: 0, ..Default::default() });
+    assert_eq!(screen.prepare(&mut vt).0, 0);
+}
+
+#[test]
+fn dense_replacements_reject_overflow_without_partial_copy() {
+    let mut vt = Terminal::new(Size::new(64, 129), Options::default(), Arc::new(|_| {}));
+    vt.feed(&[b'x'; 8200]);
+    vt.select_all();
+    for (pattern, size) in [("x", 82000), ("x+", 10)] {
+        let mask = Patterns::compile(&[pattern.into()]).0.selection(&vt);
+        assert!(mask.0.len() <= 2);
+        assert_eq!(mask.bounded_text(&vt, size - 1), Err(()));
+        assert_eq!(mask.bounded_text(&vt, size).unwrap().unwrap().len(), size);
+    }
+}
+
+impl Screen {
+    fn prepare(&mut self, vt: &mut Terminal) -> (i32, PemState) {
+        self.capture(vt, false);
+        (self.capture.first.unwrap(), self.capture.pem)
+    }
+
+    fn refresh(&mut self, vt: &mut Terminal, patterns: &Patterns) {
+        if self.capture(vt, true) { self.resolve(patterns); }
+    }
+}
+
+#[test]
+fn growing_chain_is_bounded_hidden_and_revalidated() {
+    let patterns = Patterns::compile(&["x+".into()]).0;
+    let mut vt = Terminal::new(Size::new(80, 5), Options { scrollback: 30_000, ..Default::default() }, Arc::new(|_| {}));
+    vt.feed(&vec![b'x'; 25_000 * 80]);
+    let mut screen = Screen::default();
+    for _ in 0..120 {
+        vt.feed(b"x");
+        screen.refresh(&mut vt, &patterns);
+        assert!(screen.pending);
+        assert_eq!(screen.row(0)[0].columns, 0..80);
+        assert!(screen.capture.rows * 80 <= SCREEN_CELLS);
+    }
+    for _ in 0..60 {
+        screen.refresh(&mut vt, &patterns);
+        assert!(screen.capture.rows * 80 <= SCREEN_CELLS);
+        if !screen.pending { break; }
+    }
+    assert!(!screen.pending);
+    assert_eq!(screen.row(0)[0].value.len(), 25_000 * 80 + 120);
+    vt.feed(b"z");
+    screen.validate(&mut vt);
+    assert!(screen.pending);
+    assert!(screen.row(0)[0].value.is_empty());
+    vt.feed(b"\x1b[?1049hplain");
+    screen.refresh(&mut vt, &patterns);
+    assert!(!screen.pending);
+    assert!(screen.row(0).is_empty());
+}
+
+#[test]
+fn streamed_log_merges_escape_hits_and_preserves_neighbors() {
+    let patterns = Patterns::compile(&["xy".into(), "x".into(), "z".into()]).0;
+    for (line, expected) in [("", vec![]), ("xz", vec![0..1, 1..2]), ("x\x1b[0myz", vec![0..6, 6..7])] {
+        let mut seen = Vec::new();
+        patterns.visit_stream_spans(line, &mut PemState::default(), |range| seen.push(range));
+        assert_eq!(seen, expected);
+        assert_eq!(seen, patterns.stream_spans(line, &mut PemState::default()));
+    }
 }

@@ -32,7 +32,7 @@ impl CliPane {
     pub fn text(&self, count: Option<usize>) -> String {
         let Some(patterns) = &self.patterns else { return self.raw_text(count) };
         if let Some(n) = count { return patterns.terminal_tail(&self.terminal, n); }
-        let content = self.terminal.lock().protected_buffer_text();
+        let content = crate::secret_mask::Patterns::buffer_text(&self.terminal);
         patterns.redact(&content)
     }
 

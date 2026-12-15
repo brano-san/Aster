@@ -294,3 +294,19 @@ fn folder_rechecks_after_inflight_probe() {
         assert!(rx.try_recv().is_err());
     }
 }
+
+#[test]
+fn inactive_closed_tab_resolves_ready_folder_before_serialization() {
+    let (mut a, _, rx) = app();
+    a.config.terminal.remember_closed_tabs = true;
+    a.closed_tabs.push(a.tab_state(0).unwrap());
+    let mut inactive = a.replace_workspace(crate::workspaces::Workspace { name: Some("new".into()), ..Default::default() });
+    inactive.tabs.clear();
+    a.workspaces.push(inactive);
+    let mut state = crate::session::SessionState { windows: vec![a.snapshot()], ..Default::default() };
+    answer(rx.try_recv().unwrap(), "resolved");
+    state.resolve_folders();
+    let restored = crate::session::SessionState::parse(&state.to_text()).unwrap();
+    let crate::session::NodeState::Pane(p) = &restored.windows[0].workspaces[0].closed[0].root else { panic!() };
+    assert_eq!(p.cwd.as_deref(), Some("resolved"));
+}

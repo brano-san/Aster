@@ -120,8 +120,12 @@ pub fn serial_open_failed(port: &str, error: &str) -> String {
 }
 
 pub fn tf(text: &'static str, args: &[(&str, &str)]) -> String {
-    let mut rest = t(text);
-    let mut out = String::with_capacity(rest.len());
+    let mut out = String::with_capacity(t(text).len());
+    append(&mut out, t(text), args);
+    out
+}
+
+pub(crate) fn append(out: &mut String, mut rest: &str, args: &[(&str, &str)]) {
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
         let tail = &rest[open..];
@@ -138,7 +142,6 @@ pub fn tf(text: &'static str, args: &[(&str, &str)]) -> String {
         }
     }
     out.push_str(rest);
-    out
 }
 
 #[cfg(test)]

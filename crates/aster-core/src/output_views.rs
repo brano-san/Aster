@@ -99,16 +99,19 @@ impl App {
         }
     }
 
-    pub(crate) fn export_command_markdown(&mut self, pane: PaneId, value: &str) {
-        let Some(id) = value.parse::<u64>().ok() else { return };
-        let Some(terminal) = self.terminal(pane) else { return };
-        let (entry, output) = {
+    fn read_command(&mut self, pane: PaneId, value: &str) -> Option<(u64, aster_vt::CommandSummary, String)> {
+        let id = value.parse().ok()?;
+        let terminal = self.terminal(pane)?;
+        let result = {
             let terminal = terminal.lock();
-            (terminal.command_summary(id), terminal.command_output(id))
+            terminal.command_summary(id).zip(terminal.command_output(id))
         };
-        let (Some(entry), Some(output)) = (entry, output) else {
-            return self.output_notice(t("This command is no longer in the buffer"));
-        };
+        if result.is_none() { self.output_notice(t("This command is no longer in the buffer")); }
+        result.map(|(entry, output)| (id, entry, output))
+    }
+
+    pub(crate) fn export_command_markdown(&mut self, pane: PaneId, value: &str) {
+        let Some((id, entry, output)) = self.read_command(pane, value) else { return };
         self.overlay = None;
         self.push(Effect::OpenText { name: format!("command-{id}.md"), text: command_markdown(&self.redact_output(entry.command), entry.status, &self.redact_output(output)) });
         self.dirty = true;
@@ -117,15 +120,7 @@ impl App {
     pub(crate) fn open_command_in_tab(&mut self, pane: PaneId, value: &str) { self.open_command_view(pane, value, false); }
 
     pub(crate) fn open_command_view(&mut self, pane: PaneId, value: &str, split: bool) {
-        let Some(id) = value.parse::<u64>().ok() else { return };
-        let Some(terminal) = self.terminal(pane) else { return };
-        let (entry, output) = {
-            let terminal = terminal.lock();
-            (terminal.command_summary(id), terminal.command_output(id))
-        };
-        let (Some(entry), Some(output)) = (entry, output) else {
-            return self.output_notice(t("This command is no longer in the buffer"));
-        };
+        let Some((id, entry, output)) = self.read_command(pane, value) else { return };
         let title = if entry.command.trim().is_empty() { tf("Command {number}", &[("number", &id.to_string())]) } else { entry.command.split_whitespace().collect::<Vec<_>>().join(" ") };
         self.overlay = None;
         self.open_view(title, &output, split.then_some(pane));

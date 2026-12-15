@@ -24,7 +24,10 @@ pub(crate) enum Field {
     Extension,
 }
 
+type OrderedStops = (f32, std::sync::Arc<Vec<(u32, f32)>>);
+
 pub(crate) struct FieldLayout {
+    pub ordered: Option<OrderedStops>,
     pub field: Field,
     pub bounds: Rect,
     pub text: std::sync::Arc<str>,
@@ -32,14 +35,21 @@ pub(crate) struct FieldLayout {
 }
 
 impl FieldLayout {
-    fn offset(&self, x: f32) -> usize {
+    pub(crate) fn offset(&self, x: f32) -> usize {
+        if let Some((origin, stops)) = &self.ordered {
+            let at = x - origin;
+            let right = stops.partition_point(|p| p.1 < at).min(stops.len() - 1);
+            let left = right.saturating_sub(1);
+            let i = if (stops[left].1 - at).abs() <= (stops[right].1 - at).abs() { left } else { right };
+            return stops[i].0 as usize;
+        }
         self.stops.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |p| p.0)
     }
 }
 
 struct Selection {
     field: Field,
-    text: String,
+    text: std::sync::Arc<str>,
     anchor: usize,
     cursor: usize,
 }
@@ -65,7 +75,7 @@ impl Primary {
     pub fn editing(&self) -> bool { self.selection.is_some() }
 
     pub fn positions(&self, field: Field, text: &str) -> Option<(usize, usize)> {
-        self.selection.as_ref().filter(|s| s.field == field && s.text == text).map(|s| (s.anchor, s.cursor))
+        self.selection.as_ref().filter(|s| s.field == field && s.text.as_ref() == text).map(|s| (s.anchor, s.cursor))
     }
 
     pub fn cancel_request(&mut self) { self.pending = None; }
@@ -144,12 +154,12 @@ impl App {
     pub(crate) fn primary_field_down(&mut self, x: f32, y: f32, button: MouseButton, clicks: u8) -> bool {
         self.primary.cancel_request();
         if button != MouseButton::Left && !(self.primary.enabled && button == MouseButton::Middle) { return false; }
-        let hit = self.primary.layout.borrow().iter().rev().find(|l| l.bounds.contains(x, y)).map(|l| (l.field, l.offset(x), l.text.to_string()));
+        let hit = self.primary.layout.borrow().iter().rev().find(|l| l.bounds.contains(x, y)).map(|l| (l.field, l.offset(x), l.text.clone()));
         let Some((field, at, text)) = hit else { self.primary.reset_field(); return false };
         if !self.primary.enabled && !matches!(field, Field::FilePrompt(_)) { return false; }
-        if self.active_field() != Some((field, text.as_str())) {
+        if self.active_field() != Some((field, text.as_ref())) {
             self.primary.reset_field();
-            if !self.focus_clicked_field(field, x, y) || self.active_field() != Some((field, text.as_str())) { return false; }
+            if !self.focus_clicked_field(field, x, y) || self.active_field() != Some((field, text.as_ref())) { return false; }
         }
         if let Some(page) = &mut self.settings {
             match field {
@@ -181,7 +191,7 @@ impl App {
         if self.overlay.is_some() || self.menu.is_some() || self.paste_confirm.is_some() || self.close_confirm.is_some() { return false; }
         let Some(p) = self.settings.as_ref() else { return false };
         if p.editing_passphrase() || p.capture.is_some() || p.choice_menu.is_some() || p.deleting_scheme.is_some() { return false; }
-        let Some(geo) = self.settings_geometry() else { return false };
+        let Some(geo) = self.presented_settings() else { return false };
         if geo.suggestions.iter().any(|(_, rect)| rect.contains(x, y)) { return false; }
         match field {
             Field::Profile(tab, _) if p.editor.as_ref().is_some_and(|e| e.tab == tab && e.choice.is_none()) => self.profile_modal_click(geo.page, x, y),
@@ -204,7 +214,7 @@ impl App {
     pub(crate) fn primary_field_move(&mut self, x: f32) -> bool {
         if !self.primary.dragging { return false; }
         if let Some(s) = &mut self.primary.selection {
-            if let Some(l) = self.primary.layout.borrow().iter().find(|l| l.field == s.field && l.text.as_ref() == s.text) {
+            if let Some(l) = self.primary.layout.borrow().iter().find(|l| l.field == s.field && (std::sync::Arc::ptr_eq(&l.text, &s.text) || l.text == s.text)) {
                 s.cursor = l.offset(x);
             }
         }
@@ -265,7 +275,7 @@ impl App {
             }
             _ => return false,
         }
-        self.primary.selection = Some(Selection { field, text: text.to_owned(), anchor, cursor });
+        self.primary.selection = Some(Selection { field, text: text.into(), anchor, cursor });
         if mods.ctrl { self.swallow_control = true; }
         self.publish_field();
         self.dirty = true;
@@ -274,10 +284,10 @@ impl App {
 
     pub(crate) fn replace_field_selection(&mut self, inserted: &str) -> bool {
         let Some(mut s) = self.primary.selection.take() else { return false };
-        if self.active_field() != Some((s.field, s.text.as_str())) { return false; }
+        if self.active_field() != Some((s.field, s.text.as_ref())) { return false; }
         let range = s.range();
         let clean: String = inserted.chars().filter(|c| !c.is_control()).collect();
-        let mut value = s.text.clone();
+        let mut value = s.text.to_string();
         value.replace_range(range.clone(), &clean);
         let mut at = range.start + clean.len();
         match s.field {
@@ -335,7 +345,7 @@ impl App {
             }
         }
         if let Some((field, text)) = self.active_field().filter(|(field, text)| *field == s.field && text.is_char_boundary(at)) {
-            s = Selection { field, text: text.to_owned(), anchor: at, cursor: at };
+            s = Selection { field, text: text.into(), anchor: at, cursor: at };
             self.primary.selection = Some(s);
         }
         self.dirty = true;

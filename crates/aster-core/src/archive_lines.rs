@@ -39,6 +39,8 @@ pub(crate) fn read(reader: &mut impl BufRead, buffer: &mut Vec<u8>, limit: usize
 }
 
 fn ascii_matches(mut line: &[u8], needle: &[u8], exact: bool) -> usize {
+    let last = needle[needle.len() - 1];
+    if !line.contains(&last) && (exact || !last.is_ascii_alphabetic() || !line.contains(&(last ^ 32))) { return 0; }
     let mut count = 0;
     while line.len() >= needle.len() {
         let prefix = &line[..needle.len()];

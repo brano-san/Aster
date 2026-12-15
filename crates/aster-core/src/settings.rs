@@ -1481,6 +1481,7 @@ impl ShortcutLayout {
 
 #[derive(Clone, Debug, PartialEq)]
 struct RowLayout {
+    item_rows: Vec<usize>,
     list: Rect,
     scale: f32,
     rows: Vec<Row>,
@@ -1509,7 +1510,7 @@ impl SettingsPage {
         let height = layout.height;
         self.shortcut_rows.insert(self.shown[n], layout);
         let Some(cache) = self.row_layout.get_mut() else { return };
-        let Some(i) = cache.rows.iter().position(|row| row.kind == RowKind::Item(n)) else { return };
+        let Some(&i) = cache.item_rows.get(n) else { return };
         let row = &mut cache.rows[i];
         let delta = height - row.rect.h;
         if delta == 0.0 { return; }
@@ -1681,7 +1682,8 @@ fn build_rows(page: &SettingsPage, list: Rect, s: f32) -> RowLayout {
         rows.push(Row { kind: RowKind::Item(n), rect, control });
         y += item_h;
     }
-    RowLayout { list, scale: s, height: y - list.y, rows, about }
+    let item_rows = rows.iter().enumerate().filter_map(|(i, r)| matches!(r.kind, RowKind::Item(_)).then_some(i)).collect();
+    RowLayout { item_rows, list, scale: s, height: y - list.y, rows, about }
 }
 
 fn suggestions(page: &SettingsPage, rows: &[Row], list: Rect, s: f32) -> Vec<(usize, Rect)> {
@@ -2512,7 +2514,7 @@ impl App {
         let colors = page.colors_page();
         let Some(layout) = page.row_layout.get_mut() else { return };
         let rows = &layout.rows;
-        let Some(i) = rows.iter().position(|r| r.kind == RowKind::Item(page.selected)) else { return };
+        let Some(&i) = layout.item_rows.get(page.selected) else { return };
         let header = if i > 0 && matches!(rows[i - 1].kind, RowKind::Section(_)) { rows[i - 1].rect.h } else { 0.0 };
         let old_scroll = geo.scroll;
         let snapped = old_scroll.round();
@@ -2527,7 +2529,8 @@ impl App {
         }
         if colors && page.scroll > old_scroll {
             let list_top = geo.list.y + page.scroll - old_scroll + snapped;
-            if let Some(partial) = rows.iter().find(|r| r.rect.y < list_top && list_top < r.rect.bottom() && r.rect.bottom() <= rows[i].rect.y) {
+            let first = rows.partition_point(|r| r.rect.bottom() <= list_top);
+            if let Some(partial) = rows.get(first).filter(|r| r.rect.y < list_top && r.rect.bottom() <= rows[i].rect.y) {
                 page.scroll += partial.rect.bottom() - list_top;
             }
         }
@@ -2774,7 +2777,7 @@ impl App {
             return None;
         }
         let bar = geo.scrollbar(scale)?;
-        let visible = self.list_motion.settings.visible(geo.scroll, self.clock()).clamp(0.0, bar.maximum);
+        let visible = self.list_motion.settings.presented(page.scroll, bar.maximum).clamp(0.0, bar.maximum);
         Some((bar, visible))
     }
 

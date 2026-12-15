@@ -39,6 +39,15 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/frame_full", |s| frame(s, Frame::Full)),
         Bench::new("core/frame_steady", |s| frame(s, Frame::Steady)),
         Bench::new("core/key_frame", |s| frame(s, Frame::Key)),
+        Bench::new("core/key_frame_recycled", |s| frame(s, Frame::Recycled)),
+        Bench::new("core/settings_move_plain", settings_move_plain),
+        Bench::new("core/mask_prepare_growing", |s| mask_growing(s, false)),
+        Bench::new("core/mask_screen_growing", |s| mask_growing(s, true)),
+        Bench::new("core/mask_log_visit", mask_log_visit),
+        Bench::new("core/mask_log_raw", |s| mask_log(s, true)),
+        Bench::new("core/mask_log_text", |s| mask_log(s, false)),
+        Bench::new("core/palette_edit", palette_edit),
+        Bench::new("core/import_duplicate_settings", import_duplicate_settings),
         Bench::new("core/frame_search", |s| frame(s, Frame::Search)),
         Bench::new("core/frame_panes", |s| frame(s, Frame::Panes)),
         Bench::new("core/encode_key", |_| Work::new(|| {
@@ -91,6 +100,10 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/config_receive_windows", config_receive_windows),
         Bench::new("core/scheme_import_duplicates", scheme_import_duplicates),
         Bench::new("core/overview_live", overview_live),
+        Bench::new("core/overview_32", overview_32),
+        Bench::new("core/row_changes", row_changes),
+        Bench::new("core/frame_upload_cold", |scale| upload(scale, true)),
+        Bench::new("core/frame_upload_warm", |scale| upload(scale, false)),
         Bench::new("core/frame_dialogs", frame_dialogs),
         Bench::new("core/overview_motion", overview_motion),
         Bench::new("core/pane_layout", pane_layout),
@@ -116,7 +129,7 @@ pub fn benchmarks() -> Vec<Bench> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Frame { Full, Steady, Key, Search, Panes }
+enum Frame { Full, Steady, Key, Recycled, Search, Panes }
 
 struct Scene {
     app: App,
@@ -197,13 +210,15 @@ fn frame(scale: Scale, kind: Frame) -> Work {
     match kind {
         Frame::Full | Frame::Panes => Work::prepared(scene, Scene::repaint, Scene::draw),
         Frame::Steady | Frame::Search => Work::new(move || scene.draw()),
-        Frame::Key => Work::new(move || {
+        Frame::Key | Frame::Recycled => Work::new(move || {
             scene.app.on_event(Event::Key { key: Key::Up, mods: Mods::NONE, pressed: true });
             let mut effects = scene.app.take_effects();
             assert!(effects.iter().any(|e| matches!(e, Effect::Write { bytes, .. } if !bytes.is_empty())));
             black_box(&effects);
-            effects.clear();
-            scene.app.recycle_effects(effects);
+            if kind == Frame::Recycled {
+                effects.clear();
+                scene.app.recycle_effects(effects);
+            } else { drop(effects); }
             scene.draw();
         }),
     }
@@ -1158,6 +1173,7 @@ fn mask_steady(scale: Scale) -> Work {
 
 fn mask_tooltip_long(scale: Scale) -> Work {
     let mut scene = masked_scene(scale);
+    for _ in 0..scale.pick(10, 1) { scene.draw(); }
     let (_, h) = scene.app.initial_client_size(&mut scene.gfx).unwrap();
     scene.app.on_event(Event::MouseMove { x: 100.0, y: h as f32 * 0.6 });
     scene.app.on_event(Event::Modifiers(Mods { ctrl: true, ..Mods::NONE }));
@@ -1292,6 +1308,51 @@ fn scheme_import_duplicates(scale: Scale) -> Work {
     })
 }
 
+fn overview_32(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    for _ in 1..32 {
+        scene.app.open_default_tab();
+        scene.draw();
+        scene.app.focused_terminal().unwrap().lock().feed(scene.screens[0].1.as_bytes());
+    }
+    scene.app.run(Action::Overview);
+    scene.draw();
+    Work::prepared(scene, |scene| scene.screens[0].0.lock().feed(b"\rnext"), Scene::draw)
+}
+
+fn row_changes(_: Scale) -> Work {
+    let mut config = Config::default();
+    config.terminal.ligatures = true;
+    config.window.columns = 120;
+    config.window.rows = 40;
+    config.appearance.animations = Animations::Off;
+    let (app, gfx, _) = window(config, Arc::new(|| {}));
+    let term = app.focused_terminal().unwrap();
+    let line = format!("\r{}", "e\u{301}=>".repeat(20));
+    let mut scene = Scene { app, gfx, screens: vec![(term, line)] };
+    scene.draw();
+    Work::prepared(scene, Scene::repaint, Scene::draw)
+}
+
+fn upload(scale: Scale, cold: bool) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    scene.gfx = Gfx::new(Mono, 4096);
+    {
+        let mut term = scene.screens[0].0.lock();
+        term.configure_images(true, 64);
+        term.feed(b"\x1b[H\x1b_Ga=T,f=24,s=2048,v=2048,i=3,z=-1,C=1,m=1;AQID\x1b\\");
+        let packet = format!("\x1b_Gm=1;{}\x1b\\", "AQID".repeat(1024));
+        for _ in 1..4096 { term.feed(packet.as_bytes()); }
+        term.feed(format!("\x1b_Gm=0;{}\x1b\\", "AQID".repeat(1023)).as_bytes());
+        assert_eq!(term.visible_images().next().unwrap().bitmap.rgba.len(), 16 << 20);
+    }
+    scene.draw();
+    Work::prepared(scene, move |scene| {
+        if cold { scene.gfx = Gfx::new(Mono, 4096); }
+        scene.screens[0].0.lock().feed(b"\rnext");
+    }, Scene::draw)
+}
+
 fn overview_live(scale: Scale) -> Work {
     let mut scene = Scene::new(scale, Frame::Panes);
     scene.app.run(Action::Overview);
@@ -1332,4 +1393,77 @@ fn frame_beam(scale: Scale) -> Work {
     }
     scene.draw();
     Work::new(move || scene.draw())
+}
+
+fn settings_move_plain(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    scene.app.run(Action::Settings);
+    scene.draw();
+    Work::new(move || {
+        for key in [Key::Down, Key::Up] {
+            scene.app.on_event(Event::Key { key, mods: Mods::NONE, pressed: true });
+            scene.draw();
+        }
+    })
+}
+
+fn mask_growing(scale: Scale, screen: bool) -> Work {
+    use aster_core::config::MaskSecrets;
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.privacy.mask_secrets = if screen { MaskSecrets::ScreenAndCopies } else { MaskSecrets::CopiesAndExports };
+    scene.app.set_config(config);
+    scene.screens[0].0.lock().feed(&vec![b'x'; scale.pick(500_000, 4096)]);
+    scene.draw();
+    Work::prepared(scene, |scene| scene.screens[0].0.lock().feed(b"x"), Scene::draw)
+}
+
+fn mask_log_visit(scale: Scale) -> Work {
+    use aster_core::secret_mask::{Patterns, PemState};
+    let patterns = Patterns::compile(&["x".into()]).0;
+    let text = format!("\x1b[0m{}", "x.".repeat(scale.pick(524_286, 512)));
+    Work::new(move || patterns.visit_stream_spans(&text, &mut PemState::default(), |span| { black_box(span); }))
+}
+
+fn mask_log(scale: Scale, raw: bool) -> Work {
+    use aster_core::secret_mask::{Patterns, PemState};
+    let patterns = Patterns::compile(&["x".into()]).0;
+    let text = format!("\x1b[0m{}", "x.".repeat(scale.pick(524_286, 512)));
+    Work::new(move || {
+        if raw { black_box(patterns.stream_spans(&text, &mut PemState::default())); }
+        else { black_box(patterns.redact_line(&text, &mut PemState::default())); }
+    })
+}
+
+fn palette_edit(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    scene.app.set_detected_profiles((0..scale.pick(5000, 5)).map(|k| Profile::new(&format!("local:{k}"), "Server", "shell", &[])).collect());
+    scene.app.run(Action::CommandSelector);
+    Work::new(move || {
+        scene.app.on_event(Event::Char('s'));
+        scene.app.on_event(Event::Key { key: Key::Backspace, mods: Mods::NONE, pressed: true });
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn import_duplicate_settings(scale: Scale) -> Work {
+    use aster_core::terminal_import::{Change, Preview, Reply};
+    let count = scale.pick(200, 8);
+    let prepare = move || {
+        let mut app = App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}));
+        app.run(Action::ImportTerminalSettings);
+        let id = app.take_effects().into_iter().find_map(|effect| match effect {
+            Effect::TerminalImport { id, .. } => Some(id),
+            _ => None,
+        }).unwrap();
+        let scheme = aster_core::terminal_import::default_scheme("duplicate");
+        let mut preview = Preview::default();
+        for _ in 0..count { preview.add(Change::Scheme(scheme.clone()), "local"); }
+        app.terminal_import_ready(id, Ok(Reply::Preview(preview)));
+        app
+    };
+    Work::prepared(prepare(), move |app| *app = prepare(), move |app| {
+        app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+        assert_eq!(app.config().color_schemes.len(), count);
+    })
 }

@@ -172,8 +172,8 @@ impl App {
                 let complete = !std::mem::take(&mut group.truncated) && success && token == Some(group.token);
                 group.successful_listing |= success && token == Some(group.token);
                 if !found.is_empty() || group.verified && complete {
-                    group.verified = true;
                     self.mux_listing(source, &mut group, found, complete);
+                    group.verified |= !group.windows.is_empty();
                 }
                 let again = std::mem::take(&mut group.relist) || group.queued.iter().any(|id| !group.windows.contains_key(id));
                 group.queued.clear();
@@ -223,13 +223,7 @@ impl App {
         let mut windows = HashSet::new();
         let mut members = HashSet::new();
         if complete && !found.iter().all(|(id, tree, _)| windows.insert(*id) && distinct(tree, &mut members)) { return; }
-        if members.len() > 64 {
-            if !group.warned {
-                self.toast(crate::i18n::t("Multiplexer window or pane limit reached").into(), crate::app::TOAST);
-                group.warned = true;
-            }
-            return;
-        }
+        let complete = complete && members.len() <= 64;
         for (window, tree, name) in found {
             self.mux_layout(source, group, window, &tree, Some(name), complete);
         }
@@ -278,6 +272,7 @@ impl App {
             }
             return;
         }
+        let renamed = name.as_ref().is_some_and(|name| group.names.get(&window) != Some(name));
         if let Some(name) = name {
             if !group.names.contains_key(&window) && group.names.len() >= 1024 {
                 if let Some(id) = group.names.keys().find(|id| !group.windows.contains_key(id)).copied() { group.names.remove(&id); }
@@ -303,7 +298,7 @@ impl App {
         });
         let panes = root.panes();
         if let Some(tab) = group.windows.get(&window).and_then(|k| self.tabs.iter_mut().chain(self.workspaces.iter_mut().flat_map(|w| &mut w.tabs)).find(|t| t.key == *k)) {
-            if let Some(name) = group.names.get(&window) { tab.title = Some(name.clone()); }
+            if renamed { tab.title = Some(title); }
             let removed: Vec<_> = tab.root.panes().into_iter().filter(|p| !panes.contains(p)).collect();
             if !root.contains(tab.focus) { tab.focus = panes[0]; }
             tab.root = root;

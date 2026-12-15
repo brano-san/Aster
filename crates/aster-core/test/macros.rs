@@ -139,7 +139,7 @@ fn moving_waiting_macro_releases_output_observer() {
     let mut dest = app("");
     let id = source.focused_pane().unwrap();
     let term = source.focused_terminal().unwrap();
-    source.start_macro_steps(vec![Step::Output(regex::bytes::Regex::new("never").unwrap(), 30_000)]);
+    source.start_macro_steps(vec![Step::Output(WaitPattern::Validated("never".into()), 30_000)]);
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     term.lock().set_output_observer(Some(Box::new(move |_| {
@@ -168,5 +168,42 @@ fn macro_output_partition_invariant() {
         for part in bytes.as_bytes().chunks(chunk) { term.lock().feed(part); }
         a.woken();
         assert!(a.running_macro.is_none(), "chunk size {chunk}");
+    }
+}
+
+#[test]
+fn waiting_macro_bounds_compiled_pattern_storage() {
+    for distinct in [false, true] {
+        let mut a = app("");
+        let mut steps = vec![MacroStep::Confirm { confirm: "start".into() }];
+        steps.extend((0..256).map(|i| MacroStep::Output {
+            pattern: if distinct { format!("item-{i}") } else { "item".into() }, timeout: None,
+        }));
+        let parsed = parse_steps(&steps).unwrap();
+        let programs: std::collections::HashSet<_> = parsed.iter().filter_map(|s| match s {
+            Step::Output(WaitPattern::Compiled(regex), _) => Some(Arc::as_ptr(regex)),
+            _ => None,
+        }).collect();
+        assert_eq!(programs.len(), if distinct { 8 } else { 1 });
+        let Step::Output(WaitPattern::Compiled(regex), _) = &parsed[1] else { panic!() };
+        let weak = Arc::downgrade(regex);
+        a.start_macro_steps(parsed);
+        a.answer_macro(false);
+        assert!(weak.upgrade().is_none());
+    }
+}
+
+#[test]
+fn macro_boundary_delays_next_write_until_confirmed() {
+    for suffix in [b"x", b" "] {
+        let mut a = app("[[macros]]\nname='build'\nsteps=[{wait-output='READY\\b'},'text:next']\n");
+        a.run(Action::RunMacro(0));
+        let term = a.focused_terminal().unwrap();
+        term.lock().feed(b"READY");
+        a.woken();
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+        term.lock().feed(suffix);
+        a.woken();
+        assert_eq!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes == b"next")), suffix == b" ");
     }
 }

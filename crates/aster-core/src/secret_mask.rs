@@ -18,7 +18,7 @@ const PATTERNS: &[&str] = &[
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct PemState(bool);
 
-const SCAN_LIMIT: usize = 2000;
+pub(crate) const SCAN_LIMIT: usize = 2000;
 const CHECKPOINT_INTERVAL: usize = 128;
 
 fn scan_history(vt: &aster_vt::Terminal, target: i32, budget: usize, mut record: impl FnMut(i32, bool)) -> Option<PemState> {
@@ -38,26 +38,38 @@ pub(crate) fn preview_state(vt: &aster_vt::Terminal, row: i32) -> Option<PemStat
     scan_history(vt, row, SCAN_LIMIT, |_, _| {})
 }
 
-fn saved_prefix(vt: &aster_vt::Terminal, lines: &[String]) -> Option<PemState> {
+fn saved_prefix(vt: &mut aster_vt::Terminal, lines: &[String], limit: usize) -> PemState {
     let (top, mut row) = vt.buffer_lines();
-    let last = lines.last()?;
-    if last.trim().is_empty() || last.starts_with('\x1b') && last.ends_with('\x07') { return None; }
+    let evicted = !vt.mode().contains(aster_vt::TermMode::ALT_SCREEN) && vt.history_coordinates().1 > -i64::from(top);
+    let initial = if evicted { PemState::unknown() } else { PemState::default() };
+    if lines.len() < limit { return initial; }
+    let Some(last) = lines.iter().rposition(|line| line.split('\x07').any(|piece| {
+        !piece.split('\x1b').next().unwrap_or_default().trim().is_empty()
+    })) else { return initial };
     let mut text = String::new();
-    for _ in 0..SCAN_LIMIT {
-        if row < top { return None; }
+    while row >= top {
         let start = vt.logical_start(row);
         vt.read_logical_text(start, &mut text);
         if !text.trim_end().is_empty() {
             let mut first = start;
-            for _ in 1..lines.len() {
-                if first <= top { return None; }
+            for _ in 0..last {
+                if first <= top { return initial; }
                 first = vt.logical_start(first - 1);
             }
-            return preview_state(vt, first);
+            if first == top { return initial; }
+            let (mut current, mut pem) = if evicted { (top, initial) } else {
+                let (at, inside) = vt.pem_checkpoint(first);
+                (at, PemState(inside))
+            };
+            while current < first {
+                current = vt.read_logical_text(current, &mut text);
+                pem.observe(&text);
+            }
+            return pem;
         }
         row = start - 1;
     }
-    None
+    initial
 }
 
 fn copy_state(vt: &aster_vt::Terminal, row: i32) -> PemState {
@@ -69,6 +81,8 @@ thread_local! { static VISITS: std::cell::Cell<usize> = const { std::cell::Cell:
 
 impl PemState {
     pub(crate) fn unknown() -> Self { Self(true) }
+
+    pub(crate) fn checkpoint(inside: bool) -> Self { Self(inside) }
 
     pub fn observe(&mut self, line: &str) -> Option<Range<usize>> {
         #[cfg(test)]
@@ -132,63 +146,36 @@ impl Patterns {
     }
 
     pub(crate) fn observed_spans(&self, line: &str, pem: Option<Range<usize>>) -> Vec<Range<usize>> {
-        let mut spans: Vec<_> = pem.into_iter().collect();
-        for index in self.set.matches(line) {
-            let rule = &self.rules[index];
-            if index == PATTERNS.len() - 2 {
-                spans.extend(rule.captures_iter(line).filter_map(|captures| captures.name("query").map(|m| m.range())));
-            } else if index == PATTERNS.len() - 1 {
-                for captures in rule.captures_iter(line) {
-                    if let Some(value) = ["double", "single", "bare"].iter().find_map(|name| captures.name(name)).filter(|m| !m.is_empty()) {
-                        spans.push(value.range());
-                    }
-                }
-            } else {
-                spans.extend(rule.find_iter(line).filter(|m| !m.is_empty()).map(|m| m.range()));
-            }
-        }
-        Self::merge(spans)
-    }
-
-    fn merge(mut spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
-        spans.sort_unstable_by_key(|r| r.start);
-        let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
-        for range in spans {
-            if let Some(last) = merged.last_mut().filter(|last| range.start < last.end) {
-                last.end = last.end.max(range.end);
-            } else { merged.push(range); }
-        }
-        merged
+        self.ranges(line, pem).collect()
     }
 
     pub fn stream_spans(&self, line: &str, pem: &mut PemState) -> Vec<Range<usize>> {
-        self.stream_ranges(line, pem, false)
+        let mut spans = Vec::new();
+        self.visit_stream_spans(line, pem, |range| spans.push(range));
+        spans
     }
 
-    fn stream_ranges(&self, line: &str, pem: &mut PemState, adjacent: bool) -> Vec<Range<usize>> {
-        static ESCAPES: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])").unwrap());
-        let mut spans: Vec<Range<usize>> = Vec::new();
-        let mut append = |range: Range<usize>| {
-            if let Some(last) = spans.last_mut().filter(|last| range.start < last.end || adjacent && range.start == last.end) {
+    pub fn visit_stream_spans(&self, line: &str, pem: &mut PemState, mut visit: impl FnMut(Range<usize>)) {
+        let mut pending: Option<Range<usize>> = None;
+        self.stream_ranges(line, pem, |range| {
+            if let Some(last) = pending.as_mut().filter(|last| range.start < last.end) {
                 last.end = last.end.max(range.end);
-            } else { spans.push(range); }
-        };
+            } else if let Some(last) = pending.replace(range) { visit(last); }
+        });
+        if let Some(last) = pending { visit(last); }
+    }
+
+    fn stream_ranges(&self, line: &str, pem: &mut PemState, mut append: impl FnMut(Range<usize>)) {
+        static ESCAPES: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])").unwrap());
         if !line.as_bytes().contains(&27) {
-            self.visit_ranges(line, pem.observe(line), |range| { append(range); Ok(()) }).unwrap();
-            return spans;
+            self.ranges(line, pem.observe(line)).for_each(append);
+            return;
         }
-        let mut raw: Vec<Range<usize>> = Vec::new();
         let mut state = *pem;
-        self.visit_ranges(line, state.observe(line), |range| {
-            if let Some(last) = raw.last_mut().filter(|last| adjacent && last.end == range.start) {
-                last.end = range.end;
-            } else { raw.push(range); }
-            Ok(())
-        }).unwrap();
+        let mut raw = self.ranges(line, state.observe(line)).peekable();
         let plain = ESCAPES.replace_all(line, "");
         let mut escapes = ESCAPES.find_iter(line).peekable();
         let mut skipped = 0;
-        let mut raw = raw.into_iter().peekable();
         self.visit_ranges(&plain, pem.observe(&plain), |range| {
             while escapes.peek().is_some_and(|e| e.start() <= range.start + skipped) {
                 skipped += escapes.next().unwrap().len();
@@ -202,17 +189,12 @@ impl Patterns {
             Ok(())
         }).unwrap();
         raw.for_each(append);
-        spans
     }
 
     pub(crate) fn saved_tail(&self, terminal: &crate::app::Shared, limit: usize) -> Vec<String> {
-        let vt = terminal.lock();
+        let mut vt = terminal.lock();
         let lines = vt.saved_tail_with(limit, |text| std::borrow::Cow::Owned(self.redact(text)));
-        let state = if lines.len() < limit || lines.is_empty() {
-            PemState::default()
-        } else {
-            saved_prefix(&vt, &lines).unwrap_or_else(PemState::unknown)
-        };
+        let state = saved_prefix(&mut vt, &lines, limit);
         drop(vt);
         self.mask_saved_from(lines, state)
     }
@@ -239,10 +221,20 @@ impl Patterns {
         self.mask_stream(bytes, &mut PemState::default());
     }
 
+    fn write_ranges(&self, text: &str, pem: &mut PemState) -> Vec<Range<usize>> {
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        self.stream_ranges(text, pem, |range| {
+            if let Some(last) = ranges.last_mut().filter(|last| range.start <= last.end) {
+                last.end = last.end.max(range.end);
+            } else { ranges.push(range); }
+        });
+        ranges
+    }
+
     fn mask_stream(&self, bytes: &mut [u8], pem: &mut PemState) {
         for line in bytes.split_mut(|b| *b == b'\n') {
             let text = String::from_utf8_lossy(line);
-            let mut ranges = self.stream_ranges(&text, pem, true);
+            let mut ranges = self.write_ranges(&text, pem);
             if matches!(text, std::borrow::Cow::Owned(_)) && !ranges.is_empty() {
                 let mut chunks = line.utf8_chunks().peekable();
                 let (mut original, mut converted) = (0, 0);
@@ -273,7 +265,7 @@ impl Patterns {
 
     fn append_redacted(&self, line: &str, pem: &mut PemState, result: &mut String) {
         let mut last = 0;
-        for range in self.spans(line, pem) {
+        for range in self.ranges(line, pem.observe(line)) {
             result.push_str(&line[last..range.start]);
             result.push_str("[redacted]");
             last = range.end;
@@ -294,13 +286,29 @@ impl Patterns {
         result
     }
 
+    pub(crate) fn buffer_text(terminal: &crate::app::Shared) -> String {
+        if let Some(snapshot) = aster_vt::Terminal::buffer_snapshot(terminal, || false) {
+            return snapshot.pages.concat();
+        }
+        let vt = terminal.lock();
+        let (mut row, bottom) = vt.buffer_lines();
+        let mut text = String::new();
+        let mut line = String::new();
+        while row <= bottom {
+            row = vt.read_logical_text(row, &mut line);
+            text.push_str(&line);
+            if row <= bottom { text.push('\n'); }
+        }
+        text
+    }
+
     pub(crate) fn terminal_tail(&self, terminal: &crate::app::Shared, count: usize) -> String {
         if count == 0 { return String::new(); }
         let mut vt = terminal.lock();
         let (top, mut end) = vt.buffer_lines();
         if count >= (end - top + 1) as usize {
-            let text = vt.protected_buffer_text();
             drop(vt);
+            let text = Self::buffer_text(terminal);
             return self.redact_tail(&text, count, PemState::default());
         }
         let mut lines = Vec::new();
@@ -346,9 +354,8 @@ impl Patterns {
         }
     }
 
-    pub(crate) fn visit_ranges(&self, line: &str, pem: Option<Range<usize>>, mut emit: impl FnMut(Range<usize>) -> std::io::Result<()>) -> std::io::Result<()> {
+    fn ranges<'a>(&'a self, line: &'a str, pem: Option<Range<usize>>) -> impl Iterator<Item = Range<usize>> + 'a {
         use std::cmp::Reverse;
-        let mut pending: Option<Range<usize>> = None;
         let mut streams = Vec::new();
         let mut queue = std::collections::BinaryHeap::new();
         if let Some(range) = pem {
@@ -361,29 +368,27 @@ impl Patterns {
                 streams.push(stream);
             }
         }
-        if queue.len() == 1 {
-            let Reverse((start, end, i)) = queue.pop().unwrap();
-            emit(start..end)?;
-            if let Some(stream) = streams.get_mut(i) {
-                for range in stream { emit(range)?; }
+        let mut pending: Option<Range<usize>> = None;
+        std::iter::from_fn(move || {
+            while let Some(mut head) = queue.peek_mut() {
+                let Reverse((start, end, i)) = *head;
+                if let Some(next) = streams.get_mut(i).and_then(Iterator::next) {
+                    *head = Reverse((next.start, next.end, i));
+                } else {
+                    std::collections::binary_heap::PeekMut::pop(head);
+                }
+                if let Some(range) = pending.as_mut().filter(|range| start < range.end) {
+                    range.end = range.end.max(end);
+                } else if let Some(range) = pending.replace(start..end) {
+                    return Some(range);
+                }
             }
-            return Ok(());
-        }
-        while let Some(mut head) = queue.peek_mut() {
-            let Reverse((start, end, i)) = *head;
-            if let Some(next) = streams.get_mut(i).and_then(Iterator::next) {
-                *head = Reverse((next.start, next.end, i));
-            } else {
-                std::collections::binary_heap::PeekMut::pop(head);
-            }
-            if let Some(range) = pending.as_mut().filter(|range| start < range.end) {
-                range.end = range.end.max(end);
-            } else if let Some(range) = pending.replace(start..end) {
-                emit(range)?;
-            }
-        }
-        if let Some(range) = pending { emit(range)?; }
-        Ok(())
+            pending.take()
+        })
+    }
+
+    pub(crate) fn visit_ranges(&self, line: &str, pem: Option<Range<usize>>, emit: impl FnMut(Range<usize>) -> std::io::Result<()>) -> std::io::Result<()> {
+        self.ranges(line, pem).try_for_each(emit)
     }
 
     pub(crate) fn window_spans(&self, line: &str, pem: Option<Range<usize>>, cells: &[aster_vt::buffer_text::LogicalCell]) -> Vec<Range<usize>> {
@@ -429,59 +434,71 @@ impl Patterns {
     }
 
     pub(crate) fn selection(&self, vt: &aster_vt::Terminal) -> SelectionMask {
+        struct Row {
+            row: i32,
+            columns: Range<usize>,
+            separate: bool,
+        }
+
+        let mut rows: Vec<Row> = Vec::new();
+        let mut separate = true;
+        vt.selected_cells_at(|entry| {
+            let Some((point, _)) = entry else { separate = true; return };
+            let row = point.line.0;
+            let col = point.column.0;
+            if let Some(last) = rows.last_mut().filter(|last| !separate && last.row == row) {
+                last.columns.end = col + 1;
+            } else {
+                rows.push(Row { row, columns: col..col + 1, separate });
+                separate = false;
+            }
+        });
         let version = vt.buffer_version();
         let mut masked = SelectionMask::default();
         let mut text = String::new();
         let mut pem = PemState::default();
-        let mut logical = None;
-        let mut page = None;
-        let mut page_start = 0;
-        let mut byte_offset = 0;
-        let mut cell_index = 0;
-        let mut spans = Vec::new();
-        let mut span = 0;
-        let mut previous = None;
+        let mut next = None;
         let mut index = 0;
-        vt.selected_cells_at(|entry| {
-            let Some((point, _)) = entry else { previous = None; return };
-            let row = point.line.0;
-            let col = point.column.0;
-            if logical.is_none_or(|end| row >= end) {
-                let first = vt.logical_start(row);
-                if logical != Some(first) { pem = copy_state(vt, first); }
-                logical = Some(vt.read_logical_text(first, &mut text));
-                spans = self.spans(&text, &mut pem);
-                span = 0;
-                previous = None;
-                page = None;
-                page_start = first;
-                byte_offset = 0;
-            }
-            while page.as_ref().is_none_or(|p: &aster_vt::buffer_text::LogicalLine| p.last < row) {
-                if let Some(old) = page.take() {
-                    page_start = old.last + 1;
-                    byte_offset += old.text.len();
+        let mut rows = rows.as_slice();
+        while let Some(head) = rows.first() {
+            let first = vt.logical_start(head.row);
+            if next != Some(first) { pem = copy_state(vt, first); }
+            let end = vt.read_logical_text(first, &mut text);
+            next = Some(end);
+            let mut ranges = self.ranges(&text, pem.observe(&text)).peekable();
+            let mut previous = None;
+            let mut page_start = first;
+            let mut offset = 0;
+            while page_start < end && rows.first().is_some_and(|r| r.row < end) {
+                let carry = text[..offset].ends_with("<secret>");
+                let map_start = if carry { (page_start, 0) } else { (rows[0].row, rows[0].columns.start) };
+                let tail = rows.last().unwrap();
+                let page = vt.buffer_fragment(version, page_start, 128, map_start..(tail.row, tail.columns.end)).expect("selection inside locked buffer").line;
+                if carry && page.cells.first().is_some_and(|cell| cell.private) { offset -= "<secret>".len(); }
+                let mut cells = page.cells.as_slice();
+                while let Some(row) = rows.first().filter(|r| r.row <= page.last) {
+                    if row.separate { previous = None; }
+                    while let Some((cell, rest)) = cells.split_first() {
+                        if (cell.row, cell.columns.start) >= (row.row, row.columns.end) { break; }
+                        cells = rest;
+                        if cell.row != row.row || cell.columns.start < row.columns.start { continue; }
+                        let hit = if cell.private { Some(usize::MAX) } else {
+                            while ranges.peek().is_some_and(|r| r.end <= offset + cell.bytes.start) { ranges.next(); }
+                            ranges.peek().filter(|r| r.start < offset + cell.bytes.end).map(|r| r.start)
+                        };
+                        if let Some(id) = hit {
+                            if previous == Some(id) { let run = masked.0.last_mut().unwrap(); run.end += 1; run.width += 1; }
+                            else { masked.push(index); }
+                        }
+                        previous = hit;
+                        index += 1;
+                    }
+                    rows = &rows[1..];
                 }
-                let fragment = vt.buffer_fragment(version, page_start, 128, (row,col)..(i32::MAX,0)).expect("selection inside locked buffer");
-                page = Some(fragment.line);
-                cell_index = 0;
+                page_start = page.last + 1;
+                offset += page.text.len();
             }
-            let cells = &page.as_ref().unwrap().cells;
-            while cells.get(cell_index).is_some_and(|c| (c.row,c.columns.start) < (row,col)) { cell_index += 1; }
-            let hit = match cells.get(cell_index).filter(|c| (c.row,c.columns.start) == (row,col)) {
-                Some(cell) if !cell.private => {
-                    while spans.get(span).is_some_and(|r| r.end <= byte_offset + cell.bytes.start) { span += 1; }
-                    spans.get(span).filter(|r| r.start < byte_offset + cell.bytes.end).map(|r| r.start)
-                }
-                _ => Some(usize::MAX),
-            };
-            if let Some(id) = hit {
-                if previous == Some(id) { masked.0.last_mut().unwrap().end += 1; }
-                else { masked.0.push(index..index + 1); }
-            }
-            previous = hit;
-            index += 1;
-        });
+        }
         masked
     }
 
@@ -510,9 +527,25 @@ impl Patterns {
 }
 
 #[derive(Default)]
-pub(crate) struct SelectionMask(Vec<Range<usize>>);
+pub(crate) struct SelectionMask(Vec<MaskRun>);
+
+struct MaskRun {
+    start: usize,
+    end: usize,
+    width: usize,
+}
 
 impl SelectionMask {
+    fn push(&mut self, index: usize) {
+        if let [.., previous, last] = self.0.as_mut_slice() {
+            if previous.end == last.start && previous.width == last.width {
+                previous.end = last.end;
+                self.0.pop();
+            }
+        }
+        self.0.push(MaskRun { start: index, end: index + 1, width: 1 });
+    }
+
     pub(crate) fn replacements(&self) -> impl FnMut() -> Option<&'static str> + '_ {
         let mut ranges = self.0.iter().peekable();
         let mut index = 0;
@@ -520,25 +553,34 @@ impl SelectionMask {
             let at = index;
             index += 1;
             if ranges.peek().is_some_and(|range| range.end <= at) { ranges.next(); }
-            ranges.peek().filter(|range| range.start <= at).map(|range| if range.start == at { "[redacted]" } else { "" })
+            ranges.peek().filter(|range| range.start <= at).map(|range| if (at - range.start).is_multiple_of(range.width) { "[redacted]" } else { "" })
         }
     }
 
     pub(crate) fn text(&self, vt: &aster_vt::Terminal) -> Option<String> {
-        if self.0.is_empty() { return vt.selection_text(); }
+        self.bounded_text(vt, usize::MAX).ok().flatten()
+    }
+
+    pub(crate) fn bounded_text(&self, vt: &aster_vt::Terminal, limit: usize) -> Result<Option<String>, ()> {
+        if self.0.is_empty() {
+            let text = vt.selection_text();
+            return if text.as_ref().is_some_and(|s| s.len() > limit) { Err(()) } else { Ok(text) };
+        }
         let mut text = String::new();
         let mut replacement = self.replacements();
-        vt.selected_cells_at(|entry| match entry {
-            None => text.push('\n'),
-            Some((_, cell)) => match replacement() {
-                Some(replacement) => text.push_str(replacement),
-                None => {
-                    text.push(cell.c);
-                    if let Some(extra) = cell.zerowidth() { text.extend(extra); }
-                }
-            }
+        let mut overflow = false;
+        vt.selected_cells_at(|entry| {
+            if overflow { return; }
+            let mut append = |value: &str| {
+                if value.len() > limit - text.len() { overflow = true; }
+                else { text.push_str(value); }
+            };
+            let Some((_, cell)) = entry else { return append("\n") };
+            if let Some(value) = replacement() { return append(value); }
+            append(cell.c.encode_utf8(&mut [0; 4]));
+            for c in cell.zerowidth().unwrap_or_default() { append(c.encode_utf8(&mut [0; 4])); }
         });
-        Some(text)
+        if overflow { Err(()) } else { Ok(Some(text)) }
     }
 }
 
@@ -561,7 +603,9 @@ impl crate::app::App {
         let inner = crate::view::pane_inner_with(self.pane_terminal_rect(pane, rect), self.ui(), &self.config.terminal);
         if !inner.contains(x, y) { return None; }
         let (line, col, _) = self.cell_at(pane, rect, x, y);
-        let hit = self.panes.get(&pane)?.screen_mask.row(line).iter().find(|hit| hit.columns.contains(&col))?;
+        let screen = &self.panes.get(&pane)?.screen_mask;
+        if screen.pending { return None; }
+        let hit = screen.row(line).iter().find(|hit| hit.columns.contains(&col))?;
         Some((pane, &hit.value))
     }
 
@@ -573,8 +617,9 @@ impl crate::app::App {
         let (line, col, _) = self.cell_at(pane, rect, x, y);
         let state = self.panes.get_mut(&pane)?;
         let terminal = self.rewind.as_ref().filter(|v| v.pane == pane).map_or(&state.terminal, |v| &v.screen);
-        let mut vt = terminal.lock();
-        state.screen_mask.refresh(&mut vt, self.secret_patterns.as_ref()?);
+        state.screen_mask.frame(terminal, Some(self.secret_patterns.as_ref()?));
+        state.screen_mask.validate(&mut terminal.lock());
+        if state.screen_mask.pending { return None; }
         state.screen_mask.row(line).iter().find(|hit| hit.columns.contains(&col)).map(|hit| hit.value.clone())
     }
 
@@ -615,46 +660,84 @@ pub(crate) struct CellSecret {
     pub value: Secret,
 }
 
-pub(crate) fn mapped_cells(
-    vt: &aster_vt::Terminal, text: &str, start: i32, end: i32, mut offset: usize,
-    mut include: impl FnMut(i32, usize) -> bool, cells: &mut Vec<aster_vt::buffer_text::LogicalCell>,
-) -> bool {
-    use aster_vt::Flags;
-    use aster_vt::buffer_text::LogicalCell;
-    let mut valid = true;
-    vt.buffer_cells(start, end, |v| {
-        let flags = v.cell.flags;
-        if !Flags::all().contains(flags) { valid = false; return; }
-        if !valid || offset >= text.len() { return; }
-        if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { return; }
-        let begin = offset;
-        for c in std::iter::once(v.cell.c).chain(v.cell.zerowidth().unwrap_or_default().iter().copied()) {
-            if !text[offset..].starts_with(c) { valid = false; return; }
-            offset += c.len_utf8();
-        }
-        if !include(start + v.line as i32, v.col) { return; }
-        let width = if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-        cells.push(LogicalCell { private: false, bytes: begin..offset, row: start + v.line as i32, columns: v.col..v.col + width });
-    });
-    valid
+const SCREEN_CELLS: usize = 81_920;
+const SCREEN_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct Capture {
+    first: Option<i32>,
+    next: i32,
+    pem: PemState,
+    partial: Option<aster_vt::buffer_text::LogicalLine>,
+    visible: Vec<aster_vt::buffer_text::LogicalLine>,
+    #[cfg(test)]
+    rows: usize,
 }
 
-fn screen_line(vt: &aster_vt::Terminal, first: i32, top: i32, bottom: i32) -> Option<aster_vt::buffer_text::LogicalLine> {
-    use aster_vt::buffer_text::LogicalLine;
-    if first >= top && bottom > vt.buffer_lines().1 { return vt.logical_line_at(first); }
-    let mut text = String::new();
-    let last = vt.read_logical_text(first, &mut text) - 1;
-    if last < first { return None; }
-    let start = first.max(top);
-    let offset = if first < start {
-        let mut suffix = String::new();
-        vt.read_logical_text(start, &mut suffix);
-        if !text.ends_with(&suffix) { return vt.logical_line_at(first); }
-        text.len() - suffix.len()
-    } else { 0 };
-    let mut cells = Vec::new();
-    if !mapped_cells(vt, &text, start, last.min(bottom - 1), offset, |_, _| true, &mut cells) { return vt.logical_line_at(first); }
-    Some(LogicalLine { first, last, text, cells })
+impl Capture {
+    fn append(&mut self, mut page: aster_vt::buffer_text::LogicalLine) {
+        self.next = page.last + 1;
+        let Some(line) = self.partial.as_mut() else { self.partial = Some(page); return };
+        let carry = line.text.ends_with("<secret>") && page.text.starts_with("<secret>") &&
+            page.cells.first().is_some_and(|cell| cell.private && cell.bytes.start == 0);
+        let overlap = if carry { "<secret>".len() } else { 0 };
+        let base = line.text.len() - overlap;
+        for cell in &mut page.cells {
+            cell.bytes.start += base;
+            cell.bytes.end += base;
+        }
+        line.text.push_str(&page.text[overlap..]);
+        line.cells.append(&mut page.cells);
+        line.last = page.last;
+    }
+
+    fn collect(&mut self, vt: &mut aster_vt::Terminal, top: i32, screen: bool) -> bool {
+        let version = vt.buffer_version();
+        let bottom = top + vt.size().rows as i32;
+        let mut rows = SCAN_LIMIT.min((SCREEN_CELLS / vt.size().cols).max(1));
+        let mut bytes = SCREEN_BYTES;
+        #[cfg(test)]
+        { self.rows = 0; }
+        if self.first.is_none() {
+            let from = self.next;
+            let first = vt.buffer_chunk_start(from, 1, rows as i32);
+            self.next = first;
+            if first > vt.buffer_lines().0 && from - first == rows as i32 { return false; }
+            self.first = Some(first);
+            let (at, inside) = vt.pem_checkpoint(first);
+            self.next = at;
+            self.pem = PemState(inside);
+        }
+        let first = self.first.unwrap();
+        let end = if screen { bottom } else { first };
+        let mut checkpoint = self.next;
+        while (self.next < end || self.partial.is_some()) && rows != 0 && bytes != 0 {
+            let history = self.next < first;
+            let map = if history { (bottom, 0)..(bottom, 0) } else { (top, 0)..(bottom, 0) };
+            let carry = self.partial.as_ref().is_some_and(|line| line.text.ends_with("<secret>"));
+            let map = if carry { (self.next, 0)..(bottom.max(self.next + 1), 0) } else { map };
+            let fragment = vt.buffer_fragment(version, self.next, rows, map).expect("current screen fragment");
+            let count = (fragment.line.last - self.next + 1) as usize;
+            rows -= count;
+            bytes = bytes.saturating_sub(fragment.line.text.len());
+            #[cfg(test)]
+            { self.rows += count; }
+            self.append(fragment.line);
+            if fragment.wraps { continue; }
+            let mut line = self.partial.take().unwrap();
+            if history {
+                self.pem.observe(&line.text);
+                if self.next - checkpoint >= CHECKPOINT_INTERVAL as i32 || self.next == first || rows == 0 || bytes == 0 {
+                    vt.record_pem_checkpoint(self.next, self.pem.0);
+                    checkpoint = self.next;
+                }
+            } else {
+                line.cells.retain(|c| (top..bottom).contains(&c.row));
+                self.visible.push(line);
+            }
+        }
+        self.next >= end && self.partial.is_none()
+    }
 }
 
 struct ScreenLine {
@@ -663,6 +746,7 @@ struct ScreenLine {
     after: PemState,
     generations: Vec<u64>,
     text: std::sync::Arc<String>,
+    #[cfg(test)]
     spans: Vec<Range<usize>>,
     height: usize,
     cells: Vec<Vec<CellSecret>>,
@@ -671,12 +755,13 @@ struct ScreenLine {
 #[derive(Default)]
 pub(crate) struct Screen {
     lines: std::collections::BTreeMap<i64, ScreenLine>,
-    last_start: Option<(i64, PemState)>,
-    prepared: Option<(u64, i32, i64, i32)>,
+    stamp: Option<(aster_vt::buffer_snapshot::BufferVersion, i32, bool, bool)>,
+    layout: Option<(u64, bool, usize)>,
+    seq: u64,
     pub(crate) pending: bool,
     view: i64,
-    identity: Option<(u64, bool, usize, usize)>,
-    output: u64,
+    hidden: Vec<CellSecret>,
+    capture: Capture,
     pub(crate) generations: Vec<u64>,
     sticky: Option<(String, String)>,
 }
@@ -698,109 +783,95 @@ impl Screen {
         &self.sticky.as_ref().unwrap().1
     }
 
-    pub(crate) fn prepare(&mut self, vt: &mut aster_vt::Terminal) -> (i32, PemState) {
-        let (epoch, offset) = vt.history_coordinates();
-        let top = -(vt.display_offset() as i32);
-        let identity = (epoch, vt.mode().contains(aster_vt::TermMode::ALT_SCREEN), vt.size().cols, vt.size().rows);
-        if self.identity != Some(identity) { self.last_start = None; self.lines.clear(); self.identity = Some(identity); }
-        self.view = offset + i64::from(top);
-        let seq = vt.output_seq();
-        let first = match self.prepared {
-            Some((version, viewport, shift, first)) if self.last_start.is_some() && (version, viewport, shift) == (seq, top, offset) => first,
-            _ => {
-                let first = vt.logical_start(top);
-                self.prepared = Some((seq, top, offset, first));
-                first
-            }
-        };
-        let target = offset + i64::from(first);
-        if let Some((_, state)) = self.last_start.filter(|(at, _)| *at == target) {
-            self.pending = false;
-            return (first, state);
-        }
-        let mut checkpoints = Vec::new();
-        let budget = SCAN_LIMIT.saturating_sub(vt.size().rows).max(1);
-        let state = scan_history(vt, first, budget, |row, inside| checkpoints.push((row, inside)));
-        for (row, inside) in checkpoints { vt.record_pem_checkpoint(row, inside); }
-        self.pending = state.is_none();
-        self.last_start = state.map(|state| (target, state));
-        (first, state.unwrap_or(PemState(true)))
-    }
-
     pub(crate) fn has_cache(&self) -> bool {
-        self.identity.is_some() || self.sticky.is_some()
+        self.stamp.is_some() || self.sticky.is_some()
     }
 
-    pub(crate) fn refresh(&mut self, vt: &mut aster_vt::Terminal, patterns: &Patterns) -> &[u64] {
-        let (epoch, offset) = vt.history_coordinates();
-        let size = vt.size();
-        let identity = (epoch, vt.mode().contains(aster_vt::TermMode::ALT_SCREEN), size.cols, size.rows);
-        let same = self.identity == Some(identity) && !self.pending && self.output == vt.output_seq()
-            && self.view == offset - vt.display_offset() as i64;
-        let current = vt.row_generations();
-        if !same || current != self.generations {
-            let mut generations = std::mem::take(&mut self.generations);
-            generations.clear();
-            generations.extend_from_slice(current);
-            self.update(vt, patterns, &generations);
-            self.generations = generations;
+    fn hide(&mut self, cols: usize) {
+        self.pending = true;
+        if self.hidden.first().is_none_or(|hit| hit.columns.end != cols) {
+            self.hidden = vec![CellSecret { columns: 0..cols, value: Secret { text: Default::default(), bytes: 0..0 } }];
         }
-        &self.generations
     }
 
-    pub(crate) fn update(&mut self, vt: &mut aster_vt::Terminal, patterns: &Patterns, generations: &[u64]) {
-        let (mut row, mut pem) = self.prepare(vt);
-        let (_, offset) = vt.history_coordinates();
+    fn capture(&mut self, vt: &mut aster_vt::Terminal, screen: bool) -> bool {
         let top = -(vt.display_offset() as i32);
-        let bottom = top + vt.size().rows as i32;
-        let mut previous = std::mem::take(&mut self.lines);
-        while row < bottom {
-            let key = offset + i64::from(row);
-            let mut cached = previous.remove(&key);
-            let valid = cached.as_ref().is_some_and(|entry| {
-                let end = row + entry.height as i32;
-                let slice = &generations[(row.max(top)-top) as usize..(end.clamp(top,bottom)-top) as usize];
-                entry.visible_start == (row.max(top) - row) as usize && entry.before == pem && entry.generations == slice && ((row >= top && end < bottom) || self.output == vt.output_seq())
-            });
-            if !valid {
-                let Some(line) = screen_line(vt, row, top, bottom) else { break };
-                let height = (line.last - line.first + 1) as usize;
-                let gens = generations[(row.max(top)-top) as usize..(line.last.min(bottom-1)-top+1) as usize].to_vec();
-                let before = pem;
-                let visible_start = (row.max(top) - row) as usize;
-                let spans = if let Some(entry) = cached.take().filter(|e| e.before == pem && *e.text == line.text &&
-                    e.visible_start == visible_start && e.generations == gens && e.height == height) {
-                    pem = entry.after;
-                    entry.spans
-                } else {
-                    let start = line.cells.partition_point(|c| c.row < top);
-                    let end = line.cells.partition_point(|c| c.row < bottom);
-                    patterns.window_spans(&line.text, pem.observe(&line.text), &line.cells[start..end])
-                };
-                let mut cells = vec![Vec::<CellSecret>::new(); gens.len()];
-                let text = std::sync::Arc::new(line.text);
-                for range in &spans {
-                    let start = line.cells.partition_point(|cell| cell.bytes.end <= range.start);
-                    if line.cells.get(start).is_none_or(|cell| cell.bytes.start >= range.end) { continue; }
-                    for cell in line.cells[start..].iter().take_while(|cell| cell.bytes.start < range.end) {
-                        if !(top..bottom).contains(&cell.row) { continue; }
-                        let hits = &mut cells[(cell.row-row.max(top)) as usize];
-                        if let Some(hit) = hits.last_mut().filter(|h| h.value.bytes == *range && h.columns.end == cell.columns.start) {
-                            hit.columns.end = cell.columns.end;
-                        } else { hits.push(CellSecret { columns: cell.columns.clone(), value: Secret { text: text.clone(), bytes: range.clone() } }); }
-                    }
-                }
-                cached = Some(ScreenLine { visible_start, before, after: pem, text, height, generations: gens, cells, spans });
-            }
-            let entry = cached.unwrap();
-            row += entry.height as i32;
-            pem = entry.after;
-            self.lines.insert(key, entry);
+        let stamp = (vt.buffer_version(), top, screen, vt.mode().contains(aster_vt::TermMode::ALT_SCREEN));
+        if self.stamp != Some(stamp) || screen && self.seq != vt.seq() {
+            let layout = (vt.history_coordinates().0, stamp.3, vt.size().cols);
+            if self.layout != Some(layout) { self.lines.clear(); self.layout = Some(layout); }
+            self.seq = vt.seq();
+            self.stamp = Some(stamp);
+            self.view = vt.history_coordinates().1 + i64::from(top);
+            self.capture = Capture { next: top, ..Capture::default() };
+            self.generations.clear();
+            if screen { self.generations.extend_from_slice(vt.row_generations()); }
+        } else if !self.pending { return false; }
+        if !self.capture.collect(vt, top, screen) {
+            self.hide(vt.size().cols);
+            return false;
         }
-        self.output = vt.output_seq();
+        self.pending = false;
+        true
+    }
+
+    pub(crate) fn frame(&mut self, terminal: &crate::app::Shared, patterns: Option<&Patterns>) {
+        let ready = self.capture(&mut terminal.lock(), patterns.is_some());
+        if let Some(patterns) = patterns.filter(|_| ready) { self.resolve(patterns); }
+    }
+
+    pub(crate) fn validate(&mut self, vt: &mut aster_vt::Terminal) {
+        let top = -(vt.display_offset() as i32);
+        if self.stamp != Some((vt.buffer_version(), top, true, vt.mode().contains(aster_vt::TermMode::ALT_SCREEN))) || self.seq != vt.seq() {
+            self.stamp = None;
+            self.generations.clear();
+            self.generations.extend_from_slice(vt.row_generations());
+            self.hide(vt.size().cols);
+        }
+    }
+
+    fn resolve(&mut self, patterns: &Patterns) {
+        let mut pem = self.capture.pem;
+        let top = self.stamp.unwrap().1;
+        let bottom = top + self.generations.len() as i32;
+        let offset = self.view - i64::from(top);
+        let mut keys = self.capture.visible.iter().map(|line| offset + i64::from(line.first)).peekable();
+        self.lines.retain(|&key, _| {
+            while keys.peek().is_some_and(|k| *k < key) { keys.next(); }
+            keys.peek() == Some(&key)
+        });
+        for line in self.capture.visible.drain(..) {
+            let row = line.first;
+            let key = offset + i64::from(row);
+            let height = (line.last - row + 1) as usize;
+            let gens = &self.generations[(row.max(top)-top) as usize..(line.last.min(bottom-1)-top+1) as usize];
+            let before = pem;
+            let visible_start = (row.max(top) - row) as usize;
+            if let Some(entry) = self.lines.get(&key).filter(|entry| entry.before == pem && *entry.text == line.text &&
+                entry.visible_start == visible_start && entry.generations == gens && entry.height == height) {
+                pem = entry.after;
+                continue;
+            }
+            let spans = patterns.window_spans(&line.text, pem.observe(&line.text), &line.cells);
+            let mut cells = vec![Vec::<CellSecret>::new(); gens.len()];
+            let text = std::sync::Arc::new(line.text);
+            for range in &spans {
+                let start = line.cells.partition_point(|cell| cell.bytes.end <= range.start);
+                if line.cells.get(start).is_none_or(|cell| cell.bytes.start >= range.end) { continue; }
+                for cell in line.cells[start..].iter().take_while(|cell| cell.bytes.start < range.end) {
+                    if !(top..bottom).contains(&cell.row) { continue; }
+                    let hits = &mut cells[(cell.row-row.max(top)) as usize];
+                    if let Some(hit) = hits.last_mut().filter(|h| h.value.bytes == *range && h.columns.end == cell.columns.start) {
+                        hit.columns.end = cell.columns.end;
+                    } else { hits.push(CellSecret { columns: cell.columns.clone(), value: Secret { text: text.clone(), bytes: range.clone() } }); }
+                }
+            }
+            self.lines.insert(key, ScreenLine { visible_start, before, after: pem, text, height, generations: gens.to_vec(), cells, #[cfg(test)] spans });
+        }
     }
 
     pub(crate) fn row(&self, visible: usize) -> &[CellSecret] {
+        if self.pending { return &self.hidden; }
         let row = self.view + visible as i64;
         self.lines.range(..=row).next_back().and_then(|(&start, entry)| entry.cells.get(((row-start) as usize).checked_sub(entry.visible_start)?)).map_or(&[], Vec::as_slice)
     }

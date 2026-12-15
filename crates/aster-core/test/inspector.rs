@@ -74,4 +74,16 @@ fn inspector_count_and_single_command_follow_retained_history() {
     let second = entries.iter().find(|e| e.command == "second").unwrap();
     app.export_command_markdown(id, &second.id.to_string());
     assert!(app.take_effects().iter().any(|e| matches!(e, crate::app::Effect::OpenText { text, .. } if text.contains("second") && text.contains("two") && !text.contains("first"))));
+    let before = app.tabs.len();
+    app.open_command_in_tab(id, &second.id.to_string());
+    assert_eq!(app.tabs.len(), before + 1);
+    let output = app.focused_terminal().unwrap().lock().buffer_text();
+    assert!(output.contains("two") && !output.contains("one"));
+    for action in [App::export_command_markdown, App::open_command_in_tab] {
+        app.tab_toast = None;
+        action(&mut app, id, &u64::MAX.to_string());
+        assert!(app.tab_toast.is_some());
+        assert_eq!(app.tabs.len(), before + 1);
+        assert!(app.take_effects().iter().all(|e| !matches!(e, crate::app::Effect::OpenText { .. })));
+    }
 }

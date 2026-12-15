@@ -154,22 +154,25 @@ pub fn find_local_links(text: &str) -> Vec<Link> {
 }
 
 pub(crate) fn segments(cells: &[(usize, usize)], start: usize, end: usize) -> Vec<(usize, usize, usize)> {
-    let mut out: Vec<(usize, usize, usize)> = Vec::new();
-    for &(line, col) in cells.get(start..end).unwrap_or_default() {
-        match out.last_mut() {
-            Some(last) if last.0 == line => {
-                last.1 = last.1.min(col);
-                last.2 = last.2.max(col + 1);
-            }
-            _ => out.push((line, col, col + 1)),
-        }
-    }
-    if let (Some(last), Some(&(line, col))) = (out.last_mut(), cells.get(end)) {
-        if last.0 == line && col > last.2 {
-            last.2 = col;
-        }
-    }
+    let mut out = Vec::new();
+    segments_into(cells, start, end, |segment| out.push(segment));
     out
+}
+
+pub(crate) fn segments_into(cells: &[(usize, usize)], start: usize, end: usize, mut emit: impl FnMut((usize, usize, usize))) {
+    let mut current: Option<(usize, usize, usize)> = None;
+    for &(line, col) in cells.get(start..end).unwrap_or_default() {
+        if let Some(last) = current.as_mut().filter(|last| last.0 == line) {
+            last.1 = last.1.min(col);
+            last.2 = last.2.max(col + 1);
+        } else if let Some(last) = current.replace((line, col, col + 1)) {
+            emit(last);
+        }
+    }
+    if let Some((line, first, last)) = current {
+        let next = cells.get(end).filter(|p| p.0 == line).map_or(last, |p| last.max(p.1));
+        emit((line, first, next));
+    }
 }
 
 #[cfg(test)]

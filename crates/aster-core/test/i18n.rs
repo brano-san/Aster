@@ -353,3 +353,18 @@ fn extension_io_errors_show_the_localized_reason_for_each_kind() {
     }
     set_language("en");
 }
+
+#[test]
+fn transfer_length_errors_keep_paths_and_translate_nested_warnings() {
+    set_language("ru");
+    for (reason, translated) in [("shrank", "уменьшился"), ("grew", "увеличился")] {
+        let detail = format!("source file {reason} during transfer");
+        assert!(ssh_error(&detail).contains(translated));
+        let path = format!("D:/sample: {detail}");
+        let result = ssh_error(&path);
+        assert!(result.starts_with("D:/sample: ") && result.contains(translated));
+        let warning = ssh_error(&format!("The remote file may be incomplete: {path}"));
+        assert!(warning.ends_with(&result));
+    }
+    set_language("en");
+}

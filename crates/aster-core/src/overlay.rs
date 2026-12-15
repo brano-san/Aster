@@ -101,6 +101,7 @@ pub struct Overlay {
     pub query: String,
     prepared: Query,
     score_only: bool,
+    scores: Vec<i32>,
     pub shown: Vec<(usize, Vec<Range<usize>>)>,
     pub(crate) list_layout: std::cell::RefCell<Option<std::sync::Arc<crate::overlay_list::OverlayList>>>,
     pub selected: usize,
@@ -149,7 +150,7 @@ impl Overlay {
 
     pub fn new(kind: OverlayKind, items: Vec<Pick>) -> Self {
         let base = items.len();
-        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), prepared: Query::default(), score_only: false, shown: Vec::new(), list_layout: Default::default(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history_seq: 0, history: None, snippet_text: None, profile_section: None, profile_group: None, group_members: Vec::new(), quick_provider: None, quick_ssh: false, base };
+        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), prepared: Query::default(), score_only: false, scores: Vec::new(), shown: Vec::new(), list_layout: Default::default(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history_seq: 0, history: None, snippet_text: None, profile_section: None, profile_group: None, group_members: Vec::new(), quick_provider: None, quick_ssh: false, base };
         o.refilter();
         o
     }
@@ -288,37 +289,43 @@ impl Overlay {
             .then(|| query.score(&p.hint).or_else(|| query.score(&p.group)))
             .flatten()
             .map(|score| score - 20);
-        let mut previous = None;
-        let mut scored: Vec<(i32, usize, Vec<Range<usize>>)> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                if let Some(text) = &p.collected {
+        if self.query.trim().is_empty() {
+            self.shown.clear();
+            self.shown.extend((0..self.items.len()).map(|i| (i, Vec::new())));
+        } else {
+            let mut previous = None;
+            let mut count = 0;
+            self.scores.resize(self.items.len(), 0);
+            for (i, p) in self.items.iter().enumerate() {
+                if p.value.starts_with(CLEAR_RECENT) { continue; }
+                let mut ranges = Vec::new();
+                let score = if let Some(text) = &p.collected {
                     let score = match previous {
                         Some((old, score)) if std::sync::Arc::ptr_eq(old, text) => score,
                         _ => query.score(text),
                     };
                     previous = Some((text, score));
-                    return score.map(|score| (score, i, Vec::new()));
-                }
-                let label = if self.score_only {
-                    query.score(&p.label).map(|score| (score, i, Vec::new()))
+                    score
                 } else {
-                    query.highlight(&p.label, || self.shown.pop().map(|(_, ranges)| ranges).unwrap_or_default())
-                        .map(|m| (m.score, i, m.ranges))
+                    let label = if self.score_only {
+                        query.score(&p.label)
+                    } else {
+                        query.highlight(&p.label, || self.shown.get_mut(count).map(|row| std::mem::take(&mut row.1)).unwrap_or_default())
+                            .map(|m| { ranges = m.ranges; m.score })
+                    };
+                    label.or_else(|| source_match(p)).or_else(|| extra(p))
                 };
-                label.or_else(|| source_match(p).map(|score| (score, i, Vec::new())))
-                    .or_else(|| extra(p).map(|score| (score, i, Vec::new())))
-            })
-            .collect();
-        if !self.query.trim().is_empty() {
+                let Some(score) = score else { continue };
+                self.scores[i] = score;
+                if count < self.shown.len() { self.shown[count] = (i, ranges); }
+                else { self.shown.push((i, ranges)); }
+                count += 1;
+            }
+            self.shown.truncate(count);
             let items = &self.items;
-            scored.retain(|(_, i, _)| !items[*i].value.starts_with(CLEAR_RECENT));
-            scored.sort_unstable_by(|a, b| items[a.1].rank.cmp(&items[b.1].rank).then(b.0.cmp(&a.0)).then(a.1.cmp(&b.1)));
+            let scores = &self.scores;
+            self.shown.sort_unstable_by(|a, b| items[a.0].rank.cmp(&items[b.0].rank).then(scores[b.0].cmp(&scores[a.0])).then(a.0.cmp(&b.0)));
         }
-        self.shown.clear();
-        self.shown.extend(scored.into_iter().map(|(_, i, r)| (i, r)));
         if matches!(self.kind, OverlayKind::TerminalImport(_)) && self.terminal_import.is_none() {
             let path = self.query.trim();
             if std::path::Path::new(path).is_absolute() {

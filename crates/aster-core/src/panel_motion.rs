@@ -14,7 +14,7 @@ pub(crate) struct Panels {
     pub sidebar: Slide<Rect>,
     pub files: Slide<Rect>,
     pub closed_files: Option<FilesPage>,
-    pub search: Slide<SearchBar>,
+    pub search: Slide<Option<SearchBar>>,
     pub headers: HashMap<PaneId, Header>,
 }
 

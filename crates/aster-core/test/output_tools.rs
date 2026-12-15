@@ -595,13 +595,15 @@ fn session_result_keeps_match_after_wide_text() {
     let mut a = app();
     let terminal = a.focused_terminal().unwrap();
     terminal.lock().resize(aster_vt::Size::new(120, 4));
-    terminal.lock().feed(format!("{}needle", "界".repeat(40)).as_bytes());
+    terminal.lock().feed(format!("{}e\u{301}needle", "界".repeat(40)).as_bytes());
     a.run(Action::SearchSessions);
     a.paste("needle".into());
     let reply = request(&mut a).run().unwrap();
     a.session_search_reply(reply);
     let pick = a.overlay.as_ref().unwrap().selected_pick().unwrap();
-    assert!(pick.label.ends_with("needle"));
+    assert!(pick.label.ends_with("e\u{301}needle"));
+    enter(&mut a);
+    assert_eq!(terminal.lock().selection_text().as_deref(), Some("needle"));
 }
 
 #[test]

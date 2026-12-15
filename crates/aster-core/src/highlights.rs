@@ -134,6 +134,9 @@ impl Cache {
             return;
         }
         let key = (terminal.display_offset(), terminal.size(), terminal.mode().contains(aster_vt::TermMode::ALT_SCREEN), generation);
+        if self.key.is_some_and(|(_, size, _, _)| size.cols > key.1.cols * 2 || size.rows > key.1.rows * 2) {
+            *self = Self::default();
+        }
         let reset = self.key != Some(key);
         self.key = Some(key);
         self.rows.resize_with(terminal.size().rows, Row::default);
@@ -167,13 +170,20 @@ impl Cache {
                             self.cells.extend_from_slice(&row.cells);
                         }
                     }
-                    let head = &mut group[0];
-                    let (text, cells) = if head.height == 1 { (&head.text, &head.cells) } else { (&self.text, &self.cells) };
-                    let matches = line_matches(rules.clone(), text);
-                    for (start, end, color) in matches {
-                        for (line, start, end) in crate::links::segments(cells, start, end) {
-                            head.spans.push(Highlight { line, start, end, color });
+                    if let [row] = group {
+                        for (start, end, color) in line_matches(rules.clone(), &row.text) {
+                            crate::links::segments_into(&row.cells, start, end, |(line, start, end)| {
+                                row.spans.push(Highlight { line, start, end, color });
+                            });
                         }
+                    } else {
+                        for (start, end, color) in line_matches(rules.clone(), &self.text) {
+                            crate::links::segments_into(&self.cells, start, end, |(line, start, end)| {
+                                group[line - first].spans.push(Highlight { line, start, end, color });
+                            });
+                        }
+                        self.cells.clear();
+                        self.text.clear();
                     }
                 }
                 first = end;
@@ -328,11 +338,23 @@ impl App {
                 return self.highlight_notice(t("No highlight rules are set up"));
             };
             let options = aster_vt::search::SearchOptions { regex: true, case_sensitive: true, whole_word: false };
-            let Ok(mut regex) = aster_vt::search::compile(&pattern, options) else { return };
+            let find: Box<Find> = if let Ok(mut regex) = aster_vt::search::compile(&pattern, options) {
+                Box::new(move |terminal, from, to, limit| terminal.buffer_matches(&mut regex, from, to, limit, None).pop())
+            } else {
+                let mut patterns: Vec<_> = self.highlight_rules.iter().chain(&pane.highlight_rules)
+                    .filter_map(|rule| aster_vt::search::compile(rule.regex.as_str(), options).ok()).collect();
+                Box::new(move |terminal, from, to, limit| {
+                    let hits = patterns.iter_mut().filter_map(|regex| terminal.buffer_matches(regex, from, to, limit, None).pop());
+                    hits.reduce(|a, b| {
+                        let nearer = if limit == 1 { (b.line, b.first) < (a.line, a.first) } else { (b.line, b.first) > (a.line, a.first) };
+                        if nearer { b } else { a }
+                    })
+                })
+            };
             self.highlight_jump = Some(Jump {
                 generation: self.highlight_generation,
                 profile: profile.highlights.clone(),
-                find: Box::new(move |terminal, from, to, limit| terminal.buffer_matches(&mut regex, from, to, limit, None).pop()),
+                find,
             });
         }
         let revealed = self.highlight_jump.as_mut().unwrap().reveal(&terminal, older);

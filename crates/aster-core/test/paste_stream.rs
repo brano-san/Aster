@@ -90,14 +90,16 @@ fn giant_cluster_bounds_each_write_and_balances_cancellation() {
         let max = sink.writes.iter().map(String::len).max().unwrap();
         peaks.push(max);
         if let Some(id) = remote {
-            let encoded: Vec<_> = [b"\x1b[200~".as_slice(), source.as_bytes(), b"\x1b[201~"].into_iter()
-                .flat_map(|bytes| aster_vt::multiplexer::input(id, bytes)).collect();
-            assert_eq!(sink.writes.concat().as_bytes(), encoded);
+            let payload: Vec<_> = sink.writes.iter().flat_map(|w| w.lines()).flat_map(|line| line.split_whitespace().skip(4))
+                .map(|s| u8::from_str_radix(s, 16).unwrap()).collect();
+            assert_eq!(payload, format!("\x1b[200~{source}\x1b[201~").as_bytes());
+            assert_eq!(sink.writes[0].as_bytes(), aster_vt::multiplexer::input(id, b"\x1b[200~"));
         } else {
             assert_eq!(sink.writes.concat(), format!("\x1b[200~{source}\x1b[201~"));
         }
     }
-    assert_eq!(peaks, [65536, 1556]);
+    assert_eq!(peaks[0], THRESHOLD);
+    assert!(peaks[1] <= THRESHOLD);
     let (job, progress) = PasteJob::new(source, true, 1, Duration::ZERO);
     let mut sink = Sink { cancel: Some(progress), ..Default::default() };
     job.send(&mut sink).unwrap();
@@ -125,4 +127,28 @@ fn short_paste_reuses_clean_payload_with_mixed_brackets() {
         _ => None,
     }).collect();
     assert_eq!(writes, [b"a\rb".to_vec(), b"\x1b[200~a\rb\x1b[201~".to_vec()]);
+}
+
+#[test]
+fn remote_cancellation_ends_on_a_character_and_bounds_writes() {
+    let source = Arc::new(format!("a{}", "\u{301}".repeat(131072)));
+    let (mut job, progress) = PasteJob::new(source.clone(), true, 1, Duration::ZERO);
+    job.remote_pane = Some(88);
+    let mut sink = Sink { cancel: Some(progress), ..Default::default() };
+    job.send(&mut sink).unwrap();
+    assert_eq!(sink.writes.len(), 3);
+    let payload: Vec<_> = sink.writes[1].lines().flat_map(|line| line.split_whitespace().skip(4))
+        .map(|s| u8::from_str_radix(s, 16).unwrap()).collect();
+    assert!(source.starts_with(std::str::from_utf8(&payload).unwrap()));
+    assert_eq!(sink.writes[2].as_bytes(), aster_vt::multiplexer::input(88, b"\x1b[201~"));
+}
+
+#[test]
+fn remote_megabyte_uses_bounded_batches() {
+    let (mut job, _progress) = PasteJob::new(Arc::new("x".repeat(1 << 20)), false, 0, Duration::ZERO);
+    job.remote_pane = Some(88);
+    let mut sink = Sink::default();
+    job.send(&mut sink).unwrap();
+    assert_eq!(sink.writes.len(), 64);
+    assert!(sink.writes.iter().all(|w| w.len() <= THRESHOLD));
 }

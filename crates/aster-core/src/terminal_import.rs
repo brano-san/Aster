@@ -197,11 +197,12 @@ impl App {
         if self.config.read_only() { return self.warn_read_only_config(); }
         let mut config = self.config.clone();
         let mut schemes = BTreeMap::new();
+        let mut names = None;
         let selected = || preview.entries.iter().filter(|e| e.checked).map(|e| &e.change);
         for change in selected() {
             if let Change::Scheme(scheme) = change {
                 let mut imported = scheme.clone();
-                imported.name = crate::scheme_transfer::unique_name(&scheme.name, |s| self.scheme(s).is_some() || config.color_schemes.iter().any(|c| c.name.eq_ignore_ascii_case(s)));
+                imported.name = names.get_or_insert_with(|| crate::scheme_transfer::ImportNames::for_settings(self)).reserve(&scheme.name);
                 schemes.insert(scheme.name.to_lowercase(), imported.name.clone());
                 config.color_schemes.push(imported);
             }

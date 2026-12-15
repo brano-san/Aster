@@ -132,6 +132,24 @@ pub struct PaneState {
     pub host_id: Option<u64>,
 }
 
+impl NodeState {
+    fn discard_output(&mut self) {
+        match self {
+            Self::Viewer { .. } => {}
+            Self::Pane(pane) => pane.buffer = Vec::new(),
+            Self::Split { a, b, .. } => { a.discard_output(); b.discard_output(); }
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn discard_closed_output(&mut self) {
+        for tab in self.closed_tabs.iter_mut().chain(self.workspaces.iter_mut().flat_map(|w| &mut w.closed_tabs)) {
+            tab.root.discard_output();
+        }
+    }
+}
+
 impl SessionState {
     pub fn parse(text: &str) -> Option<SessionState> {
         serde_json::from_str(text).ok()
@@ -325,6 +343,14 @@ impl App {
         Some(TabState { root, focus, title: t.title.clone(), color: t.color.clone(), pinned: t.pinned })
     }
 
+    pub fn take_closing_snapshot(&mut self) -> Option<WindowState> {
+        self.closing.take()
+    }
+
+    pub fn return_closing_snapshot(&mut self, state: WindowState) {
+        self.closing.get_or_insert(state);
+    }
+
     pub fn session_snapshot(&self) -> WindowState {
         self.closing.clone().unwrap_or_else(|| self.snapshot())
     }
@@ -339,14 +365,15 @@ impl App {
 
     fn capture_session(&self, checkpoint: bool) -> WindowState {
         let workspace = self.capture_workspace(&self.workspace_info, self.workspace.as_deref(), &self.tabs, self.active, checkpoint);
+        let pending = (!checkpoint && self.config.terminal.remember_closed_tabs).then(|| self.pending_by_workspace());
         let workspaces = self.workspaces.iter().map(|workspace| {
             let mut state = self.capture_workspace(&workspace.info, workspace.name.as_deref(), &workspace.tabs, workspace.active, checkpoint);
-            if !checkpoint && self.config.terminal.remember_closed_tabs {
-                state.closed = self.saved_closed_tabs(&workspace.name, &workspace.closed_tabs);
+            if let Some(grouped) = &pending {
+                state.closed = self.saved_closed_tabs(grouped.get(&workspace.name.as_deref()), &workspace.closed_tabs);
             }
             state
         }).collect();
-        let closed = if !checkpoint && self.config.terminal.remember_closed_tabs { self.saved_closed_tabs(&self.workspace, &self.closed_tabs) } else { Vec::new() };
+        let closed = if let Some(grouped) = &pending { self.saved_closed_tabs(grouped.get(&self.workspace.as_deref()), &self.closed_tabs) } else { Vec::new() };
         WindowState { workspace_info: workspace.info, tabs: workspace.tabs, active: workspace.active, workspace: workspace.name, workspaces, closed }
     }
 

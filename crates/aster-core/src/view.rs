@@ -56,7 +56,7 @@ struct RunPaint {
 }
 
 #[derive(Default)]
-struct CellRun {
+pub(crate) struct CellRun {
     text: String,
     origins: Vec<(usize, f32)>,
     paint: Option<RunPaint>,
@@ -65,6 +65,17 @@ struct CellRun {
 }
 
 impl CellRun {
+    fn recycle(&mut self) {
+        if self.text.capacity() + self.origins.capacity() * std::mem::size_of::<(usize, f32)>() > 64 * 1024 {
+            *self = Self::default();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffers(&self) -> (*const u8, *const (usize, f32), usize) {
+        (self.text.as_ptr(), self.origins.as_ptr(), self.origins.capacity())
+    }
+
     fn append<B: TextBackend>(&mut self, g: &mut Gfx<B>, (c, marks): (char, &[char]), x: f32, baseline: f32, width: f32, paint: RunPaint) {
         if !paint.font.ligatures && marks.is_empty() {
             let start = g.dl.instances.len();
@@ -310,11 +321,15 @@ pub(crate) fn output_filter_buttons(input: Rect, scale: f32) -> [Rect; 2] {
     std::array::from_fn(|i| Rect::new(input.right() - (2 - i) as f32 * (w + pad), input.y + pad, w, input.h - 2.0 * pad))
 }
 
-pub fn overlay_hit(app: &App, o: &Overlay, x: f32, y: f32) -> Option<Option<usize>> {
-    let geo = if o.kind.scrolls_smoothly() {
+pub(crate) fn presented_overlay(app: &App, o: &Overlay) -> OverlayGeometry {
+    if o.kind.scrolls_smoothly() {
         let layout = crate::overlay_list::OverlayList::cached(app.chrome.content, app.ui(), o, o.tab_anchor(app.chrome.tab_menu));
         layout.geometry(app.list_motion.overlay.presented(layout.target(o), layout.max))
-    } else { overlay_geometry(app, o) };
+    } else { overlay_geometry(app, o) }
+}
+
+pub fn overlay_hit(app: &App, o: &Overlay, x: f32, y: f32) -> Option<Option<usize>> {
+    let geo = presented_overlay(app, o);
     if !geo.frame.contains(x, y) {
         return None;
     }
@@ -752,6 +767,7 @@ impl App {
         let s = self.ui();
         let ui = FontStyle::new(FontFamily::Ui, 12.0 * s, false);
         g.dl.rect(Rect::new(0.0, 0.0, self.size.0, self.size.1), theme.chrome);
+        self.frame_cells.overview_remaining = 32;
         for card in cards {
             let frame = card.rect;
             let inner = frame.inset(4.0 * s, 4.0 * s);
@@ -1616,6 +1632,11 @@ impl App {
         let frozen = self.rewind.as_ref().filter(|v| v.pane == id);
         let stamp = frozen.map(|v| v.stamp);
         let terminal = frozen.map_or_else(|| pane.terminal.clone(), |v| v.screen.clone());
+        let screen_mask = self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies;
+        if self.config.privacy.mask_secrets != crate::config::MaskSecrets::Off {
+            pane.screen_mask.frame(&terminal, self.secret_patterns.as_deref().filter(|_| screen_mask));
+            self.mask_pending |= pane.screen_mask.pending;
+        }
         let mut t = terminal.lock();
         if let Some(due) = stamp.is_none().then(|| t.animate_images(now)).flatten() {
             self.image_deadline = Some(self.image_deadline.map_or(due, |prior| prior.min(due)));
@@ -1659,7 +1680,8 @@ impl App {
         let cell_rect = |line: usize, col: usize, cols: usize| Rect::new(ox + col as f32 * m.w, oy + line as f32 * m.h, m.w * cols as f32, m.h);
         let selection_bg = palette.selection;
         let mut cache = std::mem::take(&mut self.panes.get_mut(&id).unwrap().row_cache);
-        let cache_enabled = !crate::row_cache::full_redraw() && stamp.is_none() && self.overview.is_none();
+        let cache_enabled = !crate::row_cache::full_redraw() && stamp.is_none() && (self.overview.is_none() || self.frame_cells.overview_remaining > 0);
+        if self.overview.is_some() { self.frame_cells.overview_remaining = self.frame_cells.overview_remaining.saturating_sub(1); }
         let mut blend = self.config.font.text_blend();
         if image || self.theme.background.0 >> 24 < 255 { blend.mode = aster_gfx::text_blend::Blending::Linear; }
         let style = crate::row_cache::Style {
@@ -1694,16 +1716,10 @@ impl App {
             row.dirty = reset_rows || changed || row.block != current;
             row.block = current;
         }
-        let screen_mask = self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies;
-        if self.config.privacy.mask_secrets == crate::config::MaskSecrets::CopiesAndExports {
-            let screen = &mut self.panes.get_mut(&id).unwrap().screen_mask;
-            screen.prepare(&mut t);
-            self.mask_pending |= screen.pending;
-        }
         let sequence = (self.panes[&id].generation, t.seq());
         let generations = if screen_mask {
             let screen = &mut self.panes.get_mut(&id).unwrap().screen_mask;
-            screen.refresh(&mut t, self.secret_patterns.as_ref().unwrap());
+            screen.validate(&mut t);
             self.mask_pending |= screen.pending;
             for (index, row) in cache.rows.iter_mut().enumerate() {
                 let hits = screen.row(index);
@@ -1736,17 +1752,24 @@ impl App {
             if cache_enabled { row.background.extend_from_slice(&g.dl.instances[start..]); }
         }
         let mut above = false;
-        for image in t.visible_images() {
-            if !above && image.z >= 0 {
-                std::mem::swap(&mut g.dl.instances, &mut self.frame_cells.foreground);
+        let mut layer = |g: &mut Gfx<B>, cells: &mut crate::pane_frame::Cells, z: i32, column: usize, row: i32, offset: [u32; 2], pixels: [u32; 2]| {
+            if !above && z >= 0 {
+                std::mem::swap(&mut g.dl.instances, &mut cells.foreground);
                 above = true;
             }
-            let x = ox + image.column as f32 * m.w + image.offset[0] as f32;
-            let y = oy + image.row as f32 * m.h + image.offset[1] as f32;
-            let target = Rect::new(x, y, image.pixels[0] as f32, image.pixels[1] as f32);
+            let x = ox + column as f32 * m.w + offset[0] as f32;
+            let y = oy + row as f32 * m.h + offset[1] as f32;
+            Rect::new(x, y, pixels[0] as f32, pixels[1] as f32)
+        };
+        let mut deferred = None;
+        for (index, image) in t.visible_images().enumerate() {
+            if image.bitmap.rgba.len() >= 256 * 1024 && !g.has_image(image.key) {
+                deferred = Some((index, t.visible_image_snapshot()));
+                break;
+            }
+            let target = layer(g, &mut self.frame_cells, image.z, image.column, image.row, image.offset, image.pixels);
             g.streamed_image(image.key,image.bitmap.size,&image.bitmap.rgba,target,image.uv);
         }
-        if above { std::mem::swap(&mut g.dl.instances, &mut self.frame_cells.foreground); }
         let scrollbar = if has_matches { None } else { self.terminal_scrollbar(rect, &t) };
         let scroll = t.history().saturating_sub(t.display_offset()) as f32;
         let copy_cursor = self.copy_mode.filter(|mode| mode.pane == id).map(|mode| mode.line + t.display_offset() as i32).filter(|row| (0..t.size().rows as i32).contains(row));
@@ -1758,6 +1781,15 @@ impl App {
         let enabled = !self.highlight_rules.is_empty() || !pane.highlight_rules.is_empty();
         highlight_cache.capture(&t, self.highlight_generation, enabled, cache.rows.iter().map(|row| row.generation));
         drop(t);
+        if let Some((index, images)) = deferred {
+            #[cfg(test)]
+            if terminal.try_lock_unfair().is_some() { self.frame_cells.unlocked_uploads += 1; }
+            for image in &images[index..] {
+                let target = layer(g, &mut self.frame_cells, image.z, image.column, image.row, image.offset, image.pixels);
+                g.streamed_image(image.key,image.bitmap.size,&image.bitmap.rgba,target,image.uv);
+            }
+        }
+        if above { std::mem::swap(&mut g.dl.instances, &mut self.frame_cells.foreground); }
         let highlights = highlight_cache.resolve(self.highlight_rules.iter().chain(&pane.highlight_rules));
         if let Some(overview) = self.pane_search.ruler.as_ref().filter(|_| searching) {
             if let Some(track) = search_track {
@@ -1799,7 +1831,7 @@ impl App {
         let mut ink_start = 0;
         let mut mark_ends = self.frame_cells.mark_ends.iter();
         let mut marks_start = 0;
-        let mut run = CellRun::default();
+        let mut run = std::mem::take(&mut self.frame_cells.run);
         let mut contrast = None;
         let fonts: [FontStyle; 4] = std::array::from_fn(|i| FontStyle { ligatures, ..FontStyle::new(FontFamily::Mono, px, i & 1 != 0).italic(i & 2 != 0) });
         for (line,row) in cache.rows.iter_mut().enumerate() {
@@ -1880,6 +1912,8 @@ impl App {
                 row.cache_text(&[]);
             }
         }
+        run.recycle();
+        self.frame_cells.run = run;
         g.dl.terminals.push(terminal_from..g.dl.instances.len());
         if let (Some(row), Some(mode)) = (copy_cursor, self.copy_mode) {
             let r = Rect::new(ox + mode.col as f32 * m.w, oy + row as f32 * m.h, m.w, m.h);
@@ -2172,10 +2206,11 @@ impl App {
 
     fn draw_sliding_search<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: Instant) {
         let open = self.search_geometry().filter(|geo| geo.frame.h > 0.0);
-        let snapshot = open.as_ref().zip(self.search.clone()).map(|(geo, bar)| (geo.frame.h, bar));
+        let snapshot = open.as_ref().map(|geo| (geo.frame.h, None));
         let animate = self.animations();
         let height = self.panel_motion.search.update(snapshot, animate, now, &mut self.motion);
-        let Some((full, bar)) = self.panel_motion.search.content.as_ref() else { return };
+        let Some((full, snapshot)) = self.panel_motion.search.content.as_ref() else { return };
+        let Some(bar) = self.search.as_ref().filter(|_| open.is_some()).or(snapshot.as_ref()) else { return };
         let Some((_, pane)) = self.layout.panes.iter().find(|(id, _)| *id == bar.pane) else { return };
         let geo = crate::search::geometry(*pane, self.ui());
         let from = self.draw_search(g, &geo, bar, open.is_some());
@@ -3154,17 +3189,17 @@ impl App {
             }
         };
         let (path_text, path_hint, editing) = match &page.prompt {
-            Some(Prompt::NewFolder(t)) => (t.clone(), crate::i18n::t("New folder name").to_owned(), true),
-            Some(Prompt::Rename { text, .. }) => (text.clone(), t("New name").to_owned(), true),
-            Some(Prompt::GoTo(t)) => (t.clone(), crate::i18n::t("Go to folder").to_owned(), true),
-            Some(Prompt::Upload(t)) => (t.clone(), crate::i18n::t("Local file to upload").to_owned(), true),
-            Some(Prompt::Delete { name, dir: true }) => (String::new(), tf("Delete the folder {name} and everything in it? Enter to delete, Esc to keep", &[("name", name)]), false),
-            Some(Prompt::Delete { name, .. }) => (String::new(), tf("Delete {name}? Enter to delete, Esc to keep", &[("name", name)]), false),
-            Some(Prompt::Chmod { text, dir, .. }) => (text.clone(), if *dir { t("Permissions in octal, applied to everything inside").to_owned() } else { t("Permissions in octal, for example 644").to_owned() }, true),
-            None => (page.path.clone(), t("Loading").to_owned(), false),
+            Some(Prompt::NewFolder(t)) => (t.as_str(), crate::i18n::t("New folder name").to_owned(), true),
+            Some(Prompt::Rename { text, .. }) => (text.as_str(), t("New name").to_owned(), true),
+            Some(Prompt::GoTo(t)) => (t.as_str(), crate::i18n::t("Go to folder").to_owned(), true),
+            Some(Prompt::Upload(t)) => (t.as_str(), crate::i18n::t("Local file to upload").to_owned(), true),
+            Some(Prompt::Delete { name, dir: true }) => ("", tf("Delete the folder {name} and everything in it? Enter to delete, Esc to keep", &[("name", name)]), false),
+            Some(Prompt::Delete { name, .. }) => ("", tf("Delete {name}? Enter to delete, Esc to keep", &[("name", name)]), false),
+            Some(Prompt::Chmod { text, dir, .. }) => (text.as_str(), if *dir { t("Permissions in octal, applied to everything inside").to_owned() } else { t("Permissions in octal, for example 644").to_owned() }, true),
+            None => (page.path.as_str(), t("Loading").to_owned(), false),
         };
         if geo.crumbs.is_empty() {
-            field(g, geo.path, &path_text, &path_hint, editing, Field::FilePrompt(page.pane));
+            field(g, geo.path, path_text, &path_hint, editing, Field::FilePrompt(page.pane));
         } else {
             g.dl.round_rect(geo.path, theme.overlay, radius);
             g.dl.outline(geo.path, theme.overlay_border, radius, line);
@@ -4217,9 +4252,11 @@ impl App {
                 Some((index, self.setting_text(setting)))
             }).collect()
         };
+        let notice = page.vault_notice();
+        let selected = if notice.is_some() || page.capture.is_some() || page.shown.get(page.selected).and_then(|&i| page.shortcut(i)).is_some() { page.selected } else { usize::MAX };
         let measured = crate::settings::Measurements {
             size: (width, s), language: crate::i18n::language(), font: self.config.appearance.ui_font.clone(),
-            atlas: g.atlas_generation(), selected: page.selected, notice: page.vault_notice().map(str::to_owned),
+            atlas: g.atlas_generation(), selected, notice: notice.map(str::to_owned),
             capture: page.capture.clone(), background_failed: self.background.failed, info,
         };
         if page.measured.as_ref() != Some(&measured) {
@@ -4878,7 +4915,7 @@ impl App {
         let shaped = g.shape(text, font);
         let mut stops: Vec<_> = shaped.glyphs.iter().map(|glyph| (glyph.cluster as usize, origin + glyph.x)).collect();
         stops.push((text.len(), origin + width));
-        self.primary.layout.borrow_mut().push(FieldLayout { field, bounds, text: text.into(), stops });
+        self.primary.layout.borrow_mut().push(FieldLayout { field, bounds, text: text.into(), stops, ordered: None });
         let Some((anchor, cursor)) = positions else { return g.text(bounds.x, y, text, font, self.theme.text, bounds.w) };
         let first = g.dl.instances.len();
         let start = g.caret_x(text, font, anchor);

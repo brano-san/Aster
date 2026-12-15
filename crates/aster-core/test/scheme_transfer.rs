@@ -31,9 +31,11 @@ fn xresources_and_exported_files_are_recognized() {
 
 #[test]
 fn names_get_a_number_when_taken() {
-    let taken = ["Night", "Night 2"];
-    assert_eq!(unique_name("Night", |n| taken.contains(&n)), "Night 3");
-    assert_eq!(unique_name("Day", |n| taken.contains(&n)), "Day");
+    let mut names = ImportNames::default();
+    assert_eq!(names.reserve("Night"), "Night");
+    assert_eq!(names.reserve("Night 2"), "Night 2");
+    assert_eq!(names.reserve("Night"), "Night 3");
+    assert_eq!(names.reserve("Day"), "Day");
 }
 
 #[test]
@@ -112,4 +114,16 @@ fn import_names_keep_suffix_gaps_case_and_independent_bases() {
     assert_eq!(names.reserve("blue"), "blue 4");
     assert_eq!(names.reserve("Blue 5"), "Blue 5");
     for i in 7..=2000 { assert_eq!(names.reserve("Blue"), format!("Blue {i}")); }
+}
+
+#[test]
+fn invalid_mid_palette_never_shifts_subsequent_indexes() {
+    for size in [8, 16] {
+        let mut scheme = from_palette("Sample", &Palette::LIGHT);
+        scheme.colors.truncate(size);
+        assert!(scheme.palette().is_some());
+        scheme.colors[3] = "invalid".into();
+        assert!(scheme.palette().is_none());
+        assert!(parse_scheme_file("sample.toml", &export_text(&[scheme])).is_err());
+    }
 }

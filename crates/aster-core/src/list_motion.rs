@@ -40,7 +40,9 @@ impl Scroll {
         } else {
             previous - steps
         }.clamp(0.0, max);
+        let frame = self.last_frame(previous);
         self.retarget(previous, target, animate && pixels.is_none(), now);
+        self.1 = frame;
         target
     }
 

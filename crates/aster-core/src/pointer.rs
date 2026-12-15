@@ -129,7 +129,7 @@ impl App {
                         Owner::Transfers if button == MouseButton::Left => self.global_transfers_click(x, y),
                         Owner::Settings | Owner::ProfileChoice if button == MouseButton::Left => self.settings_click(x, y),
                         Owner::Choice => {
-                            if button == MouseButton::Left && self.settings_geometry().is_some_and(|g| g.suggestions.iter().any(|(_, r)| r.contains(x, y))) {
+                            if button == MouseButton::Left && self.presented_settings().is_some_and(|g| g.suggestions.iter().any(|(_, r)| r.contains(x, y))) {
                                 self.settings_click(x, y);
                             } else {
                                 self.commit_edit();

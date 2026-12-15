@@ -523,9 +523,124 @@ fn pending_history_stops_after_ten_successful_snapshots() {
         a.panes.get_mut(&id).unwrap().restore_buffer = Some(vec!["x".repeat(4096)].into());
         a.close_user_tab(0);
     }
+    for i in 1..64 { a.workspaces.push(crate::workspaces::Workspace { name: Some(i.to_string()), ..Default::default() }); }
+    crate::undo_close::PENDING_VISITS.set(0);
     CAPTURED_BYTES.set(0);
     let state = a.snapshot();
+    assert_eq!(crate::undo_close::PENDING_VISITS.get(), 16);
     assert_eq!(state.closed.len(), 10);
     assert_eq!(state.closed[0].title.as_deref(), Some("6"));
     assert_eq!(CAPTURED_BYTES.get(), 40960);
+}
+
+#[test]
+fn session_tail_masks_evicted_pem_header() {
+    for scrollback in [100, 1100] {
+        let (mut a, _) = app();
+        a.open_default_tab();
+        a.secret_patterns = Some(Arc::new(crate::secret_mask::Patterns::compile(&[]).0));
+        let terminal = a.focused_terminal().unwrap();
+        let mut vt = terminal.lock();
+        vt.set_options(aster_vt::Options { scrollback, ..Default::default() });
+        vt.feed(b"-----BEGIN PRIVATE KEY-----\r\n");
+        vt.feed(&b"QkJC\r\n".repeat(scrollback + 80));
+        vt.feed(b"-----END PRIVATE KEY-----\r\nvisible");
+        drop(vt);
+        let mut window = a.snapshot();
+        window.closed.push(a.tab_state(0).unwrap());
+        let serialized = SessionState { windows: vec![window], ..Default::default() }.to_text();
+        assert!(!serialized.contains("QkJC"));
+        assert_eq!(serialized.matches("visible").count(), 2);
+    }
+}
+
+#[test]
+fn session_tail_without_checkpoints_preserves_plain_history() {
+    let (mut a, _) = app();
+    a.open_default_tab();
+    let terminal = a.focused_terminal().unwrap();
+    let mask = crate::secret_mask::Patterns::compile(&[]).0;
+    terminal.lock().feed(&b"ok\r\n".repeat(999));
+    for suffix in [b"".as_slice(), b"\x1b]133;A\x07", &b"ok\r\n".repeat(4000)] {
+        terminal.lock().feed(suffix);
+        let lines = mask.saved_tail(&terminal, BUFFER_LINES);
+        assert!(lines.iter().filter(|s| s.as_str() == "ok").count() >= 999);
+    }
+}
+
+#[test]
+fn closed_history_applies_new_mask_in_all_workspaces() {
+    let (mut a, _) = app();
+    a.config.terminal.remember_closed_tabs = true;
+    a.open_default_tab();
+    a.focused_terminal().unwrap().lock().feed(b"token=ABCD custom_value");
+    a.closed_tabs.push(a.tab_state(0).unwrap());
+    let inactive = a.replace_workspace(crate::workspaces::Workspace { name: Some("current".into()), ..Default::default() });
+    a.closed_tabs = inactive.closed_tabs.clone();
+    a.workspaces.push(inactive);
+    let mut config = a.config.clone();
+    config.privacy.mask_secrets = crate::config::MaskSecrets::CopiesAndExports;
+    a.set_config(config.clone());
+    config.privacy.secret_patterns.push("custom_value".into());
+    a.set_config(config);
+    let state = SessionState { windows: vec![a.snapshot()], ..Default::default() }.to_text();
+    assert!(!state.contains("ABCD") && !state.contains("custom_value"));
+}
+
+#[test]
+fn pending_closes_follow_workspace_names_and_deletion() {
+    for old in [None, Some("A".to_owned())] {
+        let (mut a, _) = app();
+        a.workspace = old.clone();
+        a.config.terminal.remember_closed_tabs = true;
+        a.config.terminal.undo_close_seconds = 30;
+        a.open_default_tab();
+        a.open_default_tab();
+        a.set_pane_pid(a.tabs[0].focus, 17);
+        a.tabs[0].title = Some("closed".into());
+        a.close_user_tab(0);
+        a.submit_workspace_name(true, "B");
+        assert_eq!(a.snapshot().closed.len(), 1);
+        let inactive = a.replace_workspace(crate::workspaces::Workspace { name: old, ..Default::default() });
+        a.workspaces.push(inactive);
+        let state = a.snapshot();
+        assert_eq!(state.workspaces[0].closed.len(), 1);
+        assert!(state.closed.is_empty());
+        a.expire_closed(a.clock() + std::time::Duration::from_secs(31));
+        assert_eq!(a.workspaces[0].closed_tabs[0].title.as_deref(), Some("closed"));
+        a.switch_workspace(0);
+        a.set_pane_pid(a.tabs[0].focus, 18);
+        a.close_user_tab(0);
+        a.switch_workspace(0);
+        a.delete_workspace(Some("B"));
+        a.submit_workspace_name(false, "B");
+        assert!(a.snapshot().closed.is_empty());
+    }
+}
+
+#[test]
+fn closing_snapshot_moves_history_and_retries_without_copy() {
+    let (mut a, _) = app();
+    a.config.terminal.remember_closed_tabs = true;
+    a.config.terminal.undo_close_seconds = 30;
+    a.open_default_tab();
+    a.open_default_tab();
+    let id = a.tabs[0].focus;
+    a.set_pane_pid(id, 17);
+    a.panes.get_mut(&id).unwrap().restore_buffer = Some(vec!["x".repeat(1 << 20)].into());
+    a.close_user_tab(0);
+    let initial = a.snapshot();
+    let storage = |state: &WindowState| {
+        let NodeState::Pane(pane) = &state.closed[0].root else { panic!() };
+        assert_eq!(pane.buffer[0].len(), 1 << 20);
+        pane.buffer[0].as_ptr()
+    };
+    let buffer = storage(&initial);
+    a.closing = Some(initial);
+    assert_ne!(storage(&a.session_snapshot()), buffer);
+    let rejected = a.take_closing_snapshot().unwrap();
+    assert_eq!(storage(&rejected), buffer);
+    assert!(a.take_closing_snapshot().is_none());
+    a.return_closing_snapshot(rejected);
+    assert_eq!(storage(&a.take_closing_snapshot().unwrap()), buffer);
 }

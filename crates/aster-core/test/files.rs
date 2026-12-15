@@ -607,7 +607,7 @@ fn address_field_edits_at_keyboard_and_pointer_caret_without_primary_clipboard()
     a.on_event(Event::Char('z'));
     assert_eq!(a.active_field().unwrap().1, "/home/aяz");
     let geo = a.files_geometry().unwrap();
-    a.primary.layout.borrow_mut().push(FieldLayout { field: Field::FilePrompt(pane), text: "/home/aяz".into(), bounds: geo.path, stops: vec![(1, geo.path.x + 15.0)] });
+    a.primary.layout.borrow_mut().push(FieldLayout { field: Field::FilePrompt(pane), text: "/home/aяz".into(), bounds: geo.path, ordered: None, stops: vec![(1, geo.path.x + 15.0)] });
     assert!(a.primary_field_down(geo.path.x + 15.0, geo.path.y + 3.0, MouseButton::Left, 1));
     a.primary_field_up();
     a.on_event(Event::Char('t'));
@@ -1092,12 +1092,14 @@ fn undo_after_exit_finishes_transfers() {
     listed(&mut a, pane, "/srv");
     a.upload("tmp/file.zip".into());
     a.close_files();
+    a.panes.get_mut(&pane).unwrap().files_only = true;
     assert!(a.needs_awake());
     a.close_user_tab(0);
     assert!(a.awaiting_undo(pane));
     a.exited(pane, None);
     a.run(Action::ReopenTab);
     assert_eq!(a.focused_pane(), Some(pane));
+    assert!(!a.panes[&pane].files_only);
     assert!(!a.needs_awake());
     assert!(matches!(a.transfers_of(pane)[0].state, TransferState::Failed(_)));
     a.exited(pane, None);
@@ -1126,4 +1128,19 @@ fn click_uses_presented_row_mid_scroll_files_and_context() {
     a.files.as_mut().unwrap().select_row(0, Mods::NONE);
     a.files_context_menu(x, y);
     assert!(a.files.as_ref().unwrap().selected_row(index));
+}
+
+#[test]
+fn image_paste_rechecks_remote_readiness() {
+    let (mut a, pane) = ssh_app();
+    a.config.clipboard.paste_images = true;
+    a.panes.get_mut(&pane).unwrap().pending = None;
+    let generation = a.panes[&pane].generation;
+    a.ssh_forwards.remove(&pane);
+    a.image_paste_saved(pane, generation, "private.png".into());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. } | Effect::Files { .. })));
+    assert!(a.image_paste_target().is_none());
+    a.set_ssh_forwards(pane, vec![]);
+    a.image_paste_saved(pane, generation, "private.png".into());
+    assert!(matches!(requests(&mut a).as_slice(), [FileRequest::PasteImage { .. }]));
 }

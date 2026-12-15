@@ -7,13 +7,13 @@ use aster_vt::{schemes, Palette, Rgb};
 
 const FIELD_COUNT: usize = 23;
 
-fn hex(c: Rgb) -> String {
+pub(crate) fn hex(c: Rgb) -> String {
     format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
 }
 
 impl CustomScheme {
     pub fn palette(&self) -> Option<Palette> {
-        let colors: Vec<_> = self.colors.iter().filter_map(|s| schemes::parse_hex(s)).collect();
+        let colors: Vec<_> = self.colors.iter().map(|s| schemes::parse_hex(s)).collect::<Option<_>>()?;
         let cursor = self.cursor.as_deref().and_then(schemes::parse_hex);
         let mut palette = schemes::from_colors(schemes::parse_hex(&self.foreground)?, schemes::parse_hex(&self.background)?, cursor, &colors)?;
         palette.cursor_text = self.cursor_text.as_deref().and_then(schemes::parse_hex);

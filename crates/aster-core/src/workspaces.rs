@@ -194,6 +194,7 @@ impl App {
         if name == self.workspace.as_deref() { return; }
         let Some(index) = self.workspaces.iter().position(|w| w.name.as_deref() == name) else { return };
         let removed = self.workspaces.remove(index);
+        self.discard_pending_workspace(&removed.name);
         for pane in removed.tabs.iter().flat_map(|tab| tab.root.panes()) { self.release_pane(pane); }
         self.dirty = true;
     }
@@ -296,8 +297,7 @@ impl App {
         }
         self.overlay = None;
         if rename {
-            self.workspace = Some(name.into());
-            self.dirty = true;
+            self.rename_workspace(self.workspace.clone(), name);
         } else {
             if self.workspace_info.last_used == 0 { self.workspace_info.last_used = visited_now(); }
             let previous = self.replace_workspace(Workspace { name: Some(name.into()), info: WorkspaceInfo { last_used: visited_now(), ..Default::default() }, ..Workspace::default() });

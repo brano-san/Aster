@@ -1174,6 +1174,10 @@ impl App {
         if self.config.privacy != config.privacy {
             if self.overlay.as_ref().is_some_and(|o| o.kind.searches_output()) { self.close_overlay(); }
             self.secret_patterns = config.privacy.patterns();
+            if self.secret_patterns.is_some() && (self.config.privacy.mask_secrets == crate::config::MaskSecrets::Off
+                || self.config.privacy.secret_patterns != config.privacy.secret_patterns) {
+                self.discard_closed_output();
+            }
             self.effects.push(Effect::LogMask(self.secret_patterns.clone()));
             if config.privacy.mask_secrets != crate::config::MaskSecrets::Off { self.last_mask_mode = config.privacy.mask_secrets; }
             for pane in self.panes.values_mut() {
@@ -1756,9 +1760,9 @@ impl App {
         let Some(pane) = self.panes.get(&tab.focus) else { return };
         let base = pane.title.as_deref().unwrap_or(&pane.profile.name);
         if pane.profile.private && !pane.profile.viewer {
-            out.push_str(&crate::i18n::tf("Private: {title}", &[("title", base)]));
+            crate::i18n::append(out, crate::i18n::t("Private: {title}"), &[("title", base)]);
         } else if pane.profile.elevated {
-            out.push_str(&crate::i18n::tf("Administrator: {title}", &[("title", base)]));
+            crate::i18n::append(out, crate::i18n::t("Administrator: {title}"), &[("title", base)]);
         } else {
             out.push_str(base);
         }
@@ -1961,7 +1965,7 @@ impl App {
 
     pub(crate) fn pane_paste_mode(&self, pane: PaneId) -> Option<TermMode> {
         if self.mux_source(pane) == Some(pane) { return None; }
-        let mut mode = self.panes.get(&pane)?.terminal.lock().mode();
+        let mut mode = self.panes.get(&pane).filter(|p| !p.files_only)?.terminal.lock().mode();
         if !self.config.terminal.bracketed_paste { mode.remove(TermMode::BRACKETED_PASTE); }
         Some(mode)
     }
@@ -2043,7 +2047,15 @@ impl App {
         let Some(shared) = self.terminal(pane).cloned() else { return false };
         let terminal = shared.lock();
         let mask = self.selection_mask(&terminal);
-        let Some(text) = mask.text(&terminal) else { return false };
+        let text = match mask.bounded_text(&terminal, crate::clipboard::COPY_LIMIT) {
+            Ok(Some(text)) => text,
+            Ok(None) => return false,
+            Err(()) => {
+                drop(terminal);
+                self.toast(crate::i18n::t("Selection exceeds the clipboard limit").into(), TOAST);
+                return true;
+            }
+        };
         let copy = !finished || self.config.terminal.copy_on_select;
         let styled = copy && self.config.terminal.copy_as_html;
         let snapshot = styled.then(|| crate::clipboard::StyledSelection::capture(&terminal, &self.pane_palette(pane), &mask,
@@ -4516,12 +4528,12 @@ impl App {
         p.pid = None;
         self.offers.remove(&pane);
         self.prompts.remove(&pane);
+        let files_only = std::mem::take(&mut p.files_only);
         if hidden {
             self.finish_session_services(pane, code);
             return;
         }
-        let persistent = !p.files_only && p.profile.ssh.is_some() && p.profile.ssh_options.as_ref().and_then(|o| o.remote_session) == Some(true);
-        p.files_only = false;
+        let persistent = !files_only && p.profile.ssh.is_some() && p.profile.ssh_options.as_ref().and_then(|o| o.remote_session) == Some(true);
         let link_lost = persistent && code.is_none();
         let decision = p.profile.exit_decision(code);
         let failed = persistent && code == Some(255);
@@ -4625,7 +4637,8 @@ impl App {
         self.write_window_title(&mut title);
         if title.is_empty() { title.push_str("Aster"); }
         if title != self.title {
-            self.title.clone_from(&title);
+            if self.title.capacity() > 4096 && title.len() <= 4096 { self.title = title.clone(); }
+            else { self.title.clone_from(&title); }
             self.effects.push(Effect::Title(title.clone()));
         }
         if title.capacity() <= 4096 { self.title_buffer = title; }

@@ -23,7 +23,7 @@ impl NodeState {
 impl SessionState {
     pub fn resolve_folders(&mut self) {
         for window in &mut self.windows {
-            for tab in window.tabs.iter_mut().chain(&mut window.closed).chain(window.workspaces.iter_mut().flat_map(|w| &mut w.tabs)) {
+            for tab in window.tabs.iter_mut().chain(&mut window.closed).chain(window.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut().chain(&mut w.closed))) {
                 tab.root.resolve_folders();
             }
         }

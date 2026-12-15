@@ -43,22 +43,48 @@ impl MacroStep {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum WaitPattern {
+    Compiled(std::sync::Arc<regex::bytes::Regex>),
+    Validated(String),
+}
+
+impl WaitPattern {
+    pub(crate) fn ready(self) -> regex::bytes::Regex {
+        match self {
+            Self::Compiled(regex) => (*regex).clone(),
+            Self::Validated(pattern) => regex::bytes::Regex::new(&pattern).expect("validated macro pattern"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum Step {
     Action(Action, u64),
     Text(String),
-    Output(regex::bytes::Regex, u64),
+    Output(WaitPattern, u64),
     Prompt(u64),
     Confirm(String),
 }
 
 pub(crate) fn parse_steps(steps: &[MacroStep]) -> Result<Vec<Step>, String> {
+    const MAX_PROGRAMS: usize = 8;
+    let mut programs = std::collections::HashMap::<&str, std::sync::Arc<regex::bytes::Regex>>::new();
     steps.iter().map(|step| {
         let (step, timeout) = match step {
             MacroStep::Simple(step) => (step, 30_000),
             MacroStep::Action { action, timeout } => (action, timeout.unwrap_or(30_000)),
             MacroStep::Output { pattern, timeout } => {
-                let regex = regex::bytes::Regex::new(pattern).map_err(|e| tf("Invalid macro wait pattern: {error}", &[("error", &e.to_string())]))?;
-                return Ok(Step::Output(regex, timeout.unwrap_or(30_000)));
+                let program = if let Some(program) = programs.get(pattern.as_str()) {
+                    WaitPattern::Compiled(program.clone())
+                } else {
+                    let regex = regex::bytes::Regex::new(pattern).map_err(|e| tf("Invalid macro wait pattern: {error}", &[("error", &e.to_string())]))?;
+                    if programs.len() < MAX_PROGRAMS {
+                        let program = std::sync::Arc::new(regex);
+                        programs.insert(pattern, program.clone());
+                        WaitPattern::Compiled(program)
+                    } else { WaitPattern::Validated(pattern.clone()) }
+                };
+                return Ok(Step::Output(program, timeout.unwrap_or(30_000)));
             }
             MacroStep::Prompt { enabled: true, timeout } => return Ok(Step::Prompt(timeout.unwrap_or(30_000))),
             MacroStep::Prompt { enabled: false, .. } => return Err(t("A macro prompt wait requires wait-prompt = true").into()),

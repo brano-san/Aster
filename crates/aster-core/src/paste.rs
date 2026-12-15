@@ -194,7 +194,8 @@ impl App {
             || self.vault_prompt.is_some() || self.ssh_auth_active() || self.ssh_forward_form.is_some() || self.offered_pane().is_some() { return None; }
         let pane = self.focused_pane()?;
         let p = self.panes.get(&pane)?;
-        (!p.read_only && !p.profile.viewer && p.exited.is_none() && !p.disconnected).then_some((pane, p.generation))
+        (!p.read_only && !p.profile.viewer && p.exited.is_none() && !p.disconnected && !p.files_only
+            && (p.profile.ssh.is_none() || self.can_browse(pane))).then_some((pane, p.generation))
     }
 
     pub fn image_paste_failed(&mut self, error: &str) {
@@ -205,6 +206,7 @@ impl App {
         if self.input_blocked(pane) { return; }
         if !self.panes.get(&pane).is_some_and(|p| p.generation == session && p.exited.is_none()) { return; }
         if self.can_browse(pane) { self.upload_paste_image(pane, session, local); }
+        else if self.panes[&pane].profile.ssh.is_some() { self.image_paste_failed(t("SSH file transfer is unavailable")); }
         else { self.insert_image_path(pane, session, &local.to_string_lossy()); }
     }
 

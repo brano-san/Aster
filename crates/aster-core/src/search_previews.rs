@@ -12,13 +12,13 @@ thread_local! { static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell
 
 #[derive(Default)]
 pub(crate) struct Cache {
-    version: Option<(u64, u64, i64)>,
+    version: Option<(aster_vt::buffer_snapshot::BufferVersion, u64, i64)>,
     previous: Option<Arc<Snapshot>>,
 }
 
 struct Snapshot {
     line: LogicalLine,
-    offsets: Vec<usize>,
+    offsets: Vec<(i32, usize)>,
     mask: std::sync::OnceLock<PreviewMask>,
 }
 
@@ -58,60 +58,109 @@ pub(crate) struct PreviewLine {
     hits: Range<usize>,
 }
 
-impl Snapshot {
-    fn new(vt: &Terminal, first: i32, cancelled: &impl Fn() -> bool) -> Option<Self> {
-        let mut text = String::new();
-        let last = vt.read_logical_text(first, &mut text) - 1;
-        if last < first || cancelled() { return None; }
-        let mut offsets = vec![0; (last - first + 1) as usize];
-        let mut valid = true;
-        if last > first {
-            let mut size = 0;
-            vt.buffer_cells(first, last, |cell| {
-                if cell.col == 0 { offsets[cell.line] = size; }
-                if size >= text.len() && cell.line + 1 == offsets.len() { return; }
-                let flags = cell.cell.flags;
-                if !aster_vt::Flags::all().contains(flags) { valid = false; }
-                if flags.intersects(aster_vt::Flags::WIDE_CHAR_SPACER | aster_vt::Flags::LEADING_WIDE_CHAR_SPACER) { return; }
-                size += cell.cell.c.len_utf8();
-                if let Some(marks) = cell.cell.zerowidth() { size += marks.iter().map(|c| c.len_utf8()).sum::<usize>(); }
-            });
-            valid &= size == text.len();
-        }
-        let line = if valid {
-            LogicalLine { first, last, text, cells: Vec::new() }
-        } else {
-            offsets.clear();
-            vt.logical_line_at(first)?
+pub(crate) struct Reader<'a> {
+    source: Source<'a>,
+    version: aster_vt::buffer_snapshot::BufferVersion,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+enum Source<'a> {
+    Live(&'a crate::app::Shared),
+    #[cfg(test)]
+    Local(&'a Terminal),
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(terminal: &'a crate::app::Shared, version: aster_vt::buffer_snapshot::BufferVersion, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self { source: Source::Live(terminal), version, cancelled }
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Terminal) -> T) -> Option<T> {
+        if (self.cancelled)() { return None; }
+        let guard;
+        let vt = match self.source {
+            Source::Live(source) => { guard = source.lock(); &*guard }
+            #[cfg(test)]
+            Source::Local(vt) => vt,
         };
+        (vt.buffer_version() == self.version).then(|| f(vt))
+    }
+
+    fn first(&self, mut row: i32) -> Option<i32> {
+        loop {
+            let from = self.read(|vt| vt.buffer_chunk_start(row, 1, 128))?;
+            if row - from < 128 { return Some(from); }
+            row = from;
+        }
+    }
+
+    fn line(&self, first: i32, mut offsets: Option<&mut Vec<(i32, usize)>>) -> Option<LogicalLine> {
+        let mut text = String::new();
+        let mut next = first;
+        loop {
+            let carry = text.ends_with("<secret>");
+            let map = (next, 0)..(next, usize::from(carry));
+            let page = self.read(|vt| vt.buffer_fragment(self.version, next, 128, map))??;
+            let shared = carry && page.line.cells.first().is_some_and(|cell| cell.private);
+            let skip = if shared { "<secret>".len() } else { 0 };
+            if let Some(ref mut pages) = offsets { pages.push((next, text.len() - skip)); }
+            text.push_str(&page.line.text[skip..]);
+            next = page.line.last + 1;
+            if !page.wraps { return Some(LogicalLine { first, last: next - 1, text, cells: Vec::new() }); }
+        }
+    }
+
+    fn advance(&self, mut at: i32, end: i32, mut pem: PemState, limit: usize) -> Option<Option<PemState>> {
+        for _ in 0..limit {
+            if at >= end { break; }
+            let line = self.line(at, None)?;
+            pem.observe(&line.text);
+            at = line.last + 1;
+        }
+        Some((at >= end).then_some(pem))
+    }
+}
+
+impl Snapshot {
+    fn new(reader: &Reader<'_>, row: i32) -> Option<Self> {
+        let mut offsets = Vec::new();
+        let line = reader.line(reader.first(row)?, Some(&mut offsets))?;
         #[cfg(test)]
-        CAPTURED.set((CAPTURED.get().0 + 1, CAPTURED.get().1 + line.cells.len()));
+        CAPTURED.set((CAPTURED.get().0 + 1, CAPTURED.get().1));
         Some(Self { line, offsets, mask: Default::default() })
     }
 
-    fn cells(&self, vt: &Terminal, hits: &[BufferMatch], cells: &mut Vec<LogicalCell>) -> bool {
-        if self.offsets.is_empty() { return true; }
+    fn cells(&self, reader: &Reader<'_>, hits: &[BufferMatch]) -> Option<Vec<LogicalCell>> {
+        let mut cells = Vec::new();
         let mut remaining = hits;
         while let Some(hit) = remaining.first() {
             let row = hit.line;
             let n = remaining.partition_point(|h| h.line == row);
             let ranges = &remaining[..n];
             remaining = &remaining[n..];
-            let offset = self.offsets[(row - self.line.first) as usize];
-            if !self.line.text.is_char_boundary(offset) { return false; }
-            let mut at = 0;
-            if !crate::secret_mask::mapped_cells(vt, &self.line.text, row, row, offset, |_, col| {
-                while at < ranges.len() && ranges[at].first + 128 <= col { at += 1; }
-                at < ranges.len() && col >= ranges[at].first.saturating_sub(32)
-            }, cells) { return false; }
+            let i = self.offsets.partition_point(|(start, _)| *start <= row) - 1;
+            let (start, base) = self.offsets[i];
+            let first = ranges.iter().map(|h| h.first.saturating_sub(32)).min()?;
+            let end = ranges.iter().map(|h| h.first + 128).max()?;
+            let fragment = reader.read(|vt| vt.buffer_fragment(reader.version, start, (row - start + 1) as usize, (row, first)..(row, end)))??;
+            for mut cell in fragment.line.cells {
+                cell.bytes.start += base;
+                cell.bytes.end += base;
+                cells.push(cell);
+            }
         }
-        true
+        Some(cells)
     }
 }
 
 impl Cache {
+    #[cfg(test)]
     pub(crate) fn capture(&mut self, vt: &Terminal, coordinates: (u64, i64), hits: &[BufferMatch], cancelled: impl Fn() -> bool) -> Option<Vec<PreviewLine>> {
-        let version = (vt.seq(), coordinates.0, coordinates.1);
+        self.pages(Reader { source: Source::Local(vt), version: vt.buffer_version(), cancelled: &cancelled }, coordinates, hits)
+    }
+
+    pub(crate) fn pages(&mut self, reader: Reader<'_>, coordinates: (u64, i64), hits: &[BufferMatch]) -> Option<Vec<PreviewLine>> {
+        let version = (reader.version, coordinates.0, coordinates.1);
         if self.version != Some(version) {
             self.previous = None;
             self.version = Some(version);
@@ -120,25 +169,17 @@ impl Cache {
         let mut start = 0;
         let mut cursor = None;
         let mut state: Option<PemState> = None;
-        let mut gap = String::new();
         while start < hits.len() {
-            if cancelled() { return None; }
+            if (reader.cancelled)() { return None; }
             let row = hits[start].line;
-            let mut source = if let Some(old) = self.previous.as_ref().filter(|s| (s.line.first..=s.line.last).contains(&row)) {
+            let source = if let Some(old) = self.previous.as_ref().filter(|s| (s.line.first..=s.line.last).contains(&row)) {
                 old.clone()
             } else {
-                Arc::new(Snapshot::new(vt, vt.logical_start(row), &cancelled)?)
+                Arc::new(Snapshot::new(&reader, row)?)
             };
             let mut end = start + 1;
             while end < hits.len() && (source.line.first..=source.line.last).contains(&hits[end].line) { end += 1; }
-            let mut cells = Vec::new();
-            if !source.cells(vt, &hits[start..end], &mut cells) {
-                cells.clear();
-                let line = vt.logical_line_at(row)?;
-                #[cfg(test)]
-                CAPTURED.set((CAPTURED.get().0 + 1, CAPTURED.get().1 + line.cells.len()));
-                source = Arc::new(Snapshot { line, offsets: Vec::new(), mask: Default::default() });
-            }
+            let mut cells = source.cells(&reader, &hits[start..end])?;
             #[cfg(test)]
             CAPTURED.set((CAPTURED.get().0, CAPTURED.get().1 + cells.len()));
             if cells.first().zip(cells.last()).is_some_and(|(a, b)| a.row > b.row) {
@@ -146,16 +187,12 @@ impl Cache {
             }
             let line = &source.line;
             if let Some(row) = cursor.filter(|&row| row <= line.first) {
-                if let Some(pem) = &mut state {
-                    let mut at = row;
-                    while at < line.first {
-                        if cancelled() { return None; }
-                        at = vt.read_logical_text(at, &mut gap);
-                        pem.observe(&gap);
-                    }
+                if let Some(pem) = state {
+                    state = reader.advance(row, line.first, pem, usize::MAX)?;
                 }
             } else {
-                state = crate::secret_mask::preview_state(vt, line.first);
+                let (at, inside) = reader.read(|vt| vt.pem_checkpoint(line.first))?;
+                state = reader.advance(at, line.first, PemState::checkpoint(inside), crate::secret_mask::SCAN_LIMIT)?;
             }
             let pem = state.as_mut().map_or_else(|| PemState::unknown().observe(&line.text), |pem| pem.observe(&line.text));
             cursor = Some(line.last + 1);
@@ -173,7 +210,6 @@ pub(crate) fn apply(batch: Vec<PreviewLine>, patterns: &Arc<Patterns>, hits: &mu
     for PreviewLine { source, cells, pem, hits: group } in batch {
         if cancelled() { return None; }
         let line = &source.line;
-        let cells = if source.offsets.is_empty() { &line.cells } else { &cells };
         let rows = &hits[group.clone()];
         let (a, b) = (rows[0].line, rows[rows.len() - 1].line);
         let start = cells.partition_point(|c| c.row < a.min(b));

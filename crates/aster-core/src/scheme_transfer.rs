@@ -17,7 +17,8 @@ pub(crate) struct ImportPreview {
     pub entries: Vec<ImportEntry>,
     errors: Vec<String>,
 }
-use aster_vt::{Palette, Rgb};
+use aster_vt::Palette;
+use crate::scheme_editor::hex;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Deserialize, Serialize)]
@@ -26,10 +27,6 @@ struct SchemeFile {
     source: String,
     #[serde(rename = "color-schemes", default)]
     schemes: Vec<CustomScheme>,
-}
-
-fn hex(c: Rgb) -> String {
-    format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
 }
 
 pub fn from_palette(name: &str, palette: &Palette) -> CustomScheme {
@@ -63,19 +60,22 @@ pub(crate) fn imported_name<'a>(name: &'a str, source: &str) -> &'a str {
     if clean.is_empty() || rest == clean { name } else { clean }
 }
 
-pub(crate) fn parse_scheme_file(file: &str, text: &str) -> Result<Vec<CustomScheme>, String> {
-    if let Ok(mut parsed) = toml::from_str::<SchemeFile>(text) {
+#[cfg(test)]
+fn parse_scheme_file(file: &str, text: &str) -> Result<Vec<CustomScheme>, String> {
+    parse_entries(file, text).map(|entries| entries.into_iter().map(|entry| entry.scheme).collect())
+}
+
+fn parse_entries(file: &str, text: &str) -> Result<Vec<ImportEntry>, String> {
+    if let Ok(parsed) = toml::from_str::<SchemeFile>(text) {
         if !parsed.schemes.is_empty() {
-            if let Some(bad) = parsed.schemes.iter().find(|scheme| {
-                scheme.name.trim().is_empty() || scheme.colors.iter().any(|color| aster_vt::schemes::parse_hex(color).is_none()) || scheme.palette().is_none()
-            }) {
-                return Err(tf("The scheme \u{201c}{name}\u{201d} has invalid colors", &[("name", &bad.name)]));
-            }
             let source = if parsed.source.is_empty() { stem(file) } else { &parsed.source };
-            for scheme in &mut parsed.schemes {
+            return parsed.schemes.into_iter().map(|mut scheme| {
+                let Some(palette) = scheme.palette().filter(|_| !scheme.name.trim().is_empty()) else {
+                    return Err(tf("The scheme \u{201c}{name}\u{201d} has invalid colors", &[("name", &scheme.name)]));
+                };
                 scheme.name = imported_name(&scheme.name, source).to_owned();
-            }
-            return Ok(parsed.schemes);
+                Ok(ImportEntry { scheme, palette, checked: true })
+            }).collect();
         }
     }
     if let Some(palette) = aster_vt::schemes::parse_xresources(text) {
@@ -84,19 +84,25 @@ pub(crate) fn parse_scheme_file(file: &str, text: &str) -> Result<Vec<CustomSche
             field.trim().eq_ignore_ascii_case("source").then_some(value)
         }).unwrap_or_default();
         let name = imported_name(stem(file), source);
-        return Ok(vec![from_palette(if name.is_empty() { "Imported" } else { name }, &palette)]);
+        let scheme = from_palette(if name.is_empty() { "Imported" } else { name }, &palette);
+        return Ok(vec![ImportEntry { scheme, palette, checked: true }]);
     }
     Err(t("Not a recognized color scheme file").to_owned())
 }
 
 #[derive(Default)]
-struct ImportNames {
+pub(crate) struct ImportNames {
     used: std::collections::HashSet<String>,
     next: std::collections::HashMap<String, usize>,
 }
 
 impl ImportNames {
-    fn reserve(&mut self, name: &str) -> String {
+    pub(crate) fn for_settings(app: &App) -> Self {
+        let used = app.scheme_names().into_iter().chain(app.config.color_schemes.iter().map(|s| s.name.clone())).map(|s| s.to_ascii_lowercase()).collect();
+        Self { used, ..Default::default() }
+    }
+
+    pub(crate) fn reserve(&mut self, name: &str) -> String {
         let key = name.to_ascii_lowercase();
         if self.used.insert(key.clone()) { return name.to_owned(); }
         let next = self.next.entry(key).or_insert(2);
@@ -106,13 +112,6 @@ impl ImportNames {
             if self.used.insert(candidate.to_ascii_lowercase()) { return candidate; }
         }
     }
-}
-
-pub(crate) fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
-    if !taken(name) {
-        return name.to_owned();
-    }
-    (2..).map(|n| format!("{name} {n}")).find(|candidate| !taken(candidate)).unwrap_or_else(|| name.to_owned())
 }
 
 pub(crate) fn export_text(schemes: &[CustomScheme]) -> String {
@@ -138,13 +137,11 @@ impl App {
         let mut preview = ImportPreview::default();
         let mut picks = vec![Pick { label: t("Import").into(), value: "import".into(), ..Default::default() }];
         for (file, text) in files {
-            match text.and_then(|text| parse_scheme_file(&file, &text)) {
+            match text.and_then(|text| parse_entries(&file, &text)) {
                 Ok(schemes) => {
-                    for scheme in schemes {
-                        if let Some(palette) = scheme.palette() {
-                            picks.push(Pick { label: scheme.name.clone(), group: file.clone(), value: preview.entries.len().to_string(), ..Default::default() });
-                            preview.entries.push(ImportEntry { scheme, palette, checked: true });
-                        }
+                    for entry in schemes {
+                        picks.push(Pick { label: entry.scheme.name.clone(), group: file.clone(), value: preview.entries.len().to_string(), ..Default::default() });
+                        preview.entries.push(entry);
                     }
                 }
                 Err(error) => preview.errors.push(format!("{}: {error}", stem(&file))),

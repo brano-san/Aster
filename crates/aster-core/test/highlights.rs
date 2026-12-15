@@ -317,3 +317,38 @@ fn rejected_highlight_rules_are_not_navigation_targets() {
     a.run(Action::NextHighlight);
     assert_eq!(a.tab_toast.as_ref().unwrap().text, "No highlight rules are set up");
 }
+
+#[test]
+fn highlight_jump_handles_extended_pattern_comment() {
+    let mut a = app("[[highlights]]\npattern = '(?x)WARN # level'\ncolor = '#ff0000'\n[[highlights]]\npattern = 'ERROR'\ncolor = '#ff0000'");
+    let terminal = a.focused_terminal().unwrap();
+    terminal.lock().resize(aster_vt::Size::new(40, 5));
+    terminal.lock().feed(b"WARN\r\n1\r\n2\r\nERROR\r\n3\r\n4\r\n5\r\n6\r\n");
+    a.run(Action::PreviousHighlight);
+    assert_eq!(terminal.lock().selection_text().as_deref(), Some("ERROR"));
+    a.run(Action::PreviousHighlight);
+    assert_eq!(terminal.lock().selection_text().as_deref(), Some("WARN"));
+    a.run(Action::NextHighlight);
+    assert_eq!(terminal.lock().selection_text().as_deref(), Some("ERROR"));
+}
+
+#[test]
+fn highlight_cache_retained_spans_are_bounded_by_visible_cells() {
+    let (a, _) = crate::support::first_frame();
+    let terminal = a.focused_terminal().unwrap();
+    let mut vt = terminal.lock();
+    let mut cache = Cache::default();
+    let rules = compile(&[rule("x", "#ff0000")]).0;
+    vt.resize(aster_vt::Size::new(120, 40));
+    let mut peak = 0;
+    for offset in 0..40 {
+        vt.feed(format!("\x1b[2J\x1b[{};1H{}", offset+1, "x".repeat(120*(40-offset))).as_bytes());
+        assert_eq!(cache.visible(&mut vt, 1, &rules), visible(&vt, &rules));
+        peak = peak.max(cache.rows.iter().map(|r| r.spans.capacity()).sum::<usize>());
+    }
+    assert!(peak <= 2 * 120 * 40, "{} bytes", peak * std::mem::size_of::<Highlight>());
+    vt.resize(aster_vt::Size::new(20, 4));
+    vt.feed(b"\x1b[2J\x1b[H");
+    cache.visible(&mut vt, 1, &rules);
+    assert!(cache.cells.capacity() <= 2 * 20 * 4);
+}

@@ -488,3 +488,62 @@ fn opening_search_ignores_line_breaks_but_preserves_wrapped_selection() {
     a.open_search();
     assert_eq!(a.search.as_ref().unwrap().query, "abcdefghijkl");
 }
+
+#[test]
+fn over_budget_search_replays_navigation_once() {
+    for older in [true, false] {
+        let (mut a, _) = ready();
+        let term = a.focused_terminal().unwrap();
+        term.lock().feed(b"hit\r\nhit\r\nhit\r\n");
+        a.config.terminal.search_options.regex = true;
+        a.open_search();
+        a.search_paste("h.t");
+        run_search(&mut a);
+        assert_eq!(a.search.as_ref().unwrap().current, Some(3));
+        term.lock().feed(&[b'x'; 80000]);
+        a.search_step(older);
+        assert!(a.search.as_ref().unwrap().pending);
+        run_search(&mut a);
+        assert_eq!(a.search.as_ref().unwrap().current, Some(if older { 2 } else { 1 }));
+    }
+}
+
+#[test]
+fn over_budget_ruler_replays_click_and_cancels_on_query_change() {
+    let (mut a, mut gfx) = ready();
+    let term = a.focused_terminal().unwrap();
+    term.lock().feed(b"hit\r\nhit\r\nhit\r\n");
+    a.config.terminal.search_options.regex = true;
+    a.open_search();
+    a.search_paste("h.t");
+    run_search(&mut a);
+    a.frame(&mut gfx, false);
+    let track = a.search_ruler_rect().unwrap();
+    term.lock().feed(&[b'x'; 80000]);
+    assert!(a.search_ruler_click(track.x + 1.0, track.y));
+    run_search(&mut a);
+    assert_eq!(a.search.as_ref().unwrap().current, Some(1));
+    term.lock().feed(&[b'x'; 80000]);
+    a.search_step(true);
+    a.search_paste("q");
+    run_search(&mut a);
+    assert!(a.pane_search.deferred.is_none());
+    assert_eq!(a.search.as_ref().unwrap().current, None);
+}
+
+#[test]
+fn over_budget_step_preserves_navigation_before_the_next_frame() {
+    let (mut a, _) = ready();
+    let term = a.focused_terminal().unwrap();
+    term.lock().feed(b"hit\r\nhit\r\nhit\r\n");
+    a.config.terminal.search_options.regex = true;
+    a.open_search();
+    a.search_paste("h.t");
+    run_search(&mut a);
+    a.search_step(true);
+    assert_eq!(a.search.as_ref().unwrap().current, Some(2));
+    term.lock().feed(&[b'x'; 80000]);
+    a.search_step(true);
+    run_search(&mut a);
+    assert_eq!(a.search.as_ref().unwrap().current, Some(1));
+}

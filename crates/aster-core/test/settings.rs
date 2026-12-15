@@ -2339,3 +2339,25 @@ fn click_uses_presented_row_mid_scroll_settings() {
     a.settings_click(rect.x + 24.0, rect.y + rect.h / 2.0 - offset.round());
     assert_eq!(a.settings.as_ref().unwrap().selected, item);
 }
+
+#[test]
+fn plain_moves_reuse_measurements_until_notice_changes() {
+    let mut a = app();
+    let mut g = aster_gfx::text::Gfx::new(crate::support::Mono, 1024);
+    a.run(Action::Settings);
+    a.frame(&mut g, false);
+    a.frame(&mut g, false);
+    LIST_WORK.set((0, 0));
+    for _ in 0..50 {
+        for k in [Key::Down, Key::Up] {
+            key(&mut a, k);
+            a.frame(&mut g, false);
+        }
+    }
+    assert_eq!(LIST_WORK.get(), (0, 0));
+    for notice in [Some("detail".into()), None] {
+        a.settings.as_mut().unwrap().notice = notice;
+        a.frame(&mut g, false);
+        assert!(LIST_WORK.replace((0, 0)).0 > 0);
+    }
+}

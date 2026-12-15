@@ -137,8 +137,14 @@ pub(crate) fn vt(o: SearchOptions) -> VtOptions {
     VtOptions { regex: o.regex, case_sensitive: o.case_sensitive, whole_word: o.whole_word }
 }
 
+enum Navigation {
+    Step(bool, Option<usize>),
+    Row(usize),
+}
+
 #[derive(Default)]
 pub(crate) struct PaneSearch {
+    deferred: Option<(u64, Navigation)>,
     pub(crate) due: Option<Instant>,
     pub(crate) matches: Vec<aster_vt::VisibleMatch>,
     pub(crate) ruler: Option<aster_vt::search::SearchRuler>,
@@ -234,6 +240,7 @@ impl App {
             if let Some(p) = self.panes.get(&bar.pane) {
                 p.terminal.lock().clear_search();
             }
+            if let Some((_, snapshot)) = self.panel_motion.search.content.as_mut() { *snapshot = Some(bar); }
             self.dirty = true;
         }
     }
@@ -262,6 +269,7 @@ impl App {
         let id = crate::search_sessions::next_id();
         let cancelled = Arc::new(AtomicBool::new(false));
         let epoch = terminal.lock().history_coordinates().0;
+        self.pane_search.deferred.take_if(|(at, _)| *at != epoch);
         self.pane_search.epoch = Some(epoch);
         let request = Request { id, epoch, archive: self.pane_search.hits.clone(), command: bar.command, query: bar.query.clone(), options: vt(self.config.terminal.search_options), terminal, cancelled: cancelled.clone() };
         self.pane_search.id = id;
@@ -292,15 +300,47 @@ impl App {
             bar.current = self.pane_search.current(status.current);
         }
         bar.missing = !bar.pending && !bar.error && bar.count == 0;
+        if update == Update::Complete {
+            if let Some((_, navigation)) = self.pane_search.deferred.take() {
+                match navigation {
+                    Navigation::Row(row) => self.jump_search_row(row),
+                    Navigation::Step(older, row) => {
+                        if let Some(row) = row { self.jump_search_row(row); }
+                        self.search_step(older);
+                    }
+                }
+            }
+        }
         if let Some(reason) = failure { self.output_notice(&reason); }
         self.dirty = true;
+    }
+
+    fn defer_navigation(&mut self, epoch: u64, navigation: Navigation) {
+        let same = self.pane_search.epoch == Some(epoch);
+        self.rerun_search();
+        if same { self.pane_search.deferred = Some((epoch, navigation)); }
+    }
+
+    fn jump_search_row(&mut self, row: usize) {
+        let Some(bar) = self.search.as_mut() else { return };
+        let Some(pane) = self.panes.get(&bar.pane) else { return };
+        let mut vt = pane.terminal.lock();
+        if self.pane_search.stale(&mut vt) || !vt.search_jump_to_row(row) { return; }
+        self.pane_search.cancel_reveal();
+        bar.current = self.pane_search.current(vt.search_status().and_then(|s| s.current));
+        crate::command_blocks::uncover_match(&mut vt, self.config.terminal.sticky_command);
     }
 
     pub fn search_step(&mut self, older: bool) {
         let Some(bar) = self.search.as_mut() else { return };
         if let Some(p) = self.panes.get(&bar.pane) {
             let mut vt = p.terminal.lock();
-            if self.pane_search.stale(&mut vt) { drop(vt); return self.rerun_search(); }
+            if self.pane_search.stale(&mut vt) {
+                let epoch = vt.history_coordinates().0;
+                let row = self.pane_search.ruler.as_ref().and_then(|r| r.current_row);
+                drop(vt);
+                return self.defer_navigation(epoch, Navigation::Step(older, row));
+            }
             let live = vt.search_status().unwrap_or_default();
             let archived = self.pane_search.archived;
             let total = live.count + archived;
@@ -330,7 +370,10 @@ impl App {
                 vt.search_step(older)
             };
             bar.current = self.pane_search.current(vt.search_status().and_then(|s| s.current));
-            if found { crate::command_blocks::uncover_match(&mut vt, self.config.terminal.sticky_command); }
+            if found {
+                self.pane_search.ruler = vt.search_ruler();
+                crate::command_blocks::uncover_match(&mut vt, self.config.terminal.sticky_command);
+            }
             bar.missing = !found && !bar.pending;
         }
         self.dirty = true;
@@ -432,9 +475,15 @@ impl App {
         let Some(track) = self.search_ruler_rect().filter(|r| r.contains(x, y)) else { return false };
         let Some(pane) = self.search.as_ref().and_then(|bar| self.panes.get(&bar.pane)) else { return false };
         let mut terminal = pane.terminal.lock();
-        if self.pane_search.stale(&mut terminal) { drop(terminal); self.rerun_search(); return true; }
         let Some(row) = ruler_row(track, y, terminal.history() + terminal.size().rows) else { return false };
+        if self.pane_search.stale(&mut terminal) {
+            let epoch = terminal.history_coordinates().0;
+            drop(terminal);
+            self.defer_navigation(epoch, Navigation::Row(row));
+            return true;
+        }
         if !terminal.search_jump_to_row(row) { return false; }
+        self.pane_search.ruler = terminal.search_ruler();
         self.pane_search.cancel_reveal();
         crate::command_blocks::uncover_match(&mut terminal, self.config.terminal.sticky_command);
         self.dirty = true;

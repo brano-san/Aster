@@ -78,11 +78,12 @@ impl App {
             });
         }
         for (&id, pane) in &mut self.panes {
-            if Some(id) == focus && pane.notes.attention { pane.notes.attention = false; self.dirty = true; }
+            if Some(id) == focus && pane.notes.attention { pane.notes.attention = false; self.dirty = true; self.workspace_index.get_mut().dirty = true; }
             if pane.profile.viewer || pane.exited.is_some() {
                 pane.status = Status::default();
                 continue;
             }
+            let seq = pane.status.panel_seq.get();
             let previous = (pane.status.needs_input, pane.status.state);
             let background = !std::mem::take(&mut pane.status.in_active_tab);
             let mut terminal = pane.terminal.lock();
@@ -115,9 +116,10 @@ impl App {
             pane.status.progress_due = terminal.progress_deadline();
             if Some(id) == focus { terminal.acknowledge_done(); }
             pane.status.observe(now, &terminal, Some(id) == focus, background);
-            self.dirty |= previous != (pane.status.needs_input, pane.status.state);
+            let changed = previous != (pane.status.needs_input, pane.status.state);
+            self.dirty |= changed;
+            self.workspace_index.get_mut().dirty |= changed || seq != pane.status.panel_seq.get();
         }
-        self.workspace_index.get_mut().dirty = true;
         self.apply_prompt_observations(observations);
     }
 
