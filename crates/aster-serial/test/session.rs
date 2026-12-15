@@ -23,8 +23,11 @@ fn unavailable_frame_modes_are_reported_before_opening_the_port() {
     }
 }
 
+type Gate = (usize, Sender<()>, Receiver<()>, Option<ErrorKind>);
+
 #[derive(Default)]
 struct State {
+    gate: Option<Gate>,
     to_host: VecDeque<u8>,
     full_reads: bool,
     from_host: Vec<u8>,
@@ -123,7 +126,16 @@ impl Write for TestPort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let buf = {
             let mut state = self.0.lock();
-            if state.probe_retries {
+            if let Some((limit, _, _, _)) = state.gate.as_ref() {
+                if state.from_host.len() < *limit { &buf[..1] } else {
+                    let (_, entered, resume, failure) = state.gate.take().unwrap();
+                    drop(state);
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(WAIT).unwrap();
+                    if let Some(kind) = failure { return Err(kind.into()); }
+                    buf
+                }
+            } else if state.probe_retries {
                 state.write_calls += 1;
                 if !matches!(state.write_calls, 7 | 14) { return Err(ErrorKind::WouldBlock.into()); }
                 &buf[..1]
@@ -485,7 +497,7 @@ fn would_block_limits_read_and_write_retries() {
     let mut writer = device.port();
     let (read, reads, advance_read) = spawn(Box::new(move || read_loop(reader, output, closed, live)));
     let (write, writes, advance_write) = spawn(Box::new(move || {
-        assert_eq!(write_data(&mut *writer, &[3, 4, 5], &alive, &input, &mut VecDeque::new()), Err(0));
+        assert_eq!(write_data(&mut *writer, &[3, 4, 5], &alive, &input, &mut VecDeque::new(), None), Err(0));
     }));
     for delay in [1, 2, 4, 8, 16, 16].into_iter().cycle().take(12) {
         assert_eq!(reads.recv_timeout(WAIT), Ok(Duration::from_millis(delay)));
@@ -520,7 +532,7 @@ fn deferred_bytes_are_packed_between_controls() {
         tx.send(message).unwrap();
     }
     let mut pending = VecDeque::new();
-    write_data(&mut *device.port(), &[0], &alive, &rx, &mut pending).unwrap();
+    write_data(&mut *device.port(), &[0], &alive, &rx, &mut pending, None).unwrap();
     let bytes = pending.capacity() * std::mem::size_of::<Input>() + pending.iter().map(|message| match message {
         Input::Data(data) => data.capacity(),
         _ => 0,
@@ -542,12 +554,103 @@ fn transfer_receipt_follows_port_write_and_reports_failure() {
     let device = Device::default();
     let connection = start(device.port());
     let transfer = aster_proto::transfer_write::Transfer::new(1);
-    let (first, done) = transfer.block();
+    let mut window = aster_proto::transfer_write::WriteWindow::default();
+    let first = window.try_reserve(&transfer, CHUNK + 1).unwrap();
     connection.input.send(Input::Transfer(vec![5; CHUNK + 1], first)).unwrap();
-    done.recv_timeout(WAIT).unwrap().unwrap();
+    window.recv_timeout(WAIT).unwrap().outcome.unwrap();
     assert_eq!(device.lock().from_host.len(), CHUNK + 1);
-    let (next, failed) = transfer.block();
+    let next = window.try_reserve(&transfer, 1).unwrap();
     device.update(|s| s.write_failure = true);
     connection.input.send(Input::Transfer(vec![1], next)).unwrap();
-    assert_eq!(failed.recv_timeout(WAIT).unwrap(), Err(ErrorKind::BrokenPipe));
+    assert_eq!(window.recv_timeout(WAIT).unwrap().outcome, Err(ErrorKind::BrokenPipe));
+}
+
+thread_local! { static PACING: std::cell::OnceCell<Timer> = const { std::cell::OnceCell::new() }; }
+
+pub(super) fn pace(delay: Duration) -> Duration {
+    PACING.with(|state| match state.get() {
+        Some(timer) => { timer.delays.send(delay).unwrap(); timer.tick.recv_timeout(WAIT).unwrap() }
+        None => delay,
+    })
+}
+
+#[test]
+fn cancel_stalled_serial_transfer_before_retry() {
+    for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+        let device = Device::default();
+        let (entered, wait) = bounded(1);
+        let (release, resume) = bounded(1);
+        device.update(|s| s.gate = Some((1, entered, resume, Some(kind))));
+        let conn = start(device.port());
+        let transfer = aster_proto::transfer_write::Transfer::new(1);
+        let mut window = aster_proto::transfer_write::WriteWindow::default();
+        let receipt = window.try_reserve(&transfer, 2).unwrap();
+        conn.input.send(Input::Transfer(vec![1, 2], receipt)).unwrap();
+        wait.recv_timeout(WAIT).unwrap();
+        assert!(window.try_recv().is_err());
+        transfer.cancel();
+        release.send(()).unwrap();
+        assert_eq!(window.recv_timeout(WAIT).unwrap().outcome, Err(ErrorKind::Interrupted));
+        let receipt = window.try_reserve(&aster_proto::transfer_write::Transfer::new(2), 1).unwrap();
+        conn.input.send(Input::Transfer(vec![3], receipt)).unwrap();
+        window.recv_timeout(WAIT).unwrap().outcome.unwrap();
+        assert_eq!(device.lock().from_host, [1, 3]);
+    }
+}
+
+#[test]
+fn slow_serial_receipt_precedes_final_pacing_delay() {
+    let device = Device::default();
+    let mut port = device.port();
+    let (delays, trace) = bounded(1);
+    let (step, tick) = bounded(1);
+    let (_live, alive) = bounded(0);
+    let (tx, rx) = unbounded();
+    let task = thread::spawn(move || {
+        PACING.with(|v| assert!(v.set(Timer { delays, tick }).is_ok()));
+        write_loop(&mut *port, &rx, &alive, unbounded().0, true)
+    });
+    let transfer = aster_proto::transfer_write::Transfer::new(1);
+    let mut window = aster_proto::transfer_write::WriteWindow::default();
+    let receipt = window.try_reserve(&transfer, 1).unwrap();
+    tx.send(Input::Transfer(vec![1], receipt)).unwrap();
+    tx.send(Input::Data(vec![2])).unwrap();
+    assert_eq!(trace.recv_timeout(WAIT).unwrap(), SLOW_BYTE_DELAY);
+    transfer.cancel();
+    assert!(window.try_recv().unwrap().outcome.is_ok());
+    assert_eq!(device.lock().from_host, [1]);
+    tx.send(Input::Close).unwrap();
+    step.send(WAIT).unwrap();
+    assert_eq!(task.join().unwrap(), 0);
+}
+
+#[test]
+fn serial_receipt_waits_for_last_write() {
+    for failure in [None, Some(ErrorKind::BrokenPipe)] {
+        let device = Device::default();
+        let (entered, wait) = bounded(1);
+        let (release, resume) = bounded(1);
+        device.update(|s| s.gate = Some((1, entered, resume, failure)));
+        let conn = start(device.port());
+        let mut window = aster_proto::transfer_write::WriteWindow::default();
+        let receipt = window.try_reserve(&aster_proto::transfer_write::Transfer::new(1), 2).unwrap();
+        conn.input.send(Input::Transfer(vec![1, 2], receipt)).unwrap();
+        wait.recv_timeout(WAIT).unwrap();
+        assert!(matches!(window.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        let queued = aster_proto::transfer_write::Transfer::new(2);
+        let remaining = aster_proto::transfer_write::MAX_BYTES - 2;
+        let ticket = window.try_reserve(&queued, remaining).unwrap();
+        conn.input.send(Input::Transfer(vec![0; remaining], ticket)).unwrap();
+        assert_eq!(window.try_reserve(&queued, 1), Err(std::io::ErrorKind::WouldBlock));
+        queued.cancel();
+        let start = Instant::now();
+        release.send(()).unwrap();
+        let outcome = window.recv_timeout(WAIT).unwrap().outcome;
+        let discarded = window.recv_timeout(WAIT).unwrap();
+        assert_eq!(discarded.id, 2);
+        assert!(discarded.outcome.is_err());
+        window.try_reserve(&aster_proto::transfer_write::Transfer::new(3), aster_proto::transfer_write::MAX_BYTES).unwrap();
+        if let Some(error) = failure { assert_eq!(outcome, Err(error)); }
+        else { assert!(outcome.unwrap() >= start); }
+    }
 }

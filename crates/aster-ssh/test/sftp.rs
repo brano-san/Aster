@@ -639,7 +639,7 @@ async fn preview_capacity_stays_within_the_limit_and_does_not_block_mutations() 
     let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(root)));
     let (send, receive) = crossbeam_channel::unbounded();
     let files = Files::new(SftpSession::new(client).await.unwrap(), send);
-    let reads = ReadClient(files.reads.clone());
+    let reads = ReadClient::new(files.reads.clone());
     let view = || Request::View { remote: "/note".into(), preview: true, target: None };
     let first = reads.submit(1, view()).unwrap();
     files.dispatch_reads();
@@ -1179,7 +1179,7 @@ async fn cancel_after_editing_queued_removes_unclaimed_copy() {
     let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(root)));
     let (send, receive) = crossbeam_channel::unbounded();
     let files = Files::new(SftpSession::new(client).await.unwrap(), send);
-    let reads = ReadClient(files.reads.clone());
+    let reads = ReadClient::new(files.reads.clone());
     reads.require_edit_claims();
     for accept in [false, true] {
         let dir = temp_ssh_dir();
@@ -1192,6 +1192,7 @@ async fn cancel_after_editing_queued_removes_unclaimed_copy() {
             std::fs::write(&local, b"private change").unwrap();
         }
         files.handle(Request::Cancel { id: 8 });
+        assert!(!reads.claim_edit(8, &local));
         assert!(matches!(next_edit_reply(&receive).await, Reply::Failed { id: Some(8), .. }));
         assert!(!reads.claim_edit(8, &local));
         if accept {
@@ -1229,4 +1230,205 @@ async fn two_listings_do_not_sort_on_the_ssh_worker() {
     assert_eq!(ids.len(), 2);
     assert_eq!(on_worker, 0);
     task.abort();
+}
+
+async fn channel_files(fs: Fs, shared: Transfers) -> (Files, crossbeam_channel::Receiver<Reply>) {
+    let (client, server) = tokio::io::duplex(65536);
+    tokio::spawn(russh_sftp::server::run(server, fs));
+    let (tx, rx) = crossbeam_channel::unbounded();
+    (Files::with_slots(SftpSession::new(client).await.unwrap(), tx, shared), rx)
+}
+
+#[tokio::test]
+async fn tree_rollback_cannot_remove_another_channels_confirmed_write() {
+    let root = temp_ssh_dir();
+    let tree = temp_ssh_dir().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("a"), b"a").unwrap();
+    std::fs::write(tree.join("b"), b"b").unwrap();
+    let mut fs = Fs::new(root.clone());
+    let (start, ready) = tokio::sync::oneshot::channel();
+    fs.first_change = Some(start);
+    fs.gate_open = Some("close".into());
+    let shared = transfer_slots();
+    let (first, _) = channel_files(fs, shared.clone()).await;
+    let (second, _) = channel_files(Fs::new(root.clone()), shared).await;
+    let cancel = Arc::new(Notify::new());
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { first.upload(1, &tree, "/", &stop, Collision::Overwrite, false).await });
+    let resume = ready.await.unwrap();
+    let local = temp_ssh_dir().join("a");
+    std::fs::write(&local, b"other").unwrap();
+    for choice in [Collision::Overwrite, Collision::KeepBoth] {
+        let reply = second.upload(2, &local, "/tree", &Notify::new(), choice, false).await.unwrap();
+        assert!(matches!(reply, Reply::UploadCollision { replaceable: false, .. }));
+    }
+    assert!(second.reserve_write("/tree2/a").is_some());
+    assert!(second.reserve_write("/tree/./sub/../a").is_none());
+    cancel.notify_one();
+    resume.send(()).unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert!(!root.join("tree").exists());
+    assert!(second.reserve_write("/tree/a").is_some());
+}
+
+#[tokio::test]
+async fn direct_overwrite_rejects_changed_source_before_truncate() {
+    for changed in [b"grow".as_slice(), b"s"] {
+        let root = temp_ssh_dir();
+        let local = temp_ssh_dir().join("conf");
+        std::fs::write(&local, b"ok").unwrap();
+        std::fs::write(root.join("conf"), b"original").unwrap();
+        std::fs::hard_link(root.join("conf"), root.join("alias")).unwrap();
+        let mut fs = Fs::new(root.clone());
+        fs.publish_fault = Some(PublishFault::DirectoryDenied);
+        let (start, ready) = tokio::sync::oneshot::channel();
+        fs.first_change = Some(start);
+        fs.gate_open = Some("/conf".into());
+        let (files, _) = channel_files(fs, transfer_slots()).await;
+        let change = async {
+            let resume = ready.await.unwrap();
+            std::fs::write(&local, changed).unwrap();
+            resume.send(()).unwrap();
+        };
+        let cancel = Notify::new();
+        let (_, result) = tokio::join!(change, files.upload(1, &local, "/", &cancel, Collision::Overwrite, false));
+        assert!(result.is_err());
+        for path in ["conf", "alias"] { assert_eq!(std::fs::read(root.join(path)).unwrap(), b"original"); }
+        assert_eq!(std::fs::read_dir(local.parent().unwrap()).unwrap().count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn backup_rechecks_permissions_before_rename() {
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"old").unwrap();
+    let mut fs = Fs::new(root.clone());
+    fs.publish_fault = Some(PublishFault::ModeChanged);
+    let (files, _) = channel_files(fs, transfer_slots()).await;
+    let result = crate::sftp_publish::publish(&files.session, "/conf", &Notify::new(), async |file| file.write_all(b"new").await.map_err(|e| e.to_string())).await;
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"old");
+}
+
+#[tokio::test]
+async fn growth_after_exact_chunk_never_reports_complete_progress() {
+    let (files, replies) = channel_files(Fs::new(temp_ssh_dir()), transfer_slots()).await;
+    for len in [CHUNK+1, CHUNK] {
+        let data = vec![1; len];
+        let result = files.copy(2, &mut data.as_slice(), &mut tokio::io::sink(), Some(CHUNK as u64)).await;
+        assert_eq!(result.is_ok(), len == CHUNK);
+        assert_eq!(replies.try_iter().filter(|r| matches!(r, Reply::Progress { done, total, .. } if done == total)).count(), usize::from(len == CHUNK));
+    }
+}
+
+#[tokio::test]
+async fn busy_retry_does_not_replace_another_channels_save() {
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"old").unwrap();
+    let shared = transfer_slots();
+    let (mut writer, _) = channel_files(Fs::new(root.clone()), shared.clone()).await;
+    let (editor, replies) = channel_files(Fs::new(root.clone()), shared).await;
+    editor.handle(Request::Edit { id: 8, remote: "/conf".into(), dir: temp_ssh_dir() });
+    let Reply::Editing { local, .. } = next_edit_reply(&replies).await else { panic!() };
+    let other = temp_ssh_dir().join("conf");
+    std::fs::write(&other, b"new").unwrap();
+    let (ready, paused) = crossbeam_channel::bounded(1);
+    let resume = Arc::new(Semaphore::new(0));
+    writer.hold_copies(ready, resume.clone());
+    let task = tokio::spawn(async move { writer.upload(3, &other, "/", &Notify::new(), Collision::Overwrite, false).await });
+    while paused.try_recv().is_err() { tokio::task::yield_now().await; }
+    std::fs::write(&local, b"local").unwrap();
+    assert!(matches!(next_edit_reply(&replies).await, Reply::SaveFailed { error, .. } if error.contains("upload in progress")));
+    resume.add_permits(1);
+    task.await.unwrap().unwrap();
+    assert!(matches!(next_edit_reply(&replies).await, Reply::SaveFailed { error, .. } if error.contains("target changed")));
+    assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"new");
+    editor.cancel_all();
+}
+
+#[tokio::test]
+async fn lost_edit_consumer_releases_queued_copy_while_session_stays_open() {
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"original").unwrap();
+    let (files, replies) = channel_files(Fs::new(root), transfer_slots()).await;
+    let reads = ReadClient::new(files.reads.clone());
+    reads.require_edit_claims();
+    let owner = reads.clone();
+    files.handle(Request::Edit { id: 8, remote: "/conf".into(), dir: temp_ssh_dir() });
+    let Reply::Editing { local, .. } = next_edit_reply(&replies).await else { panic!() };
+    drop(replies);
+    drop(reads);
+    assert!(local.exists());
+    drop(owner);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !files.running.lock().unwrap().active.is_empty() { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    assert!(!local.exists());
+}
+
+#[tokio::test]
+async fn cancel_before_edit_download_commit_removes_job_directory() {
+    for existing in [false, true] {
+        let root = temp_ssh_dir();
+        std::fs::write(root.join("conf"), b"original").unwrap();
+        let dir = temp_ssh_dir();
+        if existing { std::fs::create_dir(dir.join("8")).unwrap(); }
+        let (mut files, replies) = channel_files(Fs::new(root), transfer_slots()).await;
+        Arc::get_mut(&mut files.gates).unwrap().commit = Some(Default::default());
+        let (ready, resume) = files.gates.commit.as_ref().unwrap();
+        files.handle(Request::Edit { id: 8, remote: "/conf".into(), dir: dir.clone() });
+        ready.notified().await;
+        files.cancel_all();
+        resume.notify_one();
+        assert!(matches!(next_edit_reply(&replies).await, Reply::Failed { .. }));
+        assert_eq!(dir.join("8").exists(), existing);
+    }
+}
+
+#[tokio::test]
+async fn edit_short_source_removes_job_directory() {
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"short").unwrap();
+    let mut fs = Fs::new(root);
+    fs.publish_fault = Some(PublishFault::ShortSource);
+    let (files, replies) = channel_files(fs, transfer_slots()).await;
+    let dir = temp_ssh_dir();
+    files.handle(Request::Edit { id: 8, remote: "/conf".into(), dir: dir.clone() });
+    assert!(matches!(next_edit_reply(&replies).await, Reply::Failed { .. }));
+    assert!(!dir.join("8").exists());
+}
+
+#[tokio::test]
+async fn listing_ignores_saturated_local_file_slots() {
+    let root = temp_ssh_dir();
+    let (files, _) = channel_files(Fs::new(root), transfer_slots()).await;
+    let occupied = Arc::new(Semaphore::new(0));
+    let cancel = Arc::new(Notify::new());
+    let result = crate::file_work::TEST_SLOTS.scope(occupied, tokio::time::timeout(Duration::from_secs(2), files.listing(8, "/", &cancel))).await;
+    println!("ready_before_release={}", usize::from(result.is_ok()));
+    assert!(matches!(result, Ok(Ok(Reply::Listing { .. }))));
+}
+
+#[tokio::test]
+async fn closing_or_rejecting_edit_revokes_before_next_poll() {
+    for close in [false, true] {
+        let root = temp_ssh_dir();
+        std::fs::write(root.join("conf"), b"original").unwrap();
+        let (files, replies) = channel_files(Fs::new(root), transfer_slots()).await;
+        let reads = ReadClient::new(files.reads.clone());
+        reads.require_edit_claims();
+        let dir = temp_ssh_dir();
+        files.handle(Request::Edit { id: 8, remote: "/conf".into(), dir: dir.clone() });
+        let Reply::Editing { local, .. } = next_edit_reply(&replies).await else { panic!() };
+        if close {
+            files.cancel_all();
+        } else {
+            assert!(!reads.reject_edit(8, &dir));
+            assert!(reads.reject_edit(8, &local));
+        }
+        assert!(!reads.claim_edit(8, &local));
+        assert!(matches!(next_edit_reply(&replies).await, Reply::Failed { id: Some(8), .. }));
+        assert!(!dir.join("8").exists());
+    }
 }

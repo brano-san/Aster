@@ -218,30 +218,38 @@ fn write_loop(port: &mut dyn Port, input: &Receiver<Input>, alive: &Receiver<()>
         };
         match message {
             Input::Transfer(bytes, receipt) => {
-                for part in bytes.chunks(if slow { 1 } else { CHUNK }) {
-                    if receipt.cancelled() { break; }
-                    if let Err(code) = write_data(port, part, alive, input, &mut deferred) {
-                        receipt.complete(Err(ErrorKind::BrokenPipe));
-                        return code;
+                let mut interrupted = receipt.cancelled();
+                let mut parts = bytes.chunks(if slow { 1 } else { CHUNK }).peekable();
+                while let Some(part) = parts.next() {
+                    match write_data(port, part, alive, input, &mut deferred, Some(&receipt)) {
+                        Ok(true) => {}
+                        Ok(false) => { interrupted = true; break; }
+                        Err(code) => {
+                            receipt.complete(Err(ErrorKind::BrokenPipe));
+                            return code;
+                        }
                     }
-                    if slow {
+                    if slow && parts.peek().is_some() {
                         if let Err(code) = pause(SLOW_BYTE_DELAY, alive, input, &mut deferred) { return code; }
                     }
                 }
-                if receipt.cancelled() {
+                if interrupted {
                     receipt.complete(Err(ErrorKind::Interrupted));
                 } else {
                     receipt.complete(Ok(()));
+                    if slow && !bytes.is_empty() {
+                        if let Err(code) = pause(SLOW_BYTE_DELAY, alive, input, &mut deferred) { return code; }
+                    }
                 }
             }
             Input::Data(data) if slow => {
                 for byte in data {
-                    if let Err(code) = write_data(port, &[byte], alive, input, &mut deferred) { return code; }
+                    if let Err(code) = write_data(port, &[byte], alive, input, &mut deferred, None) { return code; }
                     if let Err(code) = pause(SLOW_BYTE_DELAY, alive, input, &mut deferred) { return code; }
                 }
             }
             Input::Data(data) => {
-                if let Err(code) = write_data(port, &data, alive, input, &mut deferred) { return code; }
+                if let Err(code) = write_data(port, &data, alive, input, &mut deferred, None) { return code; }
             }
             Input::Break => {
                 if let Err(error) = port.send_break() {
@@ -274,6 +282,8 @@ fn defer(queue: &mut VecDeque<Input>, message: Input) {
 }
 
 fn pause(delay: Duration, alive: &Receiver<()>, input: &Receiver<Input>, deferred: &mut VecDeque<Input>) -> Result<(), u32> {
+    #[cfg(test)]
+    let delay = tests::pace(delay);
     let timer = after(delay);
     loop {
         select! {
@@ -287,9 +297,10 @@ fn pause(delay: Duration, alive: &Receiver<()>, input: &Receiver<Input>, deferre
     }
 }
 
-fn write_data(port: &mut dyn Port, mut data: &[u8], alive: &Receiver<()>, input: &Receiver<Input>, deferred: &mut VecDeque<Input>) -> Result<(), u32> {
+fn write_data(port: &mut dyn Port, mut data: &[u8], alive: &Receiver<()>, input: &Receiver<Input>, deferred: &mut VecDeque<Input>, receipt: Option<&aster_proto::transfer_write::Receipt>) -> Result<bool, u32> {
     let mut retry = Retry::default();
     while !data.is_empty() {
+        if receipt.is_some_and(|r| r.cancelled()) { return Ok(false); }
         match port.write(data) {
             Ok(0) => return Err(1),
             Ok(n) => {
@@ -310,7 +321,7 @@ fn write_data(port: &mut dyn Port, mut data: &[u8], alive: &Receiver<()>, input:
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Default)]

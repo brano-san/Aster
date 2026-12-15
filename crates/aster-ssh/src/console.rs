@@ -19,6 +19,10 @@ pub enum Input {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestIo {
+    pub queued: tokio::sync::Notify,
+    pub closing: tokio::sync::Notify,
+    pub hold_close: std::sync::atomic::AtomicBool,
+    pub hook_queue: std::sync::Mutex<Option<tokio::sync::mpsc::WeakSender<aster_proto::remote_shell::Command>>>,
     pub full: tokio::sync::Notify,
     pub pause: tokio::sync::Notify,
     pub resume: tokio::sync::Notify,
@@ -26,10 +30,60 @@ pub(crate) struct TestIo {
     pub failed: tokio::sync::Notify,
 }
 
+pub(crate) struct Banners {
+    out: std::sync::Weak<Sender<Vec<u8>>>,
+    bytes: usize,
+    messages: usize,
+}
+
+const NOTICE: &str = "\x1b[2m…\x1b[0m\r\n";
+
+impl Banners {
+    pub fn new(out: &std::sync::Arc<Sender<Vec<u8>>>, skip: bool) -> Self {
+        Self { out: std::sync::Arc::downgrade(out), bytes: 64 * 1024 - NOTICE.len(), messages: if skip { 0 } else { 64 } }
+    }
+
+    pub fn show(&mut self, text: &str) {
+        if self.messages == 0 || text.is_empty() { return; }
+        let Some(out) = self.out.upgrade() else { return };
+        if self.messages > 1 {
+            let (data, truncated) = dimmed(text, self.bytes);
+            if !data.is_empty() {
+                self.bytes -= data.len();
+                self.messages -= 1;
+                let _ = out.send(data);
+            }
+            if !truncated { return; }
+        }
+        self.messages = 0;
+        let _ = out.send(NOTICE.as_bytes().to_vec());
+    }
+}
+
+fn dimmed(text: &str, limit: usize) -> (Vec<u8>, bool) {
+    const PREFIX: &str = "\x1b[2m";
+    const END: &str = "\x1b[0m\r\n";
+    let mut output = String::new();
+    for line in text.lines() {
+        if output.len() + PREFIX.len() + END.len() > limit { return (output.into_bytes(), true); }
+        output.push_str(PREFIX);
+        for c in line.chars().filter(|c| !c.is_control()) {
+            if output.len() + c.len_utf8() + END.len() > limit {
+                output.push_str(END);
+                return (output.into_bytes(), true);
+            }
+            output.push(c);
+        }
+        output.push_str(END);
+    }
+    (output.into_bytes(), false)
+}
+
 pub struct Console {
     #[cfg(test)]
     pub(crate) io: std::sync::Arc<TestIo>,
     pub(crate) out: std::sync::Arc<Sender<Vec<u8>>>,
+    pub(crate) stop_shell: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) flow: Option<std::sync::Arc<crate::output::Flow>>,
     pub(crate) input: Option<UnboundedReceiver<Input>>,
     pub size: (u16, u16),
@@ -48,7 +102,7 @@ pub fn crlf(text: &str) -> String {
 
 impl Console {
     pub fn new(out: Sender<Vec<u8>>, input: UnboundedReceiver<Input>, size: (u16, u16)) -> Self {
-        Self { #[cfg(test)] io: Default::default(), out: std::sync::Arc::new(out), flow: None, input: Some(input), size, closed: false, interactive: None, forwards: None, proxy_factory: None, reads: Default::default(), format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
+        Self { #[cfg(test)] io: Default::default(), out: std::sync::Arc::new(out), stop_shell: Default::default(), flow: None, input: Some(input), size, closed: false, interactive: None, forwards: None, proxy_factory: None, reads: Default::default(), format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
     }
 
     pub fn with_error_formatter(mut self, format_error: fn(&str) -> String) -> Self {
@@ -61,26 +115,18 @@ impl Console {
     }
 
     fn service(&self, color: u8, text: &str) {
-        Self::service_to(&self.out, self.format_error, color, text);
-    }
-
-    pub(crate) fn service_to(out: &Sender<Vec<u8>>, format_error: fn(&str) -> String, color: u8, text: &str) {
         let mut output = String::new();
         for line in text.lines() {
             use std::fmt::Write;
             let _ = write!(output, "\x1b[{color}m");
-            if color == 2 {
-                output.extend(line.chars().filter(|c| !c.is_control()));
-            } else {
-                output.extend(format_error(line).chars().filter(|c| !c.is_control()));
-            }
+            output.extend((self.format_error)(line).chars().filter(|c| !c.is_control()));
             output.push_str("\x1b[0m\r\n");
         }
-        let _ = out.send(output.into_bytes());
+        let _ = self.out.send(output.into_bytes());
     }
 
     pub fn note(&self, text: &str) {
-        self.service(2, text);
+        let _ = self.out.send(dimmed(text, usize::MAX).0);
     }
 
     pub fn warn(&self, text: &str) {

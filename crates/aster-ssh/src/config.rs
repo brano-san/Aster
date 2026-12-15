@@ -51,7 +51,7 @@ struct Block {
     options: Vec<(String, String)>,
 }
 
-fn blocks(text: &str, ssh_dir: &Path, home: &Path, read: &dyn Fn(&Path) -> Option<String>, names_only: bool) -> Vec<Block> {
+fn blocks(text: &str, ssh_dir: &Path, home: &Path, read: Reader<'_>, names_only: bool) -> Vec<Block> {
     let mut blocks = vec![Block { scope: Scope::Global, options: Vec::new() }];
     collect(text, ssh_dir, home, read, &mut Includes { names_only, ..Includes::default() }, &mut blocks);
     blocks
@@ -73,32 +73,54 @@ fn alias_index(blocks: &[Block]) -> (Vec<String>, HashMap<&str, usize>) {
 }
 
 pub fn aliases(text: &str, ssh_dir: &Path, home: &Path, read: &dyn Fn(&Path) -> Option<String>) -> Vec<String> {
-    alias_index(&blocks(text, ssh_dir, home, read, true)).0
+    alias_index(&blocks(text, ssh_dir, home, Reader::Callback(read), true)).0
 }
 
 pub fn aliases_file(ssh_dir: &Path, home: &Path) -> std::io::Result<Vec<String>> {
     let text = std::fs::read_to_string(ssh_dir.join("config"))?;
-    Ok(aliases(&text, ssh_dir, home, &include_reader()))
+    Ok(alias_index(&blocks(&text, ssh_dir, home, Reader::Disk, true)).0)
 }
 
-fn read_include(reader: impl Read, remaining: usize) -> std::io::Result<Option<Vec<u8>>> {
-    let mut bytes = Vec::new();
-    reader.take(remaining as u64 + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() <= remaining).then_some(bytes))
+#[derive(Clone, Copy)]
+enum Reader<'a> {
+    Disk,
+    Callback(&'a dyn Fn(&Path) -> Option<String>),
 }
 
-pub(crate) fn include_reader() -> impl Fn(&Path) -> Option<String> {
-    let budget = std::cell::Cell::new(Some(MAX_INCLUDE_BYTES));
-    move |path| {
-        let remaining = budget.get()?;
-        let file = std::fs::File::open(path).ok()?;
-        let Some(bytes) = read_include(file, remaining).ok()? else {
-            budget.set(None);
-            tracing::warn!("SSH include byte limit exceeded at {}", path.display());
-            return None;
-        };
-        budget.set(Some(remaining - bytes.len()));
-        String::from_utf8(bytes).ok()
+impl Includes {
+    fn account(&mut self, length: usize) -> bool {
+        if length > MAX_INCLUDE_BYTES - self.bytes {
+            self.count = MAX_INCLUDES;
+            return false;
+        }
+        self.bytes += length;
+        if self.bytes == MAX_INCLUDE_BYTES { self.count = MAX_INCLUDES; }
+        true
+    }
+
+    fn read_limited(&mut self, reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
+        let mut bytes = Vec::new();
+        let result = reader.take((MAX_INCLUDE_BYTES - self.bytes) as u64 + 1).read_to_end(&mut bytes);
+        let within = self.account(bytes.len());
+        result?;
+        Ok(within.then_some(bytes))
+    }
+
+    fn read(&mut self, path: &Path, reader: Reader<'_>) -> Option<String> {
+        match reader {
+            Reader::Callback(read) => {
+                let text = read(path)?;
+                self.account(text.len()).then_some(text)
+            }
+            Reader::Disk => {
+                let file = std::fs::File::open(path).ok()?;
+                let Some(bytes) = self.read_limited(file).ok()? else {
+                    tracing::warn!("SSH include byte limit exceeded at {}", path.display());
+                    return None;
+                };
+                String::from_utf8(bytes).ok()
+            }
+        }
     }
 }
 
@@ -108,7 +130,7 @@ pub fn parse(
     home: &Path,
     read: &dyn Fn(&Path) -> Option<String>,
 ) -> Vec<HostEntry> {
-    let blocks = blocks(text, ssh_dir, home, read, false);
+    let blocks = blocks(text, ssh_dir, home, Reader::Callback(read), false);
     let (names, index) = alias_index(&blocks);
     let mut entries: Vec<_> = names.into_iter().map(|alias| HostEntry { alias, ..HostEntry::default() }).collect();
     let mut seen = vec![usize::MAX; entries.len()];
@@ -140,6 +162,14 @@ pub fn resolve(
     read: &dyn Fn(&Path) -> Option<String>,
     host: &str,
 ) -> HostEntry {
+    resolve_with(text, ssh_dir, home, Reader::Callback(read), host)
+}
+
+pub(crate) fn resolve_disk(text: &str, ssh_dir: &Path, home: &Path, host: &str) -> HostEntry {
+    resolve_with(text, ssh_dir, home, Reader::Disk, host)
+}
+
+fn resolve_with(text: &str, ssh_dir: &Path, home: &Path, read: Reader<'_>, host: &str) -> HostEntry {
     let mut entry = HostEntry { alias: host.to_owned(), ..HostEntry::default() };
     let mut set_env = false;
     for block in &blocks(text, ssh_dir, home, read, false) {
@@ -167,7 +197,7 @@ fn collect(
     text: &str,
     ssh_dir: &Path,
     home: &Path,
-    read: &dyn Fn(&Path) -> Option<String>,
+    read: Reader<'_>,
     includes: &mut Includes,
     blocks: &mut Vec<Block>,
 ) {
@@ -202,12 +232,7 @@ fn collect(
                         if includes.count >= MAX_INCLUDES { break 'tokens; }
                         includes.count += 1;
                         if includes.active.contains(&path) { continue; }
-                        if let Some(content) = read(&path) {
-                            if content.len() > MAX_INCLUDE_BYTES - includes.bytes {
-                                includes.count = MAX_INCLUDES;
-                                break 'tokens;
-                            }
-                            includes.bytes += content.len();
+                        if let Some(content) = includes.read(&path, read) {
                             includes.active.push(path);
                             collect(&content, ssh_dir, home, read, includes, blocks);
                             includes.active.pop();
@@ -280,6 +305,8 @@ fn include_paths(token: &str, ssh_dir: &Path, home: &Path, limit: usize) -> Vec<
     if !token.contains(['*', '?', '[']) {
         return vec![resolve_path(token, ssh_dir, home)];
     }
+    #[cfg(test)]
+    tests::EXPANSIONS.set(tests::EXPANSIONS.get() + 1);
     let pattern = if Path::new(token).is_absolute() {
         token.to_owned()
     } else {

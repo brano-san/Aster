@@ -4,7 +4,8 @@ use aster_proto::download::Collision;
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::{error::Error as SftpError, fs::File as SftpFile};
 use russh_sftp::protocol::{OpenFlags, StatusCode};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use crate::sftp_writes::{Registry, Writing};
 use std::future::Future;
 use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
@@ -261,6 +262,22 @@ async fn edit_stamp(path: &Path) -> Result<Option<EditStamp>, String> {
     read_edit(path, None).await
 }
 
+async fn upload_snapshot(source: tokio::fs::File, size: u64) -> Result<tokio::fs::File, String> {
+    use tokio::io::AsyncSeekExt;
+    let err = |e: std::io::Error| e.to_string();
+    let mut copy = crate::file_work::run(|| {
+        let path = std::env::temp_dir().join(format!(".aster-upload-{:016x}", getrandom::u64().map_err(|e| std::io::Error::other(e.to_string()))?));
+        let file = std::fs::File::create_new(&path)?;
+        std::fs::remove_file(path)?;
+        Ok::<_, std::io::Error>(tokio::fs::File::from_std(file))
+    }).await?.map_err(err)?;
+    let bytes = tokio::io::copy(&mut source.take(size.saturating_add(1)), &mut copy).await.map_err(err)?;
+    if bytes != size { return Err(if bytes < size { "source file shrank during transfer" } else { "source file grew during transfer" }.into()); }
+    copy.flush().await.map_err(err)?;
+    copy.rewind().await.map_err(err)?;
+    Ok(copy)
+}
+
 async fn snapshot(path: &Path, expected: EditStamp) -> Result<Option<tokio::fs::File>, String> {
     use tokio::io::AsyncSeekExt;
     let name = path.with_file_name(format!(".aster-edit-{:016x}", getrandom::u64().map_err(|e| e.to_string())?));
@@ -365,45 +382,17 @@ pub struct Files {
     slots: Arc<Semaphore>,
     #[cfg(test)]
     gates: Arc<tests::Gates>,
-    writing: Arc<Mutex<HashSet<String>>>,
-}
-
-struct Writing<'a> {
-    paths: &'a Mutex<HashSet<String>>,
-    path: String,
-}
-
-impl Drop for Writing<'_> {
-    fn drop(&mut self) { self.paths.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.path); }
+    writing: Arc<Registry>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Transfers {
     slots: Arc<Semaphore>,
-    writing: Arc<Mutex<HashSet<String>>>,
+    writing: Arc<Registry>,
 }
 
 pub(crate) fn transfer_slots() -> Transfers {
     Transfers { slots: Arc::new(Semaphore::new(8)), writing: Arc::default() }
-}
-
-fn write_key(path: &str) -> String {
-    let mut parts = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." if parts.last().is_some_and(|p| *p != "..") => { parts.pop(); }
-            ".." if path.starts_with('/') => {}
-            _ => parts.push(part),
-        }
-    }
-    let mut key = String::with_capacity(path.len());
-    if path.starts_with('/') { key.push('/'); }
-    for (index, part) in parts.iter().enumerate() {
-        if index != 0 { key.push('/'); }
-        key.push_str(part);
-    }
-    key
 }
 
 impl Files {
@@ -420,10 +409,7 @@ impl Files {
     }
 
     fn reserve_write(&self, path: &str) -> Option<Writing<'_>> {
-        let path = write_key(path);
-        if self.writing.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) {
-            Some(Writing { paths: &self.writing, path })
-        } else { None }
+        self.writing.reserve(path, false).ok()
     }
 
     pub fn handle(&self, request: Request) {
@@ -436,6 +422,7 @@ impl Files {
             let job = Job::Transfer(id);
             if let Some(active) = running.active.get(&job) {
                 active.cancel.notify_one();
+                self.reads.edits.revoke(id);
                 if let Some(key) = active.queued {
                     let (_, queued) = running.waiting.remove(&key).unwrap();
                     running.bytes -= queued.path_bytes();
@@ -527,6 +514,7 @@ impl Files {
     }
 
     pub(super) fn cancel_all(&self) {
+        self.reads.edits.close();
         self.reads.close();
         let mut running = self.running.lock().unwrap_or_else(|error| error.into_inner());
         running.closed = true;
@@ -541,7 +529,7 @@ impl Files {
         let request = cancel.clone();
         #[cfg(test)]
         let gates = self.gates.clone();
-        crate::file_work::cancellable(Some(cancel), move |stop| {
+        crate::file_work::listing(cancel, move |stop| {
             let stale = || reads.navigation_replaced(&request) || cancelled(stop) || cancelled(&request);
             let mut entries = Vec::new();
             let mut bytes = 0;
@@ -588,23 +576,33 @@ impl Files {
                 }
             }
             Request::Mkdir { path } => {
+                let _guard = self.writing.action(path, true)?;
                 s.create_dir(path.clone()).await.map_err(err)?;
+                _guard.changed();
                 Ok(Reply::Changed { dir: parent(path) })
             }
             Request::Remove { path, dir } => {
+                let _guard = self.writing.action(path, *dir)?;
                 if *dir {
                     crate::sftp_tree::remove_with_cancel(s, path, Some(cancel)).await?;
                 } else {
                     s.remove_file(path.clone()).await.map_err(err)?;
                 }
+                _guard.changed();
                 Ok(Reply::Changed { dir: parent(path) })
             }
             Request::Rename { from, to } => {
+                let _from = self.writing.action(from, true)?;
+                let _to = self.writing.action(to, true)?;
                 s.rename(from, to).await.map_err(err)?;
+                _from.changed();
+                _to.changed();
                 Ok(Reply::Changed { dir: parent(from) })
             }
             Request::Chmod { path, mode, recursive } => {
+                let _guard = self.writing.action(path, *recursive)?;
                 crate::sftp_tree::chmod_with_cancel(s, path, *mode, *recursive, Some(cancel)).await?;
+                _guard.changed();
                 Ok(Reply::Changed { dir: parent(path) })
             }
             Request::View { remote, preview, target } => {
@@ -649,24 +647,33 @@ impl Files {
         let destination = if self.session.symlink_metadata(remote).await.map_err(|e| format!("{remote}: {e}"))?.is_symlink() {
             self.session.canonicalize(remote).await.map_err(|e| format!("{remote}: {e}"))?
         } else { remote.to_owned() };
-        let Reply::Downloaded { local, .. } = self.download(id, remote, &dir.join(id.to_string()), cancel, Collision::KeepBoth).await? else {
-            return Err("download failed".into());
+        let mut revision = self.writing.watch(&destination);
+        let claim = self.reads.edits.reserve(id, cancel)?;
+        let folder = dir.join(id.to_string());
+        tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
+        let created = match tokio::fs::create_dir(&folder).await {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(e.to_string()),
         };
-        drop(slot);
-        let prepared = until_cancelled(cancel, async {
-            edit_stamp(&local).await?.ok_or_else(|| format!("{}: file disappeared", local.display()))
-        }).await;
-        let mut observed = match prepared {
-            Ok(stamp) => Some(stamp),
-            Err(error) => {
-                crate::sftp_edits::discard(&local).await;
-                return Err(error);
-            }
-        };
-        if let Err(error) = self.reads.edits.hand_over(&self.replies, id, &local, cancel).await {
-            crate::sftp_edits::discard(&local).await;
-            return Err(error);
-        }
+        let prepare = async {
+            let Reply::Downloaded { local, .. } = self.download(id, remote, &folder, cancel, Collision::KeepBoth).await? else {
+                return Err("download failed".to_owned());
+            };
+            drop(slot);
+            let result = async {
+                let stamp = until_cancelled(cancel, async {
+                    edit_stamp(&local).await?.ok_or_else(|| format!("{}: file disappeared", local.display()))
+                }).await?;
+                claim.hand_over(&self.replies, &local, cancel, Duration::from_secs(30)).await?;
+                Ok::<_, String>(stamp)
+            }.await;
+            if result.is_err() { crate::sftp_edits::discard(&local).await; }
+            Ok((local, result?))
+        }.await;
+        if created && prepare.is_err() { let _ = tokio::fs::remove_dir(&folder).await; }
+        let (local, stamp) = prepare?;
+        let mut observed = Some(stamp);
         let mut last_error = None;
         let mut last_seen = observed;
         let mut watch = EditWatch::default();
@@ -717,7 +724,7 @@ impl Files {
                 }
                 Err(error) => { report_error(&mut last_error, error); continue; }
             };
-            match self.put(source, &destination, cancel).await {
+            match self.save_revision(source, &destination, cancel, Some(&mut revision)).await {
                 Ok(atomic) => {
                     observed = Some(now);
                     retries_left = None;
@@ -734,11 +741,24 @@ impl Files {
         }
     }
 
-    async fn put(&self, mut source: tokio::fs::File, remote: &str, cancel: &Notify) -> Result<bool, SaveError> {
-        let _reservation = self.reserve_write(remote).ok_or_else(|| SaveError { message: format!("{remote}: upload in progress"), risk: SaveRisk::Busy })?;
-        crate::sftp_publish::publish(&self.session, remote, cancel, async |target| {
+    #[cfg(test)]
+    async fn put(&self, source: tokio::fs::File, remote: &str, cancel: &Notify) -> Result<bool, SaveError> {
+        self.save_revision(source, remote, cancel, None).await
+    }
+
+    async fn save_revision(&self, mut source: tokio::fs::File, remote: &str, cancel: &Notify, revision: Option<&mut crate::sftp_writes::Revision<'_>>) -> Result<bool, SaveError> {
+        let reservation = self.reserve_write(remote).ok_or_else(|| SaveError { message: format!("{remote}: upload in progress"), risk: SaveRisk::Busy })?;
+        if revision.as_ref().is_some_and(|r| !r.current()) {
+            return Err(format!("{remote}: target changed during upload").into());
+        }
+        let result = crate::sftp_publish::publish(&self.session, remote, cancel, async |target| {
             tokio::io::copy(&mut source, target).await.map(|_| ()).map_err(|e| format!("{remote}: {e}"))
-        }).await
+        }).await;
+        if result.is_ok() || result.as_ref().is_err_and(|e| e.risk == SaveRisk::Incomplete) {
+            reservation.changed();
+            if let Some(revision) = revision { revision.advance(); }
+        }
+        result
     }
 
     async fn download(&self, id: u64, remote: &str, dir: &Path, cancel: &Arc<Notify>, choice: Collision) -> Result<Reply, String> {
@@ -786,9 +806,10 @@ impl Files {
         for index in 0..NAME_ATTEMPTS {
             if cancelled(cancel) { return Err("cancelled".into()); }
             let remote = join(dir, &numbered_name(&name, index));
-            let Some(reservation) = self.reserve_write(&remote) else {
-                if choice == Collision::KeepBoth { continue; }
-                return Ok(Reply::UploadCollision { id, remote, replaceable: false });
+            let reservation = match self.writing.reserve(&remote, meta.is_dir()) {
+                Ok(guard) => guard,
+                Err(false) if choice == Collision::KeepBoth => continue,
+                Err(_) => return Ok(Reply::UploadCollision { id, remote, replaceable: false }),
             };
             let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
             let opened = if meta.is_dir() {
@@ -808,13 +829,16 @@ impl Files {
                     if !replaceable || choice != Collision::Overwrite {
                         return Ok(Reply::UploadCollision { id, remote: remote.clone(), replaceable });
                     }
-                    let mut source = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
-                    crate::sftp_publish::publish(&self.session, &remote, cancel, async |target| {
+                    let source = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
+                    crate::sftp_publish::publish_from(&self.session, &remote, cancel, source, async |file| upload_snapshot(file, meta.len()).await, async |mut source, target| {
                         self.copy(id, &mut source, target, Some(meta.len())).await
-                    }).await.map_err(|error| error.message)?;
+                    }).await.map_err(|error| {
+                        if error.risk == SaveRisk::Incomplete { reservation.changed(); }
+                        error.message
+                    })?;
                 }
             }
-            drop(reservation);
+            reservation.changed();
             return Ok(Reply::Uploaded { id, remote });
         }
         Err("too many upload name collisions".into())

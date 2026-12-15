@@ -21,7 +21,7 @@ async fn view_body_checks_eof_without_extending_a_full_result() {
 #[test]
 fn navigation_invalidates_the_previous_sort_by_request_identity() {
     let queue = Arc::new(Queue::default());
-    let reads = ReadClient(queue.clone());
+    let reads = ReadClient::new(queue.clone());
     let list = |id| reads.submit(id, Request::List { id, paths: vec!["/".to_owned()] }).unwrap();
     let first = list(1);
     let cancel = queue.state.lock().unwrap().lanes[NAVIGATION].current.as_ref().unwrap().1.clone();
@@ -34,7 +34,7 @@ fn navigation_invalidates_the_previous_sort_by_request_identity() {
 #[test]
 fn pending_documents_keep_order_and_share_path_capacity_with_navigation() {
     let queue = Arc::new(Queue::default());
-    let client = ReadClient(queue.clone());
+    let client = ReadClient::new(queue.clone());
     let open = |remote| Request::View { remote, preview: false, target: Some(5) };
     let oversized = String::with_capacity(MAX_PATH_BYTES + 1);
     assert!(client.submit(0, open(oversized)).is_err());

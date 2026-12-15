@@ -16,8 +16,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p aster -j 2
-      - run: cargo check --release -p aster-sign -p aster-bench -j 2
+      - run: cargo build --release -p aster
+      - run: cargo check --release -p aster-sign -p aster-bench
       - run: cargo test --workspace --exclude aster-platform-linux
       - run: cargo clippy --workspace --exclude aster-platform-linux --all-targets -- -D warnings
       - if: startsWith(github.ref, 'refs/tags/v')
@@ -58,8 +58,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri libxkbcommon-x11-0 fonts-dejavu-core
-      - run: cargo build --release -p aster -j 2
-      - run: cargo check --release -p aster-sign -p aster-bench -j 2
+      - run: cargo build --release -p aster
+      - run: cargo check --release -p aster-sign -p aster-bench
       - run: cargo test --workspace
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"

@@ -64,22 +64,26 @@ pub fn resolve(spec: &str, cx: &Context) -> Destination {
 
 pub fn resolve_file(spec: &str, ssh_dir: &Path, home: &Path, default_term: &str, profile: &SshOptions) -> Destination {
     let config = std::fs::read_to_string(ssh_dir.join("config")).unwrap_or_default();
-    let read = config::include_reader();
-    let context = Context { config: &config, ssh_dir, home, read: &read, default_user: "", default_term };
-    resolve_options(spec, &context, profile)
+    let parts = split(spec);
+    let entry = config::resolve_disk(&config, ssh_dir, home, &parts.1);
+    resolved(parts, entry, ssh_dir, home, "", default_term, profile)
 }
 
 pub fn resolve_options(spec: &str, cx: &Context, profile: &SshOptions) -> Destination {
     let (user, name, port) = split(spec);
     let entry = config::resolve(cx.config, cx.ssh_dir, cx.home, cx.read, &name);
+    resolved((user, name, port), entry, cx.ssh_dir, cx.home, cx.default_user, cx.default_term, profile)
+}
+
+fn resolved((user, name, port): (Option<String>, String, Option<u16>), entry: config::HostEntry, ssh_dir: &Path, home: &Path, default_user: &str, default_term: &str, profile: &SshOptions) -> Destination {
     let host = entry.host_name.map(|h| h.replace("%h", &name)).unwrap_or_else(|| name.clone());
     let mut identity_files: Vec<PathBuf> = match &profile.identity_files {
-        Some(files) => files.iter().map(|f| config::expand_home(f, cx.home)).collect(),
+        Some(files) => files.iter().map(|f| config::expand_home(f, home)).collect(),
         None => entry.identity_files.into_iter().map(PathBuf::from).collect(),
     };
     let explicit_identities = !identity_files.is_empty();
     if !explicit_identities {
-        identity_files = discover_identities(cx.ssh_dir);
+        identity_files = discover_identities(ssh_dir);
     }
     let proxy_jump = entry
         .proxy_jump
@@ -117,14 +121,14 @@ pub fn resolve_options(spec: &str, cx: &Context, profile: &SshOptions) -> Destin
         name,
         host,
         port: profile.port.or(port).or(entry.port).unwrap_or(22),
-        user: profile.user.clone().or(user).or(entry.user).unwrap_or_else(|| cx.default_user.to_owned()),
+        user: profile.user.clone().or(user).or(entry.user).unwrap_or_else(|| default_user.to_owned()),
         identity_files,
         explicit_identities,
         keepalive_ms: profile.keepalive_ms.or(entry.keepalive_ms).unwrap_or(5000),
         keepalive_count: profile.keepalive_count.or(entry.keepalive_count).unwrap_or(10),
         ready_timeout_ms: profile.ready_timeout_ms.or(entry.ready_timeout_ms).unwrap_or(20000),
         skip_banner: profile.skip_banner.or(entry.skip_banner).unwrap_or(false),
-        term: profile.term.clone().or(entry.term).unwrap_or_else(|| if cx.default_term.is_empty() { "xterm-256color" } else { cx.default_term }.to_owned()),
+        term: profile.term.clone().or(entry.term).unwrap_or_else(|| if default_term.is_empty() { "xterm-256color" } else { default_term }.to_owned()),
         send_env: entry.send_env,
         set_env: entry.set_env,
         remember_cwd: profile.remember_cwd.unwrap_or(false),

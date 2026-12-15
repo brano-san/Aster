@@ -39,7 +39,13 @@ fn edit(original: &str, block: Option<&str>) -> Result<(String, String, String),
         pos = next;
     }
     if begin.is_some() { return Err(Error::Incomplete); }
-    let range = range.unwrap_or(original.len()..original.len());
+    let mut range = range.unwrap_or(original.len()..original.len());
+    if block.is_none() && !range.is_empty() && range.end == original.len() && range.start > LIMIT {
+        let newline = if original[..range.start].ends_with("\r\n") { "\r\n" } else { "\n" };
+        if range.start == LIMIT + newline.len() && original.is_char_boundary(LIMIT) && !original[..LIMIT].ends_with('\n') {
+            range.start = LIMIT;
+        }
+    }
     let removed = original[range.clone()].to_owned();
     if removed.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || removed.replace("\r\n", "\n").contains('\r') {
         return Err(Error::Control);
@@ -171,25 +177,32 @@ async fn apply(conn: &Conn, plan: Plan) -> Result<Report, Error> {
 }
 
 pub(super) struct Worker {
-    _owner: tokio::sync::oneshot::Sender<()>,
+    stop: Arc<tokio::sync::Notify>,
     commands: mpsc::Sender<Command>,
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) { self.stop.notify_one(); }
+}
+
 impl Worker {
+    #[cfg(test)]
+    pub fn queue(&self) -> mpsc::WeakSender<Command> { self.commands.downgrade() }
+
     pub fn try_send(&self, command: Command) -> Result<(), mpsc::error::TrySendError<Command>> {
         self.commands.try_send(command)
     }
 }
 
-pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent>) -> Worker {
-    let (owner, mut closed) = tokio::sync::oneshot::channel();
+pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent>, stop: Arc<tokio::sync::Notify>) -> Worker {
+    let closed = stop.clone();
     let (send, mut receive) = mpsc::channel(4);
     tokio::spawn(async move {
         let mut pending: Option<Plan> = None;
         loop {
             let command = tokio::select! {
                 biased;
-                _ = &mut closed => break,
+                _ = closed.notified() => break,
                 command = receive.recv() => match command { Some(command) => command, None => break },
             };
             let result = match command {
@@ -197,16 +210,17 @@ pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent
                     pending = None;
                     tokio::select! {
                         biased;
-                        _ = &mut closed => break,
+                        _ = closed.notified() => break,
                         result = preview(&conn, install) => result.map(|(plan, report)| { pending = plan; report }),
                     }
                 }
                 Command::SessionInfo => tokio::select! {
                     biased;
-                    _ = &mut closed => break,
+                    _ = closed.notified() => break,
                     result = execute(&conn, SESSION_INFO, &[], 65536) => result.map(|out| Report::SessionInfo(String::from_utf8_lossy(&out).into_owned())),
                 },
                 Command::Apply(token) => match pending.take().filter(|p| p.token == token) {
+                    Some(_) if crate::sftp::cancelled(&closed) => break,
                     Some(plan) => apply(&conn, plan).await,
                     None => Err(Error::Expired),
                 },
@@ -214,7 +228,7 @@ pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent
             if events.send(SshEvent::RemoteShell(result.unwrap_or_else(Report::Error))).is_err() { break; }
         }
     });
-    Worker { _owner: owner, commands: send }
+    Worker { stop, commands: send }
 }
 
 #[cfg(test)]

@@ -25,7 +25,16 @@ async fn execute<T: Send + 'static>(permit: tokio::sync::OwnedSemaphorePermit, w
 }
 
 pub(crate) async fn cancellable<T: Send + 'static>(cancel: Option<&Notify>, work: impl FnOnce(&Notify) -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    let acquire = async { slots().acquire_owned().await.map_err(|e| e.to_string()) };
+    with_slots(slots(), cancel, work).await
+}
+
+pub(crate) async fn listing<T: Send + 'static>(cancel: &Notify, work: impl FnOnce(&Notify) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    static LISTINGS: std::sync::LazyLock<Arc<Semaphore>> = std::sync::LazyLock::new(|| Arc::new(Semaphore::new(2)));
+    with_slots(LISTINGS.clone(), Some(cancel), work).await
+}
+
+async fn with_slots<T: Send + 'static>(pool: Arc<Semaphore>, cancel: Option<&Notify>, work: impl FnOnce(&Notify) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let acquire = async { pool.acquire_owned().await.map_err(|e| e.to_string()) };
     let permit = match cancel {
         Some(cancel) => crate::sftp::until_cancelled(cancel, acquire).await?,
         None => acquire.await?,

@@ -15,8 +15,12 @@ const CHUNK: usize = 16 * 1024;
 const QUEUE_BLOCKS: usize = 64;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferMode { Data, Processed, Raw }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
+    Write(TransferMode, Vec<u8>, aster_proto::transfer_write::Receipt),
     Data(Vec<u8>),
     Processed(Vec<u8>),
     Raw(Vec<u8>),
@@ -242,11 +246,11 @@ fn read_loop(stream: &mut TcpStream, shared: &Shared, wire: &Sender<Vec<u8>>) ->
     }
 }
 
-fn write_loop(stream: &mut &TcpStream, shared: &Shared, input: &Receiver<Input>, wire: &Receiver<Vec<u8>>, alive: &Receiver<()>) -> Option<u32> {
+fn write_loop<W: Write>(stream: &mut W, shared: &Shared, input: &Receiver<Input>, wire: &Receiver<Vec<u8>>, alive: &Receiver<()>) -> Option<u32> {
     let mut echo = InputProcessor::new(InputMode::LocalEcho);
     let mut enter = NewlineConverter::new(Newlines::CrLf);
     let telnet = shared.protocol == Protocol::Telnet;
-    let send = |stream: &mut &TcpStream, bytes: &[u8]| {
+    let send = |stream: &mut W, bytes: &[u8]| {
         let sent = stream.write_all(bytes).and_then(|()| stream.flush());
         if let Err(error) = &sent {
             shared.print(format!("\r\nConnection lost: {error}\r\n"));
@@ -256,40 +260,6 @@ fn write_loop(stream: &mut &TcpStream, shared: &Shared, input: &Receiver<Input>,
     loop {
         select! {
             recv(input) -> message => match message {
-                Ok(message @ (Input::Data(_) | Input::Processed(_))) => {
-                    let (keys, prepared) = match message {
-                        Input::Data(bytes) => (bytes, false),
-                        Input::Processed(bytes) => (bytes, true),
-                        _ => unreachable!(),
-                    };
-                    if shared.echo && !shared.remote_echo.load(Ordering::SeqCst) {
-                        let shown = echo.echo_only(&keys);
-                        if !shown.is_empty() && !shared.enqueue(&shared.output, shown) { return None; }
-                    }
-                    let mut bytes = if prepared { keys } else { enter.convert_owned(keys) };
-                    if telnet {
-                        bytes = Telnet::escape_owned(bytes);
-                    }
-                    if !send(stream, &bytes) {
-                        return Some(1);
-                    }
-                }
-                Ok(Input::Transfer(bytes, receipt)) => {
-                    if receipt.cancelled() {
-                        receipt.complete(Err(ErrorKind::Interrupted));
-                        continue;
-                    }
-                    let bytes = if telnet { Telnet::escape_owned(bytes) } else { bytes };
-                    let ok = send(stream, &bytes);
-                    receipt.complete(if ok { Ok(()) } else { Err(ErrorKind::BrokenPipe) });
-                    if !ok { return Some(1); }
-                }
-                Ok(Input::Raw(bytes)) => {
-                    let bytes = if telnet { Telnet::escape_owned(bytes) } else { bytes };
-                    if !send(stream, &bytes) {
-                        return Some(1);
-                    }
-                }
                 Ok(Input::Resize(cols, rows)) => {
                     let packet = shared.telnet.lock().ok().and_then(|mut t| t.resize(cols, rows));
                     if let Some(packet) = packet.filter(|_| telnet) {
@@ -299,6 +269,34 @@ fn write_loop(stream: &mut &TcpStream, shared: &Shared, input: &Receiver<Input>,
                     }
                 }
                 Ok(Input::Close) | Err(_) => return Some(0),
+                Ok(message) => {
+                    let (mode, keys, receipt) = match message {
+                        Input::Data(bytes) => (TransferMode::Data, bytes, None),
+                        Input::Processed(bytes) => (TransferMode::Processed, bytes, None),
+                        Input::Raw(bytes) => (TransferMode::Raw, bytes, None),
+                        Input::Transfer(bytes, receipt) => (TransferMode::Raw, bytes, Some(receipt)),
+                        Input::Write(mode, bytes, receipt) => (mode, bytes, Some(receipt)),
+                        Input::Resize(..) | Input::Close => unreachable!(),
+                    };
+                    if receipt.as_ref().is_some_and(|r| r.cancelled()) {
+                        receipt.unwrap().complete(Err(ErrorKind::Interrupted));
+                        continue;
+                    }
+                    if mode != TransferMode::Raw && shared.echo && !shared.remote_echo.load(Ordering::SeqCst) {
+                        let shown = echo.echo_only(&keys);
+                        if !shown.is_empty() && !shared.enqueue(&shared.output, shown) { return None; }
+                    }
+                    let mut bytes = if mode == TransferMode::Data { enter.convert_owned(keys) } else {
+                        if !keys.is_empty() { enter = NewlineConverter::new(Newlines::CrLf); }
+                        keys
+                    };
+                    if telnet { bytes = Telnet::escape_owned(bytes); }
+                    let ok = send(stream, &bytes);
+                    if let Some(receipt) = receipt {
+                        receipt.complete(if ok { Ok(()) } else { Err(ErrorKind::BrokenPipe) });
+                    }
+                    if !ok { return Some(1); }
+                }
             },
             recv(wire) -> reply => match reply {
                 Ok(reply) => {

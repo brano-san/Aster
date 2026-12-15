@@ -90,3 +90,19 @@ fn hook_apply_large() {
         assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
     }
 }
+
+#[test]
+fn legacy_hook_without_final_newline_can_be_removed() {
+    let (_, block) = hook("bash").unwrap();
+    for sep in ["\n", "\r\n"] {
+        let prefix = format!("head{sep}");
+        let before = prefix.clone() + &"x".repeat(LIMIT - prefix.len());
+        let installed = format!("{sep}{}", block.replace('\n', sep));
+        let (after, removed, added) = edit(&(before.clone() + &installed), None).unwrap();
+        assert!(after == before);
+        assert_eq!(removed, installed);
+        assert!(added.is_empty());
+        assert!(matches!(edit(&before, Some(&block)), Err(Error::Limit)));
+        assert!(matches!(edit(&(before + "x" + &installed), None), Err(Error::Limit)));
+    }
+}

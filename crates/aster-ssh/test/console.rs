@@ -95,3 +95,19 @@ fn cancelling_a_hidden_answer_in_one_block_never_echoes_it() {
     assert_eq!(block(c.ask("? ", false)), None);
     assert_eq!(shown(&out), "? ^C\r\n");
 }
+
+#[test]
+fn banner_truncation_closes_the_line_between_characters() {
+    let (console, output, _) = console();
+    let mut banners = Banners::new(&console.out, false);
+    banners.show("");
+    banners.show(&"🌱".repeat(20000));
+    banners.show("late");
+    let line = String::from_utf8(output.try_recv().unwrap()).unwrap();
+    assert!(line.starts_with("\x1b[2m🌱") && line.ends_with("🌱\x1b[0m\r\n"));
+    assert!(line.len() + NOTICE.len() <= 65536);
+    assert_eq!(output.try_recv().unwrap(), NOTICE.as_bytes());
+    assert!(output.is_empty());
+    drop(console);
+    assert!(output.recv().is_err());
+}

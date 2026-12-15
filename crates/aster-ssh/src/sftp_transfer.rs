@@ -27,7 +27,9 @@ impl Reporter {
 }
 
 impl Progress for Reporter {
-    fn advance(&mut self, done: u64, total: u64) { self.update(Instant::now(), done, total); }
+    fn advance(&mut self, done: u64, total: u64) {
+        if total == 0 || done < total { self.update(Instant::now(), done, total); }
+    }
 
     fn finish(&mut self, done: u64) {
         let _ = self.replies.send(Reply::Progress { id: self.id, done, total: done });

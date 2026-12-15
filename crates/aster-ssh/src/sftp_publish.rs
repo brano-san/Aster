@@ -39,7 +39,7 @@ fn ensure_writable(remote: &str, attrs: &FileAttributes) -> Result<(), String> {
 }
 
 fn check_target(remote: &str, old: Option<&FileAttributes>, current: Option<&FileAttributes>) -> Result<(), String> {
-    let stamp = |attrs: &FileAttributes| (attrs.uid, attrs.size, attrs.mtime);
+    let stamp = |attrs: &FileAttributes| (attrs.uid, attrs.size, attrs.mtime, attrs.permissions);
     if old.map(stamp) != current.map(stamp) { return Err(format!("{remote}: target changed during upload")); }
     Ok(())
 }
@@ -70,7 +70,9 @@ async fn install(session: &SftpSession, cancel: &tokio::sync::Notify, temp: &str
         if metadata(session, &candidate).await?.is_none() { break candidate; }
     };
     if cancelled(cancel) { return Err("cancelled".into()); }
-    check_target(remote, original, metadata(session, remote).await?.as_ref())?;
+    let current = metadata(session, remote).await?;
+    check_target(remote, original, current.as_ref())?;
+    if let Some(attrs) = current.as_ref() { ensure_writable(remote, attrs)?; }
     if cancelled(cancel) { return Err("cancelled".into()); }
     session.rename(remote, &backup).await.map_err(|e| format!("{remote} -> {backup}: {e}"))?;
     if let Err(e) = session.rename(temp, remote).await {
@@ -91,7 +93,8 @@ async fn write_and_close(mut file: File, path: &str, cancel: Option<&tokio::sync
     written.and(file.shutdown().await.map_err(|e| format!("{path}: {e}")))
 }
 
-async fn in_place(session: &SftpSession, remote: &str, expected: Option<&FileAttributes>, cancel: &tokio::sync::Notify, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, SaveError> {
+async fn in_place<T>(session: &SftpSession, remote: &str, expected: Option<&FileAttributes>, cancel: &tokio::sync::Notify, source: T, prepare: impl AsyncFnOnce(T) -> Result<T, String>, write: impl AsyncFnOnce(T, &mut File) -> Result<(), String>) -> Result<bool, SaveError> {
+    let source = crate::sftp::until_cancelled(cancel, prepare(source)).await?;
     let original = metadata(session, remote).await?;
     check_target(remote, expected, original.as_ref())?;
     if cancelled(cancel) { return Err("cancelled".to_owned().into()); }
@@ -102,7 +105,7 @@ async fn in_place(session: &SftpSession, remote: &str, expected: Option<&FileAtt
         }
         None => session.open_with_flags(remote, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE).await,
     }.map_err(|e| format!("{remote}: {e}"))?;
-    write_and_close(file, remote, None, write).await.map_err(|error| SaveError {
+    write_and_close(file, remote, None, async |target| write(source, target).await).await.map_err(|error| SaveError {
         message: format!("The remote file may be incomplete: {error}"), risk: SaveRisk::Incomplete,
     })?;
     tracing::warn!("saved {remote} in place without atomic replacement");
@@ -110,6 +113,10 @@ async fn in_place(session: &SftpSession, remote: &str, expected: Option<&FileAtt
 }
 
 pub(super) async fn publish(session: &SftpSession, remote: &str, cancel: &tokio::sync::Notify, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, SaveError> {
+    publish_from(session, remote, cancel, (), async |()| Ok(()), async |(), target| write(target).await).await
+}
+
+pub(super) async fn publish_from<T>(session: &SftpSession, remote: &str, cancel: &tokio::sync::Notify, source: T, prepare: impl AsyncFnOnce(T) -> Result<T, String>, write: impl AsyncFnOnce(T, &mut File) -> Result<(), String>) -> Result<bool, SaveError> {
     let old = metadata(session, remote).await?;
     if let Some(attrs) = &old { ensure_writable(remote, attrs)?; }
     let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
@@ -123,7 +130,7 @@ pub(super) async fn publish(session: &SftpSession, remote: &str, cancel: &tokio:
         attrs.permissions = Some(if old.is_some() { 0o600 } else { 0o666 });
         match session.open_with_flags_and_attributes(&path, flags, attrs).await {
             Ok(file) => break (path, file),
-            Err(Error::Status(s)) if s.status_code == StatusCode::PermissionDenied => return in_place(session, remote, old.as_ref(), cancel, write).await,
+            Err(Error::Status(s)) if s.status_code == StatusCode::PermissionDenied => return in_place(session, remote, old.as_ref(), cancel, source, prepare, write).await,
             Err(e) => {
                 if metadata(session, &path).await?.is_none() { return Err(format!("{path}: {e}").into()); }
             }
@@ -136,10 +143,10 @@ pub(super) async fn publish(session: &SftpSession, remote: &str, cancel: &tokio:
             if created.and_then(|attrs| attrs.uid).is_some_and(|uid| uid != owner) {
                 let mut file = file;
                 file.shutdown().await.map_err(|e| format!("{temp}: {e}"))?;
-                return in_place(session, remote, old.as_ref(), cancel, write).await;
+                return in_place(session, remote, old.as_ref(), cancel, source, prepare, write).await;
             }
         }
-        write_and_close(file, &temp, Some(cancel), write).await?;
+        write_and_close(file, &temp, Some(cancel), async |target| write(source, target).await).await?;
         let atomic = install(session, cancel, &temp, remote, old.as_ref()).await?;
         installed = true;
         Ok(atomic)

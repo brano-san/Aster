@@ -125,10 +125,26 @@ pub(crate) struct Queue {
     pub wake: Notify,
 }
 
-#[derive(Clone)]
-pub struct ReadClient(pub(crate) Arc<Queue>);
+pub struct ReadClient(pub(crate) Arc<Queue>, Arc<Owner>);
+
+impl Clone for ReadClient {
+    fn clone(&self) -> Self { Self(self.0.clone(), self.1.clone()) }
+}
+
+struct Owner(std::sync::Weak<Queue>);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0.upgrade() { queue.edits.close(); }
+    }
+}
 
 impl ReadClient {
+    pub(crate) fn new(queue: Arc<Queue>) -> Self {
+        let owner = Arc::new(Owner(Arc::downgrade(&queue)));
+        Self(queue, owner)
+    }
+
     pub fn submit(&self, id: u64, request: Request) -> Result<Receiver<ReadReply>, Request> {
         let Some(index) = lane(&request) else { return Err(request) };
         let (sender, receiver) = bounded(1);

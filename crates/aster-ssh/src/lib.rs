@@ -14,6 +14,7 @@ pub mod sftp;
 mod sftp_reads;
 mod sftp_edits;
 mod sftp_publish;
+mod sftp_writes;
 mod sftp_transfer;
 pub mod download_target;
 pub mod sftp_tree;

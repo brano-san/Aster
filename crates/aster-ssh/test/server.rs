@@ -17,6 +17,14 @@ pub const CLIENT_PUB: &str = include_str!("keys/client.pub");
 
 #[derive(Clone, Default)]
 pub struct Seen {
+    pub banner: Arc<std::sync::Mutex<Option<String>>>,
+    pub hold_login: Arc<std::sync::atomic::AtomicBool>,
+    pub login_ready: Arc<tokio::sync::Notify>,
+    pub login_resume: Arc<tokio::sync::Notify>,
+    pub shell_wait: Arc<std::sync::atomic::AtomicBool>,
+    pub shell_started: Arc<tokio::sync::Notify>,
+    pub shell_resume: Arc<tokio::sync::Notify>,
+    pub applied: Arc<AtomicUsize>,
     pub logins: Arc<AtomicUsize>,
     pub refuse_next: Arc<std::sync::atomic::AtomicBool>,
     pub bulk: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<Channel<Msg>>>>>,
@@ -50,6 +58,10 @@ impl Drop for Server {
 impl server::Handler for Server {
     type Error = russh::Error;
 
+    async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
+        Ok(self.seen.banner.lock().unwrap().take())
+    }
+
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         let correct = user == "ann" && password == "secret";
         if correct { self.seen.logins.fetch_add(1, Ordering::SeqCst); }
@@ -75,7 +87,13 @@ impl server::Handler for Server {
                 Auth::Partial { name: "Verification".into(), instructions: "Enter the verification code.".into(),
                     prompts: vec![(Cow::Borrowed("Code"), false)].into() }
             }
-            (1, Some([code])) if code.as_ref() == b"123456" => Auth::Accept,
+            (1, Some([code])) if code.as_ref() == b"123456" => {
+                if self.seen.hold_login.load(Ordering::SeqCst) {
+                    self.seen.login_ready.notify_one();
+                    self.seen.login_resume.notified().await;
+                }
+                Auth::Accept
+            }
             _ => Auth::reject(),
         })
     }
@@ -194,6 +212,18 @@ impl server::Handler for Server {
     }
 
     async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        if self.seen.shell_wait.load(Ordering::SeqCst) {
+            self.seen.shell_started.notify_one();
+            self.seen.shell_resume.notified().await;
+            if self.seen.refuse_shell.load(Ordering::SeqCst) {
+                session.channel_failure(channel)?;
+            } else {
+                session.data(channel, &b"Only SFTP connections are allowed.\n"[..])?;
+                session.exit_status_request(channel, 1)?;
+                session.close(channel)?;
+            }
+            return Ok(());
+        }
         if self.seen.refuse_shell.load(Ordering::Relaxed) {
             session.channel_success(channel)?;
             session.data(channel, &b"Welcome\r\n"[..])?;
@@ -209,6 +239,14 @@ impl server::Handler for Server {
 
     async fn exec_request(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
+        if data == b"echo $SHELL" || data.starts_with(b"sh -c 'cd ") || data.starts_with(b"sh -c 'set -eu") {
+            if data == b"echo $SHELL" { session.data(channel, &b"/bin/bash\n"[..])?; }
+            else if data.starts_with(b"sh -c 'cd ") { session.data(channel, &b"0"[..])?; }
+            else { self.seen.applied.fetch_add(1, Ordering::SeqCst); }
+            session.exit_status_request(channel, 0)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         if data == b"sh -c 'uname -a; uptime; free -h 2>/dev/null; df -h . 2>/dev/null; exit 0'" {
             if let Some(ready) = self.seen.hold_info.lock().unwrap().take() {
                 let _ = ready.send(());
@@ -410,17 +448,18 @@ pub struct Fs {
     files: HashMap<String, std::fs::File>,
     next: u64,
     pub publish_fault: Option<PublishFault>,
+    pub gate_open: Option<String>,
     pub first_change: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>,
     pub cancel_open: Option<(bool, Arc<tokio::sync::Notify>)>,
     pub fail_writes: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PublishFault { ShortSource, Overwrite, Install, Write, DirectoryDenied, ReadOnly, ForeignOwner, Cleanup, Restore, NewMode }
+pub enum PublishFault { ModeChanged, ShortSource, Overwrite, Install, Write, DirectoryDenied, ReadOnly, ForeignOwner, Cleanup, Restore, NewMode }
 
 impl Fs {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, publish_fault: None, first_change: None, cancel_open: None, fail_writes: None }
+        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, publish_fault: None, gate_open: None, first_change: None, cancel_open: None, fail_writes: None }
     }
 
     async fn changed(&mut self) {
@@ -531,6 +570,7 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn open(&mut self, id: u32, filename: String, pflags: russh_sftp::protocol::OpenFlags, _a: russh_sftp::protocol::FileAttributes) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+        if self.gate_open.as_deref() == Some(&filename) { self.changed().await; }
         if let Some((direct, cancel)) = &self.cancel_open {
             let replacing = pflags.contains(russh_sftp::protocol::OpenFlags::TRUNCATE);
             if (*direct && replacing) || (!direct && filename.contains(".aster-upload-")) {
@@ -577,6 +617,7 @@ impl russh_sftp::server::Handler for Fs {
     async fn close(&mut self, id: u32, handle: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
         self.files.remove(&handle);
         self.dirs.remove(&handle);
+        if self.gate_open.as_deref() == Some("close") { self.changed().await; }
         Ok(status(id))
     }
 
@@ -591,6 +632,7 @@ impl russh_sftp::server::Handler for Fs {
                 _ => {}
             }
         }
+        if path == "/conf" && self.publish_fault == Some(PublishFault::ModeChanged) { attrs.permissions = Some(0o100644); }
         if path == "/conf" && self.publish_fault == Some(PublishFault::ReadOnly) { attrs.permissions = Some(0o100444); }
         if self.publish_fault == Some(PublishFault::ForeignOwner) {
             attrs.uid = Some(if path == "/conf" { 1050 } else { 1000 });
@@ -621,6 +663,9 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn rename(&mut self, id: u32, oldpath: String, newpath: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        if self.publish_fault == Some(PublishFault::ModeChanged) {
+            self.publish_fault = Some(PublishFault::ReadOnly);
+        }
         if self.publish_fault.is_some() && self.local(&newpath)?.exists() { return Err(Self::Error::Failure); }
         if self.publish_fault == Some(PublishFault::Restore) && oldpath.contains(".aster-backup-") { return Err(Self::Error::Failure); }
         if matches!(self.publish_fault, Some(PublishFault::Install | PublishFault::Restore)) && oldpath.contains(".aster-upload-") { return Err(Self::Error::Failure); }

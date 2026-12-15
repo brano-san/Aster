@@ -218,14 +218,15 @@ fn resize_between_naws_negotiation_and_publication_sends_only_current_size() {
 fn transfer_receipt_follows_telnet_write_and_skips_cancelled_data() {
     let (connection, mut peer) = serve(Protocol::Telnet);
     let transfer = aster_proto::transfer_write::Transfer::new(1);
-    let (first, failed) = transfer.block();
+    let mut window = aster_proto::transfer_write::WriteWindow::default();
+    let first = window.try_reserve(&transfer, 1).unwrap();
     transfer.cancel();
     connection.input.send(Input::Transfer(vec![1], first)).unwrap();
-    let (next, written) = aster_proto::transfer_write::Transfer::new(2).block();
+    let next = window.try_reserve(&aster_proto::transfer_write::Transfer::new(2), 2).unwrap();
     let start = Instant::now();
     connection.input.send(Input::Transfer(vec![10, 255], next)).unwrap();
-    assert_eq!(failed.recv_timeout(WAIT).unwrap(), Err(ErrorKind::Interrupted));
-    assert!(written.recv_timeout(WAIT).unwrap().unwrap() >= start);
+    assert_eq!(window.recv_timeout(WAIT).unwrap().outcome, Err(ErrorKind::Interrupted));
+    assert!(window.recv_timeout(WAIT).unwrap().outcome.unwrap() >= start);
     assert_eq!(read_exact(&mut peer, 3), [10, 255, 255]);
 }
 
@@ -248,5 +249,107 @@ fn processed_input_reaches_wire_once() {
         expected.extend_from_slice(b"end\nkey\r\n");
         assert_eq!(read_exact(&mut peer, expected.len()), expected);
         output_until(&connection, b"end");
+    }
+}
+
+#[test]
+fn processed_bytes_break_pending_crlf_pair() {
+    for protocol in [Protocol::Raw, Protocol::Telnet] {
+        let (connection, mut peer) = serve(protocol);
+        let send = |input| connection.input.send(input).unwrap();
+        let transfer = aster_proto::transfer_write::Transfer::new(1);
+        let mut window = aster_proto::transfer_write::WriteWindow::default();
+        for block in [Input::Processed(vec![88]), Input::Raw(vec![88]), Input::Transfer(vec![88], window.try_reserve(&transfer, 1).unwrap())] {
+            send(Input::Data(vec![13]));
+            send(block);
+            send(Input::Data(vec![10, 65, 66]));
+            assert_eq!(read_exact(&mut peer, 6), b"\r\nX\r\nA");
+            assert_eq!(read_exact(&mut peer, 1), b"B");
+        }
+        send(Input::Data(vec![13]));
+        send(Input::Processed(vec![]));
+        send(Input::Raw(vec![]));
+        send(Input::Resize(91, 24));
+        let cancelled = window.try_reserve(&transfer, 1).unwrap();
+        transfer.cancel();
+        send(Input::Transfer(vec![88], cancelled));
+        send(Input::Data(vec![10, 65]));
+        assert_eq!(read_exact(&mut peer, 3), b"\r\nA");
+    }
+}
+
+#[test]
+fn acknowledged_input_preserves_modes_and_echo() {
+    for protocol in [Protocol::Raw, Protocol::Telnet] {
+        for mode in [TransferMode::Data, TransferMode::Processed, TransferMode::Raw] {
+            let (connection, mut peer) = serve(protocol);
+            let block = vec![65, 13, 66, 255];
+            let tx = aster_proto::transfer_write::Transfer::new(1);
+            let mut window = aster_proto::transfer_write::WriteWindow::default();
+            let receipt = window.try_reserve(&tx, 1).unwrap();
+            tx.cancel();
+            connection.input.send(Input::Write(mode, vec![88], receipt)).unwrap();
+            assert_eq!(window.recv_timeout(WAIT).unwrap().outcome, Err(ErrorKind::Interrupted));
+            let receipt = window.try_reserve(&aster_proto::transfer_write::Transfer::new(2), 4).unwrap();
+            connection.input.send(Input::Write(mode, block.clone(), receipt)).unwrap();
+            window.recv_timeout(WAIT).unwrap().outcome.unwrap();
+            let mut expected = block;
+            if mode == TransferMode::Data { expected.insert(2, 10); }
+            if protocol == Protocol::Telnet { expected.push(255); }
+            assert_eq!(read_exact(&mut peer, expected.len()), expected);
+            connection.input.send(Input::Data(b"marker".to_vec())).unwrap();
+            let shown = output_until(&connection, b"marker");
+            assert!(!shown.contains(&88));
+            assert_eq!(shown.contains(&65), mode != TransferMode::Raw);
+        }
+    }
+}
+
+#[test]
+fn network_receipt_waits_for_last_write() {
+    struct Gate(Sender<()>, Receiver<()>, bool);
+    impl Write for Gate {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.send(()).unwrap();
+            self.1.recv_timeout(WAIT).unwrap();
+            if self.2 { return Err(ErrorKind::BrokenPipe.into()); }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    for failure in [false, true] {
+        let (entered, wait) = bounded(1);
+        let (release, resume) = bounded(1);
+        let (tx, input) = unbounded();
+        let (_publish, wire) = bounded(1);
+        let (_live, alive) = bounded(0);
+        let (output, _read) = unbounded();
+        let shared = Shared {
+            protocol: Protocol::Raw, telnet: Mutex::new(Telnet::new("aster", 80, 24)),
+            remote_echo: AtomicBool::new(false), echo: false, output,
+            stop: Arc::default(), closing: AtomicBool::new(false),
+        };
+        let worker = thread::spawn(move || write_loop(&mut Gate(entered, resume, failure), &shared, &input, &wire, &alive));
+        let mut window = aster_proto::transfer_write::WriteWindow::default();
+        let receipt = window.try_reserve(&aster_proto::transfer_write::Transfer::new(1), 1).unwrap();
+        tx.send(Input::Transfer(vec![65], receipt)).unwrap();
+        wait.recv_timeout(WAIT).unwrap();
+        assert!(matches!(window.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        let queued = aster_proto::transfer_write::Transfer::new(2);
+        let remaining = aster_proto::transfer_write::MAX_BYTES - 1;
+        let ticket = window.try_reserve(&queued, remaining).unwrap();
+        tx.send(Input::Transfer(vec![0; remaining], ticket)).unwrap();
+        assert_eq!(window.try_reserve(&queued, 1), Err(std::io::ErrorKind::WouldBlock));
+        queued.cancel();
+        let start = Instant::now();
+        release.send(()).unwrap();
+        let outcome = window.recv_timeout(WAIT).unwrap().outcome;
+        let discarded = window.recv_timeout(WAIT).unwrap();
+        assert_eq!(discarded.id, 2);
+        assert!(discarded.outcome.is_err());
+        window.try_reserve(&aster_proto::transfer_write::Transfer::new(3), aster_proto::transfer_write::MAX_BYTES).unwrap();
+        if failure { assert_eq!(outcome, Err(ErrorKind::BrokenPipe)); }
+        else { assert!(outcome.unwrap() >= start); tx.send(Input::Close).unwrap(); }
+        assert_eq!(worker.join().unwrap(), Some(u32::from(failure)));
     }
 }

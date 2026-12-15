@@ -6,6 +6,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{watch, Semaphore};
 
+pub(super) type Slot = Arc<tokio::sync::OwnedSemaphorePermit>;
+
 struct Route {
     host: String,
     port: u16,
@@ -16,11 +18,13 @@ pub(super) struct Openings {
     routes: Mutex<HashMap<(String, u32), Route>>,
     agent: watch::Sender<()>,
     slots: Arc<Semaphore>,
+    #[cfg(test)]
+    pub no_timeout: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Openings {
     fn default() -> Self {
-        Self { routes: Mutex::default(), agent: watch::channel(()).0, slots: Arc::new(Semaphore::new(16)) }
+        Self { #[cfg(test)] no_timeout: Default::default(), routes: Mutex::default(), agent: watch::channel(()).0, slots: Arc::new(Semaphore::new(16)) }
     }
 }
 
@@ -50,25 +54,60 @@ impl Openings {
         Some((route.host.clone(), route.port, route.live.subscribe()))
     }
 
-    pub fn relay<S>(&self, channel: Channel<client::Msg>, reply: client::ChannelOpenHandle, route: Option<watch::Receiver<()>>, connect: impl Future<Output = std::io::Result<S>> + Send + 'static)
-    where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
-        let mut live = route.unwrap_or_else(|| self.agent.subscribe());
+    pub fn relay<S, F>(&self, channel: Channel<client::Msg>, reply: client::ChannelOpenHandle, route: Option<watch::Receiver<()>>, connect: impl FnOnce(Slot) -> F)
+    where F: Future<Output = std::io::Result<S>> + Send + 'static, S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+        let live = route.unwrap_or_else(|| self.agent.subscribe());
         let Ok(slot) = self.slots.clone().try_acquire_owned() else { return };
-        tokio::spawn(async move {
-            let mut local = tokio::select! {
-                biased;
-                _ = live.changed() => return,
-                result = tokio::time::timeout(Duration::from_secs(10), connect) => match result {
-                    Ok(Ok(stream)) if matches!(live.has_changed(), Ok(false)) => stream,
-                    _ => return,
-                },
-            };
+        let closed = self.agent.subscribe();
+        let slot = Arc::new(slot);
+        let connect = connect(slot.clone());
+        let timeout = Some(Duration::from_secs(10));
+        #[cfg(test)]
+        let timeout = timeout.filter(|_| !self.no_timeout.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::spawn(exchange(live, closed, slot, timeout, connect, async move {
             reply.accept().await;
-            drop(slot);
-            let mut stream = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
-        });
+            channel.into_stream()
+        }));
     }
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin, R: AsyncRead + AsyncWrite + Unpin>(
+    mut live: watch::Receiver<()>, mut closed: watch::Receiver<()>, slot: Slot,
+    timeout: Option<Duration>, connect: impl Future<Output = std::io::Result<S>>, accept: impl Future<Output = R>,
+) {
+    let deadline = async {
+        match timeout {
+            Some(delay) => tokio::time::sleep(delay).await,
+            None => std::future::pending().await,
+        }
+    };
+    let last = live.clone();
+    let established = tokio::select! {
+        biased;
+        _ = closed.changed() => return,
+        _ = live.changed() => return,
+        _ = deadline => return,
+        result = async {
+            let local = connect.await.ok()?;
+            if !matches!(last.has_changed(), Ok(false)) { return None; }
+            Some((local, accept.await))
+        } => result,
+    };
+    drop(slot);
+    let Some((mut local, mut stream)) = established else { return };
+    tokio::select! {
+        biased;
+        _ = closed.changed() => {}
+        _ = tokio::io::copy_bidirectional(&mut stream, &mut local) => {}
+    }
+}
+
+#[cfg(windows)]
+pub(super) async fn blocking_open<T: Send + 'static>(slot: Slot, open: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        open()
+    }).await.map_err(std::io::Error::other)?
 }
 
 #[cfg(test)]

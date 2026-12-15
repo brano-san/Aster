@@ -295,11 +295,11 @@ fn indexed_hosts_match_individual_resolution_in_order() {
 #[test]
 fn include_reads_stop_after_the_first_excess_byte() {
     let mut source = std::io::Cursor::new(vec![b'x'; 10000]);
-    assert!(read_include(&mut source, 31).unwrap().is_none());
+    assert!(Includes { bytes: MAX_INCLUDE_BYTES - 31, ..Default::default() }.read_limited(&mut source).unwrap().is_none());
     assert_eq!(source.position(), 32);
-    assert!(read_include(&mut source, 0).unwrap().is_none());
+    assert!(Includes { bytes: MAX_INCLUDE_BYTES, ..Default::default() }.read_limited(&mut source).unwrap().is_none());
     assert_eq!(source.position(), 33);
-    assert_eq!(read_include(&b"abc"[..], 3).unwrap().unwrap(), b"abc");
+    assert_eq!(Includes { bytes: MAX_INCLUDE_BYTES - 3, ..Default::default() }.read_limited(&b"abc"[..]).unwrap().unwrap(), b"abc");
     let dir = crate::test_server::temp_ssh_dir();
     std::fs::write(dir.join("config"), "Host a\nInclude huge\nInclude other\nHost b").unwrap();
     let mut file = std::fs::File::create(dir.join("huge")).unwrap();
@@ -318,4 +318,31 @@ fn ten_thousand_aliases_keep_first_spelling_and_order() {
     let names = super::aliases(&text, dir, dir, &|_| None);
     assert_eq!(names.len(), 10_000);
     assert!(names.iter().enumerate().all(|(i, name)| *name == format!("node-{i}")));
+}
+
+thread_local! { pub(super) static EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[test]
+fn excess_include_stops_nested_and_outer_globs() {
+    let dir = crate::test_server::temp_ssh_dir();
+    std::fs::write(dir.join("config"), "Include inner\nInclude *.missing\nHost outer").unwrap();
+    std::fs::write(dir.join("inner"), "Include large\nInclude *.unused\nHost inner").unwrap();
+    std::fs::File::create(dir.join("large")).unwrap().set_len(MAX_INCLUDE_BYTES as u64 + 1).unwrap();
+    EXPANSIONS.set(0);
+    assert_eq!(aliases_file(&dir, &dir).unwrap(), ["inner", "outer"]);
+    println!("post_limit_expansions={}", EXPANSIONS.get());
+    assert_eq!(EXPANSIONS.get(), 0);
+}
+
+#[test]
+fn partial_include_error_charges_bytes_already_read() {
+    struct Fault;
+    impl Read for Fault {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Err(std::io::Error::other("fault")) }
+    }
+    let mut includes = Includes { bytes: MAX_INCLUDE_BYTES - 5, ..Default::default() };
+    assert!(includes.read_limited((&b"abc"[..]).chain(Fault)).is_err());
+    assert_eq!(includes.bytes, MAX_INCLUDE_BYTES - 2);
+    assert!(includes.read_limited(&b"abc"[..]).unwrap().is_none());
+    assert_eq!(includes.count, MAX_INCLUDES);
 }

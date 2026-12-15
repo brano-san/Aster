@@ -1161,6 +1161,13 @@ fn shell_stays_interactive_while_sftp_waits_for_its_channel() {
 
 #[tokio::test]
 async fn paused_output_bounds_bytes_and_resumes_in_order() {
+    for drain in [None, Some(OutputDrain::default())] {
+        tokio::time::timeout(Duration::from_secs(10), paused_output(drain)).await.unwrap();
+    }
+}
+
+async fn paused_output(drain: Option<OutputDrain>) {
+    let flow = drain.as_ref().map(|d| d.0.as_ref());
     let (sender, output) = crossbeam_channel::unbounded();
     let (_tx, input) = tokio::sync::mpsc::unbounded_channel();
     let console = Console::new(sender, input, (80, 24));
@@ -1168,7 +1175,7 @@ async fn paused_output_bounds_bytes_and_resumes_in_order() {
     let block = 32 * 1024;
     let mut writing = std::pin::pin!(async {
         for i in 0..2048 {
-            assert!(deliver(&sink, &vec![i as u8; block], None).await);
+            assert!(deliver(&sink, &vec![i as u8; block], flow).await);
         }
     });
     tokio::select! {
@@ -1180,7 +1187,11 @@ async fn paused_output_bounds_bytes_and_resumes_in_order() {
     let reading = async {
         for i in 0..2048 {
             let bytes = loop {
-                if let Ok(bytes) = output.try_recv() { break bytes; }
+                assert!(output.len() <= 64);
+                if let Ok(bytes) = output.try_recv() {
+                    if let Some(drain) = &drain { drain.dequeued(); }
+                    break bytes;
+                }
                 tokio::task::yield_now().await;
             };
             assert_eq!(bytes.len(), block);
@@ -1189,16 +1200,22 @@ async fn paused_output_bounds_bytes_and_resumes_in_order() {
     };
     tokio::join!(writing, reading);
     assert!(output.is_empty());
-    assert!(deliver(&sink, &vec![3; block * 2 + 1], None).await);
-    assert_eq!(output.try_iter().map(|b| b.len()).collect::<Vec<_>>(), [block, block, 1]);
+    assert!(deliver(&sink, &vec![3; block * 2 + 1], flow).await);
+    for expected in [block, block, 1] {
+        assert_eq!(output.try_recv().unwrap().len(), expected);
+        if let Some(drain) = &drain { drain.dequeued(); }
+    }
+    assert!(output.is_empty());
     drop(output);
-    assert!(!deliver(&sink, &[1], None).await);
+    assert!(!deliver(&sink, &[1], flow).await);
 }
 
 #[test]
 fn ssh_output_backpressure_preserves_close_and_peer() {
     let (port, seen) = serve_files(Some(temp_ssh_dir()));
-    let mut pane = connect_to(port, temp_ssh_dir());
+    let req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+    let (conn, _reads, _drain) = start_with_notifications(req, str::to_owned, Diagnostic::english, None);
+    let mut pane = Pane { conn, seen: String::new() };
     pane.wait_for("(yes/no)? ");
     pane.send("yes\r");
     pane.wait_for("password: ");
@@ -1246,11 +1263,16 @@ fn proxy_factory_receives_expanded_command_once_and_can_refuse_launch() {
 }
 
 fn controlled_pane(port: u16) -> (Pane, Arc<crate::console::TestIo>) {
+    pane_with_flow(port, None)
+}
+
+fn pane_with_flow(port: u16, drain: Option<&OutputDrain>) -> (Pane, Arc<crate::console::TestIo>) {
     let (send, output) = crossbeam_channel::unbounded();
     let (input, commands) = tokio::sync::mpsc::unbounded_channel();
     let (finished, exit) = crossbeam_channel::bounded(1);
     let (reply, files) = crossbeam_channel::unbounded();
-    let console = Console::new(send, commands, (80, 24));
+    let mut console = Console::new(send, commands, (80, 24));
+    console.flow = drain.map(|d| d.0.clone());
     let io = console.io.clone();
     let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
     req.verify_host_keys = false;
@@ -1272,7 +1294,8 @@ fn signal(event: &tokio::sync::Notify) {
 fn failed_write_drains_accepted_packet_once_or_stops_on_close() {
     for close in [false, true] {
         let (port, _seen) = serve();
-        let (pane, io) = controlled_pane(port);
+        let drain = OutputDrain::default();
+        let (pane, io) = pane_with_flow(port, Some(&drain));
         pane.send("pause reader\r");
         signal(&io.full);
         io.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1286,6 +1309,7 @@ fn failed_write_drains_accepted_packet_once_or_stops_on_close() {
         } else {
             for i in 0..65 {
                 let bytes = pane.conn.output.recv_timeout(Duration::from_secs(5)).unwrap();
+                drain.dequeued();
                 assert_eq!(bytes.len(), 8192);
                 assert!(bytes.iter().all(|&b| b == i));
             }
@@ -1721,13 +1745,14 @@ fn transfer_receipt_follows_ssh_write_and_skips_cancelled_data() {
     pane.send("secret\r");
     pane.wait_for("welcome");
     let transfer = aster_proto::transfer_write::Transfer::new(1);
-    let (first, failed) = transfer.block();
+    let mut window = aster_proto::transfer_write::WriteWindow::default();
+    let first = window.try_reserve(&transfer, 3).unwrap();
     transfer.cancel();
     pane.conn.input.send(Input::Transfer(b"bad".to_vec(), first)).unwrap();
-    let (next, written) = aster_proto::transfer_write::Transfer::new(2).block();
+    let next = window.try_reserve(&aster_proto::transfer_write::Transfer::new(2), 5).unwrap();
     pane.conn.input.send(Input::Transfer(b"good\r".to_vec(), next)).unwrap();
-    assert_eq!(failed.recv_timeout(Duration::from_secs(5)).unwrap(), Err(std::io::ErrorKind::Interrupted));
-    written.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(window.recv_timeout(Duration::from_secs(5)).unwrap().outcome, Err(std::io::ErrorKind::Interrupted));
+    window.recv_timeout(Duration::from_secs(5)).unwrap().outcome.unwrap();
     pane.wait_for("got:good");
     pane.send("exit\r");
     assert_eq!(pane.exit(), 7);
@@ -1769,6 +1794,7 @@ fn forward_connect_does_not_block_shell() {
     let conn = pool().lock().unwrap().iter().find(|(k, _)| k.ssh_dir == dir).unwrap().1.conn.upgrade().unwrap();
     let (start, started) = crossbeam_channel::bounded(1);
     let (resume, wait) = tokio::sync::oneshot::channel();
+    conn.incoming.openings.no_timeout.store(true, std::sync::atomic::Ordering::SeqCst);
     *conn.incoming.gate.lock().unwrap() = Some((start, wait));
     let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let host_port = local.local_addr().unwrap().port();
@@ -1782,6 +1808,7 @@ fn forward_connect_does_not_block_shell() {
     started.recv_timeout(Duration::from_secs(5)).unwrap();
     pane.send("live\r");
     pane.wait_for("got:live");
+    assert!(!resume.is_closed());
     pane.conn.input.send(Input::Forward(Command::StopForward(row.index))).unwrap();
     assert!(next(&pane).is_empty());
     runtime().unwrap().block_on(async {
@@ -1839,7 +1866,7 @@ async fn closed_shell_discards_pending_commands() {
     let (forwards, _worker) = ForwardWorker::new();
     let conn = Arc::new(Conn { handle: None, jump: None, incoming: Incoming::default(), forwards, transfers: crate::sftp::transfer_slots(), timeout: Duration::from_secs(2) });
     let (events, rx) = crossbeam_channel::unbounded();
-    let worker = crate::remote_shell::worker(conn.clone(), events);
+    let worker = crate::remote_shell::worker(conn.clone(), events, Default::default());
     worker.try_send(Command::SessionInfo).unwrap();
     worker.try_send(Command::Apply(7)).unwrap();
     drop(worker);
@@ -1877,4 +1904,220 @@ async fn ssh_delivery_resumes_on_dequeue() {
     drop(drain);
     assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(false));
     assert_eq!(signals.0.load(Ordering::Relaxed), 2);
+}
+
+fn held_shell(files: bool) -> (Pane, Arc<crate::console::TestIo>, Fixture) {
+    let (port, seen) = serve_files(Some(temp_ssh_dir()));
+    seen.shell_wait.store(files, std::sync::atomic::Ordering::SeqCst);
+    let (send, output) = crossbeam_channel::unbounded();
+    let (input, commands) = tokio::sync::mpsc::unbounded_channel();
+    let (finished, exit) = crossbeam_channel::bounded(1);
+    let (reply, files_rx) = crossbeam_channel::unbounded();
+    let (tx, events) = crossbeam_channel::unbounded();
+    let mut console = Console::new(send, commands, (80, 24));
+    console.forwards = Some(tx);
+    let io = console.io.clone();
+    let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+    req.verify_host_keys = false;
+    runtime().unwrap().spawn(async move { let _ = finished.send(run(req, console, reply).await); });
+    let mut pane = Pane { conn: Connection { output, input, exit, files: files_rx, events }, seen: String::new() };
+    pane.wait_for("password: ");
+    pane.send("secret\r");
+    if files { signal(&seen.shell_started); } else { pane.wait_for("welcome"); }
+    (pane, io, seen)
+}
+
+fn check_open_files(pane: &Pane) {
+    while !matches!(pane.conn.events.recv_timeout(Duration::from_secs(3)).unwrap(), SshEvent::FilesOnly(_)) {}
+    pane.conn.input.send(Input::Sftp(crate::sftp::Request::List { id: 2, paths: vec![String::new()] })).unwrap();
+    assert!(matches!(pane.conn.files.recv_timeout(Duration::from_secs(3)).unwrap(), crate::sftp::Reply::Listing { .. }));
+}
+
+#[test]
+fn shell_refusal_releases_both_receipts_before_files_close() {
+    use std::sync::atomic::Ordering;
+    let (pane, io, seen) = held_shell(true);
+    io.stalled.store(true, Ordering::SeqCst);
+    let transfer = aster_proto::transfer_write::Transfer::new(1);
+    let mut window = aster_proto::transfer_write::WriteWindow::default();
+    let one = window.try_reserve(&transfer, 1).unwrap();
+    let two = window.try_reserve(&transfer, 1).unwrap();
+    pane.conn.input.send(Input::Transfer(vec![1], one)).unwrap();
+    signal(&io.pause);
+    pane.conn.input.send(Input::Transfer(vec![2], two)).unwrap();
+    signal(&io.queued);
+    seen.refuse_shell.store(true, Ordering::SeqCst);
+    seen.shell_resume.notify_one();
+    check_open_files(&pane);
+    for _ in 0..2 {
+        assert!(window.try_recv().unwrap().outcome.is_err());
+    }
+    pane.conn.input.send(Input::Close).unwrap();
+    assert_eq!(pane.exit(), 0);
+}
+
+#[test]
+fn cancelled_transfer_does_not_disable_files_only_fallback() {
+    for cancel in [true, false] {
+        let (pane, _, seen) = held_shell(true);
+        let transfer = aster_proto::transfer_write::Transfer::new(1);
+        let mut window = aster_proto::transfer_write::WriteWindow::default();
+        let receipt = window.try_reserve(&transfer, 1).unwrap();
+        if cancel { transfer.cancel(); }
+        pane.conn.input.send(Input::Transfer(vec![1], receipt)).unwrap();
+        let written = window.recv_timeout(Duration::from_secs(3)).unwrap().outcome;
+        assert_eq!(written.is_err(), cancel);
+        seen.shell_resume.notify_one();
+        if cancel {
+            check_open_files(&pane);
+            pane.conn.input.send(Input::Close).unwrap();
+            assert_eq!(pane.exit(), 0);
+        } else {
+            assert_eq!(pane.exit(), 1);
+            assert!(!pane.conn.events.try_iter().any(|e| matches!(e, SshEvent::FilesOnly(_))));
+        }
+    }
+}
+
+#[test]
+fn close_before_transport_shutdown_discards_queued_apply() {
+    use aster_proto::remote_shell::{Command, Report};
+    use std::sync::atomic::Ordering;
+    let (pane, io, seen) = held_shell(false);
+    let send = |command| pane.conn.input.send(Input::RemoteShell(command)).unwrap();
+    send(Command::Preview { install: true });
+    let token = loop {
+        if let SshEvent::RemoteShell(report) = pane.conn.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            if let Report::Preview { token, .. } = report { break token; }
+            panic!("{report:?}");
+        }
+    };
+    let (ready, wait) = crossbeam_channel::bounded(1);
+    *seen.hold_info.lock().unwrap() = Some(ready);
+    send(Command::SessionInfo);
+    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+    send(Command::Apply(token));
+    io.hold_close.store(true, Ordering::SeqCst);
+    pane.conn.input.send(Input::Close).unwrap();
+    signal(&io.closing);
+    let receiver = io.hook_queue.lock().unwrap().take().unwrap();
+    assert_eq!(receiver.strong_count(), 0);
+    io.resume.notify_one();
+    assert_eq!(pane.exit(), 0);
+    assert_eq!(seen.applied.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn ssh_receipt_waits_for_last_write() {
+    for fail in [false, true] {
+        use std::sync::atomic::Ordering;
+        let (pane, io, _seen) = held_shell(false);
+        io.stalled.store(true, Ordering::SeqCst);
+        let mut window = aster_proto::transfer_write::WriteWindow::default();
+        let receipt = window.try_reserve(&aster_proto::transfer_write::Transfer::new(1), 1).unwrap();
+        pane.conn.input.send(Input::Transfer(vec![1], receipt)).unwrap();
+        signal(&io.pause);
+        assert!(matches!(window.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        let queued = aster_proto::transfer_write::Transfer::new(2);
+        let remaining = aster_proto::transfer_write::MAX_BYTES - 1;
+        let ticket = window.try_reserve(&queued, remaining).unwrap();
+        pane.conn.input.send(Input::Transfer(vec![0; remaining], ticket)).unwrap();
+        assert_eq!(window.try_reserve(&queued, 1), Err(std::io::ErrorKind::WouldBlock));
+        queued.cancel();
+        let start = std::time::Instant::now();
+        io.stalled.store(fail, Ordering::SeqCst);
+        io.resume.notify_one();
+        let outcome = window.recv_timeout(Duration::from_secs(3)).unwrap().outcome;
+        let discarded = window.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(discarded.id, 2);
+        assert!(discarded.outcome.is_err());
+        window.try_reserve(&aster_proto::transfer_write::Transfer::new(3), aster_proto::transfer_write::MAX_BYTES).unwrap();
+        if fail { assert_eq!(outcome, Err(std::io::ErrorKind::BrokenPipe)); }
+        else { assert!(outcome.unwrap() >= start); pane.conn.input.send(Input::Close).unwrap(); }
+    }
+}
+
+struct BannerSeries(Client, usize, Arc<std::sync::atomic::AtomicBool>);
+
+impl client::Handler for BannerSeries {
+    type Error = russh::Error;
+
+    async fn check_server_key(&mut self, key: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        self.0.check_server_key(key).await
+    }
+
+    async fn auth_banner(&mut self, text: &str, session: &mut client::Session) -> Result<(), Self::Error> {
+        self.2.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0.auth_banner("", session).await?;
+        for _ in 0..self.1 { self.0.auth_banner(text, session).await?; }
+        Ok(())
+    }
+}
+
+#[test]
+fn interactive_login_accepts_bounded_banners_before_success() {
+    use crate::console::InteractiveAnswer;
+    for (text, count, skip) in [("\n".repeat(8192), 65, false), ("notice\x07".to_owned(), 1, false), ("hidden".to_owned(), 1, true), ("é".to_owned(), 80, false)] {
+        let (port, server) = serve_interactive();
+        let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+        req.verify_host_keys = false;
+        req.profile.auth = Some(SshAuth::Interactive);
+        req.profile.skip_banner = Some(skip);
+        req.interactive_panel = true;
+        let (send, output) = crossbeam_channel::unbounded();
+        let (event, events) = crossbeam_channel::unbounded();
+        let (input, commands) = tokio::sync::mpsc::unbounded_channel();
+        let mut console = Console::new(send, commands, (80, 24));
+        console.interactive = Some(event.clone());
+        console.forwards = Some(event);
+        let shared = Arc::new(Mutex::new(console));
+        let rt = runtime().unwrap();
+        let wait = Duration::from_secs(8);
+        let client = rt.block_on(async {
+            let dest = context_destination(&req.destination, &req, &req.profile, &shared).await.unwrap();
+            Client::new(&dest, &req, shared.clone(), tokio::sync::oneshot::channel().1).await
+        });
+        let active = shared.clone();
+        let worker = rt.spawn(async move { session(&req, &active, crossbeam_channel::unbounded().0).await });
+        server.hold_login.store(true, std::sync::atomic::Ordering::SeqCst);
+        for answers in [vec!["office".into(), "secret".into()], vec!["123456".into()]] {
+            let SshEvent::Challenge(step) = events.recv_timeout(wait).unwrap() else { panic!("challenge") };
+            input.send(Input::Interactive(InteractiveAnswer { id: step.id, answers: Some(answers), remember: false })).unwrap();
+        }
+        signal(&server.login_ready);
+        assert!(shared.try_lock().unwrap().input.is_none());
+        output.try_iter().for_each(drop);
+        *server.banner.lock().unwrap() = Some(text);
+        let handled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        rt.block_on(async {
+            tokio::time::timeout(wait, async {
+                let mut handle = client::connect(Arc::new(client::Config::default()), ("127.0.0.1", port), BannerSeries(client, count, handled.clone())).await.unwrap();
+                assert!(handle.authenticate_password("ann", "secret").await.unwrap().success());
+            }).await.unwrap();
+        });
+        assert!(handled.load(std::sync::atomic::Ordering::SeqCst));
+        let shown = output.try_iter().collect::<Vec<_>>();
+        let bytes = shown.iter().map(Vec::len).sum::<usize>();
+        if count == 65 { assert_eq!((shown.len(), bytes), (2, 65533)); }
+        if count == 80 { assert_eq!((shown.len(), bytes), (64, 769)); }
+        assert!(events.is_empty());
+        server.login_resume.notify_one();
+        assert_eq!(events.recv_timeout(wait).unwrap(), SshEvent::Finished);
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let event = events.recv_deadline(deadline).unwrap();
+            if matches!(event, SshEvent::Forwards(_)) { continue; }
+            assert_eq!(event, SshEvent::ConnectedHost("127.0.0.1".into()));
+            break;
+        }
+        input.send(Input::Close).unwrap();
+        rt.block_on(async { assert!(tokio::time::timeout(wait, worker).await.unwrap().unwrap().is_ok()); });
+        if skip { assert!(shown.is_empty()); }
+        else if count == 1 { assert_eq!(shown, [b"\x1b[2mnotice\x1b[0m\r\n".to_vec()]); }
+        else {
+            assert!(bytes <= 65536 && shown.len() <= 64);
+            assert!(shown.iter().all(|message| !message.is_empty() && std::str::from_utf8(message).is_ok()));
+            assert_eq!(shown.iter().filter(|message| message.as_slice() == "\x1b[2m…\x1b[0m\r\n".as_bytes()).count(), 1);
+        }
+    }
 }
