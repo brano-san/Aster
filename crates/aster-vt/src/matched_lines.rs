@@ -27,6 +27,12 @@ pub struct MatchedLine {
     alt: Option<(u64, i32)>,
 }
 
+struct Prefix {
+    first: i32,
+    resume: i32,
+    bytes: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct Monitor {
     matcher: Option<Matcher>,
@@ -39,32 +45,51 @@ pub(crate) struct Monitor {
     pub deferred: bool,
     pub coalesce: bool,
     scratch: String,
+    prefix: Option<Prefix>,
 }
 
 pub(crate) fn logical_line(term: &Term<Listener>, at: i32) -> (i32, String) {
     let mut text = String::new();
-    let first = collect_line(term,at,&mut text);
+    let first = collect_line(term,at,&mut text,&mut None);
     (first,text)
 }
 
 #[cfg(test)]
 std::thread_local!(static COLLECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
-fn collect_line(term: &Term<Listener>, at: i32, text: &mut String) -> i32 {
+#[cfg(test)]
+std::thread_local!(static VISITED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+fn collect_line(term: &Term<Listener>, at: i32, text: &mut String, prefix: &mut Option<Prefix>) -> i32 {
     #[cfg(test)]
     COLLECTIONS.set(COLLECTIONS.get()+1);
-    text.clear();
     let grid = term.grid();
     let last = term.last_column();
-    let mut row = at;
-    while row > term.topmost_line().0 && grid[Line(row - 1)][last].flags.contains(Flags::WRAPLINE) {
-        row -= 1;
-        if (at - row) as usize > LINE_LIMIT / term.columns() { return at; }
-    }
-    let first = row;
+    let oldest = term.topmost_line().0;
+    let limit = LINE_LIMIT / term.columns();
+    let (first,mut row) = if let Some(p) = prefix.take().filter(|p| p.first >= oldest && p.resume < at) {
+        text.truncate(p.bytes);
+        if (at-p.first) as usize > limit { text.clear(); return at; }
+        (p.first,p.resume)
+    } else {
+        text.clear();
+        let mut row = at;
+        while row > oldest && grid[Line(row-1)][last].flags.contains(Flags::WRAPLINE) {
+            row -= 1;
+            if (at-row) as usize > limit { return at; }
+        }
+        (row,row)
+    };
+    let mut next = None;
     loop {
+        if row == at-1 && row > first {
+            next = Some(Prefix { first,resume:row,bytes:text.len() });
+        }
         let line = &grid[Line(row)];
-        for col in 0..line.line_length().0 {
+        let cols = 0..line.line_length().0;
+        #[cfg(test)]
+        VISITED_CELLS.set(VISITED_CELLS.get()+cols.len());
+        for col in cols {
             if text.len() >= LINE_LIMIT { text.clear(); return first; }
             let cell = &line[Column(col)];
             if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
@@ -72,10 +97,11 @@ fn collect_line(term: &Term<Listener>, at: i32, text: &mut String) -> i32 {
             text.push(cell.c);
             if let Some(extra) = cell.zerowidth() { text.extend(extra); }
         }
-        if text.len() > LINE_LIMIT || (row - first) as usize > LINE_LIMIT / term.columns() { text.clear(); return first; }
+        if text.len() > LINE_LIMIT || (row - first) as usize > limit { text.clear(); return first; }
         if row == term.bottommost_line().0 || !line[last].flags.contains(Flags::WRAPLINE) { break; }
         row += 1;
     }
+    *prefix = next;
     first
 }
 
@@ -87,7 +113,19 @@ pub(crate) fn announce(queue: &mut VecDeque<char>, line: &str) {
 }
 
 impl Monitor {
+    pub(crate) fn invalidate(&mut self) { self.prefix = None; }
+
+    pub(crate) fn shifted(&mut self, from: i32, delta: i32) {
+        if from == 0 && delta < 0 {
+            if let Some(p) = &mut self.prefix {
+                p.first += delta;
+                p.resume += delta;
+            }
+        } else { self.invalidate(); }
+    }
+
     pub(crate) fn screen_changed(&mut self) {
+        self.invalidate();
         self.screen = self.screen.wrapping_add(1);
         self.last.clear();
         self.dirty = false;
@@ -97,7 +135,7 @@ impl Monitor {
     pub(crate) fn observe(&mut self, term: &Term<Listener>, marks: &mut Marks, protected: Option<&crate::protected_output::ProtectedOutput>, end: bool, queue: Option<&mut VecDeque<char>>) {
         let matcher = self.matcher.as_ref().filter(|_| self.dirty);
         if matcher.is_some() || queue.is_some() {
-            let row = collect_line(term,term.grid().cursor.point.line.0,&mut self.scratch);
+            let row = collect_line(term,term.grid().cursor.point.line.0,&mut self.scratch,&mut self.prefix);
             let line = self.scratch.as_str();
             let line = protected.map_or(std::borrow::Cow::Borrowed(line),|p| p.clean_line(line));
             if let Some(queue) = queue { announce(queue,&line); }
@@ -135,7 +173,7 @@ impl Monitor {
         }
         self.dirty = false;
         self.deferred = false;
-        if end { self.last.clear(); }
+        if end { self.last.clear(); self.invalidate(); }
     }
 }
 

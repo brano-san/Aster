@@ -591,6 +591,7 @@ impl Terminal {
         self.parse_filtered(bytes,saved,output_seq,old,masks);
         if let Some(monitor) = &mut self.matched_lines {
             monitor.observe(&self.term,&mut self.marks,self.protected_output.as_deref(),false,None);
+            monitor.invalidate();
         }
         self.marks.extend_input(&self.term);
         self.output_seq = output_seq;

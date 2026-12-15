@@ -102,6 +102,7 @@ impl HandlerWithMarks<'_> {
 
     fn before_overwrite(&mut self) {
         if self.matched.as_ref().is_some_and(|m| m.deferred) { self.observe_line(false); }
+        if let Some(monitor) = &mut self.matched { monitor.invalidate(); }
     }
 
     fn keyboard_stack(&mut self) -> &mut VecDeque<KeyboardModes> {
@@ -157,6 +158,7 @@ impl HandlerWithMarks<'_> {
             self.history_coordinates.1 -= i64::from(delta);
             if let Some(search) = &mut self.search { search.scrolled -= i64::from(delta); }
         }
+        if let Some(monitor) = &mut self.matched { monitor.shifted(from,delta); }
         self.grid_mask.shifted(delta);
         self.graphics.shift(alt, from..self.region.end, delta, self.term.history_size());
         if self.tracking() {
