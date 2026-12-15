@@ -18,7 +18,7 @@ pub enum Job {
 
 pub enum Reply {
     Error(WindowId, String),
-    Loaded(WindowId, u64, Result<Vec<Entry>, String>),
+    Loaded(WindowId, Answer),
 }
 
 const PENDING_JOBS: usize = 4096;
@@ -43,13 +43,53 @@ fn reserve(counter: &AtomicUsize, add: usize, limit: usize) -> bool {
     false
 }
 
+type HistoryResult = (u64, Result<Vec<Entry>, String>);
+type Snapshot = Result<Arc<Vec<Entry>>, String>;
+
+#[derive(Default)]
+struct ReadState {
+    queued: Option<(u64, usize)>,
+    latest: u64,
+    result: Option<(u64, Snapshot)>,
+    closed: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Answer(Arc<std::sync::Mutex<ReadState>>);
+
+impl Answer {
+    pub fn take(self) -> Option<HistoryResult> {
+        let mut state = self.0.lock().unwrap();
+        let (request, result) = state.result.take()?;
+        if state.closed || request != state.latest { return None; }
+        drop(state);
+        Some((request, result.map(Arc::unwrap_or_clone)))
+    }
+
+    fn begin(&self, ticket: u64) -> Option<u64> {
+        let mut state = self.0.lock().unwrap();
+        if state.closed || state.queued?.0 != ticket { return None; }
+        state.queued = None;
+        Some(state.latest)
+    }
+
+    fn publish(&self, request: u64, result: Snapshot) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.closed || request != state.latest { return false; }
+        state.result.replace((request, result)).is_none()
+    }
+}
+
 pub struct Queue {
+    reads: std::sync::Mutex<std::collections::HashMap<WindowId, Answer>>,
+    revision: AtomicUsize,
     tx: Sender<Request>,
     budget: Arc<Budget>,
 }
 
 struct Request {
     job: Job,
+    read: Option<Answer>,
     deadline: Instant,
     reserved: usize,
     budget: Arc<Budget>,
@@ -64,11 +104,38 @@ impl Drop for Request {
 
 fn queue() -> (Queue, Receiver<Request>) {
     let (tx, rx) = unbounded();
-    (Queue { tx, budget: Arc::default() }, rx)
+    (Queue { tx, reads: Default::default(), revision: AtomicUsize::default(), budget: Arc::default() }, rx)
 }
 
 impl Queue {
+    pub fn close(&self, window: WindowId) {
+        if let Some(answer) = self.reads.lock().unwrap().remove(&window) {
+            let mut state = answer.0.lock().unwrap();
+            state.closed = true;
+            state.result = None;
+        }
+    }
+
     pub fn send(&self, job: Job) -> io::Result<()> {
+        if let Job::Read(window, request) = job {
+            let generation = self.revision.load(Ordering::Relaxed);
+            let answer = self.reads.lock().unwrap().entry(window).or_default().clone();
+            let mut state = answer.0.lock().unwrap();
+            if state.queued.is_some_and(|(_, version)| version == generation) {
+                state.latest = request;
+                return Ok(());
+            }
+            self.push(job, Some(answer.clone()))?;
+            state.latest = request;
+            state.queued = Some((request, generation));
+            return Ok(());
+        }
+        self.push(job, None)?;
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn push(&self, job: Job, read: Option<Answer>) -> io::Result<()> {
         let reserved = match &job {
             Job::Append(_, entry) => entry.command.text.capacity() + entry.profile.capacity()
                 + entry.host.as_ref().map_or(0, String::capacity) + entry.command.timing.cwd.as_ref().map_or(0, String::capacity),
@@ -80,7 +147,7 @@ impl Queue {
             self.budget.jobs.fetch_sub(1, Ordering::Relaxed);
             return Err(full());
         }
-        let request = Request { job, deadline: Instant::now() + LOCK_WAIT, reserved, budget: self.budget.clone() };
+        let request = Request { job, read, deadline: Instant::now() + LOCK_WAIT, reserved, budget: self.budget.clone() };
         self.tx.send(request).map_err(|_| io::Error::other("worker disconnected"))
     }
 }
@@ -98,8 +165,18 @@ fn run(path: Option<PathBuf>, rx: Receiver<Request>, reply: impl Fn(Reply)) {
     while let Some(first) = pending.take().or_else(|| rx.recv().ok()) {
         let store = store.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "data directory unavailable"));
         let deadline = first.deadline;
-        if let Job::Read(window, request) = first.job {
-            reply(Reply::Loaded(window, request, store.and_then(|s| s.read(deadline)).map_err(|e| e.to_string())));
+        if matches!(first.job, Job::Read(..)) {
+            let mut requests = Vec::new();
+            for read in std::iter::once(first).chain(rx.try_iter().take(rx.len().min(BATCH - 1))) {
+                let Job::Read(window, ticket) = read.job else { pending = Some(read); break };
+                let answer = read.read.as_ref().expect("history read");
+                if let Some(id) = answer.begin(ticket) { requests.push((window, id, answer.clone())); }
+            }
+            if requests.is_empty() { continue; }
+            let result = store.and_then(|s| s.read(deadline)).map(Arc::new).map_err(|e| e.to_string());
+            for (window, request, answer) in requests {
+                if answer.publish(request, result.clone()) { reply(Reply::Loaded(window, answer)); }
+            }
             continue;
         }
         let mut bytes = first.reserved;

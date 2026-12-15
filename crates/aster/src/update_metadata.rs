@@ -42,7 +42,7 @@ pub fn decide(manifest: &[u8], platform: &str, current: &str, local: bool, key: 
     if !valid_source(&release.url, platform, local) { return Err(error_manifest()); }
     let proof = proofs[platform].as_str().ok_or_else(error_signature)?;
     let (encoded, signature) = proof.split_once('.').ok_or_else(error_signature)?;
-    let payload = format!("aster-update:1\n{}\n{platform}\n{}\n{}", release.version, release.url, release.signature);
+    let payload = aster_proto::update::delivery_payload(&release.version, platform, &release.url, &release.signature);
     if base64_decode(encoded).as_deref() != Some(payload.as_bytes()) { return Err(error_signature()); }
     verify(payload.as_bytes(), signature, key)?;
     release.signature = proof.to_owned();

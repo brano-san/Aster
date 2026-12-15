@@ -161,3 +161,24 @@ fn failed_copy_starts_capture_and_finishes_without_a_frame() {
     drop(capture);
     assert!(!result.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
 }
+
+#[test]
+fn device_instance_reserve_shrinks_after_sixty_small_frames() {
+    let (mut capacity, mut storage) = (16_384, 16_384);
+    let mut small = 0;
+    for n in std::iter::once(70_000).chain(std::iter::repeat_n(100, 60)) {
+        resize_instances(&mut capacity, &mut storage, &mut small, n, Ok).unwrap();
+    }
+    eprintln!("MEASURE device_instance_bytes={}", capacity * size_of::<Instance>());
+    assert_eq!((capacity, storage), (16_384, 16_384));
+}
+
+#[test]
+fn failed_shrink_keeps_the_device_buffer_and_larger_frames_reset_the_counter() {
+    let (mut capacity, mut storage, mut small) = (131_072, 1, 59);
+    resize_instances(&mut capacity, &mut storage, &mut small, 100, |_| Err(buffer_too_large())).unwrap();
+    assert_eq!((capacity, storage, small), (131_072, 1, 0));
+    small = 59;
+    resize_instances(&mut capacity, &mut storage, &mut small, 70_000, |_| panic!()).unwrap();
+    assert_eq!(small, 0);
+}

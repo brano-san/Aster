@@ -114,12 +114,13 @@ fn cancelling_a_waiting_transfer_tells_the_remote_side() {
     let mut t = Transfer::new(temp_dir("cancel"));
     t.input(&hex_header(Header::new(ZRINIT, [0, 0, 0, CANFC32])));
     let out = t.cancel();
-    assert!(out.write[0].starts_with(&[0x18; 5]));
+    assert_eq!(out.write[0], abort_sequence());
     assert_eq!(out.note, Some(Note::Ended));
     assert!(!t.active());
     assert_eq!(t.input(b"$ ").terminal, b"$ ", "the shell is back afterwards");
 }
 
+const PREFIX: &[u8; 5] = b"**\x18B0";
 const PROMPT: &[u8] = b"\r\nuser@host:~$ ";
 const COMPLETE: &str = "\x1b[1m[Transfer complete]\x1b[0m\r\n";
 
@@ -502,7 +503,7 @@ fn plain_reads_reuse_the_source_slice_after_transfer_detection() {
             copied += out.terminal.len();
             out.clear();
         }
-        eprintln!("passthrough chunk={chunk} copied={copied} capacity={}", out.terminal.capacity());
+        eprintln!("MEASURE passthrough chunk={chunk} copied={copied} capacity={}", out.terminal.capacity());
         assert_eq!(copied, 0);
         assert_eq!(out.terminal.capacity(), 0);
     }
@@ -629,4 +630,18 @@ fn duplicate_ack_does_not_extend_upload_deadline() {
     assert!(end > initial);
     t.input(&ack(1));
     assert_eq!(t.expire(end).unwrap().note, Some(Note::Ended));
+}
+
+#[test]
+fn partial_header_is_returned_once_when_cancelled() {
+    for len in 1..=PREFIX.len() {
+        let mut transfer = Transfer::new(PathBuf::new());
+        assert!(transfer.input(&PREFIX[..len]).terminal.is_empty());
+        let cancelled = transfer.cancel();
+        assert_eq!(cancelled.terminal, &PREFIX[..len]);
+        assert_eq!(cancelled.raw, 0..len);
+        assert!(transfer.cancel().terminal.is_empty());
+        assert!(transfer.receive_deadline().is_none());
+        assert_eq!(transfer.input(b"0").terminal, b"0");
+    }
 }

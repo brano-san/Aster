@@ -419,3 +419,65 @@ fn export_completion_survives_moving_the_pane_and_closing_its_window() {
     assert_eq!(rx.recv_timeout(wait).unwrap(), None);
     assert!(ctx.terminal.lock().screen_text().contains("failed"));
 }
+
+#[test]
+fn archived_output_uses_one_log_message_per_input_slice() {
+    let mut measurements = Vec::new();
+    for byte in *b"mMS" {
+        let mut ctx = pump_context();
+        let mut vt = aster_vt::Terminal::new(aster_vt::Size::new(320, 80), Default::default(), Arc::new(|_| {}));
+        vt.archive_limit(8);
+        ctx.terminal = Arc::new(aster_vt::FairMutex::new(vt));
+        let snapshot = ctx.log.pause_writer();
+        let bytes = vec![byte; FEED_SLICE];
+        ctx.deliver_slice(&bytes, true, false);
+        let (messages, written, overflow) = snapshot();
+        eprintln!("MEASURE log byte={} messages={messages} bytes={} overflow={overflow}", byte as char, written.len());
+        assert_eq!(ctx.raw_output.snapshot(), bytes);
+        measurements.push((messages, written == bytes, overflow));
+    }
+    assert_eq!(measurements, [(1, true, false); 3]);
+}
+
+#[test]
+fn diagnostic_slice_borrows_plain_fragments_and_keeps_only_the_last_tail() {
+    let input = b"abcXYZ";
+    let mut slice = DiagnosticSlice::new(input);
+    slice.append(&input[..3], vec![1]);
+    slice.append(&input[3..], vec![2]);
+    assert!(slice.filtered.is_none());
+    assert_eq!(slice.borrowed, input.len());
+    slice.append(b"masked", vec![3]);
+    slice.append(&[], vec![4]);
+    assert_eq!(slice.filtered.unwrap(), b"abcXYZmasked");
+    assert_eq!(slice.tail.unwrap(), [4]);
+}
+
+#[test]
+fn repeated_export_is_rejected_while_the_destination_is_blocked() {
+    let (release, stalled) = unbounded::<()>();
+    let (wake, finished) = unbounded();
+    let terminal = pump_context().terminal;
+    let exports = Exports::default();
+    let mut accepted = 0;
+    for _ in 0..4 {
+        let signal = wake.clone();
+        let wait = stalled.clone();
+        let output = OutputFile::Buffer("x".repeat(1024 * 1024));
+        let notify: Wake = Arc::new(move || { let _ = signal.send(()); });
+        if exports.save(42, output, move || { let _ = wait.recv(); None }, terminal.clone(), notify) { accepted += 1; }
+    }
+    eprintln!("MEASURE stalled exports={accepted} payload_bytes={}", accepted * 1024 * 1024);
+    drop(release);
+    for _ in 0..accepted { finished.recv_timeout(Duration::from_secs(5)).unwrap(); }
+    assert_eq!(accepted, 1);
+}
+
+#[test]
+fn export_slots_limit_distinct_panes_and_release_on_failure() {
+    let exports = Exports::default();
+    let slots: Vec<_> = (0..4).map(|id| exports.reserve(id).unwrap()).collect();
+    assert!(exports.reserve(4).is_none());
+    drop(slots);
+    assert!(exports.reserve(4).is_some());
+}

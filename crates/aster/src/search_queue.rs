@@ -30,11 +30,28 @@ pub fn start<T: Send + 'static>(process: impl Fn(WindowId, T) + Send + Sync + 's
 }
 
 impl<T: Send + 'static> Queue<T> {
+    pub fn cancel(&self, id: WindowId) {
+        let mut state = self.pool.state.lock().unwrap();
+        let pending = state.jobs.get_mut(&id).map(std::mem::take);
+        if let Some(position) = state.ready.iter().position(|&ready| ready == id) {
+            state.ready.remove(position);
+            state.jobs.remove(&id);
+        }
+        drop(state);
+        drop(pending);
+    }
+
     pub fn send(&mut self, id: WindowId, request: T) {
         let mut state = self.pool.state.lock().unwrap();
         let first = !state.jobs.contains_key(&id);
-        state.jobs.entry(id).or_default().push_back(request);
-        if !first { return; }
+        let queue = state.jobs.entry(id).or_default();
+        let previous = queue.iter().position(|old| std::mem::discriminant(old) == std::mem::discriminant(&request)).and_then(|i| queue.remove(i));
+        queue.push_back(request);
+        if !first {
+            drop(state);
+            drop(previous);
+            return;
+        }
         state.ready.push_back(id);
         let overlap = state.jobs.len() > 1;
         drop(state);

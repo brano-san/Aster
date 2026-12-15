@@ -1,7 +1,7 @@
 use aster_core::transfer_message::TransferMessage as Message;
 use aster_proto::download::Collision;
 use aster_ssh::download_target::{Destination, Target};
-use aster_zmodem::frame::{detect, Detected};
+use aster_zmodem::frame::{abort_sequence, Detected, Detector};
 use aster_zmodem::receive::{Receiver, RxEvent};
 use aster_zmodem::send::{SendFile, Sender, Source, TxEvent};
 use std::io::Write;
@@ -11,7 +11,6 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_WAITING: usize = 64 * 1024;
 const PREFIX_IDLE: Duration = Duration::from_millis(100);
-const PREFIX: &[u8; 5] = b"**\x18B0";
 const RECEIVE_IDLE: Duration = Duration::from_secs(15);
 const STATUS_EVERY: Duration = Duration::from_millis(250);
 const LINE_END: [&[u8]; 3] = [b"\r", b"\n\x8a", b"\x11"];
@@ -92,6 +91,7 @@ pub struct Transfer {
     mode: Mode,
     downloads: PathBuf,
     trailer: Vec<&'static [u8]>,
+    detector: Detector,
     prefix: Option<(usize, Instant)>,
 }
 
@@ -157,15 +157,9 @@ fn human(bytes: u64) -> String {
     }
 }
 
-fn abort_sequence() -> Vec<u8> {
-    let mut b = vec![0x18; 8];
-    b.extend([0x08; 8]);
-    b
-}
-
 impl Transfer {
     pub fn new(downloads: PathBuf) -> Self {
-        Self { mode: Mode::Idle, downloads, trailer: Vec::new(), prefix: None }
+        Self { mode: Mode::Idle, downloads, trailer: Vec::new(), detector: Detector::default(), prefix: None }
     }
 
     #[cfg(test)]
@@ -226,45 +220,29 @@ impl Transfer {
     pub fn prefix_pending(&self) -> bool { self.prefix.is_some() }
 
     pub fn flush_prefix(&mut self, out: &mut Outcome) {
-        if let Some((len, _)) = self.prefix.take() { out.passthrough(&PREFIX[..len]); }
-    }
-
-    fn plain<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
-        let keep = (1..=bytes.len().min(PREFIX.len())).rev().find(|&len| bytes.ends_with(&PREFIX[..len])).unwrap_or(0);
-        if keep != 0 { self.prefix = Some((keep, Instant::now() + PREFIX_IDLE)); }
-        &bytes[..bytes.len() - keep]
+        if self.prefix.take().is_some() { out.passthrough(self.detector.flush()); }
     }
 
     fn idle<'a>(&mut self, bytes: &'a [u8], out: &mut Outcome) -> Option<&'a [u8]> {
         let bytes = self.strip(bytes);
         if bytes.is_empty() { return None; }
-        if let Some((held, _)) = self.prefix.take() {
-            let count = bytes.len().min(PREFIX.len());
-            let mut bridge = [0; PREFIX.len() * 2];
-            bridge[..held].copy_from_slice(&PREFIX[..held]);
-            bridge[held..held + count].copy_from_slice(&bytes[..count]);
-            let bridge = &bridge[..held + count];
-            if let Some((at, kind)) = detect(bridge) {
-                out.passthrough(&bridge[..at]);
-                self.offer(kind, [&bridge[at..held], bytes].concat(), out);
-                return None;
-            }
-            if bytes.len() < PREFIX.len() {
-                out.passthrough(self.plain(bridge));
-                return None;
-            }
-            out.passthrough(&PREFIX[..held]);
+        let held = self.prefix.take().map_or(0, |(len, _)| len);
+        let mut emitted = 0;
+        let offer = self.detector.feed(bytes, |part| {
+            emitted += part.len();
+            if held != 0 { out.passthrough(part); }
+        });
+        if let Some((kind, waiting)) = offer {
+            if held == 0 { out.passthrough(&bytes[..emitted]); }
+            self.offer(kind, waiting, out);
+            return None;
         }
-        match detect(bytes) {
-            None => {
-                let plain = self.plain(bytes);
-                if out.terminal.is_empty() { return Some(plain); }
-                out.passthrough(plain);
-            }
-            Some((at, kind)) => {
-                out.passthrough(&bytes[..at]);
-                self.offer(kind, bytes[at..].to_vec(), out);
-            }
+        let kept = held + bytes.len() - emitted;
+        if kept != 0 { self.prefix = Some((kept, Instant::now() + PREFIX_IDLE)); }
+        if held == 0 {
+            let plain = &bytes[..emitted];
+            if out.terminal.is_empty() { return Some(plain); }
+            out.passthrough(plain);
         }
         None
     }
@@ -475,14 +453,17 @@ impl Transfer {
     pub fn cancel(&mut self) -> Outcome {
         let mut out = Outcome::default();
         let (abort, text) = match &mut self.mode {
-            Mode::Idle => return out,
+            Mode::Idle => {
+                self.flush_prefix(&mut out);
+                return out;
+            }
             Mode::Receiving { rx, file, .. } => {
                 drop(file.take());
                 (rx.abort(), Message::Cancelled)
             }
             Mode::Sending { tx, .. } => (tx.abort(), Message::Cancelled),
-            Mode::Offered { .. } => (abort_sequence(), Message::Cancelled),
-            Mode::Asking { .. } => (abort_sequence(), Message::Refused),
+            Mode::Offered { .. } => (abort_sequence().to_vec(), Message::Cancelled),
+            Mode::Asking { .. } => (abort_sequence().to_vec(), Message::Refused),
         };
         out.write.push(abort);
         out.say(text);

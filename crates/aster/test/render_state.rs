@@ -39,3 +39,21 @@ fn persistent_surface_failure_stops_retrying() {
     assert!(surface.ready());
     assert_eq!(surface.failed(now), Some(100));
 }
+
+#[test]
+fn idle_releases_two_large_uploads_without_rendering_another_frame() {
+    let mut idle = IdleUploads::default();
+    let mut uploads = aster_gfx::text::Uploads::default();
+    for _ in 0..2 {
+        uploads.data.resize(32 * 1024 * 1024, 0);
+        idle.submitted(1, &mut uploads);
+    }
+    assert_eq!(uploads.data.capacity(), 32 * 1024 * 1024);
+    let at = idle.expire(Instant::now(), |_| panic!()).unwrap();
+    assert!(idle.expire(at, |_| uploads.release_idle()).is_none());
+    eprintln!("MEASURE retained_upload_bytes={}", uploads.data.capacity());
+    assert_eq!(uploads.data.capacity(), 0);
+    uploads.data.push(7);
+    idle.hidden(1, &mut uploads);
+    assert_eq!(uploads.data, [7]);
+}

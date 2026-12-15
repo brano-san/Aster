@@ -302,7 +302,7 @@ impl LocalSpawns {
             }
             let size = (request.cols, request.rows);
             let mut replay = None;
-            let direct = || P::spawn(&request).map(|spawned| crate::stream::wrap(spawned, stream.as_ref()));
+            let direct = || crate::stream::Prepared::spawn(stream.as_ref(), || P::spawn(&request));
             let result = if let Some(token) = delegation {
                 let attached = match claimed {
                     Some(receiver) => receiver.recv().unwrap_or_else(|_| Err(PlatformError::new(0, "console attachment worker stopped"))),

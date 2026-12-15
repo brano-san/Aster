@@ -140,16 +140,27 @@ impl Platform for Linux {
     }
 
     fn child_processes(pid: u32) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
-        entries
-            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
-            .filter_map(|child| {
-                let stat = std::fs::read_to_string(format!("/proc/{child}/stat")).ok()?;
-                let (name, rest) = stat.split_once('(').and_then(|(_, r)| r.rsplit_once(')'))?;
-                let parent: u32 = rest.split_whitespace().nth(1)?.parse().ok()?;
-                (parent == pid).then(|| name.to_owned())
-            })
-            .collect()
+        Self::probe_children(&[pid]).unwrap_or_default()
+    }
+
+    fn probe_children(pids: &[u32]) -> std::io::Result<Vec<String>> {
+        let mut children = Vec::new();
+        if pids.is_empty() { return Ok(children); }
+        let parents: std::collections::HashSet<_> = pids.iter().copied().collect();
+        for entry in std::fs::read_dir("/proc")? {
+            let Some(child) = entry?.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+            let stat = match std::fs::read(format!("/proc/{child}/stat")) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let stat = String::from_utf8_lossy(&stat);
+            let Some((name, rest)) = stat.split_once('(').and_then(|(_, r)| r.rsplit_once(')')) else { continue };
+            if rest.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok()).is_some_and(|p| parents.contains(&p)) {
+                children.push(name.to_owned());
+            }
+        }
+        Ok(children)
     }
 
     fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: aster_platform::instance::QuerySink) -> Option<std::sync::mpsc::Receiver<String>> {

@@ -217,15 +217,10 @@ where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
     use aster_platform_windows::Windows as Native;
     #[cfg(target_os = "linux")]
     use aster_platform_linux::Linux as Native;
-    let mut command = <Native as aster_platform::Platform>::child_command("git");
+    let mut command = <Native as aster_platform::Platform>::hidden_command("git");
     command.current_dir(dir).args(["-c", "protocol.ext.allow=never", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"])
         .args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] { command.env_remove(key); }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
     command.output().map_err(|error| if error.kind() == io::ErrorKind::NotFound { Issue::GitMissing } else { Issue::Git(operation) })
 }
 

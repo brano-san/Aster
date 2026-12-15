@@ -278,3 +278,26 @@ fn retry_timer_requests_a_real_frame_and_spawns_the_pending_pane_once() {
     }
     assert_eq!((attempts, frames), (2, 2));
 }
+
+#[test]
+fn connection_survives_backlog_and_is_consumed_once_by_the_current_launch() {
+    let (tx, rx) = unbounded();
+    let events = StoreEvents { tx, waker: TestWake };
+    for _ in 0..128 { events.post(StoreEvent::SerialPorts(1, 2, Vec::new())); }
+    let notice = crate::session::ConnectionNotice::default();
+    let callback = notice.clone();
+    let mut owners = HashMap::from([(1, notice)]);
+    let moved = owners.remove(&1).unwrap();
+    owners.insert(2, moved);
+    callback.connected();
+    events.post(StoreEvent::StreamConnected(2, 2));
+    let moved = owners.remove(&2).unwrap();
+    owners.insert(3, moved);
+    assert_eq!(rx.try_iter().take(128).count(), 128);
+    assert!(owners[&3].take());
+    assert!(!owners[&3].take());
+    owners.insert(3, crate::session::ConnectionNotice::default());
+    callback.connected();
+    assert!(matches!(rx.try_recv(), Ok(StoreEvent::StreamConnected(2, 2))));
+    assert!(!owners[&3].take());
+}

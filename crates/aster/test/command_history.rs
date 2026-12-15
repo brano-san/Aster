@@ -50,7 +50,7 @@ fn history_busy_lock_bounds_queue_and_shutdown() {
     let lock = store.lock(Instant::now() + LOCK_WAIT).unwrap();
     let (tx, rx) = bounded(2);
     for window in [1, 2] {
-        let request = Request { job: Job::Append(window, command(8)), deadline: Instant::now(), budget: budget.clone(), reserved: 0 };
+        let request = Request { job: Job::Append(window, command(8)), read: None, deadline: Instant::now(), budget: budget.clone(), reserved: 0 };
         assert!(tx.send(request).is_ok());
     }
     drop(tx);
@@ -80,7 +80,8 @@ fn history_syncs_batches_before_read_and_shutdown() {
     SYNCS.set(0);
     let answered = std::cell::Cell::new(false);
     run(Some(path.clone()), rx, |reply| {
-        let Reply::Loaded(1, 23, Ok(rows)) = reply else { panic!() };
+        let Reply::Loaded(1, answer) = reply else { panic!() };
+        let Some((23, Ok(rows))) = answer.take() else { panic!() };
         assert_eq!(rows.len(), 65);
         assert_eq!(rows[64], command(65));
         answered.set(true);
@@ -101,16 +102,49 @@ fn empty_history_queue_has_no_array_and_reads_return_their_slots() {
     let (queue, rx) = queue();
     let reserved = rx.capacity().unwrap_or(0) * size_of::<Request>();
     eprintln!("request_bytes={} empty_request_bytes={reserved}", size_of::<Request>());
-    for id in 0..4096 { queue.send(Job::Read(1, id)).unwrap(); }
-    assert!(queue.send(Job::Read(1, 4096)).is_err());
+    for id in 0..4096 { queue.send(Job::Read(id, id)).unwrap(); }
+    assert!(queue.send(Job::Read(4096, 4096)).is_err());
     let first = rx.recv().unwrap();
-    assert!(queue.send(Job::Read(1, 4096)).is_err());
+    assert!(queue.send(Job::Read(4096, 4096)).is_err());
     drop(first);
-    queue.send(Job::Read(1, 4097)).unwrap();
+    queue.send(Job::Read(4097, 4097)).unwrap();
     assert_eq!(rx.len(), 4096);
     drop(rx);
     assert!(queue.send(Job::Append(1, command(8))).is_err());
     assert_eq!(queue.budget.bytes.load(Ordering::Relaxed), 0);
     assert_eq!(queue.budget.jobs.load(Ordering::Relaxed), 0);
     assert_eq!(reserved, 0);
+}
+
+#[test]
+fn stalled_history_reader_keeps_one_request_and_one_answer_per_window() {
+    let (queue, rx) = queue();
+    for id in 0..100 { queue.send(Job::Read(1, id)).unwrap(); }
+    let pending = rx.len();
+    drop(queue);
+    let replies = std::cell::RefCell::new(Vec::new());
+    run(None, rx, |reply| replies.borrow_mut().push(reply));
+    let replies = replies.into_inner();
+    eprintln!("MEASURE history requests={pending} request_bytes={} replies={}", pending * size_of::<Request>(), replies.len());
+    assert_eq!((pending, replies.len()), (1, 1));
+}
+
+#[test]
+fn history_replaces_late_answers_and_preserves_append_boundaries() {
+    let (queue, rx) = queue();
+    queue.send(Job::Read(1, 1)).unwrap();
+    queue.send(Job::Append(1, command(1))).unwrap();
+    queue.send(Job::Read(1, 2)).unwrap();
+    let first = rx.recv().unwrap().read.clone().unwrap();
+    assert!(first.begin(1).is_none());
+    assert!(matches!(rx.recv().unwrap().job, Job::Append(..)));
+    assert_eq!(first.begin(2), Some(2));
+    assert!(first.publish(2, Ok(Arc::new(Vec::new()))));
+    queue.send(Job::Read(1, 3)).unwrap();
+    assert_eq!(first.begin(3), Some(3));
+    assert!(!first.publish(2, Err(String::new())));
+    assert!(!first.publish(3, Ok(Arc::new(vec![command(3)]))));
+    assert_eq!(first.clone().take(), Some((3, Ok(vec![command(3)]))));
+    queue.close(1);
+    assert!(!first.publish(3, Ok(Arc::new(Vec::new()))));
 }

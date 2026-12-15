@@ -57,6 +57,8 @@ pub struct VaultUpdate {
 
 pub type Reply<T> = Box<dyn FnOnce(T) + Send>;
 type ResolveKey = Box<dyn FnOnce() -> Option<String> + Send>;
+type SaveSettings = Box<dyn FnOnce(&str, aster_core::config::Config) -> Option<(String, u32)> + Send>;
+type SettingsSlot = std::sync::Mutex<Option<SaveSettings>>;
 type SyncConfig = Box<dyn FnOnce(&str) -> Option<(String, u32)> + Send>;
 
 #[derive(Clone)]
@@ -83,11 +85,17 @@ type Ask = Arc<dyn Fn(Option<VaultIssue>, Reply<Option<String>>) + Send + Sync>;
 pub struct WindowSecrets {
     store: Secrets,
     ask: Ask,
+    cancel: Receiver<()>,
 }
 
 impl WindowSecrets {
     pub fn new(store: Secrets, ask: impl Fn(Option<VaultIssue>, Reply<Option<String>>) + Send + Sync + 'static) -> Self {
-        Self { store, ask: Arc::new(ask) }
+        Self { store, ask: Arc::new(ask), cancel: crossbeam_channel::never() }
+    }
+
+    pub fn until_closed(mut self, cancel: Receiver<()>) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     pub fn use_secret(&self, action: SecretUse, done: impl FnOnce(UseResult) + Send + 'static) {
@@ -95,6 +103,10 @@ impl WindowSecrets {
     }
 
     fn attempt(&self, action: SecretUse, passphrase: Option<String>, done: Reply<UseResult>) {
+        if self.cancel.try_recv().is_err_and(|e| e.is_disconnected()) {
+            done(Err(VaultIssue::Locked));
+            return;
+        }
         let next = self.clone();
         self.store.use_secret(action.clone(), passphrase, move |result| match result {
             Err(issue @ (VaultIssue::Locked | VaultIssue::WrongPassphrase)) => {
@@ -114,7 +126,10 @@ impl WindowSecrets {
     fn wait(&self, action: SecretUse) -> UseResult {
         let (tx, rx) = bounded(1);
         self.use_secret(action, move |result| { let _ = tx.send(result); });
-        rx.recv().unwrap_or(Err(VaultIssue::Unavailable))
+        crossbeam_channel::select_biased! {
+            recv(self.cancel) -> _ => Err(VaultIssue::Locked),
+            recv(rx) -> result => result.unwrap_or(Err(VaultIssue::Unavailable)),
+        }
     }
 }
 
@@ -150,6 +165,7 @@ enum Request {
 #[derive(Clone)]
 pub struct Secrets {
     tx: Sender<Request>,
+    pending: Arc<std::sync::Mutex<std::sync::Weak<SettingsSlot>>>,
 }
 
 pub struct VaultWorker {
@@ -180,33 +196,55 @@ impl Secrets {
             persist: Box::new(persist), notify: Box::new(notify),
         };
         let thread = thread::Builder::new().name("aster-vault".into()).spawn(move || store.run(rx))?;
-        Ok((Self { tx: tx.clone() }, VaultWorker { tx, thread: Some(thread) }))
+        Ok((Self { tx: tx.clone(), pending: Arc::default() }, VaultWorker { tx, thread: Some(thread) }))
     }
 
+    fn send(&self, request: Request) -> Option<Request> {
+        let mut pending = self.pending.lock().unwrap();
+        *pending = Default::default();
+        self.tx.send(request).err().map(|failed| failed.0)
+    }
+
+    pub fn save_settings(&self, base: aster_core::config::Config, save: impl FnOnce(&str, aster_core::config::Config) -> Option<(String, u32)> + Send + 'static) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(slot) = pending.upgrade() {
+            let mut scheduled = slot.lock().unwrap();
+            if scheduled.is_some() {
+                *scheduled = Some(Box::new(save));
+                return true;
+            }
+        }
+        let slot = Arc::new(SettingsSlot::new(Some(Box::new(save))));
+        *pending = Arc::downgrade(&slot);
+        self.tx.send(Request::SyncConfig(Box::new(move |sealed| {
+            let save = slot.lock().unwrap().take()?;
+            save(sealed, base)
+        }))).is_ok()
+    }
     pub fn command(&self, command: VaultCommand, done: impl FnOnce(Result<VaultReply, VaultIssue>) + Send + 'static) {
-        if let Err(crossbeam_channel::SendError(Request::Vault(_, done))) = self.tx.send(Request::Vault(command, Box::new(done))) {
+        if let Some(Request::Vault(_, done)) = self.send(Request::Vault(command, Box::new(done))) {
             done(Err(VaultIssue::Unavailable));
         }
     }
 
     pub fn manage(&self, action: VaultAction, passphrase: Option<String>, done: impl FnOnce(Result<VaultReply, VaultIssue>) + Send + 'static) {
-        if let Err(crossbeam_channel::SendError(Request::Manage(_, _, done))) = self.tx.send(Request::Manage(action, passphrase, Box::new(done))) {
+        if let Some(Request::Manage(_, _, done)) = self.send(Request::Manage(action, passphrase, Box::new(done))) {
             done(Err(VaultIssue::Unavailable));
         }
     }
 
     fn use_secret(&self, action: SecretUse, passphrase: Option<String>, done: impl FnOnce(UseResult) + Send + 'static) {
-        if let Err(crossbeam_channel::SendError(Request::Use(_, _, done))) = self.tx.send(Request::Use(action, passphrase, Box::new(done))) {
+        if let Some(Request::Use(_, _, done)) = self.send(Request::Use(action, passphrase, Box::new(done))) {
             done(Err(VaultIssue::Unavailable));
         }
     }
 
     pub fn sync_config(&self, load: impl FnOnce(&str) -> Option<(String, u32)> + Send + 'static) -> bool {
-        self.tx.send(Request::SyncConfig(Box::new(load))).is_ok()
+        self.send(Request::SyncConfig(Box::new(load))).is_none()
     }
 
     pub fn read(&self, key: String, done: impl FnOnce(Option<String>) + Send + 'static) {
-        if let Err(crossbeam_channel::SendError(Request::Read(_, done))) = self.tx.send(Request::Read(key, Box::new(done))) {
+        if let Some(Request::Read(_, done)) = self.send(Request::Read(key, Box::new(done))) {
             done(None);
         }
     }
@@ -216,13 +254,13 @@ impl Secrets {
     }
 
     pub(crate) fn resolve_key(&self, resolve: impl FnOnce() -> Option<String> + Send + 'static, done: impl FnOnce(UseResult) + Send + 'static) {
-        if let Err(crossbeam_channel::SendError(Request::ResolveKey(_, done))) = self.tx.send(Request::ResolveKey(Box::new(resolve), Box::new(done))) {
+        if let Some(Request::ResolveKey(_, done)) = self.send(Request::ResolveKey(Box::new(resolve), Box::new(done))) {
             done(Err(VaultIssue::Unavailable));
         }
     }
 
     fn update(&self, key: String, value: Option<String>, done: impl FnOnce(bool) + Send + 'static) {
-        if let Err(crossbeam_channel::SendError(Request::Write(_, _, done))) = self.tx.send(Request::Write(key, value, Box::new(done))) {
+        if let Some(Request::Write(_, _, done)) = self.send(Request::Write(key, value, Box::new(done))) {
             done(false);
         }
     }

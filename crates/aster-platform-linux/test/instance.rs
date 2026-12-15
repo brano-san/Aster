@@ -1,25 +1,80 @@
 use super::*;
+use std::hash::{BuildHasher, RandomState};
+use std::os::unix::fs::DirBuilderExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+struct SocketFixture {
+    path: PathBuf,
+    running: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SocketFixture {
+    fn new() -> Self {
+        let nonce = RandomState::new().hash_one(std::process::id());
+        let dir = std::env::temp_dir().join(format!("as-{nonce:016x}"));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Self { path: dir.join("s"), running: Arc::new(AtomicBool::new(true)), worker: None }
+    }
+
+    fn bind(&self, stage: &str) -> UnixListener {
+        bind_listener(&self.path).unwrap_or_else(|error| {
+            panic!("{stage} {} os={:?} {error}", self.path.display(), error.raw_os_error())
+        })
+    }
+}
+
+impl Drop for SocketFixture {
+    fn drop(&mut self) {
+        let mut failed = false;
+        if let Some(worker) = self.worker.take() {
+            self.running.store(false, Ordering::Release);
+            let _ = UnixStream::connect(&self.path);
+            failed = worker.join().is_err();
+        }
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(lock_path(&self.path));
+        let _ = std::fs::remove_dir(self.path.parent().unwrap());
+        if !std::thread::panicking() { assert!(!failed, "listener panicked"); }
+    }
+}
+
+#[test]
+fn parallel_listener_fixtures_are_isolated_and_cleaned_up() {
+    let first = SocketFixture::new();
+    let second = SocketFixture::new();
+    let path = first.path.clone();
+    assert_ne!(path, second.path);
+    let listener = first.bind("first");
+    let other = second.bind("second");
+    drop(listener);
+    drop(first);
+    assert!(!path.parent().unwrap().exists());
+    assert!(UnixStream::connect(&second.path).is_ok());
+    drop(other);
+}
 
 #[test]
 fn the_first_listener_gets_messages_and_a_second_one_is_refused() {
-    std::env::set_var("ASTER_INSTANCE", format!("aster-test-{}", std::process::id()));
+    let mut fixture = SocketFixture::new();
+    let running = fixture.running.clone();
     let (woke_tx, woke) = channel();
     let (query_tx, query_rx) = channel();
-    let rx = listen_queries(Arc::new(move || {
+    let (rx, worker) = listen_on(fixture.bind("first listener"), Arc::new(move || {
         let _ = woke_tx.send(());
-    }), QuerySink { sender: query_tx, is_launch: |_| false })
-    .expect("first listener");
-    assert!(listen(Arc::new(|| {})).is_none(), "only one instance listens");
+    }), Some(QuerySink { sender: query_tx, is_launch: |_| false }), move || running.load(Ordering::Acquire)).unwrap();
+    fixture.worker = Some(worker);
+    assert_eq!(bind_listener(&fixture.path).unwrap_err().kind(), io::ErrorKind::AddrInUse);
     let worker = std::thread::spawn(move || {
         let request = query_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         request.reply.send(Ok(request.request)).unwrap();
     });
-    assert_eq!(query("pane list").unwrap(), "pane list");
+    assert_eq!(query_at(&fixture.path, "pane list").unwrap(), "pane list");
     worker.join().unwrap();
     assert!(woke.recv_timeout(Duration::from_secs(5)).is_ok());
     for text in ["one", "two \u{442}\u{435}\u{441}\u{442}"] {
-        assert!(send(text));
+        deliver(UnixStream::connect(&fixture.path).unwrap(), text, same_user).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).as_deref(), Ok(text));
         assert!(woke.recv_timeout(Duration::from_secs(5)).is_ok());
     }
@@ -27,12 +82,10 @@ fn the_first_listener_gets_messages_and_a_second_one_is_refused() {
 
 #[test]
 fn instance_binding_preserves_non_socket_entries() {
-    let path = std::env::temp_dir().join(format!("aster-regular-{}", std::process::id()));
-    std::fs::File::create_new(&path).unwrap();
-    assert!(bind_listener(&path).is_err());
-    assert!(path.is_file());
-    std::fs::remove_file(&path).unwrap();
-    std::fs::remove_file(lock_path(&path)).unwrap();
+    let fixture = SocketFixture::new();
+    std::fs::File::create_new(&fixture.path).unwrap();
+    assert!(bind_listener(&fixture.path).is_err());
+    assert!(fixture.path.is_file());
 }
 
 #[test]
@@ -58,14 +111,11 @@ fn a_launch_is_not_delivered_until_the_instance_acknowledges_it() {
 
 #[test]
 fn an_existing_listener_cannot_be_replaced_during_startup() {
-    let path = std::env::temp_dir().join(format!("aster-election-{}", std::process::id()));
-    let first = bind_listener(&path).unwrap();
-    assert!(bind_listener(&path).is_err());
+    let fixture = SocketFixture::new();
+    let first = fixture.bind("initial bind");
+    assert_eq!(bind_listener(&fixture.path).unwrap_err().kind(), io::ErrorKind::AddrInUse);
     drop(first);
-    let next = bind_listener(&path).unwrap();
-    drop(next);
-    std::fs::remove_file(path.clone()).unwrap();
-    std::fs::remove_file(lock_path(&path)).unwrap();
+    drop(fixture.bind("rebind after drop"));
 }
 
 #[test]

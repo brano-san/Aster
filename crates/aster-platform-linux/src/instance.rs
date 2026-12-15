@@ -63,11 +63,15 @@ fn bind_listener(path: &Path) -> io::Result<UnixListener> {
 }
 
 fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>) -> Option<Receiver<String>> {
-    let listener = bind_listener(&path()).ok()?;
+    listen_on(bind_listener(&path()).ok()?, wake, queries, || true).ok().map(|(rx, _)| rx)
+}
+
+fn listen_on(listener: UnixListener, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>, running: impl Fn() -> bool + Send + 'static) -> io::Result<(Receiver<String>, std::thread::JoinHandle<()>)> {
     let (tx, rx) = channel();
     let spawned = std::thread::Builder::new().name("aster-instance".into()).spawn(move || {
         let server = wire::Server::default();
         for stream in listener.incoming() {
+            if !running() { break; }
             let Ok(stream) = stream else { continue };
             if same_user(&stream).is_err() { continue; }
             server.serve(stream, tx.clone(), queries.clone(), wake.clone(), |s, timeout| {
@@ -76,11 +80,15 @@ fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>) -
             });
         }
     });
-    spawned.ok().map(|_| rx)
+    spawned.map(|worker| (rx, worker))
 }
 
 pub fn query(message: &str) -> io::Result<String> {
-    let mut stream = UnixStream::connect(path())?;
+    query_at(&path(), message)
+}
+
+fn query_at(path: &Path, message: &str) -> io::Result<String> {
+    let mut stream = UnixStream::connect(path)?;
     same_user(&stream)?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
     wire::write_request(&mut stream, message)?;

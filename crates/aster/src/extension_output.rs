@@ -120,6 +120,18 @@ struct PendingLine {
 }
 
 impl PendingLine {
+    fn discard(&mut self, lost: &mut u64, gap: bool) {
+        *lost += (self.text.len() - self.published) as u64;
+        let mut pem = self.pem;
+        let partial = !self.text.is_empty();
+        let prefix = self.text.trim_start();
+        let possible_header = prefix.contains('\x1b') || "-----BEGIN ".starts_with(prefix) || prefix.starts_with("-----BEGIN ");
+        if gap || partial && possible_header {
+            pem.observe("-----BEGIN PRIVATE KEY-----");
+        }
+        *self = Self { pem, discarded: self.discarded || gap || partial, ..Default::default() };
+    }
+
     fn flush(&mut self, patterns: &Patterns, output: &mut String, complete: bool, now: Instant) {
         let mut end = self.text.len();
         if !complete && self.release.is_some_and(|release| now < release) {
@@ -199,8 +211,8 @@ impl Stream {
     }
 
     pub fn privacy_changed(&mut self) {
-        for (pane, line) in std::mem::take(&mut self.pending) {
-            if let Some((_, lost)) = self.positions.get_mut(&pane) { *lost += (line.text.len() - line.published) as u64; }
+        for (pane, line) in &mut self.pending {
+            if let Some((_, lost)) = self.positions.get_mut(pane) { line.discard(lost, false); }
         }
     }
 
@@ -233,8 +245,7 @@ impl Stream {
                 let skipped = end.saturating_sub(*cursor);
                 if skipped > 0 && patterns.is_some() {
                     let line = self.pending.entry(pane).or_default();
-                    *lost += (line.text.len() - line.published) as u64;
-                    *line = PendingLine { discarded: true, pem: line.pem, ..Default::default() };
+                    line.discard(lost, true);
                 }
                 *lost += skipped;
                 *cursor = end;
@@ -265,8 +276,7 @@ impl Stream {
                 Some(patterns) => {
                     let line = self.pending.entry(pane).or_default();
                     if skipped != 0 {
-                        *lost += (line.text.len() - line.published) as u64;
-                        *line = PendingLine { discarded: true, pem: line.pem, ..Default::default() };
+                        line.discard(lost, true);
                     }
                     let text = line.feed(patterns, &text, now, lost);
                     if let Some(at) = line.due { schedule(&mut work.deadlines, pane, at); }

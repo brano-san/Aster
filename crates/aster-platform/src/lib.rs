@@ -329,6 +329,14 @@ pub trait Platform: 'static {
         Self::prepare_child(&mut command);
         command
     }
+    fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+        Self::child_command(program)
+    }
+    fn proxy_command(script: &str) -> std::io::Result<std::process::Command> {
+        let mut command = Self::hidden_command("sh");
+        command.arg("-c").arg(script);
+        Ok(command)
+    }
     fn local_datetime(epoch: u64) -> Option<[u16; 6]>;
     fn local_hms(epoch: u64) -> Option<[u16; 3]> {
         Self::local_datetime(epoch).map(|[_, _, _, h, m, s]| [h, m, s])
@@ -355,6 +363,9 @@ pub trait Platform: 'static {
     fn ssh_command() -> Option<String>;
     fn process_cwd(pid: u32) -> Option<String>;
     fn child_processes(pid: u32) -> Vec<String>;
+    fn probe_children(pids: &[u32]) -> std::io::Result<Vec<String>> {
+        Ok(pids.iter().flat_map(|&pid| Self::child_processes(pid)).collect())
+    }
     fn foreground_child(pid: u32) -> Option<(u32, String)>;
     fn foreground_children(pids: &[u32]) -> Vec<Option<(u32, String)>> {
         pids.iter().copied().map(Self::foreground_child).collect()

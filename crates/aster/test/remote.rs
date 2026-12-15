@@ -52,3 +52,93 @@ fn remote_view_reply_follows_moved_split() {
     let progress = FileReply::Progress { id: 1, done: 1, total: 3 };
     assert_eq!(reply_window(2, Some(&source), &source, &progress, |_| panic!()), Some(2));
 }
+
+#[test]
+fn proxy_script_is_one_prepared_argument() {
+    #[cfg(windows)]
+    use aster_platform_windows::Windows as Native;
+    #[cfg(target_os = "linux")]
+    use aster_platform_linux::Linux as Native;
+    let script = "example --host 'two words'";
+    let command = <Native as aster_platform::Platform>::proxy_command(script).unwrap();
+    let switch = if cfg!(windows) { "/C" } else { "-c" };
+    assert!(command.get_args().eq([switch, script]));
+}
+
+#[test]
+fn closed_ssh_events_do_not_discard_the_last_download_before_exit() {
+    let (files, replies) = crossbeam_channel::unbounded();
+    let (events, updates) = crossbeam_channel::unbounded::<aster_ssh::console::SshEvent>();
+    let (ended, exits) = crossbeam_channel::unbounded();
+    let mut messages = Vec::new();
+    drop(events);
+    files.send(sftp::Reply::Downloaded { id: 8, local: "result".into() }).unwrap();
+    ended.send((1, 2, 3, Some(0))).unwrap();
+    forward(replies, updates, exits, |update| {
+        messages.push(match update {
+            Update::File(FileReply::Downloaded { id: 8, .. }) => "file",
+            Update::Exit((1, 2, 3, Some(0))) => "exit",
+            _ => panic!(),
+        });
+        true
+    });
+    assert_eq!(messages, ["file", "exit"]);
+}
+
+#[test]
+fn ssh_requires_both_workers_before_connecting() {
+    let stream = aster_core::profile::Stream { timestamps: Some(true), ..Default::default() };
+    for count in 0..2 {
+        crate::worker::fail_after(count);
+        assert!(prepare(Some(&stream), 1).is_err());
+    }
+    assert!(prepare(None, 1).is_ok());
+}
+
+#[test]
+fn stalled_ui_gets_latest_progress_for_each_transfer_before_terminals() {
+    let mut delivered = Vec::new();
+    let mut pending = Pending::default();
+    let mut deliver = |update| {
+        if let Some(message) = pending.enqueue(update) { delivered.push(message); }
+    };
+    for done in 1..=10 {
+        for id in 1..=8 { deliver(Update::File(FileReply::Progress { id, done, total: 11 })); }
+    }
+    deliver(Update::File(FileReply::Downloaded { id: 1, local: "result".into() }));
+    deliver(Update::Exit((1, 2, 3, Some(0))));
+    eprintln!("MEASURE remote wake_requests={}", delivered.len());
+    assert_eq!(delivered.len(), 10);
+    for (i, update) in delivered.into_iter().map(Delivery::take).enumerate() {
+        match update {
+            Update::File(FileReply::Progress { id, done: 10, .. }) => assert_eq!(id, i as u64 + 1),
+            Update::File(FileReply::Downloaded { id: 1, .. }) => assert_eq!(i, 8),
+            Update::Exit(_) => assert_eq!(i, 9),
+            _ => panic!(),
+        }
+    }
+}
+
+#[test]
+fn consumed_progress_is_queued_again_and_sessions_do_not_mix() {
+    let mut a = Pending::default();
+    let mut b = Pending::default();
+    let update = || Update::File(FileReply::Progress { id: 4, done: 2, total: 8 });
+    let first = a.enqueue(update()).unwrap();
+    assert!(b.enqueue(update()).is_some());
+    assert!(a.enqueue(update()).is_none());
+    first.take();
+    assert!(a.enqueue(update()).is_some());
+}
+
+#[test]
+fn key_file_order_builds_a_bounded_number_of_sort_keys() {
+    let mut list: Vec<_> = (0..4096).map(|i| (format!("Key-{:04}", i * 701 % 4096), i % 3 == 0)).collect();
+    list.extend([("a".into(), false), ("A".into(), false), ("a".into(), true)]);
+    let mut expected = list.clone();
+    expected.sort_by_key(|(name, dir)| (!dir, name.to_lowercase(), name.clone()));
+    let (calls, _, bytes) = crate::session_writer::allocations(|| sort_key_files(&mut list));
+    eprintln!("MEASURE key directory allocations={calls} bytes={bytes}");
+    assert_eq!(list, expected);
+    assert!(calls <= list.len() * 2 + 1);
+}

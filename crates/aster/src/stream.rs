@@ -107,19 +107,31 @@ fn local_timestamp(received: std::time::SystemTime) -> [u16; 4] {
     [h, m, s, time.subsec_millis() as u16]
 }
 
-pub fn wrap(spawned: Spawned, stream: Option<&Stream>) -> Spawned {
-    wrap_with_drain(spawned, stream, Some(DRAIN))
+pub struct Prepared(Option<(aster_proto::stream::StreamOptions, crate::worker::Worker)>);
+
+impl Prepared {
+    pub fn new(stream: Option<&Stream>) -> io::Result<Self> {
+        let options = stream.map(Stream::options).filter(|options| !options.is_plain());
+        Ok(Self(match options {
+            None => None,
+            Some(options) => Some((options, crate::worker::Worker::prepare("aster-stream".into())?)),
+        }))
+    }
+
+    pub fn spawn(stream: Option<&Stream>, launch: impl FnOnce() -> Result<Spawned, aster_platform::PlatformError>) -> Result<Spawned, aster_platform::PlatformError> {
+        let prepared = Self::new(stream).map_err(|error| aster_platform::PlatformError::new(-1, error.to_string()))?;
+        Ok(prepared.attach(launch()?, Some(DRAIN)))
+    }
+
+    pub fn wrap(self, spawned: Spawned) -> Spawned { self.attach(spawned, Some(DRAIN)) }
+
+    pub fn attach(self, spawned: Spawned, timeout: Option<std::time::Duration>) -> Spawned {
+        let Some((options, worker)) = self.0 else { return spawned };
+        wrap_display(spawned, options, timeout, Arc::default(), worker)
+    }
 }
 
-pub fn wrap_with_drain(spawned: Spawned, stream: Option<&Stream>, timeout: Option<std::time::Duration>) -> Spawned {
-    let options = match stream.map(Stream::options) {
-        Some(options) if !options.is_plain() => options,
-        _ => return spawned,
-    };
-    wrap_display(spawned, options, timeout, Arc::default())
-}
-
-fn wrap_display(spawned: Spawned, mut options: aster_proto::stream::StreamOptions, timeout: Option<std::time::Duration>, data_tx: Arc<Display>) -> Spawned {
+fn wrap_display(spawned: Spawned, mut options: aster_proto::stream::StreamOptions, timeout: Option<std::time::Duration>, data_tx: Arc<Display>, worker: crate::worker::Worker) -> Spawned {
     let Spawned { pty, mut reader, writer, raw, wait } = spawned;
     let pty: Arc<dyn Pty> = pty.into();
     let stop = crate::pty_read::Stop::new(&pty);
@@ -180,14 +192,10 @@ fn wrap_display(spawned: Spawned, mut options: aster_proto::stream::StreamOption
         }
     };
     let end = display.clone();
-    let started = std::thread::Builder::new().name("aster-stream".into()).spawn(move || {
+    worker.run(move || {
         receive();
         end.finish();
     });
-    if let Err(error) = started {
-        display.finish();
-        tracing::error!("stream thread: {error}");
-    }
     let (drained, finished) = crossbeam_channel::bounded::<()>(0);
     Spawned {
         pty: Box::new(StreamPty { login, stop, inner: pty, line: Arc::downgrade(&line), outgoing: Arc::downgrade(&outgoing), display: display.clone() }),

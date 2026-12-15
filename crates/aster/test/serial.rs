@@ -5,7 +5,7 @@ const WAIT: Duration = Duration::from_secs(5);
 
 fn failed_attempt(serial: &mut Serial) -> Option<u32> {
     let (notice, received) = bounded(1);
-    let mut spawned = serial.connect_with(|_| Err("port unavailable".into()), move |s| notice.send(s).unwrap());
+    let mut spawned = serial.connect_with(|_| Err("port unavailable".into()), move |s| notice.send(s).unwrap()).unwrap();
     let wait = std::thread::spawn(spawned.wait);
     let mut output = String::new();
     spawned.reader.read_to_string(&mut output).unwrap();
@@ -35,17 +35,21 @@ fn unplug_retries_the_same_port_and_settings_until_it_opens_again() {
         let mut spawned = serial.connect_with(move |settings| {
             assert_eq!(settings, &expected);
             Ok(session::Connection { output, input, exit, control })
-        }, move |s| notice.send(s).unwrap());
+        }, move |s| notice.send(s).unwrap()).unwrap();
         assert_eq!(serial.keys(b"\x1b"), KeysAction::Write);
         let wait = std::thread::spawn(spawned.wait);
         spawned.writer.write_all(b"hello").unwrap();
         assert_eq!(from_host.recv_timeout(WAIT).unwrap(), Input::Data(b"hello".to_vec()));
-        serial.control(SerialControl::Baud(38400));
-        serial.control(SerialControl::Break);
+        let deliver = |command| {
+            let Some(crate::session_writer::Out::SerialControl(input, message)) = command else { panic!() };
+            input.send(message).unwrap();
+        };
+        deliver(serial.control(SerialControl::Baud(38400)));
+        deliver(serial.control(SerialControl::Break));
         assert_eq!(from_host.recv_timeout(WAIT).unwrap(), Input::SetBaud(38400));
         assert_eq!(from_host.recv_timeout(WAIT).unwrap(), Input::Break);
         feedback.send(DriverControl::Baud(38400)).unwrap();
-        serial.control(SerialControl::Baud(65432));
+        deliver(serial.control(SerialControl::Baud(65432)));
         assert_eq!(from_host.recv_timeout(WAIT).unwrap(), Input::SetBaud(65432));
         feedback.send(DriverControl::BaudFailed(65432, "unsupported rate".into())).unwrap();
         feedback.send(DriverControl::BreakFailed("line unavailable".into())).unwrap();
@@ -77,7 +81,7 @@ fn line_mode_finishes_cleanly_when_the_user_closes_an_open_port() {
     let (input, from_host) = unbounded();
     let (closed, exit) = bounded(1);
     let (_feedback, control) = unbounded();
-    let mut spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), |s| panic!("{s}"));
+    let mut spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), |s| panic!("{s}")).unwrap();
     let wait = std::thread::spawn(spawned.wait);
     spawned.writer.write_all(b"ab").unwrap();
     assert!(from_host.try_recv().is_err());
@@ -138,7 +142,7 @@ fn serial_rollback_never_opens_port() {
             let (_feedback, control) = unbounded();
             opened.send("connected").unwrap();
             Ok(session::Connection { output, input, exit, control })
-        }, |_| {});
+        }, |_| {}).unwrap();
         let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
         let start = Start {
             log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
@@ -173,7 +177,7 @@ fn overrun_survives_the_last_clear_screen_block() {
     device.send(vec![42; crate::session_output::DISPLAY_LIMIT - tail.len()]).unwrap();
     device.send(tail.to_vec()).unwrap();
     device.send(vec![1]).unwrap();
-    let mut spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), move |s| notice.send(s).unwrap());
+    let mut spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), move |s| notice.send(s).unwrap()).unwrap();
     let wait = std::thread::spawn(spawned.wait);
     assert_eq!(commands.recv_timeout(WAIT).unwrap(), Input::Close);
     finished.send(0).unwrap();
@@ -184,4 +188,22 @@ fn overrun_survives_the_last_clear_screen_block() {
     assert!(in_band.is_empty());
     assert_eq!(serial.take_overrun().as_deref(), Some(aster_core::i18n::t("remote output exceeds the size limit")));
     assert_eq!(serial.take_overrun(), None);
+}
+
+#[test]
+fn queued_serial_commands_cannot_overtake_keys() {
+    use crate::session_writer::{Out, Prompts, Writer};
+    let (sender, received) = unbounded();
+    let mut serial = Serial::new("COM3:19200", None).unwrap();
+    serial.input = Some(sender.clone());
+    let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+    let mut writer = Writer { writer: Box::new(Keys(sender)), raw: None, protected: None, terminal, prompts: Prompts::new() };
+    let (tx, rx) = unbounded();
+    tx.send(Out::Keys(vec![1])).unwrap();
+    tx.send(serial.control(SerialControl::Baud(57600)).unwrap()).unwrap();
+    tx.send(Out::Keys(vec![2])).unwrap();
+    tx.send(serial.control(SerialControl::Break).unwrap()).unwrap();
+    drop(tx);
+    writer.run(rx, true).unwrap();
+    assert_eq!(received.try_iter().collect::<Vec<_>>(), [Input::Data(vec![1]), Input::SetBaud(57600), Input::Data(vec![2]), Input::Break]);
 }

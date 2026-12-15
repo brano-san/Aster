@@ -124,6 +124,22 @@ struct State {
 }
 
 impl State {
+    fn publish(&mut self, input: &[u8]) {
+        use std::borrow::Cow;
+        let clean = self.protected.as_mut().map_or(Cow::Borrowed(input), |filter| filter.filter_chunk(input));
+        self.replay.push(&clean);
+        let mut live = None;
+        let mut filtered = None;
+        let origin = self.protected_origin;
+        self.attached.retain(|id, tx| {
+            let block = match &clean {
+                Cow::Owned(bytes) if Some(*id) != origin => filtered.get_or_insert_with(|| Arc::from(bytes.as_slice())),
+                _ => live.get_or_insert_with(|| Arc::from(input)),
+            };
+            tx.push(block)
+        });
+    }
+
     fn replay_snapshot(&self) -> Vec<u8> {
         let mut replay = self.replay.snapshot();
         if let Some(filter) = &self.protected { replay.extend(filter.pending()); }
@@ -290,17 +306,7 @@ impl Host {
                 }
                 let n = match reader.read(&mut buf) { Ok(0) => break,Ok(n) => n,Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,Err(_) => break };
                 let mut state = output.state.lock().unwrap();
-                let clean = state.protected.as_mut().map(|filter| filter.filter(&buf[..n]));
-                state.replay.push(clean.as_deref().unwrap_or(&buf[..n]));
-                if !state.attached.is_empty() {
-                    let live: Arc<[u8]> = Arc::from(&buf[..n]);
-                    let clean = clean.map(Arc::<[u8]>::from);
-                    let origin = state.protected_origin;
-                    state.attached.retain(|id, tx| {
-                        let bytes = if Some(*id) == origin { &live } else { clean.as_ref().unwrap_or(&live) };
-                        tx.push(bytes)
-                    });
-                }
+                state.publish(&buf[..n]);
             }
         });
         let host = self.clone();

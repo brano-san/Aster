@@ -4,10 +4,15 @@ use std::process::Command;
 struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    fn new() -> Self { Self::at(unix_nanos()) }
+
+    fn at(stamp: u128) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
         fs::create_dir_all(&root).unwrap();
-        let path = root.join(format!("sync-test-{}-{}", std::process::id(), unix_nanos()));
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!("sync-test-{}-{stamp}-{id}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -202,4 +207,13 @@ fn saving_an_edit_keeps_settings_downloaded_since_the_edit_started() {
     assert_eq!(saved.appearance.opacity, 0.8);
     assert_eq!(saved.terminal.scrollback_lines, 1200);
     assert!(saved.sync.last_synced > 0);
+}
+
+#[test]
+fn sync_fixtures_with_identical_timestamps_are_distinct() {
+    let first = TempDir::at(1);
+    let second = TempDir::at(1);
+    assert_ne!(first.0, second.0);
+    drop(first);
+    assert!(second.0.is_dir());
 }

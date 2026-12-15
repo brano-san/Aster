@@ -1,4 +1,12 @@
 use super::*;
+
+fn wrap(spawned: Spawned, stream: Option<&Stream>) -> Spawned {
+    Prepared::new(stream).unwrap().wrap(spawned)
+}
+
+fn wrap_with_drain(spawned: Spawned, stream: Option<&Stream>, timeout: Option<Duration>) -> Spawned {
+    Prepared::new(stream).unwrap().attach(spawned, timeout)
+}
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use aster_core::profile::{InputMode, LoginStep};
 use aster_platform::Pty;
@@ -216,7 +224,7 @@ fn writer_error_is_reported_once_while_reader_is_live() {
     assert!(session.input(crate::session::SessionInput::Keys(b"ab".to_vec())));
     let (window, pane, id, event) = events.recv_timeout(WAIT).unwrap();
     assert_eq!((window, pane, id), (2, 3, session.id()));
-    assert!(matches!(event, SessionEvent::InputFailed));
+    assert!(matches!(event, SessionEvent::InputFailed(io::ErrorKind::BrokenPipe)));
     assert!(!session.type_secret("x".into(), false));
     session.move_output(OutputFlow::new(|| {}));
     assert!(!session.accepts_input());
@@ -296,7 +304,7 @@ fn transformed_backlog() {
         let mut child = fake().spawned;
         child.reader = Box::new(Burst { left, sent });
         let display = Arc::new(Display::default());
-        let mut spawned = wrap_display(child, options.options(), None, display.clone());
+        let mut spawned = wrap_display(child, options.options(), None, display.clone(), crate::worker::Worker::prepare("test".into()).unwrap());
         let queued = display.wait_full();
         let read: usize = reads.try_iter().sum();
         assert_eq!(queued, crate::session_output::DISPLAY_LIMIT);
@@ -393,4 +401,34 @@ fn silent_descendant_releases_direct_and_transformed_readers() {
         dropped.recv_timeout(Duration::from_secs(1)).unwrap();
         drop(session);
     }
+}
+
+#[test]
+fn transform_worker_failure_prevents_opening_the_transport() {
+    crate::worker::fail_after(0);
+    assert!(Prepared::spawn(Some(&line_mode()), || panic!("opened transport")).is_err());
+    assert!(crate::worker::Worker::prepare("following".into()).is_ok());
+}
+
+#[test]
+fn writer_flush_failure_disables_input_and_retains_its_category() {
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> { Ok(data.len()) }
+        fn flush(&mut self) -> io::Result<()> { Err(io::Error::new(io::ErrorKind::BrokenPipe, "sensitive")) }
+    }
+    use crate::session::{OutputFlow, RawOutput, Session, SessionEvent, Start};
+    let mut fake = fake();
+    fake.spawned.writer = Box::new(Closed);
+    let (notes, events) = unbounded();
+    let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+    let session = Session::try_start(Start {
+        log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
+        flow: OutputFlow::new(|| {}), raw_output: RawOutput::default(), window: 2, pane: 3,
+        downloads: Default::default(), exits: unbounded().0, notes,
+    }, fake.spawned, terminal).ok().unwrap();
+    assert!(session.input(crate::session::SessionInput::Keys(vec![1])));
+    let event = events.recv_timeout(WAIT).unwrap().3;
+    assert!(!session.accepts_input());
+    assert!(matches!(event, SessionEvent::InputFailed(io::ErrorKind::BrokenPipe)));
 }

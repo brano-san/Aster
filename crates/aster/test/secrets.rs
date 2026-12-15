@@ -243,7 +243,7 @@ fn an_idle_worker_locks_and_wakes_the_windows_at_the_deadline() {
     assert!(!expired.view.unlocked);
     assert!(expired.view.entries.is_empty());
     assert!(expired.sealed.is_none());
-    let secrets = Secrets { tx };
+    let secrets = Secrets { tx, pending: Arc::default() };
     assert_eq!(secrets.get("ssh:host"), None);
     assert_eq!(os.calls.load(Ordering::SeqCst), 0);
     drop(secrets);
@@ -255,7 +255,7 @@ fn a_queued_read_at_expiry_cannot_access_the_vault_or_os_store() {
     let (mut store, os, updates) = unlocked_store(Duration::from_secs(60));
     let (tx, rx) = unbounded();
     let (done, read) = bounded(1);
-    let secrets = Secrets { tx };
+    let secrets = Secrets { tx, pending: Arc::default() };
     secrets.read("ssh:host".into(), move |value| { done.send(value).unwrap(); });
     drop(secrets);
     store.run(rx);
@@ -402,4 +402,56 @@ fn queued_delete_is_not_confirmed_before_unlock() {
     reply(Some("master".into()));
     assert_eq!(results.recv_timeout(Duration::from_secs(15)).unwrap(), Ok(None));
     assert!(Vault::open(&h.sealed.lock().unwrap(), "master").unwrap().secrets.is_empty());
+}
+
+#[test]
+fn closing_eight_sessions_releases_vault_waiters_without_passwords() {
+    let h = Harness::with_minutes(Vault::default().seal("master"), 0);
+    let (asks, prompts) = unbounded();
+    let (done, results) = unbounded();
+    let mut leases = Vec::new();
+    for _ in 0..8 {
+        let asks = asks.clone();
+        let done = done.clone();
+        let (lease, cancel) = bounded::<()>(0);
+        leases.push(lease);
+        let route = WindowSecrets::new(h.secrets.clone(), move |_, reply| asks.send(reply).unwrap()).until_closed(cancel);
+        std::thread::spawn(move || { let _ = done.send(route.get("ssh:pending")); });
+    }
+    let pending: Vec<_> = (0..8).map(|_| prompts.recv_timeout(Duration::from_secs(15)).unwrap()).collect();
+    drop(leases);
+    for _ in 0..8 { assert_eq!(results.recv_timeout(Duration::from_secs(3)).unwrap(), None); }
+    for reply in pending { reply(Some("wrong".into())); }
+    let route = WindowSecrets::new(h.secrets.clone(), |_, reply| reply(None));
+    assert_eq!(route.get("ssh:next"), None);
+    assert!(prompts.is_empty());
+}
+
+#[test]
+fn adjacent_settings_keep_first_base_last_revision_and_secret_boundaries() {
+    use aster_core::config::Config;
+    let (tx, rx) = unbounded();
+    let secrets = Secrets { tx, pending: Arc::default() };
+    let (results, seen) = unbounded();
+    for revision in 0..100 {
+        if revision == 50 { secrets.read("barrier".into(), |_| {}); }
+        let mut base = Config::default();
+        base.vault.remember_minutes = revision;
+        let next = base.clone();
+        let reply = results.clone();
+        assert!(secrets.save_settings(base, move |_, base| {
+            reply.send((base.vault.remember_minutes, next.vault.remember_minutes)).unwrap();
+            None
+        }));
+    }
+    let saves = rx.len() - 1;
+    eprintln!("MEASURE settings saves={saves} config_inline_bytes={}", saves * 2 * size_of::<Config>());
+    for request in rx.try_iter() {
+        match request {
+            Request::SyncConfig(save) => { save(""); }
+            Request::Read(_, _) => assert_eq!(seen.len(), 1),
+            _ => panic!(),
+        }
+    }
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), [(0, 49), (50, 99)]);
 }

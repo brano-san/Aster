@@ -60,7 +60,7 @@ impl Serial {
         Ok(Self { settings, stream, input: None, applied_baud: Arc::default(), can_retry: false, overrun: Arc::default() })
     }
 
-    pub fn connect(&mut self, connected: impl FnOnce() + Send + 'static, report: impl Fn(String) + Send + 'static) -> Spawned {
+    pub fn connect(&mut self, connected: impl FnOnce() + Send + 'static, report: impl Fn(String) + Send + 'static) -> io::Result<Spawned> {
         #[cfg(windows)]
         use aster_platform_windows::serial::configure;
         #[cfg(target_os = "linux")]
@@ -72,7 +72,8 @@ impl Serial {
         }, report)
     }
 
-    fn connect_with(&mut self, open: impl FnOnce(&Settings) -> Result<session::Connection, String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> Spawned {
+    fn connect_with(&mut self, open: impl FnOnce(&Settings) -> Result<session::Connection, String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> io::Result<Spawned> {
+        let stream = crate::stream::Prepared::new(self.stream.as_ref())?;
         let (input, keys) = unbounded();
         let output = Arc::new(Display::default());
         let (drained, finished) = bounded::<()>(0);
@@ -116,7 +117,7 @@ impl Serial {
                 code
             }),
         };
-        crate::stream::wrap_with_drain(spawned, self.stream.as_ref(), None)
+        Ok(stream.attach(spawned, None))
     }
 
     pub fn take_overrun(&self) -> Option<String> {
@@ -144,7 +145,7 @@ impl Serial {
         }
     }
 
-    pub fn control(&mut self, control: SerialControl) {
+    pub fn control(&mut self, control: SerialControl) -> Option<crate::session_writer::Out> {
         let message = match control {
             SerialControl::Baud(baud) => {
                 if self.input.is_none() {
@@ -154,9 +155,7 @@ impl Serial {
             }
             SerialControl::Break => Input::Break,
         };
-        if let Some(input) = &self.input {
-            let _ = input.send(message);
-        }
+        Some(crate::session_writer::Out::SerialControl(self.input.clone()?, message))
     }
 }
 

@@ -1,5 +1,35 @@
 use std::time::{Duration, Instant};
 
+#[derive(Default)]
+pub struct IdleUploads(std::collections::HashMap<aster_platform::WindowId, Instant>);
+
+impl IdleUploads {
+    pub fn submitted(&mut self, id: aster_platform::WindowId, uploads: &mut aster_gfx::text::Uploads) {
+        uploads.clear();
+        if uploads.data.capacity() > 16 * 1024 * 1024 {
+            self.0.insert(id, Instant::now() + Duration::from_secs(2));
+        } else if !self.0.is_empty() { self.0.remove(&id); }
+    }
+
+    pub fn hidden(&mut self, id: aster_platform::WindowId, uploads: &mut aster_gfx::text::Uploads) {
+        self.0.remove(&id);
+        uploads.release_idle();
+    }
+
+    pub fn expire(&mut self, now: Instant, mut release: impl FnMut(aster_platform::WindowId)) -> Option<Instant> {
+        let mut next = None;
+        self.0.retain(|&id, at| {
+            if *at <= now {
+                release(id);
+                return false;
+            }
+            next = Some(next.map_or(*at, |previous: Instant| previous.min(*at)));
+            true
+        });
+        next
+    }
+}
+
 const DELAYS: [u64; 3] = [100, 400, 1600];
 
 #[derive(Default)]

@@ -57,28 +57,33 @@ struct Family {
 }
 
 pub fn children(pid: u32) -> Vec<(u32, String)> {
-    families(&[pid]).remove(&pid).unwrap_or_default().children
+    families(&[pid]).unwrap_or_default().remove(&pid).unwrap_or_default().children
 }
 
 pub fn foreground_children(pids: &[u32]) -> Vec<Option<(u32, String)>> {
-    let families = families(pids);
+    let families = families(pids).unwrap_or_default();
     pids.iter().map(|pid| {
         let children = &families.get(pid)?.children;
         (children.len() == 1).then(|| children[0].clone())
     }).collect()
 }
 
-fn families(pids: &[u32]) -> std::collections::HashMap<u32, Family> {
+pub fn probe_children(pids: &[u32]) -> std::io::Result<Vec<String>> {
+    let mut families = families(pids)?;
+    Ok(pids.iter().filter_map(|pid| families.remove(pid)).flat_map(|family| family.children.into_iter().map(|(_, name)| name)).collect())
+}
+
+fn families(pids: &[u32]) -> std::io::Result<std::collections::HashMap<u32, Family>> {
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
     let mut families: std::collections::HashMap<_, _> = pids.iter().map(|&pid| (pid, Family::default())).collect();
-    if families.is_empty() { return families; }
+    if families.is_empty() { return Ok(families); }
     unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return families };
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(std::io::Error::other)?;
         #[cfg(test)]
         tests::SNAPSHOTS.with(|n| n.set(n.get() + 1));
         let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-        while more {
+        let mut more = Process32FirstW(snapshot, &mut entry);
+        while more.is_ok() {
             let pid = entry.th32ProcessID;
             let parent = entry.th32ParentProcessID;
             let own = families.contains_key(&pid);
@@ -94,9 +99,14 @@ fn families(pids: &[u32]) -> std::collections::HashMap<u32, Family> {
                     }
                 }
             }
-            more = Process32NextW(snapshot, &mut entry).is_ok();
+            more = Process32NextW(snapshot, &mut entry);
         }
         let _ = CloseHandle(snapshot);
+        if let Err(error) = more {
+            if error.code() != windows::Win32::Foundation::ERROR_NO_MORE_FILES.to_hresult() {
+                return Err(std::io::Error::other(error));
+            }
+        }
     }
     for (&pid, Family { own, children }) in &mut families {
         if children.is_empty() { continue; }
@@ -104,7 +114,7 @@ fn families(pids: &[u32]) -> std::collections::HashMap<u32, Family> {
         children.retain(|(_, name)| !name.eq_ignore_ascii_case(own) && !name.eq_ignore_ascii_case("conhost.exe") && !name.eq_ignore_ascii_case("OpenConsole.exe"));
         children.retain(|&(id, _)| may_be_child(born, created(id)));
     }
-    families
+    Ok(families)
 }
 
 fn created(pid: u32) -> Option<u64> {

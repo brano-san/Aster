@@ -285,7 +285,7 @@ fn serve<P: Platform>(endpoint: &str) -> io::Result<()> {
                     let stream: Option<Stream> = if options.is_empty() { None } else {
                         Some(serde_json::from_str(options).map_err(|error| PlatformError::new(-1, format!("invalid terminal stream options: {error}")))?)
                     };
-                    P::spawn(request).map(|spawned| crate::stream::wrap(spawned, stream.as_ref()))
+                    crate::stream::Prepared::spawn(stream.as_ref(), || P::spawn(request))
                 };
                 if let Err(error) = host.serve(connection, &token, &spawn) {
                     if !matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {

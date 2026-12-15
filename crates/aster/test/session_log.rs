@@ -178,3 +178,19 @@ fn shutdown_closes_admission_before_draining_the_log() {
     assert!(matches!(rx.try_recv(), Ok(Message::Data(bytes)) if bytes == b"two"));
     assert!(matches!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)));
 }
+
+impl Log {
+    pub(crate) fn pause_writer(&self) -> impl FnOnce() -> (usize, Vec<u8>, bool) {
+        let (tx, rx) = bounded(512);
+        let overflow = Arc::new(AtomicBool::new(false));
+        self.state.lock().unwrap().writer = Some(Writer { tx, overflow: overflow.clone() });
+        move || {
+            let count = rx.len();
+            let bytes = rx.try_iter().flat_map(|message| match message {
+                Message::Data(data) => data,
+                Message::Mask(_) => unreachable!(),
+            }).collect();
+            (count, bytes, overflow.load(Ordering::Acquire))
+        }
+    }
+}

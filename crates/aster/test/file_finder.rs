@@ -96,3 +96,30 @@ fn reader_error_waits_for_the_index_process_before_returning() {
     assert!(matches!(result, Err(DiffError::Reader)));
     assert!(waited);
 }
+
+#[test]
+fn ranking_all_matching_paths_allocates_only_for_the_best_results() {
+    let paths = (0..FILE_LIMIT).map(|id| format!("src/core/{id:06}")).collect::<Vec<_>>();
+    let mut best = Vec::new();
+    let (calls, _, bytes) = crate::session_writer::allocations(|| {
+        search(Path::new("."), &paths, "srccore/", || false, |hits| best = hits).unwrap();
+    });
+    eprintln!("MEASURE ranked={} winners={} allocations={calls} bytes={bytes}", paths.len(), best.len());
+    assert!(calls < RESULT_LIMIT * 2);
+    assert_eq!(best.len(), RESULT_LIMIT);
+    assert!(best.iter().zip(&paths).all(|(hit, path)| &hit.relative == path));
+}
+
+#[test]
+fn scores_match_highlighted_rank_for_empty_unicode_and_ties() {
+    let paths = ["é/Ab", "test/a", "test/b", "É/ab", "test/a"].map(str::to_owned);
+    for query in ["", "é", "a", "missing"] {
+        let mut expected = paths.iter().enumerate().filter_map(|(i, path)| {
+            Some((std::cmp::Reverse(aster_core::fuzzy::fuzzy(query, path)?.score), i))
+        }).collect::<Vec<_>>();
+        expected.sort();
+        search(Path::new("."), &paths, query, || false, |hits| {
+            assert!(hits.iter().map(|hit| &hit.relative).eq(expected.iter().map(|(_, i)| &paths[*i])));
+        }).unwrap();
+    }
+}

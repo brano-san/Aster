@@ -363,3 +363,57 @@ fn overrun_during_replay_revokes_old_commands_before_resume() {
     assert!(aborted.try_recv().is_ok());
     drop(output);
 }
+
+include!("allocations.rs");
+
+fn protected_state() -> State {
+    State {
+        info: SessionInfo { id: 1, pid: 12, profile_id: None, title: String::new(), cwd: String::new(), cols: 80, rows: 24 },
+        replay: Replay(VecDeque::with_capacity(REPLAY_LIMIT)), protected: Some(Default::default()), protected_origin: Some(1),
+        attached: HashMap::new(), claimed: false, ended: false, exit: None,
+    }
+}
+
+#[test]
+fn unchanged_host_blocks_are_shared_after_protected_input() {
+    let mut state = protected_state();
+    let data = vec![b'x'; 64 * 1024];
+    let mut calls = 0;
+    let mut bytes = 0;
+    for _ in 0..16 {
+        let (first, original) = crate::host_backlog::subscribe();
+        let (second, filtered) = crate::host_backlog::subscribe();
+        state.attached.extend([(1, first), (2, second)]);
+        let (count, _, allocated) = allocations(|| {
+            for _ in 0..64 { state.publish(&data); }
+        });
+        calls += count;
+        bytes += allocated;
+        state.attached.clear();
+        let mut addresses = Vec::new();
+        original.drain(|block| { addresses.push(block.as_ptr()); Ok(()) }).unwrap();
+        let mut index = 0;
+        filtered.drain(|block| { assert_eq!(block, data); assert_eq!(block.as_ptr(), addresses[index]); index += 1; Ok(()) }).unwrap();
+        assert_eq!(index, 64);
+    }
+    eprintln!("MEASURE host allocations={calls} bytes={bytes}");
+}
+
+#[test]
+fn only_the_origin_receives_split_private_echo() {
+    let mut state = protected_state();
+    state.protected.as_mut().unwrap().begin_echo(b"private\r");
+    let (a, origin) = crate::host_backlog::subscribe();
+    let (b, other) = crate::host_backlog::subscribe();
+    state.attached.extend([(1, a), (2, b)]);
+    state.publish(b"pri");
+    state.publish(b"vate\r\nvisible\r\n");
+    state.attached.clear();
+    let mut raw = Vec::new();
+    let mut clean = Vec::new();
+    origin.drain(|bytes| { raw.extend_from_slice(bytes); Ok(()) }).unwrap();
+    other.drain(|bytes| { clean.extend_from_slice(bytes); Ok(()) }).unwrap();
+    assert_eq!(raw, b"private\r\nvisible\r\n");
+    assert_eq!(clean, state.replay.snapshot());
+    assert!(!clean.windows(7).any(|s| s == b"private"));
+}

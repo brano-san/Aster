@@ -91,6 +91,7 @@ pub struct D3dRenderer {
     frames: aster_gfx::damage::Frames,
     instances: ID3D11Buffer,
     capacity: usize,
+    small_frames: u8,
     globals: ID3D11Buffer,
     atlas_size: u32,
     atlas: ID3D11Texture2D,
@@ -118,6 +119,24 @@ fn texture(device: &ID3D11Device, size: u32) -> Result<(ID3D11Texture2D, ID3D11S
         let tex = tex.unwrap();
         device.CreateShaderResourceView(&tex, None, Some(&mut srv)).map_err(err)?;
         Ok((tex, srv.unwrap()))
+    }
+}
+
+fn resize_instances<T>(capacity: &mut usize, storage: &mut T, small: &mut u8, n: usize, allocate: impl FnOnce(usize) -> Result<T, PlatformError>) -> Result<(), PlatformError> {
+    let target = n.saturating_mul(2).max(16_384);
+    if *capacity >= target.saturating_mul(2) {
+        *small += 1;
+        if *small == 60 {
+            *small = 0;
+            if let Ok(replacement) = allocate(target) {
+                *storage = replacement;
+                *capacity = target;
+            }
+        }
+        Ok(())
+    } else {
+        *small = 0;
+        grow(capacity, storage, n, allocate)
     }
 }
 
@@ -315,7 +334,7 @@ impl D3dRenderer {
                 self.rtv = rtv;
             }
             let n = list.instances.len();
-            grow(&mut self.capacity, &mut self.instances, n, |capacity| {
+            resize_instances(&mut self.capacity, &mut self.instances, &mut self.small_frames, n, |capacity| {
                 buffer(&self.dev.device, capacity.checked_mul(size_of::<Instance>()).ok_or_else(buffer_too_large)?, D3D11_BIND_VERTEX_BUFFER)
             })?;
             if n > 0 {
@@ -516,6 +535,7 @@ impl Renderer for D3dRenderer {
                 frames: Default::default(),
                 instances,
                 capacity,
+                small_frames: 0,
                 globals,
                 atlas_size,
                 atlas,

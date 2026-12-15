@@ -277,13 +277,13 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
                         }
                     }
                     Message::Notification(note) if initialized => {
-                        if let Ok(action) = action(&permissions, &note.method, note.params.as_ref()) {
+                        if let Ok(action) = action(&permissions, &note.method, note.params) {
                             let _ = enqueue(action, true);
                         }
                     }
                     Message::Request(call) => {
                         let result = if initialized {
-                            action(&permissions, &call.method, call.params.as_ref()).and_then(|action| enqueue(action, false))
+                            action(&permissions, &call.method, call.params).and_then(|action| enqueue(action, false))
                         } else {
                             Err(RpcError { code: -32000, message: "Extension is not initialized".into(), data: None })
                         };
@@ -325,7 +325,7 @@ fn read_line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn action(permissions: &aster_ext::Permissions, method: &str, params: Option<&Value>) -> Result<Action, RpcError> {
+fn action(permissions: &aster_ext::Permissions, method: &str, params: Option<Value>) -> Result<Action, RpcError> {
     use aster_ext::Permission;
     let required = match method { "pane/write" => Some(Permission::PaneWrite), "clipboard/set" => Some(Permission::ClipboardSet), _ => None };
     if required.is_some_and(|p| !permissions.contains(&p)) {
@@ -337,9 +337,10 @@ fn action(permissions: &aster_ext::Permissions, method: &str, params: Option<&Va
         "clipboard/set" => Action::Clipboard,
         _ => return Err(RpcError { code: -32601, message: "Method not found".into(), data: None }),
     };
-    let text = params.and_then(|params| params.get("text")).and_then(Value::as_str)
-        .ok_or_else(|| RpcError { code: -32602, message: "Expected text".into(), data: None })?;
-    Ok(make(text.to_owned()))
+    match params.and_then(|mut params| params.as_object_mut()?.remove("text")) {
+        Some(Value::String(text)) => Ok(make(text)),
+        _ => Err(RpcError { code: -32602, message: "Expected text".into(), data: None }),
+    }
 }
 
 fn io_message(error: std::io::Error) -> String {

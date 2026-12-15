@@ -5,12 +5,12 @@ use aster_ext::{Permission, Permissions};
 fn rpc_write_and_clipboard_require_their_own_permission() {
     let text = json!({"text":"example"});
     let perms: Permissions = [Permission::PaneWrite].into_iter().collect();
-    assert!(matches!(action(&perms, "pane/write", Some(&text)), Ok(Action::Write(_))));
-    assert_eq!(action(&perms, "clipboard/set", Some(&text)).unwrap_err().code, -32003);
+    assert!(matches!(action(&perms, "pane/write", Some(text.clone())), Ok(Action::Write(_))));
+    assert_eq!(action(&perms, "clipboard/set", Some(text.clone())).unwrap_err().code, -32003);
     let perms = [Permission::ClipboardSet].into_iter().collect();
-    assert!(matches!(action(&perms, "clipboard/set", Some(&text)), Ok(Action::Clipboard(_))));
-    assert_eq!(action(&perms, "pane/write", Some(&text)).unwrap_err().code, -32003);
-    assert!(matches!(action(&Permissions::new(), "notify", Some(&text)), Ok(Action::Notify(_))));
+    assert!(matches!(action(&perms, "clipboard/set", Some(text.clone())), Ok(Action::Clipboard(_))));
+    assert_eq!(action(&perms, "pane/write", Some(text.clone())).unwrap_err().code, -32003);
+    assert!(matches!(action(&Permissions::new(), "notify", Some(text)), Ok(Action::Notify(_))));
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn extension_updates_bound_backlog_and_yield_a_frame() {
     let (events, waiting) = crossbeam_channel::unbounded();
     let params = json!({"text": "n".repeat(16_384)});
     for _ in 0..10_000 {
-        let notification = action(&Permissions::new(), "notify", Some(&params)).unwrap();
+        let notification = action(&Permissions::new(), "notify", Some(params.clone())).unwrap();
         source.push(notification, true, |source| events.send(Update::Actions(source)).unwrap()).unwrap();
     }
     let pending = waiting.len();
@@ -185,4 +185,24 @@ fn extension_stop_releases_blocked_stdin() {
     cleanup.join().unwrap();
     closed.unwrap();
     failure.unwrap();
+}
+
+#[test]
+fn authorized_actions_reuse_decoded_text() {
+    let perms: Permissions = [Permission::PaneWrite].into_iter().collect();
+    let mut calls = 0;
+    let mut bytes = 0;
+    for _ in 0..1000 {
+        let params = json!({"text": "n".repeat(65_536)});
+        let (count, _, allocated) = crate::session_writer::allocations(|| {
+            let Action::Write(text) = action(&perms, "pane/write", Some(params)).unwrap() else { panic!() };
+            assert_eq!(text.len(), 65_536);
+        });
+        calls += count;
+        bytes += allocated;
+    }
+    eprintln!("MEASURE actions allocations={calls} bytes={bytes}");
+    assert_eq!((calls, bytes), (0, 0));
+    assert_eq!(action(&perms, "pane/write", Some(json!({"text": 1}))).unwrap_err().code, -32602);
+    assert_eq!(action(&Permissions::new(), "pane/write", None).unwrap_err().code, -32003);
 }

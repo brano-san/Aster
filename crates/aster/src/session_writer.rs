@@ -12,6 +12,7 @@ pub enum Out {
     Protected(Vec<u8>),
     Keys(Vec<u8>),
     Transfer(Vec<u8>),
+    SerialControl(Sender<aster_serial::session::Input>, aster_serial::session::Input),
     ConfirmTransfer(Sender<Instant>),
     Environment(Prepared, Box<dyn FnOnce() + Send>),
 }
@@ -131,6 +132,7 @@ impl Writer {
                     write(&mut self.writer, if count == 0 { &bytes } else { &batch[..count] })?;
                 }
                 Out::Transfer(bytes) => write(self.raw.as_mut().unwrap_or(&mut self.writer), &bytes)?,
+                Out::SerialControl(input, message) => input.send(message).map_err(|_| io::ErrorKind::BrokenPipe)?,
                 Out::ConfirmTransfer(done) => { let _ = done.send(Instant::now()); }
             }
         }
@@ -164,6 +166,9 @@ fn write(writer: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
     writer.write_all(bytes)?;
     writer.flush()
 }
+
+#[cfg(test)]
+pub(crate) use tests::allocations;
 
 #[cfg(test)]
 #[path = "../test/session_writer.rs"]

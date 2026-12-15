@@ -40,6 +40,87 @@ impl Pty for Channel {
     }
 }
 
+pub const MAX_DELIVERIES: usize = 32;
+
+type Progress = std::sync::Mutex<Option<FileReply>>;
+
+pub enum Delivery {
+    Direct(Update),
+    Progress(Arc<Progress>),
+}
+
+impl Delivery {
+    pub fn take(self) -> Update {
+        match self {
+            Self::Direct(update) => update,
+            Self::Progress(cell) => Update::File(cell.lock().unwrap().take().expect("pending progress")),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Pending {
+    progress: std::collections::HashMap<u64, std::sync::Weak<Progress>>,
+}
+
+impl Pending {
+    pub fn enqueue(&mut self, update: Update) -> Option<Delivery> {
+        let Update::File(reply @ FileReply::Progress { id, .. }) = update else {
+            self.progress.clear();
+            return Some(Delivery::Direct(update));
+        };
+        if let Some(cell) = self.progress.get(&id).and_then(std::sync::Weak::upgrade) {
+            let mut slot = cell.lock().unwrap();
+            if slot.is_some() {
+                *slot = Some(reply);
+                return None;
+            }
+        }
+        if self.progress.len() >= MAX_DELIVERIES {
+            self.progress.retain(|_, slot| slot.strong_count() > 0);
+        }
+        let cell = Arc::new(std::sync::Mutex::new(Some(reply)));
+        self.progress.insert(id, Arc::downgrade(&cell));
+        Some(Delivery::Progress(cell))
+    }
+}
+
+pub enum Update {
+    File(FileReply),
+    Event(aster_ssh::console::SshEvent),
+    Exit(crate::session::Exit),
+}
+
+pub fn prepare(stream: Option<&aster_core::profile::Stream>, pane: u64) -> io::Result<(crate::stream::Prepared, crate::worker::Worker)> {
+    Ok((crate::stream::Prepared::new(stream)?, crate::worker::Worker::prepare(format!("aster-files-{pane}"))?))
+}
+
+pub fn forward(mut files: Receiver<sftp::Reply>, mut events: Receiver<aster_ssh::console::SshEvent>, exits: Receiver<crate::session::Exit>, mut send: impl FnMut(Update) -> bool) {
+    loop {
+        crossbeam_channel::select! {
+            recv(files) -> reply => match reply {
+                Ok(reply) => if !send(Update::File(file_reply(reply))) { return; },
+                Err(_) => files = crossbeam_channel::never(),
+            },
+            recv(events) -> event => match event {
+                Ok(event) => if !send(Update::Event(event)) { return; },
+                Err(_) => events = crossbeam_channel::never(),
+            },
+            recv(exits) -> exit => {
+                let Ok(exit) = exit else { return };
+                for reply in files.try_iter().take(files.len()) {
+                    if !send(Update::File(file_reply(reply))) { return; }
+                }
+                for event in events.try_iter().take(events.len()) {
+                    if !send(Update::Event(event)) { return; }
+                }
+                send(Update::Exit(exit));
+                return;
+            }
+        }
+    }
+}
+
 pub struct Remote {
     pub spawned: Spawned,
     pub input: UnboundedSender<Input>,
@@ -131,6 +212,10 @@ pub fn password_key(destination: &str, profile: &aster_core::profile::SshOptions
     (!dest.user.trim().is_empty()).then(|| aster_ssh::secrets::password_key(&dest.user, &dest.host, dest.port))
 }
 
+fn sort_key_files(entries: &mut [(String, bool)]) {
+    entries.sort_by_cached_key(|(name, dir)| (!dir, name.to_lowercase(), name.clone()));
+}
+
 pub type KeyFiles = (PathBuf, Vec<(String, bool)>);
 
 pub fn key_files(directory: Option<PathBuf>, home: Option<PathBuf>) -> std::io::Result<KeyFiles> {
@@ -147,7 +232,7 @@ pub fn key_files(directory: Option<PathBuf>, home: Option<PathBuf>) -> std::io::
         if !kind.is_file() && !kind.is_dir() { return None; }
         Some((entry.file_name().into_string().ok()?, kind.is_dir()))
     }).collect();
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())).then(a.0.cmp(&b.0)));
+    sort_key_files(&mut entries);
     Ok((directory, entries))
 }
 
@@ -177,7 +262,7 @@ pub fn connect<P: aster_platform::Platform>(destination: &str, cols: u16, rows: 
         agent_pipe: options.agent_pipe,
         interactive_panel: true,
     };
-    let conn = client::start_with_formatters(req, aster_core::i18n::ssh_error, aster_core::i18n::ssh_diagnostic);
+    let conn = client::start_with_proxy_factory(req, aster_core::i18n::ssh_error, aster_core::i18n::ssh_diagnostic, P::proxy_command);
     let exit = conn.exit;
     let spawned = Spawned {
         pty: Box::new(Channel(conn.input.clone())),

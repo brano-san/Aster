@@ -182,6 +182,33 @@ impl RawOutput {
 
 type OutputMask = Option<Arc<aster_core::secret_mask::Patterns>>;
 
+#[derive(Clone, Default)]
+pub struct Exports(Arc<Mutex<std::collections::HashSet<PaneId>>>);
+
+struct ExportSlot(Exports, PaneId);
+
+impl Drop for ExportSlot {
+    fn drop(&mut self) { self.0.release(self.1); }
+}
+
+impl Exports {
+    fn reserve(&self, pane: PaneId) -> Option<ExportSlot> {
+        let mut active = self.0.lock().unwrap();
+        (active.len() < 4 && active.insert(pane)).then(|| ExportSlot(self.clone(), pane))
+    }
+
+    fn release(&self, pane: PaneId) { self.0.lock().unwrap().remove(&pane); }
+
+    pub fn save(&self, pane: PaneId, output: OutputFile, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake) -> bool {
+        let Some(slot) = self.reserve(pane) else { return false };
+        output.save(pane, downloads, terminal, Arc::new(move || {
+            let _slot = &slot;
+            wake();
+        }));
+        true
+    }
+}
+
 pub enum OutputFile {
     Raw(Vec<u8>),
     Buffer(String),
@@ -414,7 +441,18 @@ pub struct Session {
     pump: Arc<PumpWorker>,
     can_type_secret: bool,
     writable: Arc<AtomicBool>,
+    pub file_owner: Option<Arc<AtomicU64>>,
+    pub access_lease: Option<Sender<()>>,
+    pub connection: Option<ConnectionNotice>,
     _lifetime: crate::pty_read::Lifetime,
+}
+
+#[derive(Clone, Default)]
+pub struct ConnectionNotice(Arc<AtomicBool>);
+
+impl ConnectionNotice {
+    pub fn connected(&self) { self.0.store(true, Ordering::Release); }
+    pub fn take(&self) -> bool { self.0.swap(false, Ordering::AcqRel) }
 }
 
 pub enum SessionInput {
@@ -436,7 +474,7 @@ enum Pump {
 pub type Exit = (WindowId, PaneId, u64, Option<u32>);
 pub enum SessionEvent {
     Transfer(Note),
-    InputFailed,
+    InputFailed(io::ErrorKind),
 }
 
 pub type SessionNote = (WindowId, PaneId, u64, SessionEvent);
@@ -455,13 +493,44 @@ struct Ctx {
     log: crate::session_log::Log,
 }
 
+struct DiagnosticSlice<'a> {
+    input: &'a [u8],
+    borrowed: usize,
+    filtered: Option<Vec<u8>>,
+    tail: Option<Vec<u8>>,
+}
+
+impl<'a> DiagnosticSlice<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self { input, borrowed: 0, filtered: None, tail: None }
+    }
+
+    fn append(&mut self, clean: &[u8], tail: Vec<u8>) {
+        self.tail = Some(tail);
+        if clean.is_empty() { return; }
+        if self.filtered.is_none() && self.input[self.borrowed..].as_ptr() == clean.as_ptr() && clean.len() <= self.input.len() - self.borrowed {
+            self.borrowed += clean.len();
+        } else {
+            let bytes = self.filtered.get_or_insert_with(|| {
+                let mut bytes = Vec::with_capacity(self.input.len());
+                bytes.extend_from_slice(&self.input[..self.borrowed]);
+                bytes
+            });
+            bytes.extend_from_slice(clean);
+        }
+    }
+}
+
 impl Ctx {
     fn deliver_slice(&self, bytes: &[u8], record: bool, reader: bool) {
         for slice in bytes.chunks(FEED_SLICE) {
-            aster_vt::Terminal::feed_shared(&self.terminal,slice,|clean,tail| {
+            let mut diagnostic = DiagnosticSlice::new(slice);
+            aster_vt::Terminal::feed_shared(&self.terminal, slice, |clean, tail| diagnostic.append(clean, tail));
+            if let Some(tail) = diagnostic.tail {
+                let clean = diagnostic.filtered.as_deref().unwrap_or(&slice[..diagnostic.borrowed]);
                 if record { self.log.record(clean); }
-                self.raw_output.record_slice(clean,tail,record);
-            });
+                self.raw_output.record_slice(clean, tail, record);
+            }
             if reader { self.prompts.output(); }
             let flow = self.flow.lock().unwrap().clone();
             (flow.wake)();
@@ -804,8 +873,8 @@ impl Session {
         write_worker.run(move || {
             let result = output.run(rx, batch_keys);
             accepting.store(false, Ordering::Release);
-            if result.is_err() {
-                let _ = report.send((window, pane, id, SessionEvent::InputFailed));
+            if let Err(error) = result {
+                let _ = report.send((window, pane, id, SessionEvent::InputFailed(error.kind())));
                 (wake_writer.lock().unwrap().wake)();
             }
         });
@@ -818,7 +887,7 @@ impl Session {
             let _ = exits.send((window, pane, id, code));
             wake();
         });
-        Ok(Session { pty, writer: tx, ctx, pump: pump_tx, can_type_secret, writable, _lifetime: lifetime })
+        Ok(Session { file_owner: None, access_lease: None, connection: None, pty, writer: tx, ctx, pump: pump_tx, can_type_secret, writable, _lifetime: lifetime })
     }
 
     pub fn id(&self) -> u64 { self.ctx.id }
@@ -853,6 +922,10 @@ impl Session {
     }
 
     pub fn accepts_input(&self) -> bool { self.writable.load(Ordering::Acquire) }
+
+    pub fn serial_control(&self, control: Out) {
+        let _ = self.writer.send(control);
+    }
 
     pub fn input(&self, input: SessionInput) -> bool {
         if !self.accepts_input() { return false; }

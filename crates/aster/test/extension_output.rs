@@ -212,3 +212,37 @@ fn one_notification_covers_interleaved_updates_to_all_panes() {
     work.enable(&sources, true);
     assert_eq!(work.events.len(), 1);
 }
+
+#[test]
+fn changing_privacy_keeps_pem_and_suppresses_the_unfinished_line() {
+    let raw = RawOutput::default();
+    let sources = [(9, raw.reader().0)].into_iter().collect();
+    let mut stream = Stream::subscribe(&sources);
+    let mut output = String::new();
+    let mut send = |_, text: &str, _| { output.push_str(text); true };
+    raw.append(b"-----BEGIN PRIVATE KEY-----\n");
+    stream.poll(&sources, Some(&Patterns::compile(&[]).0), Instant::now(), &mut send);
+    stream.privacy_changed();
+    raw.append(b"YWJjZA==\npartial");
+    let changed = Patterns::compile(&["other".into()]).0;
+    stream.poll(&sources, Some(&changed), Instant::now(), &mut send);
+    stream.privacy_changed();
+    raw.append(b"-tail\n-----END PRIVATE KEY-----\nplain\n");
+    stream.poll(&sources, Some(&changed), Instant::now(), &mut send);
+    assert_eq!(output, "[redacted]\n[redacted]\n\n[redacted]\nplain\n");
+}
+
+#[test]
+fn changing_privacy_inside_a_styled_header_protects_the_next_line() {
+    let raw = RawOutput::default();
+    let sources = [(9, raw.reader().0)].into_iter().collect();
+    let mut stream = Stream::subscribe(&sources);
+    let mut output = String::new();
+    let mut send = |_, text: &str, _| { output.push_str(text); true };
+    raw.append(b"\x1b[31m-----BE");
+    stream.poll(&sources, Some(&Patterns::compile(&[]).0), Instant::now(), &mut send);
+    stream.privacy_changed();
+    raw.append(b"GIN PRIVATE KEY-----\x1b[0m\nYWJjZA==\n-----END PRIVATE KEY-----\nplain\n");
+    stream.poll(&sources, Some(&Patterns::compile(&["other".into()]).0), Instant::now(), &mut send);
+    assert_eq!(output, "\n[redacted]\n[redacted]\nplain\n");
+}

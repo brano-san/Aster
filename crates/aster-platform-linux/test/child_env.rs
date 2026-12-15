@@ -25,3 +25,12 @@ fn relaunch_restores_the_original_driver_with_software_disabled() {
         assert!(child.get_envs().any(|(k, value)| k == MARKER && value.is_none()));
     }
 }
+
+#[test]
+fn proxy_restores_driver_and_removes_private_markers() {
+    let command = <crate::Linux as aster_platform::Platform>::proxy_command("example two").unwrap();
+    assert!(command.get_args().eq(["-c", "example two"]));
+    assert!(command.get_envs().any(|(key, value)| key == DRIVER && value == original().as_deref()));
+    assert!(command.get_envs().any(|(key, value)| key == MARKER && value.is_none()));
+    assert!(!command.get_envs().any(|(key, value)| previous_marker(key) && value.is_some()));
+}

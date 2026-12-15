@@ -78,3 +78,18 @@ fn foreground_batch_counts_snapshots_and_filters_before_decoding() {
         assert_eq!(DECODED.get(), 0);
     }
 }
+
+#[test]
+fn command_probe_queries_all_children_in_a_single_snapshot() {
+    let pids: Vec<_> = (0..32).map(|i| u32::MAX - i).collect();
+    SNAPSHOTS.set(0);
+    assert!(!pids.iter().any(|&pid| !children(pid).is_empty()));
+    let individual = SNAPSHOTS.get();
+    SNAPSHOTS.set(0);
+    let busy = !probe_children(&pids).unwrap().is_empty();
+    eprintln!("MEASURE individual snapshots={individual}");
+    assert_eq!(individual, 32);
+    eprintln!("MEASURE command snapshots={}", SNAPSHOTS.get());
+    assert!(!busy);
+    assert_eq!(SNAPSHOTS.get(), 1);
+}

@@ -15,7 +15,7 @@ aster-ssh.workspace = true
 aster-zmodem.workspace = true
 aster-serial.workspace = true
 aster-net.workspace = true
-aster-proto.workspace = true
+aster-proto = { workspace = true, features = ["update"] }
 aster-vault.workspace = true
 serde.workspace = true
 serde_json.workspace = true

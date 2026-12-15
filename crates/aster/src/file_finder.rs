@@ -125,11 +125,12 @@ fn search(cwd: &Path, list: &[String], query: &str, stale: impl Fn() -> bool, mu
         }
         if !batch.is_empty() && !stale() { send(batch); }
     } else {
+        let scoring = aster_core::fuzzy::Query::new(query);
         let mut best = std::collections::BinaryHeap::new();
         for (index, path) in list.iter().enumerate() {
             if stale() { return Ok(()); }
-            if let Some(hit) = aster_core::fuzzy::fuzzy(query, path) {
-                best.push((std::cmp::Reverse(hit.score), index));
+            if let Some(score) = scoring.score(path) {
+                best.push((std::cmp::Reverse(score), index));
                 if best.len() > RESULT_LIMIT { best.pop(); }
                 if query.is_empty() && best.len() == RESULT_LIMIT { break; }
             }

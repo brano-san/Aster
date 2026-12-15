@@ -121,6 +121,20 @@ impl Platform for Windows {
     }
 
 
+    fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut command = Self::child_command(program);
+        command.creation_flags(CREATE_NO_WINDOW.0);
+        command
+    }
+
+    fn proxy_command(script: &str) -> std::io::Result<std::process::Command> {
+        let mut command = Self::hidden_command("cmd.exe");
+        command.arg("/C").arg(script);
+        Ok(command)
+    }
+
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
         use std::os::windows::process::CommandExt;
         use windows::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -201,6 +215,8 @@ impl Platform for Windows {
     fn child_processes(pid: u32) -> Vec<String> {
         process::children(pid).into_iter().map(|(_, name)| name).collect()
     }
+
+    fn probe_children(pids: &[u32]) -> std::io::Result<Vec<String>> { process::probe_children(pids) }
 
     fn foreground_children(pids: &[u32]) -> Vec<Option<(u32, String)>> {
         process::foreground_children(pids)
