@@ -542,3 +542,20 @@ fn streamed_log_merges_escape_hits_and_preserves_neighbors() {
         assert_eq!(seen, patterns.stream_spans(line, &mut PemState::default()));
     }
 }
+
+#[test]
+fn saved_metadata_cleaner_runs_unlocked_and_rejects_changed_prefix() {
+    let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 8), Options::default(), Arc::new(|_| {}))));
+    terminal.lock().feed(b"previous\r\n\x1b]133;A\x07$ \x1b]133;B\x07print\r\n\x1b]133;C\x07result\r\n\x1b]133;D;0\x07");
+    let calls = std::cell::Cell::new(0);
+    let (lines, state) = saved_with_prefix(&terminal, 3, |label| {
+        let mut vt = terminal.try_lock_unfair().unwrap();
+        vt.feed(b"later");
+        calls.set(calls.get() + 1);
+        std::borrow::Cow::Borrowed(label)
+    });
+    assert!(calls.get() > 0);
+    assert_eq!(lines.len(), 3);
+    assert!(state == PemState::unknown());
+    assert!(!lines.join("").contains("later"));
+}

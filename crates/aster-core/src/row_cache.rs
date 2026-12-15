@@ -72,6 +72,10 @@ impl Cache {
         }
     }
 
+    pub(crate) fn scroll_to(&mut self, offset: usize) -> bool {
+        self.style.as_mut().is_some_and(|style| std::mem::replace(&mut style.offset, offset) != offset)
+    }
+
     pub(crate) fn prepare(&mut self, style: Style, enabled: bool) -> bool {
         if enabled && self.style.as_deref() == Some(&style) { return false; }
         if self.columns > style.size.cols { self.trim_after = 8; }

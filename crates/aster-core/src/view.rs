@@ -1691,8 +1691,9 @@ impl App {
             overrides: std::array::from_fn(|i| overrides[i]), size: t.size(), offset: t.display_offset(),
             ligatures: self.config.terminal.ligatures, contrast: self.config.terminal.minimum_contrast_ratio, atlas: g.atlas_generation(), search_colors: [theme.search_match,theme.search_current],
         };
+        let scrolled = !screen_mask && cache.scroll_to(style.offset);
         let reset_rows = cache.prepare(style, cache_enabled);
-        g.dl.full_damage |= reset_rows || visual != pane_rect;
+        g.dl.full_damage |= reset_rows || scrolled || visual != pane_rect;
         let terminal_from = g.dl.instances.len();
         let cursor = t.cursor();
         let show_cursor = cursor.shape != CursorShape::Hidden;
@@ -1730,27 +1731,40 @@ impl App {
                 }
             }
             screen.generations.as_slice()
-        } else if !reset_rows && cache.sequence == Some(sequence) {
+        } else if !reset_rows && !scrolled && cache.sequence == Some(sequence) {
             &[]
         } else { t.row_generations() };
         cache.sequence = (!screen_mask).then_some(sequence);
+        let compare = !reset_rows && !screen_mask && (scrolled || !generations.is_empty()
+            && cache.rows.iter().zip(generations).all(|(row, generation)| row.generation != *generation));
         for (row,generation) in cache.rows.iter_mut().zip(generations) {
             if !screen_mask && !row.secrets.is_empty() { row.dirty = true; row.secrets.clear(); }
-            row.dirty |= row.generation != *generation;
-            if row.dirty { row.generation = *generation; }
+            row.dirty |= !compare && row.generation != *generation;
+            row.generation = *generation;
         }
         self.frame_cells.clear();
-        for row in &cache.rows { if !row.dirty { g.retain_instances(row.retained_text()); } }
+        let mut previous = 0;
         for (line,row) in cache.rows.iter_mut().enumerate() {
-            if !row.dirty { g.dl.instances.extend_from_slice(&row.background); continue; }
+            if !compare && !row.dirty {
+                g.retain_instances(row.retained_text());
+                g.dl.instances.extend_from_slice(&row.background);
+                continue;
+            }
             let start = g.dl.instances.len();
+            let ink = self.frame_cells.ink.len();
             self.frame_cells.capture(&t, line, &palette, !row.secrets.is_empty(), |col, width, color| {
                 g.dl.rect(cell_rect(line, col, width), rgb(color));
             });
+            if compare && !row.dirty {
+                row.dirty = !self.frame_cells.same_row(id, previous..row.ink_end, ink);
+                if !row.dirty { g.retain_instances(row.retained_text()); }
+            }
+            previous = row.ink_end;
             row.ink_end = self.frame_cells.ink.len();
             row.background.clear();
             if cache_enabled { row.background.extend_from_slice(&g.dl.instances[start..]); }
         }
+        self.frame_cells.keep_screen(id, compare);
         let mut above = false;
         let mut layer = |g: &mut Gfx<B>, cells: &mut crate::pane_frame::Cells, z: i32, column: usize, row: i32, offset: [u32; 2], pixels: [u32; 2]| {
             if !above && z >= 0 {
@@ -1836,6 +1850,7 @@ impl App {
         let fonts: [FontStyle; 4] = std::array::from_fn(|i| FontStyle { ligatures, ..FontStyle::new(FontFamily::Mono, px, i & 1 != 0).italic(i & 2 != 0) });
         for (line,row) in cache.rows.iter_mut().enumerate() {
             if !row.dirty {
+                if compare { ink_start = row.ink_end; }
                 g.dl.instances.extend_from_slice(&row.text);
                 continue;
             }

@@ -204,3 +204,19 @@ fn unchanged_missing_copy_query_scans_once_and_invalidates_on_motion_output_and_
     key(&mut a, Key::Enter, NONE);
     assert_eq!(a.copy_mode.unwrap().line, 0);
 }
+
+#[test]
+fn copy_search_cursor_matches_direct_navigation_across_chunks_and_on_replacement() {
+    let mut a = app(&("first\r\n".to_owned() + &"q".repeat(18_000) + "界hit\r\nlast"));
+    a.run(Action::CopyMode);
+    let terminal = a.focused_terminal().unwrap();
+    for (backwards, query) in [(true, "first"), (false, "界hit"), (true, "last"), (false, "first")] {
+        let start = a.copy_mode.unwrap();
+        let expected = terminal.lock().selection_search(query, start.line, start.col, backwards).unwrap();
+        chars(&mut a, if backwards { "?" } else { "/" });
+        chars(&mut a, query);
+        key(&mut a, Key::Enter, NONE);
+        let mode = a.copy_mode.unwrap();
+        assert_eq!((mode.line, mode.col), (expected.line.0, expected.column.0), "{query}");
+    }
+}

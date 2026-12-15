@@ -18,7 +18,34 @@ thread_local! { static REPEAT_SCANS: std::cell::Cell<usize> = const { std::cell:
 pub(crate) struct CopySearch {
     pub prompt: Option<(bool, String)>,
     last: Option<(bool, String)>,
+    prepared: Option<Box<aster_vt::selection_search::Prepared>>,
     miss: Option<(u64, u64, i32, usize, bool)>,
+}
+
+impl CopySearch {
+    fn scan(&mut self, shared: &crate::app::Shared, generation: u64, mode: CopyMode, query: &str, backwards: bool) -> Option<(u64, Option<Point>)> {
+        use aster_vt::selection_search::{Prepared, Step};
+        let seq = {
+            let vt = shared.lock();
+            let seq = vt.seq();
+            if self.miss == Some((generation, seq, mode.line, mode.col, backwards)) { return Some((seq, None)); }
+            let (top, bottom) = vt.buffer_lines();
+            let skipped = if backwards { bottom - mode.line } else { mode.line - top };
+            if (skipped.max(0) as usize).saturating_mul(vt.size().cols) >= 8192 { return None; }
+            seq
+        };
+        if self.prepared.is_none() { self.prepared = Some(Box::new(Prepared::new(query)?)); }
+        let mut cursor = self.prepared.as_mut()?.cursor(&shared.lock(), mode.line, mode.col, backwards);
+        loop {
+            let step = cursor.step(&shared.lock());
+            match step {
+                Step::Pending => {}
+                Step::Changed => return None,
+                Step::Absent => return Some((seq, None)),
+                Step::Found(point) => return Some((seq, Some(point))),
+            }
+        }
+    }
 }
 
 fn word_char(c: char) -> bool {
@@ -182,13 +209,17 @@ impl App {
         let Some(pane) = self.panes.get(&mode.pane) else { return };
         let generation = pane.generation;
         let Some((backwards, query)) = self.copy_search.last.take() else { return };
+        let result = self.copy_search.scan(&pane.terminal, generation, mode, &query, backwards ^ opposite);
         let mut miss = self.copy_search.miss.take();
         self.copy_mode_move(|term, line, col| {
             let key = (generation, term.seq(), line, col, backwards ^ opposite);
             if miss == Some(key) { return (line, col); }
             #[cfg(test)]
             REPEAT_SCANS.set(REPEAT_SCANS.get() + 1);
-            let found = term.selection_search(&query, line, col, backwards ^ opposite);
+            let found = match result {
+                Some((seq, result)) if seq == term.seq() => result,
+                _ => term.selection_search(&query, line, col, backwards ^ opposite),
+            };
             miss = found.is_none().then_some(key);
             found.map_or((line, col), |p| (p.line.0, p.column.0))
         });
@@ -207,6 +238,7 @@ impl App {
                     if let Some((backwards, text)) = self.copy_search.prompt.take() {
                         if !text.is_empty() {
                             self.copy_search.miss = None;
+                            self.copy_search.prepared = None;
                             self.copy_search.last = Some((backwards, text));
                         } else if let Some((direction, _)) = &mut self.copy_search.last {
                             *direction = backwards;

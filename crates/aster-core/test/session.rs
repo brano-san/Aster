@@ -644,3 +644,33 @@ fn closing_snapshot_moves_history_and_retries_without_copy() {
     a.return_closing_snapshot(rejected);
     assert_eq!(storage(&a.take_closing_snapshot().unwrap()), buffer);
 }
+
+#[test]
+fn session_snapshot_preserves_markers_and_masks_command_metadata() {
+    for masked in [false, true] {
+        let (mut a, _) = app();
+        a.open_default_tab();
+        if masked {
+            let mut config = a.config.clone();
+            config.privacy.mask_secrets = crate::config::MaskSecrets::CopiesAndExports;
+            config.privacy.secret_patterns = vec!["sensitive".into()];
+            a.set_config(config);
+        }
+        let terminal = a.focused_terminal().unwrap();
+        let mut vt = terminal.lock();
+        vt.resize(aster_vt::Size::new(13, 8));
+        vt.feed("\x1b]133;A\x07$ \x1b]133;B\x07sensitive\r\n\x1b]133;C\x07界a\u{301} sensitive output\r\n\x1b]133;D;0\x07\x1b]133;A\x07".as_bytes());
+        let expected = if let Some(mask) = &a.secret_patterns {
+            mask.mask_saved_lines(vt.saved_tail_with(BUFFER_LINES, |text| std::borrow::Cow::Owned(mask.redact(text))))
+        } else { vt.saved_tail(BUFFER_LINES) };
+        drop(vt);
+        let window = a.snapshot();
+        let NodeState::Pane(pane) = &window.tabs[0].root else { panic!() };
+        assert_eq!(pane.buffer, expected);
+        let text = pane.buffer.join("\n");
+        assert!(text.contains("界a\u{301}"));
+        assert!(text.contains("133;C;aster="));
+        assert_eq!(text.contains("sensitive"), !masked);
+        assert_eq!(text.contains("73656e736974697665"), !masked);
+    }
+}

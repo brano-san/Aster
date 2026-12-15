@@ -313,7 +313,10 @@ impl App {
                             |lines| mask.mask_saved_lines(lines.to_vec()),
                         )
                     } else {
-                        pane.restore_buffer.as_deref().map_or_else(|| pane.terminal.lock().saved_tail(BUFFER_LINES), <[String]>::to_vec)
+                        pane.restore_buffer.as_deref().map_or_else(|| {
+                            let snapshot = pane.terminal.lock().saved_tail_snapshot(BUFFER_LINES);
+                            snapshot.serialize(|text| std::borrow::Cow::Borrowed(text))
+                        }, <[String]>::to_vec)
                     };
                     #[cfg(test)]
                     CAPTURED_BYTES.set(CAPTURED_BYTES.get() + buffer.iter().map(String::len).sum::<usize>());

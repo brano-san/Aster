@@ -256,7 +256,15 @@ fn combined_pattern<'a>(rules: impl IntoIterator<Item = &'a Rule>) -> Option<Str
     (!parts.is_empty()).then(|| parts.join("|"))
 }
 
-pub(crate) fn watcher(global: &[Rule], profile: &[Rule], id: &str) -> Option<aster_vt::matched_lines::Matcher> {
+pub(crate) fn watch(terminal: &crate::app::Shared, global: &[Rule], profile: &[Rule], id: &str) {
+    match watcher(global, profile, id) {
+        Some((matcher, true)) => terminal.lock().watch_appended_lines(matcher),
+        Some((matcher, false)) => terminal.lock().watch_lines(Some(matcher)),
+        None => terminal.lock().watch_lines(None),
+    }
+}
+
+fn watcher(global: &[Rule], profile: &[Rule], id: &str) -> Option<(aster_vt::matched_lines::Matcher, bool)> {
     use std::sync::Arc;
     let watched: Vec<_> = [("", global), (id, profile)].into_iter().flat_map(|(scope, rules)| {
         rules.iter().enumerate().filter(|(_, rule)| rule.notify || rule.collect).map(move |(i, rule)| {
@@ -265,11 +273,12 @@ pub(crate) fn watcher(global: &[Rule], profile: &[Rule], id: &str) -> Option<ast
     }).collect();
     if watched.is_empty() { return None; }
     const MAX_HITS: usize = 1000;
-    Some(Arc::new(move |text| {
+    let coalesce = matches!(watched.as_slice(), [(_, rule)] if rule.collect && !rule.notify && regex::escape(rule.regex.as_str()) == rule.regex.as_str());
+    Some((Arc::new(move |text| {
         watched.iter().flat_map(|(key, rule)| rule.regex.find_iter(text).map(move |hit| aster_vt::matched_lines::Hit {
             rule: key.clone(), start: hit.start(), collect: rule.collect, notify: rule.notify,
         })).take(MAX_HITS).collect()
-    }))
+    }), coalesce))
 }
 
 impl App {
@@ -317,7 +326,7 @@ impl App {
         for pane in self.panes.values_mut() {
             let profile = self.config.profiles.iter().find(|p| p.id == pane.profile.id).unwrap_or(&pane.profile);
             let (compiled, invalid) = compile(&profile.highlights);
-            pane.terminal.lock().watch_lines(watcher(&rules, &compiled, &profile.id));
+            watch(&pane.terminal, &rules, &compiled, &profile.id);
             pane.highlight_rules = compiled;
             errors.extend(invalid);
         }

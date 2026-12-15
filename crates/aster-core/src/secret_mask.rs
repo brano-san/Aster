@@ -38,11 +38,23 @@ pub(crate) fn preview_state(vt: &aster_vt::Terminal, row: i32) -> Option<PemStat
     scan_history(vt, row, SCAN_LIMIT, |_, _| {})
 }
 
-fn saved_prefix(vt: &mut aster_vt::Terminal, lines: &[String], limit: usize) -> PemState {
-    let (top, mut row) = vt.buffer_lines();
-    let evicted = !vt.mode().contains(aster_vt::TermMode::ALT_SCREEN) && vt.history_coordinates().1 > -i64::from(top);
+fn saved_with_prefix(terminal: &crate::app::Shared, limit: usize, clean: impl Fn(&str) -> std::borrow::Cow<'_, str>) -> (Vec<String>, PemState) {
+    let (snapshot, version, evicted) = {
+        let mut vt = terminal.lock();
+        let evicted = !vt.mode().contains(aster_vt::TermMode::ALT_SCREEN) && vt.history_coordinates().1 > -i64::from(vt.buffer_lines().0);
+        (vt.saved_tail_snapshot(limit), vt.buffer_version(), evicted)
+    };
+    let lines = snapshot.serialize(clean);
     let initial = if evicted { PemState::unknown() } else { PemState::default() };
-    if lines.len() < limit { return initial; }
+    let state = if lines.len() < limit || lines.is_empty() { initial } else {
+        let vt = terminal.lock();
+        if vt.buffer_version() == version { saved_prefix(&vt, &lines, initial) } else { PemState::unknown() }
+    };
+    (lines, state)
+}
+
+fn saved_prefix(vt: &aster_vt::Terminal, lines: &[String], initial: PemState) -> PemState {
+    let (top, mut row) = vt.buffer_lines();
     let Some(last) = lines.iter().rposition(|line| line.split('\x07').any(|piece| {
         !piece.split('\x1b').next().unwrap_or_default().trim().is_empty()
     })) else { return initial };
@@ -57,7 +69,7 @@ fn saved_prefix(vt: &mut aster_vt::Terminal, lines: &[String], limit: usize) -> 
                 first = vt.logical_start(first - 1);
             }
             if first == top { return initial; }
-            let (mut current, mut pem) = if evicted { (top, initial) } else {
+            let (mut current, mut pem) = if initial.0 { (top, initial) } else {
                 let (at, inside) = vt.pem_checkpoint(first);
                 (at, PemState(inside))
             };
@@ -192,10 +204,10 @@ impl Patterns {
     }
 
     pub(crate) fn saved_tail(&self, terminal: &crate::app::Shared, limit: usize) -> Vec<String> {
-        let mut vt = terminal.lock();
-        let lines = vt.saved_tail_with(limit, |text| std::borrow::Cow::Owned(self.redact(text)));
-        let state = saved_prefix(&mut vt, &lines, limit);
-        drop(vt);
+        let (lines, state) = saved_with_prefix(terminal, limit, |text| {
+            if !text.contains('\n') && !self.set.is_match(text) { std::borrow::Cow::Borrowed(text) }
+            else { std::borrow::Cow::Owned(self.redact(text)) }
+        });
         self.mask_saved_from(lines, state)
     }
 

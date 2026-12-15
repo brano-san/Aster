@@ -53,3 +53,18 @@ fn shared_storage_holds_the_largest_active_pane_across_frames() {
 fn captured_ink_size_on_64_bit_targets() {
     assert_eq!(std::mem::size_of::<Ink>(), 32);
 }
+
+#[test]
+fn repeated_screen_has_one_owner_and_a_bounded_reserve() {
+    let vt = Terminal::new(aster_vt::Size::new(100, 4), Default::default(), std::sync::Arc::new(|_| {}));
+    let mut cells = Cells::default();
+    for (pane, eligible, reused) in [(1, true, false), (1, true, true), (2, true, false), (2, false, false), (2, true, false)] {
+        cells.capture(&vt, 0, &Palette::DARK, true, |_, _, _| {});
+        assert_eq!(eligible && cells.same_row(pane, 0..100, 0), reused);
+        cells.keep_screen(pane, eligible);
+        cells.finish_pane(&mut Vec::new());
+    }
+    cells.ink.reserve(16_385);
+    cells.keep_screen(2, true);
+    assert!(cells.owner.is_none());
+}

@@ -147,7 +147,8 @@ fn watcher_limits_hits_across_global_and_profile_rules_in_order() {
     let watching = |pattern: &str| HighlightRule { collect: true, notify: true, ..rule(pattern, "#112233") };
     let (global, _) = compile(&[watching("a")]);
     let (profile, _) = compile(&[watching(".")]);
-    let observe = watcher(&global, &profile, "p").unwrap();
+    let (observe, coalesce) = watcher(&global, &profile, "p").unwrap();
+    assert!(!coalesce);
     assert!(observe("").is_empty());
     let hits = observe(&("a".repeat(999) + "b"));
     assert_eq!(hits.len(), 1000);
@@ -351,4 +352,44 @@ fn highlight_cache_retained_spans_are_bounded_by_visible_cells() {
     vt.feed(b"\x1b[2J\x1b[H");
     cache.visible(&mut vt, 1, &rules);
     assert!(cache.cells.capacity() <= 2 * 20 * 4);
+}
+
+#[test]
+fn append_mode_requires_one_literal_collector_across_both_scopes() {
+    let literal = HighlightRule { collect: true, ..rule("hit", "#112233") };
+    let (global, _) = compile(&[literal.clone(), rule("end$", "#112233")]);
+    let (profile, _) = compile(&[HighlightRule { collect: true, ..rule("hit$", "#112233") }]);
+    let (notify, _) = compile(&[HighlightRule { notify: true, ..literal }]);
+    assert!(watcher(&global, &[], "p").unwrap().1);
+    assert!(watcher(&[], &global, "p").unwrap().1);
+    for (a, b) in [(&profile[..], &[][..]), (&global[..], &global[..]), (&[][..], &notify[..])] {
+        assert!(!watcher(a, b, "p").unwrap().1);
+    }
+    assert!(watcher(&[], &[], "p").is_none());
+}
+
+#[test]
+fn osc_watch_reloads_preserve_collection_priority_and_notification_text() {
+    let mut a = app("[[highlights]]\npattern='hit'\ncolor='#FF0000'\ncollect=true");
+    let terminal = a.focused_terminal().unwrap();
+    let boundary = "\x1b]8;;\x07";
+    terminal.lock().feed(format!("hi{boundary}t{boundary} more\r\nhit{boundary}\rzzz\r\n").as_bytes());
+    let lines = || terminal.lock().collected_lines().map(|line| line.text.to_string()).collect::<Vec<_>>();
+    assert_eq!(lines(), ["hit more", "hit"]);
+    let mut config = a.config.clone();
+    config.highlights[0].notify = true;
+    a.set_config(config.clone());
+    terminal.lock().feed(format!("hit{boundary} tail\r\n").as_bytes());
+    let mut pending = terminal.lock().take_match_notifications();
+    assert_eq!(pending.pop_first().unwrap().1.as_ref(), "hit");
+    assert_eq!(lines().last().unwrap(), "hit tail");
+    config.highlights[0].pattern = "hit$".into();
+    config.highlights[0].notify = false;
+    a.set_config(config.clone());
+    terminal.lock().feed(format!("hit{boundary} tail\r\n").as_bytes());
+    assert_eq!(lines().last().unwrap(), "hit");
+    config.highlights.clear();
+    a.set_config(config);
+    terminal.lock().feed(b"hit\r\n");
+    assert_eq!(lines().len(), 4);
 }

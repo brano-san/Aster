@@ -194,11 +194,7 @@ impl Request {
     pub fn run(self, mut notify: impl FnMut(u64, Update)) {
         if self.cancelled.load(Ordering::Acquire) { return; }
         let regex = regex::Regex::new(&aster_vt::search::pattern(&self.query, self.options));
-        let matcher = |line: &str, hit: &mut dyn FnMut(std::ops::Range<usize>)| {
-            for m in regex.as_ref().unwrap().find_iter(line) { if !m.is_empty() { hit(m.range()); } }
-        };
-        let fast = regex.as_ref().ok().filter(|r| !r.is_match("")).map(|_| &matcher as &aster_vt::search_index::LineMatcher);
-        aster_vt::search_index::run_with_lines(&self.terminal, &self.query, self.options, &self.cancelled, self.command, fast, |update| {
+        let update = |update| {
             if update == Update::Complete && self.command.is_none() {
                 let snapshot = {
                     let mut vt = self.terminal.lock();
@@ -211,8 +207,35 @@ impl Request {
                 }
             }
             if !self.cancelled.load(Ordering::Acquire) { notify(self.id, update); }
-        });
+        };
+        let Ok(compiled) = &regex else {
+            return aster_vt::search_index::run_scoped(&self.terminal, &self.query, self.options, &self.cancelled, self.command, update);
+        };
+        let search = aster_vt::search_index::LineSearch {
+            matches_empty: compiled.is_match(""),
+            matcher: &|line, hit| {
+                for m in compiled.find_iter(line) {
+                    if hit(m.range()).is_break() { break; }
+                }
+            },
+        };
+        if search.matches_empty || self.command.is_some() {
+            aster_vt::search_index::run_standard_search(&self.terminal, &self.query, self.options, &self.cancelled, self.command, search, update);
+        } else {
+            aster_vt::search_index::run_with_cancellable_lines(&self.terminal, &self.query, self.options, &self.cancelled, None, search, update);
+        }
     }
+}
+
+fn selection_crosses_break(vt: &aster_vt::Terminal) -> bool {
+    let last = vt.size().rows.saturating_sub(1);
+    if last > 0 && vt.selected_columns(0).is_some() && vt.selected_columns(last).is_some() {
+        let first = -(vt.display_offset() as i32);
+        if vt.buffer_chunk_start(first + last as i32, 1, last as i32) > first { return true; }
+    }
+    let mut multiline = false;
+    vt.selected_cells_at(|entry| multiline |= entry.is_none());
+    multiline
 }
 
 impl App {
@@ -221,10 +244,7 @@ impl App {
         self.reset_shortcut();
         let selected = self.panes.get(&pane).and_then(|p| {
             let vt = p.terminal.lock();
-            if !vt.has_selection() { return None; }
-            let mut multiline = false;
-            vt.selected_cells_at(|entry| multiline |= entry.is_none());
-            if multiline { return None; }
+            if !vt.has_selection() || selection_crosses_break(&vt) { return None; }
             if self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies { self.selection_mask(&vt).text(&vt) }
             else { vt.selection_text() }
         }).filter(|t| !t.contains('\n'));

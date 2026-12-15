@@ -223,7 +223,6 @@ pub(crate) fn apply(batch: Vec<PreviewLine>, patterns: &Arc<Patterns>, hits: &mu
         for hit in &mut hits[group] {
             let first = scope.filter(|(a, _)| a.line.0 == hit.line).map_or(0, |(a, _)| a.column.0);
             let last = scope.filter(|(_, b)| b.line.0 == hit.line).map_or(hit.columns, |(_, b)| b.column.0);
-            let highlight = hit.preview.as_ref().is_some_and(|p| p.highlight.is_some());
             let mut preview = MatchPreview { text: String::new(), highlight: None };
             let start = hit.first.saturating_sub(32).max(first);
             if start > first { preview.text.push('…'); }
@@ -237,7 +236,7 @@ pub(crate) fn apply(batch: Vec<PreviewLine>, patterns: &Arc<Patterns>, hits: &mu
                 } else {
                     preview.text.push_str(&line.text[cell.bytes.clone()]);
                 }
-                if highlight && cell.columns.start >= hit.first && (hit.end_line > hit.line || cell.columns.start <= hit.last) {
+                if hit.highlight && cell.columns.start >= hit.first && (hit.end_line > hit.line || cell.columns.start <= hit.last) {
                     preview.highlight.get_or_insert(before..before).end = preview.text.len();
                 }
             }

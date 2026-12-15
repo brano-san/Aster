@@ -629,3 +629,53 @@ fn command_picker_formats_times_after_unlocking_terminal() {
     assert_eq!(COUNTS.get(), (32, 0));
     assert!(picks.iter().all(|p| p.hint.starts_with("01:02:03")));
 }
+
+#[test]
+fn compact_command_search_keeps_combining_marks_scope_and_navigation() {
+    for masked in [false, true] {
+        let mut a = app();
+        if masked {
+            let mut config = a.config.clone();
+            config.privacy.mask_secrets = crate::config::MaskSecrets::ScreenAndCopies;
+            config.privacy.secret_patterns = vec!["prefix".into()];
+            a.set_config(config);
+        }
+        let terminal = a.focused_terminal().unwrap();
+        terminal.lock().feed("\x1b]133;A\x07$ \x1b]133;B\x07emit\r\noutside e \x1b]133;C\x07prefix 界x\u{301} end\x1b]133;D;0\x07 outside x".as_bytes());
+        a.run(Action::CommandHistory);
+        enter(&mut a);
+        a.paste("x".into());
+        let reply = request(&mut a).run().unwrap();
+        a.session_search_reply(reply);
+        let overlay = a.overlay.as_mut().unwrap();
+        assert_eq!(overlay.shown.len(), 2);
+        overlay.select(0);
+        let label = &overlay.selected_pick().unwrap().label;
+        assert_eq!(label.contains("prefix"), !masked);
+        assert!(!label.contains("outside"));
+        assert_eq!(&label[overlay.shown[0].1[0].clone()], "x\u{301}");
+        enter(&mut a);
+        assert_eq!(terminal.lock().selection_text().as_deref(), Some("x\u{301}"));
+    }
+}
+
+#[test]
+fn deferred_command_preview_only_highlights_direct_matches() {
+    for invert in [false, true] {
+        let mut a = app();
+        let mut config = a.config.clone();
+        config.privacy.mask_secrets = crate::config::MaskSecrets::ScreenAndCopies;
+        a.set_config(config);
+        a.focused_terminal().unwrap().lock().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07emit\r\n\x1b]133;C\x07first\r\ntarget\r\nlast\r\n\x1b]133;D;0\x07");
+        a.run(Action::CommandHistory);
+        enter(&mut a);
+        a.paste("target".into());
+        let key = Key::Char(if invert { 'V' } else { 'C' });
+        a.on_event(Event::Key { key, mods: Mods { alt: true, ..Mods::NONE }, pressed: true });
+        let reply = request(&mut a).run().unwrap();
+        a.session_search_reply(reply);
+        let o = a.overlay.as_ref().unwrap();
+        assert_eq!(o.shown.len(), if invert { 2 } else { 3 });
+        assert_eq!(o.shown.iter().filter(|(_, spans)| !spans.is_empty()).count(), usize::from(!invert));
+    }
+}

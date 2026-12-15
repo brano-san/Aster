@@ -547,3 +547,75 @@ fn over_budget_step_preserves_navigation_before_the_next_frame() {
     run_search(&mut a);
     assert_eq!(a.search.as_ref().unwrap().current, Some(1));
 }
+
+#[test]
+fn standard_search_joins_wrapped_repeats_and_keeps_nullable_matches() {
+    let (mut a, _) = ready();
+    let term = a.focused_terminal().unwrap();
+    {
+        let mut vt = term.lock();
+        vt.resize(aster_vt::Size::new(79, 10));
+        vt.feed(b"x");
+        vt.feed(&b"abc".repeat(9000));
+        vt.feed(b"\r\nabcabc\r\n");
+    }
+    a.config.terminal.search_options.regex = true;
+    for query in ["(?:abc)+", "(?:abc)*", "(?:abc|xyz)*", "x(?:abc)+"] {
+        a.open_search();
+        a.paste(query.into());
+        let mut events = Vec::new();
+        take_request(&mut a).run(|id, update| {
+            events.push(update);
+            a.pane_search_update(id, update);
+        });
+        assert_eq!(events.first(), Some(&aster_vt::search_index::Update::Visible));
+        assert_eq!(events.last(), Some(&aster_vt::search_index::Update::Complete));
+        assert_eq!(a.search.as_ref().unwrap().count, if query.starts_with('x') { 1 } else { 2 }, "{query}");
+        a.close_search();
+    }
+}
+
+#[test]
+fn pane_search_cancels_after_visible_before_history_and_validates_replacement() {
+    let (mut a, _) = ready();
+    a.focused_terminal().unwrap().lock().feed(&b"ab".repeat(24_000));
+    a.config.terminal.search_options.regex = true;
+    a.open_search();
+    a.paste("[ab]".into());
+    let mut calls = 0;
+    take_request(&mut a).run(|_, update| {
+        assert_eq!(update, aster_vt::search_index::Update::Visible);
+        calls += 1;
+        a.paste("(".into());
+    });
+    assert_eq!(calls, 1);
+    run_search(&mut a);
+    assert!(a.search.as_ref().unwrap().error);
+}
+
+#[test]
+fn search_selection_distinguishes_wrapped_scrolled_and_block_rows() {
+    use aster_vt::{Scroll, SelectionType, Side, Size};
+    let (mut a, _) = ready();
+    let term = a.focused_terminal().unwrap();
+    {
+        let mut vt = term.lock();
+        vt.resize(Size::new(8, 3));
+        vt.feed(b"\x1b[2J\x1b[Habcdefghijklmnopqrstuvwx\r\nend");
+        vt.scroll(Scroll::Delta(1));
+    }
+    for kind in [SelectionType::Simple, SelectionType::Block, SelectionType::Lines] {
+        let mut vt = term.lock();
+        let (first, last) = (vt.viewport_point(0, 0), vt.viewport_point(2, 7));
+        vt.start_selection(kind, first, Side::Left);
+        vt.update_selection(last, Side::Right);
+        drop(vt);
+        a.open_search();
+        assert_eq!(a.search.as_ref().unwrap().query, if kind == SelectionType::Simple { "abcdefghijklmnopqrstuvwx" } else { "" });
+        a.close_search();
+    }
+    term.lock().scroll(Scroll::Bottom);
+    term.lock().select_all();
+    a.open_search();
+    assert!(a.search.as_ref().unwrap().query.is_empty());
+}

@@ -59,6 +59,10 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/fuzzy_commands", |s| fuzzy(s, OverlayKind::Commands)),
         Bench::new("core/fuzzy_profiles", |s| fuzzy(s, OverlayKind::Profiles)),
         Bench::new("core/config_parse", config),
+        Bench::new("core/wire_watch", watch_appends),
+        Bench::new("core/wire_repeat", |s| search_request(s, false, false)),
+        Bench::new("core/wire_command", |s| search_request(s, true, false)),
+        Bench::new("core/wire_masked_command", |s| search_request(s, true, true)),
         Bench::new("core/watch_dense", watch_dense),
         Bench::new("core/highlight_dense", highlight_dense),
         Bench::new("core/frame_scroll", frame_scroll),
@@ -256,6 +260,68 @@ fn config(scale: Scale) -> Work {
 
 fn highlight_rule(pattern: &str, collect: bool) -> aster_core::highlights::HighlightRule {
     aster_core::highlights::HighlightRule { pattern: pattern.into(), color: "#cc9966".into(), collect, notify: false }
+}
+
+fn search_window(mut config: Config) -> App {
+    config.window.columns = 120;
+    config.window.rows = 40;
+    window(config, Arc::new(|| {})).0
+}
+
+fn watch_appends(scale: Scale) -> Work {
+    let config = Config { highlights: vec![highlight_rule("marker", true)], ..Default::default() };
+    let app = search_window(config);
+    let terminal = app.focused_terminal().unwrap();
+    let data = "x\x1b]8;;\x07".repeat(scale.pick(8192, 32)) + "marker\r\n";
+    let len = data.len();
+    Work::new(move || {
+        let mut vt = terminal.lock();
+        for part in data.as_bytes().chunks(8192) { vt.feed(part); }
+        assert!(vt.collected_lines().next_back().unwrap().text.ends_with("marker"));
+    }).throughput(len)
+}
+
+fn search_request(scale: Scale, command: bool, masked: bool) -> Work {
+    let mut config = Config::default();
+    config.terminal.search_options.regex = true;
+    if masked { config.privacy.mask_secrets = aster_core::config::MaskSecrets::ScreenAndCopies; }
+    let app = search_window(config);
+    let terminal = app.focused_terminal().unwrap();
+    if command {
+        let mut vt = terminal.lock();
+        vt.resize(Size::new(2048, 10));
+        vt.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07emit\r\n\x1b]133;C\x07");
+        vt.feed("match ".repeat(scale.pick(320, 16)).as_bytes());
+        vt.feed(b"\r\n\x1b]133;D;0\x07");
+    } else {
+        terminal.lock().feed(&vec![b'a'; scale.pick(400_000, 256)]);
+    }
+    Work::prepared((app, None), move |(app, work)| {
+        if command {
+            app.run(Action::CommandHistory);
+            app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+            app.paste("match".into());
+        } else {
+            app.open_search();
+            app.paste("a+".into());
+        }
+        std::thread::sleep(Duration::from_millis(110));
+        app.on_timer();
+        *work = app.take_effects().into_iter().find(|e| matches!(e, Effect::SearchPane(_) | Effect::SearchSessions(_)));
+        assert_eq!(matches!(work, Some(Effect::SearchSessions(_))), command);
+    }, |(app, work)| {
+        match work.take().unwrap() {
+            Effect::SearchPane(request) => {
+                request.run(|_, update| { black_box(update); });
+                app.close_search();
+            }
+            Effect::SearchSessions(request) => {
+                black_box(request.run().unwrap());
+                app.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+            }
+            _ => unreachable!(),
+        }
+    })
 }
 
 fn watch_dense(scale: Scale) -> Work {

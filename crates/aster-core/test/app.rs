@@ -4636,3 +4636,87 @@ fn cold_image_upload_does_not_hold_terminal() {
         assert_eq!(gfx.dl.instances.iter().filter(|v| v.kind == aster_gfx::render::kind::IMAGE).count(), 3);
     }
 }
+
+#[test]
+fn viewport_changes_before_a_frame_resize_the_live_pane_once() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    a.take_effects();
+    let terminal = a.focused_terminal().unwrap();
+    let before = terminal.lock().size();
+    for i in 0..64 {
+        a.set_viewport(600 + i * 4, 400 + i * 2, 1.0);
+    }
+    assert_eq!(terminal.lock().size(), before);
+    a.frame(&mut gfx, false);
+    let sizes = a.take_effects().into_iter().filter_map(|e| match e {
+        Effect::Resize { cols, rows, .. } => Some(aster_vt::Size::new(cols.into(), rows.into())),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(sizes, [terminal.lock().size()]);
+    a.frame(&mut gfx, false);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Resize { .. })));
+}
+
+#[test]
+fn full_alternate_repaints_reuse_only_identical_unmasked_glyphs() {
+    let (mut a, mut gfx) = app();
+    a.config.appearance.animations = crate::config::Animations::Off;
+    a.config.terminal.cursor_blink = false;
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let id = a.focused_pane().unwrap();
+    let terminal = a.focused_terminal().unwrap();
+    terminal.lock().feed(b"\x1b[?1049h\x1b[?25l");
+    let now = Instant::now();
+    for (index, text) in ["row", "row", "row", "rot", "ro\u{301}t", "row", "row"].iter().enumerate() {
+        let rows = terminal.lock().size().rows;
+        let output = (1..=rows).map(|row| format!("\x1b[{row};1H{text}")).collect::<String>();
+        terminal.lock().feed(output.as_bytes());
+        a.frame_at(&mut gfx, false, now);
+        let reused = a.panes[&id].row_cache.rows.iter().all(|row| !row.dirty);
+        if index == 2 { assert!(reused); }
+        if matches!(index, 3..=5) { assert!(!reused); }
+        if index >= 2 {
+            let expected = gfx.dl.instances.clone();
+            a.panes.get_mut(&id).unwrap().row_cache = Default::default();
+            a.frame_at(&mut gfx, false, now);
+            assert_eq!(expected, gfx.dl.instances);
+        }
+    }
+    let mut config = a.config.clone();
+    config.privacy.mask_secrets = crate::config::MaskSecrets::ScreenAndCopies;
+    config.privacy.secret_patterns = vec!["row".into()];
+    a.set_config(config);
+    for _ in 0..3 {
+        terminal.lock().feed(b"\x1b[Hrow");
+        a.frame_at(&mut gfx, false, now);
+        assert!(a.panes[&id].row_cache.rows[0].dirty);
+    }
+}
+
+#[test]
+fn scrolling_repeated_rows_refreshes_changed_edges_and_matches_fresh_glyphs() {
+    let (mut a, mut gfx) = app();
+    a.config.appearance.animations = crate::config::Animations::Off;
+    a.config.terminal.cursor_blink = false;
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let id = a.focused_pane().unwrap();
+    let terminal = a.focused_terminal().unwrap();
+    let rows = terminal.lock().size().rows;
+    terminal.lock().feed(&b"same text\r\n".repeat(rows + 4));
+    let now = Instant::now();
+    for delta in [0, 1, -1] {
+        terminal.lock().scroll(aster_vt::Scroll::Delta(delta));
+        a.frame_at(&mut gfx, false, now);
+    }
+    let cached = &a.panes[&id].row_cache.rows;
+    assert!(!cached[1].dirty);
+    assert!(cached.last().unwrap().dirty);
+    let expected = gfx.dl.instances.clone();
+    a.panes.get_mut(&id).unwrap().row_cache = Default::default();
+    a.frame_at(&mut gfx, false, now);
+    assert_eq!(expected, gfx.dl.instances);
+}

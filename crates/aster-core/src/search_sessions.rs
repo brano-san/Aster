@@ -171,7 +171,7 @@ impl Request {
                 while end < last && terminal.buffer_chunk_start(end + 1, 1, 1) == end { end += 1; }
             }
             let mut found = match scope {
-                Some(scope) => terminal.filtered_command_matches(&mut regex, first..=end, limit, scope, self.filter),
+                Some(scope) => terminal.compact_command_matches(&mut regex, first..=end, limit, scope, self.filter, self.patterns.is_some()),
                 None => terminal.buffer_matches(&mut regex, first, end, limit, None),
             };
             found.truncate(found.partition_point(|hit| hit.line <= newest));
@@ -210,7 +210,9 @@ impl Request {
                 }
                 drop(terminal);
             }
-            for hit in &mut found { if hit.preview.is_some() { hit.text = String::new(); } }
+            if scope.is_none() {
+                for hit in &mut found { hit.text = String::new(); }
+            }
             hits.extend(found.into_iter().rev().map(|found| Hit { pane: source.pane, title: source.title.clone(), command: source.command, found }));
             after_chunk(source.pane);
             remaining -= newest - first + 1;
