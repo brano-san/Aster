@@ -213,6 +213,8 @@ pub(crate) fn next_link(text: &str) -> Option<(&str, &str, &str, &str)> {
 }
 
 pub(crate) struct Viewer {
+    pub(crate) image_failed: bool,
+    pub(crate) connection: std::sync::Weak<crate::viewer_requests::Connection>,
     pub(crate) remote_generation: Option<u64>,
     pub source: Source,
     pub document: Arc<Document>,
@@ -254,7 +256,11 @@ impl App {
         self.remember_viewer_source(pane, &source);
         let origin = match &source { Source::Remote { pane, .. } => Some(*pane), Source::Local(_) => self.block_origin() };
         let remote_generation = origin.and_then(|id| self.panes.get(&id).map(|p| p.generation));
-        self.file_viewers.insert(pane, Viewer { origin, remote_generation, buttons: Vec::new(), source, document, top: line.unwrap_or(1).saturating_sub(1), left: 0, page: 1, zoom: 1.0, links: Vec::new() });
+        let connection = match source {
+            Source::Remote { pane: owner, .. } if self.panes.contains_key(&owner) => self.viewer_connection(owner),
+            _ => Default::default(),
+        };
+        self.file_viewers.insert(pane, Viewer { origin, connection, remote_generation, image_failed: false, buttons: Vec::new(), source, document, top: line.unwrap_or(1).saturating_sub(1), left: 0, page: 1, zoom: 1.0, links: Vec::new() });
     }
 
     pub fn file_view_loaded(&mut self, source: Source, result: Result<Arc<Document>, String>, line: Option<usize>, target: Option<PaneId>) {
@@ -440,7 +446,7 @@ impl App {
         } else if !link.contains("://") && !link.starts_with('#') {
             match viewer.source.relative(link) {
                 Source::Local(path) => self.request_file_view(path),
-                Source::Remote { pane, path } => self.request_remote_view(pane, path),
+                Source::Remote { pane: owner, path } => self.open_remote_link(pane, owner, path),
             }
         }
     }

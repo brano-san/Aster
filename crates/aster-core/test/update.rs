@@ -309,3 +309,33 @@ fn notes_rewrap_on_ui_family_change() {
     assert!(notice.wrapped.iter().all(|line| g.measure(line, style) <= width));
     assert!(notice.wrapped.join(" ").split_whitespace().eq(notes.split_whitespace()));
 }
+
+#[test]
+fn verified_document_skips_the_second_eight_mib_parse() {
+    let source = manifest(r#""windows-x86_64":{"url":"https://example.test/a","signature":"QUJD"}"#);
+    let mut doc: Json = serde_json::from_str(&source).unwrap();
+    doc["extra"] = Json::String(String::new());
+    let limit = 8 * 1024 * 1024;
+    doc["extra"] = Json::String("x".repeat(limit - doc.to_string().len()));
+    PARSED_BYTES.set(0);
+    let expected = parse_manifest_since(&doc.to_string(), WINDOWS, "0.8.0", false);
+    assert_eq!(PARSED_BYTES.get(), limit);
+    PARSED_BYTES.set(0);
+    let release = parse_manifest_value(&doc, WINDOWS, "0.8.0", false);
+    assert_eq!(release, expected);
+    assert_eq!(PARSED_BYTES.get(), 0);
+}
+
+#[test]
+fn parsed_manifest_and_text_agree_with_fixed_delivery_bytes() {
+    let source = manifest(r#""windows-x86_64":{"url":"https://example.test/a","signature":"QUJD"}"#);
+    let doc: Json = serde_json::from_str(&source).unwrap();
+    let release = parse_manifest_value(&doc, WINDOWS, "0.8.0", false).unwrap();
+    assert_eq!(parse_manifest_since(&source, WINDOWS, "0.8.0", false), Ok(release.clone()));
+    assert_eq!(delivery_payload(&release.version, WINDOWS, &release.url, &release.signature).as_bytes(),
+        b"aster-update:1\n0.9.0\nwindows-x86_64\nhttps://example.test/a\nQUJD");
+    assert_eq!(base64_decode(" QUJD "), Some(b"ABC".to_vec()));
+    assert_eq!(base64_decode("YQ"), Some(vec![b'a']));
+    for invalid in ["A", "YR==", "AA=A", "AA?"] { assert!(base64_decode(invalid).is_none()); }
+    assert!(parse_manifest_value(&doc, LINUX, "0.8.0", false).is_err());
+}

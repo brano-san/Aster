@@ -108,7 +108,7 @@ impl App {
         self.close_confirm.as_ref().map(|c| geometry(self.chrome.content, self.ui(), c))
     }
 
-    fn target_panes(&self, target: &CloseTarget) -> Vec<PaneId> {
+    pub(crate) fn target_panes(&self, target: &CloseTarget) -> Vec<PaneId> {
         match target {
             CloseTarget::Pane(id) | CloseTarget::Restart(id) | CloseTarget::PaneProfile(id, _) => vec![*id],
             CloseTarget::Tabs(reps) => self.tabs.iter().filter(|t| reps.iter().any(|p| t.root.contains(*p))).flat_map(|t| t.root.panes()).collect(),
@@ -124,19 +124,6 @@ impl App {
 
     fn command_pids(&self, tab: &crate::app::Tab) -> Vec<u32> {
         self.live_shells(&tab.root.panes()).filter(|(profile, _)| profile.is_local()).map(|(_, pid)| pid).collect()
-    }
-
-    pub(crate) fn busy_programs(&self, panes: &[PaneId]) -> Vec<String> {
-        let Some(probe) = self.children_probe.as_ref() else { return Vec::new() };
-        let mut out: Vec<String> = Vec::new();
-        for (_, pid) in self.live_shells(panes) {
-            for name in probe(pid) {
-                if !out.contains(&name) {
-                    out.push(name);
-                }
-            }
-        }
-        out
     }
 
     pub(crate) fn can_watch_command(&self, index: usize) -> bool {
@@ -266,7 +253,21 @@ impl App {
 
     pub(crate) fn request_close(&mut self, target: CloseTarget) {
         let panes = self.target_panes(&target);
-        let mut programs = if self.config.terminal.confirm_close { self.busy_programs(&panes) } else { Vec::new() };
+        if self.close_probe.is_some() && self.close_confirm.is_some() { return; }
+        self.close_probe = None;
+        let mut programs = Vec::new();
+        if self.config.terminal.confirm_close && self.children_probe.is_some() {
+            let pids = self.live_shells(&panes).map(|(_, pid)| pid).collect::<Vec<_>>();
+            if !pids.is_empty() {
+                if self.start_close_probe(target.clone(), pids) { return; }
+                programs.push(crate::i18n::t("Could not check running programs").to_owned());
+            }
+        }
+        self.confirm_programs(target, programs);
+    }
+
+    pub(crate) fn confirm_programs(&mut self, target: CloseTarget, mut programs: Vec<String>) {
+        let panes = self.target_panes(&target);
         let mut ssh = false;
         if self.config.ssh.warn_on_close {
             for pane in panes.iter().filter_map(|pane| self.panes.get(pane)).filter(|pane| pane.exited.is_none() && pane.profile.ssh.is_some()) {
@@ -308,6 +309,8 @@ impl App {
     }
 
     fn finish_close(&mut self, button: usize) {
+        if self.close_probe.is_some() && button == 0 { return; }
+        self.close_probe = None;
         let Some(c) = self.close_confirm.take() else { return };
         self.dirty = true;
         if button == 0 {

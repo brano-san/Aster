@@ -7,15 +7,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileEntry {
-    pub name: String,
-    pub dir: bool,
-    pub link: bool,
-    pub size: u64,
-    pub modified: Option<u64>,
-    pub mode: Option<u32>,
-}
+pub use aster_proto::remote_file::FileEntry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileRequest {
@@ -93,7 +85,7 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         matches!(self.state, TransferState::Running | TransferState::Editing { .. })
     }
 
@@ -111,7 +103,12 @@ impl Transfer {
     pub(crate) fn description(&self) -> String {
         use crate::i18n::{t, tf};
         match &self.state {
-            TransferState::Running if self.total == 0 => t("Preparing…").into(),
+            TransferState::Running if self.total == 0 && self.done == 0 => t("Preparing…").into(),
+            TransferState::Running if self.total == 0 => {
+                let done = human_size(self.done);
+                if self.bytes_per_second == 0 { return done; }
+                tf("{done}  ·  {speed}/s", &[("done", &done), ("speed", &human_size(self.bytes_per_second))])
+            }
             TransferState::Running => {
                 let left = human_size(self.total.saturating_sub(self.done));
                 let done = human_size(self.done);
@@ -165,6 +162,7 @@ pub struct FilesPage {
     pub path: String,
     pub entries: Vec<FileEntry>,
     names: Vec<Option<Box<str>>>,
+    deferred_keys: bool,
     pub query: String,
     pub shown: Vec<usize>,
     pub selected: usize,
@@ -176,6 +174,7 @@ pub struct FilesPage {
     pub prompt: Option<Prompt>,
     pub crumb: Option<usize>,
     pending: Option<u64>,
+    preview: Option<(u64, String)>,
     deferred_refresh: HashSet<String>,
 }
 
@@ -243,10 +242,20 @@ fn name_key<'a>(keys: &'a [Option<Box<str>>], entries: &'a [FileEntry], i: usize
 }
 
 impl FilesPage {
+    fn prepare_names(&mut self) {
+        if std::mem::take(&mut self.deferred_keys) { self.names = lowercase_keys(&self.entries); }
+    }
+
     fn sort_entries(&mut self) {
+        if self.sort == SortColumn::Name && !self.descending && self.deferred_keys &&
+            self.entries.iter().all(|e| e.name.is_ascii()) && self.entries.is_sorted_by(|a, b| {
+                b.dir.cmp(&a.dir)
+                    .then_with(|| a.name.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.name.bytes().map(|c| c.to_ascii_lowercase())))
+                    .then_with(|| a.name.cmp(&b.name)).is_le()
+            }) { return; }
+        self.prepare_names();
         let (column, descending) = (self.sort, self.descending);
-        let mut order: Vec<_> = (0..self.entries.len()).collect();
-        order.sort_by_key(|&i| {
+        let key = |i: usize| {
             let e = &self.entries[i];
             let value = match column {
                 SortColumn::Name => None,
@@ -255,7 +264,10 @@ impl FilesPage {
                 SortColumn::Modified => e.modified,
             };
             (!e.dir, value, name_key(&self.names, &self.entries, i), &e.name)
-        });
+        };
+        if !descending && (0..self.entries.len()).is_sorted_by_key(key) { return; }
+        let mut order: Vec<_> = (0..self.entries.len()).collect();
+        order.sort_by_key(|&i| key(i));
         for i in 0..order.len() {
             let mut here = i;
             while order[here] != i {
@@ -294,7 +306,7 @@ impl FilesPage {
     }
 
     pub fn new(pane: PaneId, host: String) -> Self {
-        Self { sort: SortColumn::Name, descending: false, history_collapsed: false, history_closed: false, crumb_widths: Vec::new(), pane, host, path: String::new(), entries: Vec::new(), names: Vec::new(), query: String::new(), shown: Vec::new(), selected: 0, selection: None, anchor: None, scroll: 0.0, loading: true, error: None, prompt: None, crumb: None, pending: None, deferred_refresh: HashSet::new() }
+        Self { sort: SortColumn::Name, descending: false, history_collapsed: false, history_closed: false, crumb_widths: Vec::new(), pane, host, path: String::new(), entries: Vec::new(), names: Vec::new(), deferred_keys: false, query: String::new(), shown: Vec::new(), selected: 0, selection: None, anchor: None, scroll: 0.0, loading: true, error: None, prompt: None, crumb: None, pending: None, preview: None, deferred_refresh: HashSet::new() }
     }
 
     fn take_deferred_refresh(&mut self) -> Option<String> {
@@ -309,6 +321,7 @@ impl FilesPage {
 
     pub(crate) fn refilter(&mut self) {
         let q = self.query.to_lowercase();
+        if !q.is_empty() { self.prepare_names(); }
         self.shown.clear();
         self.shown.extend((0..self.entries.len()).filter(|&i| q.is_empty() || name_key(&self.names, &self.entries, i).contains(&q)));
         self.selected = 0;
@@ -523,7 +536,7 @@ impl App {
     pub(crate) fn transfer_progress(&self, index: usize) -> Option<aster_vt::Progress> {
         use aster_vt::{Progress, ProgressState};
         let tab = self.tabs.get(index)?;
-        let transfer = self.transfers.iter().find(|t| t.active() && tab.root.contains(t.pane))?;
+        let transfer = self.transfers.first_active(|pane| tab.root.contains(pane))?;
         Some(if transfer.total == 0 || transfer.done == 0 {
             Progress { state: ProgressState::Indeterminate, percent: 0 }
         } else {
@@ -595,7 +608,7 @@ impl App {
     }
 
     pub(crate) fn global_transfer_selected(&self) -> Option<u64> {
-        self.transfer_panel()?.selected.filter(|id| self.transfers.iter().any(|t| t.id == *id))
+        self.transfer_panel()?.selected.filter(|id| self.transfers.get(*id).is_some())
             .or_else(|| self.global_transfer_ids().first().copied())
     }
 
@@ -623,7 +636,7 @@ impl App {
                 return;
             }
             Key::Delete => {
-                if let Some(id) = current.filter(|id| self.transfers.iter().any(|t| t.id == *id && (t.active() || t.local.is_none()))) {
+                if let Some(id) = current.filter(|id| self.transfers.get(*id).is_some_and(|t| t.active() || t.local.is_none())) {
                     self.transfer_action(id);
                 }
                 return;
@@ -674,7 +687,7 @@ impl App {
     }
 
     fn open_transfer_tab(&mut self, id: u64) {
-        let Some(pane) = self.transfers.iter().find(|t| t.id == id).map(|t| t.pane) else { return };
+        let Some(pane) = self.transfers.get(id).map(|t| t.pane) else { return };
         let Some(index) = self.tabs.iter().position(|tab| tab.root.contains(pane)) else { return };
         self.close_files();
         self.toggle_global_transfers();
@@ -686,7 +699,7 @@ impl App {
     }
 
     fn transfer_action(&mut self, id: u64) {
-        let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) else { return };
+        let Some(t) = self.transfers.get_mut(id) else { return };
         if t.conflict.is_some() {
             self.resolve_transfer_conflict(id, Collision::Skip);
             return;
@@ -700,15 +713,16 @@ impl App {
             let path = local.clone();
             self.push(Effect::RevealFile(path));
         } else {
-            self.transfers.retain(|t| t.id != id);
+            self.transfers.dismiss(id);
         }
     }
 
     pub(crate) fn end_file_transfers(&mut self, pane: PaneId) {
-        for transfer in self.transfers.iter_mut().filter(|t| t.pane == pane && t.active()) {
-            transfer.state = TransferState::Failed(crate::i18n::t("the connection is closed").into());
+        let active: Vec<_> = self.transfers.iter().filter(|t| t.pane == pane && t.active()).map(|t| t.id).collect();
+        for id in active {
+            self.transfers.get_mut(id).unwrap().state = TransferState::Failed(crate::i18n::t("the connection is closed").into());
+            self.transfers.finish(id);
         }
-        self.limit_transfer_history();
     }
 }
 
@@ -791,6 +805,7 @@ impl App {
     fn request_navigation(&mut self, request: impl FnOnce(u64) -> FileRequest) {
         let id = self.next_id();
         let Some(page) = self.files.as_mut() else { return };
+        page.preview = None;
         page.pending = Some(id);
         page.loading = true;
         page.error = None;
@@ -812,7 +827,7 @@ impl App {
     pub(crate) fn upload_paste_image(&mut self, pane: PaneId, session: u64, local: PathBuf) {
         let name = local.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let id = self.new_transfer(pane, name, true, false, Some(local.clone()));
-        self.transfers.last_mut().unwrap().paste_session = Some(session);
+        self.transfers.get_mut(id).unwrap().paste_session = Some(session);
         self.request(pane, FileRequest::PasteImage { id, local });
     }
 
@@ -822,7 +837,7 @@ impl App {
         let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| local.display().to_string());
         let id = self.new_transfer(pane, name, true, false, Some(local.clone()));
         let request = FileRequest::Upload { id, local, dir, choice: Collision::Ask };
-        let transfer = self.transfers.last_mut().unwrap();
+        let transfer = self.transfers.get_mut(id).unwrap();
         transfer.batch = batch;
         transfer.retry = Some(request.clone());
         self.request(pane, request);
@@ -840,6 +855,13 @@ impl App {
         let Some(page) = self.files.as_mut().filter(|p| p.prompt.is_none() && p.entry(row).is_some()) else { return };
         if !page.selected_row(row) { page.select_row(row, Mods::NONE); }
         self.open_file_path_menu(x, y);
+    }
+
+    fn start_preview(&mut self, pane: PaneId) {
+        let Some((id, remote)) = self.files.as_ref().filter(|page| page.pane == pane).and_then(|page| page.preview.as_ref()) else { return };
+        let std::collections::btree_map::Entry::Vacant(slot) = self.viewer_requests.previews.entry(pane) else { return };
+        slot.insert((*id, remote.clone()));
+        self.request(pane, FileRequest::View { remote: remote.clone(), preview: true, target: Some(pane) });
     }
 
     pub(crate) fn request_remote_view(&mut self, pane: PaneId, remote: String) {
@@ -880,7 +902,7 @@ impl App {
     fn start_download(&mut self, pane: PaneId, remote: String, batch: Option<u64>) {
         let name = remote.rsplit('/').next().unwrap_or(&remote).to_owned();
         let id = self.new_transfer(pane, name, false, false, None);
-        let transfer = self.transfers.last_mut().unwrap();
+        let transfer = self.transfers.get_mut(id).unwrap();
         transfer.batch = batch;
         let request = FileRequest::Download { id, remote, choice: Collision::Ask };
         transfer.retry = Some(request.clone());
@@ -925,7 +947,7 @@ impl App {
         let choice = match value { "overwrite" => Collision::Overwrite, "keep" => Collision::KeepBoth, "skip" | "cancel" => Collision::Skip, _ => return };
         let apply = value != "cancel" && self.overlay.take().is_some_and(|o| o.items.iter().any(|p| p.value == "all" && p.badge == "☑"));
         self.overlay = None;
-        if let Some(batch) = self.transfers.iter().find(|t| t.id == id).and_then(|t| t.batch).filter(|_| apply) {
+        if let Some(batch) = self.transfers.get(id).and_then(|t| t.batch).filter(|_| apply) {
             for transfer in self.transfers.iter_mut().filter(|t| t.batch == Some(batch)) { transfer.choice = choice; }
         }
         self.resolve_transfer_conflict(id, choice);
@@ -934,10 +956,11 @@ impl App {
     }
 
     fn resolve_transfer_conflict(&mut self, id: u64, choice: Collision) {
-        let Some(t) = self.transfers.iter_mut().find(|t| t.id == id && t.active()) else { return };
+        let Some(t) = self.transfers.get_mut(id).filter(|t| t.active()) else { return };
         if t.conflict.take().is_none() { return; }
         if choice == Collision::Skip {
             t.state = TransferState::Done(crate::i18n::t("Skipped").into());
+            self.transfers.finish(id);
         } else if let Some(mut request) = t.retry.clone() {
             match &mut request {
                 FileRequest::Download { choice: retry, .. } | FileRequest::Upload { choice: retry, .. } => *retry = choice,
@@ -997,6 +1020,10 @@ impl App {
     pub fn files_reply(&mut self, pane: PaneId, reply: FileReply) {
         self.dirty = true;
         let visible = self.files.as_ref().is_some_and(|p| p.pane == pane);
+        let finishing = match &reply {
+            FileReply::Downloaded { id, .. } | FileReply::Uploaded { id, .. } | FileReply::Failed { id: Some(id), .. } | FileReply::Collision { id, .. } => Some(*id),
+            _ => None,
+        };
         match reply {
             FileReply::Listing { id, path, entries } => {
                 let Some(page) = self.files.as_mut().filter(|p| visible && p.pending == Some(id)) else { return };
@@ -1006,7 +1033,8 @@ impl App {
                 if page.path != path { page.prompt = None; }
                 page.path = path;
                 page.crumb_widths.clear();
-                page.names = lowercase_keys(&entries);
+                page.names = Vec::new();
+                page.deferred_keys = true;
                 page.shown = Vec::with_capacity(entries.len());
                 page.entries = entries;
                 page.sort_entries();
@@ -1026,6 +1054,16 @@ impl App {
             }
             FileReply::Viewed { remote, target: Some(target), result } if target != pane => {
                 self.viewer_reply(pane, target, &remote, result);
+            }
+            FileReply::Viewed { remote, target: Some(_), result } if !self.viewer_reads.contains(&pane) => {
+                let Some((id, path)) = self.viewer_requests.previews.get(&pane) else { return };
+                if path != &remote { return; }
+                let current = self.files.as_mut().filter(|page| visible && page.preview.as_ref().is_some_and(|(active, _)| active == id));
+                self.viewer_requests.previews.remove(&pane);
+                let Some(page) = current else { return self.start_preview(pane) };
+                page.preview = None;
+                if result.is_ok() { self.close_files(); }
+                self.file_view_loaded(crate::file_viewer::Source::Remote { pane, path: remote }, result, None, None);
             }
             FileReply::Viewed { remote, target, result } => {
                 if visible && target.is_none() && result.is_ok() { self.close_files(); }
@@ -1051,12 +1089,12 @@ impl App {
             }
             FileReply::Progress { id, done, total } => {
                 let now = self.clock();
-                if let Some(t) = self.transfers.iter_mut().find(|t| t.pane == pane && t.id == id && t.active()) {
+                if let Some(t) = self.transfers.get_mut(id).filter(|t| t.pane == pane && t.active()) {
                     t.progress(done, total, now);
                 }
             }
             FileReply::Collision { id, path, replaceable } => {
-                if let Some(t) = self.transfers.iter_mut().find(|t| t.pane == pane && t.id == id && t.active()) {
+                if let Some(t) = self.transfers.get_mut(id).filter(|t| t.pane == pane && t.active()) {
                     if t.cancel_pending {
                         t.state = TransferState::Done(crate::i18n::t("Skipped").into());
                     } else { t.conflict = Some((path, replaceable)); }
@@ -1064,25 +1102,25 @@ impl App {
                 self.show_transfer_conflict();
             }
             FileReply::Downloaded { id, local } => {
-                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+                if let Some(t) = self.transfers.get_mut(id) {
                     t.done = t.total.max(t.done);
                     t.state = TransferState::Done(crate::i18n::tf("saved to {path}", &[("path", &local.display().to_string())]));
                     t.local = Some(local);
                 }
             }
             FileReply::Uploaded { id, remote } => {
-                if let Some(session) = self.transfers.iter_mut().find(|t| t.id == id && t.pane == pane && !t.cancel_pending).and_then(|t| t.paste_session.take()) {
+                if let Some(session) = self.transfers.get_mut(id).filter(|t| t.pane == pane && !t.cancel_pending).and_then(|t| t.paste_session.take()) {
                     self.insert_image_path(pane, session, &remote);
                 }
-                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+                if let Some(t) = self.transfers.get_mut(id) {
                     t.done = t.total.max(t.done);
                     t.state = TransferState::Done(crate::i18n::tf("uploaded to {path}", &[("path", &remote)]));
                 }
                 self.refresh_files(pane, parent(&remote));
             }
             FileReply::Editing { id, local } => {
-                if let Some(t) = self.transfers.iter_mut().find(|t| {
-                    t.id == id && t.pane == pane && t.edit && !t.cancel_pending && matches!(t.state, TransferState::Running)
+                if let Some(t) = self.transfers.get_mut(id).filter(|t| {
+                    t.pane == pane && t.edit && !t.cancel_pending && matches!(t.state, TransferState::Running)
                 }) {
                     t.done = t.total.max(t.done);
                     t.state = TransferState::Editing { saves: 0 };
@@ -1091,7 +1129,7 @@ impl App {
                 }
             }
             FileReply::Saved { id, remote } => {
-                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+                if let Some(t) = self.transfers.get_mut(id) {
                     if let TransferState::Editing { saves } = &mut t.state {
                         *saves += 1;
                         self.toast(crate::i18n::tf("Saved {path}", &[("path", &remote)]), crate::app::TOAST);
@@ -1100,15 +1138,15 @@ impl App {
                 self.refresh_files(pane, parent(&remote));
             }
             FileReply::SaveFailed { id, error } => {
-                if self.transfers.iter().any(|t| t.pane == pane && t.id == id && matches!(t.state, TransferState::Editing { .. })) {
+                if self.transfers.get(id).is_some_and(|t| t.pane == pane && matches!(t.state, TransferState::Editing { .. })) {
                     self.toast(error, crate::app::TOAST);
                 }
             }
             FileReply::Failed { id: Some(id), error } => {
-                if self.transfers.iter_mut().find(|t| t.id == id && t.pane == pane && !t.cancel_pending).and_then(|t| t.paste_session.take()).is_some() {
+                if self.transfers.get_mut(id).filter(|t| t.pane == pane && !t.cancel_pending).and_then(|t| t.paste_session.take()).is_some() {
                     self.image_paste_failed(&error);
                 }
-                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+                if let Some(t) = self.transfers.get_mut(id) {
                     t.state = match (&t.state, error.as_str()) {
                         (TransferState::Editing { saves }, "cancelled") => TransferState::Done(crate::i18n::tf("editing stopped after {saves} saves", &[("saves", &saves.to_string())])),
                         _ => TransferState::Failed(error),
@@ -1122,14 +1160,7 @@ impl App {
                 }
             }
         }
-        self.limit_transfer_history();
-    }
-
-    fn limit_transfer_history(&mut self) {
-        const RECENT_LIMIT: usize = 100;
-        if let Some(oldest) = self.transfers.iter().rev().filter(|t| !t.active()).nth(RECENT_LIMIT - 1).map(|t| t.id) {
-            self.transfers.retain(|t| t.id >= oldest || t.active());
-        }
+        if let Some(id) = finishing { self.transfers.finish(id); }
     }
 
     fn reveal_file(&mut self) {
@@ -1253,7 +1284,11 @@ impl App {
                 self.swallow_char = true;
                 if let Some(entry) = page.entry(page.selected).filter(|e| !e.dir) {
                     let (pane, remote) = (page.pane, join(&page.path, &entry.name));
-                    self.request(pane, FileRequest::View { remote, preview: true, target: None });
+                    if !page.loading && page.preview.as_ref().is_none_or(|(_, path)| *path != remote) {
+                        let id = self.next_id();
+                        self.files.as_mut().unwrap().preview = Some((id, remote));
+                        self.start_preview(pane);
+                    }
                 }
             }
             Key::F(7) => page.prompt = Some(Prompt::NewFolder(String::new())),
@@ -1352,7 +1387,7 @@ impl App {
             if header.contains(x, y) { page.history_collapsed = !page.history_collapsed; return; }
             if close.contains(x, y) { page.history_closed = true; return; }
             if clear.contains(x, y) {
-                self.transfers.retain(|t| t.pane != page.pane || t.active());
+                self.transfers.clear_history(page.pane);
                 return;
             }
         }

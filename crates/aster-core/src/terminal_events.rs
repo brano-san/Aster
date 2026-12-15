@@ -18,35 +18,56 @@ pub(crate) struct Queue {
     skipped: bool,
 }
 
-fn payload(event: &VtEvent) -> Option<usize> {
-    match event {
-        VtEvent::Bell | VtEvent::ResetTitle => Some(0),
-        VtEvent::Title(text) | VtEvent::ProgramWaiting(text) | VtEvent::Clipboard(text) => Some(text.capacity()),
-        VtEvent::Notify { title, body, id, .. } => Some(title.capacity() + body.capacity() + id.capacity()),
-        VtEvent::Control(Event::Output(_, bytes)) => Some(bytes.capacity()),
-        VtEvent::CommandRecorded(c) => Some(c.text.capacity() + c.timing.cwd.as_ref().map_or(0, String::capacity)),
-        VtEvent::Write(_) | VtEvent::CloseNotification(_) | VtEvent::ClipboardRead { .. } | VtEvent::Control(_)
-        | VtEvent::CommandStarted { .. } | VtEvent::CommandFinished { .. } => None,
+fn layout_bytes(layout: &aster_vt::multiplexer::Layout) -> usize {
+    use aster_vt::multiplexer::Layout;
+    match layout {
+        Layout::Pane(_) => 0,
+        Layout::Split { a, b, .. } => 2 * size_of::<Layout>() + layout_bytes(a) + layout_bytes(b),
     }
+}
+
+fn payload(event: &VtEvent) -> usize {
+    match event {
+        VtEvent::Title(text) | VtEvent::ProgramWaiting(text) | VtEvent::Clipboard(text) | VtEvent::CloseNotification(text) => text.capacity(),
+        VtEvent::Notify { title, body, id, .. } => title.capacity() + body.capacity() + id.capacity(),
+        VtEvent::Write(bytes) | VtEvent::Control(Event::Output(_, bytes)) => bytes.capacity(),
+        VtEvent::CommandRecorded(c) => std::mem::size_of_val(&**c) + c.text.capacity() + c.timing.cwd.as_ref().map_or(0, String::capacity),
+        VtEvent::Control(Event::Listed(_, _, tree, name)) => layout_bytes(tree) + name.capacity(),
+        VtEvent::Control(Event::Tree(_, tree)) => layout_bytes(tree),
+        VtEvent::Control(Event::Name(_, name)) => name.capacity(),
+        _ => 0,
+    }
+}
+
+fn optional(event: &VtEvent) -> bool {
+    matches!(event, VtEvent::Bell | VtEvent::ResetTitle | VtEvent::Title(_) | VtEvent::ProgramWaiting(_) |
+        VtEvent::Clipboard(_) | VtEvent::Notify { .. } | VtEvent::Control(Event::Output(..)) | VtEvent::CommandRecorded(_))
 }
 
 impl Queue {
     fn push(&mut self, message: Message) -> bool {
         let wake = self.messages.is_empty() && !self.skipped;
-        if let Some(size) = payload(&message.2) {
-            if self.messages.len() >= MAX_EVENTS || size > MAX_BYTES - self.bytes {
-                self.skipped = true;
+        if let (VtEvent::Write(next), Some((pane, generation, VtEvent::Write(data)))) = (&message.2, self.messages.back_mut()) {
+            if (message.0, message.1) == (*pane, *generation) && data.len() + next.len() <= 64 * 1024 {
+                let capacity = data.capacity();
+                data.extend_from_slice(next);
+                self.bytes += data.capacity() - capacity;
                 return wake;
             }
-            self.bytes += size;
         }
+        let size = payload(&message.2);
+        if optional(&message.2) && (self.messages.len() >= MAX_EVENTS || size > MAX_BYTES.saturating_sub(self.bytes)) {
+            self.skipped = true;
+            return wake;
+        }
+        self.bytes += size;
         self.messages.push_back(message);
         wake
     }
 
     fn pop(&mut self) -> Option<Message> {
         let message = self.messages.pop_front()?;
-        self.bytes -= payload(&message.2).unwrap_or_default();
+        self.bytes -= payload(&message.2);
         Some(message)
     }
 
@@ -55,7 +76,7 @@ impl Queue {
         for _ in 0..self.messages.len() {
             let Some(message) = self.messages.pop_front() else { break };
             if message.0 == pane {
-                self.bytes -= payload(&message.2).unwrap_or_default();
+                self.bytes -= payload(&message.2);
                 selected.push(message);
             } else {
                 self.messages.push_back(message);

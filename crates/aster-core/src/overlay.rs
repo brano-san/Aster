@@ -94,6 +94,7 @@ pub struct Overlay {
     pub(crate) opened_at: Instant,
     pub items: Vec<Pick>,
     pub query: String,
+    prepared: Query,
     pub shown: Vec<(usize, Vec<Range<usize>>)>,
     pub(crate) list_layout: std::cell::RefCell<Option<std::sync::Arc<crate::overlay_list::OverlayList>>>,
     pub selected: usize,
@@ -142,7 +143,7 @@ impl Overlay {
 
     pub fn new(kind: OverlayKind, items: Vec<Pick>) -> Self {
         let base = items.len();
-        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), shown: Vec::new(), list_layout: Default::default(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history_seq: 0, history: None, snippet_text: None, profile_section: None, profile_group: None, group_members: Vec::new(), quick_provider: None, quick_ssh: false, base };
+        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), prepared: Query::default(), shown: Vec::new(), list_layout: Default::default(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history_seq: 0, history: None, snippet_text: None, profile_section: None, profile_group: None, group_members: Vec::new(), quick_provider: None, quick_ssh: false, base };
         o.refilter();
         o
     }
@@ -264,7 +265,8 @@ impl Overlay {
         }
         let commands = matches!(self.kind, OverlayKind::Commands | OverlayKind::Tabs);
         let profiles = self.kind.is_profile_picker();
-        let query = Query::new(&self.query);
+        self.prepared.reset(&self.query);
+        let query = &self.prepared;
         let source_match = |p: &Pick| {
             if !commands {
                 return None;
@@ -284,7 +286,7 @@ impl Overlay {
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
-                query.highlight(&p.label)
+                query.highlight(&p.label, || self.shown.pop().map(|(_, ranges)| ranges).unwrap_or_default())
                     .map(|m| (m.score, i, m.ranges))
                     .or_else(|| source_match(p).map(|score| (score, i, Vec::new())))
                     .or_else(|| extra(p).map(|score| (score, i, Vec::new())))
@@ -293,9 +295,10 @@ impl Overlay {
         if !self.query.trim().is_empty() {
             let items = &self.items;
             scored.retain(|(_, i, _)| !items[*i].value.starts_with(CLEAR_RECENT));
-            scored.sort_by(|a, b| items[a.1].rank.cmp(&items[b.1].rank).then(b.0.cmp(&a.0)).then(a.1.cmp(&b.1)));
+            scored.sort_unstable_by(|a, b| items[a.1].rank.cmp(&items[b.1].rank).then(b.0.cmp(&a.0)).then(a.1.cmp(&b.1)));
         }
-        self.shown = scored.into_iter().map(|(_, i, r)| (i, r)).collect();
+        self.shown.clear();
+        self.shown.extend(scored.into_iter().map(|(_, i, r)| (i, r)));
         if matches!(self.kind, OverlayKind::TerminalImport(_)) && self.terminal_import.is_none() {
             let path = self.query.trim();
             if std::path::Path::new(path).is_absolute() {
@@ -427,7 +430,7 @@ impl Overlay {
     }
 
     pub fn set_query(&mut self, text: &str) {
-        self.query = text.to_owned();
+        text.clone_into(&mut self.query);
         self.refilter();
     }
 

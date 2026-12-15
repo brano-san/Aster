@@ -116,6 +116,7 @@ pub(crate) fn vt(o: SearchOptions) -> VtOptions {
 pub(crate) struct PaneSearch {
     pub(crate) due: Option<Instant>,
     id: u64,
+    epoch: Option<u64>,
     cancelled: Option<Arc<AtomicBool>>,
     hits: Arc<std::sync::Mutex<crate::archive_search::Hits>>,
     pub(crate) archived: usize,
@@ -124,6 +125,10 @@ pub(crate) struct PaneSearch {
 }
 
 impl PaneSearch {
+    pub(crate) fn stale(&self, vt: &mut aster_vt::Terminal) -> bool {
+        self.epoch.is_some_and(|epoch| vt.history_coordinates().0 != epoch)
+    }
+
     pub(crate) fn current(&self, live: Option<usize>) -> Option<usize> {
         self.selected_archive.map(|i| i + 1).or_else(|| live.map(|i| i + self.archived))
     }
@@ -141,6 +146,7 @@ impl Drop for PaneSearch {
 }
 
 pub struct Request {
+    epoch: u64,
     id: u64,
     archive: Arc<std::sync::Mutex<crate::archive_search::Hits>>,
     query: String,
@@ -159,7 +165,11 @@ impl Request {
         let fast = regex.as_ref().filter(|r| !r.is_match("")).map(|_| &matcher as &aster_vt::search_index::LineMatcher);
         aster_vt::search_index::run_with_lines(&self.terminal, &self.query, self.options, &self.cancelled, self.command, fast, |update| {
             if update == Update::Complete && self.command.is_none() {
-                let snapshot = self.terminal.lock().archive_snapshot();
+                let snapshot = {
+                    let mut vt = self.terminal.lock();
+                    if vt.history_coordinates().0 != self.epoch { drop(vt); return notify(self.id, Update::Changed); }
+                    vt.archive_snapshot()
+                };
                 match crate::archive_search::Hits::scan(snapshot, &self.query, self.options, &self.cancelled) {
                     Ok(hits) => *self.archive.lock().unwrap() = hits,
                     Err(error) => self.archive.lock().unwrap().failure = Some(error.to_string()),
@@ -218,7 +228,9 @@ impl App {
         let Some(terminal) = self.terminal(bar.pane).cloned() else { return };
         let id = crate::search_sessions::next_id();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let request = Request { id, archive: self.pane_search.hits.clone(), command: bar.command, query: bar.query.clone(), options: vt(self.config.terminal.search_options), terminal, cancelled: cancelled.clone() };
+        let epoch = terminal.lock().history_coordinates().0;
+        self.pane_search.epoch = Some(epoch);
+        let request = Request { id, epoch, archive: self.pane_search.hits.clone(), command: bar.command, query: bar.query.clone(), options: vt(self.config.terminal.search_options), terminal, cancelled: cancelled.clone() };
         self.pane_search.id = id;
         self.pane_search.cancelled = Some(cancelled);
         self.push(Effect::SearchPane(request));
@@ -238,6 +250,7 @@ impl App {
         }
         if let Some(pane) = self.panes.get(&bar.pane) {
             let mut terminal = pane.terminal.lock();
+            if self.pane_search.stale(&mut terminal) { drop(terminal); return self.rerun_search(); }
             if matches!(update, Update::Visible | Update::Complete) {
                 crate::command_blocks::uncover_match(&mut terminal, self.config.terminal.sticky_command);
             }
@@ -254,6 +267,7 @@ impl App {
         let Some(bar) = self.search.as_mut() else { return };
         if let Some(p) = self.panes.get(&bar.pane) {
             let mut vt = p.terminal.lock();
+            if self.pane_search.stale(&mut vt) { drop(vt); return self.rerun_search(); }
             let live = vt.search_status().unwrap_or_default();
             let archived = self.pane_search.archived;
             let total = live.count + archived;
@@ -275,8 +289,14 @@ impl App {
                     return;
                 }
             }
+            let returning = self.pane_search.selected_archive.is_some();
             self.pane_search.cancel_reveal();
-            let found = vt.search_step(older);
+            let found = if returning {
+                vt.search_jump_to_row(0) && vt.search_step(true) && (older || vt.search_step(false))
+            } else {
+                vt.search_step(older)
+            };
+            bar.current = self.pane_search.current(vt.search_status().and_then(|s| s.current));
             if found { crate::command_blocks::uncover_match(&mut vt, self.config.terminal.sticky_command); }
             bar.missing = !found && !bar.pending;
         }
@@ -285,6 +305,7 @@ impl App {
 
     pub fn archive_line(&mut self, pane: PaneId, request: u64, line: usize, result: std::io::Result<String>) {
         if request == 0 || self.pane_search.reveal != request || self.search.as_ref().is_none_or(|b| b.pane != pane) || self.focused_pane() != Some(pane) { return; }
+        if self.terminal(pane).is_none_or(|t| self.pane_search.stale(&mut t.lock())) { return self.rerun_search(); }
         self.pane_search.reveal = 0;
         match result {
             Ok(text) => {
@@ -378,6 +399,7 @@ impl App {
         let Some(track) = self.search_ruler_rect().filter(|r| r.contains(x, y)) else { return false };
         let Some(pane) = self.search.as_ref().and_then(|bar| self.panes.get(&bar.pane)) else { return false };
         let mut terminal = pane.terminal.lock();
+        if self.pane_search.stale(&mut terminal) { drop(terminal); self.rerun_search(); return true; }
         let Some(row) = ruler_row(track, y, terminal.history() + terminal.size().rows) else { return false };
         if !terminal.search_jump_to_row(row) { return false; }
         self.pane_search.cancel_reveal();

@@ -31,12 +31,9 @@ impl CliPane {
 
     pub fn text(&self, count: Option<usize>) -> String {
         let Some(patterns) = &self.patterns else { return self.raw_text(count) };
-        if count == Some(0) { return String::new(); }
+        if let Some(n) = count { return patterns.terminal_tail(&self.terminal, n); }
         let content = self.terminal.lock().protected_buffer_text();
-        match count {
-            Some(n) => patterns.redact_tail(&content, n),
-            None => patterns.redact(&content),
-        }
+        patterns.redact(&content)
     }
 
     pub fn raw_text(&self, count: Option<usize>) -> String {

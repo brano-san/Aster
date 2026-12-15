@@ -230,9 +230,36 @@ impl Patterns {
         result
     }
 
-    pub(crate) fn redact_tail(&self, text: &str, count: usize) -> String {
+    pub(crate) fn terminal_tail(&self, terminal: &crate::app::Shared, count: usize) -> String {
         if count == 0 { return String::new(); }
-        let mut pem = PemState::default();
+        let mut vt = terminal.lock();
+        let (top, mut end) = vt.buffer_lines();
+        if count >= (end - top + 1) as usize {
+            let text = vt.protected_buffer_text();
+            drop(vt);
+            return self.redact_tail(&text, count, PemState::default());
+        }
+        let mut lines = Vec::new();
+        let mut needed = count;
+        while end >= top && needed != 0 {
+            let start = vt.logical_start(end);
+            let mut line = String::new();
+            vt.read_logical_text(start, &mut line);
+            if needed < count || !line.trim_end().is_empty() { needed -= 1; }
+            lines.push(line);
+            end = start - 1;
+        }
+        let first = end + 1;
+        let mut checkpoints = Vec::new();
+        let pem = scan_history(&vt, first, usize::MAX, |row, inside| checkpoints.push((row, inside))).unwrap_or_else(PemState::unknown);
+        for (row, inside) in checkpoints { vt.record_pem_checkpoint(row, inside); }
+        drop(vt);
+        lines.reverse();
+        self.redact_tail(&lines.join("\n"), count, pem)
+    }
+
+    pub(crate) fn redact_tail(&self, text: &str, count: usize, mut pem: PemState) -> String {
+        if count == 0 { return String::new(); }
         let start = text.trim_end().rmatch_indices('\n').nth(count - 1).map_or(0, |(at, _)| at + 1);
         for line in text[..start].split_terminator('\n') { pem.observe(line); }
         let masked = self.redact_from(&text[start..], pem);
@@ -255,12 +282,12 @@ impl Patterns {
         }
     }
 
-    fn write_line(&self, line: &str, pem: &mut PemState, output: &mut impl std::io::Write) -> std::io::Result<()> {
+    fn visit_ranges(&self, line: &str, pem: Option<Range<usize>>, mut emit: impl FnMut(Range<usize>) -> std::io::Result<()>) -> std::io::Result<()> {
         use std::cmp::Reverse;
         let mut pending: Option<Range<usize>> = None;
         let mut streams = Vec::new();
         let mut queue = std::collections::BinaryHeap::new();
-        if let Some(range) = pem.observe(line) {
+        if let Some(range) = pem {
             queue.push(Reverse((range.start, range.end, usize::MAX)));
         }
         for index in self.set.matches(line) {
@@ -270,20 +297,13 @@ impl Patterns {
                 streams.push(stream);
             }
         }
-        let mut last = 0;
-        let mut emit = |range: Range<usize>| -> std::io::Result<()> {
-            if last < range.start { output.write_all(&line.as_bytes()[last..range.start])?; }
-            output.write_all(b"[redacted]")?;
-            last = range.end;
-            Ok(())
-        };
         if queue.len() == 1 {
             let Reverse((start, end, i)) = queue.pop().unwrap();
             emit(start..end)?;
             if let Some(stream) = streams.get_mut(i) {
                 for range in stream { emit(range)?; }
             }
-            return output.write_all(&line.as_bytes()[last..]);
+            return Ok(());
         }
         while let Some(mut head) = queue.peek_mut() {
             let Reverse((start, end, i)) = *head;
@@ -299,6 +319,33 @@ impl Patterns {
             }
         }
         if let Some(range) = pending { emit(range)?; }
+        Ok(())
+    }
+
+    pub(crate) fn window_spans(&self, line: &str, pem: Option<Range<usize>>, cells: &[aster_vt::buffer_text::LogicalCell]) -> Vec<Range<usize>> {
+        let mut spans = Vec::new();
+        let mut remaining = cells;
+        self.visit_ranges(line, pem, |hit| {
+            while let Some((cell, rest)) = remaining.split_first() {
+                if cell.bytes.end > hit.start {
+                    if cell.bytes.start < hit.end { spans.push(hit); }
+                    break;
+                }
+                remaining = rest;
+            }
+            Ok(())
+        }).unwrap();
+        spans
+    }
+
+    fn write_line(&self, line: &str, pem: &mut PemState, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        let mut last = 0;
+        self.visit_ranges(line, pem.observe(line), |range| {
+            if last < range.start { output.write_all(&line.as_bytes()[last..range.start])?; }
+            output.write_all(b"[redacted]")?;
+            last = range.end;
+            Ok(())
+        })?;
         output.write_all(&line.as_bytes()[last..])
     }
 
@@ -570,11 +617,16 @@ impl Screen {
                 let height = (line.last - line.first + 1) as usize;
                 let gens = generations[(row.max(top)-top) as usize..(line.last.min(bottom-1)-top+1) as usize].to_vec();
                 let before = pem;
-                let spans = if let Some(entry) = cached.take().filter(|e| e.before == pem && e.text == line.text) {
+                let visible_start = (row.max(top) - row) as usize;
+                let spans = if let Some(entry) = cached.take().filter(|e| e.before == pem && e.text == line.text &&
+                    e.visible_start == visible_start && e.generations == gens && e.height == height) {
                     pem = entry.after;
                     entry.spans
-                } else { patterns.spans(&line.text, &mut pem) };
-                let visible_start = (row.max(top) - row) as usize;
+                } else {
+                    let start = line.cells.partition_point(|c| c.row < top);
+                    let end = line.cells.partition_point(|c| c.row < bottom);
+                    patterns.window_spans(&line.text, pem.observe(&line.text), &line.cells[start..end])
+                };
                 let mut cells = vec![Vec::<CellSecret>::new(); gens.len()];
                 for range in &spans {
                     let start = line.cells.partition_point(|cell| cell.bytes.end <= range.start);

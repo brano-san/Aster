@@ -12,3 +12,24 @@ fn oversize_output_cannot_block_replies_or_retain_its_allocation() {
     assert!(matches!(queue.extract(2).as_slice(), [(2, 1, VtEvent::Write(_))]));
     assert_eq!(queue.messages.len(), MAX_EVENTS);
 }
+
+#[test]
+fn adjacent_device_replies_are_batched_and_charged_without_reordering() {
+    let mut queue = Queue::default();
+    for i in 0..8192 { queue.push((1, 0, VtEvent::Write(vec![i as u8; 8]))); }
+    assert_eq!(queue.messages.len(), 1);
+    assert_eq!(queue.bytes, 65536);
+    queue.push((1, 0, VtEvent::Write(vec![7])));
+    queue.push((2, 0, VtEvent::Write(vec![8])));
+    queue.push((2, 1, VtEvent::Write(vec![9])));
+    queue.push((2, 1, VtEvent::CloseNotification("id".into())));
+    queue.push((2, 1, VtEvent::Write(vec![10])));
+    assert_eq!(queue.messages.len(), 6);
+    let Some((_, _, VtEvent::Write(data))) = queue.pop() else { panic!() };
+    assert!(data.chunks_exact(8).enumerate().all(|(i, part)| part == [i as u8; 8]));
+    assert_eq!(queue.bytes, 6);
+    assert_eq!(queue.extract(2).len(), 4);
+    assert_eq!(queue.bytes, 1);
+    queue.pop();
+    assert_eq!(queue.bytes, 0);
+}

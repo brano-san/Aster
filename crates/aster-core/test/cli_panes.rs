@@ -110,3 +110,27 @@ fn local_and_restored_remote_viewers_are_private_in_cli() {
     }
     assert_eq!(a.cli_panes().iter().map(|p| p.id).collect::<Vec<_>>(), [public]);
 }
+
+#[test]
+fn masked_tail_uses_history_checkpoints_and_tracks_reflow_clear_and_alt_screen() {
+    let mut config = Config::default();
+    config.privacy.mask_secrets = crate::config::MaskSecrets::CopiesAndExports;
+    let mut a = App::new(config, vec![Profile::new("one", "One", "shell", &[])], true, None, Arc::new(|| {}));
+    a.open_default_tab();
+    let pane = a.cli_panes().pop().unwrap();
+    pane.terminal.lock().feed(&b"line\r\n".repeat(4096));
+    pane.terminal.lock().feed(b"-----BEGIN PRIVATE KEY-----\r\n");
+    pane.terminal.lock().feed(&b"YWJjZA==\r\n".repeat(300));
+    for _ in 0..2 {
+        assert_eq!(pane.text(Some(2)), "[redacted]\n[redacted]");
+        let vt = pane.terminal.lock();
+        assert!(vt.pem_checkpoint(0).0 >= -256);
+    }
+    pane.terminal.lock().resize(aster_vt::Size::new(14, 8));
+    assert_eq!(pane.text(Some(1)), "[redacted]");
+    pane.terminal.lock().feed(b"\x1b[?1049h\x1b[Hplain");
+    assert_eq!(pane.text(Some(1)), "plain");
+    pane.terminal.lock().feed(b"\x1b[?1049l\x1b[3J\x1b[2J\x1b[Hfresh");
+    assert_eq!(pane.text(Some(1)), "fresh");
+    assert_eq!(pane.text(Some(0)), "");
+}

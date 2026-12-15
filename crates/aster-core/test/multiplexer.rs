@@ -140,3 +140,15 @@ fn queued_mux_chunks_keep_order_and_wake_once_per_bounded_batch() {
     assert_eq!(wakes.get(), 2);
     assert_eq!(bytes.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn pending_listing_blocks_moving_the_source_until_exit() {
+    let (mut app, source, _) = entered();
+    let mut dest = App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}));
+    assert!(app.mux_source(source).is_none());
+    assert!(!app.move_live_pane(source, &mut dest));
+    app.request_pane_windows();
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::ListPaneWindows(_))));
+    app.mux_event(source, Event::Exit);
+    assert!(app.move_live_pane(source, &mut dest));
+}

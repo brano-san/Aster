@@ -163,10 +163,17 @@ impl Request {
             let extra = ((2 * MAX_QUERY_CHARS) / terminal.size().cols.max(1)).max(chunk as usize).min(192) as i32;
             let first = terminal.buffer_chunk_start(newest, rows, extra.min(allowance - rows)).max(oldest);
             let limit = MAX_RESULTS - hits.len();
+            let mut end = newest;
+            if source.next_line.is_some() && (!self.filter.invert && self.filter.context == 0 || scope.is_none()) {
+                let overlap = if self.options.regex { chunk.max(extra) } else { (3 * self.query.chars().count()).div_ceil(terminal.size().cols) as i32 };
+                let last = (newest + overlap).min(bottom).min(newest + source.rows);
+                while end < last && terminal.buffer_chunk_start(end + 1, 1, 1) == end { end += 1; }
+            }
             let mut found = match scope {
-                Some(scope) => terminal.filtered_command_matches(&mut regex, first..=newest, limit, scope, self.filter),
-                None => terminal.buffer_matches(&mut regex, first, newest, limit, None),
+                Some(scope) => terminal.filtered_command_matches(&mut regex, first..=end, limit, scope, self.filter),
+                None => terminal.buffer_matches(&mut regex, first, end, limit, None),
             };
+            found.truncate(found.partition_point(|hit| hit.line <= newest));
             if !found.is_empty() {
                 snapshots.entry(source.pane).or_insert_with(|| match &source.buffer {
                     SearchBuffer::Live(shared) => Snapshot::Live(Arc::downgrade(shared), epoch),

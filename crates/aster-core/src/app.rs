@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 pub type Shared = Arc<FairMutex<Terminal>>;
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub type ChildrenProbe = Arc<dyn Fn(u32) -> Vec<String> + Send + Sync>;
+pub type ChildrenBatchProbe = Arc<dyn Fn(&[u32]) -> std::io::Result<Vec<String>> + Send + Sync>;
 
 pub use crate::cursor_motion::BLINK;
 const BELL_FLASH: Duration = Duration::from_millis(150);
@@ -276,6 +277,13 @@ pub(crate) struct Pane {
 }
 
 impl Pane {
+    fn begin_generation(&mut self, pane: PaneId, options: Options, cwd: Option<String>) {
+        self.generation = self.generation.wrapping_add(1);
+        let sink = App::terminal_sink(self.route.clone(), pane, self.generation);
+        let terminal = self.terminal.lock().next_session(options, sink, cwd);
+        self.terminal = Arc::new(FairMutex::new(terminal));
+    }
+
     pub(crate) fn cwd_probe_pid(&self) -> Option<u32> {
         let local = self.profile.is_local() && !self.profile.id.starts_with("ssh:") && !self.profile.is_wsl();
         self.pid.filter(|&pid| pid != 0 && local && !self.profile.viewer && self.exited.is_none())
@@ -391,7 +399,8 @@ pub struct App {
     pub(crate) folder_queue: Option<crate::folders::Queue>,
     pub(crate) clipboard_queue: Option<crate::folders::ClipboardQueue>,
     pub(crate) folder_actions: std::collections::VecDeque<crate::folder_saves::Action>,
-    pub(crate) children_probe: Option<ChildrenProbe>,
+    pub(crate) children_probe: Option<ChildrenBatchProbe>,
+    pub(crate) close_probe: Option<crate::close_probe::Probe>,
     pub(crate) close_confirm: Option<crate::close::CloseConfirm>,
     pub(crate) closing: Option<crate::session::WindowState>,
     pub(crate) mouse: (f32, f32),
@@ -450,7 +459,7 @@ pub struct App {
     pub(crate) clipboard_writes: crate::clipboard_write::ClipboardWrites,
     pub(crate) files: Option<crate::files::FilesPage>,
     pub(crate) file_labels: crate::file_labels::Labels,
-    pub(crate) transfers: Vec<crate::files::Transfer>,
+    pub(crate) transfers: crate::file_transfers::Transfers,
     pub(crate) transfer_seq: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) last_dirs: HashMap<PaneId, String>,
     pub(crate) offers: HashMap<PaneId, (PaneTransfer, String)>,
@@ -623,6 +632,7 @@ impl App {
             clipboard_queue: None,
             folder_actions: Default::default(),
             children_probe: None,
+            close_probe: None,
             close_confirm: None,
             closing: None,
             mouse: (-1.0, -1.0),
@@ -668,7 +678,7 @@ impl App {
             clipboard_writes: Default::default(),
             files: None,
             file_labels: Default::default(),
-            transfers: Vec::new(),
+            transfers: Default::default(),
             transfer_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             last_dirs: HashMap::new(),
             offers: HashMap::new(),
@@ -860,6 +870,10 @@ impl App {
     }
 
     pub fn set_children_probe(&mut self, probe: ChildrenProbe) {
+        self.set_children_batch_probe(Arc::new(move |pids| Ok(pids.iter().flat_map(|&pid| probe(pid)).collect())));
+    }
+
+    pub fn set_children_batch_probe(&mut self, probe: ChildrenBatchProbe) {
         self.children_probe = Some(probe);
     }
 
@@ -1107,6 +1121,7 @@ impl App {
         let had_preview = self.scheme_preview.take().is_some();
         if self.overlay.as_ref().is_some_and(|o| o.kind == OverlayKind::Schemes) { self.overlay = None; }
         config.normalize_geometry();
+        let archive_changed = self.config.terminal.archive_history_mb != config.terminal.archive_history_mb;
         let options_changed = crate::config_changes::terminal_options(&self.config, &config);
         let style_changed = had_preview || crate::config_changes::style(&self.config, &config);
         if !config.mouse.hide_while_typing { self.hide_pointer(false); }
@@ -1206,6 +1221,7 @@ impl App {
         self.apply_language();
         if changed_version { self.warn_read_only_config(); }
         if options_changed { self.apply_terminal_options(); }
+        if archive_changed && self.search.is_some() { self.rerun_search(); }
         if style_changed || schemes_changed || extensions_changed || profiles_changed || tab_rules_changed { self.restyle(); }
         self.dirty = true;
     }
@@ -2893,6 +2909,26 @@ impl App {
         }
     }
 
+    pub fn prepare_serial_retry(&mut self, pane: PaneId) {
+        if self.panes.get(&pane).is_none_or(|p| p.profile.serial.is_none()) { return; }
+        self.flush_pane_events(pane);
+        self.mux_event(pane, aster_vt::multiplexer::Event::Exit);
+        self.cancel_session_input(pane);
+        self.cancel_session_search(pane);
+        self.remove_paste_target(pane);
+        self.clear_command_watch(pane);
+        self.offers.remove(&pane);
+        let options = self.options();
+        let Some(p) = self.panes.get_mut(&pane) else { return };
+        p.begin_generation(pane, options, None);
+        p.title = None;
+        p.status = Default::default();
+        p.paste_progress.clear();
+        p.queued.clear();
+        p.queued_inputs.clear();
+        self.dirty = true;
+    }
+
     pub(crate) fn restart_session(&mut self, pane: PaneId) {
         self.reset_session(pane, true);
     }
@@ -2911,16 +2947,14 @@ impl App {
         let options = self.options();
         let Some(p) = self.panes.get_mut(&pane) else { return };
         let Some(launch) = p.retry_launch.as_ref() else { return };
+        let ssh = launch.ssh.is_some();
         if p.exited.is_none() { self.effects.push(Effect::Kill { pane, host_id: p.host_id }); }
         p.host_id = None;
         p.disconnected = !restart;
         p.files_only = false;
         p.ssh_retry = Default::default();
         p.ssh_connecting = false;
-        p.generation += 1;
-        let sink = Self::terminal_sink(p.route.clone(), pane, p.generation);
-        let terminal = p.terminal.lock().next_session(options, sink, launch.cwd.clone());
-        p.terminal = Arc::new(FairMutex::new(terminal));
+        p.begin_generation(pane, options, launch.cwd.clone());
         p.folder.reset();
         p.pid = None;
         p.title = None;
@@ -2928,7 +2962,7 @@ impl App {
         p.queued.clear();
         p.queued_inputs.clear();
         p.paste_progress.clear();
-        if !restart && launch.ssh.is_some() {
+        if !restart && ssh {
             self.ssh_status.entry(pane).or_default().ended(crate::ssh_status::exit_reason(None), Instant::now(), None);
         }
         self.ssh_auth.remove(&pane);
@@ -2964,10 +2998,7 @@ impl App {
         self.cancel_session_input(pane);
         self.cancel_session_search(pane);
         let p = self.panes.get_mut(&pane).unwrap();
-        p.generation += 1;
-        let sink = Self::terminal_sink(p.route.clone(), pane, p.generation);
-        let terminal = p.terminal.lock().next_session(options, sink, launch.cwd.clone());
-        p.terminal = Arc::new(FairMutex::new(terminal));
+        p.begin_generation(pane, options, launch.cwd.clone());
         p.exited = None;
         p.status = Default::default();
         p.title = None;
@@ -4378,6 +4409,7 @@ impl App {
         self.refresh_tab_rules(false);
         self.drain_terminal_events();
         self.poll_viewer_requests();
+        self.poll_close_probe();
         self.config_editor.poll(self.clock(), &self.wake);
         self.advance_macro(self.clock());
         self.update_announcer(self.clock());
@@ -4471,12 +4503,9 @@ impl App {
             ExitDecision::Close => self.close_pane(pane),
             ExitDecision::Reconnect if p.retry_launch.is_some() => {
                 let cwd = p.retry_launch.as_ref().and_then(|launch| launch.cwd.clone());
-                p.generation += 1;
-                let sink = Self::terminal_sink(p.route.clone(), pane, p.generation);
-                let mut terminal = p.terminal.lock().next_session(options, sink, cwd);
+                p.begin_generation(pane, options, cwd);
                 let notice = if link_lost { crate::i18n::t("Link lost — reconnecting, programs keep running on the server") } else { crate::i18n::t("[Reconnecting in 1 second. Press any key to cancel.]") };
-                terminal.feed(format!("\r\n\x1b[0;2m{notice}\x1b[0m\r\n").as_bytes());
-                p.terminal = Arc::new(FairMutex::new(terminal));
+                p.terminal.lock().feed(format!("\r\n\x1b[0;2m{notice}\x1b[0m\r\n").as_bytes());
                 p.title = None;
                 let now = Instant::now();
                 let delay = if link_lost { p.ssh_retry.delay(now) } else { RECONNECT_DELAY };

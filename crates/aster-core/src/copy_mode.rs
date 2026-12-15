@@ -11,10 +11,14 @@ pub(crate) struct CopyMode {
     pub kind: Option<SelectionType>,
 }
 
+#[cfg(test)]
+thread_local! { static REPEAT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 #[derive(Default)]
 pub(crate) struct CopySearch {
     pub prompt: Option<(bool, String)>,
     last: Option<(bool, String)>,
+    miss: Option<(u64, u64, i32, usize, bool)>,
 }
 
 fn word_char(c: char) -> bool {
@@ -174,9 +178,22 @@ impl App {
     }
 
     fn copy_mode_repeat(&mut self, opposite: bool) {
-        let Some((backwards, query)) = self.copy_search.last.clone() else { return };
-        self.copy_mode_move(|term, line, col| term.selection_search(&query, line, col, backwards ^ opposite)
-            .map_or((line, col), |p| (p.line.0, p.column.0)));
+        let Some(mode) = self.copy_mode else { return };
+        let Some(pane) = self.panes.get(&mode.pane) else { return };
+        let generation = pane.generation;
+        let Some((backwards, query)) = self.copy_search.last.take() else { return };
+        let mut miss = self.copy_search.miss.take();
+        self.copy_mode_move(|term, line, col| {
+            let key = (generation, term.seq(), line, col, backwards ^ opposite);
+            if miss == Some(key) { return (line, col); }
+            #[cfg(test)]
+            REPEAT_SCANS.set(REPEAT_SCANS.get() + 1);
+            let found = term.selection_search(&query, line, col, backwards ^ opposite);
+            miss = found.is_none().then_some(key);
+            found.map_or((line, col), |p| (p.line.0, p.column.0))
+        });
+        self.copy_search.last = Some((backwards, query));
+        self.copy_search.miss = miss;
     }
 
     pub(crate) fn copy_mode_key(&mut self, key: Key, mods: Mods) -> bool {
@@ -189,6 +206,7 @@ impl App {
                 Key::Enter => {
                     if let Some((backwards, text)) = self.copy_search.prompt.take() {
                         if !text.is_empty() {
+                            self.copy_search.miss = None;
                             self.copy_search.last = Some((backwards, text));
                         } else if let Some((direction, _)) = &mut self.copy_search.last {
                             *direction = backwards;

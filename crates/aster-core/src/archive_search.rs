@@ -106,6 +106,7 @@ impl Hits {
         let tail = i % BLOCK;
         if tail != 0 { hits.add_block(i - tail, &counts[..tail]); }
         drop(reader);
+        if hits.count == 0 { return Ok(Self::default()); }
         Ok(hits)
     }
 

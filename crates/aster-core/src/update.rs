@@ -1,14 +1,13 @@
 use crate::app::{App, Effect};
 use crate::i18n::{t, tf};
 use aster_gfx::render::Rect;
-use serde_json::{json, Map, Value as Json};
+use serde_json::Value as Json;
+pub use aster_proto::update::{WINDOWS, LINUX, base64_decode, base64_encode, delivery_payload, platform_of_asset, render_manifest};
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
 pub const MANIFEST_URL: &str = "https://github.com/brano-san/Aster/releases/latest/download/latest.json";
 pub const RELEASES_URL: &str = "https://github.com/brano-san/Aster/releases/latest";
-pub const WINDOWS: &str = "windows-x86_64";
-pub const LINUX: &str = "linux-x86_64";
 pub const PLATFORM: &str = if cfg!(windows) { WINDOWS } else { LINUX };
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const LOCAL_SCHEME: &str = "file://";
@@ -82,8 +81,17 @@ pub(crate) fn parse_manifest(text: &str, platform: &str) -> Result<Release, Stri
     parse_manifest_since(text, platform, CURRENT, false)
 }
 
+#[cfg(test)]
+thread_local! { static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 pub fn parse_manifest_since(text: &str, platform: &str, current: &str, local: bool) -> Result<Release, String> {
+    #[cfg(test)]
+    PARSED_BYTES.set(PARSED_BYTES.get() + text.len());
     let doc: Json = serde_json::from_str(text).map_err(|_| error_manifest())?;
+    parse_manifest_value(&doc, platform, current, local)
+}
+
+pub fn parse_manifest_value(doc: &Json, platform: &str, current: &str, local: bool) -> Result<Release, String> {
     let version = doc["version"].as_str().map(|v| v.trim().trim_start_matches('v')).filter(|v| parse_version(v).is_some()).ok_or_else(error_manifest)?;
     let entry = &doc["platforms"][platform];
     let field = |name: &str| entry[name].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -94,7 +102,7 @@ pub fn parse_manifest_since(text: &str, platform: &str, current: &str, local: bo
     if !reachable || base64_decode(&signature).is_none() {
         return Err(error_manifest());
     }
-    let notes = release_notes(&doc, version, current);
+    let notes = release_notes(doc, version, current);
     Ok(Release { version: version.to_owned(), notes, url, signature })
 }
 
@@ -118,27 +126,6 @@ fn release_notes(doc: &Json, version: &str, current: &str) -> String {
         .map(|(tag, notes)| format!("## {tag}\n\n{notes}")).collect::<Vec<_>>().join("\n\n")
 }
 
-pub fn render_manifest(version: &str, notes: &str, pub_date: &str, platforms: &[(&str, String, String)]) -> String {
-    let mut map = Map::new();
-    for (platform, url, signature) in platforms {
-        map.insert((*platform).to_owned(), json!({ "url": url, "signature": signature }));
-    }
-    let doc = json!({ "version": version, "notes": notes, "pub_date": pub_date, "platforms": map });
-    serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n"
-}
-
-pub fn platform_of_asset(name: &str) -> Option<&'static str> {
-    if !name.starts_with("aster-") {
-        None
-    } else if name.ends_with("-x86_64-windows.zip") {
-        Some(WINDOWS)
-    } else if name.ends_with("-x86_64-linux.tar.gz") {
-        Some(LINUX)
-    } else {
-        None
-    }
-}
-
 fn parse_version(v: &str) -> Option<(Vec<u64>, bool)> {
     let v = v.trim().trim_start_matches('v');
     let (core, pre) = match v.split_once(['-', '+']) {
@@ -159,41 +146,6 @@ fn compare_versions(candidate: &str, current: &str) -> Option<Ordering> {
     let n = a.len().max(b.len());
     let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
     Some((0..n).map(|i| at(&a, i).cmp(&at(&b, i))).find(|o| *o != Ordering::Equal).unwrap_or_else(|| b_pre.cmp(&a_pre)))
-}
-
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for k in 0..4 {
-            if k <= chunk.len() {
-                out.push(ALPHABET[(n >> (18 - 6 * k)) as usize & 63] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim().trim_end_matches('=');
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for c in text.bytes() {
-        let v = ALPHABET.iter().position(|&a| a == c)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    (acc == 0 && bits < 6).then_some(out)
 }
 
 pub fn percent(received: u64, total: Option<u64>) -> Option<u8> {

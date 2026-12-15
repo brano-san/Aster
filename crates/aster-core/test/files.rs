@@ -57,7 +57,7 @@ fn preview_and_batch_collision_choices_follow_the_file_selection() {
     requests(&mut a);
     a.files.as_mut().unwrap().select_row(1, Mods::NONE);
     key(&mut a, Key::Space);
-    assert_eq!(requests(&mut a), [FileRequest::View { remote: "/notes.txt".into(), preview: true, target: None }]);
+    assert_eq!(requests(&mut a), [FileRequest::View { remote: "/notes.txt".into(), preview: true, target: Some(pane) }]);
     a.files.as_mut().unwrap().select_row(2, Mods { shift: true, ..Mods::NONE });
     a.download_selected();
     let requests_sent = requests(&mut a);
@@ -623,12 +623,11 @@ fn transfer_history_is_bounded_collapsible_and_clears_only_finished_rows() {
     a.open_files();
     let active = a.new_transfer(pane, "active".into(), false, false, None);
     for n in 0..105 {
-        a.new_transfer(pane, n.to_string(), false, false, None);
-        a.transfers.last_mut().unwrap().state = TransferState::Done(String::new());
+        let id = a.new_transfer(pane, n.to_string(), false, false, None);
+        a.files_reply(pane, FileReply::Downloaded { id, local: "file".into() });
     }
-    a.limit_transfer_history();
     assert_eq!(a.transfers.len(), 101);
-    assert_eq!(a.transfers[1].name, "5");
+    assert_eq!(a.transfers.iter().nth(1).unwrap().name, "5");
     let click = |app: &mut App, index: usize| {
         let button = app.files_geometry().unwrap().history.unwrap()[index];
         app.files_click(button.x + 2.0, button.y + 2.0, 1);
@@ -639,7 +638,7 @@ fn transfer_history_is_bounded_collapsible_and_clears_only_finished_rows() {
     assert!(!a.files_geometry().unwrap().transfers.is_empty());
     click(&mut a, 1);
     assert_eq!(a.transfers.len(), 1);
-    assert_eq!(a.transfers[0].id, active);
+    assert_eq!(a.transfers.iter().next().unwrap().id, active);
     click(&mut a, 2);
     assert!(a.files_geometry().unwrap().history.is_none());
 }
@@ -871,4 +870,147 @@ fn listing_keeps_only_changed_lowercase_keys() {
         measurements.push((page.names.iter().flatten().count(), bytes));
     }
     assert_eq!(measurements, [(0, 0), (2, 4 * size_of::<Option<Box<str>>>() + "жук".len() + "İ".to_lowercase().len()), (0, 0)]);
+}
+
+fn preview_target(a: &mut App) -> Option<PaneId> {
+    let list = requests(a);
+    let [FileRequest::View { preview: true, target, .. }] = list.as_slice() else { panic!("{list:?}") };
+    *target
+}
+
+#[test]
+fn old_preview_cannot_replace_a_new_listing_or_open_after_close() {
+    for close in [false, true] {
+        let (mut a, pane) = ssh_app();
+        a.open_files();
+        listed(&mut a, pane, "/");
+        requests(&mut a);
+        a.files.as_mut().unwrap().select_row(1, Mods::NONE);
+        key(&mut a, Key::Space);
+        let target = preview_target(&mut a);
+        if close { a.close_files(); } else { a.browse("/other".into()); listed(&mut a, pane, "/other"); }
+        let doc = Arc::new(crate::file_viewer::Document::from_text("old".into(), false));
+        a.files_reply(pane, FileReply::Viewed { remote: "/notes.txt".into(), target, result: Ok(doc) });
+        assert_eq!(a.tabs.len(), 1);
+        assert_eq!(a.files.is_none(), close);
+    }
+}
+
+#[test]
+fn preview_burst_keeps_only_the_last_request_and_discards_the_first_error() {
+    let (mut a, pane) = ssh_app();
+    a.open_files();
+    listed(&mut a, pane, "/");
+    requests(&mut a);
+    a.files.as_mut().unwrap().select_row(1, Mods::NONE);
+    key(&mut a, Key::Space);
+    let target = preview_target(&mut a);
+    a.files.as_mut().unwrap().select_row(2, Mods::NONE);
+    for _ in 0..50 { key(&mut a, Key::Space); }
+    assert!(requests(&mut a).is_empty());
+    a.files_reply(pane, FileReply::Viewed { remote: "/notes.txt".into(), target, result: Err("expired".into()) });
+    let target = preview_target(&mut a);
+    assert!(a.files.is_some());
+    let doc = Arc::new(crate::file_viewer::Document::from_text("new".into(), false));
+    a.files_reply(pane, FileReply::Viewed { remote: "/photo.jpg".into(), target, result: Ok(doc) });
+    assert!(a.files.is_none());
+    assert_eq!(a.tabs.len(), 2);
+}
+
+fn click_remote_link(a: &mut App, target: PaneId) {
+    a.file_viewers.get_mut(&target).unwrap().links.push((Rect::new(0.0, 0.0, 20.0, 20.0), "next.md".into()));
+    a.viewer_click(target, 5.0, 5.0);
+}
+
+#[test]
+fn moved_viewer_routes_relative_links_to_the_current_connection_owner() {
+    let (mut a, source, target) = split_request();
+    let mut b = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+    b.share_window_ids(Arc::new(std::sync::atomic::AtomicU64::new(100)), Arc::new(std::sync::atomic::AtomicU64::new(100)));
+    assert!(a.move_live_pane(target, &mut b));
+    b.files_reply(source, block_reply(target));
+    click_remote_link(&mut b, target);
+    let next = b.focused_pane().unwrap();
+    assert!(requests(&mut b).is_empty());
+    a.woken();
+    assert_ne!(target, next);
+    assert_eq!(requests(&mut a), [FileRequest::View { remote: "/next.md".into(), target: Some(next), preview: false }]);
+    b.files_reply(source, FileReply::Viewed { remote: "/next.md".into(), target: Some(next), result: Ok(Arc::new(crate::file_viewer::Document::from_text("next".into(), false))) });
+    assert_eq!(b.file_viewers[&next].remote_generation, Some(a.panes[&source].generation));
+}
+
+#[test]
+fn reconnect_invalidates_links_from_existing_remote_documents() {
+    let (mut a, source, target) = split_request();
+    a.files_reply(source, block_reply(target));
+    let p = a.panes.get_mut(&source).unwrap();
+    p.retry_launch = p.pending.take().map(Box::new);
+    let generation = p.generation;
+    a.restart_session(source);
+    assert_ne!(a.panes[&source].generation, generation);
+    requests(&mut a);
+    click_remote_link(&mut a, target);
+    assert!(requests(&mut a).is_empty());
+}
+
+#[test]
+fn unknown_size_progress_reports_bytes_and_speed_until_completion_or_failure() {
+    for fail in [false, true] {
+        let (mut a, pane) = ssh_app();
+        a.download_from(pane, "/file".into());
+        let id = a.transfers.iter().next().unwrap().id;
+        assert_eq!(a.transfers.get(id).unwrap().description(), crate::i18n::t("Preparing…"));
+        a.transfers.get_mut(id).unwrap().sample_at -= std::time::Duration::from_secs(1);
+        a.files_reply(pane, FileReply::Progress { id, done: 4096, total: 0 });
+        let text = a.transfers.get(id).unwrap().description();
+        assert!(text.contains(&human_size(4096)) && text.contains('/') && !text.contains('%'), "{text}");
+        assert_eq!(a.transfer_progress(0).unwrap().state, aster_vt::ProgressState::Indeterminate);
+        if fail {
+            a.files_reply(pane, FileReply::Failed { id: Some(id), error: "cancelled".into() });
+            assert!(matches!(a.transfers.get(id).unwrap().state, TransferState::Failed(_)));
+        } else {
+            a.files_reply(pane, FileReply::Progress { id, done: 4096, total: 4096 });
+            assert_eq!(a.transfer_progress(0).unwrap().percent, 100);
+            a.files_reply(pane, FileReply::Downloaded { id, local: "file".into() });
+        }
+        assert!(a.transfer_progress(0).is_none());
+    }
+}
+
+#[test]
+fn ordered_entries_delay_keys_until_filtering_and_still_sort_other_columns() {
+    let (mut a, pane) = ssh_app();
+    a.open_files();
+    let id = a.files_page().unwrap().pending.unwrap();
+    let entries = vec![entry("Docs", true, 0), entry("A", false, 9), entry("a", false, 2), entry("Z", false, 1)];
+    a.files_reply(pane, FileReply::Listing { id, path: "/".into(), entries: entries.clone() });
+    let page = a.files.as_mut().unwrap();
+    assert_eq!(page.entries, entries);
+    assert!(page.names.is_empty());
+    page.query = "A".into();
+    page.refilter();
+    assert_eq!(page.shown, [1, 2]);
+    page.sort_by(SortColumn::Size);
+    assert_eq!(page.entry(page.selected).unwrap().name, "A");
+    assert_eq!(page.entry(0).unwrap().name, "a");
+}
+
+#[test]
+fn transfer_index_preserves_latest_ids_and_moves_active_rows() {
+    let (mut owner, pane) = ssh_app();
+    let ids: Vec<_> = (0..4096).map(|i| owner.new_transfer(pane, i.to_string(), false, false, None)).collect();
+    for &id in ids.iter().skip(1).rev() {
+        owner.files_reply(pane, FileReply::Progress { id, done: 8, total: 9 });
+        owner.files_reply(pane, FileReply::Failed { id: Some(id), error: String::new() });
+    }
+    assert_eq!(owner.transfers.len(), 101);
+    assert_eq!(owner.transfers.iter().nth(1).unwrap().id, ids[3996]);
+    let mut dest = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+    assert!(owner.move_live_pane(pane, &mut dest));
+    assert!(owner.transfers.is_empty());
+    assert!(dest.transfer_progress(0).is_some());
+    dest.end_file_transfers(pane);
+    assert!(dest.transfer_progress(0).is_none());
+    assert_eq!(dest.transfers.len(), 100);
+    assert!(dest.transfers.get(ids[0]).is_none());
 }

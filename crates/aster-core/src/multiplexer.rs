@@ -78,6 +78,10 @@ struct Group {
 }
 
 impl App {
+    pub(crate) fn mux_owns_pane(&self, pane: PaneId) -> bool {
+        self.multiplexers.groups.contains_key(&pane) || self.multiplexers.routes.contains_key(&pane)
+    }
+
     pub(crate) fn mux_source(&self,pane: PaneId) -> Option<PaneId> {
         self.multiplexers.routes.get(&pane).map(|p| p.0).or_else(|| self.multiplexers.groups.get(&pane).is_some_and(|g| g.verified).then_some(pane))
     }

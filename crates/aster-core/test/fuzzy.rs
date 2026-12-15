@@ -85,18 +85,33 @@ fn prepared_scores_and_highlighted_matches_agree_on_ties_unicode_and_limits() {
         for text in ["", "a a a", "Я я Б", "aAaBb", "Split Pane", "é界ß", "ЁжЯб"] {
             let hit = fuzzy(query, text);
             assert_eq!(q.score(text), hit.as_ref().map(|m| m.score));
-            assert_eq!(q.highlight(text), hit);
+            assert_eq!(q.highlight(text, || vec![0..1, 1..2]), hit);
         }
     }
     let text = "a".repeat(MAX_LEN);
     let q = Query::new(&text);
     let mut scratch = Scratch::default();
-    let only = evaluate::<false>(&q.0, &text, &mut scratch).unwrap();
+    let only = evaluate::<false>(&q.0, &text, &mut scratch, Vec::new()).unwrap();
     assert_eq!(scratch.parents.capacity(), 0);
-    let full = evaluate::<true>(&q.0, &text, &mut scratch).unwrap();
+    let full = evaluate::<true>(&q.0, &text, &mut scratch, Vec::new()).unwrap();
     assert_eq!(only.score, full.score);
     assert_eq!(full.ranges, std::iter::once(0..MAX_LEN).collect::<Vec<_>>());
-    assert_eq!(scratch.parents.capacity() * std::mem::size_of::<u16>() + (scratch.previous.capacity() + scratch.current.capacity()) * std::mem::size_of::<i32>(), 2_105_344);
+    assert_eq!(scratch.parents.capacity(), 0);
+    let late = format!("b{}", &text[1..]);
+    evaluate::<true>(&q.0[1..], &late, &mut scratch, Vec::new()).unwrap();
+    assert_eq!(scratch.parents.capacity() * std::mem::size_of::<u16>() + (scratch.previous.capacity() + scratch.current.capacity()) * std::mem::size_of::<i32>(), 2_103_296);
     assert_eq!(MAX_LEN * MAX_LEN * std::mem::size_of::<(i32, usize)>(), 16_777_216);
     assert_eq!(Query::new(&(text.clone() + "a")).score(&text), None);
+    let boundary = format!("{}я", &text[1..]);
+    assert_eq!(Query::new("Я").score(&boundary), Some(score("Я", &boundary)));
+    assert_eq!(Query::new("Я").score(&format!("{text}я")), None);
+}
+
+#[test]
+fn leading_run_uses_all_available_word_bonuses_or_competes_with_later_words() {
+    let hit = fuzzy("ёжA", "ЁжAaaaa").unwrap();
+    assert_eq!(hit.score, FIRST + HIT * 3 + RUN * 2 + WORD * 2);
+    assert_eq!(hit.ranges, std::iter::once(0..5).collect::<Vec<_>>());
+    assert_eq!(spans("abcde", "abcde aBcDe"), ["aBcDe"]);
+    assert_eq!(Query::new("abcde").score("abcde aBcDe"), Some(score("abcde", "abcde aBcDe")));
 }

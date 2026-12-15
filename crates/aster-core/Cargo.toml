@@ -9,7 +9,7 @@ license.workspace = true
 [dependencies]
 regex.workspace = true
 aster-ext.workspace = true
-aster-proto.workspace = true
+aster-proto = { workspace = true, features = ["update"] }
 aster-gfx.workspace = true
 aster-vt.workspace = true
 serde.workspace = true

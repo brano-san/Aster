@@ -183,3 +183,24 @@ fn percent_finds_the_next_bracket_on_the_cursor_line() {
     chars(&mut a, "g%");
     assert_eq!(a.copy_mode.map(|m| (m.line, m.col)), Some((0, 11)));
 }
+
+#[test]
+fn unchanged_missing_copy_query_scans_once_and_invalidates_on_motion_output_and_query() {
+    let mut a = app("line one\r\nline two");
+    a.run(Action::CopyMode);
+    chars(&mut a, "g/missing");
+    REPEAT_SCANS.set(0);
+    key(&mut a, Key::Enter, NONE);
+    for _ in 0..31 { a.copy_mode_repeat(false); }
+    assert_eq!(REPEAT_SCANS.get(), 1);
+    chars(&mut a, "l");
+    a.copy_mode_repeat(false);
+    assert_eq!(REPEAT_SCANS.get(), 2);
+    a.focused_terminal().unwrap().lock().feed(b"\r\nmissing");
+    a.copy_mode_repeat(false);
+    assert_eq!(REPEAT_SCANS.get(), 3);
+    assert_eq!(a.copy_mode.unwrap().line, 2);
+    chars(&mut a, "/line");
+    key(&mut a, Key::Enter, NONE);
+    assert_eq!(a.copy_mode.unwrap().line, 0);
+}

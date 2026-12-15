@@ -2,7 +2,7 @@ use crate::secret_mask::{Patterns, PemState};
 use aster_vt::buffer_text::{BufferMatch, LogicalCell, LogicalLine, MatchPreview};
 use aster_vt::{Point, Terminal};
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! { pub(crate) static CAPTURED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
@@ -16,7 +16,6 @@ pub(crate) struct Cache {
 struct Snapshot {
     line: LogicalLine,
     offsets: Vec<usize>,
-    spans: OnceLock<Vec<Range<usize>>>,
 }
 
 pub(crate) struct PreviewLine {
@@ -54,7 +53,7 @@ impl Snapshot {
         };
         #[cfg(test)]
         CAPTURED.set((CAPTURED.get().0 + 1, CAPTURED.get().1 + line.cells.len()));
-        Some(Self { line, offsets, spans: OnceLock::new() })
+        Some(Self { line, offsets })
     }
 
     fn cells(&self, vt: &Terminal, hits: &[BufferMatch], cells: &mut Vec<LogicalCell>) -> bool {
@@ -105,10 +104,13 @@ impl Cache {
                 let line = vt.logical_line_at(row)?;
                 #[cfg(test)]
                 CAPTURED.set((CAPTURED.get().0 + 1, CAPTURED.get().1 + line.cells.len()));
-                source = Arc::new(Snapshot { line, offsets: Vec::new(), spans: OnceLock::new() });
+                source = Arc::new(Snapshot { line, offsets: Vec::new() });
             }
             #[cfg(test)]
             CAPTURED.set((CAPTURED.get().0, CAPTURED.get().1 + cells.len()));
+            if cells.first().zip(cells.last()).is_some_and(|(a, b)| a.row > b.row) {
+                cells.sort_unstable_by_key(|cell| (cell.row, cell.columns.start));
+            }
             let line = &source.line;
             if let Some(row) = cursor.filter(|&row| row <= line.first) {
                 if let Some(pem) = &mut state {
@@ -139,7 +141,11 @@ pub(crate) fn apply(batch: Vec<PreviewLine>, patterns: &Patterns, hits: &mut [Bu
         if cancelled() { return None; }
         let line = &source.line;
         let cells = if source.offsets.is_empty() { &line.cells } else { &cells };
-        let spans = source.spans.get_or_init(|| patterns.observed_spans(&line.text, pem));
+        let rows = &hits[group.clone()];
+        let (a, b) = (rows[0].line, rows[rows.len() - 1].line);
+        let start = cells.partition_point(|c| c.row < a.min(b));
+        let end = cells.partition_point(|c| c.row <= a.max(b));
+        let spans = patterns.window_spans(&line.text, pem, &cells[start..end]);
         for hit in &mut hits[group] {
             let first = scope.filter(|(a, _)| a.line.0 == hit.line).map_or(0, |(a, _)| a.column.0);
             let last = scope.filter(|(_, b)| b.line.0 == hit.line).map_or(hit.columns, |(_, b)| b.column.0);

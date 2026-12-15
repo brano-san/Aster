@@ -557,3 +557,35 @@ fn quoted_locations_match_the_joined_path_before_copying() {
         assert_eq!(actual, expected, "{input}");
     }
 }
+
+#[test]
+fn session_and_command_search_preserve_matches_at_the_exact_chunk_seam() {
+    for command in [false, true] {
+        for (regex, marker, query) in [(false, "XYZW", "XYZW"), (true, "界ZW", "界Z[W]")] {
+            let mut a = app();
+            a.config.terminal.search_options.regex = regex;
+            let term = a.focused_terminal().unwrap();
+            {
+                let mut vt = term.lock();
+                vt.resize(aster_vt::Size::new(80, 10));
+                if command { vt.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07emit\r\n\x1b]133;C\x07"); }
+                vt.feed(&[b'a'; 78]);
+                vt.feed(marker.as_bytes());
+                vt.feed(&vec![b'b'; 204 * 80 - 4]);
+                if command { vt.feed(b"\x1b]133;D;0\x07"); }
+            }
+            if command { a.run(Action::CommandHistory); enter(&mut a); } else { a.run(Action::SearchSessions); }
+            a.paste(query.into());
+            let mut chunks = 0;
+            let reply = request(&mut a).run_chunks(|_| {
+                chunks += 1;
+                if chunks == 1 { term.lock().feed(b"\r\nmore\r\n"); }
+            }).unwrap();
+            assert!(chunks > 1);
+            a.session_search_reply(reply);
+            assert_eq!(a.overlay.as_ref().unwrap().shown.len(), 1, "command={command} regex={regex}");
+            enter(&mut a);
+            assert_eq!(term.lock().selection_text().as_deref(), Some(marker));
+        }
+    }
+}

@@ -165,3 +165,19 @@ fn sparse_and_overflow_archive_ranks_match_dense_counts() {
         }
     }
 }
+
+#[test]
+fn empty_search_releases_the_snapshot_even_when_the_archive_is_replaced() {
+    use std::io::Read;
+    let mut vt = Terminal::new(Size::new(32, 2), Options { scrollback: 0, ..Default::default() }, Arc::new(|_| {}));
+    vt.archive_limit(1);
+    vt.feed(&b"123456789012345\r\n".repeat(4098));
+    let snapshot = vt.archive_snapshot();
+    let mut bytes = Vec::new();
+    snapshot.reader().read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes.len(), 65552);
+    let hits = Hits::scan(snapshot, "missing", Default::default(), &AtomicBool::new(false)).unwrap();
+    vt.archive_limit(0);
+    assert_eq!(hits.count, 0);
+    assert_eq!(std::io::copy(&mut hits.snapshot.reader(), &mut std::io::sink()).unwrap(), 0);
+}

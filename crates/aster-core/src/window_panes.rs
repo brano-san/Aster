@@ -7,13 +7,13 @@ impl App {
     pub fn active_title(&self) -> String { self.workspace_window_title(self.tab_title(self.active)) }
 
     pub(crate) fn request_pane_windows(&mut self) {
-        if let Some(pane) = self.focused_pane().filter(|p| self.mux_source(*p).is_none() && self.panes.contains_key(p) && self.tabs.iter().any(|t| t.root.contains(*p))) {
+        if let Some(pane) = self.focused_pane().filter(|p| !self.mux_owns_pane(*p) && self.panes.contains_key(p) && self.tabs.iter().any(|t| t.root.contains(*p))) {
             self.push(Effect::ListPaneWindows(pane));
         }
     }
 
     pub fn pane_windows(&mut self, pane: PaneId, windows: Vec<(u64, String)>) {
-        if !self.panes.contains_key(&pane) { return; }
+        if !self.panes.contains_key(&pane) || self.mux_owns_pane(pane) { return; }
         self.open_overlay(OverlayKind::PaneWindows(pane));
         let rows = std::iter::once(Pick { label: t("New window").into(), value: "new".into(), ..Default::default() })
             .chain(windows.into_iter().map(|(id, title)| Pick { label: tf("Window {number}", &[("number", &id.to_string())]), hint: title,
@@ -24,7 +24,7 @@ impl App {
     pub fn pane_move_failed(&mut self) { self.toast(t("The pane or destination window is no longer available").into(), TOAST); }
 
     pub fn move_live_pane(&mut self, pane: PaneId, dest: &mut App) -> bool {
-        if self.mux_source(pane).is_some() { return false; }
+        if self.mux_owns_pane(pane) { return false; }
         let Some(index) = self.tabs.iter().position(|tab| tab.root.contains(pane)) else { return false };
         if dest.panes.contains_key(&pane) || dest.closing.is_some() || self.closing.is_some() { return false; }
         if !self.panes.contains_key(&pane) { return false; }
@@ -32,6 +32,7 @@ impl App {
         if self.tabs[index].root != Node::Leaf(pane) {
             self.tabs[index].exclude_output_panes(&self.panes, [pane]);
         }
+        if self.search.as_ref().is_some_and(|bar| bar.pane == pane) { self.close_search(); }
         self.move_viewer_requests(pane, dest);
         let mut item = self.panes.remove(&pane).unwrap();
         self.cancel_tab_interactions();
@@ -75,7 +76,7 @@ impl App {
             dest.file_viewers.insert(pane, viewer);
         }
         move_entry!(git_views);
-        dest.transfers.extend(self.transfers.extract_if(.., |r| r.pane == pane));
+        self.transfers.move_to(pane, &mut dest.transfers);
         if self.workspace_dirs.remove(&pane) { dest.workspace_dirs.insert(pane); }
         if self.type_secret_request.is_some_and(|r| r.0 == pane) { self.type_secret_request = None; }
         if self.background_launches.contains(&pane) { dest.background_launches.push(pane); }

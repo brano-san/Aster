@@ -33,12 +33,14 @@ fn idle_tabs_close_at_once_and_busy_ones_ask_first() {
     assert!(a.close_confirm().is_none());
     busy(&mut a, 0);
     a.run(Action::CloseTab);
+    a.wait_close_probe();
     assert_eq!(a.tabs.len(), 1);
     assert_eq!(a.close_confirm().map(|c| c.programs.clone()), Some(vec!["ping.exe".to_owned(), "vim.exe".to_owned()]));
     key(&mut a, Key::Escape);
     assert!(a.close_confirm().is_none());
     assert_eq!(a.tabs.len(), 1);
     a.run(Action::CloseTab);
+    a.wait_close_probe();
     key(&mut a, Key::Enter);
     assert!(a.tabs.is_empty());
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Close)));
@@ -51,6 +53,7 @@ fn closing_other_tabs_asks_once_for_all_of_them() {
     busy(&mut a, 2);
     a.activate(3);
     a.run(Action::CloseOtherTabs);
+    a.wait_close_probe();
     assert_eq!(a.tabs.len(), 4);
     assert_eq!(a.close_confirm().map(|c| c.target.clone()).map(|t| matches!(t, CloseTarget::Tabs(r) if r.len() == 3)), Some(true));
     let geo = a.close_geometry().unwrap();
@@ -106,6 +109,7 @@ fn a_confirmed_window_close_keeps_the_tabs_for_the_session_file() {
     let mut a = app(2);
     busy(&mut a, 1);
     a.on_event(Event::CloseRequested);
+    a.wait_close_probe();
     assert_eq!(a.session_snapshot().tabs.len(), 2);
     key(&mut a, Key::Enter);
     assert!(a.tabs.is_empty());
@@ -136,4 +140,56 @@ fn hidden_floating_connection_participates_in_window_confirmation() {
     a.on_event(Event::CloseRequested);
     assert!(a.close_confirm().is_some_and(|c| c.ssh));
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+}
+
+#[test]
+fn closing_thirty_panes_never_probes_children_on_the_ui_thread() {
+    let mut a = app(30);
+    let thread = std::thread::current().id();
+    let ui_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = ui_calls.clone();
+    a.set_children_probe(Arc::new(move |_| {
+        if std::thread::current().id() == thread { calls.fetch_add(1, Ordering::Relaxed); }
+        vec![String::from("job")]
+    }));
+    for index in 0..30 { a.set_pane_pid(a.tabs[index].focus, index as u32 + 1); }
+    a.on_event(Event::CloseRequested);
+    a.wait_close_probe();
+    assert_eq!(a.close_confirm().unwrap().programs, ["job"]);
+    assert_eq!(ui_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn pending_close_discards_changed_panes_and_can_be_cancelled() {
+    for cancel in [false, true] {
+        let mut a = app(1);
+        let pane = a.tabs[0].focus;
+        a.set_pane_pid(pane, 42);
+        a.run(Action::CloseTab);
+        if cancel { key(&mut a, Key::Escape); } else {
+            a.panes.get_mut(&pane).unwrap().generation += 1;
+            a.wait_close_probe();
+        }
+        a.woken();
+        assert_eq!(a.tabs.len(), 1);
+        assert!(a.close_confirm().is_none());
+    }
+}
+#[test]
+fn one_batch_per_close_deduplicates_pids_and_errors_require_confirmation() {
+    let mut a = app(30);
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.set_children_batch_probe(Arc::new(move |pids| {
+        tx.send(pids.to_owned()).unwrap();
+        Err(std::io::Error::other("probe"))
+    }));
+    for index in 0..30 { a.set_pane_pid(a.tabs[index].focus, (index % 15) as u32 + 1); }
+    a.on_event(Event::CloseRequested);
+    a.wait_close_probe();
+    assert_eq!(rx.recv().unwrap(), (1..=15).collect::<Vec<_>>());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(a.tabs.len(), 30);
+    assert!(!a.close_confirm().unwrap().programs.is_empty());
+    key(&mut a, Key::Escape);
+    assert!(a.close_confirm().is_none());
 }

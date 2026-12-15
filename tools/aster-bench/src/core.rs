@@ -39,6 +39,9 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/quick_select", quick_select),
         Bench::new("core/plain_viewer_short_lines", plain_viewer_short_lines),
         Bench::new("core/open_window", open_window),
+        Bench::new("core/files_listing", files_listing),
+        Bench::new("core/files_batch", files_batch),
+        Bench::new("core/mask_dense_window", mask_dense_window),
         Bench::new("core/quick_paths", quick_paths),
         Bench::new("core/accessible_selected", accessible_selected),
         Bench::new("core/archive_mask_dense", archive_mask_dense),
@@ -958,5 +961,74 @@ fn quick_paths(scale: Scale) -> Work {
     }, |scene| {
         scene.app.run(Action::QuickSelect);
         black_box(&scene.app);
+    })
+}
+
+fn files_listing(scale: Scale) -> Work {
+    use aster_core::files::{FileReply, FileRequest};
+    let mut profile = Profile::new("ssh:box", "Remote", "ssh", &["box"]);
+    profile.ssh = Some("box".into());
+    let mut app = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
+    app.set_viewport(1000, 700, 1.0);
+    app.open_default_tab();
+    app.run(Action::OpenFiles);
+    let pane = app.files_page().unwrap().pane;
+    let entries: Vec<_> = (0..scale.pick(50_000, 50)).map(|i| aster_core::files::FileEntry {
+        name: format!("Report-ABC-{i:016}"), dir: false, link: false, size: i as u64, mode: None, modified: None,
+    }).collect();
+    Work::new(move || {
+        let id = app.take_effects().into_iter().find_map(|e| match e {
+            Effect::Files { request: FileRequest::List { id, .. }, .. } => Some(id),
+            _ => None,
+        }).unwrap();
+        app.files_reply(pane, FileReply::Listing { id, path: "/".into(), entries: entries.clone() });
+        assert_eq!(app.files_page().unwrap().rows(), entries.len());
+        app.on_event(Event::Key { key: Key::F(5), mods: Mods::NONE, pressed: true });
+    })
+}
+
+fn files_batch(scale: Scale) -> Work {
+    use aster_core::files::{FileReply, FileRequest};
+    let mut profile = Profile::new("ssh:box", "Remote", "ssh", &["box"]);
+    profile.ssh = Some("box".into());
+    let mut app = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
+    app.set_viewport(1000, 700, 1.0);
+    app.open_default_tab();
+    app.run(Action::OpenFiles);
+    let pane = app.files_page().unwrap().pane;
+    let id = app.take_effects().into_iter().find_map(|e| match e {
+        Effect::Files { request: FileRequest::List { id, .. }, .. } => Some(id),
+        _ => None,
+    }).unwrap();
+    app.files_reply(pane, FileReply::Listing { id, path: "/".into(), entries: vec![] });
+    let paths: Vec<_> = (0..scale.pick(4096, 32)).map(|i| format!("/data/file-{i}")).collect();
+    Work::new(move || {
+        app.on_event(Event::DroppedFiles(paths.clone()));
+        let mut count = 0;
+        for effect in app.take_effects() {
+            if let Effect::Files { request: FileRequest::Upload { id, .. }, .. } = effect {
+                app.files_reply(pane, FileReply::Progress { id, done: 50, total: 100 });
+                app.files_reply(pane, FileReply::Failed { id: Some(id), error: String::new() });
+                count += 1;
+            }
+        }
+        assert_eq!(count, paths.len());
+    })
+}
+
+fn mask_dense_window(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.privacy.mask_secrets = aster_core::config::MaskSecrets::ScreenAndCopies;
+    config.privacy.secret_patterns = vec!["x".into()];
+    scene.app.set_config(config);
+    let term = scene.app.focused_terminal().unwrap();
+    term.lock().feed("x".repeat(scale.pick(250_000, 2000)).as_bytes());
+    scene.draw();
+    let mut flip = false;
+    Work::new(move || {
+        flip = !flip;
+        term.lock().feed(if flip { b"\x08y" } else { b"\x08x" });
+        scene.draw();
     })
 }

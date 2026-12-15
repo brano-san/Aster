@@ -286,3 +286,132 @@ fn archive_read_failure_advances_in_both_directions_and_ignores_late_results() {
         assert!(a.search.is_none());
     }
 }
+
+fn archived_search() -> (App, Gfx<Mono>) {
+    let (mut a, g) = ready();
+    {
+        let terminal = a.focused_terminal().unwrap();
+        let mut vt = terminal.lock();
+        vt.set_options(aster_vt::Options { scrollback: 5, ..Default::default() });
+        vt.archive_limit(1);
+        vt.feed(b"needle old\r\n");
+        vt.feed(&b"other\r\n".repeat(200));
+    }
+    a.open_search();
+    a.search_paste("needle");
+    (a, g)
+}
+
+#[test]
+fn cleared_history_disarms_archive_before_navigation_and_drawing() {
+    for draw in [false, true] {
+        let (mut a, mut g) = archived_search();
+        run_search(&mut a);
+        assert_eq!(a.pane_search.archived, 1);
+        let snapshot = Arc::downgrade(&a.pane_search.hits.lock().unwrap().snapshot);
+        a.focused_terminal().unwrap().lock().feed(b"\x1b[3J");
+        if draw { a.frame(&mut g, false); } else { a.search_step(true); }
+        assert_eq!(a.search.as_ref().unwrap().count, 0);
+        assert!(a.search.as_ref().unwrap().pending);
+        assert!(snapshot.upgrade().is_none());
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ReadArchive { .. })));
+    }
+}
+
+#[test]
+fn cleared_history_rejects_delayed_search_completion_and_archive_read() {
+    for reveal in [false, true] {
+        let (mut a, _) = archived_search();
+        let pane = a.focused_pane().unwrap();
+        let mut updates = Vec::new();
+        take_request(&mut a).run(|id, u| updates.push((id, u)));
+        let (id, done) = updates.pop().unwrap();
+        assert_eq!(done, aster_vt::search_index::Update::Complete);
+        if reveal {
+            a.pane_search_update(id, done);
+            a.search_step(true);
+        }
+        let request = a.pane_search.reveal;
+        a.focused_terminal().unwrap().lock().feed(b"\x1b[3J");
+        if reveal { a.archive_line(pane, request, 0, Ok("stale".into())); } else { a.pane_search_update(id, done); }
+        assert_eq!(a.tabs.len(), 1);
+        assert_eq!(a.pane_search.archived, 0);
+        assert!(a.search.as_ref().unwrap().pending);
+        run_search(&mut a);
+        assert!(a.search.as_ref().unwrap().missing);
+    }
+}
+
+#[test]
+fn reversing_out_of_the_archive_selects_the_nearest_live_hit() {
+    for older in [true, false] {
+        let (mut a, _) = archived_search();
+        let vt = a.focused_terminal().unwrap();
+        vt.lock().feed(b"needle A needle B");
+        run_search(&mut a);
+        assert_eq!(vt.lock().search_status().unwrap().current, Some(2));
+        if older { a.search_step(true); }
+        a.search_step(older);
+        let request = a.pane_search.reveal;
+        assert_ne!(request, 0);
+        a.search_step(!older);
+        a.archive_line(a.focused_pane().unwrap(), request, 0, Ok("stale".into()));
+        let rank = if older { 1 } else { 2 };
+        assert_eq!(vt.lock().search_status().unwrap().current, Some(rank));
+        assert_eq!(a.search.as_ref().unwrap().current, Some(rank + 1));
+        assert_eq!(a.tabs.len(), 1);
+    }
+}
+
+#[test]
+fn moving_a_searched_pane_clears_the_index_and_rejects_late_updates() {
+    for pause in [false, true] {
+        let (mut a, _) = ready();
+        let mut dest = App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}));
+        let id = a.focused_pane().unwrap();
+        let terminal = a.focused_terminal().unwrap();
+        a.open_search();
+        a.search_paste("error");
+        let mut moved = false;
+        take_request(&mut a).run(|job, update| {
+            a.pane_search_update(job, update);
+            if !moved && pause == (update == aster_vt::search_index::Update::Visible) {
+                assert!(a.move_live_pane(id, &mut dest));
+                moved = true;
+                a.pane_search_update(job, aster_vt::search_index::Update::Complete);
+            }
+        });
+        assert!(moved);
+        assert!(a.search.is_none() && dest.search.is_none());
+        assert!(terminal.lock().search_status().is_none());
+    }
+}
+
+#[test]
+fn resizing_a_completed_search_defers_one_rebuild_of_a_hundred_thousand_rows() {
+    let (mut a, mut gfx) = ready();
+    a.set_viewport(210, 180, 1.0);
+    a.frame(&mut gfx, false);
+    let terminal = a.focused_terminal().unwrap();
+    {
+        let mut t = terminal.lock();
+        t.set_options(aster_vt::Options { scrollback: 100_000, ..Default::default() });
+        t.feed(&b"hit\r\n".repeat(100_000));
+    }
+    a.open_search();
+    a.search_paste("hit");
+    run_search(&mut a);
+    assert_eq!(a.search.as_ref().unwrap().count, 100_000);
+    a.set_viewport(250, 180, 1.0);
+    a.frame(&mut gfx, false);
+    assert_eq!(a.search.as_ref().unwrap().count, 0);
+    assert!(terminal.lock().search_status().is_none());
+    assert!(a.search.as_ref().unwrap().pending);
+    a.set_viewport(280, 180, 1.0);
+    a.frame(&mut gfx, false);
+    let request = take_request(&mut a);
+    a.request_pane_search(a.clock() + std::time::Duration::from_secs(2));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SearchPane(_))));
+    request.run(|id, u| a.pane_search_update(id, u));
+    assert_eq!(a.search.as_ref().unwrap().count, 100_000);
+}

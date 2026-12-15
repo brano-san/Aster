@@ -258,7 +258,7 @@ fn masked_tail_matches_full_redaction_for_blank_ends_and_multiline_secrets() {
             for count in [0, 1, 2, 4, usize::MAX] {
                 let mut lines: Vec<_> = full.trim_end().lines().rev().take(count).collect();
                 lines.reverse();
-                assert_eq!(patterns.redact_tail(text, count), lines.join("\n"));
+                assert_eq!(patterns.redact_tail(text, count, PemState::default()), lines.join("\n"));
             }
         }
     }
@@ -322,4 +322,41 @@ fn archive_mask_merge_keeps_adjacent_ranges_and_multiline_state() {
         patterns.redact_line(body, &mut state) + &s[body.len()..]
     }).collect::<Vec<_>>().join("\n");
     assert_eq!(String::from_utf8(out).unwrap(), expected);
+}
+
+#[test]
+fn dense_mask_keeps_only_intersecting_spans_across_scroll_and_reflow() {
+    let patterns = Patterns::compile(&["x".into()]).0;
+    let mut vt = Terminal::new(Size::new(80, 4), Options::default(), Arc::new(|_| {}));
+    vt.feed(&vec![b'x'; 80000]);
+    let mut screen = Screen::default();
+    for scroll in [aster_vt::Scroll::Bottom, aster_vt::Scroll::Top, aster_vt::Scroll::Bottom] {
+        vt.scroll(scroll);
+        let gens = vt.row_generations().to_vec();
+        screen.update(&mut vt, &patterns, &gens);
+        let spans = &screen.lines.values().next().unwrap().spans;
+        assert_eq!(spans.len() * size_of::<Range<usize>>(), 5120);
+        assert_eq!(screen.row(0).len(), 80);
+        assert_eq!(screen.row(3).len(), 80);
+    }
+    vt.resize(Size::new(40, 4));
+    let gens = vt.row_generations().to_vec();
+    screen.update(&mut vt, &patterns, &gens);
+    assert_eq!(screen.row(0).len(), 40);
+    assert!(screen.lines.values().all(|l| l.spans.len() <= 160));
+}
+
+#[test]
+fn reverse_preview_rows_mask_every_wrapped_fragment_in_order() {
+    let patterns = Patterns::compile(&["x+".into()]).0;
+    let mut vt = Terminal::new(Size::new(40, 4), Options::default(), Arc::new(|_| {}));
+    vt.feed(&[b'x'; 120]);
+    let coordinates = vt.history_coordinates();
+    let mut regex = aster_vt::search::compile("x", Default::default()).unwrap();
+    let mut hits = vt.buffer_matches(&mut regex, 0, 2, 20, None);
+    hits.reverse();
+    let batch = crate::search_previews::Cache::default().capture(&vt, coordinates, &hits, || false).unwrap();
+    crate::search_previews::apply(batch, &patterns, &mut hits, None, || false).unwrap();
+    assert_eq!(hits.len(), 3);
+    for hit in hits { assert_eq!(hit.preview.unwrap().text, "•".repeat(40)); }
 }

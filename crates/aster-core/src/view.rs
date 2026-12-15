@@ -1456,7 +1456,15 @@ impl App {
                 if let Some(place) = crate::background::placement(inner, bitmap.source_size, crate::background::Fit::Contain) {
                     let r = place.rect;
                     let (w, h) = (r.w * view.zoom, r.h * view.zoom);
-                    g.image(key, Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h));
+                    let drawn = g.image(key, Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h));
+                    let retry = !drawn && !view.image_failed;
+                    view.image_failed = !drawn;
+                    if !drawn {
+                        let ui = FontStyle::new(FontFamily::Ui, 13.0 * s, false);
+                        g.dl.outline(inner, theme.overlay_border, 0.0, s);
+                        centered(g, inner, t("Not enough space to display the image"), ui, theme.text_dim);
+                        if retry { self.image_deadline = Some(self.clock()); }
+                    }
                 }
             }
             Document::Text(text) => {
@@ -1575,6 +1583,11 @@ impl App {
             self.image_deadline = Some(self.image_deadline.map_or(due, |prior| prior.min(due)));
         }
         let searching = stamp.is_none() && self.search.as_ref().is_some_and(|s| s.pane == id);
+        if searching && self.pane_search.stale(&mut t) {
+            drop(t);
+            self.rerun_search();
+            t = terminal.lock();
+        }
         let mut has_matches = false;
         let matches = if searching {
             let status = t.search_status().unwrap_or_default();
@@ -2073,7 +2086,10 @@ impl App {
     fn draw_search_ruler<B: TextBackend>(&self, g: &mut Gfx<B>, pane: PaneId) {
         let Some(track) = self.search_ruler_rect() else { return };
         let Some(state) = self.panes.get(&pane) else { return };
-        let Some(overview) = state.terminal.lock().search_overview() else { return };
+        let mut vt = state.terminal.lock();
+        if self.pane_search.stale(&mut vt) { return; }
+        let Some(overview) = vt.search_overview() else { return };
+        drop(vt);
         if overview.rows.is_empty() { return; }
         let theme = self.theme;
         g.dl.rect(track, theme.overlay.alpha(0xA0));
@@ -2635,6 +2651,7 @@ impl App {
         g.dl.outline(geo.frame, theme.overlay_border, radius, line);
         let title = FontStyle::new(FontFamily::Ui, (14.0 * s).round(), true);
         let heading = match confirm.target {
+            _ if self.close_probe.is_some() => t("Checking running programs…"),
             CloseTarget::Restart(_) => t("Restart this session and stop its programs?"),
             _ if confirm.ssh => t("Close with active SSH connections?"),
             CloseTarget::Workspace(_) => t("Delete this workspace and close its sessions?"),
@@ -2661,7 +2678,8 @@ impl App {
         }
         let (mx, my) = self.layer_mouse(Owner::Close);
         for (i, r) in geo.buttons.iter().enumerate() {
-            let chosen = confirm.button == i;
+            if self.close_probe.is_some() && i == 0 { continue; }
+            let chosen = confirm.button == i || self.close_probe.is_some();
             if chosen {
                 g.dl.round_rect(*r, theme.accent, (5.0 * s).round());
             } else {
@@ -3195,7 +3213,7 @@ impl App {
             centered(g, close, G_CLOSE, icons, theme.text);
         }
         for (id, r) in &geo.transfers {
-            let Some(t) = self.transfers.iter().rev().find(|t| t.pane == pane && t.id == *id) else { continue };
+            let Some(t) = self.transfers.get(*id).filter(|t| t.pane == pane) else { continue };
             if open && r.contains(mx, my) {
                 g.dl.round_rect(*r, theme.button_hover, radius);
             }
@@ -3284,7 +3302,7 @@ impl App {
             centered(g, geo.list, t("No file transfers"), ui, theme.text_dim);
         }
         for row in &geo.rows {
-            let Some(transfer) = self.transfers.iter().find(|t| t.id == row.id) else { continue };
+            let Some(transfer) = self.transfers.get(row.id) else { continue };
             let full = Rect::new(geo.list.x, row.details.y, geo.list.w, row.details.h);
             if selected == Some(row.id) {
                 g.dl.round_rect(full, theme.accent.alpha(0x24), (5.0 * s).round());
@@ -5022,3 +5040,7 @@ impl App {
 pub fn hint_height(scale: f32) -> f32 {
     (30.0 * scale).round()
 }
+
+#[cfg(test)]
+#[path = "../test/view.rs"]
+mod tests;

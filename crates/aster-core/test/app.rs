@@ -4180,3 +4180,25 @@ fn broadcast_paste_cleanup_bounds_progress() {
     a.on_timer();
     assert!(a.panes.values().all(|p| p.paste_progress.is_empty()));
 }
+
+#[test]
+fn serial_retry_starts_clean_and_keeps_history_and_launch() {
+    let (mut a, mut gfx) = app();
+    a.open_tab(serial_profile("device:115200,8N1"));
+    a.frame(&mut gfx, false);
+    let id = a.focused_pane().unwrap();
+    let old = a.focused_terminal().unwrap();
+    let generation = a.panes[&id].generation;
+    a.take_effects();
+    old.lock().feed(b"previous\r\n\x1b[?1049h\x1b]0;unfinished");
+    a.prepare_serial_retry(id);
+    old.lock().feed(b"stale\x07\x1b[6n");
+    a.woken();
+    let now = a.focused_terminal().unwrap();
+    assert_eq!(a.panes[&id].generation, generation + 1);
+    assert!(!now.lock().mode().contains(TermMode::ALT_SCREEN));
+    assert!(now.lock().buffer_text().contains("previous"));
+    assert!(a.panes[&id].title.is_none());
+    assert!(writes(&a.take_effects()).is_empty());
+    assert_eq!(a.panes[&id].retry_launch.as_ref().unwrap().serial.as_deref(), Some("device:115200,8N1"));
+}

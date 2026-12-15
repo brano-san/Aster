@@ -109,3 +109,15 @@ fn unicode_word_deletion_in_overlay() {
     o.backspace(true);
     assert_eq!(o.query, "а ");
 }
+
+#[test]
+fn prepared_filter_tracks_query_edits_and_preserves_input_order_for_ties() {
+    let labels = ["Split pane", "Split pane", "Сеанс", "Shell 01", "箱", "aK"];
+    let mut overlay = Overlay::new(OverlayKind::Commands, labels.iter().map(|text| Pick { label: text.to_string(), ..Default::default() }).collect());
+    for query in ["sp", "СЕ", "s P", "箱", "k", "", "sp", "01"] {
+        overlay.set_query(query);
+        let mut expected = labels.iter().enumerate().filter_map(|(i, label)| crate::fuzzy::fuzzy(query, label).map(|m| (std::cmp::Reverse(m.score), i, m.ranges))).collect::<Vec<_>>();
+        expected.sort_by_key(|m| (m.0, m.1));
+        assert_eq!(overlay.shown, expected.into_iter().map(|(_, i, ranges)| (i, ranges)).collect::<Vec<_>>());
+    }
+}
