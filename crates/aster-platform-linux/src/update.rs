@@ -18,7 +18,7 @@ fn curl() -> std::process::Command {
 }
 
 fn start_curl(url: &str) -> Result<std::process::Child, PlatformError> {
-    curl().args(["-fsSL", "-D", "/dev/stderr", "--", url])
+    curl().args(["-fsSL", "--suppress-connect-headers", "-D", "/dev/stderr", "--", url])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -29,34 +29,53 @@ fn start_curl(url: &str) -> Result<std::process::Child, PlatformError> {
         })
 }
 
-fn read_lengths(headers: impl Read, length: &AtomicU64) {
-    let mut success = false;
+fn read_lengths(headers: impl Read, length: &AtomicU64) -> (Option<u16>, Option<u64>) {
+    let mut status = None;
+    let mut total = None;
     for line in BufReader::new(headers).lines().map_while(Result::ok) {
         let line = line.trim();
         if line.starts_with("HTTP/") {
-            success = line.split_whitespace().nth(1).is_some_and(|code| code.starts_with('2'));
+            status = line.split_whitespace().nth(1).and_then(|code| code.parse().ok());
+            total = None;
             length.store(0, Ordering::Release);
-        } else if success {
+        } else if matches!(status, Some(200..=299)) {
             if let Some((key, value)) = line.split_once(':') {
-                if key.eq_ignore_ascii_case("content-length") { length.store(value.trim().parse().unwrap_or(0), Ordering::Release); }
+                if key.eq_ignore_ascii_case("content-length") {
+                    total = value.trim().parse().ok();
+                    length.store(total.unwrap_or(0), Ordering::Release);
+                }
             }
         }
     }
+    (status, total)
+}
+
+fn check_response(status: Option<u16>) -> Result<(), PlatformError> {
+    if let Some(code @ 400..=599) = status {
+        return Err(PlatformError::new(i64::from(code), format!("HTTP {code}")));
+    }
+    Ok(())
 }
 
 pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError> {
     if !url.starts_with("https://") {
         return Err(failed("only https addresses are downloaded"));
     }
+    let mut download = aster_platform::http::Download::begin(out, progress, None)?;
     let mut child = start_curl(url)?;
-    let (Some(mut body), Some(headers)) = (child.stdout.take(), child.stderr.take()) else { return Err(failed("curl: no output")) };
+    let (Some(mut body), Some(headers)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(failed("no download output"));
+    };
     let length = Arc::new(AtomicU64::new(0));
     let seen = length.clone();
-    let reader = std::thread::spawn(move || {
-        read_lengths(headers, &seen);
-    });
+    let reader = std::thread::Builder::new().name("aster-download-headers".into()).spawn(move || read_lengths(headers, &seen)).map_err(|error| {
+        let _ = child.kill();
+        let _ = child.wait();
+        failed(error)
+    })?;
     let mut buf = vec![0u8; CHUNK];
-    let mut received = 0u64;
     let outcome = loop {
         let n = match body.read(&mut buf) {
             Ok(0) => break Ok(()),
@@ -64,25 +83,18 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => break Err(failed(e)),
         };
-        if let Err(e) = out.write_all(&buf[..n]) {
-            break Err(failed(e));
-        }
-        received += n as u64;
         let total = Some(length.load(Ordering::Acquire)).filter(|&t| t > 0);
-        if !progress(received, total) {
-            break Err(failed("cancelled"));
-        }
+        if let Err(e) = download.chunk(&buf[..n], total) { break Err(e); }
     };
-    if outcome.is_err() {
-        let _ = child.kill();
-    }
+    if outcome.is_err() { let _ = child.kill(); }
     let status = child.wait().map_err(failed)?;
-    let _ = reader.join();
+    let (code, total) = reader.join().map_err(|_| failed("cannot read response headers"))?;
     outcome?;
+    check_response(code)?;
     if !status.success() {
         return Err(PlatformError::new(status.code().unwrap_or(-1).into(), format!("download failed ({status})")));
     }
-    Ok(())
+    download.finish(total)
 }
 
 pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<aster_platform::http::Response, PlatformError> {

@@ -1,10 +1,14 @@
 use aster_core::keyboard_protocol::KeyDetails;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-fn translated(vk: u16, scan: u32, state: &[u8; 256], layout: HKL) -> String {
+fn first(units: &[u16]) -> Option<char> {
+    char::decode_utf16(units.iter().copied()).next().map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+}
+
+fn translated<T>(vk: u16, scan: u32, state: &[u8; 256], layout: HKL, decode: impl FnOnce(&[u16]) -> T) -> T {
     let mut buffer = [0; 16];
     let n = unsafe { ToUnicodeEx(u32::from(vk), scan, state, &mut buffer, 4, Some(layout)) };
-    if n > 0 { String::from_utf16_lossy(&buffer[..n as usize]) } else { String::new() }
+    decode(&buffer[..n.max(0) as usize])
 }
 
 fn us_position(scan: u32) -> Option<char> {
@@ -41,16 +45,20 @@ pub fn details(vk: u16, flags: isize, pressed: bool) -> KeyDetails {
     let _ = unsafe { GetKeyboardState(&mut state) };
     let locks = (state[VK_CAPITAL.0 as usize] & 1) * 64 + (state[VK_NUMLOCK.0 as usize] & 1) * 128;
     let mut clean = [0; 256];
-    let text = if pressed { translated(vk, scan, &state, layout) } else { String::new() };
+    let text = if pressed { translated(vk, scan, &state, layout, String::from_utf16_lossy) } else { String::new() };
     let altgr = pressed && state[VK_RMENU.0 as usize] & 128 != 0 && state[VK_CONTROL.0 as usize] & 128 != 0
         && !text.is_empty() && text.chars().all(|c| !c.is_control()) && {
             let mut plain = state;
             for modifier in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU] { plain[modifier.0 as usize] = 0; }
-            text != translated(vk, scan, &plain, layout)
+            text != translated(vk, scan, &plain, layout, String::from_utf16_lossy)
         };
-    let unmodified = translated(vk, scan, &clean, layout).chars().next().filter(|c| !c.is_control());
+    let unmodified = translated(vk, scan, &clean, layout, first).filter(|c| !c.is_control());
     clean[VK_SHIFT.0 as usize] = 128;
-    let shifted = if state[VK_SHIFT.0 as usize] & 128 != 0 { translated(vk, scan, &clean, layout).chars().next() } else { None };
+    let shifted = if state[VK_SHIFT.0 as usize] & 128 != 0 { translated(vk, scan, &clean, layout, first) } else { None };
     KeyDetails { altgr, repeat: pressed && flags & (1 << 30) != 0, unmodified, shifted, base: us_position(scan),
         functional: functional(VIRTUAL_KEY(vk), scan, extended), locks, text }
 }
+
+#[cfg(test)]
+#[path = "../test/keyboard.rs"]
+mod tests;

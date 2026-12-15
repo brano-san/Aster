@@ -1,12 +1,12 @@
 use crate::pty_host::{integrity, pipe_client, sid, PipeIo, Security};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use aster_platform::instance::{self as wire, Query};
+use aster_platform::instance::{self as wire, QuerySink};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PWSTR};
@@ -111,11 +111,11 @@ fn listen_at(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>) -> 
     listen_inner(name, private, wake, None)
 }
 
-pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: Sender<Query>) -> Option<Receiver<String>> {
+pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: QuerySink) -> Option<Receiver<String>> {
     listen_inner(name(), false, wake, Some(queries))
 }
 
-fn listen_inner(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<Sender<Query>>) -> Option<Receiver<String>> {
+fn listen_inner(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>) -> Option<Receiver<String>> {
     let owner = InstanceOwner::current().ok()?;
     let mut file = PipeIo::timed(create(&name, true)?, 30_000).ok()?;
     let server = wire::Server::default();

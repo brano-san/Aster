@@ -17,3 +17,8 @@ fn credential_target_rejects_embedded_nul() {
     assert!(target("prefix\0suffix").is_none());
     assert_eq!(target("prefix").unwrap().last(), Some(&0));
 }
+
+#[test]
+fn invalid_delete_is_not_confirmed() {
+    assert!(!delete("bad\0target"));
+}

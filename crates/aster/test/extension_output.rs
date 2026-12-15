@@ -91,3 +91,92 @@ fn slow_tokens_wait_for_delimiters_or_two_seconds_since_the_last_byte() {
     assert_eq!(feed(5100, ""), "ok");
     assert_eq!(lost, 0);
 }
+
+thread_local! {
+    pub static LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn silent_subscriptions_do_not_lock_rings() {
+    let outputs = (0..64).map(|_| RawOutput::default()).collect::<Vec<_>>();
+    let sources: Sources = outputs.iter().enumerate().map(|(i, o)| (i as u64, o.reader().0)).collect();
+    let mut streams: Vec<_> = (0..4).map(|_| Stream::subscribe(&sources)).collect();
+    let start = Instant::now();
+    let mut work = Schedule::new();
+    work.enable(&sources, true);
+    work.events.try_recv().unwrap();
+    work.notified(start);
+    work.prepare(&sources, start + BATCH);
+    for stream in &mut streams {
+        stream.dispatch(&sources, &mut work, None, start + BATCH, |_, _, _| panic!());
+    }
+    LOCKS.set(0);
+    for step in 1..=2400 {
+        let now = start + Duration::from_millis(step * 50);
+        assert!(work.events.is_empty());
+        assert_eq!(work.next(), None);
+        work.prepare(&sources, now);
+        for stream in &mut streams {
+            stream.dispatch(&sources, &mut work, None, now, |_, _, _| panic!());
+        }
+    }
+    eprintln!("idle panes=64 streams=4 seconds=120 locks={}", LOCKS.get());
+    assert_eq!(LOCKS.get(), 0);
+    for _ in 0..1024 { outputs[9].append(&[b'x'; 1024]); }
+    let now = start + Duration::from_secs(121);
+    work.events.try_recv().unwrap();
+    assert!(work.events.is_empty());
+    work.notified(now);
+    assert_eq!(work.next(), Some(now + BATCH));
+    work.prepare(&sources, now + BATCH);
+    for stream in &mut streams {
+        stream.dispatch(&sources, &mut work, None, now + BATCH, |pane, text, dropped| {
+            assert_eq!(pane, 9);
+            assert_eq!(text.len(), LIMIT);
+            assert_eq!(dropped, (1024 * 1024 - LIMIT) as u64);
+            true
+        });
+        assert_eq!(stream.sent.len(), 1);
+    }
+    assert_eq!(LOCKS.get(), streams.len());
+    outputs[9].append(b"one");
+    assert_eq!(work.events.len(), 1);
+    work.enable(&sources, false);
+    work.events.try_recv().unwrap();
+    outputs[9].append(b"two");
+    assert!(work.events.is_empty());
+}
+
+#[test]
+fn coalesced_stream_retries_in_round_robin_and_observes_mask_deadlines() {
+    let a = RawOutput::default();
+    let b = RawOutput::default();
+    let sources = [(1, a.reader().0), (2, b.reader().0)].into_iter().collect();
+    let mut stream = Stream::subscribe(&sources);
+    let mut work = Schedule::new();
+    let start = Instant::now();
+    work.enable(&sources, true);
+    a.append(b"one\n");
+    b.append(b"two\n");
+    work.events.try_recv().unwrap();
+    work.notified(start);
+    let patterns = Patterns::compile(&[]).0;
+    let mut run = |ms: u64, ok: bool| {
+        let now = start + Duration::from_millis(ms);
+        if work.events.try_recv().is_ok() { work.notified(now - BATCH); }
+        work.prepare(&sources, now);
+        let mut output = Vec::new();
+        stream.dispatch(&sources, &mut work, Some(&patterns), now, |pane, text, dropped| {
+            output.push((pane, text.to_string(), dropped));
+            ok
+        });
+        (output, work.next().map(|at| at.duration_since(start).as_millis()))
+    };
+    assert_eq!(run(50, false), (vec![(1, "one\n".into(), 0)], Some(100)));
+    assert_eq!(run(100, true), (vec![(2, "two\n".into(), 0)], Some(150)));
+    assert_eq!(run(150, true), (vec![(1, "".into(), 4)], None));
+    b.append(b"first tail");
+    assert_eq!(run(200, true), (vec![], Some(400)));
+    assert_eq!(run(400, true), (vec![(2, "first ".into(), 0)], Some(2200)));
+    assert_eq!(run(2200, true), (vec![(2, "tail".into(), 0)], None));
+}

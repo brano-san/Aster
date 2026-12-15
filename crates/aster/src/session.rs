@@ -1,3 +1,4 @@
+use crate::transfer_order::Transfers;
 use crate::zmodem::{Note, Outcome, Transfer};
 use aster_core::app::{Shared, Wake};
 use aster_core::panes::PaneId;
@@ -26,6 +27,7 @@ pub(crate) struct RawRing {
     pending: Vec<u8>,
     published: usize,
     idle_since: Option<Instant>,
+    signal: Option<crate::extension_output::Signal>,
 }
 
 struct PublishedTail {
@@ -63,12 +65,30 @@ impl Buffer {
     }
 }
 
+fn suffix(parts: &[&[u8]], limit: usize) -> Vec<u8> {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let mut skip = total.saturating_sub(limit);
+    let mut bytes = Vec::with_capacity(total - skip);
+    for part in parts {
+        let removed = skip.min(part.len());
+        bytes.extend_from_slice(&part[removed..]);
+        skip -= removed;
+    }
+    bytes
+}
+
 impl RawRing {
     pub fn end(&self) -> u64 { self.stream_end }
 
     pub fn since(&self, start: u64, limit: usize) -> (Vec<u8>, u64) {
         let requested = self.stream_end.saturating_sub(start);
         let count = requested.min(limit.min(RAW_LIMIT) as u64);
+        if self.tails.is_empty() {
+            let (head, tail) = self.output.bytes.as_slices();
+            let bytes = suffix(&[head, tail], count as usize);
+            let skipped = requested - bytes.len() as u64;
+            return (bytes, skipped);
+        }
         let first = self.stream_end - count;
         let mut bytes = Vec::with_capacity(count as usize);
         let mut stream = self.stream_end;
@@ -82,6 +102,8 @@ impl RawRing {
             raw = tail.raw_at;
         }
         self.output.copy_backwards(raw, stream.saturating_sub(first), &mut bytes);
+        #[cfg(test)]
+        tests::REVERSED.with(|n| n.set(n.get() + bytes.len()));
         bytes.reverse();
         let skipped = requested - bytes.len() as u64;
         (bytes, skipped)
@@ -90,6 +112,12 @@ impl RawRing {
     fn prune_tails(&mut self) {
         let first = self.stream_end.saturating_sub(RAW_LIMIT as u64);
         while self.tails.front().is_some_and(|tail| tail.end() <= first) { self.tails.pop_front(); }
+    }
+
+    pub fn set_signal(&mut self, signal: Option<crate::extension_output::Signal>) { self.signal = signal; }
+
+    pub fn publish_at(&self) -> Option<Instant> {
+        self.idle_since.filter(|_| self.published < self.pending.len()).map(|t| t + Duration::from_millis(200))
     }
 
     pub fn publish_idle(&mut self, now: Instant) {
@@ -119,6 +147,7 @@ impl RawRing {
         else { self.prune_tails(); }
         self.pending = pending;
         self.idle_since = (!self.pending.is_empty()).then_some(now);
+        if let Some(signal) = self.signal.as_ref().filter(|_| !bytes.is_empty() || !self.pending.is_empty()) { signal.notify(); }
     }
 }
 
@@ -139,8 +168,10 @@ impl RawOutput {
     pub fn snapshot(&self) -> Vec<u8> {
         let ring = self.0.lock().unwrap();
         let (head, tail) = ring.output.bytes.as_slices();
-        let bytes = [head, tail, &ring.pending].concat();
-        bytes[bytes.len().saturating_sub(RAW_LIMIT)..].to_vec()
+        let bytes = suffix(&[head, tail, &ring.pending], RAW_LIMIT);
+        #[cfg(test)]
+        tests::SNAPSHOT_COPIES.set(bytes.len());
+        bytes
     }
 
     pub fn save(&self, pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake, mask: OutputMask) {
@@ -157,6 +188,12 @@ pub enum OutputFile {
     Archived(String, aster_vt::archive::Snapshot, Option<Arc<aster_core::secret_mask::Patterns>>),
     State(String),
     Fixture(Vec<u8>),
+}
+
+fn write_masked(mask: &aster_core::secret_mask::Patterns, reader: impl Read, file: impl Write) -> io::Result<()> {
+    let mut output = io::BufWriter::with_capacity(64 * 1024, file);
+    mask.write_redacted(io::BufReader::new(reader), &mut output)?;
+    output.flush()
 }
 
 impl OutputFile {
@@ -194,7 +231,7 @@ impl OutputFile {
                 Self::Archived(_, archive, patterns) => {
                     let mut reader = archive.reader().chain(bytes);
                     match patterns {
-                        Some(mask) => mask.write_redacted(io::BufReader::new(reader), &mut file),
+                        Some(mask) => write_masked(mask, reader, &mut file),
                         None => io::copy(&mut reader, &mut file).map(|_| ()),
                     }
                 }
@@ -313,14 +350,24 @@ impl Pacer {
 #[derive(Clone)]
 pub struct OutputFlow {
     pub wake: Wake,
+    exit: Wake,
     drawn: Arc<Mutex<Instant>>,
     cannot_draw: Arc<AtomicBool>,
 }
 
 impl OutputFlow {
-    pub fn new(wake: impl Fn() + Send + 'static) -> Self {
+    pub fn for_window(id: WindowId, waker: impl aster_platform::Waker) -> Self {
+        let route = waker.clone();
+        let mut flow = Self::new(move || route.wake_window(id));
+        flow.exit = Arc::new(move || waker.wake());
+        flow
+    }
+
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (tx, rx) = bounded(1);
-        std::thread::Builder::new().name("aster-output-wake".into()).spawn(move || {
+        let direct: Wake = Arc::new(wake);
+        let notify = direct.clone();
+        let worker = crate::worker::spawn("aster-output-wake", move || {
             let mut pacer = Pacer::default();
             while rx.recv().is_ok() {
                 let delay = pacer.delay(Instant::now());
@@ -329,10 +376,17 @@ impl OutputFlow {
                     let _ = rx.try_recv();
                 }
                 pacer.woke(Instant::now());
-                wake();
+                notify();
             }
-        }).expect("output wake thread");
-        Self { wake: Arc::new(move || { let _ = tx.try_send(()); }), drawn: Arc::new(Mutex::new(Instant::now())), cannot_draw: Default::default() }
+        });
+        let wake: Wake = match worker {
+            Ok(()) => Arc::new(move || { let _ = tx.try_send(()); }),
+            Err(error) => {
+                tracing::warn!("output wake thread: {error}");
+                direct
+            }
+        };
+        Self { exit: wake.clone(), wake, drawn: Arc::new(Mutex::new(Instant::now())), cannot_draw: Default::default() }
     }
 
     pub fn set_drawable(&self, drawable: bool) { self.cannot_draw.store(!drawable, Ordering::Relaxed); }
@@ -346,8 +400,9 @@ pub struct Session {
     pub pty: Box<dyn Pty>,
     writer: Sender<Out>,
     ctx: Ctx,
-    pump: Sender<Pump>,
+    pump: Arc<PumpWorker>,
     can_type_secret: bool,
+    _lifetime: Sender<()>,
 }
 
 pub enum SessionInput {
@@ -355,14 +410,10 @@ pub enum SessionInput {
     Paste(aster_core::paste_stream::PasteJob),
 }
 
-enum Out {
-    Paste(aster_core::paste_stream::PasteJob),
-    Protected(Vec<u8>),
-    Keys(Vec<u8>),
-    Transfer(Vec<u8>),
-}
+use crate::session_writer::{Out, Prompts, Writer};
 
 enum Pump {
+    Recheck,
     Advance,
     SendFiles(Vec<PathBuf>),
     Accept,
@@ -371,7 +422,12 @@ enum Pump {
 }
 
 pub type Exit = (WindowId, PaneId, u64, Option<u32>);
-pub type TransferNote = (WindowId, PaneId, u64, Note);
+pub enum SessionEvent {
+    Transfer(Note),
+    InputFailed,
+}
+
+pub type SessionNote = (WindowId, PaneId, u64, SessionEvent);
 
 #[derive(Clone)]
 struct Ctx {
@@ -380,73 +436,179 @@ struct Ctx {
     id: u64,
     terminal: Shared,
     writer: Sender<Out>,
-    notes: Sender<TransferNote>,
+    notes: Sender<SessionNote>,
+    prompts: Arc<Prompts>,
     flow: Arc<Mutex<OutputFlow>>,
     raw_output: RawOutput,
     log: crate::session_log::Log,
 }
 
 impl Ctx {
-    fn deliver(&self, out: &mut Outcome, reader: bool) {
-        let raw = out.raw.clone();
-        for (bytes, record) in [(&out.terminal[..raw.start], false), (&out.terminal[raw.clone()], true), (&out.terminal[raw.end..], false)] {
-            for slice in bytes.chunks(FEED_SLICE) {
-                aster_vt::Terminal::feed_shared(&self.terminal,slice,|clean,tail| {
-                    if record { self.log.record(clean); }
-                    self.raw_output.record_slice(clean,tail,record);
-                });
-                let flow = self.flow.lock().unwrap().clone();
-                (flow.wake)();
-                if reader {
-                    let drawn = *flow.drawn.lock().unwrap();
-                    if Pacer::should_yield(Instant::now(), drawn, flow.cannot_draw.load(Ordering::Relaxed)) {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
+    fn deliver_slice(&self, bytes: &[u8], record: bool, reader: bool) {
+        for slice in bytes.chunks(FEED_SLICE) {
+            aster_vt::Terminal::feed_shared(&self.terminal,slice,|clean,tail| {
+                if record { self.log.record(clean); }
+                self.raw_output.record_slice(clean,tail,record);
+            });
+            if reader { self.prompts.output(); }
+            let flow = self.flow.lock().unwrap().clone();
+            (flow.wake)();
+            if reader {
+                let drawn = *flow.drawn.lock().unwrap();
+                if Pacer::should_yield(Instant::now(), drawn, flow.cannot_draw.load(Ordering::Relaxed)) {
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
         }
+    }
+
+    fn deliver(&self, out: &mut Outcome, reader: bool) {
+        let raw = out.raw.clone();
+        for (bytes, record) in [(&out.terminal[..raw.start], false), (&out.terminal[raw.clone()], true), (&out.terminal[raw.end..], false)] {
+            self.deliver_slice(bytes, record, reader);
+        }
         for bytes in out.write.drain(..) {
+            self.prompts.cancel();
             let _ = self.writer.send(Out::Transfer(bytes));
         }
         if let Some(note) = out.note {
-            let _ = self.notes.send((self.window, self.pane, self.id, note));
+            let _ = self.notes.send((self.window, self.pane, self.id, SessionEvent::Transfer(note)));
             (self.flow.lock().unwrap().wake)();
         }
         out.clear();
     }
 }
 
-fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Mutex<Transfer>, writer: &Sender<Out>, deliver: impl Fn(&mut Outcome)) {
+const PUMP_IDLE: Duration = Duration::from_secs(30);
+
+struct PumpWorker {
+    commands: Mutex<Option<Sender<Pump>>>,
+    transfer: Arc<Transfers>,
+    ctx: Ctx,
+}
+
+fn start_pump(transfer: Arc<Transfers>, ctx: Ctx) -> Arc<PumpWorker> {
+    Arc::new(PumpWorker { commands: Mutex::new(None), transfer, ctx })
+}
+
+impl PumpWorker {
+    fn send(self: &Arc<Self>, message: Pump) -> bool {
+        let mut current = self.commands.lock().unwrap();
+        if let Some(tx) = current.as_ref() { return tx.send(message).is_ok(); }
+        if matches!(message, Pump::Disconnect) { return true; }
+        let (tx, rx) = unbounded();
+        let weak = Arc::downgrade(self);
+        let transfer = self.transfer.clone();
+        let worker = self.ctx.clone();
+        let result = std::thread::Builder::new().name(format!("aster-zmodem-{}", worker.pane)).spawn(move || {
+            pump_transfers(rx, &transfer, &worker.writer, |out| worker.deliver(out, false), |commands| {
+                weak.upgrade().is_none_or(|pump| pump.retire(commands))
+            });
+        });
+        if let Err(error) = result {
+            tracing::error!("transfer worker: {error}");
+            return false;
+        }
+        #[cfg(test)]
+        tests::PUMP_STARTS.with(|n| n.set(n.get() + 1));
+        let sent = tx.send(message).is_ok();
+        *current = Some(tx);
+        sent
+    }
+
+    fn retire(&self, commands: &crossbeam_channel::Receiver<Pump>) -> bool {
+        let mut current = self.commands.lock().unwrap();
+        if !commands.is_empty() { return false; }
+        current.take();
+        true
+    }
+}
+
+fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Transfers, writer: &Sender<Out>, deliver: impl Fn(&mut Outcome), retire: impl Fn(&crossbeam_channel::Receiver<Pump>) -> bool) {
     use crossbeam_channel::{RecvTimeoutError, TryRecvError};
     let mut active = false;
+    let mut draining: Option<crossbeam_channel::Receiver<Instant>> = None;
+    let mut confirmation: Option<crossbeam_channel::Receiver<Instant>> = None;
     let mut status = Outcome::default();
     loop {
-        let command = if !active {
-            let deadline = transfer.lock().ok().and_then(|t| t.receive_deadline());
+        let command = if let Some(sent) = &confirmation {
+            crossbeam_channel::select_biased! {
+                recv(sent) -> result => {
+                    confirmation = None;
+                    let mut turn = transfer.turn();
+                    if turn.waiting_for_receiver() {
+                        match result {
+                            Ok(when) => turn.control_written(when),
+                            Err(_) => deliver(&mut turn.cancel()),
+                        }
+                    }
+                    continue;
+                }
+                recv(commands) -> result => result.ok(),
+            }
+        } else if !active {
+            let (deadline, busy) = {
+                let turn = transfer.turn();
+                (turn.receive_deadline(), turn.active())
+            };
             if let Some(deadline) = deadline {
                 match commands.recv_deadline(deadline) {
                     Err(RecvTimeoutError::Timeout) => {
-                        let expired = transfer.lock().ok().and_then(|mut t| t.expire(Instant::now()));
+                        let mut turn = transfer.turn();
+                        let expired = turn.expire(Instant::now());
                         if let Some(mut out) = expired { deliver(&mut out); }
                         continue;
                     }
                     result => result.ok(),
                 }
-            } else {
+            } else if busy {
                 commands.recv().ok()
+            } else {
+                match commands.recv_timeout(PUMP_IDLE) {
+                    Err(RecvTimeoutError::Timeout) if retire(&commands) => break,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    result => result.ok(),
+                }
             }
-        } else if writer.len() > PUMP_QUEUE {
-            match commands.recv_timeout(Duration::from_millis(2)) {
-                Err(RecvTimeoutError::Timeout) => continue,
-                result => result.ok(),
+        } else if let Some(space) = &draining {
+            crossbeam_channel::select_biased! {
+                recv(commands) -> result => result.ok(),
+                recv(space) -> result => {
+                    if result.is_err() { deliver(&mut transfer.turn().cancel()); break; }
+                    draining = None;
+                    continue;
+                }
             }
         } else {
             match commands.try_recv() {
+                Err(TryRecvError::Empty) if writer.len() > PUMP_QUEUE => {
+                    let (ready, sent) = bounded(1);
+                    if writer.send(Out::ConfirmTransfer(ready)).is_err() {
+                        deliver(&mut transfer.turn().cancel());
+                        break;
+                    }
+                    draining = Some(sent);
+                    continue;
+                }
                 Err(TryRecvError::Empty) => {
-                    let bytes = transfer.lock().ok().and_then(|mut t| t.poll(&mut status));
+                    let mut turn = transfer.turn();
+                    let bytes = turn.poll(&mut status);
                     if let Some(bytes) = bytes {
-                        if writer.send(Out::Transfer(bytes)).is_err() { break; }
-                    } else { active = false; }
+                        if writer.send(Out::Transfer(bytes)).is_err() {
+                            deliver(&mut turn.cancel());
+                            break;
+                        }
+                    } else {
+                        active = false;
+                        if turn.waiting_for_receiver() {
+                            let (ready, sent) = bounded(1);
+                            if writer.send(Out::ConfirmTransfer(ready)).is_err() {
+                                deliver(&mut turn.cancel());
+                                break;
+                            }
+                            confirmation = Some(sent);
+                        }
+                    }
                     if status.note == Some(Note::Ended) {
                         active = false;
                         deliver(&mut status);
@@ -458,20 +620,38 @@ fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Mutex<
             }
         };
         let Some(command) = command else { break };
-        let mut out = {
-            let Ok(mut transfer) = transfer.lock() else { break };
-            match command {
-                Pump::Advance => { active = true; continue; }
-                Pump::SendFiles(files) => transfer.send_files(&files),
-                Pump::Accept => transfer.accept(),
-                Pump::Cancel => transfer.cancel(),
-                Pump::Disconnect => { transfer.cancel(); break; }
-            }
+        let mut turn = transfer.turn();
+        if !turn.waiting_for_receiver() || matches!(command, Pump::Cancel | Pump::Disconnect) {
+            confirmation = None;
+        }
+        let mut out = match command {
+            Pump::Recheck => continue,
+            Pump::Advance => { active = true; continue; }
+            Pump::SendFiles(files) => turn.send_files(&files),
+            Pump::Accept => turn.accept(),
+            Pump::Cancel => turn.cancel(),
+            Pump::Disconnect => { turn.cancel(); break; }
         };
         active |= out.pump;
-        if out.note == Some(Note::Ended) { active = false; }
+        if out.note == Some(Note::Ended) { active = false; draining = None; }
         deliver(&mut out);
     }
+}
+
+fn finish_output(
+    drained: crossbeam_channel::Receiver<()>,
+    cancelled: crossbeam_channel::Receiver<()>,
+    timeout: Option<Duration>,
+    stopped: &Mutex<bool>,
+) -> bool {
+    let deadline = timeout.map_or_else(crossbeam_channel::never, crossbeam_channel::after);
+    let publish = crossbeam_channel::select! {
+        recv(drained) -> _ => true,
+        recv(cancelled) -> _ => false,
+        recv(deadline) -> _ => true,
+    };
+    *stopped.lock().unwrap() = true;
+    publish
 }
 
 pub struct Start {
@@ -483,92 +663,107 @@ pub struct Start {
     pub pane: PaneId,
     pub downloads: PathBuf,
     pub exits: Sender<Exit>,
-    pub notes: Sender<TransferNote>,
+    pub notes: Sender<SessionNote>,
 }
 
 impl Session {
     pub fn move_output(&self, flow: OutputFlow) { *self.ctx.flow.lock().unwrap() = flow; }
 
-    pub fn start(start: Start, spawned: Spawned, terminal: Shared) -> Session {
+    pub fn try_start(start: Start, spawned: Spawned, terminal: Shared) -> Result<Self, (io::Error, Box<Spawned>)> {
+        let pane = start.pane;
+        let prepare = || -> io::Result<_> {
+            use crate::worker::Worker;
+            Ok((
+                Worker::prepare(format!("aster-pty-read-{pane}"))?,
+                Worker::prepare(format!("aster-pty-write-{pane}"))?,
+                Worker::prepare(format!("aster-pty-wait-{pane}"))?,
+            ))
+        };
+        let (read_worker, write_worker, wait_worker) = match prepare() {
+            Ok(workers) => workers,
+            Err(error) => return Err((error, Box::new(spawned))),
+        };
         static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let Start { window, pane, downloads, exits, notes, flow, raw_output, log, log_job } = start;
-        let wake = flow.wake.clone();
-        let Spawned { pty, mut reader, mut writer, mut raw, wait } = spawned;
+        let wake = flow.exit.clone();
+        let Spawned { pty, mut reader, writer, raw, wait } = spawned;
         if log_job.is_some() { log.set(log_job, pty.pid()); }
         terminal.lock().set_transport_repaints(pty.repaints_on_resize());
         let (tx, rx) = unbounded::<Out>();
-        let (pump_tx, pump_rx) = unbounded();
-        let transfer = Arc::new(Mutex::new(Transfer::new(downloads)));
+        let transfer = Arc::new(Transfers::new(Transfer::new(downloads)));
         let incoming = transfer.clone();
+        let prompts = Prompts::new();
+        let ctx = Ctx { prompts: prompts.clone(), window, pane, id, terminal, writer: tx.clone(), notes, flow: Arc::new(Mutex::new(flow)), raw_output, log };
+        let pump_tx = start_pump(transfer, ctx.clone());
         let advance = pump_tx.clone();
-        let ctx = Ctx { window, pane, id, terminal, writer: tx.clone(), notes, flow: Arc::new(Mutex::new(flow)), raw_output, log };
         let reading = ctx.clone();
-        std::thread::Builder::new()
-            .name(format!("aster-pty-read-{pane}"))
-            .spawn(move || {
-                let mut buf = vec![0u8; 64 * 1024];
-                let mut out = Outcome::default();
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            match incoming.lock() {
-                                Ok(mut t) => t.input_into(&buf[..n], &mut out),
-                                Err(_) => out.passthrough(&buf[..n]),
-                            }
-                            let pump = out.pump;
+        let timeout = pty.output_may_stay_open().then_some(Duration::from_secs(2));
+        let (lifetime, cancelled) = bounded(0);
+        let (done, drained) = bounded(0);
+        let stopped = Arc::new(Mutex::new(false));
+        let closing = stopped.clone();
+        read_worker.run(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut out = Outcome::default();
+            loop {
+                match reader.read(&mut buf) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let stopped = closing.lock().unwrap();
+                        if *stopped { break; }
+                        let mut turn = incoming.turn();
+                        let pending = turn.prefix_pending();
+                        let plain = turn.input_into(&buf[..n], &mut out);
+                        let prefix = !pending && turn.prefix_pending();
+                        let pump = out.pump;
+                        let recheck = prefix || out.note.is_some();
+                        if let Some(bytes) = plain {
+                            reading.deliver_slice(bytes, true, true);
+                        } else {
                             reading.deliver(&mut out, true);
-                            if pump { let _ = advance.send(Pump::Advance); }
+                        }
+                        let scheduled = if pump { advance.send(Pump::Advance) } else { !recheck || advance.send(Pump::Recheck) };
+                        if !scheduled {
+                            turn.flush_prefix(&mut out);
+                            reading.deliver(&mut out, true);
+                            reading.deliver(&mut turn.cancel(), true);
                         }
                     }
                 }
-                reading.log.finish();
-            })
-            .expect("pty reader thread");
-        let worker = ctx.clone();
-        std::thread::Builder::new()
-            .name(format!("aster-zmodem-{pane}"))
-            .spawn(move || pump_transfers(pump_rx, &transfer, &worker.writer, |out| worker.deliver(out, false)))
-            .expect("transfer pump thread");
+            }
+            let stopped = closing.lock().unwrap();
+            if !*stopped {
+                let mut turn = incoming.turn();
+                turn.flush_prefix(&mut out);
+                if !out.terminal.is_empty() { reading.deliver(&mut out, true); }
+            }
+            drop(stopped);
+            reading.prompts.close();
+            reading.log.finish();
+            drop(done);
+        });
         let protected_write = pty.protected_writer();
         let can_type_secret = pty.host_session_id().is_none() || protected_write.is_some();
-        let protected_terminal = ctx.terminal.clone();
-        std::thread::Builder::new()
-            .name(format!("aster-pty-write-{pane}"))
-            .spawn(move || {
-                for out in rx {
-                    let (target, bytes): (&mut Box<dyn Write + Send>, Vec<u8>) = match out {
-                        Out::Protected(bytes) => {
-                            protected_terminal.lock().protect_input(&bytes);
-                            if let Some(send) = &protected_write {
-                                if send(bytes).is_err() { break; }
-                                continue;
-                            }
-                            (&mut writer, bytes)
-                        }
-                        Out::Paste(job) => {
-                            if job.send(&mut writer).is_err() { break; }
-                            continue;
-                        }
-                        Out::Keys(bytes) => (&mut writer, bytes),
-                        Out::Transfer(bytes) => (raw.as_mut().unwrap_or(&mut writer), bytes),
-                    };
-                    if target.write_all(&bytes).and_then(|_| target.flush()).is_err() {
-                        break;
-                    }
-                }
-            })
-            .expect("pty writer thread");
-        std::thread::Builder::new()
-            .name(format!("aster-pty-wait-{pane}"))
-            .spawn(move || {
-                let code = wait();
-                let _ = exits.send((window, pane, id, code));
-                wake();
-            })
-            .expect("pty wait thread");
-        Session { pty, writer: tx, ctx, pump: pump_tx, can_type_secret }
+        let batch_keys = pty.batch_keys();
+        let mut output = Writer { prompts: prompts.clone(), writer, raw, protected: protected_write, terminal: ctx.terminal.clone() };
+        let report = ctx.notes.clone();
+        let wake_writer = ctx.flow.clone();
+        write_worker.run(move || {
+            if output.run(rx, batch_keys).is_err() {
+                let _ = report.send((window, pane, id, SessionEvent::InputFailed));
+                (wake_writer.lock().unwrap().wake)();
+            }
+        });
+        wait_worker.run(move || {
+            let code = wait();
+            prompts.close();
+            if !finish_output(drained, cancelled, timeout, &stopped) { return; }
+            let _ = exits.send((window, pane, id, code));
+            wake();
+        });
+        Ok(Session { pty, writer: tx, ctx, pump: pump_tx, can_type_secret, _lifetime: lifetime })
     }
 
     pub fn id(&self) -> u64 { self.ctx.id }
@@ -578,44 +773,34 @@ impl Session {
     pub fn log_mask(&self, patterns: Option<Arc<aster_core::secret_mask::Patterns>>) { self.ctx.log.mask(patterns); }
 
     pub fn apply_environment(&self, env: crate::environment_set::Prepared, failed: impl FnOnce() + Send + 'static) -> bool {
-        if env.reads.is_empty() { return self.writer.send(Out::Keys(env.command.into_bytes())).is_ok(); }
-        if !self.can_type_secret { return false; }
-        let terminal = self.ctx.terminal.clone();
-        let writer = self.writer.clone();
-        std::thread::Builder::new().name("aster-env-input".into()).spawn(move || {
-            if writer.send(Out::Keys(env.command.into_bytes())).is_err() { return failed(); }
-            for (marker, value) in env.reads {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                loop {
-                    let line = terminal.lock().prompt_line().0;
-                    if line.trim().trim_end_matches(':') == marker { break; }
-                    if std::time::Instant::now() >= deadline { return failed(); }
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-                let mut bytes = value.into_bytes();
-                bytes.push(b'\r');
-                if writer.send(Out::Protected(bytes)).is_err() { return failed(); }
-            }
-        }).is_ok()
+        if env.reads.is_empty() {
+            return !self.ctx.prompts.cancel() && self.writer.send(Out::Keys(env.command.into_bytes())).is_ok();
+        }
+        if !self.can_type_secret || !self.ctx.prompts.reserve() { return false; }
+        self.writer.send(Out::Environment(env, Box::new(failed))).is_ok()
     }
+
+    pub fn close_input(&self) { self.ctx.prompts.close(); }
 
     pub fn fill_secret(&self, expected: u64, secret: String) -> bool {
         self.id() == expected && self.type_secret(secret, true)
     }
 
     pub fn type_secret(&self, value: String, enter: bool) -> bool {
-        if !self.can_type_secret { return false; }
+        if !self.can_type_secret || self.ctx.prompts.cancel() { return false; }
         let mut bytes = value.into_bytes();
         if enter { bytes.push(b'\r'); }
         self.writer.send(Out::Protected(bytes)).is_ok()
     }
 
     pub fn input(&self, input: SessionInput) {
+        self.ctx.prompts.cancel();
         let out = match input { SessionInput::Paste(job) => Out::Paste(job), SessionInput::Keys(bytes) => Out::Keys(bytes) };
         let _ = self.writer.send(out);
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
+        self.ctx.prompts.cancel();
         let _ = self.writer.send(Out::Keys(bytes));
     }
 

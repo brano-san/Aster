@@ -172,3 +172,41 @@ fn glyph_bounds_refuse_overflow_and_excessive_allocations() {
     assert_eq!(glyph_extent(RECT { top: i32::MIN, bottom: i32::MIN, ..ink }), None);
     assert_eq!(glyph_extent(RECT { bottom: 8192, ..ink }), None);
 }
+
+thread_local! {
+    static GROWTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub fn grow(capacity: usize, needed: usize) {
+    if needed > capacity { GROWTH.with(|n| n.set(n.get() + 1)); }
+}
+
+#[test]
+fn glyph_runs_reuse_storage_and_keep_cluster_positions() {
+    let mut text = DWriteText::new().unwrap();
+    let mut shaped = ShapedText::default();
+    let mut checksum = 0u64;
+    GROWTH.set(0);
+    for index in 0..10_000 {
+        let style = FontStyle { ligatures: index % 2 == 0, ..FontStyle::new(FontFamily::Mono, 16.0, index % 3 == 0) };
+        let label = format!("{index:04} fi إختبار אבג 界 🚀");
+        text.shape(&label, style, &mut shaped);
+        assert!(!shaped.glyphs.is_empty());
+        for g in &shaped.glyphs {
+            assert!(label.is_char_boundary(g.cluster as usize));
+            for value in [u32::from(g.id), g.x.to_bits(), g.y.to_bits(), g.cluster, g.cluster_x.to_bits()] {
+                checksum = checksum.wrapping_mul(31).wrapping_add(u64::from(value));
+            }
+        }
+    }
+    text.shape("", FontStyle::new(FontFamily::Mono, 16.0, false), &mut shaped);
+    assert!(shaped.glyphs.is_empty());
+    eprintln!("labels=10000 growth={} run_bytes={} checksum={checksum:x}", GROWTH.get(), size_of::<Run>());
+    assert!(GROWTH.get() < 64);
+    assert!(size_of::<Run>() <= 48);
+    let mut runs = text.collector.runs.borrow_mut();
+    runs.rows.reserve(4097);
+    runs.glyphs.reserve(65537);
+    runs.clear();
+    assert_eq!((runs.rows.capacity(), runs.glyphs.capacity()), (0, 0));
+}

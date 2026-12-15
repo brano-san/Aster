@@ -11,39 +11,43 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LIMIT: usize = 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(1);
-static WORKERS: Mutex<Vec<(Sender<Message>, JoinHandle<()>)>> = Mutex::new(Vec::new());
+type Worker = (std::sync::Weak<Sender<Message>>, JoinHandle<()>);
+static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
 pub type Status = Arc<dyn Fn(u64, bool, Option<String>) + Send + Sync>;
 
 enum Message { Data(Vec<u8>), Mask(Option<Arc<Patterns>>), End }
 
 struct Writer {
-    tx: Sender<Message>,
+    tx: Arc<Sender<Message>>,
     overflow: Arc<AtomicBool>,
-    serial: u64,
+}
+
+#[derive(Default)]
+struct State {
+    writer: Option<Writer>,
+    closed: bool,
 }
 
 #[derive(Clone)]
 pub struct Log {
-    writer: Arc<Mutex<Option<Writer>>>,
+    state: Arc<Mutex<State>>,
     directory: Option<PathBuf>,
     status: Status,
 }
 
 impl Log {
     pub fn new(directory: Option<PathBuf>, status: Status) -> Self {
-        Self { writer: Default::default(), directory, status }
+        Self { state: Default::default(), directory, status }
     }
 
     pub fn set(&self, job: Option<Job>, pid: u32) {
-        let mut writer = self.writer.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if state.closed { return; }
         let Some(job) = job else {
-            if let Some(old) = writer.take() {
-                if old.tx.try_send(Message::End).is_err() { old.overflow.store(true, Ordering::Release); }
-                (self.status)(NEXT.fetch_add(1, Ordering::Relaxed), false, None);
-            }
+            state.writer = None;
             return;
         };
-        if writer.as_ref().is_some_and(|w| !w.overflow.load(Ordering::Acquire)) { return; }
+        if state.writer.as_ref().is_some_and(|w| !w.overflow.load(Ordering::Acquire)) { return; }
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = bounded(512);
         let status = self.status.clone();
@@ -59,17 +63,20 @@ impl Log {
             Ok(handle) => {
                 let mut workers = WORKERS.lock().unwrap();
                 workers.retain(|(_, handle)| !handle.is_finished());
-                workers.push((tx.clone(), handle));
-                *writer = Some(Writer { tx, overflow, serial });
+                let tx = Arc::new(tx);
+                workers.push((Arc::downgrade(&tx), handle));
+                state.writer = Some(Writer { tx, overflow });
             }
             Err(error) => (self.status)(serial, false, Some(error.to_string())),
         }
     }
 
     fn send(&self, make: impl FnOnce() -> Message) {
-        if let Some(writer) = self.writer.lock().unwrap().as_ref() {
-            if !writer.overflow.load(Ordering::Acquire) && writer.tx.try_send(make()).is_err() {
+        let mut state = self.state.lock().unwrap();
+        if let Some(writer) = &state.writer {
+            if writer.tx.try_send(make()).is_err() {
                 writer.overflow.store(true, Ordering::Release);
+                state.writer = None;
             }
         }
     }
@@ -81,16 +88,15 @@ impl Log {
     pub fn mask(&self, patterns: Option<Arc<Patterns>>) { self.send(|| Message::Mask(patterns)); }
 
     pub fn finish(&self) {
-        if let Some(writer) = self.writer.lock().unwrap().take() {
-            if writer.tx.try_send(Message::End).is_err() { writer.overflow.store(true, Ordering::Release); }
-            (self.status)(writer.serial, false, None);
-        }
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        state.writer = None;
     }
 }
 
 pub fn shutdown() {
     for (tx, handle) in std::mem::take(&mut *WORKERS.lock().unwrap()) {
-        let _ = tx.send(Message::End);
+        if let Some(tx) = tx.upgrade() { let _ = tx.send(Message::End); }
         let _ = handle.join();
     }
 }
@@ -104,7 +110,7 @@ fn run(job: Job, base: Option<&Path>, pid: u32, rx: Receiver<Message>, failed: &
     let mut stream = Stream::new(job.settings.mode, job.patterns);
     opened();
     let mut next = Instant::now() + Duration::from_secs(1);
-    while !failed.load(Ordering::Acquire) {
+    loop {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Message::Data(bytes)) => stream.feed(&bytes, &mut out)?,
             Ok(Message::Mask(patterns)) => stream.set_mask(patterns),
@@ -182,6 +188,49 @@ fn create(dir: &Path, name: &str) -> io::Result<File> {
 
 #[derive(Clone, Copy, Default)]
 enum Escape { #[default] Text, Start, Intermediate, Csi, String, Terminator }
+
+fn display_line(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    let text = String::from_utf8_lossy(bytes);
+    if !bytes.iter().any(|b| matches!(b, 0 | 8)) { return text; }
+    let mut cells = Vec::new();
+    let mut pos = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '\0' => cells.truncate(pos),
+            '\u{8}' => pos = pos.saturating_sub(1),
+            ch => {
+                if pos == cells.len() { cells.push(ch); } else { cells[pos] = ch; }
+                pos += 1;
+            }
+        }
+    }
+    #[cfg(test)]
+    tests::track(cells.capacity() * size_of::<char>());
+    let line: String = cells.into_iter().collect();
+    #[cfg(test)]
+    tests::track(line.capacity());
+    std::borrow::Cow::Owned(line)
+}
+
+fn raw_line(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, Vec<usize>) {
+    if let Ok(text) = std::str::from_utf8(bytes) { return (std::borrow::Cow::Borrowed(text), Vec::new()); }
+    let mut line = String::new();
+    let mut offsets = Vec::new();
+    for chunk in bytes.utf8_chunks() {
+        let start = offsets.last().copied().unwrap_or(0);
+        if offsets.is_empty() { offsets.push(0); }
+        line.push_str(chunk.valid());
+        offsets.extend((start+1)..=(start+chunk.valid().len()));
+        if !chunk.invalid().is_empty() {
+            let end = start + chunk.valid().len();
+            line.push('\u{fffd}');
+            offsets.extend([end, end, end + chunk.invalid().len()]);
+        }
+    }
+    #[cfg(test)]
+    tests::track(offsets.capacity() * size_of::<usize>() + line.capacity());
+    (std::borrow::Cow::Owned(line), offsets)
+}
 
 struct Stream {
     mode: Mode,
@@ -279,41 +328,17 @@ impl Stream {
         self.oversized = false;
         self.carriage_return = false;
         if self.mode == Mode::PlainText {
-            let text = String::from_utf8_lossy(&self.line);
-            let mut cells = Vec::new();
-            let mut pos = 0usize;
-            for ch in text.chars() {
-                match ch {
-                    '\0' => cells.truncate(pos),
-                    '\u{8}' => pos = pos.saturating_sub(1),
-                    ch => {
-                        if pos == cells.len() { cells.push(ch); } else { cells[pos] = ch; }
-                        pos += 1;
-                    }
-                }
-            }
-            let line: String = cells.into_iter().collect();
+            let line = display_line(&self.line);
             if let Some(mask) = &self.line_mask { out.write_all(mask.redact_line(&line, &mut self.pem).as_bytes())?; }
             else { out.write_all(line.as_bytes())?; }
         } else if let Some(mask) = &self.line_mask {
-            let mut line = String::new();
-            let mut offsets = Vec::new();
-            for chunk in self.line.utf8_chunks() {
-                let start = offsets.last().copied().unwrap_or(0);
-                if offsets.is_empty() { offsets.push(0); }
-                line.push_str(chunk.valid());
-                offsets.extend((start+1)..=(start+chunk.valid().len()));
-                if !chunk.invalid().is_empty() {
-                    let end = start + chunk.valid().len();
-                    line.push('\u{fffd}');
-                    offsets.extend([end, end, end + chunk.invalid().len()]);
-                }
-            }
+            let (line, offsets) = raw_line(&self.line);
+            let offset = |index: usize| if offsets.is_empty() { index } else { offsets[index] };
             let mut last = 0;
             for span in mask.stream_spans(&line, &mut self.pem) {
-                out.write_all(&self.line[last..offsets[span.start]])?;
+                out.write_all(&self.line[last..offset(span.start)])?;
                 out.write_all(b"[redacted]")?;
-                last = offsets[span.end];
+                last = offset(span.end);
             }
             out.write_all(&self.line[last..])?;
         } else { out.write_all(&self.line)?; }

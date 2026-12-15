@@ -72,6 +72,10 @@ fn native_fragment_exposes_focused_terminal_with_unicode_selection() {
 }
 
 fn editable_pattern() -> (Arc<State>, ITextProvider) {
+    editable_document("query".into())
+}
+
+fn editable_document(value: String) -> (Arc<State>, ITextProvider) {
     let state = State::new(HWND(1 as _));
     let mut tree = (*state.snapshot(ROOT).unwrap().1).clone();
     tree.nodes.push(Node {
@@ -84,7 +88,7 @@ fn editable_pattern() -> (Arc<State>, ITextProvider) {
         selected: false,
         invokable: false,
         text: Some(Text {
-            value: "query".into(),
+            value,
             ..Text::default()
         }.into()),
     });
@@ -118,5 +122,102 @@ fn enclosing_character_trims_a_multi_character_selection() {
         let range = pattern.DocumentRange().unwrap();
         range.ExpandToEnclosingUnit(TextUnit_Character).unwrap();
         assert_eq!(range.GetText(-1).unwrap(), BSTR::from("q"));
+    }
+}
+
+#[test]
+fn character_moves_measure_index_and_boundary_storage() {
+    for ch in ['a', '界'] {
+        let (state, pattern) = editable_document(ch.to_string().repeat(1_200_000));
+        unsafe {
+            let range = pattern.DocumentRange().unwrap();
+            let document = state.lock().documents[&2].clone();
+            let index_bytes = std::mem::size_of_val(&*document.index().bytes);
+            let move_bytes = match document.boundaries(TextUnit_Character).unwrap() {
+                text::Boundaries::Characters(_) => 0,
+                text::Boundaries::Offsets(points) => points.capacity() * size_of::<usize>(),
+            };
+            eprintln!("character ascii={} index_bytes={index_bytes} move_bytes={move_bytes}", ch.is_ascii());
+            assert_eq!(move_bytes, 0);
+            assert_eq!(index_bytes, if ch.is_ascii() { 0 } else { 18_750 * size_of::<usize>() });
+            for _ in 0..100 { assert_eq!(range.Move(TextUnit_Character, 1).unwrap(), 1); }
+            assert_eq!(range.GetText(-1).unwrap(), BSTR::from(ch.to_string().as_str()));
+            let _other = pattern.DocumentRange().unwrap();
+            assert!(Arc::ptr_eq(&document, &state.lock().documents[&2]));
+        }
+    }
+}
+
+#[test]
+fn character_ranges_keep_their_snapshot_and_clamp_across_checkpoints() {
+    let (state, pattern) = editable_document(format!("{}🙂界ab", "я".repeat(63)));
+    unsafe {
+        let range = pattern.DocumentRange().unwrap();
+        assert_eq!(range.Move(TextUnit_Character, 63).unwrap(), 63);
+        assert_eq!(range.GetText(-1).unwrap(), BSTR::from("🙂"));
+        assert_eq!(range.Move(TextUnit_Character, 1).unwrap(), 1);
+        assert_eq!(range.GetText(-1).unwrap(), BSTR::from("界"));
+        assert_eq!(range.Move(TextUnit_Character, i32::MAX).unwrap(), 2);
+        assert_eq!(range.GetText(-1).unwrap(), BSTR::from("b"));
+        assert_eq!(range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, 1).unwrap(), 1);
+        assert_eq!(range.Move(TextUnit_Character, 3).unwrap(), 0);
+        range.ExpandToEnclosingUnit(TextUnit_Character).unwrap();
+        let mut tree = (*state.snapshot(ROOT).unwrap().1).clone();
+        tree.nodes[1].text = Some(Text::default().into());
+        state.update(tree);
+        assert!(state.lock().documents.is_empty());
+        let empty = pattern.DocumentRange().unwrap();
+        assert_eq!(empty.Move(TextUnit_Character, -1).unwrap(), 0);
+        empty.ExpandToEnclosingUnit(TextUnit_Character).unwrap();
+        assert!(empty.GetText(-1).unwrap().is_empty());
+        assert_eq!(range.GetText(-1).unwrap(), BSTR::from("b"));
+    }
+}
+
+fn tab_tree(count: usize) -> Tree {
+    Tree {
+        nodes: (2..2 + count as u64).map(|id| Node {
+            id, parent: Some(ROOT), role: Role::Tab, name: format!("Tab {id}"),
+            bounds: Rect::new(0.0, 0.0, 8.0, 8.0), focusable: true, selected: false, invokable: false, text: None,
+        }).collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn accessibility_updates_keep_selection_events_for_stable_and_reordered_tabs() {
+    for count in [16, 256] {
+        let state = State::new(HWND(1 as _));
+        let mut tree = tab_tree(count);
+        state.update(tree.clone());
+        state.lock().events.clear();
+        tree.nodes[0].name.push('!');
+        assert!(previous_index(&state.lock().tree, &tree).is_none());
+        state.update(tree.clone());
+        assert!(state.lock().events.is_empty());
+        tree.nodes.rotate_right(1);
+        {
+            let snapshot = state.lock();
+            let index = previous_index(&snapshot.tree, &tree).unwrap();
+            assert_eq!(index.len(), count);
+            assert_eq!(index[&tree.nodes[0].id], &tree.nodes[0]);
+        }
+        state.update(tree.clone());
+        assert_eq!(state.lock().events, [(ROOT, UIA_StructureChangedEventId)]);
+        state.lock().events.clear();
+        tree.nodes[1].selected = true;
+        tree.focus = Some(tree.nodes[1].id);
+        let id = tree.nodes[1].id;
+        state.update(tree.clone());
+        assert_eq!(state.lock().events, [(id, UIA_AutomationFocusChangedEventId), (id, UIA_SelectionItem_ElementSelectedEventId)]);
+        state.lock().events.clear();
+        tree.nodes.swap(0, 1);
+        state.update(tree.clone());
+        assert_eq!(state.lock().events, [(ROOT, UIA_StructureChangedEventId)]);
+        state.lock().events.clear();
+        tree.nodes.remove(0);
+        tree.focus = None;
+        state.update(tree);
+        assert_eq!(state.lock().events, [(ROOT, UIA_StructureChangedEventId)]);
     }
 }

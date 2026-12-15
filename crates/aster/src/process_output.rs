@@ -5,10 +5,13 @@ use std::time::{Duration, Instant};
 
 pub fn read<P: Platform>(command: &mut Command, limit: u64, deadline: Instant) -> Option<String> {
     if Instant::now() >= deadline { return None; }
-    let mut child = P::spawn_extension(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())).ok()?;
-    let stdout = child.stdout.take()?;
+    let (stream, write) = std::io::pipe().ok()?;
+    let pipe = P::child_pipe(stream).ok()?;
+    let child = P::spawn_extension(command.stdin(Stdio::null()).stdout(write).stderr(Stdio::null()));
+    command.stdout(Stdio::null());
+    let mut child = child.ok()?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let reader = std::thread::Builder::new().name("aster-command-output".into()).spawn(move || {
+    let reader = pipe.spawn(move |stdout| {
         let mut bytes = Vec::new();
         let value = stdout.take(limit + 1).read_to_end(&mut bytes).ok()
             .filter(|&n| n as u64 <= limit).and_then(|_| String::from_utf8(bytes).ok())

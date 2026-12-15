@@ -30,3 +30,45 @@ fn zero_length_reads_do_not_consume_or_wait_for_messages() {
     reader.read_exact(&mut out).unwrap();
     assert_eq!(out, [42]);
 }
+
+#[test]
+fn echo_and_device_data_keep_ticket_order_across_wrap_and_eof() {
+    let display = std::sync::Arc::new(Display::default());
+    let (drained, finished) = bounded(0);
+    let mut reader = display.reader(drained);
+    assert_eq!(reader.read(&mut []).unwrap(), 0);
+    let first = display.stage(vec![1; DISPLAY_LIMIT + 3]);
+    let second = display.stage(vec![2; 7]);
+    display.finish();
+    assert!(!display.stage(vec![3])());
+    std::thread::scope(|scope| {
+        let later = scope.spawn(second);
+        let earlier = scope.spawn(first);
+        let peak = display.wait_full();
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).unwrap();
+        assert!(earlier.join().unwrap());
+        assert!(later.join().unwrap());
+        assert_eq!(peak, DISPLAY_LIMIT);
+        assert_eq!(output.len(), DISPLAY_LIMIT + 10);
+        assert!(output[..DISPLAY_LIMIT + 3].iter().all(|&b| b == 1));
+        assert_eq!(&output[DISPLAY_LIMIT + 3..], &[2; 7]);
+        assert_eq!(finished.try_recv(), Err(TryRecvError::Disconnected));
+    });
+}
+
+#[test]
+fn dropping_reader_releases_both_waiting_producers() {
+    let display = std::sync::Arc::new(Display::default());
+    let reader = display.reader(bounded(0).0);
+    let first = display.stage(vec![1; DISPLAY_LIMIT + 1]);
+    let second = display.stage(vec![2; 7]);
+    std::thread::scope(|scope| {
+        let earlier = scope.spawn(first);
+        let later = scope.spawn(second);
+        assert_eq!(display.wait_full(), DISPLAY_LIMIT);
+        drop(reader);
+        assert!(!earlier.join().unwrap());
+        assert!(!later.join().unwrap());
+    });
+}

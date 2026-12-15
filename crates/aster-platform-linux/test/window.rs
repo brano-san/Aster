@@ -5,13 +5,17 @@ const ALT: Mods = Mods { ctrl: false, shift: false, alt: true, meta: false };
 
 #[test]
 fn ctrl_letters_become_control_characters_and_alt_text_gets_an_escape() {
-    assert_eq!(chars_for(Key::Char('C'), CTRL, Some("c")), [Event::Char('\u{3}')]);
-    assert_eq!(chars_for(Key::Char('['), CTRL, None), [Event::Char('\u{1b}')]);
-    assert!(chars_for(Key::Char('1'), CTRL, Some("1")).is_empty());
-    assert_eq!(chars_for(Key::Char('X'), ALT, Some("x")), [Event::AltChar('x')]);
-    assert_eq!(chars_for(Key::Char('A'), Mods::NONE, Some("ф")), [Event::Char('ф')]);
+    assert!(chars_for(Key::Char('C'), CTRL, Some("c")).eq([Event::Char('\u{3}')]));
+    assert!(chars_for(Key::Char('['), CTRL, None).eq([Event::Char('\u{1b}')]));
+    assert!(chars_for(Key::Char('1'), CTRL, Some("1")).next().is_none());
+    assert!(chars_for(Key::Char('X'), ALT, Some("x")).eq([Event::AltChar('x')]));
+    assert!(chars_for(Key::Char('A'), Mods::NONE, Some("ф")).eq([Event::Char('ф')]));
     let altgr = Mods { ctrl: true, alt: true, ..Mods::NONE };
-    assert_eq!(chars_for(Key::Char('Q'), altgr, Some("@")), [Event::Char('@')]);
+    assert!(chars_for(Key::Char('Q'), altgr, Some("@")).eq([Event::Char('@')]));
+    assert!(chars_for(Key::Char('A'), Mods::NONE, Some("e\u{301}🙂")).eq([Event::Char('e'), Event::Char('\u{301}'), Event::Char('🙂')]));
+    assert!(chars_for(Key::Char('A'), ALT, Some("ab")).eq([Event::AltChar('a'), Event::AltChar('b')]));
+    assert!(chars_for(Key::Char('A'), Mods::NONE, None).next().is_none());
+    assert!(chars_for(Key::Char('A'), Mods::NONE, Some("")).next().is_none());
 }
 
 #[test]
@@ -110,15 +114,15 @@ fn transfer_reuse_close_and_timeout_discard_late_results() {
     let old = AsyncRequestSerial::get();
     let next = AsyncRequestSerial::get();
     for serial in [old, next] {
-        transfers.drags.insert(id, FileDrag { serial, deadline, window: 4, position: (0., 0.), paths: None, dropped: true });
+        transfers.drags.insert(id, FileDrag { reading: None, serial, deadline, window: 4, position: (0., 0.), paths: None, dropped: true });
     }
     assert_eq!(transfers.drag(old), None);
     assert_eq!(transfers.drag(next), Some(id));
     transfers.close(4);
     assert_eq!(transfers.drag(next), None);
     let (tx, rx) = mpsc::channel();
-    transfers.clipboard.insert(old, ClipboardRequest { window: 1, deadline,
-        target: ClipboardTarget::Terminal(true, Box::new(move |data| tx.send(data.is_err()).unwrap())) });
+    transfers.clipboard.insert(old, ClipboardRequest { reading: Some(12), window: 1, deadline,
+        target: ClipboardTarget::Terminal(true, ClipboardReply(Some(Box::new(move |data| tx.send(data.is_err()).unwrap())))) });
     assert_eq!(transfers.next_deadline(), Some(deadline));
     transfers.expire(deadline);
     assert_eq!(rx.try_recv(), Ok(true));
@@ -132,4 +136,23 @@ fn abandoned_clipboard_worker_completes_the_request_once() {
     drop(reply);
     assert_eq!(rx.try_recv(), Ok(Some(std::io::ErrorKind::Interrupted)));
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn replacing_or_closing_a_read_replies_once_and_ignores_late_completion() {
+    let mut transfers = Transfers::default();
+    let serial = AsyncRequestSerial::get();
+    let (tx, rx) = mpsc::channel();
+    for ticket in 1..=2 {
+        let tx = tx.clone();
+        let reply = ClipboardReply(Some(Box::new(move |data| tx.send((ticket, data.is_err())).unwrap())));
+        transfers.clipboard.insert(serial, ClipboardRequest {
+            window: 4, reading: Some(ticket), deadline: Instant::now() + TRANSFER_TIMEOUT,
+            target: ClipboardTarget::Terminal(false, reply),
+        });
+    }
+    assert!(transfers.take_clipboard(1).is_none());
+    transfers.close(4);
+    assert!(transfers.take_clipboard(2).is_none());
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(1, true), (2, true)]);
 }

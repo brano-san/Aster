@@ -52,10 +52,6 @@ fn query_number(request: &Handle, info: u32) -> Option<u64> {
     String::from_utf16_lossy(&text[..len as usize / 2]).trim().parse().ok()
 }
 
-fn cancelled() -> PlatformError {
-    PlatformError::new(-1, "cancelled")
-}
-
 fn check_download(received: u64, total: Option<u64>, elapsed: Duration) -> Result<(), PlatformError> {
     const LIMIT: u64 = 256 << 20;
     if received > LIMIT || total.is_some_and(|size| size > LIMIT || received > size) {
@@ -83,25 +79,14 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
     let total = query_number(&request, WINHTTP_QUERY_CONTENT_LENGTH);
     check_download(0, total, started.elapsed())?;
     let mut buf = vec![0u8; CHUNK];
-    let mut received = 0u64;
-    if !progress(0, total) {
-        return Err(cancelled());
-    }
+    let mut download = aster_platform::http::Download::begin(out, progress, total)?;
     loop {
         let mut read = 0u32;
         unsafe { WinHttpReadData(request.0, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut read) }.map_err(context(host))?;
-        received += u64::from(read);
-        check_download(received, total, started.elapsed())?;
-        if read == 0 { break; }
-        out.write_all(&buf[..read as usize]).map_err(|e| PlatformError::new(-1, e.to_string()))?;
-        if !progress(received, total) {
-            return Err(cancelled());
-        }
+        check_download(download.received() + u64::from(read), total, started.elapsed())?;
+        if read == 0 { return download.finish(total); }
+        download.chunk(&buf[..read as usize], total)?;
     }
-    if total.is_some_and(|t| t != received) {
-        return Err(PlatformError::new(-1, format!("{url}: the connection closed after {received} bytes")));
-    }
-    Ok(())
 }
 
 pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<aster_platform::http::Response, PlatformError> {
@@ -146,33 +131,7 @@ pub(crate) fn wait_exit(pid: u32, limit: Duration) {
 }
 
 pub(crate) fn command_line(args: &[String]) -> String {
-    let mut out = String::new();
-    for a in args {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push('"');
-        let mut slashes = 0;
-        for c in a.chars() {
-            match c {
-                '\\' => slashes += 1,
-                '"' => {
-                    out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
-                    slashes = 0;
-                }
-                _ => {
-                    out.extend(std::iter::repeat_n('\\', slashes));
-                    slashes = 0;
-                }
-            }
-            if c != '\\' {
-                out.push(c);
-            }
-        }
-        out.extend(std::iter::repeat_n('\\', slashes * 2));
-        out.push('"');
-    }
-    out
+    crate::arguments::join(args.iter().map(String::as_str), crate::arguments::QuoteMode::Always)
 }
 
 pub(crate) fn run_elevated(args: &[String]) -> Result<u32, PlatformError> {

@@ -31,21 +31,22 @@ impl<S: Write, F: Fn(&mut S, Duration) -> io::Result<()>> Write for Timed<S, F> 
 pub struct Server { queries: Workers, launches: Workers }
 
 impl Server {
-    pub fn serve<S: Read + Write + Send + 'static>(&self, stream: S, commands: Sender<String>, queries: Option<Sender<Query>>,
+    pub fn serve<S: Read + Write + Send + 'static>(&self, stream: S, commands: Sender<String>, queries: Option<QuerySink>,
         wake: std::sync::Arc<dyn Fn() + Send + Sync>, timeout: impl Fn(&mut S, Duration) -> io::Result<()> + Send + 'static) {
         let start = Instant::now();
-        let (slot, queries, limit) = if let Some(slot) = self.queries.acquire() { (slot, queries, 60) } else {
+        let (slot, reserved, limit) = if let Some(slot) = self.queries.acquire() { (slot, false, 60) } else {
             let slot = loop {
+                if start.elapsed() >= Duration::from_secs(2) { return; }
                 if let Some(slot) = self.launches.acquire() { break slot; }
                 std::thread::sleep(Duration::from_millis(5));
             };
-            (slot, None, 2)
+            (slot, true, 2)
         };
         let until = start + Duration::from_secs(limit);
         let _ = std::thread::Builder::new().name("aster-instance-client".into()).spawn(move || {
             let _slot = slot;
             let bounded = move |stream: &mut S, left: Duration| timeout(stream, left.min(Duration::from_secs(30)));
-            let _ = receive_until(Timed { stream, timeout: bounded, until }, &commands, queries.as_ref(), &*wake, until);
+            let _ = receive_until(Timed { stream, timeout: bounded, until }, &commands, queries.as_ref(), reserved, &*wake, until);
         });
     }
 }
@@ -73,6 +74,12 @@ impl Workers {
 
 impl Drop for Slot {
     fn drop(&mut self) { self.0.fetch_sub(1, std::sync::atomic::Ordering::Release); }
+}
+
+#[derive(Clone)]
+pub struct QuerySink {
+    pub sender: Sender<Query>,
+    pub is_launch: fn(&str) -> bool,
 }
 
 pub struct Query {
@@ -106,6 +113,15 @@ pub fn read_reply_timed<S: Read>(stream: S, timeout: impl Fn(&mut S, Duration) -
     read_reply(&mut Timed { stream, timeout, until: Instant::now() + CLIENT_READ_TIMEOUT })
 }
 
+#[derive(Debug)]
+pub struct Rejected(String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Rejected {}
+
 pub fn read_reply(reader: &mut impl Read) -> io::Result<String> {
     let mut header = [0; 9];
     reader.read_exact(&mut header)?;
@@ -116,12 +132,12 @@ pub fn read_reply(reader: &mut impl Read) -> io::Result<String> {
     if text.len() as u64 != length { return Err(io::Error::from(ErrorKind::UnexpectedEof)); }
     match header[0] {
         0 => Ok(text),
-        1 => Err(io::Error::other(text)),
+        1 => Err(io::Error::other(Rejected(text))),
         _ => Err(io::Error::new(ErrorKind::InvalidData, "invalid instance reply")),
     }
 }
 
-fn receive_until(mut stream: impl Read + Write, commands: &Sender<String>, queries: Option<&Sender<Query>>, wake: &dyn Fn(), until: Instant) -> io::Result<()> {
+fn receive_until(mut stream: impl Read + Write, commands: &Sender<String>, queries: Option<&QuerySink>, reserved: bool, wake: &dyn Fn(), until: Instant) -> io::Result<()> {
     let mut first = [0];
     if stream.read(&mut first)? == 0 { return Ok(()); }
     if first[0] != 0 {
@@ -150,7 +166,9 @@ fn receive_until(mut stream: impl Read + Write, commands: &Sender<String>, queri
     }
     let Some(queries) = queries else { return Ok(()) };
     let (reply, result) = mpsc::channel();
-    queries.send(Query { request, reply }).map_err(io::Error::other)?;
+    if reserved && !(queries.is_launch)(&request) { return Ok(()); }
+    if Instant::now() >= until { return Err(ErrorKind::TimedOut.into()); }
+    queries.sender.send(Query { request, reply }).map_err(io::Error::other)?;
     wake();
     let result = result.recv_timeout(until.saturating_duration_since(Instant::now()).min(Duration::from_secs(30))).map_err(io::Error::other)?;
     let status = result.is_err() as u8;

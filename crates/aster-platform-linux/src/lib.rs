@@ -7,9 +7,11 @@ mod animations;
 mod autostart;
 mod capture;
 mod child_env;
+mod child_pipe;
 mod desktop;
 mod dns;
 mod explorer;
+mod font_maps;
 mod fonts;
 mod gl;
 pub mod global_shortcut;
@@ -28,6 +30,7 @@ mod shells;
 mod session_info;
 mod text;
 mod thunar;
+mod transfer_reads;
 mod update;
 mod window;
 
@@ -98,6 +101,10 @@ impl Platform for Linux {
     fn prepare_child(command: &mut std::process::Command) { child_env::restore(command); }
     fn prepare_relaunch(command: &mut std::process::Command) { child_env::relaunch(command); }
 
+    fn child_pipe(reader: std::io::PipeReader) -> std::io::Result<aster_platform::child_pipe::Pipe> {
+        child_pipe::open(reader)
+    }
+
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
         Self::prepare_child(command);
         command.spawn()
@@ -141,7 +148,7 @@ impl Platform for Linux {
             .collect()
     }
 
-    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: std::sync::mpsc::Sender<aster_platform::instance::Query>) -> Option<std::sync::mpsc::Receiver<String>> {
+    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: aster_platform::instance::QuerySink) -> Option<std::sync::mpsc::Receiver<String>> {
         instance::listen_queries(wake, queries)
     }
 
@@ -216,8 +223,8 @@ impl Platform for Linux {
         store_succeeded(&mut child, value)
     }
 
-    fn secret_delete(key: &str) {
-        let _ = crate::child_env::command("secret-tool").args(["clear", "service", "aster", "account", key]).stderr(std::process::Stdio::null()).status();
+    fn try_secret_delete(key: &str) -> bool {
+        crate::child_env::command("secret-tool").args(["clear", "service", "aster", "account", key]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
     }
 
     fn can_elevate() -> bool {

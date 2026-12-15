@@ -23,16 +23,35 @@ struct Run {
     x: f32,
     y: f32,
     rtl: bool,
-    ids: Vec<u16>,
-    advances: Vec<f32>,
-    offsets: Vec<(f32, f32)>,
     text_pos: u32,
-    cluster_map: Vec<u16>,
+    glyphs: std::ops::Range<usize>,
+}
+
+struct Glyph {
+    id: u16,
+    advance: f32,
+    offset: (f32, f32),
+    first: u32,
+}
+
+#[derive(Default)]
+struct Runs {
+    rows: Vec<Run>,
+    glyphs: Vec<Glyph>,
+}
+
+impl Runs {
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.glyphs.clear();
+        if self.rows.capacity() > 4096 { self.rows = Vec::new(); }
+        if self.glyphs.capacity() > 65536 { self.glyphs = Vec::new(); }
+    }
 }
 
 #[implement(IDWriteTextRenderer)]
 struct Collector {
-    runs: RefCell<Vec<Run>>,
+    runs: RefCell<Runs>,
 }
 
 impl IDWritePixelSnapping_Impl for Collector_Impl {
@@ -65,15 +84,30 @@ impl IDWriteTextRenderer_Impl for Collector_Impl {
             let desc = desc.as_ref().unwrap_or(&empty);
             let Some(face) = (*run.fontFace).clone() else { return Ok(()) };
             let n = run.glyphCount as usize;
-            let ids = if n == 0 || run.glyphIndices.is_null() { vec![0; n] } else { from_raw_parts(run.glyphIndices, n).to_vec() };
-            let advances = if run.glyphAdvances.is_null() { vec![0.0; n] } else { from_raw_parts(run.glyphAdvances, n).to_vec() };
-            let offsets = if run.glyphOffsets.is_null() {
-                vec![(0.0, 0.0); n]
-            } else {
-                from_raw_parts(run.glyphOffsets, n).iter().map(|o| (o.advanceOffset, o.ascenderOffset)).collect()
-            };
-            let cluster_map = if desc.clusterMap.is_null() { Vec::new() } else { from_raw_parts(desc.clusterMap, desc.stringLength as usize).to_vec() };
-            self.runs.borrow_mut().push(Run { face, x, y, rtl: run.bidiLevel & 1 == 1, ids, advances, offsets, text_pos: desc.textPosition, cluster_map });
+            let mut runs = self.runs.borrow_mut();
+            let start = runs.glyphs.len();
+            #[cfg(test)]
+            {
+                tests::grow(runs.rows.capacity(), runs.rows.len() + 1);
+                tests::grow(runs.glyphs.capacity(), start + n);
+            }
+            runs.glyphs.reserve(n);
+            for i in 0..n {
+                let id = if run.glyphIndices.is_null() { 0 } else { *run.glyphIndices.add(i) };
+                let advance = if run.glyphAdvances.is_null() { 0.0 } else { *run.glyphAdvances.add(i) };
+                let offset = if run.glyphOffsets.is_null() { (0.0, 0.0) } else {
+                    let offset = &*run.glyphOffsets.add(i);
+                    (offset.advanceOffset, offset.ascenderOffset)
+                };
+                runs.glyphs.push(Glyph { id, advance, offset, first: u32::MAX });
+            }
+            let glyphs = &mut runs.glyphs[start..];
+            if !desc.clusterMap.is_null() {
+                for (i, &g) in from_raw_parts(desc.clusterMap, desc.stringLength as usize).iter().enumerate().rev() {
+                    if let Some(slot) = glyphs.get_mut(g as usize) { slot.first = i as u32; }
+                }
+            }
+            runs.rows.push(Run { face, x, y, rtl: run.bidiLevel & 1 == 1, text_pos: desc.textPosition, glyphs: start..start + n });
         }
         Ok(())
     }
@@ -482,7 +516,7 @@ impl TextBackend for DWriteText {
             }
         }
         self.byte_of.push(text.len() as u32);
-        let runs = unsafe {
+        let mut runs = unsafe {
             let Ok(layout) = self.factory.CreateTextLayout(&self.wide, &format, 1.0e6, 1.0e6) else { return };
             if style.family == FontFamily::Mono {
                 let range = DWRITE_TEXT_RANGE { startPosition: 0, length: self.wide.len() as u32 };
@@ -506,39 +540,37 @@ impl TextBackend for DWriteText {
             }
             std::mem::take(&mut *self.collector.runs.borrow_mut())
         };
-        let base_y = runs.first().map_or(0.0, |r| r.y);
-        for r in runs {
+        let base_y = runs.rows.first().map_or(0.0, |r| r.y);
+        for r in &runs.rows {
             let font = self.face_index(&r.face);
-            let mut first_char = vec![u32::MAX; r.ids.len()];
-            for (j, &g) in r.cluster_map.iter().enumerate().rev() {
-                if let Some(slot) = first_char.get_mut(g as usize) {
-                    *slot = j as u32;
-                }
-            }
+            let glyphs = &runs.glyphs[r.glyphs.clone()];
             let mut cluster = 0u32;
             let mut cluster_x = r.x;
             let mut pen = 0.0;
-            for (i, &first) in first_char.iter().enumerate() {
+            for (i, glyph) in glyphs.iter().enumerate() {
+                let first = glyph.first;
                 if first != u32::MAX {
                     cluster = first;
                 }
                 if i == 0 || first != u32::MAX {
                     cluster_x = if r.rtl {
-                        let len = 1 + first_char[i + 1..].iter().take_while(|&&n| n == u32::MAX).count();
-                        r.x - pen - r.advances[i..i + len].iter().sum::<f32>()
+                        let len = 1 + glyphs[i + 1..].iter().take_while(|g| g.first == u32::MAX).count();
+                        r.x - pen - glyphs[i..i + len].iter().map(|g| g.advance).sum::<f32>()
                     } else {
                         r.x + pen
                     };
                 }
-                let adv = r.advances[i];
-                let (ox, oy) = r.offsets[i];
+                let adv = glyph.advance;
+                let (ox, oy) = glyph.offset;
                 let x = if r.rtl { r.x - pen - adv - ox } else { r.x + pen + ox };
                 let utf16 = (r.text_pos + cluster) as usize;
                 let byte = self.byte_of.get(utf16).copied().unwrap_or(text.len() as u32);
-                out.glyphs.push(ShapedGlyph { font, id: r.ids[i], x, y: r.y - base_y - oy, cluster: byte, cluster_x });
+                out.glyphs.push(ShapedGlyph { font, id: glyph.id, x, y: r.y - base_y - oy, cluster: byte, cluster_x });
                 pen += adv;
             }
         }
+        runs.clear();
+        self.collector.runs.replace(runs);
     }
 
     fn rasterize(&mut self, key: GlyphKey, out: &mut GlyphBitmap) -> bool {

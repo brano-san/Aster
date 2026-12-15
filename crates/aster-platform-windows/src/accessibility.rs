@@ -111,11 +111,20 @@ impl Accessibility {
     }
 }
 
+type Previous<'a> = std::collections::HashMap<NodeId, &'a Node>;
+
+fn previous_index<'a>(old: &'a Tree, tree: &Tree) -> Option<Previous<'a>> {
+    let topology = |node: &Node| (node.id, node.parent, node.role);
+    if old.nodes.iter().map(topology).eq(tree.nodes.iter().map(topology)) { return None; }
+    Some(old.nodes.iter().rev().map(|node| (node.id, node)).collect())
+}
+
 struct State(Mutex<Snapshot>);
 
 struct Snapshot {
     hwnd: Option<isize>,
     tree: Arc<Tree>,
+    documents: std::collections::HashMap<NodeId, Arc<text::Document>>,
     events: Vec<(NodeId, UIA_EVENT_ID)>,
     last_announcement: Option<u64>,
     actions: VecDeque<PendingAction>,
@@ -161,6 +170,7 @@ impl State {
                 focus: None,
                 announcement: None,
             }),
+            documents: Default::default(),
             events: Vec::new(),
             last_announcement: None,
             actions: VecDeque::new(),
@@ -187,13 +197,8 @@ impl State {
                 events.push((id, event));
             }
         };
-        let topology = |node: &Node| (node.id, node.parent, node.role);
-        if !old
-            .nodes
-            .iter()
-            .map(topology)
-            .eq(tree.nodes.iter().map(topology))
-        {
+        let index = previous_index(&old, &tree);
+        if index.is_some() {
             push(ROOT, UIA_StructureChangedEventId);
         }
         if old.focus != tree.focus {
@@ -204,8 +209,11 @@ impl State {
         if let Some((_, id, _)) = tree.announcement.as_ref().filter(|a| Some(*a) != old.announcement.as_ref()) {
             push(*id, UIA_NotificationEventId);
         }
-        for node in &tree.nodes {
-            let previous = old.node(node.id);
+        for (position, node) in tree.nodes.iter().enumerate() {
+            let previous = match &index {
+                Some(index) => index.get(&node.id).copied(),
+                None => old.nodes.get(position),
+            };
             if node.selected
                 && is_selection_item(node.role)
                 && !previous.is_some_and(|old| old.selected)
@@ -224,6 +232,7 @@ impl State {
             }
         }
         let post = wake && !events.is_empty();
+        snapshot.documents.clear();
         snapshot.tree = Arc::new(tree);
         drop(snapshot);
         if post {
@@ -234,6 +243,7 @@ impl State {
     fn close(&self) {
         let mut snapshot = self.lock();
         snapshot.hwnd = None;
+        snapshot.documents.clear();
         snapshot.tree = Arc::new(Tree::default());
         snapshot.actions.clear();
         snapshot.events.clear();

@@ -50,30 +50,61 @@ pub fn current_directory(pid: u32) -> Option<String> {
 #[path = "../test/process.rs"]
 mod tests;
 
+#[derive(Default)]
+struct Family {
+    own: String,
+    children: Vec<(u32, String)>,
+}
+
 pub fn children(pid: u32) -> Vec<(u32, String)> {
+    families(&[pid]).remove(&pid).unwrap_or_default().children
+}
+
+pub fn foreground_children(pids: &[u32]) -> Vec<Option<(u32, String)>> {
+    let families = families(pids);
+    pids.iter().map(|pid| {
+        let children = &families.get(pid)?.children;
+        (children.len() == 1).then(|| children[0].clone())
+    }).collect()
+}
+
+fn families(pids: &[u32]) -> std::collections::HashMap<u32, Family> {
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-    let mut own = String::new();
-    let mut children = Vec::new();
+    let mut families: std::collections::HashMap<_, _> = pids.iter().map(|&pid| (pid, Family::default())).collect();
+    if families.is_empty() { return families; }
     unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return children };
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return families };
+        #[cfg(test)]
+        tests::SNAPSHOTS.with(|n| n.set(n.get() + 1));
         let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
         while more {
-            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if entry.th32ProcessID == pid {
-                own = name;
-            } else if entry.th32ParentProcessID == pid {
-                children.push((entry.th32ProcessID, name));
+            let pid = entry.th32ProcessID;
+            let parent = entry.th32ParentProcessID;
+            let own = families.contains_key(&pid);
+            if own || families.contains_key(&parent) {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                #[cfg(test)]
+                tests::DECODED.with(|n| n.set(n.get() + 1));
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if own { families.get_mut(&pid).unwrap().own = name.clone(); }
+                if parent != pid {
+                    if let Some(family) = families.get_mut(&parent) {
+                        family.children.push((pid, name));
+                    }
+                }
             }
             more = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = CloseHandle(snapshot);
     }
-    let born = created(pid);
-    children.retain(|(_, name)| !name.eq_ignore_ascii_case(&own) && !name.eq_ignore_ascii_case("conhost.exe") && !name.eq_ignore_ascii_case("OpenConsole.exe"));
-    children.retain(|&(id, _)| may_be_child(born, created(id)));
-    children
+    for (&pid, Family { own, children }) in &mut families {
+        if children.is_empty() { continue; }
+        let born = created(pid);
+        children.retain(|(_, name)| !name.eq_ignore_ascii_case(own) && !name.eq_ignore_ascii_case("conhost.exe") && !name.eq_ignore_ascii_case("OpenConsole.exe"));
+        children.retain(|&(id, _)| may_be_child(born, created(id)));
+    }
+    families
 }
 
 fn created(pid: u32) -> Option<u64> {

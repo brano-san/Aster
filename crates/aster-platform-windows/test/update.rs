@@ -54,3 +54,24 @@ fn downloads_limit_actual_bytes_and_duration_without_a_length_header() {
 fn elevated_launch_requires_a_process_handle() {
     assert!(wait_for_exit(Default::default()).is_err());
 }
+
+#[test]
+fn both_quote_modes_preserve_empty_unicode_and_backslash_runs() {
+    let mut args = vec![String::new(), "текст".into(), "🙂".into(), "plain".into()];
+    for n in 0..=16 {
+        let run = "\\".repeat(n);
+        args.extend([format!("prefix {run}"), format!("{run}\"tail"), format!("left{run}right")]);
+    }
+    assert_eq!(split(&command_line(&args)), args);
+    let joined = crate::conpty::command_line("aster", &args);
+    assert_eq!(split(joined.strip_prefix("aster ").unwrap()), args);
+    assert_eq!(command_line(&["plain".to_owned(), "two words".to_owned()]), r#""plain" "two words""#);
+}
+
+#[test]
+fn launch_with_one_hundred_quoted_arguments_fits_initial_capacity() {
+    let args: Vec<_> = (0..100).map(|i| format!("test argument {i}")).collect();
+    let joined = crate::conpty::command_line("aster", &args);
+    assert_eq!(joined.capacity(), joined.len() + 3);
+    assert_eq!(joined, format!("aster {}", command_line(&args)));
+}

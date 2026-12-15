@@ -58,3 +58,23 @@ fn a_spawned_process_is_listed_as_a_child_created_after_its_parent() {
     assert!(listed);
     assert_eq!(order, Some(true));
 }
+
+thread_local! {
+    pub static SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn foreground_batch_counts_snapshots_and_filters_before_decoding() {
+    use aster_platform::Platform;
+    for tabs in [1, 32, 40, 100] {
+        SNAPSHOTS.set(0);
+        DECODED.set(0);
+        let pids: Vec<u32> = (0..tabs).map(|i| u32::MAX - i).collect();
+        let results = crate::Windows::foreground_children(&pids);
+        eprintln!("foreground tabs={tabs} snapshots={} names={}", SNAPSHOTS.get(), DECODED.get());
+        assert_eq!(results, vec![None; tabs as usize]);
+        assert_eq!(SNAPSHOTS.get(), 1);
+        assert_eq!(DECODED.get(), 0);
+    }
+}

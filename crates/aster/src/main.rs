@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod archive_reveal;
 mod background;
 mod file_viewer;
 mod file_finder;
@@ -11,12 +12,15 @@ mod project_commands;
 mod config_file;
 mod config_watch;
 mod desktop;
+mod extension_actions;
 mod extension_package;
 mod extension_process;
 mod extension_grants;
 mod https_sync;
 mod extension_output;
+mod diagnostics;
 mod doctor;
+mod foreground_probe;
 mod git_info;
 mod executable_names;
 mod containers;
@@ -29,18 +33,24 @@ mod scheme_files;
 mod extensions;
 mod handler;
 mod log;
+mod login_writer;
 mod local_spawn;
 mod net;
 mod output_path;
 mod paste_image;
 mod terminal_import;
+mod transfer_order;
 mod pty_host;
 mod quake;
 mod remote;
+mod render_state;
+mod search_queue;
 mod secrets;
 mod serial;
 mod session;
 mod session_log;
+mod session_store;
+mod session_writer;
 mod session_output;
 mod shell_integration;
 mod ssh_profiles;
@@ -50,12 +60,17 @@ mod update;
 mod update_files;
 mod update_metadata;
 mod url_scheme;
+mod worker;
 mod zmodem;
 
 use aster_core::config::{Config, SchemeMode};
 use aster_platform::{Placement, Platform, Waker, WindowOptions, WindowSystem};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+#[cfg(windows)]
+use aster_platform_windows::Windows as Native;
+#[cfg(target_os = "linux")]
+use aster_platform_linux::Linux as Native;
 
 fn choose_config_dir(executable: Option<&Path>, fallback: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
     executable.and_then(Path::parent).map(|dir| dir.join("data")).filter(|dir| dir.is_dir()).or_else(fallback)
@@ -125,18 +140,22 @@ fn background_mode(config: &Config) -> bool {
     config.appearance.tray || config.appearance.dock != aster_core::config::Dock::Off
 }
 
-fn forward_request(request: &cli::Request, print_id: bool, query: impl FnOnce(&str) -> std::io::Result<String> + Send + 'static, print: impl FnOnce(&str)) -> bool {
+fn forward_request(request: &cli::Request, print_id: bool, query: impl FnOnce(&str) -> std::io::Result<String> + Send + 'static, print: impl FnOnce(&str)) -> std::io::Result<bool> {
     let deadline = cli::now_ms().saturating_add(2000);
     let launch = cli::Query::Forward { request: request.clone(), print_id, deadline };
-    let Ok(message) = serde_json::to_string(&launch) else { return false };
+    let Ok(message) = serde_json::to_string(&launch) else { return Ok(false) };
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = std::thread::Builder::new().name("aster-forward".into()).spawn(move || {
         let _ = tx.send(query(&message));
     });
-    if worker.is_err() { return false; }
-    let Ok(Ok(result)) = rx.recv_timeout(std::time::Duration::from_millis(2500)) else { return false };
+    if worker.is_err() { return Ok(false); }
+    let result = match rx.recv_timeout(std::time::Duration::from_millis(2500)) {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) if error.get_ref().is_some_and(|e| e.is::<aster_platform::instance::Rejected>()) => return Err(error),
+        _ => return Ok(false),
+    };
     if print_id && !result.is_empty() { print(&result); }
-    true
+    Ok(true)
 }
 
 fn run<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<(), aster_platform::PlatformError> {
@@ -148,7 +167,8 @@ fn run<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<(), ast
         }).is_some_and(|config| config.appearance.software_rendering);
         aster_platform_linux::prepare_graphics(software);
     }
-    let log = log::open(log_path::<P>().as_deref());
+    let (log, _diagnostics) = diagnostics::start(log_path::<P>())
+        .map_err(|error| aster_platform::PlatformError::new(0, format!("diagnostic worker: {error}")))?;
     tracing_subscriber::fmt().with_ansi(false).with_writer(move || log.clone()).with_max_level(tracing::Level::INFO).init();
     tracing::info!("Aster {} on {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
     let system_language = P::ui_language();
@@ -162,11 +182,20 @@ fn run<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<(), ast
     let (query_tx, query_rx) = std::sync::mpsc::channel();
     let listen = || {
         let wake = wake.clone();
-        P::instance_queries(std::sync::Arc::new(move || wake.wake()), query_tx.clone())
+        P::instance_queries(std::sync::Arc::new(move || wake.wake()), aster_platform::instance::QuerySink { sender: query_tx.clone(), is_launch: cli::pending_launch })
     };
     let mut requests = if alone { None } else { listen() };
     if !alone && !delegated && requests.is_none() {
-        if forward_request(&request, print_id, P::instance_query, say) { return Ok(()); }
+        match forward_request(&request, print_id, P::instance_query, say) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                #[cfg(windows)]
+                aster_platform_windows::attach_console();
+                write_cli(std::io::stderr().lock(), &error.to_string());
+                return Err(aster_platform::PlatformError::new(0, error.to_string()));
+            }
+        }
         requests = listen();
     }
     let wake = waker.clone();

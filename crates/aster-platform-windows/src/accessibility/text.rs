@@ -11,8 +11,12 @@ pub(super) struct Provider(pub(super) ElementHandle);
 
 impl Provider_Impl {
     fn document(&self) -> Result<Arc<Document>> {
-        let (_, tree) = self.0.snapshot()?;
-        Document::new(self.0.id, tree)
+        let mut snapshot = self.0.state.lock();
+        snapshot.hwnd.ok_or_else(unavailable)?;
+        if let Some(doc) = snapshot.documents.get(&self.0.id) { return Ok(doc.clone()); }
+        let doc = Document::new(self.0.id, snapshot.tree.clone())?;
+        snapshot.documents.insert(self.0.id, doc.clone());
+        Ok(doc)
     }
 }
 
@@ -46,11 +50,11 @@ impl ITextProvider_Impl for Provider_Impl {
     }
 
     fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
-        let (hwnd, tree) = self.0.snapshot()?;
+        let (hwnd, _) = self.0.snapshot()?;
         let origin = origin(hwnd)?;
         let x = (point.x - f64::from(origin.x)) as f32;
         let y = (point.y - f64::from(origin.y)) as f32;
-        let document = Document::new(self.0.id, tree)?;
+        let document = self.document()?;
         let offset = document.offset_at(x, y);
         Ok(TextRange::create(self.0.clone(), document, offset..offset))
     }
@@ -94,25 +98,43 @@ impl ITextProvider2_Impl for Provider_Impl {
     }
 }
 
-struct Document {
+const STRIDE: usize = 64;
+
+pub(super) struct Index {
+    len: usize,
+    pub(super) bytes: Box<[usize]>,
+}
+
+impl Index {
+    fn new(text: &str) -> Self {
+        if text.is_ascii() { return Self { len: text.len(), bytes: Box::default() }; }
+        let mut bytes = Vec::new();
+        let mut len = 0usize;
+        for (byte, _) in text.char_indices() {
+            if len.is_multiple_of(STRIDE) { bytes.push(byte); }
+            len += 1;
+        }
+        Self { len, bytes: bytes.into_boxed_slice() }
+    }
+
+    fn byte(&self, text: &str, position: usize) -> usize {
+        if self.bytes.is_empty() { return position; }
+        if position == self.len { return text.len(); }
+        let base = self.bytes[position / STRIDE];
+        base + text[base..].char_indices().nth(position % STRIDE).expect("document position").0
+    }
+}
+
+pub(super) struct Document {
     id: NodeId,
     tree: Arc<Tree>,
-    bytes: Vec<usize>,
+    index: std::sync::OnceLock<Index>,
 }
 
 impl Document {
     fn new(id: NodeId, tree: Arc<Tree>) -> Result<Arc<Self>> {
-        let text = tree
-            .node(id)
-            .and_then(|node| node.text.as_ref())
-            .ok_or_else(unavailable)?;
-        let bytes = text
-            .value
-            .char_indices()
-            .map(|(byte, _)| byte)
-            .chain([text.value.len()])
-            .collect();
-        Ok(Arc::new(Self { id, tree, bytes }))
+        tree.node(id).and_then(|node| node.text.as_ref()).ok_or_else(unavailable)?;
+        Ok(Arc::new(Self { id, tree, index: std::sync::OnceLock::new() }))
     }
 
     fn text(&self) -> &Text {
@@ -135,11 +157,17 @@ impl Document {
     }
 
     fn len(&self) -> usize {
-        self.bytes.len() - 1
+        self.index().len
+    }
+
+    pub(super) fn index(&self) -> &Index {
+        self.index.get_or_init(|| Index::new(&self.text().value))
     }
 
     fn content(&self, span: Range<usize>) -> &str {
-        &self.text().value[self.bytes[span.start]..self.bytes[span.end]]
+        let text = &self.text().value;
+        let index = self.index();
+        &text[index.byte(text, span.start)..index.byte(text, span.end)]
     }
 
     fn line_end(&self, line: &TextLine) -> usize {
@@ -187,10 +215,10 @@ impl Document {
         nearest
     }
 
-    fn boundaries(&self, unit: TextUnit) -> Result<Vec<usize>> {
+    pub(super) fn boundaries(&self, unit: TextUnit) -> Result<Boundaries> {
         let text = self.text();
         let mut offsets = match unit {
-            TextUnit_Character => (0..=self.len()).collect(),
+            TextUnit_Character => return Ok(Boundaries::Characters(self.len())),
             TextUnit_Format | TextUnit_Word => {
                 let mut previous = ' ';
                 text.value
@@ -223,7 +251,7 @@ impl Document {
         offsets.push(self.len());
         offsets.sort_unstable();
         offsets.dedup();
-        Ok(offsets)
+        Ok(Boundaries::Offsets(offsets))
     }
 }
 
@@ -304,21 +332,48 @@ fn set_endpoint(
     Ok(())
 }
 
-fn move_endpoint(boundaries: &[usize], position: usize, count: i32) -> (usize, i32) {
+pub(super) enum Boundaries {
+    Characters(usize),
+    Offsets(Vec<usize>),
+}
+
+impl Boundaries {
+    fn last(&self) -> usize {
+        match self {
+            Self::Characters(len) => *len,
+            Self::Offsets(points) => points.len() - 1,
+        }
+    }
+
+    fn at(&self, index: usize) -> usize {
+        match self {
+            Self::Characters(len) => index.min(*len),
+            Self::Offsets(points) => points[index.min(points.len() - 1)],
+        }
+    }
+
+    fn before(&self, position: usize) -> usize {
+        match self {
+            Self::Characters(len) => position.min(*len),
+            Self::Offsets(points) => points.partition_point(|&offset| offset <= position).saturating_sub(1),
+        }
+    }
+
+    fn after(&self, position: usize) -> usize {
+        match self {
+            Self::Characters(len) => position.min(*len),
+            Self::Offsets(points) => points.partition_point(|&offset| offset < position),
+        }
+    }
+}
+
+fn move_endpoint(boundaries: &Boundaries, position: usize, count: i32) -> (usize, i32) {
     if count == 0 {
         return (position, 0);
     }
-    let base = if count > 0 {
-        boundaries
-            .partition_point(|offset| *offset <= position)
-            .saturating_sub(1)
-    } else {
-        boundaries.partition_point(|offset| *offset < position)
-    };
-    let target = base
-        .saturating_add_signed(count as isize)
-        .min(boundaries.len() - 1);
-    (boundaries[target], (target as i64 - base as i64) as i32)
+    let base = if count > 0 { boundaries.before(position) } else { boundaries.after(position) };
+    let target = base.saturating_add_signed(count as isize).min(boundaries.last());
+    (boundaries.at(target), (target as i64 - base as i64) as i32)
 }
 
 impl ITextRangeProvider_Impl for TextRange_Impl {
@@ -350,15 +405,8 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         self.element.snapshot()?;
         let boundaries = self.document.boundaries(unit)?;
         let mut span = self.span();
-        let first = boundaries
-            .partition_point(|offset| *offset <= span.start)
-            .saturating_sub(1)
-            .min(boundaries.len().saturating_sub(2));
-        *span = boundaries[first]
-            ..boundaries
-                .get(first + 1)
-                .copied()
-                .unwrap_or(boundaries[first]);
+        let first = boundaries.before(span.start).min(boundaries.last().saturating_sub(1));
+        *span = boundaries.at(first)..boundaries.at(first + 1);
         Ok(())
     }
 
@@ -469,26 +517,17 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
     fn Move(&self, unit: TextUnit, count: i32) -> Result<i32> {
         self.element.snapshot()?;
         let mut span = self.span();
-        let mut boundaries = self.document.boundaries(unit)?;
+        let boundaries = self.document.boundaries(unit)?;
         if span.is_empty() {
             let (next, moved) = move_endpoint(&boundaries, span.start, count);
             *span = next..next;
             return Ok(moved);
         }
-        let Some(end) = boundaries.pop() else {
-            return Ok(0);
-        };
-        if boundaries.is_empty() {
-            return Ok(0);
-        }
-        let start = boundaries
-            .partition_point(|offset| *offset <= span.start)
-            .saturating_sub(1);
-        let next = start
-            .saturating_add_signed(count as isize)
-            .min(boundaries.len() - 1);
+        let Some(last) = boundaries.last().checked_sub(1) else { return Ok(0) };
+        let start = boundaries.before(span.start).min(last);
+        let next = start.saturating_add_signed(count as isize).min(last);
         if next != start {
-            *span = boundaries[next]..boundaries.get(next + 1).copied().unwrap_or(end);
+            *span = boundaries.at(next)..boundaries.at(next + 1);
         }
         Ok((next as i64 - start as i64) as i32)
     }

@@ -343,14 +343,14 @@ fn a_reused_outcome_matches_a_fresh_one_for_every_chunk() {
     let mut out = Outcome::default();
     for chunk in &chunks {
         let expected = fresh.input(chunk);
-        reused.input_into(chunk, &mut out);
+        if let Some(plain) = reused.input_into(chunk, &mut out) { out.passthrough(plain); }
         assert_eq!(out, expected);
         out.clear();
         assert_eq!(out, Outcome::default());
     }
     let cancel = reused.cancel();
     assert_eq!(cancel, fresh.cancel());
-    reused.input_into(b"$ ", &mut out);
+    if let Some(plain) = reused.input_into(b"$ ", &mut out) { out.passthrough(plain); }
     assert_eq!((out.terminal.as_slice(), out.raw.clone(), out.note), (b"$ ".as_slice(), 0..2, None));
 }
 
@@ -397,5 +397,172 @@ fn truncated_upload_returns_to_shell_without_another_packet() {
     assert_eq!(status.note, Some(Note::Ended));
     assert!(!t.active());
     assert_eq!(t.input(b"prompt").terminal, b"prompt");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn transfer_detects_split_initial_headers() {
+    for header in [start(), hex_header(Header::new(ZRINIT, [0; 4]))] {
+        let expected = Transfer::new(PathBuf::new()).input(&header);
+        assert!(expected.note.is_some());
+        for at in 1..=5 {
+            let mut t = Transfer::new(PathBuf::new());
+            let first = t.input(&[b"before".as_slice(), &header[..at]].concat());
+            assert_eq!(first.terminal, b"before");
+            assert_eq!(first.raw, 0..6);
+            assert!(t.input(&[]).terminal.is_empty());
+            assert_eq!(t.input(&header[at..]), expected);
+            assert!(!t.prefix_pending());
+        }
+        let mut t = Transfer::new(PathBuf::new());
+        for byte in &header[..5] { assert!(t.input(&[*byte]).terminal.is_empty()); }
+        assert_eq!(t.input(&header[5..6]), expected);
+        for byte in &header[6..] { assert!(t.input(&[*byte]).terminal.is_empty()); }
+        let (Mode::Asking { waiting } | Mode::Offered { waiting }) = t.mode else { panic!() };
+        assert_eq!(waiting, header);
+        let mut t = Transfer::new(PathBuf::new());
+        assert!(t.input(b"*").terminal.is_empty());
+        let overlap = t.input(&header);
+        assert_eq!(overlap.note, expected.note);
+        assert_eq!(&overlap.terminal[overlap.raw], b"*");
+    }
+}
+
+#[test]
+fn partial_headers_fall_back_exactly_once_on_mismatch_timeout_and_eof() {
+    let mut t = Transfer::new(PathBuf::new());
+    assert_eq!(t.input(b"abc**\x18").terminal, b"abc");
+    let plain = t.input(b"Xpayload*");
+    assert_eq!(plain.terminal, b"**\x18Xpayload");
+    assert_eq!(plain.raw, 0..plain.terminal.len());
+    let deadline = t.receive_deadline().unwrap();
+    assert!(t.expire(deadline - Duration::from_millis(1)).is_none());
+    let star = t.expire(deadline).unwrap();
+    assert_eq!(star.terminal, b"*");
+    assert_eq!(star.raw, 0..1);
+    assert!(star.note.is_none() && t.expire(deadline).is_none());
+    assert!(t.input(PREFIX).terminal.is_empty());
+    let mut last = Outcome::default();
+    t.flush_prefix(&mut last);
+    t.flush_prefix(&mut last);
+    assert_eq!(last.terminal, PREFIX);
+    assert_eq!(last.raw, 0..PREFIX.len());
+}
+
+#[test]
+fn silent_receiver_releases_upload_batch_and_sleep_guard() {
+    use aster_core::app::{App, PaneTransfer};
+    use aster_zmodem::frame::ZRPOS;
+    let mut app = App::new(Default::default(), Vec::new(), true, None, std::sync::Arc::new(|| {}));
+    for responses in 0..=2 {
+        let mut t = Transfer::new(PathBuf::new());
+        let hello = hex_header(Header::new(ZRINIT, [0; 4]));
+        t.input(&hello);
+        let mut paths = vec![PathBuf::from("Cargo.toml")];
+        if responses == 0 { paths.push(PathBuf::from("Cargo.toml")); }
+        assert_eq!(t.send_files(&paths).note, Some(Note::Running));
+        app.transfer_offered(1, PaneTransfer::Running);
+        assert!(app.needs_awake());
+        let mut now = Instant::now();
+        for index in 0..=responses {
+            if index != 0 {
+                let reply = if index == 1 { hex_header(Header::at(ZRPOS, 0)) } else { hello.clone() };
+                t.input(&reply);
+            }
+            let mut out = Outcome::default();
+            assert!(t.poll(&mut out).is_some());
+            while t.poll(&mut out).is_some() {}
+            assert!(t.waiting_for_receiver());
+            now += RECEIVE_IDLE * 2;
+            assert!(t.expire(now).is_none());
+            t.control_written(now);
+            assert!(t.expire(now + RECEIVE_IDLE - Duration::from_millis(1)).is_none());
+        }
+        let ended = t.expire(now + RECEIVE_IDLE).unwrap();
+        assert_eq!(ended.note, Some(Note::Ended));
+        assert!(ended.write[0].starts_with(&[0x18; 5]));
+        assert!(!t.active());
+        app.transfer_offered(1, PaneTransfer::None);
+        assert!(!app.needs_awake());
+        assert_eq!(t.input(b"prompt").terminal, b"prompt");
+    }
+}
+
+#[test]
+fn plain_reads_reuse_the_source_slice_after_transfer_detection() {
+    for chunk in [512, 8192, 65536] {
+        let mut transfer = Transfer::new(PathBuf::new());
+        let mut out = Outcome::default();
+        let mut data = vec![b'x'; chunk];
+        for i in (0..chunk).step_by(101) { data[i] = b'*'; }
+        let mut copied = 0;
+        for _ in 0..(64 << 20) / chunk {
+            let plain = transfer.input_into(&data, &mut out).unwrap();
+            assert!(std::ptr::eq(plain, data.as_slice()));
+            copied += out.terminal.len();
+            out.clear();
+        }
+        eprintln!("passthrough chunk={chunk} copied={copied} capacity={}", out.terminal.capacity());
+        assert_eq!(copied, 0);
+        assert_eq!(out.terminal.capacity(), 0);
+    }
+}
+
+thread_local! {
+    pub static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default)]
+struct CountWrites {
+    writes: usize,
+    bytes: usize,
+    fail: bool,
+}
+
+impl Write for CountWrites {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.fail { return Err(std::io::ErrorKind::WriteZero.into()); }
+        self.writes += 1;
+        self.bytes += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+#[test]
+fn transfer_file_operations_are_batched_without_changing_packets() {
+    let dir = temp_dir("operations");
+    let path = dir.join("input");
+    let bytes = 64 * 1024 * 1024;
+    std::fs::File::create(&path).unwrap().set_len(bytes).unwrap();
+    let mut file = open(&path).unwrap();
+    let mut counts = CountWrites::default();
+    let mut writer = receive_file(&mut counts);
+    let mut packet = [1u8; 1024];
+    READS.set(0);
+    for offset in (0..bytes).step_by(1024) {
+        assert_eq!(file.source.read_at(offset, &mut packet), 1024);
+        assert_eq!(packet, [0; 1024]);
+        writer.write_all(&packet).unwrap();
+    }
+    finish_file(writer).unwrap();
+    assert_eq!(counts.bytes, bytes as usize);
+    assert_eq!(counts.writes, 1024);
+    assert_eq!(READS.get(), 1025);
+    eprintln!("transfer bytes={bytes} reads={} writes={}", READS.get(), counts.writes);
+    let mut failing = receive_file(CountWrites { fail: true, ..Default::default() });
+    failing.write_all(&packet).unwrap();
+    assert_eq!(finish_file(failing).unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+    drop(file);
+    std::fs::write(&path, (0..67595).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+    let mut file = open(&path).unwrap();
+    for offset in [0, 1024, 908, 0, 65536, 66560, 67584, 67595] {
+        let n = file.source.read_at(offset, &mut packet);
+        assert_eq!(n, (67595 - offset).min(1024) as usize);
+        for (i, &byte) in packet[..n].iter().enumerate() { assert_eq!(byte, ((offset + i as u64) % 251) as u8); }
+    }
+    assert_eq!(file.source.read_at(42, &mut []), 0);
+    drop(file);
     std::fs::remove_dir_all(dir).unwrap();
 }

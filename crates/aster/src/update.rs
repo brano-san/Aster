@@ -1,5 +1,5 @@
 use aster_core::update::{base64_decode, error_cancelled, error_missing, error_off, error_signature, is_local, local_path, percent, Release, UpdateEvent, UpdateRequest, CURRENT, MANIFEST_URL, PLATFORM};
-use aster_platform::{Platform, PlatformError};
+use aster_platform::{Platform, PlatformError, WindowId};
 use crate::update_metadata::{authenticate, MAX_ARCHIVE, MAX_DESCRIPTION};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -31,7 +31,7 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub enum Reply {
     Ui(UpdateEvent),
-    Restart,
+    Restart(PathBuf),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -163,7 +163,7 @@ pub fn install_into(release: &Release, exe: &Path, public_key: &str, download: &
 
 pub fn install_elevated(archive: &Path, signature: &str, public_key: &str, exe: &Path, delete_at_reboot: &mut dyn FnMut(&Path)) -> Result<(), String> {
     let signature = authenticate(signature, public_key, None)?;
-    let bytes = read_local(archive, &mut |n, _| n <= MAX_ARCHIVE)?;
+    let bytes = read_local(archive, MAX_ARCHIVE, &mut |_, _| true).map_err(download_error)?;
     verify(&bytes, &signature, public_key)?;
     unpack(&bytes, exe)?;
     let Ok(_lock) = Installation::begin(exe.parent().unwrap_or(Path::new("."))) else { return Ok(()) };
@@ -208,40 +208,53 @@ fn elevated<P: Platform>(archive: &[u8], signature: &str) -> Result<bool, String
     }
 }
 
-pub fn read_local(path: &Path, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<Vec<u8>, String> {
+fn local_into(path: &Path, body: &mut aster_platform::http::Body, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError> {
     use std::io::Read;
-    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let failed = |e| PlatformError::new(-1, format!("{}: {e}", path.display()));
+    let mut file = fs::File::open(path).map_err(failed)?;
     let total = file.metadata().ok().map(|m| m.len());
-    let mut out = Vec::new();
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        let n = file.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
-        if n == 0 {
-            return Ok(out);
+    body.receive(progress, |out, report| {
+        let mut download = aster_platform::http::Download::begin(out, report, total)?;
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let n = file.read(&mut buf).map_err(failed)?;
+            if n == 0 { return download.finish(total); }
+            download.chunk(&buf[..n], total)?;
         }
-        out.extend_from_slice(&buf[..n]);
-        if !progress(out.len() as u64, total) {
-            return Err(error_cancelled());
-        }
-    }
+    })
 }
 
-fn fetch<P: Platform>(url: &str, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<Vec<u8>, String> {
-    if let Some(path) = local_path(url) {
-        return read_local(Path::new(path), progress);
+fn read_local(path: &Path, limit: u64, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<Vec<u8>, PlatformError> {
+    let mut body = aster_platform::http::Body::new(limit);
+    local_into(path, &mut body, progress)?;
+    Ok(body.into_bytes())
+}
+
+fn fetch<P: Platform>(url: &str, limit: u64, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<Vec<u8>, PlatformError> {
+    if let Some(path) = local_path(url) { return read_local(Path::new(path), limit, progress); }
+    let mut body = aster_platform::http::Body::new(limit);
+    body.receive(progress, |out, report| P::download(url, out, report))?;
+    Ok(body.into_bytes())
+}
+
+fn download_error(error: PlatformError) -> String {
+    if error.code == aster_platform::http::CANCELLED { error_cancelled() } else { error.localized() }
+}
+
+fn manifest_result(result: Result<Vec<u8>, PlatformError>) -> Result<Option<Vec<u8>>, String> {
+    match result {
+        Err(error) if error.code == 404 => Ok(None),
+        other => other.map(Some).map_err(download_error),
     }
-    let mut out = Vec::new();
-    P::download(url, &mut out, progress).map_err(|e: PlatformError| e.localized())?;
-    Ok(out)
 }
 
 fn check<P: Platform>() -> Result<Option<Release>, String> {
     let (manifest, local) = match std::env::var_os(LOCAL_MANIFEST) {
-        Some(path) => (read_local(Path::new(&path), &mut |n, _| n <= MAX_DESCRIPTION)?, true),
+        Some(path) => (read_local(Path::new(&path), MAX_DESCRIPTION, &mut |_, _| true).map_err(download_error)?, true),
         None if !network_allowed() => return Err(error_off()),
-        None => match fetch::<P>(MANIFEST_URL, &mut |n, _| n <= MAX_DESCRIPTION) {
-            Err(e) if e.contains("404") => return Ok(None),
-            fetched => (fetched?, false),
+        None => match manifest_result(fetch::<P>(MANIFEST_URL, MAX_DESCRIPTION, &mut |_, _| true))? {
+            None => return Ok(None),
+            Some(bytes) => (bytes, false),
         },
     };
     decide(&manifest, PLATFORM, CURRENT, local)
@@ -252,14 +265,21 @@ pub fn running_exe() -> Result<PathBuf, String> {
     Ok(fs::canonicalize(&exe).unwrap_or(exe))
 }
 
-type Job = (UpdateRequest, Arc<AtomicBool>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Target {
+    owner: WindowId,
+    job: u64,
+}
 
-fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Reply>, wake: Wake) {
-    let send = |r: Reply| {
-        let _ = tx.send(r);
-        wake();
-    };
-    for (job, cancel) in jobs {
+type Job = (Target, UpdateRequest, Arc<AtomicBool>);
+type Response = (Target, Reply);
+
+fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Response>, wake: Wake) {
+    for (target, job, cancel) in jobs {
+        let send = |r: Reply| {
+            let _ = tx.send((target, r));
+            wake();
+        };
         let release = match job {
             UpdateRequest::Install(release) => release,
             UpdateRequest::Check { manual } => {
@@ -277,15 +297,15 @@ fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Reply>, wake: Wake) {
             if !is_local(url) && !network_allowed() {
                 return Err(error_off());
             }
-            fetch::<P>(url, &mut |received, total| {
+            fetch::<P>(url, MAX_ARCHIVE, &mut |received, total| {
                 let step = percent(received, total).map_or(received >> 20, u64::from);
                 if shown != Some(step) {
                     shown = Some(step);
                     send(Reply::Ui(UpdateEvent::Progress { received, total }));
                 }
-                received <= MAX_ARCHIVE && !cancel.load(Ordering::Acquire)
+                !cancel.load(Ordering::Acquire)
             })
-            .map_err(|e| if cancel.load(Ordering::Acquire) { error_cancelled() } else { e })
+            .map_err(|e| if cancel.load(Ordering::Acquire) { error_cancelled() } else { download_error(e) })
         };
         let result = match running_exe() {
             Ok(exe) => {
@@ -304,8 +324,7 @@ fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Reply>, wake: Wake) {
                     tracing::warn!("could not refresh Windows installation registration: {error}");
                 }
                 tracing::info!("installed Aster {} into {}, restarting", release.version, exe.display());
-                schedule_relaunch(exe);
-                send(Reply::Restart);
+                send(Reply::Restart(exe));
             }
             Err(Failure::ReadOnly(dir)) => send(Reply::Ui(UpdateEvent::ReadOnly(dir))),
             Err(Failure::Failed(e)) => {
@@ -318,26 +337,51 @@ fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Reply>, wake: Wake) {
 
 pub struct UpdateWorker {
     jobs: Sender<Job>,
-    pub events: Receiver<Reply>,
-    cancel: Arc<AtomicBool>,
+    events: Receiver<Response>,
+    next: u64,
+    installs: std::collections::HashMap<WindowId, (u64, Arc<AtomicBool>)>,
 }
 
 impl UpdateWorker {
+    fn new(jobs: Sender<Job>, events: Receiver<Response>) -> Self {
+        Self { jobs, events, next: 0, installs: Default::default() }
+    }
+
     pub fn start<P: Platform>(wake: Wake) -> io::Result<Self> {
         let (jobs, rx) = unbounded();
         let (tx, events) = unbounded();
-        let cancel = Arc::new(AtomicBool::new(false));
         std::thread::Builder::new().name("aster-update".into()).spawn(move || run::<P>(rx, tx, wake))?;
-        Ok(Self { jobs, events, cancel })
+        Ok(Self::new(jobs, events))
     }
 
-    pub fn submit(&mut self, req: UpdateRequest) {
-        if req == UpdateRequest::Cancel {
-            self.cancel.store(true, Ordering::Release);
-            return;
+    pub fn submit(&mut self, owner: WindowId, request: UpdateRequest) -> bool {
+        if request == UpdateRequest::Cancel {
+            if let Some((_, cancel)) = self.installs.get(&owner) {
+                cancel.store(true, Ordering::Release);
+            }
+            return true;
         }
-        if matches!(req, UpdateRequest::Install(_)) { self.cancel = Arc::new(AtomicBool::new(false)); }
-        let _ = self.jobs.send((req, self.cancel.clone()));
+        let target = Target { owner, job: self.next };
+        self.next += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let install = matches!(request, UpdateRequest::Install(_));
+        if self.jobs.send((target, request, cancel.clone())).is_err() { return false; }
+        if install { self.installs.insert(owner, (target.job, cancel)); }
+        true
+    }
+
+    pub fn receive(&mut self) -> Option<(WindowId, Reply)> {
+        while let Ok((target, reply)) = self.events.try_recv() {
+            if !matches!(reply, Reply::Ui(UpdateEvent::Checked { .. })) {
+                let current = self.installs.get(&target.owner).is_some_and(|(id, _)| *id == target.job);
+                if !current && !matches!(reply, Reply::Restart(_)) { continue; }
+                if current && !matches!(reply, Reply::Ui(UpdateEvent::Progress { .. } | UpdateEvent::Installing)) {
+                    self.installs.remove(&target.owner);
+                }
+            }
+            return Some((target.owner, reply));
+        }
+        None
     }
 }
 

@@ -376,14 +376,8 @@ impl D3dRenderer {
     }
 
     unsafe fn capture(&self, path: &std::path::Path) -> Result<(), PlatformError> {
-        static EXIT: std::sync::Once = std::sync::Once::new();
-        EXIT.call_once(|| {
-            let ms = std::env::var("ASTER_CAPTURE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
-                std::process::exit(0);
-            });
-        });
+        use aster_platform::capture::{Capture, Frame};
+        static CAPTURE: std::sync::OnceLock<Capture> = std::sync::OnceLock::new();
         let back = self.scene.as_ref().unwrap();
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         back.GetDesc(&mut desc);
@@ -398,15 +392,24 @@ impl D3dRenderer {
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         self.dev.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).map_err(err)?;
         let (w, h) = (desc.Width as usize, desc.Height as usize);
-        let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+        let mut raw = Vec::with_capacity(w * h * 4);
         for y in 0..h {
             let row = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), w * 4);
-            raw.push(0);
-            raw.extend(row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
+            raw.extend_from_slice(row);
         }
         self.dev.ctx.Unmap(&staging, 0);
-        let tmp = path.with_extension("tmp");
-        let _ = std::fs::write(&tmp, png(w as u32, h as u32, &raw)).and_then(|_| std::fs::rename(&tmp, path));
+        if let Some(capture) = CAPTURE.get() {
+            capture.submit(desc.Width, desc.Height, raw);
+        } else {
+            let first = Frame { width: desc.Width, height: desc.Height, pixels: raw };
+            let path = path.to_owned();
+            CAPTURE.get_or_init(|| Capture::start(Some(first), move |frame| {
+                publish_capture(&path, frame).inspect_err(|error| tracing::error!("capture write failed: {error}")).is_ok()
+            }, |ok| std::process::exit(i32::from(!ok))).unwrap_or_else(|error| {
+                tracing::error!("capture unavailable: {error}");
+                std::process::exit(1)
+            }));
+        }
         Ok(())
     }
 }
@@ -420,12 +423,27 @@ pub fn hidden() -> bool {
     capture_path().is_some() || std::env::var_os("ASTER_HIDDEN").is_some()
 }
 
+fn publish_capture(path: &std::path::Path, frame: aster_platform::capture::Frame) -> std::io::Result<()> {
+    let aster_platform::capture::Frame { width, height, pixels } = frame;
+    let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
+    for row in pixels.chunks_exact((width as usize * 4).max(1)) {
+        raw.push(0);
+        raw.extend(row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
+    }
+    aster_platform::atomic_file::write::<crate::Windows>(path, &png(width, height, &raw))
+}
+
 fn png(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
     aster_platform::capture::rgb_rows(w, h, raw, crc32fast::hash)
 }
 
+fn release_frame(ctx: &ID3D11DeviceContext) {
+    unsafe { ctx.ClearState(); }
+}
+
 impl Drop for D3dRenderer {
     fn drop(&mut self) {
+        release_frame(&self.dev.ctx);
         if self.sync.waitable.get() == self.waitable.0 {
             self.sync.waitable.set(HANDLE::default());
             self.sync.waited.set(false);

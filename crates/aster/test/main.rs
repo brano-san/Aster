@@ -45,13 +45,13 @@ pub(super) fn say(_: &str) {
 #[test]
 fn launch_queries_require_a_reply_and_print_requested_ids() {
     let request = cli::Request { cwd: Some("work".into()), command: cli::Command::Profile { name: "Build".into() } };
-    assert!(forward_request(&request, false, |_| Ok(String::new()), say));
-    assert!(!forward_request(&request, true, |_| Err(std::io::ErrorKind::NotFound.into()), say));
+    assert!(forward_request(&request, false, |_| Ok(String::new()), say).unwrap());
+    assert!(!forward_request(&request, true, |_| Err(std::io::ErrorKind::NotFound.into()), say).unwrap());
     let mut printed = String::new();
     assert!(forward_request(&request, true, |text| {
         assert!(matches!(serde_json::from_str(text), Ok(cli::Query::Forward { print_id: true, .. })));
         Ok("2:17".into())
-    }, |id| printed.push_str(id)));
+    }, |id| printed.push_str(id)).unwrap());
     assert_eq!(printed, "2:17");
 }
 
@@ -87,7 +87,7 @@ fn instance_accepts_then_dies_without_answering() {
     let (server, _) = address.accept().unwrap();
     let (commands, incoming) = mpsc::channel();
     let (queries, pending) = mpsc::channel();
-    instance::Server::default().serve(server, commands, Some(queries), Arc::new(|| {}), |_, _| Ok(()));
+    instance::Server::default().serve(server, commands, Some(instance::QuerySink { sender: queries, is_launch: cli::pending_launch }), Arc::new(|| {}), |_, _| Ok(()));
     let request = cli::Request { cwd: None, command: cli::Command::Window };
     let forwarded = forward_request(&request, false, move |message| {
         instance::write_request(&mut client, message)?;
@@ -95,7 +95,7 @@ fn instance_accepts_then_dies_without_answering() {
         drop(incoming);
         instance::read_reply(&mut client)
     }, say);
-    assert!(!forwarded);
+    assert!(!forwarded.unwrap());
 }
 
 #[test]
@@ -125,4 +125,28 @@ fn redirected_json_survives_short_writes() {
     let json = r#"[{"title":"界"}]"#;
     write_cli(&mut pipe, json);
     assert_eq!(pipe.0, format!("{json}\n").as_bytes());
+}
+
+#[test]
+fn unknown_forwarded_profile_reports_once_with_and_without_id() {
+    let request = cli::Request { cwd: None, command: cli::Command::Profile { name: "missing".into() } };
+    for print_id in [false, true] {
+        let rejected = forward_request(&request, print_id, |_| {
+            let error = b"unknown profile or invalid launch";
+            let mut packet = vec![1];
+            packet.extend_from_slice(&(error.len() as u64).to_le_bytes());
+            packet.extend_from_slice(error);
+            aster_platform::instance::read_reply(&mut &packet[..])
+        }, say).unwrap_err();
+        assert_eq!(rejected.to_string(), "unknown profile or invalid launch");
+    }
+}
+
+#[test]
+fn only_live_forwarded_launch_queries_may_use_the_reserve() {
+    let request = cli::Request { cwd: None, command: cli::Command::Window };
+    let launch = |deadline| serde_json::to_string(&cli::Query::Forward { request: request.clone(), print_id: false, deadline }).unwrap();
+    assert!(cli::pending_launch(&launch(u64::MAX)));
+    assert!(!cli::pending_launch(&launch(0)));
+    assert!(!cli::pending_launch(&serde_json::to_string(&cli::Query::PaneList).unwrap()));
 }

@@ -95,3 +95,27 @@ fn line_mode_finishes_cleanly_when_the_user_closes_an_open_port() {
     assert_eq!(code, Some(0));
     assert!(!serial.disconnected(code));
 }
+
+#[test]
+fn serial_backlog() {
+    let (keys, incoming) = unbounded();
+    let (device, output) = unbounded();
+    let (input, commands) = unbounded();
+    let (finished, exit) = bounded(1);
+    let (_feedback, control) = unbounded();
+    let downstream = Display::default();
+    for _ in 0..2048 { device.send(vec![42; 4096]).unwrap(); }
+    drop(device);
+    finished.send(0).unwrap();
+    let connection = session::Connection { output, input, exit, control };
+    let mut overflow = false;
+    let code = forward(connection, &incoming, &downstream, |_| {}, || overflow = true);
+    drop(keys);
+    downstream.finish();
+    let queued = downstream.wait_full();
+    eprintln!("backlog mode=serial input_bytes=8388608 queued_bytes={queued} exit={code:?}");
+    assert!(overflow);
+    assert_eq!(queued, crate::session_output::DISPLAY_LIMIT);
+    assert_eq!(code, Some(1));
+    assert_eq!(commands.try_recv().unwrap(), Input::Close);
+}

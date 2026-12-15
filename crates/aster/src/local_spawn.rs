@@ -40,6 +40,7 @@ pub struct Ready {
     result: Option<Result<Spawned, PlatformError>>,
     cancelled: Arc<AtomicU8>,
     previous: Option<u64>,
+    cleanup: Sender<Job>,
     closing: Arc<Closing>,
 }
 
@@ -56,15 +57,21 @@ impl Ready {
 impl Drop for Ready {
     fn drop(&mut self) {
         if let Some(Ok(spawned)) = self.result.take() {
-            let Spawned { pty, wait, .. } = spawned;
-            let hosted = pty.host_session_id();
-            if hosted.is_some() && hosted == self.previous && self.cancelled.load(Ordering::Relaxed) == RESTARTING {
-                pty.detach();
-            } else {
-                self.closing.kill(pty);
-            }
-            if hosted.is_none() {
-                let _ = std::thread::Builder::new().name("aster-spawn-cancel".into()).spawn(wait);
+            let closing = self.closing.clone();
+            closing.used.store(true, Ordering::Relaxed);
+            let previous = self.previous;
+            let restarting = self.cancelled.load(Ordering::Relaxed) == RESTARTING;
+            if self.cleanup.send(Box::new(move || {
+                let Spawned { pty, wait, .. } = spawned;
+                let hosted = pty.host_session_id();
+                if hosted.is_some() && hosted == previous && restarting {
+                    pty.detach();
+                } else {
+                    closing.kill(pty);
+                }
+                if hosted.is_none() { wait(); }
+            })).is_err() {
+                tracing::error!("local cleanup worker stopped");
             }
         }
     }
@@ -85,6 +92,8 @@ impl Drop for Pending {
 
 pub struct LocalSpawns {
     queue: Sender<Job>,
+    saved: Mutex<Option<Receiver<()>>>,
+    cleanup: Sender<Job>,
     sender: Sender<Ready>,
     ready: Receiver<Ready>,
     pending: HashMap<Key, Pending>,
@@ -112,14 +121,19 @@ impl Closing {
 
 pub struct Worker {
     done: Receiver<()>,
+    cleaned: Receiver<()>,
     closing: Arc<Closing>,
 }
 
 impl Worker {
     pub fn finish(self) {
         if !self.closing.used.load(Ordering::Relaxed) { return; }
-        if self.done.recv_timeout(Duration::from_secs(8)).is_err() {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        if self.done.recv_deadline(deadline).is_err() {
             tracing::warn!("local spawn worker did not finish before exit");
+        }
+        if self.cleaned.recv_deadline(deadline).is_err() {
+            tracing::warn!("local cleanup worker did not finish before exit");
         }
         let sessions = std::mem::take(&mut *self.closing.sessions.lock().unwrap());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -143,8 +157,14 @@ impl LocalSpawns {
             }
             let _ = finished.send(());
         })?;
-        let worker = Worker { done, closing: closing.clone() };
-        Ok((Self { queue, sender, ready, pending: HashMap::new(), claimed: HashMap::new(), restore: Arc::default(), closing }, worker))
+        let (cleanup, jobs) = unbounded::<Job>();
+        let (stopped, cleaned) = bounded(1);
+        std::thread::Builder::new().name("aster-local-cleanup".into()).spawn(move || {
+            for job in jobs { job(); }
+            let _ = stopped.send(());
+        })?;
+        let worker = Worker { done, cleaned, closing: closing.clone() };
+        Ok((Self { queue, saved: Mutex::default(), cleanup, sender, ready, pending: HashMap::new(), claimed: HashMap::new(), restore: Arc::default(), closing }, worker))
     }
 
     pub fn claim_delegation<P: Platform>(&mut self, token: &str) -> io::Result<()> {
@@ -158,10 +178,12 @@ impl LocalSpawns {
         Ok(())
     }
 
-    pub fn prepare_restore<P: Platform>(&self, windows: Vec<WindowState>) {
+    pub fn prepare_restore<P: Platform>(&self, windows: &[WindowState]) {
+        let ids = crate::pty_host::restore_ids(windows);
+        if ids.iter().all(Option::is_none) { return; }
         let restore = self.restore.clone();
         let _ = self.queue.send(Box::new(move || {
-            match crate::pty_host::restore::<P>(&windows) {
+            match crate::pty_host::restore::<P>(&ids) {
                 Ok(list) => *restore.lock().unwrap() = list,
                 Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {}
                 Err(error) => tracing::warn!("could not list persistent terminal sessions: {error}"),
@@ -191,20 +213,47 @@ impl LocalSpawns {
 
     pub fn enqueue_save(&self, save: impl FnOnce() + Send + 'static) -> bool {
         self.closing.used.store(true, Ordering::Relaxed);
-        if self.queue.send(Box::new(save)).is_ok() { return true; }
+        let (done, wait) = bounded(0);
+        if self.queue.send(Box::new(move || {
+            save();
+            drop(done);
+        })).is_ok() {
+            *self.saved.lock().unwrap() = Some(wait);
+            return true;
+        }
         tracing::error!("session save worker stopped");
         false
     }
 
-    pub fn stop(&self, session: crate::session::Session, detach: bool) {
+    pub fn rollback(&self, spawned: Spawned) {
         let closing = self.closing.clone();
         closing.used.store(true, Ordering::Relaxed);
         let job: Job = Box::new(move || {
+            let Spawned { pty, reader, writer, raw, wait } = spawned;
+            let hosted = pty.host_session_id().is_some();
+            closing.kill(pty);
+            drop((reader, writer, raw));
+            if !hosted { wait(); }
+        });
+        if let Err(failed) = self.cleanup.send(job) {
+            if self.queue.send(failed.0).is_err() { tracing::error!("local cleanup workers unavailable"); }
+        }
+    }
+
+    pub fn stop(&self, session: crate::session::Session, detach: bool) {
+        session.close_input();
+        let closing = self.closing.clone();
+        closing.used.store(true, Ordering::Relaxed);
+        let saved = self.saved.lock().unwrap().clone();
+        let job: Job = Box::new(move || {
+            if let Some(wait) = saved { let _ = wait.recv(); }
             session.abandon_transfer();
             if detach && session.pty.host_session_id().is_some() { session.pty.detach(); }
             else { closing.kill(session.pty); }
         });
-        if let Err(failed) = self.queue.send(job) { (failed.0)(); }
+        if let Err(failed) = self.cleanup.send(job) {
+            if self.queue.send(failed.0).is_err() { tracing::error!("local stop workers unavailable"); }
+        }
     }
 
     pub fn launch<P: Platform>(&mut self, request: Request, wake: impl FnOnce() + Send + 'static) -> io::Result<()> {
@@ -216,6 +265,7 @@ impl LocalSpawns {
         let sender = self.sender.clone();
         let restore = self.restore.clone();
         let closing = self.closing.clone();
+        let cleanup = self.cleanup.clone();
         if hosted { closing.used.store(true, Ordering::Relaxed); }
         let run = move || {
             if cancelled.load(Ordering::Relaxed) != 0 {
@@ -263,7 +313,7 @@ impl LocalSpawns {
             } else {
                 direct()
             };
-            let ready = Ready { key, terminal, clear, replay, size, result: Some(result), cancelled, previous, closing };
+            let ready = Ready { key, terminal, clear, replay, size, result: Some(result), cancelled, previous, cleanup, closing };
             if sender.send(ready).is_ok() {
                 wake();
             }

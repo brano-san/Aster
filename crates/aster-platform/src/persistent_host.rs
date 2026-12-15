@@ -1,4 +1,4 @@
-use super::{decode_request, encode_request, put, read_frame, take, write_frame, Reader, Writer, DATA, ERROR, EXIT, HELLO, KILL, READY, RESIZE, SPAWN};
+use super::{FrameWriter, streaming_reader, decode_request, encode_request, put, read_frame, take, write_frame, Reader, Writer, DATA, ERROR, EXIT, HELLO, KILL, READY, RESIZE, SPAWN};
 use crate::{PlatformError, Pty, SpawnRequest, Spawned};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -116,7 +116,8 @@ struct State {
     replay: Replay,
     protected: Option<Box<aster_core::protected_output::ProtectedOutput>>,
     protected_origin: Option<u64>,
-    attached: HashMap<u64, SyncSender<Arc<[u8]>>>,
+    attached: HashMap<u64, crate::host_backlog::Publisher>,
+    claimed: bool,
     ended: bool,
     exit: Option<u32>,
 }
@@ -132,7 +133,7 @@ impl State {
 
 enum Input { Bytes(u8,Vec<u8>), Flush(SyncSender<()>) }
 
-fn queue_input(input: &SyncSender<Input>, mut message: Input, deadline: std::time::Instant) -> io::Result<()> {
+pub(super) fn queue_input<T>(input: &SyncSender<T>, mut message: T, deadline: std::time::Instant) -> io::Result<()> {
     use std::sync::mpsc::TrySendError;
     loop {
         match input.try_send(message) {
@@ -160,7 +161,11 @@ fn flush_inputs<'a>(inputs: impl IntoIterator<Item = &'a SyncSender<Input>>, dea
     Ok(())
 }
 
+type WaitChild = Box<dyn FnOnce() -> Option<u32> + Send>;
+
 struct Entry {
+    wait: Mutex<Option<WaitChild>>,
+    stop_reader: AtomicBool,
     master: Option<std::fs::File>,
     pty: Box<dyn Pty>,
     input: SyncSender<Input>,
@@ -240,11 +245,16 @@ impl Host {
     }
 
     fn install(self: &Arc<Self>,info: SessionInfo,replay: Vec<u8>,spawned: Spawned) -> Result<(u64,Arc<Entry>),PlatformError> {
+        self.install_with(info, replay, spawned, |job| std::thread::Builder::new().name("aster-persistent-wait".into()).spawn(job).map(drop))
+    }
+
+    fn install_with(self: &Arc<Self>, info: SessionInfo, replay: Vec<u8>, spawned: Spawned,
+        start_waiter: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>) -> Result<(u64, Arc<Entry>), PlatformError> {
         let Spawned { pty,mut reader,mut writer,mut raw,wait } = spawned;
         let id = info.id;
         let (input, incoming) = sync_channel::<Input>(16);
         let master = if raw.is_none() { pty.handover_master() } else { None };
-        let entry = Arc::new(Entry { master,pty, input, state: Mutex::new(State { info, replay: Replay(replay.into()), protected: None, protected_origin: None, attached: HashMap::new(), ended: false, exit: None }) });
+        let entry = Arc::new(Entry { wait: Mutex::new(Some(wait)), stop_reader: AtomicBool::new(false), master,pty, input, state: Mutex::new(State { info, replay: Replay(replay.into()), protected: None, protected_origin: None, attached: HashMap::new(), claimed: false, ended: false, exit: None }) });
         self.sessions.lock().unwrap().insert(id, entry.clone());
         let (drained, drained_rx) = channel::<()>();
         let output = entry.clone();
@@ -252,12 +262,14 @@ impl Host {
         let read = std::thread::Builder::new().name("aster-persistent-output".into()).spawn(move || {
             let _drained = drained;
             let mut buf = vec![0; 64 * 1024];
-            loop {
+            while !output.stop_reader.load(Ordering::Acquire) {
                 let _guard = if output.master.is_some() {
                     if gating.freezing.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(2)); continue; }
                     let lock = gating.transfer.read().unwrap();
+                    if output.stop_reader.load(Ordering::Acquire) { break; }
                     if gating.freezing.load(Ordering::Acquire) { continue; }
                     match output.pty.host_readable() {
+                        Ok(true) if output.stop_reader.load(Ordering::Acquire) => break,
                         Ok(true) => Some(lock),
                         Ok(false) => continue,
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -274,16 +286,20 @@ impl Host {
                     let origin = state.protected_origin;
                     state.attached.retain(|id, tx| {
                         let bytes = if Some(*id) == origin { &live } else { clean.as_ref().unwrap_or(&live) };
-                        bytes.is_empty() || tx.try_send(bytes.clone()).is_ok()
+                        tx.push(bytes)
                     });
                 }
             }
         });
         let host = self.clone();
         let ending = entry.clone();
-        let waiter = std::thread::Builder::new().name("aster-persistent-wait".into()).spawn(move || {
+        let waiter = start_waiter(Box::new(move || {
+            let Some(wait) = ending.wait.lock().unwrap().take() else { return };
             let code = wait();
-            let _ = drained_rx.recv_timeout(Duration::from_secs(2));
+            if drained_rx.recv_timeout(Duration::from_secs(2)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                ending.stop_reader.store(true, Ordering::Release);
+                ending.pty.wake_host_reader();
+            }
             let attached = {
                 let mut state = ending.state.lock().unwrap();
                 state.ended = true;
@@ -292,7 +308,7 @@ impl Host {
             };
             host.sessions.lock().unwrap().remove(&id);
             drop(attached);
-        });
+        }));
         let protected = entry.pty.protected_writer();
         let writing = std::thread::Builder::new().name("aster-persistent-input".into()).spawn(move || {
             for input in incoming {
@@ -307,7 +323,10 @@ impl Host {
         });
         if let Err(e) = read.and(waiter).and(writing) {
             self.sessions.lock().unwrap().remove(&id);
+            entry.stop_reader.store(true, Ordering::Release);
+            entry.pty.wake_host_reader();
             entry.pty.kill();
+            if let Some(wait) = entry.wait.lock().unwrap().take() { wait(); }
             return Err(PlatformError::new(-1, e.to_string()));
         }
         Ok((id, entry))
@@ -333,8 +352,16 @@ impl Host {
                         .and_then(|((title, options), req)| self.spawn(req, profile_id, title, options, spawn));
                     match result {
                         Ok((id, entry)) => {
+                            if let Err(error) = write_frame(&mut *writer, READY, &id.to_le_bytes()) {
+                                let mut state = entry.state.lock().unwrap();
+                                if !state.ended && !state.claimed {
+                                    state.ended = true;
+                                    drop(state);
+                                    entry.pty.kill();
+                                }
+                                return Err(error);
+                            }
                             spawned_here.insert(id, entry);
-                            write_frame(&mut *writer, READY, &id.to_le_bytes())?;
                         }
                         Err(e) => write_frame(&mut *writer, ERROR, e.message.as_bytes())?,
                     }
@@ -367,9 +394,9 @@ impl Host {
         Ok(())
     }
 
-    fn attach(&self, id: u64, entry: Arc<Entry>, mut reader: Reader, mut writer: Writer, abort: Box<dyn FnOnce() + Send>, mode: Attachment) -> io::Result<()> {
+    fn attach(&self, id: u64, entry: Arc<Entry>, reader: Reader, mut writer: Writer, abort: Box<dyn FnOnce() + Send>, mode: Attachment) -> io::Result<()> {
         let connection = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = sync_channel(OUTPUT_QUEUE);
+        let (tx, rx) = crate::host_backlog::subscribe();
         let snapshot = {
             let mut state = entry.state.lock().unwrap();
             if mode == Attachment::Detached && !state.attached.is_empty() {
@@ -380,7 +407,10 @@ impl Host {
                 None
             } else {
                 let ended = state.ended.then_some(state.exit);
-                if ended.is_none() { state.attached.insert(connection, tx); }
+                if ended.is_none() {
+                    state.claimed = true;
+                    state.attached.insert(connection, tx);
+                }
                 Some((state.info.pid, state.replay_snapshot(), ended))
             }
         };
@@ -392,11 +422,12 @@ impl Host {
         }
         let output_entry = entry.clone();
         let output = std::thread::Builder::new().name("aster-persistent-attach".into()).spawn(move || {
-            let write = || {
+            let mut write = || {
                 write_frame(&mut *writer, READY, &pid.to_le_bytes())?;
                 write_frame(&mut *writer, REPLAY, &replay)?;
-                for bytes in rx {
-                    write_frame(&mut *writer, DATA, &bytes)?;
+                let mut stream = FrameWriter::new(&mut *writer);
+                if !rx.drain(|bytes| stream.send(DATA, bytes))? {
+                    return write_frame(&mut *writer, ERROR, b"terminal attachment fell behind");
                 }
                 let ended = {
                     let state = output_entry.state.lock().unwrap();
@@ -409,7 +440,7 @@ impl Host {
             };
             if write().is_err() { abort(); }
         });
-        let result = output.and_then(|_| Self::attached(id, connection, &entry, &mut *reader));
+        let result = output.and_then(|_| Self::attached(id, connection, &entry, &mut streaming_reader(reader)));
         entry.state.lock().unwrap().attached.remove(&connection);
         result
     }
@@ -517,15 +548,16 @@ impl Client {
         let pid = self.expect(READY)?.try_into().map(u32::from_le_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad terminal process id"))?;
         let replay = self.expect(REPLAY)?;
-        let Connection { mut reader, mut writer, streaming, abort } = self.connection;
+        let Connection { reader, writer, streaming, abort } = self.connection;
         streaming()?;
         let (commands, incoming) = channel::<ClientFrame>();
         let (out_tx, out_rx) = sync_channel(OUTPUT_QUEUE);
         let (exit_tx, exit_rx) = channel();
         std::thread::Builder::new().name("aster-persistent-client-write".into()).spawn(move || {
+            let mut writer = FrameWriter::new(writer);
             for ClientFrame { kind, bytes, reply } in incoming {
                 if kind == EXIT { break; }
-                let result = write_frame(&mut *writer, kind, &bytes);
+                let result = writer.send(kind, &bytes);
                 let failed = result.is_err();
                 if let Some(reply) = reply { let _ = reply.send(result); }
                 if failed {
@@ -536,15 +568,17 @@ impl Client {
             }
         })?;
         let closed: Arc<(Mutex<bool>, Condvar)> = Arc::default();
-        let remote = Remote { commands: Commands(commands), id, pid, protected: self.protected, closed: closed.clone() };
+        let lost = Arc::new(AtomicBool::new(false));
+        let remote = Remote { commands: Commands(commands), id, pid, protected: self.protected, closed: closed.clone(), lost: lost.clone() };
         let stop = remote.commands.clone();
         std::thread::Builder::new().name("aster-persistent-client-read".into()).spawn(move || {
-            let mut code = None;
-            while let Ok(Some((kind, payload))) = read_frame(&mut *reader) {
+            let mut exit = None;
+            let mut reader = streaming_reader(reader);
+            while let Ok(Some((kind, payload))) = read_frame(&mut reader) {
                 match kind {
                     DATA => if out_tx.send(payload).is_err() { break },
                     EXIT => {
-                        code = payload.try_into().ok().map(u32::from_le_bytes).filter(|&code| code != u32::MAX);
+                        exit = payload.try_into().ok().map(u32::from_le_bytes);
                         break;
                     }
                     _ => break,
@@ -552,7 +586,8 @@ impl Client {
             }
             let _ = stop.send((EXIT, Vec::new()));
             drop(out_tx);
-            let _ = exit_tx.send(code);
+            lost.store(exit.is_none(), Ordering::Release);
+            let _ = exit_tx.send(exit.filter(|&code| code != u32::MAX));
             *closed.0.lock().unwrap() = true;
             closed.1.notify_all();
         })?;
@@ -560,7 +595,7 @@ impl Client {
             writer: Box::new(Keys(remote.commands.clone(), DATA)),
             raw: Some(Box::new(Keys(remote.commands.clone(), RAW_DATA))),
             pty: Box::new(remote),
-            reader: Box::new(super::Output { rx: out_rx, buf: Vec::new(), at: 0 }),
+            reader: Box::new(super::Output { rx: out_rx, cursor: Default::default() }),
             wait: Box::new(move || exit_rx.recv().ok().flatten()),
         }, replay))
     }
@@ -604,6 +639,7 @@ struct Remote {
     id: u64,
     pid: u32,
     closed: Arc<(Mutex<bool>, Condvar)>,
+    lost: Arc<AtomicBool>,
 }
 
 impl Pty for Remote {
@@ -625,6 +661,7 @@ impl Pty for Remote {
     fn kill(&self) { let _ = self.commands.send((KILL, self.id.to_le_bytes().to_vec())); }
     fn pid(&self) -> u32 { self.pid }
     fn host_session_id(&self) -> Option<u64> { Some(self.id) }
+    fn lost_host_session(&self) -> Option<u64> { self.lost.load(Ordering::Acquire).then_some(self.id) }
     fn detach(&self) { let _ = self.commands.send((DETACH, self.id.to_le_bytes().to_vec())); }
     fn wait_host_close(&self, timeout: Duration) -> bool {
         let (closed, wake) = &*self.closed;

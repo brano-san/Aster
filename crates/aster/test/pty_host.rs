@@ -36,3 +36,38 @@ fn failed_adoption_preserves_earlier_sessions_and_installs_later_ones() {
     });
     assert_eq!(installed,[1,3]);
 }
+
+#[test]
+fn host_client_thread_failure_keeps_listener() {
+    let clients = Arc::new(AtomicUsize::new(0));
+    let live = ClientCount::enter(&clients);
+    crate::worker::fail_after(0);
+    assert!(start_client(&clients, || panic!()).is_err());
+    assert_eq!(clients.load(Ordering::Acquire), 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    start_client(&clients, move || tx.send(()).unwrap()).unwrap();
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(live);
+}
+
+#[test]
+fn active_host_waits_for_connections_without_polling_every_tenth_second() {
+    let start = Instant::now();
+    for attached in [true, false] {
+        let mut idle = Idle::default();
+        let mut now = start;
+        let mut calls = 0;
+        while now < start + Duration::from_secs(300) {
+            assert!(!idle.expired(now, false));
+            now += idle.accept_timeout(now, !attached && cfg!(target_os = "linux"));
+            calls += 1;
+        }
+        assert_eq!(calls, if !attached && cfg!(target_os = "linux") { 3000 } else { 300 });
+        eprintln!("host attached={attached} seconds=300 accept_timeouts={calls}");
+    }
+    let idle = Idle(Some(start));
+    assert_eq!(idle.accept_timeout(start, true), POLL);
+    assert_eq!(idle.accept_timeout(start + Duration::from_millis(29950), false), Duration::from_millis(50));
+    assert_eq!(idle.accept_timeout(start + IDLE_TIMEOUT - Duration::from_nanos(1), false), Duration::from_millis(1));
+    assert_eq!(idle.accept_timeout(start + IDLE_TIMEOUT, false), Duration::ZERO);
+}

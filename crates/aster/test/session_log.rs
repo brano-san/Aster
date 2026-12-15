@@ -93,3 +93,70 @@ fn log_file_names_use_the_local_day_across_midnight() {
     assert_eq!(file_name_at("{date}_{time}", "", "", utc, 0, Some(clock)).unwrap(), "1970-01-02_050012");
     assert_eq!(file_name_at("{date}_{time}", "", "", utc, 0, None).unwrap(), "1970-01-01_233012");
 }
+
+fn raw_job() -> Job {
+    Job { settings: Settings { mode: Mode::RawBytes, folder: "logs".into(), file_name: "test.log".into() },
+        profile: String::new(), host: String::new(), patterns: None }
+}
+
+#[test]
+fn full_log_drains_accepted_bytes_before_reporting_stop_or_overflow() {
+    for overflow in [false, true] {
+        let dir = std::env::temp_dir().join(format!("aster-log-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir(&dir).unwrap();
+        let (events, rx) = bounded(4);
+        let (release, gate) = bounded(1);
+        let wait = Duration::from_secs(5);
+        let log = Log::new(Some(dir.clone()), Arc::new(move |_, active, error| {
+            events.send((active, error)).unwrap();
+            if active { gate.recv_timeout(wait).unwrap(); }
+        }));
+        log.set(Some(raw_job()), 0);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), (true, None));
+        let bytes: Vec<_> = (0..512).map(|i| i as u8).collect();
+        for byte in &bytes { log.record(&[*byte]); }
+        if overflow { log.record(b"extra"); }
+        log.set(None, 0);
+        assert!(rx.try_recv().is_err());
+        release.send(()).unwrap();
+        let (active, error) = rx.recv_timeout(wait).unwrap();
+        assert!(!active);
+        assert_eq!(error.is_some(), overflow);
+        assert_eq!(std::fs::read(dir.join("logs/test.log")).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn log_start_after_reader_eof_does_not_leave_worker() {
+    let log = Log::new(None, Arc::new(|_, _, _| {}));
+    log.finish();
+    log.set(Some(raw_job()), 0);
+    assert!(log.state.lock().unwrap().writer.is_none());
+}
+
+thread_local! {
+    static BUFFER_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub fn track(bytes: usize) {
+    BUFFER_BYTES.with(|n| n.set(n.get() + bytes));
+}
+
+#[test]
+fn unchanged_lines_do_not_build_a_cell_or_byte_map() {
+    let mask = Arc::new(Patterns::compile(&[]).0);
+    for mode in [Mode::PlainText, Mode::RawBytes] {
+        for size in [80, 512 * 1024] {
+            let input = vec![b'x'; size];
+            let mut stream = Stream::new(mode, Some(mask.clone()));
+            let mut output = Vec::new();
+            BUFFER_BYTES.set(0);
+            stream.feed(&input, &mut output).unwrap();
+            stream.finish(&mut output).unwrap();
+            assert_eq!(output, input);
+            eprintln!("log plain={} size={size} temp_bytes={}", mode == Mode::PlainText, BUFFER_BYTES.get());
+            assert_eq!(BUFFER_BYTES.get(), 0);
+        }
+    }
+}

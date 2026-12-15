@@ -310,3 +310,76 @@ fn included_files_are_read_next_to_the_config_and_change_the_stamp() {
     let error = parse_at(&dir.file(), text).unwrap_err();
     assert!(error.starts_with("shared.toml: "), "{error}");
 }
+
+#[test]
+fn settings_preserve_external_profile_before_first_sync() {
+    for encrypted in [false, true] {
+        let dir = ConfigDir::new("two-editors");
+        let path = dir.file();
+        let mut first = ConfigAccess::default();
+        let mut second = ConfigAccess::default();
+        let sealed = if encrypted { Vault::default().seal("master") } else { String::new() };
+        first.save_settings(&path, &mut Config::default(), &sealed, None).unwrap();
+        if encrypted {
+            first.set_encryption(&path, &sealed, "master", true).unwrap();
+            second.unlock(&path, "master").unwrap();
+        }
+        let base = first.load(&path).unwrap();
+        let mut profile = base.clone();
+        let mut font = base.clone();
+        profile.profiles.push(aster_core::profile::Profile::new("extra", "Extra", "shell", &[]));
+        font.terminal.font_size = 27.0;
+        if encrypted {
+            first.save_settings(&path, &mut font, "", Some(&base)).unwrap();
+            second.save_settings(&path, &mut profile, "", Some(&base)).unwrap();
+        } else {
+            first.save_settings(&path, &mut profile, "", Some(&base)).unwrap();
+            second.save_settings(&path, &mut font, "", Some(&base)).unwrap();
+        }
+        let saved = first.load(&path).unwrap();
+        assert_eq!(saved.profiles[0].id, "extra");
+        assert_eq!(saved.terminal.font_size, 27.0);
+        assert_eq!(saved.vault.sealed, sealed);
+        assert_eq!(is_encrypted(&fs::read_to_string(&path).unwrap()), encrypted);
+    }
+}
+
+#[test]
+fn concurrent_setting_edit_reports_conflict() {
+    let dir = ConfigDir::new("settings-conflict");
+    let path = dir.file();
+    let first = ConfigAccess::default();
+    let second = ConfigAccess::default();
+    first.save_settings(&path, &mut Config::default(), "", None).unwrap();
+    let base = first.load(&path).unwrap();
+    let mut font = base.clone();
+    font.terminal.font_size = 25.0;
+    first.save_settings(&path, &mut font, "", Some(&base)).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let mut other = base.clone();
+    other.terminal.font_size = 31.0;
+    assert_eq!(second.save_settings(&path, &mut other, "", Some(&base)).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    second.save_settings(&path, &mut font, "", Some(&base)).unwrap();
+    second.save_settings(&path, &mut other, "", Some(&font)).unwrap();
+    assert_eq!(first.load(&path).unwrap().terminal.font_size, 31.0);
+}
+
+#[test]
+fn failed_save_survives_successful_reload() {
+    let mut writes = SettingsWrites::default();
+    assert!(writes.commit(0, Some("failed".into())));
+    assert_eq!(writes.status(None).as_deref(), Some("failed"));
+}
+
+#[test]
+fn later_commit_clears_only_its_save_error() {
+    let mut writes = SettingsWrites::default();
+    writes.commit(0, Some("failed".into()));
+    writes.revision += 1;
+    assert!(!writes.commit(0, None));
+    assert_eq!(writes.status(None).as_deref(), Some("failed"));
+    assert!(writes.commit(1, None));
+    assert!(!writes.commit(0, Some("stale".into())));
+    assert_eq!(writes.status(None), None);
+}

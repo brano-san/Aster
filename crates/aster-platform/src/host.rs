@@ -23,16 +23,40 @@ pub type Reader = Box<dyn Read + Send>;
 pub type Writer = Box<dyn Write + Send>;
 
 pub fn write_frame(w: &mut dyn Write, kind: u8, payload: &[u8]) -> io::Result<()> {
-    if payload.len() > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+    FrameWriter::new(w).send(kind, payload)
+}
+
+struct FrameWriter<W> {
+    output: W,
+    frame: Vec<u8>,
+}
+
+impl<W: Write> FrameWriter<W> {
+    fn new(output: W) -> Self { Self { output, frame: Vec::new() } }
+
+    fn send(&mut self, kind: u8, payload: &[u8]) -> io::Result<()> {
+        if payload.len() > MAX_FRAME {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+        }
+        let mut temporary = Vec::new();
+        let frame = if payload.len() <= 65536 && kind == DATA { &mut self.frame } else { &mut temporary };
+        frame.clear();
+        if frame.capacity() < 6 + payload.len() {
+            #[cfg(test)]
+            tests::PACK_ALLOCATIONS.with(|n| n.set(n.get() + 1));
+            frame.reserve_exact((6 + payload.len()).max(frame.capacity().saturating_mul(2).min(65542)));
+        }
+        frame.push(kind);
+        frame.extend_from_slice(&(1 + payload.len() as u32).to_le_bytes());
+        frame.push(PROTOCOL_VERSION);
+        frame.extend_from_slice(payload);
+        self.output.write_all(frame)?;
+        self.output.flush()
     }
-    let mut frame = Vec::with_capacity(6 + payload.len());
-    frame.push(kind);
-    frame.extend_from_slice(&(1 + payload.len() as u32).to_le_bytes());
-    frame.push(PROTOCOL_VERSION);
-    frame.extend_from_slice(payload);
-    w.write_all(&frame)?;
-    w.flush()
+}
+
+fn streaming_reader<R: Read>(reader: R) -> io::BufReader<R> {
+    io::BufReader::with_capacity(16 * 1024, reader)
 }
 
 pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<(u8, Vec<u8>)>> {
@@ -129,34 +153,21 @@ pub fn decode_request(mut input: &[u8]) -> Option<SpawnRequest> {
     Some(SpawnRequest { system_console, command, args, cwd: (!cwd.is_empty()).then(|| PathBuf::from(cwd)), env, local_environment, cols, rows })
 }
 
-type Shared = Arc<Mutex<Writer>>;
+type Shared = Arc<Mutex<FrameWriter<Writer>>>;
 
 fn send(writer: &Shared, kind: u8, payload: &[u8]) -> io::Result<()> {
     let mut w = writer.lock().map_err(|_| io::Error::other("writer poisoned"))?;
-    write_frame(&mut **w, kind, payload)
+    w.send(kind, payload)
 }
 
 struct Output {
     rx: Receiver<Vec<u8>>,
-    buf: Vec<u8>,
-    at: usize,
+    cursor: crate::chunk_reader::Cursor,
 }
 
 impl Read for Output {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.at >= self.buf.len() {
-            match self.rx.recv() {
-                Ok(bytes) => {
-                    self.buf = bytes;
-                    self.at = 0;
-                }
-                Err(_) => return Ok(0),
-            }
-        }
-        let n = out.len().min(self.buf.len() - self.at);
-        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
+        Ok(self.cursor.read(out, || self.rx.recv().ok()))
     }
 }
 
@@ -166,23 +177,24 @@ enum Command {
     Kill,
 }
 
-fn client_writer(mut writer: Writer) -> io::Result<Sender<Command>> {
+fn client_writer(writer: Writer) -> io::Result<Sender<Command>> {
     let (tx, rx) = channel();
     std::thread::Builder::new().name("aster-host-client-write".into()).spawn(move || {
+        let mut writer = FrameWriter::new(writer);
         for command in rx {
             match command {
                 Command::Input(bytes, reply) => {
-                    let result = write_frame(&mut *writer, DATA, &bytes);
+                    let result = writer.send(DATA, &bytes);
                     let failed = result.is_err();
                     let _ = reply.send(result);
                     if failed { break; }
                 }
                 Command::Resize(cols, rows) => {
                     let size = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
-                    if write_frame(&mut *writer, RESIZE, &size).is_err() { break; }
+                    if writer.send(RESIZE, &size).is_err() { break; }
                 }
                 Command::Kill => {
-                    let _ = write_frame(&mut *writer, KILL, &[]);
+                    let _ = writer.send(KILL, &[]);
                     break;
                 }
             }
@@ -248,7 +260,8 @@ pub fn client_with_ready(mut reader: Reader, mut writer: Writer, token: &str, re
         .name("aster-host-client".into())
         .spawn(move || {
             let mut code = None;
-            while let Ok(Some((kind, payload))) = read_frame(&mut *reader) {
+            let mut reader = streaming_reader(reader);
+            while let Ok(Some((kind, payload))) = read_frame(&mut reader) {
                 match kind {
                     DATA => {
                         if out_tx.send(payload).is_err() {
@@ -268,21 +281,27 @@ pub fn client_with_ready(mut reader: Reader, mut writer: Writer, token: &str, re
         .map_err(|e| PlatformError::new(-1, e.to_string()))?;
     Ok(Spawned {
         pty: Box::new(Remote { writer: writer.clone(), pid }),
-        reader: Box::new(Output { rx: out_rx, buf: Vec::new(), at: 0 }),
+        reader: Box::new(Output { rx: out_rx, cursor: Default::default() }),
         writer: Box::new(Keys(writer)),
         raw: None,
         wait: Box::new(move || exit_rx.recv().ok().flatten()),
     })
 }
 
-struct HostedChild(Box<dyn Pty>);
+#[derive(Clone)]
+struct HostedChild {
+    pty: Arc<dyn Pty>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl Drop for HostedChild {
-    fn drop(&mut self) { self.0.kill(); }
+    fn drop(&mut self) {
+        if !self.stopped.swap(true, std::sync::atomic::Ordering::AcqRel) { self.pty.kill(); }
+    }
 }
 
 pub fn serve(mut reader: Reader, writer: Writer, token: &str, spawn: &dyn Fn(&SpawnRequest) -> Result<Spawned, PlatformError>) -> io::Result<()> {
-    let writer: Shared = Arc::new(Mutex::new(writer));
+    let writer: Shared = Arc::new(Mutex::new(FrameWriter::new(writer)));
     match read_frame(&mut *reader)? {
         Some((HELLO, given)) if given == token.as_bytes() => {}
         _ => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong host token")),
@@ -298,8 +317,8 @@ pub fn serve(mut reader: Reader, writer: Writer, token: &str, spawn: &dyn Fn(&Sp
             return Ok(());
         }
     };
-    let child = HostedChild(pty);
-    let pty = &child.0;
+    let child = HostedChild { pty: Arc::from(pty), stopped: Arc::default() };
+    let pty = &child.pty;
     send(&writer, READY, &pty.pid().to_le_bytes())?;
     let pump = writer.clone();
     let (drained, drained_rx) = channel::<()>();
@@ -323,11 +342,26 @@ pub fn serve(mut reader: Reader, writer: Writer, token: &str, spawn: &dyn Fn(&Sp
         let _ = drained_rx.recv_timeout(std::time::Duration::from_secs(2));
         let _ = send(&ender, EXIT, &code.unwrap_or(u32::MAX).to_le_bytes());
     })?;
-    loop {
-        match read_frame(&mut *reader) {
+    let (queue, inputs) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+    let running = child.clone();
+    let input = std::thread::Builder::new().name("aster-host-input".into()).spawn(move || {
+        for bytes in inputs {
+            if running.stopped.load(std::sync::atomic::Ordering::Acquire) { break; }
+            if child_in.write_all(&bytes).and_then(|_| child_in.flush()).is_err() { break; }
+        }
+        drop(running);
+    })?;
+    let mut reader = streaming_reader(reader);
+    'connection: loop {
+        match read_frame(&mut reader) {
             Ok(Some((DATA, payload))) => {
-                if child_in.write_all(&payload).and_then(|_| child_in.flush()).is_err() {
-                    break;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                if payload.len() <= 65536 {
+                    if persistent::queue_input(&queue, payload, deadline).is_err() { break; }
+                } else {
+                    for block in payload.chunks(65536) {
+                        if persistent::queue_input(&queue, block.to_vec(), deadline).is_err() { break 'connection; }
+                    }
                 }
             }
             Ok(Some((RESIZE, payload))) if payload.len() == 4 => {
@@ -338,7 +372,9 @@ pub fn serve(mut reader: Reader, writer: Writer, token: &str, spawn: &dyn Fn(&Sp
             Ok(None) | Err(_) => break,
         }
     }
-    Ok(())
+    drop(child);
+    drop(queue);
+    input.join().map_err(|_| io::Error::other("host input failed"))
 }
 
 #[cfg(test)]

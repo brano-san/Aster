@@ -1,12 +1,6 @@
 use super::*;
 
 #[test]
-fn capture_recognizes_shortcut_editing_keys() {
-    assert!(matches!(capture_key("Insert"), Event::Key { key: Key::Insert, mods: Mods::NONE, pressed: true }));
-    assert!(matches!(capture_key("Shift+Delete"), Event::Key { key: Key::Delete, mods: Mods { shift: true, .. }, pressed: true }));
-}
-
-#[test]
 fn clipboard_html_offsets_delimit_utf8_document_and_fragment() {
     let fragment = "<pre>界🙂&amp;</pre>";
     let data = clipboard_html(fragment);
@@ -46,16 +40,6 @@ fn tray_prefers_last_focus_among_surviving_windows() {
 }
 
 #[test]
-fn capture_can_hold_move_and_release_a_pane_drag() {
-    assert_eq!(capture_batch("Down@10,15;Move@40,45;Up@80,85"), vec![
-        Event::MouseMove { x: 10.0, y: 15.0 },
-        Event::MouseDown { x: 10.0, y: 15.0, button: MouseButton::Left, clicks: 1 },
-        Event::MouseMove { x: 40.0, y: 45.0 },
-        Event::MouseUp { x: 80.0, y: 85.0, button: MouseButton::Left },
-    ]);
-}
-
-#[test]
 fn a_hidden_window_can_draw_its_first_frame() {
     let (tx, _) = mpsc::channel();
     let hwnd = unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP,
@@ -86,11 +70,11 @@ fn dropping_unused_system_destroys_its_hub() {
 
 #[test]
 fn failed_wake_can_be_retried() {
-    let wake = Win32Waker { hwnd: 0, pending: Arc::default() };
+    let wake = Win32Waker { hwnd: 0, signal: WakeSignal::new().unwrap() };
     wake.post(|| false);
-    assert!(!wake.pending.load(Ordering::Acquire));
+    assert!(!wake.signal.pending.load(Ordering::Acquire));
     wake.post(|| true);
-    assert!(wake.pending.load(Ordering::Acquire));
+    assert!(wake.signal.pending.load(Ordering::Acquire));
     wake.post(|| panic!("duplicate wake"));
 }
 
@@ -127,4 +111,103 @@ fn oversized_clipboard_blocks_are_rejected_before_copying() {
     assert!(clipboard_size(true, 64 << 20).is_ok());
     assert!(clipboard_size(true, (64 << 20) + 1).is_err());
     assert!(clipboard_size(false, aster_platform::MAX_CLIPBOARD_IMAGE + 1).is_err());
+}
+
+#[test]
+fn failed_post_delivers_a_coalesced_wake_without_a_third_sender() {
+    let system = Win32::new().unwrap();
+    let wake = system.waker();
+    wake.post(|| {
+        wake.post(|| panic!("duplicate wake"));
+        false
+    });
+    let poll = || unsafe { WaitForSingleObjectEx(wake.signal.handle(), 0, false) };
+    assert_eq!(poll(), WAIT_OBJECT_0);
+    assert_eq!(poll(), WAIT_TIMEOUT);
+    drop(system);
+    wake.post(|| panic!("closed hub"));
+    assert_eq!(poll(), WAIT_TIMEOUT);
+}
+
+#[test]
+fn hidden_after_occlusion_disarms_probe() {
+    let (tx, _) = mpsc::channel();
+    let hwnd = unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP,
+        0, 0, 10, 10, None, None, None, None) }.unwrap();
+    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
+    let window = Win32Window::new(1, hwnd, queue, Default::default(), WindowFrame::Custom);
+    window.hwnd.set(hwnd);
+    assert!(window.can_draw());
+    assert_ne!(unsafe { SetTimer(Some(hwnd), OCCLUSION_TIMER, 200, None) }, 0);
+    window.set_visible(false);
+    let drawable = (0..1000).filter(|_| window.can_draw()).count();
+    let armed = unsafe { KillTimer(Some(hwnd), OCCLUSION_TIMER) }.is_ok();
+    eprintln!("hidden checks=1000 drawable={drawable} armed={armed}");
+    assert_eq!(drawable, 0);
+    assert!(!armed);
+    assert!(!window.redraw.get());
+    unsafe { DestroyWindow(hwnd).unwrap(); }
+}
+
+#[test]
+fn show_after_hide_requests_first_frame() {
+    let (tx, _) = mpsc::channel();
+    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
+    let window = Win32Window::new(1, HWND::default(), queue, Default::default(), WindowFrame::Custom);
+    window.frame_visibility(false);
+    assert!(!window.can_draw());
+    window.frame_visibility(true);
+    assert!(window.can_draw());
+    assert!(window.redraw.get());
+}
+
+#[test]
+fn checkpoint_deadline_preserves_earlier_frame_wake_and_rounds_up() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    assert_eq!(wait_timeout(u32::MAX, None, now), u32::MAX);
+    assert_eq!(wait_timeout(16, Some(now + Duration::from_millis(40)), now), 16);
+    assert_eq!(wait_timeout(u32::MAX, Some(now + Duration::from_micros(1100)), now), 2);
+    assert_eq!(wait_timeout(u32::MAX, Some(now), now), 0);
+}
+
+#[test]
+fn window_snapshots_survive_nested_removal_and_frame_lists_reuse_storage() {
+    let (tx, _events) = mpsc::channel();
+    let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
+    let nodes: Vec<Rc<Node<()>>> = (1..=8).map(|id| Rc::new(Node {
+        window: Win32Window::new(id, HWND::default(), queue.clone(), Default::default(), WindowFrame::Custom), queue: RefCell::default(),
+        ready: Cell::new(false), focused_at: Cell::new(None), shared: std::ptr::null(),
+    })).collect();
+    let windows = RefCell::new(Rc::new(nodes));
+    let snapshot = windows.borrow().clone();
+    assert!(Rc::ptr_eq(&snapshot, &windows.borrow()));
+    for n in snapshot.iter() { n.window.sync.waitable.set(HANDLE(1 as _)); }
+    let mut frames = FrameWait::default();
+    let wake = HANDLE(2 as _);
+    frames.prepare(&snapshot, wake);
+    assert_eq!(frames.handles.len(), 9);
+    assert_eq!(frames.handles[0], wake);
+    let buffers = (frames.dirty.as_ptr(), frames.paced.as_ptr(), frames.handles.as_ptr());
+    for (index, node) in snapshot.iter().enumerate() {
+        if index == 0 { Rc::make_mut(&mut windows.borrow_mut()).remove(1); }
+        assert_eq!(node.window.id, index as u64 + 1);
+    }
+    let remaining = windows.borrow().clone();
+    assert!(!Rc::ptr_eq(&snapshot, &remaining));
+    assert_eq!(remaining.len(), 7);
+    assert_eq!(remaining[1].window.id, 3);
+    remaining[0].window.redraw.set(false);
+    remaining[1].window.sync.waitable.set(HANDLE::default());
+    frames.prepare(&remaining, wake);
+    assert_eq!(frames.dirty, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(frames.paced, [2, 3, 4, 5, 6]);
+    assert_eq!(frames.handles.len(), 6);
+    frames.prepare::<()>(&[], wake);
+    assert!(frames.dirty.is_empty() && frames.paced.is_empty() && frames.handles.is_empty());
+    assert_eq!(buffers, (frames.dirty.as_ptr(), frames.paced.as_ptr(), frames.handles.as_ptr()));
+    frames.prepare(&snapshot, wake);
+    assert_eq!(frames.dirty.len(), 7);
+    assert_eq!(frames.handles.len(), 7);
+    assert_eq!(buffers, (frames.dirty.as_ptr(), frames.paced.as_ptr(), frames.handles.as_ptr()));
 }

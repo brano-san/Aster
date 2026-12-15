@@ -168,38 +168,16 @@ pub fn save_cache(path: &Path, r: &Resolved) {
     }
 }
 
-const MAX_FONT: usize = 128 * 1024 * 1024;
-const MAX_FONTS: usize = 512 * 1024 * 1024;
-
 fn regular_file(path: &Path) -> Option<File> {
     let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
     file.metadata().ok()?.is_file().then_some(file)
 }
 
-fn fits_font_budget(used: usize, len: usize) -> bool {
-    (12..=MAX_FONT).contains(&len) && used <= MAX_FONTS - len
-}
-
 pub fn map_file(path: &Path) -> Option<&'static [u8]> {
-    static MAPS: Mutex<Vec<(PathBuf, &'static [u8])>> = Mutex::new(Vec::new());
-    let used = {
-        let maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, data)) = maps.iter().find(|(p, _)| p == path) { return Some(data); }
-        maps.iter().map(|(_, data)| data.len()).sum()
-    };
-    let mut file = regular_file(path)?;
-    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-    if !fits_font_budget(used, len) { return None; }
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).ok()?;
-    bytes.resize(len, 0);
-    file.read_exact(&mut bytes).ok()?;
-    let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, data)) = maps.iter().find(|(p, _)| p == path) { return Some(data); }
-    if !fits_font_budget(maps.iter().map(|(_, data)| data.len()).sum(), len) { return None; }
-    let data = bytes.leak();
-    maps.push((path.to_owned(), data));
-    Some(data)
+    crate::font_maps::load(path, || {
+        let file = regular_file(path)?;
+        Some((usize::try_from(file.metadata().ok()?.len()).ok()?, file))
+    })
 }
 
 #[repr(C)]

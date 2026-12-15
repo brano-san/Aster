@@ -150,14 +150,14 @@ fn local_archives_are_read_with_progress_and_can_be_cancelled() {
     let file = t.0.join("aster.zip");
     fs::write(&file, vec![7u8; CHUNK * 2 + 5]).unwrap();
     let mut seen = Vec::new();
-    let bytes = read_local(&file, &mut |r, total| {
+    let bytes = read_local(&file, MAX_ARCHIVE, &mut |r, total| {
         seen.push((r, total));
         true
     })
     .unwrap();
     assert_eq!(bytes.len(), CHUNK * 2 + 5);
     assert_eq!(seen.last(), Some(&((CHUNK * 2 + 5) as u64, Some((CHUNK * 2 + 5) as u64))));
-    assert_eq!(read_local(&file, &mut |_, _| false), Err(error_cancelled()));
+    assert_eq!(read_local(&file, MAX_ARCHIVE, &mut |_, _| false).map_err(download_error), Err(error_cancelled()));
 }
 
 #[test]
@@ -392,11 +392,80 @@ fn cancel_before_dequeue_survives_worker_start() {
     use aster_platform_linux::Linux as TestPlatform;
     let (jobs, rx) = unbounded();
     let (tx, events) = unbounded();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut worker = UpdateWorker { jobs, events: events.clone(), cancel };
-    worker.submit(UpdateRequest::Install(release(String::new())));
-    worker.submit(UpdateRequest::Cancel);
+    let mut worker = UpdateWorker::new(jobs, events.clone());
+    worker.submit(1, UpdateRequest::Install(release(String::new())));
+    worker.submit(1, UpdateRequest::Cancel);
     drop(worker);
     run::<TestPlatform>(rx, tx, Arc::new(|| {}));
-    assert!(matches!(events.try_recv(), Ok(Reply::Ui(UpdateEvent::Failed(e))) if e == error_cancelled()));
+    assert!(matches!(events.try_recv(), Ok((Target { owner: 1, .. }, Reply::Ui(UpdateEvent::Failed(e)))) if e == error_cancelled()));
+}
+
+#[test]
+fn check_in_second_window_does_not_steal_install_result() {
+    let (jobs, rx) = unbounded();
+    let (tx, events) = unbounded();
+    let mut worker = UpdateWorker::new(jobs, events);
+    assert!(worker.submit(1, UpdateRequest::Install(release(String::new()))));
+    assert!(worker.submit(2, UpdateRequest::Check { manual: true }));
+    let (first, _, _) = rx.recv().unwrap();
+    let (second, _, _) = rx.recv().unwrap();
+    assert_ne!(first.job, second.job);
+    tx.send((first, Reply::Ui(UpdateEvent::Installing))).unwrap();
+    tx.send((first, Reply::Ui(UpdateEvent::Failed("disk".into())))).unwrap();
+    tx.send((second, Reply::Ui(UpdateEvent::Checked { manual: true, found: Ok(None) }))).unwrap();
+    assert!(matches!(worker.receive(), Some((1, Reply::Ui(UpdateEvent::Installing)))));
+    assert!(matches!(worker.receive(), Some((1, Reply::Ui(UpdateEvent::Failed(_))))));
+    assert!(matches!(worker.receive(), Some((2, Reply::Ui(UpdateEvent::Checked { .. })))));
+    assert!(worker.installs.is_empty());
+}
+
+#[test]
+fn cancel_targets_own_queued_install() {
+    let (jobs, rx) = unbounded();
+    let (tx, events) = unbounded();
+    let mut worker = UpdateWorker::new(jobs, events);
+    for id in [1, 2] {
+        assert!(worker.submit(id, UpdateRequest::Install(release(String::new()))));
+    }
+    let (a, _, first) = rx.recv().unwrap();
+    let (b, _, second) = rx.recv().unwrap();
+    worker.submit(1, UpdateRequest::Cancel);
+    assert!(first.load(Ordering::Acquire));
+    assert!(!second.load(Ordering::Acquire));
+    tx.send((a, Reply::Ui(UpdateEvent::Failed(error_cancelled())))).unwrap();
+    tx.send((b, Reply::Restart("current".into()))).unwrap();
+    assert!(matches!(worker.receive(), Some((1, Reply::Ui(UpdateEvent::Failed(_))))));
+    assert!(matches!(worker.receive(), Some((2, Reply::Restart(_)))));
+    assert!(worker.installs.is_empty());
+}
+
+#[test]
+fn download_size_is_checked_before_growing_the_body() {
+    let dir = temp("limited");
+    let file = dir.0.join("catalog");
+    const LIMIT: usize = 1024 * 1024;
+    for size in [0, LIMIT, LIMIT + 1] {
+        fs::write(&file, vec![1; size]).unwrap();
+        let mut body = aster_platform::http::Body::new(LIMIT as u64);
+        let result = local_into(&file, &mut body, &mut |_, _| true);
+        let bytes = body.into_bytes();
+        let (len, cap) = (bytes.len(), bytes.capacity());
+        eprintln!("download size={size} body={len} capacity={cap}");
+        if size > LIMIT {
+            assert_eq!(result.unwrap_err().code, aster_platform::http::TOO_LARGE);
+            assert_eq!((len, cap), (0, 0));
+        } else {
+            result.unwrap();
+            assert_eq!(len, size);
+            assert!(cap <= LIMIT);
+        }
+    }
+}
+
+#[test]
+fn missing_manifest_depends_on_status_instead_of_error_text() {
+    assert_eq!(manifest_result(Err(PlatformError::new(404, "absent"))), Ok(None));
+    assert!(manifest_result(Err(PlatformError::new(503, "failed after 404 bytes"))).is_err());
+    assert!(manifest_result(Err(PlatformError::new(-1, "404"))).is_err());
+    assert_eq!(manifest_result(Ok(Vec::new())), Ok(Some(Vec::new())));
 }

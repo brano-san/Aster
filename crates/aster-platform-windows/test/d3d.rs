@@ -72,3 +72,80 @@ fn failed_resize_keeps_the_old_extent_and_retries() {
     assert!(retried);
     assert_eq!(size, (90, 60));
 }
+
+#[test]
+fn capture_ui_publications() {
+    use aster_platform::capture::{Capture, Frame};
+    let dir = std::env::temp_dir().join(format!("aster-capture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shot.png");
+    let neighbor = dir.join("shot.tmp");
+    std::fs::write(&neighbor, b"keep").unwrap();
+    for (width, height) in [(1100, 700), (3840, 2160)] {
+        let pixels = vec![0; (width * height * 4) as usize];
+        let first = Frame { width, height, pixels };
+        let target = path.clone();
+        let ui = std::thread::current().id();
+        let (published, publication) = std::sync::mpsc::channel();
+        let (completed, result) = std::sync::mpsc::channel();
+        let capture = Capture::start(Some(first), move |frame| {
+            publish_capture(&target, frame).unwrap();
+            published.send((std::thread::current().id(), std::fs::metadata(&target).unwrap().len())).unwrap();
+            true
+        }, move |ok| completed.send(ok).unwrap()).unwrap();
+        drop(capture);
+        assert!(result.recv().unwrap());
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        let (thread, written) = publication.recv().unwrap();
+        let ui_bytes = if thread == ui { written } else { 0 };
+        assert_eq!(written, bytes);
+        assert_eq!(ui_bytes, 0);
+        eprintln!("capture {width}x{height} ui_png_bytes={ui_bytes} background_png_bytes={bytes} neighbor={}", neighbor.exists());
+        assert_eq!(std::fs::read(&neighbor).unwrap(), b"keep");
+        assert!(bytes > 0);
+        std::fs::remove_file(&path).unwrap();
+    }
+    let frame = || Frame { width: 1, height: 2, pixels: vec![3, 2, 1, 0, 6, 5, 4, 255] };
+    publish_capture(&path, frame()).unwrap();
+    assert_eq!(stored(&chunks(&std::fs::read(&path).unwrap())[1].1), [0, 1, 2, 3, 0, 4, 5, 6]);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(publish_capture(&path, frame()).is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn tray_last_window_unbinds_frame_resources() {
+    let (device, ctx) = create_device(D3D_DRIVER_TYPE_WARP).unwrap();
+    let bound = || unsafe {
+        let mut atlases = [None];
+        let mut vs = [None];
+        let mut ps = [None];
+        let mut vertices = None;
+        ctx.PSGetShaderResources(0, Some(&mut atlases));
+        ctx.VSGetConstantBuffers(0, Some(&mut vs));
+        ctx.PSGetConstantBuffers(0, Some(&mut ps));
+        ctx.IAGetVertexBuffers(0, 1, Some(&mut vertices), None, None);
+        [atlases[0].is_some(), vs[0].is_some(), ps[0].is_some(), vertices.is_some()]
+    };
+    for edge in [4096, 32] {
+        let (_, atlas) = texture(&device, edge).unwrap();
+        let data = buffer(&device, 16384 * size_of::<Instance>(), D3D11_BIND_VERTEX_BUFFER).unwrap();
+        let globals = buffer(&device, size_of::<Globals>(), D3D11_BIND_CONSTANT_BUFFER).unwrap();
+        unsafe {
+            let stride = size_of::<Instance>() as u32;
+            ctx.IASetVertexBuffers(0, 1, Some(&Some(data)), Some(&stride), Some(&0));
+            ctx.VSSetConstantBuffers(0, Some(&[Some(globals.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(globals)]));
+            ctx.PSSetShaderResources(0, Some(&[Some(atlas)]));
+        }
+        assert_eq!(bound(), [true; 4]);
+        release_frame(&ctx);
+        let slots = bound();
+        let retained = usize::from(slots[0]) * (edge as usize).pow(2) * 4 + usize::from(slots[1] || slots[2]) * size_of::<Globals>() + usize::from(slots[3]) * 16384 * size_of::<Instance>();
+        eprintln!("frame edge={edge} retained_bytes={retained}");
+        assert_eq!(slots, [false; 4]);
+        assert_eq!(retained, 0);
+    }
+}

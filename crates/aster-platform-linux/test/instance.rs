@@ -8,7 +8,7 @@ fn the_first_listener_gets_messages_and_a_second_one_is_refused() {
     let (query_tx, query_rx) = channel();
     let rx = listen_queries(Arc::new(move || {
         let _ = woke_tx.send(());
-    }), query_tx)
+    }), QuerySink { sender: query_tx, is_launch: |_| false })
     .expect("first listener");
     assert!(listen(Arc::new(|| {})).is_none(), "only one instance listens");
     let worker = std::thread::spawn(move || {
@@ -66,4 +66,16 @@ fn an_existing_listener_cannot_be_replaced_during_startup() {
     drop(next);
     std::fs::remove_file(path.clone()).unwrap();
     std::fs::remove_file(lock_path(&path)).unwrap();
+}
+
+#[test]
+fn query_reply_applies_the_client_deadline() {
+    use std::io::Write;
+    let (mut client, mut peer) = UnixStream::pair().unwrap();
+    peer.write_all(&[0]).unwrap();
+    peer.write_all(&2u64.to_le_bytes()).unwrap();
+    peer.write_all(b"ok").unwrap();
+    assert_eq!(query_reply(&mut client).unwrap(), "ok");
+    let remaining = client.read_timeout().unwrap().unwrap();
+    assert!(remaining <= wire::CLIENT_READ_TIMEOUT + Duration::from_secs(1));
 }

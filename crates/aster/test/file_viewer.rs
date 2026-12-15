@@ -28,3 +28,29 @@ fn viewer_decodes_png_by_content() {
     assert_eq!(bitmap.size, [2048, 1]);
     assert_eq!(decode(Path::new("bad.png"), b"\x89PNG\r\n\x1a\n".to_vec()).unwrap_err(), FileError::Image);
 }
+
+#[test]
+fn large_viewer_rasters_fit_the_atlas_with_headers_and_a_neighbor() {
+    let edge = crate::handler::ATLAS;
+    let mut fitted = 0;
+    for [width, height] in [[4096, 1], [4096, 4096], [5000, 2000]] {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, width, height);
+            encoder.set_color(png::ColorType::Grayscale);
+            let pixels = vec![0x90; (width * height) as usize];
+            encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+        }
+        let document = decode(Path::new("picture"), bytes).unwrap();
+        let Document::Image(bitmap) = &*document else { panic!() };
+        assert_eq!(bitmap.source_size, [width, height]);
+        let mut atlas = aster_gfx::atlas::Atlas::new(edge);
+        atlas.alloc(edge - 1, 64).unwrap();
+        atlas.alloc(1024, 1024).unwrap();
+        let [w, h] = bitmap.size;
+        let slot = atlas.alloc(w, h);
+        println!("{width}x{height} decoded={w}x{h} rgba_bytes={} allocated={}", bitmap.rgba.len(), slot.is_some());
+        fitted += usize::from(slot.is_some());
+    }
+    assert_eq!(fitted, 3);
+}

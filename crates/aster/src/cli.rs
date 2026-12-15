@@ -54,6 +54,11 @@ pub enum Parsed {
     Error(String),
 }
 
+pub fn pending_launch(message: &str) -> bool {
+    matches!(serde_json::from_str(message), Ok(Query::Forward { request, deadline, .. })
+        if now_ms() < deadline && !matches!(request.command, Command::InstallationQuit | Command::DelegatedConsole { .. }))
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }

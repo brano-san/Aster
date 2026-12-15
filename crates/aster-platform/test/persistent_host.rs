@@ -54,12 +54,12 @@ fn detached_list_and_attach_recheck_live_ownership() {
     let host = Host::new(1);
     let info = SessionInfo { id: 1, pid: 12, profile_id: None, title: "shell".into(), cwd: String::new(), cols: 80, rows: 24 };
     let (input, _rx) = sync_channel(1);
-    let entry = Arc::new(Entry { master: None, pty: Box::new(Idle), input, state: Mutex::new(State {
-        info: info.clone(), replay: Replay::default(), protected: None, protected_origin: None, attached: HashMap::new(), ended: false, exit: None,
+    let entry = Arc::new(Entry { wait: Mutex::new(None), stop_reader: AtomicBool::new(false), master: None, pty: Box::new(Idle), input, state: Mutex::new(State {
+        info: info.clone(), replay: Replay::default(), protected: None, protected_origin: None, attached: HashMap::new(), claimed: false, ended: false, exit: None,
     }) });
     host.sessions.lock().unwrap().insert(1, entry.clone());
     assert_eq!(host.list_sessions(true).as_slice(), std::slice::from_ref(&info));
-    entry.state.lock().unwrap().attached.insert(9, sync_channel(1).0);
+    entry.state.lock().unwrap().attached.insert(9, crate::host_backlog::subscribe().0);
     assert!(host.list_sessions(true).is_empty());
     assert_eq!(host.list_sessions(false), [info]);
     let (mut read, replies) = io::pipe().unwrap();
@@ -140,4 +140,152 @@ fn full_input_queue_obeys_the_deadline_and_detects_disconnect() {
     assert_eq!(flush_inputs([&sender], deadline).unwrap_err().kind(), io::ErrorKind::TimedOut);
     drop(receiver);
     assert_eq!(queue_input(&sender, Input::Bytes(DATA, vec![2]), deadline).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn exited_host_shell_releases_reader_with_open_slave() {
+    struct Held {
+        entered: Sender<()>,
+        wake: Sender<()>,
+        blocked: Mutex<std::sync::mpsc::Receiver<()>>,
+        released: Sender<()>,
+    }
+    impl Drop for Held {
+        fn drop(&mut self) { let _ = self.released.send(()); }
+    }
+    impl Pty for Held {
+        fn pid(&self) -> u32 { 4 }
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+        fn handover_master(&self) -> Option<std::fs::File> { Some(std::fs::File::open("Cargo.toml").unwrap()) }
+        fn host_readable(&self) -> io::Result<bool> {
+            let _ = self.entered.send(());
+            self.blocked.lock().unwrap().recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
+            Ok(false)
+        }
+        fn wake_host_reader(&self) { self.wake.send(()).unwrap(); }
+    }
+    let (entered, waiting) = channel();
+    let (wake, blocked) = channel();
+    let (released, dropped) = channel();
+    let child = Held { entered, wake, blocked: Mutex::new(blocked), released };
+    let spawned = Spawned {
+        pty: Box::new(child), reader: Box::new(io::empty()), writer: Box::new(io::sink()), raw: None,
+        wait: Box::new(move || { waiting.recv().unwrap(); Some(0) }),
+    };
+    let host = Arc::new(Host::new(2));
+    let info = SessionInfo { id: 1, pid: 4, profile_id: None, title: String::new(), cwd: String::new(), cols: 80, rows: 24 };
+    let (_, entry) = host.install(info, Vec::new(), spawned).unwrap();
+    let weak = Arc::downgrade(&entry);
+    drop(entry);
+    dropped.recv_timeout(Duration::from_secs(6)).unwrap();
+    assert!(weak.upgrade().is_none());
+    assert!(host.is_empty());
+    assert!(host.transfer.try_write().is_ok());
+    host.with_handover("test", |_, files| { assert!(files.is_empty()); Ok(()) }).unwrap();
+}
+
+struct TrackedChild {
+    id: u32,
+    events: Sender<(u32, &'static str)>,
+    stop: Sender<()>,
+}
+
+impl Pty for TrackedChild {
+    fn pid(&self) -> u32 { self.id }
+    fn resize(&self, _: u16, _: u16) {}
+    fn kill(&self) {
+        self.events.send((self.id, "kill")).unwrap();
+        self.stop.send(()).unwrap();
+    }
+}
+
+impl Drop for TrackedChild {
+    fn drop(&mut self) { let _ = self.events.send((self.id, "drop")); }
+}
+
+fn tracked_child(id: u32, events: Sender<(u32, &'static str)>) -> Spawned {
+    let (stop, wait) = channel();
+    Spawned {
+        pty: Box::new(TrackedChild { id, stop, events: events.clone() }),
+        reader: Box::new(io::empty()), writer: Box::new(io::sink()), raw: None,
+        wait: Box::new(move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            events.send((id, "wait")).unwrap();
+            Some(0)
+        }),
+    }
+}
+
+#[test]
+fn persistent_failed_spawn_reply_reaps_unannounced_child() {
+    struct RejectSecondSpawn(usize);
+    impl Write for RejectSecondSpawn {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.0 == 2 { return Err(io::ErrorKind::BrokenPipe.into()); }
+            self.0 += 1;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut input = Vec::new();
+    write_frame(&mut input, HELLO, b"token").unwrap();
+    for option in ["1", "2"] {
+        let mut payload = Vec::new();
+        put(&mut payload, "");
+        put(&mut payload, option);
+        payload.extend(encode_request(&SpawnRequest::default()));
+        write_frame(&mut input, SPAWN, &payload).unwrap();
+    }
+    let connection = Connection::new(Box::new(io::Cursor::new(input)), Box::new(RejectSecondSpawn(0)), || Ok(()));
+    let host = Arc::new(Host::new(1));
+    let (events, order) = channel();
+    let result = host.serve(connection, "token", &|_, option| Ok(tracked_child(option.parse().unwrap(), events.clone())));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    for id in [2, 1] {
+        if id == 1 {
+            assert_eq!(host.list_sessions(true).len(), 1);
+            host.get(1).unwrap().pty.kill();
+        }
+        for action in ["kill", "wait", "drop"] {
+            assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), (id, action));
+        }
+    }
+    assert!(host.is_empty());
+    assert!(order.try_recv().is_err());
+}
+
+#[test]
+fn failed_waiter_spawn_still_reaps_child() {
+    let host = Arc::new(Host::new(2));
+    let info = SessionInfo { id: 1, pid: 3, profile_id: None, title: String::new(), cwd: String::new(), cols: 80, rows: 24 };
+    let (events, order) = channel();
+    let result = host.install_with(info, Vec::new(), tracked_child(3, events), |_| Err(io::Error::other("no threads")));
+    assert!(result.is_err());
+    assert!(host.is_empty());
+    for action in ["kill", "wait", "drop"] {
+        assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), (3, action));
+    }
+    assert!(order.try_recv().is_err());
+}
+
+#[test]
+fn attachment_error_preserves_id_but_exit_without_code_is_final() {
+    for (kind, payload, lost, code) in [(ERROR, vec![], Some(8), None), (EXIT, vec![1], Some(8), None),
+        (EXIT, u32::MAX.to_le_bytes().to_vec(), None, None), (EXIT, 7u32.to_le_bytes().to_vec(), None, Some(7))] {
+        let mut frames = Vec::new();
+        write_frame(&mut frames, READY, &[]).unwrap();
+        write_frame(&mut frames, READY, &42u32.to_le_bytes()).unwrap();
+        write_frame(&mut frames, REPLAY, b"history").unwrap();
+        write_frame(&mut frames, DATA, b"last").unwrap();
+        write_frame(&mut frames, kind, &payload).unwrap();
+        let connection = Connection::new(Box::new(io::Cursor::new(frames)), Box::new(io::sink()), || Ok(()));
+        let (mut spawned, replay) = Client::connect(connection, "token").unwrap().attach(8).unwrap();
+        assert_eq!(replay, b"history");
+        let mut output = Vec::new();
+        spawned.reader.read_to_end(&mut output).unwrap();
+        assert_eq!(output, b"last");
+        assert_eq!((spawned.wait)(), code);
+        assert_eq!(spawned.pty.lost_host_session(), lost);
+    }
 }

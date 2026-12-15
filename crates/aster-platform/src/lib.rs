@@ -1,5 +1,10 @@
+pub mod atomic_file;
 pub mod capture;
+pub mod child_pipe;
+pub mod chunk_reader;
 pub mod host;
+pub mod window_wake;
+mod host_backlog;
 pub mod graphics_file;
 pub mod http;
 pub mod instance;
@@ -128,11 +133,13 @@ pub type WindowId = u64;
 
 pub trait Waker: Clone + Send + Sync + 'static {
     fn wake(&self);
+    fn wake_window(&self, _window: WindowId) { self.wake(); }
 }
 
 pub const MAX_CLIPBOARD_IMAGE: usize = 64 * 1024 * 1024;
 
 pub enum ClipboardData { Text(String), Png(Vec<u8>), Dib(Vec<u8>) }
+pub type ClipboardFailure = std::sync::Arc<dyn Fn() + Send + Sync>;
 pub type ClipboardReceiver = Box<dyn FnOnce(std::io::Result<ClipboardData>) + Send>;
 
 pub trait Window {
@@ -161,6 +168,7 @@ pub trait Window {
     fn set_primary_selection(&self, text: &str);
     fn primary_selection_text(&self, target: PasteTarget) -> Option<String>;
     fn terminal_clipboard(&self, images: bool, receive: ClipboardReceiver) -> std::io::Result<()>;
+    fn set_clipboard_failure(&self, _failure: ClipboardFailure) {}
     fn clipboard_queue(&self) -> Option<aster_core::folders::ClipboardQueue> { None }
     fn set_clipboard_text(&self, text: &str);
     fn set_clipboard_html(&self, text: &str, html: &str);
@@ -194,6 +202,8 @@ pub trait WindowHandler<W: WindowSystem> {
     fn event(&mut self, window: &W::Window, event: Event);
     fn hit_test(&mut self, window: &W::Window, x: f32, y: f32) -> HitArea;
     fn redraw(&mut self, window: &W::Window);
+    fn before_wake(&mut self) {}
+    fn before_wait(&mut self, _now: std::time::Instant) -> Option<std::time::Instant> { None }
     fn woken(&mut self, window: &W::Window);
     fn destroyed(&mut self, window: &W::Window);
 }
@@ -239,6 +249,8 @@ pub type ProtectedWriter = Box<dyn Fn(Vec<u8>) -> std::io::Result<()> + Send>;
 pub mod host_transfer;
 
 pub trait Pty: Send + Sync {
+    fn batch_keys(&self) -> bool { false }
+    fn output_may_stay_open(&self) -> bool { false }
     fn repaints_on_resize(&self) -> bool { false }
     fn handover_master(&self) -> Option<std::fs::File> { None }
     fn handover_startup(&self) -> Option<&std::path::Path> { None }
@@ -253,6 +265,7 @@ pub trait Pty: Send + Sync {
     fn kill(&self);
     fn pid(&self) -> u32;
     fn host_session_id(&self) -> Option<u64> { None }
+    fn lost_host_session(&self) -> Option<u64> { None }
     fn detach(&self) {}
     fn wait_host_close(&self, _timeout: std::time::Duration) -> bool { true }
 }
@@ -299,6 +312,7 @@ pub trait Platform: 'static {
     fn attach_delegated_console(_token: &str) -> Result<Spawned, PlatformError> {
         Err(PlatformError::new(0, "console delegation is unsupported"))
     }
+    fn child_pipe(reader: std::io::PipeReader) -> std::io::Result<child_pipe::Pipe>;
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child>;
     fn config_dir() -> Option<PathBuf>;
     fn home_dir() -> Option<PathBuf>;
@@ -313,8 +327,11 @@ pub trait Platform: 'static {
     fn process_cwd(pid: u32) -> Option<String>;
     fn child_processes(pid: u32) -> Vec<String>;
     fn foreground_child(pid: u32) -> Option<(u32, String)>;
+    fn foreground_children(pids: &[u32]) -> Vec<Option<(u32, String)>> {
+        pids.iter().copied().map(Self::foreground_child).collect()
+    }
     fn instance_listen(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>>;
-    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: std::sync::mpsc::Sender<instance::Query>) -> Option<std::sync::mpsc::Receiver<String>>;
+    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: instance::QuerySink) -> Option<std::sync::mpsc::Receiver<String>>;
     fn instance_query(message: &str) -> std::io::Result<String>;
     fn instance_send(message: &str) -> bool;
     fn delegated_instance_listen(_wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>> { None }
@@ -341,11 +358,13 @@ pub trait Platform: 'static {
     fn listen_pty_host(endpoint: &str) -> std::io::Result<Box<dyn host::persistent::Listener>>;
     fn connect_pty_host(endpoint: &str) -> std::io::Result<host::persistent::Connection>;
     fn start_pty_host(endpoint: &str) -> std::io::Result<()>;
+    fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> { Self::create_pty_host_token(path) }
     fn create_pty_host_token(path: &std::path::Path) -> std::io::Result<std::fs::File>;
     fn downloads_dir() -> Option<PathBuf>;
     fn secret_get(key: &str) -> Option<String>;
     fn secret_set(key: &str, value: &str) -> bool;
-    fn secret_delete(key: &str);
+    fn secret_delete(key: &str) { let _ = Self::try_secret_delete(key); }
+    fn try_secret_delete(key: &str) -> bool;
     fn ui_language() -> String;
     fn session_info() -> std::io::Result<aster_core::session_info::SystemInfo>;
     fn os_version() -> String {

@@ -18,6 +18,13 @@ const START_TIMEOUT: Duration = Duration::from_secs(2);
 struct Idle(Option<Instant>);
 
 impl Idle {
+    fn accept_timeout(&self, now: Instant, handover: bool) -> Duration {
+        let max = if handover { POLL } else { Duration::from_secs(1) };
+        let Some(since) = self.0 else { return max };
+        let left = (since + IDLE_TIMEOUT).saturating_duration_since(now).min(max);
+        Duration::from_millis(left.as_nanos().div_ceil(1_000_000) as u64)
+    }
+
     fn expired(&mut self, now: Instant, empty: bool) -> bool {
         if !empty {
             self.0 = None;
@@ -125,11 +132,15 @@ fn saved_ids(node: &NodeState, ids: &mut Vec<Option<u64>>) {
     }
 }
 
-pub fn restore<P: Platform>(windows: &[WindowState]) -> io::Result<HashMap<u64, SessionInfo>> {
-    let mut client = connect::<P>(false)?;
+pub fn restore_ids(windows: &[WindowState]) -> Vec<Option<u64>> {
     let mut ids = Vec::new();
     for tab in windows.iter().flat_map(WindowState::all_tabs) { saved_ids(&tab.root, &mut ids); }
-    let panes = match_sessions(&ids, client.list()?);
+    ids
+}
+
+pub fn restore<P: Platform>(ids: &[Option<u64>]) -> io::Result<HashMap<u64, SessionInfo>> {
+    let mut client = connect::<P>(false)?;
+    let panes = match_sessions(ids, client.list()?);
     Ok(panes.into_iter().flatten().map(|info| (info.id, info)).collect())
 }
 
@@ -234,6 +245,14 @@ fn server<P: Platform>(endpoint: &str) -> io::Result<Option<Server>> {
     Ok(Some(Server {listener,token,host}))
 }
 
+fn start_client(clients: &Arc<AtomicUsize>, serve: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    let client = ClientCount::enter(clients);
+    crate::worker::spawn("aster-pty-host-client", move || {
+        let _client = client;
+        serve();
+    })
+}
+
 fn serve<P: Platform>(endpoint: &str) -> io::Result<()> {
     let Some(Server {mut listener,token,host}) = server::<P>(endpoint)? else { return Ok(()) };
     #[cfg(target_os = "linux")]
@@ -242,18 +261,26 @@ fn serve<P: Platform>(endpoint: &str) -> io::Result<()> {
     let mut idle = Idle::default();
     tracing::info!("persistent terminal host started");
     loop {
+        let empty = clients.load(Ordering::Acquire) == 0 && host.is_empty();
+        if idle.expired(Instant::now(), empty) {
+            tracing::info!("persistent terminal host stopped after idle timeout");
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         if clients.load(Ordering::Acquire) == 0 {
             if let Some(upgrade) = &mut upgrade {
                 if let Err(e) = upgrade.check(&host,&*listener,endpoint,&token) { tracing::warn!("terminal host replacement deferred: {e}"); }
             }
         }
-        if let Some(connection) = listener.accept(POLL)? {
-            let client = ClientCount::enter(&clients);
+        #[cfg(target_os = "linux")]
+        let handover = upgrade.is_some() && clients.load(Ordering::Acquire) == 0;
+        #[cfg(not(target_os = "linux"))]
+        let handover = false;
+        if let Some(connection) = listener.accept(idle.accept_timeout(Instant::now(), handover))? {
+            idle.0 = None;
             let host = host.clone();
             let token = token.clone();
-            std::thread::Builder::new().name("aster-pty-host-client".into()).spawn(move || {
-                let _client = client;
+            if let Err(error) = start_client(&clients, move || {
                 let spawn = |request: &SpawnRequest, options: &str| {
                     let stream: Option<Stream> = if options.is_empty() { None } else {
                         Some(serde_json::from_str(options).map_err(|error| PlatformError::new(-1, format!("invalid terminal stream options: {error}")))?)
@@ -265,12 +292,10 @@ fn serve<P: Platform>(endpoint: &str) -> io::Result<()> {
                         tracing::warn!("persistent terminal host connection: {error}");
                     }
                 }
-            })?;
-        }
-        let empty = clients.load(Ordering::Acquire) == 0 && host.is_empty();
-        if idle.expired(Instant::now(), empty) {
-            tracing::info!("persistent terminal host stopped after idle timeout");
-            return Ok(());
+            }) {
+                tracing::warn!("terminal host client: {error}");
+                std::thread::sleep(POLL);
+            }
         }
     }
 }

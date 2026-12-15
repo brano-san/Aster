@@ -36,10 +36,11 @@ pub fn set(key: &str, value: &str) -> bool {
     unsafe { CredWriteW(&cred, 0).is_ok() }
 }
 
-pub fn delete(key: &str) {
-    let Some(name) = target(key) else { return };
-    unsafe {
-        let _ = CredDeleteW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None);
+pub fn delete(key: &str) -> bool {
+    let Some(name) = target(key) else { return false };
+    match unsafe { CredDeleteW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None) } {
+        Ok(()) => true,
+        Err(error) => error.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult(),
     }
 }
 

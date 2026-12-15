@@ -5,7 +5,7 @@ use aster_serial::session::{self, DriverControl, Input};
 use aster_serial::settings::{self, Settings};
 use crossbeam_channel::{bounded, select, unbounded, Receiver, Sender};
 use std::io::{self, Write};
-use crate::session_output::Output;
+use crate::session_output::Display;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -72,7 +72,7 @@ impl Serial {
 
     fn connect_with(&mut self, open: impl FnOnce(&Settings) -> Result<session::Connection, String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> Spawned {
         let (input, keys) = unbounded();
-        let (output, rx) = unbounded();
+        let output = Arc::new(Display::default());
         let (drained, finished) = bounded::<()>(0);
         let settings = self.settings.clone();
         self.applied_baud.store(0, Ordering::Relaxed);
@@ -80,7 +80,7 @@ impl Serial {
         self.input = Some(input.clone());
         let spawned = Spawned {
             pty: Box::new(Line(input.clone())),
-            reader: Box::new(Output::new(rx, Some(drained))),
+            reader: Box::new(output.reader(drained)),
             writer: Box::new(Keys(input)),
             raw: None,
             wait: Box::new(move || {
@@ -91,7 +91,7 @@ impl Serial {
                             DriverControl::Baud(baud) => applied_baud.store(baud, Ordering::Relaxed),
                             DriverControl::BaudFailed(baud, error) => report(aster_core::i18n::serial_baud_failed(baud, &error)),
                             DriverControl::BreakFailed(error) => report(aster_core::i18n::serial_break_failed(&error)),
-                        })
+                        }, || report(aster_core::i18n::t("remote output exceeds the size limit").to_owned()))
                     }
                     Err(error) => {
                         let message = match error.strip_prefix(&format!("Cannot open {}: ", settings.port)) {
@@ -102,7 +102,7 @@ impl Serial {
                         Some(1)
                     }
                 };
-                drop(output);
+                output.finish();
                 let _ = finished.recv();
                 code
             }),
@@ -147,8 +147,9 @@ impl Serial {
     }
 }
 
-fn forward(connection: session::Connection, keys: &Receiver<Input>, output: &Sender<Vec<u8>>, control: impl Fn(DriverControl)) -> Option<u32> {
+fn forward(connection: session::Connection, keys: &Receiver<Input>, output: &Display, control: impl Fn(DriverControl), overrun: impl FnOnce()) -> Option<u32> {
     let mut events = connection.control;
+    let mut failure = None;
     loop {
         select! {
             recv(keys) -> message => {
@@ -161,7 +162,8 @@ fn forward(connection: session::Connection, keys: &Receiver<Input>, output: &Sen
             },
             recv(connection.output) -> result => match result {
                 Ok(bytes) => {
-                    if output.send(bytes).is_err() {
+                    if let Err(error) = output.try_append(&bytes) {
+                        failure = Some(error.kind());
                         let _ = connection.input.send(Input::Close);
                         break;
                     }
@@ -175,11 +177,20 @@ fn forward(connection: session::Connection, keys: &Receiver<Input>, output: &Sen
         }
     }
     let code = connection.exit.recv().ok();
-    for bytes in connection.output.try_iter() {
-        let _ = output.send(bytes);
+    if failure.is_none() {
+        for bytes in connection.output.try_iter() {
+            if let Err(error) = output.try_append(&bytes) {
+                failure = Some(error.kind());
+                break;
+            }
+        }
     }
     for event in events.try_iter() {
         control(event);
+    }
+    if failure == Some(io::ErrorKind::WouldBlock) {
+        overrun();
+        return Some(1);
     }
     code
 }

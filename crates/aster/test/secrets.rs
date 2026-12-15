@@ -7,6 +7,15 @@ use std::sync::Mutex;
 struct OsStore {
     calls: AtomicUsize,
     memory: Memory,
+    refuse_delete: AtomicBool,
+}
+
+impl SystemStore for OsStore {
+    fn try_delete(&self, key: &str) -> bool {
+        if self.refuse_delete.load(Ordering::SeqCst) { return false; }
+        self.delete(key);
+        true
+    }
 }
 
 impl SecretStore for OsStore {
@@ -367,4 +376,30 @@ fn key_file_import_resolves_the_actual_public_key_fingerprint() {
     std::fs::remove_file(path).unwrap();
     assert_eq!(h.secrets.key_file("work key").as_deref(), Some(value));
     assert_eq!(h.secrets.key_file("SHA256:1Lt0B6m58n9i5yp9hABit7qhCJ/7aR7kRxt8QRziO8k").as_deref(), Some(value));
+}
+
+#[test]
+fn failed_system_delete_is_not_forgotten() {
+    let h = Harness::start(String::new());
+    h.os.memory.set("key", "original");
+    h.os.refuse_delete.store(true, Ordering::SeqCst);
+    let route = WindowSecrets::new(h.secrets.clone(), |_, _| unreachable!());
+    assert_eq!(route.wait(SecretUse::Write("key".into(), None)), Err(VaultIssue::SaveFailed));
+    assert_eq!(route.get("key").as_deref(), Some("original"));
+}
+
+#[test]
+fn queued_delete_is_not_confirmed_before_unlock() {
+    let mut vault = Vault::default();
+    vault.set("ssh-password", "ssh:me@box:22", "saved");
+    let h = Harness::start(vault.seal("master"));
+    let (asks, prompts) = bounded(1);
+    let route = WindowSecrets::new(h.secrets.clone(), move |_, reply| asks.send(reply).unwrap());
+    let (done, results) = bounded(1);
+    route.use_secret(SecretUse::Write("ssh:me@box:22".into(), None), move |result| done.send(result).unwrap());
+    let reply = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(results.try_recv().is_err());
+    reply(Some("master".into()));
+    assert_eq!(results.recv_timeout(Duration::from_secs(15)).unwrap(), Ok(None));
+    assert!(Vault::open(&h.sealed.lock().unwrap(), "master").unwrap().secrets.is_empty());
 }

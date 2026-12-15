@@ -53,6 +53,8 @@ impl Drop for ConPty {
 }
 
 impl Pty for ConPty {
+    fn batch_keys(&self) -> bool { true }
+    fn output_may_stay_open(&self) -> bool { true }
     fn repaints_on_resize(&self) -> bool { true }
 
     fn resize(&self, cols: u16, rows: u16) { self.0.signal.resize(cols, rows, false); }
@@ -71,33 +73,13 @@ impl Pty for ConPty {
 }
 
 pub fn quote_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '"']) {
-        return arg.to_owned();
-    }
-    let mut out = String::from('"');
-    let mut slashes = 0;
-    for c in arg.chars() {
-        match c {
-            '\\' => slashes += 1,
-            '"' => {
-                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
-                out.push('"');
-                slashes = 0;
-            }
-            _ => {
-                out.extend(std::iter::repeat_n('\\', slashes));
-                out.push(c);
-                slashes = 0;
-            }
-        }
-    }
-    out.extend(std::iter::repeat_n('\\', slashes * 2));
-    out.push('"');
+    let mut out = String::with_capacity(arg.len() + 2);
+    crate::arguments::append_arg(&mut out, arg, crate::arguments::QuoteMode::IfNeeded);
     out
 }
 
 pub fn command_line(command: &str, args: &[String]) -> String {
-    std::iter::once(quote_arg(command)).chain(args.iter().map(|a| quote_arg(a))).collect::<Vec<_>>().join(" ")
+    crate::arguments::join(std::iter::once(command).chain(args.iter().map(String::as_str)), crate::arguments::QuoteMode::IfNeeded)
 }
 
 fn environment(overrides: &[(String, String)], local: Option<&aster_core::environment::LocalEnvironment>) -> Vec<u16> {

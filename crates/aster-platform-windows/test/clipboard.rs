@@ -17,7 +17,7 @@ impl Access for Fake {
     }
     fn close(&mut self) {}
     fn read(&mut self, _: bool) -> Option<io::Result<ClipboardData>> { Some(Ok(ClipboardData::Text(self.content.clone()))) }
-    fn write(&mut self, text: String, _: Option<String>) { self.content = text; }
+    fn write(&mut self, text: String, _: Option<String>) -> bool { self.content = text; true }
 }
 
 fn fake(busy: usize) -> (Clipboard, mpsc::Sender<()>, Arc<AtomicUsize>) {
@@ -98,4 +98,110 @@ fn a_pending_folder_copy_keeps_its_place_before_a_paste() {
     tx.send("folder".into()).unwrap();
     release.send(()).unwrap();
     assert_eq!(paste.recv_timeout(Duration::from_secs(3)).unwrap(), (2, "folder".into()));
+}
+
+struct CountWrites {
+    ready: mpsc::Sender<()>,
+    gate: mpsc::Receiver<()>,
+    started: bool,
+    bytes: Arc<AtomicUsize>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl Access for CountWrites {
+    fn open(&mut self) -> bool {
+        if !self.started {
+            self.started = true;
+            self.ready.send(()).unwrap();
+            self.gate.recv().unwrap();
+        }
+        true
+    }
+    fn close(&mut self) {}
+    fn read(&mut self, _: bool) -> Option<io::Result<ClipboardData>> { Some(Ok(ClipboardData::Text("value".into()))) }
+    fn write(&mut self, text: String, _: Option<String>) -> bool {
+        self.bytes.fetch_add(text.len(), Ordering::SeqCst);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+#[test]
+fn busy_clipboard_bounds_bytes_and_deferred_wait() {
+    let (release, gate) = mpsc::channel();
+    let (ready, entered) = mpsc::channel();
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let clipboard = Clipboard::start(CountWrites { ready, gate, started: false, bytes: bytes.clone(), writes: writes.clone() }).unwrap();
+    let first = read(&clipboard, 0);
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let block = "x".repeat(4 * 1024 * 1024);
+    for _ in 0..32 { clipboard.write(&block, None); }
+    let last = read(&clipboard, 1);
+    release.send(()).unwrap();
+    first.recv_timeout(Duration::from_secs(5)).unwrap();
+    last.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (calls, bytes) = (writes.load(Ordering::SeqCst), bytes.load(Ordering::SeqCst));
+    println!("publications={calls} queued_text_bytes={bytes}");
+    assert_eq!((calls, bytes), (1, block.len()));
+}
+
+#[test]
+fn failed_copy_does_not_paste_previous_text() {
+    let (release, gate) = mpsc::channel();
+    let (ready, entered) = mpsc::channel();
+    let mut clipboard = Clipboard::start(CountWrites {
+        ready, gate, started: false, bytes: Arc::default(), writes: Arc::default(),
+    }).unwrap();
+    let (notice, error) = mpsc::channel();
+    clipboard.failure = Some(Arc::new(move || notice.send(()).unwrap()));
+    let before = read(&clipboard, 0);
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    clipboard.write("not published", None);
+    clipboard.queue.lock().unwrap().jobs.back_mut().unwrap().deadline = Instant::now();
+    let (send, failed) = mpsc::channel();
+    clipboard.read(false, Box::new(move |result| send.send(result.err().map(|e| e.kind())).unwrap())).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(before.recv_timeout(Duration::from_secs(5)).unwrap().1, "value");
+    error.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(failed.recv_timeout(Duration::from_secs(5)).unwrap(), Some(io::ErrorKind::ResourceBusy));
+    assert_eq!(read(&clipboard, 1).recv_timeout(Duration::from_secs(5)).unwrap().1, "value");
+}
+
+#[test]
+fn deferred_copy_expires_without_blocking_later_operations() {
+    let (clipboard, release, _) = fake(0);
+    let (answer, wait) = mpsc::channel();
+    let (entered, ready) = mpsc::channel();
+    clipboard.deferred()(Box::new(move || {
+        entered.send(()).unwrap();
+        wait.recv().ok()
+    }));
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (send, failed) = mpsc::channel();
+    clipboard.read(false, Box::new(move |result| send.send(result.is_err()).unwrap())).unwrap();
+    assert!(failed.recv_timeout(Duration::from_secs(5)).unwrap());
+    release.send(()).unwrap();
+    assert_eq!(read(&clipboard, 1).recv_timeout(Duration::from_secs(5)).unwrap().1, "old");
+    answer.send("late".into()).unwrap();
+}
+
+#[test]
+fn full_clipboard_rejects_work_before_copying_payload() {
+    let (clipboard, release, _) = fake(0);
+    let (ready, wait) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    clipboard.deferred()(Box::new(move || {
+        ready.send(()).unwrap();
+        gate.recv().ok()
+    }));
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(clipboard.publish(MAX_BYTES + 1, || panic!()).is_err());
+    for _ in 0..MAX_OPERATIONS {
+        clipboard.read(false, Box::new(|_| {})).unwrap();
+    }
+    assert!(clipboard.read(false, Box::new(|_| {})).is_err());
+    assert!(clipboard.publish(1, || panic!()).is_err());
+    release.send(()).unwrap();
+    resume.send("folder".into()).unwrap();
 }

@@ -3,14 +3,31 @@ use aster_core::settings::VaultIssue;
 use aster_vault::config::{is_encrypted, ConfigCipher};
 use aster_vault::{Vault, VaultError};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub struct ConfigAccess {
     cipher: Option<ConfigCipher>,
     skipped: bool,
-    sync_written: bool,
+}
+
+#[derive(Default)]
+pub struct SettingsWrites {
+    pub revision: u64,
+    error: Option<String>,
+}
+
+impl SettingsWrites {
+    pub fn commit(&mut self, revision: u64, error: Option<String>) -> bool {
+        if self.revision != revision { return false; }
+        self.error = error;
+        true
+    }
+
+    pub fn status(&self, read_error: Option<String>) -> Option<String> {
+        self.error.clone().or(read_error)
+    }
 }
 
 fn lock_config(path: &Path) -> io::Result<fs::File> {
@@ -146,8 +163,13 @@ impl ConfigAccess {
         config.vault.sealed = match &existing {
             Some(disk) => {
                 let disk = self.read_writable(path, disk)?;
-                if let Some(base) = base.filter(|base| self.sync_written && *base != &disk) {
-                    *config = aster_core::sync::rebase_settings(base, config, &disk).map_err(invalid_data)?;
+                if let Some(base) = base.filter(|base| *base != &disk) {
+                    let merged = aster_core::sync::rebase_settings(base, config, &disk).map_err(invalid_data)?;
+                    let preserved = aster_core::sync::rebase_settings(base, &disk, &merged).map_err(invalid_data)?;
+                    if preserved != merged {
+                        return Err(io::Error::new(io::ErrorKind::AlreadyExists, aster_core::i18n::t("The config file changed on disk").to_owned()));
+                    }
+                    *config = merged;
                 }
                 disk.vault.sealed
             }
@@ -242,7 +264,6 @@ impl ConfigAccess {
         ensure_writable(&self.parse_document(path, &current).map_err(invalid_data)?)?;
         if current != text {
             write_document(path, text, self.cipher.as_ref(), Some(Some(&disk)))?;
-            self.sync_written = true;
         }
         Ok(())
     }
@@ -320,36 +341,16 @@ pub(crate) fn write_text(path: &Path, text: &str, expected: Option<Option<&str>>
     if permissions.as_ref().is_some_and(fs::Permissions::readonly) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "configuration is read-only"));
     }
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let temp = target.with_extension(format!("toml.{}.{nonce}.tmp", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp)?;
-    let result = (|| {
-        if let Some(permissions) = &permissions {
-            file.set_permissions(permissions.clone())?;
-        }
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
+    aster_platform::atomic_file::replace::<crate::Native>(&target, text.as_bytes(), permissions.as_ref(), |temp| {
         if let Some(expected) = expected {
             expect_source(source(&target)?.as_deref(), expected)?;
         }
         #[cfg(windows)]
         if permissions.is_some() {
-            return aster_platform_windows::replace_file(&target, &temp);
+            return aster_platform_windows::replace_file(&target, temp);
         }
-        fs::rename(&temp, &target)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
+        fs::rename(temp, &target)
+    })
 }
 
 #[cfg(test)]

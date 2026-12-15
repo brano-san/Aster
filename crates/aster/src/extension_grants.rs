@@ -30,16 +30,10 @@ pub fn status(root: Option<&Path>, manifest: &Manifest) -> Option<Status> {
 }
 
 pub fn save(root: Option<&Path>, grant: &Grant, allow: bool) -> io::Result<()> {
-    use std::io::Write;
     let target = path(root, grant)?;
     fs::create_dir_all(target.parent().unwrap())?;
-    let temporary = target.with_extension(format!("{}.tmp", std::process::id()));
     let bytes = serde_json::to_vec(&allow.then_some(&grant.permissions))?;
-    let mut file = fs::File::create(&temporary)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(temporary, target)
+    aster_platform::atomic_file::write::<crate::Native>(&target, &bytes)
 }
 
 #[cfg(test)]

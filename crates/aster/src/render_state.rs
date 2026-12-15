@@ -1,0 +1,53 @@
+use std::time::{Duration, Instant};
+
+const DELAYS: [u64; 3] = [100, 400, 1600];
+
+#[derive(Default)]
+pub struct Retry {
+    attempts: usize,
+    retry: Option<Instant>,
+    model: Option<Instant>,
+}
+
+impl Retry {
+    pub fn ready(&self) -> bool { self.attempts <= DELAYS.len() && self.retry.is_none() }
+
+    pub fn failed(&mut self, now: Instant) -> Option<u32> {
+        let delay = DELAYS.get(self.attempts);
+        self.attempts += 1;
+        self.retry = Some(now + Duration::from_millis(*delay?));
+        Some(self.delay(now))
+    }
+
+    pub fn restored(&mut self) {
+        self.retry = None;
+        self.attempts = 0;
+    }
+
+    pub fn shown(&mut self) -> bool {
+        if self.attempts <= DELAYS.len() { return false; }
+        self.restored();
+        true
+    }
+
+    pub fn schedule(&mut self, now: Instant, ms: u32) -> u32 {
+        self.model = Some(now + Duration::from_millis(ms.into()));
+        self.delay(now)
+    }
+
+    fn delay(&self, now: Instant) -> u32 {
+        let deadline = self.model.into_iter().chain(self.retry).min().expect("timer deadline");
+        deadline.saturating_duration_since(now).as_nanos().div_ceil(1_000_000).max(1) as u32
+    }
+
+    pub fn timer(&mut self, now: Instant) -> (bool, Option<u32>) {
+        if self.model.is_some_and(|at| at <= now) { self.model = None; }
+        let ready = self.retry.is_some_and(|at| at <= now);
+        if ready { self.retry = None; }
+        (ready, (self.retry.is_some() || self.model.is_some()).then(|| self.delay(now)))
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/render_state.rs"]
+mod tests;

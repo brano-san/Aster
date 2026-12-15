@@ -50,6 +50,8 @@ struct UnixPty {
 }
 
 impl Pty for UnixPty {
+    fn batch_keys(&self) -> bool { true }
+    fn output_may_stay_open(&self) -> bool { true }
     fn handover_master(&self) -> Option<File> { self.wake.as_ref()?; self.master.try_clone().ok() }
 
     fn handover_startup(&self) -> Option<&std::path::Path> { self.startup.as_ref().map(|s| s.path()) }

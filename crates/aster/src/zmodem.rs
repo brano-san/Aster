@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_WAITING: usize = 64 * 1024;
+const PREFIX_IDLE: Duration = Duration::from_millis(100);
+const PREFIX: &[u8; 5] = b"**\x18B0";
 const RECEIVE_IDLE: Duration = Duration::from_secs(15);
 const STATUS_EVERY: Duration = Duration::from_millis(250);
 const LINE_END: [&[u8]; 3] = [b"\r", b"\n\x8a", b"\x11"];
@@ -42,7 +44,8 @@ impl Outcome {
     }
 
     pub fn passthrough(&mut self, bytes: &[u8]) {
-        self.raw = self.terminal.len()..self.terminal.len() + bytes.len();
+        if self.raw.end != self.terminal.len() { self.raw.start = self.terminal.len(); }
+        self.raw.end = self.terminal.len() + bytes.len();
         self.terminal.extend_from_slice(bytes);
     }
 
@@ -56,8 +59,20 @@ impl Outcome {
     }
 }
 
+const FILE_BLOCK: usize = 64 * 1024;
+
+fn receive_file<W: Write>(file: W) -> std::io::BufWriter<W> {
+    std::io::BufWriter::with_capacity(FILE_BLOCK, file)
+}
+
+fn finish_file<W: Write>(mut file: std::io::BufWriter<W>) -> std::io::Result<()> {
+    let result = file.flush();
+    drop(file.into_parts());
+    result
+}
+
 struct Incoming {
-    file: std::fs::File,
+    file: std::io::BufWriter<std::fs::File>,
     target: Target,
     name: String,
     written: u64,
@@ -69,28 +84,57 @@ enum Mode {
     Asking { waiting: Vec<u8> },
     Receiving { rx: Receiver, file: Option<Box<Incoming>>, deadline: Instant, shown: Instant },
     Offered { waiting: Vec<u8> },
-    Sending { tx: Box<Sender>, names: Vec<String>, sizes: Vec<u64>, shown: Instant },
+    Sending { tx: Box<Sender>, names: Vec<String>, sizes: Vec<u64>, shown: Instant, deadline: Option<Instant> },
 }
 
 pub struct Transfer {
     mode: Mode,
     downloads: PathBuf,
     trailer: Vec<&'static [u8]>,
+    prefix: Option<(usize, Instant)>,
 }
 
-struct LocalFile(std::fs::File, u64);
+struct LocalFile {
+    file: std::fs::File,
+    len: u64,
+    window: Vec<u8>,
+    start: u64,
+    next: u64,
+}
+
+fn read_file(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> usize {
+    #[cfg(test)]
+    tests::READS.with(|n| n.set(n.get() + 1));
+    #[cfg(windows)]
+    let read = std::os::windows::fs::FileExt::seek_read(file, buf, offset);
+    #[cfg(unix)]
+    let read = std::os::unix::fs::FileExt::read_at(file, buf, offset);
+    read.unwrap_or(0)
+}
 
 impl Source for LocalFile {
-    fn len(&self) -> u64 {
-        self.1
-    }
+    fn len(&self) -> u64 { self.len }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> usize {
-        #[cfg(windows)]
-        let read = std::os::windows::fs::FileExt::seek_read(&self.0, buf, offset);
-        #[cfg(unix)]
-        let read = std::os::unix::fs::FileExt::read_at(&self.0, buf, offset);
-        read.unwrap_or(0)
+        if buf.is_empty() || offset >= self.len { return 0; }
+        let remaining = self.len - offset;
+        if remaining <= 1024 || remaining <= buf.len() as u64 {
+            self.window = Vec::new();
+            let count = remaining.min(buf.len() as u64) as usize;
+            return read_file(&self.file, offset, &mut buf[..count]);
+        }
+        if offset != self.next || offset < self.start || offset - self.start >= self.window.len() as u64 {
+            self.start = offset;
+            let block = ((remaining - 1) / 1024 * 1024).min(FILE_BLOCK as u64) as usize;
+            self.window.resize(block, 0);
+            let n = read_file(&self.file, offset, &mut self.window);
+            self.window.truncate(n);
+        }
+        let available = &self.window[(offset - self.start) as usize..];
+        let count = buf.len().min(available.len());
+        buf[..count].copy_from_slice(&available[..count]);
+        self.next = offset + count as u64;
+        count
     }
 }
 
@@ -111,7 +155,7 @@ fn abort_sequence() -> Vec<u8> {
 
 impl Transfer {
     pub fn new(downloads: PathBuf) -> Self {
-        Self { mode: Mode::Idle, downloads, trailer: Vec::new() }
+        Self { mode: Mode::Idle, downloads, trailer: Vec::new(), prefix: None }
     }
 
     #[cfg(test)]
@@ -124,7 +168,6 @@ impl Transfer {
         matches!(self.mode, Mode::Asking { .. })
     }
 
-    #[cfg(test)]
     pub fn active(&self) -> bool {
         !matches!(self.mode, Mode::Idle)
     }
@@ -132,13 +175,13 @@ impl Transfer {
     #[cfg(test)]
     pub fn input(&mut self, bytes: &[u8]) -> Outcome {
         let mut out = Outcome::default();
-        self.input_into(bytes, &mut out);
+        if let Some(plain) = self.input_into(bytes, &mut out) { out.passthrough(plain); }
         out
     }
 
-    pub fn input_into(&mut self, bytes: &[u8], out: &mut Outcome) {
+    pub fn input_into<'a>(&mut self, bytes: &'a [u8], out: &mut Outcome) -> Option<&'a [u8]> {
         match &mut self.mode {
-            Mode::Idle => self.idle(bytes, out),
+            Mode::Idle => return self.idle(bytes, out),
             Mode::Receiving { .. } => self.receive(bytes, out),
             Mode::Asking { waiting } | Mode::Offered { waiting } => {
                 waiting.extend_from_slice(bytes);
@@ -151,6 +194,7 @@ impl Transfer {
             }
             Mode::Sending { .. } => self.send(bytes, out),
         }
+        None
     }
 
     fn strip<'a>(&mut self, mut bytes: &'a [u8]) -> &'a [u8] {
@@ -169,25 +213,64 @@ impl Transfer {
         bytes
     }
 
-    fn idle(&mut self, bytes: &[u8], out: &mut Outcome) {
+    pub fn prefix_pending(&self) -> bool { self.prefix.is_some() }
+
+    pub fn flush_prefix(&mut self, out: &mut Outcome) {
+        if let Some((len, _)) = self.prefix.take() { out.passthrough(&PREFIX[..len]); }
+    }
+
+    fn plain<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        let keep = (1..=bytes.len().min(PREFIX.len())).rev().find(|&len| bytes.ends_with(&PREFIX[..len])).unwrap_or(0);
+        if keep != 0 { self.prefix = Some((keep, Instant::now() + PREFIX_IDLE)); }
+        &bytes[..bytes.len() - keep]
+    }
+
+    fn idle<'a>(&mut self, bytes: &'a [u8], out: &mut Outcome) -> Option<&'a [u8]> {
         let bytes = self.strip(bytes);
+        if bytes.is_empty() { return None; }
+        if let Some((held, _)) = self.prefix.take() {
+            let count = bytes.len().min(PREFIX.len());
+            let mut bridge = [0; PREFIX.len() * 2];
+            bridge[..held].copy_from_slice(&PREFIX[..held]);
+            bridge[held..held + count].copy_from_slice(&bytes[..count]);
+            let bridge = &bridge[..held + count];
+            if let Some((at, kind)) = detect(bridge) {
+                out.passthrough(&bridge[..at]);
+                self.offer(kind, [&bridge[at..held], bytes].concat(), out);
+                return None;
+            }
+            if bytes.len() < PREFIX.len() {
+                out.passthrough(self.plain(bridge));
+                return None;
+            }
+            out.passthrough(&PREFIX[..held]);
+        }
         match detect(bytes) {
-            None => out.passthrough(bytes),
+            None => {
+                let plain = self.plain(bytes);
+                if out.terminal.is_empty() { return Some(plain); }
+                out.passthrough(plain);
+            }
             Some((at, kind)) => {
                 out.passthrough(&bytes[..at]);
-                self.trailer.clear();
-                match kind {
-                    Detected::Receive => {
-                        out.say(Message::Incoming);
-                        self.mode = Mode::Asking { waiting: bytes[at..].to_vec() };
-                        out.note = Some(Note::Incoming);
-                    }
-                    Detected::Send => {
-                        out.say(Message::Offered);
-                        self.mode = Mode::Offered { waiting: bytes[at..].to_vec() };
-                        out.note = Some(Note::AwaitingFiles);
-                    }
-                }
+                self.offer(kind, bytes[at..].to_vec(), out);
+            }
+        }
+        None
+    }
+
+    fn offer(&mut self, kind: Detected, waiting: Vec<u8>, out: &mut Outcome) {
+        self.trailer.clear();
+        match kind {
+            Detected::Receive => {
+                out.say(Message::Incoming);
+                self.mode = Mode::Asking { waiting };
+                out.note = Some(Note::Incoming);
+            }
+            Detected::Send => {
+                out.say(Message::Offered);
+                self.mode = Mode::Offered { waiting };
+                out.note = Some(Note::AwaitingFiles);
             }
         }
     }
@@ -196,7 +279,7 @@ impl Transfer {
         self.mode = Mode::Idle;
         self.trailer = trailer.to_vec();
         out.note = Some(Note::Ended);
-        self.idle(rest, out);
+        if let Some(plain) = self.idle(rest, out) { out.passthrough(plain); }
     }
 
     pub fn accept(&mut self) -> Outcome {
@@ -223,7 +306,7 @@ impl Transfer {
                         Ok(Destination::Collision { .. }) => unreachable!(),
                         Ok(Destination::File(target, f)) => {
                             out.say(Message::Receive(format!("{name}{}",size.map(|s| format!(" ({})",human(s))).unwrap_or_default())));
-                            *file = Some(Box::new(Incoming { file: f, target, name, written: 0, size }));
+                            *file = Some(Box::new(Incoming { file: receive_file(f), target, name, written: 0, size }));
                         }
                         Err(e) => {
                             out.say(Message::Save(name,e.to_string()));
@@ -252,7 +335,12 @@ impl Transfer {
                 }
                 RxEvent::FileEnd => {
                     if let Some(f) = file.take() {
-                        drop(f.file);
+                        if finish_file(f.file).is_err() {
+                            out.say(Message::Write(f.name));
+                            out.write.push(rx.abort());
+                            ended = Some(&[][..]);
+                            break;
+                        }
                         match f.target.finish() {
                             Ok(path) => out.say(Message::Saved(f.name,path.display().to_string())),
                             Err(e) => { out.say(Message::Save(f.name,e.to_string())); out.write.push(rx.abort()); ended = Some(&[][..]); break; }
@@ -277,11 +365,12 @@ impl Transfer {
     }
 
     fn send(&mut self, bytes: &[u8], out: &mut Outcome) {
-        let Mode::Sending { tx, names, sizes, shown } = &mut self.mode else { return };
+        let Mode::Sending { tx, names, sizes, shown, deadline } = &mut self.mode else { return };
         let mut ended = None;
         for event in tx.feed(bytes) {
             match event {
                 TxEvent::Progress { file, sent } => {
+                    if deadline.is_some() { *deadline = Some(Instant::now() + RECEIVE_IDLE); }
                     if shown.elapsed() >= STATUS_EVERY {
                         *shown = Instant::now();
                         let total = sizes.get(file).copied().unwrap_or(0).max(1);
@@ -331,18 +420,38 @@ impl Transfer {
             return out;
         }
         out.say(Message::Sending(names.join(", ")));
-        self.mode = Mode::Sending { tx: Box::new(Sender::new(files)), names, sizes, shown: Instant::now() };
+        self.mode = Mode::Sending { tx: Box::new(Sender::new(files)), names, sizes, shown: Instant::now(), deadline: None };
         out.note = Some(Note::Running);
         self.send(&waiting, &mut out);
         out
     }
 
+    pub fn waiting_for_receiver(&self) -> bool {
+        matches!(self.mode, Mode::Sending { deadline: None, .. })
+    }
+
+    pub fn control_written(&mut self, when: Instant) {
+        if let Mode::Sending { deadline, .. } = &mut self.mode {
+            *deadline = Some(when + RECEIVE_IDLE);
+        }
+    }
+
     pub fn receive_deadline(&self) -> Option<Instant> {
-        if let Mode::Receiving { deadline, .. } = self.mode { Some(deadline) } else { None }
+        if let Some((_, deadline)) = self.prefix { return Some(deadline); }
+        match self.mode {
+            Mode::Receiving { deadline, .. } => Some(deadline),
+            Mode::Sending { deadline, .. } => deadline,
+            _ => None,
+        }
     }
 
     pub fn expire(&mut self, now: Instant) -> Option<Outcome> {
         if now < self.receive_deadline()? { return None; }
+        if self.prefix_pending() {
+            let mut out = Outcome::default();
+            self.flush_prefix(&mut out);
+            return Some(out);
+        }
         let mut out = self.cancel();
         let reason = aster_core::i18n::tf("The operation timed out: {error}", &[("error", "ZMODEM")]);
         out.terminal.extend_from_slice(format!("[{reason}]\r\n").as_bytes());
@@ -370,8 +479,9 @@ impl Transfer {
     }
 
     pub fn poll(&mut self, out: &mut Outcome) -> Option<Vec<u8>> {
-        let Mode::Sending { tx, .. } = &mut self.mode else { return None };
+        let Mode::Sending { tx, deadline, .. } = &mut self.mode else { return None };
         let block = tx.poll();
+        if block.is_some() { *deadline = None; }
         if tx.finished() { self.send(&[], out); }
         block
     }
@@ -385,7 +495,7 @@ fn open(path: &Path) -> Result<SendFile, Message> {
     let file = std::fs::File::open(path).map_err(|e| Message::Read(path.display().to_string(), e.to_string()))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    Ok(SendFile { name, modified, source: Box::new(LocalFile(file, meta.len())) })
+    Ok(SendFile { name, modified, source: Box::new(LocalFile { file, len: meta.len(), window: Vec::new(), start: 0, next: 0 }) })
 }
 
 #[cfg(test)]

@@ -1,10 +1,10 @@
 use std::io;
-use aster_platform::instance::{self as wire, Query};
+use aster_platform::instance::{self as wire, QuerySink};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
 fn same_user(stream: &UnixStream) -> io::Result<()> {
@@ -30,7 +30,7 @@ fn path() -> PathBuf {
 
 pub fn listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> { listen_inner(wake, None) }
 
-pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: Sender<Query>) -> Option<Receiver<String>> { listen_inner(wake, Some(queries)) }
+pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: QuerySink) -> Option<Receiver<String>> { listen_inner(wake, Some(queries)) }
 
 fn lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -62,7 +62,7 @@ fn bind_listener(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<Sender<Query>>) -> Option<Receiver<String>> {
+fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>) -> Option<Receiver<String>> {
     let listener = bind_listener(&path()).ok()?;
     let (tx, rx) = channel();
     let spawned = std::thread::Builder::new().name("aster-instance".into()).spawn(move || {
@@ -82,11 +82,14 @@ fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<Sender<Query>
 pub fn query(message: &str) -> io::Result<String> {
     let mut stream = UnixStream::connect(path())?;
     same_user(&stream)?;
-    stream.set_read_timeout(Some(wire::CLIENT_READ_TIMEOUT))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
     wire::write_request(&mut stream, message)?;
     stream.shutdown(std::net::Shutdown::Write)?;
-    wire::read_reply(&mut stream)
+    query_reply(&mut stream)
+}
+
+fn query_reply(stream: &mut UnixStream) -> io::Result<String> {
+    wire::read_reply_timed(stream, |s, left| s.set_read_timeout(Some(left)))
 }
 
 fn deliver(mut stream: UnixStream, message: &str, check: impl FnOnce(&UnixStream) -> io::Result<()>) -> io::Result<()> {

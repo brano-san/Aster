@@ -1,11 +1,12 @@
 use aster_core::command_history::Entry;
 use aster_platform::WindowId;
-use crossbeam_channel::{unbounded, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::time::{Duration, Instant, SystemTime};
 
 const CAP: usize = 10_000;
 const PRUNE: usize = 1000;
@@ -20,21 +21,91 @@ pub enum Reply {
     Loaded(WindowId, u64, Result<Vec<Entry>, String>),
 }
 
-pub fn start(path: Option<PathBuf>, reply: impl Fn(Reply) + Send + 'static) -> io::Result<(Sender<Job>, std::thread::JoinHandle<()>)> {
-    let (tx, rx) = unbounded();
-    let worker = std::thread::Builder::new().name("aster-command-history".into()).spawn(move || {
-        let mut store = path.map(|path| Store { path, stamp: None, reported_bad: 0 });
-        for job in rx {
-            let store = store.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "data directory unavailable"));
-            match job {
-                Job::Append(window, entry) => {
-                    if let Err(error) = store.and_then(|s| s.append(&entry)) { reply(Reply::Error(window, error.to_string())); }
+const PENDING_BYTES: usize = 2 * 1024 * 1024;
+const BATCH: usize = 64;
+const LOCK_WAIT: Duration = Duration::from_millis(500);
+
+pub struct Queue {
+    tx: Sender<Request>,
+    bytes: Arc<AtomicUsize>,
+}
+
+struct Request {
+    job: Job,
+    deadline: Instant,
+    reserved: usize,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) { self.bytes.fetch_sub(self.reserved, Ordering::Relaxed); }
+}
+
+fn queue() -> (Queue, Receiver<Request>) {
+    let (tx, rx) = bounded(4096);
+    (Queue { tx, bytes: Arc::default() }, rx)
+}
+
+impl Queue {
+    pub fn send(&self, job: Job) -> io::Result<()> {
+        let reserved = match &job {
+            Job::Append(_, entry) => entry.command.text.capacity() + entry.profile.capacity()
+                + entry.host.as_ref().map_or(0, String::capacity) + entry.command.timing.cwd.as_ref().map_or(0, String::capacity),
+            Job::Read(..) => 0,
+        };
+        let full = || io::Error::other("command history queue full");
+        self.bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(reserved).filter(|n| *n <= PENDING_BYTES))
+            .map_err(|_| full())?;
+        let request = Request { job, deadline: Instant::now() + LOCK_WAIT, reserved, bytes: self.bytes.clone() };
+        self.tx.try_send(request).map_err(|error| match error {
+            TrySendError::Full(_) => full(),
+            TrySendError::Disconnected(_) => io::Error::other("worker disconnected"),
+        })
+    }
+}
+
+pub fn start(path: Option<PathBuf>, reply: impl Fn(Reply) + Send + 'static) -> io::Result<(Queue, std::thread::JoinHandle<()>)> {
+    let (tx, rx) = queue();
+    let worker = std::thread::Builder::new().name("aster-command-history".into()).spawn(move || run(path, rx, reply))?;
+    Ok((tx, worker))
+}
+
+fn run(path: Option<PathBuf>, rx: Receiver<Request>, reply: impl Fn(Reply)) {
+    let mut store = path.map(|path| Store { path, stamp: None, reported_bad: 0 });
+    let mut pending = None;
+    let mut batch = Vec::new();
+    while let Some(first) = pending.take().or_else(|| rx.recv().ok()) {
+        let store = store.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "data directory unavailable"));
+        let deadline = first.deadline;
+        if let Job::Read(window, request) = first.job {
+            reply(Reply::Loaded(window, request, store.and_then(|s| s.read(deadline)).map_err(|e| e.to_string())));
+            continue;
+        }
+        let mut bytes = first.reserved;
+        batch.push(first);
+        while batch.len() < BATCH {
+            let Ok(next) = rx.try_recv() else { break };
+            if matches!(next.job, Job::Read(..)) || bytes + next.reserved > 256 * 1024 {
+                pending = Some(next);
+                break;
+            }
+            bytes += next.reserved;
+            batch.push(next);
+        }
+        let entries: Vec<_> = batch.iter().filter_map(|r| match &r.job {
+            Job::Append(_, entry) => Some(entry),
+            Job::Read(..) => None,
+        }).collect();
+        if let Err(error) = store.and_then(|s| s.append(&entries, deadline)) {
+            let mut reported = std::collections::HashSet::new();
+            for request in &batch {
+                if let Job::Append(window, _) = request.job {
+                    if reported.insert(window) { reply(Reply::Error(window, error.to_string())); }
                 }
-                Job::Read(window, request) => reply(Reply::Loaded(window, request, store.and_then(|s| s.read()).map_err(|e| e.to_string()))),
             }
         }
-    })?;
-    Ok((tx, worker))
+        batch.clear();
+    }
 }
 
 struct Records {
@@ -77,13 +148,19 @@ struct Store {
 }
 
 impl Store {
-    fn lock(&self) -> io::Result<File> {
+    fn lock(&self, deadline: Instant) -> io::Result<File> {
         #[cfg(windows)]
-        use aster_platform_windows::config_lock::lock;
+        use aster_platform_windows::config_lock::try_lock;
         #[cfg(target_os = "linux")]
-        use aster_platform_linux::config_lock::lock;
+        use aster_platform_linux::config_lock::try_lock;
         if let Some(dir) = self.path.parent() { std::fs::create_dir_all(dir)?; }
-        lock(&self.path.with_extension("jsonl.lock"))
+        let path = self.path.with_extension("jsonl.lock");
+        loop {
+            if let Some(file) = try_lock(&path)? { return Ok(file); }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
     }
 
     fn records(&mut self, file: &File) -> io::Result<Records> {
@@ -93,8 +170,8 @@ impl Store {
         Ok(records)
     }
 
-    fn read(&mut self) -> io::Result<Vec<Entry>> {
-        let _lock = self.lock()?;
+    fn read(&mut self, deadline: Instant) -> io::Result<Vec<Entry>> {
+        let _lock = self.lock(deadline)?;
         match File::open(&self.path) {
             Ok(file) => Ok(self.records(&file)?.rows.into()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -102,8 +179,8 @@ impl Store {
         }
     }
 
-    fn append(&mut self, entry: &Entry) -> io::Result<()> {
-        let _lock = self.lock()?;
+    fn append(&mut self, entries: &[&Entry], deadline: Instant) -> io::Result<()> {
+        let _lock = self.lock(deadline)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).truncate(false).create(true);
         #[cfg(unix)]
@@ -114,12 +191,12 @@ impl Store {
         let mut file = options.open(&self.path)?;
         let meta = file.metadata()?;
         let mut count = self.stamp.take().filter(|(len, modified, _)| *len == meta.len() && Some(*modified) == meta.modified().ok()).map(|(_, _, n)| n);
-        if count.is_none_or(|n| n >= CAP) {
+        if count.is_none_or(|n| n + entries.len() > CAP) {
             let mut records = self.records(&file)?;
             count = Some(records.rows.len());
-            if records.rows.len() >= CAP {
+            if records.rows.len() + entries.len() > CAP {
                 records.rows.drain(..PRUNE);
-                records.rows.push_back(entry.clone());
+                records.rows.extend(entries.iter().copied().cloned());
                 let mut text = String::new();
                 for entry in &records.rows {
                     text.push_str(&serde_json::to_string(entry)?);
@@ -137,14 +214,19 @@ impl Store {
             if !records.newline { file.write_all(b"\n")?; }
         }
         let offset = file.seek(SeekFrom::End(0))?;
-        let mut line = serde_json::to_vec(entry)?;
-        line.push(b'\n');
+        let mut line = Vec::new();
+        for entry in entries {
+            serde_json::to_writer(&mut line, entry)?;
+            line.push(b'\n');
+        }
+        #[cfg(test)]
+        tests::SYNCS.with(|n| n.set(n.get() + 1));
         if let Err(error) = file.write_all(&line).and_then(|_| file.sync_data()) {
             file.set_len(offset)?;
             return Err(error);
         }
         let meta = file.metadata()?;
-        self.stamp = meta.modified().ok().map(|time| (meta.len(), time, count.unwrap_or(0) + 1));
+        self.stamp = meta.modified().ok().map(|time| (meta.len(), time, count.unwrap_or(0) + entries.len()));
         Ok(())
     }
 }

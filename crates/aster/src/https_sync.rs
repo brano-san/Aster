@@ -19,10 +19,14 @@ fn digest(value: &str) -> String {
 fn key(url: &str) -> String { format!("sync/https/{}", digest(url.trim())) }
 
 pub fn set_token<P: Platform>(url: &str, token: String) -> Result<(), Issue> {
+    write_token(url, token, P::try_secret_delete, P::secret_set)
+}
+
+fn write_token(url: &str, token: String, delete: impl FnOnce(&str) -> bool, set: impl FnOnce(&str, &str) -> bool) -> Result<(), Issue> {
     aster_platform::http::validate("GET", url.trim(), &[], &[]).map_err(|_| Issue::Request)?;
-    if token.is_empty() { P::secret_delete(&key(url)); return Ok(()); }
+    if token.is_empty() { return delete(&key(url)).then_some(()).ok_or(Issue::CredentialWrite); }
     if !token.bytes().all(|b| b.is_ascii_graphic()) { return Err(Issue::Token); }
-    if P::secret_set(&key(url), &token) { Ok(()) } else { Err(Issue::CredentialWrite) }
+    if set(&key(url), &token) { Ok(()) } else { Err(Issue::CredentialWrite) }
 }
 
 fn etag(headers: &Headers) -> Option<String> {

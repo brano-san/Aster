@@ -5,7 +5,7 @@ use std::time::Duration;
 fn duplex_pipe_serves_queries_and_accepts_legacy_commands() {
     let endpoint = format!(r"\\.\pipe\aster-instance-query-{}", std::process::id());
     let (tx, rx) = channel();
-    let commands = listen_inner(endpoint.clone(), false, Arc::new(|| {}), Some(tx)).unwrap();
+    let commands = listen_inner(endpoint.clone(), false, Arc::new(|| {}), Some(QuerySink { sender: tx, is_launch: |_| false })).unwrap();
     let worker = std::thread::spawn(move || {
         let query = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(query.request, "pane list");
@@ -110,7 +110,7 @@ fn a_launch_written_before_accept_is_drained_after_the_client_closes() {
 fn stalled_query_clients_still_allow_a_launch_handoff() {
     let endpoint = format!(r"\\.\pipe\aster-instance-overflow-{}", std::process::id());
     let (tx, rx) = channel();
-    let commands = listen_inner(endpoint.clone(), false, Arc::new(|| {}), Some(tx)).unwrap();
+    let commands = listen_inner(endpoint.clone(), false, Arc::new(|| {}), Some(QuerySink { sender: tx, is_launch: |q| q == "forward" })).unwrap();
     let mut queries = Vec::new();
     let clients: Vec<_> = (0..8).map(|_| {
         let endpoint = endpoint.clone();
@@ -118,6 +118,16 @@ fn stalled_query_clients_still_allow_a_launch_handoff() {
         queries.push(rx.recv_timeout(Duration::from_secs(5)).unwrap());
         client
     }).collect();
+    let launch = {
+        let endpoint = endpoint.clone();
+        std::thread::spawn(move || query_at(&endpoint, "forward"))
+    };
+    let request = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(request.request, "forward");
+    request.reply.send(Ok("accepted".into())).unwrap();
+    assert_eq!(launch.join().unwrap().unwrap(), "accepted");
+    assert!(query_at(&endpoint, "pane list").is_err());
+    assert!(rx.try_recv().is_err());
     assert!(send_at(&endpoint,"window",None));
     assert_eq!(commands.recv_timeout(Duration::from_secs(5)).as_deref(),Ok("window"));
     for query in queries { query.reply.send(Ok(String::new())).unwrap(); }

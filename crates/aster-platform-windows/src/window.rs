@@ -7,6 +7,7 @@ use aster_platform::{DockSlide, DockSpec, Placement, PlatformError, Waker, Windo
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use windows::core::{w, BOOL, PCWSTR};
@@ -18,7 +19,7 @@ use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetCl
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::System::Threading::WaitForSingleObjectEx;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObjectEx};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -28,7 +29,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_DESTROY_REQUEST: u32 = WM_APP + 2;
 const WM_HUB_EVENT: u32 = WM_APP + 3;
-const CAPTURE_WAIT_MS: u64 = 1500;
 const TIMER_ID: usize = 1;
 const OCCLUSION_TIMER: usize = 2;
 const HOTKEY_ID: i32 = 1;
@@ -48,7 +48,7 @@ fn bring_forward(hwnd: HWND) {
 
 enum HubEvent {
     Open(WindowOptions),
-    Capture(Vec<Event>),
+    Capture(WindowId, Vec<Event>),
     ContinueQuit,
     Balloon(WindowId, Notification),
     WithdrawBalloon(u64),
@@ -79,19 +79,23 @@ pub(crate) struct FrameSync {
     pub waited: Cell<bool>,
     pub composition: RefCell<Option<crate::d3d::Composition>>,
     occluded: RefCell<Option<IDXGISwapChain2>>,
+    hidden: Cell<bool>,
 }
 
 impl FrameSync {
     pub(crate) fn wait_for_visibility(&self, hwnd: HWND, swap: &IDXGISwapChain2) {
+        if self.hidden.get() || unsafe { IsIconic(hwnd).as_bool() } { return; }
         if unsafe { SetTimer(Some(hwnd), OCCLUSION_TIMER, 200, None) } != 0 { *self.occluded.borrow_mut() = Some(swap.clone()); }
+    }
+
+    fn stop_probe(&self, hwnd: HWND) {
+        self.occluded.borrow_mut().take();
+        unsafe { let _ = KillTimer(Some(hwnd), OCCLUSION_TIMER); }
     }
 
     fn probe(&self, hwnd: HWND) -> bool {
         let visible = self.occluded.borrow().as_ref().is_none_or(|swap| unsafe { swap.Present(0, DXGI_PRESENT_TEST) } != DXGI_STATUS_OCCLUDED);
-        if visible {
-            self.occluded.borrow_mut().take();
-            unsafe { let _ = KillTimer(Some(hwnd), OCCLUSION_TIMER); }
-        }
+        if visible { self.stop_probe(hwnd); }
         visible
     }
 }
@@ -105,6 +109,7 @@ pub struct Win32Window {
     id: WindowId,
     hub: HWND,
     queue: HubQueue,
+    clipboard: RefCell<crate::clipboard::Clipboard>,
     closing: Cell<bool>,
     hwnd: Cell<HWND>,
     redraw: Cell<bool>,
@@ -141,20 +146,17 @@ impl crate::clipboard::Access for SystemClipboard {
         clipboard_data(images)
     }
 
-    fn write(&mut self, text: String, html: Option<String>) {
+    fn write(&mut self, text: String, html: Option<String>) -> bool {
         let unicode: Vec<u8> = text.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
         let html = html.as_deref().map(clipboard_html);
         unsafe {
-            if EmptyClipboard().is_ok() {
-                if let Some(html) = html {
-                    let format = RegisterClipboardFormatW(w!("HTML Format"));
-                    if format != 0 {
-                        offer_clipboard(format, html.as_bytes());
-                    }
-                }
-                offer_clipboard(CF_UNICODETEXT.0 as u32, &unicode);
+            if EmptyClipboard().is_err() || !offer_clipboard(CF_UNICODETEXT.0 as u32, &unicode) { return false; }
+            if let Some(html) = html {
+                let format = RegisterClipboardFormatW(w!("HTML Format"));
+                if format != 0 { offer_clipboard(format, html.as_bytes()); }
             }
         }
+        true
     }
 }
 
@@ -164,6 +166,7 @@ impl Win32Window {
             frame: Cell::new(frame),
             id,
             hub,
+            clipboard: RefCell::new(queue.clipboard.clone()),
             queue,
             closing: Cell::new(false),
             hwnd: Cell::new(HWND::default()),
@@ -189,6 +192,12 @@ impl Win32Window {
 
     pub(crate) fn hwnd(&self) -> HWND {
         self.hwnd.get()
+    }
+
+    fn frame_visibility(&self, visible: bool) {
+        self.sync.hidden.set(!visible);
+        if !visible { self.sync.stop_probe(self.hwnd()); }
+        self.redraw.set(visible);
     }
 
     fn apply_background_blur(&self, amount: f32) -> bool {
@@ -256,22 +265,51 @@ impl Win32Window {
     }
 }
 
+struct WakeSignal {
+    targets: aster_platform::window_wake::Targets,
+    pending: AtomicBool,
+    closed: AtomicBool,
+    fallback: OwnedHandle,
+}
+
+impl WakeSignal {
+    fn new() -> Result<Arc<Self>, PlatformError> {
+        let handle = unsafe { CreateEventW(None, false, false, None) }.map_err(err)?;
+        Ok(Arc::new(Self {
+            targets: Default::default(),
+            pending: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            fallback: unsafe { OwnedHandle::from_raw_handle(handle.0) },
+        }))
+    }
+
+    fn handle(&self) -> HANDLE { HANDLE(self.fallback.as_raw_handle()) }
+}
+
 #[derive(Clone)]
 pub struct Win32Waker {
     hwnd: isize,
-    pending: Arc<AtomicBool>,
+    signal: Arc<WakeSignal>,
 }
 
 impl Waker for Win32Waker {
-    fn wake(&self) {
-        self.post(|| unsafe { PostMessageW(Some(HWND(self.hwnd as _)), WM_WAKE, WPARAM(0), LPARAM(0)).is_ok() });
-    }
+    fn wake(&self) { self.signal(None); }
+    fn wake_window(&self, window: WindowId) { self.signal(Some(window)); }
 }
 
 impl Win32Waker {
+    fn signal(&self, window: Option<WindowId>) {
+        self.signal.targets.request(window);
+        self.post(|| unsafe { PostMessageW(Some(HWND(self.hwnd as _)), WM_WAKE, WPARAM(0), LPARAM(0)).is_ok() });
+    }
+
     fn post(&self, send: impl FnOnce() -> bool) {
-        if !self.pending.swap(true, Ordering::AcqRel) && !send() {
-            self.pending.store(false, Ordering::Release);
+        if self.signal.closed.load(Ordering::Acquire) || self.signal.pending.swap(true, Ordering::AcqRel) { return; }
+        if !send() {
+            self.signal.pending.swap(false, Ordering::AcqRel);
+            if let Err(error) = unsafe { SetEvent(self.signal.handle()) } {
+                tracing::error!("wake event: {error}");
+            }
         }
     }
 }
@@ -295,17 +333,18 @@ fn clipboard_html(fragment: &str) -> String {
     data
 }
 
-unsafe fn offer_clipboard(format: u32, bytes: &[u8]) {
-    let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return };
+unsafe fn offer_clipboard(format: u32, bytes: &[u8]) -> bool {
+    let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return false };
     let destination = GlobalLock(memory).cast::<u8>();
     if !destination.is_null() {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination, bytes.len());
         let _ = GlobalUnlock(memory);
         if SetClipboardData(format, Some(HANDLE(memory.0))).is_ok() {
-            return;
+            return true;
         }
     }
     let _ = GlobalFree(Some(memory));
+    false
 }
 
 fn clipboard_size(unicode: bool, bytes: usize) -> std::io::Result<()> {
@@ -534,18 +573,22 @@ impl Window for Win32Window {
 
     fn primary_selection_text(&self, _: PasteTarget) -> Option<String> { None }
 
-    fn terminal_clipboard(&self, images: bool, receive: aster_platform::ClipboardReceiver) -> std::io::Result<()> {
-        self.queue.clipboard.read(images, receive)
+    fn set_clipboard_failure(&self, failure: aster_platform::ClipboardFailure) {
+        self.clipboard.borrow_mut().failure = Some(failure);
     }
 
-    fn clipboard_queue(&self) -> Option<aster_core::folders::ClipboardQueue> { Some(self.queue.clipboard.deferred()) }
+    fn terminal_clipboard(&self, images: bool, receive: aster_platform::ClipboardReceiver) -> std::io::Result<()> {
+        self.clipboard.borrow().read(images, receive)
+    }
+
+    fn clipboard_queue(&self) -> Option<aster_core::folders::ClipboardQueue> { Some(self.clipboard.borrow().deferred()) }
 
     fn set_clipboard_text(&self, text: &str) {
-        self.queue.clipboard.write(text, None);
+        self.clipboard.borrow().write(text, None);
     }
 
     fn set_clipboard_html(&self, text: &str, html: &str) {
-        self.queue.clipboard.write(text, Some(html));
+        self.clipboard.borrow().write(text, Some(html));
     }
 
     fn set_ime_area(&self, area: Rect) {
@@ -565,6 +608,7 @@ impl Window for Win32Window {
     }
 
     fn set_visible(&self, visible: bool) {
+        self.frame_visibility(visible);
         let h = self.hwnd();
         unsafe {
             if visible {
@@ -600,7 +644,7 @@ impl Window for Win32Window {
     }
 
     fn can_draw(&self) -> bool {
-        crate::d3d::capture_path().is_some() || (!unsafe { IsIconic(self.hwnd()).as_bool() } && self.sync.occluded.borrow().is_none())
+        crate::d3d::capture_path().is_some() || (!self.sync.hidden.get() && !unsafe { IsIconic(self.hwnd()).as_bool() } && self.sync.occluded.borrow().is_none())
     }
 
     fn is_foreground(&self) -> bool {
@@ -741,6 +785,8 @@ pub(crate) struct Node<H> {
     shared: *const Shared<H>,
 }
 
+type Nodes<H> = Rc<Vec<Rc<Node<H>>>>;
+
 struct Shared<H> {
     tray: crate::tray::Tray,
     toasts: OnceCell<mpsc::Sender<crate::notifications::TrackedToast>>,
@@ -749,13 +795,13 @@ struct Shared<H> {
     queue: HubQueue,
     events: mpsc::Receiver<HubEvent>,
     handler: RefCell<H>,
-    nodes: RefCell<Vec<Rc<Node<H>>>>,
+    nodes: RefCell<Nodes<H>>,
     dead: RefCell<Vec<Rc<Node<H>>>>,
     woken: Cell<bool>,
     next_id: Cell<WindowId>,
     hinst: HINSTANCE,
     hub: HWND,
-    wake_pending: Arc<AtomicBool>,
+    wake: Arc<WakeSignal>,
     blur_host: SharedBlurHost,
     apartment: Option<crate::drop_target::Apartment>,
 }
@@ -791,7 +837,7 @@ impl<H: WindowHandler<Win32>> Node<H> {
 }
 
 impl<H: WindowHandler<Win32>> Shared<H> {
-    fn nodes(&self) -> Vec<Rc<Node<H>>> {
+    fn nodes(&self) -> Nodes<H> {
         self.nodes.borrow().clone()
     }
 
@@ -803,16 +849,16 @@ impl<H: WindowHandler<Win32>> Shared<H> {
                 h.destroyed(&n.window);
             }
             if self.woken.replace(false) {
+                let targets = self.wake.targets.take();
                 let nodes = self.nodes();
                 if nodes.is_empty() && h.background_woken() {
                     self.queue.post(HubEvent::Open(self.new_window.clone()));
                 }
-                for n in nodes {
-                    h.woken(&n.window);
-                }
+                if !nodes.is_empty() { h.before_wake(); }
+                targets.dispatch(nodes.iter(), |n| n.window.id, |n| h.woken(&n.window));
             }
             let mut idle = dead.is_empty();
-            for n in self.nodes() {
+            for n in self.nodes().iter() {
                 loop {
                     let next = n.queue.borrow_mut().pop_front();
                     let Some(ev) = next else { break };
@@ -898,7 +944,7 @@ impl<H: WindowHandler<Win32>> Shared<H> {
         }
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         update_size(&node.window);
-        self.nodes.borrow_mut().push(node.clone());
+        Rc::make_mut(&mut self.nodes.borrow_mut()).push(node.clone());
         if let Ok(mut h) = self.handler.try_borrow_mut() {
             match h.created(&node.window, placement.is_some()) {
                 aster_core::config::StartState::Normal => {}
@@ -916,17 +962,14 @@ impl<H: WindowHandler<Win32>> Shared<H> {
         if hidden {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             if let Ok(keys) = std::env::var("ASTER_CAPTURE_KEYS") {
-                let mut batches = capture_keys(&keys).into_iter();
-                node.queue.borrow_mut().extend(batches.next().unwrap_or_default());
-                self.woken.set(true);
-                let rest: Vec<Vec<Event>> = batches.collect();
                 let queue = self.queue.clone();
-                std::thread::spawn(move || {
-                    for batch in rest {
-                        std::thread::sleep(std::time::Duration::from_millis(CAPTURE_WAIT_MS));
-                        queue.post(HubEvent::Capture(batch));
-                    }
-                });
+                let id = node.window.id;
+                match aster_platform::capture::playback(&keys, move |batch| queue.post(HubEvent::Capture(id, batch))) {
+                    Ok(first) => node.queue.borrow_mut().extend(first),
+                    Err(error) => tracing::error!("capture input: {error}"),
+                }
+                self.wake.targets.request(None);
+                self.woken.set(true);
             }
         } else if opts.visible {
             cloak(hwnd, true);
@@ -935,6 +978,8 @@ impl<H: WindowHandler<Win32>> Shared<H> {
             self.flush();
             node.redraw_now();
             cloak(hwnd, false);
+        } else {
+            node.window.frame_visibility(false);
         }
         Ok(())
     }
@@ -942,7 +987,7 @@ impl<H: WindowHandler<Win32>> Shared<H> {
     fn destroyed(&self, hwnd: HWND) {
         let mut nodes = self.nodes.borrow_mut();
         let Some(i) = nodes.iter().position(|n| n.window.hwnd() == hwnd) else { return };
-        let node = nodes.remove(i);
+        let node = Rc::make_mut(&mut nodes).remove(i);
         let quitting = self.quit_window.get() == Some(node.window.id);
         self.dead.borrow_mut().push(node);
         let last = nodes.is_empty();
@@ -959,78 +1004,6 @@ impl<H: WindowHandler<Win32>> Shared<H> {
 
 fn recent_window<H>(nodes: &[Rc<Node<H>>]) -> Option<Rc<Node<H>>> {
     nodes.iter().max_by_key(|n| (n.focused_at.get(), n.window.id)).cloned()
-}
-
-fn capture_keys(keys: &str) -> Vec<Vec<Event>> {
-    keys.split(";Wait").map(capture_batch).collect()
-}
-
-fn capture_batch(keys: &str) -> Vec<Event> {
-    keys.split(';')
-        .filter(|k| !k.is_empty())
-        .flat_map(|k| match k.strip_prefix('\'') {
-            Some(text) => text.chars().map(Event::Char).collect::<Vec<_>>(),
-            None if k.contains('@') => capture_click(k),
-            None => {
-                let key = capture_key(k);
-                let produced = match key {
-                    Event::Key { key: Key::Enter, mods, .. } if !mods.ctrl => Some('\r'),
-                    Event::Key { key: Key::Tab, .. } => Some('\t'),
-                    Event::Key { key: Key::Backspace, .. } => Some('\u{8}'),
-                    Event::Key { key: Key::Escape, .. } => Some('\u{1b}'),
-                    Event::Key { key: Key::Char(c), mods, .. } if mods.ctrl && c.is_ascii_alphabetic() => Some(((c as u8) & 0x1f) as char),
-                    _ => None,
-                };
-                std::iter::once(key).chain(produced.map(Event::Char)).collect::<Vec<_>>()
-            }
-        })
-        .collect()
-}
-
-fn capture_click(text: &str) -> Vec<Event> {
-    let Some((kind, at)) = text.split_once('@') else { return Vec::new() };
-    let Some((x, y)) = at.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))) else { return Vec::new() };
-    match kind {
-        "Down" => return vec![Event::MouseMove { x, y }, Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 }],
-        "Move" => return vec![Event::MouseMove { x, y }],
-        "Up" => return vec![Event::MouseUp { x, y, button: MouseButton::Left }],
-        _ => {}
-    }
-    let (button, clicks) = match kind {
-        "RightClick" => (MouseButton::Right, 1),
-        "MiddleClick" => (MouseButton::Middle, 1),
-        "DoubleClick" => (MouseButton::Left, 2),
-        _ => (MouseButton::Left, 1),
-    };
-    let mut events = vec![Event::MouseMove { x, y }];
-    for n in 1..=clicks {
-        events.push(Event::MouseDown { x, y, button, clicks: n });
-        events.push(Event::MouseUp { x, y, button });
-    }
-    events
-}
-
-fn capture_key(text: &str) -> Event {
-    let (mods, name) = text.rsplit_once('+').unwrap_or(("", text));
-    let has = |m: &str| mods.split('+').any(|x| x.eq_ignore_ascii_case(m));
-    let key = match name {
-        "Up" => Key::Up,
-        "Down" => Key::Down,
-        "Left" => Key::Left,
-        "Right" => Key::Right,
-        "Enter" => Key::Enter,
-        "Escape" => Key::Escape,
-        "Tab" => Key::Tab,
-        "Space" => Key::Space,
-        "Backspace" => Key::Backspace,
-        "Insert" => Key::Insert,
-        "Delete" => Key::Delete,
-        "PageUp" => Key::PageUp,
-        "PageDown" => Key::PageDown,
-        f if f.len() > 1 && f.starts_with('F') && f[1..].parse::<u8>().is_ok() => Key::F(f[1..].parse().unwrap_or(1)),
-        _ => Key::Char(name.chars().next().unwrap_or(' ').to_ascii_uppercase()),
-    };
-    Event::Key { key, mods: Mods { ctrl: has("ctrl"), shift: has("shift"), alt: has("alt"), meta: false }, pressed: true }
 }
 
 const WINDOW_CLASS: PCWSTR = w!("AsterWindow");
@@ -1058,7 +1031,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 unsafe fn hub_dispatch<H: WindowHandler<Win32>>(ctx: *const (), msg: u32, wp: WPARAM, lp: LPARAM) {
     let sh = &*(ctx as *const Shared<H>);
     if msg == WM_WAKE {
-        sh.wake_pending.store(false, Ordering::Release);
+        sh.wake.pending.swap(false, Ordering::AcqRel);
         sh.woken.set(true);
         sh.flush();
         return;
@@ -1098,8 +1071,8 @@ unsafe fn hub_dispatch<H: WindowHandler<Win32>>(ctx: *const (), msg: u32, wp: WP
                 tracing::error!("cannot open window: {e}");
             }
         }
-        Ok(HubEvent::Capture(batch)) => {
-            if let Some(n) = sh.nodes().first() {
+        Ok(HubEvent::Capture(window, batch)) => {
+            if let Some(n) = sh.nodes().iter().find(|n| n.window.id == window) {
                 for ev in batch {
                     n.send(ev);
                 }
@@ -1138,11 +1111,12 @@ unsafe fn hub_dispatch<H: WindowHandler<Win32>>(ctx: *const (), msg: u32, wp: WP
 pub struct Win32 {
     hinst: HINSTANCE,
     hub: HWND,
-    wake_pending: Arc<AtomicBool>,
+    wake: Arc<WakeSignal>,
 }
 
 impl Drop for Win32 {
     fn drop(&mut self) {
+        self.wake.closed.store(true, Ordering::Release);
         unsafe {
             let _ = UnregisterHotKey(Some(self.hub), HOTKEY_ID);
             let _ = DestroyWindow(self.hub);
@@ -1175,13 +1149,14 @@ impl WindowSystem for Win32 {
             if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err(err(windows::core::Error::from_thread()));
             }
+            let wake = WakeSignal::new()?;
             let hub = CreateWindowExW(WS_EX_TOOLWINDOW, HUB_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst), None).map_err(err)?;
-            Ok(Self { hinst, hub, wake_pending: Arc::new(AtomicBool::new(false)) })
+            Ok(Self { hinst, hub, wake })
         }
     }
 
     fn waker(&self) -> Win32Waker {
-        Win32Waker { hwnd: self.hub.0 as isize, pending: self.wake_pending.clone() }
+        Win32Waker { hwnd: self.hub.0 as isize, signal: self.wake.clone() }
     }
 
     fn run<H: WindowHandler<Self>>(self, first: WindowOptions, handler: H) -> Result<(), PlatformError> {
@@ -1215,14 +1190,14 @@ impl WindowSystem for Win32 {
                 next_id: Cell::new(1),
                 hinst: self.hinst,
                 hub: self.hub,
-                wake_pending: self.wake_pending.clone(),
+                wake: self.wake.clone(),
                 blur_host: Rc::default(),
                 apartment: crate::drop_target::Apartment::enter(),
             };
             HUB.set(Some((&shared as *const Shared<H> as *const (), hub_dispatch::<H> as HubDispatch)));
             let result = shared.open(first).and_then(|()| message_loop(&shared));
             HUB.set(None);
-            for n in shared.nodes() {
+            for n in shared.nodes().iter() {
                 let _ = DestroyWindow(n.window.hwnd());
             }
             result
@@ -1250,41 +1225,83 @@ unsafe fn pump(msg: &mut MSG) -> bool {
     true
 }
 
+fn wait_timeout(limit: u32, deadline: Option<std::time::Instant>, now: std::time::Instant) -> u32 {
+    let Some(deadline) = deadline else { return limit };
+    let ms = deadline.saturating_duration_since(now).as_nanos().div_ceil(1_000_000);
+    ms.min(u128::from(limit)) as u32
+}
+
 fn wait_set(handles: &[HANDLE]) -> (&[HANDLE], u32) {
     if handles.len() > 63 { (&handles[..63], 16) } else { (handles, 1000) }
 }
 
+#[derive(Default)]
+struct FrameWait {
+    dirty: Vec<usize>,
+    paced: Vec<usize>,
+    handles: Vec<HANDLE>,
+}
+
+impl FrameWait {
+    fn prepare<H>(&mut self, nodes: &[Rc<Node<H>>], wake: HANDLE) {
+        self.dirty.clear();
+        self.paced.clear();
+        self.handles.clear();
+        for (index, node) in nodes.iter().enumerate() {
+            if !node.window.redraw.get() { continue; }
+            self.dirty.push(index);
+            let handle = node.window.sync.waitable.get();
+            if handle.is_invalid() { continue; }
+            if self.handles.is_empty() { self.handles.push(wake); }
+            self.paced.push(index);
+            self.handles.push(handle);
+        }
+    }
+}
+
 unsafe fn message_loop<H: WindowHandler<Win32>>(sh: &Shared<H>) -> Result<(), PlatformError> {
     let mut msg = MSG::default();
+    let mut frames = FrameWait::default();
     loop {
         if !pump(&mut msg) && sh.nodes().is_empty() {
             return Ok(());
         }
-        let dirty: Vec<Rc<Node<H>>> = sh.nodes().into_iter().filter(|n| n.window.redraw.get()).collect();
-        if dirty.is_empty() {
-            let _ = WaitMessage();
+        let deadline = sh.handler.borrow_mut().before_wait(std::time::Instant::now());
+        let nodes = sh.nodes();
+        frames.prepare(&nodes, sh.wake.handle());
+        if frames.dirty.is_empty() {
+            let result = MsgWaitForMultipleObjectsEx(Some(&[sh.wake.handle()]), wait_timeout(u32::MAX, deadline, std::time::Instant::now()), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if result == WAIT_FAILED { return Err(err(windows::core::Error::from_thread())); }
+            if result == WAIT_OBJECT_0 {
+                sh.woken.set(true);
+                sh.flush();
+            }
             continue;
         }
-        let paced: Vec<&Rc<Node<H>>> = dirty.iter().filter(|n| !n.window.sync.waitable.get().is_invalid()).collect();
-        if !paced.is_empty() {
-            let handles: Vec<HANDLE> = paced.iter().map(|n| n.window.sync.waitable.get()).collect();
-            let (active, timeout) = wait_set(&handles);
-            let r = MsgWaitForMultipleObjectsEx(Some(active), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if !frames.paced.is_empty() {
+            let (active, timeout) = wait_set(&frames.handles);
+            let r = MsgWaitForMultipleObjectsEx(Some(active), wait_timeout(timeout, deadline, std::time::Instant::now()), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if r == WAIT_FAILED { return Err(err(windows::core::Error::from_thread())); }
             let k = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+            if k == 0 {
+                sh.woken.set(true);
+                sh.flush();
+                continue;
+            }
             if k == active.len() {
                 continue;
             }
-            for (i, n) in paced.iter().enumerate() {
-                if i == k || WaitForSingleObjectEx(handles[i], 0, false) == WAIT_OBJECT_0 {
-                    n.window.sync.waited.set(true);
+            for (i, &index) in frames.paced.iter().enumerate() {
+                if i + 1 == k || WaitForSingleObjectEx(frames.handles[i + 1], 0, false) == WAIT_OBJECT_0 {
+                    nodes[index].window.sync.waited.set(true);
                 }
             }
             if !pump(&mut msg) && sh.nodes().is_empty() {
                 return Ok(());
             }
         }
-        for n in &dirty {
+        for &index in &frames.dirty {
+            let n = &nodes[index];
             let s = &n.window.sync;
             if n.ready.get() && n.window.redraw.get() && (s.waited.get() || s.waitable.get().is_invalid()) {
                 n.redraw_now();
@@ -1649,12 +1666,14 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             }
             None
         }
-        WM_SHOWWINDOW if wp.0 != 0 => {
-            w.redraw.set(true);
+        WM_SHOWWINDOW => {
+            if s.ready.get() || wp.0 != 0 { w.frame_visibility(wp.0 != 0); }
             None
         }
         WM_SIZE => {
-            if wp.0 as u32 != SIZE_MINIMIZED {
+            if wp.0 as u32 == SIZE_MINIMIZED {
+                w.sync.stop_probe(hwnd);
+            } else {
                 if update_size(w) {
                     let (width, height) = w.size.get();
                     s.send(Event::Resized { width, height });
@@ -1763,7 +1782,8 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == OCCLUSION_TIMER => {
-            if w.is_visible() && w.sync.probe(hwnd) { s.redraw_now(); }
+            if !w.is_visible() { w.sync.stop_probe(hwnd); }
+            else if w.sync.probe(hwnd) { s.redraw_now(); }
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_ID => {

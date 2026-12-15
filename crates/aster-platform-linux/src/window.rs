@@ -554,37 +554,12 @@ pub(crate) fn control_char(key: Key) -> Option<char> {
     }
 }
 
-pub(crate) fn chars_for(key: Key, m: Mods, text: Option<&str>) -> Vec<Event> {
-    if m.ctrl && !m.alt {
-        return control_char(key).map(Event::Char).into_iter().collect();
-    }
-    let Some(text) = text else { return Vec::new() };
+pub(crate) fn chars_for(key: Key, m: Mods, text: Option<&str>) -> impl Iterator<Item = Event> + '_ {
+    let ctrl = m.ctrl && !m.alt;
+    let control = if ctrl { control_char(key) } else { None };
+    let text = if ctrl { "" } else { text.unwrap_or_default() };
     let alt_prefix = m.alt && !m.ctrl;
-    text.chars().map(|c| if alt_prefix { Event::AltChar(c) } else { Event::Char(c) }).collect()
-}
-
-fn capture_keys(keys: &str) -> Vec<Event> {
-    let mut out = Vec::new();
-    for k in keys.split(';').filter(|k| !k.is_empty()) {
-        if let Some(text) = k.strip_prefix('\'') {
-            out.extend(text.chars().map(Event::Char));
-            continue;
-        }
-        let (mod_names, name) = k.rsplit_once('+').unwrap_or(("", k));
-        let has = |m: &str| mod_names.split('+').any(|x| x.eq_ignore_ascii_case(m));
-        let m = Mods { ctrl: has("ctrl"), shift: has("shift"), alt: has("alt"), meta: false };
-        let (key, text) = match name {
-            "Enter" => (Key::Enter, Some("\r")),
-            "Tab" => (Key::Tab, Some("\t")),
-            "Escape" => (Key::Escape, Some("\u{1b}")),
-            "Up" => (Key::Up, None),
-            "Down" => (Key::Down, None),
-            _ => (Key::Char(name.chars().next().unwrap_or(' ').to_ascii_uppercase()), None),
-        };
-        out.push(Event::Key { key, mods: m, pressed: true });
-        out.extend(chars_for(key, m, text));
-    }
-    out
+    control.into_iter().map(Event::Char).chain(text.chars().map(move |c| if alt_prefix { Event::AltChar(c) } else { Event::Char(c) }))
 }
 
 fn wheel(delta: MouseScrollDelta, scale: f32) -> Option<Event> {
@@ -600,20 +575,22 @@ fn wheel(delta: MouseScrollDelta, scale: f32) -> Option<Event> {
 #[derive(Clone)]
 pub struct LinuxWaker {
     proxy: EventLoopProxy,
-    pending: Arc<AtomicBool>,
+    pending: Arc<aster_platform::window_wake::Targets>,
 }
 
 impl Waker for LinuxWaker {
     fn wake(&self) {
-        if !self.pending.swap(true, Ordering::AcqRel) {
-            self.proxy.wake_up();
-        }
+        if self.pending.request(None) { self.proxy.wake_up(); }
+    }
+
+    fn wake_window(&self, window: WindowId) {
+        if self.pending.request(Some(window)) { self.proxy.wake_up(); }
     }
 }
 
 pub struct LinuxWindows {
     event_loop: EventLoop,
-    pending: Arc<AtomicBool>,
+    pending: Arc<aster_platform::window_wake::Targets>,
 }
 
 impl WindowSystem for LinuxWindows {
@@ -697,7 +674,7 @@ struct Loop<H> {
     monitors: Vec<Monitor>,
     next_monitor_scan: Option<Instant>,
     transfers: Transfers,
-    pending: Arc<AtomicBool>,
+    pending: Arc<aster_platform::window_wake::Targets>,
     next_id: WindowId,
     mods: ModifiersState,
     locks: u8,
@@ -710,11 +687,18 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Transfers {
+    reads: Reads<TransferData>,
     clipboard: HashMap<AsyncRequestSerial, ClipboardRequest>,
     drags: HashMap<winit::data_transfer::DataTransferId, FileDrag>,
 }
 
+enum TransferData {
+    Paths(Vec<String>),
+    Clipboard(std::io::Result<aster_platform::ClipboardData>),
+}
+
 struct ClipboardRequest {
+    reading: Option<u64>,
     window: WindowId,
     deadline: Instant,
     target: ClipboardTarget,
@@ -735,7 +719,7 @@ impl Drop for ClipboardReply {
 }
 
 enum ClipboardTarget {
-    Terminal(bool, aster_platform::ClipboardReceiver),
+    Terminal(bool, ClipboardReply),
     Primary(PasteTarget),
 }
 
@@ -750,7 +734,7 @@ impl Transfers {
         let expired: Vec<_> = self.clipboard.iter().filter(|(_, r)| r.deadline <= now).map(|(&serial, _)| serial).collect();
         for serial in expired {
             if let Some(ClipboardRequest { target: ClipboardTarget::Terminal(_, receive), .. }) = self.clipboard.remove(&serial) {
-                receive(Err(std::io::ErrorKind::TimedOut.into()));
+                receive.complete(Err(std::io::ErrorKind::TimedOut.into()));
             }
         }
     }
@@ -760,12 +744,18 @@ impl Transfers {
         self.drags.retain(|_, d| d.window != id);
     }
 
+    fn take_clipboard(&mut self, ticket: u64) -> Option<ClipboardRequest> {
+        let serial = self.clipboard.iter().find_map(|(&s, r)| (r.reading == Some(ticket)).then_some(s))?;
+        self.clipboard.remove(&serial)
+    }
+
     fn drag(&self, serial: AsyncRequestSerial) -> Option<winit::data_transfer::DataTransferId> {
         self.drags.iter().find_map(|(&id, d)| (d.serial == serial && d.paths.is_none()).then_some(id))
     }
 }
 
 struct FileDrag {
+    reading: Option<u64>,
     serial: AsyncRequestSerial,
     deadline: Instant,
     window: WindowId,
@@ -774,42 +764,9 @@ struct FileDrag {
     dropped: bool,
 }
 
-pub(crate) fn file_uri_path(uri: &str) -> Option<String> {
-    let rest = uri.trim().strip_prefix("file://")?;
-    let path = rest.strip_prefix("localhost").unwrap_or(rest);
-    if !path.starts_with('/') {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(path.len());
-    let mut iter = path.bytes();
-    while let Some(b) = iter.next() {
-        if b == b'%' {
-            let hi = (iter.next()? as char).to_digit(16)?;
-            let lo = (iter.next()? as char).to_digit(16)?;
-            bytes.push((hi * 16 + lo) as u8);
-        } else {
-            bytes.push(b);
-        }
-    }
-    String::from_utf8(bytes).ok().filter(|path| !path.chars().any(char::is_control))
-}
-
-const MAX_DROP_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_DROP_FILES: usize = 4096;
-
-fn drop_paths(reader: impl std::io::Read) -> Vec<String> {
-    use std::io::Read;
-    let mut list = String::new();
-    if reader.take(MAX_DROP_BYTES + 1).read_to_string(&mut list).is_err() || list.len() as u64 > MAX_DROP_BYTES { return Vec::new(); }
-    let mut paths = Vec::new();
-    for line in list.split(['\r', '\n']).filter(|line| !line.is_empty() && !line.starts_with('#')) {
-        if let Some(path) = file_uri_path(line) {
-            if paths.len() == MAX_DROP_FILES { return Vec::new(); }
-            paths.push(path);
-        }
-    }
-    paths
-}
+use crate::transfer_reads::{Reads, drop_paths};
+#[cfg(test)]
+use crate::transfer_reads::{file_uri_path, MAX_DROP_BYTES, MAX_DROP_FILES};
 
 impl<H: WindowHandler<LinuxWindows>> Loop<H> {
     fn drag_event(&mut self, window: WindowId, event: Event) {
@@ -827,7 +784,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                 self.transfers.drags.remove(transfer);
                 match el.fetch_data_transfer(*transfer, &TypeHint::UriList) {
                     Ok(serial) => {
-                        self.transfers.drags.insert(*transfer, FileDrag { serial, deadline: Instant::now() + TRANSFER_TIMEOUT, window, position, paths: None, dropped: false });
+                        self.transfers.drags.insert(*transfer, FileDrag { reading: None, serial, deadline: Instant::now() + TRANSFER_TIMEOUT, window, position, paths: None, dropped: false });
                     }
                     Err(e) => tracing::debug!("dropped data has no file list: {e}"),
                 }
@@ -861,24 +818,38 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                 }
                 true
             }
-            WindowEvent::DataTransferReceived { serial, value, .. } if self.transfers.drag(*serial).is_some() => {
-                let Some(transfer) = self.transfers.drag(*serial) else { return true };
-                let paths: Vec<String> = value.try_read().map(drop_paths).unwrap_or_default();
-                let Some(drag) = self.transfers.drags.get_mut(&transfer) else { return true };
-                let (window, (x, y), dropped) = (drag.window, drag.position, drag.dropped);
-                if dropped {
-                    self.transfers.drags.remove(&transfer);
-                    self.drag_event(window, if paths.is_empty() { Event::FileDragLeave } else { Event::FilesDropped { x, y, paths } });
-                } else {
-                    let count = paths.len();
-                    drag.paths = Some(paths);
-                    if count > 0 {
-                        self.drag_event(window, Event::FileDragOver { x, y, count });
+            _ => false,
+        }
+    }
+
+    fn complete_reads(&mut self) {
+        while let Some((ticket, result)) = self.transfers.reads.completed() {
+            self.transfers.expire(Instant::now());
+            match result {
+                TransferData::Paths(paths) => {
+                    let Some((&transfer, drag)) = self.transfers.drags.iter_mut().find(|(_, d)| d.reading == Some(ticket)) else { continue };
+                    let (window, (x, y)) = (drag.window, drag.position);
+                    if drag.dropped {
+                        self.transfers.drags.remove(&transfer);
+                        self.drag_event(window, if paths.is_empty() { Event::FileDragLeave } else { Event::FilesDropped { x, y, paths } });
+                    } else {
+                        let count = paths.len();
+                        drag.paths = Some(paths);
+                        if count > 0 { self.drag_event(window, Event::FileDragOver { x, y, count }); }
                     }
                 }
-                true
+                TransferData::Clipboard(data) => {
+                    let Some(request) = self.transfers.take_clipboard(ticket) else { continue };
+                    match request.target {
+                        ClipboardTarget::Terminal(_, reply) => reply.complete(data),
+                        ClipboardTarget::Primary(input) => match data {
+                            Ok(aster_platform::ClipboardData::Text(text)) => self.drag_event(request.window, input.event(text)),
+                            Ok(_) => {}
+                            Err(error) => tracing::debug!("clipboard text is unreadable: {error}"),
+                        }
+                    }
+                }
             }
-            _ => false,
         }
     }
 
@@ -909,7 +880,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                                 .filter(|(_, image)| images || !image)
                                 .find_map(|(hint, image)| el.fetch_data_transfer(id, &hint).ok().map(|serial| (serial, image))) {
                                 self.transfers.clipboard.insert(serial, ClipboardRequest {
-                                    window, deadline: Instant::now() + TRANSFER_TIMEOUT, target: ClipboardTarget::Terminal(image, receive),
+                                    reading: None, window, deadline: Instant::now() + TRANSFER_TIMEOUT, target: ClipboardTarget::Terminal(image, ClipboardReply(Some(receive))),
                                 });
                                 continue;
                             }
@@ -919,7 +890,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                     Command::PastePrimary(window, target) => {
                         if let Some(ext) = primary_selection(el) {
                             match ext.primary_selection().and_then(|id| id.map(|id| el.fetch_data_transfer(id, &TypeHint::Plaintext)).transpose()) {
-                                Ok(Some(serial)) => { self.transfers.clipboard.insert(serial, ClipboardRequest { window, deadline: Instant::now() + TRANSFER_TIMEOUT, target: ClipboardTarget::Primary(target) }); }
+                                Ok(Some(serial)) => { self.transfers.clipboard.insert(serial, ClipboardRequest { reading: None, window, deadline: Instant::now() + TRANSFER_TIMEOUT, target: ClipboardTarget::Primary(target) }); }
                                 Ok(None) => {}
                                 Err(e) => tracing::debug!("cannot read primary selection: {e}"),
                             }
@@ -1036,8 +1007,19 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             self.handler.event(&node.window, Event::AccessibilityRefresh);
         }
         if crate::capture::current().is_some() {
-            for ev in capture_keys(&std::env::var("ASTER_CAPTURE_KEYS").unwrap_or_default()) {
-                self.handler.event(&node.window, ev);
+            if let Ok(keys) = std::env::var("ASTER_CAPTURE_KEYS") {
+                let events = self.notification_tx.clone();
+                let wake = self.notification_waker.clone();
+                let id = node.window.id;
+                match aster_platform::capture::playback(&keys, move |batch| {
+                    for event in batch {
+                        if events.send((id, event)).is_err() { return; }
+                    }
+                    wake.wake_window(id);
+                }) {
+                    Ok(first) => for event in first { self.handler.event(&node.window, event); },
+                    Err(error) => tracing::error!("capture input: {error}"),
+                }
             }
         }
     }
@@ -1183,7 +1165,8 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
     }
 
     fn proxy_wake_up(&mut self, el: &dyn ActiveEventLoop) {
-        self.pending.store(false, Ordering::Release);
+        let targets = self.pending.take();
+        self.complete_reads();
         if let Ok(on) = self.animation_result.try_recv() {
             self.system_animations = on;
             for node in &self.nodes {
@@ -1212,9 +1195,8 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
                 self.handler.event(&node.window, Event::Accessibility(action));
             }
         }
-        for node in &self.nodes {
-            self.handler.woken(&node.window);
-        }
+        if !self.nodes.is_empty() { self.handler.before_wake(); }
+        targets.dispatch(&self.nodes, |node| node.window.id, |node| self.handler.woken(&node.window));
         self.settle(el);
     }
 
@@ -1224,32 +1206,43 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
             return;
         }
         if let WindowEvent::DataTransferReceived { serial, value, .. } = event {
-            if let Some(ClipboardRequest { window, target, .. }) = self.transfers.clipboard.remove(&serial) {
-                match target {
-                    ClipboardTarget::Primary(input) => {
-                        if let Some(node) = self.nodes.iter().find(|n| n.window.id == window) {
-                            match value.try_as_string() {
-                                Ok(text) => self.handler.event(&node.window, input.event(text)),
-                                Err(e) => tracing::debug!("clipboard text is unreadable: {e}"),
-                            }
-                        }
+            self.transfers.expire(Instant::now());
+            let wake = self.notification_waker.clone();
+            if let Some(transfer) = self.transfers.drag(serial) {
+                if self.transfers.drags[&transfer].reading.is_some() { return; }
+                let job = self.transfers.reads.submit(move || {
+                    TransferData::Paths(value.try_read().map(drop_paths).unwrap_or_default())
+                }, move || wake.wake());
+                match job {
+                    Ok(ticket) => self.transfers.drags.get_mut(&transfer).unwrap().reading = Some(ticket),
+                    Err(error) => {
+                        tracing::warn!("cannot read dragged files: {error}");
+                        if let Some(drag) = self.transfers.drags.remove(&transfer) { self.drag_event(drag.window, Event::FileDragLeave); }
                     }
-                    ClipboardTarget::Terminal(image, receive) => {
-                        let reply = ClipboardReply(Some(receive));
-                        let job = std::thread::Builder::new().name("aster-clipboard".into()).spawn(move || {
-                            use aster_platform::{ClipboardData, MAX_CLIPBOARD_IMAGE};
-                            use std::io::Read;
-                            let data = if image {
-                                value.try_read().ok_or_else(|| std::io::Error::other("clipboard image is unreadable")).and_then(|reader| {
-                                    let mut bytes = Vec::new();
-                                    reader.take(MAX_CLIPBOARD_IMAGE as u64 + 1).read_to_end(&mut bytes)?;
-                                    if bytes.len() > MAX_CLIPBOARD_IMAGE { return Err(std::io::Error::other("clipboard image exceeds size limit")); }
-                                    Ok(ClipboardData::Png(bytes))
-                                })
-                            } else { value.try_as_string().map(ClipboardData::Text) };
-                            reply.complete(data);
-                        });
-                        if let Err(e) = job { tracing::warn!("cannot read clipboard: {e}"); }
+                }
+            } else if let Some(request) = self.transfers.clipboard.get_mut(&serial) {
+                if request.reading.is_some() { return; }
+                let image = matches!(request.target, ClipboardTarget::Terminal(true, _));
+                let job = self.transfers.reads.submit(move || {
+                    use aster_platform::{ClipboardData, MAX_CLIPBOARD_IMAGE};
+                    use std::io::Read;
+                    let data = if image {
+                        value.try_read().ok_or_else(|| std::io::Error::other("clipboard image is unreadable")).and_then(|reader| {
+                            let mut bytes = Vec::new();
+                            reader.take(MAX_CLIPBOARD_IMAGE as u64 + 1).read_to_end(&mut bytes)?;
+                            if bytes.len() > MAX_CLIPBOARD_IMAGE { return Err(std::io::Error::other("clipboard image exceeds size limit")); }
+                            Ok(ClipboardData::Png(bytes))
+                        })
+                    } else { value.try_as_string().map(ClipboardData::Text) };
+                    TransferData::Clipboard(data)
+                }, move || wake.wake());
+                match job {
+                    Ok(ticket) => request.reading = Some(ticket),
+                    Err(error) => {
+                        tracing::warn!("cannot read clipboard: {error}");
+                        if let Some(ClipboardRequest { target: ClipboardTarget::Terminal(_, reply), .. }) = self.transfers.clipboard.remove(&serial) {
+                            reply.complete(Err(error));
+                        }
                     }
                 }
             }
@@ -1264,7 +1257,8 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
         self.fire_timers();
         self.settle(el);
         self.scan_monitors(el);
-        let next = self.nodes.iter().filter_map(|n| n.window.timer.get()).chain(self.next_monitor_scan).chain(self.transfers.next_deadline()).min();
+        let checkpoint = self.handler.before_wait(Instant::now());
+        let next = self.nodes.iter().filter_map(|n| n.window.timer.get()).chain(self.next_monitor_scan).chain(self.transfers.next_deadline()).chain(checkpoint).min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

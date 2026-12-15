@@ -1,14 +1,9 @@
 use super::*;
 
 #[test]
-fn deadline_flushes_only_the_latest_pending_frame() {
-    let (capture, ready) = Capture::queue();
-    capture.submit(1, 1, vec![1; 4]);
-    capture.submit(2, 1, vec![2; 8]);
-    let mut frames = Vec::new();
-    write_frames(capture.pending.clone(), ready, Duration::ZERO, |frame| {
-        assert!(capture.pending.try_lock().is_ok());
-        frames.push((frame.width, frame.height, frame.pixels));
-    });
-    assert_eq!(frames, [(2, 1, vec![2; 8])]);
+fn published_capture_preserves_display_order() {
+    let path = std::env::temp_dir().join(format!("aster-image-{}.png", std::process::id()));
+    publish(&path, Frame { width: 1, height: 2, pixels: vec![4, 5, 6, 255, 1, 2, 3, 0] }).unwrap();
+    assert_eq!(&std::fs::read(&path).unwrap()[48..56], &[0, 1, 2, 3, 0, 4, 5, 6]);
+    std::fs::remove_file(path).unwrap();
 }

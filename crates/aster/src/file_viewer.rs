@@ -3,13 +3,14 @@ use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
 
+const VIEWER_EDGE: u32 = crate::handler::ATLAS / 2;
 const IMAGE_LIMIT: usize = 128 * 1024 * 1024;
 
 fn image(header: &[u8]) -> bool { header.starts_with(b"\x89PNG\r\n\x1a\n") || header.starts_with(&[0xff, 0xd8]) }
 
 pub fn decode(path: &Path, bytes: Vec<u8>) -> Result<Arc<Document>, FileError> {
     if image(&bytes) {
-        return aster_vt::bitmap::decode(Cursor::new(bytes), 4096).map(|bitmap| Arc::new(Document::Image(bitmap))).map_err(|_| FileError::Image);
+        return aster_vt::bitmap::decode(Cursor::new(bytes), VIEWER_EDGE).map(|bitmap| Arc::new(Document::Image(bitmap))).map_err(|_| FileError::Image);
     }
     if bytes.len() > TEXT_LIMIT { return Err(FileError::TextLimit); }
     let markdown = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["md", "markdown", "mdown"].iter().any(|suffix| e.eq_ignore_ascii_case(suffix)));

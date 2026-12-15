@@ -1,10 +1,106 @@
 use crate::session::OutputReader;
 use aster_core::secret_mask::{Patterns, PemState};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 const LIMIT: usize = 64 * 1024;
 pub type Sources = BTreeMap<u64, OutputReader>;
+
+const BATCH: Duration = Duration::from_millis(50);
+
+#[derive(Clone)]
+pub struct Signal {
+    changed: Arc<AtomicBool>,
+    wake: crossbeam_channel::Sender<()>,
+}
+
+impl Signal {
+    pub fn notify(&self) {
+        if !self.changed.swap(true, Ordering::Release) { let _ = self.wake.try_send(()); }
+    }
+}
+
+pub struct Schedule {
+    wake: crossbeam_channel::Sender<()>,
+    pub events: crossbeam_channel::Receiver<()>,
+    signals: BTreeMap<u64, Signal>,
+    batch: Option<Instant>,
+    deadlines: BTreeMap<u64, Instant>,
+    ready: BTreeSet<u64>,
+    active: bool,
+}
+
+impl Schedule {
+    pub fn new() -> Self {
+        let (wake, events) = crossbeam_channel::bounded(1);
+        Self { wake, events, signals: BTreeMap::new(), batch: None, deadlines: BTreeMap::new(), ready: BTreeSet::new(), active: false }
+    }
+
+    pub fn enable(&mut self, sources: &Sources, active: bool) {
+        if self.active == active { return; }
+        self.active = active;
+        for (&pane, source) in sources { self.watch(pane, source); }
+        if !active { self.batch = None; }
+    }
+
+    pub fn watch(&mut self, pane: u64, source: &OutputReader) {
+        if self.signals.remove(&pane).is_none() && !self.active { return; }
+        self.deadlines.remove(&pane);
+        if let Some(ring) = source.upgrade() {
+            let signal = self.active.then(|| {
+                let signal = Signal { wake: self.wake.clone(), changed: Arc::default() };
+                self.signals.insert(pane, signal.clone());
+                signal.notify();
+                signal
+            });
+            ring.lock().unwrap().set_signal(signal);
+        }
+    }
+
+    pub fn forget(&mut self, pane: u64, source: &OutputReader) {
+        self.signals.remove(&pane);
+        self.deadlines.remove(&pane);
+        if let Some(ring) = source.upgrade().filter(|_| self.active) { ring.lock().unwrap().set_signal(None); }
+    }
+
+    pub fn privacy_changed(&self) {
+        for signal in self.signals.values() { signal.notify(); }
+    }
+
+    pub fn notified(&mut self, now: Instant) {
+        if self.active { self.batch.get_or_insert(now + BATCH); }
+    }
+
+    pub fn next(&self) -> Option<Instant> {
+        self.batch.into_iter().chain(self.deadlines.values().copied()).min()
+    }
+
+    pub fn prepare(&mut self, sources: &Sources, now: Instant) {
+        self.ready.clear();
+        self.deadlines.retain(|pane, due| {
+            if !sources.contains_key(pane) { return false; }
+            if *due > now { return true; }
+            self.ready.insert(*pane);
+            false
+        });
+        if self.batch.is_some_and(|due| due <= now) {
+            self.batch = None;
+            self.signals.retain(|pane, signal| {
+                if !sources.contains_key(pane) { return false; }
+                if signal.changed.swap(false, Ordering::Acquire) {
+                    self.deadlines.remove(pane);
+                    self.ready.insert(*pane);
+                }
+                true
+            });
+        }
+    }
+}
+
+fn schedule(due: &mut BTreeMap<u64, Instant>, pane: u64, at: Instant) {
+    due.entry(pane).and_modify(|t| *t = (*t).min(at)).or_insert(at);
+}
 
 #[derive(Default)]
 struct PendingLine {
@@ -102,7 +198,14 @@ impl Stream {
         }
     }
 
-    pub fn poll(&mut self, sources: &Sources, patterns: Option<&Patterns>, now: Instant, mut send: impl FnMut(u64, &str, u64) -> bool) {
+    #[cfg(test)]
+    fn poll(&mut self, sources: &Sources, patterns: Option<&Patterns>, now: Instant, send: impl FnMut(u64, &str, u64) -> bool) {
+        let mut schedule = Schedule::new();
+        schedule.ready.extend(sources.keys());
+        self.dispatch(sources, &mut schedule, patterns, now, send);
+    }
+
+    pub fn dispatch(&mut self, sources: &Sources, work: &mut Schedule, patterns: Option<&Patterns>, now: Instant, mut send: impl FnMut(u64, &str, u64) -> bool) {
         self.sent.retain(|(time, _)| now.duration_since(*time) < Duration::from_secs(1));
         self.positions.retain(|id, _| sources.contains_key(id));
         self.pending.retain(|id, _| sources.contains_key(id));
@@ -111,10 +214,13 @@ impl Stream {
         let mut delivered = false;
         let pivot = self.last;
         use std::ops::Bound::{Excluded, Unbounded};
-        for (&pane, weak) in sources.range((Excluded(pivot), Unbounded)).chain(sources.range(..=pivot)) {
-            let Some(source) = weak.upgrade() else { continue };
+        for &pane in work.ready.range((Excluded(pivot), Unbounded)).chain(work.ready.range(..=pivot)) {
+            let Some(source) = sources.get(&pane).and_then(|weak| weak.upgrade()) else { continue };
+            #[cfg(test)]
+            tests::LOCKS.with(|n| n.set(n.get() + 1));
             let mut ring = source.lock().unwrap();
             ring.publish_idle(now);
+            if let Some(at) = ring.publish_at() { schedule(&mut work.deadlines, pane, at); }
             let (cursor, lost) = self.positions.entry(pane).or_insert((ring.end(), 0));
             let end = ring.end();
             if !capacity || budget == 0 {
@@ -126,10 +232,20 @@ impl Stream {
                 }
                 *lost += skipped;
                 *cursor = end;
+                if let Some((at, _)) = self.sent.front().filter(|_| *lost != 0 || self.pending.get(&pane).is_some_and(|p| p.due.is_some())) {
+                    schedule(&mut work.deadlines, pane, *at + Duration::from_secs(1));
+                }
                 continue;
             }
-            let due = self.pending.get(&pane).and_then(|line| line.due).is_some_and(|due| now >= due);
-            if delivered || (end == *cursor && *lost == 0 && !due) { continue; }
+            let due = self.pending.get(&pane).and_then(|line| line.due);
+            if end == *cursor && *lost == 0 && due.is_none_or(|at| now < at) {
+                if let Some(at) = due { schedule(&mut work.deadlines, pane, at); }
+                continue;
+            }
+            if delivered {
+                schedule(&mut work.deadlines, pane, now + BATCH);
+                continue;
+            }
             let (bytes, skipped) = ring.since(*cursor, budget);
             drop(ring);
             *lost += skipped;
@@ -146,7 +262,9 @@ impl Stream {
                         *lost += (line.text.len() - line.published) as u64;
                         *line = PendingLine { discarded: true, pem: line.pem, ..Default::default() };
                     }
-                    std::borrow::Cow::Owned(line.feed(patterns, &text, now, lost))
+                    let text = line.feed(patterns, &text, now, lost);
+                    if let Some(at) = line.due { schedule(&mut work.deadlines, pane, at); }
+                    std::borrow::Cow::Owned(text)
                 }
                 None => text,
             };
@@ -158,7 +276,10 @@ impl Stream {
                 self.sent.push_back((now, size));
                 *lost = 0;
                 budget -= size;
-            } else { *lost += size as u64; }
+            } else {
+                *lost += size as u64;
+                schedule(&mut work.deadlines, pane, now + BATCH);
+            }
             delivered = true;
             self.last = pane;
         }

@@ -1,27 +1,29 @@
 use aster_core::profile::Stream;
 use aster_platform::{ProtectedWriter, Pty, Spawned};
 use aster_proto::stream::{Incoming, Outgoing};
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crate::session_output::Display;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
 const DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
 
-type Line =Arc<Mutex<Box<dyn Write + Send>>>;
+pub(crate) type Line = Arc<Mutex<Box<dyn Write + Send>>>;
 
 struct Keys {
     line: Line,
     outgoing: Arc<Mutex<Outgoing>>,
-    display: Sender<Option<Vec<u8>>>,
+    display: Arc<Display>,
 }
 
 struct StreamPty {
     inner: Box<dyn Pty>,
     line: std::sync::Weak<Mutex<Box<dyn Write + Send>>>,
     outgoing: std::sync::Weak<Mutex<Outgoing>>,
+    display: Arc<Display>,
 }
 
 impl Pty for StreamPty {
+    fn output_may_stay_open(&self) -> bool { self.inner.output_may_stay_open() }
     fn protected_writer(&self) -> Option<ProtectedWriter> {
         let protected = self.inner.protected_writer();
         if self.inner.host_session_id().is_some() || protected.is_some() { return protected; }
@@ -42,21 +44,23 @@ impl Pty for StreamPty {
     fn host_readable(&self) -> io::Result<bool> { self.inner.host_readable() }
     fn resize(&self, cols: u16, rows: u16) { self.inner.resize(cols, rows); }
     fn force_resize(&self, cols: u16, rows: u16) { self.inner.force_resize(cols, rows); }
-    fn kill(&self) { self.inner.kill(); }
+    fn kill(&self) { self.display.stop(); self.inner.kill(); }
     fn pid(&self) -> u32 { self.inner.pid() }
     fn host_session_id(&self) -> Option<u64> { self.inner.host_session_id() }
+    fn lost_host_session(&self) -> Option<u64> { self.inner.lost_host_session() }
     fn detach(&self) { self.inner.detach(); }
     fn wait_host_close(&self, timeout: std::time::Duration) -> bool { self.inner.wait_host_close(timeout) }
 }
 
 impl Write for Keys {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let processed = {
+        let (processed, echo) = {
             let mut outgoing = self.outgoing.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
             let mut processed = outgoing.feed(buf);
-            if !processed.echo.is_empty() { let _ = self.display.send(Some(std::mem::take(&mut processed.echo))); }
-            processed
+            let echo = (!processed.echo.is_empty()).then(|| self.display.stage(std::mem::take(&mut processed.echo)));
+            (processed, echo)
         };
+        if let Some(publish) = echo { publish(); }
         if !processed.send.is_empty() {
             let mut line = self.line.lock().map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
             line.write_all(&processed.send)?;
@@ -70,41 +74,9 @@ impl Write for Keys {
     }
 }
 
-struct Shown {
-    data: Receiver<Option<Vec<u8>>>,
-    buf: Vec<u8>,
-    at: usize,
-    drained: Option<Sender<()>>,
-}
-
-impl Read for Shown {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.drained.is_none() || out.is_empty() { return Ok(0); }
-        while self.at >= self.buf.len() {
-            match self.data.recv().ok().flatten() {
-                Some(bytes) => {
-                    self.buf = bytes;
-                    self.at = 0;
-                }
-                None => {
-                    self.drained = None;
-                    return Ok(0);
-                }
-            }
-        }
-        let n = out.len().min(self.buf.len() - self.at);
-        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
-    }
-}
-
-fn send_reply(line: &Line, reply: &[u8]) -> bool {
-    if reply.is_empty() {
-        return true;
-    }
-    let Ok(mut line) = line.lock() else { return false };
-    line.write_all(reply).and_then(|()| line.flush()).is_ok()
+fn login_failed(display: &Display) {
+    let message = aster_core::i18n::tf("Cannot write {file}", &[("file", "PTY")]);
+    display.stage(format!("\x1b[31m{message}\x1b[0m\r\n").into_bytes())();
 }
 
 fn local_timestamp(received: std::time::SystemTime) -> [u16; 4] {
@@ -128,25 +100,31 @@ pub fn wrap_with_drain(spawned: Spawned, stream: Option<&Stream>, timeout: Optio
         Some(options) if !options.is_plain() => options,
         _ => return spawned,
     };
+    wrap_display(spawned, options, timeout, Arc::default())
+}
+
+fn wrap_display(spawned: Spawned, options: aster_proto::stream::StreamOptions, timeout: Option<std::time::Duration>, data_tx: Arc<Display>) -> Spawned {
     let Spawned { pty, mut reader, writer, raw, wait } = spawned;
-    let line: Line = Arc::new(Mutex::new(writer));
-    let raw: Line = raw.map_or_else(|| line.clone(), |raw| Arc::new(Mutex::new(raw)));
-    let (data_tx, data) = unbounded();
+    let mut line: Line = Arc::new(Mutex::new(writer));
+    let mut raw: Line = raw.map_or_else(|| line.clone(), |raw| Arc::new(Mutex::new(raw)));
     let outgoing = Arc::new(Mutex::new(Outgoing::new(&options)));
     let prompt = outgoing.lock().unwrap().prompt();
-    if !prompt.is_empty() { let _ = data_tx.send(Some(prompt)); }
+    if !prompt.is_empty() { data_tx.stage(prompt)(); }
     let (mut incoming, error) = Incoming::new(&options);
-    if let Some(error) = error {
-        let _ = data_tx.send(Some(format!("\x1b[31mLogin script: {error}\x1b[0m\r\n").into_bytes()));
-    }
-    let replies = raw.clone();
+    let mut replies = (!options.login.is_empty()).then(|| {
+        let error = data_tx.clone();
+        let replies = crate::login_writer::connect(&mut line, &mut raw, move || login_failed(&error));
+        if !replies.available() { login_failed(&data_tx); }
+        replies
+    });
     let timestamps = options.timestamps;
     let display = data_tx.clone();
     let input = outgoing.clone();
     let receive = move || {
-        if !send_reply(&replies, &incoming.start()) {
-            return;
+        if let Some(error) = error {
+            if !data_tx.stage(format!("\x1b[31mLogin script: {error}\x1b[0m\r\n").into_bytes())() { return; }
         }
+        if let Some(replies) = &mut replies { replies.send(incoming.start(), || login_failed(&data_tx)); }
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = match reader.read(&mut buf) {
@@ -158,28 +136,28 @@ pub fn wrap_with_drain(spawned: Spawned, stream: Option<&Stream>, timeout: Optio
                 incoming.feed_timed(&buf[..n], || local_timestamp(received_at))
             } else { incoming.feed(&buf[..n]) };
             if !received.display.is_empty() {
-                let mut editor = input.lock().unwrap();
-                if data_tx.send(Some(editor.device_output(received.display, aster_vt::character_width))).is_err() { return; }
+                let publish = {
+                    let mut editor = input.lock().unwrap();
+                    data_tx.stage(editor.device_output(received.display, aster_vt::character_width))
+                };
+                if !publish() { return; }
             }
-            if !send_reply(&replies, &received.reply) {
-                return;
-            }
+            if let Some(replies) = &mut replies { replies.send(received.reply, || login_failed(&data_tx)); }
         }
     };
     let end = display.clone();
     let started = std::thread::Builder::new().name("aster-stream".into()).spawn(move || {
-        let mut receive = receive;
         receive();
-        let _ = end.send(None);
+        end.finish();
     });
     if let Err(error) = started {
-        let _ = display.send(None);
+        display.finish();
         tracing::error!("stream thread: {error}");
     }
     let (drained, finished) = crossbeam_channel::bounded::<()>(0);
     Spawned {
-        pty: Box::new(StreamPty { inner: pty, line: Arc::downgrade(&line), outgoing: Arc::downgrade(&outgoing) }),
-        reader: Box::new(Shown { data, buf: Vec::new(), at: 0, drained: Some(drained) }),
+        pty: Box::new(StreamPty { inner: pty, line: Arc::downgrade(&line), outgoing: Arc::downgrade(&outgoing), display: display.clone() }),
+        reader: Box::new(display.reader(drained)),
         writer: Box::new(Keys { line, outgoing, display }),
         raw: Some(Box::new(Locked(raw))),
         wait: Box::new(move || {

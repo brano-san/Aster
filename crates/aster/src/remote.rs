@@ -47,6 +47,20 @@ pub struct Remote {
     pub events: Receiver<aster_ssh::console::SshEvent>,
 }
 
+pub fn reply_window(
+    session: aster_platform::WindowId,
+    current: Option<&UnboundedSender<Input>>,
+    source: &UnboundedSender<Input>,
+    reply: &FileReply,
+    owner: impl FnOnce(aster_core::panes::PaneId) -> Option<aster_platform::WindowId>,
+) -> Option<aster_platform::WindowId> {
+    if !current?.same_channel(source) { return None; }
+    match reply {
+        FileReply::Viewed { target: Some(pane), .. } => owner(*pane),
+        _ => Some(session),
+    }
+}
+
 pub fn file_reply(reply: sftp::Reply) -> FileReply {
     match reply {
         sftp::Reply::Listing { id, path, entries } => FileReply::Listing {

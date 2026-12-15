@@ -27,14 +27,6 @@ fn loaded_font_bytes_survive_in_place_overwrite() {
     assert_eq!(data, &[1; 16]);
 }
 
-#[test]
-fn font_budget_rejects_excess_and_overflow() {
-    assert!(!fits_font_budget(usize::MAX, 80));
-    assert!(!fits_font_budget(0, MAX_FONT + 1));
-    assert!(fits_font_budget(MAX_FONTS - 12, 12));
-    assert!(!fits_font_budget(MAX_FONTS - 11, 12));
-}
-
 unsafe extern "C" fn reject_property(_: Pointer, _: *const c_char, _: c_int) -> c_int { 0 }
 
 #[test]

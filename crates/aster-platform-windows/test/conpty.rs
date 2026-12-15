@@ -1,6 +1,11 @@
 use super::*;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::time::Duration;
+
+#[path = "../../aster-platform/test/pty_read.rs"]
+mod pty_read;
+
+fn closed(error: &std::io::Error) -> bool { error.kind() == std::io::ErrorKind::BrokenPipe }
 
 #[test]
 fn arguments_are_quoted_by_the_windows_rules() {
@@ -44,14 +49,9 @@ fn interactive_powershell_marks_output_and_reports_native_exit_code() {
         ..Default::default()
     };
     let mut spawned = spawn(&req).expect("conpty spawn");
-    let mut reader = spawned.reader;
+    let reader = spawned.reader;
     let (tx, rx) = std::sync::mpsc::channel();
-    let collector = std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() { break; }
-        }
-    });
+    let collector = std::thread::spawn(move || pty_read::chunks(reader, closed, |data| tx.send(data.to_vec()).is_ok()));
     spawned.writer.write_all(b"\x1b[1;1R").unwrap();
     let mut output = String::new();
     let mut wait_for = |needle| {
@@ -71,7 +71,7 @@ fn interactive_powershell_marks_output_and_reports_native_exit_code() {
     };
     spawned.pty.kill();
     let _ = (spawned.wait)();
-    collector.join().unwrap();
+    collector.join().unwrap().unwrap();
     assert!(started && finished, "{output:?}");
     assert!(output.contains("\x1b]133;C"));
     assert!(output.contains("aster-native"));
@@ -79,21 +79,11 @@ fn interactive_powershell_marks_output_and_reports_native_exit_code() {
 
 fn run(req: &SpawnRequest) -> (Option<u32>, String) {
     let mut spawned = spawn(req).expect("conpty spawn");
-    let mut reader = spawned.reader;
-    let collector = std::thread::spawn(move || {
-        let mut all = Vec::new();
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            all.extend_from_slice(&buf[..n]);
-        }
-        all
-    });
+    let reader = spawned.reader;
+    let collector = std::thread::spawn(move || pty_read::collect(reader, closed));
     let _ = spawned.writer.write_all(b"\x1b[1;1R");
     let exit = (spawned.wait)();
-    (exit, String::from_utf8_lossy(&collector.join().unwrap()).into_owned())
+    (exit, String::from_utf8_lossy(&collector.join().unwrap().unwrap()).into_owned())
 }
 
 #[test]

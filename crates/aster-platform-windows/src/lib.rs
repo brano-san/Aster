@@ -3,6 +3,7 @@
 mod accessibility;
 mod graphics_file;
 mod power;
+mod arguments;
 mod autostart;
 mod blur;
 mod clipboard;
@@ -101,6 +102,18 @@ impl Platform for Windows {
         defterm_registration::os_version()
     }
 
+    fn child_pipe(reader: std::io::PipeReader) -> std::io::Result<aster_platform::child_pipe::Pipe> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::IO::CancelSynchronousIo;
+        Ok(aster_platform::child_pipe::Pipe {
+            input: Box::new(reader),
+            interrupt: Box::new(|thread| unsafe {
+                let _ = CancelSynchronousIo(HANDLE(thread.as_raw_handle()));
+            }),
+        })
+    }
+
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
         use std::os::windows::process::CommandExt;
         use windows::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -182,12 +195,16 @@ impl Platform for Windows {
         process::children(pid).into_iter().map(|(_, name)| name).collect()
     }
 
+    fn foreground_children(pids: &[u32]) -> Vec<Option<(u32, String)>> {
+        process::foreground_children(pids)
+    }
+
     fn foreground_child(pid: u32) -> Option<(u32, String)> {
         let mut children = process::children(pid);
         if children.len() == 1 { children.pop() } else { None }
     }
 
-    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: std::sync::mpsc::Sender<aster_platform::instance::Query>) -> Option<std::sync::mpsc::Receiver<String>> {
+    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: aster_platform::instance::QuerySink) -> Option<std::sync::mpsc::Receiver<String>> {
         instance::listen_queries(wake, queries)
     }
 
@@ -265,7 +282,7 @@ impl Platform for Windows {
         secrets::set(key, value)
     }
 
-    fn secret_delete(key: &str) {
+    fn try_secret_delete(key: &str) -> bool {
         secrets::delete(key)
     }
 

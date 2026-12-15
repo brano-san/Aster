@@ -26,3 +26,9 @@ fn sync_rejections_keep_their_kind_until_display() {
     assert!(matches!(read(&|_, _, _| Ok((200, vec![], vec![255]))), Err(Issue::Encoding)));
     assert!(matches!(read(&|_, _, _| Ok((403, vec![], vec![]))), Err(Issue::Http(403))));
 }
+
+#[test]
+fn failed_token_clear_is_reported() {
+    let result = write_token("https://sync.example/config", String::new(), |_| false, |_, _| unreachable!());
+    assert_eq!(result, Err(Issue::CredentialWrite));
+}

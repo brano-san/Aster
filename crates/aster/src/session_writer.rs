@@ -1,0 +1,156 @@
+use aster_core::app::Shared;
+use aster_platform::ProtectedWriter;
+use crate::environment_set::Prepared;
+use crossbeam_channel::{bounded, Receiver, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+use std::io::{self, Write};
+
+pub enum Out {
+    Paste(aster_core::paste_stream::PasteJob),
+    Protected(Vec<u8>),
+    Keys(Vec<u8>),
+    Transfer(Vec<u8>),
+    ConfirmTransfer(Sender<Instant>),
+    Environment(Prepared, Box<dyn FnOnce() + Send>),
+}
+
+const IDLE: u8 = 0;
+const WAITING: u8 = 1;
+const CANCELLED: u8 = 2;
+const CLOSED: u8 = 3;
+
+pub struct Prompts {
+    state: AtomicU8,
+    wake: Sender<()>,
+    changed: Receiver<()>,
+}
+
+impl Prompts {
+    pub fn new() -> Arc<Self> {
+        let (wake, changed) = bounded(1);
+        Arc::new(Self { state: AtomicU8::new(IDLE), wake, changed })
+    }
+
+    pub fn reserve(&self) -> bool {
+        if self.state.compare_exchange(IDLE, WAITING, Ordering::AcqRel, Ordering::Acquire).is_ok() { return true; }
+        self.cancel();
+        false
+    }
+
+    pub fn cancel(&self) -> bool {
+        if self.state.load(Ordering::Acquire) == IDLE { return false; }
+        if self.state.compare_exchange(WAITING, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let _ = self.wake.try_send(());
+        }
+        true
+    }
+
+    pub fn close(&self) {
+        self.state.store(CLOSED, Ordering::Release);
+        let _ = self.wake.try_send(());
+    }
+
+    fn release(&self) {
+        let _ = self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| (state != CLOSED).then_some(IDLE));
+    }
+
+    fn waiting(&self) -> bool { self.state.load(Ordering::Acquire) == WAITING }
+
+    pub fn output(&self) {
+        if self.waiting() { let _ = self.wake.try_send(()); }
+    }
+
+    fn matches(terminal: &aster_vt::Terminal, marker: &str) -> bool {
+        let (line, _) = terminal.prompt_line();
+        let line = line.trim();
+        line.strip_suffix(':').unwrap_or(line) == marker
+    }
+
+    fn confirm(&self, terminal: &Shared, marker: &str, bytes: &[u8], deadline: Instant, now: impl Fn() -> Instant) -> bool {
+        while self.waiting() && now() < deadline {
+            if self.changed.recv_deadline(deadline).is_err() { break; }
+            let mut terminal = terminal.lock();
+            if !Self::matches(&terminal, marker) { continue; }
+            if now() >= deadline || !self.waiting() { return false; }
+            terminal.protect_input(bytes);
+            return true;
+        }
+        false
+    }
+}
+
+pub struct Writer {
+    pub prompts: Arc<Prompts>,
+    pub writer: Box<dyn Write + Send>,
+    pub raw: Option<Box<dyn Write + Send>>,
+    pub protected: Option<ProtectedWriter>,
+    pub terminal: Shared,
+}
+
+impl Writer {
+    pub fn run(&mut self, input: Receiver<Out>, batch_keys: bool) -> io::Result<()> {
+        let mut pending = None;
+        while let Some(out) = pending.take().or_else(|| input.recv().ok()) {
+            match out {
+                Out::Protected(bytes) => {
+                    self.terminal.lock().protect_input(&bytes);
+                    self.write_protected(bytes)?;
+                }
+                Out::Environment(env, failed) => {
+                    let result = self.environment(env);
+                    self.prompts.release();
+                    if !result? { failed(); }
+                }
+                Out::Paste(job) => job.send(&mut self.writer)?,
+                Out::Keys(mut bytes) => {
+                    if batch_keys && bytes.len() < 4096 {
+                        for next in input.try_iter().take(input.len().min(4096)) {
+                            match next {
+                                Out::Keys(more) if more.len() <= 4096 - bytes.len() => bytes.extend_from_slice(&more),
+                                other => { pending = Some(other); break; }
+                            }
+                            if bytes.len() == 4096 { break; }
+                        }
+                    }
+                    write(&mut self.writer, &bytes)?;
+                }
+                Out::Transfer(bytes) => write(self.raw.as_mut().unwrap_or(&mut self.writer), &bytes)?,
+                Out::ConfirmTransfer(done) => { let _ = done.send(Instant::now()); }
+            }
+        }
+        Ok(())
+    }
+
+    fn environment(&mut self, env: Prepared) -> io::Result<bool> {
+        let mut reads = env.reads.into_iter().peekable();
+        if reads.peek().is_some_and(|(marker, _)| Prompts::matches(&self.terminal.lock(), marker)) { return Ok(false); }
+        let _ = self.prompts.changed.try_recv();
+        if !self.prompts.waiting() { return Ok(false); }
+        write(&mut self.writer, env.command.as_bytes())?;
+        for (marker, value) in reads {
+            let mut bytes = value.into_bytes();
+            bytes.push(b'\r');
+            if !self.prompts.confirm(&self.terminal, &marker, &bytes, Instant::now() + Duration::from_secs(10), Instant::now) { return Ok(false); }
+            self.write_protected(bytes)?;
+        }
+        Ok(true)
+    }
+
+    fn write_protected(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        match &self.protected {
+            Some(send) => send(bytes),
+            None => write(&mut self.writer, &bytes),
+        }
+    }
+}
+
+fn write(writer: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
+    writer.write_all(bytes)?;
+    writer.flush()
+}
+
+#[cfg(test)]
+#[path = "../test/session_writer.rs"]
+mod tests;

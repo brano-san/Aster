@@ -1,0 +1,187 @@
+use crate::local_spawn::LocalSpawns;
+use aster_core::session::SessionState;
+use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Recent {
+    recent: Vec<String>,
+    recent_folders: Vec<String>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct ClosedWindow {
+    closed: Vec<aster_core::session::TabState>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Closed {
+    recent: Vec<String>,
+    recent_folders: Vec<String>,
+    windows: Vec<ClosedWindow>,
+}
+
+pub fn parse_startup(text: &str, restore: bool, closed: bool) -> Option<SessionState> {
+    if restore { return SessionState::parse(text); }
+    if closed {
+        let saved: Closed = serde_json::from_str(text).ok()?;
+        let tabs: Vec<_> = saved.windows.into_iter().flat_map(|w| w.closed).collect();
+        let windows = if tabs.is_empty() { Vec::new() } else { vec![aster_core::session::WindowState { closed: tabs, ..Default::default() }] };
+        return Some(SessionState { windows, recent: saved.recent, recent_folders: saved.recent_folders });
+    }
+    let saved: Recent = serde_json::from_str(text).ok()?;
+    Some(SessionState { recent: saved.recent, recent_folders: saved.recent_folders, ..Default::default() })
+}
+
+type Snapshot = (u64, Arc<SessionState>);
+type Slot = Arc<Mutex<Option<Snapshot>>>;
+
+enum Task {
+    Write(Slot),
+    Barrier(Sender<()>, Receiver<()>),
+}
+
+#[derive(Default)]
+pub struct Schedule {
+    next: Option<Instant>,
+    pending: bool,
+}
+
+impl Schedule {
+    pub fn request(&mut self) { self.pending = true; }
+
+    pub fn due(&mut self, now: Instant) -> bool {
+        if !self.pending || self.next.is_some_and(|next| now < next) { return false; }
+        self.pending = false;
+        self.next = Some(now + Duration::from_millis(100));
+        true
+    }
+
+    pub fn deadline(&self) -> Option<Instant> { self.next.filter(|_| self.pending) }
+}
+
+pub struct Store {
+    tx: Sender<Task>,
+    waiting: Slot,
+    latest: Option<Arc<SessionState>>,
+    revision: u64,
+    pending: bool,
+    reported: bool,
+}
+
+impl Store {
+    pub fn start(write: impl Fn(&SessionState) -> io::Result<()> + Send + 'static, reply: impl Fn(u64, Option<String>) + Send + 'static) -> io::Result<Self> {
+        let (tx, rx) = unbounded();
+        std::thread::Builder::new().name("aster-checkpoint".into()).spawn(move || {
+            save_loop(rx, write, reply, Duration::from_secs(1));
+        })?;
+        Ok(Self::new(tx))
+    }
+
+    fn new(tx: Sender<Task>) -> Self {
+        Self { tx, waiting: Slot::default(), latest: None, revision: 0, pending: false, reported: false }
+    }
+
+    pub fn checkpoint(&mut self, state: SessionState) -> bool {
+        if self.latest.as_deref() == Some(&state) { return true; }
+        let state = Arc::new(state);
+        self.revision += 1;
+        let mut slot = self.waiting.lock().unwrap();
+        let wake = slot.replace((self.revision, state.clone())).is_none();
+        if wake && self.tx.send(Task::Write(self.waiting.clone())).is_err() {
+            *slot = None;
+            return false;
+        }
+        self.latest = Some(state);
+        self.pending = true;
+        true
+    }
+
+    pub fn confirm(&mut self, revision: u64, error: Option<String>) -> Option<String> {
+        if !self.pending || revision != self.revision { return None; }
+        self.pending = error.is_some();
+        let show = !self.reported;
+        self.reported = self.pending;
+        error.filter(|_| show)
+    }
+
+    pub fn full(&mut self, jobs: &LocalSpawns, save: impl FnOnce() + Send + 'static) -> bool {
+        self.latest = None;
+        self.waiting = Slot::default();
+        self.pending = false;
+        self.reported = false;
+        let (ready, wait) = bounded(1);
+        let (done, resume) = bounded::<()>(0);
+        let _ = self.tx.send(Task::Barrier(ready, resume));
+        jobs.enqueue_save(move || {
+            let _ = wait.recv();
+            save();
+            drop(done);
+        })
+    }
+}
+
+fn save_loop(rx: Receiver<Task>, write: impl Fn(&SessionState) -> io::Result<()>, reply: impl Fn(u64, Option<String>), initial: Duration) {
+    let mut delay = initial;
+    let mut retry = None;
+    let mut next = Instant::now();
+    loop {
+        let task = if retry.is_some() {
+            match rx.recv_deadline(next) {
+                Ok(task) => Some(task),
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => None,
+            }
+        } else {
+            let Ok(task) = rx.recv() else { return };
+            Some(task)
+        };
+        match task {
+            Some(Task::Barrier(ready, resume)) => {
+                retry = None;
+                delay = initial;
+                let _ = ready.send(());
+                let _ = resume.recv();
+                continue;
+            }
+            Some(Task::Write(slot)) => {
+                retry = slot.lock().unwrap().take();
+                if Instant::now() < next { continue; }
+            }
+            None => {}
+        }
+        let Some((revision, state)) = retry.take() else { continue };
+        let error = write(&state).err();
+        if error.is_some() {
+            retry = Some((revision, state));
+            next = Instant::now() + delay;
+            delay = (delay * 2).min(Duration::from_secs(30));
+        } else {
+            delay = initial;
+        }
+        reply(revision, error.map(|e| e.to_string()));
+    }
+}
+
+pub fn restart(result: io::Result<()>, exe: std::path::PathBuf) -> Result<std::path::PathBuf, String> {
+    result.map(|()| exe).map_err(|error| error.to_string())
+}
+
+pub fn save(path: &Path, mut state: SessionState) -> io::Result<()> {
+    state.resolve_folders();
+    persist(path, &state)
+}
+
+pub fn persist(path: &Path, state: &SessionState) -> io::Result<()> {
+    aster_platform::atomic_file::write::<crate::Native>(path, state.to_text().as_bytes())
+}
+
+#[cfg(test)]
+#[path = "../test/session_store.rs"]
+mod tests;

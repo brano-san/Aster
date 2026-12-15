@@ -1,4 +1,5 @@
 use super::*;
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use aster_core::profile::{InputMode, LoginStep};
 use aster_platform::Pty;
 use std::time::Duration;
@@ -136,15 +137,155 @@ fn prompt_fill_bypasses_line_editor_echo() {
     let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
     let (exits, ended) = unbounded();
     let raw = RawOutput::default();
-    let session = Session::start(Start {
+    let session = Session::try_start(Start {
         log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
         flow: OutputFlow::new(|| {}), raw_output: raw.clone(), window: 1, pane: 1,
         downloads: Default::default(), exits, notes: unbounded().0,
-    }, spawned, terminal);
+    }, spawned, terminal).ok().unwrap();
     assert!(!session.fill_secret(session.id() + 1, "stale".into()));
     assert!(session.fill_secret(session.id(), "test-value".to_owned()));
     assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), b"test-value\r");
     drop(fake.output);
     ended.recv_timeout(WAIT).unwrap();
     assert!(!String::from_utf8_lossy(&raw.snapshot()).contains("test-value"));
+}
+
+#[test]
+fn exit_follows_final_delivered_slice() {
+    use crate::session::{OutputFlow, RawOutput, Session, Start};
+    let mut fake = fake();
+    let (ready, waiting) = unbounded();
+    fake.spawned.wait = Box::new(move || { ready.send(()).unwrap(); Some(7) });
+    let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+    let (exits, ended) = unbounded();
+    let raw = RawOutput::default();
+    let session = Session::try_start(Start {
+        log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
+        flow: OutputFlow::new(|| {}), raw_output: raw.clone(), window: 2, pane: 3,
+        downloads: Default::default(), exits, notes: unbounded().0,
+    }, fake.spawned, terminal.clone()).ok().unwrap();
+    waiting.recv_timeout(WAIT).unwrap();
+    let last = b"final line\x1b]133;D;7\x07";
+    fake.output.send(last.to_vec()).unwrap();
+    drop(fake.output);
+    assert_eq!(ended.recv_timeout(WAIT).unwrap(), (2, 3, session.id(), Some(7)));
+    assert_eq!(raw.snapshot(), last);
+    assert!(terminal.lock().screen_text().contains("final line"));
+}
+
+#[test]
+fn writer_error_is_reported_once_while_reader_is_live() {
+    use crate::session::{OutputFlow, RawOutput, Session, SessionEvent, Start};
+    struct Partial(Sender<u8>);
+    impl Write for Partial {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() == 1 { return Err(io::ErrorKind::BrokenPipe.into()); }
+            self.0.send(bytes[0]).unwrap();
+            Ok(1)
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut fake = fake();
+    let (prefix, sent) = unbounded();
+    fake.spawned.writer = Box::new(Partial(prefix));
+    let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+    let (exits, ended) = unbounded();
+    let (notes, events) = unbounded();
+    let session = Session::try_start(Start {
+        log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
+        flow: OutputFlow::new(|| {}), raw_output: RawOutput::default(), window: 2, pane: 3,
+        downloads: Default::default(), exits, notes,
+    }, fake.spawned, terminal.clone()).ok().unwrap();
+    session.write(b"ab".to_vec());
+    let (window, pane, id, event) = events.recv_timeout(WAIT).unwrap();
+    assert_eq!((window, pane, id), (2, 3, session.id()));
+    assert!(matches!(event, SessionEvent::InputFailed));
+    assert!(!session.type_secret("x".into(), false));
+    session.write(b"cd".to_vec());
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), b"a");
+    fake.output.send(b"still reading".to_vec()).unwrap();
+    drop(fake.output);
+    ended.recv_timeout(WAIT).unwrap();
+    assert!(terminal.lock().screen_text().contains("still reading"));
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn blocked_input_does_not_stop_output_after_a_login_prompt() {
+    struct Block(Sender<Vec<u8>>, Receiver<()>);
+    impl Write for Block {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.send(bytes.to_vec()).unwrap();
+            self.1.recv_timeout(WAIT).map_err(|_| io::ErrorKind::TimedOut)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut fake = fake();
+    let (sent, writes) = unbounded();
+    let (release, stalled) = unbounded();
+    fake.spawned.raw = None;
+    fake.spawned.writer = Box::new(Block(sent, stalled));
+    let options = Stream { login: line_mode().login, ..Default::default() };
+    let spawned = wrap(fake.spawned, Some(&options));
+    let mut writer = spawned.writer;
+    let input = std::thread::spawn(move || writer.write_all(b"input"));
+    assert_eq!(writes.recv_timeout(WAIT).unwrap(), b"input");
+    let (read, output) = unbounded();
+    let mut reader = spawned.reader;
+    std::thread::spawn(move || {
+        let mut bytes = vec![0; 6 + 65536];
+        reader.read_exact(&mut bytes).unwrap();
+        read.send(bytes).unwrap();
+    });
+    fake.output.send(b"login:".to_vec()).unwrap();
+    fake.output.send(vec![b'x'; 65536]).unwrap();
+    assert_eq!(&output.recv_timeout(WAIT).unwrap()[6..], vec![b'x'; 65536]);
+    release.send(()).unwrap();
+    input.join().unwrap().unwrap();
+    assert_eq!(writes.recv_timeout(WAIT).unwrap(), b"admin\r");
+    release.send(()).unwrap();
+}
+
+struct Burst {
+    left: usize,
+    sent: Sender<usize>,
+}
+
+impl Read for Burst {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 { return Ok(0); }
+        for pair in out.chunks_exact_mut(2) { pair.copy_from_slice(b"x\n"); }
+        self.left -= 1;
+        let _ = self.sent.send(out.len());
+        Ok(out.len())
+    }
+}
+
+fn bursts() -> [(Stream, &'static str, usize); 2] {
+    [
+        (Stream { timestamps: Some(true), ..Stream::default() }, "timestamps", 128),
+        (Stream { output: Some(aster_core::profile::OutputMode::Hex), ..Stream::default() }, "hex", 1024),
+    ]
+}
+
+#[test]
+fn transformed_backlog() {
+    for (options, mode, left) in bursts() {
+        let (sent, reads) = unbounded();
+        let mut child = fake().spawned;
+        child.reader = Box::new(Burst { left, sent });
+        let display = Arc::new(Display::default());
+        let mut spawned = wrap_display(child, options.options(), None, display.clone());
+        let queued = display.wait_full();
+        let read: usize = reads.try_iter().sum();
+        assert_eq!(queued, crate::session_output::DISPLAY_LIMIT);
+        assert!(read < left * 65536);
+        eprintln!("backlog mode={mode} input_bytes={} queued_bytes={queued} read_bytes={read}", left * 65536);
+        spawned.pty.kill();
+        assert_eq!(reads.recv_timeout(WAIT), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
+        assert_eq!(io::copy(&mut spawned.reader, &mut io::sink()).unwrap(), queued as u64);
+        assert_eq!((spawned.wait)(), Some(0));
+    }
 }

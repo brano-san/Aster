@@ -20,3 +20,26 @@ fn decisions_bind_the_version_and_permission_set_and_revocation_survives_reload(
     assert_eq!(status(root, &m), Some(Status::NeedsPermission));
     fs::remove_dir_all(data).unwrap();
 }
+
+#[test]
+fn failed_grant_publication_removes_own_temporary() {
+    let data = std::env::temp_dir().join(format!("aster-failed-grants-{}", std::process::id()));
+    let root = data.join("extensions");
+    let root = Some(root.as_path());
+    let manifest = Manifest::parse("id='sample'\nversion='1'\nname='Sample'").unwrap();
+    let grant = Grant::from(&manifest);
+    let target = path(root, &grant).unwrap();
+    let neighbor = target.with_extension(format!("{}.tmp", std::process::id()));
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("keep"), b"item").unwrap();
+    fs::write(&neighbor, b"untouched").unwrap();
+    assert!(save(root, &grant, true).is_err());
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"item");
+    assert_eq!(fs::read(&neighbor).unwrap(), b"untouched");
+    assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 2);
+    fs::remove_dir_all(&target).unwrap();
+    save(root, &grant, true).unwrap();
+    assert_eq!(fs::read(&neighbor).unwrap(), b"untouched");
+    assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 2);
+    fs::remove_dir_all(data).unwrap();
+}

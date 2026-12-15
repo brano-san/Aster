@@ -276,3 +276,117 @@ fn failed_ready_reply_terminates_the_spawned_process() {
     assert!(result.is_err());
     assert!(seen.killed.load(Ordering::SeqCst));
 }
+
+#[test]
+fn blocked_host_input_allows_kill_and_disconnect() {
+    struct Child(Sender<()>);
+    impl Pty for Child {
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) { self.0.send(()).unwrap(); }
+        fn pid(&self) -> u32 { 4 }
+    }
+    struct Block(Sender<()>, Receiver<()>);
+    impl Write for Block {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.send(()).unwrap();
+            self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    for kill in [false, true] {
+        let (reader, mut client) = io::pipe().unwrap();
+        let (entered, pending) = channel();
+        let (stop, release) = channel();
+        let (done, ended) = channel();
+        let worker = std::thread::spawn(move || {
+            let child = Mutex::new(Some(Spawned { pty: Box::new(Child(stop)), reader: Box::new(io::empty()),
+                writer: Box::new(Block(entered, release)), raw: None, wait: Box::new(|| Some(0)) }));
+            let result = serve(Box::new(reader), Box::new(io::sink()), "token", &|_| Ok(child.lock().unwrap().take().unwrap()));
+            done.send(result).unwrap();
+        });
+        write_frame(&mut client, HELLO, b"token").unwrap();
+        write_frame(&mut client, SPAWN, &encode_request(&request())).unwrap();
+        write_frame(&mut client, DATA, b"input").unwrap();
+        pending.recv_timeout(Duration::from_secs(5)).unwrap();
+        if kill { write_frame(&mut client, KILL, &[]).unwrap(); } else { drop(client); }
+        ended.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        worker.join().unwrap();
+    }
+}
+
+thread_local! {
+    pub static PACK_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct Counted<'a> {
+    stream: &'a [u8],
+    reads: usize,
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.reads += 1;
+        self.stream.read(out)
+    }
+}
+
+#[test]
+fn streaming_host_frames_count_reads_and_reuse_packing() {
+    for chunk in [64usize, 4096, 65536] {
+        let count = (64 << 20) / chunk;
+        let mut wire = Vec::with_capacity(count * (6 + chunk));
+        let data = vec![b'x'; chunk];
+        PACK_ALLOCATIONS.set(0);
+        let mut writer = FrameWriter::new(&mut wire);
+        for _ in 0..count {
+            writer.send(DATA, &data).unwrap();
+        }
+        let mut input = streaming_reader(Counted { stream: &wire, reads: 0 });
+        for _ in 0..count {
+            let (kind, bytes) = read_frame(&mut input).unwrap().unwrap();
+            assert_eq!(kind, DATA);
+            assert_eq!(bytes, data);
+        }
+        eprintln!("host chunk={chunk} frames={count} reads={} packs={}", input.get_ref().reads, PACK_ALLOCATIONS.get());
+        assert!(input.get_ref().reads <= count * 2);
+        assert_eq!(PACK_ALLOCATIONS.get(), 1);
+    }
+}
+
+#[test]
+fn large_and_control_frames_leave_the_stream_buffer_bounded() {
+    let mut writer = FrameWriter::new(Vec::new());
+    for bytes in [&b"input"[..], &[0; 65536][..], &[1; 65537][..]] {
+        writer.send(DATA, bytes).unwrap();
+    }
+    let size = writer.frame.capacity();
+    assert!(size <= 65542);
+    writer.send(READY, &[2; 131072]).unwrap();
+    assert_eq!(writer.frame.capacity(), size);
+    let mut partial = writer.output.as_slice();
+    let mut reader = streaming_reader((&mut partial).take(4));
+    assert_eq!(read_frame(&mut reader).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    let mut input = streaming_reader(writer.output.as_slice());
+    for expected in [5, 65536, 65537, 131072] {
+        assert_eq!(read_frame(&mut input).unwrap().unwrap().1.len(), expected);
+    }
+    assert!(read_frame(&mut input).unwrap().is_none());
+}
+
+#[test]
+fn host_empty_read_does_not_consume_or_wait() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut output = Output { rx, cursor: Default::default() };
+    tx.send(b"ab".to_vec()).unwrap();
+    assert_eq!(output.read(&mut []).unwrap(), 0);
+    assert!(matches!(tx.try_send(vec![]), Err(std::sync::mpsc::TrySendError::Full(_))));
+    let mut first = [0];
+    output.read_exact(&mut first).unwrap();
+    assert_eq!(first, *b"a");
+    tx.send(vec![]).unwrap();
+    drop(tx);
+    let mut rest = Vec::new();
+    output.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"b");
+}

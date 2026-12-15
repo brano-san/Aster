@@ -10,6 +10,16 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub trait SystemStore: SecretStore {
+    fn try_delete(&self, key: &str) -> bool;
+}
+
+impl<P: aster_platform::Platform> SystemStore for System<P> {
+    fn try_delete(&self, key: &str) -> bool {
+        P::try_secret_delete(key)
+    }
+}
+
 pub struct System<P>(std::marker::PhantomData<fn() -> P>);
 
 impl<P> Default for System<P> {
@@ -158,7 +168,7 @@ impl Drop for VaultWorker {
 
 impl Secrets {
     pub fn start(
-        os: Arc<dyn SecretStore>,
+        os: Arc<dyn SystemStore>,
         sealed: String,
         minutes: u32,
         persist: impl Fn(&str, &str, Option<&str>) -> bool + Send + 'static,
@@ -254,7 +264,7 @@ impl Drop for Sensitive {
 }
 
 struct Store {
-    os: Arc<dyn SecretStore>,
+    os: Arc<dyn SystemStore>,
     sealed: String,
     minutes: u32,
     unlocked: Option<(Vault, Sensitive, Instant)>,
@@ -393,7 +403,8 @@ impl Store {
     }
 
     fn use_secret(&mut self, action: SecretUse, passphrase: Option<&str>) -> UseResult {
-        if self.minutes != 0 || self.sealed.is_empty() {
+        let locked_write = !self.sealed.is_empty() && self.unlocked.is_none() && matches!(action, SecretUse::Write(..));
+        if !locked_write && (self.minutes != 0 || self.sealed.is_empty()) {
             return match action {
                 item @ (SecretUse::ReadEntry(_) | SecretUse::ReadNamed(_)) => {
                     if self.sealed.is_empty() { return Err(VaultIssue::NotConfigured); }
@@ -474,7 +485,7 @@ impl Store {
         if self.sealed.is_empty() {
             return match value {
                 Some(value) => self.os.set(&key, &value),
-                None => { self.os.delete(&key); true }
+                None => self.os.try_delete(&key),
             };
         }
         if self.unlocked.is_none() {

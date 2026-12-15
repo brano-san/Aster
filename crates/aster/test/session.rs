@@ -157,7 +157,227 @@ fn transfer_controls_are_processed_even_when_the_writer_is_full() {
     commands.send(Pump::Cancel).unwrap();
     commands.send(Pump::Disconnect).unwrap();
     let (notes, events) = unbounded();
-    pump_transfers(rx, &Mutex::new(transfer), &writer, |out| notes.send(out.note).unwrap());
+    let transfer = Transfers::new(transfer);
+    pump_transfers(rx, &transfer, &writer, |out| {
+        assert!(transfer.occupied());
+        notes.send(out.note).unwrap();
+    }, |_| false);
     assert_eq!(events.try_iter().collect::<Vec<_>>(), [Some(Note::Running), Some(Note::Ended)]);
     assert_eq!(output.len(), PUMP_QUEUE + 1);
+}
+
+#[test]
+fn stuck_reader_does_not_hold_shutdown() {
+    let (_reader, drained) = bounded(0);
+    let (session, cancelled) = bounded(0);
+    let stopped = Mutex::new(false);
+    assert!(finish_output(drained.clone(), cancelled.clone(), Some(Duration::ZERO), &stopped));
+    assert!(*stopped.lock().unwrap());
+    drop(session);
+    assert!(!finish_output(drained, cancelled, None, &Mutex::new(false)));
+}
+
+#[test]
+fn upload_timeout_starts_at_writer_confirmation() {
+    use aster_zmodem::frame::{hex_header, Header, ZRINIT};
+    let mut sending = Transfer::new(PathBuf::new());
+    sending.input(&hex_header(Header::new(ZRINIT, [0; 4])));
+    let transfers = Transfers::new(sending);
+    let (writer, output) = unbounded();
+    let (commands, rx) = unbounded();
+    let (events, notes) = unbounded();
+    let wait = Duration::from_secs(5);
+    std::thread::scope(|scope| {
+        scope.spawn(|| pump_transfers(rx, &transfers, &writer, |out| events.send(out.note).unwrap(), |_| false));
+        commands.send(Pump::SendFiles(vec![PathBuf::from("Cargo.toml")])).unwrap();
+        assert_eq!(notes.recv_timeout(wait).unwrap(), Some(Note::Running));
+        assert!(matches!(output.recv_timeout(wait).unwrap(), Out::Transfer(_)));
+        let Out::ConfirmTransfer(confirm) = output.recv_timeout(wait).unwrap() else { panic!() };
+        assert_eq!(transfers.turn().receive_deadline(), None);
+        confirm.send(Instant::now() - Duration::from_secs(60)).unwrap();
+        assert_eq!(notes.recv_timeout(wait).unwrap(), Some(Note::Ended));
+        commands.send(Pump::Disconnect).unwrap();
+    });
+}
+
+thread_local! {
+    pub static REVERSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static SNAPSHOT_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn raw_snapshot_copies_only_the_kept_suffix_including_pending_bytes() {
+    let output = RawOutput::default();
+    assert!(output.snapshot().is_empty());
+    output.append(&vec![1; RAW_LIMIT]);
+    output.append_with_tail(&[2; 27], vec![3; 4096]);
+    let snapshot = output.snapshot();
+    assert_eq!(snapshot.len(), RAW_LIMIT);
+    assert_eq!(&snapshot[RAW_LIMIT - 4096 - 27..RAW_LIMIT - 4096], &[2; 27]);
+    assert!(snapshot[RAW_LIMIT - 4096..].iter().all(|&b| b == 3));
+    eprintln!("snapshot pending=4096 copied={}", SNAPSHOT_COPIES.get());
+    assert_eq!(SNAPSHOT_COPIES.get(), RAW_LIMIT);
+    assert_eq!(snapshot.capacity(), RAW_LIMIT);
+    output.append_with_tail(&[], vec![4; RAW_LIMIT + 1]);
+    assert_eq!(output.snapshot(), vec![4; RAW_LIMIT]);
+}
+
+#[test]
+fn raw_ring_plain_suffix_keeps_wrap_and_skipped_counts() {
+    let output = RawOutput::default();
+    output.append(&vec![1; RAW_LIMIT + 29]);
+    output.append(&[2; 27]);
+    let ring = output.0.lock().unwrap();
+    REVERSED.set(0);
+    for _ in 0..1000 {
+        let (bytes, skipped) = ring.since(0, 65536);
+        assert_eq!(skipped, (RAW_LIMIT + 56 - 65536) as u64);
+        assert_eq!(&bytes[65536 - 27..], &[2; 27]);
+        assert_eq!(bytes[65536 - 28], 1);
+    }
+    assert_eq!(ring.since(ring.end() + 1, 200), (Vec::new(), 0));
+    assert_eq!(ring.since(0, 0), (Vec::new(), ring.end()));
+    eprintln!("ring reads=1000 reversed={}", REVERSED.get());
+    assert_eq!(REVERSED.get(), 0);
+}
+
+thread_local! {
+    pub static PUMP_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn pump_context() -> Ctx {
+    let vt = aster_vt::Terminal::new(aster_vt::Size::new(20, 4), Default::default(), Arc::new(|_| {}));
+    Ctx {
+        pane: 1, window: 1, id: 1, terminal: Arc::new(aster_vt::FairMutex::new(vt)), writer: unbounded().0,
+        notes: unbounded().0, prompts: Prompts::new(), raw_output: RawOutput::default(),
+        log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})),
+        flow: Arc::new(Mutex::new(OutputFlow::new(|| {}))),
+    }
+}
+
+#[test]
+fn silent_panes_need_no_transfer_thread() {
+    let worker = pump_context();
+    PUMP_STARTS.set(0);
+    for _ in 0..100 {
+        let transfer = Arc::new(Transfers::new(Transfer::new(PathBuf::new())));
+        drop(start_pump(transfer, worker.clone()));
+    }
+    eprintln!("transfers idle_panes=100 threads={}", PUMP_STARTS.get());
+    assert_eq!(PUMP_STARTS.get(), 0);
+    let pump = start_pump(Arc::new(Transfers::new(Transfer::new(PathBuf::new()))), worker);
+    for _ in 0..3 { assert!(pump.send(Pump::Recheck)); }
+    assert_eq!(PUMP_STARTS.get(), 1);
+    assert!(pump.send(Pump::Disconnect));
+}
+
+#[test]
+fn transfer_retirement_is_atomic_with_queued_control() {
+    let pump = start_pump(Arc::new(Transfers::new(Transfer::new(PathBuf::new()))), pump_context());
+    let (tx, rx) = unbounded();
+    tx.send(Pump::Cancel).unwrap();
+    *pump.commands.lock().unwrap() = Some(tx);
+    assert!(!pump.retire(&rx));
+    assert!(matches!(rx.try_recv(), Ok(Pump::Cancel)));
+    assert!(pump.retire(&rx));
+    assert!(rx.try_recv().is_err());
+    assert!(pump.send(Pump::Recheck));
+    assert!(pump.send(Pump::Disconnect));
+}
+
+#[test]
+fn queued_writer_uses_one_drain_signal_and_does_not_block_cancel() {
+    use aster_zmodem::frame::{hex_header, Header, ZRINIT};
+    let mut sending = Transfer::new(PathBuf::new());
+    sending.input(&hex_header(Header::new(ZRINIT, [0; 4])));
+    let transfers = Transfers::new(sending);
+    let (writer, output) = unbounded();
+    for _ in 0..=PUMP_QUEUE { writer.send(Out::Keys(Vec::new())).unwrap(); }
+    let (events, notes) = unbounded();
+    let wait = Duration::from_secs(5);
+    std::thread::scope(|scope| {
+        let (commands, rx) = unbounded();
+        scope.spawn(|| pump_transfers(rx, &transfers, &writer, |out| events.send(out.note).unwrap(), |_| false));
+        commands.send(Pump::SendFiles(vec![PathBuf::from("Cargo.toml")])).unwrap();
+        assert_eq!(notes.recv_timeout(wait).unwrap(), Some(Note::Running));
+        let deadline = Instant::now() + wait;
+        while output.len() == PUMP_QUEUE + 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        for _ in 0..=PUMP_QUEUE { assert!(matches!(output.recv_timeout(wait).unwrap(), Out::Keys(_))); }
+        let Out::ConfirmTransfer(blocked) = output.recv_timeout(wait).unwrap() else { panic!() };
+        commands.send(Pump::Cancel).unwrap();
+        assert_eq!(notes.recv_timeout(wait).unwrap(), Some(Note::Ended));
+        commands.send(Pump::Disconnect).unwrap();
+        assert!(output.is_empty());
+        drop(blocked);
+    });
+}
+
+#[test]
+fn unavailable_wake_thread_signals_directly() {
+    let (tx, rx) = unbounded();
+    crate::worker::fail_after(0);
+    let flow = OutputFlow::new(move || tx.send(std::thread::current().id()).unwrap());
+    (flow.wake)();
+    assert_eq!(rx.try_recv().unwrap(), std::thread::current().id());
+}
+
+#[test]
+fn moved_output_uses_new_window_and_exit_stays_global() {
+    #[derive(Clone)]
+    struct Sink(Sender<Option<WindowId>>);
+    impl aster_platform::Waker for Sink {
+        fn wake(&self) { self.0.send(None).unwrap(); }
+        fn wake_window(&self, id: WindowId) { self.0.send(Some(id)).unwrap(); }
+    }
+    let (tx, rx) = unbounded();
+    let ctx = pump_context();
+    let original = OutputFlow::for_window(7, Sink(tx.clone()));
+    let exit = original.exit.clone();
+    *ctx.flow.lock().unwrap() = original;
+    ctx.deliver_slice(b"a", false, true);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(7));
+    *ctx.flow.lock().unwrap() = OutputFlow::for_window(8, Sink(tx));
+    ctx.deliver_slice(b"b", false, true);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(8));
+    exit();
+    assert_eq!(rx.try_recv().unwrap(), None);
+}
+
+#[derive(Default)]
+struct Export {
+    calls: usize,
+    bytes: usize,
+    failed: bool,
+}
+
+impl Write for Export {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.calls += 1;
+        self.bytes += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.failed { return Err(io::Error::other("flush failed")); }
+        Ok(())
+    }
+}
+
+#[test]
+fn masked_export_groups_writes_and_propagates_the_last_flush_error() {
+    let mask = aster_core::secret_mask::Patterns::compile(&["sensitive".into()]).0;
+    let mut counter = Export::default();
+    let line = format!("{}\n", "x".repeat(79));
+    let input = line.repeat(10_000);
+    write_masked(&mask, input.as_bytes(), &mut counter).unwrap();
+    assert_eq!(counter.bytes, input.len());
+    assert_eq!(counter.calls, input.len().div_ceil(65520));
+    counter.failed = true;
+    assert_eq!(write_masked(&mask, &b"x"[..], &mut counter).unwrap_err().to_string(), "flush failed");
+    let mut bytes = Vec::new();
+    write_masked(&mask, "sensitive\r\n\nок".as_bytes(), &mut bytes).unwrap();
+    assert_eq!(bytes, "[redacted]\r\n\nок".as_bytes());
 }

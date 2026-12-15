@@ -50,3 +50,24 @@ fn image_names_reserve_exclusively_and_cleanup_only_aged_generated_names() {
     fs::remove_file(b).unwrap();
     fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn image_backlog_does_not_delay_text_or_grow_without_limit() {
+    let (release, gate) = crossbeam_channel::bounded(1);
+    let worker = Worker::start(move || gate.recv().unwrap()).unwrap();
+    let (done, first) = crossbeam_channel::bounded(1);
+    worker.submit(Ok(ClipboardData::Png(Vec::new())), move |result| done.send(result.is_err()).unwrap());
+    assert!(first.try_recv().is_err());
+    let (done, responses) = crossbeam_channel::unbounded();
+    let text = done.clone();
+    worker.submit(Ok(ClipboardData::Text("next".into())), move |result| {
+        text.send(matches!(result, Ok(Content::Text(value)) if value == "next")).unwrap();
+    });
+    worker.submit(Ok(ClipboardData::Dib(Vec::new())), move |result| {
+        done.send(matches!(result, Err(error) if error.kind() == io::ErrorKind::ResourceBusy)).unwrap();
+    });
+    assert!(responses.try_recv().unwrap());
+    assert!(responses.try_recv().unwrap());
+    release.send(()).unwrap();
+    assert!(first.recv_timeout(Duration::from_secs(5)).unwrap());
+}

@@ -10,7 +10,7 @@ fn framed_queries_return_unicode_results_errors_and_reject_truncation() {
         let (commands, _) = mpsc::channel();
         let (queries, incoming) = mpsc::channel::<Query>();
         stream.set_position(0);
-        receive_until(&mut stream, &commands, Some(&queries), &|| {
+        receive_until(&mut stream, &commands, Some(&QuerySink { sender: queries, is_launch: |_| false }), false, &|| {
             let query = incoming.try_recv().unwrap();
             assert_eq!(query.request, "rows");
             query.reply.send(response.clone()).unwrap();
@@ -68,4 +68,26 @@ fn oversized_reply_is_refused_before_reading_any_payload() {
     let mut header = vec![0];
     header.extend(u64::MAX.to_le_bytes());
     assert_eq!(read_reply(&mut Cursor::new(header)).unwrap_err().kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn fragmented_reply_rechecks_the_deadline_for_header_and_body() {
+    struct Fragmented(Cursor<Vec<u8>>);
+    impl Read for Fragmented {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(5);
+            self.0.read(&mut buf[..n])
+        }
+    }
+    let bytes = [vec![0], 2u64.to_le_bytes().to_vec(), b"ok".to_vec()].concat();
+    let remaining = std::cell::Cell::new(CLIENT_READ_TIMEOUT);
+    let count = std::cell::Cell::new(0);
+    let result = read_reply_timed(Fragmented(Cursor::new(bytes)), |_, left| {
+        assert!(left <= remaining.replace(left));
+        count.set(count.get() + 1);
+        if count.get() == 3 { return Err(ErrorKind::TimedOut.into()); }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    assert_eq!(count.get(), 3);
 }

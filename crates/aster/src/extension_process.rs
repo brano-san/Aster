@@ -1,7 +1,7 @@
 use aster_core::extensions::{Action, Installed, Profile};
 use aster_ext::{Message, Notification, Request, Response, RpcError, decode_message, encode_notification, encode_request, encode_response};
-use aster_platform::Platform;
-use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
+use aster_platform::{child_pipe::Pipe, Platform};
+use crossbeam_channel::{Receiver, Sender, bounded, select};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -17,7 +17,26 @@ const MAX_LINE: u64 = 1024 * 1024;
 pub enum Update {
     Ready(Vec<Profile>),
     Failed(String),
-    Action(Action),
+    Actions(crate::extension_actions::Source),
+}
+
+const CAPACITY: usize = 64;
+const COMMAND_RESERVE: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandError { Busy, Stopped, Permission, Missing }
+
+impl CommandError {
+    pub fn message(self) -> String {
+        use aster_core::i18n::{t, tf};
+        let reason = match self {
+            Self::Busy => format!("{} ({CAPACITY}/{CAPACITY})", t("Try again")),
+            Self::Stopped => t("Stopped").to_owned(),
+            Self::Permission => t("Permission required").to_owned(),
+            Self::Missing => t("Extension is no longer installed").to_owned(),
+        };
+        tf("Extension operation failed: {error}", &[("error", &reason)])
+    }
 }
 
 pub struct Process {
@@ -27,7 +46,7 @@ pub struct Process {
 
 impl Process {
     pub fn start<P: Platform>(entry: &Installed, generation: u64, language: String, events: Sender<(String, u64, Update)>) -> std::io::Result<Self> {
-        let (input, queue) = bounded(64);
+        let (input, queue) = bounded(CAPACITY);
         let entry = entry.clone();
         let id = entry.manifest.id.clone();
         let thread = thread::Builder::new().name(format!("aster-ext-{id}")).spawn(move || {
@@ -39,19 +58,45 @@ impl Process {
         Ok(Self { input: Some(input), thread })
     }
 
-    pub fn send(&self, command: &str, title: &str, cwd: Option<&str>) {
-        if let Some(input) = &self.input {
-            let _ = input.try_send(notification("command/run", Some(json!({"id": command, "pane": {"title": title, "cwd": cwd}}))));
-        }
+    pub fn send(&self, command: &str, title: &str, cwd: Option<&str>) -> Result<(), CommandError> {
+        let input = self.input.as_ref().ok_or(CommandError::Stopped)?;
+        let line = notification("command/run", Some(json!({"id": command, "pane": {"title": title, "cwd": cwd}})));
+        input.try_send(line).map_err(|error| match error {
+            crossbeam_channel::TrySendError::Full(_) => CommandError::Busy,
+            crossbeam_channel::TrySendError::Disconnected(_) => CommandError::Stopped,
+        })
     }
 
     pub fn output(&self, pane: u64, text: &str, dropped: u64) -> bool {
-        self.input.as_ref().is_some_and(|input| input.try_send(notification("pane/output", Some(json!({ "pane":pane, "text":text, "dropped":dropped })))).is_ok())
+        self.input.as_ref().is_some_and(|input| input.len() < CAPACITY - COMMAND_RESERVE
+            && output_line(pane, text, dropped).is_some_and(|line| input.try_send(line).is_ok()))
     }
 
     pub fn stop(&mut self) {
         self.input.take();
     }
+}
+
+fn output_line(pane: u64, text: &str, dropped: u64) -> Option<String> {
+    #[derive(serde::Serialize)]
+    struct Params<'a> {
+        dropped: u64,
+        pane: u64,
+        text: &'a str,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Output<'a> {
+        jsonrpc: &'static str,
+        method: &'static str,
+        params: Params<'a>,
+    }
+
+    let message = Output { jsonrpc: "2.0", method: "pane/output", params: Params { dropped, pane, text } };
+    let mut line = Vec::with_capacity(text.len() + 128);
+    serde_json::to_writer(&mut line, &message).ok()?;
+    line.push(b'\n');
+    String::from_utf8(line).ok()
 }
 
 fn notification(method: &str, params: Option<Value>) -> String {
@@ -65,10 +110,14 @@ fn request(id: u64, method: &str, params: Option<Value>) -> String {
 fn run<P: Platform>(entry: &Installed, language: &str, input: Receiver<String>, post: &impl Fn(Update)) -> Result<(), String> {
     let file = super::extensions::entry_path(&entry.directory, entry.manifest.command.as_deref().unwrap_or_default()).map_err(|e| e.message())?;
     let mut command = Command::new(file);
-    command.args(&entry.manifest.args).current_dir(&entry.directory).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (stdout, out) = std::io::pipe().map_err(io_message)?;
+    let (stderr, err) = std::io::pipe().map_err(io_message)?;
+    let pipes = (P::child_pipe(stdout).map_err(io_message)?, P::child_pipe(stderr).map_err(io_message)?);
+    command.args(&entry.manifest.args).current_dir(&entry.directory).stdin(Stdio::piped()).stdout(out).stderr(err);
     let mut child = P::spawn_extension(&mut command).map_err(io_message)?;
+    drop(command);
     let last_stderr = Arc::new(Mutex::new(String::new()));
-    let outcome = communicate(&mut child, &entry.manifest, language, input, post, &last_stderr);
+    let outcome = communicate(&mut child, &entry.manifest, language, input, post, &last_stderr, pipes);
     if let Err(error) = outcome {
         let _ = child.kill();
         let _ = child.wait();
@@ -78,24 +127,13 @@ fn run<P: Platform>(entry: &Installed, language: &str, input: Receiver<String>, 
     Ok(())
 }
 
-fn communicate(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, input: Receiver<String>, post: &impl Fn(Update), stderr: &Arc<Mutex<String>>) -> Result<(), String> {
+fn communicate(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, input: Receiver<String>, post: &impl Fn(Update), stderr: &Arc<Mutex<String>>, pipes: (Pipe, Pipe)) -> Result<(), String> {
+    let (stdout, diagnostics) = pipes;
     let (incoming, messages) = bounded(64);
     let (out, outgoing) = bounded(64);
-    let stdout = child.stdout.take().ok_or("Extension stdout is unavailable")?;
-    thread::Builder::new().spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        while let Ok(Some(line)) = read_line(&mut reader) {
-            if String::from_utf8(line).ok().is_none_or(|line| incoming.send(line).is_err()) {
-                break;
-            }
-        }
-    }).map_err(io_message)?;
     let last = stderr.clone();
-    let stderr = child.stderr.take().ok_or("Extension stderr is unavailable")?;
-    let (stderr_closed, stderr_done) = bounded::<()>(0);
-    thread::Builder::new().spawn(move || {
-        let _closed = stderr_closed;
-        let mut reader = BufReader::new(stderr);
+    let _diagnostics = diagnostics.spawn(move |stream| {
+        let mut reader = BufReader::new(stream);
         while let Ok(Some(line)) = read_line(&mut reader) {
             let line = String::from_utf8_lossy(&line);
             let line = line.trim_end();
@@ -114,11 +152,20 @@ fn communicate(child: &mut Child, manifest: &aster_ext::Manifest, language: &str
         }
     }).map_err(io_message)?;
 
-    let result = protocol(child, manifest, language, input, messages, out, post);
-    if result.is_err() {
-        let _ = stderr_done.recv_timeout(Duration::from_millis(50));
-    }
-    result
+    let _reader = stdout.spawn(move |stream| {
+        let mut reader = BufReader::new(stream);
+        while let Ok(Some(line)) = read_line(&mut reader) {
+            if String::from_utf8(line).ok().is_none_or(|line| incoming.send(line).is_err()) {
+                break;
+            }
+        }
+    }).map_err(io_message)?;
+    protocol(child, manifest, language, input, messages, out, post)
+}
+
+fn protocol_wait(deadline: Option<Instant>, now: Instant) -> Duration {
+    let fallback = Duration::from_secs(1);
+    deadline.map_or(fallback, |at| at.saturating_duration_since(now).min(fallback))
 }
 
 fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, input: Receiver<String>, messages: Receiver<String>, out: Sender<String>, post: &impl Fn(Update)) -> Result<(), String> {
@@ -126,6 +173,8 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
     let mut awaiting = Some(1);
     let mut deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut initialized = false;
+    let actions = crate::extension_actions::Source::default();
+    let enqueue = |action, notification| actions.push(action, notification, |source| post(Update::Actions(source)));
     out.try_send(request(1, "initialize", Some(json!({"version": env!("CARGO_PKG_VERSION"), "language": language})))).map_err(error_text)?;
     loop {
         if let Some(status) = child.try_wait().map_err(io_message)? {
@@ -134,7 +183,7 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
         if awaiting.is_some() && Instant::now() >= deadline {
             return Err("Extension request timed out".into());
         }
-        select_biased! {
+        select! {
             recv(input) -> message => match message {
                 Ok(line) => out.try_send(line).map_err(error_text)?,
                 Err(_) => {
@@ -168,12 +217,12 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
                     }
                     Message::Notification(note) if initialized => {
                         if let Ok(action) = action(&permissions, &note.method, note.params.as_ref()) {
-                            post(Update::Action(action));
+                            let _ = enqueue(action, true);
                         }
                     }
                     Message::Request(call) => {
                         let result = if initialized {
-                            action(&permissions, &call.method, call.params.as_ref()).map(|action| post(Update::Action(action)))
+                            action(&permissions, &call.method, call.params.as_ref()).and_then(|action| enqueue(action, false))
                         } else {
                             Err(RpcError { code: -32000, message: "Extension is not initialized".into(), data: None })
                         };
@@ -182,7 +231,7 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
                     _ => {}
                 }
             },
-            default(POLL) => {}
+            default(protocol_wait(awaiting.map(|_| deadline), Instant::now())) => {}
         }
     }
 }

@@ -1,8 +1,8 @@
 use aster_core::extension_error::ExtensionError as Error;
 use crate::extension_package::{MAX_ARCHIVE, STAGING_PREFIX, Package};
-use crate::extension_process::{Process, Update};
+use crate::extension_process::{CommandError, Process, Update};
 use aster_core::config::CustomScheme;
-use aster_core::extensions::{Action, CatalogEntry, Installed, Reply, Request, Snapshot, Status, https_url};
+use aster_core::extensions::{CatalogEntry, Installed, Reply, Request, Snapshot, Status, https_url};
 use aster_ext::{Registry, ScanError};
 use aster_platform::{Platform, WindowId};
 use crossbeam_channel::{Sender, select_biased, unbounded};
@@ -17,8 +17,9 @@ const MANIFEST: &str = "extension.toml";
 
 pub enum Event {
     Snapshot(Arc<Snapshot>),
-    Action { extension: String, action: Action },
+    Actions { extension: String, source: crate::extension_actions::Source },
     Reply(WindowId, Reply),
+    CommandFailed(WindowId, CommandError),
 }
 
 enum Input {
@@ -33,7 +34,7 @@ enum Download {
     Package(WindowId, CatalogEntry, Result<Vec<u8>, Error>),
 }
 
-pub struct Host(Sender<Input>);
+pub struct Host(Sender<Input>, Arc<dyn Fn(Event) + Send + Sync>);
 
 pub struct Worker(Option<JoinHandle<()>>);
 
@@ -47,33 +48,38 @@ struct Mounted {
 }
 
 impl Host {
-    pub fn start<P: Platform>(root: Option<PathBuf>, post: impl Fn(Event) + Send + 'static) -> std::io::Result<(Self, Worker)> {
+    pub fn start<P: Platform>(root: Option<PathBuf>, post: impl Fn(Event) + Send + Sync + 'static) -> std::io::Result<(Self, Worker)> {
+        let post = Arc::new(post);
+        let fallback = post.clone();
         let (input, requests) = unbounded();
         let (updates, process_events) = unbounded();
         let (downloaded, downloads) = unbounded();
         let worker = thread::Builder::new().name("aster-extensions".into()).spawn(move || {
             let mut state = State::default();
-            let clock = crossbeam_channel::tick(std::time::Duration::from_millis(50));
-            let idle = crossbeam_channel::never();
+            let mut work = crate::extension_output::Schedule::new();
             let mut sources = crate::extension_output::Sources::new();
             let mut privacy = aster_core::config::Privacy::default();
             let mut patterns = None;
             loop {
-                let tick = if state.mounted.values().any(|e| e.stream.is_some()) { &clock } else { &idle };
+                work.enable(&sources, state.mounted.values().any(|e| e.stream.is_some()));
+                let tick = work.next().map_or_else(crossbeam_channel::never, crossbeam_channel::at);
                 select_biased! {
                     recv(tick) -> _ => {
                         sources.retain(|_, reader| reader.strong_count() > 0);
                         let now = std::time::Instant::now();
+                        work.prepare(&sources, now);
                         for entry in state.mounted.values_mut() {
                             if let (Some(stream), Some(process)) = (&mut entry.stream, &entry.process) {
-                                stream.poll(&sources, patterns.as_deref(), now, |p, text, dropped| process.output(p, text, dropped));
+                                stream.dispatch(&sources, &mut work, patterns.as_deref(), now, |p, text, dropped| process.output(p, text, dropped));
                             }
                         }
                     }
+                    recv(work.events) -> _ => work.notified(std::time::Instant::now()),
                     recv(requests) -> request => match request {
                         Ok(Input::Privacy(next)) => {
                             if privacy != next {
                                 for stream in state.mounted.values_mut().filter_map(|e| e.stream.as_mut()) { stream.privacy_changed(); }
+                                work.privacy_changed();
                                 privacy = next;
                                 patterns = privacy.patterns();
                             }
@@ -81,7 +87,11 @@ impl Host {
                         Ok(Input::Watch(pane, reader)) => {
                             sources.retain(|_, reader| reader.strong_count() > 0);
                             let pos = reader.as_ref().map(|r| r.1);
-                            if let Some((reader, _)) = reader { sources.insert(pane, reader); } else { sources.remove(&pane); }
+                            if let Some(old) = sources.remove(&pane) { work.forget(pane, &old); }
+                            if let Some((reader, _)) = reader {
+                                work.watch(pane, &reader);
+                                sources.insert(pane, reader);
+                            }
                             for stream in state.mounted.values_mut().filter_map(|e| e.stream.as_mut()) { stream.watch(pane, pos); }
                         }
                         Ok(Input::Scan { disabled, language }) => {
@@ -90,9 +100,11 @@ impl Host {
                             state.reconcile::<P>(root.as_deref(), &updates);
                             post(state.snapshot());
                         }
-                        Ok(Input::Request(_, Request::Run { extension, command, title, cwd, cwd_pid })) => {
+                        Ok(Input::Request(window, Request::Run { extension, command, title, cwd, cwd_pid })) => {
                             let cwd = cwd.or_else(|| cwd_pid.and_then(crate::process_folder::current::<P>));
-                            state.run(&extension, &command, &title, cwd.as_deref());
+                            if let Err(error) = state.run(&extension, &command, &title, cwd.as_deref()) {
+                                post(Event::CommandFailed(window, error));
+                            }
                         }
                         Ok(Input::Request(window, Request::Catalog(url))) => {
                             let reply_url = url.clone();
@@ -161,8 +173,8 @@ impl Host {
                                 entry.stream = None;
                                 entry.process.take();
                             }
-                            Update::Action(action) => {
-                                post(Event::Action { extension, action });
+                            Update::Actions(source) => {
+                                post(Event::Actions { extension, source });
                                 continue;
                             }
                         }
@@ -172,7 +184,7 @@ impl Host {
             }
             stop_all(state.mounted.into_values());
         })?;
-        Ok((Self(input), Worker(Some(worker))))
+        Ok((Self(input, fallback), Worker(Some(worker))))
     }
 
     pub fn watch(&self, pane: u64, reader: Option<(crate::session::OutputReader, u64)>) { let _ = self.0.send(Input::Watch(pane, reader)); }
@@ -184,7 +196,9 @@ impl Host {
     pub fn privacy(&self, privacy: &aster_core::config::Privacy) { let _ = self.0.send(Input::Privacy(privacy.clone())); }
 
     pub fn send(&self, window: WindowId, request: Request) {
-        let _ = self.0.send(Input::Request(window, request));
+        if let Err(crossbeam_channel::SendError(Input::Request(_, Request::Run { .. }))) = self.0.send(Input::Request(window, request)) {
+            (self.1)(Event::CommandFailed(window, CommandError::Stopped));
+        }
     }
 }
 
@@ -262,14 +276,15 @@ impl State {
         }))
     }
 
-    fn run(&self, extension: &str, command: &str, title: &str, cwd: Option<&str>) {
-        if let Some(entry) = self.mounted.get(extension).filter(|entry| entry.installed.status == Status::Running
-            && entry.installed.manifest.requested().contains(&aster_ext::Permission::CommandRun)
-            && entry.installed.manifest.commands.iter().any(|item| item.id == command)) {
-            if let Some(process) = &entry.process {
-                process.send(command, title, cwd);
-            }
+    fn run(&self, extension: &str, command: &str, title: &str, cwd: Option<&str>) -> Result<(), CommandError> {
+        let entry = self.mounted.get(extension).ok_or(CommandError::Missing)?;
+        if entry.permission_status.is_some() || !entry.installed.manifest.requested().contains(&aster_ext::Permission::CommandRun) {
+            return Err(CommandError::Permission);
         }
+        if entry.installed.status != Status::Running || !entry.installed.manifest.commands.iter().any(|item| item.id == command) {
+            return Err(CommandError::Stopped);
+        }
+        entry.process.as_ref().ok_or(CommandError::Stopped)?.send(command, title, cwd)
     }
 
     fn install(&mut self, root: Option<&Path>, bytes: &[u8], expected: Option<(&str, &str)>) -> Result<(), Error> {
@@ -322,15 +337,11 @@ fn fetch(out: &Sender<Download>, job: impl FnOnce() -> Download + Send + 'static
 
 fn download<P: Platform>(url: &str, limit: u64) -> Result<Vec<u8>, Error> {
     if !https_url(url) { return Err(Error::Https); }
-    let mut bytes = Vec::new();
-    let mut within_limit = true;
-    let result = P::download(url, &mut bytes, &mut |received, total| {
-        within_limit = received <= limit && total.is_none_or(|total| total <= limit);
-        within_limit
-    });
-    if !within_limit { return Err(Error::DownloadSize); }
-    result.map_err(|e| Error::Download(e.localized()))?;
-    Ok(bytes)
+    let mut body = aster_platform::http::Body::new(limit);
+    body.receive(&mut |_, _| true, |out, report| P::download(url, out, report)).map_err(|error| {
+        if error.code == aster_platform::http::TOO_LARGE { Error::DownloadSize } else { Error::Download(error.localized()) }
+    })?;
+    Ok(body.into_bytes())
 }
 
 fn read_archive(path: &Path) -> Result<Vec<u8>, Error> {
@@ -422,3 +433,7 @@ fn read_text(directory: &Path, relative: &str) -> Result<String, Error> {
     if text.len() as u64 > LIMIT { return Err(Error::FileSize(relative.into())); }
     Ok(text)
 }
+
+#[cfg(test)]
+#[path = "../test/extensions.rs"]
+mod tests;

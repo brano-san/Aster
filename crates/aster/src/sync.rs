@@ -1,7 +1,7 @@
 use aster_core::sync::{self, Backend, Direction, Entry, Issue, Operation, Preferences, Report};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -319,23 +319,7 @@ fn read(path: &Path) -> Result<Option<String>, Issue> {
 }
 
 pub(crate) fn atomic_write(path: &Path, text: &str) -> Result<(), Issue> {
-    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), unix_nanos()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp)?;
-    let result = (|| {
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() { let _ = fs::remove_file(temp); }
-    result.map_err(Into::into)
+    aster_platform::atomic_file::write::<crate::Native>(path, text.as_bytes()).map_err(Into::into)
 }
 
 impl Store {

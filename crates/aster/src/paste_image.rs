@@ -131,6 +131,34 @@ fn reserve(dir: &Path, time: SystemTime) -> io::Result<(PathBuf, File)> {
     Err(io::Error::other("could not reserve an image file"))
 }
 
+type Reply = Box<dyn FnOnce(io::Result<Content>) + Send>;
+
+#[derive(Clone)]
+pub struct Worker(crossbeam_channel::Sender<(ClipboardData, Reply)>);
+
+impl Worker {
+    pub fn start(init: impl FnOnce() + Send + 'static) -> io::Result<Self> {
+        let (tx, rx) = crossbeam_channel::bounded::<(ClipboardData, Reply)>(1);
+        std::thread::Builder::new().name("aster-paste-image".into()).spawn(move || {
+            init();
+            for (data, done) in rx { done(prepare(data)); }
+        })?;
+        Ok(Self(tx))
+    }
+
+    pub fn submit(&self, data: io::Result<ClipboardData>, done: impl FnOnce(io::Result<Content>) + Send + 'static) {
+        match data {
+            Ok(image @ (ClipboardData::Png(_) | ClipboardData::Dib(_))) => {
+                if let Err(error) = self.0.try_send((image, Box::new(done))) {
+                    let (_, done) = error.into_inner();
+                    done(Err(io::Error::new(io::ErrorKind::ResourceBusy, "clipboard image worker busy")));
+                }
+            }
+            text => done(text.and_then(prepare)),
+        }
+    }
+}
+
 pub fn prepare(data: ClipboardData) -> io::Result<Content> {
     let png = match data {
         ClipboardData::Text(text) => return Ok(Content::Text(text)),
