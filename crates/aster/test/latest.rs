@@ -43,3 +43,25 @@ fn executable_requests_wait_for_one_worker_and_replace_stale_words() {
     assert_eq!(queue.next().unwrap().0.request, 100);
     assert!(queue.next().is_none());
 }
+
+#[test]
+fn natural_exit_cancels_running_and_waiting_generation() {
+    let mut tasks = Tasks::default();
+    let queue = |tasks: &mut Tasks| {
+        tasks.status.submit(Job { window: 4, pane: 3, request: 5, data: String::new() });
+        tasks.suggestions.submit(Job { window: 4, pane: 3, request: 5, data: (7,String::new()) });
+    };
+    queue(&mut tasks);
+    let status = tasks.status.next().unwrap().1;
+    let suggestion = tasks.suggestions.next().unwrap().1;
+    queue(&mut tasks);
+    assert!(!tasks.exit(3, Some(99), 98));
+    assert!(!status.load(Ordering::Acquire));
+    assert!(tasks.exit(3, Some(99), 99));
+    assert!(status.load(Ordering::Acquire) && suggestion.load(Ordering::Acquire));
+    tasks.status.finish(3,5);
+    tasks.suggestions.finish(3,5);
+    assert!(tasks.status.next().is_none() && tasks.suggestions.next().is_none());
+    queue(&mut tasks);
+    assert!(tasks.status.next().is_some() && tasks.suggestions.next().is_some());
+}

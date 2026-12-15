@@ -89,7 +89,7 @@ pub struct LinuxWindow {
     edge: Cell<Option<ResizeDirection>>,
     timer: Cell<Option<Instant>>,
     occluded: Cell<bool>,
-    requested: Cell<bool>,
+    requested: aster_platform::presentation::Schedule,
     pub(crate) exposed: std::rc::Rc<Cell<bool>>,
     dock_spec: Cell<Option<DockSpec>>,
     dock_slide: Cell<Option<DockSlide>>,
@@ -190,8 +190,7 @@ impl Window for LinuxWindow {
     }
 
     fn request_redraw(&self) {
-        self.requested.set(true);
-        self.raw.request_redraw();
+        self.requested.request(Instant::now());
     }
 
     fn set_title(&self, title: &str) {
@@ -712,6 +711,7 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct Transfers {
     reads: Reads<TransferData>,
+    text_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     clipboard: HashMap<AsyncRequestSerial, ClipboardRequest>,
     drags: HashMap<winit::data_transfer::DataTransferId, FileDrag>,
 }
@@ -867,7 +867,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                     match request.target {
                         ClipboardTarget::Terminal(_, reply) => reply.complete(data),
                         ClipboardTarget::Primary(input) => match data {
-                            Ok(aster_platform::ClipboardData::Text(text)) => self.drag_event(request.window, input.event(text)),
+                            Ok(aster_platform::ClipboardData::ReservedText(text, _credit)) => self.drag_event(request.window, input.event(text)),
                             Ok(_) => {}
                             Err(error) => tracing::debug!("clipboard text is unreadable: {error}"),
                         }
@@ -1011,7 +1011,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             edge: Cell::new(None),
             timer: Cell::new(None),
             occluded: Cell::new(false),
-            requested: Cell::new(false),
+            requested: Default::default(),
             exposed: std::rc::Rc::new(Cell::new(true)),
             dock_spec: Cell::new(None),
             dock_slide: Cell::new(None),
@@ -1100,8 +1100,9 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
         let w = &node.window;
         match event {
             WindowEvent::RedrawRequested => {
-                if !w.requested.replace(false) { w.exposed.set(true); }
+                w.requested.expose(&w.exposed);
                 handler.redraw(w);
+                w.requested.pace(Instant::now());
             }
             WindowEvent::Occluded(hidden) => {
                 w.exposed.set(true);
@@ -1255,6 +1256,7 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
             } else if let Some(request) = self.transfers.clipboard.get_mut(&serial) {
                 if request.reading.is_some() { return; }
                 let image = matches!(request.target, ClipboardTarget::Terminal(true, _));
+                let used = self.transfers.text_bytes.clone();
                 let job = self.transfers.reads.submit(move || {
                     use aster_platform::{ClipboardData, MAX_CLIPBOARD_IMAGE};
                     use std::io::Read;
@@ -1267,8 +1269,7 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
                         })
                     } else {
                         value.try_as_string()
-                            .and_then(|text| crate::transfer_reads::bounded_text(text, 64 << 20))
-                            .map(ClipboardData::Text)
+                            .and_then(|text| crate::transfer_reads::charge(text, &used))
                     };
                     TransferData::Clipboard(data)
                 }, move || wake.wake());
@@ -1293,8 +1294,18 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
         self.fire_timers();
         self.settle(el);
         self.scan_monitors(el);
+        let now = Instant::now();
+        for node in &self.nodes {
+            let w = &node.window;
+            if w.requested.due(now) {
+                self.handler.redraw(w);
+                w.requested.pace(now);
+            }
+        }
+        self.settle(el);
+        let frames = self.nodes.iter().filter_map(|n| n.window.requested.next());
         let checkpoint = self.handler.before_wait(Instant::now());
-        let next = self.nodes.iter().filter_map(|n| n.window.timer.get()).chain(self.next_monitor_scan).chain(self.transfers.next_deadline()).chain(checkpoint).min();
+        let next = self.nodes.iter().filter_map(|n| n.window.timer.get()).chain(self.next_monitor_scan).chain(self.transfers.next_deadline()).chain(checkpoint).chain(frames).min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

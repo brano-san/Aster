@@ -7,7 +7,7 @@ mod file_finder;
 mod cli;
 mod cli_control;
 mod crash;
-mod byte_credit;
+use aster_platform::byte_credit;
 mod command_history;
 mod command_output;
 mod project_commands;
@@ -51,6 +51,7 @@ mod remote;
 mod render_state;
 mod search_queue;
 mod secrets;
+mod system_reads;
 mod serial;
 mod session;
 mod session_log;
@@ -235,7 +236,7 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
     let state_path = state_path::<P>();
     let saved = state_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse_placement(&t));
     let (placement, locked) = startup_placement(saved, config.window.remember_geometry, encrypted);
-    let (mut handler, (vault_worker, extensions, local_worker, history_worker, publication)) = handler::Handler::<P>::new(config, waker, encrypted, first_run, extension_startup)
+    let (mut handler, (vault_worker, extensions, local_worker, history_worker, publication, paste_shutdown)) = handler::Handler::<P>::new(config, waker, encrypted, first_run, extension_startup)
         .map_err(|e| aster_platform::PlatformError::new(0, format!("vault worker: {e}")))?;
     let pending_placement = handler.pending_placement.clone();
     handler.locked_placement = locked;
@@ -243,6 +244,7 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
     handler.set_queries(query_rx);
     handler.set_instance(requests, delegated_requests, (!hidden || cfg!(windows)).then_some(request));
     let result = windows.run(WindowOptions { frame, title: "Aster".into(), placement, dark, visible: !hidden }, handler);
+    paste_shutdown.finish();
     if let Some(done) = publication.close() { let _ = done.recv(); }
     if let (Some(path), Some(saved)) = (state_path, *pending_placement.lock().unwrap()) {
         if let Err(error) = std::fs::write(path, format_placement(&saved)) { tracing::warn!("window geometry: {error}"); }

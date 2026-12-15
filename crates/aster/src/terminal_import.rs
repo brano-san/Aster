@@ -112,7 +112,7 @@ fn array<'a>(p: &mut Preview, path: &str, v: &'a Value) -> &'a [Value] {
 }
 
 fn words(commandline: &str) -> Result<(Vec<String>, usize), String> {
-    let mut bytes = 0;
+    let mut buffers = 0usize;
     let mut chars = commandline.chars().peekable();
     let mut result = Vec::new();
     while chars.peek().is_some() {
@@ -132,10 +132,16 @@ fn words(commandline: &str) -> Result<(Vec<String>, usize), String> {
                 if chars.peek().is_some_and(|c| quoted || !matches!(c, ' ' | '\t')) { word.push(chars.next().unwrap()); }
             }
         }
-        bytes += word.len() + std::mem::size_of::<String>();
-        if bytes > PROFILE_BUDGET { return Err(profile_limit()); }
+        buffers = buffers.checked_add(word.capacity()).ok_or_else(profile_limit)?;
+        if result.len() == result.capacity() {
+            let available = PROFILE_BUDGET.saturating_sub(buffers) / size_of::<String>();
+            if result.len() >= available { return Err(profile_limit()); }
+            result.reserve_exact(result.len().max(4).min(available - result.len()));
+        }
+        if buffers + result.capacity() * size_of::<String>() > PROFILE_BUDGET { return Err(profile_limit()); }
         result.push(word);
     }
+    let bytes = buffers + result.capacity() * size_of::<String>();
     Ok((result, bytes))
 }
 
@@ -258,13 +264,16 @@ impl Fields<'_> {
         let expanded = if key == "colorScheme" { raw.to_owned() } else { expand_variables(raw, &self.env, skipped, &mut self.variables)? };
         let (value, bytes) = parse(expanded)?;
         self.charge(bytes)?;
-        if inherited { *cache = Some((value.clone(), bytes, before - self.variables)); }
+        if inherited {
+            self.charge(bytes)?;
+            *cache = Some((value.clone(), bytes, before - self.variables));
+        }
         Ok(Some(value))
     }
 }
 
 fn plain_field(value: String) -> Result<(String, usize), String> {
-    let len = value.len();
+    let len = value.capacity();
     Ok((value, len))
 }
 

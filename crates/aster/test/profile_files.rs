@@ -107,6 +107,7 @@ fn profile_focus_incremental() {
 fn same_label_keeps_both_roots() {
     let label = format!("same-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let first = temp(&label);
+    assert!(first.starts_with(std::env::temp_dir().canonicalize().unwrap()));
     std::fs::write(first.join("owner"), b"one").unwrap();
     let second = temp(&label);
     assert_ne!(first.as_path(), second.as_path());

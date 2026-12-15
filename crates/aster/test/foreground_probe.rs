@@ -30,3 +30,23 @@ fn failed_foreground_probe_can_retry() {
     }
     assert!(replied.try_recv().is_err());
 }
+
+#[test]
+fn command_answer_visits_only_possible_owners() {
+    let mut windows = (0..8).map(|id| (id, 0)).collect::<std::collections::HashMap<_,_>>();
+    let mut routes = Routes::default();
+    routes.start(1, 2);
+    routes.moved(3, 5);
+    routes.finish(1, &mut windows, |visits| *visits += 1);
+    assert_eq!(windows.values().sum::<i32>(), 1);
+    assert_eq!(windows.remove(&2), Some(1));
+    routes.start(2, 2);
+    routes.moved(2, 5);
+    routes.moved(5, 6);
+    routes.moved(6, 5);
+    windows.remove(&5);
+    routes.finish(2, &mut windows, |visits| *visits += 1);
+    assert_eq!(windows.values().sum::<i32>(), 1);
+    assert_eq!(windows[&6], 1);
+    routes.finish(2, &mut windows, |_| panic!());
+}

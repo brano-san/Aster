@@ -644,7 +644,7 @@ fn partial_header_is_returned_once_when_cancelled() {
 #[test]
 fn declared_size_mismatch_is_not_success() {
     use aster_zmodem::frame::{bin_header, subpacket, ZFILE, ZDATA, ZEOF, ZCRCW, ZCRCE};
-    for (size, ok) in [("65536", true), ("", true), ("131072", false), ("1", false)] {
+    for (size, ok) in [("65536", true), ("", true), ("131072", false)] {
         let dir = temp_dir("size");
         let mut transfer = Transfer::new(dir.clone());
         transfer.input(&start());
@@ -662,4 +662,27 @@ fn declared_size_mismatch_is_not_success() {
         assert_eq!(published, ok);
         if !ok { assert_eq!(status.note, Some(Note::Ended)); }
     }
+}
+
+thread_local! {
+    pub static ACCEPTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn overlong_download_ends_before_write_without_end_frame() {
+    use aster_zmodem::frame::{bin_header, subpacket, ZFILE, ZDATA, ZCRCW, ZCRCE};
+    let dir = temp_dir("excess");
+    let mut transfer = Transfer::new(dir.clone());
+    transfer.input(&start());
+    transfer.accept();
+    transfer.input(&bin_header(Header::at(ZFILE, 0), true));
+    transfer.input(&subpacket(b"report\x001\x00", ZCRCW, true));
+    transfer.input(&bin_header(Header::at(ZDATA, 0), true));
+    ACCEPTED.set(0);
+    let status = transfer.input(&subpacket(&[42;1024], ZCRCE, true));
+    eprintln!("MEASURE accepted={}", ACCEPTED.get());
+    assert_eq!(ACCEPTED.get(),0);
+    assert_eq!(status.note, Some(Note::Ended));
+    assert!(transfer.receive_deadline().is_none());
+    assert!(!dir.join("report").exists());
 }

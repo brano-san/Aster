@@ -42,6 +42,25 @@ impl<T, const LIMIT: usize> Queue<T, LIMIT> {
     }
 }
 
+#[derive(Default)]
+pub struct Tasks {
+    pub status: Queue<String, 4>,
+    pub suggestions: Queue<(u64, String), 1>,
+}
+
+impl Tasks {
+    pub fn exit(&mut self, pane: PaneId, current: Option<u64>, generation: u64) -> bool {
+        if current != Some(generation) { return false; }
+        self.close(pane);
+        true
+    }
+
+    pub fn close(&mut self, pane: PaneId) {
+        self.status.close(pane);
+        self.suggestions.close(pane);
+    }
+}
+
 #[cfg(test)]
 #[path = "../test/latest.rs"]
 mod tests;

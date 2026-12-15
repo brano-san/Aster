@@ -481,7 +481,47 @@ fn incoming_legacy_frames_have_bounded_blocks() {
         _ => panic!(),
     }).collect();
     println!("input_bytes={} frames={} largest={}", blocks.iter().sum::<usize>(), blocks.len(), blocks.iter().max().unwrap());
-    assert_eq!(blocks, [65536; 16]);
+    assert_eq!(blocks, [524288; 2]);
+}
+
+#[test]
+fn legacy_frame_stays_contiguous_across_attachments() {
+    struct Child;
+    impl Pty for Child {
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+        fn pid(&self) -> u32 { 4 }
+    }
+    let (tx, rx) = crate::host::input::channel(16);
+    let entry = host_entry(Box::new(Child), tx);
+    let mut wire = Vec::new();
+    write_frame(&mut wire, DATA, &vec![1; super::super::MAX_FRAME]).unwrap();
+    Host::attached(1, 1, &entry, Arc::default(), &mut &wire[..]).unwrap();
+    let mut count = 0;
+    let mut capacity = 0;
+    for (message, _) in rx.messages.try_iter() {
+        let Input::Bytes(_, bytes, _) = message else { panic!() };
+        count += 1;
+        capacity += bytes.capacity();
+    }
+    let peak = capacity + if count > 1 { super::super::MAX_FRAME } else { 0 };
+    eprintln!("MEASURE host_messages={count} queued={capacity} payload_peak={peak}");
+    assert_eq!((count, capacity), (1, super::super::MAX_FRAME));
+    wire.clear();
+    write_frame(&mut wire, RAW_DATA, &vec![1; 131072]).unwrap();
+    Host::attached(1, 1, &entry, Arc::default(), &mut &wire[..]).unwrap();
+    let (Input::Bytes(_, first, _), _credit) = rx.messages.recv().unwrap() else { panic!() };
+    wire.clear();
+    write_frame(&mut wire, DATA, &[2]).unwrap();
+    let mut output = Vec::new();
+    for chunk in first.chunks(65536) {
+        if output.is_empty() { Host::attached(1, 2, &entry, Arc::default(), &mut &wire[..]).unwrap(); }
+        output.extend_from_slice(chunk);
+    }
+    let (Input::Bytes(_, second, _), _) = rx.messages.recv().unwrap() else { panic!() };
+    output.extend(second);
+    assert_eq!(output.len(), 131073);
+    assert_eq!(&output[131071..], [1,2]);
 }
 
 #[test]
@@ -490,7 +530,13 @@ fn host_waits_for_capacity_and_thaw() {
     let stopped = AtomicBool::new(false);
     host.freezing.store(true, Ordering::Release);
     let (wake, ready) = channel();
-    let mut waits = 1;
+    let mut waits = 0;
+    host.until_resumed(&stopped, (), |()| {
+        waits += 1;
+        if waits == 2 { stopped.store(true, Ordering::Release); }
+    });
+    assert_eq!(waits, 2);
+    stopped.store(false, Ordering::Release);
     std::thread::scope(|s| {
         let run = || {
             FREEZE_WATCH.set(Some(wake));
@@ -498,16 +544,16 @@ fn host_waits_for_capacity_and_thaw() {
         };
         let reader = s.spawn(run);
         ready.recv_timeout(Duration::from_secs(2)).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_millis(100);
-        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
-            if ready.recv_timeout(left).is_err() { break; }
-            waits += 1;
+        {
+            let _guard = host.paused.lock().unwrap();
+            host.resumed.notify_all();
         }
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!reader.is_finished());
         host.thaw();
         reader.join().unwrap();
     });
-    eprintln!("handover_waits={waits}");
-    assert_eq!(waits, 1);
+    eprintln!("MEASURE injected_handover_waits={waits}");
 }
 
 #[test]
@@ -538,4 +584,91 @@ fn restored_replay_discards_excess_and_keeps_small_buffers_lazy() {
     replay.push(&vec![2; REPLAY_LIMIT + 1]);
     assert_eq!(replay.snapshot(), vec![2; REPLAY_LIMIT]);
     assert_eq!(Replay::restore(Vec::new()).0.capacity(), 0);
+}
+
+struct Silent;
+impl Pty for Silent {
+    fn resize(&self, _: u16, _: u16) { panic!("revoked resize"); }
+    fn kill(&self) {}
+    fn pid(&self) -> u32 { 4 }
+}
+
+#[test]
+fn revoked_resize_cannot_update_session_or_pty() {
+    let entry = host_entry(Box::new(Silent), crate::host::input::channel(1).0);
+    for kind in [RESIZE, FORCE_RESIZE] {
+        let control = Arc::new(crate::host_backlog::Control::default());
+        let before = control.clone();
+        RESIZE_WAIT.set(Some(Box::new(move || before.revoke())));
+        let mut wire = Vec::new();
+        write_frame(&mut wire, kind, &[99,0,50,0]).unwrap();
+        Host::attached(1, 1, &entry, control, &mut &wire[..]).unwrap();
+        assert_eq!(entry.state.lock().unwrap().info.cols, 80);
+    }
+}
+
+#[test]
+fn stalled_body_releases_budget_for_second_attachment() {
+    use std::time::Instant;
+    let (tx, rx) = crate::host::input::channel(16);
+    let entry = host_entry(Box::new(Silent), tx);
+    struct Stalled;
+    impl Read for Stalled {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            let now = Instant::now();
+            let Some(left) = body_timeout(now)? else { return Err(io::ErrorKind::UnexpectedEof.into()) };
+            assert!(left < Duration::from_secs(2));
+            body_timeout(now + left + Duration::from_millis(1))?;
+            panic!()
+        }
+    }
+    let mut payload = vec![DATA];
+    payload.extend_from_slice(&((super::super::MAX_FRAME + 1) as u32).to_le_bytes());
+    payload.push(super::super::PROTOCOL_VERSION);
+    payload.resize(1024, 1);
+    let result = Host::attached(1, 1, &entry, Arc::default(), &mut payload.as_slice().chain(Stalled));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(body_timeout(Instant::now()).unwrap(), None);
+    let mut next = Vec::new();
+    write_frame(&mut next, DATA, &[7]).unwrap();
+    Host::attached(1, 2, &entry, Arc::default(), &mut &next[..]).unwrap();
+    assert!(matches!(rx.messages.try_recv(), Ok((Input::Bytes(_, bytes, _), _)) if bytes == [7]));
+}
+
+#[test]
+fn listener_pressure_preserves_session_and_replay() {
+    struct Child;
+    impl Pty for Child {
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+        fn pid(&self) -> u32 { 4 }
+    }
+    let host = Arc::new(Host::new(12));
+    let (input, _rx) = crate::host::input::channel(16);
+    let entry = host_entry(Box::new(Child), input);
+    entry.state.lock().unwrap().replay.push(b"retained");
+    host.sessions.lock().unwrap().insert(1, entry);
+    let (requests, write) = io::pipe().unwrap();
+    let (read, replies) = io::pipe().unwrap();
+    let server = host.clone();
+    let worker = std::thread::spawn(move || {
+        let mut retry = crate::accept::AcceptRetry::default();
+        let mut delays = Vec::new();
+        let mut attempts = [Err(io::ErrorKind::OutOfMemory.into()), Err(io::ErrorKind::ConnectionReset.into()),
+            Ok(Some(Connection::new(Box::new(requests), Box::new(replies), || Ok(()))))].into_iter();
+        loop {
+            let accepted = retry.poll(|| attempts.next().unwrap(), |d| delays.push(d.as_millis()), |_| {}).unwrap();
+            if let Some(connection) = accepted {
+                assert_eq!(delays, [1,2]);
+                return server.serve(connection, "token", &|_, _| panic!());
+            }
+        }
+    });
+    let client = Client::connect(Connection::new(Box::new(read), Box::new(write), || Ok(())), "token").unwrap();
+    let (spawned, replay) = client.attach(1).unwrap();
+    assert_eq!(replay, b"retained");
+    assert_eq!(spawned.pty.pid(), 4);
+    spawned.pty.detach();
+    worker.join().unwrap().unwrap();
+    assert_eq!(host.list_sessions(true)[0].id, 1);
 }

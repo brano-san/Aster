@@ -9,7 +9,7 @@ impl TempDir {
     fn at(stamp: u128) -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        let root = std::env::temp_dir();
         fs::create_dir_all(&root).unwrap();
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = root.join(format!("sync-test-{}-{stamp}-{id}", std::process::id()));
@@ -220,8 +220,73 @@ fn sync_fixtures_with_identical_timestamps_are_distinct() {
 
 #[test]
 fn sync_stalled_backend_releases_request() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let result = crate::command_output::within(Duration::ZERO, || false, || git(dir, "test", ["--version"]));
-    assert!(matches!(result, Err(Issue::Git("test"))));
-    assert!(git(dir, "test", ["--version"]).unwrap().status.success());
+    let dir = crate::test_dir::TestDir::new("stall");
+    let (input, _hold) = io::pipe().unwrap();
+    let (notify, ready) = std::sync::mpsc::channel();
+    let gate = std::cell::Cell::new(Some((input, notify)));
+    let (send, received) = crossbeam_channel::unbounded();
+    let worker = Worker::start::<crate::Native>(Some(dir.join("config.toml")), Arc::default(), move |event| {
+        if let Event::Machine(_) = event {
+            let (input, notify) = gate.take().unwrap();
+            crate::command_output::arm(input, notify);
+        }
+        if let Event::Finished(result) = event { send.send(result.is_ok()).unwrap(); }
+    }).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let source = Preferences { backend: Backend::Git, repository: "fixture".into(), ..Default::default() };
+    assert!(worker.request(source, Operation::List, cancel.clone()));
+    let limit = Duration::from_secs(10);
+    ready.recv_timeout(limit).unwrap();
+    cancel.store(true, Ordering::Release);
+    assert!(!received.recv_timeout(limit).unwrap());
+    let source = Preferences { backend: Backend::Folder, folder: dir.to_string_lossy().into_owned(), ..Default::default() };
+    assert!(worker.request(source, Operation::List, Arc::default()));
+    assert!(received.recv_timeout(limit).unwrap());
+}
+
+thread_local! {
+    pub static INTERRUPT_CLONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn cancelled_initial_checkout_leaves_store_retryable() {
+    let dir = crate::test_dir::TestDir::new("clone");
+    INTERRUPT_CLONE.set(true);
+    assert!(matches!(Store::git(&dir, "unused"), Err(Issue::Changed)));
+    assert_eq!(fs::read_dir(&*dir).unwrap().count(), 0);
+    let remote = std::env::temp_dir().join(dir.file_name().unwrap()).join("origin");
+    fs::create_dir(&remote).unwrap();
+    git_ok(&remote, "init", ["init", "--bare"]).unwrap();
+    Store::git(&dir, remote.to_str().unwrap()).unwrap();
+    INTERRUPT_CLONE.set(true);
+    assert!(matches!(Store::git(&dir, "unused"), Err(Issue::Changed)));
+    assert!(dir.join("sync-repo/.git").is_dir());
+    assert_eq!(fs::read_dir(&*dir).unwrap().count(), 2);
+}
+
+#[test]
+fn cancel_sync_waiting_for_folder_lock_releases_worker() {
+    let dir = crate::test_dir::TestDir::new("sync-lock");
+    let other = crate::test_dir::TestDir::new("sync-next");
+    let store = Store::folder(&dir).unwrap();
+    let held = store.lock_mutation().unwrap();
+    let (wake, wait) = crossbeam_channel::bounded(1);
+    let (done, result) = crossbeam_channel::bounded(1);
+    let next = other.to_path_buf();
+    let thread = std::thread::spawn(move || {
+        let polls = std::cell::Cell::new(0);
+        let cancelled = crate::command_output::within(Duration::from_secs(30), move || {
+            let count = polls.get();
+            polls.set(count+1);
+            if count == 1 { wake.send(()).unwrap(); }
+            count > 0
+        }, || store.lock_mutation());
+        let next = Store::folder(&next).unwrap().lock_mutation();
+        done.send((matches!(cancelled, Err(Issue::Changed)), next.is_ok())).unwrap();
+    });
+    let polled = wait.recv_timeout(Duration::from_secs(3)).is_ok();
+    let outcome = polled.then(|| result.recv_timeout(Duration::from_secs(3)).unwrap());
+    drop(held);
+    thread.join().unwrap();
+    assert_eq!(outcome, Some((true, true)));
 }

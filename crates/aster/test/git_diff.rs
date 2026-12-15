@@ -46,3 +46,28 @@ fn closing_diff_view_cancels_child_and_both_readers() {
     });
     assert!(result.is_err());
 }
+
+#[test]
+fn closing_view_cancels_running_command_during_export() {
+    let mut app = aster_core::app::App::new(Default::default(),
+        vec![aster_core::profile::Profile::new("local:a", "A", "a", &[])], true, None, std::sync::Arc::new(|| {}));
+    app.open_default_tab();
+    let exported = app.focused_terminal().unwrap().clone();
+    let mut views = Views::default();
+    let mut moved = Views::default();
+    let closed = views.start(4);
+    views.moved(&mut moved, 4);
+    drop(views);
+    assert!(!closed());
+    let (reader, _hold) = std::io::pipe().unwrap();
+    let (notify, ready) = std::sync::mpsc::channel();
+    let task = std::thread::spawn(move || {
+        crate::command_output::arm(reader, notify);
+        let target = Target { cwd: Some(std::env::current_dir().unwrap()), pid: None, fallback: None };
+        run::<Native>(Job::List(target), closed).is_err()
+    });
+    ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    moved.retain(|_| false);
+    assert!(task.join().unwrap());
+    drop(exported);
+}

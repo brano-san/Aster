@@ -387,6 +387,7 @@ fn failed_first_settings_write_keeps_both_edits() {
         second.vault.remember_minutes = 46;
         let queued = first.clone();
         fs::write(&path, "[").unwrap();
+        let access = std::sync::Mutex::new(access);
         assert!(write1.save(&access, &path, &mut first, "", base.clone()).is_err());
         assert!(!writes.commit(1, Some("failed".into())));
         assert!(writes.pending());
@@ -395,6 +396,7 @@ fn failed_first_settings_write_keeps_both_edits() {
         if conflict { external.terminal.font_size = 29.0; }
         fs::write(&path, external.to_text()).unwrap();
         let result = write2.save(&access, &path, &mut second, "", queued);
+        let access = access.into_inner().unwrap();
         if conflict {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
             assert_eq!(fs::read_to_string(&path).unwrap(), external.to_text());
@@ -490,4 +492,28 @@ fn include_budget_preserves_order() {
     assert!(result.is_err());
     let many = format!("include = [{}]", "'a',".repeat(1024));
     assert!(load_includes(&path, &many, |_, _| panic!()).is_err());
+}
+
+#[test]
+fn staged_replace_rechecks_original_on_transient_mount_failure() {
+    let dir = ConfigDir::new("mount");
+    let path = dir.file();
+    for change in [false, true] {
+        fs::write(&path, "original").unwrap();
+        let mut calls = 0;
+        let result = install_document(&path, "next", None, Some(Some("original")), |temp, target| {
+            calls += 1;
+            if calls == 1 {
+                if change { fs::write(target, "other")?; }
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            fs::rename(temp, target)
+        });
+        assert_eq!(result.is_ok(), !change);
+        assert_eq!(fs::read_to_string(&path).unwrap(), if change { "other" } else { "next" });
+    }
+    let reject = install_document(&path, "lost", None, None, |_, _| Err(io::ErrorKind::Unsupported.into()));
+    assert_eq!(reject.unwrap_err().kind(), io::ErrorKind::Unsupported);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "other");
+    assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1);
 }

@@ -13,6 +13,14 @@ const LIMIT: usize = 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 type Worker = (std::sync::Weak<Mutex<State>>, JoinHandle<()>);
 static WORKERS: Mutex<Option<Vec<Worker>>> = Mutex::new(Some(Vec::new()));
+static PANES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+struct Recording(u64);
+
+impl Drop for Recording {
+    fn drop(&mut self) { PANES.lock().unwrap().remove(&self.0); }
+}
+
 pub type Status = Arc<dyn Fn(u64, bool, Option<String>) + Send + Sync>;
 
 enum Message { Data(Vec<u8>), Mask(Option<Arc<Patterns>>) }
@@ -31,14 +39,20 @@ struct State {
 
 #[derive(Clone)]
 pub struct Log {
+    pane: u64,
     state: Arc<Mutex<State>>,
     directory: Option<PathBuf>,
     status: Status,
 }
 
 impl Log {
+    #[cfg(test)]
     pub fn new(directory: Option<PathBuf>, status: Status) -> Self {
-        Self { state: Default::default(), directory, status }
+        Self::for_pane(NEXT.fetch_add(1, Ordering::Relaxed), directory, status)
+    }
+
+    pub fn for_pane(pane: u64, directory: Option<PathBuf>, status: Status) -> Self {
+        Self { pane, state: Default::default(), directory, status }
     }
 
     pub fn set(&self, job: Option<Job>, pid: u32) {
@@ -57,6 +71,13 @@ impl Log {
         let mut registry = WORKERS.lock().unwrap();
         let Some(workers) = registry.as_mut() else { return };
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        if !PANES.lock().unwrap().insert(self.pane) {
+            drop(registry);
+            drop(state);
+            (self.status)(serial, false, Some(aster_core::i18n::t("Please wait…").to_owned()));
+            return;
+        }
+        let recording = Recording(self.pane);
         let (tx, rx) = bounded(512);
         let status = self.status.clone();
         let folder = self.directory.clone();
@@ -65,6 +86,7 @@ impl Log {
         let owner = Arc::downgrade(&self.state);
         let handle = std::thread::Builder::new().name("aster-session-log".into()).spawn(move || {
             let result = run(job, folder.as_deref(), pid, rx, &failed, || status(serial, true, None));
+            drop(recording);
             failed.store(true, Ordering::Release);
             if let Some(owner) = owner.upgrade() {
                 let mut state = owner.lock().unwrap();
@@ -134,22 +156,28 @@ fn run(job: Job, base: Option<&Path>, pid: u32, rx: Receiver<Message>, failed: &
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let name = file_name(&job.settings.file_name, &job.profile, &job.host, now, pid)?;
     std::fs::create_dir_all(&dir)?;
-    let mut out = BufWriter::new(create(&dir, &name)?);
-    let mut stream = Stream::new(job.settings.mode, job.patterns);
+    let out = BufWriter::new(create(&dir, &name)?);
+    let stream = Stream::new(job.settings.mode, job.patterns);
     opened();
+    write_messages(stream, out, Instant::now, |next| match next {
+        Some(at) => rx.recv_deadline(at),
+        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+    })?;
+    if failed.load(Ordering::Acquire) { return Err(io::Error::other("session log queue is full")); }
+    Ok(())
+}
+
+fn write_messages(mut stream: Stream, mut out: BufWriter<impl Write>, clock: impl Fn() -> Instant,
+                  mut receive: impl FnMut(Option<Instant>) -> Result<Message, RecvTimeoutError>) -> io::Result<()> {
     let mut next = None;
     loop {
-        let message = match next {
-            Some(at) => rx.recv_deadline(at),
-            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        match message {
+        match receive(next) {
             Ok(Message::Data(bytes)) => stream.feed(&bytes, &mut out)?,
             Ok(Message::Mask(patterns)) => stream.set_mask(patterns),
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        let now = Instant::now();
+        let now = clock();
         if next.is_some_and(|at| now >= at) {
             out.flush()?;
             next = None;
@@ -159,9 +187,7 @@ fn run(job: Job, base: Option<&Path>, pid: u32, rx: Receiver<Message>, failed: &
         }
     }
     stream.finish(&mut out)?;
-    out.flush()?;
-    if failed.load(Ordering::Acquire) { return Err(io::Error::other("session log queue is full")); }
-    Ok(())
+    out.flush()
 }
 
 pub fn directory(settings: &Settings, base: Option<&Path>) -> io::Result<PathBuf> {

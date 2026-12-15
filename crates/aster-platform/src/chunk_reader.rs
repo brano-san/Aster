@@ -35,7 +35,12 @@ impl Cursor {
                 self.at = 0;
                 break;
             }
+            #[cfg(test)]
+            let before = out.capacity();
+            if !bytes.is_empty() && out.capacity() < LIMIT { out.reserve_exact(LIMIT - out.len()); }
             out.extend_from_slice(&bytes);
+            #[cfg(test)]
+            if out.capacity() != before { tests::GROWTH.set(tests::GROWTH.get() + 1); }
         }
         out.len()
     }

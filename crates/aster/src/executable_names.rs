@@ -20,7 +20,7 @@ fn environment() -> (OsString, OsString) {
 
 pub fn find(word: &str) -> Option<String> {
     let key = environment();
-    let name = lookup(word, &INDEX, key.0.clone(), key.1.clone(), scan)?;
+    let name = lookup(word, &INDEX, &key.0, &key.1, scan)?;
     (key == environment()).then_some(name)
 }
 
@@ -37,12 +37,15 @@ fn scan(path: &std::ffi::OsStr, extensions: &std::ffi::OsStr) -> Vec<String> {
     names
 }
 
-fn lookup(word: &str, cache: &Mutex<Option<Arc<Index>>>, path: OsString, extensions: OsString, scan: impl FnOnce(&std::ffi::OsStr, &std::ffi::OsStr) -> Vec<String>) -> Option<String> {
+fn lookup(word: &str, cache: &Mutex<Option<Arc<Index>>>, path: &std::ffi::OsStr, extensions: &std::ffi::OsStr, scan: impl FnOnce(&std::ffi::OsStr, &std::ffi::OsStr) -> Vec<String>) -> Option<String> {
     let current = cache.lock().ok()?.clone();
     let index = if let Some(index) = current.filter(|i| i.path == path && i.extensions == extensions && i.refreshed.elapsed() < Duration::from_secs(60)) {
         index
     } else {
-        let names = scan(&path, &extensions);
+        let names = scan(path, extensions);
+        #[cfg(test)]
+        tests::COPIED.set(tests::COPIED.get()+path.len()+extensions.len());
+        let (path, extensions) = (path.to_owned(), extensions.to_owned());
         let fresh = Arc::new(Index { path, extensions, refreshed: Instant::now(), names });
         *cache.lock().ok()? = Some(fresh.clone());
         fresh

@@ -14,6 +14,8 @@ fn reserve_text(text: String, used: &Arc<AtomicUsize>) -> io::Result<Content> {
     Ok(Content::Text(text, credit))
 }
 
+type Admission = Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<Job>>>>;
+
 type Cleanup = crossbeam_channel::Sender<PathBuf>;
 
 pub struct Prepared {
@@ -231,46 +233,72 @@ type Job = (ClipboardData, Cleanup, Reply);
 
 #[derive(Clone)]
 pub struct Worker {
-    jobs: crossbeam_channel::Sender<Job>,
+    jobs: Admission,
     text_bytes: Arc<AtomicUsize>,
     cleanup: Cleanup,
 }
 
-fn work(rx: crossbeam_channel::Receiver<Job>, discarded: crossbeam_channel::Receiver<PathBuf>) {
+pub struct Shutdown {
+    jobs: Admission,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Shutdown {
+    fn close(&self) { self.jobs.lock().unwrap().take(); }
+
+    pub fn finish(self) {
+        self.close();
+        if self.thread.join().is_err() { tracing::error!("paste image worker stopped unexpectedly"); }
+    }
+}
+
+fn work(rx: crossbeam_channel::Receiver<Job>, discarded: crossbeam_channel::Receiver<PathBuf>,
+        jobs: &std::sync::Weak<std::sync::Mutex<Option<crossbeam_channel::Sender<Job>>>>) {
     loop {
         crossbeam_channel::select! {
             recv(rx) -> job => match job {
-                Ok((data, cleanup, done)) => done(prepare(data, cleanup)),
+                Ok((data, cleanup, done)) => {
+                    let closed = jobs.upgrade().is_none_or(|pending| pending.lock().unwrap().is_none());
+                    if closed { done(Err(io::ErrorKind::Interrupted.into())); }
+                    else { done(prepare(data, cleanup)); }
+                }
                 Err(_) => break,
             },
             recv(discarded) -> path => match path {
                 Ok(path) => discard(path),
-                Err(_) => return,
+                Err(_) => break,
             },
         }
     }
-    for path in discarded { discard(path); }
+    for path in discarded.try_iter() { discard(path); }
 }
 
 impl Worker {
-    pub fn start(init: impl FnOnce() + Send + 'static) -> io::Result<Self> {
+    pub fn start(init: impl FnOnce() + Send + 'static) -> io::Result<(Self, Shutdown)> {
         let (jobs, rx) = crossbeam_channel::bounded(1);
         let (cleanup, discarded) = crossbeam_channel::unbounded();
-        std::thread::Builder::new().name("aster-paste-image".into()).spawn(move || {
+        let jobs = Arc::new(std::sync::Mutex::new(Some(jobs)));
+        let admission = Arc::downgrade(&jobs);
+        let thread = std::thread::Builder::new().name("aster-paste-image".into()).spawn(move || {
             init();
-            work(rx, discarded);
+            work(rx, discarded, &admission);
         })?;
-        Ok(Self { jobs, cleanup, text_bytes: Default::default() })
+        Ok((Self { jobs: jobs.clone(), cleanup, text_bytes: Default::default() }, Shutdown { jobs, thread }))
     }
 
     pub fn submit(&self, data: io::Result<ClipboardData>, done: impl FnOnce(io::Result<Content>) + Send + 'static) {
         match data {
             Ok(image @ (ClipboardData::Png(_) | ClipboardData::Dib(_))) => {
-                if let Err(error) = self.jobs.try_send((image, self.cleanup.clone(), Box::new(done))) {
+                let pending = self.jobs.lock().unwrap();
+                let Some(sender) = pending.as_ref() else { drop(pending); return done(Err(io::ErrorKind::Interrupted.into())); };
+                let result = sender.try_send((image, self.cleanup.clone(), Box::new(done)));
+                drop(pending);
+                if let Err(error) = result {
                     let (_, _, done) = error.into_inner();
                     done(Err(io::Error::new(io::ErrorKind::ResourceBusy, "clipboard image worker busy")));
                 }
             }
+            Ok(ClipboardData::ReservedText(value, credit)) => done(Ok(Content::Text(value, credit))),
             Ok(ClipboardData::Text(value)) => done(reserve_text(value, &self.text_bytes)),
             Err(error) => done(Err(error)),
         }
@@ -279,7 +307,7 @@ impl Worker {
 
 fn prepare(data: ClipboardData, cleanup: Cleanup) -> io::Result<Content> {
     let png = match data {
-        ClipboardData::Text(_) => unreachable!(),
+        ClipboardData::Text(_) | ClipboardData::ReservedText(..) => unreachable!(),
         ClipboardData::Png(bytes) => { validate_png(&bytes)?; bytes }
         ClipboardData::Dib(bytes) => png_from_dib(&bytes)?,
     };

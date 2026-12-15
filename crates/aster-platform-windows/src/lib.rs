@@ -146,20 +146,7 @@ impl Platform for Windows {
     }
 
     fn spawn_task(command: &mut std::process::Command) -> std::io::Result<aster_platform::child_pipe::Task> {
-        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
-        let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0) };
-        let mut child = Self::spawn_extension(command)?;
-        if let Err(error) = unsafe { AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle())) } {
-            if child.try_wait()?.is_none() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error.into());
-            }
-        }
-        let stop_tree = Box::new(move || unsafe { let _ = TerminateJobObject(HANDLE(job.as_raw_handle()), 1); });
-        Ok(aster_platform::child_pipe::Task { child, stop_tree })
+        process::spawn_task(command)
     }
 
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
@@ -389,8 +376,8 @@ impl Platform for Windows {
         found.map(|p| p.to_string_lossy().into_owned())
     }
 
-    fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<aster_platform::http::Response, PlatformError> {
-        update::http_request(method, url, headers, body)
+    fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8], active: &dyn Fn() -> bool) -> Result<aster_platform::http::Response, PlatformError> {
+        update::http_request(method, url, headers, body, active)
     }
 
     fn download(url: &str, out: &mut dyn std::io::Write, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError> {

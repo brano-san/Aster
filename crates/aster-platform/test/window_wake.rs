@@ -7,7 +7,7 @@ fn output_wakes_only_the_owner_in_a_four_window_batch() {
     for _ in 0..1024 {
         assert!(targets.request(Some(2)));
         assert!(!targets.request(Some(2)));
-        targets.take().dispatch(0..4, |i| *i as u64, |i| calls[i] += 1);
+        targets.take().dispatch_with(0..4, |i| *i as u64, |i, _| calls[i] += 1);
     }
     eprintln!("wake batches=1024 windows=4 woken={calls:?}");
     assert_eq!(calls, [0, 0, 1024, 0]);
@@ -18,7 +18,7 @@ fn global_requests_dominate_and_new_signals_survive_dispatch() {
     let targets = Targets::default();
     let collect = |batch: Pending| {
         let mut result = Vec::new();
-        batch.dispatch(1..=4, |i| *i, |i| result.push(i));
+        batch.dispatch_with(1..=4, |i| *i, |i, _| result.push(i));
         result
     };
     for requests in [[None, Some(1)], [Some(2), None]] {
@@ -48,13 +48,13 @@ fn batches_preserve_order_and_coalesce_repeats() {
         assert!(matches!(batch.normal, Batch::One(_) | Batch::Nearby { .. }));
         eprintln!("targets={count} inline_bytes={} heap_bytes={heap}", size_of::<Pending>());
         let mut woke = Vec::new();
-        batch.dispatch(0..=65, |id| *id, |id| woke.push(id));
+        batch.dispatch_with(0..=65, |id| *id, |id, _| woke.push(id));
         assert_eq!(woke, (1..=count).collect::<Vec<_>>());
     }
     let targets = Targets::default();
     for id in [4, 5, 3, 66, 2, 1, 200, u64::MAX, 1] { targets.request(Some(id)); }
     let mut woke = Vec::new();
-    targets.take().dispatch([66, 1, 3, 5, 2, 71, 4, 200, u64::MAX], |id| *id, |id| woke.push(id));
+    targets.take().dispatch_with([66, 1, 3, 5, 2, 71, 4, 200, u64::MAX], |id| *id, |id, _| woke.push(id));
     assert_eq!(woke, [66, 1, 3, 5, 2, 4, 200, u64::MAX]);
 }
 

@@ -18,15 +18,16 @@ pub struct SettingsWrites {
     pub read_revision: u64,
     error: Option<String>,
     batch: Option<SettingsBatch>,
+    pub unsent: Option<Box<Config>>,
 }
 
 #[derive(Clone, Default)]
 pub struct SettingsBatch(std::sync::Arc<std::sync::Mutex<Option<Box<Config>>>>);
 
 impl SettingsBatch {
-    pub fn save(&self, access: &ConfigAccess, path: &Path, config: &mut Config, sealed: &str, base: Config) -> io::Result<()> {
+    pub fn save(&self, access: &std::sync::Mutex<ConfigAccess>, path: &Path, config: &mut Config, sealed: &str, base: Config) -> io::Result<()> {
         let mut failed = self.0.lock().unwrap();
-        let result = access.save_settings(path, config, sealed, Some(failed.as_deref().unwrap_or(&base)));
+        let result = with_access(access, |guard| guard.save_settings(path, config, sealed, Some(failed.as_deref().unwrap_or(&base))));
         if result.is_ok() { *failed = None; }
         else if failed.is_none() { *failed = Some(Box::new(base)); }
         result
@@ -47,6 +48,7 @@ impl SettingsWrites {
         if saved {
             self.revision += 1;
             self.batch = None;
+            self.unsent = None;
             self.error = None;
         }
     }
@@ -73,10 +75,60 @@ pub fn limit_lock_wait(deadline: Option<std::time::Instant>) {
     LOCK_DEADLINE.set(deadline);
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CLOCK: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Some(now) = CLOCK.get() { return now; }
+    std::time::Instant::now()
+}
+
+fn pause(left: std::time::Duration) {
+    let step = left.min(std::time::Duration::from_millis(10));
+    #[cfg(test)]
+    if let Some(now) = CLOCK.get() {
+        CLOCK.set(Some(now + step));
+        return;
+    }
+    std::thread::sleep(step);
+}
+
+fn deadline() -> std::time::Instant {
+    let limit = now() + std::time::Duration::from_secs(1);
+    LOCK_DEADLINE.get().map_or(limit, |expiry| expiry.min(limit))
+}
+
+fn wait<T>(until: std::time::Instant, mut probe: impl FnMut() -> io::Result<Option<T>>) -> io::Result<T> {
+    loop {
+        crate::command_output::check()?;
+        let left = until.saturating_duration_since(now());
+        if left.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+        if let Some(lock) = probe()? {
+            if now() >= until { return Err(io::ErrorKind::TimedOut.into()); }
+            return Ok(lock);
+        }
+        pause(left);
+    }
+}
+
+pub fn with_access<T>(access: &std::sync::Mutex<ConfigAccess>, run: impl FnOnce(&mut ConfigAccess) -> io::Result<T>) -> io::Result<T> {
+    let until = deadline();
+    let mut guard = wait(until, || match access.try_lock() {
+        Ok(lock) => Ok(Some(lock)),
+        Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+        Err(std::sync::TryLockError::Poisoned(_)) => Err(io::Error::other("config access")),
+    })?;
+    let previous = LOCK_DEADLINE.replace(Some(until));
+    let result = run(&mut guard);
+    LOCK_DEADLINE.set(previous);
+    result
+}
+
 fn lock_config(path: &Path) -> io::Result<fs::File> {
-    use std::time::{Duration, Instant};
-    let limit = Instant::now() + Duration::from_secs(1);
-    let deadline = LOCK_DEADLINE.get().map_or(limit, |expiry| expiry.min(limit));
+    let deadline = deadline();
     let target = match path.canonicalize() {
         Ok(target) => target,
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_owned(),
@@ -87,12 +139,7 @@ fn lock_config(path: &Path) -> io::Result<fs::File> {
     use aster_platform_windows::config_lock::try_lock;
     #[cfg(target_os = "linux")]
     use aster_platform_linux::config_lock::try_lock;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
-        if let Some(lock) = try_lock(&path)? { return Ok(lock); }
-        std::thread::sleep(left.min(Duration::from_millis(10)));
-    }
+    wait(deadline, || try_lock(&path))
 }
 
 pub fn read_initial(path: &Path) -> io::Result<(String, bool)> {
@@ -115,13 +162,24 @@ pub fn read_initial(path: &Path) -> io::Result<(String, bool)> {
     }
 }
 
-pub fn include_paths(path: &Path, text: &str) -> Vec<(String, std::path::PathBuf)> {
+fn include_paths(path: &Path, text: &str) -> Result<Vec<(String, PathBuf)>, String> {
+    const MAX_COUNT: usize = 256;
+    let names = aster_core::config::include_names(text);
+    if names.len() > MAX_COUNT { return Err(format!("include: {} > {MAX_COUNT}", names.len())); }
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    aster_core::config::include_names(text).into_iter().map(|name| {
+    Ok(names.into_iter().map(|name| {
         let file = Path::new(&name);
         let full = if file.is_absolute() { file.to_path_buf() } else { dir.join(file) };
         (name, full)
-    }).collect()
+    }).collect())
+}
+
+pub fn watched_includes(path: &Path, text: &str) -> Vec<PathBuf> {
+    let mut files: Vec<_> = include_paths(path, text).unwrap_or_default().into_iter()
+        .filter_map(|(_, file)| (file != path).then_some(file)).collect();
+    files.sort_unstable();
+    files.dedup();
+    files
 }
 
 pub fn read_includes(path: &Path, text: &str) -> Result<Vec<aster_core::config::IncludedFile>, String> {
@@ -134,9 +192,7 @@ pub fn read_includes(path: &Path, text: &str) -> Result<Vec<aster_core::config::
 }
 
 fn load_includes(path: &Path, text: &str, mut read: impl FnMut(&Path, usize) -> io::Result<String>) -> Result<Vec<aster_core::config::IncludedFile>, String> {
-    const MAX_COUNT: usize = 256;
-    let paths = include_paths(path, text);
-    if paths.len() > MAX_COUNT { return Err(format!("include: {} > {MAX_COUNT}", paths.len())); }
+    let paths = include_paths(path, text)?;
     let mut remaining: usize = 16 << 20;
     let mut cache = std::collections::HashMap::<PathBuf, (usize, usize)>::new();
     let mut files = Vec::<aster_core::config::IncludedFile>::with_capacity(paths.len());
@@ -164,7 +220,7 @@ pub fn parse_at(path: &Path, text: &str) -> Result<Config, String> {
 pub fn config_stamp(path: &Path) -> Option<std::time::SystemTime> {
     let main = fs::metadata(path).and_then(|metadata| metadata.modified()).ok()?;
     let text = fs::read_to_string(path).ok().filter(|text| !is_encrypted(text)).unwrap_or_default();
-    Some(include_paths(path, &text).into_iter().filter_map(|(_, full)| fs::metadata(full).and_then(|metadata| metadata.modified()).ok()).fold(main, std::cmp::max))
+    Some(watched_includes(path, &text).into_iter().filter_map(|full| fs::metadata(full).and_then(|metadata| metadata.modified()).ok()).fold(main, std::cmp::max))
 }
 
 fn parse(path: &Path, text: &str) -> io::Result<Config> {
@@ -336,6 +392,7 @@ impl ConfigAccess {
         self.writable()?;
         ensure_writable(&self.parse_document(path, text).map_err(invalid_data)?)?;
         let _lock = lock_config(path)?;
+        crate::command_output::check()?;
         let disk = fs::read_to_string(path)?;
         let current = self.plain_text(&disk)?;
         expect_source(Some(&current), Some(expected))?;
@@ -419,15 +476,29 @@ pub(crate) fn write_text(path: &Path, text: &str, expected: Option<Option<&str>>
     if permissions.as_ref().is_some_and(fs::Permissions::readonly) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "configuration is read-only"));
     }
-    aster_platform::atomic_file::replace::<crate::Native>(&target, text.as_bytes(), permissions.as_ref(), |temp| {
-        if let Some(expected) = expected {
-            expect_source(source(&target)?.as_deref(), expected)?;
-        }
+    install_document(&target, text, permissions.as_ref(), expected, |temp, target| {
         #[cfg(windows)]
         if permissions.is_some() {
-            return aster_platform_windows::replace_file(&target, temp);
+            return aster_platform_windows::replace_file(target, temp);
         }
-        fs::rename(temp, &target)
+        fs::rename(temp, target)
+    })
+}
+
+fn install_document(target: &Path, text: &str, permissions: Option<&fs::Permissions>, expected: Option<Option<&str>>, mut install: impl FnMut(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+    aster_platform::atomic_file::replace::<crate::Native>(target, text.as_bytes(), permissions, |temp| {
+        for attempt in 0..=2 {
+            if let Some(expected) = expected {
+                expect_source(source(target)?.as_deref(), expected)?;
+            }
+            crate::command_output::check()?;
+            match install(temp, target) {
+                Err(error) if attempt < 2 && matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists)
+                    && temp.try_exists()? => std::thread::sleep(std::time::Duration::from_millis(10)),
+                result => return result,
+            }
+        }
+        unreachable!()
     })
 }
 

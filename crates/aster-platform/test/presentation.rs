@@ -57,3 +57,21 @@ fn failed_present_forces_full_repair_across_disjoint_rows() {
         assert!(repaired);
     }
 }
+
+#[test]
+fn combined_surface_request_always_forces_present() {
+    let now = std::time::Instant::now();
+    for internal_first in [true,false] {
+        let schedule = Schedule::default();
+        let exposed = std::cell::Cell::new(false);
+        if internal_first { schedule.request(now); }
+        schedule.expose(&exposed);
+        if !internal_first { schedule.request(now); }
+        assert!(exposed.get());
+        assert_eq!(schedule.due(now), !internal_first);
+        schedule.request(now);
+        schedule.pace(now);
+        assert!(!schedule.due(now));
+        assert!(schedule.due(now + std::time::Duration::from_millis(16)));
+    }
+}

@@ -2,7 +2,7 @@ use super::{FrameWriter, streaming_reader, decode_request, encode_request, put, 
 use crate::{PlatformError, Pty, SpawnRequest, Spawned};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
-use super::client_io::{blocks, status, Commands, Keys};
+use super::client_io::{write_blocks, status, Commands, Keys};
 use std::sync::atomic::{AtomicBool,AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -199,6 +199,29 @@ pub struct Host {
     sessions: Mutex<HashMap<u64, Arc<Entry>>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static RESIZE_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    static READ_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn body_timeout(now: std::time::Instant) -> io::Result<Option<Duration>> {
+    READ_UNTIL.get().map(|limit| limit.checked_duration_since(now)
+        .filter(|left| !left.is_zero()).ok_or_else(|| io::ErrorKind::TimedOut.into())).transpose()
+}
+
+fn attachment_body(reader: &mut dyn Read, size: usize) -> io::Result<Vec<u8>> {
+    struct Reset(Option<std::time::Instant>);
+    impl Drop for Reset { fn drop(&mut self) { READ_UNTIL.set(self.0); } }
+    let _reset = Reset(READ_UNTIL.replace(Some(std::time::Instant::now() + Duration::from_secs(1))));
+    let bytes = super::read_payload(reader, size)?;
+    body_timeout(std::time::Instant::now())?;
+    Ok(bytes)
+}
+
 impl Host {
     pub fn new(first_id: u64) -> Self {
         Self { transfer: RwLock::new(()),freezing: AtomicBool::new(false), paused: Mutex::new(()), resumed: Condvar::new(),next: AtomicU64::new(first_id), sessions: Mutex::new(HashMap::new()) }
@@ -211,10 +234,17 @@ impl Host {
     }
 
     fn wait_until_thawed(&self, stopped: &AtomicBool) {
-        let guard = self.paused.lock().unwrap();
-        #[cfg(test)]
-        FREEZE_WATCH.with_borrow(|watch| { if let Some(tx) = watch { let _ = tx.send(()); } });
-        drop(self.resumed.wait_while(guard, |_| self.freezing.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire)).unwrap());
+        self.until_resumed(stopped, self.paused.lock().unwrap(), |guard| {
+            #[cfg(test)]
+            FREEZE_WATCH.with_borrow(|watch| { if let Some(tx) = watch { let _ = tx.send(()); } });
+            self.resumed.wait(guard).unwrap()
+        });
+    }
+
+    fn until_resumed<T>(&self, stopped: &AtomicBool, mut guard: T, mut wait: impl FnMut(T) -> T) {
+        while self.freezing.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) {
+            guard = wait(guard);
+        }
     }
 
     fn stop_reader(&self, entry: &Entry) {
@@ -359,7 +389,7 @@ impl Host {
                     continue;
                 }
                 let target = if kind == RAW_DATA { raw.as_mut().unwrap_or(&mut writer) } else { &mut writer };
-                if target.write_all(&bytes).and_then(|()| target.flush()).is_err() { break; }
+                if write_blocks(target, &bytes, || control.revoked()).is_err() { break; }
             }
         });
         if let Err(e) = read.and(waiter).and(writing) {
@@ -505,7 +535,7 @@ impl Host {
                 KILL | DETACH if size == 8 => None,
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected terminal attachment request")),
             };
-            let payload = super::read_payload(reader, size)?;
+            let payload = attachment_body(reader, size)?;
             let _access = entry.executing.read().unwrap();
             if control.revoked() || entry.stop_reader.load(Ordering::Acquire) { break; }
             match (kind, payload.as_slice()) {
@@ -517,9 +547,12 @@ impl Host {
                     drop(state);
                     entry.input.send(Input::Bytes(PROTECTED_INPUT, payload, control.clone()), credit.unwrap())?;
                 }
-                (DATA | RAW_DATA, _) => blocks(payload, |data| entry.input.send(Input::Bytes(kind, data, control.clone()), credit.as_ref().unwrap().clone()))?,
+                (DATA | RAW_DATA, _) => entry.input.send(Input::Bytes(kind, payload, control.clone()), credit.unwrap())?,
                 (RESIZE | FORCE_RESIZE, &[a, b, c, d]) => {
+                    #[cfg(test)]
+                    if let Some(wait) = RESIZE_WAIT.take() { wait(); }
                     let _resize = entry.resize.lock().unwrap();
+                    if control.revoked() || entry.stop_reader.load(Ordering::Acquire) { break; }
                     let (cols, rows) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
                     {
                         let mut state = entry.state.lock().unwrap();
@@ -673,11 +706,11 @@ impl Pty for Remote {
     }
 
     fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.commands.send((RESIZE, [cols.to_le_bytes(), rows.to_le_bytes()].concat()));
+        let _ = self.commands.resize(RESIZE, cols, rows);
     }
 
     fn force_resize(&self, cols: u16, rows: u16) {
-        let _ = self.commands.send((FORCE_RESIZE, [cols.to_le_bytes(), rows.to_le_bytes()].concat()));
+        let _ = self.commands.resize(FORCE_RESIZE, cols, rows);
     }
 
     fn kill(&self) { let _ = self.commands.send((KILL, self.id.to_le_bytes().to_vec())); }

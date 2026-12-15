@@ -4,6 +4,24 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[derive(Default)]
+pub struct Views(std::collections::HashMap<u64, std::sync::Arc<()>>);
+
+impl Views {
+    pub fn start(&mut self, pane: u64) -> impl Fn() -> bool + 'static {
+        let view = std::sync::Arc::new(());
+        let closed = std::sync::Arc::downgrade(&view);
+        self.0.insert(pane, view);
+        move || closed.strong_count() == 0
+    }
+
+    pub fn moved(&mut self, target: &mut Self, pane: u64) {
+        if let Some(view) = self.0.remove(&pane) { target.0.insert(pane, view); }
+    }
+
+    pub fn retain(&mut self, live: impl Fn(u64) -> bool) { self.0.retain(|pane, _| live(*pane)); }
+}
+
 fn git<P: Platform>(cwd: &Path, args: &[&str], paths: &[&Path], diff_exit: bool) -> Result<Vec<u8>, DiffError> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(cwd).args(["--literal-pathspecs", "--no-pager"]).args(args).args(paths)

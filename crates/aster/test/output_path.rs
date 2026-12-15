@@ -44,8 +44,13 @@ fn output_paths_reject_device_remote_and_stream_names() {
 fn editor_worker_waits_and_reports_launch_failures() {
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe().unwrap();
-    let mut command = Command::new(&exe);
-    command.arg("--list").stdout(Stdio::null());
-    assert!(wait_editor(&mut command));
-    assert!(!wait_editor(&mut Command::new(exe.join("missing"))));
+    for arg in ["--list", "--invalid-test-option"] {
+        let (send, response) = std::sync::mpsc::channel();
+        let exe = exe.clone();
+        aster_platform::open_queue::launch(move || {
+            Command::new(exe).arg(arg).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(Some)
+        }, Box::new(move |result| send.send(result).unwrap()));
+        assert_eq!(response.recv().unwrap().is_ok(), arg == "--list");
+    }
+    assert!(Command::new(exe.join("missing")).spawn().is_err());
 }

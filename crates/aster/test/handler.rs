@@ -401,3 +401,39 @@ fn cwd_wake_steady() {
     terminal.lock().set_cwd(Some("C:/next".into()));
     assert_eq!(folder_candidate(&app, &folders).as_deref(), Some("C:/next"));
 }
+
+#[test]
+fn failed_open_replies_once_to_original_window() {
+    let (tx, rx) = unbounded();
+    let events = StoreEvents { tx, waker: TestWake };
+    for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::Other] {
+        events.open_reply(18)(Err(kind.into()));
+        assert!(matches!(rx.try_recv(), Ok(StoreEvent::OutputPathError(18))));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+thread_local! {
+    pub static FOLDER_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn equivalent_folder_wakes_never_copy_or_touch_private_terminals() {
+    let path = "c:\\work\\";
+    let folders = vec!["C:/Work".to_owned()];
+    let mut copies = 0;
+    for id in ["local:a","ssh:remote","local:private"] {
+        let mut profile = Profile::new(id,"Test","shell",&[]);
+        profile.private = id == "local:private";
+        let mut app = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
+        app.open_default_tab();
+        app.focused_terminal().unwrap().lock().set_cwd(Some(path.into()));
+        FOLDER_LOCKS.set(0);
+        for _ in 0..10_000 {
+            copies += usize::from(folder_candidate(&app, &folders).is_some());
+        }
+        assert_eq!(FOLDER_LOCKS.get(), if id == "local:a" { 10_000 } else { 0 });
+    }
+    eprintln!("MEASURE equivalent folder copies={copies} bytes={}", copies * path.len());
+    assert_eq!(copies, 0);
+}

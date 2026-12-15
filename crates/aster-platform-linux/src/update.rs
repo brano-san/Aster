@@ -113,7 +113,7 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
     download.finish(total)
 }
 
-pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<aster_platform::http::Response, PlatformError> {
+pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8], active: &dyn Fn() -> bool) -> Result<aster_platform::http::Response, PlatformError> {
     use std::os::{fd::{AsRawFd, FromRawFd}, unix::process::CommandExt};
     use std::io::{Seek, SeekFrom};
     use aster_platform::http::validate;
@@ -131,18 +131,14 @@ pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)]
         unsafe { cmd.pre_exec(move || if libc::fcntl(fd, libc::F_SETFD, 0) == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }); }
         payload = Some(f);
     }
+    let mut input = Vec::new();
+    for (k,v) in headers { writeln!(input, "{k}: {v}").map_err(failed)?; }
+    if !active() { return Err(failed("cancelled")); }
     let mut child = cmd.args(["--", url]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(failed)?;
     drop(payload);
-    let result = (|| {
-        let mut input = child.stdin.take().ok_or_else(|| failed("Missing request input"))?;
-        for (k,v) in headers { writeln!(input, "{k}: {v}").map_err(failed)?; }
-        drop(input);
-        read_response(child.stdout.take().ok_or_else(|| failed("Missing response"))?)
-    })();
-    if result.is_err() { let _ = child.kill(); }
-    let status = child.wait().map_err(failed)?;
-    if !status.success() && result.is_ok() { return Err(failed(format!("curl exited with {status}"))); }
-    result
+    let response = crate::system_request::finish_while(&mut child, Some(&input), Duration::from_secs(300),
+        aster_platform::http::MAX_RESPONSE + 65540, active).map_err(failed)?;
+    read_response(response.as_slice())
 }
 
 fn read_response(reader: impl Read) -> Result<aster_platform::http::Response, PlatformError> {

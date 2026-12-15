@@ -19,14 +19,23 @@ fn accept_resource_exhaustion_backs_off() {
 
 #[test]
 fn accept_resource_pressure() {
-    let mut retry = AcceptRetry::default();
-    let retained = (42, b"replay".as_slice());
-    let mut accepted = Vec::new();
-    for result in [Err(io::ErrorKind::OutOfMemory), Err(io::ErrorKind::ConnectionReset), Ok(retained)] {
-        match result {
-            Err(error) => { retry.wait(error.into(), |_| {}).unwrap(); }
-            Ok(connection) => { retry.reset(); accepted.push(connection); }
+    for failed in [false,true] {
+        let mut pending = 42;
+        let mut completion = Completion::default();
+        let mut ready_calls = 0;
+        for attempt in 0..3 {
+            let result = completion.replace(&mut pending, |value| {
+                ready_calls += 1;
+                if *value == 43 { return Ok(false); }
+                if failed { Err(io::ErrorKind::ConnectionReset.into()) } else { Ok(true) }
+            }, || if attempt == 0 { Err(io::ErrorKind::OutOfMemory.into()) } else { Ok(43) });
+            match attempt {
+                0 => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::OutOfMemory),
+                1 if failed => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionReset),
+                1 => assert_eq!(result.unwrap(), Some(42)),
+                _ => assert_eq!(result.unwrap(), None),
+            }
         }
+        assert_eq!((pending,ready_calls), (43,2));
     }
-    assert_eq!(accepted, [retained]);
 }

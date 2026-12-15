@@ -163,6 +163,8 @@ impl RawOutput {
     pub(crate) fn append(&self, bytes: &[u8]) { self.append_with_tail(bytes, Vec::new()); }
 
     fn record_slice(&self, bytes: &[u8], pending: Vec<u8>, record: bool) {
+        #[cfg(test)]
+        tests::recorded(bytes);
         if record { self.append_with_tail(bytes, pending); } else { self.append_with_tail(&[],Vec::new()); }
     }
 
@@ -507,6 +509,8 @@ impl Ctx {
             let publishing = reader.then(|| self.stopped.publishing.lock().unwrap());
             if reader && self.stopped.stopped() { return; }
             aster_vt::Terminal::feed_shared(&self.terminal, slice, |clean, tail| {
+                #[cfg(test)]
+                tests::borrowed(self, clean);
                 if record { self.log.record(clean); }
                 self.raw_output.record_slice(clean, tail, record);
             });

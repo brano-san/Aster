@@ -333,3 +333,26 @@ fn last_tab_history_survives_restart() {
         }
     }
 }
+
+#[test]
+fn disabling_closed_history_clears_pending_windows_with_layout() {
+    let mut pending = drag_state().windows.pop().unwrap();
+    pending.closed.push(pending.tabs[0].clone());
+    assert!(saved_windows([pending].into_iter(), false)[0].closed.is_empty());
+}
+
+#[test]
+fn retired_history_reaches_remaining_window_once() {
+    let live = drag_state().windows.pop().unwrap();
+    let mut retired = Retired::default();
+    for index in 0..12 {
+        let mut tab = live.tabs[0].clone();
+        tab.title = Some(index.to_string());
+        retired.retain(WindowState { closed: vec![tab], ..Default::default() });
+    }
+    for _ in 0..2 {
+        let saved = saved_windows([live.clone()].into_iter().chain(retired.snapshot()), true);
+        assert_eq!(saved[0].closed.len(), 10);
+        assert_eq!(saved[0].closed[0].title.as_deref(), Some("2"));
+    }
+}

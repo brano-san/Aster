@@ -1,18 +1,17 @@
 use super::{index, Action, Rect, Role, Text, Widget};
 use aster_core::accessibility::{Document, TextLine};
-use aster_platform::text_index::Index;
+use aster_platform::text_index::{Index, Points};
 use std::sync::{Arc, OnceLock};
 
 pub(super) struct Indexed {
     text: Document,
     index: OnceLock<Index>,
-    boundaries: [OnceLock<Vec<usize>>; 6],
-    words: OnceLock<Vec<(usize, usize)>>,
+    boundaries: [OnceLock<Points>; 9],
 }
 
 impl Indexed {
     pub(super) fn new(text: Document) -> Self {
-        Self { text, index: OnceLock::new(), boundaries: Default::default(), words: OnceLock::new() }
+        Self { text, index: OnceLock::new(), boundaries: Default::default() }
     }
 
     fn index(&self) -> &Index {
@@ -167,10 +166,12 @@ impl AccessibleText {
     }
 
     fn scroll_substring_to(&self, start_offset: i32, end_offset: i32, scroll_type: u32) -> bool {
-        self.0.apply(|node| {
-            if node.role != Role::Terminal { return None; }
-            let (offset, top) = scroll_target(&node.text.as_ref()?.value, start_offset, end_offset, scroll_type)?;
-            Some(Action::RevealText { node: node.id, offset, top })
+        self.read(|text| {
+            let Some((offset, top)) = scroll_target(text.index().len, start_offset, end_offset, scroll_type) else { return false };
+            self.0.apply(|node| {
+                (node.role == Role::Terminal && std::ptr::eq(&**node.text.as_ref()?, &**text))
+                    .then_some(Action::RevealText { node: node.id, offset, top })
+            })
         })
     }
 
@@ -183,8 +184,8 @@ impl AccessibleText {
     }
 }
 
-pub(super) fn scroll_target(value: &str, start: i32, end: i32, kind: u32) -> Option<(usize, Option<bool>)> {
-    if start < 0 || end < start || kind > 6 || end as usize > value.chars().count() { return None; }
+pub(super) fn scroll_target(length: usize, start: i32, end: i32, kind: u32) -> Option<(usize, Option<bool>)> {
+    if start < 0 || end < start || kind > 6 || end as usize > length { return None; }
     let top = match kind { 0 | 2 => Some(true), 1 | 3 => Some(false), _ => None };
     let offset = if top == Some(false) { (end - 1).max(start) } else { start };
     Some((offset as usize, top))
@@ -207,15 +208,11 @@ impl AccessibleText {
             return false;
         }
         let (start, end) = (start as usize, end as usize);
-        self.0.apply(|node| {
-            let text = node.text.as_ref()?;
-            (node.role == Role::Terminal
-                && text.selection.is_some() == existing
-                && end <= text.value.chars().count())
-            .then_some(Action::SelectText {
-                node: node.id,
-                start,
-                end,
+        self.read(|text| {
+            if end > text.index().len || text.selection.is_some() != existing { return false; }
+            self.0.apply(|node| {
+                (node.role == Role::Terminal && std::ptr::eq(&**node.text.as_ref()?, &**text))
+                    .then_some(Action::SelectText { node: node.id, start, end })
             })
         })
     }
@@ -271,18 +268,47 @@ fn segment_bounds<'a>(
     })
 }
 
-fn lines(text: &Text) -> impl Iterator<Item = (usize, usize)> + '_ {
-    let physical = (!text.lines.is_empty())
-        .then(|| text.lines.iter().map(|line| (line.start, line.end)))
-        .into_iter()
-        .flatten();
-    let logical = text
-        .lines
-        .is_empty()
-        .then(|| segment_bounds(text.value.split_inclusive('\n')))
-        .into_iter()
-        .flatten();
-    physical.chain(logical)
+impl Indexed {
+    fn offsets(&self, kind: usize, base: usize) -> impl Iterator<Item = usize> + '_ {
+        let length = self.index().len;
+        let tail = &self.value[self.index().byte(&self.value, base)..];
+        let parts: Box<dyn Iterator<Item = usize> + '_> = match kind {
+            1 | 2 => {
+                let mut start = base;
+                Box::new(tail.split_word_bounds().filter_map(move |chunk| {
+                    let end = start + chunk.chars().count();
+                    let at = if kind == 1 { start } else { end };
+                    start = end;
+                    chunk.unicode_words().next().map(|_| at)
+                }))
+            }
+            3 | 4 | 8 => Box::new(segment_bounds(tail.split_sentence_bounds()).map(move |(_, end)| base + end)),
+            5 | 6 if !self.lines.is_empty() => {
+                let at = self.lines.partition_point(|line| line.end <= base);
+                Box::new(self.lines[at..].iter().map(move |line| if kind == 5 { line.start } else { line.end }))
+            }
+            5 | 6 | 9 => Box::new(segment_bounds(tail.split_inclusive('\n')).map(move |(_, end)| base + end)),
+            7 => Box::new(segment_bounds(tail.split_word_bounds()).map(move |(_, end)| base + end)),
+            _ => unreachable!(),
+        };
+        #[cfg(test)]
+        let parts = parts.inspect(|_| STEPS.set(STEPS.get() + 1));
+        parts.filter(move |&offset| offset > base && offset < length).chain([length])
+    }
+
+    fn segment(&self, kind: usize, position: usize, direction: i32) -> Option<(usize, usize)> {
+        let split = self.boundaries[kind - 1].get_or_init(|| {
+            Points::new(self.index().len, self.offsets(kind, 0), if kind == 7 { 1_310_720 } else { 65536 })
+        });
+        let resume = |base| self.offsets(kind, base);
+        let at = split.before(position, resume).checked_add_signed(direction as isize)?;
+        Some((split.at(at, resume)?, split.at(at + 1, resume)?))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn slice_bounds(text: &Indexed, range: Option<(usize, usize)>) -> (String, i32, i32) {
@@ -300,16 +326,13 @@ pub(super) fn string_at(text: &Indexed, offset: i32, granularity: u32) -> (Strin
         return (String::new(), -1, -1);
     }
     let offset = offset as usize;
-    let within = |&(start, end): &(usize, usize)| start <= offset && offset < end;
     let range = match granularity {
         0 => (offset < text.index().len).then_some((offset, offset + 1)),
-        1 => {
-            let words = text.words.get_or_init(|| segment_bounds(text.value.split_word_bounds()).collect());
-            words.get(words.partition_point(|&(_, end)| end <= offset)).copied().filter(within)
-        }
-        2 => segment_bounds(text.value.split_sentence_bounds()).find(within),
-        3 => lines(text).find(within),
-        4 => segment_bounds(text.value.split_inclusive('\n')).find(within),
+        1 => text.segment(7, offset, 0),
+        2 => text.segment(8, offset, 0),
+        3 if !text.lines.is_empty() => text.lines.get(text.lines.partition_point(|line| line.end <= offset))
+            .filter(|line| line.start <= offset).map(|line| (line.start, line.end)),
+        3 | 4 => text.segment(9, offset, 0),
         _ => None,
     };
     slice_bounds(text, range)
@@ -327,69 +350,30 @@ pub(super) fn legacy(text: &Indexed, offset: i32, boundary: u32, direction: i32)
             .then(|| (offset as usize, offset as usize + 1))
     } else {
         if boundary > 6 { return (String::new(), -1, -1); }
-        let split = text.boundaries[boundary as usize - 1].get_or_init(|| legacy_points(text, length, boundary));
-        let at = split.partition_point(|&part| part <= offset as usize) as i32 - 1 + direction;
-        let at = at as usize;
-        split
-            .get(at)
-            .zip(split.get(at.saturating_add(1)))
-            .map(|(&start, &end)| (start, end))
+        text.segment(boundary as usize, offset as usize, direction)
     };
     slice_bounds(text, range)
 }
 
-fn legacy_points(text: &Text, length: usize, boundary: u32) -> Vec<usize> {
-        let mut split = vec![0, length];
-        match boundary {
-            1 | 2 => {
-                let mut start = 0;
-                for chunk in text.value.split_word_bounds() {
-                    let end = start + chunk.chars().count();
-                    if chunk.unicode_words().next().is_some() {
-                        split.push(if boundary == 1 { start } else { end });
-                    }
-                    start = end;
-                }
-            }
-            3 | 4 => split.extend(segment_bounds(text.value.split_sentence_bounds()).map(
-                |(start, end)| {
-                    if boundary == 3 {
-                        start
-                    } else {
-                        end
-                    }
-                },
-            )),
-            5 | 6 => split
-                .extend(lines(text).map(|(start, end)| if boundary == 5 { start } else { end })),
-            _ => unreachable!(),
-        }
-        split.sort_unstable();
-        split.dedup();
-        split
-}
-
-pub(super) fn range_bounds(text: &Text, start: i32, end: i32) -> Option<Rect> {
+pub(super) fn range_bounds(text: &Indexed, start: i32, end: i32) -> Option<Rect> {
     if start < 0 || (end != -1 && end < start) {
         return None;
     }
     let start = start as usize;
     let end = if end == -1 {
-        text.value.chars().count()
+        text.index().len
     } else {
         end as usize
     };
+    let first = text.lines.partition_point(|line| line.end <= start);
     if start == end {
-        let line = text
-            .lines
-            .iter()
-            .find(|line| line.start <= start && start < line.end)
+        let line = text.lines.get(first).filter(|line| line.start <= start)
             .or_else(|| text.lines.last().filter(|line| line.end == start))?;
         return Some(line_bounds(line, start, start));
     }
-    text.lines
+    text.lines[first..]
         .iter()
-        .filter(|line| line.start < end && start < line.end)
+        .take_while(|line| line.start < end)
         .map(|line| line_bounds(line, start, end))
         .reduce(|first, last| {
             let x = first.x.min(last.x);

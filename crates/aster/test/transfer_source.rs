@@ -63,9 +63,8 @@ impl Seek for Handle {
 
 #[test]
 fn many_small_sources() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("transfer-many-{}", std::process::id()));
+    let dir = crate::test_dir::TestDir::new("transfer-many");
+    let path = dir.join("input");
     std::fs::write(&path, [7]).unwrap();
     let count = || HANDLES.with(|handles| Arc::strong_count(handles) - 1);
     let window = Arc::<Mutex<ReadWindow>>::default();
@@ -90,9 +89,8 @@ fn many_small_sources() {
 
 #[test]
 fn replaced_source_with_matching_size_and_time_is_rejected() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("transfer-replaced-{}", std::process::id()));
+    let dir = crate::test_dir::TestDir::new("transfer-replaced");
+    let path = dir.join("input");
     let old = path.with_extension("old");
     std::fs::write(&path, [1, 2, 3]).unwrap();
     let modified = path.metadata().unwrap().modified().unwrap();

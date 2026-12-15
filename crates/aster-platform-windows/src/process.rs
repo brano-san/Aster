@@ -46,6 +46,46 @@ pub fn current_directory(pid: u32) -> Option<String> {
     }
 }
 
+pub fn spawn_task(command: &mut std::process::Command) -> std::io::Result<aster_platform::child_pipe::Task> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
+    use windows::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+    let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0) };
+    let mut child = command.creation_flags((CREATE_NO_WINDOW | CREATE_SUSPENDED).0).spawn()?;
+    let assigned = unsafe { AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle())) };
+    if let Err(error) = assigned.map_err(std::io::Error::from).and_then(|_| resume_child(child.id())) {
+        let _ = child.kill();
+        child.wait()?;
+        return Err(error);
+    }
+    let stop_tree = Box::new(move || unsafe { let _ = TerminateJobObject(HANDLE(job.as_raw_handle()), 1); });
+    Ok(aster_platform::child_pipe::Task { child, stop_tree })
+}
+
+fn resume_child(pid: u32) -> std::io::Result<()> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, THREADENTRY32, TH32CS_SNAPTHREAD};
+    use windows::Win32::System::Threading::{GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME};
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
+        let _owned = OwnedHandle::from_raw_handle(snapshot.0);
+        let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        Thread32First(snapshot, &mut entry)?;
+        loop {
+            if entry.th32OwnerProcessID == pid {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, entry.th32ThreadID)?;
+                let _thread = OwnedHandle::from_raw_handle(thread.0);
+                if GetProcessIdOfThread(thread) != pid { return Err(std::io::ErrorKind::NotFound.into()); }
+                if ResumeThread(thread) == u32::MAX { return Err(std::io::Error::last_os_error()); }
+                return Ok(());
+            }
+            Thread32Next(snapshot, &mut entry)?;
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../test/process.rs"]
 mod tests;

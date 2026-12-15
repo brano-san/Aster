@@ -90,6 +90,8 @@ impl HubQueue {
 pub(crate) struct FrameSync {
     pub waitable: Cell<HANDLE>,
     pub waited: Cell<bool>,
+    pub skipped: Cell<bool>,
+    defer: Cell<Option<std::time::Instant>>,
     pub exposed: Cell<bool>,
     pub composition: RefCell<Option<crate::d3d::Composition>>,
     occluded: RefCell<Option<IDXGISwapChain2>>,
@@ -97,6 +99,14 @@ pub(crate) struct FrameSync {
 }
 
 impl FrameSync {
+    fn after_frame(&self, repeat: bool, now: std::time::Instant) {
+        self.defer.set((repeat && self.skipped.replace(false)).then(|| now + std::time::Duration::from_millis(16)));
+    }
+
+    fn pending(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.defer.get().filter(|deadline| *deadline > now && !self.exposed.get())
+    }
+
     pub(crate) fn wait_for_visibility(&self, hwnd: HWND, swap: &IDXGISwapChain2) {
         if self.hidden.get() || unsafe { IsIconic(hwnd).as_bool() } { return; }
         if unsafe { SetTimer(Some(hwnd), OCCLUSION_TIMER, 200, None) } != 0 { *self.occluded.borrow_mut() = Some(swap.clone()); }
@@ -539,6 +549,7 @@ impl Window for Win32Window {
     }
 
     fn request_redraw(&self) {
+        self.sync.defer.set(None);
         self.redraw.set(true);
     }
 
@@ -875,7 +886,9 @@ impl<H: WindowHandler<Win32>> Node<H> {
         match sh.handler.try_borrow_mut() {
             Ok(mut h) if self.ready.get() => {
                 self.window.redraw.set(false);
+                self.window.sync.skipped.set(false);
                 h.redraw(&self.window);
+                self.window.sync.after_frame(self.window.redraw.get(), std::time::Instant::now());
             }
             _ => self.window.redraw.set(true),
         }
@@ -1293,17 +1306,26 @@ unsafe fn update_size(w: &Win32Window) -> bool {
     changed
 }
 
-unsafe fn pump(msg: &mut MSG) -> bool {
+fn pump_pass(hub: HWND, mut message: impl FnMut(bool) -> Option<MSG>, mut dispatch: impl FnMut(&MSG)) -> bool {
     for index in 0..32 {
-        if !(index == 0 && PeekMessageW(msg, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool()
-            || PeekMessageW(msg, None, 0, 0, PM_REMOVE).as_bool()) { break; }
+        let Some(msg) = message(index == 0) else { break };
         if msg.message == WM_QUIT {
             return false;
         }
-        let _ = TranslateMessage(msg);
-        DispatchMessageW(msg);
+        if msg.hwnd == hub && msg.message == WM_HUB_EVENT { break; }
+        dispatch(&msg);
     }
     true
+}
+
+unsafe fn pump(msg: &mut MSG, hub: HWND) -> bool {
+    pump_pass(hub, |timer| {
+        (timer && PeekMessageW(msg, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool()
+            || PeekMessageW(msg, None, 0, 0, PM_REMOVE).as_bool()).then_some(*msg)
+    }, |msg| {
+        let _ = TranslateMessage(msg);
+        DispatchMessageW(msg);
+    })
 }
 
 fn wait_timeout(limit: u32, deadline: Option<std::time::Instant>, now: std::time::Instant) -> u32 {
@@ -1322,18 +1344,30 @@ fn wait_set(handles: &[HANDLE]) -> (&[HANDLE], u32) {
 
 #[derive(Default)]
 struct FrameWait {
+    deferred: Option<std::time::Instant>,
     dirty: Vec<usize>,
     paced: Vec<usize>,
     handles: Vec<HANDLE>,
 }
 
 impl FrameWait {
+    fn active(&self) -> (&[HANDLE], u32) {
+        let (handles, limit) = wait_set(&self.handles);
+        (handles, if self.dirty.len() > self.paced.len() { 0 } else { limit })
+    }
+
     fn prepare<H>(&mut self, nodes: &[Rc<Node<H>>], wake: HANDLE) {
+        let now = std::time::Instant::now();
+        self.deferred = None;
         self.dirty.clear();
         self.paced.clear();
         self.handles.clear();
         for (index, node) in nodes.iter().enumerate() {
             if !node.window.redraw.get() { continue; }
+            if let Some(at) = node.window.sync.pending(now) {
+                self.deferred = Some(self.deferred.map_or(at, |old| old.min(at)));
+                continue;
+            }
             self.dirty.push(index);
             let handle = node.window.sync.waitable.get();
             if handle.is_invalid() || node.window.sync.waited.get() { continue; }
@@ -1348,13 +1382,14 @@ unsafe fn message_loop<H: WindowHandler<Win32>>(sh: &Shared<H>) -> Result<(), Pl
     let mut msg = MSG::default();
     let mut frames = FrameWait::default();
     loop {
-        if !pump(&mut msg) && sh.nodes().is_empty() {
+        if !pump(&mut msg, sh.hub) && sh.nodes().is_empty() {
             return Ok(());
         }
         drain_hub(sh);
         let deadline = sh.handler.borrow_mut().before_wait(std::time::Instant::now());
         let nodes = sh.nodes();
         frames.prepare(&nodes, sh.wake.handle());
+        let deadline = deadline.into_iter().chain(frames.deferred).min();
         if frames.dirty.is_empty() {
             let result = MsgWaitForMultipleObjectsEx(Some(&[sh.wake.handle()]), wait_timeout(u32::MAX, deadline, std::time::Instant::now()), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if result == WAIT_FAILED { return Err(err(windows::core::Error::from_thread())); }
@@ -1365,7 +1400,7 @@ unsafe fn message_loop<H: WindowHandler<Win32>>(sh: &Shared<H>) -> Result<(), Pl
             continue;
         }
         if !frames.paced.is_empty() {
-            let (active, timeout) = wait_set(&frames.handles);
+            let (active, timeout) = frames.active();
             let r = MsgWaitForMultipleObjectsEx(Some(active), wait_timeout(timeout, deadline, std::time::Instant::now()), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if r == WAIT_FAILED { return Err(err(windows::core::Error::from_thread())); }
             let k = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;

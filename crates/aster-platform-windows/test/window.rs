@@ -286,3 +286,51 @@ fn clipboard_roundtrip_size() {
     }
     assert!(clipboard_size(true, (128 << 20) + 8192).is_err());
 }
+
+#[test]
+fn retained_frame_permit_never_waits_for_another_window() {
+    let frames = FrameWait {
+        dirty: vec![0,1], paced: vec![1], handles: vec![HANDLE(1 as _),HANDLE(2 as _)], ..Default::default()
+    };
+    assert_eq!(frames.active().1, 0);
+}
+
+#[test]
+fn skipped_animation_waits_one_tick_until_input_or_exposure() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let sync = FrameSync::default();
+    sync.skipped.set(true);
+    sync.after_frame(true, now);
+    assert_eq!((0..16).filter(|ms| sync.pending(now + Duration::from_millis(*ms)).is_none()).count(), 0);
+    assert!(sync.pending(now + Duration::from_millis(16)).is_none());
+    sync.exposed.set(true);
+    assert!(sync.pending(now).is_none());
+    sync.exposed.set(false);
+    sync.after_frame(true, now);
+    assert!(sync.pending(now).is_none());
+}
+
+#[test]
+fn hub_burst_yields_after_one_batch_with_timer_and_frame_pending() {
+    let delivery = crate::hub_queue::Delivery::default();
+    let pending = Cell::new(false);
+    let signal = || { pending.set(true); true };
+    for _ in 0..1056 { delivery.post(signal, || panic!()); }
+    let seen = Cell::new(0);
+    let timer = Cell::new(true);
+    let drain = || delivery.drain(|| seen.set(seen.get()+1), || { signal(); });
+    let mut frames = 0;
+    while pending.get() {
+        let before = seen.get();
+        assert!(pump_pass(HWND::default(), |priority| {
+            if priority && timer.replace(false) { return Some(MSG { message: WM_TIMER, ..Default::default() }); }
+            pending.replace(false).then_some(MSG { message: WM_HUB_EVENT, ..Default::default() })
+        }, |msg| if msg.message == WM_HUB_EVENT { drain(); }));
+        drain();
+        frames += 1;
+        assert!(!timer.get());
+        assert_eq!(seen.get() - before, 32);
+    }
+    assert_eq!((seen.get(),frames), (1056,33));
+}

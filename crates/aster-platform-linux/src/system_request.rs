@@ -21,10 +21,11 @@ fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn wait(pipe: &impl AsRawFd, events: i16, deadline: Instant) -> io::Result<()> {
+fn wait(pipe: &impl AsRawFd, events: i16, deadline: Instant, active: &dyn Fn() -> bool) -> io::Result<()> {
     let mut fd = libc::pollfd { fd: pipe.as_raw_fd(), events, revents: 0 };
     loop {
-        let millis = remaining(deadline)?.as_millis().clamp(1, i32::MAX as u128) as i32;
+        if !active() { return Err(io::ErrorKind::Interrupted.into()); }
+        let millis = remaining(deadline)?.as_millis().clamp(1, 100) as i32;
         let result = unsafe { libc::poll(&mut fd, 1, millis) };
         if result > 0 { return Ok(()); }
         if result < 0 {
@@ -34,12 +35,12 @@ fn wait(pipe: &impl AsRawFd, events: i16, deadline: Instant) -> io::Result<()> {
     }
 }
 
-fn communicate(child: &mut Child, input: Option<&[u8]>, deadline: Instant) -> io::Result<Vec<u8>> {
+fn communicate(child: &mut Child, input: Option<&[u8]>, deadline: Instant, limit: usize, active: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
     if let Some(mut bytes) = input {
         let mut writer = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
         nonblocking(&writer)?;
         while !bytes.is_empty() {
-            wait(&writer, libc::POLLOUT, deadline)?;
+            wait(&writer, libc::POLLOUT, deadline, active)?;
             match writer.write(bytes) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => bytes = &bytes[n..],
@@ -53,10 +54,10 @@ fn communicate(child: &mut Child, input: Option<&[u8]>, deadline: Instant) -> io
         nonblocking(&reader)?;
         let mut buf = [0; 8192];
         loop {
-            wait(&reader, libc::POLLIN, deadline)?;
+            wait(&reader, libc::POLLIN, deadline, active)?;
             match reader.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) if output.len() + n <= MAX_OUTPUT => output.extend_from_slice(&buf[..n]),
+                Ok(n) if output.len() + n <= limit => output.extend_from_slice(&buf[..n]),
                 Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
                 Err(e) => return Err(e),
@@ -64,6 +65,7 @@ fn communicate(child: &mut Child, input: Option<&[u8]>, deadline: Instant) -> io
         }
     }
     loop {
+        if !active() { return Err(io::ErrorKind::Interrupted.into()); }
         if let Some(status) = child.try_wait()? {
             return if status.success() { Ok(output) } else { Err(io::Error::other("system request failed")) };
         }
@@ -72,7 +74,11 @@ fn communicate(child: &mut Child, input: Option<&[u8]>, deadline: Instant) -> io
 }
 
 pub fn finish(child: &mut Child, input: Option<&[u8]>, timeout: Duration) -> io::Result<Vec<u8>> {
-    let result = communicate(child, input, Instant::now() + timeout);
+    finish_while(child, input, timeout, MAX_OUTPUT, &|| true)
+}
+
+pub fn finish_while(child: &mut Child, input: Option<&[u8]>, timeout: Duration, limit: usize, active: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
+    let result = communicate(child, input, Instant::now() + timeout, limit, active);
     if result.is_err() {
         let _ = child.kill();
         child.wait()?;

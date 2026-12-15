@@ -90,7 +90,7 @@ fn late_defaults_and_fallback_invalidate_missing_glyphs() {
     assert_eq!(text.ui[0], text.icons);
     assert!(text.chars.is_empty());
     let face = Face::open(fonts::SANS, 0, false, false, None, &[]);
-    assert!(text.apply_ready(worker::Ready::Fallback(0, vec![face])));
+    assert!(text.apply_ready(worker::Ready::Fallback(0, 'A', vec![face], true)));
     assert_ne!(text.face_for(text.icons, None, 'A', false), text.icons);
 }
 

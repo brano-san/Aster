@@ -60,6 +60,7 @@ fn check_deadline(elapsed: Duration) -> Result<(), PlatformError> {
 struct Callback {
     events: std::sync::mpsc::Sender<(u32, u32)>,
     _storage: Vec<u8>,
+    _payload: Vec<u8>,
 }
 
 unsafe extern "system" fn download_status(_: *mut c_void, context: usize, event: u32, info: *mut c_void, len: u32) {
@@ -78,11 +79,17 @@ unsafe extern "system" fn download_status(_: *mut c_void, context: usize, event:
 struct Pending {
     events: std::sync::mpsc::Receiver<(u32, u32)>,
     buffer: *mut u8,
+    payload: *const u8,
     context: usize,
 }
 
 impl Pending {
     fn start(request: &Handle) -> Result<Self, PlatformError> {
+        Self::with_body(request, Vec::new())
+    }
+
+    fn with_body(request: &Handle, body: Vec<u8>) -> Result<Self, PlatformError> {
+        let payload = body.as_ptr();
         let (events, rx) = std::sync::mpsc::channel();
         let mut storage = vec![0; CHUNK];
         let buffer = storage.as_mut_ptr();
@@ -90,14 +97,14 @@ impl Pending {
             WINHTTP_CALLBACK_STATUS_READ_COMPLETE | WINHTTP_CALLBACK_STATUS_REQUEST_ERROR | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
         let old = unsafe { WinHttpSetStatusCallback(request.0, Some(download_status), flags, 0) };
         if old.is_some_and(|callback| callback as usize == usize::MAX) { return Err(last("request callback")); }
-        let pointer = Box::into_raw(Box::new(Callback { events, _storage: storage }));
+        let pointer = Box::into_raw(Box::new(Callback { events, _storage: storage, _payload: body }));
         let value = pointer as usize;
         if let Err(error) = unsafe { WinHttpSetOption(Some(request.0), WINHTTP_OPTION_CONTEXT_VALUE, Some(&value.to_ne_bytes())) } {
             unsafe { drop(Box::from_raw(pointer)); }
             return Err(context("request context")(error));
         }
         let context = value;
-        Ok(Self { events: rx, buffer, context })
+        Ok(Self { events: rx, buffer, payload, context })
     }
 
     fn wait(&self, expected: u32, transfer: &mut aster_platform::http::Download<'_>, started: std::time::Instant) -> Result<u32, PlatformError> {
@@ -137,11 +144,11 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
     }
 }
 
-pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<aster_platform::http::Response, PlatformError> {
+pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8], active: &dyn Fn() -> bool) -> Result<aster_platform::http::Response, PlatformError> {
     use aster_platform::http::{validate, MAX_RESPONSE};
     let ep = validate(method, url, headers, body)?;
     let agent = HSTRING::from(format!("Aster/{}", env!("CARGO_PKG_VERSION")));
-    let session = Handle::new(unsafe { WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0) }, "WinHttpOpen")?;
+    let session = Handle::new(unsafe { WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), WINHTTP_FLAG_ASYNC) }, "WinHttpOpen")?;
     unsafe { WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS) }.map_err(context("WinHttpSetTimeouts"))?;
     let conn = Handle::new(unsafe { WinHttpConnect(session.0, &HSTRING::from(ep.host), ep.port, 0) }, ep.host)?;
     let req = Handle::new(unsafe { WinHttpOpenRequest(conn.0, &HSTRING::from(method), &HSTRING::from(ep.resource), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) }, ep.host)?;
@@ -150,8 +157,15 @@ pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)]
     let mut fields = String::new();
     for (name, value) in headers { fields.push_str(&format!("{name}: {value}\r\n")); }
     let fields = fields.encode_utf16().collect::<Vec<_>>();
-    unsafe { WinHttpSendRequest(req.0, Some(&fields), (!body.is_empty()).then_some(body.as_ptr().cast()), body.len() as u32, body.len() as u32, 0) }.map_err(context(ep.host))?;
+    let pending = Pending::with_body(&req, body.to_owned())?;
+    let started = std::time::Instant::now();
+    let mut sink = std::io::sink();
+    let mut progress = |_, _| active();
+    let mut control = aster_platform::http::Download::begin(&mut sink, &mut progress, None)?;
+    unsafe { WinHttpSendRequest(req.0, Some(&fields), (!body.is_empty()).then_some(pending.payload.cast()), body.len() as u32, body.len() as u32, pending.context) }.map_err(context(ep.host))?;
+    pending.wait(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, &mut control, started)?;
     unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }.map_err(context(ep.host))?;
+    pending.wait(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, &mut control, started)?;
     let status = query_number(&req, WINHTTP_QUERY_STATUS_CODE).ok_or_else(|| PlatformError::new(-1, "Missing HTTP status"))? as u16;
     let mut raw = vec![0u16; 32768];
     let mut size = (raw.len() * 2) as u32;
@@ -159,13 +173,13 @@ pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)]
     let raw = String::from_utf16_lossy(&raw[..size as usize / 2]);
     let received = raw.lines().skip(1).filter_map(|line| line.split_once(':')).map(|(k,v)| (k.trim().into(), v.trim().into())).collect();
     let mut data = Vec::new();
-    let mut chunk = vec![0u8; CHUNK];
     loop {
-        let mut read = 0;
-        unsafe { WinHttpReadData(req.0, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut read) }.map_err(context(ep.host))?;
+        control.checkpoint(None)?;
+        unsafe { WinHttpReadData(req.0, pending.buffer.cast(), CHUNK as u32, std::ptr::null_mut()) }.map_err(context(ep.host))?;
+        let read = pending.wait(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, &mut control, started)? as usize;
         if read == 0 { break; }
-        if data.len() + read as usize > MAX_RESPONSE { return Err(PlatformError::new(-1, "HTTPS response too large")); }
-        data.extend_from_slice(&chunk[..read as usize]);
+        if read > CHUNK || data.len() + read > MAX_RESPONSE { return Err(PlatformError::new(-1, "HTTPS response too large")); }
+        data.extend_from_slice(unsafe { std::slice::from_raw_parts(pending.buffer, read) });
     }
     Ok((status, received, data))
 }

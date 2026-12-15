@@ -93,3 +93,40 @@ fn command_probe_queries_all_children_in_a_single_snapshot() {
     assert!(!busy);
     assert_eq!(SNAPSHOTS.get(), 1);
 }
+
+#[test]
+fn command_tree_fixture() {
+    match std::env::var("ASTER_TEST_COMMAND_TREE").as_deref() {
+        Ok("parent") => {
+            let mut child = tree_fixture("leaf").spawn().unwrap();
+            let _ = child.wait();
+        }
+        Ok("leaf") => {
+            println!("leaf={}", std::process::id());
+            let _ = std::io::stdin().read_exact(&mut [0]);
+        }
+        _ => {}
+    }
+}
+
+fn tree_fixture(stage: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "process::tests::command_tree_fixture", "--nocapture"]).env("ASTER_TEST_COMMAND_TREE", stage);
+    command
+}
+
+#[test]
+fn cancel_command_reaps_immediate_descendant() {
+    use std::io::BufRead;
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    let mut task = spawn_task(tree_fixture("parent").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())).unwrap();
+    let mut lines = std::io::BufReader::new(task.child.stdout.take().unwrap()).lines();
+    let pid = lines.find_map(|line| line.unwrap().split_once("leaf=")?.1.parse().ok()).unwrap();
+    let leaf = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.unwrap();
+    (task.stop_tree)();
+    task.child.wait().unwrap();
+    let stopped = unsafe { WaitForSingleObject(leaf, 5000) };
+    unsafe { CloseHandle(leaf) }.unwrap();
+    assert_eq!(stopped, WAIT_OBJECT_0);
+}

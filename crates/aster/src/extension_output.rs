@@ -11,6 +11,8 @@ const BATCH: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
 pub struct Signal {
+    pane: u64,
+    updates: crossbeam_channel::Sender<u64>,
     changed: Arc<AtomicBool>,
     tail: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
@@ -21,11 +23,15 @@ impl Signal {
     pub fn tail(&self, pending: bool) { self.tail.store(pending, Ordering::Release); }
 
     pub fn notify(&self) {
-        if !self.changed.swap(true, Ordering::Release) && !self.pending.swap(true, Ordering::AcqRel) { let _ = self.wake.try_send(()); }
+        if self.changed.swap(true, Ordering::Release) { return; }
+        if self.updates.send(self.pane).is_ok() && !self.pending.swap(true, Ordering::AcqRel) { let _ = self.wake.try_send(()); }
     }
 }
 
 pub struct Schedule {
+    updates: crossbeam_channel::Sender<u64>,
+    changed: crossbeam_channel::Receiver<u64>,
+    continuation: Option<Instant>,
     pending: Arc<AtomicBool>,
     wake: crossbeam_channel::Sender<()>,
     pub events: crossbeam_channel::Receiver<()>,
@@ -39,7 +45,8 @@ pub struct Schedule {
 impl Schedule {
     pub fn new() -> Self {
         let (wake, events) = crossbeam_channel::bounded(1);
-        Self { pending: Arc::default(), wake, events, signals: BTreeMap::new(), batch: None, deadlines: BTreeMap::new(), ready: BTreeSet::new(), active: false }
+        let (updates, changed) = crossbeam_channel::unbounded();
+        Self { updates, changed, continuation: None, pending: Arc::default(), wake, events, signals: BTreeMap::new(), batch: None, deadlines: BTreeMap::new(), ready: BTreeSet::new(), active: false }
     }
 
     pub fn enable(&mut self, sources: &Sources, active: bool) {
@@ -48,7 +55,9 @@ impl Schedule {
         for (&pane, source) in sources { self.watch(pane, source); }
         if !active {
             self.batch = None;
+            self.continuation = None;
             self.pending = Arc::default();
+            (self.updates,self.changed) = crossbeam_channel::unbounded();
         }
     }
 
@@ -57,7 +66,7 @@ impl Schedule {
         self.deadlines.remove(&pane);
         if let Some(ring) = source.upgrade() {
             let signal = self.active.then(|| {
-                let signal = Signal { pending: self.pending.clone(), wake: self.wake.clone(), changed: Arc::default(), tail: Arc::default() };
+                let signal = Signal { pane, updates: self.updates.clone(), pending: self.pending.clone(), wake: self.wake.clone(), changed: Arc::default(), tail: Arc::default() };
                 self.signals.insert(pane, signal.clone());
                 signal.notify();
                 signal
@@ -81,11 +90,12 @@ impl Schedule {
     }
 
     pub fn next(&self) -> Option<Instant> {
-        self.batch.into_iter().chain(self.deadlines.values().copied()).min()
+        self.batch.into_iter().chain(self.continuation).chain(self.deadlines.values().copied()).min()
     }
 
     pub fn prepare(&mut self, sources: &Sources, now: Instant) {
         self.ready.clear();
+        self.continuation = None;
         self.deadlines.retain(|pane, due| {
             if !sources.contains_key(pane) { return false; }
             if *due > now { return true; }
@@ -95,19 +105,24 @@ impl Schedule {
         if self.batch.is_some_and(|due| due <= now) {
             self.batch = None;
             self.pending.swap(false, Ordering::AcqRel);
-            self.signals.retain(|pane, signal| {
-                if !sources.contains_key(pane) { return false; }
-                if signal.changed.swap(false, Ordering::Acquire) {
-                    self.deadlines.remove(pane);
-                    self.ready.insert(*pane);
+            for pane in self.changed.try_iter() {
+                let Some(signal) = self.signals.get(&pane) else { continue };
+                if !signal.changed.swap(false, Ordering::Acquire) { continue; }
+                self.deadlines.remove(&pane);
+                self.ready.insert(pane);
+                if signal.tail.load(Ordering::Acquire) {
+                    if let Some(ring) = sources.get(&pane).and_then(|source| source.upgrade()) {
+                        if let Some(at) = ring.lock().unwrap().publish_at() { schedule(&mut self.deadlines, pane, at); }
+                    }
                 }
-                true
-            });
+            }
         }
     }
 }
 
 fn schedule(due: &mut BTreeMap<u64, Instant>, pane: u64, at: Instant) {
+    #[cfg(test)]
+    tests::DUE.set(tests::DUE.get()+1);
     due.entry(pane).and_modify(|t| *t = (*t).min(at)).or_insert(at);
 }
 
@@ -196,6 +211,7 @@ impl PendingLine {
 
 #[derive(Default)]
 pub struct Stream {
+    queued: BTreeSet<u64>,
     positions: BTreeMap<u64, (u64, u64)>,
     sent: VecDeque<(Instant, usize)>,
     last: u64,
@@ -209,6 +225,7 @@ impl Stream {
     }
 
     pub fn watch(&mut self, pane: u64, position: Option<u64>) {
+        self.queued.remove(&pane);
         self.pending.remove(&pane);
         if let Some(position) = position { self.positions.insert(pane, (position, 0)); } else { self.positions.remove(&pane); }
     }
@@ -228,21 +245,18 @@ impl Stream {
 
     pub fn dispatch(&mut self, sources: &Sources, work: &mut Schedule, patterns: Option<&Patterns>, now: Instant, mut send: impl FnMut(u64, &str, u64) -> bool) {
         self.sent.retain(|(time, _)| now.duration_since(*time) < Duration::from_secs(1));
-        self.positions.retain(|id, _| sources.contains_key(id));
-        self.pending.retain(|id, _| sources.contains_key(id));
+        self.queued.extend(work.ready.iter().copied());
         let mut budget = LIMIT - self.sent.iter().map(|(_, n)| n).sum::<usize>();
         let capacity = self.sent.len() < 20;
-        let mut delivered = false;
-        let pivot = self.last;
         use std::ops::Bound::{Excluded, Unbounded};
-        for &pane in work.ready.range((Excluded(pivot), Unbounded)).chain(work.ready.range(..=pivot)) {
-            if delivered && budget != 0 && work.signals.get(&pane).is_some_and(|s| !s.tail.load(Ordering::Acquire)) {
-                let retry = now + BATCH;
-                let at = self.pending.get(&pane).and_then(|line| line.due).filter(|&at| at > now).unwrap_or(retry);
-                schedule(&mut work.deadlines, pane, at.min(retry));
+        while let Some(pane) = self.queued.range((Excluded(self.last), Unbounded)).next().or_else(|| self.queued.first()).copied() {
+            self.queued.remove(&pane);
+            #[cfg(test)]
+            tests::VISITS.set(tests::VISITS.get()+1);
+            let Some(source) = sources.get(&pane).and_then(|weak| weak.upgrade()) else {
+                self.watch(pane, None);
                 continue;
-            }
-            let Some(source) = sources.get(&pane).and_then(|weak| weak.upgrade()) else { continue };
+            };
             #[cfg(test)]
             tests::LOCKS.with(|n| n.set(n.get() + 1));
             let mut ring = source.lock().unwrap();
@@ -266,10 +280,6 @@ impl Stream {
             let due = self.pending.get(&pane).and_then(|line| line.due);
             if end == *cursor && *lost == 0 && due.is_none_or(|at| now < at) {
                 if let Some(at) = due { schedule(&mut work.deadlines, pane, at); }
-                continue;
-            }
-            if delivered {
-                schedule(&mut work.deadlines, pane, now + BATCH);
                 continue;
             }
             let (bytes, skipped) = ring.since(*cursor, budget);
@@ -305,8 +315,11 @@ impl Stream {
                 *lost += size as u64;
                 schedule(&mut work.deadlines, pane, now + BATCH);
             }
-            delivered = true;
             self.last = pane;
+            if budget != 0 { break; }
+        }
+        if !self.queued.is_empty() {
+            work.continuation = Some(now + BATCH);
         }
     }
 }

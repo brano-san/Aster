@@ -277,14 +277,8 @@ fn serve<P: Platform>(endpoint: &str) -> io::Result<()> {
         let handover = upgrade.is_some() && clients.load(Ordering::Acquire) == 0;
         #[cfg(not(target_os = "linux"))]
         let handover = false;
-        let accepted = match listener.accept(idle.accept_timeout(Instant::now(), handover)) {
-            Ok(accepted) => { retry.reset(); accepted }
-            Err(error) => {
-                let kind = error.kind();
-                if retry.wait(error, std::thread::sleep)? { tracing::warn!("terminal host accept deferred: {kind}"); }
-                continue;
-            }
-        };
+        let accepted = retry.poll(|| listener.accept(idle.accept_timeout(Instant::now(), handover)),
+            std::thread::sleep, |kind| tracing::warn!("terminal host accept deferred: {kind}"))?;
         if let Some(connection) = accepted {
             idle.0 = None;
             let host = host.clone();

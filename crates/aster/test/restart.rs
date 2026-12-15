@@ -44,7 +44,7 @@ fn restart_rechecks_layout_after_save() {
     let layout = |name: &str, pane| {
         let mut saved = window();
         saved.tabs[0].title = Some(name.into());
-        Layout(vec![(1, HashSet::from([pane]), saved)])
+        Layout(vec![(1, HashSet::from([pane]), saved)], true)
     };
     let first = revision.begin(layout("old", 1));
     assert_eq!(revision.confirm(first, || layout("new", 1)), Some(false));
@@ -54,4 +54,40 @@ fn restart_rechecks_layout_after_save() {
     let third = revision.begin(layout("new", 2));
     assert_eq!(revision.confirm(third, || layout("new", 2)), Some(true));
     assert_eq!(revision.confirm(third, || panic!()), None);
+    assert_eq!(revision.take_confirmed(1), HashSet::from([2]));
+    let fourth = revision.begin(layout("new", 2));
+    assert_eq!(revision.confirm(fourth, || { let mut changed = layout("new", 2); changed.1 = false; changed }), Some(false));
+}
+
+#[test]
+fn tray_restart_after_failed_restore_keeps_both_windows() {
+    for success in [true, false] {
+        let initial = FinalSave::capture(None, || SessionState { windows: vec![window(), window()], ..Default::default() });
+        let mut writes = Vec::new();
+        let _ = initial.commit(|state| {
+            if !success { return Err(io::Error::other("write")); }
+            writes.push(state.windows.len());
+            Ok(())
+        });
+        let retry = FinalSave::for_restart(Some(&initial), false, true, || SessionState { windows: vec![window()], ..Default::default() }).unwrap();
+        retry.commit(|state| { writes.push(state.windows.len()); Ok(()) }).unwrap();
+        assert_eq!(writes, [2]);
+        assert!(FinalSave::for_restart(None, false, false, || panic!()).is_none());
+        assert!(FinalSave::for_restart(None, false, true, SessionState::default).is_some());
+    }
+}
+
+#[test]
+fn restart_detects_closed_history_without_layout_change() {
+    let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "a", &[])], true, None, Arc::new(|| {}));
+    let mut config = app.config().clone();
+    config.terminal.remember_closed_tabs = true;
+    app.set_config(config);
+    app.open_default_tab();
+    let mut revision = Revision::default();
+    let key = |app: &App| Layout(vec![(1, app.restart_panes(), checkpoint(app, true))], true);
+    let first = revision.begin(key(&app));
+    app.open_default_tab();
+    app.run(aster_core::keymap::Action::CloseTab);
+    assert_eq!(revision.confirm(first, || key(&app)), Some(false));
 }

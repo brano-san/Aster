@@ -175,7 +175,10 @@ struct PipeReader(PipeIo, Arc<AtomicBool>);
 
 impl Read for PipeReader {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let ms = if self.1.load(Ordering::Relaxed) { INFINITE } else { self.0.timeout_ms };
+        let ms = if self.1.load(Ordering::Relaxed) {
+            aster_platform::host::persistent::body_timeout(std::time::Instant::now())?
+                .map_or(INFINITE, |left| left.as_millis().max(1) as u32)
+        } else { self.0.timeout_ms };
         self.0.read_timed(ms, bytes)
     }
 }
@@ -255,7 +258,7 @@ struct PipeListener {
     name: HSTRING,
     security: Security,
     pending: Pending,
-    completion_error: Option<io::Error>,
+    completion: aster_platform::accept::Completion,
 }
 
 pub(super) fn pipe_client(pipe: HANDLE) -> io::Result<OwnedHandle> {
@@ -272,18 +275,9 @@ fn same_owner(peer: HANDLE) -> io::Result<bool> {
 
 impl Listener for PipeListener {
     fn accept(&mut self, timeout: Duration) -> io::Result<Option<Connection>> {
-        let ready = self.completion_error.take().map_or_else(|| self.pending.ready(timeout), Err);
-        if matches!(ready, Ok(false)) { return Ok(None); }
-        let next = match Pending::new(&self.name, &self.security, false) {
-            Ok(next) => next,
-            Err(error) => {
-                self.completion_error = ready.err();
-                return Err(error);
-            }
-        };
-        let mut accepted = std::mem::replace(&mut self.pending, next);
-        match ready {
-            Ok(_) => {
+        match self.completion.replace(&mut self.pending, |pending| pending.ready(timeout), || Pending::new(&self.name, &self.security, false)) {
+            Ok(None) => Ok(None),
+            Ok(Some(mut accepted)) => {
                 let pipe = accepted.pipe.take().unwrap();
                 if !pipe_client(raw(&pipe)).and_then(|client| same_owner(raw(&client))).unwrap_or(false) {
                     return Ok(None);
@@ -301,7 +295,7 @@ pub fn listen(name: &str) -> io::Result<Box<dyn Listener>> {
     let name = HSTRING::from(name);
     let security = Security::current_user()?;
     let pending = Pending::new(&name, &security, true)?;
-    Ok(Box::new(PipeListener { name, security, pending, completion_error: None }))
+    Ok(Box::new(PipeListener { name, security, pending, completion: Default::default() }))
 }
 
 pub fn connect(name: &str) -> io::Result<Connection> {

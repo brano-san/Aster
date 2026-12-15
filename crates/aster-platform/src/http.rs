@@ -84,8 +84,6 @@ impl<'a> Download<'a> {
         }
     }
 
-    pub fn received(&self) -> u64 { self.received }
-
     pub fn chunk(&mut self, bytes: &[u8], total: Option<u64>) -> Result<(), PlatformError> {
         let next = self.received.checked_add(bytes.len() as u64).ok_or_else(|| PlatformError::new(-1, "invalid download size"))?;
         self.check(next, total)?;

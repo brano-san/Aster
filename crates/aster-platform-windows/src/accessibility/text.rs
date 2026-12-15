@@ -98,13 +98,13 @@ impl ITextProvider2_Impl for Provider_Impl {
     }
 }
 
-use aster_platform::text_index::Index;
+use aster_platform::text_index::{Index, Points};
 
 pub(super) struct Document {
     id: NodeId,
     tree: Arc<Tree>,
     index: std::sync::OnceLock<Index>,
-    units: [std::sync::OnceLock<Arc<Vec<usize>>>; 4],
+    units: [std::sync::OnceLock<Points>; 4],
 }
 
 impl Document {
@@ -191,7 +191,7 @@ impl Document {
         nearest
     }
 
-    pub(super) fn boundaries(&self, unit: TextUnit) -> Result<Boundaries> {
+    pub(super) fn boundaries(&self, unit: TextUnit) -> Result<Boundaries<'_>> {
         let text = self.text();
         let slot = match unit {
             TextUnit_Character => return Ok(Boundaries::Characters(self.len())),
@@ -201,44 +201,32 @@ impl Document {
             TextUnit_Page | TextUnit_Document => 3,
             _ => return Err(E_INVALIDARG.into()),
         };
-        Ok(Boundaries::Offsets(self.units[slot].get_or_init(|| Arc::new(self.offsets(unit))).clone()))
+        let points = self.units[slot].get_or_init(|| Points::new(self.len(), self.offsets(unit, 0), if slot == 0 { 1_310_720 } else { 65536 }));
+        Ok(Boundaries::Offsets(points, self, unit))
     }
 
-    fn offsets(&self, unit: TextUnit) -> Vec<usize> {
+    fn offsets(&self, unit: TextUnit, base: usize) -> impl Iterator<Item = usize> + '_ {
         let text = self.text();
-        let mut offsets = match unit {
+        let length = self.len();
+        let tail = &text.value[self.index().byte(&text.value, base)..];
+        let offsets: Box<dyn Iterator<Item = usize> + '_> = match unit {
             TextUnit_Format | TextUnit_Word => {
                 let mut previous = ' ';
-                text.value
-                    .chars()
-                    .enumerate()
-                    .filter_map(|(index, ch)| {
-                        let boundary = !ch.is_whitespace()
-                            && (previous.is_whitespace()
-                                || ch.is_alphanumeric() != previous.is_alphanumeric());
-                        previous = ch;
-                        boundary.then_some(index)
-                    })
-                    .collect()
+                Box::new(tail.chars().enumerate().filter_map(move |(index, ch)| {
+                    let boundary = !ch.is_whitespace()
+                        && (previous.is_whitespace() || ch.is_alphanumeric() != previous.is_alphanumeric());
+                    previous = ch;
+                    boundary.then_some(base + index)
+                }))
             }
-            TextUnit_Line if !text.lines.is_empty() => text
-                .lines
-                .iter()
-                .map(|line| line.start.min(self.len()))
-                .collect(),
-            TextUnit_Line | TextUnit_Paragraph => text
-                .value
-                .chars()
-                .enumerate()
-                .filter_map(|(index, ch)| (ch == '\n').then_some(index + 1))
-                .collect(),
-            _ => Vec::new(),
+            TextUnit_Line if !text.lines.is_empty() => {
+                let first = text.lines.partition_point(|line| line.start <= base);
+                Box::new(text.lines[first..].iter().map(|line| line.start))
+            }
+            TextUnit_Line | TextUnit_Paragraph => Box::new(tail.chars().enumerate().filter_map(move |(index, ch)| (ch == '\n').then_some(base + index + 1))),
+            _ => Box::new(std::iter::empty()),
         };
-        offsets.push(0);
-        offsets.push(self.len());
-        offsets.sort_unstable();
-        offsets.dedup();
-        offsets
+        offsets.filter(move |&offset| offset > base && offset < length).chain([length])
     }
 }
 
@@ -319,37 +307,37 @@ fn set_endpoint(
     Ok(())
 }
 
-pub(super) enum Boundaries {
+pub(super) enum Boundaries<'a> {
     Characters(usize),
-    Offsets(Arc<Vec<usize>>),
+    Offsets(&'a Points, &'a Document, TextUnit),
 }
 
-impl Boundaries {
+impl Boundaries<'_> {
     fn last(&self) -> usize {
         match self {
             Self::Characters(len) => *len,
-            Self::Offsets(points) => points.len() - 1,
+            Self::Offsets(points, ..) => points.last(),
         }
     }
 
     fn at(&self, index: usize) -> usize {
         match self {
             Self::Characters(len) => index.min(*len),
-            Self::Offsets(points) => points[index.min(points.len() - 1)],
+            Self::Offsets(points, doc, unit) => points.at(index, |base| doc.offsets(*unit, base)).unwrap_or_else(|| doc.len()),
         }
     }
 
     fn before(&self, position: usize) -> usize {
         match self {
             Self::Characters(len) => position.min(*len),
-            Self::Offsets(points) => points.partition_point(|&offset| offset <= position).saturating_sub(1),
+            Self::Offsets(points, doc, unit) => points.before(position, |base| doc.offsets(*unit, base)),
         }
     }
 
     fn after(&self, position: usize) -> usize {
         match self {
             Self::Characters(len) => position.min(*len),
-            Self::Offsets(points) => points.partition_point(|&offset| offset < position),
+            Self::Offsets(points, doc, unit) => position.checked_sub(1).map_or(0, |p| points.before(p, |base| doc.offsets(*unit, base)) + 1),
         }
     }
 }

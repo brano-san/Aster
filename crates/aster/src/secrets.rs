@@ -11,10 +11,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub trait SystemStore: SecretStore {
+    fn get_while(&self, key: &str, active: &dyn Fn() -> bool) -> Option<String>;
     fn try_delete(&self, key: &str) -> bool;
 }
 
 impl<P: aster_platform::Platform> SystemStore for System<P> {
+    fn get_while(&self, key: &str, active: &dyn Fn() -> bool) -> Option<String> { P::secret_get_while(key, active) }
+
     fn try_delete(&self, key: &str) -> bool {
         P::try_secret_delete(key)
     }
@@ -154,18 +157,25 @@ impl SecretStore for WindowSecrets {
 enum Request {
     Vault(VaultCommand, Reply<Result<VaultReply, VaultIssue>>),
     Manage(VaultAction, Option<String>, Reply<Result<VaultReply, VaultIssue>>),
-    Read(String, Reply<Option<String>>),
-    Use(SecretUse, Option<String>, Reply<UseResult>),
+    Read(String, Instant, Reply<Option<String>>),
+    Use(SecretUse, Option<String>, Instant, Reply<UseResult>),
     Write(String, Option<String>, Reply<bool>),
     ResolveKey(ResolveKey, Reply<UseResult>),
     SyncConfig(SyncConfig),
     Shutdown,
 }
 
+#[derive(Default)]
+struct Admission {
+    settings: std::sync::Weak<SettingsSlot>,
+    locking: Vec<Reply<Result<VaultReply, VaultIssue>>>,
+    retrying: bool,
+}
+
 #[derive(Clone)]
 pub struct Secrets {
     tx: Sender<Request>,
-    pending: Arc<std::sync::Mutex<std::sync::Weak<SettingsSlot>>>,
+    pending: Arc<std::sync::Mutex<Admission>>,
 }
 
 const SYSTEM_QUEUE: usize = 64;
@@ -204,30 +214,54 @@ impl Secrets {
 
     fn send(&self, request: Request) -> Option<Request> {
         let mut pending = self.pending.lock().unwrap();
-        *pending = Default::default();
+        pending.settings = Default::default();
+        if !pending.locking.is_empty() && !matches!(request, Request::SyncConfig(_)) { return Some(request); }
         let limit = if matches!(request, Request::SyncConfig(_)) { SYSTEM_QUEUE + CONFIG_RESERVE } else { SYSTEM_QUEUE };
         if self.tx.len() >= limit { return Some(request); }
         self.tx.send(request).err().map(|failed| failed.0)
     }
 
-    pub fn save_settings(&self, base: aster_core::config::Config, save: impl FnOnce(&str, aster_core::config::Config) -> Option<(String, u32)> + Send + 'static) -> bool {
+    pub fn save_settings(&self, writes: &mut crate::config_file::SettingsWrites, base: aster_core::config::Config, save: impl FnOnce(&str, aster_core::config::Config) -> Option<(String, u32)> + Send + 'static) -> bool {
         let mut pending = self.pending.lock().unwrap();
-        if let Some(slot) = pending.upgrade() {
+        if let Some(slot) = pending.settings.upgrade() {
             let mut scheduled = slot.lock().unwrap();
             if scheduled.is_some() {
                 *scheduled = Some(Box::new(save));
                 return true;
             }
         }
-        if self.tx.len() >= SYSTEM_QUEUE + CONFIG_RESERVE { return false; }
+        if self.tx.len() >= SYSTEM_QUEUE + CONFIG_RESERVE {
+            writes.unsent.get_or_insert_with(|| Box::new(base));
+            return false;
+        }
+        let base = writes.unsent.take().map_or(base, |base| *base);
         let slot = Arc::new(SettingsSlot::new(Some(Box::new(save))));
-        *pending = Arc::downgrade(&slot);
+        pending.settings = Arc::downgrade(&slot);
         self.tx.send(Request::SyncConfig(Box::new(move |sealed| {
             let save = slot.lock().unwrap().take()?;
             save(sealed, base)
         }))).is_ok()
     }
     pub fn command(&self, command: VaultCommand, done: impl FnOnce(Result<VaultReply, VaultIssue>) + Send + 'static) {
+        if matches!(command, VaultCommand::Lock) {
+            let mut pending = self.pending.lock().unwrap();
+            pending.settings = Default::default();
+            pending.locking.push(Box::new(done));
+            if pending.locking.len() > 1 { return; }
+            let state = self.pending.clone();
+            let finish = Box::new(move |result: Result<VaultReply, VaultIssue>| {
+                let callbacks = std::mem::take(&mut state.lock().unwrap().locking);
+                for callback in callbacks {
+                    callback(result.as_ref().map(|_| VaultReply::Applied).map_err(|issue| *issue));
+                }
+            });
+            let sent = self.tx.send(Request::Vault(command, finish));
+            drop(pending);
+            if let Err(crossbeam_channel::SendError(Request::Vault(_, finish))) = sent {
+                finish(Err(VaultIssue::Unavailable));
+            }
+            return;
+        }
         if let Some(Request::Vault(_, done)) = self.send(Request::Vault(command, Box::new(done))) {
             done(Err(VaultIssue::Unavailable));
         }
@@ -240,9 +274,25 @@ impl Secrets {
     }
 
     fn use_secret(&self, action: SecretUse, passphrase: Option<String>, done: impl FnOnce(UseResult) + Send + 'static) {
-        if let Some(Request::Use(_, _, done)) = self.send(Request::Use(action, passphrase, Box::new(done))) {
+        if let Some(Request::Use(_, _, _, done)) = self.send(Request::Use(action, passphrase, crate::system_reads::deadline(), Box::new(done))) {
             done(Err(VaultIssue::Unavailable));
         }
+    }
+
+    pub fn reload_config(&self, load: SyncConfig, retry: impl FnOnce() + Send + 'static) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.retrying { return true; }
+        pending.settings = Default::default();
+        if self.tx.len() < SYSTEM_QUEUE + CONFIG_RESERVE {
+            return self.tx.send(Request::SyncConfig(load)).is_ok();
+        }
+        let state = self.pending.clone();
+        pending.retrying = self.tx.send(Request::SyncConfig(Box::new(move |_| {
+            state.lock().unwrap().retrying = false;
+            retry();
+            None
+        }))).is_ok();
+        pending.retrying
     }
 
     pub fn sync_config(&self, load: impl FnOnce(&str) -> Option<(String, u32)> + Send + 'static) -> bool {
@@ -250,7 +300,7 @@ impl Secrets {
     }
 
     pub fn read(&self, key: String, done: impl FnOnce(Option<String>) + Send + 'static) {
-        if let Some(Request::Read(_, done)) = self.send(Request::Read(key, Box::new(done))) {
+        if let Some(Request::Read(_, _, done)) = self.send(Request::Read(key, crate::system_reads::deadline(), Box::new(done))) {
             done(None);
         }
     }
@@ -335,6 +385,7 @@ fn open_vault(sealed: &str, passphrase: &str) -> Result<Vault, VaultIssue> {
 
 impl Store {
     fn run(&mut self, rx: Receiver<Request>) {
+        let mut reads = crate::system_reads::Reads::default();
         loop {
             let timeout = self.check_expiry();
             let request = match timeout {
@@ -348,9 +399,14 @@ impl Store {
                     Err(_) => break,
                 },
             };
-            let now = Instant::now();
+            let now = crate::config_file::now();
             let expiry = self.check_expiry().and_then(|remaining| now.checked_add(remaining));
             crate::config_file::limit_lock_wait(expiry);
+            match &request {
+                Request::Vault(VaultCommand::Create(_) | VaultCommand::Lock, _) => reads.cancel(None),
+                Request::Write(key, ..) | Request::Use(SecretUse::Write(key, _), ..) => reads.cancel(Some(key)),
+                _ => {}
+            }
             match request {
                 Request::Vault(command, done) => {
                     let result = self.command(command);
@@ -360,8 +416,12 @@ impl Store {
                     done(result.map(|()| VaultReply::Applied));
                 }
                 Request::Manage(action, passphrase, done) => done(self.manage(action, passphrase.map(Sensitive).as_deref())),
-                Request::Read(key, done) => done(self.read(&key)),
-                Request::Use(action, passphrase, done) => done(self.use_secret(action, passphrase.map(Sensitive).as_deref())),
+                Request::Read(key, until, done) if self.sealed.is_empty() => reads.submit(&self.os, key, until, done),
+                Request::Read(key, _, done) => done(self.read(&key)),
+                Request::Use(SecretUse::Read(key), _, until, done) if self.sealed.is_empty() => {
+                    reads.submit(&self.os, key, until, Box::new(move |value| done(Ok(value))));
+                }
+                Request::Use(action, passphrase, _, done) => done(self.use_secret(action, passphrase.map(Sensitive).as_deref())),
                 Request::Write(key, value, done) => done(self.write(key, value)),
                 Request::ResolveKey(resolve, done) => done(Ok(resolve())),
                 Request::SyncConfig(load) => {
@@ -370,6 +430,7 @@ impl Store {
                         if self.minutes != minutes { self.known = None; }
                         self.minutes = minutes;
                         if self.sealed != sealed {
+                            reads.cancel(None);
                             self.sealed = sealed;
                             self.unlocked = None;
                             self.preview = None;
@@ -389,7 +450,7 @@ impl Store {
 
     fn check_expiry(&mut self) -> Option<Duration> {
         let (_, _, unlocked) = self.unlocked.as_ref()?;
-        let remaining = lock_after(self.minutes, *unlocked, Instant::now());
+        let remaining = lock_after(self.minutes, *unlocked, crate::config_file::now());
         if remaining.is_zero() {
             self.unlocked = None;
             self.publish(None, false);

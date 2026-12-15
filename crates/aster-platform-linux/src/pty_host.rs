@@ -26,12 +26,25 @@ pub fn create_token(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
 }
 
+struct Input(UnixStream, bool);
+
+impl io::Read for Input {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let timeout = aster_platform::host::persistent::body_timeout(std::time::Instant::now())?;
+        if timeout.is_some() || self.1 {
+            self.0.set_read_timeout(timeout)?;
+            self.1 = timeout.is_some();
+        }
+        self.0.read(bytes)
+    }
+}
+
 fn connection(stream: UnixStream) -> io::Result<Connection> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let abort = stream.try_clone()?;
-    Ok(Connection::new(Box::new(stream.try_clone()?), Box::new(stream.try_clone()?), move || stream.set_read_timeout(None)).with_abort(move || {
+    Ok(Connection::new(Box::new(Input(stream.try_clone()?, false)), Box::new(stream.try_clone()?), move || stream.set_read_timeout(None)).with_abort(move || {
         let _ = abort.shutdown(std::net::Shutdown::Both);
     }))
 }

@@ -92,7 +92,7 @@ fn conflict_copy(store: &Store, name: &str, snapshot: &str, machine: &str, now: 
 
 fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: &str, preferences: &Preferences, operation: Operation) -> Result<Report, Issue> {
     let load = || {
-        let (text, config, modified) = access.lock().expect("config access").load_sync(path)?;
+        let (text, config, modified) = crate::config_file::with_access(access, |guard| guard.load_sync(path))?;
         if !preferences.same_target(&config.sync) || operation == Operation::Automatic && !config.sync.automatic {
             return Err(Issue::Changed);
         }
@@ -187,7 +187,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
         if report.applied || current_remote.is_some() {
             let merged = sync::checkpoint(merge_into.as_deref().unwrap_or(&local), saved).map_err(Issue::Snapshot)?;
             crate::command_output::check().map_err(|_| Issue::Changed)?;
-            access.lock().expect("config access").save_sync(path, &local, &merged).map_err(|error| {
+            crate::config_file::with_access(access, |guard| guard.save_sync(path, &local, &merged)).map_err(|error| {
                 if error.kind() == io::ErrorKind::AlreadyExists { Issue::Changed } else { error.into() }
             })?;
             if current_remote.is_some() {
@@ -244,9 +244,60 @@ where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
 }
 
 fn clone_repo(dir: &Path, target: &Path, repository: &str) -> Result<(), Issue> {
+    #[cfg(test)]
+    if tests::INTERRUPT_CLONE.replace(false) {
+        fs::create_dir_all(target)?;
+        fs::write(target.join("incomplete"), [])?;
+        return Err(Issue::Changed);
+    }
     let folder = target.file_name().ok_or(Issue::StorePath)?;
     git_ok(dir, "clone", ["clone".as_ref(), "--".as_ref(), repository.as_ref(), folder])?;
     Ok(())
+}
+
+struct PendingCheckout {
+    path: PathBuf,
+    nonce: u128,
+    owned: bool,
+}
+
+impl PendingCheckout {
+    fn prepare(dir: &Path, repository: &str) -> Result<Self, Issue> {
+        crate::command_output::check().map_err(|_| Issue::Changed)?;
+        let nonce = unix_nanos();
+        let path = dir.join(format!("sync-repo.pending.{nonce}"));
+        fs::create_dir(&path)?;
+        let pending = Self { path, nonce, owned: true };
+        clone_repo(dir, &pending.path, repository)?;
+        let metadata = pending.path.join(".git");
+        ensure_dir(&metadata)?;
+        if !metadata.is_dir() { return Err(Issue::StorePath); }
+        ensure_dir(&pending.path.join(STORE_DIR))?;
+        crate::command_output::check().map_err(|_| Issue::Changed)?;
+        Ok(pending)
+    }
+
+    fn publish(mut self, root: &Path, replace: bool) -> Result<(), Issue> {
+        crate::command_output::check().map_err(|_| Issue::Changed)?;
+        if replace {
+            replace_checkout(root, &self.path, self.nonce)?;
+        } else {
+            if root.try_exists()? { return Err(Issue::StoreChanged); }
+            fs::rename(&self.path, root)?;
+        }
+        self.owned = false;
+        Ok(())
+    }
+}
+
+impl Drop for PendingCheckout {
+    fn drop(&mut self) {
+        if self.owned {
+            if let Err(error) = fs::remove_dir_all(&self.path) {
+                if error.kind() != io::ErrorKind::NotFound { tracing::warn!("unfinished checkout: {error}"); }
+            }
+        }
+    }
 }
 
 fn replace_checkout(root: &Path, pending: &Path, nonce: u128) -> Result<(), Issue> {
@@ -279,13 +330,12 @@ fn recover_checkout(dir: &Path, root: &Path, repository: &str, local: &str, upst
     } else {
         git_ok(root, "ls-tree", ["ls-tree", "-r", "--name-only", "-z", local, "--", STORE_DIR])?
     };
-    let nonce = unix_nanos();
-    let pending = dir.join(format!("sync-repo.pending.{nonce}"));
-    clone_repo(dir, &pending, repository)?;
+    let checkout = PendingCheckout::prepare(dir, repository)?;
+    let pending = &checkout.path;
     for key in ["user.name", "user.email"] {
         let value = git(root, "config", ["config", "--local", "--get", key])?;
         if value.status.success() {
-            git_ok(&pending, "config", ["config", "--local", key, String::from_utf8_lossy(&value.stdout).trim_end()])?;
+            git_ok(pending, "config", ["config", "--local", key, String::from_utf8_lossy(&value.stdout).trim_end()])?;
         }
     }
     let store = Store { root: pending.join(STORE_DIR), git: true, recovered: Vec::new() };
@@ -304,7 +354,7 @@ fn recover_checkout(dir: &Path, root: &Path, repository: &str, local: &str, upst
             (None, false) => {}
         }
     }
-    replace_checkout(root, &pending, nonce)?;
+    checkout.publish(root, true)?;
     Ok(conflicts)
 }
 
@@ -327,7 +377,10 @@ fn read(path: &Path) -> Result<Option<String>, Issue> {
 }
 
 pub(crate) fn atomic_write(path: &Path, text: &str) -> Result<(), Issue> {
-    aster_platform::atomic_file::write::<crate::Native>(path, text.as_bytes()).map_err(Into::into)
+    aster_platform::atomic_file::replace::<crate::Native>(path, text.as_bytes(), None, |temp| {
+        crate::command_output::check()?;
+        fs::rename(temp, path)
+    }).map_err(Into::into)
 }
 
 impl Store {
@@ -343,17 +396,14 @@ impl Store {
         ensure_dir(&root)?;
         let mut recovered = Vec::new();
         if !root.exists() {
-            clone_repo(config_dir, &root, repository)?;
+            PendingCheckout::prepare(config_dir, repository)?.publish(&root, false)?;
         } else {
             let dot_git = root.join(".git");
             ensure_dir(&dot_git)?;
             if !dot_git.is_dir() { return Err(Issue::StorePath); }
             let origin = git_ok(&root, "config", ["config", "--get", "remote.origin.url"])?;
             if String::from_utf8_lossy(&origin.stdout).trim_end() != repository {
-                let id = unix_nanos();
-                let pending = config_dir.join(format!("sync-repo.pending.{id}"));
-                clone_repo(config_dir, &pending, repository)?;
-                replace_checkout(&root, &pending, id)?;
+                PendingCheckout::prepare(config_dir, repository)?.publish(&root, true)?;
             } else {
                 recovered = Self::refresh_checkout(config_dir, &root, repository)?;
             }
@@ -430,11 +480,18 @@ impl Store {
     fn lock_mutation(&self) -> Result<Option<fs::File>, Issue> {
         if self.git { return Ok(None); }
         #[cfg(windows)]
-        use aster_platform_windows::config_lock::lock;
+        use aster_platform_windows::config_lock::try_lock;
         #[cfg(target_os = "linux")]
-        use aster_platform_linux::config_lock::lock;
+        use aster_platform_linux::config_lock::try_lock;
         let lock_path = self.root.parent().ok_or(Issue::StorePath)?.join(".aster-sync.lock");
-        Ok(Some(lock(&lock_path)?))
+        loop {
+            crate::command_output::check().map_err(|_| Issue::Changed)?;
+            if let Some(lock) = try_lock(&lock_path)? {
+                crate::command_output::check().map_err(|_| Issue::Changed)?;
+                return Ok(Some(lock));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn write_snapshot(&self, name: &str, text: &str, new: bool, machine: &str, expected: Option<Option<&str>>) -> Result<(), Issue> {

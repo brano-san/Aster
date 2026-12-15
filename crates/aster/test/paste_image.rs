@@ -54,7 +54,7 @@ fn image_names_reserve_exclusively_and_cleanup_only_aged_generated_names() {
 #[test]
 fn image_backlog_does_not_delay_text_or_grow_without_limit() {
     let (release, gate) = crossbeam_channel::bounded(1);
-    let worker = Worker::start(move || gate.recv().unwrap()).unwrap();
+    let (worker, _shutdown) = Worker::start(move || gate.recv().unwrap()).unwrap();
     let (done, first) = crossbeam_channel::bounded(1);
     worker.submit(Ok(ClipboardData::Png(Vec::new())), move |result| done.send(result.is_err()).unwrap());
     assert!(first.try_recv().is_err());
@@ -128,10 +128,8 @@ fn failed_cancelled_and_full_pastes_release_their_slots() {
 
 #[test]
 fn discarded_image_reply_removes_only_unclaimed_png() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
-    fs::create_dir_all(&root).unwrap();
-    let dir = root.canonicalize().unwrap()
-        .join(format!("paste-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let root = crate::test_dir::TestDir::new("discarded");
+    let dir = root.join("paste");
     let (a, first) = reserve(&dir, SystemTime::now()).unwrap();
     let (b, second) = reserve(&dir, SystemTime::now()).unwrap();
     drop((first, second));
@@ -144,7 +142,7 @@ fn discarded_image_reply_removes_only_unclaimed_png() {
     assert_eq!(claimed, b);
     order.complete(t, Ok(Content::Image(Prepared::new(a.clone(), cleanup))), |_, _| panic!());
     order.begin((2, 1), PasteTarget::Bound(3));
-    work(crossbeam_channel::unbounded().1, discarded);
+    work(crossbeam_channel::unbounded().1, discarded, &Default::default());
     assert!(!a.exists());
     assert!(b.exists());
     fs::remove_file(b).unwrap();
@@ -153,7 +151,7 @@ fn discarded_image_reply_removes_only_unclaimed_png() {
 
 #[test]
 fn clipboard_results_stalled_ui() {
-    let worker = Worker::start(|| {}).unwrap();
+    let (worker, _shutdown) = Worker::start(|| {}).unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
     let bytes = 16 << 20;
     for _ in 0..32 {
@@ -173,4 +171,46 @@ fn clipboard_results_stalled_ui() {
     drop(pending);
     worker.submit(Ok(ClipboardData::Text(String::with_capacity(bytes))), move |result| tx.send(result).unwrap());
     assert!(rx.try_recv().unwrap().is_ok());
+}
+
+#[test]
+fn platform_credit_follows_reply_until_discard() {
+    let (worker, _shutdown) = Worker::start(|| {}).unwrap();
+    let used = Arc::new(AtomicUsize::new(0));
+    let credit = Credit::reserve(&used, 32, 32).unwrap();
+    let (send, receive) = crossbeam_channel::bounded(1);
+    worker.submit(Ok(ClipboardData::ReservedText(String::with_capacity(32), credit)), move |reply| send.send(reply).unwrap());
+    assert_eq!(worker.text_bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(used.load(std::sync::atomic::Ordering::Relaxed), 32);
+    drop(receive.recv().unwrap());
+    assert_eq!(used.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn shutdown_drains_discarded_images_before_exit() {
+    let dir = crate::test_dir::TestDir::new("closing-images");
+    let (a, first) = reserve(&dir.join("paste"), SystemTime::now()).unwrap();
+    let (b, second) = reserve(&dir.join("paste"), SystemTime::now()).unwrap();
+    drop((first, second));
+    let (release, gate) = crossbeam_channel::bounded(1);
+    let (worker, shutdown) = Worker::start(move || gate.recv().unwrap()).unwrap();
+    let (enter, started) = crossbeam_channel::bounded(1);
+    let (resume, next) = crossbeam_channel::bounded(1);
+    worker.submit(Ok(ClipboardData::Png(Vec::new())), move |_| {
+        enter.send(()).unwrap();
+        next.recv().unwrap();
+    });
+    release.send(()).unwrap();
+    started.recv().unwrap();
+    drop(Prepared::new(a.clone(),worker.cleanup.clone()));
+    let claimed = Prepared::new(b.clone(),worker.cleanup.clone()).claim();
+    let (sent, reply) = crossbeam_channel::bounded(1);
+    worker.submit(Ok(ClipboardData::Png(Vec::new())), move |result| sent.send(result.err().unwrap().kind()).unwrap());
+    shutdown.close();
+    resume.send(()).unwrap();
+    shutdown.finish();
+    drop(worker);
+    assert_eq!(reply.recv().unwrap(),io::ErrorKind::Interrupted);
+    assert!(!a.exists());
+    assert!(claimed.exists());
 }

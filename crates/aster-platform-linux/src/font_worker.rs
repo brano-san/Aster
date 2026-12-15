@@ -8,7 +8,7 @@ type Faces = [Face; 2];
 pub(super) enum Ready {
     Defaults { ui: Option<Box<Faces>>, mono: Option<Box<Faces>>, fallback: Vec<FontFile> },
     Ui(u64, Option<Box<Faces>>),
-    Fallback(usize, Vec<Option<Face>>),
+    Fallback(usize, char, Vec<Option<Face>>, bool),
 }
 
 #[derive(Default)]
@@ -69,10 +69,10 @@ impl Worker {
                 }
                 if let Some((start, c)) = jobs.missing {
                     let files = defaults.fallback.iter().skip(start).map(|file| open(file, false));
-                    let batch = super::fallback::scan(files, |face| face.as_ref().is_some_and(|f| f.covers(c)), || {
+                    let (batch, found) = super::fallback::scan(files, |face| face.as_ref().is_some_and(|f| f.covers(c)), || {
                         Arc::strong_count(&requests) == 1 || requests.lock().unwrap_or_else(|e| e.into_inner()).ui.is_some()
                     });
-                    if !publish(Ready::Fallback(start, batch)) { break; }
+                    if !publish(Ready::Fallback(start, c, batch, found)) { break; }
                 }
             }
         });

@@ -333,9 +333,6 @@ impl D3dRenderer {
                 self.rtv = rtv;
             }
             let n = list.instances.len();
-            resize_instances(&mut self.capacity, &mut self.instances, &mut self.small_frames, n, |capacity| {
-                buffer(&self.dev.device, capacity.checked_mul(size_of::<Instance>()).ok_or_else(buffer_too_large)?, D3D11_BIND_VERTEX_BUFFER)
-            })?;
             if n > 0 {
                 self.write(&self.instances, &list.instances)?;
             }
@@ -556,7 +553,18 @@ impl Renderer for D3dRenderer {
         let _span = tracing::trace_span!("render", n = list.instances.len()).entered();
         let mut frames = std::mem::take(&mut self.frames);
         let force = self.sync.exposed.replace(false) || !self.shown || capture_path().is_some();
-        let result = aster_platform::presentation::submit(&mut frames, list, self.requested, force, |dirty| self.draw(list, dirty));
+        let result = aster_platform::presentation::visit(&mut frames, list, self.requested, force, |dirty| {
+            let device = &self.dev.device;
+            if self.small_frames == 59 {
+                unsafe { self.dev.ctx.IASetVertexBuffers(0, 1, Some(&None), Some(&0), Some(&0)); }
+            }
+            resize_instances(&mut self.capacity, &mut self.instances, &mut self.small_frames, list.instances.len(), |capacity| {
+                buffer(device, capacity.checked_mul(size_of::<Instance>()).ok_or_else(buffer_too_large)?, D3D11_BIND_VERTEX_BUFFER)
+            })?;
+            if let Some(dirty) = dirty { return self.draw(list, dirty); }
+            self.sync.skipped.set(true);
+            Ok(true)
+        });
         self.frames = frames;
         result.map_err(|e| self.classify(e))
     }

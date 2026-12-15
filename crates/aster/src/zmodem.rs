@@ -255,6 +255,15 @@ impl Transfer {
                 }
                 RxEvent::Data(data) => {
                     if let Some(f) = file.as_mut() {
+                        let next = f.written.checked_add(data.len() as u64);
+                        let Some(next) = next.filter(|&n| f.size.is_none_or(|size| n <= size)) else {
+                            let limit = f.size.unwrap_or(u64::MAX);
+                            out.say(Message::Save(f.name.clone(), format!("{} + {} > {limit}", f.written, data.len())));
+                            out.write.push(rx.abort());
+                            *file = None;
+                            ended = Some(&[][..]);
+                            break;
+                        };
                         if f.file.write_all(&data).is_err() {
                             out.say(Message::Write(f.name.clone()));
                             out.write.push(rx.abort());
@@ -262,10 +271,12 @@ impl Transfer {
                             ended = Some(&[][..]);
                             break;
                         }
-                        f.written += data.len() as u64;
+                        #[cfg(test)]
+                        tests::ACCEPTED.set(tests::ACCEPTED.get()+data.len());
+                        f.written = next;
                         if shown.elapsed() >= STATUS_EVERY {
                             *shown = Instant::now();
-                            let part = f.size.filter(|s| *s > 0).map(|s| format!(" {}%", f.written * 100 / s)).unwrap_or_default();
+                            let part = f.size.filter(|s| *s > 0).map(|s| format!(" {}%", u128::from(f.written) * 100 / u128::from(s))).unwrap_or_default();
                             out.status(&format!("{} {}{part}", f.name, human(f.written)));
                         }
                     }

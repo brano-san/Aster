@@ -74,14 +74,32 @@ pub fn perform<P: Platform>(path: &Path, access: &Mutex<crate::config_file::Conf
     let token = P::secret_get(&key(url)).filter(|value| !value.is_empty()).ok_or(Issue::MissingToken)?;
     let request = |method: &str, mut headers: Headers, body: &[u8]| {
         headers.push(("Authorization".into(), format!("Bearer {token}")));
-        P::http_request(method, url, &headers, body).map_err(|_| Issue::Transport)
+        P::http_request(method, url, &headers, body, &|| crate::command_output::check().is_ok()).map_err(|_| Issue::Transport)
+    };
+    exchange(path, access, machine, prefs, operation, request)
+}
+
+fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: &str, prefs: &Preferences, operation: Operation, request: impl Fn(&str, Headers, &[u8]) -> Result<Response, Issue>) -> Result<Report, Issue> {
+    let url = prefs.url.trim();
+    let check = || crate::command_output::check().map_err(|_| Issue::Changed);
+    let request = |method: &str, headers: Headers, body: &[u8]| {
+        check()?;
+        let response = request(method, headers, body);
+        if check().is_err() {
+            if method == "PUT" {
+                tracing::warn!("sync cancelled during upload, remote result unknown");
+                return Err(Issue::Transport);
+            }
+            return Err(Issue::Changed);
+        }
+        response
     };
     let remote = read(&request)?;
     if operation == Operation::List {
         if let Some(d) = remote { sync::metadata(&d.text).map_err(Issue::Snapshot)?; }
         return Ok(Report::default());
     }
-    let (local, config, _) = access.lock().unwrap().load_sync(path)?;
+    let (local, config, _) = crate::config_file::with_access(access, |guard| guard.load_sync(path))?;
     if !prefs.same_target(&config.sync) || operation == Operation::Automatic && !config.sync.automatic { return Err(Issue::Changed); }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let snapshot = sync::extract_at(&local, &prefs.parts, machine, now).map_err(Issue::Snapshot)?;
@@ -125,8 +143,10 @@ pub fn perform<P: Platform>(path: &Path, access: &Mutex<crate::config_file::Conf
         sync::Direction::Nothing => local.clone(),
     };
     let merged = sync::checkpoint(&merged, now).map_err(Issue::Snapshot)?;
-    access.lock().unwrap().save_sync(path, &local, &merged)?;
+    check()?;
+    crate::config_file::with_access(access, |guard| guard.save_sync(path, &local, &merged))?;
     let state = Baseline { tag, local: fingerprint(&merged)?, target: target(prefs) };
+    check()?;
     crate::sync::atomic_write(&state_path, &serde_json::to_string(&state).map_err(|e| Issue::Io(e.to_string()))?)?;
     Ok(Report { saved: Some(now), applied, ..Default::default() })
 }

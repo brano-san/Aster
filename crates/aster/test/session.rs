@@ -447,6 +447,23 @@ fn archived_output_uses_one_log_message_per_input_slice() {
     assert_eq!(measurements, [(1, true, false); 3]);
 }
 
+thread_local! {
+    static BORROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static EXPECTED: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn borrowed(ctx: &Ctx, clean: &[u8]) {
+    if BORROWS.get().is_none() { return; }
+    assert!(ctx.terminal.try_lock_unfair().is_some());
+    assert!(EXPECTED.replace(Some((clean.as_ptr() as usize, clean.len()))).is_none());
+}
+
+pub(super) fn recorded(bytes: &[u8]) {
+    let Some(count) = BORROWS.get() else { return };
+    assert_eq!(EXPECTED.take(), Some((bytes.as_ptr() as usize, bytes.len())));
+    BORROWS.set(Some(count+1));
+}
+
 #[test]
 fn diagnostic_single_filtered_delivery() {
     let ctx = pump_context();
@@ -456,20 +473,21 @@ fn diagnostic_single_filtered_delivery() {
     let reference = pump_context();
     let log = ctx.log.pause_writer();
     let mut expected = Vec::new();
-    let mut calls = 0;
+    BORROWS.set(Some(0));
     for _ in 0..128 {
         reference.terminal.lock().protect_input(b"hidden");
         ctx.terminal.lock().protect_input(b"hidden");
         aster_vt::Terminal::feed_shared(&reference.terminal, &data, |clean, tail| {
-            assert!(reference.terminal.try_lock_unfair().is_some());
             assert!(clean.starts_with(b"<secret>"));
             assert!(tail.is_empty());
             expected.extend_from_slice(clean);
-            calls += 1;
         });
         ctx.deliver_slice(&data, true, false);
     }
     let (messages, written, overflow) = log();
+    let calls = BORROWS.take().unwrap();
+    assert!(EXPECTED.get().is_none());
+    eprintln!("MEASURE borrowed={calls} copied=0");
     assert_eq!((calls, messages, overflow), (128, 128, false));
     assert!(written == expected);
     assert!(ctx.raw_output.snapshot() == expected[expected.len().saturating_sub(RAW_LIMIT)..]);
@@ -545,7 +563,7 @@ fn exit_between_output_slices_stops_the_rest_of_the_batch() {
 }
 
 #[test]
-fn one_mib_burst_preserves_final_output_signal() {
+fn bounded_wake_preserves_a_pending_notification() {
     let (send, wakes) = unbounded();
     let (release, gate) = bounded::<()>(1);
     let flow = OutputFlow::new(move || {
@@ -559,7 +577,6 @@ fn one_mib_burst_preserves_final_output_signal() {
     drop(release);
     wakes.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(matches!(wakes.recv_timeout(Duration::from_secs(5)), Err(crossbeam_channel::RecvTimeoutError::Disconnected)));
-    eprintln!("output_requests=128 window_signals=2");
 }
 
 #[test]

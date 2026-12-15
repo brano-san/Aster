@@ -36,15 +36,32 @@ pub fn closed_only(windows: Vec<aster_core::session::WindowState>) -> Vec<aster_
     closed_tabs(windows.into_iter().flat_map(|window| window.closed))
 }
 
+#[derive(Default)]
+pub struct Retired(Vec<aster_core::session::TabState>);
+
+impl Retired {
+    pub fn retain(&mut self, snapshot: aster_core::session::WindowState) {
+        if snapshot.has_layout() { return; }
+        self.0.extend(snapshot.closed);
+        self.0.drain(..self.0.len().saturating_sub(10));
+    }
+
+    pub fn snapshot(&self) -> Option<aster_core::session::WindowState> {
+        (!self.0.is_empty()).then(|| aster_core::session::WindowState { closed: self.0.clone(), ..Default::default() })
+    }
+}
+
 pub fn saved_windows(windows: impl Iterator<Item = aster_core::session::WindowState>, history: bool) -> Vec<aster_core::session::WindowState> {
     let mut closed = Vec::new();
-    let mut live: Vec<_> = windows.filter_map(|window| {
+    let mut live: Vec<_> = windows.filter_map(|mut window| {
+        if !history { window.closed.clear(); }
         if window.has_layout() { return Some(window); }
         if history { closed.extend(window.closed); }
         None
     }).collect();
     if let Some(first) = live.first_mut() {
         first.closed.extend(closed);
+        first.closed.drain(..first.closed.len().saturating_sub(10));
         live
     } else {
         closed_tabs(closed.into_iter())

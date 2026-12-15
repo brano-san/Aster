@@ -11,12 +11,18 @@ fn host_input_waits_for_credit_or_revoke() {
         bytes += data.capacity() * std::mem::size_of::<u8>();
         sender.send(data, credit).unwrap();
     }
-    WAITS.set(0);
-    let deadline = Instant::now() + Duration::from_millis(100);
-    assert!(matches!(sender.reserve(1, deadline, || false), Err(e) if e.kind() == io::ErrorKind::TimedOut));
-    let waits = WAITS.get();
-    eprintln!("input_reserved_bytes={bytes} waits_per_timeout={waits}");
-    assert!(waits <= 1);
+    let start = Instant::now();
+    let now = std::cell::Cell::new(start);
+    let deadline = start + Duration::from_secs(1);
+    let mut waits = Vec::new();
+    let result = sender.reserve_with(1, deadline, || false, || now.get(), |state,left| {
+        waits.push(left.as_millis());
+        now.set(if waits.len() == 1 { start + Duration::from_millis(300) } else { deadline });
+        Ok(state)
+    });
+    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+    eprintln!("MEASURE credit waits_ms={waits:?}");
+    assert_eq!(waits,[1000,700]);
     assert_eq!(bytes, crate::host::MAX_FRAME);
     let (ready, waiting) = mpsc::channel();
     *sender.capacity.waiting.lock().unwrap() = Some(ready);

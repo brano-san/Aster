@@ -65,7 +65,6 @@ impl Host {
                 let tick = work.next().map_or_else(crossbeam_channel::never, crossbeam_channel::at);
                 select_biased! {
                     recv(tick) -> _ => {
-                        sources.retain(|_, reader| reader.strong_count() > 0);
                         let now = std::time::Instant::now();
                         work.prepare(&sources, now);
                         for entry in state.mounted.values_mut() {
@@ -85,7 +84,11 @@ impl Host {
                             }
                         }
                         Ok(Input::Watch(pane, reader)) => {
-                            sources.retain(|_, reader| reader.strong_count() > 0);
+                            let stale: Vec<_> = sources.iter().filter_map(|(&id, reader)| (reader.strong_count() == 0).then_some(id)).collect();
+                            for id in stale {
+                                if let Some(old) = sources.remove(&id) { work.forget(id, &old); }
+                                for stream in state.mounted.values_mut().filter_map(|e| e.stream.as_mut()) { stream.watch(id, None); }
+                            }
                             let pos = reader.as_ref().map(|r| r.1);
                             if let Some(old) = sources.remove(&pane) { work.forget(pane, &old); }
                             if let Some((reader, _)) = reader {

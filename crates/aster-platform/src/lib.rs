@@ -18,6 +18,7 @@ pub const FISH_MARKS: &str = include_str!("fish_marks.fish");
 pub mod monitors;
 pub mod presentation;
 pub mod open_queue;
+pub mod byte_credit;
 pub mod text_index;
 
 use aster_core::input::{CursorIcon, Event, HitArea, PasteTarget};
@@ -144,7 +145,7 @@ pub trait Waker: Clone + Send + Sync + 'static {
 
 pub const MAX_CLIPBOARD_IMAGE: usize = 64 * 1024 * 1024;
 
-pub enum ClipboardData { Text(String), Png(Vec<u8>), Dib(Vec<u8>) }
+pub enum ClipboardData { Text(String), ReservedText(String, byte_credit::Credit), Png(Vec<u8>), Dib(Vec<u8>) }
 pub type ClipboardFailure = std::sync::Arc<dyn Fn() + Send + Sync>;
 pub type ClipboardReceiver = Box<dyn FnOnce(std::io::Result<ClipboardData>) + Send>;
 
@@ -430,6 +431,9 @@ pub trait Platform: 'static {
     fn create_pty_host_token(path: &std::path::Path) -> std::io::Result<std::fs::File>;
     fn downloads_dir() -> Option<PathBuf>;
     fn secret_get(key: &str) -> Option<String>;
+    fn secret_get_while(key: &str, active: &dyn Fn() -> bool) -> Option<String> {
+        if active() { Self::secret_get(key).filter(|_| active()) } else { None }
+    }
     fn secret_set(key: &str, value: &str) -> bool;
     fn secret_delete(key: &str) { let _ = Self::try_secret_delete(key); }
     fn try_secret_delete(key: &str) -> bool;
@@ -438,7 +442,7 @@ pub trait Platform: 'static {
     fn os_version() -> String {
         String::new()
     }
-    fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<http::Response, PlatformError>;
+    fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8], active: &dyn Fn() -> bool) -> Result<http::Response, PlatformError>;
     fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError>;
     fn wait_exit(pid: u32, limit: std::time::Duration);
     fn run_elevated(args: &[String]) -> Result<u32, PlatformError>;

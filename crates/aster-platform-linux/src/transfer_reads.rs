@@ -41,6 +41,12 @@ pub fn bounded_text(mut text: String, limit: usize) -> std::io::Result<String> {
     Ok(text)
 }
 
+pub fn charge(text: String, used: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> std::io::Result<aster_platform::ClipboardData> {
+    let text = bounded_text(text, 64 << 20)?;
+    let credit = aster_platform::byte_credit::Credit::reserve(used, text.capacity(), 64 << 20).ok_or(std::io::ErrorKind::ResourceBusy)?;
+    Ok(aster_platform::ClipboardData::ReservedText(text, credit))
+}
+
 const MAX_READS: usize = 4;
 
 pub struct Reads<T> {

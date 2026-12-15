@@ -52,3 +52,37 @@ fn automatic_parts_change_does_not_replace_remote() {
     let old: Baseline = serde_json::from_str(r#"{"local":"unchanged","tag":"tag"}"#).unwrap();
     assert_eq!(automatic(&remote, Some(&old), "changed", &prefs), Direction::Conflict);
 }
+
+#[test]
+fn cancelled_https_upload_does_not_resume_when_target_returns() {
+    use std::{rc::Rc, cell::Cell, time::Duration};
+    let dir = crate::test_dir::TestDir::new("cancel-https");
+    let path = dir.join("config.toml");
+    let mut config = aster_core::config::Config::default();
+    config.sync.backend = sync::Backend::Https;
+    config.sync.url = "https://sync.example/config".into();
+    config.sync.automatic = true;
+    let original = config.to_text();
+    std::fs::write(&path, &original).unwrap();
+    let access = Mutex::default();
+    for stop in ["GET", "PUT", ""] {
+        let cancelled = Rc::new(Cell::new(false));
+        let flag = cancelled.clone();
+        let calls = RefCell::new(Vec::new());
+        let reply = crate::command_output::within(Duration::from_secs(30), move || flag.get(), || {
+            exchange(&path, &access, "local", &config.sync, Operation::Automatic, |method, _, _| {
+                calls.borrow_mut().push(method.to_owned());
+                if method == stop { cancelled.set(true); }
+                if method == "GET" { Ok((404, vec![], vec![])) }
+                else { Ok((201, vec![("etag".into(), "\"updated\"".into())], vec![])) }
+            })
+        });
+        if stop == "GET" { assert_eq!(calls.borrow().len(), 1); }
+        if stop.is_empty() { assert!(reply.is_ok()); }
+        else {
+            assert!(matches!(reply, Err(Issue::Changed | Issue::Transport)));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            assert!(!dir.join(format!("sync-https-{}.json", digest(&config.sync.url))).exists());
+        }
+    }
+}

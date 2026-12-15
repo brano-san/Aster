@@ -102,8 +102,7 @@ fn raw_job() -> Job {
 #[test]
 fn full_log_drains_accepted_bytes_before_reporting_stop_or_overflow() {
     for overflow in [false, true] {
-        let dir = std::env::temp_dir().join(format!("aster-log-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = crate::test_dir::TestDir::new("log");
         let (events, rx) = bounded(4);
         let (release, gate) = bounded(1);
         let wait = Duration::from_secs(5);
@@ -123,7 +122,6 @@ fn full_log_drains_accepted_bytes_before_reporting_stop_or_overflow() {
         assert!(!active);
         assert_eq!(error.is_some(), overflow);
         assert_eq!(std::fs::read(dir.join("logs/test.log")).unwrap(), bytes);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -197,7 +195,7 @@ impl Log {
 
 #[test]
 fn blocked_log_restart_bounds_workers_and_drains_accepted_bytes() {
-    let dir = std::env::temp_dir().join(format!("aster-restart-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let dir = crate::test_dir::TestDir::new("restart");
     let (events, rx) = crossbeam_channel::unbounded();
     let (release, gate) = bounded::<()>(1);
     let wait = Duration::from_secs(30);
@@ -229,32 +227,48 @@ fn blocked_log_restart_bounds_workers_and_drains_accepted_bytes() {
     log.finish();
     assert_eq!(rx.recv_timeout(wait).unwrap(), (false, None));
     assert_eq!(std::fs::read(dir.join(format!("logs/test ({admitted}).log"))).unwrap(), b"second");
-    std::fs::remove_dir_all(dir).unwrap();
     assert_eq!(workers, 1);
     assert_eq!(admitted, 1);
 }
 
 #[test]
 fn idle_log_disarms_after_flush() {
-    let start = Instant::now();
-    let mut next = flush_deadline(start, true);
-    let mut flushes = 0;
-    for tick in 1..=60 {
-        let now = start + Duration::from_secs(tick);
-        if next.is_some_and(|at| now >= at) {
-            flushes += 1;
-            next = flush_deadline(now, false);
-        }
+    use std::cell::Cell;
+    #[derive(Default)]
+    struct Sink(usize, usize);
+    impl Write for Sink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> { self.0 += data.len(); Ok(data.len()) }
+        fn flush(&mut self) -> io::Result<()> { self.1 += 1; Ok(()) }
     }
-    eprintln!("idle_seconds=60 scheduled_flushes={flushes}");
-    assert_eq!(flushes, 1);
-    assert_eq!(next, None);
+    for count in [0,1,10] {
+        let mut sink = Sink::default();
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let mut waits = Vec::new();
+        write_messages(Stream::new(Mode::RawBytes,None), BufWriter::new(&mut sink), || clock.get(), |deadline| {
+            let n = waits.len();
+            waits.push(deadline);
+            if n < count {
+                clock.set(start + Duration::from_millis(n as u64 * 100));
+                Ok(Message::Data(vec![1]))
+            } else if let Some(at) = deadline {
+                assert_eq!(at, start + Duration::from_secs(1));
+                clock.set(at);
+                Err(RecvTimeoutError::Timeout)
+            } else {
+                clock.set(start + Duration::from_secs(60));
+                Err(RecvTimeoutError::Disconnected)
+            }
+        }).unwrap();
+        let timed = waits.iter().flatten().count();
+        eprintln!("MEASURE records={count} timed={timed} untimed={} flushes={}", waits.len()-timed, sink.1);
+        assert_eq!((timed, waits.len()-timed, sink.0, sink.1), (count, if count == 0 { 1 } else { 2 }, count, 1+usize::from(count>0)));
+    }
 }
 
 #[test]
 fn private_exports_use_platform_creation() {
-    let dir = std::env::temp_dir().join(format!("aster-sharing-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new("sharing");
     let path = dir.join("session.log");
     let mut log = create(&dir, "session.log").unwrap();
     log.write_all(b"active").unwrap();
@@ -269,6 +283,39 @@ fn private_exports_use_platform_creation() {
     drop(log);
     drop(create(&dir, "session.log").unwrap());
     assert_eq!(std::fs::read(&path).unwrap(), b"active");
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(exclusive);
+}
+
+#[test]
+fn blocked_log_reconnect_limits_writers_across_generations() {
+    let dir = crate::test_dir::TestDir::new("reconnect");
+    let (events, rx) = crossbeam_channel::unbounded();
+    let (release, gate) = crossbeam_channel::unbounded::<()>();
+    let wait = Duration::from_secs(10);
+    let status: Status = Arc::new(move |_, active, error| {
+        events.send((active, error)).unwrap();
+        if active { let _ = gate.recv_timeout(wait); }
+    });
+    let connect = || Log::for_pane(u64::MAX, Some(dir.clone()), status.clone());
+    let mut admitted = 0;
+    for _ in 0..16 {
+        let log = connect();
+        log.set(Some(raw_job()), 0);
+        let (active, error) = rx.recv_timeout(wait).unwrap();
+        if active {
+            admitted += 1;
+            for _ in 0..512 { log.record(&[7;8192]); }
+        } else { assert!(error.is_some()); }
+        log.finish();
+    }
+    drop(release);
+    for _ in 0..admitted { assert_eq!(rx.recv_timeout(wait).unwrap(), (false,None)); }
+    eprintln!("MEASURE generations=16 workers={admitted} bytes={}", admitted * 512 * 8192 * size_of::<u8>());
+    assert_eq!(admitted, 1);
+    assert_eq!(std::fs::read(dir.join("logs/test.log")).unwrap(), vec![7;512 * 8192]);
+    let log = connect();
+    log.set(Some(raw_job()), 0);
+    assert_eq!(rx.recv_timeout(wait).unwrap(), (true,None));
+    log.finish();
+    assert_eq!(rx.recv_timeout(wait).unwrap(), (false,None));
 }

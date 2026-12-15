@@ -278,3 +278,39 @@ fn ready_burst_visits_each_ring_once() {
     eprintln!("ready_panes=20 ring_locks={}", LOCKS.get());
     assert_eq!(LOCKS.get(), 20);
 }
+
+thread_local! {
+    pub static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static DUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn ready_burst_has_one_continuation_for_both_subscribers() {
+    let outputs = (0..20).map(|_| RawOutput::default()).collect::<Vec<_>>();
+    let sources = outputs.iter().enumerate().map(|(i, o)| (i as u64 + 1, o.reader().0)).collect();
+    let mut streams = [Stream::subscribe(&sources), Stream::subscribe(&sources)];
+    let mut work = Schedule::new();
+    let start = Instant::now();
+    work.enable(&sources, true);
+    for output in &outputs { output.append(&[b'x'; 32]); }
+    work.events.try_recv().unwrap();
+    work.notified(start);
+    VISITS.set(0);
+    DUE.set(0);
+    let mut sent = [0;2];
+    for step in 1..=20 {
+        let now = start+BATCH*step;
+        work.prepare(&sources, now);
+        for (n,stream) in streams.iter_mut().enumerate() {
+            stream.dispatch(&sources, &mut work, None, now, |pane, text, dropped| {
+                assert_eq!((pane, text.len(), dropped), (u64::from(step),32,0));
+                sent[n] += 1;
+                true
+            });
+        }
+    }
+    assert_eq!(sent,[20,20]);
+    eprintln!("MEASURE subscribers=2 ready_visits={} reschedules={}", VISITS.get(), DUE.get());
+    assert_eq!((VISITS.get(), DUE.get()), (40,0));
+    assert_eq!(work.next(), None);
+}

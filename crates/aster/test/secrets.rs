@@ -11,6 +11,7 @@ struct OsStore {
 }
 
 impl SystemStore for OsStore {
+    fn get_while(&self, key: &str, _: &dyn Fn() -> bool) -> Option<String> { self.get(key) }
     fn try_delete(&self, key: &str) -> bool {
         if self.refuse_delete.load(Ordering::SeqCst) { return false; }
         self.delete(key);
@@ -433,13 +434,14 @@ fn adjacent_settings_keep_first_base_last_revision_and_secret_boundaries() {
     let (tx, rx) = unbounded();
     let secrets = Secrets { tx, pending: Arc::default() };
     let (results, seen) = unbounded();
+    let mut writes = crate::config_file::SettingsWrites::default();
     for revision in 0..100 {
         if revision == 50 { secrets.read("barrier".into(), |_| {}); }
         let mut base = Config::default();
         base.vault.remember_minutes = revision;
         let next = base.clone();
         let reply = results.clone();
-        assert!(secrets.save_settings(base, move |_, base| {
+        assert!(secrets.save_settings(&mut writes, base, move |_, base| {
             reply.send((base.vault.remember_minutes, next.vault.remember_minutes)).unwrap();
             None
         }));
@@ -449,7 +451,7 @@ fn adjacent_settings_keep_first_base_last_revision_and_secret_boundaries() {
     for request in rx.try_iter() {
         match request {
             Request::SyncConfig(save) => { save(""); }
-            Request::Read(_, _) => assert_eq!(seen.len(), 1),
+            Request::Read(_, _, _) => assert_eq!(seen.len(), 1),
             _ => panic!(),
         }
     }
@@ -457,34 +459,40 @@ fn adjacent_settings_keep_first_base_last_revision_and_secret_boundaries() {
 }
 
 #[test]
-fn config_contention_keeps_vault_expiry() {
-    let path = std::env::temp_dir().join(format!("aster-{}-contention.toml", std::process::id()));
+fn config_contention_uses_earlier_vault_deadline() {
+    use crate::config_file::{self, ConfigAccess, CLOCK};
+    let dir = crate::test_dir::TestDir::new("contention");
+    let path = dir.join("config.toml");
     let lock_path = path.with_extension("toml.lock");
     #[cfg(windows)]
-    let held = aster_platform_windows::config_lock::lock(&lock_path).unwrap();
+    let _held = aster_platform_windows::config_lock::lock(&lock_path).unwrap();
     #[cfg(target_os = "linux")]
-    let held = aster_platform_linux::config_lock::lock(&lock_path).unwrap();
-    let (mut store, _, updates) = unlocked_store(Duration::ZERO);
-    let (tx, rx) = unbounded();
-    let (result, read) = bounded(1);
-    let worker_path = path.clone();
-    tx.send(Request::SyncConfig(Box::new(move |_| {
-        let rc = crate::config_file::read_initial(&worker_path);
-        result.send(rc.err().map(|e| e.kind())).unwrap();
-        None
-    }))).unwrap();
-    let worker = thread::spawn(move || {
-        store.unlocked.as_mut().unwrap().2 = Instant::now() - Duration::from_millis(59_900);
+    let _held = aster_platform_linux::config_lock::lock(&lock_path).unwrap();
+    for busy in [false,true] {
+        let (mut store, _, updates) = unlocked_store(Duration::ZERO);
+        let start = Instant::now();
+        CLOCK.set(Some(start));
+        store.unlocked.as_mut().unwrap().2 = start - Duration::from_millis(59_900);
+        let access = Arc::new(Mutex::new(ConfigAccess::default()));
+        let _owner = busy.then(|| access.lock().unwrap());
+        let next = access.clone();
+        let target = path.clone();
+        let (tx, rx) = unbounded();
+        tx.send(Request::SyncConfig(Box::new(move |_| {
+            let error = config_file::with_access(&next, |_| config_file::read_initial(&target)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(config_file::now()-start, Duration::from_millis(100));
+            None
+        }))).unwrap();
+        drop(tx);
         store.run(rx);
-    });
-    let expired = updates.recv_timeout(Duration::from_secs(2));
-    drop(held);
-    drop(tx);
-    worker.join().unwrap();
-    let _ = std::fs::remove_file(lock_path);
-    let _ = std::fs::remove_file(path);
-    assert!(!expired.unwrap().view.unlocked);
-    assert_eq!(read.recv().unwrap(), Some(io::ErrorKind::TimedOut));
+        assert!(!updates.try_recv().unwrap().view.unlocked);
+        let before = config_file::now();
+        let error = config_file::with_access(&access, |_| config_file::read_initial(&path)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(config_file::now()-before, Duration::from_secs(1));
+        CLOCK.set(None);
+    }
 }
 
 #[test]
@@ -499,4 +507,183 @@ fn flooded_system_store_refuses_more_work_without_blocking_settings() {
     assert!(secrets.sync_config(|_| None));
     println!("pending={} rejected={} request_bytes={} previous_bytes={}", rx.len(), received.len(), rx.len() * size_of::<Request>(), 1001 * size_of::<Request>());
     assert_eq!((rx.len(), received.len()), (65, 936));
+}
+
+#[test]
+fn rejected_settings_enqueue_preserves_first_edit_on_retry() {
+    use crate::config_file::{ConfigAccess, SettingsWrites};
+    use aster_core::config::Config;
+    let dir = crate::test_dir::TestDir::new("retry-edit");
+    let path = dir.join("config.toml");
+    let access = ConfigAccess::default();
+    let mut external = Config::default();
+    access.save_settings(&path, &mut external, "", None).unwrap();
+    let base = access.load(&path).unwrap();
+    let mut writes = SettingsWrites::default();
+    let (tx, rx) = unbounded();
+    let secrets = Secrets { tx, pending: Arc::default() };
+    for _ in 0..SYSTEM_QUEUE + CONFIG_RESERVE { assert!(secrets.sync_config(|_| None)); }
+    let mut edited = base.clone();
+    edited.terminal.font_size = 27.0;
+    writes.begin();
+    assert!(!secrets.save_settings(&mut writes, base, |_, _| unreachable!()));
+    writes.commit(writes.revision, Some("busy".into()));
+    drop(rx.try_iter().collect::<Vec<_>>());
+    external.profiles.push(aster_core::profile::Profile::new("extra", "Extra", "shell", &[]));
+    std::fs::write(&path, external.to_text()).unwrap();
+    let target = path.clone();
+    let batch = writes.begin();
+    assert!(secrets.save_settings(&mut writes, edited.clone(), move |_, base| {
+        edited.vault.remember_minutes = 46;
+        batch.save(&Mutex::new(ConfigAccess::default()), &target, &mut edited, "", base).unwrap();
+        None
+    }));
+    let Request::SyncConfig(save) = rx.recv().unwrap() else { panic!() };
+    save("");
+    let saved = access.load(&path).unwrap();
+    assert_eq!(saved.terminal.font_size, 27.0);
+    assert_eq!(saved.vault.remember_minutes, 46);
+    assert_eq!(saved.profiles[0].id, "extra");
+}
+
+#[test]
+fn lock_survives_full_queue_and_denies_new_access() {
+    let (tx, rx) = unbounded();
+    let secrets = Secrets { tx, pending: Arc::default() };
+    let (mut store, _, updates) = unlocked_store(Duration::ZERO);
+    for _ in 0..SYSTEM_QUEUE + CONFIG_RESERVE { assert!(secrets.sync_config(|_| None)); }
+    let (reply, replies) = unbounded();
+    for _ in 0..2 {
+        let reply = reply.clone();
+        secrets.command(VaultCommand::Lock, move |r| reply.send(r.is_ok()).unwrap());
+    }
+    assert_eq!(rx.len(), SYSTEM_QUEUE + CONFIG_RESERVE + 1);
+    for _ in 0..10 { drop(rx.try_recv().unwrap()); }
+    let (read, response) = bounded(1);
+    secrets.read("unavailable".into(), move |r| read.send(r).unwrap());
+    assert_eq!(response.try_recv().unwrap(), None);
+    drop(secrets);
+    store.run(rx);
+    assert!(!updates.try_recv().unwrap().view.unlocked);
+    assert_eq!(replies.try_iter().collect::<Vec<_>>(), [true, true]);
+}
+
+#[test]
+fn full_store_retries_forced_include_reload() {
+    let (tx, rx) = unbounded();
+    let secrets = Secrets { tx, pending: Arc::default() };
+    for _ in 0..SYSTEM_QUEUE + CONFIG_RESERVE { assert!(secrets.sync_config(|_| None)); }
+    let (events, requests) = unbounded();
+    for _ in 0..8 {
+        let events = events.clone();
+        assert!(secrets.reload_config(Box::new(|_| panic!()), move || events.send(()).unwrap()));
+    }
+    assert_eq!(rx.len(), SYSTEM_QUEUE + CONFIG_RESERVE + 1);
+    assert!(!secrets.sync_config(|_| panic!()));
+    for request in rx.try_iter() {
+        let Request::SyncConfig(read) = request else { panic!() };
+        read("");
+    }
+    assert_eq!(requests.len(), 1);
+    assert!(secrets.reload_config(Box::new(|_| None), || panic!()));
+    assert_eq!(rx.len(), 1);
+}
+
+#[test]
+fn stalled_system_reads_do_not_queue_a_timeout_per_request_on_exit() {
+    struct Blocked(Sender<()>, Receiver<()>);
+    impl SecretStore for Blocked {
+        fn get(&self, _: &str) -> Option<String> {
+            self.0.send(()).unwrap();
+            let _ = self.1.recv();
+            None
+        }
+        fn set(&self, _: &str, _: &str) -> bool { true }
+        fn delete(&self, _: &str) {}
+    }
+    impl SystemStore for Blocked {
+        fn get_while(&self, _: &str, active: &dyn Fn() -> bool) -> Option<String> {
+            self.0.send(()).unwrap();
+            while active() { std::thread::yield_now(); }
+            None
+        }
+        fn try_delete(&self, _: &str) -> bool { true }
+    }
+    let (begin, entered) = unbounded();
+    let (stop, release) = unbounded();
+    let (secrets, worker) = Secrets::start(Arc::new(Blocked(begin,release)), String::new(),0,|_,_,_| true, |_| {}).unwrap();
+    let (sent, received) = unbounded();
+    for _ in 0..64 {
+        let reply = sent.clone();
+        secrets.read("entry".into(), move |result| reply.send(result).unwrap());
+    }
+    let limit = Duration::from_secs(3);
+    entered.recv_timeout(limit).unwrap();
+    let (save, saved) = bounded(1);
+    assert!(secrets.sync_config(move |_| { save.send(()).unwrap(); None }));
+    let ready = saved.recv_timeout(limit).is_ok();
+    if !ready { drop(stop); }
+    drop(worker);
+    let count = 1 + entered.len();
+    eprintln!("MEASURE reads_started={count} replies={} saved={ready}", received.len());
+    assert!(ready);
+    assert_eq!(count,1);
+    assert_eq!(received.len(),64);
+}
+
+#[test]
+fn expired_system_read_never_reaches_service() {
+    let (mut store, os, _) = unlocked_store(Duration::ZERO);
+    store.sealed.clear();
+    let (tx, rx) = unbounded();
+    let (sent, read) = bounded(1);
+    tx.send(Request::Read("entry".into(), Instant::now(), Box::new(move |value| sent.send(value).unwrap()))).unwrap();
+    drop(tx);
+    store.run(rx);
+    assert!(read.recv().unwrap().is_none());
+    assert_eq!(os.calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn replacing_system_value_or_store_cancels_only_obsolete_reads() {
+    struct Paused(Sender<()>, Receiver<()>);
+    impl SecretStore for Paused {
+        fn get(&self, key: &str) -> Option<String> { Some(key.to_owned()) }
+        fn set(&self, _: &str, _: &str) -> bool { true }
+        fn delete(&self, _: &str) {}
+    }
+    impl SystemStore for Paused {
+        fn get_while(&self, key: &str, _: &dyn Fn() -> bool) -> Option<String> {
+            if key == "first" {
+                self.0.send(()).unwrap();
+                let _ = self.1.recv();
+            }
+            self.get(key)
+        }
+        fn try_delete(&self, _: &str) -> bool { true }
+    }
+    for replace in [false, true] {
+        let (begin, entered) = bounded(1);
+        let (release, gate) = bounded(1);
+        let (secrets, _worker) = Secrets::start(Arc::new(Paused(begin,gate)), String::new(),0,|_,_,_| true, |_| {}).unwrap();
+        let (sent, received) = unbounded();
+        for name in ["first","other","first"] {
+            let tx = sent.clone();
+            secrets.read(name.into(), move |value| tx.send(value).unwrap());
+        }
+        let limit = Duration::from_secs(3);
+        entered.recv_timeout(limit).unwrap();
+        if replace {
+            assert!(secrets.sync_config(|_| Some(("changed".into(), 5))));
+        } else {
+            secrets.write("first".into(), "new".into(), |_| {});
+        }
+        let (done, ready) = bounded(1);
+        assert!(secrets.sync_config(move |_| { done.send(()).unwrap(); None }));
+        ready.recv_timeout(limit).unwrap();
+        drop(release);
+        assert_eq!(received.recv_timeout(limit).unwrap(), None);
+        assert_eq!(received.recv_timeout(limit).unwrap(), (!replace).then(|| "other".to_string()));
+        assert_eq!(received.recv_timeout(limit).unwrap(), None);
+    }
 }

@@ -38,9 +38,6 @@ pub fn start(path: Option<PathBuf>, notify: impl Fn() + Send + 'static) -> io::R
             loop {
                 match rx.recv_timeout(Duration::from_secs(1)) {
                     Ok(mut includes) => {
-                        includes.sort_unstable();
-                        includes.dedup();
-                        includes.retain(|p| p != &main);
                         includes.push(main.clone());
                         if includes != watch.paths {
                             watch = Watch::new(includes, modified);

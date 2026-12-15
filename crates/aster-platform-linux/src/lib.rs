@@ -237,7 +237,15 @@ impl Platform for Linux {
     }
 
     fn secret_get(key: &str) -> Option<String> {
-        let out = system_request::run(crate::child_env::command("secret-tool").args(["lookup", "service", "aster", "account", key]), true, system_request::STORE_TIMEOUT).ok()?;
+        Self::secret_get_while(key, &|| true)
+    }
+
+    fn secret_get_while(key: &str, active: &dyn Fn() -> bool) -> Option<String> {
+        use std::process::Stdio;
+        if !active() { return None; }
+        let mut child = crate::child_env::command("secret-tool").args(["lookup", "service", "aster", "account", key])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let out = system_request::finish_while(&mut child, None, system_request::STORE_TIMEOUT, 1024 * 1024, active).ok()?;
         let value = String::from_utf8(out).ok()?;
         (!value.is_empty()).then_some(value)
     }
@@ -287,8 +295,8 @@ impl Platform for Linux {
         std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join("ssh")).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
     }
 
-    fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<aster_platform::http::Response, PlatformError> {
-        update::http_request(method, url, headers, body)
+    fn http_request(method: &str, url: &str, headers: &[(String, String)], body: &[u8], active: &dyn Fn() -> bool) -> Result<aster_platform::http::Response, PlatformError> {
+        update::http_request(method, url, headers, body, active)
     }
 
     fn download(url: &str, out: &mut dyn std::io::Write, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<(), PlatformError> {
@@ -312,13 +320,12 @@ impl Platform for Linux {
     }
 
     fn open_with(target: &str, done: aster_platform::open_queue::Completion) {
-        use aster_platform::open_queue::Queue;
         use std::process::Stdio;
-        static QUEUE: Queue<()> = Queue::new(|| Ok(()), |path| {
-            let status = crate::child_env::command("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
-            if status.success() { Ok(()) } else { Err(std::io::Error::other(status.to_string())) }
-        });
-        QUEUE.submit(target, done);
+        if target.is_empty() || target.contains('\0') { return done(Err(std::io::ErrorKind::InvalidInput.into())); }
+        let path = target.to_owned();
+        aster_platform::open_queue::launch(move || {
+            crate::child_env::command("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(Some)
+        }, done);
     }
 }
 

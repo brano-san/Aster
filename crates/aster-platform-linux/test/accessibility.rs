@@ -45,10 +45,10 @@ fn text_differences_keep_wide_characters_and_combining_marks_at_scalar_offsets()
 #[test]
 fn scrolling_checks_both_ends_in_scalar_positions() {
     for kind in 0..=6 {
-        assert_eq!(text::scroll_target("a界", 0, 3, kind), None);
+        assert_eq!(text::scroll_target(2, 0, 3, kind), None);
     }
-    assert_eq!(text::scroll_target("a界", 0, 2, 1), Some((1, Some(false))));
-    assert_eq!(text::scroll_target("", 0, 0, 0), Some((0, Some(true))));
+    assert_eq!(text::scroll_target(2, 0, 2, 1), Some((1, Some(false))));
+    assert_eq!(text::scroll_target(0, 0, 0, 0), Some((0, Some(true))));
 }
 
 #[test]
@@ -72,5 +72,16 @@ fn cached_text_boundaries_respect_offsets_and_document_identity() {
         assert_eq!(string_at(&a, 3, 1), ("word".into(), 2, 6));
         assert_eq!(super::text::legacy(&a, 3, 1, 0), ("word".into(), 2, 6));
         assert_eq!(super::text::legacy(&b, 1, 1, 0), ("abc".into(), 0, 3));
+    }
+}
+
+#[test]
+fn repeated_tail_requests_reuse_document_segments() {
+    let doc = text::Indexed::new(Text { value: "A. B!\n".repeat(10_000), ..Default::default() }.into());
+    for kind in 1..=4 {
+        let expected = string_at(&doc, 59_998, kind);
+        text::STEPS.set(0);
+        for _ in 0..1000 { assert_eq!(string_at(&doc, 59_998, kind), expected); }
+        assert_eq!(text::STEPS.get(), 0);
     }
 }

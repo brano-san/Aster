@@ -83,10 +83,6 @@ impl Batch {
 impl Pending {
     fn empty(&self) -> bool { matches!(self.normal, Batch::Empty) && matches!(self.effects, Batch::Empty) }
 
-    pub fn dispatch<T>(self, nodes: impl IntoIterator<Item = T>, id: impl Fn(&T) -> WindowId, mut wake: impl FnMut(T)) {
-        self.dispatch_with(nodes, id, |node, _| wake(node));
-    }
-
     pub fn dispatch_with<T>(self, nodes: impl IntoIterator<Item = T>, id: impl Fn(&T) -> WindowId, mut wake: impl FnMut(T, bool)) {
         for node in nodes {
             let window = id(&node);

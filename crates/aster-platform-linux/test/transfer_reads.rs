@@ -65,3 +65,33 @@ fn decoded_text_counts_bytes_and_releases_excess_capacity() {
     assert_eq!(bounded_text(text, 2).unwrap_err().kind(), std::io::ErrorKind::ResourceBusy);
     assert_eq!(bounded_text(String::new(), 0).unwrap(), "");
 }
+
+#[test]
+fn clipboard_capacity_is_charged_before_the_ui_queue() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let mut reads = Reads::default();
+    let used = Arc::new(AtomicUsize::new(0));
+    let bytes = 32 << 20;
+    for _ in 0..4 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let budget = used.clone();
+        reads.submit(move || charge(String::with_capacity(bytes), &budget),
+            move || tx.send(()).unwrap()).unwrap();
+        rx.recv().unwrap();
+    }
+    assert_eq!(used.load(Ordering::Relaxed), 64 << 20);
+    let mut retained = 0;
+    for i in 0..4 {
+        let (ticket, result) = reads.completed().unwrap();
+        assert_eq!(i, ticket);
+        match result {
+            Ok(aster_platform::ClipboardData::ReservedText(value, _credit)) if i < 2 => retained += value.capacity(),
+            Err(error) if i >= 2 => assert_eq!(error.kind(), std::io::ErrorKind::ResourceBusy),
+            _ => panic!(),
+        }
+        assert_eq!(used.load(Ordering::Relaxed), if i == 0 { bytes } else { 0 });
+    }
+    eprintln!("MEASURE queued clipboard={retained}");
+    assert_eq!(retained, 64 << 20);
+    assert_eq!(used.load(Ordering::Relaxed), 0);
+}

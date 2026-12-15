@@ -75,7 +75,13 @@ pub fn run_with<P: Platform>(mut command: Command, receive: fn(&mut dyn Read) ->
     let (stderr, err) = io::pipe()?;
     let (tx, rx) = std::sync::mpsc::channel();
     let other = tx.clone();
-    let _stdout = P::child_pipe(stdout)?.spawn(move |input| { let _ = tx.send((false, receive(input))); })?;
+    #[cfg(test)]
+    let ready = tests::fixture(&mut command);
+    let _stdout = P::child_pipe(stdout)?.spawn(move |input| {
+        #[cfg(test)]
+        if let Some(ready) = ready { tests::signal(input, ready); }
+        let _ = tx.send((false, receive(input)));
+    })?;
     let _stderr = P::child_pipe(stderr)?.spawn(move |input| { let _ = other.send((true, read(input, true))); })?;
     let mut task = P::spawn_task(command.stdout(out).stderr(err))?;
     drop(command);
@@ -87,6 +93,9 @@ pub fn run_with<P: Platform>(mut command: Command, receive: fn(&mut dyn Read) ->
     }
     result
 }
+
+#[cfg(test)]
+pub(crate) use tests::arm;
 
 #[cfg(test)]
 #[path = "../test/command_output.rs"]

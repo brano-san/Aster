@@ -13,25 +13,14 @@ pub fn local_target(target: &str, cwd: Option<&str>) -> Option<(PathBuf, Option<
     Some((PathBuf::from(display_path(&real_path)?), location))
 }
 
-#[cfg(any(test, target_os = "linux"))]
-fn wait_editor(command: &mut std::process::Command) -> bool {
-    command.status().is_ok()
-}
-
-fn launch_editor(command: &mut std::process::Command) -> bool {
-    #[cfg(target_os = "linux")]
-    { wait_editor(command) }
-    #[cfg(windows)]
-    { command.spawn().is_ok() }
-}
-
-pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str, open: impl FnOnce(&str)) -> bool {
-    let Some((real_path, location)) = local_target(target, cwd) else { return false };
-    let Ok(metadata) = real_path.metadata() else { return false };
-    let Some(path) = display_path(&real_path) else { return false };
+pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str, open: impl FnOnce(&str)) -> std::io::Result<Option<std::process::Child>> {
+    let invalid = std::io::ErrorKind::InvalidInput;
+    let (real_path, location) = local_target(target, cwd).ok_or(invalid)?;
+    let metadata = real_path.metadata()?;
+    let path = display_path(&real_path).ok_or(invalid)?;
     if metadata.is_file() {
         if let Some((program, args)) = aster_core::file_location::editor_command(template, path, location) {
-            return launch_editor(P::child_command(program).args(args));
+            return P::child_command(program).args(args).spawn().map(Some);
         }
         let editor = std::env::var_os("ASTER_FILE_EDITOR").filter(|editor| !editor.is_empty());
         if let Some(editor) = editor {
@@ -41,19 +30,16 @@ pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str, open: 
             } else {
                 command.arg(path);
             }
-            return launch_editor(&mut command);
+            return command.spawn().map(Some);
         }
-        if !open_text_editor::<P>(path) {
-            let Some(parent) = Path::new(path).parent().and_then(Path::to_str) else { return false };
-            open(parent);
-        }
-        return true;
-    }
-    if metadata.is_dir() {
+        if let Some(child) = open_text_editor::<P>(path) { return Ok(Some(child)); }
+        open(Path::new(path).parent().and_then(Path::to_str).ok_or(invalid)?);
+    } else if metadata.is_dir() {
         open(path);
-        return true;
+    } else {
+        return Err(invalid.into());
     }
-    false
+    Ok(None)
 }
 
 fn wsl_mount_path(path: &str) -> Option<PathBuf> {
@@ -126,15 +112,15 @@ fn local_uri(uri: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn open_text_editor<P: Platform>(path: &str) -> bool {
+fn open_text_editor<P: Platform>(path: &str) -> Option<std::process::Child> {
     ["gnome-text-editor", "kate", "mousepad", "gedit", "xed", "kwrite", "pluma"]
-        .iter().any(|editor| launch_editor(P::child_command(Path::new("/usr/bin").join(editor)).arg(path)))
+        .iter().find_map(|editor| P::child_command(Path::new("/usr/bin").join(editor)).arg(path).spawn().ok())
 }
 
 #[cfg(windows)]
-fn open_text_editor<P: Platform>(path: &str) -> bool {
-    std::env::var_os("SystemRoot").is_some_and(|root| {
-        P::child_command(PathBuf::from(root).join("System32").join("notepad.exe")).arg(path).spawn().is_ok()
+fn open_text_editor<P: Platform>(path: &str) -> Option<std::process::Child> {
+    std::env::var_os("SystemRoot").and_then(|root| {
+        P::child_command(PathBuf::from(root).join("System32").join("notepad.exe")).arg(path).spawn().ok()
     })
 }
 

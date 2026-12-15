@@ -182,3 +182,24 @@ fn failed_shrink_keeps_the_device_buffer_and_larger_frames_reset_the_counter() {
     resize_instances(&mut capacity, &mut storage, &mut small, 70_000, |_| panic!()).unwrap();
     assert_eq!(small, 0);
 }
+
+#[test]
+fn skipped_frames_release_large_buffer_without_uploading() {
+    let mut list = DrawList::default();
+    for _ in 0..8192 {
+        list.rect(aster_gfx::render::Rect::new(0.0,0.0,1.0,1.0), aster_gfx::render::Color::rgb(7));
+    }
+    list.terminals.push(0..8192);
+    let mut frames = aster_gfx::damage::Frames::default();
+    let (mut capacity, mut storage, mut small, mut calls) = (131072,131072,0,0);
+    for _ in 0..120 {
+        aster_platform::presentation::visit(&mut frames, &list, (40,40), false, |dirty| {
+            resize_instances(&mut capacity, &mut storage, &mut small, list.instances.len(), Ok)?;
+            calls += usize::from(dirty.is_some());
+            Ok::<_,PlatformError>(true)
+        }).unwrap();
+    }
+    eprintln!("MEASURE submissions={calls} buffer={}", capacity * size_of::<Instance>());
+    assert_eq!(calls, 1);
+    assert_eq!(capacity, 16384);
+}

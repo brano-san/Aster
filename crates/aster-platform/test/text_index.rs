@@ -25,3 +25,24 @@ fn seeks_clamp_empty_ascii_and_unicode() {
         }
     }
 }
+
+#[test]
+fn compact_points_bound_dense_and_sparse_navigation() {
+    for limit in [2,3,100,10000] {
+        let points = Points::new(9999, (0..9999).step_by(3), limit);
+        assert!(points.bytes() <= limit * size_of::<u32>());
+        let resume = |at| (at..=9999).step_by(3);
+        for position in 0..=9999 {
+            let at = points.before(position, resume);
+            assert_eq!(at, position / 3);
+            assert_eq!(points.at(at, resume), Some(at * 3));
+        }
+    }
+    let empty = Points::new(0, std::iter::empty(), 2);
+    assert_eq!(empty.last(), 0);
+    assert_eq!(empty.at(1, |_| 0..0), None);
+    if let Some(end) = (u32::MAX as usize).checked_add(8) {
+        let points = Points::new(end, std::iter::empty(), 2);
+        assert_eq!(points.at(1, |_| std::iter::once(end)), Some(end));
+    }
+}

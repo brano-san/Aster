@@ -296,6 +296,8 @@ impl LinuxText {
                     if self.mono == self.default_mono { self.mono = pair; }
                     self.default_mono = pair;
                 }
+                self.fallback_faces.clear();
+                self.fallback_loaded = 0;
                 self.fallback = fallback;
                 self.chars.clear();
                 self.adopted = true;
@@ -307,14 +309,15 @@ impl LinuxText {
                 self.ui_selected = selected.is_some();
                 self.ui = selected.unwrap_or(self.default_ui);
             }
-            worker::Ready::Fallback(start, batch) => {
+            worker::Ready::Fallback(start, c, batch, found) => {
                 self.fallback_pending = false;
                 for (offset, face) in batch.into_iter().enumerate() {
                     let id = face.and_then(|face| self.install(face)).unwrap_or(NONE);
                     self.fallback_faces.insert((start + offset, false), id);
                     self.fallback_loaded += 1;
                 }
-                self.chars.clear();
+                let matched = found && self.fallback_faces.get(&(self.fallback_loaded.saturating_sub(1), false)).is_some_and(|&id| id != NONE);
+                self.chars.published(c, self.fallback_loaded, matched);
             }
         }
         true
@@ -347,26 +350,15 @@ impl LinuxText {
         if let Some(f) = preferred.filter(|&f| self.faces[f as usize].covers(c)) {
             return f;
         }
-        if let Some(&f) = self.chars.get(&(c, bold)) {
-            return if f == NONE { primary } else { f };
+        let loaded = self.fallback_loaded;
+        let found = self.chars.locate(c, loaded, |index| {
+            self.fallback_faces.get(&(index, false)).is_some_and(|&f| f != NONE && self.faces[f as usize].covers(c))
+        });
+        if let Some(index) = found { return self.fallback_face(index, bold); }
+        if loaded < self.fallback.len() && !self.fallback_pending {
+            self.fallback_pending = self.worker.missing(loaded, c);
         }
-        let mut found = NONE;
-        for i in 0..self.fallback_loaded {
-            let f = self.fallback_face(i, false);
-            if f != NONE && self.faces[f as usize].covers(c) {
-                found = if bold { self.fallback_face(i, true) } else { f };
-                break;
-            }
-        }
-        if found == NONE && self.fallback_loaded < self.fallback.len() && !self.fallback_pending {
-            self.fallback_pending = self.worker.missing(self.fallback_loaded, c);
-        }
-        self.chars.insert((c, bold), found);
-        if found == NONE {
-            primary
-        } else {
-            found
-        }
+        primary
     }
 
     fn itemize(&mut self, text: &str, primary: u16, preferred: Option<u16>, style: FontStyle) {

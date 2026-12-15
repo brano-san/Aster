@@ -2,7 +2,7 @@ use crate::{PlatformError, Pty, SpawnRequest, Spawned};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
-use client_io::{blocks, status, Commands, Keys};
+use client_io::{write_blocks, status, Commands, Keys};
 
 #[path = "host_client.rs"]
 mod client_io;
@@ -203,7 +203,7 @@ impl Pty for Remote {
     fn repaints_on_resize(&self) -> bool { cfg!(windows) }
 
     fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.writer.send((RESIZE, [cols.to_le_bytes(), rows.to_le_bytes()].concat()));
+        let _ = self.writer.resize(RESIZE, cols, rows);
     }
 
     fn kill(&self) {
@@ -323,28 +323,32 @@ pub fn serve(mut reader: Reader, writer: Writer, token: &str, spawn: &dyn Fn(&Sp
     let input = std::thread::Builder::new().name("aster-host-input".into()).spawn(move || {
         for (bytes, _credit) in &inputs.messages {
             if running.stopped.load(std::sync::atomic::Ordering::Acquire) { break; }
-            if child_in.write_all(&bytes).and_then(|_| child_in.flush()).is_err() { break; }
+            if write_blocks(&mut child_in, &bytes, || running.stopped.load(std::sync::atomic::Ordering::Acquire)).is_err() { break; }
         }
         drop(running);
     })?;
+    let mut invalid_control = false;
     let mut reader = streaming_reader(reader);
     while let Ok(Some((kind, size))) = read_header(&mut reader) {
         if kind == DATA {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             let Ok(credit) = queue.reserve(size, deadline, || child.stopped.load(std::sync::atomic::Ordering::Acquire)) else { break };
             let Ok(payload) = read_payload(&mut reader, size) else { break };
-            if blocks(payload, |data| queue.send(data, credit.clone())).is_err() { break; }
+            if queue.send(payload, credit).is_err() { break; }
+        } else if kind == RESIZE && size == 4 {
+            let mut payload = [0; 4];
+            if reader.read_exact(&mut payload).is_err() { break; }
+            pty.resize(u16::from_le_bytes([payload[0], payload[1]]), u16::from_le_bytes([payload[2], payload[3]]));
         } else {
-            let Ok(payload) = read_payload(&mut reader, size) else { break };
-            if kind == KILL { break; }
-            if kind == RESIZE && size == 4 {
-                pty.resize(u16::from_le_bytes([payload[0], payload[1]]), u16::from_le_bytes([payload[2], payload[3]]));
-            }
+            invalid_control = kind != KILL || size != 0;
+            break;
         }
     }
     drop(child);
     drop(queue);
-    input.join().map_err(|_| io::Error::other("host input failed"))
+    input.join().map_err(|_| io::Error::other("host input failed"))?;
+    if invalid_control { return Err(io::ErrorKind::InvalidData.into()); }
+    Ok(())
 }
 
 #[cfg(test)]

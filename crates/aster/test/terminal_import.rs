@@ -116,3 +116,20 @@ fn import_overrides_replace_large_defaults_before_charging() {
     assert_eq!(last.cwd.as_deref(), Some("home"));
     assert_eq!(last.scheme.as_deref(), Some("custom"));
 }
+
+#[test]
+fn local_short_arguments_charge_nested_capacities() {
+    let line = "x ".repeat(600_000);
+    let retained = |args: &Vec<String>| args.capacity() * size_of::<String>() + args.iter().map(String::capacity).sum::<usize>();
+    let mut preview = Preview::default();
+    let source = serde_json::json!({"profiles":{"list":[{"name":"Local","commandline":line}]}});
+    let result = parse_json(&mut preview, &source);
+    let bytes: usize = preview.entries.iter().map(|entry| match &entry.change {
+        Change::Profile(p) => retained(&p.args) + p.command.capacity(),
+        _ => 0,
+    }).sum();
+    eprintln!("MEASURE short args retained={bytes}");
+    assert!(result.is_err() && bytes <= PROFILE_BUDGET);
+    let (small, charged) = words("x a b").unwrap();
+    assert_eq!(charged, retained(&small));
+}

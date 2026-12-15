@@ -16,3 +16,28 @@ fn empty_partial_and_oversize_keep_order_and_release_buffers() {
     assert_eq!((cursor.bytes.capacity(), out.capacity()), (0, 0));
     assert_eq!(cursor.batch(&mut out, || Some(vec![7]), || Some(vec![7])), 64);
 }
+
+thread_local! {
+    pub static GROWTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn queued_small_blocks_grow_once_per_batch() {
+    let chunks = std::cell::RefCell::new(vec![vec![42u8; 512]; 131072]);
+    let take = || chunks.borrow_mut().pop();
+    let mut cursor = Cursor::default();
+    let mut output = Vec::new();
+    GROWTH.set(0);
+    let start = std::time::Instant::now();
+    for _ in 0..8192 {
+        assert_eq!(cursor.batch(&mut output, take, take), 8192);
+        assert_eq!(output.capacity(), 8192);
+    }
+    eprintln!("MEASURE queued=67108864 growth={} time={:?}", GROWTH.get(), start.elapsed());
+    assert_eq!(GROWTH.get(), 8192);
+    let single = vec![1;512];
+    let ptr = single.as_ptr();
+    let mut only = Some(single);
+    assert_eq!(cursor.batch(&mut output, || only.take(), || None), 512);
+    assert_eq!(output.as_ptr(), ptr);
+}

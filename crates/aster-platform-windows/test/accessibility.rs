@@ -135,7 +135,7 @@ fn character_moves_measure_index_and_boundary_storage() {
             let index_bytes = std::mem::size_of_val(&*document.index().bytes);
             let move_bytes = match document.boundaries(TextUnit_Character).unwrap() {
                 text::Boundaries::Characters(_) => 0,
-                text::Boundaries::Offsets(points) => points.capacity() * size_of::<usize>(),
+                text::Boundaries::Offsets(points, ..) => points.bytes(),
             };
             eprintln!("character ascii={} index_bytes={index_bytes} move_bytes={move_bytes}", ch.is_ascii());
             assert_eq!(move_bytes, 0);
@@ -255,13 +255,23 @@ fn accessible_word_walk() {
     let mut builds = 0;
     for step in 0..1000 {
         let unit = if step % 2 == 0 { TextUnit_Word } else { TextUnit_Format };
-        let text::Boundaries::Offsets(points) = document.boundaries(unit).unwrap() else { panic!() };
-        assert_eq!(&points[..4], &[0, 3, 4, 6]);
-        if previous.as_ref().is_none_or(|old: &text::Boundaries| match old { text::Boundaries::Offsets(last) => last.as_ptr() != points.as_ptr(), _ => true }) {
-            builds += 1;
-        }
-        previous = Some(text::Boundaries::Offsets(points));
+        let text::Boundaries::Offsets(points, ..) = document.boundaries(unit).unwrap() else { panic!() };
+        assert_eq!([0,1,2,3].map(|n| points.at(n, |_| 0..0).unwrap()), [0,3,4,6]);
+        if previous.is_none_or(|last| !std::ptr::eq(last, points)) { builds += 1; }
+        previous = Some(points);
     }
     eprintln!("word_requests=1000 boundary_builds={builds}");
     assert_eq!(builds, 1);
+}
+
+#[test]
+fn dense_word_snapshot_keeps_one_compact_boundary_per_segment() {
+    let (state, pattern) = editable_document("a!".repeat(600_000));
+    let _range = unsafe { pattern.DocumentRange().unwrap() };
+    let document = state.lock().documents[&2].clone();
+    let text::Boundaries::Offsets(points, ..) = document.boundaries(TextUnit_Word).unwrap() else { panic!() };
+    let bytes = points.bytes();
+    for pos in 0..1000 { assert_eq!(points.at(pos, |_| 0..0), Some(pos)); }
+    eprintln!("MEASURE dense word bytes={bytes}");
+    assert!(bytes <= 4_800_004);
 }

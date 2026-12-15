@@ -50,8 +50,6 @@ pub(super) fn channel<T>(slots: usize) -> (Queue<T>, Reader<T>) {
     (Queue { capacity: capacity.clone(), tx }, Reader { capacity, messages })
 }
 
-#[cfg(test)]
-thread_local! { pub(super) static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 impl<T> Queue<T> {
     pub fn interrupt(&self) -> impl FnOnce() + Send + 'static {
@@ -63,6 +61,16 @@ impl<T> Queue<T> {
     }
 
     pub fn reserve(&self, bytes: usize, deadline: Instant, cancelled: impl Fn() -> bool) -> io::Result<Arc<Credit>> {
+        self.reserve_with(bytes, deadline, cancelled, Instant::now, |state, left| {
+            #[cfg(test)]
+            if let Some(tx) = self.capacity.waiting.lock().unwrap().take() { let _ = tx.send(()); }
+            let (next, timed) = self.capacity.available.wait_timeout(state, left).unwrap();
+            if timed.timed_out() { Err(io::ErrorKind::TimedOut.into()) } else { Ok(next) }
+        })
+    }
+
+    fn reserve_with<'a>(&'a self, bytes: usize, deadline: Instant, cancelled: impl Fn() -> bool, now: impl Fn() -> Instant,
+        mut wait: impl FnMut(std::sync::MutexGuard<'a, State>, std::time::Duration) -> io::Result<std::sync::MutexGuard<'a, State>>) -> io::Result<Arc<Credit>> {
         if bytes > super::MAX_FRAME { return Err(io::ErrorKind::InvalidData.into()); }
         let mut state = self.capacity.state.lock().unwrap();
         loop {
@@ -72,15 +80,8 @@ impl<T> Queue<T> {
                 state.bytes -= bytes;
                 return Ok(Arc::new(Credit { capacity: self.capacity.clone(), bytes }));
             }
-            let left = deadline.checked_duration_since(Instant::now()).ok_or(io::ErrorKind::TimedOut)?;
-            #[cfg(test)]
-            {
-                WAITS.set(WAITS.get()+1);
-                if let Some(tx) = self.capacity.waiting.lock().unwrap().take() { let _ = tx.send(()); }
-            }
-            let (next, timed) = self.capacity.available.wait_timeout(state, left).unwrap();
-            if timed.timed_out() { return Err(io::ErrorKind::TimedOut.into()); }
-            state = next;
+            let left = deadline.checked_duration_since(now()).filter(|left| !left.is_zero()).ok_or(io::ErrorKind::TimedOut)?;
+            state = wait(state, left)?;
         }
     }
 
