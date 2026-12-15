@@ -41,3 +41,38 @@ fn overflow_is_distinct_from_exit_and_stays_local_to_one_client() {
     drop(reader);
     assert!(!writer.push(&bytes));
 }
+
+#[test]
+fn spill_releases_peak_storage_between_bursts() {
+    let (writer, reader) = subscribe();
+    let mut tx = Some(writer);
+    let mut growths = 0;
+    let mut capacities = Vec::new();
+    let mut fill = |sender: &Publisher, value| {
+        let mut previous = reader.0.state.lock().unwrap().spill.capacity();
+        for size in std::iter::repeat_n(1024, 64).chain(std::iter::repeat_n(CHUNK, 63)) {
+            assert!(sender.push(&Arc::from(vec![value; size])));
+            let capacity = reader.0.state.lock().unwrap().spill.capacity();
+            growths += usize::from(capacity > previous);
+            previous = capacity;
+        }
+    };
+    fill(tx.as_ref().unwrap(), 1);
+    let mut total = 0;
+    let mut peak = reader.0.state.lock().unwrap().spill.capacity();
+    assert!(reader.drain(|block| {
+        assert!(block.iter().all(|&byte| byte == if total < LIMIT { 1 } else { 2 }));
+        total += block.len();
+        if total.is_multiple_of(LIMIT) {
+            capacities.push((peak, reader.0.state.lock().unwrap().spill.capacity()));
+            if total == LIMIT {
+                fill(tx.as_ref().unwrap(), 2);
+                peak = reader.0.state.lock().unwrap().spill.capacity();
+            } else { tx.take(); }
+        }
+        Ok(())
+    }).unwrap());
+    eprintln!("spill capacities={capacities:?} growths={growths}");
+    assert_eq!(total, LIMIT * 2);
+    assert!(capacities.iter().all(|&(peak, idle)| peak >= LIMIT - CHUNK && idle <= CHUNK * 2));
+}

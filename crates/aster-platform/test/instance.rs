@@ -35,6 +35,7 @@ fn eight_instance_workers_release_their_slots_on_drop() {
 #[test]
 fn a_connection_cannot_start_another_read_after_its_absolute_deadline() {
     let mut stream = Timed {
+        now: &Instant::now,
         stream: Cursor::new(b"ab"),
         timeout: |_: &mut Cursor<&[u8;2]>, timeout| { assert!(timeout <= Duration::from_secs(2)); Ok(()) },
         until: Instant::now() + Duration::from_secs(2),

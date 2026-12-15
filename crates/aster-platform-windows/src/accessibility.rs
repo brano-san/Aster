@@ -111,12 +111,17 @@ impl Accessibility {
     }
 }
 
-type Previous<'a> = std::collections::HashMap<NodeId, &'a Node>;
+enum Previous<'a> {
+    Stable,
+    Linear,
+    Indexed(std::collections::HashMap<NodeId, &'a Node>),
+}
 
-fn previous_index<'a>(old: &'a Tree, tree: &Tree) -> Option<Previous<'a>> {
+fn previous_index<'a>(old: &'a Tree, tree: &Tree) -> Previous<'a> {
     let topology = |node: &Node| (node.id, node.parent, node.role);
-    if old.nodes.iter().map(topology).eq(tree.nodes.iter().map(topology)) { return None; }
-    Some(old.nodes.iter().rev().map(|node| (node.id, node)).collect())
+    if old.nodes.iter().map(topology).eq(tree.nodes.iter().map(topology)) { return Previous::Stable; }
+    if old.nodes.len().min(tree.nodes.len()) <= 16 { return Previous::Linear; }
+    Previous::Indexed(old.nodes.iter().rev().map(|node| (node.id, node)).collect())
 }
 
 struct State(Mutex<Snapshot>);
@@ -198,7 +203,7 @@ impl State {
             }
         };
         let index = previous_index(&old, &tree);
-        if index.is_some() {
+        if !matches!(index, Previous::Stable) {
             push(ROOT, UIA_StructureChangedEventId);
         }
         if old.focus != tree.focus {
@@ -211,8 +216,9 @@ impl State {
         }
         for (position, node) in tree.nodes.iter().enumerate() {
             let previous = match &index {
-                Some(index) => index.get(&node.id).copied(),
-                None => old.nodes.get(position),
+                Previous::Stable => old.nodes.get(position),
+                Previous::Linear => old.nodes.iter().find(|old| old.id == node.id),
+                Previous::Indexed(index) => index.get(&node.id).copied(),
             };
             if node.selected
                 && is_selection_item(node.role)

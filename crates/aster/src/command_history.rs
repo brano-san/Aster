@@ -1,6 +1,6 @@
 use aster_core::command_history::Entry;
 use aster_platform::WindowId;
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
@@ -21,29 +21,50 @@ pub enum Reply {
     Loaded(WindowId, u64, Result<Vec<Entry>, String>),
 }
 
+const PENDING_JOBS: usize = 4096;
 const PENDING_BYTES: usize = 2 * 1024 * 1024;
 const BATCH: usize = 64;
 const LOCK_WAIT: Duration = Duration::from_millis(500);
 
+#[derive(Default)]
+struct Budget {
+    bytes: AtomicUsize,
+    jobs: AtomicUsize,
+}
+
+fn reserve(counter: &AtomicUsize, add: usize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Relaxed);
+    while let Some(next) = current.checked_add(add).filter(|n| *n <= limit) {
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
+}
+
 pub struct Queue {
     tx: Sender<Request>,
-    bytes: Arc<AtomicUsize>,
+    budget: Arc<Budget>,
 }
 
 struct Request {
     job: Job,
     deadline: Instant,
     reserved: usize,
-    bytes: Arc<AtomicUsize>,
+    budget: Arc<Budget>,
 }
 
 impl Drop for Request {
-    fn drop(&mut self) { self.bytes.fetch_sub(self.reserved, Ordering::Relaxed); }
+    fn drop(&mut self) {
+        self.budget.bytes.fetch_sub(self.reserved, Ordering::Relaxed);
+        self.budget.jobs.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 fn queue() -> (Queue, Receiver<Request>) {
-    let (tx, rx) = bounded(4096);
-    (Queue { tx, bytes: Arc::default() }, rx)
+    let (tx, rx) = unbounded();
+    (Queue { tx, budget: Arc::default() }, rx)
 }
 
 impl Queue {
@@ -54,13 +75,13 @@ impl Queue {
             Job::Read(..) => 0,
         };
         let full = || io::Error::other("command history queue full");
-        self.bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(reserved).filter(|n| *n <= PENDING_BYTES))
-            .map_err(|_| full())?;
-        let request = Request { job, deadline: Instant::now() + LOCK_WAIT, reserved, bytes: self.bytes.clone() };
-        self.tx.try_send(request).map_err(|error| match error {
-            TrySendError::Full(_) => full(),
-            TrySendError::Disconnected(_) => io::Error::other("worker disconnected"),
-        })
+        if !reserve(&self.budget.jobs, 1, PENDING_JOBS) { return Err(full()); }
+        if !reserve(&self.budget.bytes, reserved, PENDING_BYTES) {
+            self.budget.jobs.fetch_sub(1, Ordering::Relaxed);
+            return Err(full());
+        }
+        let request = Request { job, deadline: Instant::now() + LOCK_WAIT, reserved, budget: self.budget.clone() };
+        self.tx.send(request).map_err(|_| io::Error::other("worker disconnected"))
     }
 }
 

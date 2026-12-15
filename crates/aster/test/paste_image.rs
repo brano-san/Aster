@@ -71,3 +71,57 @@ fn image_backlog_does_not_delay_text_or_grow_without_limit() {
     release.send(()).unwrap();
     assert!(first.recv_timeout(Duration::from_secs(5)).unwrap());
 }
+
+#[test]
+fn paste_results_keep_target_order() {
+    use aster_core::app::{App, Effect};
+    use aster_gfx::text::Gfx;
+    use crate::handler::Font;
+    let open = || {
+        let local = aster_core::profile::Profile::new("local:a", "A", "shell", &[]);
+        let mut app = App::new(Default::default(), vec![local], true, None, std::sync::Arc::new(|| {}));
+        app.set_viewport(1000, 700, 1.0);
+        app.open_default_tab();
+        app.frame(&mut Gfx::new(Font, 1024), false);
+        app.take_effects();
+        app
+    };
+    let writes = |app: &mut App| app.take_effects().into_iter().filter_map(|e| {
+        if let Effect::Write { bytes, .. } = e { Some(bytes) } else { None }
+    }).flatten().collect::<Vec<_>>();
+    let mut app = open();
+    let mut other = open();
+    let a = app.bind_paste(None).unwrap();
+    let b = app.bind_paste(None).unwrap();
+    let c = other.bind_paste(None).unwrap();
+    let mut first = Order::default();
+    let mut second = Order::default();
+    assert!(first.begin(app.image_paste_target().unwrap(), a));
+    assert!(first.begin(app.image_paste_target().unwrap(), b));
+    assert!(second.begin(other.image_paste_target().unwrap(), c));
+    first.complete(b, Ok(Content::Text("next".into())), |t, r| deliver(&mut app, t, r));
+    second.complete(c, Ok(Content::Text("other".into())), |t, r| deliver(&mut other, t, r));
+    assert_eq!(writes(&mut other), b"other");
+    assert!(writes(&mut app).is_empty());
+    first.complete(a, Ok(Content::Image("image.png".into())), |t, r| deliver(&mut app, t, r));
+    let bytes = String::from_utf8(writes(&mut app)).unwrap();
+    assert!(bytes.contains("image.png") && bytes.ends_with("next"), "{bytes}");
+}
+
+#[test]
+fn failed_cancelled_and_full_pastes_release_their_slots() {
+    let mut queue = Order::default();
+    let mut delivered = Vec::new();
+    for i in 0..MAX_PENDING { assert!(queue.begin((1, 2), PasteTarget::Bound(i as u64))); }
+    assert!(!queue.begin((1, 2), PasteTarget::Bound(50)));
+    queue.complete(PasteTarget::Bound(1), Ok(Content::Text("next".into())), |_, _| panic!());
+    assert!(queue.bytes > 0);
+    queue.complete(PasteTarget::Bound(0), Err(io::ErrorKind::TimedOut.into()), |_, r| delivered.push(r.is_ok()));
+    assert_eq!(delivered, [false, true]);
+    assert_eq!(queue.bytes, 0);
+    assert!(queue.begin((1, 3), PasteTarget::Bound(99)));
+    queue.complete(PasteTarget::Bound(2), Ok(Content::Text("stale".into())), |_, _| panic!());
+    queue.complete(PasteTarget::Bound(99), Ok(Content::Text("current".into())), |_, r| delivered.push(r.is_ok()));
+    assert_eq!(delivered, [false, true, true]);
+    assert!(queue.pending.is_empty());
+}

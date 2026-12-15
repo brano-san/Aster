@@ -6,7 +6,7 @@ use aster_serial::settings::{self, Settings};
 use crossbeam_channel::{bounded, select, unbounded, Receiver, Sender};
 use std::io::{self, Write};
 use crate::session_output::Display;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 struct Keys(Sender<Input>);
@@ -22,12 +22,13 @@ impl Write for Keys {
     }
 }
 
-struct Line(Sender<Input>);
+struct Line(Sender<Input>, Arc<AtomicBool>);
 
 impl Pty for Line {
     fn resize(&self, _cols: u16, _rows: u16) {}
 
     fn kill(&self) {
+        self.1.store(true, Ordering::Release);
         let _ = self.0.send(Input::Close);
     }
 
@@ -42,6 +43,7 @@ pub struct Serial {
     input: Option<Sender<Input>>,
     applied_baud: Arc<AtomicU32>,
     can_retry: bool,
+    overrun: Arc<AtomicBool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -55,7 +57,7 @@ pub enum KeysAction {
 impl Serial {
     pub fn new(spec: &str, stream: Option<Stream>) -> Result<Self, String> {
         let settings = settings::parse(spec).map_err(|e| aster_core::i18n::t(&e).to_owned())?;
-        Ok(Self { settings, stream, input: None, applied_baud: Arc::default(), can_retry: false })
+        Ok(Self { settings, stream, input: None, applied_baud: Arc::default(), can_retry: false, overrun: Arc::default() })
     }
 
     pub fn connect(&mut self, connected: impl FnOnce() + Send + 'static, report: impl Fn(String) + Send + 'static) -> Spawned {
@@ -78,12 +80,19 @@ impl Serial {
         self.applied_baud.store(0, Ordering::Relaxed);
         let applied_baud = self.applied_baud.clone();
         self.input = Some(input.clone());
+        self.overrun = Arc::default();
+        let overrun = self.overrun.clone();
+        let cancelled = Arc::<AtomicBool>::default();
         let spawned = Spawned {
-            pty: Box::new(Line(input.clone())),
+            pty: Box::new(Line(input.clone(), cancelled.clone())),
             reader: Box::new(output.reader(drained)),
             writer: Box::new(Keys(input)),
             raw: None,
             wait: Box::new(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    output.finish();
+                    return None;
+                }
                 let code = match open(&settings) {
                     Ok(connection) => {
                         applied_baud.store(settings.baud, Ordering::Relaxed);
@@ -91,7 +100,7 @@ impl Serial {
                             DriverControl::Baud(baud) => applied_baud.store(baud, Ordering::Relaxed),
                             DriverControl::BaudFailed(baud, error) => report(aster_core::i18n::serial_baud_failed(baud, &error)),
                             DriverControl::BreakFailed(error) => report(aster_core::i18n::serial_break_failed(&error)),
-                        }, || report(aster_core::i18n::t("remote output exceeds the size limit").to_owned()))
+                        }, || overrun.store(true, Ordering::Release))
                     }
                     Err(error) => {
                         let message = match error.strip_prefix(&format!("Cannot open {}: ", settings.port)) {
@@ -108,6 +117,10 @@ impl Serial {
             }),
         };
         crate::stream::wrap_with_drain(spawned, self.stream.as_ref(), None)
+    }
+
+    pub fn take_overrun(&self) -> Option<String> {
+        self.overrun.swap(false, Ordering::AcqRel).then(|| aster_core::i18n::t("remote output exceeds the size limit").to_owned())
     }
 
     pub fn disconnected(&mut self, code: Option<u32>) -> bool {

@@ -11,14 +11,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LIMIT: usize = 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(1);
-type Worker = (std::sync::Weak<Sender<Message>>, JoinHandle<()>);
-static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
+type Worker = (std::sync::Weak<Mutex<State>>, JoinHandle<()>);
+static WORKERS: Mutex<Option<Vec<Worker>>> = Mutex::new(Some(Vec::new()));
 pub type Status = Arc<dyn Fn(u64, bool, Option<String>) + Send + Sync>;
 
-enum Message { Data(Vec<u8>), Mask(Option<Arc<Patterns>>), End }
+enum Message { Data(Vec<u8>), Mask(Option<Arc<Patterns>>) }
 
 struct Writer {
-    tx: Arc<Sender<Message>>,
+    tx: Sender<Message>,
     overflow: Arc<AtomicBool>,
 }
 
@@ -48,6 +48,8 @@ impl Log {
             return;
         };
         if state.writer.as_ref().is_some_and(|w| !w.overflow.load(Ordering::Acquire)) { return; }
+        let mut registry = WORKERS.lock().unwrap();
+        let Some(workers) = registry.as_mut() else { return };
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = bounded(512);
         let status = self.status.clone();
@@ -61,13 +63,15 @@ impl Log {
         });
         match handle {
             Ok(handle) => {
-                let mut workers = WORKERS.lock().unwrap();
                 workers.retain(|(_, handle)| !handle.is_finished());
-                let tx = Arc::new(tx);
-                workers.push((Arc::downgrade(&tx), handle));
+                workers.push((Arc::downgrade(&self.state), handle));
                 state.writer = Some(Writer { tx, overflow });
             }
-            Err(error) => (self.status)(serial, false, Some(error.to_string())),
+            Err(error) => {
+                drop(registry);
+                drop(state);
+                (self.status)(serial, false, Some(error.to_string()));
+            }
         }
     }
 
@@ -94,11 +98,18 @@ impl Log {
     }
 }
 
-pub fn shutdown() {
-    for (tx, handle) in std::mem::take(&mut *WORKERS.lock().unwrap()) {
-        if let Some(tx) = tx.upgrade() { let _ = tx.send(Message::End); }
-        let _ = handle.join();
+fn stop_recording(worker: &std::sync::Weak<Mutex<State>>) {
+    if let Some(state) = worker.upgrade() {
+        let mut state = state.lock().unwrap();
+        state.closed = true;
+        state.writer = None;
     }
+}
+
+pub fn shutdown() {
+    let workers = WORKERS.lock().unwrap().take().unwrap_or_default();
+    for (worker, _) in &workers { stop_recording(worker); }
+    for (_, handle) in workers { let _ = handle.join(); }
 }
 
 fn run(job: Job, base: Option<&Path>, pid: u32, rx: Receiver<Message>, failed: &AtomicBool, opened: impl FnOnce()) -> io::Result<()> {
@@ -114,7 +125,7 @@ fn run(job: Job, base: Option<&Path>, pid: u32, rx: Receiver<Message>, failed: &
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Message::Data(bytes)) => stream.feed(&bytes, &mut out)?,
             Ok(Message::Mask(patterns)) => stream.set_mask(patterns),
-            Ok(Message::End) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
         if Instant::now() >= next { out.flush()?; next = Instant::now() + Duration::from_secs(1); }

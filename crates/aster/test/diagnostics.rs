@@ -40,3 +40,17 @@ fn blocked_diagnostic_sink_does_not_block_frame() {
     let records: Vec<usize> = text.lines().skip(2).map(|s| s.parse().unwrap()).collect();
     assert_eq!(records, (0..CAPACITY).collect::<Vec<_>>());
 }
+
+#[test]
+fn startup_error_is_written_once_before_closing_diagnostics() {
+    let data: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+    let sink = Blocked { entered: bounded(1).0, resume: None, data: data.clone() };
+    let (writer, guard) = spawn(move || sink).unwrap();
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let run = || Err::<(), _>(aster_platform::PlatformError::new(-1, "window failed"));
+        assert!(guard.finish(run()).is_err());
+    });
+    let text = String::from_utf8(data.lock().unwrap().clone()).unwrap();
+    assert_eq!(text.matches("window failed").count(), 1);
+}

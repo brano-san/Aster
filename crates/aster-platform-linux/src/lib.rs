@@ -105,6 +105,10 @@ impl Platform for Linux {
         child_pipe::open(reader)
     }
 
+    fn child_input(writer: std::io::PipeWriter) -> std::io::Result<aster_platform::child_pipe::Sink> {
+        child_pipe::sink(writer)
+    }
+
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
         Self::prepare_child(command);
         command.spawn()

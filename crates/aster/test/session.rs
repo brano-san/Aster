@@ -159,7 +159,7 @@ fn transfer_controls_are_processed_even_when_the_writer_is_full() {
     let (notes, events) = unbounded();
     let transfer = Transfers::new(transfer);
     pump_transfers(rx, &transfer, &writer, |out| {
-        assert!(transfer.occupied());
+        assert!(!transfer.occupied());
         notes.send(out.note).unwrap();
     }, |_| false);
     assert_eq!(events.try_iter().collect::<Vec<_>>(), [Some(Note::Running), Some(Note::Ended)]);
@@ -170,11 +170,21 @@ fn transfer_controls_are_processed_even_when_the_writer_is_full() {
 fn stuck_reader_does_not_hold_shutdown() {
     let (_reader, drained) = bounded(0);
     let (session, cancelled) = bounded(0);
-    let stopped = Mutex::new(false);
-    assert!(finish_output(drained.clone(), cancelled.clone(), Some(Duration::ZERO), &stopped));
-    assert!(*stopped.lock().unwrap());
+    struct Idle;
+    impl Pty for Idle {
+        fn pid(&self) -> u32 { 4 }
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+    }
+    let pty: Arc<dyn Pty> = Arc::new(Idle);
+    let stopped = crate::pty_read::Stop::new(&pty);
+    let transfers = Transfers::new(Transfer::new(PathBuf::new()));
+    let _turn = transfers.turn();
+    assert!(finish_output(drained.clone(), cancelled.clone(), Some(Duration::ZERO), &stopped, None));
+    assert!(stopped.stopped());
+    assert!(transfers.turn_until(&stopped.cancelled).is_none());
     drop(session);
-    assert!(!finish_output(drained, cancelled, None, &Mutex::new(false)));
+    assert!(!finish_output(drained, cancelled, None, &crate::pty_read::Stop::new(&pty), None));
 }
 
 #[test]
@@ -380,4 +390,32 @@ fn masked_export_groups_writes_and_propagates_the_last_flush_error() {
     let mut bytes = Vec::new();
     write_masked(&mask, "sensitive\r\n\nок".as_bytes(), &mut bytes).unwrap();
     assert_eq!(bytes, "[redacted]\r\n\nок".as_bytes());
+}
+
+#[test]
+fn export_completion_survives_moving_the_pane_and_closing_its_window() {
+    #[derive(Clone)]
+    struct Sink(Sender<Option<WindowId>>);
+    impl aster_platform::Waker for Sink {
+        fn wake(&self) { self.0.send(None).unwrap(); }
+        fn wake_window(&self, id: WindowId) { self.0.send(Some(id)).unwrap(); }
+    }
+    let ctx = pump_context();
+    let (tx, rx) = unbounded();
+    let (release, gate) = bounded(1);
+    let (entered, saving) = bounded(1);
+    let wait = Duration::from_secs(5);
+    *ctx.flow.lock().unwrap() = OutputFlow::for_window(7, Sink(tx.clone()));
+    let completion = ctx.flow.lock().unwrap().completion();
+    save_output(1, || None, ctx.terminal.clone(), completion, move || {
+        entered.send(()).unwrap();
+        gate.recv_timeout(wait).unwrap();
+        Err(io::Error::other("export failed"))
+    });
+    saving.recv_timeout(wait).unwrap();
+    *ctx.flow.lock().unwrap() = OutputFlow::for_window(8, Sink(tx));
+    ctx.flow.lock().unwrap().frame_drawn();
+    release.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(wait).unwrap(), None);
+    assert!(ctx.terminal.lock().screen_text().contains("failed"));
 }

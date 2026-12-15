@@ -351,6 +351,8 @@ impl Pacer {
 pub struct OutputFlow {
     pub wake: Wake,
     exit: Wake,
+    #[cfg(test)]
+    draining: Option<Wake>,
     drawn: Arc<Mutex<Instant>>,
     cannot_draw: Arc<AtomicBool>,
 }
@@ -386,8 +388,17 @@ impl OutputFlow {
                 direct
             }
         };
-        Self { exit: wake.clone(), wake, drawn: Arc::new(Mutex::new(Instant::now())), cannot_draw: Default::default() }
+        Self { exit: wake.clone(), wake, #[cfg(test)] draining: None, drawn: Arc::new(Mutex::new(Instant::now())), cannot_draw: Default::default() }
     }
+
+    #[cfg(test)]
+    pub fn observe_delivery(&mut self, draining: Wake, output: Wake, exit: Wake) {
+        self.draining = Some(draining);
+        self.wake = output;
+        self.exit = exit;
+    }
+
+    pub fn completion(&self) -> Wake { self.exit.clone() }
 
     pub fn set_drawable(&self, drawable: bool) { self.cannot_draw.store(!drawable, Ordering::Relaxed); }
 
@@ -397,12 +408,13 @@ impl OutputFlow {
 }
 
 pub struct Session {
-    pub pty: Box<dyn Pty>,
+    pub pty: Arc<dyn Pty>,
     writer: Sender<Out>,
     ctx: Ctx,
     pump: Arc<PumpWorker>,
     can_type_secret: bool,
-    _lifetime: Sender<()>,
+    writable: Arc<AtomicBool>,
+    _lifetime: crate::pty_read::Lifetime,
 }
 
 pub enum SessionInput {
@@ -530,6 +542,12 @@ fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Transf
     let mut draining: Option<crossbeam_channel::Receiver<Instant>> = None;
     let mut confirmation: Option<crossbeam_channel::Receiver<Instant>> = None;
     let mut status = Outcome::default();
+    let cancel = || {
+        let mut turn = transfer.turn();
+        let mut out = turn.cancel();
+        let _delivery = turn.delivery();
+        deliver(&mut out);
+    };
     loop {
         let command = if let Some(sent) = &confirmation {
             crossbeam_channel::select_biased! {
@@ -539,7 +557,11 @@ fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Transf
                     if turn.waiting_for_receiver() {
                         match result {
                             Ok(when) => turn.control_written(when),
-                            Err(_) => deliver(&mut turn.cancel()),
+                            Err(_) => {
+                                let mut out = turn.cancel();
+                                let _delivery = turn.delivery();
+                                deliver(&mut out);
+                            }
                         }
                     }
                     continue;
@@ -556,7 +578,10 @@ fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Transf
                     Err(RecvTimeoutError::Timeout) => {
                         let mut turn = transfer.turn();
                         let expired = turn.expire(Instant::now());
-                        if let Some(mut out) = expired { deliver(&mut out); }
+                        if let Some(mut out) = expired {
+                            let _delivery = turn.delivery();
+                            deliver(&mut out);
+                        }
                         continue;
                     }
                     result => result.ok(),
@@ -574,7 +599,7 @@ fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Transf
             crossbeam_channel::select_biased! {
                 recv(commands) -> result => result.ok(),
                 recv(space) -> result => {
-                    if result.is_err() { deliver(&mut transfer.turn().cancel()); break; }
+                    if result.is_err() { cancel(); break; }
                     draining = None;
                     continue;
                 }
@@ -584,7 +609,7 @@ fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Transf
                 Err(TryRecvError::Empty) if writer.len() > PUMP_QUEUE => {
                     let (ready, sent) = bounded(1);
                     if writer.send(Out::ConfirmTransfer(ready)).is_err() {
-                        deliver(&mut transfer.turn().cancel());
+                        cancel();
                         break;
                     }
                     draining = Some(sent);
@@ -593,17 +618,21 @@ fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Transf
                 Err(TryRecvError::Empty) => {
                     let mut turn = transfer.turn();
                     let bytes = turn.poll(&mut status);
+                    let waiting = turn.waiting_for_receiver();
+                    let delivery = turn.delivery();
                     if let Some(bytes) = bytes {
                         if writer.send(Out::Transfer(bytes)).is_err() {
-                            deliver(&mut turn.cancel());
+                            drop(delivery);
+                            cancel();
                             break;
                         }
                     } else {
                         active = false;
-                        if turn.waiting_for_receiver() {
+                        if waiting {
                             let (ready, sent) = bounded(1);
                             if writer.send(Out::ConfirmTransfer(ready)).is_err() {
-                                deliver(&mut turn.cancel());
+                                drop(delivery);
+                                cancel();
                                 break;
                             }
                             confirmation = Some(sent);
@@ -634,6 +663,7 @@ fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Transf
         };
         active |= out.pump;
         if out.note == Some(Note::Ended) { active = false; draining = None; }
+        let _delivery = turn.delivery();
         deliver(&mut out);
     }
 }
@@ -642,15 +672,19 @@ fn finish_output(
     drained: crossbeam_channel::Receiver<()>,
     cancelled: crossbeam_channel::Receiver<()>,
     timeout: Option<Duration>,
-    stopped: &Mutex<bool>,
+    stopped: &crate::pty_read::Stop,
+    #[cfg(test)] draining: Option<Wake>,
 ) -> bool {
+    #[cfg(test)]
+    if let Some(waiting) = draining { waiting(); }
     let deadline = timeout.map_or_else(crossbeam_channel::never, crossbeam_channel::after);
     let publish = crossbeam_channel::select! {
         recv(drained) -> _ => true,
         recv(cancelled) -> _ => false,
         recv(deadline) -> _ => true,
     };
-    *stopped.lock().unwrap() = true;
+    stopped.cancel();
+    drop(stopped.publishing.lock().unwrap());
     publish
 }
 
@@ -687,6 +721,8 @@ impl Session {
         let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let Start { window, pane, downloads, exits, notes, flow, raw_output, log, log_job } = start;
         let wake = flow.exit.clone();
+        #[cfg(test)]
+        let draining = flow.draining.clone();
         let Spawned { pty, mut reader, writer, raw, wait } = spawned;
         if log_job.is_some() { log.set(log_job, pty.pid()); }
         terminal.lock().set_transport_repaints(pty.repaints_on_resize());
@@ -701,45 +737,58 @@ impl Session {
         let timeout = pty.output_may_stay_open().then_some(Duration::from_secs(2));
         let (lifetime, cancelled) = bounded(0);
         let (done, drained) = bounded(0);
-        let stopped = Arc::new(Mutex::new(false));
+        let pty: Arc<dyn Pty> = pty.into();
+        let stopped = crate::pty_read::Stop::new(&pty);
+        let lifetime = crate::pty_read::Lifetime { stop: stopped.clone(), _alive: lifetime };
+        let finishing_log = ctx.log.clone();
         let closing = stopped.clone();
         read_worker.run(move || {
             let mut buf = vec![0u8; 64 * 1024];
             let mut out = Outcome::default();
-            loop {
+            while closing.ready() {
                 match reader.read(&mut buf) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let stopped = closing.lock().unwrap();
-                        if *stopped { break; }
-                        let mut turn = incoming.turn();
+                        let Some(mut turn) = incoming.turn_until(&closing.cancelled) else { break };
+                        if closing.stopped() { break; }
                         let pending = turn.prefix_pending();
                         let plain = turn.input_into(&buf[..n], &mut out);
                         let prefix = !pending && turn.prefix_pending();
                         let pump = out.pump;
                         let recheck = prefix || out.note.is_some();
+                        let delivery = turn.delivery();
+                        let publishing = closing.publishing.lock().unwrap();
+                        if closing.stopped() { break; }
                         if let Some(bytes) = plain {
                             reading.deliver_slice(bytes, true, true);
                         } else {
                             reading.deliver(&mut out, true);
                         }
+                        drop(publishing);
+                        drop(delivery);
                         let scheduled = if pump { advance.send(Pump::Advance) } else { !recheck || advance.send(Pump::Recheck) };
                         if !scheduled {
+                            let Some(mut turn) = incoming.turn_until(&closing.cancelled) else { break };
                             turn.flush_prefix(&mut out);
+                            let mut cancelled = turn.cancel();
+                            let _delivery = turn.delivery();
+                            let _publishing = closing.publishing.lock().unwrap();
+                            if closing.stopped() { break; }
                             reading.deliver(&mut out, true);
-                            reading.deliver(&mut turn.cancel(), true);
+                            reading.deliver(&mut cancelled, true);
                         }
                     }
                 }
             }
-            let stopped = closing.lock().unwrap();
-            if !*stopped {
-                let mut turn = incoming.turn();
-                turn.flush_prefix(&mut out);
-                if !out.terminal.is_empty() { reading.deliver(&mut out, true); }
+            if !closing.stopped() {
+                if let Some(mut turn) = incoming.turn_until(&closing.cancelled) {
+                    turn.flush_prefix(&mut out);
+                    let _delivery = turn.delivery();
+                    let _publishing = closing.publishing.lock().unwrap();
+                    if !closing.stopped() && !out.terminal.is_empty() { reading.deliver(&mut out, true); }
+                }
             }
-            drop(stopped);
             reading.prompts.close();
             reading.log.finish();
             drop(done);
@@ -750,8 +799,12 @@ impl Session {
         let mut output = Writer { prompts: prompts.clone(), writer, raw, protected: protected_write, terminal: ctx.terminal.clone() };
         let report = ctx.notes.clone();
         let wake_writer = ctx.flow.clone();
+        let writable = Arc::new(AtomicBool::new(true));
+        let accepting = writable.clone();
         write_worker.run(move || {
-            if output.run(rx, batch_keys).is_err() {
+            let result = output.run(rx, batch_keys);
+            accepting.store(false, Ordering::Release);
+            if result.is_err() {
                 let _ = report.send((window, pane, id, SessionEvent::InputFailed));
                 (wake_writer.lock().unwrap().wake)();
             }
@@ -759,11 +812,13 @@ impl Session {
         wait_worker.run(move || {
             let code = wait();
             prompts.close();
-            if !finish_output(drained, cancelled, timeout, &stopped) { return; }
+            let publish = finish_output(drained, cancelled, timeout, &stopped, #[cfg(test)] draining);
+            finishing_log.finish();
+            if !publish { return; }
             let _ = exits.send((window, pane, id, code));
             wake();
         });
-        Ok(Session { pty, writer: tx, ctx, pump: pump_tx, can_type_secret, _lifetime: lifetime })
+        Ok(Session { pty, writer: tx, ctx, pump: pump_tx, can_type_secret, writable, _lifetime: lifetime })
     }
 
     pub fn id(&self) -> u64 { self.ctx.id }
@@ -773,35 +828,37 @@ impl Session {
     pub fn log_mask(&self, patterns: Option<Arc<aster_core::secret_mask::Patterns>>) { self.ctx.log.mask(patterns); }
 
     pub fn apply_environment(&self, env: crate::environment_set::Prepared, failed: impl FnOnce() + Send + 'static) -> bool {
+        if !self.accepts_input() { return false; }
         if env.reads.is_empty() {
             return !self.ctx.prompts.cancel() && self.writer.send(Out::Keys(env.command.into_bytes())).is_ok();
         }
-        if !self.can_type_secret || !self.ctx.prompts.reserve() { return false; }
+        if !self.can_type_secret || !self.pty.login_ready() || !self.ctx.prompts.reserve() { return false; }
         self.writer.send(Out::Environment(env, Box::new(failed))).is_ok()
     }
 
-    pub fn close_input(&self) { self.ctx.prompts.close(); }
+    pub fn close_input(&self) {
+        self.writable.store(false, Ordering::Release);
+        self.ctx.prompts.close();
+    }
 
     pub fn fill_secret(&self, expected: u64, secret: String) -> bool {
         self.id() == expected && self.type_secret(secret, true)
     }
 
     pub fn type_secret(&self, value: String, enter: bool) -> bool {
-        if !self.can_type_secret || self.ctx.prompts.cancel() { return false; }
+        if !self.accepts_input() || !self.can_type_secret || self.ctx.prompts.cancel() { return false; }
         let mut bytes = value.into_bytes();
         if enter { bytes.push(b'\r'); }
         self.writer.send(Out::Protected(bytes)).is_ok()
     }
 
-    pub fn input(&self, input: SessionInput) {
+    pub fn accepts_input(&self) -> bool { self.writable.load(Ordering::Acquire) }
+
+    pub fn input(&self, input: SessionInput) -> bool {
+        if !self.accepts_input() { return false; }
         self.ctx.prompts.cancel();
         let out = match input { SessionInput::Paste(job) => Out::Paste(job), SessionInput::Keys(bytes) => Out::Keys(bytes) };
-        let _ = self.writer.send(out);
-    }
-
-    pub fn write(&self, bytes: Vec<u8>) {
-        self.ctx.prompts.cancel();
-        let _ = self.writer.send(Out::Keys(bytes));
+        self.writer.send(out).is_ok()
     }
 
     pub fn send_files(&self, files: Vec<PathBuf>) {

@@ -156,3 +156,25 @@ fn replacing_or_closing_a_read_replies_once_and_ignores_late_completion() {
     assert!(transfers.take_clipboard(2).is_none());
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(1, true), (2, true)]);
 }
+
+include!("../../aster-platform/test/allocations.rs");
+
+#[test]
+fn character_iterators_have_no_heap_allocations() {
+    let text = "e\u{301}🙂";
+    let key = Key::Char('A');
+    let mut events = 0;
+    let counts = allocations(|| {
+        for _ in 0..5000 {
+            for mods in [Mods::NONE, ALT] {
+                for event in chars_for(key, mods, Some(std::hint::black_box(text))) {
+                    std::hint::black_box(event);
+                    events += 1;
+                }
+            }
+        }
+    });
+    eprintln!("chars_for calls=10000 events={events} allocation_counts={counts:?}");
+    assert_eq!(events, 10000 * text.chars().count());
+    assert_eq!(counts, (0, 0, 0));
+}

@@ -119,3 +119,69 @@ fn serial_backlog() {
     assert_eq!(code, Some(1));
     assert_eq!(commands.try_recv().unwrap(), Input::Close);
 }
+
+#[test]
+fn serial_rollback_never_opens_port() {
+    use crate::session::{OutputFlow, RawOutput, Session, Start};
+    use aster_vt::{Size, Terminal};
+    let (spawns, worker) = crate::local_spawn::LocalSpawns::new().unwrap();
+    let (events, received) = unbounded();
+    for failure in 0..3 {
+        let options = Stream { timestamps: Some(true), ..Default::default() };
+        let mut serial = Serial::new("COM3:19200", Some(options)).unwrap();
+        let opened = events.clone();
+        let spawned = serial.connect_with(move |_| {
+            opened.send("open").unwrap();
+            let (_device, output) = unbounded();
+            let (input, _driver) = unbounded();
+            let (_done, exit) = bounded(1);
+            let (_feedback, control) = unbounded();
+            opened.send("connected").unwrap();
+            Ok(session::Connection { output, input, exit, control })
+        }, |_| {});
+        let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+        let start = Start {
+            log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
+            flow: OutputFlow::new(|| {}), raw_output: RawOutput::default(), window: 1, pane: 2,
+            downloads: Default::default(), exits: unbounded().0, notes: unbounded().0,
+        };
+        crate::worker::fail_after(failure);
+        let (_, mut child) = Session::try_start(start, spawned, terminal).err().unwrap();
+        let done = events.clone();
+        let wait = child.wait;
+        child.wait = Box::new(move || {
+            let code = wait();
+            done.send("cleaned").unwrap();
+            code
+        });
+        spawns.rollback(*child, false);
+        assert_eq!(received.recv_timeout(WAIT).unwrap(), "cleaned");
+    }
+    drop(spawns);
+    worker.finish();
+}
+
+#[test]
+fn overrun_survives_the_last_clear_screen_block() {
+    let mut serial = Serial::new("COM3:19200", None).unwrap();
+    let (device, output) = unbounded();
+    let (input, commands) = unbounded();
+    let (finished, exit) = bounded(1);
+    let (_feedback, control) = unbounded();
+    let (notice, in_band) = unbounded();
+    let tail = b"\x1b[2J\x1b]";
+    device.send(vec![42; crate::session_output::DISPLAY_LIMIT - tail.len()]).unwrap();
+    device.send(tail.to_vec()).unwrap();
+    device.send(vec![1]).unwrap();
+    let mut spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), move |s| notice.send(s).unwrap());
+    let wait = std::thread::spawn(spawned.wait);
+    assert_eq!(commands.recv_timeout(WAIT).unwrap(), Input::Close);
+    finished.send(0).unwrap();
+    let mut bytes = Vec::new();
+    spawned.reader.read_to_end(&mut bytes).unwrap();
+    assert!(bytes.ends_with(tail));
+    assert_eq!(wait.join().unwrap(), Some(1));
+    assert!(in_band.is_empty());
+    assert_eq!(serial.take_overrun().as_deref(), Some(aster_core::i18n::t("remote output exceeds the size limit")));
+    assert_eq!(serial.take_overrun(), None);
+}

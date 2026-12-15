@@ -99,10 +99,10 @@ fn rejected_profile_keeps_existing_pane_and_never_returns_its_id() {
     let mut app = App::new(Config::default(), vec![Profile::new("local:a", "Build", "shell", &[])], true, None, Arc::new(|| {}));
     app.open_default_tab();
     let first = app.cli_focused_id().unwrap();
-    assert!(launch_pane(&mut app, Command::Profile { name: "missing".into() }, None).is_err());
+    assert!(launch_pane(&mut app, Command::Profile { name: "missing".into() }, None, true).is_err());
     assert_eq!(app.cli_focused_id(), Some(first));
     assert_eq!(app.tab_count(), 1);
-    let next = launch_pane(&mut app, Command::Profile { name: "Build".into() }, None).unwrap();
+    let next = launch_pane(&mut app, Command::Profile { name: "Build".into() }, None, true).unwrap().unwrap();
     assert_ne!(first, next);
 }
 
@@ -179,4 +179,102 @@ fn failed_request_returns_its_data_once_and_allows_retry() {
         assert_eq!(result.as_deref(), root);
     }
     assert!(rx.is_empty());
+}
+
+#[test]
+fn deferred_profile_is_accepted_once_only_without_an_id_request() {
+    use aster_core::input::{Event, Key, Mods};
+    for require_id in [false, true] {
+        let local = Profile::new("local:a", "Shell", "shell", &[]);
+        let mut template = Profile::new("custom:t", "Template", "", &[]);
+        let mut options = aster_core::layout_start::Options::default();
+        options.params.insert("project".into(), "default".into());
+        template.layout = Some(aster_core::session::ProfileLayout::Pane { profile: local.id.clone(), cwd: None, options: Box::new(options) });
+        let mut app = App::new(Config::default(), vec![local, template], true, None, Arc::new(|| {}));
+        app.open_default_tab();
+        let launch = launch_pane(&mut app, Command::Profile { name: "Template".into() }, None, require_id);
+        assert_eq!(launch.is_ok(), !require_id);
+        assert_eq!(app.tab_count(), 1);
+        app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+        assert_eq!(app.tab_count(), if require_id { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn resumed_shell_has_one_owner_in_either_restore_order() {
+    let open = || {
+        let mut app = App::new(Config::default(), vec![Profile::new("local:a", "Build", "shell", &[])], true, None, Arc::new(|| {}));
+        app.open_default_tab();
+        app
+    };
+    let mut previous = open();
+    let mut resumed = open();
+    let old = previous.cli_focused_id().unwrap();
+    let new = resumed.cli_focused_id().unwrap();
+    previous.set_pane_host_id(old, Some(42));
+    crate::local_spawn::claim_host(&mut previous, None, 42);
+    crate::local_spawn::claim_host(&mut resumed, Some(new), 42);
+    let snapshots = [previous.session_snapshot(), resumed.session_snapshot()];
+    assert_eq!(crate::pty_host::restore_ids(&snapshots), [None, Some(42)]);
+    let [old, new] = snapshots;
+    assert_eq!(crate::pty_host::restore_ids(&[new, old]), [Some(42), None]);
+}
+
+#[test]
+fn locked_launch_rejects_both_id_modes_without_late_execution() {
+    let mut queue = Vec::new();
+    for command in [Command::Profile { name: "missing".into() }, Command::Run { command: vec!["run".into()], pause: false, dir: None }] {
+        for print_id in [false, true] {
+            let request = Request { command: command.clone(), cwd: None };
+            assert_eq!(defer_forward(&mut queue, request, print_id), Err("configuration is locked".into()));
+        }
+    }
+    assert!(queue.is_empty());
+    let request = Request { cwd: None, command: Command::Window };
+    assert_eq!(defer_forward(&mut queue, request.clone(), false), Ok(String::new()));
+    assert_eq!(queue, [request.encode()]);
+}
+
+use aster_gfx::text::{FontMetrics, FontStyle, Gfx, GlyphBitmap, GlyphKey, ShapedText, TextBackend};
+
+pub(crate) struct Font;
+impl TextBackend for Font {
+    fn shape(&mut self, text: &str, _: FontStyle, out: &mut ShapedText) {
+        out.glyphs.clear();
+        out.width = text.len() as f32 * 8.0;
+    }
+    fn rasterize(&mut self, _: GlyphKey, _: &mut GlyphBitmap) -> bool { false }
+    fn metrics(&mut self, _: FontStyle) -> FontMetrics { FontMetrics { ascent: 12.0, descent: 4.0 } }
+}
+
+#[test]
+fn retry_timer_requests_a_real_frame_and_spawns_the_pending_pane_once() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut surface = crate::render_state::Retry::default();
+    let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "shell", &[])], true, None, Arc::new(|| {}));
+    app.open_default_tab();
+    let mut gfx = Gfx::new(Font, 1024);
+    let mut renderer = None;
+    let mut frames = 0;
+    let mut starts = 0;
+    let mut requests = 0;
+    let mut attempts = 0;
+    let viewport = (1000, 700, 1.0, false);
+    let mut create = || {
+        attempts += 1;
+        if attempts == 1 { Err(()) } else { Ok(()) }
+    };
+    assert!(prepare_frame(&mut surface, &mut renderer, &mut app, &mut gfx, &mut create, viewport).is_err());
+    assert_eq!(surface.failed(now), Some(100));
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::Spawn { .. })));
+    surface.on_timer(now + Duration::from_millis(100), |_| panic!(), || requests += 1);
+    assert_eq!(requests, 1);
+    for _ in 0..2 {
+        assert!(prepare_frame(&mut surface, &mut renderer, &mut app, &mut gfx, &mut create, viewport).unwrap());
+        frames += 1;
+        starts += app.take_effects().iter().filter(|e| matches!(e, Effect::Spawn { .. })).count();
+        assert_eq!(starts, 1);
+    }
+    assert_eq!((attempts, frames), (2, 2));
 }

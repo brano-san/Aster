@@ -180,3 +180,35 @@ fn coalesced_stream_retries_in_round_robin_and_observes_mask_deadlines() {
     assert_eq!(run(400, true), (vec![(2, "first ".into(), 0)], Some(2200)));
     assert_eq!(run(2200, true), (vec![(2, "tail".into(), 0)], None));
 }
+
+#[test]
+fn one_notification_covers_interleaved_updates_to_all_panes() {
+    let outputs = (0..64).map(|_| RawOutput::default()).collect::<Vec<_>>();
+    let sources: Sources = outputs.iter().enumerate().map(|(i, o)| (i as u64, o.reader().0)).collect();
+    let mut work = Schedule::new();
+    let now = Instant::now();
+    work.enable(&sources, true);
+    work.events.try_recv().unwrap();
+    work.notified(now);
+    work.prepare(&sources, now + BATCH);
+    let mut wakes = 0;
+    for output in &outputs {
+        output.append(b"x");
+        if work.events.try_recv().is_ok() {
+            work.notified(now + BATCH);
+            wakes += 1;
+        }
+    }
+    work.prepare(&sources, now + BATCH * 2);
+    eprintln!("changed={} notifications={wakes}", work.ready.len());
+    assert_eq!(work.ready.len(), 64);
+    assert_eq!(wakes, 1);
+    outputs[3].append(b"y");
+    work.events.try_recv().unwrap();
+    work.notified(now + BATCH * 2);
+    work.prepare(&sources, now + BATCH * 3);
+    assert_eq!(work.ready, BTreeSet::from([3]));
+    work.enable(&sources, false);
+    work.enable(&sources, true);
+    assert_eq!(work.events.len(), 1);
+}

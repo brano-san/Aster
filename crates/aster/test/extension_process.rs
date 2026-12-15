@@ -16,18 +16,18 @@ fn rpc_write_and_clipboard_require_their_own_permission() {
 #[test]
 fn command_reserve_keeps_fifo_order_and_reports_full_and_disconnected() {
     let (input, queue) = bounded(CAPACITY);
-    let mut process = Process { input: Some(input), thread: thread::spawn(|| {}) };
+    let mut process = Process { used: Default::default(), actions: Default::default(), input: Some(input), thread: thread::spawn(|| {}) };
     for _ in 0..CAPACITY - COMMAND_RESERVE { assert!(process.output(1, "output", 0)); }
     assert!(!process.output(1, "overflow", 0));
-    for _ in 0..COMMAND_RESERVE { process.send("run", "title", None).unwrap(); }
-    assert_eq!(process.send("extra", "title", None), Err(CommandError::Busy));
-    for _ in 0..CAPACITY - COMMAND_RESERVE { assert!(queue.try_recv().unwrap().contains("pane/output")); }
-    for _ in 0..COMMAND_RESERVE { assert!(queue.try_recv().unwrap().contains("command/run")); }
+    for _ in 0..COMMAND_RESERVE { process.send("run", "title", None, || {}).unwrap(); }
+    assert_eq!(process.send("extra", "title", None, || {}), Err(CommandError::Busy));
+    for _ in 0..CAPACITY - COMMAND_RESERVE { assert!(queue.try_recv().unwrap().line.contains("pane/output")); }
+    for _ in 0..COMMAND_RESERVE { assert!(queue.try_recv().unwrap().line.contains("command/run")); }
     assert!(queue.is_empty());
     drop(queue);
-    assert_eq!(process.send("run", "", None), Err(CommandError::Stopped));
+    assert_eq!(process.send("run", "", None, || {}), Err(CommandError::Stopped));
     process.stop();
-    assert_eq!(process.send("run", "", None), Err(CommandError::Stopped));
+    assert_eq!(process.send("run", "", None, || {}), Err(CommandError::Stopped));
     process.thread.join().unwrap();
 }
 
@@ -107,4 +107,82 @@ fn pane_output_matches_the_rpc_encoder_including_escapes_and_utf8_limit() {
         assert!(line.ends_with('\n'));
         if text == boundary { assert_eq!(line.capacity(), text.len() + 128); }
     }
+}
+
+#[test]
+fn removed_extension_cannot_deliver_pending_actions() {
+    let source = crate::extension_actions::Source::default();
+    let mut pending = crate::extension_actions::Pending::default();
+    let (input, _rx) = bounded(CAPACITY);
+    let mut process = Process { used: Default::default(), actions: source.clone(), input: Some(input), thread: thread::spawn(|| {}) };
+    for _ in 0..17 {
+        source.push(Action::Write("old".into()), false, |s| pending.push("same".into(), s)).unwrap();
+    }
+    source.push(Action::Clipboard("old".into()), false, |_| panic!()).unwrap();
+    let mut count = 0;
+    assert!(pending.drain(|_, _| count += 1));
+    assert_eq!(count, 16);
+    process.stop();
+    process.thread.join().unwrap();
+    pending.push("same".into(), source.clone());
+    let fresh = crate::extension_actions::Source::default();
+    fresh.push(Action::Write("new".into()), false, |s| pending.push("same".into(), s)).unwrap();
+    let mut tail = Vec::new();
+    assert!(!pending.drain(|_, action| tail.push(action)));
+    assert_eq!(tail.len(), 1);
+    assert!(matches!(&tail[0], Action::Write(text) if text == "new"));
+    assert!(source.push(Action::Write("late".into()), false, |_| {}).is_err());
+}
+
+#[test]
+fn command_reserve_covers_messages_waiting_for_stdin() {
+    let (input, queue) = bounded(CAPACITY);
+    let process = Process { used: Default::default(), actions: Default::default(), input: Some(input), thread: thread::spawn(|| {}) };
+    let (out, blocked) = bounded(CAPACITY);
+    for _ in 0..CAPACITY - COMMAND_RESERVE {
+        assert!(process.output(1, "output", 0));
+        out.try_send(queue.recv().unwrap()).unwrap();
+    }
+    assert!(!process.output(1, "extra", 0));
+    let (errors, failed) = bounded(COMMAND_RESERVE);
+    for window in 2..2 + COMMAND_RESERVE {
+        let post = errors.clone();
+        process.send("run", "title", None, move || post.send(window).unwrap()).unwrap();
+        out.try_send(queue.recv().unwrap()).unwrap();
+    }
+    assert_eq!(blocked.len(), CAPACITY);
+    assert_eq!(process.send("extra", "title", None, || {}), Err(CommandError::Busy));
+    let mut bytes = Vec::new();
+    for _ in 0..CAPACITY - COMMAND_RESERVE { blocked.recv().unwrap().write(&mut bytes).unwrap(); }
+    assert!(String::from_utf8_lossy(&bytes).contains("pane/output"));
+    bytes.clear();
+    blocked.recv().unwrap().write(&mut bytes).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("command/run"));
+    drop(out);
+    drop(blocked);
+    assert_eq!(failed.try_iter().collect::<Vec<_>>(), [3, 4, 5]);
+    assert!(process.output(1, "resumed", 1));
+    process.thread.join().unwrap();
+}
+
+#[test]
+fn extension_stop_releases_blocked_stdin() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut inherited = reader.try_clone().unwrap();
+    drop(reader);
+    let (out, outgoing) = bounded(1);
+    let (errors, failures) = bounded(1);
+    let packet = Packet { line: "x".repeat(4 * 1024 * 1024), used: None, failed: Some(Box::new(move || { let _ = errors.send(()); })) };
+    out.send(packet).unwrap();
+    drop(out);
+    let worker = start_writer(crate::Native::child_input(writer).unwrap(), outgoing).unwrap();
+    inherited.read_exact(&mut [0]).unwrap();
+    let (joined, done) = bounded(1);
+    let cleanup = thread::spawn(move || { drop(worker); let _ = joined.send(()); });
+    let closed = done.recv_timeout(Duration::from_secs(5));
+    let failure = failures.recv_timeout(Duration::from_secs(2));
+    drop(inherited);
+    cleanup.join().unwrap();
+    closed.unwrap();
+    failure.unwrap();
 }

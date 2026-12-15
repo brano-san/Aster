@@ -34,3 +34,26 @@ fn global_requests_dominate_and_new_signals_survive_dispatch() {
     assert_eq!(collect(targets.take()), [3]);
     assert!(collect(targets.take()).is_empty());
 }
+
+#[test]
+fn batches_preserve_order_and_coalesce_repeats() {
+    for count in [1u64, 4, 64] {
+        let targets = Targets::default();
+        for id in (1..=count).rev() {
+            assert_eq!(targets.request(Some(id)), id == count);
+            assert!(!targets.request(Some(id)));
+        }
+        let batch = targets.take();
+        let heap = 0;
+        assert!(matches!(batch, Batch::One(_) | Batch::Nearby { .. }));
+        eprintln!("targets={count} inline_bytes={} heap_bytes={heap}", size_of::<Batch>());
+        let mut woke = Vec::new();
+        batch.dispatch(0..=65, |id| *id, |id| woke.push(id));
+        assert_eq!(woke, (1..=count).collect::<Vec<_>>());
+    }
+    let targets = Targets::default();
+    for id in [4, 5, 3, 66, 2, 1, 200, u64::MAX, 1] { targets.request(Some(id)); }
+    let mut woke = Vec::new();
+    targets.take().dispatch([66, 1, 3, 5, 2, 71, 4, 200, u64::MAX], |id| *id, |id| woke.push(id));
+    assert_eq!(woke, [66, 1, 3, 5, 2, 4, 200, u64::MAX]);
+}

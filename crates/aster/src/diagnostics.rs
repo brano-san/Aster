@@ -32,6 +32,13 @@ impl Write for Writer {
 
 pub struct Guard(Writer);
 
+impl Guard {
+    pub fn finish(self, result: Result<(), aster_platform::PlatformError>) -> Result<(), aster_platform::PlatformError> {
+        if let Err(e) = &result { tracing::error!("{} (0x{:08X})", e.localized(), e.code as u32); }
+        result
+    }
+}
+
 impl Drop for Guard {
     fn drop(&mut self) {
         let start = Instant::now();

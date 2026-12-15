@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[cfg(test)]
+include!("../../aster-platform/test/allocations.rs");
+
 mod accessibility;
 mod graphics_file;
 mod power;
@@ -88,6 +91,13 @@ pub(crate) fn dark_mode() -> bool {
 
 pub struct Windows;
 
+fn cancel_pipe(thread: &std::thread::JoinHandle<()>) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::IO::CancelSynchronousIo;
+    unsafe { let _ = CancelSynchronousIo(HANDLE(thread.as_raw_handle())); }
+}
+
 impl Platform for Windows {
     const TRAY_SUPPORTED: bool = true;
     type SleepGuard = power::Guard;
@@ -103,16 +113,13 @@ impl Platform for Windows {
     }
 
     fn child_pipe(reader: std::io::PipeReader) -> std::io::Result<aster_platform::child_pipe::Pipe> {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::IO::CancelSynchronousIo;
-        Ok(aster_platform::child_pipe::Pipe {
-            input: Box::new(reader),
-            interrupt: Box::new(|thread| unsafe {
-                let _ = CancelSynchronousIo(HANDLE(thread.as_raw_handle()));
-            }),
-        })
+        Ok(aster_platform::child_pipe::Pipe { input: Box::new(reader), interrupt: Box::new(cancel_pipe) })
     }
+
+    fn child_input(writer: std::io::PipeWriter) -> std::io::Result<aster_platform::child_pipe::Sink> {
+        Ok(aster_platform::child_pipe::Sink { output: Box::new(writer), interrupt: Box::new(cancel_pipe) })
+    }
+
 
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
         use std::os::windows::process::CommandExt;

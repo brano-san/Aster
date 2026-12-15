@@ -131,6 +131,65 @@ fn reserve(dir: &Path, time: SystemTime) -> io::Result<(PathBuf, File)> {
     Err(io::Error::other("could not reserve an image file"))
 }
 
+const MAX_PENDING: usize = 32;
+const MAX_PENDING_TEXT: usize = 64 * 1024 * 1024;
+type PasteTarget = aster_core::input::PasteTarget;
+type Destination = (aster_core::panes::PaneId, u64);
+type ResultSlot = (PasteTarget, Option<io::Result<Content>>);
+
+#[derive(Default)]
+pub struct Order {
+    destination: Option<Destination>,
+    pending: std::collections::VecDeque<ResultSlot>,
+    bytes: usize,
+}
+
+fn size(result: &io::Result<Content>) -> usize {
+    match result { Ok(Content::Text(text)) => text.capacity(), _ => 0 }
+}
+
+impl Order {
+    pub fn first(&self) -> Option<PasteTarget> { self.pending.front().map(|(target, _)| *target) }
+
+    pub fn begin(&mut self, destination: Destination, target: PasteTarget) -> bool {
+        if self.destination != Some(destination) {
+            self.destination = Some(destination);
+            self.pending.clear();
+            self.bytes = 0;
+        }
+        if self.pending.len() >= MAX_PENDING { return false; }
+        self.pending.push_back((target, None));
+        true
+    }
+
+    pub fn complete(&mut self, target: PasteTarget, mut result: io::Result<Content>, mut deliver: impl FnMut(PasteTarget, io::Result<Content>)) {
+        let immediately = self.pending.front().is_some_and(|(t, _)| *t == target);
+        let Some((_, slot)) = self.pending.iter_mut().find(|(t, _)| *t == target) else { return };
+        if slot.is_some() { return; }
+        if !immediately && size(&result) > MAX_PENDING_TEXT - self.bytes {
+            result = Err(io::ErrorKind::ResourceBusy.into());
+        }
+        self.bytes += size(&result);
+        *slot = Some(result);
+        while self.pending.front().is_some_and(|(_, result)| result.is_some()) {
+            let (target, result) = self.pending.pop_front().unwrap();
+            let result = result.unwrap();
+            self.bytes -= size(&result);
+            deliver(target, result);
+        }
+    }
+}
+
+pub fn deliver(app: &mut aster_core::app::App, target: PasteTarget, result: io::Result<Content>) {
+    match result {
+        Ok(Content::Text(text)) => app.on_event(target.event(text)),
+        Ok(Content::Image(local)) => app.clipboard_image(target, Ok(local)),
+        Err(e) if e.kind() == io::ErrorKind::ResourceBusy => app.clipboard_failed(target, &e),
+        Err(e) if app.wants_clipboard_image(target) => app.clipboard_image(target, Err(e)),
+        Err(e) => app.clipboard_failed(target, &e),
+    }
+}
+
 type Reply = Box<dyn FnOnce(io::Result<Content>) + Send>;
 
 #[derive(Clone)]

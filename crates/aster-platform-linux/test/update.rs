@@ -28,9 +28,9 @@ fn download_errors_omit_the_url() {
 #[test]
 fn redirect_lengths_do_not_describe_the_final_body() {
     let length = AtomicU64::new(0);
-    read_lengths(&b"HTTP/1.1 302 Found\nContent-Length: 30\n\nHTTP/2 200\n\n"[..], &length);
+    read_lengths(&b"HTTP/1.1 302 Found\nContent-Length: 30\n\nHTTP/2 200\n\n"[..], &length).unwrap();
     assert_eq!(length.load(Ordering::Acquire), 0);
-    read_lengths(&b"HTTP/2 200\nContent-Length: 50\n"[..], &length);
+    read_lengths(&b"HTTP/2 200\nContent-Length: 50\n"[..], &length).unwrap();
     assert_eq!(length.load(Ordering::Acquire), 50);
     assert!(curl().get_args().any(|arg| arg == "--globoff"));
 }
@@ -50,11 +50,32 @@ fn full_headers_leave_room_for_the_entire_response_and_limit_probe() {
 fn manifest_redirect_then_404_means_no_release() {
     for code in [404, 503] {
         let headers = format!("HTTP/1.1 302 Found\r\nContent-Length: 42\r\n\r\nHTTP/2 {code}\r\nContent-Length: 4\r\n\r\n");
-        let (status, total) = read_lengths(headers.as_bytes(), &AtomicU64::new(0));
+        let (status, total) = read_lengths(headers.as_bytes(), &AtomicU64::new(0)).unwrap();
         assert_eq!(total, None);
         assert_eq!(check_response(status).unwrap_err().code, code);
     }
-    let (status, total) = read_lengths(&b"HTTP/2 200\nContent-Length: 0\n"[..], &AtomicU64::new(0));
+    let (status, total) = read_lengths(&b"HTTP/2 200\nContent-Length: 0\n"[..], &AtomicU64::new(0)).unwrap();
     assert!(check_response(status).is_ok());
     assert_eq!(total, Some(0));
+}
+
+#[test]
+fn binary_redirect_headers_do_not_hide_final_status() {
+    for code in [404, 503, 200] {
+        let mut bytes = b"HTTP/1.1 302 Found\r\nX-Trace: \xff\r\n\r\n".to_vec();
+        bytes.extend(format!("HTTP/2 {code}\r\nX-Trace: ").bytes());
+        bytes.extend(b"\xff\r\nContent-Length: 12\r\n\r\n");
+        let (status, total) = read_lengths(bytes.as_slice(), &AtomicU64::default()).unwrap();
+        assert_eq!(status, Some(code));
+        assert_eq!(total, (code == 200).then_some(12));
+    }
+}
+
+#[test]
+fn header_read_failure_is_not_an_empty_response() {
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Err(ErrorKind::BrokenPipe.into()) }
+    }
+    assert_eq!(read_lengths(Broken, &AtomicU64::default()).unwrap_err().kind(), ErrorKind::BrokenPipe);
 }

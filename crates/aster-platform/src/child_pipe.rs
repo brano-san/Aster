@@ -30,16 +30,47 @@ pub struct Worker {
     done: mpsc::Receiver<()>,
 }
 
+pub struct Sink {
+    pub output: Box<dyn io::Write + Send>,
+    pub interrupt: Interrupt,
+}
+
+struct CancellableWriter {
+    writer: Box<dyn io::Write + Send>,
+    stop: Arc<AtomicBool>,
+}
+
+impl io::Write for CancellableWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.stop.load(Ordering::Acquire) { return Err(io::ErrorKind::BrokenPipe.into()); }
+        self.writer.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> { self.writer.flush() }
+}
+
+impl Worker {
+    fn spawn(name: &str, interrupt: Interrupt, run: impl FnOnce(Arc<AtomicBool>) + Send + 'static) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let (finished, done) = mpsc::channel::<()>();
+        let thread = thread::Builder::new().name(name.into()).spawn(move || {
+            let _finished = finished;
+            run(cancelled);
+        })?;
+        Ok(Self { stop, interrupt, thread: Some(thread), done })
+    }
+}
+
 impl Pipe {
     pub fn spawn(self, run: impl FnOnce(&mut dyn Read) + Send + 'static) -> io::Result<Worker> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut reader = Cancellable { reader: self.input, stop: stop.clone() };
-        let (finished, done) = mpsc::channel::<()>();
-        let thread = thread::Builder::new().name("aster-child-output".into()).spawn(move || {
-            let _finished = finished;
-            run(&mut reader);
-        })?;
-        Ok(Worker { stop, interrupt: self.interrupt, thread: Some(thread), done })
+        Worker::spawn("aster-child-output", self.interrupt, move |stop| run(&mut Cancellable { reader: self.input, stop }))
+    }
+}
+
+impl Sink {
+    pub fn spawn(self, run: impl FnOnce(&mut dyn io::Write) + Send + 'static) -> io::Result<Worker> {
+        Worker::spawn("aster-child-input", self.interrupt, move |stop| run(&mut CancellableWriter { writer: self.output, stop }))
     }
 }
 

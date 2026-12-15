@@ -160,3 +160,21 @@ fn unchanged_lines_do_not_build_a_cell_or_byte_map() {
         }
     }
 }
+
+#[test]
+fn shutdown_closes_admission_before_draining_the_log() {
+    let log = Log::new(None, Arc::new(|_, _, _| {}));
+    let (tx, rx) = bounded(4);
+    let worker = Arc::downgrade(&log.state);
+    log.state.lock().unwrap().writer = Some(Writer { tx, overflow: Arc::default() });
+    log.record(b"one");
+    log.record(b"two");
+    stop_recording(&worker);
+    log.record(b"late");
+    let state = log.state.lock().unwrap();
+    assert!(state.closed && state.writer.is_none());
+    drop(state);
+    assert!(matches!(rx.try_recv(), Ok(Message::Data(bytes)) if bytes == b"one"));
+    assert!(matches!(rx.try_recv(), Ok(Message::Data(bytes)) if bytes == b"two"));
+    assert!(matches!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)));
+}

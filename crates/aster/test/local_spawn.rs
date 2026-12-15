@@ -73,7 +73,7 @@ fn old_completion_cannot_consume_replacement_after_move() {
 }
 
 #[test]
-fn cancelled_spawn_reaps_on_the_existing_cleanup_worker() {
+fn cancelled_spawn_kills_and_waits_on_separate_workers() {
     struct Child(Sender<std::thread::ThreadId>);
     impl Pty for Child {
         fn pid(&self) -> u32 { 42 }
@@ -97,7 +97,10 @@ fn cancelled_spawn_reaps_on_the_existing_cleanup_worker() {
     worker.finish();
     let id = order.recv().unwrap();
     assert_ne!(id, std::thread::current().id());
-    assert_eq!(order.try_iter().collect::<Vec<_>>(), [id, id]);
+    assert_eq!(order.recv().unwrap(), id);
+    let reaper = order.recv().unwrap();
+    assert_ne!(reaper, id);
+    assert_ne!(reaper, std::thread::current().id());
 }
 
 fn active_session(events: Sender<&'static str>) -> crate::session::Session {
@@ -176,11 +179,14 @@ fn partial_session_start_rolls_back_each_worker() {
         };
         crate::worker::fail_after(failure);
         let (_, child) = Session::try_start(start, spawned, terminal).err().unwrap();
-        spawns.rollback(*child);
+        spawns.rollback(*child, false);
         let (event, id) = order.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_ne!(id, std::thread::current().id());
         assert_eq!(event, "kill");
-        assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), ("wait", id));
+        let (event, reaper) = order.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(event, "wait");
+        assert_ne!(reaper, id);
+        assert_ne!(reaper, std::thread::current().id());
         assert!(ended.recv().is_err());
         assert!(activity.is_empty());
     }
@@ -191,4 +197,74 @@ fn partial_session_start_rolls_back_each_worker() {
     assert_eq!(activity.recv_timeout(Duration::from_secs(5)).unwrap(), "kill");
     drop(spawns);
     worker.finish();
+}
+
+#[test]
+fn failed_reattach_preserves_running_shell() {
+    use crate::session::{OutputFlow, RawOutput, Session, Start};
+    struct Attached(Sender<&'static str>);
+    impl Pty for Attached {
+        fn pid(&self) -> u32 { 42 }
+        fn host_session_id(&self) -> Option<u64> { Some(12) }
+        fn resize(&self, _: u16, _: u16) { self.0.send("resize").unwrap(); }
+        fn detach(&self) { self.0.send("detach").unwrap(); }
+        fn kill(&self) { self.0.send("kill").unwrap(); }
+    }
+    let (spawns, worker) = LocalSpawns::new().unwrap();
+    let (events, order) = unbounded();
+    for reattached in [true, false] {
+        for failure in 0..3 {
+            let spawned = Spawned {
+                pty: Box::new(Attached(events.clone())), reader: Box::new(io::empty()), writer: Box::new(io::sink()), raw: None,
+                wait: Box::new(|| panic!("host client")),
+            };
+            let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+            let start = Start {
+                log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
+                flow: OutputFlow::new(|| {}), raw_output: RawOutput::default(), window: 1, pane: 2,
+                downloads: Default::default(), exits: unbounded().0, notes: unbounded().0,
+            };
+            crate::worker::fail_after(failure);
+            let (_, child) = Session::try_start(start, spawned, terminal).err().unwrap();
+            assert_eq!(child.pty.host_session_id(), Some(12));
+            spawns.rollback(*child, reattached);
+            assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), if reattached { "detach" } else { "kill" });
+        }
+    }
+    drop(spawns);
+    worker.finish();
+    assert!(order.is_empty());
+}
+
+#[test]
+fn blocked_cancelled_wait_does_not_hold_neighboring_closes() {
+    struct Child;
+    impl Pty for Child {
+        fn pid(&self) -> u32 { 42 }
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+    }
+    let (spawns, worker) = LocalSpawns::new().unwrap();
+    let (events, order) = unbounded();
+    let (unblock, blocked) = bounded(1);
+    let waiting = events.clone();
+    let spawned = Spawned {
+        pty: Box::new(Child), reader: Box::new(io::empty()), writer: Box::new(io::sink()), raw: None,
+        wait: Box::new(move || { waiting.send("waiting").unwrap(); let _ = blocked.recv(); Some(0) }),
+    };
+    let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+    drop(Ready {
+        key: (1, 1), terminal, clear: false, replay: None, size: (80, 5), result: Some(Ok(spawned)),
+        cancelled: Arc::new(AtomicU8::new(CANCELLED)), previous: None, cleanup: spawns.cleanup.clone(), closing: spawns.closing.clone(),
+    });
+    assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), "waiting");
+    spawns.stop(active_session(events.clone()), true);
+    spawns.stop(active_session(events), false);
+    let first = order.recv_timeout(Duration::from_secs(5));
+    let second = first.as_ref().ok().and_then(|_| order.recv_timeout(Duration::from_secs(5)).ok());
+    unblock.send(()).unwrap();
+    drop(spawns);
+    worker.finish();
+    assert_eq!(first.unwrap(), "detach");
+    assert_eq!(second.unwrap(), "kill");
 }

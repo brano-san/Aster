@@ -29,3 +29,31 @@ fn cancel_follows_accept_delivery_and_next_offer_can_start() {
     });
     assert_eq!(order.try_iter().collect::<Vec<_>>(), [Some(Note::Running), Some(Note::Ended), Some(Note::Incoming)]);
 }
+
+#[test]
+fn cancel_is_accepted_while_terminal_delivery_is_paused() {
+    let transfers = Transfers::new(Transfer::new(PathBuf::new()));
+    let mut reading = transfers.turn();
+    let header = hex_header(Header::new(ZRQINIT, [0; 4]));
+    assert_eq!(reading.input(&header).note, Some(Note::Incoming));
+    let accepted = reading.accept();
+    let paused = reading.delivery();
+    let (events, order) = bounded(2);
+    let (cancelled, ready) = bounded(1);
+    std::thread::scope(|scope| {
+        let output = events.clone();
+        let control = &transfers;
+        scope.spawn(move || {
+            let mut turn = control.turn();
+            let stopped = turn.cancel();
+            cancelled.send(()).unwrap();
+            let _delivery = turn.delivery();
+            output.send(stopped.note).unwrap();
+        });
+        ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(order.is_empty());
+        events.send(accepted.note).unwrap();
+        drop(paused);
+    });
+    assert_eq!(order.try_iter().collect::<Vec<_>>(), [Some(Note::Running), Some(Note::Ended)]);
+}

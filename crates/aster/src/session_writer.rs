@@ -53,7 +53,13 @@ impl Prompts {
     }
 
     fn release(&self) {
-        let _ = self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| (state != CLOSED).then_some(IDLE));
+        let mut state = self.state.load(Ordering::Acquire);
+        while state != CLOSED {
+            match self.state.compare_exchange_weak(state, IDLE, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => state = actual,
+            }
+        }
     }
 
     fn waiting(&self) -> bool { self.state.load(Ordering::Acquire) == WAITING }
@@ -92,6 +98,7 @@ pub struct Writer {
 impl Writer {
     pub fn run(&mut self, input: Receiver<Out>, batch_keys: bool) -> io::Result<()> {
         let mut pending = None;
+        let mut batch = [0u8; 4096];
         while let Some(out) = pending.take().or_else(|| input.recv().ok()) {
             match out {
                 Out::Protected(bytes) => {
@@ -104,17 +111,24 @@ impl Writer {
                     if !result? { failed(); }
                 }
                 Out::Paste(job) => job.send(&mut self.writer)?,
-                Out::Keys(mut bytes) => {
-                    if batch_keys && bytes.len() < 4096 {
-                        for next in input.try_iter().take(input.len().min(4096)) {
+                Out::Keys(bytes) => {
+                    let mut count = 0;
+                    if batch_keys && bytes.len() < batch.len() {
+                        let mut len = bytes.len();
+                        for next in input.try_iter().take(input.len().min(batch.len())) {
                             match next {
-                                Out::Keys(more) if more.len() <= 4096 - bytes.len() => bytes.extend_from_slice(&more),
+                                Out::Keys(more) if more.len() <= batch.len() - len => {
+                                    if count == 0 { batch[..len].copy_from_slice(&bytes); }
+                                    batch[len..len + more.len()].copy_from_slice(&more);
+                                    len += more.len();
+                                    count = len;
+                                }
                                 other => { pending = Some(other); break; }
                             }
-                            if bytes.len() == 4096 { break; }
+                            if len == batch.len() { break; }
                         }
                     }
-                    write(&mut self.writer, &bytes)?;
+                    write(&mut self.writer, if count == 0 { &bytes } else { &batch[..count] })?;
                 }
                 Out::Transfer(bytes) => write(self.raw.as_mut().unwrap_or(&mut self.writer), &bytes)?,
                 Out::ConfirmTransfer(done) => { let _ = done.send(Instant::now()); }

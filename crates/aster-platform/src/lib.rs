@@ -248,7 +248,35 @@ pub type ProtectedWriter = Box<dyn Fn(Vec<u8>) -> std::io::Result<()> + Send>;
 
 pub mod host_transfer;
 
+#[derive(Default)]
+pub struct LoginGate {
+    ready: std::sync::atomic::AtomicBool,
+    notify: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl LoginGate {
+    pub fn ready(&self) -> bool { self.ready.load(std::sync::atomic::Ordering::Acquire) }
+
+    pub fn complete(&self) {
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
+        let notify = self.notify.lock().unwrap().take();
+        if let Some(notify) = notify { notify(); }
+    }
+
+    pub fn on_ready(&self, notify: Box<dyn FnOnce() + Send>) {
+        let mut slot = self.notify.lock().unwrap();
+        if self.ready() {
+            drop(slot);
+            notify();
+        } else {
+            *slot = Some(notify);
+        }
+    }
+}
+
 pub trait Pty: Send + Sync {
+    fn on_login(&self, notify: Box<dyn FnOnce() + Send>) { notify(); }
+    fn login_ready(&self) -> bool { true }
     fn batch_keys(&self) -> bool { false }
     fn output_may_stay_open(&self) -> bool { false }
     fn repaints_on_resize(&self) -> bool { false }
@@ -313,6 +341,7 @@ pub trait Platform: 'static {
         Err(PlatformError::new(0, "console delegation is unsupported"))
     }
     fn child_pipe(reader: std::io::PipeReader) -> std::io::Result<child_pipe::Pipe>;
+    fn child_input(writer: std::io::PipeWriter) -> std::io::Result<child_pipe::Sink>;
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child>;
     fn config_dir() -> Option<PathBuf>;
     fn home_dir() -> Option<PathBuf>;

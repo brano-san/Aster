@@ -390,3 +390,21 @@ fn host_empty_read_does_not_consume_or_wait() {
     output.read_to_end(&mut rest).unwrap();
     assert_eq!(rest, b"b");
 }
+
+#[test]
+fn raw_frames_reuse_the_data_buffer_and_skip_protected_input() {
+    use persistent::{RAW_DATA, PROTECTED_INPUT};
+    let mut counts = Vec::new();
+    for kinds in [[DATA, DATA], [RAW_DATA, RAW_DATA], [DATA, RAW_DATA]] {
+        PACK_ALLOCATIONS.set(0);
+        let mut writer = FrameWriter::new(io::sink());
+        for i in 0..65536 { writer.send(kinds[i % 2], &[1; 1024]).unwrap(); }
+        counts.push(PACK_ALLOCATIONS.get());
+        writer.send(PROTECTED_INPUT, b"secret").unwrap();
+        assert_ne!(writer.frame.last(), Some(&b't'));
+        writer.send(RAW_DATA, &[0; 65537]).unwrap();
+        assert!(writer.frame.capacity() <= 65542);
+    }
+    eprintln!("packs_64MiB_data_raw_mixed={counts:?}");
+    assert_eq!(counts, [1, 1, 1]);
+}

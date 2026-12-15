@@ -192,17 +192,25 @@ fn accessibility_updates_keep_selection_events_for_stable_and_reordered_tabs() {
         state.update(tree.clone());
         state.lock().events.clear();
         tree.nodes[0].name.push('!');
-        assert!(previous_index(&state.lock().tree, &tree).is_none());
+        assert!(matches!(previous_index(&state.lock().tree, &tree), Previous::Stable));
         state.update(tree.clone());
         assert!(state.lock().events.is_empty());
         tree.nodes.rotate_right(1);
         {
             let snapshot = state.lock();
-            let index = previous_index(&snapshot.tree, &tree).unwrap();
-            assert_eq!(index.len(), count);
-            assert_eq!(index[&tree.nodes[0].id], &tree.nodes[0]);
+            match previous_index(&snapshot.tree, &tree) {
+                Previous::Linear => assert_eq!(count, 16),
+                Previous::Indexed(index) => {
+                    assert_eq!(index.len(), count);
+                    assert_eq!(index[&tree.nodes[0].id], &tree.nodes[0]);
+                }
+                Previous::Stable => panic!(),
+            }
         }
-        state.update(tree.clone());
+        let reordered = tree.clone();
+        let counts = crate::allocations(|| state.update(reordered));
+        eprintln!("reordered nodes={count} allocation_counts={counts:?}");
+        assert_eq!(counts.0, if count == 16 { 1 } else { 2 });
         assert_eq!(state.lock().events, [(ROOT, UIA_StructureChangedEventId)]);
         state.lock().events.clear();
         tree.nodes[1].selected = true;

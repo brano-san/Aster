@@ -12,10 +12,28 @@ struct State {
     bytes: usize,
     closed: bool,
     overflow: bool,
+    login: bool,
+}
+
+#[derive(Default)]
+pub struct Control {
+    revoked: std::sync::atomic::AtomicBool,
+    abort: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Control {
+    pub fn revoked(&self) -> bool { self.revoked.load(std::sync::atomic::Ordering::Acquire) }
+
+    pub fn revoke(&self) {
+        self.revoked.store(true, std::sync::atomic::Ordering::Release);
+        let abort = self.abort.lock().unwrap().take();
+        if let Some(abort) = abort { abort(); }
+    }
 }
 
 #[derive(Default)]
 struct Shared {
+    control: Arc<Control>,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -29,12 +47,24 @@ pub fn subscribe() -> (Publisher, Subscriber) {
 }
 
 impl Publisher {
+    pub fn control(&self, abort: Box<dyn FnOnce() + Send>) -> Arc<Control> {
+        *self.0.control.abort.lock().unwrap() = Some(abort);
+        self.0.control.clone()
+    }
+
+    pub fn login_complete(&self) {
+        self.0.state.lock().unwrap().login = true;
+        self.0.ready.notify_one();
+    }
+
     pub fn push(&self, bytes: &Arc<[u8]>) -> bool {
         let mut state = self.0.state.lock().unwrap();
         if state.closed { return false; }
         if bytes.is_empty() { return true; }
         if bytes.len() > LIMIT - state.bytes {
             state.overflow = true;
+            drop(state);
+            self.0.control.revoke();
             return false;
         }
         let notify = state.bytes == 0;
@@ -62,7 +92,12 @@ impl Subscriber {
         let mut buffer = Vec::new();
         loop {
             let state = self.0.state.lock().unwrap();
-            let mut state = self.0.ready.wait_while(state, |s| s.bytes == 0 && !s.closed).unwrap();
+            let mut state = self.0.ready.wait_while(state, |s| s.bytes == 0 && !s.closed && !s.login).unwrap();
+            if std::mem::take(&mut state.login) {
+                drop(state);
+                write(&[])?;
+                continue;
+            }
             if state.bytes == 0 { return Ok(!state.overflow); }
             let block = state.blocks.pop_front();
             let bytes = match &block {
@@ -75,7 +110,9 @@ impl Subscriber {
                 }
             };
             state.bytes -= bytes.len();
+            let large = (state.spill.is_empty() && state.spill.capacity() > CHUNK * 2).then(|| std::mem::take(&mut state.spill));
             drop(state);
+            drop(large);
             write(bytes)?;
         }
     }

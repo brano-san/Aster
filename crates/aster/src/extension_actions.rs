@@ -9,6 +9,7 @@ const PER_PASS: usize = 16;
 
 #[derive(Default)]
 struct Queue {
+    revoked: bool,
     pending: VecDeque<(Action, bool)>,
     bytes: usize,
     skipped: usize,
@@ -24,9 +25,17 @@ fn bytes(action: &Action) -> usize {
 }
 
 impl Source {
+    pub fn revoke(&self) {
+        let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *queue = Queue { revoked: true, ..Default::default() };
+    }
+
     pub fn push(&self, action: Action, notification: bool, post: impl FnOnce(Self)) -> Result<(), RpcError> {
         let merge = notification && matches!(action, Action::Notify(_));
         let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.revoked {
+            return Err(RpcError { code: -32001, message: "Extension stopped".into(), data: None });
+        }
         let replaced = queue.pending.back().filter(|(_, replaceable)| merge && *replaceable).map(|(last, _)| bytes(last));
         let total = queue.bytes - replaced.unwrap_or(0) + bytes(&action);
         if total > MAX_BYTES || (replaced.is_none() && queue.pending.len() >= MAX_ACTIONS) {
@@ -45,11 +54,12 @@ impl Source {
         Ok(())
     }
 
-    fn pop(&self) -> Option<(Action, bool, usize)> {
+    fn deliver(&self, deliver: impl FnOnce(Action)) -> Option<(bool, usize)> {
         let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let (action, _) = queue.pending.pop_front()?;
         queue.bytes -= bytes(&action);
-        Some((action, !queue.pending.is_empty(), std::mem::take(&mut queue.skipped)))
+        deliver(action);
+        Some((!queue.pending.is_empty(), std::mem::take(&mut queue.skipped)))
     }
 }
 
@@ -66,9 +76,8 @@ impl Pending {
     pub fn drain(&mut self, mut deliver: impl FnMut(&str, Action)) -> bool {
         for _ in 0..PER_PASS {
             let Some((id, source)) = self.0.pop_front() else { break };
-            if let Some((action, more, skipped)) = source.pop() {
+            if let Some((more, skipped)) = source.deliver(|action| deliver(&id, action)) {
                 if skipped > 0 { tracing::debug!(extension = %id, skipped, "extension notifications coalesced or dropped"); }
-                deliver(&id, action);
                 if more { self.0.push_back((id, source)); }
             }
         }

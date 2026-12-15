@@ -39,6 +39,7 @@ struct Job {
 struct Queue {
     jobs: VecDeque<Job>,
     pending: Option<Receipt>,
+    rejected: bool,
     bytes: usize,
 }
 
@@ -113,13 +114,17 @@ impl Clipboard {
     pub fn read(&self, images: bool, receive: ClipboardReceiver) -> io::Result<()> {
         let deadline = Instant::now() + BUSY_LIMIT;
         let mut queue = self.queue.lock().unwrap();
-        let op = Operation::Read(images, receive, queue.pending.clone());
-        self.enqueue(&mut queue, Job { op, deadline, bytes: 0 })
+        let previous = if queue.rejected { Some(Arc::default()) } else { queue.pending.clone() };
+        let op = Operation::Read(images, receive, previous);
+        self.enqueue(&mut queue, Job { op, deadline, bytes: 0 })?;
+        queue.rejected = false;
+        Ok(())
     }
 
     fn publish(&self, bytes: usize, source: impl FnOnce() -> Source) -> io::Result<()> {
         let deadline = Instant::now() + BUSY_LIMIT;
         let mut queue = self.queue.lock().unwrap();
+        queue.rejected = true;
         let replaced = queue.jobs.back().filter(|job| matches!(job.op, Operation::Write(..))).map(|job| job.bytes);
         let retained = queue.bytes - replaced.unwrap_or(0);
         if bytes > MAX_BYTES - retained || (replaced.is_none() && queue.jobs.len() >= MAX_OPERATIONS) {
@@ -133,6 +138,7 @@ impl Clipboard {
         let op = Operation::Write(source(), receipt.clone(), self.failure.clone());
         self.enqueue(&mut queue, Job { op, deadline, bytes })?;
         queue.pending = Some(receipt);
+        queue.rejected = false;
         Ok(())
     }
 

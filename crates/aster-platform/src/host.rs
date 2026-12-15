@@ -39,7 +39,7 @@ impl<W: Write> FrameWriter<W> {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
         }
         let mut temporary = Vec::new();
-        let frame = if payload.len() <= 65536 && kind == DATA { &mut self.frame } else { &mut temporary };
+        let frame = if payload.len() <= 65536 && matches!(kind, DATA | persistent::RAW_DATA) { &mut self.frame } else { &mut temporary };
         frame.clear();
         if frame.capacity() < 6 + payload.len() {
             #[cfg(test)]

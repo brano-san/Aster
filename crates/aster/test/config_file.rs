@@ -383,3 +383,75 @@ fn later_commit_clears_only_its_save_error() {
     assert!(!writes.commit(0, Some("stale".into())));
     assert_eq!(writes.status(None), None);
 }
+
+#[test]
+fn failed_first_settings_write_keeps_both_edits() {
+    for conflict in [false, true] {
+        let dir = ConfigDir::new("failed-first");
+        let path = dir.file();
+        let access = ConfigAccess::default();
+        access.save_settings(&path, &mut Config::default(), "", None).unwrap();
+        let base = access.load(&path).unwrap();
+        let mut writes = SettingsWrites::default();
+        let write1 = writes.begin();
+        let write2 = writes.begin();
+        let mut first = base.clone();
+        first.terminal.font_size = 27.0;
+        let mut second = first.clone();
+        second.vault.remember_minutes = 46;
+        let queued = first.clone();
+        fs::write(&path, "[").unwrap();
+        assert!(write1.save(&access, &path, &mut first, "", base.clone()).is_err());
+        assert!(!writes.commit(1, Some("failed".into())));
+        assert!(writes.pending());
+        let mut external = base.clone();
+        external.profiles.push(aster_core::profile::Profile::new("extra", "Extra", "shell", &[]));
+        if conflict { external.terminal.font_size = 29.0; }
+        fs::write(&path, external.to_text()).unwrap();
+        let result = write2.save(&access, &path, &mut second, "", queued);
+        if conflict {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&path).unwrap(), external.to_text());
+        } else {
+            result.unwrap();
+            let saved = access.load(&path).unwrap();
+            assert_eq!(saved.terminal.font_size, 27.0);
+            assert_eq!(saved.vault.remember_minutes, 46);
+            assert_eq!(saved.profiles[0].id, "extra");
+        }
+    }
+}
+
+#[test]
+fn independent_profile_insertions_keep_their_neighbors_in_either_order() {
+    let profile = |id: &str| aster_core::profile::Profile::new(id, id, "shell", &[]);
+    for (encrypted, reversed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = ConfigDir::new("profile-order");
+        let path = dir.file();
+        let mut access = ConfigAccess::default();
+        let mut config = Config::default();
+        config.profiles.extend([profile("a"), profile("b")]);
+        let sealed = if encrypted { Vault::default().seal("master") } else { String::new() };
+        access.save_settings(&path, &mut config, &sealed, None).unwrap();
+        if encrypted { access.set_encryption(&path, &sealed, "master", true).unwrap(); }
+        let base = access.load(&path).unwrap();
+        let mut first = base.clone();
+        let mut second = base.clone();
+        first.profiles.insert(0, profile("p"));
+        first.profiles.insert(2, profile("x"));
+        second.profiles.push(profile("q"));
+        second.profiles.insert(1, profile("y"));
+        if reversed { std::mem::swap(&mut first, &mut second); }
+        access.save_settings(&path, &mut first, "", Some(&base)).unwrap();
+        access.save_settings(&path, &mut second, "", Some(&base)).unwrap();
+        let saved = access.load(&path).unwrap();
+        assert_eq!(saved.profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p", "a", "x", "y", "b", "q"]);
+        assert_eq!(saved.vault.sealed, sealed);
+        let mut edit = saved.clone();
+        edit.profiles[1].name = "one".into();
+        access.save_settings(&path, &mut edit, "", Some(&saved)).unwrap();
+        let mut conflict = saved.clone();
+        conflict.profiles[1].name = "two".into();
+        assert_eq!(access.save_settings(&path, &mut conflict, "", Some(&saved)).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    }
+}

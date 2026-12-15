@@ -137,12 +137,21 @@ fn busy_clipboard_bounds_bytes_and_deferred_wait() {
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
     let block = "x".repeat(4 * 1024 * 1024);
     for _ in 0..32 { clipboard.write(&block, None); }
+    {
+        let queue = clipboard.queue.lock().unwrap();
+        let held: usize = queue.jobs.iter().map(|job| match &job.op {
+            Operation::Write(Source::Text(text, html), ..) => text.len() + html.as_ref().map_or(0, String::len),
+            _ => 0,
+        }).sum();
+        println!("blocked jobs={} held_bytes={held} reserved={}", queue.jobs.len(), queue.bytes);
+        assert_eq!((queue.jobs.len(), held, queue.bytes), (1, block.len(), block.len()));
+    }
     let last = read(&clipboard, 1);
     release.send(()).unwrap();
     first.recv_timeout(Duration::from_secs(5)).unwrap();
     last.recv_timeout(Duration::from_secs(5)).unwrap();
     let (calls, bytes) = (writes.load(Ordering::SeqCst), bytes.load(Ordering::SeqCst));
-    println!("publications={calls} queued_text_bytes={bytes}");
+    println!("publications={calls} published_bytes={bytes}");
     assert_eq!((calls, bytes), (1, block.len()));
 }
 
@@ -204,4 +213,40 @@ fn full_clipboard_rejects_work_before_copying_payload() {
     assert!(clipboard.publish(1, || panic!()).is_err());
     release.send(()).unwrap();
     resume.send("folder".into()).unwrap();
+}
+
+#[test]
+fn rejected_copy_cannot_inherit_an_earlier_success() {
+    let (release, gate) = mpsc::channel();
+    let (ready, entered) = mpsc::channel();
+    let clipboard = Clipboard::start(CountWrites { ready, gate, started: false, bytes: Arc::default(), writes: Arc::default() }).unwrap();
+    clipboard.write("first", None);
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(clipboard.publish(MAX_BYTES + 1, || panic!()).is_err());
+    let (send, failed) = mpsc::channel();
+    clipboard.read(false, Box::new(move |result| send.send(result.err().map(|e| e.kind())).unwrap())).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(failed.recv_timeout(Duration::from_secs(5)).unwrap(), Some(io::ErrorKind::ResourceBusy));
+    assert_eq!(read(&clipboard, 1).recv_timeout(Duration::from_secs(5)).unwrap().1, "value");
+}
+
+#[test]
+fn reads_separate_copies_without_bypassing_the_byte_limit() {
+    let (release, gate) = mpsc::channel();
+    let (ready, entered) = mpsc::channel();
+    let clipboard = Clipboard::start(CountWrites { ready, gate, started: false, bytes: Arc::default(), writes: Arc::default() }).unwrap();
+    let first = read(&clipboard, 0);
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let block = "x".repeat(MAX_BYTES / 8);
+    for _ in 0..8 {
+        clipboard.write(&block, None);
+        clipboard.read(false, Box::new(|_| {})).unwrap();
+    }
+    assert!(clipboard.publish(1, || panic!()).is_err());
+    {
+        let queue = clipboard.queue.lock().unwrap();
+        assert_eq!((queue.jobs.len(), queue.bytes), (16, MAX_BYTES));
+    }
+    release.send(()).unwrap();
+    first.recv_timeout(Duration::from_secs(5)).unwrap();
 }

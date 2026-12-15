@@ -1,4 +1,5 @@
 use super::*;
+use crossbeam_channel::bounded;
 use aster_vt::{CommandTiming, CompletedCommand};
 
 #[test]
@@ -37,18 +38,19 @@ fn history_busy_lock_bounds_queue_and_shutdown() {
     }
     assert_eq!(rx.len(), accepted);
     assert_eq!(accepted * 1024, PENDING_BYTES);
-    assert_eq!(queue.bytes.load(Ordering::Relaxed), PENDING_BYTES);
+    assert_eq!(queue.budget.bytes.load(Ordering::Relaxed), PENDING_BYTES);
     assert!(queue.send(Job::Append(2, command(PENDING_BYTES + 1))).is_err());
-    let bytes = queue.bytes.clone();
+    let budget = queue.budget.clone();
     drop(queue);
     drop(rx);
-    assert_eq!(bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(budget.bytes.load(Ordering::Relaxed), 0);
+    budget.jobs.store(2, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("aster-busy-{}.jsonl", std::process::id()));
     let store = Store { path: path.clone(), stamp: None, reported_bad: 0 };
     let lock = store.lock(Instant::now() + LOCK_WAIT).unwrap();
     let (tx, rx) = bounded(2);
     for window in [1, 2] {
-        let request = Request { job: Job::Append(window, command(8)), deadline: Instant::now(), bytes: bytes.clone(), reserved: 0 };
+        let request = Request { job: Job::Append(window, command(8)), deadline: Instant::now(), budget: budget.clone(), reserved: 0 };
         assert!(tx.send(request).is_ok());
     }
     drop(tx);
@@ -92,4 +94,23 @@ fn history_syncs_batches_before_read_and_shutdown() {
     std::fs::remove_file(path.with_extension("jsonl.lock")).unwrap();
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn empty_history_queue_has_no_array_and_reads_return_their_slots() {
+    let (queue, rx) = queue();
+    let reserved = rx.capacity().unwrap_or(0) * size_of::<Request>();
+    eprintln!("request_bytes={} empty_request_bytes={reserved}", size_of::<Request>());
+    for id in 0..4096 { queue.send(Job::Read(1, id)).unwrap(); }
+    assert!(queue.send(Job::Read(1, 4096)).is_err());
+    let first = rx.recv().unwrap();
+    assert!(queue.send(Job::Read(1, 4096)).is_err());
+    drop(first);
+    queue.send(Job::Read(1, 4097)).unwrap();
+    assert_eq!(rx.len(), 4096);
+    drop(rx);
+    assert!(queue.send(Job::Append(1, command(8))).is_err());
+    assert_eq!(queue.budget.bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(queue.budget.jobs.load(Ordering::Relaxed), 0);
+    assert_eq!(reserved, 0);
 }

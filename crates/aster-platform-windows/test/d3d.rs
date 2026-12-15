@@ -117,7 +117,8 @@ fn capture_ui_publications() {
 
 #[test]
 fn tray_last_window_unbinds_frame_resources() {
-    let (device, ctx) = create_device(D3D_DRIVER_TYPE_WARP).unwrap();
+    let device = D3dRenderer::device(true).unwrap();
+    let ctx = &device.gpu.ctx;
     let bound = || unsafe {
         let mut atlases = [None];
         let mut vs = [None];
@@ -129,23 +130,34 @@ fn tray_last_window_unbinds_frame_resources() {
         ctx.IAGetVertexBuffers(0, 1, Some(&mut vertices), None, None);
         [atlases[0].is_some(), vs[0].is_some(), ps[0].is_some(), vertices.is_some()]
     };
-    for edge in [4096, 32] {
-        let (_, atlas) = texture(&device, edge).unwrap();
-        let data = buffer(&device, 16384 * size_of::<Instance>(), D3D11_BIND_VERTEX_BUFFER).unwrap();
-        let globals = buffer(&device, size_of::<Globals>(), D3D11_BIND_CONSTANT_BUFFER).unwrap();
-        unsafe {
-            let stride = size_of::<Instance>() as u32;
-            ctx.IASetVertexBuffers(0, 1, Some(&Some(data)), Some(&stride), Some(&0));
-            ctx.VSSetConstantBuffers(0, Some(&[Some(globals.clone())]));
-            ctx.PSSetConstantBuffers(0, Some(&[Some(globals)]));
-            ctx.PSSetShaderResources(0, Some(&[Some(atlas)]));
-        }
-        assert_eq!(bound(), [true; 4]);
-        release_frame(&ctx);
+    for (id, edge) in [(1, 4096), (2, 32)] {
+        assert_eq!(bound(), [false; 4]);
+        crate::window::with_test_window(id, |window| {
+            let mut renderer = D3dRenderer::new(&device, window, edge).unwrap();
+            let mut frame = DrawList::default();
+            frame.rect(aster_gfx::render::Rect::new(0.0, 0.0, 8.0, 8.0), aster_gfx::render::Color::rgb(0x224466));
+            assert!(renderer.render(&frame).is_ok());
+            assert!(renderer.shown);
+            assert_eq!(bound(), [true; 4]);
+            drop(renderer);
+            assert!(window.sync.waitable.get().is_invalid());
+        });
         let slots = bound();
         let retained = usize::from(slots[0]) * (edge as usize).pow(2) * 4 + usize::from(slots[1] || slots[2]) * size_of::<Globals>() + usize::from(slots[3]) * 16384 * size_of::<Instance>();
         eprintln!("frame edge={edge} retained_bytes={retained}");
         assert_eq!(slots, [false; 4]);
         assert_eq!(retained, 0);
     }
+}
+
+#[test]
+fn failed_copy_starts_capture_and_finishes_without_a_frame() {
+    let capture = std::sync::OnceLock::new();
+    let (done, result) = std::sync::mpsc::channel();
+    let error = capture_frame(&capture, || {
+        aster_platform::capture::Capture::start(None, |_| panic!(), move |ok| done.send(ok).unwrap()).unwrap()
+    }, || Err(PlatformError::new(-1, "copy failed")));
+    assert!(error.is_err());
+    drop(capture);
+    assert!(!result.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
 }

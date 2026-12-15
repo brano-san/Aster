@@ -16,13 +16,27 @@ struct Keys {
 }
 
 struct StreamPty {
-    inner: Box<dyn Pty>,
+    login: Option<Arc<aster_platform::LoginGate>>,
+    inner: Arc<dyn Pty>,
+    stop: Arc<crate::pty_read::Stop>,
     line: std::sync::Weak<Mutex<Box<dyn Write + Send>>>,
     outgoing: std::sync::Weak<Mutex<Outgoing>>,
     display: Arc<Display>,
 }
 
+impl Drop for StreamPty {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.display.abort();
+    }
+}
+
 impl Pty for StreamPty {
+    fn login_ready(&self) -> bool { self.login.as_ref().is_none_or(|login| login.ready()) && self.inner.login_ready() }
+    fn on_login(&self, notify: Box<dyn FnOnce() + Send>) {
+        if let Some(login) = &self.login { login.on_ready(notify); }
+        else { self.inner.on_login(notify); }
+    }
     fn output_may_stay_open(&self) -> bool { self.inner.output_may_stay_open() }
     fn protected_writer(&self) -> Option<ProtectedWriter> {
         let protected = self.inner.protected_writer();
@@ -40,8 +54,10 @@ impl Pty for StreamPty {
     fn repaints_on_resize(&self) -> bool { self.inner.repaints_on_resize() }
     fn handover_master(&self) -> Option<std::fs::File> { self.inner.handover_master() }
     fn handover_startup(&self) -> Option<&std::path::Path> { self.inner.handover_startup() }
-    fn wake_host_reader(&self) { self.inner.wake_host_reader(); }
-    fn host_readable(&self) -> io::Result<bool> { self.inner.host_readable() }
+    fn wake_host_reader(&self) {
+        self.stop.cancel();
+        self.display.abort();
+    }
     fn resize(&self, cols: u16, rows: u16) { self.inner.resize(cols, rows); }
     fn force_resize(&self, cols: u16, rows: u16) { self.inner.force_resize(cols, rows); }
     fn kill(&self) { self.display.stop(); self.inner.kill(); }
@@ -103,15 +119,26 @@ pub fn wrap_with_drain(spawned: Spawned, stream: Option<&Stream>, timeout: Optio
     wrap_display(spawned, options, timeout, Arc::default())
 }
 
-fn wrap_display(spawned: Spawned, options: aster_proto::stream::StreamOptions, timeout: Option<std::time::Duration>, data_tx: Arc<Display>) -> Spawned {
+fn wrap_display(spawned: Spawned, mut options: aster_proto::stream::StreamOptions, timeout: Option<std::time::Duration>, data_tx: Arc<Display>) -> Spawned {
     let Spawned { pty, mut reader, writer, raw, wait } = spawned;
+    let pty: Arc<dyn Pty> = pty.into();
+    let stop = crate::pty_read::Stop::new(&pty);
+    let reading = stop.clone();
     let mut line: Line = Arc::new(Mutex::new(writer));
     let mut raw: Line = raw.map_or_else(|| line.clone(), |raw| Arc::new(Mutex::new(raw)));
     let outgoing = Arc::new(Mutex::new(Outgoing::new(&options)));
     let prompt = outgoing.lock().unwrap().prompt();
     if !prompt.is_empty() { data_tx.stage(prompt)(); }
-    let (mut incoming, error) = Incoming::new(&options);
-    let mut replies = (!options.login.is_empty()).then(|| {
+    let (mut script, error) = if options.login.is_empty() { (None, None) } else {
+        match aster_proto::scripts::ScriptRunner::new(std::mem::take(&mut options.login)) {
+            Ok(script) => (Some(script), None),
+            Err(error) => (None, Some(error)),
+        }
+    };
+    let (mut incoming, _) = Incoming::new(&options);
+    let login = script.as_ref().map(|_| Arc::<aster_platform::LoginGate>::default());
+    let mut completion = login.clone();
+    let mut replies = script.as_ref().map(|_| {
         let error = data_tx.clone();
         let replies = crate::login_writer::connect(&mut line, &mut raw, move || login_failed(&error));
         if !replies.available() { login_failed(&data_tx); }
@@ -124,9 +151,16 @@ fn wrap_display(spawned: Spawned, options: aster_proto::stream::StreamOptions, t
         if let Some(error) = error {
             if !data_tx.stage(format!("\x1b[31mLogin script: {error}\x1b[0m\r\n").into_bytes())() { return; }
         }
-        if let Some(replies) = &mut replies { replies.send(incoming.start(), || login_failed(&data_tx)); }
+        let mut respond = |data: Option<&[u8]>| {
+            let (Some(runner), Some(replies)) = (&mut script, &mut replies) else { return };
+            let bytes = match data { Some(bytes) => runner.feed(bytes), None => runner.start() };
+            let done = runner.done();
+            replies.send(bytes, if done { completion.take() } else { None }, || login_failed(&data_tx));
+            if done || !replies.available() { script = None; }
+        };
+        respond(None);
         let mut buf = vec![0u8; 64 * 1024];
-        loop {
+        while reading.ready() {
             let n = match reader.read(&mut buf) {
                 Ok(0) | Err(_) => return,
                 Ok(n) => n,
@@ -142,7 +176,7 @@ fn wrap_display(spawned: Spawned, options: aster_proto::stream::StreamOptions, t
                 };
                 if !publish() { return; }
             }
-            if let Some(replies) = &mut replies { replies.send(received.reply, || login_failed(&data_tx)); }
+            respond(Some(&buf[..n]));
         }
     };
     let end = display.clone();
@@ -156,7 +190,7 @@ fn wrap_display(spawned: Spawned, options: aster_proto::stream::StreamOptions, t
     }
     let (drained, finished) = crossbeam_channel::bounded::<()>(0);
     Spawned {
-        pty: Box::new(StreamPty { inner: pty, line: Arc::downgrade(&line), outgoing: Arc::downgrade(&outgoing), display: display.clone() }),
+        pty: Box::new(StreamPty { login, stop, inner: pty, line: Arc::downgrade(&line), outgoing: Arc::downgrade(&outgoing), display: display.clone() }),
         reader: Box::new(display.reader(drained)),
         writer: Box::new(Keys { line, outgoing, display }),
         raw: Some(Box::new(Locked(raw))),

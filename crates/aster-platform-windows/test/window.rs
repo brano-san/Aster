@@ -39,19 +39,28 @@ fn tray_prefers_last_focus_among_surviving_windows() {
     assert!(recent_window(&nodes).is_none());
 }
 
-#[test]
-fn a_hidden_window_can_draw_its_first_frame() {
+pub(crate) fn with_test_window(id: WindowId, run: impl FnOnce(&Win32Window)) {
+    struct Hidden(HWND);
+    impl Drop for Hidden {
+        fn drop(&mut self) { unsafe { DestroyWindow(self.0).unwrap(); } }
+    }
     let (tx, _) = mpsc::channel();
-    let hwnd = unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP,
-        0, 0, 10, 10, None, None, None, None) }.unwrap();
+    let hwnd = Hidden(unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP,
+        0, 0, 32, 32, None, None, None, None) }.unwrap());
     let queue = HubQueue { hwnd: 0, tx, clipboard: crate::clipboard::Clipboard::start(SystemClipboard(0)).unwrap() };
-    let window = Win32Window::new(1, hwnd, queue, Default::default(), WindowFrame::Custom);
-    assert!(!window.is_visible());
-    let drawable = window.can_draw();
-    unsafe { DestroyWindow(hwnd).unwrap(); }
-    assert!(drawable);
+    let window = Win32Window::new(id, HWND::default(), queue, Default::default(), WindowFrame::Custom);
+    window.hwnd.set(hwnd.0);
+    unsafe { update_size(&window); }
+    run(&window);
 }
 
+#[test]
+fn a_hidden_window_can_draw_its_first_frame() {
+    with_test_window(1, |window| {
+        assert!(!window.is_visible());
+        assert!(window.can_draw());
+    });
+}
 
 #[test]
 fn chromeless_window_keeps_system_menu_and_taskbar_operations() {
@@ -210,4 +219,44 @@ fn window_snapshots_survive_nested_removal_and_frame_lists_reuse_storage() {
     assert_eq!(frames.dirty.len(), 7);
     assert_eq!(frames.handles.len(), 7);
     assert_eq!(buffers, (frames.dirty.as_ptr(), frames.paced.as_ptr(), frames.handles.as_ptr()));
+}
+
+#[test]
+fn continuous_wakes_allow_frames_and_deadlines_before_the_queue_empties() {
+    struct Burst {
+        wake: Win32Waker,
+        remaining: usize,
+        frames: Rc<Cell<usize>>,
+        checks: Rc<Cell<usize>>,
+    }
+    impl WindowHandler<Win32> for Burst {
+        fn created(&mut self, _: &Win32Window, _: bool) -> aster_core::config::StartState {
+            self.wake.wake();
+            aster_core::config::StartState::Normal
+        }
+        fn event(&mut self, _: &Win32Window, _: Event) {}
+        fn hit_test(&mut self, _: &Win32Window, _: f32, _: f32) -> HitArea { HitArea::Client }
+        fn woken(&mut self, window: &Win32Window) {
+            self.remaining -= 1;
+            window.request_redraw();
+            if self.remaining == 0 { window.close(); } else { self.wake.wake(); }
+        }
+        fn before_wait(&mut self, _: std::time::Instant) -> Option<std::time::Instant> {
+            if self.remaining > 0 { self.checks.set(self.checks.get() + 1); }
+            None
+        }
+        fn redraw(&mut self, _: &Win32Window) {
+            if (1..1024).contains(&self.remaining) && self.checks.get() > 0 {
+                self.frames.set(self.frames.get() + 1);
+            }
+        }
+        fn destroyed(&mut self, _: &Win32Window) {}
+    }
+    let frames = Rc::new(Cell::new(0));
+    let checks = Rc::new(Cell::new(0));
+    let system = Win32::new().unwrap();
+    let handler = Burst { wake: system.waker(), remaining: 1024, frames: frames.clone(), checks: checks.clone() };
+    system.run(WindowOptions { title: String::new(), frame: WindowFrame::Custom, placement: None, dark: false, visible: false }, handler).unwrap();
+    eprintln!("frames_before_empty={} deadline_checks={}", frames.get(), checks.get());
+    assert!(frames.get() >= 15 && checks.get() >= 15);
 }

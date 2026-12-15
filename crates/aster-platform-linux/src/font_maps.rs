@@ -20,12 +20,16 @@ struct State {
 struct Maps {
     state: Mutex<State>,
     complete: std::sync::Condvar,
+    #[cfg(test)]
+    waiting: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
 }
 
 impl Maps {
     fn load<R: Read>(&self, path: &Path, open: impl FnOnce() -> Option<(usize, R)>) -> Option<&'static [u8]> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.loading.contains(path) {
+            #[cfg(test)]
+            if let Some(waiting) = &self.waiting { let _ = waiting.send(std::thread::current().id()); }
             state = self.complete.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if let Some(data) = state.data.get(path) { return Some(data); }

@@ -95,6 +95,12 @@ impl Display {
         self.readable.notify_one();
     }
 
+    pub fn abort(&self) {
+        self.state.lock().unwrap().aborted = true;
+        self.writable.notify_all();
+        self.readable.notify_one();
+    }
+
     pub fn stop(&self) {
         self.state.lock().unwrap().stopping = true;
         self.writable.notify_all();
@@ -124,8 +130,10 @@ impl Read for Shown {
         let mut state = self.display.readable.wait_while(state, |s| s.bytes.is_empty() && !(s.aborted || s.finished && s.turn == s.issued)).unwrap();
         let n = state.bytes.read(out)?;
         if n == 0 { self.drained = None; }
+        let large = (state.bytes.is_empty() && state.bytes.capacity() > 128 * 1024).then(|| std::mem::take(&mut state.bytes));
         drop(state);
         self.display.writable.notify_all();
+        drop(large);
         Ok(n)
     }
 }
@@ -134,8 +142,10 @@ impl Drop for Shown {
     fn drop(&mut self) {
         let mut state = self.display.state.lock().unwrap();
         state.aborted = true;
-        state.bytes = Default::default();
+        let bytes = std::mem::take(&mut state.bytes);
+        drop(state);
         self.display.writable.notify_all();
+        drop(bytes);
     }
 }
 

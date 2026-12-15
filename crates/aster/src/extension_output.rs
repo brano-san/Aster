@@ -12,16 +12,18 @@ const BATCH: Duration = Duration::from_millis(50);
 #[derive(Clone)]
 pub struct Signal {
     changed: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
     wake: crossbeam_channel::Sender<()>,
 }
 
 impl Signal {
     pub fn notify(&self) {
-        if !self.changed.swap(true, Ordering::Release) { let _ = self.wake.try_send(()); }
+        if !self.changed.swap(true, Ordering::Release) && !self.pending.swap(true, Ordering::AcqRel) { let _ = self.wake.try_send(()); }
     }
 }
 
 pub struct Schedule {
+    pending: Arc<AtomicBool>,
     wake: crossbeam_channel::Sender<()>,
     pub events: crossbeam_channel::Receiver<()>,
     signals: BTreeMap<u64, Signal>,
@@ -34,14 +36,17 @@ pub struct Schedule {
 impl Schedule {
     pub fn new() -> Self {
         let (wake, events) = crossbeam_channel::bounded(1);
-        Self { wake, events, signals: BTreeMap::new(), batch: None, deadlines: BTreeMap::new(), ready: BTreeSet::new(), active: false }
+        Self { pending: Arc::default(), wake, events, signals: BTreeMap::new(), batch: None, deadlines: BTreeMap::new(), ready: BTreeSet::new(), active: false }
     }
 
     pub fn enable(&mut self, sources: &Sources, active: bool) {
         if self.active == active { return; }
         self.active = active;
         for (&pane, source) in sources { self.watch(pane, source); }
-        if !active { self.batch = None; }
+        if !active {
+            self.batch = None;
+            self.pending = Arc::default();
+        }
     }
 
     pub fn watch(&mut self, pane: u64, source: &OutputReader) {
@@ -49,7 +54,7 @@ impl Schedule {
         self.deadlines.remove(&pane);
         if let Some(ring) = source.upgrade() {
             let signal = self.active.then(|| {
-                let signal = Signal { wake: self.wake.clone(), changed: Arc::default() };
+                let signal = Signal { pending: self.pending.clone(), wake: self.wake.clone(), changed: Arc::default() };
                 self.signals.insert(pane, signal.clone());
                 signal.notify();
                 signal
@@ -86,6 +91,7 @@ impl Schedule {
         });
         if self.batch.is_some_and(|due| due <= now) {
             self.batch = None;
+            self.pending.swap(false, Ordering::AcqRel);
             self.signals.retain(|pane, signal| {
                 if !sources.contains_key(pane) { return false; }
                 if signal.changed.swap(false, Ordering::Acquire) {

@@ -1,10 +1,10 @@
 use aster_core::extensions::{Action, Installed, Profile};
 use aster_ext::{Message, Notification, Request, Response, RpcError, decode_message, encode_notification, encode_request, encode_response};
-use aster_platform::{child_pipe::Pipe, Platform};
+use aster_platform::{child_pipe::{Pipe, Sink, Worker}, Platform};
 use crossbeam_channel::{Receiver, Sender, bounded, select};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -39,40 +39,93 @@ impl CommandError {
     }
 }
 
+type Failure = Box<dyn FnOnce() + Send>;
+
+struct Packet {
+    line: String,
+    used: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    failed: Option<Failure>,
+}
+
+impl Packet {
+    fn control(line: String) -> Self {
+        Self { line, used: None, failed: None }
+    }
+
+    fn write(mut self, stdin: &mut impl Write) -> std::io::Result<()> {
+        stdin.write_all(self.line.as_bytes())?;
+        self.failed = None;
+        Ok(())
+    }
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        if let Some(used) = &self.used { used.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+        if let Some(failed) = self.failed.take() { failed(); }
+    }
+}
+
+struct Inbox {
+    messages: Receiver<Packet>,
+    actions: crate::extension_actions::Source,
+}
+
 pub struct Process {
-    input: Option<Sender<String>>,
+    actions: crate::extension_actions::Source,
+    input: Option<Sender<Packet>>,
+    used: Arc<std::sync::atomic::AtomicUsize>,
     pub thread: JoinHandle<()>,
 }
 
 impl Process {
     pub fn start<P: Platform>(entry: &Installed, generation: u64, language: String, events: Sender<(String, u64, Update)>) -> std::io::Result<Self> {
-        let (input, queue) = bounded(CAPACITY);
+        let (input, messages) = bounded(CAPACITY);
+        let actions = crate::extension_actions::Source::default();
+        let queue = Inbox { messages, actions: actions.clone() };
+        let active = actions.clone();
         let entry = entry.clone();
         let id = entry.manifest.id.clone();
         let thread = thread::Builder::new().name(format!("aster-ext-{id}")).spawn(move || {
             let post = |update| { let _ = events.send((id.clone(), generation, update)); };
-            if let Err(error) = run::<P>(&entry, &language, queue, &post) {
+            let result = run::<P>(&entry, &language, queue, &post);
+            active.revoke();
+            if let Err(error) = result {
                 post(Update::Failed(error));
             }
         })?;
-        Ok(Self { input: Some(input), thread })
+        Ok(Self { input: Some(input), used: Default::default(), thread, actions })
     }
 
-    pub fn send(&self, command: &str, title: &str, cwd: Option<&str>) -> Result<(), CommandError> {
+    fn enqueue(&self, line: String, failed: Option<Failure>) -> Result<(), CommandError> {
+        use crossbeam_channel::TrySendError;
+        use std::sync::atomic::Ordering::Relaxed;
         let input = self.input.as_ref().ok_or(CommandError::Stopped)?;
-        let line = notification("command/run", Some(json!({"id": command, "pane": {"title": title, "cwd": cwd}})));
-        input.try_send(line).map_err(|error| match error {
-            crossbeam_channel::TrySendError::Full(_) => CommandError::Busy,
-            crossbeam_channel::TrySendError::Disconnected(_) => CommandError::Stopped,
+        let limit = if failed.is_some() { CAPACITY } else { CAPACITY - COMMAND_RESERVE };
+        if self.used.fetch_add(1, Relaxed) >= limit {
+            self.used.fetch_sub(1, Relaxed);
+            return Err(CommandError::Busy);
+        }
+        let packet = Packet { line, used: Some(self.used.clone()), failed };
+        input.try_send(packet).map_err(|error| {
+            let code = if matches!(error, TrySendError::Full(_)) { CommandError::Busy } else { CommandError::Stopped };
+            error.into_inner().failed = None;
+            code
         })
     }
 
+    pub fn send(&self, command: &str, title: &str, cwd: Option<&str>, failed: impl FnOnce() + Send + 'static) -> Result<(), CommandError> {
+        let line = notification("command/run", Some(json!({"id": command, "pane": {"title": title, "cwd": cwd}})));
+        self.enqueue(line, Some(Box::new(failed)))
+    }
+
     pub fn output(&self, pane: u64, text: &str, dropped: u64) -> bool {
-        self.input.as_ref().is_some_and(|input| input.len() < CAPACITY - COMMAND_RESERVE
-            && output_line(pane, text, dropped).is_some_and(|line| input.try_send(line).is_ok()))
+        self.used.load(std::sync::atomic::Ordering::Relaxed) < CAPACITY - COMMAND_RESERVE
+            && output_line(pane, text, dropped).is_some_and(|line| self.enqueue(line, None).is_ok())
     }
 
     pub fn stop(&mut self) {
+        self.actions.revoke();
         self.input.take();
     }
 }
@@ -107,13 +160,14 @@ fn request(id: u64, method: &str, params: Option<Value>) -> String {
     encode_request(&Request { id: json!(id), method: method.into(), params })
 }
 
-fn run<P: Platform>(entry: &Installed, language: &str, input: Receiver<String>, post: &impl Fn(Update)) -> Result<(), String> {
+fn run<P: Platform>(entry: &Installed, language: &str, input: Inbox, post: &impl Fn(Update)) -> Result<(), String> {
     let file = super::extensions::entry_path(&entry.directory, entry.manifest.command.as_deref().unwrap_or_default()).map_err(|e| e.message())?;
     let mut command = Command::new(file);
     let (stdout, out) = std::io::pipe().map_err(io_message)?;
     let (stderr, err) = std::io::pipe().map_err(io_message)?;
-    let pipes = (P::child_pipe(stdout).map_err(io_message)?, P::child_pipe(stderr).map_err(io_message)?);
-    command.args(&entry.manifest.args).current_dir(&entry.directory).stdin(Stdio::piped()).stdout(out).stderr(err);
+    let (read, stdin) = std::io::pipe().map_err(io_message)?;
+    let pipes = (P::child_pipe(stdout).map_err(io_message)?, P::child_pipe(stderr).map_err(io_message)?, P::child_input(stdin).map_err(io_message)?);
+    command.args(&entry.manifest.args).current_dir(&entry.directory).stdin(read).stdout(out).stderr(err);
     let mut child = P::spawn_extension(&mut command).map_err(io_message)?;
     drop(command);
     let last_stderr = Arc::new(Mutex::new(String::new()));
@@ -127,10 +181,18 @@ fn run<P: Platform>(entry: &Installed, language: &str, input: Receiver<String>, 
     Ok(())
 }
 
-fn communicate(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, input: Receiver<String>, post: &impl Fn(Update), stderr: &Arc<Mutex<String>>, pipes: (Pipe, Pipe)) -> Result<(), String> {
-    let (stdout, diagnostics) = pipes;
+fn start_writer(stdin: Sink, outgoing: Receiver<Packet>) -> std::io::Result<Worker> {
+    stdin.spawn(move |mut stream| {
+        for line in outgoing {
+            if line.write(&mut stream).is_err() { break; }
+        }
+    })
+}
+
+fn communicate(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, input: Inbox, post: &impl Fn(Update), stderr: &Arc<Mutex<String>>, pipes: (Pipe, Pipe, Sink)) -> Result<(), String> {
+    let (stdout, diagnostics, stdin) = pipes;
     let (incoming, messages) = bounded(64);
-    let (out, outgoing) = bounded(64);
+    let (out, outgoing) = bounded::<Packet>(2 * CAPACITY);
     let last = stderr.clone();
     let _diagnostics = diagnostics.spawn(move |stream| {
         let mut reader = BufReader::new(stream);
@@ -142,24 +204,23 @@ fn communicate(child: &mut Child, manifest: &aster_ext::Manifest, language: &str
             }
         }
     }).map_err(io_message)?;
-    let mut stdin = child.stdin.take().ok_or("Extension stdin is unavailable")?;
-    thread::Builder::new().spawn(move || {
-        for line in outgoing.iter() {
-            let line: String = line;
-            if stdin.write_all(line.as_bytes()).is_err() {
-                break;
-            }
-        }
-    }).map_err(io_message)?;
+    let _writer = start_writer(stdin, outgoing).map_err(io_message)?;
 
-    let _reader = stdout.spawn(move |stream| {
+    let reader = stdout.spawn(move |stream| {
         let mut reader = BufReader::new(stream);
         while let Ok(Some(line)) = read_line(&mut reader) {
             if String::from_utf8(line).ok().is_none_or(|line| incoming.send(line).is_err()) {
                 break;
             }
         }
-    }).map_err(io_message)?;
+    });
+    let _reader = match reader {
+        Ok(reader) => reader,
+        Err(error) => {
+            drop(out);
+            return Err(io_message(error));
+        }
+    };
     protocol(child, manifest, language, input, messages, out, post)
 }
 
@@ -168,14 +229,14 @@ fn protocol_wait(deadline: Option<Instant>, now: Instant) -> Duration {
     deadline.map_or(fallback, |at| at.saturating_duration_since(now).min(fallback))
 }
 
-fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, input: Receiver<String>, messages: Receiver<String>, out: Sender<String>, post: &impl Fn(Update)) -> Result<(), String> {
+fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, input: Inbox, messages: Receiver<String>, out: Sender<Packet>, post: &impl Fn(Update)) -> Result<(), String> {
     let permissions = manifest.requested();
     let mut awaiting = Some(1);
     let mut deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut initialized = false;
-    let actions = crate::extension_actions::Source::default();
+    let Inbox { messages: input, actions } = input;
     let enqueue = |action, notification| actions.push(action, notification, |source| post(Update::Actions(source)));
-    out.try_send(request(1, "initialize", Some(json!({"version": env!("CARGO_PKG_VERSION"), "language": language})))).map_err(error_text)?;
+    out.try_send(Packet::control(request(1, "initialize", Some(json!({"version": env!("CARGO_PKG_VERSION"), "language": language}))))).map_err(error_text)?;
     loop {
         if let Some(status) = child.try_wait().map_err(io_message)? {
             return Err(format!("Extension exited ({status})"));
@@ -187,7 +248,7 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
             recv(input) -> message => match message {
                 Ok(line) => out.try_send(line).map_err(error_text)?,
                 Err(_) => {
-                    let _ = out.try_send(notification("shutdown", None));
+                    let _ = out.try_send(Packet::control(notification("shutdown", None)));
                     drop(out);
                     return finish(child);
                 }
@@ -202,7 +263,7 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
                             }
                             initialized = true;
                             if manifest.profiles.provider && permissions.contains(&aster_ext::Permission::ProfilesList) {
-                                out.try_send(request(2, "profiles/list", None)).map_err(error_text)?;
+                                out.try_send(Packet::control(request(2, "profiles/list", None))).map_err(error_text)?;
                                 awaiting = Some(2);
                                 deadline = Instant::now() + REQUEST_TIMEOUT;
                             } else {
@@ -226,7 +287,8 @@ fn protocol(child: &mut Child, manifest: &aster_ext::Manifest, language: &str, i
                         } else {
                             Err(RpcError { code: -32000, message: "Extension is not initialized".into(), data: None })
                         };
-                        out.try_send(encode_response(&Response { id: call.id, result: result.map(|()| json!({})) })).map_err(error_text)?;
+                        if out.len() >= CAPACITY { return Err("Extension response queue is full".into()); }
+                        out.try_send(Packet::control(encode_response(&Response { id: call.id, result: result.map(|()| json!({})) }))).map_err(error_text)?;
                     }
                     _ => {}
                 }

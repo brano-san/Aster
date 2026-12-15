@@ -162,3 +162,35 @@ fn cancellation_during_confirmation_leaves_echo_protection_disarmed() {
     assert!(!output.prompts.confirm(&output.terminal, "Aster-1", b"sample", start + Duration::from_secs(10), now));
     assert!(!output.terminal.lock().private_input());
 }
+
+#[test]
+fn releasing_a_cancelled_prompt_never_reopens_a_closed_session() {
+    let prompts = Prompts::new();
+    assert!(prompts.reserve());
+    prompts.cancel();
+    prompts.release();
+    assert!(prompts.reserve());
+    prompts.close();
+    prompts.release();
+    assert!(!prompts.reserve());
+}
+
+include!("../../aster-platform/test/allocations.rs");
+
+#[test]
+fn ready_key_batches_do_not_grow_the_first_vector() {
+    let mut output = output_for(Arc::default());
+    output.writer = Box::new(io::sink());
+    let mut growths = 0;
+    let mut bytes = 0;
+    for _ in 0..2000 {
+        let (tx, rx) = bounded(50);
+        for byte in 0..50 { tx.send(Out::Keys(vec![byte])).unwrap(); }
+        drop(tx);
+        let (_, grew, allocated) = allocations(|| output.run(rx, true).unwrap());
+        growths += grew;
+        bytes += allocated;
+    }
+    eprintln!("key_growths={growths} allocated_bytes={bytes}");
+    assert_eq!((growths, bytes), (0, 0));
+}

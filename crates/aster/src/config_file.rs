@@ -16,11 +16,33 @@ pub struct ConfigAccess {
 pub struct SettingsWrites {
     pub revision: u64,
     error: Option<String>,
+    batch: Option<SettingsBatch>,
+}
+
+#[derive(Clone, Default)]
+pub struct SettingsBatch(std::sync::Arc<std::sync::Mutex<Option<Box<Config>>>>);
+
+impl SettingsBatch {
+    pub fn save(&self, access: &ConfigAccess, path: &Path, config: &mut Config, sealed: &str, base: Config) -> io::Result<()> {
+        let mut failed = self.0.lock().unwrap();
+        let result = access.save_settings(path, config, sealed, Some(failed.as_deref().unwrap_or(&base)));
+        if result.is_ok() { *failed = None; }
+        else if failed.is_none() { *failed = Some(Box::new(base)); }
+        result
+    }
 }
 
 impl SettingsWrites {
+    pub fn begin(&mut self) -> SettingsBatch {
+        self.revision += 1;
+        self.batch.get_or_insert_with(Default::default).clone()
+    }
+
+    pub fn pending(&self) -> bool { self.batch.is_some() }
+
     pub fn commit(&mut self, revision: u64, error: Option<String>) -> bool {
         if self.revision != revision { return false; }
+        if error.is_none() { self.batch = None; }
         self.error = error;
         true
     }
@@ -162,8 +184,9 @@ impl ConfigAccess {
         let existing = source(path)?;
         config.vault.sealed = match &existing {
             Some(disk) => {
-                let disk = self.read_writable(path, disk)?;
+                let mut disk = self.read_writable(path, disk)?;
                 if let Some(base) = base.filter(|base| *base != &disk) {
+                    crate::settings_merge::align(base, config, &mut disk);
                     let merged = aster_core::sync::rebase_settings(base, config, &disk).map_err(invalid_data)?;
                     let preserved = aster_core::sync::rebase_settings(base, &disk, &merged).map_err(invalid_data)?;
                     if preserved != merged {

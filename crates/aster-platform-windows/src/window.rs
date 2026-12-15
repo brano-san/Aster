@@ -1215,7 +1215,9 @@ unsafe fn update_size(w: &Win32Window) -> bool {
 }
 
 unsafe fn pump(msg: &mut MSG) -> bool {
-    while PeekMessageW(msg, None, 0, 0, PM_REMOVE).as_bool() {
+    for index in 0..32 {
+        if !(index == 0 && PeekMessageW(msg, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool()
+            || PeekMessageW(msg, None, 0, 0, PM_REMOVE).as_bool()) { break; }
         if msg.message == WM_QUIT {
             return false;
         }
@@ -1286,18 +1288,11 @@ unsafe fn message_loop<H: WindowHandler<Win32>>(sh: &Shared<H>) -> Result<(), Pl
             if k == 0 {
                 sh.woken.set(true);
                 sh.flush();
-                continue;
-            }
-            if k == active.len() {
-                continue;
             }
             for (i, &index) in frames.paced.iter().enumerate() {
                 if i + 1 == k || WaitForSingleObjectEx(frames.handles[i + 1], 0, false) == WAIT_OBJECT_0 {
                     nodes[index].window.sync.waited.set(true);
                 }
-            }
-            if !pump(&mut msg) && sh.nodes().is_empty() {
-                return Ok(());
             }
         }
         for &index in &frames.dirty {
@@ -1803,6 +1798,9 @@ fn taskbar() -> Option<windows::Win32::UI::Shell::ITaskbarList3> {
         Some(list)
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::with_test_window;
 
 #[cfg(test)]
 #[path = "../test/window.rs"]

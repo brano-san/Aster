@@ -102,7 +102,8 @@ impl Host {
                         }
                         Ok(Input::Request(window, Request::Run { extension, command, title, cwd, cwd_pid })) => {
                             let cwd = cwd.or_else(|| cwd_pid.and_then(crate::process_folder::current::<P>));
-                            if let Err(error) = state.run(&extension, &command, &title, cwd.as_deref()) {
+                            let failed = post.clone();
+                            if let Err(error) = state.run(&extension, &command, &title, cwd.as_deref(), move || failed(Event::CommandFailed(window, CommandError::Stopped))) {
                                 post(Event::CommandFailed(window, error));
                             }
                         }
@@ -276,7 +277,7 @@ impl State {
         }))
     }
 
-    fn run(&self, extension: &str, command: &str, title: &str, cwd: Option<&str>) -> Result<(), CommandError> {
+    fn run(&self, extension: &str, command: &str, title: &str, cwd: Option<&str>, failed: impl FnOnce() + Send + 'static) -> Result<(), CommandError> {
         let entry = self.mounted.get(extension).ok_or(CommandError::Missing)?;
         if entry.permission_status.is_some() || !entry.installed.manifest.requested().contains(&aster_ext::Permission::CommandRun) {
             return Err(CommandError::Permission);
@@ -284,7 +285,7 @@ impl State {
         if entry.installed.status != Status::Running || !entry.installed.manifest.commands.iter().any(|item| item.id == command) {
             return Err(CommandError::Stopped);
         }
-        entry.process.as_ref().ok_or(CommandError::Stopped)?.send(command, title, cwd)
+        entry.process.as_ref().ok_or(CommandError::Stopped)?.send(command, title, cwd, failed)
     }
 
     fn install(&mut self, root: Option<&Path>, bytes: &[u8], expected: Option<(&str, &str)>) -> Result<(), Error> {

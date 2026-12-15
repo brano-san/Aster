@@ -12,13 +12,14 @@ const DETACH: u8 = 9;
 const LIST: u8 = 10;
 const SESSIONS: u8 = 11;
 const REPLAY: u8 = 12;
-const RAW_DATA: u8 = 13;
+pub(super) const RAW_DATA: u8 = 13;
 const FORCE_RESIZE: u8 = 14;
 const KILL_DETACHED: u8 = 15;
-const PROTECTED_INPUT: u8 = 16;
+pub(super) const PROTECTED_INPUT: u8 = 16;
 const LIST_DETACHED: u8 = 17;
 const ATTACH_DETACHED: u8 = 18;
 const PROFILE_SPAWN: u8 = 19;
+const LOGIN_READY: u8 = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Attachment { New, Existing, Detached }
@@ -131,7 +132,7 @@ impl State {
     }
 }
 
-enum Input { Bytes(u8,Vec<u8>), Flush(SyncSender<()>) }
+enum Input { Bytes(u8,Vec<u8>,Arc<crate::host_backlog::Control>), Flush(SyncSender<()>) }
 
 pub(super) fn queue_input<T>(input: &SyncSender<T>, mut message: T, deadline: std::time::Instant) -> io::Result<()> {
     use std::sync::mpsc::TrySendError;
@@ -164,6 +165,7 @@ fn flush_inputs<'a>(inputs: impl IntoIterator<Item = &'a SyncSender<Input>>, dea
 type WaitChild = Box<dyn FnOnce() -> Option<u32> + Send>;
 
 struct Entry {
+    executing: Arc<RwLock<()>>,
     wait: Mutex<Option<WaitChild>>,
     stop_reader: AtomicBool,
     master: Option<std::fs::File>,
@@ -254,7 +256,16 @@ impl Host {
         let id = info.id;
         let (input, incoming) = sync_channel::<Input>(16);
         let master = if raw.is_none() { pty.handover_master() } else { None };
-        let entry = Arc::new(Entry { wait: Mutex::new(Some(wait)), stop_reader: AtomicBool::new(false), master,pty, input, state: Mutex::new(State { info, replay: Replay(replay.into()), protected: None, protected_origin: None, attached: HashMap::new(), claimed: false, ended: false, exit: None }) });
+        let executing = Arc::<RwLock<()>>::default();
+        let entry = Arc::new(Entry { executing: executing.clone(), wait: Mutex::new(Some(wait)), stop_reader: AtomicBool::new(false), master,pty, input, state: Mutex::new(State { info, replay: Replay(replay.into()), protected: None, protected_origin: None, attached: HashMap::new(), claimed: false, ended: false, exit: None }) });
+        if !entry.pty.login_ready() {
+            let session = Arc::downgrade(&entry);
+            entry.pty.on_login(Box::new(move || {
+                if let Some(session) = session.upgrade() {
+                    for client in session.state.lock().unwrap().attached.values() { client.login_complete(); }
+                }
+            }));
+        }
         self.sessions.lock().unwrap().insert(id, entry.clone());
         let (drained, drained_rx) = channel::<()>();
         let output = entry.clone();
@@ -268,14 +279,15 @@ impl Host {
                     let lock = gating.transfer.read().unwrap();
                     if output.stop_reader.load(Ordering::Acquire) { break; }
                     if gating.freezing.load(Ordering::Acquire) { continue; }
-                    match output.pty.host_readable() {
-                        Ok(true) if output.stop_reader.load(Ordering::Acquire) => break,
-                        Ok(true) => Some(lock),
-                        Ok(false) => continue,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
+                    Some(lock)
                 } else { None };
+                match output.pty.host_readable() {
+                    Ok(true) if output.stop_reader.load(Ordering::Acquire) => break,
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
                 let n = match reader.read(&mut buf) { Ok(0) => break,Ok(n) => n,Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,Err(_) => break };
                 let mut state = output.state.lock().unwrap();
                 let clean = state.protected.as_mut().map(|filter| filter.filter(&buf[..n]));
@@ -312,7 +324,9 @@ impl Host {
         let protected = entry.pty.protected_writer();
         let writing = std::thread::Builder::new().name("aster-persistent-input".into()).spawn(move || {
             for input in incoming {
-                let (kind,bytes) = match input { Input::Flush(tx) => { let _ = tx.send(()); continue; }, Input::Bytes(k,b) => (k,b) };
+                let (kind,bytes,control) = match input { Input::Flush(tx) => { let _ = tx.send(()); continue; }, Input::Bytes(k,b,control) => (k,b,control) };
+                let _access = executing.read().unwrap();
+                if control.revoked() { continue; }
                 if let Some(send) = protected.as_ref().filter(|_| kind == PROTECTED_INPUT) {
                     if send(bytes).is_err() { break; }
                     continue;
@@ -335,7 +349,7 @@ impl Host {
     pub fn serve(self: &Arc<Self>, connection: Connection, token: &str, spawn: &Spawn<'_>) -> io::Result<()> {
         let Connection { mut reader, mut writer, streaming, abort } = connection;
         match read_frame(&mut *reader)? {
-            Some((HELLO, given)) if given == token.as_bytes() => write_frame(&mut *writer, READY, &[PROTECTED_INPUT, PROFILE_SPAWN])?,
+            Some((HELLO, given)) if given == token.as_bytes() => write_frame(&mut *writer, READY, &[PROTECTED_INPUT, PROFILE_SPAWN, LOGIN_READY])?,
             None => return Ok(()),
             _ => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong host token")),
         }
@@ -366,8 +380,9 @@ impl Host {
                         Err(e) => write_frame(&mut *writer, ERROR, e.message.as_bytes())?,
                     }
                 }
-                (ATTACH | ATTACH_DETACHED | KILL | KILL_DETACHED, bytes) if bytes.len() == 8 => {
-                    let id = u64::from_le_bytes(bytes.try_into().unwrap());
+                (ATTACH | ATTACH_DETACHED | KILL | KILL_DETACHED, bytes) if bytes.len() == 8 ||
+                    (matches!(kind, ATTACH | ATTACH_DETACHED) && bytes.get(8..) == Some(&[LOGIN_READY])) => {
+                    let id = u64::from_le_bytes(bytes[..8].try_into().unwrap());
                     if matches!(kind, KILL | KILL_DETACHED) {
                         if let Some(entry) = self.get(id) {
                             let mut state = entry.state.lock().unwrap();
@@ -383,7 +398,7 @@ impl Host {
                         let mode = if kind == ATTACH_DETACHED { Attachment::Detached } else if fresh.is_some() { Attachment::New } else { Attachment::Existing };
                         if let Some(entry) = fresh.or_else(|| self.get(id)) {
                             streaming()?;
-                            return self.attach(id, entry, reader, writer, abort, mode);
+                            return self.attach(entry, reader, writer, abort, mode, bytes.len() == 9);
                         }
                         write_frame(&mut *writer, ERROR, b"terminal session has ended")?;
                     }
@@ -394,12 +409,13 @@ impl Host {
         Ok(())
     }
 
-    fn attach(&self, id: u64, entry: Arc<Entry>, reader: Reader, mut writer: Writer, abort: Box<dyn FnOnce() + Send>, mode: Attachment) -> io::Result<()> {
+    fn attach(&self, entry: Arc<Entry>, reader: Reader, mut writer: Writer, abort: Box<dyn FnOnce() + Send>, mode: Attachment, watch_login: bool) -> io::Result<()> {
         let connection = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = crate::host_backlog::subscribe();
+        let control = tx.control(abort);
         let snapshot = {
             let mut state = entry.state.lock().unwrap();
-            if mode == Attachment::Detached && !state.attached.is_empty() {
+            if mode == Attachment::Detached && (!state.attached.is_empty() || entry.executing.try_write().is_err()) {
                 drop(state);
                 return write_frame(&mut *writer, ERROR, b"terminal session already attached");
             }
@@ -409,24 +425,31 @@ impl Host {
                 let ended = state.ended.then_some(state.exit);
                 if ended.is_none() {
                     state.claimed = true;
+                    if watch_login && entry.pty.login_ready() { tx.login_complete(); }
                     state.attached.insert(connection, tx);
                 }
-                Some((state.info.pid, state.replay_snapshot(), ended))
+                Some((state.info.id, state.info.pid, state.replay_snapshot(), ended))
             }
         };
-        let Some((pid, replay, ended)) = snapshot else { return write_frame(&mut *writer, ERROR, b"terminal session has ended") };
+        let Some((id, pid, replay, ended)) = snapshot else { return write_frame(&mut *writer, ERROR, b"terminal session has ended") };
         if let Some(code) = ended {
             write_frame(&mut *writer, READY, &pid.to_le_bytes())?;
             write_frame(&mut *writer, REPLAY, &replay)?;
             return write_frame(&mut *writer, EXIT, &code.unwrap_or(u32::MAX).to_le_bytes());
         }
         let output_entry = entry.clone();
+        let output_control = control.clone();
         let output = std::thread::Builder::new().name("aster-persistent-attach".into()).spawn(move || {
             let mut write = || {
                 write_frame(&mut *writer, READY, &pid.to_le_bytes())?;
                 write_frame(&mut *writer, REPLAY, &replay)?;
                 let mut stream = FrameWriter::new(&mut *writer);
-                if !rx.drain(|bytes| stream.send(DATA, bytes))? {
+                let mut notified = !watch_login;
+                if !rx.drain(|bytes| {
+                    if !bytes.is_empty() { return stream.send(DATA, bytes); }
+                    if !notified { notified = true; stream.send(LOGIN_READY, &[])?; }
+                    Ok(())
+                })? {
                     return write_frame(&mut *writer, ERROR, b"terminal attachment fell behind");
                 }
                 let ended = {
@@ -438,15 +461,17 @@ impl Host {
                     None => write_frame(&mut *writer, ERROR, b"terminal attachment closed"),
                 }
             };
-            if write().is_err() { abort(); }
+            if write().is_err() { output_control.revoke(); }
         });
-        let result = output.and_then(|_| Self::attached(id, connection, &entry, &mut streaming_reader(reader)));
+        let result = output.and_then(|_| Self::attached(id, connection, &entry, control, &mut streaming_reader(reader)));
         entry.state.lock().unwrap().attached.remove(&connection);
         result
     }
 
-    fn attached(id: u64, connection: u64, entry: &Entry, reader: &mut dyn Read) -> io::Result<()> {
+    fn attached(id: u64, connection: u64, entry: &Entry, control: Arc<crate::host_backlog::Control>, reader: &mut dyn Read) -> io::Result<()> {
         while let Some((kind, payload)) = read_frame(reader)? {
+            let _access = entry.executing.read().unwrap();
+            if control.revoked() { break; }
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             match (kind, payload.as_slice()) {
                 (PROTECTED_INPUT, bytes) => {
@@ -455,9 +480,9 @@ impl Host {
                     if state.protected_origin != Some(connection) { state.protected_origin = None; }
                     state.protected.get_or_insert_with(Default::default).begin_echo(bytes);
                     drop(state);
-                    queue_input(&entry.input, Input::Bytes(PROTECTED_INPUT, payload), deadline)?;
+                    queue_input(&entry.input, Input::Bytes(PROTECTED_INPUT, payload, control.clone()), deadline)?;
                 }
-                (DATA | RAW_DATA, _) => queue_input(&entry.input, Input::Bytes(kind, payload), deadline)?,
+                (DATA | RAW_DATA, _) => queue_input(&entry.input, Input::Bytes(kind, payload, control.clone()), deadline)?,
                 (RESIZE | FORCE_RESIZE, &[a, b, c, d]) => {
                     let (cols, rows) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
                     {
@@ -480,14 +505,15 @@ pub struct Client {
     connection: Connection,
     protected: bool,
     profiles: bool,
+    watch_login: bool,
 }
 
 impl Client {
     pub fn connect(mut connection: Connection, token: &str) -> io::Result<Self> {
         write_frame(&mut *connection.writer, HELLO, token.as_bytes())?;
-        let mut client = Self { connection, protected: false, profiles: false };
+        let mut client = Self { connection, protected: false, profiles: false, watch_login: false };
         client.protected = match read_frame(&mut *client.connection.reader)? {
-            Some((READY, features)) => { client.profiles = features.contains(&PROFILE_SPAWN); features.contains(&PROTECTED_INPUT) },
+            Some((READY, features)) => { client.watch_login = features.contains(&LOGIN_READY); client.profiles = features.contains(&PROFILE_SPAWN); features.contains(&PROTECTED_INPUT) },
             Some((ERROR, payload)) => return Err(io::Error::other(String::from_utf8_lossy(&payload).into_owned())),
             _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "terminal host did not negotiate the protocol version")),
         };
@@ -544,7 +570,9 @@ impl Client {
     pub fn attach_detached(self, id: u64) -> io::Result<(Spawned, Vec<u8>)> { self.attach_session(id, ATTACH_DETACHED) }
 
     fn attach_session(mut self, id: u64, kind: u8) -> io::Result<(Spawned, Vec<u8>)> {
-        write_frame(&mut *self.connection.writer, kind, &id.to_le_bytes())?;
+        let mut request = id.to_le_bytes().to_vec();
+        if self.watch_login { request.push(LOGIN_READY); }
+        write_frame(&mut *self.connection.writer, kind, &request)?;
         let pid = self.expect(READY)?.try_into().map(u32::from_le_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad terminal process id"))?;
         let replay = self.expect(REPLAY)?;
@@ -569,13 +597,15 @@ impl Client {
         })?;
         let closed: Arc<(Mutex<bool>, Condvar)> = Arc::default();
         let lost = Arc::new(AtomicBool::new(false));
-        let remote = Remote { commands: Commands(commands), id, pid, protected: self.protected, closed: closed.clone(), lost: lost.clone() };
+        let login = Arc::<crate::LoginGate>::default();
+        let remote = Remote { login: login.clone(), commands: Commands(commands), id, pid, protected: self.protected, closed: closed.clone(), lost: lost.clone() };
         let stop = remote.commands.clone();
         std::thread::Builder::new().name("aster-persistent-client-read".into()).spawn(move || {
             let mut exit = None;
             let mut reader = streaming_reader(reader);
             while let Ok(Some((kind, payload))) = read_frame(&mut reader) {
                 match kind {
+                    LOGIN_READY if self.watch_login && payload.is_empty() => login.complete(),
                     DATA => if out_tx.send(payload).is_err() { break },
                     EXIT => {
                         exit = payload.try_into().ok().map(u32::from_le_bytes);
@@ -634,6 +664,7 @@ impl Write for Keys {
 }
 
 struct Remote {
+    login: Arc<crate::LoginGate>,
     commands: Commands,
     protected: bool,
     id: u64,
@@ -643,6 +674,8 @@ struct Remote {
 }
 
 impl Pty for Remote {
+    fn login_ready(&self) -> bool { self.login.ready() }
+    fn on_login(&self, notify: Box<dyn FnOnce() + Send>) { self.login.on_ready(notify); }
     fn repaints_on_resize(&self) -> bool { cfg!(windows) }
 
     fn protected_writer(&self) -> Option<crate::ProtectedWriter> {

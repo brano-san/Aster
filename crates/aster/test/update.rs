@@ -413,9 +413,9 @@ fn check_in_second_window_does_not_steal_install_result() {
     tx.send((first, Reply::Ui(UpdateEvent::Installing))).unwrap();
     tx.send((first, Reply::Ui(UpdateEvent::Failed("disk".into())))).unwrap();
     tx.send((second, Reply::Ui(UpdateEvent::Checked { manual: true, found: Ok(None) }))).unwrap();
-    assert!(matches!(worker.receive(), Some((1, Reply::Ui(UpdateEvent::Installing)))));
-    assert!(matches!(worker.receive(), Some((1, Reply::Ui(UpdateEvent::Failed(_))))));
-    assert!(matches!(worker.receive(), Some((2, Reply::Ui(UpdateEvent::Checked { .. })))));
+    assert!(matches!(worker.receive(), Some((Target { owner: 1, .. }, Reply::Ui(UpdateEvent::Installing)))));
+    assert!(matches!(worker.receive(), Some((Target { owner: 1, .. }, Reply::Ui(UpdateEvent::Failed(_))))));
+    assert!(matches!(worker.receive(), Some((Target { owner: 2, .. }, Reply::Ui(UpdateEvent::Checked { .. })))));
     assert!(worker.installs.is_empty());
 }
 
@@ -433,9 +433,9 @@ fn cancel_targets_own_queued_install() {
     assert!(first.load(Ordering::Acquire));
     assert!(!second.load(Ordering::Acquire));
     tx.send((a, Reply::Ui(UpdateEvent::Failed(error_cancelled())))).unwrap();
-    tx.send((b, Reply::Restart("current".into()))).unwrap();
-    assert!(matches!(worker.receive(), Some((1, Reply::Ui(UpdateEvent::Failed(_))))));
-    assert!(matches!(worker.receive(), Some((2, Reply::Restart(_)))));
+    tx.send((b, Reply::Restart("current".into(), Arc::new(release(String::new()))))).unwrap();
+    assert!(matches!(worker.receive(), Some((Target { owner: 1, .. }, Reply::Ui(UpdateEvent::Failed(_))))));
+    assert!(matches!(worker.receive(), Some((Target { owner: 2, .. }, Reply::Restart(..)))));
     assert!(worker.installs.is_empty());
 }
 
@@ -468,4 +468,72 @@ fn missing_manifest_depends_on_status_instead_of_error_text() {
     assert!(manifest_result(Err(PlatformError::new(503, "failed after 404 bytes"))).is_err());
     assert!(manifest_result(Err(PlatformError::new(-1, "404"))).is_err());
     assert_eq!(manifest_result(Ok(Vec::new())), Ok(Some(Vec::new())));
+}
+
+#[test]
+fn failed_update_checkpoint_clears_installing() {
+    use aster_core::update::NoticeButton;
+    let (jobs, rx) = unbounded();
+    let (tx, events) = unbounded();
+    let mut worker = UpdateWorker::new(jobs, events);
+    let release = release(String::new());
+    worker.submit(1, UpdateRequest::Install(release.clone()));
+    let (target, _, _) = rx.recv().unwrap();
+    tx.send((target, Reply::Restart("installed".into(), Arc::new(release.clone())))).unwrap();
+    assert!(matches!(worker.receive(), Some((_, Reply::Restart(..)))));
+    for owner in [false, true] {
+        let mut app = aster_core::app::App::new(Default::default(), vec![], true, None, Arc::new(|| {}));
+        app.on_update(UpdateEvent::Checked { manual: true, found: Ok(Some(release.clone())) });
+        app.press_update(NoticeButton::Install);
+        app.on_update(UpdateEvent::Installing);
+        assert!(app.update_notice().unwrap().busy());
+        worker.restart_failed(Restart::Installed(target), if owner { 1 } else { 2 }, &mut app, "save failed");
+        let notice = app.update_notice().unwrap();
+        assert_eq!(notice.busy(), !owner);
+        assert_eq!(notice.buttons().contains(&NoticeButton::Retry), owner);
+    }
+    let (retry, path) = worker.retry(1, &UpdateRequest::Install(release)).unwrap();
+    assert_eq!(retry.owner(), 1);
+    assert_eq!(path, PathBuf::from("installed"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn closed_check_owner_cannot_offer_a_release_in_another_window() {
+    let (jobs, rx) = unbounded();
+    let (tx, events) = unbounded();
+    let mut worker = UpdateWorker::new(jobs, events);
+    let mut app = aster_core::app::App::new(Default::default(), vec![], true, None, Arc::new(|| {}));
+    for owner in [1, 2] {
+        assert!(worker.submit(owner, UpdateRequest::Check { manual: true }));
+        let (target, _, _) = rx.recv().unwrap();
+        let mut found = release(String::new());
+        found.version = format!("9.0.{owner}");
+        tx.send((target, Reply::Ui(UpdateEvent::Checked { manual: true, found: Ok(Some(found)) }))).unwrap();
+    }
+    for owner in [1, 2] {
+        let (target, Reply::Ui(event)) = worker.receive().unwrap() else { panic!() };
+        assert_eq!(owner, target.owner);
+        let message = deliver(owner, 2, &mut app, event);
+        assert_eq!(message.is_some(), owner == 1);
+        if owner == 1 { assert!(app.update_notice().is_none()); }
+    }
+    assert_eq!(app.update_notice().unwrap().release.version, "9.0.2");
+}
+
+#[test]
+fn foreign_check_completion_preserves_the_local_check_indicator() {
+    let mut config = aster_core::config::Config::default();
+    config.appearance.animations = aster_core::config::Animations::Off;
+    let mut app = aster_core::app::App::new(config, vec![], true, None, Arc::new(|| {}));
+    app.set_viewport(1000, 700, 1.0);
+    app.run(aster_core::keymap::Action::CheckForUpdates);
+    app.frame(&mut aster_gfx::text::Gfx::new(crate::handler::Font, 1024), false);
+    assert!(app.take_effects().iter().any(|e| matches!(e, aster_core::app::Effect::Update(UpdateRequest::Check { manual: true }))));
+    assert!(!app.needs_redraw());
+    let event = UpdateEvent::Checked { manual: true, found: Ok(None) };
+    let notice = deliver(1, 2, &mut app, event).unwrap();
+    assert!(notice.body.contains(CURRENT));
+    assert!(!app.needs_redraw());
+    assert!(app.take_effects().is_empty());
 }

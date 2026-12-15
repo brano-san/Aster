@@ -67,9 +67,9 @@ impl Drop for Ready {
                 if hosted.is_some() && hosted == previous && restarting {
                     pty.detach();
                 } else {
-                    closing.kill(pty);
+                    closing.kill(pty.into());
                 }
-                if hosted.is_none() { wait(); }
+                if hosted.is_none() { closing.wait(wait); }
             })).is_err() {
                 tracing::error!("local cleanup worker stopped");
             }
@@ -90,6 +90,15 @@ impl Drop for Pending {
     }
 }
 
+pub fn claim_host(app: &mut aster_core::app::App, owner: Option<PaneId>, host: u64) {
+    for pane in app.restart_panes() {
+        if owner != Some(pane) && app.pane_host_id(pane) == Some(host) {
+            app.set_pane_host_id(pane, None);
+        }
+    }
+    if let Some(pane) = owner { app.set_pane_host_id(pane, Some(host)); }
+}
+
 pub struct LocalSpawns {
     queue: Sender<Job>,
     saved: Mutex<Option<Receiver<()>>>,
@@ -102,14 +111,23 @@ pub struct LocalSpawns {
     closing: Arc<Closing>,
 }
 
-#[derive(Default)]
+type Wait = Box<dyn FnOnce() -> Option<u32> + Send>;
+
 struct Closing {
+    reap: Sender<Wait>,
     used: AtomicBool,
-    sessions: Mutex<Vec<Box<dyn Pty>>>,
+    sessions: Mutex<Vec<Arc<dyn Pty>>>,
 }
 
 impl Closing {
-    fn kill(&self, pty: Box<dyn Pty>) {
+    fn wait(&self, wait: Wait) {
+        if let Err(wait) = self.reap.send(wait) {
+            tracing::error!("local reaper stopped");
+            (wait.0)();
+        }
+    }
+
+    fn kill(&self, pty: Arc<dyn Pty>) {
         pty.kill();
         if pty.host_session_id().is_some() {
             let mut active = self.sessions.lock().unwrap();
@@ -122,6 +140,7 @@ impl Closing {
 pub struct Worker {
     done: Receiver<()>,
     cleaned: Receiver<()>,
+    reaped: Receiver<()>,
     closing: Arc<Closing>,
 }
 
@@ -136,6 +155,10 @@ impl Worker {
             tracing::warn!("local cleanup worker did not finish before exit");
         }
         let sessions = std::mem::take(&mut *self.closing.sessions.lock().unwrap());
+        drop(self.closing);
+        if self.reaped.recv_deadline(deadline).is_err() {
+            tracing::warn!("local reaper did not finish before exit");
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         for pty in sessions {
             if !pty.wait_host_close(deadline.saturating_duration_since(Instant::now())) {
@@ -150,7 +173,13 @@ impl LocalSpawns {
         let (queue, tasks) = unbounded::<Job>();
         let (sender, ready) = unbounded();
         let (finished, done) = bounded(1);
-        let closing = Arc::new(Closing::default());
+        let (reap, waits) = unbounded::<Wait>();
+        let (ended, reaped) = bounded(1);
+        std::thread::Builder::new().name("aster-local-reap".into()).spawn(move || {
+            for wait in waits { wait(); }
+            let _ = ended.send(());
+        })?;
+        let closing = Arc::new(Closing { reap, used: AtomicBool::new(false), sessions: Mutex::default() });
         std::thread::Builder::new().name("aster-local-spawn".into()).spawn(move || {
             for job in tasks {
                 job();
@@ -163,7 +192,7 @@ impl LocalSpawns {
             for job in jobs { job(); }
             let _ = stopped.send(());
         })?;
-        let worker = Worker { done, cleaned, closing: closing.clone() };
+        let worker = Worker { done, cleaned, reaped, closing: closing.clone() };
         Ok((Self { queue, saved: Mutex::default(), cleanup, sender, ready, pending: HashMap::new(), claimed: HashMap::new(), restore: Arc::default(), closing }, worker))
     }
 
@@ -225,15 +254,15 @@ impl LocalSpawns {
         false
     }
 
-    pub fn rollback(&self, spawned: Spawned) {
+    pub fn rollback(&self, spawned: Spawned, reattached: bool) {
         let closing = self.closing.clone();
         closing.used.store(true, Ordering::Relaxed);
         let job: Job = Box::new(move || {
             let Spawned { pty, reader, writer, raw, wait } = spawned;
             let hosted = pty.host_session_id().is_some();
-            closing.kill(pty);
+            if reattached && hosted { pty.detach(); } else { closing.kill(pty.into()); }
             drop((reader, writer, raw));
-            if !hosted { wait(); }
+            if !hosted { closing.wait(wait); }
         });
         if let Err(failed) = self.cleanup.send(job) {
             if self.queue.send(failed.0).is_err() { tracing::error!("local cleanup workers unavailable"); }

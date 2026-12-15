@@ -85,11 +85,11 @@ pub fn query(message: &str) -> io::Result<String> {
     stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
     wire::write_request(&mut stream, message)?;
     stream.shutdown(std::net::Shutdown::Write)?;
-    query_reply(&mut stream)
+    query_reply(&mut stream, std::time::Instant::now, |s, left| s.set_read_timeout(Some(left)))
 }
 
-fn query_reply(stream: &mut UnixStream) -> io::Result<String> {
-    wire::read_reply_timed(stream, |s, left| s.set_read_timeout(Some(left)))
+fn query_reply<S: io::Read>(stream: S, now: impl Fn() -> std::time::Instant, timeout: impl Fn(&mut S, std::time::Duration) -> io::Result<()>) -> io::Result<String> {
+    wire::read_reply_with_clock(stream, now, timeout)
 }
 
 fn deliver(mut stream: UnixStream, message: &str, check: impl FnOnce(&UnixStream) -> io::Result<()>) -> io::Result<()> {

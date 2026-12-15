@@ -154,23 +154,40 @@ fn prompt_fill_bypasses_line_editor_echo() {
 fn exit_follows_final_delivered_slice() {
     use crate::session::{OutputFlow, RawOutput, Session, Start};
     let mut fake = fake();
-    let (ready, waiting) = unbounded();
-    fake.spawned.wait = Box::new(move || { ready.send(()).unwrap(); Some(7) });
+    fake.spawned.wait = Box::new(|| Some(7));
     let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
     let (exits, ended) = unbounded();
     let raw = RawOutput::default();
+    let (events, order) = unbounded();
+    let mut flow = OutputFlow::new(|| {});
+    let trace = |label| {
+        let events = events.clone();
+        let raw = raw.clone();
+        let terminal = terminal.clone();
+        Arc::new(move || {
+            events.send((label, raw.snapshot(), terminal.lock().screen_text())).unwrap();
+        }) as aster_core::app::Wake
+    };
+    flow.observe_delivery(trace("draining"), trace("output"), trace("exit"));
     let session = Session::try_start(Start {
         log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
-        flow: OutputFlow::new(|| {}), raw_output: raw.clone(), window: 2, pane: 3,
+        flow, raw_output: raw.clone(), window: 2, pane: 3,
         downloads: Default::default(), exits, notes: unbounded().0,
     }, fake.spawned, terminal.clone()).ok().unwrap();
-    waiting.recv_timeout(WAIT).unwrap();
+    let (first, before, _) = order.recv_timeout(WAIT).unwrap();
+    assert_eq!(first, "draining");
+    assert!(before.is_empty());
+    assert!(ended.is_empty());
     let last = b"final line\x1b]133;D;7\x07";
     fake.output.send(last.to_vec()).unwrap();
     drop(fake.output);
     assert_eq!(ended.recv_timeout(WAIT).unwrap(), (2, 3, session.id(), Some(7)));
-    assert_eq!(raw.snapshot(), last);
-    assert!(terminal.lock().screen_text().contains("final line"));
+    for event in ["output", "exit"] {
+        let (actual, bytes, screen) = order.recv_timeout(WAIT).unwrap();
+        assert_eq!(event, actual);
+        assert_eq!(bytes, last);
+        assert!(screen.contains("final line"));
+    }
 }
 
 #[test]
@@ -196,12 +213,14 @@ fn writer_error_is_reported_once_while_reader_is_live() {
         flow: OutputFlow::new(|| {}), raw_output: RawOutput::default(), window: 2, pane: 3,
         downloads: Default::default(), exits, notes,
     }, fake.spawned, terminal.clone()).ok().unwrap();
-    session.write(b"ab".to_vec());
+    assert!(session.input(crate::session::SessionInput::Keys(b"ab".to_vec())));
     let (window, pane, id, event) = events.recv_timeout(WAIT).unwrap();
     assert_eq!((window, pane, id), (2, 3, session.id()));
     assert!(matches!(event, SessionEvent::InputFailed));
     assert!(!session.type_secret("x".into(), false));
-    session.write(b"cd".to_vec());
+    session.move_output(OutputFlow::new(|| {}));
+    assert!(!session.accepts_input());
+    assert!(!session.input(crate::session::SessionInput::Keys(b"cd".to_vec())));
     assert_eq!(sent.try_iter().collect::<Vec<_>>(), b"a");
     fake.output.send(b"still reading".to_vec()).unwrap();
     drop(fake.output);
@@ -287,5 +306,91 @@ fn transformed_backlog() {
         assert_eq!(reads.recv_timeout(WAIT), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
         assert_eq!(io::copy(&mut spawned.reader, &mut io::sink()).unwrap(), queued as u64);
         assert_eq!((spawned.wait)(), Some(0));
+    }
+}
+
+#[test]
+fn login_blocks_environment_until_the_final_reply_is_flushed() {
+    struct Block(Sender<()>, Receiver<()>);
+    impl Write for Block {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            assert_eq!(data, b"\r");
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.send(()).unwrap();
+            self.1.recv_timeout(WAIT).map_err(|_| io::ErrorKind::TimedOut.into())
+        }
+    }
+    let mut fake = fake();
+    let (begin, blocked) = unbounded();
+    let (release, gate) = unbounded();
+    fake.spawned.raw = Some(Box::new(Block(begin, gate)));
+    let options = Stream { login: Some(vec![LoginStep { expect: "Aster-".into(), send: r"\r".into(), ..Default::default() }]), ..Default::default() };
+    let mut session = wrap(fake.spawned, Some(&options));
+    fake.output.send(b"Aster-".to_vec()).unwrap();
+    blocked.recv_timeout(WAIT).unwrap();
+    let mut marker = [0; 6];
+    session.reader.read_exact(&mut marker).unwrap();
+    assert_eq!(&marker, b"Aster-");
+    assert!(!session.pty.login_ready());
+    release.send(()).unwrap();
+    session.writer.write_all(b"next").unwrap();
+    assert!(session.pty.login_ready());
+}
+
+#[test]
+fn silent_descendant_releases_direct_and_transformed_readers() {
+    use crate::session::{OutputFlow, Session, Start};
+    struct Silent {
+        waiting: Sender<()>,
+        release: Sender<()>,
+        signal: Receiver<()>,
+    }
+    impl Pty for Silent {
+        fn pid(&self) -> u32 { 4 }
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+        fn output_may_stay_open(&self) -> bool { true }
+        fn host_readable(&self) -> io::Result<bool> {
+            self.waiting.send(()).unwrap();
+            self.signal.recv_timeout(WAIT).map_err(|_| io::ErrorKind::TimedOut)?;
+            Ok(false)
+        }
+        fn wake_host_reader(&self) { let _ = self.release.send(()); }
+    }
+    struct Slave(Sender<()>, Receiver<()>, Sender<()>);
+    impl Read for Slave {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            let _ = self.0.send(());
+            let _ = self.1.recv_timeout(WAIT);
+            Ok(0)
+        }
+    }
+    impl Drop for Slave {
+        fn drop(&mut self) { let _ = self.2.send(()); }
+    }
+    for transformed in [false, true] {
+        let (waiting, entered) = unbounded();
+        let (release, signal) = unbounded();
+        let (_slave, alive) = unbounded();
+        let (released, dropped) = unbounded();
+        let mut fake = fake();
+        fake.spawned.pty = Box::new(Silent { waiting: waiting.clone(), release, signal });
+        fake.spawned.reader = Box::new(Slave(waiting, alive, released));
+        fake.spawned.wait = Box::new(move || { entered.recv_timeout(WAIT).unwrap(); Some(7) });
+        let options = Stream { timestamps: Some(true), ..Default::default() };
+        let spawned = wrap_with_drain(fake.spawned, transformed.then_some(&options), Some(Duration::ZERO));
+        let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+        let (exits, ended) = unbounded();
+        let session = Session::try_start(Start {
+            log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
+            flow: OutputFlow::new(|| {}), raw_output: Default::default(), window: 2, pane: 3,
+            downloads: Default::default(), exits, notes: unbounded().0,
+        }, spawned, terminal.clone()).ok().unwrap();
+        assert_eq!(ended.recv_timeout(WAIT).unwrap(), (2, 3, session.id(), Some(7)));
+        dropped.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(session);
     }
 }

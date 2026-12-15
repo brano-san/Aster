@@ -41,6 +41,7 @@ mod paste_image;
 mod terminal_import;
 mod transfer_order;
 mod pty_host;
+mod pty_read;
 mod quake;
 mod remote;
 mod render_state;
@@ -51,6 +52,7 @@ mod session;
 mod session_log;
 mod session_store;
 mod session_writer;
+mod settings_merge;
 mod session_output;
 mod shell_integration;
 mod ssh_profiles;
@@ -158,7 +160,7 @@ fn forward_request(request: &cli::Request, print_id: bool, query: impl FnOnce(&s
     Ok(true)
 }
 
-fn run<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<(), aster_platform::PlatformError> {
+fn run<P: Platform>(request: cli::Request, print_id: bool) -> Result<(), aster_platform::PlatformError> {
     #[cfg(target_os = "linux")]
     {
         let software = config_path::<P>().and_then(|path| {
@@ -167,9 +169,14 @@ fn run<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<(), ast
         }).is_some_and(|config| config.appearance.software_rendering);
         aster_platform_linux::prepare_graphics(software);
     }
-    let (log, _diagnostics) = diagnostics::start(log_path::<P>())
+    let (log, diagnostics) = diagnostics::start(log_path::<P>())
+        .inspect_err(|error| write_cli(std::io::stderr().lock(), &format!("diagnostic worker: {error}")))
         .map_err(|error| aster_platform::PlatformError::new(0, format!("diagnostic worker: {error}")))?;
     tracing_subscriber::fmt().with_ansi(false).with_writer(move || log.clone()).with_max_level(tracing::Level::INFO).init();
+    diagnostics.finish(run_window::<P>(request, print_id))
+}
+
+fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<(), aster_platform::PlatformError> {
     tracing::info!("Aster {} on {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
     let system_language = P::ui_language();
     aster_core::i18n::set_language(aster_core::i18n::resolve("auto", &system_language));
@@ -392,10 +399,7 @@ fn main() {
     let result = run::<aster_platform_windows::Windows>(request, print_id);
     #[cfg(target_os = "linux")]
     let result = run::<aster_platform_linux::Linux>(request, print_id);
-    if let Err(e) = result {
-        tracing::error!("{} (0x{:08X})", e.localized(), e.code as u32);
-        std::process::exit(1);
-    }
+    if result.is_err() { std::process::exit(1); }
 }
 
 #[cfg(test)]

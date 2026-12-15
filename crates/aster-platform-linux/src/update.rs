@@ -29,25 +29,29 @@ fn start_curl(url: &str) -> Result<std::process::Child, PlatformError> {
         })
 }
 
-fn read_lengths(headers: impl Read, length: &AtomicU64) -> (Option<u16>, Option<u64>) {
+fn read_lengths(headers: impl Read, length: &AtomicU64) -> std::io::Result<(Option<u16>, Option<u64>)> {
     let mut status = None;
     let mut total = None;
-    for line in BufReader::new(headers).lines().map_while(Result::ok) {
-        let line = line.trim();
-        if line.starts_with("HTTP/") {
-            status = line.split_whitespace().nth(1).and_then(|code| code.parse().ok());
+    let mut headers = BufReader::new(headers);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if headers.read_until(b'\n', &mut line)? == 0 { break; }
+        let line = line.trim_ascii();
+        if line.starts_with(b"HTTP/") {
+            let code = line.split(u8::is_ascii_whitespace).filter(|field| !field.is_empty()).nth(1);
+            status = code.and_then(|code| std::str::from_utf8(code).ok()?.parse().ok());
             total = None;
             length.store(0, Ordering::Release);
         } else if matches!(status, Some(200..=299)) {
-            if let Some((key, value)) = line.split_once(':') {
-                if key.eq_ignore_ascii_case("content-length") {
-                    total = value.trim().parse().ok();
-                    length.store(total.unwrap_or(0), Ordering::Release);
-                }
+            let Some(colon) = line.iter().position(|&b| b == b':') else { continue };
+            if line[..colon].eq_ignore_ascii_case(b"content-length") {
+                total = std::str::from_utf8(line[colon + 1..].trim_ascii()).ok().and_then(|n| n.parse().ok());
+                length.store(total.unwrap_or(0), Ordering::Release);
             }
         }
     }
-    (status, total)
+    Ok((status, total))
 }
 
 fn check_response(status: Option<u16>) -> Result<(), PlatformError> {
@@ -88,8 +92,9 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
     };
     if outcome.is_err() { let _ = child.kill(); }
     let status = child.wait().map_err(failed)?;
-    let (code, total) = reader.join().map_err(|_| failed("cannot read response headers"))?;
+    let response = reader.join().map_err(|_| failed("cannot read response headers"))?;
     outcome?;
+    let (code, total) = response.map_err(failed)?;
     check_response(code)?;
     if !status.success() {
         return Err(PlatformError::new(status.code().unwrap_or(-1).into(), format!("download failed ({status})")));

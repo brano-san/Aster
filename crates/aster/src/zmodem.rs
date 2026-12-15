@@ -5,6 +5,7 @@ use aster_zmodem::frame::{detect, Detected};
 use aster_zmodem::receive::{Receiver, RxEvent};
 use aster_zmodem::send::{SendFile, Sender, Source, TxEvent};
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -84,7 +85,7 @@ enum Mode {
     Asking { waiting: Vec<u8> },
     Receiving { rx: Receiver, file: Option<Box<Incoming>>, deadline: Instant, shown: Instant },
     Offered { waiting: Vec<u8> },
-    Sending { tx: Box<Sender>, names: Vec<String>, sizes: Vec<u64>, shown: Instant, deadline: Option<Instant> },
+    Sending { tx: Box<Sender>, names: Vec<String>, sizes: Vec<u64>, confirmed: u64, shown: Instant, deadline: Option<Instant> },
 }
 
 pub struct Transfer {
@@ -97,7 +98,14 @@ pub struct Transfer {
 struct LocalFile {
     file: std::fs::File,
     len: u64,
-    window: Vec<u8>,
+    id: usize,
+    window: Arc<Mutex<ReadWindow>>,
+}
+
+#[derive(Default)]
+struct ReadWindow {
+    file: usize,
+    bytes: Vec<u8>,
     start: u64,
     next: u64,
 }
@@ -117,23 +125,25 @@ impl Source for LocalFile {
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> usize {
         if buf.is_empty() || offset >= self.len { return 0; }
+        let mut window = self.window.lock().unwrap();
         let remaining = self.len - offset;
         if remaining <= 1024 || remaining <= buf.len() as u64 {
-            self.window = Vec::new();
+            window.bytes.clear();
             let count = remaining.min(buf.len() as u64) as usize;
             return read_file(&self.file, offset, &mut buf[..count]);
         }
-        if offset != self.next || offset < self.start || offset - self.start >= self.window.len() as u64 {
-            self.start = offset;
+        if window.file != self.id || offset != window.next || offset < window.start || offset - window.start >= window.bytes.len() as u64 {
+            window.file = self.id;
+            window.start = offset;
             let block = ((remaining - 1) / 1024 * 1024).min(FILE_BLOCK as u64) as usize;
-            self.window.resize(block, 0);
-            let n = read_file(&self.file, offset, &mut self.window);
-            self.window.truncate(n);
+            window.bytes.resize(block, 0);
+            let n = read_file(&self.file, offset, &mut window.bytes);
+            window.bytes.truncate(n);
         }
-        let available = &self.window[(offset - self.start) as usize..];
+        let available = &window.bytes[(offset - window.start) as usize..];
         let count = buf.len().min(available.len());
         buf[..count].copy_from_slice(&available[..count]);
-        self.next = offset + count as u64;
+        window.next = offset + count as u64;
         count
     }
 }
@@ -365,11 +375,14 @@ impl Transfer {
     }
 
     fn send(&mut self, bytes: &[u8], out: &mut Outcome) {
-        let Mode::Sending { tx, names, sizes, shown, deadline } = &mut self.mode else { return };
+        let Mode::Sending { tx, names, sizes, shown, deadline, confirmed } = &mut self.mode else { return };
         let mut ended = None;
         for event in tx.feed(bytes) {
+            if matches!(event, TxEvent::Skipped(_) | TxEvent::FileDone(_)) { *confirmed = 0; }
             match event {
                 TxEvent::Progress { file, sent } => {
+                    if sent <= *confirmed || sizes.get(file).is_none_or(|&limit| sent > limit) { continue; }
+                    *confirmed = sent;
                     if deadline.is_some() { *deadline = Some(Instant::now() + RECEIVE_IDLE); }
                     if shown.elapsed() >= STATUS_EVERY {
                         *shown = Instant::now();
@@ -405,8 +418,9 @@ impl Transfer {
         let waiting = std::mem::take(waiting);
         let mut files = Vec::new();
         let (mut names, mut sizes) = (Vec::new(), Vec::new());
-        for path in paths {
-            match open(path) {
+        let window = Arc::<Mutex<ReadWindow>>::default();
+        for (id, path) in paths.iter().enumerate() {
+            match open(path, id, window.clone()) {
                 Ok(file) => {
                     names.push(aster_ssh::sftp::local_name(&file.name));
                     sizes.push(file.source.len());
@@ -420,7 +434,7 @@ impl Transfer {
             return out;
         }
         out.say(Message::Sending(names.join(", ")));
-        self.mode = Mode::Sending { tx: Box::new(Sender::new(files)), names, sizes, shown: Instant::now(), deadline: None };
+        self.mode = Mode::Sending { tx: Box::new(Sender::new(files)), names, sizes, confirmed: 0, shown: Instant::now(), deadline: None };
         out.note = Some(Note::Running);
         self.send(&waiting, &mut out);
         out
@@ -479,15 +493,23 @@ impl Transfer {
     }
 
     pub fn poll(&mut self, out: &mut Outcome) -> Option<Vec<u8>> {
-        let Mode::Sending { tx, deadline, .. } = &mut self.mode else { return None };
+        use aster_zmodem::frame::{Decoder, Item, ZPAD, ZDLE, ZDATA};
+        let Mode::Sending { tx, deadline, confirmed, .. } = &mut self.mode else { return None };
         let block = tx.poll();
-        if block.is_some() { *deadline = None; }
+        if let Some(bytes) = &block {
+            *deadline = None;
+            if bytes.starts_with(&[ZPAD, ZDLE]) && bytes.get(3) == Some(&ZDATA) {
+                if let [Item::Header(header)] = Decoder::new().feed(bytes).as_slice() {
+                    *confirmed = u64::from(header.position());
+                }
+            }
+        }
         if tx.finished() { self.send(&[], out); }
         block
     }
 }
 
-fn open(path: &Path) -> Result<SendFile, Message> {
+fn open(path: &Path, id: usize, window: Arc<Mutex<ReadWindow>>) -> Result<SendFile, Message> {
     let meta = std::fs::metadata(path).map_err(|e| Message::Read(path.display().to_string(), e.to_string()))?;
     if !meta.is_file() {
         return Err(Message::NotFile(path.display().to_string()));
@@ -495,7 +517,7 @@ fn open(path: &Path) -> Result<SendFile, Message> {
     let file = std::fs::File::open(path).map_err(|e| Message::Read(path.display().to_string(), e.to_string()))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    Ok(SendFile { name, modified, source: Box::new(LocalFile { file, len: meta.len(), window: Vec::new(), start: 0, next: 0 }) })
+    Ok(SendFile { name, modified, source: Box::new(LocalFile { file, len: meta.len(), id, window }) })
 }
 
 #[cfg(test)]

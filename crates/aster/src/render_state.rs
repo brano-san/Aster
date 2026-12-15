@@ -40,7 +40,13 @@ impl Retry {
         deadline.saturating_duration_since(now).as_nanos().div_ceil(1_000_000).max(1) as u32
     }
 
-    pub fn timer(&mut self, now: Instant) -> (bool, Option<u32>) {
+    pub fn on_timer(&mut self, now: Instant, arm: impl FnOnce(u32), redraw: impl FnOnce()) {
+        let (retry, next) = self.timer(now);
+        if let Some(ms) = next { arm(ms); }
+        if retry { redraw(); }
+    }
+
+    fn timer(&mut self, now: Instant) -> (bool, Option<u32>) {
         if self.model.is_some_and(|at| at <= now) { self.model = None; }
         let ready = self.retry.is_some_and(|at| at <= now);
         if ready { self.retry = None; }

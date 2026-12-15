@@ -27,12 +27,20 @@ struct Closed {
     windows: Vec<ClosedWindow>,
 }
 
+fn closed_tabs(tabs: impl Iterator<Item = aster_core::session::TabState>) -> Vec<aster_core::session::WindowState> {
+    let closed: Vec<_> = tabs.collect();
+    if closed.is_empty() { Vec::new() } else { vec![aster_core::session::WindowState { closed, ..Default::default() }] }
+}
+
+pub fn closed_only(windows: Vec<aster_core::session::WindowState>) -> Vec<aster_core::session::WindowState> {
+    closed_tabs(windows.into_iter().flat_map(|window| window.closed))
+}
+
 pub fn parse_startup(text: &str, restore: bool, closed: bool) -> Option<SessionState> {
     if restore { return SessionState::parse(text); }
     if closed {
         let saved: Closed = serde_json::from_str(text).ok()?;
-        let tabs: Vec<_> = saved.windows.into_iter().flat_map(|w| w.closed).collect();
-        let windows = if tabs.is_empty() { Vec::new() } else { vec![aster_core::session::WindowState { closed: tabs, ..Default::default() }] };
+        let windows = closed_tabs(saved.windows.into_iter().flat_map(|window| window.closed));
         return Some(SessionState { windows, recent: saved.recent, recent_folders: saved.recent_folders });
     }
     let saved: Recent = serde_json::from_str(text).ok()?;
@@ -71,6 +79,7 @@ pub struct Store {
     waiting: Slot,
     latest: Option<Arc<SessionState>>,
     revision: u64,
+    barrier: u64,
     pending: bool,
     reported: bool,
 }
@@ -85,7 +94,7 @@ impl Store {
     }
 
     fn new(tx: Sender<Task>) -> Self {
-        Self { tx, waiting: Slot::default(), latest: None, revision: 0, pending: false, reported: false }
+        Self { tx, waiting: Slot::default(), latest: None, revision: 0, barrier: 0, pending: false, reported: false }
     }
 
     pub fn checkpoint(&mut self, state: SessionState) -> bool {
@@ -104,14 +113,15 @@ impl Store {
     }
 
     pub fn confirm(&mut self, revision: u64, error: Option<String>) -> Option<String> {
-        if !self.pending || revision != self.revision { return None; }
-        self.pending = error.is_some();
+        if !self.pending || revision <= self.barrier || revision > self.revision { return None; }
+        if revision == self.revision { self.pending = error.is_some(); }
         let show = !self.reported;
-        self.reported = self.pending;
+        self.reported = error.is_some();
         error.filter(|_| show)
     }
 
     pub fn full(&mut self, jobs: &LocalSpawns, save: impl FnOnce() + Send + 'static) -> bool {
+        self.barrier = self.revision;
         self.latest = None;
         self.waiting = Slot::default();
         self.pending = false;
@@ -148,6 +158,7 @@ fn save_loop(rx: Receiver<Task>, write: impl Fn(&SessionState) -> io::Result<()>
                 delay = initial;
                 let _ = ready.send(());
                 let _ = resume.recv();
+                next = Instant::now();
                 continue;
             }
             Some(Task::Write(slot)) => {

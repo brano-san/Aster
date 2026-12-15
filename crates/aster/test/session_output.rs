@@ -72,3 +72,26 @@ fn dropping_reader_releases_both_waiting_producers() {
         assert!(!later.join().unwrap());
     });
 }
+
+#[test]
+fn display_releases_peak_storage_between_bursts() {
+    let display = std::sync::Arc::new(Display::default());
+    let mut reader = display.reader(crossbeam_channel::bounded(0).0);
+    let mut block = vec![0; DISPLAY_LIMIT];
+    let mut capacities = Vec::new();
+    let mut growths = 0;
+    for cycle in [1, 2] {
+        let before = display.state.lock().unwrap().bytes.capacity();
+        assert!(display.stage(vec![cycle; DISPLAY_LIMIT])());
+        let peak = display.state.lock().unwrap().bytes.capacity();
+        growths += usize::from(peak > before);
+        reader.read_exact(&mut block).unwrap();
+        assert!(block.iter().all(|&b| b == cycle));
+        capacities.push((peak, display.state.lock().unwrap().bytes.capacity()));
+    }
+    eprintln!("display capacities={capacities:?} growths={growths}");
+    assert_eq!(growths, 2);
+    assert!(capacities.iter().all(|&(peak, idle)| peak >= DISPLAY_LIMIT && idle <= 131072));
+    display.finish();
+    assert_eq!(reader.read(&mut block).unwrap(), 0);
+}

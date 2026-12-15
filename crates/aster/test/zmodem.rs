@@ -536,7 +536,7 @@ fn transfer_file_operations_are_batched_without_changing_packets() {
     let path = dir.join("input");
     let bytes = 64 * 1024 * 1024;
     std::fs::File::create(&path).unwrap().set_len(bytes).unwrap();
-    let mut file = open(&path).unwrap();
+    let mut file = open(&path, 0, Arc::default()).unwrap();
     let mut counts = CountWrites::default();
     let mut writer = receive_file(&mut counts);
     let mut packet = [1u8; 1024];
@@ -556,7 +556,7 @@ fn transfer_file_operations_are_batched_without_changing_packets() {
     assert_eq!(finish_file(failing).unwrap_err().kind(), std::io::ErrorKind::WriteZero);
     drop(file);
     std::fs::write(&path, (0..67595).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
-    let mut file = open(&path).unwrap();
+    let mut file = open(&path, 0, Arc::default()).unwrap();
     for offset in [0, 1024, 908, 0, 65536, 66560, 67584, 67595] {
         let n = file.source.read_at(offset, &mut packet);
         assert_eq!(n, (67595 - offset).min(1024) as usize);
@@ -565,4 +565,68 @@ fn transfer_file_operations_are_batched_without_changing_packets() {
     assert_eq!(file.source.read_at(42, &mut []), 0);
     drop(file);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn skipped_files_share_one_read_window() {
+    let dir = temp_dir("skip");
+    let path = dir.join("input");
+    let other = dir.join("other");
+    std::fs::write(&path, vec![7; FILE_BLOCK * 2]).unwrap();
+    std::fs::write(&other, vec![9; FILE_BLOCK * 2]).unwrap();
+    let mut files = Vec::new();
+    let mut packet = [0; 1024];
+    let window = Arc::<Mutex<ReadWindow>>::default();
+    for id in 0..64 {
+        let file = std::fs::File::open(if id == 63 { &other } else { &path }).unwrap();
+        let mut source = LocalFile { file, len: (2 * FILE_BLOCK) as u64, id, window: window.clone() };
+        assert_eq!(source.read_at(0, &mut packet), 1024);
+        assert_eq!(packet[0], if id == 63 { 9 } else { 7 });
+        files.push(source);
+    }
+    let bytes = window.lock().unwrap().bytes.capacity();
+    eprintln!("skipped={} window_bytes={bytes}", files.len());
+    assert_eq!(files[0].read_at(1024, &mut packet), 1024);
+    assert_eq!(packet, [7; 1024]);
+    assert_eq!(files[63].read_at(1024, &mut packet), 1024);
+    assert_eq!(packet, [9; 1024]);
+    assert_eq!(files[63].read_at((2 * FILE_BLOCK) as u64, &mut packet), 0);
+    drop(files);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(bytes, FILE_BLOCK);
+}
+
+#[test]
+fn duplicate_ack_does_not_extend_upload_deadline() {
+    use aster_zmodem::frame::{ZACK, ZRPOS, ZSKIP};
+    let mut t = Transfer::new(PathBuf::new());
+    let hello = hex_header(Header::new(ZRINIT, [0; 4]));
+    t.input(&hello);
+    t.send_files(&[PathBuf::from("Cargo.toml"), PathBuf::from("Cargo.toml")]);
+    let mut out = Outcome::default();
+    while t.poll(&mut out).is_some() {}
+    let when = Instant::now() - Duration::from_secs(3);
+    let initial = when + RECEIVE_IDLE;
+    let ack = |pos| hex_header(Header::at(ZACK, pos));
+    t.control_written(when);
+    t.input(&ack(4));
+    assert!(t.receive_deadline().unwrap() > initial);
+    t.control_written(when);
+    for position in [4, 4, 1, u32::MAX] {
+        t.input(&ack(position));
+        assert_eq!(t.receive_deadline(), Some(initial));
+    }
+    t.input(&hex_header(Header::at(ZRPOS, 1)));
+    while t.poll(&mut out).is_some() {}
+    t.control_written(when);
+    t.input(&ack(2));
+    assert!(t.receive_deadline().unwrap() > initial);
+    t.input(&hex_header(Header::at(ZSKIP, 0)));
+    while t.poll(&mut out).is_some() {}
+    t.control_written(when);
+    t.input(&ack(1));
+    let end = t.receive_deadline().unwrap();
+    assert!(end > initial);
+    t.input(&ack(1));
+    assert_eq!(t.expire(end).unwrap().note, Some(Note::Ended));
 }

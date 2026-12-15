@@ -376,8 +376,20 @@ impl D3dRenderer {
     }
 
     unsafe fn capture(&self, path: &std::path::Path) -> Result<(), PlatformError> {
-        use aster_platform::capture::{Capture, Frame};
+        use aster_platform::capture::Capture;
         static CAPTURE: std::sync::OnceLock<Capture> = std::sync::OnceLock::new();
+        capture_frame(&CAPTURE, || {
+            let path = path.to_owned();
+            Capture::start(None, move |frame| {
+                publish_capture(&path, frame).inspect_err(|error| tracing::error!("capture write failed: {error}")).is_ok()
+            }, |ok| std::process::exit(i32::from(!ok))).unwrap_or_else(|error| {
+                tracing::error!("capture unavailable: {error}");
+                std::process::exit(1)
+            })
+        }, || self.copy_frame())
+    }
+
+    unsafe fn copy_frame(&self) -> Result<Option<aster_platform::capture::Frame>, PlatformError> {
         let back = self.scene.as_ref().unwrap();
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         back.GetDesc(&mut desc);
@@ -387,7 +399,7 @@ impl D3dRenderer {
         desc.MiscFlags = 0;
         let mut staging = None;
         self.dev.device.CreateTexture2D(&desc, None, Some(&mut staging)).map_err(err)?;
-        let Some(staging) = staging else { return Ok(()) };
+        let Some(staging) = staging else { return Ok(None) };
         self.dev.ctx.CopyResource(&staging, back);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         self.dev.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).map_err(err)?;
@@ -398,20 +410,17 @@ impl D3dRenderer {
             raw.extend_from_slice(row);
         }
         self.dev.ctx.Unmap(&staging, 0);
-        if let Some(capture) = CAPTURE.get() {
-            capture.submit(desc.Width, desc.Height, raw);
-        } else {
-            let first = Frame { width: desc.Width, height: desc.Height, pixels: raw };
-            let path = path.to_owned();
-            CAPTURE.get_or_init(|| Capture::start(Some(first), move |frame| {
-                publish_capture(&path, frame).inspect_err(|error| tracing::error!("capture write failed: {error}")).is_ok()
-            }, |ok| std::process::exit(i32::from(!ok))).unwrap_or_else(|error| {
-                tracing::error!("capture unavailable: {error}");
-                std::process::exit(1)
-            }));
-        }
-        Ok(())
+        Ok(Some(aster_platform::capture::Frame { width: desc.Width, height: desc.Height, pixels: raw }))
     }
+}
+
+fn capture_frame(capture: &std::sync::OnceLock<aster_platform::capture::Capture>,
+    start: impl FnOnce() -> aster_platform::capture::Capture,
+    copy: impl FnOnce() -> Result<Option<aster_platform::capture::Frame>, PlatformError>) -> Result<(), PlatformError> {
+    let capture = capture.get_or_init(start);
+    let Some(frame) = copy()? else { return Ok(()) };
+    capture.submit(frame.width, frame.height, frame.pixels);
+    Ok(())
 }
 
 pub fn capture_path() -> Option<&'static std::path::Path> {

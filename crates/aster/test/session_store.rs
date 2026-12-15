@@ -231,3 +231,87 @@ fn startup_reads_only_requested_history_and_sends_only_host_ids() {
     assert_eq!(parse_startup("{}", false, true), Some(SessionState::default()));
     assert!(parse_startup("{", false, false).is_none());
 }
+
+#[test]
+fn full_save_barrier_clears_the_failed_checkpoint_deadline() {
+    let (tx, rx) = unbounded();
+    let mut store = Store::new(tx.clone());
+    let (done, results) = unbounded();
+    let worker = std::thread::spawn(move || {
+        let first = std::cell::Cell::new(true);
+        save_loop(rx, |_| if first.replace(false) { Err(io::Error::other("first")) } else { Ok(()) },
+            |revision, error| done.send((revision, error)).unwrap(), Duration::from_secs(60));
+    });
+    let state = drag_state();
+    assert!(store.checkpoint(state.clone()));
+    assert_eq!(results.recv_timeout(Duration::from_secs(5)).unwrap(), (1, Some("first".into())));
+    let barrier = || {
+        let (ready, wait) = bounded(1);
+        let (done, resume) = bounded(0);
+        tx.send(Task::Barrier(ready, resume)).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(done);
+    };
+    barrier();
+    assert!(store.checkpoint(drag_step(state, 1)));
+    barrier();
+    drop(store);
+    drop(tx);
+    worker.join().unwrap();
+    assert_eq!(results.try_recv().unwrap(), (2, None));
+}
+
+#[test]
+fn superseded_failures_are_reported_once_until_a_success() {
+    let (tx, rx) = unbounded();
+    let mut store = Store::new(tx);
+    let state = drag_state();
+    let (release, gate) = bounded(1);
+    let (started, writing) = bounded(1);
+    let (results, replies) = unbounded();
+    let worker = std::thread::spawn(move || {
+        save_loop(rx, |_| {
+            started.send(()).unwrap();
+            gate.recv().unwrap()
+        }, |id, error| results.send((id, error)).unwrap(), Duration::ZERO);
+    });
+    let wait = Duration::from_secs(5);
+    assert!(store.checkpoint(state.clone()));
+    let mut messages = Vec::new();
+    for step in 1..=5 {
+        writing.recv_timeout(wait).unwrap();
+        if step < 5 { assert!(store.checkpoint(drag_step(state.clone(), step))); }
+        release.send(if step == 3 || step == 5 { Ok(()) } else { Err(io::Error::other("write failed")) }).unwrap();
+        let (revision, error) = replies.recv_timeout(wait).unwrap();
+        assert_eq!(revision, u64::from(step));
+        messages.push(store.confirm(revision, error).is_some());
+        assert_eq!(store.pending, step != 5);
+    }
+    drop(store);
+    worker.join().unwrap();
+    assert_eq!(messages, [true, false, false, true, false]);
+}
+
+#[test]
+fn partial_startup_and_unlock_collect_the_same_closed_tabs_in_order() {
+    let mut saved = drag_state();
+    let empty = saved.windows[0].clone();
+    saved.windows = vec![empty.clone(); 4];
+    for count in 0..=2 {
+        if count > 0 {
+            let window = &mut saved.windows[2 * count - 1];
+            for index in 0..2 {
+                let mut tab = empty.tabs[0].clone();
+                tab.title = Some(format!("{count}-{index}"));
+                window.closed.push(tab);
+            }
+        }
+        let text = saved.to_text();
+        let startup = parse_startup(&text, false, true).unwrap();
+        let unlocked = closed_only(parse_startup(&text, true, true).unwrap().windows);
+        assert_eq!(startup.windows, unlocked);
+        assert_eq!(unlocked.len(), usize::from(count > 0));
+        let titles: Vec<_> = unlocked.iter().flat_map(|w| w.closed.iter()).map(|tab| tab.title.as_deref().unwrap()).collect();
+        assert_eq!(titles, ["1-0", "1-1", "2-0", "2-1"][..count * 2]);
+    }
+}

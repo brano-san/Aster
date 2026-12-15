@@ -63,7 +63,11 @@ impl Pty for UnixPty {
 
     fn host_readable(&self) -> std::io::Result<bool> {
         use std::io::Read;
-        let Some(mut wake) = self.wake.as_ref() else { return Ok(true) };
+        let Some(mut wake) = self.wake.as_ref() else {
+            let mut fd = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut fd, 1, 200) } < 0 { return Err(std::io::Error::last_os_error()); }
+            return Ok(fd.revents != 0);
+        };
         let mut fds = [self.master.as_raw_fd(),wake.as_raw_fd()].map(|fd| libc::pollfd { fd,events:libc::POLLIN,revents:0 });
         if unsafe { libc::poll(fds.as_mut_ptr(),2,-1) } < 0 { return Err(std::io::Error::last_os_error()); }
         if fds[1].revents != 0 { let mut value = [0;8]; wake.read_exact(&mut value)?; return Ok(false); }

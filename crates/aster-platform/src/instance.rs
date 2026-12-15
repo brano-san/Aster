@@ -4,25 +4,26 @@ use std::time::{Duration, Instant};
 
 pub const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(35);
 
-struct Timed<S, F> {
+struct Timed<'a, S, F> {
+    now: &'a dyn Fn() -> Instant,
     stream: S,
     timeout: F,
     until: Instant,
 }
 
-impl<S, F: Fn(&mut S, Duration) -> io::Result<()>> Timed<S, F> {
+impl<S, F: Fn(&mut S, Duration) -> io::Result<()>> Timed<'_, S, F> {
     fn prepare(&mut self) -> io::Result<()> {
-        let left = self.until.saturating_duration_since(Instant::now());
+        let left = self.until.saturating_duration_since((self.now)());
         if left.is_zero() { return Err(ErrorKind::TimedOut.into()); }
         (self.timeout)(&mut self.stream, left)
     }
 }
 
-impl<S: Read, F: Fn(&mut S, Duration) -> io::Result<()>> Read for Timed<S, F> {
+impl<S: Read, F: Fn(&mut S, Duration) -> io::Result<()>> Read for Timed<'_, S, F> {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> { self.prepare()?; self.stream.read(data) }
 }
 
-impl<S: Write, F: Fn(&mut S, Duration) -> io::Result<()>> Write for Timed<S, F> {
+impl<S: Write, F: Fn(&mut S, Duration) -> io::Result<()>> Write for Timed<'_, S, F> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> { self.prepare()?; self.stream.write(data) }
     fn flush(&mut self) -> io::Result<()> { self.prepare()?; self.stream.flush() }
 }
@@ -46,7 +47,7 @@ impl Server {
         let _ = std::thread::Builder::new().name("aster-instance-client".into()).spawn(move || {
             let _slot = slot;
             let bounded = move |stream: &mut S, left: Duration| timeout(stream, left.min(Duration::from_secs(30)));
-            let _ = receive_until(Timed { stream, timeout: bounded, until }, &commands, queries.as_ref(), reserved, &*wake, until);
+            let _ = receive_until(Timed { stream, timeout: bounded, until, now: &Instant::now }, &commands, queries.as_ref(), reserved, &*wake, until);
         });
     }
 }
@@ -110,7 +111,11 @@ fn write_frame(writer: &mut impl Write, text: &str, flags: u32) -> io::Result<()
 }
 
 pub fn read_reply_timed<S: Read>(stream: S, timeout: impl Fn(&mut S, Duration) -> io::Result<()>) -> io::Result<String> {
-    read_reply(&mut Timed { stream, timeout, until: Instant::now() + CLIENT_READ_TIMEOUT })
+    read_reply_with_clock(stream, Instant::now, timeout)
+}
+
+pub fn read_reply_with_clock<S: Read>(stream: S, now: impl Fn() -> Instant, timeout: impl Fn(&mut S, Duration) -> io::Result<()>) -> io::Result<String> {
+    read_reply(&mut Timed { stream, timeout, until: now() + CLIENT_READ_TIMEOUT, now: &now })
 }
 
 #[derive(Debug)]

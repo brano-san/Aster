@@ -75,7 +75,39 @@ fn query_reply_applies_the_client_deadline() {
     peer.write_all(&[0]).unwrap();
     peer.write_all(&2u64.to_le_bytes()).unwrap();
     peer.write_all(b"ok").unwrap();
-    assert_eq!(query_reply(&mut client).unwrap(), "ok");
+    assert_eq!(query_reply(&mut client, std::time::Instant::now, |s, left| s.set_read_timeout(Some(left))).unwrap(), "ok");
     let remaining = client.read_timeout().unwrap().unwrap();
     assert!(remaining <= wire::CLIENT_READ_TIMEOUT + Duration::from_secs(1));
+}
+
+#[test]
+fn fragmented_query_reply_uses_one_deadline_for_all_reads() {
+    use std::cell::{Cell, RefCell};
+    use std::io::{Cursor, Read};
+    use std::time::Instant;
+    struct Fragmented(Cursor<Vec<u8>>);
+    impl Read for Fragmented {
+        fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            let count = data.len().min(4);
+            self.0.read(&mut data[..count])
+        }
+    }
+    for step in [1, 12] {
+        let start = Instant::now();
+        let now = Cell::new(start);
+        let timeouts = RefCell::new(Vec::new());
+        let bytes = [vec![0], 5u64.to_le_bytes().to_vec(), b"hello".to_vec()].concat();
+        let result = query_reply(Fragmented(Cursor::new(bytes)), || now.get(), |_, left| {
+            timeouts.borrow_mut().push(left.as_secs());
+            now.set(now.get() + Duration::from_secs(step));
+            Ok(())
+        });
+        if step == 1 {
+            assert_eq!(result.unwrap(), "hello");
+            assert_eq!(timeouts.into_inner(), [35, 34, 33, 32, 31]);
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(timeouts.into_inner(), [35, 23, 11]);
+        }
+    }
 }

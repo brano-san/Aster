@@ -31,7 +31,7 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub enum Reply {
     Ui(UpdateEvent),
-    Restart(PathBuf),
+    Restart(PathBuf, Arc<Release>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -266,9 +266,21 @@ pub fn running_exe() -> Result<PathBuf, String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Target {
-    owner: WindowId,
+pub struct Target {
+    pub owner: WindowId,
     job: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum Restart {
+    Settings(WindowId),
+    Installed(Target),
+}
+
+impl Restart {
+    pub fn owner(self) -> WindowId {
+        match self { Self::Settings(id) => id, Self::Installed(target) => target.owner }
+    }
 }
 
 type Job = (Target, UpdateRequest, Arc<AtomicBool>);
@@ -324,7 +336,7 @@ fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Response>, wake: Wake) {
                     tracing::warn!("could not refresh Windows installation registration: {error}");
                 }
                 tracing::info!("installed Aster {} into {}, restarting", release.version, exe.display());
-                send(Reply::Restart(exe));
+                send(Reply::Restart(exe, Arc::new(release)));
             }
             Err(Failure::ReadOnly(dir)) => send(Reply::Ui(UpdateEvent::ReadOnly(dir))),
             Err(Failure::Failed(e)) => {
@@ -335,16 +347,46 @@ fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Response>, wake: Wake) {
     }
 }
 
+pub fn deliver(owner: WindowId, id: WindowId, app: &mut aster_core::app::App, event: UpdateEvent) -> Option<aster_core::notifications::Notification> {
+    use aster_core::notifications::{Notification, Target};
+    use aster_core::i18n::t;
+    if id == owner {
+        app.on_update(event);
+        None
+    } else {
+        let check = matches!(event, UpdateEvent::Checked { .. });
+        let message = match event {
+            UpdateEvent::Checked { found: Ok(Some(release)), .. } =>
+                aster_core::i18n::tf("Aster {version} is available", &[("version", &release.version)]),
+            UpdateEvent::Checked { manual: true, found: Ok(None) } =>
+                aster_core::i18n::tf("Aster {version} is up to date", &[("version", CURRENT)]),
+            UpdateEvent::Checked { manual: true, found: Err(error) } =>
+                aster_core::i18n::tf("Could not check for updates: {error}", &[("error", &error)]),
+            UpdateEvent::Failed(error) => error,
+            UpdateEvent::ReadOnly(dir) => aster_core::i18n::tf("Aster cannot replace its files in {dir}. Download the new version from the release page.", &[("dir", &dir)]),
+            _ => return None,
+        };
+        if !check {
+            app.extension_action(aster_core::extensions::Action::Notify(message));
+            return None;
+        }
+        let focus = app.cli_focused_id();
+        let tab = app.cli_panes().into_iter().find(|p| Some(p.id) == focus).map_or(0, |p| p.tab);
+        Some(Notification { target: Target::Tab(tab), withdrawn: None, title: t("Check for updates").into(), body: message, action: t("Open").into() })
+    }
+}
+
 pub struct UpdateWorker {
     jobs: Sender<Job>,
     events: Receiver<Response>,
     next: u64,
+    installed: Option<(Target, Arc<Release>, PathBuf)>,
     installs: std::collections::HashMap<WindowId, (u64, Arc<AtomicBool>)>,
 }
 
 impl UpdateWorker {
     fn new(jobs: Sender<Job>, events: Receiver<Response>) -> Self {
-        Self { jobs, events, next: 0, installs: Default::default() }
+        Self { jobs, events, next: 0, installed: None, installs: Default::default() }
     }
 
     pub fn start<P: Platform>(wake: Wake) -> io::Result<Self> {
@@ -370,16 +412,39 @@ impl UpdateWorker {
         true
     }
 
-    pub fn receive(&mut self) -> Option<(WindowId, Reply)> {
+    pub fn retry(&mut self, owner: WindowId, request: &UpdateRequest) -> Option<(Restart, PathBuf)> {
+        let UpdateRequest::Install(release) = request else { return None };
+        let (target, installed, exe) = self.installed.as_mut()?;
+        if installed.as_ref() != release { return None; }
+        *target = Target { owner, job: self.next };
+        self.next += 1;
+        Some((Restart::Installed(*target), exe.clone()))
+    }
+
+    pub fn restart_failed(&self, cause: Restart, window: WindowId, app: &mut aster_core::app::App, error: &str) {
+        if let Restart::Installed(target) = cause {
+            if window == target.owner && !self.installs.contains_key(&window) &&
+                self.installed.as_ref().is_some_and(|(current, _, _)| *current == target) {
+                app.on_update(UpdateEvent::Failed(error.to_owned()));
+                return;
+            }
+        }
+        app.restart_failed(error);
+    }
+
+    pub fn receive(&mut self) -> Option<(Target, Reply)> {
         while let Ok((target, reply)) = self.events.try_recv() {
             if !matches!(reply, Reply::Ui(UpdateEvent::Checked { .. })) {
                 let current = self.installs.get(&target.owner).is_some_and(|(id, _)| *id == target.job);
-                if !current && !matches!(reply, Reply::Restart(_)) { continue; }
+                if !current && !matches!(reply, Reply::Restart(..)) { continue; }
                 if current && !matches!(reply, Reply::Ui(UpdateEvent::Progress { .. } | UpdateEvent::Installing)) {
                     self.installs.remove(&target.owner);
                 }
             }
-            return Some((target.owner, reply));
+            if let Reply::Restart(exe, release) = &reply {
+                self.installed = Some((target, release.clone(), exe.clone()));
+            }
+            return Some((target, reply));
         }
         None
     }
