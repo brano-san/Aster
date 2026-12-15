@@ -63,7 +63,72 @@ pub enum Reply {
     Failed { id: Option<u64>, error: String },
 }
 
+pub(crate) struct Pending {
+    items: std::collections::BTreeMap<u64, Request>,
+    transfers: HashMap<u64, u64>,
+    next: u64,
+    bytes: usize,
+    replies: Sender<Reply>,
+}
+
+impl Pending {
+    pub(crate) fn new(replies: Sender<Reply>) -> Self {
+        Self { items: Default::default(), transfers: HashMap::new(), next: 0, bytes: 0, replies }
+    }
+
+    pub(crate) fn push(&mut self, request: Request) {
+        if let Request::Cancel { id } = request {
+            if let Some(key) = self.transfers.remove(&id) {
+                self.bytes -= self.items.remove(&key).unwrap().path_bytes();
+                let _ = self.replies.send(request.failure("cancelled".into()));
+            }
+            return;
+        }
+        let bytes = request.path_bytes();
+        if self.items.len() >= MAX_WAITING || bytes > MAX_PATH_BYTES - self.bytes {
+            let _ = self.replies.send(request.failure("SFTP request queue limit exceeded".into()));
+            return;
+        }
+        if let Some(id) = request.transfer_id() {
+            if self.transfers.contains_key(&id) {
+                let _ = self.replies.send(request.failure("duplicate transfer identifier".into()));
+                return;
+            }
+            self.transfers.insert(id, self.next);
+        }
+        self.bytes += bytes;
+        self.items.insert(self.next, request);
+        self.next = self.next.wrapping_add(1);
+    }
+
+    fn drain(&mut self) -> std::collections::btree_map::IntoValues<u64, Request> {
+        self.transfers = HashMap::new();
+        self.next = 0;
+        self.bytes = 0;
+        std::mem::take(&mut self.items).into_values()
+    }
+
+    pub(crate) fn submit(&mut self, files: &Files) {
+        for request in self.drain() { files.handle(request); }
+    }
+
+    pub(crate) fn fail(&mut self, error: &str) {
+        for request in self.drain() { let _ = self.replies.send(request.failure(error.into())); }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) { self.fail("connection closed"); }
+}
+
 impl Request {
+    fn transfer_id(&self) -> Option<u64> {
+        match self {
+            Self::Download { id, .. } | Self::Upload { id, .. } | Self::PasteImage { id, .. } | Self::Edit { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn failure(&self, error: String) -> Reply {
         match self {
             Self::View { remote, preview, target } => Reply::Viewed { remote: remote.clone(), preview: *preview, target: *target, result: Err(ViewError::Remote(error)) },
@@ -211,6 +276,24 @@ impl EditWatch {
 }
 
 async fn edit_stamp(path: &Path) -> Result<Option<EditStamp>, String> {
+    read_edit(path, None).await
+}
+
+async fn snapshot(path: &Path, expected: EditStamp) -> Result<Option<tokio::fs::File>, String> {
+    use tokio::io::AsyncSeekExt;
+    let name = path.with_file_name(format!(".aster-edit-{:016x}", getrandom::u64().map_err(|e| e.to_string())?));
+    let file = crate::file_work::run(move || {
+        let file = std::fs::File::create_new(&name)?;
+        std::fs::remove_file(name)?;
+        Ok::<_, std::io::Error>(file)
+    }).await?.map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut copy = tokio::fs::File::from_std(file);
+    if read_edit(path, Some(&mut copy)).await? != Some(expected) { return Ok(None); }
+    copy.rewind().await.map_err(|e| e.to_string())?;
+    Ok(Some(copy))
+}
+
+async fn read_edit(path: &Path, mut snapshot: Option<&mut tokio::fs::File>) -> Result<Option<EditStamp>, String> {
     static READERS: Semaphore = Semaphore::const_new(2);
     let _slot = READERS.acquire().await.map_err(|e| e.to_string())?;
     let error = |e: std::io::Error| format!("{}: {e}", path.display());
@@ -229,6 +312,12 @@ async fn edit_stamp(path: &Path) -> Result<Option<EditStamp>, String> {
         }
         #[cfg(test)]
         tests::WATCH_BYTES.with(|b| b.set(b.get() + n));
+        #[cfg(test)]
+        if let Ok(ready) = tests::BLOCK_READ.try_with(Arc::clone) {
+            ready.notify_one();
+            std::future::pending::<()>().await;
+        }
+        if let Some(copy) = snapshot.as_mut() { copy.write_all(&buf[..n]).await.map_err(error)?; }
         hash.write(&buf[..n]);
     }
     Ok(Some(EditStamp { created: meta.created().ok(), modified: meta.modified().ok(), size: meta.len(), hash: hash.finish() }))
@@ -237,10 +326,49 @@ async fn edit_stamp(path: &Path) -> Result<Option<EditStamp>, String> {
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 enum Job { Transfer(u64), Action(u64) }
 
+const MAX_WAITING: usize = 4096;
+const MAX_PATH_BYTES: usize = 32 * 1024 * 1024;
+
+struct Active {
+    cancel: Arc<Notify>,
+    queued: Option<u64>,
+}
+
+impl Request {
+    fn path_bytes(&self) -> usize {
+        match self {
+            Self::Download { remote, dir, .. } | Self::Edit { remote, dir, .. } => remote.capacity() + dir.capacity(),
+            Self::Upload { local, dir, .. } => local.capacity() + dir.capacity(),
+            Self::PasteImage { local, .. } => local.capacity(),
+            Self::List { paths, .. } => paths.capacity() * std::mem::size_of::<String>() + paths.iter().map(String::capacity).sum::<usize>(),
+            Self::OpenLink { path, .. } | Self::Mkdir { path } | Self::Remove { path, .. } | Self::Chmod { path, .. } => path.capacity(),
+            Self::View { remote, .. } => remote.capacity(),
+            Self::Rename { from, to } => from.capacity() + to.capacity(),
+            Self::Cancel { .. } => 0,
+        }
+    }
+}
+
+impl Jobs {
+    fn forget(&mut self, job: Job) {
+        self.active.remove(&job);
+        if self.active.is_empty() && self.active.capacity() > 64 { self.active.shrink_to_fit(); }
+    }
+
+    fn take_next(&mut self) -> Option<(Job, Request, Arc<Notify>)> {
+        let (_, (job, request)) = self.waiting.pop_first()?;
+        self.bytes -= request.path_bytes();
+        let active = self.active.get_mut(&job).unwrap();
+        active.queued = None;
+        Some((job, request, active.cancel.clone()))
+    }
+}
+
 #[derive(Default)]
 struct Jobs {
-    active: HashMap<Job, Arc<Notify>>,
-    waiting: std::collections::VecDeque<(Job, Request)>,
+    active: HashMap<Job, Active>,
+    waiting: std::collections::BTreeMap<u64, (Job, Request)>,
+    bytes: usize,
     dispatching: bool,
     next: u64,
     closed: bool,
@@ -252,6 +380,8 @@ pub struct Files {
     replies: Sender<Reply>,
     running: Arc<Mutex<Jobs>>,
     slots: Arc<Semaphore>,
+    #[cfg(test)]
+    gates: Arc<tests::Gates>,
     writing: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -264,9 +394,19 @@ impl Drop for Writing<'_> {
     fn drop(&mut self) { self.paths.lock().unwrap_or_else(|e| e.into_inner()).remove(self.path); }
 }
 
+pub(crate) fn transfer_slots() -> Arc<Semaphore> { Arc::new(Semaphore::new(8)) }
+
 impl Files {
     pub fn new(session: SftpSession, replies: Sender<Reply>) -> Self {
-        Self { session: Arc::new(session), replies, running: Arc::default(), slots: Arc::new(Semaphore::new(8)), writing: Arc::default() }
+        Self::with_slots(session, replies, transfer_slots())
+    }
+
+    pub(crate) fn with_slots(session: SftpSession, replies: Sender<Reply>, slots: Arc<Semaphore>) -> Self {
+        Self {
+            session: Arc::new(session), replies, running: Arc::default(), slots, writing: Arc::default(),
+            #[cfg(test)]
+            gates: Arc::default(),
+        }
     }
 
     fn reserve_write<'a>(&'a self, path: &'a str) -> Option<Writing<'a>> {
@@ -279,13 +419,15 @@ impl Files {
         let mut running = self.running.lock().unwrap_or_else(|error| error.into_inner());
         if let Request::Cancel { id } = request {
             let job = Job::Transfer(id);
-            if let Some(at) = running.waiting.iter().position(|(key, _)| *key == job) {
-                running.waiting.remove(at);
-                running.active.remove(&job);
-                drop(running);
-                let _ = self.replies.send(request.failure("cancelled".into()));
-            } else if let Some(cancel) = running.active.get(&job) {
-                cancel.notify_one();
+            if let Some(active) = running.active.get(&job) {
+                active.cancel.notify_one();
+                if let Some(key) = active.queued {
+                    let (_, queued) = running.waiting.remove(&key).unwrap();
+                    running.bytes -= queued.path_bytes();
+                    running.forget(job);
+                    drop(running);
+                    let _ = self.replies.send(request.failure("cancelled".into()));
+                }
             }
             return;
         }
@@ -293,22 +435,28 @@ impl Files {
             let _ = self.replies.send(request.failure("cancelled".into()));
             return;
         }
-        let job = match &request {
-            Request::Download { id, .. } | Request::Upload { id, .. } | Request::PasteImage { id, .. } | Request::Edit { id, .. } => Job::Transfer(*id),
-            _ => {
-                running.next = running.next.wrapping_add(1);
-                Job::Action(running.next)
-            }
+        let job = match request.transfer_id() {
+            Some(id) => Job::Transfer(id),
+            None => Job::Action(running.next),
         };
-        let cancel = Arc::new(Notify::new());
         if running.active.contains_key(&job) {
             drop(running);
             let _ = self.replies.send(request.failure("duplicate transfer identifier".into()));
             return;
         }
-        running.active.insert(job, cancel.clone());
-        if matches!(job, Job::Transfer(_)) {
-            running.waiting.push_back((job, request));
+        let queued = matches!(job, Job::Transfer(_));
+        if queued && (running.waiting.len() >= MAX_WAITING || request.path_bytes() > MAX_PATH_BYTES - running.bytes) {
+            drop(running);
+            let _ = self.replies.send(request.failure("transfer queue limit exceeded".into()));
+            return;
+        }
+        let cancel = Arc::new(Notify::new());
+        let key = running.next;
+        running.next = key.wrapping_add(1);
+        running.active.insert(job, Active { cancel: cancel.clone(), queued: queued.then_some(key) });
+        if queued {
+            running.bytes += request.path_bytes();
+            running.waiting.insert(key, (job, request));
             if !running.dispatching {
                 running.dispatching = true;
                 tokio::spawn(self.clone().dispatch());
@@ -321,18 +469,27 @@ impl Files {
 
     async fn dispatch(self) {
         loop {
-            let (job, request, cancel) = {
+            let cancel = {
                 let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-                let Some((job, request)) = running.waiting.pop_front() else {
+                let Some((_, &(job, _))) = running.waiting.first_key_value() else {
                     running.dispatching = false;
                     return;
                 };
-                (job, request, running.active[&job].clone())
+                let active = running.active.get_mut(&job).unwrap();
+                active.queued = None;
+                active.cancel.clone()
             };
-            match self.slot(&cancel).await {
+            #[cfg(test)]
+            self.gates.waiting.notify_one();
+            let slot = self.slot(&cancel).await;
+            let (job, request, cancel) = {
+                let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+                running.take_next().unwrap()
+            };
+            match slot {
                 Ok(slot) => self.start(job, request, cancel, Some(slot)),
                 Err(error) => {
-                    self.running.lock().unwrap_or_else(|e| e.into_inner()).active.remove(&job);
+                    self.running.lock().unwrap_or_else(|e| e.into_inner()).forget(job);
                     let _ = self.replies.send(request.failure(error));
                 }
             }
@@ -349,7 +506,7 @@ impl Files {
         let me = self.clone();
         tokio::spawn(async move {
             let reply = me.run(&request, &cancel, slot).await.unwrap_or_else(|error| request.failure(error));
-            me.running.lock().unwrap_or_else(|e| e.into_inner()).active.remove(&job);
+            me.running.lock().unwrap_or_else(|e| e.into_inner()).forget(job);
             let _ = me.replies.send(reply);
         });
     }
@@ -357,7 +514,7 @@ impl Files {
     pub(super) fn cancel_all(&self) {
         let mut running = self.running.lock().unwrap_or_else(|error| error.into_inner());
         running.closed = true;
-        for cancel in running.active.values() { cancel.notify_one(); }
+        for active in running.active.values() { active.cancel.notify_one(); }
     }
 
     async fn listing(&self, id: u64, path: &str) -> Result<Reply, String> {
@@ -370,7 +527,7 @@ impl Files {
         Ok(Reply::Listing { id, path, entries })
     }
 
-    async fn run(&self, request: &Request, cancel: &Notify, slot: Option<OwnedSemaphorePermit>) -> Result<Reply, String> {
+    async fn run(&self, request: &Request, cancel: &Arc<Notify>, slot: Option<OwnedSemaphorePermit>) -> Result<Reply, String> {
         if cancelled(cancel) { return Err("cancelled".into()); }
         let s = &self.session;
         let err = |e: russh_sftp::client::error::Error| e.to_string();
@@ -455,7 +612,7 @@ impl Files {
         Reporter::new(self.replies.clone(), id)
     }
 
-    async fn edit(&self, id: u64, remote: &str, dir: &Path, cancel: &Notify, slot: Option<OwnedSemaphorePermit>) -> Result<Reply, String> {
+    async fn edit(&self, id: u64, remote: &str, dir: &Path, cancel: &Arc<Notify>, slot: Option<OwnedSemaphorePermit>) -> Result<Reply, String> {
         let destination = if self.session.symlink_metadata(remote).await.map_err(|e| format!("{remote}: {e}"))?.is_symlink() {
             self.session.canonicalize(remote).await.map_err(|e| format!("{remote}: {e}"))?
         } else { remote.to_owned() };
@@ -487,8 +644,12 @@ impl Files {
         };
         loop {
             until_cancelled(cancel, async { tokio::time::sleep(EDIT_POLL).await; Ok(()) }).await?;
-            let unchanged = observed.filter(|_| observed == last_seen);
-            let now = match until_cancelled(cancel, async { Ok(watch.poll(&local, unchanged).await) }).await? {
+            #[cfg(test)]
+            if let Some((ready, resume)) = &self.gates.poll {
+                ready.notify_one();
+                until_cancelled(cancel, async { resume.notified().await; Ok(()) }).await?;
+            }
+            let now = match until_cancelled(cancel, async { Ok(watch.poll(&local, last_seen).await) }).await? {
                 Ok(Some(now)) => now,
                 Ok(None) => continue,
                 Err(error) => { report_error(&mut last_error, error); continue; }
@@ -503,16 +664,25 @@ impl Files {
                 Some(remaining) => remaining - 1,
                 None => {
                     until_cancelled(cancel, async { tokio::time::sleep(EDIT_POLL).await; Ok(()) }).await?;
-                    match until_cancelled(cancel, async { Ok(edit_stamp(&local).await) }).await? {
-                        Ok(stable) if stable.as_ref() == Some(&now) => {}
-                        Ok(_) => continue,
-                        Err(error) => { report_error(&mut last_error, error); continue; }
-                    }
                     3
                 }
             };
+            #[cfg(test)]
+            self.gates.saving.notify_one();
             let _slot = self.slot(cancel).await?;
-            match self.put(&local, &destination, cancel).await {
+            let source = until_cancelled(cancel, async { Ok(snapshot(&local, now).await) }).await?;
+            let source = match source {
+                Ok(Some(file)) => file,
+                Ok(None) => {
+                    last_seen = None;
+                    retries_left = None;
+                    #[cfg(test)]
+                    self.gates.checked.notify_one();
+                    continue;
+                }
+                Err(error) => { report_error(&mut last_error, error); continue; }
+            };
+            match self.put(source, &destination, cancel).await {
                 Ok(atomic) => {
                     observed = Some(now);
                     retries_left = None;
@@ -529,15 +699,14 @@ impl Files {
         }
     }
 
-    async fn put(&self, local: &Path, remote: &str, cancel: &Notify) -> Result<bool, SaveError> {
+    async fn put(&self, mut source: tokio::fs::File, remote: &str, cancel: &Notify) -> Result<bool, SaveError> {
         let _reservation = self.reserve_write(remote).ok_or_else(|| SaveError { message: format!("{remote}: upload in progress"), risk: SaveRisk::Busy })?;
-        let mut source = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
         crate::sftp_publish::publish(&self.session, remote, cancel, async |target| {
             tokio::io::copy(&mut source, target).await.map(|_| ()).map_err(|e| format!("{remote}: {e}"))
         }).await
     }
 
-    async fn download(&self, id: u64, remote: &str, dir: &Path, cancel: &Notify, choice: Collision) -> Result<Reply, String> {
+    async fn download(&self, id: u64, remote: &str, dir: &Path, cancel: &Arc<Notify>, choice: Collision) -> Result<Reply, String> {
         let meta = until_cancelled(cancel, async { self.session.metadata(remote).await.map_err(|e| e.to_string()) }).await?;
         if !meta.is_regular() { return Err(format!("{remote} is not a regular file")); }
         let total = meta.size;
@@ -556,8 +725,15 @@ impl Files {
         let copied = until_cancelled(cancel, self.copy(id, &mut source, &mut file, total)).await;
         drop(file);
         let directory = dir.to_owned();
+        #[cfg(test)]
+        if let Some((ready, resume)) = &self.gates.commit {
+            ready.notify_one();
+            resume.notified().await;
+        }
+        let cancel = cancel.clone();
         let local = crate::file_work::run(move || {
             copied?;
+            if cancelled(&cancel) { return Err("cancelled".to_owned()); }
             target.finish().map_err(|e| format!("{}: {e}", directory.display()))
         }).await??;
         Ok(Reply::Downloaded { id, local })
@@ -628,8 +804,13 @@ impl Files {
 
     async fn copy<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(&self, id: u64, from: &mut R, to: &mut W, total: Option<u64>) -> Result<(), String> {
         let mut progress = self.progress(id);
-        let mut transfer = Transfer::new(&mut progress, total);
+        let mut transfer = Transfer::new(&mut progress, Some(total.unwrap_or_default()));
         transfer.copy(from, to).await.map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        if let Some((ready, resume)) = &self.gates.copies {
+            ready.send(transfer.capacity()).unwrap();
+            resume.acquire().await.unwrap().forget();
+        }
         to.flush().await.map_err(|e| e.to_string())?;
         transfer.finish();
         Ok(())

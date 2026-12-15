@@ -9,8 +9,9 @@ pub fn benchmarks() -> Vec<Bench> {
     vec![
         Bench::new("proto/incoming", |s| incoming(s, false)),
         Bench::new("proto/outgoing", outgoing),
-        Bench::new("proto/outgoing_plain", |s| paste(s, InputMode::Normal)),
-        Bench::new("proto/readline_append", |s| paste(s, InputMode::Readline)),
+        Bench::new("proto/outgoing_plain", |s| paste(s, InputMode::Normal, false)),
+        Bench::new("proto/readline_append", |s| paste(s, InputMode::Readline, false)),
+        Bench::new("proto/readline_tabs", |s| paste(s, InputMode::Readline, true)),
         Bench::new("proto/telnet_receive", telnet),
         Bench::new("proto/telnet_escape", |s| {
             let bytes = binary(s);
@@ -67,16 +68,23 @@ fn telnet(scale: Scale) -> Work {
     }).throughput(len)
 }
 
-fn paste(scale: Scale, input: InputMode) -> Work {
+fn paste(scale: Scale, input: InputMode, tabs: bool) -> Work {
     let line = input == InputMode::Readline;
     let len = scale.pick(if line { 2 } else { 8 } * 1024 * 1024, 1024);
-    let bytes = vec![b'x'; len];
+    let mut bytes = vec![b'x'; len];
+    let mut submitted = len + 1;
+    if tabs {
+        for packet in bytes.chunks_mut(16384) {
+            packet[packet.len() / 2] = b'\t';
+            submitted -= 1;
+        }
+    }
     let options = StreamOptions { input, timestamps: true, ..Default::default() };
     Work::new(move || {
         let mut stream = Outgoing::new(&options);
         for packet in black_box(&bytes).chunks(if line { 16384 } else { 4096 }) {
             black_box(stream.feed(packet));
         }
-        if line { assert_eq!(stream.feed(b"\r").send.len(), len + 1); }
+        if line { assert_eq!(stream.feed(b"\r").send.len(), submitted); }
     }).throughput(len)
 }

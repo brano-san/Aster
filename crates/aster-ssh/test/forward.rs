@@ -116,3 +116,20 @@ fn dropping_running_closes_listener() { run(async {
     let (running,s,_events)=launch(dynamic(),Arc::new(Tcp)).await; let address=s.peer_addr().unwrap(); drop(running);
     if let Ok(mut new)=TcpStream::connect(address).await { assert_eq!(new.read(&mut [0;1]).await.unwrap(),0); }
 }); }
+
+#[test]
+fn internal_listener_does_not_queue_per_connection_events() { run(async {
+    let port = echo().await;
+    for refuse in [false, true] {
+        let opener: Arc<dyn Opener> = if refuse { Arc::new(Refuse) } else { Arc::new(Tcp) };
+        let (send, seen) = mpsc::unbounded_channel();
+        let (_running, port) = listen(local(port), opener, None, move |error| { send.send(error).unwrap(); }).await.unwrap();
+        for _ in 0..64 {
+            let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            if refuse { assert_eq!(socket.read(&mut [0]).await.unwrap(), 0); }
+            else { check_echo(&mut socket).await; }
+            socket.shutdown().await.unwrap();
+        }
+        assert_eq!(seen.len(), 0);
+    }
+}); }

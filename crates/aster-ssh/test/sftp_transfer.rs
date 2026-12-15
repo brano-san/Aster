@@ -48,3 +48,16 @@ async fn empty_tree_and_unknown_length_finish_with_actual_size() {
         assert_eq!(receive.try_iter().last(), Some(Reply::Progress { id: 9, done: size, total: size }));
     }
 }
+
+#[tokio::test]
+async fn progress_closures_receive_actual_totals_at_eof() {
+    for (size, total) in [(0, None), (7, None), (7, Some(99))] {
+        let events = std::sync::Mutex::new(Vec::new());
+        let mut callback = |done, total| events.lock().unwrap().push((done, total));
+        let mut transfer = Transfer::new(&mut callback, total);
+        transfer.copy(&mut &b"content"[..size], &mut tokio::io::sink()).await.unwrap();
+        assert_eq!(events.lock().unwrap().last().copied(), (size > 0).then_some((7, total.unwrap_or_default())));
+        transfer.finish();
+        assert_eq!(events.lock().unwrap().last().copied(), Some((size as u64, size as u64)));
+    }
+}

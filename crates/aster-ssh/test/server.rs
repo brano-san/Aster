@@ -17,6 +17,9 @@ pub const CLIENT_PUB: &str = include_str!("keys/client.pub");
 
 #[derive(Clone, Default)]
 pub struct Seen {
+    pub logins: Arc<AtomicUsize>,
+    pub refuse_next: Arc<std::sync::atomic::AtomicBool>,
+    pub bulk: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<Channel<Msg>>>>>,
     pub marker: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<()>>>>,
     pub hold_open: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<server::ChannelOpenHandle>>>>,
     pub sizes: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
@@ -48,6 +51,7 @@ impl server::Handler for Server {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         let correct = user == "ann" && password == "secret";
+        if correct { self.seen.logins.fetch_add(1, Ordering::SeqCst); }
         if correct && self.seen.password_then_interactive.load(Ordering::Relaxed) {
             self.interactive = Some(0);
             return Ok(Auth::Reject { proceed_with_methods: Some(russh::MethodSet::from(&[russh::MethodKind::KeyboardInteractive][..])), partial_success: true });
@@ -83,6 +87,10 @@ impl server::Handler for Server {
     }
 
     async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: server::ChannelOpenHandle, _session: &mut Session) -> Result<(), Self::Error> {
+        if self.seen.refuse_next.swap(false, Ordering::SeqCst) {
+            reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+            return Ok(());
+        }
         self.sessions.push(channel.id());
         self.channels.insert(channel.id(), channel);
         if let Some(wait) = self.seen.hold_open.lock().unwrap().take() {
@@ -223,7 +231,10 @@ impl server::Handler for Server {
         if !self.sessions.contains(&channel) {
             return Ok(());
         }
-        if data == b"pause reader\r" {
+        if data == b"bulk output\r" {
+            let sender = self.seen.bulk.lock().unwrap().take().unwrap();
+            let _ = sender.send(self.channels.remove(&channel).unwrap());
+        } else if data == b"pause reader\r" {
             for i in 0..96 {
                 session.data(channel, vec![i; 8192])?;
             }
@@ -244,23 +255,51 @@ impl server::Handler for Server {
     }
 }
 
-pub fn serve() -> (u16, Seen) {
+pub struct Fixture {
+    seen: Seen,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    _directory: Option<TestDirectory>,
+}
+
+impl std::ops::Deref for Fixture {
+    type Target = Seen;
+    fn deref(&self) -> &Seen { &self.seen }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() { let _ = shutdown.send(()); }
+        if let Some(worker) = self.worker.take() {
+            let result = worker.join();
+            if !std::thread::panicking() { result.unwrap(); }
+        }
+    }
+}
+
+pub fn serve() -> (u16, Fixture) {
     serve_files(None)
 }
 
-pub fn serve_files(files: Option<PathBuf>) -> (u16, Seen) {
+pub fn serve_files(files: Option<PathBuf>) -> (u16, Fixture) {
     serve_with(files, false)
 }
 
-pub fn serve_interactive() -> (u16, Seen) {
+pub fn serve_interactive() -> (u16, Fixture) {
     serve_with(None, true)
 }
 
-fn serve_with(files: Option<PathBuf>, interactive: bool) -> (u16, Seen) {
+fn serve_with(files: Option<PathBuf>, interactive: bool) -> (u16, Fixture) {
     let seen = Seen::default();
     let shared = seen.clone();
     let (port_tx, port_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let (shutdown, mut stop) = tokio::sync::oneshot::channel();
+    let directory = files.as_ref().and_then(|path| DIRECTORIES.with(|dirs| {
+        let mut dirs = dirs.borrow_mut();
+        let index = dirs.iter().position(|dir| &dir.0 == path)?;
+        Some(dirs.swap_remove(index))
+    }));
+    let worker = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -273,7 +312,10 @@ fn serve_with(files: Option<PathBuf>, interactive: bool) -> (u16, Seen) {
             });
             let client_key = PublicKey::from_openssh(CLIENT_PUB.trim()).unwrap();
             loop {
-                let (socket, _) = listener.accept().await.unwrap();
+                let (socket, _) = tokio::select! {
+                    _ = &mut stop => break,
+                    result = listener.accept() => result.unwrap(),
+                };
                 let handler = Server { seen: shared.clone(), client_key: client_key.clone(), sessions: Vec::new(), channels: HashMap::new(), forwards: HashMap::new(), files: files.clone(), interactive: interactive.then_some(0) };
                 let config = config.clone();
                 tokio::spawn(async move {
@@ -284,14 +326,27 @@ fn serve_with(files: Option<PathBuf>, interactive: bool) -> (u16, Seen) {
             }
         });
     });
-    (port_rx.recv().unwrap(), seen)
+    (port_rx.recv().unwrap(), Fixture { seen, shutdown: Some(shutdown), worker: Some(worker), _directory: directory })
+}
+
+struct TestDirectory(PathBuf);
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+thread_local! {
+    static DIRECTORIES: std::cell::RefCell<Vec<TestDirectory>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub fn temp_ssh_dir() -> PathBuf {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!("aster-ssh-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join(".tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join(format!("ssh-{:016x}", getrandom::u64().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    DIRECTORIES.with(|dirs| dirs.borrow_mut().push(TestDirectory(dir.clone())));
     dir
 }
 

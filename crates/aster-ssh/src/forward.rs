@@ -32,21 +32,28 @@ impl Running {
 impl Drop for Running { fn drop(&mut self) { self.stop(); } }
 
 pub async fn start(forward: Forward, opener: Arc<dyn Opener>, events: UnboundedSender<Event>) -> Running {
-    let running = Running { listener: Arc::new(Mutex::new(None)), wake: Arc::new(tokio::sync::Notify::new()) };
+    let report = events.clone();
+    let target = forward.clone();
+    match listen(forward.clone(), opener, Some(events.clone()), move |error| {
+        let _ = report.send(Event::Failed { forward: target, error });
+    }).await {
+        Ok((running, _)) => running,
+        Err(error) => {
+            let _ = events.send(Event::Failed { forward, error });
+            Running { listener: Arc::new(Mutex::new(None)), wake: Arc::default() }
+        }
+    }
+}
+
+pub(super) async fn listen(forward: Forward, opener: Arc<dyn Opener>, events: Option<UnboundedSender<Event>>, failed: impl FnOnce(String) + Send + 'static) -> Result<(Running, u16), String> {
     let (bind, port) = match &forward {
         Forward::Local { bind, port, .. } | Forward::Dynamic { bind, port } => (bind, *port),
-        Forward::Remote { .. } => { let _ = events.send(Event::Failed { forward, error: "remote forwards are started by the session".into() }); return running; }
+        Forward::Remote { .. } => return Err("remote forwards are started by the session".into()),
     };
-    let listener = match TcpListener::bind((bind.as_str(), port)).await {
-        Ok(listener) => listener,
-        Err(error) => { let _ = events.send(Event::Failed { forward, error: error.to_string() }); return running; }
-    };
-    let port = match listener.local_addr() {
-        Ok(address) => address.port(),
-        Err(error) => { let _ = events.send(Event::Failed { forward, error: error.to_string() }); return running; }
-    };
-    *running.listener.lock().unwrap() = Some(listener);
-    let _ = events.send(Event::Listening { forward: forward.clone(), port });
+    let listener = TcpListener::bind((bind.as_str(), port)).await.map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let running = Running { listener: Arc::new(Mutex::new(Some(listener))), wake: Arc::default() };
+    if let Some(tx) = &events { let _ = tx.send(Event::Listening { forward: forward.clone(), port }); }
     let shared = running.listener.clone(); let wake = running.wake.clone();
     tokio::spawn(async move {
         loop {
@@ -63,13 +70,13 @@ pub async fn start(forward: Forward, opener: Arc<dyn Opener>, events: UnboundedS
                     let forward = forward.clone(); let opener = opener.clone(); let events = events.clone();
                     tokio::spawn(async move { handle(socket, forward, opener, events).await; });
                 }
-                Some(Err(error)) => { let _ = events.send(Event::Failed { forward: forward.clone(), error: error.to_string() }); break; }
+                Some(Err(error)) => { failed(error.to_string()); break; }
                 None => break,
             }
         }
         shared.lock().unwrap().take();
     });
-    running
+    Ok((running, port))
 }
 
 async fn negotiate(socket: &mut TcpStream) -> std::io::Result<Option<(Handshake, String, u16)>> {
@@ -88,7 +95,7 @@ async fn negotiate(socket: &mut TcpStream) -> std::io::Result<Option<(Handshake,
     }
 }
 
-async fn handle(mut socket: TcpStream, forward: Forward, opener: Arc<dyn Opener>, events: UnboundedSender<Event>) {
+async fn handle(mut socket: TcpStream, forward: Forward, opener: Arc<dyn Opener>, events: Option<UnboundedSender<Event>>) {
     let (mut handshake, host, port) = match &forward {
         Forward::Local { host, host_port, .. } => (None, host.clone(), *host_port),
         Forward::Dynamic { .. } => {
@@ -101,14 +108,14 @@ async fn handle(mut socket: TcpStream, forward: Forward, opener: Arc<dyn Opener>
     };
     match opener.open(host.clone(), port).await {
         Ok(mut stream) => {
-            let _ = events.send(Event::Opened { forward, host, port });
+            if let Some(tx) = events { let _ = tx.send(Event::Opened { forward, host, port }); }
             if let Some(handshake) = &mut handshake {
                 if socket.write_all(&handshake.success()).await.is_err() || stream.write_all(&handshake.rest()).await.is_err() { return; }
             }
             let _ = pump(&mut socket, &mut stream).await;
         }
         Err(error) => {
-            let _ = events.send(Event::Refused { forward, host, port, error });
+            if let Some(tx) = events { let _ = tx.send(Event::Refused { forward, host, port, error }); }
             if let Some(handshake) = handshake { let _ = socket.write_all(&handshake.failure()).await; }
         }
     }

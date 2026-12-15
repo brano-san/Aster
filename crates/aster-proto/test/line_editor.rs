@@ -85,7 +85,7 @@ fn readline_append_echo_is_linear() {
     let submitted = editor.feed(b"\r");
     assert_eq!(&submitted.send[..len], vec![b'x'; len]);
     assert_eq!(&submitted.send[len..], b"\r");
-    assert!(editor.history.is_empty());
+    assert_eq!(editor.history.back().unwrap().len(), len);
     assert_eq!(editor.line.capacity(), 0);
 }
 
@@ -107,13 +107,48 @@ fn echo_restores_prompt_after_edits_and_split_wide_input() {
 }
 
 #[test]
-fn history_evicts_whole_entries_at_the_byte_limit() {
+fn history_retains_the_last_hundred_distinct_submissions() {
     let mut editor = Editor::new(false);
-    for letter in b"abc" {
-        editor.feed(&vec![*letter; HISTORY_BYTES / 2]);
-        editor.feed(b"\r");
+    for n in 0..103 { editor.feed(format!("{n}\r").as_bytes()); }
+    assert_eq!(editor.history.len(), 100);
+    assert_eq!(editor.history.front().unwrap(), "3");
+    assert_eq!(editor.history.back().unwrap(), "102");
+}
+
+#[test]
+fn large_history_repeats_the_last_command_in_both_modes() {
+    for hex in [false, true] {
+        let mut editor = Editor::new(hex);
+        editor.feed(b"aa\r");
+        editor.feed(&vec![b'b'; 1024 * 1024 + 2]);
+        let submitted = editor.feed(b"\r").send;
+        let recalled = editor.feed(b"\x1b[A\r").send;
+        assert_eq!(recalled.len(), submitted.len());
+        assert!(recalled == submitted);
     }
-    assert_eq!(editor.history_bytes, HISTORY_BYTES);
-    assert_eq!(editor.history.len(), 2);
-    assert!(editor.history.front().unwrap().starts_with('b'));
+}
+
+#[test]
+fn ignored_controls_keep_long_paste_echo_linear() {
+    let mut packet = vec![b'a'; 16384];
+    packet[8192] = b'\t';
+    for hex in [false, true] {
+        let mut editor = Editor::new(hex);
+        let mut bytes = 0;
+        for _ in 0..128 {
+            let result = editor.feed(&packet);
+            assert!(result.send.is_empty());
+            bytes += result.echo.len();
+        }
+        let len = 128 * (packet.len() - 1);
+        assert_eq!(bytes, len + editor.prompt().len() + 4);
+        assert!(editor.feed(b"\t").echo.is_empty());
+        assert_eq!(editor.feed(b"b\t\x7f").echo.len(), len + editor.prompt().len() + 4);
+        let result = editor.feed(b"\r");
+        if hex {
+            assert_eq!(result.send, vec![0xaa; len / 2]);
+        } else {
+            assert_eq!(result.send, [vec![b'a'; len], vec![b'\r']].concat());
+        }
+    }
 }

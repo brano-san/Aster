@@ -15,7 +15,19 @@ pub enum Input {
     Forward(aster_proto::ssh_forward::Command),
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestIo {
+    pub full: tokio::sync::Notify,
+    pub pause: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+    pub stalled: std::sync::atomic::AtomicBool,
+    pub failed: tokio::sync::Notify,
+}
+
 pub struct Console {
+    #[cfg(test)]
+    pub(crate) io: std::sync::Arc<TestIo>,
     out: Sender<Vec<u8>>,
     input: UnboundedReceiver<Input>,
     pub size: (u16, u16),
@@ -33,7 +45,7 @@ pub fn crlf(text: &str) -> String {
 
 impl Console {
     pub fn new(out: Sender<Vec<u8>>, input: UnboundedReceiver<Input>, size: (u16, u16)) -> Self {
-        Self { out, input, size, closed: false, interactive: None, forwards: None, proxy_factory: None, format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
+        Self { #[cfg(test)] io: Default::default(), out, input, size, closed: false, interactive: None, forwards: None, proxy_factory: None, format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
     }
 
     pub fn with_error_formatter(mut self, format_error: fn(&str) -> String) -> Self {

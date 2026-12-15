@@ -20,6 +20,7 @@ pub trait Progress: Send {
 
 impl<F: FnMut(u64, u64) + Send> Progress for F {
     fn advance(&mut self, done: u64, total: u64) { self(done, total); }
+    fn finish(&mut self, done: u64) { self(done, done); }
 }
 
 #[derive(Default)]

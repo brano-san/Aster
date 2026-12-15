@@ -1,14 +1,13 @@
 use crate::input::{parse_hex, Processed};
 use std::collections::VecDeque;
 
-const HISTORY_BYTES: usize = 1024 * 1024;
+const RETAINED_CAPACITY: usize = 1024 * 1024;
 
 pub(crate) struct Editor {
     hex: bool,
     line: String,
     cursor: usize,
     history: VecDeque<String>,
-    history_bytes: usize,
     entry: Option<usize>,
     draft: (String, usize),
     utf8: Vec<u8>,
@@ -19,7 +18,7 @@ pub(crate) struct Editor {
 
 impl Editor {
     pub fn new(hex: bool) -> Self {
-        Self { hex, line: String::new(), cursor: 0, history: VecDeque::new(), history_bytes: 0, entry: None, draft: Default::default(),
+        Self { hex, line: String::new(), cursor: 0, history: VecDeque::new(), entry: None, draft: Default::default(),
             utf8: Vec::new(), sequence: None, device_column: None, device_pending: Vec::new() }
     }
 
@@ -163,17 +162,15 @@ impl Editor {
                 result.send.extend_from_slice(self.line.as_bytes());
                 result.send.push(b'\r');
             }
-            if !self.line.is_empty() && self.line.len() <= HISTORY_BYTES && self.history.back() != Some(&self.line) {
-                while self.history.len() == 100 || self.history_bytes + self.line.len() > HISTORY_BYTES {
-                    self.history_bytes -= self.history.pop_front().unwrap().len();
-                }
-                self.history_bytes += self.line.len();
-                self.history.push_back(self.line.clone());
+            if !self.line.is_empty() && self.history.back() != Some(&self.line) {
+                if self.history.len() == 100 { self.history.pop_front(); }
+                let entry = if self.line.capacity() > RETAINED_CAPACITY { std::mem::take(&mut self.line) } else { self.line.clone() };
+                self.history.push_back(entry);
             }
         }
         result.echo.extend_from_slice(b"\r\n");
         self.line.clear();
-        if self.line.capacity() > HISTORY_BYTES { self.line = String::new(); }
+        if self.line.capacity() > RETAINED_CAPACITY { self.line = String::new(); }
         self.cursor = 0;
         self.entry = None;
         self.draft = Default::default();
@@ -183,7 +180,7 @@ impl Editor {
         self.utf8.extend_from_slice(bytes);
         let mut text = String::new();
         crate::utf8::decode(&mut self.utf8, &mut text);
-        if self.utf8.capacity() > HISTORY_BYTES { self.utf8.shrink_to_fit(); }
+        if self.utf8.capacity() > RETAINED_CAPACITY { self.utf8.shrink_to_fit(); }
         if self.cursor > 0 && self.cursor == self.line.len() && self.sequence.is_none() && !text.chars().any(char::is_control) {
             self.line.push_str(&text);
             self.cursor = self.line.len();
@@ -191,8 +188,10 @@ impl Editor {
         }
         let mut result = Processed::default();
         let mut changed = false;
+        let start = self.line.len();
+        let mut append = start > 0 && self.cursor == start && self.sequence.is_none();
         for c in text.chars() {
-            if c == '\u{1b}' { self.sequence = Some(String::new()); continue; }
+            if c == '\u{1b}' { append = false; self.sequence = Some(String::new()); continue; }
             if let Some(seq) = &mut self.sequence {
                 if seq.is_empty() {
                     if matches!(c, '[' | 'O') { seq.push(c); } else { self.sequence = None; }
@@ -204,17 +203,25 @@ impl Editor {
                 continue;
             }
             if matches!(c, '\r' | '\n' | '\u{3}') {
+                append = false;
                 self.submit(c == '\u{3}', &mut result);
                 changed = true;
             } else if c.is_control() {
-                changed |= self.control(c);
+                if self.control(c) {
+                    append = false;
+                    changed = true;
+                }
             } else {
                 self.line.insert(self.cursor, c);
                 self.cursor += c.len_utf8();
                 changed = true;
             }
         }
-        if changed { self.draw(&mut result.echo); }
+        if append {
+            result.echo.extend_from_slice(&self.line.as_bytes()[start..]);
+        } else if changed {
+            self.draw(&mut result.echo);
+        }
         result
     }
 }

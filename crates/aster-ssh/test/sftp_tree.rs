@@ -6,7 +6,7 @@ fn run(f: impl AsyncFnOnce(PathBuf, SftpSession)) {
     std::fs::create_dir_all(dir.join("tree/sub")).unwrap();
     std::fs::write(dir.join("tree/a"), b"hello").unwrap();
     std::fs::write(dir.join("tree/sub/b"), b"world!").unwrap();
-    let (port, _) = serve_files(Some(dir.clone()));
+    let (port, _server_port) = serve_files(Some(dir.clone()));
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         f(dir.clone(), sftp_session(port).await).await;
     });
@@ -246,6 +246,7 @@ fn remote_links_are_skipped_and_removed_without_touching_targets() {
         assert_eq!(remove(&s, "/tree").await.unwrap(), Size { files: 2, dirs: 1, bytes: 5 });
         assert_eq!(std::fs::read(root.join("target/keep")).unwrap(), b"safe");
         task.abort();
+        let _ = task.await;
     });
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -335,4 +336,94 @@ async fn metadata_batches_bound_inflight_work_and_preserve_order() {
     assert_eq!(tail.iter().flatten().count(), 1);
     let bad = batch(&mut vec![1, 2], |n| async move { if n == 1 { Err("failed".into()) } else { Ok(n) } }).await;
     assert_eq!(bad.unwrap_err(), "failed");
+}
+
+#[test]
+fn cancel_queued_scan_rolls_back_before_worker_release() { run(async |dir, s| {
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let held = slots.acquire_many(8).await.unwrap();
+    crate::file_work::TEST_SLOTS.scope(slots.clone(), async {
+        s.create_dir("/reserved").await.unwrap();
+        let cancel = Notify::new();
+        let check = async {
+            let path = dir.join("tree");
+            let mut progress = |_, _| {};
+            let job = upload_reserved(&s, &path, "/reserved", &mut progress, &cancel);
+            tokio::pin!(job);
+            tokio::select! {
+                biased;
+                _ = &mut job => panic!(),
+                _ = std::future::ready(()) => {}
+            }
+            cancel.notify_one();
+            assert_eq!(job.await.unwrap_err(), "cancelled");
+            assert!(!dir.join("reserved").exists());
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), check).await.unwrap();
+    }).await;
+    drop(held);
+}); }
+
+#[tokio::test]
+async fn remote_tree_pipelines_metadata_requests() {
+    use tokio::io::AsyncReadExt;
+    let root = temp_ssh_dir();
+    std::fs::create_dir(root.join("tree")).unwrap();
+    for i in 0..1000 { std::fs::File::create(root.join(format!("tree/f{i}"))).unwrap(); }
+    let mut baseline = Vec::new();
+    for width in [1, 8] {
+        let (client, requests) = tokio::io::duplex(262144);
+        let (relay, server) = tokio::io::duplex(262144);
+        let service = tokio::spawn(russh_sftp::server::run(server, crate::test_server::Fs::new(root.clone())));
+        let (mut input, mut answer) = tokio::io::split(requests);
+        let (mut responses, mut output) = tokio::io::split(relay);
+        let replies = tokio::spawn(async move { tokio::io::copy(&mut responses, &mut answer).await });
+        let packets = tokio::spawn(async move {
+            let mut first = true;
+            let mut rounds = Vec::new();
+            let mut group = Vec::new();
+            while rounds.len() * width < 1000 {
+                let size = input.read_u32().await.unwrap();
+                let mut packet = vec![0; size as usize];
+                input.read_exact(&mut packet).await.unwrap();
+                if packet[0] == 7 && !std::mem::take(&mut first) {
+                    group.push(packet);
+                    if group.len() < width { continue; }
+                    rounds.push(group.len());
+                    for request in group.drain(..) {
+                        output.write_u32(request.len() as u32).await.unwrap();
+                        output.write_all(&request).await.unwrap();
+                    }
+                } else {
+                    output.write_u32(size).await.unwrap();
+                    output.write_all(&packet).await.unwrap();
+                }
+            }
+            (input, output, rounds)
+        });
+        let session = SftpSession::new(client).await.unwrap();
+        let paths = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            if width == 1 {
+                session.symlink_metadata("/tree").await.unwrap();
+                let mut paths = Vec::new();
+                for entry in session.read_dir("/tree").await.unwrap() {
+                    let path = join("/tree", &entry.file_name());
+                    session.symlink_metadata(&path).await.unwrap();
+                    paths.push(path);
+                }
+                paths.reverse();
+                paths
+            } else {
+                remote_tree(&session, "/tree").await.unwrap().into_iter().skip(1).map(|(path, _)| path).collect()
+            }
+        }).await.unwrap();
+        assert_eq!(paths.len(), 1000);
+        if width == 1 { baseline = paths; } else { assert_eq!(paths, baseline); }
+        let (_input, _output, rounds) = packets.await.unwrap();
+        assert_eq!(rounds, vec![width; 1000 / width]);
+        replies.abort();
+        service.abort();
+        let _ = replies.await;
+        let _ = service.await;
+    }
 }

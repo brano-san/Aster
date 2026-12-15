@@ -214,6 +214,7 @@ fn write_loop(port: &mut dyn Port, input: &Receiver<Input>, alive: &Receiver<()>
     let mut deferred = VecDeque::new();
     loop {
         let message = if let Some(message) = deferred.pop_front() {
+            if deferred.is_empty() && deferred.capacity() > 64 { deferred.shrink_to_fit(); }
             message
         } else {
             select! {
@@ -248,6 +249,19 @@ fn write_loop(port: &mut dyn Port, input: &Receiver<Input>, alive: &Receiver<()>
     }
 }
 
+fn defer(queue: &mut VecDeque<Input>, message: Input) {
+    if let Input::Data(bytes) = &message {
+        if bytes.is_empty() { return; }
+        if let Some(Input::Data(tail)) = queue.back_mut() {
+            if tail.len() + bytes.len() <= CHUNK {
+                tail.extend_from_slice(bytes);
+                return;
+            }
+        }
+    }
+    queue.push_back(message);
+}
+
 fn pause(delay: Duration, alive: &Receiver<()>, input: &Receiver<Input>, deferred: &mut VecDeque<Input>) -> Result<(), u32> {
     let timer = after(delay);
     loop {
@@ -256,7 +270,7 @@ fn pause(delay: Duration, alive: &Receiver<()>, input: &Receiver<Input>, deferre
             recv(alive) -> _ => return Err(1),
             recv(input) -> message => match message {
                 Ok(Input::Close) | Err(_) => return Err(0),
-                Ok(message) => deferred.push_back(message),
+                Ok(message) => defer(deferred, message),
             }
         }
     }
@@ -280,7 +294,7 @@ fn write_data(port: &mut dyn Port, mut data: &[u8], alive: &Receiver<()>, input:
         loop {
             match input.try_recv() {
                 Ok(Input::Close) | Err(TryRecvError::Disconnected) => return Err(0),
-                Ok(message) => deferred.push_back(message),
+                Ok(message) => defer(deferred, message),
                 Err(TryRecvError::Empty) => break,
             }
         }
@@ -294,7 +308,10 @@ struct Retry(u64);
 impl Retry {
     fn delay(&mut self) -> Duration {
         self.0 = (self.0 * 2).clamp(1, 16);
-        Duration::from_millis(self.0)
+        let delay = Duration::from_millis(self.0);
+        #[cfg(test)]
+        if let Some(wait) = tests::controlled_retry(delay) { return wait; }
+        delay
     }
 }
 

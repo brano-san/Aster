@@ -1,5 +1,5 @@
 use crate::client::{Conn, Tunnel};
-use crate::forward::{self, Event, Running};
+use crate::forward::{self, Running};
 use aster_proto::ssh_forward::{Command, Forward, ForwardStatus};
 use std::sync::{Arc, Weak};
 use tokio::sync::{mpsc, watch};
@@ -12,13 +12,6 @@ pub(super) struct LiveForwards {
 struct Entry {
     status: ForwardStatus,
     listener: Option<Running>,
-    monitor: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for Entry {
-    fn drop(&mut self) {
-        if let Some(task) = self.monitor.take() { task.abort(); }
-    }
 }
 
 pub(super) struct ForwardWorker {
@@ -26,7 +19,7 @@ pub(super) struct ForwardWorker {
     statuses: watch::Sender<Vec<ForwardStatus>>,
     entries: Vec<Entry>,
     next_index: usize,
-    failure: mpsc::UnboundedSender<(usize, String)>,
+    pub(super) failure: mpsc::UnboundedSender<(usize, String)>,
     failed: mpsc::UnboundedReceiver<(usize, String)>,
 }
 
@@ -39,36 +32,20 @@ impl ForwardWorker {
     }
 
     pub async fn add(&mut self, conn: &Arc<Conn>, forward: Forward) -> ForwardStatus {
-        let (events, seen) = mpsc::unbounded_channel();
-        self.start(conn, forward, events, seen).await
-    }
-
-    pub(super) async fn start(&mut self, conn: &Arc<Conn>, forward: Forward, events: mpsc::UnboundedSender<Event>, mut seen: mpsc::UnboundedReceiver<Event>) -> ForwardStatus {
+        let index = self.next_index;
         let (bound, listener) = if let Forward::Remote { bind, port, host, host_port } = &forward {
             (conn.request_remote_forward(bind, *port, host, *host_port).await, None)
         } else {
-            let listener = forward::start(forward.clone(), Arc::new(Tunnel(Arc::downgrade(conn))), events).await;
-            match seen.try_recv() {
-                Ok(Event::Listening { port, .. }) => (Ok(u32::from(port)), Some(listener)),
-                Ok(Event::Failed { error, .. }) => (Err(error), None),
-                _ => (Err("the listener did not report its bind result".into()), None),
+            let failure = self.failure.clone();
+            let opener = Arc::new(Tunnel(Arc::downgrade(conn)));
+            match forward::listen(forward.clone(), opener, None, move |error| { let _ = failure.send((index, error)); }).await {
+                Ok((listener, port)) => (Ok(u32::from(port)), Some(listener)),
+                Err(error) => (Err(error), None),
             }
         };
-        let status = ForwardStatus { index: self.next_index, forward, bound, stop_error: None };
+        let status = ForwardStatus { index, forward, bound, stop_error: None };
         self.next_index += 1;
-        let monitor = listener.as_ref().map(|_| {
-            let failure = self.failure.clone();
-            let index = status.index;
-            tokio::spawn(async move {
-                while let Some(event) = seen.recv().await {
-                    if let Event::Failed { error, .. } = event {
-                        let _ = failure.send((index, error));
-                        break;
-                    }
-                }
-            })
-        });
-        self.entries.push(Entry { status: status.clone(), listener, monitor });
+        self.entries.push(Entry { status: status.clone(), listener });
         self.publish();
         status
     }

@@ -71,7 +71,7 @@ fn remembered_cwd_is_a_single_shell_argument() {
 
 #[test]
 fn session_info_uses_an_independent_channel_and_keeps_the_shell_live() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let mut pane = connect_to(port, temp_ssh_dir());
     pane.wait_for("(yes/no)? ");
     pane.send("yes\r");
@@ -143,7 +143,7 @@ fn a_new_host_is_confirmed_then_a_password_opens_a_shell_that_follows_the_pane()
 
 #[test]
 fn an_encrypted_key_from_the_config_logs_in_after_its_passphrase() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let dir = temp_ssh_dir();
     let key = dir.join("work_key");
     std::fs::write(&key, CLIENT_KEY).unwrap();
@@ -163,7 +163,7 @@ fn an_encrypted_key_from_the_config_logs_in_after_its_passphrase() {
 
 #[test]
 fn a_private_key_from_the_vault_logs_in_without_a_key_file() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let dir = temp_ssh_dir();
     let store = Arc::new(crate::secrets::Memory::default());
     crate::secrets::Secrets::set(store.as_ref(), "vault:test-key", CLIENT_KEY);
@@ -182,7 +182,7 @@ fn a_private_key_from_the_vault_logs_in_without_a_key_file() {
 
 #[test]
 fn a_changed_host_key_is_refused_with_a_warning() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let dir = temp_ssh_dir();
     std::fs::write(dir.join("known_hosts"), format!("[127.0.0.1]:{port} {}\n", CLIENT_PUB.trim())).unwrap();
     let mut req = request(format!("ann@127.0.0.1:{port}"), dir);
@@ -204,7 +204,7 @@ fn changed_key_pane(port: u16) -> (Pane, PathBuf, String) {
 
 #[test]
 fn a_changed_host_key_offers_the_panel_and_cancel_keeps_the_stored_key() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let (pane, dir, stored) = changed_key_pane(port);
     let prompt = pane.answer_host_key(crate::console::HostKeyDecision::Cancel);
     assert_eq!(prompt.changed_line, Some(3));
@@ -214,7 +214,7 @@ fn a_changed_host_key_offers_the_panel_and_cancel_keeps_the_stored_key() {
 
 #[test]
 fn replacing_a_changed_host_key_rewrites_only_its_line() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let (mut pane, dir, _) = changed_key_pane(port);
     pane.answer_host_key(crate::console::HostKeyDecision::Trust);
     pane.wait_for("Replaced the stored host key");
@@ -229,7 +229,7 @@ fn replacing_a_changed_host_key_rewrites_only_its_line() {
 
 #[test]
 fn disabling_host_key_checks_does_not_write_a_known_hosts_entry() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let dir = temp_ssh_dir();
     let mut req = request(format!("ann@127.0.0.1:{port}"), dir.clone());
     req.verify_host_keys = false;
@@ -245,7 +245,7 @@ fn disabling_host_key_checks_does_not_write_a_known_hosts_entry() {
 fn interactive_login_stores_only_the_password_after_both_steps_succeed() {
     use crate::console::InteractiveAnswer;
     use crate::secrets::Secrets;
-    let (port, _) = serve_interactive();
+    let (port, _server_port) = serve_interactive();
     let store = Arc::new(crate::secrets::Memory::default());
     let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
     req.verify_host_keys = false;
@@ -276,7 +276,7 @@ fn interactive_login_stores_only_the_password_after_both_steps_succeed() {
 fn captures_the_interactive_panel_with_a_local_server() {
     let exe = std::env::var_os("ASTER_SSH_CAPTURE_EXE").expect("application path");
     let png = PathBuf::from(std::env::var_os("ASTER_CAPTURE").expect("capture path"));
-    let (port, _) = serve_interactive();
+    let (port, _server_port) = serve_interactive();
     let appdata = temp_ssh_dir();
     std::fs::create_dir(appdata.join("Aster")).unwrap();
     let config = format!("[terminal]\nprofile = \"custom:capture\"\n[appearance]\nlanguage = \"en\"\n[ssh]\nverify-host-keys = false\nwarn-on-close = false\n[[profiles]]\nid = \"custom:capture\"\nname = \"SSH Capture\"\nssh = \"ann@127.0.0.1:{port}\"\n[profiles.ssh-options]\nauth = \"interactive\"\nreuse-session = false\n[[profiles.ssh-options.forwards]]\nkind = \"dynamic\"\nlisten = \"127.0.0.1:0\"\ndescription = \"Local proxy\"\n");
@@ -300,7 +300,7 @@ fn captures_the_interactive_panel_with_a_local_server() {
 
 #[test]
 fn declining_the_host_or_closing_the_pane_ends_the_session() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let mut pane = connect_to(port, temp_ssh_dir());
     pane.wait_for("(yes/no)? ");
     pane.send("no\r");
@@ -324,7 +324,7 @@ fn an_unreachable_host_reports_the_reason() {
 #[test]
 fn a_jump_host_tunnels_to_the_target_and_each_hop_authenticates() {
     let (jump_port, jump_seen) = serve();
-    let (target_port, _) = serve();
+    let (target_port, _server_target_port) = serve();
     let dir = temp_ssh_dir();
     std::fs::write(dir.join("config"), format!("Host inner\n  HostName 127.0.0.1\n  Port {target_port}\n  User ann\n  ProxyJump ann@127.0.0.1:{jump_port}\n")).unwrap();
     let mut pane = Pane { conn: start(request("inner".into(), dir)), seen: String::new() };
@@ -349,7 +349,7 @@ fn nested_jump_profiles_use_their_own_destinations_and_authentication() {
     use aster_proto::ssh::{SshAuth, SshOptions, SshProxy};
     let (outer_port, outer_seen) = serve();
     let (inner_port, inner_seen) = serve();
-    let (target_port, _) = serve();
+    let (target_port, _server_target_port) = serve();
     let dir = temp_ssh_dir();
     let mut req = request(format!("ann@127.0.0.1:{target_port}"), dir);
     req.profile = SshOptions { proxy: Some(SshProxy::Jump { profile: "inner".into() }), auth: Some(SshAuth::Password), ..Default::default() };
@@ -421,7 +421,7 @@ fn tabs_to_the_same_host_share_one_login_until_the_last_one_closes() {
 
 #[test]
 fn unshared_tabs_each_log_in() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let dir = temp_ssh_dir();
     let mut req = request(format!("ann@127.0.0.1:{port}"), dir.clone());
     req.profile.x11 = Some(true);
@@ -439,7 +439,7 @@ fn unshared_tabs_each_log_in() {
 
 #[test]
 fn reuse_session_profile_option_overrides_the_global_value() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let dir = temp_ssh_dir();
     let mut req = request(format!("ann@127.0.0.1:{port}"), dir);
     req.share = false;
@@ -471,7 +471,7 @@ fn remembering(port: u16, dir: PathBuf, secrets: Arc<crate::secrets::Memory>) ->
 #[test]
 fn a_typed_password_can_be_saved_and_is_then_used_without_asking() {
     use crate::secrets::Secrets;
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let dir = temp_ssh_dir();
     let secrets = Arc::new(crate::secrets::Memory::default());
     let mut first = remembering(port, dir.clone(), secrets.clone());
@@ -499,7 +499,7 @@ fn a_typed_password_can_be_saved_and_is_then_used_without_asking() {
 #[test]
 fn declining_keeps_nothing_and_a_saved_passphrase_unlocks_the_key() {
     use crate::secrets::Secrets;
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let dir = temp_ssh_dir();
     let key = dir.join("work_key");
     std::fs::write(&key, CLIENT_KEY).unwrap();
@@ -561,7 +561,7 @@ fn fake_agent() -> String {
 
 #[test]
 fn a_forwarded_agent_channel_reaches_the_local_agent_only_when_asked() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let dir = temp_ssh_dir();
     let agent = fake_agent();
     std::fs::write(dir.join("config"), format!("Host fwd\n  HostName 127.0.0.1\n  Port {port}\n  User ann\n  ForwardAgent yes\n  IdentityAgent {agent}\n")).unwrap();
@@ -622,7 +622,7 @@ fn exchange(stream: &mut std::net::TcpStream, payload: &[u8], answer: usize) -> 
 
 #[test]
 fn forwards_from_the_config_start_with_the_connection_and_carry_data() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let echo = echo_server();
     let dir = temp_ssh_dir();
     std::fs::write(dir.join("config"), format!("Host fw\n  HostName 127.0.0.1\n  Port {port}\n  User ann\n  LocalForward 0 127.0.0.1:{echo}\n  DynamicForward 0\n  RemoteForward 0 127.0.0.1:{echo}\n  LocalForward nonsense\n")).unwrap();
@@ -680,8 +680,8 @@ fn a_profile_forward_uses_the_shell_connection_and_carries_data() {
 #[test]
 fn live_forward_commands_reach_a_shared_connection_through_a_jump_host() {
     use aster_proto::ssh_forward::{Command, Forward, ForwardStatus};
-    let (jump, _) = serve();
-    let (target, _) = serve();
+    let (jump, _server_jump) = serve();
+    let (target, _server_target) = serve();
     let echo = echo_server();
     let dir = temp_ssh_dir();
     std::fs::write(dir.join("config"), format!("Host target\n  HostName 127.0.0.1\n  Port {target}\n  User ann\n  ProxyJump ann@127.0.0.1:{jump}\n")).unwrap();
@@ -809,7 +809,7 @@ fn persistent_reconnects_require_an_explicit_remote_exit_status() {
         let connection = start(req.clone());
         assert_eq!(connection.exit.recv_timeout(Duration::from_secs(10)).unwrap(), None);
     }
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     req.destination = format!("ann@127.0.0.1:{port}");
     for (input, expected) in [("close without status\r", None), ("clean exit\r", Some(0))] {
         let mut pane = Pane { conn: start(req.clone()), seen: String::new() };
@@ -846,7 +846,7 @@ fn persistent_failures_distinguish_permanent_decisions_from_transport() {
 
 #[test]
 fn persistent_server_rejection_and_cancel_end_the_connection() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
     req.profile.remote_session = Some(true);
     for trust in [false, true] {
@@ -879,7 +879,7 @@ fn persistent_dns_and_invalid_algorithms_reach_the_correct_exit_path() {
 
 #[test]
 fn persistent_prompt_cancellation_and_jump_cycles_end_without_retry() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let mut req = request(format!("127.0.0.1:{port}"), temp_ssh_dir());
     req.profile.remote_session = Some(true);
     req.verify_host_keys = false;
@@ -1019,7 +1019,7 @@ fn vault_waits_do_not_starve_ssh_or_block_close() {
         fn set(&self, _: &str, _: &str) -> bool { false }
         fn delete(&self, _: &str) {}
     }
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let mut peer = connect_to(port, temp_ssh_dir());
     peer.wait_for("(yes/no)? ");
     peer.send("yes\r");
@@ -1047,20 +1047,20 @@ fn vault_waits_do_not_starve_ssh_or_block_close() {
 
 #[tokio::test]
 async fn forward_accept_failure_updates_shared_status() {
-    use crate::forward::{Event, Forward};
+    use crate::forward::Forward;
     use aster_proto::ssh_forward::Command;
     let (forwards, mut worker) = ForwardWorker::new();
-    let conn = Arc::new(Conn { handle: None, jump: None, incoming: Incoming::default(), forwards, timeout: Duration::from_secs(2) });
+    let conn = Arc::new(Conn { handle: None, jump: None, incoming: Incoming::default(), forwards, transfers: crate::sftp::transfer_slots(), timeout: Duration::from_secs(2) });
     let mut first = conn.forwards.statuses.clone();
     let mut second = first.clone();
     let forward = Forward::Dynamic { bind: "127.0.0.1".into(), port: 0 };
-    let (events, seen) = tokio::sync::mpsc::unbounded_channel();
-    let status = worker.start(&conn, forward.clone(), events.clone(), seen).await;
+    let failure = worker.failure.clone();
+    let status = worker.add(&conn, forward).await;
     assert!(status.bound.is_ok());
     first.borrow_and_update();
     second.borrow_and_update();
     let task = tokio::spawn(worker.run(Arc::downgrade(&conn)));
-    events.send(Event::Failed { forward, error: "accept failed".into() }).unwrap();
+    failure.send((status.index, "accept failed".into())).unwrap();
     for receiver in [&mut first, &mut second] {
         tokio::time::timeout(Duration::from_secs(3), receiver.changed()).await.unwrap().unwrap();
         assert_eq!(receiver.borrow()[0].bound, Err("accept failed".into()));
@@ -1183,4 +1183,384 @@ fn proxy_factory_receives_expanded_command_once_and_can_refuse_launch() {
     pane.wait_for("factory refused");
     assert_eq!(pane.exit(), FAILED);
     assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+fn controlled_pane(port: u16) -> (Pane, Arc<crate::console::TestIo>) {
+    let (send, output) = crossbeam_channel::unbounded();
+    let (input, commands) = tokio::sync::mpsc::unbounded_channel();
+    let (finished, exit) = crossbeam_channel::bounded(1);
+    let (reply, files) = crossbeam_channel::unbounded();
+    let console = Console::new(send, commands, (80, 24));
+    let io = console.io.clone();
+    let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+    req.verify_host_keys = false;
+    runtime().unwrap().spawn(async move { let _ = finished.send(run(req, console, reply).await); });
+    let mut pane = Pane { conn: Connection { output, input, exit, files, events: crossbeam_channel::never() }, seen: String::new() };
+    pane.wait_for("password: ");
+    pane.send("secret\r");
+    pane.wait_for("welcome");
+    (pane, io)
+}
+
+fn signal(event: &tokio::sync::Notify) {
+    runtime().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(8), event.notified()).await.unwrap();
+    });
+}
+
+#[test]
+fn failed_write_drains_accepted_packet_once_or_stops_on_close() {
+    for close in [false, true] {
+        let (port, _seen) = serve();
+        let (pane, io) = controlled_pane(port);
+        pane.send("pause reader\r");
+        signal(&io.full);
+        io.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+        pane.send("write\r");
+        signal(&io.pause);
+        io.resume.notify_one();
+        signal(&io.failed);
+        if close {
+            pane.conn.input.send(Input::Close).unwrap();
+            assert_eq!(pane.exit(), 0);
+        } else {
+            for i in 0..65 {
+                let bytes = pane.conn.output.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(bytes.len(), 8192);
+                assert!(bytes.iter().all(|&b| b == i));
+            }
+            assert_eq!(pane.exit(), FAILED);
+            assert!(pane.conn.output.is_empty());
+        }
+    }
+}
+
+fn factory_session(destination: String, dir: &std::path::Path, factory: Option<ProxyFactory>) -> Pane {
+    let mut req = request(destination, dir.into());
+    req.share = true;
+    req.verify_host_keys = false;
+    Pane { conn: start_session(req, str::to_owned, Diagnostic::english, factory), seen: String::new() }
+}
+
+fn login(pane: &mut Pane) {
+    pane.wait_for("password: ");
+    pane.seen.clear();
+    pane.send("secret\r");
+}
+
+fn no_proxy(_: &str) -> std::io::Result<std::process::Command> { Err(std::io::ErrorKind::Unsupported.into()) }
+
+#[test]
+fn factory_pool_reopens_after_channel_refusal() {
+    use std::sync::atomic::Ordering;
+    let (port, seen) = serve();
+    let dir = temp_ssh_dir();
+    let connect = || factory_session(format!("ann@127.0.0.1:{port}"), &dir, Some(no_proxy));
+    let mut first = connect();
+    login(&mut first);
+    first.wait_for("welcome");
+    seen.refuse_next.store(true, Ordering::SeqCst);
+    let mut second = connect();
+    login(&mut second);
+    second.wait_for("welcome");
+    assert_eq!(seen.logins.load(Ordering::SeqCst), 2);
+    first.send("alive\r");
+    first.wait_for("got:alive");
+}
+
+#[test]
+fn factory_pool_separates_and_reuses_jump_hosts() {
+    use std::sync::atomic::Ordering;
+    let (jump, seen) = serve();
+    let (target, _server_target) = serve();
+    let dir = temp_ssh_dir();
+    std::fs::write(dir.join("config"), format!("Host target\n  HostName 127.0.0.1\n  Port {target}\n  User ann\n  ProxyJump ann@127.0.0.1:{jump}\n")).unwrap();
+    let mut direct = factory_session(format!("ann@127.0.0.1:{jump}"), &dir, None);
+    login(&mut direct);
+    direct.wait_for("welcome");
+    let mut inner = factory_session("target".into(), &dir, Some(no_proxy));
+    login(&mut inner);
+    login(&mut inner);
+    inner.wait_for("welcome");
+    assert_eq!(seen.logins.load(Ordering::SeqCst), 2);
+    let mut other = factory_session(format!("ann@127.0.0.1:{jump}"), &dir, Some(no_proxy));
+    login(&mut other);
+    other.wait_for("welcome");
+    let (next_target, _next) = serve();
+    std::fs::write(dir.join("config"), format!("Host target\n  HostName 127.0.0.1\n  Port {next_target}\n  User ann\n  ProxyJump ann@127.0.0.1:{jump}\n")).unwrap();
+    let mut reused = factory_session("target".into(), &dir, Some(no_proxy));
+    login(&mut reused);
+    reused.wait_for("welcome");
+    assert_eq!(seen.logins.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn opening_sftp_cancels_once_and_fails_pending_on_channel_exit() {
+    use crate::sftp::{Request as FileRequest, Reply};
+    for finish in ["close", "reject", "accept"] {
+        let root = temp_ssh_dir();
+        let (port, seen) = serve_files(Some(root.clone()));
+        let (pane, _) = controlled_pane(port);
+        let (signal, waiting) = crossbeam_channel::bounded(1);
+        *seen.hold_open.lock().unwrap() = Some(signal);
+        let local = temp_ssh_dir().join("item");
+        std::fs::write(&local, b"body").unwrap();
+        let send = |r| pane.conn.input.send(Input::Sftp(r)).unwrap();
+        send(FileRequest::Upload { id: 1, local, dir: "/".into(), choice: aster_proto::download::Collision::KeepBoth });
+        let channel = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        send(FileRequest::Cancel { id: 1 });
+        send(FileRequest::List { id: 2, paths: vec!["/".into()] });
+        let receive = || pane.conn.files.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(receive(), Reply::Failed { id: Some(1), error: "cancelled".into() });
+        match finish {
+            "accept" => {
+                runtime().unwrap().block_on(channel.accept());
+                assert!(matches!(receive(), Reply::Listing { id: 2, .. }));
+            }
+            "reject" => {
+                runtime().unwrap().block_on(channel.reject(russh::ChannelOpenFailure::AdministrativelyProhibited));
+                assert!(matches!(receive(), Reply::NavigationFailed { id: 2, .. }));
+            }
+            _ => {
+                pane.send("exit\r");
+                assert_eq!(pane.exit(), 7);
+                assert!(matches!(receive(), Reply::NavigationFailed { id: 2, .. }));
+                drop(channel);
+            }
+        }
+        assert!(!root.join("item").exists());
+        assert!(pane.conn.files.is_empty());
+    }
+}
+
+#[test]
+fn stalled_shell_write_allows_sftp_cancel() {
+    use crate::sftp::{Request as FileRequest, Reply};
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"content").unwrap();
+    let (port, _seen) = serve_files(Some(root));
+    let (pane, io) = controlled_pane(port);
+    pane.conn.input.send(Input::Sftp(FileRequest::Edit { id: 8, remote: "/conf".into(), dir: temp_ssh_dir() })).unwrap();
+    let receive = || pane.conn.files.recv_timeout(Duration::from_secs(5)).unwrap();
+    loop {
+        match receive() {
+            Reply::Progress { .. } => {}
+            Reply::Editing { id: 8, .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    io.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+    pane.send("write\r");
+    signal(&io.pause);
+    pane.conn.input.send(Input::Resize(90, 30)).unwrap();
+    pane.send("next\r");
+    pane.conn.input.send(Input::Sftp(FileRequest::Cancel { id: 8 })).unwrap();
+    assert_eq!(receive(), Reply::Failed { id: Some(8), error: "cancelled".into() });
+    pane.conn.input.send(Input::Close).unwrap();
+    assert_eq!(pane.exit(), 0);
+}
+
+#[test]
+fn full_open_queue_keeps_shell_interactive() {
+    use crate::sftp::{Request as FileRequest, Reply};
+    let (port, seen) = serve_files(Some(temp_ssh_dir()));
+    let (mut pane, _) = controlled_pane(port);
+    let (signal, waiting) = crossbeam_channel::bounded(1);
+    *seen.hold_open.lock().unwrap() = Some(signal);
+    for id in 0..=4096 {
+        pane.conn.input.send(Input::Sftp(FileRequest::PasteImage { id, local: "pending".into() })).unwrap();
+    }
+    let channel = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    pane.send("marker-full\r");
+    pane.conn.input.send(Input::Sftp(FileRequest::Cancel { id: 4095 })).unwrap();
+    let receive = || pane.conn.files.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(receive(), Reply::Failed { id: Some(4096), .. }));
+    assert_eq!(receive(), Reply::Failed { id: Some(4095), error: "cancelled".into() });
+    pane.wait_for("got:marker-full");
+    pane.conn.input.send(Input::Close).unwrap();
+    assert_eq!(pane.exit(), 0);
+    assert_eq!(pane.conn.files.try_iter().count(), 4095);
+    drop(channel);
+}
+
+#[test]
+fn shared_connection_limits_transfers_across_panes() {
+    use crate::sftp::{Request as FileRequest, Reply};
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), vec![1; 32768]).unwrap();
+    let (port, seen) = serve_files(Some(root));
+    let dir = temp_ssh_dir();
+    let mut pane = shared(port, dir.clone());
+    pane.wait_for("(yes/no)? ");
+    pane.send("yes\r");
+    pane.wait_for("password: ");
+    pane.send("secret\r");
+    pane.wait_for("welcome");
+    let conn = pool().lock().unwrap().iter().find(|(k, _)| k.ssh_dir == dir).unwrap().1.conn.upgrade().unwrap();
+    let (send, receive) = crossbeam_channel::unbounded();
+    let (ready, copies) = crossbeam_channel::unbounded();
+    let resume = Arc::new(tokio::sync::Semaphore::new(0));
+    let open = || {
+        let mut files = runtime().unwrap().block_on(open_files(&conn, send.clone())).unwrap();
+        let slots = files.0.hold_copies(ready.clone(), resume.clone());
+        (files, slots)
+    };
+    let (first, left) = open();
+    let (second, right) = open();
+    assert_eq!(seen.logins.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let _runtime = runtime().unwrap().enter();
+    let submit = |id: u64| {
+        let files = if id.is_multiple_of(2) { &first } else { &second };
+        files.0.handle(FileRequest::Download { id, remote: "/conf".into(), dir: dir.join(id.to_string()), choice: aster_proto::download::Collision::Overwrite });
+    };
+    let timeout = Duration::from_secs(10);
+    let mut bytes = 0;
+    for id in 0..8 {
+        submit(id);
+        bytes += copies.recv_timeout(timeout).unwrap();
+    }
+    for id in 8..16 { submit(id); }
+    assert!(Arc::ptr_eq(&left, &right));
+    assert_eq!(bytes, 524288);
+    assert_eq!(left.available_permits(), 0);
+    assert_eq!(right.available_permits(), 0);
+    let next = || loop {
+        match receive.recv_timeout(timeout).unwrap() {
+            Reply::Progress { .. } => {}
+            other => break other,
+        }
+    };
+    second.0.handle(FileRequest::List { id: 20, paths: vec!["/".into()] });
+    assert!(matches!(next(), Reply::Listing { id: 20, .. }));
+    first.0.handle(FileRequest::Cancel { id: 14 });
+    assert_eq!(next(), Reply::Failed { id: Some(14), error: "cancelled".into() });
+    assert!(copies.is_empty());
+    resume.add_permits(15);
+    for _ in 0..15 { assert!(matches!(next(), Reply::Downloaded { .. })); }
+    assert_eq!(left.available_permits(), 8);
+    pane.conn.input.send(Input::Close).unwrap();
+    assert_eq!(pane.exit(), 0);
+}
+
+#[test]
+fn nine_identity_reads_share_eight_file_permits() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+    let dir = temp_ssh_dir();
+    let key = dir.join("identity");
+    std::fs::write(&key, HOST_KEY).unwrap();
+    let req = request("ann@localhost".into(), dir);
+    let console = Arc::new(Mutex::new(Console::new(crossbeam_channel::unbounded().0, tokio::sync::mpsc::unbounded_channel().1, (80, 24))));
+    let slots = Arc::new(tokio::sync::Semaphore::new(8));
+    rt.block_on(crate::file_work::TEST_SLOTS.scope(slots.clone(), async {
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = crossbeam_channel::bounded::<()>(0);
+        let work = tokio::task::spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = held.recv();
+        });
+        waiting.await.unwrap();
+        let mut reads: Vec<_> = (0..9).map(|_| Box::pin(load_key(&key, &console, &req))).collect();
+        for read in &mut reads {
+            tokio::select! {
+                biased;
+                _ = read => panic!(),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        let admitted = 8 - slots.available_permits();
+        drop(release);
+        work.await.unwrap();
+        assert_eq!(admitted, 8);
+        for read in reads { assert!(read.await.is_some()); }
+        assert_eq!(slots.available_permits(), 8);
+    }));
+}
+
+#[test]
+fn shared_output_backpressure_preserves_close_and_peer() {
+    check_shared_output(128, true);
+}
+
+#[test]
+fn shared_transport_resumes_after_saturation() {
+    check_shared_output(180, false);
+}
+
+fn check_shared_output(blocks: usize, expect_immediate_echo: bool) {
+    const BLOCK: usize = 32768;
+    const COUNT: usize = 2048;
+    for close in [true, false] {
+        let (port, seen) = serve();
+        let dir = temp_ssh_dir();
+        let mut pane = shared(port, dir.clone());
+        pane.wait_for("(yes/no)? ");
+        pane.send("yes\r");
+        pane.wait_for("password: ");
+        pane.send("secret\r");
+        pane.wait_for("welcome");
+        let mut peer = shared(port, dir);
+        peer.wait_for("welcome");
+        assert_eq!(seen.logins.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let (send, receive) = crossbeam_channel::bounded(1);
+        *seen.bulk.lock().unwrap() = Some(send);
+        pane.send("bulk output\r");
+        let channel = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (full, ready) = crossbeam_channel::bounded(1);
+        let (resume, next) = tokio::sync::oneshot::channel();
+        let sender = runtime().unwrap().spawn(async move {
+            for i in 0..blocks {
+                channel.data_bytes(vec![i as u8; BLOCK]).await.unwrap();
+            }
+            full.send(()).unwrap();
+            if next.await.is_err() { return; }
+            for i in blocks..COUNT {
+                if channel.data_bytes(vec![i as u8; BLOCK]).await.is_err() { return; }
+            }
+            let _ = channel.exit_status(7).await;
+            let _ = channel.eof().await;
+            let _ = channel.close().await;
+        });
+        ready.recv_timeout(Duration::from_secs(15)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while pane.conn.output.len() < 64 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        peer.send("independent\r");
+        if expect_immediate_echo { peer.wait_for("got:independent"); }
+        assert_eq!(pane.conn.output.len(), 64);
+        resume.send(()).unwrap();
+        if close {
+            pane.conn.input.send(Input::Close).unwrap();
+            assert_eq!(pane.exit(), 0);
+            sender.abort();
+        } else {
+            let mut offset = 0;
+            while let Ok(bytes) = pane.conn.output.recv_timeout(Duration::from_secs(15)) {
+                for part in bytes.chunks(BLOCK) {
+                    assert!(part.iter().all(|byte| *byte == (offset / BLOCK) as u8));
+                    offset += part.len();
+                }
+            }
+            assert_eq!(offset, BLOCK * COUNT);
+            assert_eq!(pane.exit(), 7);
+        }
+        let result = runtime().unwrap().block_on(sender);
+        if let Err(error) = result { assert!(close && error.is_cancelled()); }
+        peer.wait_for("got:independent");
+        peer.send("still here\r");
+        peer.wait_for("got:still here");
+        peer.send("exit\r");
+        assert_eq!(peer.exit(), 7);
+    }
+}
+
+#[test]
+fn fixture_shutdown_releases_listener_and_tempdir() {
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("item"), b"content").unwrap();
+    let (port, server) = serve_files(Some(root.clone()));
+    drop(server);
+    assert!(!root.exists());
+    let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
 }

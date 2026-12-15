@@ -36,3 +36,27 @@ fn signing_bytes_match_both_platforms_and_bind_the_url() {
         assert_eq!(platform_of_asset(name), reader::platform_of_asset(name));
     }
 }
+
+#[test]
+fn update_codecs_match_the_reader_on_valid_and_invalid_inputs() {
+    use aster_core::update as reader;
+    use aster_proto::update as writer;
+    assert_eq!((writer::WINDOWS, writer::LINUX), (reader::WINDOWS, reader::LINUX));
+    let bytes: Vec<_> = (0..=255).cycle().take(513).collect();
+    for size in 0..=bytes.len() {
+        let encoded = writer::base64_encode(&bytes[..size]);
+        assert_eq!(encoded, reader::base64_encode(&bytes[..size]));
+        for text in [encoded.clone(), encoded.trim_end_matches('=').to_owned(), format!(" \t{encoded}===\n"), format!("{encoded}!")] {
+            assert_eq!(writer::base64_decode(&text), reader::base64_decode(&text));
+        }
+    }
+    for a in 0u8..128 {
+        for b in 0u8..128 {
+            let text = format!("{}{}", char::from(a), char::from(b));
+            assert_eq!(writer::base64_decode(&text), reader::base64_decode(&text));
+        }
+    }
+    for text in ["A", "A===", "A=B=", "AA/=", "AA$", "AA A", "AA—", "\u{2002}YQ==\u{2002}"] {
+        assert_eq!(writer::base64_decode(text), reader::base64_decode(text));
+    }
+}

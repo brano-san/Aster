@@ -58,6 +58,9 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn capacity(&self) -> usize { self.buffer.capacity() }
+
     pub fn finish(self) { self.progress.finish(self.done); }
 }
 

@@ -104,7 +104,7 @@ fn opening_a_link_follows_the_target_type() {
         let (client, server) = tokio::io::duplex(65_536);
         let task = tokio::spawn(russh_sftp::server::run(server, Links(Fs::new(root.clone()))));
         let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-        let cancel = Notify::new();
+        let cancel = Arc::new(Notify::new());
         let request = Request::OpenLink { id: 20, path: "/folder".into() };
         assert!(matches!(files.run(&request, &cancel, None).await, Ok(Reply::Listing { id: 20, path, entries }) if path == "/folder" && entries[0].name == "child"));
         let request = Request::OpenLink { id: 21, path: "/file".into() };
@@ -112,6 +112,7 @@ fn opening_a_link_follows_the_target_type() {
         let request = Request::OpenLink { id: 22, path: "/broken".into() };
         assert!(files.run(&request, &cancel, None).await.is_err());
         task.abort();
+        let _ = task.await;
     });
 }
 
@@ -134,6 +135,7 @@ fn cancelling_a_directory_download_removes_the_partial_copy() {
         assert_eq!(result.unwrap_err(), "cancelled");
         assert!(!target.join("folder").exists());
         task.abort();
+        let _ = task.await;
     });
 }
 
@@ -150,11 +152,12 @@ fn clipboard_upload_returns_the_reserved_remote_name_after_writing_the_entire_im
         let (client, server) = tokio::io::duplex(65536);
         let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(remote.clone())));
         let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-        let result = files.run(&Request::PasteImage { id: 8, local }, &Notify::new(), None).await.unwrap();
+        let result = files.run(&Request::PasteImage { id: 8, local }, &Arc::new(Notify::new()), None).await.unwrap();
         assert_eq!(result, Reply::Uploaded { id: 8, remote: "/tmp/aster-paste-123 (1).png".into() });
         assert_eq!(std::fs::read(remote.join("tmp/aster-paste-123 (1).png")).unwrap(), bytes);
         assert_eq!(std::fs::read(remote.join("tmp/aster-paste-123.png")).unwrap(), b"keep");
         task.abort();
+        let _ = task.await;
     });
 }
 
@@ -180,6 +183,7 @@ fn simultaneous_uploads_with_the_same_name_never_overwrite_the_winner() {
         let expected = if won { b"left".as_slice() } else { b"right".as_slice() };
         assert_eq!(std::fs::read(remote.join("file")).unwrap(), expected);
         task.abort();
+        let _ = task.await;
     });
 }
 
@@ -188,7 +192,7 @@ fn files_are_listed_downloaded_uploaded_and_managed_over_the_same_connection() {
     let remote = temp_ssh_dir();
     std::fs::write(remote.join("a.txt"), "hello").unwrap();
     std::fs::create_dir(remote.join("docs")).unwrap();
-    let (port, _) = serve_files(Some(remote.clone()));
+    let (port, _server_port) = serve_files(Some(remote.clone()));
     let pane = logged_in(port);
 
     ask(&pane, Request::List { id: 17, paths: vec!["/missing".into(), String::new()] });
@@ -258,7 +262,7 @@ fn files_are_listed_downloaded_uploaded_and_managed_over_the_same_connection() {
 
 #[test]
 fn a_server_without_sftp_reports_it_once_asked() {
-    let (port, _) = serve();
+    let (port, _server_port) = serve();
     let pane = logged_in(port);
     ask(&pane, Request::List { id: 11, paths: vec![String::new()] });
     assert!(matches!(answer(&pane), Reply::NavigationFailed { id: 11, error } if error.contains("SFTP")));
@@ -279,7 +283,7 @@ fn capture_upload_collision_on_a_local_server() {
     let local = scratch.join(name);
     std::fs::write(&local, b"local").unwrap();
     std::fs::write(remote.join(name), b"remote").unwrap();
-    let (port, _) = serve_files(Some(remote));
+    let (port, _server_port) = serve_files(Some(remote));
     std::fs::write(config.join("config.toml"), format!("[appearance]\nlanguage = 'ru'\n[ssh]\nverify-host-keys = false\nremember-passwords = false\n[[profiles]]\nid = 'custom:capture'\nname = 'SFTP'\nssh = 'ann@127.0.0.1:{port}'\n[profiles.ssh-options]\nauth = 'password'\nreuse-session = false\n")).unwrap();
     let keys = format!(";Wait;Wait;'secret;Enter;Wait;Ctrl+Shift+O;Wait;Ctrl+U;'{};Enter;Wait", local.display());
     let exit = std::process::Command::new(exe).env("APPDATA", &scratch).env("USERPROFILE", &scratch)
@@ -292,7 +296,7 @@ fn capture_upload_collision_on_a_local_server() {
 fn a_file_edited_locally_is_uploaded_after_each_save_until_editing_stops() {
     let remote = temp_ssh_dir();
     std::fs::write(remote.join("conf.ini"), "a=1").unwrap();
-    let (port, _) = serve_files(Some(remote.clone()));
+    let (port, _server_port) = serve_files(Some(remote.clone()));
     let pane = logged_in(port);
     let scratch = temp_ssh_dir();
     ask(&pane, Request::Edit { id: 9, remote: "/conf.ini".into(), dir: scratch.clone() });
@@ -327,12 +331,13 @@ fn publish_preserves_the_original_on_failed_write_or_install_and_cleans_up() {
             let (client, server) = tokio::io::duplex(65536);
             let task = tokio::spawn(russh_sftp::server::run(server, fs));
             let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-            let result = files.put(&local, "/conf", &Notify::new()).await;
+            let result = files.put(tokio::fs::File::open(&local).await.unwrap(), "/conf", &Notify::new()).await;
             let success = fault == PublishFault::Overwrite;
             assert_eq!(std::fs::read(remote.join("conf")).unwrap(), if success { &b"replacement"[..] } else { &b"original"[..] });
             assert_eq!(result.is_ok(), success, "{result:?}");
             assert_eq!(std::fs::read_dir(remote).unwrap().count(), 1);
             task.abort();
+            let _ = task.await;
         }
     });
 }
@@ -342,7 +347,7 @@ fn edits_with_the_same_size_and_modification_time_are_uploaded() {
     let remote = temp_ssh_dir();
     let original = remote.join("conf.ini");
     std::fs::write(&original, "a=1").unwrap();
-    let (port, _) = serve_files(Some(remote));
+    let (port, _server_port) = serve_files(Some(remote));
     let pane = logged_in(port);
     ask(&pane, Request::Edit { id: 1, remote: "/conf.ini".into(), dir: temp_ssh_dir() });
     let Reply::Editing { id: 1, local } = answer(&pane) else { panic!("no editing reply") };
@@ -366,7 +371,7 @@ fn folders_download_upload_and_delete_with_their_contents() {
     std::fs::create_dir_all(remote.join("site").join("css")).unwrap();
     std::fs::write(remote.join("site").join("index.html"), "<h1>hi</h1>").unwrap();
     std::fs::write(remote.join("site").join("css").join("a.css"), "body{}").unwrap();
-    let (port, _) = serve_files(Some(remote.clone()));
+    let (port, _server_port) = serve_files(Some(remote.clone()));
     let pane = logged_in(port);
     let downloads = temp_ssh_dir();
     ask(&pane, Request::Download { id: 1, remote: "/site".into(), dir: downloads.clone(), choice: aster_proto::download::Collision::Ask });
@@ -405,7 +410,7 @@ fn save_back_preserves_identity_permissions_and_recovery_files() {
             let (client, server) = tokio::io::duplex(65536);
             let task = tokio::spawn(russh_sftp::server::run(server, fs));
             let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-            let result = files.put(&local, "/conf", &Notify::new()).await;
+            let result = files.put(tokio::fs::File::open(&local).await.unwrap(), "/conf", &Notify::new()).await;
             let backup = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().contains(".aster-backup-"));
             match fault {
                 ReadOnly => {
@@ -425,6 +430,7 @@ fn save_back_preserves_identity_permissions_and_recovery_files() {
                 }
             }
             task.abort();
+            let _ = task.await;
         }
     });
 }
@@ -461,6 +467,7 @@ fn edit_watch_retries_a_busy_destination_without_another_edit() {
         files.handle(Request::Cancel { id: 8 });
         assert!(matches!(next_edit_reply(&receive).await, Reply::Failed { id: Some(8), .. }));
         task.abort();
+        let _ = task.await;
     });
 }
 
@@ -483,6 +490,7 @@ fn overwrite_upload_preserves_the_file_when_replacement_is_unavailable() {
             assert_eq!(std::fs::read(root.join("alias")).unwrap(), b"uploaded");
             assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
             task.abort();
+            let _ = task.await;
         }
     });
 }
@@ -525,6 +533,7 @@ fn edit_watch_limits_incomplete_writes_and_reports_a_later_failure_again() {
         files.handle(Request::Cancel { id: 8 });
         assert!(matches!(next_edit_reply(&receive).await, Reply::Failed { id: Some(8), .. }));
         task.abort();
+        let _ = task.await;
     });
 }
 
@@ -550,6 +559,7 @@ async fn cancelled_upload_does_not_report_a_name_collision() {
     assert!(matches!(files.upload(1, &local, "/", &cancel, Collision::Ask, false).await, Err(e) if e == "cancelled"));
     assert_eq!(std::fs::read(local).unwrap(), b"file");
     task.abort();
+    let _ = task.await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -579,6 +589,7 @@ async fn cancel_before_in_place_fallback_preserves_original() {
             }
             assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
             task.abort();
+            let _ = task.await;
         }
     }
 }
@@ -611,6 +622,7 @@ async fn closing_owner_stops_recursive_changes_after_the_current_operation() {
         assert!(matches!(reply, Reply::Failed { error, .. } if error.contains("cancelled after 1")));
         assert_eq!(peer.read_dir("/tree").await.unwrap().count(), if remove { 1 } else { 2 });
         task.abort();
+        let _ = task.await;
     }
 }
 
@@ -630,6 +642,7 @@ async fn bulk_upload_uses_one_dispatcher_and_cancels_waiting_jobs() {
     assert!(matches!(receive.try_recv(), Ok(Reply::Failed { id: Some(4095), .. })));
     files.cancel_all();
     task.abort();
+    let _ = task.await;
 }
 
 #[tokio::test]
@@ -649,6 +662,7 @@ async fn occupied_transfer_slots_leave_navigation_and_cancellation_available() {
     drop(held);
     assert_eq!(files.slots.available_permits(), slots);
     task.abort();
+    let _ = task.await;
 }
 
 thread_local! { pub(super) static WATCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -710,4 +724,263 @@ async fn cancelled_temp_write_stays_cancelled_for_edit_owner() {
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
     assert!(cancelled(&cancel));
     task.abort();
+    let _ = task.await;
+}
+
+#[derive(Default)]
+pub(super) struct Gates {
+    pub(super) commit: Option<(Notify, Notify)>,
+    pub(super) poll: Option<(Notify, Notify)>,
+    pub(super) saving: Notify,
+    pub(super) checked: Notify,
+    pub(super) waiting: Notify,
+    pub(super) copies: Option<(Sender<usize>, Arc<Semaphore>)>,
+}
+
+#[tokio::test]
+async fn cancel_queued_download_commit_preserves_original() {
+    for close in [false, true] {
+        let root = temp_ssh_dir();
+        let dir = temp_ssh_dir();
+        std::fs::write(root.join("conf"), b"replacement").unwrap();
+        std::fs::write(dir.join("conf"), b"original").unwrap();
+        let (client, server) = tokio::io::duplex(65536);
+        let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(root)));
+        let (send, receive) = crossbeam_channel::unbounded();
+        let mut files = Files::new(SftpSession::new(client).await.unwrap(), send);
+        Arc::get_mut(&mut files.gates).unwrap().commit = Some(Default::default());
+        let (ready, resume) = files.gates.commit.as_ref().unwrap();
+        files.handle(Request::Download { id: 33, remote: "/conf".into(), dir: dir.clone(), choice: Collision::Overwrite });
+        tokio::time::timeout(Duration::from_secs(5), ready.notified()).await.unwrap();
+        if close { files.cancel_all(); } else { files.handle(Request::Cancel { id: 33 }); }
+        resume.notify_one();
+        let reply = next_edit_reply(&receive).await;
+        assert_eq!(std::fs::read(dir.join("conf")).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+        assert_eq!(reply, Reply::Failed { id: Some(33), error: "cancelled".into() });
+        assert!(receive.is_empty());
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+#[tokio::test]
+async fn edit_revalidates_after_waiting_for_slot() {
+    for fault in [None, Some(PublishFault::DirectoryDenied)] {
+        let root = temp_ssh_dir();
+        std::fs::write(root.join("conf"), b"original").unwrap();
+        let mut fs = Fs::new(root.clone());
+        fs.publish_fault = fault;
+        let (client, server) = tokio::io::duplex(65536);
+        let task = tokio::spawn(russh_sftp::server::run(server, fs));
+        let (send, receive) = crossbeam_channel::unbounded();
+        let files = Files::new(SftpSession::new(client).await.unwrap(), send);
+        files.handle(Request::Edit { id: 8, remote: "/conf".into(), dir: temp_ssh_dir() });
+        let Reply::Editing { local, .. } = next_edit_reply(&receive).await else { panic!() };
+        let held = files.slots.try_acquire_many(8).unwrap();
+        std::fs::write(&local, b"version A").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), files.gates.saving.notified()).await.unwrap();
+        std::fs::write(&local, b"").unwrap();
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), files.gates.checked.notified()).await.unwrap();
+        assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"original");
+        assert!(receive.is_empty());
+        std::fs::write(&local, b"final B").unwrap();
+        assert!(matches!(next_edit_reply(&receive).await, Reply::Saved { id: 8, .. }));
+        assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"final B");
+        assert_eq!(std::fs::read_dir(local.parent().unwrap()).unwrap().count(), 1);
+        files.handle(Request::Cancel { id: 8 });
+        assert!(matches!(next_edit_reply(&receive).await, Reply::Failed { id: Some(8), .. }));
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+#[tokio::test]
+async fn unknown_size_download_shows_bytes_before_eof() {
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(temp_ssh_dir())));
+    let (send, receive) = crossbeam_channel::unbounded();
+    let files = Files::new(SftpSession::new(client).await.unwrap(), send);
+    let (mut writer, mut reader) = tokio::io::duplex(1024);
+    let mut target = tokio::io::sink();
+    let copy = files.copy(17, &mut reader, &mut target, None);
+    tokio::pin!(copy);
+    writer.write_all(b"first").await.unwrap();
+    tokio::select! {
+        biased;
+        _ = &mut copy => panic!(),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(receive.try_recv(), Ok(Reply::Progress { id: 17, done: 5, total: 5 }));
+    writer.write_all(b"more").await.unwrap();
+    drop(writer);
+    copy.await.unwrap();
+    assert_eq!(receive.try_iter().last(), Some(Reply::Progress { id: 17, done: 9, total: 9 }));
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn reverse_cancellation_and_queue_budgets() {
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(temp_ssh_dir())));
+    let (send, receive) = crossbeam_channel::unbounded();
+    let files = Files::new(SftpSession::new(client).await.unwrap(), send);
+    let held = files.slots.try_acquire_many(8).unwrap();
+    let queue = |id, size| files.handle(Request::PasteImage { id, local: "x".repeat(size).into() });
+    for id in 0..4096 { queue(id, 1); }
+    for id in (0..4096).rev() {
+        files.handle(Request::Cancel { id });
+        assert_eq!(receive.try_recv(), Ok(Reply::Failed { id: Some(id), error: "cancelled".into() }));
+    }
+    assert_eq!(files.running.lock().unwrap().active.capacity(), 0);
+    for id in 0..4096 { queue(id, 1); }
+    queue(4096, 1);
+    assert!(matches!(receive.try_recv(), Ok(Reply::Failed { id: Some(4096), .. })));
+    for id in 0..4096 { files.handle(Request::Cancel { id }); }
+    assert_eq!(receive.try_iter().count(), 4096);
+    for _ in 0..2 {
+        for id in 0..32 { queue(id, 1024 * 1024); }
+        queue(32, 1);
+        assert!(matches!(receive.try_recv(), Ok(Reply::Failed { id: Some(32), .. })));
+        files.handle(Request::Cancel { id: 2 });
+        queue(2, 1);
+        assert_eq!(receive.try_iter().count(), 1);
+        for id in 0..32 { files.handle(Request::Cancel { id }); }
+        assert_eq!(receive.try_iter().count(), 32);
+        assert_eq!(files.running.lock().unwrap().bytes, 0);
+    }
+    for id in [5, 1, 7] { queue(id, 1); }
+    files.handle(Request::Cancel { id: 1 });
+    queue(1, 1);
+    {
+        let mut jobs = files.running.lock().unwrap();
+        for id in [5, 7, 1] {
+            let (job, _, _) = jobs.take_next().unwrap();
+            assert!(job == Job::Transfer(id));
+            jobs.forget(job);
+        }
+        assert_eq!(jobs.bytes, 0);
+    }
+    drop(held);
+    task.abort();
+    let _ = task.await;
+}
+
+tokio::task_local! { pub(super) static BLOCK_READ: Arc<Notify>; }
+
+#[tokio::test]
+async fn edit_watch_cancel_interrupts_hash() {
+    let path = temp_ssh_dir().join("edit");
+    std::fs::write(&path, vec![1; CHUNK * 2]).unwrap();
+    let cancel = Notify::new();
+    let ready = Arc::new(Notify::new());
+    WATCH_BYTES.with(|b| b.set(0));
+    let hash = BLOCK_READ.scope(ready.clone(), until_cancelled(&cancel, edit_stamp(&path)));
+    let interrupt = async { ready.notified().await; cancel.notify_one(); };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(hash, interrupt) }).await.unwrap();
+    assert!(matches!(result, Err(error) if error == "cancelled"));
+    assert_eq!(WATCH_BYTES.with(|b| b.get()), CHUNK);
+}
+
+#[tokio::test]
+async fn rejected_edit_limits_reads_until_next_change() {
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"original").unwrap();
+    let mut fs = Fs::new(root);
+    fs.publish_fault = Some(PublishFault::ReadOnly);
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, fs));
+    let (send, receive) = crossbeam_channel::unbounded();
+    let mut files = Files::new(SftpSession::new(client).await.unwrap(), send);
+    Arc::get_mut(&mut files.gates).unwrap().poll = Some(Default::default());
+    let (ready, tick) = files.gates.poll.as_ref().unwrap();
+    let wait = || tokio::time::timeout(Duration::from_secs(5), ready.notified());
+    files.handle(Request::Edit { id: 8, remote: "/conf".into(), dir: temp_ssh_dir() });
+    let Reply::Editing { local, .. } = next_edit_reply(&receive).await else { panic!() };
+    wait().await.unwrap();
+    std::fs::write(&local, vec![1; CHUNK]).unwrap();
+    let modified = std::fs::metadata(&local).unwrap().modified().unwrap();
+    tick.notify_one();
+    assert!(matches!(next_edit_reply(&receive).await, Reply::SaveFailed { id: 8, .. }));
+    wait().await.unwrap();
+    WATCH_BYTES.with(|b| b.set(0));
+    for _ in 0..60 {
+        tick.notify_one();
+        wait().await.unwrap();
+    }
+    assert_eq!(WATCH_BYTES.with(|b| b.get()), 4 * CHUNK);
+    assert!(receive.is_empty());
+    std::fs::write(&local, vec![2; CHUNK]).unwrap();
+    std::fs::File::options().write(true).open(&local).unwrap().set_modified(modified).unwrap();
+    for _ in 0..15 {
+        tick.notify_one();
+        wait().await.unwrap();
+        if !receive.is_empty() { break; }
+    }
+    assert!(matches!(receive.try_recv(), Ok(Reply::SaveFailed { id: 8, .. })));
+    files.handle(Request::Cancel { id: 8 });
+    assert!(matches!(next_edit_reply(&receive).await, Reply::Failed { id: Some(8), .. }));
+    task.abort();
+    let _ = task.await;
+}
+
+impl Files {
+    pub(crate) fn hold_copies(&mut self, ready: Sender<usize>, resume: Arc<Semaphore>) -> Arc<Semaphore> {
+        Arc::get_mut(&mut self.gates).unwrap().copies = Some((ready, resume));
+        self.slots.clone()
+    }
+}
+
+#[tokio::test]
+async fn waiting_for_a_slot_keeps_the_head_in_the_budget() {
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(temp_ssh_dir())));
+    let (send, receive) = crossbeam_channel::unbounded();
+    let files = Files::new(SftpSession::new(client).await.unwrap(), send);
+    let held = files.slots.try_acquire_many(8).unwrap();
+    let queue = |id, size| files.handle(Request::PasteImage { id, local: "x".repeat(size).into() });
+    queue(0, MAX_PATH_BYTES);
+    files.gates.waiting.notified().await;
+    queue(1, 1);
+    assert!(matches!(receive.try_recv(), Ok(Reply::Failed { id: Some(1), .. })));
+    files.handle(Request::Cancel { id: 0 });
+    assert!(matches!(next_edit_reply(&receive).await, Reply::Failed { id: Some(0), .. }));
+    queue(0, 1);
+    files.gates.waiting.notified().await;
+    assert_eq!(files.running.lock().unwrap().bytes, 1);
+    files.cancel_all();
+    assert!(matches!(next_edit_reply(&receive).await, Reply::Failed { id: Some(0), .. }));
+    assert_eq!(files.running.lock().unwrap().bytes, 0);
+    drop(held);
+    task.abort();
+    let _ = task.await;
+}
+
+#[test]
+fn pending_open_releases_paths_and_keeps_reply_order() {
+    let (send, receive) = crossbeam_channel::unbounded();
+    let mut pending = Pending::new(send);
+    let request = |id| Request::PasteImage { id, local: "x".into() };
+    for id in 0..4096 { pending.push(request(id)); }
+    for id in (0..4096).rev() {
+        pending.push(Request::Cancel { id });
+        assert_eq!(receive.try_recv(), Ok(Reply::Failed { id: Some(id), error: "cancelled".into() }));
+    }
+    assert!(pending.items.is_empty());
+    assert_eq!(pending.bytes, 0);
+    pending.push(Request::PasteImage { id: 8, local: "x".repeat(MAX_PATH_BYTES).into() });
+    pending.push(request(9));
+    assert!(matches!(receive.try_recv(), Ok(Reply::Failed { id: Some(9), .. })));
+    pending.push(Request::Cancel { id: 8 });
+    assert!(matches!(receive.try_recv(), Ok(Reply::Failed { id: Some(8), .. })));
+    for id in [4, 9, 3] { pending.push(request(id)); }
+    pending.push(Request::Cancel { id: 9 });
+    pending.push(request(9));
+    pending.fail("closed");
+    assert_eq!(receive.try_iter().map(|event| match event {
+        Reply::Failed { id: Some(id), .. } => id,
+        _ => panic!(),
+    }).collect::<Vec<_>>(), [9, 4, 3, 9]);
 }

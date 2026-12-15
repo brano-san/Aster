@@ -33,7 +33,7 @@ struct State {
     controls_at: Vec<usize>,
     breaks: usize,
     timeouts: usize,
-    blocked_until: Option<Instant>,
+    probe_retries: bool,
     read_calls: usize,
     write_calls: usize,
     read_failure: bool,
@@ -91,9 +91,9 @@ impl Read for TestPort {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let line = &self.0 .0;
         let mut state = line.state.lock().unwrap();
-        if state.blocked_until.is_some_and(|until| Instant::now() < until) {
+        if state.probe_retries {
             state.read_calls += 1;
-            return Err(ErrorKind::WouldBlock.into());
+            if !matches!(state.read_calls, 7 | 14) { return Err(ErrorKind::WouldBlock.into()); }
         }
         let (mut state, _) = line
             .changed
@@ -110,7 +110,7 @@ impl Read for TestPort {
             line.changed.notify_all();
             return Err(ErrorKind::TimedOut.into());
         }
-        let n = buf.len().min(state.to_host.len()).min(if state.full_reads { buf.len() } else { 3 });
+        let n = buf.len().min(state.to_host.len()).min(if state.probe_retries { 1 } else if state.full_reads { buf.len() } else { 3 });
         for (slot, byte) in buf.iter_mut().zip(state.to_host.drain(..n)) {
             *slot = byte;
         }
@@ -121,13 +121,14 @@ impl Read for TestPort {
 
 impl Write for TestPort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        {
+        let buf = {
             let mut state = self.0.lock();
-            if state.blocked_until.is_some_and(|until| Instant::now() < until) {
+            if state.probe_retries {
                 state.write_calls += 1;
-                return Err(ErrorKind::WouldBlock.into());
-            }
-        }
+                if !matches!(state.write_calls, 7 | 14) { return Err(ErrorKind::WouldBlock.into()); }
+                &buf[..1]
+            } else { buf }
+        };
         if self.0.lock().stall_write {
             self.0.update(|state| state.stall_write = false);
             return Err(ErrorKind::TimedOut.into());
@@ -401,14 +402,17 @@ fn timed_out_write_honors_close_and_disconnection_before_retry() {
 #[test]
 fn slow_send_orders_speed_and_break_between_blocks() {
     let device = Device::default();
-    let connection = start_with_mode(device.port(), true);
+    let (send, input) = unbounded();
+    let (_live, alive) = bounded(0);
     for command in [Input::Data(vec![1; 100]), Input::SetBaud(115200), Input::Data(vec![2]), Input::Break] {
-        connection.input.send(command).unwrap();
+        send.send(command).unwrap();
     }
+    let mut port = device.port();
+    let writer = thread::spawn(move || write_loop(&mut *port, &input, &alive, unbounded().0, true));
     let offsets = device.wait_for(|s| (s.breaks == 1).then(|| s.controls_at.clone()));
     assert_eq!(offsets, [100, 101]);
-    connection.input.send(Input::Close).unwrap();
-    assert_ended(&connection, 0);
+    send.send(Input::Close).unwrap();
+    assert_eq!(writer.join().unwrap(), 0);
 }
 
 #[test]
@@ -430,25 +434,93 @@ fn full_serial_queue_limits_bytes_and_interrupts_reader_on_close() {
     assert_eq!(bytes, 262144);
 }
 
+struct Timer {
+    delays: Sender<Duration>,
+    tick: Receiver<Duration>,
+}
+
+thread_local! { static TIMER: std::cell::OnceCell<Timer> = const { std::cell::OnceCell::new() }; }
+
+pub(super) fn controlled_retry(delay: Duration) -> Option<Duration> {
+    TIMER.with(|timer| {
+        let timer = timer.get()?;
+        timer.delays.send(delay).unwrap();
+        Some(timer.tick.recv_timeout(WAIT).unwrap())
+    })
+}
+
 #[test]
 fn would_block_limits_read_and_write_retries() {
     let device = Device::default();
     device.update(|s| {
-        s.blocked_until = Some(Instant::now() + Duration::from_millis(500));
-        s.to_host.push_back(1);
+        s.probe_retries = true;
+        s.to_host.extend([1, 2]);
     });
-    let connection = start(device.port());
-    connection.input.send(Input::Data(vec![2])).unwrap();
-    assert_eq!(collect(&connection, 1), [1]);
-    let counts = device.wait_for(|s| (s.from_host == [2]).then_some((s.read_calls, s.write_calls)));
-    connection.input.send(Input::Close).unwrap();
-    assert_ended(&connection, 0);
-    assert!(counts.0 <= 100 && counts.1 <= 100, "{counts:?}");
+    let (output, received) = bounded(2);
+    let (stop, closed) = bounded(0);
+    let (live, alive) = bounded(0);
+    let (commands, input) = unbounded();
+    let spawn = |work: Box<dyn FnOnce() + Send>| {
+        let (delays, trace) = bounded(1);
+        let (step, tick) = bounded(1);
+        let task = thread::spawn(move || {
+            TIMER.with(|timer| assert!(timer.set(Timer { delays, tick }).is_ok()));
+            work();
+        });
+        (task, trace, step)
+    };
+    let reader = device.port();
+    let mut writer = device.port();
+    let (read, reads, advance_read) = spawn(Box::new(move || read_loop(reader, output, closed, live)));
+    let (write, writes, advance_write) = spawn(Box::new(move || {
+        assert_eq!(write_data(&mut *writer, &[3, 4, 5], &alive, &input, &mut VecDeque::new()), Err(0));
+    }));
+    for delay in [1, 2, 4, 8, 16, 16].into_iter().cycle().take(12) {
+        assert_eq!(reads.recv_timeout(WAIT), Ok(Duration::from_millis(delay)));
+        assert_eq!(writes.recv_timeout(WAIT), Ok(Duration::from_millis(delay)));
+        advance_read.send(Duration::ZERO).unwrap();
+        advance_write.send(Duration::ZERO).unwrap();
+    }
+    assert_eq!(reads.recv_timeout(WAIT), Ok(Duration::from_millis(1)));
+    assert_eq!(writes.recv_timeout(WAIT), Ok(Duration::from_millis(1)));
+    assert_eq!(received.try_iter().flatten().collect::<Vec<_>>(), [1, 2]);
+    {
+        let state = device.lock();
+        assert_eq!(state.from_host, [3, 4]);
+        assert_eq!((state.read_calls, state.write_calls), (15, 15));
+    }
+    commands.send(Input::Close).unwrap();
+    advance_write.send(Duration::from_secs(30)).unwrap();
+    write.join().unwrap();
+    drop(stop);
+    advance_read.send(Duration::from_secs(30)).unwrap();
+    read.join().unwrap();
 }
 
 #[test]
-fn retry_delay_is_bounded_and_starts_over_after_progress() {
-    let mut retry = Retry::default();
-    assert_eq!([(); 7].map(|_| retry.delay().as_millis()), [1, 2, 4, 8, 16, 16, 16]);
-    assert_eq!(Retry::default().delay(), Duration::from_millis(1));
+fn deferred_bytes_are_packed_between_controls() {
+    let device = Device::default();
+    device.update(|s| s.stall_write = true);
+    let (tx, rx) = unbounded();
+    let (_live, alive) = bounded(0);
+    for i in 0..100_000 { tx.send(Input::Data(vec![i as u8])).unwrap(); }
+    for message in [Input::Break, Input::Data(vec![1]), Input::SetBaud(9600), Input::Data(vec![2])] {
+        tx.send(message).unwrap();
+    }
+    let mut pending = VecDeque::new();
+    write_data(&mut *device.port(), &[0], &alive, &rx, &mut pending).unwrap();
+    let bytes = pending.capacity() * std::mem::size_of::<Input>() + pending.iter().map(|message| match message {
+        Input::Data(data) => data.capacity(),
+        _ => 0,
+    }).sum::<usize>();
+    assert_eq!(pending.len(), 29, "{bytes} bytes");
+    let mut result = Vec::new();
+    for _ in 0..25 {
+        let Some(Input::Data(data)) = pending.pop_front() else { panic!() };
+        assert!(data.len() <= CHUNK);
+        result.extend(data);
+    }
+    assert!(result.into_iter().eq((0..100_000).map(|i| i as u8)));
+    assert_eq!(pending, [Input::Break, Input::Data(vec![1]), Input::SetBaud(9600), Input::Data(vec![2])]);
+    assert!(bytes < 105000);
 }
