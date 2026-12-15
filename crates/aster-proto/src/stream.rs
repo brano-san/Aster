@@ -17,7 +17,8 @@ pub struct StreamOptions {
 
 impl StreamOptions {
     pub fn is_plain(&self) -> bool {
-        *self == Self::default()
+        matches!(self.backspace, Backspace::Backspace | Backspace::CtrlQuestion)
+            && *self == Self { backspace: self.backspace, ..Self::default() }
     }
 }
 
@@ -142,10 +143,10 @@ impl Incoming {
         if self.login.as_ref().is_some_and(ScriptRunner::done) {
             self.login = None;
         }
-        let converted = self.newlines.convert(bytes);
         let display = match self.hex.as_mut() {
-            Some(hex) => hex.format(&converted).into_bytes(),
-            None => converted,
+            Some(hex) if self.newlines.keeps_input() => hex.format(bytes).into_bytes(),
+            Some(hex) => hex.format(&self.newlines.convert(bytes)).into_bytes(),
+            None => self.newlines.convert(bytes),
         };
         if !self.timestamps || display.is_empty() { return Received { display, reply }; }
         let stamp = std::cell::LazyCell::new(|| {

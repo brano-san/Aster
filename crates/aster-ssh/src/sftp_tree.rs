@@ -221,7 +221,7 @@ pub(super) async fn download_with_cancel(s: &SftpSession, remote: &str, into: &P
                 let mut to = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&local).await.map_err(|e| format!("{}: {e}", local.display()))?;
                 created.push((local.clone(), false));
                 let copied = cancellable(cancel, async {
-                    transfer.copy(&mut from, &mut to).await.map_err(|e| format!("{path} -> {}: {e}", local.display()))?;
+                    transfer.copy(&mut from, &mut to, meta.size).await.map_err(|e| format!("{path} -> {}: {e}", local.display()))?;
                     to.shutdown().await.map_err(|e| format!("{path} -> {}: {e}", local.display()))
                 }).await;
                 if copied.is_err() { let _ = to.shutdown().await; }
@@ -289,7 +289,7 @@ async fn upload_tree(s: &SftpSession, local: &Path, root: &str, progress: &mut d
                 let mut to = exclusive_upload(s, &remote).await?;
                 created.push((remote.clone(), false));
                 let copied = cancellable(cancel, async {
-                    transfer.copy(&mut from, &mut to).await.map_err(|e| format!("{} -> {remote}: {e}", path.display()))?;
+                    transfer.copy(&mut from, &mut to, Some(meta.len())).await.map_err(|e| format!("{} -> {remote}: {e}", path.display()))?;
                     to.shutdown().await.map_err(|e| format!("{} -> {remote}: {e}", path.display()))
                 }).await;
                 if copied.is_err() { let _ = to.shutdown().await; }

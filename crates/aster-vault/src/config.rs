@@ -35,7 +35,11 @@ fn envelope(text: &str) -> Result<Vec<u8>, VaultError> {
 
 impl ConfigCipher {
     pub fn new(passphrase: &str) -> Self {
-        Self::from_salt(passphrase, random_bytes())
+        Self::try_new(passphrase).expect("operating system random source is unavailable")
+    }
+
+    pub fn try_new(passphrase: &str) -> Result<Self, getrandom::Error> {
+        Ok(Self::from_salt(passphrase, random_bytes()?))
     }
 
     fn from_salt(passphrase: &str, salt: [u8; SALT_LEN]) -> Self {
@@ -50,15 +54,19 @@ impl ConfigCipher {
     }
 
     pub fn encrypt(&self, config: &str) -> String {
-        let nonce = random_bytes::<NONCE_LEN>();
+        self.try_encrypt(config).expect("operating system random source is unavailable")
+    }
+
+    pub fn try_encrypt(&self, config: &str) -> Result<String, getrandom::Error> {
+        let nonce = random_bytes::<NONCE_LEN>()?;
         let ciphertext = self.cipher.encrypt(&XNonce::from(nonce), config.as_bytes())
             .expect("in-memory config encryption must succeed");
         let mut blob = Vec::with_capacity(SALT_LEN + NONCE_LEN + ciphertext.len());
         blob.extend_from_slice(&self.salt);
         blob.extend_from_slice(&nonce);
         blob.extend_from_slice(&ciphertext);
-        serde_json::to_string(&Envelope { version: 1, ciphertext: STANDARD.encode(blob) })
-            .expect("config envelope serializes to JSON")
+        Ok(serde_json::to_string(&Envelope { version: 1, ciphertext: STANDARD.encode(blob) })
+            .expect("config envelope serializes to JSON"))
     }
 
     pub fn decrypt(&self, text: &str) -> Result<String, VaultError> {

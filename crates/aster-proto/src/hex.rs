@@ -1,4 +1,19 @@
-use std::fmt::Write;
+const fn hex_pairs() -> [[u8; 2]; 256] {
+    let digits = b"0123456789abcdef";
+    let mut pairs = [[0; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        pairs[i] = [digits[i >> 4], digits[i & 15]];
+        i += 1;
+    }
+    pairs
+}
+
+const PAIRS: [[u8; 2]; 256] = hex_pairs();
+
+fn width(offset: usize) -> usize {
+    (usize::BITS - offset.leading_zeros()).div_ceil(4).max(8) as usize
+}
 
 pub struct HexDump {
     offset: usize,
@@ -10,34 +25,35 @@ impl HexDump {
     }
 
     pub fn format(&mut self, data: &[u8]) -> String {
-        let mut output = String::new();
+        let lines = data.len().div_ceil(16);
+        let offsets = if self.offset.checked_add(data.len()).is_some_and(|end| width(end) == 8) {
+            lines * 8
+        } else {
+            (0..lines).map(|i| width(self.offset.wrapping_add(i * 16))).sum()
+        };
+        let mut output = Vec::with_capacity(lines * 56 + offsets + data.len());
         for chunk in data.chunks(16) {
-            write!(output, "{:08x}  ", self.offset).unwrap();
-            for index in 0..16 {
-                if index > 0 {
-                    output.push(' ');
-                }
-                if index == 8 {
-                    output.push(' ');
-                }
-                if let Some(byte) = chunk.get(index) {
-                    write!(output, "{byte:02x}").unwrap();
-                } else {
-                    output.push_str("  ");
-                }
+            let digits = width(self.offset);
+            let mut prefix = [b'0'; 16];
+            let mut offset = self.offset;
+            for digit in prefix[..digits].iter_mut().rev() {
+                *digit = b"0123456789abcdef"[offset & 15];
+                offset >>= 4;
             }
-            output.push_str("  |");
-            for &byte in chunk {
-                output.push(if (0x20..=0x7e).contains(&byte) {
-                    char::from(byte)
-                } else {
-                    '.'
-                });
+            output.extend_from_slice(&prefix[..digits]);
+            let mut row = [b' '; 72];
+            row[52] = b'|';
+            for (i, &byte) in chunk.iter().enumerate() {
+                let pos = 2 + i * 3 + usize::from(i >= 8);
+                row[pos..pos + 2].copy_from_slice(&PAIRS[byte as usize]);
+                row[53 + i] = if (0x20..=0x7e).contains(&byte) { byte } else { b'.' };
             }
-            output.push_str("|\r\n");
+            let end = 53 + chunk.len();
+            row[end..end + 3].copy_from_slice(b"|\r\n");
+            output.extend_from_slice(&row[..end + 3]);
             self.offset = self.offset.wrapping_add(chunk.len());
         }
-        output
+        String::from_utf8(output).unwrap()
     }
 }
 

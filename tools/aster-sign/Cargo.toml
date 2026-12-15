@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-aster-proto = { workspace = true, features = ["update"] }
+aster-proto = { path = "../../crates/aster-proto", default-features = false, features = ["update"] }
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 

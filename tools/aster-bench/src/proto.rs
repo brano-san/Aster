@@ -14,6 +14,19 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("proto/readline_tabs", |s| paste(s, InputMode::Readline, true)),
         Bench::new("proto/readline_device", device),
         Bench::new("proto/telnet_receive", telnet),
+        Bench::new("proto/telnet_owned_ascii", |s| {
+            let count = s.pick(256, 2);
+            let block = vec![b'x'; 16384];
+            Work::prepared(Vec::new(), move |packets| {
+                packets.resize(count, block.clone());
+            }, |packets| {
+                let mut enter = aster_proto::newline::NewlineConverter::new(Newlines::CrLf);
+                for packet in packets.drain(..) {
+                    let bytes = enter.convert_owned(black_box(packet));
+                    black_box(Telnet::escape_owned(bytes));
+                }
+            }).throughput(count * 16384)
+        }),
         Bench::new("proto/telnet_escape", |s| {
             let bytes = binary(s);
             let len = bytes.len();

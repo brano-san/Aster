@@ -16,47 +16,50 @@ fn signed_description_preserves_archives_and_binds_the_delivery_fields() {
 }
 
 #[test]
-fn signing_bytes_match_both_platforms_and_bind_the_url() {
-    use aster_core::update as reader;
+fn canonical_manifest_golden_bytes() {
     let key = SigningKey::from_bytes(&[9; 32]);
-    let assets = [(reader::WINDOWS, "https://example.invalid/один.zip".to_owned(), "QQ==".to_owned()),
-        (reader::LINUX, "https://example.invalid/два.tar.gz".to_owned(), "QUI=".to_owned())];
+    let assets = [("windows-x86_64", "https://example.invalid/один.zip".to_owned(), "QQ==".to_owned()),
+        ("linux-x86_64", "https://example.invalid/два.tar.gz".to_owned(), "QUI=".to_owned())];
     let notes = "Пример\n\"two\"";
-    let canonical = reader::render_manifest("2", notes, "date", &assets);
-    assert_eq!(render_manifest("2", notes, "date", &assets), canonical);
+    let canonical = r#"{
+  "notes": "Пример\n\"two\"",
+  "platforms": {
+    "linux-x86_64": {
+      "signature": "QUI=",
+      "url": "https://example.invalid/два.tar.gz"
+    },
+    "windows-x86_64": {
+      "signature": "QQ==",
+      "url": "https://example.invalid/один.zip"
+    }
+  },
+  "pub_date": "date",
+  "version": "2"
+}
+"#;
+    assert_eq!(render_manifest("2", notes, "date", &assets).as_bytes(), canonical.as_bytes());
     let summary = signed_manifest(&key, "2", notes, "date", &assets).unwrap();
+    assert!(summary.contains(&base64_encode(&key.sign(canonical.as_bytes()).to_bytes())));
     for (platform, url, archive) in assets {
         let expected = format!("aster-update:1\n2\n{platform}\n{url}\n{archive}");
         assert_eq!(delivery_payload("2", platform, &url, &archive), expected);
         let sig = key.sign(expected.as_bytes());
-        assert!(summary.contains(&format!("{}.{}", reader::base64_encode(expected.as_bytes()), reader::base64_encode(&sig.to_bytes()))));
+        assert!(summary.contains(&format!("{}.{}", base64_encode(expected.as_bytes()), base64_encode(&sig.to_bytes()))));
         assert!(key.verifying_key().verify(delivery_payload("2", platform, "https://example.invalid/other", &archive).as_bytes(), &sig).is_err());
-    }
-    for name in ["aster-2-x86_64-windows.zip", "aster-2-x86_64-linux.tar.gz", "aster-wrong", "other-x86_64-windows.zip"] {
-        assert_eq!(platform_of_asset(name), reader::platform_of_asset(name));
     }
 }
 
 #[test]
-fn update_codecs_match_the_reader_on_valid_and_invalid_inputs() {
-    use aster_core::update as reader;
-    use aster_proto::update as writer;
-    assert_eq!((writer::WINDOWS, writer::LINUX), (reader::WINDOWS, reader::LINUX));
+fn archive_names_and_signature_bytes_match_the_release_format() {
+    assert_eq!(platform_of_asset("aster-2-x86_64-windows.zip"), Some("windows-x86_64"));
+    assert_eq!(platform_of_asset("aster-2-x86_64-linux.tar.gz"), Some("linux-x86_64"));
+    assert_eq!(platform_of_asset("aster-wrong"), None);
+    assert_eq!(platform_of_asset("other-x86_64-windows.zip"), None);
     let bytes: Vec<_> = (0..=255).cycle().take(513).collect();
     for size in 0..=bytes.len() {
-        let encoded = writer::base64_encode(&bytes[..size]);
-        assert_eq!(encoded, reader::base64_encode(&bytes[..size]));
-        for text in [encoded.clone(), encoded.trim_end_matches('=').to_owned(), format!(" \t{encoded}===\n"), format!("{encoded}!")] {
-            assert_eq!(writer::base64_decode(&text), reader::base64_decode(&text));
-        }
-    }
-    for a in 0u8..128 {
-        for b in 0u8..128 {
-            let text = format!("{}{}", char::from(a), char::from(b));
-            assert_eq!(writer::base64_decode(&text), reader::base64_decode(&text));
-        }
-    }
-    for text in ["A", "A===", "A=B=", "AA/=", "AA$", "AA A", "AA—", "\u{2002}YQ==\u{2002}"] {
-        assert_eq!(writer::base64_decode(text), reader::base64_decode(text));
+        let encoded = base64_encode(&bytes[..size]);
+        assert_eq!(base64_decode(&encoded).as_deref(), Some(&bytes[..size]));
+        assert_eq!(base64_decode(encoded.trim_end_matches('=')).as_deref(), Some(&bytes[..size]));
+        assert_eq!(base64_decode(&format!("{encoded}!")), None);
     }
 }

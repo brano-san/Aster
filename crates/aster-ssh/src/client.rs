@@ -158,6 +158,18 @@ fn start_session(req: Request, format_error: fn(&str) -> String, diagnostic: fn(
 }
 
 pub fn start_with_reads(req: Request, format_error: fn(&str) -> String, diagnostic: fn(&Diagnostic) -> String, factory: Option<ProxyFactory>) -> (Connection, crate::sftp::ReadClient) {
+    start_session_io(req, format_error, diagnostic, factory, None)
+}
+
+pub use crate::output::OutputDrain;
+
+pub fn start_with_notifications(req: Request, format_error: fn(&str) -> String, diagnostic: fn(&Diagnostic) -> String, factory: Option<ProxyFactory>) -> (Connection, crate::sftp::ReadClient, OutputDrain) {
+    let drain = OutputDrain::default();
+    let (connection, reads) = start_session_io(req, format_error, diagnostic, factory, Some(drain.0.clone()));
+    (connection, reads, drain)
+}
+
+fn start_session_io(req: Request, format_error: fn(&str) -> String, diagnostic: fn(&Diagnostic) -> String, factory: Option<ProxyFactory>, flow: Option<Arc<crate::output::Flow>>) -> (Connection, crate::sftp::ReadClient) {
     let (out_tx, output) = crossbeam_channel::unbounded();
     let (input, mut commands) = tokio::sync::mpsc::unbounded_channel();
     let (relay, in_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -166,6 +178,7 @@ pub fn start_with_reads(req: Request, format_error: fn(&str) -> String, diagnost
     let (event_tx, events) = crossbeam_channel::unbounded();
     let mut console = Console::new(out_tx, in_rx, (req.cols, req.rows)).with_error_formatter(format_error);
     console.diagnostic = diagnostic;
+    console.flow = flow;
     console.proxy_factory = factory;
     let reads = crate::sftp::ReadClient(console.reads.clone());
     console.interactive = req.interactive_panel.then(|| event_tx.clone());
@@ -215,11 +228,14 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
         .as_ref()
 }
 
-type RemoteTargets = HashMap<(String, u32), (String, u16)>;
+#[cfg(test)]
+type ConnectGate = (crossbeam_channel::Sender<()>, tokio::sync::oneshot::Receiver<()>);
 
 #[derive(Clone, Default)]
 struct Incoming {
-    tcp: Arc<std::sync::Mutex<RemoteTargets>>,
+    #[cfg(test)]
+    gate: Arc<std::sync::Mutex<Option<ConnectGate>>>,
+    openings: Arc<crate::incoming::Openings>,
     x11: crate::x11::Grants,
 }
 
@@ -229,7 +245,7 @@ pub(super) struct Conn {
     jump: Option<Arc<Conn>>,
     incoming: Incoming,
     forwards: LiveForwards,
-    transfers: Arc<tokio::sync::Semaphore>,
+    transfers: crate::sftp::Transfers,
 }
 
 pub(super) struct Tunnel(pub Weak<Conn>);
@@ -274,6 +290,7 @@ fn describe(forward: &crate::forward::Forward) -> String {
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        self.incoming.openings.close();
         let handle = self.handle.take();
         let jump = self.jump.take();
         if let Some(rt) = runtime() {
@@ -300,14 +317,14 @@ impl Conn {
         let handle = self.handle.as_ref().ok_or("the connection is closed")?;
         let got = self.request(handle.tcpip_forward(bind.to_owned(), u32::from(port))).await.map_err(|e| e.to_string())?;
         let bound = if port == 0 { got } else { u32::from(port) };
-        self.incoming.tcp.lock().unwrap().insert((bind.into(), bound), (host.into(), host_port));
+        self.incoming.openings.register(bind, bound, host, host_port);
         Ok(bound)
     }
 
     pub(super) async fn cancel_remote_forward(&self, bind: &str, port: u32) -> Result<(), String> {
         let handle = self.handle.as_ref().ok_or("the connection is closed")?;
         self.request(handle.cancel_tcpip_forward(bind.to_owned(), port)).await.map_err(|e| e.to_string())?;
-        self.incoming.tcp.lock().unwrap().remove(&(bind.into(), port));
+        self.incoming.openings.remove(bind, port);
         Ok(())
     }
 
@@ -485,6 +502,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     let mut sending = std::pin::pin!(None);
     let mut con = console.lock().await;
     let sink = con.sink();
+    let flow = con.flow.clone();
     #[cfg(test)]
     let io = con.io.clone();
     let mut delivering = std::pin::pin!(None);
@@ -502,7 +520,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     loop {
         if sending.is_none() {
             if let Some(command) = writes.pop_front() {
-                sent_input |= matches!(command, Input::Data(_));
+                sent_input |= matches!(command, Input::Data(_) | Input::Transfer(..));
                 #[cfg(test)]
                 let io = io.clone();
                 let writer = &tx;
@@ -515,6 +533,15 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                     }
                     match command {
                         Input::Data(bytes) => writer.data_bytes(bytes).await.is_ok(),
+                        Input::Transfer(bytes, receipt) => {
+                            if receipt.cancelled() {
+                                receipt.complete(Err(std::io::ErrorKind::Interrupted));
+                                return true;
+                            }
+                            let ok = writer.data_bytes(bytes).await.is_ok();
+                            receipt.complete(if ok { Ok(()) } else { Err(std::io::ErrorKind::BrokenPipe) });
+                            ok
+                        }
                         Input::Resize(c, r) => {
                             let _ = writer.window_change(c as u32, r as u32, 0, 0).await;
                             true
@@ -547,7 +574,8 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                     #[cfg(test)]
                     if sink.len() >= 64 { io.full.notify_one(); }
                     let out = &sink;
-                    delivering.set(Some(async move { deliver(out, &data).await }));
+                    let flow = flow.as_deref();
+                    delivering.set(Some(async move { deliver(out, &data, flow).await }));
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
                 Some(ChannelMsg::ExitSignal { .. }) if !persistent => code = code.or(Some(FAILED)),
@@ -594,7 +622,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                 else if reads.pending() { opening.get_or_insert_with(|| Box::pin(open_files(&conn, replies.clone()))); }
             }
             input = con.next() => match input {
-                Some(command @ (Input::Data(_) | Input::Resize(..))) => writes.push_back(command),
+                Some(command @ (Input::Data(_) | Input::Transfer(..) | Input::Resize(..))) => writes.push_back(command),
                 Some(Input::RemoteShell(command)) => {
                     if hooks.as_ref().is_none_or(|worker| worker.try_send(command).is_err()) {
                         if let Some(events) = &con.forwards { let _ = events.send(SshEvent::RemoteShell(aster_proto::remote_shell::Report::Error(aster_proto::remote_shell::Error::Unavailable))); }
@@ -639,12 +667,16 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     Ok(if persistent || code.is_some() || conn.closed() { code } else { Some(0) })
 }
 
-async fn deliver(out: &crossbeam_channel::Sender<Vec<u8>>, data: &[u8]) -> bool {
+async fn deliver(out: &crossbeam_channel::Sender<Vec<u8>>, data: &[u8], flow: Option<&crate::output::Flow>) -> bool {
     for chunk in data.chunks(32 * 1024) {
-        let mut delay = 1;
-        while out.len() >= 64 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-            delay = (delay * 2).min(16);
+        if let Some(flow) = flow {
+            if !flow.ready(out).await { return false; }
+        } else {
+            let mut delay = 1;
+            while out.len() >= 64 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                delay = (delay * 2).min(16);
+            }
         }
         if out.send(chunk.to_vec()).is_err() { return false; }
     }
@@ -785,7 +817,7 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, factory: O
             })
         } else { None };
         let (confirmed, pending) = tokio::sync::oneshot::channel();
-        let mut handler = Client::new(&dest, req, console.clone(), pending);
+        let mut handler = Client::new(&dest, req, console.clone(), pending).await;
         let incoming = handler.incoming.clone();
         let handshake = async {
             let stream: Box<dyn crate::forward::Stream> = if let Some(jump) = &jump {
@@ -908,6 +940,7 @@ pub struct Client {
     incoming: Incoming,
     agent: Option<AgentSource>,
     console: Weak<Mutex<Console>>,
+    banner: Weak<crossbeam_channel::Sender<Vec<u8>>>,
     host: String,
     port: u16,
     known_hosts: PathBuf,
@@ -919,8 +952,9 @@ pub struct Client {
 }
 
 impl Client {
-    fn new(dest: &Destination, req: &Request, console: Shared, pending: tokio::sync::oneshot::Receiver<()>) -> Self {
-        Self { incoming: Incoming::default(), agent: forwards_agent(dest, req).then(|| AgentSource::new(dest, req)), console: Arc::downgrade(&console), host: dest.host.clone(), port: dest.port, known_hosts: req.ssh_dir.join("known_hosts"), verify_host_keys: req.verify_host_keys, accepted: None, skip_banner: dest.skip_banner, pending: Some(pending), proxy_process: None }
+    async fn new(dest: &Destination, req: &Request, console: Shared, pending: tokio::sync::oneshot::Receiver<()>) -> Self {
+        let banner = Arc::downgrade(&console.lock().await.out);
+        Self { banner, incoming: Incoming::default(), agent: forwards_agent(dest, req).then(|| AgentSource::new(dest, req)), console: Arc::downgrade(&console), host: dest.host.clone(), port: dest.port, known_hosts: req.ssh_dir.join("known_hosts"), verify_host_keys: req.verify_host_keys, accepted: None, skip_banner: dest.skip_banner, pending: Some(pending), proxy_process: None }
     }
 
     fn label(&self) -> String {
@@ -949,38 +983,29 @@ impl client::Handler for Client {
     }
 
     async fn server_channel_open_forwarded_tcpip(&mut self, channel: russh::Channel<client::Msg>, address: &str, port: u32, _from: &str, _from_port: u32, reply: client::ChannelOpenHandle, _session: &mut client::Session) -> Result<(), Self::Error> {
-        let target = self.incoming.tcp.lock().ok().and_then(|targets| {
-            targets.get(&(address.to_owned(), port)).or_else(|| {
-                let ip = address.parse::<std::net::IpAddr>().ok()?;
-                targets.get(&(if ip.is_ipv4() { "0.0.0.0" } else { "::" }.into(), port))
-                    .or_else(|| ip.is_loopback().then(|| targets.get(&("localhost".into(), port))).flatten())
-            }).cloned()
-        });
-        let Some((host, host_port)) = target else { return Ok(()) };
-        let Ok(mut local) = tokio::net::TcpStream::connect((host, host_port)).await else { return Ok(()) };
-        reply.accept().await;
-        tokio::spawn(async move {
-            let mut stream = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
+        let Some((host, host_port, route)) = self.incoming.openings.target(address, port) else { return Ok(()) };
+        #[cfg(test)]
+        let gate = self.incoming.gate.lock().unwrap().take();
+        self.incoming.openings.relay(channel, reply, Some(route), async move {
+            #[cfg(test)]
+            if let Some((started, wait)) = gate {
+                let _ = started.send(());
+                let _ = wait.await;
+            }
+            tokio::net::TcpStream::connect((host, host_port)).await
         });
         Ok(())
     }
 
     async fn server_channel_open_agent_forward(&mut self, channel: russh::Channel<client::Msg>, reply: client::ChannelOpenHandle, _session: &mut client::Session) -> Result<(), Self::Error> {
-        let Some(source) = &self.agent else { return Ok(()) };
-        let Ok(mut agent) = local_agent(source).await else { return Ok(()) };
-        reply.accept().await;
-        tokio::spawn(async move {
-            let mut stream = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut agent).await;
-        });
+        let Some(source) = self.agent.clone() else { return Ok(()) };
+        self.incoming.openings.relay(channel, reply, None, async move { local_agent(&source).await });
         Ok(())
     }
 
     async fn auth_banner(&mut self, banner: &str, _session: &mut client::Session) -> Result<(), Self::Error> {
         if self.skip_banner { return Ok(()) }
-        let Some(console) = self.console.upgrade() else { return Ok(()) };
-        console.lock().await.note(banner);
+        if let Some(out) = self.banner.upgrade() { Console::service_to(&out, str::to_owned, 2, banner); }
         Ok(())
     }
 
@@ -1144,6 +1169,34 @@ async fn with_secrets<T: Send + 'static>(req: &Request, action: impl FnOnce(&dyn
     result.await.map_err(|_| tracing::error!("SSH secret worker stopped")).ok()
 }
 
+async fn panel_response<F: Future>(console: &Shared, response: F) -> Option<F::Output> {
+    let mut con = console.lock().await;
+    if !con.has_panel() {
+        drop(con);
+        return Some(response.await);
+    }
+    if con.closed { return None; }
+    let mut input = con.input.take()?;
+    drop(con);
+    tokio::pin!(response);
+    let result = loop {
+        tokio::select! {
+            biased;
+            message = input.recv() => match message {
+                Some(Input::Close) | None => break None,
+                Some(Input::Data(bytes)) if bytes.contains(&3) => break None,
+                Some(Input::Resize(c, r)) => console.lock().await.size = (c, r),
+                _ => {}
+            },
+            result = &mut response => break Some(result),
+        }
+    };
+    let mut con = console.lock().await;
+    con.input = Some(input);
+    con.closed |= result.is_none();
+    result
+}
+
 async fn interactive_auth(handle: &mut Handle<Client>, dest: &Destination, req: &Request, console: &Shared, methods: &mut Option<MethodSet>) -> Result<bool, SessionError> {
     let user = dest.user.clone();
     let mut reply = handle.authenticate_keyboard_interactive_start(user.clone(), None).await?;
@@ -1186,17 +1239,7 @@ async fn interactive_auth(handle: &mut Handle<Client>, dest: &Destination, req: 
                 if answer.remember {
                     remembered = remember.and_then(|index| answers.get(index)).filter(|password| !password.is_empty()).cloned();
                 }
-                let mut console = console.lock().await;
-                reply = if console.interactive.is_some() {
-                    tokio::select! {
-                        biased;
-                        () = console.wait_for_close() => return Err(String::new().into()),
-                        result = handle.authenticate_keyboard_interactive_respond(answers) => result?,
-                    }
-                } else {
-                    drop(console);
-                    handle.authenticate_keyboard_interactive_respond(answers).await?
-                };
+                reply = panel_response(console, handle.authenticate_keyboard_interactive_respond(answers)).await.ok_or_else(String::new)??;
             }
         }
     }

@@ -7,5 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-aster-proto.workspace = true
+aster-proto = { path = "../aster-proto", default-features = false }
 crossbeam-channel.workspace = true
+
+[dev-dependencies]
+aster-proto = { path = "../aster-proto", default-features = false, features = ["stream"] }

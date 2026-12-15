@@ -47,7 +47,7 @@ async fn cancelled_handshake_releases_the_unanswered_host_key_prompt() {
     let console = Arc::new(Mutex::new(Console::new(out, rx, (80, 24))));
     let dest = context_destination(&req.destination, &req, &req.profile, &console).await.unwrap();
     let (ready, pending) = tokio::sync::oneshot::channel();
-    let mut handler = Client::new(&dest, &req, console.clone(), pending);
+    let mut handler = Client::new(&dest, &req, console.clone(), pending).await;
     let key = PublicKey::from_openssh(CLIENT_PUB).unwrap().into();
     let check = handler.check_server_key(&key);
     tokio::pin!(check);
@@ -820,7 +820,7 @@ async fn panel_host_key(decision: crate::console::HostKeyDecision) -> (Result<bo
     let dest = context_destination(&req.destination, &req, &req.profile, &console).await.unwrap();
     let (ready, pending) = tokio::sync::oneshot::channel();
     ready.send(()).unwrap();
-    let mut handler = Client::new(&dest, &req, console.clone(), pending);
+    let mut handler = Client::new(&dest, &req, console.clone(), pending).await;
     let key = PublicKey::from_openssh(CLIENT_PUB).unwrap().into();
     let check = handler.check_server_key(&key);
     tokio::pin!(check);
@@ -1168,7 +1168,7 @@ async fn paused_output_bounds_bytes_and_resumes_in_order() {
     let block = 32 * 1024;
     let mut writing = std::pin::pin!(async {
         for i in 0..2048 {
-            assert!(deliver(&sink, &vec![i as u8; block]).await);
+            assert!(deliver(&sink, &vec![i as u8; block], None).await);
         }
     });
     tokio::select! {
@@ -1189,10 +1189,10 @@ async fn paused_output_bounds_bytes_and_resumes_in_order() {
     };
     tokio::join!(writing, reading);
     assert!(output.is_empty());
-    assert!(deliver(&sink, &vec![3; block * 2 + 1]).await);
+    assert!(deliver(&sink, &vec![3; block * 2 + 1], None).await);
     assert_eq!(output.try_iter().map(|b| b.len()).collect::<Vec<_>>(), [block, block, 1]);
     drop(output);
-    assert!(!deliver(&sink, &[1]).await);
+    assert!(!deliver(&sink, &[1], None).await);
 }
 
 #[test]
@@ -1709,4 +1709,172 @@ fn fixture_shutdown_releases_listener_and_tempdir() {
     drop(server);
     assert!(!root.exists());
     let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+}
+
+#[test]
+fn transfer_receipt_follows_ssh_write_and_skips_cancelled_data() {
+    let (port, _server_port) = serve();
+    let mut pane = connect_to(port, temp_ssh_dir());
+    pane.wait_for("(yes/no)? ");
+    pane.send("yes\r");
+    pane.wait_for("password: ");
+    pane.send("secret\r");
+    pane.wait_for("welcome");
+    let transfer = aster_proto::transfer_write::Transfer::new(1);
+    let (first, failed) = transfer.block();
+    transfer.cancel();
+    pane.conn.input.send(Input::Transfer(b"bad".to_vec(), first)).unwrap();
+    let (next, written) = aster_proto::transfer_write::Transfer::new(2).block();
+    pane.conn.input.send(Input::Transfer(b"good\r".to_vec(), next)).unwrap();
+    assert_eq!(failed.recv_timeout(Duration::from_secs(5)).unwrap(), Err(std::io::ErrorKind::Interrupted));
+    written.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    pane.wait_for("got:good");
+    pane.send("exit\r");
+    assert_eq!(pane.exit(), 7);
+}
+
+#[tokio::test]
+async fn interactive_banner_before_result() {
+    let (out, messages) = crossbeam_channel::unbounded();
+    let (input, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut con = Console::new(out, rx, (80, 24));
+    con.interactive = Some(crossbeam_channel::unbounded().0);
+    let console = Arc::new(Mutex::new(con));
+    let response = panel_response(&console, async {
+        console.lock().await.note("banner\x07");
+        SshEvent::ConnectedHost("host".into())
+    });
+    let event = tokio::time::timeout(Duration::from_secs(2), response).await.unwrap();
+    assert!(matches!(event, Some(SshEvent::ConnectedHost(_))));
+    assert_eq!(messages.try_recv().unwrap(), b"\x1b[2mbanner\x1b[0m\r\n");
+    input.send(Input::Resize(120, 40)).unwrap();
+    input.send(Input::Data(vec![3])).unwrap();
+    assert!(panel_response(&console, std::future::ready(1)).await.is_none());
+    let con = console.lock().await;
+    assert!(con.closed);
+    assert_eq!(con.size, (120, 40));
+}
+
+#[test]
+fn forward_connect_does_not_block_shell() {
+    use aster_proto::ssh_forward::{Command, Forward};
+    let (port, _fixture) = serve();
+    let dir = temp_ssh_dir();
+    let mut pane = shared(port, dir.clone());
+    pane.wait_for("(yes/no)? ");
+    pane.send("yes\r");
+    pane.wait_for("password: ");
+    pane.send("secret\r");
+    pane.wait_for("welcome");
+    let conn = pool().lock().unwrap().iter().find(|(k, _)| k.ssh_dir == dir).unwrap().1.conn.upgrade().unwrap();
+    let (start, started) = crossbeam_channel::bounded(1);
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    *conn.incoming.gate.lock().unwrap() = Some((start, wait));
+    let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host_port = local.local_addr().unwrap().port();
+    let rule = Forward::Remote { bind: "127.0.0.1".into(), port: 0, host: "127.0.0.1".into(), host_port };
+    pane.conn.input.send(Input::Forward(Command::AddForward(rule))).unwrap();
+    let next = |pane: &Pane| loop {
+        if let SshEvent::Forwards(rows) = pane.conn.events.recv_timeout(Duration::from_secs(5)).unwrap() { break rows; }
+    };
+    let row = loop { if let Some(row) = next(&pane).pop() { break row; } };
+    let _peer = std::net::TcpStream::connect(("127.0.0.1", row.bound.unwrap() as u16)).unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    pane.send("live\r");
+    pane.wait_for("got:live");
+    pane.conn.input.send(Input::Forward(Command::StopForward(row.index))).unwrap();
+    assert!(next(&pane).is_empty());
+    runtime().unwrap().block_on(async {
+        let mut resume = resume;
+        tokio::time::timeout(Duration::from_secs(3), resume.closed()).await.unwrap();
+    });
+    local.set_nonblocking(true).unwrap();
+    assert_eq!(local.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn closing_last_shell_during_session_info_releases_forward() {
+    use aster_proto::ssh_forward::{Command, Forward};
+    let (port, seen) = serve();
+    let dir = temp_ssh_dir();
+    let mut first = shared(port, dir.clone());
+    first.wait_for("(yes/no)? ");
+    first.send("yes\r");
+    first.wait_for("password: ");
+    first.send("secret\r");
+    first.wait_for("welcome");
+    let mut second = shared(port, dir.clone());
+    second.wait_for("welcome");
+    let f = Forward::Dynamic { bind: "127.0.0.1".into(), port: 0 };
+    first.conn.input.send(Input::Forward(Command::AddForward(f))).unwrap();
+    let bound = loop {
+        if let SshEvent::Forwards(rows) = first.conn.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            if let Some(row) = rows.first() { break row.bound.clone().unwrap() as u16; }
+        }
+    };
+    let addr = ("127.0.0.1", bound);
+    for (index, pane) in [&mut first, &mut second].into_iter().enumerate() {
+        if index == 1 {
+            assert!(std::net::TcpListener::bind(addr).is_err());
+            pane.send("still live\r");
+            pane.wait_for("got:still live");
+        }
+        let (ready, waiting) = crossbeam_channel::bounded(1);
+        *seen.hold_info.lock().unwrap() = Some(ready);
+        pane.conn.input.send(Input::RemoteShell(aster_proto::remote_shell::Command::SessionInfo)).unwrap();
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        pane.conn.input.send(Input::Close).unwrap();
+        assert_eq!(pane.exit(), 0);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::net::TcpListener::bind(addr).is_err() {
+        assert!(std::time::Instant::now() < deadline, "listener retained by closed shell");
+        std::thread::yield_now();
+    }
+}
+
+#[tokio::test]
+async fn closed_shell_discards_pending_commands() {
+    use aster_proto::remote_shell::Command;
+    let (forwards, _worker) = ForwardWorker::new();
+    let conn = Arc::new(Conn { handle: None, jump: None, incoming: Incoming::default(), forwards, transfers: crate::sftp::transfer_slots(), timeout: Duration::from_secs(2) });
+    let (events, rx) = crossbeam_channel::unbounded();
+    let worker = crate::remote_shell::worker(conn.clone(), events);
+    worker.try_send(Command::SessionInfo).unwrap();
+    worker.try_send(Command::Apply(7)).unwrap();
+    drop(worker);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&conn) != 1 { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    assert!(rx.is_empty());
+}
+
+#[tokio::test]
+async fn ssh_delivery_resumes_on_dequeue() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Signals(AtomicUsize);
+    impl std::task::Wake for Signals {
+        fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::Relaxed); }
+    }
+    let drain = OutputDrain::default();
+    let flow = drain.0.clone();
+    let (sender, receiver) = crossbeam_channel::unbounded();
+    for _ in 0..64 { sender.send(vec![0; 32768]).unwrap(); }
+    let signals = Arc::new(Signals(AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(signals.clone());
+    let mut cx = TaskContext::from_waker(&waker);
+    let mut delivery = std::pin::pin!(deliver(&sender, &[1], Some(&flow)));
+    assert!(delivery.as_mut().poll(&mut cx).is_pending());
+    receiver.recv().unwrap();
+    drain.dequeued();
+    let wakes = signals.0.load(Ordering::Relaxed);
+    println!("dequeue_wakeups={wakes}");
+    assert_eq!(wakes, 1);
+    assert_eq!(delivery.as_mut().poll(&mut cx), Poll::Ready(true));
+    assert_eq!(receiver.len(), 64);
+    let mut next = std::pin::pin!(deliver(&sender, &[2], Some(&flow)));
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    drop(drain);
+    assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(false));
+    assert_eq!(signals.0.load(Ordering::Relaxed), 2);
 }

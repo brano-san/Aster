@@ -205,6 +205,9 @@ impl Editor {
     fn submit(&mut self, interrupt: bool, result: &mut Processed, draws: Option<&mut Vec<Draw>>) {
         self.device_column = None;
         self.cursor = self.line.len();
+        if !interrupt && self.line.capacity() > RETAINED_CAPACITY && self.line.len() < self.line.capacity() / 2 {
+            self.line = Arc::new(self.line.as_str().to_owned());
+        }
         self.redraw(&mut result.echo, draws);
         if interrupt {
             result.send.push(3);

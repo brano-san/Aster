@@ -120,6 +120,7 @@ impl State {
 
 #[derive(Default)]
 pub(crate) struct Queue {
+    pub edits: crate::sftp_edits::Edits,
     state: Mutex<State>,
     pub wake: Notify,
 }

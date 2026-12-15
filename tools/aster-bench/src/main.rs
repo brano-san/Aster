@@ -44,12 +44,23 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     Ok(opts)
 }
 
+const ARCHIVE: &str = "vt/archive_feed";
+const ARCHIVE_ALIAS: &str = "vt/review_archive";
+
 fn benchmarks() -> Vec<Bench> {
-    [vt::benchmarks(), core::benchmarks(), gfx::benchmarks(), proto::benchmarks(), zmodem::benchmarks(), ssh::benchmarks()].into_iter().flatten().collect()
+    [vt::benchmarks(), core::benchmarks(), gfx::benchmarks(), proto::benchmarks(), zmodem::benchmarks(), ssh::benchmarks()].into_iter().flatten().filter(|b| b.name != ARCHIVE_ALIAS).collect()
+}
+
+fn select(filter: &str) -> Vec<Bench> {
+    benchmarks().into_iter().filter(|b| b.name.contains(filter) || b.name == ARCHIVE && ARCHIVE_ALIAS.contains(filter)).collect()
+}
+
+fn baseline<'a>(old: &'a std::collections::BTreeMap<String, Stats>, name: &str) -> Option<&'a Stats> {
+    old.get(name).or_else(|| if name == ARCHIVE { old.get(ARCHIVE_ALIAS) } else { None })
 }
 
 fn run(opts: Options) -> Result<(), String> {
-    let selected: Vec<_> = benchmarks().into_iter().filter(|b| b.name.contains(&opts.filter)).collect();
+    let selected = select(&opts.filter);
     let mut cases: Vec<_> = flow::cases().into_iter().filter(|(name, _)| name.contains(&opts.filter)).collect();
     if selected.is_empty() && cases.is_empty() { return Err(format!("no benchmarks match '{}'", opts.filter)); }
     if opts.list {
@@ -82,7 +93,7 @@ fn run(opts: Options) -> Result<(), String> {
     let mut saved = String::new();
     for (name, stats, size) in best {
         let speed = if size == 0 { "-".into() } else { format!("{:.2}", size as f64 * 1e9 / (1048576.0 * stats.median)) };
-        let change = old.as_ref().map(|map| report::compare(map.get(&name), &stats)).unwrap_or_default();
+        let change = old.as_ref().map(|map| report::compare(baseline(map, &name), &stats)).unwrap_or_default();
         println!("{name:<30} {:>14.2} {:>14.2} {:>14.2} {:>12.3} {:>15.2} {speed:>10}{change}", stats.median, stats.min, stats.p90, stats.allocs, stats.bytes);
         saved.push_str(&report::line(&name, &stats));
     }

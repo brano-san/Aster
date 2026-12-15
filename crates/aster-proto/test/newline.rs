@@ -94,3 +94,17 @@ fn repeated_crs_are_individual_newlines() {
         b"\n\n\n"
     );
 }
+
+#[test]
+fn owned_crlf_keeps_plain_storage_and_tracks_split_pairs() {
+    let mut convert = NewlineConverter::new(Newlines::CrLf);
+    assert_eq!(convert.convert_owned(vec![13]), b"\r\n");
+    assert!(convert.convert_owned(Vec::new()).is_empty());
+    assert!(convert.convert_owned(vec![10]).is_empty());
+    assert_eq!(convert.convert_owned(vec![13]), b"\r\n");
+    let plain = vec![b'a'; 16384];
+    let ptr = plain.as_ptr();
+    let output = convert.convert_owned(plain);
+    assert_eq!(output.as_ptr(), ptr);
+    assert_eq!(convert.convert_owned(vec![10]), b"\r\n");
+}

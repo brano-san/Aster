@@ -38,11 +38,15 @@ fn ensure_writable(remote: &str, attrs: &FileAttributes) -> Result<(), String> {
     Ok(())
 }
 
+fn check_target(remote: &str, old: Option<&FileAttributes>, current: Option<&FileAttributes>) -> Result<(), String> {
+    let stamp = |attrs: &FileAttributes| (attrs.uid, attrs.size, attrs.mtime);
+    if old.map(stamp) != current.map(stamp) { return Err(format!("{remote}: target changed during upload")); }
+    Ok(())
+}
+
 async fn install(session: &SftpSession, cancel: &tokio::sync::Notify, temp: &str, remote: &str, original: Option<&FileAttributes>) -> Result<bool, String> {
     let old = metadata(session, remote).await?;
-    if old.is_some() != original.is_some() || old.as_ref().and_then(|a| a.uid) != original.and_then(|a| a.uid) {
-        return Err(format!("{remote}: target changed during upload"));
-    }
+    check_target(remote, original, old.as_ref())?;
     if let Some(meta) = &old {
         ensure_writable(remote, meta)?;
         if let Some(mode) = meta.permissions {
@@ -66,6 +70,8 @@ async fn install(session: &SftpSession, cancel: &tokio::sync::Notify, temp: &str
         if metadata(session, &candidate).await?.is_none() { break candidate; }
     };
     if cancelled(cancel) { return Err("cancelled".into()); }
+    check_target(remote, original, metadata(session, remote).await?.as_ref())?;
+    if cancelled(cancel) { return Err("cancelled".into()); }
     session.rename(remote, &backup).await.map_err(|e| format!("{remote} -> {backup}: {e}"))?;
     if let Err(e) = session.rename(temp, remote).await {
         if let Err(restore) = session.rename(&backup, remote).await {
@@ -85,8 +91,9 @@ async fn write_and_close(mut file: File, path: &str, cancel: Option<&tokio::sync
     written.and(file.shutdown().await.map_err(|e| format!("{path}: {e}")))
 }
 
-async fn in_place(session: &SftpSession, remote: &str, cancel: &tokio::sync::Notify, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, SaveError> {
+async fn in_place(session: &SftpSession, remote: &str, expected: Option<&FileAttributes>, cancel: &tokio::sync::Notify, write: impl AsyncFnOnce(&mut File) -> Result<(), String>) -> Result<bool, SaveError> {
     let original = metadata(session, remote).await?;
+    check_target(remote, expected, original.as_ref())?;
     if cancelled(cancel) { return Err("cancelled".to_owned().into()); }
     let file = match original {
         Some(attrs) => {
@@ -116,7 +123,7 @@ pub(super) async fn publish(session: &SftpSession, remote: &str, cancel: &tokio:
         attrs.permissions = Some(if old.is_some() { 0o600 } else { 0o666 });
         match session.open_with_flags_and_attributes(&path, flags, attrs).await {
             Ok(file) => break (path, file),
-            Err(Error::Status(s)) if s.status_code == StatusCode::PermissionDenied => return in_place(session, remote, cancel, write).await,
+            Err(Error::Status(s)) if s.status_code == StatusCode::PermissionDenied => return in_place(session, remote, old.as_ref(), cancel, write).await,
             Err(e) => {
                 if metadata(session, &path).await?.is_none() { return Err(format!("{path}: {e}").into()); }
             }
@@ -129,7 +136,7 @@ pub(super) async fn publish(session: &SftpSession, remote: &str, cancel: &tokio:
             if created.and_then(|attrs| attrs.uid).is_some_and(|uid| uid != owner) {
                 let mut file = file;
                 file.shutdown().await.map_err(|e| format!("{temp}: {e}"))?;
-                return in_place(session, remote, cancel, write).await;
+                return in_place(session, remote, old.as_ref(), cancel, write).await;
             }
         }
         write_and_close(file, &temp, Some(cancel), write).await?;

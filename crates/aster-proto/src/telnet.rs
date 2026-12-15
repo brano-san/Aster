@@ -159,6 +159,10 @@ impl Telnet {
         self.announced_window.unwrap_or(self.local[usize::from(NAWS)] == Some(true)).then(|| self.window_size())
     }
 
+    pub fn escape_owned(data: Vec<u8>) -> Vec<u8> {
+        if data.contains(&IAC) { Self::escape_outgoing(&data) } else { data }
+    }
+
     pub fn escape_outgoing(data: &[u8]) -> Vec<u8> {
         let mut escaped = Vec::with_capacity(data.len());
         for &byte in data {

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use aster_proto::ssh::AlgorithmOptions;
 
@@ -7,6 +9,7 @@ const MAX_INCLUDE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct Includes {
+    names_only: bool,
     active: Vec<PathBuf>,
     count: usize,
     bytes: usize,
@@ -48,34 +51,84 @@ struct Block {
     options: Vec<(String, String)>,
 }
 
+fn blocks(text: &str, ssh_dir: &Path, home: &Path, read: &dyn Fn(&Path) -> Option<String>, names_only: bool) -> Vec<Block> {
+    let mut blocks = vec![Block { scope: Scope::Global, options: Vec::new() }];
+    collect(text, ssh_dir, home, read, &mut Includes { names_only, ..Includes::default() }, &mut blocks);
+    blocks
+}
+
+fn alias_index(blocks: &[Block]) -> (Vec<String>, HashMap<&str, usize>) {
+    let mut names = Vec::new();
+    let mut index = HashMap::new();
+    for block in blocks {
+        let Scope::Hosts(patterns) = &block.scope else { continue };
+        for pattern in patterns.iter().filter(|p| is_plain(p)) {
+            index.entry(pattern.as_str()).or_insert_with(|| {
+                names.push(pattern.clone());
+                names.len() - 1
+            });
+        }
+    }
+    (names, index)
+}
+
+pub fn aliases(text: &str, ssh_dir: &Path, home: &Path, read: &dyn Fn(&Path) -> Option<String>) -> Vec<String> {
+    alias_index(&blocks(text, ssh_dir, home, read, true)).0
+}
+
+pub fn aliases_file(ssh_dir: &Path, home: &Path) -> std::io::Result<Vec<String>> {
+    let text = std::fs::read_to_string(ssh_dir.join("config"))?;
+    Ok(aliases(&text, ssh_dir, home, &include_reader()))
+}
+
+fn read_include(reader: impl Read, remaining: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    reader.take(remaining as u64 + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= remaining).then_some(bytes))
+}
+
+pub(crate) fn include_reader() -> impl Fn(&Path) -> Option<String> {
+    let budget = std::cell::Cell::new(Some(MAX_INCLUDE_BYTES));
+    move |path| {
+        let remaining = budget.get()?;
+        let file = std::fs::File::open(path).ok()?;
+        let Some(bytes) = read_include(file, remaining).ok()? else {
+            budget.set(None);
+            tracing::warn!("SSH include byte limit exceeded at {}", path.display());
+            return None;
+        };
+        budget.set(Some(remaining - bytes.len()));
+        String::from_utf8(bytes).ok()
+    }
+}
+
 pub fn parse(
     text: &str,
     ssh_dir: &Path,
     home: &Path,
     read: &dyn Fn(&Path) -> Option<String>,
 ) -> Vec<HostEntry> {
-    let mut blocks = vec![Block {
-        scope: Scope::Global,
-        options: Vec::new(),
-    }];
-    collect(text, ssh_dir, home, read, &mut Includes::default(), &mut blocks);
-
-    let mut entries: Vec<HostEntry> = Vec::new();
-    for block in &blocks {
+    let blocks = blocks(text, ssh_dir, home, read, false);
+    let (names, index) = alias_index(&blocks);
+    let mut entries: Vec<_> = names.into_iter().map(|alias| HostEntry { alias, ..HostEntry::default() }).collect();
+    let mut seen = vec![usize::MAX; entries.len()];
+    let mut set_env = vec![false; entries.len()];
+    for (number, block) in blocks.iter().enumerate() {
+        if block.options.is_empty() || matches!(block.scope, Scope::Skipped) { continue; }
         if let Scope::Hosts(patterns) = &block.scope {
-            for pattern in patterns {
-                if is_plain(pattern) && !entries.iter().any(|entry| &entry.alias == pattern) {
-                    entries.push(HostEntry {
-                        alias: pattern.clone(),
-                        ..HostEntry::default()
-                    });
+            if patterns.iter().all(|pattern| is_plain(pattern)) {
+                for pattern in patterns {
+                    let i = index[pattern.as_str()];
+                    if seen[i] == number { continue; }
+                    seen[i] = number;
+                    apply_options(block, &mut entries[i], home, &mut set_env[i]);
                 }
+                continue;
             }
         }
-    }
-
-    for entry in &mut entries {
-        apply_blocks(&blocks, entry, home);
+        for (entry, set) in entries.iter_mut().zip(&mut set_env) {
+            if applies(block, &entry.alias) { apply_options(block, entry, home, set); }
+        }
     }
     entries
 }
@@ -87,36 +140,26 @@ pub fn resolve(
     read: &dyn Fn(&Path) -> Option<String>,
     host: &str,
 ) -> HostEntry {
-    let mut blocks = vec![Block {
-        scope: Scope::Global,
-        options: Vec::new(),
-    }];
-    collect(text, ssh_dir, home, read, &mut Includes::default(), &mut blocks);
-    let mut entry = HostEntry {
-        alias: host.to_owned(),
-        ..HostEntry::default()
-    };
-    apply_blocks(&blocks, &mut entry, home);
+    let mut entry = HostEntry { alias: host.to_owned(), ..HostEntry::default() };
+    let mut set_env = false;
+    for block in &blocks(text, ssh_dir, home, read, false) {
+        if applies(block, host) { apply_options(block, &mut entry, home, &mut set_env); }
+    }
     entry
 }
 
-fn apply_blocks(blocks: &[Block], entry: &mut HostEntry, home: &Path) {
-    let mut set_env = false;
-    for block in blocks {
-        let applies = match &block.scope {
-            Scope::Global => true,
-            Scope::Hosts(patterns) => matches_patterns(patterns, &entry.alias),
-            Scope::Skipped => false,
-        };
-        if applies {
-            for (key, value) in &block.options {
-                if key == "setenv" {
-                    if set_env { continue; }
-                    set_env = true;
-                }
-                apply(entry, key, value, home);
-            }
-        }
+fn applies(block: &Block, alias: &str) -> bool {
+    match &block.scope {
+        Scope::Global => true,
+        Scope::Hosts(patterns) => matches_patterns(patterns, alias),
+        Scope::Skipped => false,
+    }
+}
+
+fn apply_options(block: &Block, entry: &mut HostEntry, home: &Path, set_env: &mut bool) {
+    for (key, value) in &block.options {
+        if key == "setenv" && std::mem::replace(set_env, true) { continue; }
+        apply(entry, key, value, home);
     }
 }
 
@@ -173,6 +216,7 @@ fn collect(
                 }
             }
             _ => {
+                if includes.names_only { continue; }
                 if let Some(block) = blocks.last_mut() {
                     block.options.push((key, rest.to_string()));
                 }
@@ -266,6 +310,10 @@ fn matches_patterns(patterns: &[String], alias: &str) -> bool {
 }
 
 pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if !pattern.contains(['*', '?']) { return pattern == text; }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        if !prefix.contains(['*', '?']) { return text.starts_with(prefix); }
+    }
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let (mut p, mut t) = (0, 0);

@@ -83,10 +83,24 @@ impl std::fmt::Display for VaultError {
 
 impl std::error::Error for VaultError {}
 
-fn random_bytes<const N: usize>() -> [u8; N] {
+#[cfg(test)]
+thread_local! {
+    static FAIL_RANDOM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn fill(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+    #[cfg(test)]
+    if let Some(remaining) = FAIL_RANDOM.get() {
+        FAIL_RANDOM.set(remaining.checked_sub(1));
+        if remaining == 0 { return Err(getrandom::Error::UNSUPPORTED); }
+    }
+    getrandom::fill(bytes)
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], getrandom::Error> {
     let mut bytes = [0u8; N];
-    getrandom::fill(&mut bytes).expect("operating system random source is unavailable");
-    bytes
+    fill(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn derive_cipher(passphrase: &str, salt: &[u8]) -> XChaCha20Poly1305 {
@@ -207,8 +221,12 @@ impl Vault {
     }
 
     pub fn seal(&self, passphrase: &str) -> String {
-        let salt = random_bytes::<SALT_LEN>();
-        let nonce = random_bytes::<NONCE_LEN>();
+        self.try_seal(passphrase).expect("operating system random source is unavailable")
+    }
+
+    pub fn try_seal(&self, passphrase: &str) -> Result<String, getrandom::Error> {
+        let salt = random_bytes::<SALT_LEN>()?;
+        let nonce = random_bytes::<NONCE_LEN>()?;
         let cipher = derive_cipher(passphrase, &salt);
         let plaintext = Plaintext(serde_json::to_vec(self).expect("vault serializes to JSON"));
         let ciphertext = cipher
@@ -218,7 +236,7 @@ impl Vault {
         blob.extend_from_slice(&salt);
         blob.extend_from_slice(&nonce);
         blob.extend_from_slice(&ciphertext);
-        format!("{PREFIX}{}", STANDARD.encode(blob))
+        Ok(format!("{PREFIX}{}", STANDARD.encode(blob)))
     }
 
     pub fn open(sealed: &str, passphrase: &str) -> Result<Vault, VaultError> {

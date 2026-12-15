@@ -22,6 +22,7 @@ pub struct Seen {
     pub bulk: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<Channel<Msg>>>>>,
     pub marker: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<()>>>>,
     pub hold_open: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<server::ChannelOpenHandle>>>>,
+    pub hold_info: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<()>>>>,
     pub sizes: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
     pub password_then_interactive: Arc<std::sync::atomic::AtomicBool>,
     pub key_then_password: Arc<std::sync::atomic::AtomicBool>,
@@ -209,6 +210,10 @@ impl server::Handler for Server {
     async fn exec_request(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
         if data == b"sh -c 'uname -a; uptime; free -h 2>/dev/null; df -h . 2>/dev/null; exit 0'" {
+            if let Some(ready) = self.seen.hold_info.lock().unwrap().take() {
+                let _ = ready.send(());
+                return Ok(());
+            }
             session.data(channel, &b"system information\n"[..])?;
             session.exit_status_request(channel, 0)?;
             session.close(channel)?;
@@ -411,7 +416,7 @@ pub struct Fs {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PublishFault { Overwrite, Install, Write, DirectoryDenied, ReadOnly, ForeignOwner, Cleanup, Restore, NewMode }
+pub enum PublishFault { ShortSource, Overwrite, Install, Write, DirectoryDenied, ReadOnly, ForeignOwner, Cleanup, Restore, NewMode }
 
 impl Fs {
     pub fn new(root: PathBuf) -> Self {
@@ -578,6 +583,14 @@ impl russh_sftp::server::Handler for Fs {
     async fn stat(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
         let meta = std::fs::metadata(self.local(&path)?).map_err(code)?;
         let mut attrs = attrs(&meta);
+        if self.publish_fault == Some(PublishFault::ShortSource) {
+            match path.as_str() {
+                "/conf" => attrs.size = Some(128 * 1024),
+                "/tree/a" => attrs.size = Some(1),
+                "/tree/b" => attrs.size = Some(3),
+                _ => {}
+            }
+        }
         if path == "/conf" && self.publish_fault == Some(PublishFault::ReadOnly) { attrs.permissions = Some(0o100444); }
         if self.publish_fault == Some(PublishFault::ForeignOwner) {
             attrs.uid = Some(if path == "/conf" { 1050 } else { 1000 });

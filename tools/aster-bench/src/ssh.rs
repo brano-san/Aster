@@ -7,6 +7,8 @@ use std::path::Path;
 
 pub fn benchmarks() -> Vec<Bench> {
     vec![
+        Bench::new("ssh/config_aliases", |s| aliases(s, 1024)),
+        Bench::new("ssh/discover_aliases_5000", |s| aliases(s, 5000)),
         Bench::new("ssh/config_parse_256", |s| hosts(s, 256, false)),
         Bench::new("ssh/config_parse_512", |s| hosts(s, 512, false)),
         Bench::new("ssh/config_parse", |s| hosts(s, 1024, false)),
@@ -15,6 +17,23 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("ssh/sftp_sort", listing),
         Bench::new("ssh/forward_parse", forwards),
     ]
+}
+
+fn aliases(scale: Scale, count: usize) -> Work {
+    let count = scale.pick(count, 8);
+    let mut text = String::new();
+    for i in 0..count {
+        writeln!(text, "Host node-{i}\n User user{i}").unwrap();
+    }
+    text.push_str("Host node-* !node-1\n Port 2222\nHost node-0\n Include more\n");
+    let home = Path::new("/home/bench");
+    let dir = Path::new("/home/bench/.ssh");
+    Work::new(move || {
+        let read = |_: &Path| Some("Host node-1\n User duplicate".to_owned());
+        let names = config::aliases(black_box(&text), dir, home, &read);
+        assert_eq!(names.len(), count);
+        names
+    })
 }
 
 fn hosts(scale: Scale, count: usize, resolve: bool) -> Work {

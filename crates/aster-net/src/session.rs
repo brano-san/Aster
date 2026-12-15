@@ -18,7 +18,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     Data(Vec<u8>),
+    Processed(Vec<u8>),
     Raw(Vec<u8>),
+    Transfer(Vec<u8>, aster_proto::transfer_write::Receipt),
     Resize(u16, u16),
     Close,
 }
@@ -254,21 +256,36 @@ fn write_loop(stream: &mut &TcpStream, shared: &Shared, input: &Receiver<Input>,
     loop {
         select! {
             recv(input) -> message => match message {
-                Ok(Input::Data(keys)) => {
+                Ok(message @ (Input::Data(_) | Input::Processed(_))) => {
+                    let (keys, prepared) = match message {
+                        Input::Data(bytes) => (bytes, false),
+                        Input::Processed(bytes) => (bytes, true),
+                        _ => unreachable!(),
+                    };
                     if shared.echo && !shared.remote_echo.load(Ordering::SeqCst) {
                         let shown = echo.echo_only(&keys);
                         if !shown.is_empty() && !shared.enqueue(&shared.output, shown) { return None; }
                     }
-                    let mut bytes = enter.convert(&keys);
+                    let mut bytes = if prepared { keys } else { enter.convert_owned(keys) };
                     if telnet {
-                        bytes = Telnet::escape_outgoing(&bytes);
+                        bytes = Telnet::escape_owned(bytes);
                     }
                     if !send(stream, &bytes) {
                         return Some(1);
                     }
                 }
+                Ok(Input::Transfer(bytes, receipt)) => {
+                    if receipt.cancelled() {
+                        receipt.complete(Err(ErrorKind::Interrupted));
+                        continue;
+                    }
+                    let bytes = if telnet { Telnet::escape_owned(bytes) } else { bytes };
+                    let ok = send(stream, &bytes);
+                    receipt.complete(if ok { Ok(()) } else { Err(ErrorKind::BrokenPipe) });
+                    if !ok { return Some(1); }
+                }
                 Ok(Input::Raw(bytes)) => {
-                    let bytes = if telnet { Telnet::escape_outgoing(&bytes) } else { bytes };
+                    let bytes = if telnet { Telnet::escape_owned(bytes) } else { bytes };
                     if !send(stream, &bytes) {
                         return Some(1);
                     }

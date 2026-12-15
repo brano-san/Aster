@@ -213,3 +213,40 @@ fn resize_between_naws_negotiation_and_publication_sends_only_current_size() {
     tx.send(Input::Close).unwrap();
     assert_eq!(worker.join().unwrap(), Some(0));
 }
+
+#[test]
+fn transfer_receipt_follows_telnet_write_and_skips_cancelled_data() {
+    let (connection, mut peer) = serve(Protocol::Telnet);
+    let transfer = aster_proto::transfer_write::Transfer::new(1);
+    let (first, failed) = transfer.block();
+    transfer.cancel();
+    connection.input.send(Input::Transfer(vec![1], first)).unwrap();
+    let (next, written) = aster_proto::transfer_write::Transfer::new(2).block();
+    let start = Instant::now();
+    connection.input.send(Input::Transfer(vec![10, 255], next)).unwrap();
+    assert_eq!(failed.recv_timeout(WAIT).unwrap(), Err(ErrorKind::Interrupted));
+    assert!(written.recv_timeout(WAIT).unwrap().unwrap() >= start);
+    assert_eq!(read_exact(&mut peer, 3), [10, 255, 255]);
+}
+
+#[test]
+fn processed_input_reaches_wire_once() {
+    use aster_proto::stream::{Outgoing, StreamOptions};
+    for protocol in [Protocol::Raw, Protocol::Telnet] {
+        let (connection, mut peer) = serve(protocol);
+        let mut hex = Outgoing::new(&StreamOptions { input: InputMode::ReadlineHex, ..Default::default() });
+        let mut text = Outgoing::new(&StreamOptions { newlines_out: Newlines::Lf, ..Default::default() });
+        let binary = hex.feed(b"41 0a 42 0d ff\r").send;
+        let line = text.feed(b"end\r").send;
+        assert_eq!(binary, [65, 10, 66, 13, 255]);
+        assert_eq!(line, b"end\n");
+        connection.input.send(Input::Processed(binary)).unwrap();
+        connection.input.send(Input::Processed(line)).unwrap();
+        connection.input.send(Input::Data(b"key\r".to_vec())).unwrap();
+        let mut expected = vec![65, 10, 66, 13, 255];
+        if protocol == Protocol::Telnet { expected.push(255); }
+        expected.extend_from_slice(b"end\nkey\r\n");
+        assert_eq!(read_exact(&mut peer, expected.len()), expected);
+        output_until(&connection, b"end");
+    }
+}

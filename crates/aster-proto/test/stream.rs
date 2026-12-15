@@ -192,3 +192,23 @@ fn hex_stream_validates_tokens_and_restores_prompt_history_and_cancel() {
     assert!(interrupt.echo.ends_with(prompt));
     assert_eq!(outgoing.feed(b"\x1b[A\r").send, [10, 27, 255, 2, 3]);
 }
+
+#[test]
+fn ctrl_question_alone_needs_no_worker() {
+    let mut options = StreamOptions { backspace: Backspace::CtrlH, ..StreamOptions::default() };
+    assert!(!options.is_plain());
+    options.backspace = Backspace::CtrlQuestion;
+    let bytes: Vec<_> = (0..=255).collect();
+    let mut out = Outgoing::new(&options);
+    let result = out.feed(&bytes);
+    assert_eq!(result.send, bytes);
+    assert!(result.echo.is_empty());
+    assert_eq!(Incoming::new(&options).0.feed(&bytes).display, bytes);
+    println!("stream_workers={}", usize::from(!options.is_plain()));
+    assert!(options.is_plain());
+    assert!(!StreamOptions { input: InputMode::LocalEcho, ..options.clone() }.is_plain());
+    assert!(!StreamOptions { backspace: Backspace::Delete, ..options.clone() }.is_plain());
+    assert!(!StreamOptions { newlines_out: Newlines::Lf, ..options.clone() }.is_plain());
+    assert!(!StreamOptions { newlines_in: Newlines::CrLf, ..options.clone() }.is_plain());
+    assert!(!StreamOptions { login: vec![step("a", "b")], ..options }.is_plain());
+}

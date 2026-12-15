@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-aster-proto.workspace = true
+aster-proto = { path = "../aster-proto", default-features = false, features = ["models"] }
 crossbeam-channel.workspace = true
 getrandom = "0.4"
 glob = "0.3.4"

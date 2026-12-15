@@ -271,3 +271,51 @@ fn include_budget_is_shared_across_branches() {
     assert_eq!(calls.get(), 1024);
     assert_eq!(aliases(&entries), ["end"]);
 }
+
+#[test]
+fn indexed_hosts_match_individual_resolution_in_order() {
+    let dir = Path::new("/ssh");
+    let home = Path::new("/home/u");
+    let text = "Host a a b B\n IdentityFile shared\n SetEnv X=1\nInclude one\nMatch all\n Include ignored\nHost a\n SetEnv X=2\n Port 123\nHost * !b\n User group\nHost b\n User exact\n";
+    let read = |p: &Path| {
+        if p.ends_with("one") { Some("Host a* !abc\n IdentityFile mask\nInclude two".into()) }
+        else if p.ends_with("two") { Some("Host abc Пример a\n IdentityFile second".into()) }
+        else { panic!("unexpected include") }
+    };
+    let entries = parse(text, dir, home, &read);
+    let list = super::aliases(text, dir, home, &read);
+    assert_eq!(list, ["a", "b", "B", "abc", "Пример"]);
+    assert_eq!(list, aliases(&entries));
+    assert_eq!(entries[0].identity_files, ["shared", "mask", "second"]);
+    for entry in entries {
+        assert_eq!(entry, resolve(text, dir, home, &read, &entry.alias));
+    }
+}
+
+#[test]
+fn include_reads_stop_after_the_first_excess_byte() {
+    let mut source = std::io::Cursor::new(vec![b'x'; 10000]);
+    assert!(read_include(&mut source, 31).unwrap().is_none());
+    assert_eq!(source.position(), 32);
+    assert!(read_include(&mut source, 0).unwrap().is_none());
+    assert_eq!(source.position(), 33);
+    assert_eq!(read_include(&b"abc"[..], 3).unwrap().unwrap(), b"abc");
+    let dir = crate::test_server::temp_ssh_dir();
+    std::fs::write(dir.join("config"), "Host a\nInclude huge\nInclude other\nHost b").unwrap();
+    let mut file = std::fs::File::create(dir.join("huge")).unwrap();
+    std::io::Write::write_all(&mut file, b"Host hidden\n").unwrap();
+    file.set_len(MAX_INCLUDE_BYTES as u64 + 1).unwrap();
+    drop(file);
+    std::fs::write(dir.join("other"), "Host ignored").unwrap();
+    assert_eq!(aliases_file(&dir, &dir).unwrap(), ["a", "b"]);
+}
+
+#[test]
+fn ten_thousand_aliases_keep_first_spelling_and_order() {
+    let mut text = String::new();
+    for i in 0..10_000 { text.push_str(&format!("Host node-{i} node-{i}\n User user-{i}\n")); }
+    let dir = Path::new(".");
+    let names = super::aliases(&text, dir, dir, &|_| None);
+    assert_eq!(names.len(), 10_000);
+    assert!(names.iter().enumerate().all(|(i, name)| *name == format!("node-{i}")));
+}

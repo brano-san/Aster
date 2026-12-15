@@ -64,7 +64,7 @@ pub fn resolve(spec: &str, cx: &Context) -> Destination {
 
 pub fn resolve_file(spec: &str, ssh_dir: &Path, home: &Path, default_term: &str, profile: &SshOptions) -> Destination {
     let config = std::fs::read_to_string(ssh_dir.join("config")).unwrap_or_default();
-    let read = |p: &Path| std::fs::read_to_string(p).ok();
+    let read = config::include_reader();
     let context = Context { config: &config, ssh_dir, home, read: &read, default_user: "", default_term };
     resolve_options(spec, &context, profile)
 }

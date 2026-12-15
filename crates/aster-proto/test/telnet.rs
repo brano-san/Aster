@@ -293,3 +293,13 @@ fn data_runs_match_byte_by_byte_parsing_around_every_command() {
     }
     assert_eq!(merged(connection().receive(&stream)), expected);
 }
+
+#[test]
+fn owned_escape_keeps_plain_storage_and_doubles_each_iac() {
+    let plain = vec![42; 16384];
+    let ptr = plain.as_ptr();
+    let output = Telnet::escape_owned(plain);
+    assert_eq!(output.as_ptr(), ptr);
+    assert_eq!(Telnet::escape_owned(vec![255, 0, 255]), [255, 255, 0, 255, 255]);
+    assert!(Telnet::escape_owned(Vec::new()).is_empty());
+}

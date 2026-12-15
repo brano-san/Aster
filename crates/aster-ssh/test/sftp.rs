@@ -798,6 +798,7 @@ async fn cancelled_temp_write_stays_cancelled_for_edit_owner() {
 
 #[derive(Default)]
 pub(super) struct Gates {
+    pub sorting: Option<Sender<std::thread::ThreadId>>,
     pub(super) commit: Option<(Notify, Notify)>,
     pub(super) poll: Option<(Notify, Notify)>,
     pub(super) saving: Notify,
@@ -1066,4 +1067,166 @@ fn pending_open_releases_paths_and_keeps_reply_order() {
         Reply::Failed { id: Some(id), .. } => id,
         _ => panic!(),
     }).collect::<Vec<_>>(), [9, 4, 3, 9]);
+}
+
+#[tokio::test]
+async fn copy_short_source_preserves_target() {
+    let root = temp_ssh_dir();
+    let dir = temp_ssh_dir();
+    let bytes = vec![42; 65536];
+    std::fs::write(root.join("conf"), &bytes).unwrap();
+    std::fs::write(dir.join("conf"), b"original").unwrap();
+    let mut fs = Fs::new(root.clone());
+    fs.publish_fault = Some(PublishFault::ShortSource);
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, fs));
+    let (send, receive) = crossbeam_channel::unbounded();
+    let files = Files::new(SftpSession::new(client).await.unwrap(), send);
+    let cancel = Arc::new(Notify::new());
+    let result = files.download(1, "/conf", &dir, &cancel, Collision::Overwrite).await;
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(dir.join("conf")).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    for expected in [131072, 1] {
+        let result = crate::sftp_publish::publish(&files.session, "/conf", &cancel, async |target| {
+            files.copy(2, &mut &bytes[..], target, Some(expected)).await
+        }).await;
+        assert_eq!(result.unwrap_err().risk, SaveRisk::Unchanged);
+        assert_eq!(std::fs::read(root.join("conf")).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
+    assert!(receive.try_iter().all(|reply| !matches!(reply, Reply::Progress { done, total, .. } if done == total)));
+    task.abort();
+}
+
+#[tokio::test]
+async fn compensating_size_changes_roll_back_the_tree() {
+    let root = temp_ssh_dir();
+    let dir = temp_ssh_dir();
+    std::fs::create_dir(root.join("tree")).unwrap();
+    for file in ["a", "b"] { std::fs::write(root.join("tree").join(file), [1, 2]).unwrap(); }
+    let mut fs = Fs::new(root);
+    fs.publish_fault = Some(PublishFault::ShortSource);
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, fs));
+    let session = SftpSession::new(client).await.unwrap();
+    let result = crate::sftp_tree::download(&session, "/tree", &dir, &mut |_, _| {}).await;
+    assert!(result.unwrap_err().contains("during transfer"));
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn shared_conn_rejects_second_writer() {
+    for fault in [None, Some(PublishFault::DirectoryDenied)] {
+        let root = temp_ssh_dir();
+        let local = temp_ssh_dir().join("conf");
+        std::fs::write(&local, b"new").unwrap();
+        std::fs::write(root.join("conf"), b"original").unwrap();
+        let shared = transfer_slots();
+        let open = || async {
+            let (client, server) = tokio::io::duplex(65536);
+            let mut fs = Fs::new(root.clone());
+            fs.publish_fault = fault;
+            tokio::spawn(russh_sftp::server::run(server, fs));
+            Files::with_slots(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0, shared.clone())
+        };
+        let mut first = open().await;
+        let second = open().await;
+        let (ready, paused) = crossbeam_channel::bounded(1);
+        let resume = Arc::new(Semaphore::new(0));
+        first.hold_copies(ready, resume.clone());
+        let cancel = Notify::new();
+        let writing = first.upload(1, &local, "/", &cancel, Collision::Overwrite, false);
+        tokio::pin!(writing);
+        tokio::select! {
+            result = &mut writing => panic!("{result:?}"),
+            _ = async { while paused.try_recv().is_err() { tokio::task::yield_now().await; } } => {}
+        }
+        let busy = second.upload(2, &local, "/./", &cancel, Collision::Overwrite, false).await.unwrap();
+        assert!(matches!(busy, Reply::UploadCollision { replaceable: false, .. }));
+        assert!(second.reserve_write("/other").is_some());
+        resume.add_permits(1);
+        assert!(matches!(writing.await, Ok(Reply::Uploaded { .. })));
+        assert!(second.reserve_write("/conf").is_some());
+        assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"new");
+    }
+}
+
+#[tokio::test]
+async fn changed_destination_rejects_publication() {
+    let root = temp_ssh_dir();
+    let dest = root.join("conf");
+    std::fs::write(&dest, b"original").unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    tokio::spawn(russh_sftp::server::run(server, Fs::new(root.clone())));
+    let session = SftpSession::new(client).await.unwrap();
+    let result = crate::sftp_publish::publish(&session, "/conf", &Notify::new(), async |file| {
+        file.write_all(b"new").await.unwrap();
+        std::fs::write(&dest, b"external edit").unwrap();
+        Ok(())
+    }).await;
+    assert!(result.unwrap_err().message.contains("target changed"));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"external edit");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn cancel_after_editing_queued_removes_unclaimed_copy() {
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"original").unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(root)));
+    let (send, receive) = crossbeam_channel::unbounded();
+    let files = Files::new(SftpSession::new(client).await.unwrap(), send);
+    let reads = ReadClient(files.reads.clone());
+    reads.require_edit_claims();
+    for accept in [false, true] {
+        let dir = temp_ssh_dir();
+        files.handle(Request::Edit { id: 8, remote: "/conf".into(), dir: dir.clone() });
+        let Reply::Editing { local, .. } = next_edit_reply(&receive).await else { panic!() };
+        assert!(local.exists());
+        if accept {
+            assert!(!reads.claim_edit(8, &dir));
+            assert!(reads.claim_edit(8, &local));
+            std::fs::write(&local, b"private change").unwrap();
+        }
+        files.handle(Request::Cancel { id: 8 });
+        assert!(matches!(next_edit_reply(&receive).await, Reply::Failed { id: Some(8), .. }));
+        assert!(!reads.claim_edit(8, &local));
+        if accept {
+            assert_eq!(std::fs::read(local).unwrap(), b"private change");
+        } else {
+            assert!(!local.exists() && !dir.join("8").exists());
+        }
+    }
+    drop(receive);
+    let dir = temp_ssh_dir();
+    let cancel = Arc::new(Notify::new());
+    let result = tokio::time::timeout(Duration::from_secs(3), files.edit(9, "/conf", &dir, &cancel, None)).await.unwrap();
+    assert!(result.is_err());
+    assert!(!dir.join("9").exists());
+    task.abort();
+}
+
+#[tokio::test]
+async fn two_listings_do_not_sort_on_the_ssh_worker() {
+    let root = temp_ssh_dir();
+    for i in 0..64 { std::fs::write(root.join(format!("item-{i}")), b"x").unwrap(); }
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(root)));
+    let mut files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
+    let (observed, threads) = crossbeam_channel::unbounded();
+    Arc::get_mut(&mut files.gates).unwrap().sorting = Some(observed);
+    let cancel = Arc::new(Notify::new());
+    let (a, b) = tokio::join!(files.listing(1, "/", &cancel), files.listing(2, "/", &cancel));
+    for reply in [a, b] {
+        assert!(matches!(reply, Ok(Reply::Listing { entries, .. }) if entries.len() == 64));
+    }
+    let ids = threads.try_iter().collect::<Vec<_>>();
+    let on_worker = ids.iter().filter(|id| **id == std::thread::current().id()).count();
+    println!("inline_sorts={on_worker} total={}", ids.len());
+    assert_eq!(ids.len(), 2);
+    assert_eq!(on_worker, 0);
+    task.abort();
 }

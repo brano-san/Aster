@@ -27,3 +27,18 @@ fn smoke_every_benchmark_once() {
         assert!(names.iter().any(|name| name.starts_with(group)), "{group}");
     }
 }
+
+#[test]
+fn archive_alias_runs_once() {
+    for filter in ["", "vt/", "vt/archive_feed", "vt/review_archive", "review_archive"] {
+        let cases = select(filter);
+        let count = cases.iter().filter(|b| matches!(b.name, "vt/archive_feed" | "vt/review_archive")).count();
+        println!("filter={filter:?} archive_cases={count}");
+        assert_eq!(count, 1);
+        assert!(cases.iter().any(|b| b.name == ARCHIVE));
+    }
+    let mut old = report::parse("vt/review_archive 2 1 3 0 0").unwrap();
+    assert_eq!(baseline(&old, ARCHIVE).unwrap().median, 2.0);
+    old.insert(ARCHIVE.into(), Stats { median: 1.0, ..old[ARCHIVE_ALIAS] });
+    assert_eq!(baseline(&old, ARCHIVE).unwrap().median, 1.0);
+}

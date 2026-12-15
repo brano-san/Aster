@@ -370,30 +370,58 @@ pub struct Files {
 
 struct Writing<'a> {
     paths: &'a Mutex<HashSet<String>>,
-    path: &'a str,
+    path: String,
 }
 
 impl Drop for Writing<'_> {
-    fn drop(&mut self) { self.paths.lock().unwrap_or_else(|e| e.into_inner()).remove(self.path); }
+    fn drop(&mut self) { self.paths.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.path); }
 }
 
-pub(crate) fn transfer_slots() -> Arc<Semaphore> { Arc::new(Semaphore::new(8)) }
+#[derive(Clone)]
+pub(crate) struct Transfers {
+    slots: Arc<Semaphore>,
+    writing: Arc<Mutex<HashSet<String>>>,
+}
+
+pub(crate) fn transfer_slots() -> Transfers {
+    Transfers { slots: Arc::new(Semaphore::new(8)), writing: Arc::default() }
+}
+
+fn write_key(path: &str) -> String {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|p| *p != "..") => { parts.pop(); }
+            ".." if path.starts_with('/') => {}
+            _ => parts.push(part),
+        }
+    }
+    let mut key = String::with_capacity(path.len());
+    if path.starts_with('/') { key.push('/'); }
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 { key.push('/'); }
+        key.push_str(part);
+    }
+    key
+}
 
 impl Files {
     pub fn new(session: SftpSession, replies: Sender<Reply>) -> Self {
         Self::with_slots(session, replies, transfer_slots())
     }
 
-    pub(crate) fn with_slots(session: SftpSession, replies: Sender<Reply>, slots: Arc<Semaphore>) -> Self {
+    pub(crate) fn with_slots(session: SftpSession, replies: Sender<Reply>, transfers: Transfers) -> Self {
         Self {
-            session: Arc::new(session), replies, reads: Arc::default(), running: Arc::default(), slots, writing: Arc::default(),
+            session: Arc::new(session), replies, reads: Arc::default(), running: Arc::default(), slots: transfers.slots, writing: transfers.writing,
             #[cfg(test)]
             gates: Arc::default(),
         }
     }
 
-    fn reserve_write<'a>(&'a self, path: &'a str) -> Option<Writing<'a>> {
-        if self.writing.lock().unwrap_or_else(|e| e.into_inner()).insert(path.into()) {
+    fn reserve_write(&self, path: &str) -> Option<Writing<'_>> {
+        let path = write_key(path);
+        if self.writing.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) {
             Some(Writing { paths: &self.writing, path })
         } else { None }
     }
@@ -505,22 +533,33 @@ impl Files {
         for active in running.active.values() { active.cancel.notify_one(); }
     }
 
-    async fn listing(&self, id: u64, path: &str, cancel: &Notify) -> Result<Reply, String> {
+    async fn listing(&self, id: u64, path: &str, cancel: &Arc<Notify>) -> Result<Reply, String> {
         let wanted = if path.is_empty() || path == "~" { "." } else { path };
         let path = self.session.canonicalize(wanted).await.map_err(|e| e.to_string())?;
         let directory = self.session.read_dir(path.clone()).await.map_err(|e| e.to_string())?;
-        let mut entries = Vec::new();
-        let mut bytes = 0;
-        for item in directory {
-            let name = item.file_name();
-            if !remote_component(&name) { continue; }
-            bytes += name.capacity() + std::mem::size_of::<Entry>();
-            if bytes > MAX_PATH_BYTES { return Err("SFTP directory limit exceeded".into()); }
-            entries.push(entry(name, &item.metadata()));
-        }
-        if self.reads.navigation_replaced(cancel) || cancelled(cancel) { return Err("cancelled".into()); }
-        sort(&mut entries);
-        Ok(Reply::Listing { id, path, entries })
+        let reads = self.reads.clone();
+        let request = cancel.clone();
+        #[cfg(test)]
+        let gates = self.gates.clone();
+        crate::file_work::cancellable(Some(cancel), move |stop| {
+            let stale = || reads.navigation_replaced(&request) || cancelled(stop) || cancelled(&request);
+            let mut entries = Vec::new();
+            let mut bytes = 0;
+            for (i, item) in directory.enumerate() {
+                if i % 256 == 0 && stale() { return Err("cancelled".into()); }
+                let name = item.file_name();
+                if !remote_component(&name) { continue; }
+                bytes += name.capacity() + std::mem::size_of::<Entry>();
+                if bytes > MAX_PATH_BYTES { return Err("SFTP directory limit exceeded".into()); }
+                entries.push(entry(name, &item.metadata()));
+            }
+            if stale() { return Err("cancelled".into()); }
+            #[cfg(test)]
+            if let Some(record) = &gates.sorting { record.send(std::thread::current().id()).unwrap(); }
+            sort(&mut entries);
+            if stale() { return Err("cancelled".into()); }
+            Ok(Reply::Listing { id, path, entries })
+        }).await
     }
 
     pub(crate) async fn run(&self, request: &Request, cancel: &Arc<Notify>, slot: Option<OwnedSemaphorePermit>) -> Result<Reply, String> {
@@ -620,12 +659,14 @@ impl Files {
         let mut observed = match prepared {
             Ok(stamp) => Some(stamp),
             Err(error) => {
-                let _ = tokio::fs::remove_file(&local).await;
-                if let Some(parent) = local.parent() { let _ = tokio::fs::remove_dir(parent).await; }
+                crate::sftp_edits::discard(&local).await;
                 return Err(error);
             }
         };
-        let _ = self.replies.send(Reply::Editing { id, local: local.clone() });
+        if let Err(error) = self.reads.edits.hand_over(&self.replies, id, &local, cancel).await {
+            crate::sftp_edits::discard(&local).await;
+            return Err(error);
+        }
         let mut last_error = None;
         let mut last_seen = observed;
         let mut watch = EditWatch::default();
@@ -799,7 +840,7 @@ impl Files {
     async fn copy<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(&self, id: u64, from: &mut R, to: &mut W, total: Option<u64>) -> Result<(), String> {
         let mut progress = self.progress(id);
         let mut transfer = Transfer::new(&mut progress, total);
-        transfer.copy(from, to).await.map_err(|e| e.to_string())?;
+        transfer.copy(from, to, total).await.map_err(|e| e.to_string())?;
         #[cfg(test)]
         if let Some((ready, resume)) = &self.gates.copies {
             ready.send(transfer.capacity()).unwrap();

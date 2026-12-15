@@ -46,16 +46,25 @@ impl<'a> Transfer<'a> {
         Self { progress, total, done: 0, buffer: Vec::new() }
     }
 
-    pub async fn copy(&mut self, from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+    pub async fn copy(&mut self, from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin), expected: Option<u64>) -> std::io::Result<()> {
+        let mut copied = 0u64;
         self.buffer.resize(CHUNK, 0);
         loop {
             let n = from.read(&mut self.buffer).await?;
-            if n == 0 { break; }
+            if n == 0 {
+                if expected.is_some_and(|size| copied != size) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "source file shrank during transfer"));
+                }
+                return Ok(());
+            }
+            copied += n as u64;
+            if expected.is_some_and(|size| copied > size) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "source file grew during transfer"));
+            }
             to.write_all(&self.buffer[..n]).await?;
             self.done = self.done.saturating_add(n as u64);
             self.progress.advance(self.done, self.total.map_or(0, |total| total.max(self.done)));
         }
-        Ok(())
     }
 
     #[cfg(test)]

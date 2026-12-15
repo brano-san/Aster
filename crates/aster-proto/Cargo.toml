@@ -7,13 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+default = ["stream", "models"]
+stream = ["dep:regex"]
+models = ["dep:serde"]
 update = ["dep:serde_json", "dep:base64"]
 
 [dependencies]
 base64 = { version = "0.23", optional = true }
 serde_json = { workspace = true, optional = true }
-regex.workspace = true
-serde.workspace = true
+regex = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 aster-vt.workspace = true

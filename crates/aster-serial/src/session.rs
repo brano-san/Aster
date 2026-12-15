@@ -13,6 +13,7 @@ const CHUNK: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     Data(Vec<u8>),
+    Transfer(Vec<u8>, aster_proto::transfer_write::Receipt),
     Break,
     SetBaud(u32),
     Close,
@@ -216,6 +217,23 @@ fn write_loop(port: &mut dyn Port, input: &Receiver<Input>, alive: &Receiver<()>
             }
         };
         match message {
+            Input::Transfer(bytes, receipt) => {
+                for part in bytes.chunks(if slow { 1 } else { CHUNK }) {
+                    if receipt.cancelled() { break; }
+                    if let Err(code) = write_data(port, part, alive, input, &mut deferred) {
+                        receipt.complete(Err(ErrorKind::BrokenPipe));
+                        return code;
+                    }
+                    if slow {
+                        if let Err(code) = pause(SLOW_BYTE_DELAY, alive, input, &mut deferred) { return code; }
+                    }
+                }
+                if receipt.cancelled() {
+                    receipt.complete(Err(ErrorKind::Interrupted));
+                } else {
+                    receipt.complete(Ok(()));
+                }
+            }
             Input::Data(data) if slow => {
                 for byte in data {
                     if let Err(code) = write_data(port, &[byte], alive, input, &mut deferred) { return code; }

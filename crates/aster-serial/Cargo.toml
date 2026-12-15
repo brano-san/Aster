@@ -7,6 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-aster-proto.workspace = true
+aster-proto = { path = "../aster-proto", default-features = false, features = ["models"] }
 crossbeam-channel.workspace = true
 serialport.workspace = true

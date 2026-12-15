@@ -6,6 +6,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     Data(Vec<u8>),
+    Transfer(Vec<u8>, aster_proto::transfer_write::Receipt),
     RemoteShell(aster_proto::remote_shell::Command),
     Resize(u16, u16),
     Close,
@@ -28,8 +29,9 @@ pub(crate) struct TestIo {
 pub struct Console {
     #[cfg(test)]
     pub(crate) io: std::sync::Arc<TestIo>,
-    out: Sender<Vec<u8>>,
-    input: UnboundedReceiver<Input>,
+    pub(crate) out: std::sync::Arc<Sender<Vec<u8>>>,
+    pub(crate) flow: Option<std::sync::Arc<crate::output::Flow>>,
+    pub(crate) input: Option<UnboundedReceiver<Input>>,
     pub size: (u16, u16),
     pub closed: bool,
     pub(crate) interactive: Option<Sender<SshEvent>>,
@@ -46,7 +48,7 @@ pub fn crlf(text: &str) -> String {
 
 impl Console {
     pub fn new(out: Sender<Vec<u8>>, input: UnboundedReceiver<Input>, size: (u16, u16)) -> Self {
-        Self { #[cfg(test)] io: Default::default(), out, input, size, closed: false, interactive: None, forwards: None, proxy_factory: None, reads: Default::default(), format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
+        Self { #[cfg(test)] io: Default::default(), out: std::sync::Arc::new(out), flow: None, input: Some(input), size, closed: false, interactive: None, forwards: None, proxy_factory: None, reads: Default::default(), format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
     }
 
     pub fn with_error_formatter(mut self, format_error: fn(&str) -> String) -> Self {
@@ -59,6 +61,10 @@ impl Console {
     }
 
     fn service(&self, color: u8, text: &str) {
+        Self::service_to(&self.out, self.format_error, color, text);
+    }
+
+    pub(crate) fn service_to(out: &Sender<Vec<u8>>, format_error: fn(&str) -> String, color: u8, text: &str) {
         let mut output = String::new();
         for line in text.lines() {
             use std::fmt::Write;
@@ -66,11 +72,11 @@ impl Console {
             if color == 2 {
                 output.extend(line.chars().filter(|c| !c.is_control()));
             } else {
-                output.extend((self.format_error)(line).chars().filter(|c| !c.is_control()));
+                output.extend(format_error(line).chars().filter(|c| !c.is_control()));
             }
             output.push_str("\x1b[0m\r\n");
         }
-        self.write(output.into_bytes());
+        let _ = out.send(output.into_bytes());
     }
 
     pub fn note(&self, text: &str) {
@@ -86,7 +92,7 @@ impl Console {
     }
 
     pub(crate) fn sink(&self) -> Sender<Vec<u8>> {
-        self.out.clone()
+        (*self.out).clone()
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
@@ -94,7 +100,7 @@ impl Console {
     }
 
     pub async fn next(&mut self) -> Option<Input> {
-        let input = self.input.recv().await;
+        let input = self.input.as_mut()?.recv().await;
         match &input {
             Some(Input::Resize(c, r)) => self.size = (*c, *r),
             Some(Input::Close) | None => self.closed = true,
@@ -124,7 +130,7 @@ impl Console {
                         return Some(String::from_utf8_lossy(line).into_owned());
                     }
                 }
-                Input::RemoteShell(_) | Input::Resize(..) | Input::Sftp(_) | Input::Interactive(_) | Input::HostKey(_) | Input::Forward(_) => {}
+                Input::Transfer(..) | Input::RemoteShell(_) | Input::Resize(..) | Input::Sftp(_) | Input::Interactive(_) | Input::HostKey(_) | Input::Forward(_) => {}
                 Input::Close => return None,
             }
         }
@@ -182,14 +188,6 @@ impl Console {
 
     pub(crate) fn forward_status(&self, statuses: Vec<aster_proto::ssh_forward::ForwardStatus>) {
         if let Some(tx) = &self.forwards { let _ = tx.send(SshEvent::Forwards(statuses)); }
-    }
-
-    pub(crate) async fn wait_for_close(&mut self) {
-        while !self.closed {
-            if matches!(self.next().await, Some(Input::Data(bytes)) if bytes.contains(&3)) {
-                self.closed = true;
-            }
-        }
     }
 }
 

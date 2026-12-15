@@ -58,3 +58,35 @@ fn ascii_printable_boundaries() {
         .format(&[0x1f, 0x20, 0x7e, 0x7f])
         .ends_with("|. ~.|\r\n"));
 }
+
+#[test]
+fn packet_format_matches_reference_across_widths_and_wrap() {
+    use std::fmt::Write;
+    let data: Vec<_> = (0..=255).collect();
+    for start in [0, u32::MAX as usize - 15, usize::MAX - 7] {
+        let mut dump = HexDump { offset: start };
+        let mut offset = start;
+        for len in (0..=33).chain([255, 256]) {
+            let mut expected = String::new();
+            for chunk in data[..len].chunks(16) {
+                write!(expected, "{offset:08x}  ").unwrap();
+                for i in 0..16 {
+                    if i != 0 { expected.push(' '); }
+                    if i == 8 { expected.push(' '); }
+                    if let Some(byte) = chunk.get(i) { write!(expected, "{byte:02x}").unwrap(); }
+                    else { expected.push_str("  "); }
+                }
+                expected.push_str("  |");
+                for &byte in chunk {
+                    expected.push(if (32..=126).contains(&byte) { char::from(byte) } else { '.' });
+                }
+                expected.push_str("|\r\n");
+                offset = offset.wrapping_add(chunk.len());
+            }
+            let result = dump.format(&data[..len]);
+            assert_eq!(result, expected);
+            assert_eq!(result.capacity(), result.len());
+            assert_eq!(dump.offset, offset);
+        }
+    }
+}

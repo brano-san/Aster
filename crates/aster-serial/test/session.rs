@@ -536,3 +536,18 @@ fn deferred_bytes_are_packed_between_controls() {
     assert_eq!(pending, [Input::Break, Input::Data(vec![1]), Input::SetBaud(9600), Input::Data(vec![2])]);
     assert!(bytes < 105000);
 }
+
+#[test]
+fn transfer_receipt_follows_port_write_and_reports_failure() {
+    let device = Device::default();
+    let connection = start(device.port());
+    let transfer = aster_proto::transfer_write::Transfer::new(1);
+    let (first, done) = transfer.block();
+    connection.input.send(Input::Transfer(vec![5; CHUNK + 1], first)).unwrap();
+    done.recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(device.lock().from_host.len(), CHUNK + 1);
+    let (next, failed) = transfer.block();
+    device.update(|s| s.write_failure = true);
+    connection.input.send(Input::Transfer(vec![1], next)).unwrap();
+    assert_eq!(failed.recv_timeout(WAIT).unwrap(), Err(ErrorKind::BrokenPipe));
+}

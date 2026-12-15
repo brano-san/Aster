@@ -122,17 +122,20 @@ fn cancelling_a_recalled_command_releases_an_erased_large_draft() {
 fn history_evicts_whole_commands_by_capacity_and_keeps_a_large_latest_entry() {
     let mut editor = Editor::new(false);
     for i in 0..24 {
-        editor.line = Arc::new(String::with_capacity(2 * 1024 * 1024));
-        editor.feed(format!("cmd{i}\r").as_bytes());
+        let mut line = format!("cmd{i}");
+        line.push_str(&"x".repeat(2 * 1024 * 1024 - line.len()));
+        line.shrink_to_fit();
+        editor.line = Arc::new(line);
+        editor.feed_echo(b"\r");
     }
-    let bytes = editor.history.iter().map(|s| s.capacity()).sum::<usize>();
-    println!("history_bytes={bytes} entries={}", editor.history.len());
-    assert_eq!(bytes, 16 * 1024 * 1024);
-    assert_eq!(editor.history.front().unwrap().as_str(), "cmd16");
-    editor.line = Arc::new(String::with_capacity(20 * 1024 * 1024));
-    editor.feed(b"latest\r");
+    assert_eq!(editor.history_bytes, HISTORY_CAPACITY);
+    assert_eq!(editor.history.len(), 8);
+    assert!(editor.history.front().unwrap().starts_with("cmd16"));
+    let size = 20 * 1024 * 1024;
+    editor.line = Arc::new("x".repeat(size));
+    editor.feed_echo(b"\r");
     assert_eq!(editor.history.len(), 1);
-    assert_eq!(editor.feed(b"\x1b[A\r").send, b"latest\r");
+    assert_eq!(editor.feed_echo(b"\x1b[A\r").0.len(), size + 1);
     editor.feed(b"small\r");
     assert_eq!(editor.history.len(), 1);
     assert_eq!(editor.history.front().unwrap().as_str(), "small");
@@ -183,4 +186,23 @@ fn ignored_controls_keep_long_paste_echo_linear() {
             assert_eq!(result.send, [vec![b'a'; len], vec![b'\r']].concat());
         }
     }
+}
+
+#[test]
+fn history_after_erased_paste() {
+    let mut editor = Editor::new(false);
+    editor.feed(b"alpha\rbeta\r");
+    editor.line = Arc::new("x".repeat(20 * 1024 * 1024));
+    editor.cursor = editor.line.len();
+    let (sent, echo) = editor.feed_echo(b"\x15ok\r");
+    assert_eq!(sent, b"ok\r");
+    let latest = editor.history.back().unwrap().capacity();
+    println!("latest_capacity={latest} history_entries={}", editor.history.len());
+    assert_eq!(latest, 2);
+    assert_eq!(editor.history_bytes, editor.history.iter().map(|line| line.capacity()).sum::<usize>());
+    for expected in ["ok", "beta", "alpha"] {
+        editor.feed(b"\x1b[A");
+        assert_eq!(editor.line.as_str(), expected);
+    }
+    assert!(echo.segments().any(|segment| segment == b"ok"));
 }

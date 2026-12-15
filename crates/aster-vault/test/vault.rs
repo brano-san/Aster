@@ -143,3 +143,24 @@ fn wipes_buffers_and_replaces_the_previous_value() {
     vault.set("ssh:password", "root@example.com", "changed");
     assert_eq!(vault.secrets[0].value, "changed");
 }
+
+#[test]
+fn random_failure_preserves_previous_vault_and_config() {
+    use crate::config::ConfigCipher;
+    let vault = sample();
+    let sealed = vault.seal("master");
+    let cipher = ConfigCipher::new("master");
+    let config = cipher.encrypt("old");
+    for skip in [0, 1] {
+        FAIL_RANDOM.set(Some(skip));
+        assert!(vault.try_seal("master").is_err());
+    }
+    FAIL_RANDOM.set(Some(0));
+    assert!(ConfigCipher::try_new("master").is_err());
+    FAIL_RANDOM.set(Some(0));
+    assert!(cipher.try_encrypt("next").is_err());
+    assert_eq!(Vault::open(&sealed, "master").unwrap(), vault);
+    assert_eq!(cipher.decrypt(&config).unwrap(), "old");
+    assert_eq!(cipher.decrypt(&cipher.try_encrypt("next").unwrap()).unwrap(), "next");
+    assert_eq!(Vault::open(&vault.try_seal("master").unwrap(), "master").unwrap(), vault);
+}

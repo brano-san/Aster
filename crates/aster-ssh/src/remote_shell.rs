@@ -47,18 +47,33 @@ fn edit(original: &str, block: Option<&str>) -> Result<(String, String, String),
     let mut added = block.unwrap_or_default().to_owned();
     if !added.is_empty() && range.start > 0 && !original[..range.start].ends_with('\n') { added.insert(0, '\n'); }
     if original.contains("\r\n") { added = added.replace('\n', "\r\n"); }
+    if original.len() - range.len() + added.len() > LIMIT { return Err(Error::Limit); }
     let mut after = original.to_owned();
     after.replace_range(range, &added);
     Ok((after, removed, added))
 }
 
-pub(super) async fn execute(conn: &Conn, command: &str, input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+struct ActiveChannel(Option<russh::ChannelWriteHalf<russh::client::Msg>>);
+
+impl Drop for ActiveChannel {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0.take() {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(2), writer.close()).await;
+            });
+        }
+    }
+}
+
+pub(super) async fn execute(conn: &Conn, command: &str, input: &[&[u8]], limit: usize) -> Result<Vec<u8>, Error> {
     let exchange = async {
         let channel = conn.open_session().await.map_err(|e| Error::Detail(e.to_string()))?;
-        let (mut rx, tx) = channel.split();
+        let (mut rx, writer) = channel.split();
+        let mut active = ActiveChannel(Some(writer));
+        let tx = active.0.as_ref().unwrap();
         tx.exec(true, command).await.map_err(|e| Error::Detail(e.to_string()))?;
         let send = async {
-            for block in input.chunks(32 * 1024) { tx.data_bytes(block.to_vec()).await.map_err(|e| Error::Detail(e.to_string()))?; }
+            for block in input.iter().flat_map(|part| part.chunks(32 * 1024)) { tx.data_bytes(block.to_vec()).await.map_err(|e| Error::Detail(e.to_string()))?; }
             tx.eof().await.map_err(|e| Error::Detail(e.to_string()))
         };
         let receive = async {
@@ -82,6 +97,7 @@ pub(super) async fn execute(conn: &Conn, command: &str, input: &[u8], limit: usi
             }
         };
         let ((), output) = tokio::try_join!(send, receive)?;
+        active.0.take();
         Ok(output)
     };
     tokio::time::timeout(Duration::from_secs(30), exchange).await.map_err(|_| Error::Timeout)?
@@ -91,7 +107,8 @@ async fn preview(conn: &Conn, install: bool) -> Result<(Option<Plan>, Report), E
     let shell = execute(conn, "echo $SHELL", &[], 1024).await?;
     let (file, block) = hook(std::str::from_utf8(&shell).map_err(|_| Error::Encoding)?)?;
     let read = format!(r#"sh -c 'cd "$HOME" || exit 1; f={file}; if test -f "$f"; then printf 1 && cat "$f"; elif test -e "$f" || test -L "$f"; then exit 1; else printf 0; fi'"#);
-    let bytes = execute(conn, &read, &[], LIMIT + 1).await?;
+    let allowance = if install { 0 } else { 64 * 1024 };
+    let bytes = execute(conn, &read, &[], LIMIT + allowance + 1).await?;
     let before = match bytes.split_first() {
         Some((b'0', [])) => None,
         Some((b'1', tail)) => Some(std::str::from_utf8(tail).map_err(|_| Error::Encoding)?.to_owned()),
@@ -104,6 +121,9 @@ async fn preview(conn: &Conn, install: bool) -> Result<(Option<Plan>, Report), E
 }
 
 fn update_script(file: &str, exists: bool, len: usize, size: usize) -> String {
+    let total = len + size;
+    let block = len.max(1);
+    let count = usize::from(len != 0);
     let dir = file.rsplit_once('/').map_or(".", |(dir, _)| dir);
     format!(r#"sh -c 'set -eu
 cd "$HOME"
@@ -121,10 +141,15 @@ done
 d=$(cd -P "$(dirname "$f")" && pwd -P)
 f=$d/$(basename "$f")
 w=$(mktemp -d "$d/.aster-hook.XXXXXXXX")
-trap "rm -f -- \"\$w/before\" \"\$w/next\"; rmdir -- \"\$w\"" EXIT
-dd bs=1 count={len} 2>/dev/null > "$w/before"
+trap "rm -f -- \"\$w/input\" \"\$w/before\" \"\$w/next\"; rmdir -- \"\$w\"" EXIT
+cat > "$w/input"
+test "$(wc -c < "$w/input")" -eq {total} || exit 1
+exec 3< "$w/input"
+dd bs={block} count={count} 2>/dev/null <&3 > "$w/before"
+test "$(wc -c < "$w/before")" -eq {len} || exit 1
 if {exists}; then cp -p "$f" "$w/next"; fi
-cat > "$w/next"
+cat <&3 > "$w/next"
+exec 3<&-
 test "$(wc -c < "$w/next")" -eq {size} || exit 1
 if {exists}; then cmp -s "$w/before" "$f" || exit 3; mv -f "$w/next" "$f"
 else ln "$w/next" "$f"; fi'"#)
@@ -136,8 +161,7 @@ async fn apply(conn: &Conn, plan: Plan) -> Result<Report, Error> {
     let before = plan.before.unwrap_or_default();
     let len = before.len();
     let size = plan.after.len();
-    let mut input = before.into_bytes();
-    input.extend_from_slice(plan.after.as_bytes());
+    let input = [before.as_bytes(), plan.after.as_bytes()];
     let script = update_script(file, exists, len, size);
     execute(conn, &script, &input, 4096).await.map_err(|error| match error {
         Error::Exit(3,_) => Error::StartupChanged,
@@ -146,17 +170,42 @@ async fn apply(conn: &Conn, plan: Plan) -> Result<Report, Error> {
     Ok(Report::Applied)
 }
 
-pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent>) -> mpsc::Sender<Command> {
+pub(super) struct Worker {
+    _owner: tokio::sync::oneshot::Sender<()>,
+    commands: mpsc::Sender<Command>,
+}
+
+impl Worker {
+    pub fn try_send(&self, command: Command) -> Result<(), mpsc::error::TrySendError<Command>> {
+        self.commands.try_send(command)
+    }
+}
+
+pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent>) -> Worker {
+    let (owner, mut closed) = tokio::sync::oneshot::channel();
     let (send, mut receive) = mpsc::channel(4);
     tokio::spawn(async move {
         let mut pending: Option<Plan> = None;
-        while let Some(command) = receive.recv().await {
+        loop {
+            let command = tokio::select! {
+                biased;
+                _ = &mut closed => break,
+                command = receive.recv() => match command { Some(command) => command, None => break },
+            };
             let result = match command {
                 Command::Preview { install } => {
                     pending = None;
-                    preview(&conn, install).await.map(|(plan, report)| { pending = plan; report })
+                    tokio::select! {
+                        biased;
+                        _ = &mut closed => break,
+                        result = preview(&conn, install) => result.map(|(plan, report)| { pending = plan; report }),
+                    }
                 }
-                Command::SessionInfo => execute(&conn, SESSION_INFO, &[], 65536).await.map(|out| Report::SessionInfo(String::from_utf8_lossy(&out).into_owned())),
+                Command::SessionInfo => tokio::select! {
+                    biased;
+                    _ = &mut closed => break,
+                    result = execute(&conn, SESSION_INFO, &[], 65536) => result.map(|out| Report::SessionInfo(String::from_utf8_lossy(&out).into_owned())),
+                },
                 Command::Apply(token) => match pending.take().filter(|p| p.token == token) {
                     Some(plan) => apply(&conn, plan).await,
                     None => Err(Error::Expired),
@@ -165,7 +214,7 @@ pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent
             if events.send(SshEvent::RemoteShell(result.unwrap_or_else(Report::Error))).is_err() { break; }
         }
     });
-    send
+    Worker { _owner: owner, commands: send }
 }
 
 #[cfg(test)]

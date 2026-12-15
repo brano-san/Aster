@@ -10,13 +10,13 @@ async fn tree_copy_buffer_is_reused_and_reports_actual_totals() {
     for size in (0..10000).map(|i| if i == 9999 { 3 } else { 1024 }) {
         let data = [42; 1024];
         let mut received = Vec::new();
-        transfer.copy(&mut &data[..size], &mut received).await.unwrap();
+        transfer.copy(&mut &data[..size], &mut received, Some(size as u64)).await.unwrap();
         assert_eq!(received, &data[..size]);
         let buffer = transfer.buffer.as_ptr();
         assert_eq!(*first.get_or_insert(buffer), buffer);
         assert_eq!(transfer.buffer.capacity(), CHUNK);
     }
-    transfer.copy(&mut &b""[..], &mut Vec::new()).await.unwrap();
+    transfer.copy(&mut &b""[..], &mut Vec::new(), Some(0)).await.unwrap();
     let done = transfer.done;
     transfer.finish();
     assert_eq!(done, 9999 * 1024 + 3);
@@ -43,7 +43,7 @@ async fn empty_tree_and_unknown_length_finish_with_actual_size() {
         let (send, receive) = crossbeam_channel::unbounded();
         let mut reporter = Reporter::new(send, 9);
         let mut transfer = Transfer::new(&mut reporter, None);
-        if size > 0 { transfer.copy(&mut &b"content"[..], &mut tokio::io::sink()).await.unwrap(); }
+        if size > 0 { transfer.copy(&mut &b"content"[..], &mut tokio::io::sink(), None).await.unwrap(); }
         transfer.finish();
         assert_eq!(receive.try_iter().last(), Some(Reply::Progress { id: 9, done: size, total: size }));
     }
@@ -55,7 +55,7 @@ async fn progress_closures_receive_actual_totals_at_eof() {
         let events = std::sync::Mutex::new(Vec::new());
         let mut callback = |done, total| events.lock().unwrap().push((done, total));
         let mut transfer = Transfer::new(&mut callback, total);
-        transfer.copy(&mut &b"content"[..size], &mut tokio::io::sink()).await.unwrap();
+        transfer.copy(&mut &b"content"[..size], &mut tokio::io::sink(), None).await.unwrap();
         assert_eq!(events.lock().unwrap().last().copied(), (size > 0).then_some((7, total.unwrap_or_default())));
         transfer.finish();
         assert_eq!(events.lock().unwrap().last().copied(), Some((size as u64, size as u64)));
