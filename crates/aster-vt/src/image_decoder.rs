@@ -9,6 +9,10 @@ type Work = Box<dyn FnOnce() + Send>;
 struct State {
     running: bool,
     queue: VecDeque<Work>,
+    #[cfg(test)]
+    idle: Option<mpsc::Sender<bool>>,
+    #[cfg(test)]
+    expire: bool,
 }
 
 #[derive(Default, Clone)]
@@ -25,6 +29,15 @@ impl<T> Request<T> {
         self.cancel.store(true, Ordering::Release);
         result
     }
+}
+
+fn wait_for_work<'a>(ready: &Condvar, state: std::sync::MutexGuard<'a,State>) -> std::sync::MutexGuard<'a,State> {
+    #[cfg(test)]
+    if let Some(idle) = &state.idle {
+        let _ = idle.send(true);
+        return ready.wait_while(state,|s| s.queue.is_empty() && !s.expire).unwrap();
+    }
+    ready.wait_timeout_while(state,Duration::from_millis(250),|s| s.queue.is_empty()).unwrap().0
 }
 
 impl Decoder {
@@ -50,10 +63,15 @@ impl Decoder {
                     let (lock,ready) = &*shared.0;
                     let state = lock.lock().unwrap();
                     let mut state = if state.queue.is_empty() && Arc::strong_count(&shared.0) > 1 {
-                        ready.wait_timeout_while(state,Duration::from_millis(250),|s| s.queue.is_empty()).unwrap().0
+                        wait_for_work(ready,state)
                     } else { state };
                     if let Some(work) = state.queue.pop_front() { next = work; }
-                    else { state.running = false; break; }
+                    else {
+                        state.running = false;
+                        #[cfg(test)]
+                        if let Some(idle) = &state.idle { let _ = idle.send(false); }
+                        break;
+                    }
                 }
             }).is_err() { state.running = false; }
         }

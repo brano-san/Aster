@@ -6,6 +6,9 @@ use crate::search_index::LineMatcher;
 use crate::{Cell,Column,Flags,Point};
 use alacritty_terminal::grid::Row;
 
+#[cfg(test)]
+std::thread_local!(pub(crate) static PEAK_MAP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 #[derive(Default)]
 pub(crate) struct Wrapped {
     text: String,
@@ -25,17 +28,40 @@ impl Wrapped {
             if line == i64::from(b.line.0) { range.end = (b.column.0+1).min(cols); }
         }
         if self.text.is_empty() && !self.leading { self.start = (line,range.start); }
-        for col in range {
+        self.extend(cols,range.map(|col| {
             let cell = &row[Column(col)];
-            if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) { self.leading = true; continue; }
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) { continue; }
-            self.text.push(cell.c);
-            let wide = cell.flags.contains(Flags::WIDE_CHAR) && col+1 < cols;
-            self.widths.push(1 + u8::from(wide) + u8::from(std::mem::take(&mut self.leading)));
-        }
+            (col,cell.c,cell.flags)
+        }));
     }
 
-    pub fn finish(&mut self, cols: usize, matcher: &LineMatcher, cancelled: &AtomicBool, mut hit: impl FnMut(Span)) {
+    pub fn isolated(&mut self, line: i64, cells: &[(char,Flags)]) {
+        self.text.clear();
+        self.widths.clear();
+        self.start = (line,0);
+        self.leading = false;
+        self.text.reserve(cells.len());
+        self.widths.reserve(cells.len());
+        self.extend(cells.len(),cells.iter().enumerate().map(|(i,&(c,flags))| (i,c,flags)));
+    }
+
+    fn extend(&mut self, cols: usize, cells: impl Iterator<Item=(usize,char,Flags)>) {
+        for (col,c,flags) in cells {
+            if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) { self.leading = true; continue; }
+            if flags.contains(Flags::WIDE_CHAR_SPACER) { continue; }
+            self.text.push(c);
+            let wide = flags.contains(Flags::WIDE_CHAR) && col+1 < cols;
+            self.widths.push(1 + u8::from(wide) + u8::from(std::mem::take(&mut self.leading)));
+        }
+        #[cfg(test)]
+        PEAK_MAP.set(PEAK_MAP.get().max(self.text.capacity()+self.widths.capacity()));
+    }
+
+    pub fn finish(&mut self, cols: usize, matcher: &LineMatcher, cancelled: &AtomicBool, hit: impl FnMut(Span)) {
+        self.matches(cols,matcher,cancelled,hit);
+        *self = Self::default();
+    }
+
+    pub fn matches(&self, cols: usize, matcher: &LineMatcher, cancelled: &AtomicBool, mut hit: impl FnMut(Span)) {
         let mut cells = self.text.char_indices().zip(&self.widths);
         let mut pos = self.start.1;
         let mut remaining = 4096;
@@ -56,7 +82,6 @@ impl Wrapped {
                 }
             }
         });
-        *self = Self::default();
     }
 }
 

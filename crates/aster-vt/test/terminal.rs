@@ -1481,3 +1481,20 @@ fn shared_combining_extras_detach_for_second_mark_and_skip_link_metadata() {
         assert!(t.buffer_text().contains("e\u{301}a\u{301}\u{300}"));
     }
 }
+
+#[test]
+fn styled_burst_matches_eight_independent_parser_chunks() {
+    let line = b"\x1b[1;34msrc/worker.rs\x1b[0m:42:9 \x1b[1;33mwarning\x1b[0m: unused \x1b[32mvalue\x1b[0m\r\n";
+    let mut bytes = line.repeat(65536 / line.len());
+    bytes.resize(65536,b' ');
+    let make = || crate::Terminal::new(crate::Size::new(120,40),Default::default(),std::sync::Arc::new(|_| {}));
+    let mut whole = make();
+    let mut split = make();
+    whole.feed_session_output(&bytes);
+    for chunk in bytes.chunks(8192) { split.feed_session_output(chunk); }
+    assert_eq!(whole.term.grid().cursor.point,split.term.grid().cursor.point);
+    assert_eq!(whole.history(),split.history());
+    for line in -(whole.history() as i32)..40 {
+        assert_eq!(whole.term.grid()[crate::Line(line)][..],split.term.grid()[crate::Line(line)][..]);
+    }
+}

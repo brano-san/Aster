@@ -37,6 +37,7 @@ pub(crate) struct Monitor {
     screen: u64,
     pub dirty: bool,
     pub deferred: bool,
+    pub coalesce: bool,
     scratch: String,
 }
 
@@ -46,7 +47,12 @@ pub(crate) fn logical_line(term: &Term<Listener>, at: i32) -> (i32, String) {
     (first,text)
 }
 
+#[cfg(test)]
+std::thread_local!(static COLLECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 fn collect_line(term: &Term<Listener>, at: i32, text: &mut String) -> i32 {
+    #[cfg(test)]
+    COLLECTIONS.set(COLLECTIONS.get()+1);
     text.clear();
     let grid = term.grid();
     let last = term.last_column();
@@ -73,6 +79,13 @@ fn collect_line(term: &Term<Listener>, at: i32, text: &mut String) -> i32 {
     first
 }
 
+pub(crate) fn announce(queue: &mut VecDeque<char>, line: &str) {
+    let text = line.trim_end();
+    if text.is_empty() || queue.len() >= 500 { return; }
+    if !queue.is_empty() { queue.push_back('\n'); }
+    queue.extend(text.chars().take(500-queue.len()));
+}
+
 impl Monitor {
     pub(crate) fn screen_changed(&mut self) {
         self.screen = self.screen.wrapping_add(1);
@@ -81,12 +94,14 @@ impl Monitor {
         self.deferred = false;
     }
 
-    pub(crate) fn observe(&mut self, term: &Term<Listener>, marks: &mut Marks, protected: Option<&crate::protected_output::ProtectedOutput>, end: bool) {
-        if let Some(matcher) = self.matcher.as_ref().filter(|_| self.dirty) {
+    pub(crate) fn observe(&mut self, term: &Term<Listener>, marks: &mut Marks, protected: Option<&crate::protected_output::ProtectedOutput>, end: bool, queue: Option<&mut VecDeque<char>>) {
+        let matcher = self.matcher.as_ref().filter(|_| self.dirty);
+        if matcher.is_some() || queue.is_some() {
             let row = collect_line(term,term.grid().cursor.point.line.0,&mut self.scratch);
             let line = self.scratch.as_str();
             let line = protected.map_or(std::borrow::Cow::Borrowed(line),|p| p.clean_line(line));
-            let hits = if line.is_empty() { Vec::new() } else { matcher(&line) };
+            if let Some(queue) = queue { announce(queue,&line); }
+            let hits = matcher.filter(|_| !line.is_empty()).map_or_else(Vec::new,|f| f(&line));
             let mut shared: Option<Arc<str>> = None;
             let mut text = || shared.get_or_insert_with(|| Arc::from(line.as_ref())).clone();
             let mut active = BTreeMap::new();
@@ -128,9 +143,15 @@ impl Terminal {
     pub fn watch_lines(&mut self, matcher: Option<Matcher>) {
         if self.matched_lines.is_none() && matcher.is_none() { return; }
         let monitor = self.matched_lines.get_or_insert_with(Default::default);
+        monitor.coalesce = false;
         monitor.matcher = matcher;
         monitor.last.clear();
         monitor.pending.clear();
+    }
+
+    pub fn watch_appended_lines(&mut self, matcher: Matcher) {
+        self.watch_lines(Some(matcher));
+        self.matched_lines.as_mut().unwrap().coalesce = true;
     }
 
     pub fn collected_lines(&self) -> impl DoubleEndedIterator<Item = &MatchedLine> {

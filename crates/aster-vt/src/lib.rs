@@ -22,6 +22,7 @@ mod command_marks;
 pub mod buffer_text;
 pub mod buffer_snapshot;
 pub mod protected_output;
+mod protected_cells;
 pub mod fixture;
 mod osc;
 mod program_notifications;
@@ -45,7 +46,7 @@ pub use alacritty_terminal::sync::FairMutex;
 pub use alacritty_terminal::term::cell::{Cell, Flags};
 pub use alacritty_terminal::term::TermMode;
 pub use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
-pub use command_marks::{CommandBlock, CommandSummary, CommandTiming, CompletedCommand, StickyCommand};
+pub use command_marks::{CommandBlock, CommandSummary, CommandTiming, CompletedCommand, SavedTail, StickyCommand};
 pub use osc::{ProgramState, Progress, ProgressState};
 pub use palette::{luminance, Palette};
 pub use search::{SearchOverview, SearchStatus, VisibleMatch};
@@ -208,6 +209,7 @@ pub struct Terminal {
     image_decode: graphics::DecodeMode,
     pub multiplexer_integration: bool,
     matched_lines: Option<Box<matched_lines::Monitor>>,
+    grid_mask: protected_cells::GridMask,
     protected_output: Option<Box<protected_output::ProtectedOutput>>,
 }
 
@@ -234,7 +236,7 @@ impl Terminal {
         let size = Size::new(size.cols, size.rows);
         let cell = Arc::new(AtomicU32::new(0));
         let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default(), colors: Arc::default() };
-        Self { history_coordinates: (0, 0), term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, protected_output: None }
+        Self { history_coordinates: (0, 0), term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), deferred_marks: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, grid_mask: Default::default(), protected_output: None }
     }
 
     fn copy_input_policy(&self, fresh: &mut Self) {
@@ -558,6 +560,7 @@ impl Terminal {
     pub fn private_input(&self) -> bool { self.protected_output.as_ref().is_some_and(|p| p.awaiting_echo()) }
 
     pub fn protect_input(&mut self, bytes: &[u8]) {
+        self.grid_mask.reset();
         self.protected_output.get_or_insert_with(Default::default).begin_echo(bytes);
     }
 
@@ -573,8 +576,10 @@ impl Terminal {
         self.search_candidates = None;
         self.new_output = self.display_offset() > 0 && (self.new_output || !bytes.is_empty() && !saved);
         if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(clock()); }
+        let mut masks = Vec::new();
+        let old = self.protected_output.as_ref().map_or(0,|p| p.pending_len());
         let diagnostic = match &mut self.protected_output {
-            Some(filter) => filter.filter_chunk(bytes),
+            Some(filter) => filter.filter_inner(bytes,std::time::Instant::now(),Some(&mut masks)),
             None => std::borrow::Cow::Borrowed(bytes),
         };
         if !saved && self.output_observer.as_mut().is_some_and(|observer| observer(&diagnostic)) { self.output_observer = None; }
@@ -583,15 +588,9 @@ impl Terminal {
         if let Some(search) = &mut self.search { search.dirty = true; }
         let output_seq = self.output_seq.wrapping_add(1);
         self.marks.begin_input_chunk();
-        let withheld = self.protected_output.as_ref().map_or(0, |p| p.withheld);
-        if withheld > 0 {
-            let inspection = self.inspection.take();
-            self.parse_output(&bytes[..withheld], saved, output_seq, true);
-            self.inspection = inspection;
-        }
-        if withheld < bytes.len() { self.parse_output(&bytes[withheld..], saved, output_seq, false); }
+        self.parse_filtered(bytes,saved,output_seq,old,masks);
         if let Some(monitor) = &mut self.matched_lines {
-            monitor.observe(&self.term,&mut self.marks,self.protected_output.as_deref(),false);
+            monitor.observe(&self.term,&mut self.marks,self.protected_output.as_deref(),false,None);
         }
         self.marks.extend_input(&self.term);
         self.output_seq = output_seq;
@@ -619,7 +618,7 @@ impl Terminal {
             graphics_stream::Part::Start(kind,data,reserved) => {
                 if let Some((_,partial)) = &mut self.graphics.partial {
                     if kind == graphics_stream::Kind::Apc { *data = std::mem::take(partial); }
-                    else { *reserved = partial.capacity(); }
+                    else { partial.shrink_to_fit(); *reserved = partial.capacity(); }
                 }
             }
             graphics_stream::Part::CancelApc => self.graphics.partial = None,
@@ -647,7 +646,7 @@ impl Terminal {
         let notify = !self.listener.replaying.load(Ordering::Relaxed);
         let mut handler = command_handler::HandlerWithMarks {
             clusters: &mut self.clusters, progress: &mut self.progress, detect_progress: self.detect_progress && notify && !saved && !private,
-            private, search: self.search.as_mut(), term: &mut self.term, graphics: &mut self.graphics, archive: &mut self.archive, scrollback: self.options.scrollback, rewind: &mut self.rewind, marks: &mut self.marks, region: &mut self.scroll_region,
+            grid_mask: &mut self.grid_mask, private, search: self.search.as_mut(), term: &mut self.term, graphics: &mut self.graphics, archive: &mut self.archive, scrollback: self.options.scrollback, rewind: &mut self.rewind, marks: &mut self.marks, region: &mut self.scroll_region,
             history_coordinates: &mut self.history_coordinates, deferred: &mut self.deferred_marks, listener: &self.listener, output_seq, announcements: self.announcements.as_mut().filter(|_| notify), keyboard: &mut self.keyboard, inspection: self.inspection.as_deref_mut(), matched: self.matched_lines.as_deref_mut().filter(|_| notify), protected: self.protected_output.as_deref(),
         };
         let parser = &mut self.parser;
@@ -735,7 +734,9 @@ impl Terminal {
         parser.advance(&mut handler, &bytes[consumed..]);
         if (bytes.is_empty() || private) && parser.sync_bytes_count() != 0 { parser.stop_sync(&mut handler); }
         handler.progress.finish_chunk(handler.term);
-        if let Some(monitor) = handler.matched { monitor.deferred = monitor.dirty; }
+        if handler.matched.as_ref().is_some_and(|m| m.coalesce) {
+            if let Some(monitor) = handler.matched { monitor.deferred = monitor.dirty; }
+        } else { handler.observe_line(false); }
 
     }
 

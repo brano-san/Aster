@@ -361,7 +361,7 @@ fn total_detached_rows_are_masked_in_order_before_and_after_publication() {
     t.archive.append("after\n");
     let before = t.archive_snapshot();
     let mut next = t.next_session(Default::default(),Arc::new(|_| {}),None);
-    Store::drain(&Arc::downgrade(&store));
+    Store::drain(&store);
     assert_eq!(store.lock().unwrap().queued,0);
     for snapshot in [before,next.archive_snapshot()] {
         let mut out = String::new();
@@ -429,7 +429,7 @@ fn total_seek_handles_continuations_raw_tail_and_mid_read_cancel() {
         assert!(skip.read(&mut [0;2]).is_err());
     };
     read(a.store.lock().unwrap().snapshot());
-    Store::drain(&Arc::downgrade(&a.store));
+    Store::drain(&a.store);
     read(a.store.lock().unwrap().snapshot());
 }
 
@@ -454,7 +454,7 @@ fn snapshot_releases_detached_rows_after_compression() {
     let mut prefix = [0;7];
     first.read_exact(&mut prefix).unwrap();
     assert_eq!(&prefix,b"needle\n");
-    Store::drain(&Arc::downgrade(&store));
+    Store::drain(&store);
     assert_eq!(bytes(),0);
     t.clear_history();
     let mut rest = String::new();
@@ -482,4 +482,115 @@ fn no_eviction_defers_pending_work_until_batch_end() {
     let mut actual = Vec::new();
     after.reader_from_line(17).read_to_end(&mut actual).unwrap();
     assert_eq!(actual,expected);
+}
+
+fn queued_history() -> Terminal {
+    let mut t = Terminal::new(Size::new(120,2),Options { scrollback:2500,..Default::default() },Arc::new(|_| {}));
+    t.archive_limit(8);
+    t.feed(&b"data\r\n".repeat(2501));
+    t
+}
+
+#[test]
+fn snapshot_survives_owner_change_before_drain_upgrade() {
+    let shared = Arc::new(crate::FairMutex::new(queued_history()));
+    let other = shared.clone();
+    let (send,recv) = std::sync::mpsc::channel();
+    BEFORE_DRAIN.set(Some(Box::new(move || {
+        let mut t = other.lock();
+        t.set_options(Options {scrollback:0,..Default::default()});
+        send.send(t.archive_snapshot()).unwrap();
+        t.clear_history();
+    })));
+    Terminal::with_archive_batch(&shared,|t| t.archive.append(&"x".repeat(BLOCK)));
+    let snapshot = recv.recv().unwrap();
+    let pages = snapshot.blocks.iter().filter_map(|b| b.page.as_ref()).collect::<Vec<_>>();
+    assert!(pages.len()>2);
+    assert!(pages.iter().all(|p| matches!(*p.lock().unwrap(),PageState::Packed(_))));
+    let mut text = String::new();
+    snapshot.reader().read_to_string(&mut text).unwrap();
+    assert_eq!(text,"x".repeat(BLOCK)+&"data\n".repeat(2500));
+}
+
+#[test]
+fn discarded_archive_stops_compressing_without_snapshots() {
+    for keep in [true,false] {
+        let mut t = queued_history();
+        let store = t.archive.store.clone();
+        store.lock().unwrap().running = true;
+        t.set_options(Options {scrollback:0,..Default::default()});
+        let snapshot = keep.then(|| t.archive_snapshot());
+        let count = store.lock().unwrap().staged.len();
+        assert!(count>2);
+        ON_COMPRESS.set(Some(Box::new(move || t.archive_limit(0))));
+        COMPRESSIONS.set(0);
+        Store::drain(&store);
+        assert_eq!(COMPRESSIONS.get(),if keep { count } else { 1 });
+        assert!(!store.lock().unwrap().running);
+        if let Some(snapshot) = snapshot {
+            let mut text = String::new();
+            snapshot.reader().read_to_string(&mut text).unwrap();
+            assert_eq!(text,"data\n".repeat(2500));
+        }
+    }
+}
+
+#[test]
+fn failed_spawn_uses_backup_without_next_output() {
+    let mut t = queued_history();
+    FAIL_SPAWN.set(true);
+    t.set_options(Options {scrollback:0,..Default::default()});
+    let store = t.archive.store.lock().unwrap();
+    let space = store.space.clone();
+    let (store,_) = space.wait_timeout_while(store,std::time::Duration::from_secs(10),|s| s.running).unwrap();
+    assert!(!store.running && store.staged.is_empty());
+    assert!(!store.blocks.is_empty());
+}
+
+#[test]
+fn packed_early_pages_stream_one_part_at_a_time_with_one_decoder() {
+    let mut snapshot = Snapshot::default();
+    for i in 1..=16 {
+        let parts = Arc::from([Block::compress(b"start\n"),Block::compress(b"end\n")]);
+        snapshot.blocks.push(Block {
+            data:Arc::default(), page:Some(Arc::new(Mutex::new(PageState::Packed(parts)))),
+            compressed:false, previous_tail:0, lines:2*i, ends_line:true,
+        });
+    }
+    DECODERS.set(0);
+    DECODED.set(0);
+    let cancel = std::cell::Cell::new(false);
+    let mut stream = snapshot.reader_from_line_cancellable(0,|| cancel.get());
+    stream.read_exact(&mut [0]).unwrap();
+    assert_eq!(DECODED.get(),1);
+    cancel.set(true);
+    assert!(stream.read(&mut [0]).is_err());
+    assert_eq!(DECODED.get(),1);
+    cancel.set(false);
+    let mut rest = String::from("s");
+    stream.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest,"start\nend\n".repeat(16));
+    assert_eq!(DECODED.get(),32);
+    assert_eq!(DECODERS.get(),1);
+    rest.clear();
+    snapshot.reader_from_line(31).read_to_string(&mut rest).unwrap();
+    assert_eq!(rest,"end\n");
+    assert_eq!(DECODED.get(),34);
+}
+
+#[test]
+fn raw_archive_skips_empty_locks_and_counts_each_sealed_block_once() {
+    let mut t = Terminal::new(Size::new(80,24),Options {scrollback:100_000,..Default::default()},Arc::new(|_| {}));
+    t.archive_limit(16);
+    let shared = crate::FairMutex::new(t);
+    let rows = ("x".repeat(79)+"\r\n").repeat(1000);
+    EMPTY_LOCKS.set(0);
+    LINE_SCANS.set(0);
+    SEALED.set(0);
+    COMPRESSIONS.set(0);
+    for _ in 0..200 { Terminal::feed_shared(&shared,rows.as_bytes(),|_,_| {}); }
+    assert_eq!(EMPTY_LOCKS.get(),0);
+    assert_eq!(SEALED.get(),(200_001-100_000-24)*80/BLOCK);
+    assert_eq!(LINE_SCANS.get(),SEALED.get());
+    assert_eq!(COMPRESSIONS.get(),SEALED.get());
 }

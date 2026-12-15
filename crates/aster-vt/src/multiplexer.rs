@@ -17,7 +17,7 @@ fn number(p: &mut &[u8]) -> Option<u32> {
 
 fn consume(p: &mut &[u8], b: u8) -> Option<()> { *p = p.strip_prefix(&[b])?; Some(()) }
 
-fn tree(p: &mut &[u8], depth: usize, budget: &mut usize) -> Option<(u32,u32,Layout)> {
+fn tree<const KEEP: bool>(p: &mut &[u8], depth: usize, budget: &mut usize) -> Option<(u32,u32,Layout)> {
     if depth > 32 { return None; }
     *budget = budget.checked_sub(1)?;
     let w = number(p)?; consume(p,b'x')?; let h = number(p)?;
@@ -29,13 +29,17 @@ fn tree(p: &mut &[u8], depth: usize, budget: &mut usize) -> Option<(u32,u32,Layo
             let horizontal = p[0] == b'{';
             *p = &p[1..];
             let mut children = Vec::new();
+            let mut total = None::<u32>;
             loop {
-                children.push(tree(p,depth+1,budget)?);
+                let child = tree::<KEEP>(p,depth+1,budget)?;
+                let span = if horizontal { child.0 } else { child.1 };
+                total = Some(match total { Some(t) => t.checked_add(1)?.checked_add(span)?, None => span });
+                if KEEP { children.push(child); }
                 if p.first() != Some(&b',') { break; }
                 *p = &p[1..];
             }
             consume(p,if horizontal { b'}' } else { b']' })?;
-            split(horizontal,children)?
+            if KEEP { split(horizontal,children)? } else { Layout::Pane(0) }
         }
         _ => return None,
     };
@@ -53,12 +57,14 @@ fn split(horizontal: bool,mut children: Vec<(u32,u32,Layout)>) -> Option<Layout>
     Some(branch)
 }
 
-pub fn layout(text: &str) -> Option<Layout> {
+pub fn layout(text: &str) -> Option<Layout> { parse_layout::<true>(text,&mut 256) }
+
+fn parse_layout<const KEEP: bool>(text: &str, budget: &mut usize) -> Option<Layout> {
     if text.len() > 65536 { return None; }
     let (checksum,body) = text.split_once(',')?;
     if checksum.len() != 4 || !checksum.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
     let mut p = body.as_bytes();
-    let result = tree(&mut p,0,&mut 256)?.2;
+    let result = tree::<KEEP>(&mut p,0,budget)?.2;
     p.is_empty().then_some(result)
 }
 
@@ -99,6 +105,7 @@ pub(crate) struct Reader {
     block_overflow: bool,
     listed: std::collections::BTreeMap<u64,usize>,
     layout_nodes: usize,
+    skipped: usize,
     block: Option<(String, Vec<Event>)>,
     capture_next: Option<u32>,
     marker: Option<u32>,
@@ -134,6 +141,7 @@ impl Reader {
                 let (_,events) = self.block.take().unwrap();
                 self.listed.clear();
                 self.layout_nodes = 0;
+                self.skipped = 0;
                 let overflow = std::mem::take(&mut self.block_overflow);
                 let complete = !std::mem::take(&mut self.incomplete) && end && !overflow;
                 let captured = self.capture.is_some();
@@ -155,7 +163,7 @@ impl Reader {
                     if !std::mem::replace(first,false) { bytes.extend_from_slice(b"\r\n"); }
                     bytes.extend_from_slice(line);
                 } else { self.block_overflow = true; }
-            } else if pending.len() >= 2048 {
+            } else if pending.len()+self.skipped >= 2048 {
                 self.block_overflow = true;
             } else if let Some(token) = line.strip_prefix(b"ASTER-LIST ").and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| s.parse().ok()) {
                 pending.push(Event::ListEnd(Some(token),false));
@@ -173,15 +181,19 @@ impl Reader {
                         let token = words.next()?.parse().ok()?;
                         let window = id(words.next()?,'@')?;
                         let text = words.next()?;
-                        if self.listed.get(&token).copied().unwrap_or(0) >= 33 || self.layout_nodes >= 33*256 { return None; }
-                        let nodes = text.bytes().filter(|&b| matches!(b,b'x')).count();
-                        if nodes > 33*256-self.layout_nodes { return None; }
-                        let tree = layout(text)?;
-                        self.layout_nodes += nodes;
+                        if self.listed.get(&token).copied().unwrap_or(0) >= 33 {
+                            parse_layout::<false>(text,&mut 256)?;
+                            self.skipped += 1;
+                            return Some(None);
+                        }
+                        let mut budget = 256.min(33*256-self.layout_nodes);
+                        let before = budget;
+                        let tree = parse_layout::<true>(text,&mut budget)?;
+                        self.layout_nodes += before-budget;
                         *self.listed.entry(token).or_default() += 1;
-                        Some(Event::Listed(token,window,tree,words.next().unwrap_or("").chars().take(256).collect()))
+                        Some(Some(Event::Listed(token,window,tree,words.next().unwrap_or("").chars().take(256).collect())))
                     });
-                if let Some(event) = listed { pending.push(event); } else { self.incomplete = true; }
+                if let Some(event) = listed { pending.extend(event); } else { self.incomplete = true; }
             }
             return false;
         }

@@ -47,6 +47,7 @@ pub struct BufferMatch {
     pub columns: usize,
     pub text: String,
     pub preview: Option<MatchPreview>,
+    pub highlight: bool,
     coordinates: (u64, i64),
     fingerprint: u64,
 }
@@ -56,6 +57,9 @@ pub struct MatchPreview {
     pub text: String,
     pub highlight: Option<Range<usize>>,
 }
+
+#[derive(Clone,Copy,PartialEq)]
+enum MatchText { Full, Preview, Deferred }
 
 impl Terminal {
     pub fn logical_start(&self, mut row: i32) -> i32 {
@@ -189,6 +193,10 @@ impl Terminal {
     }
 
     pub fn buffer_matches(&self, regex: &mut RegexSearch, from: i32, to: i32, limit: usize, scope: Option<(Point, Point)>) -> Vec<BufferMatch> {
+        self.collect_matches(regex,from,to,limit,scope,MatchText::Full)
+    }
+
+    fn collect_matches(&self, regex: &mut RegexSearch, from: i32, to: i32, limit: usize, scope: Option<(Point,Point)>, format: MatchText) -> Vec<BufferMatch> {
         let from = from.max(self.term.topmost_line().0);
         let to = to.min(self.term.bottommost_line().0);
         if from > to || limit == 0 {
@@ -205,6 +213,7 @@ impl Terminal {
         }
         let mut last_line = None;
         let mut cached = None;
+        let mut scratch = String::new();
         RegexIter::new(start, end, Direction::Right, &self.term, regex)
             .filter(|hit| *hit.start() >= start && *hit.end() <= end)
             .filter_map(|hit| {
@@ -214,7 +223,7 @@ impl Terminal {
                 }
                 let end_line = hit.end().line.0;
                 let read = || {
-                    let mut text = crate::search::row_text(&self.term,line);
+                    let mut text = if format == MatchText::Full { crate::search::row_text(&self.term,line) } else { String::new() };
                     text.truncate(text.trim_end().len());
                     (text,self.rows_fingerprint(line,end_line))
                 };
@@ -224,7 +233,11 @@ impl Terminal {
                     let result = row.1.clone();
                     cached = Some(row);
                     result
-                } else { read() };
+                } else {
+                    scratch.clear();
+                    crate::search::push_row_text(&self.term,line,&mut scratch);
+                    (scratch.trim_end().to_owned(),self.rows_fingerprint(line,end_line))
+                };
                 Some(BufferMatch {
                     line,
                     first: hit.start().column.0,
@@ -233,7 +246,8 @@ impl Terminal {
                     history: grid.history_size(),
                     columns: self.size.cols,
                     text,
-                    preview: scope.map(|_| self.match_preview(hit.start(), hit.end(), start, end)),
+                    highlight: scope.is_some(),
+                    preview: scope.filter(|_| format != MatchText::Deferred).map(|_| self.match_preview(hit.start(), hit.end(), start, end)),
                     coordinates: self.history_coordinates,
                     fingerprint,
                 })
@@ -243,7 +257,16 @@ impl Terminal {
     }
 
     pub fn filtered_command_matches(&self, regex: &mut RegexSearch, rows: std::ops::RangeInclusive<i32>, limit: usize, scope: (Point, Point), filter: OutputFilter) -> Vec<BufferMatch> {
-        if !filter.invert && filter.context == 0 { return self.buffer_matches(regex, *rows.start(), *rows.end(), limit, Some(scope)); }
+        self.command_matches(regex,rows,limit,scope,filter,MatchText::Full)
+    }
+
+    pub fn compact_command_matches(&self, regex: &mut RegexSearch, rows: std::ops::RangeInclusive<i32>, limit: usize, scope: (Point,Point), filter: OutputFilter, defer_preview: bool) -> Vec<BufferMatch> {
+        let format = if defer_preview { MatchText::Deferred } else { MatchText::Preview };
+        self.command_matches(regex,rows,limit,scope,filter,format)
+    }
+
+    fn command_matches(&self, regex: &mut RegexSearch, rows: std::ops::RangeInclusive<i32>, limit: usize, scope: (Point, Point), filter: OutputFilter, format: MatchText) -> Vec<BufferMatch> {
+        if !filter.invert && filter.context == 0 { return self.collect_matches(regex,*rows.start(),*rows.end(),limit,Some(scope),format); }
         let Some((start, end)) = self.inclusive_span(scope.0, scope.1) else { return Vec::new() };
         let radius = i32::from(filter.context);
         let grid = self.term.grid();
@@ -269,10 +292,14 @@ impl Terminal {
             let right = Point::new(Line(line), self.term.last_column()).min(end);
             let hit = matched[(line - lower) as usize].filter(|_| !filter.invert);
             let (a, b) = hit.map_or((left, right), |(a, b)| (a.max(left), b.min(right)));
-            let mut preview = self.match_preview(&a, &b, start, end);
-            if hit.is_none() { preview.highlight = None; preview.text.truncate(preview.text.trim_end().len()); }
+            let preview = (format != MatchText::Deferred).then(|| {
+                let mut preview = self.match_preview(&a,&b,start,end);
+                if hit.is_none() { preview.highlight = None; preview.text.truncate(preview.text.trim_end().len()); }
+                preview
+            });
+            let text = if format == MatchText::Full { crate::search::row_text(&self.term,line).trim_end().to_owned() } else { String::new() };
             results.push(BufferMatch { line, first: a.column.0, end_line: line, last: b.column.0, history: grid.history_size(), columns: self.size.cols,
-                text: crate::search::row_text(&self.term, line).trim_end().to_owned(), preview: Some(preview), coordinates: self.history_coordinates, fingerprint: self.rows_fingerprint(line, line) });
+                text, preview, highlight:hit.is_some(), coordinates: self.history_coordinates, fingerprint: self.rows_fingerprint(line, line) });
             if results.len() == limit { break; }
         }
         results.reverse();

@@ -84,6 +84,89 @@ struct Command {
     status: Option<i32>,
 }
 
+
+struct TailSelection<C> {
+    visible: std::ops::RangeInclusive<i64>,
+    prompts: Vec<Position>,
+    commands: Vec<(u64,C)>,
+}
+
+impl<C: std::borrow::Borrow<Command>> TailSelection<C> {
+    fn markers(mut self, clean: impl Fn(&str) -> std::borrow::Cow<'_,str>) -> Vec<(Position,String)> {
+        let visible = self.visible;
+        let mut markers: Vec<_> = self.prompts.into_iter().map(|p| (p, "\x1b]133;A\x07".to_owned())).collect();
+        self.commands.sort_unstable_by_key(|&(id,_)| id);
+        for (id,command) in self.commands {
+            let command = command.borrow();
+            if let Some(input) = command.input.filter(|p| visible.contains(&p.row)) {
+                markers.push((input, "\x1b]133;B\x07".to_owned()));
+            }
+            let mut start = format!("\x1b]133;C;aster={id},");
+            let label = clean(&command.command);
+            let label = if label.chars().count() <= COMMAND_CHARS { label.as_ref() } else { "" };
+            for ch in label.chars() {
+                for byte in ch.encode_utf8(&mut [0; 4]).bytes() { write!(start, "{byte:02x}").unwrap(); }
+            }
+            if command.timing.started != 0 {
+                write!(start, ";time={},{}", command.timing.started, command.timing.duration_ms).unwrap();
+                if let Some(dir) = command.timing.cwd.as_deref().map(&clean).filter(|dir| start.len() + dir.len().saturating_mul(2) + 1 < 4096) {
+                    start.push(',');
+                    for byte in dir.bytes() { write!(start, "{byte:02x}").unwrap(); }
+                }
+            }
+            start.push('\x07');
+            let status = command.status.map_or_else(String::new, |status| format!(";{status}"));
+            let end = format!("\x1b]133;D{status}\x07");
+            markers.extend([(command.range.start, start), (command.range.end, end)]);
+        }
+        markers.sort_by_key(|(p, _)| *p);
+        markers
+    }
+}
+
+struct TailRow {
+    width: usize,
+    offsets: Vec<usize>,
+    text: String,
+    wrapped: bool,
+}
+
+impl TailRow {
+    fn offset(&self, column: usize) -> usize {
+        self.offsets.get(column.min(self.width)).copied().unwrap_or(column.min(self.width))
+    }
+}
+
+#[derive(Default)]
+pub struct SavedTail {
+    plain: Vec<String>,
+    rows: Vec<TailRow>,
+    selection: Option<TailSelection<Command>>,
+}
+
+impl SavedTail {
+    pub fn serialize(self, clean: impl Fn(&str) -> std::borrow::Cow<'_,str>) -> Vec<String> {
+        let Some(selection) = self.selection else { return self.plain };
+        let first = *selection.visible.start();
+        let mut markers = selection.markers(clean).into_iter().peekable();
+        let mut lines = Vec::new();
+        let mut logical = String::new();
+        for (i,row) in self.rows.into_iter().enumerate() {
+            let mut col = 0;
+            while let Some((pos,marker)) = markers.next_if(|(p,_)| p.row == first+i as i64) {
+                logical.push_str(&row.text[row.offset(col)..row.offset(pos.column)]);
+                logical.extend(std::iter::repeat_n(' ',pos.column.saturating_sub(row.width.max(col))));
+                logical.push_str(&marker);
+                col = pos.column;
+            }
+            logical.push_str(&row.text[row.offset(col)..]);
+            if !row.wrapped { lines.push(std::mem::take(&mut logical)); }
+        }
+        if !logical.is_empty() { lines.push(logical); }
+        lines
+    }
+}
+
 impl Command {
     fn bytes(&self) -> usize {
         self.command.capacity() + self.preview.capacity() + self.timing.cwd.as_ref().map_or(0, String::capacity)
@@ -775,6 +858,52 @@ impl Terminal {
         true
     }
 
+    fn tail_selection(&self, max: usize) -> Option<TailSelection<&Command>> {
+        let grid = self.term.grid();
+        let is_wrapped = |line| grid[Line(line)][self.term.last_column()].flags.contains(Flags::WRAPLINE);
+        let oldest = self.term.topmost_line().0;
+        let newest_marker = self.marks.prompts.last().map(|prompt| prompt.row).into_iter()
+            .chain(self.marks.commands_by_end.last().map(|&(row,_)| row)).max();
+        let bottom = (oldest..=self.term.bottommost_line().0).rev().find(|&line| {
+            grid[Line(line)].line_length().0 > 0 || newest_marker == Some(self.marks.base + i64::from(line))
+        })?;
+        let first = (oldest..bottom).rev().filter(|&line| !is_wrapped(line)).nth(max - 1).map_or(oldest, |line| line + 1);
+        let visible = (self.marks.base + i64::from(first))..=(self.marks.base + i64::from(bottom));
+        let lo = Position { row:*visible.start(),column:0 };
+        let hi = Position { row:*visible.end(),column:usize::MAX };
+        let prompts = self.marks.prompts.range(lo..=hi).copied().collect();
+        let mut commands = Vec::with_capacity(max.min(self.marks.commands.len()));
+        commands.extend(self.marks.commands_by_start.range((lo,0)..=(hi,u64::MAX)).filter_map(|&(_,id)| {
+            let command = &self.marks.commands[&id];
+            visible.contains(&command.range.end.row).then_some((id,command))
+        }));
+        Some(TailSelection { visible,prompts,commands })
+    }
+
+    pub fn saved_tail_snapshot(&self, max: usize) -> SavedTail {
+        if max == 0 { return SavedTail::default(); }
+        if !self.marks.positions_present() || self.mode().contains(TermMode::ALT_SCREEN) {
+            return SavedTail { plain:self.tail_lines(max),..Default::default() };
+        }
+        let Some(selected) = self.tail_selection(max) else { return SavedTail::default() };
+        let rows = selected.visible.clone().map(|absolute| {
+            let row = &self.term.grid()[Line((absolute-self.marks.base) as i32)];
+            let width = row.line_length().0;
+            let mut text = String::with_capacity(width);
+            let mut offsets = Vec::new();
+            for (i,cell) in row[..][..width].iter().enumerate() {
+                append_cell(&mut text,cell);
+                if offsets.is_empty() && text.len() != i+1 { offsets.extend(0..=i); }
+                if !offsets.is_empty() { offsets.push(text.len()); }
+            }
+            TailRow { width,offsets,text,wrapped:row[self.term.last_column()].flags.contains(Flags::WRAPLINE) }
+        }).collect();
+        let commands = selected.commands.into_iter().map(|(id,c)| (id,Command {
+            timing:c.timing.clone(), input:c.input, range:c.range.clone(), command:c.command.clone(), preview:String::new(), status:c.status,
+        })).collect();
+        SavedTail { plain:Vec::new(),rows,selection:Some(TailSelection {visible:selected.visible,prompts:selected.prompts,commands}) }
+    }
+
     pub fn saved_tail(&self, max: usize) -> Vec<String> {
         self.saved_tail_with(max, |text| std::borrow::Cow::Borrowed(text))
     }
@@ -784,48 +913,12 @@ impl Terminal {
         if !self.marks.positions_present() || self.mode().contains(TermMode::ALT_SCREEN) {
             return self.tail_lines(max);
         }
+        let Some(selected) = self.tail_selection(max) else { return Vec::new() };
+        let first = (*selected.visible.start()-self.marks.base) as i32;
+        let bottom = (*selected.visible.end()-self.marks.base) as i32;
         let grid = self.term.grid();
         let is_wrapped = |line| grid[Line(line)][self.term.last_column()].flags.contains(Flags::WRAPLINE);
-        let oldest = self.term.topmost_line().0;
-        let newest_marker = self.marks.prompts.last().map(|prompt| prompt.row).into_iter()
-            .chain(self.marks.commands_by_end.last().map(|&(row,_)| row)).max();
-        let Some(bottom) = (oldest..=self.term.bottommost_line().0).rev().find(|&line| {
-            grid[Line(line)].line_length().0 > 0 || newest_marker == Some(self.marks.base + i64::from(line))
-        }) else { return Vec::new() };
-        let first = (oldest..bottom).rev().filter(|&line| !is_wrapped(line)).nth(max - 1).map_or(oldest, |line| line + 1);
-        let visible = (self.marks.base + i64::from(first))..=(self.marks.base + i64::from(bottom));
-        let lo = Position { row:*visible.start(),column:0 };
-        let hi = Position { row:*visible.end(),column:usize::MAX };
-        let mut markers: Vec<_> = self.marks.prompts.range(lo..=hi).copied()
-            .map(|p| (p, "\x1b]133;A\x07".to_owned())).collect();
-        let mut ids = Vec::with_capacity(max.min(self.marks.commands.len()));
-        ids.extend(self.marks.commands_by_start.range((lo,0)..=(hi,u64::MAX)).map(|&(_,id)| id));
-        ids.sort_unstable();
-        for id in ids {
-            let command = &self.marks.commands[&id];
-            if !visible.contains(&command.range.end.row) { continue; }
-            if let Some(input) = command.input.filter(|p| visible.contains(&p.row)) {
-                markers.push((input, "\x1b]133;B\x07".to_owned()));
-            }
-            let mut start = format!("\x1b]133;C;aster={id},");
-            let label = clean(&command.command);
-            let label = if label.chars().count() <= COMMAND_CHARS { label.as_ref() } else { "" };
-            for ch in label.chars() {
-                for byte in ch.encode_utf8(&mut [0; 4]).bytes() { write!(start, "{byte:02x}").unwrap(); }
-            }
-            if command.timing.started != 0 {
-                write!(start, ";time={},{}", command.timing.started, command.timing.duration_ms).unwrap();
-                if let Some(dir) = command.timing.cwd.as_deref().map(&clean).filter(|dir| start.len() + dir.len().saturating_mul(2) + 1 < 4096) {
-                    start.push(',');
-                    for byte in dir.bytes() { write!(start, "{byte:02x}").unwrap(); }
-                }
-            }
-            start.push('\x07');
-            let status = command.status.map_or_else(String::new, |status| format!(";{status}"));
-            let end = format!("\x1b]133;D{status}\x07");
-            markers.extend([(command.range.start, start), (command.range.end, end)]);
-        }
-        markers.sort_by_key(|(p, _)| *p);
+        let markers = selected.markers(clean);
         let mut markers = markers.into_iter().peekable();
         let mut lines = Vec::new();
         let mut logical = String::new();

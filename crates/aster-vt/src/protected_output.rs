@@ -89,6 +89,7 @@ pub struct ProtectedOutput {
     symbols: [u64; 256],
     patterns: Vec<Pattern>,
     title_patterns: Vec<Pattern>,
+    title_open: bool,
     pending: VecDeque<u8>,
     committed: Vec<u8>,
     window: Option<EchoWindow>,
@@ -98,7 +99,7 @@ pub struct ProtectedOutput {
 impl Default for ProtectedOutput {
     fn default() -> Self {
         let key = RandomState::new();
-        Self { symbols: std::array::from_fn(|b| key.hash_one(b)), patterns: Vec::new(), title_patterns: Vec::new(), pending: VecDeque::new(), committed: Vec::new(), window: None, withheld: 0 }
+        Self { symbols: std::array::from_fn(|b| key.hash_one(b)), patterns: Vec::new(), title_patterns: Vec::new(), title_open: false, pending: VecDeque::new(), committed: Vec::new(), window: None, withheld: 0 }
     }
 }
 
@@ -109,7 +110,7 @@ impl ProtectedOutput {
         let now = Instant::now();
         self.expire(now);
         let expires = now + Duration::from_secs(60);
-        self.title_patterns.retain(|p| self.window.is_some() && p.expires > now);
+        if !self.title_open { self.title_patterns.retain(|p| self.window.is_some() && p.expires > now); }
         for line in value.split(|&b| matches!(b, b'\r' | b'\n')).filter(|line| !line.is_empty() && (titles || line.len() >= 6)) {
             let symbols: Vec<_> = line.iter().map(|b| self.symbols[*b as usize]).collect();
             let current = if let Some(p) = self.patterns.iter_mut().find(|p| p.table.symbols == symbols) {
@@ -158,6 +159,16 @@ impl ProtectedOutput {
         if self.retired(Instant::now()) { self.final_tail() } else { Vec::new() }
     }
 
+    pub fn take_retired_tail(&mut self, now: Instant) -> Vec<u8> {
+        if !self.retired(now) { return Vec::new(); }
+        self.window = None;
+        self.patterns.clear();
+        self.title_patterns.clear();
+        self.title_open = false;
+        self.mask_pending();
+        std::mem::take(&mut self.committed)
+    }
+
     pub fn final_tail(&self) -> Vec<u8> {
         let mut tail = self.committed.clone();
         if !self.pending.is_empty() { tail.extend_from_slice(b"<secret>"); }
@@ -169,17 +180,30 @@ impl ProtectedOutput {
     pub fn filter_chunk<'a>(&mut self, bytes: &'a [u8]) -> Cow<'a, [u8]> { self.filter_at(bytes, Instant::now()) }
 
     fn filter_at<'a>(&mut self, bytes: &'a [u8], now: Instant) -> Cow<'a, [u8]> {
+        self.filter_inner(bytes,now,None)
+    }
+
+    pub(crate) fn pending_len(&self) -> usize { self.pending.len() }
+
+    pub(crate) fn finish_titles(&mut self, active: bool) {
+        self.title_open = active;
+        if !active && self.window.is_none() { self.title_patterns.clear(); }
+    }
+
+    pub(crate) fn filter_inner<'a>(&mut self, bytes: &'a [u8], now: Instant, mut masks: Option<&mut Vec<std::ops::Range<usize>>>) -> Cow<'a, [u8]> {
+        let old = self.pending.len();
         self.expire(now);
+        if let Some(masks) = masks.as_mut().filter(|_| old != self.pending.len()) { masks.push(0..old); }
         self.withheld = 0;
         if let Some(window) = self.window.take_if(|w| w.idle(now)) {
             if window.idle_limit(now) { self.patterns.clear(); }
         }
-        if self.window.is_none() { self.title_patterns.clear(); }
+        if masks.is_none() { self.finish_titles(false); }
         if self.window.is_none() && self.patterns.is_empty() && self.pending.is_empty() && self.committed.is_empty() {
             return Cow::Borrowed(bytes);
         }
         let mut clean = std::mem::take(&mut self.committed);
-        for &byte in bytes {
+        for (i,&byte) in bytes.iter().enumerate() {
             let symbol = self.symbols[byte as usize];
             let mut prefix = 0;
             let mut matched = 0;
@@ -208,6 +232,10 @@ impl ProtectedOutput {
             self.pending.push_back(byte);
             let keep = if matched > 0 { matched } else { prefix };
             clean.extend(self.pending.drain(..self.pending.len().saturating_sub(keep)));
+            if let Some(masks) = masks.as_mut().filter(|_| matched>0) {
+                let end = old+i+1;
+                masks.push(end.saturating_sub(matched)..end);
+            }
             if matched > 0 { self.pending.clear(); clean.extend_from_slice(b"<secret>"); }
         }
         Cow::Owned(clean)

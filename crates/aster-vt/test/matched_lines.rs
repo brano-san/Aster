@@ -59,10 +59,10 @@ fn osc_appends_observe_once_and_flush_before_overwrite_or_screen_change() {
     let mut t = Terminal::new(Size::new(120,24),Options::default(),Arc::new(|_| {}));
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = calls.clone();
-    t.watch_lines(Some(Arc::new(move |s| {
+    t.watch_appended_lines(Arc::new(move |s| {
         seen.lock().unwrap().push(s.len());
         s.match_indices("hit").map(|(start,_)| Hit { rule:"rule".into(),start,collect:true,notify:true }).collect()
-    })));
+    }));
     t.feed(&b"x\x1b]8;;\x07".repeat(1024));
     assert_eq!(*calls.lock().unwrap(),[1024]);
     t.feed(b"\r\nhit\x1b]8;;\x07\rzzz\r\nhit\x1b]8;;\x07\x1b[?1049h");
@@ -71,4 +71,42 @@ fn osc_appends_observe_once_and_flush_before_overwrite_or_screen_change() {
     t.feed(b"\x1b[?1049l");
     t.feed(b"\r\nmiss");
     assert!(t.matched_lines.as_ref().unwrap().last.is_empty());
+}
+
+#[test]
+fn watch_osc_boundaries_are_independent_of_chunking() {
+    for (begin,end,label) in [
+        ("hit","x","hit"),("hit","\x1b#8","hit"),("\x1b[2;1Hhit","\x1b[1;3r","hit"),("\x1b[?7lXhit","z","Xhit"),
+    ] {
+        let bytes = format!("{begin}\x1b]8;;\x07{end}");
+        for cut in 0..=bytes.len() {
+            let mut t = Terminal::new(Size::new(4,3),Options::default(),Arc::new(|_| {}));
+            let matcher: Matcher = Arc::new(move |s| if s == label { vec![Hit { rule:"rule".into(), start:0, collect:true, notify:true }] } else { Vec::new() });
+            if end != "x" && cut % 2 == 0 { t.watch_appended_lines(matcher); } else { t.watch_lines(Some(matcher)); }
+            t.feed(&bytes.as_bytes()[..cut]);
+            t.feed(&bytes.as_bytes()[cut..]);
+            assert_eq!(t.collected_lines().count(),1,"{cut} {end:?}");
+            assert_eq!(t.take_match_notifications()["rule"].as_ref(),label);
+        }
+    }
+}
+
+#[test]
+fn announcement_and_observer_share_one_clean_collection_per_line() {
+    let mut t = Terminal::new(Size::new(80,4),Options::default(),Arc::new(|_| {}));
+    t.watch_lines(Some(Arc::new(|s| { assert!(!s.contains("hidden")); Vec::new() })));
+    t.announce_lines(true);
+    super::COLLECTIONS.set(0);
+    for _ in 0..3 {
+        t.feed(&b"abcdefghij\r\n".repeat(80));
+        assert_eq!(t.take_announcement().chars().count(),500);
+    }
+    assert_eq!(super::COLLECTIONS.get(),240);
+    t.protect_input(b"hidden");
+    t.feed_session_output(b"hidden\r\n");
+    assert_eq!(t.take_announcement(),"<secret>");
+    t.feed(b"\x1b]133;A\x07");
+    t.watch_lines(None);
+    t.feed(b"only\r\n");
+    assert_eq!(t.take_announcement(),"only");
 }

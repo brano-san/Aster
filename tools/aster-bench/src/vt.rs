@@ -58,16 +58,27 @@ pub fn benchmarks() -> Vec<Bench> {
         feed("vt/progress_percent", "50% ", 0),
         feed("vt/report_cwd", "\x1b]7;file://host/src/worker/project/build/release\x07", 0),
         Bench::new("vt/height_resize_alt_marks", height_resize_alt_marks),
-        Bench::new("vt/watch_osc_append", |s| watch(s,true,false)),
-        Bench::new("vt/watch_miss", |s| watch(s,false,false)),
-        Bench::new("vt/watch_miss_echo", |s| watch(s,false,true)),
+        Bench::new("vt/watch_osc_append", |s| watch(s,true,false,false)),
+        Bench::new("vt/watch_osc_coalesced", |s| watch(s,true,false,true)),
+        Bench::new("vt/watch_miss", |s| watch(s,false,false,false)),
+        Bench::new("vt/watch_miss_echo", |s| watch(s,false,true,false)),
         Bench::new("vt/search_run_bytes", |s| dense_search(s,"a","a")),
         Bench::new("vt/search_run_gaps", |s| dense_search(s,"aaa b  a","a")),
         Bench::new("vt/preview_dense_unicode", |s| dense_search(s,"я","я")),
+        Bench::new("vt/search_run_15", |s| short_runs(s,15)),
+        Bench::new("vt/search_run_16", |s| short_runs(s,16)),
+        Bench::new("vt/search_run_17", |s| short_runs(s,17)),
+        Bench::new("vt/search_run_32", |s| short_runs(s,32)),
+        Bench::new("vt/search_run_suffix", |s| short_runs(s,80)),
+        Bench::new("vt/search_unicode_1", |s| unicode_rows(s,1)),
+        Bench::new("vt/search_unicode_50", |s| unicode_rows(s,50)),
+        Bench::new("vt/search_unicode_100", |s| unicode_rows(s,100)),
+        Bench::new("vt/match_scroll_fill", scroll_fill),
         Bench::new("vt/search_mixed_prefix", search_mixed_prefix),
         Bench::new("vt/search_nullable_wrap", search_nullable_wrap),
         Bench::new("vt/saved_tail_indexed", saved_tail_indexed),
-        Bench::new("vt/command_hits_same_row", command_hits_same_row),
+        Bench::new("vt/command_hits_same_row", |s| command_hits_same_row(s,false)),
+        Bench::new("vt/command_hits_compact", |s| command_hits_same_row(s,true)),
         Bench::new("vt/decode_burst", decode_burst),
         Bench::new("vt/tiles_steady", |s| tiles_steady(s,false)),
         Bench::new("vt/static_tiles_scrolled_out", |s| tiles_steady(s,true)),
@@ -283,10 +294,14 @@ fn matched(scale: Scale, scroll: bool) -> Work {
     }).collect())));
     let count = scale.pick(1000, 12);
     t.feed(&vec![b'a'; count]);
-    if scroll { t.feed(b"\r\n"); }
+    if scroll { t.feed(&b"\r\n".repeat(25_024)); }
     let bytes = if scroll { b"\n".repeat(256) } else { b"b\x08".to_vec() };
     Work::prepared(t, move |t| {
-        if scroll && t.history() >= 20_000 { t.feed(&vec![b'a'; count]); t.feed(b"\r\n"); }
+        if scroll {
+            assert_eq!(t.history(),25_000);
+            t.feed(&vec![b'a'; count]);
+            t.feed(b"\r\n");
+        }
     }, move |t| {
         t.feed(black_box(&bytes));
         black_box(t.collected_lines().next_back());
@@ -424,16 +439,17 @@ fn height_resize_alt_marks(scale: Scale) -> Work {
     })
 }
 
-fn watch(scale: Scale, osc: bool, echo: bool) -> Work {
+fn watch(scale: Scale, osc: bool, echo: bool, coalesce: bool) -> Work {
     let mut t = terminal(120,24,1000);
     if echo {
         t.protect_input(b"private-input");
         t.feed(b"\r\n\x1b]133;A\x07");
     }
-    t.watch_lines(Some(Arc::new(|s| {
+    let matcher: aster_vt::matched_lines::Matcher = Arc::new(|s| {
         assert!(!black_box(s).contains("ZZZ"));
         Vec::new()
-    })));
+    });
+    if coalesce { t.watch_appended_lines(matcher); } else { t.watch_lines(Some(matcher)); }
     let data = if osc {
         "x\x1b]8;;\x07".repeat(scale.pick(32768,32)) + "\r\n"
     } else {
@@ -479,14 +495,18 @@ fn saved_tail_indexed(scale: Scale) -> Work {
     Work::new(move || t.saved_tail(scale.pick(1000,10)))
 }
 
-fn command_hits_same_row(scale: Scale) -> Work {
+fn command_hits_same_row(scale: Scale, compact: bool) -> Work {
     use aster_vt::{Point,Line,Column};
     let width = scale.pick(4096,64);
     let mut t = terminal(width,3,0);
     t.feed(&vec![b'a';width]);
     let mut re = aster_vt::search::compile("a",Default::default()).unwrap();
     let scope = (Point::new(Line(0),Column(0)),Point::new(Line(0),Column(width-1)));
-    Work::new(move || t.buffer_matches(&mut re,0,0,160,Some(scope)))
+    Work::new(move || if compact {
+        t.compact_command_matches(&mut re,0..=0,160,scope,Default::default(),false)
+    } else {
+        t.buffer_matches(&mut re,0,0,160,Some(scope))
+    })
 }
 
 fn decode_burst(scale: Scale) -> Work {
@@ -548,4 +568,38 @@ fn title_tables(scale: Scale) -> Work {
         t.feed(b"\r\n\x1b]133;A\x07");
         t.feed(b"next");
     })
+}
+
+fn scroll_fill(scale: Scale) -> Work {
+    let n = scale.pick(1024,64);
+    let bytes = vec![b'\n';n];
+    Work::prepared(terminal(120,24,n),move |t| {
+        *t = terminal(120,24,n);
+        t.watch_lines(Some(Arc::new(|_| Vec::new())));
+        t.feed(b"start\r\n");
+    },move |t| {
+        t.feed(&bytes);
+        assert_eq!(t.history(),n+2-24);
+    })
+}
+
+fn short_runs(scale: Scale, count: usize) -> Work {
+    let rows = scale.pick(25_000,60);
+    let mut t = terminal(80,24,rows);
+    if count == 80 { t.feed(b"a a\r\n"); }
+    t.feed(("a".repeat(count)+"\r\n").repeat(rows).as_bytes());
+    let term = FairMutex::new(t);
+    Work::new(move || {
+        assert_eq!(index(&term,"a"),count*rows+usize::from(count == 80)*2);
+        term.lock().clear_search();
+    })
+}
+
+fn unicode_rows(scale: Scale, percent: usize) -> Work {
+    let rows = scale.pick(100_000,120);
+    let mut t = terminal(48,24,rows);
+    let mut text = String::new();
+    for i in 0..rows { text.push_str(if i%100 < percent { "界worker\r\n" } else { "worker\r\n" }); }
+    t.feed(text.as_bytes());
+    Work::prepared(FairMutex::new(t),|term| term.lock().clear_search(),move |term| assert_eq!(index(term,"worker"),rows))
 }

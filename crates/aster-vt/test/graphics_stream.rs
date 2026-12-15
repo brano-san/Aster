@@ -153,3 +153,23 @@ fn multipart_resident_bytes() {
     assert!(t.image_memory()>0);
     assert_eq!(bytes(&t),0);
 }
+
+#[test]
+fn interleaved_images_do_not_depend_on_apc_chunk_sizes() {
+    for split in [true,false] {
+        let mut t = crate::Terminal::new(crate::Size::new(20,3),Default::default(),std::sync::Arc::new(|_| {}));
+        t.set_cell_pixels(8,16);
+        let len = 25*1024*1024;
+        let data = vec![b'A';len+4];
+        t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=7,m=1;");
+        if split { t.feed(&data[..len]); t.feed(&data[len..]); } else { t.feed(&data); }
+        t.feed(b"\x1b\\\x1bPq~");
+        assert!(t.graphics_stream.data.capacity()+t.graphics.partial.as_ref().unwrap().1.capacity()<=LIMIT);
+        t.feed(b"\x1b\\");
+        assert_eq!(t.visible_images().count(),1);
+        t.feed(b"\x1b_Gm=1;AQID\x1b\\");
+        let body = &t.graphics.partial.as_ref().unwrap().1;
+        assert_eq!(body.len(),len+8);
+        assert!(body.ends_with(b"AQID"));
+    }
+}

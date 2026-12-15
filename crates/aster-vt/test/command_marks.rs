@@ -57,3 +57,25 @@ fn saved_tail_limits_labels_and_preserves_coincident_marks() {
     assert!(tail.find("aster=201,").unwrap() < tail.find("aster=202,").unwrap());
     assert!(t.saved_tail(0).is_empty());
 }
+
+#[test]
+fn saved_snapshot_cleans_outside_the_lock_and_preserves_mark_order() {
+    let mut t = Terminal::new(Size::new(12,5),Default::default(),Arc::new(|_| {}));
+    t.feed("\x1b]133;A\x07界$ \x1b]133;B\x07run\x1b]133;C\x07out\r\n\x1b]133;D;1\x07\x1b]133;C\x07\x1b]133;D;2\x07".as_bytes());
+    t.protect_input(b"hidden");
+    t.feed_session_output(b"hidden\r\n");
+    let clean = |_:&str| std::borrow::Cow::Borrowed("safe");
+    let expected = t.saved_tail_with(4,|s| clean(s));
+    let shared = crate::FairMutex::new(t);
+    let snap = shared.lock().saved_tail_snapshot(4);
+    let calls = std::cell::Cell::new(0);
+    let lines = snap.serialize(|s| {
+        assert!(shared.try_lock_unfair().is_some());
+        calls.set(calls.get()+1);
+        clean(s)
+    });
+    assert!(calls.get()>=2);
+    assert_eq!(lines,expected);
+    assert!(!lines.join("").contains("hidden"));
+    assert!(lines.join("").contains("73616665"));
+}

@@ -92,3 +92,40 @@ fn arithmetic_runs_trim_both_ends_and_split_on_stride_or_width_overflow() {
     assert_eq!(h.len(),11);
     assert_eq!(h.get(10).unwrap().start,point(420));
 }
+
+#[test]
+fn short_regular_runs_do_not_allocate_one_deque_per_row() {
+    for n in [15,16,17,32] {
+        let mut h = History::default();
+        for row in 0..25000 {
+            for x in 0..n { h.push(Span { start:(row,x),end:(row,x) },80); }
+        }
+        assert_eq!(h.blocks.len(),(25000*n).div_ceil(MAX_PAIRS),"{n}");
+        let capacity = h.blocks.iter().map(|b| b.cells.capacity()).sum::<usize>();
+        assert!(capacity <= h.len()+MAX_PAIRS/2);
+        for i in [MAX_PAIRS-1,MAX_PAIRS,MAX_PAIRS+1] {
+            let span = Group::History(&h).iter_from(i).next().unwrap();
+            assert_eq!(span.start,((i/n) as i64,i%n));
+        }
+        assert_eq!(h.len(),25000*n);
+        h.trim((20,1),(24997,2));
+        let g = Group::History(&h);
+        assert_eq!(g.iter_from(1).next().unwrap().start,(20,2));
+        assert_eq!(g.iter_from(1).next_back().unwrap().end,(24997,2));
+    }
+}
+
+#[test]
+fn irregular_prefix_still_packs_the_dense_suffix() {
+    let mut h = History::default();
+    for x in (0..2_000_000).filter(|x| *x!=1 && *x!=150000) {
+        let p = ((x/80) as i64,x%80);
+        h.push(Span { start:p,end:p },80);
+    }
+    assert!(h.blocks.iter().map(|b| b.cells.capacity()).sum::<usize>()<=128);
+    h.trim((1,1),(24999,34));
+    let g = Group::History(&h);
+    assert_eq!(g.iter_from(0).count(),h.len());
+    assert_eq!(g.iter_from(0).next_back().unwrap().end,(24999,34));
+    for (i,s) in g.iter_from(149900).enumerate() { assert_eq!(h.get(i+149900),Some(s)); }
+}

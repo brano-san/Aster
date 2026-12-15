@@ -223,3 +223,72 @@ fn title_tables_retire_after_prompt() {
         assert!(table.upgrade().is_none());
     }
 }
+
+#[test]
+fn pending_grid_tracks_decisions_across_wrap_and_scroll() {
+    for alt in [false,true] {
+        for suffix in [b"h".as_slice(),b"x"] {
+            let mut term = crate::Terminal::new(crate::Size::new(4,3),Default::default(),Arc::new(|_| {}));
+            if alt { term.feed(b"\x1b[?1049h"); }
+            term.protect_input(b"abcdefgh");
+            term.feed(b"\n");
+            term.protected_output.as_mut().unwrap().window.as_mut().unwrap().last -= Duration::from_secs(3);
+            term.feed(b"abcdefg");
+            assert!(term.buffer_text().contains("abcdefg"));
+            assert!(!term.saved_tail(10).join("").contains("abcdefg"));
+            term.feed(suffix);
+            assert_eq!(term.saved_tail(10).join("").contains("abcdefg"),suffix==b"x");
+            if alt {
+                term.sample_rewind(Instant::now()+Duration::from_secs(2));
+                assert_eq!(term.rewind_frame(None,0).is_some_and(|(_,t)| t.buffer_text().contains("abcdefgx")),suffix==b"x");
+            }
+        }
+    }
+}
+
+#[test]
+fn private_title_survives_idle_until_terminator() {
+    for end in [7,24] {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut term = crate::Terminal::new(crate::Size::new(8,3),Default::default(),Arc::new(move |e| sink.lock().unwrap().push(e)));
+        term.protect_input(b"abc");
+        term.feed(b"\n\x1b]2;abc");
+        term.protected_output.as_mut().unwrap().window.as_mut().unwrap().last -= Duration::from_secs(3);
+        term.feed(&[end]);
+        if end == 7 { assert!(events.lock().unwrap().contains(&crate::VtEvent::Title("<secret>".into()))); }
+        assert!(term.protected_output.as_ref().unwrap().title_patterns.is_empty());
+    }
+}
+
+#[test]
+fn expired_tail_is_published_once_across_attach() {
+    let mut f = ProtectedOutput::default();
+    f.protect(b"abcdefgh");
+    assert!(f.filter(b"abcdefg").is_empty());
+    for p in &mut f.patterns { p.expires -= Duration::from_secs(61); }
+    assert!(f.retired(Instant::now()));
+    assert_eq!(f.final_tail(),b"<secret>");
+    let mut replay = f.take_retired_tail(Instant::now());
+    assert_eq!(replay,b"<secret>");
+    assert!(f.take_retired_tail(Instant::now()).is_empty());
+    assert!(f.pending().is_empty());
+    replay.extend(f.filter(b"tail"));
+    assert_eq!(replay,b"<secret>tail");
+    assert!(f.final_tail().is_empty());
+}
+
+#[test]
+fn unfinished_private_title_survives_another_registration() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let mut term = crate::Terminal::new(crate::Size::new(8,3),Default::default(),Arc::new(move |e| sink.lock().unwrap().push(e)));
+    term.protect_input(b"abc");
+    term.feed(b"\n\x1b]2;ab");
+    term.protected_output.as_mut().unwrap().window.as_mut().unwrap().last -= Duration::from_secs(3);
+    term.feed(b"c");
+    for p in &mut term.protected_output.as_mut().unwrap().title_patterns { p.expires -= Duration::from_secs(61); }
+    term.protect_input(b"xyz");
+    term.feed(b"\x07");
+    assert!(events.lock().unwrap().contains(&crate::VtEvent::Title("<secret>".into())));
+}

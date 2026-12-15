@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 #[cfg(test)]
 std::thread_local!(pub(crate) static PUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
+const MAX_PAIRS: usize = 128 * 1024;
+
 #[derive(Default)]
 struct Block {
     first: i64,
@@ -12,6 +14,8 @@ struct Block {
     offset: usize,
     stride: usize,
     run: usize,
+    origin: [u32;2],
+    suffix: usize,
     cells: VecDeque<[u32;2]>,
     wide: VecDeque<Span>,
 }
@@ -31,7 +35,7 @@ impl Block {
     }
 
     fn extend_run(&mut self, span: Span) -> bool {
-        let [a,b] = self.cells[0];
+        let [a,b] = self.origin;
         let Some(delta) = self.stride.checked_mul(self.run).and_then(|n| u32::try_from(n).ok()) else { return false };
         if let (Some(start),Some(end)) = (a.checked_add(delta),b.checked_add(delta)) {
             if self.encode(span.start) == Some(start) && self.encode(span.end) == Some(end) {
@@ -69,14 +73,14 @@ impl Block {
                 let len = (b-a) as usize + 1;
                 if let Some(last) = self.cells.back() {
                     let step = a.saturating_sub(last[0]) as usize;
-                    if b-a != last[1]-last[0] || step < len || self.cells.len() > 1 && self.stride != step { self.stride = 0; }
-                    else { self.stride = step; }
-                } else { self.stride = len; }
-                self.cells.push_back([a,b]);
-                if self.cells.len() == 16 && self.stride != 0 && self.stride <= width / 2 {
-                    self.run = self.cells.len();
-                    self.cells.truncate(1);
+                    let regular = step >= len && step <= width/2 && b-a == last[1]-last[0];
+                    self.suffix = if !regular { 1 } else if self.stride == step { self.suffix+1 } else { 2 };
+                    self.stride = step;
+                } else {
+                    self.stride = len;
+                    self.suffix = 1;
                 }
+                self.cells.push_back([a,b]);
                 return;
             }
             self.wide = self.iter().collect();
@@ -85,25 +89,38 @@ impl Block {
         self.wide.push_back(span);
     }
 
+    fn take_run(&mut self) -> Option<Self> {
+        if self.suffix < 96 || !self.wide.is_empty() { return None; }
+        let left = self.cells.len()-self.suffix;
+        let run = Self { first:self.first+left as i64,base:self.base,width:self.width,offset:self.offset,
+            stride:self.stride,run:self.suffix,origin:self.cells[left],..Default::default() };
+        self.cells.truncate(left);
+        self.suffix = 0;
+        Some(run)
+    }
+
     pub fn align_run(&mut self, oldest: i64, edge: i64, len: usize) -> Option<(i64,usize)> {
-        if self.stride != len || self.len() < 2 || !self.wide.is_empty() || (self.cells[0][1]-self.cells[0][0]) as usize != len-1 { return None; }
+        if self.run == 0 && self.suffix != self.cells.len() { return None; }
+        let origin = if self.run != 0 { self.origin } else { *self.cells.front()? };
+        if self.stride != len || self.len() < 2 || !self.wide.is_empty() || (origin[1]-origin[0]) as usize != len-1 { return None; }
         let last = self.get(self.len()-1)?.end;
         let gap = usize::try_from(edge-last.0).ok()?.checked_mul(self.width)?.checked_sub(last.1+1)?;
         if gap >= len { return None; }
         if self.run != 0 {
-            let start = self.cells[0][0] as usize;
+            let start = self.origin[0] as usize;
             let lost = usize::try_from(oldest-self.base).ok()?.checked_mul(self.width)?.checked_add(self.offset)?.saturating_sub(start).div_ceil(len);
             if lost >= self.run { return None; }
             self.run -= lost;
             self.base = oldest;
             self.offset = 0;
-            self.cells[0] = [0,(len-1) as u32];
+            self.origin = [0,(len-1) as u32];
             let next = self.run * len;
             return Some((oldest+(next/self.width) as i64,next%self.width));
         }
         let first = self.cells.partition_point(|&[a,_]| self.decode(a).0 < oldest);
         let &[start,_] = self.cells.get(first)?;
         self.cells.drain(..first);
+        self.suffix = self.cells.len();
         self.base = oldest - (start as usize / self.width) as i64;
         self.offset = start as usize % self.width;
         let next = self.cells.len() * len;
@@ -118,7 +135,7 @@ impl Block {
         if self.run != 0 {
             if i >= self.run { return None; }
             let delta = (i*self.stride) as u32;
-            let [a,b] = self.cells[0];
+            let [a,b] = self.origin;
             return Some(Span { start:self.decode(a+delta),end:self.decode(b+delta) });
         }
         if let Some(&[a,b]) = self.cells.get(i) {
@@ -129,10 +146,10 @@ impl Block {
     fn discard(&mut self, n: usize) {
         if self.run != 0 {
             let delta = (n*self.stride) as u32;
-            self.cells[0][0] += delta;
-            self.cells[0][1] += delta;
+            self.origin[0] += delta;
+            self.origin[1] += delta;
             self.run -= n;
-        } else if self.wide.is_empty() { self.cells.drain(..n); } else { self.wide.drain(..n); }
+        } else if self.wide.is_empty() { self.cells.drain(..n); self.suffix = self.suffix.min(self.cells.len()); } else { self.wide.drain(..n); }
         self.first += n as i64;
     }
 }
@@ -151,8 +168,13 @@ impl History {
     pub fn push(&mut self, span: Span, width: usize) {
         if self.blocks.is_empty() { self.blocks.push_back(Block::default()); }
         let block = self.blocks.back_mut().unwrap();
-        if block.run == 0 { block.push(span,width); }
-        else if !block.extend_run(span) {
+        if block.run == 0 && block.cells.len() < MAX_PAIRS {
+            block.push(span,width);
+            if let Some(run) = block.take_run() {
+                if block.cells.is_empty() { *block = run; }
+                else { self.blocks.push_back(run); }
+            }
+        } else if block.run == 0 || !block.extend_run(span) {
             let mut next = Block { first:block.first+block.len() as i64,..Default::default() };
             next.push(span,width);
             self.blocks.push_back(next);
@@ -203,6 +225,7 @@ impl History {
             if remove < block.len() {
                 let left = block.len()-remove;
                 block.run = block.run.min(left);
+                block.suffix = if block.suffix == block.cells.len() { left } else { 0 };
                 block.cells.truncate(left);
                 block.wide.truncate(left);
                 self.len = tail;
@@ -235,7 +258,15 @@ impl<'a> Group<'a> {
     }
 
     pub fn iter_from(self, start: usize) -> impl DoubleEndedIterator<Item=Span> + 'a {
-        (start..self.len()).map(move |i| self.get(i).unwrap())
+        let (slice,blocks,pos) = match self {
+            Self::Slice(s) => (s,None,0),
+            Self::History(h) => (&[][..],Some(&h.blocks),h.blocks.front().map_or(0,|b| b.first + start.min(h.len) as i64)),
+        };
+        let skip = blocks.map_or(0,|bs| bs.partition_point(|b| b.first+b.len() as i64 <= pos));
+        slice.iter().skip(start).copied().chain(blocks.into_iter().flat_map(move |bs| bs.iter().skip(skip)).flat_map(move |b| {
+            let from = (pos-b.first).max(0) as usize;
+            (from..b.len()).map(move |i| b.get(i).unwrap())
+        }))
     }
 
     pub fn partition_point(self, mut pred: impl FnMut(Span) -> bool) -> usize {

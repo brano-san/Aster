@@ -363,3 +363,101 @@ fn empty_match_regex_peak_rows() {
     assert_eq!(term.lock().search_status().unwrap().count,0);
     assert!(PEAK_ROWS.get()<=102);
 }
+
+#[test]
+fn dense_candidates_after_a_header_or_a_gap_keep_ranges() {
+    let mut t = Terminal::new(Size::new(16,3),crate::Options {scrollback:100_000,..Default::default()},Arc::new(|_| {}));
+    t.feed(b"header\r\n");
+    t.feed(&b"worker\r\n".repeat(45_000));
+    t.feed(b"gap\r\n");
+    t.feed(&"界worker\r\n".repeat(54_997).into_bytes());
+    let term = FairMutex::new(t);
+    for q in ["work","worker"] {
+        let matcher = |s:&str,hit:&mut dyn FnMut(std::ops::Range<usize>)| {
+            for (i,_) in s.match_indices(q) { hit(i..i+q.len()); }
+        };
+        run_with_lines(&term,q,Default::default(),&AtomicBool::new(false),None,Some(&matcher),|_| {});
+        let mut t = term.lock();
+        assert_eq!(t.search_status().unwrap().count,99_997);
+        let c = t.search_candidates.as_ref().unwrap();
+        assert!(c.rows.capacity() <= 8,"{}",c.rows.capacity());
+        assert_eq!(c.prefix.end-c.prefix.start,45_000);
+        assert_eq!(c.rows.len(),1);
+        t.restart_search();
+    }
+}
+
+#[test]
+fn nullable_regex_bounds_total_workspace_through_both_entry_points() {
+    use crate::search_wrapped::PEAK_MAP;
+    let options = SearchOptions {regex:true,..Default::default()};
+    let cancel = AtomicBool::new(false);
+    for size in [800_000,2_000_000] {
+        let mut t = Terminal::new(Size::new(80,24),crate::Options {scrollback:25_000,..Default::default()},Arc::new(|_| {}));
+        t.feed(&vec![b'a';size]);
+        let term = FairMutex::new(t);
+        for query in ["a+","a*","z*","(?:a)*","(?:aa)*"] {
+            let expected = {
+                let mut t = term.lock();
+                t.set_search(query,options).unwrap();
+                (t.search_status().unwrap().count,t.search_overview().unwrap().rows)
+            };
+            for adapter in [true,false] {
+                PEAK_ROWS.set(0);
+                PEAK_MAP.set(0);
+                let mut done = None;
+                let update = |u| done = Some(u);
+                if adapter {
+                    let matcher = |line:&str,hit:&mut dyn FnMut(std::ops::Range<usize>) -> std::ops::ControlFlow<()>| {
+                        if query != "z*" { let _ = hit(0..line.len()); }
+                    };
+                    let lines = LineSearch {matcher:&matcher,matches_empty:query.ends_with('*')};
+                    run_standard_search(&term,query,options,&cancel,None,lines,update);
+                } else {
+                    run(&term,query,options,&cancel,update);
+                }
+                assert_eq!(done,Some(Update::Complete));
+                assert_eq!(PEAK_MAP.get(),0,"{query} {size} {adapter}");
+                assert!(PEAK_ROWS.get()<=103,"{query} {}",PEAK_ROWS.get());
+                let mut t = term.lock();
+                assert_eq!((t.search_status().unwrap().count,t.search_overview().unwrap().rows),expected,"{query} {size}");
+            }
+        }
+    }
+}
+
+#[test]
+fn standard_repeat_joins_offset_groups_but_preserves_custom_matchers() {
+    let options = SearchOptions {regex:true,..Default::default()};
+    let cancel = AtomicBool::new(false);
+    let mut t = Terminal::new(Size::new(79,24),Default::default(),Arc::new(|_| {}));
+    for n in 0..5 {
+        t.feed(&vec![b'x';n]);
+        t.feed(&b"abc".repeat(9000));
+        t.feed(b"\r\n");
+    }
+    let term = FairMutex::new(t);
+    for query in ["(?:abc)*","(?:abc)+","(?:ab)*","(?:bc)+"] {
+        let expected = {
+            let mut t = term.lock();
+            t.set_search(query,options).unwrap();
+            (t.search_status().unwrap().count,t.search_overview().unwrap().rows)
+        };
+        run(&term,query,options,&cancel,|_| {});
+        let mut t = term.lock();
+        assert_eq!((t.search_status().unwrap().count,t.search_overview().unwrap().rows),expected,"{query}");
+    }
+    assert!(!supports_chunked_repeat("ab*",options));
+    assert!(!supports_chunked_repeat("(?:a|b)+",options));
+    let calls = std::cell::Cell::new(0);
+    let matcher = |_:&str,_:&mut dyn FnMut(std::ops::Range<usize>) -> std::ops::ControlFlow<()>| calls.set(calls.get()+1);
+    let lines = || LineSearch {matcher:&matcher,matches_empty:false};
+    run_with_cancellable_lines(&term,"a+",options,&cancel,None,lines(),|_| {});
+    assert!(calls.get()>0);
+    let mut updates = Vec::new();
+    run_standard_search(&term,"a+",options,&cancel,None,lines(),|u| {
+        updates.push(u);
+        cancel.store(true,Ordering::Release);
+    });
+    assert_eq!(updates,[Update::Visible]);
+}

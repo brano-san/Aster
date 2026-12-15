@@ -16,6 +16,7 @@ pub(crate) struct HandlerWithMarks<'a> {
     pub(crate) progress: &'a mut crate::output_progress::OutputProgress,
     pub(crate) detect_progress: bool,
     pub(crate) history_coordinates: &'a mut (u64, i64),
+    pub(crate) grid_mask: &'a mut crate::protected_cells::GridMask,
     pub(crate) private: bool,
     pub(crate) search: Option<&'a mut crate::search::Search>,
     pub(crate) term: &'a mut Term<Listener>,
@@ -46,6 +47,7 @@ pub(crate) struct KeyboardStacks([VecDeque<KeyboardModes>; 2]);
 impl HandlerWithMarks<'_> {
     fn input_cell(&mut self, c: char) {
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if self.matched.as_ref().is_some_and(|m| m.deferred) && self.term.grid().cursor.input_needs_wrap && !self.term.mode().contains(TermMode::LINE_WRAP) { self.before_overwrite(); }
         let placed = self.graphics.placed(alt);
         let cursor = &self.term.grid().cursor;
         let scrolls = self.at_scroll_bottom() && (cursor.input_needs_wrap || !c.is_ascii() && cursor.point.column == self.term.last_column())
@@ -71,6 +73,14 @@ impl HandlerWithMarks<'_> {
             }
         }
         if scrolls { self.shift(self.region.start, -1); }
+        if self.private && self.grid_mask.byte.is_some() && c.width().is_some_and(|w| w>0) {
+            let cursor = &self.term.grid().cursor;
+            let end = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
+            for col in end.saturating_sub(c.width().unwrap_or(1))..end {
+                let point = Point::new(self.term.grid().cursor.point.line,Column(col));
+                self.grid_mask.mark(self.term,point);
+            }
+        }
         if placed {
             let cursor = &self.term.grid().cursor;
             let end = cursor.point.column.0 + usize::from(cursor.input_needs_wrap);
@@ -80,18 +90,14 @@ impl HandlerWithMarks<'_> {
     }
 
     pub(crate) fn observe_line(&mut self, end: bool) {
-        if end {
-            if let Some(queue) = self.announcements.as_mut().filter(|queue| queue.len() < 500) {
-                let (_, line) = crate::matched_lines::logical_line(self.term, self.term.grid().cursor.point.line.0);
-                let text = self.protected.map_or(std::borrow::Cow::Borrowed(line.as_str()), |p| p.clean_line(&line));
-                let text = text.trim_end();
-                if !text.is_empty() {
-                    if !queue.is_empty() { queue.push_back('\n'); }
-                    queue.extend(text.chars().take(500 - queue.len()));
-                }
-            }
+        let queue = self.announcements.as_deref_mut().filter(|q| end && q.len()<500);
+        if let Some(monitor) = &mut self.matched {
+            monitor.observe(self.term,self.marks,self.protected,end,queue);
+        } else if let Some(queue) = queue {
+            let (_,line) = crate::matched_lines::logical_line(self.term,self.term.grid().cursor.point.line.0);
+            let text = self.protected.map_or(std::borrow::Cow::Borrowed(line.as_str()),|p| p.clean_line(&line));
+            crate::matched_lines::announce(queue,&text);
         }
-        if let Some(monitor) = &mut self.matched { monitor.observe(self.term, self.marks, self.protected, end); }
     }
 
     fn before_overwrite(&mut self) {
@@ -151,6 +157,7 @@ impl HandlerWithMarks<'_> {
             self.history_coordinates.1 -= i64::from(delta);
             if let Some(search) = &mut self.search { search.scrolled -= i64::from(delta); }
         }
+        self.grid_mask.shifted(delta);
         self.graphics.shift(alt, from..self.region.end, delta, self.term.history_size());
         if self.tracking() {
             let region = from..self.region.end;
@@ -372,7 +379,10 @@ impl Handler for HandlerWithMarks<'_> {
         *self.region = 0..self.term.screen_lines() as i32;
     }
 
+    fn decaln(&mut self) { self.before_overwrite(); self.term.decaln(); }
+
     fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        self.before_overwrite();
         let rows = self.term.screen_lines();
         let bottom = bottom.unwrap_or(rows);
         if top < bottom {
@@ -579,7 +589,6 @@ impl Handler for HandlerWithMarks<'_> {
         set_active_charset(index: CharsetIndex);
         configure_charset(index: CharsetIndex, charset: StandardCharset);
         dynamic_color_sequence(prefix: String, index: usize, terminator: &str);
-        decaln();
         push_title();
         pop_title();
         text_area_size_chars();

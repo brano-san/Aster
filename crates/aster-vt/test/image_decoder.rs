@@ -40,11 +40,34 @@ fn a_panicking_decode_releases_the_worker_for_queued_and_later_images() {
 }
 
 #[test]
-fn sequential_decodes_share_one_worker() {
+fn sequential_decodes_share_one_worker_until_confirmed_expiry() {
     let decoder = Decoder::default();
-    let mut ids = std::collections::HashSet::new();
-    for _ in 0..128 {
-        ids.insert(decoder.submit(|_| std::thread::current().id()).wait(Duration::from_secs(2)).unwrap());
-    }
-    assert_eq!(ids.len(),1);
+    let (events,recv) = mpsc::channel();
+    decoder.0.0.lock().unwrap().idle = Some(events);
+    let timeout = Duration::from_secs(5);
+    let (completed,jobs) = mpsc::channel();
+    let submit = |i| {
+        let sent = completed.clone();
+        let result = decoder.submit(move |_| {
+            sent.send(i).unwrap();
+            std::thread::current().id()
+        }).wait(timeout).unwrap();
+        assert!(recv.recv_timeout(timeout).unwrap());
+        result
+    };
+    let expire = || {
+        let (lock,ready) = &*decoder.0;
+        lock.lock().unwrap().expire = true;
+        ready.notify_one();
+        assert!(!recv.recv_timeout(timeout).unwrap());
+        let mut state = lock.lock().unwrap();
+        assert!(!state.running);
+        state.expire = false;
+    };
+    let first = submit(0);
+    for i in 1..128 { assert_eq!(submit(i),first); }
+    expire();
+    assert_ne!(submit(128),first);
+    expire();
+    assert_eq!(jobs.try_iter().collect::<Vec<_>>(),(0..129).collect::<Vec<_>>());
 }

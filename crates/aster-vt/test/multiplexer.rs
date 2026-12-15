@@ -102,5 +102,22 @@ fn bounded_listing_layouts() {
     assert_eq!(count,33);
     let mut events = Vec::new();
     r.feed(b"%end 1\n%begin 2\nASTER:9 @3 abcd,1x1,0,0,3 one\n%end 2\n",|e| events.push(e));
-    assert_eq!(events[33..],[Event::ListEnd(Some(7),false),Event::Listed(9,3,Layout::Pane(3),"one".into()),Event::ListEnd(Some(9),true)]);
+    assert_eq!(events[33..],[Event::ListEnd(Some(7),true),Event::Listed(9,3,Layout::Pane(3),"one".into()),Event::ListEnd(Some(9),true)]);
+}
+
+#[test]
+fn truncated_valid_listing_completes_and_can_reenter() {
+    for (count,bad) in [(33,false),(34,false),(2048,false),(34,true)] {
+        let mut reader = Reader::default();
+        for _ in 0..2 {
+            let mut events = Vec::new();
+            reader.feed(b"%begin 1\n",|_| panic!());
+            for id in 0..count {
+                let w = if bad && id==33 { 0 } else { 1 };
+                reader.feed(format!("ASTER:7 @{id} abcd,{w}x1,0,0,{id} name\n").as_bytes(),|_| panic!());
+            }
+            reader.feed(b"%end 1\n%exit\n",|e| events.push(e));
+            assert_eq!(events[33..],[Event::ListEnd(Some(7),!bad),Event::Exit]);
+        }
+    }
 }
