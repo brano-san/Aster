@@ -10,6 +10,7 @@ pub(crate) struct Status {
     #[cfg(test)]
     prompt_reads: usize,
     seq: u64,
+    pub(crate) panel_seq: std::cell::Cell<Option<u64>>,
     prompt: u64,
     due: Option<Instant>,
     long_prompt: Option<u64>,
@@ -55,6 +56,7 @@ impl Status {
             }
         }
         self.seq = seq;
+        self.panel_seq.set(Some(seq));
         self.prompt = prompt;
     }
 }
@@ -115,6 +117,7 @@ impl App {
             pane.status.observe(now, &terminal, Some(id) == focus, background);
             self.dirty |= previous != (pane.status.needs_input, pane.status.state);
         }
+        self.workspace_index.get_mut().dirty = true;
         self.apply_prompt_observations(observations);
     }
 

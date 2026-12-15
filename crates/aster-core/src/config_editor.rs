@@ -437,7 +437,7 @@ impl App {
         let Some(layout) = self.config_editor_layout() else { return false };
         self.config_editor.cancel_paste();
         if layout.save.contains(x, y) {
-            self.save_raw_config();
+            if self.config_editor.can_save(self.config.read_only()) { self.save_raw_config(); }
         } else if layout.defaults.contains(x, y) {
             self.config_editor.toggle_defaults();
         } else if layout.open.contains(x, y) {

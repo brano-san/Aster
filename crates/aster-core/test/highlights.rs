@@ -194,3 +194,54 @@ fn dense_backward_jump_visits_only_the_nearest_row() {
     terminal.lock().feed("word\r\n".repeat(3000).as_bytes());
     assert!(jump.reveal(&terminal, true));
 }
+
+#[test]
+fn previous_highlight_includes_crossing_at_the_backtrack_limit() {
+    let mut a = app("[[highlights]]\npattern = 'STARTEND'\ncolor = '#ff0000'");
+    let terminal = a.focused_terminal().unwrap();
+    {
+        let mut t = terminal.lock();
+        t.resize(aster_vt::Size::new(8, 5));
+        t.feed(format!("fooSTARTEND{}{}", "x".repeat(16005), "\r\nok".repeat(4)).as_bytes());
+    }
+    a.run(Action::PreviousHighlight);
+    assert_eq!(terminal.lock().selection_text().as_deref(), Some("STARTEND"));
+}
+
+#[test]
+fn forward_jump_releases_after_long_line() {
+    let a = app("");
+    let shared = a.focused_terminal().unwrap();
+    {
+        let mut t = shared.lock();
+        t.resize(aster_vt::Size::new(8, 5));
+        t.feed(format!("a\r\nb\r\nc\r\n{}AB{}", "x".repeat(128 * 8 - 1), "\r\nok".repeat(10000)).as_bytes());
+        t.scroll(aster_vt::Scroll::Top);
+    }
+    let mut peaks = Vec::new();
+    for older in [false, true] {
+        if older { shared.lock().scroll(aster_vt::Scroll::Bottom); }
+        let spans = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = spans.clone();
+        let mut jump = Jump {
+            generation: 0, profile: Vec::new(),
+            find: Box::new(move |_, first, last, _| {
+                log.lock().unwrap().push(last - first + 1);
+                None
+            }),
+        };
+        assert!(!jump.reveal(&shared, older));
+        let lengths = spans.lock().unwrap();
+        peaks.push((lengths.len(), *lengths.iter().max().unwrap()));
+    }
+    assert_eq!(peaks[0], (80, 129));
+    assert!(peaks[1].1 < 257);
+    shared.lock().scroll(aster_vt::Scroll::Top);
+    let mut regex = aster_vt::search::compile("AB", Default::default()).unwrap();
+    let mut jump = Jump {
+        generation: 0, profile: Vec::new(),
+        find: Box::new(move |term, first, last, limit| term.buffer_matches(&mut regex, first, last, limit, None).pop()),
+    };
+    assert!(jump.reveal(&shared, false));
+    assert_eq!(shared.lock().selection_text().as_deref(), Some("AB"));
+}

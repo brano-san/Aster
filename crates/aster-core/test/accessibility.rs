@@ -95,9 +95,64 @@ fn scrolling_reuses_only_unchanged_unselected_history_and_keeps_offsets_visible(
         let document = cache.document(&source, bounds, metrics, now);
         let exact = Projection::new(&source.lock(), bounds, metrics, 0..0, None);
         assert_eq!(*document, exact.text);
+        let snapshot = cache.cached.as_ref().unwrap();
+        let vt = source.lock();
+        for range in [0..1, 2..13, 101..140, 120..120] {
+            let expected = Projection::new(&vt, bounds, metrics, range.clone(), None);
+            assert_eq!(snapshot.selection(&vt, range.start, range.end), expected.positions);
+        }
         assert!(document.lines.iter().filter(|line| line.bounds.h == 0.0).all(|line| line.offsets.capacity() == 0));
     }
     source.lock().feed(b"\x1b[?1049hnew");
     let new = cache.document(&source, bounds, metrics, now + std::time::Duration::from_secs(1));
     assert!(!new.value.contains('界'));
+}
+
+thread_local! { pub(super) static BUFFER_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[test]
+fn live_selection_reuses_history_only_while_unselected_and_unchanged() {
+    let source = Arc::new(aster_vt::FairMutex::new(Terminal::new(aster_vt::Size::new(12, 4), Default::default(), Arc::new(|_| {}))));
+    let mut cache = DocumentCache::default();
+    let bounds = Rect::new(0.0, 0.0, 120.0, 64.0);
+    let metrics = Metrics { w: 10.0, h: 16.0, px: 12.0, baseline: 12.0 };
+    source.lock().feed("界e\u{301} 1234  \r\n\r\n".repeat(80).as_bytes());
+    let mut now = std::time::Instant::now();
+    for (first, last, scroll, output) in [(1, 2, 0, false), (2, 3, 0, false), (-2, 1, 0, false), (-4, -3, 2, false), (1, 2, -2, true)] {
+        let point = |line, col| aster_vt::Point::new(aster_vt::Line(line), aster_vt::Column(col));
+        {
+            let mut term = source.lock();
+            if output { term.feed(b"update\r\n"); }
+            term.scroll(if scroll < 0 { aster_vt::Scroll::Bottom } else { aster_vt::Scroll::Delta(scroll) });
+            term.start_selection(SelectionType::Simple, point(first, 1), Side::Left);
+            term.update_selection(point(last, 9), Side::Right);
+        }
+        now += std::time::Duration::from_secs(1);
+        let document = cache.document(&source, bounds, metrics, now);
+        let exact = Projection::new(&source.lock(), bounds, metrics, 0..0, None);
+        assert_eq!(*document, exact.text);
+        assert_eq!(cache.cached.as_ref().unwrap().history_selected, first < 0);
+    }
+}
+
+#[test]
+fn document_reads_contiguous_uncached_rows_once() {
+    let mut term = Terminal::new(aster_vt::Size::new(20, 3), aster_vt::Options { scrollback: 12000, ..Default::default() }, Arc::new(|_| {}));
+    term.feed("one\r\n\r\n界e\u{301}\r\n".repeat(4000).as_bytes());
+    let bounds = Rect::new(0.0, 0.0, 160.0, 48.0);
+    let metrics = Metrics { w: 8.0, h: 16.0, baseline: 12.0, px: 12.0 };
+    let mut passes = Vec::new();
+    for select in [false, true] {
+        if select {
+            let at = aster_vt::Point::new(aster_vt::Line(1), aster_vt::Column(0));
+            term.start_selection(SelectionType::Simple, at, Side::Left);
+            term.update_selection(at, Side::Right);
+        }
+        BUFFER_PASSES.set(0);
+        let projection = Projection::new(&term, bounds, metrics, 0..5, None);
+        assert_eq!(projection.text.lines.len(), 10_000);
+        assert!(projection.text.value.contains("one\n\n界"));
+        passes.push(BUFFER_PASSES.get());
+    }
+    assert_eq!(passes, [1, 1]);
 }

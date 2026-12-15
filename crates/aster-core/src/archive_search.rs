@@ -6,8 +6,62 @@ const BLOCK: usize = 256;
 enum Counts {
     Uniform(usize),
     Single(usize),
+    Pair { first: u8, last: u8, split: usize },
+    Indexed(Box<Index>),
     Packed(Box<[u8; BLOCK]>),
     Wide(Box<[usize; BLOCK]>),
+}
+
+struct Index {
+    packed: Option<Box<[u8; BLOCK]>>,
+    ends: Box<[(u8, usize)]>,
+}
+
+impl Index {
+    fn line(&self, rank: usize) -> Option<usize> {
+        let i = self.ends.partition_point(|&(_, end)| end <= rank);
+        if let Some(packed) = &self.packed {
+            let (start, base) = if i == 0 { (0, 0) } else {
+                let (at, end) = self.ends[i - 1];
+                (usize::from(at) + 1, end)
+            };
+            let stop = self.ends.get(i).map_or(BLOCK, |&(at, _)| at.into());
+            if let Some(offset) = locate(&packed[start..stop], rank - base) { return Some(start + offset); }
+        }
+        self.ends.get(i).map(|&(at, _)| at.into())
+    }
+}
+
+impl Counts {
+    fn for_block(values: &[usize]) -> Self {
+        let mut active = values.iter().enumerate().filter(|&(_, &n)| n != 0);
+        let (first, &split) = active.next().unwrap();
+        let Some((last, _)) = active.next() else { return Self::Single(first) };
+        let used = 2 + active.count();
+        if used == 2 { return Self::Pair { first: first as u8, last: last as u8, split }; }
+        let wide = values.iter().filter(|&&n| n > u8::MAX as usize).count();
+        let sparse = size_of::<Index>() + used * size_of::<(u8, usize)>();
+        let mixed = if wide == 0 { BLOCK } else { BLOCK + size_of::<Index>() + wide * size_of::<(u8, usize)>() };
+        if sparse.min(mixed) >= size_of::<[usize; BLOCK]>() {
+            let mut data = Box::new([0; BLOCK]);
+            data[..values.len()].copy_from_slice(values);
+            return Self::Wide(data);
+        }
+        let mut packed = (mixed <= sparse).then(|| Box::new([0; BLOCK]));
+        let mut ends = Vec::with_capacity(if packed.is_some() { wide } else { used });
+        let mut sum = 0;
+        for (i, &n) in values.iter().enumerate() {
+            sum += n;
+            if n == 0 { continue; }
+            if let (Some(bytes), Ok(byte)) = (&mut packed, u8::try_from(n)) {
+                bytes[i] = byte;
+            } else {
+                ends.push((i as u8, sum));
+            }
+        }
+        if ends.is_empty() { return Self::Packed(packed.unwrap()); }
+        Self::Indexed(Box::new(Index { packed, ends: ends.into_boxed_slice() }))
+    }
 }
 
 struct Block {
@@ -68,16 +122,8 @@ impl Hits {
                 }
             }
             Counts::Uniform(values[0])
-        } else if let Some(offset) = values.iter().position(|&n| n == count) {
-            Counts::Single(offset)
-        } else if values.iter().all(|&n| n <= u8::MAX as usize) {
-            let mut packed = Box::new([0; BLOCK]);
-            for (dst, &n) in packed.iter_mut().zip(values) { *dst = n as u8; }
-            Counts::Packed(packed)
         } else {
-            let mut wide = Box::new([0; BLOCK]);
-            wide[..values.len()].copy_from_slice(values);
-            Counts::Wide(wide)
+            Counts::for_block(values)
         };
         self.lines.push(Block { first, end: self.count, counts });
     }
@@ -89,6 +135,8 @@ impl Hits {
         let offset = match &block.counts {
             Counts::Uniform(n) => rank / n,
             Counts::Single(offset) => *offset,
+            Counts::Pair { first, last, split } => usize::from(if rank < *split { *first } else { *last }),
+            Counts::Indexed(index) => index.line(rank)?,
             Counts::Packed(values) => locate(&values[..], rank)?,
             Counts::Wide(values) => locate(&values[..], rank)?,
         };
@@ -97,19 +145,41 @@ impl Hits {
 }
 
 pub fn context(snapshot: &Snapshot, target: usize) -> io::Result<String> {
-    let mut reader = BufReader::new(snapshot.reader());
+    read_context(BufReader::new(snapshot.reader()), target)
+}
+
+fn read_context(mut reader: impl BufRead, target: usize) -> io::Result<String> {
     for _ in 0..target.saturating_sub(5) {
         if reader.skip_until(b'\n')? == 0 { return Ok(String::new()); }
     }
-    let mut text = String::new();
+    use crate::archive_lines::LIMIT;
+    use std::io::Read;
+    let mut text = Vec::new();
     let mut line = Vec::new();
-    for _ in 0..105 {
-        if crate::archive_lines::read(&mut reader, &mut line, crate::archive_lines::LIMIT - text.len())?.is_none() { break; }
-        if text.len() + line.len() >= crate::archive_lines::LIMIT { return Err(crate::archive_lines::too_long()); }
-        text.push_str(std::str::from_utf8(&line).map_err(io::Error::other)?);
-        text.push('\n');
+    let before = target.min(5);
+    for index in 0..105 {
+        line.clear();
+        let limit = if index > before { LIMIT - text.len() } else { LIMIT };
+        if limit == 0 { break; }
+        let size = reader.by_ref().take(limit as u64).read_until(b'\n', &mut line)?;
+        if size == 0 { break; }
+        if line.last() != Some(&b'\n') {
+            if size == limit {
+                if index > before { break; }
+                if index == before { return Err(crate::archive_lines::too_long()); }
+                reader.skip_until(b'\n')?;
+                text.clear();
+                continue;
+            }
+            line.push(b'\n');
+        }
+        while text.len() + line.len() > LIMIT {
+            let end = text.iter().position(|&b| b == b'\n').unwrap();
+            text.drain(..=end);
+        }
+        text.extend_from_slice(&line);
     }
-    Ok(text)
+    String::from_utf8(text).map_err(io::Error::other)
 }
 
 #[cfg(test)]

@@ -59,35 +59,52 @@ fn word_start(chars: &[char], at: usize) -> bool {
     at == 0 || chars[at - 1].is_whitespace() || matches!(chars[at - 1], '(' | '[' | '"' | '\'' | '=' | ':' | '<')
 }
 
-pub fn find_links(text: &str) -> Vec<Link> {
+pub(crate) fn link_ranges(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
     let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
     let mut i = 0;
-    while i < chars.len() {
-        let url = SCHEMES.iter().any(|s| starts_with_at(&chars, i, s));
-        let drive = i + 2 < chars.len() && chars[i].is_ascii_alphabetic() && chars[i + 1] == ':' && (chars[i + 2] == '\\' || chars[i + 2] == '/') && word_start(&chars, i);
-        let unix = word_start(&chars, i)
-            && ((chars[i] == '/' && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric() || *c == '.' || *c == '_'))
-                || (chars[i] == '~' && chars.get(i + 1) == Some(&'/')));
-        if url || drive || unix {
-            let mut end = i;
-            while end < chars.len() && !stops(chars[end]) {
-                end += 1;
+    let mut byte = 0;
+    std::iter::from_fn(move || {
+        while i < chars.len() {
+            let url = SCHEMES.iter().any(|s| starts_with_at(&chars, i, s));
+            let drive = i + 2 < chars.len() && chars[i].is_ascii_alphabetic() && chars[i + 1] == ':' && (chars[i + 2] == '\\' || chars[i + 2] == '/') && word_start(&chars, i);
+            let unix = word_start(&chars, i)
+                && ((chars[i] == '/' && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric() || *c == '.' || *c == '_'))
+                    || (chars[i] == '~' && chars.get(i + 1) == Some(&'/')));
+            if url || drive || unix {
+                let mut end = i;
+                while end < chars.len() && !stops(chars[end]) {
+                    end += 1;
+                }
+                let end = trim_tail(&chars, i, end);
+                let start = byte;
+                byte += chars[i..end].iter().map(|c| c.len_utf8()).sum::<usize>();
+                let target = &text[start..byte];
+                let valid = if url { SCHEMES.iter().any(|s| target.len() > s.len() && starts_with_at(&chars, i, s)) }
+                    else if unix { target.matches('/').count() >= 2 || target.starts_with("~/") }
+                    else { target.len() > 3 };
+                if end > i {
+                    i = end;
+                    if valid { return Some(start..byte); }
+                    continue;
+                }
             }
-            let end = trim_tail(&chars, i, end);
-            let target: String = chars[i..end].iter().collect();
-            let valid = if url { SCHEMES.iter().any(|s| target.len() > s.len() && target.to_ascii_lowercase().starts_with(s)) } else if unix { target.matches('/').count() >= 2 || target.starts_with("~/") } else { target.len() > 3 };
-            if valid {
-                out.push(Link { start: i, end, target });
-                i = end;
-                continue;
-            }
-            i = end.max(i + 1);
-            continue;
+            byte += chars[i].len_utf8();
+            i += 1;
         }
-        i += 1;
-    }
-    out
+        None
+    })
+}
+
+pub fn find_links(text: &str) -> Vec<Link> {
+    let (mut byte, mut character) = (0, 0);
+    link_ranges(text).map(|range| {
+        let start = character + text[byte..range.start].chars().count();
+        let target = &text[range.clone()];
+        let end = start + target.chars().count();
+        byte = range.end;
+        character = end;
+        Link { start, end, target: target.into() }
+    }).collect()
 }
 
 pub(crate) fn has_file_suffix(path: &str) -> bool {
@@ -132,16 +149,7 @@ pub fn find_local_links(text: &str) -> Vec<Link> {
     if relative.is_empty() { return absolute; }
     if absolute.is_empty() { return relative; }
     let mut links = Vec::with_capacity(absolute.len() + relative.len());
-    let mut absolute = absolute.into_iter().peekable();
-    for link in relative {
-        while let Some(previous) = absolute.next_if(|item| item.end <= link.start) {
-            links.push(previous);
-        }
-        if absolute.peek().is_none_or(|item| item.start >= link.end) {
-            links.push(link);
-        }
-    }
-    links.extend(absolute);
+    links.extend(crate::intervals::preferred(absolute, relative, |link| (link.start, link.end)));
     links
 }
 

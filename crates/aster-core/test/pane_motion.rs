@@ -91,3 +91,38 @@ fn rearrange_labels_and_targets_fade_in_without_delaying_input() {
     assert_eq!(motion.settle(false, None, true, now + POP), (0.0, 0.0, false));
     assert_eq!(motion.settle(true, Some(BOUNDS), false, now + POP), (1.0, 1.0, false));
 }
+
+#[test]
+fn repeated_layout_skips_paths_until_the_tree_or_bounds_change() {
+    use crate::panes::COPIES;
+    fn tree(first: u64, count: u64, balanced: bool) -> Node {
+        if count == 1 { return Node::Leaf(first); }
+        let half = if balanced { count / 2 } else { 1 };
+        Node::Split { axis: Axis::Horizontal, ratio: 0.5, expanded: None,
+            a: Box::new(tree(first, half, balanced)), b: Box::new(tree(first + half, count - half, balanced)) }
+    }
+    let mut copies = Vec::new();
+    for balanced in [false, true] {
+        let mut root = tree(1, 64, balanced);
+        let mut motion = PaneMotion::default();
+        let mut layout = Layout::default();
+        for change in 0..4 {
+            match change {
+                1 => root.set_ratio(&[], 0.25),
+                2 => if let Node::Split { expanded, .. } = &mut root { *expanded = Some(2); },
+                3 => root = Node::Leaf(5),
+                _ => {}
+            }
+            let scale = if change == 2 { 2.0 } else { 1.0 };
+            let expected = root.layout_scaled(BOUNDS, 1.0, scale);
+            for repeat in 0..2 {
+                COPIES.set(0);
+                motion.place(&root, BOUNDS, 1.0, scale, &mut layout);
+                assert_eq!(layout, expected);
+                if repeat == 1 { copies.push(COPIES.get()); }
+                layout.panes.push((900, BOUNDS));
+            }
+        }
+    }
+    assert_eq!(copies, [0; 8]);
+}

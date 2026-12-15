@@ -88,3 +88,25 @@ fn private_focus_does_not_name_public_rows_or_saved_layouts() {
     let saved = a.config.profiles.iter().find(|p| p.layout.is_some()).unwrap();
     assert!(!saved.name.contains("sensitive"));
 }
+
+#[test]
+fn local_and_restored_remote_viewers_are_private_in_cli() {
+    use crate::file_viewer::{Document, SavedFile, Source};
+    let mut profile = Profile::new("remote", "Remote", "ssh", &["box"]);
+    profile.ssh = Some("box".into());
+    let mut a = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
+    a.open_default_tab();
+    let public = a.focused_pane().unwrap();
+    let doc = Arc::new(Document::from_text("\n".repeat(8192), false));
+    a.file_view_loaded(Source::Local("blank.txt".into()), Ok(doc.clone()), None, None);
+    let local = a.focused_pane().unwrap();
+    let remote = a.restore_file_view(&SavedFile::Remote { profile: "remote".into(), host: "box".into(), path: "/blank.txt".into(), transient: None });
+    a.tabs.push(crate::app::Tab::new(crate::panes::Node::Leaf(remote), remote));
+    a.file_view_loaded(Source::Remote { pane: public, path: "/blank.txt".into() }, Ok(doc), None, Some(remote));
+    for id in [local, remote] {
+        assert!(a.file_viewers.contains_key(&id));
+        assert!(a.panes[&id].profile.private);
+        assert!(!a.cli_target(id, false));
+    }
+    assert_eq!(a.cli_panes().iter().map(|p| p.id).collect::<Vec<_>>(), [public]);
+}

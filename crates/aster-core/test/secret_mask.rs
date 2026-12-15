@@ -178,6 +178,26 @@ fn cold_screen_never_exposes_the_middle_of_a_private_key() {
 }
 
 #[test]
+fn preview_cache_discards_changed_text_epoch_and_scroll_coordinates() {
+    use crate::search_previews::{Cache, CAPTURED};
+    let mut vt = Terminal::new(Size::new(12, 4), Options::default(), Arc::new(|_| {}));
+    vt.feed(b"abcdefghijklmneedle");
+    let mut regex = aster_vt::search::compile("needle", Default::default()).unwrap();
+    let hits = vt.buffer_matches(&mut regex, 0, 3, 10, None);
+    assert_eq!(hits.len(), 1);
+    let mut cache = Cache::default();
+    CAPTURED.set((0, 0));
+    for (coords, expected) in [((0, 0), 1), ((0, 0), 1), ((0, 1), 2), ((1, 1), 3)] {
+        assert_eq!(cache.capture(&vt, coords, &hits, || false).unwrap().len(), 1);
+        assert_eq!(CAPTURED.get().0, expected);
+    }
+    vt.feed(b"more");
+    assert!(cache.capture(&vt, (1, 1), &hits, || true).is_none());
+    assert_eq!(cache.capture(&vt, (1, 1), &hits, || false).unwrap().len(), 1);
+    assert_eq!(CAPTURED.get().0, 4);
+}
+
+#[test]
 fn masked_search_visits_prefix_once_and_reuses_wrapped_lines() {
     let mask = Patterns::compile(&[]).0;
     for command in [false, true] {
@@ -197,11 +217,13 @@ fn masked_search_visits_prefix_once_and_reuses_wrapped_lines() {
         let mut hits = vt.buffer_matches(&mut regex, top, 101, count, scope);
         assert_eq!(hits.len(), count);
         VISITS.set(0);
-        let batch = crate::search_previews::capture(&vt, &hits, || false).unwrap();
+        let mut cache = crate::search_previews::Cache::default();
+        let coords = vt.history_coordinates();
+        let batch = cache.capture(&vt, coords, &hits, || false).unwrap();
         assert_eq!(batch.len(), if command { 1 } else { count });
         crate::search_previews::apply(batch, &mask, &mut hits, None, || false).unwrap();
         assert_eq!(VISITS.get(), if command { 1 } else { 2000 + count });
-        assert!(crate::search_previews::capture(&vt, &hits, || true).is_none());
+        assert!(cache.capture(&vt, coords, &hits, || true).is_none());
         for hit in hits {
             let preview = hit.preview.unwrap();
             if command {
@@ -234,12 +256,9 @@ fn masked_tail_matches_full_redaction_for_blank_ends_and_multiline_secrets() {
         for text in ["", "\n", "a\r\nb\r\n", "a\n \n \n", "start\n-----BEGIN PRIVATE KEY-----\nYWJjZA==\n  \n", "x\nTOKEN=abc\nz   \n\n", "界\n\n\n🍀"] {
             let full = patterns.redact(text);
             for count in [0, 1, 2, 4, usize::MAX] {
-                for trim in [false, true] {
-                    let source = if trim { full.trim_end() } else { full.as_str() };
-                    let mut lines: Vec<_> = source.lines().rev().take(count).collect();
-                    lines.reverse();
-                    assert_eq!(patterns.redact_tail(text, count, trim), lines.join("\n"));
-                }
+                let mut lines: Vec<_> = full.trim_end().lines().rev().take(count).collect();
+                lines.reverse();
+                assert_eq!(patterns.redact_tail(text, count), lines.join("\n"));
             }
         }
     }
@@ -266,4 +285,41 @@ fn wrapped_screen_maps_only_the_window_and_refreshes_when_it_moves() {
         assert!(screen.lines.values().all(|line| line.cells.len() <= 4));
         assert!(!screen.row(0).is_empty());
     }
+}
+
+#[test]
+fn archive_masks_dense_and_overlapping_rules_with_bounded_writes() {
+    #[derive(Default)]
+    struct Sink { bytes: usize, peak: usize }
+    impl std::io::Write for Sink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.peak = self.peak.max(data.len());
+            self.bytes += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut peaks = Vec::new();
+    for (input, rules, hits) in [("x".repeat(262144), vec!["x".into()], 262144), ("xyx".repeat(65536), vec!["xy".into(), "yx".into()], 65536)] {
+        let patterns = Patterns::compile(&rules).0;
+        let mut output = Sink::default();
+        patterns.write_redacted(input.as_bytes(), &mut output).unwrap();
+        assert_eq!(output.bytes, hits * "[redacted]".len());
+        peaks.push(output.peak);
+    }
+    assert!(peaks.iter().all(|&peak| peak <= 8192), "writes {peaks:?}");
+}
+
+#[test]
+fn archive_mask_merge_keeps_adjacent_ranges_and_multiline_state() {
+    let patterns = Patterns::compile(&["xy".into(), "yx".into(), "é".into(), "^ ".into(), "^".into()]).0;
+    let input = "xyxéé?token=sample\r\n-----BEGIN PRIVATE KEY-----\r\n  xyx\r\n-----END PRIVATE KEY-----\npassword=\"abc\" end";
+    let mut out = Vec::new();
+    patterns.write_redacted(input.as_bytes(), &mut out).unwrap();
+    let mut state = PemState::default();
+    let expected = input.split('\n').map(|s| {
+        let body = s.trim_end_matches('\r');
+        patterns.redact_line(body, &mut state) + &s[body.len()..]
+    }).collect::<Vec<_>>().join("\n");
+    assert_eq!(String::from_utf8(out).unwrap(), expected);
 }

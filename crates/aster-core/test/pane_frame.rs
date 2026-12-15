@@ -24,3 +24,22 @@ fn capture_keeps_combining_marks_masked_spaces_and_wide_cells() {
     cells.capture(&t, 2, &Palette::DARK, false, |_, _, _| {});
     assert!(cells.ink.is_empty());
 }
+
+#[test]
+fn shared_storage_holds_the_largest_active_pane_across_frames() {
+    let vt = Terminal::new(aster_vt::Size::new(100, 80), Default::default(), std::sync::Arc::new(|_| {}));
+    let mut cells = Cells::default();
+    let mut instances = Vec::new();
+    for _ in 0..40 {
+        for rows in [80, 1] {
+            for line in 0..rows {
+                cells.capture(&vt, line, &Palette::DARK, true, |_, _, _| {});
+            }
+            assert_eq!(cells.ink.len(), 100 * rows);
+            cells.finish_pane(&mut instances);
+            assert!(cells.ink.is_empty());
+        }
+        cells.finish_frame(false);
+        assert!(cells.ink.capacity() >= 8000);
+    }
+}

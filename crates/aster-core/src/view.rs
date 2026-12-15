@@ -428,16 +428,9 @@ impl App {
         if sidebar_gap > 0.0 {
             g.dl.rect(self.chrome.profile_sidebar, theme.background);
         }
-        let gap = (1.0 * s).round().max(1.0);
         let tab = self.tabs.get(self.active);
-        if let Some(tab) = tab {
-            let zoom = tab.zoomed.map(crate::panes::Node::Leaf);
-            zoom.as_ref().unwrap_or(&tab.root).layout_into(content, gap, s, &mut self.layout);
-        } else {
-            self.layout = Default::default();
-        }
         let animate_panes = self.animations() && !matches!(self.drag, Drag::Splitter { .. } | Drag::SidebarResize { .. });
-        self.motion |= self.pane_motion.settle(tab.map(|t| t.key), content, &self.layout, tab.and_then(|t| t.zoomed), animate_panes, now);
+        self.motion |= self.pane_motion.update(tab, content, s, &mut self.layout, animate_panes, now);
         let floating = self.visible_floating();
         if let Some(pane) = floating {
             self.layout.panes.push((pane, crate::floating::floating_rect(content, s)));
@@ -1666,19 +1659,18 @@ impl App {
             row.background.clear();
             if cache_enabled { row.background.extend_from_slice(&g.dl.instances[start..]); }
         }
-        let images: Vec<_> = t.visible_images().collect();
-        let draw_images = |g: &mut Gfx<B>, above: bool| {
-            for image in images.iter().filter(|image| (image.z >= 0) == above) {
-                let x = ox + image.column as f32 * m.w + image.offset[0] as f32;
-                let y = oy + image.row as f32 * m.h + image.offset[1] as f32;
-                let target = Rect::new(x, y, image.pixels[0] as f32, image.pixels[1] as f32);
-                g.streamed_image(image.key,image.bitmap.size,&image.bitmap.rgba,target,image.uv);
+        let mut above = false;
+        for image in t.visible_images() {
+            if !above && image.z >= 0 {
+                std::mem::swap(&mut g.dl.instances, &mut self.frame_cells.foreground);
+                above = true;
             }
-        };
-        draw_images(g, false);
-        let above = g.dl.instances.len();
-        draw_images(g, true);
-        let foreground_images = g.dl.instances.split_off(above);
+            let x = ox + image.column as f32 * m.w + image.offset[0] as f32;
+            let y = oy + image.row as f32 * m.h + image.offset[1] as f32;
+            let target = Rect::new(x, y, image.pixels[0] as f32, image.pixels[1] as f32);
+            g.streamed_image(image.key,image.bitmap.size,&image.bitmap.rgba,target,image.uv);
+        }
+        if above { std::mem::swap(&mut g.dl.instances, &mut self.frame_cells.foreground); }
         let scrollbar = if has_matches { None } else { self.terminal_scrollbar(rect, &t) };
         let scroll = t.history().saturating_sub(t.display_offset()) as f32;
         let copy_cursor = self.copy_mode.filter(|mode| mode.pane == id).map(|mode| mode.line + t.display_offset() as i32).filter(|row| (0..t.size().rows as i32).contains(row));
@@ -1809,6 +1801,7 @@ impl App {
             }
             if block && cursor.line == line { row.generation = 0; }
         }
+        cache.finish_frame(self.resizing);
         self.panes.get_mut(&id).unwrap().row_cache = cache;
         g.dl.terminals.push(terminal_from..g.dl.instances.len());
         if let (Some(row), Some(mode)) = (copy_cursor, self.copy_mode) {
@@ -1838,8 +1831,7 @@ impl App {
                 g.dl.rect(Rect::new(x, y + (m.baseline * 0.62).round(), w, thin), rgb(fg));
             }
         }
-        g.dl.instances.extend(foreground_images);
-        self.frame_cells.clear();
+        self.frame_cells.finish_pane(&mut g.dl.instances);
         if let Some(link) = self.hover_link.as_ref().filter(|l| l.pane == id) {
             for &(line, start, end) in &link.segments {
                 let x = ox + start as f32 * m.w;

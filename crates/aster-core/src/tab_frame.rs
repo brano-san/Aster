@@ -35,6 +35,9 @@ impl App {
             LOCKS.with(|n| n.set(n.get() + 1));
             let terminal = pane.terminal.lock();
             let seq = terminal.output_seq();
+            if pane.status.panel_seq.replace(Some(seq)) != Some(seq) || index == self.active && pane.seen != seq {
+                self.workspace_index.get_mut().dirty = true;
+            }
             if index == self.active { pane.seen = seq; } else { frame.activity |= pane.seen != seq; }
             if frame.progress.is_none() {
                 if id == tab.focus { focused = terminal.progress(); }

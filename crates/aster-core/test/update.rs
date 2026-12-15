@@ -269,3 +269,43 @@ mod notice {
         assert_eq!(note_lines("## 1.0\n\n\n* **Bold** item\n- `code` item\nplain\n\n"), ["1.0", "", "\u{2022} Bold item", "\u{2022} code item", "plain"]);
     }
 }
+
+#[test]
+fn notes_rewrap_on_ui_family_change() {
+    use crate::{app::App, config::Config, support::Mono};
+    use aster_gfx::text::{FontMetrics, FontStyle, Gfx, GlyphBitmap, GlyphKey, ShapedText, TextBackend};
+    struct Family(bool);
+    impl TextBackend for Family {
+        fn set_ui_family(&mut self, name: &str) -> bool { self.0 = name == "wide"; true }
+        fn shape(&mut self, text: &str, style: FontStyle, out: &mut ShapedText) {
+            Mono.shape(text, style, out);
+            if self.0 {
+                out.width *= 2.0;
+                for glyph in &mut out.glyphs {
+                    glyph.x *= 2.0;
+                    glyph.cluster_x *= 2.0;
+                }
+            }
+        }
+        fn rasterize(&mut self, key: GlyphKey, out: &mut GlyphBitmap) -> bool { Mono.rasterize(key, out) }
+        fn metrics(&mut self, style: FontStyle) -> FontMetrics { Mono.metrics(style) }
+    }
+    let mut a = App::new(Config::default(), vec![], true, None, std::sync::Arc::new(|| {}));
+    let mut g = Gfx::new(Family(false), 1024);
+    a.set_viewport(1000, 700, 1.0);
+    let notes = "one two three four five ".repeat(20);
+    let release = Release { version: "9.1.0".into(), notes: notes.clone(), url: String::new(), signature: String::new() };
+    a.on_update(UpdateEvent::Checked { manual: true, found: Ok(Some(release)) });
+    a.press_update(NoticeButton::Notes);
+    a.frame(&mut g, false);
+    let previous = a.update_notice().unwrap().wrapped.len();
+    let mut config = a.config().clone();
+    config.appearance.ui_font = "wide".into();
+    a.set_config(config);
+    a.frame(&mut g, false);
+    let notice = a.update_notice().unwrap();
+    let (width, style, ..) = notice.wrap_key.unwrap();
+    assert!(notice.wrapped.len() > previous);
+    assert!(notice.wrapped.iter().all(|line| g.measure(line, style) <= width));
+    assert!(notice.wrapped.join(" ").split_whitespace().eq(notes.split_whitespace()));
+}

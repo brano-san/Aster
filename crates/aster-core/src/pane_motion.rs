@@ -1,5 +1,5 @@
 use crate::motion::{Tween, POP, RESIZE};
-use crate::panes::{Axis, Layout, PaneId, Splitter};
+use crate::panes::{Axis, Layout, Node, PaneId, Splitter};
 use crate::rect_motion::RectMotion;
 use aster_gfx::render::Rect;
 use std::collections::BTreeMap;
@@ -8,6 +8,8 @@ use std::time::Instant;
 #[derive(Default)]
 pub(crate) struct PaneMotion {
     scope: Option<(u64, Rect)>,
+    target: Option<Box<TargetLayout>>,
+    moving: bool,
     zoom: Option<PaneId>,
     headers: Vec<PaneId>,
     panes: BTreeMap<PaneId, RectMotion>,
@@ -45,7 +47,42 @@ fn reveal(pane: Rect, zoomed: Rect) -> Rect {
     }
 }
 
+struct TargetLayout {
+    root: Node,
+    bounds: Rect,
+    gap: f32,
+    scale: f32,
+    panes: usize,
+}
+
 impl PaneMotion {
+    pub(crate) fn place(&mut self, root: &Node, bounds: Rect, gap: f32, scale: f32, layout: &mut Layout) -> bool {
+        if let Some(previous) = &self.target {
+            if layout.panes.len() >= previous.panes && previous.bounds == bounds && previous.scale == scale
+                && previous.gap == gap && &previous.root == root {
+                layout.panes.truncate(previous.panes);
+                return false;
+            }
+        }
+        root.layout_into(bounds, gap, scale, layout);
+        self.target = Some(Box::new(TargetLayout { root: root.clone(), bounds, gap, scale, panes: layout.panes.len() }));
+        true
+    }
+
+    pub(crate) fn update(&mut self, tab: Option<&crate::app::Tab>, bounds: Rect, scale: f32, layout: &mut Layout, animate: bool, now: Instant) -> bool {
+        let Some(tab) = tab else {
+            *layout = Layout::default();
+            *self = Self::default();
+            return false;
+        };
+        let zoom = tab.zoomed.map(Node::Leaf);
+        let gap = scale.round().max(1.0);
+        let changed = self.place(zoom.as_ref().unwrap_or(&tab.root), bounds, gap, scale, layout);
+        if !changed && !self.moving && self.scope == Some((tab.key, bounds)) && self.zoom == tab.zoomed { return false; }
+        self.moving = self.settle(Some(tab.key), bounds, layout, tab.zoomed, animate, now);
+        self.moving
+    }
+
     pub fn settle(&mut self, tab: Option<u64>, bounds: Rect, layout: &Layout, zoom: Option<PaneId>, animate: bool, now: Instant) -> bool {
         let scope = tab.map(|key| (key, bounds));
         let same_panes = self.panes.len() == layout.panes.len() && layout.panes.iter().all(|(id, _)| self.panes.contains_key(id));
@@ -60,7 +97,8 @@ impl PaneMotion {
         };
         let mut moving = false;
         if !same_panes {
-            self.panes.retain(|id, _| layout.panes.iter().any(|(pane, _)| pane == id));
+            let live: std::collections::BTreeSet<_> = layout.panes.iter().map(|&(id, _)| id).collect();
+            self.panes.retain(|id, _| live.contains(id));
         }
         for &(id, rect) in &layout.panes {
             let tween = self.panes.entry(id).or_insert_with(|| {
@@ -75,7 +113,8 @@ impl PaneMotion {
             moving |= tween.aim(rect, animate, now, RESIZE);
         }
         if self.splitters.len() != layout.splitters.len() || layout.splitters.iter().any(|sp| !self.splitters.contains_key(&sp.path)) {
-            self.splitters.retain(|path, _| layout.splitters.iter().any(|splitter| &splitter.path == path));
+            let live: std::collections::BTreeSet<_> = layout.splitters.iter().map(|splitter| splitter.path.as_slice()).collect();
+            self.splitters.retain(|path, _| live.contains(path.as_slice()));
         }
         for splitter in &layout.splitters {
             let fresh = if let Some((_, at)) = sources.iter().find(|(sp, _)| sp.path == splitter.path) {

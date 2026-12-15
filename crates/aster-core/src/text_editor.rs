@@ -31,7 +31,7 @@ pub(crate) struct TextEditor {
     cursor: usize,
     anchor: Option<usize>,
     preferred_column: Option<usize>,
-    starts: Vec<usize>,
+    starts: crate::editor_lines::Lines,
     pub top: usize,
     pub left: usize,
     undo: VecDeque<Edit>,
@@ -45,20 +45,9 @@ impl TextEditor {
     }
 
     pub fn verbatim(text: String) -> Self {
-        let starts = text.match_indices('\n').map(|(i, _)| i + 1).collect();
+        let mut starts = crate::editor_lines::Lines::default();
+        starts.update(&text, 0..0, text.len());
         Self { text, starts, ..Self::default() }
-    }
-
-    fn update_lines(&mut self, range: &Range<usize>, text: &str) {
-        let first = self.starts.partition_point(|&i| i <= range.start);
-        let last = self.starts.partition_point(|&i| i <= range.end);
-        if range.len() != text.len() {
-            for i in &mut self.starts[last..] { *i = *i - range.len() + text.len(); }
-        }
-        self.starts.splice(first..last, text.match_indices('\n').map(|(i, _)| range.start + i + 1));
-        if self.starts.capacity() > 4096 && self.starts.len() < self.starts.capacity() / 4 {
-            self.starts.shrink_to_fit();
-        }
     }
 
     pub fn replace_selection(&mut self, text: &str) -> bool { self.replace(self.selection(), text) }
@@ -77,13 +66,13 @@ impl TextEditor {
     }
 
     fn start(&self, row: usize) -> usize {
-        if row == 0 { 0 } else { self.starts[row - 1] }
+        self.starts.start(row)
     }
 
     pub fn lines_from(&self, row: usize) -> impl Iterator<Item = (usize, &str)> {
         (row..self.line_count()).map(|i| {
             let start = self.start(i);
-            let end = self.starts.get(i).map_or(self.text.len(), |next| next - 1);
+            let end = if i < self.starts.len() { self.start(i + 1) - 1 } else { self.text.len() };
             (start, &self.text[start..end])
         })
     }
@@ -91,7 +80,7 @@ impl TextEditor {
     fn line_count(&self) -> usize { self.starts.len() + 1 }
 
     pub fn cursor_position(&self) -> (usize, usize) {
-        let row = self.starts.partition_point(|&i| i <= self.cursor);
+        let row = self.starts.row(self.cursor);
         (row, self.text[self.start(row)..self.cursor].chars().count())
     }
 
@@ -130,15 +119,17 @@ impl TextEditor {
         let (prefix, suffix) = changed(&self.text[range.clone()], text);
         let range = range.start + prefix..range.end - suffix;
         let text = &text[prefix..text.len() - suffix];
-        self.update_lines(&range, text);
         let start = range.start;
         let removed = if range == (0..self.text.len()) {
-            std::mem::replace(&mut self.text, text.to_owned())
+            let mut replacement = String::with_capacity(text.len() + if text.len() >= 4096 { 64 } else { 0 });
+            replacement.push_str(text);
+            std::mem::replace(&mut self.text, replacement)
         } else {
             let removed = self.text[range.clone()].to_owned();
             self.text.replace_range(range, text);
             removed
         };
+        self.starts.update(&self.text, start..start + removed.len(), text.len());
         let edit = Edit { start, removed, inserted: text.len(), after, cursor: self.cursor, anchor: self.anchor };
         self.move_to(after, false);
         for discarded in self.redo.drain(..) { self.history_bytes -= discarded.removed.capacity(); }
@@ -169,7 +160,6 @@ impl TextEditor {
         let Some(mut edit) = history.pop_back() else { return false };
         self.history_bytes -= edit.removed.capacity();
         let range = edit.start..edit.start + edit.inserted;
-        self.update_lines(&range, &edit.removed);
         edit.inserted = edit.removed.len();
         if range == (0..self.text.len()) {
             std::mem::swap(&mut self.text, &mut edit.removed);
@@ -178,6 +168,7 @@ impl TextEditor {
             self.text.replace_range(range, &edit.removed);
             edit.removed = next;
         }
+        self.starts.update(&self.text, edit.start..edit.start + edit.removed.len(), edit.inserted);
         if redo {
             self.move_to(edit.after, false);
         } else {

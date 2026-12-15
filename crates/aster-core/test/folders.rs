@@ -261,3 +261,36 @@ fn output_probes_coalesce_but_commands_copy_and_pid_changes_are_immediate() {
     a.observe_folder_at(id, next);
     rx.try_recv().unwrap().run(|pid| { assert_eq!(pid, 43); None });
 }
+
+#[test]
+fn folder_rechecks_after_inflight_probe() {
+    use std::time::{Duration, Instant};
+    for changed in ["output", "reported", "pid", "generation"] {
+        let (mut a, id, rx) = app();
+        let start = Instant::now();
+        a.config.appearance.pane_titles = true;
+        a.observe_folder_at(id, start);
+        rx.try_recv().unwrap().run(|_| {
+            for tick in [100, 200, 400] {
+                a.panes[&id].terminal.lock().feed(b"x");
+                a.observe_folder_at(id, start + Duration::from_millis(tick));
+            }
+            a.poll_folder_timers(start + Duration::from_millis(500));
+            assert!(rx.try_recv().is_err());
+            match changed {
+                "reported" => a.panes[&id].terminal.lock().feed(b"\x1b]7;file:///current\x07"),
+                "pid" => a.set_pane_pid(id, 43),
+                "generation" => a.panes.get_mut(&id).unwrap().generation += 1,
+                _ => {}
+            }
+            Some("old".into())
+        });
+        a.poll_folders();
+        if changed == "output" {
+            rx.try_recv().unwrap().run(|_| Some("new".into()));
+            a.poll_folders();
+            assert_eq!(a.pane_cwd(id).as_deref(), Some("new"));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}

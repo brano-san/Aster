@@ -145,10 +145,43 @@ struct CachedDocument {
     first: i32,
     byte_ends: Vec<usize>,
     coordinates: (u64, i64),
-    selected: bool,
+    history_selected: bool,
 }
 
 impl CachedDocument {
+    fn selection(&self, term: &Terminal, start: usize, end: usize) -> Vec<(usize, usize)> {
+        let lines = &self.document.lines;
+        let begin = lines.partition_point(|line| line.end <= start);
+        let limit = lines.partition_point(|line| line.start < end);
+        let span = |i: usize| {
+            let byte = self.byte_ends[i];
+            let newline = byte > 0 && self.document.value.as_bytes()[byte - 1] == b'\n';
+            let line = &lines[i];
+            let stop = line.end.saturating_sub(usize::from(newline)).min(end);
+            let from = line.start.max(start);
+            (from < stop).then(|| (i, from - line.start, stop - line.start - 1))
+        };
+        let Some((a, first, _)) = (begin..limit).find_map(span) else { return Vec::new() };
+        let (b, _, last) = (begin..limit).rev().find_map(span).unwrap();
+        let col = |i: usize, index: usize| {
+            let at = self.first + i as i32;
+            let mut offset = 0;
+            let mut result = None;
+            term.buffer_cells(at, at, |visible| {
+                if visible.cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { return; }
+                let next = offset + 1 + visible.cell.zerowidth().map_or(0, |extra| extra.len());
+                if (offset..next).contains(&index) { result = Some(visible.col); }
+                offset = next;
+            });
+            result
+        };
+        match (col(a, first), col(b, last)) {
+            (Some(x), Some(_)) if a == b && first == last => vec![(a, x)],
+            (Some(x), Some(y)) => vec![(a, x), (b, y)],
+            _ => Vec::new(),
+        }
+    }
+
     fn history_line(&self, at: i32) -> Option<(&str, usize)> {
         let index = usize::try_from(at - self.first).ok()?;
         if index + 1 >= self.byte_ends.len() { return None; }
@@ -165,6 +198,11 @@ pub(crate) struct DocumentCache {
 }
 
 impl DocumentCache {
+    fn current(&self, source: &crate::app::Shared, term: &Terminal, bounds: Rect, metrics: Metrics) -> Option<&CachedDocument> {
+        let geometry = Geometry { size: term.size(), offset: term.display_offset(), bounds, metrics };
+        self.cached.as_ref().filter(|old| old.source.ptr_eq(&std::sync::Arc::downgrade(source)) && old.geometry == geometry && old.seq == term.seq())
+    }
+
     fn document(&mut self, source: &crate::app::Shared, bounds: Rect, metrics: Metrics, now: std::time::Instant) -> Document {
         let mut term = source.lock();
         let geometry = Geometry { size: term.size(), offset: term.display_offset(), bounds, metrics };
@@ -181,14 +219,14 @@ impl DocumentCache {
             }
         }
         let coordinates = term.history_coordinates();
-        let selected = term.has_selection();
-        let previous = self.cached.as_ref().filter(|old| !selected && !old.selected && old.source.ptr_eq(&weak)
-            && old.geometry.size == geometry.size && old.geometry.offset != geometry.offset && old.coordinates == coordinates
-            && old.output == term.output_seq() && old.seq.wrapping_add(1) == term.seq());
+        let history_selected = term.has_selection() && (geometry.offset != 0 || term.selected_columns(0).is_some()
+            || !(1..geometry.size.rows).any(|line| term.selected_columns(line).is_some()));
+        let previous = self.cached.as_ref().filter(|old| !history_selected && !old.history_selected && old.source.ptr_eq(&weak)
+            && old.geometry.size == geometry.size && old.coordinates == coordinates && old.output == term.output_seq());
         let Projection { text, first, byte_ends, .. } = Projection::new(&term, bounds, metrics, 0..0, previous);
         let document = Document::from(text);
         self.cached = Some(CachedDocument { source: weak, geometry, seq: term.seq(), output: term.output_seq(), at: now, document: document.clone(),
-            first, byte_ends, coordinates, selected });
+            first, byte_ends, coordinates, history_selected });
         document
     }
 }
@@ -353,10 +391,15 @@ impl App {
         let Some((bounds, metrics)) = self.accessible_terminal_geometry(pane) else { return };
         let Some(source) = self.terminal(pane) else { return };
         let mut term = source.lock();
-        let projection = Projection::new(&term, bounds, metrics, 0..0, None);
-        let lines = &projection.text.lines;
+        let rebuilt;
+        let (first, lines) = if let Some(cached) = self.document_cache.current(source, &term, bounds, metrics) {
+            (cached.first, &cached.document.lines)
+        } else {
+            rebuilt = Projection::new(&term, bounds, metrics, 0..0, None);
+            (rebuilt.first, &rebuilt.text.lines)
+        };
         if lines.last().is_none_or(|line| offset > line.end) { return; }
-        let row = projection.first + lines.partition_point(|line| line.end <= offset).min(lines.len() - 1) as i32;
+        let row = first + lines.partition_point(|line| line.end <= offset).min(lines.len() - 1) as i32;
         let old = term.display_offset() as i32;
         let bottom = term.size().rows as i32 - 1;
         if top.is_none() && (0..=bottom).contains(&(row + old)) { return; }
@@ -373,18 +416,24 @@ impl App {
         }
         let Some(pane) = self.focused_pane().filter(|pane| terminal_id(*pane) == node) else { return };
         let Some((bounds, metrics)) = self.accessible_terminal_geometry(pane) else { return };
-        let Some(terminal) = self.terminal(pane) else { return };
-        let mut terminal = terminal.lock();
+        let Some(source) = self.terminal(pane) else { return };
+        let mut terminal = source.lock();
         if start > end { return; }
-        let projection = Projection::new(&terminal, bounds, metrics, start..end, None);
-        if projection.text.lines.last().is_none_or(|line| end > line.end) { return; }
+        let (base, positions) = if let Some(cached) = self.document_cache.current(source, &terminal, bounds, metrics) {
+            if cached.document.lines.last().is_none_or(|line| end > line.end) { return; }
+            (cached.first, cached.selection(&terminal, start, end))
+        } else {
+            let projection = Projection::new(&terminal, bounds, metrics, start..end, None);
+            if projection.text.lines.last().is_none_or(|line| end > line.end) { return; }
+            (projection.first, projection.positions)
+        };
         if start == end {
             terminal.clear_selection();
         } else {
-            let Some(&(line, col)) = projection.positions.first() else { return };
-            let point = |line: usize, col| aster_vt::Point::new(aster_vt::Line(projection.first + line as i32), aster_vt::Column(col));
+            let Some(&(line, col)) = positions.first() else { return };
+            let point = |line: usize, col| aster_vt::Point::new(aster_vt::Line(base + line as i32), aster_vt::Column(col));
             let first = point(line, col);
-            let last = projection.positions.last().map_or(first, |&(line, col)| point(line, col));
+            let last = positions.last().map_or(first, |&(line, col)| point(line, col));
             terminal.start_selection(SelectionType::Simple, first, Side::Left);
             terminal.update_selection(last, Side::Right);
         }
@@ -429,31 +478,24 @@ impl Projection {
         let mut byte_ends = Vec::with_capacity(count);
         let mut length = 0;
         let mut selection_ended = false;
-        for line in 0..count {
+        let bounds_at = |line: usize| {
             let at = first + line as i32;
-            let rect = Rect::new(bounds.x, bounds.y + (at - viewport) as f32 * metrics.h, size.cols as f32 * metrics.w, metrics.h);
-            let line_bounds = clipped(rect, bounds);
-            if let Some(old) = previous.filter(|_| at < 0 && line_bounds.h == 0.0 && line + 1 < count) {
-                if let Some(value) = old.history_line(at) {
-                    let start = length;
-                    text.value.push_str(value.0);
-                    length += value.1;
-                    text.lines.push(TextLine { start, end: length, bounds: line_bounds, offsets: Vec::new() });
-                    byte_ends.push(text.value.len());
-                    continue;
-                }
+            clipped(Rect::new(bounds.x, bounds.y + (at - viewport) as f32 * metrics.h, size.cols as f32 * metrics.w, metrics.h), bounds)
+        };
+        let cached = |line: usize| {
+            let at = first + line as i32;
+            previous.filter(|_| at < 0 && line + 1 < count && bounds_at(line).h == 0.0)?.history_line(at)
+        };
+        let mut append = |line: usize, row: &mut Row, reuse: Option<(&str, usize)>| {
+            let line_bounds = bounds_at(line);
+            if let Some((value, chars)) = reuse {
+                let start = length;
+                text.value.push_str(value);
+                length += chars;
+                text.lines.push(TextLine { start, end: length, bounds: line_bounds, offsets: Vec::new() });
+                byte_ends.push(text.value.len());
+                return;
             }
-            row.cells.clear();
-            row.wrapped = false;
-            terminal.buffer_cells(at, at, |visible| {
-                let cell = visible.cell;
-                row.wrapped |= cell.flags.contains(Flags::WRAPLINE);
-                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { return; }
-                let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-                let entry = |character| CellText { character, col: visible.col, width, selected: visible.selected };
-                row.cells.push(entry(cell.c));
-                if let Some(combining) = cell.zerowidth() { row.cells.extend(combining.iter().copied().map(entry)); }
-            });
             if !row.wrapped {
                 while row.cells.last().is_some_and(|cell| {
                     cell.character == ' ' && !cell.selected && (line != cursor_line || cursor.shape == CursorShape::Hidden || cell.col >= cursor.col)
@@ -491,6 +533,39 @@ impl Projection {
             }
             byte_ends.push(text.value.len());
             text.lines.push(TextLine { start, end: length, bounds: line_bounds, offsets });
+            row.cells.clear();
+            row.wrapped = false;
+        };
+        let mut line = 0;
+        while line < count {
+            if let Some(value) = cached(line) {
+                append(line, &mut row, Some(value));
+                line += 1;
+                continue;
+            }
+            let start = line;
+            let end = if previous.is_none() { count } else { (line + 1..count).find(|&n| cached(n).is_some()).unwrap_or(count) };
+            #[cfg(test)]
+            tests::BUFFER_PASSES.set(tests::BUFFER_PASSES.get() + 1);
+            terminal.buffer_cells(first + start as i32, first + end as i32 - 1, |visible| {
+                if visible.col == 0 {
+                    while line < start + visible.line {
+                        append(line, &mut row, None);
+                        line += 1;
+                    }
+                }
+                let cell = visible.cell;
+                row.wrapped |= cell.flags.contains(Flags::WRAPLINE);
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { return; }
+                let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+                let entry = |character| CellText { character, col: visible.col, width, selected: visible.selected };
+                row.cells.push(entry(cell.c));
+                if let Some(combining) = cell.zerowidth() { row.cells.extend(combining.iter().copied().map(entry)); }
+            });
+            while line < end {
+                append(line, &mut row, None);
+                line += 1;
+            }
         }
         Self { first, text, positions, byte_ends }
     }

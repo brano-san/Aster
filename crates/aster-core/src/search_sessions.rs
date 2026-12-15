@@ -4,7 +4,7 @@ use crate::overlay::{OverlayKind, Pick};
 use crate::panes::PaneId;
 use aster_vt::buffer_text::{BufferMatch, OutputFilter};
 use aster_vt::search::SearchOptions;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ pub(crate) fn next_id() -> u64 {
 }
 
 struct Source {
+    previews: crate::search_previews::Cache,
     pane: PaneId,
     buffer: SearchBuffer,
     title: String,
@@ -33,7 +34,7 @@ struct Source {
 enum SearchBuffer {
     Live(Shared),
     Saved { terminal: Shared, history: Arc<[String]> },
-    Replay(Shared),
+    Replay(Shared, std::sync::Weak<[String]>),
 }
 
 impl SearchBuffer {
@@ -53,7 +54,7 @@ impl SearchBuffer {
         };
         if let Some(mut replay) = replay {
             replay.feed_saved_output(&crate::session::restore_history_text(history));
-            *self = Self::Replay(Arc::new(aster_vt::FairMutex::new(replay)));
+            *self = Self::Replay(Arc::new(aster_vt::FairMutex::new(replay)), Arc::downgrade(history));
         } else {
             *self = Self::Live(terminal.clone());
         }
@@ -77,8 +78,28 @@ pub struct Request {
     patterns: Option<Arc<crate::secret_mask::Patterns>>,
 }
 
+enum Snapshot {
+    Live(std::sync::Weak<aster_vt::FairMutex<aster_vt::Terminal>>, u64),
+    Replay(std::sync::Weak<[String]>, aster_vt::Size),
+}
+
+impl Snapshot {
+    fn current(&self, pane: &crate::app::Pane) -> bool {
+        match self {
+            Self::Live(terminal, epoch) => terminal.as_ptr() == Arc::as_ptr(&pane.terminal)
+                && pane.terminal.lock().history_coordinates().0 == *epoch,
+            Self::Replay(history, size) => pane.restore_buffer.as_ref().is_some_and(|saved| history.ptr_eq(&Arc::downgrade(saved))) && {
+                let live = pane.terminal.lock();
+                live.output_seq() == 0 && live.size() == *size
+            },
+        }
+    }
+}
+
 pub struct Reply {
     id: u64,
+    snapshots: BTreeMap<PaneId, Snapshot>,
+    changed: bool,
     hits: Result<Vec<Hit>, SearchError>,
 }
 
@@ -91,9 +112,11 @@ impl Request {
     pub fn run(self) -> Option<Reply> { self.run_chunks(|_| {}) }
 
     pub(crate) fn run_chunks(mut self, mut after_chunk: impl FnMut(PaneId)) -> Option<Reply> {
+        let mut snapshots = BTreeMap::new();
+        let mut changed = false;
         let mut regex = match aster_vt::search::compile(&self.query, self.options) {
             Ok(regex) => regex,
-            Err(_) => return Some(Reply { id: self.id, hits: Err(SearchError::Regex) }),
+            Err(_) => return Some(Reply { id: self.id, snapshots: BTreeMap::new(), changed: false, hits: Err(SearchError::Regex) }),
         };
         let mut hits = Vec::new();
         let mut remaining = MAX_ROWS;
@@ -103,12 +126,12 @@ impl Request {
             }
             source.buffer.prepare();
             let mut terminal = match &source.buffer {
-                SearchBuffer::Live(terminal) | SearchBuffer::Replay(terminal) => terminal.lock(),
+                SearchBuffer::Live(terminal) | SearchBuffer::Replay(terminal, _) => terminal.lock(),
                 SearchBuffer::Saved { .. } => unreachable!(),
             };
             let scope = if let Some(command) = source.command {
                 let Some(bounds) = terminal.command_bounds(command) else {
-                    return Some(Reply { id: self.id, hits: Err(SearchError::CommandExpired) });
+                    return Some(Reply { id: self.id, snapshots: BTreeMap::new(), changed: false, hits: Err(SearchError::CommandExpired) });
                 };
                 Some(bounds)
             } else {
@@ -121,6 +144,8 @@ impl Request {
                 None => bottom,
                 Some((previous, _)) if previous != epoch => {
                     drop(terminal);
+                    snapshots.remove(&source.pane);
+                    changed = true;
                     hits.retain(|hit: &Hit| hit.pane != source.pane);
                     continue;
                 }
@@ -142,9 +167,16 @@ impl Request {
                 Some(scope) => terminal.filtered_command_matches(&mut regex, first..=newest, limit, scope, self.filter),
                 None => terminal.buffer_matches(&mut regex, first, newest, limit, None),
             };
+            if !found.is_empty() {
+                snapshots.entry(source.pane).or_insert_with(|| match &source.buffer {
+                    SearchBuffer::Live(shared) => Snapshot::Live(Arc::downgrade(shared), epoch),
+                    SearchBuffer::Replay(_, history) => Snapshot::Replay(history.clone(), terminal.size()),
+                    SearchBuffer::Saved { .. } => unreachable!(),
+                });
+            }
             let cancelled = || self.cancelled.load(Ordering::Relaxed);
             if let Some(patterns) = &self.patterns {
-                let batch = crate::search_previews::capture(&terminal, &found, cancelled)?;
+                let batch = source.previews.capture(&terminal, (epoch, offset), &found, cancelled)?;
                 drop(terminal);
                 crate::search_previews::apply(batch, patterns, &mut found, scope, cancelled)?;
             } else {
@@ -159,14 +191,14 @@ impl Request {
             }
             if first > oldest && source.rows < MAX_ROWS_PER_PANE {
                 source.next_line = Some((epoch, offset + i64::from(first) - 1));
-                if matches!(&source.buffer, SearchBuffer::Replay(_)) {
+                if matches!(&source.buffer, SearchBuffer::Replay(..)) {
                     self.sources.push_front(source);
                 } else {
                     self.sources.push_back(source);
                 }
             }
         }
-        (!self.cancelled.load(Ordering::Relaxed)).then_some(Reply { id: self.id, hits: Ok(hits) })
+        (!self.cancelled.load(Ordering::Relaxed)).then_some(Reply { id: self.id, snapshots, changed, hits: Ok(hits) })
     }
 }
 
@@ -249,7 +281,7 @@ impl App {
                     self.dirty = true;
                     return;
                 };
-                VecDeque::from([Source { pane, buffer: SearchBuffer::Live(terminal), title: String::new(), command: Some(command), next_line: None, rows: 0 }])
+                VecDeque::from([Source { previews: Default::default(), pane, buffer: SearchBuffer::Live(terminal), title: String::new(), command: Some(command), next_line: None, rows: 0 }])
             }
             _ => self.session_sources(),
         };
@@ -286,7 +318,7 @@ impl App {
                         source_title.push_str(" · ");
                         source_title.push_str(name);
                     }
-                    sources.push_back(Source { pane, buffer: SearchBuffer::findable(p), title: source_title, command: None, next_line: None, rows: 0 });
+                    sources.push_back(Source { previews: Default::default(), pane, buffer: SearchBuffer::findable(p), title: source_title, command: None, next_line: None, rows: 0 });
                 }
             }
             if sources.len() == MAX_PANES {
@@ -297,13 +329,13 @@ impl App {
         if remaining != 0 {
             sources.extend(self.hidden_workspace_search_panes().into_iter().take(remaining).filter_map(|(pane, title)| {
                 let buffer = SearchBuffer::findable(self.panes.get(&pane)?);
-                Some(Source { pane, buffer, title, command: None, next_line: None, rows: 0 })
+                Some(Source { previews: Default::default(), pane, buffer, title, command: None, next_line: None, rows: 0 })
             }));
         }
         sources
     }
 
-    pub fn session_search_reply(&mut self, reply: Reply) {
+    pub fn session_search_reply(&mut self, mut reply: Reply) {
         let Some(overlay) = self.overlay.as_mut().filter(|overlay| overlay.kind.searches_output()) else { return };
         if reply.id != self.session_search.id {
             return;
@@ -314,7 +346,10 @@ impl App {
             Err(SearchError::Regex) => Some("Invalid regular expression"),
             Err(SearchError::CommandExpired) => Some("This command is no longer in the buffer"),
         };
+        let count = reply.snapshots.len();
+        reply.snapshots.retain(|id, snapshot| self.panes.get(id).is_some_and(|pane| snapshot.current(pane)));
         self.session_search.hits = reply.hits.unwrap_or_default();
+        self.session_search.hits.retain(|hit| reply.snapshots.contains_key(&hit.pane));
         let mask = self.secret_patterns.as_ref().filter(|_| self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies);
         overlay.replace_results(self.session_search.hits.iter().enumerate().map(|(index, hit)| {
             let label = hit.found.preview.as_ref().map(|preview| preview.text.clone()).unwrap_or_else(|| {
@@ -328,6 +363,11 @@ impl App {
             if let Some(range) = hit.found.preview.as_ref().and_then(|preview| preview.highlight.clone()) {
                 ranges.push(range);
             }
+        }
+        if reply.changed || reply.snapshots.len() != count {
+            self.session_search.status = Some("Output changed. Searching again…");
+            self.session_search.due = Some(self.clock() + DEBOUNCE);
+            self.schedule_timer();
         }
         self.dirty = true;
     }

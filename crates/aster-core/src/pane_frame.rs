@@ -17,12 +17,34 @@ pub(crate) struct Ink {
 pub(crate) struct Cells {
     pub ink: Vec<Ink>,
     pub marks: Vec<char>,
+    pub foreground: Vec<aster_gfx::render::Instance>,
+    peak: [usize; 3],
+    frames: u8,
 }
 
 impl Cells {
     pub fn clear(&mut self) {
         self.ink.clear();
         self.marks.clear();
+    }
+
+    pub fn finish_pane(&mut self, instances: &mut Vec<aster_gfx::render::Instance>) {
+        self.peak[0] = self.peak[0].max(self.ink.len());
+        self.peak[1] = self.peak[1].max(self.marks.len());
+        self.peak[2] = self.peak[2].max(self.foreground.len());
+        instances.append(&mut self.foreground);
+        self.clear();
+    }
+
+    pub fn finish_frame(&mut self, resizing: bool) {
+        if resizing { return; }
+        self.frames += 1;
+        if self.frames < 16 { return; }
+        self.frames = 0;
+        let [ink, marks, images] = std::mem::take(&mut self.peak);
+        trim(&mut self.ink, ink.max(2048));
+        trim(&mut self.marks, marks.max(256));
+        trim(&mut self.foreground, images.max(16));
     }
 
     pub fn capture(&mut self, terminal: &Terminal, line: usize, palette: &Palette, masked: bool, mut paint: impl FnMut(usize, usize, Rgb)) {
@@ -56,6 +78,10 @@ impl Cells {
         });
         if let Some((start, end, color)) = run { paint(start, end - start, color); }
     }
+}
+
+pub(crate) fn trim<T>(items: &mut Vec<T>, needed: usize) {
+    if items.capacity() > needed.saturating_mul(2) { items.shrink_to(needed); }
 }
 
 #[cfg(test)]

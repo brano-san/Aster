@@ -285,7 +285,7 @@ impl App {
 
     pub fn archive_line(&mut self, pane: PaneId, request: u64, line: usize, result: std::io::Result<String>) {
         if request == 0 || self.pane_search.reveal != request || self.search.as_ref().is_none_or(|b| b.pane != pane) || self.focused_pane() != Some(pane) { return; }
-        self.pane_search.cancel_reveal();
+        self.pane_search.reveal = 0;
         match result {
             Ok(text) => {
                 let title = crate::i18n::tf("Archived history · line {number}", &[("number", &(line + 1).to_string())]);

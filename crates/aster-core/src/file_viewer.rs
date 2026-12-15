@@ -127,8 +127,6 @@ pub(crate) fn shell_block(language: &str) -> bool {
 }
 
 impl DocumentText {
-    pub(crate) fn source_text(&self) -> &str { &self.text }
-
     pub(crate) fn len(&self) -> usize {
         match &self.lines {
             Lines::Plain(offsets) => offsets.len(),
@@ -215,6 +213,7 @@ pub(crate) fn next_link(text: &str) -> Option<(&str, &str, &str, &str)> {
 }
 
 pub(crate) struct Viewer {
+    pub(crate) remote_generation: Option<u64>,
     pub source: Source,
     pub document: Arc<Document>,
     pub top: usize,
@@ -254,7 +253,8 @@ impl App {
     pub(crate) fn install_file_view(&mut self, pane: PaneId, source: Source, document: Arc<Document>, line: Option<usize>) {
         self.remember_viewer_source(pane, &source);
         let origin = match &source { Source::Remote { pane, .. } => Some(*pane), Source::Local(_) => self.block_origin() };
-        self.file_viewers.insert(pane, Viewer { origin, buttons: Vec::new(), source, document, top: line.unwrap_or(1).saturating_sub(1), left: 0, page: 1, zoom: 1.0, links: Vec::new() });
+        let remote_generation = origin.and_then(|id| self.panes.get(&id).map(|p| p.generation));
+        self.file_viewers.insert(pane, Viewer { origin, remote_generation, buttons: Vec::new(), source, document, top: line.unwrap_or(1).saturating_sub(1), left: 0, page: 1, zoom: 1.0, links: Vec::new() });
     }
 
     pub fn file_view_loaded(&mut self, source: Source, result: Result<Arc<Document>, String>, line: Option<usize>, target: Option<PaneId>) {
@@ -315,7 +315,7 @@ impl App {
 
     pub(crate) fn bind_restored_file_connections(&mut self) {
         for target in std::mem::take(&mut self.restored_file_connections) {
-            let Some(SavedFile::Remote { profile, host, .. }) = self.saved_files.get(&target) else { continue };
+            let Some(SavedFile::Remote { profile, host, path, .. }) = self.saved_files.get(&target) else { continue };
             let peer = self.panes.iter().find(|(_, p)| !p.profile.viewer && !p.profile.private && !p.disconnected && p.exited.is_none()
                 && &p.source_profile.id == profile && p.profile.ssh.as_ref() == Some(host));
             let Some((&source, peer)) = peer else { continue };
@@ -326,34 +326,18 @@ impl App {
                 viewer.pending = None;
                 viewer.exited = Some(None);
             }
-            self.waiting_file_views.insert(target, source);
+            self.wait_viewer_document(source, target, path.clone());
             if ready { self.load_connected_viewer(source); }
-        }
-    }
-
-    pub(crate) fn cancel_waiting_viewer(&mut self, target: PaneId, pane: PaneId) {
-        if let Some(SavedFile::Remote { path, .. }) = self.saved_files.get(&target) {
-            self.file_view_loaded(Source::Remote { pane, path: path.clone() }, Err(crate::i18n::t("the connection is closed").into()), None, Some(target));
         }
     }
 
     pub(crate) fn abandon_file_reads(&mut self, pane: PaneId) {
         self.viewer_requests.cancel(pane);
-        let waiting: Vec<_> = self.waiting_file_views.iter().filter(|(_, source)| **source == pane).map(|(&id, _)| id).collect();
-        for target in waiting {
-            self.waiting_file_views.remove(&target);
-            self.cancel_waiting_viewer(target, pane);
-        }
+        self.poll_viewer_requests();
     }
 
     pub(crate) fn load_connected_viewer(&mut self, pane: PaneId) {
-        let waiting: Vec<_> = self.waiting_file_views.iter().filter(|(_, source)| **source == pane).map(|(&id, _)| id).collect();
-        for target in waiting {
-            self.waiting_file_views.remove(&target);
-            if let Some(SavedFile::Remote { path, .. }) = self.saved_files.get(&target) {
-                self.request_viewer_document(pane, target, path.clone());
-            }
-        }
+        self.start_viewer_reads(pane);
         if self.file_viewers.contains_key(&pane) || !self.viewer_reads.insert(pane) { return; }
         if let Some(SavedFile::Remote { path, .. }) = self.saved_files.get(&pane) {
             self.push(Effect::Files { pane, request: crate::files::FileRequest::View { remote: path.clone(), preview: false, target: Some(pane) } });
@@ -413,7 +397,12 @@ impl App {
         let text = if block.console { console_commands(source) } else { source.to_owned() };
         if block.console && text.trim().is_empty() { return self.toast(crate::i18n::t("No commands in this block").into(), TOAST); }
         if action == BlockAction::Copy { self.push(Effect::SetClipboard(self.redact_output(text))); return; }
-        let Some(id) = self.block_target(view.origin) else {
+        let target = match view.source {
+            Source::Local(_) => self.block_target(view.origin),
+            Source::Remote { pane, .. } => self.block_target(Some(pane))
+                .filter(|&id| id == pane && Some(self.panes[&id].generation) == view.remote_generation),
+        };
+        let Some(id) = target else {
             return self.toast(crate::i18n::t("No terminal pane available").into(), TOAST);
         };
         let generation = self.panes[&id].generation;

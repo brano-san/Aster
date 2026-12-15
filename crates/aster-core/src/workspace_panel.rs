@@ -11,10 +11,13 @@ use aster_gfx::render::Rect;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Id(pub Option<String>);
 
+#[cfg(test)]
+thread_local! { pub(crate) static PANEL_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[derive(Clone, Copy)]
 pub(crate) enum Target { Workspace, Tab(u64), Pane(u64, PaneId) }
 
 pub(crate) struct Row {
-    workspace: Id,
     pub target: Target,
     pub title: String,
     pub active: bool,
@@ -24,66 +27,142 @@ pub(crate) struct Row {
     pub pinned: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct Index {
+    order: Vec<Space>,
+    rows: Vec<Slot>,
+    pub(crate) dirty: bool,
+    active: Option<(u64, PaneId)>,
+}
+
+struct Space {
+    index: usize,
+    rank: (bool, u64),
+    tabs: Vec<(u64, crate::panes::Node)>,
+}
+
+struct Slot {
+    space: usize,
+    tab: usize,
+    target: Target,
+    activity: bool,
+    needs_input: bool,
+}
+
+impl Slot {
+    fn new(space: usize, tab: usize, target: Target) -> Self {
+        Self { space, tab, target, activity: false, needs_input: false }
+    }
+}
+
+impl Index {
+    fn prepare(&mut self, app: &App) {
+        let count = app.workspaces.len() + 1;
+        if self.order.len() == count && self.order.iter().all(|space| {
+            let (_, info, tabs) = app.panel_space(space.index);
+            space.rank == (info.pinned, info.last_used) && tabs.len() == space.tabs.len()
+                && tabs.iter().zip(&space.tabs).all(|(tab, (key, root))| tab.key == *key && &tab.root == root)
+        }) { return; }
+        self.order.clear();
+        self.rows.clear();
+        for index in 0..count {
+            let (_, info, tabs) = app.panel_space(index);
+            self.order.push(Space { index, rank: (info.pinned, info.last_used), tabs: tabs.iter().map(|tab| (tab.key, tab.root.clone())).collect() });
+        }
+        self.order.sort_by_key(|space| std::cmp::Reverse(space.rank));
+        for space in &self.order {
+            self.rows.push(Slot::new(space.index, 0, Target::Workspace));
+            for (i, (key, root)) in space.tabs.iter().enumerate() {
+                self.rows.push(Slot::new(space.index, i, Target::Tab(*key)));
+                root.any_pane(|id| {
+                    self.rows.push(Slot::new(space.index, i, Target::Pane(*key, id)));
+                    false
+                });
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn refresh(&mut self, app: &App) {
+        let active = app.tabs.get(app.active).map(|t| (t.key, t.focus));
+        if !self.dirty && self.active == active { return; }
+        self.active = active;
+        self.dirty = false;
+        let mut space = 0;
+        let mut tab = 0;
+        for i in 0..self.rows.len() {
+            self.rows[i].activity = false;
+            self.rows[i].needs_input = false;
+            match self.rows[i].target {
+                Target::Workspace => space = i,
+                Target::Tab(_) => tab = i,
+                Target::Pane(key, id) => {
+                    let Some(pane) = app.panes.get(&id) else { continue };
+                    let needs_input = pane.status.needs_input || pane.status.state == Some(aster_vt::ProgramState::Waiting) || pane.notes.attention;
+                    let seq = pane.status.panel_seq.get().unwrap_or_else(|| {
+                        #[cfg(test)]
+                        PANEL_LOCKS.set(PANEL_LOCKS.get() + 1);
+                        let seq = pane.terminal.lock().output_seq();
+                        pane.status.panel_seq.set(Some(seq));
+                        seq
+                    });
+                    let activity = active != Some((key, id)) && pane.seen != seq;
+                    for pos in [space, tab, i] {
+                        self.rows[pos].activity |= activity;
+                        self.rows[pos].needs_input |= needs_input;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl App {
     pub(crate) fn workspace_info_mut(&mut self, id: &Id) -> Option<&mut WorkspaceInfo> {
         if self.workspace == id.0 { return Some(&mut self.workspace_info); }
         self.workspaces.iter_mut().find(|w| w.name == id.0).map(|w| &mut w.info)
     }
 
-    pub(crate) fn workspace_row_count(&self) -> usize {
-        let mut count = 1 + self.workspaces.len();
-        for tab in self.all_tabs() {
-            count += 1;
-            tab.root.any_pane(|_| { count += 1; false });
-        }
-        count
+    fn panel_space(&self, index: usize) -> (&Option<String>, &WorkspaceInfo, &[crate::app::Tab]) {
+        if index == 0 { return (&self.workspace, &self.workspace_info, &self.tabs); }
+        let space = &self.workspaces[index - 1];
+        (&space.name, &space.info, &space.tabs)
     }
 
+    fn panel_index(&self) -> std::cell::RefMut<'_, Index> {
+        let mut index = self.workspace_index.borrow_mut();
+        index.prepare(self);
+        index
+    }
+
+    pub(crate) fn workspace_row_count(&self) -> usize { self.panel_index().rows.len() }
+
     pub(crate) fn workspace_rows(&self, visible: std::ops::Range<usize>) -> Vec<Row> {
-        let current = (true, &self.workspace, &self.workspace_info, self.tabs.as_slice());
-        let mut spaces: Vec<_> = std::iter::once(current).chain(self.workspaces.iter().map(|w| (false, &w.name, &w.info, w.tabs.as_slice()))).collect();
-        spaces.sort_by_key(|(_, _, info, _)| std::cmp::Reverse((info.pinned, info.last_used)));
-        let mut rows = Vec::new();
-        let mut at = 0;
-        for (current, name, info, tabs) in spaces {
-            if at >= visible.end { break; }
-            let workspace = visible.contains(&at).then_some(rows.len());
-            if workspace.is_some() {
-                rows.push(Row { workspace: Id(name.clone()), target: Target::Workspace, title: workspace_label(name.as_deref()).into(),
-                    active: current, activity: false, needs_input: false, color: info.color, pinned: info.pinned });
-            }
-            at += 1;
-            for (index, tab) in tabs.iter().enumerate() {
-                if at >= visible.end && workspace.is_none() { break; }
-                let active = current && index == self.active;
-                let heading = visible.contains(&at).then_some(rows.len());
-                if heading.is_some() {
-                    rows.push(Row { workspace: Id(name.clone()), target: Target::Tab(tab.key), title: self.title_for_tab(tab),
-                        active, activity: false, needs_input: false, color: None, pinned: false });
+        let mut index = self.panel_index();
+        index.refresh(self);
+        let end = visible.end.min(index.rows.len());
+        index.rows[visible.start.min(end)..end].iter().map(|slot| {
+            let (name, info, tabs) = self.panel_space(slot.space);
+            let current = slot.space == 0;
+            let (title, active) = match slot.target {
+                Target::Workspace => (workspace_label(name.as_deref()).into(), current),
+                Target::Tab(_) => (self.title_for_tab(&tabs[slot.tab]), current && slot.tab == self.active),
+                Target::Pane(_, id) => {
+                    let tab = &tabs[slot.tab];
+                    let title = self.panes.get(&id).map_or_else(|| self.title_for_tab(tab), |p| p.name.as_ref().unwrap_or(&p.profile.name).clone());
+                    (title, current && slot.tab == self.active && tab.focus == id)
                 }
-                at += 1;
-                tab.root.any_pane(|id| {
-                    let shown = visible.contains(&at);
-                    at += 1;
-                    if !shown && workspace.is_none() && heading.is_none() { return false; }
-                    let focused = active && tab.focus == id;
-                    let pane = self.panes.get(&id);
-                    let needs_input = pane.is_some_and(|p| p.status.needs_input || p.status.state == Some(aster_vt::ProgramState::Waiting) || p.notes.attention);
-                    let activity = !focused && pane.is_some_and(|p| p.terminal.lock().output_seq() != p.seen);
-                    if shown {
-                        let title = pane.map_or_else(|| self.title_for_tab(tab), |p| p.name.as_ref().unwrap_or(&p.profile.name).clone());
-                        rows.push(Row { workspace: Id(name.clone()), target: Target::Pane(tab.key, id), title,
-                            active: focused, activity, needs_input, color: None, pinned: false });
-                    }
-                    for parent in workspace.into_iter().chain(heading) {
-                        rows[parent].needs_input |= needs_input;
-                        rows[parent].activity |= activity;
-                    }
-                    false
-                });
-            }
-        }
-        rows
+            };
+            let heading = matches!(slot.target, Target::Workspace);
+            Row { target: slot.target, title, active, activity: slot.activity, needs_input: slot.needs_input,
+                color: info.color.filter(|_| heading), pinned: heading && info.pinned }
+        }).collect()
+    }
+
+    fn workspace_hit(&self, i: usize) -> Option<(Id, Target)> {
+        let index = self.panel_index();
+        let slot = index.rows.get(i)?;
+        Some((Id(self.panel_space(slot.space).0.clone()), slot.target))
     }
 
     pub(crate) fn place_workspace_panel(&self, chrome: &mut crate::tabs::Chrome) {
@@ -100,14 +179,14 @@ impl App {
         if rect.w <= 0.0 || !rect.contains(x, y) { return false; }
         let geo = self.sidebar_geometry_at(rect);
         let scroll = self.workspace_panel.unwrap_or(0).min(self.workspace_row_count().saturating_sub(geo.visible()));
-        let Some(row) = geo.hit_row(x, y, scroll as f32).and_then(|i| self.workspace_rows(i..i + 1).pop()) else { return true };
+        let Some((workspace, target)) = geo.hit_row(x, y, scroll as f32).and_then(|i| self.workspace_hit(i)) else { return true };
         self.blur_sidebar();
         if button == MouseButton::Right {
-            let pinned = self.workspace_info_mut(&row.workspace).is_some_and(|info| info.pinned);
-            self.open_workspace_menu(row.workspace, pinned, x, y);
+            let pinned = self.workspace_info_mut(&workspace).is_some_and(|info| info.pinned);
+            self.open_workspace_menu(workspace, pinned, x, y);
         } else if button == MouseButton::Left {
-            match row.target {
-                Target::Workspace => if let Some(i) = self.workspaces.iter().position(|w| w.name == row.workspace.0) { self.choose_workspace(&i.to_string()); },
+            match target {
+                Target::Workspace => if let Some(i) = self.workspaces.iter().position(|w| w.name == workspace.0) { self.choose_workspace(&i.to_string()); },
                 Target::Tab(key) => self.show_tab_by_key(key),
                 Target::Pane(key, id) => { self.show_tab_by_key(key); self.focus_pane(id); }
             }

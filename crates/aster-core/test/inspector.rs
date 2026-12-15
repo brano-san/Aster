@@ -44,10 +44,10 @@ fn a_finished_process_no_longer_shows_tab_progress() {
     a.open_default_tab();
     let pane = a.focused_pane().unwrap();
     a.terminal(pane).unwrap().lock().feed(b"\x1b]9;4;3\x07");
-    assert!(a.tab_progress(a.active).is_some());
+    assert!(a.tab_frame(a.active).progress.is_some());
     a.exited(pane, Some(0));
     if a.tabs.get(a.active).is_some_and(|tab| tab.root.contains(pane)) {
-        assert!(a.tab_progress(a.active).is_none());
+        assert!(a.tab_frame(a.active).progress.is_none());
     }
 }
 

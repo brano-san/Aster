@@ -51,6 +51,9 @@ pub struct Layout {
     pub stack_headers: Vec<(PaneId, Rect)>,
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl Node {
     pub fn panes(&self) -> Vec<PaneId> {
         let mut out = Vec::new();
@@ -233,6 +236,8 @@ impl Node {
                         (Rect::new(r.x, r.y, r.w, ha), Rect::new(r.x, r.y + ha, r.w, gap), Rect::new(r.x, r.y + ha + gap, r.w, (r.h - ha - gap).max(0.0)))
                     }
                 };
+                #[cfg(test)]
+                COPIES.set(COPIES.get() + path.len());
                 if let Some(splitter) = out.splitters.get_mut(*used) {
                     splitter.rect = rs;
                     splitter.axis = *axis;

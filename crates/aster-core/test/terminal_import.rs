@@ -73,3 +73,23 @@ fn independent_imports_keep_duplicate_profiles_and_skip_used_suffixes() {
     assert_eq!(app.config.profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
         ["custom:build", "custom:build-2", "custom:build-3", "custom:build-4"]);
 }
+
+#[test]
+fn reimport_profiles_reuses_existing_suffixes() {
+    let mut app = App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}));
+    let mut preview = Preview::default();
+    for i in 0..500 {
+        let name = if i % 2 == 0 { "Bench" } else { "BENCH!" };
+        preview.add(Change::Profile(Box::new(Profile::new("", name, "shell", &[]))), "");
+    }
+    app.apply_terminal_import(&preview);
+    BASE_PROBES.set(0);
+    app.apply_terminal_import(&preview);
+    let profiles = &app.config.profiles;
+    assert_eq!(profiles.len(), 1000);
+    assert_eq!(profiles[0].id, "custom:bench");
+    for i in 2..=500 { assert_eq!(profiles[i-1].id, format!("custom:bench-{i}")); }
+    assert_eq!(profiles[500].id, "custom:bench-501");
+    for i in 2..=500 { assert_eq!(profiles[i+499].id, format!("custom:bench-501-{i}")); }
+    assert_eq!(BASE_PROBES.get(), 501);
+}

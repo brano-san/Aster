@@ -118,3 +118,25 @@ fn editor_history_bounds_both_directions_and_swaps_large_replacements() {
     assert!(e.undo(true));
     assert_eq!(e.text(), "b");
 }
+
+#[test]
+fn editor_dense_lines_limit_index_and_prefix_work() {
+    let mut measurements = Vec::new();
+    for line in ["\n", "x\n", &("x".repeat(79) + "\n")] {
+        let count = 8 * 1024 * 1024 / line.len();
+        let mut editor = TextEditor::verbatim(line.repeat(count));
+        let storage = |e: &TextEditor| e.starts.storage();
+        let initial = storage(&editor);
+        editor.place_cursor(0, 0, false);
+        assert!(editor.insert("z"));
+        let edited = storage(&editor);
+        assert_eq!(editor.start(count), count * line.len() + 1);
+        assert!(editor.undo(false));
+        assert_eq!(editor.start(count), count * line.len());
+        assert!(editor.undo(true));
+        assert_eq!(editor.start(count), count * line.len() + 1);
+        assert_eq!(editor.line_count(), count + 1);
+        measurements.push((initial, edited, storage(&editor)));
+    }
+    assert!(measurements.iter().all(|&(a, b, c)| [a,b,c].iter().all(|&(bytes, blocks)| bytes < 2 * 1024 * 1024 && blocks < 4096)), "lines {measurements:?}");
+}

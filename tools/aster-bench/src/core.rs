@@ -39,6 +39,18 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/quick_select", quick_select),
         Bench::new("core/plain_viewer_short_lines", plain_viewer_short_lines),
         Bench::new("core/open_window", open_window),
+        Bench::new("core/quick_paths", quick_paths),
+        Bench::new("core/accessible_selected", accessible_selected),
+        Bench::new("core/archive_mask_dense", archive_mask_dense),
+        Bench::new("core/archive_mask_overlap", archive_mask_overlap),
+        Bench::new("core/reimport_profiles", reimport_profiles),
+        Bench::new("core/table_activation", table_activation),
+        Bench::new("core/palette_reopen", palette_reopen),
+        Bench::new("core/editor_prefix_dense", editor_prefix_dense),
+        Bench::new("core/editor_prefix_pairs", editor_prefix_pairs),
+        Bench::new("core/editor_prefix_regular", editor_prefix_regular),
+        Bench::new("core/frame_images_single", frame_images_single),
+        Bench::new("core/frame_images_many", frame_images_many),
         Bench::new("core/mask_wrap", mask_wrap),
         Bench::new("core/accessible_scroll", accessible_scroll),
         Bench::new("core/config_wheel", config_wheel),
@@ -512,7 +524,10 @@ fn broadcast_paste(scale: Scale) -> Work {
     }
     scene.app.run(Action::BroadcastToAllTabs);
     let text = "sample\r\n".repeat(scale.pick(1_048_576, 10_000));
-    Work::new(move || {
+    Work::prepared(scene, |scene| {
+        scene.app.on_timer();
+        scene.app.take_effects();
+    }, move |scene| {
         scene.app.paste(text.clone());
         let effects = scene.app.take_effects();
         assert_eq!(effects.iter().filter(|e| matches!(e, Effect::StreamPaste { .. })).count(), count);
@@ -782,5 +797,166 @@ fn files_frame(scale: Scale) -> Work {
         app.frame(&mut gfx, false);
         black_box(gfx.dl.instances.len());
         black_box(app.take_effects());
+    })
+}
+
+fn frame_images_single(scale: Scale) -> Work {
+    layered_images(scale, 1)
+}
+
+fn frame_images_many(scale: Scale) -> Work {
+    layered_images(scale, 100)
+}
+
+fn layered_images(scale: Scale, count: usize) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    {
+        let mut term = scene.screens[0].0.lock();
+        term.feed(b"\x1b[H\x1b_Ga=T,f=24,s=1,v=1,i=3,z=-1,C=1;AQID\x1b\\");
+        for i in 1..=count {
+            term.feed(format!("\x1b_Ga=p,i=3,p={i},z=1,C=1\x1b\\").as_bytes());
+        }
+        assert_eq!(term.visible_images().count(), count + 1);
+    }
+    scene.draw();
+    let mut shown = true;
+    Work::prepared(scene, move |scene| {
+        shown = !shown;
+        scene.screens[0].0.lock().feed(if shown { b"\x1b[?25h" } else { b"\x1b[?25l" });
+    }, Scene::draw)
+}
+
+fn editor_prefix_dense(scale: Scale) -> Work {
+    editor_prefix(scale, "\n")
+}
+
+fn editor_prefix_pairs(scale: Scale) -> Work {
+    editor_prefix(scale, "x\n")
+}
+
+fn editor_prefix_regular(scale: Scale) -> Work {
+    editor_prefix(scale, &("x".repeat(79) + "\n"))
+}
+
+fn editor_prefix(scale: Scale, line: &str) -> Work {
+    let source = line.repeat(scale.pick(8 * 1024 * 1024, 8192) / line.len());
+    let scene = Scene::new(scale, Frame::Steady);
+    Work::prepared((scene, String::new()), move |(scene, input)| {
+        scene.app.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+        scene.app.take_effects();
+        input.clone_from(&source);
+    }, |(scene, input)| {
+        let ctrl = |key| Event::Key { key, mods: Mods { ctrl: true, ..Mods::NONE }, pressed: true };
+        scene.app.run(Action::PasteSpecial);
+        scene.app.on_event(Event::Pasted(std::mem::take(input)));
+        scene.app.on_event(ctrl(Key::Home));
+        scene.app.on_event(Event::Char('z'));
+        scene.app.on_event(ctrl(Key::Char('Z')));
+        scene.app.on_event(ctrl(Key::Char('Y')));
+    })
+}
+
+fn table_activation(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    let mut table = aster_core::key_tables::KeyTable { one_shot: true, ..Default::default() };
+    let mut keys: Vec<_> = (0..scale.pick(99, 10)).map(|i| char::from_u32(0x4e00 + i as u32).unwrap().to_string()).collect();
+    keys.push("X".into());
+    table.bindings.insert("toggle-read-only".into(), keys);
+    config.key_tables.insert("sample".into(), table);
+    scene.app.set_config(config);
+    Work::new(move || {
+        scene.app.run(Action::ActivateKeyTable("sample".into()));
+        scene.app.on_event(Event::Key { key: Key::Char('X'), mods: Mods::NONE, pressed: true });
+        scene.app.take_effects()
+    })
+}
+
+fn palette_reopen(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    let keys = (0..scale.pick(2000, 20)).map(|i| format!("Ctrl-{} Down", char::from_u32(0x4e00 + i as u32).unwrap())).collect();
+    config.hotkeys.insert("split-right".into(), keys);
+    scene.app.set_config(config);
+    Work::prepared(scene, |scene| {
+        scene.app.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+        scene.app.take_effects();
+    }, |scene| scene.app.run(Action::CommandSelector))
+}
+
+fn reimport_profiles(scale: Scale) -> Work {
+    use aster_core::terminal_import::{Change, Preview, Reply};
+    let count = scale.pick(500, 10);
+    let mut config = Config::default();
+    for index in 1..=count {
+        let id = if index == 1 { "custom:bench".into() } else { format!("custom:bench-{index}") };
+        config.profiles.push(Profile::new(&id, "Bench", "shell", &[]));
+    }
+    let prepare = move || {
+        let mut app = App::new(config.clone(), Vec::new(), true, None, Arc::new(|| {}));
+        app.run(Action::ImportTerminalSettings);
+        let id = app.take_effects().into_iter().find_map(|effect| match effect {
+            Effect::TerminalImport { id, .. } => Some(id),
+            _ => None,
+        }).unwrap();
+        let mut preview = Preview::default();
+        for _ in 0..count { preview.add(Change::Profile(Box::new(Profile::new("", "Bench", "shell", &[]))), "local"); }
+        app.terminal_import_ready(id, Ok(Reply::Preview(preview)));
+        app
+    };
+    Work::prepared(prepare(), move |app| *app = prepare(), move |app| {
+        app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+        assert_eq!(app.config().profiles.len(), count * 2);
+        black_box(app.take_effects());
+    })
+}
+
+fn archive_mask_dense(scale: Scale) -> Work {
+    let source = vec![b'x'; scale.pick(1024 * 1024, 1024)];
+    let patterns = aster_core::secret_mask::Patterns::compile(&["x".into()]).0;
+    Work::new(move || patterns.write_redacted(source.as_slice(), std::io::sink()).unwrap())
+}
+
+fn archive_mask_overlap(scale: Scale) -> Work {
+    let source = "xyx".repeat(scale.pick(250000, 256));
+    let patterns = aster_core::secret_mask::Patterns::compile(&["xy".into(), "yx".into()]).0;
+    Work::new(move || patterns.write_redacted(source.as_bytes(), std::io::sink()).unwrap())
+}
+
+fn accessible_selected(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let term = scene.app.focused_terminal().unwrap();
+    let line = format!("{}\r\n", "a".repeat(scale.pick(119, 60)));
+    term.lock().feed(line.repeat(scale.pick(15_000, 100)).as_bytes());
+    scene.draw();
+    let mut column = 2;
+    Work::new(move || {
+        let mut vt = term.lock();
+        column = 5 - column;
+        let point = |col| aster_vt::Point::new(aster_vt::Line(1), aster_vt::Column(col));
+        vt.start_selection(aster_vt::SelectionType::Simple, point(0), aster_vt::Side::Left);
+        vt.update_selection(point(column), aster_vt::Side::Right);
+        drop(vt);
+        let tree = scene.app.accessibility_tree();
+        assert!(tree.nodes.iter().any(|node| node.text.as_ref().is_some_and(|text| text.selection.is_some())));
+        black_box(tree);
+    })
+}
+
+fn quick_paths(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.quick_select.patterns = Vec::new();
+    scene.app.set_config(config);
+    let mut term = scene.screens[0].0.lock();
+    term.resize(Size::new(240, 60));
+    term.feed(format!("\x1b[H\x1b[2J{}", "a.rs ".repeat(scale.pick(2400, 32))).as_bytes());
+    drop(term);
+    Work::prepared(scene, |scene| {
+        scene.app.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+        scene.app.take_effects();
+    }, |scene| {
+        scene.app.run(Action::QuickSelect);
+        black_box(&scene.app);
     })
 }

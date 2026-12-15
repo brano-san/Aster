@@ -142,7 +142,7 @@ fn continuations_are_empty_without_a_pending_chord() {
     let bindings = BTreeMap::from([("split-right".to_owned(), vec!["Ctrl-K Ctrl-R".to_owned()])]);
     let keymap = Keymap::new(&bindings);
     assert!(keymap.pending().is_empty());
-    assert!(keymap.continuations().is_empty());
+    assert!(keymap.hint_entries().is_empty());
 }
 
 #[test]
@@ -154,14 +154,14 @@ fn continuations_are_sorted_unique_suffixes_of_the_current_prefix() {
     let mut keymap = Keymap::new(&bindings);
     assert_eq!(keymap.press(chord("Ctrl-K")), Outcome::Pending);
     assert_eq!(keymap.pending(), &[chord("Ctrl-K")]);
-    assert_eq!(keymap.continuations(), vec![
+    assert_eq!(keymap.hint_entries(), &[
         (vec![chord("Ctrl-B"), chord("Down")], Action::SplitBottom),
         (vec![chord("Ctrl-R")], Action::SplitRight),
     ]);
 
     assert_eq!(keymap.press(chord("Ctrl-B")), Outcome::Pending);
     assert_eq!(keymap.pending(), &[chord("Ctrl-K"), chord("Ctrl-B")]);
-    assert_eq!(keymap.continuations(), vec![(vec![chord("Down")], Action::SplitBottom)]);
+    assert_eq!(keymap.hint_entries(), &[(vec![chord("Down")], Action::SplitBottom)]);
 }
 
 #[test]
@@ -173,12 +173,12 @@ fn continuations_use_overrides_that_replace_default_bindings() {
     let mut keymap = Keymap::new(&bindings);
     assert_eq!(keymap.press(chord("Ctrl-Shift-S")), Outcome::None);
     assert_eq!(keymap.press(chord("Ctrl-K")), Outcome::Pending);
-    assert_eq!(keymap.continuations(), vec![
+    assert_eq!(keymap.hint_entries(), &[
         (vec![chord("Ctrl-R")], Action::SplitRight),
         (vec![chord("Ctrl-Shift-S")], Action::SplitBottom),
     ]);
     assert_eq!(keymap.press(chord("Ctrl-Shift-S")), Outcome::Action(Action::SplitBottom));
-    assert!(keymap.continuations().is_empty());
+    assert!(keymap.hint_entries().is_empty());
 }
 
 #[test]
@@ -236,4 +236,17 @@ fn first_chord_buckets_preserve_retry_priority_and_clear_hints() {
     keys.reset();
     assert!(keys.hint_entries().is_empty());
     assert_eq!(keys.press(chord("A")), Outcome::None);
+}
+
+#[test]
+fn one_shot_preserves_priority_and_retry_without_an_index() {
+    let mut map = Keymap::table(&BTreeMap::from([
+        ("split-right".into(), vec!["B".into(), "C".into(), "X Y".into()]),
+        ("split-bottom".into(), vec!["B".into(), "X Z".into()]),
+    ]));
+    assert_eq!(map.table_press(chord("X"), true), Outcome::Pending);
+    assert_eq!(map.table_press(chord("C"), true), Outcome::Action(Action::SplitRight));
+    assert_eq!(map.table_press(chord("B"), true), Outcome::Action(Action::SplitBottom));
+    assert!(map.by_first.get().is_none());
+    assert_eq!(map.bindings_of(&Action::SplitRight).next(), Some(&vec![chord("B")]));
 }

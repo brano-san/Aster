@@ -155,3 +155,18 @@ fn immediate_save_checks_current_revision_and_preserves_crlf() {
     let expected_text = app.config_editor.file.text().replace('\n', "\r\n");
     assert!(app.take_effects().into_iter().any(|e| matches!(e, Effect::SaveRawConfig { text, expected } if text == expected_text && expected == Some(original.clone()))));
 }
+
+#[test]
+fn disabled_save_does_not_validate_or_write_but_shortcut_saves_once() {
+    let mut app = open();
+    app.config_editor.focus = Some(Side::Current);
+    app.config_editor.file.place_cursor(0, 0, false);
+    app.config_editor_text(" ");
+    let save = app.config_editor_layout().unwrap().save;
+    assert!(!app.config_editor.can_save(false));
+    click(&mut app, save);
+    assert!(app.config_editor.pending());
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::SaveRawConfig { .. })));
+    key(&mut app, Key::Char('S'));
+    assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::SaveRawConfig { .. })).count(), 1);
+}

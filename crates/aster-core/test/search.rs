@@ -251,3 +251,38 @@ fn search_in_retained_output_ends_only_on_session_replacement() {
     a.restart_session(id);
     assert!(a.search.is_none());
 }
+
+#[test]
+fn archive_read_failure_advances_in_both_directions_and_ignores_late_results() {
+    for older in [true, false] {
+        let (mut a, _) = ready();
+        let id = a.focused_pane().unwrap();
+        {
+            let term = a.focused_terminal().unwrap();
+            let mut vt = term.lock();
+            vt.set_options(aster_vt::Options { scrollback: 5, ..Default::default() });
+            vt.archive_limit(1);
+            vt.feed(&b"needle\r\n".repeat(3));
+            vt.feed(&b"other\r\n".repeat(200));
+        }
+        a.open_search();
+        a.search_paste("needle");
+        run_search(&mut a);
+        assert_eq!(a.pane_search.archived, 3);
+        let step = |a: &mut App| {
+            a.search_step(older);
+            a.take_effects().into_iter().find_map(|e| match e {
+                Effect::ReadArchive { request, line, .. } => Some((request, line)),
+                _ => None,
+            }).unwrap()
+        };
+        let (first, edge) = step(&mut a);
+        a.archive_line(id, first, edge, Err(std::io::Error::other("read failed")));
+        let (next, line) = step(&mut a);
+        assert_eq!(line, if older { edge - 1 } else { edge + 1 });
+        a.archive_line(id, first, edge, Ok("stale".into()));
+        assert!(a.search.is_some());
+        a.archive_line(id, next, line, Ok("needle".into()));
+        assert!(a.search.is_none());
+    }
+}

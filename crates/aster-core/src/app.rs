@@ -361,6 +361,7 @@ pub struct App {
     pub(crate) rewind: Option<crate::rewind::View>,
     pub(crate) workspace_dirs: std::collections::BTreeSet<PaneId>,
     pub(crate) workspace_panel: Option<usize>,
+    pub(crate) workspace_index: std::cell::RefCell<crate::workspace_panel::Index>,
     pub(crate) workspace_info: crate::session::WorkspaceInfo,
     pub(crate) workspaces: Vec<crate::workspaces::Workspace>,
     pub(crate) panes: HashMap<PaneId, Pane>,
@@ -474,7 +475,6 @@ pub struct App {
     pub(crate) saved_files: BTreeMap<PaneId, crate::file_viewer::SavedFile>,
     pub(crate) restored_file_connections: Vec<PaneId>,
     pub(crate) viewer_requests: crate::viewer_requests::Requests,
-    pub(crate) waiting_file_views: BTreeMap<PaneId, PaneId>,
     pub(crate) viewer_reads: std::collections::BTreeSet<PaneId>,
     pub(crate) hook_previews: std::collections::BTreeMap<PaneId, (PaneId, u64)>,
     pub(crate) crash: crate::crash_notice::Notice,
@@ -592,6 +592,7 @@ impl App {
             rewind: None,
             workspace_dirs: Default::default(),
             workspace_panel: None,
+            workspace_index: Default::default(),
             workspace_info: Default::default(),
             workspaces: Vec::new(),
             panes: HashMap::new(),
@@ -698,7 +699,6 @@ impl App {
             viewer_reads: Default::default(),
             restored_file_connections: Vec::new(),
             viewer_requests: Default::default(),
-            waiting_file_views: BTreeMap::new(),
             document_cache: Default::default(),
             announcer: Default::default(),
             running_macro: None,
@@ -1065,6 +1065,7 @@ impl App {
     }
 
     fn apply_scheme(&mut self, name: String) {
+        if self.scheme(&name).is_none() { return self.cancel_scheme_preview(); }
         let tab = self.scheme_preview.take().map_or_else(|| self.active_scheme_tab(), |(tab, _)| tab);
         if self.config.read_only() { return self.warn_read_only_config(); }
         *tab.name_mut(&mut self.config.appearance) = name;
@@ -1100,7 +1101,11 @@ impl App {
     }
 
     pub fn set_config(&mut self, mut config: Config) {
+        if self.config.appearance.ui_font != config.appearance.ui_font {
+            if let Some(notice) = &mut self.update_notice { notice.wrap_key = None; }
+        }
         let had_preview = self.scheme_preview.take().is_some();
+        if self.overlay.as_ref().is_some_and(|o| o.kind == OverlayKind::Schemes) { self.overlay = None; }
         config.normalize_geometry();
         let options_changed = crate::config_changes::terminal_options(&self.config, &config);
         let style_changed = had_preview || crate::config_changes::style(&self.config, &config);
@@ -1446,7 +1451,6 @@ impl App {
         self.saved_files.remove(&pane);
         self.viewer_reads.remove(&pane);
         self.take_managed_resume(pane);
-        self.waiting_file_views.remove(&pane);
         if self.panes.contains_key(&pane) { self.group_result(pane, true); }
         self.abandon_file_reads(pane);
         self.release_inspector(pane);
@@ -1693,13 +1697,6 @@ impl App {
             self.tab_style_value(pane.profile.color.as_deref(), rule)
         })?;
         aster_vt::schemes::parse_hex(hex).map(crate::theme::color)
-    }
-
-    pub fn tab_progress(&self, index: usize) -> Option<aster_vt::Progress> {
-        let tab = self.tabs.get(index)?;
-        let progress = |id| self.panes.get(&id).filter(|p| p.exited.is_none()).and_then(|p| p.terminal.lock().progress());
-        self.transfer_progress(index).or_else(|| progress(tab.focus)).or_else(||
-            tab.root.find_pane(&mut |id| if id == tab.focus { None } else { progress(id) }))
     }
 
     pub fn tab_title(&self, index: usize) -> String {
@@ -2122,6 +2119,7 @@ impl App {
             Overview => self.open_overview(),
             ToggleWorkspacesPanel => {
                 self.workspace_panel = if self.workspace_panel.is_none() { Some(0) } else { None };
+                *self.workspace_index.get_mut() = Default::default();
                 self.dirty = true;
             }
             EditWorkspaceNote | PinWorkspace | WorkspaceColor | WorkspaceProfile => self.workspace_action(crate::workspace_panel::Id(self.workspace.clone()), action),
@@ -2812,7 +2810,6 @@ impl App {
     pub(crate) fn finish_cursor_frame(&mut self, previous: Option<PaneId>, now: Instant) {
         if self.blink_pane.is_some() && self.blink_pane != previous {
             self.blink = crate::cursor_motion::Blink::new(now);
-            self.schedule_timer_at(now);
         }
     }
 
@@ -2906,6 +2903,7 @@ impl App {
 
     fn reset_session(&mut self, pane: PaneId, restart: bool) {
         if self.panes.get(&pane).is_none_or(|p| p.retry_launch.is_none()) { return; }
+        self.group_result(pane, true);
         self.mux_event(pane, aster_vt::multiplexer::Event::Exit);
         self.cancel_session_input(pane);
         self.cancel_session_search(pane);
@@ -4564,6 +4562,7 @@ impl App {
     }
 
     pub(crate) fn mark_drawn(&mut self, now: Instant) {
+        self.frame_cells.finish_frame(self.resizing);
         self.resizing = false;
         self.last_frame = Some(now);
         self.dirty = self.mask_pending || self.motion && self.animations();
@@ -4612,7 +4611,11 @@ impl App {
             self.chord_hint.deadline(),
             self.setting_tip.due,
         ].into_iter().flatten().min();
-        if let Some(due) = next.filter(|&due| self.timer_due.is_none_or(|armed| due < armed)) {
+        if let Some(due) = next { self.arm_timer(now, due); }
+    }
+
+    pub(crate) fn arm_timer(&mut self, now: Instant, due: Instant) {
+        if self.timer_due.is_none_or(|armed| due < armed) {
             let left = due.saturating_duration_since(now).as_millis().max(1) as u32;
             self.effects.push(Effect::Timer(left));
             self.timer_due = Some(due);

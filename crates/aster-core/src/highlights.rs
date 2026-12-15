@@ -51,17 +51,10 @@ pub(crate) fn line_matches<'a>(rules: impl IntoIterator<Item = &'a Rule>, text: 
     let mut spans: Vec<(usize, usize, Rgb)> = Vec::new();
     let mut merged = Vec::new();
     for rule in rules {
-        let mut previous = spans.iter().copied().peekable();
-        for found in rule.regex.find_iter(text).filter(|m| !m.is_empty()) {
-            while previous.peek().is_some_and(|&(_, end, _)| end <= found.start()) {
-                merged.push(previous.next().unwrap());
-            }
-            if previous.peek().is_none_or(|&(start, _, _)| start >= found.end()) {
-                merged.push((found.start(), found.end(), rule.color));
-            }
-        }
-        if merged.is_empty() { continue; }
-        merged.extend(previous);
+        let mut matches = rule.regex.find_iter(text).filter(|m| !m.is_empty())
+            .map(|found| (found.start(), found.end(), rule.color)).peekable();
+        if matches.peek().is_none() { continue; }
+        merged.extend(crate::intervals::preferred(spans.iter().copied(), matches, |&(start, end, _)| (start, end)));
         std::mem::swap(&mut spans, &mut merged);
         merged.clear();
     }
@@ -125,12 +118,16 @@ impl Jump {
         let mut rows = if older { 1 } else { 128 };
         while from <= to {
             let (start, end) = if older {
-                (terminal.buffer_chunk_start(to, rows, 2001 - rows).max(from), to)
+                (terminal.logical_start((to - rows + 1).max(from)).max(from), to)
             } else if to - from < rows {
                 (from, to)
             } else {
-                let split = terminal.logical_start(from + rows);
-                (from, if split > from { split - 1 } else { to })
+                let mut split = terminal.buffer_chunk_start(from + rows, 1, rows);
+                if split <= from {
+                    split = from + rows + 1;
+                    while split <= to && terminal.buffer_chunk_start(split, 1, 1) != split { split += 1; }
+                }
+                (from, split - 1)
             };
             if let Some(hit) = (self.find)(&terminal, start, end, if older { usize::MAX } else { 1 }) {
                 return terminal.reveal_buffer_match(&hit, None);

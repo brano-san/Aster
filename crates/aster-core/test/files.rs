@@ -541,8 +541,8 @@ fn transfer_modal_returns_with_its_pane_and_activity_stays_on_its_tab() {
     a.open_default_tab();
     assert!(!a.global_transfers_open());
     assert!(a.global_transfer_geometry().is_none());
-    assert!(a.tab_progress(0).is_some());
-    assert!(a.tab_progress(1).is_none());
+    assert!(a.tab_frame(0).progress.is_some());
+    assert!(a.tab_frame(1).progress.is_none());
     a.run(Action::SftpTransfers);
     a.chrome = a.tab_chrome();
     let target = a.chrome.tabs[0].rect;
@@ -550,7 +550,7 @@ fn transfer_modal_returns_with_its_pane_and_activity_stays_on_its_tab() {
     assert_eq!(a.focused_pane(), Some(pane));
     assert_eq!(a.global_transfer_selected(), Some(id));
     a.files_reply(pane, FileReply::Uploaded { id, remote: "/srv/file.zip".into() });
-    assert!(a.tab_progress(0).is_none());
+    assert!(a.tab_frame(0).progress.is_none());
     key(&mut a, Key::Escape);
     assert!(!a.global_transfers_open());
     a.activate(1);
@@ -682,7 +682,7 @@ fn filter_keys_follow_unicode_sort_selection_and_replacement() {
         page.sort_by(column);
         assert_eq!(page.entry(page.selected).unwrap().name, selected);
         assert!(page.entry(0).unwrap().dir);
-        assert!(page.entries.iter().zip(&page.names).all(|(entry, key)| entry.name.to_lowercase() == *key));
+        assert!(page.entries.iter().zip(&page.names).all(|(entry, key)| entry.name.to_lowercase() == key.as_deref().unwrap_or(&entry.name)));
     }
     a.browse("/new".into());
     listed(&mut a, pane, "/new");
@@ -740,16 +740,135 @@ fn split_view_reply_follows_moved_target_and_source() {
 }
 
 #[test]
-fn moving_waiting_viewer_finishes_or_cancels() {
+fn moving_waiting_viewer_keeps_the_request() {
     let (mut a, source) = ssh_app();
     let saved = crate::file_viewer::SavedFile::Remote { profile: a.panes[&source].source_profile.id.clone(), host: "box".into(), path: "/notes.txt".into(), transient: None };
     let target = a.restore_file_view(&saved);
     a.tabs[0].root.split(source, crate::panes::Side::Right, target);
     a.bind_restored_file_connections();
-    assert!(a.waiting_file_views.contains_key(&target));
+    assert_eq!(a.viewer_requests.counts(), (1, 1));
     let mut b = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
     assert!(a.move_live_pane(target, &mut b));
-    assert!(b.file_viewers.contains_key(&target));
+    assert!(!b.file_viewers.contains_key(&target));
     a.set_ssh_forwards(source, vec![]);
-    assert!(requests(&mut a).is_empty());
+    assert_eq!(requests(&mut a).len(), 1);
+    a.files_reply(source, block_reply(target));
+    b.woken();
+    assert!(b.file_viewers.contains_key(&target));
+}
+
+fn split_request() -> (App, PaneId, PaneId) {
+    let (mut owner, source) = ssh_app();
+    owner.run(Action::OpenFiles);
+    listed(&mut owner, source, "/");
+    owner.files.as_mut().unwrap().select_row(1, Mods::NONE);
+    owner.view_selected_in_split();
+    let target = owner.focused_pane().unwrap();
+    owner.take_effects();
+    (owner, source, target)
+}
+
+fn block_reply(target: PaneId) -> FileReply {
+    FileReply::Viewed { remote: "/notes.txt".into(), target: Some(target), result: Ok(Arc::new(crate::file_viewer::Document::from_text("~~~sh\necho one\n~~~".into(), true))) }
+}
+
+#[test]
+fn split_view_accepts_checked_delivery_to_either_owner_once() {
+    for move_source in [false, true] {
+        for failed in [false, true] {
+            let (mut a, source, target) = split_request();
+            let mut b = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+            assert!(a.move_live_pane(if move_source { source } else { target }, &mut b));
+            let (owner, viewer) = if move_source { (&mut b, &mut a) } else { (&mut a, &mut b) };
+            viewer.files_reply(source + 100, block_reply(target));
+            assert!(!viewer.file_viewers.contains_key(&target));
+            viewer.files_reply(source, if failed {
+                FileReply::Viewed { remote: "/notes.txt".into(), target: Some(target), result: Err("closed".into()) }
+            } else { block_reply(target) });
+            let doc = viewer.file_viewers[&target].document.clone();
+            owner.woken();
+            assert_eq!(owner.viewer_requests.counts(), (0, 0));
+            assert_eq!(viewer.viewer_requests.counts(), (0, 0));
+            owner.files_reply(source, block_reply(target));
+            viewer.woken();
+            assert!(Arc::ptr_eq(&doc, &viewer.file_viewers[&target].document));
+        }
+    }
+}
+
+#[test]
+fn closing_moved_viewer_cancels_the_route_in_the_current_source_window() {
+    let (mut a, source, target) = split_request();
+    let mut b = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+    let mut c = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+    assert!(a.move_live_pane(target, &mut b));
+    assert!(a.move_live_pane(source, &mut c));
+    b.close_pane(target);
+    c.woken();
+    assert_eq!(c.viewer_requests.counts(), (0, 0));
+    c.files_reply(source, block_reply(target));
+    assert!(!c.file_viewers.contains_key(&target));
+}
+
+#[test]
+fn moved_source_starts_waiting_read_once_on_connection() {
+    let (mut a, source) = ssh_app();
+    let saved = crate::file_viewer::SavedFile::Remote { profile: a.panes[&source].source_profile.id.clone(), host: "box".into(), path: "/notes.txt".into(), transient: None };
+    let target = a.restore_file_view(&saved);
+    a.tabs[0].root.split(source, crate::panes::Side::Right, target);
+    a.bind_restored_file_connections();
+    let mut b = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+    assert!(a.move_live_pane(source, &mut b));
+    assert!(!a.file_viewers.contains_key(&target));
+    b.set_ssh_forwards(source, vec![]);
+    b.set_ssh_forwards(source, vec![]);
+    assert!(matches!(requests(&mut b).as_slice(), [FileRequest::View { target: Some(id), remote, .. }] if *id == target && remote == "/notes.txt"));
+    b.files_reply(source, block_reply(target));
+    a.woken();
+    assert!(a.file_viewers.contains_key(&target));
+}
+
+#[test]
+fn moved_remote_block_never_falls_back_to_another_session() {
+    use crate::file_viewer::BlockAction;
+    let (mut a, source, target) = split_request();
+    let mut b = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+    b.share_window_ids(a.pane_ids.clone(), Arc::new(1.into()));
+    b.open_tab(Profile::new("local:other", "Other", "shell", &[]));
+    let other = b.focused_pane().unwrap();
+    assert!(a.move_live_pane(target, &mut b));
+    a.files_reply(source, block_reply(target));
+    b.woken();
+    b.panes.get_mut(&other).unwrap().queued.clear();
+    b.use_code_block(target, 0, BlockAction::Insert);
+    b.use_code_block(target, 0, BlockAction::Run);
+    assert!(b.panes[&other].queued.is_empty());
+    assert!(b.paste_confirm.is_none());
+    assert!(a.move_live_pane(source, &mut b));
+    b.panes.get_mut(&source).unwrap().generation += 1;
+    b.panes.get_mut(&source).unwrap().queued.clear();
+    b.use_code_block(target, 0, BlockAction::Insert);
+    assert!(b.panes[&source].queued.is_empty());
+}
+
+#[test]
+fn listing_keeps_only_changed_lowercase_keys() {
+    let (mut a, pane) = ssh_app();
+    a.run(Action::OpenFiles);
+    let mut measurements = Vec::new();
+    for (path, entries) in [
+        ("/", (0..50_000).map(|i| entry(&format!("item{i:028}"), false, i)).collect()),
+        ("/mixed", vec![entry("жук", true, 0), entry("Жук", false, 1), entry("a", false, 2), entry("İ", false, 3)]),
+        ("/empty", vec![]),
+    ] {
+        if path != "/" { a.browse(path.into()); }
+        let id = a.files_page().unwrap().pending.unwrap();
+        a.files_reply(pane, FileReply::Listing { id, path: path.into(), entries });
+        let page = a.files.as_mut().unwrap();
+        page.sort_by(SortColumn::Size);
+        page.sort_by(SortColumn::Size);
+        let bytes = page.names.capacity() * size_of::<Option<Box<str>>>() + page.names.iter().flatten().map(|key| key.len()).sum::<usize>();
+        measurements.push((page.names.iter().flatten().count(), bytes));
+    }
+    assert_eq!(measurements, [(0, 0), (2, 4 * size_of::<Option<Box<str>>>() + "жук".len() + "İ".to_lowercase().len()), (0, 0)]);
 }

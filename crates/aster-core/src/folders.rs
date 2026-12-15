@@ -16,6 +16,7 @@ struct Request {
     active: Arc<AtomicBool>,
     terminal: Weak<aster_vt::FairMutex<aster_vt::Terminal>>,
     started: AtomicBool,
+    repeat: AtomicBool,
     answer: OnceLock<Option<String>>,
 }
 
@@ -94,13 +95,17 @@ impl Pane {
         let mut current = self.folder.current.borrow_mut();
         let same = current.as_ref().filter(|last| last.0.pid == pid && last.0.generation == self.generation);
         if let Some(last) = same {
-            if !last.0.started.load(Ordering::Acquire) || !fresh && !last.ready() { return Some(last.clone()); }
+            if !last.0.started.load(Ordering::Acquire) { return Some(last.clone()); }
+            if !fresh && !last.ready() {
+                last.0.repeat.store(true, Ordering::Relaxed);
+                return Some(last.clone());
+            }
         }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let request = Lookup(Arc::new(Request {
             number: NEXT.fetch_add(1, Ordering::Relaxed), pane, pid, generation: self.generation,
             active: same.map_or_else(|| Arc::new(AtomicBool::new(true)), |last| last.0.active.clone()),
-            terminal: Arc::downgrade(&self.terminal), started: AtomicBool::new(false), answer: OnceLock::new(),
+            terminal: Arc::downgrade(&self.terminal), started: AtomicBool::new(false), repeat: AtomicBool::new(false), answer: OnceLock::new(),
         }));
         *current = Some(request.clone());
         queue(Work(request.clone()));
@@ -172,6 +177,7 @@ impl App {
     pub(crate) fn poll_folders(&mut self) {
         let mut changed = Vec::new();
         let mut copies = Vec::new();
+        let now = self.clock();
         for (&id, pane) in &mut self.panes {
             if pane.folder.inherited.is_some() && pane.prepare_folder(&self.home) { self.dirty = true; }
             let pid = pane.cwd_probe_pid();
@@ -180,8 +186,15 @@ impl App {
                 if pid == Some(request.0.pid) && pane.generation == request.0.generation {
                     let dir = request.0.answer.get().cloned().flatten();
                     let reported = pane.terminal.lock().reported_cwd().is_some();
-                    if reported || pane.folder.cached != dir { changed.push(id); }
-                    pane.folder.cached = if reported { None } else { dir };
+                    if !reported && request.0.repeat.load(Ordering::Relaxed) {
+                        if let Some(queue) = &self.folder_queue {
+                            pane.folder.next = Some(now + std::time::Duration::from_millis(500));
+                            pane.start_lookup(id, queue, true);
+                        }
+                    } else {
+                        if reported || pane.folder.cached != dir { changed.push(id); }
+                        pane.folder.cached = if reported { None } else { dir };
+                    }
                 }
             }
             if let Some(request) = pane.folder.copy.take_if(|r| r.ready()) {
@@ -214,9 +227,9 @@ impl App {
         };
         if p.folder.observed == Some(seq) { return; }
         if p.folder.observed.is_some_and(|(_, cmd)| cmd == seq.1) && p.folder.next.is_some_and(|next| next > now) {
-            if p.folder.due.is_none() {
-                p.folder.due = p.folder.next;
-                self.schedule_timer_at(now);
+            if let Some(due) = p.folder.next.filter(|_| p.folder.due.is_none()) {
+                p.folder.due = Some(due);
+                self.arm_timer(now, due);
             }
             return;
         }

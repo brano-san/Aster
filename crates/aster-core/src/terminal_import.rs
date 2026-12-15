@@ -206,9 +206,12 @@ impl App {
                 config.color_schemes.push(imported);
             }
         }
+        let mut original = std::collections::HashSet::new();
+        let mut bases = std::collections::HashMap::new();
         let mut occupied = std::collections::HashSet::new();
         let mut suffix = std::collections::HashMap::new();
         if selected().any(|change| matches!(change, Change::Profile(_))) {
+            original.extend(self.profiles.iter().map(|p| p.id.as_str()));
             occupied.extend(config.profiles.iter().chain(&self.profiles).map(|p| p.id.clone()));
         }
         for change in selected() {
@@ -216,7 +219,13 @@ impl App {
                 Change::Scheme(_) => {}
                 Change::Profile(p) => {
                     let mut p = (**p).clone();
-                    let base = self.custom_profile_id(&p.name);
+                    let base = bases.entry(crate::settings::slug(&p.name)).or_insert_with_key(|slug| {
+                        crate::settings::profile_base(slug, |id| {
+                            #[cfg(test)]
+                            BASE_PROBES.set(BASE_PROBES.get() + 1);
+                            original.contains(id)
+                        })
+                    }).clone();
                     p.id = if occupied.insert(base.clone()) { base } else {
                         let next = suffix.entry(base.clone()).or_insert(2);
                         loop {
@@ -253,6 +262,9 @@ impl App {
         self.toast(t("Selected settings imported").into(), crate::app::TOAST);
     }
 }
+
+#[cfg(test)]
+thread_local! { pub(crate) static BASE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
 #[path = "../test/terminal_import.rs"]

@@ -213,6 +213,7 @@ impl App {
         }
         p.notes.live.push_back(Live { id, ticket, generation: p.generation, report, withdrawn: withdrawn.clone() });
         p.notes.attention |= mark_attention && !focused;
+        if mark_attention && !focused { self.workspace_index.get_mut().dirty = true; }
         self.dirty = true;
         self.push(Effect::Notify(Notification { target: Target::Program { pane, ticket }, withdrawn: Some(withdrawn), title, body, action: t("Open").into() }));
     }

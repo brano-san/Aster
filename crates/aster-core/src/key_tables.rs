@@ -50,7 +50,7 @@ impl App {
         let Some(table) = &mut self.key_table else { return false };
         if key == Key::Escape {
             self.key_table = None;
-        } else if let Outcome::Action(action) = table.map.press(Chord { key, mods }) {
+        } else if let Outcome::Action(action) = table.map.table_press(Chord { key, mods }, table.one_shot) {
             if table.one_shot { self.key_table = None; }
             self.run_shortcut(action, mods);
         }

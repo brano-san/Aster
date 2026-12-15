@@ -898,14 +898,6 @@ impl Keymap {
         }).get(action).into_iter().flatten().map(|&i| &self.bindings[i].0)
     }
 
-    pub(crate) fn first_bindings(&self) -> std::collections::HashMap<&Action, &Binding> {
-        let mut first = std::collections::HashMap::with_capacity(self.bindings.len());
-        for (binding, action) in &self.bindings {
-            first.entry(action).or_insert(binding);
-        }
-        first
-    }
-
     pub(crate) fn actions_for_binding<'a>(&'a self, keys: &'a [Chord]) -> impl Iterator<Item = &'a Action> {
         self.by_binding.get_or_init(|| {
             let mut index = std::collections::HashMap::new();
@@ -932,10 +924,6 @@ impl Keymap {
             }
             index
         }).get(&first).into_iter().flatten().map(|&i| &self.bindings[i])
-    }
-
-    pub fn continuations(&self) -> Vec<(Vec<Chord>, Action)> {
-        self.hint_entries().to_vec()
     }
 
     pub(crate) fn hint_entries(&self) -> &[(Binding, Action)] {
@@ -970,21 +958,27 @@ impl Keymap {
         })
     }
 
-    pub fn press(&mut self, chord: Chord) -> Outcome {
-        self.hints.take();
-        self.pending.push(chord);
+    fn resolve<'a>(&self, candidates: impl Iterator<Item = &'a (Binding, Action)>) -> Outcome {
         let mut outcome = Outcome::None;
-        for (binding, action) in self.candidates(self.pending[0]) {
-            if binding == &self.pending {
-                outcome = Outcome::Action(action.clone());
-                break;
-            }
+        for (binding, action) in candidates {
+            if binding == &self.pending { return Outcome::Action(action.clone()); }
             if binding.starts_with(&self.pending) { outcome = Outcome::Pending; }
         }
+        outcome
+    }
+
+    pub fn press(&mut self, chord: Chord) -> Outcome {
+        self.table_press(chord, false)
+    }
+
+    pub(crate) fn table_press(&mut self, chord: Chord, one_shot: bool) -> Outcome {
+        self.hints.take();
+        self.pending.push(chord);
+        let outcome = if one_shot { self.resolve(self.bindings.iter()) } else { self.resolve(self.candidates(self.pending[0])) };
         if outcome == Outcome::Pending { return outcome; }
         let retry = self.pending.len() > 1 && outcome == Outcome::None;
         self.pending.clear();
-        if retry { self.press(chord) } else { outcome }
+        if retry { self.table_press(chord, one_shot) } else { outcome }
     }
 }
 

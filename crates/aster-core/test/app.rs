@@ -2421,7 +2421,7 @@ fn background_output_marks_the_tab_and_progress_reaches_the_taskbar() {
     a.frame(&mut g, false);
     assert!(!a.tab_frame(0).activity);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Progress(None))));
-    assert_eq!(a.tab_progress(1).map(|p| p.state), Some(ProgressState::Normal));
+    assert_eq!(a.tab_frame(1).progress.map(|p| p.state), Some(ProgressState::Normal));
 }
 
 #[test]
@@ -4003,4 +4003,180 @@ fn frame_plans_timer_once_on_offer_and_early_exit() {
     let early = TIMER_PASSES.get();
     assert_eq!(a.timer_due, Some(now));
     assert_eq!((normal, early), (1, 1));
+}
+
+#[test]
+fn external_config_cancels_scheme_picker_before_confirm() {
+    for dark in [true, false] {
+        let (mut a, _) = app();
+        a.config.appearance.color_scheme_mode = SchemeMode::Auto;
+        a.on_event(Event::ThemeChanged { dark });
+        a.run(Action::SelectColorScheme);
+        for c in "dracula".chars() { a.on_event(Event::Char(c)); }
+        a.on_event(Event::ThemeChanged { dark: !dark });
+        let saved = a.config.to_text();
+        a.set_config(a.config.clone());
+        a.take_effects();
+        key(&mut a, Key::Enter, Mods::NONE);
+        assert!(a.overlay.is_none());
+        assert_eq!(a.config.to_text(), saved);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SaveConfig(_))));
+    }
+}
+
+#[test]
+fn unavailable_scheme_cannot_be_committed() {
+    let (mut a, _) = app();
+    let saved = a.config.to_text();
+    a.run(Action::SelectColorScheme);
+    a.apply_scheme("removed".into());
+    assert_eq!(a.config.to_text(), saved);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SaveConfig(_))));
+}
+
+#[test]
+fn folder_deadlines_arm_once_without_scanning_all_panes() {
+    let (mut a, _) = app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.config.appearance.pane_titles = true;
+    for _ in 0..64 {
+        a.open_default_tab();
+        let id = a.focused_pane().unwrap();
+        a.panes.get_mut(&id).unwrap().pending = None;
+        a.set_pane_pid(id, 42);
+    }
+    a.set_folder_queue(Arc::new(move |work| tx.send(work).unwrap()));
+    let start = a.clock() + Duration::from_secs(60);
+    a.focused = false;
+    a.last_frame = Some(start);
+    a.woken();
+    assert_eq!(rx.try_iter().map(|work| work.run(|_| None)).count(), 64);
+    a.poll_folders();
+    a.take_effects();
+    a.timer_due = None;
+    for p in a.panes.values() { p.terminal.lock().feed(b"x"); }
+    a.last_frame = Some(start + Duration::from_millis(10));
+    TIMER_PASSES.set(0);
+    a.woken();
+    let passes = TIMER_PASSES.get();
+    let deadline = start + Duration::from_millis(500);
+    assert_eq!(passes, 0);
+    assert_eq!(a.timer_due, Some(deadline));
+    assert!(a.panes.values().all(|p| p.folder.due == Some(deadline)));
+    assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Timer(490))).count(), 1);
+    a.poll_folder_timers(deadline);
+    assert_eq!(rx.try_iter().count(), 64);
+}
+
+#[test]
+fn frame_plans_timer_once_on_cursor_change() {
+    let (mut a, mut gfx) = app();
+    a.config.appearance.animations = crate::config::Animations::On;
+    a.config.terminal.cursor_blink = true;
+    a.open_default_tab();
+    a.on_event(Event::Focus(true));
+    let start = a.clock();
+    let mut passes = Vec::new();
+    for step in 0..3 {
+        let now = start + Duration::from_secs(step * 2);
+        if step == 1 {
+            let term = a.focused_terminal().unwrap();
+            term.lock().feed(b"\x1b[?25l");
+            a.frame_at(&mut gfx, false, now - Duration::from_secs(1));
+            term.lock().feed(b"\x1b[?25h");
+        }
+        if step == 2 { a.open_default_tab(); }
+        a.timer_due = (step == 2).then_some(now);
+        TIMER_PASSES.set(0);
+        a.frame_at(&mut gfx, false, now);
+        passes.push(TIMER_PASSES.get());
+        assert!(a.blinking());
+        assert_eq!(a.blink.deadline(), now + crate::cursor_motion::BLINK);
+        assert!(a.timer_due.unwrap() <= if step == 2 { now } else { a.blink.deadline() });
+    }
+    assert_eq!(passes, [1, 1, 1]);
+}
+
+#[test]
+fn frame_scratch_shrinks_after_large_pane_closes() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    let large = a.focused_pane().unwrap();
+    let bytes = |a: &App| a.frame_cells.ink.capacity() * std::mem::size_of::<crate::pane_frame::Ink>()
+        + a.frame_cells.marks.capacity() * std::mem::size_of::<char>();
+    a.frame_cells.ink.reserve(512 * 256);
+    a.frame_cells.marks.reserve(512 * 256);
+    let peak = bytes(&a);
+    a.open_default_tab();
+    a.close_pane(large);
+    for _ in 0..40 { a.frame(&mut gfx, false); }
+    assert!(bytes(&a) < peak / 8, "scratch {peak} -> {}", bytes(&a));
+}
+
+#[test]
+fn row_storage_follows_gradual_shrink() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let id = a.focused_pane().unwrap();
+    let term = a.focused_terminal().unwrap();
+    let mut bytes = Vec::new();
+    for width in [480, 320, 180, 100] {
+        let size = aster_vt::Size::new(width, 60);
+        let pane = a.panes.get_mut(&id).unwrap();
+        pane.fixed_grid = true;
+        pane.size = size;
+        term.lock().resize(size);
+        term.lock().feed(format!("\x1b[2J\x1b[H{}", "x".repeat(60 * width)).as_bytes());
+        a.frame(&mut gfx, false);
+        if width == 100 { for _ in 0..32 { a.frame(&mut gfx, false); } }
+        let rows = &a.panes[&id].row_cache.rows;
+        assert_eq!(rows.len(), 60);
+        assert!(rows.iter().map(|r| r.text.len()).sum::<usize>() >= 59 * width);
+        bytes.push(rows.iter().map(|r| r.text.capacity()).sum::<usize>() * std::mem::size_of::<aster_gfx::render::Instance>());
+    }
+    assert!(bytes[3] <= 60 * 200 * 64, "rows {bytes:?}");
+}
+
+#[test]
+fn streamed_layers_straddle_terminal_text_in_draw_order() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let term = a.focused_terminal().unwrap();
+    term.lock().feed(b"\x1b[4mtext\x1b[0m\x1b[H\x1b_Ga=T,f=24,s=1,v=1,i=3,z=-1,C=1;AQID\x1b\\");
+    for i in 1..=4 {
+        term.lock().feed(format!("\x1b_Ga=p,i=3,p={i},z=1,C=1\x1b\\").as_bytes());
+    }
+    assert_eq!(term.lock().visible_images().count(), 5);
+    for _ in 0..3 {
+        a.frame(&mut gfx, false);
+        let range = &gfx.dl.terminals[0];
+        let images: Vec<_> = gfx.dl.instances.iter().enumerate().filter(|(_, instance)| instance.kind == aster_gfx::render::kind::IMAGE).map(|(i, _)| i).collect();
+        assert_eq!(images.iter().filter(|&&i| range.contains(&i)).count(), 1);
+        assert_eq!(images.iter().filter(|&&i| i >= range.end).count(), 4);
+    }
+}
+
+#[test]
+fn broadcast_paste_cleanup_bounds_progress() {
+    let (mut a, mut gfx) = app();
+    a.config.terminal.warn_on_multiline_paste = false;
+    a.config.terminal.large_paste_warning_kib = 0;
+    for _ in 0..16 {
+        a.open_default_tab();
+        a.frame(&mut gfx, false);
+    }
+    a.run(Action::BroadcastToAllTabs);
+    let text = "sample\r\n".repeat(10_000);
+    for _ in 0..8 {
+        a.on_timer();
+        a.take_effects();
+        assert!(a.panes.values().all(|p| p.paste_progress.is_empty()));
+        a.paste(text.clone());
+        assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::StreamPaste { .. })).count(), 16);
+        assert!(a.panes.values().all(|p| p.paste_progress.len() == 1));
+    }
+    a.on_timer();
+    assert!(a.panes.values().all(|p| p.paste_progress.is_empty()));
 }

@@ -218,3 +218,38 @@ fn workspace_slices_match_full_order_and_include_hidden_descendant_activity() {
         }
     }
 }
+
+#[test]
+fn workspace_header_and_click_reuse_observed_hidden_output() {
+    use crate::workspace_panel::PANEL_LOCKS;
+    let mut a = app();
+    a.set_viewport(1100, 700, 1.0);
+    for _ in 0..100 { a.open_default_tab(); }
+    let hidden = a.tabs[0].focus;
+    a.workspace_panel = Some(0);
+    a.chrome = a.tab_chrome();
+    a.woken();
+    assert_eq!(a.workspace_row_count(), 201);
+    PANEL_LOCKS.set(0);
+    assert!(!a.workspace_rows(0..1)[0].activity);
+    let first = PANEL_LOCKS.replace(0);
+    let _ = a.workspace_rows(0..1);
+    let stable = PANEL_LOCKS.replace(0);
+    let rect = a.sidebar_geometry_at(a.chrome.workspaces).row(0, 0.0);
+    assert!(a.workspace_panel_down(rect.x + 2.0, rect.y + 2.0, crate::input::MouseButton::Left));
+    let click = PANEL_LOCKS.replace(0);
+    a.terminal(hidden).unwrap().lock().feed(b"new");
+    a.woken();
+    assert!(a.workspace_rows(0..1)[0].activity);
+    assert!(a.workspace_rows(2..3)[0].activity);
+    let output = PANEL_LOCKS.replace(0);
+    a.config.notifications.from_programs = crate::config::ProgramNotifications::Always;
+    a.program_notify(hidden, "note".into(), String::new(), String::new(), Default::default(), true);
+    assert!(a.workspace_rows(0..1)[0].needs_input);
+    a.activate(0);
+    a.tab_frame(0);
+    assert!(!a.workspace_rows(0..1)[0].activity);
+    a.run(crate::keymap::Action::SplitRight);
+    assert_eq!(a.workspace_row_count(), 202);
+    assert_eq!([first, stable, click, output], [0; 4]);
+}

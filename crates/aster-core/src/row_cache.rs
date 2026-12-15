@@ -38,14 +38,30 @@ pub(crate) struct Row {
 pub(crate) struct Cache {
     style: Option<Box<Style>>,
     pub(crate) rows: Vec<Row>,
+    columns: usize,
+    trim_after: u8,
 }
 
 impl Cache {
+    pub(crate) fn finish_frame(&mut self, resizing: bool) {
+        if resizing || self.trim_after == 0 { return; }
+        self.trim_after -= 1;
+        if self.trim_after != 0 { return; }
+        let rows = self.rows.len();
+        crate::pane_frame::trim(&mut self.rows, rows);
+        for row in &mut self.rows {
+            crate::pane_frame::trim(&mut row.text, self.columns);
+            crate::pane_frame::trim(&mut row.background, self.columns);
+            crate::pane_frame::trim(&mut row.decorations, self.columns);
+            crate::pane_frame::trim(&mut row.matches, self.columns);
+            crate::pane_frame::trim(&mut row.secrets, self.columns);
+        }
+    }
+
     pub(crate) fn prepare(&mut self, style: Style, enabled: bool) -> bool {
         if enabled && self.style.as_deref() == Some(&style) { return false; }
-        if self.style.as_ref().is_some_and(|old| old.size.cols > style.size.cols.saturating_mul(2)) {
-            self.rows.clear();
-        }
+        if self.columns > style.size.cols { self.trim_after = 8; }
+        self.columns = style.size.cols;
         self.rows.resize_with(style.size.rows, Row::default);
         if !enabled {
             self.style = None;

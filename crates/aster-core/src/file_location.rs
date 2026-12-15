@@ -11,12 +11,27 @@ fn number(text: &str) -> Option<u32> {
 fn colon_suffix(target: &str) -> Option<(&str, Location)> {
     let trimmed = target.strip_suffix(':').unwrap_or(target);
     let (head, last) = trimmed.rsplit_once(':')?;
+    numbered(head, last)
+}
+
+fn numbered<'a>(head: &'a str, last: &str) -> Option<(&'a str, Location)> {
     let last = number(last)?;
     let (path, location) = match head.rsplit_once(':') {
         Some((path, line)) if number(line).is_some() && path.len() > 1 => (path, Location { line: number(line)?, column: Some(last) }),
         _ => (head, Location { line: last, column: None }),
     };
     (path.len() > 1).then_some((path, location))
+}
+
+pub(crate) fn quoted_path<'a>(body: &'a str, suffix: &str) -> Option<&'a str> {
+    let Some(suffix) = suffix.strip_prefix(':') else { return Some(split(body).0) };
+    if let Some((line, col)) = suffix.split_once(':') {
+        number(line)?;
+        number(col)?;
+        Some(body)
+    } else {
+        numbered(body, suffix).map(|(path, _)| path)
+    }
 }
 
 fn paren_suffix(target: &str) -> Option<(&str, Location)> {

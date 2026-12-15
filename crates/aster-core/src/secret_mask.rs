@@ -230,29 +230,91 @@ impl Patterns {
         result
     }
 
-    pub(crate) fn redact_tail(&self, text: &str, count: usize, trim: bool) -> String {
+    pub(crate) fn redact_tail(&self, text: &str, count: usize) -> String {
         if count == 0 { return String::new(); }
         let mut pem = PemState::default();
         let start = text.trim_end().rmatch_indices('\n').nth(count - 1).map_or(0, |(at, _)| at + 1);
         for line in text[..start].split_terminator('\n') { pem.observe(line); }
         let masked = self.redact_from(&text[start..], pem);
-        let suffix = if trim { masked.trim_end() } else { masked.as_str() };
+        let suffix = masked.trim_end();
         let mut lines: Vec<_> = suffix.lines().rev().take(count).collect();
         lines.reverse();
         lines.join("\n")
     }
 
-    pub fn write_redacted(&self, mut source: impl std::io::BufRead, mut output: impl std::io::Write) -> std::io::Result<()> {
+    fn archive_ranges<'a>(&'a self, line: &'a str, index: usize) -> Box<dyn Iterator<Item = Range<usize>> + 'a> {
+        let rule = &self.rules[index];
+        if index == PATTERNS.len() - 2 {
+            Box::new(rule.captures_iter(line).filter_map(|c| c.name("query").map(|m| m.range())))
+        } else if index == PATTERNS.len() - 1 {
+            Box::new(rule.captures_iter(line).filter_map(|c| {
+                ["double", "single", "bare"].iter().find_map(|name| c.name(name)).filter(|m| !m.is_empty()).map(|m| m.range())
+            }))
+        } else {
+            Box::new(rule.find_iter(line).filter(|m| !m.is_empty()).map(|m| m.range()))
+        }
+    }
+
+    fn write_line(&self, line: &str, pem: &mut PemState, output: &mut impl std::io::Write) -> std::io::Result<()> {
+        use std::cmp::Reverse;
+        let mut pending: Option<Range<usize>> = None;
+        let mut streams = Vec::new();
+        let mut queue = std::collections::BinaryHeap::new();
+        if let Some(range) = pem.observe(line) {
+            queue.push(Reverse((range.start, range.end, usize::MAX)));
+        }
+        for index in self.set.matches(line) {
+            let mut stream = self.archive_ranges(line, index);
+            if let Some(range) = stream.next() {
+                queue.push(Reverse((range.start, range.end, streams.len())));
+                streams.push(stream);
+            }
+        }
+        let mut last = 0;
+        let mut emit = |range: Range<usize>| -> std::io::Result<()> {
+            if last < range.start { output.write_all(&line.as_bytes()[last..range.start])?; }
+            output.write_all(b"[redacted]")?;
+            last = range.end;
+            Ok(())
+        };
+        if queue.len() == 1 {
+            let Reverse((start, end, i)) = queue.pop().unwrap();
+            emit(start..end)?;
+            if let Some(stream) = streams.get_mut(i) {
+                for range in stream { emit(range)?; }
+            }
+            return output.write_all(&line.as_bytes()[last..]);
+        }
+        while let Some(mut head) = queue.peek_mut() {
+            let Reverse((start, end, i)) = *head;
+            if let Some(next) = streams.get_mut(i).and_then(Iterator::next) {
+                *head = Reverse((next.start, next.end, i));
+            } else {
+                std::collections::binary_heap::PeekMut::pop(head);
+            }
+            if let Some(range) = pending.as_mut().filter(|range| start < range.end) {
+                range.end = range.end.max(end);
+            } else if let Some(range) = pending.replace(start..end) {
+                emit(range)?;
+            }
+        }
+        if let Some(range) = pending { emit(range)?; }
+        output.write_all(&line.as_bytes()[last..])
+    }
+
+    pub fn write_redacted(&self, mut source: impl std::io::BufRead, output: impl std::io::Write) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut output = std::io::BufWriter::with_capacity(8192, output);
         let mut bytes = Vec::new();
         let mut pem = PemState::default();
         while let Some(newline) = crate::archive_lines::read(&mut source, &mut bytes, crate::archive_lines::LIMIT)? {
             let line = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
             let body = line.trim_end_matches('\r');
-            output.write_all(self.redact_line(body, &mut pem).as_bytes())?;
+            self.write_line(body, &mut pem, &mut output)?;
             output.write_all(&bytes[body.len()..])?;
             if newline { output.write_all(b"\n")?; }
         }
-        Ok(())
+        output.flush()
     }
 
     pub(crate) fn selection(&self, vt: &aster_vt::Terminal) -> SelectionMask {
@@ -387,23 +449,14 @@ pub(crate) struct CellSecret {
     pub value: std::sync::Arc<str>,
 }
 
-fn screen_line(vt: &aster_vt::Terminal, first: i32, top: i32, bottom: i32) -> Option<aster_vt::buffer_text::LogicalLine> {
-    use aster_vt::buffer_text::{LogicalCell, LogicalLine};
+pub(crate) fn mapped_cells(
+    vt: &aster_vt::Terminal, text: &str, start: i32, end: i32, mut offset: usize,
+    mut include: impl FnMut(i32, usize) -> bool, cells: &mut Vec<aster_vt::buffer_text::LogicalCell>,
+) -> bool {
     use aster_vt::Flags;
-    if first >= top && bottom > vt.buffer_lines().1 { return vt.logical_line_at(first); }
-    let mut text = String::new();
-    let last = vt.read_logical_text(first, &mut text) - 1;
-    if last < first { return None; }
-    let start = first.max(top);
-    let mut offset = if first < start {
-        let mut suffix = String::new();
-        vt.read_logical_text(start, &mut suffix);
-        if !text.ends_with(&suffix) { return vt.logical_line_at(first); }
-        text.len() - suffix.len()
-    } else { 0 };
-    let mut cells = Vec::new();
+    use aster_vt::buffer_text::LogicalCell;
     let mut valid = true;
-    vt.buffer_cells(start, last.min(bottom - 1), |v| {
+    vt.buffer_cells(start, end, |v| {
         let flags = v.cell.flags;
         if !Flags::all().contains(flags) { valid = false; return; }
         if !valid || offset >= text.len() { return; }
@@ -413,10 +466,28 @@ fn screen_line(vt: &aster_vt::Terminal, first: i32, top: i32, bottom: i32) -> Op
             if !text[offset..].starts_with(c) { valid = false; return; }
             offset += c.len_utf8();
         }
+        if !include(start + v.line as i32, v.col) { return; }
         let width = if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
         cells.push(LogicalCell { private: false, bytes: begin..offset, row: start + v.line as i32, columns: v.col..v.col + width });
     });
-    if !valid { return vt.logical_line_at(first); }
+    valid
+}
+
+fn screen_line(vt: &aster_vt::Terminal, first: i32, top: i32, bottom: i32) -> Option<aster_vt::buffer_text::LogicalLine> {
+    use aster_vt::buffer_text::LogicalLine;
+    if first >= top && bottom > vt.buffer_lines().1 { return vt.logical_line_at(first); }
+    let mut text = String::new();
+    let last = vt.read_logical_text(first, &mut text) - 1;
+    if last < first { return None; }
+    let start = first.max(top);
+    let offset = if first < start {
+        let mut suffix = String::new();
+        vt.read_logical_text(start, &mut suffix);
+        if !text.ends_with(&suffix) { return vt.logical_line_at(first); }
+        text.len() - suffix.len()
+    } else { 0 };
+    let mut cells = Vec::new();
+    if !mapped_cells(vt, &text, start, last.min(bottom - 1), offset, |_, _| true, &mut cells) { return vt.logical_line_at(first); }
     Some(LogicalLine { first, last, text, cells })
 }
 

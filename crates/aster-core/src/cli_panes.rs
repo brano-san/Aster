@@ -1,5 +1,4 @@
 use crate::app::{App, Shared};
-use crate::file_viewer::Document;
 use crate::panes::PaneId;
 use crate::profile::Profile;
 use crate::quick_connect::{Provider, QuickTarget};
@@ -15,7 +14,6 @@ pub struct CliPane {
     pub pid: Option<u32>,
     terminal: Shared,
     patterns: Option<Arc<crate::secret_mask::Patterns>>,
-    document: Option<Arc<Document>>,
 }
 
 impl CliPane {
@@ -34,24 +32,15 @@ impl CliPane {
     pub fn text(&self, count: Option<usize>) -> String {
         let Some(patterns) = &self.patterns else { return self.raw_text(count) };
         if count == Some(0) { return String::new(); }
-        let content = if self.document.is_some() { self.raw_text(None) } else { self.terminal.lock().protected_buffer_text() };
+        let content = self.terminal.lock().protected_buffer_text();
         match count {
-            Some(n) => patterns.redact_tail(&content, n, self.document.is_none()),
+            Some(n) => patterns.redact_tail(&content, n),
             None => patterns.redact(&content),
         }
     }
 
     pub fn raw_text(&self, count: Option<usize>) -> String {
         if count == Some(0) { return String::new(); }
-        if let Some(doc) = self.document.as_deref() {
-            let Document::Text(text) = doc else { return String::new() };
-            let content = text.source_text();
-            return count.map_or_else(|| content.to_owned(), |count| {
-                let mut lines: Vec<_> = content.lines().rev().take(count).collect();
-                lines.reverse();
-                lines.join("\n")
-            });
-        }
         let terminal = self.terminal.lock();
         count.map_or_else(|| terminal.buffer_text(), |n| terminal.tail_lines(n).join("\n"))
     }
@@ -148,7 +137,7 @@ impl App {
             for id in tab.root.panes() {
                 if let Some(p) = self.panes.get(&id).filter(|p| !p.profile.private) {
                     rows.push(CliPane { id, tab: tab.key, process: p.status.program.clone().unwrap_or_else(|| p.profile.command.clone()), title: title.clone(), profile: p.source_profile.name.clone(), cwd: p.profile.cwd.clone(),
-                        pid: p.cwd_probe_pid(), terminal: p.terminal.clone(), patterns: self.secret_patterns.clone(), document: self.file_viewers.get(&id).map(|v| v.document.clone()) });
+                        pid: p.cwd_probe_pid(), terminal: p.terminal.clone(), patterns: self.secret_patterns.clone() });
                 }
             }
         }

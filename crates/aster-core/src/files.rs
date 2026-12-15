@@ -164,7 +164,7 @@ pub struct FilesPage {
     pub host: String,
     pub path: String,
     pub entries: Vec<FileEntry>,
-    names: Vec<String>,
+    names: Vec<Option<Box<str>>>,
     pub query: String,
     pub shown: Vec<usize>,
     pub selected: usize,
@@ -223,6 +223,25 @@ pub fn date(secs: u64) -> String {
     if crate::i18n::language() == "ru" { format!("{day:02}.{month:02}.{year:04}") } else { format!("{year:04}-{month:02}-{day:02}") }
 }
 
+fn lowercase_keys(entries: &[FileEntry]) -> Vec<Option<Box<str>>> {
+    let mut keys = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let name = &entry.name;
+        if name.is_ascii() {
+            if !name.bytes().any(|b| b.is_ascii_uppercase()) { continue; }
+        } else if name.chars().all(|c| c.to_lowercase().eq(std::iter::once(c))) {
+            continue;
+        }
+        if keys.is_empty() { keys.resize_with(entries.len(), || None); }
+        keys[i] = Some(name.to_lowercase().into_boxed_str());
+    }
+    keys
+}
+
+fn name_key<'a>(keys: &'a [Option<Box<str>>], entries: &'a [FileEntry], i: usize) -> &'a str {
+    keys.get(i).and_then(Option::as_deref).unwrap_or(&entries[i].name)
+}
+
 impl FilesPage {
     fn sort_entries(&mut self) {
         let (column, descending) = (self.sort, self.descending);
@@ -235,14 +254,14 @@ impl FilesPage {
                 SortColumn::Size => Some(e.size),
                 SortColumn::Modified => e.modified,
             };
-            (!e.dir, value, &self.names[i], &e.name)
+            (!e.dir, value, name_key(&self.names, &self.entries, i), &e.name)
         });
         for i in 0..order.len() {
             let mut here = i;
             while order[here] != i {
                 let next = order[here];
                 self.entries.swap(here, next);
-                self.names.swap(here, next);
+                if !self.names.is_empty() { self.names.swap(here, next); }
                 order[here] = here;
                 here = next;
             }
@@ -252,8 +271,10 @@ impl FilesPage {
             let split = self.entries.partition_point(|entry| entry.dir);
             self.entries[..split].reverse();
             self.entries[split..].reverse();
-            self.names[..split].reverse();
-            self.names[split..].reverse();
+            if !self.names.is_empty() {
+                self.names[..split].reverse();
+                self.names[split..].reverse();
+            }
         }
     }
 
@@ -289,7 +310,7 @@ impl FilesPage {
     pub(crate) fn refilter(&mut self) {
         let q = self.query.to_lowercase();
         self.shown.clear();
-        self.shown.extend((0..self.entries.len()).filter(|&i| q.is_empty() || self.names[i].contains(&q)));
+        self.shown.extend((0..self.entries.len()).filter(|&i| q.is_empty() || name_key(&self.names, &self.entries, i).contains(&q)));
         self.selected = 0;
         self.selection = None;
         self.anchor = None;
@@ -985,7 +1006,7 @@ impl App {
                 if page.path != path { page.prompt = None; }
                 page.path = path;
                 page.crumb_widths.clear();
-                page.names = entries.iter().map(|e| e.name.to_lowercase()).collect();
+                page.names = lowercase_keys(&entries);
                 page.shown = Vec::with_capacity(entries.len());
                 page.entries = entries;
                 page.sort_entries();

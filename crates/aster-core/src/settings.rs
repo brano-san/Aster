@@ -836,7 +836,13 @@ pub fn join_args(args: &[String]) -> String {
     }).collect::<Vec<_>>().join(" ")
 }
 
-fn slug(name: &str) -> String {
+pub(crate) fn profile_base(slug: &str, mut occupied: impl FnMut(&str) -> bool) -> String {
+    let base = format!("custom:{slug}");
+    if !occupied(&base) { return base; }
+    (2..).map(|n| format!("{base}-{n}")).find(|id| !occupied(id)).unwrap_or(base)
+}
+
+pub(crate) fn slug(name: &str) -> String {
     let mut s = String::new();
     for c in name.to_lowercase().chars() {
         if c.is_alphanumeric() {
@@ -1947,12 +1953,7 @@ impl App {
     }
 
     pub(crate) fn custom_profile_id(&self, name: &str) -> String {
-        let base = format!("custom:{}", slug(name));
-        if self.profiles.iter().any(|p| p.id == base) {
-            (2..).map(|n| format!("{base}-{n}")).find(|id| self.profiles.iter().all(|p| &p.id != id)).unwrap_or(base)
-        } else {
-            base
-        }
+        profile_base(&slug(name), |id| self.profiles.iter().any(|p| p.id == id))
     }
 
     pub(crate) fn close_settings(&mut self) {

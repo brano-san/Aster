@@ -96,3 +96,72 @@ fn archive_hit_index_skips_empty_blocks_and_locates_large_counts() {
     for (i, line) in expected.into_iter().enumerate() { assert_eq!(hits.line(i), Some(line)); }
     assert_eq!(hits.line(hits.count), None);
 }
+
+#[test]
+fn archive_context_keeps_target_before_and_after_oversized_neighbors() {
+    use crate::archive_lines::LIMIT;
+    let huge = "x".repeat(LIMIT);
+    assert_eq!(read_context(format!("{huge}\nlast\nhit\n").as_bytes(), 2).unwrap(), "last\nhit\n");
+    assert_eq!(read_context(format!("hit\n{huge}\n").as_bytes(), 0).unwrap(), "hit\n");
+    assert!(read_context(huge.as_bytes(), 0).is_err());
+    let exact = &huge[1..];
+    let full = read_context(format!("a\n{exact}\nb\n").as_bytes(), 1).unwrap();
+    assert_eq!(full.len(), LIMIT);
+    assert_eq!(full.trim_end(), exact);
+    assert_eq!(read_context(format!("a\n{exact}").as_bytes(), 1).unwrap(), full);
+}
+
+#[test]
+fn archive_index_measures_distributions() {
+    use std::mem::{size_of, size_of_val};
+    let mut sizes = Vec::new();
+    for pair in [(1, 1), (256, 1), (1, 256)] {
+        let mut hits = Hits::default();
+        let mut counts = [0; BLOCK];
+        counts[0] = pair.0;
+        counts[255] = pair.1;
+        for i in 0..32768 {
+            hits.add_block(i * BLOCK, &counts);
+        }
+        let mut bytes = hits.lines.capacity() * size_of::<Block>();
+        for block in &hits.lines {
+            bytes += match &block.counts {
+                Counts::Uniform(_) | Counts::Single(_) | Counts::Pair { .. } => 0,
+                Counts::Indexed(index) => size_of_val(&**index) + size_of_val(&*index.ends)
+                    + index.packed.as_ref().map_or(0, |bytes| size_of_val(&**bytes)),
+                Counts::Packed(data) => size_of_val(&**data),
+                Counts::Wide(data) => size_of_val(&**data),
+            };
+        }
+        assert_eq!(hits.line(0), Some(0));
+        assert_eq!(hits.line(pair.0), Some(255));
+        assert_eq!(hits.line(hits.count - 1), Some(8_388_607));
+        sizes.push(bytes);
+    }
+    assert!(size_of::<Block>() <= 32);
+    assert_eq!(sizes, [32768 * size_of::<Block>(); 3]);
+}
+
+#[test]
+fn sparse_and_overflow_archive_ranks_match_dense_counts() {
+    for active in [2, 3, 10, 15, 20, 128, 255, 256] {
+        let mut counts = [0; BLOCK];
+        let mut hits = Hits::default();
+        for index in 0..active { counts[(index * 17) % BLOCK] = if index % 12 == 0 { 257 } else { 2 }; }
+        hits.add_block(0, &counts);
+        let tail = [1000; 7];
+        hits.add_block(BLOCK, &tail);
+        let mut rank = 0;
+        for (index, &count) in tail.iter().enumerate().rev() {
+            rank += count;
+            assert_eq!(hits.line(hits.count - rank), Some(BLOCK + index));
+        }
+        let mut rank = 0;
+        for (line, count) in counts.into_iter().enumerate() {
+            if count == 0 { continue; }
+            assert_eq!(hits.line(rank), Some(line));
+            rank += count;
+            assert_eq!(hits.line(rank - 1), Some(line));
+        }
+    }
+}

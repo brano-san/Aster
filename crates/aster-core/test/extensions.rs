@@ -227,3 +227,43 @@ fn catalog_layout_only_builds_visible_rows_and_rechecks_focus_after_refresh() {
     app.settings_text("missing");
     assert_eq!(app.extension_rows(app.settings.as_ref().unwrap()).len(), 0);
 }
+
+#[test]
+fn installed_cards_are_only_built_once_for_drawing() {
+    use crate::extensions_page::ROW_BUILDS;
+    use crate::input::{Key, Mods};
+    let mut measurements = Vec::new();
+    for count in [1, 1000] {
+        let mut app = app();
+        let mut gfx = aster_gfx::text::Gfx::new(crate::support::Mono, 1024);
+        let sample = &app.extensions.installed[0];
+        let installed = (0..count).map(|i| {
+            let mut item = sample.clone();
+            item.manifest.id = format!("item-{i}");
+            if i == 1 { item.status = Status::NeedsPermission; }
+            item
+        }).collect();
+        app.set_extensions(Arc::new(Snapshot { installed, errors: vec![ScanError { directory: "bad".into(), error: "invalid".into() }] }));
+        app.set_viewport(1100, 700, 1.0);
+        app.run(KeyAction::from_id("settings-tab.extensions").unwrap());
+        app.frame(&mut gfx, false);
+        for confirm in [false, true] {
+            let layout = |app: &App| {
+                let page = app.settings.as_ref().unwrap();
+                page.extensions.layout(app.settings_geometry().unwrap().list, app.ui(), &app.extension_rows(page))
+            };
+            if confirm {
+                let remove = layout(&app).rows[0].1[1];
+                app.settings_click(remove.x + 1.0, remove.y + 1.0);
+                assert_eq!(layout(&app).rows[0].1.len(), 2);
+            }
+            let visible = layout(&app).rows.len();
+            ROW_BUILDS.set(0);
+            app.frame(&mut gfx, false);
+            let draw = ROW_BUILDS.replace(0);
+            app.extensions_key(Key::Tab, Mods::NONE);
+            measurements.push((visible, draw, ROW_BUILDS.get()));
+        }
+    }
+    assert!(measurements.iter().all(|&(visible, draw, tab)| visible == draw && tab == 0), "cards {measurements:?}");
+}

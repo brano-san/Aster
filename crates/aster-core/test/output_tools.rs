@@ -443,3 +443,117 @@ fn session_search_tracks_scrolling_between_chunks_and_drops_reflowed_hits() {
         }
     }
 }
+
+#[test]
+fn session_search_revalidates_last_chunk_limit_and_delivery() {
+    for (count, delayed) in [(40, false), (200, false), (40, true)] {
+        let mut a = app();
+        let term = a.focused_terminal().unwrap();
+        term.lock().resize(aster_vt::Size::new(128, 10));
+        term.lock().feed(&b"marker\r\n".repeat(count));
+        a.run(Action::NewTab);
+        a.focused_terminal().unwrap().lock().feed(b"marker other");
+        a.run(Action::SearchSessions);
+        a.paste("marker".into());
+        let mut chunks = 0;
+        let reply = request(&mut a).run_chunks(|pane| {
+            if Arc::ptr_eq(a.terminal(pane).unwrap(), &term) {
+                chunks += 1;
+                if !delayed && chunks == count.div_ceil(64).min(3) { term.lock().resize(aster_vt::Size::new(80, 10)); }
+            }
+        }).unwrap();
+        if delayed { term.lock().resize(aster_vt::Size::new(80, 10)); }
+        a.session_search_reply(reply);
+        let items = &a.overlay.as_ref().unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "marker other");
+        assert!(a.session_search.due.is_some());
+    }
+}
+
+#[test]
+fn session_search_discards_replaced_terminal_and_replay() {
+    for saved in [false, true] {
+        let mut a = app();
+        let id = a.focused_pane().unwrap();
+        if saved {
+            a.panes.get_mut(&id).unwrap().restore_buffer = Some(Arc::from(["marker".to_owned()]));
+        } else {
+            a.focused_terminal().unwrap().lock().feed(b"marker");
+        }
+        a.run(Action::SearchSessions);
+        a.paste("marker".into());
+        let reply = request(&mut a).run().unwrap();
+        if saved {
+            a.panes.get_mut(&id).unwrap().restore_buffer = Some(Arc::from(["changed".to_owned()]));
+        } else {
+            a.panes.get_mut(&id).unwrap().terminal = app().focused_terminal().unwrap().clone();
+        }
+        a.session_search_reply(reply);
+        assert!(a.overlay.as_ref().unwrap().items.is_empty());
+        assert!(a.session_search.due.is_some());
+    }
+}
+
+#[test]
+fn masked_session_search_reuses_boundary_text_and_maps_only_preview_rows() {
+    use crate::search_previews::CAPTURED;
+    let mut a = app();
+    let mut config = a.config.clone();
+    config.privacy.mask_secrets = crate::config::MaskSecrets::ScreenAndCopies;
+    config.privacy.secret_patterns = vec!["prefix[a-z]+".into()];
+    a.set_config(config);
+    let term = a.focused_terminal().unwrap();
+    let segment = format!("{}prefix{}needle ", " ".repeat(204 * 80 - 83), "s".repeat(70));
+    term.lock().resize(aster_vt::Size::new(80, 10));
+    term.lock().feed(segment.repeat(20).as_bytes());
+    a.run(Action::SearchSessions);
+    a.paste("needle".into());
+    CAPTURED.set((0, 0));
+    let reply = request(&mut a).run().unwrap();
+    a.session_search_reply(reply);
+    let items = &a.overlay.as_ref().unwrap().items;
+    assert_eq!(items.len(), 20);
+    assert!(items.iter().all(|p| !p.label.contains("sss")));
+    let (built, cells) = CAPTURED.get();
+    assert!(built == 1 && cells <= 20 * 80, "captures {built} cells {cells} bytes {}", cells * size_of::<aster_vt::buffer_text::LogicalCell>());
+}
+
+#[test]
+fn quick_select_materializes_only_accepted_paths_after_overlap_and_filtering() {
+    use super::{COPIES, Visible, collect};
+    let select = |text: String, open, patterns: &[regex::Regex]| {
+        let cells = (0..text.chars().count()).map(|i| (i / 240, i % 240)).collect();
+        COPIES.set(0);
+        let lines = vec![aster_vt::buffer_text::VisibleLine { text, cells }];
+        let links = if open { vec![] } else { vec![(0, 0, "https://unit.test".to_owned())] };
+        let result = collect(Visible { lines, links, seq: 0 }, open, patterns);
+        if !open { assert_eq!(result[0].text, "https://unit.test"); }
+        (result, COPIES.get())
+    };
+    let (dense, first) = select("a.rs ".repeat(2400), false, &[]);
+    assert_eq!(dense.len(), 180);
+    for (i, target) in dense.iter().enumerate() {
+        assert_eq!(target.line * 240 + target.column, i * 5);
+        assert_eq!(target.label.as_bytes(), [super::KEYS[i / 26], super::KEYS[i % 26]]);
+    }
+    let path = format!("界/{}.txt", "x".repeat(12000));
+    let (quoted, second) = select(format!("\"{path}\":2:3"), false, &[regex::Regex::new(".").unwrap()]);
+    assert_eq!(quoted.len(), 2);
+    assert_eq!(quoted[1].text, format!("{path}:2:3"));
+    let (filtered, third) = select("abcdef0 ".repeat(1000) + &"a.rs ".repeat(2400), true, &[]);
+    assert_eq!(filtered.len(), 180);
+    assert!(filtered.iter().all(|target| target.text == "a.rs"));
+    assert_eq!([first, second, third], [180, 2, 180]);
+}
+
+#[test]
+fn quoted_locations_match_the_joined_path_before_copying() {
+    for input in [r#""a.rs:5":7"#, r#""a.rs":0"#, r#""a.rs":3:4"#, r#""a.rs":4294967296"#, r#""a.rs":0:2"#, r#""x/y":0"#, r#""界.rs(1,2)""#] {
+        let joined = input.replace('"', "");
+        let path = crate::file_location::split(&joined).0;
+        let expected = (path.contains('/') || super::has_file_suffix(path)).then_some(joined);
+        let actual = super::quoted_paths(input).next().map(|candidate| candidate.materialize(input));
+        assert_eq!(actual, expected, "{input}");
+    }
+}

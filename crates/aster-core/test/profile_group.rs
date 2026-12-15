@@ -104,3 +104,28 @@ fn moved_group_launch_survives_round_trip_and_finishes_on_close() {
     assert!(source.group_launches.is_empty());
     assert!(source.tab_toast.is_none());
 }
+
+#[test]
+fn moved_group_disconnect_settles_before_reconnect() {
+    for restart in [false, true] {
+        let mut source = app(2);
+        let mut dest = app(0);
+        source.request_profile_group("team");
+        let ids = source.background_launches.clone();
+        let pane = source.panes.get_mut(&ids[0]).unwrap();
+        pane.profile.ssh = Some("box".into());
+        pane.ssh_connecting = true;
+        pane.retry_launch = pane.pending.take().map(Box::new);
+        assert!(source.move_live_pane(ids[0], &mut dest));
+        source.spawn_failed(ids[1], "failed");
+        dest.run(if restart { Action::ReconnectTab } else { Action::DisconnectTab });
+        assert_eq!(dest.panes[&ids[0]].generation, 1);
+        source.woken();
+        assert!(source.group_launches.is_empty());
+        assert_eq!(source.tab_toast.take().unwrap().text, "Failed to open profiles: Node 1");
+        if !restart { dest.run(Action::ReconnectTab); }
+        dest.group_result(ids[0], true);
+        source.woken();
+        assert!(source.tab_toast.is_none());
+    }
+}
