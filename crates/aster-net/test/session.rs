@@ -139,6 +139,17 @@ fn raw_input_skips_echo_and_newline_conversion() {
 }
 
 #[test]
+fn failed_reader_start_does_not_confirm_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = Address { protocol: Protocol::Raw, host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port() };
+    let (ready, notifications) = bounded(1);
+    let connection = open_with_reader(address, options(), move || ready.send(()).unwrap(), |_| Err(std::io::Error::other("no reader")));
+    let _peer = listener.accept().unwrap();
+    assert_eq!(connection.exit.recv_timeout(WAIT), Ok(1));
+    assert!(notifications.is_empty());
+}
+
+#[test]
 fn close_interrupts_the_socket_without_waiting_for_the_writer() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

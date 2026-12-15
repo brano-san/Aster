@@ -12,6 +12,7 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("proto/outgoing_plain", |s| paste(s, InputMode::Normal, false)),
         Bench::new("proto/readline_append", |s| paste(s, InputMode::Readline, false)),
         Bench::new("proto/readline_tabs", |s| paste(s, InputMode::Readline, true)),
+        Bench::new("proto/readline_device", device),
         Bench::new("proto/telnet_receive", telnet),
         Bench::new("proto/telnet_escape", |s| {
             let bytes = binary(s);
@@ -66,6 +67,25 @@ fn telnet(scale: Scale) -> Work {
         let mut parser = Telnet::new("aster", 120, 40);
         for packet in black_box(&data).chunks(8192) { black_box(parser.receive(packet)); }
     }).throughput(len)
+}
+
+fn device(scale: Scale) -> Work {
+    let len = scale.pick(8 * 1024 * 1024, 1024);
+    let mut stream = Outgoing::new(&StreamOptions { input: InputMode::Readline, ..Default::default() });
+    for chunk in vec![b'x'; len].chunks(16384) { stream.feed(chunk); }
+    stream.feed(b"\x1b[D");
+    let mut buffer = vec![0; 65536];
+    Work::new(move || {
+        let echo = stream.device_echo(vec![b'x'], |_| 1);
+        let mut bytes = 0;
+        let size = buffer.len();
+        for chunk in echo.segments().flat_map(|part| part.chunks(size)) {
+            buffer[..chunk.len()].copy_from_slice(chunk);
+            black_box(&buffer[..chunk.len()]);
+            bytes += chunk.len();
+        }
+        assert!(bytes >= len * 2);
+    })
 }
 
 fn paste(scale: Scale, input: InputMode, tabs: bool) -> Work {

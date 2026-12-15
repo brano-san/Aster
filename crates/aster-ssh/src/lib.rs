@@ -9,6 +9,7 @@ pub mod console;
 pub mod destination;
 pub mod secrets;
 pub mod sftp;
+mod sftp_reads;
 mod sftp_publish;
 mod sftp_transfer;
 pub mod download_target;

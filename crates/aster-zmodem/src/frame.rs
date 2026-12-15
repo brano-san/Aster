@@ -256,45 +256,55 @@ pub struct Detector {
     pending: usize,
 }
 
+pub struct Scan<'a> {
+    pub prefix: &'static [u8],
+    pub text: &'a [u8],
+    pub offer: Option<(Detected, Vec<u8>)>,
+}
+
 impl Detector {
+    pub fn pending_len(&self) -> usize { self.pending }
+
     pub fn flush(&mut self) -> &'static [u8] {
         &PREFIX[..std::mem::take(&mut self.pending)]
     }
 
     pub fn feed(&mut self, bytes: &[u8], mut text: impl FnMut(&[u8])) -> Option<(Detected, Vec<u8>)> {
+        let scan = self.scan(bytes);
+        if !scan.prefix.is_empty() { text(scan.prefix); }
+        if !scan.text.is_empty() { text(scan.text); }
+        scan.offer
+    }
+
+    pub fn scan<'a>(&mut self, bytes: &'a [u8]) -> Scan<'a> {
         let saved = self.flush();
         if !saved.is_empty() {
-            let mut boundary = [0; 10];
+            let mut boundary = [0; PREFIX.len() * 2];
             let take = bytes.len().min(PREFIX.len());
             boundary[..saved.len()].copy_from_slice(saved);
             boundary[saved.len()..saved.len() + take].copy_from_slice(&bytes[..take]);
             let window = &boundary[..saved.len() + take];
             if let Some((at, kind)) = detect(window) {
-                if at > 0 { text(&saved[..at]); }
                 let mut offer = Vec::with_capacity(saved.len() - at + bytes.len());
                 offer.extend_from_slice(&saved[at..]);
                 offer.extend_from_slice(bytes);
-                return Some((kind, offer));
+                return Scan { prefix: &saved[..at], text: &[], offer: Some((kind, offer)) };
             }
             if take == bytes.len() {
                 let pending = prefix_length(window);
                 if pending > take {
                     let end = window.len() - pending;
-                    if end > 0 { text(&window[..end]); }
                     self.pending = pending;
-                    return None;
+                    return Scan { prefix: &saved[..end], text: &[], offer: None };
                 }
             }
-            text(saved);
         }
         if let Some((at, kind)) = detect(bytes) {
-            if at > 0 { text(&bytes[..at]); }
-            return Some((kind, bytes[at..].to_vec()));
+            return Scan { prefix: saved, text: &bytes[..at], offer: Some((kind, bytes[at..].to_vec())) };
         }
         self.pending = prefix_length(bytes);
         let end = bytes.len() - self.pending;
-        if end > 0 { text(&bytes[..end]); }
-        None
+        Scan { prefix: saved, text: &bytes[..end], offer: None }
     }
 }
 

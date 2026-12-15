@@ -351,6 +351,18 @@ fn read_timeouts_do_not_end_the_session() {
 }
 
 #[test]
+fn failed_driver_start_reports_clone_and_worker_errors() {
+    let device = Device::default();
+    for failure in ["serial-reader", "serial-writer", "cannot clone"] {
+        device.update(|s| s.clone_failure = failure == "cannot clone");
+        let result = try_start(device.port(), false, |name, worker| {
+            if name == failure { Err(io::Error::other(failure)) } else { spawn_worker(name, worker) }
+        });
+        assert_eq!(result.err().map(|e| e.to_string()).as_deref(), Some(failure));
+    }
+}
+
+#[test]
 fn a_port_that_cannot_be_shared_between_threads_ends_at_once_with_code_one() {
     let device = Device::default();
     device.update(|state| state.clone_failure = true);

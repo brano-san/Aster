@@ -129,14 +129,29 @@ pub fn open(settings: &Settings, configure: impl FnOnce(DeviceHandle, &Settings)
     #[cfg(unix)]
     let handle = std::os::fd::AsRawFd::as_raw_fd(&port);
     configure(handle, settings).map_err(|error| format!("Cannot open {name}: {error}"))?;
-    Ok(start_with_mode(Box::new(SerialDevice(Box::new(port))), settings.slow))
+    try_start(Box::new(SerialDevice(Box::new(port))), settings.slow, spawn_worker)
+        .map_err(|error| format!("Cannot open {name}: {error}"))
 }
 
 pub fn start(port: Box<dyn Port>) -> Connection {
     start_with_mode(port, false)
 }
 
-fn start_with_mode(mut port: Box<dyn Port>, slow: bool) -> Connection {
+type Worker = Box<dyn FnOnce() + Send>;
+
+fn spawn_worker(name: &str, worker: Worker) -> io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new().name(name.to_owned()).spawn(worker)
+}
+
+fn start_with_mode(port: Box<dyn Port>, slow: bool) -> Connection {
+    try_start(port, slow, spawn_worker).unwrap_or_else(|_| {
+        let (exit_tx, exit) = bounded(1);
+        let _ = exit_tx.send(1);
+        Connection { output: bounded(0).1, input: bounded(0).0, exit, control: bounded(0).1 }
+    })
+}
+
+fn try_start(mut port: Box<dyn Port>, slow: bool, spawn: impl Fn(&str, Worker) -> io::Result<thread::JoinHandle<()>>) -> io::Result<Connection> {
     let (output_tx, output) = bounded(64);
     let (input, input_rx) = unbounded();
     let (control_tx, control) = unbounded();
@@ -147,39 +162,17 @@ fn start_with_mode(mut port: Box<dyn Port>, slow: bool) -> Connection {
         exit,
         control,
     };
-    let reader_port = match port.try_clone_port() {
-        Ok(reader_port) => reader_port,
-        Err(_) => {
-            drop(output_tx);
-            let _ = exit_tx.send(1);
-            return connection;
-        }
-    };
+    let reader_port = port.try_clone_port()?;
     let (stop, reader_stop) = bounded::<()>(0);
     let (alive_tx, alive_rx) = bounded::<()>(0);
-    let reader = thread::Builder::new()
-        .name("serial-reader".to_owned())
-        .spawn(move || read_loop(reader_port, output_tx, reader_stop, alive_tx));
-    let reader = match reader {
-        Ok(reader) => reader,
-        Err(_) => {
-            let _ = exit_tx.send(1);
-            return connection;
-        }
-    };
-    let failed_exit = exit_tx.clone();
-    let writer = thread::Builder::new()
-        .name("serial-writer".to_owned())
-        .spawn(move || {
-            let code = write_loop(&mut *port, &input_rx, &alive_rx, control_tx, slow);
-            drop(stop);
-            let _ = reader.join();
-            let _ = exit_tx.send(code);
-        });
-    if writer.is_err() {
-        let _ = failed_exit.send(1);
-    }
-    connection
+    let reader = spawn("serial-reader", Box::new(move || read_loop(reader_port, output_tx, reader_stop, alive_tx)))?;
+    spawn("serial-writer", Box::new(move || {
+        let code = write_loop(&mut *port, &input_rx, &alive_rx, control_tx, slow);
+        drop(stop);
+        let _ = reader.join();
+        let _ = exit_tx.send(code);
+    }))?;
+    Ok(connection)
 }
 
 fn read_loop(

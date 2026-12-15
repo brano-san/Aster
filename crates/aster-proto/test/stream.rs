@@ -18,6 +18,48 @@ fn plain_options_pass_bytes_through() {
 }
 
 #[test]
+fn segmented_echo_preserves_order_when_published_after_later_edits() {
+    for input in [InputMode::Normal, InputMode::LocalEcho, InputMode::Readline, InputMode::ReadlineHex] {
+        let options = StreamOptions { input, newlines_out: Newlines::CrLf, ..Default::default() };
+        let mut editor = Outgoing::new(&options);
+        let mut reference = Outgoing::new(&options);
+        let mut pending = Vec::new();
+        for keys in [b"".as_slice(), b"ab", b"\x1b[D", "界".as_bytes(), b"\x1b[C\rff\r", b"cd\x03", b"\x1b[A", b"\x01!", b"\x1b[B"] {
+            let expected = reference.feed(keys);
+            let (send, echo) = editor.feed_echo(keys);
+            assert_eq!(send, expected.send);
+            pending.push((echo, expected.echo));
+            for bytes in [b"\x1b[".as_slice(), b"32mtext", b"\n", b""] {
+                let expected = reference.device_output(bytes.to_vec(), aster_vt::character_width);
+                pending.push((editor.device_echo(bytes.to_vec(), aster_vt::character_width), expected));
+            }
+        }
+        for (echo, expected) in pending {
+            assert_eq!(echo.is_empty(), expected.is_empty());
+            assert_eq!(echo.segments().flatten().copied().collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+#[test]
+fn redraw_reuses_one_large_snapshot_for_both_cursor_ranges() {
+    let mut editor = Outgoing::new(&StreamOptions { input: InputMode::Readline, ..Default::default() });
+    let len = 8 * 1024 * 1024;
+    for chunk in vec![b'x'; len].chunks(16384) { editor.feed_echo(chunk); }
+    let (_, edit) = editor.feed_echo(b"\x1b[D");
+    let echo = editor.device_echo(vec![b'x'], |_| 1);
+    let mut ranges = echo.segments().filter(|s| s.len() > len / 2);
+    let line = ranges.next().unwrap();
+    let prefix = ranges.next().unwrap();
+    assert_eq!((line.len(), prefix.len()), (len, len - 1));
+    assert_eq!(line.as_ptr(), prefix.as_ptr());
+    assert_eq!(line.as_ptr(), edit.segments().find(|s| s.len() == len).unwrap().as_ptr());
+    assert!(ranges.next().is_none());
+    editor.feed_echo(b"!");
+    assert!(line.iter().all(|&b| b == b'x'));
+}
+
+#[test]
 fn line_mode_echoes_and_sends_whole_lines_with_converted_newlines() {
     let options = StreamOptions { input: InputMode::Readline, newlines_out: Newlines::CrLf, ..StreamOptions::default() };
     assert!(!options.is_plain());

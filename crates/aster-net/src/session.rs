@@ -112,6 +112,12 @@ pub fn open(address: Address, options: Options) -> Connection {
 }
 
 pub fn open_with(address: Address, options: Options, connected: impl FnOnce() + Send + 'static) -> Connection {
+    open_with_reader(address, options, connected, |read| thread::Builder::new().name("net-reader".to_owned()).spawn(read))
+}
+
+type Reader = Box<dyn FnOnce() -> u32 + Send>;
+
+fn open_with_reader(address: Address, options: Options, connected: impl FnOnce() + Send + 'static, spawn: impl FnOnce(Reader) -> std::io::Result<thread::JoinHandle<u32>> + Send + 'static) -> Connection {
     let (output_tx, output) = bounded(QUEUE_BLOCKS);
     let (input, input_rx) = unbounded();
     let input = InputSender::from(input);
@@ -136,8 +142,7 @@ pub fn open_with(address: Address, options: Options, connected: impl FnOnce() + 
                 if stop.requested.load(Ordering::SeqCst) {
                     0
                 } else {
-                    connected();
-                    let code = run(&stream, &shared, &input_rx);
+                    let code = run(&stream, &shared, &input_rx, spawn, connected);
                     if stop.requested.load(Ordering::SeqCst) { 0 } else { code }
                 }
             }
@@ -156,7 +161,7 @@ pub fn open_with(address: Address, options: Options, connected: impl FnOnce() + 
     Connection { output, input, exit }
 }
 
-fn run(stream: &TcpStream, shared: &Arc<Shared>, input: &Receiver<Input>) -> u32 {
+fn run(stream: &TcpStream, shared: &Arc<Shared>, input: &Receiver<Input>, spawn: impl FnOnce(Reader) -> std::io::Result<thread::JoinHandle<u32>>, connected: impl FnOnce()) -> u32 {
     let mut reader = match stream.try_clone() {
         Ok(reader) => reader,
         Err(error) => {
@@ -171,13 +176,20 @@ fn run(stream: &TcpStream, shared: &Arc<Shared>, input: &Receiver<Input>) -> u32
     let (wire_tx, wire) = bounded::<Vec<u8>>(QUEUE_BLOCKS);
     let (alive_tx, alive) = bounded::<()>(0);
     let reading = shared.clone();
-    let reader = thread::Builder::new().name("net-reader".to_owned()).spawn(move || {
+    let reader = spawn(Box::new(move || {
         let code = read_loop(&mut reader, &reading, &wire_tx);
         reading.closing.store(true, Ordering::Release);
         drop(alive_tx);
         code
-    });
-    let Ok(reader) = reader else { return 1 };
+    }));
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(error) => {
+            shared.print(format!("Cannot use the connection: {error}\r\n"));
+            return 1;
+        }
+    };
+    if !shared.stop.requested.load(Ordering::SeqCst) { connected(); }
     let mut writer = stream;
     let written = write_loop(&mut writer, shared, input, &wire, &alive);
     shared.closing.store(true, Ordering::Release);

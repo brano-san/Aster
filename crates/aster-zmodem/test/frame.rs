@@ -201,6 +201,46 @@ fn detection_finds_starts_on_every_offset_across_scan_blocks() {
 }
 
 #[test]
+fn ordinary_blocks_are_borrowed_during_detection() {
+    let mut detector = Detector::default();
+    let block = vec![b'x'; 65536];
+    let mut borrowed = 0;
+    for _ in 0..1024 {
+        assert!(detector.feed(&block, |text| {
+            assert_eq!(text.as_ptr(), block.as_ptr());
+            borrowed += text.len();
+        }).is_none());
+    }
+    println!("borrowed={borrowed}");
+    assert_eq!(borrowed, 64 * 1024 * 1024);
+    assert!(detector.flush().is_empty());
+}
+
+#[test]
+fn borrowed_scan_distinguishes_saved_text_from_the_current_block() {
+    for (offer, kind) in [(b"**\x18B00", Detected::Receive), (b"**\x18B01", Detected::Send)] {
+        for split in 0..offer.len() {
+            let mut detector = Detector::default();
+            let first = detector.scan(&offer[..split]);
+            assert!(first.text.is_empty() && first.prefix.is_empty() && first.offer.is_none());
+            assert_eq!(detector.pending_len(), split);
+            let rest = detector.scan(&offer[split..]);
+            assert_eq!(rest.offer, Some((kind, offer.to_vec())));
+            assert_eq!(detector.pending_len(), 0);
+            detector.scan(&offer[..split]);
+            let next = b"ignored**";
+            let plain = detector.scan(next);
+            assert_eq!(plain.prefix, &offer[..split]);
+            assert_eq!(plain.text.as_ptr(), next.as_ptr());
+            assert_eq!(plain.text, b"ignored");
+            assert_eq!(detector.pending_len(), 2);
+            assert_eq!(detector.flush(), b"**");
+            assert!(detector.flush().is_empty());
+        }
+    }
+}
+
+#[test]
 fn initial_offer_survives_every_read_split() {
     for (offer, kind) in [(b"**\x18B00", Detected::Receive), (b"**\x18B01", Detected::Send)] {
         for at in 1..6 {

@@ -37,6 +37,7 @@ pub struct Console {
     pub(crate) diagnostic: fn(&aster_proto::ssh_diagnostic::Diagnostic) -> String,
     format_error: fn(&str) -> String,
     pub(crate) proxy_factory: Option<crate::client::ProxyFactory>,
+    pub(crate) reads: std::sync::Arc<crate::sftp_reads::Queue>,
 }
 
 pub fn crlf(text: &str) -> String {
@@ -45,7 +46,7 @@ pub fn crlf(text: &str) -> String {
 
 impl Console {
     pub fn new(out: Sender<Vec<u8>>, input: UnboundedReceiver<Input>, size: (u16, u16)) -> Self {
-        Self { #[cfg(test)] io: Default::default(), out, input, size, closed: false, interactive: None, forwards: None, proxy_factory: None, format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
+        Self { #[cfg(test)] io: Default::default(), out, input, size, closed: false, interactive: None, forwards: None, proxy_factory: None, reads: Default::default(), format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
     }
 
     pub fn with_error_formatter(mut self, format_error: fn(&str) -> String) -> Self {

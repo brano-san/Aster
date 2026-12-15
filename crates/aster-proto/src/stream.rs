@@ -1,4 +1,5 @@
 use crate::hex::HexDump;
+pub use crate::line_editor::Echo;
 use crate::input::{map_backspace, Backspace, InputMode, InputProcessor, Processed};
 use crate::newline::{NewlineConverter, Newlines};
 use crate::scripts::{Script, ScriptRunner};
@@ -48,6 +49,20 @@ impl Outgoing {
 
     pub fn device_output(&mut self, bytes: Vec<u8>, width: fn(char) -> usize) -> Vec<u8> {
         match &mut self.input { Processor::Line(editor) => editor.device_output(bytes, width), Processor::Direct(_) => bytes }
+    }
+
+    pub fn device_echo(&mut self, bytes: Vec<u8>, width: fn(char) -> usize) -> Echo {
+        match &mut self.input { Processor::Line(editor) => editor.device_echo(bytes, width), Processor::Direct(_) => Echo::plain(bytes) }
+    }
+
+    pub fn feed_echo(&mut self, keys: &[u8]) -> (Vec<u8>, Echo) {
+        if let Processor::Line(editor) = &mut self.input {
+            let (send, echo) = editor.feed_echo(keys);
+            (self.newlines.convert_owned(send), echo)
+        } else {
+            let Processed { send, echo } = self.feed(keys);
+            (send, Echo::plain(echo))
+        }
     }
 
     pub fn feed(&mut self, keys: &[u8]) -> Processed {

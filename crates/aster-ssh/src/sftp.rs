@@ -17,6 +17,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 const EDIT_POLL: Duration = if cfg!(test) { Duration::from_millis(60) } else { Duration::from_secs(1) };
 
 pub use aster_proto::remote_file::{sort_by_name as sort, FileEntry as Entry};
+pub use crate::sftp_reads::{ReadClient, ReadLease, ReadReply};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -141,19 +142,12 @@ pub(super) fn remote_component(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains(['/', '\\']) && !name.chars().any(char::is_control)
 }
 
-fn device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
-    let port = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
-    matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
-        || port.is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
-}
-
 pub fn local_name(remote: &str) -> String {
     let name: String = file_name(remote).chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
     let name = name.trim_end_matches(['.', ' ']).to_owned();
     if name.is_empty() {
         "download".into()
-    } else if device_name(&name) {
+    } else if aster_proto::remote_path::device_name(&name) {
         format!("_{name}")
     } else {
         name
@@ -315,7 +309,7 @@ async fn read_edit(path: &Path, mut snapshot: Option<&mut tokio::fs::File>) -> R
 enum Job { Transfer(u64), Action(u64) }
 
 const MAX_WAITING: usize = 4096;
-const MAX_PATH_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_PATH_BYTES: usize = 32 * 1024 * 1024;
 
 struct Active {
     cancel: Arc<Notify>,
@@ -323,7 +317,7 @@ struct Active {
 }
 
 impl Request {
-    fn path_bytes(&self) -> usize {
+    pub(crate) fn path_bytes(&self) -> usize {
         match self {
             Self::Download { remote, dir, .. } | Self::Edit { remote, dir, .. } => remote.capacity() + dir.capacity(),
             Self::Upload { local, dir, .. } => local.capacity() + dir.capacity(),
@@ -365,7 +359,8 @@ struct Jobs {
 #[derive(Clone)]
 pub struct Files {
     session: Arc<SftpSession>,
-    replies: Sender<Reply>,
+    pub(crate) replies: Sender<Reply>,
+    pub(crate) reads: Arc<crate::sftp_reads::Queue>,
     running: Arc<Mutex<Jobs>>,
     slots: Arc<Semaphore>,
     #[cfg(test)]
@@ -391,7 +386,7 @@ impl Files {
 
     pub(crate) fn with_slots(session: SftpSession, replies: Sender<Reply>, slots: Arc<Semaphore>) -> Self {
         Self {
-            session: Arc::new(session), replies, running: Arc::default(), slots, writing: Arc::default(),
+            session: Arc::new(session), replies, reads: Arc::default(), running: Arc::default(), slots, writing: Arc::default(),
             #[cfg(test)]
             gates: Arc::default(),
         }
@@ -404,6 +399,10 @@ impl Files {
     }
 
     pub fn handle(&self, request: Request) {
+        let Err(request) = self.reads.enqueue(request, &self.replies) else {
+            self.dispatch_reads();
+            return;
+        };
         let mut running = self.running.lock().unwrap_or_else(|error| error.into_inner());
         if let Request::Cancel { id } = request {
             let job = Job::Transfer(id);
@@ -500,22 +499,31 @@ impl Files {
     }
 
     pub(super) fn cancel_all(&self) {
+        self.reads.close();
         let mut running = self.running.lock().unwrap_or_else(|error| error.into_inner());
         running.closed = true;
         for active in running.active.values() { active.cancel.notify_one(); }
     }
 
-    async fn listing(&self, id: u64, path: &str) -> Result<Reply, String> {
+    async fn listing(&self, id: u64, path: &str, cancel: &Notify) -> Result<Reply, String> {
         let wanted = if path.is_empty() || path == "~" { "." } else { path };
         let path = self.session.canonicalize(wanted).await.map_err(|e| e.to_string())?;
-        let mut entries: Vec<Entry> = self.session.read_dir(path.clone()).await.map_err(|e| e.to_string())?
-            .filter(|e| remote_component(&e.file_name()))
-            .map(|e| entry(e.file_name(), &e.metadata())).collect();
+        let directory = self.session.read_dir(path.clone()).await.map_err(|e| e.to_string())?;
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        for item in directory {
+            let name = item.file_name();
+            if !remote_component(&name) { continue; }
+            bytes += name.capacity() + std::mem::size_of::<Entry>();
+            if bytes > MAX_PATH_BYTES { return Err("SFTP directory limit exceeded".into()); }
+            entries.push(entry(name, &item.metadata()));
+        }
+        if self.reads.navigation_replaced(cancel) || cancelled(cancel) { return Err("cancelled".into()); }
         sort(&mut entries);
         Ok(Reply::Listing { id, path, entries })
     }
 
-    async fn run(&self, request: &Request, cancel: &Arc<Notify>, slot: Option<OwnedSemaphorePermit>) -> Result<Reply, String> {
+    pub(crate) async fn run(&self, request: &Request, cancel: &Arc<Notify>, slot: Option<OwnedSemaphorePermit>) -> Result<Reply, String> {
         if cancelled(cancel) { return Err("cancelled".into()); }
         let s = &self.session;
         let err = |e: russh_sftp::client::error::Error| e.to_string();
@@ -523,7 +531,7 @@ impl Files {
             Request::List { id, paths } => {
                 let mut error = String::new();
                 for path in paths {
-                    match self.listing(*id, path).await {
+                    match self.listing(*id, path, cancel).await {
                         Ok(reply) => return Ok(reply),
                         Err(e) => error = e,
                     }
@@ -533,7 +541,7 @@ impl Files {
             Request::OpenLink { id, path } => {
                 let meta = s.metadata(path).await.map_err(err)?;
                 if meta.is_dir() {
-                    self.listing(*id, path).await
+                    self.listing(*id, path, cancel).await
                 } else if meta.is_regular() {
                     Ok(Reply::LinkFile { id: *id, path: path.clone() })
                 } else {
@@ -575,10 +583,8 @@ impl Files {
                 let image = header[..count].starts_with(b"\x89PNG\r\n\x1a\n") || header[..count].starts_with(&[0xff, 0xd8]);
                 let limit: u64 = match (preview, image) { (true, true) => 4 << 20, (true, false) => 256 << 10, (false, true) => 128 << 20, (false, false) => 8 << 20 };
                 if meta.size.is_some_and(|size| size > limit) { return refusal(ViewError::Limit(limit >> 10)); }
-                let mut bytes = header[..count].to_vec();
-                file.take(limit + 1 - count as u64).read_to_end(&mut bytes).await.map_err(|e| e.to_string())?;
-                if bytes.len() as u64 > limit { return refusal(ViewError::Limit(limit >> 10)); }
-                Ok(Reply::Viewed { remote: remote.clone(), preview: *preview, target: *target, result: Ok(bytes) })
+                let result = crate::sftp_reads::read_body(file, &header[..count], limit as usize).await;
+                Ok(Reply::Viewed { remote: remote.clone(), preview: *preview, target: *target, result })
             }
             Request::Download { id, remote, dir, choice } => {
                 let meta = until_cancelled(cancel, async { s.symlink_metadata(remote).await.map_err(err) }).await?;
@@ -792,7 +798,7 @@ impl Files {
 
     async fn copy<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(&self, id: u64, from: &mut R, to: &mut W, total: Option<u64>) -> Result<(), String> {
         let mut progress = self.progress(id);
-        let mut transfer = Transfer::new(&mut progress, Some(total.unwrap_or_default()));
+        let mut transfer = Transfer::new(&mut progress, total);
         transfer.copy(from, to).await.map_err(|e| e.to_string())?;
         #[cfg(test)]
         if let Some((ready, resume)) = &self.gates.copies {

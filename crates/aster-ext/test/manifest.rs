@@ -20,6 +20,16 @@ provider = true
 "#;
 
 #[test]
+fn extension_components_reject_reserved_device_stems() {
+    for name in ["Con", "PRN .data", "Aux", "nul.log", "cOnIn$", "CONOUT$.txt", "COM0", "lpT¹", "Com².bin", "LPT³", "LPT9"] {
+        assert!(relative_path(&format!("dir/{name}/item")).is_err(), "{name}");
+    }
+    for name in ["co", "資料", "CONSOLE", "COM", "LPT", "COM10.png", "LPT12", ".con", "X.CON", "long ordinary file name.txt"] {
+        assert!(relative_path(name).is_ok(), "{name}");
+    }
+}
+
+#[test]
 fn explicit_permissions_are_distinct_from_legacy_and_unknown_names_fail() {
     let m = Manifest::parse(MANIFEST).unwrap();
     assert!(m.permissions.is_none());

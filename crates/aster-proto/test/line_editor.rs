@@ -9,7 +9,7 @@ fn arrows_home_end_and_delete_accept_csi_and_ss3_across_packets() {
         editor.feed(b"D");
         editor.feed(intro);
         editor.feed(b"3~");
-        assert_eq!(editor.line, "a界");
+        assert_eq!(editor.line.as_str(), "a界");
         editor.feed(intro);
         editor.feed(b"H");
         editor.feed(intro);
@@ -26,13 +26,13 @@ fn arrows_home_end_and_delete_accept_csi_and_ss3_across_packets() {
 fn control_keys_edit_both_sides_of_the_cursor() {
     let mut editor = Editor::new(false);
     editor.feed(b"one two  three\x05\x17");
-    assert_eq!(editor.line, "one two  ");
+    assert_eq!(editor.line.as_str(), "one two  ");
     editor.feed(b"\x17");
-    assert_eq!(editor.line, "one ");
+    assert_eq!(editor.line.as_str(), "one ");
     editor.feed(b"\x01!\x15");
-    assert_eq!(editor.line, "one ");
+    assert_eq!(editor.line.as_str(), "one ");
     editor.feed(b"\x1b[C\x0b");
-    assert_eq!(editor.line, "o");
+    assert_eq!(editor.line.as_str(), "o");
     editor.feed(b"\x08");
     assert!(editor.line.is_empty());
     assert_eq!(editor.feed(b"abort\x03").send, [3]);
@@ -44,11 +44,11 @@ fn history_is_bounded_and_restores_the_unsent_draft_and_cursor() {
     let mut editor = Editor::new(false);
     for n in 0..105 { editor.feed(format!("{n}\r").as_bytes()); }
     editor.feed(b"draft\x1b[D\x1b[A");
-    assert_eq!(editor.line, "104");
+    assert_eq!(editor.line.as_str(), "104");
     for _ in 0..120 { editor.feed(b"\x1bOA"); }
-    assert_eq!(editor.line, "5");
+    assert_eq!(editor.line.as_str(), "5");
     for _ in 0..101 { editor.feed(b"\x1bOB"); }
-    assert_eq!(editor.line, "draft");
+    assert_eq!(editor.line.as_str(), "draft");
     assert_eq!(editor.cursor, 4);
 }
 
@@ -98,7 +98,7 @@ fn echo_restores_prompt_after_edits_and_split_wide_input() {
         assert!(editor.feed(&glyph[..1]).echo.is_empty());
         assert_eq!(editor.feed(&glyph[1..]).echo, glyph);
         assert!(editor.feed(b"\x1b[D!").echo.starts_with(b"\r"));
-        assert_eq!(editor.line, "a!界");
+        assert_eq!(editor.line.as_str(), "a!界");
         editor.feed(b"\x05");
         let restored = editor.device_output(b"ok\r\n".to_vec(), aster_vt::character_width);
         assert!(restored.ends_with("a!界\x1b[K".as_bytes()));
@@ -107,12 +107,44 @@ fn echo_restores_prompt_after_edits_and_split_wide_input() {
 }
 
 #[test]
+fn cancelling_a_recalled_command_releases_an_erased_large_draft() {
+    let mut editor = Editor::new(false);
+    editor.feed(b"remember\r");
+    editor.feed(&vec![b'a'; 2 * 1024 * 1024]);
+    editor.feed(b"\x15\x1b[A");
+    assert!(editor.draft.0.is_empty());
+    editor.feed(b"\x03");
+    println!("retained_draft_bytes={}", editor.draft.0.capacity());
+    assert_eq!(editor.draft.0.capacity(), 0);
+}
+
+#[test]
+fn history_evicts_whole_commands_by_capacity_and_keeps_a_large_latest_entry() {
+    let mut editor = Editor::new(false);
+    for i in 0..24 {
+        editor.line = Arc::new(String::with_capacity(2 * 1024 * 1024));
+        editor.feed(format!("cmd{i}\r").as_bytes());
+    }
+    let bytes = editor.history.iter().map(|s| s.capacity()).sum::<usize>();
+    println!("history_bytes={bytes} entries={}", editor.history.len());
+    assert_eq!(bytes, 16 * 1024 * 1024);
+    assert_eq!(editor.history.front().unwrap().as_str(), "cmd16");
+    editor.line = Arc::new(String::with_capacity(20 * 1024 * 1024));
+    editor.feed(b"latest\r");
+    assert_eq!(editor.history.len(), 1);
+    assert_eq!(editor.feed(b"\x1b[A\r").send, b"latest\r");
+    editor.feed(b"small\r");
+    assert_eq!(editor.history.len(), 1);
+    assert_eq!(editor.history.front().unwrap().as_str(), "small");
+}
+
+#[test]
 fn history_retains_the_last_hundred_distinct_submissions() {
     let mut editor = Editor::new(false);
     for n in 0..103 { editor.feed(format!("{n}\r").as_bytes()); }
     assert_eq!(editor.history.len(), 100);
-    assert_eq!(editor.history.front().unwrap(), "3");
-    assert_eq!(editor.history.back().unwrap(), "102");
+    assert_eq!(editor.history.front().unwrap().as_str(), "3");
+    assert_eq!(editor.history.back().unwrap().as_str(), "102");
 }
 
 #[test]

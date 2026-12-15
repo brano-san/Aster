@@ -142,7 +142,7 @@ fn valid_component(part: &str) -> bool {
         return false;
     }
     let base = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
-    !matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+    !matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         && !base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT"))
             .is_some_and(|number| matches!(number, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
 }

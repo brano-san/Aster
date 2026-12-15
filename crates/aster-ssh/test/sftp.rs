@@ -16,6 +16,10 @@ fn remote_paths_join_and_split_like_posix() {
 
 #[test]
 fn remote_names_become_safe_local_names() {
+    for name in ["Con", "PRN .data", "Aux", "nul.log", "cOnIn$", "CONOUT$.txt", "COM0", "lpT¹", "Com².bin", "LPT³", "LPT9"] {
+        assert_eq!(local_name(name), format!("_{name}"));
+    }
+    assert_eq!(local_name("COM10.png"), "COM10.png");
     assert_eq!(local_name("/tmp/a:b?.log"), "a_b_.log");
     assert_eq!(local_name("/tmp/trailing. "), "trailing");
     assert_eq!(local_name("/"), "download");
@@ -627,6 +631,71 @@ async fn closing_owner_stops_recursive_changes_after_the_current_operation() {
 }
 
 #[tokio::test]
+async fn preview_capacity_stays_within_the_limit_and_does_not_block_mutations() {
+    let root = temp_ssh_dir();
+    let limit = 256 * 1024;
+    std::fs::write(root.join("note"), vec![b'x'; limit]).unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(root)));
+    let (send, receive) = crossbeam_channel::unbounded();
+    let files = Files::new(SftpSession::new(client).await.unwrap(), send);
+    let reads = ReadClient(files.reads.clone());
+    let view = || Request::View { remote: "/note".into(), preview: true, target: None };
+    let first = reads.submit(1, view()).unwrap();
+    files.dispatch_reads();
+    let held = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(value) = first.try_recv() { return value; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let Reply::Viewed { result: Ok(data), .. } = held.reply else { panic!() };
+    assert_eq!(data.len(), limit);
+    let second = reads.submit(2, view()).unwrap();
+    files.dispatch_reads();
+    files.handle(Request::Mkdir { path: "/dir".into() });
+    assert!(matches!(next_edit_reply(&receive).await, Reply::Changed { .. }));
+    assert!(second.is_empty());
+    files.cancel_all();
+    assert!(!held.lease.is_current());
+    println!("preview_capacity={} limit={limit}", data.capacity());
+    assert_eq!(data.capacity(), limit);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn repeated_reads_keep_only_the_last_list_and_preview() {
+    let root = temp_ssh_dir();
+    for path in ["old", "new"] { std::fs::write(root.join(path), vec![42; CHUNK]).unwrap(); }
+    let (client, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(root)));
+    let (send, receive) = crossbeam_channel::unbounded();
+    let files = Files::new(SftpSession::new(client).await.unwrap(), send);
+    let runtime = tokio::runtime::Handle::current();
+    let before = runtime.metrics().num_alive_tasks();
+    for id in 0..32 { files.handle(Request::List { id, paths: vec!["/".into()] }); }
+    for i in 0..32 {
+        files.handle(Request::View { remote: if i == 31 { "/new" } else { "/old" }.into(), preview: true, target: None });
+    }
+    let tasks = runtime.metrics().num_alive_tasks() - before;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !files.running.lock().unwrap().active.is_empty() || receive.len() < 2 { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    let replies: Vec<_> = receive.try_iter().collect();
+    let bytes: usize = replies.iter().map(|reply| match reply {
+        Reply::Viewed { result: Ok(data), .. } => data.len(),
+        _ => 0,
+    }).sum();
+    println!("tasks={tasks} replies={} preview_bytes={bytes}", replies.len());
+    assert_eq!((tasks, replies.len(), bytes), (2, 2, CHUNK));
+    assert!(replies.iter().any(|r| matches!(r, Reply::Listing { id: 31, .. })));
+    assert!(replies.iter().any(|r| matches!(r, Reply::Viewed { remote, .. } if remote == "/new")));
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
 async fn bulk_upload_uses_one_dispatcher_and_cancels_waiting_jobs() {
     let (client, server) = tokio::io::duplex(65536);
     let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(temp_ssh_dir())));
@@ -812,11 +881,25 @@ async fn unknown_size_download_shows_bytes_before_eof() {
         _ = &mut copy => panic!(),
         _ = std::future::ready(()) => {}
     }
-    assert_eq!(receive.try_recv(), Ok(Reply::Progress { id: 17, done: 5, total: 5 }));
+    assert_eq!(receive.try_recv(), Ok(Reply::Progress { id: 17, done: 5, total: 0 }));
     writer.write_all(b"more").await.unwrap();
     drop(writer);
     copy.await.unwrap();
     assert_eq!(receive.try_iter().last(), Some(Reply::Progress { id: 17, done: 9, total: 9 }));
+    let (mut writer, mut reader) = tokio::io::duplex(1024);
+    writer.write_all(b"first").await.unwrap();
+    let cancel = Notify::new();
+    let mut target = tokio::io::sink();
+    let copy = until_cancelled(&cancel, files.copy(18, &mut reader, &mut target, None));
+    tokio::pin!(copy);
+    tokio::select! {
+        biased;
+        _ = &mut copy => panic!(),
+        _ = std::future::ready(()) => {}
+    }
+    cancel.notify_one();
+    assert_eq!(copy.await.unwrap_err(), "cancelled");
+    assert_eq!(receive.try_iter().collect::<Vec<_>>(), [Reply::Progress { id: 18, done: 5, total: 0 }]);
     task.abort();
     let _ = task.await;
 }
