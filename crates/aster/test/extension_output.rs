@@ -314,3 +314,21 @@ fn ready_burst_has_one_continuation_for_both_subscribers() {
     assert_eq!((VISITS.get(), DUE.get()), (40,0));
     assert_eq!(work.next(), None);
 }
+
+#[test]
+fn subscription_visits_masked_ranges_without_a_range_vector() {
+    let mask = Patterns::compile(&[]).0;
+    let mut pending = PendingLine::default();
+    let input = "token=example ".repeat(128);
+    let mut out = String::new();
+    let mut emit = || {
+        out.clear();
+        pending.text.push_str(&input);
+        pending.flush(&mask, &mut out, true, Instant::now());
+    };
+    emit();
+    let (calls, growth, bytes) = crate::session_writer::allocations(emit);
+    assert_eq!(out, "token=[redacted] ".repeat(128));
+    eprintln!("WIRE extension mask calls={calls} growth={growth} bytes={bytes}");
+    assert_eq!(growth, 0);
+}

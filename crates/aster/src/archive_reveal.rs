@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 struct Reveal {
     snapshot: Weak<Snapshot>,
+    current: Weak<()>,
     line: usize,
     post: Box<dyn FnOnce(io::Result<String>) + Send>,
 }
@@ -13,10 +14,11 @@ struct Reveal {
 pub struct Worker {
     pending: Arc<Mutex<Option<Reveal>>>,
     wake: Option<Sender<()>>,
+    current: Option<Arc<()>>,
 }
 
 impl Worker {
-    fn start(&mut self) -> io::Result<()> {
+    fn start(&mut self, read: impl Fn(&Snapshot, usize, &dyn Fn() -> bool) -> io::Result<String> + Send + 'static) -> io::Result<()> {
         let pending = self.pending.clone();
         let (wake, ready) = bounded(1);
         std::thread::Builder::new().name("aster-archive".into()).spawn(move || {
@@ -24,7 +26,9 @@ impl Worker {
                 let task = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(task) = task {
                     if let Some(snapshot) = task.snapshot.upgrade() {
-                        (task.post)(aster_core::archive_search::context(&snapshot, task.line));
+                        let cancelled = || task.current.strong_count() == 0 || Arc::strong_count(&snapshot) == 1;
+                        let result = read(&snapshot, task.line, &cancelled);
+                        if !cancelled() { (task.post)(result); }
                     }
                 }
             }
@@ -35,9 +39,10 @@ impl Worker {
 
     pub fn submit(&mut self, snapshot: Arc<Snapshot>, line: usize, post: impl FnOnce(io::Result<String>) + Send + 'static) {
         if self.wake.is_none() {
-            if let Err(error) = self.start() { return post(Err(error)); }
+            if let Err(error) = self.start(|snapshot, line, cancelled| aster_core::archive_search::context_cancellable(snapshot, line, cancelled)) { return post(Err(error)); }
         }
-        let task = Reveal { snapshot: Arc::downgrade(&snapshot), line, post: Box::new(post) };
+        let current = Arc::downgrade(self.current.insert(Arc::new(())));
+        let task = Reveal { current, snapshot: Arc::downgrade(&snapshot), line, post: Box::new(post) };
         let old = self.pending.lock().unwrap_or_else(|e| e.into_inner()).replace(task);
         drop(old);
         if let Err(crossbeam_channel::TrySendError::Disconnected(())) = self.wake.as_ref().unwrap().try_send(()) {
@@ -50,6 +55,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.current = None;
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }

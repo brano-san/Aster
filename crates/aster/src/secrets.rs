@@ -574,7 +574,7 @@ impl Store {
         };
         let changed = edited || !self.pending.is_empty();
         if changed {
-            self.save(vault.seal(passphrase), None)?;
+            self.save(vault.try_seal(passphrase), None)?;
             self.pending.clear();
         }
         let entries = metadata(&vault);
@@ -609,7 +609,8 @@ impl Store {
         }
     }
 
-    fn save(&mut self, sealed: String, rekey: Option<&str>) -> Result<(), VaultIssue> {
+    fn save<E>(&mut self, result: Result<String, E>, rekey: Option<&str>) -> Result<(), VaultIssue> {
+        let sealed = result.map_err(|_| VaultIssue::SaveFailed)?;
         if !(self.persist)(&self.sealed, &sealed, rekey) {
             return Err(VaultIssue::SaveFailed);
         }
@@ -627,7 +628,7 @@ impl Store {
             Some(value) => next.set(kind, key, value),
             None => { next.remove(kind, key); }
         }
-        self.save(next.seal(passphrase), None)?;
+        self.save(next.try_seal(passphrase), None)?;
         if let Some((vault, _, _)) = &mut self.unlocked {
             *vault = next;
         }
@@ -649,7 +650,7 @@ impl Store {
             return Ok(false);
         }
         self.apply_pending(vault);
-        self.save(vault.seal(passphrase), None)?;
+        self.save(vault.try_seal(passphrase), None)?;
         self.pending.clear();
         Ok(true)
     }
@@ -716,7 +717,7 @@ impl Store {
         }
         if &next != vault {
             let password = self.unlocked.as_ref().map(|(_, password, _)| &**password).or(passphrase).ok_or(VaultIssue::Locked)?;
-            self.save(next.seal(password), None)?;
+            self.save(next.try_seal(password), None)?;
             if let Some((vault, _, _)) = &mut self.unlocked {
                 *vault = next;
             } else {
@@ -740,7 +741,7 @@ impl Store {
                     return Err(VaultIssue::EmptyPassphrase);
                 }
                 let vault = Vault::default();
-                self.save(vault.seal(&passphrase), None)?;
+                self.save(vault.try_seal(&passphrase), None)?;
                 self.remember(vault, passphrase);
                 true
             }
@@ -771,7 +772,7 @@ impl Store {
                 let mut opened = None;
                 let mut vault = self.authenticated(Some(&old), &mut opened)?.clone();
                 self.apply_pending(&mut vault);
-                self.save(vault.seal(&new), Some(&new))?;
+                self.save(vault.try_seal(&new), Some(&new))?;
                 self.pending.clear();
                 if let Some((saved, passphrase, _)) = &mut self.unlocked {
                     *saved = vault;
@@ -785,7 +786,7 @@ impl Store {
             }
             VaultCommand::Erase(passphrase) => {
                 self.authenticated(passphrase.map(Sensitive).as_deref(), &mut None)?;
-                self.save(String::new(), None)?;
+                self.save(Ok::<_, ()>(String::new()), None)?;
                 self.unlocked = None;
                 self.preview = None;
                 self.known = None;

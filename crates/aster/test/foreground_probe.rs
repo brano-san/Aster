@@ -50,3 +50,21 @@ fn command_answer_visits_only_possible_owners() {
     assert_eq!(windows[&6], 1);
     routes.finish(2, &mut windows, |_| panic!());
 }
+
+#[test]
+fn foreground_results_and_refusals_each_form_one_batch() {
+    for success in [true, false] {
+        let requests: Requests = (0..64).map(|id| (id, 120 + id as u32)).collect();
+        let result = if success { Ok(answers(requests, vec![Some((1, "task".into())); 64])) } else { Err(requests) };
+        let mut calls = 0;
+        deliver(result, |batch| {
+            calls += 1;
+            assert_eq!(batch.len(), 64);
+            for (request,pid,child) in batch {
+                assert_eq!(pid, 120 + request as u32);
+                assert_eq!(child.is_some(), success);
+            }
+        });
+        assert_eq!(calls, 1);
+    }
+}

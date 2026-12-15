@@ -319,3 +319,21 @@ fn blocked_log_reconnect_limits_writers_across_generations() {
     log.finish();
     assert_eq!(rx.recv_timeout(wait).unwrap(), (false,None));
 }
+
+#[test]
+fn raw_log_visits_masked_ranges_without_a_range_vector() {
+    let mask = Arc::new(Patterns::compile(&[]).0);
+    let mut stream = Stream::new(Mode::RawBytes, Some(mask));
+    let input = "token=example ".repeat(128);
+    let mut out = Vec::new();
+    let mut emit = || {
+        out.clear();
+        stream.feed(input.as_bytes(), &mut out).unwrap();
+        stream.finish(&mut out).unwrap();
+    };
+    emit();
+    let (calls, growth, bytes) = crate::session_writer::allocations(emit);
+    assert_eq!(out, "token=[redacted] ".repeat(128).as_bytes());
+    eprintln!("WIRE raw mask calls={calls} growth={growth} bytes={bytes}");
+    assert_eq!(growth, 0);
+}

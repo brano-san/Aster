@@ -3,6 +3,25 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+#[derive(Default)]
+pub struct Closing(std::collections::HashMap<u64, WindowState>);
+
+impl Closing {
+    pub fn take<'a>(apps: impl Iterator<Item = (u64, &'a mut aster_core::app::App)>) -> Self {
+        Self(apps.filter_map(|(id, app)| app.take_closing_snapshot().map(|state| (id, state))).collect())
+    }
+
+    pub fn snapshot(&mut self, id: u64, app: &aster_core::app::App) -> WindowState {
+        self.0.remove(&id).unwrap_or_else(|| app.session_snapshot())
+    }
+
+    pub fn return_to<'a>(mut self, apps: impl Iterator<Item = (u64, &'a mut aster_core::app::App)>) {
+        for (id, app) in apps {
+            if let Some(state) = self.0.remove(&id) { app.return_closing_snapshot(state); }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct FinalSave(Arc<Mutex<Option<SessionState>>>);
 
@@ -32,8 +51,14 @@ pub struct Layout(pub Vec<(u64, HashSet<u64>, WindowState)>, pub bool);
 pub fn checkpoint(app: &aster_core::app::App, history: bool) -> WindowState {
     let mut state = app.session_checkpoint();
     if history {
-        state.closed = app.session_snapshot().closed;
-        for tab in &mut state.closed { strip_output(&mut tab.root); }
+        let full = app.session_snapshot();
+        state.closed = full.closed;
+        for (workspace, saved) in state.workspaces.iter_mut().zip(full.workspaces) {
+            workspace.closed = saved.closed;
+        }
+        for tab in state.closed.iter_mut().chain(state.workspaces.iter_mut().flat_map(|w| &mut w.closed)) {
+            strip_output(&mut tab.root);
+        }
     }
     state
 }

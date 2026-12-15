@@ -687,3 +687,14 @@ fn replacing_system_value_or_store_cancels_only_obsolete_reads() {
         assert_eq!(received.recv_timeout(limit).unwrap(), None);
     }
 }
+
+#[test]
+fn failed_seal_never_publishes_or_calls_persistence() {
+    let (mut store, _, events) = unlocked_store(Duration::ZERO);
+    let sealed = store.sealed.clone();
+    store.persist = Box::new(|_,_,_| panic!());
+    assert_eq!(store.save(Err(()), Some("replacement")), Err(VaultIssue::SaveFailed));
+    assert_eq!(store.sealed, sealed);
+    assert!(events.is_empty());
+    assert_eq!(store.read("ssh:host").as_deref(), Some("saved"));
+}

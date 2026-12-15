@@ -48,6 +48,7 @@ mod pty_host;
 mod pty_read;
 mod quake;
 mod remote;
+mod remote_reads;
 mod render_state;
 mod search_queue;
 mod secrets;

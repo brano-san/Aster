@@ -2,16 +2,24 @@ use std::path::{Path, PathBuf};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_FILES: usize = 200;
+const BATCH_BYTES: u64 = 16 * MAX_BYTES;
 
-fn read_one(path: &Path) -> (String, Result<String, String>) {
+fn read_one(path: &Path, remaining: &mut u64) -> (String, Result<String, String>) {
     let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
-    let result = std::fs::metadata(path).map_err(|error| error.to_string()).and_then(|metadata| {
-        if metadata.len() > MAX_BYTES {
-            Err("the file is larger than 1 MB".to_owned())
-        } else {
-            std::fs::read_to_string(path).map_err(|error| error.to_string())
-        }
-    });
+    use std::io::Read;
+    let result = (|| {
+        let file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        let limit = MAX_BYTES.min(*remaining);
+        let oversized = || std::io::Error::other(if limit < MAX_BYTES { "the import exceeds 16 MB" } else { "the file is larger than 1 MB" });
+        if !metadata.is_file() { return Err(std::io::ErrorKind::InvalidInput.into()); }
+        if metadata.len() > limit { return Err(oversized()); }
+        let mut text = String::new();
+        file.take(limit + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > limit { return Err(oversized()); }
+        *remaining -= text.len() as u64;
+        Ok(text)
+    })().map_err(|error| error.to_string());
     (name, result)
 }
 
@@ -36,7 +44,8 @@ pub fn read(paths: Vec<String>, folder: Option<&Path>, open_folder: impl Fn(&Pat
     } else {
         paths.into_iter().map(PathBuf::from).flat_map(|path| if path.is_dir() { folder_files(&path) } else { vec![path] }).take(MAX_FILES).collect()
     };
-    files.iter().map(|path| read_one(path)).collect()
+    let mut remaining = BATCH_BYTES;
+    files.iter().map(|path| read_one(path, &mut remaining)).collect()
 }
 
 #[cfg(test)]

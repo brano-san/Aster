@@ -332,7 +332,7 @@ impl ConfigAccess {
         } else {
             let updated = Config::replace_vault_seal(&text, sealed)
                 .ok_or_else(|| invalid_data("could not update the vault configuration".into()))?;
-            let next = rekey.filter(|_| self.cipher.is_some()).map(ConfigCipher::new);
+            let next = rekey.filter(|_| self.cipher.is_some()).map(ConfigCipher::try_new).transpose().map_err(save_error)?;
             write_document(path, &updated, next.as_ref().or(self.cipher.as_ref()), Some(Some(&disk)))?;
             if next.is_some() {
                 self.cipher = next;
@@ -351,7 +351,7 @@ impl ConfigAccess {
         }
         Vault::open(sealed, passphrase).map_err(vault_issue)?;
         if config.vault.encrypt_config != enabled {
-            let cipher = enabled.then(|| ConfigCipher::new(passphrase));
+            let cipher = enabled.then(|| ConfigCipher::try_new(passphrase)).transpose().map_err(|_| VaultIssue::SaveFailed)?;
             config.vault.encrypt_config = enabled;
             write_config(path, &config, cipher.as_ref(), Some(&disk)).map_err(|_| VaultIssue::SaveFailed)?;
             self.cipher = cipher;
@@ -459,9 +459,11 @@ fn write_config(path: &Path, config: &Config, cipher: Option<&ConfigCipher>, exp
     write_document(path, &text, cipher, Some(expected))
 }
 
+fn save_error<E>(_: E) -> io::Error { io::Error::other(VaultIssue::SaveFailed.message()) }
+
 fn write_document(path: &Path, text: &str, cipher: Option<&ConfigCipher>, expected: Option<Option<&str>>) -> io::Result<()> {
     match cipher {
-        Some(cipher) => write_text(path, &cipher.encrypt(text), expected),
+        Some(cipher) => write_text(path, &cipher.try_encrypt(text).map_err(save_error)?, expected),
         None => write_text(path, text, expected),
     }
 }

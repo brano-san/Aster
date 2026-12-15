@@ -17,6 +17,13 @@ struct Recent {
 #[serde(default)]
 struct ClosedWindow {
     closed: Vec<aster_core::session::TabState>,
+    workspaces: Vec<ClosedWorkspace>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct ClosedWorkspace {
+    closed: Vec<aster_core::session::TabState>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -28,12 +35,26 @@ struct Closed {
 }
 
 fn closed_tabs(tabs: impl Iterator<Item = aster_core::session::TabState>) -> Vec<aster_core::session::WindowState> {
-    let closed: Vec<_> = tabs.collect();
+    let mut closed: Vec<_> = tabs.collect();
+    closed.drain(..closed.len().saturating_sub(10));
     if closed.is_empty() { Vec::new() } else { vec![aster_core::session::WindowState { closed, ..Default::default() }] }
 }
 
 pub fn closed_only(windows: Vec<aster_core::session::WindowState>) -> Vec<aster_core::session::WindowState> {
-    closed_tabs(windows.into_iter().flat_map(|window| window.closed))
+    collect_history(windows.into_iter().map(|window| ClosedWindow {
+        closed: window.closed,
+        workspaces: window.workspaces.into_iter().map(|workspace| ClosedWorkspace { closed: workspace.closed }).collect(),
+    }))
+}
+
+fn collect_history(windows: impl Iterator<Item = ClosedWindow>) -> Vec<aster_core::session::WindowState> {
+    let mut active = Vec::new();
+    let mut background = Vec::new();
+    for window in windows {
+        active.extend(window.closed);
+        for workspace in window.workspaces { background.extend(workspace.closed); }
+    }
+    closed_tabs(background.into_iter().chain(active))
 }
 
 #[derive(Default)]
@@ -54,7 +75,10 @@ impl Retired {
 pub fn saved_windows(windows: impl Iterator<Item = aster_core::session::WindowState>, history: bool) -> Vec<aster_core::session::WindowState> {
     let mut closed = Vec::new();
     let mut live: Vec<_> = windows.filter_map(|mut window| {
-        if !history { window.closed.clear(); }
+        if !history {
+            window.closed.clear();
+            for workspace in &mut window.workspaces { workspace.closed.clear(); }
+        }
         if window.has_layout() { return Some(window); }
         if history { closed.extend(window.closed); }
         None
@@ -69,10 +93,14 @@ pub fn saved_windows(windows: impl Iterator<Item = aster_core::session::WindowSt
 }
 
 pub fn parse_startup(text: &str, restore: bool, closed: bool) -> Option<SessionState> {
-    if restore { return SessionState::parse(text); }
+    if restore {
+        let mut state = SessionState::parse(text)?;
+        state.windows = saved_windows(state.windows.into_iter(), closed);
+        return Some(state);
+    }
     if closed {
         let saved: Closed = serde_json::from_str(text).ok()?;
-        let windows = closed_tabs(saved.windows.into_iter().flat_map(|window| window.closed));
+        let windows = collect_history(saved.windows.into_iter());
         return Some(SessionState { windows, recent: saved.recent, recent_folders: saved.recent_folders });
     }
     let saved: Recent = serde_json::from_str(text).ok()?;

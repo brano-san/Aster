@@ -87,6 +87,7 @@ impl Pending {
 
 pub enum Update {
     File(FileReply),
+    Read(Box<crate::remote_reads::Answer>),
     Event(aster_ssh::console::SshEvent),
     Exit(crate::session::Exit),
 }
@@ -95,18 +96,22 @@ pub fn prepare(stream: Option<&aster_core::profile::Stream>, pane: u64) -> io::R
     Ok((crate::stream::Prepared::new(stream)?, crate::worker::Worker::prepare(format!("aster-files-{pane}"))?))
 }
 
-pub fn forward(mut files: Receiver<sftp::Reply>, mut events: Receiver<aster_ssh::console::SshEvent>, exits: Receiver<crate::session::Exit>, mut send: impl FnMut(Update) -> bool) {
+pub fn forward(mut files: Receiver<sftp::Reply>, mut events: Receiver<aster_ssh::console::SshEvent>, exits: Receiver<crate::session::Exit>, tickets: Receiver<crate::remote_reads::Ticket>, mut send: impl FnMut(Update) -> bool) {
+    use crate::remote_reads::{Incoming, Reads};
+    let mut reads = Reads::new(tickets);
     loop {
-        crossbeam_channel::select! {
-            recv(files) -> reply => match reply {
+        match reads.next(&files, &events, &exits) {
+            Incoming::Pending => (),
+            Incoming::Read(update) => if !send(update) { return; },
+            Incoming::File(reply) => match reply {
                 Ok(reply) => if !send(Update::File(file_reply(reply))) { return; },
                 Err(_) => files = crossbeam_channel::never(),
             },
-            recv(events) -> event => match event {
+            Incoming::Event(event) => match event {
                 Ok(event) => if !send(Update::Event(event)) { return; },
                 Err(_) => events = crossbeam_channel::never(),
             },
-            recv(exits) -> exit => {
+            Incoming::Exit(exit) => {
                 let Ok(exit) = exit else { return };
                 for reply in files.try_iter().take(files.len()) {
                     if !send(Update::File(file_reply(reply))) { return; }
@@ -123,7 +128,8 @@ pub fn forward(mut files: Receiver<sftp::Reply>, mut events: Receiver<aster_ssh:
 
 pub struct Remote {
     pub spawned: Spawned,
-    pub input: UnboundedSender<Input>,
+    pub control: crate::remote_reads::Control,
+    pub tickets: Receiver<crate::remote_reads::Ticket>,
     pub files: Receiver<sftp::Reply>,
     pub events: Receiver<aster_ssh::console::SshEvent>,
 }
@@ -258,16 +264,17 @@ pub fn connect<P: aster_platform::Platform>(destination: &str, cols: u16, rows: 
         agent_pipe: options.agent_pipe,
         interactive_panel: true,
     };
-    let conn = client::start_with_proxy_factory(req, aster_core::i18n::ssh_error, aster_core::i18n::ssh_diagnostic, P::proxy_command);
+    let (conn, client, drain) = client::start_with_notifications(req, aster_core::i18n::ssh_error, aster_core::i18n::ssh_diagnostic, Some(P::proxy_command));
     let exit = conn.exit;
     let spawned = Spawned {
         pty: Box::new(Channel(conn.input.clone())),
-        reader: Box::new(Output::new(conn.output, None)),
+        reader: Box::new(Output::ssh(conn.output, drain)),
         writer: Box::new(Keys(conn.input.clone())),
         raw: None,
         wait: Box::new(move || exit.recv().ok().flatten()),
     };
-    Remote { spawned, input: conn.input, files: conn.files, events: conn.events }
+    let (control, tickets) = crate::remote_reads::Control::new(conn.input, client);
+    Remote { spawned, control, tickets, files: conn.files, events: conn.events }
 }
 
 #[cfg(test)]

@@ -356,3 +356,31 @@ fn retired_history_reaches_remaining_window_once() {
         assert_eq!(saved[0].closed[0].title.as_deref(), Some("2"));
     }
 }
+
+#[test]
+fn startup_and_unlock_prioritize_active_history_over_background_tabs() {
+    let mut state = drag_state();
+    let mut window = state.windows.pop().unwrap();
+    let make = |index: usize| {
+        let mut tab = window.tabs[0].clone();
+        tab.title = Some(index.to_string());
+        tab
+    };
+    window.closed = (11..14).map(make).collect();
+    window.workspaces.push(aster_core::session::WorkspaceState { closed: (0..11).map(make).collect(), ..Default::default() });
+    state.windows.push(window.clone());
+    state.windows.push(WindowState { closed: vec![window.closed[2].clone()], ..Default::default() });
+    let text = state.to_text();
+    let startup = parse_startup(&text, false, true).unwrap();
+    let full = parse_startup(&text, true, true).unwrap();
+    assert_eq!(full.windows.len(), 1);
+    assert_eq!(full.windows[0].workspaces[0].closed.len(), 11);
+    assert_eq!(closed_only(full.windows), startup.windows);
+    let tabs = &startup.windows[0].closed;
+    assert_eq!(tabs.len(), 10);
+    assert_eq!(tabs[0].title.as_deref(), Some("5"));
+    assert_eq!(tabs[9].title.as_deref(), Some("13"));
+    let disabled = parse_startup(&text, true, false).unwrap();
+    assert!(disabled.windows[0].workspaces[0].closed.is_empty());
+    assert!(disabled.windows[0].closed.is_empty());
+}

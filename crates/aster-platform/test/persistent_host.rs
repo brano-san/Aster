@@ -672,3 +672,35 @@ fn listener_pressure_preserves_session_and_replay() {
     worker.join().unwrap().unwrap();
     assert_eq!(host.list_sessions(true)[0].id, 1);
 }
+
+#[test]
+fn retired_or_final_tail_is_delivered_once_before_subscribing() {
+    for expire in [true, false] {
+        let mut state = protected_state();
+        state.protected.as_mut().unwrap().protect(b"private");
+        let (first, original) = crate::host_backlog::subscribe();
+        let (second, filtered) = crate::host_backlog::subscribe();
+        state.attached.extend([(1, first), (2, second)]);
+        state.publish(b"pri");
+        let now = std::time::Instant::now();
+        state.retire(now);
+        assert!(state.replay.snapshot().is_empty());
+        if expire { state.retire(now + Duration::from_secs(61)); } else { state.finish_filter(); }
+        let (third, joined) = crate::host_backlog::subscribe();
+        state.attached.insert(3, third);
+        let mut replay = state.replay.snapshot();
+        assert_eq!(replay, b"<secret>");
+        state.finish_filter();
+        state.publish(b"next");
+        state.attached.clear();
+        let mut direct = Vec::new();
+        let mut other = Vec::new();
+        original.drain(|bytes| { direct.extend_from_slice(bytes); Ok(()) }).unwrap();
+        filtered.drain(|bytes| { other.extend_from_slice(bytes); Ok(()) }).unwrap();
+        joined.drain(|bytes| { replay.extend_from_slice(bytes); Ok(()) }).unwrap();
+        assert_eq!(direct, b"prinext");
+        assert_eq!(other, b"<secret>next");
+        assert_eq!(replay, other);
+        assert_eq!(state.replay.snapshot(), other);
+    }
+}

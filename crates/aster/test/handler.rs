@@ -437,3 +437,27 @@ fn equivalent_folder_wakes_never_copy_or_touch_private_terminals() {
     eprintln!("MEASURE equivalent folder copies={copies} bytes={}", copies * path.len());
     assert_eq!(copies, 0);
 }
+
+#[test]
+fn drained_effects_reuse_the_same_window_capacity() {
+    let run = |reuse: bool| {
+        let mut app = App::new(Config::default(), vec![Profile::new("local:a","A","shell",&[])], true, None, Arc::new(|| {}));
+        app.open_default_tab();
+        app.take_effects();
+        let mut delivered = 0;
+        let (_, _, bytes) = crate::session_writer::allocations(|| {
+            for _ in 0..128 {
+                app.run(aster_core::keymap::Action::NewWindow);
+                let mut effects = app.take_effects();
+                delivered += effects.drain(..).count();
+                recycle_effects(reuse.then_some(&mut app), effects);
+            }
+        });
+        (delivered,bytes)
+    };
+    let (sent, before) = run(false);
+    let (received, after) = run(true);
+    eprintln!("WIRE effects={received} bytes={before}->{after}");
+    assert_eq!(sent,received);
+    assert!(received >= 128 && after < before);
+}

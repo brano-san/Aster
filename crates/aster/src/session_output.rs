@@ -2,20 +2,46 @@ use crossbeam_channel::{Receiver, Sender};
 use std::io::{self, Read};
 
 pub(crate) struct Output {
-    rx: Receiver<Vec<u8>>,
+    queue: Queue,
     cursor: aster_platform::chunk_reader::Cursor,
     drained: Option<Sender<()>>,
 }
 
+struct Queue {
+    rx: Receiver<Vec<u8>>,
+    drain: Option<aster_ssh::client::OutputDrain>,
+    #[cfg(test)]
+    notifications: std::sync::atomic::AtomicUsize,
+}
+
+impl Queue {
+    fn next(&self, wait: bool) -> Option<Vec<u8>> {
+        let block = if wait { self.rx.recv().ok() } else { self.rx.try_recv().ok() }?;
+        if let Some(drain) = &self.drain {
+            drain.dequeued();
+            #[cfg(test)]
+            self.notifications.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(block)
+    }
+}
+
 impl Output {
+    pub fn ssh(rx: Receiver<Vec<u8>>, drain: aster_ssh::client::OutputDrain) -> Self {
+        let mut output = Self::new(rx, None);
+        output.queue.drain = Some(drain);
+        output
+    }
+
     pub(crate) fn new(rx: Receiver<Vec<u8>>, drained: Option<Sender<()>>) -> Self {
-        Self { rx, cursor: Default::default(), drained }
+        let queue = Queue { rx, drain: None, #[cfg(test)] notifications: Default::default() };
+        Self { queue, cursor: Default::default(), drained }
     }
 }
 
 pub fn read_block(reader: &mut dyn aster_platform::OutputReader, buffer: &mut Vec<u8>) -> io::Result<usize> {
     if let Some(output) = (reader as &mut dyn std::any::Any).downcast_mut::<Output>() {
-        let n = output.cursor.batch(buffer, || output.rx.recv().ok(), || output.rx.try_recv().ok());
+        let n = output.cursor.batch(buffer, || output.queue.next(true), || output.queue.next(false));
         if n == 0 { output.drained = None; }
         return Ok(n);
     }
@@ -24,7 +50,7 @@ pub fn read_block(reader: &mut dyn aster_platform::OutputReader, buffer: &mut Ve
 
 impl Read for Output {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let n = self.cursor.read(out, || self.rx.recv().ok());
+        let n = self.cursor.read(out, || self.queue.next(true));
         if n == 0 && !out.is_empty() { self.drained = None; }
         Ok(n)
     }

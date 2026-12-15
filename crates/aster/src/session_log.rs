@@ -394,11 +394,13 @@ impl Stream {
             let (line, offsets) = raw_line(&self.line);
             let offset = |index: usize| if offsets.is_empty() { index } else { offsets[index] };
             let mut last = 0;
-            for span in mask.stream_spans(&line, &mut self.pem) {
-                out.write_all(&self.line[last..offset(span.start)])?;
-                out.write_all(b"[redacted]")?;
+            let mut result = Ok(());
+            mask.visit_stream_spans(&line, &mut self.pem, |span| {
+                if result.is_err() { return; }
+                result = out.write_all(&self.line[last..offset(span.start)]).and_then(|_| out.write_all(b"[redacted]"));
                 last = offset(span.end);
-            }
+            });
+            result?;
             out.write_all(&self.line[last..])?;
         } else { out.write_all(&self.line)?; }
         self.line.clear();

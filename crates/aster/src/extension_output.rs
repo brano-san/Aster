@@ -159,14 +159,14 @@ impl PendingLine {
         let body = self.text.trim_end_matches('\r');
         let mut pem = self.pem;
         let mut pos = self.published;
-        for span in patterns.stream_spans(body, &mut pem) {
-            if span.end <= pos { continue; }
-            if span.end > end { end = end.min(span.start).max(pos); break; }
+        patterns.visit_stream_spans(body, &mut pem, |span| {
+            if span.end <= pos { return; }
+            if span.end > end { end = end.min(span.start).max(pos); return; }
             if pos < span.start { output.push_str(&self.text[pos..span.start]); }
             if span.start >= self.published || self.last_mask_end != self.published { output.push_str("[redacted]"); }
             pos = span.end;
             self.last_mask_end = pos;
-        }
+        });
         output.push_str(&self.text[pos..end]);
         self.published = end;
         self.due = if end < self.text.len() { self.release } else { None };

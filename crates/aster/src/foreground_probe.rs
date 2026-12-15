@@ -39,6 +39,10 @@ impl Probe {
     }
 }
 
+pub fn deliver(result: Result<Answers, Requests>, apply: impl FnOnce(Answers)) {
+    apply(result.unwrap_or_else(|requests| answers(requests, Vec::new())));
+}
+
 fn answers(requests: Requests, children: Vec<Child>) -> Answers {
     let mut children = children.into_iter();
     requests.into_iter().map(|(request, pid)| (request, pid, children.next().flatten())).collect()

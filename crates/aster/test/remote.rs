@@ -74,7 +74,7 @@ fn closed_ssh_events_do_not_discard_the_last_download_before_exit() {
     drop(events);
     files.send(sftp::Reply::Downloaded { id: 8, local: "result".into() }).unwrap();
     ended.send((1, 2, 3, Some(0))).unwrap();
-    forward(replies, updates, exits, |update| {
+    forward(replies, updates, exits, crossbeam_channel::never(), |update| {
         messages.push(match update {
             Update::File(FileReply::Downloaded { id: 8, .. }) => "file",
             Update::Exit((1, 2, 3, Some(0))) => "exit",

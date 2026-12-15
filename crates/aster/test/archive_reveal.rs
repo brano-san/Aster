@@ -53,3 +53,35 @@ fn closing_search_skips_waiting_snapshot() {
     release.send(()).unwrap();
     assert_eq!(replies.recv_timeout(Duration::from_secs(5)), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
 }
+
+#[test]
+fn active_archive_read_stops_on_replacement_close_or_drop() {
+    for mode in 0..3 {
+        let mut worker = Worker::default();
+        let snapshot = Arc::new(Snapshot::default());
+        let (ready, entered) = bounded(1);
+        let (release, gate) = bounded(1);
+        let (report, stopped) = bounded(1);
+        worker.start(move |_, line, cancelled| {
+            if line == 0 {
+                ready.send(()).unwrap();
+                gate.recv().unwrap();
+                report.send(cancelled()).unwrap();
+            }
+            Ok(line.to_string())
+        }).unwrap();
+        let (sent, received) = bounded(2);
+        let first = sent.clone();
+        worker.submit(snapshot.clone(), 0, move |_| first.send(0).unwrap());
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        match mode {
+            0 => worker.submit(snapshot.clone(), 1, move |_| sent.send(1).unwrap()),
+            1 => { drop(snapshot); drop(sent); }
+            _ => { drop(worker); drop(sent); }
+        }
+        release.send(()).unwrap();
+        assert!(stopped.recv_timeout(Duration::from_secs(3)).unwrap());
+        if mode == 0 { assert_eq!(received.recv_timeout(Duration::from_secs(3)), Ok(1)); }
+        assert!(received.recv_timeout(Duration::from_secs(3)).unwrap_err().is_disconnected());
+    }
+}

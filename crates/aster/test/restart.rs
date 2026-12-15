@@ -91,3 +91,30 @@ fn restart_detects_closed_history_without_layout_change() {
     app.run(aster_core::keymap::Action::CloseTab);
     assert_eq!(revision.confirm(first, || key(&app)), Some(false));
 }
+
+#[test]
+fn closing_buffers_return_to_their_windows_and_move_on_retry() {
+    let mut apps = [7,3].map(|id| {
+        let mut app = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+        let mut snapshot = window();
+        snapshot.tabs[0].title = Some("x".repeat(1 << 20));
+        let addr = snapshot.tabs[0].title.as_ref().unwrap().as_ptr();
+        app.return_closing_snapshot(snapshot);
+        (id, app, addr)
+    });
+    let (_, _, before) = crate::session_writer::allocations(|| {
+        for (_,app,addr) in &apps { assert_ne!(app.session_snapshot().tabs[0].title.as_ref().unwrap().as_ptr(), *addr); }
+    });
+    let (_, _, after) = crate::session_writer::allocations(|| {
+        let first = Closing::take(apps.iter_mut().map(|(id, app,_)| (*id,app)));
+        first.return_to(apps.iter_mut().rev().map(|(id, app,_)| (*id,app)));
+        let mut retry = Closing::take(apps.iter_mut().map(|(id, app,_)| (*id,app)));
+        for (id,app,addr) in &mut apps {
+            let state = retry.snapshot(*id, app);
+            assert_eq!(state.tabs[0].title.as_ref().unwrap().as_ptr(), *addr);
+            assert!(app.take_closing_snapshot().is_none());
+        }
+    });
+    eprintln!("WIRE closing before={before} retry={after}");
+    assert!(after < before / 10);
+}

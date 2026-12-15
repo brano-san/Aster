@@ -147,11 +147,26 @@ impl State {
         });
     }
 
-    fn replay_snapshot(&self) -> Vec<u8> {
-        let mut replay = self.replay.snapshot();
-        if let Some(filter) = &self.protected { replay.extend(filter.pending()); }
-        replay.drain(..replay.len().saturating_sub(REPLAY_LIMIT));
-        replay
+    fn commit_tail(&mut self, tail: Vec<u8>) {
+        let origin = self.protected_origin.take();
+        if tail.is_empty() { return; }
+        self.replay.push(&tail);
+        if !self.attached.is_empty() {
+            let block = Arc::from(tail);
+            self.attached.retain(|id, tx| Some(*id) == origin || tx.push(&block));
+        }
+    }
+
+    fn retire(&mut self, now: std::time::Instant) {
+        if let Some(mut filter) = self.protected.take_if(|filter| filter.retired(now)) {
+            self.commit_tail(filter.take_retired_tail(now));
+        }
+    }
+
+    fn finish_filter(&mut self) {
+        if let Some(filter) = self.protected.take() {
+            self.commit_tail(filter.final_tail());
+        }
     }
 }
 
@@ -298,11 +313,10 @@ impl Host {
             for entry in entries {
                 let mut state = entry.state.lock().unwrap();
                 if state.ended { continue; }
-                if let Some(filter) = state.protected.take_if(|filter| filter.retired(std::time::Instant::now())) {
-                    state.replay.push(&filter.pending());
-                    state.protected_origin = None;
+                if !state.attached.is_empty() || state.protected.as_ref().is_some_and(|filter| !filter.retired(std::time::Instant::now())) {
+                    return Err(io::ErrorKind::WouldBlock.into());
                 }
-                if !state.attached.is_empty() || state.protected.is_some() { return Err(io::ErrorKind::WouldBlock.into()); }
+                state.finish_filter();
                 budget = budget.checked_sub(state.replay.0.len()).ok_or(io::ErrorKind::OutOfMemory)?;
                 let startup = entry.pty.handover_startup().map(|p| p.to_str().ok_or(io::ErrorKind::InvalidData)).transpose()?.unwrap_or("").to_owned();
                 sessions.push(crate::host_transfer::Session { info:state.info.clone(),replay:state.replay.snapshot(),startup });
@@ -358,6 +372,7 @@ impl Host {
                 }
                 let n = match reader.read(&mut buf) { Ok(0) => break,Ok(n) => n,Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,Err(_) => break };
                 let mut state = output.state.lock().unwrap();
+                if state.ended { break; }
                 state.publish(&buf[..n]);
             }
         });
@@ -371,6 +386,7 @@ impl Host {
             }
             let attached = {
                 let mut state = ending.state.lock().unwrap();
+                state.finish_filter();
                 state.ended = true;
                 state.exit = code;
                 std::mem::take(&mut state.attached)
@@ -479,13 +495,14 @@ impl Host {
             if state.ended && mode != Attachment::New {
                 None
             } else {
+                state.retire(std::time::Instant::now());
                 let ended = state.ended.then_some(state.exit);
                 if ended.is_none() {
                     state.claimed = true;
                     if watch_login && entry.pty.login_ready() { tx.login_complete(); }
                     state.attached.insert(connection, tx);
                 }
-                Some((state.info.id, state.info.pid, state.replay_snapshot(), ended))
+                Some((state.info.id, state.info.pid, state.replay.snapshot(), ended))
             }
         };
         let Some((id, pid, replay, ended)) = snapshot else { return write_frame(&mut *writer, ERROR, b"terminal session has ended") };

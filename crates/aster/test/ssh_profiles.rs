@@ -92,3 +92,18 @@ fn aliases_built_only_for_jump() {
     eprintln!("alias_hashes absent={absent} direct={direct} two_files={both}");
     assert_eq!((absent, direct, both), (0, 0, 10000));
 }
+
+#[test]
+fn discovery_reads_only_unique_aliases_in_include_order() {
+    let home = crate::test_dir::TestDir::new("aliases");
+    let dir = home.join(".ssh");
+    std::fs::create_dir(&dir).unwrap();
+    let text = (0..256).map(|id| format!("Host site-{id}\n  HostName server-{id}\n  Port 2222\n")).collect::<String>();
+    std::fs::write(dir.join("config"), "Host *\n  User guest\nInclude hosts\nHost site-0\n").unwrap();
+    std::fs::write(dir.join("hosts"), text).unwrap();
+    let mut result = Vec::new();
+    let (calls, _, bytes) = crate::session_writer::allocations(|| result = openssh_profiles("ssh", &home));
+    eprintln!("WIRE aliases={} allocations={calls} bytes={bytes}", result.len());
+    assert_eq!(result.len(), 256);
+    for (i,p) in result.iter().enumerate() { assert_eq!(p.ssh.as_ref().unwrap(), &format!("site-{i}")); }
+}

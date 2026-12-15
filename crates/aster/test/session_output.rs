@@ -159,3 +159,19 @@ fn display_capacity_irregular() {
     }
     assert!(peak <= DISPLAY_LIMIT);
 }
+
+#[test]
+fn ssh_releases_every_dequeued_chunk_once_even_when_batched() {
+    let (tx, rx) = crossbeam_channel::bounded(64);
+    for _ in 0..64 { tx.send(vec![1, 2]).unwrap(); }
+    drop(tx);
+    let mut output = Output::ssh(rx, Default::default());
+    let mut byte = [0];
+    output.read_exact(&mut byte).unwrap();
+    output.read_exact(&mut byte).unwrap();
+    assert_eq!(*output.queue.notifications.get_mut(), 1);
+    let mut buffer = Vec::new();
+    assert_eq!(read_block(&mut output, &mut buffer).unwrap(), 126);
+    assert_eq!(read_block(&mut output, &mut buffer).unwrap(), 0);
+    assert_eq!(*output.queue.notifications.get_mut(), 64);
+}

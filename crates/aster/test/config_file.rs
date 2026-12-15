@@ -517,3 +517,8 @@ fn staged_replace_rechecks_original_on_transient_mount_failure() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "other");
     assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1);
 }
+
+#[test]
+fn encryption_error_is_a_save_failure() {
+    assert_eq!(save_error(()).to_string(), VaultIssue::SaveFailed.message());
+}
