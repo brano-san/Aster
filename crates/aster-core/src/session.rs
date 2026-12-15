@@ -289,9 +289,7 @@ impl App {
                             || pane.terminal.lock().saved_tail_with(BUFFER_LINES, |text| std::borrow::Cow::Owned(mask.redact(text))),
                             <[String]>::to_vec,
                         );
-                        let mut bytes = lines.join("\n").into_bytes();
-                        mask.mask_bytes(&mut bytes);
-                        if lines.is_empty() { lines } else { String::from_utf8_lossy(&bytes).split('\n').map(str::to_owned).collect() }
+                        mask.mask_saved_lines(lines)
                     } else {
                         pane.restore_buffer.as_deref().map_or_else(|| pane.terminal.lock().saved_tail(BUFFER_LINES), <[String]>::to_vec)
                     };

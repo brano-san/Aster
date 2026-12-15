@@ -104,27 +104,10 @@ mod notice {
     use crate::app::{App, Effect};
     use crate::config::Config;
     use crate::input::{Event, MouseButton};
-    use aster_gfx::text::{FontMetrics, FontStyle, Gfx, GlyphBitmap, GlyphKey, ShapedGlyph, ShapedText, TextBackend};
+    use aster_gfx::text::Gfx;
     use std::sync::Arc;
 
-    struct Mono;
-
-    impl TextBackend for Mono {
-        fn shape(&mut self, text: &str, _: FontStyle, out: &mut ShapedText) {
-            out.glyphs.clear();
-            for (i, (b, c)) in text.char_indices().enumerate() {
-                out.glyphs.push(ShapedGlyph { font: 0, id: c as u16, x: i as f32 * 8.0, y: 0.0, cluster: b as u32, cluster_x: i as f32 * 8.0 });
-            }
-            out.width = out.glyphs.len() as f32 * 8.0;
-        }
-        fn rasterize(&mut self, _: GlyphKey, out: &mut GlyphBitmap) -> bool {
-            *out = GlyphBitmap { left: 0, top: 10, width: 6, height: 10, data: vec![255; 60], color: false };
-            true
-        }
-        fn metrics(&mut self, _: FontStyle) -> FontMetrics {
-            FontMetrics { ascent: 12.0, descent: 4.0 }
-        }
-    }
+    use crate::support::Mono;
 
     fn app_with(config: Config) -> (App, Gfx<Mono>) {
         let mut a = App::new(config, Vec::new(), true, None, Arc::new(|| {}));
@@ -258,6 +241,27 @@ mod notice {
         assert_eq!(a.update_notice().unwrap().notes_scroll, 3);
         assert_eq!(a.update_notice().unwrap().button_widths.len(), 3);
         assert_eq!(a.update_notice().unwrap().buttons()[1].label(true), "Hide notes");
+    }
+
+    #[test]
+    fn note_wrap_cache_preserves_scroll_and_resets_for_new_content() {
+        let (mut a, mut g) = app();
+        a.on_update(UpdateEvent::Checked { manual: true, found: Ok(Some(release(&"note with words ".repeat(600)))) });
+        a.press_update(NoticeButton::Notes);
+        a.frame(&mut g, false);
+        a.update_notice.as_mut().unwrap().notes_scroll = 3;
+        let key = a.update_notice().unwrap().wrap_key;
+        assert!(key.is_some());
+        a.frame(&mut g, false);
+        assert_eq!(a.update_notice().unwrap().notes_scroll, 3);
+        a.set_viewport(260, 500, 1.0);
+        a.frame(&mut g, false);
+        assert_ne!(a.update_notice().unwrap().wrap_key, key);
+        a.on_update(UpdateEvent::Checked { manual: true, found: Ok(Some(release("changed"))) });
+        assert!(a.update_notice().unwrap().wrap_key.is_none());
+        a.press_update(NoticeButton::Notes);
+        a.frame(&mut g, false);
+        assert_eq!(a.update_notice().unwrap().wrapped, ["changed"]);
     }
 
     #[test]

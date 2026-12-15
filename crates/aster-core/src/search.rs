@@ -157,12 +157,12 @@ impl Request {
             for m in regex.as_ref().unwrap().find_iter(line) { if !m.is_empty() { hit(m.range()); } }
         };
         let fast = regex.as_ref().filter(|r| !r.is_match("")).map(|_| &matcher as &aster_vt::search_index::LineMatcher);
-        aster_vt::search_index::run_with_lines(&self.terminal, &self.query, self.options, &self.cancelled, self.command, fast, |mut update| {
+        aster_vt::search_index::run_with_lines(&self.terminal, &self.query, self.options, &self.cancelled, self.command, fast, |update| {
             if update == Update::Complete && self.command.is_none() {
                 let snapshot = self.terminal.lock().archive_snapshot();
                 match crate::archive_search::Hits::scan(snapshot, &self.query, self.options, &self.cancelled) {
                     Ok(hits) => *self.archive.lock().unwrap() = hits,
-                    Err(_) => update = Update::Invalid,
+                    Err(error) => self.archive.lock().unwrap().failure = Some(error.to_string()),
                 }
             }
             if !self.cancelled.load(Ordering::Acquire) { notify(self.id, update); }
@@ -230,7 +230,12 @@ impl App {
         let Some(bar) = &mut self.search else { return };
         bar.pending = matches!(update, Update::Visible | Update::Progress);
         bar.error = update == Update::Invalid;
-        if update == Update::Complete { self.pane_search.archived = self.pane_search.hits.lock().unwrap().count; }
+        let mut failure = None;
+        if update == Update::Complete {
+            let mut hits = self.pane_search.hits.lock().unwrap();
+            self.pane_search.archived = hits.count;
+            failure = hits.failure.take();
+        }
         if let Some(pane) = self.panes.get(&bar.pane) {
             let mut terminal = pane.terminal.lock();
             if matches!(update, Update::Visible | Update::Complete) {
@@ -241,6 +246,7 @@ impl App {
             bar.current = self.pane_search.current(status.current);
         }
         bar.missing = !bar.pending && !bar.error && bar.count == 0;
+        if let Some(reason) = failure { self.output_notice(&reason); }
         self.dirty = true;
     }
 

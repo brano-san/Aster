@@ -59,7 +59,9 @@ impl PaneMotion {
             Vec::new()
         };
         let mut moving = false;
-        self.panes.retain(|id, _| layout.panes.iter().any(|(pane, _)| pane == id));
+        if !same_panes {
+            self.panes.retain(|id, _| layout.panes.iter().any(|(pane, _)| pane == id));
+        }
         for &(id, rect) in &layout.panes {
             let tween = self.panes.entry(id).or_insert_with(|| {
                 let from = if let Some(zoomed) = unzoom {
@@ -72,7 +74,9 @@ impl PaneMotion {
             });
             moving |= tween.aim(rect, animate, now, RESIZE);
         }
-        self.splitters.retain(|path, _| layout.splitters.iter().any(|splitter| &splitter.path == path));
+        if self.splitters.len() != layout.splitters.len() || layout.splitters.iter().any(|sp| !self.splitters.contains_key(&sp.path)) {
+            self.splitters.retain(|path, _| layout.splitters.iter().any(|splitter| &splitter.path == path));
+        }
         for splitter in &layout.splitters {
             let fresh = if let Some((_, at)) = sources.iter().find(|(sp, _)| sp.path == splitter.path) {
                 Some(RectMotion::at(collapsed(splitter.rect, splitter.axis, *at)))

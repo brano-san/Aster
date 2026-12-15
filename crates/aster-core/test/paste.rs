@@ -2,18 +2,8 @@ use super::*;
 use crate::app::Effect;
 use crate::config::{Bell, Config};
 use crate::input::{Event, Mods, MouseButton};
-use crate::profile::Profile;
-use std::sync::Arc;
-
 fn app() -> App {
-    let mut a = App::new(Config::default(), vec![Profile::new("local:a", "A", "a.exe", &[])], true, None, Arc::new(|| {}));
-    a.set_viewport(1000, 700, 1.0);
-    a.open_default_tab();
-    a.chrome = a.tab_chrome();
-    let pane = a.focused_pane().unwrap();
-    a.panes.get_mut(&pane).unwrap().pending = None;
-    a.take_effects();
-    a
+    crate::support::ready(Config::default())
 }
 
 fn writes(a: &mut App) -> Vec<Vec<u8>> {

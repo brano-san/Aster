@@ -201,3 +201,39 @@ fn plain_action_labels_are_their_templates() {
     assert_eq!(Action::Tab(3).source_label(), "Switch to tab 3");
     assert_eq!(format_binding(&vec![chord("Ctrl-K"), chord("Ctrl-R")]), "Ctrl-K Ctrl-R");
 }
+
+#[test]
+fn binding_indexes_preserve_configured_order_and_conflicts() {
+    let map = Keymap::new(&BTreeMap::from([
+        ("copy".to_owned(), vec!["Ctrl-B".to_owned(), "Ctrl-K".to_owned()]),
+        ("paste".to_owned(), vec!["Ctrl-B".to_owned()]),
+    ]));
+    for (binding, action) in &map.bindings {
+        let expected = map.bindings.iter().filter(|(b, _)| b == binding).map(|(_, a)| a);
+        assert!(map.actions_for_binding(binding).eq(expected));
+        let expected = map.bindings.iter().filter(|(_, a)| a == action).map(|(b, _)| b);
+        assert!(map.bindings_of(action).eq(expected));
+    }
+}
+
+#[test]
+fn first_chord_buckets_preserve_retry_priority_and_clear_hints() {
+    let mut keys = Keymap::table(&BTreeMap::from([
+        ("split-right".into(), vec!["Ctrl-K A B".into(), "Ctrl-K MouseRight".into(), "C".into()]),
+        ("split-bottom".into(), vec!["C D".into(), "MouseRight".into()]),
+    ]));
+    assert_eq!(keys.press(chord("Ctrl-K")), Outcome::Pending);
+    assert_eq!(keys.hint_entries().len(), 2);
+    assert_eq!(keys.pointer_binding(chord("MouseRight")).unwrap().1, &Action::SplitRight);
+    assert!(keys.accepts(chord("A")));
+    assert_eq!(keys.press(chord("A")), Outcome::Pending);
+    assert_eq!(keys.hint_entries(), &[(vec![chord("B")], Action::SplitRight)]);
+    assert_eq!(keys.press(chord("C")), Outcome::Action(Action::SplitRight));
+    assert!(keys.hint_entries().is_empty());
+    assert_eq!(keys.pointer_binding(chord("MouseRight")).unwrap().1, &Action::SplitBottom);
+    keys.press(chord("Ctrl-K"));
+    assert_eq!(keys.hint_entries().len(), 2);
+    keys.reset();
+    assert!(keys.hint_entries().is_empty());
+    assert_eq!(keys.press(chord("A")), Outcome::None);
+}

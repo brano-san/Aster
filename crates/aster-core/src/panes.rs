@@ -192,11 +192,20 @@ impl Node {
 
     pub fn layout_scaled(&self, r: Rect, gap: f32, scale: f32) -> Layout {
         let mut out = Layout::default();
-        self.place(r, gap, scale, &mut Vec::new(), &mut out);
+        self.layout_into(r, gap, scale, &mut out);
         out
     }
 
-    fn place(&self, r: Rect, gap: f32, scale: f32, path: &mut Vec<bool>, out: &mut Layout) {
+    pub(crate) fn layout_into(&self, r: Rect, gap: f32, scale: f32, out: &mut Layout) {
+        out.panes.clear();
+        out.headers.clear();
+        out.stack_headers.clear();
+        let mut used = 0;
+        self.place(r, gap, scale, &mut Vec::new(), out, &mut used);
+        out.splitters.truncate(used);
+    }
+
+    fn place(&self, r: Rect, gap: f32, scale: f32, path: &mut Vec<bool>, out: &mut Layout, used: &mut usize) {
         match self {
             Node::Leaf(id) => out.panes.push((*id, r)),
             Node::Split { expanded: Some(expanded), .. } => {
@@ -224,12 +233,20 @@ impl Node {
                         (Rect::new(r.x, r.y, r.w, ha), Rect::new(r.x, r.y + ha, r.w, gap), Rect::new(r.x, r.y + ha + gap, r.w, (r.h - ha - gap).max(0.0)))
                     }
                 };
-                out.splitters.push(Splitter { rect: rs, axis: *axis, path: path.clone(), span: r });
+                if let Some(splitter) = out.splitters.get_mut(*used) {
+                    splitter.rect = rs;
+                    splitter.axis = *axis;
+                    splitter.path.clone_from(path);
+                    splitter.span = r;
+                } else {
+                    out.splitters.push(Splitter { rect: rs, axis: *axis, path: path.clone(), span: r });
+                }
+                *used += 1;
                 path.push(false);
-                a.place(ra, gap, scale, path, out);
+                a.place(ra, gap, scale, path, out, used);
                 path.pop();
                 path.push(true);
-                b.place(rb, gap, scale, path, out);
+                b.place(rb, gap, scale, path, out, used);
                 path.pop();
             }
         }

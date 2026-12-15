@@ -71,6 +71,8 @@ pub(crate) struct Folder {
     applied: u64,
     cached: Option<String>,
     observed: Option<(u64, u64)>,
+    next: Option<std::time::Instant>,
+    pub(crate) due: Option<std::time::Instant>,
     pub(crate) inherited: Option<Lookup>,
     copy: Option<Lookup>,
 }
@@ -188,21 +190,46 @@ impl App {
                 }
             }
         }
-        for id in changed {
-            self.refresh_pane_rule(id, true);
-            self.update_tab_pick(id);
-        }
+        for &id in &changed { self.refresh_pane_rule(id, true); }
+        if !changed.is_empty() { self.update_tab_picks(&changed); }
         for dir in copies { self.push(Effect::SetClipboard(self.redact_output(dir))); }
     }
 
     pub(crate) fn observe_folder(&mut self, pane: PaneId) {
+        self.observe_folder_at(pane, self.clock());
+    }
+
+    fn observe_folder_at(&mut self, pane: PaneId, now: std::time::Instant) {
         let Some(queue) = &self.folder_queue else { return };
         let Some(p) = self.panes.get_mut(&pane) else { return };
         if p.cwd_probe_pid().is_none() { return; }
-        let seq = (p.terminal.lock().output_seq(), p.command_seq);
-        if p.folder.observed != Some(seq) {
-            p.folder.observed = Some(seq);
-            p.start_lookup(pane, queue, false);
+        let seq = {
+            let term = p.terminal.lock();
+            if term.reported_cwd().is_some() {
+                p.folder.due = None;
+                p.folder.observed = None;
+                return;
+            }
+            (term.output_seq(), p.command_seq)
+        };
+        if p.folder.observed == Some(seq) { return; }
+        if p.folder.observed.is_some_and(|(_, cmd)| cmd == seq.1) && p.folder.next.is_some_and(|next| next > now) {
+            if p.folder.due.is_none() {
+                p.folder.due = p.folder.next;
+                self.schedule_timer_at(now);
+            }
+            return;
+        }
+        p.folder.observed = Some(seq);
+        p.folder.due = None;
+        p.folder.next = Some(now + std::time::Duration::from_millis(500));
+        p.start_lookup(pane, queue, false);
+    }
+
+    pub(crate) fn poll_folder_timers(&mut self, now: std::time::Instant) {
+        let due: Vec<_> = self.panes.iter_mut().filter_map(|(&id, p)| p.folder.due.take_if(|t| *t <= now).map(|_| id)).collect();
+        for id in due {
+            if self.wants_git(id) || self.workspace_dirs.contains(&id) { self.observe_folder_at(id, now); }
         }
     }
 }

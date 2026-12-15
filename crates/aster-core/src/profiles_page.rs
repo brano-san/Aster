@@ -89,9 +89,9 @@ impl TreeRow {
     }
 }
 
-fn profile_header(groups: &[ProfileGroup], row: &ProfileRow) -> Header {
+fn profile_header(groups: &[ProfileGroup], index: &crate::group_index::Index<'_>, row: &ProfileRow) -> Header {
     if let Some(source) = row.source { return Header::Source(source); }
-    let group = row.group.as_deref().and_then(|name| groups.iter().find(|g| g.name == name.trim()));
+    let group = row.group.as_deref().and_then(|name| index.named(name.trim()).map(|i| &groups[i]));
     group.map_or(Header::Ungrouped, |g| Header::Group(group_key(g).into()))
 }
 
@@ -117,10 +117,11 @@ fn shown_groups(groups: &[ProfileGroup], children: &[Vec<usize>], members: &BTre
 
 pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: &BTreeSet<Header>, query: &str, show_hidden: bool) -> Vec<TreeRow> {
     let mut rows = Vec::new();
+    let index = crate::group_index::Index::new(groups);
     let mut members = BTreeMap::<_, Vec<_>>::new();
     let mut counts = BTreeMap::<_, usize>::new();
     for (i, p) in profiles.iter().enumerate() {
-        let header = profile_header(groups, p);
+        let header = profile_header(groups, &index, p);
         *counts.entry(header.clone()).or_default() += 1;
         let group = members.entry(header).or_default();
         if show_hidden || !p.hidden || p.default {
@@ -132,7 +133,7 @@ pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: 
     let mut children = vec![Vec::new(); groups.len()];
     let mut roots = Vec::new();
     for &i in &sorted {
-        if let Some(parent) = groups[i].parent.as_deref().and_then(|key| resolve(groups, key)) {
+        if let Some(parent) = index.parent(&groups[i]) {
             children[parent].push(i);
         } else {
             roots.push(i);
@@ -280,9 +281,8 @@ impl GroupEditor {
     }
 
     pub(crate) fn parent_choices(&self, groups: &[ProfileGroup]) -> Vec<(String, String)> {
-        let mut choices: Vec<_> = groups.iter().enumerate().filter(|(i, _)| can_parent(groups, self.original, *i))
-            .map(|(_, g)| (group_key(g).to_owned(), g.name.clone())).collect();
-        choices.sort_by_cached_key(|(_, name)| name.to_lowercase());
+        let indices = crate::group_index::Index::new(groups).choices(groups, self.original);
+        let mut choices: Vec<_> = indices.into_iter().map(|i| (group_key(&groups[i]).to_owned(), groups[i].name.clone())).collect();
         choices.insert(0, (String::new(), t("No parent group").into()));
         choices
     }
@@ -296,9 +296,11 @@ impl GroupEditor {
     }
 
     pub(crate) fn cycle_parent(&mut self, groups: &[ProfileGroup], step: isize) {
-        let choices = self.parent_choices(groups);
-        let at = choices.iter().position(|(id, _)| id == &self.fields[1]).unwrap_or(0);
-        self.fields[1].clone_from(&choices[(at as isize + step).rem_euclid(choices.len() as isize) as usize].0);
+        let choices = crate::group_index::Index::new(groups).choices(groups, self.original);
+        let at = choices.iter().position(|&i| group_key(&groups[i]) == self.fields[1]).map_or(0, |i| i + 1);
+        let next = (at as isize + step).rem_euclid(choices.len() as isize + 1) as usize;
+        self.fields[1].clear();
+        if next > 0 { self.fields[1].push_str(group_key(&groups[choices[next - 1]])); }
         self.error.clear();
     }
 

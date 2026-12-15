@@ -125,3 +125,72 @@ fn cached_highlights_follow_new_output_and_rule_changes() {
     assert_eq!(cache.visible(&terminal.lock(), 0, a.highlight_rules.iter()).len(), 2);
     assert!(cache.visible(&terminal.lock(), 1, std::iter::empty()).is_empty());
 }
+
+#[test]
+fn dense_unicode_highlights_keep_priority_and_adjacent_ranges() {
+    let (rules, _) = compile(&[rule("界a", "#ff0000"), rule("a界|é", "#00ff00"), rule(".", "#0000ff")]);
+    let input = "é界a界b".repeat(2000);
+    let spans = line_matches(&rules, &input);
+    assert_eq!(spans.len(), 8000);
+    for (i, chunk) in spans.chunks_exact(4).enumerate() {
+        let start = i * 5;
+        let expected = [(0, 1, 1), (1, 3, 0), (3, 4, 2), (4, 5, 2)];
+        for (&(a, b, color), (from, to, rule)) in chunk.iter().zip(expected) {
+            assert_eq!((a, b, color), (start + from, start + to, rules[rule].color));
+        }
+    }
+    assert!(line_matches(&rules, "").is_empty());
+}
+
+#[test]
+fn watcher_limits_hits_across_global_and_profile_rules_in_order() {
+    let watching = |pattern: &str| HighlightRule { collect: true, notify: true, ..rule(pattern, "#112233") };
+    let (global, _) = compile(&[watching("a")]);
+    let (profile, _) = compile(&[watching(".")]);
+    let observe = watcher(&global, &profile, "p").unwrap();
+    assert!(observe("").is_empty());
+    let hits = observe(&("a".repeat(999) + "b"));
+    assert_eq!(hits.len(), 1000);
+    assert_eq!(hits[998].start, 998);
+    assert_eq!(hits[999].start, 0);
+    assert!(hits[999].rule.starts_with("p/"));
+    assert!(hits.iter().all(|hit| hit.collect && hit.notify));
+    assert_eq!(observe(&"a".repeat(65536)).len(), 1000);
+}
+
+#[test]
+fn jump_cache_tracks_rule_replacement_and_wrapped_lines() {
+    let mut a = app("[[highlights]]\npattern = 'STARTEND'\ncolor = '#ff0000'");
+    let terminal = a.focused_terminal().unwrap();
+    {
+        let mut t = terminal.lock();
+        t.resize(aster_vt::Size::new(8, 5));
+        t.feed(b"fooSTARTEND\r\n");
+        t.feed("ok\r\n".repeat(300).as_bytes());
+    }
+    a.run(Action::PreviousHighlight);
+    assert_eq!(terminal.lock().selection_text().as_deref(), Some("STARTEND"));
+    let old = a.highlight_jump.as_ref().unwrap().generation;
+    let mut config = a.config().clone();
+    config.highlights[0].pattern = "ok".to_owned();
+    a.set_config(config);
+    a.run(Action::NextHighlight);
+    assert_ne!(a.highlight_jump.as_ref().unwrap().generation, old);
+    assert_eq!(terminal.lock().selection_text().as_deref(), Some("ok"));
+}
+
+#[test]
+fn dense_backward_jump_visits_only_the_nearest_row() {
+    let a = app("");
+    let terminal = a.focused_terminal().unwrap();
+    let mut regex = aster_vt::search::compile("word", Default::default()).unwrap();
+    let mut jump = Jump {
+        generation: 0, profile: Vec::new(),
+        find: Box::new(move |term, first, last, limit| {
+            assert_eq!(first, last);
+            term.buffer_matches(&mut regex, first, last, limit, None).pop()
+        }),
+    };
+    terminal.lock().feed("word\r\n".repeat(3000).as_bytes());
+    assert!(jump.reveal(&terminal, true));
+}

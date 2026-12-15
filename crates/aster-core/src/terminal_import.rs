@@ -70,6 +70,10 @@ impl Change {
         }
     }
 
+    fn independent(&self) -> bool {
+        matches!(self, Self::Profile(_) | Self::Scheme(_))
+    }
+
     fn alternative(&self, other: &Self) -> bool {
         matches!((self, other), (Self::Font(_), Self::Font(_)) | (Self::Size(_), Self::Size(_))
             | (Self::Opacity(_), Self::Opacity(_)) | (Self::Padding(..), Self::Padding(..)))
@@ -92,7 +96,7 @@ pub struct Preview {
 
 impl Preview {
     pub fn add(&mut self, change: Change, source: &str) {
-        let checked = !change.takes_input() && !self.entries.iter().any(|e| e.checked && change.alternative(&e.change));
+        let checked = change.independent() || !change.takes_input() && !self.entries.iter().any(|e| e.checked && change.alternative(&e.change));
         self.entries.push(Entry { change, checked, source: source.into() });
     }
 
@@ -109,7 +113,7 @@ impl Preview {
     fn toggle(&mut self, index: usize) {
         let Some(entry) = self.entries.get(index) else { return };
         let on = !entry.checked;
-        if on {
+        if on && !entry.change.independent() {
             let change = entry.change.clone();
             for entry in &mut self.entries { if change.alternative(&entry.change) { entry.checked = false; } }
         }
@@ -202,14 +206,25 @@ impl App {
                 config.color_schemes.push(imported);
             }
         }
+        let mut occupied = std::collections::HashSet::new();
+        let mut suffix = std::collections::HashMap::new();
+        if selected().any(|change| matches!(change, Change::Profile(_))) {
+            occupied.extend(config.profiles.iter().chain(&self.profiles).map(|p| p.id.clone()));
+        }
         for change in selected() {
             match change {
                 Change::Scheme(_) => {}
                 Change::Profile(p) => {
                     let mut p = (**p).clone();
                     let base = self.custom_profile_id(&p.name);
-                    let taken = |id: &str| config.profiles.iter().chain(&self.profiles).any(|p| p.id == id);
-                    p.id = if taken(&base) { (2..).map(|n| format!("{base}-{n}")).find(|id| !taken(id)).unwrap() } else { base };
+                    p.id = if occupied.insert(base.clone()) { base } else {
+                        let next = suffix.entry(base.clone()).or_insert(2);
+                        loop {
+                            let candidate = format!("{base}-{next}");
+                            *next += 1;
+                            if occupied.insert(candidate.clone()) { break candidate; }
+                        }
+                    };
                     if let Some(name) = p.scheme.as_mut() {
                         if let Some(actual) = schemes.get(&name.to_lowercase()) { name.clone_from(actual); }
                     }

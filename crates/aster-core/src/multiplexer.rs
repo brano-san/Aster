@@ -18,6 +18,23 @@ struct Output {
     warned: bool,
 }
 
+fn drain_output(rx: std::sync::mpsc::Receiver<Chunk>, bytes: &AtomicUsize, wake: impl Fn()) {
+    while let Ok(first) = rx.recv() {
+        let mut changed = false;
+        let mut total = 0;
+        for chunk in std::iter::once(first).chain(rx.try_iter()).take(32) {
+            if let Some(terminal) = chunk.terminal.upgrade() {
+                aster_vt::Terminal::feed_shared(&terminal, &chunk.data, |_,_| {});
+                changed = true;
+            }
+            total += chunk.data.len();
+            bytes.fetch_sub(chunk.data.len(), Ordering::Relaxed);
+            if total >= 64 * 1024 { break; }
+        }
+        if changed { wake(); }
+    }
+}
+
 impl Output {
     fn send(&mut self, terminal: &Shared, data: Vec<u8>) -> bool {
         let len = data.len();
@@ -91,18 +108,22 @@ impl App {
             let output = Output { sender, bytes: bytes.clone(), warned: false };
             let wake = self.wake.clone();
             if std::thread::Builder::new().name("aster-control-output".into()).spawn(move || {
-                while let Ok(chunk) = rx.recv() {
-                    if let Some(terminal) = chunk.terminal.upgrade() {
-                        aster_vt::Terminal::feed_shared(&terminal, &chunk.data, |_,_| {});
-                        wake();
-                    }
-                    bytes.fetch_sub(chunk.data.len(), Ordering::Relaxed);
-                }
+                drain_output(rx, &bytes, || wake());
             }).is_err() { return; }
             use std::hash::BuildHasher;
             let token = std::collections::hash_map::RandomState::new().hash_one(source);
             self.multiplexers.groups.insert(source,Group { windows: Default::default(),names: Default::default(),leaves: Default::default(),waiting: Default::default(),waiting_bytes:0,output,size:None,listing:true,token,verified:false,successful_listing:false,warned:false,truncated:false,queued:Default::default(),relist:false,found:Vec::new() });
             self.effects.push(Effect::Write {pane:source,bytes:multiplexer::list(token)});
+            return;
+        }
+        if let Event::Output(remote, bytes) = event {
+            let Some(group) = self.multiplexers.groups.get_mut(&source).filter(|g| g.verified) else { return };
+            if let Some(pane) = group.leaves.get(&remote).and_then(|id| self.panes.get(id)) {
+                if group.output.send(&pane.terminal, bytes) { self.mux_output_skipped(); }
+            } else if group.waiting_bytes.saturating_add(bytes.len()) <= OUTPUT_BYTES && group.waiting.len() < OUTPUT_MESSAGES {
+                group.waiting_bytes += bytes.len();
+                group.waiting.entry(remote).or_default().extend(bytes);
+            }
             return;
         }
         let Some(mut group) = self.multiplexers.groups.remove(&source) else { return };
@@ -181,14 +202,7 @@ impl App {
             Event::Tree(window,tree) => {
                 self.mux_layout(source,&mut group,window,&tree);
             }
-            Event::Output(remote,bytes) => {
-                if let Some(terminal) = group.leaves.get(&remote).and_then(|p| self.terminal(*p)) {
-                    if group.output.send(terminal, bytes) { self.mux_output_skipped(); }
-                } else if group.waiting_bytes.saturating_add(bytes.len()) <= 4*1024*1024 && group.waiting.len() < 256 {
-                    group.waiting_bytes += bytes.len();
-                    group.waiting.entry(remote).or_default().extend(bytes);
-                }
-            }
+            Event::Output(..) => unreachable!(),
         }
         self.multiplexers.groups.insert(source,group);
         self.dirty = true;

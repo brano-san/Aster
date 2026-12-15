@@ -29,10 +29,37 @@ impl Drop for Progress {
     }
 }
 
+pub(crate) struct Batch<'a> {
+    text: &'a str,
+    payload: Option<Arc<String>>,
+    chars: usize,
+    delay_ms: u32,
+}
+
+impl<'a> Batch<'a> {
+    pub(crate) fn new(text: &'a str, chars: usize, delay_ms: u32) -> Self {
+        Self { text, payload: None, chars, delay_ms }
+    }
+
+    pub(crate) fn send(&mut self, app: &mut crate::app::App, pane: crate::panes::PaneId) {
+        if let Some(mode) = app.pane_paste_mode(pane) { self.send_with_mode(app, pane, mode); }
+    }
+
+    pub(crate) fn send_with_mode(&mut self, app: &mut crate::app::App, pane: crate::panes::PaneId, mode: aster_vt::TermMode) {
+        let trim = app.config.terminal.trim_whitespace_on_paste;
+        let raw_controls = app.config.terminal.paste_raw_controls;
+        if self.text.len() <= THRESHOLD && self.chars == 0 && self.delay_ms == 0 {
+            return app.write(pane, crate::keys::paste_bytes_with_controls(self.text, mode, trim, raw_controls));
+        }
+        let payload = self.payload.get_or_insert_with(|| Arc::new(crate::keys::paste_payload(self.text, trim, raw_controls)));
+        app.stream_shared_paste(pane, payload.clone(), mode.contains(aster_vt::TermMode::BRACKETED_PASTE), self.chars, self.delay_ms);
+    }
+}
+
 pub struct PasteJob {
     pub(crate) remote_pane: Option<u32>,
     state: Arc<State>,
-    text: String,
+    text: Arc<String>,
     bracketed: bool,
     chunk: usize,
     delay: Duration,
@@ -52,7 +79,7 @@ fn chunk_end(text: &str, chars: usize) -> usize {
 }
 
 impl PasteJob {
-    pub(crate) fn new(text: String, bracketed: bool, chunk: usize, delay: Duration) -> (Self, Progress) {
+    pub(crate) fn new(text: Arc<String>, bracketed: bool, chunk: usize, delay: Duration) -> (Self, Progress) {
         let state = Arc::new(State { stopped: Mutex::new(false), changed: Condvar::new(), sent: AtomicUsize::new(0), finished: AtomicBool::new(false), total: text.len() });
         (Self { remote_pane: None,state: state.clone(), text, bracketed, chunk: if chunk == 0 { DEFAULT_CHARS } else { chunk }, delay }, Progress(state))
     }

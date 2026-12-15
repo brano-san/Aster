@@ -18,6 +18,8 @@
 "The config file is valid" = "Файл настроек корректен"
 "Save and apply" = "Сохранить и применить"
 "Saving configuration…" = "Сохранение настроек…"
+"Checking configuration…" = "Проверка настроек…"
+"Archived text exceeds the 8 MiB processing limit" = "Объём текста архива превышает лимит обработки в 8 МиБ"
 "Syntax error" = "Ошибка синтаксиса"
 "Invalid configuration" = "Некорректные настройки"
 "The configuration is valid" = "Настройки корректны"

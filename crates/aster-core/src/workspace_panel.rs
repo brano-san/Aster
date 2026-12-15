@@ -30,34 +30,57 @@ impl App {
         self.workspaces.iter_mut().find(|w| w.name == id.0).map(|w| &mut w.info)
     }
 
-    pub(crate) fn workspace_rows(&self) -> Vec<Row> {
+    pub(crate) fn workspace_row_count(&self) -> usize {
+        let mut count = 1 + self.workspaces.len();
+        for tab in self.all_tabs() {
+            count += 1;
+            tab.root.any_pane(|_| { count += 1; false });
+        }
+        count
+    }
+
+    pub(crate) fn workspace_rows(&self, visible: std::ops::Range<usize>) -> Vec<Row> {
         let current = (true, &self.workspace, &self.workspace_info, self.tabs.as_slice());
         let mut spaces: Vec<_> = std::iter::once(current).chain(self.workspaces.iter().map(|w| (false, &w.name, &w.info, w.tabs.as_slice()))).collect();
         spaces.sort_by_key(|(_, _, info, _)| std::cmp::Reverse((info.pinned, info.last_used)));
         let mut rows = Vec::new();
+        let mut at = 0;
         for (current, name, info, tabs) in spaces {
-            let workspace = Id(name.clone());
-            let start = rows.len();
-            rows.push(Row { workspace: workspace.clone(), target: Target::Workspace, title: workspace_label(name.as_deref()).into(),
-                active: current, activity: false, needs_input: false, color: info.color, pinned: info.pinned });
+            if at >= visible.end { break; }
+            let workspace = visible.contains(&at).then_some(rows.len());
+            if workspace.is_some() {
+                rows.push(Row { workspace: Id(name.clone()), target: Target::Workspace, title: workspace_label(name.as_deref()).into(),
+                    active: current, activity: false, needs_input: false, color: info.color, pinned: info.pinned });
+            }
+            at += 1;
             for (index, tab) in tabs.iter().enumerate() {
+                if at >= visible.end && workspace.is_none() { break; }
                 let active = current && index == self.active;
-                let heading = rows.len();
-                rows.push(Row { workspace: workspace.clone(), target: Target::Tab(tab.key), title: self.title_for_tab(tab),
-                    active, activity: false, needs_input: false, color: None, pinned: false });
-                for id in tab.root.panes() {
+                let heading = visible.contains(&at).then_some(rows.len());
+                if heading.is_some() {
+                    rows.push(Row { workspace: Id(name.clone()), target: Target::Tab(tab.key), title: self.title_for_tab(tab),
+                        active, activity: false, needs_input: false, color: None, pinned: false });
+                }
+                at += 1;
+                tab.root.any_pane(|id| {
+                    let shown = visible.contains(&at);
+                    at += 1;
+                    if !shown && workspace.is_none() && heading.is_none() { return false; }
                     let focused = active && tab.focus == id;
                     let pane = self.panes.get(&id);
                     let needs_input = pane.is_some_and(|p| p.status.needs_input || p.status.state == Some(aster_vt::ProgramState::Waiting) || p.notes.attention);
                     let activity = !focused && pane.is_some_and(|p| p.terminal.lock().output_seq() != p.seen);
-                    let title = pane.map_or_else(|| self.title_for_tab(tab), |p| p.name.as_ref().unwrap_or(&p.profile.name).clone());
-                    rows.push(Row { workspace: workspace.clone(), target: Target::Pane(tab.key, id), title,
-                        active: focused, activity, needs_input, color: None, pinned: false });
-                    rows[heading].needs_input |= needs_input;
-                    rows[start].needs_input |= needs_input;
-                    rows[heading].activity |= activity;
-                    rows[start].activity |= activity;
-                }
+                    if shown {
+                        let title = pane.map_or_else(|| self.title_for_tab(tab), |p| p.name.as_ref().unwrap_or(&p.profile.name).clone());
+                        rows.push(Row { workspace: Id(name.clone()), target: Target::Pane(tab.key, id), title,
+                            active: focused, activity, needs_input, color: None, pinned: false });
+                    }
+                    for parent in workspace.into_iter().chain(heading) {
+                        rows[parent].needs_input |= needs_input;
+                        rows[parent].activity |= activity;
+                    }
+                    false
+                });
             }
         }
         rows
@@ -76,9 +99,8 @@ impl App {
         let rect = self.chrome.workspaces;
         if rect.w <= 0.0 || !rect.contains(x, y) { return false; }
         let geo = self.sidebar_geometry_at(rect);
-        let rows = self.workspace_rows();
-        let scroll = self.workspace_panel.unwrap_or(0).min(rows.len().saturating_sub(geo.visible()));
-        let Some(row) = geo.hit_row(x, y, scroll as f32).and_then(|i| rows.into_iter().nth(i)) else { return true };
+        let scroll = self.workspace_panel.unwrap_or(0).min(self.workspace_row_count().saturating_sub(geo.visible()));
+        let Some(row) = geo.hit_row(x, y, scroll as f32).and_then(|i| self.workspace_rows(i..i + 1).pop()) else { return true };
         self.blur_sidebar();
         if button == MouseButton::Right {
             let pinned = self.workspace_info_mut(&row.workspace).is_some_and(|info| info.pinned);
@@ -98,7 +120,7 @@ impl App {
         let rect = self.chrome.workspaces;
         if rect.w <= 0.0 || !rect.contains(x, y) { return false; }
         let geo = self.sidebar_geometry_at(rect);
-        let max = self.workspace_rows().len().saturating_sub(geo.visible());
+        let max = self.workspace_row_count().saturating_sub(geo.visible());
         let delta = pixels.map_or(dy * 3.0, |px| px / geo.row_height);
         self.workspace_panel = Some(self.workspace_panel.unwrap_or(0).min(max).saturating_add_signed((-delta).round() as isize).min(max));
         self.dirty = true;

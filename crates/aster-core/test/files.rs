@@ -660,3 +660,96 @@ fn listing_cancels_delete_on_directory_change() {
     key(&mut a, Key::Enter);
     assert!(!requests(&mut a).iter().any(|r| matches!(r, FileRequest::Remove { .. })));
 }
+
+#[test]
+fn filter_keys_follow_unicode_sort_selection_and_replacement() {
+    let (mut a, pane) = ssh_app();
+    a.run(Action::OpenFiles);
+    let id = a.files_page().unwrap().pending.unwrap();
+    let entries = vec![entry("ЁЖ", false, 1), entry("Ёжик", true, 0), entry("ёж", false, 2), entry("Other", false, 0)];
+    a.files_reply(pane, FileReply::Listing { id, path: "/dir".into(), entries });
+    let page = a.files.as_mut().unwrap();
+    let storage = page.shown.as_ptr();
+    for query in ["ёЖ", "ёжик", "ёж", "", "ЁЖ"] {
+        page.query = query.into();
+        page.refilter();
+        assert_eq!(page.shown.as_ptr(), storage);
+        assert_eq!(page.rows(), match query { "ёжик" => 1, "" => 5, _ => 3 });
+    }
+    page.selected = 1;
+    let selected = page.entry(1).unwrap().name.clone();
+    for column in [SortColumn::Size, SortColumn::Size, SortColumn::Name, SortColumn::Name] {
+        page.sort_by(column);
+        assert_eq!(page.entry(page.selected).unwrap().name, selected);
+        assert!(page.entry(0).unwrap().dir);
+        assert!(page.entries.iter().zip(&page.names).all(|(entry, key)| entry.name.to_lowercase() == *key));
+    }
+    a.browse("/new".into());
+    listed(&mut a, pane, "/new");
+    a.files_text("ё");
+    assert_eq!(a.files_page().unwrap().rows(), 0);
+}
+
+#[test]
+fn closing_viewer_source_wakes_the_new_window_on_disconnect() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (mut owner, source) = ssh_app();
+    owner.run(Action::OpenFiles);
+    listed(&mut owner, source, "/");
+    owner.files.as_mut().unwrap().select_row(1, Mods::NONE);
+    owner.view_selected_in_split();
+    let target = owner.focused_pane().unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let calls = wakes.clone();
+    let mut viewer = App::new(Config::default(), vec![], true, None, Arc::new(move || { calls.fetch_add(1, Ordering::SeqCst); }));
+    assert!(owner.move_live_pane(target, &mut viewer));
+    wakes.store(0, Ordering::SeqCst);
+    owner.close_pane(source);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    viewer.woken();
+    assert!(viewer.file_viewers.contains_key(&target));
+}
+
+#[test]
+fn split_view_reply_follows_moved_target_and_source() {
+    use crate::file_viewer::Document;
+    for move_source in [false, true] {
+        let (mut owner, source) = ssh_app();
+        owner.run(Action::OpenFiles);
+        listed(&mut owner, source, "/");
+        owner.files.as_mut().unwrap().select_row(1, Mods::NONE);
+        owner.view_selected_in_split();
+        let target = owner.focused_pane().unwrap();
+        assert_ne!(source, target);
+        let mut other = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+        assert!(owner.move_live_pane(if move_source { source } else { target }, &mut other));
+        let (connection, viewer) = if move_source { (&mut other, &mut owner) } else { (&mut owner, &mut other) };
+        let document = Arc::new(Document::from_text("ready".into(), false));
+        let reply = |path: &str| FileReply::Viewed { remote: path.into(), target: Some(target), result: Ok(document.clone()) };
+        connection.files_reply(source, reply("/old"));
+        viewer.woken();
+        assert!(!viewer.file_viewers.contains_key(&target));
+        connection.files_reply(source, reply("/notes.txt"));
+        viewer.woken();
+        assert!(Arc::ptr_eq(&viewer.file_viewers[&target].document, &document));
+        assert!(viewer.saved_files.contains_key(&target));
+        viewer.close_pane(target);
+        connection.files_reply(source, reply("/notes.txt"));
+        assert!(!connection.file_viewers.contains_key(&target));
+    }
+}
+
+#[test]
+fn moving_waiting_viewer_finishes_or_cancels() {
+    let (mut a, source) = ssh_app();
+    let saved = crate::file_viewer::SavedFile::Remote { profile: a.panes[&source].source_profile.id.clone(), host: "box".into(), path: "/notes.txt".into(), transient: None };
+    let target = a.restore_file_view(&saved);
+    a.tabs[0].root.split(source, crate::panes::Side::Right, target);
+    a.bind_restored_file_connections();
+    assert!(a.waiting_file_views.contains_key(&target));
+    let mut b = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+    assert!(a.move_live_pane(target, &mut b));
+    assert!(b.file_viewers.contains_key(&target));
+    a.set_ssh_forwards(source, vec![]);
+    assert!(requests(&mut a).is_empty());
+}

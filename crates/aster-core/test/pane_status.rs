@@ -34,24 +34,24 @@ fn explicit_program_state_suppresses_question_and_clears_on_focus_or_exit() {
     terminal.lock().feed(b"Continue?\x1b]777;aster-status;working\x07");
     app.woken();
     app.update_pane_status(Instant::now() + Duration::from_secs(5));
-    assert!(!app.tab_needs_input(0));
-    assert_eq!(app.tab_program_state(0), Some(ProgramState::Working));
+    assert!(!app.tab_frame(0).needs_input);
+    assert_eq!(app.tab_frame(0).state, Some(ProgramState::Working));
     terminal.lock().feed(b"\x1b]777;aster-status;waiting;Review\x07");
     app.woken();
-    assert!(app.tab_needs_input(0));
+    assert!(app.tab_frame(0).needs_input);
     assert!(app.take_effects().iter().any(|e| matches!(e, Effect::Notify(n) if n.body == "Review")));
     terminal.lock().feed(b"\x1b]777;aster-status;done\x07");
     app.woken();
-    assert_eq!(app.tab_program_state(0), Some(ProgramState::Done));
-    assert!(!app.tab_needs_input(0));
+    assert_eq!(app.tab_frame(0).state, Some(ProgramState::Done));
+    assert!(!app.tab_frame(0).needs_input);
     app.active = 0;
     app.update_pane_status(Instant::now());
-    assert!(app.tab_program_state(0).is_none());
+    assert!(app.tab_frame(0).state.is_none());
     terminal.lock().feed(b"\x1b]777;aster-status;error\x07");
     app.woken();
-    assert_eq!(app.tab_program_state(0), Some(ProgramState::Error));
+    assert_eq!(app.tab_frame(0).state, Some(ProgramState::Error));
     app.exited(pane, Some(1));
-    assert!(app.tab_program_state(0).is_none());
+    assert!(app.tab_frame(0).state.is_none());
 }
 
 #[test]
@@ -64,4 +64,31 @@ fn active_tab_in_an_unfocused_window_does_not_need_input() {
     state.observe(now, &terminal, false, false);
     state.observe(now + Duration::from_secs(4), &terminal, false, false);
     assert!(!state.needs_input);
+}
+
+#[test]
+fn unchanged_non_prompt_is_cached_but_input_and_new_output_are_observed() {
+    let mut a = App::new(Default::default(), vec![crate::profile::Profile::new("local:a", "Shell", "shell", &[])], true, None, Arc::new(|| {}));
+    a.open_default_tab();
+    let id = a.focused_pane().unwrap();
+    a.panes.get_mut(&id).unwrap().pending = None;
+    let term = a.focused_terminal().unwrap();
+    term.lock().feed(b"ordinary");
+    a.woken();
+    assert!(a.panes[&id].status.non_prompt.is_some());
+    a.woken();
+    assert_eq!(a.panes[&id].status.prompt_reads, 1);
+    a.note_input(id, b"a");
+    a.woken();
+    assert_eq!(a.panes[&id].status.prompt_reads, 2);
+    term.lock().feed(b"\r\x1b[2KPassword: ");
+    a.woken();
+    assert!(a.password_prompt(id).is_some());
+    assert!(a.panes[&id].status.non_prompt.is_none());
+    a.config.terminal.sudo_passwords = false;
+    a.woken();
+    assert!(a.password_prompt(id).is_none());
+    a.config.terminal.sudo_passwords = true;
+    a.woken();
+    assert!(a.password_prompt(id).is_some());
 }

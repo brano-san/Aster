@@ -76,3 +76,18 @@ fn explicit_link_wins_over_detected_url_and_groups_separate_rows() {
     assert_eq!(cache.link(1, &terminal, false, 1, 3), Some(link));
     assert!(cache.link(1, &terminal, false, 1, 4).is_none());
 }
+
+#[test]
+fn hover_captures_only_the_current_chain_and_prefers_explicit_links() {
+    let source = Arc::new(FairMutex::new(Terminal::new(Size::new(200, 60), Default::default(), Arc::new(|_| {}))));
+    source.lock().feed(b"\x1b[60H\x1b]8;;https://target.test\x07label\x1b]8;;\x07 https://other.test");
+    let mut cache = LinkCache::default();
+    assert!(cache.link(1, &source, true, 59, 2).unwrap().explicit);
+    assert!(cache.line.text.is_empty());
+    assert_eq!(cache.link(1, &source, true, 59, 10).unwrap().target, "https://other.test");
+    assert_eq!(cache.line.text.len(), 200);
+    source.lock().resize(Size::new(12, 4));
+    source.lock().feed(b"\x1b[H\x1b[2Jhttps://a.example/x");
+    assert_eq!(cache.link(1, &source, false, 1, 0).unwrap().target, "https://a.example/x");
+    assert!(cache.link(1, &source, false, 4, 0).is_none());
+}

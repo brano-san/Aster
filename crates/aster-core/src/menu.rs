@@ -125,7 +125,8 @@ pub fn geometry(menu: &Menu, s: f32, bounds: (f32, f32)) -> MenuGeometry {
 }
 
 impl App {
-    pub fn menu_open(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn menu_open(&self) -> bool {
         self.menu.is_some()
     }
 

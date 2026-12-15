@@ -5,6 +5,10 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(crate) struct Status {
     pub nested: Option<crate::nested_shell::Offer>,
+    in_active_tab: bool,
+    pub(crate) non_prompt: Option<(u64, u64)>,
+    #[cfg(test)]
+    prompt_reads: usize,
     seq: u64,
     prompt: u64,
     due: Option<Instant>,
@@ -57,9 +61,20 @@ impl Status {
 
 impl App {
     pub(crate) fn update_pane_status(&mut self, now: Instant) {
+        self.poll_panes(now, false);
+    }
+
+    pub(crate) fn poll_panes(&mut self, now: Instant, scan_prompts: bool) {
         self.start_layout_commands(now);
         let focus = self.focused.then(|| self.focused_pane()).flatten();
-        let active = self.tabs.get(self.active).map(|t| &t.root);
+        let mut observations = Vec::new();
+        if scan_prompts && !self.config.terminal.sudo_passwords { self.prompts.clear(); }
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.root.any_pane(|id| {
+                if let Some(pane) = self.panes.get_mut(&id) { pane.status.in_active_tab = true; }
+                false
+            });
+        }
         for (&id, pane) in &mut self.panes {
             if Some(id) == focus && pane.notes.attention { pane.notes.attention = false; self.dirty = true; }
             if pane.profile.viewer || pane.exited.is_some() {
@@ -67,7 +82,25 @@ impl App {
                 continue;
             }
             let previous = (pane.status.needs_input, pane.status.state);
+            let background = !std::mem::take(&mut pane.status.in_active_tab);
             let mut terminal = pane.terminal.lock();
+            if scan_prompts {
+                let key = (pane.generation, terminal.seq());
+                if !self.config.terminal.sudo_passwords || pane.pending.is_some() {
+                    pane.status.non_prompt = None;
+                } else if pane.status.non_prompt != Some(key) {
+                    #[cfg(test)]
+                    { pane.status.prompt_reads += 1; }
+                    let previous = self.prompts.get(&id);
+                    let observation = crate::sudo::Observation::read(id, &terminal, previous);
+                    if observation.asking || previous.is_some() {
+                        pane.status.non_prompt = None;
+                        observations.push(observation);
+                    } else {
+                        pane.status.non_prompt = Some(key);
+                    }
+                }
+            }
             if let Some(offer) = &mut pane.status.nested {
                 if !offer.active(&terminal, &self.config.terminal, pane.generation) {
                     pane.status.nested = None;
@@ -79,19 +112,12 @@ impl App {
             self.dirty |= terminal.expire_progress(now);
             pane.status.progress_due = terminal.progress_deadline();
             if Some(id) == focus { terminal.acknowledge_done(); }
-            pane.status.observe(now, &terminal, Some(id) == focus, !active.is_some_and(|root| root.contains(id)));
+            pane.status.observe(now, &terminal, Some(id) == focus, background);
             self.dirty |= previous != (pane.status.needs_input, pane.status.state);
         }
+        self.apply_prompt_observations(observations);
     }
 
-    pub(crate) fn tab_needs_input(&self, index: usize) -> bool {
-        self.tabs.get(index).is_some_and(|t| t.root.any_pane(|id| self.panes.get(&id).is_some_and(|p| p.status.needs_input || p.status.state == Some(ProgramState::Waiting) || p.notes.attention)))
-    }
-
-    pub(crate) fn tab_program_state(&self, index: usize) -> Option<ProgramState> {
-        self.tabs.get(index)?.root.panes().into_iter().filter_map(|id| self.panes.get(&id)?.status.state)
-            .min_by_key(|s| match s { ProgramState::Waiting => 0, ProgramState::Error => 1, ProgramState::Working => 2, ProgramState::Done => 3 })
-    }
 
     pub(crate) fn pane_status_deadline(&self, now: Instant) -> Option<Instant> {
         let needs_input = self.panes.values().flat_map(|p| p.status.due.into_iter().chain(p.status.nested.as_ref().and_then(|o| o.due))).min();

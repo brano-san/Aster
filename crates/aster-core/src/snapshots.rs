@@ -121,10 +121,12 @@ impl App {
         self.queue_folder_action(crate::folder_saves::Action::Snapshot(snapshot, hidden));
     }
 
-    pub(crate) fn finish_snapshot(&mut self, snapshot: WindowSnapshot, hidden: Vec<Profile>) {
-        let mut config = self.config.clone();
-        config.profiles.extend(hidden);
+    pub(crate) fn finish_snapshot(&mut self, mut snapshot: WindowSnapshot, mut hidden: Vec<Profile>) {
         if self.config.read_only() { return self.warn_read_only_config(); }
+        let mut config = self.config.clone();
+        let tabs = snapshot.tabs.iter_mut().chain(snapshot.windows.iter_mut().flat_map(|w| &mut w.tabs));
+        crate::folder_saves::reserve_hidden_ids(&self.profiles, &mut hidden, tabs.map(|tab| &mut tab.layout));
+        config.profiles.extend(hidden);
         let name = snapshot.name.clone();
         let count = snapshot.tabs.len() + snapshot.windows.iter().map(|w| w.tabs.len()).sum::<usize>();
         if count == 0 || name.trim().is_empty() { return; }
@@ -171,17 +173,13 @@ impl App {
     }
 
     pub fn open_snapshot_tabs(&mut self, name: &str, tabs: Vec<SnapshotTab>) {
-        if tabs.is_empty() && self.tabs.is_empty() { self.open_default_tab(); }
         for tab in tabs {
-            let name = tab.title.clone().unwrap_or_else(|| name.to_owned());
-            let profile = Profile { id: "snapshot-tab".into(), name, layout: Some(tab.layout), ..Profile::default() };
-            self.insert_profile_tab(profile, None);
-            if let Some(title) = tab.title {
-                self.tabs[self.active].title = Some(title);
-            } else {
-                self.tabs[self.active].title = None;
+            let profile = Profile { id: "snapshot-tab".into(), name: tab.title.clone().unwrap_or_else(|| name.to_owned()), layout: Some(tab.layout), ..Profile::default() };
+            if let Some(inserted) = self.insert_tab_in_folder(profile, None, None) {
+                inserted.title = tab.title;
             }
         }
+        if self.tabs.is_empty() { self.open_default_tab(); }
         self.dirty = true;
     }
 

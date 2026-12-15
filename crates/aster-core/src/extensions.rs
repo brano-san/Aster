@@ -104,6 +104,13 @@ impl App {
             .any(|e| matches!(e.status, Status::NeedsPermission | Status::Revoked) && Grant::from(&e.manifest) == *grant)) {
             self.overlay = None;
         }
+        self.extension_versions.clear();
+        for entry in &snapshot.installed {
+            self.extension_versions.entry(entry.manifest.id.clone()).or_insert_with(|| entry.manifest.version.clone());
+        }
+        for page in self.settings.iter_mut().chain(self.settings_stash.iter_mut()) {
+            if matches!(page.extensions.focus, Some(crate::extensions_page::Target::Row(..))) { page.extensions.focus = None; }
+        }
         self.extensions = snapshot;
         self.refresh_extension_contributions();
         self.offer_extension_grant();

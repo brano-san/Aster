@@ -102,10 +102,10 @@ impl App {
         }
     }
 
-    pub(crate) fn command_history_picks(&self, pane: PaneId) -> Vec<Pick> {
-        let Some(terminal) = self.terminal(pane) else { return Vec::new() };
+    pub(crate) fn command_history_picks(&self, pane: PaneId) -> (u64, Vec<Pick>) {
+        let Some(terminal) = self.terminal(pane) else { return (0, Vec::new()) };
         let terminal = terminal.lock();
-        terminal.command_history().into_iter().map(|entry| {
+        let items = terminal.command_history().into_iter().map(|entry| {
             let number = entry.id.to_string();
             let label = if entry.command.trim().is_empty() {
                 tf("Command {number}", &[("number", &number)])
@@ -121,7 +121,8 @@ impl App {
                 [start.as_deref(), Some(elapsed.as_str()), timing.cwd.as_deref(), Some(&hint)].into_iter().flatten().collect::<Vec<_>>().join(" · ")
             } else { hint };
             Pick { label, hint, value: number, ..Pick::default() }
-        }).collect()
+        }).collect();
+        (terminal.seq(), items)
     }
 
     pub(crate) fn search_command_output(&mut self, pane: PaneId, value: &str) {

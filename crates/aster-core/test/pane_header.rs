@@ -1,6 +1,5 @@
 use super::*;
 use crate::config::Config;
-use crate::input::Event;
 use crate::keymap::Action;
 use crate::profile::Profile;
 use std::sync::Arc;
@@ -12,15 +11,7 @@ fn app() -> App {
     a
 }
 
-fn key(a: &mut App, key: Key, mods: Mods) {
-    a.on_event(Event::Key { key, mods, pressed: true });
-}
-
-fn typed(a: &mut App, text: &str) {
-    for c in text.chars() {
-        a.on_event(Event::Char(c));
-    }
-}
+use crate::support::{press as key, typed};
 
 #[test]
 fn pane_names_commit_inline_and_survive_a_session_round_trip() {

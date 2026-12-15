@@ -69,3 +69,14 @@ fn relative_paths_trim_long_nested_suffixes_in_one_pass() {
     assert_eq!(local(&line), ["src/file.rs(2,3)"]);
     assert!(TAIL_INPUT.get() <= line.len());
 }
+
+#[test]
+fn local_merge_preserves_absolute_priority_and_character_order() {
+    let line = "src/file.rs:4 (/work/one.rs:2) a.rs:1 /src/main.rs:8 界.rs:7";
+    let links = find_local_links(line);
+    assert_eq!(links.iter().map(|link| link.target.as_str()).collect::<Vec<_>>(),
+        ["src/file.rs:4", "/work/one.rs:2", "a.rs:1", "/src/main.rs:8", "界.rs:7"]);
+    assert!(links.windows(2).all(|pair| pair[0].end <= pair[1].start));
+    assert!(find_local_links("").is_empty());
+    assert_eq!(find_local_links("a.rs:1 b.rs:2").len(), 2);
+}

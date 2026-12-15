@@ -26,7 +26,7 @@ struct Source {
     buffer: SearchBuffer,
     title: String,
     command: Option<u64>,
-    next_line: Option<i32>,
+    next_line: Option<(u64, i64)>,
     rows: i32,
 }
 
@@ -88,7 +88,9 @@ enum SearchError {
 }
 
 impl Request {
-    pub fn run(mut self) -> Option<Reply> {
+    pub fn run(self) -> Option<Reply> { self.run_chunks(|_| {}) }
+
+    pub(crate) fn run_chunks(mut self, mut after_chunk: impl FnMut(PaneId)) -> Option<Reply> {
         let mut regex = match aster_vt::search::compile(&self.query, self.options) {
             Ok(regex) => regex,
             Err(_) => return Some(Reply { id: self.id, hits: Err(SearchError::Regex) }),
@@ -100,7 +102,7 @@ impl Request {
                 return None;
             }
             source.buffer.prepare();
-            let terminal = match &source.buffer {
+            let mut terminal = match &source.buffer {
                 SearchBuffer::Live(terminal) | SearchBuffer::Replay(terminal) => terminal.lock(),
                 SearchBuffer::Saved { .. } => unreachable!(),
             };
@@ -114,7 +116,19 @@ impl Request {
             };
             let bottom = scope.map_or(terminal.size().rows as i32 - 1, |(_, end)| end.line.0 - i32::from(end.column.0 == 0));
             let oldest = scope.map_or(-(terminal.history() as i32), |(start, _)| start.line.0);
-            let newest = source.next_line.unwrap_or(bottom).min(bottom);
+            let (epoch, offset) = terminal.history_coordinates();
+            let newest = match source.next_line {
+                None => bottom,
+                Some((previous, _)) if previous != epoch => {
+                    drop(terminal);
+                    hits.retain(|hit: &Hit| hit.pane != source.pane);
+                    continue;
+                }
+                Some((_, absolute)) => {
+                    let Ok(line) = i32::try_from(absolute.saturating_sub(offset)) else { continue };
+                    line.min(bottom)
+                }
+            };
             let chunk = (8192 / terminal.size().cols.max(1)).clamp(1, 128) as i32;
             let allowance = remaining.min(MAX_ROWS_PER_PANE - source.rows);
             if newest < oldest || allowance == 0 {
@@ -128,22 +142,23 @@ impl Request {
                 Some(scope) => terminal.filtered_command_matches(&mut regex, first..=newest, limit, scope, self.filter),
                 None => terminal.buffer_matches(&mut regex, first, newest, limit, None),
             };
+            let cancelled = || self.cancelled.load(Ordering::Relaxed);
             if let Some(patterns) = &self.patterns {
-                for hit in &mut found {
-                    let start = scope.filter(|(a, _)| a.line.0 == hit.line).map_or(0, |(a, _)| a.column.0);
-                    let end = scope.filter(|(_, b)| b.line.0 == hit.line).map_or(hit.columns, |(_, b)| b.column.0);
-                    patterns.mask_search_preview(&terminal, hit, start, end);
-                }
+                let batch = crate::search_previews::capture(&terminal, &found, cancelled)?;
+                drop(terminal);
+                crate::search_previews::apply(batch, patterns, &mut found, scope, cancelled)?;
+            } else {
+                drop(terminal);
             }
-            drop(terminal);
             hits.extend(found.into_iter().rev().map(|found| Hit { pane: source.pane, title: source.title.clone(), command: source.command, found }));
+            after_chunk(source.pane);
             remaining -= newest - first + 1;
             source.rows += newest - first + 1;
             if remaining == 0 || hits.len() == MAX_RESULTS {
                 break;
             }
             if first > oldest && source.rows < MAX_ROWS_PER_PANE {
-                source.next_line = Some(first - 1);
+                source.next_line = Some((epoch, offset + i64::from(first) - 1));
                 if matches!(&source.buffer, SearchBuffer::Replay(_)) {
                     self.sources.push_front(source);
                 } else {

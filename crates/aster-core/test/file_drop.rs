@@ -3,27 +3,10 @@ use crate::config::Config;
 use crate::input::Event;
 use crate::keymap::Action as KeyAction;
 use crate::profile::Profile;
-use aster_gfx::text::{FontMetrics, FontStyle, Gfx, GlyphBitmap, GlyphKey, ShapedGlyph, ShapedText, TextBackend};
+use aster_gfx::text::Gfx;
 use std::sync::Arc;
 
-struct Mono;
-
-impl TextBackend for Mono {
-    fn shape(&mut self, text: &str, _: FontStyle, out: &mut ShapedText) {
-        out.glyphs.clear();
-        for (i, (b, c)) in text.char_indices().enumerate() {
-            out.glyphs.push(ShapedGlyph { font: 0, id: c as u16, x: i as f32 * 8.0, y: 0.0, cluster: b as u32, cluster_x: i as f32 * 8.0 });
-        }
-        out.width = out.glyphs.len() as f32 * 8.0;
-    }
-    fn rasterize(&mut self, _: GlyphKey, out: &mut GlyphBitmap) -> bool {
-        *out = GlyphBitmap { left: 0, top: 10, width: 6, height: 10, data: vec![255; 60], color: false };
-        true
-    }
-    fn metrics(&mut self, _: FontStyle) -> FontMetrics {
-        FontMetrics { ascent: 12.0, descent: 4.0 }
-    }
-}
+use crate::support::Mono;
 
 fn split() -> (App, Gfx<Mono>, PaneId, PaneId) {
     let mut a = App::new(Config::default(), vec![Profile::new("local:a", "a", "shell.exe", &[])], true, None, Arc::new(|| {}));

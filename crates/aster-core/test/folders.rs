@@ -193,3 +193,71 @@ fn deferred_copy_checks_the_source_lifetime_and_latest_report() {
         assert_eq!(std::thread::spawn(read).join().unwrap().as_deref(), (!close).then_some("/new"));
     }
 }
+
+#[test]
+fn queued_snapshot_and_layout_saves_keep_hidden_ids_unique() {
+    use crate::session::ProfileLayout;
+    let (mut a, id, rx) = app();
+    a.panes.get_mut(&id).unwrap().source_profile.id = "temporary".into();
+    a.run(Action::SplitRight);
+    for name in ["first", "second"] {
+        a.panes.get_mut(&id).unwrap().source_profile.name = name.into();
+        a.save_snapshot("both");
+        a.save_as_profile(true);
+    }
+    assert!(a.config.snapshots.is_empty());
+    assert!(a.config.profiles.is_empty());
+    answer(rx.try_recv().unwrap(), "resolved");
+    a.woken();
+    let config = Config::parse(&a.config.to_text()).unwrap();
+    let ids: std::collections::HashSet<_> = config.profiles.iter().map(|p| &p.id).collect();
+    assert_eq!(ids.len(), config.profiles.len());
+    let saved_name = |layout: &ProfileLayout| {
+        let ProfileLayout::Split { a, .. } = layout else { panic!() };
+        let ProfileLayout::Pane { profile, .. } = &**a else { panic!() };
+        config.profiles.iter().find(|p| p.hidden && p.id == *profile).unwrap().name.clone()
+    };
+    assert_eq!(saved_name(&config.snapshots[0].tabs[0].layout), "second");
+    let layouts: Vec<_> = config.profiles.iter().filter_map(|p| p.layout.as_ref()).map(saved_name).collect();
+    assert_eq!(layouts, ["first", "second"]);
+}
+
+#[test]
+fn output_probes_coalesce_but_commands_copy_and_pid_changes_are_immediate() {
+    let (mut a, id, rx) = app();
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    a.config.appearance.pane_titles = true;
+    let mut count = 0;
+    for tick in 0..3000 {
+        a.panes[&id].terminal.lock().feed(b"x");
+        a.observe_folder_at(id, start + Duration::from_millis(10 * tick));
+        for work in rx.try_iter() {
+            count += 1;
+            work.run(|_| Some("home".into()));
+        }
+        a.poll_folders();
+    }
+    assert_eq!(count, 60);
+    let next = start + Duration::from_secs(30);
+    assert_eq!(a.panes[&id].folder.due, Some(next));
+    a.poll_folder_timers(next);
+    rx.try_recv().unwrap().run(|_| Some("last".into()));
+    a.poll_folders();
+    assert_eq!(a.pane_cwd(id).as_deref(), Some("last"));
+    a.poll_folder_timers(next);
+    assert!(rx.try_recv().is_err());
+    a.panes.get_mut(&id).unwrap().command_seq += 1;
+    a.observe_folder_at(id, next);
+    rx.try_recv().unwrap().run(|_| None);
+    a.run(Action::CopyCurrentPath);
+    rx.try_recv().unwrap().run(|_| Some("copied".into()));
+    a.poll_folders();
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(s) if s == "copied")));
+    a.panes[&id].terminal.lock().feed(b"x");
+    a.observe_folder_at(id, next);
+    a.set_pane_pid(id, 43);
+    assert_eq!(a.panes[&id].folder.due, None);
+    a.observe_folder_at(id, next);
+    rx.try_recv().unwrap().run(|pid| { assert_eq!(pid, 43); None });
+}

@@ -1,0 +1,63 @@
+use aster_vt::{Flags, Palette, Rgb, Terminal};
+
+pub(crate) struct Ink {
+    pub line: usize,
+    pub col: usize,
+    pub c: char,
+    pub flags: Flags,
+    pub selected: bool,
+    pub two: bool,
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub underline: Option<Rgb>,
+    pub marks_end: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct Cells {
+    pub ink: Vec<Ink>,
+    pub marks: Vec<char>,
+}
+
+impl Cells {
+    pub fn clear(&mut self) {
+        self.ink.clear();
+        self.marks.clear();
+    }
+
+    pub fn capture(&mut self, terminal: &Terminal, line: usize, palette: &Palette, masked: bool, mut paint: impl FnMut(usize, usize, Rgb)) {
+        let overrides = terminal.colors();
+        let default = palette.background(overrides);
+        let mut run: Option<(usize, usize, Rgb)> = None;
+        terminal.visible_row(line, |v| {
+            let flags = v.cell.flags;
+            if flags.contains(Flags::WIDE_CHAR_SPACER) { return; }
+            let (fg, bg) = palette.cell(v.cell, overrides);
+            let wide = flags.contains(Flags::WIDE_CHAR);
+            let color = if v.selected { palette.selection } else { bg };
+            if color != default {
+                let width = if wide { 2 } else { 1 };
+                match &mut run {
+                    Some((_, end, background)) if *end == v.col && *background == color => *end += width,
+                    _ => {
+                        if let Some((start, end, background)) = run { paint(start, end - start, background); }
+                        run = Some((v.col, v.col + width, color));
+                    }
+                }
+            }
+            let c = v.cell.c;
+            let marks = v.cell.zerowidth();
+            let decorated = flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+            if !masked && !decorated && c == ' ' && marks.is_none() { return; }
+            if let Some(marks) = marks { self.marks.extend_from_slice(marks); }
+            let underline = if decorated { v.cell.underline_color().map(|color| palette.resolve(color, overrides)) } else { None };
+            let two = wide || aster_gfx::icon_fit::is_icon(c) && terminal.blank_cell(line, v.col + 1);
+            self.ink.push(Ink { line, col: v.col, c, flags, selected: v.selected, two, fg, bg, underline, marks_end: self.marks.len() });
+        });
+        if let Some((start, end, color)) = run { paint(start, end - start, color); }
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/pane_frame.rs"]
+mod tests;

@@ -58,3 +58,18 @@ fn shortcuts_used_by_programs_require_explicit_selection() {
     assert!(keys.iter().any(|key| key == "Ctrl-C"));
     assert!(!keys.iter().any(|key| key == "Ctrl-V"));
 }
+
+#[test]
+fn independent_imports_keep_duplicate_profiles_and_skip_used_suffixes() {
+    let mut preview = Preview::default();
+    for name in ["Build", "Build-2", "Build", "Build"] {
+        preview.add(Change::Profile(Box::new(Profile::new("", name, "shell", &[]))), "");
+    }
+    preview.toggle(2);
+    preview.toggle(2);
+    assert!(preview.entries.iter().all(|e| e.checked));
+    let mut app = App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}));
+    app.apply_terminal_import(&preview);
+    assert_eq!(app.config.profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["custom:build", "custom:build-2", "custom:build-3", "custom:build-4"]);
+}

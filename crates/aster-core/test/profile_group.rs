@@ -68,3 +68,39 @@ fn picker_and_sidebar_open_the_same_group() {
     a.menu_key(Key::Enter);
     assert_eq!(a.overlay.as_ref().unwrap().group_members.len(), 4);
 }
+
+#[test]
+fn moved_group_launch_reports_one_failure_to_its_original_batch() {
+    let mut source = app(2);
+    let mut dest = app(0);
+    source.request_profile_group("team");
+    let panes = source.background_launches.clone();
+    assert!(source.move_live_pane(panes[0], &mut dest));
+    source.set_pane_pid(panes[1], 42);
+    assert_eq!(source.group_launches.len(), 1);
+    dest.spawn_failed(panes[0], "error");
+    dest.group_result(panes[0], true);
+    source.woken();
+    assert!(source.group_launches.is_empty());
+    assert_eq!(source.tab_toast.as_ref().unwrap().text, "Failed to open profiles: Node 0");
+    source.tab_toast = None;
+    source.group_result(panes[0], false);
+    source.woken();
+    assert!(source.tab_toast.is_none());
+}
+
+#[test]
+fn moved_group_launch_survives_round_trip_and_finishes_on_close() {
+    let mut source = app(2);
+    let mut dest = app(0);
+    source.request_profile_group("team");
+    let panes = source.background_launches.clone();
+    assert!(source.move_live_pane(panes[0], &mut dest));
+    assert!(dest.move_live_pane(panes[0], &mut source));
+    source.set_pane_pid(panes[0], 42);
+    assert!(source.move_live_pane(panes[1], &mut dest));
+    dest.close_pane(panes[1]);
+    source.woken();
+    assert!(source.group_launches.is_empty());
+    assert!(source.tab_toast.is_none());
+}

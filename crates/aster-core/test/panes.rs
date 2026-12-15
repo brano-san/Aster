@@ -143,3 +143,26 @@ fn equalizing_uses_leaf_counts_across_axes_and_preserves_order() {
     node.equalize();
     assert_eq!(node, previous);
 }
+
+#[test]
+fn layout_reuses_paths_and_clears_stale_stack_and_split_geometry() {
+    let mut node = Node::Leaf(1);
+    node.split(1, Side::Right, 2);
+    node.split(2, Side::Top, 3);
+    let mut layout = node.layout(area(), 1.0);
+    let storage = (layout.panes.as_ptr(), layout.splitters.as_ptr(), layout.splitters[1].path.as_ptr());
+    let larger = Rect::new(4.0, 5.0, 345.0, 601.0);
+    node.layout_into(larger, 3.0, 1.5, &mut layout);
+    assert_eq!(storage, (layout.panes.as_ptr(), layout.splitters.as_ptr(), layout.splitters[1].path.as_ptr()));
+    assert_eq!(layout, node.layout_scaled(larger, 3.0, 1.5));
+    if let Node::Split { a, b, expanded, .. } = &mut node {
+        std::mem::swap(a, b);
+        *expanded = Some(2);
+    }
+    node.layout_into(area(), 1.0, 1.0, &mut layout);
+    assert_eq!(layout, node.layout(area(), 1.0));
+    assert!(layout.splitters.is_empty());
+    assert_eq!(layout.headers, [3, 1]);
+    Node::Leaf(2).layout_into(area(), 1.0, 1.0, &mut layout);
+    assert_eq!(layout, Node::Leaf(2).layout(area(), 1.0));
+}

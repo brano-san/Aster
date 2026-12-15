@@ -115,26 +115,9 @@ fn profile_can_keep_its_title_when_the_terminal_issues_osc_title_changes() {
     assert_eq!(a.panes[&pane].title, None);
 }
 use crate::config::Config;
-use aster_gfx::text::{FontMetrics, FontStyle, GlyphBitmap, GlyphKey, Gfx, ShapedGlyph, ShapedText, TextBackend};
+use aster_gfx::text::{FontMetrics, FontStyle, GlyphBitmap, GlyphKey, Gfx, ShapedText, TextBackend};
 
-struct Mono;
-
-impl TextBackend for Mono {
-    fn shape(&mut self, text: &str, _: FontStyle, out: &mut ShapedText) {
-        out.glyphs.clear();
-        for (i, (b, c)) in text.char_indices().enumerate() {
-            out.glyphs.push(ShapedGlyph { font: 0, id: c as u16, x: i as f32 * 8.0, y: 0.0, cluster: b as u32, cluster_x: i as f32 * 8.0 });
-        }
-        out.width = out.glyphs.len() as f32 * 8.0;
-    }
-    fn rasterize(&mut self, _: GlyphKey, out: &mut GlyphBitmap) -> bool {
-        *out = GlyphBitmap { left: 0, top: 10, width: 6, height: 10, data: vec![255; 60], color: false };
-        true
-    }
-    fn metrics(&mut self, _: FontStyle) -> FontMetrics {
-        FontMetrics { ascent: 12.0, descent: 4.0 }
-    }
-}
+use crate::support::Mono;
 
 fn profile(id: &str) -> Profile {
     Profile::new(id, id, "shell.exe", &[])
@@ -711,14 +694,14 @@ fn command_notification_polls_until_busy_then_idle_only_once() {
     a.poll_commands(a.tabs[0].command_watch.deadline().unwrap());
     let (request, _) = take_command_probe(&mut a);
     a.command_probe_finished(request, Some(false));
-    assert!(a.tab_activity(0));
+    assert!(a.tab_frame(0).activity);
     a.command_probe_finished(request, Some(false));
     a.poll_commands(Instant::now() + Duration::from_secs(5));
     let effects = a.take_effects();
     assert_eq!(effects.iter().filter(|e| matches!(e, Effect::Attention)).count(), 1);
     assert!(!effects.iter().any(|e| matches!(e, Effect::ProbeCommand { .. })));
     a.activate(0);
-    assert!(!a.tab_activity(0));
+    assert!(!a.tab_frame(0).activity);
 }
 
 #[test]
@@ -828,7 +811,7 @@ fn command_notification_discards_cancelled_and_closed_tab_replies() {
     let (second, _) = take_command_probe(&mut a);
     a.command_probe_finished(first, Some(true));
     a.command_probe_finished(second, Some(false));
-    assert!(!a.tab_activity(0));
+    assert!(!a.tab_frame(0).activity);
     a.poll_commands(a.tabs[0].command_watch.deadline().unwrap());
     let (request, _) = take_command_probe(&mut a);
     a.open_default_tab();
@@ -849,11 +832,11 @@ fn failed_command_probe_retries_without_clearing_the_busy_state() {
     a.poll_commands(a.tabs[0].command_watch.deadline().unwrap());
     let (request, _) = take_command_probe(&mut a);
     a.command_probe_finished(request, None);
-    assert!(!a.tab_activity(0));
+    assert!(!a.tab_frame(0).activity);
     a.poll_commands(a.tabs[0].command_watch.deadline().unwrap());
     let (request, _) = take_command_probe(&mut a);
     a.command_probe_finished(request, Some(false));
-    assert!(a.tab_activity(0));
+    assert!(a.tab_frame(0).activity);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Attention)));
 }
 
@@ -1062,9 +1045,7 @@ fn alt_letters_use_the_configured_meta_prefix() {
 
 const CTRL_SHIFT: Mods = Mods { ctrl: true, shift: true, alt: false, meta: false };
 
-fn key(a: &mut App, k: Key, mods: Mods) {
-    a.on_event(Event::Key { key: k, mods, pressed: true });
-}
+use crate::support::press as key;
 
 #[test]
 fn control_session_maps_windows_routes_input_and_releases_only_mapped_tabs_on_exit() {
@@ -1820,7 +1801,7 @@ fn wsl_profiles_receive_a_unix_directory_through_their_cd_argument() {
 
 fn hover_at(a: &mut App, g: &mut Gfx<Mono>, line: usize, col: usize) -> Option<crate::app::HoverLink> {
     a.frame(g, false);
-    let inner = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let inner = view::pane_inner_with(a.pane_terminal_rect(a.layout.panes[0].0, a.layout.panes[0].1), a.ui(), &a.config.terminal);
     let m = a.metrics.unwrap();
     a.on_event(Event::MouseMove { x: inner.x + (col as f32 + 0.5) * m.w, y: inner.y + (line as f32 + 0.5) * m.h });
     a.hover_link.clone()
@@ -1867,7 +1848,7 @@ fn clicking_a_relative_build_error_location_opens_it_in_the_file_editor() {
     a.panes[&pane].terminal.lock().feed(b"error at src/main.rs:12:5: oops");
     let link = hover_at(&mut a, &mut g, 0, 12).unwrap();
     assert_eq!(link.target, "src/main.rs:12:5");
-    let inner = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let inner = view::pane_inner_with(a.pane_terminal_rect(a.layout.panes[0].0, a.layout.panes[0].1), a.ui(), &a.config.terminal);
     let m = a.metrics.unwrap();
     let (x, y) = (inner.x + 12.5 * m.w, inner.y + 0.5 * m.h);
     a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
@@ -1898,7 +1879,7 @@ fn hovering_a_link_underlines_it_and_a_plain_click_opens_it() {
     let pane = spawns(&a.take_effects())[0].0;
     a.panes[&pane].terminal.lock().feed(b"see https://aster.dev/x ok");
     a.frame(&mut g, false);
-    let inner = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let inner = view::pane_inner_with(a.pane_terminal_rect(a.layout.panes[0].0, a.layout.panes[0].1), a.ui(), &a.config.terminal);
     let (x, y) = (inner.x + 8.0 * 6.5, inner.y + 8.0);
     a.on_event(Event::MouseMove { x, y });
     assert_eq!(a.hover_link.as_ref().map(|l| l.segments.clone()), Some(vec![(0, 4, 23)]));
@@ -1979,7 +1960,7 @@ fn links_use_the_configured_modifier_at_mouse_down() {
     for (setting, required, wrong) in [("ctrl", ctrl, shift), ("shift", shift, ctrl)] {
         a.set_config(Config::parse(&format!("[terminal]\nlink-modifier = '{setting}'")).unwrap());
         a.frame(&mut g, false);
-        let inner = view::pane_inner(a.layout.panes[0].1, 1.0);
+        let inner = view::pane_inner_with(a.pane_terminal_rect(a.layout.panes[0].0, a.layout.panes[0].1), a.ui(), &a.config.terminal);
         let (x, y) = (inner.x + 8.0 * 6.5, inner.y + 8.0);
         for (down, up, opens) in [(Mods::NONE, required, false), (wrong, wrong, false), (required, Mods::NONE, true)] {
             a.on_event(Event::Modifiers(down));
@@ -2210,7 +2191,7 @@ fn a_translucent_window_paints_each_background_once_over_a_clear_frame() {
 
 fn select_with(a: &mut App, mods: Mods, from: (usize, usize), to: (usize, usize), clicks: u8) {
     let m = a.metrics.unwrap();
-    let inner = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let inner = view::pane_inner_with(a.pane_terminal_rect(a.layout.panes[0].0, a.layout.panes[0].1), a.ui(), &a.config.terminal);
     let at = |(col, row): (usize, usize), part: f32| (inner.x + m.w * (col as f32 + part), inner.y + m.h * (row as f32 + 0.5));
     let (x, y) = at(from, 0.2);
     a.on_event(Event::Modifiers(mods));
@@ -2232,7 +2213,7 @@ fn terminal_uses_the_arrow_over_text_and_empty_space_without_disabling_selection
     a.frame(&mut g, false);
     a.focused_terminal().unwrap().lock().feed(b"abcdef");
     a.frame(&mut g, false);
-    let inner = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let inner = view::pane_inner_with(a.pane_terminal_rect(a.layout.panes[0].0, a.layout.panes[0].1), a.ui(), &a.config.terminal);
     let metrics = a.metrics.unwrap();
     for (x, y) in [(inner.x + 1.0, inner.y + metrics.h / 2.0), (inner.right() - 20.0, inner.bottom() - 20.0)] {
         a.on_event(Event::MouseMove { x, y });
@@ -2272,7 +2253,7 @@ fn selecting_below_the_pane_scrolls_and_moves_the_endpoint_on_timer_ticks() {
     a.take_effects();
 
     let rect = a.layout.panes[0].1;
-    let inner = view::pane_inner(rect, 1.0);
+    let inner = view::pane_inner_with(a.pane_terminal_rect(a.layout.panes[0].0, rect), a.ui(), &a.config.terminal);
     let m = a.metrics.unwrap();
     let x = inner.x + m.w * 6.75;
     let start_y = inner.y + m.h;
@@ -2427,10 +2408,10 @@ fn background_output_marks_the_tab_and_progress_reaches_the_taskbar() {
     a.open_default_tab();
     a.frame(&mut g, false);
     a.take_effects();
-    assert!(!a.tab_activity(0));
+    assert!(!a.tab_frame(0).activity);
     a.tabs[0].root.panes().iter().for_each(|p| a.panes[p].terminal.lock().feed(b"build done"));
-    assert!(a.tab_activity(0));
-    assert!(!a.tab_activity(1));
+    assert!(a.tab_frame(0).activity);
+    assert!(!a.tab_frame(1).activity);
     a.focused_terminal().unwrap().lock().feed(b"\x1b]9;4;1;30\x07");
     a.frame(&mut g, false);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Progress(Some(p)) if p.percent == 30)));
@@ -2438,7 +2419,7 @@ fn background_output_marks_the_tab_and_progress_reaches_the_taskbar() {
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Progress(_))), "unchanged progress is not sent again");
     a.activate(0);
     a.frame(&mut g, false);
-    assert!(!a.tab_activity(0));
+    assert!(!a.tab_frame(0).activity);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Progress(None))));
     assert_eq!(a.tab_progress(1).map(|p| p.state), Some(ProgressState::Normal));
 }
@@ -2615,7 +2596,7 @@ fn right_drag_selects_from_the_press_and_releases_only_for_its_button() {
     a.frame(&mut g, false);
     let pane = a.focused_pane().unwrap();
     a.panes[&pane].terminal.lock().feed(b"alpha beta gamma\x1b[?1000h");
-    let r = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let r = view::pane_inner_with(a.pane_terminal_rect(a.layout.panes[0].0, a.layout.panes[0].1), a.ui(), &a.config.terminal);
     let m = a.metrics.unwrap();
     let (x, y) = (r.x + 1.5 * m.w, r.y + 0.5 * m.h);
     a.on_down(x, y, MouseButton::Right, 1);
@@ -2887,7 +2868,7 @@ fn primary_selection_is_published_once_on_release_with_copy_on_select_off() {
     a.config.terminal.copy_on_select = false;
     a.set_primary_selection_enabled(true);
     a.focused_terminal().unwrap().lock().feed(b"hello world");
-    let r = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let r = view::pane_inner_with(a.pane_terminal_rect(a.layout.panes[0].0, a.layout.panes[0].1), a.ui(), &a.config.terminal);
     let m = a.metrics.unwrap();
     let y = r.y + 0.5 * m.h;
     a.on_event(Event::MouseDown { x: r.x + 0.2 * m.w, y, button: MouseButton::Left, clicks: 1 });
@@ -2911,7 +2892,7 @@ fn middle_paste_uses_primary_with_brackets_and_the_normal_warnings() {
     let (mut a, _, pane) = transfer_pane();
     a.set_primary_selection_enabled(true);
     a.panes.get_mut(&pane).unwrap().pending = None;
-    let r = view::pane_inner(a.layout.panes[0].1, 1.0);
+    let r = view::pane_inner_with(a.pane_terminal_rect(a.layout.panes[0].0, a.layout.panes[0].1), a.ui(), &a.config.terminal);
     let click = Event::MouseDown { x: r.x + 10.0, y: r.y + 10.0, button: MouseButton::Middle, clicks: 1 };
     a.config.terminal.paste_on_middle_click = false;
     a.on_event(click.clone());
@@ -3702,4 +3683,324 @@ fn localized_ssh_reconnect_label_has_space_inside_its_button() {
     let width = g.measure(crate::i18n::t("Reconnect"), style);
     crate::i18n::set_language("en");
     assert!(toolbar.buttons[0].w >= width + 10.0);
+}
+
+#[test]
+fn moving_image_viewer_releases_source_pixels() {
+    use crate::file_viewer::{Document, Source, Viewer};
+    let (mut source, mut a) = app();
+    let (mut dest, mut b) = app();
+    source.open_default_tab();
+    dest.open_default_tab();
+    let bitmap = aster_vt::bitmap::Bitmap { source_size: [128, 128], size: [128, 128], rgba: vec![255; 128 * 128 * 4] };
+    source.file_view_loaded(Source::Local("image.png".into()), Ok(Arc::new(Document::Image(bitmap))), None, None);
+    let id = source.focused_pane().unwrap();
+    let key = Viewer::image_key(id);
+    source.frame(&mut a, false);
+    assert!(a.has_image(key));
+    assert!(source.move_live_pane(id, &mut dest));
+    source.frame(&mut a, false);
+    dest.frame(&mut b, false);
+    assert!(!a.has_image(key));
+    assert!(b.has_image(key));
+    assert!(dest.move_live_pane(id, &mut source));
+    assert!(source.move_live_pane(id, &mut dest));
+    dest.frame(&mut b, false);
+    assert!(b.has_image(key));
+    dest.close_pane(id);
+    dest.frame(&mut b, false);
+    assert!(!b.has_image(key));
+}
+
+#[test]
+fn shortcut_steps_measure_only_changed_rows_and_match_full_layout() {
+    use crate::settings::{LIST_WORK, PAGES, SHORTCUTS};
+    let (mut a, mut gfx) = app();
+    a.set_detected_profiles((0..1000).map(|k| profile(&format!("local:{k}"))).collect());
+    a.run(Action::Settings);
+    a.show_settings_page(PAGES.iter().position(|&s| s == SHORTCUTS).unwrap());
+    let page = a.settings.as_mut().unwrap();
+    let first = page.shown.iter().position(|&i| page.shortcut(i).is_some()).unwrap();
+    page.selected = first;
+    a.frame(&mut gfx, false);
+    for n in 1..=100 {
+        a.settings.as_mut().unwrap().selected = first + n;
+        LIST_WORK.with(|work| work.take());
+        a.frame(&mut gfx, false);
+        assert_eq!(LIST_WORK.with(|work| work.take()), (0, 2));
+    }
+    for key in [Key::Enter, Key::Escape] {
+        a.on_event(Event::Key { key, mods: Mods::NONE, pressed: true });
+        LIST_WORK.with(|work| work.take());
+        a.frame(&mut gfx, false);
+        assert_eq!(LIST_WORK.with(|work| work.take()), (0, 1));
+        let current = a.settings.as_ref().unwrap();
+        let layouts = current.shortcut_rows.clone();
+        let rows = crate::settings::geometry(a.chrome.content, 1.0, current).rows;
+        a.settings.as_mut().unwrap().invalidate_measurements();
+        a.frame(&mut gfx, false);
+        let rebuilt = a.settings.as_ref().unwrap();
+        assert_eq!(rebuilt.shortcut_rows, layouts);
+        assert_eq!(crate::settings::geometry(a.chrome.content, 1.0, rebuilt).rows, rows);
+    }
+}
+
+#[test]
+fn hidden_cursor_skips_timer_ticks_and_resumes_with_a_visible_phase() {
+    use crate::config::CursorBlinkStyle;
+    for style in [CursorBlinkStyle::Step, CursorBlinkStyle::Smooth] {
+        let (mut a, mut gfx) = app();
+        a.config.appearance.animations = crate::config::Animations::On;
+        a.config.terminal.cursor_blink = true;
+        a.config.terminal.cursor_blink_style = style;
+        a.open_default_tab();
+        a.on_event(Event::Focus(true));
+        let term = a.focused_terminal().unwrap();
+        term.lock().feed(b"\x1b[?25l");
+        let start = Instant::now();
+        a.frame_at(&mut gfx, false, start);
+        let mut ticks = 0;
+        for i in 1..=113 {
+            let previous = a.blink.deadline();
+            a.on_timer_at(start + i * crate::cursor_motion::BLINK);
+            ticks += usize::from(a.blink.deadline() != previous);
+        }
+        assert_eq!(ticks, 0);
+        term.lock().feed(b"\x1b[?25h");
+        let later = start + Duration::from_secs(61);
+        a.frame_at(&mut gfx, false, later);
+        assert!(a.blinking());
+        assert_eq!(a.cursor_blink(later), (1.0, false));
+        assert_eq!(a.blink.deadline(), later + crate::cursor_motion::BLINK);
+        a.on_timer_at(a.blink.deadline());
+        assert_eq!(a.blink.deadline(), later + 2 * crate::cursor_motion::BLINK);
+        a.on_event(Event::Focus(false));
+        a.frame_at(&mut gfx, false, later + Duration::from_secs(1));
+        assert!(!a.blinking());
+        a.on_event(Event::Focus(true));
+        a.frame_at(&mut gfx, false, later + Duration::from_secs(2));
+        assert!(a.blinking());
+        a.file_view_loaded(crate::file_viewer::Source::Local("readme".into()), Ok(Arc::new(crate::file_viewer::Document::from_text("word".into(), false))), None, None);
+        a.frame_at(&mut gfx, false, later + Duration::from_secs(3));
+        assert!(!a.blinking());
+    }
+}
+
+#[test]
+fn tab_indicators_read_each_live_pane_once_per_frame() {
+    let (mut a, _) = app();
+    for _ in 0..32 { a.open_default_tab(); }
+    crate::tab_frame::LOCKS.set(0);
+    for _ in 0..120 {
+        let active = a.tab_frame(a.active);
+        for i in 0..32 {
+            let frame = if i == a.active { active } else { a.tab_frame(i) };
+            assert!(!frame.activity);
+            assert!(frame.progress.is_none());
+        }
+    }
+    assert_eq!(crate::tab_frame::LOCKS.get(), 32 * 120);
+    a.run(Action::SplitRight);
+    let focus = a.focused_pane().unwrap();
+    let other = a.tabs[a.active].root.panes().into_iter().find(|&p| p != focus).unwrap();
+    a.terminal(other).unwrap().lock().feed(b"\x1b]9;4;1;20\x07");
+    assert_eq!(a.tab_frame(a.active).progress.unwrap().percent, 20);
+    a.terminal(focus).unwrap().lock().feed(b"\x1b]9;4;1;50\x07");
+    assert_eq!(a.tab_frame(a.active).progress.unwrap().percent, 50);
+}
+
+#[test]
+fn scrolling_reuses_row_storage_and_redraws_the_new_contents() {
+    let (mut a, mut gfx) = app();
+    a.config.appearance.animations = crate::config::Animations::Off;
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let id = a.focused_pane().unwrap();
+    let term = a.focused_terminal().unwrap();
+    term.lock().feed("left right\r\n".repeat(90).as_bytes());
+    a.frame(&mut gfx, false);
+    let allocation = a.panes[&id].row_cache.rows[0].text.as_ptr();
+    for scroll in [aster_vt::Scroll::Delta(1), aster_vt::Scroll::Top, aster_vt::Scroll::Bottom] {
+        term.lock().scroll(scroll);
+        a.frame(&mut gfx, false);
+        assert_eq!(a.panes[&id].row_cache.rows[0].text.as_ptr(), allocation);
+    }
+    term.lock().feed(b"\x1b[?1049h\x1b[2J\x1b[H!");
+    a.frame(&mut gfx, false);
+    assert_eq!(a.panes[&id].row_cache.rows[0].text.len(), 1);
+    a.set_viewport(260, 200, 1.0);
+    a.frame(&mut gfx, false);
+    assert_eq!(a.panes[&id].row_cache.rows.len(), term.lock().size().rows);
+}
+
+#[test]
+fn solid_backgrounds_merge_wide_cells_but_keep_gaps_and_selection() {
+    let (mut a, mut gfx) = app();
+    a.config.appearance.animations = crate::config::Animations::Off;
+    a.set_viewport(1000, 700, 1.25);
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let id = a.focused_pane().unwrap();
+    let term = a.focused_terminal().unwrap();
+    term.lock().feed("\x1b[44mA界B\x1b[49m \x1b[44mC\x1b[41mD\x1b[0m\r\n\x1b[44mX".as_bytes());
+    a.frame(&mut gfx, false);
+    let rows = &a.panes[&id].row_cache.rows;
+    let first = &rows[0].background;
+    let unit = rows[1].background[0].rect[2];
+    assert_eq!(first.len(), 3);
+    assert_eq!(first[0].rect[2], 4.0 * unit);
+    assert_eq!(first[1].rect[0] - first[0].rect[0], 5.0 * unit);
+    assert_eq!(first[0].color, first[1].color);
+    assert_ne!(first[1].color, first[2].color);
+    assert_eq!(std::mem::size_of_val(&first[0]), 64);
+    term.lock().select_all();
+    a.frame(&mut gfx, false);
+    assert_eq!(a.panes[&id].row_cache.rows[0].background.len(), 1);
+}
+
+#[test]
+fn opening_tab_during_preview_keeps_saved_scheme() {
+    let (mut a, mut gfx) = app();
+    let before = a.theme.background;
+    let saved = a.config.to_text();
+    a.run(Action::SelectColorScheme);
+    for c in "dracula".chars() { a.on_event(Event::Char(c)); }
+    assert_ne!(a.theme.background, before);
+    assert_eq!(a.config.to_text(), saved);
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    assert_eq!(a.theme.background, before);
+    assert_eq!(a.config.to_text(), saved);
+    a.run(Action::SelectColorScheme);
+    for c in "dracula".chars() { a.on_event(Event::Char(c)); }
+    a.set_config(Config::default());
+    assert_eq!(a.theme.background, before);
+    assert_eq!(a.config.to_text(), saved);
+}
+
+#[test]
+fn preview_cancel_after_system_theme_change_keeps_both_defaults() {
+    let (mut a, _) = app();
+    a.config.appearance.color_scheme_mode = SchemeMode::Auto;
+    let saved = a.config.to_text();
+    a.run(Action::SelectColorScheme);
+    for c in "dracula".chars() { a.on_event(Event::Char(c)); }
+    a.on_event(Event::ThemeChanged { dark: false });
+    key(&mut a, Key::Escape, Mods::NONE);
+    assert_eq!(a.config.to_text(), saved);
+    assert_eq!(a.current_scheme(), a.config.appearance.light_color_scheme);
+}
+
+#[test]
+fn windows_share_builtins_but_keep_their_own_scheme_choices() {
+    let (a, _) = app();
+    let (mut b, _) = app();
+    assert!(std::ptr::eq(a.schemes, b.schemes));
+    assert_eq!(a.schemes, aster_vt::schemes::builtin());
+    let original = a.current_scheme().to_owned();
+    let selected = a.schemes.iter().find(|scheme| scheme.name != original).unwrap();
+    b.apply_scheme(selected.name.clone());
+    assert_eq!(a.current_scheme(), original);
+    assert_eq!(b.current_scheme(), selected.name);
+    assert_eq!(b.scheme_names(), b.available_schemes().map(|(scheme, _, _)| scheme.name).collect::<Vec<_>>());
+}
+
+#[test]
+fn overview_pointer_motion_preserves_pending_redraw_without_scheduling_frames() {
+    let (mut a, mut gfx) = app();
+    a.config.appearance.animations = crate::config::Animations::Off;
+    a.set_viewport(1000, 700, 1.0);
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    a.run(Action::Overview);
+    a.frame(&mut gfx, false);
+    assert!(a.overview.is_some());
+    for x in 0..1000 {
+        a.on_event(Event::MouseMove { x: x as f32, y: 120.0 });
+        assert!(!a.needs_redraw());
+    }
+    assert_eq!(a.mouse, (999.0, 120.0));
+    a.dirty = true;
+    a.on_event(Event::MouseMove { x: 42.0, y: 72.0 });
+    assert!(a.needs_redraw());
+}
+
+#[test]
+fn terminal_rasterization_does_not_hold_the_reader_lock() {
+    struct Probe {
+        terminal: Shared,
+        calls: usize,
+        locked: usize,
+    }
+    impl TextBackend for Probe {
+        fn shape(&mut self, text: &str, style: FontStyle, out: &mut ShapedText) { Mono.shape(text, style, out); }
+        fn metrics(&mut self, style: FontStyle) -> FontMetrics { Mono.metrics(style) }
+        fn rasterize(&mut self, key: GlyphKey, out: &mut GlyphBitmap) -> bool {
+            if (0x4e00..0x4f00).contains(&key.id) {
+                self.calls += 1;
+                self.locked += usize::from(self.terminal.try_lock_unfair().is_none());
+            }
+            Mono.rasterize(key, out)
+        }
+    }
+    let (mut a, _) = app();
+    a.open_default_tab();
+    let terminal = a.focused_terminal().unwrap();
+    let mut gfx = Gfx::new(Probe { terminal: terminal.clone(), calls: 0, locked: 0 }, 1024);
+    a.frame(&mut gfx, false);
+    let text = (0x4e00..0x4f00).filter_map(char::from_u32).collect::<String>();
+    terminal.lock().feed(text.as_bytes());
+    a.frame(&mut gfx, false);
+    assert_eq!(gfx.text.calls, 256);
+    assert_eq!(gfx.text.locked, 0);
+}
+
+#[test]
+fn inner_bounds_clamp_and_hit_the_first_cell_at_fractional_scale() {
+    let (mut a, mut g) = app();
+    let narrow = view::pane_inner_with(Rect::new(8.0, 0.0, 4.0, 40.0), 1.5, &a.config.terminal);
+    assert_eq!((narrow.x, narrow.w), (12.0, 0.0));
+    a.config.terminal.padding_left = 2.0;
+    a.config.terminal.padding_right = 13.0;
+    a.set_viewport(1100, 700, 1.5);
+    a.open_default_tab();
+    a.frame(&mut g, false);
+    let (pane, rect) = a.layout.panes[0];
+    let area = a.pane_terminal_rect(pane, rect);
+    let inner = view::pane_inner_with(area, a.ui(), &a.config.terminal);
+    assert_eq!((inner.x, inner.right()), (area.x + 3.0, area.right() - 20.0));
+    let m = a.metrics.unwrap();
+    assert_eq!(a.cell_at(pane, rect, inner.x + m.w * 0.75, inner.y + 1.0), (0, 0, aster_vt::Side::Right));
+    assert_eq!(a.cell_at(pane, rect, inner.x + m.w * 1.25, inner.y + 1.0), (0, 1, aster_vt::Side::Left));
+}
+
+thread_local! {
+    pub(super) static TIMER_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn frame_plans_timer_once_on_offer_and_early_exit() {
+    let (mut a, mut gfx) = app();
+    a.set_system_animations(false);
+    a.open_default_tab();
+    a.submit_workspace_name(false, "Tools");
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let pane = a.focused_pane().unwrap();
+    let now = a.clock();
+    a.workspace_root_resolved(pane, "/projects/frame-timer", "/projects/frame-timer");
+    a.timer_due = None;
+    a.announcer.due = Some(now + Duration::from_millis(1));
+    TIMER_PASSES.set(0);
+    a.frame_at(&mut gfx, false, now);
+    let normal = TIMER_PASSES.get();
+    assert_eq!(a.workspace_offers[0].until, Some(now + Duration::from_secs(12)));
+    assert!(a.timer_due.is_some_and(|due| due <= now + Duration::from_millis(1)));
+    a.prompt_config_unlock();
+    a.timer_due = Some(now);
+    TIMER_PASSES.set(0);
+    a.frame_at(&mut gfx, false, now);
+    let early = TIMER_PASSES.get();
+    assert_eq!(a.timer_due, Some(now));
+    assert_eq!((normal, early), (1, 1));
 }

@@ -176,3 +176,94 @@ fn cold_screen_never_exposes_the_middle_of_a_private_key() {
     }
     assert!(!screen.pending);
 }
+
+#[test]
+fn masked_search_visits_prefix_once_and_reuses_wrapped_lines() {
+    let mask = Patterns::compile(&[]).0;
+    for command in [false, true] {
+        let mut vt = Terminal::new(Size::new(80, 102), Options { scrollback: 26_000, ..Default::default() }, Arc::new(|_| {}));
+        let (query, count) = if command {
+            vt.feed(format!("{}password={}", " ".repeat(76), "a".repeat(12_000)).as_bytes());
+            ("aa", 160)
+        } else {
+            vt.feed(b"normal\r\n".repeat(24_898).as_slice());
+            vt.feed("YWJjZA==\r\n".repeat(101).as_bytes());
+            vt.feed(b"YWJjZA==");
+            ("YWJj", 102)
+        };
+        let mut regex = aster_vt::search::compile(query, Default::default()).unwrap();
+        let top = if command { -(vt.history() as i32) } else { 0 };
+        let scope = command.then(|| (aster_vt::Point::new(aster_vt::Line(top), aster_vt::Column(0)), vt.viewport_point(101, 79)));
+        let mut hits = vt.buffer_matches(&mut regex, top, 101, count, scope);
+        assert_eq!(hits.len(), count);
+        VISITS.set(0);
+        let batch = crate::search_previews::capture(&vt, &hits, || false).unwrap();
+        assert_eq!(batch.len(), if command { 1 } else { count });
+        crate::search_previews::apply(batch, &mask, &mut hits, None, || false).unwrap();
+        assert_eq!(VISITS.get(), if command { 1 } else { 2000 + count });
+        assert!(crate::search_previews::capture(&vt, &hits, || true).is_none());
+        for hit in hits {
+            let preview = hit.preview.unwrap();
+            if command {
+                assert!(!preview.text.contains("aaaa"));
+                assert!(preview.highlight.is_some());
+            } else {
+                assert_eq!(preview.text, "••••••••");
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_line_mask_keeps_storage_and_matches_continuous_stream() {
+    let mask = Patterns::compile(&["界".into()]).0;
+    let lines: Vec<String> = ["", "界", "-----BEGIN PRIVATE KEY-----", "\x1b[31mAA==\x1b[0m", "-----END PRIVATE KEY-----", "ok", ""].into_iter().map(str::to_owned).collect();
+    let pointer = lines[1].as_ptr();
+    let mut expected = lines.join("\n").into_bytes();
+    mask.mask_bytes(&mut expected);
+    let actual = mask.mask_saved_lines(lines);
+    assert_eq!(actual[1].as_ptr(), pointer);
+    assert_eq!(actual.join("\n").as_bytes(), expected);
+    assert!(mask.mask_saved_lines(Vec::new()).is_empty());
+    assert_eq!(mask.mask_saved_lines(vec!["one\n界\n".into()]), ["one", "***", ""]);
+}
+
+#[test]
+fn masked_tail_matches_full_redaction_for_blank_ends_and_multiline_secrets() {
+    for patterns in [Patterns::compile(&[]).0, Patterns::compile(&[r"^\s+$".to_owned()]).0] {
+        for text in ["", "\n", "a\r\nb\r\n", "a\n \n \n", "start\n-----BEGIN PRIVATE KEY-----\nYWJjZA==\n  \n", "x\nTOKEN=abc\nz   \n\n", "界\n\n\n🍀"] {
+            let full = patterns.redact(text);
+            for count in [0, 1, 2, 4, usize::MAX] {
+                for trim in [false, true] {
+                    let source = if trim { full.trim_end() } else { full.as_str() };
+                    let mut lines: Vec<_> = source.lines().rev().take(count).collect();
+                    lines.reverse();
+                    assert_eq!(patterns.redact_tail(text, count, trim), lines.join("\n"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_screen_maps_only_the_window_and_refreshes_when_it_moves() {
+    let mut vt = Terminal::new(Size::new(12, 4), Options::default(), Arc::new(|_| {}));
+    let patterns = Patterns::compile(&["界e\\p{M}+".to_owned()]).0;
+    vt.feed(("界e\u{301}".repeat(4000) + " end").as_bytes());
+    let mut screen = Screen::default();
+    for scroll in [aster_vt::Scroll::Bottom, aster_vt::Scroll::Delta(40), aster_vt::Scroll::Top, aster_vt::Scroll::Bottom] {
+        vt.scroll(scroll);
+        let top = -(vt.display_offset() as i32);
+        let full = vt.logical_line_at(top).unwrap();
+        let visible = screen_line(&vt, full.first, top, top + 4).unwrap();
+        assert_eq!(visible.text, full.text);
+        assert!(visible.cells.len() <= 48);
+        let expected = full.cells.iter().filter(|c| (top..top + 4).contains(&c.row));
+        let coords = |c: &aster_vt::buffer_text::LogicalCell| (c.row, c.bytes.clone(), c.columns.clone());
+        assert!(visible.cells.iter().map(coords).eq(expected.map(coords)));
+        let gens = vt.row_generations().to_vec();
+        screen.update(&mut vt, &patterns, &gens);
+        assert!(screen.lines.values().all(|line| line.cells.len() <= 4));
+        assert!(!screen.row(0).is_empty());
+    }
+}

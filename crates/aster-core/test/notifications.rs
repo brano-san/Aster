@@ -231,3 +231,38 @@ fn notifications_hide_private_context_and_redact_public_content() {
         }
     }
 }
+
+#[test]
+fn next_output_watch_survives_move_and_undo_without_false_notifications() {
+    for undo in [false, true] {
+        let mut app = output_watch_app();
+        app.config.terminal.undo_close_seconds = 30;
+        let first = app.focused_pane().unwrap();
+        app.run(Action::SplitRight);
+        let second = app.focused_pane().unwrap();
+        app.set_pane_pid(second, 123);
+        app.terminal(second).unwrap().lock().feed(b"earlier");
+        app.run(Action::NotifyOutput);
+        app.on_event(Event::Focus(false));
+        app.take_effects();
+        if undo {
+            app.close_user_pane(second);
+        } else {
+            let mut dest = output_watch_app();
+            assert!(app.move_live_pane(second, &mut dest));
+        }
+        app.woken();
+        assert_eq!(app.tabs[0].output_watch, Some(0));
+        if undo {
+            app.terminal(second).unwrap().lock().feed(b"while closed");
+            assert!(app.undo_close());
+            app.woken();
+            assert!(app.tabs[0].output_watch.is_some());
+        }
+        assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::Notify(_))));
+        app.terminal(first).unwrap().lock().feed(b"now");
+        app.woken();
+        assert!(app.tabs[0].output_watch.is_none());
+        assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::Notify(_))).count(), 1);
+    }
+}

@@ -35,12 +35,10 @@ impl CliPane {
         let Some(patterns) = &self.patterns else { return self.raw_text(count) };
         if count == Some(0) { return String::new(); }
         let content = if self.document.is_some() { self.raw_text(None) } else { self.terminal.lock().protected_buffer_text() };
-        let masked = patterns.redact(&content);
-        let Some(n) = count else { return masked };
-        let text = if self.document.is_some() { masked.as_str() } else { masked.trim_end() };
-        let mut lines: Vec<_> = text.lines().rev().take(n).collect();
-        lines.reverse();
-        lines.join("\n")
+        match count {
+            Some(n) => patterns.redact_tail(&content, n, self.document.is_none()),
+            None => patterns.redact(&content),
+        }
     }
 
     pub fn raw_text(&self, count: Option<usize>) -> String {

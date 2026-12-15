@@ -7,7 +7,8 @@ pub fn apply_os_defaults(terminal: &mut Terminal) {
     }
 }
 
-pub fn os_default_keys() -> &'static [&'static str] {
+#[cfg(test)]
+pub(crate) fn os_default_keys() -> &'static [&'static str] {
     if cfg!(windows) { &["terminal.font"] } else { &[] }
 }
 

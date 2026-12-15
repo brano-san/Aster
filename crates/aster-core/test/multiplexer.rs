@@ -106,3 +106,37 @@ fn restarting_a_source_releases_routes_and_reordered_tabs() {
     assert_eq!(app.tabs.len(), 1);
     assert_eq!(app.focused_pane(), Some(source));
 }
+
+#[test]
+fn queued_mux_chunks_keep_order_and_wake_once_per_bounded_batch() {
+    let (app, source, _) = entered();
+    let terminal = app.terminal(source).unwrap().clone();
+    let wakes = std::cell::Cell::new(0);
+    for batch in 0..40 {
+        let (sender, rx) = sync_channel(OUTPUT_MESSAGES);
+        let mut output = Output { sender, bytes: Default::default(), warned: false };
+        let bytes = output.bytes.clone();
+        for index in 0..250 {
+            let text = format!("\r{:04}{}", 250 * batch + index, " ".repeat(59));
+            assert!(!output.send(&terminal, text.into_bytes()));
+        }
+        assert_eq!(bytes.load(Ordering::Relaxed), 16_000);
+        drop(output);
+        drain_output(rx, &bytes, || wakes.set(wakes.get() + 1));
+        assert_eq!(bytes.load(Ordering::Relaxed), 0);
+    }
+    assert_eq!(wakes.get(), 320);
+    let mut last = String::new();
+    terminal.lock().read_logical_text(0, &mut last);
+    assert!(last.starts_with("9999"));
+    let (sender, rx) = sync_channel(2);
+    let mut output = Output { sender, bytes: Default::default(), warned: false };
+    let bytes = output.bytes.clone();
+    assert!(!output.send(&terminal, vec![b'x'; 65_536]));
+    assert!(!output.send(&terminal, vec![b'y']));
+    drop(output);
+    wakes.set(0);
+    drain_output(rx, &bytes, || wakes.set(wakes.get() + 1));
+    assert_eq!(wakes.get(), 2);
+    assert_eq!(bytes.load(Ordering::Relaxed), 0);
+}

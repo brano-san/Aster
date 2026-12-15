@@ -822,6 +822,10 @@ pub enum Outcome {
 #[derive(Clone, Debug, Default)]
 pub struct Keymap {
     bindings: Vec<(Binding, Action)>,
+    by_action: std::sync::OnceLock<std::collections::HashMap<Action, Vec<usize>>>,
+    by_binding: std::sync::OnceLock<std::collections::HashMap<Binding, Vec<usize>>>,
+    by_first: std::sync::OnceLock<std::collections::HashMap<Chord, Vec<usize>>>,
+    hints: std::sync::OnceLock<Vec<(Binding, Action)>>,
     pending: Vec<Chord>,
 }
 
@@ -881,11 +885,17 @@ impl Keymap {
             }
         }
         let bindings = custom.into_iter().chain(map).flat_map(|(a, bs)| bs.into_iter().map(move |b| (b, a.clone()))).collect();
-        Self { bindings, pending: Vec::new() }
+        Self { bindings, ..Self::default() }
     }
 
     pub fn bindings_of<'a>(&'a self, action: &'a Action) -> impl Iterator<Item = &'a Binding> {
-        self.bindings.iter().filter(move |(_, a)| a == action).map(|(b, _)| b)
+        self.by_action.get_or_init(|| {
+            let mut index = std::collections::HashMap::new();
+            for (i, (_, action)) in self.bindings.iter().enumerate() {
+                index.entry(action.clone()).or_insert_with(Vec::new).push(i);
+            }
+            index
+        }).get(action).into_iter().flatten().map(|&i| &self.bindings[i].0)
     }
 
     pub(crate) fn first_bindings(&self) -> std::collections::HashMap<&Action, &Binding> {
@@ -897,7 +907,13 @@ impl Keymap {
     }
 
     pub(crate) fn actions_for_binding<'a>(&'a self, keys: &'a [Chord]) -> impl Iterator<Item = &'a Action> {
-        self.bindings.iter().filter(move |(binding, _)| binding.as_slice() == keys).map(|(_, action)| action)
+        self.by_binding.get_or_init(|| {
+            let mut index = std::collections::HashMap::new();
+            for (i, (binding, _)) in self.bindings.iter().enumerate() {
+                index.entry(binding.clone()).or_insert_with(Vec::new).push(i);
+            }
+            index
+        }).get(keys).into_iter().flatten().map(|&i| &self.bindings[i].1)
     }
 
     pub fn is_pending(&self) -> bool {
@@ -908,54 +924,67 @@ impl Keymap {
         &self.pending
     }
 
+    fn candidates(&self, first: Chord) -> impl Iterator<Item = &(Binding, Action)> {
+        self.by_first.get_or_init(|| {
+            let mut index = std::collections::HashMap::new();
+            for (i, (binding, _)) in self.bindings.iter().enumerate() {
+                if let Some(&first) = binding.first() { index.entry(first).or_insert_with(Vec::new).push(i); }
+            }
+            index
+        }).get(&first).into_iter().flatten().map(|&i| &self.bindings[i])
+    }
+
     pub fn continuations(&self) -> Vec<(Vec<Chord>, Action)> {
-        if self.pending.is_empty() {
-            return Vec::new();
-        }
-        let mut continuations: Vec<_> = self.bindings.iter().filter_map(|(binding, action)| {
-            let remaining = binding.strip_prefix(self.pending())?;
-            (!remaining.is_empty()).then(|| (remaining.to_vec(), action.clone()))
-        }).collect();
-        continuations.sort_by_cached_key(|(remaining, action)| (format_binding(remaining), action.clone()));
-        continuations.dedup();
-        continuations
+        self.hint_entries().to_vec()
+    }
+
+    pub(crate) fn hint_entries(&self) -> &[(Binding, Action)] {
+        if self.pending.is_empty() { return &[]; }
+        self.hints.get_or_init(|| {
+            let mut continuations: Vec<_> = self.candidates(self.pending[0]).filter_map(|(binding, action)| {
+                let remaining = binding.strip_prefix(self.pending())?;
+                (!remaining.is_empty()).then(|| (remaining.to_vec(), action.clone()))
+            }).collect();
+            continuations.sort_by_cached_key(|(remaining, action)| (format_binding(remaining), action.clone()));
+            continuations.dedup();
+            continuations
+        })
     }
 
     pub fn reset(&mut self) {
         self.pending.clear();
+        self.hints.take();
     }
 
     pub(crate) fn pointer_binding(&self, chord: Chord) -> Option<(&Binding, &Action, bool)> {
-        let find = |prefix: &[Chord]| self.bindings.iter().filter_map(|(seq, action)| {
+        let find = |prefix: &[Chord]| self.candidates(prefix.first().copied().unwrap_or(chord)).filter_map(|(seq, action)| {
             let tail = seq.strip_prefix(prefix)?;
             (tail.first() == Some(&chord)).then_some((seq, action, tail.len() == 1))
         }).min_by_key(|(_, _, complete)| !complete);
-        find(self.pending()).or_else(|| find(&[]))
+        if self.is_pending() { find(self.pending()).or_else(|| find(&[])) } else { find(&[]) }
     }
 
     pub(crate) fn accepts(&self, chord: Chord) -> bool {
-        self.bindings.iter().any(|(binding, _)| {
-            binding.first() == Some(&chord)
-                || binding.get(self.pending.len()) == Some(&chord) && binding.starts_with(&self.pending)
+        self.candidates(chord).next().is_some() || self.pending.first().is_some_and(|&first| {
+            self.candidates(first).any(|(binding, _)| binding.strip_prefix(self.pending()).and_then(|tail| tail.first()) == Some(&chord))
         })
     }
 
     pub fn press(&mut self, chord: Chord) -> Outcome {
+        self.hints.take();
         self.pending.push(chord);
-        if let Some((_, a)) = self.bindings.iter().find(|(b, _)| *b == self.pending) {
-            let a = a.clone();
-            self.pending.clear();
-            return Outcome::Action(a);
+        let mut outcome = Outcome::None;
+        for (binding, action) in self.candidates(self.pending[0]) {
+            if binding == &self.pending {
+                outcome = Outcome::Action(action.clone());
+                break;
+            }
+            if binding.starts_with(&self.pending) { outcome = Outcome::Pending; }
         }
-        if self.bindings.iter().any(|(b, _)| b.len() > self.pending.len() && b.starts_with(&self.pending)) {
-            return Outcome::Pending;
-        }
-        let retry = self.pending.len() > 1;
+        if outcome == Outcome::Pending { return outcome; }
+        let retry = self.pending.len() > 1 && outcome == Outcome::None;
         self.pending.clear();
-        if retry {
-            return self.press(chord);
-        }
-        Outcome::None
+        if retry { self.press(chord) } else { outcome }
     }
 }
 

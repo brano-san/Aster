@@ -17,15 +17,7 @@ fn app(tabs: usize) -> App {
     a
 }
 
-fn key(a: &mut App, k: Key, mods: Mods) {
-    a.on_event(Event::Key { key: k, mods, pressed: true });
-}
-
-fn typed(a: &mut App, text: &str) {
-    for c in text.chars() {
-        a.on_event(Event::Char(c));
-    }
-}
+use crate::support::{press as key, typed};
 
 #[test]
 fn renaming_replaces_the_dynamic_title_until_it_is_cleared() {
@@ -835,4 +827,33 @@ fn plus_and_new_tab_shortcut_open_hidden_named_default() {
     key(&mut a, Key::Char('T'), Mods { ctrl: true, shift: true, ..Mods::NONE });
     assert_eq!(a.tab_count(), 2);
     assert!((0..2).all(|i| a.tab_title(i) == "Chosen"));
+}
+
+#[test]
+fn refreshed_slots_follow_resize_and_closing_tabs_without_reallocation() {
+    let mut a = app(12);
+    let slots = a.chrome.tabs.as_ptr();
+    a.tabs.truncate(4);
+    a.active = 2;
+    a.set_viewport(550, 430, 1.5);
+    a.refresh_chrome();
+    assert_eq!(slots, a.chrome.tabs.as_ptr());
+    assert_eq!(a.chrome, a.tab_chrome());
+    assert_eq!(a.chrome.tabs.len(), 4);
+}
+
+#[test]
+fn large_mru_preserves_visit_order_then_live_order_after_workspace_changes() {
+    let mut mru = MruTabs::default();
+    for key in 0..100 { mru.visit(key); }
+    let live: Vec<_> = (50..140).collect();
+    mru.step(&live, false);
+    assert_eq!(mru.order, (50..100).rev().chain(100..140).collect::<Vec<_>>());
+    assert_eq!(mru.ranks()(100), 50);
+    assert_eq!(mru.ranks()(12), usize::MAX);
+    assert_eq!(mru.finish(), Some(98));
+    mru.remove(99);
+    mru.step(&[100, 98, 3], true);
+    assert_eq!(mru.order, [98, 100, 3]);
+    assert_eq!(mru.finish(), Some(3));
 }

@@ -224,6 +224,7 @@ fn effective_background_blur(appearance: &crate::config::Appearance) -> f32 {
 }
 
 pub(crate) struct Pane {
+    pub(crate) group_report: Option<Box<crate::profile_group::Report>>,
     pub read_only: bool,
     pub(crate) sftp_transfers: Option<crate::files::TransfersPanel>,
     pub(crate) files_only: bool,
@@ -341,9 +342,9 @@ pub struct App {
     pub(crate) restart_baseline: crate::settings::RestartSettings,
     pub(crate) profiles: Vec<Profile>,
     detected: Vec<Profile>,
-    pub(crate) schemes: Vec<Scheme>,
+    pub(crate) schemes: &'static [Scheme],
     extension_color_schemes: Vec<(Scheme, String)>,
-    scheme_before: Option<String>,
+    scheme_preview: Option<(crate::settings_colors::SchemeTab, String)>,
     pub(crate) keymap: Keymap,
     pub(crate) chord_hint: crate::chord_hint::ChordHint,
     pub(crate) setting_tip: crate::settings::SettingTip,
@@ -373,6 +374,7 @@ pub struct App {
     pub(crate) effects: Vec<Effect>,
     pub offered_grants: std::rc::Rc<std::cell::RefCell<Vec<crate::extensions::Grant>>>,
     pub(crate) extensions: std::sync::Arc<crate::extensions::Snapshot>,
+    pub(crate) extension_versions: std::collections::HashMap<String, String>,
     pub(crate) dirty: bool,
     pub(crate) motion: bool,
     pub(crate) mask_pending: bool,
@@ -403,6 +405,7 @@ pub struct App {
     pub(crate) overlay: Option<Overlay>,
     pub(crate) quick_selection: Option<crate::quick_selection::QuickSelection>,
     pub(crate) session_search: crate::search_sessions::SessionSearch,
+    pub(crate) settings_display: crate::settings::DisplayValues,
     pub(crate) settings: Option<crate::settings::SettingsPage>,
     pub(crate) config_path: Option<String>,
     pub(crate) invalid_quick_pattern: Option<String>,
@@ -445,6 +448,7 @@ pub struct App {
     pub(crate) paste_confirm: Option<crate::paste::PasteConfirm>,
     pub(crate) clipboard_writes: crate::clipboard_write::ClipboardWrites,
     pub(crate) files: Option<crate::files::FilesPage>,
+    pub(crate) file_labels: crate::file_labels::Labels,
     pub(crate) transfers: Vec<crate::files::Transfer>,
     pub(crate) transfer_seq: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) last_dirs: HashMap<PaneId, String>,
@@ -469,11 +473,13 @@ pub struct App {
     pub(crate) closed_tabs: Vec<crate::session::TabState>,
     pub(crate) saved_files: BTreeMap<PaneId, crate::file_viewer::SavedFile>,
     pub(crate) restored_file_connections: Vec<PaneId>,
+    pub(crate) viewer_requests: crate::viewer_requests::Requests,
     pub(crate) waiting_file_views: BTreeMap<PaneId, PaneId>,
     pub(crate) viewer_reads: std::collections::BTreeSet<PaneId>,
     pub(crate) hook_previews: std::collections::BTreeMap<PaneId, (PaneId, u64)>,
     pub(crate) crash: crate::crash_notice::Notice,
     pub(crate) manager: crate::session_manager::Manager,
+    pub(crate) released_viewer_images: Vec<u64>,
     pub(crate) file_viewers: BTreeMap<PaneId, crate::file_viewer::Viewer>,
     pub(crate) document_cache: crate::accessibility::DocumentCache,
     pub(crate) announcer: crate::accessibility::Announcer,
@@ -484,6 +490,7 @@ pub struct App {
     pub(crate) match_notifications: HashMap<Arc<str>, Instant>,
     pub(crate) highlight_rules: Vec<crate::highlights::Rule>,
     pub(crate) highlight_generation: u64,
+    pub(crate) highlight_jump: Option<crate::highlights::Jump>,
     pub(crate) drawn_panes: HashMap<PaneId, (u64, Instant)>,
     pub(crate) frame_stamp: (u64, Option<Instant>),
     pub(crate) copy_mode: Option<crate::copy_mode::CopyMode>,
@@ -515,8 +522,10 @@ pub struct App {
     pub(crate) shown_progress: Option<Progress>,
     pub(crate) swallow_control: bool,
     blink: crate::cursor_motion::Blink,
+    pub(crate) blink_pane: Option<PaneId>,
     timer_due: Option<Instant>,
     pub(crate) metrics: Option<Metrics>,
+    pub(crate) frame_cells: crate::pane_frame::Cells,
     pub(crate) layout: Layout,
     pub(crate) pane_motion: crate::pane_motion::PaneMotion,
     pub(crate) rearrange_motion: crate::pane_motion::RearrangeMotion,
@@ -563,8 +572,11 @@ impl App {
             config,
             profiles,
             detected,
-            schemes: schemes::builtin(),
-            scheme_before: None,
+            schemes: {
+                static BUILTIN: std::sync::LazyLock<Vec<Scheme>> = std::sync::LazyLock::new(schemes::builtin);
+                &BUILTIN
+            },
+            scheme_preview: None,
             keymap,
             chord_hint: Default::default(),
             setting_tip: Default::default(),
@@ -592,6 +604,7 @@ impl App {
             system_animations: true,
             effects: Vec::new(),
             extensions: Default::default(),
+            extension_versions: Default::default(),
             offered_grants: Default::default(),
             dirty: true,
             motion: false,
@@ -623,6 +636,7 @@ impl App {
             overlay: None,
             quick_selection: None,
             session_search: Default::default(),
+            settings_display: Default::default(),
             settings: None,
             config_path: None,
             config_status: None,
@@ -652,6 +666,7 @@ impl App {
             clipboard_requests: Default::default(),
             clipboard_writes: Default::default(),
             files: None,
+            file_labels: Default::default(),
             transfers: Vec::new(),
             transfer_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             last_dirs: HashMap::new(),
@@ -674,6 +689,7 @@ impl App {
             mouse_mods: Mods::NONE,
             modifier_gesture: Default::default(),
             closed_tabs: Vec::new(),
+            released_viewer_images: Vec::new(),
             file_viewers: BTreeMap::new(),
             manager: Default::default(),
             crash: Default::default(),
@@ -681,6 +697,7 @@ impl App {
             saved_files: BTreeMap::new(),
             viewer_reads: Default::default(),
             restored_file_connections: Vec::new(),
+            viewer_requests: Default::default(),
             waiting_file_views: BTreeMap::new(),
             document_cache: Default::default(),
             announcer: Default::default(),
@@ -691,6 +708,7 @@ impl App {
             match_notifications: HashMap::new(),
             highlight_rules: Vec::new(),
             highlight_generation: 0,
+            highlight_jump: None,
             drawn_panes: HashMap::new(),
             frame_stamp: (0, None),
             copy_mode: None,
@@ -723,8 +741,10 @@ impl App {
             shown_progress: None,
             swallow_control: false,
             blink: crate::cursor_motion::Blink::new(Instant::now()),
+            blink_pane: None,
             timer_due: None,
             metrics: None,
+            frame_cells: Default::default(),
             layout: Layout::default(),
             pane_motion: Default::default(),
             rearrange_motion: Default::default(),
@@ -905,15 +925,10 @@ impl App {
     }
 
     fn restyle(&mut self) {
-        let dark = match self.config.appearance.color_scheme_mode {
-            SchemeMode::Dark => true,
-            SchemeMode::Light => false,
-            SchemeMode::Auto => self.system_dark,
-        };
-        let name = if dark { self.config.appearance.color_scheme.clone() } else { self.config.appearance.light_color_scheme.clone() };
+        let dark = self.scheme_is_dark();
         let fallback = if dark { Palette::DARK } else { Palette::LIGHT };
         self.profile_palettes.get_mut().clear();
-        let mut palette = self.extended_palette(self.scheme(&name).unwrap_or(fallback));
+        let mut palette = self.extended_palette(self.scheme(self.current_scheme()).unwrap_or(fallback));
         palette.bold_is_bright = self.config.terminal.draw_bold_text_in_bright_colors;
         self.palette = palette;
         for (&id, pane) in &self.panes { pane.terminal.lock().set_palette(self.pane_palette(id)); }
@@ -944,7 +959,9 @@ impl App {
     }
 
     pub fn scheme_names(&self) -> Vec<String> {
-        self.available_schemes().map(|(s, _, _)| s.name).collect()
+        self.config.color_schemes.iter().filter(|s| s.palette().is_some()).map(|s| s.name.clone())
+            .chain(self.schemes.iter().map(|s| s.name.clone()))
+            .chain(self.extension_color_schemes.iter().map(|(s, _)| s.name.clone())).collect()
     }
 
     pub(crate) fn scheme(&self, name: &str) -> Option<Palette> {
@@ -1030,26 +1047,30 @@ impl App {
     }
 
     pub(crate) fn current_scheme(&self) -> &str {
-        self.active_scheme_tab().name(&self.config.appearance)
+        let tab = self.active_scheme_tab();
+        if let Some((target, name)) = &self.scheme_preview {
+            if *target == tab && self.overlay.as_ref().is_some_and(|o| o.kind == OverlayKind::Schemes) { return name; }
+        }
+        tab.name(&self.config.appearance)
     }
 
-    fn set_scheme_name(&mut self, name: String) {
-        if self.scheme_is_dark() {
-            self.config.appearance.color_scheme = name;
-        } else {
-            self.config.appearance.light_color_scheme = name;
+    pub(crate) fn cancel_scheme_preview(&mut self) {
+        if self.scheme_preview.take().is_some() { self.restyle(); }
+    }
+
+    pub(crate) fn clear_stale_preview(&mut self) {
+        if self.scheme_preview.is_some() && self.overlay.as_ref().is_none_or(|o| o.kind != OverlayKind::Schemes) {
+            self.cancel_scheme_preview();
         }
+    }
+
+    fn apply_scheme(&mut self, name: String) {
+        let tab = self.scheme_preview.take().map_or_else(|| self.active_scheme_tab(), |(tab, _)| tab);
+        if self.config.read_only() { return self.warn_read_only_config(); }
+        *tab.name_mut(&mut self.config.appearance) = name;
         self.restyle();
-    }
-
-    pub(crate) fn apply_scheme(&mut self, name: String) {
-        if self.config.read_only() {
-            return self.warn_read_only_config();
-        }
-        self.set_scheme_name(name);
         self.push_save_config();
     }
-
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -1079,7 +1100,10 @@ impl App {
     }
 
     pub fn set_config(&mut self, mut config: Config) {
+        let had_preview = self.scheme_preview.take().is_some();
         config.normalize_geometry();
+        let options_changed = crate::config_changes::terminal_options(&self.config, &config);
+        let style_changed = had_preview || crate::config_changes::style(&self.config, &config);
         if !config.mouse.hide_while_typing { self.hide_pointer(false); }
         let background_changed = self.config.appearance.background_image != config.appearance.background_image;
         let schemes_changed = self.config.color_schemes != config.color_schemes;
@@ -1128,6 +1152,7 @@ impl App {
             }
         }
         let tab_rules_changed = self.config.tab_rules != config.tab_rules || self.config.terminal.header_user_vars != config.terminal.header_user_vars;
+        self.settings_display.clear();
         self.config = config;
         if tab_rules_changed {
             self.tab_matchers = crate::tab_rules::compile(&self.config.tab_rules);
@@ -1175,8 +1200,9 @@ impl App {
         }
         self.apply_language();
         if changed_version { self.warn_read_only_config(); }
-        self.apply_terminal_options();
-        self.restyle();
+        if options_changed { self.apply_terminal_options(); }
+        if style_changed || schemes_changed || extensions_changed || profiles_changed || tab_rules_changed { self.restyle(); }
+        self.dirty = true;
     }
 
     fn apply_terminal_options(&self) {
@@ -1286,7 +1312,7 @@ impl App {
         terminal.lock().record_completed_commands(self.config.terminal.command_history && !profile.private && !profile.viewer);
         terminal.lock().watch_lines(crate::highlights::watcher(&self.highlight_rules, &highlight_rules, &profile.id));
         if let Some(error) = errors.first() { self.highlight_notice(error); }
-        self.panes.insert(id, Pane { terminal, read_only: false, sftp_transfers: None, files_only: false, logging: false, log_serial: 0, on_ssh_connect: None, tab_rule: Default::default(), screen_mask: Default::default(), layout_commands: Vec::new(), layout_due: None, correction: None, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, folder: Default::default(), disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, resize_until: None, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes.insert(id, Pane { group_report: None, terminal, read_only: false, sftp_transfers: None, files_only: false, logging: false, log_serial: 0, on_ssh_connect: None, tab_rule: Default::default(), screen_mask: Default::default(), layout_commands: Vec::new(), layout_due: None, correction: None, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, folder: Default::default(), disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, resize_until: None, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
         self.panes[&id].terminal.lock().set_palette(self.pane_palette(id));
         self.refresh_pane_rule(id, true);
         id
@@ -1421,7 +1447,7 @@ impl App {
         self.viewer_reads.remove(&pane);
         self.take_managed_resume(pane);
         self.waiting_file_views.remove(&pane);
-        self.group_result(pane, true);
+        if self.panes.contains_key(&pane) { self.group_result(pane, true); }
         self.abandon_file_reads(pane);
         self.release_inspector(pane);
         self.hook_previews.retain(|&viewer, (source, _)| viewer != pane && *source != pane);
@@ -1603,6 +1629,7 @@ impl App {
             self.active = index;
             self.mru.visit(self.tabs[index].key);
             self.overlay = None;
+            self.cancel_scheme_preview();
             self.session_search = Default::default();
             self.cancel_quick_selection();
             self.update_announcer(self.clock());
@@ -1668,27 +1695,11 @@ impl App {
         aster_vt::schemes::parse_hex(hex).map(crate::theme::color)
     }
 
-    pub(crate) fn tab_activity(&self, index: usize) -> bool {
-        self.tabs.get(index).is_some_and(|t| t.command_watch == crate::close::CommandWatch::Finished || (index != self.active
-            && t.root.any_pane(|id| self.panes.get(&id).is_some_and(|p| p.exited.is_none() && p.terminal.lock().output_seq() != p.seen))))
-    }
-
     pub fn tab_progress(&self, index: usize) -> Option<aster_vt::Progress> {
         let tab = self.tabs.get(index)?;
-        if let Some(progress) = self.transfer_progress(index) { return Some(progress); }
-        let focused = self.panes.get(&tab.focus).filter(|p| p.exited.is_none()).and_then(|p| p.terminal.lock().progress());
-        focused.or_else(|| tab.root.find_pane(&mut |id| self.panes.get(&id).filter(|p| p.exited.is_none()).and_then(|p| p.terminal.lock().progress())))
-    }
-
-    pub(crate) fn mark_seen(&mut self) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
-        let panes = &mut self.panes;
-        tab.root.any_pane(|id| {
-            if let Some(p) = panes.get_mut(&id) {
-                p.seen = p.terminal.lock().output_seq();
-            }
-            false
-        });
+        let progress = |id| self.panes.get(&id).filter(|p| p.exited.is_none()).and_then(|p| p.terminal.lock().progress());
+        self.transfer_progress(index).or_else(|| progress(tab.focus)).or_else(||
+            tab.root.find_pane(&mut |id| if id == tab.focus { None } else { progress(id) }))
     }
 
     pub fn tab_title(&self, index: usize) -> String {
@@ -1901,7 +1912,8 @@ impl App {
         if let Some(reason) = self.needs_paste_warning(&text, bracketed) {
             return self.ask_paste_for(text, reason, targets.into_iter().map(|(id, _)| id).collect(), false);
         }
-        for (pane, mode) in targets { self.send_paste_with_mode(pane, &text, 0, 0, mode); }
+        let mut batch = crate::paste_stream::Batch::new(&text, 0, 0);
+        for (pane, mode) in targets { batch.send_with_mode(self, pane, mode); }
     }
 
     pub(crate) fn paste_mode(&self) -> TermMode {
@@ -1916,7 +1928,7 @@ impl App {
         if self.broadcast.is_some() { self.broadcast_targets() } else { self.focused_pane().into_iter().collect() }
     }
 
-    fn pane_paste_mode(&self, pane: PaneId) -> Option<TermMode> {
+    pub(crate) fn pane_paste_mode(&self, pane: PaneId) -> Option<TermMode> {
         if self.mux_source(pane) == Some(pane) { return None; }
         let mut mode = self.panes.get(&pane)?.terminal.lock().mode();
         if !self.config.terminal.bracketed_paste { mode.remove(TermMode::BRACKETED_PASTE); }
@@ -1924,20 +1936,14 @@ impl App {
     }
 
     pub(crate) fn send_paste(&mut self, pane: PaneId, text: &str, chars: usize, delay_ms: u32) {
-        if let Some(mode) = self.pane_paste_mode(pane) { self.send_paste_with_mode(pane, text, chars, delay_ms, mode); }
-    }
-
-    fn send_paste_with_mode(&mut self, pane: PaneId, text: &str, chars: usize, delay_ms: u32, mode: TermMode) {
-        let trim = self.config.terminal.trim_whitespace_on_paste;
-        let raw_controls = self.config.terminal.paste_raw_controls;
-        if text.len() <= crate::paste_stream::THRESHOLD && chars == 0 && delay_ms == 0 {
-            return self.write(pane, paste_bytes_with_controls(text, mode, trim, raw_controls));
-        }
-        let payload = crate::keys::paste_payload(text, trim, raw_controls);
-        self.stream_paste_payload(pane, payload, mode.contains(TermMode::BRACKETED_PASTE), chars, delay_ms);
+        crate::paste_stream::Batch::new(text, chars, delay_ms).send(self, pane);
     }
 
     pub(crate) fn stream_paste_payload(&mut self, pane: PaneId, payload: String, bracketed: bool, chars: usize, delay_ms: u32) {
+        self.stream_shared_paste(pane, Arc::new(payload), bracketed, chars, delay_ms);
+    }
+
+    pub(crate) fn stream_shared_paste(&mut self, pane: PaneId, payload: Arc<String>, bracketed: bool, chars: usize, delay_ms: u32) {
         if self.input_blocked(pane) { return; }
         let Some(p) = self.panes.get(&pane) else { return };
         if p.reconnect_at.is_some() || p.disconnected || p.exited.is_some() || p.task_paused || p.profile.viewer { return; }
@@ -2468,6 +2474,7 @@ impl App {
     }
 
     pub(crate) fn open_overlay(&mut self, kind: OverlayKind) {
+        self.cancel_scheme_preview();
         if kind.is_profile_picker() || kind == OverlayKind::WorkspaceProfile { self.refresh_containers(); }
         self.reset_shortcut();
         self.cancel_quick_selection();
@@ -2475,6 +2482,7 @@ impl App {
             self.session_search = Default::default();
         }
         self.list_motion.overlay = Default::default();
+        let mut history_seq = 0;
         let items = match kind {
             OverlayKind::Commands => self.command_picks(),
             OverlayKind::Sessions => self.session_manager_rows(),
@@ -2483,7 +2491,11 @@ impl App {
             OverlayKind::ExtensionPermissions | OverlayKind::PaneWindows(_) | OverlayKind::SessionActions | OverlayKind::KillSession | OverlayKind::OpenGroup => Vec::new(),
             OverlayKind::Tabs => self.tab_picks().into_iter().chain(self.closed_tab_picks()).collect(),
             OverlayKind::FindFile(_) | OverlayKind::SessionSearch | OverlayKind::CommandOutput(..) => Vec::new(),
-            OverlayKind::CommandHistory(pane) => self.command_history_picks(pane),
+            OverlayKind::CommandHistory(pane) => {
+                let (seq, items) = self.command_history_picks(pane);
+                history_seq = seq;
+                items
+            }
             OverlayKind::Matches(pane) => self.matched_picks(pane),
             OverlayKind::SavedCommands(_) => Vec::new(),
             OverlayKind::EnvSets(_) => self.env_picks(),
@@ -2514,6 +2526,7 @@ impl App {
             OverlayKind::SshPorts(pane) => self.ssh_forward_picks(pane),
         };
         let mut overlay = Overlay::new(kind, items);
+        overlay.history_seq = history_seq;
         if kind == OverlayKind::Profiles {
             overlay = overlay.with_quick_connect(Some(self.config.picker.quick_connect), self.ssh.is_some());
         }
@@ -2522,7 +2535,7 @@ impl App {
             if let Some(at) = overlay.shown.iter().position(|(i, _)| overlay.items[*i].value.eq_ignore_ascii_case(current)) {
                 overlay.select(at);
             }
-            self.scheme_before = Some(current.to_owned());
+            self.scheme_preview = Some((self.active_scheme_tab(), current.to_owned()));
         }
         self.overlay = Some(overlay.opened(self.clock()));
         if kind == OverlayKind::Commands { self.request_project_palette(); }
@@ -2649,10 +2662,7 @@ impl App {
                     tab.color = (!value.is_empty()).then_some(value);
                 }
             }
-            OverlayKind::Schemes => {
-                self.scheme_before = None;
-                self.apply_scheme(value);
-            }
+            OverlayKind::Schemes => self.apply_scheme(value),
         }
     }
 
@@ -2661,7 +2671,9 @@ impl App {
         let Some(o) = self.overlay.as_ref().filter(|o| o.kind == OverlayKind::Schemes) else { return };
         if let Some(v) = o.selected_value() {
             if !v.eq_ignore_ascii_case(self.current_scheme()) {
-                self.set_scheme_name(v);
+                let tab = self.scheme_preview.as_ref().map_or_else(|| self.active_scheme_tab(), |(tab, _)| *tab);
+                self.scheme_preview = Some((tab, v));
+                self.restyle();
             }
         }
     }
@@ -2677,9 +2689,7 @@ impl App {
                 self.close_pane(pane);
             }
         }
-        if let Some(name) = self.scheme_before.take() {
-            self.set_scheme_name(name);
-        }
+        self.cancel_scheme_preview();
         self.dirty = true;
     }
 
@@ -2799,8 +2809,15 @@ impl App {
         self.blink.sample(self.cursor_blink_enabled(), smooth, now)
     }
 
+    pub(crate) fn finish_cursor_frame(&mut self, previous: Option<PaneId>, now: Instant) {
+        if self.blink_pane.is_some() && self.blink_pane != previous {
+            self.blink = crate::cursor_motion::Blink::new(now);
+            self.schedule_timer_at(now);
+        }
+    }
+
     fn blinking(&self) -> bool {
-        self.cursor_blink_enabled() && self.terminal_has_focus() && self.focused_pane().is_some()
+        self.blink_pane.is_some() && self.cursor_blink_enabled() && self.terminal_has_focus() && self.blink_pane == self.focused_pane()
     }
 
     pub fn on_timer(&mut self) {
@@ -2816,6 +2833,7 @@ impl App {
             self.dirty = true;
         }
         self.timer_due = None;
+        self.dirty |= self.config_editor.poll(now, &self.wake);
         self.dirty |= self.image_deadline.take_if(|due| now >= *due).is_some();
         self.expire_closed(now);
         if self.document_cache.due.is_some_and(|due| now >= due) { self.document_cache.due = None; self.dirty = true; }
@@ -2840,6 +2858,7 @@ impl App {
         if self.has_output_watch() {
             self.poll_background_activity(now);
         }
+        self.poll_folder_timers(now);
         self.resume_connections(now);
         self.tick_selection_scroll(now);
         let animate = self.animations();
@@ -2890,6 +2909,7 @@ impl App {
         self.mux_event(pane, aster_vt::multiplexer::Event::Exit);
         self.cancel_session_input(pane);
         self.cancel_session_search(pane);
+        self.abandon_file_reads(pane);
         let options = self.options();
         let Some(p) = self.panes.get_mut(&pane) else { return };
         let Some(launch) = p.retry_launch.as_ref() else { return };
@@ -4359,13 +4379,15 @@ impl App {
     pub fn woken(&mut self) {
         self.refresh_tab_rules(false);
         self.drain_terminal_events();
+        self.poll_viewer_requests();
+        self.config_editor.poll(self.clock(), &self.wake);
         self.advance_macro(self.clock());
         self.update_announcer(self.clock());
+        self.poll_group_results();
         self.poll_folders();
         self.finish_folder_actions();
         self.poll_match_notifications(self.clock());
-        self.scan_prompts();
-        self.update_pane_status(self.clock());
+        self.poll_panes(self.clock(), true);
         self.poll_background_activity(Instant::now());
         self.poll_new_workspace_folders();
         self.poll_git_status();
@@ -4407,6 +4429,7 @@ impl App {
 
     pub fn exited(&mut self, pane: PaneId, code: Option<u32>) {
         self.group_result(pane, false);
+        self.abandon_file_reads(pane);
         self.flush_pane_events(pane);
         self.poll_background_activity(Instant::now());
         self.mux_event(pane,aster_vt::multiplexer::Event::Exit);
@@ -4521,6 +4544,7 @@ impl App {
 
     pub fn spawn_failed(&mut self, pane: PaneId, message: &str) {
         self.group_result(pane, false);
+        self.abandon_file_reads(pane);
         if let Some(p) = self.panes.get_mut(&pane) {
             p.ssh_connecting = false;
             p.terminal.lock().feed(format!("\x1b[31m{message}\x1b[0m\r\n").as_bytes());
@@ -4557,6 +4581,8 @@ impl App {
     }
 
     pub(crate) fn schedule_timer_at(&mut self, now: Instant) {
+        #[cfg(test)]
+        tests::TIMER_PASSES.set(tests::TIMER_PASSES.get() + 1);
         let next = [
             self.blinking().then(|| self.blink.deadline()),
             self.bell.map(|(_, start)| start + BELL_FLASH),
@@ -4565,6 +4591,7 @@ impl App {
             self.tab_toast.as_ref().map(|toast| toast.deadline(now, self.animations())),
             self.all_tabs().filter_map(|t| t.command_watch.deadline()).min(),
             self.output_watch_deadline(now),
+            self.panes.values().filter_map(|p| p.folder.due).min(),
             self.panes.values().filter_map(|p| p.reconnect_at).min(),
             self.running_macro.as_ref().and_then(|run| run.timer(now)),
             self.announcer.due,
@@ -4579,6 +4606,7 @@ impl App {
             self.panes.values().filter_map(|p| p.layout_due).min(),
             self.panes.values().filter_map(|p| p.resize_until).min(),
             self.image_deadline,
+            self.config_editor.deadline(),
             self.selection_scroll_deadline(),
             self.panes.values().any(|p| !p.paste_progress.is_empty()).then(|| now + Duration::from_millis(60)),
             self.chord_hint.deadline(),
@@ -4603,6 +4631,7 @@ impl App {
     }
 
     pub(crate) fn push_save_config(&mut self) {
+        self.settings_display.clear();
         if self.config.read_only() {
             return self.warn_read_only_config();
         }

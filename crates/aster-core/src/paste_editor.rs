@@ -156,11 +156,12 @@ impl App {
                 } else if focus == 8 {
                     let chunk = editor.numbers[0].parse().unwrap_or(0);
                     let delay = editor.numbers[1].parse().unwrap_or(0);
+                    let mut batch = crate::paste_stream::Batch::new(editor.editor.text(), chunk, delay);
                     for target in editor.targets {
                         let pane = target.pane;
                         if self.recipient(pane) != Some(target) { continue; }
                         if editor.block_generation.is_none_or(|generation| self.block_target_ready(pane, generation)) {
-                            self.send_paste(pane, editor.editor.text(), chunk, delay);
+                            batch.send(self, pane);
                         }
                     }
                 }

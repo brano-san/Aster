@@ -131,3 +131,29 @@ fn wait_output_bounds_old_regex_context_and_finds_cross_chunk_matches() {
     a.woken();
     assert!(a.running_macro.is_none());
 }
+
+#[test]
+fn moving_waiting_macro_releases_output_observer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut source = app("");
+    let mut dest = app("");
+    let id = source.focused_pane().unwrap();
+    let term = source.focused_terminal().unwrap();
+    source.start_macro_steps(vec![Step::Output("never".into(), 30_000)]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    term.lock().set_output_observer(Some(Box::new(move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        false
+    })));
+    assert!(!source.move_live_pane(id, &mut dest));
+    assert!(source.running_macro.is_some());
+    term.lock().feed(b"before");
+    let before = calls.load(Ordering::Relaxed);
+    assert!(before > 0);
+    dest.close_pane(id);
+    assert!(source.move_live_pane(id, &mut dest));
+    assert!(source.running_macro.is_none());
+    term.lock().feed(b"after");
+    assert_eq!(calls.load(Ordering::Relaxed), before);
+}

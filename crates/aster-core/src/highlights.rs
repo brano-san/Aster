@@ -49,16 +49,31 @@ pub(crate) fn compile(rules: &[HighlightRule]) -> (Vec<Rule>, Vec<String>) {
 
 pub(crate) fn line_matches<'a>(rules: impl IntoIterator<Item = &'a Rule>, text: &str) -> Vec<(usize, usize, Rgb)> {
     let mut spans: Vec<(usize, usize, Rgb)> = Vec::new();
+    let mut merged = Vec::new();
     for rule in rules {
-        for found in rule.regex.find_iter(text) {
-            let start = text[..found.start()].chars().count();
-            let end = start + found.as_str().chars().count();
-            if end > start && !spans.iter().any(|&(s, e, _)| start < e && s < end) {
-                spans.push((start, end, rule.color));
+        let mut previous = spans.iter().copied().peekable();
+        for found in rule.regex.find_iter(text).filter(|m| !m.is_empty()) {
+            while previous.peek().is_some_and(|&(_, end, _)| end <= found.start()) {
+                merged.push(previous.next().unwrap());
+            }
+            if previous.peek().is_none_or(|&(start, _, _)| start >= found.end()) {
+                merged.push((found.start(), found.end(), rule.color));
             }
         }
+        if merged.is_empty() { continue; }
+        merged.extend(previous);
+        std::mem::swap(&mut spans, &mut merged);
+        merged.clear();
     }
-    spans.sort_unstable_by_key(|&(start, ..)| start);
+    let (mut byte, mut character) = (0, 0);
+    for (start, end, _) in &mut spans {
+        character += text[byte..*start].chars().count();
+        let length = text[*start..*end].chars().count();
+        byte = *end;
+        *start = character;
+        character += length;
+        *end = character;
+    }
     spans
 }
 
@@ -92,6 +107,52 @@ impl Cache {
     }
 }
 
+type Find = dyn FnMut(&Terminal, i32, i32, usize) -> Option<aster_vt::buffer_text::BufferMatch> + Send + Sync;
+
+pub(crate) struct Jump {
+    generation: u64,
+    profile: Vec<HighlightRule>,
+    find: Box<Find>,
+}
+
+impl Jump {
+    fn reveal(&mut self, shared: &crate::app::Shared, older: bool) -> bool {
+        let mut terminal = shared.lock();
+        let (epoch, mut scroll) = terminal.history_coordinates();
+        let center = terminal.size().rows as i32 / 2 - terminal.display_offset() as i32;
+        let (top, bottom) = terminal.buffer_lines();
+        let (mut from, mut to) = if older { (top, center - 1) } else { (center + 1, bottom) };
+        let mut rows = if older { 1 } else { 128 };
+        while from <= to {
+            let (start, end) = if older {
+                (terminal.buffer_chunk_start(to, rows, 2001 - rows).max(from), to)
+            } else if to - from < rows {
+                (from, to)
+            } else {
+                let split = terminal.logical_start(from + rows);
+                (from, if split > from { split - 1 } else { to })
+            };
+            if let Some(hit) = (self.find)(&terminal, start, end, if older { usize::MAX } else { 1 }) {
+                return terminal.reveal_buffer_match(&hit, None);
+            }
+            if older { to = start - 1; } else { from = end + 1; }
+            if from > to { break; }
+            rows = 128;
+            drop(terminal);
+            terminal = shared.lock();
+            let (current, position) = terminal.history_coordinates();
+            if current != epoch { return false; }
+            let shift = scroll.saturating_sub(position);
+            let (top, bottom) = terminal.buffer_lines();
+            let translate = |line: i32| i64::from(line).saturating_add(shift).clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+            from = translate(from).max(top);
+            to = translate(to).min(bottom);
+            scroll = position;
+        }
+        false
+    }
+}
+
 pub(crate) fn combined_pattern<'a>(rules: impl IntoIterator<Item = &'a HighlightRule>) -> Option<String> {
     let parts: Vec<String> = rules.into_iter().filter(|rule| !rule.pattern.is_empty() && regex::Regex::new(&rule.pattern).is_ok()).map(|rule| format!("(?:{})", rule.pattern)).collect();
     (!parts.is_empty()).then(|| parts.join("|"))
@@ -105,10 +166,11 @@ pub(crate) fn watcher(global: &[Rule], profile: &[Rule], id: &str) -> Option<ast
         })
     }).collect();
     if watched.is_empty() { return None; }
+    const MAX_HITS: usize = 1000;
     Some(Arc::new(move |text| {
         watched.iter().flat_map(|(key, rule)| rule.regex.find_iter(text).map(move |hit| aster_vt::matched_lines::Hit {
             rule: key.clone(), start: hit.start(), collect: rule.collect, notify: rule.notify,
-        })).collect()
+        })).take(MAX_HITS).collect()
     }))
 }
 
@@ -171,29 +233,20 @@ impl App {
     pub(crate) fn jump_highlight(&mut self, older: bool) {
         let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) else { return };
         let profile = self.config.profiles.iter().find(|p| p.id == pane.profile.id).unwrap_or(&pane.profile);
-        let Some(pattern) = combined_pattern(self.config.highlights.iter().chain(&profile.highlights)) else {
-            return self.highlight_notice(t("No highlight rules are set up"));
-        };
         let Some(terminal) = self.focused_terminal() else { return };
-        let options = aster_vt::search::SearchOptions { regex: true, case_sensitive: true, whole_word: false };
-        let Ok(mut regex) = aster_vt::search::compile(&pattern, options) else { return };
-        let mut terminal = terminal.lock();
-        let rows = terminal.size().rows as i32;
-        let center = rows / 2 - terminal.display_offset() as i32;
-        let hit = if older {
-            let mut found = None;
-            let mut to = center - 1;
-            while found.is_none() && to > -(terminal.history() as i32) - 1 {
-                let from = to - 2000;
-                found = terminal.buffer_matches(&mut regex, from, to, usize::MAX, None).pop();
-                to = from - 1;
-            }
-            found
-        } else {
-            terminal.buffer_matches(&mut regex, center + 1, rows, 1, None).pop()
-        };
-        let revealed = hit.is_some_and(|hit| terminal.reveal_buffer_match(&hit, None));
-        drop(terminal);
+        if self.highlight_jump.as_ref().is_none_or(|jump| jump.generation != self.highlight_generation || jump.profile != profile.highlights) {
+            let Some(pattern) = combined_pattern(self.config.highlights.iter().chain(&profile.highlights)) else {
+                return self.highlight_notice(t("No highlight rules are set up"));
+            };
+            let options = aster_vt::search::SearchOptions { regex: true, case_sensitive: true, whole_word: false };
+            let Ok(mut regex) = aster_vt::search::compile(&pattern, options) else { return };
+            self.highlight_jump = Some(Jump {
+                generation: self.highlight_generation,
+                profile: profile.highlights.clone(),
+                find: Box::new(move |terminal, from, to, limit| terminal.buffer_matches(&mut regex, from, to, limit, None).pop()),
+            });
+        }
+        let revealed = self.highlight_jump.as_mut().unwrap().reveal(&terminal, older);
         if revealed {
             self.dirty = true;
         } else {

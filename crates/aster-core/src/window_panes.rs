@@ -27,8 +27,13 @@ impl App {
         if self.mux_source(pane).is_some() { return false; }
         let Some(index) = self.tabs.iter().position(|tab| tab.root.contains(pane)) else { return false };
         if dest.panes.contains_key(&pane) || dest.closing.is_some() || self.closing.is_some() { return false; }
-        let Some(mut item) = self.panes.remove(&pane) else { return false };
+        if !self.panes.contains_key(&pane) { return false; }
         if self.running_macro.as_ref().is_some_and(|m| m.pane == Some(pane)) { self.stop_macro(t("Macro cancelled")); }
+        if self.tabs[index].root != Node::Leaf(pane) {
+            self.tabs[index].exclude_output_panes(&self.panes, [pane]);
+        }
+        self.move_viewer_requests(pane, dest);
+        let mut item = self.panes.remove(&pane).unwrap();
         self.cancel_tab_interactions();
         dest.cancel_tab_interactions();
         let tab = if self.tabs[index].root == Node::Leaf(pane) {
@@ -40,6 +45,7 @@ impl App {
             self.tabs[index].remove_leaf(pane);
             Tab::new(Node::Leaf(pane), pane)
         };
+        self.move_group_launch(pane, &mut item);
         self.transfer_events(&item.route, pane, dest);
         item.status = Default::default();
         item.row_cache = Default::default();
@@ -52,7 +58,7 @@ impl App {
             };
         }
         move_entry!(offers);
-        move_entry!(prompts);
+        self.move_prompt(pane, dest);
         move_entry!(ssh_auth);
         move_entry!(ssh_host_keys);
         move_entry!(ssh_status);
@@ -61,7 +67,13 @@ impl App {
         move_entry!(git_status);
         move_entry!(command_bookmarks);
         move_entry!(saved_files);
-        move_entry!(file_viewers);
+        if self.viewer_reads.remove(&pane) { dest.viewer_reads.insert(pane); }
+        if let Some(viewer) = self.file_viewers.remove(&pane) {
+            if matches!(&*viewer.document, crate::file_viewer::Document::Image(_)) {
+                self.released_viewer_images.push(crate::file_viewer::Viewer::image_key(pane));
+            }
+            dest.file_viewers.insert(pane, viewer);
+        }
         move_entry!(git_views);
         dest.transfers.extend(self.transfers.extract_if(.., |r| r.pane == pane));
         if self.workspace_dirs.remove(&pane) { dest.workspace_dirs.insert(pane); }

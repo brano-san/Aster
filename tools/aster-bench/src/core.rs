@@ -31,6 +31,49 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/fuzzy_commands", |s| fuzzy(s, OverlayKind::Commands)),
         Bench::new("core/fuzzy_profiles", |s| fuzzy(s, OverlayKind::Profiles)),
         Bench::new("core/config_parse", config),
+        Bench::new("core/watch_dense", watch_dense),
+        Bench::new("core/highlight_dense", highlight_dense),
+        Bench::new("core/frame_scroll", frame_scroll),
+        Bench::new("core/settings_config", settings_config),
+        Bench::new("core/wake_panes", wake_panes),
+        Bench::new("core/quick_select", quick_select),
+        Bench::new("core/plain_viewer_short_lines", plain_viewer_short_lines),
+        Bench::new("core/open_window", open_window),
+        Bench::new("core/mask_wrap", mask_wrap),
+        Bench::new("core/accessible_scroll", accessible_scroll),
+        Bench::new("core/config_wheel", config_wheel),
+        Bench::new("core/import_profiles", import_profiles),
+        Bench::new("core/local_links", local_links),
+        Bench::new("core/tab_mru", tab_mru),
+        Bench::new("core/release_notes", release_notes),
+        Bench::new("core/key_bindings", key_bindings),
+        Bench::new("core/files_frame", files_frame),
+        Bench::new("core/jump_highlight", jump_highlight),
+        Bench::new("core/copy_repeat", copy_repeat),
+        Bench::new("core/buffer_view", buffer_view),
+        Bench::new("core/session_masked", session_masked),
+        Bench::new("core/cli_tail", cli_tail),
+        Bench::new("core/config_typing", config_typing),
+        Bench::new("core/overview_motion", overview_motion),
+        Bench::new("core/pane_layout", pane_layout),
+        Bench::new("core/settings_filter", settings_filter),
+        Bench::new("core/broadcast_paste", broadcast_paste),
+        Bench::new("core/extension_list", extension_list),
+        Bench::new("core/shortcut_nav", shortcut_nav),
+        Bench::new("core/editor_tail", editor_tail),
+        Bench::new("core/files_filter", files_filter),
+        Bench::new("core/bookmarks", bookmarks),
+        Bench::new("core/history_filter", history_filter),
+        Bench::new("core/workspace_rows", workspace_rows),
+        Bench::new("core/frame_background", frame_background),
+        Bench::new("core/link_hover", link_hover),
+        Bench::new("core/fuzzy_paths", fuzzy_paths),
+        Bench::new("core/fuzzy_long", fuzzy_long),
+        Bench::new("core/fuzzy_max", |s| {
+            let text = "a".repeat(s.pick(1024, 32));
+            Work::new(move || aster_core::fuzzy::fuzzy(black_box(&text), black_box(&text)))
+        }),
+        Bench::new("core/dense_ranges", dense_ranges),
     ]
 }
 
@@ -149,4 +192,595 @@ fn config(scale: Scale) -> Work {
     }
     assert_eq!(Config::parse(&text).unwrap().profiles.len(), count);
     Work::new(move || Config::parse(black_box(&text)).unwrap())
+}
+
+fn highlight_rule(pattern: &str, collect: bool) -> aster_core::highlights::HighlightRule {
+    aster_core::highlights::HighlightRule { pattern: pattern.into(), color: "#cc9966".into(), collect, notify: false }
+}
+
+fn watch_dense(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.highlights = vec![highlight_rule(".", true); scale.pick(16, 2)];
+    scene.app.set_config(config);
+    let term = scene.screens[0].0.clone();
+    term.lock().feed(b"\x1b[2J\x1b[H");
+    let line = "x".repeat(scale.pick(60 * 1024, 512)) + "\r\n";
+    let len = line.len();
+    Work::new(move || {
+        let mut t = term.lock();
+        t.feed(black_box(line.as_bytes()));
+        assert_eq!(t.collected_lines().count(), 1000);
+    }).throughput(len)
+}
+
+fn highlight_dense(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.highlights = ["a", "aa", "."].map(|pattern| highlight_rule(pattern, false)).into();
+    scene.app.set_config(config);
+    let cols = scene.screens[0].0.lock().size().cols;
+    let rows = scene.screens[0].0.lock().size().rows;
+    scene.screens[0].1 = format!("\x1b[H{}", "a".repeat(cols * rows));
+    Work::prepared(scene, Scene::repaint, Scene::draw)
+}
+
+fn frame_scroll(scale: Scale) -> Work {
+    let scene = Scene::new(scale, Frame::Steady);
+    scene.screens[0].0.lock().feed("abcdefghijklmnopqrstuvwxyz0123456789\r\n".repeat(90).as_bytes());
+    let mut delta = 1;
+    Work::prepared(scene, move |scene| {
+        scene.screens[0].0.lock().scroll(aster_vt::Scroll::Delta(delta));
+        delta = -delta;
+    }, Scene::draw)
+}
+
+fn settings_config(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.profiles = (0..scale.pick(1000, 4)).map(|i| Profile::new(&format!("node{i}"), "Server", "shell", &[])).collect();
+    config.vault.sealed = "x".repeat(scale.pick(1024 * 1024, 16));
+    scene.app.set_config(config);
+    scene.app.run(Action::from_id("settings-tab.window").unwrap());
+    scene.draw();
+    Work::new(move || scene.draw())
+}
+
+fn wake_panes(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    for i in 1..scale.pick(64, 3) {
+        scene.app.open_tab(Profile::new(&format!("local:{i}"), "Idle", "shell", &[]));
+    }
+    scene.draw();
+    let term = scene.app.focused_terminal().unwrap();
+    scene.app.woken();
+    Work::prepared(scene, move |_| term.lock().feed(b"\rwork"), |scene| {
+        scene.app.woken();
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn quick_select(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.quick_select.patterns = vec![".".into()];
+    scene.app.set_config(config);
+    let mut term = scene.screens[0].0.lock();
+    term.resize(Size::new(240, 60));
+    term.feed(format!("\x1b[H\x1b[2J{}]", "[".repeat(scale.pick(12_000, 32))).as_bytes());
+    drop(term);
+    Work::prepared(scene, |scene| {
+        scene.app.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+        scene.app.take_effects();
+    }, |scene| {
+        scene.app.run(Action::QuickSelect);
+        black_box(&scene.app);
+    })
+}
+
+fn plain_viewer_short_lines(scale: Scale) -> Work {
+    let text = "x\n".repeat(scale.pick(4 * 1024 * 1024, 40));
+    let bytes = text.len();
+    Work::new(move || aster_core::file_viewer::Document::from_text(black_box(text.clone()), false)).throughput(bytes)
+}
+
+fn dense_ranges(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.privacy.mask_secrets = aster_core::config::MaskSecrets::ScreenAndCopies;
+    config.privacy.secret_patterns = vec!["b".to_owned()];
+    scene.app.set_config(config);
+    scene.app.open_search();
+    let size = scene.screens[0].0.lock().size();
+    scene.screens[0].1 = format!("\x1b[H{}", "ab".repeat(size.cols * size.rows / 2));
+    Work::prepared(scene, |scene| {
+        scene.repaint();
+        let mut term = scene.screens[0].0.lock();
+        term.set_search("a", Default::default()).unwrap();
+        assert!(term.search_status().unwrap().count > 0);
+    }, Scene::draw)
+}
+
+fn link_hover(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let (_, h) = scene.app.initial_client_size(&mut scene.gfx).unwrap();
+    let y = h as f32 - 40.0;
+    let size = scene.screens[0].0.lock().size();
+    let text = format!("\x1b[H\x1b[0m{}", format!("https://example.test/{} \r\n", "a".repeat(size.cols - 23)).repeat(size.rows - 1));
+    scene.screens[0].0.lock().feed(text.as_bytes());
+    scene.draw();
+    let (x, button) = (100.0, MouseButton::Left);
+    scene.app.on_event(Event::MouseDown { x, y, button, clicks: 1 });
+    scene.app.on_event(Event::MouseUp { x, y, button });
+    assert!(scene.app.take_effects().iter().any(|e| matches!(e, Effect::Open(url) if url.starts_with("https://example.test/"))));
+    Work::prepared(scene, |scene| scene.screens[0].0.lock().feed(b"\rX"), move |scene| {
+        for col in 4..52 { scene.app.on_event(Event::MouseMove { x: col as f32 * 8.0, y }); }
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn fuzzy_paths(scale: Scale) -> Work {
+    let paths: Vec<_> = (0..scale.pick(200_000, 32)).map(|n| format!("src/core/{n:087}")).collect();
+    Work::new(move || {
+        let query = aster_core::fuzzy::Query::new("srccore/");
+        paths.iter().filter_map(|path| query.score(black_box(path))).map(i64::from).sum::<i64>()
+    })
+}
+
+fn fuzzy_long(scale: Scale) -> Work {
+    let text = "a".repeat(scale.pick(1024, 32));
+    let query = "a".repeat(scale.pick(128, 4));
+    Work::new(move || aster_core::fuzzy::fuzzy(black_box(&query), black_box(&text)))
+}
+
+fn open_window(_: Scale) -> Work {
+    Work::new(|| App::new(Config::default(), vec![], true, None, Arc::new(|| {})))
+}
+
+fn frame_background(scale: Scale) -> Work {
+    let scene = Scene::new(scale, Frame::Steady);
+    let columns = scene.screens[0].0.lock().size().cols;
+    let line = format!("\x1b[44m{}\x1b[0m\r\n", " ".repeat(columns));
+    scene.screens[0].0.lock().feed(line.repeat(96).as_bytes());
+    let mut delta = 1;
+    Work::prepared(scene, move |scene| {
+        scene.screens[0].0.lock().scroll(aster_vt::Scroll::Delta(delta));
+        delta = -delta;
+    }, Scene::draw)
+}
+
+fn bookmarks(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.terminal.scrollback_lines = 32_000;
+    scene.app.set_config(config);
+    let line = b"\x1b]133;A\x07$ \x1b]133;B\x07build target\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07";
+    scene.screens[0].0.lock().feed(&line.repeat(scale.pick(10_000, 20)));
+    scene.app.run(Action::CommandHistory);
+    let mark = Event::Key { key: Key::Char('B'), mods: Mods { ctrl: true, ..Mods::NONE }, pressed: true };
+    Work::new(move || {
+        scene.app.on_event(mark.clone());
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn history_filter(scale: Scale) -> Work {
+    use aster_core::command_history::Entry;
+    let mut scene = Scene::new(scale, Frame::Steady);
+    scene.app.run(Action::SearchCommandHistory);
+    let request = scene.app.take_effects().into_iter().find_map(|effect| match effect {
+        Effect::ReadHistory(id) => Some(id),
+        _ => None,
+    }).unwrap();
+    let entries = (0..scale.pick(10_000, 10)).map(|i| Entry {
+        command: aster_vt::CompletedCommand {
+            text: format!("build project library {i:098}"),
+            exit: Some(0),
+            timing: aster_vt::CommandTiming { started: 1_780_000_000 + i as u64, duration_ms: 10, cwd: Some("/work".into()) },
+        },
+        profile: "Local".into(),
+        host: None,
+    }).collect();
+    scene.app.history_loaded(request, Ok(entries));
+    scene.app.paste("build project librar".into());
+    Work::new(move || {
+        scene.app.on_event(Event::Char('y'));
+        scene.app.on_event(Event::Key { key: Key::Backspace, mods: Mods::NONE, pressed: true });
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn workspace_rows(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    for space in 0..scale.pick(10, 2) {
+        if space > 0 {
+            scene.app.run(Action::NewWorkspace);
+            scene.app.paste(format!("space{space}"));
+            scene.app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+        }
+        for tab in 0..scale.pick(10, 2) {
+            if tab > 0 { scene.app.open_tab(Profile::new("local:bench", "Bench", "shell", &[])); }
+            scene.app.run(Action::SplitRight);
+        }
+    }
+    scene.app.run(Action::ToggleWorkspacesPanel);
+    scene.app.woken();
+    scene.draw();
+    Work::new(move || scene.draw())
+}
+
+fn files_filter(scale: Scale) -> Work {
+    use aster_core::files::{FileEntry, FileReply, FileRequest};
+    let mut profile = Profile::new("ssh:box", "Remote", "ssh", &["box"]);
+    profile.ssh = Some("box".into());
+    let mut app = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
+    app.set_viewport(1000, 700, 1.0);
+    app.open_default_tab();
+    app.run(Action::OpenFiles);
+    let id = app.take_effects().into_iter().find_map(|e| match e {
+        Effect::Files { request: FileRequest::List { id, .. }, .. } => Some(id),
+        _ => None,
+    }).unwrap();
+    let entries = (0..scale.pick(50_000, 50)).map(|i| FileEntry {
+        name: format!("Отчёт-ABC-{i:032}"),
+        dir: i % 11 == 0, link: false, size: i as u64, mode: None, modified: None,
+    }).collect();
+    app.files_reply(app.files_page().unwrap().pane, FileReply::Listing { id, path: "/".into(), entries });
+    Work::new(move || {
+        for c in "отчёт-ab".chars() { app.on_event(Event::Char(c)); }
+        assert_eq!(app.files_page().unwrap().query, "отчёт-ab");
+        for _ in 0..8 { app.on_event(Event::Key { key: Key::Backspace, mods: Mods::NONE, pressed: true }); }
+        black_box(app.files_page().unwrap().rows());
+    })
+}
+
+fn editor_tail(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    scene.app.run(Action::PasteSpecial);
+    scene.app.on_event(Event::Pasted(("x".repeat(79) + "\n").repeat(scale.pick(100_000, 100))));
+    scene.draw();
+    let mut up = true;
+    Work::new(move || {
+        scene.app.on_event(Event::Key { key: if up { Key::Up } else { Key::Down }, mods: Mods::NONE, pressed: true });
+        up = !up;
+        scene.draw();
+    })
+}
+
+fn shortcut_nav(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    scene.app.set_detected_profiles((0..scale.pick(1000, 3)).map(|k| Profile::new(&format!("local:{k}"), "Server", "shell", &[])).collect());
+    scene.app.run(Action::from_id("settings-tab.shortcuts").unwrap());
+    for _ in 0..10 { scene.app.on_event(Event::Key { key: Key::Down, mods: Mods::NONE, pressed: true }); }
+    scene.draw();
+    let mut up = false;
+    Work::new(move || {
+        scene.app.on_event(Event::Key { key: if up { Key::Up } else { Key::Down }, mods: Mods::NONE, pressed: true });
+        up = !up;
+        scene.draw();
+    })
+}
+
+fn extension_list(scale: Scale) -> Work {
+    use aster_core::extensions::{CatalogEntry, Reply};
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    let url = "https://example.test/catalog".to_owned();
+    config.extensions.index_url.clone_from(&url);
+    scene.app.set_config(config);
+    scene.app.run(Action::from_id("settings-tab.extensions").unwrap());
+    scene.app.on_event(Event::Key { key: Key::Right, mods: Mods::NONE, pressed: true });
+    let entries = (0..scale.pick(2000, 10)).map(|i| CatalogEntry {
+        id: format!("item-{i}"), name: format!("Item {i}"), version: "2".into(),
+        author: "Sample".into(), description: "Test ".repeat(40), url: format!("https://example.test/item-{i}.zip"),
+    }).collect();
+    scene.app.extension_reply(Reply::Catalog { url, result: Ok(entries) });
+    scene.app.on_event(Event::Char('t'));
+    scene.draw();
+    let mut down = true;
+    Work::new(move || {
+        scene.app.on_event(Event::Key { key: if down { Key::PageDown } else { Key::PageUp }, mods: Mods::NONE, pressed: true });
+        down = !down;
+        scene.draw();
+    })
+}
+
+fn settings_filter(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    scene.app.set_detected_profiles((0..scale.pick(5000, 3)).map(|k| Profile::new(&format!("local:{k}"), "Server", "shell", &[])).collect());
+    scene.app.run(Action::from_id("settings-tab.extensions").unwrap());
+    let mods = Mods { ctrl: true, ..Mods::NONE };
+    Work::new(move || {
+        for key in [Key::PageDown, Key::PageUp] {
+            scene.app.on_event(Event::Key { key, mods, pressed: true });
+        }
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn broadcast_paste(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let count = scale.pick(16, 2);
+    let mut config = scene.app.config().clone();
+    config.terminal.warn_on_multiline_paste = false;
+    config.terminal.large_paste_warning_kib = 0;
+    scene.app.set_config(config);
+    for i in 0..count {
+        if i > 0 { scene.app.open_tab(Profile::new(&format!("local:{i}"), "Bench", "shell", &[])); }
+        if i % 2 == 0 { scene.app.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h"); }
+        scene.draw();
+    }
+    scene.app.run(Action::BroadcastToAllTabs);
+    let text = "sample\r\n".repeat(scale.pick(1_048_576, 10_000));
+    Work::new(move || {
+        scene.app.paste(text.clone());
+        let effects = scene.app.take_effects();
+        assert_eq!(effects.iter().filter(|e| matches!(e, Effect::StreamPaste { .. })).count(), count);
+        black_box(effects);
+    })
+}
+
+
+fn overview_motion(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    for _ in 1..scale.pick(32, 3) {
+        scene.app.open_default_tab();
+        scene.draw();
+    }
+    scene.app.run(Action::Overview);
+    scene.draw();
+    let mut x = 0.0;
+    Work::new(move || {
+        x = (x + 5.0) % 500.0;
+        scene.app.on_event(Event::MouseMove { x, y: 120.0 });
+        if scene.app.needs_redraw() { scene.draw(); }
+        black_box(&scene.gfx.dl.instances);
+    })
+}
+
+fn pane_layout(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    for i in 1..scale.pick(40, 3) {
+        scene.app.open_tab(Profile::new(&format!("local:{i}"), "Bench", "shell", &[]));
+    }
+    for i in 1..scale.pick(8, 2) {
+        scene.app.run(if i % 2 == 0 { Action::SplitBottom } else { Action::SplitRight });
+    }
+    scene.draw();
+    Work::new(move || scene.draw())
+}
+
+
+fn jump_highlight(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.highlights.push(highlight_rule("progress-[0-9]+", false));
+    scene.app.set_config(config);
+    let term = scene.app.focused_terminal().unwrap();
+    term.lock().feed("progress-125\r\n".repeat(scale.pick(10_000, 30)).as_bytes());
+    Work::prepared((scene, term), |(_, term)| term.lock().scroll(aster_vt::Scroll::Bottom), |(scene, term)| {
+        scene.app.run(Action::PreviousHighlight);
+        assert!(term.lock().display_offset() > 0);
+    })
+}
+
+fn copy_repeat(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    scene.app.focused_terminal().unwrap().lock().feed("needle found\r\n".repeat(scale.pick(5000, 30)).as_bytes());
+    scene.app.run(Action::CopyMode);
+    for c in "?needle".chars() { scene.app.on_event(Event::Char(c)); }
+    scene.app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+    Work::new(move || {
+        for c in ['n', 'N'] { scene.app.on_event(Event::Char(c)); }
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn buffer_view(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let term = scene.app.focused_terminal().unwrap();
+    term.lock().feed(format!("{}\r\n", "a".repeat(110)).repeat(scale.pick(10_000, 30)).as_bytes());
+    Work::new(move || {
+        scene.app.run(Action::OpenBufferTab);
+        assert!(!Arc::ptr_eq(&term, &scene.app.focused_terminal().unwrap()));
+        scene.app.run(Action::CloseTab);
+        assert!(Arc::ptr_eq(&term, &scene.app.focused_terminal().unwrap()));
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn session_masked(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.privacy.mask_secrets = aster_core::config::MaskSecrets::CopiesAndExports;
+    scene.app.set_config(config);
+    let text = "\x1b]133;A\x07$ \x1b]133;B\x07build\x1b]133;C\x07\r\nresult\r\n\x1b]133;D;0\x07".repeat(scale.pick(500, 5));
+    for i in 0..scale.pick(8, 1) {
+        if i > 0 { scene.app.open_default_tab(); }
+        scene.app.focused_terminal().unwrap().lock().feed(text.as_bytes());
+    }
+    Work::new(move || scene.app.snapshot())
+}
+
+fn cli_tail(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.privacy.mask_secrets = aster_core::config::MaskSecrets::CopiesAndExports;
+    scene.app.set_config(config);
+    let term = scene.app.focused_terminal().unwrap();
+    term.lock().feed("sample line\r\n".repeat(scale.pick(20_000, 50)).as_bytes());
+    term.lock().feed(b"last");
+    Work::new(move || {
+        let pane = scene.app.cli_panes().pop().unwrap();
+        assert_eq!(pane.text(Some(1)), "last");
+    })
+}
+
+fn config_typing(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut source = "version = 1\r\n".to_owned();
+    for i in 0..scale.pick(512, 3) {
+        write!(source, "[[profiles]]\r\nname = 'Node {i}'\r\ncommand = 'shell'\r\n").unwrap();
+    }
+    scene.app.set_config_path(Some("data/config.toml".into()));
+    scene.app.set_config_editor_source(Ok(Some(source.clone())));
+    scene.app.run(Action::Settings);
+    let ctrl = Mods { ctrl: true, ..Mods::NONE };
+    scene.app.on_event(Event::Key { key: Key::PageUp, mods: ctrl, pressed: true });
+    scene.app.on_event(Event::Key { key: Key::F(6), mods: Mods::NONE, pressed: true });
+    scene.app.take_effects();
+    Work::prepared(scene, move |scene| scene.app.set_config_editor_source(Ok(Some(source.clone()))), move |scene| {
+        for _ in 0..10 { scene.app.on_event(Event::Char(' ')); }
+        scene.app.on_event(Event::Key { key: Key::Char('S'), mods: ctrl, pressed: true });
+        let saved = scene.app.take_effects().into_iter().find_map(|effect| match effect {
+            Effect::SaveRawConfig { text, .. } => Some(text),
+            _ => None,
+        }).unwrap();
+        scene.app.config_editor_saved(saved);
+    })
+}
+
+
+fn mask_wrap(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let mut config = scene.app.config().clone();
+    config.privacy.mask_secrets = aster_core::config::MaskSecrets::ScreenAndCopies;
+    scene.app.set_config(config);
+    let term = scene.app.focused_terminal().unwrap();
+    term.lock().feed(format!("\x1b[2J\x1b[Htoken={}", "a".repeat(scale.pick(250_000, 2000))).as_bytes());
+    scene.draw();
+    let mut flip = false;
+    Work::new(move || {
+        flip = !flip;
+        term.lock().feed(if flip { b"\x08b" } else { b"\x08a" });
+        scene.draw();
+    })
+}
+
+fn accessible_scroll(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let term = scene.app.focused_terminal().unwrap();
+    let line = format!("{}\r\n", "a".repeat(scale.pick(119, 60)));
+    term.lock().feed(line.repeat(scale.pick(15_000, 100)).as_bytes());
+    scene.draw();
+    let mut step = 1;
+    Work::new(move || {
+        term.lock().scroll(aster_vt::Scroll::Delta(step));
+        step = -step;
+        let tree = scene.app.accessibility_tree();
+        assert!(tree.nodes.iter().any(|node| node.text.is_some()));
+        black_box(tree);
+    })
+}
+
+fn config_wheel(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    for _ in 1..scale.pick(32, 2) { scene.app.open_default_tab(); }
+    let mut config = scene.app.config().clone();
+    config.profiles = (0..scale.pick(1000, 3)).map(|i| Profile::new(&format!("local:bench-{i}"), "Benchmark", "shell", &[])).collect();
+    config.mouse.wheel_lines = 2;
+    scene.app.set_config(config);
+    let mut lines = 3_i64;
+    Work::new(move || {
+        let config = aster_core::settings::set(scene.app.config(), "mouse.wheel-lines", lines.into()).unwrap();
+        scene.app.set_config(config);
+        lines = 5 - lines;
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn import_profiles(scale: Scale) -> Work {
+    use aster_core::terminal_import::{Change, Preview, Reply};
+    let count = scale.pick(500, 10);
+    let profile = Profile::new("local:bench", "Bench", "shell", &[]);
+    Work::new(move || {
+        let mut app = App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}));
+        app.run(Action::ImportTerminalSettings);
+        let id = app.take_effects().into_iter().find_map(|effect| match effect {
+            Effect::TerminalImport { id, .. } => Some(id),
+            _ => None,
+        }).unwrap();
+        let mut preview = Preview::default();
+        for _ in 0..count { preview.add(Change::Profile(Box::new(profile.clone())), "local"); }
+        app.terminal_import_ready(id, Ok(Reply::Preview(preview)));
+        app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+        assert_eq!(app.config().profiles.len(), count);
+        black_box(app.take_effects());
+    })
+}
+
+fn local_links(scale: Scale) -> Work {
+    let count = scale.pick(1000, 5);
+    let text = "a.rs:1 b.rs:2 /work/a.rs:4 ".repeat(count);
+    Work::new(move || {
+        let links = aster_core::links::find_local_links(&text);
+        assert_eq!(links.len(), count * 3);
+        black_box(links);
+    })
+}
+
+fn tab_mru(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    for i in 1..scale.pick(500, 5) {
+        scene.app.open_tab(Profile::new(&format!("local:{i}"), "Bench", "shell", &[]));
+    }
+    scene.app.take_effects();
+    Work::new(move || {
+        scene.app.run(Action::NextMruTab);
+        scene.app.on_event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true });
+        black_box(scene.app.take_effects());
+    })
+}
+
+fn release_notes(scale: Scale) -> Work {
+    use aster_core::update::{NoticeButton, Release, UpdateEvent};
+    let mut scene = Scene::new(scale, Frame::Steady);
+    let release = Release { version: "1.0".into(), notes: "Improved keyboard navigation and rendering of colored text inside the selected pane.\n".repeat(scale.pick(500, 35)), url: String::new(), signature: String::new() };
+    scene.app.on_update(UpdateEvent::Checked { manual: true, found: Ok(Some(release)) });
+    scene.app.press_update(NoticeButton::Notes);
+    scene.draw();
+    assert!(scene.app.update_notice().unwrap().wrapped.len() >= 30);
+    Work::new(move || scene.draw())
+}
+
+fn key_bindings(scale: Scale) -> Work {
+    use aster_core::keymap::{Chord, Keymap};
+    let mut defaults = Keymap::new(&Default::default());
+    let keys: Vec<_> = (0..scale.pick(2000, 20)).map(|i| format!("Ctrl-{} Down", char::from_u32(0x4e00 + i as u32).unwrap())).collect();
+    let mut large = Keymap::new(&[("split-right".to_owned(), keys)].into());
+    let ordinary = Chord::parse("A").unwrap();
+    let prefix = Chord::parse("Ctrl-一").unwrap();
+    Work::new(move || {
+        for _ in 0..100 {
+            black_box(defaults.press(black_box(ordinary)));
+            black_box(large.press(black_box(ordinary)));
+        }
+        black_box(large.press(prefix));
+        black_box(large.press(ordinary));
+    })
+}
+
+fn files_frame(scale: Scale) -> Work {
+    use aster_core::files::{FileEntry, FileReply, FileRequest};
+    let mut profile = Profile::new("ssh:box", "Remote", "ssh", &["box"]);
+    profile.ssh = Some("box".into());
+    let mut app = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
+    app.set_viewport(1100, 960, 1.0);
+    app.open_default_tab();
+    app.run(Action::OpenFiles);
+    let id = app.take_effects().into_iter().find_map(|e| match e {
+        Effect::Files { request: FileRequest::List { id, .. }, .. } => Some(id),
+        _ => None,
+    }).unwrap();
+    let entries = (0..scale.pick(30, 4)).map(|i| FileEntry {
+        name: format!("Отчёт-ABC-{i:032}"),
+        dir: false, link: false, size: i as u64, mode: Some(0o644), modified: Some(951782400),
+    }).collect();
+    app.files_reply(app.files_page().unwrap().pane, FileReply::Listing { id, path: "/".into(), entries });
+    let mut gfx = Gfx::new(Mono, 1024);
+    Work::new(move || {
+        app.frame(&mut gfx, false);
+        black_box(gfx.dl.instances.len());
+        black_box(app.take_effects());
+    })
 }

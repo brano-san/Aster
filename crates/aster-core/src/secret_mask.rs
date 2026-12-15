@@ -34,14 +34,20 @@ fn scan_history(vt: &aster_vt::Terminal, target: i32, budget: usize, mut record:
     (row >= target).then_some(pem)
 }
 
+pub(crate) fn preview_state(vt: &aster_vt::Terminal, row: i32) -> Option<PemState> {
+    scan_history(vt, row, SCAN_LIMIT, |_, _| {})
+}
+
 fn copy_state(vt: &aster_vt::Terminal, row: i32) -> PemState {
-    scan_history(vt, row, SCAN_LIMIT, |_, _| {}).unwrap_or(PemState(true))
+    preview_state(vt, row).unwrap_or(PemState(true))
 }
 
 #[cfg(test)]
 thread_local! { static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 impl PemState {
+    pub(crate) fn unknown() -> Self { Self(true) }
+
     pub fn observe(&mut self, line: &str) -> Option<Range<usize>> {
         #[cfg(test)]
         VISITS.with(|n| n.set(n.get() + 1));
@@ -100,7 +106,11 @@ impl Patterns {
     }
 
     pub fn spans(&self, line: &str, pem: &mut PemState) -> Vec<Range<usize>> {
-        let mut spans: Vec<_> = pem.observe(line).into_iter().collect();
+        self.observed_spans(line, pem.observe(line))
+    }
+
+    pub(crate) fn observed_spans(&self, line: &str, pem: Option<Range<usize>>) -> Vec<Range<usize>> {
+        let mut spans: Vec<_> = pem.into_iter().collect();
         for index in self.set.matches(line) {
             let rule = &self.rules[index];
             if index == PATTERNS.len() - 2 {
@@ -148,11 +158,29 @@ impl Patterns {
         Self::merge(spans)
     }
 
-    pub fn mask_bytes(&self, bytes: &mut [u8]) {
+    pub(crate) fn mask_saved_lines(&self, mut lines: Vec<String>) -> Vec<String> {
+        if lines.iter().any(|line| line.contains('\n')) {
+            let mut bytes = lines.join("\n").into_bytes();
+            self.mask_bytes(&mut bytes);
+            return String::from_utf8_lossy(&bytes).split('\n').map(str::to_owned).collect();
+        }
         let mut pem = PemState::default();
+        for line in &mut lines {
+            let mut bytes = std::mem::take(line).into_bytes();
+            self.mask_stream(&mut bytes, &mut pem);
+            *line = String::from_utf8(bytes).expect("masking preserves UTF-8 boundaries");
+        }
+        lines
+    }
+
+    pub fn mask_bytes(&self, bytes: &mut [u8]) {
+        self.mask_stream(bytes, &mut PemState::default());
+    }
+
+    fn mask_stream(&self, bytes: &mut [u8], pem: &mut PemState) {
         for line in bytes.split_mut(|b| *b == b'\n') {
             if let Ok(text) = std::str::from_utf8(line) {
-                for span in self.stream_spans(text, &mut pem) { line[span].fill(b'*'); }
+                for span in self.stream_spans(text, pem) { line[span].fill(b'*'); }
             } else {
                 let mut text = String::new();
                 let mut offsets = Vec::new();
@@ -168,13 +196,18 @@ impl Patterns {
                     }
                 }
                 offsets.push(at);
-                for span in self.stream_spans(&text, &mut pem) { line[offsets[span.start]..offsets[span.end]].fill(b'*'); }
+                for span in self.stream_spans(&text, pem) { line[offsets[span.start]..offsets[span.end]].fill(b'*'); }
             }
         }
     }
 
     pub fn redact_line(&self, line: &str, pem: &mut PemState) -> String {
         let mut result = String::new();
+        self.append_redacted(line, pem, &mut result);
+        result
+    }
+
+    fn append_redacted(&self, line: &str, pem: &mut PemState, result: &mut String) {
         let mut last = 0;
         for range in self.spans(line, pem) {
             result.push_str(&line[last..range.start]);
@@ -182,22 +215,42 @@ impl Patterns {
             last = range.end;
         }
         result.push_str(&line[last..]);
-        result
     }
 
     pub fn redact(&self, text: &str) -> String {
+        self.redact_from(text, PemState::default())
+    }
+
+    fn redact_from(&self, text: &str, mut pem: PemState) -> String {
+        let mut result = String::with_capacity(text.len());
+        for (index, line) in text.split('\n').enumerate() {
+            if index != 0 { result.push('\n'); }
+            self.append_redacted(line, &mut pem, &mut result);
+        }
+        result
+    }
+
+    pub(crate) fn redact_tail(&self, text: &str, count: usize, trim: bool) -> String {
+        if count == 0 { return String::new(); }
         let mut pem = PemState::default();
-        text.split('\n').map(|line| self.redact_line(line, &mut pem)).collect::<Vec<_>>().join("\n")
+        let start = text.trim_end().rmatch_indices('\n').nth(count - 1).map_or(0, |(at, _)| at + 1);
+        for line in text[..start].split_terminator('\n') { pem.observe(line); }
+        let masked = self.redact_from(&text[start..], pem);
+        let suffix = if trim { masked.trim_end() } else { masked.as_str() };
+        let mut lines: Vec<_> = suffix.lines().rev().take(count).collect();
+        lines.reverse();
+        lines.join("\n")
     }
 
     pub fn write_redacted(&self, mut source: impl std::io::BufRead, mut output: impl std::io::Write) -> std::io::Result<()> {
-        let mut line = String::new();
+        let mut bytes = Vec::new();
         let mut pem = PemState::default();
-        while source.read_line(&mut line)? != 0 {
-            let body = line.trim_end_matches(['\r', '\n']);
+        while let Some(newline) = crate::archive_lines::read(&mut source, &mut bytes, crate::archive_lines::LIMIT)? {
+            let line = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
+            let body = line.trim_end_matches('\r');
             output.write_all(self.redact_line(body, &mut pem).as_bytes())?;
-            output.write_all(&line.as_bytes()[body.len()..])?;
-            line.clear();
+            output.write_all(&bytes[body.len()..])?;
+            if newline { output.write_all(b"\n")?; }
         }
         Ok(())
     }
@@ -233,30 +286,6 @@ impl Patterns {
         masked
     }
 
-    pub(crate) fn mask_search_preview(&self, vt: &aster_vt::Terminal, hit: &mut aster_vt::buffer_text::BufferMatch, first: usize, last: usize) {
-        use aster_vt::buffer_text::MatchPreview;
-        let highlight = hit.preview.as_ref().is_some_and(|p| p.highlight.is_some());
-        let mut preview = MatchPreview { text: String::new(), highlight: None };
-        if let Some(line) = vt.logical_line_at(hit.line) {
-            let spans = self.spans(&line.text, &mut copy_state(vt, line.first));
-            let start = hit.first.saturating_sub(32).max(first);
-            if start > first { preview.text.push('…'); }
-            let end = (start + 128).min(last);
-            for cell in line.cells.iter().filter(|c| c.row == hit.line && (start..end).contains(&c.columns.start)) {
-                let before = preview.text.len();
-                let i = spans.partition_point(|s| s.end <= cell.bytes.start);
-                if cell.private || spans.get(i).is_some_and(|s| s.start < cell.bytes.end) {
-                    preview.text.push('•');
-                } else {
-                    preview.text.push_str(&line.text[cell.bytes.clone()]);
-                }
-                if highlight && cell.columns.start >= hit.first && (hit.end_line > hit.line || cell.columns.start <= hit.last) {
-                    preview.highlight.get_or_insert(before..before).end = preview.text.len();
-                }
-            }
-        }
-        hit.preview = Some(preview);
-    }
 
     pub(crate) fn fragment(&self, vt: &aster_vt::Terminal, visible: usize, column: usize, text: &str) -> String {
         let row = vt.viewport_point(visible, column).line.0;
@@ -358,7 +387,41 @@ pub(crate) struct CellSecret {
     pub value: std::sync::Arc<str>,
 }
 
+fn screen_line(vt: &aster_vt::Terminal, first: i32, top: i32, bottom: i32) -> Option<aster_vt::buffer_text::LogicalLine> {
+    use aster_vt::buffer_text::{LogicalCell, LogicalLine};
+    use aster_vt::Flags;
+    if first >= top && bottom > vt.buffer_lines().1 { return vt.logical_line_at(first); }
+    let mut text = String::new();
+    let last = vt.read_logical_text(first, &mut text) - 1;
+    if last < first { return None; }
+    let start = first.max(top);
+    let mut offset = if first < start {
+        let mut suffix = String::new();
+        vt.read_logical_text(start, &mut suffix);
+        if !text.ends_with(&suffix) { return vt.logical_line_at(first); }
+        text.len() - suffix.len()
+    } else { 0 };
+    let mut cells = Vec::new();
+    let mut valid = true;
+    vt.buffer_cells(start, last.min(bottom - 1), |v| {
+        let flags = v.cell.flags;
+        if !Flags::all().contains(flags) { valid = false; return; }
+        if !valid || offset >= text.len() { return; }
+        if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { return; }
+        let begin = offset;
+        for c in std::iter::once(v.cell.c).chain(v.cell.zerowidth().unwrap_or_default().iter().copied()) {
+            if !text[offset..].starts_with(c) { valid = false; return; }
+            offset += c.len_utf8();
+        }
+        let width = if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+        cells.push(LogicalCell { private: false, bytes: begin..offset, row: start + v.line as i32, columns: v.col..v.col + width });
+    });
+    if !valid { return vt.logical_line_at(first); }
+    Some(LogicalLine { first, last, text, cells })
+}
+
 struct ScreenLine {
+    visible_start: usize,
     before: PemState,
     after: PemState,
     generations: Vec<u64>,
@@ -429,10 +492,10 @@ impl Screen {
             let valid = cached.as_ref().is_some_and(|entry| {
                 let end = row + entry.height as i32;
                 let slice = &generations[(row.max(top)-top) as usize..(end.clamp(top,bottom)-top) as usize];
-                entry.before == pem && entry.generations == slice && ((row >= top && end < bottom) || self.output == vt.output_seq())
+                entry.visible_start == (row.max(top) - row) as usize && entry.before == pem && entry.generations == slice && ((row >= top && end < bottom) || self.output == vt.output_seq())
             });
             if !valid {
-                let Some(line) = vt.logical_line_at(row) else { break };
+                let Some(line) = screen_line(vt, row, top, bottom) else { break };
                 let height = (line.last - line.first + 1) as usize;
                 let gens = generations[(row.max(top)-top) as usize..(line.last.min(bottom-1)-top+1) as usize].to_vec();
                 let before = pem;
@@ -440,18 +503,21 @@ impl Screen {
                     pem = entry.after;
                     entry.spans
                 } else { patterns.spans(&line.text, &mut pem) };
-                let mut cells = vec![Vec::<CellSecret>::new(); height];
+                let visible_start = (row.max(top) - row) as usize;
+                let mut cells = vec![Vec::<CellSecret>::new(); gens.len()];
                 for range in &spans {
-                    let value: std::sync::Arc<str> = line.text[range.clone()].into();
                     let start = line.cells.partition_point(|cell| cell.bytes.end <= range.start);
+                    if line.cells.get(start).is_none_or(|cell| cell.bytes.start >= range.end) { continue; }
+                    let value: std::sync::Arc<str> = line.text[range.clone()].into();
                     for cell in line.cells[start..].iter().take_while(|cell| cell.bytes.start < range.end) {
-                        let hits = &mut cells[(cell.row-row) as usize];
+                        if !(top..bottom).contains(&cell.row) { continue; }
+                        let hits = &mut cells[(cell.row-row.max(top)) as usize];
                         if let Some(hit) = hits.last_mut().filter(|h| std::sync::Arc::ptr_eq(&h.value, &value) && h.columns.end == cell.columns.start) {
                             hit.columns.end = cell.columns.end;
                         } else { hits.push(CellSecret { columns: cell.columns.clone(), value: value.clone() }); }
                     }
                 }
-                cached = Some(ScreenLine { before, after: pem, text: line.text, height, generations: gens, cells, spans });
+                cached = Some(ScreenLine { visible_start, before, after: pem, text: line.text, height, generations: gens, cells, spans });
             }
             let entry = cached.unwrap();
             row += entry.height as i32;
@@ -463,7 +529,7 @@ impl Screen {
 
     pub(crate) fn row(&self, visible: usize) -> &[CellSecret] {
         let row = self.view + visible as i64;
-        self.lines.range(..=row).next_back().and_then(|(&start, entry)| entry.cells.get((row-start) as usize)).map_or(&[], Vec::as_slice)
+        self.lines.range(..=row).next_back().and_then(|(&start, entry)| entry.cells.get(((row-start) as usize).checked_sub(entry.visible_start)?)).map_or(&[], Vec::as_slice)
     }
 }
 

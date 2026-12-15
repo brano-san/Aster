@@ -1,4 +1,4 @@
-use crate::fuzzy::fuzzy;
+use crate::fuzzy::Query;
 use crate::i18n::{t, tf};
 use crate::panes::PaneId;
 use crate::quick_connect::{Provider, QuickTarget};
@@ -103,6 +103,7 @@ pub struct Overlay {
     pub(crate) scheme_import: Option<std::sync::Arc<crate::scheme_transfer::ImportPreview>>,
     pub(crate) workspace_target: Option<crate::workspace_panel::Id>,
     pub(crate) finder: Option<crate::file_finder::Finder>,
+    pub(crate) history_seq: u64,
     pub(crate) history: Option<crate::command_history::HistorySearch>,
     pub(crate) project: Option<crate::project_commands::Project>,
     pub(crate) extension_grant: Option<crate::extensions::Grant>,
@@ -141,7 +142,7 @@ impl Overlay {
 
     pub fn new(kind: OverlayKind, items: Vec<Pick>) -> Self {
         let base = items.len();
-        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), shown: Vec::new(), list_layout: Default::default(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history: None, snippet_text: None, profile_section: None, profile_group: None, group_members: Vec::new(), quick_provider: None, quick_ssh: false, base };
+        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), shown: Vec::new(), list_layout: Default::default(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history_seq: 0, history: None, snippet_text: None, profile_section: None, profile_group: None, group_members: Vec::new(), quick_provider: None, quick_ssh: false, base };
         o.refilter();
         o
     }
@@ -225,9 +226,8 @@ impl Overlay {
             self.select(active);
             return;
         }
-        if let Some(history) = &self.history {
-            self.items = history.picks(&self.query);
-            self.shown = (0..self.items.len()).map(|i| (i, Vec::new())).collect();
+        if let Some(history) = &mut self.history {
+            history.filter(&self.query, &mut self.items, &mut self.shown);
             self.selected = 0;
             self.scroll = 0;
             return;
@@ -264,28 +264,29 @@ impl Overlay {
         }
         let commands = matches!(self.kind, OverlayKind::Commands | OverlayKind::Tabs);
         let profiles = self.kind.is_profile_picker();
+        let query = Query::new(&self.query);
         let source_match = |p: &Pick| {
             if !commands {
                 return None;
             }
             if !p.source_label.is_empty() {
-                return (p.source_label != p.label).then(|| fuzzy(&self.query, &p.source_label)).flatten();
+                return (p.source_label != p.label).then(|| query.score(&p.source_label)).flatten();
             }
             crate::keymap::Action::from_id(&p.value).map(|a| a.source_label()).filter(|label| *label != p.label)
-                .and_then(|label| fuzzy(&self.query, &label))
+                .and_then(|label| query.score(&label))
         };
         let extra = |p: &Pick| (profiles || matches!(self.kind, OverlayKind::CommandHistory(_)))
-            .then(|| fuzzy(&self.query, &p.hint).or_else(|| fuzzy(&self.query, &p.group)))
+            .then(|| query.score(&p.hint).or_else(|| query.score(&p.group)))
             .flatten()
-            .map(|m| m.score - 20);
+            .map(|score| score - 20);
         let mut scored: Vec<(i32, usize, Vec<Range<usize>>)> = self
             .items
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
-                fuzzy(&self.query, &p.label)
+                query.highlight(&p.label)
                     .map(|m| (m.score, i, m.ranges))
-                    .or_else(|| source_match(p).map(|m| (m.score, i, Vec::new())))
+                    .or_else(|| source_match(p).map(|score| (score, i, Vec::new())))
                     .or_else(|| extra(p).map(|score| (score, i, Vec::new())))
             })
             .collect();
@@ -406,7 +407,8 @@ impl Overlay {
         self.shown.get(self.selected).map(|(i, _)| self.items[*i].value.clone())
     }
 
-    pub fn selected_pick(&self) -> Option<&Pick> {
+    #[cfg(test)]
+    pub(crate) fn selected_pick(&self) -> Option<&Pick> {
         self.shown.get(self.selected).map(|(i, _)| &self.items[*i])
     }
 

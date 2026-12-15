@@ -285,7 +285,7 @@ fn quick_targets(text: &[u8], open: bool) -> Vec<String> {
     let mut terminal = terminal.lock();
     terminal.resize(aster_vt::Size::new(120, 10));
     terminal.feed(text);
-    super::collect(&terminal, open, &[]).into_iter().map(|target| target.text).collect()
+    super::collect(super::Visible::capture(&terminal), open, &[]).into_iter().map(|target| target.text).collect()
 }
 
 #[test]
@@ -388,4 +388,58 @@ fn masked_search_recomputes_highlight_bytes_after_replacement() {
     let label = &o.selected_pick().unwrap().label;
     assert!(!label.contains("inside"));
     assert_eq!(&label[o.shown[0].1[0].clone()], "needle");
+}
+
+#[test]
+fn quick_select_nested_addresses_dense_patterns_and_priority() {
+    assert_eq!(quick_targets("界 [[[[::1]:80]".as_bytes(), false), ["[::1]:80"]);
+    let mut a = app();
+    let mut config = a.config.clone();
+    config.quick_select.patterns = vec!["x+".into(), ".".into()];
+    a.set_config(config);
+    let term = a.focused_terminal().unwrap();
+    term.lock().resize(aster_vt::Size::new(240, 60));
+    term.lock().feed(format!("\x1b]8;;https://unit.test\x07x\x1b]8;;\x07xx{}]", "[".repeat(12_000)).as_bytes());
+    a.run(Action::QuickSelect);
+    let targets = &a.quick_selection.as_ref().unwrap().targets;
+    assert_eq!(targets.len(), 180);
+    assert_eq!(targets[0].text, "https://unit.test");
+    assert_eq!(targets[1].column, 3);
+    assert_eq!(targets[179].column, 181);
+    assert_eq!(targets[179].text, "[");
+    assert!(targets.windows(2).all(|p| p[0].label != p[1].label));
+}
+
+#[test]
+fn session_search_tracks_scrolling_between_chunks_and_drops_reflowed_hits() {
+    for shift in [20, 180, 0] {
+        let mut app = app();
+        let term = app.focused_terminal().unwrap();
+        term.lock().resize(aster_vt::Size::new(128, 10));
+        for n in 0..140 { term.lock().feed(format!("marker{n:03}\r\n").as_bytes()); }
+        app.run(Action::NewTab);
+        app.focused_terminal().unwrap().lock().feed(b"marker other");
+        app.run(Action::SearchSessions);
+        app.paste("marker".into());
+        let mut changed = false;
+        let reply = request(&mut app).run_chunks(|pane| {
+            if changed || !Arc::ptr_eq(app.terminal(pane).unwrap(), &term) { return; }
+            changed = true;
+            if shift == 0 {
+                term.lock().resize(aster_vt::Size::new(80, 10));
+            } else {
+                term.lock().feed(&b"later\r\n".repeat(shift));
+            }
+        }).unwrap();
+        assert!(changed);
+        app.session_search_reply(reply);
+        let mut labels: Vec<_> = app.overlay.as_ref().unwrap().items.iter().map(|p| p.label.as_str()).collect();
+        labels.sort_unstable();
+        assert_eq!(labels.remove(0), "marker other");
+        if shift == 0 {
+            assert!(labels.is_empty());
+        } else {
+            assert_eq!(labels, (0..140).map(|n| format!("marker{n:03}")).collect::<Vec<_>>());
+        }
+    }
 }

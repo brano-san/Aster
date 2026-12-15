@@ -19,6 +19,26 @@ pub struct Prompt {
     pending_fill: Option<(u64, String)>,
 }
 
+pub(crate) struct Observation {
+    pane: PaneId,
+    at: usize,
+    pub(crate) asking: bool,
+    tail: String,
+}
+
+impl Observation {
+    pub(crate) fn read(pane: PaneId, terminal: &aster_vt::Terminal, previous: Option<&Prompt>) -> Self {
+        let (line, at) = terminal.prompt_line();
+        let asking = aster_proto::prompt::is_password_prompt(&line);
+        let tail = if !asking && previous.is_some_and(|p| !p.offer) {
+            terminal.tail_lines(3).join("\n").to_lowercase()
+        } else {
+            String::new()
+        };
+        Self { pane, at, asking, tail }
+    }
+}
+
 impl Prompt {
     pub(crate) fn can_fill(&self) -> bool {
         self.saved == Some(true) && !self.submitted && self.typed.is_empty()
@@ -26,6 +46,16 @@ impl Prompt {
 }
 
 impl App {
+    pub(crate) fn move_prompt(&mut self, pane: PaneId, dest: &mut App) {
+        let Some(mut prompt) = self.prompts.remove(&pane) else { return };
+        if prompt.pending_fill.take().is_some() { prompt.submitted = false; }
+        if !dest.config.terminal.sudo_passwords { return; }
+        if prompt.saved.is_none() && !prompt.offer {
+            dest.effects.push(Effect::CheckSecret { pane, key: prompt.key.clone() });
+        }
+        dest.prompts.insert(pane, prompt);
+    }
+
     pub fn password_prompt(&self, pane: PaneId) -> Option<&Prompt> {
         self.prompts.get(&pane)
     }
@@ -103,22 +133,8 @@ impl App {
         found
     }
 
-    pub(crate) fn scan_prompts(&mut self) {
-        if !self.config.terminal.sudo_passwords {
-            self.prompts.clear();
-            return;
-        }
-        let ids: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.exited.is_none() && p.pending.is_none()).map(|(id, _)| *id).collect();
-        for pane in ids {
-            let Some(p) = self.panes.get(&pane) else { continue };
-            let waiting = self.prompts.get(&pane).is_some_and(|prompt| !prompt.offer);
-            let (at, asking, tail) = {
-                let t = p.terminal.lock();
-                let (line, at) = t.prompt_line();
-                let asking = aster_proto::prompt::is_password_prompt(&line);
-                let tail = if waiting && !asking { t.tail_lines(3).join("\n").to_lowercase() } else { String::new() };
-                (at, asking, tail)
-            };
+    pub(crate) fn apply_prompt_observations(&mut self, observations: Vec<Observation>) {
+        for Observation { pane, at, asking, tail } in observations {
             match self.prompts.get_mut(&pane) {
                 None if asking => {
                     let Some(key) = self.secret_key(pane) else { continue };
@@ -162,6 +178,7 @@ impl App {
 
     pub(crate) fn note_input(&mut self, pane: PaneId, bytes: &[u8]) {
         if let Some(p) = self.panes.get_mut(&pane) {
+            p.status.non_prompt = None;
             self.dirty |= p.correction.take().is_some();
             self.dirty |= p.status.nested.take_if(|offer| offer.ready).is_some();
         }

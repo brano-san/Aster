@@ -212,3 +212,26 @@ fn present_parts_are_joined_without_empty_gaps() {
     assert_eq!(super::join_present(&["", ""], " "), "");
     assert_eq!(super::tab_source_label("title", "", "/home/dir"), "title /home/dir");
 }
+
+#[test]
+fn simultaneous_folder_replies_refresh_the_palette_once_and_keep_the_selection() {
+    let mut a = app(&["Node"; 51]);
+    for i in 0..50 { a.set_pane_pid(a.tabs[i].focus, 100 + i as u32); }
+    let (tx, rx) = mpsc::channel();
+    a.set_folder_queue(Arc::new(move |work| tx.send(work).unwrap()));
+    a.run(Action::CommandSelector);
+    let expected = tab_value(&a, 25);
+    let overlay = a.overlay.as_mut().unwrap();
+    overlay.set_query("Node");
+    let row = overlay.shown.iter().position(|(i, _)| overlay.items[*i].value == expected).unwrap();
+    overlay.select(row);
+    for work in rx.try_iter() { work.run(|pid| Some(format!("/node-{pid}"))); }
+    super::REFILTERS.set(0);
+    a.poll_folders();
+    assert_eq!(super::REFILTERS.get(), 1);
+    a.poll_folders();
+    assert_eq!(super::REFILTERS.get(), 1);
+    let overlay = a.overlay.as_ref().unwrap();
+    assert_eq!(overlay.selected_value(), Some(expected));
+    assert_eq!(overlay.items.iter().filter(|pick| pick.hint.contains("/node-")).count(), 50);
+}

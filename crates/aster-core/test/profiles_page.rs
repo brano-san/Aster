@@ -551,3 +551,25 @@ fn group_visibility_propagates_through_cycles_and_deep_parent_chains() {
     let children: Vec<_> = (0..groups.len()).map(|i| (i + 1 < groups.len()).then_some(i + 1).into_iter().collect()).collect();
     assert!(shown_groups(&groups, &children, &BTreeMap::new(), &BTreeMap::new(), false).into_iter().all(|v| v));
 }
+
+#[test]
+fn parent_candidates_visit_each_link_once_and_exclude_chains_to_cycles() {
+    let groups: Vec<_> = (0..500).map(|i| {
+        let name = format!("node{i}");
+        let parent = if i == 0 { String::new() } else { format!("node{}", i - 1) };
+        group(&name, &name, &parent)
+    }).collect();
+    let editor = GroupEditor::new(None, &groups);
+    crate::group_index::RESOLUTIONS.set(0);
+    assert_eq!(editor.parent_choices(&groups).len(), 501);
+    assert_eq!(crate::group_index::RESOLUTIONS.get(), 499);
+    let mut groups = vec![group("first", "id", ""), group("id", "Second", ""), group("child", "Child", "id"), group("x", "X", "y"), group("y", "Y", "x"), group("z", "Z", "x"), group("lost", "Lost", "gone")];
+    let choices = |groups: &[ProfileGroup]| GroupEditor::new(Some(1), groups).parent_choices(groups).into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+    assert_eq!(choices(&groups), ["", "first", "lost"]);
+    groups[2].parent = Some("first".into());
+    assert_eq!(choices(&groups), ["", "child", "first", "lost"]);
+    for child in [None, Some(0), Some(1), Some(3)] {
+        let valid = crate::group_index::Index::new(&groups).choices(&groups, child);
+        for i in 0..groups.len() { assert_eq!(valid.contains(&i), can_parent(&groups, child, i)); }
+    }
+}

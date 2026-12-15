@@ -18,14 +18,14 @@ impl Write for Sink {
 
 #[test]
 fn chunks_follow_characters_and_cancel_balances_the_paste_markers() {
-    let (job, progress) = PasteJob::new("aб界🙂z".into(), false, 2, Duration::ZERO);
+    let (job, progress) = PasteJob::new(Arc::new("aб界🙂z".into()), false, 2, Duration::ZERO);
     let mut sink = Sink::default();
     job.send(&mut sink).unwrap();
     assert_eq!(sink.writes, ["aб", "界🙂", "z"]);
     assert_eq!(progress.fraction(), Some(1.0));
     drop(job);
     assert_eq!(progress.fraction(), None);
-    let (job, progress) = PasteJob::new("aб界🙂z".into(), true, 2, Duration::from_secs(60));
+    let (job, progress) = PasteJob::new(Arc::new("aб界🙂z".into()), true, 2, Duration::from_secs(60));
     let mut sink = Sink { cancel: Some(progress), ..Sink::default() };
     job.send(&mut sink).unwrap();
     assert_eq!(sink.writes, ["\x1b[200~", "aб", "\x1b[201~"]);
@@ -33,8 +33,47 @@ fn chunks_follow_characters_and_cancel_balances_the_paste_markers() {
 
 #[test]
 fn delayed_chunks_preserve_marks_variation_selectors_and_joined_emoji() {
-    let (job, _progress) = PasteJob::new("xA\u{301}👩\u{200d}🔬⚙\u{fe0f}z".into(), false, 2, Duration::ZERO);
+    let (job, _progress) = PasteJob::new(Arc::new("xA\u{301}👩\u{200d}🔬⚙\u{fe0f}z".into()), false, 2, Duration::ZERO);
     let mut sink = Sink::default();
     job.send(&mut sink).unwrap();
     assert_eq!(sink.writes, ["x", "A\u{301}", "👩\u{200d}🔬", "⚙\u{fe0f}", "z"]);
+}
+
+#[test]
+fn shared_paste_keeps_brackets_and_cancellation_local_to_the_recipient() {
+    use crate::app::{App, Effect};
+    use crate::config::Config;
+    use crate::keymap::Action;
+    use crate::profile::Profile;
+    let mut config = Config::default();
+    config.terminal.warn_on_multiline_paste = false;
+    config.terminal.large_paste_warning_kib = 0;
+    let mut app = App::new(config, vec![Profile::new("local:a", "A", "shell", &[])], true, None, Arc::new(|| {}));
+    app.set_viewport(1000, 700, 1.0);
+    for i in 0..3 {
+        app.open_default_tab();
+        let id = app.focused_pane().unwrap();
+        app.panes.get_mut(&id).unwrap().pending = None;
+        if i == 1 { app.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h"); }
+    }
+    app.run(Action::BroadcastToAllTabs);
+    let text = "α\r\n".repeat(THRESHOLD) + "z";
+    app.paste(text);
+    let jobs: Vec<_> = app.take_effects().into_iter().filter_map(|effect| match effect {
+        Effect::StreamPaste { pane, job } => Some((pane, job)),
+        _ => None,
+    }).collect();
+    assert_eq!(jobs.len(), 3);
+    assert!(jobs.iter().all(|(_, job)| Arc::ptr_eq(&job.text, &jobs[0].1.text)));
+    assert_eq!(jobs.iter().filter(|(_, job)| job.bracketed).count(), 1);
+    let cancelled = jobs.iter().find(|(_, job)| !job.bracketed).unwrap().0;
+    app.panes.get_mut(&cancelled).unwrap().paste_progress.clear();
+    let payload = "α\r".repeat(THRESHOLD) + "z";
+    for (pane, job) in jobs {
+        let mut bytes = Vec::new();
+        job.send(&mut bytes).unwrap();
+        if pane == cancelled { assert!(bytes.is_empty()); }
+        else if job.bracketed { assert_eq!(bytes, format!("\x1b[200~{payload}\x1b[201~").as_bytes()); }
+        else { assert_eq!(bytes, payload.as_bytes()); }
+    }
 }

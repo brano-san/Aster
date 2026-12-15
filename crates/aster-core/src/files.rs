@@ -164,6 +164,7 @@ pub struct FilesPage {
     pub host: String,
     pub path: String,
     pub entries: Vec<FileEntry>,
+    names: Vec<String>,
     pub query: String,
     pub shown: Vec<usize>,
     pub selected: usize,
@@ -204,36 +205,55 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+pub(crate) fn utc_date_parts(seconds: u64) -> (i64, i64, i64) {
+    let days = (seconds / 86_400) as i64 + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    (year, month, day)
+}
+
 pub fn date(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (year, month, day) = utc_date_parts(secs);
     if crate::i18n::language() == "ru" { format!("{day:02}.{month:02}.{year:04}") } else { format!("{year:04}-{month:02}-{day:02}") }
 }
 
 impl FilesPage {
     fn sort_entries(&mut self) {
         let (column, descending) = (self.sort, self.descending);
-        self.entries.sort_by_cached_key(|e| {
+        let mut order: Vec<_> = (0..self.entries.len()).collect();
+        order.sort_by_key(|&i| {
+            let e = &self.entries[i];
             let value = match column {
                 SortColumn::Name => None,
                 SortColumn::Permissions => e.mode.map(|mode| u64::from(mode & 0o7777)),
                 SortColumn::Size => Some(e.size),
                 SortColumn::Modified => e.modified,
             };
-            (!e.dir, value, e.name.to_lowercase(), e.name.clone())
+            (!e.dir, value, &self.names[i], &e.name)
         });
+        for i in 0..order.len() {
+            let mut here = i;
+            while order[here] != i {
+                let next = order[here];
+                self.entries.swap(here, next);
+                self.names.swap(here, next);
+                order[here] = here;
+                here = next;
+            }
+            order[here] = here;
+        }
         if descending {
             let split = self.entries.partition_point(|entry| entry.dir);
             self.entries[..split].reverse();
             self.entries[split..].reverse();
+            self.names[..split].reverse();
+            self.names[split..].reverse();
         }
     }
 
@@ -253,7 +273,7 @@ impl FilesPage {
     }
 
     pub fn new(pane: PaneId, host: String) -> Self {
-        Self { sort: SortColumn::Name, descending: false, history_collapsed: false, history_closed: false, crumb_widths: Vec::new(), pane, host, path: String::new(), entries: Vec::new(), query: String::new(), shown: Vec::new(), selected: 0, selection: None, anchor: None, scroll: 0.0, loading: true, error: None, prompt: None, crumb: None, pending: None, deferred_refresh: HashSet::new() }
+        Self { sort: SortColumn::Name, descending: false, history_collapsed: false, history_closed: false, crumb_widths: Vec::new(), pane, host, path: String::new(), entries: Vec::new(), names: Vec::new(), query: String::new(), shown: Vec::new(), selected: 0, selection: None, anchor: None, scroll: 0.0, loading: true, error: None, prompt: None, crumb: None, pending: None, deferred_refresh: HashSet::new() }
     }
 
     fn take_deferred_refresh(&mut self) -> Option<String> {
@@ -268,7 +288,8 @@ impl FilesPage {
 
     pub(crate) fn refilter(&mut self) {
         let q = self.query.to_lowercase();
-        self.shown = (0..self.entries.len()).filter(|&i| q.is_empty() || self.entries[i].name.to_lowercase().contains(&q)).collect();
+        self.shown.clear();
+        self.shown.extend((0..self.entries.len()).filter(|&i| q.is_empty() || self.names[i].contains(&q)));
         self.selected = 0;
         self.selection = None;
         self.anchor = None;
@@ -671,7 +692,8 @@ impl App {
 }
 
 impl App {
-    pub fn files_open(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn files_open(&self) -> bool {
         self.files.is_some()
     }
 
@@ -815,7 +837,7 @@ impl App {
         let (pane, remote, name) = (page.pane, join(&page.path, &entry.name), entry.name.clone());
         self.close_files();
         let target = self.open_view(name, "", Some(pane));
-        self.request(pane, FileRequest::View { remote, preview: false, target: Some(target) });
+        self.request_viewer_document(pane, target, remote);
     }
 
     fn download_selected(&mut self) {
@@ -963,6 +985,8 @@ impl App {
                 if page.path != path { page.prompt = None; }
                 page.path = path;
                 page.crumb_widths.clear();
+                page.names = entries.iter().map(|e| e.name.to_lowercase()).collect();
+                page.shown = Vec::with_capacity(entries.len());
                 page.entries = entries;
                 page.sort_entries();
                 page.loading = false;
@@ -978,6 +1002,9 @@ impl App {
                 let refresh = page.take_deferred_refresh();
                 self.reveal_file();
                 if let Some(dir) = refresh { self.browse(dir); }
+            }
+            FileReply::Viewed { remote, target: Some(target), result } if target != pane => {
+                self.viewer_reply(pane, target, &remote, result);
             }
             FileReply::Viewed { remote, target, result } => {
                 if visible && target.is_none() && result.is_ok() { self.close_files(); }

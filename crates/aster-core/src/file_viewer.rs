@@ -77,10 +77,33 @@ impl Source {
 pub(crate) enum Style { Plain, Body, Heading(u8), Bullet, Code, Fence(usize) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Line { from: u32, to: u32, style: Style }
+struct Line { from: u32, to: u32, tag: u32 }
+
+impl Line {
+    const BODY: u32 = 0;
+    const BULLET: u32 = 7;
+    const CODE: u32 = 8;
+    const FENCE: u32 = 9;
+
+    fn style(self) -> Style {
+        match self.tag {
+            Self::BODY => Style::Body,
+            Self::BULLET => Style::Bullet,
+            Self::CODE => Style::Code,
+            1..=6 => Style::Heading(self.tag as u8),
+            index => Style::Fence((index - Self::FENCE) as usize),
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct DocumentText { text: String, lines: Vec<Line>, blocks: Vec<CodeBlock> }
+enum Lines {
+    Plain(Vec<u32>),
+    Markdown(Vec<Line>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DocumentText { text: String, lines: Lines, blocks: Vec<CodeBlock> }
 
 #[derive(Debug, PartialEq, Eq)]
 struct CodeBlock {
@@ -106,11 +129,25 @@ pub(crate) fn shell_block(language: &str) -> bool {
 impl DocumentText {
     pub(crate) fn source_text(&self) -> &str { &self.text }
 
-    pub(crate) fn len(&self) -> usize { self.lines.len() }
+    pub(crate) fn len(&self) -> usize {
+        match &self.lines {
+            Lines::Plain(offsets) => offsets.len(),
+            Lines::Markdown(lines) => lines.len(),
+        }
+    }
 
     pub(crate) fn line(&self, at: usize) -> Option<(Style, &str)> {
-        let line = self.lines.get(at)?;
-        Some((line.style, &self.text[line.from as usize..line.to as usize]))
+        match &self.lines {
+            Lines::Plain(offsets) => {
+                let from = *offsets.get(at)? as usize;
+                let to = offsets.get(at + 1).map_or(self.text.len(), |&next| next as usize - 1);
+                Some((Style::Plain, self.text[from..to].trim_end_matches('\r')))
+            }
+            Lines::Markdown(lines) => {
+                let line = lines.get(at)?;
+                Some((line.style(), &self.text[line.from as usize..line.to as usize]))
+            }
+        }
     }
 }
 
@@ -119,46 +156,52 @@ pub enum Document { Text(DocumentText), Image(Bitmap) }
 
 impl Document {
     pub fn from_text(text: String, markdown: bool) -> Self {
-        let mut lines = Vec::new();
+        assert!(u32::try_from(text.len()).is_ok());
+        let count = text.bytes().filter(|&b| b == b'\n').count() + 1;
+        if !markdown {
+            let mut offsets = Vec::with_capacity(count);
+            offsets.push(0);
+            offsets.extend(text.match_indices('\n').map(|(i, _)| (i + 1) as u32));
+            return Self::Text(DocumentText { text, lines: Lines::Plain(offsets), blocks: Vec::new() });
+        }
+        let mut lines = Vec::with_capacity(count);
         let mut offset = 0;
         let mut fence = None;
         let mut blocks = Vec::new();
         for line in text.split('\n') {
             let raw = line.trim_end_matches('\r');
             let mut shown = raw;
-            let mut style = Style::Plain;
-            if markdown {
-                let trimmed = raw.trim_start();
-                let marker = trimmed.as_bytes().first().copied().filter(|c| matches!(c, b'`' | b'~'));
-                let n = trimmed.bytes().take_while(|c| Some(*c) == marker).count();
-                if marker.is_some() && n >= 3 && (fence.is_none() || fence.is_some_and(|(m, len)| Some(m) == marker && n >= len && trimmed[n..].trim().is_empty())) {
-                    if fence.take().is_none() {
-                        let language = trimmed[n..].split_whitespace().next().unwrap_or("");
-                        let from = offset + (trimmed.as_ptr() as usize - raw.as_ptr() as usize) + n + trimmed[n..].len() - trimmed[n..].trim_start().len();
-                        let start = (offset + line.len() + 1).min(text.len());
-                        lines.push(Line { from: from as u32, to: (from+language.len()) as u32, style: Style::Fence(blocks.len()) });
-                        blocks.push(CodeBlock { range: start..start, console: language.eq_ignore_ascii_case("console") });
-                        fence = marker.map(|m| (m, n));
-                    }
-                    offset += line.len() + 1;
-                    continue;
+            let tag;
+            let trimmed = raw.trim_start();
+            let marker = trimmed.as_bytes().first().copied().filter(|c| matches!(c, b'`' | b'~'));
+            let n = trimmed.bytes().take_while(|c| Some(*c) == marker).count();
+            if marker.is_some() && n >= 3 && (fence.is_none() || fence.is_some_and(|(m, len)| Some(m) == marker && n >= len && trimmed[n..].trim().is_empty())) {
+                if fence.take().is_none() {
+                    let language = trimmed[n..].split_whitespace().next().unwrap_or("");
+                    let from = offset + (trimmed.as_ptr() as usize - raw.as_ptr() as usize) + n + trimmed[n..].len() - trimmed[n..].trim_start().len();
+                    let start = (offset + line.len() + 1).min(text.len());
+                    lines.push(Line { from: from as u32, to: (from+language.len()) as u32, tag: Line::FENCE + blocks.len() as u32 });
+                    blocks.push(CodeBlock { range: start..start, console: language.eq_ignore_ascii_case("console") });
+                    fence = marker.map(|m| (m, n));
                 }
-                if fence.is_some() { style = Style::Code; blocks.last_mut().unwrap().range.end = offset + raw.len(); } else {
-                    let level = trimmed.bytes().take_while(|c| *c == b'#').count();
-                    if (1..=6).contains(&level) && trimmed[level..].starts_with(' ') {
-                        style = Style::Heading(level as u8);
-                        shown = trimmed[level..].trim_start();
-                    } else if let Some(item) = ["- ", "* ", "+ "].iter().find_map(|prefix| trimmed.strip_prefix(prefix)) {
-                        style = Style::Bullet;
-                        shown = item;
-                    } else { style = Style::Body; }
-                }
+                offset += line.len() + 1;
+                continue;
+            }
+            if fence.is_some() { tag = Line::CODE; blocks.last_mut().unwrap().range.end = offset + raw.len(); } else {
+                let level = trimmed.bytes().take_while(|c| *c == b'#').count();
+                if (1..=6).contains(&level) && trimmed[level..].starts_with(' ') {
+                    tag = level as u32;
+                    shown = trimmed[level..].trim_start();
+                } else if let Some(item) = ["- ", "* ", "+ "].iter().find_map(|prefix| trimmed.strip_prefix(prefix)) {
+                    tag = Line::BULLET;
+                    shown = item;
+                } else { tag = Line::BODY; }
             }
             let from = offset + (shown.as_ptr() as usize - raw.as_ptr() as usize);
-            lines.push(Line { from: from as u32, to: (from + shown.len()) as u32, style });
+            lines.push(Line { from: from as u32, to: (from + shown.len()) as u32, tag });
             offset += line.len() + 1;
         }
-        Self::Text(DocumentText { text, lines, blocks })
+        Self::Text(DocumentText { text, lines: Lines::Markdown(lines), blocks })
     }
 }
 
@@ -188,7 +231,7 @@ impl Viewer {
 
     pub fn scroll(&mut self, amount: isize) {
         if let Document::Text(text) = &*self.document {
-            self.top = self.top.saturating_add_signed(amount).min(text.lines.len().saturating_sub(self.page.max(1)));
+            self.top = self.top.saturating_add_signed(amount).min(text.len().saturating_sub(self.page.max(1)));
         }
     }
 }
@@ -196,9 +239,9 @@ impl Viewer {
 impl App {
     pub fn request_file_view(&mut self, path: PathBuf) { self.push(Effect::ViewFile { path, target: None }); }
 
-    pub(crate) fn install_file_view(&mut self, pane: PaneId, source: Source, document: Arc<Document>, line: Option<usize>) {
+    pub(crate) fn remember_viewer_source(&mut self, pane: PaneId, source: &Source) {
         if !self.saved_files.contains_key(&pane) {
-            let saved = match &source {
+            let saved = match source {
                 Source::Local(path) => Some(SavedFile::Local { path: path.clone() }),
                 Source::Remote { pane, path } => self.panes.get(pane).filter(|p| !p.profile.private).and_then(|p| {
                     Some(SavedFile::Remote { profile: p.source_profile.id.clone(), host: p.profile.ssh.clone()?, path: path.clone(), transient: (!self.profiles.iter().any(|source| source.id == p.source_profile.id)).then(|| Box::new(p.source_profile.clone())) })
@@ -206,6 +249,10 @@ impl App {
             };
             if let Some(saved) = saved { self.saved_files.insert(pane, saved); }
         }
+    }
+
+    pub(crate) fn install_file_view(&mut self, pane: PaneId, source: Source, document: Arc<Document>, line: Option<usize>) {
+        self.remember_viewer_source(pane, &source);
         let origin = match &source { Source::Remote { pane, .. } => Some(*pane), Source::Local(_) => self.block_origin() };
         self.file_viewers.insert(pane, Viewer { origin, buttons: Vec::new(), source, document, top: line.unwrap_or(1).saturating_sub(1), left: 0, page: 1, zoom: 1.0, links: Vec::new() });
     }
@@ -284,13 +331,18 @@ impl App {
         }
     }
 
+    pub(crate) fn cancel_waiting_viewer(&mut self, target: PaneId, pane: PaneId) {
+        if let Some(SavedFile::Remote { path, .. }) = self.saved_files.get(&target) {
+            self.file_view_loaded(Source::Remote { pane, path: path.clone() }, Err(crate::i18n::t("the connection is closed").into()), None, Some(target));
+        }
+    }
+
     pub(crate) fn abandon_file_reads(&mut self, pane: PaneId) {
+        self.viewer_requests.cancel(pane);
         let waiting: Vec<_> = self.waiting_file_views.iter().filter(|(_, source)| **source == pane).map(|(&id, _)| id).collect();
         for target in waiting {
             self.waiting_file_views.remove(&target);
-            if let Some(SavedFile::Remote { path, .. }) = self.saved_files.get(&target) {
-                self.file_view_loaded(Source::Remote { pane, path: path.clone() }, Err(crate::i18n::t("the connection is closed").into()), None, Some(target));
-            }
+            self.cancel_waiting_viewer(target, pane);
         }
     }
 
@@ -299,7 +351,7 @@ impl App {
         for target in waiting {
             self.waiting_file_views.remove(&target);
             if let Some(SavedFile::Remote { path, .. }) = self.saved_files.get(&target) {
-                self.push(Effect::Files { pane, request: crate::files::FileRequest::View { remote: path.clone(), preview: false, target: Some(target) } });
+                self.request_viewer_document(pane, target, path.clone());
             }
         }
         if self.file_viewers.contains_key(&pane) || !self.viewer_reads.insert(pane) { return; }
@@ -329,10 +381,13 @@ impl App {
     fn block_target(&self, origin: Option<PaneId>) -> Option<PaneId> {
         let live = |id: &PaneId| self.panes.get(id).is_some_and(|p| !p.profile.viewer && !p.disconnected && p.exited.is_none())
             && self.tabs.iter().any(|t| t.root.contains(*id));
-        origin.filter(live).or_else(|| self.tabs.iter().filter_map(|tab| {
-            let id = Some(tab.focus).filter(live).or_else(|| tab.root.panes().into_iter().find(live))?;
-            Some((self.mru.rank(tab.key), id))
-        }).min().map(|(_, id)| id))
+        origin.filter(live).or_else(|| {
+            let rank = self.mru.ranks();
+            self.tabs.iter().filter_map(|tab| {
+                let id = Some(tab.focus).filter(live).or_else(|| tab.root.panes().into_iter().find(live))?;
+                Some((rank(tab.key), id))
+            }).min().map(|(_, id)| id)
+        })
     }
 
     pub fn block_origin(&self) -> Option<PaneId> {

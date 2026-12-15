@@ -4,7 +4,7 @@ use crate::links::Link;
 use crate::motion::Glow;
 use crate::panes::PaneId;
 use aster_gfx::render::Color;
-use aster_vt::buffer_text::VisibleLine;
+use crate::visible_text::VisibleText;
 use aster_vt::{FairMutex, Size, TermMode, Terminal};
 use std::sync::Arc;
 use std::time::Instant;
@@ -41,8 +41,8 @@ struct LinkKey {
 #[derive(Default)]
 pub(crate) struct LinkCache {
     key: Option<LinkKey>,
-    lines: Vec<VisibleLine>,
-    links: Vec<Option<Vec<Link>>>,
+    line: VisibleText,
+    links: Option<Vec<Link>>,
     explicit: Option<HoverLink>,
 }
 
@@ -50,7 +50,7 @@ impl LinkCache {
     pub(crate) fn link(&mut self, pane: PaneId, source: &Shared, local: bool, line: usize, col: usize) -> Option<HoverLink> {
         {
             let t = source.lock();
-            if t.mode().intersects(TermMode::MOUSE_MODE) {
+            if t.mode().intersects(TermMode::MOUSE_MODE) || line >= t.size().rows || col >= t.size().cols {
                 return None;
             }
             let (seq, offset, size) = (t.seq(), t.display_offset(), t.size());
@@ -59,9 +59,7 @@ impl LinkCache {
             });
             if !fresh {
                 self.explicit = None;
-                self.lines = t.visible_logical_lines();
-                self.links.clear();
-                self.links.resize_with(self.lines.len(), || None);
+                self.links = None;
                 self.key = Some(LinkKey { terminal: Arc::downgrade(source), pane, seq, offset, size, local });
             }
             if let Some(link) = &self.explicit {
@@ -72,13 +70,16 @@ impl LinkCache {
                 self.explicit = Some(link.clone());
                 return Some(link);
             }
+            if self.links.is_none() || !self.line.contains(line) {
+                self.line.containing(&t, line);
+                self.links = None;
+            }
         }
-        let index = self.lines.iter().position(|l| l.cells.iter().any(|&(row, _)| row == line))?;
-        let logical = &self.lines[index];
-        let at = logical.cells.iter().position(|&(row, c)| row == line && c >= col)?;
-        let links = self.links[index].get_or_insert_with(|| if local { crate::links::find_local_links(&logical.text) } else { crate::links::find_links(&logical.text) });
-        let link = links.iter().find(|l| (l.start..l.end).contains(&at))?;
-        Some(HoverLink { pane, segments: crate::links::segments(&logical.cells, link.start, link.end), target: link.target.clone(), explicit: false })
+        let at = self.line.position(line, col)?;
+        let links = self.links.get_or_insert_with(|| if local { crate::links::find_local_links(&self.line.text) } else { crate::links::find_links(&self.line.text) });
+        let index = links.partition_point(|link| link.end <= at);
+        let link = links.get(index).filter(|link| link.start <= at)?;
+        Some(HoverLink { pane, segments: self.line.segments(link.start, link.end), target: link.target.clone(), explicit: false })
     }
 }
 

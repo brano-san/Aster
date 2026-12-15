@@ -77,7 +77,8 @@ pub fn local_path(url: &str) -> Option<&str> {
     })
 }
 
-pub fn parse_manifest(text: &str, platform: &str) -> Result<Release, String> {
+#[cfg(test)]
+pub(crate) fn parse_manifest(text: &str, platform: &str) -> Result<Release, String> {
     parse_manifest_since(text, platform, CURRENT, false)
 }
 
@@ -243,13 +244,14 @@ pub struct UpdateNotice {
     pub notes_open: bool,
     pub notes_scroll: usize,
     pub wrapped: Vec<String>,
+    pub(crate) wrap_key: Option<(f32, aster_gfx::text::FontStyle, u64, &'static str)>,
     pub status_lines: Vec<String>,
     pub button_widths: Vec<f32>,
 }
 
 impl UpdateNotice {
     pub fn new(release: Release) -> Self {
-        Self { release, opened_at: Instant::now(), stage: Stage::Offer, progress: None, message: None, cancelling: false, notes_open: false, notes_scroll: 0, wrapped: Vec::new(), status_lines: Vec::new(), button_widths: Vec::new() }
+        Self { release, opened_at: Instant::now(), stage: Stage::Offer, progress: None, message: None, cancelling: false, notes_open: false, notes_scroll: 0, wrapped: Vec::new(), wrap_key: None, status_lines: Vec::new(), button_widths: Vec::new() }
     }
 
     pub fn buttons(&self) -> Vec<NoticeButton> {

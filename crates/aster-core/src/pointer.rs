@@ -84,7 +84,7 @@ impl App {
                 return true;
             }
             Event::MouseMove { x, y } | Event::MouseDown { x, y, .. } => {
-                self.dirty |= self.mouse != (x, y);
+                self.dirty |= owner != Owner::Overview && self.mouse != (x, y);
                 self.mouse = (x, y);
             }
             Event::FileDragOver { .. } | Event::FilesDropped { .. } | Event::DroppedFiles(_) => {

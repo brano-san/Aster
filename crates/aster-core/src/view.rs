@@ -18,7 +18,6 @@ use std::time::Instant;
 
 pub use crate::tabs::{bare_chrome, chrome, Chrome, TabSlot, TAB_H};
 const HIDDEN_CACHE_LIFETIME: std::time::Duration = std::time::Duration::from_secs(30);
-const PAD: f32 = 6.0;
 const G_CLOSE: &str = "\u{E8BB}";
 const G_PLUS: &str = "\u{E710}";
 const G_SETTINGS: &str = "\u{E713}";
@@ -55,10 +54,10 @@ struct CellRun {
 }
 
 impl CellRun {
-    fn append<B: TextBackend>(&mut self, g: &mut Gfx<B>, cell: &aster_vt::Cell, x: f32, baseline: f32, width: f32, paint: RunPaint) {
-        if !paint.font.ligatures && cell.zerowidth().is_none() {
+    fn append<B: TextBackend>(&mut self, g: &mut Gfx<B>, (c, marks): (char, &[char]), x: f32, baseline: f32, width: f32, paint: RunPaint) {
+        if !paint.font.ligatures && marks.is_empty() {
             let start = g.dl.instances.len();
-            g.cell(x, baseline, cell.c, paint.font, paint.ink);
+            g.cell(x, baseline, c, paint.font, paint.ink);
             paint.blend.apply(&mut g.dl.instances[start..], rgb(paint.background));
             return;
         }
@@ -69,10 +68,8 @@ impl CellRun {
         self.next_x = x + width;
         self.baseline = baseline;
         self.origins.push((self.text.len(), x));
-        self.text.push(cell.c);
-        if let Some(marks) = cell.zerowidth() {
-            self.text.extend(marks);
-        }
+        self.text.push(c);
+        self.text.extend(marks);
         if !paint.font.ligatures {
             self.flush(g);
         }
@@ -95,11 +92,6 @@ pub fn pane_inner_with(r: Rect, s: f32, terminal: &crate::config::Terminal) -> R
     let left = pad(terminal.padding_left).min(r.w);
     let top = pad(terminal.padding_top).min(r.h);
     Rect::new(r.x + left, r.y + top, (r.w - left - pad(terminal.padding_right)).max(0.0), (r.h - top - pad(terminal.padding_bottom)).max(0.0))
-}
-
-pub fn pane_inner(r: Rect, s: f32) -> Rect {
-    let pad = (PAD * s).round();
-    r.inset(pad, pad)
 }
 
 fn rgb(c: Rgb) -> Color {
@@ -356,6 +348,7 @@ impl App {
     }
 
     pub(crate) fn frame_at<B: TextBackend>(&mut self, g: &mut Gfx<B>, maximized: bool, now: std::time::Instant) {
+        self.clear_stale_preview();
         self.motion = false;
         self.mask_pending = false;
         self.release_hidden_caches(now);
@@ -374,6 +367,7 @@ impl App {
                 }
             }
         }
+        for key in self.released_viewer_images.drain(..) { g.remove_image(key); }
         self.file_viewers.retain(|pane, _| {
             let keep = self.panes.get(pane).is_some_and(|p| p.profile.viewer);
             if !keep { g.remove_image(crate::file_viewer::Viewer::image_key(*pane)); }
@@ -390,11 +384,11 @@ impl App {
         let m = self.metrics_for(g);
         self.metrics = Some(m);
         let s = self.ui();
-        self.chrome = self.tab_chrome();
+        self.refresh_chrome();
         self.prepare_background_tabs(m);
         if let Some(tab) = self.tabs.get_mut(self.active) { tab.root.reveal_stack(tab.focus); }
-        self.mark_seen();
-        let progress = self.tab_progress(self.active);
+        let indicators = self.tab_frame(self.active);
+        let progress = indicators.progress;
         if progress != self.shown_progress {
             self.shown_progress = progress;
             self.effects.push(Effect::Progress(progress));
@@ -413,7 +407,7 @@ impl App {
             if self.chrome.caption != self.chrome.tab_bar {
                 g.dl.rect(self.chrome.caption, theme.chrome);
             }
-            self.draw_tab_bar(g, maximized, now);
+            self.draw_tab_bar(g, maximized, now, indicators);
             self.draw_table_chip(g, self.chrome.key_chip);
         } else {
             self.hover_state.tabs = Default::default();
@@ -435,31 +429,31 @@ impl App {
             g.dl.rect(self.chrome.profile_sidebar, theme.background);
         }
         let gap = (1.0 * s).round().max(1.0);
-        let layout = match self.tabs.get(self.active) {
-            Some(tab) => match tab.zoomed {
-                Some(z) => crate::panes::Layout { panes: vec![(z, content)], ..Default::default() },
-                None => tab.root.layout_scaled(content, gap, s),
-            },
-            None => crate::panes::Layout::default(),
-        };
-        self.layout = layout.clone();
         let tab = self.tabs.get(self.active);
+        if let Some(tab) = tab {
+            let zoom = tab.zoomed.map(crate::panes::Node::Leaf);
+            zoom.as_ref().unwrap_or(&tab.root).layout_into(content, gap, s, &mut self.layout);
+        } else {
+            self.layout = Default::default();
+        }
         let animate_panes = self.animations() && !matches!(self.drag, Drag::Splitter { .. } | Drag::SidebarResize { .. });
-        self.motion |= self.pane_motion.settle(tab.map(|t| t.key), content, &layout, tab.and_then(|t| t.zoomed), animate_panes, now);
+        self.motion |= self.pane_motion.settle(tab.map(|t| t.key), content, &self.layout, tab.and_then(|t| t.zoomed), animate_panes, now);
         let floating = self.visible_floating();
-        let mut layout = layout;
         if let Some(pane) = floating {
-            layout.panes.push((pane, crate::floating::floating_rect(content, s)));
-            self.layout = layout.clone();
+            self.layout.panes.push((pane, crate::floating::floating_rect(content, s)));
         }
         let focus = self.focused_pane();
-        let split = layout.panes.len() > 1;
+        let split = self.layout.panes.len() > 1;
         let broadcast = self.broadcast_targets();
         let show_pane_busy = self.settings.is_none() && self.files.is_none()
             && self.vault_prompt.as_ref().is_none_or(|dialog| dialog.kind != crate::vault_settings::DialogKind::Startup);
-        let blink = self.cursor_blink(now);
+        let previous_blink = self.blink_pane.take();
+        let blink = if previous_blink == focus { self.cursor_blink(now) } else { (1.0, false) };
         self.panel_motion.headers.retain(|id, _| self.panes.contains_key(id));
-        for (id, rect) in &layout.panes {
+        let mut header = 0;
+        for index in 0..self.layout.panes.len() {
+            let pane = self.layout.panes[index];
+            let (id, rect) = &pane;
             let visual = if floating == Some(*id) {
                 let radius = (8.0 * s).round();
                 let line = (1.0 * s).round().max(1.0);
@@ -471,7 +465,8 @@ impl App {
             } else {
                 self.pane_motion.pane(*id, now)
             };
-            if layout.headers.contains(id) {
+            if self.layout.headers.get(header) == Some(id) {
+                header += 1;
                 if let Some(size) = self.panes.get(id).filter(|p| p.pending.is_some()).map(|p| p.size) { self.prepare_pane(*id, size, m); }
                 continue;
             }
@@ -557,11 +552,12 @@ impl App {
                 g.dl.confine(pane_from, visual);
             }
         }
-        if self.image_deadline.is_some() { self.schedule_timer(); }
-        for &id in &layout.headers {
+        self.finish_cursor_frame(previous_blink, now);
+        for index in 0..self.layout.headers.len() {
+            let id = self.layout.headers[index];
             self.draw_stack_header(g, id, self.pane_motion.pane(id, now));
         }
-        for sp in &layout.splitters {
+        for sp in &self.layout.splitters {
             g.dl.rect(self.pane_motion.splitter(&sp.path, now), theme.divider);
         }
         self.draw_pane_rearrangement(g, now);
@@ -590,7 +586,6 @@ impl App {
         let content_layers = g.dl.instances.len();
         self.draw_sliding_search(g, now);
         self.draw_settings(g, now, &mut control_frame);
-        if self.setting_tip.due.is_some() { self.schedule_timer_at(now); }
         if sidebar_above_settings {
             self.draw_sliding_sidebar(g, sidebar_width, now, &mut control_frame);
         }
@@ -788,8 +783,8 @@ impl App {
         let rect = self.chrome.workspaces;
         if rect.w == 0.0 { return; }
         let geo = self.sidebar_geometry_at(rect);
-        let rows = self.workspace_rows();
-        let scroll = self.workspace_panel.unwrap_or(0).min(rows.len().saturating_sub(geo.visible()));
+        let scroll = self.workspace_panel.unwrap_or(0).min(self.workspace_row_count().saturating_sub(geo.visible()));
+        let rows = self.workspace_rows(scroll..scroll + geo.visible());
         let s = self.ui();
         let theme = self.theme;
         let ui = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
@@ -799,8 +794,8 @@ impl App {
         let y = baseline(g, geo.filter, bold);
         g.text(geo.filter.x, y, t("Workspaces"), bold, theme.text, geo.filter.w);
         g.dl.rect(Rect::new(rect.right() - s, rect.y, s, rect.h), theme.overlay_border);
-        for (i, row) in rows.iter().enumerate().skip(scroll).take(geo.visible()) {
-            let r = geo.row(i, scroll as f32);
+        for (i, row) in rows.iter().enumerate() {
+            let r = geo.row(i + scroll, scroll as f32);
             let depth = match row.target { Target::Workspace => 0.0, Target::Tab(_) => 1.0, Target::Pane(..) => 2.0 };
             if row.active && depth == 2.0 { g.dl.round_rect(r, theme.tab_active, 4.0 * s); }
             else if r.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1) { g.dl.round_rect(r, theme.button_hover, 4.0 * s); }
@@ -1025,10 +1020,10 @@ impl App {
         g.dl.set_clip(None);
     }
 
-    fn draw_tab_bar<B: TextBackend>(&mut self, g: &mut Gfx<B>, maximized: bool, now: Instant) {
+    fn draw_tab_bar<B: TextBackend>(&mut self, g: &mut Gfx<B>, maximized: bool, now: Instant, indicators: crate::tab_frame::Indicators) {
         let s = self.ui();
         let theme = self.theme;
-        let c = self.chrome.clone();
+        let c = &self.chrome;
         let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
         let icons = FontStyle::new(FontFamily::Icons, (10.0 * s).round(), false);
         let (mx, my) = self.layer_mouse(Owner::Base);
@@ -1050,7 +1045,9 @@ impl App {
         self.motion |= self.hover_state.tabs.aim(hot, animate, now);
         self.motion |= self.hover_state.window.aim(window_hot, animate, now);
         let bar = if c.tab_bar == c.caption { Rect::new(c.tab_bar.x, c.tab_bar.y, c.min.x, c.tab_bar.h) } else { c.tab_bar };
-        let targets: Vec<_> = self.tabs.iter().zip(&c.tabs).map(|(tab, slot)| (tab.key, slot.rect)).collect();
+        let mut targets = std::mem::take(&mut self.tab_strip.positions);
+        targets.clear();
+        targets.extend(self.tabs.iter().zip(&c.tabs).map(|(tab, slot)| (tab.key, slot.rect)));
         let active = self.tabs.get(self.active).map(|tab| tab.key);
         let drag = match self.drag {
             Drag::Tab { index, grab, moved: true, .. } => self.tabs.get(index).map(|tab| {
@@ -1065,6 +1062,7 @@ impl App {
         self.motion |= self.tab_strip.settle(&targets, active, drag.map(|(_, key, at)| (key, at)), StripFrame {
             bar, vertical: c.vertical, plus: c.plus, menu: c.tab_menu, animate, now,
         });
+        self.tab_strip.positions = targets;
         let strip_start = g.dl.instances.len();
         for (r, ghost) in self.tab_strip.ghosts(now) {
             if r.w > 0.0 && r.h > 0.0 {
@@ -1085,8 +1083,8 @@ impl App {
         }
         let drag_index = drag.map(|(i, _, _)| i);
         let mut dragged_instances = None;
-        for i in (0..c.tabs.len()).filter(|&i| Some(i) != drag_index).chain(drag_index) {
-            let slot = &c.tabs[i];
+        for i in (0..self.chrome.tabs.len()).filter(|&i| Some(i) != drag_index).chain(drag_index) {
+            let slot = self.chrome.tabs[i].clone();
             let key = self.tabs[i].key;
             let Some(r) = self.tab_strip.rect(key, now) else { continue };
             let label = self.tab_strip.recycle_label(key);
@@ -1119,7 +1117,7 @@ impl App {
                 if let Some(fill) = opacity(theme.tab_hover, tab_alpha) {
                     g.dl.round_rect(Rect::new(r.x + 2.0 * s, r.y + 2.0 * s, r.w - 4.0 * s, r.h - 6.0 * s), fill, (6.0 * s).round());
                 }
-                if !c.vertical && i + 1 != self.active && i + 1 < c.tabs.len() {
+                if !self.chrome.vertical && i + 1 != self.active && i + 1 < self.chrome.tabs.len() {
                     if let Some(fill) = opacity(theme.divider, 1.0 - tab_alpha) {
                         let lh = (16.0 * s).round();
                         g.dl.rect(Rect::new(r.right() - 1.0, r.y + ((r.h - lh) / 2.0).round(), (1.0 * s).max(1.0), lh), fill);
@@ -1133,7 +1131,8 @@ impl App {
             let text_end = if show_close { close.x - 4.0 * s } else { r.right() - 12.0 * s };
             let y = baseline(g, r, ui);
             let checking = self.tabs[i].output_watch.is_some() || matches!(self.tabs[i].command_watch, crate::close::CommandWatch::Polling { .. });
-            let state = self.tab_program_state(i);
+            let frame = if active { indicators } else { self.tab_frame(i) };
+            let state = frame.state;
             let locked = self.tabs[i].root.any_pane(|id| self.is_read_only(id));
             let lock = FontStyle::new(FontFamily::Icons, (13.0 * s).round(), false);
             match self.rename.as_ref().filter(|n| n.tab == i) {
@@ -1148,7 +1147,7 @@ impl App {
                 None if paint.pinned && locked => centered(g, r, "\u{E72E}", lock, theme.accent),
                 None if paint.pinned && state.is_some() => draw_program_state(&mut g.dl, &mut self.busy, state.unwrap(), r, s, theme.accent),
                 None if paint.pinned && checking => draw_busy_spinner(&mut g.dl, &mut self.busy, r, s, theme.accent),
-                None if paint.pinned => self.draw_pinned_tab(g, r, ui, &paint, active, if self.tab_needs_input(i) { Some(Color::rgb(0xe0823d)) } else { self.tab_activity(i).then_some(theme.accent) }),
+                None if paint.pinned => self.draw_pinned_tab(g, r, ui, &paint, active, if frame.needs_input { Some(Color::rgb(0xe0823d)) } else { frame.activity.then_some(theme.accent) }),
                 None => {
                     let mut x = text_x;
                     if locked && text_end - x >= 14.0 * s {
@@ -1163,8 +1162,8 @@ impl App {
                         draw_busy_spinner(&mut g.dl, &mut self.busy, area, s, theme.accent);
                         x += (20.0 * s).round();
                     }
-                    let needs_input = self.tab_needs_input(i);
-                    if (self.tab_activity(i) || needs_input) && state != Some(ProgramState::Waiting) {
+                    let needs_input = frame.needs_input;
+                    if (frame.activity || needs_input) && state != Some(ProgramState::Waiting) {
                         let d = (6.0 * s).round();
                         g.dl.circle(Rect::new(x, r.y + ((r.h - d) / 2.0).round(), d, d), if needs_input { Color::rgb(0xe0823d) } else { theme.accent });
                         x += d + (6.0 * s).round();
@@ -1186,7 +1185,7 @@ impl App {
                     if let Some(name) = suffix { g.text(x + used + 6.0 * s, y, name, ui, theme.text_dim, (room - used - 6.0 * s).max(0.0)); }
                 }
             }
-            if let Some(progress) = self.tab_progress(i) {
+            if let Some(progress) = frame.progress {
                 use aster_vt::ProgressState;
                 let track = Rect::new(r.x + (10.0 * s).round(), r.bottom() - (4.0 * s).round(), r.w - (20.0 * s).round(), (2.0 * s).round().max(1.0));
                 let (fraction, ink) = match progress.state {
@@ -1216,6 +1215,7 @@ impl App {
         }
         g.dl.confine(strip_start, bar);
         let tabs_end = g.dl.instances.len();
+        let c = &self.chrome;
         g.dl.set_clip(Some(c.tab_bar));
         let (plus, menu) = self.tab_strip.buttons(now);
         if let Some(fill) = hover_fill(&self.hover_state.tabs, TabHover::Plus, now, theme.button_hover) {
@@ -1621,7 +1621,8 @@ impl App {
             overrides: std::array::from_fn(|i| overrides[i]), size: t.size(), offset: t.display_offset(),
             ligatures: self.config.terminal.ligatures, contrast: self.config.terminal.minimum_contrast_ratio, atlas: g.atlas_generation(), search_colors: [theme.search_match,theme.search_current],
         };
-        g.dl.full_damage |= cache.prepare(style,cache_enabled) || visual != pane_rect;
+        let reset_rows = cache.prepare(style, cache_enabled);
+        g.dl.full_damage |= reset_rows || visual != pane_rect;
         let terminal_from = g.dl.instances.len();
         let cursor = t.cursor();
         for (line,row) in cache.rows.iter_mut().enumerate() {
@@ -1630,7 +1631,7 @@ impl App {
             let end = start + matches[start..].partition_point(|m| m.line == line);
             let changed = row.selection != selection || row.matches != matches[start..end];
             if changed { row.selection = selection; row.matches.clear(); row.matches.extend_from_slice(&matches[start..end]); }
-            row.dirty = changed || (line == cursor.line && cursor.shape != CursorShape::Hidden);
+            row.dirty = reset_rows || changed || (line == cursor.line && cursor.shape != CursorShape::Hidden);
         }
         let screen_mask = self.config.privacy.mask_secrets == crate::config::MaskSecrets::ScreenAndCopies;
         if self.config.privacy.mask_secrets == crate::config::MaskSecrets::CopiesAndExports {
@@ -1654,23 +1655,16 @@ impl App {
             row.dirty |= row.generation != *generation;
             if row.dirty { row.generation = *generation; }
         }
-        for row in &cache.rows { if !row.dirty { g.retain_instances(row.text.iter()); } }
+        self.frame_cells.clear();
+        for row in &cache.rows { if !row.dirty { g.retain_instances(row.retained_text()); } }
         for (line,row) in cache.rows.iter_mut().enumerate() {
             if !row.dirty { g.dl.instances.extend_from_slice(&row.background); continue; }
             let start = g.dl.instances.len();
-            t.visible_row(line,|v| {
-            if v.cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                return;
-            }
-            let (_, bg) = palette.cell(v.cell, &overrides);
-            let bg = if v.selected { selection_bg } else { bg };
-            if bg != default_bg {
-                let span = if v.cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-                g.dl.rect(cell_rect(v.line, v.col, span), rgb(bg));
-            }
+            self.frame_cells.capture(&t, line, &palette, !row.secrets.is_empty(), |col, width, color| {
+                g.dl.rect(cell_rect(line, col, width), rgb(color));
             });
             row.background.clear();
-            row.background.extend_from_slice(&g.dl.instances[start..]);
+            if cache_enabled { row.background.extend_from_slice(&g.dl.instances[start..]); }
         }
         let images: Vec<_> = t.visible_images().collect();
         let draw_images = |g: &mut Gfx<B>, above: bool| {
@@ -1682,9 +1676,17 @@ impl App {
             }
         };
         draw_images(g, false);
+        let above = g.dl.instances.len();
+        draw_images(g, true);
+        let foreground_images = g.dl.instances.split_off(above);
+        let scrollbar = if has_matches { None } else { self.terminal_scrollbar(rect, &t) };
+        let scroll = t.history().saturating_sub(t.display_offset()) as f32;
+        let copy_cursor = self.copy_mode.filter(|mode| mode.pane == id).map(|mode| mode.line + t.display_offset() as i32).filter(|row| (0..t.size().rows as i32).contains(row));
+        let blocks = stamp.is_none().then(|| crate::command_blocks::Decorations::new(&t, &self.config.terminal, rect, inner, m.h, s, &mut self.panes.get_mut(&id).unwrap().decoration_text));
         let dpi = self.scale;
         let pane = self.panes.get_mut(&id).unwrap();
         let highlights = pane.highlight_cache.visible(&t, self.highlight_generation, self.highlight_rules.iter().chain(&pane.highlight_rules));
+        drop(t);
         for hl in highlights {
             let r = cell_rect(hl.line, hl.start, hl.end.saturating_sub(hl.start).max(1));
             g.dl.rect(r, rgb(hl.color).alpha(0x38));
@@ -1707,6 +1709,7 @@ impl App {
         let active_cursor = focused && window_focused;
         let cursor_alpha = if active_cursor { blink_alpha } else { 1.0 };
         let cursor_visible = show_cursor && (!active_cursor || self.preedit.is_empty());
+        if active_cursor && cursor_visible { self.blink_pane = Some(id); }
         self.motion |= active_cursor && cursor_visible && blinking;
         let draw_cursor = cursor_visible && cursor_alpha > 0.0;
         let thin = (1.0 * dpi).round().max(1.0);
@@ -1726,6 +1729,8 @@ impl App {
         let min_contrast = self.config.terminal.minimum_contrast_ratio;
         let under_y = (m.baseline + (m.h - m.baseline) * 0.35).round().min(m.h - thin);
         let ligatures = self.config.terminal.ligatures;
+        let mut cells = self.frame_cells.ink.iter().peekable();
+        let mut marks_start = 0;
         let mut run = CellRun::default();
         let mut decorations = Vec::new();
         let mut contrast = None;
@@ -1738,78 +1743,74 @@ impl App {
             }
             let start = g.dl.instances.len();
             let decor = decorations.len();
-            t.visible_row(line,|v| {
-            let flags = v.cell.flags;
-            if flags.contains(Flags::WIDE_CHAR_SPACER) {
-                return;
-            }
-            let (mut fg, bg) = palette.cell(v.cell, &overrides);
-            if v.selected {
-                if let Some(st) = selection_text {
-                    fg = st;
-                }
-            }
-            let at_cursor = block && v.line == cursor.line && v.col == cursor.col;
-            if at_cursor {
-                fg = crate::theme::mix(fg, cursor_text, cursor_alpha);
-            }
-            let x = ox + v.col as f32 * m.w;
-            let y = oy + v.line as f32 * m.h;
-            let masked = row.secrets.iter().any(|hit| hit.columns.contains(&v.col));
-            let c = if masked { '•' } else { v.cell.c };
-            if (c != ' ' || v.cell.zerowidth().is_some()) && c != aster_vt::IMAGE_PLACEHOLDER && c != '\t' && !flags.contains(Flags::HIDDEN) {
-                let mut backdrop = if v.selected { selection_bg } else { bg };
-                if !matches.is_empty() {
-                    let i = matches.partition_point(|mt| (mt.line, mt.end) <= (v.line, v.col));
-                    if let Some(mt) = matches.get(i).filter(|mt| mt.line == v.line && mt.start <= v.col) {
-                        backdrop = if mt.current { selection_bg } else { crate::theme::mix(backdrop, theme.search_match, 0x58 as f32 / 255.0) };
+            let mut ranges = row.ranges();
+            while let Some(v) = cells.next_if(|v| v.line == line) {
+                let flags = v.flags;
+                let (mut fg, bg) = (v.fg, v.bg);
+                let marks = &self.frame_cells.marks[marks_start..v.marks_end];
+                marks_start = v.marks_end;
+                if v.selected {
+                    if let Some(st) = selection_text {
+                        fg = st;
                     }
                 }
-                let backdrop = if at_cursor { crate::theme::mix(backdrop, cursor_color, cursor_alpha) } else { backdrop };
-                let ink = rgb(contrasted(&mut contrast, fg, backdrop, min_contrast));
-                if ligatures && aster_gfx::boxdraw::is_procedural(c) {
-                    run.flush(g);
+                let at_cursor = block && v.line == cursor.line && v.col == cursor.col;
+                if at_cursor {
+                    fg = crate::theme::mix(fg, cursor_text, cursor_alpha);
                 }
-                let width = if flags.contains(Flags::WIDE_CHAR) { 2.0 * m.w } else { m.w };
-                if !g.cell_box(x, y, c, width as u32, m.h as u32, ink) {
-                    let font = fonts[usize::from(flags.contains(Flags::BOLD)) | usize::from(flags.contains(Flags::ITALIC)) << 1];
-                    let paint = RunPaint { blend, font, ink, background: backdrop, flags: flags - (Flags::WIDE_CHAR | Flags::WRAPLINE), selected: v.selected, cursor: at_cursor };
-                    if self.config.font.fit_icons && aster_gfx::icon_fit::is_icon(c) {
-                        run.flush(g);
-                        let start = g.dl.instances.len();
-                        run.append(g, v.cell, x, y + m.baseline, width, paint);
-                        run.flush(g);
-                        let two = flags.contains(Flags::WIDE_CHAR) || t.blank_cell(line, v.col + 1);
-                        aster_gfx::icon_fit::fit_glyphs(&mut g.dl.instances[start..], Rect::new(x,y,m.w,m.h), two);
-                    } else if masked {
-                        run.flush(g);
-                        let start = g.dl.instances.len();
-                        g.cell(x, y + m.baseline, c, font, ink);
-                        blend.apply(&mut g.dl.instances[start..], rgb(backdrop));
+                let x = ox + v.col as f32 * m.w;
+                let y = oy + v.line as f32 * m.h;
+                let masked = ranges.masked(v.col);
+                let c = if masked { '•' } else { v.c };
+                if (c != ' ' || !marks.is_empty()) && c != aster_vt::IMAGE_PLACEHOLDER && c != '\t' && !flags.contains(Flags::HIDDEN) {
+                    let mut backdrop = if v.selected { selection_bg } else { bg };
+                    if let Some(current) = ranges.matched(v.col) {
+                        backdrop = if current { selection_bg } else { crate::theme::mix(backdrop, theme.search_match, 0x58 as f32 / 255.0) };
                     }
-                    else { run.append(g, v.cell, x, y + m.baseline, width, paint); }
+                    let backdrop = if at_cursor { crate::theme::mix(backdrop, cursor_color, cursor_alpha) } else { backdrop };
+                    let ink = rgb(contrasted(&mut contrast, fg, backdrop, min_contrast));
+                    if ligatures && aster_gfx::boxdraw::is_procedural(c) {
+                        run.flush(g);
+                    }
+                    let width = if flags.contains(Flags::WIDE_CHAR) { 2.0 * m.w } else { m.w };
+                    if !g.cell_box(x, y, c, width as u32, m.h as u32, ink) {
+                        let font = fonts[usize::from(flags.contains(Flags::BOLD)) | usize::from(flags.contains(Flags::ITALIC)) << 1];
+                        let paint = RunPaint { blend, font, ink, background: backdrop, flags: flags - (Flags::WIDE_CHAR | Flags::WRAPLINE), selected: v.selected, cursor: at_cursor };
+                        if self.config.font.fit_icons && aster_gfx::icon_fit::is_icon(c) {
+                            run.flush(g);
+                            let start = g.dl.instances.len();
+                            run.append(g, (v.c, marks), x, y + m.baseline, width, paint);
+                            run.flush(g);
+                            let two = v.two;
+                            aster_gfx::icon_fit::fit_glyphs(&mut g.dl.instances[start..], Rect::new(x,y,m.w,m.h), two);
+                        } else if masked {
+                            run.flush(g);
+                            let start = g.dl.instances.len();
+                            g.cell(x, y + m.baseline, c, font, ink);
+                            blend.apply(&mut g.dl.instances[start..], rgb(backdrop));
+                        }
+                        else { run.append(g, (v.c, marks), x, y + m.baseline, width, paint); }
+                    }
+                }
+                if flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT) {
+                    let span = if flags.contains(Flags::WIDE_CHAR) { 2.0 } else { 1.0 };
+                    let w = m.w * span;
+                    let ucolor = v.underline.unwrap_or(fg);
+                    decorations.push((x, y, w, flags, ucolor, fg));
                 }
             }
-            if flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT) {
-                let span = if flags.contains(Flags::WIDE_CHAR) { 2.0 } else { 1.0 };
-                let w = m.w * span;
-                let ucolor = v.cell.underline_color().map(|c| palette.resolve(c, &overrides)).unwrap_or(fg);
-                decorations.push((x, y, w, flags, ucolor, fg));
-            }
-            });
             run.flush(g);
-            row.text.clear();
-            row.text.extend_from_slice(&g.dl.instances[start..]);
             row.decorations.clear();
-            row.decorations.extend_from_slice(&decorations[decor..]);
+            if cache_enabled {
+                row.cache_text(&g.dl.instances[start..]);
+                row.decorations.extend_from_slice(&decorations[decor..]);
+            } else {
+                row.cache_text(&[]);
+            }
             if block && cursor.line == line { row.generation = 0; }
         }
         self.panes.get_mut(&id).unwrap().row_cache = cache;
         g.dl.terminals.push(terminal_from..g.dl.instances.len());
-        let scrollbar = if has_matches { None } else { self.terminal_scrollbar(rect, &t) };
-        let scroll = t.history().saturating_sub(t.display_offset()) as f32;
-        let copy_cursor = self.copy_mode.filter(|mode| mode.pane == id).map(|mode| mode.line + t.display_offset() as i32).filter(|row| (0..t.size().rows as i32).contains(row));
-        let blocks = stamp.is_none().then(|| crate::command_blocks::Decorations::new(&t, &self.config.terminal, rect, inner, m.h, s, &mut self.panes.get_mut(&id).unwrap().decoration_text));
         if let (Some(row), Some(mode)) = (copy_cursor, self.copy_mode) {
             let r = Rect::new(ox + mode.col as f32 * m.w, oy + row as f32 * m.h, m.w, m.h);
             g.dl.rect(r, theme.accent.alpha(0x50));
@@ -1837,8 +1838,8 @@ impl App {
                 g.dl.rect(Rect::new(x, y + (m.baseline * 0.62).round(), w, thin), rgb(fg));
             }
         }
-        draw_images(g, true);
-        drop(t);
+        g.dl.instances.extend(foreground_images);
+        self.frame_cells.clear();
         if let Some(link) = self.hover_link.as_ref().filter(|l| l.pane == id) {
             for &(line, start, end) in &link.segments {
                 let x = ox + start as f32 * m.w;
@@ -2710,7 +2711,7 @@ impl App {
             self.layers.forget_snapshot(layer);
             return;
         }
-        let continuations = self.keymap.continuations();
+        let continuations = self.keymap.hint_entries();
         let (shown, more) = visible_rows(continuations.len(), capacity);
         let heading = format!("{} …", format_binding(&self.keymap.pending().to_vec()));
         let mut lines = vec![(heading, title, theme.text)];
@@ -2767,12 +2768,10 @@ impl App {
         let width = (g.measure(&text, font) + 28.0 * s).min((content.w - 24.0 * s).max(0.0));
         let rect = Rect::new(content.x + (content.w - width) / 2.0, content.bottom() - 46.0 * s, width, 32.0 * s).snap();
         offer.button = rect;
-        let first = offer.until.is_none();
         offer.until.get_or_insert(now + std::time::Duration::from_secs(12));
         g.dl.round_rect(rect, self.theme.overlay, 8.0 * s);
         g.dl.outline(rect, self.theme.overlay_border, 8.0 * s, s.max(1.0));
         centered(g, rect, &text, font, self.theme.accent);
-        if first { self.schedule_timer(); }
     }
 
     fn draw_tab_toast<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: std::time::Instant) {
@@ -2823,8 +2822,10 @@ impl App {
         let inner = (crate::update::notice_geometry(content, s, notice).frame.w - 28.0 * s).max(1.0);
         let spinner_space = if notice.busy() { (20.0 * s).round() } else { 0.0 };
         notice.status_lines = wrapped_info(g, &notice.status(), ui, (inner - spinner_space).max(1.0));
-        if notice.notes_shown() {
-            let width = (inner - 20.0 * s).max(1.0);
+        let width = (inner - 20.0 * s).max(1.0);
+        let key = (width, ui, g.atlas_generation(), crate::i18n::language());
+        if notice.notes_shown() && notice.wrap_key != Some(key) {
+            notice.wrap_key = Some(key);
             let mut wrapped = Vec::new();
             for line in crate::update::note_lines(&notice.release.notes) {
                 if line.is_empty() {
@@ -2839,7 +2840,7 @@ impl App {
             }
         }
         let Some(geo) = self.update_geometry() else { return };
-        let Some(notice) = self.update_notice.clone() else { return };
+        let Some(notice) = self.update_notice.as_ref() else { return };
         let theme = self.theme;
         let radius = (8.0 * s).round();
         let line = (1.0 * s).round().max(1.0);
@@ -3002,6 +3003,7 @@ impl App {
         let width = self.panel_motion.files.update(open.then_some((content.w, content)), animate, now, &mut self.motion);
         let Some((full, rect)) = self.panel_motion.files.content else {
             self.panel_motion.closed_files = None;
+            self.file_labels.truncate(0);
             self.hover_state.files = Default::default();
             return;
         };
@@ -3025,7 +3027,7 @@ impl App {
         let Some(page) = self.files.as_ref().or(self.panel_motion.closed_files.as_ref()) else { return };
         let pane = page.pane;
         let from = g.dl.instances.len();
-        self.draw_files(g, rect, page, &geo, (open, scroll, now));
+        self.draw_files(g, rect, &geo, (open, scroll, now));
         self.draw_file_transfers(g, pane, &geo, open);
         if width < full {
             g.dl.shift(from, full - width, 0.0);
@@ -3033,8 +3035,9 @@ impl App {
         }
     }
 
-    fn draw_files<B: TextBackend>(&self, g: &mut Gfx<B>, content: Rect, page: &crate::files::FilesPage, geo: &crate::files::FilesGeometry, (open, scroll, now): (bool, f32, Instant)) {
-        use crate::files::{date, human_size, Prompt};
+    fn draw_files<B: TextBackend>(&mut self, g: &mut Gfx<B>, content: Rect, geo: &crate::files::FilesGeometry, (open, scroll, now): (bool, f32, Instant)) {
+        use crate::files::Prompt;
+        let Some(page) = self.files.as_ref().or(self.panel_motion.closed_files.as_ref()) else { return };
         let s = self.ui();
         let theme = self.theme;
         let line = (1.0 * s).round().max(1.0);
@@ -3130,6 +3133,7 @@ impl App {
         }
         g.dl.set_clip(Some(geo.list));
         let animated = (geo.scroll.round() != scroll.round()).then(|| crate::files::visible_rows(geo.list, s, page.rows(), scroll));
+        let mut visible = 0;
         for (row, r) in animated.as_ref().unwrap_or(&geo.rows) {
             let r = *r;
             if page.selected_row(*row) {
@@ -3147,16 +3151,22 @@ impl App {
             let Some(entry) = page.entry(*row) else { continue };
             centered(g, icon, if entry.dir { "\u{E8B7}" } else { "\u{E8A5}" }, icons, if entry.dir { theme.accent } else { theme.text_dim });
             let name_w = (geo.columns[0].1.right() - name_x - 8.0 * s).max(0.0);
-            let name = if entry.link { format!("{} \u{2192}", entry.name) } else { entry.name.clone() };
-            g.text(name_x, y, &name, ui, theme.text, name_w);
-            let data = [entry.mode.map(crate::files::permissions), (!entry.dir).then(|| human_size(entry.size)), entry.modified.map(date)];
+            let link;
+            let name = if entry.link {
+                link = format!("{} \u{2192}", entry.name);
+                &link
+            } else { &entry.name };
+            g.text(name_x, y, name, ui, theme.text, name_w);
+            let data = self.file_labels.row(visible, entry);
+            visible += 1;
             for ((_, column), text) in geo.columns[1..].iter().zip(data) {
                 let Some(text) = text else { continue };
-                let w = (g.measure(&text, small) + 1.0).min(column.w - 10.0 * s);
+                let w = (g.measure(text, small) + 1.0).min(column.w - 10.0 * s);
                 let y = baseline(g, r, small);
-                g.text(column.right() - w - 10.0 * s, y, &text, small, theme.text_dim, w);
+                g.text(column.right() - w - 10.0 * s, y, text, small, theme.text_dim, w);
             }
         }
+        self.file_labels.truncate(visible);
         g.dl.set_clip(None);
         let status = if page.loading && page.entries.is_empty() {
             Some((t("Loading").to_owned(), theme.text_dim))
@@ -3931,7 +3941,9 @@ impl App {
             g.text(message.x, y, &text, ui, theme.text_dim, message.w);
         }
         let name_font = FontStyle { bold: true, ..ui };
-        for (i, ((rect, buttons), row)) in layout.rows.iter().zip(rows.iter()).enumerate() {
+        for (n, (rect, buttons)) in layout.rows.iter().enumerate() {
+            let i = layout.first + n;
+            let row = rows.row(i);
             if rect.bottom() <= layout.list.y || rect.y >= layout.list.bottom() { continue; }
             g.dl.round_rect(*rect, theme.overlay, radius);
             g.dl.outline(*rect, theme.overlay_border, radius, border);
@@ -4045,9 +4057,45 @@ impl App {
         notice.map_or_else(|| (t(setting.hint), false), |notice| (notice, true))
     }
 
+    fn shortcut_layout<B: TextBackend>(&self, g: &mut Gfx<B>, small: FontStyle, size: (f32, f32), n: usize) -> Option<crate::settings::ShortcutLayout> {
+        let (width, s) = size;
+        let page = self.settings.as_ref()?;
+        let action = page.shortcut(page.shown[n])?;
+        #[cfg(test)]
+        crate::settings::record_list_work(0, 1);
+        let mut bindings: Vec<_> = self.keymap.bindings_of(&action).map(crate::keymap::format_binding).collect();
+        let capturing = page.capture.as_ref().is_some_and(|capture| capture.action == action);
+        if let Some(capture) = page.capture.as_ref().filter(|c| c.action == action) {
+            bindings = vec![if capture.chords.is_empty() { t("Press a key, click, scroll or release modifiers").to_owned() } else { crate::keymap::format_binding(&capture.chords) }];
+        } else if bindings.is_empty() {
+            bindings.push(t("None").to_owned());
+        }
+        let hint = if capturing {
+            format!("{} · {}", action.id(), t("Press the new shortcut"))
+        } else if n == page.selected {
+            format!("{} · {}", action.id(), page.notice.as_deref().unwrap_or_else(|| t("Enter replace  ·  Insert add  ·  Del clear  ·  Shift+Del restore defaults")))
+        } else {
+            action.id()
+        };
+        let mut layout = crate::settings::ShortcutLayout::new(width, s, bindings, &hint, |text| g.measure(text, small));
+        layout.id_width = g.measure(&action.id(), small);
+        Some(layout)
+    }
+
     fn measure_settings<B: TextBackend>(&mut self, g: &mut Gfx<B>, small: FontStyle, measured: crate::settings::Measurements) {
         use crate::settings::{Control, SETTINGS};
         let Some(page) = self.settings.as_ref() else { return };
+        if let Some(old) = page.shortcut_changes(&measured) {
+            if old != measured.selected {
+                let layout = self.shortcut_layout(g, small, measured.size, old).unwrap();
+                self.settings.as_mut().unwrap().replace_shortcut(old, layout);
+            }
+            let layout = self.shortcut_layout(g, small, measured.size, measured.selected).unwrap();
+            let page = self.settings.as_mut().unwrap();
+            page.replace_shortcut(measured.selected, layout);
+            page.measured = Some(measured);
+            return;
+        }
         let (width, s) = measured.size;
         let info_rows = measured.info.iter().map(|(index, text)| {
             let inset = if SETTINGS[*index].key == "info.sync-status" { 15.0 } else { 0.0 };
@@ -4058,33 +4106,13 @@ impl App {
             let (detail, _) = self.setting_detail(page, setting, n == page.selected);
             Some((index, wrapped_info(g, detail, small, crate::settings::card_text_width(Some(setting.control), width, s))))
         }).collect();
+        let shortcuts = page.shown.iter().enumerate().filter_map(|(n, &index)| {
+            self.shortcut_layout(g, small, measured.size, n).map(|layout| (index, layout))
+        }).collect();
         let Some(page) = self.settings.as_mut() else { return };
         page.info_rows = info_rows;
         page.hint_rows = hint_rows;
-        page.shortcut_rows.clear();
-        for (n, &index) in page.shown.iter().enumerate() {
-            if let Some(action) = page.shortcut(index) {
-                #[cfg(test)]
-                crate::settings::record_list_work(0, 1);
-                let mut bindings: Vec<_> = self.keymap.bindings_of(&action).map(crate::keymap::format_binding).collect();
-                let capturing = page.capture.as_ref().is_some_and(|capture| capture.action == action);
-                if let Some(capture) = page.capture.as_ref().filter(|c| c.action == action) {
-                    bindings = vec![if capture.chords.is_empty() { t("Press a key, click, scroll or release modifiers").to_owned() } else { crate::keymap::format_binding(&capture.chords) }];
-                } else if bindings.is_empty() {
-                    bindings.push(t("None").to_owned());
-                }
-                let hint = if capturing {
-                    format!("{} · {}", action.id(), t("Press the new shortcut"))
-                } else if n == page.selected {
-                    format!("{} · {}", action.id(), page.notice.as_deref().unwrap_or_else(|| t("Enter replace  ·  Insert add  ·  Del clear  ·  Shift+Del restore defaults")))
-                } else {
-                    action.id()
-                };
-                let mut layout = crate::settings::ShortcutLayout::new(width, s, bindings, &hint, |text| g.measure(text, small));
-                layout.id_width = g.measure(&action.id(), small);
-                page.shortcut_rows.insert(index, layout);
-            }
-        }
+        page.shortcut_rows = shortcuts;
         page.update_measurements(measured);
     }
 
@@ -4245,6 +4273,7 @@ impl App {
             }
         }
         let mut values = crate::settings::ConfigValues::new(&self.config);
+        values.display = Some(std::mem::take(&mut self.settings_display));
         let shift = page.row_shift.as_ref().filter(|shift| animate && !shift.done(now));
         self.motion |= shift.is_some();
         for row in &geo.rows {
@@ -4468,7 +4497,7 @@ impl App {
                             }
                         }
                         Control::Toggle => {
-                            let on = values.get(setting.key).and_then(|v| v.as_bool()) == Some(true);
+                            let on = values.displayed(setting.key).and_then(|v| v.as_bool()) == Some(true);
                             let k = controls.switch(item, on);
                             let track = Rect::new(c.right() - (40.0 * s).round(), c.y + ((c.h - (20.0 * s).round()) / 2.0).round(), (40.0 * s).round(), (20.0 * s).round());
                             let round = track.h / 2.0;
@@ -4525,6 +4554,7 @@ impl App {
                 }
             }
         }
+        self.settings_display = values.display.take().unwrap();
         let (mx, my) = self.layer_mouse(Owner::Choice);
         let layer = Layer::SettingsChoice;
         let opened = self.layers.opened(layer, !geo.suggestions.is_empty());
@@ -4675,7 +4705,7 @@ impl App {
         g.dl.rect(Rect::new(view.title.x, view.text.y - line_width, view.title.w, line_width), theme.overlay_border);
         let selection = editor.selection();
         let (cursor_row, cursor_col) = editor.cursor_position();
-        for (visible_row, (start, text)) in editor.lines().skip(editor.top).take(view.rows()).enumerate() {
+        for (visible_row, (start, text)) in editor.lines_from(editor.top).take(view.rows()).enumerate() {
             let row = editor.top + visible_row;
             let rect = Rect::new(view.text.x, view.text.y + visible_row as f32 * view.row_height, view.text.w, view.row_height);
             let error = error_line == Some(row);

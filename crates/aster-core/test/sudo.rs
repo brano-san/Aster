@@ -21,15 +21,7 @@ fn output(a: &mut App, pane: PaneId, bytes: &[u8]) {
     a.woken();
 }
 
-fn press(a: &mut App, key: Key, mods: Mods) {
-    a.on_event(Event::Key { key, mods, pressed: true });
-}
-
-fn typed(a: &mut App, text: &str) {
-    for c in text.chars() {
-        a.on_event(Event::Char(c));
-    }
-}
+use crate::support::{press, typed};
 
 const FILL: Mods = Mods { ctrl: true, shift: true, alt: false, meta: false };
 
@@ -186,4 +178,27 @@ fn local_tabs_use_their_profile_as_the_key_and_the_feature_can_be_off() {
     a.set_config(config);
     output(&mut a, pane, b"\r\n[sudo] password for me: ");
     assert!(a.password_prompt(pane).is_none());
+}
+
+#[test]
+fn moving_prompt_cancels_pending_fill_and_allows_retry() {
+    let (mut source, pane) = ssh_app();
+    let mut dest = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+    output(&mut source, pane, b"Password: ");
+    assert!(source.move_live_pane(pane, &mut dest));
+    assert!(dest.take_effects().iter().any(|e| matches!(e, Effect::CheckSecret { pane: p, .. } if *p == pane)));
+    dest.secret_known(pane, true);
+    assert!(dest.fill_password());
+    let first = dest.pending_secret_fill(pane).unwrap();
+    dest.take_effects();
+    assert!(dest.move_live_pane(pane, &mut source));
+    assert!(source.password_prompt(pane).unwrap().can_fill());
+    assert!(source.move_live_pane(pane, &mut dest));
+    assert!(!dest.take_effects().iter().any(|e| matches!(e, Effect::FillSecret { .. } | Effect::Write { .. })));
+    assert!(dest.fill_password());
+    let second = dest.pending_secret_fill(pane).unwrap();
+    assert!(!dest.finish_secret_fill(pane, "sudo:ann@box", first, true));
+    assert!(dest.finish_secret_fill(pane, "sudo:ann@box", second, true));
+    assert!(dest.move_live_pane(pane, &mut source));
+    assert!(!source.fill_password());
 }

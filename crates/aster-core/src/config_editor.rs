@@ -29,6 +29,10 @@ pub(crate) struct ConfigEditor {
     ready: bool,
     available: bool,
     base: Option<String>,
+    normalized_base: Option<String>,
+    revision: u64,
+    due: Option<std::time::Instant>,
+    checking: Option<(u64, std::sync::mpsc::Receiver<Validation>)>,
     latest: Option<String>,
     modified: bool,
     validation: Validation,
@@ -56,6 +60,7 @@ impl ConfigEditor {
             self.file = TextEditor::new(text);
         }
         self.base.clone_from(&self.latest);
+        self.normalize_base();
         self.changed();
     }
 
@@ -70,16 +75,65 @@ impl ConfigEditor {
         }
     }
 
-    fn changed(&mut self) {
+    fn normalize_base(&mut self) {
+        self.normalized_base = self.base.as_deref().filter(|s| s.contains("\r\n")).map(|s| s.replace("\r\n", "\n"));
+    }
+
+    fn edit(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.feedback = None;
-        let default = self.base.as_deref().unwrap_or_default();
-        self.modified = if default.contains("\r\n") {
-            self.file.text() != default.replace("\r\n", "\n")
-        } else {
-            self.file.text() != default
-        };
-        let text = self.file.text();
-        self.validation = match toml::from_str::<toml::Value>(text) {
+        self.modified = self.file.text() != self.normalized_base.as_ref().or(self.base.as_ref()).map_or("", String::as_str);
+    }
+
+    fn changed(&mut self) {
+        self.edit();
+        self.due = None;
+        self.validation = Self::validate(self.file.text());
+    }
+
+    fn defer(&mut self, now: std::time::Instant) {
+        self.edit();
+        self.due = Some(now + std::time::Duration::from_millis(150));
+    }
+
+    fn pending(&self) -> bool {
+        self.due.is_some() || self.checking.as_ref().is_some_and(|(revision, _)| *revision == self.revision)
+    }
+
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        self.due.filter(|_| self.checking.is_none())
+    }
+
+    pub(crate) fn poll(&mut self, now: std::time::Instant, wake: &crate::app::Wake) -> bool {
+        if let Some((revision, result)) = &self.checking {
+            let checked = match result.try_recv() {
+                Ok(value) => Some(value),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            };
+            let current = *revision == self.revision;
+            self.checking = None;
+            if current {
+                self.validation = checked.unwrap_or_else(|| Self::validate(self.file.text()));
+                return true;
+            }
+        }
+        if self.due.take_if(|due| *due <= now).is_none() { return false; }
+        let text = self.file.text().to_owned();
+        let wake = wake.clone();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        if std::thread::Builder::new().name("aster-config-check".into()).spawn(move || {
+            if send.send(Self::validate(&text)).is_ok() { wake(); }
+        }).is_err() {
+            self.validation = Self::validate(self.file.text());
+            return true;
+        }
+        self.checking = Some((self.revision, receive));
+        false
+    }
+
+    fn validate(text: &str) -> Validation {
+        match toml::from_str::<toml::Value>(text) {
             Err(e) => {
                 let prefix = e.span().and_then(|span| text.get(..span.start)).unwrap_or_default();
                 let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
@@ -92,7 +146,7 @@ impl ConfigEditor {
                 Ok(_) => Validation::Valid,
                 Err(error) => Validation::Invalid(error),
             },
-        };
+        }
     }
 
     fn conflict(&self) -> bool {
@@ -104,10 +158,11 @@ impl ConfigEditor {
     }
 
     pub fn can_save(&self, read_only: bool) -> bool {
-        self.writable(read_only) && self.modified && !self.conflict() && matches!(self.validation, Validation::Valid)
+        self.writable(read_only) && self.modified && !self.conflict() && !self.pending() && matches!(self.validation, Validation::Valid)
     }
 
     pub fn save_label(&self) -> &str {
+        if self.pending() { return t("Checking configuration…"); }
         match (&self.validation, self.saving) {
             (_, true) => t("Saving configuration…"),
             (Validation::Syntax { .. }, _) => t("Syntax error"),
@@ -121,6 +176,7 @@ impl ConfigEditor {
         if let Some(feedback) = &self.feedback { return (feedback.clone(), true); }
         if !self.available { return (t("The config file could not be read").into(), true); }
         if self.conflict() { return (t("The config file changed on disk").into(), true); }
+        if self.pending() { return (t("Checking configuration…").into(), false); }
         match &self.validation {
             Validation::Syntax { message, .. } | Validation::Invalid(message) => (message.clone(), true),
             Validation::Valid => (t("The configuration is valid").into(), false),
@@ -128,6 +184,7 @@ impl ConfigEditor {
     }
 
     pub fn error_line(&self) -> Option<usize> {
+        if self.pending() { return None; }
         match &self.validation {
             Validation::Syntax { line, .. } => Some(*line - 1),
             _ => None,
@@ -249,6 +306,7 @@ impl App {
         let editor = &mut self.config_editor;
         editor.saving = false;
         editor.base = Some(text.clone());
+        editor.normalize_base();
         editor.receive(Some(text));
         editor.changed();
         self.dirty = true;
@@ -272,6 +330,7 @@ impl App {
 
     fn save_raw_config(&mut self) {
         let editor = &mut self.config_editor;
+        if editor.pending() { editor.changed(); self.dirty = true; }
         if !editor.can_save(self.config.read_only()) { return; }
         editor.saving = true;
         let text = if editor.base.as_deref().is_some_and(|source| source.contains("\r\n")) {
@@ -286,9 +345,12 @@ impl App {
     pub(crate) fn config_editor_text(&mut self, text: &str) -> bool {
         if self.overlay.is_some() || !self.config_editor_focused() { return false; }
         if let Some(layout) = self.config_editor_layout() {
+            let now = self.clock();
             let editor = &mut self.config_editor;
             if editor.focus == Some(Side::Current) && editor.writable(self.config.read_only()) {
-                if editor.file.insert(text) { editor.changed(); }
+                if editor.file.insert(text) {
+                    if text.chars().nth(1).is_none() { editor.defer(now); } else { editor.changed(); }
+                }
                 editor.file.reveal_cursor(layout.file.rows(), layout.file.cols());
                 self.dirty = true;
             }
@@ -346,7 +408,13 @@ impl App {
             if before != editor.selection() && !editor.selection().is_empty() {
                 self.effects.push(Effect::SetPrimarySelection(crate::secret_mask::copy(&self.secret_patterns, editor.selected_text())));
             }
-            if changed { self.config_editor.changed(); }
+            if changed {
+                if matches!(key, Key::Backspace | Key::Delete | Key::Enter | Key::Tab) {
+                    self.config_editor.defer(self.clock());
+                } else {
+                    self.config_editor.changed();
+                }
+            }
         }
         true
     }

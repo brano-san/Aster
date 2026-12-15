@@ -268,9 +268,10 @@ impl App {
         match button {
             PasteButton::Run => {
                 if let PasteReason::RunBlock(generation, _) = c.reason {
+                    let mut batch = crate::paste_stream::Batch::new(&c.text, 0, 0);
                     for pane in targets {
                         if self.block_target_ready(pane, generation) && self.focus_block_target(pane) {
-                            self.send_paste(pane, &c.text, 0, 0);
+                            batch.send(self, pane);
                             self.write(pane, vec![b'\r']);
                         }
                     }
@@ -278,7 +279,8 @@ impl App {
             }
             PasteButton::Paste | PasteButton::OneLine => {
                 let text = if button == PasteButton::OneLine { one_line(&c.text) } else { c.text };
-                for pane in targets { self.send_paste(pane, &text, 0, 0); }
+                let mut batch = crate::paste_stream::Batch::new(&text, 0, 0);
+                for pane in targets { batch.send(self, pane); }
             }
             PasteButton::Edit => self.edit_paste(c.text, targets, false),
             PasteButton::Cancel | PasteButton::Deny => {}

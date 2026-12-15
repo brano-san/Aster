@@ -98,3 +98,22 @@ fn block_insert_and_run_reject_private_busy_and_alternate_targets() {
         assert_eq!(app.focused_pane(), Some(viewer));
     }
 }
+
+#[test]
+fn plain_viewer_short_lines_use_exact_offsets_and_keep_last_empty_line() {
+    for s in ["", "\r\n", "α\r\r\n\n界\r", "a\nb\n"] {
+        let Document::Text(doc) = Document::from_text(s.to_owned(), false) else { panic!() };
+        let expected: Vec<_> = s.split('\n').map(|s| s.trim_end_matches('\r')).collect();
+        let Lines::Plain(starts) = &doc.lines else { panic!() };
+        assert_eq!(starts.capacity(), expected.len());
+        assert_eq!(doc.len(), expected.len());
+        for (i, &text) in expected.iter().enumerate().rev() {
+            assert_eq!(doc.line(i), Some((Style::Plain, text)));
+        }
+        assert_eq!(doc.line(doc.len()), None);
+    }
+    assert_eq!(std::mem::size_of::<Line>(), 12);
+    let Document::Text(doc) = Document::from_text("~~~\na\n~~~\n\n~~~sh\nb\n~~~\n###### t".into(), true) else { panic!() };
+    assert_eq!(doc.line(3), Some((Style::Fence(1), "sh")));
+    assert_eq!(doc.line(5), Some((Style::Heading(6), "t")));
+}

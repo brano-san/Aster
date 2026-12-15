@@ -10,7 +10,7 @@ enum Catalog {
     #[default]
     Empty,
     Loading,
-    Loaded(Vec<CatalogEntry>),
+    Loaded(Vec<CatalogEntry>, std::cell::RefCell<Option<Filter>>),
     Failed(String),
 }
 
@@ -37,7 +37,109 @@ pub(crate) struct Page {
     catalog: Catalog,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct Filter {
+    query: String,
+    indices: std::rc::Rc<[usize]>,
+}
+
+pub(crate) struct Rows<'a> {
+    app: &'a App,
+    page: &'a Page,
+    catalog: &'a [CatalogEntry],
+    indices: Option<std::rc::Rc<[usize]>>,
+}
+
+impl Rows<'_> {
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn len(&self) -> usize {
+        if self.page.available {
+            self.indices.as_ref().map_or(self.catalog.len(), |indices| indices.len())
+        } else {
+            self.app.extensions.installed.len() + self.app.extensions.errors.len()
+        }
+    }
+
+    fn catalog_index(&self, n: usize) -> usize {
+        self.indices.as_ref().map_or(n, |indices| indices[n])
+    }
+
+    fn version(&self, entry: &CatalogEntry) -> Option<&str> {
+        self.app.extension_versions.get(&entry.id).map(String::as_str)
+    }
+
+    fn enabled(&self, i: usize) -> bool {
+        let entry = &self.catalog[self.catalog_index(i)];
+        !self.page.busy && self.version(entry).is_none_or(|v| crate::update::newer(&entry.version, v))
+    }
+
+    pub fn row(&self, i: usize) -> Row {
+        let state = self.page;
+        if state.available {
+            let index = self.catalog_index(i);
+            let entry = &self.catalog[index];
+            let (label, enabled) = match self.version(entry) {
+                Some(version) if crate::update::newer(&entry.version, version) => {
+                    (tf("Update to {version}", &[("version", &entry.version)]), true)
+                }
+                Some(_) => (t("Installed").into(), false),
+                None => (t("Install").into(), true),
+            };
+            return Row {
+                title: entry.name.clone(), metadata: metadata(&entry.version, &entry.author), description: entry.description.clone(), status: String::new(), failed: false,
+                buttons: vec![Button::new(&label, enabled && !state.busy, Command::Install(index))],
+            };
+        }
+        let installed = &self.app.extensions.installed;
+        if let Some(installed) = installed.get(i) {
+            let manifest = &installed.manifest;
+            let id = &manifest.id;
+            let disabled = self.app.config.extensions.disabled.contains(id);
+            let mut description = manifest.description.clone();
+            let status = match &installed.status {
+                _ if disabled => t("Stopped").into(),
+                Status::NeedsPermission => t("Permission required").into(),
+                Status::Revoked => t("Permissions revoked").into(),
+                Status::Stopped => t("Stopped").into(),
+                Status::Starting => t("Starting…").into(),
+                Status::Running => t("Running").into(),
+                Status::Failed(error) => tf("Failed: {error}", &[("error", error)]),
+            };
+            let buttons = if state.confirm.as_ref() == Some(id) {
+                description = tf("Remove {name} and delete its folder?", &[("name", &manifest.name)]);
+                vec![
+                    Button::new(t("Remove"), !state.busy, Command::Request(Request::Remove(id.clone()))),
+                    Button::new(t("Cancel"), true, Command::Cancel),
+                ]
+            } else {
+                let grant = crate::extensions::Grant::from(manifest);
+                let mut buttons = vec![
+                    Button::new(if disabled { t("Enable") } else { t("Disable") }, !state.busy && !self.app.config.read_only(), Command::Toggle(id.clone())),
+                    Button::new(t("Remove"), !state.busy, Command::Confirm(id.clone())),
+                    Button::new(t("Open folder"), !state.busy, Command::Request(Request::OpenFolder(Some(id.clone())))),
+                ];
+                if matches!(installed.status, Status::NeedsPermission | Status::Revoked) { buttons.push(Button::new(t("Review permissions"), !state.busy, Command::Review(id.clone()))); }
+                else if !grant.permissions.is_empty() { buttons.push(Button::new(t("Revoke permissions"), !state.busy, Command::Request(Request::Permissions(grant, false)))); }
+                buttons
+            };
+            let names = manifest.requested().iter().map(|p| p.name()).collect::<Vec<_>>().join(", ");
+            let legacy = if manifest.permissions.is_none() { t("Uses legacy permissions") } else { "" };
+            let metadata = [metadata(&manifest.version, &manifest.author), names, legacy.into()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            Row { title: manifest.name.clone(), metadata, description, status,
+                failed: !disabled && matches!(installed.status, Status::Failed(_)), buttons }
+        } else {
+            let error = &self.app.extensions.errors[i - installed.len()];
+            Row {
+                title: error.directory.file_name().unwrap_or(error.directory.as_os_str()).to_string_lossy().into_owned(),
+                description: tf("Failed: {error}", &[("error", &error.error)]), metadata: String::new(), status: String::new(), failed: true, buttons: Vec::new(),
+            }
+        }
+    }
+}
+
 enum Command {
+    Install(usize),
     Toggle(String),
     Confirm(String),
     Review(String),
@@ -73,6 +175,7 @@ pub(crate) struct Layout {
     pub root: Option<Rect>,
     pub feedback: Rect,
     pub list: Rect,
+    pub first: usize,
     pub rows: Vec<(Rect, Vec<Rect>)>,
     pub scrollbar: Option<Scrollbar>,
     pub maximum: f32,
@@ -85,7 +188,7 @@ impl SettingsPage {
 }
 
 impl Page {
-    pub fn layout(&self, area: Rect, s: f32, rows: &[Row]) -> Layout {
+    pub fn layout(&self, area: Rect, s: f32, rows: &Rows<'_>) -> Layout {
         let gap = 8.0 * s;
         let h = 31.0 * s;
         let tab_w = (140.0 * s).min((area.w - gap) * 0.5);
@@ -108,16 +211,19 @@ impl Page {
         let scroll = self.scroll.clamp(0.0, maximum);
         let track = Rect::new(list.right() - gap, list.y, gap, list.h);
         let scrollbar = Scrollbar::new(track, 3.0 * s, 12.0 * s, maximum);
-        let cards = rows.iter().enumerate().map(|(i, row)| {
+        let first = ((scroll / pitch).floor() as usize).min(rows.len());
+        let end = (((scroll + list.h) / pitch).ceil() as usize).min(rows.len());
+        let cards = (first..end).map(|i| {
+            let buttons_count = if self.available { 1 } else { rows.row(i).buttons.len() };
             let rect = Rect::new(list.x, list.y + i as f32 * pitch - scroll, list.w - scrollbar.map_or(0.0, |_| gap), pitch - gap);
-            let count = row.buttons.len().max(1) as f32;
+            let count = buttons_count.max(1) as f32;
             let button_w = (155.0 * s).min((rect.w - (count + 1.0) * gap) / count).max(0.0);
-            let buttons = (0..row.buttons.len()).map(|j| {
+            let buttons = (0..buttons_count).map(|j| {
                 Rect::new(rect.x + gap + j as f32 * (button_w + gap), rect.bottom() - gap - h, button_w, h)
             }).collect();
             (rect, buttons)
         }).collect();
-        Layout { tabs, field, submit, root, feedback, list, rows: cards, scrollbar, maximum }
+        Layout { tabs, field, submit, root, feedback, list, first, rows: cards, scrollbar, maximum }
     }
 
     pub fn empty_message(&self, has_index: bool) -> String {
@@ -126,7 +232,7 @@ impl Page {
         match &self.catalog {
             Catalog::Loading => t("Loading extension catalog…").into(),
             Catalog::Failed(error) => tf("Could not load extension catalog: {error}", &[("error", error)]),
-            Catalog::Loaded(_) => t("No extensions match.").into(),
+            Catalog::Loaded(..) => t("No extensions match.").into(),
             Catalog::Empty => String::new(),
         }
     }
@@ -153,68 +259,24 @@ impl App {
         if let Some(o) = &mut self.overlay { o.question = Some(title); o.extension_grant = Some(grant); o.replace_results(rows); }
     }
 
-    pub(crate) fn extension_rows(&self, page: &SettingsPage) -> Vec<Row> {
-        let state = &page.extensions;
-        if state.available {
-            let Catalog::Loaded(entries) = &state.catalog else { return Vec::new() };
-            let query = page.query.trim().to_lowercase();
-            return entries.iter().filter(|entry| [&entry.id, &entry.name, &entry.author, &entry.description].iter()
-                .any(|text| text.to_lowercase().contains(&query))).map(|entry| {
-                let installed = self.extensions.installed.iter().find(|installed| installed.manifest.id == entry.id);
-                let (label, enabled) = match installed {
-                    Some(installed) if crate::update::newer(&entry.version, &installed.manifest.version) => {
-                        (tf("Update to {version}", &[("version", &entry.version)]), true)
-                    }
-                    Some(_) => (t("Installed").into(), false),
-                    None => (t("Install").into(), true),
-                };
-                Row {
-                    title: entry.name.clone(), metadata: metadata(&entry.version, &entry.author), description: entry.description.clone(), status: String::new(), failed: false,
-                    buttons: vec![Button::new(&label, enabled && !state.busy, Command::Request(Request::InstallCatalog(entry.clone())))],
+    pub(crate) fn extension_rows<'a>(&'a self, page: &'a SettingsPage) -> Rows<'a> {
+        let mut rows = Rows { app: self, page: &page.extensions, catalog: &[], indices: None };
+        if let Catalog::Loaded(entries, cache) = &page.extensions.catalog {
+            rows.catalog = entries;
+            let query = page.query.trim();
+            if !query.is_empty() {
+                let mut filter = cache.borrow_mut();
+                if filter.as_ref().is_none_or(|f| f.query != query) {
+                    let needle = query.to_lowercase();
+                    let indices = entries.iter().enumerate().filter_map(|(i, entry)| {
+                        [&entry.id, &entry.name, &entry.author, &entry.description].into_iter()
+                            .any(|text| text.to_lowercase().contains(&needle)).then_some(i)
+                    }).collect();
+                    *filter = Some(Filter { query: query.to_owned(), indices });
                 }
-            }).collect();
+                rows.indices = filter.as_ref().map(|f| f.indices.clone());
+            }
         }
-        let mut rows: Vec<_> = self.extensions.installed.iter().map(|installed| {
-            let manifest = &installed.manifest;
-            let id = &manifest.id;
-            let disabled = self.config.extensions.disabled.contains(id);
-            let mut description = manifest.description.clone();
-            let status = match &installed.status {
-                _ if disabled => t("Stopped").into(),
-                Status::NeedsPermission => t("Permission required").into(),
-                Status::Revoked => t("Permissions revoked").into(),
-                Status::Stopped => t("Stopped").into(),
-                Status::Starting => t("Starting…").into(),
-                Status::Running => t("Running").into(),
-                Status::Failed(error) => tf("Failed: {error}", &[("error", error)]),
-            };
-            let buttons = if state.confirm.as_ref() == Some(id) {
-                description = tf("Remove {name} and delete its folder?", &[("name", &manifest.name)]);
-                vec![
-                    Button::new(t("Remove"), !state.busy, Command::Request(Request::Remove(id.clone()))),
-                    Button::new(t("Cancel"), true, Command::Cancel),
-                ]
-            } else {
-                let grant = crate::extensions::Grant::from(manifest);
-                let mut buttons = vec![
-                    Button::new(if disabled { t("Enable") } else { t("Disable") }, !state.busy && !self.config.read_only(), Command::Toggle(id.clone())),
-                    Button::new(t("Remove"), !state.busy, Command::Confirm(id.clone())),
-                    Button::new(t("Open folder"), !state.busy, Command::Request(Request::OpenFolder(Some(id.clone())))),
-                ];
-                if matches!(installed.status, Status::NeedsPermission | Status::Revoked) { buttons.push(Button::new(t("Review permissions"), !state.busy, Command::Review(id.clone()))); }
-                else if !grant.permissions.is_empty() { buttons.push(Button::new(t("Revoke permissions"), !state.busy, Command::Request(Request::Permissions(grant, false)))); }
-                buttons
-            };
-            let names = manifest.requested().iter().map(|p| p.name()).collect::<Vec<_>>().join(", ");
-            let legacy = if manifest.permissions.is_none() { t("Uses legacy permissions") } else { "" };
-            let metadata = [metadata(&manifest.version, &manifest.author), names, legacy.into()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-            Row { title: manifest.name.clone(), metadata, description, status,
-                failed: !disabled && matches!(installed.status, Status::Failed(_)), buttons }
-        }).collect();
-        rows.extend(self.extensions.errors.iter().map(|error| Row {
-            title: error.directory.file_name().unwrap_or(error.directory.as_os_str()).to_string_lossy().into_owned(),
-            description: tf("Failed: {error}", &[("error", &error.error)]), metadata: String::new(), status: String::new(), failed: true, buttons: Vec::new(),
-        }));
         rows
     }
 
@@ -240,8 +302,9 @@ impl App {
         match reply {
             Reply::Catalog { url, result } if self.config.extensions.index_url.trim() == url => {
                 if let Some(page) = page {
+                    if matches!(page.extensions.focus, Some(Target::Row(..))) { page.extensions.focus = None; }
                     page.extensions.catalog = match result {
-                        Ok(entries) => Catalog::Loaded(entries),
+                        Ok(entries) => Catalog::Loaded(entries, Default::default()),
                         Err(error) => Catalog::Failed(error),
                     };
                 }
@@ -265,7 +328,10 @@ impl App {
 
     fn activate_extension_control(&mut self, target: Target) {
         let command = if let Target::Row(row, button) = target {
-            self.settings.as_ref().and_then(|page| self.extension_rows(page).into_iter().nth(row))
+            self.settings.as_ref().and_then(|page| {
+                let rows = self.extension_rows(page);
+                (row < rows.len()).then(|| rows.row(row))
+            })
                 .and_then(|row| row.buttons.into_iter().nth(button)).filter(|button| button.enabled).map(|button| button.command)
         } else { None };
         let Some(page) = self.settings.as_mut() else { return };
@@ -314,8 +380,15 @@ impl App {
                 }
                 Some(Command::Review(id)) => self.review_extension_grant(&id),
                 Some(Command::Cancel) => state.confirm = None,
+                Some(Command::Install(index)) => {
+                    let Catalog::Loaded(entries, _) = &state.catalog else { return };
+                    let Some(entry) = entries.get(index) else { return };
+                    state.busy = true;
+                    state.feedback = None;
+                    self.effects.push(Effect::Extension(Request::InstallCatalog(entry.clone())));
+                }
                 Some(Command::Request(request)) => {
-                    if matches!(request, Request::InstallCatalog(_) | Request::Remove(_)) {
+                    if matches!(request, Request::Remove(_)) {
                         state.busy = true;
                         state.feedback = None;
                         state.confirm = None;
@@ -401,8 +474,13 @@ impl App {
         let rows = self.extension_rows(page);
         let mut targets = vec![Target::Tab(false), Target::Tab(true), Target::Field, Target::Submit];
         if !page.extensions.available { targets.push(Target::Root); }
-        for (i, row) in rows.iter().enumerate() {
-            targets.extend(row.buttons.iter().enumerate().filter(|(_, button)| button.enabled).map(|(j, _)| Target::Row(i, j)));
+        for i in 0..rows.len() {
+            if page.extensions.available {
+                if rows.enabled(i) { targets.push(Target::Row(i, 0)); }
+            } else {
+                let row = rows.row(i);
+                targets.extend(row.buttons.iter().enumerate().filter(|(_, button)| button.enabled).map(|(j, _)| Target::Row(i, j)));
+            }
         }
         let current = targets.iter().position(|target| Some(*target) == page.extensions.focus);
         let index = current.map_or(if reverse { targets.len() - 1 } else { 0 }, |index| {
@@ -410,15 +488,16 @@ impl App {
         });
         let target = targets[index];
         let scale = self.ui();
-        let geo = self.settings_geometry();
+        let layout = self.settings_geometry().map(|geo| page.extensions.layout(geo.list, scale, &rows));
         let page = self.settings.as_mut().unwrap();
         let state = &mut page.extensions;
         state.focus = Some(target);
         state.editing = target == Target::Field;
         state.replace = false;
-        if let (Target::Row(index, _), Some(geo)) = (target, geo) {
-            let layout = state.layout(geo.list, scale, &rows);
-            let rect = layout.rows[index].0;
+        if let (Target::Row(index, _), Some(layout)) = (target, layout) {
+            let pitch = 134.0 * scale;
+            state.scroll = state.scroll.clamp(0.0, layout.maximum);
+            let rect = Rect::new(layout.list.x, layout.list.y + index as f32 * pitch - state.scroll, layout.list.w, pitch - 8.0 * scale);
             if rect.y < layout.list.y { state.scroll -= layout.list.y - rect.y; }
             if rect.bottom() > layout.list.bottom() { state.scroll += rect.bottom() - layout.list.bottom(); }
             state.scroll = state.scroll.clamp(0.0, layout.maximum);
@@ -435,7 +514,7 @@ impl App {
         if target.is_none() && layout.root.is_some_and(|rect| rect.contains(x, y)) { target = Some(Target::Root); }
         if target.is_none() && layout.list.contains(x, y) {
             target = layout.rows.iter().enumerate().find_map(|(i, (_, buttons))| {
-                buttons.iter().position(|rect| rect.contains(x, y)).map(|j| Target::Row(i, j))
+                buttons.iter().position(|rect| rect.contains(x, y)).map(|j| Target::Row(layout.first + i, j))
             });
         }
         if let Some(target) = target { self.activate_extension_control(target); }

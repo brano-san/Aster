@@ -1,0 +1,39 @@
+use super::*;
+
+#[test]
+fn ranges_follow_visible_columns_and_keep_exclusive_ends() {
+    let mut row = Row::default();
+    for (start, end) in [(0, 2), (2, 3), (4, 6), (7, 8)] {
+        row.matches.push(aster_vt::VisibleMatch { line: 1, start, end, current: start == 2 });
+        row.secrets.push(crate::secret_mask::CellSecret { columns: start..end, value: "private".into() });
+    }
+    let mut ranges = row.ranges();
+    for column in [0, 2, 3, 5, 6, 8, 1024] {
+        assert_eq!(ranges.masked(column), row.secrets.iter().any(|s| s.columns.contains(&column)));
+        assert_eq!(ranges.matched(column), row.matches.iter().find(|m| (m.start..m.end).contains(&column)).map(|m| m.current));
+    }
+    assert!(ranges.matches.is_empty());
+    assert!(ranges.secrets.is_empty());
+}
+
+#[test]
+fn retained_instances_cover_all_text_kinds_and_fall_back_on_overflow() {
+    use aster_gfx::render::kind;
+    let mut row = Row::default();
+    let mut text = vec![Instance::default()];
+    for (i, kind) in [kind::GLYPH, kind::IMAGE, kind::TERMINAL_GLYPH, kind::TILED_IMAGE].into_iter().enumerate() {
+        let instance = Instance { kind, uv: [0.0, i as f32 * 0.1, 0.0, 0.0], ..Default::default() };
+        text.extend([instance; 60]);
+    }
+    row.cache_text(&text);
+    assert_eq!(row.retained_text().copied().collect::<Vec<_>>(), [text[1], text[61], text[121], text[181]]);
+    text.push(Instance { kind: kind::GLYPH, uv: [0.0, 0.99, 0.0, 0.0], ..Default::default() });
+    row.cache_text(&text);
+    assert!(row.retained_text().eq(&text));
+    row.cache_text(&vec![text[1]; 65536]);
+    assert_eq!(row.retained_text().count(), 65536);
+    row.cache_text(&text[60..62]);
+    assert_eq!(row.retained_text().count(), 2);
+    row.cache_text(&[]);
+    assert_eq!(row.retained_text().count(), 0);
+}

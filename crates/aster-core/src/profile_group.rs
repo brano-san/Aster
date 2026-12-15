@@ -4,6 +4,25 @@ use crate::overlay::{Overlay, OverlayKind, Pick};
 use crate::panes::PaneId;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
+use std::sync::{Arc, OnceLock, Weak};
+
+pub(crate) struct Report {
+    result: Weak<OnceLock<bool>>,
+    generation: u64,
+    wake: crate::app::Wake,
+}
+
+impl Report {
+    fn complete(&self, success: bool) {
+        if let Some(result) = self.result.upgrade() {
+            if result.set(success).is_ok() { (self.wake)(); }
+        }
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) { self.complete(true); }
+}
 
 pub(crate) const OPEN: &str = "\0group:";
 
@@ -11,6 +30,7 @@ pub(crate) const OPEN: &str = "\0group:";
 pub(crate) struct Batch {
     queue: VecDeque<String>,
     pending: HashMap<PaneId, String>,
+    moved: HashMap<PaneId, Arc<OnceLock<bool>>>,
     failures: Vec<String>,
 }
 
@@ -70,9 +90,35 @@ impl App {
         self.finish_groups();
     }
 
+    pub(crate) fn move_group_launch(&mut self, id: PaneId, item: &mut crate::app::Pane) {
+        if item.group_report.is_some() { return; }
+        if let Some(batch) = self.group_launches.iter_mut().find(|batch| batch.pending.contains_key(&id)) {
+            let result = batch.moved.entry(id).or_default();
+            item.group_report = Some(Box::new(Report {
+                result: Arc::downgrade(result), generation: item.generation, wake: self.wake.clone(),
+            }));
+        }
+    }
+
+    pub(crate) fn poll_group_results(&mut self) {
+        let mut ready = Vec::new();
+        for batch in &self.group_launches {
+            for (&pane, result) in &batch.moved {
+                if let Some(&success) = result.get() { ready.push((pane, success)); }
+            }
+        }
+        for (pane, success) in ready { self.group_result(pane, success); }
+    }
+
     pub fn group_result(&mut self, pane: PaneId, success: bool) {
+        if let Some(item) = self.panes.get_mut(&pane) {
+            if let Some(report) = item.group_report.take() {
+                report.complete(report.generation == item.generation && success);
+            }
+        }
         for batch in &mut self.group_launches {
             if let Some(name) = batch.pending.remove(&pane) {
+                let success = batch.moved.remove(&pane).and_then(|result| result.get().copied()).unwrap_or(success);
                 if !success && !batch.failures.contains(&name) { batch.failures.push(name); }
                 self.finish_groups();
                 return;

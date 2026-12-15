@@ -28,7 +28,7 @@ pub fn parse_branch(head: &str) -> Option<String> {
 }
 
 impl App {
-    fn wants_git(&self, pane: PaneId) -> bool {
+    pub(crate) fn wants_git(&self, pane: PaneId) -> bool {
         self.panes.get(&pane).is_some_and(|p| {
             p.profile.is_local() && !p.profile.is_wsl() && !p.profile.viewer && p.exited.is_none()
                 && (self.config.appearance.pane_titles || p.name.is_some())

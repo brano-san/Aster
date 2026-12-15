@@ -18,11 +18,7 @@ fn key(a: &mut App, k: Key) {
     a.on_event(Event::Key { key: k, mods: Mods::NONE, pressed: true });
 }
 
-fn typed(a: &mut App, text: &str) {
-    for c in text.chars() {
-        a.on_event(Event::Char(c));
-    }
-}
+use crate::support::typed;
 
 fn saved(a: &mut App) -> Option<Config> {
     a.take_effects().into_iter().filter_map(|e| if let Effect::SaveConfig(t) = e { Config::parse(&t).ok() } else { None }).next_back()
@@ -2248,4 +2244,54 @@ fn the_command_duration_menu_does_not_allocate_a_row_for_every_second() {
     assert_eq!(index, 86400);
     a.accept_choice(index);
     assert_eq!(a.config.notifications.long_command_seconds, 86400);
+}
+
+#[test]
+fn editable_settings_never_serialize_the_root_and_display_values_expire() {
+    let mut a = app();
+    let mut config = a.config.clone();
+    config.vault.sealed = "x".repeat(1024);
+    config.profiles.push(Profile::new("extra", "Extra", "shell", &[]));
+    let mut values = ConfigValues::new(&config);
+    values.display = Some(Default::default());
+    for setting in SETTINGS.iter().filter(|s| !matches!(s.control, Control::Run { .. } | Control::ReadOnly(_))) {
+        assert!(values.displayed(setting.key).is_some(), "{}", setting.key);
+        assert!(values.root.is_none(), "{}", setting.key);
+    }
+    assert!(values.sections.iter().all(|(name, _)| *name != "vault"));
+    a.settings_display = values.display.take().unwrap();
+    let mut cached = ConfigValues::new(&config);
+    cached.display = Some(std::mem::take(&mut a.settings_display));
+    assert_eq!(cached.displayed("window.columns").unwrap().as_integer(), Some(i64::from(config.window.columns)));
+    assert!(cached.sections.is_empty());
+    a.settings_display = cached.display.take().unwrap();
+    config.window.columns = 96;
+    a.set_config(config);
+    assert!(a.settings_display.is_empty());
+    a.settings_display.insert("window.columns", Value::Integer(1));
+    a.push_save_config();
+    assert!(a.settings_display.is_empty());
+}
+
+#[test]
+fn settings_page_sources_follow_global_and_local_queries() {
+    let mut a = app();
+    a.run(Action::Settings);
+    let page = a.settings.as_mut().unwrap();
+    let index = |name| PAGES.iter().position(|&p| p == name).unwrap();
+    for section in [PROFILES, EXTENSIONS, SEARCH, SHORTCUTS, COLORS, VAULT] {
+        page.show_page(index(section));
+        assert_eq!(page.tree.is_empty(), section != PROFILES);
+        if section == EXTENSIONS { assert!(page.shown.is_empty()); }
+        if section == SHORTCUTS { assert!(page.shown.iter().any(|&i| page.shortcut(i).is_some())); }
+        if section == COLORS { assert!(page.shown.iter().any(|&i| page.scheme_at(i).is_some())); }
+    }
+    page.show_page(index(SEARCH));
+    page.query = "Alpha".into();
+    page.refilter();
+    assert!(page.shown.iter().any(|&i| page.profile_at(i).is_some_and(|p| p.id == "local:a")));
+    page.query.clear();
+    page.refilter();
+    assert!(page.tree.is_empty());
+    assert!(page.shown.iter().all(|&i| page.section(i) == SEARCH));
 }

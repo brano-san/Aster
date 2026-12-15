@@ -100,13 +100,13 @@ fn welcome_lists_live_bindings_and_config_path_beside_the_shell() {
 
 #[test]
 fn bookmarks_cycle_in_both_directions() {
-    let marks = [2, 5, 9];
+    let marks = [2, 5, 9].into();
     assert_eq!(next_bookmark(&marks, None, false), Some(2));
     assert_eq!(next_bookmark(&marks, None, true), Some(9));
     assert_eq!(next_bookmark(&marks, Some(5), false), Some(9));
     assert_eq!(next_bookmark(&marks, Some(9), false), Some(2));
     assert_eq!(next_bookmark(&marks, Some(2), true), Some(9));
-    assert_eq!(next_bookmark(&[], None, true), None);
+    assert_eq!(next_bookmark(&Default::default(), None, true), None);
 }
 
 #[test]
@@ -190,4 +190,33 @@ fn a_private_tab_is_marked_and_left_out_of_the_session() {
     let closed = a.closed_tabs.len();
     a.run(Action::CloseTab);
     assert_eq!(a.closed_tabs.len(), closed);
+}
+
+#[test]
+fn command_bookmarks_keep_filter_and_refresh_on_new_output_or_expiry() {
+    let (mut a, pane) = app();
+    a.run(Action::CommandHistory);
+    a.overlay.as_mut().unwrap().set_query("make");
+    let id = a.overlay.as_ref().unwrap().selected_value().unwrap();
+    let old = a.overlay.as_ref().unwrap().items[0].label.as_ptr();
+    a.toggle_command_bookmark(pane, &id);
+    assert_eq!(a.overlay.as_ref().unwrap().items[0].label.as_ptr(), old);
+    assert_eq!(a.overlay.as_ref().unwrap().selected_value(), Some(id.clone()));
+    assert_eq!(a.overlay.as_ref().unwrap().shown.len(), 1);
+    a.terminal(pane).unwrap().lock().feed(b"\x1b]133;B\x07make second\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+    a.toggle_command_bookmark(pane, &id);
+    assert_eq!(a.overlay.as_ref().unwrap().shown.len(), 2);
+    assert_eq!(a.overlay.as_ref().unwrap().selected_value(), Some(id.clone()));
+    a.toggle_command_bookmark(pane, &id);
+    a.terminal(pane).unwrap().lock().feed(b"\x1b[?1049h");
+    a.jump_bookmark(true);
+    assert!(a.command_bookmarks[&pane].ids.is_empty());
+}
+
+#[test]
+fn viewer_line_endings_preserve_isolated_carriage_returns_and_unicode() {
+    for s in ["", "\r\n", "\na\n", "a\r\r\nb\nc", "界\rx\n\nz\r\n", "e\u{301}\r\nδ\n"] {
+        assert_eq!(viewer_text(s), s.trim_end_matches(['\r', '\n']).replace("\r\n", "\n").replace('\n', "\r\n"));
+    }
+    assert!(matches!(viewer_text("a\r\nb\n"), std::borrow::Cow::Borrowed("a\r\nb")));
 }

@@ -33,6 +33,12 @@ pub struct Chrome {
 }
 
 pub fn chrome(w: f32, h: f32, s: f32, tabs: usize, pinned: usize, active: usize, appearance: &Appearance) -> Chrome {
+    let mut layout = chrome_frame(w, h, s, appearance);
+    layout.place_tabs(s, tabs, pinned, active, appearance, None);
+    layout
+}
+
+fn chrome_frame(w: f32, h: f32, s: f32, appearance: &Appearance) -> Chrome {
     use TabBarPosition::*;
     let position = appearance.tab_bar_position;
     let vertical = matches!(position, Left | Right);
@@ -53,9 +59,7 @@ pub fn chrome(w: f32, h: f32, s: f32, tabs: usize, pinned: usize, active: usize,
         Left => (Rect::new(0.0, below.y, side, below.h), Rect::new(side, below.y, w - side, below.h)),
         Right => (Rect::new(w - side, below.y, side, below.h), Rect::new(0.0, below.y, w - side, below.h)),
     };
-    let mut layout = Chrome { tab_bar, caption, min, max, close, content, vertical, ..Chrome::default() };
-    layout.place_tabs(s, tabs, pinned, active, appearance, None);
-    layout
+    Chrome { tab_bar, caption, min, max, close, content, vertical, ..Chrome::default() }
 }
 
 impl Chrome {
@@ -99,7 +103,9 @@ impl Chrome {
         }
         let inset = (6.0 * s).round();
         let mut cursor = margin;
-        let mut slots = Vec::with_capacity(tabs);
+        let slots = &mut self.tabs;
+        slots.clear();
+        slots.reserve(tabs);
         for i in 0..tabs {
             let length = tab_span(i).min(available);
             if (visible_pins..first).contains(&i) || cursor + length > margin + available {
@@ -122,7 +128,6 @@ impl Chrome {
             slots.push(TabSlot { rect, close });
             cursor += length;
         }
-        self.tabs = slots;
         self.plus = if self.vertical {
             Rect::new(tab_bar.x + inset.min(tab_bar.w), tab_bar.y + cursor + gap, row.min((tab_bar.w - inset).max(0.0)), plus_span)
         } else {
@@ -168,8 +173,13 @@ pub(crate) struct MruTabs {
 }
 
 impl MruTabs {
-    pub(crate) fn rank(&self, key: u64) -> usize {
-        self.order.iter().position(|&entry| entry == key).unwrap_or(usize::MAX)
+    pub(crate) fn ranks(&self) -> impl Fn(u64) -> usize + '_ {
+        let index = (self.order.len() > 32).then(|| self.order.iter().enumerate()
+            .map(|(i, &key)| (key, i)).collect::<std::collections::HashMap<_, _>>());
+        move |key| match &index {
+            Some(index) => index.get(&key).copied(),
+            None => self.order.iter().position(|&entry| entry == key),
+        }.unwrap_or(usize::MAX)
     }
 
     pub(crate) fn visit(&mut self, key: u64) {
@@ -189,11 +199,15 @@ impl MruTabs {
 
     fn step(&mut self, live: &[u64], reverse: bool) {
         if self.selected.is_none() {
-            self.order.retain(|key| live.contains(key));
-            for key in live {
-                if !self.order.contains(key) {
-                    self.order.push(*key);
+            if live.len() <= 32 {
+                self.order.retain(|key| live.contains(key));
+                for key in live {
+                    if !self.order.contains(key) { self.order.push(*key); }
                 }
+            } else {
+                let mut missing: std::collections::HashSet<_> = live.iter().copied().collect();
+                self.order.retain(|key| missing.remove(key));
+                self.order.extend(live.iter().filter(|key| missing.remove(*key)));
             }
         }
         let count = self.order.len();
@@ -218,15 +232,25 @@ impl MruTabs {
 
 impl App {
     pub(crate) fn tab_chrome(&self) -> Chrome {
+        self.tab_chrome_with(Vec::new())
+    }
+
+    pub(crate) fn refresh_chrome(&mut self) {
+        let slots = std::mem::take(&mut self.chrome.tabs);
+        self.chrome = self.tab_chrome_with(slots);
+    }
+
+    fn tab_chrome_with(&self, slots: Vec<TabSlot>) -> Chrome {
         let (w, h) = self.size;
         let mut chrome = if self.tab_bar_hidden() {
             bare_chrome(w, h)
         } else {
-            chrome(w, h, self.ui(), self.tabs.len(), self.tabs.partition_point(|tab| tab.pinned), self.active, &self.config.appearance)
+            let mut frame = chrome_frame(w, h, self.ui(), &self.config.appearance);
+            frame.tabs = slots;
+            let table = self.key_table.as_ref().filter(|_| frame.tab_bar.h > 0.0).map(|table| table.name.as_str());
+            frame.place_tabs(self.ui(), self.tabs.len(), self.tabs.partition_point(|tab| tab.pinned), self.active, &self.config.appearance, table);
+            frame
         };
-        if let Some(table) = self.key_table.as_ref().filter(|_| chrome.tab_bar.h > 0.0) {
-            chrome.place_tabs(self.ui(), self.tabs.len(), self.tabs.partition_point(|tab| tab.pinned), self.active, &self.config.appearance, Some(&table.name));
-        }
         self.place_workspace_panel(&mut chrome);
         self.place_profile_sidebar(&mut chrome);
         self.place_snippets(&mut chrome);
@@ -385,9 +409,9 @@ impl App {
         self.insert_tab_in_folder(profile, cwd, None);
     }
 
-    pub(crate) fn insert_tab_in_folder(&mut self, profile: crate::profile::Profile, cwd: Option<String>, lookup: Option<crate::folders::Lookup>) {
+    pub(crate) fn insert_tab_in_folder(&mut self, profile: crate::profile::Profile, cwd: Option<String>, lookup: Option<crate::folders::Lookup>) -> Option<&mut crate::app::Tab> {
         let title = profile.layout.as_ref().map(|_| profile.name.clone());
-        let Some((root, focus)) = self.profile_tree(profile, cwd, None) else { return };
+        let (root, focus) = self.profile_tree(profile, cwd, None)?;
         if let Some(p) = self.panes.get_mut(&focus) { p.folder.inherited = lookup; }
         self.cancel_tab_interactions();
         self.hide_floating();
@@ -400,9 +424,11 @@ impl App {
         self.active = at;
         self.mru.visit(self.tabs[at].key);
         self.overlay = None;
+        self.cancel_scheme_preview();
         self.prompt_pending_serial();
         self.update_announcer(self.clock());
         self.dirty = true;
+        self.tabs.get_mut(at)
     }
 
     pub fn open_named_profile(&mut self, name: &str) -> bool {
@@ -421,7 +447,8 @@ impl App {
         self.profiles.iter().find(|p| p.id == name).or_else(|| self.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(name)))
     }
 
-    pub fn run_command(&mut self, command: &[String], cwd: Option<String>) {
+    #[cfg(test)]
+    pub(crate) fn run_command(&mut self, command: &[String], cwd: Option<String>) {
         self.run_task(command, cwd, false);
     }
 
@@ -505,7 +532,8 @@ impl App {
         self.hover_link = None;
     }
 
-    pub fn renaming(&self) -> Option<&Rename> {
+    #[cfg(test)]
+    pub(crate) fn renaming(&self) -> Option<&Rename> {
         self.rename.as_ref()
     }
 

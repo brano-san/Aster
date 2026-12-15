@@ -107,7 +107,7 @@ fn extensions_page_searches_catalog_and_requests_the_indexed_version() {
     let page = app.settings.as_ref().unwrap();
     let rows = app.extension_rows(page);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].title, "Hello");
+    assert_eq!(rows.row(0).title, "Hello");
     let area = app.settings_geometry().unwrap().list;
     let button = page.extensions.layout(area, app.ui(), &rows).rows[0].1[0];
     app.settings_click(button.x + 1.0, button.y + 1.0);
@@ -192,4 +192,38 @@ fn private_context_is_withheld_from_extensions_and_recent_folders() {
         a.run_extension("hello".into(), "hello.greet".into());
         assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Extension(Request::Run { title, cwd: None, cwd_pid: None, .. }) if title.is_empty())));
     }
+}
+
+#[test]
+fn catalog_layout_only_builds_visible_rows_and_rechecks_focus_after_refresh() {
+    use crate::extensions_page::Target;
+    use crate::input::{Key, Mods};
+    let mut app = app();
+    app.set_viewport(1100, 700, 1.0);
+    app.chrome = app.tab_chrome();
+    app.run(KeyAction::from_id("settings-tab.extensions").unwrap());
+    app.settings_key(Key::Right, Mods::NONE);
+    let url = app.config().extensions.index_url.trim().to_owned();
+    let reply = |version: &str| Reply::Catalog { url: url.clone(), result: Ok((0..2000).map(|i| CatalogEntry {
+        id: format!("item-{i}"), name: format!("Item {i}"), version: version.into(), author: "Sample".into(), description: "Test".into(), url: format!("https://example.test/{i}"),
+    }).collect()) };
+    app.extension_reply(reply("1"));
+    let area = app.settings_geometry().unwrap().list;
+    app.settings_text("Test");
+    app.extensions_scroll(area, 20_000.0);
+    let page = app.settings.as_ref().unwrap();
+    let rows = app.extension_rows(page);
+    let layout = page.extensions.layout(area, app.ui(), &rows);
+    assert_eq!(rows.len(), 2000);
+    assert!(layout.first > 1 && (2..=6).contains(&layout.rows.len()));
+    let row = layout.first + 1;
+    let button = layout.rows[1].1[0];
+    app.settings.as_mut().unwrap().extensions.focus = Some(Target::Row(row, 0));
+    app.extension_reply(reply("2"));
+    app.settings_key(Key::Enter, Mods::NONE);
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::Extension(Request::InstallCatalog(_)))));
+    app.settings_click(button.x + 1.0, button.y + 1.0);
+    assert!(app.take_effects().iter().any(|e| matches!(e, Effect::Extension(Request::InstallCatalog(entry)) if entry.version == "2" && entry.id == format!("item-{row}"))));
+    app.settings_text("missing");
+    assert_eq!(app.extension_rows(app.settings.as_ref().unwrap()).len(), 0);
 }

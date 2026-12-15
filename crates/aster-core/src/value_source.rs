@@ -2,8 +2,9 @@ use crate::config::Config;
 use crate::i18n::{t, tf};
 use crate::profile::{group_chain, Profile, ProfileDefaults};
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Source {
+pub(crate) enum Source {
     Default,
     PlatformDefault,
     PlatformLayer,
@@ -11,6 +12,7 @@ pub enum Source {
     Included(String),
 }
 
+#[cfg(test)]
 impl Source {
     pub fn label(&self) -> Option<String> {
         match self {
@@ -23,7 +25,8 @@ impl Source {
     }
 }
 
-pub struct Sources {
+#[cfg(test)]
+pub(crate) struct Sources {
     current: Option<toml::Value>,
     defaults: Option<toml::Value>,
     sync: Vec<crate::sync::Part>,
@@ -32,10 +35,12 @@ pub struct Sources {
     layers: Option<std::sync::Arc<crate::config_layers::Layers>>,
 }
 
+#[cfg(test)]
 fn lookup<'a>(root: Option<&'a toml::Value>, key: &str) -> Option<&'a toml::Value> {
     key.split('.').try_fold(root?, |at, part| at.get(part))
 }
 
+#[cfg(test)]
 impl Sources {
     pub fn new(config: &Config) -> Self {
         let defaults = Config::default();
@@ -69,7 +74,8 @@ impl Sources {
     }
 }
 
-pub fn setting_source(config: &Config, key: &str) -> Source {
+#[cfg(test)]
+pub(crate) fn setting_source(config: &Config, key: &str) -> Source {
     Sources::new(config).of(key)
 }
 

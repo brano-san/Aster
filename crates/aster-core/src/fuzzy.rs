@@ -36,7 +36,10 @@ fn query_chars(query: &str) -> impl Iterator<Item = char> + '_ {
 }
 
 fn subsequence(query: &str, text: &str) -> bool {
-    let mut wanted = query_chars(query);
+    fits(query_chars(query), text)
+}
+
+fn fits(mut wanted: impl Iterator<Item = char>, text: &str) -> bool {
     let Some(mut next) = wanted.next() else { return true };
     for c in text.chars().take(MAX_LEN) {
         if fold(c) == next {
@@ -51,76 +54,97 @@ fn subsequence(query: &str, text: &str) -> bool {
 
 #[derive(Default)]
 struct Scratch {
-    query: Vec<char>,
     cells: Vec<(usize, usize, char, i32)>,
-    dp: Vec<(i32, usize)>,
+    previous: Vec<i32>,
+    current: Vec<i32>,
+    parents: Vec<u16>,
+}
+
+#[derive(Default)]
+pub struct Query(Vec<char>);
+
+impl Query {
+    pub fn new(query: &str) -> Self {
+        Self(query_chars(query).take(MAX_LEN + 1).collect())
+    }
+
+    pub fn score(&self, text: &str) -> Option<i32> {
+        self.run::<false>(text).map(|m| m.score)
+    }
+
+    pub(crate) fn highlight(&self, text: &str) -> Option<Match> {
+        self.run::<true>(text)
+    }
+
+    fn run<const RANGES: bool>(&self, text: &str) -> Option<Match> {
+        if !fits(self.0.iter().copied(), text) { return None; }
+        SCRATCH.with(|slot| match slot.try_borrow_mut() {
+            Ok(mut scratch) => evaluate::<RANGES>(&self.0, text, &mut scratch),
+            Err(_) => evaluate::<RANGES>(&self.0, text, &mut Scratch::default()),
+        })
+    }
 }
 
 thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+    static QUERY: std::cell::RefCell<Vec<char>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub fn fuzzy(query: &str, text: &str) -> Option<Match> {
-    if !subsequence(query, text) {
-        return None;
-    }
-    if query_chars(query).next().is_none() {
-        return Some(Match { score: 0, ranges: Vec::new() });
-    }
-    SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
-        Ok(mut scratch) => score(query, text, &mut scratch),
-        Err(_) => score(query, text, &mut Scratch::default()),
+    if !subsequence(query, text) { return None; }
+    QUERY.with(|slot| {
+        let Ok(mut letters) = slot.try_borrow_mut() else { return Query::new(query).highlight(text) };
+        letters.clear();
+        letters.extend(query_chars(query));
+        SCRATCH.with(|slot| match slot.try_borrow_mut() {
+            Ok(mut scratch) => evaluate::<true>(&letters, text, &mut scratch),
+            Err(_) => evaluate::<true>(&letters, text, &mut Scratch::default()),
+        })
     })
 }
 
-fn score(query: &str, text: &str, scratch: &mut Scratch) -> Option<Match> {
-    let Scratch { query: q, cells, dp } = scratch;
-    q.clear();
-    q.extend(query_chars(query));
-    let mut previous = None;
+fn evaluate<const RANGES: bool>(q: &[char], text: &str, scratch: &mut Scratch) -> Option<Match> {
+    if q.is_empty() { return Some(Match { score: 0, ranges: Vec::new() }); }
+    let Scratch { cells, previous, current, parents } = scratch;
+    let mut prev_char = None;
     cells.clear();
     cells.extend(text.char_indices().take(MAX_LEN).map(|(start, c)| {
-        let bonus = if word_start(previous.replace(c), c) { WORD } else { 0 };
+        let bonus = if word_start(prev_char.replace(c), c) { WORD } else { 0 };
         (start, start + c.len_utf8(), fold(c), bonus)
     }));
-    let n = cells.len();
-    if q.len() > n {
-        return None;
-    }
     let m = q.len();
-    dp.clear();
-    dp.resize(m * n, (NONE, usize::MAX));
-    for (i, &qc) in q.iter().enumerate() {
-        let (mut best, mut best_at) = (NONE, usize::MAX);
-        for j in 0..n {
-            if i > 0 && j >= 2 {
-                let prev = dp[(i - 1) * n + j - 2].0;
-                if prev > NONE && prev - GAP > best - GAP {
-                    best_at = j - 2;
-                }
+    let n = cells.iter().rposition(|cell| cell.2 == q[m - 1])? + 1;
+    if m > n { return None; }
+    previous.resize(n, NONE);
+    current.resize(n, NONE);
+    if RANGES { parents.resize(n * m, u16::MAX); }
+    for (j, &(_, _, lower, bonus)) in cells[..=n - m].iter().enumerate() {
+        previous[j] = if lower != q[0] { NONE } else {
+            HIT + bonus + if j == 0 { FIRST } else { -(LEAD * j as i32).min(HIT) }
+        };
+    }
+    for (i, &qc) in q.iter().enumerate().skip(1) {
+        let (mut best, mut best_at) = (NONE, u16::MAX);
+        for (j, slot) in current.iter_mut().enumerate().take(n - m + i + 1).skip(i) {
+            *slot = NONE;
+            if j > i {
+                let prev = previous[j - 2];
+                if prev > NONE && prev > best { best_at = (j - 2) as u16; }
                 best = (best - GAP).max(prev - GAP);
-            } else if i > 0 {
-                best = (best - GAP).max(NONE);
             }
             let (_, _, lower, bonus) = cells[j];
-            if lower != qc {
-                continue;
-            }
+            if lower != qc { continue; }
             let own = HIT + bonus;
-            if i == 0 {
-                dp[j].0 = own + if j == 0 { FIRST } else { -(LEAD * j as i32).min(HIT) };
-                continue;
-            }
-            let run = if j > 0 { dp[(i - 1) * n + j - 1].0 } else { NONE };
-            let (via_run, via_gap) = (if run > NONE { run + RUN } else { NONE }, best);
-            if via_run == NONE && via_gap <= NONE {
-                continue;
-            }
-            dp[i * n + j] = if via_run >= via_gap { (via_run + own, j - 1) } else { (via_gap + own, best_at) };
+            let run = previous[j - 1];
+            let via_run = if run > NONE { run + RUN } else { NONE };
+            if via_run == NONE && best <= NONE { continue; }
+            *slot = via_run.max(best) + own;
+            if RANGES { parents[i * n + j] = if via_run >= best { (j - 1) as u16 } else { best_at }; }
         }
+        std::mem::swap(previous, current);
     }
-    let last = (m - 1) * n;
-    let (end, total) = (0..n).map(|j| (j, dp[last + j].0)).filter(|&(_, s)| s > NONE).max_by_key(|&(j, s)| (s, std::cmp::Reverse(j)))?;
+    let (end, total) = previous.iter().copied().enumerate().skip(m - 1).filter(|&(_, s)| s > NONE).max_by_key(|&(j, s)| (s, std::cmp::Reverse(j)))?;
+    if !RANGES { return Some(Match { score: total, ranges: Vec::new() }); }
     let mut ranges: Vec<Range<usize>> = Vec::with_capacity(m);
     let mut j = end;
     for i in (0..m).rev() {
@@ -129,7 +153,7 @@ fn score(query: &str, text: &str, scratch: &mut Scratch) -> Option<Match> {
             Some(next) if next.start == stop => next.start = start,
             _ => ranges.push(start..stop),
         }
-        j = dp[i * n + j].1;
+        if i != 0 { j = parents[i * n + j] as usize; }
     }
     ranges.reverse();
     Some(Match { score: total, ranges })

@@ -541,7 +541,10 @@ pub fn get(config: &Config, key: &str) -> Option<Value> {
     ConfigValues::new(config).get(key).map(std::borrow::Cow::into_owned)
 }
 
+pub(crate) type DisplayValues = std::collections::HashMap<&'static str, Value>;
+
 pub(crate) struct ConfigValues<'a> {
+    pub(crate) display: Option<DisplayValues>,
     config: &'a Config,
     root: Option<Option<Value>>,
     sections: Vec<(&'static str, Option<Value>)>,
@@ -552,6 +555,15 @@ fn config_section(config: &Config, name: &str) -> Option<(&'static str, Option<V
         Value::try_from(section).ok()
     }
     Some(match name {
+        "clipboard" => ("clipboard", value(&config.clipboard)),
+        "font" => ("font", value(&config.font)),
+        "logging" => ("logging", value(&config.logging)),
+        "mouse" => ("mouse", value(&config.mouse)),
+        "privacy" => ("privacy", value(&config.privacy)),
+        "window" => ("window", value(&config.window)),
+        "power" => ("power", value(&config.power)),
+        "key-tables" => ("key-tables", value(&config.key_tables)),
+        "tab-rules-override-profile" => ("tab-rules-override-profile", value(&config.tab_rules_override_profile)),
         "accessibility" => ("accessibility", value(&config.accessibility)),
         "quick-select" => ("quick-select", value(&config.quick_select)),
         "palette" => ("palette", value(&config.palette)),
@@ -575,10 +587,24 @@ fn config_section(config: &Config, name: &str) -> Option<(&'static str, Option<V
 
 impl<'a> ConfigValues<'a> {
     pub(crate) fn new(config: &'a Config) -> Self {
-        Self { config, root: None, sections: Vec::new() }
+        Self { config, root: None, sections: Vec::new(), display: None }
+    }
+
+    pub(crate) fn displayed(&mut self, key: &'static str) -> Option<std::borrow::Cow<'_, Value>> {
+        if self.display.is_none() { return self.get(key); }
+        if !self.display.as_ref()?.contains_key(key) {
+            let value = self.get(key)?.into_owned();
+            self.display.as_mut()?.insert(key, value);
+        }
+        self.display.as_ref()?.get(key).map(std::borrow::Cow::Borrowed)
     }
 
     pub(crate) fn get(&mut self, key: &str) -> Option<std::borrow::Cow<'_, Value>> {
+        match key {
+            "vault.encrypt-config" => return Some(std::borrow::Cow::Owned(Value::Boolean(self.config.vault.encrypt_config))),
+            "vault.remember-minutes" => return Some(std::borrow::Cow::Owned(Value::Integer(self.config.vault.remember_minutes.into()))),
+            _ => {}
+        }
         if let Some(part) = crate::sync_settings::part(key) {
             return Some(std::borrow::Cow::Owned(Value::Boolean(self.config.sync.parts.contains(&part))));
         }
@@ -609,6 +635,7 @@ pub fn set(config: &Config, key: &str, value: Value) -> Result<Config, String> {
         next.sync.parts = crate::sync::Part::ALL.into_iter().filter(|p| if *p == part { enabled } else { config.sync.parts.contains(p) }).collect();
         return Ok(next);
     }
+    if let Some(result) = crate::config_changes::section(config, key, &value) { return result; }
     let mut root = Value::try_from(config).map_err(|e| e.to_string())?;
     let mut at = &mut root;
     for part in key.split('.') {
@@ -1039,10 +1066,17 @@ impl SettingsPage {
         self.choice_menu = None;
         let colors_page = self.colors_page();
         let query = if colors_page { "" } else { &self.query };
-        self.tree = profiles_page::tree(&self.groups, &self.profiles, &self.collapsed, query, self.show_hidden_profiles);
+        let page = PAGES[self.page.min(PAGES.len() - 1)];
+        let global = self.searching() && !self.searching_vault();
+        let include = |section: &str| global || page == section;
+        self.tree = if include(PROFILES) {
+            profiles_page::tree(&self.groups, &self.profiles, &self.collapsed, query, self.show_hidden_profiles)
+        } else {
+            Vec::new()
+        };
         let base = self.profile_base();
         let mut shown: Vec<_> = (0..SETTINGS.len()).filter(|&i| {
-            if !SETTINGS[i].supported(self.os, self.tray_supported.unwrap_or(self.os == Os::Windows)) { return false; }
+            if !include(SETTINGS[i].section) || !SETTINGS[i].supported(self.os, self.tray_supported.unwrap_or(self.os == Os::Windows)) { return false; }
             let available = match SETTINGS[i].control {
                 Control::Run { action: Action::ApplicationsMenu(install), .. } => self.launcher_installed == Some(!install),
                 Control::Run { action: Action::InstallForUser, .. } => self.installation == crate::installation::State::Available,
@@ -1050,22 +1084,25 @@ impl SettingsPage {
                 _ if SETTINGS[i].section == SYNC => self.sync.setting_visible(SETTINGS[i].key),
                 _ => true,
             };
-            available && (self.vault.configured || SETTINGS[i].key != "vault.encrypt-config") && (!colors_page || self.query.trim().is_empty() && !SchemeTab::matches_setting(SETTINGS[i].key)) && item_matches(i, query)
+            available && (self.vault.configured || SETTINGS[i].key != "vault.encrypt-config") && (!colors_page || self.query.trim().is_empty() && !SchemeTab::matches_setting(SETTINGS[i].key)) && (query.is_empty() || item_matches(i, query))
         }).collect();
-        let vault_rows = (0..).map_while(|k| self.vault.row(k).map(|row| (k, row))).filter_map(|(k, row)| {
+        let vault_rows = (0..).take_while(|_| include(VAULT)).map_while(|k| self.vault.row(k).map(|row| (k, row))).filter_map(|(k, row)| {
+            if query.is_empty() { return Some(self.vault_base() + k); }
             let (source, hint) = row.text();
             let (label, detail) = row.labels(&self.vault);
             found(&format!("{VAULT} {} {source} {hint} {label} {detail}", t(VAULT)), query).then_some(self.vault_base() + k)
         });
         let before_vault = shown.iter().position(|&i| SETTINGS[i].section == VAULT).unwrap_or(shown.len());
         shown.splice(before_vault..before_vault, vault_rows);
-        let sync_rows = (0..).map_while(|i| self.sync.row(i).map(|row| (i, row))).filter_map(|(i, row)| {
+        let sync_rows = (0..).take_while(|_| include(SYNC)).map_while(|i| self.sync.row(i).map(|row| (i, row))).filter_map(|(i, row)| {
+            if query.is_empty() { return Some(self.sync_base() + i); }
             let (label, detail) = self.sync.labels(row);
             found(&format!("{SYNC} {} {label} {detail}", t(SYNC)), query).then_some(self.sync_base() + i)
         });
         let after_sync = shown.iter().rposition(|&i| SETTINGS.get(i).is_some_and(|s| s.section == SYNC)).map_or(shown.len(), |i| i + 1);
         shown.splice(after_sync..after_sync, sync_rows);
-        let shortcuts = (SETTINGS.len()..base).filter(|&i| {
+        let shortcuts = (SETTINGS.len()..base).take_while(|_| include(SHORTCUTS)).filter(|&i| {
+            if query.is_empty() { return true; }
             if let Some(entry) = self.profile_action(i) {
                 let action = &entry.action;
                 let name = entry.name.as_deref();
@@ -1075,7 +1112,7 @@ impl SettingsPage {
             }
         });
         let scheme_base = self.scheme_base();
-        let schemes = self.schemes.iter().enumerate().filter(|(_, row)| {
+        let schemes = self.schemes.iter().enumerate().take_while(|_| include(COLORS)).filter(|(_, row)| {
             self.query.is_empty() || found(&row.name, &self.query)
         }).map(|(k, _)| scheme_base + k);
         let after_colors = shown.iter().rposition(|&i| SETTINGS.get(i).is_some_and(|s| s.section == COLORS)).map_or(shown.len(), |n| n + 1);
@@ -1092,7 +1129,6 @@ impl SettingsPage {
         } else if self.searching_vault() && !self.query.trim().is_empty() {
             shown.into_iter().filter(|i| matches!(self.vault_at(*i), Some(VaultRow::Entry(_)))).collect()
         } else if colors_page || self.query.trim().is_empty() {
-            let page = PAGES[self.page.min(PAGES.len() - 1)];
             shown.into_iter().filter(|&i| {
                 if self.profile_action(i).is_some() { return page == SHORTCUTS; }
                 if self.section(i) != page { return false; }
@@ -1452,6 +1488,34 @@ impl SettingsPage {
         self.row_layout.get_mut().take();
     }
 
+    pub(crate) fn shortcut_changes(&self, next: &Measurements) -> Option<usize> {
+        let old = self.measured.as_ref()?;
+        if old.size != next.size || old.atlas != next.atlas || old.font != next.font || old.language != next.language ||
+            old.background_failed != next.background_failed || old.info != next.info { return None; }
+        for state in [old, next] {
+            let action = self.shortcut(*self.shown.get(state.selected)?)?;
+            if state.capture.as_ref().is_some_and(|c| c.action != action) { return None; }
+        }
+        Some(old.selected)
+    }
+
+    pub(crate) fn replace_shortcut(&mut self, n: usize, layout: ShortcutLayout) {
+        let height = layout.height;
+        self.shortcut_rows.insert(self.shown[n], layout);
+        let Some(cache) = self.row_layout.get_mut() else { return };
+        let Some(i) = cache.rows.iter().position(|row| row.kind == RowKind::Item(n)) else { return };
+        let row = &mut cache.rows[i];
+        let delta = height - row.rect.h;
+        if delta == 0.0 { return; }
+        row.rect.h = height;
+        row.control.y = row.rect.y + ((height - row.control.h) / 2.0).round();
+        cache.height += delta;
+        for row in &mut cache.rows[i + 1..] {
+            row.rect.y += delta;
+            if matches!(row.kind, RowKind::Item(_)) { row.control.y += delta; }
+        }
+    }
+
     pub(crate) fn update_measurements(&mut self, measured: Measurements) {
         self.measured = Some(measured);
         self.row_layout.get_mut().take();
@@ -1669,7 +1733,8 @@ impl App {
         self.dirty = true;
     }
 
-    pub fn settings_open(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn settings_open(&self) -> bool {
         self.settings.is_some()
     }
 
@@ -1968,7 +2033,7 @@ impl App {
             Control::Text if setting.key == "sync.name" => return self.config.sync.name(&self.sync_view.machine).into(),
             _ => {}
         }
-        let value = values.get(setting.key);
+        let value = values.displayed(setting.key);
         match (setting.control, value.as_deref()) {
             (Control::Toggle, Some(Value::Boolean(on))) => if *on { t("On") } else { t("Off") }.to_owned(),
             (Control::Number { .. }, Some(Value::Integer(n))) => n.to_string(),
@@ -1976,8 +2041,13 @@ impl App {
             (Control::Percent { .. }, Some(Value::Float(f))) => format!("{:.0}%", f * 100.0),
             (Control::Profiles, Some(Value::String(v))) if !v.is_empty() => self.profile_named(v).map_or_else(|| v.clone(), |p| p.name.clone()),
             (Control::Choice(list), Some(Value::String(v))) => list.iter().find(|(o, _)| o.eq_ignore_ascii_case(v)).map_or_else(|| v.clone(), |(_, l)| t(l).to_owned()),
-            (Control::Schemes | Control::Profiles, Some(Value::String(v))) => {
-                self.setting_options(setting.control).into_iter().find(|(o, _)| o.eq_ignore_ascii_case(v)).map(|(_, l)| l).unwrap_or_else(|| v.clone())
+            (Control::Profiles, Some(Value::String(_))) => t("First available").into(),
+            (Control::Schemes, Some(Value::String(v))) => {
+                if let Some(page) = &self.settings {
+                    page.schemes.iter().find(|row| row.name.eq_ignore_ascii_case(v)).map_or_else(|| v.clone(), |row| row.name.clone())
+                } else {
+                    self.setting_options(setting.control).into_iter().find(|(o, _)| o.eq_ignore_ascii_case(v)).map(|(_, l)| l).unwrap_or_else(|| v.clone())
+                }
             }
             (Control::Table, Some(value)) => value.to_string(),
             (Control::StringList, Some(value)) if matches!(setting.key, "quick-select.patterns" | "terminal.font-ranges") => value.to_string(),
@@ -2728,7 +2798,7 @@ impl App {
                 if let Some(page) = self.settings.as_mut().filter(|page| !page.query.is_empty()) {
                     self.primary.reset_field();
                     page.query.clear();
-                    if page.extensions_page() { page.extensions.scroll = 0.0; }
+                    if page.extensions_page() { page.extensions.scroll = 0.0; page.extensions.focus = None; }
                     else { page.refilter(); self.list_motion.settings = Default::default(); }
                 }
             }

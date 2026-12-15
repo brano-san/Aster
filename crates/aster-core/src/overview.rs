@@ -69,7 +69,7 @@ impl App {
             Event::MouseDown { x, y, button: MouseButton::Left, .. } => {
                 if let Some(card) = self.overview_cards().1.iter().find(|c| c.rect.contains(*x, *y)) { self.overview = Some(card.pane); }
             }
-            Event::MouseMove { x, y } => { self.mouse = (*x, *y); }
+            Event::MouseMove { x, y } => { self.mouse = (*x, *y); return true; }
             Event::Char(_) | Event::AltChar(_) | Event::Preedit(_) | Event::Pasted(_) | Event::Key { .. } | Event::MouseUp { .. }
                 | Event::MouseDown { .. } | Event::Wheel { .. } | Event::PreciseWheel { .. } | Event::DroppedFiles(_) | Event::FilesDropped { .. } => {}
             _ => return false,

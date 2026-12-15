@@ -5,6 +5,9 @@ use crate::panes::PaneId;
 use crate::session::{NodeState, PaneState};
 
 const TAB: &str = "tab:";
+
+#[cfg(test)]
+thread_local! { static REFILTERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 const CLOSED_TAB: &str = "closed-tab:";
 
 fn pane_at<'a>(node: &'a NodeState, index: &mut usize) -> Option<&'a PaneState> {
@@ -39,7 +42,8 @@ impl App {
 
     pub(crate) fn tab_picks(&self) -> Vec<Pick> {
         let mut tabs: Vec<_> = self.inactive_tabs().collect();
-        tabs.sort_by_cached_key(|tab| self.mru.rank(tab.key));
+        let rank = self.mru.ranks();
+        tabs.sort_by_cached_key(|tab| rank(tab.key));
         tabs.into_iter().map(|tab| self.tab_pick(tab)).collect()
     }
 
@@ -104,13 +108,25 @@ impl App {
         for tab in self.inactive_tabs() { self.folder_lookup(tab.focus); }
     }
 
-    pub(crate) fn update_tab_pick(&mut self, pane: PaneId) {
+    pub(crate) fn update_tab_picks(&mut self, panes: &[PaneId]) {
         if !self.overlay.as_ref().is_some_and(|o| matches!(o.kind, OverlayKind::Commands | OverlayKind::Tabs)) { return; }
-        let Some(update) = self.inactive_tabs().find(|t| t.focus == pane).map(|t| self.tab_pick(t)) else { return };
-        let Some(overlay) = self.overlay.as_mut() else { return };
+        let affected: std::collections::HashSet<_> = panes.iter().copied().collect();
+        let mut updates: std::collections::HashMap<_, _> = self.inactive_tabs()
+            .filter(|tab| affected.contains(&tab.focus)).map(|tab| (tab.key, self.tab_pick(tab))).collect();
+        if updates.is_empty() { return; }
+        let overlay = self.overlay.as_mut().unwrap();
         let selected = overlay.selected_value();
-        if let Some(pick) = overlay.items.iter_mut().find(|pick| pick.value == update.value && **pick != update) {
-            *pick = update;
+        let mut changed = false;
+        for pick in &mut overlay.items {
+            let Some(key) = pick.value.strip_prefix(TAB).and_then(|v| v.parse::<u64>().ok()) else { continue };
+            if let Some(update) = updates.remove(&key).filter(|update| update != pick) {
+                *pick = update;
+                changed = true;
+            }
+        }
+        if changed {
+            #[cfg(test)]
+            REFILTERS.with(|n| n.set(n.get() + 1));
             overlay.refresh_filter();
             if let Some(index) = overlay.shown.iter().position(|(i, _)| Some(&overlay.items[*i].value) == selected.as_ref()) {
                 overlay.select(index);

@@ -4,6 +4,22 @@ use crate::notices::Toast;
 use crate::panes::{Node, PaneId};
 use crate::profile::Profile;
 
+fn viewer_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let text = text.trim_end_matches(['\r', '\n']);
+    let mut start = 0;
+    let mut output = String::new();
+    for (at, _) in text.match_indices('\n') {
+        if at != 0 && text.as_bytes()[at - 1] == b'\r' { continue; }
+        if start == 0 { output.reserve(text.len() + text.len() / 16); }
+        output.push_str(&text[start..at]);
+        output.push_str("\r\n");
+        start = at + 1;
+    }
+    if start == 0 { return text.into(); }
+    output.push_str(&text[start..]);
+    output.into()
+}
+
 pub fn command_markdown(command: &str, status: Option<i32>, output: &str) -> String {
     let longest = output.split(|c| c != '`').map(str::len).max().unwrap_or(0).max(command.split(|c| c != '`').map(str::len).max().unwrap_or(0));
     let fence = "`".repeat((longest + 1).max(3));
@@ -24,15 +40,13 @@ pub fn command_markdown(command: &str, status: Option<i32>, output: &str) -> Str
     text
 }
 
-pub(crate) fn next_bookmark(bookmarks: &[u64], current: Option<u64>, older: bool) -> Option<u64> {
-    let first = *bookmarks.first()?;
-    let last = *bookmarks.last()?;
-    Some(match (current, older) {
-        (None, true) => last,
-        (None, false) => first,
-        (Some(at), true) => bookmarks.iter().rev().copied().find(|&id| id < at).unwrap_or(last),
-        (Some(at), false) => bookmarks.iter().copied().find(|&id| id > at).unwrap_or(first),
-    })
+pub(crate) fn next_bookmark(bookmarks: &std::collections::BTreeSet<u64>, current: Option<u64>, older: bool) -> Option<u64> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    if older {
+        current.and_then(|id| bookmarks.range(..id).next_back()).or_else(|| bookmarks.last()).copied()
+    } else {
+        current.and_then(|id| bookmarks.range((Excluded(id), Unbounded)).next()).or_else(|| bookmarks.first()).copied()
+    }
 }
 
 #[derive(Default)]
@@ -42,18 +56,14 @@ pub(crate) struct Bookmarks {
 }
 
 impl App {
-    fn history_ids(&self, pane: PaneId) -> Vec<u64> {
-        self.terminal(pane).map_or_else(Vec::new, |terminal| terminal.lock().command_history().into_iter().map(|entry| entry.id).collect())
-    }
-
-    fn prune_bookmarks(&mut self, pane: PaneId) {
-        let ids = self.history_ids(pane);
+    fn prune_bookmarks(&mut self, pane: PaneId, candidate: Option<u64>) -> Option<u64> {
+        let terminal = self.panes.get(&pane)?.terminal.lock();
         if let Some(marks) = self.command_bookmarks.get_mut(&pane) {
-            marks.ids.retain(|id| ids.contains(id));
-            if marks.current.is_some_and(|id| !marks.ids.contains(&id)) {
-                marks.current = None;
-            }
+            marks.ids.retain(|&id| terminal.command_bounds(id).is_some());
+            if marks.current.is_some_and(|id| !marks.ids.contains(&id)) { marks.current = None; }
         }
+        if let Some(id) = candidate { terminal.command_bounds(id)?; }
+        Some(terminal.seq())
     }
 
     pub(crate) fn is_bookmarked(&self, pane: PaneId, id: u64) -> bool {
@@ -62,26 +72,25 @@ impl App {
 
     pub(crate) fn toggle_command_bookmark(&mut self, pane: PaneId, value: &str) {
         let Some(id) = value.parse::<u64>().ok() else { return };
-        self.prune_bookmarks(pane);
-        if !self.history_ids(pane).contains(&id) {
+        let Some(seq) = self.prune_bookmarks(pane, Some(id)) else {
             return self.output_notice(t("This command is no longer in the buffer"));
-        }
+        };
         let marks = self.command_bookmarks.entry(pane).or_default();
         if !marks.ids.remove(&id) {
             marks.ids.insert(id);
         }
-        self.refresh_history_overlay(pane);
+        let marked = marks.ids.contains(&id);
+        self.refresh_history_overlay(pane, seq, value, marked);
         self.dirty = true;
     }
 
     pub(crate) fn jump_bookmark(&mut self, older: bool) {
         let Some(pane) = self.focused_pane() else { return };
-        self.prune_bookmarks(pane);
+        self.prune_bookmarks(pane, None);
         let Some(marks) = self.command_bookmarks.get(&pane).filter(|marks| !marks.ids.is_empty()) else {
             return self.output_notice(t("No bookmarked commands in this pane"));
         };
-        let ids: Vec<u64> = marks.ids.iter().copied().collect();
-        let Some(target) = next_bookmark(&ids, marks.current, older) else { return };
+        let Some(target) = next_bookmark(&marks.ids, marks.current, older) else { return };
         if self.reveal_command_output(pane, target) {
             if let Some(marks) = self.command_bookmarks.get_mut(&pane) {
                 marks.current = Some(target);
@@ -143,8 +152,11 @@ impl App {
         if self.files.is_some() { return self.view_selected_in_split(); }
         let Some(pane) = self.focused_pane() else { return };
         if self.panes.get(&pane).is_some_and(|p| p.profile.viewer) && self.tabs[self.active].root == Node::Leaf(pane) {
-            let target = self.tabs.iter().enumerate().filter(|(i, tab)| *i != self.active && self.panes.contains_key(&tab.focus) && !self.multiplexers.routes.contains_key(&tab.focus))
-                .min_by_key(|(_, tab)| self.mru.rank(tab.key)).map(|(_, tab)| tab.key);
+            let target = {
+                let rank = self.mru.ranks();
+                self.tabs.iter().enumerate().filter(|(i, tab)| *i != self.active && self.panes.contains_key(&tab.focus) && !self.multiplexers.routes.contains_key(&tab.focus))
+                    .min_by_key(|(_, tab)| rank(tab.key)).map(|(_, tab)| tab.key)
+            };
             if let Some(key) = target {
                 let moved = self.tabs.remove(self.active);
                 self.mru.remove(moved.key);
@@ -186,7 +198,7 @@ impl App {
             pane.pending = None;
             pane.exited = Some(None);
             pane.title = Some(title);
-            let normalized = text.trim_end_matches(['\r', '\n']).replace("\r\n", "\n").replace('\n', "\r\n");
+            let normalized = viewer_text(text);
             let mut terminal = pane.terminal.lock();
             terminal.feed(normalized.as_bytes());
         }
@@ -221,11 +233,19 @@ impl App {
         self.open_tab(profile);
     }
 
-    fn refresh_history_overlay(&mut self, pane: PaneId) {
-        let items = self.command_history_picks(pane);
-        let Some(o) = self.overlay.as_mut().filter(|o| o.kind == crate::overlay::OverlayKind::CommandHistory(pane)) else { return };
+    fn refresh_history_overlay(&mut self, pane: PaneId, seq: u64, id: &str, marked: bool) {
+        let Some(o) = self.overlay.as_ref().filter(|o| o.kind == crate::overlay::OverlayKind::CommandHistory(pane)) else { return };
         let value = o.selected_value();
-        o.replace_results(items);
+        let rebuild = (seq != o.history_seq).then(|| self.command_history_picks(pane));
+        let o = self.overlay.as_mut().unwrap();
+        if let Some((seq, items)) = rebuild {
+            o.history_seq = seq;
+            o.replace_results(items);
+        } else if let Some(item) = o.items.iter_mut().find(|item| item.value == id) {
+            if marked { item.label.insert_str(0, "★ "); }
+            else if item.label.starts_with("★ ") { item.label.drain(.."★ ".len()); }
+            o.refresh_filter();
+        }
         if let Some(position) = value.and_then(|value| o.shown.iter().position(|(index, _)| o.items[*index].value == value)) {
             o.selected = position;
         }

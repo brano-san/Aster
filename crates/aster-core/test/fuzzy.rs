@@ -77,3 +77,26 @@ fn reused_buffers_give_the_same_results_as_fresh_ones() {
     assert_eq!(fuzzy("zz", "a b"), None);
     assert_eq!(fuzzy("  ", "anything"), Some(Match { score: 0, ranges: Vec::new() }));
 }
+
+#[test]
+fn prepared_scores_and_highlighted_matches_agree_on_ties_unicode_and_limits() {
+    for query in ["", " ", "s P", "яБ", "aa", "ab", "é", "界ß"] {
+        let q = Query::new(query);
+        for text in ["", "a a a", "Я я Б", "aAaBb", "Split Pane", "é界ß", "ЁжЯб"] {
+            let hit = fuzzy(query, text);
+            assert_eq!(q.score(text), hit.as_ref().map(|m| m.score));
+            assert_eq!(q.highlight(text), hit);
+        }
+    }
+    let text = "a".repeat(MAX_LEN);
+    let q = Query::new(&text);
+    let mut scratch = Scratch::default();
+    let only = evaluate::<false>(&q.0, &text, &mut scratch).unwrap();
+    assert_eq!(scratch.parents.capacity(), 0);
+    let full = evaluate::<true>(&q.0, &text, &mut scratch).unwrap();
+    assert_eq!(only.score, full.score);
+    assert_eq!(full.ranges, std::iter::once(0..MAX_LEN).collect::<Vec<_>>());
+    assert_eq!(scratch.parents.capacity() * std::mem::size_of::<u16>() + (scratch.previous.capacity() + scratch.current.capacity()) * std::mem::size_of::<i32>(), 2_105_344);
+    assert_eq!(MAX_LEN * MAX_LEN * std::mem::size_of::<(i32, usize)>(), 16_777_216);
+    assert_eq!(Query::new(&(text.clone() + "a")).score(&text), None);
+}

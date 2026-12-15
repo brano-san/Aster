@@ -127,13 +127,21 @@ fn relative_locations(text: &str) -> Vec<Link> {
 }
 
 pub fn find_local_links(text: &str) -> Vec<Link> {
-    let mut links = find_links(text);
-    for link in relative_locations(text) {
-        if !links.iter().any(|existing| link.start < existing.end && existing.start < link.end) {
+    let absolute = find_links(text);
+    let relative = relative_locations(text);
+    if relative.is_empty() { return absolute; }
+    if absolute.is_empty() { return relative; }
+    let mut links = Vec::with_capacity(absolute.len() + relative.len());
+    let mut absolute = absolute.into_iter().peekable();
+    for link in relative {
+        while let Some(previous) = absolute.next_if(|item| item.end <= link.start) {
+            links.push(previous);
+        }
+        if absolute.peek().is_none_or(|item| item.start >= link.end) {
             links.push(link);
         }
     }
-    links.sort_unstable_by_key(|link| link.start);
+    links.extend(absolute);
     links
 }
 

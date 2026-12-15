@@ -36,6 +36,7 @@ pub(crate) struct TabStrip {
     plus: RectMotion,
     menu: RectMotion,
     targets: HashMap<u64, Rect>,
+    pub positions: Vec<(u64, Rect)>,
 }
 
 fn visible(r: Rect) -> bool {

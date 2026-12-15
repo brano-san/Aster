@@ -46,8 +46,8 @@ fn sidebar_edits_the_other_workspace_and_restores_its_pin_note_and_default_profi
     a.choose(OverlayKind::WorkspaceColor, "#57AB5A".into());
     a.workspace_info_mut(&id).unwrap().note = "First line\nSecond line".into();
     assert_eq!(a.workspace.as_deref(), Some("Tools"));
-    assert!(a.workspace_rows()[0].pinned);
-    assert_eq!(a.workspace_rows()[0].color, Some(0x57ab5a));
+    assert!(a.workspace_rows(0..1)[0].pinned);
+    assert_eq!(a.workspace_rows(0..1)[0].color, Some(0x57ab5a));
     assert!(a.workspace_picks().iter().any(|r| r.note == "First line"));
     let state = a.snapshot();
     let mut b = app();
@@ -192,4 +192,29 @@ fn unavailable_workspace_offer_does_not_consume_the_folder() {
     a.close_tab(0);
     a.expire_workspace_offers(std::time::Instant::now());
     assert!(a.workspace_offers.is_empty());
+}
+
+#[test]
+fn workspace_slices_match_full_order_and_include_hidden_descendant_activity() {
+    let mut a = app();
+    a.open_default_tab();
+    let first = a.focused_pane().unwrap();
+    a.run(crate::keymap::Action::SplitRight);
+    a.submit_workspace_name(false, "Tools");
+    a.workspace_info_mut(&crate::workspace_panel::Id(None)).unwrap().pinned = true;
+    a.terminal(first).unwrap().lock().feed(b"new");
+    let count = a.workspace_row_count();
+    let rows = a.workspace_rows(0..count);
+    assert_eq!(rows.len(), count);
+    assert!(a.workspace_rows(0..1)[0].activity);
+    for first in 0..=count {
+        let visible = a.workspace_rows(first..first + 2);
+        let reference = &rows[first..(first + 2).min(count)];
+        assert_eq!(visible.len(), reference.len());
+        for (row, expected) in visible.iter().zip(reference) {
+            assert_eq!(row.title, expected.title);
+            assert_eq!(row.activity, expected.activity);
+            assert_eq!(row.needs_input, expected.needs_input);
+        }
+    }
 }

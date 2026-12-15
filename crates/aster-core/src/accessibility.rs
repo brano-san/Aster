@@ -142,6 +142,20 @@ struct CachedDocument {
     output: u64,
     at: std::time::Instant,
     document: Document,
+    first: i32,
+    byte_ends: Vec<usize>,
+    coordinates: (u64, i64),
+    selected: bool,
+}
+
+impl CachedDocument {
+    fn history_line(&self, at: i32) -> Option<(&str, usize)> {
+        let index = usize::try_from(at - self.first).ok()?;
+        if index + 1 >= self.byte_ends.len() { return None; }
+        let begin = if index == 0 { 0 } else { self.byte_ends[index - 1] };
+        let row = &self.document.lines[index];
+        Some((&self.document.value[begin..self.byte_ends[index]], row.end - row.start))
+    }
 }
 
 #[derive(Default)]
@@ -152,7 +166,7 @@ pub(crate) struct DocumentCache {
 
 impl DocumentCache {
     fn document(&mut self, source: &crate::app::Shared, bounds: Rect, metrics: Metrics, now: std::time::Instant) -> Document {
-        let term = source.lock();
+        let mut term = source.lock();
         let geometry = Geometry { size: term.size(), offset: term.display_offset(), bounds, metrics };
         let weak = std::sync::Arc::downgrade(source);
         self.due = None;
@@ -166,8 +180,15 @@ impl DocumentCache {
                 }
             }
         }
-        let document = Document::from(Projection::new(&term, bounds, metrics, false).text);
-        self.cached = Some(CachedDocument { source: weak, geometry, seq: term.seq(), output: term.output_seq(), at: now, document: document.clone() });
+        let coordinates = term.history_coordinates();
+        let selected = term.has_selection();
+        let previous = self.cached.as_ref().filter(|old| !selected && !old.selected && old.source.ptr_eq(&weak)
+            && old.geometry.size == geometry.size && old.geometry.offset != geometry.offset && old.coordinates == coordinates
+            && old.output == term.output_seq() && old.seq.wrapping_add(1) == term.seq());
+        let Projection { text, first, byte_ends, .. } = Projection::new(&term, bounds, metrics, 0..0, previous);
+        let document = Document::from(text);
+        self.cached = Some(CachedDocument { source: weak, geometry, seq: term.seq(), output: term.output_seq(), at: now, document: document.clone(),
+            first, byte_ends, coordinates, selected });
         document
     }
 }
@@ -332,7 +353,7 @@ impl App {
         let Some((bounds, metrics)) = self.accessible_terminal_geometry(pane) else { return };
         let Some(source) = self.terminal(pane) else { return };
         let mut term = source.lock();
-        let projection = Projection::new(&term, bounds, metrics, false);
+        let projection = Projection::new(&term, bounds, metrics, 0..0, None);
         let lines = &projection.text.lines;
         if lines.last().is_none_or(|line| offset > line.end) { return; }
         let row = projection.first + lines.partition_point(|line| line.end <= offset).min(lines.len() - 1) as i32;
@@ -354,16 +375,16 @@ impl App {
         let Some((bounds, metrics)) = self.accessible_terminal_geometry(pane) else { return };
         let Some(terminal) = self.terminal(pane) else { return };
         let mut terminal = terminal.lock();
-        let projection = Projection::new(&terminal, bounds, metrics, true);
-        let Some(positions) = projection.positions.get(start..end) else { return };
-        if positions.is_empty() {
+        if start > end { return; }
+        let projection = Projection::new(&terminal, bounds, metrics, start..end, None);
+        if projection.text.lines.last().is_none_or(|line| end > line.end) { return; }
+        if start == end {
             terminal.clear_selection();
         } else {
-            let mut cells = positions.iter().flatten();
-            let Some(&(line, col)) = cells.next() else { return };
+            let Some(&(line, col)) = projection.positions.first() else { return };
             let point = |line: usize, col| aster_vt::Point::new(aster_vt::Line(projection.first + line as i32), aster_vt::Column(col));
             let first = point(line, col);
-            let last = cells.next_back().map_or(first, |&(line, col)| point(line, col));
+            let last = projection.positions.last().map_or(first, |&(line, col)| point(line, col));
             terminal.start_selection(SelectionType::Simple, first, Side::Left);
             terminal.update_selection(last, Side::Right);
         }
@@ -388,11 +409,12 @@ struct CellText {
 struct Projection {
     first: i32,
     text: Text,
-    positions: Vec<Option<(usize, usize)>>,
+    positions: Vec<(usize, usize)>,
+    byte_ends: Vec<usize>,
 }
 
 impl Projection {
-    fn new(terminal: &Terminal, bounds: Rect, metrics: Metrics, map_positions: bool) -> Self {
+    fn new(terminal: &Terminal, bounds: Rect, metrics: Metrics, selected: std::ops::Range<usize>, previous: Option<&CachedDocument>) -> Self {
         let size = terminal.size();
         let cursor = terminal.cursor();
         let viewport = -(terminal.display_offset() as i32);
@@ -400,26 +422,38 @@ impl Projection {
         let last = (first + 9999).min(size.rows as i32 - 1);
         let count = (last - first + 1) as usize;
         let cursor_line = (viewport - first) as usize + cursor.line;
-        let mut rows: Vec<Row> = (0..count).map(|_| Row::default()).collect();
-        terminal.buffer_cells(first, last, |visible| {
-            let Some(row) = rows.get_mut(visible.line) else { return };
-            let cell = visible.cell;
-            row.wrapped |= cell.flags.contains(Flags::WRAPLINE);
-            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                return;
-            }
-            let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-            let entry = |character| CellText { character, col: visible.col, width, selected: visible.selected };
-            row.cells.push(entry(cell.c));
-            if let Some(combining) = cell.zerowidth() {
-                row.cells.extend(combining.iter().copied().map(entry));
-            }
-        });
-        let mut text = Text::default();
+        let mut row = Row::default();
+        let mut text = Text { lines: Vec::with_capacity(count), ..Default::default() };
+        if let Some(old) = previous { text.value.reserve(old.document.value.len()); }
         let mut positions = Vec::new();
+        let mut byte_ends = Vec::with_capacity(count);
         let mut length = 0;
         let mut selection_ended = false;
-        for (line, row) in rows.iter_mut().enumerate() {
+        for line in 0..count {
+            let at = first + line as i32;
+            let rect = Rect::new(bounds.x, bounds.y + (at - viewport) as f32 * metrics.h, size.cols as f32 * metrics.w, metrics.h);
+            let line_bounds = clipped(rect, bounds);
+            if let Some(old) = previous.filter(|_| at < 0 && line_bounds.h == 0.0 && line + 1 < count) {
+                if let Some(value) = old.history_line(at) {
+                    let start = length;
+                    text.value.push_str(value.0);
+                    length += value.1;
+                    text.lines.push(TextLine { start, end: length, bounds: line_bounds, offsets: Vec::new() });
+                    byte_ends.push(text.value.len());
+                    continue;
+                }
+            }
+            row.cells.clear();
+            row.wrapped = false;
+            terminal.buffer_cells(at, at, |visible| {
+                let cell = visible.cell;
+                row.wrapped |= cell.flags.contains(Flags::WRAPLINE);
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { return; }
+                let width = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+                let entry = |character| CellText { character, col: visible.col, width, selected: visible.selected };
+                row.cells.push(entry(cell.c));
+                if let Some(combining) = cell.zerowidth() { row.cells.extend(combining.iter().copied().map(entry)); }
+            });
             if !row.wrapped {
                 while row.cells.last().is_some_and(|cell| {
                     cell.character == ' ' && !cell.selected && (line != cursor_line || cursor.shape == CursorShape::Hidden || cell.col >= cursor.col)
@@ -431,10 +465,8 @@ impl Projection {
             if line == cursor_line && cursor.shape != CursorShape::Hidden {
                 text.caret = Some(start + row.cells.partition_point(|cell| cell.col < cursor.col));
             }
-            let rect = Rect::new(bounds.x, bounds.y + (first + line as i32 - viewport) as f32 * metrics.h, size.cols as f32 * metrics.w, metrics.h);
-            let line_bounds = clipped(rect, bounds);
             let x = |col| (col as f32 * metrics.w).min(line_bounds.w);
-            let mut offsets = Vec::with_capacity(row.cells.len() + 2);
+            let mut offsets = if line_bounds.h > 0.0 { Vec::with_capacity(row.cells.len() + 2) } else { Vec::new() };
             for cell in &row.cells {
                 if cell.selected && !selection_ended {
                     let (_, end) = text.selection.get_or_insert((length, length));
@@ -444,7 +476,10 @@ impl Projection {
                 }
                 text.value.push(cell.character);
                 length += 1;
-                if map_positions { positions.push(Some((line, cell.col))); }
+                if selected.contains(&(length - 1)) {
+                    if positions.len() < 2 { positions.push((line, cell.col)); }
+                    else { positions[1] = (line, cell.col); }
+                }
                 if line_bounds.h > 0.0 { offsets.push(x(cell.col)); }
             }
             let end_x = row.cells.last().map_or(0.0, |cell| x(cell.col + cell.width));
@@ -452,12 +487,12 @@ impl Projection {
             if !row.wrapped && line + 1 < count {
                 text.value.push('\n');
                 length += 1;
-                if map_positions { positions.push(None); }
                 if line_bounds.h > 0.0 { offsets.push(end_x); }
             }
+            byte_ends.push(text.value.len());
             text.lines.push(TextLine { start, end: length, bounds: line_bounds, offsets });
         }
-        Self { first, text, positions }
+        Self { first, text, positions, byte_ends }
     }
 }
 

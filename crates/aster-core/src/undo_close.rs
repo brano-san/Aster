@@ -103,6 +103,7 @@ impl App {
         let tab = &mut self.tabs[index];
         let Some(slot) = Slot::find(&tab.root, pane) else { return self.close_user_tab(index) };
         let key = tab.key;
+        tab.exclude_output_panes(&self.panes, [pane]);
         tab.remove_leaf(pane);
         self.keep_closed(index, Place::Split { key, pane, slot });
     }
@@ -134,6 +135,7 @@ impl App {
                     self.activate(index);
                     let tab = &mut self.tabs[index];
                     slot.restore(&mut tab.root, pane);
+                    tab.include_output_tree(&self.panes, &Node::Leaf(pane));
                     tab.zoomed = None;
                     self.focus_pane(pane);
                     return true;

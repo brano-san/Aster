@@ -112,3 +112,46 @@ fn a_delayed_clipboard_reply_cannot_insert_after_leaving_the_editor() {
     app.on_event(Event::ConfigEditorPasted { request, text: "delayed".into() });
     assert_eq!(app.config_editor.file.text(), ORIGINAL);
 }
+
+#[test]
+fn typing_defers_validation_and_ignores_outdated_results() {
+    let mut editor = ConfigEditor::default();
+    editor.receive(Some(ORIGINAL.replace('\n', "\r\n")));
+    let now = std::time::Instant::now();
+    for _ in 0..100 {
+        assert!(editor.file.insert(" "));
+        editor.defer(now);
+    }
+    let (wake, ready) = std::sync::mpsc::channel();
+    let wake: crate::app::Wake = Arc::new(move || wake.send(()).unwrap());
+    assert!(!editor.poll(now, &wake));
+    assert!(editor.checking.is_none());
+    assert!(!editor.can_save(false));
+    let due = editor.deadline().unwrap();
+    assert!(!editor.poll(due, &wake));
+    assert!(editor.deadline().is_none());
+    assert!(editor.file.insert("]"));
+    editor.defer(due);
+    ready.recv().unwrap();
+    assert!(!editor.poll(due, &wake));
+    assert!(!editor.can_save(false));
+    let next = editor.deadline().unwrap();
+    assert!(!editor.poll(next, &wake));
+    ready.recv().unwrap();
+    assert!(editor.poll(next, &wake));
+    assert!(editor.error_line().is_some());
+    assert!(!editor.can_save(false));
+}
+
+#[test]
+fn immediate_save_checks_current_revision_and_preserves_crlf() {
+    let mut app = open();
+    let original = ORIGINAL.replace('\n', "\r\n");
+    app.set_config_editor_source(Ok(Some(original.clone())));
+    app.config_editor.focus = Some(Side::Current);
+    app.config_editor_text(" ");
+    assert!(app.config_editor.pending());
+    key(&mut app, Key::Char('S'));
+    let expected_text = app.config_editor.file.text().replace('\n', "\r\n");
+    assert!(app.take_effects().into_iter().any(|e| matches!(e, Effect::SaveRawConfig { text, expected } if text == expected_text && expected == Some(original.clone()))));
+}

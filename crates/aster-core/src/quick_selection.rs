@@ -89,14 +89,13 @@ fn classify(target: &str, count: usize, path: &str) -> Option<Kind> {
 fn bracketed_addresses(text: &str) -> Vec<(Link, Kind)> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
-    let mut cursor = 0;
-    while let Some(start) = (cursor..chars.len()).find(|&i| chars[i] == '[') {
-        let Some(close) = (start + 1..chars.len()).find(|&i| chars[i] == ']') else { break };
+    let mut opening = None;
+    for (close, &ch) in chars.iter().enumerate() {
+        if ch == '[' { opening = Some(close); }
+        if ch != ']' { continue; }
+        let Some(start) = opening.take() else { continue };
         let inner: String = chars[start + 1..close].iter().collect();
-        if inner.parse::<std::net::Ipv6Addr>().is_err() {
-            cursor = start + 1;
-            continue;
-        }
+        if inner.parse::<std::net::Ipv6Addr>().is_err() { continue; }
         let mut end = close + 1;
         if chars.get(end) == Some(&':') {
             let digits: String = chars[end + 1..].iter().take_while(|c| c.is_ascii_digit()).collect();
@@ -105,7 +104,6 @@ fn bracketed_addresses(text: &str) -> Vec<(Link, Kind)> {
             }
         }
         out.push((Link { start, end, target: chars[start..end].iter().collect() }, Kind::Address));
-        cursor = end;
     }
     out
 }
@@ -155,42 +153,61 @@ fn quoted_paths(text: &str) -> Vec<(Link, Kind)> {
     paths
 }
 
-fn collect(terminal: &aster_vt::Terminal, open: bool, patterns: &[regex::Regex]) -> Vec<Target> {
+struct Visible {
+    lines: Vec<aster_vt::buffer_text::VisibleLine>,
+    links: Vec<(usize, usize, String)>,
+    seq: u64,
+}
+
+impl Visible {
+    fn capture(terminal: &aster_vt::Terminal) -> Self {
+        Self { lines: terminal.visible_logical_lines(), links: terminal.visible_hyperlinks(), seq: terminal.seq() }
+    }
+}
+
+fn merge(objects: &mut Vec<(Link, Kind)>, candidates: impl IntoIterator<Item = (Link, Kind)>, limit: usize) {
+    let mut candidates = candidates.into_iter().peekable();
+    if candidates.peek().is_none() { return; }
+    let mut previous = std::mem::take(objects).into_iter().peekable();
+    for (link, kind) in candidates {
+        while previous.peek().is_some_and(|(higher, _)| higher.end <= link.start) {
+            objects.push(previous.next().unwrap());
+            if objects.len() == limit { return; }
+        }
+        if previous.peek().is_none_or(|(higher, _)| higher.start >= link.end) {
+            objects.push((link, kind));
+            if objects.len() == limit { return; }
+        }
+    }
+    objects.extend(previous.take(limit - objects.len()));
+}
+
+fn collect(visible: Visible, open: bool, patterns: &[regex::Regex]) -> Vec<Target> {
     let mut targets = Vec::new();
-    for line in terminal.visible_logical_lines() {
+    for line in visible.lines {
+        let limit = if open { usize::MAX } else { MAX_TARGETS - targets.len() };
         let mut objects = quoted_paths(&line.text);
-        for (address, kind) in bracketed_addresses(&line.text) {
-            if !objects.iter().any(|(existing, _)| address.start < existing.end && existing.start < address.end) {
-                objects.push((address, kind));
-            }
-        }
-        for link in find_links(&line.text) {
+        objects.truncate(limit);
+        merge(&mut objects, bracketed_addresses(&line.text), limit);
+        merge(&mut objects, find_links(&line.text).into_iter().map(|link| {
             let kind = if is_url(&link.target) { Kind::Url } else { Kind::Path };
-            if !objects.iter().any(|(existing, _)| link.start < existing.end && existing.start < link.end) {
-                objects.push((link, kind));
-            }
-        }
-        for (object, kind) in extra_objects(&line.text) {
-            if !objects.iter().any(|(existing, _)| object.start < existing.end && existing.start < object.end) {
-                objects.push((object, kind));
-            }
-        }
+            (link, kind)
+        }), limit);
+        merge(&mut objects, extra_objects(&line.text), limit);
         if !open {
             for pattern in patterns {
                 let mut byte = 0;
                 let mut character = 0;
-                for found in pattern.find_iter(&line.text).filter(|m| !m.is_empty()) {
+                let candidates = pattern.find_iter(&line.text).filter(|m| !m.is_empty()).map(|found| {
                     let start = character + line.text[byte..found.start()].chars().count();
                     let end = start + found.as_str().chars().count();
                     byte = found.end();
                     character = end;
-                    if !objects.iter().any(|(link, _)| start < link.end && link.start < end) {
-                        objects.push((Link { start, end, target: found.as_str().into() }, Kind::Pattern));
-                    }
-                }
+                    (Link { start, end, target: found.as_str().into() }, Kind::Pattern)
+                });
+                merge(&mut objects, candidates, limit);
             }
         }
-        objects.sort_unstable_by_key(|(link, _)| link.start);
         for (link, kind) in objects {
             if open && (matches!(kind, Kind::Hash | Kind::Uuid) || (kind == Kind::Address && !has_port(&link.target))) {
                 continue;
@@ -206,7 +223,7 @@ fn collect(terminal: &aster_vt::Terminal, open: bool, patterns: &[regex::Regex])
             break;
         }
     }
-    for (line, column, text) in terminal.visible_hyperlinks() {
+    for (line, column, text) in visible.links {
         let kind = if is_url(&text) { Kind::Url } else if text.starts_with("file://") { Kind::Path } else { continue };
         if let Some(target) = targets.iter_mut().find(|target| (target.line, target.column) == (line, column)) {
             target.text = text;
@@ -234,10 +251,9 @@ impl App {
         let profile = self.config.profiles.iter().find(|p| p.id == profile.id).unwrap_or(profile);
         let patterns: Vec<_> = self.config.quick_select.patterns.iter().chain(&profile.quick_select_patterns)
             .filter_map(|s| regex::Regex::new(s).ok()).collect();
-        let (targets, seq) = {
-            let terminal = terminal.lock();
-            (collect(&terminal, open, &patterns), terminal.seq())
-        };
+        let visible = Visible::capture(&terminal.lock());
+        let seq = visible.seq;
+        let targets = collect(visible, open, &patterns);
         self.close_search();
         self.cancel_quick_selection();
         self.overlay = None;
@@ -273,10 +289,15 @@ impl App {
             return;
         }
         let unchanged = self.terminal(selection.pane).is_some_and(|terminal| {
-            let terminal = terminal.lock();
-            terminal.seq() == selection.seq || collect(&terminal, selection.open, &selection.patterns).into_iter().any(|candidate| {
+            let visible = {
+                let vt = terminal.lock();
+                if vt.seq() == selection.seq { return true; }
+                Visible::capture(&vt)
+            };
+            let seq = visible.seq;
+            collect(visible, selection.open, &selection.patterns).into_iter().any(|candidate| {
                 candidate.line == target.line && candidate.column == target.column && candidate.text == target.text && candidate.kind == target.kind
-            })
+            }) && terminal.lock().seq() == seq
         });
         if !unchanged {
             let now = self.clock();

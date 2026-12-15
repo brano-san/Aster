@@ -201,3 +201,30 @@ fn legacy_snapshot_profile_lives_until_the_last_reference_is_removed() {
     a.forget_snapshot(0);
     assert!(!a.config.profiles.iter().any(|p| p.id == id));
 }
+
+#[test]
+fn snapshot_missing_first_profile_keeps_windows_and_titles() {
+    let tab = |id: &str, title: &str| SnapshotTab {
+        title: Some(title.into()),
+        layout: ProfileLayout::Pane { profile: id.into(), cwd: None, options: Default::default() },
+    };
+    let missing = tab("deleted", "lost");
+    let mut existing = app(Config::default());
+    existing.open_default_tab();
+    existing.tabs[0].title = Some("original".into());
+    existing.open_snapshot_tabs("Saved", vec![missing.clone()]);
+    assert_eq!(existing.tabs.len(), 1);
+    assert_eq!(existing.tabs[0].title.as_deref(), Some("original"));
+
+    let mut empty = app(Config::default());
+    empty.open_snapshot_tabs("Saved", vec![missing.clone()]);
+    assert_eq!(empty.tabs.len(), 1);
+    assert_eq!(empty.tabs[0].title, None);
+    assert_eq!(empty.pane_profile_id(empty.tabs[0].focus), Some("local:a"));
+
+    let mut partial = app(Config::default());
+    partial.open_snapshot_tabs("Saved", vec![missing, tab("local:b", "kept")]);
+    assert_eq!(partial.tabs.len(), 1);
+    assert_eq!(partial.tabs[0].title.as_deref(), Some("kept"));
+    assert_eq!(partial.pane_profile_id(partial.tabs[0].focus), Some("local:b"));
+}

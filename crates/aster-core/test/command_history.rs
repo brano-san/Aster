@@ -8,7 +8,8 @@ fn history_ranking_combines_recency_frequency_context_and_filters() {
         command: CompletedCommand { text: text.into(), exit: Some(exit), timing: CommandTiming { started: now - age, duration_ms: 10, cwd: Some(cwd.into()) } },
         profile: profile.into(), host: (profile == "Remote").then(|| "build".into()),
     };
-    let search = HistorySearch { entries: Arc::new(vec![row("one", 0, "/src", "Local", 0), row("two", 0, "/tmp", "Remote", 1), row("two", 60, "/tmp", "Remote", 1), row("old", 90 * 86400, "/src", "Local", 0)]), cwd: Some("/src".into()), profile: "Local".into(), request: 1 };
+    let mut search = HistorySearch { entries: Arc::new(vec![row("one", 0, "/src", "Local", 0), row("two", 0, "/tmp", "Remote", 1), row("two", 60, "/tmp", "Remote", 1), row("old", 90 * 86400, "/src", "Local", 0)]), cwd: Some("/src".into()), profile: "Local".into(), request: 1, ..Default::default() };
+    search.prepare();
     assert_eq!(search.ranked("", now), [0, 1, 3]);
     assert_eq!(search.ranked("host:bui profile:rem cwd:tmp exit:!0 tw", now), [1]);
     assert_eq!(search.ranked("exit:0 old", now), [3]);
@@ -50,4 +51,28 @@ fn history_also_masks_profile_arguments_and_host() {
     let row = app.take_effects().into_iter().find_map(|e| if let Effect::AppendHistory(entry) = e { Some(entry) } else { None }).unwrap();
     assert!(!row.profile.contains("restricted"));
     assert!(!row.host.unwrap().contains("restricted"));
+}
+
+#[test]
+fn history_filter_reuses_labels_but_respects_filtered_duplicates_and_reloads() {
+    let entry = |started, host: &str, exit| Entry {
+        command: CompletedCommand { text: "Сборка".into(), exit: Some(exit), timing: CommandTiming { started, duration_ms: 0, cwd: Some("/Тест".into()) } },
+        profile: "Work".into(), host: Some(host.into()),
+    };
+    let mut history = HistorySearch { entries: Arc::new(vec![entry(1, "a", 0), entry(2, "B", 1)]), ..Default::default() };
+    history.prepare();
+    let (mut picks, mut shown) = (Vec::new(), Vec::new());
+    history.filter("сборка", &mut picks, &mut shown);
+    assert_eq!(picks[shown[0].0].value, "1");
+    let label = picks[shown[0].0].label.as_ptr();
+    history.filter("host:A exit:0 cwd:/тест", &mut picks, &mut shown);
+    assert_eq!(picks[shown[0].0].value, "0");
+    history.filter("exit:unknown", &mut picks, &mut shown);
+    assert!(shown.is_empty());
+    history.filter("profile:work host:b", &mut picks, &mut shown);
+    assert_eq!(picks[shown[0].0].label.as_ptr(), label);
+    history.entries = Arc::default();
+    history.prepare();
+    history.filter("", &mut picks, &mut shown);
+    assert!(picks.is_empty() && shown.is_empty());
 }
