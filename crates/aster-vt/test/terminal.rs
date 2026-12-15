@@ -1388,3 +1388,41 @@ fn unchanged_cwd_is_reported_without_replacing_the_path() {
     t.feed(b"\x1b]1337;CurrentDir=/other\x07");
     assert_eq!(t.cwd(),Some("/other"));
 }
+
+#[test]
+fn round1_marks_partial_scroll_skips_both_sides_of_the_region() {
+    let (mut t,_) = term(20,60);
+    t.feed(&[b'\n';1060]);
+    for row in 30..=60 {
+        t.feed(format!("\x1b[{row};1H\x1b]133;A\x07\x1b]133;C\x07row{row}\x1b]133;D;0\x07").as_bytes());
+    }
+    for i in 1..=999 { t.marks.anchor_match(i,-(i as i32)); }
+    t.marks.anchor_match(1000,24);
+    t.feed(b"\x1b[2;23r\x1b[23;1H");
+    let before = (t.marks.command_visits,t.marks.anchor_visits);
+    t.feed(b"\n");
+    assert_eq!((t.marks.command_visits-before.0,t.marks.anchor_visits-before.1),(0,0));
+    assert_eq!(t.command_output(1).as_deref(),Some("row30"));
+    t.marks.anchor_match(1000,20);
+    t.feed(b"\n");
+    assert_eq!(t.marks.anchor_visits-before.1,1);
+    assert_eq!(t.marks.match_row(1000),Some(19));
+    t.marks.remove_match(1000);
+    t.feed(b"\n");
+    assert_eq!(t.marks.anchor_visits-before.1,1);
+}
+
+#[test]
+fn replay_replacement_uses_live_policy_at_publication() {
+    let (mut original,_) = term(32,4);
+    let mut replay = original.blank_for_replay(original.size());
+    replay.feed_replay(b"previous\r\n");
+    original.force_graphemes(true);
+    original.set_detect_progress(false);
+    original.replace_with_replay(replay);
+    original.feed("👩\u{200d}".as_bytes());
+    original.feed("💻".as_bytes());
+    assert_eq!(original.cursor().col,2);
+    original.feed(b" 45%");
+    assert_eq!(original.progress(),None);
+}

@@ -539,9 +539,13 @@ impl Terminal {
     }
 
     fn feed_inner<'a>(&mut self, bytes: &'a [u8], saved: bool) -> std::borrow::Cow<'a, [u8]> {
+        self.feed_timed(bytes,saved,std::time::Instant::now)
+    }
+
+    fn feed_timed<'a>(&mut self, bytes: &'a [u8], saved: bool, clock: impl Fn() -> std::time::Instant) -> std::borrow::Cow<'a, [u8]> {
         self.search_candidates = None;
         self.new_output = self.display_offset() > 0 && (self.new_output || !bytes.is_empty() && !saved);
-        if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(std::time::Instant::now()); }
+        if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(clock()); }
         let diagnostic = match &mut self.protected_output {
             Some(filter) => filter.filter_chunk(bytes),
             None => std::borrow::Cow::Borrowed(bytes),
@@ -562,7 +566,7 @@ impl Terminal {
         self.marks.extend_input(&self.term);
         self.output_seq = output_seq;
         self.bump();
-        if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(std::time::Instant::now()); }
+        if self.mode().contains(TermMode::ALT_SCREEN) { self.sample_rewind(clock()); }
         diagnostic
     }
 
@@ -582,6 +586,7 @@ impl Terminal {
         self.graphics_stream.replaying = replaying;
         let mut stream = std::mem::take(&mut self.graphics_stream);
         stream.feed(bytes, self.graphics.cap > 0, self.multiplexer_integration, |part| match part {
+            graphics_stream::Part::CancelApc => self.graphics.partial = None,
             graphics_stream::Part::Text(text) => self.parse_text_private(text,saved,output_seq,private),
             graphics_stream::Part::Image(kind,prefix,data) => self.receive_image(kind,prefix,data,saved,output_seq),
             graphics_stream::Part::Query(kind) => self.image_query(kind),

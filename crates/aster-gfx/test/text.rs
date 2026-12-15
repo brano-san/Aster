@@ -317,7 +317,7 @@ fn caches_bound_long_runs_and_missing_glyphs_inside_a_frame() {
 
 #[test]
 fn large_upload_storage_is_released_after_submission_and_small_frames_reuse_space() {
-    let mut uploads = Uploads { rects: Vec::new(), data: vec![0; 4*2000*2000*4] };
+    let mut uploads = Uploads { data: vec![0; 4*2000*2000*4], ..Default::default() };
     uploads.clear();
     assert_eq!(uploads.data.capacity(), 0);
     uploads.data.extend_from_slice(&[42;4096]);
@@ -421,4 +421,100 @@ fn tall_viewer_image_leaves_space_for_later_chrome() {
     assert!(g.image(1,Rect::new(0.0,0.0,500.0,500.0)));
     g.cell(0.0,8.0,'A',style(),Color::default());
     assert_eq!(g.dl.instances.len(),2);
+}
+
+#[test]
+fn round1_atlas_keeps_glyph_room_after_multiple_images() {
+    let rect = Rect::new(0.0,0.0,512.0,512.0);
+    for (first,second) in [(31,[512,480]),(15,[512,496]),(255,[511,255])] {
+        let mut g = Gfx::new(Mono,512);
+        g.begin(Color::default());
+        g.add_image(1,511,first,vec![255;(511*first*4) as usize]);
+        g.add_image(2,second[0],second[1],vec![255;(second[0]*second[1]*4) as usize]);
+        assert!(g.image(1,rect));
+        assert!(g.image(2,rect));
+        g.cell(0.0,8.0,'A',style(),Color::default());
+        assert_eq!(g.dl.instances.len(),3,"{first}");
+    }
+}
+
+#[test]
+fn round1_atlas_uses_shelf_tails_and_reuses_resident_slots() {
+    let mut g = Gfx::new(Mono,512);
+    let r = Rect::new(0.0,0.0,256.0,512.0);
+    for k in 1..=2 { g.add_image(k,255,511,vec![255;255*511*4]); }
+    for frame in 0..2 {
+        g.begin(Color::default());
+        g.uploads.clear();
+        for k in 1..=2 {
+            assert!(g.image(k,r));
+            let s = g.images[&k].slot.unwrap();
+            assert_eq!((s.w,s.h),(247,495));
+        }
+        assert_eq!(g.dl.instances.len(),2);
+        if frame > 0 { assert!(g.uploads.rects.is_empty()); }
+    }
+}
+
+#[test]
+fn round1_atlas_second_viewer_recovers_after_neighbor_closes() {
+    let rect = Rect::new(0.0,0.0,512.0,512.0);
+    for (first,second) in [(512,128),(256,256),(256,257),(512,400)] {
+        let mut g = Gfx::new(Mono,512);
+        g.add_image(1,first,first,vec![1;(first*first*4) as usize]);
+        g.add_image(2,second,second,vec![2;(second*second*4) as usize]);
+        for _ in 0..2 {
+            g.begin(Color::default());
+            assert!(g.image(1,rect));
+            assert!(g.image(2,rect));
+            assert_eq!(g.dl.instances.len(),2);
+            assert!(g.images[&2].slot.unwrap().h < second);
+        }
+        g.remove_image(1);
+        for frame in 0..2 {
+            g.begin(Color::default());
+            g.uploads.clear();
+            assert!(g.image(2,rect));
+            let s = g.images[&2].slot.unwrap();
+            assert_eq!((s.w,s.h),(second,second));
+            if frame > 0 { assert!(g.uploads.rects.is_empty()); }
+            else { assert_eq!(g.uploads.rects.last().unwrap().0,s); }
+        }
+    }
+}
+
+#[test]
+fn round1_uploads_reuse_large_storage_until_small_frames() {
+    let mut g = Gfx::new(Mono,4096);
+    let pixels = vec![255;2048*2048*4];
+    let mut growth = 0;
+    for frame in 0..123 {
+        g.begin(Color::default());
+        let before = g.uploads.data.capacity();
+        g.streamed_image(frame%2,[2048;2],&pixels,Rect::new(0.0,0.0,4.0,4.0),[0.0,0.0,1.0,1.0]);
+        assert_eq!(g.dl.instances.len(),1);
+        if frame >= 3 && before < g.uploads.data.capacity() { growth += 1; }
+        g.uploads.clear();
+    }
+    assert_eq!(growth,0);
+    assert!((50_348_032..=128*1024*1024).contains(&g.uploads.data.capacity()));
+    for _ in 0..3 {
+        g.uploads.data.extend_from_slice(&[0;4096]);
+        g.uploads.clear();
+    }
+    assert_eq!(g.uploads.data.capacity(),0);
+}
+
+#[test]
+fn round1_uploads_idle_release_preserves_pending_data() {
+    let mut uploads = Uploads::default();
+    for _ in 0..2 {
+        uploads.data.resize(17*1024*1024,3);
+        uploads.release_idle();
+        assert_eq!(uploads.data.len(),17*1024*1024);
+        uploads.clear();
+    }
+    assert!(uploads.data.capacity() > 0);
+    uploads.release_idle();
+    assert_eq!(uploads.data.capacity(),0);
 }

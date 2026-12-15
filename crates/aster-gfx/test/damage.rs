@@ -73,3 +73,21 @@ fn reduced_frame_load_releases_both_large_buffers_after_a_grace_period() {
     for _ in 0..300 { draw(&mut list,&mut frames,4096); }
     assert!(bytes(&list,&frames) <= 2*1024*1024, "{}", bytes(&list,&frames));
 }
+
+#[test]
+fn round1_damage_mixed_frame_copies_each_instance_only_once() {
+    for gap in [0,1] {
+        let mut frames = Frames::default();
+        let mut list = DrawList::default();
+        for x in 0..19201 { list.rect(Rect::new((x % 120) as f32,0.0,1.0,1.0),Color::rgb(7)); }
+        list.terminals.push(0..9600);
+        list.terminals.push(9600+gap..19200+gap);
+        frames.changes(&list,(120,400));
+        for i in [0,9599,9600,19200] { list.instances[i].color = 11; }
+        assert!(frames.changes(&list,(120,400)).is_empty());
+        assert_eq!(frames.previous,list.instances);
+        assert_eq!(frames.copied,list.instances.len());
+        frames.changes(&list,(120,400));
+        assert_eq!(frames.copied,0);
+    }
+}

@@ -6,19 +6,67 @@ fn dense_coordinates_expire_without_moving_survivors_and_fall_back_losslessly() 
     for row in -1000..0 {
         hits.push(Span { start: (row,1), end: (row,79) },80);
     }
-    assert_eq!(std::mem::size_of_val(&hits.cells[0]), 8);
+    assert_eq!(std::mem::size_of_val(&hits.blocks[0].cells[0]), 8);
     assert_eq!(std::mem::size_of::<Span>(), 32);
-    let next = &hits.cells[1] as *const _;
+    let next = &hits.blocks[0].cells[1] as *const _;
     hits.trim((-999,0),(-2,79));
     assert_eq!(hits.len(),998);
-    assert_eq!(&hits.cells[0] as *const _,next);
+    assert_eq!(&hits.blocks[0].cells[0] as *const _,next);
     let far = Span { start: (u32::MAX as i64,0), end: (u32::MAX as i64+1,2) };
     hits.push(far,80);
     assert_eq!(hits.get(998),Some(far));
     assert_eq!(hits.get(0).unwrap().start,(-999,1));
     hits.trim(far.start,far.end);
-    assert_eq!(hits.iter().collect::<Vec<_>>(),[far]);
+    assert_eq!(Group::History(&hits).iter_from(0).collect::<Vec<_>>(),[far]);
     hits.clear();
     hits.push(Span { start: (0,0),end: (1,1) },2);
     assert_eq!(hits.get(0).unwrap().end,(1,1));
+}
+
+#[test]
+fn round1_history_rebases_at_the_live_window() {
+    for width in [4096,80] {
+        let span = |y| Span {start:(y,0),end:(y,0)};
+        let edge = (u32::MAX as usize / width) as i64;
+        let mut h = History::default();
+        h.push(span(0),width);
+        h.push(span(edge),width);
+        h.trim((edge,0),(edge,0));
+        h.push(span(edge+1),width);
+        assert_eq!(h.get(0),Some(span(edge)));
+        assert_eq!(h.get(1),Some(span(edge+1)));
+        assert_eq!(h.blocks[0].cells.len(),2);
+        assert!(h.blocks[0].wide.is_empty());
+    }
+}
+
+#[test]
+fn round1_history_clear_releases_the_compact_and_wide_arrays() {
+    for explicit in [true,false] {
+        let mut t = crate::Terminal::new(crate::Size::new(80,2),crate::Options {scrollback:4096,..Default::default()},std::sync::Arc::new(|_| {}));
+        t.feed(&vec![b'a';80*4098]);
+        t.set_search("a",Default::default()).unwrap();
+        assert_eq!(t.search_status().unwrap().count,4098*80);
+        if explicit { t.clear_history(); } else { t.feed(b"\x1b[3J"); }
+        assert_eq!(t.search_status().unwrap().count,160);
+        let h = &t.search.as_ref().unwrap().history;
+        assert_eq!(h.blocks.capacity(),0);
+    }
+}
+
+#[test]
+fn round1_history_chunks_preserve_order_and_prune_both_ends() {
+    let mut h = History::default();
+    let span = |y| Span {start:(y,1),end:(y,3)};
+    for start in [10,20,0] {
+        let mut batch = History::default();
+        for row in start..start+10 { batch.push(span(row),80); }
+        if start == 0 { h.prepend(batch); } else { h.append(batch); }
+    }
+    for (first,last) in [(2,25),(11,24),(12,17)] {
+        h.trim((first,0),(last,79));
+        assert_eq!(Group::History(&h).iter_from(0).collect::<Vec<_>>(),(first..=last).map(span).collect::<Vec<_>>());
+    }
+    h.clear();
+    assert_eq!(h.blocks.capacity(),0);
 }

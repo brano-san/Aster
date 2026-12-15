@@ -151,3 +151,72 @@ fn wrapped_literal_rolls_back_partial_ascii_hits_on_unicode_and_stops_when_cance
     }), |u| assert_ne!(u,Update::Complete));
     assert!((1..=128).contains(&calls.get()));
 }
+
+#[test]
+fn round1_scanner_origin_is_atomic_with_the_output_version() {
+    let mut t = Terminal::new(Size::new(4,2),crate::Options {scrollback:2,..Default::default()},Arc::new(|_| {}));
+    t.feed(b"AAAABBBBCCCCDDDD");
+    let term = Arc::new(FairMutex::new(t));
+    let writer = term.clone();
+    AFTER_ORIGIN.set(Some(Box::new(move || writer.lock().feed(b"E"))));
+    run_with_lines(&term,"B",Default::default(),&AtomicBool::new(false),None,Some(&|line,hit| {
+        for (i,_) in line.match_indices('B') { hit(i..i+1); }
+    }), |_| {});
+    let mut t = term.lock();
+    assert_eq!(t.search_status().unwrap().count,4);
+    let mut points = (0..4).map(|_| t.search.as_mut().unwrap().step(true).unwrap()).collect::<Vec<_>>();
+    points.sort();
+    assert_eq!(points,(0..4).map(|x| Point::new(Line(-2),Column(x))).collect::<Vec<_>>());
+}
+
+#[test]
+fn round1_scanner_keeps_wrapped_literal_bounded_during_output() {
+    for preview in [true,false] {
+        let mut t = Terminal::new(Size::new(128,24),crate::Options {scrollback:20000,..Default::default()},Arc::new(|_| {}));
+        t.feed(&vec![b'a';2*1024*1024]);
+        let term = FairMutex::new(t);
+        let once = std::cell::Cell::new(false);
+        let write = || { if !once.replace(true) { term.lock().feed(b"X"); } };
+        COPIED_ROWS.with(|n| n.set(0));
+        run_with_lines(&term,"X",Default::default(),&AtomicBool::new(false),None,Some(&|line,hit| {
+            if !preview { write(); }
+            for (i,_) in line.match_indices('X') { hit(i..i+1); }
+        }), |u| if u == Update::Visible && preview { write(); });
+        let copied = COPIED_ROWS.with(|n| n.get());
+        assert_eq!(term.lock().search_status().unwrap().count,1);
+        assert!(copied <= 24,"{copied}");
+    }
+}
+
+#[test]
+fn round1_scope_starts_matching_at_the_first_command_column() {
+    for history in [false,true] {
+        let mut t = Terminal::new(Size::new(8,2),Default::default(),Arc::new(|_| {}));
+        t.feed(b"a\x1b]133;C\x07aa\x1b]133;D;0\x07");
+        let id = t.marked_command_id(None).unwrap();
+        if history { t.feed(b"\r\nb\r\nc"); }
+        let term = FairMutex::new(t);
+        run_scoped(&term,"aa",Default::default(),&AtomicBool::new(false),Some(id),|update| {
+            if update == Update::Visible && !history {
+                let t = term.lock();
+                let hits = &t.search.as_ref().unwrap().preview;
+                assert_eq!(hits.len(),1);
+                assert_eq!((hits[0].start,hits[0].end),((0,1),(0,2)));
+            }
+        });
+        assert_eq!(term.lock().search_status().unwrap().count,1);
+        term.lock().feed(b"\r\naa");
+        assert_eq!(term.lock().search_status().unwrap().count,1);
+    }
+}
+
+#[test]
+fn round1_history_publication_transfers_packed_matches() {
+    let mut t = Terminal::new(Size::new(80,24),crate::Options {scrollback:3000,..Default::default()},Arc::new(|_| {}));
+    t.feed(&vec![b'a';192000]);
+    let term = FairMutex::new(t);
+    UNDER_LOCK.set(0);
+    run(&term,"a",SearchOptions {regex:true,..Default::default()},&AtomicBool::new(false),|_| {});
+    assert_eq!(term.lock().search_status().unwrap().count,192000);
+    assert_eq!(UNDER_LOCK.get(),0);
+}

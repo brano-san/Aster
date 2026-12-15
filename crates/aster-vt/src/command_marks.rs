@@ -94,12 +94,14 @@ impl Command {
 pub(crate) struct Marks {
     #[cfg(test)]
     pub(crate) command_visits: usize,
+    #[cfg(test)]
+    pub(crate) anchor_visits: usize,
     command_bytes: usize,
     pub(crate) prompt_serial: u64,
     base: i64,
     pub(crate) record_commands: bool,
     matches: BTreeMap<u64, Position>,
-    match_rows: Option<(i64,i64)>,
+    match_rows: BTreeSet<(i64,u64)>,
     pem: BTreeMap<i64, bool>,
     prompts: BTreeSet<Position>,
     navigation: Option<Position>,
@@ -114,6 +116,7 @@ pub(crate) struct Marks {
     commands: BTreeMap<u64, Command>,
     commands_by_start: BTreeSet<(Position, u64)>,
     commands_by_end: BTreeSet<(i64, u64)>,
+    commands_by_input: BTreeSet<(i64, u64)>,
     failures: BTreeSet<(Position, u64)>,
     last_id: u64,
     alt_saved_cursor: Option<Cursor<Cell>>,
@@ -123,24 +126,28 @@ pub(crate) struct Marks {
 impl Marks {
     pub(crate) fn anchor_match(&mut self, id: u64, row: i32) {
         let row = self.base + i64::from(row);
-        self.matches.insert(id, Position { row, column: 0 });
-        let (min,max) = self.match_rows.get_or_insert((row,row));
-        *min = (*min).min(row);
-        *max = (*max).max(row);
+        self.set_match(id,Position { row, column: 0 });
     }
 
-    fn remap_matches(&mut self, mut position: impl FnMut(Position) -> Option<Position>) {
-        self.match_rows = None;
-        self.matches.retain(|_, p| {
-            let Some(next) = position(*p) else { return false };
-            *p = next;
-            let (min,max) = self.match_rows.get_or_insert((p.row,p.row));
-            *min = (*min).min(p.row);
-            *max = (*max).max(p.row);
-            true
-        });
+    fn set_match(&mut self, id: u64, p: Position) {
+        if let Some(old) = self.matches.insert(id,p) { self.match_rows.remove(&(old.row,id)); }
+        self.match_rows.insert((p.row,id));
     }
-    pub(crate) fn remove_match(&mut self, id: u64) { self.matches.remove(&id); }
+
+    fn remap_matches(&mut self, rows: Range<i64>, mut position: impl FnMut(Position) -> Option<Position>) {
+        let ids: Vec<_> = self.match_rows.range((rows.start,0)..(rows.end,0)).map(|&(_,id)| id).collect();
+        #[cfg(test)]
+        { self.anchor_visits += ids.len(); }
+        for id in ids {
+            if let Some(next) = position(self.matches[&id]) { self.set_match(id,next); }
+            else { self.remove_match(id); }
+        }
+    }
+
+    pub(crate) fn remove_match(&mut self, id: u64) {
+        if let Some(old) = self.matches.remove(&id) { self.match_rows.remove(&(old.row,id)); }
+    }
+
     pub(crate) fn match_row(&self, id: u64) -> Option<i32> { i32::try_from(self.matches.get(&id)?.row - self.base).ok() }
     pub(crate) fn new_session(&mut self) -> Self {
         let mut previous = std::mem::take(self);
@@ -248,6 +255,7 @@ impl Marks {
         self.command_bytes += command.bytes();
         self.commands_by_start.insert((command.range.start,id));
         self.commands_by_end.insert((command.range.end.row,id));
+        if let Some(p) = command.input { self.commands_by_input.insert((p.row,id)); }
         if command.status.is_some_and(|code| code != 0) { self.failures.insert((command.range.start,id)); }
         self.commands.insert(id,command);
     }
@@ -257,6 +265,7 @@ impl Marks {
         self.command_bytes -= command.bytes();
         self.commands_by_start.remove(&(command.range.start,id));
         self.commands_by_end.remove(&(command.range.end.row,id));
+        if let Some(p) = command.input { self.commands_by_input.remove(&(p.row,id)); }
         self.failures.remove(&(command.range.start,id));
         Some(command)
     }
@@ -268,19 +277,21 @@ impl Marks {
         }
     }
 
-    fn remap(&mut self, first: i64, mut position: impl FnMut(Position) -> Option<Position>) {
-        if self.pem.last_key_value().is_some_and(|(&row, _)| row >= first) {
-            for (row,state) in self.pem.split_off(&first) {
-                if let Some(p) = position(Position { row, column: 0 }).filter(|p| p.column == 0 && p.row <= self.base) {
-                    self.pem.insert(p.row,state);
-                }
+    fn remap(&mut self, rows: Range<i64>, mut position: impl FnMut(Position) -> Option<Position>) {
+        if rows.is_empty() { return; }
+        let first = Position { row: rows.start, column: 0 };
+        let last = Position { row: rows.end, column: 0 };
+        let pem: Vec<_> = self.pem.range(rows.clone()).map(|(&row,&state)| (row,state)).collect();
+        for &(row,_) in &pem { self.pem.remove(&row); }
+        for (row,state) in pem {
+            if let Some(p) = position(Position { row, column: 0 }).filter(|p| p.column == 0 && p.row <= self.base) {
+                self.pem.insert(p.row,state);
             }
         }
-        if self.prompts.last().is_some_and(|p| p.row >= first) {
-            let prompts = self.prompts.split_off(&Position { row: first, column: 0 });
-            self.prompts.extend(prompts.into_iter().filter_map(&mut position));
-        }
-        if self.match_rows.is_some_and(|(_,max)| max >= first) { self.remap_matches(&mut position); }
+        let prompts: Vec<_> = self.prompts.range(first..last).copied().collect();
+        for p in &prompts { self.prompts.remove(p); }
+        self.prompts.extend(prompts.into_iter().filter_map(&mut position));
+        self.remap_matches(rows.clone(),&mut position);
         self.navigation = self.navigation.and_then(&mut position);
         self.input = self.input.and_then(&mut position);
         self.redraw_prompt = self.redraw_prompt.and_then(&mut position);
@@ -292,8 +303,12 @@ impl Marks {
             running.input = running.input.and_then(&mut position);
             running.output = running.output.and_then(&mut position);
         }
-        if self.commands_by_end.last().is_none_or(|&(row,_)| row < first) { return; }
-        let affected: Vec<_> = self.commands_by_end.range((first,0)..).map(|&(_,id)| id).collect();
+        let range = (rows.start,0)..(rows.end,0);
+        let mut affected: Vec<_> = self.commands_by_end.range(range.clone()).map(|&(_,id)| id)
+            .chain(self.commands_by_start.range((first,0)..(last,0)).map(|&(_,id)| id))
+            .chain(self.commands_by_input.range(range).map(|&(_,id)| id)).collect();
+        affected.sort_unstable();
+        affected.dedup();
         #[cfg(test)]
         { self.command_visits += affected.len(); }
         for id in affected {
@@ -311,8 +326,9 @@ impl Marks {
         let oldest = self.base - history as i64;
         if history == 0 { self.pem.clear(); }
         while self.pem.first_key_value().is_some_and(|(&row, _)| row < oldest) { self.pem.pop_first(); }
-        if self.match_rows.is_some_and(|(min,_)| min < oldest) {
-            self.remap_matches(|p| (p.row >= oldest).then_some(p));
+        while let Some(&(row,id)) = self.match_rows.first() {
+            if row >= oldest { break; }
+            self.remove_match(id);
         }
         while self.prompts.first().is_some_and(|p| p.row < oldest) {
             self.prompts.pop_first();
@@ -335,7 +351,7 @@ impl Marks {
             let fixed = self.base + i64::from(region.end);
             self.base -= i64::from(delta);
             if region.end < rows {
-                self.remap(fixed, |mut p| {
+                self.remap(fixed..i64::MAX, |mut p| {
                     if p.row >= fixed {
                         p.row -= i64::from(delta);
                     }
@@ -346,7 +362,7 @@ impl Marks {
         } else if delta != 0 {
             let from = self.base + i64::from(region.start);
             let to = self.base + i64::from(region.end);
-            self.remap(from, |mut p| {
+            self.remap(from..to, |mut p| {
                 if (from..to).contains(&p.row) {
                     p.row += i64::from(delta);
                     if !(from..to).contains(&p.row) { return None; }
@@ -392,7 +408,7 @@ impl Marks {
             self.base += i64::from(previous - term.grid().cursor.point.line.0);
             let bottom = self.base + size.rows as i64;
             let oldest = self.base - term.history_size() as i64;
-            self.remap(bottom, |p| (oldest..bottom).contains(&p.row).then_some(p));
+            self.remap(bottom..i64::MAX, |p| (oldest..bottom).contains(&p.row).then_some(p));
             while self.pem.last_key_value().is_some_and(|(&row,_)| row > self.base) { self.pem.pop_last(); }
             self.retain_history(term.history_size(),size.rows);
             return;
@@ -465,7 +481,7 @@ impl Marks {
                 }
             }
         }
-        self.remap(i64::MIN, |p| anchors.get(&p).copied());
+        self.remap(i64::MIN..i64::MAX, |p| anchors.get(&p).copied());
         self.limit_commands(term.history_size(), term.screen_lines());
         if let Some((start, end)) = selection.and_then(|[start, end]| {
             let start = *anchors.get(&start)?;

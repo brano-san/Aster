@@ -1,40 +1,47 @@
 use super::*;
 
+impl Terminal {
+    fn feed_at_tick(&mut self, bytes: &[u8]) {
+        let now = self.rewind.checked.map_or_else(Instant::now,|(time,_)| time);
+        self.feed_timed(bytes,false,|| now);
+    }
+}
+
 #[test]
 fn snapshots_detect_grid_changes_throttle_evict_and_clear_on_screen_exit() {
     let mut t = Terminal::new(Size::new(200, 60), Options::default(), Arc::new(|_| {}));
-    t.feed(b"normal\x1b[?1049h\x1b[31mfirst");
+    t.feed_at_tick(b"normal\x1b[?1049h\x1b[31mfirst");
     let start = t.rewind_oldest().unwrap();
-    t.feed(b" second");
+    t.feed_at_tick(b" second");
     t.sample_rewind(start + INTERVAL / 2);
     assert_eq!(t.rewind.frames.len(), 1);
     t.sample_rewind(start + INTERVAL);
     let (_, copy) = t.rewind_frame(None, 0).unwrap();
     assert!(copy.screen_text().contains("first second"));
     assert_eq!(copy.term.grid()[Point::new(Line(0), Column(6))].fg, Color::Named(NamedColor::Red));
-    t.feed(b"\x1b[31m");
+    t.feed_at_tick(b"\x1b[31m");
     t.sample_rewind(start + INTERVAL * 2);
     assert_eq!(t.rewind.frames.len(), 2);
     for i in 3..70 {
-        t.feed(format!("\r{i}").as_bytes());
+        t.feed_at_tick(format!("\r{i}").as_bytes());
         t.sample_rewind(start + INTERVAL * i);
     }
     assert!(t.rewind.bytes <= CAP);
     assert!((1..50).contains(&t.rewind.frames.len()));
     assert!(t.rewind_oldest().unwrap() > start);
-    t.feed(b"\x1b[?1049l\x1b[?1049h");
+    t.feed_at_tick(b"\x1b[?1049l\x1b[?1049h");
     assert_eq!(t.rewind.frames.len(), 1);
-    t.feed(b"\x1b[?1049l");
+    t.feed_at_tick(b"\x1b[?1049l");
     assert!(t.rewind_frame(None, 0).is_none());
 }
 
 #[test]
 fn a_small_screen_keeps_at_most_fifty_distinct_frames() {
     let mut t = Terminal::new(Size::new(8, 2), Default::default(), Arc::new(|_| {}));
-    t.feed(b"\x1b[?1049h");
+    t.feed_at_tick(b"\x1b[?1049h");
     let start = t.rewind_oldest().unwrap();
     for i in 1..60 {
-        t.feed(format!("\r{i}").as_bytes());
+        t.feed_at_tick(format!("\r{i}").as_bytes());
         t.sample_rewind(start + INTERVAL * i);
     }
     assert_eq!(t.rewind.frames.len(), 50);
@@ -43,18 +50,18 @@ fn a_small_screen_keeps_at_most_fifty_distinct_frames() {
 #[test]
 fn cursor_only_frames_share_pixels_and_preserve_distinct_cursor_positions() {
     let mut t = Terminal::new(Size::new(160,50), Options::default(), Arc::new(|_| {}));
-    t.feed("\x1b[?1049he\u{301}".as_bytes());
+    t.feed_at_tick("\x1b[?1049he\u{301}".as_bytes());
     let start = t.rewind_oldest().unwrap();
     let first = t.rewind.bytes;
     for col in 3..=51 {
-        t.feed(format!("\x1b[{col}G").as_bytes());
+        t.feed_at_tick(format!("\x1b[{col}G").as_bytes());
         t.sample_rewind(start + INTERVAL * (col-2));
     }
     assert_eq!(t.rewind.frames.len(),50);
     assert_eq!(t.rewind.bytes, first + 49 * size_of::<(Instant, Image)>());
     assert!(t.rewind.bytes < first * 2);
     assert_eq!(t.rewind_frame(None,-1).unwrap().1.cursor().col,49);
-    t.feed(b"Z");
+    t.feed_at_tick(b"Z");
     t.sample_rewind(start + INTERVAL * 50);
     assert_eq!(t.rewind.frames.len(),50);
     assert!(t.rewind_frame(None,0).unwrap().1.screen_text().contains('Z'));
@@ -65,24 +72,38 @@ fn cursor_only_frames_share_pixels_and_preserve_distinct_cursor_positions() {
 #[test]
 fn palette_combining_private_and_resize_preserve_rewind_isolation() {
     let mut t = Terminal::new(Size::new(8,3), Default::default(), Arc::new(|_| {}));
-    t.feed("\x1b[?1049he\u{301}".as_bytes());
+    t.feed_at_tick("\x1b[?1049he\u{301}".as_bytes());
     let start = t.rewind_oldest().unwrap();
-    t.feed(b"\x1b]4;1;#123456\x07");
+    t.feed_at_tick(b"\x1b]4;1;#123456\x07");
     t.sample_rewind(start + INTERVAL);
     assert_eq!(t.rewind.frames.len(),2);
     assert!(Arc::ptr_eq(&t.rewind.frames[0].1.grid,&t.rewind.frames[1].1.grid));
     assert_ne!(t.rewind.frames[0].1.colors,t.rewind.frames[1].1.colors);
-    t.feed("\re\u{300}".as_bytes());
+    t.feed_at_tick("\re\u{300}".as_bytes());
     t.sample_rewind(start + INTERVAL * 2);
     assert_eq!(t.rewind.frames.len(),3);
     assert!(!Arc::ptr_eq(&t.rewind.frames[1].1.grid,&t.rewind.frames[2].1.grid));
-    t.feed(b"\x1b[2G");
+    t.feed_at_tick(b"\x1b[2G");
     t.term.grid_mut()[Point::new(Line(0),Column(0))].flags.insert(crate::protected_output::PRIVATE);
     t.sample_rewind(start + INTERVAL * 3);
     assert_eq!(t.rewind.frames.len(),3);
     t.term.grid_mut()[Point::new(Line(0),Column(0))].flags.remove(crate::protected_output::PRIVATE);
     t.resize(Size::new(10,4));
-    t.feed(b"z");
+    t.feed_at_tick(b"z");
     t.sample_rewind(start + INTERVAL * 4);
     assert_eq!(t.rewind.frames.back().unwrap().1.size,Size::new(10,4));
+}
+
+#[test]
+fn rewind_uses_the_same_clock_before_and_after_the_interval_boundary() {
+    let mut t = Terminal::new(Size::new(8,3),Default::default(),Arc::new(|_| {}));
+    let start = Instant::now();
+    t.feed_timed(b"\x1b[?1049ha",false,|| start);
+    t.feed_timed(b"b",false,|| start+Duration::from_millis(249));
+    assert_eq!(t.rewind.frames.len(),1);
+    t.sample_rewind(start+Duration::from_millis(250));
+    assert_eq!(t.rewind.frames.len(),2);
+    t.feed_timed(b"c",false,|| start+Duration::from_millis(500));
+    assert_eq!(t.rewind.frames.len(),3);
+    assert_eq!(t.rewind_frame(None,0).unwrap().1.screen_text().trim(),"abc");
 }

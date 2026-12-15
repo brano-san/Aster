@@ -437,3 +437,135 @@ fn owned_frame_editing_and_composing_distinct_frames_reuses_the_destination_canv
     assert_eq!(img.key,key);
     assert_eq!(img.bitmap.rgba, [4,5,6,255,7,8,9,255]);
 }
+
+#[test]
+fn round1_placement_credits_fifo_eviction_before_testing_capacity() {
+    let mut t = terminal();
+    for i in 1..=MAX_SOURCES+1 {
+        t.feed(format!("\x1b_Ga=T,f=24,s=1,v=1,i={i},C=1;AQID\x1b\\").as_bytes());
+    }
+    assert_eq!(t.graphics.sources.front().unwrap().id,2);
+    assert_eq!(t.graphics.sources.back().unwrap().id,1025);
+    assert_eq!(t.graphics.screens[0].placements.len(),MAX_PLACEMENTS);
+    assert_eq!(t.graphics.sources.len(),MAX_SOURCES);
+    assert!(t.image_memory() <= t.graphics.cap);
+}
+
+#[test]
+fn round1_placement_rejection_keeps_the_target_and_cursor() {
+    for mode in ["","U=1,c=1,r=1,"] {
+        let mut t = terminal();
+        t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=7,p=1,C=1;AQID\x1b\\");
+        let key = t.visible_images().next().unwrap().key;
+        let cursor = t.cursor();
+        t.graphics.cap = t.image_memory();
+        let f = fields(format!("a=p,i=7,p=2,{mode}C=1").as_bytes(),',').unwrap();
+        assert!(t.apply_apc(&f,Err(""),t.term.grid().cursor.point,false,1).is_err());
+        assert_eq!(t.image_memory(),t.graphics.cap);
+        assert_eq!(t.graphics.screens[0].placements.len(),1);
+        assert_eq!(t.graphics.screens[0].placements[0].placement,1);
+        let img = t.visible_images().next().unwrap();
+        assert_eq!(img.key,key);
+        assert_eq!(img.bitmap.rgba,[1,2,3,255]);
+        assert_eq!(t.cursor(),cursor);
+    }
+}
+
+#[test]
+fn round1_scope_invalidated_by_deferred_image_scroll() {
+    let mut t = Terminal::new(Size::new(8,2),Options {scrollback:0,..Default::default()},Arc::new(|_| {}));
+    t.set_cell_pixels(8,16);
+    t.feed(b"hit\r\n");
+    let shared = crate::FairMutex::new(t);
+    Terminal::feed_shared_with(&shared,b"\x1bPq~\x1b\\",|_,_| {},|job| {
+        crate::search_index::run(&shared,"hit",Default::default(),&AtomicBool::new(false),|_| {});
+        assert_eq!(shared.lock().search_status().unwrap().count,1);
+        Some(job.decode(&AtomicBool::new(false)))
+    });
+    let mut t = shared.lock();
+    assert_eq!(t.search_status().unwrap().count,0);
+    assert!(!t.search_step(true));
+    assert!(t.search.as_ref().unwrap().visible(0,2,8).is_empty());
+}
+
+#[test]
+fn round1_session_stops_old_output_after_decoder_switch() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let output = events.clone();
+    let shared = crate::FairMutex::new(Terminal::new(Size::new(12,4),Default::default(),Arc::new(move |event| {
+        if let VtEvent::Write(bytes) = event { output.lock().unwrap().push(bytes); }
+    })));
+    let input = b"\x1b_Ga=q,f=24,s=1,v=1,i=5;AQID\x1b\\old\x1b_Ga=q,f=24,s=1,v=1,i=6;AQID\x1b\\";
+    let mut calls = 0;
+    Terminal::feed_shared_with(&shared,input,|_,_| {},|job| {
+        calls += 1;
+        if calls == 1 {
+            let mut t = shared.lock();
+            let sink = t.listener.sink.clone();
+            *t = t.next_session(Default::default(),sink,None);
+        }
+        Some(job.decode(&AtomicBool::new(false)))
+    });
+    assert_eq!(calls,1);
+    assert!(!shared.lock().screen_text().contains("old"));
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn round1_session_keeps_command_start_separate_from_following_output() {
+    for end in ["\x07","\x1b\\"] {
+        for tail in ["","prompt"] {
+            let data = format!("\x1b]133;C{end}{tail}");
+            for cut in 0..=data.len() {
+                let seq = Arc::new(Mutex::new(None));
+                let started = seq.clone();
+                let mut t = Terminal::new(Size::new(12,4),Default::default(),Arc::new(move |event| {
+                    if let VtEvent::CommandStarted { output_seq } = event { *started.lock().unwrap() = Some(output_seq); }
+                }));
+                t.feed(b"\x1b]133;B\x07cmd\r\n");
+                let shared = crate::FairMutex::new(t);
+                for input in [&data.as_bytes()[..cut],&data.as_bytes()[cut..]] {
+                    Terminal::feed_shared(&shared,input,|_,_| {});
+                }
+                let start = seq.lock().unwrap().unwrap();
+                assert_eq!(shared.lock().output_seq() > start,!tail.is_empty(),"{data:?} at {cut}");
+            }
+        }
+    }
+}
+
+#[test]
+fn round1_animation_hidden_source_shares_one_grid_pass_and_shows_current_frame() {
+    use std::time::{Duration,Instant};
+    let mut t = Terminal::new(Size::new(120,40),Options {scrollback:40,..Default::default()},Arc::new(|_| {}));
+    t.set_cell_pixels(8,16);
+    for id in [42,43] {
+        t.feed(format!("\x1b_Ga=T,U=1,f=24,s=1,v=1,i={id},c=1,r=1;AQID\x1b\\\x1b_Ga=f,f=24,s=1,v=1,i={id},z=30;BwgJ\x1b\\\x1b_Ga=a,i={id},r=1,z=30,s=3\x1b\\").as_bytes());
+    }
+    t.feed(b"\x1b[38;2;0;0;42m");
+    t.feed("\u{10eeee}\u{305}\u{305}".repeat(4800).as_bytes());
+    let now = Instant::now();
+    for frame in 0..2 {
+        VISITED_TILES.set(0);
+        t.animate_images(now+Duration::from_millis(frame*30));
+        let images = t.visible_images().collect::<Vec<_>>();
+        assert_eq!(images.len(),4800);
+        for (i,image) in images.iter().enumerate() {
+            assert_eq!((image.row,image.column),((i/120) as i32,i%120));
+            assert_eq!(image.bitmap.rgba[0],if frame == 0 { 1 } else { 7 });
+        }
+        assert_eq!(VISITED_TILES.get(),4800);
+    }
+    t.animate_images(now+Duration::from_secs(1));
+    t.feed(b"\x1b[?1049h");
+    assert_eq!(t.visible_images().count(),0);
+    t.feed(b"\x1b[?1049l");
+    t.animate_images(now+Duration::from_secs(2));
+    t.feed(&[b'\n';40]);
+    assert_eq!(t.visible_images().count(),0);
+    t.scroll(Scroll::Top);
+    assert_eq!(t.visible_images().count(),4800);
+    t.animate_images(now+Duration::from_secs(3));
+    t.configure_images(false,0);
+    assert_eq!(t.visible_images().count(),0);
+}

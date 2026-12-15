@@ -28,6 +28,12 @@ impl Version {
 #[cfg(test)]
 std::thread_local!(static COPIED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
+#[cfg(test)]
+std::thread_local!(static AFTER_ORIGIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) });
+
+#[cfg(test)]
+std::thread_local!(static UNDER_LOCK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 struct Scanner<'a> {
     terminal: &'a FairMutex<Terminal>,
     cancelled: &'a AtomicBool,
@@ -41,20 +47,23 @@ struct Scanner<'a> {
 impl Scanner<'_> {
     fn stopped(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
 
-    fn scan_lines(&self, range: std::ops::RangeInclusive<i64>, query: &str, options: SearchOptions, matcher: &LineMatcher) -> Option<i64> {
+    fn scan_lines(&mut self, query: &str, options: SearchOptions, matcher: &LineMatcher, live: bool) -> Option<(i64,i64)> {
         let cols = self.version.1.cols;
         let chunk = (8192 / cols).clamp(1, 128);
-        let end = *range.end();
-        let (seq, previous) = {
+        let (seq,first,previous) = {
             let mut term = self.terminal.lock();
             if self.stopped() || Version::of(&term) != self.version { return None; }
-            (term.output_seq(), term.search_candidates.take())
+            self.indexed_top = term.search.as_ref()?.scrolled;
+            (term.output_seq(),self.indexed_top - term.history() as i64,term.search_candidates.take())
         };
-        let candidates = previous.filter(|c| c.options == options && query.starts_with(&c.query));
+        #[cfg(test)]
+        if let Some(hook) = AFTER_ORIGIN.take() { hook(); }
+        let end = self.indexed_top + self.version.1.rows as i64 - 1;
+        let candidates = previous.filter(|c| !live && self.indexed_top == 0 && c.options == options && query.starts_with(&c.query));
         let refined = candidates.is_some();
         let mut lines: Box<dyn Iterator<Item = i64>> = match candidates {
             Some(c) => Box::new(c.rows.into_iter()),
-            _ => Box::new(range),
+            _ => Box::new(first..=end),
         };
         let mut history = crate::search_history::History::default();
         let mut screen = Vec::new();
@@ -73,10 +82,16 @@ impl Scanner<'_> {
             bytes.clear();
             {
                 let term = self.terminal.lock();
-                if self.stopped() || Version::of(&term) != self.version || term.output_seq() != seq { return None; }
+                if self.stopped() || Version::of(&term) != self.version || (!live && term.output_seq() != seq) { return None; }
+                let top = term.search.as_ref()?.scrolled;
+                let oldest = top - term.history() as i64;
+                let lost = batch.partition_point(|&line| line < oldest);
+                if lost != 0 {
+                    tail = Default::default();
+                    batch.drain(..lost);
+                }
                 for (i,&line) in batch.iter().enumerate() {
-                    if line < -(term.history() as i64) { return None; }
-                    let row = &term.term.grid()[Line(line as i32)];
+                    let row = &term.term.grid()[Line((line-top) as i32)];
                     wraps[i] = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
                     if wraps[i] && (overlap.is_none() || refined) {
                         resume = batch[0];
@@ -97,11 +112,11 @@ impl Scanner<'_> {
                 let mut found = false;
                 let mut add = |span: Span| {
                     found = true;
-                    if span.end.0 < 0 { history.push(span,cols); } else { screen.push(span); }
+                    if span.end.0 < self.indexed_top { history.push(span,cols); } else { screen.push(span); }
                 };
                 if wraps[i] || tail.start.is_some() {
                     wrapped = true;
-                    tail.row(line,text,wraps[i],overlap.unwrap(),matcher,add);
+                    tail.row(line,text,wraps[i] && line < end,overlap.unwrap(),matcher,add);
                 } else {
                     matcher(text,&mut |m| {
                         if !m.is_empty() && m.end <= cols {
@@ -109,7 +124,7 @@ impl Scanner<'_> {
                         }
                     });
                 }
-                if found && !wrapped && !options.regex && !options.whole_word { rows.push(line); }
+                if found && !wrapped && !options.regex && !options.whole_word { rows.push(line-self.indexed_top); }
             }
         }
         if resume <= end && tail.start.is_some() {
@@ -117,16 +132,19 @@ impl Scanner<'_> {
             screen.retain(|span| span.end.0 < resume);
         }
         let mut term = self.terminal.lock();
-        if self.stopped() || Version::of(&term) != self.version || term.output_seq() != seq { return None; }
+        if self.stopped() || Version::of(&term) != self.version || (!live && term.output_seq() != seq) { return None; }
         if refined && resume <= end { return None; }
+        let changed = term.output_seq() != seq || term.search.as_ref()?.scrolled != self.indexed_top;
+        if changed && !live { return None; }
         let search = term.search.as_mut().filter(|s| s.building)?;
+        search.dirty |= changed;
         search.history = history;
         search.screen = screen;
         search.preview.retain(|span| span.end.0 >= resume);
-        if resume > end && !wrapped && !options.regex && !options.whole_word {
+        if !changed && resume > end && !wrapped && !options.regex && !options.whole_word {
             term.search_candidates = Some(Candidates { query: query.to_owned(), options, rows });
         }
-        Some(resume)
+        Some((resume,end))
     }
 
     fn scan(&mut self, start: i64, end: i64, preview: bool, update: &mut impl FnMut(Update)) -> bool {
@@ -170,23 +188,39 @@ impl Scanner<'_> {
             let copy = scratch.as_mut().unwrap();
             for (i, row) in pending.drain(..).enumerate() { copy.grid_mut()[Line(i as i32)] = row; }
             pending = tail;
-            let from = Point::new(Line(0), Column(0));
-            let to = Point::new(Line(complete as i32 - 1), Column(cols - 1));
+            let mut from = Point::new(Line(0), Column(0));
+            let mut to = Point::new(Line(complete as i32 - 1), Column(cols - 1));
+            if let Some((a,b)) = self.scope {
+                let local = |p: Point| Point::new(Line((i64::from(p.line.0)-base) as i32),p.column);
+                from = from.max(local(a));
+                to = to.min(local(b));
+            }
             let mut spans = Vec::new();
-            for found in RegexIter::new(from, to, Direction::Right, copy, &mut self.regex) {
+            let mut packed = crate::search_history::History::default();
+            let matches = (from <= to).then(|| RegexIter::new(from,to,Direction::Right,copy,&mut self.regex));
+            for found in matches.into_iter().flatten() {
                 if self.cancelled.load(Ordering::Relaxed) { return false; }
                 let absolute = |p: &Point| (base + i64::from(p.line.0), p.column.0);
                 let span = Span { start: absolute(found.start()), end: absolute(found.end()) };
-                if self.scope.is_none_or(|(a, b)| span.start >= (i64::from(a.line.0), a.column.0) && span.end <= (i64::from(b.line.0), b.column.0)) { spans.push(span); }
+                if *found.start() < from || *found.end() > to { continue; }
+                if !preview && span.end.0 < self.indexed_top { packed.push(span,cols); }
+                else { spans.push(span); }
             }
             base += complete as i64;
             {
                 let mut terminal = self.terminal.lock();
                 if self.stopped() || Version::of(&terminal) != self.version { return false; }
+                #[cfg(test)]
+                let before = crate::search_history::PUSHES.get();
                 let history = terminal.history() as i64;
                 let Some(search) = terminal.search.as_mut().filter(|s| s.building) else { return false };
-                spans.retain(|span| span.start.0 >= search.scrolled - history);
-                search.add_chunk(spans, base - 1, preview, self.indexed_top,cols);
+                let oldest = search.scrolled-history;
+                packed.trim((oldest,0),(i64::MAX,usize::MAX));
+                let expired = spans.partition_point(|span| span.start.0 < oldest);
+                spans.drain(..expired);
+                search.add_chunk(packed,spans,base-1,preview);
+                #[cfg(test)]
+                UNDER_LOCK.set(UNDER_LOCK.get()+crate::search_history::PUSHES.get()-before);
                 terminal.bump();
             }
             if !preview && last_update.elapsed() >= Duration::from_millis(32) {
@@ -232,13 +266,14 @@ pub fn run_with_lines(terminal: &FairMutex<Terminal>, query: &str, options: Sear
             if Version::of(&term) == scan.version { term.search_step(true); }
         }
         update(Update::Visible);
-        let end = {
+        let fast = matcher.filter(|_| command.is_none()).and_then(|m| {
+            scan.scan_lines(query,options,m,false).or_else(|| scan.scan_lines(query,options,m,true))
+        });
+        let (resume,end) = fast.unwrap_or_else(|| {
             let term = terminal.lock();
             scan.indexed_top = term.search.as_ref().map_or(0, |search| search.scrolled);
-            if command.is_none() { scan.indexed_top + bottom } else { to }
-        };
-        let resume = matcher.filter(|_| command.is_none() && scan.indexed_top == 0)
-            .and_then(|m| scan.scan_lines(from..=end, query, options, m)).unwrap_or(from);
+            if command.is_none() { (scan.indexed_top - term.history() as i64,scan.indexed_top + bottom) } else { (from,to) }
+        });
         if resume > end || scan.scan(resume, end, false, &mut update) {
             let mut term = terminal.lock();
             if cancelled.load(Ordering::Acquire) { return; }

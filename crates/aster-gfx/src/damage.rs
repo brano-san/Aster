@@ -30,17 +30,24 @@ pub struct Frames {
 }
 
 impl Frames {
+    fn same_chrome(&self, list: &DrawList) -> bool {
+        let (mut old,mut new) = (0,0);
+        for (prev,next) in self.terminals.iter().zip(&list.terminals) {
+            if self.previous[old..prev.start] != list.instances[new..next.start] { return false; }
+            old = prev.end;
+            new = next.end;
+        }
+        self.previous[old..] == list.instances[new..]
+    }
+
     pub fn changes(&mut self, list: &DrawList, size: (u32,u32)) -> Vec<Bounds> {
-        let partial = !list.full_damage && self.clear == Some(list.clear) && self.terminals.len() == list.terminals.len() && !list.terminals.is_empty();
-        let mut patch = partial && self.terminals == list.terminals && self.previous.len() == list.instances.len();
+        let partial = !list.full_damage && self.clear == Some(list.clear) && self.terminals.len() == list.terminals.len() && !list.terminals.is_empty() && self.same_chrome(list);
+        let patch = partial && self.terminals == list.terminals && self.previous.len() == list.instances.len();
         #[cfg(test)]
         { self.copied = 0; }
         let mut rects: Vec<Bounds> = Vec::new();
         if partial {
-            let (mut old,mut new) = (0,0);
-            let mut chrome_changed = false;
             for (prev,next) in self.terminals.iter().zip(&list.terminals) {
-                if self.previous[old..prev.start] != list.instances[new..next.start] { chrome_changed = true; break; }
                 let a = &self.previous[prev.clone()];
                 let b = &list.instances[next.clone()];
                 let head = a.iter().zip(b).take_while(|(a,b)| a == b).count();
@@ -65,11 +72,8 @@ impl Frames {
                     #[cfg(test)]
                     { self.copied += b.len(); }
                 }
-                old = prev.end;
-                new = next.end;
             }
-            if chrome_changed || self.previous[old..] != list.instances[new..] { rects.clear(); patch = false; }
-            else if rects.len() > 8 { rects = rects.into_iter().reduce(Bounds::union).into_iter().collect(); }
+            if rects.len() > 8 { rects = rects.into_iter().reduce(Bounds::union).into_iter().collect(); }
         }
         if !patch {
             #[cfg(test)]

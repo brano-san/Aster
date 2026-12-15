@@ -77,6 +77,9 @@ fn next_generation() -> u64 {
 std::thread_local!(static SCAN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 #[cfg(test)]
 std::thread_local!(static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+#[cfg(test)]
+std::thread_local!(static ROW_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 pub struct Search {
     pub(crate) command: Option<u64>,
     scope: Option<Span>,
@@ -89,6 +92,8 @@ pub struct Search {
     pub(crate) screen: Vec<Span>,
     indexed_top: Option<i64>,
     literal_overlap: Option<usize>,
+    repeated: bool,
+    wrapped_until: Option<i64>,
     overview_rows: Option<Vec<usize>>,
     current: Option<Span>,
     pub(crate) dirty: bool,
@@ -112,12 +117,13 @@ pub(crate) fn push_row_text<T>(term: &Term<T>, line: i32, out: &mut String) {
 
 impl Search {
     pub fn new(regex: RegexSearch) -> Self {
-        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: next_generation(), scrolled: 0, history: History::default(), screen: Vec::new(), indexed_top: None, literal_overlap: None, overview_rows: None, current: None, dirty: true }
+        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: next_generation(), scrolled: 0, history: History::default(), screen: Vec::new(), indexed_top: None, literal_overlap: None, repeated: false, wrapped_until: None, overview_rows: None, current: None, dirty: true }
     }
 
     pub(crate) fn for_query(regex: RegexSearch, query: &str, options: SearchOptions) -> Self {
         let mut search = Self::new(regex);
         search.literal_overlap = crate::search_literal::overlap(query,options);
+        search.repeated = search.literal_overlap.is_some() && query.as_bytes().windows(2).all(|p| p[0] == p[1]);
         search
     }
 
@@ -129,6 +135,7 @@ impl Search {
         self.preview.clear();
         self.screen.clear();
         self.indexed_top = None;
+        self.wrapped_until = None;
         self.current = None;
         self.dirty = true;
     }
@@ -151,13 +158,11 @@ impl Search {
         }
     }
 
-    fn literal_start<T>(&self, term: &Term<T>, first: i32, oldest: i64) -> Option<Point> {
+    fn literal_start<T>(&self, term: &Term<T>, first: i32) -> Option<Point> {
         let overlap = self.literal_overlap?;
         if self.command.is_some() || self.indexed_top.is_none() { return None; }
         if first <= term.topmost_line().0 || !term.grid()[Line(first-1)][term.last_column()].flags.contains(Flags::WRAPLINE) { return None; }
         let history = Group::History(&self.history);
-        let dropped = history.partition_point(|s| s.start.0 < oldest);
-        if dropped > 0 && history.get(dropped-1)?.end.0 >= oldest { return None; }
         let last = history.len().checked_sub(1).and_then(|i| history.get(i)).map(|span| span.end);
         let mut start = Point::new(Line(first),Column(0));
         for _ in 0..overlap {
@@ -199,6 +204,33 @@ impl Search {
         }
     }
 
+    fn repair_prefix<T>(&mut self, term: &Term<T>, oldest: i64, edge: i64) -> Option<Point> {
+        if self.command.is_some() || self.indexed_top.is_none() { return None; }
+        let group = Group::History(&self.history);
+        let dropped = group.partition_point(|s| s.start.0 < oldest);
+        if dropped == 0 || group.get(dropped-1)?.end.0 < oldest { return None; }
+        let mut end = self.wrapped_until.unwrap_or(oldest).clamp(oldest,edge);
+        while end < edge && term.grid()[Line(self.line_of(end))][term.last_column()].flags.contains(Flags::WRAPLINE) {
+            end += 1;
+        }
+        self.wrapped_until = Some(end);
+        if end == edge {
+            if self.repeated {
+                if let Some((line,col)) = self.history.align_run(oldest,edge,self.literal_overlap?+1) {
+                    return Some(Point::new(Line(self.line_of(line)),Column(col)));
+                }
+            }
+            self.history.clear();
+            return Some(Point::new(term.topmost_line(),Column(0)));
+        }
+        let mut suffix = std::mem::take(&mut self.history);
+        suffix.trim((end+1,0),(i64::MAX,usize::MAX));
+        self.scan(term,Point::new(term.topmost_line(),Column(0)),self.line_of(end));
+        suffix.prepend(std::mem::take(&mut self.history));
+        self.history = suffix;
+        None
+    }
+
     pub fn refresh<T>(&mut self, term: &Term<T>) {
         if self.building || !self.dirty {
             return;
@@ -217,7 +249,8 @@ impl Search {
             }
         };
         let mut first = self.line_of(from);
-        let start = self.literal_start(term,first,topmost).unwrap_or_else(|| {
+        let repaired = self.repair_prefix(term,topmost,from);
+        let start = repaired.or_else(|| self.literal_start(term,first)).unwrap_or_else(|| {
             while first > oldest_line && term.grid()[Line(first - 1)][term.last_column()].flags.contains(Flags::WRAPLINE) {
                 first -= 1;
             }
@@ -234,13 +267,12 @@ impl Search {
         }
     }
 
-    pub(crate) fn add_chunk(&mut self, spans: Vec<Span>, end: i64, preview: bool, indexed_top: i64, cols: usize) {
+    pub(crate) fn add_chunk(&mut self, history: History, spans: Vec<Span>, end: i64, preview: bool) {
         if preview {
-            self.preview.extend(spans);
+            if self.preview.is_empty() { self.preview = spans; } else { self.preview.extend(spans); }
         } else {
-            let at = spans.partition_point(|span| span.end.0 < indexed_top);
-            self.screen.extend_from_slice(&spans[at..]);
-            for &span in &spans[..at] { self.history.push(span,cols); }
+            self.history.append(history);
+            if self.screen.is_empty() { self.screen = spans; } else { self.screen.extend(spans); }
             self.preview.retain(|span| span.end.0 > end);
         }
     }
@@ -332,12 +364,39 @@ impl Search {
     fn collect_rows(&self, first: i64, total_lines: usize) -> Vec<usize> {
         let mut rows = Vec::with_capacity((self.history.len() + self.screen.len()).min(OVERVIEW_LIMIT));
         let mut next = 0;
-        for span in self.all() {
-            let start = (span.start.0 - first).max(0) as usize;
-            let end = (span.end.0 - first + 1).max(0) as usize;
-            rows.extend((start.max(next)..end.min(total_lines)).take(OVERVIEW_LIMIT - rows.len()));
-            if rows.len() == OVERVIEW_LIMIT { break; }
-            next = end.max(next);
+        for group in self.groups() {
+            let at = |i| {
+                #[cfg(test)]
+                ROW_PROBES.set(ROW_PROBES.get()+1);
+                group.get(i)
+            };
+            let mut step = 1;
+            let mut i = 0;
+            while let Some(span) = at(i) {
+                let start = (span.start.0-first).max(0) as usize;
+                let end = (span.end.0-first+1).max(0) as usize;
+                rows.extend((start.max(next)..end.min(total_lines)).take(OVERVIEW_LIMIT-rows.len()));
+                if rows.len() == OVERVIEW_LIMIT { return rows; }
+                next = end.max(next);
+                let covered = |j| at(j).is_some_and(|s| s.end.0 <= span.end.0);
+                let mut lo = i+1;
+                let mut hi = (i+step).min(group.len());
+                if !covered(hi) {
+                    if hi == lo || covered(hi-1) { i = hi; continue; }
+                } else {
+                    loop {
+                        lo = hi+1;
+                        hi = (hi+(hi-i)).min(group.len());
+                        if !covered(hi) { break; }
+                    }
+                }
+                while lo < hi {
+                    let mid = lo+(hi-lo)/2;
+                    if covered(mid) { lo = mid+1; } else { hi = mid; }
+                }
+                step = lo-i;
+                i = lo;
+            }
         }
         rows
     }

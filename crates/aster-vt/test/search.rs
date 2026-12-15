@@ -82,3 +82,47 @@ fn long_literal_tail_rescans_only_the_overlap_and_keeps_nonoverlapping_matches()
         assert_eq!(hits,reference.all().map(|s| (s.start,s.end)).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn round1_evicted_completed_wrap_rephases_literal_hits() {
+    let mut t = crate::Terminal::new(crate::Size::new(4,2),crate::Options {scrollback:3,..Default::default()},std::sync::Arc::new(|_| {}));
+    t.feed(b"aaaaaaaaaa\r\nb\r\nc");
+    t.set_search("aaa",Default::default()).unwrap();
+    t.feed(b"\r\nd");
+    assert_eq!(t.search_status().unwrap().count,2);
+    let s = t.search.as_ref().unwrap();
+    assert_eq!(s.all().map(|m| (m.start.0-s.scrolled,m.start.1)).collect::<Vec<_>>(),[(-3,0),(-3,3)]);
+}
+
+#[test]
+fn round1_evicted_dense_literal_bounds_refresh() {
+    let mut t = crate::Terminal::new(crate::Size::new(80,24),crate::Options {scrollback:25000,..Default::default()},std::sync::Arc::new(|_| {}));
+    t.feed(&vec![b'a';25024*80]);
+    t.set_search("aaa",Default::default()).unwrap();
+    for _ in 0..4 {
+        t.feed(&[b'a';80]);
+        assert_eq!(t.search_status().unwrap().count,25024*80/3);
+        let rows = SCAN_ROWS.with(|n| n.get());
+        assert!(rows <= 26,"{rows}");
+        let s = t.search.as_ref().unwrap();
+        for (i,span) in s.all().enumerate() {
+            assert_eq!(span.start,(s.scrolled-25000+(3*i/80) as i64,3*i%80));
+        }
+    }
+}
+
+#[test]
+fn round1_overview_skips_dense_rows_but_includes_wrapped_ends() {
+    let mut s = Search::new(compile("a",Default::default()).unwrap());
+    for line in -10000..0 {
+        for col in 0..40 { s.history.push(Span { start:(line,col),end:(line,col) },80); }
+    }
+    ROW_PROBES.set(0);
+    assert_eq!(s.collect_rows(-10000,10002),(0..10000).collect::<Vec<_>>());
+    assert!(ROW_PROBES.get() < 50000,"{}",ROW_PROBES.get());
+    s.history.trim((-3,0),(-2,39));
+    s.history.push(Span {start:(-2,41),end:(-1,2)},80);
+    s.screen.push(Span {start:(-1,4),end:(1,0)});
+    s.screen.push(Span {start:(3,4),end:(3,5)});
+    assert_eq!(s.collect_rows(-3,7),[0,1,2,3,4,6]);
+}

@@ -100,13 +100,28 @@ pub trait TextBackend {
 pub struct Uploads {
     pub rects: Vec<(Slot, usize)>,
     pub data: Vec<u8>,
+    recent_large: u8,
 }
 
 impl Uploads {
     pub fn clear(&mut self) {
+        const LARGE: usize = 16 * 1024 * 1024;
+        const MAX_RESERVE: usize = 128 * 1024 * 1024;
         self.rects.clear();
-        if self.data.capacity() > 16 * 1024 * 1024 { self.data = Vec::new(); }
-        else { self.data.clear(); }
+        let large = self.data.len() > LARGE;
+        let isolated = large && self.recent_large == 0;
+        self.recent_large = if large { 3 } else { self.recent_large.saturating_sub(1) };
+        self.data.clear();
+        if self.data.capacity() > MAX_RESERVE || (isolated || self.recent_large == 0) && self.data.capacity() > LARGE {
+            self.data = Vec::new();
+        }
+    }
+
+    pub fn release_idle(&mut self) {
+        if self.data.is_empty() {
+            self.recent_large = 0;
+            if self.data.capacity() > 16 * 1024 * 1024 { self.data = Vec::new(); }
+        }
     }
 }
 
@@ -195,6 +210,7 @@ enum Blocked {
 const ELLIPSIS: &str = "…";
 const MAX_SHAPES: usize = 50_000;
 const BACKGROUND_IMAGE: u64 = u64::MAX;
+const APPLICATION_ICON: u64 = u64::MAX - 1;
 
 pub struct Gfx<B: TextBackend> {
     pub text: B,
@@ -542,26 +558,27 @@ impl<B: TextBackend> Gfx<B> {
 
     fn image_slot(&mut self, key: u64) -> Option<Slot> {
         let img = self.images.get(&key)?;
-        let slot = match img.slot {
-            Some(s) => {
-                self.atlas.touch(s);
-                s
+        let resident = img.slot;
+        let (w,h) = (img.w,img.h);
+        let exact = key == APPLICATION_ICON;
+        let target = if exact { Some((w,h)) } else { self.atlas.image_target(w,h) };
+        if let Some(slot) = resident {
+            if img.rgba.is_empty() || Some((slot.w,slot.h)) == target {
+                self.atlas.touch(slot);
+                return Some(slot);
             }
-            None => {
-                if img.rgba.is_empty() { return None; }
-                let (w, h) = (img.w, img.h);
-                let full = if h <= self.atlas.image_height() { self.split().1.allocate(w,h) } else { None };
-                let s = full.or_else(|| {
-                    if w.max(h) <= self.atlas.size()/2 { return None; }
-                    let (width,height) = self.atlas.fit_image(w,h)?;
-                    self.split().1.allocate(width,height)
-                })?;
-                let img = self.images.get_mut(&key).expect("registered image");
-                img.upload(s,&mut self.uploads);
-                img.slot = Some(s);
-                s
-            }
+        }
+        if img.rgba.is_empty() { return None; }
+        let fit = if exact { target } else { self.atlas.fit_image(w,h) };
+        let larger = fit.filter(|&(width,height)| resident.is_none_or(|s| width > s.w || height > s.h));
+        let Some(slot) = larger.and_then(|(width,height)| self.split().1.allocate(width,height)) else {
+            let slot = resident?;
+            self.atlas.touch(slot);
+            return Some(slot);
         };
+        let img = self.images.get_mut(&key).expect("registered image");
+        img.upload(slot,&mut self.uploads);
+        img.slot = Some(slot);
         Some(slot)
     }
 }

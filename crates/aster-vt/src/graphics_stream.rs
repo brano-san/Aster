@@ -4,7 +4,7 @@ const LIMIT: usize = 48 * 1024 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind { Sixel, Inline, Apc }
 
-pub(crate) enum Part<'a> { Text(&'a [u8]), Image(Kind, &'a [u8], Vec<u8>), Query(u8), Control(crate::multiplexer::Event) }
+pub(crate) enum Part<'a> { CancelApc, Text(&'a [u8]), Image(Kind, &'a [u8], Vec<u8>), Query(u8), Control(crate::multiplexer::Event) }
 
 #[derive(Default)]
 pub(crate) struct Stream {
@@ -15,6 +15,7 @@ pub(crate) struct Stream {
     data: Vec<u8>,
     escaped: bool,
     dropped: bool,
+    plain: usize,
 }
 
 impl Stream {
@@ -22,6 +23,7 @@ impl Stream {
         self.prefix.clear();
         self.discard_payload();
         self.replaying = false;
+        self.plain = 0;
     }
 
     pub(crate) fn discard_payload(&mut self) {
@@ -31,9 +33,10 @@ impl Stream {
         }
     }
 
-    pub(crate) fn next_image_boundary(&self, bytes: &[u8]) -> usize {
-        let start = if self.image.is_none() && self.prefix.is_empty() { plain_text_len(bytes) } else { 0 };
-        let mut escaped = self.escaped;
+    pub(crate) fn next_image_boundary(&mut self, bytes: &[u8], continued: bool) -> usize {
+        let start = if !continued && self.control.is_none() && self.image.is_none() && self.prefix.is_empty() { plain_prefix(bytes,true) } else { 0 };
+        self.plain = start;
+        let mut escaped = self.escaped || self.prefix.last() == Some(&ESC) || continued;
         for (i,&byte) in bytes[start..].iter().enumerate() {
             if byte == 7 || escaped && byte == b'\\' { return start + i + 1; }
             escaped = byte == ESC;
@@ -52,6 +55,12 @@ impl Stream {
     pub(crate) fn in_control_mode(&self) -> bool { self.control.is_some() }
 
     pub(crate) fn feed(&mut self, mut bytes: &[u8], enabled: bool, multiplexer: bool, mut emit: impl FnMut(Part<'_>)) {
+        if self.plain != 0 {
+            let count = self.plain.min(bytes.len());
+            self.plain -= count;
+            emit(Part::Text(&bytes[..count]));
+            bytes = &bytes[count..];
+        }
         while !bytes.is_empty() {
             if let Some(reader) = &mut self.control {
                 let (used,exit) = reader.feed(bytes,|event| emit(Part::Control(event)));
@@ -62,7 +71,10 @@ impl Stream {
             if let Some(kind) = self.image {
                 let end = bytes.iter().position(|&b| b == ESC || b == 24 || b == 26 || (kind == Kind::Inline && b == 7) || self.escaped).unwrap_or(bytes.len());
                 if end > 0 {
-                    if self.data.len().saturating_add(end) > LIMIT || !enabled { self.discard_payload(); }
+                    if !self.dropped && (self.data.len().saturating_add(end) > LIMIT || !enabled) {
+                        self.discard_payload();
+                        if kind == Kind::Apc { emit(Part::CancelApc); }
+                    }
                     if !self.dropped { self.data.extend_from_slice(&bytes[..end]); }
                     bytes = &bytes[end..];
                     continue;
@@ -74,6 +86,7 @@ impl Stream {
                 let complete = (was_escaped && b == b'\\') || (kind == Kind::Inline && b == 7);
                 if complete || was_escaped || matches!(b, 24 | 26) {
                     if complete && enabled && !self.dropped { emit(Part::Image(kind, &self.prefix, std::mem::take(&mut self.data))); }
+                    else if kind == Kind::Apc && !self.dropped { emit(Part::CancelApc); }
                     self.image = None;
                     self.prefix.clear();
                     self.data = Vec::new();
@@ -123,10 +136,18 @@ fn plain_escape(rest: &[u8]) -> bool {
     false
 }
 
-fn plain_text_len(bytes: &[u8]) -> usize {
+fn plain_text_len(bytes: &[u8]) -> usize { plain_prefix(bytes,false) }
+
+#[cfg(test)]
+std::thread_local!(static CLASSIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+fn plain_prefix(bytes: &[u8], commands: bool) -> usize {
+    #[cfg(test)]
+    CLASSIFIED.set(CLASSIFIED.get()+bytes.len());
     let mut at = 0;
     while let Some(found) = bytes[at..].iter().position(|&b| b == ESC) {
-        if !plain_escape(&bytes[at + found..]) { return at + found; }
+        let rest = &bytes[at + found..];
+        if commands && rest.starts_with(b"\x1b]133;C") || !plain_escape(rest) { return at + found; }
         at += found + 1;
     }
     bytes.len()

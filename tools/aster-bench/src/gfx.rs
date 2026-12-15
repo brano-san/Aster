@@ -32,6 +32,8 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("gfx/draw_list", draw),
         Bench::new("gfx/glyph_cache", glyphs),
         Bench::new("gfx/damage", damage),
+        Bench::new("gfx/review_damage", |s| frame_damage(s,true)),
+        Bench::new("gfx/review_uploads", upload_series),
         Bench::new("gfx/atlas_blocked", atlas_blocked),
         Bench::new("gfx/background", background),
     ]
@@ -72,7 +74,9 @@ fn glyphs(scale: Scale) -> Work {
     })
 }
 
-fn damage(scale: Scale) -> Work {
+fn damage(scale: Scale) -> Work { frame_damage(scale,false) }
+
+fn frame_damage(scale: Scale, mixed: bool) -> Work {
     let count = scale.pick(19_200, 80);
     let mut list = DrawList::default();
     let mut frames = aster_gfx::damage::Frames::default();
@@ -80,9 +84,11 @@ fn damage(scale: Scale) -> Work {
         list.rect(Rect::new((i % 240 * 8) as f32, (i / 240 * 16) as f32, 8.0, 16.0), Color::rgb(0x102030));
     }
     list.terminals.push(0..count);
+    if mixed { list.rect(Rect::new(0.0,0.0,20.0,1.0),Color::default()); }
     frames.changes(&list, (1920,1280));
     Work::new(move || {
         list.instances[count/2].color ^= 1;
+        if mixed { for i in [0,count-1,count] { list.instances[i].color ^= 1; } }
         black_box(frames.changes(&list,(1920,1280)))
     })
 }
@@ -117,5 +123,19 @@ fn background(scale: Scale) -> Work {
         gfx.set_background_image(Some((revision, [side as u32; 2], black_box(&data))));
         gfx.prepare_background_image();
         assert_eq!(gfx.uploads.data.len(), data.len());
+    })
+}
+
+fn upload_series(scale: Scale) -> Work {
+    let side = scale.pick(2048,16);
+    let mut gfx = Gfx::new(Mono,2*side as u32);
+    let pixels = vec![255;side*side*4];
+    let mut key = 0;
+    Work::new(move || {
+        key ^= 1;
+        gfx.begin(Color::default());
+        gfx.streamed_image(key,[side as u32;2],black_box(&pixels),Rect::new(0.0,0.0,4.0,4.0),[0.0,0.0,1.0,1.0]);
+        assert_eq!(gfx.dl.instances.len(),1);
+        gfx.uploads.clear();
     })
 }

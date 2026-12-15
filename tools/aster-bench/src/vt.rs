@@ -42,6 +42,15 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("vt/image_overwrite", image_overwrite),
         Bench::new("vt/stream_boundaries", stream_boundaries),
         Bench::new("vt/archive_feed", archive_feed),
+        Bench::new("vt/review_archive", archive_feed),
+        Bench::new("vt/review_ascii", |s| shared_stream(s,b"build step complete\r\n")),
+        Bench::new("vt/review_sgr", |s| shared_stream(s,b"\x1b[34;1mtest\x1b[0m\r\n")),
+        Bench::new("vt/review_osc", |s| shared_stream(s,b"\x1b]8;;https://example.invalid\x1b\\doc\x1b]8;;\x1b\\\r\n")),
+        Bench::new("vt/review_mixed", |s| shared_stream(s,b"\x1b[31moutput\x1b[0m\x1b_Ga=T,f=24,s=1,v=1,i=1,C=1;AQID\x1b\\\r\n")),
+        Bench::new("vt/review_dense", dense_eviction),
+        Bench::new("vt/review_long_literal", long_literal),
+        Bench::new("vt/review_overview", |s| indexed_stream(s,true)),
+        Bench::new("vt/review_hidden", |s| animated_sources(s,true)),
         Bench::new("vt/animated_tiles", animated_tiles),
         Bench::new("vt/decode_rgba", decode_rgba),
         Bench::new("vt/compose", compose),
@@ -181,7 +190,9 @@ fn protected_idle(scale: Scale, archive: bool) -> Work {
     }).throughput(len)
 }
 
-fn search_stream(scale: Scale) -> Work {
+fn search_stream(scale: Scale) -> Work { indexed_stream(scale,false) }
+
+fn indexed_stream(scale: Scale, overview: bool) -> Work {
     let lines = scale.pick(25_000, 32);
     let mut t = terminal(80, 24, lines);
     let row = "a ".repeat(40) + "\r\n";
@@ -192,6 +203,7 @@ fn search_stream(scale: Scale) -> Work {
         t.feed(row.as_bytes());
         assert_eq!(t.search_status().unwrap().count, expected);
         black_box(t.visible_matches());
+        if overview { black_box(t.search_overview()); }
     })
 }
 
@@ -292,9 +304,14 @@ fn archive_feed(scale: Scale) -> Work {
     }).throughput(len)
 }
 
-fn animated_tiles(scale: Scale) -> Work {
+fn animated_tiles(scale: Scale) -> Work { animated_sources(scale,false) }
+
+fn animated_sources(scale: Scale, hidden: bool) -> Work {
     let mut t = terminal(120, 40, 0);
     t.feed(b"\x1b_Ga=T,U=1,f=24,s=1,v=1,i=42,c=1,r=1;AQID\x1b\\\x1b_Ga=f,f=24,s=1,v=1,i=42,z=30;BwgJ\x1b\\\x1b_Ga=a,i=42,r=1,z=30,s=3\x1b\\");
+    if hidden {
+        t.feed(b"\x1b_Ga=T,U=1,f=24,s=1,v=1,i=43,c=1,r=1;AQID\x1b\\\x1b_Ga=f,f=24,s=1,v=1,i=43,z=30;BwgJ\x1b\\\x1b_Ga=a,i=43,r=1,z=30,s=3\x1b\\");
+    }
     t.feed(b"\x1b[38;2;0;0;42m");
     let count = scale.pick(4800, 24);
     t.feed("\u{10eeee}\u{305}\u{305}".repeat(count).as_bytes());
@@ -350,4 +367,30 @@ fn width_resize(scale: Scale) -> Work {
         t.resize(Size::new(80, 60));
         black_box(&t);
     })
+}
+
+fn shared_stream(scale: Scale, pattern: &[u8]) -> Work {
+    let shared = FairMutex::new(terminal(80,24,0));
+    let bytes = pattern.repeat(scale.pick(8192,128)/pattern.len());
+    let len = bytes.len();
+    Work::new(move || Terminal::feed_shared(&shared,black_box(&bytes),|text,_| { black_box(text); })).throughput(len)
+}
+
+fn dense_eviction(scale: Scale) -> Work {
+    let history = scale.pick(25_000,40);
+    let mut t = terminal(80,24,history);
+    t.feed(&vec![b'a';(history+24)*80]);
+    t.set_search("aaa",Default::default()).unwrap();
+    Work::new(move || {
+        t.feed(&[b'a';80]);
+        assert_eq!(t.search_status().unwrap().count,(history+24)*80/3);
+    })
+}
+
+fn long_literal(scale: Scale) -> Work {
+    let rows = scale.pick(25_000,200);
+    let mut t = terminal(16,24,rows);
+    t.feed(&vec![b'a';rows*16]);
+    let query = "b".repeat(scale.pick(1024,32));
+    Work::prepared(FairMutex::new(t),|term| term.lock().clear_search(),move |term| assert_eq!(index(term,&query),0))
 }

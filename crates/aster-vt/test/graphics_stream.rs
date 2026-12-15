@@ -13,6 +13,7 @@ fn parts(chunks: &[&[u8]]) -> Vec<Seen> {
                 _ => seen.push(Seen::Text(text.to_vec())),
             },
             Part::Image(kind, prefix, data) => seen.push(Seen::Image(kind as u8, prefix.to_vec(), data)),
+            Part::CancelApc => {},
             Part::Query(kind) => seen.push(Seen::Query(kind)),
             Part::Control(event) => seen.push(Seen::Control(event)),
         });
@@ -58,7 +59,7 @@ fn dropped_payload_releases_capacity_before_the_terminator() {
     s.feed(b"\x1b_G", true, true, |_| panic!());
     for _ in 0..LIMIT / 8192 { s.feed(&[b'a';8192], true, true, |_| panic!()); }
     assert!(s.data.capacity() >= LIMIT);
-    s.feed(b"!", true, true, |_| panic!());
+    s.feed(b"!", true, true, |part| assert!(matches!(part,Part::CancelApc)));
     assert_eq!(s.data.capacity(), 0);
     let mut tail = Vec::new();
     s.feed(b"hidden\x1b\\visible", true, true, |part| match part {
@@ -79,4 +80,57 @@ fn disabling_images_discards_unfinished_data_until_the_split_terminator() {
     t.feed(b"\\visible");
     assert_eq!(t.image_memory(), 0);
     assert_eq!(t.screen_text().trim(), "visible");
+}
+
+#[test]
+fn round1_apc_cancel_releases_both_buffers_before_a_new_transfer() {
+    for cancel in [b"\x18".as_slice(),b"\x1a",b"\x1bX",b""] {
+        let mut t = crate::Terminal::new(crate::Size::new(20,3), Default::default(), std::sync::Arc::new(|_| {}));
+        t.set_cell_pixels(8,16);
+        t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=7,m=1;AQ\x1b\\");
+        assert!(t.graphics.partial.is_some());
+        t.feed(b"\x1b_Gm=0;bad");
+        if cancel.is_empty() {
+            t.graphics_stream.data.resize(LIMIT, b'A');
+            t.feed(b"x");
+        } else { t.feed(cancel); }
+        assert_eq!(t.graphics_stream.data.capacity(),0);
+        assert!(t.graphics.partial.is_none());
+        if cancel.is_empty() {
+            t.feed(b"hidden\x1b");
+            t.feed(b"\\");
+            assert!(!t.screen_text().contains("hidden"));
+        }
+        t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=8,C=1;BAUG\x1b\\");
+        assert_eq!(t.visible_images().next().unwrap().bitmap.rgba,[4,5,6,255]);
+        t.feed(b"\x1b_Ga=d,d=I,i=8\x1b\\");
+        assert_eq!(t.image_memory(),0);
+    }
+}
+
+#[test]
+fn round1_classification_is_shared_across_the_protected_boundary() {
+    for chunk in [b"ascii".as_slice(),b"\x1b[31mred\x1b[0m",b"\x1b]8;;uri\x1b\\x\x1b]8;;\x07"] {
+        let mut bytes = chunk.repeat(8192/chunk.len());
+        bytes.resize(8192,b'x');
+        let term = crate::FairMutex::new(crate::Terminal::new(crate::Size::new(80,24),Default::default(),std::sync::Arc::new(|_| {})));
+        let mut diagnostic = Vec::new();
+        CLASSIFIED.set(0);
+        crate::Terminal::feed_shared(&term,&bytes,|p,_| diagnostic.extend_from_slice(p));
+        assert_eq!(diagnostic,bytes);
+        assert_eq!(CLASSIFIED.get(),bytes.len());
+        for cut in 0..=chunk.len() {
+            let mut s = Stream::default();
+            let mut out = Vec::new();
+            assert_eq!(s.next_image_boundary(chunk,false),chunk.len());
+            for part in [&chunk[..cut],&chunk[cut..]] {
+                s.feed(part,true,true,|part| match part {
+                    Part::Text(text) => out.extend_from_slice(text),
+                    _ => panic!(),
+                });
+            }
+            assert_eq!(out,chunk);
+            s.feed(b"\x1b_Ga=q;AQID\x1b\\",true,true,|part| assert!(matches!(part,Part::Image(Kind::Apc,_,_))));
+        }
+    }
 }
