@@ -9,9 +9,9 @@ license.workspace = true
 [dependencies]
 alacritty_terminal.workspace = true
 flate2.workspace = true
-png = "0.17"
-jpeg-decoder = { version = "0.3", default-features = false }
+png.workspace = true
+jpeg-decoder.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-unicode-width = "0.2"
-unicode-segmentation = "1"
+unicode-width.workspace = true
+unicode-segmentation.workspace = true

@@ -12,23 +12,23 @@ aster-gfx.workspace = true
 aster-platform.workspace = true
 aster-proto.workspace = true
 tracing.workspace = true
-libc = "0.2"
-png = "0.17"
-glutin = { version = "0.32", default-features = false, features = ["egl", "wayland", "x11"] }
-glow = "0.18"
-winit = { version = "=0.31.0-beta.4", default-features = false, features = ["wayland", "wayland-dlopen", "x11"] }
-harfrust = "0.15"
-swash = { version = "0.2.10", default-features = false, features = ["std", "render"] }
-unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
-unicode-segmentation = "1"
+libc.workspace = true
+png.workspace = true
+glutin = { workspace = true, features = ["egl", "wayland", "x11"] }
+glow.workspace = true
+winit = { workspace = true, features = ["wayland", "wayland-dlopen", "x11"] }
+harfrust.workspace = true
+swash = { workspace = true, features = ["std", "render"] }
+unicode-bidi = { workspace = true, features = ["hardcoded-data", "std"] }
+unicode-segmentation.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
-zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+zbus = { workspace = true, features = ["tokio"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 aster-vt.workspace = true
 
 [build-dependencies]
-naga = { version = "30", default-features = false, features = ["wgsl-in", "glsl-out"] }
+naga = { workspace = true, features = ["wgsl-in", "glsl-out"] }
 
 [[test]]
 name = "render"

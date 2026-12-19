@@ -43,6 +43,29 @@ getrandom = "0.4"
 zip = { version = "7.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tar = { version = "0.4", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+argon2 = { version = "0.6", default-features = false }
+base64 = "0.23"
+cc = "1"
+chacha20poly1305 = { version = "0.11", default-features = false }
+glob = "0.3.4"
+glow = "0.18"
+glutin = { version = "0.32", default-features = false }
+harfrust = "0.15"
+jpeg-decoder = { version = "0.3", default-features = false }
+libc = "0.2"
+naga = { version = "30", default-features = false }
+png = "0.17"
+serde_yaml_ng = "0.10"
+sha2 = "0.11"
+swash = { version = "0.2.10", default-features = false }
+unicode-bidi = { version = "0.3.18", default-features = false }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+windows-collections = "0.3"
+windows-future = "0.3"
+windows-numerics = "0.3"
+winit = { version = "=0.31.0-beta.4", default-features = false }
+zbus = { version = "5.19", default-features = false }
 
 [profile.release]
 opt-level = 3
