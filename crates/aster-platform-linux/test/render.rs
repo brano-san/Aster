@@ -36,7 +36,7 @@ fn a_frame_with_text_colors_and_box_lines_renders_offscreen() {
     let terminal = app.focused_terminal().expect("terminal");
     terminal.lock().feed("\x1b]0;aster linux\x07$ ls --color\r\n\x1b[1;34mdir\x1b[0m  \x1b[32mscript.sh\x1b[0m  \x1b[3mitalic\x1b[0m  \x1b[4munderline\x1b[0m  \x1b[4:3mcurl\x1b[0m\r\n┌──┬──┐ ╭──╮ █▓▒░ \u{E0B0}\r\n│ab│cd│ ╰──╯ Привет 日本\r\n└──┴──┘\r\n$ ".as_bytes());
     let pixels = render(&mut app, &mut gfx, &mut renderer);
-    assert!(pixels.chunks_exact(4).any(|p| p[0] != pixels[0] || p[1] != pixels[1]), "the frame is not blank");
+    assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[0] != pixels[0] || p[1] != pixels[1]), "the frame is not blank");
     if let Some(path) = std::env::var_os("ASTER_RENDER_PNG") {
         std::fs::write(path, aster_platform::capture::bottom_up_rgba(w, h, &pixels)).unwrap();
     }

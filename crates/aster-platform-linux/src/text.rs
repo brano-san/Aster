@@ -22,7 +22,7 @@ const NONE: u16 = u16::MAX;
 const COLOR_TABLES: [&[u8; 4]; 4] = [b"COLR", b"CBDT", b"sbix", b"SVG "];
 const COLOR_SOURCES: [Source; 3] = [Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit), Source::Outline];
 
-fn premultiplied(p: &[u8]) -> [u8; 4] {
+fn premultiplied(p: &[u8; 4]) -> [u8; 4] {
     let a = u32::from(p[3]);
     let m = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
     [m(p[0]), m(p[1]), m(p[2]), p[3]]
@@ -536,7 +536,7 @@ impl TextBackend for LinuxText {
         let bytes = (p.width * p.height) as usize * if out.color { 4 } else { 1 };
         let Some(pixels) = self.image.data.get(..bytes) else { return false };
         if out.color {
-            out.data.extend(pixels.chunks_exact(4).flat_map(premultiplied));
+            out.data.extend(pixels.as_chunks::<4>().0.iter().flat_map(premultiplied));
         } else {
             out.data.extend_from_slice(pixels);
         }
