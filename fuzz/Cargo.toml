@@ -1,0 +1,64 @@
+[package]
+name = "aster-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+aster-core = { path = "../crates/aster-core" }
+aster-proto = { path = "../crates/aster-proto" }
+aster-ssh = { path = "../crates/aster-ssh" }
+aster-vt = { path = "../crates/aster-vt" }
+aster-zmodem = { path = "../crates/aster-zmodem" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "vt_stream"
+path = "fuzz_targets/vt_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zmodem_receive"
+path = "fuzz_targets/zmodem_receive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "telnet"
+path = "fuzz_targets/telnet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_config"
+path = "fuzz_targets/ssh_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_state"
+path = "fuzz_targets/session_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = "line-tables-only"

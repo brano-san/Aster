@@ -1351,6 +1351,14 @@ Aster обновляет себя сам из выпусков GitHub. Опис�
 
 `tools/aster-bench` измеряет время и выделения памяти без окна, сети и PTY. В каждом модуле группы функция `benchmarks()` регистрирует сценарии с подготовкой данных вне замера. После прогрева стенд подбирает число операций на выборку. Для сравнения запускайте `cargo run --release -p aster-bench -j 6 -- --repeat 3` с `--save FILE`, затем с `--compare FILE`. Для каждого сценария берётся весь прогон с наименьшей медианой. Знак `~` означает пересечение диапазонов от минимума до 90-го процентиля. В число выделений входят перераспределения с полным новым размером блока.
 
+Крейт `fuzz/` — отдельное рабочее пространство с целями libFuzzer для разборщиков, получающих данные извне: `vt_stream` (поток VT с изображениями, изменением размера и очисткой экрана), `zmodem_receive`, `telnet`, `ssh_config` (включения возвращают тот же текст), `session_state` и `config`. Цели собираются стабильным Rust с флагами покрытия `-Cpasses=sancov-module`, `--cfg fuzzing` и `-Cdebug-assertions` для явной цели, чтобы флаги не попадали в сборочные скрипты. Задача `fuzz` в CI запускает каждую цель параллельно с тестами на 90 секунд, сохраняет корпус в кеше между прогонами и при падении прикладывает входные данные к прогону. Выпуск от неё не зависит. Локально в Linux:
+
+```bash
+cd fuzz
+RUSTFLAGS="--cfg fuzzing -Cdebug-assertions -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table -Cllvm-args=-sanitizer-coverage-trace-compares" cargo build --release -j 8 --target x86_64-unknown-linux-gnu --bin vt_stream
+mkdir -p corpus/vt_stream && target/x86_64-unknown-linux-gnu/release/vt_stream corpus/vt_stream
+```
+
 - `aster-gfx` — список примитивов, атлас и текстовый кэш.
 - `aster-vt` — печать, перенос, OSC, ответы DA, OSC 52, прокрутка, выделение, reflow, режимы, палитра.
 - `aster-core` — разбор привязок и аккорды, кодирование клавиш, мыши и вставки, конфиг, дерево панелей, селектор, сценарии `App`.
