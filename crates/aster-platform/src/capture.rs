@@ -53,7 +53,7 @@ fn write_frames(pending: Pending, ready: mpsc::Receiver<()>, limit: Duration, mu
 }
 
 pub fn bottom_up_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    if w == 0 || h == 0 { return rgb_rows(0, 0, &[], crc32); }
+    if w == 0 || h == 0 { return rgb_rows(0, 0, &[], crc32fast::hash); }
     let pixels = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
     if pixels != Some(rgba.len()) { return Vec::new(); }
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
@@ -61,18 +61,7 @@ pub fn bottom_up_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
         raw.push(0);
         raw.extend(rgba[y * w as usize * 4..(y + 1) * w as usize * 4].as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]));
     }
-    rgb_rows(w, h, &raw, crc32)
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &byte in data {
-        c ^= byte as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-        }
-    }
-    !c
+    rgb_rows(w, h, &raw, crc32fast::hash)
 }
 
 pub fn rgb_rows(w: u32, h: u32, raw: &[u8], crc: fn(&[u8]) -> u32) -> Vec<u8> {

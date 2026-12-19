@@ -7,5 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+crc32fast.workspace = true
 aster-core.workspace = true
 aster-gfx.workspace = true

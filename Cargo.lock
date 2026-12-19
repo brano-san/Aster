@@ -219,6 +219,7 @@ version = "0.18.2"
 dependencies = [
  "aster-core",
  "aster-gfx",
+ "crc32fast",
 ]
 
 [[package]]
@@ -337,6 +338,9 @@ dependencies = [
 [[package]]
 name = "aster-zmodem"
 version = "0.18.2"
+dependencies = [
+ "crc32fast",
+]
 
 [[package]]
 name = "async-trait"

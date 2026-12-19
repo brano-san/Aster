@@ -77,7 +77,7 @@ fn encoded_idat_stays_in_output() {
         let raw: Vec<u8> = (0..len).map(|i| i as u8).collect();
         let png = rgb_rows(3840, 2160, &raw, |body| {
             if body.starts_with(b"IDAT") { BODY.set((body.as_ptr() as usize, body.len())); }
-            if body.len() < 100000 { crc32(body) } else { 0 }
+            if body.len() < 100000 { crc32fast::hash(body) } else { 0 }
         });
         let (address, size) = BODY.get();
         let extra = if address == png[37..].as_ptr() as usize { 0 } else { size * size_of::<u8>() };
@@ -94,7 +94,7 @@ fn encoded_idat_stays_in_output() {
         }
         assert_eq!(at + 20, png.len());
         if len <= 65536 {
-            assert_eq!(&png[at + 4..at + 8], &crc32(&png[37..at + 4]).to_be_bytes());
+            assert_eq!(&png[at + 4..at + 8], &crc32fast::hash(&png[37..at + 4]).to_be_bytes());
         }
     }
     assert_eq!(copied, 0);
