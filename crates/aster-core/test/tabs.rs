@@ -604,8 +604,8 @@ fn closed_tabs_reopen_with_their_title_and_layout_in_reverse_order() {
     assert_eq!(a.active, 1);
     assert_eq!(a.tab_title(1), "logs");
     assert_eq!(a.tabs[1].root.panes().len(), 2);
-    let text = a.focused_terminal().unwrap().lock().tail_lines(10).join("\n");
-    assert!(text.contains("tail line"));
+    let focus = a.focused_pane().unwrap();
+    assert!(a.panes[&focus].restore_buffer.as_deref().is_some_and(|lines| lines.iter().any(|line| line.contains("tail line"))));
     assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Spawn { .. })).count(), 0, "spawns wait for the next frame");
     a.run(Action::ReopenTab);
     assert_eq!(a.tabs.len(), 2, "nothing left to reopen");

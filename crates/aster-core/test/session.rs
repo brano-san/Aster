@@ -489,6 +489,27 @@ fn session_tail_inherits_mask() {
 }
 
 #[test]
+fn a_reopened_tab_starts_on_a_clean_screen_with_its_history_above() {
+    let (mut a, mut g) = app();
+    a.open_default_tab();
+    a.frame(&mut g, false);
+    a.take_effects();
+    a.focused_terminal().unwrap().lock().feed(b"first old line\r\nsecond old line\r\nprompt>");
+    a.closed_tabs.push(a.tab_state(0).unwrap());
+    a.reopen_closed_tab(0);
+    a.frame(&mut g, false);
+    assert_eq!(spawns(&a.take_effects()).len(), 1);
+    let shared = a.focused_terminal().unwrap();
+    let mut terminal = shared.lock();
+    assert_eq!(terminal.screen_text(), "");
+    terminal.feed(b"new>");
+    assert_eq!(terminal.screen_text(), "new>");
+    assert_eq!(terminal.history(), 3);
+    terminal.scroll(aster_vt::Scroll::Top);
+    assert!(terminal.screen_text().starts_with("first old line\nsecond old line\nprompt>"));
+}
+
+#[test]
 fn closed_history_without_layout_and_inactive_space() {
     let (mut a, _) = app();
     a.config.terminal.remember_closed_tabs = true;

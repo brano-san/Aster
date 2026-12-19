@@ -408,10 +408,7 @@ impl App {
                     pane.host_id = p.host_id.filter(|_| matches!(mode, RestoreMode::Startup { hosted: true }) && pane.profile.is_local());
                     pane.name = p.name.clone().filter(|name| !name.trim().is_empty());
                     if !p.buffer.is_empty() {
-                        match mode {
-                            RestoreMode::ClosedTab => pane.restore_output(&restore_text(&p.buffer)),
-                            RestoreMode::Startup { .. } => pane.restore_buffer = Some(p.buffer.clone().into()),
-                        }
+                        pane.restore_buffer = Some(p.buffer.clone().into());
                     }
                 }
                 Node::Leaf(id)
