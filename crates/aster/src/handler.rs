@@ -3251,7 +3251,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             if !capturing() { start = self.config.window.start_state; }
             app.set_fullscreen(start == StartState::FullScreen);
         }
-        match crate::background::png(&include_bytes!("../../../assets/aster-128.png")[..]) {
+        match crate::background::png(std::io::Cursor::new(include_bytes!("../../../assets/aster-128.png"))) {
             Ok(icon) => gfx.add_image(aster_core::settings::APPLICATION_ICON, icon.size[0], icon.size[1], icon.rgba),
             Err(error) => tracing::error!(%error, "Could not decode the application icon"),
         }

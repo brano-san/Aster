@@ -45,7 +45,7 @@ impl<'a> Package<'a> {
         let mut prefix_bytes = MAX_PREFIX_BYTES;
         for index in 0..archive.len() {
             let entry = archive.by_index(index).map_err(archive_error)?;
-            let mut path = entry.name().replace('\\', "/");
+            let mut path = entry.name().map_err(archive_error)?.replace('\\', "/");
             let directory = entry.is_dir();
             if directory { path = path.trim_end_matches('/').into(); }
             if path.split('/').count() > MAX_DEPTH { return Err(Error::Entries); }

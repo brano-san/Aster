@@ -61,7 +61,7 @@ use aster_platform_windows::installer::CONSOLE_FILES;
 fn package_file(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut zip = zip::ZipArchive::new(io::Cursor::new(archive)).map_err(|e| e.to_string())?;
-    let index = (0..zip.len()).find(|&i| zip.by_index(i).is_ok_and(|f| f.is_file() && f.name().rsplit(['/', '\\']).next() == Some(name))).ok_or_else(|| error_missing(name))?;
+    let index = (0..zip.len()).find(|&i| zip.by_index(i).is_ok_and(|f| f.is_file() && f.name().is_ok_and(|path| path.rsplit(['/', '\\']).next() == Some(name)))).ok_or_else(|| error_missing(name))?;
     let mut file = zip.by_index(index).map_err(|e| e.to_string())?;
     let mut bytes = Vec::with_capacity(file.size() as usize);
     file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;

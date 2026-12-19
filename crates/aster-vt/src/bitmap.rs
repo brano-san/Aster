@@ -16,6 +16,15 @@ impl<R: Read> Read for Input<'_, R> {
     }
 }
 
+impl<R: BufRead> BufRead for Input<'_, R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        check(self.1)?;
+        self.0.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) { self.0.consume(amount) }
+}
+
 impl<R: Seek> Seek for Input<'_, R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> { self.0.seek(pos) }
 }
@@ -134,17 +143,17 @@ fn bitmap(source_size: [u32; 2], decoded: [u32; 2], mut pixels: Vec<u8>, format:
     Ok(Bitmap { source_size, size, rgba })
 }
 
-pub fn png(reader: impl Read, edge: u32) -> Result<Bitmap, Box<dyn Error>> {
+pub fn png(reader: impl BufRead + Seek, edge: u32) -> Result<Bitmap, Box<dyn Error>> {
     png_with_cancel(reader, edge, &AtomicBool::new(false))
 }
 
-pub(crate) fn png_with_cancel(reader: impl Read, edge: u32, cancel: &AtomicBool) -> Result<Bitmap, Box<dyn Error>> {
+pub(crate) fn png_with_cancel(reader: impl BufRead + Seek, edge: u32, cancel: &AtomicBool) -> Result<Bitmap, Box<dyn Error>> {
     let mut decoder = png::Decoder::new(Input(reader,cancel));
     decoder.set_limits(png::Limits { bytes: DECODE_BYTES });
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
     checked_size([reader.info().width, reader.info().height])?;
-    let mut data = vec![0; reader.output_buffer_size()];
+    let mut data = vec![0; reader.output_buffer_size().ok_or("PNG frame is too large")?];
     let frame = reader.next_frame(&mut data)?;
     let format = match frame.color_type {
         png::ColorType::Grayscale => Pixels::Gray,

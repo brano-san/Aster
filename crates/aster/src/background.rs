@@ -1,10 +1,10 @@
 use aster_core::background::Bitmap;
 use std::error::Error;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek};
+use std::io::{self, BufRead, BufReader, Seek};
 use std::path::PathBuf;
 
-pub(crate) fn png(reader: impl Read) -> Result<Bitmap, Box<dyn Error>> { aster_vt::bitmap::png(reader, 1024) }
+pub(crate) fn png(reader: impl BufRead + Seek) -> Result<Bitmap, Box<dyn Error>> { aster_vt::bitmap::png(reader, 1024) }
 pub(crate) fn decode(reader: impl BufRead + Seek) -> Result<Bitmap, Box<dyn Error>> { aster_vt::bitmap::decode(reader, 1024) }
 
 pub fn request(path: PathBuf, reply: impl FnOnce(Option<Bitmap>) + Send + 'static) -> io::Result<()> {

@@ -49,8 +49,8 @@ pub fn window_icon() -> Option<Icon> {
 }
 
 fn decode_window_icon() -> Result<Icon, Box<dyn std::error::Error>> {
-    let mut reader = png::Decoder::new(ICON).read_info()?;
-    let mut pixels = vec![0; reader.output_buffer_size()];
+    let mut reader = png::Decoder::new(std::io::Cursor::new(ICON)).read_info()?;
+    let mut pixels = vec![0; reader.output_buffer_size().ok_or("the logo is too large")?];
     let info = reader.next_frame(&mut pixels)?;
     if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
         return Err("expected an 8-bit RGBA logo".into());

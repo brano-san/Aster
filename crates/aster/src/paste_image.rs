@@ -114,9 +114,8 @@ fn png_from_dib(bytes: &[u8]) -> io::Result<Vec<u8>> {
 
 fn validate_png(bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > MAX_CLIPBOARD_IMAGE { return Err(invalid()); }
-    let mut reader = png::Decoder::new(bytes).read_info()?;
-    let size = reader.output_buffer_size();
-    if size > MAX_CLIPBOARD_IMAGE { return Err(invalid()); }
+    let mut reader = png::Decoder::new(io::Cursor::new(bytes)).read_info()?;
+    let size = reader.output_buffer_size().filter(|&size| size <= MAX_CLIPBOARD_IMAGE).ok_or_else(invalid)?;
     reader.next_frame(&mut vec![0; size])?;
     Ok(())
 }
