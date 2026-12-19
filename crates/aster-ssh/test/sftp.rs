@@ -92,10 +92,10 @@ fn opening_a_link_follows_the_target_type() {
         async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
             self.0.opendir(id, path).await
         }
-        async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        async fn readdir(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle) -> Result<Name, Self::Error> {
             self.0.readdir(id, handle).await
         }
-        async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        async fn close(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle) -> Result<Status, Self::Error> {
             self.0.close(id, handle).await
         }
     }

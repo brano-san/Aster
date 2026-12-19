@@ -11,7 +11,7 @@ aster-proto = { path = "../aster-proto", default-features = false, features = ["
 crossbeam-channel.workspace = true
 getrandom.workspace = true
 glob.workspace = true
-russh = { workspace = true, features = ["ring", "rsa", "flate2"] }
+russh = { workspace = true, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "kex-sntrup", "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption", "hash-sha1"] }
 russh-sftp.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "process", "io-util", "time", "sync", "macros", "fs"] }
 tracing.workspace = true

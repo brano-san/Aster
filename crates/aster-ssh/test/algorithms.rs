@@ -5,7 +5,7 @@ fn empty_lists_keep_transport_defaults_and_preferred_order() {
     let (result, warnings) = preferred(&Algorithms::default());
     let p = result.unwrap();
     assert!(warnings.is_empty());
-    assert_eq!(&p.kex[..2], &[kex::MLKEM768X25519_SHA256, kex::CURVE25519]);
+    assert_eq!(&p.kex[..4], &[kex::MLKEM768X25519_SHA256, kex::SNTRUP761X25519_SHA512, kex::SNTRUP761X25519_SHA512_OPENSSH, kex::CURVE25519]);
     assert_eq!(&p.cipher[..2], &[cipher::CHACHA20_POLY1305, cipher::AES_256_GCM]);
     assert_eq!(&p.mac[..2], &[mac::HMAC_SHA512_ETM, mac::HMAC_SHA256_ETM]);
     assert_eq!(p.kex, Preferred::DEFAULT.kex);

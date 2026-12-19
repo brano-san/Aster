@@ -34,9 +34,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 windows = "0.62"
 windows-core = "0.62"
 crc32fast = "1.5"
-russh = { version = "0.65", default-features = false }
+russh = { version = "0.66", default-features = false }
 tokio = { version = "1", default-features = false }
-russh-sftp = "3"
+russh-sftp = "4"
 serialport = { version = "4", default-features = false }
 ed25519-dalek = "3"
 getrandom = "0.4"

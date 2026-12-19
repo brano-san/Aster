@@ -522,6 +522,26 @@ fn code(e: std::io::Error) -> russh_sftp::protocol::StatusCode {
 impl russh_sftp::server::Handler for Fs {
     type Error = russh_sftp::protocol::StatusCode;
 
+    async fn init(&mut self, _version: u32, _extensions: HashMap<String, String>) -> Result<russh_sftp::protocol::Version, Self::Error> {
+        let mut version = russh_sftp::protocol::Version::new();
+        version.extensions.insert(russh_sftp::extensions::POSIX_RENAME.to_owned(), "1".to_owned());
+        Ok(version)
+    }
+
+    async fn extended(&mut self, id: u32, request: String, data: Vec<u8>) -> Result<russh_sftp::protocol::Packet, Self::Error> {
+        if request != russh_sftp::extensions::POSIX_RENAME || self.publish_fault.is_some() { return Err(Self::Error::OpUnsupported); }
+        let mut rest = data.as_slice();
+        let mut path = || -> Result<String, Self::Error> {
+            let (len, tail) = rest.split_first_chunk::<4>().ok_or(Self::Error::BadMessage)?;
+            let (bytes, tail) = tail.split_at_checked(u32::from_be_bytes(*len) as usize).ok_or(Self::Error::BadMessage)?;
+            rest = tail;
+            String::from_utf8(bytes.to_vec()).map_err(|_| Self::Error::BadMessage)
+        };
+        let (from, to) = (path()?, path()?);
+        std::fs::rename(self.local(&from)?, self.local(&to)?).map_err(code)?;
+        Ok(status(id).into())
+    }
+
     async fn setstat(&mut self, id: u32, path: String, attrs: russh_sftp::protocol::FileAttributes) -> Result<russh_sftp::protocol::Status, Self::Error> {
         #[cfg(unix)]
         {
@@ -551,10 +571,11 @@ impl russh_sftp::server::Handler for Fs {
         }
         let handle = format!("d{}", self.handle());
         self.dirs.insert(format!("{handle}\n{path}"), false);
-        Ok(russh_sftp::protocol::Handle { id, handle: format!("{handle}\n{path}") })
+        Ok(russh_sftp::protocol::Handle { id, handle: format!("{handle}\n{path}").into() })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<russh_sftp::protocol::Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle) -> Result<russh_sftp::protocol::Name, Self::Error> {
+        let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
         let done = self.dirs.get_mut(&handle).ok_or(russh_sftp::protocol::StatusCode::Failure)?;
         if *done {
             return Err(russh_sftp::protocol::StatusCode::Eof);
@@ -585,10 +606,11 @@ impl russh_sftp::server::Handler for Fs {
         let file = options.open(self.local(&filename)?).map_err(code)?;
         let handle = format!("f{}", self.handle());
         self.files.insert(handle.clone(), file);
-        Ok(russh_sftp::protocol::Handle { id, handle })
+        Ok(russh_sftp::protocol::Handle { id, handle: handle.into() })
     }
 
-    async fn read(&mut self, id: u32, handle: String, offset: u64, len: u32) -> Result<russh_sftp::protocol::Data, Self::Error> {
+    async fn read(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle, offset: u64, len: u32) -> Result<russh_sftp::protocol::Data, Self::Error> {
+        let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
         use std::io::{Read, Seek, SeekFrom};
         let file = self.files.get_mut(&handle).ok_or(russh_sftp::protocol::StatusCode::Failure)?;
         file.seek(SeekFrom::Start(offset)).map_err(code)?;
@@ -602,7 +624,8 @@ impl russh_sftp::server::Handler for Fs {
         Ok(russh_sftp::protocol::Data { id, data })
     }
 
-    async fn write(&mut self, id: u32, handle: String, offset: u64, data: Vec<u8>) -> Result<russh_sftp::protocol::Status, Self::Error> {
+    async fn write(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle, offset: u64, data: Vec<u8>) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
         if self.fail_writes.as_ref().is_some_and(|count| count.load(std::sync::atomic::Ordering::SeqCst) > 0 && count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0) {
             return Err(Self::Error::Failure);
         }
@@ -614,7 +637,8 @@ impl russh_sftp::server::Handler for Fs {
         Ok(status(id))
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
         self.files.remove(&handle);
         self.dirs.remove(&handle);
         if self.gate_open.as_deref() == Some("close") { self.changed().await; }

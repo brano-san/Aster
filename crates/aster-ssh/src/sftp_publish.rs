@@ -56,6 +56,9 @@ async fn install(session: &SftpSession, cancel: &tokio::sync::Notify, temp: &str
         }
     }
     if cancelled(cancel) { return Err("cancelled".into()); }
+    if old.is_some() && matches!(session.posix_rename(temp, remote).await, Ok(true)) {
+        return Ok(true);
+    }
     match session.rename(temp, remote).await {
         Ok(()) => return Ok(true),
         Err(Error::Status(s)) if old.is_some() && matches!(s.status_code, StatusCode::Failure | StatusCode::PermissionDenied) => {}
