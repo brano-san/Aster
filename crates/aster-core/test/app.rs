@@ -3391,26 +3391,46 @@ fn clear_asks_powershell_on_a_console_transport_to_redraw_its_prompt_at_the_top(
 }
 
 #[test]
-fn clear_preserves_the_local_prompt_and_input_without_replaying_old_output() {
+fn clear_moves_the_prompt_and_input_to_the_top_without_replaying_old_output() {
+    for (command, remote) in [("powershell.exe", false), ("cmd.exe", false), ("/bin/bash", true)] {
+        let (mut a, mut gfx) = app();
+        let mut profile = Profile::new("shell", "Local", command, &[]);
+        if remote { profile.ssh = Some("host".into()); }
+        a.open_tab(profile);
+        a.frame(&mut gfx, false);
+        let terminal = a.focused_terminal().unwrap().clone();
+        terminal.lock().feed(b"first\r\nsecond\r\nprompt> abc");
+        terminal.lock().row_generations();
+        a.run(Action::Clear);
+        assert_eq!(terminal.lock().screen_text(), "prompt> abc", "{command}");
+        terminal.lock().feed("old\r\n".repeat(90).as_bytes());
+        terminal.lock().feed(b"prompt> abc");
+        a.take_effects();
+        a.run(Action::Clear);
+        let mut t = terminal.lock();
+        assert_eq!(t.history(), 0);
+        assert_eq!(t.screen_text(), "prompt> abc", "{command}");
+        t.feed(b"x\r\nnext");
+        assert_eq!(t.screen_text(), "prompt> abcx\nnext", "{command}");
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Resize { .. } | Effect::Write { .. })));
+    }
+}
+
+#[test]
+fn clear_keeps_a_wrapped_prompt_whole_at_the_top() {
     let (mut a, mut gfx) = app();
-    a.open_tab(Profile::new("shell", "Local", "powershell.exe", &[]));
+    a.open_tab(Profile::new("shell", "Local", "cmd.exe", &[]));
     a.frame(&mut gfx, false);
     let terminal = a.focused_terminal().unwrap().clone();
-    terminal.lock().feed(b"first\r\nsecond\r\nprompt> abc");
-    terminal.lock().row_generations();
-    a.run(Action::Clear);
-    assert_eq!(terminal.lock().screen_text().trim(), "prompt> abc");
-    terminal.lock().feed("old\r\n".repeat(90).as_bytes());
-    terminal.lock().feed(b"prompt> abc");
-    a.take_effects();
+    let cols = terminal.lock().size().cols;
+    let long = "y".repeat(cols + 5);
+    terminal.lock().feed(format!("old\r\nold\r\nprompt> {long}").as_bytes());
     a.run(Action::Clear);
     let mut t = terminal.lock();
-    assert_eq!(t.history(), 0);
-    assert_eq!(t.screen_text().trim(), "prompt> abc");
-    let rows = t.size().rows;
-    t.feed(format!("\x1b[{};12Hx", rows).as_bytes());
-    assert_eq!(t.screen_text().trim(), "prompt> abcx");
-    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Resize { .. } | Effect::Write { .. })));
+    assert_eq!(t.screen_text().replace('\n', ""), format!("prompt> {long}"));
+    assert!(t.screen_text().starts_with("prompt> "));
+    t.feed(b"z");
+    assert!(t.screen_text().ends_with("yz"));
 }
 
 #[test]

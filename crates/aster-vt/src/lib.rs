@@ -1052,8 +1052,8 @@ impl Terminal {
             if last + 1 < self.size.rows as i32 {
                 self.feed(format!("\x1b[{};1H\x1b[J", last + 2).as_bytes());
             }
-            if first > 0 { self.feed(format!("\x1b[{first}S\x1b[{first}T").as_bytes()); }
-            self.feed(format!("\x1b[{};{}H", point.line.0 + 1, point.column.0 + 1).as_bytes());
+            if first > 0 { self.feed(format!("\x1b[{first}S").as_bytes()); }
+            self.feed(format!("\x1b[{};{}H", point.line.0 - first + 1, point.column.0 + 1).as_bytes());
         } else {
             self.feed(b"\x1b[H\x1b[2J");
         }

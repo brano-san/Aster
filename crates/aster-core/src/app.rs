@@ -1819,9 +1819,7 @@ impl App {
         let editor = local && matches!(name.as_str(), "bash" | "zsh" | "fish" | "ksh") && p.status.program.is_none() && !p.read_only;
         let kind = aster_proto::quote::shell_kind(&name);
         let line_editor = local && kind == aster_proto::quote::ShellKind::PowerShell && t.transport_repaints() && p.status.program.is_none() && !p.read_only;
-        let repaint = local && kind != aster_proto::quote::ShellKind::Unix && !line_editor;
-        let preserve = repaint || idle && !editor && !line_editor && t.at_shell_prompt();
-        t.clear_display(preserve);
+        t.clear_display(!editor && !line_editor);
         drop(t);
         if editor {
             self.write(pane, vec![0x0c]);
