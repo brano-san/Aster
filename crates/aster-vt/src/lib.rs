@@ -798,6 +798,10 @@ impl Terminal {
         self.transport_repaints = repaints;
     }
 
+    pub fn transport_repaints(&self) -> bool {
+        self.transport_repaints
+    }
+
     pub fn resize_session(&mut self, size: Size) {
         self.resize_inner(size, !self.transport_repaints);
     }

@@ -25,6 +25,7 @@ pub type ChildrenBatchProbe = Arc<dyn Fn(&[u32]) -> std::io::Result<Vec<String>>
 pub use crate::cursor_motion::BLINK;
 const BELL_FLASH: Duration = Duration::from_millis(150);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const CONSOLE_CLEAR_SCREEN_KEY: &[u8] = b"\x1b[17;29;0;1;8;1_\x1b[76;38;108;1;8;1_\x1b[76;38;108;0;8;1_\x1b[17;29;0;0;0;1_";
 pub(crate) const CLOSED_TABS: usize = 10;
 pub(crate) const SETTINGS_PANE: PaneId = PaneId::MAX;
 
@@ -1816,12 +1817,16 @@ impl App {
         let local = idle && p.profile.is_local() && !p.profile.viewer;
         let name = p.profile.command.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
         let editor = local && matches!(name.as_str(), "bash" | "zsh" | "fish" | "ksh") && p.status.program.is_none() && !p.read_only;
-        let repaint = local && aster_proto::quote::shell_kind(&name) != aster_proto::quote::ShellKind::Unix;
-        let preserve = repaint || idle && !editor && t.at_shell_prompt();
+        let kind = aster_proto::quote::shell_kind(&name);
+        let line_editor = local && kind == aster_proto::quote::ShellKind::PowerShell && t.transport_repaints() && p.status.program.is_none() && !p.read_only;
+        let repaint = local && kind != aster_proto::quote::ShellKind::Unix && !line_editor;
+        let preserve = repaint || idle && !editor && !line_editor && t.at_shell_prompt();
         t.clear_display(preserve);
         drop(t);
         if editor {
             self.write(pane, vec![0x0c]);
+        } else if line_editor {
+            self.write(pane, CONSOLE_CLEAR_SCREEN_KEY.to_vec());
         }
         self.dirty = true;
     }

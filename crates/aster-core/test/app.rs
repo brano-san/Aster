@@ -3372,6 +3372,25 @@ fn clear_writes_only_to_a_known_local_line_editor() {
 }
 
 #[test]
+fn clear_asks_powershell_on_a_console_transport_to_redraw_its_prompt_at_the_top() {
+    let mut actual = Vec::new();
+    for command in ["powershell.exe", "pwsh.exe", "cmd.exe"] {
+        let (mut a, mut gfx) = app();
+        a.open_tab(Profile::new("shell", "Local", command, &[]));
+        a.frame(&mut gfx, false);
+        let terminal = a.focused_terminal().unwrap().clone();
+        terminal.lock().set_transport_repaints(true);
+        terminal.lock().feed(b"first\r\nsecond\r\nprompt> abc");
+        a.take_effects();
+        a.run(Action::Clear);
+        let cleared = terminal.lock().screen_text();
+        actual.push((writes(&a.take_effects()), cleared.trim().to_owned()));
+    }
+    let key = b"\x1b[17;29;0;1;8;1_\x1b[76;38;108;1;8;1_\x1b[76;38;108;0;8;1_\x1b[17;29;0;0;0;1_".to_vec();
+    assert_eq!(actual, [(vec![key.clone()], String::new()), (vec![key], String::new()), (vec![], "prompt> abc".into())]);
+}
+
+#[test]
 fn clear_preserves_the_local_prompt_and_input_without_replaying_old_output() {
     let (mut a, mut gfx) = app();
     a.open_tab(Profile::new("shell", "Local", "powershell.exe", &[]));
