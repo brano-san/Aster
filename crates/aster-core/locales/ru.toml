@@ -1033,6 +1033,8 @@
 "editing stopped after {saves} saves" = "правка остановлена, сохранений: {saves}"
 "[Process exited with code {code}. Press any key to close.]" = "[Процесс завершился с кодом {code}. Нажмите любую клавишу, чтобы закрыть.]"
 "[Process exited. Press any key to close.]" = "[Процесс завершился. Нажмите любую клавишу, чтобы закрыть.]"
+"[Process exited with code {code}. Press any key to reconnect.]" = "[Процесс завершился с кодом {code}. Нажмите любую клавишу для повторного подключения.]"
+"[Process exited. Press any key to reconnect.]" = "[Процесс завершился. Нажмите любую клавишу для повторного подключения.]"
 "[Process exited with code {code}. Enter to rerun, S to open shell here.]" = "[Процесс завершился с кодом {code}. Enter — повторить, S — открыть оболочку здесь.]"
 "[Process exited. Enter to rerun, S to open shell here.]" = "[Процесс завершился. Enter — повторить, S — открыть оболочку здесь.]"
 "[Reconnecting in 1 second. Press any key to cancel.]" = "[Повторное подключение через секунду. Нажмите любую клавишу для отмены.]"

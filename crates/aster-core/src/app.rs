@@ -290,6 +290,13 @@ impl Pane {
         !self.profile.viewer && !self.files_only && self.reconnect_at.is_none() && !self.task_paused && !self.disconnected
     }
 
+    pub(crate) fn reconnects_on_key(&self) -> bool {
+        self.profile.ssh.is_some() && !self.profile.viewer && self.retry_launch.is_some() && self.task_launch.is_none()
+            && self.profile.on_exit != OnExit::Reconnect
+            && self.profile.ssh_options.as_ref().and_then(|o| o.remote_session) != Some(true)
+            && matches!(self.exited, Some(None | Some(255)))
+    }
+
     pub(crate) fn cwd_probe_pid(&self) -> Option<u32> {
         let local = self.profile.is_local() && !self.profile.id.starts_with("ssh:") && !self.profile.is_wsl();
         self.pid.filter(|&pid| pid != 0 && local && !self.profile.viewer && self.exited.is_none())
@@ -1776,7 +1783,11 @@ impl App {
             return;
         }
         if p.exited.is_some() {
-            if p.task_launch.is_none() && !p.profile.viewer { self.close_pane(pane); }
+            if p.reconnects_on_key() {
+                self.restart_session(pane);
+            } else if p.task_launch.is_none() && !p.profile.viewer {
+                self.close_pane(pane);
+            }
             return;
         }
         if self.config.terminal.scroll_on_input {
@@ -4553,8 +4564,11 @@ impl App {
                 self.schedule_timer();
             }
             _ => {
+                let reconnects = p.reconnects_on_key();
                 let notice = match (p.task_launch.is_some(), code) {
                     (_, _) if failed => crate::i18n::t("Disconnected — Enter to reconnect").to_owned(),
+                    (_, Some(c)) if reconnects => crate::i18n::tf("[Process exited with code {code}. Press any key to reconnect.]", &[("code", &c.to_string())]),
+                    (_, None) if reconnects => crate::i18n::t("[Process exited. Press any key to reconnect.]").to_owned(),
                     (_, Some(127)) if persistent => crate::i18n::t("The multiplexer is not installed on the server").to_owned(),
                     (true, Some(c)) => crate::i18n::tf("[Process exited with code {code}. Enter to rerun, S to open shell here.]", &[("code", &c.to_string())]),
                     (true, None) => crate::i18n::t("[Process exited. Enter to rerun, S to open shell here.]").to_owned(),

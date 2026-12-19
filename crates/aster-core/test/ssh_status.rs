@@ -83,6 +83,39 @@ fn a_reconnecting_profile_shows_the_countdown_and_a_failed_spawn_shows_its_messa
 }
 
 #[test]
+fn a_failed_ssh_session_reconnects_on_any_key_instead_of_closing() {
+    let (mut a, pane) = ssh_app(OnExit::Auto);
+    a.set_pane_pid(pane, 42);
+    a.exited(pane, Some(255));
+    assert!(a.panes[&pane].terminal.lock().buffer_text().contains("Press any key to reconnect"));
+    a.on_event(crate::input::Event::Char('x'));
+    assert!(a.panes.contains_key(&pane));
+    assert!(a.panes[&pane].exited.is_none());
+    assert!(a.take_effects().iter().any(|e| matches!(e, crate::app::Effect::Spawn { pane: p, reconnecting: true, .. } if *p == pane)));
+    assert_eq!(a.pane_ssh_status(pane), Some(&Status::Connecting { attempt: 1 }));
+    a.spawn_failed(pane, "SSH handshake with box:22 timed out after 20000 ms");
+    a.write(pane, b"\r".to_vec());
+    assert!(a.panes.contains_key(&pane));
+    assert!(a.take_effects().iter().any(|e| matches!(e, crate::app::Effect::Spawn { .. })));
+}
+
+#[test]
+fn a_cleanly_ended_or_cancelled_ssh_session_still_closes_on_a_key() {
+    let (mut a, pane) = ssh_app(OnExit::Keep);
+    a.set_pane_pid(pane, 42);
+    a.exited(pane, Some(0));
+    a.write(pane, b"x".to_vec());
+    assert!(!a.panes.contains_key(&pane));
+    let (mut a, pane) = ssh_app(OnExit::Reconnect);
+    a.set_pane_pid(pane, 42);
+    a.exited(pane, Some(255));
+    a.on_event(crate::input::Event::Char('x'));
+    assert!(a.panes.contains_key(&pane));
+    a.on_event(crate::input::Event::Char('x'));
+    assert!(!a.panes.contains_key(&pane));
+}
+
+#[test]
 fn local_panes_have_no_ssh_status() {
     let mut a = App::new(Config::default(), vec![Profile::new("local:a", "A", "a.exe", &[])], true, None, Arc::new(|| {}));
     a.set_viewport(1000, 700, 1.0);
