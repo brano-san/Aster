@@ -132,7 +132,7 @@ fn dense_unicode_highlights_keep_priority_and_adjacent_ranges() {
     let input = "é界a界b".repeat(2000);
     let spans = line_matches(&rules, &input);
     assert_eq!(spans.len(), 8000);
-    for (i, chunk) in spans.chunks_exact(4).enumerate() {
+    for (i, chunk) in spans.as_chunks::<4>().0.iter().enumerate() {
         let start = i * 5;
         let expected = [(0, 1, 1), (1, 3, 0), (3, 4, 2), (4, 5, 2)];
         for (&(a, b, color), (from, to, rule)) in chunk.iter().zip(expected) {

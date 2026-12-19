@@ -210,7 +210,7 @@ impl Decoder {
                 if let Some(nibble) = (byte as char).to_digit(16) {
                     digits.push(nibble as u8);
                     if digits.len() == 14 {
-                        let decoded: Vec<u8> = digits.chunks_exact(2).map(|p| p[0] * 16 + p[1]).collect();
+                        let decoded: Vec<u8> = digits.as_chunks::<2>().0.iter().map(|p| p[0] * 16 + p[1]).collect();
                         return self.header(&decoded, true);
                     } else { self.state = State::Hex(digits); }
                 } else { return self.bad(); }

@@ -59,7 +59,7 @@ pub fn bottom_up_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in (0..h as usize).rev() {
         raw.push(0);
-        raw.extend(rgba[y * w as usize * 4..(y + 1) * w as usize * 4].chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+        raw.extend(rgba[y * w as usize * 4..(y + 1) * w as usize * 4].as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]));
     }
     rgb_rows(w, h, &raw, crc32)
 }

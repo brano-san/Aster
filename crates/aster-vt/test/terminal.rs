@@ -40,7 +40,7 @@ fn two_hundred_mib_of_output_meets_feed_budget_and_preserves_producer_tail() {
     let (mut read, mut write) = std::io::pipe().unwrap();
     let producer = std::thread::spawn(move || {
         let mut block = vec![b'x'; CHUNK];
-        for line in block.chunks_exact_mut(128) { line[126..].copy_from_slice(b"\r\n"); }
+        for line in block.as_chunks_mut::<128>().0 { line[126..].copy_from_slice(b"\r\n"); }
         for _ in 0..COUNT - 1 { write.write_all(&block).unwrap(); }
         let tail = b"\r\nproducer completed\r\n";
         block[CHUNK - tail.len()..].copy_from_slice(tail);

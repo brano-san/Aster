@@ -283,7 +283,7 @@ struct Burst {
 impl Read for Burst {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.left == 0 { return Ok(0); }
-        for pair in out.chunks_exact_mut(2) { pair.copy_from_slice(b"x\n"); }
+        for pair in out.as_chunks_mut::<2>().0 { pair.copy_from_slice(b"x\n"); }
         self.left -= 1;
         let _ = self.sent.send(out.len());
         Ok(out.len())

@@ -523,7 +523,7 @@ mod hex {
             return Err(de::Error::custom("invalid hexadecimal output length"));
         }
         text.as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|pair| {
                 let nibble = |byte: u8| {
                     (byte as char)

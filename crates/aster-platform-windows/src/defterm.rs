@@ -63,7 +63,7 @@ fn random_token() -> io::Result<String> {
 fn encode_offer(handles: [usize; 4]) -> [u8; OFFER_LEN] {
     let mut offer = [0; OFFER_LEN];
     offer[..OFFER_MAGIC.len()].copy_from_slice(OFFER_MAGIC);
-    for (field, handle) in offer[OFFER_MAGIC.len()..].chunks_exact_mut(8).zip(handles) {
+    for (field, handle) in offer[OFFER_MAGIC.len()..].as_chunks_mut::<8>().0.iter_mut().zip(handles) {
         field.copy_from_slice(&(handle as u64).to_le_bytes());
     }
     offer
@@ -72,8 +72,8 @@ fn encode_offer(handles: [usize; 4]) -> [u8; OFFER_LEN] {
 fn decode_offer(offer: [u8; OFFER_LEN]) -> io::Result<[usize; 4]> {
     if !offer.starts_with(OFFER_MAGIC) { return Err(io::ErrorKind::InvalidData.into()); }
     let mut handles = [0; 4];
-    for (handle, field) in handles.iter_mut().zip(offer[OFFER_MAGIC.len()..].chunks_exact(8)) {
-        *handle = usize::try_from(u64::from_le_bytes(field.try_into().unwrap())).map_err(|_| io::ErrorKind::InvalidData)?;
+    for (handle, field) in handles.iter_mut().zip(offer[OFFER_MAGIC.len()..].as_chunks::<8>().0) {
+        *handle = usize::try_from(u64::from_le_bytes(*field)).map_err(|_| io::ErrorKind::InvalidData)?;
         if *handle == 0 || *handle == usize::MAX { return Err(io::ErrorKind::InvalidData.into()); }
     }
     Ok(handles)

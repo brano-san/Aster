@@ -26,7 +26,7 @@ fn adjacent_device_replies_are_batched_and_charged_without_reordering() {
     queue.push((2, 1, VtEvent::Write(vec![10])));
     assert_eq!(queue.messages.len(), 6);
     let Some((_, _, VtEvent::Write(data))) = queue.pop() else { panic!() };
-    assert!(data.chunks_exact(8).enumerate().all(|(i, part)| part == [i as u8; 8]));
+    assert!(data.as_chunks::<8>().0.iter().enumerate().all(|(i, part)| *part == [i as u8; 8]));
     assert_eq!(queue.bytes, 6);
     assert_eq!(queue.extract(2).len(), 4);
     assert_eq!(queue.bytes, 1);

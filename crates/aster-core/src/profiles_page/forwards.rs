@@ -44,7 +44,7 @@ impl ProfileEditor {
     pub(super) fn ssh_forwards(&self) -> Result<Option<Vec<ForwardRule>>, String> {
         let fields: Vec<_> = self.fields().filter(|field| field.id.is_forward()).collect();
         let mut rules = Vec::new();
-        for (index, fields) in fields.chunks_exact(FIELDS).enumerate() {
+        for (index, fields) in fields.as_chunks::<FIELDS>().0.iter().enumerate() {
             let kind = enum_value(&fields[0].value).unwrap_or_default();
             let destination = (kind != ForwardKind::Dynamic).then(|| fields[2].value.trim().to_owned());
             let rule = ForwardRule { kind, listen: fields[1].value.trim().into(), destination, description: fields[3].value.trim().into() };

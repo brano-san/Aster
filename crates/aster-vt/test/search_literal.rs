@@ -43,7 +43,7 @@ fn round1_literal_preserves_offsets_across_batches_in_both_case_modes() {
         let pattern = search(&query);
         let mut tail = Tail::default();
         let mut starts = Vec::new();
-        for (i,row) in text.as_bytes().chunks_exact(16).enumerate() {
+        for (i,row) in text.as_bytes().as_chunks::<16>().0.iter().enumerate() {
             tail.row(i as i64,std::str::from_utf8(row).unwrap(),i != 4095,query.len()-1,&|s,f| {
                 for (j,_) in search(s).match_indices(&pattern) { f(j..j+pattern.len()); }
             },|span| starts.push(span.start.0 as usize*16 + span.start.1));

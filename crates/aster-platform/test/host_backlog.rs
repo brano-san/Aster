@@ -16,7 +16,7 @@ fn replay_delay_allows_small_blocks_and_preserves_order() {
         Ok(())
     }).unwrap());
     assert_eq!(bytes.len(), 66 * 1024);
-    for (index, block) in bytes.chunks_exact(1024).enumerate() {
+    for (index, block) in bytes.as_chunks::<1024>().0.iter().enumerate() {
         assert!(block.iter().all(|b| *b == index as u8));
     }
 }

@@ -123,7 +123,7 @@ impl Raw {
         if self.kind != REG_SZ.0 || !self.bytes.len().is_multiple_of(2) {
             return false;
         }
-        let words: Vec<_> = self.bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).take_while(|&word| word != 0).collect();
+        let words: Vec<_> = self.bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).take_while(|&word| word != 0).collect();
         OsString::from_wide(&words).to_str().is_some_and(|stored| stored.eq_ignore_ascii_case(value))
     }
 }

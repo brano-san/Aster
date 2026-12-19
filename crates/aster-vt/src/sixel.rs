@@ -85,14 +85,14 @@ pub fn decode(data: &[u8], transparent: bool, cancel: &AtomicBool) -> Option<Bit
     if !transparent {
         for row in pixels.chunks_exact_mut(w*4) {
             if cancel.load(Ordering::Relaxed) { return None; }
-            for p in row.chunks_exact_mut(4) { p.copy_from_slice(&background); }
+            for p in row.as_chunks_mut::<4>().0 { p.copy_from_slice(&background); }
         }
     }
     walk(data, cancel, |x,y,count,bits,color| {
         for bit in 0..6 {
             if bits & (1 << bit) == 0 { continue; }
             let start = ((y+bit)*w+x)*4;
-            for dest in pixels[start..start+count*4].chunks_exact_mut(4) { dest.copy_from_slice(&color); }
+            for dest in pixels[start..start+count*4].as_chunks_mut::<4>().0 { dest.copy_from_slice(&color); }
         }
     })?;
     crate::bitmap::raw(size, pixels, true, cancel).ok()

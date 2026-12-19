@@ -95,7 +95,7 @@ fn bitmap(source_size: [u32; 2], decoded: [u32; 2], mut pixels: Vec<u8>, format:
     if size == decoded && matches!(format,Pixels::Rgba) {
         for row in pixels.chunks_exact_mut(w * stride) {
             check(cancel)?;
-            for pixel in row.chunks_exact_mut(4) {
+            for pixel in row.as_chunks_mut::<4>().0 {
                 let rgba = format.rgba(pixel);
                 pixel.copy_from_slice(&rgba);
             }

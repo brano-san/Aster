@@ -6,7 +6,7 @@ members = ["crates/*", "tools/aster-sign", "tools/aster-bench"]
 version = "0.18.2"
 edition = "2021"
 license = "MIT"
-rust-version = "1.87"
+rust-version = "1.90"
 
 [workspace.dependencies]
 aster-gfx = { path = "crates/aster-gfx" }

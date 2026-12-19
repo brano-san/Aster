@@ -450,7 +450,7 @@ fn publish_capture(path: &std::path::Path, frame: aster_platform::capture::Frame
     let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
     for row in pixels.chunks_exact((width as usize * 4).max(1)) {
         raw.push(0);
-        raw.extend(row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
+        raw.extend(row.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
     }
     aster_platform::atomic_file::write::<crate::Windows>(path, &png(width, height, &raw))
 }
