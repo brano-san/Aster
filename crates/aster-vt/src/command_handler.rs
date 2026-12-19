@@ -45,6 +45,20 @@ pub(crate) struct DeferredMarks(VecDeque<(u64, CommandMark, bool, Option<String>
 pub(crate) struct KeyboardStacks([VecDeque<KeyboardModes>; 2]);
 
 impl HandlerWithMarks<'_> {
+    fn repair_wide_cells(&mut self) {
+        let bg = self.term.grid().cursor.template.bg;
+        let line = self.term.grid().cursor.point.line;
+        let row = &mut self.term.grid_mut()[line][..];
+        let last = row.len() - 1;
+        for column in 0..row.len() {
+            let flags = row[column].flags;
+            let broken = flags.contains(crate::Flags::WIDE_CHAR) && !row.get(column + 1).is_some_and(|next| next.flags.contains(crate::Flags::WIDE_CHAR_SPACER))
+                || flags.contains(crate::Flags::WIDE_CHAR_SPACER) && (column == 0 || !row[column - 1].flags.contains(crate::Flags::WIDE_CHAR))
+                || flags.contains(crate::Flags::LEADING_WIDE_CHAR_SPACER) && column != last;
+            if broken { row[column] = bg.into(); }
+        }
+    }
+
     fn input_cell(&mut self, c: char) {
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         if self.matched.as_ref().is_some_and(|m| m.deferred) && self.term.grid().cursor.input_needs_wrap && !self.term.mode().contains(TermMode::LINE_WRAP) { self.before_overwrite(); }
@@ -59,7 +73,10 @@ impl HandlerWithMarks<'_> {
         if !c.is_ascii() && c.width() == Some(0) {
             let at = crate::graphemes::Clusters::previous(self.term).unwrap_or(self.term.grid().cursor.point);
             self.clusters.combine(&mut self.term.grid_mut()[at],c);
-        } else { self.term.input(c); }
+        } else {
+            self.term.input(c);
+            if self.term.mode().contains(TermMode::INSERT) { self.repair_wide_cells(); }
+        }
         if self.detect_progress && !alt && !self.marks.prompt_open { self.progress.input(self.term, c); }
         if self.private && c.width() == Some(0) {
             let at = crate::graphemes::Clusters::previous(self.term).unwrap_or(self.term.grid().cursor.point);
@@ -534,6 +551,7 @@ impl Handler for HandlerWithMarks<'_> {
     fn erase_chars(&mut self, count: usize) {
         self.before_overwrite();
         self.term.erase_chars(count);
+        self.repair_wide_cells();
         let line = self.term.grid().cursor.point.line;
         self.marks.erase_input_rows(self.term, line, line);
     }
@@ -553,17 +571,11 @@ impl Handler for HandlerWithMarks<'_> {
         self.marks.erase_input_rows(self.term, line, line);
         let cursor = self.term.grid().cursor.point;
         self.term.delete_chars(count.min(self.term.columns() - cursor.column.0));
-        let row = &mut self.term.grid_mut()[line];
-        if row[cursor.column].flags.contains(crate::Flags::WIDE_CHAR_SPACER) {
-            row[cursor.column] = Default::default();
-        }
-        if cursor.column.0 > 0 && row[cursor.column - 1].flags.contains(crate::Flags::WIDE_CHAR) {
-            row[cursor.column - 1] = Default::default();
-        }
+        self.repair_wide_cells();
         self.marks.trim_input(self.term, false);
     }
     fn move_backward(&mut self, count: usize) { self.before_overwrite(); self.term.move_backward(count); }
-    fn insert_blank(&mut self, count: usize) { self.before_overwrite(); self.term.insert_blank(count); }
+    fn insert_blank(&mut self, count: usize) { self.before_overwrite(); self.term.insert_blank(count); self.repair_wide_cells(); }
     fn goto_line(&mut self, line: i32) { self.observe_line(true); self.term.goto_line(line); }
     fn move_up(&mut self, count: usize) { self.observe_line(true); self.term.move_up(count); }
     fn move_down(&mut self, count: usize) { self.observe_line(true); self.term.move_down(count); }

@@ -1526,3 +1526,43 @@ fn growing_a_full_screen_still_brings_history_down() {
     assert_eq!(t.screen_text(), "one\ntwo\nthree\nfour\nfive");
     assert_eq!(t.history(), 0);
 }
+
+fn wide_cells(t: &Terminal, line: i32) -> String {
+    let grid = t.term.grid();
+    (0..grid.columns()).map(|c| {
+        let cell = &grid[Line(line)][Column(c)];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) { '_' }
+        else if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) { '<' }
+        else if cell.flags.contains(Flags::WIDE_CHAR) { 'W' }
+        else if cell.c == ' ' { '.' }
+        else { cell.c }
+    }).collect()
+}
+
+#[test]
+fn row_shifting_never_splits_a_wide_character() {
+    let cases: [(&str, &str); 7] = [
+        ("\x1b[1;5H\u{cdf7}\x08\x1b[4hXM", ".....XM..."),
+        ("\x1b[1;5H\u{cdf7}\x08\x1b[4h\u{cdf7}", ".....W_..."),
+        ("\x1b[1;5H\u{cdf7}\x08\x08\x1b[4hXM", "....XMW_.."),
+        ("\x1b[1;5H\u{cdf7}\x08\x1b[@", ".........."),
+        ("\x1b[1;8H\u{cdf7}\x1b[1;1H\x1b[2@", ".........."),
+        ("\x1b[1;5H\u{cdf7}\x1b[1;5H\x1b[X", ".........."),
+        ("\x1b[1;5H\u{cdf7}ab\x1b[1;6H\x1b[P", ".....ab..."),
+    ];
+    for (input, expected) in cases {
+        let (mut t, _) = term(10, 2);
+        t.feed(input.as_bytes());
+        assert_eq!(wide_cells(&t, 0), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn insert_mode_split_then_narrower_screen_keeps_the_cursor_on_a_whole_cell() {
+    let (mut t, _) = term(20, 3);
+    t.feed("\x1b[1;11H\u{cdf7}\x08\x1b[4hX".as_bytes());
+    t.resize(Size::new(12, 3));
+    let grid = t.term.grid();
+    assert!(!grid[grid.cursor.point].flags.contains(Flags::WIDE_CHAR_SPACER));
+    let _ = t.screen_text();
+}
