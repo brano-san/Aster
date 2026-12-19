@@ -22,7 +22,7 @@ swash = { workspace = true, features = ["std", "render"] }
 unicode-bidi = { workspace = true, features = ["hardcoded-data", "std"] }
 unicode-segmentation.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
-zbus = { workspace = true, features = ["tokio"] }
+zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 aster-vt.workspace = true

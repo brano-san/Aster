@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::{OwnedObjectPath, Variant};
 use zbus::{connection::Builder, interface, Connection};
 
 const APP_PATH: &str = "/org/a11y/atspi/accessible/root";
@@ -229,13 +229,13 @@ async fn bus_connection() -> zbus::Result<Connection> {
     {
         Some(address) => address,
         None => {
-            let session = Builder::session()?.method_timeout(TIMEOUT).build().await?;
+            let session = Builder::session().method_timeout(TIMEOUT).build().await?;
             let proxy =
                 zbus::Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").await?;
             proxy.call("GetAddress", &()).await?
         }
     };
-    Builder::address(address.as_str())?
+    Builder::address(address.as_str())
         .method_timeout(TIMEOUT)
         .build()
         .await
@@ -429,7 +429,7 @@ async fn publish(
                 "ChildrenChanged",
                 "add",
                 index(root_index),
-                Value::from((service.bus.as_str(), root.path())),
+                Variant::from((service.bus.as_str(), root.path())),
             )
             .await?
         }
@@ -441,7 +441,7 @@ async fn publish(
                 "ChildrenChanged",
                 "remove",
                 index(root_index),
-                Value::from((service.bus.as_str(), root.path())),
+                Variant::from((service.bus.as_str(), root.path())),
             )
             .await?
         }
@@ -522,9 +522,9 @@ impl Change {
             _ => OBJECT_EVENT,
         };
         let payload = match &self.data {
-            Payload::Empty => Value::from(0i32),
-            Payload::Child(child) => Value::from((service.bus.as_str(), child.path())),
-            Payload::Text(text) => Value::from(text.as_str()),
+            Payload::Empty => Variant::from(0i32),
+            Payload::Child(child) => Variant::from((service.bus.as_str(), child.path())),
+            Payload::Text(text) => Variant::from(text.as_str()),
         };
         emit(
             connection,
@@ -546,7 +546,7 @@ async fn emit(
     member: &str,
     detail: &str,
     first: i32,
-    data: Value<'_>,
+    data: Variant<'_>,
 ) -> zbus::Result<()> {
     let second = if member == "TextChanged" {
         data.downcast_ref::<&str>()
@@ -565,7 +565,7 @@ async fn emit(
                 first,
                 second,
                 data,
-                HashMap::<&str, Value<'_>>::new(),
+                HashMap::<&str, Variant<'_>>::new(),
             ),
         )
         .await

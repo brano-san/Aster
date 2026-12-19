@@ -1,6 +1,6 @@
 use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
-use zbus::zvariant::OwnedFd;
+use zbus::OwnedFd;
 
 async fn inhibit() -> zbus::Result<OwnedFd> {
     let bus = zbus::Connection::system().await?;

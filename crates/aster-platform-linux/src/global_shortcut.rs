@@ -8,7 +8,7 @@ use std::task::Poll;
 use std::time::Duration;
 use zbus::{Connection, Proxy};
 use zbus::export::futures_core::Stream;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
 const PATH: &str = "/org/freedesktop/portal/desktop";
@@ -16,10 +16,10 @@ const INTERFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
 const ACTION: &str = "toggle-window";
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
-type Properties = HashMap<String, OwnedValue>;
+type Properties = HashMap<String, OwnedVariant>;
 
 async fn connect() -> Result<Connection, Error> {
-    Ok(zbus::connection::Builder::session()?.method_timeout(Duration::from_secs(3)).build().await?)
+    Ok(zbus::connection::Builder::session().method_timeout(Duration::from_secs(3)).build().await?)
 }
 
 async fn probe() -> Result<Connection, Error> {
@@ -70,7 +70,7 @@ async fn while_open<T>(closed: &mut (impl Stream + Unpin), task: impl Future<Out
     }).await
 }
 
-async fn response<B: zbus::export::serde::Serialize + zbus::zvariant::DynamicType>(
+async fn response<B: zbus::export::serde::Serialize + zbus::DynamicType>(
     bus: &Connection, portal: &Proxy<'_>, token: &str, method: &str, body: &B,
 ) -> Result<Properties, Error> {
     let sender = bus.unique_name().ok_or("missing bus name")?.as_str().trim_start_matches(':').replace('.', "_");
@@ -96,15 +96,15 @@ impl Drop for Registration {
 async fn listen(trigger: String, description: String, bound: &AtomicBool, mut registration: Registration, activate: impl Fn()) -> Result<(), Error> {
     let bus = probe().await?;
     let portal = Proxy::new(&bus, SERVICE, PATH, INTERFACE).await?;
-    let options = HashMap::from([("handle_token", Value::from("create")), ("session_handle_token", Value::from("aster"))]);
+    let options = HashMap::from([("handle_token", Variant::from("create")), ("session_handle_token", Variant::from("aster"))]);
     let mut info = response(&bus, &portal, "create", "CreateSession", &(options,)).await?;
     let handle = String::try_from(info.remove("session_handle").ok_or("missing shortcut session")?)?;
     let path = OwnedObjectPath::try_from(handle)?;
     let session = Proxy::new(&bus, SERVICE, path.as_str(), "org.freedesktop.portal.Session").await?;
     let mut closed = session.receive_signal("Closed").await?;
     let mut activations = portal.receive_signal("Activated").await?;
-    let shortcut = HashMap::from([("description", Value::from(description)), ("preferred_trigger", Value::from(trigger))]);
-    let options = HashMap::from([("handle_token", Value::from("bind"))]);
+    let shortcut = HashMap::from([("description", Variant::from(description)), ("preferred_trigger", Variant::from(trigger))]);
+    let options = HashMap::from([("handle_token", Variant::from("bind"))]);
     let mut info = while_open(&mut closed, response(&bus, &portal, "bind", "BindShortcuts", &(&path, [(ACTION, shortcut)].as_slice(), "", options))).await.ok_or("shortcut session closed")??;
     let shortcuts = Vec::<(String, Properties)>::try_from(info.remove("shortcuts").ok_or("missing shortcut bindings")?)?;
     if !shortcuts.iter().any(|(id, _)| id == ACTION) { return Err("global shortcut was not bound".into()); }

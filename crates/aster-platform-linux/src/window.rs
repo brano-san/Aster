@@ -17,7 +17,6 @@ use winit::cursor::CursorIcon as WinitCursor;
 use winit::data_transfer::{DataTransferSend, DataTransferSendBuilder, TypeHint};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton as WinitButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::run_on_demand::EventLoopExtRunOnDemand;
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, ControlFlow, DndAction, EventLoop, EventLoopProxy, OwnedDisplayHandle};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::monitor::Fullscreen;
@@ -661,7 +660,7 @@ impl WindowSystem for LinuxWindows {
             ready_waker.wake();
         }));
         let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, shortcut: None, hotkey_tx, hotkeys, notification_tx, notification_events, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, transfers: Transfers::default(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
-        self.event_loop.run_app_on_demand(&mut app).map_err(|e| PlatformError::new(-1, format!("event loop: {e}")))?;
+        self.event_loop.run_on_demand_ext().ok_or_else(|| PlatformError::new(-1, "event loop cannot run on demand"))?.run_app_on_demand(&mut app).map_err(|e| PlatformError::new(-1, format!("event loop: {e}")))?;
         app.error.map_or(Ok(()), Err)
     }
 }
@@ -913,7 +912,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                     }
                     Command::PastePrimary(window, target) => {
                         if let Some(ext) = primary_selection(el) {
-                            match ext.primary_selection().and_then(|id| id.map(|id| el.fetch_data_transfer(id, &TypeHint::Plaintext)).transpose()) {
+                            match ext.primary_selection().map_err(|e| e.to_string()).and_then(|id| id.map(|id| el.fetch_data_transfer(id, &TypeHint::Plaintext).map_err(|e| e.to_string())).transpose()) {
                                 Ok(Some(serial)) => { self.transfers.clipboard.insert(serial, ClipboardRequest { reading: None, window, deadline: Instant::now() + TRANSFER_TIMEOUT, target: ClipboardTarget::Primary(target) }); }
                                 Ok(None) => {}
                                 Err(e) => tracing::debug!("cannot read primary selection: {e}"),

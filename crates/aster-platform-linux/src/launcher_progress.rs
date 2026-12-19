@@ -3,7 +3,7 @@ use aster_platform::WindowId;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use tokio::sync::watch;
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 type Windows = BTreeMap<WindowId, Progress>;
 static WINDOWS: OnceLock<watch::Sender<Windows>> = OnceLock::new();
@@ -29,9 +29,9 @@ async fn publish(mut receiver: watch::Receiver<Windows>) {
     while receiver.changed().await.is_ok() {
         let progress = receiver.borrow_and_update().values().max_by_key(|p| (p.state == ProgressState::Error, p.percent)).copied();
         let properties = std::collections::HashMap::from([
-            ("progress-visible", Value::from(progress.is_some())),
-            ("progress", Value::from(progress.map_or(0.0, |p| f64::from(p.percent) / 100.0))),
-            ("urgent", Value::from(progress.is_some_and(|p| p.state == ProgressState::Error))),
+            ("progress-visible", Variant::from(progress.is_some())),
+            ("progress", Variant::from(progress.map_or(0.0, |p| f64::from(p.percent) / 100.0))),
+            ("urgent", Variant::from(progress.is_some_and(|p| p.state == ProgressState::Error))),
         ]);
         connection = crate::desktop::bus_call(std::time::Duration::from_secs(3), async {
             let bus = match connection.take() {

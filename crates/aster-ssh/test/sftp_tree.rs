@@ -222,10 +222,10 @@ fn remote_links_are_skipped_and_removed_without_touching_targets() {
             Ok(Attrs { id, attrs })
         }
         delegate!(opendir, Handle, id: u32, path: String);
-        delegate!(readdir, Name, id: u32, handle: String);
+        delegate!(readdir, Name, id: u32, handle: SftpHandle);
         delegate!(open, Handle, id: u32, filename: String, pflags: OpenFlags, attrs: FileAttributes);
-        delegate!(read, Data, id: u32, handle: String, offset: u64, len: u32);
-        delegate!(close, Status, id: u32, handle: String);
+        delegate!(read, Data, id: u32, handle: SftpHandle, offset: u64, len: u32);
+        delegate!(close, Status, id: u32, handle: SftpHandle);
         delegate!(remove, Status, id: u32, filename: String);
         delegate!(rmdir, Status, id: u32, path: String);
     }

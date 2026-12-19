@@ -60,7 +60,7 @@ pub(crate) fn show(notification: &Notification) -> io::Result<Option<Event>> {
 fn close(id: u32) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(crate::desktop::bus_call(Duration::from_secs(3), async {
-        let bus = zbus::connection::Builder::session()?.method_timeout(Duration::from_secs(3)).build().await?;
+        let bus = zbus::connection::Builder::session().method_timeout(Duration::from_secs(3)).build().await?;
         let proxy = zbus::Proxy::new(&bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications").await?;
         proxy.call::<_, _, ()>("CloseNotification", &(id,)).await
     }))
