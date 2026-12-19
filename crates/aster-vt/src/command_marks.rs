@@ -727,17 +727,29 @@ impl Terminal {
         let mut end = absolute(terminal_cursor.point);
         end.column += usize::from(terminal_cursor.input_needs_wrap);
         let at = cursor.map_or(end, absolute);
+        let commands = &self.marks.commands;
         if let Some(running) = &self.marks.running {
             if let Some(start) = running.output {
-                if (running.input.unwrap_or(start)..=end).contains(&at) {
+                let floor = commands.last_key_value().map(|(_, c)| c.range.end);
+                if (self.block_start(running.input.unwrap_or(start), floor)..=end).contains(&at) {
                     return Some(MarkedCommand { id: running.saved_id.unwrap_or(self.marks.last_id.saturating_add(1)), input: running.input, output: start..end, text: &running.command });
                 }
             }
         }
-        let commands = &self.marks.commands;
-        let (&id, command) = commands.iter().rev().find(|(_, c)| (c.input.unwrap_or(c.range.start)..c.range.end).contains(&at))
+        let (&id, command) = commands.iter().rev().find(|&(&id, c)| (self.command_start(id, c)..c.range.end).contains(&at))
             .or_else(|| commands.last_key_value())?;
         Some(MarkedCommand { id, input: command.input, output: command.range.clone(), text: &command.command })
+    }
+
+    fn command_start(&self, id: u64, command: &Command) -> Position {
+        let floor = self.marks.commands.range(..id).next_back().map(|(_, c)| c.range.end);
+        self.block_start(command.input.unwrap_or(command.range.start), floor)
+    }
+
+    fn block_start(&self, start: Position, floor: Option<Position>) -> Position {
+        let line = Position { row: start.row, column: 0 };
+        let floor = floor.unwrap_or(Position { row: i64::MIN, column: 0 });
+        self.marks.prompts.range(floor..=start).next_back().map_or(line, |&prompt| prompt.min(line)).max(floor)
     }
 
     pub fn marked_command_id(&self, cursor: Option<Point>) -> Option<u64> { Some(self.marked_command_at(cursor)?.id) }
@@ -745,7 +757,8 @@ impl Terminal {
     pub fn command_block_at(&self, point: Point) -> Option<u64> {
         let block = self.marked_command_at(Some(point))?;
         let at = Position { row: self.marks.base + i64::from(point.line.0), column: point.column.0 };
-        (block.input.unwrap_or(block.output.start)..block.output.end).contains(&at).then_some(block.id)
+        let floor = self.marks.commands.range(..block.id).next_back().map(|(_, c)| c.range.end);
+        (self.block_start(block.input.unwrap_or(block.output.start), floor)..block.output.end).contains(&at).then_some(block.id)
     }
 
     fn block(&self, id: u64) -> Option<MarkedCommand<'_>> {

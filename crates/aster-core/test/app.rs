@@ -4759,3 +4759,34 @@ fn scrolling_repeated_rows_refreshes_changed_edges_and_matches_fresh_glyphs() {
     a.frame_at(&mut gfx, false, now);
     assert_eq!(expected, gfx.dl.instances);
 }
+
+#[test]
+fn right_clicking_anywhere_on_a_command_line_offers_its_block() {
+    let stream: &[u8] = b"\x1b]133;A\x1b\\PS D:\\P> \x1b]133;B\x1b\\\x1b[?25l\x1b[1;10H\x1b[93mecho\x1b[39;49m \x1b[37mone\x1b[0m\x1b[1;18H\x1b[?25h\r\n\x1b]133;C\x1b\\one\r\ntwo\r\n\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\PS D:\\P> \x1b]133;B\x1b\\";
+    let (mut a, mut g) = app();
+    a.open_tab(Profile::new("shell", "Local", "powershell.exe", &["-NoLogo"]));
+    a.frame(&mut g, false);
+    let pane = a.focused_pane().unwrap();
+    a.panes.get_mut(&pane).unwrap().pending = None;
+    a.panes[&pane].terminal.lock().feed(stream);
+    let mut offered = Vec::new();
+    for line in 0..4 {
+        hover_at(&mut a, &mut g, line, 1);
+        let (x, y) = a.mouse;
+        a.open_terminal_menu(x, y);
+        let menu = a.menu.as_ref().unwrap();
+        let first = menu.entries.iter().find_map(|e| if let crate::menu::Entry::Item { label, .. } = e { Some(label.to_string()) } else { None });
+        offered.push((first.unwrap(), menu.command.is_some()));
+        a.close_menu();
+    }
+    let block = ("Copy command output".to_owned(), true);
+    assert_eq!(offered, [block.clone(), block.clone(), block, ("Copy".to_owned(), false)]);
+    hover_at(&mut a, &mut g, 0, 1);
+    let (x, y) = a.mouse;
+    let target = a.command_target_at(x, y).unwrap();
+    a.take_effects();
+    a.command_target_action(target, Action::CopyCommandOutput);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(text) if text == "one\ntwo\n")));
+    a.command_target_action(target, Action::CopyCommandAndOutput);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(text) if text.ends_with("echo one\none\ntwo\n"))));
+}
