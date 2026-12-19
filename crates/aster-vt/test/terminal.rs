@@ -1498,3 +1498,31 @@ fn styled_burst_matches_eight_independent_parser_chunks() {
         assert_eq!(whole.term.grid()[crate::Line(line)][..],split.term.grid()[crate::Line(line)][..]);
     }
 }
+
+#[test]
+fn growing_the_screen_below_the_cursor_keeps_history_above() {
+    for marked in [false, true] {
+        for cols in [40, 60] {
+            let (mut t, _) = term(40, 5);
+            let prompt: &[u8] = if marked { b"\x1b]133;A\x07old>\r\n" } else { b"old>\r\n" };
+            for _ in 0..7 { t.feed(prompt); }
+            t.feed(b"\x1b[2J\x1b[Hnew>");
+            assert_eq!(t.history(), 7);
+            t.resize(Size::new(cols, 12));
+            assert_eq!(t.screen_text(), "new>", "marked {marked} cols {cols}");
+            assert_eq!(t.history(), 7);
+            t.feed(b"\r\nnext");
+            assert_eq!(t.screen_text(), "new>\nnext");
+        }
+    }
+}
+
+#[test]
+fn growing_a_full_screen_still_brings_history_down() {
+    let (mut t, _) = term(40, 3);
+    t.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+    assert_eq!(t.history(), 2);
+    t.resize(Size::new(40, 5));
+    assert_eq!(t.screen_text(), "one\ntwo\nthree\nfour\nfive");
+    assert_eq!(t.history(), 0);
+}

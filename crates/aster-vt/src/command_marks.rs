@@ -488,6 +488,9 @@ impl Marks {
 
     pub(crate) fn resize(&mut self, term: &mut Term<Listener>, size: Size, preserve_selection: bool) {
         let alt = term.mode().contains(TermMode::ALT_SCREEN);
+        if !alt && size.rows > term.screen_lines() && size.cols != term.columns() {
+            self.resize(term, Size::new(size.cols, term.screen_lines()), preserve_selection);
+        }
         let selection = if preserve_selection && !alt && size.cols != term.columns() {
             term.selection.as_ref().and_then(|selection| selection.to_range(term)).map(|range| {
                 let position = |point: Point| Position { row: self.base + i64::from(point.line.0), column: point.column.0 };
@@ -497,7 +500,7 @@ impl Marks {
             None
         };
         if !self.positions_present() && selection.is_none() {
-            term.resize(size);
+            resize_below_cursor(term, size);
             return;
         }
         let mut alt_grid = None;
@@ -509,7 +512,7 @@ impl Marks {
         }
         if size.cols == term.columns() {
             let previous = term.grid().cursor.point.line.0;
-            term.resize(size);
+            resize_below_cursor(term, size);
             self.base += i64::from(previous - term.grid().cursor.point.line.0);
             let bottom = self.base + size.rows as i64;
             let oldest = self.base - term.history_size() as i64;
@@ -961,6 +964,20 @@ impl Terminal {
     pub fn feed_saved_output(&mut self, bytes: &[u8]) {
         self.feed_replay_inner(bytes, true);
         self.marks.integrated = false;
+    }
+}
+
+fn resize_below_cursor(term: &mut Term<Listener>, size: Size) {
+    let rows = term.screen_lines();
+    let cursor = term.grid().cursor.point.line.0;
+    let keep_history = !term.mode().contains(TermMode::ALT_SCREEN) && size.rows > rows && size.cols == term.columns() && cursor + 1 < rows as i32;
+    term.resize(size);
+    let pulled = term.grid().cursor.point.line.0 - cursor;
+    if keep_history && pulled > 0 {
+        alacritty_terminal::vte::ansi::Handler::scroll_up(term, pulled as usize);
+        let grid = term.grid_mut();
+        grid.cursor.point.line -= pulled;
+        grid.saved_cursor.point.line = Line((grid.saved_cursor.point.line.0 - pulled).max(0));
     }
 }
 
