@@ -198,7 +198,7 @@ mod handoff_abi {
     #![allow(clippy::too_many_arguments)]
 
     use super::{c_void, HANDLE, HRESULT};
-    use windows_core::{interface, IUnknown, IUnknown_Vtbl};
+    use windows_core::{interface, IUnknown};
 
     #[interface("6F23DA90-15C5-4203-9DB0-64E73F1B1B00")]
     pub(super) unsafe trait ITerminalHandoff3: IUnknown {
@@ -249,7 +249,7 @@ impl ITerminalHandoff3_Impl for TerminalHandoff_Impl {
             }
             Err(error) => {
                 tracing::warn!(%error, "default terminal handoff failed");
-                error.raw_os_error().map_or(E_FAIL, |code| HRESULT::from_win32(code as u32))
+                error.raw_os_error().map_or(E_FAIL, |code| windows::Win32::Foundation::WIN32_ERROR(code as u32).to_hresult())
             }
         }
     }

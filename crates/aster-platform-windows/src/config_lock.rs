@@ -25,7 +25,7 @@ fn acquire(path: &Path, immediate: bool) -> io::Result<File> {
     let mut offset = OVERLAPPED::default();
     unsafe { LockFileEx(HANDLE(file.as_raw_handle()), flags, None, 1, 0, &mut offset) }
         .map_err(|error| {
-            if error.code() == windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_LOCK_VIOLATION.0) {
+            if error.code() == windows::Win32::Foundation::ERROR_LOCK_VIOLATION.to_hresult() {
                 io::Error::from(io::ErrorKind::WouldBlock)
             } else { io::Error::other(error) }
         })?;

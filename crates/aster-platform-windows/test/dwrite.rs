@@ -204,7 +204,7 @@ fn glyph_runs_reuse_storage_and_keep_cluster_positions() {
     eprintln!("labels=10000 growth={} run_bytes={} checksum={checksum:x}", GROWTH.get(), size_of::<Run>());
     assert!(GROWTH.get() < 64);
     assert!(size_of::<Run>() <= 48);
-    let mut runs = text.collector.runs.borrow_mut();
+    let mut runs = text.collector.runs.lock().unwrap_or_else(PoisonError::into_inner);
     runs.rows.reserve(4097);
     runs.glyphs.reserve(65537);
     runs.clear();

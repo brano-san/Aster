@@ -103,13 +103,13 @@ impl BackgroundBlur {
 
         let source = HSTRING::from(SOURCE);
         let parameter = CompositionEffectSourceParameter::Create(&source)?;
-        let effect: IGraphicsEffect = GaussianBlur { source: parameter.cast()? }.into();
+        let effect: IGraphicsEffect = GaussianBlur { source: parameter }.into();
         let properties = IIterable::<HSTRING>::from(vec![HSTRING::from(BLUR_AMOUNT)]);
         let brush = compositor.CreateEffectFactoryWithProperties(&effect, &properties)?.CreateBrush()?;
         brush.SetSourceParameter(&source, &compositor.CreateHostBackdropBrush()?)?;
 
         let visual = compositor.CreateSpriteVisual()?;
-        visual.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        visual.SetRelativeSizeAdjustment(Vector2 { x: 1.0, y: 1.0 })?;
         visual.SetBrush(&brush)?;
         let blur = Self { target, brush, controller: host.controller.clone(), _host_backdrop: host_backdrop };
         blur.target.SetRoot(&visual)?;
@@ -143,10 +143,9 @@ fn set_host_backdrop(hwnd: HWND, enabled: bool) -> Result<()> {
     unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &enabled as *const BOOL as _, size_of::<BOOL>() as u32) }
 }
 
-// The composition effect factory reads the Direct2D Gaussian blur description from this object.
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct GaussianBlur {
-    source: IGraphicsEffectSource,
+    source: CompositionEffectSourceParameter,
 }
 
 impl IGraphicsEffectSource_Impl for GaussianBlur_Impl {}
@@ -195,7 +194,7 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlur_Impl {
     }
 
     fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
-        if index == 0 { Ok(self.source.clone()) } else { Err(E_INVALIDARG.into()) }
+        if index == 0 { self.source.cast() } else { Err(E_INVALIDARG.into()) }
     }
 
     fn GetSourceCount(&self) -> Result<u32> {

@@ -3,7 +3,7 @@ use aster_gfx::font_plan::FontPlan;
 use aster_gfx::hash::FxHashMap;
 use aster_gfx::text::{FontFamily, FontMetrics, FontStyle, GlyphBitmap, GlyphKey, ShapedGlyph, ShapedText, TextBackend};
 use aster_platform::PlatformError;
-use std::cell::RefCell;
+use std::sync::{Mutex, PoisonError};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::slice::from_raw_parts;
@@ -51,7 +51,7 @@ impl Runs {
 
 #[implement(IDWriteTextRenderer)]
 struct Collector {
-    runs: RefCell<Runs>,
+    runs: Mutex<Runs>,
 }
 
 impl IDWritePixelSnapping_Impl for Collector_Impl {
@@ -84,7 +84,7 @@ impl IDWriteTextRenderer_Impl for Collector_Impl {
             let desc = desc.as_ref().unwrap_or(&empty);
             let Some(face) = (*run.fontFace).clone() else { return Ok(()) };
             let n = run.glyphCount as usize;
-            let mut runs = self.runs.borrow_mut();
+            let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
             let start = runs.glyphs.len();
             #[cfg(test)]
             {
@@ -239,7 +239,7 @@ impl DWriteText {
             let icon_family = if has(w!("Segoe Fluent Icons")) { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
             let mono_family = default_mono_family(has);
             let typography = Self::typography(&factory, &FontPlan::default()).map_err(err)?;
-            let collector = ComObject::new(Collector { runs: RefCell::default() });
+            let collector = ComObject::new(Collector { runs: Mutex::default() });
             let renderer: IDWriteTextRenderer = collector.to_interface();
             Ok(Self {
                 factory,
@@ -536,16 +536,16 @@ impl TextBackend for DWriteText {
                     return;
                 }
             }
-            self.collector.runs.borrow_mut().clear();
+            self.collector.runs.lock().unwrap_or_else(PoisonError::into_inner).clear();
             if layout.Draw(None, &self.renderer, 0.0, 0.0).is_err() {
-                self.collector.runs.borrow_mut().clear();
+                self.collector.runs.lock().unwrap_or_else(PoisonError::into_inner).clear();
                 return;
             }
             let mut m = DWRITE_TEXT_METRICS::default();
             if layout.GetMetrics(&mut m).is_ok() {
                 out.width = m.widthIncludingTrailingWhitespace;
             }
-            std::mem::take(&mut *self.collector.runs.borrow_mut())
+            std::mem::take(&mut *self.collector.runs.lock().unwrap_or_else(PoisonError::into_inner))
         };
         let base_y = runs.rows.first().map_or(0.0, |r| r.y);
         for r in &runs.rows {
@@ -578,7 +578,7 @@ impl TextBackend for DWriteText {
             }
         }
         runs.clear();
-        self.collector.runs.replace(runs);
+        *self.collector.runs.lock().unwrap_or_else(PoisonError::into_inner) = runs;
     }
 
     fn rasterize(&mut self, key: GlyphKey, out: &mut GlyphBitmap) -> bool {

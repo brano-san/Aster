@@ -39,7 +39,7 @@ pub fn load(path: &Path, remove: bool, limit: usize) -> io::Result<Vec<u8>> {
         if actual != path { return Err(invalid()); }
         let bytes = read(&file, limit)?;
         if remove {
-            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
             SetFileInformationByHandle(handle, FileDispositionInfo, (&disposition as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of_val(&disposition) as u32)?;
         }
         Ok(bytes)

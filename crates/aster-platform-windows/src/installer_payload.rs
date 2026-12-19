@@ -28,7 +28,7 @@ fn rename(file: &File, destination: &Path) -> io::Result<()> {
 }
 
 fn discard(file: &File, path: &Path) {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     if let Err(error) = unsafe {
         SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo, (&raw const info).cast(), size_of_val(&info) as u32)
     } {

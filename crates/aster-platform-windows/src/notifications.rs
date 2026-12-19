@@ -126,7 +126,7 @@ pub(crate) fn withdraw(ticket: u64) -> windows::core::Result<()> {
     ToastNotificationManager::History()?.RemoveGroupedTagWithId(&HSTRING::from(format!("{ticket:x}")), &group(), &id)
 }
 
-pub(crate) fn toast(notification: &Notification, clicked: impl Fn() + Send + 'static, dismissed: impl Fn(NotificationEnd) + Send + 'static) -> windows::core::Result<Option<ToastNotification>> {
+pub(crate) fn toast(notification: &Notification, clicked: impl Fn() + Send + Sync + 'static, dismissed: impl Fn(NotificationEnd) + Send + Sync + 'static) -> windows::core::Result<Option<ToastNotification>> {
     let Some(id) = app_id()? else { return Ok(None) };
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
     let _apartment = Apartment;

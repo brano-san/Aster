@@ -1,5 +1,7 @@
 use aster_core::input::Event;
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use windows::core::{implement, Ref, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, POINTL, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -18,28 +20,36 @@ thread_local! {
 
 #[implement(IDropTarget)]
 struct DropTarget {
-    hwnd: HWND,
-    paths: RefCell<Vec<String>>,
+    window: usize,
+    paths: Mutex<Vec<String>>,
 }
 
 impl DropTarget {
+    fn hwnd(&self) -> HWND {
+        HWND(self.window as *mut c_void)
+    }
+
+    fn paths(&self) -> MutexGuard<'_, Vec<String>> {
+        self.paths.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn post(&self, event: Event) {
-        dispatch(self.hwnd, event, |key| {
-            unsafe { SendMessageW(self.hwnd, WM_DROP_EVENT, Some(WPARAM(0)), Some(key)) };
+        dispatch(self.hwnd(), event, |key| {
+            unsafe { SendMessageW(self.hwnd(), WM_DROP_EVENT, Some(WPARAM(0)), Some(key)) };
         });
     }
 
     fn client(&self, pt: &POINTL) -> (f32, f32) {
         let mut p = POINT { x: pt.x, y: pt.y };
         unsafe {
-            let _ = ScreenToClient(self.hwnd, &mut p);
+            let _ = ScreenToClient(self.hwnd(), &mut p);
         }
         (p.x as f32, p.y as f32)
     }
 
     fn effect(&self, effect: *mut DROPEFFECT) {
         if !effect.is_null() {
-            unsafe { *effect = if self.paths.borrow().is_empty() { DROPEFFECT_NONE } else { DROPEFFECT_COPY } };
+            unsafe { *effect = if self.paths().is_empty() { DROPEFFECT_NONE } else { DROPEFFECT_COPY } };
         }
     }
 }
@@ -80,9 +90,9 @@ fn query_paths(mut query: impl FnMut(u32, Option<&mut [u16]>) -> u32) -> Vec<Str
 
 impl IDropTarget_Impl for DropTarget_Impl {
     fn DragEnter(&self, data: Ref<IDataObject>, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        *self.paths.borrow_mut() = data.as_ref().map(dropped_paths).unwrap_or_default();
+        *self.paths() = data.as_ref().map(dropped_paths).unwrap_or_default();
         self.effect(effect);
-        let count = self.paths.borrow().len();
+        let count = self.paths().len();
         if count > 0 {
             let (x, y) = self.client(pt);
             self.post(Event::FileDragOver { x, y, count });
@@ -92,7 +102,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
 
     fn DragOver(&self, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         self.effect(effect);
-        let count = self.paths.borrow().len();
+        let count = self.paths().len();
         if count > 0 {
             let (x, y) = self.client(pt);
             self.post(Event::FileDragOver { x, y, count });
@@ -101,13 +111,13 @@ impl IDropTarget_Impl for DropTarget_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
-        self.paths.borrow_mut().clear();
+        self.paths().clear();
         self.post(Event::FileDragLeave);
         Ok(())
     }
 
     fn Drop(&self, data: Ref<IDataObject>, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let mut paths = std::mem::take(&mut *self.paths.borrow_mut());
+        let mut paths = std::mem::take(&mut *self.paths());
         if paths.is_empty() {
             paths = data.as_ref().map(dropped_paths).unwrap_or_default();
         }
@@ -137,7 +147,7 @@ impl Drop for Apartment {
 }
 
 pub(crate) fn register(hwnd: HWND) -> bool {
-    let target: IDropTarget = DropTarget { hwnd, paths: RefCell::new(Vec::new()) }.into();
+    let target: IDropTarget = DropTarget { window: hwnd.0 as usize, paths: Mutex::default() }.into();
     unsafe { RegisterDragDrop(hwnd, &target) }.is_ok()
 }
 
