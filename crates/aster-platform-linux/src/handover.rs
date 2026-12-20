@@ -4,7 +4,7 @@ use aster_platform::host_transfer::{Bundle,MAX_SESSIONS};
 use aster_platform::Spawned;
 use std::fs::{File,OpenOptions};
 use std::io::{self,Read,Seek};
-use std::os::fd::{AsRawFd,FromRawFd,RawFd};
+use std::os::fd::{AsFd,AsRawFd,BorrowedFd,FromRawFd,OwnedFd,RawFd};
 use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
@@ -52,7 +52,7 @@ fn receive_files(socket: &UnixDatagram) -> io::Result<Vec<File>> {
         while !c.is_null() {
             if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
                 let bytes = (*c).cmsg_len.checked_sub(libc::CMSG_LEN(0) as _).ok_or_else(bad)? as usize;
-                for i in 0..bytes/size_of::<RawFd>() { files.push(File::from_raw_fd(libc::CMSG_DATA(c).cast::<RawFd>().add(i).read_unaligned())); }
+                for i in 0..bytes/size_of::<RawFd>() { files.push(File::from(OwnedFd::from_raw_fd(libc::CMSG_DATA(c).cast::<RawFd>().add(i).read_unaligned()))); }
             }
             c = libc::CMSG_NXTHDR(&msg,c);
         }
@@ -78,24 +78,20 @@ fn adopted<T>(id: u64, result: io::Result<T>) -> Option<T> {
     }
 }
 
-pub fn restore_inherited(endpoint: &str, fd: RawFd) -> io::Result<Restored> {
-    let transfer = restore(endpoint, fd)?;
-    unsafe { libc::close(fd); }
-    Ok(transfer)
+#[expect(clippy::missing_safety_doc, reason = "The caller must exclusively own the inherited descriptor after exec")]
+pub unsafe fn restore_inherited(endpoint: &str, fd: RawFd) -> io::Result<Restored> {
+    if fd < 3 || unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0 { return Err(bad()); }
+    let inherited = unsafe { OwnedFd::from_raw_fd(fd) };
+    restore(endpoint, inherited.as_fd())
 }
 
-pub fn restore(endpoint: &str, fd: RawFd) -> io::Result<Restored> {
-    if fd < 3 || endpoint != crate::pty_host::endpoint()? { return Err(bad()); }
-    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-    if copy < 0 { return Err(io::Error::last_os_error()); }
-    let socket = unsafe { UnixDatagram::from_raw_fd(copy) };
+pub fn restore(endpoint: &str, fd: BorrowedFd<'_>) -> io::Result<Restored> {
+    if fd.as_raw_fd() < 3 || endpoint != crate::pty_host::endpoint()? { return Err(bad()); }
+    let socket = UnixDatagram::from(fd.try_clone_to_owned()?);
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut length = size_of::<libc::ucred>() as libc::socklen_t;
-    if unsafe { libc::getsockopt(copy,libc::SOL_SOCKET,libc::SO_PEERCRED,(&mut cred as *mut libc::ucred).cast(),&mut length) } != 0 ||
+    if unsafe { libc::getsockopt(socket.as_raw_fd(),libc::SOL_SOCKET,libc::SO_PEERCRED,(&mut cred as *mut libc::ucred).cast(),&mut length) } != 0 ||
         length as usize != size_of::<libc::ucred>() || cred.pid != std::process::id() as i32 || cred.uid != unsafe { libc::geteuid() } { return Err(bad()); }
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 || flags & libc::FD_CLOEXEC != 0 { return Err(bad()); }
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 { return Err(io::Error::last_os_error()); }
     let mut files = receive_files(&socket)?.into_iter();
     let mut meta = files.next().ok_or_else(bad)?;
     let seals = unsafe { libc::fcntl(meta.as_raw_fd(),libc::F_GET_SEALS) };
@@ -151,9 +147,7 @@ fn check_version(exe: &Path) -> io::Result<()> {
         if let Some(status) = child.try_wait()? {
             if !status.success() { return Err(io::ErrorKind::Unsupported.into()); }
             let mut stdout = child.stdout.take().ok_or_else(bad)?;
-            let fd = stdout.as_raw_fd();
-            let flags = unsafe { libc::fcntl(fd,libc::F_GETFL) };
-            if flags < 0 || unsafe { libc::fcntl(fd,libc::F_SETFL,flags | libc::O_NONBLOCK) } < 0 { return Err(io::Error::last_os_error()); }
+            crate::poll::nonblocking(&stdout)?;
             let mut bytes = [0;16];
             let length = stdout.read(&mut bytes)?;
             if bytes[..length] != *format!("{PROTOCOL_VERSION}\n").as_bytes() { return Err(io::ErrorKind::Unsupported.into()); }

@@ -122,3 +122,33 @@ fn both_pty_ends_are_close_on_exec_before_fork() {
 fn argument_errors_omit_the_value() {
     assert!(!cstr("private\0value").unwrap_err().message.contains("private"));
 }
+
+#[test]
+fn parent_pid_ignores_comm_and_rejects_malformed_numbers() {
+    assert_eq!(parent_pid(b"341 (x) y\n\xff) S 19 55"), Some(19));
+    for stat in [b"1 (x S 1".as_slice(), b"1 (x) S", b"1 (x) S +1", b"1 (x) S 1\xff", b"1 (x) S 4294967296"] {
+        assert_eq!(parent_pid(stat), None);
+    }
+}
+
+#[test]
+fn adopt_accepts_non_utf8_comm_and_reaps_once() {
+    let req = SpawnRequest {
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), "printf 'abc)defghijklmя' > /proc/self/comm; printf ready; read answer; exit 23".into()],
+        cols: 80, rows: 24, ..Default::default()
+    };
+    let mut original = spawn(&req).unwrap();
+    let mut ready = [0; 5];
+    original.reader.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"ready");
+    let pid = original.pty.pid();
+    let master = original.pty.handover_master().unwrap();
+    drop(original);
+    assert!(std::fs::read_to_string(format!("/proc/{pid}/stat")).is_err());
+    let mut recovered = adopt(master, pid, "").unwrap();
+    recovered.writer.write_all(b"done\n").unwrap();
+    assert_eq!((recovered.wait)(), Some(23));
+    assert_eq!(unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) }, -1);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+}

@@ -1,5 +1,6 @@
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
+use crate::poll::{nonblocking, poll};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -12,25 +13,15 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     Ok(left)
 }
 
-fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
-    let fd = pipe.as_raw_fd();
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn wait(pipe: &impl AsRawFd, events: i16, deadline: Instant, active: &dyn Fn() -> bool) -> io::Result<()> {
-    let mut fd = libc::pollfd { fd: pipe.as_raw_fd(), events, revents: 0 };
+fn wait(pipe: &impl AsFd, events: i16, deadline: Instant, active: &dyn Fn() -> bool) -> io::Result<()> {
     loop {
         if !active() { return Err(io::ErrorKind::Interrupted.into()); }
         let millis = remaining(deadline)?.as_millis().clamp(1, 100) as i32;
-        let result = unsafe { libc::poll(&mut fd, 1, millis) };
-        if result > 0 { return Ok(()); }
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+        match poll([(pipe.as_fd(), events)], millis) {
+            Ok([0]) => {}
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
     }
 }

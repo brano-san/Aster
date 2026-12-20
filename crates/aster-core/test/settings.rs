@@ -1495,7 +1495,7 @@ fn request_vault_paste(a: &mut App) -> u64 {
 
 fn unlocked_vault() -> VaultView {
     VaultView {
-        configured: true, unlocked: true, entries: vec![VaultEntry { kind: "other".into(), key: "sudo:host".into(), label: "sudo:host".into() }], error: None,
+        configured: true, unlocked: true, entries: vec![VaultEntry { kind: aster_vault::SecretKind::Other, key: "sudo:host".into(), label: "sudo:host".into() }], error: None,
     }
 }
 

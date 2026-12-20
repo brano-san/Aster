@@ -81,7 +81,7 @@ impl ConfigCipher {
         let nonce = XNonce::try_from(nonce).expect("checked config nonce length");
         let bytes = self.cipher.decrypt(&nonce, ciphertext).map_err(|_| VaultError::WrongPassphrase)?;
         String::from_utf8(bytes).map_err(|error| {
-            crate::wipe(&mut error.into_bytes());
+            drop(zeroize::Zeroizing::new(error.into_bytes()));
             VaultError::Corrupted("config is not UTF-8".to_owned())
         })
     }

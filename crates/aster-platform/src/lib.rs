@@ -246,7 +246,7 @@ pub enum RenderError {
 
 pub trait Renderer: Sized {
     type Window;
-    type Device: Send + 'static;
+    type Device: 'static;
     fn device(software: bool) -> Result<Self::Device, PlatformError>;
     fn new(device: &Self::Device, window: &Self::Window, atlas_size: u32) -> Result<Self, PlatformError>;
     fn resize(&mut self, width: u32, height: u32);

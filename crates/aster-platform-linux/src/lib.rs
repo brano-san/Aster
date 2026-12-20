@@ -2,6 +2,7 @@
 
 mod accessibility;
 mod graphics_file;
+mod poll;
 mod power;
 mod animations;
 mod autostart;
@@ -49,6 +50,11 @@ use std::sync::Arc;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 pub use child_env::prepare_graphics;
+
+pub fn open_key_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)
+}
 
 pub struct Linux;
 

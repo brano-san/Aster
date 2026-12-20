@@ -42,9 +42,19 @@ fn bind_listener(path: &Path) -> io::Result<UnixListener> {
     let uid = unsafe { libc::geteuid() };
     let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(lock_path(path))?;
+    bind_with_lock(path, lock, uid)
+}
+
+fn bind_with_lock(path: &Path, lock: std::fs::File, uid: libc::uid_t) -> io::Result<UnixListener> {
     let info = lock.metadata()?;
     if !info.is_file() || info.uid() != uid { return Err(io::ErrorKind::PermissionDenied.into()); }
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Err(io::Error::last_os_error()); }
+    let lock = aster_platform::config_lock::try_lock(lock)?.ok_or(io::ErrorKind::WouldBlock)?;
+    let result = bind_locked(path, uid);
+    lock.unlock()?;
+    result
+}
+
+fn bind_locked(path: &Path, uid: libc::uid_t) -> io::Result<UnixListener> {
     match std::fs::symlink_metadata(path) {
         Ok(info) if info.file_type().is_socket() && info.uid() == uid => {
             match UnixStream::connect(path) {

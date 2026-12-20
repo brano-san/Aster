@@ -1,5 +1,8 @@
 pub mod config;
 
+pub use zeroize::Zeroizing;
+use zeroize::Zeroize;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -18,26 +21,15 @@ const LANES: u32 = 1;
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Secret {
-    pub kind: String,
+    pub kind: SecretKind,
     pub key: String,
     pub label: String,
     pub value: String,
 }
 
-fn wipe(bytes: &mut [u8]) {
-    bytes.fill(0);
-    std::hint::black_box(bytes);
-}
-
-pub fn erase(value: &mut String) {
-    let mut bytes = std::mem::take(value).into_bytes();
-    bytes.resize(bytes.capacity(), 0);
-    wipe(&mut bytes);
-}
-
 impl Secret {
     pub fn replace_value(&mut self, value: String) {
-        erase(&mut self.value);
+        self.value.zeroize();
         self.value = value;
     }
 }
@@ -49,13 +41,7 @@ impl std::fmt::Debug for Secret {
 }
 
 impl Drop for Secret {
-    fn drop(&mut self) { erase(&mut self.value); }
-}
-
-struct Plaintext(Vec<u8>);
-
-impl Drop for Plaintext {
-    fn drop(&mut self) { wipe(&mut self.0); }
+    fn drop(&mut self) { self.value.zeroize(); }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -106,43 +92,62 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], getrandom::Error> {
 fn derive_cipher(passphrase: &str, salt: &[u8]) -> XChaCha20Poly1305 {
     let params = Params::new(MEMORY_KIB, ITERATIONS, LANES, Some(KEY_LEN))
         .expect("argon2 parameters are constant and valid");
-    let mut key = [0u8; KEY_LEN];
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    let mut blocks = Zeroizing::new(vec![argon2::Block::default(); params.block_count()]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .hash_password_into_with_memory(passphrase.as_bytes(), salt, &mut *key, blocks.as_mut_slice())
         .expect("argon2 inputs are within limits");
-    let cipher = XChaCha20Poly1305::new((&key).into());
-    wipe(&mut key);
-    cipher
+    XChaCha20Poly1305::new((&*key).into())
 }
 
-pub fn kind_for_key(key: &str) -> &'static str {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretKind {
+    SshPassword,
+    KeyPassphrase,
+    KeyFile,
+    Other,
+}
+
+impl SecretKind {
+    pub fn from_stored(kind: &str, key: &str) -> Self {
+        match kind {
+            "password" | "" => kind_for_key(key),
+            "ssh:password" | "ssh-password" => Self::SshPassword,
+            "ssh:key-passphrase" | "key-passphrase" => Self::KeyPassphrase,
+            "ssh:key-file" | "private-key" | "key-file" => Self::KeyFile,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SshPassword => "ssh-password",
+            Self::KeyPassphrase => "key-passphrase",
+            Self::KeyFile => "key-file",
+            Self::Other => "other",
+        }
+    }
+}
+
+pub fn kind_for_key(key: &str) -> SecretKind {
     if key.starts_with("ssh:") {
-        "ssh-password"
+        SecretKind::SshPassword
     } else if key.starts_with("key:") {
-        "key-passphrase"
+        SecretKind::KeyPassphrase
     } else if key.starts_with("key-file:") {
-        "key-file"
+        SecretKind::KeyFile
     } else {
-        "other"
+        SecretKind::Other
     }
 }
 
-fn canonical_kind<'a>(kind: &'a str, key: &str) -> &'a str {
+fn label_for(kind: SecretKind, key: &str) -> String {
     match kind {
-        "password" | "" => kind_for_key(key),
-        "ssh:password" => "ssh-password",
-        "ssh:key-passphrase" => "key-passphrase",
-        "ssh:key-file" | "private-key" => "key-file",
-        _ => kind,
-    }
-}
-
-fn label_for(kind: &str, key: &str) -> String {
-    match kind {
-        "ssh-password" => key.strip_prefix("ssh:"),
-        "key-passphrase" => key.strip_prefix("key:"),
-        "key-file" => key.strip_prefix("key-file:"),
-        _ => None,
+        SecretKind::SshPassword => key.strip_prefix("ssh:"),
+        SecretKind::KeyPassphrase => key.strip_prefix("key:"),
+        SecretKind::KeyFile => key.strip_prefix("key-file:"),
+        SecretKind::Other => None,
     }.unwrap_or(key).to_owned()
 }
 
@@ -158,13 +163,9 @@ fn deserialize_secrets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
 
     let entries: Vec<Entry> = serde::Deserialize::deserialize(deserializer)?;
     Ok(entries.into_iter().map(|entry| {
-        let kind = canonical_kind(&entry.kind, &entry.key);
-        let kind = match kind {
-            "ssh-password" | "key-passphrase" | "key-file" | "other" => kind,
-            _ => "other",
-        };
+        let kind = SecretKind::from_stored(&entry.kind, &entry.key);
         let label = entry.label.unwrap_or_else(|| label_for(kind, &entry.key));
-        Secret { kind: kind.to_owned(), key: entry.key, label, value: entry.value }
+        Secret { kind, key: entry.key, label, value: entry.value }
     }).collect())
 }
 
@@ -173,30 +174,43 @@ fn decode_contents(plaintext: &[u8]) -> Result<Vault, VaultError> {
         .map_err(|_| VaultError::Corrupted("invalid contents".to_owned()))
 }
 
+struct EncodedSize(usize);
+
+impl std::io::Write for EncodedSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
 impl Vault {
+    fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let mut size = EncodedSize(0);
+        serde_json::to_writer(&mut size, self).expect("vault serializes to JSON");
+        let mut bytes = Zeroizing::new(vec![0; size.0]);
+        serde_json::to_writer(bytes.as_mut_slice(), self).expect("vault encoding has a stable length");
+        bytes
+    }
+
     pub fn key_file(&self, fingerprint_or_label: &str) -> Option<&str> {
         let key = format!("key-file:{fingerprint_or_label}");
-        self.get("key-file", &key).or_else(|| {
+        self.get(SecretKind::KeyFile, &key).or_else(|| {
             self.secrets.iter()
-                .find(|secret| secret.kind == "key-file" && (secret.key == fingerprint_or_label || secret.label == fingerprint_or_label))
+                .find(|secret| secret.kind == SecretKind::KeyFile && (secret.key == fingerprint_or_label || secret.label == fingerprint_or_label))
                 .map(|secret| secret.value.as_str())
         })
     }
 
-    pub fn get(&self, kind: &str, key: &str) -> Option<&str> {
-        let kind = canonical_kind(kind, key);
+    pub fn get(&self, kind: SecretKind, key: &str) -> Option<&str> {
         self.secrets
             .iter()
             .find(|secret| secret.kind == kind && secret.key == key)
             .map(|secret| secret.value.as_str())
     }
 
-    pub fn set(&mut self, kind: &str, key: &str, value: &str) {
-        let kind = canonical_kind(kind, key);
-        let kind = match kind {
-            "ssh-password" | "key-passphrase" | "key-file" | "other" => kind,
-            _ => "other",
-        };
+    pub fn set(&mut self, kind: SecretKind, key: &str, value: &str) {
         match self
             .secrets
             .iter_mut()
@@ -204,7 +218,7 @@ impl Vault {
         {
             Some(secret) => secret.replace_value(value.to_owned()),
             None => self.secrets.push(Secret {
-                kind: kind.to_owned(),
+                kind,
                 key: key.to_owned(),
                 label: label_for(kind, key),
                 value: value.to_owned(),
@@ -212,8 +226,7 @@ impl Vault {
         }
     }
 
-    pub fn remove(&mut self, kind: &str, key: &str) -> bool {
-        let kind = canonical_kind(kind, key);
+    pub fn remove(&mut self, kind: SecretKind, key: &str) -> bool {
         let before = self.secrets.len();
         self.secrets
             .retain(|secret| !(secret.kind == kind && secret.key == key));
@@ -228,9 +241,9 @@ impl Vault {
         let salt = random_bytes::<SALT_LEN>()?;
         let nonce = random_bytes::<NONCE_LEN>()?;
         let cipher = derive_cipher(passphrase, &salt);
-        let plaintext = Plaintext(serde_json::to_vec(self).expect("vault serializes to JSON"));
+        let plaintext = self.encode();
         let ciphertext = cipher
-            .encrypt(&XNonce::from(nonce), plaintext.0.as_slice())
+            .encrypt(&XNonce::from(nonce), plaintext.as_slice())
             .expect("encryption of an in-memory buffer cannot fail");
         let mut blob = Vec::with_capacity(SALT_LEN + NONCE_LEN + ciphertext.len());
         blob.extend_from_slice(&salt);
@@ -267,8 +280,7 @@ impl Vault {
                 ciphertext,
             )
             .map_err(|_| VaultError::WrongPassphrase)?;
-        let plaintext = Plaintext(plaintext);
-        decode_contents(&plaintext.0)
+        decode_contents(&Zeroizing::new(plaintext))
     }
 }
 

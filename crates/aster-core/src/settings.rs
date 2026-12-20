@@ -725,18 +725,19 @@ impl VaultIssue {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultEntry {
-    pub kind: String,
+    pub kind: aster_vault::SecretKind,
     pub key: String,
     pub label: String,
 }
 
 impl VaultEntry {
     pub(crate) fn kind_label(&self) -> &'static str {
-        match self.kind.as_str() {
-            "ssh-password" => t("SSH password"),
-            "key-passphrase" => t("Key passphrase"),
-            "key-file" => t("Key file"),
-            _ => t("Other secret"),
+        use aster_vault::SecretKind;
+        match self.kind {
+            SecretKind::SshPassword => t("SSH password"),
+            SecretKind::KeyPassphrase => t("Key passphrase"),
+            SecretKind::KeyFile => t("Key file"),
+            SecretKind::Other => t("Other secret"),
         }
     }
 }

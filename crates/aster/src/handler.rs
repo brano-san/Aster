@@ -45,6 +45,7 @@ struct State<P: Platform> {
     queued: VecDeque<(Vec<Effect>, Option<InputReply>)>,
     preview: Option<PaneId>,
     pastes: crate::paste_image::Order,
+    imports: (crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>),
     app: App,
     gfx: Gfx<P::Text>,
     renderer: Option<P::Renderer>,
@@ -1911,7 +1912,8 @@ impl<P: Platform> Handler<P> {
             }
             Effect::ImportSshIdentity { request, path } => {
                 let events = self.store_events.clone();
-                self.window_secrets(id).use_secret(SecretUse::ImportSshIdentity(path), move |result| {
+                let Some(state) = self.windows.get(&id) else { return };
+                self.window_secrets(id).until_closed(state.imports.1.clone()).use_secret(SecretUse::ImportSshIdentity(path), move |result| {
                     events.post(StoreEvent::SshKeyImported(id, request, result.ok().flatten()));
                 });
             }
@@ -1934,7 +1936,8 @@ impl<P: Platform> Handler<P> {
             Effect::VaultErase { passphrase } => self.vault_command(id, VaultCommand::Erase(passphrase)),
             Effect::VaultManage { action, passphrase, request } => {
                 let events = self.store_events.clone();
-                self.secrets.manage(action, passphrase, move |result| events.post(StoreEvent::VaultReply(id, request, result)));
+                let Some(state) = self.windows.get(&id) else { return };
+                self.secrets.manage(action, passphrase, state.imports.1.clone(), move |result| events.post(StoreEvent::VaultReply(id, request, result)));
             }
             Effect::SendFiles { pane, files } => {
                 if let Some(s) = self.sessions.get(&(id, pane)) {
@@ -3295,7 +3298,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             Err(error) => tracing::error!(%error, "Could not decode the application icon"),
         }
         if self.windows.is_empty() { self.final_save = None; }
-        self.windows.insert(window.id(), State { app, pastes: Default::default(), queued: VecDeque::new(), preview: None, flow, output: HashMap::new(), gfx, renderer: None, surface: Default::default(), activate_after_move: false, views: Default::default(), archive: Default::default(), quake: Default::default() });
+        self.windows.insert(window.id(), State { app, imports: crossbeam_channel::bounded(0), pastes: Default::default(), queued: VecDeque::new(), preview: None, flow, output: HashMap::new(), gfx, renderer: None, surface: Default::default(), activate_after_move: false, views: Default::default(), archive: Default::default(), quake: Default::default() });
         if let Some(message) = launch {
             let _ = message.reply.send(Ok(String::new()));
         }

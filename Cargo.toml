@@ -43,6 +43,7 @@ getrandom = "0.4"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tar = { version = "0.4", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+zeroize = "1.9.2"
 argon2 = { version = "0.6", default-features = false }
 base64 = "0.23"
 cc = "1"

@@ -234,7 +234,7 @@ fn handover_fd(extra: &[String]) -> io::Result<Option<i32>> {
 fn server<P: Platform>(endpoint: &str, _extra: &[String]) -> io::Result<Option<Server>> {
     #[cfg(target_os = "linux")]
     if let Some(fd) = handover_fd(_extra)? {
-        let transfer = aster_platform_linux::handover::restore_inherited(endpoint,fd)?;
+        let transfer = unsafe { aster_platform_linux::handover::restore_inherited(endpoint,fd) }?;
         let host = Arc::new(Host::new(transfer.next));
         adopt_transferred(transfer.sessions, |info,replay,spawned| host.adopt(info,replay,spawned));
         return Ok(Some(Server { listener:transfer.listener, token:Arc::from(transfer.token),host }));

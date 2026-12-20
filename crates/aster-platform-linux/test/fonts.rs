@@ -36,3 +36,15 @@ fn incomplete_patterns_are_never_matched_or_listed() {
     assert!(fonts.query("sans-serif", WEIGHT_REGULAR, 100, 0).is_none());
     assert!(fonts.families(true).is_empty());
 }
+
+#[test]
+fn copied_font_path_survives_pattern_drop_without_utf8_conversion() {
+    let Some(fonts) = Fontconfig::load() else { return };
+    let path = b"/fonts/\xff.ttf\0";
+    let file = {
+        let pattern = fonts.pattern().unwrap();
+        assert_ne!(unsafe { (fonts.api.add_string)(pattern.1, FILE.as_ptr(), path.as_ptr()) }, 0);
+        pattern.view().file().unwrap()
+    };
+    assert_eq!(file.path.as_os_str().as_bytes(), &path[..path.len() - 1]);
+}

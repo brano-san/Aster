@@ -489,7 +489,7 @@ impl App {
 
     pub(crate) fn secret_picks(&self) -> Vec<crate::overlay::Pick> {
         self.vault.entries.iter().map(|e| crate::overlay::Pick {
-            label: e.label.clone(), hint: e.kind_label().into(), value: format!("{}\0{}", e.kind, e.key), ..Default::default()
+            label: e.label.clone(), hint: e.kind_label().into(), value: format!("{}\0{}", e.kind.as_str(), e.key), ..Default::default()
         }).collect()
     }
 
@@ -498,7 +498,7 @@ impl App {
         self.dirty = true;
         if self.focused_pane() != Some(pane) || !self.vault.unlocked { return; }
         let Some((kind, key)) = value.split_once('\0') else { return };
-        let Some(entry) = self.vault.entries.iter().find(|e| e.kind == kind && e.key == key).cloned() else { return };
+        let Some(entry) = self.vault.entries.iter().find(|e| e.kind.as_str() == kind && e.key == key).cloned() else { return };
         self.vault_input_id = self.vault_input_id.wrapping_add(1);
         self.type_secret_request = Some((pane, self.vault_input_id));
         self.push(Effect::TypeSecret { pane, entry, enter, request: self.vault_input_id });

@@ -16,7 +16,8 @@ fn a_transferred_master_keeps_the_same_child_size_and_exit_status() {
     let mut files = receive_files(&receiver).unwrap();
     assert_eq!(files.len(),1);
     let master = files.pop().unwrap();
-    assert_ne!(unsafe { libc::fcntl(master.as_raw_fd(),libc::F_GETFD) } & libc::FD_CLOEXEC,0);
+    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
     let mut recovered = crate::pty::adopt(master,pid,"").unwrap();
     assert_eq!(recovered.pty.pid(),pid);
     recovered.pty.resize(91,37);
@@ -58,12 +59,11 @@ fn a_missing_upgrade_binary_uses_the_error_backoff() {
 #[test]
 fn rejected_transfer_does_not_consume_a_live_socket() {
     let (sender, receiver) = UnixDatagram::pair().unwrap();
-    let fd = receiver.as_raw_fd();
-    assert!(restore_inherited(&crate::pty_host::endpoint().unwrap(), fd).is_err());
-    let alive = unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0;
-    if !alive { std::mem::forget(receiver); }
-    assert!(alive);
+    assert!(restore(&crate::pty_host::endpoint().unwrap(), receiver.as_fd()).is_err());
     sender.send(b"x").unwrap();
+    let mut byte = [0];
+    assert_eq!(receiver.recv(&mut byte).unwrap(), 1);
+    assert_eq!(byte, *b"x");
 }
 
 #[test]
@@ -119,8 +119,32 @@ fn successful_handover_releases_inherited_socket() {
     let fd = stage.parse().unwrap();
     let path = format!("/proc/self/fd/{fd}");
     let before = std::fs::read_link(&path).unwrap();
-    let mut restored = restore_inherited(&endpoint, fd).unwrap();
+    let mut restored = unsafe { restore_inherited(&endpoint, fd) }.unwrap();
     assert_ne!(std::fs::read_link(&path).ok(), Some(before));
     let _peer = std::os::unix::net::UnixStream::connect(&endpoint).unwrap();
     assert!(restored.listener.accept(Duration::from_secs(2)).unwrap().is_some());
+}
+
+#[test]
+fn borrowed_transfer_keeps_original_socket() {
+    let (sender, receiver) = UnixDatagram::pair().unwrap();
+    let flags = unsafe { libc::fcntl(receiver.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0);
+    sender.send(&[PROTOCOL_VERSION]).unwrap();
+    assert!(restore(&crate::pty_host::endpoint().unwrap(), receiver.as_fd()).is_err());
+    assert_eq!(unsafe { libc::fcntl(receiver.as_raw_fd(), libc::F_GETFD) }, flags);
+    receiver.set_nonblocking(true).unwrap();
+    assert_eq!(receiver.recv(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn rejected_inherited_transfer_releases_socket() {
+    use std::os::fd::IntoRawFd;
+    let (_sender, receiver) = UnixDatagram::pair().unwrap();
+    let fd = receiver.into_raw_fd();
+    let path = format!("/proc/self/fd/{fd}");
+    let target = std::fs::read_link(&path).unwrap();
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+    assert!(unsafe { restore_inherited("invalid", fd) }.is_err());
+    assert_ne!(std::fs::read_link(path).ok(), Some(target));
 }

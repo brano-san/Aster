@@ -3933,7 +3933,7 @@ impl App {
         g.dl.set_clip(None);
     }
 
-    fn draw_vault_icon<B: TextBackend>(&self, g: &mut Gfx<B>, x: f32, y: f32, kind: &str) {
+    fn draw_vault_icon<B: TextBackend>(&self, g: &mut Gfx<B>, x: f32, y: f32, kind: aster_vault::SecretKind) {
         let s = self.ui();
         let ink = self.theme.accent;
         let line = s.round().max(1.0);
@@ -3941,13 +3941,13 @@ impl App {
         g.dl.round_rect(tile, ink.alpha(0x28), 5.0 * s);
         let r = tile.inset(7.0 * s, 7.0 * s);
         match kind {
-            "key-file" => {
+            aster_vault::SecretKind::KeyFile => {
                 g.dl.outline(r.inset(2.0 * s, 0.0), ink, 2.0 * s, line);
                 for n in [6.0, 10.0] {
                     g.dl.rect(Rect::new(r.x + 5.0 * s, r.y + n * s, 6.0 * s, line), ink);
                 }
             }
-            "key-passphrase" => {
+            aster_vault::SecretKind::KeyPassphrase => {
                 g.dl.outline(Rect::new(r.x, r.y + 4.0 * s, 8.0 * s, 8.0 * s), ink, 4.0 * s, line);
                 g.dl.rect(Rect::new(r.x + 8.0 * s, r.y + 8.0 * s, 8.0 * s, line), ink);
                 g.dl.rect(Rect::new(r.right() - 3.0 * s, r.y + 8.0 * s, line, 4.0 * s), ink);
@@ -4499,7 +4499,7 @@ impl App {
                         let c = row.control;
                         if let VaultRow::Entry(i) = vault_row {
                             tx = card.x + (CARD_PAD * s).round();
-                            self.draw_vault_icon(g, tx, row.rect.y + (row.rect.h - 30.0 * s) * 0.5, &page.vault.entries[i].kind);
+                            self.draw_vault_icon(g, tx, row.rect.y + (row.rect.h - 30.0 * s) * 0.5, page.vault.entries[i].kind);
                             tx += (40.0 * s).round();
                         } else {
                             centered(g, Rect::new(card.x + (CARD_PAD * s).round(), card.y, (20.0 * s).round(), card.h), "\u{E72E}", icons, theme.text);

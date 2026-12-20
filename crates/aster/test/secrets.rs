@@ -36,6 +36,12 @@ impl SecretStore for OsStore {
     }
 }
 
+fn read_without_prompt(secrets: &Secrets, key: &str) -> Option<String> {
+    let (sent, received) = bounded(1);
+    secrets.read(key.to_owned(), move |value| sent.send(value).unwrap());
+    received.recv_timeout(Duration::from_secs(5)).unwrap()
+}
+
 struct Harness {
     secrets: Secrets,
     updates: Receiver<VaultUpdate>,
@@ -65,6 +71,10 @@ impl Harness {
             true
         }, move |update| { let _ = updates_tx.send(update); }).unwrap();
         Self { secrets, updates, os, sealed, writable, _worker: worker }
+    }
+
+    fn route(&self) -> WindowSecrets {
+        WindowSecrets::new(self.secrets.clone(), |_, _| panic!("unexpected password request"))
     }
 
     fn update(&self) -> VaultUpdate {
@@ -106,7 +116,7 @@ fn imported_private_keys_exist_only_in_the_unlocked_vault() {
     let id = route.wait(SecretUse::ImportSshIdentity(path)).unwrap().unwrap();
     let entries = h.update().view.entries;
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].kind, aster_ssh::secrets::PRIVATE_KEY_KIND);
+    assert_eq!(entries[0].kind, SecretKind::KeyFile);
     assert_eq!(entries[0].key, key_file_key(&id));
     let contents = route.private_key(&id).unwrap();
     let saved = h.sealed.lock().unwrap().clone();
@@ -117,44 +127,28 @@ fn imported_private_keys_exist_only_in_the_unlocked_vault() {
 }
 
 #[test]
-fn locked_writes_and_deletes_are_applied_only_after_successful_unlock() {
-    let mut initial = Vault::default();
-    initial.set("password", "key:a", "old");
-    let sealed = initial.seal("master");
+fn cancelled_locked_writes_are_never_saved_on_unlock() {
+    let sealed = Vault::default().seal("master");
     let h = Harness::start(sealed.clone());
-    h.os.memory.set("key:a", "system");
-    assert_eq!(h.secrets.get("key:a"), None);
-    h.secrets.delete("key:a");
-    assert!(h.secrets.set("sudo:new", "first"));
-    assert!(h.secrets.set("sudo:new", "latest"));
-    assert_eq!(h.secrets.get("sudo:new"), None);
-    assert_eq!(h.command(VaultCommand::Unlock("wrong".into())).view.error, Some(VaultIssue::WrongPassphrase));
-    h.writable.store(false, Ordering::SeqCst);
-    let failed = h.command(VaultCommand::Unlock("master".into()));
-    assert_eq!(failed.view.error, Some(VaultIssue::SaveFailed));
-    assert!(!failed.view.unlocked);
+    let route = WindowSecrets::new(h.secrets.clone(), |_, reply| reply(None));
+    assert!(!route.set("ssh:host", "cancelled"));
     assert_eq!(*h.sealed.lock().unwrap(), sealed);
-    h.writable.store(true, Ordering::SeqCst);
-    let saved = h.command(VaultCommand::Unlock("master".into()));
-    assert_eq!(saved.view.entries, vec![VaultEntry { kind: "other".into(), key: "sudo:new".into(), label: "sudo:new".into() }]);
-    let vault = Vault::open(&saved.sealed.unwrap(), "master").unwrap();
-    assert_eq!(vault.get("password", "key:a"), None);
-    assert_eq!(vault.get("password", "sudo:new"), Some("latest"));
-    assert_eq!(h.secrets.get("sudo:new").as_deref(), Some("latest"));
-    assert_eq!(h.os.calls.load(Ordering::SeqCst), 0);
+    let unlocked = h.command(VaultCommand::Unlock("master".into()));
+    assert!(unlocked.view.entries.is_empty());
+    assert!(unlocked.sealed.is_none());
 }
 
 #[test]
 fn unlocked_writes_reseal_and_failed_writes_leave_the_previous_value() {
     let h = Harness::start(String::new());
     assert!(h.command(VaultCommand::Create("master".into())).view.unlocked);
-    assert!(h.secrets.set("ssh:host", "first"));
+    assert!(h.route().set("ssh:host", "first"));
     let saved = h.update().sealed.unwrap();
-    assert_eq!(Vault::open(&saved, "master").unwrap().get("password", "ssh:host"), Some("first"));
+    assert_eq!(Vault::open(&saved, "master").unwrap().get(SecretKind::SshPassword, "ssh:host"), Some("first"));
     h.writable.store(false, Ordering::SeqCst);
-    assert!(!h.secrets.set("ssh:host", "second"));
+    assert!(!h.route().set("ssh:host", "second"));
     assert_eq!(h.update().view.error, Some(VaultIssue::SaveFailed));
-    assert_eq!(h.secrets.get("ssh:host").as_deref(), Some("first"));
+    assert_eq!(h.route().get("ssh:host").as_deref(), Some("first"));
     assert_eq!(*h.sealed.lock().unwrap(), saved);
     assert_eq!(h.os.calls.load(Ordering::SeqCst), 0);
 }
@@ -162,8 +156,8 @@ fn unlocked_writes_reseal_and_failed_writes_leave_the_previous_value() {
 #[test]
 fn passphrase_change_entry_removal_and_erase_follow_the_vault_state() {
     let mut initial = Vault::default();
-    initial.set("key-file", "host", "token");
-    initial.set("password", "host", "password");
+    initial.set(SecretKind::KeyFile, "host", "token");
+    initial.set(SecretKind::Other, "host", "password");
     let h = Harness::start(initial.seal("old"));
     h.os.memory.set("host", "system");
     assert_eq!(h.command(VaultCommand::Erase(None)).view.error, Some(VaultIssue::Locked));
@@ -174,22 +168,24 @@ fn passphrase_change_entry_removal_and_erase_follow_the_vault_state() {
     assert_eq!(Vault::open(&changed, "new").unwrap(), initial);
     assert!(h.command(VaultCommand::Lock).view.entries.is_empty());
     assert!(h.command(VaultCommand::Unlock("new".into())).view.unlocked);
-    let entry = VaultEntry { kind: "key-file".into(), key: "host".into(), label: "host".into() };
-    h.secrets.manage(VaultAction::Delete(entry), None, |_| {});
+    let entry = VaultEntry { kind: SecretKind::KeyFile, key: "host".into(), label: "host".into() };
+    h.secrets.manage(VaultAction::Delete(entry), None, crossbeam_channel::never(), |_| {});
     let removed = h.update();
-    assert_eq!(removed.view.entries, vec![VaultEntry { kind: "other".into(), key: "host".into(), label: "host".into() }]);
-    assert_eq!(h.secrets.get("host").as_deref(), Some("password"));
+    assert_eq!(removed.view.entries, vec![VaultEntry { kind: SecretKind::Other, key: "host".into(), label: "host".into() }]);
+    assert_eq!(h.route().get("host").as_deref(), Some("password"));
     let erased = h.command(VaultCommand::Erase(None));
     assert!(!erased.view.configured);
     assert!(erased.sealed.unwrap().is_empty());
-    assert_eq!(h.secrets.get("host").as_deref(), Some("system"));
+    assert_eq!(h.route().get("host").as_deref(), Some("system"));
     assert_eq!(h.os.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn replacing_the_configured_vault_discards_writes_for_the_previous_vault() {
+fn replacing_the_configured_vault_discards_previous_authorization() {
     let h = Harness::start(Vault::default().seal("first"));
-    assert!(h.secrets.set("ssh:host", "pending"));
+    assert!(h.command(VaultCommand::Unlock("first".into())).view.unlocked);
+    assert!(h.route().set("ssh:host", "first only"));
+    h.update();
     let replacement = Vault::default().seal("second");
     let expected = replacement.clone();
     h.secrets.sync_config(move |_| Some((replacement, 0)));
@@ -218,16 +214,15 @@ fn unlocked_store(age: Duration) -> (Store, Arc<OsStore>, Receiver<VaultUpdate>)
     let os = Arc::new(OsStore::default());
     os.memory.set("ssh:host", "system");
     let mut vault = Vault::default();
-    vault.set("password", "ssh:host", "saved");
+    vault.set(SecretKind::SshPassword, "ssh:host", "saved");
     let (events, updates) = unbounded();
     let store = Store {
         os: os.clone(),
         sealed: vault.seal("master"),
         minutes: 1,
-        unlocked: Some((vault, "master".into(), Instant::now() - age)),
+        unlocked: Some((vault, Sensitive::new("master".into()), Instant::now() - age)),
         preview: None,
         known: None,
-        pending: BTreeMap::new(),
         persist: Box::new(|_, _, _| false),
         notify: Box::new(move |update| { let _ = events.send(update); }),
     };
@@ -245,7 +240,7 @@ fn an_idle_worker_locks_and_wakes_the_windows_at_the_deadline() {
     assert!(expired.view.entries.is_empty());
     assert!(expired.sealed.is_none());
     let secrets = Secrets { tx, pending: Arc::default() };
-    assert_eq!(secrets.get("ssh:host"), None);
+    assert_eq!(read_without_prompt(&secrets, "ssh:host"), None);
     assert_eq!(os.calls.load(Ordering::SeqCst), 0);
     drop(secrets);
     worker.join().unwrap();
@@ -270,12 +265,12 @@ fn a_queued_read_at_expiry_cannot_access_the_vault_or_os_store() {
 #[test]
 fn management_renames_replaces_exports_and_deletes_a_key_file() {
     let mut initial = Vault::default();
-    initial.set("key-file", "key-file:SHA256:id", "old\nprivate key\n");
+    initial.set(SecretKind::KeyFile, "key-file:SHA256:id", "old\nprivate key\n");
     let h = Harness::start(initial.seal("master"));
     let entry = h.command(VaultCommand::Unlock("master".into())).view.entries.remove(0);
     let manage = |action| {
         let (tx, rx) = bounded(1);
-        h.secrets.manage(action, None, move |result| { tx.send(result).unwrap(); });
+        h.secrets.manage(action, None, crossbeam_channel::never(), move |result| { tx.send(result).unwrap(); });
         rx.recv_timeout(Duration::from_secs(15)).unwrap()
     };
     assert!(matches!(manage(VaultAction::Rename { entry: entry.clone(), label: "work key".into() }), Ok(VaultReply::Applied)));
@@ -283,7 +278,7 @@ fn management_renames_replaces_exports_and_deletes_a_key_file() {
     assert!(matches!(manage(VaultAction::Replace { entry: entry.clone(), value: "new\nkey\n".into() }), Ok(VaultReply::Applied)));
     let changed = h.update().sealed.unwrap();
     assert_eq!(Vault::open(&changed, "master").unwrap().key_file("work key"), Some("new\nkey\n"));
-    assert_eq!(h.secrets.key_file("SHA256:id").as_deref(), Some("new\nkey\n"));
+    assert_eq!(h.route().key_file("SHA256:id").as_deref(), Some("new\nkey\n"));
     assert!(matches!(manage(VaultAction::Show(entry.clone())), Ok(VaultReply::Value(value)) if value == "new\nkey\n"));
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let path = std::env::temp_dir().join(format!("aster-vault-export-{}-{stamp}", std::process::id()));
@@ -299,39 +294,41 @@ fn management_renames_replaces_exports_and_deletes_a_key_file() {
     std::fs::remove_file(path).unwrap();
     assert!(matches!(manage(VaultAction::Delete(entry)), Ok(VaultReply::Applied)));
     assert!(h.update().view.entries.is_empty());
-    assert_eq!(h.secrets.key_file("work key"), None);
+    assert_eq!(h.route().key_file("work key"), None);
 }
 
 #[test]
 fn zero_minutes_requires_authentication_for_every_secret_access() {
     let mut vault = Vault::default();
-    vault.set("other", "sudo:local", "saved");
+    vault.set(SecretKind::Other, "sudo:local", "saved");
     let h = Harness::with_minutes(vault.seal("master"), 0);
     let entry = h.command(VaultCommand::Unlock("master".into())).view.entries.remove(0);
-    assert_eq!(h.secrets.get("sudo:local"), None);
+    assert_eq!(read_without_prompt(&h.secrets, "sudo:local"), None);
     let show = |passphrase: Option<&str>| {
         let (tx, rx) = bounded(1);
-        h.secrets.manage(VaultAction::Show(entry.clone()), passphrase.map(str::to_owned), move |result| { tx.send(result).unwrap(); });
+        h.secrets.manage(VaultAction::Show(entry.clone()), passphrase.map(str::to_owned), crossbeam_channel::never(), move |result| { tx.send(result).unwrap(); });
         rx.recv_timeout(Duration::from_secs(15)).unwrap()
     };
     assert!(matches!(show(None), Err(VaultIssue::Locked)));
     assert!(matches!(show(Some("wrong")), Err(VaultIssue::WrongPassphrase)));
     assert!(matches!(show(Some("master")), Ok(VaultReply::Value(v)) if v == "saved"));
     assert!(matches!(show(None), Err(VaultIssue::Locked)));
-    assert_eq!(h.secrets.get("sudo:local"), None);
+    assert_eq!(read_without_prompt(&h.secrets, "sudo:local"), None);
 }
 
 #[test]
-fn one_time_authentication_persists_pending_writes_before_deleting() {
+fn one_time_authentication_persists_each_write_before_deleting() {
     let mut vault = Vault::default();
-    vault.set("other", "sudo:local", "saved");
+    vault.set(SecretKind::Other, "sudo:local", "saved");
     let h = Harness::with_minutes(vault.seal("master"), 0);
     let entry = h.command(VaultCommand::Unlock("master".into())).view.entries.remove(0);
-    assert!(h.secrets.set("sudo:local", "queued"));
+    let route = WindowSecrets::new(h.secrets.clone(), |_, reply| reply(Some("master".into())));
+    assert!(route.set("sudo:local", "saved now"));
+    let saved = h.update().sealed.unwrap();
+    assert_eq!(Vault::open(&saved, "master").unwrap().get(SecretKind::Other, "sudo:local"), Some("saved now"));
     let (tx, rx) = bounded(1);
-    h.secrets.manage(VaultAction::Delete(entry), Some("master".into()), move |result| { tx.send(result).unwrap(); });
+    h.secrets.manage(VaultAction::Delete(entry), Some("master".into()), crossbeam_channel::never(), move |result| { tx.send(result).unwrap(); });
     assert!(matches!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), Ok(VaultReply::Applied)));
-    h.update();
     let deleted = h.update().sealed.unwrap();
     assert!(Vault::open(&deleted, "master").unwrap().secrets.is_empty());
     assert!(h.command(VaultCommand::Unlock("master".into())).view.entries.is_empty());
@@ -340,7 +337,7 @@ fn one_time_authentication_persists_pending_writes_before_deleting() {
 #[test]
 fn interactive_secret_use_retries_and_requires_fresh_authorization() {
     let mut vault = Vault::default();
-    vault.set("ssh-password", "ssh:me@box:22", "saved");
+    vault.set(SecretKind::SshPassword, "ssh:me@box:22", "saved");
     let h = Harness::with_minutes(vault.seal("master"), 0);
     let (asks, requests) = bounded(1);
     let route = WindowSecrets::new(h.secrets.clone(), move |issue, reply| { asks.send((issue, reply)).unwrap(); });
@@ -359,7 +356,7 @@ fn interactive_secret_use_retries_and_requires_fresh_authorization() {
     assert_eq!(issue, None);
     reply(None);
     assert_eq!(result.recv_timeout(Duration::from_secs(15)).unwrap(), Err(VaultIssue::Locked));
-    assert_eq!(h.secrets.get("ssh:me@box:22"), None);
+    assert_eq!(read_without_prompt(&h.secrets, "ssh:me@box:22"), None);
 }
 
 #[test]
@@ -372,11 +369,11 @@ fn key_file_import_resolves_the_actual_public_key_fingerprint() {
     let path = std::env::temp_dir().join(format!("aster-vault-import-{}-{stamp}", std::process::id()));
     std::fs::write(&path, value).unwrap();
     let (reply, result) = bounded(1);
-    h.secrets.manage(VaultAction::Import { label: "work key".into(), path: path.to_str().unwrap().to_owned() }, None, move |r| { reply.send(r).unwrap(); });
+    h.secrets.manage(VaultAction::Import { label: "work key".into(), path: path.to_str().unwrap().to_owned() }, None, crossbeam_channel::never(), move |r| { reply.send(r).unwrap(); });
     assert!(matches!(result.recv_timeout(Duration::from_secs(15)).unwrap(), Ok(VaultReply::Applied)));
     std::fs::remove_file(path).unwrap();
-    assert_eq!(h.secrets.key_file("work key").as_deref(), Some(value));
-    assert_eq!(h.secrets.key_file("SHA256:1Lt0B6m58n9i5yp9hABit7qhCJ/7aR7kRxt8QRziO8k").as_deref(), Some(value));
+    assert_eq!(h.route().key_file("work key").as_deref(), Some(value));
+    assert_eq!(h.route().key_file("SHA256:1Lt0B6m58n9i5yp9hABit7qhCJ/7aR7kRxt8QRziO8k").as_deref(), Some(value));
 }
 
 #[test]
@@ -392,7 +389,7 @@ fn failed_system_delete_is_not_forgotten() {
 #[test]
 fn queued_delete_is_not_confirmed_before_unlock() {
     let mut vault = Vault::default();
-    vault.set("ssh-password", "ssh:me@box:22", "saved");
+    vault.set(SecretKind::SshPassword, "ssh:me@box:22", "saved");
     let h = Harness::start(vault.seal("master"));
     let (asks, prompts) = bounded(1);
     let route = WindowSecrets::new(h.secrets.clone(), move |_, reply| asks.send(reply).unwrap());
@@ -676,7 +673,8 @@ fn replacing_system_value_or_store_cancels_only_obsolete_reads() {
         if replace {
             assert!(secrets.sync_config(|_| Some(("changed".into(), 5))));
         } else {
-            secrets.write("first".into(), "new".into(), |_| {});
+            WindowSecrets::new(secrets.clone(), |_, _| panic!())
+                .use_secret(SecretUse::Write("first".into(), Some("new".into())), |_| {});
         }
         let (done, ready) = bounded(1);
         assert!(secrets.sync_config(move |_| { done.send(()).unwrap(); None }));
@@ -697,4 +695,67 @@ fn failed_seal_never_publishes_or_calls_persistence() {
     assert_eq!(store.sealed, sealed);
     assert!(events.is_empty());
     assert_eq!(store.read("ssh:host").as_deref(), Some("saved"));
+}
+
+#[test]
+fn blocked_import_does_not_delay_lock_or_shutdown() {
+    blocked_import(false);
+}
+
+#[test]
+fn closing_the_window_cancels_import_before_the_read_returns() {
+    blocked_import(true);
+}
+
+fn blocked_import(close_window: bool) {
+    let (lease, cancel) = bounded(0);
+    let h = Harness::start(String::new());
+    h.command(VaultCommand::Create("master".into()));
+    let before = h.sealed.lock().unwrap().clone();
+    let (started, ready) = bounded(1);
+    let (resume, blocked) = bounded(1);
+    let (reply, result) = bounded(1);
+    let (checked, cancelled) = bounded(1);
+    let job = Import {
+        request: Request::Manage(VaultAction::Import { path: "blocked".into(), label: "test".into() }, None, Box::new(move |r| reply.send(r).unwrap())),
+        cancel,
+        read: Box::new(move |flag| {
+            started.send(()).unwrap();
+            blocked.recv().unwrap();
+            checked.send(flag.load(Ordering::Acquire)).unwrap();
+            Some(Sensitive::new("late".into()))
+        }),
+        tx: h.secrets.tx.clone(),
+    };
+    assert!(h.secrets.send(Request::Import(Box::new(job))).is_none());
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    if close_window {
+        drop(lease);
+    } else {
+        assert!(!h.command(VaultCommand::Lock).view.unlocked);
+    }
+    assert!(matches!(result.recv_timeout(Duration::from_secs(5)), Ok(Err(VaultIssue::ImportFailed))));
+    let (finished, exited) = bounded(1);
+    thread::spawn(move || { drop(h._worker); finished.send(()).unwrap(); });
+    exited.recv_timeout(Duration::from_secs(5)).unwrap();
+    resume.send(()).unwrap();
+    assert!(cancelled.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert_eq!(*h.sealed.lock().unwrap(), before);
+}
+
+#[test]
+fn closing_the_import_window_discards_prepared_key() {
+    let (lease, cancel) = bounded(0);
+    let (tx, rx) = bounded(1);
+    let (reply, result) = bounded(1);
+    let mut reader = Reader::default();
+    reader.start(Import {
+        request: Request::Manage(VaultAction::Import { path: "file".into(), label: "key".into() }, None, Box::new(move |r| reply.send(r).unwrap())),
+        cancel, tx,
+        read: Box::new(|_| Some(Sensitive::new("prepared".into()))),
+    });
+    let Request::Imported(value) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!() };
+    drop(lease);
+    assert!(reader.finish(value).is_none());
+    assert!(matches!(result.try_recv(), Ok(Err(VaultIssue::ImportFailed))));
 }

@@ -61,7 +61,7 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
         return Err(failed("only https addresses are downloaded"));
     }
     let mut download = aster_platform::http::Download::begin(out, progress, None)?;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::AsFd;
     let length = Arc::new(AtomicU64::new(0));
     let seen = length.clone();
     let (headers, writer) = std::io::pipe().map_err(failed)?;
@@ -74,17 +74,15 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
     let deadline = || if started.elapsed() > Duration::from_secs(900) { Err(failed("download timed out")) } else { Ok(()) };
     let outcome = (|| {
         let mut body = child.stdout.take().ok_or_else(|| failed("no download output"))?;
-        let mut fd = libc::pollfd { fd: body.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         let mut buf = vec![0u8; CHUNK];
         loop {
             deadline()?;
-            let ready = unsafe { libc::poll(&mut fd, 1, 100) };
-            if ready < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == ErrorKind::Interrupted { continue; }
-                return Err(failed(error));
+            match crate::poll::poll([(body.as_fd(), libc::POLLIN)], 100) {
+                Ok([0]) => { download.checkpoint(None)?; continue; }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(failed(error)),
+                Ok(_) => {}
             }
-            if ready == 0 { download.checkpoint(None)?; continue; }
             let n = match body.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,

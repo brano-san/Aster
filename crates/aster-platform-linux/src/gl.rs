@@ -17,8 +17,7 @@ use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::cell::RefCell;
 use std::ffi::CStr;
 use std::num::NonZeroU32;
-use std::sync::{Arc, OnceLock};
-use std::thread::ThreadId;
+use std::rc::Rc;
 
 mod shader {
     include!(concat!(env!("OUT_DIR"), "/ui_glsl.rs"));
@@ -40,15 +39,12 @@ struct Shared {
     config: Config,
     program: glow::Program,
     reset_status: Option<ResetStatus>,
-    render_thread: OnceLock<ThreadId>,
 }
 
 pub struct GlDevice {
-    shared: Arc<Shared>,
+    shared: Rc<Shared>,
     pub software: bool,
 }
-
-unsafe impl Send for GlDevice {}
 
 fn err(e: impl std::fmt::Display) -> PlatformError {
     PlatformError::new(-1, e.to_string())
@@ -305,21 +301,10 @@ impl GlDevice {
                 config,
                 program,
                 reset_status,
-                render_thread: OnceLock::new(),
             };
-            #[expect(clippy::arc_with_non_send_sync)]
-            let shared = Arc::new(shared);
+            let shared = Rc::new(shared);
             Ok(Self { shared, software })
         }
-    }
-
-    fn bind_to_current_thread(&self) -> Result<(), PlatformError> {
-        let me = std::thread::current().id();
-        let owner = *self.shared.render_thread.get_or_init(|| me);
-        if owner != me {
-            return Err(PlatformError::new(-1, "the graphics device already renders on another thread"));
-        }
-        Ok(())
     }
 }
 
@@ -344,7 +329,7 @@ enum Target {
 
 pub struct GlRenderer {
     frames: aster_gfx::damage::Frames,
-    shared: Arc<Shared>,
+    shared: Rc<Shared>,
     target: Target,
     vao: glow::VertexArray,
     instances: glow::Buffer,
@@ -358,7 +343,6 @@ pub struct GlRenderer {
 impl GlRenderer {
     pub(super) fn new(dev: &GlDevice, window: RawWindowHandle, (w, h): (u32, u32), atlas_size: u32) -> Result<Self, PlatformError> {
         let _span = tracing::info_span!("renderer_new", software = dev.software).entered();
-        dev.bind_to_current_thread()?;
         let s = &dev.shared;
         let attrs = SurfaceAttributesBuilder::<WindowSurface>::new().with_srgb(Some(false)).build(window, size(w), size(h));
         let surface = unsafe { s.display.create_window_surface(&s.config, &attrs) }.map_err(err)?;
@@ -367,7 +351,6 @@ impl GlRenderer {
     }
 
     pub fn offscreen(dev: &GlDevice, (w, h): (u32, u32), atlas_size: u32) -> Result<Self, PlatformError> {
-        dev.bind_to_current_thread()?;
         let s = &dev.shared;
         s.context.make_current_surfaceless().map_err(err)?;
         unsafe {

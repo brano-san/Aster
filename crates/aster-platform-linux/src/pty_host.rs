@@ -1,12 +1,13 @@
 use aster_platform::host::persistent::{Connection, Listener};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -26,7 +27,7 @@ pub fn create_token(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
 }
 
-struct Input(UnixStream, bool);
+struct Input(Arc<UnixStream>, bool);
 
 impl io::Read for Input {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
@@ -35,18 +36,32 @@ impl io::Read for Input {
             self.0.set_read_timeout(timeout)?;
             self.1 = timeout.is_some();
         }
-        self.0.read(bytes)
+        (&*self.0).read(bytes)
     }
+}
+
+struct Output(Arc<UnixStream>);
+
+impl io::Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { (&*self.0).write(bytes) }
+
+    fn flush(&mut self) -> io::Result<()> { (&*self.0).flush() }
+}
+
+fn abort(stream: &UnixStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
 fn connection(stream: UnixStream) -> io::Result<Connection> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    let abort = stream.try_clone()?;
-    Ok(Connection::new(Box::new(Input(stream.try_clone()?, false)), Box::new(stream.try_clone()?), move || stream.set_read_timeout(None)).with_abort(move || {
-        let _ = abort.shutdown(std::net::Shutdown::Both);
-    }))
+    let stream = Arc::new(stream);
+    let cancel = stream.clone();
+    let reader = Input(stream.clone(), false);
+    let writer = Output(stream.clone());
+    Ok(Connection::new(Box::new(reader), Box::new(writer), move || stream.set_read_timeout(None))
+        .with_abort(move || abort(&cancel)))
 }
 
 struct SocketListener {
@@ -62,14 +77,13 @@ impl Listener for SocketListener {
     }
 
     fn accept(&mut self, timeout: Duration) -> io::Result<Option<Connection>> {
-        let mut events = libc::pollfd { fd: self.socket.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        let ready = unsafe { libc::poll(&mut events, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            return if error.kind() == io::ErrorKind::Interrupted { Ok(None) } else { Err(error) };
-        }
-        if ready == 0 { return Ok(None); }
-        if events.revents & libc::POLLNVAL != 0 { return Err(io::ErrorKind::InvalidInput.into()); }
+        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let [events] = match crate::poll::poll([(self.socket.as_fd(), libc::POLLIN)], millis) {
+            Ok([0]) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(None),
+            result => result?,
+        };
+        if events & libc::POLLNVAL != 0 { return Err(io::ErrorKind::InvalidInput.into()); }
         match self.socket.accept() {
             Ok((stream, _)) => connection(stream).map(Some),
             Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => Ok(None),
@@ -101,10 +115,7 @@ pub fn listen(name: &str) -> io::Result<Box<dyn Listener>> {
     }
     require_private(dir)?;
     let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(dir.join("pty.lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-        let error = io::Error::last_os_error();
-        return Err(if error.kind() == io::ErrorKind::WouldBlock { io::ErrorKind::AddrInUse.into() } else { error });
-    }
+    let lock = aster_platform::config_lock::try_lock(lock)?.ok_or(io::ErrorKind::AddrInUse)?;
     match std::fs::remove_file(&name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         result => result?,

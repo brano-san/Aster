@@ -85,7 +85,7 @@ impl App {
                 continue;
             }
             let saved = view.configured.then(|| {
-                view.unlocked && view.entries.iter().any(|entry| entry.kind == "other" && entry.key == prompt.key)
+                view.unlocked && view.entries.iter().any(|entry| entry.kind == aster_vault::SecretKind::Other && entry.key == prompt.key)
             });
             if route_changed || saved != prompt.saved {
                 if prompt.pending_fill.take().is_some() {

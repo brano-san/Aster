@@ -1,4 +1,4 @@
-use std::ffi::{c_char, c_int, c_ulong, c_void, CStr};
+use std::ffi::{c_char, c_int, c_ulong, c_void};
 use std::ptr::{null_mut, NonNull};
 use std::sync::{mpsc, Arc};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -7,29 +7,10 @@ use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
 pub(super) type Pointer = *mut c_void;
 
-pub(super) struct Library(NonNull<c_void>);
-
-impl Library {
-    pub(super) fn open(name: &CStr) -> Option<Self> {
-        NonNull::new(unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LOCAL | libc::RTLD_NOW) }).map(Self)
-    }
-
-    pub(super) fn address(&self, name: &CStr) -> Option<NonNull<c_void>> {
-        NonNull::new(unsafe { libc::dlsym(self.0.as_ptr(), name.as_ptr()) })
-    }
+pub(super) fn load_library(name: &str) -> Option<libloading::Library> {
+    use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+    unsafe { Library::open(Some(name), RTLD_LOCAL | RTLD_NOW) }.ok().map(Into::into)
 }
-
-impl Drop for Library {
-    fn drop(&mut self) { unsafe { libc::dlclose(self.0.as_ptr()); } }
-}
-
-macro_rules! symbol {
-    ($lib:expr, $name:literal, $signature:ty) => {{
-        let name = std::ffi::CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes()).ok()?;
-        unsafe { std::mem::transmute::<Pointer, $signature>($lib.address(name)?.as_ptr()) }
-    }};
-}
-pub(super) use symbol;
 
 const UNKNOWN: u8 = 1;
 
@@ -47,7 +28,7 @@ impl KeyboardLocks {
             let Ok(handle) = display.display_handle() else { return };
             match handle.as_raw() {
                 RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_) => { x11(&updates, &result); }
-                RawDisplayHandle::Wayland(raw) => { crate::wayland_locks::watch(raw.display.as_ptr(), &updates, &result); }
+                RawDisplayHandle::Wayland(raw) => { crate::wayland_locks::watch(raw.display.as_ptr(), &updates, result); }
                 _ => {}
             }
         });
@@ -65,11 +46,11 @@ impl KeyboardLocks {
 }
 
 fn x11(updates: &mpsc::Receiver<()>, result: &AtomicU8) -> Option<()> {
-    let lib = Library::open(c"libX11.so.6")?;
-    let open = symbol!(lib, "XOpenDisplay", unsafe extern "C" fn(*const c_char) -> Pointer);
-    let close = symbol!(lib, "XCloseDisplay", unsafe extern "C" fn(Pointer) -> c_int);
-    let atom = symbol!(lib, "XInternAtom", unsafe extern "C" fn(Pointer, *const c_char, c_int) -> c_ulong);
-    let indicator = symbol!(lib, "XkbGetNamedIndicator", unsafe extern "C" fn(Pointer, c_ulong, *mut c_int, *mut c_int, Pointer, *mut c_int) -> c_int);
+    let lib = load_library("libX11.so.6")?;
+    let open = unsafe { lib.get::<unsafe extern "C" fn(*const c_char) -> Pointer>("XOpenDisplay") }.ok()?;
+    let close = unsafe { lib.get::<unsafe extern "C" fn(Pointer) -> c_int>("XCloseDisplay") }.ok()?;
+    let atom = unsafe { lib.get::<unsafe extern "C" fn(Pointer, *const c_char, c_int) -> c_ulong>("XInternAtom") }.ok()?;
+    let indicator = unsafe { lib.get::<unsafe extern "C" fn(Pointer, c_ulong, *mut c_int, *mut c_int, Pointer, *mut c_int) -> c_int>("XkbGetNamedIndicator") }.ok()?;
     let display = NonNull::new(unsafe { open(std::ptr::null()) })?.as_ptr();
     let names = [c"Caps Lock", c"Num Lock"].map(|name| unsafe { atom(display, name.as_ptr(), 1) });
     loop {

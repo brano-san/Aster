@@ -3,7 +3,7 @@ use crate::app::{App, Effect};
 use crate::i18n::t;
 use crate::overlay::{Overlay, OverlayKind, Pick};
 use crate::profile::effective;
-use aster_proto::ssh::{PRIVATE_KEY_KIND, VAULT_IDENTITY_PREFIX};
+use aster_proto::ssh::VAULT_IDENTITY_PREFIX;
 use std::path::PathBuf;
 
 impl App {
@@ -60,7 +60,7 @@ impl App {
 
     fn browse_vault_keys(&mut self) {
         self.ssh_editor_request = self.ssh_editor_request.wrapping_add(1);
-        let picks = self.vault.entries.iter().filter(|entry| entry.kind == PRIVATE_KEY_KIND).map(|entry| {
+        let picks = self.vault.entries.iter().filter(|entry| entry.kind == aster_vault::SecretKind::KeyFile).map(|entry| {
             let id = entry.key.strip_prefix("key-file:").unwrap_or(&entry.key);
             Pick { label: entry.label.clone(), value: format!("{VAULT_IDENTITY_PREFIX}{id}"), ..Default::default() }
         }).collect();

@@ -1,9 +1,12 @@
+#[path = "key_import.rs"]
+mod key_import;
+
+use key_import::{Import, Reader};
 use aster_core::settings::{VaultEntry, VaultIssue, VaultView};
 use aster_core::vault_settings::{VaultAction, VaultReply};
-use aster_ssh::secrets::{key_file_key, private_key_id, Secrets as SecretStore, PRIVATE_KEY_KIND};
-use aster_vault::{kind_for_key, Vault};
-use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
-use std::collections::BTreeMap;
+use aster_ssh::secrets::{key_file_key, private_key_id, Secrets as SecretStore};
+use aster_vault::{kind_for_key, SecretKind, Vault};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -111,7 +114,7 @@ impl WindowSecrets {
             return;
         }
         let next = self.clone();
-        self.store.use_secret(action.clone(), passphrase, move |result| match result {
+        self.store.use_secret(action.clone(), passphrase, self.cancel.clone(), move |result| match result {
             Err(issue @ (VaultIssue::Locked | VaultIssue::WrongPassphrase)) => {
                 let ask = next.ask.clone();
                 ask((issue == VaultIssue::WrongPassphrase).then_some(issue), Box::new(move |password| {
@@ -155,11 +158,12 @@ impl SecretStore for WindowSecrets {
 }
 
 enum Request {
+    Import(Box<Import>),
+    Imported(Option<Sensitive>),
     Vault(VaultCommand, Reply<Result<VaultReply, VaultIssue>>),
     Manage(VaultAction, Option<String>, Reply<Result<VaultReply, VaultIssue>>),
     Read(String, Instant, Reply<Option<String>>),
     Use(SecretUse, Option<String>, Instant, Reply<UseResult>),
-    Write(String, Option<String>, Reply<bool>),
     ResolveKey(ResolveKey, Reply<UseResult>),
     SyncConfig(SyncConfig),
     Shutdown,
@@ -205,7 +209,7 @@ impl Secrets {
     ) -> io::Result<(Self, VaultWorker)> {
         let (tx, rx) = unbounded();
         let mut store = Store {
-            os, sealed, minutes, unlocked: None, preview: None, known: None, pending: BTreeMap::new(),
+            os, sealed, minutes, unlocked: None, preview: None, known: None,
             persist: Box::new(persist), notify: Box::new(notify),
         };
         let thread = thread::Builder::new().name("aster-vault".into()).spawn(move || store.run(rx))?;
@@ -267,14 +271,30 @@ impl Secrets {
         }
     }
 
-    pub fn manage(&self, action: VaultAction, passphrase: Option<String>, done: impl FnOnce(Result<VaultReply, VaultIssue>) + Send + 'static) {
-        if let Some(Request::Manage(_, _, done)) = self.send(Request::Manage(action, passphrase, Box::new(done))) {
+    fn import(&self, path: PathBuf, cancel: Receiver<()>, request: Request) {
+        let job = Import {
+            request, cancel, tx: self.tx.clone(),
+            read: Box::new(move |stopped| key_import::read_key(&path, stopped)),
+        };
+        if let Some(Request::Import(job)) = self.send(Request::Import(Box::new(job))) {
+            Import::reject(job.request, VaultIssue::Unavailable);
+        }
+    }
+
+    pub fn manage(&self, action: VaultAction, passphrase: Option<String>, cancel: Receiver<()>, done: impl FnOnce(Result<VaultReply, VaultIssue>) + Send + 'static) {
+        let request = Request::Manage(action, passphrase, Box::new(done));
+        if let Request::Manage(VaultAction::Import { path, .. }, ..) = &request {
+            self.import(PathBuf::from(path), cancel, request);
+        } else if let Some(Request::Manage(_, _, done)) = self.send(request) {
             done(Err(VaultIssue::Unavailable));
         }
     }
 
-    fn use_secret(&self, action: SecretUse, passphrase: Option<String>, done: impl FnOnce(UseResult) + Send + 'static) {
-        if let Some(Request::Use(_, _, _, done)) = self.send(Request::Use(action, passphrase, crate::system_reads::deadline(), Box::new(done))) {
+    fn use_secret(&self, action: SecretUse, passphrase: Option<String>, cancel: Receiver<()>, done: impl FnOnce(UseResult) + Send + 'static) {
+        let request = Request::Use(action, passphrase, crate::system_reads::deadline(), Box::new(done));
+        if let Request::Use(SecretUse::ImportSshIdentity(path), ..) = &request {
+            self.import(path.clone(), cancel, request);
+        } else if let Some(Request::Use(_, _, _, done)) = self.send(request) {
             done(Err(VaultIssue::Unavailable));
         }
     }
@@ -305,57 +325,16 @@ impl Secrets {
         }
     }
 
-    pub fn write(&self, key: String, value: String, done: impl FnOnce(bool) + Send + 'static) {
-        self.update(key, Some(value), done);
-    }
-
     pub(crate) fn resolve_key(&self, resolve: impl FnOnce() -> std::io::Result<Option<String>> + Send + 'static, done: impl FnOnce(UseResult) + Send + 'static) {
         if let Some(Request::ResolveKey(_, done)) = self.send(Request::ResolveKey(Box::new(resolve), Box::new(done))) {
             done(Err(VaultIssue::Unavailable));
         }
     }
-
-    fn update(&self, key: String, value: Option<String>, done: impl FnOnce(bool) + Send + 'static) {
-        if let Some(Request::Write(_, _, done)) = self.send(Request::Write(key, value, Box::new(done))) {
-            done(false);
-        }
-    }
-}
-
-impl SecretStore for Secrets {
-    fn get(&self, key: &str) -> Option<String> {
-        let (tx, rx) = bounded(1);
-        self.read(key.to_owned(), move |value| { let _ = tx.send(value); });
-        rx.recv().ok().flatten()
-    }
-
-    fn set(&self, key: &str, value: &str) -> bool {
-        let (tx, rx) = bounded(1);
-        self.write(key.to_owned(), value.to_owned(), move |saved| { let _ = tx.send(saved); });
-        rx.recv().unwrap_or(false)
-    }
-
-    fn delete(&self, key: &str) {
-        self.update(key.to_owned(), None, |_| {});
-    }
 }
 
 type Persist = Box<dyn Fn(&str, &str, Option<&str>) -> bool + Send>;
 
-struct Sensitive(String);
-
-impl From<&str> for Sensitive {
-    fn from(text: &str) -> Self { Self(text.to_owned()) }
-}
-
-impl std::ops::Deref for Sensitive {
-    type Target = str;
-    fn deref(&self) -> &str { &self.0 }
-}
-
-impl Drop for Sensitive {
-    fn drop(&mut self) { aster_vault::erase(&mut self.0); }
-}
+type Sensitive = aster_vault::Zeroizing<String>;
 
 struct Store {
     os: Arc<dyn SystemStore>,
@@ -364,7 +343,6 @@ struct Store {
     unlocked: Option<(Vault, Sensitive, Instant)>,
     preview: Option<Vec<VaultEntry>>,
     known: Option<Vec<VaultEntry>>,
-    pending: BTreeMap<String, Option<Sensitive>>,
     persist: Persist,
     notify: Box<dyn Fn(VaultUpdate) + Send>,
 }
@@ -375,7 +353,7 @@ fn lock_after(minutes: u32, unlocked: Instant, now: Instant) -> Duration {
 
 fn metadata(vault: &Vault) -> Vec<VaultEntry> {
     vault.secrets.iter().map(|s| VaultEntry {
-        kind: s.kind.clone(), key: s.key.clone(), label: s.label.clone(),
+        kind: s.kind, key: s.key.clone(), label: s.label.clone(),
     }).collect()
 }
 
@@ -385,50 +363,79 @@ fn open_vault(sealed: &str, passphrase: &str) -> Result<Vault, VaultIssue> {
 
 impl Store {
     fn run(&mut self, rx: Receiver<Request>) {
+        let mut imports = Reader::default();
         let mut reads = crate::system_reads::Reads::default();
         loop {
-            let timeout = self.check_expiry();
-            let request = match timeout {
-                Some(remaining) => match rx.recv_timeout(remaining) {
-                    Ok(request) => request,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                },
-                None => match rx.recv() {
-                    Ok(request) => request,
-                    Err(_) => break,
-                },
+            let timeout = self.check_expiry(&mut imports);
+            let request = if let Some(closed) = imports.window_closed() {
+                let expiry = timeout.map_or_else(crossbeam_channel::never, crossbeam_channel::after);
+                crossbeam_channel::select_biased! {
+                    recv(closed) -> _ => { imports.cancel(); continue; }
+                    recv(expiry) -> _ => continue,
+                    recv(rx) -> result => result,
+                }
+            } else if let Some(remaining) = timeout {
+                match rx.recv_timeout(remaining) {
+                    Ok(request) => Ok(request),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                rx.recv()
             };
+            let Ok(request) = request else { break };
             let now = crate::config_file::now();
-            let expiry = self.check_expiry().and_then(|remaining| now.checked_add(remaining));
+            let expiry = self.check_expiry(&mut imports).and_then(|remaining| now.checked_add(remaining));
             crate::config_file::limit_lock_wait(expiry);
+            let (request, imported) = match request {
+                Request::Import(job) => {
+                    if self.sealed.is_empty() {
+                        Import::reject(job.request, VaultIssue::NotConfigured);
+                    } else if self.unlocked.is_none() && matches!(job.request, Request::Manage(..)) && self.preview.is_none() {
+                        Import::reject(job.request, VaultIssue::Locked);
+                    } else if self.minutes != 0 && self.unlocked.is_none() && matches!(job.request, Request::Use(..)) {
+                        Import::reject(job.request, VaultIssue::ImportFailed);
+                    } else if matches!(job.request, Request::Use(_, None, ..)) && self.minutes == 0 {
+                        Import::reject(job.request, VaultIssue::Locked);
+                    } else {
+                        imports.start(*job);
+                    }
+                    continue;
+                }
+                Request::Imported(value) => {
+                    let Some((request, value)) = imports.finish(value) else { continue; };
+                    (request, Some(value))
+                }
+                request => (request, None),
+            };
             match &request {
                 Request::Vault(VaultCommand::Create(_) | VaultCommand::Lock, _) => reads.cancel(None),
-                Request::Write(key, ..) | Request::Use(SecretUse::Write(key, _), ..) => reads.cancel(Some(key)),
+                Request::Use(SecretUse::Write(key, _), ..) => reads.cancel(Some(key)),
                 _ => {}
             }
             match request {
                 Request::Vault(command, done) => {
+                    imports.cancel();
                     let result = self.command(command);
                     if let Err(issue) = result {
                         self.publish(Some(issue), false);
                     }
                     done(result.map(|()| VaultReply::Applied));
                 }
-                Request::Manage(action, passphrase, done) => done(self.manage(action, passphrase.map(Sensitive).as_deref())),
+                Request::Manage(action, passphrase, done) => done(self.manage(action, passphrase.map(Sensitive::new).as_deref().map(String::as_str), imported.as_deref().map(String::as_str))),
                 Request::Read(key, until, done) if self.sealed.is_empty() => reads.submit(&self.os, key, until, done),
                 Request::Read(key, _, done) => done(self.read(&key)),
                 Request::Use(SecretUse::Read(key), _, until, done) if self.sealed.is_empty() => {
                     reads.submit(&self.os, key, until, Box::new(move |value| done(Ok(value))));
                 }
-                Request::Use(action, passphrase, _, done) => done(self.use_secret(action, passphrase.map(Sensitive).as_deref())),
-                Request::Write(key, value, done) => done(self.write(key, value)),
+                Request::Use(action, passphrase, _, done) => done(self.use_secret(action, passphrase.map(Sensitive::new).as_deref().map(String::as_str), imported.as_deref().map(String::as_str))),
                 Request::ResolveKey(resolve, done) => done(resolve().map_err(|e| {
                     tracing::warn!("cannot resolve SSH password key: {e}");
                     VaultIssue::Unavailable
                 })),
                 Request::SyncConfig(load) => {
                     if let Some((sealed, minutes)) = load(&self.sealed) {
+                        if self.sealed != sealed || self.minutes != minutes { imports.cancel(); }
                         let preview_closed = self.minutes != minutes && self.preview.take().is_some();
                         if self.minutes != minutes { self.known = None; }
                         self.minutes = minutes;
@@ -438,23 +445,25 @@ impl Store {
                             self.unlocked = None;
                             self.preview = None;
                             self.known = None;
-                            self.pending.clear();
                             self.publish(None, true);
                         } else if preview_closed {
                             self.publish(None, false);
                         }
                     }
                 }
+                Request::Import(_) | Request::Imported(_) => unreachable!(),
                 Request::Shutdown => break,
             }
         }
+        imports.cancel();
         crate::config_file::limit_lock_wait(None);
     }
 
-    fn check_expiry(&mut self) -> Option<Duration> {
+    fn check_expiry(&mut self, imports: &mut Reader) -> Option<Duration> {
         let (_, _, unlocked) = self.unlocked.as_ref()?;
         let remaining = lock_after(self.minutes, *unlocked, crate::config_file::now());
         if remaining.is_zero() {
+            imports.cancel();
             self.unlocked = None;
             self.publish(None, false);
             return None;
@@ -505,7 +514,7 @@ impl Store {
                 if !fingerprint_or_label.starts_with("SHA256:") {
                     return None;
                 }
-                vault.secrets.iter().filter(|entry| entry.kind == "key-file").find_map(|entry| {
+                vault.secrets.iter().filter(|entry| entry.kind == SecretKind::KeyFile).find_map(|entry| {
                     (aster_ssh::secrets::private_key_fingerprint(&entry.value).as_deref() == Some(fingerprint_or_label)).then_some(entry.value.as_str())
                 })
             }),
@@ -513,7 +522,7 @@ impl Store {
         }
     }
 
-    fn use_secret(&mut self, action: SecretUse, passphrase: Option<&str>) -> UseResult {
+    fn use_secret(&mut self, action: SecretUse, passphrase: Option<&str>, imported: Option<&str>) -> UseResult {
         let locked_write = !self.sealed.is_empty() && self.unlocked.is_none() && matches!(action, SecretUse::Write(..));
         if !locked_write && (self.minutes != 0 || self.sealed.is_empty()) {
             return match action {
@@ -526,7 +535,7 @@ impl Store {
                     };
                     match item {
                         SecretUse::ReadNamed(name) => named_secret(vault, &name),
-                        SecretUse::ReadEntry(entry) => vault.get(&entry.kind, &entry.key).map(|s| Some(s.to_owned())).ok_or(VaultIssue::EntryMissing),
+                        SecretUse::ReadEntry(entry) => vault.get(entry.kind, &entry.key).map(|s| Some(s.to_owned())).ok_or(VaultIssue::EntryMissing),
                         _ => unreachable!(),
                     }
                 }
@@ -537,48 +546,45 @@ impl Store {
                     if self.unlocked.is_none() {
                         return Err(if self.sealed.is_empty() { VaultIssue::NotConfigured } else { VaultIssue::ImportFailed });
                     }
-                    let (id, encoded) = read_ssh_identity(&path).ok_or(VaultIssue::ImportFailed)?;
-                    self.edit(PRIVATE_KEY_KIND, &key_file_key(&id), Some(&encoded))?;
+                    let (id, encoded) = ssh_identity(&path, imported).ok_or(VaultIssue::ImportFailed)?;
+                    self.edit(SecretKind::KeyFile, &key_file_key(&id), Some(encoded))?;
                     Ok(Some(id))
                 }
             };
         }
         if let SecretUse::Read(key) = &action {
             if self.known.as_ref().is_some_and(|entries| {
-                !key.starts_with("key-file:") && !self.pending.contains_key(key) && !entries.iter().any(|entry| &entry.key == key)
+                !key.starts_with("key-file:") && !entries.iter().any(|entry| &entry.key == key)
             }) {
                 return Ok(None);
             }
         }
         let passphrase = passphrase.ok_or(VaultIssue::Locked)?;
         let mut vault = open_vault(&self.sealed, passphrase)?;
-        self.apply_pending(&mut vault);
-        let (result, edited) = match action {
+        let (result, changed) = match action {
             SecretUse::ReadNamed(name) => (named_secret(&vault, &name)?, false),
-            SecretUse::ReadEntry(entry) => (Some(vault.get(&entry.kind, &entry.key).ok_or(VaultIssue::EntryMissing)?.to_owned()), false),
+            SecretUse::ReadEntry(entry) => (Some(vault.get(entry.kind, &entry.key).ok_or(VaultIssue::EntryMissing)?.to_owned()), false),
             SecretUse::Read(key) => (Self::lookup(&vault, &key).map(str::to_owned), false),
             SecretUse::ReadPrivateKey(id) => (vault.key_file(&id).map(str::to_owned), false),
             SecretUse::ImportSshIdentity(path) => {
-                let (id, encoded) = read_ssh_identity(&path).ok_or(VaultIssue::ImportFailed)?;
+                let (id, encoded) = ssh_identity(&path, imported).ok_or(VaultIssue::ImportFailed)?;
                 let key = key_file_key(&id);
-                let edited = vault.get(PRIVATE_KEY_KIND, &key) != Some(&encoded);
-                vault.set(PRIVATE_KEY_KIND, &key, &encoded);
+                let edited = vault.get(SecretKind::KeyFile, &key) != Some(encoded);
+                vault.set(SecretKind::KeyFile, &key, encoded);
                 (Some(id), edited)
             }
             SecretUse::Write(key, value) => {
                 let kind = kind_for_key(&key);
                 let edited = vault.get(kind, &key) != value.as_deref();
                 match value {
-                    Some(value) => vault.set(kind, &key, &Sensitive(value)),
+                    Some(value) => vault.set(kind, &key, &Sensitive::new(value)),
                     None => { vault.remove(kind, &key); }
                 }
                 (None, edited)
             }
         };
-        let changed = edited || !self.pending.is_empty();
         if changed {
             self.save(vault.try_seal(passphrase), None)?;
-            self.pending.clear();
         }
         let entries = metadata(&vault);
         self.known = Some(entries.clone());
@@ -592,18 +598,14 @@ impl Store {
     }
 
     fn write(&mut self, key: String, value: Option<String>) -> bool {
-        let value = value.map(Sensitive);
+        let value = value.map(Sensitive::new);
         if self.sealed.is_empty() {
             return match value {
                 Some(value) => self.os.set(&key, &value),
                 None => self.os.try_delete(&key),
             };
         }
-        if self.unlocked.is_none() {
-            self.pending.insert(key, value);
-            return true;
-        }
-        match self.edit(kind_for_key(&key), &key, value.as_deref()) {
+        match self.edit(kind_for_key(&key), &key, value.as_deref().map(String::as_str)) {
             Ok(()) => true,
             Err(issue) => {
                 self.publish(Some(issue), false);
@@ -621,7 +623,7 @@ impl Store {
         Ok(())
     }
 
-    fn edit(&mut self, kind: &str, key: &str, value: Option<&str>) -> Result<(), VaultIssue> {
+    fn edit(&mut self, kind: SecretKind, key: &str, value: Option<&str>) -> Result<(), VaultIssue> {
         let (vault, passphrase, _) = self.unlocked.as_ref().ok_or(VaultIssue::Locked)?;
         if vault.get(kind, key) == value {
             return Ok(());
@@ -639,37 +641,9 @@ impl Store {
         Ok(())
     }
 
-    fn apply_pending(&self, vault: &mut Vault) {
-        for (key, value) in &self.pending {
-            match value {
-                Some(value) => vault.set(kind_for_key(key), key, value),
-                None => { vault.remove(kind_for_key(key), key); }
-            }
-        }
-    }
-
-    fn flush_pending(&mut self, vault: &mut Vault, passphrase: &str) -> Result<bool, VaultIssue> {
-        if self.pending.is_empty() {
-            return Ok(false);
-        }
-        self.apply_pending(vault);
-        self.save(vault.try_seal(passphrase), None)?;
-        self.pending.clear();
-        Ok(true)
-    }
-
-    fn manage(&mut self, action: VaultAction, passphrase: Option<&str>) -> Result<VaultReply, VaultIssue> {
+    fn manage(&mut self, action: VaultAction, passphrase: Option<&str>, imported: Option<&str>) -> Result<VaultReply, VaultIssue> {
         let mut opened = None;
-        self.authenticated(passphrase, &mut opened)?;
-        if let (Some(vault), Some(password)) = (&mut opened, passphrase) {
-            if self.flush_pending(vault, password)? {
-                let entries = metadata(vault);
-                self.known = Some(entries.clone());
-                self.preview = Some(entries);
-                self.publish(None, true);
-            }
-        }
-        let vault = self.unlocked.as_ref().map(|(vault, _, _)| vault).or(opened.as_ref()).ok_or(VaultIssue::Locked)?;
+        let vault = self.authenticated(passphrase, &mut opened)?;
         let mut next = vault.clone();
         let entry = match &action {
             VaultAction::Show(entry) | VaultAction::Delete(entry)
@@ -688,8 +662,8 @@ impl Store {
                 if label.is_empty() {
                     return Err(VaultIssue::EmptyLabel);
                 }
-                if secret.kind == "key-file" && vault.secrets.iter().any(|other| {
-                    other.kind == "key-file" && other.key != secret.key
+                if secret.kind == SecretKind::KeyFile && vault.secrets.iter().any(|other| {
+                    other.kind == SecretKind::KeyFile && other.key != secret.key
                         && (other.label == label || other.key == label || other.key.strip_prefix("key-file:") == Some(label))
                 }) {
                     return Err(VaultIssue::DuplicateLabel);
@@ -701,7 +675,7 @@ impl Store {
                 export_secret(&path, &secret.value).map_err(|_| VaultIssue::ExportFailed)?;
                 return Ok(VaultReply::Applied);
             }
-            (VaultAction::Import { label, path }, _) => {
+            (VaultAction::Import { label, .. }, _) => {
                 let label = label.trim();
                 if label.is_empty() {
                     return Err(VaultIssue::EmptyLabel);
@@ -709,17 +683,14 @@ impl Store {
                 if vault.key_file(label).is_some() {
                     return Err(VaultIssue::DuplicateLabel);
                 }
-                let value = Sensitive(std::fs::read_to_string(path).map_err(|_| VaultIssue::ImportFailed)?);
-                if value.trim().is_empty() {
-                    return Err(VaultIssue::ImportFailed);
-                }
-                next.set("key-file", &aster_ssh::secrets::key_file_key(label), &value);
+                let value = imported.ok_or(VaultIssue::ImportFailed)?;
+                next.set(SecretKind::KeyFile, &key_file_key(label), value);
             }
-            (VaultAction::Delete(entry), _) => { next.remove(&entry.kind, &entry.key); }
+            (VaultAction::Delete(entry), _) => { next.remove(entry.kind, &entry.key); }
             _ => return Err(VaultIssue::EntryMissing),
         }
         if &next != vault {
-            let password = self.unlocked.as_ref().map(|(_, password, _)| &**password).or(passphrase).ok_or(VaultIssue::Locked)?;
+            let password = self.unlocked.as_ref().map(|(_, password, _)| password.as_str()).or(passphrase).ok_or(VaultIssue::Locked)?;
             self.save(next.try_seal(password), None)?;
             if let Some((vault, _, _)) = &mut self.unlocked {
                 *vault = next;
@@ -736,7 +707,7 @@ impl Store {
     fn command(&mut self, command: VaultCommand) -> Result<(), VaultIssue> {
         let changed = match command {
             VaultCommand::Create(passphrase) => {
-                let passphrase = Sensitive(passphrase);
+                let passphrase = Sensitive::new(passphrase);
                 if !self.sealed.is_empty() {
                     return Err(VaultIssue::AlreadyConfigured);
                 }
@@ -749,14 +720,13 @@ impl Store {
                 true
             }
             VaultCommand::Unlock(passphrase) => {
-                let passphrase = Sensitive(passphrase);
+                let passphrase = Sensitive::new(passphrase);
                 if self.sealed.is_empty() {
                     return Err(VaultIssue::NotConfigured);
                 }
-                let mut vault = open_vault(&self.sealed, &passphrase)?;
-                let changed = self.flush_pending(&mut vault, &passphrase)?;
+                let vault = open_vault(&self.sealed, &passphrase)?;
                 self.remember(vault, passphrase);
-                changed
+                false
             }
             VaultCommand::Lock => {
                 self.unlocked = None;
@@ -765,18 +735,16 @@ impl Store {
                 false
             }
             VaultCommand::Change { old, new } => {
-                let (old, new) = (Sensitive(old), Sensitive(new));
-                if self.unlocked.as_ref().is_some_and(|(_, passphrase, _)| old.0 != passphrase.0) {
+                let (old, new) = (Sensitive::new(old), Sensitive::new(new));
+                if self.unlocked.as_ref().is_some_and(|(_, passphrase, _)| old != *passphrase) {
                     return Err(VaultIssue::WrongPassphrase);
                 }
                 if new.is_empty() {
                     return Err(VaultIssue::EmptyPassphrase);
                 }
                 let mut opened = None;
-                let mut vault = self.authenticated(Some(&old), &mut opened)?.clone();
-                self.apply_pending(&mut vault);
+                let vault = self.authenticated(Some(&old), &mut opened)?.clone();
                 self.save(vault.try_seal(&new), Some(&new))?;
-                self.pending.clear();
                 if let Some((saved, passphrase, _)) = &mut self.unlocked {
                     *saved = vault;
                     *passphrase = new;
@@ -788,12 +756,11 @@ impl Store {
                 true
             }
             VaultCommand::Erase(passphrase) => {
-                self.authenticated(passphrase.map(Sensitive).as_deref(), &mut None)?;
+                self.authenticated(passphrase.map(Sensitive::new).as_deref().map(String::as_str), &mut None)?;
                 self.save(Ok::<_, ()>(String::new()), None)?;
                 self.unlocked = None;
                 self.preview = None;
                 self.known = None;
-                self.pending.clear();
                 true
             }
         };
@@ -802,16 +769,9 @@ impl Store {
     }
 }
 
-fn read_ssh_identity(path: &Path) -> Option<(String, Sensitive)> {
-    use std::io::Read;
-    let limit = 2 * 1024 * 1024;
-    let name = path.file_name()?.to_str()?;
-    let file = std::fs::File::open(path).ok()?;
-    let mut encoded = Sensitive(String::new());
-    file.take(limit as u64 + 1).read_to_string(&mut encoded.0).ok()?;
-    if encoded.len() > limit { return None; }
-    let id = private_key_id(name, &encoded)?;
-    Some((id, encoded))
+fn ssh_identity<'a>(path: &Path, imported: Option<&'a str>) -> Option<(String, &'a str)> {
+    let encoded = imported?;
+    Some((private_key_id(path.file_name()?.to_str()?, encoded)?, encoded))
 }
 
 fn export_secret(path: &str, value: &str) -> io::Result<()> {

@@ -13,9 +13,11 @@ aster-platform.workspace = true
 aster-proto.workspace = true
 tracing.workspace = true
 libc.workspace = true
+libloading = "0.9.1"
 png.workspace = true
 glutin = { workspace = true, features = ["egl", "wayland", "x11"] }
 glow.workspace = true
+wayland-client = { version = "0.31.15", features = ["system", "dlopen"] }
 winit = { workspace = true, features = ["wayland", "wayland-dlopen", "x11"] }
 harfrust.workspace = true
 swash = { workspace = true, features = ["std", "render"] }

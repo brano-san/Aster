@@ -1,48 +1,21 @@
-use crate::keyboard_locks::{symbol, Library, Pointer};
+use crate::keyboard_locks::{load_library, Pointer};
+use libloading::Library;
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int};
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::FromRawFd;
 use std::ptr::{null_mut, NonNull};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use wayland_client::backend::Backend;
+use wayland_client::protocol::{wl_keyboard, wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
-#[repr(C)]
-union Argument {
-    uint: u32,
-    fd: c_int,
-    string: *const c_char,
-    pointer: Pointer,
-}
-
-type Dispatch = unsafe extern "C" fn(Pointer, Pointer, u32, Pointer, *const Argument) -> c_int;
-type Marshal = unsafe extern "C" fn(Pointer, u32, Pointer, u32, u32, ...) -> Pointer;
 type Destroy = unsafe extern "C" fn(Pointer);
 
-struct Wayland {
-    marshal: Marshal,
-    listener: unsafe extern "C" fn(Pointer, Dispatch, Pointer, Pointer) -> c_int,
-    destroy: Destroy,
-    registry: Pointer,
-    seat: Pointer,
-    keyboard: Pointer,
-}
-
-impl Wayland {
-    fn new(lib: &Library) -> Option<Self> {
-        Some(Self {
-            marshal: symbol!(lib, "wl_proxy_marshal_flags", Marshal),
-            listener: symbol!(lib, "wl_proxy_add_dispatcher", unsafe extern "C" fn(Pointer, Dispatch, Pointer, Pointer) -> c_int),
-            destroy: symbol!(lib, "wl_proxy_destroy", Destroy),
-            registry: lib.address(c"wl_registry_interface")?.as_ptr(),
-            seat: lib.address(c"wl_seat_interface")?.as_ptr(),
-            keyboard: lib.address(c"wl_keyboard_interface")?.as_ptr(),
-        })
-    }
-}
-
 struct Xkb {
+    _library: Library,
     context: Pointer,
     context_unref: Destroy,
     keymap: unsafe extern "C" fn(Pointer, *const c_char, c_int, c_int) -> Pointer,
@@ -54,22 +27,23 @@ struct Xkb {
 }
 
 impl Xkb {
-    fn new(lib: &Library) -> Option<Self> {
-        let context_new = symbol!(lib, "xkb_context_new", unsafe extern "C" fn(c_int) -> Pointer);
+    fn new(lib: Library) -> Option<Self> {
+        let context_new = unsafe { lib.get::<unsafe extern "C" fn(c_int) -> Pointer>("xkb_context_new") }.ok()?;
         Some(Self {
-            context_unref: symbol!(lib, "xkb_context_unref", Destroy),
-            keymap: symbol!(lib, "xkb_keymap_new_from_string", unsafe extern "C" fn(Pointer, *const c_char, c_int, c_int) -> Pointer),
-            keymap_unref: symbol!(lib, "xkb_keymap_unref", Destroy),
-            state: symbol!(lib, "xkb_state_new", unsafe extern "C" fn(Pointer) -> Pointer),
-            state_unref: symbol!(lib, "xkb_state_unref", Destroy),
-            update: symbol!(lib, "xkb_state_update_mask", unsafe extern "C" fn(Pointer, u32, u32, u32, u32, u32, u32) -> u32),
-            led: symbol!(lib, "xkb_state_led_name_is_active", unsafe extern "C" fn(Pointer, *const c_char) -> c_int),
+            context_unref: *unsafe { lib.get::<Destroy>("xkb_context_unref") }.ok()?,
+            keymap: *unsafe { lib.get::<unsafe extern "C" fn(Pointer, *const c_char, c_int, c_int) -> Pointer>("xkb_keymap_new_from_string") }.ok()?,
+            keymap_unref: *unsafe { lib.get::<Destroy>("xkb_keymap_unref") }.ok()?,
+            state: *unsafe { lib.get::<unsafe extern "C" fn(Pointer) -> Pointer>("xkb_state_new") }.ok()?,
+            state_unref: *unsafe { lib.get::<Destroy>("xkb_state_unref") }.ok()?,
+            update: *unsafe { lib.get::<unsafe extern "C" fn(Pointer, u32, u32, u32, u32, u32, u32) -> u32>("xkb_state_update_mask") }.ok()?,
+            led: *unsafe { lib.get::<unsafe extern "C" fn(Pointer, *const c_char) -> c_int>("xkb_state_led_name_is_active") }.ok()?,
             context: NonNull::new(unsafe { context_new(0) })?.as_ptr(),
+            _library: lib,
         })
     }
 
-    fn read_keymap(&self, file: File, format: u32, size: u32) -> Pointer {
-        if format != 1 || size == 0 || size > 16 * 1024 * 1024 { return null_mut(); }
+    fn read_keymap(&self, file: File, size: u32) -> Pointer {
+        if size == 0 || size > 16 * 1024 * 1024 { return null_mut(); }
         let mut bytes = Vec::new();
         if file.take(size.into()).read_to_end(&mut bytes).is_err() || bytes.last() != Some(&0) { return null_mut(); }
         unsafe {
@@ -87,134 +61,124 @@ impl Drop for Xkb {
 }
 
 struct Seat {
-    proxy: Pointer,
-    version: u32,
-    keyboard: Pointer,
+    proxy: wl_seat::WlSeat,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
     state: Pointer,
     focused: bool,
 }
 
-struct Observer<'a> {
-    api: Wayland,
+impl Seat {
+    fn clear_state(&mut self, xkb: &Xkb) {
+        if !self.state.is_null() {
+            unsafe { (xkb.state_unref)(self.state); }
+            self.state = null_mut();
+        }
+    }
+
+    fn release_keyboard(&mut self, xkb: &Xkb, backend: &Backend) {
+        if let Some(keyboard) = self.keyboard.take() {
+            if keyboard.version() >= 3 { keyboard.release(); }
+            else { let _ = backend.destroy_object(&keyboard.id()); }
+        }
+        self.clear_state(xkb);
+        self.focused = false;
+    }
+}
+
+struct Observer {
     xkb: Xkb,
     seats: HashMap<u32, Seat>,
-    result: &'a AtomicU8,
+    result: Arc<AtomicU8>,
 }
 
-impl Observer<'_> {
-    unsafe fn release_keyboard(&self, seat: &mut Seat) {
-        if !seat.keyboard.is_null() {
-            if seat.version >= 3 { (self.api.marshal)(seat.keyboard, 0, null_mut(), seat.version, 1); }
-            else { (self.api.destroy)(seat.keyboard); }
-            seat.keyboard = null_mut();
-        }
-        if !seat.state.is_null() { (self.xkb.state_unref)(seat.state); seat.state = null_mut(); }
-        seat.focused = false;
-    }
-
-    unsafe fn remove(&mut self, name: u32) {
+impl Observer {
+    fn remove(&mut self, name: u32, backend: &Backend) {
         if let Some(mut seat) = self.seats.remove(&name) {
-            self.release_keyboard(&mut seat);
-            if seat.version >= 5 { (self.api.marshal)(seat.proxy, 3, null_mut(), seat.version, 1); }
-            else { (self.api.destroy)(seat.proxy); }
+            seat.release_keyboard(&self.xkb, backend);
+            if seat.proxy.version() >= 5 { seat.proxy.release(); }
+            else { let _ = backend.destroy_object(&seat.proxy.id()); }
         }
     }
 }
 
-unsafe extern "C" fn registry_event(data: Pointer, proxy: Pointer, event: u32, _: Pointer, args: *const Argument) -> c_int {
-    let observer = &mut *data.cast::<Observer>();
-    let name = (*args).uint;
-    if event == 1 { observer.remove(name); }
-    if event == 0 && CStr::from_ptr((*args.add(1)).string) == c"wl_seat" {
-        let version = (*args.add(2)).uint.min(5);
-        let seat = (observer.api.marshal)(proxy, 0, observer.api.seat, version, 0, name, c"wl_seat".as_ptr(), version, null_mut::<c_void>());
-        if !seat.is_null() {
-            observer.remove(name);
-            observer.seats.insert(name, Seat { proxy: seat, version, keyboard: null_mut(), state: null_mut(), focused: false });
-            if (observer.api.listener)(seat, seat_event, data, null_mut()) != 0 { observer.remove(name); }
-        }
-    }
-    0
-}
-
-unsafe extern "C" fn seat_event(data: Pointer, proxy: Pointer, event: u32, _: Pointer, args: *const Argument) -> c_int {
-    let observer = &mut *data.cast::<Observer>();
-    if event != 0 { return 0; }
-    let Some(name) = observer.seats.iter().find_map(|(&name, seat)| (seat.proxy == proxy).then_some(name)) else { return 0 };
-    if let Some(mut seat) = observer.seats.remove(&name) {
-        if (*args).uint & 2 == 0 { observer.release_keyboard(&mut seat); }
-        else if seat.keyboard.is_null() {
-            seat.keyboard = (observer.api.marshal)(proxy, 1, observer.api.keyboard, seat.version, 0, null_mut::<c_void>());
-            if !seat.keyboard.is_null() && (observer.api.listener)(seat.keyboard, keyboard_event, data, null_mut()) != 0 {
-                observer.release_keyboard(&mut seat);
+impl Dispatch<wl_registry::WlRegistry, ()> for Observer {
+    fn event(state: &mut Self, registry: &wl_registry::WlRegistry, event: wl_registry::Event, _: &(), conn: &Connection, queue: &QueueHandle<Self>) {
+        match event {
+            wl_registry::Event::Global { name, interface, version } if interface == "wl_seat" && version > 0 => {
+                state.remove(name, &conn.backend());
+                let proxy = registry.bind(name, version.min(5), queue, name);
+                state.seats.insert(name, Seat { proxy, keyboard: None, state: null_mut(), focused: false });
             }
+            wl_registry::Event::GlobalRemove { name } => state.remove(name, &conn.backend()),
+            _ => {}
         }
-        observer.seats.insert(name, seat);
     }
-    0
 }
 
-unsafe extern "C" fn keyboard_event(data: Pointer, proxy: Pointer, event: u32, _: Pointer, args: *const Argument) -> c_int {
-    let observer = &mut *data.cast::<Observer>();
-    let file = (event == 0).then(|| File::from_raw_fd((*args.add(1)).fd));
-    let Some(seat) = observer.seats.values_mut().find(|seat| seat.keyboard == proxy) else { return 0 };
-    match event {
-        0 => {
-            if !seat.state.is_null() { (observer.xkb.state_unref)(seat.state); }
-            seat.state = observer.xkb.read_keymap(file.unwrap(), (*args).uint, (*args.add(2)).uint);
+impl Dispatch<wl_seat::WlSeat, u32> for Observer {
+    fn event(state: &mut Self, proxy: &wl_seat::WlSeat, event: wl_seat::Event, name: &u32, conn: &Connection, queue: &QueueHandle<Self>) {
+        let wl_seat::Event::Capabilities { capabilities } = event else { return };
+        let Some(seat) = state.seats.get_mut(name).filter(|s| s.proxy == *proxy) else { return };
+        let bits = match capabilities {
+            WEnum::Value(value) => value.bits(),
+            WEnum::Unknown(bits) => bits,
+        };
+        if bits & wl_seat::Capability::Keyboard.bits() == 0 {
+            seat.release_keyboard(&state.xkb, &conn.backend());
+        } else if seat.keyboard.is_none() {
+            seat.keyboard = Some(proxy.get_keyboard(queue, *name));
         }
-        1 => seat.focused = true,
-        2 => seat.focused = false,
-        4 if seat.focused && !seat.state.is_null() => {
-            (observer.xkb.update)(seat.state, (*args.add(1)).uint, (*args.add(2)).uint, (*args.add(3)).uint, 0, 0, (*args.add(4)).uint);
-            let caps = (observer.xkb.led)(seat.state, c"Caps Lock".as_ptr()) > 0;
-            let num = (observer.xkb.led)(seat.state, c"Num Lock".as_ptr()) > 0;
-            observer.result.store((u8::from(caps) * 64) | (u8::from(num) * 128), Ordering::Release);
-        }
-        _ => {}
     }
-    0
 }
 
-fn initialize(listener: c_int, mut roundtrip: impl FnMut() -> c_int) -> bool {
-    listener == 0 && (0..3).all(|_| roundtrip() >= 0)
-}
-
-pub(super) fn watch(display: Pointer, updates: &Receiver<()>, result: &AtomicU8) -> Option<()> {
-    let lib = Library::open(c"libwayland-client.so.0")?;
-    let xkb_lib = Library::open(c"libxkbcommon.so.0")?;
-    let mut observer = Observer { api: Wayland::new(&lib)?, xkb: Xkb::new(&xkb_lib)?, seats: HashMap::new(), result };
-    let create_queue = symbol!(lib, "wl_display_create_queue", unsafe extern "C" fn(Pointer) -> Pointer);
-    let create_wrapper = symbol!(lib, "wl_proxy_create_wrapper", unsafe extern "C" fn(Pointer) -> Pointer);
-    let set_queue = symbol!(lib, "wl_proxy_set_queue", unsafe extern "C" fn(Pointer, Pointer));
-    let destroy_wrapper = symbol!(lib, "wl_proxy_wrapper_destroy", Destroy);
-    let destroy_queue = symbol!(lib, "wl_event_queue_destroy", Destroy);
-    let roundtrip = symbol!(lib, "wl_display_roundtrip_queue", unsafe extern "C" fn(Pointer, Pointer) -> c_int);
-    let pending = symbol!(lib, "wl_display_dispatch_queue_pending", unsafe extern "C" fn(Pointer, Pointer) -> c_int);
-    unsafe {
-        let queue = NonNull::new(create_queue(display))?.as_ptr();
-        let wrapper = create_wrapper(display);
-        if wrapper.is_null() { destroy_queue(queue); return None; }
-        set_queue(wrapper, queue);
-        let registry = (observer.api.marshal)(wrapper, 1, observer.api.registry, 1, 0, null_mut::<c_void>());
-        destroy_wrapper(wrapper);
-        if !registry.is_null() {
-            let data = (&mut observer as *mut Observer).cast();
-            if initialize((observer.api.listener)(registry, registry_event, data, null_mut()), || roundtrip(display, queue)) {
-                loop {
-                    let status = match updates.recv_timeout(std::time::Duration::from_millis(100)) {
-                        Ok(()) => roundtrip(display, queue),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => pending(display, queue),
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    if status < 0 { break; }
+impl Dispatch<wl_keyboard::WlKeyboard, u32> for Observer {
+    fn event(observer: &mut Self, proxy: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, name: &u32, _: &Connection, _: &QueueHandle<Self>) {
+        let Some(seat) = observer.seats.get_mut(name).filter(|s| s.keyboard.as_ref() == Some(proxy)) else { return };
+        let xkb = &observer.xkb;
+        match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                seat.clear_state(xkb);
+                if format == WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) {
+                    seat.state = xkb.read_keymap(File::from(fd), size);
                 }
             }
-            for name in observer.seats.keys().copied().collect::<Vec<_>>() { observer.remove(name); }
-            (observer.api.destroy)(registry);
+            wl_keyboard::Event::Enter { .. } => seat.focused = true,
+            wl_keyboard::Event::Leave { .. } => seat.focused = false,
+            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } if seat.focused && !seat.state.is_null() => unsafe {
+                (xkb.update)(seat.state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                let caps = (xkb.led)(seat.state, c"Caps Lock".as_ptr()) > 0;
+                let num = (xkb.led)(seat.state, c"Num Lock".as_ptr()) > 0;
+                observer.result.store((u8::from(caps) * 64) | (u8::from(num) * 128), Ordering::Release);
+            },
+            _ => {}
         }
-        destroy_queue(queue);
     }
+}
+
+fn initialize(registered: bool, mut roundtrip: impl FnMut() -> bool) -> bool {
+    registered && (0..3).all(|_| roundtrip())
+}
+
+pub(super) fn watch(display: Pointer, updates: &Receiver<()>, result: Arc<AtomicU8>) -> Option<()> {
+    let xkb_lib = load_library("libxkbcommon.so.0")?;
+    let mut observer = Observer { xkb: Xkb::new(xkb_lib)?, seats: HashMap::new(), result };
+    let backend = unsafe { Backend::from_foreign_display(display.cast()) };
+    let conn = Connection::from_backend(backend.clone());
+    let mut queue = conn.new_event_queue::<Observer>();
+    let registry = conn.display().get_registry(&queue.handle(), ());
+    if initialize(registry.is_alive(), || queue.roundtrip(&mut observer).is_ok()) {
+        loop {
+            let status = match updates.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(()) => queue.roundtrip(&mut observer),
+                Err(RecvTimeoutError::Timeout) => queue.dispatch_pending(&mut observer),
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if status.is_err() || backend.last_error().is_some() { break; }
+        }
+    }
+    for name in observer.seats.keys().copied().collect::<Vec<_>>() { observer.remove(name, &backend); }
+    let _ = backend.destroy_object(&registry.id());
+    let _ = conn.flush();
     Some(())
 }
 

@@ -1,7 +1,7 @@
 use aster_platform::{PlatformError, Pty, SpawnRequest, Spawned};
 use std::ffi::CString;
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::time::Duration;
 use std::sync::Arc;
@@ -64,14 +64,12 @@ impl Pty for UnixPty {
     fn host_readable(&self) -> std::io::Result<bool> {
         use std::io::Read;
         let Some(mut wake) = self.wake.as_ref() else {
-            let mut fd = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            if unsafe { libc::poll(&mut fd, 1, 200) } < 0 { return Err(std::io::Error::last_os_error()); }
-            return Ok(fd.revents != 0);
+            let [ready] = crate::poll::poll([(self.master.as_fd(), libc::POLLIN)], 200)?;
+            return Ok(ready != 0);
         };
-        let mut fds = [self.master.as_raw_fd(),wake.as_raw_fd()].map(|fd| libc::pollfd { fd,events:libc::POLLIN,revents:0 });
-        if unsafe { libc::poll(fds.as_mut_ptr(),2,-1) } < 0 { return Err(std::io::Error::last_os_error()); }
-        if fds[1].revents != 0 { let mut value = [0;8]; wake.read_exact(&mut value)?; return Ok(false); }
-        Ok(fds[0].revents != 0)
+        let [ready, stopped] = crate::poll::poll([(self.master.as_fd(), libc::POLLIN), (wake.as_fd(), libc::POLLIN)], -1)?;
+        if stopped != 0 { let mut value = [0;8]; wake.read_exact(&mut value)?; return Ok(false); }
+        Ok(ready != 0)
     }
 
     fn resize(&self, cols: u16, rows: u16) {
@@ -118,26 +116,32 @@ fn cstr(s: &str) -> Result<CString, PlatformError> {
     CString::new(s).map_err(|_| PlatformError::new(-1, "argument contains a NUL byte"))
 }
 
-fn owned(fd: RawFd, operation: &str) -> Result<OwnedFd, PlatformError> {
+fn open_pty(path: &std::ffi::CStr, flags: libc::c_int, operation: &str) -> Result<OwnedFd, PlatformError> {
+    let fd = unsafe { libc::open(path.as_ptr(), flags) };
     if fd < 0 { return Err(last_error(operation)); }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 fn open_pair(ws: &libc::winsize) -> Result<(OwnedFd, OwnedFd), PlatformError> {
     let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
-    let master = owned(unsafe { libc::open(c"/dev/ptmx".as_ptr(), flags) }, "open master")?;
+    let master = open_pty(c"/dev/ptmx", flags, "open master")?;
     let fd = master.as_raw_fd();
     if unsafe { libc::grantpt(fd) } != 0 || unsafe { libc::unlockpt(fd) } != 0 {
         return Err(last_error("unlock PTY"));
     }
     let peer = unsafe { libc::ioctl(fd, libc::TIOCGPTPEER, flags) };
-    let slave = if peer < 0 && matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINVAL | libc::ENOTTY)) {
+    let slave = if peer >= 0 {
+        unsafe { OwnedFd::from_raw_fd(peer) }
+    } else {
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTTY)) {
+            return Err(PlatformError::new(error.raw_os_error().unwrap_or(-1) as i64, format!("open slave: {error}")));
+        }
         let mut path = [0; 128];
         let rc = unsafe { libc::ptsname_r(fd, path.as_mut_ptr(), path.len()) };
         if rc != 0 { return Err(PlatformError::new(rc as i64, "cannot locate PTY")); }
-        owned(unsafe { libc::open(path.as_ptr(), flags) }, "open slave")?
-    } else {
-        owned(peer, "open slave")?
+        let path = unsafe { std::ffi::CStr::from_ptr(path.as_ptr()) };
+        open_pty(path, flags, "open slave")?
     };
     if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, ws) } < 0 { return Err(last_error("PTY size")); }
     Ok((master, slave))
@@ -233,13 +237,19 @@ pub fn spawn(req: &SpawnRequest) -> Result<Spawned, PlatformError> {
     Ok(attach(master,pid,startup.map(Arc::new)))
 }
 
+fn parent_pid(stat: &[u8]) -> Option<u32> {
+    let end = stat.iter().rposition(|&b| b == b')')?;
+    let field = stat[end + 1..].split(u8::is_ascii_whitespace).filter(|s| !s.is_empty()).nth(1)?;
+    if !field.iter().all(u8::is_ascii_digit) { return None; }
+    std::str::from_utf8(field).ok()?.parse().ok()
+}
+
 pub(crate) fn adopt(master: File,pid: u32,startup: &str) -> std::io::Result<Spawned> {
     let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid inherited pseudo terminal");
     let mut index: libc::c_uint = 0;
     if pid <= 1 || pid > i32::MAX as u32 || unsafe { libc::ioctl(master.as_raw_fd(),libc::TIOCGPTN,&mut index) } < 0 { return Err(bad()); }
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let parent = stat.rsplit_once(')').and_then(|(_,s)| s.split_ascii_whitespace().nth(1)).and_then(|s| s.parse::<u32>().ok());
-    if parent != Some(std::process::id()) { return Err(bad()); }
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+    if parent_pid(&stat) != Some(std::process::id()) { return Err(bad()); }
     let setup = match crate::shells::ShellStartup::recover(startup) {
         Ok(value) => value.map(Arc::new),
         Err(error) => {

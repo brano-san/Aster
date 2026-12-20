@@ -57,6 +57,18 @@ fn parallel_listener_fixtures_are_isolated_and_cleaned_up() {
 }
 
 #[test]
+fn inherited_lock_copy_does_not_delay_a_second_listener_probe() {
+    let fixture = SocketFixture::new();
+    let lock = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(lock_path(&fixture.path)).unwrap();
+    let inherited = lock.try_clone().unwrap();
+    let first = bind_with_lock(&fixture.path, lock, unsafe { libc::geteuid() }).unwrap();
+    assert_eq!(bind_listener(&fixture.path).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+    drop(inherited);
+    drop(first);
+}
+
+#[test]
 fn the_first_listener_gets_messages_and_a_second_one_is_refused() {
     let mut fixture = SocketFixture::new();
     let running = fixture.running.clone();

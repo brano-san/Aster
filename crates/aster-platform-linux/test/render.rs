@@ -79,12 +79,14 @@ fn replay_fixture_renders_the_same_pixels_across_read_boundaries() {
 }
 
 #[test]
-fn a_device_cannot_render_on_a_second_thread_while_a_target_exists() {
+fn two_targets_share_a_device_on_the_render_thread() {
     let Ok(device) = GlDevice::headless() else { return };
-    let renderer = GlRenderer::offscreen(&device, (8, 8), 32).unwrap();
-    let result = std::thread::spawn(move || GlRenderer::offscreen(&device, (8, 8), 32).is_err());
-    drop(renderer);
-    assert!(result.join().unwrap());
+    let first = GlRenderer::offscreen(&device, (8, 8), 32).unwrap();
+    let second = GlRenderer::offscreen(&device, (16, 8), 32).unwrap();
+    drop(device);
+    assert_eq!(second.read_pixels().len(), 16 * 8 * 4);
+    drop(second);
+    assert_eq!(first.read_pixels().len(), 8 * 8 * 4);
 }
 
 #[test]

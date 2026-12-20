@@ -2,8 +2,8 @@ use super::*;
 
 fn sample() -> Vault {
     let mut vault = Vault::default();
-    vault.set("ssh:password", "root@example.com", "hunter2");
-    vault.set("ssh:key-passphrase", "id_ed25519", "p\u{e4}ss \"quoted\"");
+    vault.set(SecretKind::SshPassword, "root@example.com", "hunter2");
+    vault.set(SecretKind::KeyPassphrase, "id_ed25519", "p\u{e4}ss \"quoted\"");
     vault
 }
 
@@ -78,18 +78,18 @@ fn foreign_version_is_unsupported() {
 #[test]
 fn set_get_remove() {
     let mut vault = Vault::default();
-    assert_eq!(vault.get("other", "b"), None);
-    vault.set("other", "b", "1");
-    vault.set("other", "c", "2");
-    assert_eq!(vault.get("other", "b"), Some("1"));
-    vault.set("other", "b", "3");
-    assert_eq!(vault.get("other", "b"), Some("3"));
+    assert_eq!(vault.get(SecretKind::Other, "b"), None);
+    vault.set(SecretKind::Other, "b", "1");
+    vault.set(SecretKind::Other, "c", "2");
+    assert_eq!(vault.get(SecretKind::Other, "b"), Some("1"));
+    vault.set(SecretKind::Other, "b", "3");
+    assert_eq!(vault.get(SecretKind::Other, "b"), Some("3"));
     assert_eq!(vault.secrets.len(), 2);
-    assert_eq!(vault.get("x", "b"), None);
-    assert!(vault.remove("other", "b"));
-    assert!(!vault.remove("other", "b"));
-    assert_eq!(vault.get("other", "b"), None);
-    assert_eq!(vault.get("other", "c"), Some("2"));
+    assert_eq!(vault.get(SecretKind::KeyFile, "b"), None);
+    assert!(vault.remove(SecretKind::Other, "b"));
+    assert!(!vault.remove(SecretKind::Other, "b"));
+    assert_eq!(vault.get(SecretKind::Other, "b"), None);
+    assert_eq!(vault.get(SecretKind::Other, "c"), Some("2"));
 }
 
 #[test]
@@ -134,13 +134,13 @@ fn diagnostics_never_include_credentials() {
 #[test]
 fn wipes_buffers_and_replaces_the_previous_value() {
     let mut bytes = *b"temporary";
-    wipe(&mut bytes);
+    bytes.zeroize();
     assert_eq!(bytes, [0; 9]);
     let mut text = "püss".to_string();
-    erase(&mut text);
-    assert_eq!(text.capacity(), 0);
+    text.zeroize();
+    assert!(text.is_empty());
     let mut vault = sample();
-    vault.set("ssh:password", "root@example.com", "changed");
+    vault.set(SecretKind::SshPassword, "root@example.com", "changed");
     assert_eq!(vault.secrets[0].value, "changed");
 }
 
@@ -163,4 +163,38 @@ fn random_failure_preserves_previous_vault_and_config() {
     assert_eq!(cipher.decrypt(&config).unwrap(), "old");
     assert_eq!(cipher.decrypt(&cipher.try_encrypt("next").unwrap()).unwrap(), "next");
     assert_eq!(Vault::open(&vault.try_seal("master").unwrap(), "master").unwrap(), vault);
+}
+
+#[test]
+fn vault_encoding_matches_json_with_escaped_values() {
+    let mut vault = sample();
+    vault.set(SecretKind::Other, "escaped", &"\0\n\"\\λ".repeat(4096));
+    let bytes = vault.encode();
+    assert_eq!(bytes.as_slice(), serde_json::to_vec(&vault).unwrap());
+    assert_eq!(bytes.len(), bytes.capacity());
+}
+
+#[test]
+fn unknown_kind_round_trips_through_other() {
+    let mut vault = Vault::default();
+    let kind = SecretKind::from_stored("future", "ssh:host");
+    assert_eq!(kind, SecretKind::Other);
+    vault.set(kind, "ssh:host", "value");
+    assert_eq!(vault.get(kind, "ssh:host"), Some("value"));
+    let encoded = vault.encode();
+    assert_eq!(encoded.as_slice(), br#"{"secrets":[{"kind":"other","key":"ssh:host","label":"ssh:host","value":"value"}]}"#);
+    let mut decoded = decode_contents(&encoded).unwrap();
+    assert!(decoded.remove(kind, "ssh:host"));
+    assert!(decoded.secrets.is_empty());
+}
+
+#[test]
+fn stored_kind_names_are_stable() {
+    for kind in [SecretKind::SshPassword, SecretKind::KeyPassphrase, SecretKind::KeyFile, SecretKind::Other] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        assert_eq!(SecretKind::from_stored(kind.as_str(), ""), kind);
+    }
+    assert_eq!(SecretKind::from_stored("ssh:password", ""), SecretKind::SshPassword);
+    assert_eq!(SecretKind::from_stored("ssh:key-passphrase", ""), SecretKind::KeyPassphrase);
+    assert_eq!(SecretKind::from_stored("private-key", ""), SecretKind::KeyFile);
 }
