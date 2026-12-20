@@ -53,52 +53,74 @@ fn write_frames(pending: Pending, ready: mpsc::Receiver<()>, limit: Duration, mu
 }
 
 pub fn bottom_up_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    if w == 0 || h == 0 { return rgb_rows(0, 0, &[], crc32fast::hash); }
-    let pixels = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
-    if pixels != Some(rgba.len()) { return Vec::new(); }
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
-    for y in (0..h as usize).rev() {
-        raw.push(0);
-        raw.extend(rgba[y * w as usize * 4..(y + 1) * w as usize * 4].as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]));
-    }
-    rgb_rows(w, h, &raw, crc32fast::hash)
+    encode(w, h, Rows::BottomUpRgba(rgba)).unwrap_or_default()
 }
 
-pub fn rgb_rows(w: u32, h: u32, raw: &[u8], crc: fn(&[u8]) -> u32) -> Vec<u8> {
-    const ONE_BLACK_PIXEL: [u8; 4] = [0, 0, 0, 0];
-    let (w, h, raw) = if w == 0 || h == 0 || raw.is_empty() { (1, 1, &ONE_BLACK_PIXEL[..]) } else { (w, h, raw) };
-    let blocks = raw.chunks(0xFFFF);
-    let count = blocks.len();
-    let mut out = Vec::with_capacity(63 + raw.len() + count * 5);
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], crc: fn(&[u8]) -> u32, write: impl FnOnce(&mut Vec<u8>)) {
-        let start = out.len();
-        out.extend([0; 4]);
-        out.extend_from_slice(kind);
-        write(out);
-        let len = (out.len() - start - 8) as u32;
-        out[start..start + 4].copy_from_slice(&len.to_be_bytes());
-        out.extend(crc(&out[start + 4..]).to_be_bytes());
-    }
-    chunk(&mut out, b"IHDR", crc, |out| {
-        out.extend(w.to_be_bytes());
-        out.extend(h.to_be_bytes());
-        out.extend([8, 2, 0, 0, 0]);
-    });
-    chunk(&mut out, b"IDAT", crc, |out| {
-        out.extend([0x78, 0x01]);
-        for (i, block) in blocks.enumerate() {
-            let n = block.len() as u16;
-            out.push(u8::from(i + 1 == count));
-            out.extend(n.to_le_bytes());
-            out.extend((!n).to_le_bytes());
-            out.extend_from_slice(block);
+pub fn top_down_bgra(w: u32, h: u32, bgra: &[u8]) -> std::io::Result<Vec<u8>> {
+    encode(w, h, Rows::TopDownBgra(bgra))
+}
+
+pub fn rgb_rows(w: u32, h: u32, raw: &[u8], _crc: fn(&[u8]) -> u32) -> Vec<u8> {
+    encode(w, h, Rows::Rgb(raw)).unwrap_or_default()
+}
+
+#[derive(Clone, Copy)]
+enum Rows<'a> {
+    BottomUpRgba(&'a [u8]),
+    TopDownBgra(&'a [u8]),
+    Rgb(&'a [u8]),
+}
+
+fn encode(w: u32, h: u32, rows: Rows<'_>) -> std::io::Result<Vec<u8>> {
+    use std::io::ErrorKind::InvalidInput;
+    let (w, h, rows) = if w == 0 || h == 0 { (1, 1, Rows::Rgb(&[0; 4])) } else { (w, h, rows) };
+    let width = w as usize;
+    let stride = width.checked_mul(3).and_then(|n| n.checked_add(1)).ok_or(InvalidInput)?;
+    let size = stride.checked_mul(h as usize).ok_or(InvalidInput)?;
+    let complete = match rows {
+        Rows::Rgb(raw) => raw.len() == size,
+        Rows::BottomUpRgba(data) | Rows::TopDownBgra(data) => width.checked_mul(4).and_then(|n| n.checked_mul(h as usize)) == Some(data.len()),
+    };
+    if !complete { return Err(InvalidInput.into()); }
+    let mut out = Vec::new();
+    out.try_reserve_exact(size.saturating_add(size / 100).saturating_add(128)).map_err(std::io::Error::other)?;
+    write_png(&mut out, w, h, rows)?;
+    Ok(out)
+}
+
+fn write_png(out: impl std::io::Write, w: u32, h: u32, rows: Rows<'_>) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut encoder = png::Encoder::new(out, w, h);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_compression(png::Compression::NoCompression);
+    encoder.set_filter(png::Filter::NoFilter);
+    let mut writer = encoder.write_header()?;
+    let mut stream = writer.stream_writer_with_size(64 * 1024)?;
+    let width = w as usize;
+    match rows {
+        Rows::Rgb(raw) => {
+            for row in raw.chunks_exact(width * 3 + 1) {
+                if row[0] != 0 { return Err(std::io::ErrorKind::InvalidInput.into()); }
+                stream.write_all(&row[1..])?;
+            }
         }
-        let (a, b) = raw.iter().fold((1u32, 0u32), |(a, b), &x| ((a + x as u32) % 65521, (b + a + x as u32) % 65521));
-        out.extend(((b << 16) | a).to_be_bytes());
-    });
-    chunk(&mut out, b"IEND", crc, |_| {});
-    out
+        Rows::BottomUpRgba(data) | Rows::TopDownBgra(data) => {
+            let mut rgb = Vec::with_capacity(width * 3);
+            let mut input = data.chunks_exact(width * 4);
+            for _ in 0..h {
+                rgb.clear();
+                match rows {
+                    Rows::BottomUpRgba(_) => rgb.extend(input.next_back().unwrap().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]])),
+                    Rows::TopDownBgra(_) => rgb.extend(input.next().unwrap().as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]])),
+                    Rows::Rgb(_) => unreachable!(),
+                }
+                stream.write_all(&rgb)?;
+            }
+        }
+    }
+    stream.finish()?;
+    writer.finish()?;
+    Ok(())
 }
 
 pub fn steps(keys: &str) -> Vec<Vec<Event>> {

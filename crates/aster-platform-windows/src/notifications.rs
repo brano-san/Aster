@@ -3,11 +3,10 @@ use windows::core::{HSTRING, IInspectable};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{ToastDismissalReason, ToastDismissedEventArgs, ToastNotification, ToastNotificationManager};
-use windows::Win32::System::Com::CoTaskMemFree;
+use crate::shell_path::app_id;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-use windows::Win32::UI::Shell::GetCurrentProcessExplicitAppUserModelID;
 
-struct Apartment;
+struct Apartment(std::marker::PhantomData<std::rc::Rc<()>>);
 
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -27,13 +26,6 @@ fn xml_text(text: &str) -> String {
         }
     }
     escaped
-}
-
-fn app_id() -> windows::core::Result<Option<HSTRING>> {
-    let Ok(raw_id) = (unsafe { GetCurrentProcessExplicitAppUserModelID() }) else { return Ok(None) };
-    let id = unsafe { HSTRING::from_wide(raw_id.as_wide()) };
-    unsafe { CoTaskMemFree(Some(raw_id.0.cast())) };
-    Ok((!id.is_empty()).then_some(id))
 }
 
 fn group() -> HSTRING { HSTRING::from(format!("aster-{:x}", std::process::id())) }
@@ -70,7 +62,7 @@ pub(crate) fn track_history(forget: impl Fn(aster_platform::WindowId, Target) + 
     use std::time::{Duration, Instant};
     let (send, receive) = mpsc::channel::<TrackedToast>();
     std::thread::spawn(move || {
-        let apartment = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok().map(|()| Apartment);
+        let apartment = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok().map(|()| Apartment(std::marker::PhantomData));
         let mut recent = std::collections::VecDeque::<Option<TrackedToast>>::new();
         let interval = Duration::from_secs(5);
         let mut next = Instant::now() + interval;
@@ -122,14 +114,14 @@ fn dismissal(reason: ToastDismissalReason) -> NotificationEnd {
 pub(crate) fn withdraw(ticket: u64) -> windows::core::Result<()> {
     let Some(id) = app_id()? else { return Ok(()) };
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
-    let _apartment = Apartment;
+    let _apartment = Apartment(std::marker::PhantomData);
     ToastNotificationManager::History()?.RemoveGroupedTagWithId(&HSTRING::from(format!("{ticket:x}")), &group(), &id)
 }
 
 pub(crate) fn toast(notification: &Notification, clicked: impl Fn() + Send + Sync + 'static, dismissed: impl Fn(NotificationEnd) + Send + Sync + 'static) -> windows::core::Result<Option<ToastNotification>> {
     let Some(id) = app_id()? else { return Ok(None) };
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
-    let _apartment = Apartment;
+    let _apartment = Apartment(std::marker::PhantomData);
     let doc = XmlDocument::new()?;
     let title = xml_text(&notification.title);
     let body = xml_text(&notification.body);

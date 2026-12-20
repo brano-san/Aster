@@ -36,7 +36,7 @@ fn hosted(req: &SpawnRequest, launch: impl FnOnce(&str, &str) -> Result<OwnedHan
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 64 * 1024, 64 * 1024, 0, Some(&security.attributes()))
     };
     if handle.is_invalid() { return Err(fail(io::Error::last_os_error())); }
-    let pipe = PipeIo::timed(unsafe { File::from_raw_handle(handle.0) }, HANDSHAKE_MS).map_err(fail)?;
+    let mut pipe = PipeIo::timed(unsafe { File::from_raw_handle(handle.0) }, HANDSHAKE_MS).map_err(fail)?;
     let child = launch(&base, &secret)?;
     pipe.accept_for(CONNECT_MS).map_err(fail)?;
     let mut pid = 0;

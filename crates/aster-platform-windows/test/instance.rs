@@ -150,3 +150,18 @@ fn forwarding_rejects_an_unexpected_integrity_level() {
     assert!(!send_at(&endpoint, "window", Some(&scope)));
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn timed_out_read_drains_before_event_reuse() {
+    use std::io::Read;
+    let endpoint = format!(r"\\.\pipe\aster-timeout-{}", std::process::id());
+    let mut pipe = PipeIo::timed(create(&endpoint, true).unwrap(), 0).unwrap();
+    let mut client = OpenOptions::new().read(true).write(true).open(&endpoint).unwrap();
+    pipe.accept().unwrap();
+    let mut data = [0; 1];
+    assert_eq!(pipe.read(&mut data).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    client.write_all(b"x").unwrap();
+    pipe.set_timeout(Duration::from_secs(2));
+    pipe.read_exact(&mut data).unwrap();
+    assert_eq!(data, *b"x");
+}

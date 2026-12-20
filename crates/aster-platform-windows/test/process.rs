@@ -123,10 +123,24 @@ fn cancel_command_reaps_immediate_descendant() {
     let mut task = spawn_task(tree_fixture("parent").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())).unwrap();
     let mut lines = std::io::BufReader::new(task.child.stdout.take().unwrap()).lines();
     let pid = lines.find_map(|line| line.unwrap().split_once("leaf=")?.1.parse().ok()).unwrap();
-    let leaf = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.unwrap();
+    let leaf = unsafe { Owned::new(OpenProcess(PROCESS_SYNCHRONIZE, false, pid).unwrap()) };
     (task.stop_tree)();
     task.child.wait().unwrap();
-    let stopped = unsafe { WaitForSingleObject(leaf, 5000) };
-    unsafe { CloseHandle(leaf) }.unwrap();
+    let stopped = unsafe { WaitForSingleObject(*leaf, 5000) };
     assert_eq!(stopped, WAIT_OBJECT_0);
+}
+
+#[test]
+fn directory_descriptor_requires_complete_bounded_data() {
+    let mut bytes = [0; size_of::<UNICODE_STRING>()];
+    bytes[..2].copy_from_slice(&6u16.to_ne_bytes());
+    bytes[2..4].copy_from_slice(&8u16.to_ne_bytes());
+    assert_eq!(directory_descriptor(&bytes), None);
+    bytes[std::mem::offset_of!(UNICODE_STRING, Buffer)..].copy_from_slice(&32usize.to_ne_bytes());
+    assert_eq!(directory_descriptor(&bytes), Some((32, 3)));
+    assert_eq!(directory_descriptor(&bytes[..bytes.len() - 1]), None);
+    for capacity in [4u16, 7] {
+        bytes[2..4].copy_from_slice(&capacity.to_ne_bytes());
+        assert_eq!(directory_descriptor(&bytes), None);
+    }
 }

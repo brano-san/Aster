@@ -15,6 +15,8 @@ mod resize;
 mod console_api;
 pub use conpty::console_backend;
 mod d3d;
+#[cfg(test)]
+mod shader;
 pub mod defterm;
 mod defterm_registration;
 mod elevate;
@@ -31,6 +33,7 @@ mod notifications;
 mod open;
 mod process;
 mod pty_host;
+mod pipe_io;
 mod secrets;
 pub mod serial;
 mod dwrite;
@@ -38,6 +41,7 @@ mod drop_target;
 mod shells;
 mod session_info;
 mod shell_link;
+mod shell_path;
 mod shell_registry;
 mod shortcut;
 mod tray;
@@ -300,15 +304,7 @@ impl Platform for Windows {
     }
 
     fn downloads_dir() -> Option<PathBuf> {
-        use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
-        let known = unsafe {
-            SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok().map(|p| {
-                let path = p.to_string().ok();
-                windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
-                path
-            })
-        };
-        known.flatten().map(PathBuf::from).or_else(|| Self::home_dir().map(|h| h.join("Downloads")))
+        shell_path::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads).ok().or_else(|| Self::home_dir().map(|h| h.join("Downloads")))
     }
 
     fn secret_get(key: &str) -> Option<String> {

@@ -3,7 +3,7 @@ use aster_core::notifications::{Notification, NotificationEnd, Target};
 use aster_platform::WindowId;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use windows::core::PCWSTR;
+use windows::core::{Owned, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -40,7 +40,7 @@ impl Command {
 
 pub struct Tray {
     data: NOTIFYICONDATAW,
-    owns_icon: bool,
+    _icon: Option<Owned<HICON>>,
     enabled: Cell<bool>,
     pub installed: Cell<bool>,
     balloons: RefCell<BTreeMap<u16, Balloon>>,
@@ -70,18 +70,17 @@ impl Tray {
         let small = unsafe {
             LoadImageW(Some(instance), crate::APP_ICON, IMAGE_ICON,
                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), IMAGE_FLAGS(0))
-        }.map(|handle| HICON(handle.0));
-        let owns_icon = small.is_ok();
-        let icon = small.or_else(|_| unsafe {
-            LoadIconW(Some(instance), crate::APP_ICON).or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        }.ok().map(|handle| unsafe { Owned::new(HICON(handle.0)) });
+        let icon = small.as_deref().copied().unwrap_or_else(|| unsafe {
+            LoadIconW(Some(instance), crate::APP_ICON).or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default()
         });
         let mut tip = [0u16; 128];
         for (unit, letter) in tip.iter_mut().zip("Aster".encode_utf16()) {
             *unit = letter;
         }
         let data = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hub, uID: ICON_ID, uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
-            uCallbackMessage: CALLBACK, hIcon: icon.unwrap_or_default(), szTip: tip, Anonymous: NOTIFYICONDATAW_0 { uVersion: NOTIFYICON_VERSION_4 }, ..Default::default() };
-        Self { data, owns_icon, enabled: Cell::new(false), installed: Cell::new(false), balloons: RefCell::default(), next_balloon: Cell::new(2) }
+            uCallbackMessage: CALLBACK, hIcon: icon, szTip: tip, Anonymous: NOTIFYICONDATAW_0 { uVersion: NOTIFYICON_VERSION_4 }, ..Default::default() };
+        Self { data, _icon: small, enabled: Cell::new(false), installed: Cell::new(false), balloons: RefCell::default(), next_balloon: Cell::new(2) }
     }
 
     pub fn balloon(&self, window: WindowId, notification: Notification) {
@@ -188,21 +187,21 @@ impl Tray {
 
     fn menu(&self, pos: POINT) -> Option<Command> {
         unsafe {
-            let menu = CreatePopupMenu().ok()?;
+            let menu = Owned::new(CreatePopupMenu().ok()?);
             let labels = aster_core::settings::tray_menu_labels();
             let result = (|| {
                 for (i, label) in labels.into_iter().enumerate() {
                     let text: Vec<_> = label.encode_utf16().chain([0]).collect();
-                    AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(text.as_ptr())).ok()?;
+                    AppendMenuW(*menu, MF_STRING, i + 1, PCWSTR(text.as_ptr())).ok()?;
                 }
                 let _ = SetForegroundWindow(self.data.hWnd);
-                match TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pos.x, pos.y, None, self.data.hWnd, None).0 {
+                match TrackPopupMenu(*menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pos.x, pos.y, None, self.data.hWnd, None).0 {
                     1 => Some(Command::NewWindow),
                     2 => Some(Command::Quit),
                     _ => None,
                 }
             })();
-            let _ = DestroyMenu(menu);
+            drop(menu);
             let _ = PostMessageW(Some(self.data.hWnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = Shell_NotifyIconW(NIM_SETFOCUS, &self.data);
             result
@@ -215,9 +214,6 @@ impl Drop for Tray {
         self.set_enabled(false);
         for balloon in self.balloons.get_mut().values() {
             unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &balloon.data); }
-        }
-        if self.owns_icon {
-            unsafe { let _ = DestroyIcon(self.data.hIcon); }
         }
     }
 }

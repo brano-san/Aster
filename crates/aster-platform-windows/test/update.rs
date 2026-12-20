@@ -80,11 +80,41 @@ fn launch_with_one_hundred_quoted_arguments_fits_initial_capacity() {
 }
 
 #[test]
+fn short_async_error_does_not_read_past_callback_data() {
+    let (events, rx) = std::sync::mpsc::channel();
+    let callback = Box::new(Callback { events, _storage: Vec::new(), _payload: Vec::new() });
+    let context = Box::into_raw(callback) as usize;
+    let mut result = WINHTTP_ASYNC_RESULT::default();
+    unsafe {
+        download_status(std::ptr::null_mut(), context, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR, std::ptr::from_mut(&mut result).cast(), 1);
+        download_status(std::ptr::null_mut(), context, WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, std::ptr::null_mut(), 0);
+    }
+    assert_eq!(rx.try_recv().unwrap().1, windows::Win32::Foundation::ERROR_INVALID_DATA.0);
+}
+
+#[test]
 fn closing_idle_download_releases_callback_storage() {
     let session = Handle::new(unsafe { WinHttpOpen(w!("Aster"), WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), WINHTTP_FLAG_ASYNC) }, "session").unwrap();
     let connection = Handle::new(unsafe { WinHttpConnect(session.0, w!("localhost"), 443, 0) }, "connection").unwrap();
     let request = Handle::new(unsafe { WinHttpOpenRequest(connection.0, w!("GET"), w!("/"), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) }, "request").unwrap();
-    let pending = Pending::start(&request).unwrap();
-    drop(request);
+    let mut pending = AsyncRequest::new(request, Vec::new()).unwrap();
+    let mut sink = std::io::sink();
+    let mut progress = |_, _| true;
+    let mut control = Download::begin(&mut sink, &mut progress, None).unwrap();
+    unsafe { download_status(std::ptr::null_mut(), pending.context, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, std::ptr::null_mut(), 1); }
+    assert_eq!(pending.complete_read(&mut control, Instant::now()).unwrap(), [0]);
+    assert!(std::mem::take(&mut pending.readable));
+    assert!(pending.complete_read(&mut control, Instant::now() - Duration::from_secs(601)).is_err());
+    unsafe { download_status(std::ptr::null_mut(), pending.context, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, std::ptr::null_mut(), 2); }
+    assert!(pending.read_chunk("localhost", &mut control, Instant::now()).is_err());
+    assert_eq!(pending.events.try_recv().unwrap(), (WINHTTP_CALLBACK_STATUS_READ_COMPLETE, 2));
+    drop(pending.request);
     assert_eq!(pending.events.recv_timeout(Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+}
+
+#[test]
+fn oversized_http_status_never_wraps_to_success() {
+    assert_eq!(status_code(Some(200)), Some(200));
+    assert_eq!(status_code(Some(65536 + 200)), None);
+    assert_eq!(status_code(None), None);
 }

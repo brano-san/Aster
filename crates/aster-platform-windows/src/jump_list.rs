@@ -5,9 +5,8 @@ use std::path::Path;
 use windows::core::{HSTRING, Interface, PCWSTR, Result};
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Storage::EnhancedStorage::PKEY_Title;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW, Common::{IObjectArray, IObjectCollection}, PropertiesSystem::IPropertyStore};
-use crate::shell_link::{self, Apartment, APP_ID};
+use crate::shell_link::{self, APP_ID};
 
 fn context<T>(result: Result<T>, operation: &str) -> Result<T> {
     result.map_err(|error| windows::core::Error::new(error.code(), format!("{operation}: {}", error.message())))
@@ -39,13 +38,13 @@ fn link(exe: &Path, title: &str, args: &str) -> Result<IShellLinkW> {
 }
 
 fn items(exe: &Path, entries: &[Item], removed: &HashSet<String>, limit: usize) -> Result<IObjectArray> {
-    let collection: IObjectCollection = unsafe { CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)? };
+    let collection: IObjectCollection = windows_core::create_instance(&EnumerableObjectCollection)?;
     let entries = entries.iter().map(|item| (item, crate::update::command_line(&item.args)))
         .filter(|(_, args)| !removed.contains(args)).take(limit);
     for (item, args) in entries {
         unsafe { collection.AddObject(&link(exe, &item.title, &args)?)? };
     }
-    collection.cast()
+    Ok(collection.into())
 }
 
 fn populate(list: &ICustomDestinationList, exe: &Path, model: &JumpList, removed: &IObjectArray, slots: usize) -> Result<()> {
@@ -71,8 +70,8 @@ fn populate(list: &ICustomDestinationList, exe: &Path, model: &JumpList, removed
 }
 
 fn replace(exe: &Path, model: &JumpList) -> Result<()> {
-    let _com = context(Apartment::enter(), "CoInitializeEx")?;
-    let list: ICustomDestinationList = context(unsafe { CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER) }, "Create DestinationList")?;
+    let _com = context(windows_core::init_sta(), "CoInitializeEx")?;
+    let list: ICustomDestinationList = context(windows_core::create_instance(&DestinationList), "Create DestinationList")?;
     let mut slots = 0;
     let removed = unsafe {
         context(list.SetAppID(APP_ID), "SetAppID")?;
@@ -92,8 +91,8 @@ pub fn apply(model: &JumpList) -> std::result::Result<(), PlatformError> {
 
 pub fn remove() -> std::result::Result<(), PlatformError> {
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
-    let _com = Apartment::enter().map_err(crate::err)?;
-    let list: ICustomDestinationList = unsafe { CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER) }.map_err(crate::err)?;
+    let _com = windows_core::init_sta().map_err(crate::err)?;
+    let list: ICustomDestinationList = windows_core::create_instance(&DestinationList).map_err(crate::err)?;
     match unsafe { list.DeleteList(APP_ID) } {
         Err(error) if [ERROR_FILE_NOT_FOUND.to_hresult(), ERROR_PATH_NOT_FOUND.to_hresult()].contains(&error.code()) => Ok(()),
         result => result.map_err(crate::err),

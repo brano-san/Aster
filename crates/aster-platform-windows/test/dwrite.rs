@@ -233,3 +233,27 @@ fn native_shape_burst() {
     }
     assert!(retained <= 65536 * 6);
 }
+
+#[test]
+fn missing_family_never_uses_an_unconfirmed_index() {
+    let mut text = DWriteText::new().unwrap();
+    assert!(text.configured_family("Aster Missing Font Fixture").is_none());
+    assert!(text.configured_family("Aster\0Missing").is_none());
+    text.mono_family = "Aster Missing Font Fixture".encode_utf16().chain([0]).collect();
+    assert!(text.design_metrics(FontFamily::Mono, false, false).is_none());
+}
+
+#[test]
+fn glyph_input_keeps_separate_cluster_length_and_missing_offsets() {
+    let ids = [12u16, 13];
+    let clusters = [1u16, 1, 0, 99];
+    let run = DWRITE_GLYPH_RUN { glyphCount: 2, glyphIndices: ids.as_ptr(), ..Default::default() };
+    let desc = DWRITE_GLYPH_RUN_DESCRIPTION { stringLength: 4, clusterMap: clusters.as_ptr(), ..Default::default() };
+    let mut runs = Runs::default();
+    let input = unsafe { GlyphInput::borrow(&run, &desc) }.unwrap();
+    assert_eq!(runs.append(input), 0..2);
+    assert_eq!((runs.glyphs[0].first, runs.glyphs[1].first), (2, 0));
+    assert_eq!(runs.glyphs[1].id, 13);
+    assert_eq!(runs.glyphs[1].offset, (0.0, 0.0));
+    assert_eq!(runs.glyphs[1].advance, 0.0);
+}

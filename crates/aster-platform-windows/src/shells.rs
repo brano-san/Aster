@@ -3,22 +3,14 @@ use aster_platform::shell_hooks::{POWERSHELL_MARKS, encode_powershell_command, i
 use aster_platform::SpawnRequest;
 use std::path::{Path, PathBuf};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
 fn reg_string(root: HKEY, key: &str, value: &str) -> Option<String> {
-    let (key, value) = (wide(key), wide(value));
-    let mut size = 0u32;
-    unsafe {
-        RegGetValueW(root, PCWSTR(key.as_ptr()), PCWSTR(value.as_ptr()), RRF_RT_REG_SZ, None, None, Some(&mut size)).ok().ok()?;
-        let mut buf = vec![0u16; size as usize / 2 + 1];
-        RegGetValueW(root, PCWSTR(key.as_ptr()), PCWSTR(value.as_ptr()), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)).ok().ok()?;
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(String::from_utf16_lossy(&buf[..n]))
-    }
+    crate::shell_registry::read_from(root, key, value).ok().flatten().map(|value| value.to_string_lossy().into_owned())
 }
 
 fn subkeys(root: HKEY, key: &str) -> Vec<String> {
@@ -29,15 +21,15 @@ fn subkeys(root: HKEY, key: &str) -> Vec<String> {
         if RegOpenKeyExW(root, PCWSTR(key.as_ptr()), None, KEY_READ, &mut h).is_err() {
             return out;
         }
+        let h = windows_core::Owned::new(h);
         for i in 0.. {
             let mut name = [0u16; 256];
             let mut len = name.len() as u32;
-            if RegEnumKeyExW(h, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
+            if RegEnumKeyExW(*h, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
                 break;
             }
             out.push(String::from_utf16_lossy(&name[..len as usize]));
         }
-        let _ = RegCloseKey(h);
     }
     out
 }

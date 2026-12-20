@@ -11,3 +11,14 @@ fn withdrawing_a_balloon_allows_nested_notifications() {
     });
     assert!(called);
 }
+
+#[test]
+fn shared_icon_is_never_destroyed() {
+    let tray = Tray::new(HWND::default(), HINSTANCE::default());
+    assert!(tray._icon.is_none());
+    let icon = tray.data.hIcon;
+    assert!(!icon.is_invalid());
+    drop(tray);
+    let copy = unsafe { Owned::new(CopyIcon(icon).unwrap()) };
+    assert!(!copy.is_invalid());
+}

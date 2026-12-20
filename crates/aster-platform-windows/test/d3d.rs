@@ -1,47 +1,21 @@
 use super::*;
 
-fn chunks(png: &[u8]) -> Vec<(String, Vec<u8>)> {
-    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    let mut out = Vec::new();
-    let mut at = 8;
-    while at < png.len() {
-        let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
-        let body = &png[at + 4..at + 8 + len];
-        assert_eq!(u32::from_be_bytes(png[at + 8 + len..at + 12 + len].try_into().unwrap()), crc32fast::hash(body));
-        out.push((String::from_utf8_lossy(&body[..4]).into_owned(), body[4..].to_vec()));
-        at += 12 + len;
-    }
-    out
-}
-
-fn stored(z: &[u8]) -> Vec<u8> {
-    let mut raw = Vec::new();
-    let mut at = 2;
-    loop {
-        let last = z[at] & 1 == 1;
-        let n = u16::from_le_bytes([z[at + 1], z[at + 2]]) as usize;
-        assert_eq!(u16::from_le_bytes([z[at + 3], z[at + 4]]), !(n as u16));
-        raw.extend_from_slice(&z[at + 5..at + 5 + n]);
-        at += 5 + n;
-        if last {
-            assert_eq!(at + 4, z.len());
-            return raw;
-        }
-    }
+fn decoded(bytes: &[u8]) -> Vec<u8> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    pixels
 }
 
 #[test]
 fn png_round_trips_its_rows_and_a_zero_size_window_gives_one_black_pixel() {
-    let raw = [0, 1, 2, 3, 0, 4, 5, 6];
-    let c = chunks(&png(1, 2, &raw));
-    assert_eq!(c.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["IHDR", "IDAT", "IEND"]);
-    assert_eq!(&c[0].1[..8], &[0, 0, 0, 1, 0, 0, 0, 2]);
-    assert_eq!(stored(&c[1].1), raw);
+    use aster_platform::capture::top_down_bgra;
+    let png = top_down_bgra(1, 2, &[3, 2, 1, 0, 6, 5, 4, 255]).unwrap();
+    assert_eq!(decoded(&png), [1, 2, 3, 4, 5, 6]);
     for (w, h) in [(0, 0), (0, 5), (5, 0)] {
-        let c = chunks(&png(w, h, &[]));
-        assert_eq!(&c[0].1[..8], &[0, 0, 0, 1, 0, 0, 0, 1]);
-        assert_eq!(stored(&c[1].1), [0, 0, 0, 0]);
+        assert_eq!(decoded(&top_down_bgra(w, h, &[]).unwrap()), [0, 0, 0]);
     }
+    assert!(top_down_bgra(1, 2, &[0; 4]).is_err());
 }
 
 #[test]
@@ -107,7 +81,7 @@ fn capture_ui_publications() {
     }
     let frame = || Frame { width: 1, height: 2, pixels: vec![3, 2, 1, 0, 6, 5, 4, 255] };
     publish_capture(&path, frame()).unwrap();
-    assert_eq!(stored(&chunks(&std::fs::read(&path).unwrap())[1].1), [0, 1, 2, 3, 0, 4, 5, 6]);
+    assert_eq!(decoded(&std::fs::read(&path).unwrap()), [1, 2, 3, 4, 5, 6]);
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     assert!(publish_capture(&path, frame()).is_err());
@@ -202,4 +176,62 @@ fn skipped_frames_release_large_buffer_without_uploading() {
     eprintln!("MEASURE submissions={calls} buffer={}", capacity * size_of::<Instance>());
     assert_eq!(calls, 1);
     assert_eq!(capacity, 16384);
+}
+
+#[test]
+fn failed_view_releases_scene_before_retry() {
+    let owner = Rc::new(());
+    let mut scene = None;
+    let mut attempt = |fail| -> Result<(), PlatformError> {
+        scene = Some(Scene::new(owner.clone(), |_| {
+            if fail { Err(PlatformError::new(-1, "view failed")) } else { Ok(()) }
+        })?);
+        Ok(())
+    };
+    assert!(attempt(true).is_err());
+    assert_eq!(Rc::strong_count(&owner), 1);
+    attempt(false).unwrap();
+    assert!(scene.as_ref().unwrap().view.is_some());
+    assert_eq!(Rc::strong_count(&owner), 2);
+    drop(scene);
+    assert_eq!(Rc::strong_count(&owner), 1);
+}
+
+#[test]
+fn device_keeps_first_render_thread() {
+    fn needs_send<T: Send>() {}
+    needs_send::<D3dDevice>();
+    let device = D3dRenderer::device(true).unwrap();
+    device.bind_to_current_thread().unwrap();
+    let device = std::thread::spawn(move || {
+        assert!(device.bind_to_current_thread().is_err());
+        device
+    }).join().unwrap();
+    device.bind_to_current_thread().unwrap();
+}
+
+#[test]
+fn frame_upload_rejects_bytes_beyond_buffer_width() {
+    let instances = [Instance { kind: 7, ..Default::default() }; 2];
+    let bytes = instance_bytes(&instances);
+    assert_eq!(bytes.len(), 128);
+    assert_eq!(bytes[124..], 7u32.to_ne_bytes());
+    let device = D3dRenderer::device(true).unwrap();
+    crate::window::with_test_window(1, |window| {
+        let renderer = D3dRenderer::new(&device, window, 32).unwrap();
+        assert!(renderer.write(&renderer.globals, &bytes[..17]).is_err());
+        renderer.write(&renderer.globals, &bytes[..16]).unwrap();
+    });
+}
+
+#[test]
+fn snapshot_peak_bytes() {
+    let pixels = vec![0x80; 3840 * 2160 * 4];
+    let mut encoded = Vec::new();
+    let (counts, peak) = crate::measured_allocations(|| {
+        encoded = aster_platform::capture::bottom_up_rgba(3840, 2160, &pixels);
+    });
+    eprintln!("capture peak={peak} output={} allocations={counts:?}", encoded.len());
+    assert!(!encoded.is_empty());
+    assert!(peak < encoded.len() + 1024 * 1024);
 }

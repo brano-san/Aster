@@ -1,3 +1,4 @@
+use crate::pipe_io::{event as manual_event, Direction, Limit, Operation};
 use crate::{instance::process_path, pty_host::{sid, Security}, shortcut::same_path};
 use aster_platform::{PlatformError, Pty, Spawned};
 use std::ffi::c_void;
@@ -9,14 +10,13 @@ use std::process::{Command, Stdio};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use crate::resize::Signal;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
 use windows::Win32::System::Com::{CoInitializeEx, CoRegisterClassObject, CoRegisterPSClsid, CoRevokeClassObject, CoUninitialize, IClassFactory, IClassFactory_Impl, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, REGCLS_MULTIPLEUSE, REGCLS_SINGLEUSE};
-use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, CreatePipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, SetEvent, WaitForSingleObject, DETACHED_PROCESS, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Pipes::{CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, SetEvent, WaitForSingleObject, DETACHED_PROCESS, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
-use windows_core::{implement, Interface, IUnknown, Ref, BOOL, GUID, HRESULT, HSTRING, PCWSTR};
+use windows_core::{implement, Interface, IUnknown, Ref, BOOL, GUID, HRESULT, HSTRING};
 
 pub use aster_core::default_terminal::valid_token;
 pub const TERMINAL_CLSID: GUID = GUID::from_u128(0x0c611df3_4012_4aa4_b6e6_29d4673db10f);
@@ -33,15 +33,6 @@ const PROXY_FACTORY_IID: GUID = GUID::from_u128(0xd5f569d0_593b_101a_b569_08002b
 
 extern "system" {
     fn AsterDeftermProxyGetClassObject(clsid: *const GUID, iid: *const GUID, result: *mut *mut c_void) -> HRESULT;
-}
-
-fn os(error: windows_core::Error) -> io::Error {
-    let code = error.code().0 as u32;
-    if code & 0xffff_0000 == 0x8007_0000 {
-        io::Error::from_raw_os_error((code & 0xffff) as i32)
-    } else {
-        io::Error::other(error)
-    }
 }
 
 fn platform(error: io::Error) -> PlatformError {
@@ -79,62 +70,43 @@ fn decode_offer(offer: [u8; OFFER_LEN]) -> io::Result<[usize; 4]> {
     Ok(handles)
 }
 
-fn manual_event() -> io::Result<OwnedHandle> {
-    unsafe { CreateEventW(None, true, false, PCWSTR::null()).map(|handle| owned(handle)) }.map_err(os)
+struct Exchange<'a> {
+    pipe: &'a OwnedHandle,
+    direction: Direction,
+    limit: Limit,
 }
 
-fn transfer(
-    pipe: HANDLE,
-    deadline: Instant,
-    start: impl FnOnce(&mut OVERLAPPED) -> windows_core::Result<()>,
-) -> io::Result<usize> {
-    if Instant::now() >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
-    let event = manual_event()?;
-    let mut overlapped = OVERLAPPED { hEvent: raw(&event), ..Default::default() };
-    match start(&mut overlapped) {
-        Ok(()) => {}
-        Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => return Ok(0),
-        Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let result = unsafe { WaitForSingleObject(raw(&event), left.as_millis() as u32) };
-            if result != WAIT_OBJECT_0 {
-                let error = if result == WAIT_TIMEOUT { io::ErrorKind::TimedOut.into() } else { io::Error::last_os_error() };
-                unsafe {
-                    let _ = CancelIoEx(pipe, Some(&overlapped));
-                    let _ = GetOverlappedResult(pipe, &overlapped, &mut 0, true);
-                }
-                return Err(error);
-            }
+impl<'a> Exchange<'a> {
+    fn new(pipe: &'a OwnedHandle) -> io::Result<Self> {
+        Ok(Self { pipe, limit: Limit::Until(Instant::now() + TRANSFER_TIMEOUT), direction: Direction::new()? })
+    }
+
+    fn connect(&mut self) -> io::Result<()> {
+        match self.direction.transfer(self.pipe, self.limit, Operation::Connect) {
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED.0 as i32) => Ok(()),
+            result => result.map(|_| ()),
         }
-        Err(error) => return Err(os(error)),
     }
-    let mut transferred = 0;
-    unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, false) }.map_err(os)?;
-    Ok(transferred as usize)
 }
 
-fn receive_exact(pipe: HANDLE, deadline: Instant, mut bytes: &mut [u8]) -> io::Result<()> {
-    while !bytes.is_empty() {
-        let read = transfer(pipe, deadline, |overlapped| unsafe { ReadFile(pipe, Some(bytes), None, Some(overlapped)) })?;
-        if read == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
-        bytes = &mut bytes[read..];
+impl Read for Exchange<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.direction.transfer(self.pipe, self.limit, Operation::Read(bytes))
     }
-    Ok(())
 }
 
-fn send_exact(pipe: HANDLE, deadline: Instant, mut bytes: &[u8]) -> io::Result<()> {
-    while !bytes.is_empty() {
-        let written = transfer(pipe, deadline, |overlapped| unsafe { WriteFile(pipe, Some(bytes), None, Some(overlapped)) })?;
-        if written == 0 { return Err(io::ErrorKind::WriteZero.into()); }
-        bytes = &bytes[written..];
+impl Write for Exchange<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.direction.transfer(self.pipe, self.limit, Operation::Write(bytes))
     }
-    Ok(())
+
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
 fn peer(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> io::Result<OwnedHandle> {
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | access, false, pid).map(|handle| owned(handle)) }.map_err(os)?;
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | access, false, pid).map(|handle| owned(handle)) }?;
     if sid(raw(&process))? != sid(unsafe { GetCurrentProcess() })?
-        || !same_path(&process_path(raw(&process)).map_err(os)?, &std::env::current_exe()?)
+        || !same_path(&process_path(raw(&process))?, &std::env::current_exe()?)
     {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unexpected default terminal peer"));
     }
@@ -145,19 +117,10 @@ fn checked_peer(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> io::Result<OwnedHand
     peer(pid, access).inspect_err(|error| tracing::warn!(pid, %error, "default terminal pipe peer rejected"))
 }
 
-fn local_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
-    let mut read = HANDLE::default();
-    let mut write = HANDLE::default();
-    unsafe {
-        CreatePipe(&mut read, &mut write, None, 0).map_err(os)?;
-        Ok((owned(read), owned(write)))
-    }
-}
-
 fn duplicate_from(process: HANDLE, handle: usize) -> io::Result<OwnedHandle> {
     let mut copy = HANDLE::default();
     unsafe {
-        DuplicateHandle(process, HANDLE(handle as _), GetCurrentProcess(), &mut copy, 0, false, DUPLICATE_SAME_ACCESS).map_err(os)?;
+        DuplicateHandle(process, HANDLE(handle as _), GetCurrentProcess(), &mut copy, 0, false, DUPLICATE_SAME_ACCESS)?;
         Ok(owned(copy))
     }
 }
@@ -170,23 +133,23 @@ fn relay(signal: HANDLE, client: HANDLE, launch: impl FnOnce(&str) -> io::Result
     let pipe = unsafe { CreateNamedPipeW(&pipe_name(&token), flags, mode, 1, 4096, 4096, 0, Some(&security.attributes())) };
     if pipe == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
     let pipe = unsafe { owned(pipe) };
-    let (host_input, app_input) = local_pipe()?;
-    let (app_output, host_output) = local_pipe()?;
-    let offer = encode_offer([raw(&app_output).0 as usize, raw(&app_input).0 as usize, signal.0 as usize, client.0 as usize]);
+    let (host_input, app_input) = io::pipe()?;
+    let (app_output, host_output) = io::pipe()?;
+    let offer = encode_offer([app_output.as_raw_handle() as usize, app_input.as_raw_handle() as usize, signal.0 as usize, client.0 as usize]);
     launch(&token)?;
     tracing::info!("default terminal attachment process started");
-    let deadline = Instant::now() + TRANSFER_TIMEOUT;
+    let mut exchange = Exchange::new(&pipe)?;
     let handle = raw(&pipe);
-    transfer(handle, deadline, |overlapped| unsafe { ConnectNamedPipe(handle, Some(overlapped)) })?;
+    exchange.connect()?;
     let mut pid = 0;
-    unsafe { GetNamedPipeClientProcessId(handle, &mut pid) }.map_err(os)?;
+    unsafe { GetNamedPipeClientProcessId(handle, &mut pid) }?;
     let _target = checked_peer(pid, PROCESS_ACCESS_RIGHTS(0))?;
     tracing::info!(pid, "default terminal attachment peer authenticated");
-    send_exact(handle, deadline, &offer)?;
+    exchange.write_all(&offer)?;
     let mut ack = [0; ACK.len()];
-    receive_exact(handle, deadline, &mut ack)?;
+    exchange.read_exact(&mut ack)?;
     if ack != ACK { return Err(io::ErrorKind::InvalidData.into()); }
-    Ok((host_input, host_output))
+    Ok((host_input.into(), host_output.into()))
 }
 
 fn launch_attachment(token: &str) -> io::Result<()> {
@@ -285,12 +248,12 @@ impl IClassFactory_Impl for Factory_Impl {
     fn LockServer(&self, _: BOOL) -> windows_core::Result<()> { Ok(()) }
 }
 
-struct Apartment;
+struct Apartment(std::marker::PhantomData<std::rc::Rc<()>>);
 
 impl Apartment {
     fn enter() -> windows_core::Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-        Ok(Self)
+        Ok(Self(std::marker::PhantomData))
     }
 }
 
@@ -383,14 +346,14 @@ fn attach_from_pipe(token: &str) -> io::Result<Spawned> {
     if !valid_token(token) { return Err(io::ErrorKind::InvalidInput.into()); }
     let access = GENERIC_READ.0 | GENERIC_WRITE.0;
     let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
-    let pipe = unsafe { CreateFileW(&pipe_name(token), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None).map(|handle| owned(handle)) }.map_err(os)?;
+    let pipe = unsafe { CreateFileW(&pipe_name(token), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None).map(|handle| owned(handle)) }?;
     let handle = raw(&pipe);
     let mut broker_pid = 0;
-    unsafe { GetNamedPipeServerProcessId(handle, &mut broker_pid) }.map_err(os)?;
+    unsafe { GetNamedPipeServerProcessId(handle, &mut broker_pid) }?;
     let broker = checked_peer(broker_pid, PROCESS_DUP_HANDLE)?;
-    let deadline = Instant::now() + TRANSFER_TIMEOUT;
+    let mut exchange = Exchange::new(&pipe)?;
     let mut offer = [0; OFFER_LEN];
-    receive_exact(handle, deadline, &mut offer)?;
+    exchange.read_exact(&mut offer)?;
     let [output, input, signal, client] = decode_offer(offer)?;
     let output = duplicate_from(raw(&broker), output)?;
     let input = duplicate_from(raw(&broker), input)?;
@@ -407,7 +370,7 @@ fn attach_from_pipe(token: &str) -> io::Result<Spawned> {
             let mut pipe = File::from(signal_pipe);
             let _ = signal.run(|cols, rows| pipe.write_all(&resize_packet(cols, rows)));
         })?;
-    send_exact(handle, deadline, &ACK)?;
+    exchange.write_all(&ACK)?;
     let waiter = PtyHandle(inner.clone());
     let wait = Box::new(move || {
         let process = raw(&waiter.0.client);

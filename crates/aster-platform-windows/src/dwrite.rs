@@ -34,6 +34,35 @@ struct Glyph {
     first: u32,
 }
 
+struct GlyphInput<'a> {
+    count: usize,
+    ids: &'a [u16],
+    advances: &'a [f32],
+    offsets: &'a [DWRITE_GLYPH_OFFSET],
+    clusters: &'a [u16],
+}
+
+impl<'a> GlyphInput<'a> {
+    unsafe fn borrow(run: &'a DWRITE_GLYPH_RUN, desc: &'a DWRITE_GLYPH_RUN_DESCRIPTION) -> windows_core::Result<Self> {
+        unsafe fn view<T>(_owner: &impl Sized, data: *const T, count: usize) -> windows_core::Result<&[T]> {
+            if data.is_null() || count == 0 { return Ok(&[]); }
+            if count > isize::MAX as usize / size_of::<T>() { return Err(windows::Win32::Foundation::E_INVALIDARG.into()); }
+            Ok(unsafe { from_raw_parts(data, count) })
+        }
+
+        let count = run.glyphCount as usize;
+        unsafe {
+            Ok(Self {
+                count,
+                ids: view(run, run.glyphIndices, count)?,
+                advances: view(run, run.glyphAdvances, count)?,
+                offsets: view(run, run.glyphOffsets, count)?,
+                clusters: view(desc, desc.clusterMap, desc.stringLength as usize)?,
+            })
+        }
+    }
+}
+
 #[derive(Default)]
 struct Runs {
     rows: Vec<Run>,
@@ -41,6 +70,27 @@ struct Runs {
 }
 
 impl Runs {
+    fn append(&mut self, input: GlyphInput<'_>) -> std::ops::Range<usize> {
+        let start = self.glyphs.len();
+        #[cfg(test)]
+        {
+            tests::grow(self.rows.capacity(), self.rows.len() + 1);
+            tests::grow(self.glyphs.capacity(), start + input.count);
+        }
+        self.glyphs.reserve(input.count);
+        for i in 0..input.count {
+            let id = input.ids.get(i).copied().unwrap_or_default();
+            let advance = input.advances.get(i).copied().unwrap_or_default();
+            let offset = input.offsets.get(i).map_or((0.0, 0.0), |value| (value.advanceOffset, value.ascenderOffset));
+            self.glyphs.push(Glyph { id, advance, offset, first: u32::MAX });
+        }
+        let glyphs = &mut self.glyphs[start..];
+        for (i, &g) in input.clusters.iter().enumerate().rev() {
+            if let Some(slot) = glyphs.get_mut(g as usize) { slot.first = i as u32; }
+        }
+        start..self.glyphs.len()
+    }
+
     fn clear(&mut self) {
         self.rows.clear();
         self.glyphs.clear();
@@ -78,37 +128,14 @@ impl IDWriteTextRenderer_Impl for Collector_Impl {
         desc: *const DWRITE_GLYPH_RUN_DESCRIPTION,
         _: Ref<IUnknown>,
     ) -> windows_core::Result<()> {
-        unsafe {
-            let Some(run) = run.as_ref() else { return Ok(()) };
-            let empty = DWRITE_GLYPH_RUN_DESCRIPTION::default();
-            let desc = desc.as_ref().unwrap_or(&empty);
-            let Some(face) = (*run.fontFace).clone() else { return Ok(()) };
-            let n = run.glyphCount as usize;
-            let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
-            let start = runs.glyphs.len();
-            #[cfg(test)]
-            {
-                tests::grow(runs.rows.capacity(), runs.rows.len() + 1);
-                tests::grow(runs.glyphs.capacity(), start + n);
-            }
-            runs.glyphs.reserve(n);
-            for i in 0..n {
-                let id = if run.glyphIndices.is_null() { 0 } else { *run.glyphIndices.add(i) };
-                let advance = if run.glyphAdvances.is_null() { 0.0 } else { *run.glyphAdvances.add(i) };
-                let offset = if run.glyphOffsets.is_null() { (0.0, 0.0) } else {
-                    let offset = &*run.glyphOffsets.add(i);
-                    (offset.advanceOffset, offset.ascenderOffset)
-                };
-                runs.glyphs.push(Glyph { id, advance, offset, first: u32::MAX });
-            }
-            let glyphs = &mut runs.glyphs[start..];
-            if !desc.clusterMap.is_null() {
-                for (i, &g) in from_raw_parts(desc.clusterMap, desc.stringLength as usize).iter().enumerate().rev() {
-                    if let Some(slot) = glyphs.get_mut(g as usize) { slot.first = i as u32; }
-                }
-            }
-            runs.rows.push(Run { face, x, y, rtl: run.bidiLevel & 1 == 1, text_pos: desc.textPosition, glyphs: start..start + n });
-        }
+        let Some(run) = (unsafe { run.as_ref() }) else { return Ok(()) };
+        let empty = DWRITE_GLYPH_RUN_DESCRIPTION::default();
+        let desc = unsafe { desc.as_ref() }.unwrap_or(&empty);
+        let Some(face) = (*run.fontFace).clone() else { return Ok(()) };
+        let input = unsafe { GlyphInput::borrow(run, desc)? };
+        let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let glyphs = runs.append(input);
+        runs.rows.push(Run { face, x, y, rtl: run.bidiLevel & 1 == 1, text_pos: desc.textPosition, glyphs });
         Ok(())
     }
     fn DrawUnderline(&self, _: *const c_void, _: f32, _: f32, _: *const DWRITE_UNDERLINE, _: Ref<IUnknown>) -> windows_core::Result<()> {
@@ -134,22 +161,26 @@ fn system_font_collection(factory: &IDWriteFactory2) -> Result<IDWriteFontCollec
     collection.ok_or_else(|| PlatformError::new(-1, "no system font collection"))
 }
 
-fn default_mono_family(has: impl Fn(PCWSTR) -> bool) -> PCWSTR {
-    if has(w!("Cascadia Mono")) { w!("Cascadia Mono") } else { w!("Consolas") }
+fn family_index(collection: &IDWriteFontCollection, name: PCWSTR) -> Option<u32> {
+    let (mut index, mut exists) = (0, BOOL(0));
+    unsafe { collection.FindFamilyName(name, &mut index, &mut exists) }.ok()?;
+    exists.as_bool().then_some(index)
+}
+
+fn default_mono_family(collection: &IDWriteFontCollection) -> (PCWSTR, Option<u32>) {
+    let preferred = w!("Cascadia Mono");
+    if let Some(index) = family_index(collection, preferred) { return (preferred, Some(index)); }
+    let fallback = w!("Consolas");
+    (fallback, family_index(collection, fallback))
 }
 
 pub fn font_faces(name: &str) -> Option<Vec<aster_platform::FontFace>> {
     unsafe {
         let factory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
         let collection = system_font_collection(&factory).ok()?;
-        let find = |name| {
-            let (mut index, mut exists) = (0, BOOL(0));
-            collection.FindFamilyName(name, &mut index, &mut exists).ok()?;
-            exists.as_bool().then_some(index)
-        };
         let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
-        let index = (!name.contains('\0')).then(|| find(PCWSTR(wide.as_ptr()))).flatten()
-            .or_else(|| find(default_mono_family(|name| find(name).is_some())))?;
+        let index = (!name.contains('\0')).then(|| family_index(&collection, PCWSTR(wide.as_ptr()))).flatten()
+            .or_else(|| default_mono_family(&collection).1)?;
         let family = collection.GetFontFamily(index).ok()?;
         Some((0..family.GetFontCount()).filter_map(|i| {
             let face = family.GetFont(i).ok()?;
@@ -231,13 +262,10 @@ impl DWriteText {
         unsafe {
             let factory: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(err)?;
             let collection = system_font_collection(&factory)?;
-            let has = |name: PCWSTR| {
-                let (mut i, mut exists) = (0u32, BOOL(0));
-                collection.FindFamilyName(name, &mut i, &mut exists).is_ok() && exists.as_bool()
-            };
+            let has = |name| family_index(&collection, name).is_some();
             let default_ui = if has(w!("Segoe UI Variable Text")) { w!("Segoe UI Variable Text") } else { w!("Segoe UI") };
             let icon_family = if has(w!("Segoe Fluent Icons")) { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
-            let mono_family = default_mono_family(has);
+            let mono_family = default_mono_family(&collection).0;
             let typography = Self::typography(&factory, &FontPlan::default()).map_err(err)?;
             let collector = ComObject::new(Collector { runs: Mutex::default() });
             let renderer: IDWriteTextRenderer = collector.to_interface();
@@ -289,17 +317,16 @@ impl DWriteText {
         if family == FontFamily::Mono { DWRITE_FONT_STRETCH(i32::from(self.plan.stretch)) } else { DWRITE_FONT_STRETCH_NORMAL }
     }
 
-    fn configured_family(&self, name: &str) -> Option<Vec<u16>> {
+    fn configured_family(&self, name: &str) -> Option<(Vec<u16>, u32)> {
         if name.is_empty() || name.contains('\0') { return None; }
         let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
-        self.has_family(PCWSTR(wide.as_ptr())).then_some(wide)
+        let index = family_index(&self.collection, PCWSTR(wide.as_ptr()))?;
+        Some((wide, index))
     }
 
     fn range_face(&self, name: &str) -> RangeFaces {
-        let wide = self.configured_family(name)?;
+        let (wide, index) = self.configured_family(name)?;
         unsafe {
-            let (mut index, mut exists) = (0, BOOL(0));
-            self.collection.FindFamilyName(PCWSTR(wide.as_ptr()), &mut index, &mut exists).ok()?;
             let family = self.collection.GetFontFamily(index).ok()?;
             let faces = std::array::from_fn(|i| family.GetFirstMatchingFont(self.weight(FontFamily::Mono, i & 1 != 0), self.stretch(FontFamily::Mono), Self::slant(i & 2 != 0)).ok());
             Some((wide, faces))
@@ -325,32 +352,22 @@ impl DWriteText {
         Ok(())
     }
 
-    fn has_family(&self, name: PCWSTR) -> bool {
-        let (mut i, mut exists) = (0u32, BOOL(0));
-        unsafe { self.collection.FindFamilyName(name, &mut i, &mut exists).is_ok() && exists.as_bool() }
-    }
-
-    fn symbol_font(&self, family: PCWSTR) -> Option<IDWriteFont> {
+    fn symbol_font(&self, index: u32) -> Option<IDWriteFont> {
         unsafe {
-            let (mut i, mut exists) = (0, BOOL(0));
-            self.collection.FindFamilyName(family, &mut i, &mut exists).ok()?;
-            let font = self.collection.GetFontFamily(i).ok()?.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL).ok()?;
+            let font = self.collection.GetFontFamily(index).ok()?.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL).ok()?;
             font.IsSymbolFont().as_bool().then_some(font)
         }
     }
 
     fn fallback(&self, name: &str) -> Option<Fallback> {
-        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        if name.is_empty() || name.contains('\0') || !self.has_family(PCWSTR(wide.as_ptr())) {
-            return None;
-        }
+        let (wide, index) = self.configured_family(name)?;
         unsafe {
             let builder = self.factory.CreateFontFallbackBuilder().ok()?;
             let range = DWRITE_UNICODE_RANGE { first: 0, last: 0x10ffff };
             builder.AddMapping(&[range], &[wide.as_ptr()], &self.collection, PCWSTR::null(), PCWSTR::null(), 1.0).ok()?;
             builder.AddMappings(&self.factory.GetSystemFontFallback().ok()?).ok()?;
             let mapping = builder.CreateFontFallback().ok()?;
-            Some(Fallback { mapping, symbol: self.symbol_font(PCWSTR(wide.as_ptr())), family: wide })
+            Some(Fallback { mapping, symbol: self.symbol_font(index), family: wide })
         }
     }
 
@@ -439,8 +456,7 @@ impl DWriteText {
         }
         let m = unsafe {
             (|| {
-                let (mut i, mut exists) = (0u32, BOOL(0));
-                self.collection.FindFamilyName(self.styled_family(family, bold, italic), &mut i, &mut exists).ok()?;
+                let i = family_index(&self.collection, self.styled_family(family, bold, italic))?;
                 let font = self.collection.GetFontFamily(i).ok()?.GetFirstMatchingFont(self.weight(family, bold), self.stretch(family), Self::slant(italic)).ok()?;
                 let mut m = DWRITE_FONT_METRICS::default();
                 font.GetMetrics(&mut m);
@@ -460,7 +476,7 @@ impl TextBackend for DWriteText {
         self.axes = plan.variations.iter().map(|&(tag, value)| DWRITE_FONT_AXIS_VALUE {
             axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(tag)), value,
         }).collect();
-        self.styles = std::array::from_fn(|i| self.configured_family(&plan.styles[i]));
+        self.styles = std::array::from_fn(|i| self.configured_family(&plan.styles[i]).map(|(name, _)| name));
         self.plan = plan.clone();
     }
 
@@ -471,19 +487,23 @@ impl TextBackend for DWriteText {
     }
 
     fn set_ui_family(&mut self, name: &str) -> bool {
-        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        let found = !name.is_empty() && !name.contains('\0') && self.has_family(PCWSTR(wide.as_ptr()));
-        self.ui_family = if found { wide } else { unsafe { self.default_ui.as_wide() }.iter().copied().chain([0]).collect() };
+        let family = self.configured_family(name);
+        let found = family.is_some();
+        self.ui_family = family.map(|(wide, _)| wide).unwrap_or_else(|| unsafe { self.default_ui.as_wide() }.iter().copied().chain([0]).collect());
         self.formats.retain(|style, _| style.family != FontFamily::Ui);
         self.primary.retain(|(family, _, _), _| *family != FontFamily::Ui);
         found || name.is_empty()
     }
 
     fn set_mono_family(&mut self, name: &str) -> bool {
-        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        let found = !name.is_empty() && !name.contains('\0') && self.has_family(PCWSTR(wide.as_ptr()));
-        self.mono_family = if found { wide } else { unsafe { self.default_mono.as_wide() }.iter().copied().chain([0]).collect() };
-        self.mono_symbol = self.symbol_font(self.family(FontFamily::Mono));
+        let family = self.configured_family(name);
+        let found = family.is_some();
+        let (wide, index) = match family {
+            Some((wide, index)) => (wide, Some(index)),
+            None => (unsafe { self.default_mono.as_wide() }.iter().copied().chain([0]).collect(), family_index(&self.collection, self.default_mono)),
+        };
+        self.mono_family = wide;
+        self.mono_symbol = index.and_then(|index| self.symbol_font(index));
         self.formats.retain(|style, _| style.family != FontFamily::Mono);
         self.primary.retain(|(family, _, _), _| *family != FontFamily::Mono);
         found || name.is_empty()

@@ -144,3 +144,58 @@ fn launch_rejects_embedded_terminators() {
     req.env.clear();
     assert!(validate_launch(&req).is_ok());
 }
+
+#[test]
+fn failed_conpty_start_closes_pipes_before_console() {
+    struct Trace(&'static str, Arc<Mutex<Vec<&'static str>>>);
+    impl Drop for Trace {
+        fn drop(&mut self) { self.1.lock().unwrap().push(self.0); }
+    }
+    for launched in [false, true] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let trace = |name| Trace(name, log.clone());
+        let starting = Starting { input: trace("input"), output: trace("output"), console: trace("console") };
+        let result = starting.launch(|_| launched.then_some(()).ok_or(()), |console, ()| Arc::new(console));
+        if let Ok(ref running) = result { drop(running.console.clone()); }
+        drop(result);
+        assert_eq!(*log.lock().unwrap(), ["input", "output", "console"]);
+    }
+}
+
+#[test]
+fn console_closes_once_after_last_resize() {
+    let count = Arc::new(());
+    let slot = Mutex::new(Some(count.clone()));
+    let _ = std::panic::catch_unwind(|| {
+        let _resize = slot.lock().unwrap();
+        panic!("resize failed");
+    });
+    close(&slot);
+    close(&slot);
+    assert_eq!(Arc::strong_count(&count), 1);
+}
+
+#[test]
+fn typed_pipe_drains_before_eof() {
+    use std::io::Read;
+    let (mut reader, mut writer) = pipe().unwrap();
+    writer.write_all(b"end").unwrap();
+    drop(writer);
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).unwrap();
+    assert_eq!(data, b"end");
+}
+
+#[test]
+fn failed_process_launch_releases_initialized_attributes() {
+    let req = SpawnRequest { command: r".\aster-missing\invalid?command.exe".into(), system_console: true, cols: 80, rows: 24, ..Default::default() };
+    let error = spawn(&req).err().unwrap();
+    assert!(error.message.contains("cannot start"));
+}
+
+#[test]
+fn launch_cwd_preserves_unpaired_surrogate() {
+    use std::os::windows::ffi::OsStringExt;
+    let path = std::ffi::OsString::from_wide(&[67, 58, 92, 0xd810]);
+    assert_eq!(launch_cwd(std::path::Path::new(&path)), [67, 58, 92, 0xd810, 0]);
+}

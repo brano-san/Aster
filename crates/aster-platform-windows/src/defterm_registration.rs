@@ -4,13 +4,14 @@ use aster_platform::PlatformError;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::marker::PhantomData;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
+use crate::shell_registry::{reg_sz, status};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
@@ -100,10 +101,6 @@ fn compatible_provider(full_name: &str) -> bool {
     matches!(parts.as_deref(), Some([major, minor, _, _]) if (*major, *minor) >= (1, 22))
 }
 
-fn status(result: WIN32_ERROR) -> io::Result<()> {
-    result.ok().map_err(|_| io::Error::from_raw_os_error(result.0 as i32))
-}
-
 fn missing(code: WIN32_ERROR) -> bool {
     matches!(code, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
 }
@@ -116,7 +113,7 @@ struct Raw {
 
 impl Raw {
     fn text(value: impl AsRef<OsStr>) -> Self {
-        Self { kind: REG_SZ.0, bytes: value.as_ref().encode_wide().chain([0]).flat_map(u16::to_le_bytes).collect() }
+        Self { kind: REG_SZ.0, bytes: reg_sz(value.as_ref()) }
     }
 
     fn matches_guid(&self, value: &str) -> bool {
@@ -130,7 +127,7 @@ impl Raw {
 
 type Pair = [Option<Raw>; 2];
 
-struct Key(HKEY);
+struct Key(windows_core::Owned<HKEY>);
 
 impl Key {
     fn open(path: &str, access: REG_SAM_FLAGS) -> io::Result<Option<Self>> {
@@ -138,25 +135,25 @@ impl Key {
         let result = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, access, &mut key) };
         if missing(result) { return Ok(None); }
         status(result)?;
-        Ok(Some(Self(key)))
+        Ok(Some(Self(unsafe { windows_core::Owned::new(key) })))
     }
 
     fn create(path: &str) -> io::Result<Self> {
         let mut key = HKEY::default();
         status(unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None) })?;
-        Ok(Self(key))
+        Ok(Self(unsafe { windows_core::Owned::new(key) }))
     }
 
     fn read(&self, name: &str) -> io::Result<Option<Raw>> {
         let name = HSTRING::from(name);
         let mut size = 0;
         let mut kind = REG_VALUE_TYPE::default();
-        let result = unsafe { RegQueryValueExW(self.0, &name, None, Some(&mut kind), None, Some(&mut size)) };
+        let result = unsafe { RegQueryValueExW(*self.0, &name, None, Some(&mut kind), None, Some(&mut size)) };
         if missing(result) { return Ok(None); }
         status(result)?;
         if size > MAX_VALUE_SIZE { return Err(invalid_backup()); }
         let mut bytes = vec![0; size as usize];
-        let result = unsafe { RegQueryValueExW(self.0, &name, None, Some(&mut kind), Some(bytes.as_mut_ptr()), Some(&mut size)) };
+        let result = unsafe { RegQueryValueExW(*self.0, &name, None, Some(&mut kind), Some(bytes.as_mut_ptr()), Some(&mut size)) };
         match result {
             ERROR_SUCCESS => {
                 bytes.truncate(size as usize);
@@ -169,21 +166,15 @@ impl Key {
     }
 }
 
-impl Drop for Key {
-    fn drop(&mut self) {
-        let _ = unsafe { RegCloseKey(self.0) };
-    }
-}
-
 fn write_value(path: &str, name: &str, value: Option<&Raw>) -> io::Result<()> {
     let name = HSTRING::from(name);
     if let Some(value) = value {
         if value.bytes.len() > MAX_VALUE_SIZE as usize { return Err(invalid_backup()); }
         let key = Key::create(path)?;
-        return status(unsafe { RegSetValueExW(key.0, &name, None, REG_VALUE_TYPE(value.kind), Some(&value.bytes)) });
+        return status(unsafe { RegSetValueExW(*key.0, &name, None, REG_VALUE_TYPE(value.kind), Some(&value.bytes)) });
     }
     if let Some(key) = Key::open(path, KEY_SET_VALUE)? {
-        let result = unsafe { RegDeleteValueW(key.0, &name) };
+        let result = unsafe { RegDeleteValueW(*key.0, &name) };
         if !missing(result) { status(result)?; }
     }
     Ok(())

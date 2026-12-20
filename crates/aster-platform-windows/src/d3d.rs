@@ -7,7 +7,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::thread::ThreadId;
 use windows::core::{Interface, HRESULT, PCSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, DXGI_STATUS_OCCLUDED};
+use windows_core::Owned;
+use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, DXGI_STATUS_OCCLUDED};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
@@ -23,6 +24,32 @@ struct Globals {
     viewport: [f32; 2],
     text_contrast: f32,
     _pad: f32,
+}
+
+impl Globals {
+    fn bytes(&self) -> &[u8] {
+        const {
+            assert!(size_of::<Globals>() == 16);
+            assert!(std::mem::offset_of!(Globals, viewport) == 0);
+            assert!(std::mem::offset_of!(Globals, text_contrast) == 8);
+            assert!(std::mem::offset_of!(Globals, _pad) == 12);
+        }
+        unsafe { std::slice::from_raw_parts(std::ptr::from_ref(self).cast(), size_of::<Self>()) }
+    }
+}
+
+fn instance_bytes(instances: &[Instance]) -> &[u8] {
+    const {
+        assert!(size_of::<Instance>() == 64);
+        assert!(std::mem::offset_of!(Instance, rect) == 0);
+        assert!(std::mem::offset_of!(Instance, uv) == 16);
+        assert!(std::mem::offset_of!(Instance, clip) == 32);
+        assert!(std::mem::offset_of!(Instance, color) == 48);
+        assert!(std::mem::offset_of!(Instance, radius) == 52);
+        assert!(std::mem::offset_of!(Instance, border) == 56);
+        assert!(std::mem::offset_of!(Instance, kind) == 60);
+    }
+    unsafe { std::slice::from_raw_parts(instances.as_ptr().cast(), std::mem::size_of_val(instances)) }
 }
 
 #[derive(Clone)]
@@ -41,18 +68,6 @@ pub struct D3dDevice {
     gpu: Gpu,
     render_thread: Cell<Option<ThreadId>>,
     pub warp: bool,
-}
-
-unsafe impl Send for D3dDevice {}
-
-struct Waitable(HANDLE);
-
-impl Drop for Waitable {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
 }
 
 pub(crate) struct Composition {
@@ -80,19 +95,30 @@ impl Composition {
     }
 }
 
+struct Scene<T, V> {
+    texture: T,
+    view: Option<V>,
+}
+
+impl<T, V> Scene<T, V> {
+    fn new(texture: T, create_view: impl FnOnce(&T) -> Result<V, PlatformError>) -> Result<Self, PlatformError> {
+        let view = create_view(&texture)?;
+        Ok(Self { texture, view: Some(view) })
+    }
+}
+
 pub struct D3dRenderer {
     dev: Gpu,
-    waitable: Waitable,
+    waitable: Owned<HANDLE>,
     swap: IDXGISwapChain2,
     hwnd: HWND,
     shown: bool,
-    rtv: Option<ID3D11RenderTargetView>,
-    scene: Option<ID3D11Texture2D>,
+    scene: Option<Scene<ID3D11Texture2D, ID3D11RenderTargetView>>,
     frames: aster_gfx::damage::Frames,
-    instances: ID3D11Buffer,
+    instances: UploadBuffer,
     capacity: usize,
     small_frames: u8,
-    globals: ID3D11Buffer,
+    globals: UploadBuffer,
     atlas_size: u32,
     atlas: ID3D11Texture2D,
     atlas_srv: ID3D11ShaderResourceView,
@@ -186,7 +212,12 @@ fn create_device(driver: D3D_DRIVER_TYPE) -> windows::core::Result<(ID3D11Device
     Ok((device.unwrap(), ctx.unwrap()))
 }
 
-fn buffer(device: &ID3D11Device, bytes: usize, bind: D3D11_BIND_FLAG) -> Result<ID3D11Buffer, PlatformError> {
+struct UploadBuffer {
+    resource: ID3D11Buffer,
+    byte_width: u32,
+}
+
+fn buffer(device: &ID3D11Device, bytes: usize, bind: D3D11_BIND_FLAG) -> Result<UploadBuffer, PlatformError> {
     let desc = D3D11_BUFFER_DESC {
         ByteWidth: bytes.try_into().map_err(|_| buffer_too_large())?,
         Usage: D3D11_USAGE_DYNAMIC,
@@ -196,7 +227,7 @@ fn buffer(device: &ID3D11Device, bytes: usize, bind: D3D11_BIND_FLAG) -> Result<
     };
     let mut b = None;
     unsafe { device.CreateBuffer(&desc, None, Some(&mut b)).map_err(err)? };
-    Ok(b.unwrap())
+    Ok(UploadBuffer { resource: b.unwrap(), byte_width: desc.ByteWidth })
 }
 
 impl D3dDevice {
@@ -289,12 +320,13 @@ fn resize_to(size: &mut (u32, u32), wanted: (u32, u32), apply: impl FnOnce() -> 
 }
 
 impl D3dRenderer {
-    fn write<T>(&self, buf: &ID3D11Buffer, data: &[T]) -> Result<(), PlatformError> {
+    fn write(&self, buf: &UploadBuffer, data: &[u8]) -> Result<(), PlatformError> {
+        if data.len() > buf.byte_width as usize { return Err(buffer_too_large()); }
         unsafe {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            self.dev.ctx.Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).map_err(err)?;
-            std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, m.pData as *mut u8, std::mem::size_of_val(data));
-            self.dev.ctx.Unmap(buf, 0);
+            self.dev.ctx.Map(&buf.resource, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).map_err(err)?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), m.pData.cast(), data.len());
+            self.dev.ctx.Unmap(&buf.resource, 0);
         }
         Ok(())
     }
@@ -311,7 +343,6 @@ impl D3dRenderer {
         unsafe {
             let (width, height) = self.requested;
             resize_to(&mut self.size, self.requested, || {
-                self.rtv = None;
                 self.scene = None;
                 self.dev.ctx.OMSetRenderTargets(None, None);
                 self.dev.ctx.Flush();
@@ -322,45 +353,50 @@ impl D3dRenderer {
                 WaitForSingleObjectEx(waitable, 100, true);
             }
             let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(err)?;
-            if self.rtv.is_none() {
+            if self.scene.is_none() {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 back.GetDesc(&mut desc);
                 desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
                 desc.MiscFlags = 0;
-                self.dev.device.CreateTexture2D(&desc,None,Some(&mut self.scene)).map_err(err)?;
-                let mut rtv = None;
-                self.dev.device.CreateRenderTargetView(self.scene.as_ref().unwrap(), None, Some(&mut rtv)).map_err(err)?;
-                self.rtv = rtv;
+                let missing = || err(windows::Win32::Foundation::E_FAIL.into());
+                let mut texture = None;
+                self.dev.device.CreateTexture2D(&desc, None, Some(&mut texture)).map_err(err)?;
+                self.scene = Some(Scene::new(texture.ok_or_else(missing)?, |texture| {
+                    let mut view = None;
+                    self.dev.device.CreateRenderTargetView(texture, None, Some(&mut view)).map_err(err)?;
+                    view.ok_or_else(missing)
+                })?);
             }
             let n = list.instances.len();
             if n > 0 {
-                self.write(&self.instances, &list.instances)?;
+                self.write(&self.instances, instance_bytes(&list.instances))?;
             }
             let (w, h) = self.size;
-            self.write(&self.globals, &[Globals { viewport: [w as f32, h as f32], text_contrast: 0.5, _pad: 0.0 }])?;
+            self.write(&self.globals, Globals { viewport: [w as f32, h as f32], text_contrast: 0.5, _pad: 0.0 }.bytes())?;
 
             let d = &self.dev;
             let ctx = &d.ctx;
-            ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.rtv)), None);
+            let scene = self.scene.as_ref().unwrap();
+            ctx.OMSetRenderTargets(Some(std::slice::from_ref(&scene.view)), None);
             let [r, g, b, a] = list.clear.to_f32();
-            ctx.ClearRenderTargetView(self.rtv.as_ref().unwrap(), &[r * a, g * a, b * a, a]);
+            ctx.ClearRenderTargetView(scene.view.as_ref().unwrap(), &[r * a, g * a, b * a, a]);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() }]));
             ctx.RSSetState(&d.raster);
             ctx.OMSetBlendState(&d.blend, None, u32::MAX);
             ctx.IASetInputLayout(&d.layout);
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             let stride = size_of::<Instance>() as u32;
-            ctx.IASetVertexBuffers(0, 1, Some(&Some(self.instances.clone())), Some(&stride), Some(&0));
+            ctx.IASetVertexBuffers(0, 1, Some(&Some(self.instances.resource.clone())), Some(&stride), Some(&0));
             ctx.VSSetShader(&d.vs, None);
-            ctx.VSSetConstantBuffers(0, Some(&[Some(self.globals.clone())]));
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.globals.resource.clone())]));
             ctx.PSSetShader(&d.ps, None);
-            ctx.PSSetConstantBuffers(0, Some(&[Some(self.globals.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.globals.resource.clone())]));
             ctx.PSSetShaderResources(0, Some(&[Some(self.atlas_srv.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(d.sampler.clone())]));
             if n > 0 {
                 ctx.DrawInstanced(4, n as u32, 0, 0);
             }
-            let scene = self.scene.as_ref().unwrap();
+            let scene = &scene.texture;
             ctx.OMSetRenderTargets(None,None);
             let mut rects = Vec::with_capacity(dirty.len());
             if dirty.is_empty() { ctx.CopyResource(&back,scene); }
@@ -403,7 +439,7 @@ impl D3dRenderer {
     }
 
     unsafe fn copy_frame(&self) -> Result<Option<aster_platform::capture::Frame>, PlatformError> {
-        let back = self.scene.as_ref().unwrap();
+        let back = &self.scene.as_ref().unwrap().texture;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         back.GetDesc(&mut desc);
         desc.Usage = D3D11_USAGE_STAGING;
@@ -447,16 +483,8 @@ pub fn hidden() -> bool {
 
 fn publish_capture(path: &std::path::Path, frame: aster_platform::capture::Frame) -> std::io::Result<()> {
     let aster_platform::capture::Frame { width, height, pixels } = frame;
-    let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
-    for row in pixels.chunks_exact((width as usize * 4).max(1)) {
-        raw.push(0);
-        raw.extend(row.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
-    }
-    aster_platform::atomic_file::write::<crate::Windows>(path, &png(width, height, &raw))
-}
-
-fn png(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
-    aster_platform::capture::rgb_rows(w, h, raw, crc32fast::hash)
+    let png = aster_platform::capture::top_down_bgra(width, height, &pixels)?;
+    aster_platform::atomic_file::write::<crate::Windows>(path, &png)
 }
 
 fn release_frame(ctx: &ID3D11DeviceContext) {
@@ -466,7 +494,7 @@ fn release_frame(ctx: &ID3D11DeviceContext) {
 impl Drop for D3dRenderer {
     fn drop(&mut self) {
         release_frame(&self.dev.ctx);
-        if self.sync.waitable.get() == self.waitable.0 {
+        if self.sync.waitable.get() == *self.waitable {
             self.sync.waitable.set(HANDLE::default());
             self.sync.waited.set(false);
         }
@@ -504,7 +532,7 @@ impl Renderer for D3dRenderer {
             };
             let swap: IDXGISwapChain2 = factory.CreateSwapChainForComposition(device, &desc, None).map_err(err)?.cast().map_err(err)?;
             swap.SetMaximumFrameLatency(1).map_err(err)?;
-            let waitable = Waitable(swap.GetFrameLatencyWaitableObject());
+            let waitable = Owned::new(swap.GetFrameLatencyWaitableObject());
 
             if window.sync.composition.borrow().is_none() {
                 *window.sync.composition.borrow_mut() = Some(Composition::new(window.hwnd())?);
@@ -515,7 +543,7 @@ impl Renderer for D3dRenderer {
             let globals = buffer(device, size_of::<Globals>(), D3D11_BIND_CONSTANT_BUFFER)?;
             let (atlas, atlas_srv) = texture(device, atlas_size)?;
 
-            window.sync.waitable.set(waitable.0);
+            window.sync.waitable.set(*waitable);
             window.sync.waited.set(false);
             tracing::info!(warp = dev.warp, "renderer ready");
             Ok(Self {
@@ -524,7 +552,6 @@ impl Renderer for D3dRenderer {
                 swap,
                 hwnd: window.hwnd(),
                 shown: false,
-                rtv: None,
                 scene: None,
                 frames: Default::default(),
                 instances,

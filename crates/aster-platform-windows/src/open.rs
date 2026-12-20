@@ -4,8 +4,8 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-fn initialize() -> io::Result<crate::shell_link::Apartment> {
-    crate::shell_link::Apartment::enter().map_err(io::Error::other)
+fn initialize() -> io::Result<windows_core::StaApartment> {
+    windows_core::init_sta().map_err(io::Error::other)
 }
 
 fn execute(target: &str) -> io::Result<()> {
@@ -22,7 +22,7 @@ fn execute(target: &str) -> io::Result<()> {
 }
 
 pub(super) fn enqueue(target: &str, done: Completion) {
-    static WORKER: Queue<crate::shell_link::Apartment> = Queue::new(initialize, execute);
+    static WORKER: Queue<windows_core::StaApartment> = Queue::new(initialize, execute);
     WORKER.submit(target, done);
 }
 

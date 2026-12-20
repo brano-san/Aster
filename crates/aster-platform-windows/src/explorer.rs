@@ -1,4 +1,4 @@
-use crate::shell_registry;
+use crate::shell_registry::{self, quoted, Value};
 
 const PLACES: [(&str, &str); 3] = [(r"Software\Classes\Directory\Background\shell\Aster", "%V"), (r"Software\Classes\Directory\shell\Aster", "%1"), (r"Software\Classes\Drive\shell\Aster", "%1")];
 
@@ -21,11 +21,10 @@ fn set_verbs(places: &[(&str, &str)], verb: &str, label: &str, enabled: bool) ->
         return ok;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
-    let exe = exe.to_string_lossy();
-    let icon = format!("\"{exe}\",0");
     places.iter().all(|(path, arg)| {
-        shell_registry::set(path, &[(None, label), (Some("Icon"), &icon)])
-            && shell_registry::set(&format!(r"{path}\command"), &[(None, &format!("\"{exe}\" {verb} \"{arg}\""))])
+        let command = quoted(&exe, &format!(" {verb} \"{arg}\""));
+        shell_registry::set(path, &[("", Value::text(label)), ("Icon", Value::text(quoted(&exe, ",0")))]).is_ok()
+            && shell_registry::set(&format!(r"{path}\command"), &[("", Value::Text(command))]).is_ok()
     })
 }
 

@@ -118,6 +118,13 @@ fn put_env<'a>(out: &mut Vec<u8>, values: impl ExactSizeIterator<Item = (&'a Str
     }
 }
 
+fn checked_request(req: &SpawnRequest) -> io::Result<Vec<u8>> {
+    if req.cwd.as_ref().is_some_and(|path| path.to_str().is_none()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "terminal host requires a UTF-8 working directory"));
+    }
+    Ok(encode_request(req))
+}
+
 pub fn encode_request(req: &SpawnRequest) -> Vec<u8> {
     let mut out = Vec::new();
     put(&mut out, &req.command);
@@ -221,8 +228,9 @@ pub fn client(reader: Reader, writer: Writer, token: &str, req: &SpawnRequest) -
 
 pub fn client_with_ready(mut reader: Reader, mut writer: Writer, token: &str, req: &SpawnRequest, ready: impl FnOnce()) -> Result<Spawned, PlatformError> {
     let fail = |e: io::Error| PlatformError::new(-1, format!("the terminal host is not responding: {e}"));
+    let request = checked_request(req).map_err(|error| PlatformError::new(-1, error.to_string()))?;
     write_frame(&mut *writer, HELLO, token.as_bytes()).map_err(fail)?;
-    write_frame(&mut *writer, SPAWN, &encode_request(req)).map_err(fail)?;
+    write_frame(&mut *writer, SPAWN, &request).map_err(fail)?;
     let pid = match read_frame(&mut *reader).map_err(fail)? {
         Some((READY, payload)) => status(&payload).map_err(fail)?,
         Some((ERROR, payload)) => return Err(PlatformError::new(-1, String::from_utf8_lossy(&payload).into_owned())),

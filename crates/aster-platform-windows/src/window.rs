@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use windows::core::{w, BOOL, PCWSTR};
+use windows::core::{w, BOOL, Owned, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dxgi::{IDXGISwapChain2, DXGI_PRESENT_TEST};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -21,7 +21,7 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, Global
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObjectEx};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW};
+use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -380,16 +380,18 @@ fn clipboard_html(fragment: &str) -> String {
 
 unsafe fn offer_clipboard(format: u32, bytes: &[u8]) -> bool {
     let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return false };
-    let destination = GlobalLock(memory).cast::<u8>();
-    if !destination.is_null() {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination, bytes.len());
-        let _ = GlobalUnlock(memory);
-        if SetClipboardData(format, Some(HANDLE(memory.0))).is_ok() {
-            return true;
-        }
-    }
-    let _ = GlobalFree(Some(memory));
-    false
+    let memory = Owned::new(memory);
+    let destination = GlobalLock(*memory).cast::<u8>();
+    if destination.is_null() { return false; }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination, bytes.len());
+    let _ = GlobalUnlock(*memory);
+    transfer_clipboard(memory, |handle| SetClipboardData(format, Some(handle)).is_ok())
+}
+
+fn transfer_clipboard(memory: Owned<HGLOBAL>, publish: impl FnOnce(HANDLE) -> bool) -> bool {
+    if !publish(HANDLE(memory.0)) { return false; }
+    let _ = Owned::into_raw(memory);
+    true
 }
 
 fn clipboard_size(unicode: bool, bytes: usize) -> std::io::Result<()> {
@@ -971,7 +973,7 @@ impl<H: WindowHandler<Win32>> Shared<H> {
         let (ex, at) = if hidden { (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, -32000) } else { (WS_EX_APPWINDOW, CW_USEDEFAULT) };
         let wanted = std::env::var("ASTER_CAPTURE_SIZE").ok().filter(|_| hidden).and_then(|v| v.split_once(',').and_then(|(w, h)| Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))));
         let (width, height) = wanted.unwrap_or((1000.0, 640.0));
-        CREATING.set(Some(Rc::as_ptr(&node).cast()));
+        CREATING.set(Some(Rc::into_raw(node.clone()).cast()));
         let result = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | ex,
             WINDOW_CLASS,
@@ -986,9 +988,14 @@ impl<H: WindowHandler<Win32>> Shared<H> {
             Some(self.hinst),
             None,
         );
-        CREATING.set(None);
+        if let Some(ptr) = CREATING.take() {
+            drop(Rc::from_raw(ptr.cast::<Node<H>>()));
+        }
         let hwnd = result.inspect_err(|_| {
-            WINDOWS.with_borrow_mut(|windows| windows.retain(|_, ptr| *ptr != Rc::as_ptr(&node).cast()));
+            let hwnd = node.window.hwnd();
+            if registered(hwnd) == Some(Rc::as_ptr(&node).cast()) {
+                detach::<Node<H>>(hwnd);
+            }
         }).map_err(err)?;
         let mut maximized = false;
         let placement = opts.placement.filter(|p| !hidden && p.width > 100 && p.height > 100);
@@ -1219,9 +1226,48 @@ struct WindowClass(HINSTANCE);
 
 impl Drop for WindowClass {
     fn drop(&mut self) {
-        HUB.set(None);
-        WINDOWS.with_borrow_mut(|windows| windows.clear());
         unsafe { let _ = UnregisterClassW(WINDOW_CLASS, Some(self.0)); }
+    }
+}
+
+fn registered(hwnd: HWND) -> Option<*const ()> {
+    WINDOWS.with_borrow(|windows| windows.get(&(hwnd.0 as isize)).copied())
+}
+
+unsafe fn attach(hwnd: HWND, ptr: *const ()) {
+    WINDOWS.with_borrow_mut(|windows| windows.insert(hwnd.0 as isize, ptr));
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+}
+
+unsafe fn retain<T>(hwnd: HWND) -> Option<Rc<T>> {
+    let ptr = registered(hwnd)?.cast::<T>();
+    if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize { return None; }
+    Rc::increment_strong_count(ptr);
+    Some(Rc::from_raw(ptr))
+}
+
+unsafe fn detach<T>(hwnd: HWND) {
+    let ptr = WINDOWS.with_borrow_mut(|windows| windows.remove(&(hwnd.0 as isize)));
+    if let Some(ptr) = ptr {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Rc::from_raw(ptr.cast::<T>()));
+    }
+}
+
+struct DispatchScope<'a, H>(&'a Shared<H>);
+
+impl<H> Drop for DispatchScope<'_, H> {
+    fn drop(&mut self) {
+        HUB.set(None);
+        unsafe {
+            let nodes = self.0.nodes.borrow().clone();
+            for node in nodes.iter() {
+                let _ = DestroyWindow(node.window.hwnd());
+            }
+            while let Some(key) = WINDOWS.with_borrow(|windows| windows.keys().next().copied()) {
+                detach::<Node<H>>(HWND(key as _));
+            }
+        }
     }
 }
 
@@ -1286,13 +1332,9 @@ impl WindowSystem for Win32 {
                 blur_host: Rc::default(),
                 apartment: crate::drop_target::Apartment::enter(),
             };
+            let _scope = DispatchScope(&shared);
             HUB.set(Some((&shared as *const Shared<H> as *const (), hub_dispatch::<H> as HubDispatch)));
-            let result = shared.open(first, None).and_then(|()| message_loop(&shared));
-            HUB.set(None);
-            for n in shared.nodes().iter() {
-                let _ = DestroyWindow(n.window.hwnd());
-            }
-            result
+            shared.open(first, None).and_then(|()| message_loop(&shared))
         }
     }
 }
@@ -1523,17 +1565,30 @@ fn preedit_from_utf16(units: &[u16], cursor: i32) -> Preedit {
     Preedit::new(text, cursor)
 }
 
-unsafe fn composition(hwnd: HWND) -> Preedit {
-    let himc = ImmGetContext(hwnd);
-    if himc.is_invalid() {
-        return Preedit::default();
+struct ImeContext(HWND, HIMC);
+
+impl ImeContext {
+    fn acquire(hwnd: HWND) -> Option<Self> {
+        let handle = unsafe { ImmGetContext(hwnd) };
+        if handle.is_invalid() { return None; }
+        Some(Self(hwnd, handle))
     }
+}
+
+impl Drop for ImeContext {
+    fn drop(&mut self) {
+        unsafe { let _ = ImmReleaseContext(self.0, self.1); }
+    }
+}
+
+unsafe fn composition(hwnd: HWND) -> Preedit {
+    let Some(context) = ImeContext::acquire(hwnd) else { return Preedit::default() };
+    let himc = context.1;
     let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
     let mut units = vec![0u16; usize::try_from(bytes).unwrap_or(0) / 2];
     let got = if units.is_empty() { 0 } else { ImmGetCompositionStringW(himc, GCS_COMPSTR, Some(units.as_mut_ptr() as _), (units.len() * 2) as u32) };
     units.truncate(usize::try_from(got).unwrap_or(0) / 2);
     let cursor = ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0);
-    let _ = ImmReleaseContext(hwnd, himc);
     preedit_from_utf16(&units, cursor)
 }
 
@@ -1543,23 +1598,26 @@ fn is_caption_button(wp: WPARAM) -> bool {
 
 unsafe extern "system" fn wndproc<H: WindowHandler<Win32>>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
-        if WINDOWS.with_borrow(|windows| windows.contains_key(&(hwnd.0 as isize))) { return LRESULT(0); }
+        if registered(hwnd).is_some() { return LRESULT(0); }
         let Some(ptr) = CREATING.take() else { return LRESULT(0) };
-        let state = ptr.cast::<Node<H>>();
-        (*state).window.hwnd.set(hwnd);
-        WINDOWS.with_borrow_mut(|windows| windows.insert(hwnd.0 as isize, ptr));
+        (*ptr.cast::<Node<H>>()).window.hwnd.set(hwnd);
+        attach(hwnd, ptr);
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+            detach::<Node<H>>(hwnd);
+            return LRESULT(0);
+        }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    let ptr = WINDOWS.with_borrow_mut(|windows| {
-        let key = hwnd.0 as isize;
-        if matches!(msg, WM_DESTROY | WM_NCDESTROY) { windows.remove(&key) } else { windows.get(&key).copied() }
-    });
-    let Some(ptr) = ptr.filter(|_| msg != WM_NCDESTROY) else {
+    if msg == WM_NCDESTROY {
+        detach::<Node<H>>(hwnd);
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let Some(node) = retain::<Node<H>>(hwnd) else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
-    let ptr = ptr.cast::<Node<H>>();
-    Rc::increment_strong_count(ptr);
-    let node = Rc::from_raw(ptr);
+    if msg == WM_DESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    }
     match handle(&node, hwnd, msg, wp, lp) {
         Some(r) => r,
         None => DefWindowProcW(hwnd, msg, wp, lp),
@@ -1850,13 +1908,13 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
         WM_IME_SETCONTEXT => Some(DefWindowProcW(hwnd, msg, wp, LPARAM(lp.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize)))),
         WM_IME_STARTCOMPOSITION => {
             let a = w.ime_area.get();
-            let himc = ImmGetContext(hwnd);
+            let Some(context) = ImeContext::acquire(hwnd) else { return Some(LRESULT(0)) };
+            let himc = context.1;
             let cf = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x: a.x as i32, y: a.y as i32 }, ..Default::default() };
             let _ = ImmSetCompositionWindow(himc, &cf);
             let area = RECT { left: a.x as i32, top: a.y as i32, right: a.right() as i32, bottom: a.bottom() as i32 };
             let cand = CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_EXCLUDE, ptCurrentPos: POINT { x: a.x as i32, y: a.bottom() as i32 }, rcArea: area };
             let _ = ImmSetCandidateWindow(himc, &cand);
-            let _ = ImmReleaseContext(hwnd, himc);
             Some(LRESULT(0))
         }
         WM_IME_COMPOSITION => {
@@ -1908,9 +1966,8 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
 }
 
 fn taskbar() -> Option<windows::Win32::UI::Shell::ITaskbarList3> {
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     unsafe {
-        let list: windows::Win32::UI::Shell::ITaskbarList3 = CoCreateInstance(&windows::Win32::UI::Shell::TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
+        let list: windows::Win32::UI::Shell::ITaskbarList3 = windows_core::create_instance(&windows::Win32::UI::Shell::TaskbarList).ok()?;
         list.HrInit().ok()?;
         Some(list)
     }

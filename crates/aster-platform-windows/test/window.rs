@@ -252,13 +252,17 @@ fn continuous_wakes_allow_frames_and_deadlines_before_the_queue_empties() {
         }
         fn destroyed(&mut self, _: &Win32Window) {}
     }
-    let frames = Rc::new(Cell::new(0));
-    let checks = Rc::new(Cell::new(0));
-    let system = Win32::new().unwrap();
-    let handler = Burst { wake: system.waker(), remaining: 1024, frames: frames.clone(), checks: checks.clone() };
-    system.run(WindowOptions { title: String::new(), frame: WindowFrame::Custom, placement: None, dark: false, visible: false }, handler).unwrap();
-    eprintln!("frames_before_empty={} deadline_checks={}", frames.get(), checks.get());
-    assert!(frames.get() >= 15 && checks.get() >= 15);
+    for _ in 0..2 {
+        let frames = Rc::new(Cell::new(0));
+        let checks = Rc::new(Cell::new(0));
+        let system = Win32::new().unwrap();
+        let handler = Burst { wake: system.waker(), remaining: 1024, frames: frames.clone(), checks: checks.clone() };
+        system.run(WindowOptions { title: String::new(), frame: WindowFrame::Custom, placement: None, dark: false, visible: false }, handler).unwrap();
+        eprintln!("frames_before_empty={} deadline_checks={}", frames.get(), checks.get());
+        assert!(frames.get() >= 15 && checks.get() >= 15);
+        assert!(HUB.get().is_none() && CREATING.get().is_none());
+        assert!(WINDOWS.with_borrow(|windows| windows.is_empty()));
+    }
 }
 
 #[test]
@@ -333,4 +337,58 @@ fn hub_burst_yields_after_one_batch_with_timer_and_frame_pending() {
         assert_eq!(seen.get() - before, 32);
     }
     assert_eq!((seen.get(),frames), (1056,33));
+}
+
+#[test]
+fn failed_creation_and_nested_destroy_release_node_once() {
+    with_test_window(1, |window| unsafe {
+        let hwnd = window.hwnd();
+        for nested in [false, true] {
+            let node = Rc::new(());
+            let weak = Rc::downgrade(&node);
+            attach(hwnd, Rc::into_raw(node).cast());
+            let callback = nested.then(|| retain::<()>(hwnd).unwrap());
+            detach::<()>(hwnd);
+            detach::<()>(hwnd);
+            assert!(retain::<()>(hwnd).is_none());
+            assert_eq!(weak.strong_count(), usize::from(nested));
+            drop(callback);
+            assert_eq!(weak.strong_count(), 0);
+            assert_eq!(GetWindowLongPtrW(hwnd, GWLP_USERDATA), 0);
+        }
+    });
+}
+
+#[test]
+fn clipboard_transfers_only_on_success() {
+    for success in [false, true] {
+        let memory = unsafe { Owned::new(GlobalAlloc(GMEM_MOVEABLE, 16).unwrap()) };
+        let raw = *memory;
+        assert_eq!(transfer_clipboard(memory, |handle| {
+            assert_eq!(handle.0, raw.0);
+            success
+        }), success);
+        if success {
+            let transferred = unsafe { Owned::new(raw) };
+            assert!(unsafe { GlobalSize(*transferred) } >= 16);
+        }
+    }
+}
+
+#[test]
+fn missing_ime_context_leaves_preedit_empty() {
+    use windows::Win32::UI::Input::Ime::ImmAssociateContext;
+    with_test_window(1, |window| unsafe {
+        let hwnd = window.hwnd();
+        let previous = ImmAssociateContext(hwnd, HIMC::default());
+        assert!(ImeContext::acquire(hwnd).is_none());
+        assert!(composition(hwnd).text.is_empty());
+        ImmAssociateContext(hwnd, previous);
+        if !previous.is_invalid() {
+            let context = ImeContext::acquire(hwnd).unwrap();
+            assert_eq!(context.1, previous);
+        }
+    });
+    let text = preedit_from_utf16(&[0xd83d, 0xde42, 65], 2);
+    assert_eq!(text.cursor, Some(4));
 }

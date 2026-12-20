@@ -247,7 +247,7 @@ fn persistent_failed_spawn_reply_reaps_unannounced_child() {
         let mut payload = Vec::new();
         put(&mut payload, "");
         put(&mut payload, option);
-        payload.extend(encode_request(&SpawnRequest::default()));
+        payload.extend(super::super::encode_request(&SpawnRequest::default()));
         write_frame(&mut input, SPAWN, &payload).unwrap();
     }
     let connection = Connection::new(Box::new(io::Cursor::new(input)), Box::new(RejectSecondSpawn(0)), || Ok(()));

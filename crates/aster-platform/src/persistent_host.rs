@@ -1,4 +1,4 @@
-use super::{FrameWriter, streaming_reader, decode_request, encode_request, put, read_frame, take, write_frame, Reader, Writer, DATA, ERROR, EXIT, HELLO, KILL, READY, RESIZE, SPAWN};
+use super::{FrameWriter, streaming_reader, decode_request, put, read_frame, take, write_frame, Reader, Writer, DATA, ERROR, EXIT, HELLO, KILL, READY, RESIZE, SPAWN};
 use crate::{PlatformError, Pty, SpawnRequest, Spawned};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
@@ -623,7 +623,7 @@ impl Client {
         let kind = if let Some(id) = profile.filter(|_| self.profiles) { put(&mut payload, id); PROFILE_SPAWN } else { SPAWN };
         put(&mut payload, title);
         put(&mut payload, options);
-        payload.extend(encode_request(req));
+        payload.extend(super::checked_request(req)?);
         write_frame(&mut *self.connection.writer, kind, &payload)?;
         let id = self.expect(READY)?;
         id.try_into().map(u64::from_le_bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad terminal session id"))

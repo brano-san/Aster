@@ -219,7 +219,7 @@ version = "0.18.2"
 dependencies = [
  "aster-core",
  "aster-gfx",
- "crc32fast",
+ "png",
 ]
 
 [[package]]
@@ -255,8 +255,8 @@ dependencies = [
  "aster-platform",
  "aster-proto",
  "cc",
- "crc32fast",
  "getrandom 0.4.4",
+ "png",
  "tracing",
  "windows 0.101.0",
  "windows-collections 0.101.0",

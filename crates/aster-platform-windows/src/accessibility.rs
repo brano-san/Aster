@@ -1,6 +1,5 @@
 #![allow(non_upper_case_globals)]
 
-mod abi;
 mod text;
 
 use aster_core::accessibility::{Action, Node, NodeId, Role, Tree, ROOT};
@@ -16,7 +15,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
-use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_I4, VT_UNKNOWN};
+use windows::Win32::System::Variant::{VARIANT, VT_I4, VT_R8, VT_UNKNOWN};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, PostMessageW, WM_APP};
 
@@ -267,12 +266,11 @@ impl State {
             state: Arc::clone(self),
             id,
         };
-        let simple: abi::Simple = if id == ROOT {
+        Ok(if id == ROOT {
             RootElement(handle).into()
         } else {
             Element(handle).into()
-        };
-        simple.cast()
+        })
     }
 
     fn action(&self, action: Action) -> Result<()> {
@@ -337,31 +335,51 @@ fn screen_rect(bounds: Rect, origin: POINT) -> UiaRect {
     }
 }
 
-fn safe_array<T>(
-    kind: VARENUM,
-    values: &[T],
-    as_element: impl Fn(&T) -> *const c_void,
-) -> Result<*mut SAFEARRAY> {
-    let count = u32::try_from(values.len()).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
-    let array = unsafe { SafeArrayCreateVector(kind, 0, count) };
-    if array.is_null() {
-        return Err(E_OUTOFMEMORY.into());
-    }
-    for (index, value) in values.iter().enumerate() {
-        if let Err(error) =
-            unsafe { SafeArrayPutElement(array, &(index as i32), as_element(value)) }
-        {
-            unsafe {
-                let _ = SafeArrayDestroy(array);
-            }
-            return Err(error);
-        }
-    }
-    Ok(array)
+#[derive(Clone, Copy)]
+enum Elements<'a> {
+    Ids(&'a [i32]),
+    Rects(&'a [f64]),
+    Providers(&'a [IRawElementProviderSimple]),
+    Ranges(&'a [ITextRangeProvider]),
 }
 
-fn unknown_array<T: Interface>(values: &[T]) -> Result<*mut SAFEARRAY> {
-    safe_array(VT_UNKNOWN, values, |value| value.as_raw())
+impl Elements<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Ids(values) => values.len(),
+            Self::Rects(values) => values.len(),
+            Self::Providers(values) => values.len(),
+            Self::Ranges(values) => values.len(),
+        }
+    }
+
+    fn array(self) -> Result<*mut SAFEARRAY> {
+        let count = i32::try_from(self.len()).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
+        self.fill(count as u32)
+    }
+
+    fn fill(self, count: u32) -> Result<*mut SAFEARRAY> {
+        let kind = match self {
+            Self::Ids(_) => VT_I4,
+            Self::Rects(_) => VT_R8,
+            Self::Providers(_) | Self::Ranges(_) => VT_UNKNOWN,
+        };
+        let array = unsafe { SafeArrayCreateVector(kind, 0, count) };
+        if array.is_null() { return Err(E_OUTOFMEMORY.into()); }
+        for index in 0..self.len() {
+            let value: *const c_void = match self {
+                Self::Ids(values) => std::ptr::from_ref(&values[index]).cast(),
+                Self::Rects(values) => std::ptr::from_ref(&values[index]).cast(),
+                Self::Providers(values) => values[index].as_raw(),
+                Self::Ranges(values) => values[index].as_raw(),
+            };
+            if let Err(error) = unsafe { SafeArrayPutElement(array, &(index as i32), value) } {
+                unsafe { let _ = SafeArrayDestroy(array); }
+                return Err(error);
+            }
+        }
+        Ok(array)
+    }
 }
 
 fn control_type(role: Role) -> UIA_CONTROLTYPE_ID {
@@ -500,15 +518,7 @@ impl ElementHandle {
         if self.id == ROOT {
             return Ok(null_mut());
         }
-        safe_array(
-            VT_I4,
-            &[
-                UiaAppendRuntimeId as i32,
-                self.id as i32,
-                (self.id >> 32) as i32,
-            ],
-            |value| (value as *const i32).cast(),
-        )
+        Elements::Ids(&[UiaAppendRuntimeId as i32, self.id as i32, (self.id >> 32) as i32]).array()
     }
 
     fn bounds(&self) -> Result<UiaRect> {
@@ -521,10 +531,10 @@ impl ElementHandle {
     }
 }
 
-#[implement(abi::Simple, abi::Fragment)]
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment)]
 struct Element(ElementHandle);
 
-#[implement(abi::Simple, abi::Fragment, abi::FragmentRoot)]
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot)]
 struct RootElement(ElementHandle);
 
 macro_rules! implement_element {
@@ -612,7 +622,7 @@ impl ISelectionProvider_Impl for Selection_Impl {
             .filter(|node| node.parent == Some(self.0.id) && node.selected)
             .map(|node| self.0.state.element(node.id))
             .collect::<Result<Vec<_>>>()?;
-        unknown_array(&selected)
+        Elements::Providers(&selected).array()
     }
 
     fn CanSelectMultiple(&self) -> Result<BOOL> {

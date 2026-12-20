@@ -289,7 +289,7 @@ pub fn run(action: Action, executable: &Path, version: &str, close_sessions: imp
         }
         if installing {
             let shortcuts = if paths.exe.is_file() {
-                let (start_menu, desktop) = crate::shortcut::installed_shortcuts(&paths.exe);
+                let (start_menu, desktop) = crate::shortcut::installed_shortcuts(&paths.exe).map_err(io_platform)?;
                 Shortcuts { start_menu, desktop }
             } else {
                 Shortcuts { start_menu: true, desktop: false }

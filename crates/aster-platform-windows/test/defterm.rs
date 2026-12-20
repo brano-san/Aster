@@ -14,7 +14,8 @@ fn the_handoff_proxy_registers_in_the_current_process() {
 
 #[test]
 fn the_broker_transfers_streams_to_an_authenticated_pipe_peer() {
-    let (signal_read, signal_write) = local_pipe().unwrap();
+    let (mut signal, signal_write) = io::pipe().unwrap();
+    let signal_write = OwnedHandle::from(signal_write);
     let current = unsafe { GetCurrentProcess() };
     let real_process = duplicate_from(current, current.0 as usize).unwrap();
     let (mut attached, mut input, mut output) = attached_peer(&signal_write, raw(&real_process));
@@ -29,7 +30,6 @@ fn the_broker_transfers_streams_to_an_authenticated_pipe_peer() {
     attached.reader.read_exact(&mut read).unwrap();
     assert_eq!(&read, b"out");
     attached.pty.force_resize(80, 24);
-    let mut signal = File::from(signal_read);
     let mut packet = [0; 12];
     signal.read_exact(&mut packet).unwrap();
     assert_eq!(packet, [8, 0, 79, 0, 24, 0, 8, 0, 80, 0, 24, 0]);
@@ -56,7 +56,8 @@ fn a_delegated_console_keeps_its_streams_after_the_initial_client_exits() {
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .creation_flags(DETACHED_PROCESS.0).spawn().unwrap();
     assert_eq!(client.wait().unwrap().code(), Some(23));
-    let (signal_read, signal_write) = local_pipe().unwrap();
+    let (mut signal, signal_write) = io::pipe().unwrap();
+    let signal_write = OwnedHandle::from(signal_write);
     let (attached, _input, mut output) = attached_peer(&signal_write, HANDLE(client.as_raw_handle()));
     drop(signal_write);
     let Spawned { pty, mut reader, wait, .. } = attached;
@@ -70,7 +71,6 @@ fn a_delegated_console_keeps_its_streams_after_the_initial_client_exits() {
     started.recv_timeout(TRANSFER_TIMEOUT).unwrap();
     assert_eq!(done.recv_timeout(Duration::from_millis(200)), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
     pty.resize(90, 32);
-    let mut signal = File::from(signal_read);
     let mut packet = [0; 6];
     signal.read_exact(&mut packet).unwrap();
     assert_eq!(packet, [8, 0, 90, 0, 32, 0]);

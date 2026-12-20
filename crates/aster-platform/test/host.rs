@@ -494,3 +494,23 @@ fn queued_small_output_coalesces() {
     eprintln!("queued_from=host messages=64 bytes={} deliveries={reads}", data.len());
     assert_eq!(reads, 1);
 }
+
+#[cfg(windows)]
+#[test]
+fn unrepresentable_cwd_is_rejected_before_both_spawn_frames() {
+    use std::os::windows::ffi::OsStringExt;
+    let mut req = request();
+    req.cwd = Some(std::ffi::OsString::from_wide(&[0xd813]).into());
+    let (mut sent, output) = io::pipe().unwrap();
+    assert!(client(Box::new(io::empty()), Box::new(output), "token", &req).is_err());
+    assert!(read_frame(&mut sent).unwrap().is_none());
+    let mut reply = Vec::new();
+    write_frame(&mut reply, READY, &[]).unwrap();
+    let (mut sent, output) = io::pipe().unwrap();
+    let connection = persistent::Connection::new(Box::new(io::Cursor::new(reply)), Box::new(output), || Ok(()));
+    let mut client = persistent::Client::connect(connection, "token").unwrap();
+    assert_eq!(client.spawn(&req, "", "").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    drop(client);
+    assert_eq!(read_frame(&mut sent).unwrap().unwrap().0, HELLO);
+    assert!(read_frame(&mut sent).unwrap().is_none());
+}

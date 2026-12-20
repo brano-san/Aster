@@ -8,10 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, Owned, PCWSTR};
 use windows::Win32::Foundation::{ERROR_CANCELLED, HINSTANCE, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, GetObjectW, HFONT, HGDIOBJ, LOGFONTW};
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, GetObjectW, HFONT, HGDIOBJ, LOGFONTW};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     CheckDlgButton, InitCommonControlsEx, IsDlgButtonChecked, BST_CHECKED, BST_UNCHECKED, EM_LIMITTEXT,
@@ -21,7 +20,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, 
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM,
-    FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -55,13 +54,14 @@ type CloseSessions = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 struct Wizard {
     installing: bool,
     existing: bool,
+    shortcuts: (bool, bool),
     paths: InstallPaths,
     source: PathBuf,
     version: String,
     close_sessions: CloseSessions,
     page: Page,
-    heading_font: HFONT,
-    logo: HICON,
+    heading_font: Owned<HFONT>,
+    logo: Owned<HICON>,
 }
 
 pub(super) fn run(
@@ -85,13 +85,14 @@ pub(super) fn run(
     let state = Wizard {
         installing,
         existing,
+        shortcuts: if existing && installing { crate::shortcut::installed_shortcuts(&paths.exe).map_err(super::io_platform)? } else { (true, false) },
         paths,
         source: source.to_owned(),
         version: version.to_owned(),
         close_sessions: Arc::new(close_sessions),
         page: if installing { Page::Welcome } else { Page::Options },
-        heading_font: HFONT::default(),
-        logo: HICON::default(),
+        heading_font: Owned::default(),
+        logo: Owned::default(),
     };
     DIALOG.with(|slot| {
         if slot.borrow().is_some() { return Err(io::ErrorKind::AlreadyExists.into()); }
@@ -106,7 +107,7 @@ pub(super) fn run(
 impl Wizard {
     fn init(&mut self, window: HWND) {
         let title = if self.installing { Text::Setup } else { Text::Uninstall };
-        let (start, desktop) = if self.existing { crate::shortcut::installed_shortcuts(&self.paths.exe) } else { (true, false) };
+        let (start, desktop) = self.shortcuts;
         unsafe {
             let _ = SetWindowTextW(window, &HSTRING::from(title.text()));
             if let Ok(module) = GetModuleHandleW(None) {
@@ -116,7 +117,7 @@ impl Wizard {
                 }
                 let size = (40 * GetDpiForWindow(window).max(96) / 96) as i32;
                 if let Ok(icon) = LoadImageW(module, crate::APP_ICON, IMAGE_ICON, size, size, IMAGE_FLAGS(0)) {
-                    self.logo = HICON(icon.0);
+                    self.logo = Owned::new(HICON(icon.0));
                     send(window, LOGO, STM_SETICON, icon.0 as usize, 0);
                 }
             }
@@ -125,7 +126,7 @@ impl Wizard {
             if GetObjectW(HGDIOBJ(base.0 as _), size_of::<LOGFONTW>() as i32, Some((&mut font as *mut LOGFONTW).cast())) != 0 {
                 font.lfHeight = font.lfHeight * 5 / 3;
                 font.lfWeight = 600;
-                self.heading_font = CreateFontIndirectW(&font);
+                self.heading_font = Owned::new(CreateFontIndirectW(&font));
                 send(window, HEADING, WM_SETFONT, self.heading_font.0 as usize, 1);
             }
         }
@@ -315,17 +316,6 @@ fn dispatch(state: &mut Wizard, window: HWND, message: u32, wparam: WPARAM) -> i
     1
 }
 
-impl Drop for Wizard {
-    fn drop(&mut self) {
-        if !self.heading_font.is_invalid() {
-            unsafe { let _ = DeleteObject(HGDIOBJ(self.heading_font.0)); }
-        }
-        if !self.logo.is_invalid() {
-            unsafe { let _ = DestroyIcon(self.logo); }
-        }
-    }
-}
-
 fn text(window: HWND, id: i32, value: impl AsRef<std::ffi::OsStr>) {
     unsafe { let _ = SetDlgItemTextW(window, id, &HSTRING::from(value.as_ref())); }
 }
@@ -363,9 +353,9 @@ fn send(window: HWND, id: i32, message: u32, wparam: usize, lparam: isize) {
 }
 
 fn browse(window: HWND, current: &Path) -> windows::core::Result<Option<PathBuf>> {
-    let _apartment = crate::shell_link::Apartment::enter()?;
+    let _apartment = windows_core::init_sta()?;
     unsafe {
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let dialog: IFileOpenDialog = windows_core::create_instance(&FileOpenDialog)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)?;
         dialog.SetTitle(&HSTRING::from(Text::Folder.text()))?;
         if let Some(parent) = current.ancestors().find(|path| path.is_dir()) {
@@ -378,9 +368,6 @@ fn browse(window: HWND, current: &Path) -> windows::core::Result<Option<PathBuf>
             Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
             Err(error) => return Err(error),
         }
-        let value = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let folder = OsString::from_wide(value.as_wide());
-        CoTaskMemFree(Some(value.0.cast()));
-        Ok(Some(PathBuf::from(folder)))
+        crate::shell_path::folder_path(&dialog.GetResult()?).map(Some)
     }
 }

@@ -275,3 +275,59 @@ fn dense_word_snapshot_keeps_one_compact_boundary_per_segment() {
     eprintln!("MEASURE dense word bytes={bytes}");
     assert!(bytes <= 4_800_004);
 }
+
+#[test]
+fn nullable_outputs_are_cleared_on_absence_and_error() {
+    crate::window::with_test_window(1, |window| unsafe {
+        let (state, provider) = editable_pattern();
+        state.lock().hwnd = Some(window.hwnd().0 as isize);
+        let root: IRawElementProviderFragmentRoot = state.element(ROOT).unwrap().cast().unwrap();
+        let child = state.element(2).unwrap();
+        let fragment: IRawElementProviderFragment = child.cast().unwrap();
+        let range = provider.DocumentRange().unwrap();
+        assert_eq!(range.CompareEndpoints(TextPatternRangeEndpoint_Start, &range, TextPatternRangeEndpoint_Start).unwrap(), 0);
+        for expected in [S_OK, unavailable().code()] {
+            if expected != S_OK { state.close(); }
+            let check = |call: &dyn Fn(*mut *mut c_void) -> HRESULT| {
+                let mut out = std::ptr::dangling_mut();
+                assert_eq!(call(&mut out), expected);
+                assert!(out.is_null());
+            };
+            check(&|out| (child.vtable().GetPatternProvider)(child.as_raw(), UIA_InvokePatternId, out));
+            check(&|out| (child.vtable().HostRawElementProvider)(child.as_raw(), out));
+            check(&|out| (fragment.vtable().Navigate)(fragment.as_raw(), NavigateDirection_FirstChild, out));
+            check(&|out| (root.vtable().ElementProviderFromPoint)(root.as_raw(), -1e10, -1e10, out));
+            check(&|out| (root.vtable().GetFocus)(root.as_raw(), out));
+            check(&|out| (range.vtable().FindAttribute)(range.as_raw(), UIA_FontNameAttributeId, VARIANT::default(), BOOL(0), out));
+            check(&|out| (range.vtable().FindText)(range.as_raw(), null_mut(), BOOL(0), BOOL(0), out));
+        }
+    });
+}
+
+#[test]
+fn arrays_preserve_types_values_and_release_partial_providers() {
+    use windows::Win32::System::Ole::{SafeArrayGetUBound, SafeArrayGetVartype};
+    unsafe {
+        let ids = Elements::Ids(&[11, -9]).array().unwrap();
+        assert_eq!(SafeArrayGetVartype(ids).unwrap(), VT_I4);
+        let mut id = 0i32;
+        SafeArrayGetElement(ids, &1, std::ptr::from_mut(&mut id).cast()).unwrap();
+        assert_eq!(id, -9);
+        SafeArrayDestroy(ids).unwrap();
+        let rects = Elements::Rects(&[0.75]).array().unwrap();
+        assert_eq!(SafeArrayGetVartype(rects).unwrap(), VT_R8);
+        let mut x = 0f64;
+        SafeArrayGetElement(rects, &0, std::ptr::from_mut(&mut x).cast()).unwrap();
+        assert_eq!(x, 0.75);
+        SafeArrayDestroy(rects).unwrap();
+        let empty = Elements::Ranges(&[]).array().unwrap();
+        assert_eq!(SafeArrayGetVartype(empty).unwrap(), VT_UNKNOWN);
+        assert_eq!(SafeArrayGetUBound(empty, 1).unwrap(), -1);
+        SafeArrayDestroy(empty).unwrap();
+    }
+    let state = State::new(HWND(1 as _));
+    let providers = [state.element(ROOT).unwrap(), state.element(ROOT).unwrap()];
+    assert!(Elements::Providers(&providers).fill(1).is_err());
+    drop(providers);
+    assert_eq!(Arc::strong_count(&state), 1);
+}

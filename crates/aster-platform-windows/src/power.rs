@@ -1,12 +1,12 @@
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
 
-pub struct Guard(bool);
+pub struct Guard(bool, std::marker::PhantomData<std::rc::Rc<()>>);
 
 impl Guard {
     pub fn acquire() -> Self {
         let active = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) }.0 != 0;
         if !active { tracing::warn!("could not prevent idle sleep"); }
-        Self(active)
+        Self(active, std::marker::PhantomData)
     }
 }
 

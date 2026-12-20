@@ -2,6 +2,7 @@ pub mod accept;
 pub mod atomic_file;
 pub mod capture;
 pub mod child_pipe;
+pub mod config_lock;
 pub mod chunk_reader;
 pub mod host;
 pub mod window_wake;

@@ -1,7 +1,7 @@
 use aster_core::environment::{merge_registry, RegistryValue, Variables};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
-use windows::Win32::System::Registry::{RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ};
+use windows::Win32::System::Registry::{RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ};
 
 fn values(key: HKEY) -> windows::core::Result<Vec<RegistryValue>> {
     let mut entries = Vec::new();
@@ -48,9 +48,8 @@ fn read(root: HKEY, path: &str) -> windows::core::Result<Vec<RegistryValue>> {
         return Ok(Vec::new());
     }
     status.ok()?;
-    let result = values(key);
-    unsafe { let _ = RegCloseKey(key); }
-    result
+    let key = unsafe { windows_core::Owned::new(key) };
+    values(*key)
 }
 
 pub fn refresh(process: Variables) -> Variables {

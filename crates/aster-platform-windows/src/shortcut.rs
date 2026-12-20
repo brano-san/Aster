@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use aster_platform::PlatformError;
 use windows::core::{HSTRING, Interface};
 use windows::Win32::System::Com::{IPersistFile, STGM_READ};
-use windows::Win32::UI::Shell::{FOLDERID_Desktop, IShellLinkW, KF_FLAG_DEFAULT, SHChangeNotify, SHGetKnownFolderPath, SHCNE_CREATE, SHCNE_DELETE, SHCNE_ID, SHCNE_UPDATEITEM, SHCNF_PATHW, SLGP_RAWPATH, PropertiesSystem::IPropertyStore};
-use crate::shell_link::{self, Apartment};
+use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, SHChangeNotify, SHCNE_CREATE, SHCNE_DELETE, SHCNE_ID, SHCNE_UPDATEITEM, SHCNF_PATHW, SLGP_RAWPATH, PropertiesSystem::IPropertyStore};
+use crate::{shell_link, shell_path::known_folder};
 
 fn io_error(error: io::Error) -> PlatformError {
     PlatformError::new(error.raw_os_error().unwrap_or_default().into(), error.to_string())
@@ -46,17 +46,22 @@ fn save(path: &Path, exe: &Path) -> windows::core::Result<()> {
 }
 
 fn update(path: &Path, exe: &Path, change: Option<bool>) -> Result<bool, PlatformError> {
+    let exists = path.try_exists().map_err(io_error)?;
+    if exists && !points_to(path, exe) {
+        if change == Some(true) {
+            return Err(io_error(io::Error::new(io::ErrorKind::AlreadyExists, path.display().to_string())));
+        }
+        return Ok(false);
+    }
+    if change.is_none() { return Ok(exists); }
     if change == Some(false) {
+        if !exists { return Ok(false); }
         match std::fs::remove_file(path) {
             Ok(()) => notify(path, SHCNE_DELETE),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(io_error(error)),
         }
         return Ok(false);
-    }
-    let exists = path.try_exists().map_err(io_error)?;
-    if change.is_none() && (!exists || load(path).and_then(|link| target(&link)).is_ok_and(|target| same_path(&target, exe))) {
-        return Ok(exists);
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io_error)?;
@@ -72,57 +77,59 @@ pub fn apply(change: Option<bool>) -> Result<bool, PlatformError> {
 }
 
 pub(crate) fn apply_for(change: Option<bool>, exe: &Path) -> Result<bool, PlatformError> {
-    let path = start_menu_path()?;
-    let _com = Apartment::enter().map_err(crate::err)?;
-    update(&path, exe, change)
+    let _com = windows_core::init_sta().map_err(crate::err)?;
+    update_menu(&start_menu_path()?, legacy_path().as_deref(), exe, change)
 }
 
 fn start_menu_path() -> Result<PathBuf, PlatformError> {
-    let appdata = std::env::var_os("APPDATA").ok_or_else(|| PlatformError::new(0, "APPDATA unavailable"))?;
-    Ok(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Aster.lnk"))
+    Ok(known_folder(&FOLDERID_Programs).map_err(crate::err)?.join("Aster.lnk"))
 }
 
 fn desktop_path() -> Result<PathBuf, PlatformError> {
-    unsafe {
-        let value = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).map_err(crate::err)?;
-        let folder = OsString::from_wide(value.as_wide());
-        windows::Win32::System::Com::CoTaskMemFree(Some(value.0.cast()));
-        Ok(PathBuf::from(folder).join("Aster.lnk"))
-    }
+    Ok(known_folder(&FOLDERID_Desktop).map_err(crate::err)?.join("Aster.lnk"))
 }
 
-pub(crate) fn installed_shortcuts(exe: &Path) -> (bool, bool) {
-    let Ok(_com) = Apartment::enter() else { return (false, false) };
-    let matches = |path: PathBuf| points_to(&path, exe);
-    (start_menu_path().is_ok_and(matches), desktop_path().is_ok_and(matches))
+fn legacy_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(PathBuf::from).filter(|path| path.is_absolute())
+        .map(|path| path.join(r"Microsoft\Windows\Start Menu\Programs\Aster.lnk"))
+}
+
+fn update_menu(path: &Path, legacy: Option<&Path>, exe: &Path, change: Option<bool>) -> Result<bool, PlatformError> {
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_COPY_ALLOWED};
+    if !path.try_exists().map_err(io_error)? {
+        if let Some(old) = legacy.filter(|old| *old != path && points_to(old, exe)) {
+            if change == Some(false) { return update(old, exe, change); }
+            if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(io_error)?; }
+            unsafe { MoveFileExW(&HSTRING::from(old), &HSTRING::from(path), MOVEFILE_COPY_ALLOWED) }.map_err(crate::err)?;
+            notify(old, SHCNE_DELETE);
+            notify(path, SHCNE_CREATE);
+        }
+    }
+    update(path, exe, change)
+}
+
+pub(crate) fn installed_shortcuts(exe: &Path) -> Result<(bool, bool), PlatformError> {
+    let _com = windows_core::init_sta().map_err(crate::err)?;
+    let menu = start_menu_path()?;
+    let start = if menu.try_exists().map_err(io_error)? {
+        points_to(&menu, exe)
+    } else {
+        legacy_path().is_some_and(|old| old != menu && points_to(&old, exe))
+    };
+    Ok((start, update(&desktop_path()?, exe, None)?))
 }
 
 pub(crate) fn apply_desktop_for(change: bool, exe: &Path) -> Result<(), PlatformError> {
-    apply_owned_shortcut(desktop_path(), change, exe)
+    let _com = windows_core::init_sta().map_err(crate::err)?;
+    update(&desktop_path()?, exe, Some(change)).map(|_| ())
 }
 
 pub(crate) fn apply_start_menu_for(change: bool, exe: &Path) -> Result<(), PlatformError> {
-    apply_owned_shortcut(start_menu_path(), change, exe)
+    apply_for(Some(change), exe).map(|_| ())
 }
 
 fn points_to(path: &Path, exe: &Path) -> bool {
     load(path).and_then(|link| target(&link)).is_ok_and(|target| same_path(&target, exe))
-}
-
-fn apply_owned_shortcut(path: Result<PathBuf, PlatformError>, change: bool, exe: &Path) -> Result<(), PlatformError> {
-    let path = match path {
-        Ok(path) => path,
-        Err(_) if !change => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let _com = Apartment::enter().map_err(crate::err)?;
-    if path.try_exists().map_err(io_error)? && !points_to(&path, exe) {
-        if change {
-            return Err(io_error(io::Error::new(io::ErrorKind::AlreadyExists, path.display().to_string())));
-        }
-        return Ok(());
-    }
-    update(&path, exe, Some(change)).map(|_| ())
 }
 
 #[cfg(test)]

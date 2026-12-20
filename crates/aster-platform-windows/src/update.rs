@@ -1,11 +1,11 @@
 use crate::err;
-use aster_platform::PlatformError;
+use aster_platform::{http::Download, PlatformError};
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_CANCELLED, WIN32_ERROR};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
 use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
@@ -52,6 +52,10 @@ fn query_number(request: &Handle, info: u32) -> Option<u64> {
     String::from_utf16_lossy(&text[..len as usize / 2]).trim().parse().ok()
 }
 
+fn status_code(value: Option<u64>) -> Option<u16> {
+    value.and_then(|code| u16::try_from(code).ok())
+}
+
 fn check_deadline(elapsed: Duration) -> Result<(), PlatformError> {
     if elapsed > Duration::from_secs(600) { return Err(PlatformError::new(-1, "download timed out")); }
     Ok(())
@@ -70,25 +74,29 @@ unsafe extern "system" fn download_status(_: *mut c_void, context: usize, event:
         unsafe { drop(Box::from_raw(pointer)); }
         return;
     }
-    let value = if event == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR && !info.is_null() {
-        unsafe { (*info.cast::<WINHTTP_ASYNC_RESULT>()).dwError }
+    let value = if event == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR {
+        if info.is_null() || (len as usize) < size_of::<WINHTTP_ASYNC_RESULT>() {
+            windows::Win32::Foundation::ERROR_INVALID_DATA.0
+        } else {
+            unsafe { info.cast::<WINHTTP_ASYNC_RESULT>().read_unaligned().dwError }
+        }
     } else { len };
     let _ = unsafe { &*pointer }.events.send((event, value));
 }
 
-struct Pending {
+struct AsyncRequest {
+    request: Handle,
+    readable: bool,
+    payload_len: u32,
     events: std::sync::mpsc::Receiver<(u32, u32)>,
     buffer: *mut u8,
     payload: *const u8,
     context: usize,
 }
 
-impl Pending {
-    fn start(request: &Handle) -> Result<Self, PlatformError> {
-        Self::with_body(request, Vec::new())
-    }
-
-    fn with_body(request: &Handle, body: Vec<u8>) -> Result<Self, PlatformError> {
+impl AsyncRequest {
+    fn new(request: Handle, body: Vec<u8>) -> Result<Self, PlatformError> {
+        let payload_len = u32::try_from(body.len()).map_err(|_| PlatformError::new(-1, "request body too large"))?;
         let payload = body.as_ptr();
         let (events, rx) = std::sync::mpsc::channel();
         let mut storage = vec![0; CHUNK];
@@ -103,11 +111,33 @@ impl Pending {
             unsafe { drop(Box::from_raw(pointer)); }
             return Err(context("request context")(error));
         }
-        let context = value;
-        Ok(Self { events: rx, buffer, payload, context })
+        Ok(Self { request, readable: false, events: rx, buffer, payload, payload_len, context: value })
     }
 
-    fn wait(&self, expected: u32, transfer: &mut aster_platform::http::Download<'_>, started: std::time::Instant) -> Result<u32, PlatformError> {
+    fn send_headers(mut self, host: &str, fields: Option<&[u16]>, transfer: &mut Download<'_>, started: Instant) -> Result<Self, PlatformError> {
+        let payload = (self.payload_len != 0).then_some(self.payload.cast());
+        unsafe { WinHttpSendRequest(self.request.0, fields, payload, self.payload_len, self.payload_len, self.context) }.map_err(context(host))?;
+        self.wait(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, transfer, started)?;
+        unsafe { WinHttpReceiveResponse(self.request.0, std::ptr::null_mut()) }.map_err(context(host))?;
+        self.wait(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, transfer, started)?;
+        self.readable = true;
+        Ok(self)
+    }
+
+    fn read_chunk(&mut self, host: &str, transfer: &mut Download<'_>, started: Instant) -> Result<&[u8], PlatformError> {
+        if !std::mem::take(&mut self.readable) { return Err(PlatformError::new(-1, "request no longer readable")); }
+        unsafe { WinHttpReadData(self.request.0, self.buffer.cast(), CHUNK as u32, std::ptr::null_mut()) }.map_err(context(host))?;
+        self.complete_read(transfer, started)
+    }
+
+    fn complete_read(&mut self, transfer: &mut Download<'_>, started: Instant) -> Result<&[u8], PlatformError> {
+        let read = self.wait(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, transfer, started)? as usize;
+        if read > CHUNK { return Err(PlatformError::new(-1, "invalid response length")); }
+        self.readable = read != 0;
+        Ok(unsafe { std::slice::from_raw_parts(self.buffer, read) })
+    }
+
+    fn wait(&self, expected: u32, transfer: &mut Download<'_>, started: Instant) -> Result<u32, PlatformError> {
         let (event, value) = transfer.wait(&self.events, || check_deadline(started.elapsed()))?;
         if event == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR {
             return Err(PlatformError::new(i64::from(value), format!("HTTP request failed ({value})")));
@@ -126,21 +156,15 @@ pub(crate) fn download(url: &str, out: &mut dyn Write, progress: &mut dyn FnMut(
     unsafe { WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS) }.map_err(context("WinHttpSetTimeouts"))?;
     let connection = Handle::new(unsafe { WinHttpConnect(session.0, &HSTRING::from(host), endpoint.port, 0) }, host)?;
     let request = Handle::new(unsafe { WinHttpOpenRequest(connection.0, &HSTRING::from("GET"), &HSTRING::from(endpoint.resource.as_str()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) }, url)?;
-    let pending = Pending::start(&request)?;
-    let mut download = aster_platform::http::Download::begin(out, progress, None)?;
-    unsafe { WinHttpSendRequest(request.0, None, None, 0, 0, pending.context) }.map_err(context(host))?;
-    pending.wait(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, &mut download, started)?;
-    unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }.map_err(context(host))?;
-    pending.wait(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, &mut download, started)?;
-    aster_platform::http::check_response(query_number(&request, WINHTTP_QUERY_STATUS_CODE).and_then(|code| u16::try_from(code).ok()))?;
-    let total = query_number(&request, WINHTTP_QUERY_CONTENT_LENGTH);
+    let mut download = Download::begin(out, progress, None)?;
+    let mut request = AsyncRequest::new(request, Vec::new())?.send_headers(host, None, &mut download, started)?;
+    aster_platform::http::check_response(status_code(query_number(&request.request, WINHTTP_QUERY_STATUS_CODE)))?;
+    let total = query_number(&request.request, WINHTTP_QUERY_CONTENT_LENGTH);
     download.checkpoint(total)?;
     loop {
-        unsafe { WinHttpReadData(request.0, pending.buffer.cast(), CHUNK as u32, std::ptr::null_mut()) }.map_err(context(host))?;
-        let read = pending.wait(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, &mut download, started)? as usize;
-        if read == 0 { return download.finish(total); }
-        if read > CHUNK { return Err(PlatformError::new(-1, "invalid response length")); }
-        download.chunk(unsafe { std::slice::from_raw_parts(pending.buffer, read) }, total)?;
+        let chunk = request.read_chunk(host, &mut download, started)?;
+        if chunk.is_empty() { return download.finish(total); }
+        download.chunk(chunk, total)?;
     }
 }
 
@@ -157,29 +181,24 @@ pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)]
     let mut fields = String::new();
     for (name, value) in headers { fields.push_str(&format!("{name}: {value}\r\n")); }
     let fields = fields.encode_utf16().collect::<Vec<_>>();
-    let pending = Pending::with_body(&req, body.to_owned())?;
     let started = std::time::Instant::now();
     let mut sink = std::io::sink();
     let mut progress = |_, _| active();
-    let mut control = aster_platform::http::Download::begin(&mut sink, &mut progress, None)?;
-    unsafe { WinHttpSendRequest(req.0, Some(&fields), (!body.is_empty()).then_some(pending.payload.cast()), body.len() as u32, body.len() as u32, pending.context) }.map_err(context(ep.host))?;
-    pending.wait(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, &mut control, started)?;
-    unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }.map_err(context(ep.host))?;
-    pending.wait(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, &mut control, started)?;
-    let status = query_number(&req, WINHTTP_QUERY_STATUS_CODE).ok_or_else(|| PlatformError::new(-1, "Missing HTTP status"))? as u16;
+    let mut control = Download::begin(&mut sink, &mut progress, None)?;
+    let mut request = AsyncRequest::new(req, body.to_owned())?.send_headers(ep.host, Some(&fields), &mut control, started)?;
+    let status = status_code(query_number(&request.request, WINHTTP_QUERY_STATUS_CODE)).ok_or_else(|| PlatformError::new(-1, "Missing HTTP status"))?;
     let mut raw = vec![0u16; 32768];
     let mut size = (raw.len() * 2) as u32;
-    unsafe { WinHttpQueryHeaders(req.0, WINHTTP_QUERY_RAW_HEADERS_CRLF, PCWSTR::null(), Some(raw.as_mut_ptr().cast()), &mut size, std::ptr::null_mut()) }.map_err(context(ep.host))?;
+    unsafe { WinHttpQueryHeaders(request.request.0, WINHTTP_QUERY_RAW_HEADERS_CRLF, PCWSTR::null(), Some(raw.as_mut_ptr().cast()), &mut size, std::ptr::null_mut()) }.map_err(context(ep.host))?;
     let raw = String::from_utf16_lossy(&raw[..size as usize / 2]);
     let received = raw.lines().skip(1).filter_map(|line| line.split_once(':')).map(|(k,v)| (k.trim().into(), v.trim().into())).collect();
     let mut data = Vec::new();
     loop {
         control.checkpoint(None)?;
-        unsafe { WinHttpReadData(req.0, pending.buffer.cast(), CHUNK as u32, std::ptr::null_mut()) }.map_err(context(ep.host))?;
-        let read = pending.wait(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, &mut control, started)? as usize;
-        if read == 0 { break; }
-        if read > CHUNK || data.len() + read > MAX_RESPONSE { return Err(PlatformError::new(-1, "HTTPS response too large")); }
-        data.extend_from_slice(unsafe { std::slice::from_raw_parts(pending.buffer, read) });
+        let chunk = request.read_chunk(ep.host, &mut control, started)?;
+        if chunk.is_empty() { break; }
+        if data.len() + chunk.len() > MAX_RESPONSE { return Err(PlatformError::new(-1, "HTTPS response too large")); }
+        data.extend_from_slice(chunk);
     }
     Ok((status, received, data))
 }
@@ -187,8 +206,8 @@ pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)]
 pub(crate) fn wait_exit(pid: u32, limit: Duration) {
     let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return };
     unsafe {
-        WaitForSingleObject(process, limit.as_millis().min(u32::MAX as u128) as u32);
-        let _ = CloseHandle(process);
+        let process = windows_core::Owned::new(process);
+        WaitForSingleObject(*process, limit.as_millis().min(u32::MAX as u128) as u32);
     }
 }
 

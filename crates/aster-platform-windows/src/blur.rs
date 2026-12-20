@@ -29,7 +29,7 @@ const BLUR_AMOUNT: &str = "Blur.BlurAmount";
 const SOURCE: &str = "background";
 const MAX_STANDARD_DEVIATION: f32 = 40.0;
 
-struct RuntimeApartment;
+struct RuntimeApartment(std::marker::PhantomData<std::rc::Rc<()>>);
 
 impl Drop for RuntimeApartment {
     fn drop(&mut self) {
@@ -69,7 +69,7 @@ pub(crate) struct BlurHost {
 impl BlurHost {
     pub(crate) fn new() -> Result<Self> {
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
-        let apartment = RuntimeApartment;
+        let apartment = RuntimeApartment(std::marker::PhantomData);
         let dispatcher = if DispatcherQueue::GetForCurrentThread().is_ok() {
             None
         } else {

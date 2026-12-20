@@ -4,7 +4,6 @@ use std::ops::Range;
 use windows::core::{Ref, BSTR};
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Globalization::{FindStringOrdinal, FIND_FROMEND, FIND_FROMSTART};
-use windows::Win32::System::Variant::VT_R8;
 
 #[implement(ITextProvider2)]
 pub(super) struct Provider(pub(super) ElementHandle);
@@ -29,20 +28,20 @@ impl ITextProvider_Impl for Provider_Impl {
             .or_else(|| text.caret.map(|caret| (caret, caret)));
         let ranges =
             selected.map(|(start, end)| TextRange::create(self.0.clone(), document, start..end));
-        unknown_array(ranges.as_slice())
+        Elements::Ranges(ranges.as_slice()).array()
     }
 
     fn GetVisibleRanges(&self) -> Result<*mut SAFEARRAY> {
         if self.0.bounds()?.height <= 0.0 {
-            return unknown_array::<ITextRangeProvider>(&[]);
+            return Elements::Ranges(&[]).array();
         }
         let doc = self.document()?;
         let text = doc.text();
-        if text.lines.is_empty() { return unknown_array(&[self.DocumentRange()?]); }
+        if text.lines.is_empty() { return Elements::Ranges(&[self.DocumentRange()?]).array(); }
         let mut visible = text.lines.iter().filter(|line| line.bounds.h > 0.0 && line.bounds.w > 0.0);
-        let Some(first) = visible.next() else { return unknown_array::<ITextRangeProvider>(&[]); };
+        let Some(first) = visible.next() else { return Elements::Ranges(&[]).array(); };
         let span = first.start..visible.next_back().map_or(first.end, |line| line.end);
-        unknown_array(&[TextRange::create(self.0.clone(), doc, span)])
+        Elements::Ranges(&[TextRange::create(self.0.clone(), doc, span)]).array()
     }
 
     fn RangeFromChild(&self, _: Ref<IRawElementProviderSimple>) -> Result<ITextRangeProvider> {
@@ -230,7 +229,7 @@ impl Document {
     }
 }
 
-#[implement(abi::TextRange)]
+#[implement(ITextRangeProvider)]
 struct TextRange {
     element: ElementHandle,
     document: Arc<Document>,
@@ -245,13 +244,12 @@ impl TextRange {
     ) -> ITextRangeProvider {
         let start = span.start.min(span.end).min(document.len());
         let end = span.start.max(span.end).min(document.len());
-        let range: abi::TextRange = Self {
+        Self {
             element,
             document,
             span: Mutex::new(start..end),
         }
-        .into();
-        range.cast().expect("text range interface")
+        .into()
     }
 }
 
@@ -459,7 +457,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
                 rectangles.extend([bounds.left, bounds.top, bounds.width, bounds.height]);
             }
         }
-        safe_array(VT_R8, &rectangles, |value| (value as *const f64).cast())
+        Elements::Rects(&rectangles).array()
     }
 
     fn GetEnclosingElement(&self) -> Result<IRawElementProviderSimple> {
@@ -561,6 +559,6 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
 
     fn GetChildren(&self) -> Result<*mut SAFEARRAY> {
         self.element.snapshot()?;
-        unknown_array::<IRawElementProviderSimple>(&[])
+        Elements::Providers(&[]).array()
     }
 }
