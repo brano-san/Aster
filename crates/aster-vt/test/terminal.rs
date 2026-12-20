@@ -1815,3 +1815,26 @@ fn wide_erase_and_resize_invariants() {
         }
     }
 }
+
+#[test]
+fn c1_characters_split_across_reads_act_like_whole_reads() {
+    let cases: &[&[u8]] = &[
+        b"x\xc2\x9b\x1b[210;b",
+        b"x\xc2\x9f\x04\x1b[210;b",
+        b"x\xc2\xc2\x9b\x1b[5b",
+        b"\xc2\x9b\xff\x00\xc2\x9f\x04\x1b[210;b",
+        b"\xc2\xa9\xc2\x1b[3b\xc2",
+    ];
+    let make = || Terminal::new(Size::new(61, 20), Options { scrollback: 300, ..Options::default() }, Arc::new(|_| {}));
+    for case in cases {
+        let mut whole = make();
+        whole.feed_replay(case);
+        for step in 1..case.len() {
+            let mut split = make();
+            for chunk in case.chunks(step) { split.feed_replay(chunk); }
+            assert_eq!(split.cursor(), whole.cursor(), "{case:02x?} step {step}");
+            assert_eq!(split.history(), whole.history(), "{case:02x?} step {step}");
+            assert_eq!(split.screen_text(), whole.screen_text(), "{case:02x?} step {step}");
+        }
+    }
+}

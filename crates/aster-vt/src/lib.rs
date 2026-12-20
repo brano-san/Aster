@@ -16,6 +16,7 @@ mod graphics_stream;
 pub mod multiplexer;
 pub mod matched_lines;
 mod command_handler;
+mod c1_processor;
 mod sync_output;
 pub use sync_output::SyncDeadline;
 mod color_queries;
@@ -58,7 +59,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::selection::{Selection, SelectionRange};
 use alacritty_terminal::term::cell::LineLength;
 use alacritty_terminal::term::{Config, Osc52, Term};
-use alacritty_terminal::vte::ansi::{CursorStyle, Processor, StdSyncHandler};
+use alacritty_terminal::vte::ansi::CursorStyle;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -166,7 +167,7 @@ pub type OutputObserver = Box<dyn FnMut(&[u8]) -> bool + Send + Sync>;
 pub struct Terminal {
     history_coordinates: (u64, i64),
     term: Term<Listener>,
-    parser: Processor<StdSyncHandler>,
+    parser: c1_processor::C1Processor,
     sync_watched: bool,
     pending_clear: Option<bool>,
     size: Size,
@@ -257,7 +258,7 @@ impl Terminal {
         let size = Size::new(size.cols, size.rows);
         let cell = Arc::new(AtomicU32::new(0));
         let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default(), colors: Arc::default() };
-        Self { history_coordinates: (0, 0), term: Term::new(config(&options), &size, listener.clone()), parser: Processor::new(), sync_watched: false, pending_clear: None, size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), batch: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, grid_mask: Default::default(), protected_output: None }
+        Self { history_coordinates: (0, 0), term: Term::new(config(&options), &size, listener.clone()), parser: Default::default(), sync_watched: false, pending_clear: None, size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), batch: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, grid_mask: Default::default(), protected_output: None }
     }
 
     fn copy_input_policy(&self, fresh: &mut Self) {
@@ -634,7 +635,7 @@ impl Terminal {
             self.listener.replaying.store(true, Ordering::Relaxed);
             self.publish_batch(true, output_seq);
             self.listener.replaying.store(false, Ordering::Relaxed);
-            self.parser = Processor::new();
+            self.parser = Default::default();
             self.sniffer = Default::default();
             self.envelope = Default::default();
             self.graphics_stream.finish_replay();
