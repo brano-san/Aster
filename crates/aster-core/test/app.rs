@@ -4822,3 +4822,31 @@ fn right_clicking_anywhere_on_a_command_line_offers_its_block() {
     a.command_target_action(target, Action::CopyCommandAndOutput);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(text) if text.ends_with("echo one\none\ntwo\n"))));
 }
+
+#[test]
+fn pending_log_intent_survives_move_and_expires_on_cancel() {
+    use crate::logging::Mode;
+    for start in [false, true] {
+        let mut config = Config::default();
+        if !start { config.logging.mode = Mode::RawBytes; }
+        let window = || App::new(config.clone(), vec![Profile::new("shell", "Shell", "shell", &[])], true, None, Arc::new(|| {}));
+        let mut source = window();
+        let mut dest = window();
+        source.open_default_tab();
+        let pane = source.focused_pane().unwrap();
+        source.set_session_logging(!start);
+        source.take_effects();
+        if !start { source.panes.get_mut(&pane).unwrap().pending.take(); }
+        source.set_session_logging(start);
+        source.take_effects();
+        assert!(source.move_live_pane(pane, &mut dest));
+        assert_eq!(dest.take_initial_log_job(pane).map(|job| job.settings.mode), start.then_some(Mode::PlainText));
+        dest.set_session_logging(start);
+        let options = dest.options();
+        dest.panes.get_mut(&pane).unwrap().begin_generation(pane, options, None);
+        assert_eq!(dest.take_initial_log_job(pane).is_some(), !start);
+        dest.set_session_logging(true);
+        dest.panes.get_mut(&pane).unwrap().profile.private = true;
+        assert!(dest.take_initial_log_job(pane).is_none());
+    }
+}

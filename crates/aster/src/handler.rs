@@ -70,6 +70,7 @@ type Workers = (VaultWorker, crate::extensions::Worker, crate::local_spawn::Work
 enum StoreEvent {
     Containers(Vec<Profile>),
     ProfileFiles(Vec<Profile>),
+    SshProfiles(u64, Vec<Profile>),
     StreamConnected(WindowId, PaneId),
     SerialPorts(WindowId, PaneId, u64, std::io::Result<Vec<(String, String)>>),
     SessionLog(WindowId, PaneId, u64, bool, Option<String>),
@@ -127,6 +128,20 @@ enum StoreEvent {
     SshKeyImported(WindowId, u64, Option<String>),
     Known { window: WindowId, pane: PaneId, key: String, line: usize, known: bool },
     Fill { window: WindowId, pane: PaneId, session: Option<u64>, key: String, request: u64, secret: Option<String> },
+}
+
+impl StoreEvent {
+    fn follow_pane(&mut self, owner: impl FnOnce(WindowId, PaneId) -> WindowId) {
+        let (window, pane) = match self {
+            Self::EnvSet(id, pane, ..) | Self::WorkspaceRoot(id, pane, ..) | Self::Executable(id, pane, ..) | Self::GitStatus(id, pane, ..) => (id, *pane),
+            Self::LayoutWorktree(id, work, _) => {
+                let Some(pane) = work.split_target() else { return };
+                (id, pane)
+            }
+            _ => return,
+        };
+        *window = owner(*window, pane);
+    }
 }
 
 fn serial_scan_result(id: WindowId, pane: PaneId, scan: u64, result: std::io::Result<Vec<aster_serial::settings::PortInfo>>) -> StoreEvent {
@@ -217,7 +232,7 @@ pub struct Handler<P: Platform> {
     config: Config,
     restart_baseline: RestartSettings,
     profiles: Vec<Profile>,
-    base_profiles: Vec<Profile>,
+    sources: crate::profile_sources::Sources,
     scanning_containers: bool,
     profile_files: Sender<()>,
     waker: <P::Windows as WindowSystem>::Waker,
@@ -261,7 +276,6 @@ pub struct Handler<P: Platform> {
     exports: crate::session::Exports,
     history_jobs: crate::command_history::Queue,
     search_requests: crate::search_queue::Queue<SearchWork>,
-    ssh: Option<String>,
     pending: Vec<WindowState>,
     window_content: crate::window_requests::Requests,
     first_run: bool,
@@ -357,10 +371,7 @@ fn launch_pane(app: &mut App, command: crate::cli::Command, cwd: Option<String>,
     match command {
         Command::Profile { name } => {
             use aster_core::session::ProfileLayout;
-            let deferred = app.find_profile(&name).and_then(|profile| profile.layout).is_some_and(|layout| {
-                let (ProfileLayout::Pane { options, .. } | ProfileLayout::Split { options, .. }) = layout;
-                options.worktree || !options.params.is_empty()
-            });
+            let deferred = app.find_profile(&name).and_then(|profile| profile.layout).as_ref().is_some_and(ProfileLayout::deferred);
             if deferred && require_id { return Err("no pane opened".into()); }
             if !app.open_named_profile(&name) { return Err("unknown profile or invalid launch".into()); }
             if deferred { return Ok(None); }
@@ -436,16 +447,15 @@ fn populate_window(app: &mut App, saved: Option<WindowState>, first: bool, reque
 impl<P: Platform> Handler<P> {
     pub fn new(config: Config, waker: <P::Windows as WindowSystem>::Waker, encrypted: bool, first_run: bool, extension_startup: crate::crash::ExtensionStartup) -> std::io::Result<(Self, Workers)> {
         let (paste_images, paste_shutdown) = crate::paste_image::Worker::start(crate::paste_image::cleanup)?;
-        let mut profiles = P::shells();
-        let ssh = P::ssh_command().or_else(|| (config.ssh.client == SshClient::Native).then(|| "ssh".to_owned()));
-        if let Some(cmd) = &ssh {
-            profiles.extend(crate::ssh_profiles::discover::<P>(cmd, crate::config_dir::<P>()));
+        let mut sources = crate::profile_sources::Sources::new(P::shells(), P::ssh_command());
+        if let Some((_, command)) = sources.switch(config.ssh.client) {
+            sources.ssh = crate::ssh_profiles::discover::<P>(&command, crate::config_dir::<P>());
         }
-        profiles.extend(crate::serial::profiles(crate::serial::ports()));
-        let base_profiles = profiles.clone();
+        sources.serial = crate::serial::profiles(crate::serial::ports());
         let mut profile_files = crate::profile_files::ProfileFiles::default();
         let profile_dir = crate::config_dir::<P>().map(|dir| dir.join("profiles.d"));
-        profiles.extend(profile_files.load(profile_dir.as_deref()));
+        sources.files = profile_files.load(profile_dir.as_deref());
+        let profiles = sources.profiles();
         for error in &profile_files.errors {
             tracing::warn!("profiles.d: {error}");
         }
@@ -528,7 +538,7 @@ impl<P: Platform> Handler<P> {
         let extension_events = store_events.clone();
         let root = config_path.as_deref().and_then(std::path::Path::parent).map(|path| path.join("extensions"));
         let (extensions, extension_worker) = crate::extensions::Host::start::<P>(root, move |event| extension_events.post(StoreEvent::Extensions(event)))?;
-        let handler = Self { sleep_guard: None, geometry_window: None, pending_placement: Default::default(), locked_placement: None, local_hostname: crate::sync::local_hostname(), downloads: P::downloads_dir().unwrap_or_else(std::env::temp_dir), history_jobs, exports: Default::default(), search_requests, extensions, extension_actions: Default::default(), offered_grants: Default::default(), installed_extensions: Default::default(), desktop, launcher_installed, default_terminal: Default::default(), shell_integration, start_menu_shortcut: false, installation: P::installation_state(), installation_quit: false, font_families: None, software_rendering: config.appearance.software_rendering, config, restart_baseline, profiles, base_profiles, scanning_containers: false, profile_files, waker, device: None, windows: HashMap::new(), pane_ids: Arc::new(1.into()), transfer_ids: Arc::new(1.into()), sessions: HashMap::new(), serials: HashMap::new(), scans: Default::default(), notifications: Default::default(), exits, remotes: HashMap::new(), paste_images, file_tx, file_rx, note_tx, note_rx, local_spawns, exit_tx, config_path, config_access, config_startup, startup_config: None, config_watch, config_stamp: None, writes: Default::default(), raw_save_pending: false, secrets, vault_view, vault_access: HashMap::new(), command_routes: Default::default(), foreground: Default::default(), tasks: Default::default(), store_events, store_rx, ssh, pending, window_content: Default::default(), first_run, closing_session: false, retry_save: false, retired: Default::default(), final_save: None, restart_revision: Default::default(), session_destination, checkpoint: None, idle_uploads: Default::default(), checkpoint_schedule: Default::default(), applied: Default::default(), window_prefs_dirty: false, crash: None, extension_startup, queries: None, launches: LaunchQueue::default(), waiting_queries: Vec::new(), last_focused: None, recent, recent_folders, jump_list: None, sync, sync_view: Default::default(), sync_requested: None, updates, restarting: false, restart_preparing: false, restart_wait: None };
+        let handler = Self { sleep_guard: None, geometry_window: None, pending_placement: Default::default(), locked_placement: None, local_hostname: crate::sync::local_hostname(), downloads: P::downloads_dir().unwrap_or_else(std::env::temp_dir), history_jobs, exports: Default::default(), search_requests, extensions, extension_actions: Default::default(), offered_grants: Default::default(), installed_extensions: Default::default(), desktop, launcher_installed, default_terminal: Default::default(), shell_integration, start_menu_shortcut: false, installation: P::installation_state(), installation_quit: false, font_families: None, software_rendering: config.appearance.software_rendering, config, restart_baseline, profiles, sources, scanning_containers: false, profile_files, waker, device: None, windows: HashMap::new(), pane_ids: Arc::new(1.into()), transfer_ids: Arc::new(1.into()), sessions: HashMap::new(), serials: HashMap::new(), scans: Default::default(), notifications: Default::default(), exits, remotes: HashMap::new(), paste_images, file_tx, file_rx, note_tx, note_rx, local_spawns, exit_tx, config_path, config_access, config_startup, startup_config: None, config_watch, config_stamp: None, writes: Default::default(), raw_save_pending: false, secrets, vault_view, vault_access: HashMap::new(), command_routes: Default::default(), foreground: Default::default(), tasks: Default::default(), store_events, store_rx, pending, window_content: Default::default(), first_run, closing_session: false, retry_save: false, retired: Default::default(), final_save: None, restart_revision: Default::default(), session_destination, checkpoint: None, idle_uploads: Default::default(), checkpoint_schedule: Default::default(), applied: Default::default(), window_prefs_dirty: false, crash: None, extension_startup, queries: None, launches: LaunchQueue::default(), waiting_queries: Vec::new(), last_focused: None, recent, recent_folders, jump_list: None, sync, sync_view: Default::default(), sync_requested: None, updates, restarting: false, restart_preparing: false, restart_wait: None };
         if !encrypted {
             handler.scan_extensions(&handler.config);
             handler.update_launcher(&handler.config, None);
@@ -537,10 +547,8 @@ impl<P: Platform> Handler<P> {
         Ok((handler, (worker, extension_worker, local_worker, history_worker, publication, paste_shutdown)))
     }
 
-    fn apply_profile_files(&mut self, profiles: Vec<Profile>) {
-        let mut next = self.base_profiles.clone();
-        next.extend(profiles);
-        next.extend(self.profiles.iter().filter(|p| aster_core::builtin_sources::BuiltinSource::of(p) == Some(aster_core::builtin_sources::BuiltinSource::Containers)).cloned());
+    fn refresh_profiles(&mut self) {
+        let next = self.sources.profiles();
         if next != self.profiles {
             self.profiles.clone_from(&next);
             for state in self.windows.values_mut() {
@@ -1062,6 +1070,18 @@ impl<P: Platform> Handler<P> {
             self.waker.wake();
         }
         let store_changed = !self.config.sync.same_target(&config.sync);
+        if config.ssh.client != self.config.ssh.client {
+            if let Some((revision, command)) = self.sources.switch(config.ssh.client) {
+                let events = self.store_events.clone();
+                if let Err(error) = crate::worker::spawn("aster-ssh-profiles", move || {
+                    events.post(StoreEvent::SshProfiles(revision, crate::ssh_profiles::discover::<P>(&command, crate::config_dir::<P>())));
+                }) {
+                    tracing::warn!("cannot refresh SSH profiles: {error}");
+                }
+            } else {
+                self.refresh_profiles();
+            }
+        }
         self.config = config;
         if store_changed {
             if let Some((_, cancel)) = &self.sync_requested { cancel.store(true, std::sync::atomic::Ordering::Release); }
@@ -1182,17 +1202,15 @@ impl<P: Platform> Handler<P> {
 
     fn surface_failure(&mut self, window: &Win<P>, error: aster_platform::PlatformError) {
         use aster_core::i18n::t;
-        use aster_core::notifications::{Notification, Target};
+        use aster_core::notifications::Notification;
         tracing::error!("renderer: {error}");
         let Some(state) = self.windows.get_mut(&window.id()) else { return };
         state.flow.set_drawable(false);
         if let Some(ms) = state.surface.failed(std::time::Instant::now()) {
             window.set_timer(ms);
         } else {
-            let focus = state.app.cli_focused_id();
-            let tab = state.app.cli_panes().into_iter().find(|p| Some(p.id) == focus).map_or(0, |p| p.tab);
             window.notify(Notification {
-                target: Target::Tab(tab), withdrawn: None,
+                target: state.app.window_notification_target(), withdrawn: None,
                 title: t("Rendering").into(), body: error.localized(), action: t("Try again").into(),
             });
             window.request_attention();
@@ -2295,7 +2313,7 @@ impl<P: Platform> Handler<P> {
         let log = crate::session_log::Log::for_pane(pane, crate::config_dir::<P>().map(ToOwned::to_owned), Arc::new(move |serial, active, error| {
             events.post(StoreEvent::SessionLog(window, pane, serial, active, error));
         }));
-        crate::session::Start { log, log_job: state.app.session_log_job(pane, false), flow: state.flow.clone(), raw_output,
+        crate::session::Start { log, log_job: state.app.take_initial_log_job(pane), flow: state.flow.clone(), raw_output,
             window, pane, downloads: self.downloads.clone(), exits: self.exit_tx.clone(), notes: self.note_tx.clone() }
     }
 
@@ -2467,7 +2485,8 @@ impl<P: Platform> Handler<P> {
         if self.restarting { return; }
         let mut completed = None;
         for _ in 0..128 {
-            let Ok(event) = self.store_rx.try_recv() else { break };
+            let Ok(mut event) = self.store_rx.try_recv() else { break };
+            event.follow_pane(|id, pane| self.pane_owner(id, pane));
             match event {
                 StoreEvent::PaneSearch(id, job, update) => {
                     if let Some(state) = self.windows.get_mut(&id) { state.app.pane_search_update(job, update); }
@@ -2478,7 +2497,6 @@ impl<P: Platform> Handler<P> {
                     }
                 }
                 StoreEvent::WorkspaceRoot(id, pane, dir, root) => {
-                    let id = self.pane_owner(id, pane);
                     if let Some(state) = self.windows.get_mut(&id) {
                         state.app.workspace_folder_found(pane, &dir);
                         if let Some(root) = root { state.app.workspace_root_resolved(pane, &dir, &root); }
@@ -2498,13 +2516,11 @@ impl<P: Platform> Handler<P> {
                 StoreEvent::Executable(id, pane, generation, seq, name) => {
                     self.tasks.suggestions.finish(pane, seq);
                     self.start_suggestion();
-                    let id = self.pane_owner(id, pane);
                     if let Some(state) = self.windows.get_mut(&id) { state.app.executable_found(pane, generation, seq, name); }
                 }
                 StoreEvent::GitStatus(id, pane, request, info) => {
                     self.tasks.status.finish(pane, request);
                     self.start_status_checks();
-                    let id = self.pane_owner(id, pane);
                     if let Some(state) = self.windows.get_mut(&id) {
                         state.app.set_git_status(pane, request, info);
                     }
@@ -2635,12 +2651,17 @@ impl<P: Platform> Handler<P> {
                         }
                     }
                 }
-                StoreEvent::ProfileFiles(rows) => self.apply_profile_files(rows),
+                StoreEvent::ProfileFiles(rows) => {
+                    self.sources.files = rows;
+                    self.refresh_profiles();
+                }
+                StoreEvent::SshProfiles(revision, rows) => {
+                    if self.sources.accept(revision, rows) { self.refresh_profiles(); }
+                }
                 StoreEvent::Containers(rows) => {
                     self.scanning_containers = false;
-                    self.profiles.retain(|p| aster_core::builtin_sources::BuiltinSource::of(p) != Some(aster_core::builtin_sources::BuiltinSource::Containers));
-                    self.profiles.extend(rows);
-                    for state in self.windows.values_mut() { state.app.set_detected_profiles(self.profiles.clone()); }
+                    self.sources.containers = rows;
+                    self.refresh_profiles();
                 }
                 StoreEvent::SerialPorts(id, pane, scan, result) => {
                     if !self.scans.accept((id, pane), scan) { continue; }
@@ -3147,6 +3168,8 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
     fn notification_window(&mut self, original: WindowId, target: aster_core::notifications::Target, consume: bool) -> Option<WindowId> {
         self.notifications.resolve(original, target, consume, |pane| {
             self.windows.iter().find_map(|(&id, state)| state.app.terminal(pane).map(|_| id))
+        }, |key| {
+            self.windows.iter().find_map(|(&id, state)| state.app.cli_target(key, true).then_some(id))
         })
     }
 
@@ -3227,7 +3250,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         }
         let (w, h) = window.size();
         app.set_viewport(w, h, window.scale());
-        app.set_ssh(self.ssh.clone());
+        app.set_ssh(self.sources.system_ssh.clone());
         app.set_config_path(self.config_path.as_ref().map(|p| p.to_string_lossy().into_owned()));
         if let Some(installed) = self.launcher_installed {
             app.set_launcher_installed(installed);

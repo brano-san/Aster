@@ -50,3 +50,28 @@ fn a_bare_serial_port_leaves_the_baud_rate_to_profile_defaults() {
     assert_eq!(target.label(), "COM3");
     assert_eq!(target.profile(None).unwrap().serial.as_deref(), Some("COM3"));
 }
+
+#[test]
+fn quick_connect_tracks_client_changes_without_system_command() {
+    use crate::{app::App, config::{Config, SshClient}, keymap::Action};
+    let window = |config| App::new(config, Vec::new(), true, None, std::sync::Arc::new(|| {}));
+    let mut config = Config::default();
+    config.ssh.client = SshClient::System;
+    let mut app = window(config.clone());
+    app.run(Action::ProfileSelector);
+    app.overlay.as_mut().unwrap().set_query("ssh://user@node");
+    for client in [SshClient::System, SshClient::Native, SshClient::System] {
+        config.ssh.client = client;
+        app.set_config(config.clone());
+        let enabled = client == SshClient::Native;
+        let overlay = app.overlay.as_ref().unwrap();
+        assert_eq!(overlay.query_text(), "ssh://user@node");
+        assert_eq!(overlay.selected_pick().is_some_and(|p| p.value.starts_with(crate::overlay::QUICK)), enabled);
+        let mut next = window(config.clone());
+        assert_eq!(next.cli_quick_connect(Provider::Ssh, "user@node"), enabled);
+        assert_eq!(app.quick_ssh(), next.quick_ssh());
+        next.set_ssh(Some("system-path".into()));
+        assert!(next.cli_quick_connect(Provider::Ssh, "user@node"));
+        assert_eq!(next.panes[&next.cli_focused_id().unwrap()].profile.command, "system-path");
+    }
+}

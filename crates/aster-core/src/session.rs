@@ -212,7 +212,7 @@ impl Pane {
 impl App {
     pub(crate) fn profile_tree(&mut self, profile: Profile, cwd: Option<String>, side: Option<crate::panes::Side>) -> Option<(Node, PaneId)> {
         let Some(layout) = profile.layout.as_ref() else { let id = self.new_pane_in(profile, cwd); return Some((Node::Leaf(id), id)) };
-        if layout.options().worktree || !layout.options().params.is_empty() {
+        if layout.deferred() {
             let lookup = if cwd.is_none() && profile.cwd.is_none() { self.focused_pane().and_then(|id| self.folder_lookup(id)) } else { None };
             let folder = cwd.or_else(|| profile.cwd.clone()).or_else(|| self.focused_pane().and_then(|id| self.pane_cwd(id)));
             let request = crate::layout_start::Request { profile, folder, split: side.zip(self.focused_pane()) };

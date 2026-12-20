@@ -64,8 +64,8 @@ fn locks_follow_resolved_xkb_symbols_and_ignore_repeats() {
 
 #[test]
 fn keypad_center_switches_between_begin_and_five() {
-    assert_eq!(keypad_center(&WinitKey::Named(NamedKey::Clear)), 57427);
-    assert_eq!(keypad_center(&WinitKey::Character("5".into())), 57404);
+    assert_eq!(keypad_center(&WinitKey::Named(NamedKey::Clear)), FunctionalKey::PadBegin);
+    assert_eq!(keypad_center(&WinitKey::Character("5".into())), FunctionalKey::Pad5);
 }
 
 #[test]

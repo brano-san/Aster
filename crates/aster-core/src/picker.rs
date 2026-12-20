@@ -251,7 +251,7 @@ impl App {
         if role == Role::System { return self.system_shell().cloned(); }
         if role == Role::Quick {
             let text = value.strip_prefix(crate::overlay::QUICK)?;
-            return crate::quick_connect::QuickTarget::parse(text, None, self.ssh.is_some())?.0.profile(self.ssh.as_deref());
+            return crate::quick_connect::QuickTarget::parse(text, None, self.quick_ssh().is_some())?.0.profile(self.quick_ssh());
         }
         let id = role.id(value)?;
         self.profiles.iter().find(|p| p.id == id).cloned()
@@ -294,7 +294,8 @@ impl App {
             OverlayKind::Commands => return self.refresh_dynamic_commands(),
             _ => return,
         };
-        let selected = overlay.selected_pick().map(|p| (p.action.clone(), p.value.clone()));
+        let selected = overlay.selected_pick().filter(|p| overlay.shown.len() != 1 || p.action != PickAction::Profile(Role::Quick))
+            .map(|p| (p.action.clone(), p.value.clone()));
         let overlay = self.overlay.as_mut().unwrap();
         overlay.replace_results(items);
         if let Some(at) = overlay.shown.iter().position(|(i, _)| selected.as_ref().is_some_and(|(action, value)| &overlay.items[*i].action == action && &overlay.items[*i].value == value)) { overlay.select(at); }

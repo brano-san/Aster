@@ -33,13 +33,62 @@ fn git<P: Platform>(dir: &str, args: &[&str]) -> Option<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn drain(input: &mut dyn std::io::Read) -> std::io::Result<Vec<u8>> {
+    std::io::copy(input, &mut std::io::sink())?;
+    Ok(Vec::new())
+}
+
+fn diagnostic(input: &mut dyn std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut buffer = [0; 8192];
+    let mut carry = 0;
+    let mut text = String::new();
+    let mut remaining = 400;
+    loop {
+        let n = match input.read(&mut buffer[carry..]) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        let end = carry + n;
+        carry = 0;
+        let mut chunks = buffer[..end].utf8_chunks().peekable();
+        while let Some(chunk) = chunks.next() {
+            let invalid = chunk.invalid();
+            let partial = n != 0 && !invalid.is_empty() && chunks.peek().is_none() && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none());
+            let replacement = (!partial && !invalid.is_empty()).then_some(char::REPLACEMENT_CHARACTER);
+            for ch in chunk.valid().chars().chain(replacement) {
+                if text.is_empty() && ch.is_whitespace() { continue; }
+                if remaining == 0 {
+                    if ch.is_whitespace() { continue; }
+                    drain(input)?;
+                    return Ok(text.into_bytes());
+                }
+                text.push(ch);
+                remaining -= 1;
+            }
+            if partial { carry = invalid.len(); }
+        }
+        if n == 0 {
+            text.truncate(text.trim_end().len());
+            return Ok(text.into_bytes());
+        }
+        buffer.copy_within(end - carry..end, 0);
+    }
+}
+
+fn create_worktree<P: Platform>(command: Command) -> Result<(), String> {
+    let result = crate::command_output::run_filtered::<P>(command, drain, diagnostic).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut { aster_core::layout_start::worktree_timeout() }
+        else { error.to_string() }
+    })?;
+    if result.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&result.stderr).into_owned()) }
+}
+
 pub fn worktree<P: Platform>(folder: &str, branch: &str) -> Result<String, String> {
     let root = root::<P>(folder).ok_or("repository root unavailable")?;
     let (path, args) = aster_core::layout_start::worktree_args(std::path::Path::new(&root), branch).ok_or("invalid worktree path")?;
     let mut command = Command::new("git");
-    command.current_dir(&root).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let result = P::spawn_extension(&mut command).and_then(|child| child.wait_with_output()).map_err(|e| e.to_string())?;
-    if !result.status.success() { return Err(String::from_utf8_lossy(&result.stderr).trim().chars().take(400).collect()); }
+    command.current_dir(&root).args(args).stdin(Stdio::null());
+    create_worktree::<P>(command)?;
     Ok(path.to_string_lossy().into_owned())
 }
 

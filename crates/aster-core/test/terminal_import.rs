@@ -93,3 +93,45 @@ fn reimport_profiles_reuses_existing_suffixes() {
     for i in 2..=500 { assert_eq!(profiles[i+499].id, format!("custom:bench-501-{i}")); }
     assert_eq!(BASE_PROBES.get(), 501);
 }
+
+#[test]
+fn batch_import_matches_sequential_hotkeys() {
+    use crate::keymap::{format_binding, parse_binding, Keymap};
+    let assignments = [
+        (Action::Paste, "Ctrl-Tab"),
+        (Action::Copy, "Ctrl-Shift-Tab"),
+        (Action::Copy, "Alt-A"),
+        (Action::Paste, "Ctrl-K Ctrl-V"),
+        (Action::Copy, "Alt+B"),
+        (Action::Copy, "Alt-C"),
+        (Action::Paste, "Alt+B"),
+        (Action::NextTab, "Ctrl+Tab"),
+        (Action::PreviousTab, "Ctrl-K Ctrl-V"),
+        (Action::Copy, "Alt+A"),
+        (Action::Paste, "bad-key-name"),
+    ];
+    for mru in [true, false] {
+        let mut config = Config::default();
+        config.appearance.mru_tabs = mru;
+        config.hotkeys.insert(Action::Copy.id(), ["Alt-A", "Alt-B", "Ctrl-K Ctrl-V"].map(str::to_owned).into());
+        config.hotkeys.insert(Action::Paste.id(), vec!["Alt-A".into()]);
+        config.hotkeys.insert(Action::SplitRight.id(), vec!["Alt-A".into()]);
+        config.hotkeys.insert("unrecognized-action".into(), vec!["Alt+B".into()]);
+        let mut expected = config.hotkeys.clone();
+        let mut preview = Preview::default();
+        for (action, text) in &assignments {
+            preview.entries.push(Entry { change: Change::Binding(action.clone(), (*text).into()), checked: true, source: String::new() });
+            let Some(chords) = parse_binding(text) else { continue };
+            let keymap = Keymap::with_mru(&expected, mru);
+            for other in keymap.actions_for_binding(&chords).filter(|a| *a != action) {
+                expected.insert(other.id(), keymap.bindings_of(other).filter(|b| **b != chords).map(format_binding).collect());
+            }
+            let mut keys: Vec<_> = keymap.bindings_of(action).map(format_binding).collect();
+            if !keys.iter().any(|key| key == text) { keys.push((*text).to_owned()); }
+            expected.insert(action.id(), keys);
+            let mut app = App::new(config.clone(), Vec::new(), true, None, Arc::new(|| {}));
+            app.apply_terminal_import(&preview);
+            assert_eq!(app.config.hotkeys, expected, "mru={mru}, {text}");
+        }
+    }
+}

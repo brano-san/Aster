@@ -187,8 +187,8 @@ pub fn spawn<P: Platform>(request: &SpawnRequest, title: &str, profile: Option<&
 }
 
 fn attach_new(client: Client, id: u64, reconnect: impl FnOnce() -> io::Result<Client>) -> Result<Hosted, SpawnError> {
-    match client.attach(id) {
-        Ok((spawned, replay)) => Ok(Hosted { spawned, replay, previous_size: None }),
+    match client.attach_fresh(id) {
+        Ok(spawned) => Ok(Hosted { spawned, replay: Vec::new(), previous_size: None }),
         Err(error) => {
             if let Err(kill_error) = reconnect().and_then(|mut client| client.kill_detached(id)) {
                 tracing::warn!("could not close an unclaimed terminal session: {kill_error}");

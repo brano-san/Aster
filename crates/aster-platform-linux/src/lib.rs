@@ -161,10 +161,6 @@ impl Platform for Linux {
         (parent == pid).then(|| (foreground, name.to_owned()))
     }
 
-    fn child_processes(pid: u32) -> Vec<String> {
-        Self::probe_children(&[pid]).unwrap_or_default()
-    }
-
     fn probe_children(pids: &[u32]) -> std::io::Result<Vec<String>> {
         let mut children = Vec::new();
         if pids.is_empty() { return Ok(children); }

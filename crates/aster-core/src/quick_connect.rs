@@ -14,6 +14,24 @@ pub enum Provider {
     Serial,
 }
 
+pub fn ssh_command(system: Option<&str>, client: crate::config::SshClient) -> Option<&str> {
+    system.or((client == crate::config::SshClient::Native).then_some("ssh"))
+}
+
+impl crate::app::App {
+    pub(crate) fn quick_ssh(&self) -> Option<&str> {
+        ssh_command(self.system_ssh.as_deref(), self.config.ssh.client)
+    }
+
+    pub(crate) fn refresh_quick_ssh(&mut self) {
+        if let Some(overlay) = self.overlay.take_if(|o| o.kind == crate::overlay::OverlayKind::Profiles) {
+            let provider = overlay.quick_provider();
+            self.overlay = Some(overlay.with_quick_connect(provider, self.quick_ssh().is_some()));
+            self.dirty = true;
+        }
+    }
+}
+
 pub(crate) enum QuickTarget {
     Ssh(Target),
     Socket(Address),

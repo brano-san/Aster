@@ -69,12 +69,20 @@ impl App {
         Some(Job { settings, profile: p.profile.name.clone(), host, patterns: self.secret_patterns.clone() })
     }
 
+    pub fn take_initial_log_job(&mut self, pane: PaneId) -> Option<Job> {
+        match self.panes.get_mut(&pane)?.log_override.take() {
+            Some(false) => None,
+            start => self.session_log_job(pane, start == Some(true)),
+        }
+    }
+
     pub(crate) fn set_session_logging(&mut self, start: bool) {
         let Some(pane) = self.focused_pane() else { return };
         let job = if start {
             let Some(job) = self.session_log_job(pane, true) else { return };
             Some(job)
         } else { None };
+        if let Some(p) = self.panes.get_mut(&pane) { p.log_override = Some(start); }
         self.push(Effect::SessionLog(pane, job));
     }
 

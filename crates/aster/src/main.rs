@@ -32,6 +32,7 @@ mod process_output;
 mod process_folder;
 mod git_diff;
 mod profile_files;
+mod profile_sources;
 mod scheme_files;
 mod extensions;
 mod handler;

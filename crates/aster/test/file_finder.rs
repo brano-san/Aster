@@ -33,7 +33,7 @@ fn git_index_is_relative_to_the_pane_folder_within_the_worktree() {
     fs::write(repo.join("outside"), b"outside").unwrap();
     assert!(Command::new("git").current_dir(repo).args(["add", "--", "nested/cli.rs", "outside"]).status().unwrap().success());
     let root = crate::git_info::root::<Native>(cwd.to_str().unwrap()).unwrap();
-    let files = git_files::<Native>(Path::new(&root), &cwd, &AtomicU64::new(1)).unwrap();
+    let files = git_files::<Native>(Path::new(&root), &cwd).unwrap();
     assert_eq!(files, ["cli.rs"]);
     assert!(files.iter().all(|f| !Path::new(f).is_absolute() && !f.starts_with("..")));
 }
@@ -90,7 +90,9 @@ fn temporary_repository_is_removed_on_unwind() {
 fn reader_error_waits_for_the_index_process_before_returning() {
     let mut child = Command::new(std::env::current_exe().unwrap()).arg("--list")
         .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
-    let result = finish_index(&mut child, Err(DiffError::Reader), &AtomicU64::new(1));
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(tx);
+    let result = finish_index(&mut child, Box::new(|| {}), rx);
     let waited = child.stdin.is_none();
     child.wait().unwrap();
     assert!(matches!(result, Err(DiffError::Reader)));
@@ -122,4 +124,62 @@ fn scores_match_highlighted_rank_for_empty_unicode_and_ties() {
             assert!(hits.iter().map(|hit| &hit.relative).eq(expected.iter().map(|(_, i)| &paths[*i])));
         }).unwrap();
     }
+}
+
+#[test]
+fn finder_cancel_handles_inherited_stdout_and_early_eof() {
+    for inherited in [true, false] {
+        let (input, _keep_alive) = io::pipe().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "command_output::tests::silent_command_fixture", "--nocapture"])
+            .env("ASTER_TEST_SILENT_CHILD", "1").stdin(input).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut task = crate::Native::spawn_task(&mut command).unwrap();
+        drop(command);
+        let (reader, writer) = io::pipe().unwrap();
+        let _inherited = inherited.then_some(writer);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let worker = crate::Native::child_pipe(reader).unwrap().spawn(move |input| {
+            if inherited { ready.send(()).unwrap(); }
+            let _ = tx.send(read_index(input, Path::new("")));
+            if !inherited { ready.send(()).unwrap(); }
+        }).unwrap();
+        wait.recv().unwrap();
+        let checks = Cell::new(0);
+        let result = command_output::within(Duration::from_secs(30), move || {
+            checks.set(checks.get() + 1);
+            checks.get() > 2
+        }, || finish_index(&mut task.child, task.stop_tree, rx));
+        assert!(matches!(result, Err(DiffError::Io(error)) if error.kind() == io::ErrorKind::Interrupted));
+        assert!(task.child.try_wait().unwrap().is_some());
+        drop(worker);
+    }
+}
+
+#[test]
+fn index_stops_at_last_name_without_another_read_or_text_limit() {
+    struct Unexpected;
+    impl Read for Unexpected {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { panic!("read past file limit") }
+    }
+    let bytes = b"nested/0123456789012345678901234567890123456789.rs\0".repeat(FILE_LIMIT);
+    let list = read_index(&mut bytes.as_slice().chain(Unexpected), Path::new("nested")).unwrap();
+    assert_eq!(list.len(), FILE_LIMIT);
+    assert_eq!(list.last().unwrap(), "0123456789012345678901234567890123456789.rs");
+}
+
+#[test]
+fn cancelled_root_lookup_never_starts_directory_walk() {
+    let (send, queries) = std::sync::mpsc::channel();
+    let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(3));
+    let work = Work { id: 1, generation: generation.clone(), queries, cwd: Some(std::env::current_dir().unwrap().to_string_lossy().into_owned()), pid: None, fallback: None };
+    let (input, _keep_alive) = io::pipe().unwrap();
+    let (started, ready) = std::sync::mpsc::channel();
+    command_output::arm(input, started);
+    let result = command_output::within(Duration::from_secs(30), move || {
+        if ready.try_recv().is_ok() { generation.store(u64::MAX, Ordering::Release); }
+        generation.load(Ordering::Acquire) == u64::MAX
+    }, || index::<crate::Native>(&work));
+    assert!(matches!(result, Err(DiffError::Io(error)) if error.kind() == io::ErrorKind::Interrupted));
+    drop(send);
 }

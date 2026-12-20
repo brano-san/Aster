@@ -2,6 +2,7 @@ use crate::accessibility::Bridge;
 use aster_core::config::WindowFrame;
 use aster_core::accessibility::{Action as AccessibilityAction, Tree as AccessibilityTree};
 use aster_core::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, PasteTarget, Preedit};
+use aster_core::keyboard_protocol::FunctionalKey;
 use aster_core::notifications::Notification;
 use aster_gfx::render::Rect;
 use aster_platform::monitors::{choose_monitor, correct_offscreen, monitor_at, Bounds, Monitor};
@@ -486,8 +487,8 @@ fn update_locks(mut locks: u8, physical: PhysicalKey, plain: &WinitKey, resolved
     locks
 }
 
-fn keypad_center(resolved: &WinitKey) -> u32 {
-    if matches!(resolved, WinitKey::Character(s) if s == "5") { 57404 } else { 57427 }
+fn keypad_center(resolved: &WinitKey) -> FunctionalKey {
+    if matches!(resolved, WinitKey::Character(s) if s == "5") { FunctionalKey::Pad5 } else { FunctionalKey::PadBegin }
 }
 
 fn key_details(event: &winit::event::KeyEvent, key: Key, mods: Mods, locks: u8) -> aster_core::keyboard_protocol::KeyDetails {
@@ -499,24 +500,24 @@ fn key_details(event: &winit::event::KeyEvent, key: Key, mods: Mods, locks: u8) 
             KeyCode::Numpad0 | KeyCode::Numpad1 | KeyCode::Numpad2 | KeyCode::Numpad3 | KeyCode::Numpad4 |
             KeyCode::Numpad6 | KeyCode::Numpad7 | KeyCode::Numpad8 | KeyCode::Numpad9 => {
                 match key {
-                    Key::Left => Some(57417), Key::Right => Some(57418), Key::Up => Some(57419), Key::Down => Some(57420),
-                    Key::PageUp => Some(57421), Key::PageDown => Some(57422), Key::Home => Some(57423), Key::End => Some(57424),
-                    Key::Insert => Some(57425), _ => Some(57399 + [KeyCode::Numpad0, KeyCode::Numpad1, KeyCode::Numpad2, KeyCode::Numpad3, KeyCode::Numpad4,
-                        KeyCode::Numpad5, KeyCode::Numpad6, KeyCode::Numpad7, KeyCode::Numpad8, KeyCode::Numpad9].iter().position(|k| *k == code).unwrap() as u32),
+                    Key::Left => Some(FunctionalKey::PadLeft), Key::Right => Some(FunctionalKey::PadRight), Key::Up => Some(FunctionalKey::PadUp), Key::Down => Some(FunctionalKey::PadDown),
+                    Key::PageUp => Some(FunctionalKey::PadPageUp), Key::PageDown => Some(FunctionalKey::PadPageDown), Key::Home => Some(FunctionalKey::PadHome), Key::End => Some(FunctionalKey::PadEnd),
+                    Key::Insert => Some(FunctionalKey::PadInsert), _ => FunctionalKey::pad_digit([KeyCode::Numpad0, KeyCode::Numpad1, KeyCode::Numpad2, KeyCode::Numpad3, KeyCode::Numpad4,
+                        KeyCode::Numpad5, KeyCode::Numpad6, KeyCode::Numpad7, KeyCode::Numpad8, KeyCode::Numpad9].iter().position(|k| *k == code).unwrap()),
                 }
             }
-            KeyCode::NumpadDecimal => Some(if key == Key::Delete { 57426 } else { 57409 }),
-            KeyCode::NumpadEnter => Some(57414), KeyCode::NumpadEqual => Some(57415), KeyCode::NumpadComma => Some(57416),
-            KeyCode::ShiftRight => Some(57447), KeyCode::ControlRight => Some(57448), KeyCode::AltRight => Some(57449), KeyCode::MetaRight => Some(57450),
-            KeyCode::CapsLock => Some(57358), KeyCode::ScrollLock => Some(57359), KeyCode::NumLock => Some(57360), KeyCode::PrintScreen => Some(57361), KeyCode::Pause => Some(57362),
-            KeyCode::MediaPlayPause => Some(57430), KeyCode::MediaStop => Some(57432), KeyCode::MediaTrackNext => Some(57435), KeyCode::MediaTrackPrevious => Some(57436),
-            KeyCode::AudioVolumeDown => Some(57438), KeyCode::AudioVolumeUp => Some(57439), KeyCode::AudioVolumeMute => Some(57440),
+            KeyCode::NumpadDecimal => Some(if key == Key::Delete { FunctionalKey::PadDelete } else { FunctionalKey::PadDecimal }),
+            KeyCode::NumpadEnter => Some(FunctionalKey::PadEnter), KeyCode::NumpadEqual => Some(FunctionalKey::PadEqual), KeyCode::NumpadComma => Some(FunctionalKey::PadSeparator),
+            KeyCode::ShiftRight => Some(FunctionalKey::RightShift), KeyCode::ControlRight => Some(FunctionalKey::RightControl), KeyCode::AltRight => Some(FunctionalKey::RightAlt), KeyCode::MetaRight => Some(FunctionalKey::RightMeta),
+            KeyCode::CapsLock => Some(FunctionalKey::CapsLock), KeyCode::ScrollLock => Some(FunctionalKey::ScrollLock), KeyCode::NumLock => Some(FunctionalKey::NumLock), KeyCode::PrintScreen => Some(FunctionalKey::PrintScreen), KeyCode::Pause => Some(FunctionalKey::Pause),
+            KeyCode::MediaPlayPause => Some(FunctionalKey::MediaPlayPause), KeyCode::MediaStop => Some(FunctionalKey::MediaStop), KeyCode::MediaTrackNext => Some(FunctionalKey::MediaNext), KeyCode::MediaTrackPrevious => Some(FunctionalKey::MediaPrevious),
+            KeyCode::AudioVolumeDown => Some(FunctionalKey::VolumeDown), KeyCode::AudioVolumeUp => Some(FunctionalKey::VolumeUp), KeyCode::AudioVolumeMute => Some(FunctionalKey::VolumeMute),
             _ => None,
         },
         _ => None,
     };
     aster_core::keyboard_protocol::KeyDetails { locks, altgr: false, repeat: event.repeat, unmodified: char_of(&event.key_without_modifiers),
-        shifted: mods.shift.then(|| char_of(&event.logical_key)).flatten(), base, functional, text: event.text.as_deref().unwrap_or_default().into() }
+        shifted: mods.shift.then(|| char_of(&event.logical_key)).flatten(), base, functional: functional.map(|key| key as u32), text: event.text.as_deref().unwrap_or_default().into() }
 }
 
 fn function_key(named: &NamedKey) -> Option<Key> {

@@ -75,6 +75,7 @@
 "Save the layout as a profile" = "Сохранить раскладку как профиль"
 "Layout" = "Раскладка"
 "{title} (saved)" = "{title} (сохранено)"
+"Worktree creation timed out. Check the directory and branch before retrying." = "Время создания рабочего дерева истекло. Перед повтором проверьте, остались ли каталог и ветка."
 "Could not create layout worktree: {error}" = "Не удалось создать рабочее дерево для раскладки: {error}"
 "Choose a repository folder and a valid branch name" = "Укажите каталог репозитория и допустимое имя ветки"
 "Layout profile unavailable: {id}" = "Профиль раскладки недоступен: {id}"

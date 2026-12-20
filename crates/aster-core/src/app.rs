@@ -237,6 +237,7 @@ pub(crate) struct Pane {
     pub(crate) row_cache: crate::row_cache::Cache,
     pub(crate) highlight_cache: crate::highlights::Cache,
     pub(crate) logging: bool,
+    pub(crate) log_override: Option<bool>,
     pub(crate) log_serial: u64,
     pub(crate) on_ssh_connect: Option<String>,
     pub(crate) tab_rule: crate::tab_rules::PaneRules,
@@ -283,6 +284,7 @@ impl Pane {
     fn begin_generation(&mut self, pane: PaneId, options: Options, cwd: Option<String>) {
         self.cancel_layout_commands();
         self.correction = None;
+        self.log_override = None;
         self.generation = self.generation.wrapping_add(1);
         let sink = App::terminal_sink(self.route.clone(), pane, self.generation);
         let terminal = self.terminal.lock().next_session(options, sink, cwd);
@@ -414,7 +416,7 @@ pub struct App {
     pub(crate) events: Arc<std::sync::Mutex<Queue>>,
     pub(crate) wake: Wake,
     pub(crate) home: Option<String>,
-    pub(crate) ssh: Option<String>,
+    pub(crate) system_ssh: Option<String>,
     pub(crate) folder_queue: Option<crate::folders::Queue>,
     pub(crate) clipboard_queue: Option<crate::folders::ClipboardQueue>,
     pub(crate) folder_actions: std::collections::VecDeque<crate::folder_saves::Action>,
@@ -651,7 +653,7 @@ impl App {
             events: Default::default(),
             wake,
             home,
-            ssh: None,
+            system_ssh: None,
             folder_queue: None,
             clipboard_queue: None,
             folder_actions: Default::default(),
@@ -949,7 +951,8 @@ impl App {
     }
 
     pub fn set_ssh(&mut self, command: Option<String>) {
-        self.ssh = command;
+        self.system_ssh = command;
+        self.refresh_quick_ssh();
     }
 
     pub fn set_ssh_algorithm_catalog(&mut self, catalog: aster_proto::ssh::AlgorithmCatalog) {
@@ -1212,7 +1215,9 @@ impl App {
         if self.config.macros != config.macros { self.macro_revision = self.macro_revision.wrapping_add(1); }
         if self.config.snapshots != config.snapshots { self.snapshot_revision = self.snapshot_revision.wrapping_add(1); }
         let snippets_changed = self.snippet_panel.is_some() && self.config.snippets != config.snippets;
+        let client_changed = self.system_ssh.is_none() && self.config.ssh.client != config.ssh.client;
         self.config = config;
+        if client_changed { self.refresh_quick_ssh(); }
         if tab_rules_changed {
             self.tab_matchers = crate::tab_rules::compile(&self.config.tab_rules);
             self.refresh_tab_rules(true);
@@ -1379,7 +1384,7 @@ impl App {
         terminal.lock().record_completed_commands(self.config.terminal.command_history && !profile.private && !profile.viewer);
         crate::highlights::watch(&terminal, &self.highlight_rules, &highlight_rules, &profile.id);
         if let Some(error) = errors.first() { self.highlight_notice(error); }
-        self.panes.insert(id, Pane { group_report: None, terminal, read_only: false, sftp_transfers: None, files_only: false, logging: false, log_serial: 0, on_ssh_connect: None, tab_rule: Default::default(), screen_mask: Default::default(), layout_commands: Vec::new(), layout_due: None, correction: None, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, folder: Default::default(), disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, resize_until: None, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes.insert(id, Pane { group_report: None, terminal, read_only: false, sftp_transfers: None, files_only: false, logging: false, log_override: None, log_serial: 0, on_ssh_connect: None, tab_rule: Default::default(), screen_mask: Default::default(), layout_commands: Vec::new(), layout_due: None, correction: None, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, folder: Default::default(), disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, resize_until: None, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
         self.panes[&id].terminal.lock().set_palette(self.pane_palette(id));
         self.refresh_pane_rule(id, true);
         id
@@ -2573,7 +2578,7 @@ impl App {
         let mut overlay = Overlay::new(OverlayKind::Profiles, self.filtered_profile_picks(filter));
         if let crate::picker::ProfileFilter::Section(section) = filter { overlay.profile_section = Some(section); }
         if let crate::picker::ProfileFilter::Group(group) = filter { overlay.profile_group = Some(group.to_owned()); }
-        self.overlay = Some(overlay.with_quick_connect(None, self.ssh.is_some()).opened(self.clock()));
+        self.overlay = Some(overlay.with_quick_connect(None, self.quick_ssh().is_some()).opened(self.clock()));
         self.dirty = true;
     }
 
@@ -2632,7 +2637,7 @@ impl App {
         let mut overlay = Overlay::new(kind, items);
         overlay.history_seq = history_seq;
         if kind == OverlayKind::Profiles {
-            overlay = overlay.with_quick_connect(Some(self.config.picker.quick_connect), self.ssh.is_some());
+            overlay = overlay.with_quick_connect(Some(self.config.picker.quick_connect), self.quick_ssh().is_some());
         }
         if kind == OverlayKind::Schemes {
             let current = self.current_scheme();
@@ -4577,6 +4582,7 @@ impl App {
         p.exited = Some(code);
         p.correction = None;
         p.logging = false;
+        p.log_override = None;
         p.cancel_layout_commands();
         p.status = Default::default();
         p.paste_progress.clear();
@@ -4676,6 +4682,7 @@ impl App {
         self.abandon_file_reads(pane);
         if let Some(p) = self.panes.get_mut(&pane) {
             p.cancel_layout_commands();
+            p.log_override = None;
             p.ssh_connecting = false;
             p.terminal.lock().feed(format!("\x1b[31m{message}\x1b[0m\r\n").as_bytes());
             if matches!(p.profile.on_exit, OnExit::Auto | OnExit::Inherit) {

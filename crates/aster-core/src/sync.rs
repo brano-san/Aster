@@ -194,7 +194,7 @@ impl crate::app::App {
 
     fn notify_sync_conflict_body(&mut self, body: String) {
         self.push(crate::app::Effect::Notify(crate::notifications::Notification {
-            target: crate::notifications::Target::Tab(self.tabs.get(self.active).map_or(0, |tab| tab.key)),
+            target: self.window_notification_target(),
             withdrawn: None,
             title: t("Configuration sync conflict").into(),
             body,

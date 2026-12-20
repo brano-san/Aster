@@ -19,6 +19,7 @@ pub mod config;
 mod config_changes;
 pub mod tab_rules;
 pub mod terminal_import;
+mod binding_import;
 pub mod keyboard_protocol;
 pub mod key_tables;
 pub mod mouse_bindings;

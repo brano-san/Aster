@@ -537,3 +537,19 @@ fn foreign_check_completion_preserves_the_local_check_indicator() {
     assert!(!app.needs_redraw());
     assert!(app.take_effects().is_empty());
 }
+
+#[cfg(windows)]
+#[test]
+fn nested_package_duplicates_skip_open_errors_but_not_read_errors() {
+    let names = [format!("one/{BINARY}"), format!("two\\{BINARY}"), format!("bin/{}", CONSOLE_FILES[0]), format!("bin\\{}", CONSOLE_FILES[1])];
+    let bytes = archive(&[(&names[0], b"first"), (&names[1], b"second"), (&names[2], b"api"), (&names[3], b"host")]);
+    let expected = [b"first".to_vec(), b"api".to_vec(), b"host".to_vec()];
+    assert_eq!(package_files(&bytes).unwrap(), expected);
+    let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let mut unsupported = bytes.clone();
+    unsupported[central + 8] |= 1;
+    assert_eq!(package_files(&unsupported).unwrap()[0], b"second");
+    let mut corrupt = bytes;
+    corrupt[central + 16] ^= 1;
+    assert!(package_files(&corrupt).is_err());
+}

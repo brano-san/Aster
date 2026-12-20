@@ -704,3 +704,22 @@ fn retired_or_final_tail_is_delivered_once_before_subscribing() {
         assert_eq!(state.replay.snapshot(), other);
     }
 }
+
+#[test]
+fn fresh_replay_then_small_live_chunks_batch_once() {
+    let mut frames = Vec::new();
+    write_frame(&mut frames, READY, &[]).unwrap();
+    write_frame(&mut frames, READY, &42u32.to_le_bytes()).unwrap();
+    write_frame(&mut frames, REPLAY, &[7; 8192]).unwrap();
+    for byte in 0..64 { write_frame(&mut frames, DATA, &[byte; 32]).unwrap(); }
+    write_frame(&mut frames, EXIT, &0u32.to_le_bytes()).unwrap();
+    let connection = Connection::new(Box::new(io::Cursor::new(frames)), Box::new(io::sink()), || Ok(()));
+    let mut spawned = Client::connect(connection, "token").unwrap().attach_fresh(8).unwrap();
+    assert_eq!((spawned.wait)(), Some(0));
+    let mut buffer = Vec::new();
+    assert_eq!(crate::host::read_output(&mut *spawned.reader, &mut buffer).unwrap(), 8192);
+    assert_eq!(buffer, [7; 8192]);
+    assert_eq!(crate::host::read_output(&mut *spawned.reader, &mut buffer).unwrap(), 2048);
+    assert_eq!(buffer, (0..64).flat_map(|byte| [byte; 32]).collect::<Vec<_>>());
+    assert_eq!(crate::host::read_output(&mut *spawned.reader, &mut buffer).unwrap(), 0);
+}

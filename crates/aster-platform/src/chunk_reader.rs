@@ -13,6 +13,8 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    pub fn with_prefix(bytes: Vec<u8>) -> Self { Self { bytes, at: 0 } }
+
     pub fn batch(&mut self, out: &mut Vec<u8>, mut wait: impl FnMut() -> Option<Vec<u8>>, mut ready: impl FnMut() -> Option<Vec<u8>>) -> usize {
         const LIMIT: usize = 8192;
         *out = Vec::new();

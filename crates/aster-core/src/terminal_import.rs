@@ -1,7 +1,7 @@
 use crate::app::{App, Effect};
 use crate::config::CustomScheme;
 use crate::i18n::{t, tf};
-use crate::keymap::{format_binding, parse_binding, Action, Keymap};
+use crate::keymap::Action;
 use crate::overlay::{Overlay, OverlayKind, Pick};
 use crate::profile::Profile;
 use std::collections::BTreeMap;
@@ -247,18 +247,13 @@ impl App {
                     (config.terminal.padding_left, config.terminal.padding_right) = (*x, *x);
                     (config.terminal.padding_top, config.terminal.padding_bottom) = (*y, *y);
                 }
-                Change::Binding(action, text) => {
-                    let Some(chords) = parse_binding(text) else { continue };
-                    let keymap = Keymap::with_mru(&config.hotkeys, config.appearance.mru_tabs);
-                    for other in keymap.actions_for_binding(&chords).filter(|a| *a != action) {
-                        config.hotkeys.insert(other.id(), keymap.bindings_of(other).filter(|b| **b != chords).map(format_binding).collect());
-                    }
-                    let mut keys: Vec<_> = keymap.bindings_of(action).map(format_binding).collect();
-                    if !keys.contains(text) { keys.push(text.clone()); }
-                    config.hotkeys.insert(action.id(), keys);
-                }
+                Change::Binding(..) => {}
             }
         }
+        crate::binding_import::apply(&mut config.hotkeys, config.appearance.mru_tabs, selected().filter_map(|change| match change {
+            Change::Binding(action, text) => Some((action, text.as_str())),
+            _ => None,
+        }));
         if config != self.config { self.set_config(config); self.push_save_config(); }
         self.toast(t("Selected settings imported").into(), crate::app::TOAST);
     }

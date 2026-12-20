@@ -230,10 +230,6 @@ impl Platform for Windows {
         process::current_directory(pid)
     }
 
-    fn child_processes(pid: u32) -> Vec<String> {
-        process::children(pid).into_iter().map(|(_, name)| name).collect()
-    }
-
     fn probe_children(pids: &[u32]) -> std::io::Result<Vec<String>> { process::probe_children(pids) }
 
     fn foreground_children(pids: &[u32]) -> Vec<Option<(u32, String)>> {

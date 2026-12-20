@@ -41,3 +41,19 @@ fn queued_small_blocks_grow_once_per_batch() {
     assert_eq!(cursor.batch(&mut output, || only.take(), || None), 512);
     assert_eq!(output.as_ptr(), ptr);
 }
+
+#[test]
+fn prefixed_cursor_preserves_partial_reads_and_resumes_batching() {
+    let mut cursor = Cursor::with_prefix(vec![7; 65539]);
+    let mut head = [0; 2];
+    assert_eq!(cursor.read(&mut head, || panic!()), 2);
+    assert_eq!(head, [7; 2]);
+    let mut buffer = Vec::new();
+    for size in [65536, 1] {
+        assert_eq!(cursor.batch(&mut buffer, || panic!(), || panic!()), size);
+        assert!(buffer.iter().all(|&b| b == 7));
+    }
+    assert_eq!(cursor.batch(&mut buffer, || Some(vec![8; 32]), || Some(vec![9; 32])), 2048);
+    assert_eq!(&buffer[..32], &[8; 32]);
+    assert!(buffer[32..].iter().all(|&b| b == 9));
+}

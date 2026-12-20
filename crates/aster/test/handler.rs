@@ -534,3 +534,73 @@ fn serial_scan_failure_keeps_shells_and_reaches_the_dialog() {
     assert_eq!(crate::serial::profiles(found())[0].id, "serial:port");
     assert!(matches!(serial_scan_result(1, 2, 4, found()), StoreEvent::SerialPorts(1, 2, 4, Ok(rows)) if rows == [("port".into(), "label".into())]));
 }
+
+fn routing_window(ids: Arc<std::sync::atomic::AtomicU64>) -> App {
+    let mut template = Profile::new("custom:t", "Template", "", &[]);
+    let mut options = aster_core::layout_start::Options::default();
+    options.worktree = true;
+    options.params.insert("branch".into(), "topic".into());
+    options.params.insert("folder".into(), "repo".into());
+    template.layout = Some(aster_core::session::ProfileLayout::Pane { profile: "local:a".into(), cwd: None, options: Box::new(options) });
+    let mut app = App::new(Config::default(), vec![Profile::new("local:a", "Shell", "shell", &[]), template], true, None, Arc::new(|| {}));
+    app.share_window_ids(ids, Arc::new(1.into()));
+    app
+}
+
+#[test]
+fn environment_reply_follows_move_only_for_current_generation() {
+    let ids = Arc::new(1.into());
+    let mut source = routing_window(Arc::clone(&ids));
+    let mut dest = routing_window(ids);
+    source.open_default_tab();
+    let pane = source.cli_focused_id().unwrap();
+    source.terminal(pane).unwrap().lock().feed(b"\x1b]133;A\x07");
+    let reply = |generation| StoreEvent::EnvSet(1, pane, generation, Some(crate::environment_set::Prepared { command: "set".into(), reads: Vec::new() }));
+    let mut events = [reply(0), reply(1), StoreEvent::EnvSet(1, pane, 0, None), reply(0)];
+    assert!(source.move_live_pane(pane, &mut dest));
+    drop(source);
+    let mut writes = Vec::new();
+    for (index, event) in events.iter_mut().enumerate() {
+        if index == 3 { dest.terminal(pane).unwrap().lock().feed(b"\x1b]133;B\x07run\r\n\x1b]133;C\x07"); }
+        event.follow_pane(|original, id| dest.terminal(id).map_or(original, |_| 2));
+        let StoreEvent::EnvSet(2, id, generation, prepared) = event else { panic!() };
+        if dest.env_target(*id, *generation) {
+            if let Some(env) = prepared { writes.push(env.command.clone()); }
+        }
+    }
+    assert_eq!(writes, ["set"]);
+}
+
+#[test]
+fn layout_worktree_split_follows_pane_after_source_closes() {
+    use aster_core::input::{Key, Mods};
+    for ctrl in [true, false] {
+        let ids = Arc::new(1.into());
+        let mut source = routing_window(Arc::clone(&ids));
+        let mut dest = routing_window(ids);
+        source.open_default_tab();
+        let pane = source.cli_focused_id().unwrap();
+        source.run(aster_core::keymap::Action::ProfileSelector);
+        for ch in "Template".chars() { source.on_event(Event::Char(ch)); }
+        for ctrl in [ctrl, false] { source.on_event(Event::Key { key: Key::Enter, mods: Mods { ctrl, ..Mods::NONE }, pressed: true }); }
+        let work = source.take_effects().into_iter().find_map(|e| if let Effect::LayoutWorktree(work) = e { Some(work) } else { None }).unwrap();
+        let mut event = StoreEvent::LayoutWorktree(1, work, Ok("repo-topic".into()));
+        assert!(source.move_live_pane(pane, &mut dest));
+        drop(source);
+        event.follow_pane(|original, id| dest.terminal(id).map_or(original, |_| 2));
+        let StoreEvent::LayoutWorktree(id, work, result) = event else { panic!() };
+        assert_eq!(id, if ctrl { 2 } else { 1 });
+        if ctrl {
+            dest.layout_worktree_ready(*work, result);
+            assert_eq!(dest.tab_count(), 1);
+            assert_eq!(dest.cli_panes().len(), 2);
+            assert_ne!(dest.cli_focused_id(), Some(pane));
+        }
+    }
+}
+
+#[test]
+fn single_process_adapter_matches_batch() {
+    let pid = u32::MAX;
+    assert_eq!(crate::Native::child_processes(pid), crate::Native::probe_children(&[pid]).unwrap_or_default());
+}

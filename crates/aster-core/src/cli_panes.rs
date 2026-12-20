@@ -95,6 +95,7 @@ impl App {
             None if !command.is_empty() => self.default_profile()?,
             None => self.panes.get(&pane).filter(|p| !p.profile.viewer).map(|p| p.source_profile.clone()).or_else(|| self.default_profile())?,
         };
+        if profile.layout.as_ref().is_some_and(crate::session::ProfileLayout::deferred) { return None; }
         let mut remote = None;
         if let Some((program, args)) = command.split_first() {
             if profile.layout.is_some() { return None; }
@@ -157,14 +158,14 @@ impl App {
     }
 
     pub fn cli_quick_connect(&mut self, provider: Provider, address: &str) -> bool {
-        let parsed = QuickTarget::parse(address, Some(provider), self.ssh.is_some()).and_then(|(target, _)| {
+        let parsed = QuickTarget::parse(address, Some(provider), self.quick_ssh().is_some()).and_then(|(target, _)| {
             let actual = match &target {
                 QuickTarget::Ssh(_) => Provider::Ssh,
                 QuickTarget::Socket(a) if a.protocol == aster_proto::address::Protocol::Telnet => Provider::Telnet,
                 QuickTarget::Socket(_) => Provider::Tcp,
                 QuickTarget::Serial { .. } => Provider::Serial,
             };
-            (actual == provider).then(|| target.profile(self.ssh.as_deref())).flatten()
+            (actual == provider).then(|| target.profile(self.quick_ssh())).flatten()
         });
         let Some(profile) = parsed else {
             self.toast(crate::i18n::t("Invalid quick-connect address for this protocol").into(), crate::app::TOAST);

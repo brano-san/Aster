@@ -5,7 +5,8 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+use crate::command_output;
 use std::time::{Duration, Instant};
 
 const FILE_LIMIT: usize = 200_000;
@@ -13,6 +14,7 @@ const CONTENT_LIMIT: u64 = 4 * 1024 * 1024;
 
 fn walk(root: &Path, closed: impl Fn() -> bool) -> io::Result<Vec<String>> {
     let mut files = Vec::new();
+    if closed() { return Ok(files); }
     let mut directories = vec![fs::read_dir(root)?];
     while let Some(dir) = directories.last_mut() {
         if closed() || files.len() == FILE_LIMIT { break; }
@@ -33,7 +35,8 @@ fn walk(root: &Path, closed: impl Fn() -> bool) -> io::Result<Vec<String>> {
     Ok(files)
 }
 
-fn git_files<P: Platform>(root: &Path, cwd: &Path, generation: &AtomicU64) -> Result<Vec<String>, DiffError> {
+fn git_files<P: Platform>(root: &Path, cwd: &Path) -> Result<Vec<String>, DiffError> {
+    command_output::check()?;
     let canonical = fs::canonicalize(root)?;
     let cwd = fs::canonicalize(cwd)?;
     let prefix = cwd.strip_prefix(&canonical).map_err(|_| DiffError::Path)?;
@@ -41,46 +44,54 @@ fn git_files<P: Platform>(root: &Path, cwd: &Path, generation: &AtomicU64) -> Re
     command.arg("-C").arg(root).args(["--literal-pathspecs", "ls-files", "-co", "--exclude-standard", "-z", "--"]);
     if !prefix.as_os_str().is_empty() { command.arg(prefix); }
     command.env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = P::spawn_extension(&mut command)?;
-    let Some(output) = child.stdout.take() else { return finish_index(&mut child, Err(DiffError::Reader), generation) };
-    std::thread::scope(|scope| {
-        let reader = scope.spawn(|| {
-            let mut files = Vec::new();
-            for record in BufReader::new(output).split(0) {
-                if generation.load(Ordering::Acquire) == u64::MAX || files.len() == FILE_LIMIT { break; }
-                let record = record?;
-                let Ok(path) = std::str::from_utf8(&record) else { continue };
-                if let Ok(relative) = Path::new(path).strip_prefix(prefix) {
-                    if let Some(relative) = relative.to_str() { files.push(relative.to_owned()); }
-                }
-            }
-            Ok::<_, io::Error>(files)
-        });
-        while !reader.is_finished() {
-            if generation.load(Ordering::Acquire) == u64::MAX { let _ = child.kill(); break; }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        finish_index(&mut child, reader.join().map_err(|_| DiffError::Reader).and_then(|result| result.map_err(DiffError::from)), generation)
-    })
+    let prefix = prefix.to_owned();
+    let (input, writer) = io::pipe()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _reader = P::child_pipe(input)?.spawn(move |input| {
+        let _ = tx.send(read_index(input, &prefix));
+    })?;
+    command_output::check()?;
+    let mut task = P::spawn_task(command.stdout(writer))?;
+    drop(command);
+    finish_index(&mut task.child, task.stop_tree, rx)
 }
 
-fn finish_index(child: &mut std::process::Child, files: Result<Vec<String>, DiffError>, generation: &AtomicU64) -> Result<Vec<String>, DiffError> {
-    if !files.as_ref().is_ok_and(|list| list.len() < FILE_LIMIT) { let _ = child.kill(); }
-    let exit = child.wait()?;
-    let files = files?;
-    if exit.success() || files.len() == FILE_LIMIT || generation.load(Ordering::Acquire) == u64::MAX { Ok(files) }
+fn read_index(input: &mut dyn Read, prefix: &Path) -> io::Result<Vec<String>> {
+    let mut files = Vec::new();
+    for record in BufReader::new(input).split(0) {
+        let record = record?;
+        let Ok(path) = std::str::from_utf8(&record) else { continue };
+        if let Ok(relative) = Path::new(path).strip_prefix(prefix) {
+            if let Some(relative) = relative.to_str() {
+                files.push(relative.to_owned());
+                if files.len() == FILE_LIMIT { break; }
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn finish_index(child: &mut std::process::Child, stop_tree: Box<dyn FnOnce()>, rx: std::sync::mpsc::Receiver<io::Result<Vec<String>>>) -> Result<Vec<String>, DiffError> {
+    let (exit, files) = command_output::collect(child, stop_tree, rx, |files| files.map(Some), |files| files.len() == FILE_LIMIT)
+        .map_err(|error| if error.kind() == io::ErrorKind::BrokenPipe { DiffError::Reader } else { error.into() })?;
+    if exit.success() || files.len() == FILE_LIMIT { Ok(files) }
     else { Err(DiffError::Exit(exit.code(), String::new())) }
 }
 
 fn index<P: Platform>(work: &Work) -> Result<(PathBuf, Vec<String>), DiffError> {
+    command_output::check()?;
     let absolute = |value: &str| Path::new(value).is_absolute().then(|| PathBuf::from(value));
     let cwd = work.cwd.as_deref().and_then(absolute)
         .or_else(|| work.pid.and_then(crate::process_folder::current::<P>).as_deref().and_then(absolute))
         .or_else(|| work.fallback.as_deref().and_then(absolute)).ok_or(DiffError::Cwd)?;
     let mut list = match cwd.to_str().and_then(crate::git_info::root::<P>) {
-        Some(root) => git_files::<P>(Path::new(&root), &cwd, &work.generation)?,
-        None => walk(&cwd, || work.generation.load(Ordering::Acquire) == u64::MAX)?,
+        Some(root) => git_files::<P>(Path::new(&root), &cwd)?,
+        None => {
+            command_output::check()?;
+            walk(&cwd, || command_output::check().is_err())?
+        }
     };
+    command_output::check()?;
     list.sort_unstable();
     list.dedup();
     Ok((cwd, list))
@@ -141,7 +152,8 @@ fn search(cwd: &Path, list: &[String], query: &str, stale: impl Fn() -> bool, mu
 }
 
 pub fn run<P: Platform>(work: Work, post: impl Fn(Update)) {
-    let index = index::<P>(&work);
+    let generation = work.generation.clone();
+    let index = command_output::within(Duration::from_secs(300), move || generation.load(Ordering::Acquire) == u64::MAX, || index::<P>(&work));
     while let Ok(mut job) = work.queries.recv() {
         for newer in work.queries.try_iter() { job = newer; }
         let (generation, query) = job;

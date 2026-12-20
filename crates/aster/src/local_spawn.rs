@@ -7,7 +7,7 @@ use aster_platform::{Platform, PlatformError, Pty, SpawnRequest, Spawned, Window
 use aster_vt::{Size, Terminal};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, Ordering}};
 use std::time::{Duration, Instant};
 
@@ -334,13 +334,11 @@ impl LocalSpawns {
                     }
                 };
                 match result {
-                    Ok(mut connection) => {
+                    Ok(connection) => {
                         if let Some((cols, rows)) = connection.previous_size {
                             let mut fresh = terminal.lock().blank_for_replay(Size::new(cols.into(), rows.into()));
                             fresh.feed_replay(&connection.replay);
                             replay = Some((fresh, (cols, rows)));
-                        } else if !connection.replay.is_empty() {
-                            connection.spawned.reader = Box::new(io::Cursor::new(connection.replay).chain(connection.spawned.reader));
                         }
                         Ok(connection.spawned)
                     }

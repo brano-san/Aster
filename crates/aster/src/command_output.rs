@@ -41,26 +41,40 @@ fn read(mut input: &mut dyn Read, diagnostics: bool) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-type Reply = (bool, io::Result<Vec<u8>>);
-
-fn collect(child: &mut std::process::Child, replies: std::sync::mpsc::Receiver<Reply>) -> io::Result<Output> {
-    let mut buffers = [None, None];
+pub fn collect<T, U>(
+    child: &mut std::process::Child,
+    stop_tree: Box<dyn FnOnce()>,
+    replies: std::sync::mpsc::Receiver<T>,
+    mut receive: impl FnMut(T) -> io::Result<Option<U>>,
+    complete: impl Fn(&U) -> bool,
+) -> io::Result<(std::process::ExitStatus, U)> {
     let deadline = Instant::now() + Duration::from_secs(300);
-    loop {
-        check()?;
-        if Instant::now() >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
-        if buffers.iter().all(Option::is_some) {
-            if let Some(status) = child.try_wait()? {
-                let [stdout, stderr] = buffers;
-                return Ok(Output { status, stdout: stdout.unwrap(), stderr: stderr.unwrap() });
+    let result = (|| {
+        let mut output = None;
+        loop {
+            check()?;
+            if Instant::now() >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
+            if let Some(value) = output.take() {
+                if complete(&value) { return Ok((None, value)); }
+                if let Some(status) = child.try_wait()? { return Ok((Some(status), value)); }
+                output = Some(value);
+                std::thread::sleep(Duration::from_millis(5));
+            } else {
+                match replies.recv_timeout(Duration::from_millis(25)) {
+                    Ok(reply) => output = receive(reply)?,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
             }
-            std::thread::sleep(Duration::from_millis(5));
-        } else {
-            match replies.recv_timeout(Duration::from_millis(25)) {
-                Ok((diagnostics, bytes)) => buffers[usize::from(diagnostics)] = Some(bytes?),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            }
+        }
+    })();
+    match result {
+        Ok((Some(status), value)) => Ok((status, value)),
+        other => {
+            stop_tree();
+            let _ = child.kill();
+            let status = child.wait()?;
+            other.map(|(_, value)| (status, value))
         }
     }
 }
@@ -69,7 +83,13 @@ pub fn run<P: Platform>(command: Command) -> io::Result<Output> {
     run_with::<P>(command, |input| read(input, false))
 }
 
-pub fn run_with<P: Platform>(mut command: Command, receive: fn(&mut dyn Read) -> io::Result<Vec<u8>>) -> io::Result<Output> {
+type Filter = fn(&mut dyn Read) -> io::Result<Vec<u8>>;
+
+pub fn run_with<P: Platform>(command: Command, receive: Filter) -> io::Result<Output> {
+    run_filtered::<P>(command, receive, |input| read(input, true))
+}
+
+pub fn run_filtered<P: Platform>(mut command: Command, receive: Filter, diagnostics: Filter) -> io::Result<Output> {
     check()?;
     let (stdout, out) = io::pipe()?;
     let (stderr, err) = io::pipe()?;
@@ -82,16 +102,15 @@ pub fn run_with<P: Platform>(mut command: Command, receive: fn(&mut dyn Read) ->
         if let Some(ready) = ready { tests::signal(input, ready); }
         let _ = tx.send((false, receive(input)));
     })?;
-    let _stderr = P::child_pipe(stderr)?.spawn(move |input| { let _ = other.send((true, read(input, true))); })?;
+    let _stderr = P::child_pipe(stderr)?.spawn(move |input| { let _ = other.send((true, diagnostics(input))); })?;
     let mut task = P::spawn_task(command.stdout(out).stderr(err))?;
     drop(command);
-    let result = collect(&mut task.child, rx);
-    if result.is_err() {
-        (task.stop_tree)();
-        let _ = task.child.kill();
-        task.child.wait()?;
-    }
-    result
+    let mut buffers = [None, None];
+    let (status, [stdout, stderr]) = collect(&mut task.child, task.stop_tree, rx, |(diagnostics, bytes)| {
+        buffers[usize::from(diagnostics)] = Some(bytes?);
+        Ok(if buffers.iter().all(Option::is_some) { Some(std::mem::take(&mut buffers).map(Option::unwrap)) } else { None })
+    }, |_| false)?;
+    Ok(Output { status, stdout, stderr })
 }
 
 #[cfg(test)]

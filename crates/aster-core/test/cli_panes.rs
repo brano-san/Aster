@@ -134,3 +134,22 @@ fn masked_tail_uses_history_checkpoints_and_tracks_reflow_clear_and_alt_screen()
     assert_eq!(pane.text(Some(1)), "fresh");
     assert_eq!(pane.text(Some(0)), "");
 }
+
+#[test]
+fn rejected_deferred_split_leaves_focus_and_queue_intact() {
+    for worktree in [false, true] {
+        let mut options = crate::layout_start::Options { worktree, ..Default::default() };
+        if !worktree { options.params.insert("project".into(), "default".into()); }
+        let mut template = Profile::new("custom:t", "Template", "", &[]);
+        template.layout = Some(crate::session::ProfileLayout::Pane { profile: "local:a".into(), cwd: None, options: Box::new(options) });
+        let mut app = App::new(Config::default(), vec![Profile::new("local:a", "Shell", "shell", &[]), template], true, None, Arc::new(|| {}));
+        app.open_default_tab();
+        let target = app.cli_focused_id().unwrap();
+        app.open_default_tab();
+        let focus = app.cli_focused_id();
+        app.take_effects();
+        assert_eq!(app.cli_split(target, true, Some("Template"), &[]), None);
+        assert_eq!(app.cli_focused_id(), focus);
+        assert!(app.overlay.is_none() && app.folder_actions.is_empty() && app.take_effects().is_empty());
+    }
+}

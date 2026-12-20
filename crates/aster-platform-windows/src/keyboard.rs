@@ -1,4 +1,4 @@
-use aster_core::keyboard_protocol::KeyDetails;
+use aster_core::keyboard_protocol::{FunctionalKey, KeyDetails};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 fn first(units: &[u16]) -> Option<char> {
@@ -22,17 +22,17 @@ fn us_position(scan: u32) -> Option<char> {
     })
 }
 
-fn functional(vk: VIRTUAL_KEY, scan: u32, extended: bool) -> Option<u32> {
+fn functional(vk: VIRTUAL_KEY, scan: u32, extended: bool) -> Option<FunctionalKey> {
     Some(match vk {
-        VK_CAPITAL => 57358, VK_SCROLL => 57359, VK_NUMLOCK => 57360, VK_SNAPSHOT => 57361, VK_PAUSE => 57362,
-        VK_DECIMAL => 57409, VK_RETURN if extended => 57414, VK_SEPARATOR => 57416,
-        VK_LEFT if !extended => 57417, VK_RIGHT if !extended => 57418, VK_UP if !extended => 57419, VK_DOWN if !extended => 57420,
-        VK_PRIOR if !extended => 57421, VK_NEXT if !extended => 57422, VK_HOME if !extended => 57423, VK_END if !extended => 57424,
-        VK_INSERT if !extended => 57425, VK_DELETE if !extended => 57426, VK_CLEAR => 57427,
-        VK_MEDIA_PLAY_PAUSE => 57430, VK_MEDIA_NEXT_TRACK => 57435, VK_MEDIA_PREV_TRACK => 57436, VK_MEDIA_STOP => 57432,
-        VK_VOLUME_DOWN => 57438, VK_VOLUME_UP => 57439, VK_VOLUME_MUTE => 57440,
-        VK_SHIFT if scan == 0x36 => 57447, VK_CONTROL if extended => 57448, VK_MENU if extended => 57449, VK_RWIN => 57450,
-        _ if (VK_NUMPAD0.0..=VK_NUMPAD9.0).contains(&vk.0) => 57399 + u32::from(vk.0 - VK_NUMPAD0.0),
+        VK_CAPITAL => FunctionalKey::CapsLock, VK_SCROLL => FunctionalKey::ScrollLock, VK_NUMLOCK => FunctionalKey::NumLock, VK_SNAPSHOT => FunctionalKey::PrintScreen, VK_PAUSE => FunctionalKey::Pause,
+        VK_DECIMAL => FunctionalKey::PadDecimal, VK_RETURN if extended => FunctionalKey::PadEnter, VK_SEPARATOR => FunctionalKey::PadSeparator,
+        VK_LEFT if !extended => FunctionalKey::PadLeft, VK_RIGHT if !extended => FunctionalKey::PadRight, VK_UP if !extended => FunctionalKey::PadUp, VK_DOWN if !extended => FunctionalKey::PadDown,
+        VK_PRIOR if !extended => FunctionalKey::PadPageUp, VK_NEXT if !extended => FunctionalKey::PadPageDown, VK_HOME if !extended => FunctionalKey::PadHome, VK_END if !extended => FunctionalKey::PadEnd,
+        VK_INSERT if !extended => FunctionalKey::PadInsert, VK_DELETE if !extended => FunctionalKey::PadDelete, VK_CLEAR => FunctionalKey::PadBegin,
+        VK_MEDIA_PLAY_PAUSE => FunctionalKey::MediaPlayPause, VK_MEDIA_NEXT_TRACK => FunctionalKey::MediaNext, VK_MEDIA_PREV_TRACK => FunctionalKey::MediaPrevious, VK_MEDIA_STOP => FunctionalKey::MediaStop,
+        VK_VOLUME_DOWN => FunctionalKey::VolumeDown, VK_VOLUME_UP => FunctionalKey::VolumeUp, VK_VOLUME_MUTE => FunctionalKey::VolumeMute,
+        VK_SHIFT if scan == 0x36 => FunctionalKey::RightShift, VK_CONTROL if extended => FunctionalKey::RightControl, VK_MENU if extended => FunctionalKey::RightAlt, VK_RWIN => FunctionalKey::RightMeta,
+        _ if (VK_NUMPAD0.0..=VK_NUMPAD9.0).contains(&vk.0) => FunctionalKey::pad_digit(usize::from(vk.0 - VK_NUMPAD0.0))?,
         _ => return None,
     })
 }
@@ -56,7 +56,7 @@ pub fn details(vk: u16, flags: isize, pressed: bool) -> KeyDetails {
     clean[VK_SHIFT.0 as usize] = 128;
     let shifted = if state[VK_SHIFT.0 as usize] & 128 != 0 { translated(vk, scan, &clean, layout, first) } else { None };
     KeyDetails { altgr, repeat: pressed && flags & (1 << 30) != 0, unmodified, shifted, base: us_position(scan),
-        functional: functional(VIRTUAL_KEY(vk), scan, extended), locks, text }
+        functional: functional(VIRTUAL_KEY(vk), scan, extended).map(|key| key as u32), locks, text }
 }
 
 #[cfg(test)]

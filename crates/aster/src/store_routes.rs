@@ -14,7 +14,9 @@ impl Notifications {
         }
     }
 
-    pub fn resolve(&mut self, original: WindowId, target: Target, consume: bool, owner: impl FnOnce(u64) -> Option<WindowId>) -> Option<WindowId> {
+    pub fn resolve(&mut self, original: WindowId, target: Target, consume: bool, owner: impl FnOnce(u64) -> Option<WindowId>,
+                   tab_owner: impl FnOnce(u64) -> Option<WindowId>) -> Option<WindowId> {
+        if let Target::Tab(key) = target { return Some(tab_owner(key).unwrap_or(original)); }
         let Target::Program { pane, ticket } = target else { return Some(original) };
         let key = (pane, ticket);
         let flag = if consume { self.0.remove(&key)? } else { self.0.get(&key)?.clone() };

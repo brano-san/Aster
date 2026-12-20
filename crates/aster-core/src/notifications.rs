@@ -7,6 +7,7 @@ use crate::panes::PaneId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
+    Window(Option<u64>),
     Tab(u64),
     Program { pane: PaneId, ticket: u64 },
 }
@@ -86,6 +87,10 @@ impl Activity {
 }
 
 impl App {
+    pub fn window_notification_target(&self) -> Target {
+        Target::Window(self.tabs.get(self.active).map(|tab| tab.key))
+    }
+
     pub(crate) fn visible_tab(&self) -> Option<u64> {
         self.tabs.get(self.active).filter(|_| self.focused).map(|tab| tab.key)
     }
@@ -240,7 +245,8 @@ impl App {
 
     pub(crate) fn notification_clicked(&mut self, target: Target) {
         let (pane, ticket) = match target {
-            Target::Tab(key) => return self.show_tab_by_key(key),
+            Target::Window(None) => return,
+            Target::Window(Some(key)) | Target::Tab(key) => return self.show_tab_by_key(key),
             Target::Program { pane, ticket } => (pane, ticket),
         };
         let Some(p) = self.panes.get_mut(&pane) else { return };

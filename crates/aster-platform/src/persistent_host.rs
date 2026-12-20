@@ -651,16 +651,21 @@ impl Client {
         self.expect(READY).map(|_| ())
     }
 
-    pub fn attach(self, id: u64) -> io::Result<(Spawned, Vec<u8>)> { self.attach_session(id, ATTACH) }
+    pub fn attach(self, id: u64) -> io::Result<(Spawned, Vec<u8>)> { self.attach_session(id, ATTACH, false) }
 
-    pub fn attach_detached(self, id: u64) -> io::Result<(Spawned, Vec<u8>)> { self.attach_session(id, ATTACH_DETACHED) }
+    pub fn attach_detached(self, id: u64) -> io::Result<(Spawned, Vec<u8>)> { self.attach_session(id, ATTACH_DETACHED, false) }
 
-    fn attach_session(mut self, id: u64, kind: u8) -> io::Result<(Spawned, Vec<u8>)> {
+    pub fn attach_fresh(self, id: u64) -> io::Result<Spawned> {
+        self.attach_session(id, ATTACH, true).map(|(spawned, _)| spawned)
+    }
+
+    fn attach_session(mut self, id: u64, kind: u8, fresh: bool) -> io::Result<(Spawned, Vec<u8>)> {
         let mut request = id.to_le_bytes().to_vec();
         if self.watch_login { request.push(LOGIN_READY); }
         write_frame(&mut *self.connection.writer, kind, &request)?;
         let pid = status(&self.expect(READY)?)?;
-        let replay = self.expect(REPLAY)?;
+        let mut replay = self.expect(REPLAY)?;
+        let cursor = if fresh { crate::chunk_reader::Cursor::with_prefix(std::mem::take(&mut replay)) } else { Default::default() };
         let Connection { reader, writer, streaming, abort } = self.connection;
         streaming()?;
         let commands = Commands::start("aster-persistent-client-write", writer, abort)?;
@@ -696,7 +701,7 @@ impl Client {
             writer: Box::new(Keys(remote.commands.clone(), DATA)),
             raw: Some(Box::new(Keys(remote.commands.clone(), RAW_DATA))),
             pty: Box::new(remote),
-            reader: Box::new(super::Output { rx: out_rx, cursor: Default::default() }),
+            reader: Box::new(super::Output { rx: out_rx, cursor }),
             wait: Box::new(move || exit_rx.recv().ok().flatten()),
         }, replay))
     }

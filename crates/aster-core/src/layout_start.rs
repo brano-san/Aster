@@ -40,6 +40,10 @@ pub struct Worktree {
     pub branch: String,
 }
 
+impl Worktree {
+    pub fn split_target(&self) -> Option<PaneId> { self.request.split.map(|(_, pane)| pane) }
+}
+
 impl crate::app::Pane {
     pub(crate) fn cancel_layout_commands(&mut self) {
         self.layout_commands.clear();
@@ -109,6 +113,11 @@ fn expand(source: &str, values: &BTreeMap<String, String>, shell: Option<ShellKi
 }
 
 impl ProfileLayout {
+    pub fn deferred(&self) -> bool {
+        let options = self.options();
+        options.worktree || !options.params.is_empty()
+    }
+
     pub(crate) fn options(&self) -> &Options {
         match self { Self::Pane { options, .. } | Self::Split { options, .. } => options }
     }
@@ -149,6 +158,10 @@ impl ProfileLayout {
             Self::Split { a, b, .. } => a.invalid_profile(profiles).or_else(|| b.invalid_profile(profiles)),
         }
     }
+}
+
+pub fn worktree_timeout() -> String {
+    crate::i18n::t("Worktree creation timed out. Check the directory and branch before retrying.").into()
 }
 
 pub fn worktree_args(repository: &std::path::Path, branch: &str) -> Option<(std::path::PathBuf, Vec<String>)> {

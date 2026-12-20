@@ -395,10 +395,8 @@ pub trait Platform: 'static {
     }
     fn ssh_command() -> Option<String>;
     fn process_cwd(pid: u32) -> Option<String>;
-    fn child_processes(pid: u32) -> Vec<String>;
-    fn probe_children(pids: &[u32]) -> std::io::Result<Vec<String>> {
-        Ok(pids.iter().flat_map(|&pid| Self::child_processes(pid)).collect())
-    }
+    fn probe_children(pids: &[u32]) -> std::io::Result<Vec<String>>;
+    fn child_processes(pid: u32) -> Vec<String> { Self::probe_children(&[pid]).unwrap_or_default() }
     fn foreground_child(pid: u32) -> Option<(u32, String)>;
     fn foreground_children(pids: &[u32]) -> Vec<Option<(u32, String)>> {
         pids.iter().copied().map(Self::foreground_child).collect()

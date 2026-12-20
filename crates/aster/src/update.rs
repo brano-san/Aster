@@ -58,14 +58,28 @@ pub fn verify(bytes: &[u8], signature: &str, public_key: &str) -> Result<(), Str
 use aster_platform_windows::installer::CONSOLE_FILES;
 
 #[cfg(windows)]
-fn package_file(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
+fn package_files(archive: &[u8]) -> Result<[Vec<u8>; 3], String> {
     use std::io::Read;
     let mut zip = zip::ZipArchive::new(io::Cursor::new(archive)).map_err(|e| e.to_string())?;
-    let index = (0..zip.len()).find(|&i| zip.by_index(i).is_ok_and(|f| f.is_file() && f.name().is_ok_and(|path| path.rsplit(['/', '\\']).next() == Some(name)))).ok_or_else(|| error_missing(name))?;
-    let mut file = zip.by_index(index).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::with_capacity(file.size() as usize);
-    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    Ok(bytes)
+    let names = [BINARY, CONSOLE_FILES[0], CONSOLE_FILES[1]];
+    let mut candidates = names.map(|_| Vec::new());
+    for index in 0..zip.len() {
+        let Ok(meta) = zip.by_index_data(index) else { continue };
+        if !meta.is_file() { continue; }
+        let Ok(path) = meta.name() else { continue };
+        let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+        if let Some(slot) = names.iter().position(|&expected| expected == name) { candidates[slot].push(index); }
+    }
+    let mut extract = |slot: usize| {
+        for &index in &candidates[slot] {
+            let Ok(mut file) = zip.by_index(index) else { continue };
+            let mut bytes = Vec::with_capacity(file.size() as usize);
+            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            return Ok(bytes);
+        }
+        Err(error_missing(names[slot]))
+    };
+    Ok([extract(0)?, extract(1)?, extract(2)?])
 }
 
 #[cfg(not(windows))]
@@ -136,11 +150,11 @@ fn unpack(archive: &[u8], exe: &Path) -> Result<(), String> {
     let dir = exe.parent().unwrap_or(Path::new("."));
     let name = exe.file_name().map_or_else(|| BINARY.to_owned(), |n| n.to_string_lossy().into_owned());
     #[cfg(windows)]
-    let executable = package_file(archive, BINARY)?;
+    let [executable, api, host] = package_files(archive)?;
     #[cfg(windows)]
     let files = [
-        (CONSOLE_FILES[0].to_owned(), package_file(archive, CONSOLE_FILES[0])?),
-        (CONSOLE_FILES[1].to_owned(), package_file(archive, CONSOLE_FILES[1])?),
+        (CONSOLE_FILES[0].to_owned(), api),
+        (CONSOLE_FILES[1].to_owned(), host),
         (name, executable),
     ];
     #[cfg(not(windows))]
@@ -371,7 +385,7 @@ fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Response>, wake: Wake, publi
 }
 
 pub fn deliver(owner: WindowId, id: WindowId, app: &mut aster_core::app::App, event: UpdateEvent) -> Option<aster_core::notifications::Notification> {
-    use aster_core::notifications::{Notification, Target};
+    use aster_core::notifications::Notification;
     use aster_core::i18n::t;
     if id == owner {
         app.on_update(event);
@@ -393,9 +407,7 @@ pub fn deliver(owner: WindowId, id: WindowId, app: &mut aster_core::app::App, ev
             app.extension_action(aster_core::extensions::Action::Notify(message));
             return None;
         }
-        let focus = app.cli_focused_id();
-        let tab = app.cli_panes().into_iter().find(|p| Some(p.id) == focus).map_or(0, |p| p.tab);
-        Some(Notification { target: Target::Tab(tab), withdrawn: None, title: t("Check for updates").into(), body: message, action: t("Open").into() })
+        Some(Notification { target: app.window_notification_target(), withdrawn: None, title: t("Check for updates").into(), body: message, action: t("Open").into() })
     }
 }
 
