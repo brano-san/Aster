@@ -68,7 +68,10 @@ fn import_files(mut profiles: Vec<Profile>, ssh: &str, app_dir: Option<&Path>, e
 
 fn openssh_profiles(ssh: &str, home: &Path) -> Vec<Profile> {
     let dir = home.join(".ssh");
-    aster_ssh::config::aliases_file(&dir, home).unwrap_or_default()
+    aster_ssh::config::aliases_file(&dir, home).unwrap_or_else(|e| {
+        tracing::warn!("{}: {e}", dir.join("config").display());
+        Vec::new()
+    })
         .iter()
         .map(|alias| aster_core::ssh::host_profile(alias, ssh))
         .collect()

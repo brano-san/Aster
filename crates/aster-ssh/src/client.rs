@@ -23,6 +23,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Mutex;
 
+#[path = "sftp_channel.rs"]
+mod sftp_channel;
+use sftp_channel::FileChannel;
+
 pub const FAILED: u32 = 255;
 #[derive(Debug)]
 pub(crate) enum SessionError {
@@ -74,8 +78,6 @@ impl From<String> for SessionError {
 impl From<&str> for SessionError {
     fn from(message: &str) -> Self { Self::Permanent(message.to_owned()) }
 }
-
-const MAX_JUMPS: usize = 8;
 
 pub type Resolver = fn(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>>;
 
@@ -195,7 +197,7 @@ fn start_session_io(req: Request, format_error: fn(&str) -> String, diagnostic: 
                         command = commands.recv() => {
                             let command = command.unwrap_or(Input::Close);
                             let closing = matches!(command, Input::Close);
-                            if closing { stop_shell.notify_one(); }
+                            if closing { stop_shell.cancel(); }
                             if relay.send(command).is_err() { break session.await; }
                             if closing {
                                 break tokio::time::timeout(Duration::from_millis(250), session).await.unwrap_or(Some(0));
@@ -235,6 +237,7 @@ type ConnectGate = (crossbeam_channel::Sender<()>, tokio::sync::oneshot::Receive
 
 #[derive(Clone, Default)]
 struct Incoming {
+    ended: tokio::sync::watch::Sender<bool>,
     #[cfg(test)]
     gate: Arc<std::sync::Mutex<Option<ConnectGate>>>,
     openings: Arc<crate::incoming::Openings>,
@@ -347,15 +350,14 @@ struct Entry {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct PoolKey {
+struct HopKey {
     host: String,
     port: u16,
     user: String,
-    jumps: Vec<String>,
+    deferred_command: Option<(String, String)>,
     command: Option<String>,
     proxy_factory: Option<usize>,
     proxy: Option<SshProxy>,
-    jump_profiles: Option<JumpProfiles>,
     auth: SshAuth,
     ssh_dir: PathBuf,
     identities: Vec<PathBuf>,
@@ -372,35 +374,41 @@ struct PoolKey {
     x11: bool,
 }
 
+type PoolKey = Vec<HopKey>;
+
 fn pool() -> &'static std::sync::Mutex<HashMap<PoolKey, Entry>> {
     static POOL: OnceLock<std::sync::Mutex<HashMap<PoolKey, Entry>>> = OnceLock::new();
     POOL.get_or_init(Default::default)
 }
 
-fn pool_key(dest: &Destination, req: &Request, factory: Option<ProxyFactory>) -> PoolKey {
-    PoolKey {
+fn hop_key(dest: &Destination, req: &Request, factory: Option<ProxyFactory>) -> HopKey {
+    let deferred_command = dest.proxy_command.as_ref().filter(|_| dest.user.trim().is_empty()).map(|cmd| (dest.name.clone(), cmd.clone()));
+    HopKey {
         host: dest.host.clone(), port: dest.port, user: dest.user.clone(),
-        jumps: dest.proxy_jump.clone(), command: dest.proxy_command_line(), proxy_factory: factory.map(|f| f as usize), ssh_dir: req.ssh_dir.clone(),
-        proxy: dest.proxy.clone(), jump_profiles: matches!(dest.proxy, Some(SshProxy::Jump { .. })).then(|| req.jump_profiles.clone()), auth: dest.auth,
+        deferred_command, command: dest.proxy_command_line(), proxy_factory: factory.map(|f| f as usize), ssh_dir: req.ssh_dir.clone(),
+        proxy: dest.proxy.clone().filter(|p| !matches!(p, SshProxy::Jump { .. })), auth: dest.auth,
         identities: dest.identity_files.clone(), agent: AgentSource::new(dest, req), use_agent: req.use_agent, verify_host_keys: req.verify_host_keys,
         forward_agent: forwards_agent(dest, req), forwards: dest.forwards.clone(), algorithms: dest.algorithms.clone(),
         keepalive_ms: dest.keepalive_ms, keepalive_count: dest.keepalive_count, ready_timeout_ms: dest.ready_timeout_ms, skip_banner: dest.skip_banner, x11: dest.x11,
     }
 }
 
-fn pooled(key: &PoolKey) -> Option<Arc<Conn>> {
+fn pooled(key: &[HopKey]) -> Option<Arc<Conn>> {
     pool().lock().ok()?.get(key)?.conn.upgrade()
 }
 
 async fn connection(dest: Destination, req: &Request, console: &Shared) -> Result<(Arc<Conn>, Option<PoolKey>), SessionError> {
-    let factory = console.lock().await.proxy_factory;
-    let shared = dest.reuse_session.unwrap_or(req.share);
-    let fresh = |dest: Destination| open(dest, req, console, factory, 0, shared);
-    if !shared {
-        return Ok((fresh(dest).await?, None));
-    }
+    let (factory, diagnostic) = {
+        let c = console.lock().await;
+        (c.proxy_factory, c.diagnostic)
+    };
     dest.checked_proxy_command()?;
-    let key = pool_key(&dest, req, factory);
+    let jumps = crate::route::jumps(&dest, req, diagnostic).await?;
+    let route = jumps.iter().chain(std::iter::once(&dest));
+    if !route.clone().all(|hop| hop.reuse_session.unwrap_or(req.share)) {
+        return Ok((open(dest, req, console, factory, &jumps, None, true).await?, None));
+    }
+    let key: PoolKey = route.map(|hop| hop_key(hop, req, factory)).collect();
     let gate = {
         let mut pool = pool().lock().map_err(|_| "connection pool is broken")?;
         pool.retain(|_, entry| entry.conn.strong_count() > 0 || Arc::strong_count(&entry.gate) > 1);
@@ -412,7 +420,7 @@ async fn connection(dest: Destination, req: &Request, console: &Shared) -> Resul
             return Ok((conn, Some(key)));
         }
     }
-    let conn = fresh(dest).await?;
+    let conn = open(dest, req, console, factory, &jumps, Some(&key), true).await?;
     if let Ok(mut p) = pool().lock() {
         p.entry(key).or_default().conn = Arc::downgrade(&conn);
     }
@@ -438,11 +446,17 @@ async fn run(req: Request, console: Console, files: crossbeam_channel::Sender<cr
 
 async fn context_destination(spec: &str, req: &Request, profile: &SshOptions, console: &Shared) -> Result<Destination, String> {
     let (spec, dir, home, term, profile) = (spec.to_owned(), req.ssh_dir.clone(), req.home.clone(), req.env_term.clone(), profile.clone());
-    let mut dest = crate::file_work::run(move || destination::resolve_file(&spec, &dir, &home, term.as_deref().unwrap_or("xterm-256color"), &profile)).await?;
+    let mut dest = crate::file_work::run(move || destination::try_resolve_file(&spec, &dir, &home, term.as_deref().unwrap_or("xterm-256color"), &profile)
+        .map_err(|e| format!("{}: {e}", dir.join("config").display()))).await??;
+    prompt_login(&mut dest, console).await?;
+    Ok(dest)
+}
+
+async fn prompt_login(dest: &mut Destination, console: &Shared) -> Result<(), String> {
     while dest.user.trim().is_empty() {
         dest.user = console.lock().await.ask("Login as: ", true).await.ok_or_else(String::new)?.trim().to_owned();
     }
-    Ok(dest)
+    Ok(())
 }
 
 async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Sender<crate::sftp::Reply>) -> Result<Option<u32>, SessionError> {
@@ -467,8 +481,8 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
         Err(e) => return Err(e.into()),
     };
     if req.profile.files_only == Some(true) {
-        let mut files = start_files(channel, replies, &conn).await?;
-        files.0.reads = reads;
+        let mut files = FileChannel::new(&conn, replies.clone(), reads);
+        files.attach(start_files(channel, replies, &conn).await?);
         return files_session(&conn, &mut *console.lock().await, files, &dest.host).await;
     }
     let mut forwards = conn.forwards.statuses.clone();
@@ -498,9 +512,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     let mut greeted = None;
     let mut sent_input = false;
     let mut refused = false;
-    let mut files: Option<SessionFiles> = None;
-    let mut opening = None;
-    let mut requests = crate::sftp::Pending::new(replies.clone());
+    let mut files = FileChannel::new(&conn, replies.clone(), reads.clone());
     let mut sending = std::pin::pin!(None);
     let mut con = console.lock().await;
     let sink = con.sink();
@@ -614,26 +626,8 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                     return Ok(code.or((!persistent).then_some(FAILED)));
                 }
             }
-            result = in_flight(Pin::new(&mut opening)) => {
-                opening = None;
-                let result: Result<SessionFiles, String> = result;
-                match result {
-                    Ok(mut opened) => {
-                        opened.0.reads = reads.clone();
-                        opened.0.dispatch_reads();
-                        requests.submit(&opened.0);
-                        files = Some(opened);
-                    }
-                    Err(error) => {
-                        reads.fail(&error, &replies);
-                        requests.fail(&error);
-                    }
-                }
-            }
-            _ = reads.wake.notified() => {
-                if let Some(f) = &files { f.0.dispatch_reads(); }
-                else if reads.pending() { opening.get_or_insert_with(|| Box::pin(open_files(&conn, replies.clone()))); }
-            }
+            _ = files.changed() => {}
+            _ = reads.wake.notified() => files.dispatch(),
             input = con.next() => match input {
                 Some(command @ (Input::Data(_) | Input::Transfer(..) | Input::Resize(..))) => {
                     #[cfg(test)]
@@ -645,14 +639,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                         if let Some(events) = &con.forwards { let _ = events.send(SshEvent::RemoteShell(aster_proto::remote_shell::Report::Error(aster_proto::remote_shell::Error::Unavailable))); }
                     }
                 }
-                Some(Input::Sftp(request)) => {
-                    if let Some(f) = &files {
-                        f.0.handle(request);
-                    } else {
-                        if let Err(request) = reads.enqueue(request, &replies) { requests.push(request); }
-                        opening.get_or_insert_with(|| Box::pin(open_files(&conn, replies.clone())));
-                    }
-                }
+                Some(Input::Sftp(request)) => files.submit(request),
                 Some(Input::Interactive(_) | Input::HostKey(_)) => {}
                 Some(Input::Forward(command)) => { let _ = conn.forwards.commands.send(command); }
                 Some(Input::Close) | None => {
@@ -675,21 +662,10 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     drop(hooks);
     if refused || greeted.is_some_and(|start| start.elapsed() <= Duration::from_secs(5)) && files_only_notice(&greeting, sent_input) {
         let _ = tx.close().await;
-        let files = match files {
-            Some(files) => files,
-            None => {
-                let pending = opening.unwrap_or_else(|| Box::pin(open_files(&conn, replies.clone())));
-                let mut opened = pending.await.map_err(|error| {
-                    reads.fail(&error, &replies);
-                    requests.fail(&error);
-                    let reason = if remembered { "The server refused to start the remote shell in the remembered folder." } else { "The server refused to start the remote shell." };
-                    format!("{reason} {error}")
-                })?;
-                opened.0.reads = reads.clone();
-                requests.submit(&opened.0);
-                opened
-            }
-        };
+        files.ready().await.map_err(|error| {
+            let reason = if remembered { "The server refused to start the remote shell in the remembered folder." } else { "The server refused to start the remote shell." };
+            format!("{reason} {error}")
+        })?;
         return files_session(&conn, &mut con, files, &dest.host).await;
     }
     Ok(if persistent || code.is_some() || conn.closed() { code } else { Some(0) })
@@ -730,25 +706,26 @@ fn files_only_notice(greeting: &[u8], sent_input: bool) -> bool {
     })
 }
 
-struct SessionFiles(crate::sftp::Files);
+struct SessionFiles(crate::sftp::Files, tokio::sync::oneshot::Receiver<()>);
 
 impl Drop for SessionFiles {
-    fn drop(&mut self) { self.0.cancel_all(); }
+    fn drop(&mut self) { self.0.retire(); }
 }
 
-async fn files_session(conn: &Conn, con: &mut Console, files: SessionFiles, host: &str) -> Result<Option<u32>, SessionError> {
+async fn files_session(conn: &Conn, con: &mut Console, mut files: FileChannel<'_>, host: &str) -> Result<Option<u32>, SessionError> {
     let mut forwards = conn.forwards.statuses.clone();
     if let Some(events) = &con.forwards { let _ = events.send(SshEvent::FilesOnly(host.to_owned())); }
-    files.0.dispatch_reads();
+    let reads = con.reads.clone();
+    let mut ended = conn.incoming.ended.subscribe();
     con.forward_status(forwards.borrow_and_update().clone());
-    let mut check = tokio::time::interval(Duration::from_secs(1));
     let code = loop {
         tokio::select! {
-            _ = check.tick() => if conn.closed() { break None; },
-            _ = files.0.reads.wake.notified() => files.0.dispatch_reads(),
+            _ = ended.wait_for(|closed| *closed) => break None,
+            _ = files.changed() => {}
+            _ = reads.wake.notified() => files.dispatch(),
             Ok(()) = forwards.changed() => con.forward_status(forwards.borrow_and_update().clone()),
             input = con.next() => match input {
-                Some(Input::Sftp(request)) => files.0.handle(request),
+                Some(Input::Sftp(request)) => files.submit(request),
                 Some(Input::Forward(command)) => { let _ = conn.forwards.commands.send(command); }
                 Some(Input::Close) | None => break Some(0),
                 Some(Input::RemoteShell(_)) => {
@@ -800,18 +777,17 @@ async fn open_files(conn: &Conn, replies: crossbeam_channel::Sender<crate::sftp:
 async fn start_files(channel: russh::Channel<client::Msg>, replies: crossbeam_channel::Sender<crate::sftp::Reply>, conn: &Conn) -> Result<SessionFiles, String> {
     let open = async {
         channel.request_subsystem(true, "sftp").await.map_err(|e| format!("the server has no SFTP: {e}"))?;
-        russh_sftp::client::SftpSession::new(channel.into_stream()).await.map_err(|e| format!("SFTP failed to start: {e}"))
+        let (stream, ended) = sftp_channel::Stream::monitor(channel.into_stream());
+        let session = russh_sftp::client::SftpSession::new(stream).await.map_err(|e| format!("SFTP failed to start: {e}"))?;
+        Ok::<_, String>((session, ended))
     };
-    let session = tokio::time::timeout(conn.timeout, open).await.map_err(|_| "SFTP startup timed out")??;
-    Ok(SessionFiles(crate::sftp::Files::with_slots(session, replies, conn.transfers.clone())))
+    let (session, ended) = tokio::time::timeout(conn.timeout, open).await.map_err(|_| "SFTP startup timed out")??;
+    Ok(SessionFiles(crate::sftp::Files::with_slots(session, replies, conn.transfers.clone()), ended))
 }
 
-fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, factory: Option<ProxyFactory>, depth: usize, shared: bool) -> Pin<Box<dyn Future<Output = Result<Arc<Conn>, SessionError>> + Send + 'a>> {
+fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, factory: Option<ProxyFactory>, jumps: &'a [Destination], key: Option<&'a [HopKey]>, primary: bool) -> Pin<Box<dyn Future<Output = Result<Arc<Conn>, SessionError>> + Send + 'a>> {
     Box::pin(async move {
         let diagnostic = console.lock().await.diagnostic;
-        if depth > MAX_JUMPS {
-            return Err(diagnostic(&Diagnostic::Jumps).into());
-        }
         let (preferred, warnings) = crate::algorithms::preferred(&dest.algorithms);
         for warning in warnings {
             console.lock().await.warn(&diagnostic(&warning));
@@ -823,25 +799,27 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, factory: O
             nodelay: true,
             ..Default::default()
         });
-        let via = if let Some(SshProxy::Jump { profile }) = &dest.proxy {
-            let (spec, options) = req.jump_profiles.get(profile).ok_or_else(|| format!("SSH jump profile '{profile}' was not found"))?;
-            console.lock().await.note(&format!("Connecting to {} through SSH profile {profile}", dest.host));
-            Some(context_destination(spec, req, options, console).await?)
-        } else if let Some((last, rest)) = dest.proxy_jump.split_last() {
-            console.lock().await.note(&format!("Connecting to {} through jump host {last}", dest.host));
-            let mut via = context_destination(last, req, &Default::default(), console).await?;
-            if !rest.is_empty() {
-                via.proxy_jump = rest.to_vec();
+        let jump = if let Some((via, prefix)) = jumps.split_last() {
+            if let Some(SshProxy::Jump { profile }) = &dest.proxy {
+                console.lock().await.note(&format!("Connecting to {} through SSH profile {profile}", dest.host));
+            } else {
+                console.lock().await.note(&format!("Connecting to {} through jump host {}", dest.host, via.name));
             }
-            Some(via)
-        } else { None };
-        let jump = if let Some(via) = via {
+            let prefix_key = key.map(|route| &route[..jumps.len()]);
+            let mut via = via.clone();
+            let prompted = via.user.trim().is_empty();
+            prompt_login(&mut via, console).await?;
             via.checked_proxy_command()?;
-            let shared = shared && via.reuse_session.unwrap_or(req.share);
-            let cached = shared.then(|| pool_key(&via, req, factory)).and_then(|key| pooled(&key));
+            let cached = if prompted {
+                prefix_key.and_then(|route| {
+                    let mut resolved = route.to_vec();
+                    resolved[prefix.len()] = hop_key(&via, req, factory);
+                    pooled(&resolved)
+                })
+            } else { prefix_key.and_then(pooled) };
             Some(match cached {
                 Some(conn) if !conn.closed() => conn,
-                _ => open(via, req, console, factory, depth + 1, shared).await?,
+                _ => open(via, req, console, factory, prefix, prefix_key, false).await?,
             })
         } else { None };
         let (confirmed, pending) = tokio::sync::oneshot::channel();
@@ -871,7 +849,7 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, factory: O
         auth?;
         let (forwards, mut worker) = ForwardWorker::new();
         let conn = Conn::new(handle, jump, incoming, forwards, Duration::from_millis(dest.ready_timeout_ms));
-        if depth == 0 {
+        if primary {
             start_forwards(&conn, &mut worker, &dest, console).await;
         }
         tokio::spawn(worker.run(Arc::downgrade(&conn)));
@@ -976,6 +954,10 @@ pub struct Client {
     accepted: Option<PublicKey>,
     pending: Option<tokio::sync::oneshot::Receiver<()>>,
     proxy_process: Option<tokio::process::Child>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) { self.incoming.ended.send_replace(true); }
 }
 
 impl Client {

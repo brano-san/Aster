@@ -1534,7 +1534,7 @@ fn shared_connection_limits_transfers_across_panes() {
     pane.wait_for("password: ");
     pane.send("secret\r");
     pane.wait_for("welcome");
-    let conn = pool().lock().unwrap().iter().find(|(k, _)| k.ssh_dir == dir).unwrap().1.conn.upgrade().unwrap();
+    let conn = pool().lock().unwrap().iter().find(|(k, _)| k.last().unwrap().ssh_dir == dir).unwrap().1.conn.upgrade().unwrap();
     let (send, receive) = crossbeam_channel::unbounded();
     let (ready, copies) = crossbeam_channel::unbounded();
     let resume = Arc::new(tokio::sync::Semaphore::new(0));
@@ -1791,7 +1791,7 @@ fn forward_connect_does_not_block_shell() {
     pane.wait_for("password: ");
     pane.send("secret\r");
     pane.wait_for("welcome");
-    let conn = pool().lock().unwrap().iter().find(|(k, _)| k.ssh_dir == dir).unwrap().1.conn.upgrade().unwrap();
+    let conn = pool().lock().unwrap().iter().find(|(k, _)| k.last().unwrap().ssh_dir == dir).unwrap().1.conn.upgrade().unwrap();
     let (start, started) = crossbeam_channel::bounded(1);
     let (resume, wait) = tokio::sync::oneshot::channel();
     conn.incoming.openings.no_timeout.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2120,4 +2120,180 @@ fn interactive_login_accepts_bounded_banners_before_success() {
             assert_eq!(shown.iter().filter(|message| message.as_slice() == "\x1b[2m…\x1b[0m\r\n".as_bytes()).count(), 1);
         }
     }
+}
+
+#[test]
+fn unreadable_root_config_never_dials_defaults() {
+    let dir = temp_ssh_dir();
+    let path = dir.join("config");
+    let mut req = request("ann@host".into(), dir.clone());
+    req.profile.remote_session = Some(true);
+    req.resolve = |_, _| Err(std::io::ErrorKind::WouldBlock.into());
+    let exit = || start(req.clone()).exit.recv_timeout(Duration::from_secs(8)).unwrap();
+    assert_eq!(exit(), None);
+    std::fs::write(&path, [0xff]).unwrap();
+    assert_eq!(exit(), Some(FAILED));
+    std::fs::File::create(&path).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+    assert_eq!(exit(), Some(FAILED));
+    assert!(crate::config::aliases_file(&dir, &dir).is_err());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(exit(), Some(FAILED));
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), &path).unwrap();
+        assert_eq!(exit(), Some(FAILED));
+    }
+}
+
+#[test]
+fn changed_jump_alias_reopens_route() {
+    let dir = temp_ssh_dir();
+    let (target, seen) = serve();
+    let (first, _one) = serve();
+    let (second, two) = serve();
+    let connect = |port| {
+        std::fs::write(dir.join("config"), format!("Host target\n HostName 127.0.0.1\n Port {target}\n User ann\n ProxyJump jump\nHost jump\n HostName 127.0.0.1\n Port {port}\n User ann\n")).unwrap();
+        let mut pane = factory_session("target".into(), &dir, None);
+        login(&mut pane);
+        login(&mut pane);
+        pane.wait_for("welcome");
+        pane
+    };
+    let _first = connect(first);
+    let _second = connect(second);
+    assert_eq!(seen.logins.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(two.tunnels.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn unrelated_profile_preserves_pool_hit() {
+    let (target, seen) = serve();
+    let (jump, _server) = serve();
+    let mut req = request(format!("ann@127.0.0.1:{target}"), temp_ssh_dir());
+    req.share = true;
+    req.verify_host_keys = false;
+    req.profile.proxy = Some(SshProxy::Jump { profile: "jump".into() });
+    Arc::make_mut(&mut req.jump_profiles).insert("jump".into(), (format!("ann@127.0.0.1:{jump}"), SshOptions::default()));
+    let mut first = Pane { conn: start(req.clone()), seen: String::new() };
+    login(&mut first);
+    login(&mut first);
+    first.wait_for("welcome");
+    Arc::make_mut(&mut req.jump_profiles).insert("other".into(), ("another".into(), SshOptions::default()));
+    let mut second = Pane { conn: start(req), seen: String::new() };
+    second.wait_for("welcome");
+    assert_eq!(seen.logins.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn file_channel_eof_reopens_without_shell_restart() {
+    use crate::sftp::{Request as FileRequest, Reply};
+    for only in [false, true] {
+        let root = temp_ssh_dir();
+        let (port, seen) = serve_files(Some(root));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        *seen.subsystem.lock().unwrap() = Some(tx);
+        let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+        req.verify_host_keys = false;
+        req.profile.files_only = Some(only);
+        let (conn, reads) = start_with_reads(req, str::to_owned, Diagnostic::english, None);
+        let mut pane = Pane { conn, seen: String::new() };
+        login(&mut pane);
+        let wait = Duration::from_secs(8);
+        let list = |id| {
+            let reply = reads.submit(id, FileRequest::List { id, paths: vec!["/".into()] }).unwrap().recv_timeout(wait).unwrap();
+            assert!(matches!(reply.reply, Reply::Listing { .. }));
+        };
+        list(1);
+        pane.conn.input.send(Input::Sftp(FileRequest::Mkdir { path: "/once".into() })).unwrap();
+        assert!(matches!(pane.conn.files.recv_timeout(wait).unwrap(), Reply::Changed { .. }));
+        let (handle, first) = rx.recv_timeout(wait).unwrap();
+        runtime().unwrap().block_on(async {
+            handle.eof(first).await.unwrap();
+            handle.close(first).await.unwrap();
+            tokio::time::timeout(wait, reads.0.retired.notified()).await.unwrap();
+        });
+        if !only {
+            pane.send("alive\r");
+            pane.wait_for("got:alive");
+        }
+        list(2);
+        let (_, second) = rx.recv_timeout(wait).unwrap();
+        assert_ne!(first, second);
+        assert!(pane.conn.files.is_empty());
+        assert_eq!(seen.logins.load(std::sync::atomic::Ordering::SeqCst), 1);
+        pane.conn.input.send(Input::Close).unwrap();
+        assert_eq!(pane.exit(), 0);
+    }
+}
+
+#[tokio::test]
+async fn persistent_proxy_transport_failure_retries() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (code, transient) in [(3, true), (4, true), (5, true), (503, true), (504, true), (2, false), (7, false), (403, false), (407, false), (500, false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let proxy = if code < 100 { SshProxy::Socks { address } } else { SshProxy::Http { address } };
+        let server = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            if code < 100 {
+                peer.read_exact(&mut [0; 3]).await.unwrap();
+                peer.write_all(&[5, 0]).await.unwrap();
+                peer.read_exact(&mut [0; 11]).await.unwrap();
+                peer.write_all(&[5, code as u8, 0, 1]).await.unwrap();
+            } else {
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") { header.push(peer.read_u8().await.unwrap()); }
+                peer.write_all(format!("HTTP/1.1 {code} Error\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        };
+        let client = crate::proxy::connect(&proxy, "host", 22, Request::default().resolve);
+        let ((), result) = tokio::join!(server, client);
+        let error = result.unwrap_err();
+        assert!(error.message().contains(&format!("returned {code}")));
+        assert_eq!(error.exit(true), (!transient).then_some(FAILED));
+        assert_eq!(error.exit(false), Some(FAILED));
+    }
+}
+
+#[test]
+fn unknown_open_retires_channel_after_other_edits_finish() {
+    use crate::sftp::{Request as FileRequest, Reply};
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"original").unwrap();
+    std::fs::write(root.join("other"), b"other").unwrap();
+    let (port, seen) = serve_files(Some(root.clone()));
+    seen.lose_open.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+    req.verify_host_keys = false;
+    let (conn, reads) = start_with_reads(req, str::to_owned, Diagnostic::english, None);
+    let mut pane = Pane { conn, seen: String::new() };
+    login(&mut pane);
+    let wait = Duration::from_secs(8);
+    let next = || loop {
+        let reply = pane.conn.files.recv_timeout(wait).unwrap();
+        if !matches!(reply, Reply::Progress { .. }) { break reply; }
+    };
+    let edit = |id, path: &str| {
+        pane.conn.input.send(Input::Sftp(FileRequest::Edit { id, remote: path.into(), dir: temp_ssh_dir() })).unwrap();
+        let Reply::Editing { local, .. } = next() else { panic!() };
+        local
+    };
+    let local = edit(1, "/conf");
+    let other = edit(2, "/other");
+    std::fs::write(&local, b"my edit").unwrap();
+    assert!(matches!(next(), Reply::SaveFailed { id: 1, .. }));
+    assert!(matches!(next(), Reply::Failed { id: Some(1), .. }));
+    assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"original");
+    assert_eq!(std::fs::read(local).unwrap(), b"my edit");
+    assert_eq!(std::fs::read(other).unwrap(), b"other");
+    pane.conn.input.send(Input::Sftp(FileRequest::Cancel { id: 2 })).unwrap();
+    assert!(matches!(next(), Reply::Failed { id: Some(2), .. }));
+    runtime().unwrap().block_on(async {
+        tokio::time::timeout(wait, reads.0.retired.notified()).await.unwrap();
+    });
+    let list = reads.submit(3, FileRequest::List { id: 3, paths: vec!["/".into()] }).unwrap();
+    assert!(matches!(list.recv_timeout(wait).unwrap().reply, Reply::Listing { id: 3, .. }));
+    assert_eq!(seen.logins.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

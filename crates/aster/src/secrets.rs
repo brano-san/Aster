@@ -59,7 +59,7 @@ pub struct VaultUpdate {
 }
 
 pub type Reply<T> = Box<dyn FnOnce(T) + Send>;
-type ResolveKey = Box<dyn FnOnce() -> Option<String> + Send>;
+type ResolveKey = Box<dyn FnOnce() -> std::io::Result<Option<String>> + Send>;
 type SaveSettings = Box<dyn FnOnce(&str, aster_core::config::Config) -> Option<(String, u32)> + Send>;
 type SettingsSlot = std::sync::Mutex<Option<SaveSettings>>;
 type SyncConfig = Box<dyn FnOnce(&str) -> Option<(String, u32)> + Send>;
@@ -309,7 +309,7 @@ impl Secrets {
         self.update(key, Some(value), done);
     }
 
-    pub(crate) fn resolve_key(&self, resolve: impl FnOnce() -> Option<String> + Send + 'static, done: impl FnOnce(UseResult) + Send + 'static) {
+    pub(crate) fn resolve_key(&self, resolve: impl FnOnce() -> std::io::Result<Option<String>> + Send + 'static, done: impl FnOnce(UseResult) + Send + 'static) {
         if let Some(Request::ResolveKey(_, done)) = self.send(Request::ResolveKey(Box::new(resolve), Box::new(done))) {
             done(Err(VaultIssue::Unavailable));
         }
@@ -423,7 +423,10 @@ impl Store {
                 }
                 Request::Use(action, passphrase, _, done) => done(self.use_secret(action, passphrase.map(Sensitive).as_deref())),
                 Request::Write(key, value, done) => done(self.write(key, value)),
-                Request::ResolveKey(resolve, done) => done(Ok(resolve())),
+                Request::ResolveKey(resolve, done) => done(resolve().map_err(|e| {
+                    tracing::warn!("cannot resolve SSH password key: {e}");
+                    VaultIssue::Unavailable
+                })),
                 Request::SyncConfig(load) => {
                     if let Some((sealed, minutes)) = load(&self.sealed) {
                         let preview_closed = self.minutes != minutes && self.preview.take().is_some();

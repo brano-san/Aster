@@ -63,10 +63,17 @@ pub fn resolve(spec: &str, cx: &Context) -> Destination {
 }
 
 pub fn resolve_file(spec: &str, ssh_dir: &Path, home: &Path, default_term: &str, profile: &SshOptions) -> Destination {
-    let config = std::fs::read_to_string(ssh_dir.join("config")).unwrap_or_default();
+    try_resolve_file(spec, ssh_dir, home, default_term, profile).unwrap_or_else(|e| {
+        tracing::warn!("{}: {e}", ssh_dir.join("config").display());
+        resolved(split(spec), config::HostEntry::default(), ssh_dir, home, "", default_term, profile)
+    })
+}
+
+pub fn try_resolve_file(spec: &str, ssh_dir: &Path, home: &Path, default_term: &str, profile: &SshOptions) -> std::io::Result<Destination> {
+    let config = config::read_root(ssh_dir)?;
     let parts = split(spec);
     let entry = config::resolve_disk(&config, ssh_dir, home, &parts.1);
-    resolved(parts, entry, ssh_dir, home, "", default_term, profile)
+    Ok(resolved(parts, entry, ssh_dir, home, "", default_term, profile))
 }
 
 pub fn resolve_options(spec: &str, cx: &Context, profile: &SshOptions) -> Destination {

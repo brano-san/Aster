@@ -83,7 +83,7 @@ pub struct Console {
     #[cfg(test)]
     pub(crate) io: std::sync::Arc<TestIo>,
     pub(crate) out: std::sync::Arc<Sender<Vec<u8>>>,
-    pub(crate) stop_shell: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) stop_shell: tokio_util::sync::CancellationToken,
     pub(crate) flow: Option<std::sync::Arc<crate::output::Flow>>,
     pub(crate) input: Option<UnboundedReceiver<Input>>,
     pub size: (u16, u16),

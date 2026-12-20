@@ -5,14 +5,14 @@ async fn two_slow_tree_walks_do_not_stop_ssh_or_cancel() {
     let network = std::thread::current().id();
     let (seen, mut entered) = tokio::sync::mpsc::unbounded_channel();
     let (release, locked) = crossbeam_channel::bounded::<()>(0);
-    let cancel = Notify::new();
+    let cancel = CancellationToken::new();
     let start = || {
         let (seen, locked) = (seen.clone(), locked.clone());
         cancellable(Some(&cancel), move |stop| {
             let on_network = std::thread::current().id() == network;
             seen.send(on_network).unwrap();
             if !on_network { let _ = locked.recv(); }
-            if crate::sftp::cancelled(stop) { Err("cancelled".into()) } else { Ok(()) }
+            if stop.is_cancelled() { Err("cancelled".into()) } else { Ok(()) }
         })
     };
     let tasks = async { tokio::join!(start(), start()) };
@@ -24,7 +24,7 @@ async fn two_slow_tree_walks_do_not_stop_ssh_or_cancel() {
     }
     assert!(entered.is_empty());
     assert_eq!(tokio::spawn(async { 42 }).await.unwrap(), 42);
-    cancel.notify_waiters();
+    cancel.cancel();
     tokio::select! {
         biased;
         _ = &mut tasks => panic!("a walk returned before the blocked read finished"),
@@ -43,7 +43,7 @@ async fn cancelled_slot_wait_never_starts_the_worker() {
     let held = slots.acquire().await.unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let cancel = Notify::new();
+    let cancel = CancellationToken::new();
     let work = TEST_SLOTS.scope(slots.clone(), cancellable(Some(&cancel), move |_| {
         count.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -54,7 +54,7 @@ async fn cancelled_slot_wait_never_starts_the_worker() {
         _ = &mut work => panic!(),
         _ = std::future::ready(()) => {}
     }
-    cancel.notify_one();
+    cancel.cancel();
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), work).await.unwrap();
     assert_eq!(result, Err("cancelled".into()));
     drop(held);

@@ -12,6 +12,25 @@ fn transfer_length_error(message: &str) -> Option<String> {
 }
 
 pub fn ssh_error(message: &str) -> String {
+    if let Some(detail) = message.strip_suffix(". Remote state unknown, check the file before retrying") {
+        return tf("{error}. Remote state unknown, check the file before retrying", &[("error", detail)]);
+    }
+    if let Some((path, reason)) = message.rsplit_once(": ") {
+        let translated = match reason {
+            "target changed during upload" => Some(t("target changed during upload")),
+            "target changed since download" => Some(t("target changed since download")),
+            "target disappeared after upload" => Some(t("target disappeared after upload")),
+            "SSH config is not a regular file" => Some(t("SSH config is not a regular file")),
+            "SSH config exceeds 16 MiB" => Some(t("SSH config exceeds 16 MiB")),
+            _ => None,
+        };
+        if let Some(error) = translated { return tf("{path}: {error}", &[("path", path), ("error", error)]); }
+    }
+    if message == "SFTP channel closed" { return t("SFTP channel closed").to_owned(); }
+    if message == "SFTP directory read timed out" { return t("SFTP directory read timed out").to_owned(); }
+    if let Some((target, detail)) = message.rsplit_once(": cannot truncate: ") {
+        return tf("{target}: cannot truncate: {error}", &[("target", target), ("error", detail)]);
+    }
     if let Some(detail) = message.strip_prefix("The remote file may be incomplete: ") {
         let translated = transfer_length_error(detail);
         return tf("The remote file may be incomplete: {error}", &[("error", translated.as_deref().unwrap_or(detail))]);

@@ -3,6 +3,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use aster_proto::ssh::AlgorithmOptions;
 
+#[path = "config_virtual.rs"]
+mod virtual_includes;
+pub use virtual_includes::VirtualIncludes;
+
 const MAX_INCLUDE_DEPTH: usize = 16;
 const MAX_INCLUDES: usize = 1024;
 const MAX_INCLUDE_BYTES: usize = 16 * 1024 * 1024;
@@ -76,14 +80,37 @@ pub fn aliases(text: &str, ssh_dir: &Path, home: &Path, read: &dyn Fn(&Path) -> 
     alias_index(&blocks(text, ssh_dir, home, Reader::Callback(read), true)).0
 }
 
+pub(crate) fn read_root(ssh_dir: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    let path = ssh_dir.join("config");
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(String::new()),
+        other => other?,
+    };
+    let meta = if meta.is_symlink() { path.metadata()? } else { meta };
+    let check = |meta: &std::fs::Metadata| {
+        if !meta.is_file() { return Err(Error::new(ErrorKind::InvalidData, "SSH config is not a regular file")); }
+        if meta.len() > MAX_INCLUDE_BYTES as u64 { return Err(Error::new(ErrorKind::InvalidData, "SSH config exceeds 16 MiB")); }
+        Ok(())
+    };
+    check(&meta)?;
+    let file = std::fs::File::open(path)?;
+    check(&file.metadata()?)?;
+    let mut text = String::new();
+    file.take(MAX_INCLUDE_BYTES as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > MAX_INCLUDE_BYTES { return Err(Error::new(ErrorKind::InvalidData, "SSH config exceeds 16 MiB")); }
+    Ok(text)
+}
+
 pub fn aliases_file(ssh_dir: &Path, home: &Path) -> std::io::Result<Vec<String>> {
-    let text = std::fs::read_to_string(ssh_dir.join("config"))?;
+    let text = read_root(ssh_dir)?;
     Ok(alias_index(&blocks(&text, ssh_dir, home, Reader::Disk, true)).0)
 }
 
 #[derive(Clone, Copy)]
 enum Reader<'a> {
     Disk,
+    Virtual(&'a VirtualIncludes<'a>),
     Callback(&'a dyn Fn(&Path) -> Option<String>),
 }
 
@@ -108,6 +135,10 @@ impl Includes {
 
     fn read(&mut self, path: &Path, reader: Reader<'_>) -> Option<String> {
         match reader {
+            Reader::Virtual(files) => {
+                let text = files.read(path)?;
+                self.account(text.len()).then(|| text.to_owned())
+            }
             Reader::Callback(read) => {
                 let text = read(path)?;
                 self.account(text.len()).then_some(text)
@@ -130,7 +161,11 @@ pub fn parse(
     home: &Path,
     read: &dyn Fn(&Path) -> Option<String>,
 ) -> Vec<HostEntry> {
-    let blocks = blocks(text, ssh_dir, home, Reader::Callback(read), false);
+    parse_with(text, ssh_dir, home, Reader::Callback(read))
+}
+
+fn parse_with(text: &str, ssh_dir: &Path, home: &Path, reader: Reader<'_>) -> Vec<HostEntry> {
+    let blocks = blocks(text, ssh_dir, home, reader, false);
     let (names, index) = alias_index(&blocks);
     let mut entries: Vec<_> = names.into_iter().map(|alias| HostEntry { alias, ..HostEntry::default() }).collect();
     let mut seen = vec![usize::MAX; entries.len()];
@@ -226,7 +261,7 @@ fn collect(
                 }
                 'tokens: for token in tokenize(rest) {
                     if includes.count >= MAX_INCLUDES { break; }
-                    let paths = include_paths(&token, ssh_dir, home, MAX_INCLUDES - includes.count);
+                    let paths = include_paths(&token, ssh_dir, home, MAX_INCLUDES - includes.count, read);
                     if paths.is_empty() { includes.count += 1; }
                     for path in paths {
                         if includes.count >= MAX_INCLUDES { break 'tokens; }
@@ -301,7 +336,7 @@ fn resolve_path(token: &str, ssh_dir: &Path, home: &Path) -> PathBuf {
     }
 }
 
-fn include_paths(token: &str, ssh_dir: &Path, home: &Path, limit: usize) -> Vec<PathBuf> {
+fn include_paths(token: &str, ssh_dir: &Path, home: &Path, limit: usize, reader: Reader<'_>) -> Vec<PathBuf> {
     if !token.contains(['*', '?', '[']) {
         return vec![resolve_path(token, ssh_dir, home)];
     }
@@ -315,6 +350,9 @@ fn include_paths(token: &str, ssh_dir: &Path, home: &Path, limit: usize) -> Vec<
         Path::new(&glob::Pattern::escape(base)).join(relative).to_string_lossy().into_owned()
     };
     let options = glob::MatchOptions { require_literal_leading_dot: true, ..glob::MatchOptions::new() };
+    if let Reader::Virtual(files) = reader {
+        return files.expand(&pattern, options, limit);
+    }
     glob::glob_with(&pattern, options).into_iter().flatten().filter_map(Result::ok).filter(|path| path.is_file()).take(limit).collect()
 }
 

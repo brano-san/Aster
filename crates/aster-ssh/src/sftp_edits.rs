@@ -1,10 +1,11 @@
-use crate::sftp::{cancelled, ReadClient, Reply};
+use tokio_util::sync::CancellationToken;
+use crate::sftp::{ReadClient, Reply};
 use crossbeam_channel::Sender;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::oneshot;
 
 const MAX_PENDING: usize = 8;
 
@@ -68,9 +69,9 @@ impl Edits {
         self.0.lock().unwrap().pending.remove(&id);
     }
 
-    pub fn reserve(&self, id: u64, cancel: &Notify) -> Result<Slot<'_>, String> {
+    pub fn reserve(&self, id: u64, cancel: &CancellationToken) -> Result<Slot<'_>, String> {
         let mut state = self.0.lock().unwrap();
-        if state.closed || cancelled(cancel) { return Err("cancelled".into()); }
+        if state.closed || cancel.is_cancelled() { return Err("cancelled".into()); }
         if state.enabled {
             if state.pending.len() >= MAX_PENDING || state.pending.contains_key(&id) { return Err("transfer queue limit exceeded".into()); }
             state.pending.insert(id, None);
@@ -80,11 +81,11 @@ impl Edits {
 }
 
 impl Slot<'_> {
-    pub async fn hand_over(self, replies: &Sender<Reply>, local: &Path, cancel: &Notify, timeout: Duration) -> Result<(), String> {
+    pub async fn hand_over(self, replies: &Sender<Reply>, local: &Path, cancel: &CancellationToken, timeout: Duration) -> Result<(), String> {
         let id = self.id;
         let mut receive = {
             let mut state = self.edits.0.lock().unwrap();
-            if state.closed || cancelled(cancel) { return Err("cancelled".into()); }
+            if state.closed || cancel.is_cancelled() { return Err("cancelled".into()); }
             if self.enabled {
                 let (claim, rx) = oneshot::channel();
                 *state.pending.get_mut(&id).ok_or("cancelled")? = Some(Pending { path: local.into(), claim });
@@ -95,7 +96,7 @@ impl Slot<'_> {
         let Some(rx) = &mut receive else { return Ok(()) };
         tokio::select! {
             result = &mut *rx => return result.map_err(|_| "cancelled".into()),
-            _ = cancel.notified() => cancel.notify_one(),
+            _ = cancel.cancelled() => (),
             _ = tokio::time::sleep(timeout) => (),
         };
         self.edits.revoke(id);

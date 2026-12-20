@@ -1,3 +1,4 @@
+use tokio_util::sync::CancellationToken;
 use crate::sftp::{until_cancelled, Files, Reply, Request, ViewError, MAX_PATH_BYTES};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::collections::VecDeque;
@@ -40,7 +41,7 @@ pub struct ReadReply {
 }
 
 pub struct ReadLease {
-    cancel: Arc<Notify>,
+    cancel: Arc<CancellationToken>,
     queue: std::sync::Weak<Queue>,
     index: usize,
     _permit: Option<OwnedSemaphorePermit>,
@@ -62,7 +63,7 @@ struct Ticket {
 struct Read {
     request: Request,
     ticket: Option<Ticket>,
-    cancel: Arc<Notify>,
+    cancel: Arc<CancellationToken>,
 }
 
 impl Read {
@@ -78,7 +79,7 @@ impl Read {
 
 struct Lane {
     waiting: VecDeque<Read>,
-    current: Option<(Option<u64>, Arc<Notify>)>,
+    current: Option<(Option<u64>, Arc<CancellationToken>)>,
     running: bool,
     budget: Arc<Semaphore>,
 }
@@ -91,6 +92,7 @@ impl Default for Lane {
 
 #[derive(Default)]
 struct State {
+    generation: u64,
     lanes: [Lane; 3],
     bytes: usize,
     closed: bool,
@@ -99,7 +101,7 @@ struct State {
 impl State {
     fn invalidate(&mut self, index: usize) {
         let lane = &mut self.lanes[index];
-        if let Some((_, cancel)) = lane.current.take() { cancel.notify_one(); }
+        if let Some((_, cancel)) = lane.current.take() { cancel.cancel(); }
         for old in lane.waiting.drain(..) { self.bytes -= old.request.path_bytes(); }
     }
 
@@ -111,7 +113,7 @@ impl State {
         let lane = &mut self.lanes[index];
         if bytes > MAX_PATH_BYTES - self.bytes || lane.waiting.len() == WAITING { return Err(request); }
         self.bytes += bytes;
-        let cancel = Arc::new(Notify::new());
+        let cancel = Arc::new(CancellationToken::new());
         if index != DOCUMENT { lane.current = Some((ticket.as_ref().map(|t| t.id), cancel.clone())); }
         lane.waiting.push_back(Read { request, ticket, cancel });
         Ok(())
@@ -123,6 +125,8 @@ pub(crate) struct Queue {
     pub edits: crate::sftp_edits::Edits,
     state: Mutex<State>,
     pub wake: Notify,
+    #[cfg(test)]
+    pub retired: Notify,
 }
 
 pub struct ReadClient(pub(crate) Arc<Queue>, Arc<Owner>);
@@ -162,9 +166,13 @@ impl ReadClient {
 }
 
 impl Queue {
-    pub fn navigation_replaced(&self, cancel: &Notify) -> bool {
+    pub fn navigation_replaced(&self, cancel: &CancellationToken) -> bool {
         let state = self.state.lock().unwrap();
         state.closed || state.lanes[NAVIGATION].current.as_ref().is_some_and(|(_, active)| !std::ptr::eq(active.as_ref(), cancel))
+    }
+
+    pub fn idle(&self) -> bool {
+        self.state.lock().unwrap().lanes.iter().all(|lane| !lane.running)
     }
 
     pub fn pending(&self) -> bool {
@@ -182,7 +190,22 @@ impl Queue {
         state.bytes = 0;
     }
 
+    pub fn retire(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+        for (index, lane) in state.lanes.iter_mut().enumerate() {
+            if lane.running && (index == DOCUMENT || lane.waiting.is_empty()) {
+                if let Some((_, cancel)) = &lane.current { cancel.cancel(); }
+            }
+            lane.running = false;
+        }
+        #[cfg(test)]
+        self.retired.notify_one();
+        if state.lanes.iter().any(|lane| !lane.waiting.is_empty()) { self.wake.notify_one(); }
+    }
+
     pub fn close(&self) {
+        self.edits.close();
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         for i in 0..state.lanes.len() { state.invalidate(i); }
@@ -201,21 +224,25 @@ impl Queue {
 impl Files {
     pub(crate) fn dispatch_reads(&self) {
         let mut state = self.reads.state.lock().unwrap();
+        let generation = state.generation;
         for (index, lane) in state.lanes.iter_mut().enumerate() {
             if !lane.running && !lane.waiting.is_empty() {
                 lane.running = true;
-                tokio::spawn(self.clone().read_next(index, lane.budget.clone()));
+                tokio::spawn(self.clone().read_next(index, generation, lane.budget.clone()));
             }
         }
     }
 
-    async fn read_next(self, index: usize, budget: Arc<Semaphore>) {
+    async fn read_next(self, index: usize, generation: u64, budget: Arc<Semaphore>) {
         loop {
             let read = {
                 let mut state = self.reads.state.lock().unwrap();
+                if generation != state.generation { return; }
                 let lane = &mut state.lanes[index];
                 let Some(read) = lane.waiting.pop_front() else {
                     lane.running = false;
+                    drop(state);
+                    if self.recycle_pending() { self.reads.wake.notify_one(); }
                     return;
                 };
                 if index == DOCUMENT { lane.current = Some((None, read.cancel.clone())); }
@@ -233,16 +260,27 @@ impl Files {
                 Ok((reply, permit))
             }).await;
             if let Ok((reply, permit)) = result {
-                self.publish_read(index, read, reply, permit).await;
+                self.publish_read(index, generation, read, reply, permit).await;
+            } else if self.reads.state.lock().unwrap().generation != generation {
+                let reply = read.request.failure("SFTP channel closed".into());
+                read.send(reply, None, &self.reads, &self.replies);
+                return;
             }
         }
     }
 
-    async fn publish_read(&self, index: usize, read: Read, mut reply: Reply, permit: OwnedSemaphorePermit) {
+    async fn publish_read(&self, index: usize, generation: u64, read: Read, mut reply: Reply, permit: OwnedSemaphorePermit) {
         loop {
             {
                 let state = self.reads.state.lock().unwrap();
-                if state.closed || state.lanes[index].current.as_ref().is_none_or(|(_, c)| !Arc::ptr_eq(c, &read.cancel)) { return; }
+                if state.closed { return; }
+                if state.generation != generation {
+                    let failure = read.request.failure("SFTP channel closed".into());
+                    drop(state);
+                    read.send(failure, None, &self.reads, &self.replies);
+                    return;
+                }
+                if state.lanes[index].current.as_ref().is_none_or(|(_, c)| !Arc::ptr_eq(c, &read.cancel)) { return; }
                 if read.ticket.is_some() {
                     read.send(reply, Some(permit), &self.reads, &self.replies);
                     return;
@@ -253,7 +291,7 @@ impl Files {
                 }
             }
             tokio::select! {
-                _ = read.cancel.notified() => return,
+                _ = read.cancel.cancelled() => continue,
                 _ = tokio::time::sleep(std::time::Duration::from_millis(16)) => {}
             }
         }

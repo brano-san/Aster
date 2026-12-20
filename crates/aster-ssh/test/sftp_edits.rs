@@ -5,7 +5,7 @@ async fn pending_edits_are_bounded_and_expire() {
     let queue = std::sync::Arc::default();
     let client = ReadClient::new(std::sync::Arc::clone(&queue));
     client.require_edit_claims();
-    let cancel = Notify::new();
+    let cancel = CancellationToken::new();
     let edits = &queue.edits;
     let mut held: Vec<_> = (0..MAX_PENDING as u64).map(|id| edits.reserve(id, &cancel).unwrap()).collect();
     assert!(edits.reserve(100, &cancel).is_err());

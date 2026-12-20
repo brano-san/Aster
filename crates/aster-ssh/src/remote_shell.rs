@@ -177,12 +177,12 @@ async fn apply(conn: &Conn, plan: Plan) -> Result<Report, Error> {
 }
 
 pub(super) struct Worker {
-    stop: Arc<tokio::sync::Notify>,
+    stop: tokio_util::sync::CancellationToken,
     commands: mpsc::Sender<Command>,
 }
 
 impl Drop for Worker {
-    fn drop(&mut self) { self.stop.notify_one(); }
+    fn drop(&mut self) { self.stop.cancel(); }
 }
 
 impl Worker {
@@ -194,7 +194,7 @@ impl Worker {
     }
 }
 
-pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent>, stop: Arc<tokio::sync::Notify>) -> Worker {
+pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent>, stop: tokio_util::sync::CancellationToken) -> Worker {
     let closed = stop.clone();
     let (send, mut receive) = mpsc::channel(4);
     tokio::spawn(async move {
@@ -202,7 +202,7 @@ pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent
         loop {
             let command = tokio::select! {
                 biased;
-                _ = closed.notified() => break,
+                _ = closed.cancelled() => break,
                 command = receive.recv() => match command { Some(command) => command, None => break },
             };
             let result = match command {
@@ -210,17 +210,17 @@ pub(super) fn worker(conn: Arc<Conn>, events: crossbeam_channel::Sender<SshEvent
                     pending = None;
                     tokio::select! {
                         biased;
-                        _ = closed.notified() => break,
+                        _ = closed.cancelled() => break,
                         result = preview(&conn, install) => result.map(|(plan, report)| { pending = plan; report }),
                     }
                 }
                 Command::SessionInfo => tokio::select! {
                     biased;
-                    _ = closed.notified() => break,
+                    _ = closed.cancelled() => break,
                     result = execute(&conn, SESSION_INFO, &[], 65536) => result.map(|out| Report::SessionInfo(String::from_utf8_lossy(&out).into_owned())),
                 },
                 Command::Apply(token) => match pending.take().filter(|p| p.token == token) {
-                    Some(_) if crate::sftp::cancelled(&closed) => break,
+                    Some(_) if closed.is_cancelled() => break,
                     Some(plan) => apply(&conn, plan).await,
                     None => Err(Error::Expired),
                 },

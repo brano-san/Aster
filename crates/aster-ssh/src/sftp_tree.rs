@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use crate::sftp::{exclusive_upload, file_is_missing, join, local_name, reserve_name, until_cancelled, upload_create_error};
 use tokio::io::AsyncWriteExt;
 use crate::sftp_transfer::Transfer;
-use tokio::sync::Notify;
+use crate::sftp_writes::Batch;
+use crate::sftp_dirs::Directories;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Size {
@@ -40,6 +42,10 @@ impl TreeBudget {
 }
 
 async fn remote_tree(s: &SftpSession, path: &str) -> Result<Vec<(String, russh_sftp::client::fs::Metadata)>, String> {
+    walk(s, path, None).await
+}
+
+async fn walk(s: &SftpSession, path: &str, directories: Option<&Directories>) -> Result<Vec<(String, russh_sftp::client::fs::Metadata)>, String> {
     let mut pending = vec![(path.to_owned(), 0)];
     let mut budget = TreeBudget::default();
     budget.include(0, path.len())?;
@@ -51,7 +57,11 @@ async fn remote_tree(s: &SftpSession, path: &str) -> Result<Vec<(String, russh_s
         }).await?;
         for (path, depth, meta) in items.into_iter().flatten() {
             if meta.is_dir() && !meta.is_symlink() {
-                for entry in s.read_dir(&path).await.map_err(|e| format!("{path}: {e}"))? {
+                let directory = match directories {
+                    Some(owner) => owner.tree(&path).await,
+                    None => s.read_dir(&path).await.map_err(|e| e.to_string()),
+                }.map_err(|e| format!("{path}: {e}"))?;
+                for entry in directory {
                     let name = entry.file_name();
                     if name == "." || name == ".." { continue; }
                     if !crate::sftp::remote_component(&name) { return Err(format!("{path}: invalid entry name {name:?}")); }
@@ -81,22 +91,22 @@ async fn batch<T, R, F: std::future::Future<Output = Result<R, String>>>(pending
 
 type LocalTree = Vec<(PathBuf, std::fs::Metadata)>;
 
-async fn scan(path: &Path, cancel: Option<&Notify>) -> Result<LocalTree, String> {
+async fn scan(path: &Path, cancel: Option<&CancellationToken>) -> Result<LocalTree, String> {
     let path = path.to_owned();
     crate::file_work::cancellable(cancel, move |stop| local_tree(&path, stop)).await
 }
 
-fn local_tree(path: &Path, stop: &Notify) -> Result<LocalTree, String> {
+fn local_tree(path: &Path, stop: &CancellationToken) -> Result<LocalTree, String> {
     let mut pending = vec![(path.to_owned(), 0)];
     let mut budget = TreeBudget::default();
     budget.include(0, path.as_os_str().len())?;
     let mut entries = Vec::new();
     while let Some((path, depth)) = pending.pop() {
-        if crate::sftp::cancelled(stop) { return Err("cancelled".into()); }
+        if stop.is_cancelled() { return Err("cancelled".into()); }
         let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if meta.is_dir() && !meta.is_symlink() {
             for entry in std::fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))? {
-                if crate::sftp::cancelled(stop) { return Err("cancelled".into()); }
+                if stop.is_cancelled() { return Err("cancelled".into()); }
                 let child = entry.map_err(|e| format!("{}: {e}", path.display()))?.path();
                 budget.include(depth + 1, child.as_os_str().len())?;
                 pending.push((child, depth + 1));
@@ -134,18 +144,18 @@ fn local_totals(entries: &LocalTree) -> Size {
 }
 
 pub async fn remove(s: &SftpSession, path: &str) -> Result<Size, String> {
-    remove_with_cancel(s, path, None).await
+    remove_with_cancel(s, path, None, Batch::default(), None).await
 }
 
-pub(super) async fn remove_with_cancel(s: &SftpSession, path: &str, cancel: Option<&Notify>) -> Result<Size, String> {
+pub(super) async fn remove_with_cancel(s: &SftpSession, path: &str, cancel: Option<&CancellationToken>, mut batch: Batch<'_>, directories: Option<&Directories>) -> Result<Size, String> {
     let mut result = Size::default();
-    for (path, meta) in cancellable(cancel, remote_tree(s, path)).await?.into_iter().rev() {
+    for (path, meta) in cancellable(cancel, walk(s, path, directories)).await?.into_iter().rev() {
         check_owner(cancel, result.files + result.dirs)?;
         if meta.is_dir() && !meta.is_symlink() {
-            s.remove_dir(&path).await.map_err(|e| format!("{path}: {e}"))?;
+            batch.apply(s.remove_dir(&path)).await.map_err(|e| format!("{path}: {e}"))?;
             result.dirs += 1;
         } else {
-            s.remove_file(&path).await.map_err(|e| format!("{path}: {e}"))?;
+            batch.apply(s.remove_file(&path)).await.map_err(|e| format!("{path}: {e}"))?;
             result.files += 1;
             if !meta.is_symlink() { result.bytes = result.bytes.saturating_add(meta.size.unwrap_or(0)); }
         }
@@ -154,16 +164,16 @@ pub(super) async fn remove_with_cancel(s: &SftpSession, path: &str, cancel: Opti
 }
 
 pub async fn chmod(s: &SftpSession, path: &str, mode: u32, recursive: bool) -> Result<u64, String> {
-    chmod_with_cancel(s, path, mode, recursive, None).await
+    chmod_with_cancel(s, path, mode, recursive, None, Batch::default(), None).await
 }
 
-fn check_owner(cancel: Option<&Notify>, count: u64) -> Result<(), String> {
-    if cancel.is_some_and(crate::sftp::cancelled) { return Err(format!("cancelled after {count} changes")); }
+fn check_owner(cancel: Option<&CancellationToken>, count: u64) -> Result<(), String> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) { return Err(format!("cancelled after {count} changes")); }
     Ok(())
 }
 
-pub(super) async fn chmod_with_cancel(s: &SftpSession, path: &str, mode: u32, recursive: bool, cancel: Option<&Notify>) -> Result<u64, String> {
-    let entries = if recursive { cancellable(cancel, remote_tree(s, path)).await? } else {
+pub(super) async fn chmod_with_cancel(s: &SftpSession, path: &str, mode: u32, recursive: bool, cancel: Option<&CancellationToken>, mut batch: Batch<'_>, directories: Option<&Directories>) -> Result<u64, String> {
+    let entries = if recursive { cancellable(cancel, walk(s, path, directories)).await? } else {
         vec![(path.to_owned(), s.symlink_metadata(path).await.map_err(|e| format!("{path}: {e}"))?)]
     };
     let mut count = 0;
@@ -172,22 +182,22 @@ pub(super) async fn chmod_with_cancel(s: &SftpSession, path: &str, mode: u32, re
         check_owner(cancel, count)?;
         let mut attrs = russh_sftp::protocol::FileAttributes::empty();
         attrs.permissions = Some((meta.permissions.unwrap_or(0) & !0o7777) | (mode & 0o7777));
-        s.set_metadata(&path, attrs).await.map_err(|e| format!("{path}: {e}"))?;
+        batch.apply(s.set_metadata(&path, attrs)).await.map_err(|e| format!("{path}: {e}"))?;
         count += 1;
     }
     Ok(count)
 }
 
 pub async fn download(s: &SftpSession, remote: &str, into: &Path, progress: &mut dyn Progress) -> Result<PathBuf, String> {
-    download_with_cancel(s, remote, into, progress, None).await
+    download_with_cancel(s, remote, into, progress, None, None).await
 }
 
-async fn cancellable<T>(cancel: Option<&Notify>, task: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+async fn cancellable<T>(cancel: Option<&CancellationToken>, task: impl Future<Output = Result<T, String>>) -> Result<T, String> {
     if let Some(cancel) = cancel { until_cancelled(cancel, task).await } else { task.await }
 }
 
-pub(super) async fn download_with_cancel(s: &SftpSession, remote: &str, into: &Path, progress: &mut dyn Progress, cancel: Option<&Notify>) -> Result<PathBuf, String> {
-    let entries = cancellable(cancel, remote_tree(s, remote)).await?;
+pub(super) async fn download_with_cancel(s: &SftpSession, remote: &str, into: &Path, progress: &mut dyn Progress, cancel: Option<&CancellationToken>, directories: Option<&Directories>) -> Result<PathBuf, String> {
+    let entries = cancellable(cancel, walk(s, remote, directories)).await?;
     let total = entries.iter().filter(|(_, meta)| meta.is_regular() && !meta.is_symlink())
         .try_fold(0u64, |sum, (_, meta)| meta.size.map(|size| sum.saturating_add(size)));
     tokio::fs::create_dir_all(into).await.map_err(|e| format!("{}: {e}", into.display()))?;
@@ -253,18 +263,18 @@ pub async fn upload(s: &SftpSession, local: &Path, into: &str, progress: &mut dy
     upload_with_cancel(s, local, into, progress, None).await
 }
 
-pub(super) async fn upload_with_cancel(s: &SftpSession, local: &Path, into: &str, progress: &mut dyn Progress, cancel: Option<&Notify>) -> Result<String, String> {
+pub(super) async fn upload_with_cancel(s: &SftpSession, local: &Path, into: &str, progress: &mut dyn Progress, cancel: Option<&CancellationToken>) -> Result<String, String> {
     let name = local.file_name().ok_or_else(|| format!("{}: missing name", local.display()))?.to_string_lossy();
     let root = join(into, &name);
     upload_tree(s, local, &root, progress, cancel, false).await?;
     Ok(root)
 }
 
-pub(super) async fn upload_reserved(s: &SftpSession, local: &Path, root: &str, progress: &mut dyn Progress, cancel: &Notify) -> Result<(), String> {
+pub(super) async fn upload_reserved(s: &SftpSession, local: &Path, root: &str, progress: &mut dyn Progress, cancel: &CancellationToken) -> Result<(), String> {
     upload_tree(s, local, root, progress, Some(cancel), true).await
 }
 
-async fn upload_tree(s: &SftpSession, local: &Path, root: &str, progress: &mut dyn Progress, cancel: Option<&Notify>, reserved: bool) -> Result<(), String> {
+async fn upload_tree(s: &SftpSession, local: &Path, root: &str, progress: &mut dyn Progress, cancel: Option<&CancellationToken>, reserved: bool) -> Result<(), String> {
     let mut created = Vec::new();
     if reserved { created.push((root.to_owned(), true)); }
     let result = async {

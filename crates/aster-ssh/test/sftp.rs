@@ -1,3 +1,4 @@
+use tokio::sync::Notify;
 use super::*;
 use crate::console::Input;
 use crate::test_server::*;
@@ -108,7 +109,7 @@ fn opening_a_link_follows_the_target_type() {
         let (client, server) = tokio::io::duplex(65_536);
         let task = tokio::spawn(russh_sftp::server::run(server, Links(Fs::new(root.clone()))));
         let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-        let cancel = Arc::new(Notify::new());
+        let cancel = Arc::new(CancellationToken::new());
         let request = Request::OpenLink { id: 20, path: "/folder".into() };
         assert!(matches!(files.run(&request, &cancel, None).await, Ok(Reply::Listing { id: 20, path, entries }) if path == "/folder" && entries[0].name == "child"));
         let request = Request::OpenLink { id: 21, path: "/file".into() };
@@ -130,12 +131,12 @@ fn cancelling_a_directory_download_removes_the_partial_copy() {
         let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(root.clone())));
         let session = SftpSession::new(client).await.unwrap();
         let target = root.join("local");
-        let cancel = Notify::new();
+        let cancel = CancellationToken::new();
         let mut progress = |done, _| {
             assert!(done > 0);
-            cancel.notify_one();
+            cancel.cancel();
         };
-        let result = crate::sftp_tree::download_with_cancel(&session, "/folder", &target, &mut progress, Some(&cancel)).await;
+        let result = crate::sftp_tree::download_with_cancel(&session, "/folder", &target, &mut progress, Some(&cancel), None).await;
         assert_eq!(result.unwrap_err(), "cancelled");
         assert!(!target.join("folder").exists());
         task.abort();
@@ -156,7 +157,7 @@ fn clipboard_upload_returns_the_reserved_remote_name_after_writing_the_entire_im
         let (client, server) = tokio::io::duplex(65536);
         let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(remote.clone())));
         let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-        let result = files.run(&Request::PasteImage { id: 8, local }, &Arc::new(Notify::new()), None).await.unwrap();
+        let result = files.run(&Request::PasteImage { id: 8, local }, &Arc::new(CancellationToken::new()), None).await.unwrap();
         assert_eq!(result, Reply::Uploaded { id: 8, remote: "/tmp/aster-paste-123 (1).png".into() });
         assert_eq!(std::fs::read(remote.join("tmp/aster-paste-123 (1).png")).unwrap(), bytes);
         assert_eq!(std::fs::read(remote.join("tmp/aster-paste-123.png")).unwrap(), b"keep");
@@ -179,7 +180,7 @@ fn simultaneous_uploads_with_the_same_name_never_overwrite_the_winner() {
         let (client, server) = tokio::io::duplex(65_536);
         let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(remote.clone())));
         let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-        let cancel = Notify::new();
+        let cancel = CancellationToken::new();
         let (first, second) = tokio::join!(files.upload(1, &left, "/", &cancel, Collision::Ask, false), files.upload(2, &right, "/", &cancel, Collision::Ask, false));
         let won = matches!(first, Ok(Reply::Uploaded { .. }));
         assert_ne!(won, matches!(second, Ok(Reply::Uploaded { .. })));
@@ -335,7 +336,7 @@ fn publish_preserves_the_original_on_failed_write_or_install_and_cleans_up() {
             let (client, server) = tokio::io::duplex(65536);
             let task = tokio::spawn(russh_sftp::server::run(server, fs));
             let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-            let result = files.put(tokio::fs::File::open(&local).await.unwrap(), "/conf", &Notify::new()).await;
+            let result = files.put(tokio::fs::File::open(&local).await.unwrap(), "/conf", &CancellationToken::new()).await;
             let success = fault == PublishFault::Overwrite;
             assert_eq!(std::fs::read(remote.join("conf")).unwrap(), if success { &b"replacement"[..] } else { &b"original"[..] });
             assert_eq!(result.is_ok(), success, "{result:?}");
@@ -414,7 +415,7 @@ fn save_back_preserves_identity_permissions_and_recovery_files() {
             let (client, server) = tokio::io::duplex(65536);
             let task = tokio::spawn(russh_sftp::server::run(server, fs));
             let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-            let result = files.put(tokio::fs::File::open(&local).await.unwrap(), "/conf", &Notify::new()).await;
+            let result = files.put(tokio::fs::File::open(&local).await.unwrap(), "/conf", &CancellationToken::new()).await;
             let backup = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().contains(".aster-backup-"));
             match fault {
                 ReadOnly => {
@@ -489,7 +490,7 @@ fn overwrite_upload_preserves_the_file_when_replacement_is_unavailable() {
             let (client, server) = tokio::io::duplex(65536);
             let task = tokio::spawn(russh_sftp::server::run(server, fs));
             let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-            let reply = files.upload(3, &local, "/", &Notify::new(), Collision::Overwrite, false).await.unwrap();
+            let reply = files.upload(3, &local, "/", &CancellationToken::new(), Collision::Overwrite, false).await.unwrap();
             assert_eq!(reply, Reply::Uploaded { id: 3, remote: "/conf".into() });
             assert_eq!(std::fs::read(root.join("alias")).unwrap(), b"uploaded");
             assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
@@ -558,8 +559,8 @@ async fn cancelled_upload_does_not_report_a_name_collision() {
     let (client, server) = tokio::io::duplex(65536);
     let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(dir.clone())));
     let files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
-    let cancel = Notify::new();
-    cancel.notify_one();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
     assert!(matches!(files.upload(1, &local, "/", &cancel, Collision::Ask, false).await, Err(e) if e == "cancelled"));
     assert_eq!(std::fs::read(local).unwrap(), b"file");
     task.abort();
@@ -575,7 +576,7 @@ async fn cancel_before_in_place_fallback_preserves_original() {
         for direct in [false, true] {
             let root = temp_ssh_dir();
             std::fs::write(root.join("conf"), b"original").unwrap();
-            let cancel = Arc::new(Notify::new());
+            let cancel = Arc::new(CancellationToken::new());
             let mut fs = Fs::new(root.clone());
             fs.publish_fault = Some(fault);
             fs.cancel_open = Some((direct, cancel.clone()));
@@ -783,15 +784,15 @@ async fn cancelled_temp_write_stays_cancelled_for_edit_owner() {
     let (client, server) = tokio::io::duplex(65536);
     let task = tokio::spawn(russh_sftp::server::run(server, Fs::new(root.clone())));
     let session = SftpSession::new(client).await.unwrap();
-    let cancel = Notify::new();
+    let cancel = CancellationToken::new();
     let error = crate::sftp_publish::publish(&session, "/conf", &cancel, async |_| {
-        cancel.notify_one();
+        cancel.cancel();
         std::future::pending().await
     }).await.unwrap_err();
     assert_eq!(error.message, "cancelled");
     assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"original");
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
-    assert!(cancelled(&cancel));
+    assert!(cancel.is_cancelled());
     task.abort();
     let _ = task.await;
 }
@@ -889,7 +890,7 @@ async fn unknown_size_download_shows_bytes_before_eof() {
     assert_eq!(receive.try_iter().last(), Some(Reply::Progress { id: 17, done: 9, total: 9 }));
     let (mut writer, mut reader) = tokio::io::duplex(1024);
     writer.write_all(b"first").await.unwrap();
-    let cancel = Notify::new();
+    let cancel = CancellationToken::new();
     let mut target = tokio::io::sink();
     let copy = until_cancelled(&cancel, files.copy(18, &mut reader, &mut target, None));
     tokio::pin!(copy);
@@ -898,7 +899,7 @@ async fn unknown_size_download_shows_bytes_before_eof() {
         _ = &mut copy => panic!(),
         _ = std::future::ready(()) => {}
     }
-    cancel.notify_one();
+    cancel.cancel();
     assert_eq!(copy.await.unwrap_err(), "cancelled");
     assert_eq!(receive.try_iter().collect::<Vec<_>>(), [Reply::Progress { id: 18, done: 5, total: 0 }]);
     task.abort();
@@ -943,7 +944,7 @@ async fn reverse_cancellation_and_queue_budgets() {
         for id in [5, 7, 1] {
             let (job, _, _) = jobs.take_next().unwrap();
             assert!(job == Job::Transfer(id));
-            jobs.forget(job);
+            jobs.forget(job, &files.reads);
         }
         assert_eq!(jobs.bytes, 0);
     }
@@ -958,11 +959,11 @@ tokio::task_local! { pub(super) static BLOCK_READ: Arc<Notify>; }
 async fn edit_watch_cancel_interrupts_hash() {
     let path = temp_ssh_dir().join("edit");
     std::fs::write(&path, vec![1; CHUNK * 2]).unwrap();
-    let cancel = Notify::new();
+    let cancel = CancellationToken::new();
     let ready = Arc::new(Notify::new());
     WATCH_BYTES.with(|b| b.set(0));
     let hash = BLOCK_READ.scope(ready.clone(), until_cancelled(&cancel, edit_stamp(&path)));
-    let interrupt = async { ready.notified().await; cancel.notify_one(); };
+    let interrupt = async { ready.notified().await; cancel.cancel(); };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(hash, interrupt) }).await.unwrap();
     assert!(matches!(result, Err(error) if error == "cancelled"));
     assert_eq!(WATCH_BYTES.with(|b| b.get()), CHUNK);
@@ -1082,7 +1083,7 @@ async fn copy_short_source_preserves_target() {
     let task = tokio::spawn(russh_sftp::server::run(server, fs));
     let (send, receive) = crossbeam_channel::unbounded();
     let files = Files::new(SftpSession::new(client).await.unwrap(), send);
-    let cancel = Arc::new(Notify::new());
+    let cancel = Arc::new(CancellationToken::new());
     let result = files.download(1, "/conf", &dir, &cancel, Collision::Overwrite).await;
     assert!(result.is_err());
     assert_eq!(std::fs::read(dir.join("conf")).unwrap(), b"original");
@@ -1136,7 +1137,7 @@ async fn shared_conn_rejects_second_writer() {
         let (ready, paused) = crossbeam_channel::bounded(1);
         let resume = Arc::new(Semaphore::new(0));
         first.hold_copies(ready, resume.clone());
-        let cancel = Notify::new();
+        let cancel = CancellationToken::new();
         let writing = first.upload(1, &local, "/", &cancel, Collision::Overwrite, false);
         tokio::pin!(writing);
         tokio::select! {
@@ -1161,7 +1162,7 @@ async fn changed_destination_rejects_publication() {
     let (client, server) = tokio::io::duplex(65536);
     tokio::spawn(russh_sftp::server::run(server, Fs::new(root.clone())));
     let session = SftpSession::new(client).await.unwrap();
-    let result = crate::sftp_publish::publish(&session, "/conf", &Notify::new(), async |file| {
+    let result = crate::sftp_publish::publish(&session, "/conf", &CancellationToken::new(), async |file| {
         file.write_all(b"new").await.unwrap();
         std::fs::write(&dest, b"external edit").unwrap();
         Ok(())
@@ -1203,7 +1204,7 @@ async fn cancel_after_editing_queued_removes_unclaimed_copy() {
     }
     drop(receive);
     let dir = temp_ssh_dir();
-    let cancel = Arc::new(Notify::new());
+    let cancel = Arc::new(CancellationToken::new());
     let result = tokio::time::timeout(Duration::from_secs(3), files.edit(9, "/conf", &dir, &cancel, None)).await.unwrap();
     assert!(result.is_err());
     assert!(!dir.join("9").exists());
@@ -1219,7 +1220,7 @@ async fn two_listings_do_not_sort_on_the_ssh_worker() {
     let mut files = Files::new(SftpSession::new(client).await.unwrap(), crossbeam_channel::unbounded().0);
     let (observed, threads) = crossbeam_channel::unbounded();
     Arc::get_mut(&mut files.gates).unwrap().sorting = Some(observed);
-    let cancel = Arc::new(Notify::new());
+    let cancel = Arc::new(CancellationToken::new());
     let (a, b) = tokio::join!(files.listing(1, "/", &cancel), files.listing(2, "/", &cancel));
     for reply in [a, b] {
         assert!(matches!(reply, Ok(Reply::Listing { entries, .. }) if entries.len() == 64));
@@ -1253,19 +1254,19 @@ async fn tree_rollback_cannot_remove_another_channels_confirmed_write() {
     let shared = transfer_slots();
     let (first, _) = channel_files(fs, shared.clone()).await;
     let (second, _) = channel_files(Fs::new(root.clone()), shared).await;
-    let cancel = Arc::new(Notify::new());
+    let cancel = Arc::new(CancellationToken::new());
     let stop = cancel.clone();
     let task = tokio::spawn(async move { first.upload(1, &tree, "/", &stop, Collision::Overwrite, false).await });
     let resume = ready.await.unwrap();
     let local = temp_ssh_dir().join("a");
     std::fs::write(&local, b"other").unwrap();
     for choice in [Collision::Overwrite, Collision::KeepBoth] {
-        let reply = second.upload(2, &local, "/tree", &Notify::new(), choice, false).await.unwrap();
+        let reply = second.upload(2, &local, "/tree", &CancellationToken::new(), choice, false).await.unwrap();
         assert!(matches!(reply, Reply::UploadCollision { replaceable: false, .. }));
     }
     assert!(second.reserve_write("/tree2/a").is_some());
     assert!(second.reserve_write("/tree/./sub/../a").is_none());
-    cancel.notify_one();
+    cancel.cancel();
     resume.send(()).unwrap();
     assert!(task.await.unwrap().is_err());
     assert!(!root.join("tree").exists());
@@ -1291,7 +1292,7 @@ async fn direct_overwrite_rejects_changed_source_before_truncate() {
             std::fs::write(&local, changed).unwrap();
             resume.send(()).unwrap();
         };
-        let cancel = Notify::new();
+        let cancel = CancellationToken::new();
         let (_, result) = tokio::join!(change, files.upload(1, &local, "/", &cancel, Collision::Overwrite, false));
         assert!(result.is_err());
         for path in ["conf", "alias"] { assert_eq!(std::fs::read(root.join(path)).unwrap(), b"original"); }
@@ -1306,7 +1307,7 @@ async fn backup_rechecks_permissions_before_rename() {
     let mut fs = Fs::new(root.clone());
     fs.publish_fault = Some(PublishFault::ModeChanged);
     let (files, _) = channel_files(fs, transfer_slots()).await;
-    let result = crate::sftp_publish::publish(&files.session, "/conf", &Notify::new(), async |file| file.write_all(b"new").await.map_err(|e| e.to_string())).await;
+    let result = crate::sftp_publish::publish(&files.session, "/conf", &CancellationToken::new(), async |file| file.write_all(b"new").await.map_err(|e| e.to_string())).await;
     assert!(result.is_err());
     assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"old");
 }
@@ -1336,7 +1337,7 @@ async fn busy_retry_does_not_replace_another_channels_save() {
     let (ready, paused) = crossbeam_channel::bounded(1);
     let resume = Arc::new(Semaphore::new(0));
     writer.hold_copies(ready, resume.clone());
-    let task = tokio::spawn(async move { writer.upload(3, &other, "/", &Notify::new(), Collision::Overwrite, false).await });
+    let task = tokio::spawn(async move { writer.upload(3, &other, "/", &CancellationToken::new(), Collision::Overwrite, false).await });
     while paused.try_recv().is_err() { tokio::task::yield_now().await; }
     std::fs::write(&local, b"local").unwrap();
     assert!(matches!(next_edit_reply(&replies).await, Reply::SaveFailed { error, .. } if error.contains("upload in progress")));
@@ -1404,7 +1405,7 @@ async fn listing_ignores_saturated_local_file_slots() {
     let root = temp_ssh_dir();
     let (files, _) = channel_files(Fs::new(root), transfer_slots()).await;
     let occupied = Arc::new(Semaphore::new(0));
-    let cancel = Arc::new(Notify::new());
+    let cancel = Arc::new(CancellationToken::new());
     let result = crate::file_work::TEST_SLOTS.scope(occupied, tokio::time::timeout(Duration::from_secs(2), files.listing(8, "/", &cancel))).await;
     println!("ready_before_release={}", usize::from(result.is_ok()));
     assert!(matches!(result, Ok(Ok(Reply::Listing { .. }))));
@@ -1431,4 +1432,174 @@ async fn closing_or_rejecting_edit_revokes_before_next_poll() {
         assert!(matches!(next_edit_reply(&replies).await, Reply::Failed { id: Some(8), .. }));
         assert!(!dir.join("8").exists());
     }
+}
+
+#[tokio::test]
+async fn edit_refuses_external_change_since_download() {
+    for deleted in [false, true] {
+        let root = temp_ssh_dir();
+        let path = root.join("conf");
+        std::fs::write(&path, b"old").unwrap();
+        let (editor, replies) = channel_files(Fs::new(root.clone()), transfer_slots()).await;
+        let (other, _) = channel_files(Fs::new(root), transfer_slots()).await;
+        editor.handle(Request::Edit { id: 8, remote: "/conf".into(), dir: temp_ssh_dir() });
+        let Reply::Editing { local, .. } = next_edit_reply(&replies).await else { panic!() };
+        if deleted {
+            other.session.remove_file("/conf").await.unwrap();
+        } else {
+            let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+            other.session.write("/conf", b"new").await.unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        }
+        std::fs::write(&local, b"my edit").unwrap();
+        assert!(matches!(next_edit_reply(&replies).await, Reply::SaveFailed { error, .. } if error.contains("target changed")));
+        assert_eq!(std::fs::read(&local).unwrap(), b"my edit");
+        if deleted { assert!(!path.exists()); } else { assert_eq!(std::fs::read(&path).unwrap(), b"new"); }
+        editor.cancel_all();
+    }
+}
+
+async fn lost_publication(fault: PublishFault, expected: &[u8]) {
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"original").unwrap();
+    let mut fs = Fs::new(root.clone());
+    fs.publish_fault = Some(fault);
+    let (files, _) = channel_files(fs, transfer_slots()).await;
+    let revision = files.writing.watch("/conf");
+    let path = temp_ssh_dir().join("conf");
+    std::fs::write(&path, b"saved").unwrap();
+    let error = files.put(tokio::fs::File::open(&path).await.unwrap(), "/conf", &CancellationToken::new()).await.unwrap_err();
+    assert_eq!(error.risk, SaveRisk::Indeterminate);
+    assert!(!revision.current());
+    assert_eq!(std::fs::read(root.join("conf")).unwrap(), expected);
+    assert!(!root.join("unexpected-retry").exists());
+    assert_eq!(std::fs::read(&path).unwrap(), b"saved");
+}
+
+#[tokio::test]
+async fn lost_open_reply_preserves_in_place_target() {
+    lost_publication(PublishFault::LostOpen, b"original").await;
+    lost_publication(PublishFault::LostTruncate, b"").await;
+}
+
+#[tokio::test]
+async fn lost_rename_reply_requires_reconciliation() {
+    lost_publication(PublishFault::LostRename, b"saved").await;
+    lost_publication(PublishFault::LostInstall, b"saved").await;
+}
+
+#[tokio::test]
+async fn partial_tree_removal_invalidates_open_edit() {
+    let root = temp_ssh_dir();
+    let shared = transfer_slots();
+    let (editor, _) = channel_files(Fs::new(root.clone()), shared.clone()).await;
+    let mut fs = Fs::new(root.clone());
+    let (notify, paused) = tokio::sync::oneshot::channel();
+    fs.first_change = Some(notify);
+    let (writer, replies) = channel_files(fs, shared).await;
+    let revision = editor.writing.watch("/tree/a");
+    let remove = || Request::Remove { path: "/tree".into(), dir: true };
+    writer.handle(remove());
+    assert!(matches!(next_edit_reply(&replies).await, Reply::Failed { .. }));
+    assert!(revision.current());
+    std::fs::create_dir(root.join("tree")).unwrap();
+    std::fs::write(root.join("tree/a"), b"original").unwrap();
+    writer.handle(remove());
+    let resume = tokio::time::timeout(Duration::from_secs(5), paused).await.unwrap().unwrap();
+    let late = editor.writing.watch("/tree/a");
+    assert!(editor.reserve_write("/tree/a").is_none());
+    std::fs::write(root.join("tree/new"), b"added").unwrap();
+    resume.send(()).unwrap();
+    assert!(matches!(next_edit_reply(&replies).await, Reply::Failed { .. }));
+    assert!(!revision.current());
+    assert!(!late.current());
+    assert!(!root.join("tree/a").exists());
+    assert!(editor.reserve_write("/tree/a").is_some());
+}
+
+#[tokio::test]
+async fn replaced_navigation_closes_directory_handle() {
+    for tree in [false, true] {
+        let root = temp_ssh_dir();
+        std::fs::create_dir(root.join("tree")).unwrap();
+        let mut fs = Fs::new(root);
+        let (notify, paused) = tokio::sync::oneshot::channel();
+        let (events, mut handles) = tokio::sync::mpsc::unbounded_channel();
+        fs.first_change = Some(notify);
+        fs.dir_events = Some(events);
+        let (files, replies) = channel_files(fs, transfer_slots()).await;
+        let list = |id| Request::List { id, paths: vec!["/tree".into()] };
+        files.handle(if tree { Request::Download { id: 1, remote: "/tree".into(), dir: temp_ssh_dir(), choice: Collision::KeepBoth } } else { list(1) });
+        let resume = tokio::time::timeout(Duration::from_secs(5), paused).await.unwrap().unwrap();
+        assert_eq!(handles.try_recv(), Ok(true));
+        if tree {
+            files.handle(Request::Cancel { id: 1 });
+            assert!(matches!(next_edit_reply(&replies).await, Reply::Failed { id: Some(1), .. }));
+        } else {
+            files.handle(list(2));
+        }
+        resume.send(()).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), handles.recv()).await.unwrap(), Some(false));
+        if tree { files.handle(list(2)); }
+        assert!(matches!(next_edit_reply(&replies).await, Reply::Listing { id: 2, .. }));
+        assert_eq!(handles.try_recv(), Ok(true));
+        assert_eq!(handles.try_recv(), Ok(false));
+        files.cancel_all();
+    }
+}
+
+#[tokio::test]
+async fn retired_reader_cannot_consume_the_next_generation() {
+    let (notify, paused) = tokio::sync::oneshot::channel();
+    let mut fs = Fs::new(temp_ssh_dir());
+    fs.first_change = Some(notify);
+    fs.dir_events = Some(tokio::sync::mpsc::unbounded_channel().0);
+    let (old, _) = channel_files(fs, transfer_slots()).await;
+    let client = ReadClient::new(old.reads.clone());
+    let list = |id| client.submit(id, Request::List { id, paths: vec!["/".into()] }).unwrap();
+    let first = list(1);
+    old.dispatch_reads();
+    let resume = tokio::time::timeout(Duration::from_secs(5), paused).await.unwrap().unwrap();
+    old.retire();
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("fresh"), b"new").unwrap();
+    let (mut new, _) = channel_files(Fs::new(root), transfer_slots()).await;
+    new.reads = old.reads.clone();
+    let second = list(2);
+    new.dispatch_reads();
+    resume.send(()).unwrap();
+    let receive = |rx: crossbeam_channel::Receiver<ReadReply>| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.try_recv() {
+                    Ok(reply) => break reply,
+                    Err(crossbeam_channel::TryRecvError::Empty) => tokio::task::yield_now().await,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }).await.unwrap()
+    };
+    assert!(matches!(receive(first).await.reply, Reply::NavigationFailed { id: 1, .. }));
+    let reply = receive(second).await;
+    assert!(reply.lease.is_current());
+    assert!(matches!(reply.reply, Reply::Listing { id: 2, entries, .. } if entries[0].name == "fresh"));
+}
+
+#[tokio::test]
+async fn cancellation_reaches_both_waiters_and_late_observers() {
+    let cancel = CancellationToken::new();
+    let wait = || until_cancelled(&cancel, std::future::pending::<Result<(), String>>());
+    let both = async { tokio::join!(wait(), wait()) };
+    tokio::pin!(both);
+    tokio::select! {
+        biased;
+        _ = &mut both => panic!(),
+        _ = std::future::ready(()) => {}
+    }
+    cancel.cancel();
+    let (a, b) = tokio::time::timeout(Duration::from_secs(5), both).await.unwrap();
+    assert_eq!(a.unwrap_err(), "cancelled");
+    assert_eq!(b.unwrap_err(), "cancelled");
+    assert!(cancel.is_cancelled());
+    assert_eq!(until_cancelled(&cancel, async { Ok(()) }).await.unwrap_err(), "cancelled");
 }

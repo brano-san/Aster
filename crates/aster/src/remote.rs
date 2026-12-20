@@ -209,9 +209,9 @@ pub struct Options {
     pub secrets: Arc<dyn Secrets>,
 }
 
-pub fn password_key(destination: &str, profile: &aster_core::profile::SshOptions, home: &std::path::Path) -> Option<String> {
-    let dest = aster_ssh::destination::resolve_file(destination, &home.join(".ssh"), home, "", profile);
-    (!dest.user.trim().is_empty()).then(|| aster_ssh::secrets::password_key(&dest.user, &dest.host, dest.port))
+pub fn password_key(destination: &str, profile: &aster_core::profile::SshOptions, home: &std::path::Path) -> io::Result<Option<String>> {
+    let dest = aster_ssh::destination::try_resolve_file(destination, &home.join(".ssh"), home, "", profile)?;
+    Ok((!dest.user.trim().is_empty()).then(|| aster_ssh::secrets::password_key(&dest.user, &dest.host, dest.port)))
 }
 
 fn sort_key_files(entries: &mut [(String, bool)]) {

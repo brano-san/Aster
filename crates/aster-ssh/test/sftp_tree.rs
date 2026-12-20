@@ -111,13 +111,13 @@ fn failed_upload_removes_partial_tree() { run(async |dir, s| {
 #[test]
 fn cancelled_upload_keeps_independently_added_files() { run(async |dir, s| {
     std::fs::create_dir(dir.join("out")).unwrap();
-    let cancel = Notify::new();
+    let cancel = CancellationToken::new();
     let target = dir.join("out/tree");
     let mut added = false;
     let result = upload_with_cancel(&s, &dir.join("tree"), "/out", &mut |_, _| {
         if !added {
             std::fs::write(target.join("keep"), b"independent").unwrap();
-            cancel.notify_one();
+            cancel.cancel();
             added = true;
         }
     }, Some(&cancel)).await;
@@ -257,7 +257,7 @@ fn traversal_stops_before_excessive_depth() {
     let mut child = dir.clone();
     for _ in 0..65 { child.push("d"); }
     std::fs::create_dir_all(&child).unwrap();
-    let rejected = local_tree(&dir, &Notify::new()).is_err();
+    let rejected = local_tree(&dir, &CancellationToken::new()).is_err();
     std::fs::remove_dir_all(dir).unwrap();
     assert!(rejected);
 }
@@ -274,8 +274,8 @@ fn tree_limits_and_unrepresentable_totals_are_bounded() {
 
 #[test]
 fn cancelled_tree_scan_stops_before_reading_the_root() { run(async |dir, s| {
-    let cancel = Notify::new();
-    cancel.notify_one();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
     let result = upload_with_cancel(&s, &dir.join("missing"), "/", &mut |_, _| {}, Some(&cancel)).await;
     assert_eq!(result.unwrap_err(), "cancelled");
 }); }
@@ -283,7 +283,7 @@ fn cancelled_tree_scan_stops_before_reading_the_root() { run(async |dir, s| {
 #[test]
 fn changed_upload_root_rolls_back_reserved_directory() { run(async |dir, s| {
     s.create_dir("/reserved").await.unwrap();
-    let result = upload_reserved(&s, &dir.join("tree/a"), "/reserved", &mut |_, _| {}, &Notify::new()).await;
+    let result = upload_reserved(&s, &dir.join("tree/a"), "/reserved", &mut |_, _| {}, &CancellationToken::new()).await;
     assert!(result.is_err());
     assert!(!dir.join("reserved").exists());
 }); }
@@ -296,7 +296,7 @@ fn root_directory_symlink_never_reports_empty_upload() { run(async |dir, s| {
     s.create_dir("/out").await.unwrap();
     assert!(upload(&s, &link, "/out", &mut |_, _| {}).await.is_err());
     s.create_dir("/out/link").await.unwrap();
-    assert!(upload_reserved(&s, &link, "/out/link", &mut |_, _| {}, &Notify::new()).await.is_err());
+    assert!(upload_reserved(&s, &link, "/out/link", &mut |_, _| {}, &CancellationToken::new()).await.is_err());
     assert!(!dir.join("out/link").exists());
     let (send, receive) = crossbeam_channel::unbounded();
     let files = crate::sftp::Files::new(s, send);
@@ -344,7 +344,7 @@ fn cancel_queued_scan_rolls_back_before_worker_release() { run(async |dir, s| {
     let held = slots.acquire_many(8).await.unwrap();
     crate::file_work::TEST_SLOTS.scope(slots.clone(), async {
         s.create_dir("/reserved").await.unwrap();
-        let cancel = Notify::new();
+        let cancel = CancellationToken::new();
         let check = async {
             let path = dir.join("tree");
             let mut progress = |_, _| {};
@@ -355,7 +355,7 @@ fn cancel_queued_scan_rolls_back_before_worker_release() { run(async |dir, s| {
                 _ = &mut job => panic!(),
                 _ = std::future::ready(()) => {}
             }
-            cancel.notify_one();
+            cancel.cancel();
             assert_eq!(job.await.unwrap_err(), "cancelled");
             assert!(!dir.join("reserved").exists());
         };

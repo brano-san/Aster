@@ -38,7 +38,14 @@ async fn http_connect(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), host: 
         match code {
             Some(100..=199) => header.clear(),
             Some(200..=299) => return Ok(()),
-            Some(code) => return Err(io::Error::other(format!("HTTP CONNECT returned {code}"))),
+            Some(code) => {
+                let kind = match code {
+                    503 => ErrorKind::ConnectionRefused,
+                    504 => ErrorKind::TimedOut,
+                    _ => ErrorKind::Other,
+                };
+                return Err(io::Error::new(kind, format!("HTTP CONNECT returned {code}")));
+            }
             None => break,
         }
     }
@@ -72,7 +79,13 @@ async fn socks5_connect(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), host
         return Err(io::Error::new(ErrorKind::InvalidData, "invalid SOCKS5 CONNECT response"));
     }
     if reply[1] != 0 {
-        return Err(io::Error::other(format!("SOCKS5 CONNECT returned {}", reply[1])));
+        let kind = match reply[1] {
+            3 => ErrorKind::NetworkUnreachable,
+            4 => ErrorKind::HostUnreachable,
+            5 => ErrorKind::ConnectionRefused,
+            _ => ErrorKind::Other,
+        };
+        return Err(io::Error::new(kind, format!("SOCKS5 CONNECT returned {}", reply[1])));
     }
     let length = match reply[3] {
         1 => 4,

@@ -346,3 +346,32 @@ fn partial_include_error_charges_bytes_already_read() {
     assert!(includes.read_limited(&b"abc"[..]).unwrap().is_none());
     assert_eq!(includes.count, MAX_INCLUDES);
 }
+
+#[test]
+fn include_sources_match_for_nested_patterns() {
+    let home = crate::test_server::temp_ssh_dir();
+    let dir = home.join(".ssh");
+    std::fs::create_dir_all(dir.join("conf.d/sub")).unwrap();
+    let input = "Include conf.d/*.conf ~/extra?.cfg\nHost last\n";
+    let paths = [
+        (dir.join("conf.d/20.conf"), "Host target\n Port 2222\n"),
+        (dir.join("conf.d/10.conf"), "Host target\n Port 2201\nInclude conf.d/sub/[ab]*.cfg\n"),
+        (dir.join("conf.d/sub/abc.cfg"), "Include conf.d/10.conf\nHost nested\n User ann\n"),
+        (dir.join("conf.d/sub/deeper.conf"), "Host skipped\n"),
+        (dir.join("conf.d/.hidden.conf"), "Host hidden\n"),
+        (home.join("extra1.cfg"), "Host extra\n"),
+    ];
+    let virtual_files = VirtualIncludes::new(paths.clone());
+    let expected = ["target", "nested", "extra", "last"];
+    assert_eq!(virtual_files.aliases(input, &dir, &home), expected);
+    for (path, content) in &paths { std::fs::write(path, content).unwrap(); }
+    let disk = parse_with(input, &dir, &home, Reader::Disk);
+    assert_eq!(aliases(&disk), expected);
+    assert_eq!(virtual_files.parse(input, &dir, &home), disk);
+    assert_eq!(virtual_files.resolve(input, &dir, &home, "target").port, Some(2201));
+    assert_eq!(virtual_files.resolve(input, &dir, &home, "nested"), resolve_disk(input, &dir, &home, "nested"));
+    std::fs::write(dir.join("conf.d/other.conf"), "Host disk-only\n").unwrap();
+    assert_eq!(virtual_files.aliases(input, &dir, &home), expected);
+    assert_eq!(virtual_files.aliases("Include conf.d/.*.conf", &dir, &home), ["hidden"]);
+    assert_eq!(include_paths("conf.d/*.conf", &dir, &home, 1, Reader::Virtual(&virtual_files)), [dir.join("conf.d/10.conf")]);
+}

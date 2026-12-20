@@ -15,6 +15,8 @@ pub const HOST_KEY: &str = include_str!("keys/host");
 pub const CLIENT_KEY: &str = include_str!("keys/client");
 pub const CLIENT_PUB: &str = include_str!("keys/client.pub");
 
+type Subsystem = crossbeam_channel::Sender<(server::Handle, ChannelId)>;
+
 #[derive(Clone, Default)]
 pub struct Seen {
     pub banner: Arc<std::sync::Mutex<Option<String>>>,
@@ -26,6 +28,8 @@ pub struct Seen {
     pub shell_resume: Arc<tokio::sync::Notify>,
     pub applied: Arc<AtomicUsize>,
     pub logins: Arc<AtomicUsize>,
+    pub lose_open: Arc<std::sync::atomic::AtomicBool>,
+    pub subsystem: Arc<std::sync::Mutex<Option<Subsystem>>>,
     pub refuse_next: Arc<std::sync::atomic::AtomicBool>,
     pub bulk: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<Channel<Msg>>>>>,
     pub marker: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<()>>>>,
@@ -156,7 +160,10 @@ impl server::Handler for Server {
         }
         self.sessions.retain(|c| *c != channel);
         session.channel_success(channel)?;
-        tokio::spawn(russh_sftp::server::run(ch.into_stream(), Fs::new(root)));
+        if let Some(opened) = &*self.seen.subsystem.lock().unwrap() { let _ = opened.send((session.handle(), channel)); }
+        let mut fs = Fs::new(root);
+        if self.seen.lose_open.swap(false, Ordering::SeqCst) { fs.publish_fault = Some(PublishFault::LostOpen); }
+        tokio::spawn(russh_sftp::server::run(ch.into_stream(), fs));
         Ok(())
     }
 
@@ -449,17 +456,18 @@ pub struct Fs {
     next: u64,
     pub publish_fault: Option<PublishFault>,
     pub gate_open: Option<String>,
+    pub dir_events: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
     pub first_change: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>,
-    pub cancel_open: Option<(bool, Arc<tokio::sync::Notify>)>,
+    pub cancel_open: Option<(bool, Arc<tokio_util::sync::CancellationToken>)>,
     pub fail_writes: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PublishFault { ModeChanged, ShortSource, Overwrite, Install, Write, DirectoryDenied, ReadOnly, ForeignOwner, Cleanup, Restore, NewMode }
+pub enum PublishFault { LostOpen, LostTruncate, LostRename, LostInstall, ModeChanged, ShortSource, Overwrite, Install, Write, DirectoryDenied, ReadOnly, ForeignOwner, Cleanup, Restore, NewMode }
 
 impl Fs {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, publish_fault: None, gate_open: None, first_change: None, cancel_open: None, fail_writes: None }
+        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, publish_fault: None, gate_open: None, dir_events: None, first_change: None, cancel_open: None, fail_writes: None }
     }
 
     async fn changed(&mut self) {
@@ -524,12 +532,22 @@ impl russh_sftp::server::Handler for Fs {
 
     async fn init(&mut self, _version: u32, _extensions: HashMap<String, String>) -> Result<russh_sftp::protocol::Version, Self::Error> {
         let mut version = russh_sftp::protocol::Version::new();
-        version.extensions.insert(russh_sftp::extensions::POSIX_RENAME.to_owned(), "1".to_owned());
+        if self.publish_fault.is_none() || self.publish_fault == Some(PublishFault::LostRename) {
+            version.extensions.insert(russh_sftp::extensions::POSIX_RENAME.to_owned(), "1".to_owned());
+        }
+        if self.dir_events.is_some() {
+            version.extensions.insert(russh_sftp::extensions::LIMITS.to_owned(), "1".to_owned());
+        }
         Ok(version)
     }
 
     async fn extended(&mut self, id: u32, request: String, data: Vec<u8>) -> Result<russh_sftp::protocol::Packet, Self::Error> {
-        if request != russh_sftp::extensions::POSIX_RENAME || self.publish_fault.is_some() { return Err(Self::Error::OpUnsupported); }
+        if request == russh_sftp::extensions::LIMITS {
+            let mut data = vec![0; 32];
+            data[31] = 1;
+            return Ok(russh_sftp::protocol::ExtendedReply { id, data }.into());
+        }
+        if request != russh_sftp::extensions::POSIX_RENAME { return Err(Self::Error::OpUnsupported); }
         let mut rest = data.as_slice();
         let mut path = || -> Result<String, Self::Error> {
             let (len, tail) = rest.split_first_chunk::<4>().ok_or(Self::Error::BadMessage)?;
@@ -539,6 +557,7 @@ impl russh_sftp::server::Handler for Fs {
         };
         let (from, to) = (path()?, path()?);
         std::fs::rename(self.local(&from)?, self.local(&to)?).map_err(code)?;
+        if self.publish_fault == Some(PublishFault::LostRename) { return Err(Self::Error::ConnectionLost); }
         Ok(status(id).into())
     }
 
@@ -569,6 +588,7 @@ impl russh_sftp::server::Handler for Fs {
         if !local.is_dir() {
             return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
         }
+        if let Some(events) = &self.dir_events { let _ = events.send(true); }
         let handle = format!("d{}", self.handle());
         self.dirs.insert(format!("{handle}\n{path}"), false);
         Ok(russh_sftp::protocol::Handle { id, handle: format!("{handle}\n{path}").into() })
@@ -578,6 +598,7 @@ impl russh_sftp::server::Handler for Fs {
         let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
         let done = self.dirs.get_mut(&handle).ok_or(russh_sftp::protocol::StatusCode::Failure)?;
         if *done {
+            if self.dir_events.is_some() { self.changed().await; }
             return Err(russh_sftp::protocol::StatusCode::Eof);
         }
         *done = true;
@@ -595,18 +616,28 @@ impl russh_sftp::server::Handler for Fs {
         if let Some((direct, cancel)) = &self.cancel_open {
             let replacing = pflags.contains(russh_sftp::protocol::OpenFlags::TRUNCATE);
             if (*direct && replacing) || (!direct && filename.contains(".aster-upload-")) {
-                cancel.notify_one();
+                cancel.cancel();
             }
         }
         if filename.contains(".aster-upload-") {
-            if self.publish_fault == Some(PublishFault::DirectoryDenied) { return Err(Self::Error::PermissionDenied); }
+            if matches!(self.publish_fault, Some(PublishFault::DirectoryDenied | PublishFault::LostOpen | PublishFault::LostTruncate)) { return Err(Self::Error::PermissionDenied); }
             if self.publish_fault == Some(PublishFault::NewMode) && _a.permissions != Some(0o666) { return Err(Self::Error::Failure); }
         }
         let options: std::fs::OpenOptions = pflags.into();
         let file = options.open(self.local(&filename)?).map_err(code)?;
         let handle = format!("f{}", self.handle());
         self.files.insert(handle.clone(), file);
+        if self.publish_fault == Some(PublishFault::LostOpen) && pflags.contains(russh_sftp::protocol::OpenFlags::WRITE) { return Err(Self::Error::ConnectionLost); }
         Ok(russh_sftp::protocol::Handle { id, handle: handle.into() })
+    }
+
+    async fn fsetstat(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle, attrs: russh_sftp::protocol::FileAttributes) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        let handle = String::from_utf8_lossy(handle.as_bytes());
+        let file = self.files.get(handle.as_ref()).ok_or(Self::Error::Failure)?;
+        file.set_len(attrs.size.ok_or(Self::Error::OpUnsupported)?).map_err(code)?;
+        if let Some((true, cancel)) = &self.cancel_open { cancel.cancel(); }
+        if self.publish_fault == Some(PublishFault::LostTruncate) { return Err(Self::Error::ConnectionLost); }
+        Ok(status(id))
     }
 
     async fn read(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle, offset: u64, len: u32) -> Result<russh_sftp::protocol::Data, Self::Error> {
@@ -640,7 +671,9 @@ impl russh_sftp::server::Handler for Fs {
     async fn close(&mut self, id: u32, handle: russh_sftp::protocol::SftpHandle) -> Result<russh_sftp::protocol::Status, Self::Error> {
         let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
         self.files.remove(&handle);
-        self.dirs.remove(&handle);
+        if self.dirs.remove(&handle).is_some() {
+            if let Some(events) = &self.dir_events { let _ = events.send(false); }
+        }
         if self.gate_open.as_deref() == Some("close") { self.changed().await; }
         Ok(status(id))
     }
@@ -687,6 +720,9 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn rename(&mut self, id: u32, oldpath: String, newpath: String) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        if self.publish_fault == Some(PublishFault::LostRename) || self.publish_fault == Some(PublishFault::LostInstall) && oldpath.contains(".aster-backup-") {
+            std::fs::write(self.root.join("unexpected-retry"), []).unwrap();
+        }
         if self.publish_fault == Some(PublishFault::ModeChanged) {
             self.publish_fault = Some(PublishFault::ReadOnly);
         }
@@ -694,6 +730,7 @@ impl russh_sftp::server::Handler for Fs {
         if self.publish_fault == Some(PublishFault::Restore) && oldpath.contains(".aster-backup-") { return Err(Self::Error::Failure); }
         if matches!(self.publish_fault, Some(PublishFault::Install | PublishFault::Restore)) && oldpath.contains(".aster-upload-") { return Err(Self::Error::Failure); }
         std::fs::rename(self.local(&oldpath)?, self.local(&newpath)?).map_err(code)?;
+        if self.publish_fault == Some(PublishFault::LostInstall) && oldpath.contains(".aster-upload-") { return Err(Self::Error::ConnectionLost); }
         Ok(status(id))
     }
 }

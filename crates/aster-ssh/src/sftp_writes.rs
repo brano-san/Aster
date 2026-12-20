@@ -17,6 +17,34 @@ impl Drop for Writing<'_> {
     fn drop(&mut self) { self.registry.active.lock().unwrap().remove(&self.path); }
 }
 
+#[derive(Default)]
+pub(super) struct Batch<'a> {
+    guard: Option<Writing<'a>>,
+    dirty: bool,
+}
+
+impl<'a> Batch<'a> {
+    pub fn new(guard: Writing<'a>) -> Self {
+        Self { guard: Some(guard), dirty: false }
+    }
+
+    pub async fn apply(&mut self, operation: impl std::future::Future<Output = Result<(), russh_sftp::client::error::Error>>) -> Result<(), russh_sftp::client::error::Error> {
+        let previous = self.dirty;
+        self.dirty = true;
+        let result = operation.await;
+        if let Err(e) = &result { self.dirty = previous || crate::sftp_publish::uncertain(e); }
+        result
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        if self.dirty {
+            if let Some(guard) = &self.guard { guard.changed(); }
+        }
+    }
+}
+
 fn key(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     let absolute = path.starts_with('/');
