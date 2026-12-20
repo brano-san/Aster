@@ -85,7 +85,7 @@ fn paste_editor_ignores_late_clipboard_and_sends_only_to_the_original_pane() {
     a.editor_clipboard(a.paste_request, "abc".into());
     a.open_default_tab();
     a.on_event(Event::Key { key: Key::Enter, mods: Mods { ctrl: true, ..Mods::NONE }, pressed: true });
-    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { pane, bytes } if *pane == original && bytes == b"abc")));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { pane, bytes, .. } if *pane == original && bytes == b"abc")));
 }
 
 #[test]

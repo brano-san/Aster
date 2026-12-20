@@ -27,6 +27,7 @@ mod pty;
 mod pty_host;
 pub mod handover;
 pub mod serial;
+pub mod serial_ports;
 mod shells;
 mod session_info;
 mod text;
@@ -178,7 +179,7 @@ impl Platform for Linux {
         Ok(children)
     }
 
-    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: aster_platform::instance::QuerySink) -> Option<std::sync::mpsc::Receiver<String>> {
+    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: aster_platform::instance::QuerySink) -> Option<aster_platform::instance::LaunchInbox> {
         instance::listen_queries(wake, queries)
     }
 
@@ -221,10 +222,6 @@ impl Platform for Linux {
         let config = desktop::xdg_home("XDG_CONFIG_HOME", ".config")?;
         let executable = enabled.then(std::env::current_exe).transpose()?;
         autostart::set(&config, executable.as_deref().map(|path| (path, args)))
-    }
-
-    fn instance_send(message: &str) -> bool {
-        instance::send(message)
     }
 
     fn downloads_dir() -> Option<PathBuf> {

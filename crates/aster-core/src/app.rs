@@ -99,8 +99,9 @@ pub enum Effect {
     RefreshContainers,
     ListSerialPorts(PaneId),
     SerialControl { pane: PaneId, control: SerialControl },
-    Write { pane: PaneId, bytes: Vec<u8> },
-    StreamPaste { pane: PaneId, job: crate::paste_stream::PasteJob },
+    Write { pane: PaneId, origin: Option<PaneId>, bytes: Vec<u8> },
+    DiscardPendingInput(PaneId),
+    StreamPaste { pane: PaneId, origin: PaneId, job: crate::paste_stream::PasteJob },
     Resize { pane: PaneId, cols: u16, rows: u16 },
     Kill { pane: PaneId, host_id: Option<u64> },
     SetClipboard(String),
@@ -1298,7 +1299,7 @@ impl App {
     }
 
     pub fn open_default_tab(&mut self) {
-        if let Some(source) = self.focused_pane().and_then(|p| self.mux_source(p)) { self.effects.push(Effect::Write {pane:source,bytes:b"new-window\n".to_vec()}); return; }
+        if let Some(source) = self.focused_pane().and_then(|p| self.mux_source(p)) { self.effects.push(Effect::Write {pane:source,origin:None,bytes:b"new-window\n".to_vec()}); return; }
         let local_default = self.workspace_info.default_profile.as_ref().and_then(|id| self.profiles.iter().find(|p| &p.id == id)).cloned();
         if let Some(p) = local_default.or_else(|| self.default_profile()) {
             self.open_tab(p);
@@ -1476,7 +1477,7 @@ impl App {
     }
 
     pub fn close_pane(&mut self, pane: PaneId) {
-        if let Some(&(source,remote)) = self.multiplexers.routes.get(&pane) { self.effects.push(Effect::Write { pane:source, bytes:format!("kill-pane -t %{remote}\n").into_bytes() }); return; }
+        if let Some(&(source,remote)) = self.multiplexers.routes.get(&pane) { self.effects.push(Effect::Write { pane:source, origin:None, bytes:format!("kill-pane -t %{remote}\n").into_bytes() }); return; }
         if self.close_floating_pane(pane) {
             return;
         }
@@ -1819,7 +1820,7 @@ impl App {
         self.note_input(pane, &bytes);
         self.reset_blink();
         if !queued {
-            self.effects.push(Effect::Write { pane, bytes });
+            self.effects.push(Effect::Write { pane, origin: Some(pane), bytes });
         }
     }
 
@@ -1905,6 +1906,12 @@ impl App {
         if self.config.terminal.paste_newlines_as_spaces && text.contains(['\r', '\n']) {
             text.replace("\r\n", " ").replace(['\r', '\n'], " ")
         } else { text }
+    }
+
+    pub fn startup_paste_ready(&self) -> bool {
+        self.overlay.is_none() && !self.ssh_auth_active() && self.focused_pane().is_some_and(|id| {
+            self.panes.get(&id).is_some_and(|p| p.accepts_text() && !p.read_only && p.exited.is_none()) && self.mux_source(id) != Some(id)
+        })
     }
 
     pub fn paste(&mut self, text: String) {
@@ -2015,9 +2022,9 @@ impl App {
         let (job, progress) = crate::paste_stream::PasteJob::new(payload, bracketed, chars, Duration::from_millis(delay_ms.into()));
         let p = self.panes.get_mut(&pane).unwrap();
         p.paste_progress.push_back(progress);
-        let effect = Effect::StreamPaste { pane, job };
+        let effect = Effect::StreamPaste { pane, origin: pane, job };
         if p.pending.is_some() {
-            if !p.queued.is_empty() { p.queued_inputs.push(Effect::Write { pane, bytes: std::mem::take(&mut p.queued) }); }
+            if !p.queued.is_empty() { p.queued_inputs.push(Effect::Write { pane, origin: Some(pane), bytes: std::mem::take(&mut p.queued) }); }
             p.queued_inputs.push(effect);
         } else { self.effects.push(effect); }
         self.dirty = true;
@@ -3334,7 +3341,7 @@ impl App {
                     p.terminal.lock().set_focus(f);
                 }
                 if self.mode().contains(TermMode::FOCUS_IN_OUT) {
-                    self.effects.push(Effect::Write { pane: self.focused_pane().unwrap_or(0), bytes: if f { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() } });
+                    self.effects.push(Effect::Write { pane: self.focused_pane().unwrap_or(0), origin: None, bytes: if f { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() } });
                 }
             }
             Event::ThemeChanged { dark } => {
@@ -3818,7 +3825,7 @@ impl App {
         }
         let (line, col, _) = self.cell_at(pane, rect, x, y);
         if let Some(bytes) = encode_mouse(action, col, line, mods, mode) {
-            self.effects.push(Effect::Write { pane, bytes });
+            self.effects.push(Effect::Write { pane, origin: None, bytes });
         }
         true
     }
@@ -4452,7 +4459,7 @@ impl App {
         if !local_scroll && mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
             let seq: &[u8] = if lines > 0 { if mode.contains(TermMode::APP_CURSOR) { b"\x1bOA" } else { b"\x1b[A" } } else if mode.contains(TermMode::APP_CURSOR) { b"\x1bOB" } else { b"\x1b[B" };
             let bytes = seq.repeat(lines.unsigned_abs() as usize);
-            self.effects.push(Effect::Write { pane, bytes });
+            self.effects.push(Effect::Write { pane, origin: None, bytes });
         } else {
             p.terminal.lock().scroll(Scroll::Delta(lines));
             self.dirty = true;
@@ -4503,7 +4510,7 @@ impl App {
         match ev {
                 VtEvent::Control(event) => self.mux_event(pane,event),
                 VtEvent::Write(bytes) => {
-                    if !self.multiplexers.routes.contains_key(&pane) { self.effects.push(Effect::Write { pane, bytes }); }
+                    if !self.multiplexers.routes.contains_key(&pane) { self.effects.push(Effect::Write { pane, origin: None, bytes }); }
                 }
                 VtEvent::Title(t) => {
                     if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.profile.keep_tab_title != Some(true)) {
@@ -4772,8 +4779,8 @@ impl App {
         let mut effects = std::mem::take(&mut self.effects);
         for effect in &mut effects {
             match effect {
-                Effect::Write {pane,bytes} => if let Some(&(source,remote)) = self.multiplexers.routes.get(pane) { *pane = source; *bytes = aster_vt::multiplexer::input(remote,bytes); },
-                Effect::StreamPaste {pane,job} => if let Some(&(source,remote)) = self.multiplexers.routes.get(pane) { *pane = source; job.remote_pane = Some(remote); },
+                Effect::Write {pane,bytes,..} => if let Some(&(source,remote)) = self.multiplexers.routes.get(pane) { *pane = source; *bytes = aster_vt::multiplexer::input(remote,bytes); },
+                Effect::StreamPaste {pane,job,..} => if let Some(&(source,remote)) = self.multiplexers.routes.get(pane) { *pane = source; job.remote_pane = Some(remote); },
                 _ => {}
             }
         }

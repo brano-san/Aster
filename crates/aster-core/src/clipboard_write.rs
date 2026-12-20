@@ -93,7 +93,7 @@ impl App {
             || !self.panes.get(&pane).is_some_and(|p| p.generation == generation && p.exited.is_none()) { return; }
         let encoded = if text.len() > MAX_BYTES { String::new() } else { crate::update::base64_encode(text.as_bytes()) };
         let bytes = format!("\x1b]52;{};{encoded}{}", char::from(selection), if bell { "\x07" } else { "\x1b\\" }).into_bytes();
-        self.effects.push(Effect::Write { pane, bytes });
+        self.effects.push(Effect::Write { pane, origin: None, bytes });
     }
 
     pub(crate) fn clipboard_write_policy(&self, pane: PaneId) -> ClipboardWrite {

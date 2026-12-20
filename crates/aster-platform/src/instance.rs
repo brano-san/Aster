@@ -28,11 +28,42 @@ impl<S: Write, F: Fn(&mut S, Duration) -> io::Result<()>> Write for Timed<'_, S,
     fn flush(&mut self) -> io::Result<()> { self.prepare()?; self.stream.flush() }
 }
 
+#[derive(Clone)]
+pub struct LaunchSink {
+    sender: Sender<String>,
+    paused: std::sync::Arc<std::sync::Mutex<bool>>,
+}
+
+pub struct LaunchInbox {
+    pub messages: mpsc::Receiver<String>,
+    paused: std::sync::Arc<std::sync::Mutex<bool>>,
+}
+
+pub fn launch_channel() -> (LaunchSink, LaunchInbox) {
+    let (sender, messages) = mpsc::channel();
+    let paused = std::sync::Arc::new(std::sync::Mutex::new(false));
+    (LaunchSink { sender, paused: paused.clone() }, LaunchInbox { messages, paused })
+}
+
+impl LaunchInbox {
+    pub fn pause(&self, paused: bool) {
+        *self.paused.lock().unwrap() = paused;
+    }
+}
+
+impl LaunchSink {
+    fn admit(&self, request: String) -> io::Result<()> {
+        let paused = self.paused.lock().unwrap();
+        if *paused { return Err(ErrorKind::ConnectionAborted.into()); }
+        self.sender.send(request).map_err(io::Error::other)
+    }
+}
+
 #[derive(Default)]
 pub struct Server { queries: Workers, launches: Workers }
 
 impl Server {
-    pub fn serve<S: Read + Write + Send + 'static>(&self, stream: S, commands: Sender<String>, queries: Option<QuerySink>,
+    pub fn serve<S: Read + Write + Send + 'static>(&self, stream: S, commands: LaunchSink, queries: Option<QuerySink>,
         wake: std::sync::Arc<dyn Fn() + Send + Sync>, timeout: impl Fn(&mut S, Duration) -> io::Result<()> + Send + 'static) {
         let start = Instant::now();
         let (slot, reserved, limit) = if let Some(slot) = self.queries.acquire() { (slot, false, 60) } else {
@@ -142,7 +173,7 @@ pub fn read_reply(reader: &mut impl Read) -> io::Result<String> {
     }
 }
 
-fn receive_until(mut stream: impl Read + Write, commands: &Sender<String>, queries: Option<&QuerySink>, reserved: bool, wake: &dyn Fn(), until: Instant) -> io::Result<()> {
+fn receive_until(mut stream: impl Read + Write, commands: &LaunchSink, queries: Option<&QuerySink>, reserved: bool, wake: &dyn Fn(), until: Instant) -> io::Result<()> {
     let mut first = [0];
     if stream.read(&mut first)? == 0 { return Ok(()); }
     if first[0] != 0 {
@@ -150,7 +181,7 @@ fn receive_until(mut stream: impl Read + Write, commands: &Sender<String>, queri
         stream.take(LIMIT as u64).read_to_end(&mut bytes)?;
         if bytes.len() > LIMIT { return Err(io::Error::new(ErrorKind::InvalidData, "instance request too long")); }
         let text = String::from_utf8(bytes).map_err(io::Error::other)?;
-        commands.send(text).map_err(io::Error::other)?;
+        commands.sender.send(text).map_err(io::Error::other)?;
         wake();
         return Ok(());
     }
@@ -164,7 +195,7 @@ fn receive_until(mut stream: impl Read + Write, commands: &Sender<String>, queri
     stream.read_exact(&mut bytes)?;
     let request = String::from_utf8(bytes).map_err(io::Error::other)?;
     if header & LAUNCH != 0 {
-        commands.send(request).map_err(io::Error::other)?;
+        commands.admit(request)?;
         wake();
         stream.write_all(&[1])?;
         return stream.flush();

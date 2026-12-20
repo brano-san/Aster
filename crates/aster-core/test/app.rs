@@ -2378,7 +2378,7 @@ fn broadcast_input_reaches_every_pane_in_scope_until_its_bar_is_clicked() {
     a.frame(&mut g, false);
     a.take_effects();
     let targets = |effects: &[Effect]| {
-        let mut panes: Vec<PaneId> = effects.iter().filter_map(|e| if let Effect::Write { pane, bytes } = e { (bytes == b"x").then_some(*pane) } else { None }).collect();
+        let mut panes: Vec<PaneId> = effects.iter().filter_map(|e| if let Effect::Write { pane, bytes, .. } = e { (bytes == b"x").then_some(*pane) } else { None }).collect();
         panes.sort();
         panes
     };
@@ -2700,7 +2700,7 @@ fn paste_path_quotes_for_the_active_shell_and_only_writes_to_its_pane() {
     app.paste_path(r"C:\Work & Notes\a'b.txt");
     app.paste_path(r"C:\work\a.txt");
     let writes: Vec<_> = app.take_effects().into_iter().filter_map(|effect| match effect {
-        Effect::Write { pane, bytes } => Some((pane, bytes)),
+        Effect::Write { pane, bytes, .. } => Some((pane, bytes)),
         _ => None,
     }).collect();
     assert_eq!(writes, [
@@ -2711,7 +2711,7 @@ fn paste_path_quotes_for_the_active_shell_and_only_writes_to_its_pane() {
     app.frame(&mut gfx, false);
     let pane = app.focused_pane().unwrap();
     app.paste_path(r"C:\Work & Notes\a.txt");
-    assert!(app.take_effects().into_iter().any(|effect| matches!(effect, Effect::Write { pane: target, bytes } if target == pane && bytes == br#""C:\Work & Notes\a.txt""#)));
+    assert!(app.take_effects().into_iter().any(|effect| matches!(effect, Effect::Write { pane: target, bytes, .. } if target == pane && bytes == br#""C:\Work & Notes\a.txt""#)));
 }
 
 #[test]
@@ -3210,7 +3210,7 @@ fn read_only_preserves_mouse_reports_and_local_scroll() {
     vt.lock().feed(b"\x1b[?1000h\x1b[?1006h");
     a.take_effects();
     a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
-    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { pane, bytes } if *pane == id && bytes.starts_with(b"\x1b[<"))));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { pane, bytes, .. } if *pane == id && bytes.starts_with(b"\x1b[<"))));
 }
 
 #[test]

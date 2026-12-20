@@ -211,3 +211,20 @@ fn desktop_links_use_the_same_strict_parser_as_explicit_urls() {
     }
     assert!(matches!(parsed(&["aster://run?command=x"]), Parsed::Error(_)));
 }
+
+#[test]
+fn non_unicode_argument_returns_usage_error() {
+    use std::ffi::OsString;
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xd800])
+    };
+    #[cfg(target_os = "linux")]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff])
+    };
+    assert!(arguments(["aster".into(), "view".into(), invalid.clone()]).is_err());
+    assert_eq!(arguments([invalid, "view".into(), "данные 🌿".into()]).unwrap(), ["view", "данные 🌿"]);
+}

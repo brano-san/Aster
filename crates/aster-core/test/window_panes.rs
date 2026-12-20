@@ -31,7 +31,7 @@ fn live_move_keeps_the_terminal_and_routes_queued_and_future_events_to_its_windo
     assert_eq!(dest.panes[&moved].title.as_deref(), Some("queued"));
     source.woken();
     assert_eq!(source.panes[&first].title.as_deref(), Some("original"));
-    assert!(dest.take_effects().iter().any(|e| matches!(e, Effect::Write { pane, bytes } if *pane == moved && bytes == b"\x1b[0n")));
+    assert!(dest.take_effects().iter().any(|e| matches!(e, Effect::Write { pane, bytes, .. } if *pane == moved && bytes == b"\x1b[0n")));
     assert!(!source.take_effects().iter().any(|e| matches!(e, Effect::Kill { .. } | Effect::Write { .. })));
     vt.lock().feed(b" after\x1b]0;new owner\x07");
     dest.woken();

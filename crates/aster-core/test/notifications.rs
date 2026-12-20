@@ -94,7 +94,7 @@ fn program_notification_click_reports_once_and_close_invalidates_clicks() {
         if close { app.close_program_note(pane, "test"); }
         assert_eq!(note.is_withdrawn(), close);
         for _ in 0..2 { app.notification_clicked(note.target); }
-        assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::Write { pane: p, bytes } if *p == pane && bytes == b"\x1b]99;i=test;\x1b\\")).count(), usize::from(!close));
+        assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::Write { pane: p, bytes, .. } if *p == pane && bytes == b"\x1b]99;i=test;\x1b\\")).count(), usize::from(!close));
     }
 }
 
@@ -171,7 +171,7 @@ fn notification_dismissal_reports_once_to_the_originating_pane() {
     let note = app.take_effects().into_iter().find_map(|e| if let Effect::Notify(n) = e { Some(n) } else { None }).unwrap();
     for _ in 0..2 { app.on_event(Event::NotificationEnded(note.target, NotificationEnd::Dismissed)); }
     assert_eq!(app.focused_pane(), focus);
-    assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::Write { pane: p, bytes } if *p == pane && bytes == b"\x1b]99;i=build:p=close;\x1b\\")).count(), 1);
+    assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::Write { pane: p, bytes, .. } if *p == pane && bytes == b"\x1b]99;i=build:p=close;\x1b\\")).count(), 1);
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn timeout_preserves_notification_for_activation_or_explicit_dismissal() {
         for _ in 0..2 { app.on_event(Event::NotificationEnded(target, outcome)); }
         for _ in 0..2 { app.on_event(Event::NotificationClicked(target)); }
         let writes: Vec<_> = app.take_effects().into_iter().filter_map(|e| match e {
-            Effect::Write { pane: p, bytes } if p == pane => Some(bytes),
+            Effect::Write { pane: p, bytes, .. } if p == pane => Some(bytes),
             _ => None,
         }).collect();
         match outcome {

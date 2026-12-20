@@ -54,3 +54,25 @@ fn broadcast_delivers_only_to_writable_panes() {
     assert_ne!(other, locked);
     assert_eq!(targets, [other, other]);
 }
+
+#[test]
+fn redirected_input_keeps_origin_and_lock_order_across_unlock() {
+    let (mut app, origin) = locked();
+    app.run(Action::ToggleReadOnly);
+    let destination = origin + 1;
+    app.multiplexers.routes.insert(origin, (destination, 3));
+    app.write(origin, b"old\r".to_vec());
+    app.stream_paste_payload(origin, "paste".into(), false, 1, 0);
+    app.run(Action::ToggleReadOnly);
+    app.run(Action::ToggleReadOnly);
+    app.write(origin, b"new".to_vec());
+    let mut effects = app.take_effects().into_iter().filter(|e| matches!(e, Effect::Write { .. } | Effect::StreamPaste { .. } | Effect::DiscardPendingInput(_)));
+    assert!(matches!(effects.next(), Some(Effect::Write { pane, origin: Some(id), bytes }) if pane == destination && id == origin && bytes == aster_vt::multiplexer::input(3, b"old\r")));
+    assert!(matches!(effects.next(), Some(Effect::StreamPaste { pane, origin: id, .. }) if pane == destination && id == origin));
+    assert!(matches!(effects.next(), Some(Effect::DiscardPendingInput(id)) if id == origin));
+    assert!(matches!(effects.next(), Some(Effect::Write { pane, origin: Some(id), .. }) if pane == destination && id == origin));
+    assert!(effects.next().is_none());
+    app.multiplexers.routes.clear();
+    app.apply_terminal_event(origin, app.panes[&origin].generation, aster_vt::VtEvent::Write(b"reply".to_vec()));
+    assert!(app.take_effects().iter().any(|e| matches!(e, Effect::Write { origin: None, bytes, .. } if bytes == b"reply")));
+}

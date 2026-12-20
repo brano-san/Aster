@@ -124,7 +124,7 @@ impl App {
                 group.found.clear();
                 group.queued.clear();
                 group.relist = false;
-                self.effects.push(Effect::Write {pane:source,bytes:multiplexer::list(group.token)});
+                self.effects.push(Effect::Write {pane:source,origin:None,bytes:multiplexer::list(group.token)});
                 return;
             }
             let (sender, rx) = sync_channel::<Chunk>(OUTPUT_MESSAGES);
@@ -137,7 +137,7 @@ impl App {
             use std::hash::BuildHasher;
             let token = std::collections::hash_map::RandomState::new().hash_one(source);
             self.multiplexers.groups.insert(source,Group { windows: Default::default(),names: Default::default(),leaves: Default::default(),waiting: Default::default(),waiting_bytes:0,output,size:None,listing:true,token,verified:false,successful_listing:false,warned:false,truncated:false,queued:Default::default(),relist:false,found:Vec::new() });
-            self.effects.push(Effect::Write {pane:source,bytes:multiplexer::list(token)});
+            self.effects.push(Effect::Write {pane:source,origin:None,bytes:multiplexer::list(token)});
             return;
         }
         if let Event::Output(remote, bytes) = event {
@@ -229,7 +229,7 @@ impl App {
         group.listing = true;
         let mut bytes = format!("display-message -p 'ASTER-LIST {}'\n",group.token).into_bytes();
         bytes.extend(multiplexer::list(group.token));
-        self.effects.push(Effect::Write {pane:source,bytes});
+        self.effects.push(Effect::Write {pane:source,origin:None,bytes});
     }
 
     fn mux_listing(&mut self, source: PaneId, group: &mut Group, found: Vec<(u32, Layout, String)>, complete: bool) {
@@ -302,7 +302,7 @@ impl App {
             p.terminal.lock().multiplexer_integration = false;
             self.multiplexers.routes.insert(pane,(source,remote));
             group.leaves.insert(remote,pane);
-            self.effects.push(Effect::Write {pane:source,bytes:format!("display-message -p 'ASTER-CAPTURE %{remote}'\ncapture-pane -p -e -t %{remote}\ndisplay-message -p -t %{remote} 'ASTER-CURSOR %{remote} #{{cursor_x}} #{{cursor_y}}'\n").into_bytes()});
+            self.effects.push(Effect::Write {pane:source,origin:None,bytes:format!("display-message -p 'ASTER-CAPTURE %{remote}'\ncapture-pane -p -e -t %{remote}\ndisplay-message -p -t %{remote} 'ASTER-CURSOR %{remote} #{{cursor_x}} #{{cursor_y}}'\n").into_bytes()});
             if let Some(bytes) = group.waiting.remove(&remote) {
                 group.waiting_bytes -= bytes.len();
                 if group.output.send(&p.terminal, bytes) { self.mux_output_skipped(); }
@@ -352,7 +352,7 @@ impl App {
     pub(crate) fn close_mux_window(&mut self,key: u64) -> bool {
         for (&source,group) in &self.multiplexers.groups {
             if let Some((&window,_)) = group.windows.iter().find(|(_,k)| **k == key) {
-                self.effects.push(Effect::Write {pane:source,bytes:format!("kill-window -t @{window}\n").into_bytes()});
+                self.effects.push(Effect::Write {pane:source,origin:None,bytes:format!("kill-window -t @{window}\n").into_bytes()});
                 return true;
             }
         }
@@ -365,7 +365,7 @@ impl App {
             let dimensions = (size.cols,size.rows);
             if group.size != Some(dimensions) {
                 group.size = Some(dimensions);
-                self.effects.push(Effect::Write {pane:source,bytes:format!("refresh-client -C {}x{}\n",size.cols,size.rows).into_bytes()});
+                self.effects.push(Effect::Write {pane:source,origin:None,bytes:format!("refresh-client -C {}x{}\n",size.cols,size.rows).into_bytes()});
             }
         }
         true

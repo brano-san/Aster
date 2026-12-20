@@ -2970,6 +2970,10 @@ pub fn explorer_paste_label() -> &'static str {
 
 pub(crate) const TRAY_MENU: [(&str, Action); 2] = [("New window", Action::NewWindow), ("Quit", Action::Quit)];
 
+pub fn restart_pending_launch() -> &'static str {
+    t("A launch is pending. Try restarting again after it opens.")
+}
+
 pub fn restart_unsaved() -> &'static str {
     t("Save the settings before restarting")
 }

@@ -91,7 +91,7 @@ fn cancelled_spawn_kills_and_waits_on_separate_workers() {
     let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
     drop(Ready {
         key: (1, 1), terminal, clear: false, replay: None, size: (80, 5), result: Some(Ok(spawned)),
-        cancelled: Arc::new(AtomicU8::new(CANCELLED)), previous: None, cleanup: spawns.cleanup.clone(), closing: spawns.closing.clone(),
+        cancelled: Arc::new(AtomicU8::new(CANCELLED)), cleanup: spawns.cleanup.clone(), closing: spawns.closing.clone(),
     });
     drop(spawns);
     worker.finish();
@@ -255,7 +255,7 @@ fn blocked_cancelled_wait_does_not_hold_neighboring_closes() {
     let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
     drop(Ready {
         key: (1, 1), terminal, clear: false, replay: None, size: (80, 5), result: Some(Ok(spawned)),
-        cancelled: Arc::new(AtomicU8::new(CANCELLED)), previous: None, cleanup: spawns.cleanup.clone(), closing: spawns.closing.clone(),
+        cancelled: Arc::new(AtomicU8::new(CANCELLED)), cleanup: spawns.cleanup.clone(), closing: spawns.closing.clone(),
     });
     assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), "waiting");
     spawns.stop(active_session(events.clone()), true);
@@ -292,4 +292,89 @@ fn full_save_survives_stuck_spawn() {
     worker.finish();
     assert_eq!(first, Ok("save"));
     assert_eq!(second, Ok("kill"));
+}
+
+#[test]
+fn restart_between_managed_attach_and_claim_preserves_shell() {
+    struct Hosted(Sender<&'static str>);
+    impl Pty for Hosted {
+        fn pid(&self) -> u32 { 42 }
+        fn resize(&self, _: u16, _: u16) {}
+        fn host_session_id(&self) -> Option<u64> { Some(64) }
+        fn detach(&self) { self.0.send("detach").unwrap(); }
+        fn kill(&self) { self.0.send("kill").unwrap(); }
+    }
+    let (mut spawns, worker) = LocalSpawns::new().unwrap();
+    let (events, order) = unbounded();
+    let mut app = App::new(Config::default(), vec![Profile::new("one", "Shell", "shell", &[])], true, None, Arc::new(|| {}));
+    app.open_default_tab();
+    let pane = app.cli_focused_id().unwrap();
+    let key = (1, pane);
+    let mut revision = crate::restart::Revision::default();
+    let layout = |app: &App| crate::restart::Layout(vec![(1, app.restart_panes(), app.session_checkpoint())], false);
+    let old = revision.begin(layout(&app));
+    let make = |resumed: bool, cancelled| Ready {
+        key, terminal: app.terminal(pane).unwrap().clone(), clear: false, size: (80, 5),
+        replay: resumed.then(|| (Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {})), (80, 5))),
+        result: Some(Ok(Spawned {
+            pty: Box::new(Hosted(events.clone())), reader: Box::new(io::empty()), writer: Box::new(io::sink()), raw: None,
+            wait: Box::new(|| panic!("host client")),
+        })),
+        cancelled, cleanup: spawns.cleanup.clone(), closing: spawns.closing.clone(),
+    };
+    let mut pending = Pending::default();
+    pending.resuming = true;
+    spawns.sender.send(make(true, pending.cancelled.clone())).unwrap();
+    let unclaimed = make(true, Arc::new(AtomicU8::new(RESTARTING)));
+    let fallback = make(false, Arc::new(AtomicU8::new(RESTARTING)));
+    let closed = make(true, Arc::new(AtomicU8::new(CANCELLED)));
+    spawns.pending.insert(key, pending);
+    assert!(spawns.resuming());
+    let mut ready = spawns.next().unwrap();
+    ready.claim(&mut spawns, 1).unwrap();
+    let child = ready.take().unwrap();
+    drop(ready);
+    assert!(!spawns.resuming());
+    claim_host(&mut app, Some(pane), child.pty.host_session_id().unwrap());
+    assert_eq!(revision.confirm(old, || layout(&app)), Some(false));
+    let saved = revision.begin(layout(&app));
+    assert_eq!(crate::pty_host::restore_ids(&[app.session_snapshot()]), [Some(64)]);
+    assert_eq!(revision.confirm(saved, || layout(&app)), Some(true));
+    assert!(revision.take_confirmed(1).contains(&pane));
+    spawns.rollback(child, true);
+    drop((unclaimed, fallback, closed));
+    drop(spawns);
+    worker.finish();
+    assert_eq!(order.try_iter().collect::<Vec<_>>(), ["detach", "detach", "kill", "kill"]);
+}
+
+#[test]
+fn locking_during_spawn_discards_keys_but_preserves_protocol_replies() {
+    use crate::session::SessionInput::Keys;
+    let (mut spawns, worker) = LocalSpawns::new().unwrap();
+    let mut pending = Pending::default();
+    let marker = pending.cancelled.clone();
+    pending.push(Some(3), Keys(b"old\r".to_vec()));
+    pending.push(None, Keys(b"reply".to_vec()));
+    pending.push(Some(4), Keys(b"neighbor".to_vec()));
+    pending.push(Some(3), Keys(b"paste".to_vec()));
+    spawns.pending.insert((1, 7), pending);
+    spawns.move_pending((1, 7), (2, 7));
+    spawns.discard_input(3);
+    let pending = spawns.pending((2, 7)).unwrap();
+    assert_eq!(pending.input.len(), 2);
+    pending.push(Some(3), Keys(b"new".to_vec()));
+    let mut ready = spawns.take_matching((2, 7), &marker).unwrap();
+    let bytes = ready.drain_input().map(|input| match input { Keys(bytes) => bytes, _ => panic!() }).collect::<Vec<_>>();
+    assert_eq!(bytes, [b"reply".to_vec(), b"neighbor".to_vec(), b"new".to_vec()]);
+    let mut pending = Pending::default();
+    pending.push(Some(3), Keys(b"routed".to_vec()));
+    pending.push(Some(7), Keys(b"local".to_vec()));
+    pending.push(None, Keys(b"protocol".to_vec()));
+    spawns.pending.insert((2, 7), pending);
+    spawns.discard_input(7);
+    let mut pending = spawns.take_pending((2, 7)).unwrap();
+    assert!(matches!(pending.drain_input().collect::<Vec<_>>().as_slice(), [Keys(bytes)] if bytes == b"protocol"));
+    drop(spawns);
+    worker.finish();
 }

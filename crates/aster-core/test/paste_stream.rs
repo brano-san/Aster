@@ -60,7 +60,7 @@ fn shared_paste_keeps_brackets_and_cancellation_local_to_the_recipient() {
     let text = "α\r\n".repeat(THRESHOLD) + "z";
     app.paste(text);
     let jobs: Vec<_> = app.take_effects().into_iter().filter_map(|effect| match effect {
-        Effect::StreamPaste { pane, job } => Some((pane, job)),
+        Effect::StreamPaste { pane, job, .. } => Some((pane, job)),
         _ => None,
     }).collect();
     assert_eq!(jobs.len(), 3);

@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
 #[test]
@@ -13,8 +14,8 @@ fn duplex_pipe_serves_queries_and_accepts_legacy_commands() {
     });
     assert_eq!(query_at(&endpoint, "pane list").unwrap(), "большой ответ".repeat(8192));
     worker.join().unwrap();
-    assert!(send_at(&endpoint, "window", None));
-    assert_eq!(commands.recv_timeout(Duration::from_secs(5)).as_deref(), Ok("window"));
+    OpenOptions::new().write(true).open(&endpoint).unwrap().write_all(b"window").unwrap();
+    assert_eq!(commands.messages.recv_timeout(Duration::from_secs(5)).as_deref(), Ok("window"));
 }
 
 #[test]
@@ -27,7 +28,7 @@ fn the_first_listener_gets_messages_and_a_second_one_is_refused() {
     .expect("first listener");
     assert!(listen(Arc::new(|| {})).is_none(), "only one instance listens");
     for text in ["one", "two \u{442}\u{435}\u{441}\u{442}"] {
-        assert!(send(text));
+        assert!(send_at(&name(), text, &DelegatedScope::current().unwrap()));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).as_deref(), Ok(text));
         assert!(woke.recv_timeout(Duration::from_secs(5)).is_ok());
     }
@@ -43,10 +44,10 @@ fn delegated_forwarding_checks_the_binary_user_and_actual_session() {
     let wrong_session = DelegatedScope { owner: InstanceOwner { session: scope.owner.session.wrapping_add(1), ..scope.owner.clone() }, ..scope.clone() };
     for foreign in [&wrong_binary, &wrong_user, &wrong_session] {
         assert_ne!(scope.name(), foreign.name());
-        assert!(!send_at(&endpoint, "wrong destination", Some(foreign)));
+        assert!(!send_at(&endpoint, "wrong destination", foreign));
     }
     assert_ne!(name(), scope.name());
-    assert!(send_at(&endpoint, "valid destination", Some(&scope)));
+    assert!(send_at(&endpoint, "valid destination", &scope));
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).as_deref(), Ok("valid destination"));
 }
 
@@ -92,7 +93,7 @@ fn installation_stop_test_child() {
     let Some(ready) = std::env::var_os("ASTER_INSTALLATION_IPC_TEST_READY") else { return };
     let rx = delegated_listen(Arc::new(|| {})).unwrap();
     std::fs::write(ready, []).unwrap();
-    assert_eq!(rx.recv_timeout(Duration::from_secs(15)).as_deref(), Ok(aster_platform::INSTALLATION_QUIT));
+    assert_eq!(rx.messages.recv_timeout(Duration::from_secs(15)).as_deref(), Ok(aster_platform::INSTALLATION_QUIT));
 }
 
 #[test]
@@ -128,8 +129,8 @@ fn stalled_query_clients_still_allow_a_launch_handoff() {
     assert_eq!(launch.join().unwrap().unwrap(), "accepted");
     assert!(query_at(&endpoint, "pane list").is_err());
     assert!(rx.try_recv().is_err());
-    assert!(send_at(&endpoint,"window",None));
-    assert_eq!(commands.recv_timeout(Duration::from_secs(5)).as_deref(),Ok("window"));
+    assert!(send_at(&endpoint, "window", &DelegatedScope::current().unwrap()));
+    assert_eq!(commands.messages.recv_timeout(Duration::from_secs(5)).as_deref(),Ok("window"));
     for query in queries { query.reply.send(Ok(String::new())).unwrap(); }
     for client in clients { assert!(client.join().unwrap().is_ok()); }
 }
@@ -138,7 +139,7 @@ fn stalled_query_clients_still_allow_a_launch_handoff() {
 fn forwarding_requires_a_live_launch_receiver() {
     let endpoint = format!(r"\\.\pipe\aster-instance-closed-{}", std::process::id());
     drop(listen_at(endpoint.clone(), false, Arc::new(|| {})).unwrap());
-    assert!(!send_at(&endpoint, "window", None));
+    assert!(!send_at(&endpoint, "window", &DelegatedScope::current().unwrap()));
 }
 
 #[test]
@@ -147,7 +148,7 @@ fn forwarding_rejects_an_unexpected_integrity_level() {
     let endpoint = format!(r"\\.\pipe\aster-instance-level-{}", std::process::id());
     let rx = listen_at(endpoint.clone(), true, Arc::new(|| {})).unwrap();
     scope.owner.integrity.clear();
-    assert!(!send_at(&endpoint, "window", Some(&scope)));
+    assert!(!send_at(&endpoint, "window", &scope));
     assert!(rx.try_recv().is_err());
 }
 

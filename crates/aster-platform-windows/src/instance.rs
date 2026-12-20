@@ -6,7 +6,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PWSTR};
@@ -103,23 +103,23 @@ pub fn listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> {
     listen_at(name(), false, wake)
 }
 
-pub fn delegated_listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> {
-    listen_at(DelegatedScope::current()?.name(), true, wake)
+pub fn delegated_listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<wire::LaunchInbox> {
+    listen_inner(DelegatedScope::current()?.name(), true, wake, None)
 }
 
 fn listen_at(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> {
-    listen_inner(name, private, wake, None)
+    listen_inner(name, private, wake, None).map(|inbox| inbox.messages)
 }
 
-pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: QuerySink) -> Option<Receiver<String>> {
+pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: QuerySink) -> Option<wire::LaunchInbox> {
     listen_inner(name(), false, wake, Some(queries))
 }
 
-fn listen_inner(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>) -> Option<Receiver<String>> {
+fn listen_inner(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>) -> Option<wire::LaunchInbox> {
     let owner = InstanceOwner::current().ok()?;
     let mut file = PipeIo::timed(create(&name, true)?, 30_000).ok()?;
     let server = wire::Server::default();
-    let (tx, rx) = channel();
+    let (tx, rx) = wire::launch_channel();
     let thread = if private { "aster-defterm-instance" } else { "aster-instance" };
     let spawned = std::thread::Builder::new().name(thread.into()).spawn(move || loop {
         let connected = file.accept().is_ok();
@@ -151,28 +151,17 @@ fn query_at(endpoint: &str, message: &str) -> io::Result<String> {
     wire::read_reply_timed(pipe, |pipe, left| { pipe.set_timeout(left); Ok(()) })
 }
 
-pub fn send(message: &str) -> bool {
-    send_at(&name(), message, None)
-}
-
 pub fn delegated_send(message: &str) -> bool {
-    DelegatedScope::current().is_some_and(|scope| send_at(&scope.name(), message, Some(&scope)))
+    DelegatedScope::current().is_some_and(|scope| send_at(&scope.name(), message, &scope))
 }
 
-fn send_at(name: &str, message: &str, expected: Option<&DelegatedScope>) -> bool {
+fn send_at(name: &str, message: &str, expected: &DelegatedScope) -> bool {
     let mut options = OpenOptions::new();
     options.read(true).write(true).custom_flags(FILE_FLAG_OVERLAPPED.0).security_qos_flags(SECURITY_IDENTIFICATION.0);
     for _ in 0..40 {
         match options.open(name) {
             Ok(pipe) => {
-                let allowed = match expected {
-                    Some(scope) => scope.allows(&pipe),
-                    None => InstanceOwner::current().and_then(|owner| {
-                        let Some(process) = pipe_process(&pipe, PROCESS_QUERY_LIMITED_INFORMATION, false)? else { return Ok(false) };
-                        owner.matches(&pipe, HANDLE(process.as_raw_handle()))
-                    }).unwrap_or(false),
-                };
-                if !allowed { return false; }
+                if !expected.allows(&pipe) { return false; }
                 allow_foreground(&pipe);
                 let Ok(mut pipe) = PipeIo::timed(pipe, 2_000) else { return false };
                 return wire::forward(&mut pipe, message).is_ok();

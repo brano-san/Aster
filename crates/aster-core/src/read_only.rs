@@ -13,6 +13,7 @@ impl App {
             p.paste_progress.clear();
             p.correction = None;
             p.status.nested = None;
+            self.effects.push(crate::app::Effect::DiscardPendingInput(id));
         }
         self.dirty = true;
     }

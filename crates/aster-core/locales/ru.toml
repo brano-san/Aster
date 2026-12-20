@@ -305,6 +305,8 @@
 "Restart to apply" = "Перезапустить, чтобы применить"
 "Could not restart Aster: {error}" = "Не удалось перезапустить Aster: {error}"
 "Save the settings before restarting" = "Сохраните настройки перед перезапуском"
+"A launch is pending. Try restarting again after it opens." = "Есть запрос на запуск. Повторите перезапуск после открытия окна или вкладки."
+"Wait for the shell to reconnect and try restarting again" = "Дождитесь подключения к оболочке и повторите перезапуск"
 "Open the default profile when no session is restored" = "Открывать профиль по умолчанию, если сессия не восстановлена"
 "Modifier for opening links" = "Клавиша для открытия ссылок"
 "Show link target" = "Показывать адрес ссылки"

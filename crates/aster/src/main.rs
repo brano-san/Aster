@@ -35,6 +35,7 @@ mod profile_files;
 mod scheme_files;
 mod extensions;
 mod handler;
+mod launch_queue;
 mod log;
 mod login_writer;
 mod local_spawn;
@@ -297,20 +298,23 @@ pub fn safe_mode() -> bool {
 }
 
 fn take_safe_mode(args: &mut Vec<String>) -> bool {
-    if args.get(1).is_some_and(|arg| arg == "--safe-mode") {
-        args.remove(1);
+    if args.first().is_some_and(|arg| arg == "--safe-mode") {
+        args.remove(0);
         return true;
     }
     false
 }
 
 fn main() {
-    let mut args: Vec<String> = std::env::args().collect();
+    let mut args = cli::arguments(std::env::args_os()).unwrap_or_else(|message| {
+        say(message);
+        std::process::exit(2);
+    });
     if take_safe_mode(&mut args) {
         SAFE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(windows)]
-    if args.get(1).is_some_and(|arg| arg == aster_platform_windows::defterm::SERVER_ARG) {
+    if args.first().is_some_and(|arg| arg == aster_platform_windows::defterm::SERVER_ARG) {
         use aster_platform_windows::{defterm, Windows};
         let log = log::open(log_path::<Windows>().as_deref());
         tracing_subscriber::fmt().with_ansi(false).with_writer(move || log.clone()).init();
@@ -320,34 +324,34 @@ fn main() {
         }
         return;
     }
-    if args.get(1).is_some_and(|s| s == "--pty-host-protocol") {
+    if args.first().is_some_and(|s| s == "--pty-host-protocol") {
         write_cli(std::io::stdout().lock(), &aster_platform::host::PROTOCOL_VERSION.to_string());
         return;
     }
-    if let (Some("--pty-host"), Some(endpoint)) = (args.get(1).map(String::as_str), args.get(2)) {
+    if let (Some("--pty-host"), Some(endpoint)) = (args.first().map(String::as_str), args.get(1)) {
         #[cfg(windows)]
-        let code = pty_host::run::<aster_platform_windows::Windows>(endpoint);
+        let code = pty_host::run::<aster_platform_windows::Windows>(endpoint, &args[2..]);
         #[cfg(target_os = "linux")]
-        let code = pty_host::run::<aster_platform_linux::Linux>(endpoint);
+        let code = pty_host::run::<aster_platform_linux::Linux>(endpoint, &args[2..]);
         std::process::exit(code);
     }
-    if let (Some("--host"), Some(base), Some(token)) = (args.get(1).map(String::as_str), args.get(2), args.get(3)) {
+    if let (Some("--host"), Some(base), Some(token)) = (args.first().map(String::as_str), args.get(1), args.get(2)) {
         #[cfg(windows)]
         let code = host::<aster_platform_windows::Windows>(base, token);
         #[cfg(target_os = "linux")]
         let code = host::<aster_platform_linux::Linux>(base, token);
         std::process::exit(code);
     }
-    if args.get(1).map(String::as_str) == Some(update::INSTALL_ELEVATED) {
+    if args.first().map(String::as_str) == Some(update::INSTALL_ELEVATED) {
         #[cfg(windows)]
-        let code = update::install_from_command_line::<aster_platform_windows::Windows>(args.get(2), args.get(3));
+        let code = update::install_from_command_line::<aster_platform_windows::Windows>(args.get(1), args.get(2));
         #[cfg(target_os = "linux")]
-        let code = update::install_from_command_line::<aster_platform_linux::Linux>(args.get(2), args.get(3));
+        let code = update::install_from_command_line::<aster_platform_linux::Linux>(args.get(1), args.get(2));
         std::process::exit(code);
     }
     #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(action) = aster_platform_windows::installer::parse(&args[1..], Some(&exe)) {
+        if let Some(action) = aster_platform_windows::installer::parse(&args, Some(&exe)) {
             use aster_platform_windows::Windows;
             let config = config_path::<Windows>().and_then(|path| std::fs::read_to_string(path).ok()).and_then(|text| Config::parse(&text).ok());
             let language = config.as_ref().map_or("auto", |config| config.appearance.language.as_str());
@@ -360,7 +364,7 @@ fn main() {
         }
     }
     let cwd = std::env::current_dir().ok();
-    let (command, print_id) = match cli::parse(&args[1..], cwd.as_deref()) {
+    let (command, print_id) = match cli::parse(&args, cwd.as_deref()) {
         cli::Parsed::Request(command) => (command, false),
         cli::Parsed::PrintId(command) => (command, true),
         cli::Parsed::Query(query) => {

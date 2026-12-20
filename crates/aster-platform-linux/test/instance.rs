@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::mpsc::channel;
 use std::hash::{BuildHasher, RandomState};
 use std::os::unix::fs::DirBuilderExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,8 +75,9 @@ fn the_first_listener_gets_messages_and_a_second_one_is_refused() {
     worker.join().unwrap();
     assert!(woke.recv_timeout(Duration::from_secs(5)).is_ok());
     for text in ["one", "two \u{442}\u{435}\u{441}\u{442}"] {
-        deliver(UnixStream::connect(&fixture.path).unwrap(), text, same_user).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).as_deref(), Ok(text));
+        use std::io::Write;
+        UnixStream::connect(&fixture.path).unwrap().write_all(text.as_bytes()).unwrap();
+        assert_eq!(rx.messages.recv_timeout(Duration::from_secs(5)).as_deref(), Ok(text));
         assert!(woke.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 }
@@ -92,20 +94,20 @@ fn instance_binding_preserves_non_socket_entries() {
 fn rejected_peer_receives_no_launch_data() {
     use std::io::Read;
     let (a, mut b) = UnixStream::pair().unwrap();
-    assert!(deliver(a, "payload", |_| Err(io::ErrorKind::PermissionDenied.into())).is_err());
+    assert!(query_stream(a, "payload", |_| Err(io::ErrorKind::PermissionDenied.into())).is_err());
     assert_eq!(b.read(&mut [0; 1]).unwrap(), 0);
 }
 
 #[test]
 fn a_launch_is_not_delivered_until_the_instance_acknowledges_it() {
     use std::io::Read;
-    let (a, mut b) = UnixStream::pair().unwrap();
+    let (mut a, mut b) = UnixStream::pair().unwrap();
     let peer = std::thread::spawn(move || {
         let mut frame = [0; 12];
         b.read_exact(&mut frame).unwrap();
         frame
     });
-    assert!(deliver(a, "payload", |_| Ok(())).is_err());
+    assert!(wire::forward(&mut a, "payload").is_err());
     assert_eq!(&peer.join().unwrap()[5..], b"payload");
 }
 

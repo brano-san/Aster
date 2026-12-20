@@ -85,7 +85,7 @@ fn instance_accepts_then_dies_without_answering() {
     let address = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = TcpStream::connect(address.local_addr().unwrap()).unwrap();
     let (server, _) = address.accept().unwrap();
-    let (commands, incoming) = mpsc::channel();
+    let (commands, incoming) = instance::launch_channel();
     let (queries, pending) = mpsc::channel();
     instance::Server::default().serve(server, commands, Some(instance::QuerySink { sender: queries, is_launch: cli::pending_launch }), Arc::new(|| {}), |_, _| Ok(()));
     let request = cli::Request { cwd: None, command: cli::Command::Window };
@@ -100,11 +100,11 @@ fn instance_accepts_then_dies_without_answering() {
 
 #[test]
 fn safe_mode_only_consumes_a_leading_application_option() {
-    for values in [vec!["aster", "run", "--", "task", "--safe-mode"], vec!["aster", "paste", "--safe-mode"]] {
+    for values in [vec!["run", "--", "task", "--safe-mode"], vec!["paste", "--safe-mode"]] {
         let mut args: Vec<_> = values.iter().map(|s| s.to_string()).collect();
         assert!(!take_safe_mode(&mut args));
         assert_eq!(args, values);
-        args.insert(1, "--safe-mode".into());
+        args.insert(0, "--safe-mode".into());
         assert!(take_safe_mode(&mut args));
         assert_eq!(args, values);
     }

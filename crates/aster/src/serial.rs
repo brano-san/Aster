@@ -239,9 +239,26 @@ pub fn prepare_retry_prompt(app: &mut aster_core::app::App, pane: aster_core::pa
     }
 }
 
-pub fn profiles() -> Vec<Profile> {
-    settings::ports()
-        .into_iter()
+#[cfg(windows)]
+pub use settings::ports;
+
+#[cfg(target_os = "linux")]
+pub fn ports() -> io::Result<Vec<settings::PortInfo>> {
+    let mut ports: Vec<_> = aster_platform_linux::serial_ports::enumerate()?.into_iter()
+        .map(|(name, description)| settings::PortInfo { name, description }).collect();
+    settings::sort_ports(&mut ports);
+    Ok(ports)
+}
+
+pub fn profiles(result: io::Result<Vec<settings::PortInfo>>) -> Vec<Profile> {
+    let ports = match result {
+        Ok(ports) => ports,
+        Err(error) => {
+            tracing::warn!("serial port discovery: {error}");
+            return Vec::new();
+        }
+    };
+    ports.into_iter()
         .map(|port| {
             let spec = settings::format(&Settings { port: port.name.clone(), ..Settings::default() });
             let name = if port.description.is_empty() { format!("Serial: {}", port.name) } else { format!("Serial: {} ({})", port.name, port.description) };

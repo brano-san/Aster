@@ -411,7 +411,7 @@ fn pasted_remote_image_waits_for_upload_and_quotes_the_returned_path_once() {
     let [FileRequest::PasteImage { id, .. }] = requests(&mut a)[..] else { panic!() };
     let remote = "/tmp/aster-paste-123 (1).png";
     a.files_reply(pane, FileReply::Uploaded { id, remote: remote.into() });
-    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { pane: p, bytes } if *p == pane && bytes == b"'/tmp/aster-paste-123 (1).png'")));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { pane: p, bytes, .. } if *p == pane && bytes == b"'/tmp/aster-paste-123 (1).png'")));
     a.files_reply(pane, FileReply::Uploaded { id, remote: remote.into() });
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
 }

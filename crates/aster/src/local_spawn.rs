@@ -39,7 +39,6 @@ pub struct Ready {
     pub size: (u16, u16),
     result: Option<Result<Spawned, PlatformError>>,
     cancelled: Arc<AtomicU8>,
-    previous: Option<u64>,
     cleanup: Sender<Job>,
     closing: Arc<Closing>,
 }
@@ -59,12 +58,12 @@ impl Drop for Ready {
         if let Some(Ok(spawned)) = self.result.take() {
             let closing = self.closing.clone();
             closing.used.store(true, Ordering::Relaxed);
-            let previous = self.previous;
+            let resumed = self.replay.is_some();
             let restarting = self.cancelled.load(Ordering::Relaxed) == RESTARTING;
             if self.cleanup.send(Box::new(move || {
                 let Spawned { pty, wait, .. } = spawned;
                 let hosted = pty.host_session_id();
-                if hosted.is_some() && hosted == previous && restarting {
+                if hosted.is_some() && resumed && restarting {
                     pty.detach();
                 } else {
                     closing.kill(pty.into());
@@ -77,11 +76,27 @@ impl Drop for Ready {
     }
 }
 
+struct PendingInput {
+    origin: Option<PaneId>,
+    input: crate::session::SessionInput,
+}
+
 #[derive(Default)]
 pub struct Pending {
+    resuming: bool,
     pub size: Option<(u16, u16)>,
-    pub input: Vec<crate::session::SessionInput>,
+    input: Vec<PendingInput>,
     cancelled: Arc<AtomicU8>,
+}
+
+impl Pending {
+    pub fn push(&mut self, origin: Option<PaneId>, input: crate::session::SessionInput) {
+        self.input.push(PendingInput { origin, input });
+    }
+
+    pub fn drain_input(&mut self) -> impl Iterator<Item = crate::session::SessionInput> + '_ {
+        self.input.drain(..).map(|queued| queued.input)
+    }
 }
 
 impl Drop for Pending {
@@ -284,13 +299,14 @@ impl LocalSpawns {
         let Request { key, request, terminal, delegation, stream, elevated, clear, hosted, previous, title, profile_id, managed } = request;
         let claimed = delegation.as_ref().and_then(|token| self.claimed.remove(token));
         let worker_name = if delegation.is_some() { Some("aster-console-attach") } else if elevated { Some("aster-elevate") } else { None };
-        let pending = Pending::default();
+        let mut pending = Pending::default();
+        pending.resuming = managed.is_some() || hosted && previous.is_some();
         let cancelled = pending.cancelled.clone();
         let sender = self.sender.clone();
         let restore = self.restore.clone();
         let closing = self.closing.clone();
         let cleanup = self.cleanup.clone();
-        if hosted { closing.used.store(true, Ordering::Relaxed); }
+        if hosted || managed.is_some() { closing.used.store(true, Ordering::Relaxed); }
         let run = move || {
             if cancelled.load(Ordering::Relaxed) != 0 {
                 return;
@@ -337,7 +353,7 @@ impl LocalSpawns {
             } else {
                 direct()
             };
-            let ready = Ready { key, terminal, clear, replay, size, result: Some(result), cancelled, previous, cleanup, closing };
+            let ready = Ready { key, terminal, clear, replay, size, result: Some(result), cancelled, cleanup, closing };
             if sender.send(ready).is_ok() {
                 wake();
             }
@@ -351,8 +367,18 @@ impl LocalSpawns {
         Ok(())
     }
 
+    pub fn resuming(&self) -> bool {
+        self.pending.values().any(|pending| pending.resuming)
+    }
+
     pub fn pending(&mut self, key: Key) -> Option<&mut Pending> {
         self.pending.get_mut(&key)
+    }
+
+    pub fn discard_input(&mut self, pane: PaneId) {
+        for (&(_, destination), pending) in &mut self.pending {
+            pending.input.retain(|queued| queued.origin.is_none_or(|origin| origin != pane && destination != pane));
+        }
     }
 
     pub fn move_pending(&mut self, from: Key, to: Key) {

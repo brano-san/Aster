@@ -54,6 +54,10 @@ pub enum Parsed {
     Error(String),
 }
 
+pub fn arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<String>, &'static str> {
+    args.into_iter().skip(1).map(|arg| arg.into_string().map_err(|_| "Command-line arguments must be valid Unicode")).collect()
+}
+
 pub fn pending_launch(message: &str) -> bool {
     matches!(serde_json::from_str(message), Ok(Query::Forward { request, deadline, .. })
         if now_ms() < deadline && !matches!(request.command, Command::InstallationQuit | Command::DelegatedConsole { .. }))

@@ -7,19 +7,24 @@ pub struct PortInfo {
     pub description: String,
 }
 
-pub fn ports() -> Vec<PortInfo> {
-    let mut ports: Vec<PortInfo> = serialport::available_ports()
-        .unwrap_or_default()
+#[cfg(windows)]
+pub fn ports() -> std::io::Result<Vec<PortInfo>> {
+    let mut ports: Vec<PortInfo> = serialport::available_ports().map_err(std::io::Error::other)?
         .into_iter()
         .map(|info| PortInfo {
             description: describe(&info.port_type),
             name: info.port_name,
         })
         .collect();
-    ports.sort_by(|a, b| natural_cmp(&a.name, &b.name));
-    ports
+    sort_ports(&mut ports);
+    Ok(ports)
 }
 
+pub fn sort_ports(ports: &mut [PortInfo]) {
+    ports.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+}
+
+#[cfg(any(windows, test))]
 fn describe(port_type: &serialport::SerialPortType) -> String {
     match port_type {
         serialport::SerialPortType::UsbPort(usb) => [&usb.product, &usb.manufacturer]

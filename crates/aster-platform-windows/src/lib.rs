@@ -245,7 +245,7 @@ impl Platform for Windows {
         if children.len() == 1 { children.pop() } else { None }
     }
 
-    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: aster_platform::instance::QuerySink) -> Option<std::sync::mpsc::Receiver<String>> {
+    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: aster_platform::instance::QuerySink) -> Option<aster_platform::instance::LaunchInbox> {
         instance::listen_queries(wake, queries)
     }
 
@@ -255,7 +255,7 @@ impl Platform for Windows {
         instance::listen(wake)
     }
 
-    fn delegated_instance_listen(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>> {
+    fn delegated_instance_listen(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<aster_platform::instance::LaunchInbox> {
         instance::delegated_listen(wake)
     }
 
@@ -293,10 +293,6 @@ impl Platform for Windows {
 
     fn set_explorer_paste_menu(label: &str, enabled: bool) -> bool {
         explorer::set_paste(label, enabled)
-    }
-
-    fn instance_send(message: &str) -> bool {
-        instance::send(message)
     }
 
     fn delegated_instance_send(message: &str) -> bool {

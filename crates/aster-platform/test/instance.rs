@@ -7,7 +7,7 @@ fn framed_queries_return_unicode_results_errors_and_reject_truncation() {
         let mut stream = Cursor::new(Vec::new());
         write_request(&mut stream, "rows").unwrap();
         let request_end = stream.position();
-        let (commands, _) = mpsc::channel();
+        let (commands, _) = launch_channel();
         let (queries, incoming) = mpsc::channel::<Query>();
         stream.set_position(0);
         receive_until(&mut stream, &commands, Some(&QuerySink { sender: queries, is_launch: |_| false }), false, &|| {
@@ -91,4 +91,57 @@ fn fragmented_reply_rechecks_the_deadline_for_header_and_body() {
     });
     assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
     assert_eq!(count.get(), 3);
+}
+
+#[test]
+fn delegation_racing_restart_has_exactly_one_owner() {
+    fn deliver(sink: &LaunchSink, wake: impl Fn()) -> bool {
+        let mut frame = Cursor::new(Vec::new());
+        write_frame(&mut frame, "delegated", LAUNCH).unwrap();
+        let end = frame.position() as usize;
+        frame.set_position(0);
+        let result = receive_until(&mut frame, sink, None, false, &wake, Instant::now() + Duration::from_secs(5));
+        let ack = &frame.get_ref()[end..];
+        assert_eq!(result.is_ok(), ack == [1]);
+        result.is_ok()
+    }
+    let (sink, inbox) = launch_channel();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| deliver(&sink, || {
+            barrier.wait();
+            barrier.wait();
+        }));
+        barrier.wait();
+        inbox.pause(true);
+        let queued = inbox.messages.try_recv();
+        barrier.wait();
+        assert!(first.join().unwrap());
+        assert_eq!(queued.as_deref(), Ok("delegated"));
+        let late = scope.spawn(|| {
+            barrier.wait();
+            deliver(&sink, || panic!("closed admission woke UI"))
+        });
+        barrier.wait();
+        assert!(!late.join().unwrap());
+    });
+    assert!(inbox.messages.try_recv().is_err());
+    inbox.pause(false);
+    assert!(deliver(&sink, || {}));
+    assert_eq!(inbox.messages.try_iter().collect::<Vec<_>>(), ["delegated"]);
+    inbox.pause(true);
+    let mut legacy = Cursor::new(crate::INSTALLATION_QUIT.as_bytes().to_vec());
+    receive_until(&mut legacy, &sink, None, false, &|| {}, Instant::now() + Duration::from_secs(5)).unwrap();
+    assert_eq!(inbox.messages.try_recv().as_deref(), Ok(crate::INSTALLATION_QUIT));
+}
+
+#[test]
+fn legacy_launch_is_received_once_without_an_acknowledgement() {
+    let (sink, inbox) = launch_channel();
+    let mut stream = Cursor::new("legacy 🌿".as_bytes().to_vec());
+    let wakes = std::cell::Cell::new(0);
+    receive_until(&mut stream, &sink, None, false, &|| wakes.set(wakes.get() + 1), Instant::now() + Duration::from_secs(5)).unwrap();
+    assert_eq!(stream.into_inner(), "legacy 🌿".as_bytes());
+    assert_eq!(inbox.messages.try_iter().collect::<Vec<_>>(), ["legacy 🌿"]);
+    assert_eq!(wakes.get(), 1);
 }

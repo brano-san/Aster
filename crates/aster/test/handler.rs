@@ -32,28 +32,26 @@ fn startup_paste_opens_a_tab_in_an_empty_restored_workspace() {
     let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "shell", &[])], true, None, Arc::new(|| {}));
     let saved = WindowState { workspace: Some("Build".into()), ..WindowState::default() };
     let request = Request { cwd: None, command: Command::Paste { text: "hello".into() } };
-    populate_window(&mut app, Some(saved), true, Some(request), false, false);
+    populate_window(&mut app, Some(saved), true, Some(request), false, QueuedLaunch::None);
     assert_eq!(app.tab_count(), 1);
     assert_eq!(app.snapshot().workspace.as_deref(), Some("Build"));
 }
 
 #[test]
 fn background_wakes_preserve_the_first_request_and_queue_one_window() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut startup = None;
-    let requests = Some(&rx);
-    assert!(!queue_background_request(&mut startup, requests));
-    tx.send(String::new()).unwrap();
-    tx.send(Request { cwd: None, command: Command::Hidden }.encode()).unwrap();
+    let mut queue = LaunchQueue::default();
+    assert!(!queue.queue_background());
+    queue.deferred.push(String::new());
+    queue.deferred.push(Request { cwd: None, command: Command::Hidden }.encode());
     let first = Request { cwd: None, command: Command::Profile { name: "Build".into() } };
     let next = Request { cwd: None, command: Command::Window };
-    tx.send(first.encode()).unwrap();
-    tx.send(next.encode()).unwrap();
-    assert!(queue_background_request(&mut startup, requests));
-    assert!(!queue_background_request(&mut startup, requests));
-    assert_eq!(startup.take(), Some(first));
-    assert_eq!(Request::decode(&rx.try_recv().unwrap()), Some(next));
-    assert!(!queue_background_request(&mut startup, requests));
+    queue.deferred.extend([first.encode(), next.encode()]);
+    assert!(queue.queue_background());
+    assert!(!queue.queue_background());
+    assert_eq!(queue.startup.take(), Some(first));
+    assert!(queue.queue_background());
+    assert_eq!(queue.startup.take(), Some(next));
+    assert!(!queue.queue_background());
 }
 
 #[test]
@@ -67,7 +65,7 @@ fn only_closed_tabs_are_kept_from_saved_windows_in_one_window() {
 fn first_window_launch_never_prints_to_the_parent_console() {
     for command in [Command::Profile { name: "Build".into() }, Command::Run { command: vec!["build".into()], pause: false, dir: None }] {
         let mut app = App::new(Config::default(), vec![Profile::new("local:a", "Build", "shell", &[])], true, None, Arc::new(|| {}));
-        populate_window(&mut app, None, true, Some(Request { command, cwd: None }), false, false);
+        populate_window(&mut app, None, true, Some(Request { command, cwd: None }), false, QueuedLaunch::None);
         assert!(app.cli_focused_id().is_some());
         assert_eq!(app.tab_count(), 1);
     }
@@ -76,7 +74,7 @@ fn first_window_launch_never_prints_to_the_parent_console() {
 #[test]
 fn queued_launch_from_tray_has_no_extra_default_tab() {
     let mut app = App::new(Config::default(), vec![Profile::new("local:a", "Build", "shell", &[])], true, None, Arc::new(|| {}));
-    populate_window(&mut app, None, true, None, false, true);
+    populate_window(&mut app, None, true, None, false, QueuedLaunch::OpensTab);
     assert_eq!(app.tab_count(), 0);
     assert!(app.open_named_profile("Build"));
     assert_eq!(app.tab_count(), 1);
@@ -460,4 +458,79 @@ fn drained_effects_reuse_the_same_window_capacity() {
     eprintln!("WIRE effects={received} bytes={before}->{after}");
     assert_eq!(sent,received);
     assert!(received >= 128 && after < before);
+}
+
+fn background_paste(text: &str, deadline: u64) -> (QueuedLaunch, std::sync::mpsc::Receiver<Result<String, String>>) {
+    let (reply, result) = std::sync::mpsc::channel();
+    let request = Request { command: Command::Paste { text: text.into() }, cwd: None };
+    let request = serde_json::to_string(&crate::cli::Query::Forward { request, print_id: false, deadline }).unwrap();
+    let mut waiting = vec![aster_platform::instance::Query { request, reply }];
+    let queued = QueuedLaunch::take(&mut waiting, None);
+    assert!(waiting.is_empty());
+    (queued, result)
+}
+
+#[test]
+fn queued_paste_from_background_delivers_once() {
+    for saved in [None, Some(WindowState { workspace: Some("Build".into()), ..Default::default() })] {
+        let mut config = Config::default();
+        config.terminal.open_on_start = false;
+        let mut app = App::new(config, vec![Profile::new("local:a", "Shell", "shell", &[])], true, None, Arc::new(|| {}));
+        let (queued, reply) = background_paste("hello", u64::MAX);
+        populate_window(&mut app, saved, true, None, false, queued);
+        assert_eq!(reply.try_recv().unwrap(), Ok(String::new()));
+        assert_eq!(app.tab_count(), 1);
+        let id = app.cli_focused_id().unwrap();
+        app.set_viewport(1000, 700, 1.0);
+        let mut gfx = Gfx::new(Font, 1024);
+        for _ in 0..2 { app.frame(&mut gfx, false); }
+        let events: Vec<_> = app.take_effects().into_iter().filter_map(|effect| match effect {
+            Effect::Spawn { pane, .. } => Some((pane, Vec::new())),
+            Effect::Write { pane, bytes, origin: Some(_) } => Some((pane, bytes)),
+            _ => None,
+        }).collect();
+        assert_eq!(events, [(id, vec![]), (id, b"hello".to_vec())]);
+    }
+}
+
+#[test]
+fn queued_paste_requires_a_live_target_and_an_unexpired_request() {
+    let mut template = Profile::new("custom:t", "Template", "", &[]);
+    let mut options = aster_core::layout_start::Options::default();
+    options.params.insert("project".into(), "default".into());
+    template.layout = Some(aster_core::session::ProfileLayout::Pane { profile: "local:a".into(), cwd: None, options: Box::new(options) });
+    let shell = Profile::new("local:a", "Shell", "shell", &[]);
+    for profiles in [vec![], vec![template, shell.clone()]] {
+        let mut config = Config::default();
+        config.terminal.profile = "custom:t".into();
+        let mut app = App::new(config, profiles, true, None, Arc::new(|| {}));
+        let (queued, reply) = background_paste("hello", u64::MAX);
+        populate_window(&mut app, None, true, None, false, queued);
+        assert!(reply.try_recv().unwrap().is_err());
+        assert_eq!(app.tab_count(), 0);
+    }
+    let mut app = App::new(Config::default(), vec![shell], true, None, Arc::new(|| {}));
+    let (queued, reply) = background_paste("hello", 0);
+    populate_window(&mut app, None, true, None, false, queued);
+    assert!(reply.try_recv().unwrap().is_err());
+    assert_eq!(app.tab_count(), 0);
+    let (queued, reply) = background_paste("one\ntwo", u64::MAX);
+    populate_window(&mut app, None, true, None, false, queued);
+    assert!(reply.try_recv().unwrap().is_ok());
+    assert!(app.paste_confirm().is_some());
+}
+
+#[test]
+fn serial_scan_failure_keeps_shells_and_reaches_the_dialog() {
+    use std::io::ErrorKind;
+    let denied = || Err(std::io::Error::from(ErrorKind::PermissionDenied));
+    let mut profiles = vec![Profile::new("local:a", "Shell", "shell", &[])];
+    profiles.extend(crate::serial::profiles(denied()));
+    let mut app = App::new(Config::default(), profiles, true, None, Arc::new(|| {}));
+    app.open_default_tab();
+    assert_eq!(app.tab_count(), 1);
+    assert!(matches!(serial_scan_result(1, 2, 3, denied()), StoreEvent::SerialPorts(1, 2, 3, Err(e)) if e.kind() == ErrorKind::PermissionDenied));
+    let found = || Ok(vec![aster_serial::settings::PortInfo { name: "port".into(), description: "label".into() }]);
+    assert_eq!(crate::serial::profiles(found())[0].id, "serial:port");
+    assert!(matches!(serial_scan_result(1, 2, 4, found()), StoreEvent::SerialPorts(1, 2, 4, Ok(rows)) if rows == [("port".into(), "label".into())]));
 }

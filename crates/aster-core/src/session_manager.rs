@@ -151,8 +151,12 @@ impl App {
         if let Some(session) = self.take_managed_resume(pane) { dest.manager.resume.insert(pane, session); }
     }
 
+    pub fn has_managed_resume(&self) -> bool { !self.manager.resume.is_empty() }
+
     pub fn take_managed_resume(&mut self, pane: PaneId) -> Option<u64> { self.manager.resume.remove(&pane) }
 }
+
+pub fn resume_timeout() -> &'static str { t("Wait for the shell to reconnect and try restarting again") }
 
 #[cfg(test)]
 #[path = "../test/session_manager.rs"]

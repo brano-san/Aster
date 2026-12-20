@@ -400,10 +400,9 @@ pub trait Platform: 'static {
         pids.iter().copied().map(Self::foreground_child).collect()
     }
     fn instance_listen(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>>;
-    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: instance::QuerySink) -> Option<std::sync::mpsc::Receiver<String>>;
+    fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: instance::QuerySink) -> Option<instance::LaunchInbox>;
     fn instance_query(message: &str) -> std::io::Result<String>;
-    fn instance_send(message: &str) -> bool;
-    fn delegated_instance_listen(_wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>> { None }
+    fn delegated_instance_listen(_wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<instance::LaunchInbox> { None }
     fn delegated_instance_send(_message: &str) -> bool { false }
     fn set_explorer_menu(label: &str, enabled: bool) -> bool;
     fn update_launcher(_profiles: &[String], _install: Option<bool>) -> std::io::Result<bool> { Ok(false) }

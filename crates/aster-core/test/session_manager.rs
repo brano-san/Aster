@@ -36,10 +36,13 @@ fn move_before_spawn_resumes_selected_shell() {
     a.managed_session_action("resume");
     let pane = a.focused_pane().unwrap();
     assert!(a.move_live_pane(pane, &mut b));
+    assert!(!a.has_managed_resume());
+    assert!(b.has_managed_resume());
     assert_eq!(a.take_managed_resume(pane), None);
     b.set_viewport(800, 600, 1.0);
     b.frame(&mut aster_gfx::text::Gfx::new(crate::support::Mono, 1024), false);
     assert_eq!(b.take_managed_resume(pane), Some(64));
+    assert!(!b.has_managed_resume());
     assert!(b.move_live_pane(pane, &mut a));
     assert_eq!(a.take_managed_resume(pane), None);
 }

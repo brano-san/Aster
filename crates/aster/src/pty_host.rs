@@ -183,10 +183,14 @@ pub fn spawn<P: Platform>(request: &SpawnRequest, title: &str, profile: Option<&
     let mut client = connect::<P>(true).map_err(SpawnError::Unavailable)?;
     let options = stream.map(serde_json::to_string).transpose().map_err(|error| SpawnError::Failed(error.into()))?.unwrap_or_default();
     let id = client.spawn_profile(request, title, &options, profile).map_err(SpawnError::Failed)?;
+    attach_new(client, id, || connect::<P>(false))
+}
+
+fn attach_new(client: Client, id: u64, reconnect: impl FnOnce() -> io::Result<Client>) -> Result<Hosted, SpawnError> {
     match client.attach(id) {
         Ok((spawned, replay)) => Ok(Hosted { spawned, replay, previous_size: None }),
         Err(error) => {
-            if let Err(kill_error) = connect::<P>(false).and_then(|mut client| client.kill(id)) {
+            if let Err(kill_error) = reconnect().and_then(|mut client| client.kill_detached(id)) {
                 tracing::warn!("could not close an unclaimed terminal session: {kill_error}");
             }
             Err(SpawnError::Failed(error))
@@ -194,11 +198,11 @@ pub fn spawn<P: Platform>(request: &SpawnRequest, title: &str, profile: Option<&
     }
 }
 
-pub fn run<P: Platform>(endpoint: &str) -> i32 {
+pub fn run<P: Platform>(endpoint: &str, extra: &[String]) -> i32 {
     let path = crate::config_dir::<P>().map(|dir| dir.join("aster-pty-host.log"));
     let log = crate::log::open(path.as_deref());
     tracing_subscriber::fmt().with_ansi(false).with_writer(move || log.clone()).with_max_level(tracing::Level::INFO).init();
-    match serve::<P>(endpoint) {
+    match serve::<P>(endpoint, extra) {
         Ok(()) => 0,
         Err(error) => {
             tracing::error!("persistent terminal host: {error}");
@@ -221,10 +225,15 @@ fn adopt_transferred<T>(sessions: impl IntoIterator<Item=(SessionInfo,Vec<u8>,T)
     }
 }
 
-fn server<P: Platform>(endpoint: &str) -> io::Result<Option<Server>> {
+#[cfg(any(test, target_os = "linux"))]
+fn handover_fd(extra: &[String]) -> io::Result<Option<i32>> {
+    if extra.first().is_none_or(|flag| flag != "--handover") { return Ok(None); }
+    extra.get(1).and_then(|v| v.parse().ok()).map(Some).ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+fn server<P: Platform>(endpoint: &str, _extra: &[String]) -> io::Result<Option<Server>> {
     #[cfg(target_os = "linux")]
-    if std::env::args().nth(3).as_deref() == Some("--handover") {
-        let fd = std::env::args().nth(4).and_then(|v| v.parse().ok()).ok_or(io::ErrorKind::InvalidInput)?;
+    if let Some(fd) = handover_fd(_extra)? {
         let transfer = aster_platform_linux::handover::restore_inherited(endpoint,fd)?;
         let host = Arc::new(Host::new(transfer.next));
         adopt_transferred(transfer.sessions, |info,replay,spawned| host.adopt(info,replay,spawned));
@@ -253,8 +262,8 @@ fn start_client(clients: &Arc<AtomicUsize>, serve: impl FnOnce() + Send + 'stati
     })
 }
 
-fn serve<P: Platform>(endpoint: &str) -> io::Result<()> {
-    let Some(Server {mut listener,token,host}) = server::<P>(endpoint)? else { return Ok(()) };
+fn serve<P: Platform>(endpoint: &str, extra: &[String]) -> io::Result<()> {
+    let Some(Server {mut listener,token,host}) = server::<P>(endpoint, extra)? else { return Ok(()) };
     #[cfg(target_os = "linux")]
     let mut upgrade = aster_platform_linux::handover::Upgrade::watch();
     let clients = Arc::new(AtomicUsize::new(0));

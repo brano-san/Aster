@@ -71,3 +71,82 @@ fn active_host_waits_for_connections_without_polling_every_tenth_second() {
     assert_eq!(idle.accept_timeout(start + IDLE_TIMEOUT - Duration::from_nanos(1), false), Duration::from_millis(1));
     assert_eq!(idle.accept_timeout(start + IDLE_TIMEOUT, false), Duration::ZERO);
 }
+
+#[test]
+fn failed_attach_cleanup_preserves_second_client() {
+    use aster_platform::host::persistent::Connection;
+    use aster_platform::Pty;
+    use std::sync::mpsc::{channel, Sender};
+
+    struct Shell(Sender<()>);
+    impl Pty for Shell {
+        fn pid(&self) -> u32 { 42 }
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) { self.0.send(()).unwrap(); }
+    }
+
+    for occupied in [false, true] {
+        let host = Arc::new(Host::new(1));
+        let (kill, killed) = channel();
+        let (mut input, keys) = io::pipe().unwrap();
+        let (output, _live) = io::pipe().unwrap();
+        let (exit, wait) = channel();
+        let shell = std::sync::Mutex::new(Some(Spawned {
+            pty: Box::new(Shell(kill)), reader: Box::new(output), writer: Box::new(keys), raw: None,
+            wait: Box::new(move || wait.recv().ok()),
+        }));
+        let shell = Arc::new(shell);
+        let connect = |fail| {
+            let (requests, send) = io::pipe().unwrap();
+            let (receive, replies) = io::pipe().unwrap();
+            let connection = Connection::new(Box::new(requests), Box::new(replies), move || {
+                if fail { Err(io::ErrorKind::ConnectionReset.into()) } else { Ok(()) }
+            });
+            let host = host.clone();
+            let shell = shell.clone();
+            std::thread::spawn(move || {
+                let _ = host.serve(connection, "test", &|_, _| Ok(shell.lock().unwrap().take().unwrap()));
+            });
+            Client::connect(Connection::new(Box::new(receive), Box::new(send), || Ok(())), "test")
+        };
+        let mut client = connect(true).unwrap();
+        let request = SpawnRequest {
+            system_console: false, command: "shell".into(), args: Vec::new(), cwd: None, env: Vec::new(),
+            local_environment: None, cols: 80, rows: 24,
+        };
+        let id = client.spawn(&request, "Shell", "").unwrap();
+        let mut owner = None;
+        let result = attach_new(client, id, || {
+            if occupied { owner = Some(connect(false)?.attach_detached(id)?.0); }
+            connect(false)
+        });
+        assert!(matches!(result, Err(SpawnError::Failed(_))));
+        if let Some(mut owner) = owner {
+            assert!(killed.try_recv().is_err());
+            owner.writer.write_all(b"live").unwrap();
+            let mut received = [0; 4];
+            input.read_exact(&mut received).unwrap();
+            assert_eq!(&received, b"live");
+            owner.pty.detach();
+        } else {
+            killed.try_recv().unwrap();
+            assert!(connect(false).unwrap().list().unwrap().is_empty());
+        }
+        exit.send(0).unwrap();
+    }
+}
+
+#[test]
+fn handover_uses_the_validated_host_argument_tail() {
+    for safe in [false, true] {
+        let mut args = vec!["aster", "--pty-host", "endpoint", "--handover", "42"];
+        if safe { args.insert(1, "--safe-mode"); }
+        let mut args = crate::cli::arguments(args.into_iter().map(Into::into)).unwrap();
+        assert_eq!(crate::take_safe_mode(&mut args), safe);
+        assert_eq!(args[1], "endpoint");
+        assert_eq!(handover_fd(&args[2..]).unwrap(), Some(42));
+    }
+    assert_eq!(handover_fd(&[]).unwrap(), None);
+    assert!(handover_fd(&["--handover".into()]).is_err());
+    assert!(handover_fd(&["--handover".into(), "invalid".into()]).is_err());
+}

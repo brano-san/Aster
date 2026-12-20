@@ -1392,7 +1392,7 @@ impl App {
             self.effects.push(Effect::Spawn { pane: id, launch, terminal: pane.terminal.clone(), reconnecting: false });
             self.effects.append(&mut pane.queued_inputs);
             if !pane.queued.is_empty() {
-                self.effects.push(Effect::Write { pane: id, bytes: std::mem::take(&mut pane.queued) });
+                self.effects.push(Effect::Write { pane: id, origin: Some(id), bytes: std::mem::take(&mut pane.queued) });
             }
         } else if !pane.fixed_grid && pane.size != size {
             let live = !mapped && pane.exited.is_none() && pane.pending.is_none() && !pane.profile.viewer;

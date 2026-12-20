@@ -31,7 +31,7 @@ fn clipboard_reads_require_separate_session_consent_and_ignore_stale_replies() {
     key(&mut a, Key::Enter);
     let read = a.take_effects().into_iter().find_map(|e| if let Effect::RequestTargetedPaste(target) = e { Some(target) } else { None }).unwrap();
     a.on_event(read.event("sample".into()));
-    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write {pane: id, bytes} if *id == pane && bytes == b"\x1b]52;c;c2FtcGxl\x1b\\")));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write {pane: id, bytes, ..} if *id == pane && bytes == b"\x1b]52;c;c2FtcGxl\x1b\\")));
     a.program_clipboard_read(pane, generation, b'p', true);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::RequestPrimaryPaste(_))));
     a.panes.get_mut(&pane).unwrap().generation += 1;
@@ -152,6 +152,6 @@ fn oversized_reads_reply_with_an_empty_selection_and_original_terminator() {
     let generation = a.panes[&pane].generation;
     for (selection, bell, expected) in [(b'c', false, b"\x1b]52;c;\x1b\\".as_slice()), (b'p', true, b"\x1b]52;p;\x07")] {
         a.finish_program_read(pane, generation, selection, bell, "x".repeat(MAX_BYTES + 1));
-        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write {pane: id, bytes} if *id == pane && bytes == expected)));
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write {pane: id, bytes, ..} if *id == pane && bytes == expected)));
     }
 }

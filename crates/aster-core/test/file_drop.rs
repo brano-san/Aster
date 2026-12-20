@@ -44,7 +44,7 @@ fn dropping_on_an_unfocused_pane_writes_the_paths_there_and_focuses_it() {
     a.on_event(Event::FilesDropped { x, y, paths: vec![r"C:\a b\c.txt".into()] });
     assert_eq!(a.focused_pane(), Some(right));
     assert!(a.drop_hint.is_none());
-    let writes: Vec<_> = a.take_effects().into_iter().filter_map(|e| if let Effect::Write { pane, bytes } = e { Some((pane, bytes)) } else { None }).collect();
+    let writes: Vec<_> = a.take_effects().into_iter().filter_map(|e| if let Effect::Write { pane, bytes, .. } = e { Some((pane, bytes)) } else { None }).collect();
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].0, right);
     assert!(String::from_utf8_lossy(&writes[0].1).contains("c.txt"));
@@ -93,7 +93,7 @@ fn file_drop_bypasses_size_warnings_and_broadcast_and_filters_controls() {
             a.paste_key(crate::input::Key::Enter);
         }
         assert!(a.paste_confirm.is_none());
-        let writes: Vec<_> = a.take_effects().into_iter().filter_map(|e| if let Effect::Write { pane, bytes } = e { Some((pane, bytes)) } else { None }).collect();
+        let writes: Vec<_> = a.take_effects().into_iter().filter_map(|e| if let Effect::Write { pane, bytes, .. } = e { Some((pane, bytes)) } else { None }).collect();
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].0, right);
         let bytes = &writes[0].1;

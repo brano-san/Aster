@@ -67,7 +67,7 @@ fn enable_inserts_a_single_unsubmitted_line_and_rechecks_private_input() {
     app.take_effects();
     app.choose_nested(id, false);
     let bytes = app.take_effects().into_iter().find_map(|e| match e {
-        crate::app::Effect::Write { pane, bytes } if pane == id => Some(bytes),
+        crate::app::Effect::Write { pane, bytes, .. } if pane == id => Some(bytes),
         _ => None,
     }).unwrap();
     assert!(!bytes.contains(&b'\r') && !bytes.contains(&b'\n'));

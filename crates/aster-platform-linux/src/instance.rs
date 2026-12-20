@@ -4,7 +4,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 fn same_user(stream: &UnixStream) -> io::Result<()> {
@@ -28,9 +28,9 @@ fn path() -> PathBuf {
     }
 }
 
-pub fn listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> { listen_inner(wake, None) }
+pub fn listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> { listen_inner(wake, None).map(|inbox| inbox.messages) }
 
-pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: QuerySink) -> Option<Receiver<String>> { listen_inner(wake, Some(queries)) }
+pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: QuerySink) -> Option<wire::LaunchInbox> { listen_inner(wake, Some(queries)) }
 
 fn lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -62,12 +62,12 @@ fn bind_listener(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>) -> Option<Receiver<String>> {
+fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>) -> Option<wire::LaunchInbox> {
     listen_on(bind_listener(&path()).ok()?, wake, queries, || true).ok().map(|(rx, _)| rx)
 }
 
-fn listen_on(listener: UnixListener, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>, running: impl Fn() -> bool + Send + 'static) -> io::Result<(Receiver<String>, std::thread::JoinHandle<()>)> {
-    let (tx, rx) = channel();
+fn listen_on(listener: UnixListener, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>, running: impl Fn() -> bool + Send + 'static) -> io::Result<(wire::LaunchInbox, std::thread::JoinHandle<()>)> {
+    let (tx, rx) = wire::launch_channel();
     let spawned = std::thread::Builder::new().name("aster-instance".into()).spawn(move || {
         let server = wire::Server::default();
         let mut retry = aster_platform::accept::AcceptRetry::default();
@@ -104,8 +104,11 @@ pub fn query(message: &str) -> io::Result<String> {
 }
 
 fn query_at(path: &Path, message: &str) -> io::Result<String> {
-    let mut stream = UnixStream::connect(path)?;
-    same_user(&stream)?;
+    query_stream(UnixStream::connect(path)?, message, same_user)
+}
+
+fn query_stream(mut stream: UnixStream, message: &str, check: impl FnOnce(&UnixStream) -> io::Result<()>) -> io::Result<String> {
+    check(&stream)?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
     wire::write_request(&mut stream, message)?;
     stream.shutdown(std::net::Shutdown::Write)?;
@@ -114,18 +117,6 @@ fn query_at(path: &Path, message: &str) -> io::Result<String> {
 
 fn query_reply<S: io::Read>(stream: S, now: impl Fn() -> std::time::Instant, timeout: impl Fn(&mut S, std::time::Duration) -> io::Result<()>) -> io::Result<String> {
     wire::read_reply_with_clock(stream, now, timeout)
-}
-
-fn deliver(mut stream: UnixStream, message: &str, check: impl FnOnce(&UnixStream) -> io::Result<()>) -> io::Result<()> {
-    check(&stream)?;
-    let limit = Some(std::time::Duration::from_secs(2));
-    stream.set_read_timeout(limit)?;
-    stream.set_write_timeout(limit)?;
-    wire::forward(&mut stream, message)
-}
-
-pub fn send(message: &str) -> bool {
-    UnixStream::connect(path()).and_then(|stream| deliver(stream, message, same_user)).is_ok()
 }
 
 #[cfg(test)]
