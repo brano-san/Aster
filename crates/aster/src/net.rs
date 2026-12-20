@@ -1,3 +1,4 @@
+use aster_core::profile::{InputMode, Stream};
 use aster_net::session::{self, Input, Options};
 use aster_platform::{Pty, Spawned};
 use std::io::{self, Write};
@@ -16,9 +17,20 @@ impl Write for Keys {
     }
 }
 
-struct Link(session::InputSender);
+struct Link(session::InputSender, fn(Vec<u8>) -> Input);
 
 impl Pty for Link {
+    fn key_sender(&self) -> Option<aster_platform::KeySender> {
+        let input = self.0.clone();
+        let encode = self.1;
+        Some(Box::new(move |bytes| input.send(encode(bytes)).map_err(|_| io::ErrorKind::BrokenPipe.into())))
+    }
+
+    fn transfer_writer(&self) -> Option<aster_platform::TransferWriter> {
+        let input = self.0.clone();
+        Some(std::sync::Arc::new(move |bytes, receipt| input.send(Input::Transfer(bytes, receipt)).map_err(|_| io::ErrorKind::BrokenPipe.into())))
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
         let _ = self.0.send(Input::Resize(cols, rows));
     }
@@ -32,7 +44,10 @@ impl Pty for Link {
     }
 }
 
-pub fn connect(spec: &str, cols: u16, rows: u16, term: Option<&str>, echo: bool, connected: impl FnOnce() + Send + 'static) -> Spawned {
+pub fn connect(spec: &str, cols: u16, rows: u16, term: Option<&str>, stream: Option<&Stream>, connected: impl FnOnce() + Send + 'static) -> Spawned {
+    let echo = stream.is_none_or(|s| s.input_mode() == InputMode::Normal);
+    let processed = stream.is_some_and(|s| s.input_mode() == InputMode::LineHex || s.newlines_out.is_some());
+    let encode: fn(Vec<u8>) -> Input = if processed { Input::Processed } else { Input::Data };
     let address = match aster_proto::address::parse(spec) {
         Ok(address) => address,
         Err(message) => {
@@ -41,20 +56,20 @@ pub fn connect(spec: &str, cols: u16, rows: u16, term: Option<&str>, echo: bool,
             let (exit_tx, exit) = crossbeam_channel::bounded(1);
             let _ = output_tx.send(format!("{message}\r\n").into_bytes());
             let _ = exit_tx.send(1);
-            return spawned(session::Connection { output, input: input.into(), exit });
+            return spawned(session::Connection { output, input: input.into(), exit }, encode);
         }
     };
     let options = Options { term: term.unwrap_or("xterm-256color").to_owned(), cols, rows, echo };
-    spawned(session::open_with(address, options, connected))
+    spawned(session::open_with(address, options, connected), encode)
 }
 
-fn spawned(connection: session::Connection) -> Spawned {
+fn spawned(connection: session::Connection, encode: fn(Vec<u8>) -> Input) -> Spawned {
     let (drained, finished) = crossbeam_channel::bounded::<()>(0);
     let exit = connection.exit;
     Spawned {
-        pty: Box::new(Link(connection.input.clone())),
+        pty: Box::new(Link(connection.input.clone(), encode)),
         reader: Box::new(Output::new(connection.output, Some(drained))),
-        writer: Box::new(Keys(connection.input.clone(), Input::Data)),
+        writer: Box::new(Keys(connection.input.clone(), encode)),
         raw: Some(Box::new(Keys(connection.input, Input::Raw))),
         wait: Box::new(move || {
             let code = exit.recv().ok();
@@ -63,3 +78,7 @@ fn spawned(connection: session::Connection) -> Spawned {
         }),
     }
 }
+
+#[cfg(test)]
+#[path = "../test/net.rs"]
+mod tests;

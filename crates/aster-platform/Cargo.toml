@@ -9,4 +9,5 @@ license.workspace = true
 [dependencies]
 png.workspace = true
 aster-core.workspace = true
+aster-proto.workspace = true
 aster-gfx.workspace = true

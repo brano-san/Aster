@@ -11,9 +11,9 @@ pub enum Out {
     Paste(aster_core::paste_stream::PasteJob),
     Protected(Vec<u8>),
     Keys(Vec<u8>),
-    Transfer(Vec<u8>),
+    Abort(Vec<u8>),
+    Block(Vec<u8>, aster_proto::transfer_write::Receipt),
     SerialControl(Sender<aster_serial::session::Input>, aster_serial::session::Input),
-    ConfirmTransfer(Sender<Instant>),
     Environment(Prepared, Box<dyn FnOnce() + Send>),
 }
 
@@ -88,10 +88,16 @@ impl Prompts {
     }
 }
 
+fn compact(bytes: &Vec<u8>) -> bool {
+    !bytes.is_empty() && bytes.capacity() <= bytes.len().saturating_mul(2).max(64)
+}
+
 pub struct Writer {
     pub prompts: Arc<Prompts>,
     pub writer: Box<dyn Write + Send>,
     pub raw: Option<Box<dyn Write + Send>>,
+    pub keys: Option<aster_platform::KeySender>,
+    pub transfer: Option<aster_platform::TransferWriter>,
     pub protected: Option<ProtectedWriter>,
     pub terminal: Shared,
 }
@@ -129,11 +135,25 @@ impl Writer {
                             if len == batch.len() { break; }
                         }
                     }
-                    write(&mut self.writer, if count == 0 { &bytes } else { &batch[..count] })?;
+                    if let Some(send) = self.keys.as_ref().filter(|_| count == 0 && compact(&bytes)) {
+                        send(bytes)?;
+                    } else {
+                        write(&mut self.writer, if count == 0 { &bytes } else { &batch[..count] })?;
+                    }
                 }
-                Out::Transfer(bytes) => write(self.raw.as_mut().unwrap_or(&mut self.writer), &bytes)?,
+                Out::Block(bytes, receipt) => {
+                    if receipt.cancelled() {
+                        receipt.complete(Err(io::ErrorKind::Interrupted));
+                    } else if let Some(send) = &self.transfer {
+                        send(bytes, receipt)?;
+                    } else {
+                        let result = write(self.raw.as_mut().unwrap_or(&mut self.writer), &bytes);
+                        receipt.complete(result.as_ref().map(|_| ()).map_err(io::Error::kind));
+                        result?;
+                    }
+                }
+                Out::Abort(bytes) => write(self.raw.as_mut().unwrap_or(&mut self.writer), &bytes)?,
                 Out::SerialControl(input, message) => input.send(message).map_err(|_| io::ErrorKind::BrokenPipe)?,
-                Out::ConfirmTransfer(done) => { let _ = done.send(Instant::now()); }
             }
         }
         Ok(())

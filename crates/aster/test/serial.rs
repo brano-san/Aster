@@ -3,6 +3,104 @@ use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(5);
 
+#[test]
+fn owned_keys() {
+    use crate::session_writer::{allocations, Out, Prompts, Writer};
+    for (len, direct) in [(1, false), (32, false), (1, true), (32, true)] {
+        let (sender, received) = bounded(100_000);
+        let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+        let keys = direct.then(|| Line(sender.clone(), Arc::default()).key_sender().unwrap());
+        let mut writer = Writer { writer: Box::new(Keys(sender)), raw: None, keys, transfer: None, protected: None, terminal, prompts: Prompts::new() };
+        let (tx, rx) = bounded(100_000);
+        for _ in 0..100_000 { tx.send(Out::Keys(vec![42; len])).unwrap(); }
+        drop(tx);
+        let (calls, _, bytes) = allocations(|| writer.run(rx, false).unwrap());
+        assert_eq!(received.len(), 100_000);
+        eprintln!("owned_keys len={len} direct={direct} calls={calls} bytes={bytes}");
+        if direct { assert_eq!((calls, bytes), (0, 0)); }
+    }
+}
+
+#[test]
+fn direct_keys_preserve_allocation_and_order() {
+    use crate::session_writer::{Out, Prompts, Writer};
+    use aster_proto::transfer_write::{Transfer, WriteWindow};
+    let (sender, received) = unbounded();
+    let line = Line(sender.clone(), Arc::default());
+    let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+    let mut writer = Writer { writer: Box::new(Keys(sender)), raw: None, keys: line.key_sender(), transfer: line.transfer_writer(), protected: None, terminal, prompts: Prompts::new() };
+    let (tx, rx) = unbounded();
+    let mut window = WriteWindow::default();
+    let block = window.try_reserve(&Transfer::new(3), 1).unwrap();
+    let keys = vec![1, 2];
+    let address = keys.as_ptr();
+    tx.send(Out::Keys(keys)).unwrap();
+    tx.send(Out::Block(vec![3], block)).unwrap();
+    let mut large = Vec::with_capacity(4096);
+    large.push(4);
+    tx.send(Out::Keys(large)).unwrap();
+    drop(tx);
+    writer.run(rx, false).unwrap();
+    let Input::Data(first) = received.recv().unwrap() else { panic!() };
+    assert_eq!(first.as_ptr(), address);
+    let Input::Transfer(bytes, receipt) = received.recv().unwrap() else { panic!() };
+    assert_eq!(bytes, [3]);
+    assert!(window.try_recv().is_err());
+    receipt.complete(Ok(()));
+    assert!(window.try_recv().unwrap().outcome.is_ok());
+    let Input::Data(last) = received.recv().unwrap() else { panic!() };
+    assert_eq!(last, [4]);
+    assert!(last.capacity() <= 64);
+    drop(received);
+    assert_eq!(line.key_sender().unwrap()(vec![5]).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn wrapped_serial_replies_share_the_window_and_cancel_independently() {
+    use crate::session::{OutputFlow, Session, SessionEvent, Start};
+    use crate::zmodem::Note;
+    use aster_zmodem::frame::{abort_sequence, hex_header, Header, ZRQINIT};
+    use aster_proto::transfer_write::MAX_BLOCKS;
+    let stream = Stream { login: Some(vec![aster_core::profile::LoginStep { expect: "login:".into(), send: "reply".into(), ..Default::default() }]), ..Default::default() };
+    let mut serial = Serial::new("COM3:19200,8N1,slow", Some(stream)).unwrap();
+    let (device, output) = unbounded();
+    let (input, driver) = unbounded();
+    let (finished, exit) = bounded(1);
+    let (_feedback, control) = unbounded();
+    let spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), |s| panic!("{s}")).unwrap();
+    assert!(spawned.pty.key_sender().is_none());
+    let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
+    let (notes, events) = unbounded();
+    let (exits, ended) = unbounded();
+    let session = Session::try_start(Start {
+        log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
+        flow: OutputFlow::new(|| {}), raw_output: Default::default(), window: 1, pane: 2,
+        downloads: Default::default(), exits, notes,
+    }, spawned, terminal).ok().unwrap();
+    device.send(b"login:".to_vec()).unwrap();
+    assert_eq!(driver.recv_timeout(WAIT).unwrap(), Input::Data(b"reply".to_vec()));
+    let offer = hex_header(Header::at(ZRQINIT, 0));
+    device.send(offer.clone()).unwrap();
+    assert!(matches!(events.recv_timeout(WAIT).unwrap().3, SessionEvent::Transfer(Note::Incoming)));
+    session.accept_transfer();
+    assert!(matches!(events.recv_timeout(WAIT).unwrap().3, SessionEvent::Transfer(Note::Running)));
+    let Input::Transfer(_, first) = driver.recv_timeout(WAIT).unwrap() else { panic!() };
+    let mut receipts = vec![first];
+    device.send(offer.repeat(MAX_BLOCKS)).unwrap();
+    for _ in 1..MAX_BLOCKS {
+        let Input::Transfer(_, receipt) = driver.recv_timeout(WAIT).unwrap() else { panic!() };
+        receipts.push(receipt);
+    }
+    session.cancel_transfer();
+    assert!(matches!(events.recv_timeout(WAIT).unwrap().3, SessionEvent::Transfer(Note::Ended)));
+    assert_eq!(driver.recv_timeout(WAIT).unwrap(), Input::Data(abort_sequence().to_vec()));
+    assert!(receipts.iter().all(|receipt| receipt.cancelled()));
+    drop(receipts);
+    drop(device);
+    finished.send(0).unwrap();
+    ended.recv_timeout(WAIT).unwrap();
+}
+
 fn failed_attempt(serial: &mut Serial) -> Option<u32> {
     let (notice, received) = bounded(1);
     let mut spawned = serial.connect_with(|_| Err("port unavailable".into()), move |s| notice.send(s).unwrap()).unwrap();
@@ -197,7 +295,7 @@ fn queued_serial_commands_cannot_overtake_keys() {
     let mut serial = Serial::new("COM3:19200", None).unwrap();
     serial.input = Some(sender.clone());
     let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
-    let mut writer = Writer { writer: Box::new(Keys(sender)), raw: None, protected: None, terminal, prompts: Prompts::new() };
+    let mut writer = Writer { writer: Box::new(Keys(sender)), raw: None, keys: None, transfer: None, protected: None, terminal, prompts: Prompts::new() };
     let (tx, rx) = unbounded();
     tx.send(Out::Keys(vec![1])).unwrap();
     tx.send(serial.control(SerialControl::Baud(57600)).unwrap()).unwrap();

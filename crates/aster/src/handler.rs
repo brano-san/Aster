@@ -1307,7 +1307,7 @@ impl<P: Platform> Handler<P> {
                         return;
                     }
                 };
-                let spawned = crate::net::connect(launch.socket.as_deref().unwrap_or_default(), launch.cols, launch.rows, launch.env.get("TERM").map(String::as_str), launch.stream.as_ref().is_none_or(|s| s.input_mode() == aster_core::profile::InputMode::Normal), connected);
+                let spawned = crate::net::connect(launch.socket.as_deref().unwrap_or_default(), launch.cols, launch.rows, launch.env.get("TERM").map(String::as_str), launch.stream.as_ref(), connected);
                 let start = self.session_start(id, pane);
                 if let Some(mut session) = self.try_session(start, stream.wrap(spawned), terminal, false) {
                     session.connection = Some(notice);

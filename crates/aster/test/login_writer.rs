@@ -22,7 +22,7 @@ fn login_inputs_reuse_acknowledgements_and_small_buffers() {
     GROWTH.set(0);
     let mut keys: Line = Arc::new(Mutex::new(Box::new(io::sink())));
     let mut raw = keys.clone();
-    let mut replies = connect(&mut keys, &mut raw, || panic!());
+    let mut replies = connect(&mut keys, &mut raw, None, || panic!());
     let login = Arc::<aster_platform::LoginGate>::default();
     replies.send(vec![13], Some(login.clone()), || panic!());
     for i in 0..10_000 {
@@ -48,7 +48,7 @@ fn login_worker_failure_releases_both_inputs() {
     }
     let mut keys: Line = Arc::new(Mutex::new(Box::new(Broken)));
     let mut raw = keys.clone();
-    let _replies = connect(&mut keys, &mut raw, || panic!());
+    let _replies = connect(&mut keys, &mut raw, None, || panic!());
     assert!(keys.lock().unwrap().write_all(b"x").is_err());
     assert!(raw.lock().unwrap().write_all(b"y").is_err());
 }

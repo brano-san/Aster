@@ -160,6 +160,15 @@ fn prompt_fill_bypasses_line_editor_echo() {
 
 #[test]
 fn exit_follows_final_delivered_slice() {
+    check_exit_after_output(None);
+}
+
+#[test]
+fn outbound_only_drains_after_early_exit() {
+    check_exit_after_output(Some(&Stream { backspace: Some(aster_core::profile::Backspace::CtrlH), ..Default::default() }));
+}
+
+fn check_exit_after_output(stream: Option<&Stream>) {
     use crate::session::{OutputFlow, RawOutput, Session, Start};
     let mut fake = fake();
     fake.spawned.wait = Box::new(|| Some(7));
@@ -181,7 +190,7 @@ fn exit_follows_final_delivered_slice() {
         log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
         flow, raw_output: raw.clone(), window: 2, pane: 3,
         downloads: Default::default(), exits, notes: unbounded().0,
-    }, fake.spawned, terminal.clone()).ok().unwrap();
+    }, wrap(fake.spawned, stream), terminal.clone()).ok().unwrap();
     let (first, before, _) = order.recv_timeout(WAIT).unwrap();
     assert_eq!(first, "draining");
     assert!(before.is_empty());
@@ -379,7 +388,11 @@ fn silent_descendant_releases_direct_and_transformed_readers() {
     impl Drop for Slave {
         fn drop(&mut self) { let _ = self.2.send(()); }
     }
-    for transformed in [false, true] {
+    for stream in [
+        None,
+        Some(Stream { timestamps: Some(true), ..Default::default() }),
+        Some(Stream { backspace: Some(aster_core::profile::Backspace::CtrlH), ..Default::default() }),
+    ] {
         let (waiting, entered) = unbounded();
         let (release, signal) = unbounded();
         let (_slave, alive) = unbounded();
@@ -388,8 +401,7 @@ fn silent_descendant_releases_direct_and_transformed_readers() {
         fake.spawned.pty = Box::new(Silent { waiting: waiting.clone(), release, signal });
         fake.spawned.reader = Box::new(Slave(waiting, alive, released));
         fake.spawned.wait = Box::new(move || { entered.recv_timeout(WAIT).unwrap(); Some(7) });
-        let options = Stream { timestamps: Some(true), ..Default::default() };
-        let spawned = wrap_with_drain(fake.spawned, transformed.then_some(&options), Some(Duration::ZERO));
+        let spawned = wrap_with_drain(fake.spawned, stream.as_ref(), Some(Duration::ZERO));
         let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
         let (exits, ended) = unbounded();
         let session = Session::try_start(Start {
@@ -482,4 +494,105 @@ fn wrapped_reader_retries_interrupted() {
     let mut output = Vec::new();
     spawned.reader.read_to_end(&mut output).unwrap();
     assert!(output.windows(2).any(|s| s == b"ok"));
+}
+
+#[test]
+fn outbound_only_keeps_direct_reader() {
+    use aster_core::profile::{Backspace, Newlines};
+    use crate::session_output::{Output, read_block};
+    let mut measurements = Vec::new();
+    for stream in [
+        Stream { backspace: Some(Backspace::CtrlH), ..Default::default() },
+        Stream { newlines_out: Some(Newlines::Crlf), ..Default::default() },
+    ] {
+        let (tx, rx) = unbounded();
+        for _ in 0..1024 * 64 { tx.send(vec![b'x'; 32]).unwrap(); }
+        drop(tx);
+        let mut child = fake().spawned;
+        child.reader = Box::new(Output::new(rx, None));
+        let begin = std::time::Instant::now();
+        let mut spawned = wrap(child, Some(&stream));
+        let direct = (&*spawned.reader as &dyn std::any::Any).is::<Output>();
+        let mut total = 0;
+        let mut reads = 0;
+        let mut buffer = Vec::new();
+        let (calls, _, bytes) = crate::session_writer::allocations(|| loop {
+            let len = read_block(&mut *spawned.reader, &mut buffer).unwrap();
+            if len == 0 { break; }
+            assert!(buffer[..len].iter().all(|&b| b == b'x'));
+            reads += 1;
+            total += len;
+        });
+        assert_eq!((spawned.wait)(), Some(0));
+        eprintln!("outbound_only direct={direct} bytes={total} reads={reads} reader_allocations={calls} reader_bytes={bytes} elapsed={:?}", begin.elapsed());
+        assert_eq!(total, 2 * 1024 * 1024);
+        measurements.push((direct, reads));
+    }
+    assert_eq!(measurements, [(true, 1024); 2]);
+}
+
+#[test]
+fn outbound_only_preserves_raw_protected_and_split_newlines() {
+    use aster_core::profile::{Backspace, Newlines};
+    let options = Stream { backspace: Some(Backspace::CtrlH), newlines_out: Some(Newlines::Crlf), ..Default::default() };
+    crate::worker::fail_after(0);
+    let fake = fake();
+    let mut spawned = wrap(fake.spawned, Some(&options));
+    assert!(crate::worker::Worker::prepare("unused".into()).is_err());
+    spawned.writer.write_all(b"\x7f\r").unwrap();
+    spawned.writer.write_all(b"\nnext").unwrap();
+    assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), b"\x08\r\n");
+    assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), b"next");
+    spawned.pty.protected_writer().unwrap()(b"\x7f\n".to_vec()).unwrap();
+    assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), b"\x7f\r\n");
+    spawned.raw.as_mut().unwrap().write_all(b"\x7f\n").unwrap();
+    assert_eq!(fake.raw.recv_timeout(WAIT).unwrap(), b"\x7f\n");
+}
+
+#[test]
+fn outbound_only_respects_transport_protection() {
+    struct Host(Option<Sender<Vec<u8>>>);
+    impl Pty for Host {
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+        fn pid(&self) -> u32 { 0 }
+        fn host_session_id(&self) -> Option<u64> { Some(12) }
+        fn protected_writer(&self) -> Option<ProtectedWriter> {
+            let tx = self.0.clone()?;
+            Some(Box::new(move |bytes| tx.send(bytes).map_err(|_| io::ErrorKind::BrokenPipe.into())))
+        }
+    }
+    let stream = Stream { newlines_out: Some(aster_core::profile::Newlines::Crlf), ..Default::default() };
+    let (tx, rx) = unbounded();
+    for native in [true, false] {
+        let mut fake = fake();
+        fake.spawned.pty = Box::new(Host(native.then(|| tx.clone())));
+        fake.spawned.raw = None;
+        let mut spawned = wrap(fake.spawned, Some(&stream));
+        spawned.raw.as_mut().unwrap().write_all(b"raw\n").unwrap();
+        assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), b"raw\n");
+        let protected = spawned.pty.protected_writer();
+        assert_eq!(protected.is_some(), native);
+        if let Some(send) = protected {
+            send(b"secret\n".to_vec()).unwrap();
+            assert_eq!(rx.recv_timeout(WAIT).unwrap(), b"secret\n");
+        }
+    }
+}
+
+#[test]
+fn outbound_only_excludes_interactive_and_display_options() {
+    use aster_core::profile::{Backspace, Newlines, OutputMode};
+    for mut stream in [
+        Stream { input: Some(InputMode::Line), ..Default::default() },
+        Stream { input: Some(InputMode::LineHex), ..Default::default() },
+        Stream { input: Some(InputMode::Echo), ..Default::default() },
+        Stream { login: line_mode().login, ..Default::default() },
+        Stream { timestamps: Some(true), ..Default::default() },
+        Stream { output: Some(OutputMode::Hex), ..Default::default() },
+        Stream { newlines_in: Some(Newlines::Lf), ..Default::default() },
+    ] {
+        stream.backspace = Some(Backspace::CtrlH);
+        assert!(matches!(Prepared::new(Some(&stream)).unwrap(), Prepared::Duplex(..)));
+    }
 }

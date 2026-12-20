@@ -219,6 +219,7 @@ version = "0.18.2"
 dependencies = [
  "aster-core",
  "aster-gfx",
+ "aster-proto",
  "png",
 ]
 

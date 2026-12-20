@@ -155,3 +155,28 @@ fn premature_finish_aborts_an_open_file() {
     assert_eq!(events, vec![RxEvent::Send(Receiver::new().abort()), RxEvent::Aborted]);
     assert!(rx.finished());
 }
+
+#[test]
+fn second_offer_requires_eof_or_matches_active_file() {
+    let original = file(b"dir/a\x005 123\0");
+    let mut flags = bin_header(Header::new(ZFILE, [0, 0, 0, 1]), true);
+    flags.extend(subpacket(b"dir/a\x005 123\0", ZCRCW, true));
+    for changed in [file(b"b\x005 123\0"), file(b"other/a\x005 123\0"), file(b"dir/a\x005 124\0"), flags] {
+        let mut rx = Receiver::new();
+        assert_eq!(rx.feed(&original), [RxEvent::FileStart { name: "a".into(), size: Some(5) }, reply(ZRPOS, 0)]);
+        rx.feed(&data(0, b"ab", ZCRCE));
+        assert_eq!(rx.feed(&original), [reply(ZRPOS, 2)]);
+        assert_eq!(rx.feed(&data(2, b"c", ZCRCW)), [RxEvent::Data(vec![b'c']), reply(ZACK, 3)]);
+        assert_eq!(rx.feed(&changed), [RxEvent::Send(abort_sequence().to_vec()), RxEvent::Aborted]);
+        assert!(rx.finished());
+        assert!(rx.feed(&hex_header(Header::at(ZFIN, 0))).is_empty());
+    }
+}
+
+#[test]
+fn identical_offers_after_eof_start_new_files() {
+    let mut rx = active();
+    rx.feed(&data(0, b"abcde", ZCRCE));
+    rx.feed(&hex_header(Header::at(ZEOF, 5)));
+    assert_eq!(rx.feed(&file(b"a\x005\0")), [RxEvent::FileStart { name: "a".into(), size: Some(5) }, reply(ZRPOS, 0)]);
+}

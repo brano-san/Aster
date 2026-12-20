@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const PUMP_QUEUE: usize = 64;
 const FEED_SLICE: usize = 8 * 1024;
 const RAW_LIMIT: usize = 1024 * 1024;
 
@@ -542,7 +541,7 @@ impl Ctx {
         if reader && self.stopped.stopped() { out.clear(); return; }
         for bytes in out.write.drain(..) {
             self.prompts.cancel();
-            let _ = self.writer.send(Out::Transfer(bytes));
+            let _ = self.writer.send(Out::Abort(bytes));
         }
         if let Some(note) = out.note {
             let _ = self.notes.send((self.window, self.pane, self.id, SessionEvent::Transfer(note)));
@@ -566,6 +565,7 @@ fn start_pump(transfer: Arc<Transfers>, ctx: Ctx) -> Arc<PumpWorker> {
 
 impl PumpWorker {
     fn send(self: &Arc<Self>, message: Pump) -> bool {
+        if matches!(message, Pump::Accept | Pump::SendFiles(_)) { self.ctx.prompts.cancel(); }
         let mut current = self.commands.lock().unwrap();
         if let Some(tx) = current.as_ref() { return tx.send(message).is_ok(); }
         if matches!(message, Pump::Disconnect) { return true; }
@@ -598,134 +598,122 @@ impl PumpWorker {
 }
 
 fn pump_transfers(commands: crossbeam_channel::Receiver<Pump>, transfer: &Transfers, writer: &Sender<Out>, deliver: impl Fn(&mut Outcome), retire: impl Fn(&crossbeam_channel::Receiver<Pump>) -> bool) {
+    use aster_proto::transfer_write::WriteWindow;
     use crossbeam_channel::{RecvTimeoutError, TryRecvError};
     let mut active = false;
-    let mut draining: Option<crossbeam_channel::Receiver<Instant>> = None;
-    let mut confirmation: Option<crossbeam_channel::Receiver<Instant>> = None;
+    let mut window = WriteWindow::default();
+    let mut outstanding = 0usize;
+    let mut next = None;
+    let mut completion = None;
     let mut status = Outcome::default();
-    let cancel = || {
-        let mut turn = transfer.turn();
-        let mut out = turn.cancel();
-        let _delivery = turn.delivery();
-        deliver(&mut out);
-    };
     loop {
-        let command = if let Some(sent) = &confirmation {
-            crossbeam_channel::select_biased! {
-                recv(sent) -> result => {
-                    confirmation = None;
-                    let mut turn = transfer.turn();
-                    if turn.waiting_for_receiver() {
-                        match result {
-                            Ok(when) => turn.control_written(when),
-                            Err(_) => {
-                                let mut out = turn.cancel();
-                                let _delivery = turn.delivery();
-                                deliver(&mut out);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                recv(commands) -> result => result.ok(),
+        let mut turn = transfer.turn();
+        let mut failed = false;
+        while let Some(done) = completion.take().or_else(|| window.try_recv().ok()) {
+            outstanding -= 1;
+            match turn.writes.complete(done) {
+                Ok(Some(when)) => turn.control_written(when),
+                Ok(None) => {}
+                Err(_) => failed = true,
             }
-        } else if !active {
-            let (deadline, busy) = {
-                let turn = transfer.turn();
-                (turn.receive_deadline(), turn.active())
+        }
+        let command = next.take().or_else(|| match commands.try_recv() {
+            Ok(command) => Some(command),
+            Err(TryRecvError::Disconnected) => Some(Pump::Disconnect),
+            Err(TryRecvError::Empty) => None,
+        });
+        if matches!(command, Some(Pump::Disconnect)) {
+            turn.cancel();
+            break;
+        }
+        if failed {
+            next = command;
+            active = false;
+            let mut out = turn.cancel();
+            let _delivery = turn.delivery();
+            deliver(&mut out);
+            continue;
+        }
+        if let Some(command) = command {
+            let mut out = match command {
+                Pump::Recheck => continue,
+                Pump::Advance => { active = true; continue; }
+                Pump::SendFiles(files) => turn.send_files(&files),
+                Pump::Accept => turn.accept(),
+                Pump::Cancel => turn.cancel(),
+                Pump::Disconnect => unreachable!(),
             };
-            if let Some(deadline) = deadline {
-                match commands.recv_deadline(deadline) {
-                    Err(RecvTimeoutError::Timeout) => {
-                        let mut turn = transfer.turn();
-                        let expired = turn.expire(Instant::now());
-                        if let Some(mut out) = expired {
-                            let _delivery = turn.delivery();
-                            deliver(&mut out);
-                        }
-                        continue;
-                    }
-                    result => result.ok(),
-                }
-            } else if busy {
-                commands.recv().ok()
+            active |= out.pump;
+            if out.note == Some(Note::Ended) { active = false; }
+            turn.writes.stage(&mut out, false);
+            let _delivery = turn.delivery();
+            deliver(&mut out);
+            continue;
+        }
+        if let Some(mut out) = turn.expire(Instant::now()) {
+            active = false;
+            let _delivery = turn.delivery();
+            deliver(&mut out);
+            continue;
+        }
+        if active && !turn.writes.pending() {
+            if let Some(bytes) = turn.poll(&mut status) {
+                status.write.push(bytes);
+                turn.writes.stage(&mut status, false);
             } else {
-                match commands.recv_timeout(PUMP_IDLE) {
-                    Err(RecvTimeoutError::Timeout) if retire(&commands) => break,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    result => result.ok(),
-                }
+                active = false;
             }
-        } else if let Some(space) = &draining {
-            crossbeam_channel::select_biased! {
-                recv(commands) -> result => result.ok(),
-                recv(space) -> result => {
-                    if result.is_err() { cancel(); break; }
-                    draining = None;
-                    continue;
-                }
+            if status.note == Some(Note::Ended) {
+                active = false;
+                let _delivery = turn.delivery();
+                deliver(&mut status);
+                status.clear();
+                continue;
             }
-        } else {
-            match commands.try_recv() {
-                Err(TryRecvError::Empty) if writer.len() > PUMP_QUEUE => {
-                    let (ready, sent) = bounded(1);
-                    if writer.send(Out::ConfirmTransfer(ready)).is_err() {
-                        cancel();
-                        break;
-                    }
-                    draining = Some(sent);
-                    continue;
-                }
-                Err(TryRecvError::Empty) => {
-                    let mut turn = transfer.turn();
-                    let bytes = turn.poll(&mut status);
-                    let waiting = turn.waiting_for_receiver();
-                    let delivery = turn.delivery();
-                    if let Some(bytes) = bytes {
-                        if writer.send(Out::Transfer(bytes)).is_err() {
-                            drop(delivery);
-                            cancel();
-                            break;
-                        }
-                    } else {
-                        active = false;
-                        if waiting {
-                            let (ready, sent) = bounded(1);
-                            if writer.send(Out::ConfirmTransfer(ready)).is_err() {
-                                drop(delivery);
-                                cancel();
-                                break;
-                            }
-                            confirmation = Some(sent);
-                        }
-                    }
-                    if status.note == Some(Note::Ended) {
-                        active = false;
+        }
+        if turn.writes.pending() {
+            match turn.writes.reserve(&mut window) {
+                Ok((bytes, receipt)) => {
+                    outstanding += 1;
+                    let note = turn.writes.submitted();
+                    let _delivery = turn.delivery();
+                    let _ = writer.send(Out::Block(bytes, receipt));
+                    if note.is_some() {
+                        status.note = note;
                         deliver(&mut status);
                         status.clear();
                     }
                     continue;
                 }
-                result => result.ok(),
+                Err(io::ErrorKind::WouldBlock) => {}
+                Err(_) => {
+                    active = false;
+                    let mut out = turn.cancel();
+                    let _delivery = turn.delivery();
+                    deliver(&mut out);
+                    continue;
+                }
             }
-        };
-        let Some(command) = command else { break };
-        let mut turn = transfer.turn();
-        if !turn.waiting_for_receiver() || matches!(command, Pump::Cancel | Pump::Disconnect) {
-            confirmation = None;
         }
-        let mut out = match command {
-            Pump::Recheck => continue,
-            Pump::Advance => { active = true; continue; }
-            Pump::SendFiles(files) => turn.send_files(&files),
-            Pump::Accept => turn.accept(),
-            Pump::Cancel => turn.cancel(),
-            Pump::Disconnect => { turn.cancel(); break; }
+        let deadline = turn.receive_deadline();
+        let busy = turn.active();
+        drop(turn);
+        if outstanding != 0 && deadline.is_some() {
+            completion = window.recv_timeout(Duration::from_millis(5)).ok();
+            continue;
+        }
+        let result = if let Some(deadline) = deadline {
+            commands.recv_deadline(deadline)
+        } else if busy {
+            commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            commands.recv_timeout(PUMP_IDLE)
         };
-        active |= out.pump;
-        if out.note == Some(Note::Ended) { active = false; draining = None; }
-        let _delivery = turn.delivery();
-        deliver(&mut out);
+        match result {
+            Err(RecvTimeoutError::Timeout) if outstanding == 0 && deadline.is_none() && retire(&commands) => break,
+            Err(RecvTimeoutError::Timeout) => continue,
+            result => next = Some(result.unwrap_or(Pump::Disconnect)),
+        }
     }
 }
 
@@ -817,7 +805,9 @@ impl Session {
                         let plain = turn.input_into(&buf[..n], &mut out);
                         let prefix = !pending && turn.prefix_pending();
                         let pump = out.pump;
-                        let recheck = prefix || out.note.is_some();
+                        let recheck = prefix || out.note.is_some() || !out.write.is_empty();
+                        if !out.write.is_empty() { reading.prompts.cancel(); }
+                        let queued = turn.writes.stage(&mut out, true);
                         let delivery = turn.delivery();
                         if closing.stopped() { break; }
                         if let Some(bytes) = plain {
@@ -836,6 +826,11 @@ impl Session {
                             if closing.stopped() { break; }
                             reading.deliver(&mut out, true);
                             reading.deliver(&mut cancelled, true);
+                        } else if let Some(queued) = queued {
+                            crossbeam_channel::select! {
+                                recv(queued) -> _ => {}
+                                recv(closing.cancelled) -> _ => break,
+                            }
                         }
                     }
                 }
@@ -860,7 +855,7 @@ impl Session {
         let protected_write = pty.protected_writer();
         let can_type_secret = pty.host_session_id().is_none() || protected_write.is_some();
         let batch_keys = pty.batch_keys();
-        let mut output = Writer { prompts: prompts.clone(), writer, raw, protected: protected_write, terminal: ctx.terminal.clone() };
+        let mut output = Writer { prompts: prompts.clone(), writer, raw, keys: pty.key_sender(), transfer: pty.transfer_writer(), protected: protected_write, terminal: ctx.terminal.clone() };
         let report = ctx.notes.clone();
         let wake_writer = ctx.flow.clone();
         let writable = Arc::new(AtomicBool::new(true));

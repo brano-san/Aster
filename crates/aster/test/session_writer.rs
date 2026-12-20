@@ -24,7 +24,7 @@ fn dialogue(action: impl Fn(&Prompts) + Send + 'static) -> (bool, Vec<u8>) {
         signal.output();
         action(&signal);
     }));
-    let mut writer = Writer { writer: Box::new(sink), raw: None, protected: None, terminal, prompts };
+    let mut writer = Writer { writer: Box::new(sink), raw: None, keys: None, transfer: None, protected: None, terminal, prompts };
     let env = Prepared { command: "ask\r".into(), reads: vec![("Aster-1".into(), "sample".into())] };
     let result = writer.environment(env).unwrap();
     let sent = bytes.lock().unwrap().clone();
@@ -45,7 +45,7 @@ fn stale_prompt_and_expired_deadline_do_not_authorize_input() {
     terminal.lock().feed(b"Aster-1");
     let prompts = Prompts::new();
     assert!(prompts.reserve());
-    let mut writer = Writer { writer: Box::new(io::sink()), raw: None, protected: None, terminal, prompts };
+    let mut writer = Writer { writer: Box::new(io::sink()), raw: None, keys: None, transfer: None, protected: None, terminal, prompts };
     let env = Prepared { command: "ask\r".into(), reads: vec![("Aster-1".into(), "sample".into())] };
     assert!(!writer.environment(env).unwrap());
     assert!(!writer.prompts.confirm(&writer.terminal, "Aster-1", b"sample", Instant::now(), Instant::now));
@@ -76,7 +76,40 @@ impl Write for Counted {
 
 fn output_for(writes: Arc<Mutex<Writes>>) -> Writer {
     let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
-    Writer { writer: Box::new(Counted(writes)), raw: None, protected: None, terminal, prompts: Prompts::new() }
+    Writer { writer: Box::new(Counted(writes)), raw: None, keys: None, transfer: None, protected: None, terminal, prompts: Prompts::new() }
+}
+
+#[test]
+fn direct_transfer_confirms_flush_and_skips_cancelled_blocks() {
+    use aster_proto::transfer_write::{Transfer, WriteWindow};
+    struct Raw(Arc<Mutex<WriteWindow>>, Arc<Mutex<Vec<u8>>>);
+    impl Write for Raw {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.1.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            assert!(self.0.lock().unwrap().try_recv().is_err());
+            Err(io::ErrorKind::WriteZero.into())
+        }
+    }
+    let mut output = output_for(Default::default());
+    let window = Arc::<Mutex<WriteWindow>>::default();
+    let bytes = Arc::<Mutex<Vec<u8>>>::default();
+    output.raw = Some(Box::new(Raw(window.clone(), bytes.clone())));
+    let (tx, rx) = bounded(2);
+    let first = Transfer::new(1);
+    tx.send(Out::Block(vec![1], window.lock().unwrap().try_reserve(&first, 1).unwrap())).unwrap();
+    first.cancel();
+    drop(tx);
+    output.run(rx, false).unwrap();
+    assert_eq!(window.lock().unwrap().try_recv().unwrap().outcome, Err(io::ErrorKind::Interrupted));
+    let (tx, rx) = bounded(1);
+    tx.send(Out::Block(vec![2], window.lock().unwrap().try_reserve(&Transfer::new(2), 1).unwrap())).unwrap();
+    drop(tx);
+    assert_eq!(output.run(rx, false).unwrap_err().kind(), io::ErrorKind::WriteZero);
+    assert_eq!(window.lock().unwrap().try_recv().unwrap().outcome, Err(io::ErrorKind::WriteZero));
+    assert_eq!(*bytes.lock().unwrap(), [2]);
 }
 
 #[test]
@@ -103,18 +136,15 @@ fn key_batches_respect_limits_raw_writes_and_protected_input() {
         let mut output = output_for(writes.clone());
         let (tx, rx) = bounded(12);
         for item in [Out::Keys(vec![1; 4095]), Out::Keys(vec![2; 2]), Out::Keys(vec![3]),
-            Out::Protected(vec![4]), Out::Keys(vec![5]), Out::Transfer(vec![6]), Out::Keys(vec![7])] {
+            Out::Protected(vec![4]), Out::Keys(vec![5]), Out::Abort(vec![6]), Out::Keys(vec![7])] {
             tx.send(item).unwrap();
         }
-        let (signal, confirmed) = bounded(1);
-        tx.send(Out::ConfirmTransfer(signal)).unwrap();
         tx.send(Out::Keys(vec![8])).unwrap();
         drop(tx);
         output.run(rx, batch).unwrap();
-        assert!(confirmed.try_recv().is_ok());
         let sent = writes.lock().unwrap();
         assert_eq!(&sent.bytes[4095..], [2, 2, 3, 4, 5, 6, 7, 8]);
-        let expected = if batch { vec![4095, 3, 1, 1, 1, 1, 1] } else { vec![4095, 2, 1, 1, 1, 1, 1, 1] };
+        let expected = if batch { vec![4095, 3, 1, 1, 1, 2] } else { vec![4095, 2, 1, 1, 1, 1, 1, 1] };
         assert_eq!(sent.lengths, expected);
     }
 }

@@ -219,3 +219,39 @@ fn bytes_after_the_final_reply_are_kept_for_the_caller() {
     assert_eq!(tx.rest(), b"\r\x8a\r\nuser@host:~$ ");
     assert_eq!(tx.poll(), Some(b"OO".to_vec()));
 }
+
+#[test]
+fn only_emitted_data_headers_reset_ack_position() {
+    for wide in [false, true] {
+        let mut tx = Sender::new(vec![file("a", vec![7; 10]), file("b", vec![8])]);
+        let init = hex_header(Header::new(ZRINIT, [0, 0, 0, if wide { CANFC32 } else { 0 }]));
+        tx.feed(&init);
+        let offer = tx.poll_block().unwrap();
+        assert_eq!(offer.data_start, None);
+        tx.feed(&init);
+        assert_eq!(tx.poll(), Some(offer.bytes));
+        for position in [4, 1, 1] {
+            tx.feed(&hex_header(Header::at(ZRPOS, position)));
+            let header = tx.poll_block().unwrap();
+            assert_eq!(header.data_start, Some(position));
+            assert_eq!(header.bytes, bin_header(Header::at(ZDATA, position), wide));
+            let data = tx.poll_block().unwrap();
+            assert_eq!(data.data_start, None);
+            assert_eq!(data.bytes, subpacket(&[7; 10][position as usize..], ZCRCE, wide));
+            let eof = tx.poll_block().unwrap();
+            assert_eq!(eof.data_start, None);
+            assert_eq!(eof.bytes, bin_header(Header::at(ZEOF, 10), wide));
+        }
+        tx.feed(&hex_header(Header::at(ZRPOS, 0)));
+        tx.feed(&hex_header(Header::at(ZSKIP, 0)));
+        assert_eq!(tx.poll_block().unwrap().data_start, None);
+        tx.feed(&hex_header(Header::at(ZSKIP, 0)));
+        let finish = tx.poll_block().unwrap();
+        assert_eq!(finish.data_start, None);
+        tx.feed(&finish.bytes);
+        let goodbye = tx.poll_block().unwrap();
+        assert_eq!(goodbye.data_start, None);
+        assert_eq!(goodbye.bytes, b"OO");
+        assert!(tx.poll_block().is_none());
+    }
+}

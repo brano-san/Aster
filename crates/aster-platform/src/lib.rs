@@ -266,6 +266,8 @@ pub struct SpawnRequest {
     pub rows: u16,
 }
 
+pub type TransferWriter = std::sync::Arc<dyn Fn(Vec<u8>, aster_proto::transfer_write::Receipt) -> std::io::Result<()> + Send + Sync>;
+pub type KeySender = Box<dyn Fn(Vec<u8>) -> std::io::Result<()> + Send>;
 pub type ProtectedWriter = Box<dyn Fn(Vec<u8>) -> std::io::Result<()> + Send>;
 
 pub mod host_transfer;
@@ -299,6 +301,8 @@ impl LoginGate {
 pub trait Pty: Send + Sync {
     fn on_login(&self, notify: Box<dyn FnOnce() + Send>) { notify(); }
     fn login_ready(&self) -> bool { true }
+    fn key_sender(&self) -> Option<KeySender> { None }
+    fn transfer_writer(&self) -> Option<TransferWriter> { None }
     fn batch_keys(&self) -> bool { false }
     fn output_may_stay_open(&self) -> bool { false }
     fn repaints_on_resize(&self) -> bool { false }

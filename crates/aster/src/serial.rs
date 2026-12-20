@@ -49,6 +49,16 @@ impl Write for Keys {
 struct Line(Sender<Input>, Arc<AtomicBool>);
 
 impl Pty for Line {
+    fn key_sender(&self) -> Option<aster_platform::KeySender> {
+        let input = self.0.clone();
+        Some(Box::new(move |bytes| input.send(Input::Data(bytes)).map_err(|_| io::ErrorKind::BrokenPipe.into())))
+    }
+
+    fn transfer_writer(&self) -> Option<aster_platform::TransferWriter> {
+        let input = self.0.clone();
+        Some(std::sync::Arc::new(move |bytes, receipt| input.send(Input::Transfer(bytes, receipt)).map_err(|_| io::ErrorKind::BrokenPipe.into())))
+    }
+
     fn resize(&self, _cols: u16, _rows: u16) {}
 
     fn kill(&self) {

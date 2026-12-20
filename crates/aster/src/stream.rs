@@ -1,6 +1,6 @@
 use aster_core::profile::Stream;
 use aster_platform::{ProtectedWriter, Pty, Spawned};
-use aster_proto::stream::{Incoming, Outgoing};
+use aster_proto::stream::{Incoming, Outgoing, StreamOptions};
 use crate::session_output::Display;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
@@ -12,26 +12,38 @@ pub(crate) type Line = Arc<Mutex<Box<dyn Write + Send>>>;
 struct Keys {
     line: Line,
     outgoing: Arc<Mutex<Outgoing>>,
-    display: Arc<Display>,
+    display: Option<Arc<Display>>,
 }
 
-struct StreamPty {
-    login: Option<Arc<aster_platform::LoginGate>>,
-    inner: Arc<dyn Pty>,
+struct Duplex {
     stop: Arc<crate::pty_read::Stop>,
-    line: std::sync::Weak<Mutex<Box<dyn Write + Send>>>,
-    outgoing: std::sync::Weak<Mutex<Outgoing>>,
     display: Arc<Display>,
 }
 
-impl Drop for StreamPty {
-    fn drop(&mut self) {
+impl Duplex {
+    fn abort(&self) {
         self.stop.cancel();
         self.display.abort();
     }
 }
 
+struct StreamPty {
+    transfer: Option<aster_platform::TransferWriter>,
+    login: Option<Arc<aster_platform::LoginGate>>,
+    inner: Arc<dyn Pty>,
+    duplex: Option<Duplex>,
+    line: std::sync::Weak<Mutex<Box<dyn Write + Send>>>,
+    outgoing: std::sync::Weak<Mutex<Outgoing>>,
+}
+
+impl Drop for StreamPty {
+    fn drop(&mut self) {
+        if let Some(duplex) = &self.duplex { duplex.abort(); }
+    }
+}
+
 impl Pty for StreamPty {
+    fn transfer_writer(&self) -> Option<aster_platform::TransferWriter> { self.transfer.clone() }
     fn login_ready(&self) -> bool { self.login.as_ref().is_none_or(|login| login.ready()) && self.inner.login_ready() }
     fn on_login(&self, notify: Box<dyn FnOnce() + Send>) {
         if let Some(login) = &self.login { login.on_ready(notify); }
@@ -54,13 +66,18 @@ impl Pty for StreamPty {
     fn repaints_on_resize(&self) -> bool { self.inner.repaints_on_resize() }
     fn handover_master(&self) -> Option<std::fs::File> { self.inner.handover_master() }
     fn handover_startup(&self) -> Option<&std::path::Path> { self.inner.handover_startup() }
+    fn host_readable(&self) -> io::Result<bool> {
+        if self.duplex.is_some() { Ok(true) } else { self.inner.host_readable() }
+    }
     fn wake_host_reader(&self) {
-        self.stop.cancel();
-        self.display.abort();
+        if let Some(duplex) = &self.duplex { duplex.abort(); } else { self.inner.wake_host_reader(); }
     }
     fn resize(&self, cols: u16, rows: u16) { self.inner.resize(cols, rows); }
     fn force_resize(&self, cols: u16, rows: u16) { self.inner.force_resize(cols, rows); }
-    fn kill(&self) { self.display.stop(); self.inner.kill(); }
+    fn kill(&self) {
+        if let Some(duplex) = &self.duplex { duplex.display.stop(); }
+        self.inner.kill();
+    }
     fn pid(&self) -> u32 { self.inner.pid() }
     fn host_session_id(&self) -> Option<u64> { self.inner.host_session_id() }
     fn lost_host_session(&self) -> Option<u64> { self.inner.lost_host_session() }
@@ -73,7 +90,7 @@ impl Write for Keys {
         let (send, echo) = {
             let mut outgoing = self.outgoing.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
             let (send, echo) = outgoing.feed_echo(buf);
-            (send, (!echo.is_empty()).then(|| self.display.stage_echo(echo)))
+            (send, self.display.as_ref().filter(|_| !echo.is_empty()).map(|display| display.stage_echo(echo)))
         };
         if let Some(publish) = echo { publish(); }
         if !send.is_empty() {
@@ -106,15 +123,21 @@ fn local_timestamp(received: std::time::SystemTime) -> [u16; 4] {
     [h, m, s, time.subsec_millis() as u16]
 }
 
-pub struct Prepared(Option<(aster_proto::stream::StreamOptions, crate::worker::Worker)>);
+pub enum Prepared {
+    Plain,
+    WriteOnly(StreamOptions),
+    Duplex(StreamOptions, crate::worker::Worker),
+}
 
 impl Prepared {
     pub fn new(stream: Option<&Stream>) -> io::Result<Self> {
         let options = stream.map(Stream::options).filter(|options| !options.is_plain());
-        Ok(Self(match options {
-            None => None,
-            Some(options) => Some((options, crate::worker::Worker::prepare("aster-stream".into())?)),
-        }))
+        let Some(options) = options else { return Ok(Self::Plain) };
+        if options.input == aster_proto::input::InputMode::Normal && options.newlines_in == aster_proto::newline::Newlines::Keep
+            && !options.hex_output && !options.timestamps && options.login.is_empty() {
+            return Ok(Self::WriteOnly(options));
+        }
+        Ok(Self::Duplex(options, crate::worker::Worker::prepare("aster-stream".into())?))
     }
 
     pub fn spawn(stream: Option<&Stream>, launch: impl FnOnce() -> Result<Spawned, aster_platform::PlatformError>) -> Result<Spawned, aster_platform::PlatformError> {
@@ -125,12 +148,30 @@ impl Prepared {
     pub fn wrap(self, spawned: Spawned) -> Spawned { self.attach(spawned, Some(DRAIN)) }
 
     pub fn attach(self, spawned: Spawned, timeout: Option<std::time::Duration>) -> Spawned {
-        let Some((options, worker)) = self.0 else { return spawned };
-        wrap_display(spawned, options, timeout, Arc::default(), worker)
+        match self {
+            Self::Plain => spawned,
+            Self::WriteOnly(options) => wrap_writer(spawned, &options),
+            Self::Duplex(options, worker) => wrap_display(spawned, options, timeout, Arc::default(), worker),
+        }
     }
 }
 
-fn wrap_display(spawned: Spawned, mut options: aster_proto::stream::StreamOptions, timeout: Option<std::time::Duration>, data_tx: Arc<Display>, worker: crate::worker::Worker) -> Spawned {
+fn wrap_writer(spawned: Spawned, options: &StreamOptions) -> Spawned {
+    let Spawned { pty, reader, writer, raw, wait } = spawned;
+    let line: Line = Arc::new(Mutex::new(writer));
+    let raw = raw.unwrap_or_else(|| Box::new(Locked(line.clone())));
+    let outgoing = Arc::new(Mutex::new(Outgoing::new(options)));
+    let pty = StreamPty {
+        transfer: pty.transfer_writer(), login: None, inner: pty.into(), duplex: None,
+        line: Arc::downgrade(&line), outgoing: Arc::downgrade(&outgoing),
+    };
+    Spawned {
+        pty: Box::new(pty), reader, wait, raw: Some(raw),
+        writer: Box::new(Keys { line, outgoing, display: None }),
+    }
+}
+
+fn wrap_display(spawned: Spawned, mut options: StreamOptions, timeout: Option<std::time::Duration>, data_tx: Arc<Display>, worker: crate::worker::Worker) -> Spawned {
     let Spawned { pty, mut reader, writer, raw, wait } = spawned;
     let pty: Arc<dyn Pty> = pty.into();
     let stop = crate::pty_read::Stop::new(&pty);
@@ -149,9 +190,11 @@ fn wrap_display(spawned: Spawned, mut options: aster_proto::stream::StreamOption
     let (mut incoming, _) = Incoming::new(&options);
     let login = script.as_ref().map(|_| Arc::<aster_platform::LoginGate>::default());
     let mut completion = login.clone();
+    let mut transfer = pty.transfer_writer();
     let mut replies = script.as_ref().map(|_| {
         let error = data_tx.clone();
-        let replies = crate::login_writer::connect(&mut line, &mut raw, move || login_failed(&error));
+        let replies = crate::login_writer::connect(&mut line, &mut raw, transfer.clone(), move || login_failed(&error));
+        if replies.available() { transfer = replies.transfer_writer(); }
         if !replies.available() { login_failed(&data_tx); }
         replies
     });
@@ -198,9 +241,9 @@ fn wrap_display(spawned: Spawned, mut options: aster_proto::stream::StreamOption
     });
     let (drained, finished) = crossbeam_channel::bounded::<()>(0);
     Spawned {
-        pty: Box::new(StreamPty { login, stop, inner: pty, line: Arc::downgrade(&line), outgoing: Arc::downgrade(&outgoing), display: display.clone() }),
+        pty: Box::new(StreamPty { transfer, login, duplex: Some(Duplex { stop, display: display.clone() }), inner: pty, line: Arc::downgrade(&line), outgoing: Arc::downgrade(&outgoing) }),
         reader: Box::new(display.reader(drained)),
-        writer: Box::new(Keys { line, outgoing, display }),
+        writer: Box::new(Keys { line, outgoing, display: Some(display) }),
         raw: Some(Box::new(Locked(raw))),
         wait: Box::new(move || {
             let code = wait();

@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[path = "transfer_queue.rs"]
+pub(crate) mod transfer_queue;
+
 const MAX_WAITING: usize = 64 * 1024;
 const PREFIX_IDLE: Duration = Duration::from_millis(100);
 const RECEIVE_IDLE: Duration = Duration::from_secs(15);
@@ -90,6 +93,7 @@ enum Mode {
 }
 
 pub struct Transfer {
+    pub writes: transfer_queue::Writes,
     mode: Mode,
     downloads: PathBuf,
     trailer: Vec<&'static [u8]>,
@@ -108,7 +112,7 @@ fn human(bytes: u64) -> String {
 
 impl Transfer {
     pub fn new(downloads: PathBuf) -> Self {
-        Self { mode: Mode::Idle, downloads, trailer: Vec::new(), detector: Detector::default(), prefix: None }
+        Self { writes: Default::default(), mode: Mode::Idle, downloads, trailer: Vec::new(), detector: Detector::default(), prefix: None }
     }
 
     #[cfg(test)]
@@ -223,6 +227,7 @@ impl Transfer {
         let mut out = Outcome::default();
         let Mode::Asking { waiting } = &mut self.mode else { return out };
         let waiting = std::mem::take(waiting);
+        self.writes.start();
         out.say(Message::Receiving);
         self.mode = Mode::Receiving { rx: Receiver::new(), file: None, deadline: Instant::now() + RECEIVE_IDLE, shown: Instant::now() };
         out.note = Some(Note::Running);
@@ -313,6 +318,10 @@ impl Transfer {
             }
         }
         if let Some(trailer) = ended {
+            if trailer != GOODBYE {
+                self.writes.cancel();
+                out.write.retain(|bytes| bytes.as_slice() == abort_sequence());
+            }
             let rest = rx.rest();
             self.finish(&rest, trailer, out);
         }
@@ -344,6 +353,7 @@ impl Transfer {
                     ended = Some(&LINE_END[..]);
                 }
                 TxEvent::Aborted => {
+                    self.writes.cancel();
                     let failure = window.lock().unwrap().take_error();
                     if let Some((id, error)) = failure {
                         let reason = format!("{}: {error}", names[id]);
@@ -386,6 +396,7 @@ impl Transfer {
             self.mode = Mode::Offered { waiting };
             return out;
         }
+        self.writes.start();
         out.say(Message::Sending(names.join(", ")));
         self.mode = Mode::Sending { tx: Box::new(Sender::new(files)), window, names, sizes, confirmed: 0, shown: Instant::now(), deadline: None };
         out.note = Some(Note::Running);
@@ -393,17 +404,21 @@ impl Transfer {
         out
     }
 
+    #[cfg(test)]
     pub fn waiting_for_receiver(&self) -> bool {
         matches!(self.mode, Mode::Sending { deadline: None, .. })
     }
 
     pub fn control_written(&mut self, when: Instant) {
-        if let Mode::Sending { deadline, .. } = &mut self.mode {
-            *deadline = Some(when + RECEIVE_IDLE);
+        match &mut self.mode {
+            Mode::Sending { deadline, .. } => *deadline = Some(when + RECEIVE_IDLE),
+            Mode::Receiving { deadline, .. } => *deadline = (*deadline).max(when + RECEIVE_IDLE),
+            _ => {}
         }
     }
 
     pub fn receive_deadline(&self) -> Option<Instant> {
+        if let Some(deadline) = self.writes.deadline() { return Some(deadline); }
         if let Some((_, deadline)) = self.prefix { return Some(deadline); }
         match self.mode {
             Mode::Receiving { deadline, .. } => Some(deadline),
@@ -426,7 +441,7 @@ impl Transfer {
     }
 
     pub fn cancel(&mut self) -> Outcome {
-        let mut out = Outcome::default();
+        let mut out = Outcome { note: self.writes.cancel(), ..Default::default() };
         let (abort, text) = match &mut self.mode {
             Mode::Idle => {
                 self.flush_prefix(&mut out);
@@ -449,19 +464,14 @@ impl Transfer {
     }
 
     pub fn poll(&mut self, out: &mut Outcome) -> Option<Vec<u8>> {
-        use aster_zmodem::frame::{Decoder, Item, ZPAD, ZDLE, ZDATA};
         let Mode::Sending { tx, deadline, confirmed, .. } = &mut self.mode else { return None };
-        let block = tx.poll();
-        if let Some(bytes) = &block {
+        let block = tx.poll_block();
+        if let Some(block) = &block {
             *deadline = None;
-            if bytes.starts_with(&[ZPAD, ZDLE]) && bytes.get(3) == Some(&ZDATA) {
-                if let [Item::Header(header)] = Decoder::new().feed(bytes).as_slice() {
-                    *confirmed = u64::from(header.position());
-                }
-            }
+            if let Some(position) = block.data_start { *confirmed = u64::from(position); }
         }
         if tx.finished() { self.send(&[], out); }
-        block
+        block.map(|block| block.bytes)
     }
 }
 

@@ -11,6 +11,7 @@ struct Request {
     bytes: Vec<u8>,
     complete: Option<Arc<aster_platform::LoginGate>>,
     input: bool,
+    receipt: Option<aster_proto::transfer_write::Receipt>,
 }
 
 impl Drop for Request {
@@ -31,7 +32,7 @@ impl Write for Input {
         self.buffer.extend_from_slice(bytes);
         #[cfg(test)]
         if previous != self.buffer.capacity() { tests::GROWTH.set(tests::GROWTH.get() + self.buffer.capacity()); }
-        let request = Request { raw: self.raw, complete: None, bytes: std::mem::take(&mut self.buffer), input: true };
+        let request = Request { raw: self.raw, complete: None, bytes: std::mem::take(&mut self.buffer), input: true, receipt: None };
         self.queue.send(request).map_err(|_| io::ErrorKind::BrokenPipe)?;
         let (result, buffer) = self.done.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
         if buffer.capacity() <= 64 * 1024 { self.buffer = buffer; }
@@ -45,19 +46,27 @@ impl Write for Input {
 pub struct Replies(Option<Sender<Request>>);
 
 impl Replies {
+    pub fn transfer_writer(&self) -> Option<aster_platform::TransferWriter> {
+        let queue = self.0.clone()?;
+        Some(Arc::new(move |bytes, receipt| {
+            let request = Request { raw: true, complete: None, bytes, input: false, receipt: Some(receipt) };
+            queue.send(request).map_err(|_| io::ErrorKind::BrokenPipe.into())
+        }))
+    }
+
     pub fn available(&self) -> bool { self.0.is_some() }
 
     pub fn send(&mut self, bytes: Vec<u8>, complete: Option<Arc<aster_platform::LoginGate>>, failed: impl FnOnce()) {
         if bytes.is_empty() && complete.is_none() { return; }
         let Some(queue) = &self.0 else { return };
-        if bytes.len() > MAX_REPLY || queue.try_send(Request { raw: true, bytes, complete, input: false }).is_err() {
+        if bytes.len() > MAX_REPLY || queue.try_send(Request { raw: true, bytes, complete, input: false, receipt: None }).is_err() {
             self.0 = None;
             failed();
         }
     }
 }
 
-pub fn connect(line: &mut Line, raw: &mut Line, failed: impl FnOnce() + Send + 'static) -> Replies {
+pub fn connect(line: &mut Line, raw: &mut Line, transfer: Option<aster_platform::TransferWriter>, failed: impl FnOnce() + Send + 'static) -> Replies {
     let (queue, tasks) = bounded::<Request>(SLOTS);
     let (keys_done, keys_rx) = bounded(1);
     let (raw_done, raw_rx) = bounded(1);
@@ -67,11 +76,27 @@ pub fn connect(line: &mut Line, raw: &mut Line, failed: impl FnOnce() + Send + '
     let direct = raw.clone();
     let started = std::thread::Builder::new().name("aster-login-write".into()).spawn(move || {
         for mut request in tasks {
+            if let Some(receipt) = request.receipt.take() {
+                if receipt.cancelled() {
+                    receipt.complete(Err(io::ErrorKind::Interrupted));
+                    continue;
+                }
+                if let Some(send) = &transfer {
+                    if send(std::mem::take(&mut request.bytes), receipt).is_err() { break; }
+                    continue;
+                }
+                request.receipt = Some(receipt);
+            }
             let target = if request.raw { &direct } else { &keys };
             let result = target.lock().map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe)).and_then(|mut writer| {
                 writer.write_all(&request.bytes)?;
                 writer.flush()
             });
+            if let Some(receipt) = request.receipt.take() {
+                receipt.complete(result.as_ref().map(|_| ()).map_err(io::Error::kind));
+                if result.is_err() { break; }
+                continue;
+            }
             if let Some(gate) = request.complete.take().filter(|_| result.is_ok()) { gate.complete(); }
             if request.input {
                 let reply = if request.raw { &raw_done } else { &keys_done };

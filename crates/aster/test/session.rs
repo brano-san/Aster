@@ -151,7 +151,7 @@ fn transfer_controls_are_processed_even_when_the_writer_is_full() {
     let offer = transfer.input(&hex_header(Header::new(ZRINIT, [0; 4])));
     assert_eq!(offer.note, Some(Note::AwaitingFiles));
     let (writer, output) = unbounded();
-    for _ in 0..=PUMP_QUEUE { writer.send(Out::Keys(Vec::new())).unwrap(); }
+    for _ in 0..=64 { writer.send(Out::Keys(Vec::new())).unwrap(); }
     let (commands, rx) = unbounded();
     commands.send(Pump::SendFiles(vec![PathBuf::from("Cargo.toml")])).unwrap();
     commands.send(Pump::Cancel).unwrap();
@@ -163,7 +163,7 @@ fn transfer_controls_are_processed_even_when_the_writer_is_full() {
         notes.send(out.note).unwrap();
     }, |_| false);
     assert_eq!(events.try_iter().collect::<Vec<_>>(), [Some(Note::Running), Some(Note::Ended)]);
-    assert_eq!(output.len(), PUMP_QUEUE + 1);
+    assert_eq!(output.len(), 64 + 1);
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn stuck_reader_does_not_hold_shutdown() {
 }
 
 #[test]
-fn upload_timeout_starts_at_writer_confirmation() {
+fn upload_failure_is_reported_after_driver_completion() {
     use aster_zmodem::frame::{hex_header, Header, ZRINIT};
     let mut sending = Transfer::new(PathBuf::new());
     sending.input(&hex_header(Header::new(ZRINIT, [0; 4])));
@@ -201,10 +201,9 @@ fn upload_timeout_starts_at_writer_confirmation() {
         scope.spawn(|| pump_transfers(rx, &transfers, &writer, |out| events.send(out.note).unwrap(), |_| false));
         commands.send(Pump::SendFiles(vec![PathBuf::from("Cargo.toml")])).unwrap();
         assert_eq!(notes.recv_timeout(wait).unwrap(), Some(Note::Running));
-        assert!(matches!(output.recv_timeout(wait).unwrap(), Out::Transfer(_)));
-        let Out::ConfirmTransfer(confirm) = output.recv_timeout(wait).unwrap() else { panic!() };
-        assert_eq!(transfers.turn().receive_deadline(), None);
-        confirm.send(Instant::now() - Duration::from_secs(60)).unwrap();
+        let Out::Block(_, receipt) = output.recv_timeout(wait).unwrap() else { panic!() };
+        assert!(transfers.turn().expire(Instant::now() + Duration::from_secs(33)).is_none());
+        receipt.complete(Err(io::ErrorKind::BrokenPipe));
         assert_eq!(notes.recv_timeout(wait).unwrap(), Some(Note::Ended));
         commands.send(Pump::Disconnect).unwrap();
     });
@@ -304,32 +303,33 @@ fn transfer_retirement_is_atomic_with_queued_control() {
 }
 
 #[test]
-fn queued_writer_uses_one_drain_signal_and_does_not_block_cancel() {
+fn full_transport_window_does_not_block_cancel() {
     use aster_zmodem::frame::{hex_header, Header, ZRINIT};
     let mut sending = Transfer::new(PathBuf::new());
     sending.input(&hex_header(Header::new(ZRINIT, [0; 4])));
     let transfers = Transfers::new(sending);
     let (writer, output) = unbounded();
-    for _ in 0..=PUMP_QUEUE { writer.send(Out::Keys(Vec::new())).unwrap(); }
     let (events, notes) = unbounded();
     let wait = Duration::from_secs(5);
     std::thread::scope(|scope| {
         let (commands, rx) = unbounded();
         scope.spawn(|| pump_transfers(rx, &transfers, &writer, |out| events.send(out.note).unwrap(), |_| false));
-        commands.send(Pump::SendFiles(vec![PathBuf::from("Cargo.toml")])).unwrap();
+        commands.send(Pump::SendFiles(vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/session.rs")])).unwrap();
         assert_eq!(notes.recv_timeout(wait).unwrap(), Some(Note::Running));
-        let deadline = Instant::now() + wait;
-        while output.len() == PUMP_QUEUE + 1 {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
+        let Out::Block(_, first) = output.recv_timeout(wait).unwrap() else { panic!() };
+        first.complete(Ok(()));
+        assert!(transfers.turn().input(&hex_header(Header::at(aster_zmodem::frame::ZRPOS, 0))).pump);
+        commands.send(Pump::Advance).unwrap();
+        let mut receipts = Vec::new();
+        for _ in 0..aster_proto::transfer_write::MAX_BLOCKS {
+            let Out::Block(_, receipt) = output.recv_timeout(wait).unwrap() else { panic!() };
+            receipts.push(receipt);
         }
-        for _ in 0..=PUMP_QUEUE { assert!(matches!(output.recv_timeout(wait).unwrap(), Out::Keys(_))); }
-        let Out::ConfirmTransfer(blocked) = output.recv_timeout(wait).unwrap() else { panic!() };
         commands.send(Pump::Cancel).unwrap();
         assert_eq!(notes.recv_timeout(wait).unwrap(), Some(Note::Ended));
-        commands.send(Pump::Disconnect).unwrap();
+        assert!(receipts.iter().all(|r| r.cancelled()));
         assert!(output.is_empty());
-        drop(blocked);
+        commands.send(Pump::Disconnect).unwrap();
     });
 }
 
@@ -595,4 +595,29 @@ fn raw_capacity_irregular() {
         peak = peak.max(bytes);
     }
     assert!(peak <= RAW_LIMIT);
+}
+
+#[test]
+fn transfer_end_follows_the_last_queued_reply() {
+    use aster_zmodem::frame::{hex_header, Header, ZFIN, ZRQINIT};
+    let mut receiving = Transfer::new(PathBuf::new());
+    let finish = hex_header(Header::at(ZFIN, 0));
+    receiving.input(&[hex_header(Header::at(ZRQINIT, 0)), finish.clone()].concat());
+    let transfers = Transfers::new(receiving);
+    let (writer, output) = unbounded();
+    let (events, notes) = unbounded();
+    std::thread::scope(|scope| {
+        let (commands, rx) = unbounded();
+        scope.spawn(|| pump_transfers(rx, &transfers, &writer, |out| {
+            if let Some(note) = out.note { events.send((note, output.len())).unwrap(); }
+        }, |_| false));
+        commands.send(Pump::Accept).unwrap();
+        assert_eq!(notes.recv_timeout(Duration::from_secs(5)).unwrap(), (Note::Ended, 2));
+        let Out::Block(_, ready) = output.try_recv().unwrap() else { panic!() };
+        let Out::Block(bytes, last) = output.try_recv().unwrap() else { panic!() };
+        assert_eq!(bytes, finish);
+        ready.complete(Ok(()));
+        last.complete(Ok(()));
+        commands.send(Pump::Disconnect).unwrap();
+    });
 }

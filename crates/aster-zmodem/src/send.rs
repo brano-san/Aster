@@ -35,6 +35,11 @@ pub enum TxEvent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State { Init, Offer, AwaitPosition, Header, Data, Eof, AwaitEof, Finish, AwaitFinish, Ended }
 
+pub struct Block {
+    pub bytes: Vec<u8>,
+    pub data_start: Option<u32>,
+}
+
 pub struct Sender {
     files: Vec<SendFile>,
     decoder: Decoder,
@@ -102,6 +107,15 @@ impl Sender {
     }
 
     pub fn poll(&mut self) -> Option<Vec<u8>> {
+        self.poll_block().map(|block| block.bytes)
+    }
+
+    pub fn poll_block(&mut self) -> Option<Block> {
+        let data_start = (self.state == State::Header).then_some(self.position);
+        self.poll_bytes().map(|bytes| Block { bytes, data_start })
+    }
+
+    fn poll_bytes(&mut self) -> Option<Vec<u8>> {
         if self.goodbye { self.goodbye = false; return Some(b"OO".to_vec()); }
         match self.state {
             State::Offer => {
