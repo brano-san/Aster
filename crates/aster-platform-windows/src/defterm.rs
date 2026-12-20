@@ -153,8 +153,10 @@ fn relay(signal: HANDLE, client: HANDLE, launch: impl FnOnce(&str) -> io::Result
 }
 
 fn launch_attachment(token: &str) -> io::Result<()> {
-    Command::new(std::env::current_exe()?).args([CLIENT_ARG, token])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(DETACHED_PROCESS.0).spawn().map(|_| ())
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args([CLIENT_ARG, token])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(DETACHED_PROCESS.0);
+    aster_platform::spawn_lock::spawn(&mut command).map(|_| ())
 }
 
 mod handoff_abi {

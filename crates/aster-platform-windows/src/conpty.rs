@@ -182,7 +182,7 @@ fn spawn_once(req: &SpawnRequest, enabled: bool) -> Result<Spawned, LaunchError>
         let (in_read, in_write) = pipe()?;
         let (out_read, out_write) = pipe()?;
         let size = console_size(req.cols, req.rows);
-        let console = LiveConsole::create(enabled, size, HANDLE(in_read.as_raw_handle()), HANDLE(out_write.as_raw_handle()), INHERIT_CURSOR | RESIZE_QUIRK).map_err(err)?;
+        let console = aster_platform::spawn_lock::exclusive(|| LiveConsole::create(enabled, size, HANDLE(in_read.as_raw_handle()), HANDLE(out_write.as_raw_handle()), INHERIT_CURSOR | RESIZE_QUIRK)).map_err(err)?;
         drop((in_read, out_write));
         let starting = Starting { input: in_write, output: out_read, console };
         let startup = crate::shells::startup(req);

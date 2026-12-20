@@ -118,3 +118,17 @@ fn oversized_http_status_never_wraps_to_success() {
     assert_eq!(status_code(Some(65536 + 200)), None);
     assert_eq!(status_code(None), None);
 }
+
+#[test]
+fn a_process_created_after_us_is_not_the_one_we_wait_for() {
+    let mut later = std::process::Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();
+    let start = std::time::Instant::now();
+    wait_exit(later.id(), Duration::from_secs(5));
+    let skipped = start.elapsed();
+    let _ = later.kill();
+    let _ = later.wait();
+    assert!(skipped < Duration::from_secs(2), "{skipped:?}");
+    let start = std::time::Instant::now();
+    wait_exit(std::process::id(), Duration::from_millis(300));
+    assert!(start.elapsed() >= Duration::from_millis(250));
+}

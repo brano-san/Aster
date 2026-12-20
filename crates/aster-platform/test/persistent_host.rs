@@ -740,3 +740,31 @@ fn fresh_replay_then_small_live_chunks_batch_once() {
     assert_eq!(buffer, (0..64).flat_map(|byte| [byte; 32]).collect::<Vec<_>>());
     assert_eq!(crate::host::read_output(&mut *spawned.reader, &mut buffer).unwrap(), 0);
 }
+
+#[test]
+fn handover_waits_for_killed_sessions_to_be_reaped() {
+    struct Dying;
+    impl Pty for Dying {
+        fn pid(&self) -> u32 { 5 }
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+        fn handover_master(&self) -> Option<std::fs::File> { Some(std::fs::File::open("Cargo.toml").unwrap()) }
+    }
+    let (reap, reaped) = channel::<()>();
+    let spawned = Spawned {
+        pty: Box::new(Dying), reader: Box::new(io::empty()), writer: Box::new(io::sink()), raw: None,
+        wait: Box::new(move || { reaped.recv_timeout(Duration::from_secs(5)).unwrap(); Some(137) }),
+    };
+    let host = Arc::new(Host::new(2));
+    let info = SessionInfo { id: 1, pid: 5, profile_id: None, title: String::new(), cwd: String::new(), cols: 80, rows: 24 };
+    let (_, entry) = host.install(info, Vec::new(), spawned).unwrap();
+    entry.state.lock().unwrap().ended = true;
+    entry.pty.kill();
+    let error = host.with_handover("test", |_, _| panic!("an unreaped shell would be left behind")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    drop(entry);
+    reap.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !host.is_empty() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+    host.with_handover("test", |bundle, files| { assert!(bundle.sessions.is_empty() && files.is_empty()); Ok(()) }).unwrap();
+}

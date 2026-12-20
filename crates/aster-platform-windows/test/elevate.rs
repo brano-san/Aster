@@ -76,3 +76,15 @@ fn hosted_pipe_names_have_an_independent_nonce() {
         Err(PlatformError::new(-1, "cancel"))
     });
 }
+
+#[test]
+fn a_host_that_exits_before_connecting_fails_the_launch_at_once() {
+    let started = std::time::Instant::now();
+    let result = hosted(&cmd("exit /b 0"), |_, _| {
+        let mut child = std::process::Command::new("cmd").args(["/c", "exit /b 0"]).spawn().map_err(fail)?;
+        child.wait().map_err(fail)?;
+        Ok(OwnedHandle::from(child))
+    });
+    assert!(result.is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+}

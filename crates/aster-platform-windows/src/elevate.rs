@@ -7,14 +7,15 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION};
 use windows::Win32::System::Pipes::{CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 const CONNECT_MS: u32 = 120_000;
+const CONNECT_SLICE_MS: u32 = 250;
 const HANDSHAKE_MS: u32 = 30_000;
 
 fn fail(error: impl std::fmt::Display) -> PlatformError { PlatformError::new(-1, error.to_string()) }
@@ -38,7 +39,7 @@ fn hosted(req: &SpawnRequest, launch: impl FnOnce(&str, &str) -> Result<OwnedHan
     if handle.is_invalid() { return Err(fail(io::Error::last_os_error())); }
     let mut pipe = PipeIo::timed(unsafe { File::from_raw_handle(handle.0) }, HANDSHAKE_MS).map_err(fail)?;
     let child = launch(&base, &secret)?;
-    pipe.accept_for(CONNECT_MS).map_err(fail)?;
+    accept_while_running(&mut pipe, &child, CONNECT_MS).map_err(fail)?;
     let mut pid = 0;
     unsafe { GetNamedPipeClientProcessId(handle, &mut pid) }.map_err(fail)?;
     if pid == 0 || pid != unsafe { GetProcessId(HANDLE(child.as_raw_handle())) } {
@@ -46,6 +47,20 @@ fn hosted(req: &SpawnRequest, launch: impl FnOnce(&str, &str) -> Result<OwnedHan
     }
     let (reader, writer, streaming) = pipe.split().map_err(fail)?;
     host::client_with_ready(reader, Box::new(writer), &secret, req, || streaming.store(true, Ordering::Release))
+}
+
+fn accept_while_running(pipe: &mut PipeIo, child: &OwnedHandle, total_ms: u32) -> io::Result<()> {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(total_ms.into());
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now()).as_millis().min(u128::from(CONNECT_SLICE_MS)) as u32;
+        match pipe.accept_for(left) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && left > 0 => {}
+            result => return result,
+        }
+        if unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 0) } == WAIT_OBJECT_0 {
+            return pipe.accept_for(0).map_err(|_| io::Error::other("the terminal host exited before connecting"));
+        }
+    }
 }
 
 struct Reply(PipeIo, Arc<AtomicBool>);

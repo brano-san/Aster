@@ -9,6 +9,8 @@ use std::sync::Arc;
 const TERM_AFTER: Duration = Duration::from_secs(1);
 const KILL_AFTER: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const WRITE_CHUNK: usize = 4096;
+const UNBLOCK_ATTEMPTS: usize = 60;
 
 fn hang_up(mut signal: impl FnMut(libc::c_int)) {
     signal(libc::SIGHUP);
@@ -83,11 +85,61 @@ fn retry_interrupted(mut call: impl FnMut() -> libc::c_int) -> bool {
     }
 }
 
+#[derive(Default)]
+struct WriteStop {
+    stopping: std::sync::atomic::AtomicBool,
+    writing: std::sync::atomic::AtomicBool,
+}
+
+impl WriteStop {
+    fn stop(&self, master: &File, mut sleep: impl FnMut(Duration)) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.stopping.store(true, SeqCst);
+        for _ in 0..UNBLOCK_ATTEMPTS {
+            if !self.writing.load(SeqCst) { return; }
+            flush_unread_input(master);
+            sleep(POLL_INTERVAL);
+        }
+    }
+}
+
+fn flush_unread_input(master: &File) {
+    let peer = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTPEER, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if peer < 0 { return; }
+    let peer = unsafe { OwnedFd::from_raw_fd(peer) };
+    unsafe { libc::tcflush(peer.as_raw_fd(), libc::TCIFLUSH); }
+}
+
+struct MasterWriter {
+    master: Arc<File>,
+    stop: Arc<WriteStop>,
+}
+
+impl std::io::Write for MasterWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.stop.writing.store(true, SeqCst);
+        let result = if self.stop.stopping.load(SeqCst) {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        } else {
+            (&*self.master).write(&bytes[..bytes.len().min(WRITE_CHUNK)])
+        };
+        self.stop.writing.store(false, SeqCst);
+        match result {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted && self.stop.stopping.load(SeqCst) => Err(std::io::ErrorKind::BrokenPipe.into()),
+            result => result,
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
 struct UnixPty {
     master: Arc<File>,
     wake: Option<File>,
     startup: Option<Arc<crate::shells::ShellStartup>>,
     child: Arc<ChildGroup>,
+    writes: Arc<WriteStop>,
 }
 
 impl Pty for UnixPty {
@@ -123,10 +175,13 @@ impl Pty for UnixPty {
     fn kill(&self) {
         hang_up(|sig| { self.child.signal(sig); });
         let child = self.child.clone();
+        let (master, writes) = (self.master.clone(), self.writes.clone());
         let reaper = std::thread::Builder::new().name("aster-pty-reaper".into()).spawn(move || {
+            writes.stop(&master, std::thread::sleep);
             escalate(|| child.signal(0), |sig| { child.signal(sig); }, std::thread::sleep);
         });
         if reaper.is_err() {
+            self.writes.stop(&self.master, |_| {});
             self.child.signal(libc::SIGKILL);
         }
     }
@@ -306,12 +361,14 @@ fn attach(master: OwnedFd,pid: libc::pid_t,startup: Option<Arc<crate::shells::Sh
     let cleanup = startup.clone();
     let master = Arc::new(File::from(master));
     let child = ChildGroup::new(pid);
+    let writes = Arc::new(WriteStop::default());
+    let writer = MasterWriter { master: master.clone(), stop: writes.clone() };
     let waiter = child.clone();
     let wait = Box::new(move || {
         let _startup = cleanup;
         waiter.wait()
     });
-    Spawned { reader: Box::new(master.clone()), writer: Box::new(master.clone()), pty: Box::new(UnixPty { master,wake,startup,child }), raw: None, wait }
+    Spawned { reader: Box::new(master.clone()), writer: Box::new(writer), pty: Box::new(UnixPty { master,wake,startup,child,writes }), raw: None, wait }
 }
 
 #[cfg(test)]

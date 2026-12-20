@@ -142,3 +142,15 @@ fn interrupted_preference_transition_keeps_aster_as_the_ownership_marker() {
     let changed_console = [Some(Raw::text("external console")), selected[1].clone()];
     assert!(!owns_choice(&changed_console, Some(&original)));
 }
+
+#[test]
+fn a_global_lock_held_closed_by_another_owner_falls_back_to_the_session_lock() {
+    let squatted = test_mutex_name("squatted");
+    let fallback = test_mutex_name("fallback").replacen(r"Global\", r"Local\", 1);
+    let closed = Security::from_sddl("D:P").unwrap();
+    let squatter = unsafe { CreateMutexW(Some(&closed.attributes()), false, &HSTRING::from(squatted.as_str())) }.unwrap();
+    let _squatter = unsafe { OwnedHandle::from_raw_handle(squatter.0) };
+    assert_eq!(RegistrationLock::named(&squatted, 20).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+    assert!(RegistrationLock::first_available(&[&squatted, &fallback], 1_000).is_ok());
+    assert_eq!(RegistrationLock::first_available(&[&squatted], 20).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+}

@@ -531,7 +531,7 @@ pub fn relaunch_if_requested<P: Platform>() {
     let Some(exe) = RELAUNCH.get() else { return };
     let mut command = std::process::Command::new(exe);
     P::prepare_relaunch(&mut command);
-    if let Err(e) = command.env(RESTARTED_FROM, std::process::id().to_string()).spawn() {
+    if let Err(e) = aster_platform::spawn_lock::spawn(command.env(RESTARTED_FROM, std::process::id().to_string())) {
         tracing::error!("cannot restart Aster {}: {e}", exe.display());
     }
 }

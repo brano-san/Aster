@@ -64,7 +64,7 @@ pub fn spawn_task(command: &mut std::process::Command) -> std::io::Result<aster_
     use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
     use windows::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
     let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0) };
-    let mut child = command.creation_flags((CREATE_NO_WINDOW | CREATE_SUSPENDED).0).spawn()?;
+    let mut child = aster_platform::spawn_lock::spawn(command.creation_flags((CREATE_NO_WINDOW | CREATE_SUSPENDED).0))?;
     let assigned = unsafe { AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle())) };
     if let Err(error) = assigned.map_err(std::io::Error::from).and_then(|_| resume_child(child.id())) {
         let _ = child.kill();

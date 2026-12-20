@@ -168,3 +168,27 @@ fn adopt_accepts_non_utf8_comm_and_reaps_once() {
     assert_eq!(unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) }, -1);
     assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
 }
+
+#[test]
+fn closing_frees_a_writer_stuck_on_input_nobody_reads() {
+    let script = "stty raw -echo; setsid sleep 30 & echo $!; exec sleep 30";
+    let req = SpawnRequest { command: "sh".into(), args: vec!["-c".into(), script.into()], ..Default::default() };
+    let mut spawned = spawn(&req).expect("spawn");
+    let mut line = Vec::new();
+    let mut byte = [0; 1];
+    while byte[0] != b'\n' {
+        spawned.reader.read_exact(&mut byte).expect("holder pid");
+        line.push(byte[0]);
+    }
+    let holder: libc::pid_t = String::from_utf8_lossy(&line).trim().parse().expect("pid");
+    let mut writer = spawned.writer;
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = done.send(writer.write_all(&vec![b'a'; 1 << 20])); });
+    let blocked = finished.recv_timeout(Duration::from_millis(500)).is_err();
+    spawned.pty.kill();
+    let released = finished.recv_timeout(Duration::from_secs(3));
+    unsafe { libc::kill(holder, libc::SIGKILL); }
+    let _ = (spawned.wait)();
+    assert!(blocked);
+    assert_eq!(released.expect("the writer returns").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+}

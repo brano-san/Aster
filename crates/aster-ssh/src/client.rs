@@ -151,6 +151,20 @@ pub fn start_with_formatters(req: Request, format_error: fn(&str) -> String, dia
 
 pub type ProxyFactory = fn(&str) -> std::io::Result<std::process::Command>;
 
+static SPAWN_LOCK: std::sync::OnceLock<fn(&mut dyn FnMut())> = std::sync::OnceLock::new();
+
+pub fn set_spawn_lock(lock: fn(&mut dyn FnMut())) { let _ = SPAWN_LOCK.set(lock); }
+
+fn spawn_locked(command: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    let mut spawned = None;
+    let mut run = || spawned = Some(command.spawn());
+    match SPAWN_LOCK.get() {
+        Some(lock) => lock(&mut run),
+        None => run(),
+    }
+    spawned.unwrap_or_else(|| Err(std::io::Error::other("the process was not started")))
+}
+
 pub fn start_with_proxy_factory(req: Request, format_error: fn(&str) -> String, diagnostic: fn(&Diagnostic) -> String, factory: ProxyFactory) -> Connection {
     start_session(req, format_error, diagnostic, Some(factory))
 }
@@ -930,13 +944,8 @@ fn proxy_stream(command: &str, factory: Option<ProxyFactory>, handler: &mut Clie
         Some(prepare) => prepare(command).map(tokio::process::Command::from).map_err(|e| format!("cannot run the proxy command: {e}"))?,
         None => default_proxy(command),
     };
-    let mut child = cmd
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("cannot run the proxy command: {e}"))?;
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    let mut child = spawn_locked(&mut cmd).map_err(|e| format!("cannot run the proxy command: {e}"))?;
     let stdin = child.stdin.take().ok_or("proxy command has no input")?;
     let stdout = child.stdout.take().ok_or("proxy command has no output")?;
     handler.proxy_process = Some(child);

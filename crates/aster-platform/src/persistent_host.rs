@@ -317,7 +317,7 @@ impl Host {
             let mut budget = crate::host_transfer::MAX_TOTAL;
             for entry in entries {
                 let mut state = entry.state.lock().unwrap();
-                if state.ended { continue; }
+                if state.ended { return Err(io::ErrorKind::WouldBlock.into()); }
                 if !state.attached.is_empty() || state.protected.as_ref().is_some_and(|filter| !filter.retired(std::time::Instant::now())) {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }

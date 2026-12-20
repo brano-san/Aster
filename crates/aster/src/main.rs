@@ -170,6 +170,10 @@ fn forward_request(request: &cli::Request, print_id: bool, query: impl FnOnce(&s
         Ok(Ok(result)) => result,
         Ok(Err(error)) if error.get_ref().is_some_and(|e| e.is::<aster_platform::instance::Rejected>()) => return Err(error),
         Ok(Err(error)) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => return Ok(false),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            tracing::warn!("instance endpoint belongs to another owner, starting without forwarding: {error}");
+            return Ok(false);
+        }
         _ => return Err(std::io::Error::other("Launch result unknown. Check the existing window before retrying.")),
     };
     if print_id && !result.is_empty() { print(&result); }
@@ -197,6 +201,7 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
     let system_language = P::ui_language();
     aster_core::i18n::set_language(aster_core::i18n::resolve("auto", &system_language));
     update::on_start::<P>();
+    aster_ssh::client::set_spawn_lock(|spawn| aster_platform::spawn_lock::shared(spawn));
     let windows = P::Windows::new()?;
     let waker = windows.waker();
     let alone = (std::env::var_os("ASTER_CAPTURE").is_some() && std::env::var_os("ASTER_INSTANCE").is_none()) || safe_mode();

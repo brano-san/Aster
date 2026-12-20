@@ -155,7 +155,7 @@ impl Platform for Windows {
     fn spawn_extension(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
         use std::os::windows::process::CommandExt;
         use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-        command.creation_flags(CREATE_NO_WINDOW.0).spawn()
+        aster_platform::spawn_lock::spawn(command.creation_flags(CREATE_NO_WINDOW.0))
     }
 
     fn reveal_file(path: &std::path::Path) {
@@ -279,7 +279,7 @@ impl Platform for Windows {
     }
 
     fn start_user_install() -> std::io::Result<()> {
-        std::process::Command::new(std::env::current_exe()?).arg("--install").spawn().map(|_| ())
+        aster_platform::spawn_lock::spawn(std::process::Command::new(std::env::current_exe()?).arg("--install")).map(|_| ())
     }
 
     fn update_install_registration(path: &std::path::Path, version: &str) -> std::io::Result<()> {

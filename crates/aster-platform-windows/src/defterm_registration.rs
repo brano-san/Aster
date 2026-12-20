@@ -32,7 +32,7 @@ const LOCK_TIMEOUT_MS: u32 = 5_000;
 
 fn open_mutex(name: &str) -> io::Result<OwnedHandle> {
     let security = Security::current_user()?;
-    let mutex = unsafe { CreateMutexW(Some(&security.attributes()), false, &HSTRING::from(name)) }.map_err(io::Error::other)?;
+    let mutex = unsafe { CreateMutexW(Some(&security.attributes()), false, &HSTRING::from(name)) }.map_err(io::Error::from)?;
     Ok(unsafe { OwnedHandle::from_raw_handle(mutex.0) })
 }
 
@@ -41,7 +41,18 @@ struct RegistrationLock(OwnedHandle, PhantomData<*mut ()>);
 impl RegistrationLock {
     fn acquire() -> io::Result<Self> {
         let user = sid(unsafe { GetCurrentProcess() })?;
-        Self::named(&format!(r"Global\Aster.DefaultTerminal-{user}"), LOCK_TIMEOUT_MS)
+        Self::first_available(&[&format!(r"Global\Aster.DefaultTerminal-{user}"), &format!(r"Local\Aster.DefaultTerminal-{user}")], LOCK_TIMEOUT_MS)
+    }
+
+    fn first_available(names: &[&str], timeout_ms: u32) -> io::Result<Self> {
+        let mut denied = io::Error::from(io::ErrorKind::NotFound);
+        for name in names {
+            match Self::named(name, timeout_ms) {
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => denied = error,
+                result => return result,
+            }
+        }
+        Err(denied)
     }
 
     fn named(name: &str, timeout_ms: u32) -> io::Result<Self> {

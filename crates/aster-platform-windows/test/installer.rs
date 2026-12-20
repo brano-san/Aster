@@ -60,17 +60,25 @@ fn deferred_removal_preserves_other_files_in_a_custom_directory() {
     let settings = dir.join("Roaming").join("Aster");
     fs::create_dir_all(&install).unwrap();
     fs::create_dir_all(&settings).unwrap();
-    fs::write(install.join("aster.exe"), "installed").unwrap();
+    let retired = install.join("aster-uninstall-0123");
+    for name in ["aster.exe", "conpty.dll", "OpenConsole.exe"] { fs::write(retired_name(&retired, name), "installed").unwrap(); }
     fs::write(install.join("notes.txt"), "user data").unwrap();
+    fs::write(install.join("aster-uninstall-0124-aster.exe"), "another removal").unwrap();
     fs::write(settings.join("config.toml"), "settings").unwrap();
+    let console = std::os::windows::fs::OpenOptionsExt::share_mode(fs::OpenOptions::new().read(true), 0x1).open(retired_name(&retired, "OpenConsole.exe")).unwrap();
+    let held = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(1500)); drop(console); });
 
-    assert!(delete_after_exit(&install.join("aster.exe")).unwrap().wait().unwrap().success());
-    assert!(!install.join("aster.exe").exists());
+    assert!(delete_after_exit(&retired).unwrap().wait().unwrap().success());
+    held.join().unwrap();
+    assert_eq!(fs::read_dir(&install).unwrap().count(), 2);
     assert!(install.join("notes.txt").exists());
+    assert!(install.join("aster-uninstall-0124-aster.exe").exists());
     assert!(settings.join("config.toml").exists());
 
     fs::remove_file(install.join("notes.txt")).unwrap();
-    assert!(delete_after_exit(&install.join("aster.exe")).unwrap().wait().unwrap().success());
+    fs::remove_file(install.join("aster-uninstall-0124-aster.exe")).unwrap();
+    fs::write(retired_name(&retired, "aster.exe"), "installed").unwrap();
+    assert!(delete_after_exit(&retired).unwrap().wait().unwrap().success());
     assert!(!install.exists());
     fs::remove_file(settings.join("config.toml")).unwrap();
     fs::remove_dir(settings).unwrap();

@@ -203,12 +203,18 @@ pub(crate) fn http_request(method: &str, url: &str, headers: &[(String, String)]
     Ok((status, received, data))
 }
 
+fn created(process: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+    let (mut creation, mut exit, mut kernel, mut user) = Default::default();
+    unsafe { windows::Win32::System::Threading::GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) }.ok()?;
+    Some(u64::from(creation.dwHighDateTime) << 32 | u64::from(creation.dwLowDateTime))
+}
+
 pub(crate) fn wait_exit(pid: u32, limit: Duration) {
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return };
-    unsafe {
-        let process = windows_core::Owned::new(process);
-        WaitForSingleObject(*process, limit.as_millis().min(u32::MAX as u128) as u32);
-    }
+    use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { return };
+    let process = unsafe { windows_core::Owned::new(process) };
+    if created(*process).zip(created(unsafe { GetCurrentProcess() })).is_some_and(|(theirs, ours)| theirs > ours) { return; }
+    unsafe { WaitForSingleObject(*process, limit.as_millis().min(u32::MAX as u128) as u32); }
 }
 
 pub(crate) fn command_line(args: &[String]) -> String {

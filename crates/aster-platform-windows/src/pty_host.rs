@@ -50,7 +50,11 @@ pub(super) struct Security(Owned<HLOCAL>);
 
 impl Security {
     pub(super) fn current_user() -> io::Result<Self> {
-        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{})", sid(unsafe { GetCurrentProcess() })?));
+        Self::from_sddl(&format!("D:P(A;;GA;;;{})", sid(unsafe { GetCurrentProcess() })?))
+    }
+
+    pub(super) fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let sddl = HSTRING::from(sddl);
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut descriptor, None) }?;
         Ok(Self(unsafe { Owned::new(HLOCAL(descriptor.0)) }))
@@ -265,8 +269,8 @@ pub fn start(endpoint: &str) -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command.args(["--pty-host", endpoint]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let flags = DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0;
-    match command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB.0).spawn() {
-        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) => command.creation_flags(flags).spawn().map(|_| ()),
+    match aster_platform::spawn_lock::spawn(command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB.0)) {
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) => aster_platform::spawn_lock::spawn(command.creation_flags(flags)).map(|_| ()),
         result => result.map(|_| ()),
     }
 }

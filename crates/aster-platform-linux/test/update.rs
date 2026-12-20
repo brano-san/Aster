@@ -79,3 +79,17 @@ fn header_read_failure_is_not_an_empty_response() {
     }
     assert_eq!(read_lengths(Broken, &AtomicU64::default()).unwrap_err().kind(), ErrorKind::BrokenPipe);
 }
+
+#[test]
+fn a_process_started_after_us_is_not_the_one_we_wait_for() {
+    let mut later = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let start = Instant::now();
+    wait_exit(later.id(), Duration::from_secs(5));
+    let skipped = start.elapsed();
+    let _ = later.kill();
+    let _ = later.wait();
+    assert!(skipped < Duration::from_secs(2), "{skipped:?}");
+    let start = Instant::now();
+    wait_exit(std::process::id(), Duration::from_millis(300));
+    assert!(start.elapsed() >= Duration::from_millis(250));
+}

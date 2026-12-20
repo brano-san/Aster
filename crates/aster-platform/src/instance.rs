@@ -84,6 +84,7 @@ impl Server {
 }
 
 const LIMIT: usize = 1 << 20;
+const CLOSING: u8 = 2;
 
 #[derive(Default)]
 pub struct Workers(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -162,13 +163,14 @@ pub fn read_reply(reader: &mut impl Read) -> io::Result<String> {
     let mut header = [0; 9];
     reader.read_exact(&mut header)?;
     let length = u64::from_le_bytes(header[1..].try_into().unwrap());
-    if length > 64 << 20 || header[0] > 1 { return Err(ErrorKind::InvalidData.into()); }
+    if length > 64 << 20 || header[0] > CLOSING { return Err(ErrorKind::InvalidData.into()); }
     let mut text = String::new();
     reader.take(length).read_to_string(&mut text)?;
     if text.len() as u64 != length { return Err(io::Error::from(ErrorKind::UnexpectedEof)); }
     match header[0] {
         0 => Ok(text),
         1 => Err(io::Error::other(Rejected(text))),
+        CLOSING => Err(io::Error::new(ErrorKind::ConnectionRefused, "the running instance is closing")),
         _ => Err(io::Error::new(ErrorKind::InvalidData, "invalid instance reply")),
     }
 }
@@ -204,7 +206,7 @@ fn receive_until(mut stream: impl Read + Write, commands: &LaunchSink, queries: 
     let (reply, result) = mpsc::channel();
     if reserved && !(queries.is_launch)(&request) { return Ok(()); }
     if Instant::now() >= until { return Err(ErrorKind::TimedOut.into()); }
-    queries.sender.send(Query { request, reply }).map_err(io::Error::other)?;
+    if queries.sender.send(Query { request, reply }).is_err() { return write_closing(&mut stream); }
     wake();
     let result = result.recv_timeout(until.saturating_duration_since(Instant::now()).min(Duration::from_secs(30))).map_err(io::Error::other)?;
     let status = result.is_err() as u8;
@@ -212,6 +214,12 @@ fn receive_until(mut stream: impl Read + Write, commands: &LaunchSink, queries: 
     stream.write_all(&[status])?;
     stream.write_all(&(text.len() as u64).to_le_bytes())?;
     stream.write_all(text.as_bytes())?;
+    stream.flush()
+}
+
+fn write_closing(stream: &mut impl Write) -> io::Result<()> {
+    stream.write_all(&[CLOSING])?;
+    stream.write_all(&0u64.to_le_bytes())?;
     stream.flush()
 }
 

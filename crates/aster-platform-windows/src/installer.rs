@@ -223,13 +223,16 @@ fn system_dir() -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(&buffer[..len])))
 }
 
-fn delete_after_exit(exe: &Path) -> io::Result<Child> {
+fn delete_after_exit(retired: &Path) -> io::Result<Child> {
     let system = system_dir()?;
     let mut command = Command::new(system.join("cmd.exe"));
-    let dir = exe.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let script = r#"for /l %i in (1,1,20) do @(del /f /q "%ASTER_DELETE_EXE%" 2>nul & if not exist "%ASTER_DELETE_EXE%" (rmdir "%ASTER_DELETE_INSTALL%" 2>nul & exit /b 0) & ping -n 3 127.0.0.1 >nul) & exit /b 1"#;
+    let dir = retired.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut pattern = retired.as_os_str().to_owned();
+    pattern.push("*");
+    let script = r#"(for /l %i in (1,1,20) do @(del /f /q "%ASTER_DELETE_EXE%" >nul 2>nul & if exist "%ASTER_DELETE_EXE%" (ping -n 3 127.0.0.1 >nul) else (rmdir "%ASTER_DELETE_INSTALL%" 2>nul & exit /b 0))) & exit /b 1"#;
     command.current_dir(&system).creation_flags(CREATE_NO_WINDOW.0)
-        .env("ASTER_DELETE_EXE", exe).env("ASTER_DELETE_INSTALL", dir).args(["/d", "/v:off", "/c"]).raw_arg(script).spawn()
+        .env("ASTER_DELETE_EXE", pattern).env("ASTER_DELETE_INSTALL", dir).args(["/d", "/v:off", "/c"]).raw_arg(script);
+    aster_platform::spawn_lock::spawn(&mut command)
 }
 
 fn uninstall(paths: &InstallPaths, source: &Path, delete_settings: bool, close_sessions: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
@@ -266,18 +269,28 @@ fn uninstall(paths: &InstallPaths, source: &Path, delete_settings: bool, close_s
             Err(error) => return Err(error),
         }
     }
-    let retired = paths.dir.join(format!("aster-uninstall-{:032x}.exe", payload::nonce()?));
+    let retired = paths.dir.join(format!("aster-uninstall-{:032x}", payload::nonce()?));
     let retire = |from: &Path, to: &Path| unsafe {
         MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), Default::default()).map_err(io::Error::other)
     };
-    retire(&paths.exe, &retired)?;
+    let retired_exe = retired_name(&retired, "aster.exe");
+    retire(&paths.exe, &retired_exe)?;
+    let consoles: Vec<_> = CONSOLE_FILES.iter().map(|name| (paths.dir.join(name), retired_name(&retired, name)))
+        .filter(|(from, to)| from.is_file() && retire(from, to).is_ok()).collect();
     if let Err(error) = delete_after_exit(&retired) {
-        retire(&retired, &paths.exe)?;
+        for (from, to) in &consoles { let _ = retire(to, from); }
+        retire(&retired_exe, &paths.exe)?;
         return Err(error);
     }
-    for name in CONSOLE_FILES { let _ = fs::remove_file(paths.dir.join(name)); }
     shell_registry::delete(UNINSTALL_KEY)?;
     Ok(())
+}
+
+fn retired_name(retired: &Path, name: &str) -> PathBuf {
+    let mut path = retired.as_os_str().to_owned();
+    path.push("-");
+    path.push(name);
+    PathBuf::from(path)
 }
 
 pub fn run(action: Action, executable: &Path, version: &str, close_sessions: impl Fn() -> io::Result<()> + Send + Sync + 'static, update_lock: UpdateLock) -> i32 {

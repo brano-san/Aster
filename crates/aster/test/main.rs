@@ -47,6 +47,8 @@ fn launch_queries_require_a_reply_and_print_requested_ids() {
     let request = cli::Request { cwd: Some("work".into()), command: cli::Command::Profile { name: "Build".into() } };
     assert!(forward_request(&request, false, |_| Ok(String::new()), say).unwrap());
     assert!(!forward_request(&request, true, |_| Err(std::io::ErrorKind::NotFound.into()), say).unwrap());
+    assert!(!forward_request(&request, true, |_| Err(std::io::ErrorKind::PermissionDenied.into()), say).unwrap());
+    assert!(forward_request(&request, true, |_| Err(std::io::ErrorKind::BrokenPipe.into()), say).is_err());
     let mut printed = String::new();
     assert!(forward_request(&request, true, |text| {
         assert!(matches!(serde_json::from_str(text), Ok(cli::Query::Forward { print_id: true, .. })));
@@ -96,6 +98,25 @@ fn instance_accepts_then_dies_without_answering() {
         instance::read_reply(&mut client)
     }, say);
     assert!(forwarded.is_err());
+}
+
+#[test]
+fn an_instance_that_is_closing_lets_the_launch_start_its_own_window() {
+    use aster_platform::instance;
+    use std::{net::{TcpListener, TcpStream}, sync::{Arc, mpsc}};
+    let address = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(address.local_addr().unwrap()).unwrap();
+    let (server, _) = address.accept().unwrap();
+    let (commands, _incoming) = instance::launch_channel();
+    let (queries, pending) = mpsc::channel();
+    drop(pending);
+    instance::Server::default().serve(server, commands, Some(instance::QuerySink { sender: queries, is_launch: cli::pending_launch }), Arc::new(|| {}), |_, _| Ok(()));
+    let request = cli::Request { cwd: None, command: cli::Command::Window };
+    let forwarded = forward_request(&request, false, move |message| {
+        instance::write_request(&mut client, message)?;
+        instance::read_reply(&mut client)
+    }, say);
+    assert!(!forwarded.unwrap());
 }
 
 #[test]

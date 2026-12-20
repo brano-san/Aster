@@ -152,11 +152,22 @@ fn read_response(reader: impl Read) -> Result<aster_platform::http::Response, Pl
     Ok((code, fields, bytes.split_off(end + 4)))
 }
 
+fn stat_fields(pid: u32) -> Option<Vec<Vec<u8>>> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.iter().rposition(|&byte| byte == b')')?;
+    Some(stat[close + 1..].split(|byte| byte.is_ascii_whitespace()).filter(|field| !field.is_empty()).map(<[u8]>::to_vec).collect())
+}
+
 fn alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z')))
+    stat_fields(pid).is_some_and(|fields| fields.first().is_some_and(|state| state.as_slice() != b"Z"))
+}
+
+fn start_time(pid: u32) -> Option<u64> {
+    std::str::from_utf8(stat_fields(pid)?.get(19)?).ok()?.parse().ok()
 }
 
 pub(crate) fn wait_exit(pid: u32, limit: Duration) {
+    if start_time(pid).zip(start_time(std::process::id())).is_some_and(|(theirs, ours)| theirs > ours) { return; }
     let end = Instant::now() + limit;
     while alive(pid) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));

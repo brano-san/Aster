@@ -239,7 +239,7 @@ impl Wizard {
             }
             Page::Complete => {
                 if self.installing && checked(window, EXTRA_OPTION) {
-                    if let Err(error) = Command::new(&self.paths.exe).current_dir(&self.paths.dir).spawn() {
+                    if let Err(error) = aster_platform::spawn_lock::spawn(Command::new(&self.paths.exe).current_dir(&self.paths.dir)) {
                         text(window, DESCRIPTION, error.to_string());
                         check(window, EXTRA_OPTION, false);
                         return;

@@ -145,3 +145,17 @@ fn legacy_launch_is_received_once_without_an_acknowledgement() {
     assert_eq!(inbox.messages.try_iter().collect::<Vec<_>>(), ["legacy 🌿"]);
     assert_eq!(wakes.get(), 1);
 }
+
+#[test]
+fn a_closing_instance_tells_the_client_to_start_its_own() {
+    let mut stream = Cursor::new(Vec::new());
+    write_request(&mut stream, "launch").unwrap();
+    let request_end = stream.position();
+    stream.set_position(0);
+    let (commands, _) = launch_channel();
+    let (queries, incoming) = mpsc::channel::<Query>();
+    drop(incoming);
+    receive_until(&mut stream, &commands, Some(&QuerySink { sender: queries, is_launch: |_| true }), false, &|| {}, Instant::now() + Duration::from_secs(60)).unwrap();
+    stream.set_position(request_end);
+    assert_eq!(read_reply(&mut stream).unwrap_err().kind(), ErrorKind::ConnectionRefused);
+}

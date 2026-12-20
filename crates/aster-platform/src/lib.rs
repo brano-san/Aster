@@ -12,6 +12,7 @@ pub mod http;
 pub mod instance;
 pub use aster_core::font_faces::FontFace;
 pub mod shell_hooks;
+pub mod spawn_lock;
 pub const BASH_MARKS: &str = include_str!("bash_marks.sh");
 pub const BASH_LOGIN_BRIDGE: &str = "source \"$ASTER_BASH_RC\"; __aster_prepare_prompt";
 pub const ZSH_MARKS: &str = include_str!("zsh_marks.sh");
