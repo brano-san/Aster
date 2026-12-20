@@ -9,10 +9,10 @@ fn wakes_at_frame_intervals_and_only_yields_for_a_stale_frame() {
     pacer.woke(start);
     assert_eq!(pacer.delay(start + ms(3)), ms(5));
     assert_eq!(pacer.delay(start + ms(8)), Duration::ZERO);
-    assert!(!Pacer::should_yield(start + ms(99), start, false));
-    assert!(Pacer::should_yield(start + ms(100), start, false));
-    assert!(!Pacer::should_yield(start + ms(101), start + ms(100), false));
-    assert!(!Pacer::should_yield(start + ms(5000), start, true));
+    assert!(!Pacer::should_yield(false, || ms(99)));
+    assert!(Pacer::should_yield(false, || ms(100)));
+    assert!(!Pacer::should_yield(false, || ms(1)));
+    assert!(!Pacer::should_yield(true, || panic!("hidden window read the clock")));
 }
 
 #[test]
@@ -268,7 +268,7 @@ fn pump_context() -> Ctx {
         pane: 1, window: 1, id: 1, terminal: Arc::new(aster_vt::FairMutex::new(vt)), writer: unbounded().0,
         notes: unbounded().0, prompts: Prompts::new(), raw_output: RawOutput::default(),
         log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})),
-        flow: Arc::new(Mutex::new(OutputFlow::new(|| {}))),
+        flow: Arc::new(Mutex::new(Arc::new(OutputFlow::new(|| {})))),
     }
 }
 
@@ -343,6 +343,24 @@ fn unavailable_wake_thread_signals_directly() {
 }
 
 #[test]
+fn output_wake_releases_route_and_reloads_it_for_next_slice() {
+    let ctx = pump_context();
+    let route = Arc::downgrade(&ctx.flow);
+    let (tx, rx) = unbounded();
+    let mut next = OutputFlow::new(|| {});
+    let second = tx.clone();
+    next.wake = Arc::new(move || second.send(2).unwrap());
+    let mut first = OutputFlow::new(|| {});
+    first.wake = Arc::new(move || {
+        tx.send(1).unwrap();
+        *route.upgrade().unwrap().try_lock().unwrap() = next.clone().into();
+    });
+    *ctx.flow.lock().unwrap() = first.into();
+    ctx.deliver_slice(&vec![b'x'; FEED_SLICE + 1], true, true);
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2]);
+}
+
+#[test]
 fn moved_output_uses_new_window_and_exit_stays_global() {
     #[derive(Clone)]
     struct Sink(Sender<Option<WindowId>>);
@@ -354,10 +372,10 @@ fn moved_output_uses_new_window_and_exit_stays_global() {
     let ctx = pump_context();
     let original = OutputFlow::for_window(7, Sink(tx.clone()));
     let exit = original.exit.clone();
-    *ctx.flow.lock().unwrap() = original;
+    *ctx.flow.lock().unwrap() = Arc::new(original);
     ctx.deliver_slice(b"a", false, true);
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(7));
-    *ctx.flow.lock().unwrap() = OutputFlow::for_window(8, Sink(tx));
+    *ctx.flow.lock().unwrap() = Arc::new(OutputFlow::for_window(8, Sink(tx)));
     ctx.deliver_slice(b"b", false, true);
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(8));
     exit();
@@ -413,7 +431,7 @@ fn export_completion_survives_moving_the_pane_and_closing_its_window() {
     let (release, gate) = bounded(1);
     let (entered, saving) = bounded(1);
     let wait = Duration::from_secs(5);
-    *ctx.flow.lock().unwrap() = OutputFlow::for_window(7, Sink(tx.clone()));
+    *ctx.flow.lock().unwrap() = Arc::new(OutputFlow::for_window(7, Sink(tx.clone())));
     let completion = ctx.flow.lock().unwrap().completion();
     save_output(1, || None, ctx.terminal.clone(), completion, move || {
         entered.send(()).unwrap();
@@ -421,7 +439,7 @@ fn export_completion_survives_moving_the_pane_and_closing_its_window() {
         Err(io::Error::other("export failed"))
     });
     saving.recv_timeout(wait).unwrap();
-    *ctx.flow.lock().unwrap() = OutputFlow::for_window(8, Sink(tx));
+    *ctx.flow.lock().unwrap() = Arc::new(OutputFlow::for_window(8, Sink(tx)));
     ctx.flow.lock().unwrap().frame_drawn();
     release.send(()).unwrap();
     assert_eq!(rx.recv_timeout(wait).unwrap(), None);
@@ -555,7 +573,7 @@ fn blocked_diagnostic_exports_share_pane_and_global_limits() {
 fn exit_between_output_slices_stops_the_rest_of_the_batch() {
     let ctx = pump_context();
     let stop = ctx.stopped.clone();
-    ctx.flow.lock().unwrap().wake = Arc::new(move || stop.cancel());
+    Arc::get_mut(&mut ctx.flow.lock().unwrap()).unwrap().wake = Arc::new(move || stop.cancel());
     ctx.deliver_slice(&vec![b'x'; FEED_SLICE * 3], true, true);
     assert!(ctx.stopped.stopped());
     assert_eq!(ctx.raw_output.snapshot().len(), FEED_SLICE);

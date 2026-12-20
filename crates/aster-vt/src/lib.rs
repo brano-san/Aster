@@ -55,7 +55,7 @@ pub use search::{SearchOverview, SearchStatus, VisibleMatch};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::selection::Selection;
+use alacritty_terminal::selection::{Selection, SelectionRange};
 use alacritty_terminal::term::cell::LineLength;
 use alacritty_terminal::term::{Config, Osc52, Term};
 use alacritty_terminal::vte::ansi::{CursorStyle, Processor, StdSyncHandler};
@@ -233,6 +233,23 @@ pub struct Cursor {
     pub shape: CursorShape,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wide: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct FrameSelection {
+    range: Option<SelectionRange>,
+    offset: usize,
+    cols: usize,
+}
+
+impl FrameSelection {
+    pub fn columns(&self, line: usize) -> Option<(usize, usize)> {
+        let selection = self.range?;
+        let row = line as i32 - self.offset as i32;
+        if !(selection.start.line.0..=selection.end.line.0).contains(&row) { return None; }
+        Some((if selection.is_block || row == selection.start.line.0 { selection.start.column.0 } else { 0 },
+            if selection.is_block || row == selection.end.line.0 { selection.end.column.0 } else { self.cols - 1 }))
+    }
 }
 
 impl Terminal {
@@ -908,13 +925,18 @@ impl Terminal {
     }
 
     pub fn cursor(&self) -> Cursor {
+        self.frame_cursor_selection().0
+    }
+
+    pub fn frame_cursor_selection(&self) -> (Cursor, FrameSelection) {
         let content = self.term.renderable_content();
         let p = content.cursor.point;
         let line = p.line.0 + content.display_offset as i32;
         let visible = (0..self.size.rows as i32).contains(&line);
         let shape = if visible { content.cursor.shape } else { CursorShape::Hidden };
         let wide = self.term.grid()[p].flags.contains(Flags::WIDE_CHAR);
-        Cursor { line: line.max(0) as usize, col: p.column.0, shape, wide }
+        let cursor = Cursor { line: line.max(0) as usize, col: p.column.0, shape, wide };
+        (cursor, FrameSelection { range: content.selection, offset: content.display_offset, cols: self.size.cols })
     }
 
     pub fn row_generations(&mut self) -> &[u64] {
@@ -931,20 +953,20 @@ impl Terminal {
     }
 
     pub fn selected_columns(&self, line: usize) -> Option<(usize,usize)> {
-        let selection = self.term.selection.as_ref()?.to_range(&self.term)?;
-        let row = line as i32 - self.display_offset() as i32;
-        if !(selection.start.line.0..=selection.end.line.0).contains(&row) { return None; }
-        Some((if selection.is_block || row == selection.start.line.0 { selection.start.column.0 } else { 0 },
-            if selection.is_block || row == selection.end.line.0 { selection.end.column.0 } else { self.size.cols-1 }))
+        let range = self.term.selection.as_ref()?.to_range(&self.term);
+        FrameSelection { range, offset: self.display_offset(), cols: self.size.cols }.columns(line)
     }
 
-    pub fn visible_row(&self, line: usize, mut f: impl FnMut(VisibleCell<'_>)) {
+    pub fn visible_row(&self, line: usize, f: impl FnMut(VisibleCell<'_>)) {
+        self.visible_row_with_selection(line, self.selected_columns(line), f);
+    }
+
+    pub fn visible_row_with_selection(&self, line: usize, columns: Option<(usize, usize)>, mut f: impl FnMut(VisibleCell<'_>)) {
         let row = Line(line as i32 - self.display_offset() as i32);
-        let selection = self.term.selection.as_ref().and_then(|s| s.to_range(&self.term));
         let cells = &self.term.grid()[row];
         for col in 0..self.size.cols {
             let column = Column(col);
-            let selected = selection.is_some_and(|s| s.contains(Point::new(row,column)));
+            let selected = columns.is_some_and(|(start, end)| start <= col && col <= end);
             f(VisibleCell { line,col,cell: &cells[column],selected });
         }
     }

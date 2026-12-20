@@ -160,8 +160,12 @@ impl Atlas {
         best.max(Self::scaled(w,h,self.size,band-keep))
     }
 
+    pub(crate) fn can_fit(&self, w: u32, h: u32) -> bool {
+        self.size.checked_sub(PAD).is_some_and(|max| w <= max && h <= max)
+    }
+
     pub(crate) fn evict(&mut self, w: u32, h: u32) -> Option<Slot> {
-        if w.checked_add(PAD)? > self.size || h.checked_add(PAD)? > self.size {
+        if !self.can_fit(w, h) {
             return None;
         }
         let mut best = None;

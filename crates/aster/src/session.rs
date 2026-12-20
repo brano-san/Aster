@@ -376,8 +376,8 @@ impl Pacer {
         self.next = Some(now + Duration::from_millis(8));
     }
 
-    fn should_yield(now: Instant, drawn: Instant, cannot_draw: bool) -> bool {
-        !cannot_draw && now.saturating_duration_since(drawn) >= Duration::from_millis(100)
+    fn should_yield(cannot_draw: bool, elapsed: impl FnOnce() -> Duration) -> bool {
+        !cannot_draw && elapsed() >= Duration::from_millis(100)
     }
 }
 
@@ -496,9 +496,15 @@ struct Ctx {
     writer: Sender<Out>,
     notes: Sender<SessionNote>,
     prompts: Arc<Prompts>,
-    flow: Arc<Mutex<OutputFlow>>,
+    flow: Arc<Mutex<Arc<OutputFlow>>>,
     raw_output: RawOutput,
     log: crate::session_log::Log,
+}
+
+fn wake_output(route: &Mutex<Arc<OutputFlow>>) -> Arc<OutputFlow> {
+    let flow = route.lock().unwrap().clone();
+    (flow.wake)();
+    flow
 }
 
 impl Ctx {
@@ -515,18 +521,17 @@ impl Ctx {
             if let Some(timer) = timer {
                 let flow = Arc::downgrade(&self.flow);
                 timer.schedule(move || {
-                    if let Some(flow) = flow.upgrade() { (flow.lock().unwrap().wake)(); }
+                    if let Some(flow) = flow.upgrade() { wake_output(&flow); }
                 });
             }
             if reader { self.prompts.output(); }
-            let flow = self.flow.lock().unwrap().clone();
-            (flow.wake)();
+            let flow = wake_output(&self.flow);
             drop(publishing);
-            if reader {
+            if reader && Pacer::should_yield(flow.cannot_draw.load(Ordering::Relaxed), || {
                 let drawn = *flow.drawn.lock().unwrap();
-                if Pacer::should_yield(Instant::now(), drawn, flow.cannot_draw.load(Ordering::Relaxed)) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                drawn.elapsed()
+            }) {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -544,7 +549,7 @@ impl Ctx {
         }
         if let Some(note) = out.note {
             let _ = self.notes.send((self.window, self.pane, self.id, SessionEvent::Transfer(note)));
-            (self.flow.lock().unwrap().wake)();
+            wake_output(&self.flow);
         }
         out.clear();
     }
@@ -749,7 +754,7 @@ pub struct Start {
 }
 
 impl Session {
-    pub fn move_output(&self, flow: OutputFlow) { *self.ctx.flow.lock().unwrap() = flow; }
+    pub fn move_output(&self, flow: OutputFlow) { *self.ctx.flow.lock().unwrap() = Arc::new(flow); }
 
     pub fn try_start(start: Start, spawned: Spawned, terminal: Shared) -> Result<Self, (io::Error, Box<Spawned>)> {
         let pane = start.pane;
@@ -780,7 +785,7 @@ impl Session {
         let prompts = Prompts::new();
         let pty: Arc<dyn Pty> = pty.into();
         let stopped = crate::pty_read::Stop::new(&pty);
-        let ctx = Ctx { stopped: stopped.clone(), prompts: prompts.clone(), window, pane, id, terminal, writer: tx.clone(), notes, flow: Arc::new(Mutex::new(flow)), raw_output, log };
+        let ctx = Ctx { stopped: stopped.clone(), prompts: prompts.clone(), window, pane, id, terminal, writer: tx.clone(), notes, flow: Arc::new(Mutex::new(Arc::new(flow))), raw_output, log };
         let pump_tx = start_pump(transfer, ctx.clone());
         let advance = pump_tx.clone();
         let reading = ctx.clone();
@@ -844,7 +849,7 @@ impl Session {
             {
                 let _publishing = closing.publishing.lock().unwrap();
                 if !closing.stopped() && reading.terminal.lock().finish_sync() {
-                    (reading.flow.lock().unwrap().wake)();
+                    wake_output(&reading.flow);
                 }
             }
             reading.prompts.close();
@@ -864,7 +869,7 @@ impl Session {
             accepting.store(false, Ordering::Release);
             if let Err(error) = result {
                 let _ = report.send((window, pane, id, SessionEvent::InputFailed(error.kind())));
-                (wake_writer.lock().unwrap().wake)();
+                wake_output(&wake_writer);
             }
         });
         wait_worker.run(move || {

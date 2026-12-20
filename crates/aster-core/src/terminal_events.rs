@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 const MAX_EVENTS: usize = 4096;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const BATCH: usize = 256;
+const GROUP: usize = 32;
 
 type Message = (PaneId, u64, VtEvent);
 pub(crate) type Route = Arc<RwLock<(Weak<Mutex<Queue>>, Wake)>>;
@@ -14,6 +15,7 @@ pub(crate) type Route = Arc<RwLock<(Weak<Mutex<Queue>>, Wake)>>;
 #[derive(Default)]
 pub(crate) struct Queue {
     messages: VecDeque<Message>,
+    spare: Vec<Message>,
     bytes: usize,
     skipped: bool,
 }
@@ -83,6 +85,17 @@ impl Queue {
         Some(message)
     }
 
+    fn take_group(&mut self, group: &mut Vec<Message>, remaining: usize) {
+        if group.capacity() == 0 { *group = std::mem::take(&mut self.spare); }
+        while group.len() < remaining.min(GROUP) {
+            let Some((_, _, event)) = self.messages.front() else { break };
+            let simple = matches!(event, VtEvent::Write(_) | VtEvent::Title(_) | VtEvent::ResetTitle);
+            if !simple && !group.is_empty() { break; }
+            group.push(self.pop().unwrap());
+            if !simple { break; }
+        }
+    }
+
     fn extract(&mut self, pane: PaneId) -> Vec<Message> {
         let mut selected = Vec::new();
         for _ in 0..self.messages.len() {
@@ -113,13 +126,20 @@ impl App {
     }
 
     pub(crate) fn drain_terminal_events(&mut self) {
-        for _ in 0..BATCH {
-            let Some((id, generation, event)) = self.events.lock().unwrap().pop() else { break };
-            self.apply_terminal_event(id, generation, event);
-        }
-        let (skipped, more) = {
+        let mut remaining = BATCH;
+        let mut group = Vec::new();
+        let (skipped, more) = loop {
             let mut queue = self.events.lock().unwrap();
-            (std::mem::take(&mut queue.skipped), !queue.messages.is_empty())
+            if remaining == 0 || queue.messages.is_empty() {
+                if group.capacity() != 0 { queue.spare = group; }
+                break (std::mem::take(&mut queue.skipped), !queue.messages.is_empty());
+            }
+            queue.take_group(&mut group, remaining);
+            drop(queue);
+            remaining -= group.len();
+            for (id, generation, event) in group.drain(..) {
+                self.apply_terminal_event(id, generation, event);
+            }
         };
         if skipped { self.toast(crate::i18n::t("Some terminal events were skipped").into(), crate::app::TOAST); }
         if more { (self.wake)(); }

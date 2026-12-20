@@ -104,6 +104,33 @@ pub struct Uploads {
 }
 
 impl Uploads {
+    fn clear_area(&mut self, area: Option<Slot>) {
+        let Some(area) = area else { return };
+        self.rects.push((area, self.data.len()));
+        self.data.resize(self.data.len() + area.w as usize * area.h as usize * 4, 0);
+    }
+
+    fn push_rgba(&mut self, slot: Slot, clear: Option<Slot>, rgba: &[u8]) {
+        let Some(area) = clear.filter(|area| slot.w >= 512 && slot.x >= area.x && slot.y >= area.y
+            && slot.x + slot.w <= area.x + area.w && slot.y + slot.h <= area.y + area.h) else {
+            self.clear_area(clear);
+            self.rects.push((slot, self.data.len()));
+            self.data.extend_from_slice(rgba);
+            return;
+        };
+        let offset = self.data.len();
+        let stride = area.w as usize * 4;
+        let size = area.h as usize * stride;
+        self.rects.push((area, offset));
+        self.data.reserve(size);
+        let first = offset + (slot.y - area.y) as usize * stride + (slot.x - area.x) as usize * 4;
+        for (row, pixels) in rgba.chunks_exact(slot.w as usize * 4).enumerate() {
+            self.data.resize(first + row * stride, 0);
+            self.data.extend_from_slice(pixels);
+        }
+        self.data.resize(offset + size, 0);
+    }
+
     pub fn clear(&mut self) {
         const LARGE: usize = 16 * 1024 * 1024;
         const MAX_RESERVE: usize = 128 * 1024 * 1024;
@@ -148,7 +175,9 @@ struct CellGlyph {
 const CELL_SLOTS: usize = 1024;
 
 fn cell_index(c: char, style: FontStyle) -> usize {
-    (c as usize).wrapping_add(usize::from(style.size_q).wrapping_mul(97) + usize::from(style.bold) * 251 + usize::from(style.italic) * 509) & (CELL_SLOTS - 1)
+    let code = c as usize;
+    let mixed = code.wrapping_add((code / CELL_SLOTS).wrapping_mul(157));
+    mixed.wrapping_add(usize::from(style.size_q).wrapping_mul(97) + usize::from(style.bold) * 251 + usize::from(style.italic) * 509) & (CELL_SLOTS - 1)
 }
 
 fn valid_rgba(w: u32, h: u32, len: usize) -> bool {
@@ -163,12 +192,13 @@ struct Image {
 }
 
 impl Image {
-    fn upload(&self, slot: Slot, uploads: &mut Uploads, rgba: &[u8]) {
-        uploads.rects.push((slot,uploads.data.len()));
+    fn upload(&self, slot: Slot, clear: Option<Slot>, uploads: &mut Uploads, rgba: &[u8]) {
         if (self.w,self.h) == (slot.w,slot.h) {
-            uploads.data.extend_from_slice(rgba);
+            uploads.push_rgba(slot, clear, rgba);
             return;
         }
+        uploads.clear_area(clear);
+        uploads.rects.push((slot,uploads.data.len()));
         let sample = |i: u32, src: u32, dst: u32| ((u64::from(i)*u64::from(src) + u64::from(src/2))/u64::from(dst)) as usize;
         let columns: Vec<_> = (0..slot.w).map(|i| sample(i,self.w,slot.w)*4).collect();
         uploads.data.reserve(slot.w as usize * slot.h as usize * 4);
@@ -225,6 +255,7 @@ pub struct Gfx<B: TextBackend> {
     metrics: FxHashMap<FontStyle, FontMetrics>,
     scratch: GlyphBitmap,
     blocked: FxHashSet<Blocked>,
+    glyph_deferrals: u64,
     ui_family: String,
     ui_found: bool,
     plan: Option<std::sync::Arc<crate::font_plan::FontPlan>>,
@@ -256,6 +287,7 @@ impl<B: TextBackend> Gfx<B> {
             metrics: Default::default(),
             scratch: GlyphBitmap::default(),
             blocked: Default::default(),
+            glyph_deferrals: 0,
             ui_family: String::new(),
             ui_found: true,
             mono_family: String::new(),
@@ -334,6 +366,10 @@ impl<B: TextBackend> Gfx<B> {
         self.atlas.generation()
     }
 
+    pub fn glyph_deferrals(&self) -> u64 {
+        self.glyph_deferrals
+    }
+
     pub fn retain_instances<'a>(&mut self, instances: impl Iterator<Item = &'a Instance>) {
         let size = self.atlas.size() as f32;
         let mut last = None;
@@ -362,8 +398,8 @@ impl<B: TextBackend> Gfx<B> {
     }
 
     fn split(&mut self) -> (&mut Shapes, GlyphCtx<'_, B>) {
-        let Self { shapes, text, glyphs, images, atlas, uploads, dl, blocked, scratch, .. } = self;
-        (shapes, GlyphCtx { text, glyphs, images, atlas, uploads, dl, blocked, scratch })
+        let Self { shapes, text, glyphs, images, atlas, uploads, dl, blocked, glyph_deferrals, scratch, .. } = self;
+        (shapes, GlyphCtx { text, glyphs, images, atlas, uploads, dl, blocked, glyph_deferrals, scratch })
     }
 
     pub fn metrics(&mut self, style: FontStyle) -> FontMetrics {
@@ -500,6 +536,10 @@ impl<B: TextBackend> Gfx<B> {
         self.images.contains_key(&key)
     }
 
+    pub fn resident_slot(&self, key: u64) -> Option<Slot> {
+        self.images.get(&key)?.slot
+    }
+
     pub fn image_size(&self, key: u64) -> Option<(u32, u32)> {
         self.images.get(&key).map(|i| (i.w, i.h))
     }
@@ -511,19 +551,18 @@ impl<B: TextBackend> Gfx<B> {
 
     pub fn streamed_image(&mut self, key: u64, size: [u32;2], rgba: &[u8], rect: Rect, crop: [f32;4]) {
         if !valid_rgba(size[0],size[1],rgba.len()) { return; }
-        let slot = if let Some(slot) = self.images.get(&key).and_then(|image| image.slot) {
+        let slot = if let Some(slot) = self.resident_slot(key) {
             self.atlas.touch(slot);
             slot
         } else {
             let [w,h] = size;
             let blocked = Blocked::Image(key,size);
             if self.blocked.contains(&blocked) { return; }
-            let Some(slot) = self.split().1.allocate(w,h) else {
+            let Some((slot, clear)) = self.split().1.allocate(w,h) else {
                 if self.blocked.len() < BLOCKED_LIMIT { self.blocked.insert(blocked); }
                 return;
             };
-            self.uploads.rects.push((slot,self.uploads.data.len()));
-            self.uploads.data.extend_from_slice(rgba);
+            self.uploads.push_rgba(slot, clear, rgba);
             self.images.insert(key, Image { w,h,rgba: Vec::new(),slot: Some(slot) });
             slot
         };
@@ -606,13 +645,13 @@ impl<B: TextBackend> Gfx<B> {
         if empty { return None; }
         let fit = if exact { target } else { self.atlas.fit_image(w,h) };
         let larger = fit.filter(|&(width,height)| resident.is_none_or(|s| width > s.w || height > s.h));
-        let Some(slot) = larger.and_then(|(width,height)| self.split().1.allocate(width,height)) else {
+        let Some((slot, clear)) = larger.and_then(|(width,height)| self.split().1.allocate(width,height)) else {
             let slot = resident?;
             self.atlas.touch(slot);
             return Some(slot);
         };
         let img = self.images.get_mut(&key).expect("registered image");
-        img.upload(slot,&mut self.uploads,pixels.unwrap_or(&img.rgba));
+        img.upload(slot,clear,&mut self.uploads,pixels.unwrap_or(&img.rgba));
         img.slot = Some(slot);
         Some(slot)
     }
@@ -658,6 +697,7 @@ struct GlyphCtx<'a, B> {
     dl: &'a mut DrawList,
     scratch: &'a mut GlyphBitmap,
     blocked: &'a mut FxHashSet<Blocked>,
+    glyph_deferrals: &'a mut u64,
 }
 
 impl<B: TextBackend> GlyphCtx<'_, B> {
@@ -675,9 +715,9 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
         Some((subpx, gs))
     }
 
-    fn allocate(&mut self, w: u32, h: u32) -> Option<Slot> {
+    fn allocate(&mut self, w: u32, h: u32) -> Option<(Slot, Option<Slot>)> {
         if let Some(slot) = self.atlas.alloc(w, h) {
-            return Some(slot);
+            return Some((slot, None));
         }
         let area = self.atlas.evict(w, h)?;
         self.blocked.clear();
@@ -688,9 +728,11 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
                 image.slot = None;
             }
         }
-        self.uploads.rects.push((area, self.uploads.data.len()));
-        self.uploads.data.resize(self.uploads.data.len() + area.w as usize * area.h as usize * 4, 0);
-        self.atlas.alloc(w, h)
+        let Some(slot) = self.atlas.alloc(w, h) else {
+            self.uploads.clear_area(Some(area));
+            return None;
+        };
+        Some((slot, Some(area)))
     }
 
     fn glyph(&mut self, key: GlyphKey, rasterize: impl FnOnce(&mut B, GlyphKey, &mut GlyphBitmap) -> bool) -> Option<GlyphSlot> {
@@ -703,7 +745,10 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
             return Some(*glyph);
         }
         let blocked = Blocked::Glyph(key);
-        if self.blocked.contains(&blocked) { return None; }
+        if self.blocked.contains(&blocked) {
+            *self.glyph_deferrals = self.glyph_deferrals.wrapping_add(1);
+            return None;
+        }
         self.scratch.data.clear();
         self.scratch.color = false;
         if !rasterize(self.text, key, self.scratch) || self.scratch.width == 0 || self.scratch.height == 0 {
@@ -713,14 +758,16 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
         let (w, h) = (self.scratch.width, self.scratch.height);
         let per_pixel = if self.scratch.color { 4 } else { 1 };
         let bytes = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(per_pixel));
-        if bytes != Some(self.scratch.data.len()) {
+        if bytes != Some(self.scratch.data.len()) || !self.atlas.can_fit(w, h) {
             if self.glyphs.len() < MISS_LIMIT { self.glyphs.insert(key, None); }
             return None;
         }
-        let Some(slot) = self.allocate(w, h) else {
+        let Some((slot, clear)) = self.allocate(w, h) else {
+            *self.glyph_deferrals = self.glyph_deferrals.wrapping_add(1);
             if self.blocked.len() < BLOCKED_LIMIT { self.blocked.insert(blocked); }
             return None;
         };
+        self.uploads.clear_area(clear);
         let bm = &*self.scratch;
         self.uploads.rects.push((slot, self.uploads.data.len()));
         if bm.color {

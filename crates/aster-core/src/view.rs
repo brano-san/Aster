@@ -467,6 +467,8 @@ impl App {
             self.layout.panes.push((pane, crate::floating::floating_rect(content, s)));
         }
         let focus = self.focused_pane();
+        self.frame_cells.select(focus.filter(|id| self.overview.is_none() && !self.layout.headers.contains(id)
+            && self.layout.panes.iter().any(|(pane, _)| pane == id)));
         let split = self.layout.panes.len() > 1;
         let show_pane_busy = self.settings.is_none() && self.files.is_none()
             && self.vault_prompt.as_ref().is_none_or(|dialog| dialog.kind != crate::vault_settings::DialogKind::Startup);
@@ -1694,7 +1696,7 @@ impl App {
         let reset_rows = cache.prepare(style, cache_enabled);
         g.dl.full_damage |= reset_rows || scrolled || visual != pane_rect;
         let terminal_from = g.dl.instances.len();
-        let cursor = t.cursor();
+        let (cursor, frame_selection) = t.frame_cursor_selection();
         let show_cursor = cursor.shape != CursorShape::Hidden;
         let cursor_color = overrides[aster_vt::NamedColor::Cursor].unwrap_or(palette.cursor);
         let cur_cols = if cursor.wide { 2 } else { 1 };
@@ -1707,13 +1709,13 @@ impl App {
         let draw_cursor = cursor_visible && cursor_alpha > 0.0;
         let block = draw_cursor && active_cursor && matches!(cursor.shape, CursorShape::Block);
         for (line,row) in cache.rows.iter_mut().enumerate() {
-            let selection = t.selected_columns(line);
+            let selection = frame_selection.columns(line);
             let start = matches.partition_point(|m| m.line < line);
             let end = start + matches[start..].partition_point(|m| m.line == line);
             let changed = row.selection != selection || row.matches != matches[start..end];
             if changed { row.selection = selection; row.matches.clear(); row.matches.extend_from_slice(&matches[start..end]); }
             let current = (block && cursor.line == line).then_some((cursor.col, cursor_alpha.to_bits()));
-            row.dirty = reset_rows || changed || row.block != current;
+            row.dirty = reset_rows || row.retry || changed || row.block != current;
             row.block = current;
         }
         let sequence = (self.panes[&id].generation, t.seq());
@@ -1751,7 +1753,7 @@ impl App {
             }
             let start = g.dl.instances.len();
             let ink = self.frame_cells.ink.len();
-            self.frame_cells.capture(&t, line, &palette, !row.secrets.is_empty(), |col, width, color| {
+            self.frame_cells.capture(&t, line, row.selection, &palette, !row.secrets.is_empty(), |col, width, color| {
                 g.dl.rect(cell_rect(line, col, width), rgb(color));
             });
             if compare && !row.dirty {
@@ -1763,7 +1765,6 @@ impl App {
             row.background.clear();
             if cache_enabled { row.background.extend_from_slice(&g.dl.instances[start..]); }
         }
-        self.frame_cells.keep_screen(id, compare);
         let mut above = false;
         let mut layer = |g: &mut Gfx<B>, cells: &mut crate::pane_frame::Cells, z: i32, column: usize, row: i32, offset: [u32; 2], pixels: [u32; 2]| {
             if !above && z >= 0 {
@@ -1776,7 +1777,7 @@ impl App {
         };
         let mut deferred = None;
         for (index, image) in t.visible_images().enumerate() {
-            if image.bitmap.rgba.len() >= 256 * 1024 && !g.has_image(image.key) {
+            if g.resident_slot(image.key).is_none() {
                 deferred = Some((index, t.visible_image_snapshot()));
                 break;
             }
@@ -1854,6 +1855,7 @@ impl App {
                 continue;
             }
             let start = g.dl.instances.len();
+            let deferrals = g.glyph_deferrals();
             let mut decorations = std::mem::take(&mut row.decorations);
             decorations.clear();
             let mut ranges = row.ranges();
@@ -1919,6 +1921,7 @@ impl App {
                 }
             }
             run.flush(g);
+            row.retry = g.glyph_deferrals() != deferrals;
             row.decorations = decorations;
             if cache_enabled {
                 row.cache_text(&g.dl.instances[start..]);
@@ -1958,7 +1961,7 @@ impl App {
         }
         cache.finish_frame(self.resizing);
         self.panes.get_mut(&id).unwrap().row_cache = cache;
-        self.frame_cells.finish_pane(&mut g.dl.instances);
+        self.frame_cells.finish_pane(id, compare, &mut g.dl.instances);
         if let Some(link) = self.hover_link.as_ref().filter(|l| l.pane == id) {
             for &(line, start, end) in &link.segments {
                 let x = ox + start as f32 * m.w;

@@ -16,7 +16,7 @@ impl VisibleText {
     pub(crate) fn containing(&mut self, vt: &Terminal, mut row: usize) {
         while row > 0 {
             let mut wrap = false;
-            vt.visible_row(row - 1, |cell| wrap = cell.cell.flags.contains(Flags::WRAPLINE));
+            vt.visible_row_with_selection(row - 1, None, |cell| wrap = cell.cell.flags.contains(Flags::WRAPLINE));
             if !wrap { break; }
             row -= 1;
         }
@@ -35,7 +35,7 @@ impl VisibleText {
         while next < size.rows {
             let row = next;
             let mut wrap = false;
-            vt.visible_row(row, |cell| {
+            vt.visible_row_with_selection(row, None, |cell| {
                 wrap = cell.cell.flags.contains(Flags::WRAPLINE);
                 let spacer = cell.cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
                 let combining = cell.cell.zerowidth();

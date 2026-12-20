@@ -62,6 +62,9 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/archive_reveal", archive_reveal),
         Bench::new("core/frame_full", |s| frame(s, Frame::Full)),
         Bench::new("core/frame_steady", |s| frame(s, Frame::Steady)),
+        Bench::new("core/row_atlas_retry", row_atlas_retry),
+        Bench::new("core/frame_bracket_history", |s| frame_bracket_history(s, false)),
+        Bench::new("core/frame_bracket_history_cold", |s| frame_bracket_history(s, true)),
         Bench::new("core/key_frame", |s| frame(s, Frame::Key)),
         Bench::new("core/key_frame_recycled", |s| frame(s, Frame::Recycled)),
         Bench::new("core/settings_move_plain", settings_move_plain),
@@ -74,6 +77,7 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/import_duplicate_settings", import_duplicate_settings),
         Bench::new("core/frame_search", |s| frame(s, Frame::Search)),
         Bench::new("core/frame_panes", |s| frame(s, Frame::Panes)),
+        Bench::new("core/frame_panes_static_neighbor", frame_panes_static_neighbor),
         Bench::new("core/encode_key", |_| Work::new(|| {
             encode_key(black_box(Key::Up), Mods { ctrl: true, ..Mods::NONE }, TermMode::empty()).unwrap()
         })),
@@ -92,6 +96,7 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/frame_scroll", frame_scroll),
         Bench::new("core/settings_config", settings_config),
         Bench::new("core/wake_panes", wake_panes),
+        Bench::new("core/drain_mixed_events", drain_mixed_events),
         Bench::new("core/quick_select", quick_select),
         Bench::new("core/plain_viewer_short_lines", plain_viewer_short_lines),
         Bench::new("core/open_window", open_window),
@@ -131,6 +136,8 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/overview_32", overview_32),
         Bench::new("core/row_changes", row_changes),
         Bench::new("core/frame_upload_cold", |scale| upload(scale, true)),
+        Bench::new("core/frame_upload_many_cold", |scale| upload_many(scale, true)),
+        Bench::new("core/frame_upload_many_warm", |scale| upload_many(scale, false)),
         Bench::new("core/frame_upload_warm", |scale| upload(scale, false)),
         Bench::new("core/frame_dialogs", frame_dialogs),
         Bench::new("core/overview_motion", overview_motion),
@@ -231,6 +238,33 @@ impl Scene {
         self.gfx.uploads.clear();
         black_box(self.app.take_effects());
     }
+}
+
+fn frame_panes_static_neighbor(scale: Scale) -> Work {
+    let mut config = Config::default();
+    config.appearance.animations = Animations::Off;
+    config.terminal.ligatures = false;
+    config.terminal.padding_left = 0.0;
+    config.terminal.padding_right = 0.0;
+    config.privacy.mask_secrets = aster_core::config::MaskSecrets::Off;
+    config.window.columns = scale.pick(240, 80) as u16;
+    config.window.rows = scale.pick(40, 16) as u16;
+    let size = Size::new(usize::from(config.window.columns) / 2, config.window.rows.into());
+    let (mut app, gfx, (w, h)) = window(config, Arc::new(|| {}));
+    app.set_viewport(w + 1, h, 1.0);
+    let neighbor = app.focused_terminal().unwrap();
+    app.run(Action::SplitRight);
+    let focused = app.focused_terminal().unwrap();
+    let mut scene = Scene { app, gfx, screens: vec![(focused.clone(), screen(size))] };
+    scene.draw();
+    for terminal in [neighbor, focused] {
+        let mut term = terminal.lock();
+        assert_eq!(term.size(), size);
+        term.feed(b"\x1b[?1049h\x1b[?25l");
+        term.feed(scene.screens[0].1.as_bytes());
+    }
+    scene.draw();
+    Work::prepared(scene, Scene::repaint, Scene::draw)
 }
 
 fn frame(scale: Scale, kind: Frame) -> Work {
@@ -394,6 +428,20 @@ fn settings_config(scale: Scale) -> Work {
     scene.app.run(Action::from_id("settings-tab.window").unwrap());
     scene.draw();
     Work::new(move || scene.draw())
+}
+
+fn drain_mixed_events(scale: Scale) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    scene.app.woken();
+    scene.app.take_effects();
+    let events = b"\x1b]2;build\x07\x1b[5n".repeat(128);
+    Work::prepared(scene, move |scene| scene.screens[0].0.lock().feed(&events), |scene| {
+        scene.app.woken();
+        let mut effects = scene.app.take_effects();
+        assert_eq!(effects.iter().filter(|e| matches!(e, Effect::Write { .. })).count(), 128);
+        effects.clear();
+        scene.app.recycle_effects(effects);
+    })
 }
 
 fn wake_panes(scale: Scale) -> Work {
@@ -1422,6 +1470,79 @@ fn row_changes(_: Scale) -> Work {
     let mut scene = Scene { app, gfx, screens: vec![(term, line)] };
     scene.draw();
     Work::prepared(scene, Scene::repaint, Scene::draw)
+}
+
+fn frame_bracket_history(scale: Scale, cold: bool) -> Work {
+    let history = scale.pick(25_000, 32);
+    let mut config = Config::default();
+    config.appearance.animations = Animations::Off;
+    config.terminal.cursor_blink = false;
+    config.terminal.scrollback_lines = history;
+    config.privacy.mask_secrets = aster_core::config::MaskSecrets::Off;
+    config.window.columns = 120;
+    config.window.rows = 80;
+    let (app, gfx, _) = window(config, Arc::new(|| {}));
+    let terminal = app.focused_terminal().unwrap();
+    let mut scene = Scene { app, gfx, screens: vec![] };
+    scene.draw();
+    {
+        let mut term = terminal.lock();
+        assert_eq!(term.size(), Size::new(120, 80));
+        term.feed(&b"x\r\n".repeat(history + 79));
+        term.feed(b")");
+        assert_eq!(term.history(), history);
+        let point = term.viewport_point(79, 0);
+        term.start_selection(aster_vt::SelectionType::Semantic, point, aster_vt::Side::Left);
+        term.update_selection(point, aster_vt::Side::Left);
+    }
+    Work::prepared(scene, move |scene| {
+        if cold { scene.gfx.reset_atlas(); }
+    }, Scene::draw)
+}
+
+fn row_atlas_retry(_: Scale) -> Work {
+    let mut config = Config::default();
+    config.appearance.animations = Animations::Off;
+    config.appearance.tab_bar = aster_core::config::TabBar::Never;
+    config.terminal.ligatures = false;
+    config.privacy.mask_secrets = aster_core::config::MaskSecrets::Off;
+    config.window.columns = 10;
+    config.window.rows = 2;
+    let (app, _, _) = window(config, Arc::new(|| {}));
+    let terminal = app.focused_terminal().unwrap();
+    let mut scene = Scene { app, gfx: Gfx::new(Mono, 32), screens: vec![] };
+    scene.draw();
+    let packet = format!("\x1b[H\x1b_Ga=T,f=24,s=31,v=31,i=1,C=1;{}\x1b\\", "AQID".repeat(31 * 31));
+    terminal.lock().configure_images(true, 1);
+    terminal.lock().feed(b"\x1b[?25lAAAAAAAAAA\r\nAAAAAAAAAA");
+    Work::prepared(scene, move |scene| {
+        scene.gfx.reset_atlas();
+        terminal.lock().feed(packet.as_bytes());
+        scene.draw();
+        assert_eq!(terminal.lock().visible_images().count(), 1);
+        terminal.lock().feed(b"\x1b_Ga=d,d=I,i=1\x1b\\");
+    }, Scene::draw)
+}
+
+fn upload_many(scale: Scale, cold: bool) -> Work {
+    let mut scene = Scene::new(scale, Frame::Steady);
+    scene.gfx = Gfx::new(Mono, 4096);
+    let count = scale.pick(128, 4);
+    let side = scale.pick(192, 8);
+    let data = "AQID".repeat(side * side);
+    {
+        let mut term = scene.screens[0].0.lock();
+        term.configure_images(true, 64);
+        term.feed(b"\x1b[H");
+        for id in 1..=count {
+            term.feed(format!("\x1b_Ga=T,f=24,s={side},v={side},i={id},C=1;{data}\x1b\\").as_bytes());
+        }
+        assert_eq!(term.visible_images().map(|image| image.key).collect::<std::collections::HashSet<_>>().len(), count);
+    }
+    scene.draw();
+    Work::prepared(scene, move |scene| {
+        if cold { scene.gfx.reset_atlas(); }
+    }, Scene::draw)
 }
 
 fn upload(scale: Scale, cold: bool) -> Work {

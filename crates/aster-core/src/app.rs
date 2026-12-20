@@ -1896,6 +1896,8 @@ impl App {
     }
 
     fn mode(&self) -> TermMode {
+        #[cfg(test)]
+        tests::MODE_READS.set(tests::MODE_READS.get() + 1);
         self.focused_pane().and_then(|p| self.panes.get(&p)).map(|p| p.terminal.lock().mode()).unwrap_or(TermMode::empty())
     }
 
@@ -3315,7 +3317,7 @@ impl App {
             }
             Event::Key { key: Key::Control, mods, pressed: false } if !mods.ctrl => self.finish_mru(),
             Event::Key { key, mods, pressed: true } if key.is_modifier() => {
-                if self.key_table.is_none() && self.protocol_focus() && !self.keymap.is_pending() { self.protocol_press(key, mods); }
+                if self.key_table.is_none() && self.protocol_focus() && !self.keymap.is_pending() { self.protocol_press(key, mods, self.mode()); }
             }
             Event::NativeKey { .. } => unreachable!(),
             Event::Key { key, .. } if key.is_modifier() => {}
@@ -3629,8 +3631,9 @@ impl App {
                 }
             }
             Outcome::None => {
-                if self.protocol_press(key, mods) { return; }
-                if let Some(e) = encode_key(key, mods, self.mode()) {
+                let mode = self.mode();
+                if self.protocol_press(key, mods, mode) { return; }
+                if let Some(e) = encode_key(key, mods, mode) {
                     self.swallow_char = e.swallows_char;
                     self.write_focused(e.bytes);
                 }
@@ -3651,8 +3654,7 @@ impl App {
             && self.offered_pane().is_none() && !self.ssh_auth_active() && self.mru.selection().is_none()
     }
 
-    fn protocol_press(&mut self, key: Key, mods: Mods) -> bool {
-        let mode = self.mode();
+    fn protocol_press(&mut self, key: Key, mods: Mods, mode: TermMode) -> bool {
         let encoded = crate::keyboard_protocol::encode(key, mods, mode, &self.key_details, false);
         let text_key = matches!(key, Key::Char(_) | Key::Other | Key::Space) && !self.key_details.text.is_empty();
         if encoded.is_none() && !text_key { return false; }

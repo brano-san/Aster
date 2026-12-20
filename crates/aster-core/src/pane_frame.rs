@@ -21,7 +21,8 @@ pub(crate) struct Cells {
     pub unlocked_uploads: usize,
     pub ink: Vec<Ink>,
     previous: Vec<Ink>,
-    owner: Option<crate::panes::PaneId>,
+    candidate: Option<crate::panes::PaneId>,
+    previous_valid: bool,
     pub marks: Vec<char>,
     pub mark_ends: Vec<usize>,
     pub foreground: Vec<aster_gfx::render::Instance>,
@@ -36,20 +37,24 @@ impl Cells {
         self.mark_ends.clear();
     }
 
+    pub fn select(&mut self, candidate: Option<crate::panes::PaneId>) {
+        if self.candidate != candidate { self.previous_valid = false; }
+        self.candidate = candidate;
+    }
+
     pub fn same_row(&self, pane: crate::panes::PaneId, previous: std::ops::Range<usize>, start: usize) -> bool {
-        self.owner == Some(pane) && self.previous.get(previous) == Some(&self.ink[start..])
+        self.previous_valid && self.candidate == Some(pane) && self.previous.get(previous) == Some(&self.ink[start..])
     }
 
-    pub fn keep_screen(&mut self, pane: crate::panes::PaneId, complete: bool) {
-        self.owner = (complete && self.ink.capacity() <= 16_384 && self.mark_ends.is_empty()).then_some(pane);
-    }
-
-    pub fn finish_pane(&mut self, instances: &mut Vec<aster_gfx::render::Instance>) {
+    pub fn finish_pane(&mut self, pane: crate::panes::PaneId, complete: bool, instances: &mut Vec<aster_gfx::render::Instance>) {
         self.peak[0] = self.peak[0].max(self.ink.len());
         self.peak[1] = self.peak[1].max(self.marks.len());
         self.peak[2] = self.peak[2].max(self.foreground.len());
         instances.append(&mut self.foreground);
-        if self.owner.is_some() { std::mem::swap(&mut self.ink, &mut self.previous); }
+        if self.candidate == Some(pane) {
+            self.previous_valid = complete && self.ink.capacity() <= 16_384 && self.mark_ends.is_empty();
+            if self.previous_valid { std::mem::swap(&mut self.ink, &mut self.previous); }
+        }
         self.clear();
     }
 
@@ -60,17 +65,17 @@ impl Cells {
         self.frames = 0;
         let [ink, marks, images] = std::mem::take(&mut self.peak);
         trim(&mut self.ink, ink.max(2048));
-        if self.owner.is_none() { self.previous = Vec::new(); }
+        if !self.previous_valid { self.previous = Vec::new(); }
         trim(&mut self.marks, marks.max(256));
         trim(&mut self.mark_ends, marks.max(256));
         trim(&mut self.foreground, images.max(16));
     }
 
-    pub fn capture(&mut self, terminal: &Terminal, line: usize, palette: &Palette, masked: bool, mut paint: impl FnMut(usize, usize, Rgb)) {
+    pub fn capture(&mut self, terminal: &Terminal, line: usize, selection: Option<(usize, usize)>, palette: &Palette, masked: bool, mut paint: impl FnMut(usize, usize, Rgb)) {
         let overrides = terminal.colors();
         let default = palette.background(overrides);
         let mut run: Option<(usize, usize, Rgb)> = None;
-        terminal.visible_row(line, |v| {
+        terminal.visible_row_with_selection(line, selection, |v| {
             let flags = v.cell.flags;
             if flags.contains(Flags::WIDE_CHAR_SPACER) { return; }
             let (fg, bg) = palette.cell(v.cell, overrides);

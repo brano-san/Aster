@@ -9,7 +9,7 @@ fn capture_keeps_combining_marks_masked_spaces_and_wide_cells() {
     t.resize(aster_vt::Size::new(12, 3));
     t.feed("界e\u{301}\x1b[4m \x1b[0m".as_bytes());
     let mut cells = Cells::default();
-    cells.capture(&t, 0, &Palette::DARK, false, |_, _, _| {});
+    cells.capture(&t, 0, None, &Palette::DARK, false, |_, _, _| {});
     assert!(cells.ink[0].two);
     assert_eq!(cells.ink[1].col, 2);
     assert!(!cells.ink[0].has_marks);
@@ -20,12 +20,12 @@ fn capture_keeps_combining_marks_masked_spaces_and_wide_cells() {
     t.feed(b"\x1b[2J");
     assert_eq!(cells.ink[0].c, '界');
     cells.clear();
-    cells.capture(&t, 1, &Palette::DARK, true, |_, _, _| {});
+    cells.capture(&t, 1, None, &Palette::DARK, true, |_, _, _| {});
     assert_eq!(cells.ink.len(), 12);
     assert!(cells.marks.is_empty());
     assert!(cells.mark_ends.is_empty());
     cells.clear();
-    cells.capture(&t, 2, &Palette::DARK, false, |_, _, _| {});
+    cells.capture(&t, 2, None, &Palette::DARK, false, |_, _, _| {});
     assert!(cells.ink.is_empty());
 }
 
@@ -37,10 +37,10 @@ fn shared_storage_holds_the_largest_active_pane_across_frames() {
     for _ in 0..40 {
         for rows in [80, 1] {
             for line in 0..rows {
-                cells.capture(&vt, line, &Palette::DARK, true, |_, _, _| {});
+                cells.capture(&vt, line, None, &Palette::DARK, true, |_, _, _| {});
             }
             assert_eq!(cells.ink.len(), 100 * rows);
-            cells.finish_pane(&mut instances);
+            cells.finish_pane(1, false, &mut instances);
             assert!(cells.ink.is_empty());
         }
         cells.finish_frame(false);
@@ -59,12 +59,12 @@ fn repeated_screen_has_one_owner_and_a_bounded_reserve() {
     let vt = Terminal::new(aster_vt::Size::new(100, 4), Default::default(), std::sync::Arc::new(|_| {}));
     let mut cells = Cells::default();
     for (pane, eligible, reused) in [(1, true, false), (1, true, true), (2, true, false), (2, false, false), (2, true, false)] {
-        cells.capture(&vt, 0, &Palette::DARK, true, |_, _, _| {});
+        cells.select(Some(pane));
+        cells.capture(&vt, 0, None, &Palette::DARK, true, |_, _, _| {});
         assert_eq!(eligible && cells.same_row(pane, 0..100, 0), reused);
-        cells.keep_screen(pane, eligible);
-        cells.finish_pane(&mut Vec::new());
+        cells.finish_pane(pane, eligible, &mut Vec::new());
     }
     cells.ink.reserve(16_385);
-    cells.keep_screen(2, true);
-    assert!(cells.owner.is_none());
+    cells.finish_pane(2, true, &mut Vec::new());
+    assert!(!cells.previous_valid);
 }

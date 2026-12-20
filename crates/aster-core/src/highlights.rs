@@ -105,7 +105,7 @@ impl Row {
         self.wraps = false;
         self.text.reserve(terminal.size().cols);
         self.cells.reserve(terminal.size().cols);
-        terminal.visible_row(line, |v| {
+        terminal.visible_row_with_selection(line, None, |v| {
             self.wraps = v.cell.flags.contains(Flags::WRAPLINE);
             if v.cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { return; }
             self.text.push(v.cell.c);

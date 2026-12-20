@@ -2782,6 +2782,29 @@ fn reported_letter_releases_after_control_is_up() {
 }
 
 
+thread_local! { pub(super) static MODE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[test]
+fn one_mode_snapshot_per_key_press() {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.on_event(Event::Focus(true));
+    a.frame(&mut gfx, false);
+    a.take_effects();
+    let terminal = a.focused_terminal().unwrap();
+    for (mode, arrow) in [("", b"\x1b[A"), ("\x1b[?1h", b"\x1bOA"), ("\x1b[?1l\x1b[>3u", b"\x1b[A")] {
+        terminal.lock().feed(mode.as_bytes());
+        MODE_READS.set(0);
+        a.on_event(Event::Key { key: Key::Up, mods: Mods::NONE, pressed: true });
+        assert_eq!(MODE_READS.get(), 1);
+        assert_eq!(writes(&a.take_effects()), [arrow]);
+    }
+    terminal.lock().feed(b"\x1b[<u");
+    a.on_event(Event::Key { key: Key::Up, mods: Mods::NONE, pressed: false });
+    assert_eq!(MODE_READS.get(), 2);
+    assert!(writes(&a.take_effects()).is_empty());
+}
+
 #[test]
 fn plain_text_keys_report_release_with_only_the_event_flag() {
     let (mut a, mut gfx) = app();
@@ -4728,6 +4751,46 @@ fn viewport_changes_before_a_frame_resize_the_live_pane_once() {
     assert_eq!(sizes, [terminal.lock().size()]);
     a.frame(&mut gfx, false);
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Resize { .. })));
+}
+
+#[test]
+fn static_neighbor_keeps_focused_screen() {
+    let (mut a, mut gfx) = app();
+    a.config.appearance.animations = crate::config::Animations::Off;
+    a.config.terminal.cursor_blink = false;
+    a.config.terminal.ligatures = false;
+    a.open_default_tab();
+    let left = a.focused_pane().unwrap();
+    a.run(Action::SplitRight);
+    let right = a.focused_pane().unwrap();
+    assert_ne!(left, right);
+    let now = Instant::now();
+    a.frame_at(&mut gfx, false, now);
+    for id in [left, right] {
+        a.terminal(id).unwrap().lock().feed(b"\x1b[?1049h\x1b[?25l");
+    }
+    for id in [left, right, left] {
+        a.focus_pane(id);
+        let terminal = a.focused_terminal().unwrap();
+        let rows = terminal.lock().size().rows;
+        let text = (1..=rows).map(|row| format!("\x1b[{row};1H{id} row {row}")).collect::<String>();
+        for pass in 0..3 {
+            terminal.lock().feed(text.as_bytes());
+            a.frame_at(&mut gfx, false, now);
+            let reused = a.panes[&id].row_cache.rows.iter().all(|row| !row.dirty);
+            if pass == 0 { assert!(!reused); }
+            if pass == 2 { assert!(reused); }
+        }
+        terminal.lock().feed(b"\x1b[H!");
+        a.frame_at(&mut gfx, false, now);
+        terminal.lock().feed(text.as_bytes());
+        a.frame_at(&mut gfx, false, now);
+        assert!(a.panes[&id].row_cache.rows[0].dirty);
+        let expected = gfx.dl.instances.clone();
+        a.panes.get_mut(&id).unwrap().row_cache = Default::default();
+        a.frame_at(&mut gfx, false, now);
+        assert_eq!(expected, gfx.dl.instances);
+    }
 }
 
 #[test]

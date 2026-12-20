@@ -31,6 +31,8 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("gfx/atlas_pack", atlas),
         Bench::new("gfx/draw_list", draw),
         Bench::new("gfx/glyph_cache", glyphs),
+        Bench::new("gfx/cell_mixed_scripts", |s| script_cells(s, ['A', 'с'])),
+        Bench::new("gfx/cell_cyrillic", |s| script_cells(s, ['А', 'с'])),
         Bench::new("gfx/damage", damage),
         Bench::new("gfx/review_damage", |s| frame_damage(s,true)),
         Bench::new("gfx/review_uploads", upload_series),
@@ -72,6 +74,22 @@ fn glyphs(scale: Scale) -> Work {
         gfx.begin(Color::default());
         for &(x, y, c) in black_box(&cells) { gfx.cell(x, y, c, style, Color::rgb(0xffffff)); }
         assert_eq!(gfx.dl.instances.len(), cells.len());
+        black_box(&gfx.dl.instances);
+    })
+}
+
+fn script_cells(scale: Scale, pair: [char; 2]) -> Work {
+    let mut gfx = Gfx::new(Mono, 1024);
+    let style = FontStyle::new(FontFamily::Mono, 16.0, false);
+    let rows = scale.pick(80, 2);
+    Work::new(move || {
+        gfx.begin(Color::default());
+        for row in 0..rows {
+            for col in 0..240 {
+                gfx.cell((col * 8) as f32, (row * 16 + 12) as f32, pair[col % 2], style, Color::rgb(0xffffff));
+            }
+        }
+        assert_eq!(gfx.dl.instances.len(), rows * 240);
         black_box(&gfx.dl.instances);
     })
 }

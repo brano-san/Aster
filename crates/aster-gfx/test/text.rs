@@ -196,6 +196,30 @@ fn a_colour_glyph_with_short_pixel_data_is_dropped_instead_of_corrupting_the_atl
 }
 
 #[test]
+fn cell_cache_separates_common_script_pairs() {
+    let mut gfx = Gfx::new(Mono, 128);
+    let mut reference = Gfx::new(Mono, 128);
+    for (pass, bold) in [false, true, true, false].into_iter().enumerate() {
+        let style = FontStyle::new(FontFamily::Mono, 16.0, bold);
+        for g in [&mut gfx, &mut reference] {
+            if pass == 2 { g.reset_atlas(); }
+            g.begin(Color::default());
+        }
+        for (a, b) in [('A', '\u{0441}'), ('0', '\u{0430}')] {
+            assert_ne!(cell_index(a, style), cell_index(b, style));
+            for c in [a, b, a, b] {
+                let x = gfx.dl.instances.len() as f32 * 8.0;
+                gfx.cell(x, 12.0, c, style, Color::default());
+                reference.cell_run(c.encode_utf8(&mut [0; 4]), &[(0, x)], 12.0, style, Color::default());
+            }
+            for c in [a, b] { assert_eq!(gfx.cells[cell_index(c, style)].unwrap().c, c); }
+        }
+        assert_eq!(gfx.dl.instances, reference.dl.instances);
+        assert_eq!(gfx.uploads.rects, reference.uploads.rects);
+    }
+}
+
+#[test]
 fn cached_cells_draw_the_same_quads_and_uploads_as_shaped_cells_under_atlas_pressure() {
     let mono = FontStyle::new(FontFamily::Mono, 12.0, false);
     let bold = FontStyle::new(FontFamily::Mono, 12.0, true);
@@ -348,12 +372,23 @@ fn blocked_glyph_rasterizes_once_then_retries_on_the_next_frame() {
         g.streamed_image(2,[4,4],&[255;64],r,[0.0,0.0,1.0,1.0]);
     }
     assert_eq!(g.text.0,1);
+    assert_eq!(g.glyph_deferrals(), 100);
     assert_eq!(g.dl.instances.len(),1);
     g.begin(Color::default());
     g.cell(0.0,8.0,'A',style(),Color::default());
     g.streamed_image(2,[4,4],&[255;64],r,[0.0,0.0,1.0,1.0]);
     assert_eq!(g.text.0,2);
+    assert_eq!(g.glyph_deferrals(), 100);
     assert_eq!(g.dl.instances.len(),2);
+}
+
+#[test]
+fn missing_and_oversized_glyphs_do_not_request_retries() {
+    let mut g = Gfx::new(Mono, 8);
+    g.begin(Color::default());
+    for c in [' ', 'A', 'A'] { g.cell(0.0, 8.0, c, style(), Color::default()); }
+    assert!(g.dl.instances.is_empty());
+    assert_eq!(g.glyph_deferrals(), 0);
 }
 
 #[test]
@@ -484,6 +519,43 @@ fn round1_atlas_second_viewer_recovers_after_neighbor_closes() {
 }
 
 #[test]
+fn evicted_image_preserves_clear_border() {
+    let mut g = Gfx::new(Mono, 1024);
+    let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let crop = [0.0, 0.0, 1.0, 1.0];
+    let neighbor = vec![71; 1023 * 31 * 4];
+    g.begin(Color::default());
+    g.streamed_image(1, [1023, 31], &neighbor, rect, crop);
+    g.streamed_image(2, [900, 600], &vec![13; 900 * 600 * 4], rect, crop);
+    let mut atlas = vec![19; 1024 * 1024 * 4];
+    let apply = |atlas: &mut [u8], slot: Slot, bytes: &[u8]| {
+        let width = slot.w as usize * 4;
+        for row in 0..slot.h as usize {
+            let start = ((slot.y as usize + row) * 1024 + slot.x as usize) * 4;
+            atlas[start..start + width].copy_from_slice(&bytes[row * width..][..width]);
+        }
+    };
+    for &(slot, offset) in &g.uploads.rects { apply(&mut atlas, slot, &g.uploads.data[offset..]); }
+    for (key, height, count) in [(3, 512, 1), (4, 650, 2)] {
+        g.uploads.clear();
+        g.begin(Color::default());
+        g.streamed_image(1, [1023, 31], &neighbor, rect, crop);
+        let old = g.resident_slot(key - 1).unwrap();
+        let pixels = (0..512 * height * 4).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        g.streamed_image(key, [512, height], &pixels, rect, crop);
+        let slot = g.resident_slot(key).unwrap();
+        assert_eq!(slot.y, 32);
+        let mut expected = atlas.clone();
+        let clear = Slot { x: 0, y: old.y, w: 1024, h: old.h + 1 };
+        apply(&mut expected, clear, &vec![0; (clear.w * clear.h * 4) as usize]);
+        apply(&mut expected, slot, &pixels);
+        for &(area, offset) in &g.uploads.rects { apply(&mut atlas, area, &g.uploads.data[offset..]); }
+        assert!(atlas == expected);
+        assert_eq!(g.uploads.rects.len(), count);
+    }
+}
+
+#[test]
 fn round1_uploads_reuse_large_storage_until_small_frames() {
     let mut g = Gfx::new(Mono,4096);
     let pixels = vec![255;2048*2048*4];
@@ -493,11 +565,12 @@ fn round1_uploads_reuse_large_storage_until_small_frames() {
         let before = g.uploads.data.capacity();
         g.streamed_image(frame%2,[2048;2],&pixels,Rect::new(0.0,0.0,4.0,4.0),[0.0,0.0,1.0,1.0]);
         assert_eq!(g.dl.instances.len(),1);
+        if frame > 0 { assert_eq!((g.uploads.data.len(), g.uploads.rects.len()), (33_570_816, 1)); }
         if frame >= 3 && before < g.uploads.data.capacity() { growth += 1; }
         g.uploads.clear();
     }
     assert_eq!(growth,0);
-    assert!((50_348_032..=128*1024*1024).contains(&g.uploads.data.capacity()));
+    assert!((33_570_816..=128*1024*1024).contains(&g.uploads.data.capacity()));
     for _ in 0..3 {
         g.uploads.data.extend_from_slice(&[0;4096]);
         g.uploads.clear();

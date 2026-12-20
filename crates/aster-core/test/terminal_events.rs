@@ -56,3 +56,62 @@ fn latest_title_wins() {
     while queue.pop().is_some() {}
     assert_eq!(queue.bytes, 0);
 }
+
+#[test]
+fn batched_drain_stops_at_control() {
+    let mut queue = Queue::default();
+    queue.push((1, 0, VtEvent::Title("first".into())));
+    queue.push((2, 0, VtEvent::Write(vec![2])));
+    queue.push((1, 0, VtEvent::Control(Event::Exit)));
+    queue.push((1, 1, VtEvent::Write(vec![3])));
+    let mut group = Vec::new();
+    queue.take_group(&mut group, BATCH);
+    assert!(matches!(group.as_slice(), [(1, 0, VtEvent::Title(_)), (2, 0, VtEvent::Write(_))]));
+    group.clear();
+    queue.take_group(&mut group, BATCH);
+    assert_eq!(group, [(1, 0, VtEvent::Control(Event::Exit))]);
+    queue.push((2, 0, VtEvent::ResetTitle));
+    assert_eq!(queue.extract(1), [(1, 1, VtEvent::Write(vec![3]))]);
+    group.clear();
+    queue.take_group(&mut group, BATCH);
+    assert_eq!(group, [(2, 0, VtEvent::ResetTitle)]);
+    assert_eq!(queue.bytes, 0);
+}
+
+#[test]
+fn mixed_drain_preserves_budget_generation_and_wake() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut app = crate::support::ready(Default::default());
+    let id = app.focused_pane().unwrap();
+    let generation = app.panes[&id].generation;
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    app.wake = Arc::new(move || { counter.fetch_add(1, Ordering::Relaxed); });
+    {
+        let mut queue = app.events.lock().unwrap();
+        queue.skipped = true;
+        for i in 0..128 {
+            queue.push((id, generation, VtEvent::Title(i.to_string())));
+            queue.push((id, generation, VtEvent::Write(vec![i])));
+        }
+        queue.push((id, generation + 1, VtEvent::ResetTitle));
+    }
+    app.drain_terminal_events();
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    assert!(app.tab_toast.is_some());
+    let replies = app.take_effects().into_iter().filter_map(|e| match e {
+        crate::app::Effect::Write { bytes, .. } => Some(bytes[0]),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(replies, (0..128).collect::<Vec<_>>());
+    {
+        let queue = app.events.lock().unwrap();
+        assert_eq!(queue.messages.len(), 1);
+        assert!(!queue.skipped);
+        assert!(queue.spare.is_empty() && queue.spare.capacity() >= GROUP);
+    }
+    app.drain_terminal_events();
+    assert!(app.events.lock().unwrap().messages.is_empty());
+    assert_eq!(app.panes[&id].title.as_deref(), Some("127"));
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+}

@@ -602,6 +602,34 @@ fn scrollback_keeps_lines_that_left_the_screen() {
 }
 
 #[test]
+fn frame_resolves_semantic_selection_once() {
+    for (kind, start, end, scroll) in [
+        (SelectionType::Semantic, (1, 3), (1, 3), 0),
+        (SelectionType::Semantic, (2, 0), (2, 0), 0),
+        (SelectionType::Lines, (1, 0), (1, 0), 0),
+        (SelectionType::Block, (2, 4), (0, 1), 0),
+        (SelectionType::Simple, (0, 2), (2, 1), 1),
+    ] {
+        let (mut t, _) = term(6, 3);
+        t.feed(b"old\r\n(abcdefgh)\r\n]");
+        if scroll != 0 { t.scroll(Scroll::Delta(scroll)); }
+        t.start_selection(kind, t.viewport_point(start.0, start.1), Side::Left);
+        t.update_selection(t.viewport_point(end.0, end.1), Side::Left);
+        let mut expected = Vec::new();
+        t.visible(|v| expected.push((v.line, v.col, v.selected)));
+        assert!(expected.iter().any(|v| v.2));
+        let (cursor, selection) = t.frame_cursor_selection();
+        assert_eq!(cursor, t.cursor());
+        t.clear_selection();
+        let mut actual = Vec::new();
+        for line in 0..3 {
+            t.visible_row_with_selection(line, selection.columns(line), |v| actual.push((v.line, v.col, v.selected)));
+        }
+        assert_eq!(actual, expected, "{kind:?}");
+    }
+}
+
+#[test]
 fn selection_text_follows_the_selected_cells() {
     let (mut t, _) = term(10, 2);
     t.feed(b"hello\r\nworld");

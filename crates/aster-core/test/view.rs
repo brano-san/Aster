@@ -67,3 +67,66 @@ fn background_launches_share_one_layout_and_keep_queue_order() {
     assert_eq!(spawned, ids);
     assert_eq!(BACKGROUND_LAYOUTS.get(), 1);
 }
+
+#[test]
+fn cached_row_retries_after_atlas_pressure() {
+    let mut config = crate::config::Config::default();
+    config.terminal.ligatures = false;
+    config.privacy.mask_secrets = crate::config::MaskSecrets::Off;
+    let mut app = crate::support::ready(config);
+    let id = app.focused_pane().unwrap();
+    let mut gfx = Gfx::new(crate::support::Mono, 32);
+    let m = app.metrics_for(&mut gfx);
+    let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+    app.panes.get_mut(&id).unwrap().fixed_grid = true;
+    let terminal = app.focused_terminal().unwrap();
+    terminal.lock().resize(Size::new(10, 2));
+    terminal.lock().feed(b"\x1b[?25lAAAAAAAAAA\r\nAAAAAAAAAA");
+    gfx.add_image(1, 31, 31, vec![255; 31 * 31 * 4]);
+    for pass in 0..5 {
+        gfx.begin(app.theme.background);
+        if pass < 2 { assert!(gfx.image(1, rect)); }
+        app.draw_pane(&mut gfx, id, (rect, rect), true, (m, 0.0, 0.0), (1.0, false));
+        let rows = &app.panes[&id].row_cache.rows;
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.text.len(), if pass < 2 { 0 } else { 10 }, "pass {pass}");
+            if pass == 4 { assert!(!row.dirty); }
+        }
+        assert!(app.image_deadline.is_none());
+    }
+}
+
+#[test]
+fn small_images_defer_after_eviction_and_keep_layer_order() {
+    let mut app = crate::support::ready(Default::default());
+    let id = app.focused_pane().unwrap();
+    let terminal = app.focused_terminal().unwrap();
+    let mut gfx = Gfx::new(crate::support::Mono, 64);
+    let m = app.metrics_for(&mut gfx);
+    let rect = Rect::new(0.0, 0.0, 320.0, 160.0);
+    app.prepare_pane(id, Size::new(30, 8), m);
+    terminal.lock().feed(b"\x1b[?25lA\x1b[H\x1b_Ga=T,f=24,s=1,v=1,i=1,z=-2,C=1;AQID\x1b\\");
+    let key = terminal.lock().visible_images().next().unwrap().key;
+    for (pass, expected) in [1, 2, 2, 3, 4].into_iter().enumerate() {
+        gfx.begin(app.theme.background);
+        if pass == 1 {
+            terminal.lock().feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=2,z=-1,C=1;BAUG\x1b\\\x1b_Ga=p,i=1,p=2,z=1,C=1\x1b\\");
+        }
+        if pass == 3 {
+            gfx.streamed_image(99, [63, 63], &vec![255; 63 * 63 * 4], rect, [0.0, 0.0, 1.0, 1.0]);
+            assert!(gfx.has_image(key));
+            assert!(gfx.resident_slot(key).is_none());
+        }
+        app.draw_pane(&mut gfx, id, (rect, rect), true, (m, 0.0, 0.0), (1.0, false));
+        assert_eq!(app.frame_cells.unlocked_uploads, expected);
+        if matches!(pass, 1 | 2 | 4) {
+            let range = &gfx.dl.terminals[0];
+            let images = gfx.dl.instances.iter().enumerate().filter(|(_, i)| i.kind == aster_gfx::render::kind::IMAGE).collect::<Vec<_>>();
+            assert_eq!(images.len(), 3);
+            assert!(range.contains(&images[1].0) && images[2].0 >= range.end);
+            assert_eq!(images[0].1.uv, images[2].1.uv);
+            assert_ne!(images[0].1.uv, images[1].1.uv);
+        }
+    }
+}

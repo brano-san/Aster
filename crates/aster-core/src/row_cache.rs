@@ -37,6 +37,7 @@ pub(crate) struct Row {
     pub(crate) secrets: Vec<std::ops::Range<usize>>,
     pub(crate) generation: u64,
     pub(crate) dirty: bool,
+    pub(crate) retry: bool,
     pub(crate) ink_end: usize,
     pub(crate) block: Option<(usize, u32)>,
     pub(crate) selection: Option<(usize,usize)>,

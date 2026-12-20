@@ -565,7 +565,7 @@ impl Terminal {
             for row in 0..self.size.rows {
                 let mut previous = None;
                 let mut done = false;
-                self.visible_row(row, |v| {
+                self.visible_row_with_selection(row, None, |v| {
                     if done { return; }
                     #[cfg(test)]
                     VISITED_TILES.with(|count| count.set(count.get()+1));
