@@ -122,7 +122,7 @@ fn terminal_id(pane: PaneId) -> NodeId { (pane << 4) | 9 }
 
 fn result_id(overlay: &Overlay, item: usize) -> NodeId {
     let mut hash = DefaultHasher::new();
-    (overlay.opened_at, item, &overlay.items[item].value).hash(&mut hash);
+    (overlay.opened_at, item, &overlay.items[item].action, &overlay.items[item].value).hash(&mut hash);
     (hash.finish() << 4) | 10
 }
 
@@ -375,7 +375,8 @@ impl App {
         if let Some(overlay) = &self.overlay {
             let Some(position) = overlay.shown.iter().position(|(item, _)| result_id(overlay, *item) == id) else { return };
             if matches!(action, Action::Invoke(_)) {
-                self.choose(overlay.kind, overlay.items[overlay.shown[position].0].value.clone());
+                let pick = &overlay.items[overlay.shown[position].0];
+                self.choose_row(overlay.kind, pick.value.clone(), pick.action.clone());
             } else if matches!(action, Action::SelectItem(_)) {
                 self.overlay.as_mut().expect("overlay").select(position);
                 self.preview_scheme();

@@ -35,6 +35,8 @@ pub(crate) struct Form {
 }
 
 impl Form {
+    pub(crate) fn active_index(&self) -> usize { self.active }
+
     fn new(pane: Option<PaneId>, invocation: Invocation) -> Self {
         if let Invocation::Layout(request) = &invocation {
             let fields = request.fields();

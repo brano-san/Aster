@@ -104,7 +104,6 @@ impl App {
     }
 
     pub(crate) fn request_pane_profile(&mut self, pane: PaneId, profile: String) {
-        let profile = profile.strip_prefix(crate::picker::RECENT).unwrap_or(&profile).to_owned();
         self.request_pane_change(pane, CloseTarget::PaneProfile(pane, profile));
     }
 

@@ -138,7 +138,8 @@ fn sidebars_inline_settings_and_extensions_have_separate_targets() {
     a.on_event(target.event("snippet".into()));
     assert_eq!(a.snippet_panel.as_ref().unwrap().query, "snippet");
     a.run(Action::Settings);
-    a.settings.as_mut().unwrap().editing = Some(crate::settings::InlineEdit::Setting(String::new()));
+    let key = a.settings.as_ref().unwrap().current().unwrap().key;
+    a.settings.as_mut().unwrap().editing = Some(crate::settings::InlineEdit::setting(&a.config, key, String::new()));
     insert(&mut a);
     let page = a.settings.as_mut().unwrap();
     page.show_page(crate::settings::PAGES.iter().position(|&p| p == crate::settings::EXTENSIONS).unwrap());
@@ -184,4 +185,25 @@ fn a_busy_clipboard_shows_a_notice_for_the_current_paste_only() {
     assert!(a.tab_toast.is_none());
     a.clipboard_failed(stale, &std::io::Error::other("denied"));
     assert_eq!(a.tab_toast.as_ref().map(|t| t.text.as_str()), Some("Cannot read the clipboard: denied"));
+}
+
+#[test]
+fn late_paste_stays_in_requested_parameter() {
+    for case in 0..4 {
+        let mut a = app();
+        a.invoke_template(crate::parameters::Invocation::Paste { text: "{{host}} {{path}}".into(), run: false });
+        let target = request(&mut a);
+        let tab = Event::Key { key: Key::Tab, pressed: true, mods: Mods::NONE };
+        match case {
+            0 => a.on_event(tab),
+            1 => a.choose(crate::overlay::OverlayKind::Parameters, "1".into()),
+            2 => { a.on_event(tab.clone()); a.on_event(tab); }
+            _ => {}
+        }
+        a.on_event(target.event("abc".into()));
+        a.on_event(target.event("duplicate".into()));
+        let o = a.overlay.as_ref().unwrap();
+        assert_eq!(o.query, if case == 3 { "abc" } else { "" });
+        assert!(o.items[1].hint.is_empty());
+    }
 }

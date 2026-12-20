@@ -50,3 +50,62 @@ fn closing_an_unrelated_pane_preserves_the_document_editor() {
     a.close_tab(0);
     assert_eq!(a.paste_editor.as_ref().unwrap().editor.text(), "unsaved");
 }
+
+#[test]
+fn snippet_catalog_preserves_selected_name_on_insert() {
+    let config = Config::parse("[snippets.b]\ntext='chosen'\ntags=['Тег']\n[snippets.c]\ntext='other'\ntags=['Тег']").unwrap();
+    let mut a = crate::support::ready(config);
+    a.toggle_snippet_panel();
+    a.chrome = a.tab_chrome();
+    a.snippet_filter_text("ТЕГ");
+    let mut config = a.config.clone();
+    config.snippets.insert("a".into(), config.snippets["c"].clone());
+    a.set_config(config.clone());
+    let run = Mods { shift: true, ..Mods::NONE };
+    a.snippet_key(Key::Enter, run);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes == b"chosen\r")));
+    config.snippets.remove("b");
+    a.set_config(config);
+    a.snippet_key(Key::Enter, run);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+    a.snippet_key(Key::Backspace, Mods::NONE);
+    a.snippet_key(Key::Enter, run);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes == b"other\r")));
+}
+
+#[test]
+fn snippet_draft_survives_reload_conflicts() {
+    for case in 0..5 {
+        let config = Config::parse("[snippets.check]\ntext='old'").unwrap();
+        let mut a = crate::support::ready(config);
+        a.snippet_menu_action("check".into(), Action::Settings);
+        let editor = &mut a.paste_editor.as_mut().unwrap().editor;
+        let ctrl = Mods { ctrl: true, ..Mods::NONE };
+        editor.key(Key::Char('A'), ctrl, 1, true);
+        editor.replace_selection("draft");
+        let mut config = a.config.clone();
+        match case {
+            0 => { config.snippets.clear(); }
+            1 => { let old = config.snippets.remove("check").unwrap(); config.snippets.insert("renamed".into(), old); }
+            2 => config.snippets.get_mut("check").unwrap().text = "changed".into(),
+            3 => config.version += 100,
+            _ => config.snippets.get_mut("check").unwrap().tags.push("new".into()),
+        }
+        a.set_config(config.clone());
+        a.take_effects();
+        a.paste_editor_event(&crate::input::Event::Key { key: Key::Enter, mods: ctrl, pressed: true });
+        let saved = a.take_effects().iter().any(|e| matches!(e, Effect::SaveConfig(_)));
+        assert_eq!(saved, case == 4);
+        if case == 4 {
+            assert!(a.paste_editor.is_none());
+            assert_eq!(a.config.snippets["check"].text, "draft");
+            assert_eq!(a.config.snippets["check"].tags, ["new"]);
+        } else {
+            assert_eq!(a.config.snippets, config.snippets);
+            let editor = &mut a.paste_editor.as_mut().unwrap().editor;
+            assert_eq!(editor.text(), "draft");
+            editor.key(Key::Char('Z'), ctrl, 1, true);
+            assert_eq!(editor.text(), "old");
+        }
+    }
+}

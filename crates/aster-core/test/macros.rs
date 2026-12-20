@@ -207,3 +207,23 @@ fn macro_boundary_delays_next_write_until_confirmed() {
         assert_eq!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes == b"next")), suffix == b" ");
     }
 }
+
+#[test]
+fn palette_does_not_run_reordered_macro() {
+    let mut a = app("[[macros]]\nname='build'\nsteps=['text:A']\n[[macros]]\nname='build'\nsteps=['text:B','split-right']");
+    let pane = a.focused_pane().unwrap();
+    a.panes.get_mut(&pane).unwrap().profile.cwd = Some("project".into());
+    a.open_overlay(OverlayKind::Commands);
+    a.overlay.as_mut().unwrap().set_query("build");
+    let request = a.take_effects().into_iter().find_map(|e| if let Effect::ProjectCommands(id, _) = e { Some(id) } else { None }).unwrap();
+    let mut config = a.config.clone();
+    config.macros.reverse();
+    a.set_config(config);
+    a.project_commands_loaded(request, Ok(None));
+    a.choose(OverlayKind::Commands, "macro:0".into());
+    assert_eq!(a.panes.len(), 1);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+    assert_eq!(a.overlay.as_ref().unwrap().query, "build");
+    a.choose(OverlayKind::Commands, "macro:1".into());
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Write { bytes, .. } if bytes == b"A")));
+}

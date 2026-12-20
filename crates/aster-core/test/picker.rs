@@ -325,3 +325,39 @@ fn containers_refresh_in_place_only_when_the_source_is_enabled() {
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::RefreshContainers)));
     assert!(a.overlay.as_ref().unwrap().items.iter().all(|p| !p.value.starts_with("container:")));
 }
+
+#[test]
+fn literal_profile_ids_do_not_dispatch_picker_actions() {
+    use crate::input::{Key, Mods};
+    let row = |id: &str| Profile { id: id.into(), name: id.into(), command: "shell".into(), ..Profile::default() };
+    for case in 0..4 {
+        let mut a = app(vec![row("lab"), row("recent:lab"), row("manage:")]);
+        a.open_default_tab();
+        let pane = a.focused_pane().unwrap();
+        a.set_recent(vec!["lab".into()]);
+        let kind = if case == 3 { OverlayKind::PaneProfile(pane) } else { OverlayKind::Profiles };
+        a.open_overlay(kind);
+        let o = a.overlay.as_mut().unwrap();
+        assert_eq!(o.items.iter().filter(|p| p.value == "recent:lab").count(), 2);
+        let at = o.shown.iter().position(|(i, _)| o.items[*i].profile_id() == Some("recent:lab")).unwrap();
+        o.select(at);
+        a.refresh_profile_choices();
+        assert_eq!(a.overlay.as_ref().unwrap().selected_pick().unwrap().profile_id(), Some("recent:lab"));
+        crate::support::press(&mut a, Key::Enter, Mods { ctrl: case == 1, shift: case == 2, ..Mods::NONE });
+        if case == 2 {
+            assert!(a.take_effects().iter().any(|e| matches!(e, Effect::NewProfileWindow(p) if p.id == "recent:lab")));
+        } else {
+            assert_eq!(a.panes[&a.focused_pane().unwrap()].profile.id, "recent:lab");
+        }
+    }
+    let mut a = app(vec![row("manage:")]);
+    a.open_overlay(OverlayKind::Profiles);
+    let o = a.overlay.as_mut().unwrap();
+    o.set_query("manage:");
+    o.select(o.shown.iter().position(|(i, _)| o.items[*i].profile_id() == Some("manage:")).unwrap());
+    crate::support::press(&mut a, Key::Enter, Mods::NONE);
+    assert_eq!(a.panes[&a.focused_pane().unwrap()].profile.id, "manage:");
+    let mut o = crate::overlay::Overlay::new(OverlayKind::Schemes, vec![Pick { value: "clear-recent:blue".into(), label: "Blue".into(), ..Default::default() }]);
+    o.set_query("blue");
+    assert_eq!(o.shown.len(), 1);
+}

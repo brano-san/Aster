@@ -32,7 +32,8 @@ fn a_snapshot_saves_every_tab_and_reopens_the_same_layout() {
     assert!(matches!(snapshot.tabs[0].layout, ProfileLayout::Split { .. }));
 
     let mut b = app(a.config.clone());
-    assert!(b.choose_snapshot(&format!("{OPEN}0")));
+    b.open_overlay(OverlayKind::Commands);
+    b.choose(OverlayKind::Commands, format!("{OPEN}0"));
     assert_eq!(b.tabs.len(), 2);
     assert_eq!(b.tabs[0].root.panes().len(), 2);
     assert_eq!(b.tabs[1].title.as_deref(), Some("logs"));
@@ -81,7 +82,8 @@ fn saving_again_replaces_and_forgetting_removes_the_snapshot() {
     assert_eq!(a.config.snapshots[0].tabs.len(), 2);
     let picks: Vec<_> = a.snapshot_picks().map(|p| p.label).collect();
     assert_eq!(picks, ["Open window snapshot work", "Forget window snapshot work"]);
-    assert!(a.choose_snapshot(&format!("{FORGET}0")));
+    a.open_overlay(OverlayKind::Commands);
+    a.choose(OverlayKind::Commands, format!("{FORGET}0"));
     assert!(a.config.snapshots.is_empty());
 }
 
@@ -227,4 +229,27 @@ fn snapshot_missing_first_profile_keeps_windows_and_titles() {
     assert_eq!(partial.tabs.len(), 1);
     assert_eq!(partial.tabs[0].title.as_deref(), Some("kept"));
     assert_eq!(partial.pane_profile_id(partial.tabs[0].focus), Some("local:b"));
+}
+
+#[test]
+fn stale_snapshot_pick_never_forgets_its_successor() {
+    for prefix in [OPEN, FORGET] {
+        for case in 0..3 {
+            let mut a = app(Config::default());
+            a.open_tab(Profile::new("temporary", "Temporary", "test", &[]));
+            for name in ["A", "B", "C"] { a.save_snapshot(name); }
+            if case == 2 { a.config.snapshots[2].name = "b".into(); }
+            a.open_overlay(OverlayKind::Commands);
+            let mut config = a.config.clone();
+            if case == 0 { config.snapshots.remove(0); }
+            if case == 1 { config.snapshots[1].tabs[0].title = Some("new".into()); }
+            a.set_config(config.clone());
+            a.take_effects();
+            a.choose(OverlayKind::Commands, format!("{prefix}1"));
+            assert_eq!(a.tabs.len(), 1);
+            assert_eq!(a.config.snapshots, config.snapshots);
+            assert_eq!(a.config.profiles, config.profiles);
+            assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SaveConfig(_))));
+        }
+    }
 }

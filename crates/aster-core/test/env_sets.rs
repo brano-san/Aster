@@ -39,7 +39,8 @@ fn target(command: &str, value: Value) -> (App, PaneId) {
 }
 
 fn requested(app: &mut App, id: PaneId) -> bool {
-    app.apply_env_set(id, "0");
+    app.pick_env_set();
+    app.choose(OverlayKind::EnvSets(id), "0".into());
     app.take_effects().iter().any(|e| matches!(e, Effect::ApplyEnvSet { pane, .. } if *pane == id))
 }
 
@@ -77,4 +78,26 @@ fn vault_requires_a_silent_reader() {
     assert!(!requested(&mut app, id));
     assert!(Shell::Posix.read("VAR", "marker").unwrap().contains("read -rs "));
     assert!(Shell::Fish.read("VAR", "marker").unwrap().contains("read -s "));
+}
+
+#[test]
+fn env_picker_rejects_reorder_and_restarted_pane() {
+    for case in 0..4 {
+        let (mut a, pane) = target("sh", Value::Literal("one".into()));
+        a.panes[&pane].terminal.lock().feed(b"\x1b]133;A\x07");
+        a.config.env_sets.push(Set { name: "test".into(), vars: [("VAR".into(), Value::Literal("two".into()))].into() });
+        a.pick_env_set();
+        let mut config = a.config.clone();
+        match case {
+            0 => config.env_sets.reverse(),
+            1 => config.env_sets[0] = config.env_sets[1].clone(),
+            2 => a.panes.get_mut(&pane).unwrap().generation += 1,
+            _ => config.terminal.font_size += 1.0,
+        }
+        a.set_config(config);
+        if case < 2 { assert!(a.overlay.is_none()); }
+        if a.overlay.is_some() { a.choose(OverlayKind::EnvSets(pane), "0".into()); }
+        let effects = a.take_effects();
+        assert_eq!(effects.iter().filter(|e| matches!(e, Effect::ApplyEnvSet { .. })).count(), usize::from(case == 3));
+    }
 }

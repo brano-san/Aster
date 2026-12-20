@@ -1,4 +1,6 @@
 use super::*;
+use crate::input::WheelDirection;
+use crate::input::MouseButton;
 
 fn chord(s: &str) -> Chord {
     Chord::parse(s).unwrap_or_else(|| panic!("{s}"))
@@ -45,7 +47,7 @@ fn parses_binding_strings() {
 
 #[test]
 fn chords_format_back_in_canonical_order() {
-    for s in ["Ctrl-Shift-T", "Ctrl-Alt-Left", "F11", "Ctrl--", "Ctrl-Meta-Alt-Shift-Space"] {
+    for s in ["Ctrl-Shift-T", "Ctrl-Alt-Left", "F11", "Ctrl--", "Ctrl-Meta-Alt-Shift-Space", "Apps", "Ctrl-NumPlus", "NumMinus", "NumStar", "NumSlash"] {
         assert_eq!(chord(s).to_string(), s);
     }
     assert_eq!(format_binding(&parse_binding("Ctrl-A  Ctrl-B").unwrap()), "Ctrl-A Ctrl-B");
@@ -249,4 +251,19 @@ fn one_shot_preserves_priority_and_retry_without_an_index() {
     assert_eq!(map.table_press(chord("B"), true), Outcome::Action(Action::SplitBottom));
     assert!(map.by_first.get().is_none());
     assert_eq!(map.bindings_of(&Action::SplitRight).next(), Some(&vec![chord("B")]));
+}
+
+#[test]
+fn capturable_named_keys_round_trip() {
+    for &(key, name) in crate::key_names::NAMED {
+        assert_eq!(chord(&name.to_lowercase()).key, key);
+        let binding = vec![chord("Ctrl-K"), Chord { key, mods: Mods { shift: true, ..Mods::NONE } }];
+        assert_eq!(parse_binding(&format_binding(&binding)), Some(binding));
+    }
+    for n in 1..=24 {
+        let c = Chord { key: Key::F(n), mods: Mods::NONE };
+        assert_eq!(chord(&c.to_string()), c);
+    }
+    assert_eq!(chord("Plus").key, Key::Char('='));
+    assert_eq!(chord("NumPlus").key, Key::NumPlus);
 }

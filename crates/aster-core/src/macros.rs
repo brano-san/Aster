@@ -120,14 +120,27 @@ impl App {
             source_label: format!("{} {}", m.name, m.steps.iter().map(MacroStep::text).collect::<Vec<_>>().join(" ")),
             hint: t("Run macro").into(),
             value: format!("{MACRO}{index}"),
+            action: crate::overlay::PickAction::Macro(crate::ui_target::Target { id: index, revision: self.macro_revision }),
             ..Pick::default()
         })
     }
 
-    pub(crate) fn choose_macro(&mut self, value: &str) -> bool {
-        let Some(index) = value.strip_prefix(MACRO).and_then(|index| index.parse::<usize>().ok()) else { return false };
-        self.run_macro(index);
-        true
+    pub(crate) fn choose_macro(&mut self, target: crate::ui_target::Target<usize>) {
+        if let Some(&index) = target.resolve(&self.macro_revision) {
+            self.overlay = None;
+            self.dirty = true;
+            return self.run_macro(index);
+        }
+        let rows = self.macro_picks().filter(|p| !self.config.palette.hidden_commands.contains(&p.value)).collect::<Vec<_>>();
+        if let Some(overlay) = &mut self.overlay {
+            let mut items = std::mem::take(&mut overlay.items);
+            let is_macro = |p: &Pick| matches!(p.action, crate::overlay::PickAction::Macro(_));
+            let start = items.iter().position(is_macro).unwrap_or(items.len());
+            items.retain(|p| !is_macro(p));
+            items.splice(start..start, rows);
+            overlay.replace_results(items);
+        }
+        self.output_notice(t("Macros changed. Select again."));
     }
 
     pub(crate) fn run_macro(&mut self, index: usize) {

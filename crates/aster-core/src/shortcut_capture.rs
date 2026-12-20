@@ -2,11 +2,11 @@ use crate::input::{Key, Mods};
 use crate::keymap::{Action, Binding, Chord};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Target {
     Replace,
     Add,
-    Chip(usize),
+    Chip(crate::ui_target::Target<usize, Binding>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +22,30 @@ pub(crate) enum Outcome {
     Continue,
     Cancel,
     Save,
+}
+
+pub(crate) fn capture_text(binding: &Binding) -> Option<String> {
+    let text = crate::keymap::format_binding(binding);
+    (crate::keymap::parse_binding(&text).as_ref() == Some(binding)).then_some(text)
+}
+
+impl Target {
+    pub fn updated(self, current: &[Binding], chords: &Binding) -> Option<Vec<Binding>> {
+        let mut bindings = current.to_vec();
+        match self {
+            Self::Replace => return Some(vec![chords.clone()]),
+            Self::Add => {
+                if !bindings.contains(chords) { bindings.push(chords.clone()); }
+            }
+            Self::Chip(target) => {
+                let index = *target.resolve(current.get(target.id)?)?;
+                bindings[index].clone_from(chords);
+                let mut seen = std::collections::HashSet::new();
+                bindings.retain(|b| seen.insert(b.clone()));
+            }
+        }
+        Some(bindings)
+    }
 }
 
 impl Capture {

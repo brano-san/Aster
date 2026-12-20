@@ -181,7 +181,8 @@ impl App {
                 o.selected = i;
                 if let Some(v) = o.selected_value() {
                     let kind = o.kind;
-                    self.choose(kind, v);
+                    let action = o.selected_pick().map(|p| p.action.clone()).unwrap_or_default();
+                    self.choose_row(kind, v, action);
                 }
             }
             Some(None) => {}

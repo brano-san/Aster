@@ -73,8 +73,20 @@ impl OverlayKind {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum PickAction {
+    #[default]
+    Value,
+    Profile(crate::picker::Role),
+    Environment(crate::ui_target::Target<usize>),
+    Macro(crate::ui_target::Target<usize>),
+    OpenSnapshot(crate::ui_target::Target<String>),
+    ForgetSnapshot(crate::ui_target::Target<String>),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pick {
+    pub(crate) action: PickAction,
     pub label: String,
     pub(crate) source_label: String,
     pub(crate) collected: Option<std::sync::Arc<str>>,
@@ -140,7 +152,7 @@ fn speed_pick(baud: u32) -> Pick {
 }
 
 fn quick_pick(label: String, kind: &str, value: String) -> Pick {
-    Pick { label, hint: kind.to_owned(), value, group: t("Connect").to_owned(), badge: "\u{2192}".into(), ..Pick::default() }
+    Pick { action: PickAction::Profile(crate::picker::Role::Quick), label, hint: kind.to_owned(), value, group: t("Connect").to_owned(), badge: "\u{2192}".into(), ..Pick::default() }
 }
 
 impl Overlay {
@@ -297,7 +309,7 @@ impl Overlay {
             let mut count = 0;
             self.scores.resize(self.items.len(), 0);
             for (i, p) in self.items.iter().enumerate() {
-                if p.value.starts_with(CLEAR_RECENT) { continue; }
+                if p.action == PickAction::Profile(crate::picker::Role::Clear) { continue; }
                 let mut ranges = Vec::new();
                 let score = if let Some(text) = &p.collected {
                     let score = match previous {
@@ -437,7 +449,6 @@ impl Overlay {
         self.shown.get(self.selected).map(|(i, _)| self.items[*i].value.clone())
     }
 
-    #[cfg(test)]
     pub(crate) fn selected_pick(&self) -> Option<&Pick> {
         self.shown.get(self.selected).map(|(i, _)| &self.items[*i])
     }

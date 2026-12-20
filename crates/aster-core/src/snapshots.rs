@@ -2,7 +2,8 @@ use crate::app::{App, Effect, TOAST};
 use crate::config::Config;
 use crate::i18n::{t, tf};
 use crate::notices::Toast;
-use crate::overlay::{OverlayKind, Pick};
+use crate::overlay::{OverlayKind, Pick, PickAction};
+use crate::ui_target::Target;
 use crate::profile::Profile;
 use crate::session::ProfileLayout;
 use serde::{Deserialize, Serialize};
@@ -144,21 +145,19 @@ impl App {
 
     pub(crate) fn snapshot_picks(&self) -> impl Iterator<Item = Pick> + '_ {
         self.config.snapshots.iter().enumerate().flat_map(|(index, s)| [
-            Pick { label: tf("Open window snapshot {name}", &[("name", &s.name)]), source_label: format!("Open window snapshot {}", s.name), hint: tf("{count} tabs", &[("count", &(s.tabs.len() + s.windows.iter().map(|w| w.tabs.len()).sum::<usize>()).to_string())]), value: format!("{OPEN}{index}"), ..Pick::default() },
-            Pick { label: tf("Forget window snapshot {name}", &[("name", &s.name)]), source_label: format!("Forget window snapshot {}", s.name), value: format!("{FORGET}{index}"), ..Pick::default() },
+            Pick { label: tf("Open window snapshot {name}", &[("name", &s.name)]), source_label: format!("Open window snapshot {}", s.name), hint: tf("{count} tabs", &[("count", &(s.tabs.len() + s.windows.iter().map(|w| w.tabs.len()).sum::<usize>()).to_string())]), value: format!("{OPEN}{index}"), action: PickAction::OpenSnapshot(Target { id: s.name.clone(), revision: self.snapshot_revision }), ..Pick::default() },
+            Pick { label: tf("Forget window snapshot {name}", &[("name", &s.name)]), source_label: format!("Forget window snapshot {}", s.name), value: format!("{FORGET}{index}"), action: PickAction::ForgetSnapshot(Target { id: s.name.clone(), revision: self.snapshot_revision }), ..Pick::default() },
         ])
     }
 
-    pub(crate) fn choose_snapshot(&mut self, value: &str) -> bool {
-        if let Some(index) = value.strip_prefix(OPEN).and_then(|i| i.parse::<usize>().ok()) {
-            self.open_snapshot(index);
-            true
-        } else if let Some(index) = value.strip_prefix(FORGET).and_then(|i| i.parse::<usize>().ok()) {
-            self.forget_snapshot(index);
-            true
-        } else {
-            false
-        }
+    pub(crate) fn choose_snapshot(&mut self, target: Target<String>, forget: bool) {
+        self.overlay = None;
+        self.dirty = true;
+        let mut matches = self.config.snapshots.iter().enumerate().filter(|(_, s)| s.name.eq_ignore_ascii_case(&target.id));
+        let Some((index, _)) = matches.next().filter(|_| matches.next().is_none() && target.resolve(&self.snapshot_revision).is_some()) else {
+            return self.output_notice(t("Snapshot changed or ambiguous. Select again."));
+        };
+        if forget { self.forget_snapshot(index); } else { self.open_snapshot(index); }
     }
 
     pub(crate) fn open_snapshot(&mut self, index: usize) {

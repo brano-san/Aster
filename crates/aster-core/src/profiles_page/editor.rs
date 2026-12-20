@@ -664,27 +664,38 @@ impl ProfileEditor {
 
     pub fn defaults_result(&self) -> Result<ProfileDefaults, String> { self.attributes() }
 
+    pub(super) fn replacement<'a>(&self, profiles: &'a mut [Profile]) -> Option<&'a mut Profile> {
+        let id = self.original.as_ref()?;
+        let mut rows = profiles.iter_mut().filter(|p| &p.id == id);
+        let row = rows.next()?;
+        (rows.next().is_none() && *row == self.source).then_some(row)
+    }
+
     pub fn profile_result(&self) -> Result<Profile, String> {
         let name = self.opt(Field::Name).unwrap_or_default();
         let d = self.attributes()?;
-        let highlights: Vec<_> = self.fields().filter(|f| f.id == Field::HighlightPattern)
-            .zip(self.fields().filter(|f| f.id == Field::HighlightColor))
-            .zip(self.fields().filter(|f| f.id == Field::HighlightCollect).zip(self.fields().filter(|f| f.id == Field::HighlightNotify)))
-            .filter(|((pattern, color), _)| !pattern.value.is_empty() || !color.value.is_empty())
-            .map(|((pattern, color), (collect, notify))| crate::highlights::HighlightRule {
-                pattern: pattern.value.clone(), color: color.value.clone(), collect: collect.value == "true", notify: notify.value == "true",
-            }).collect();
-        if let Some(error) = crate::highlights::compile(&highlights).1.into_iter().next() { return Err(error); }
         let mut p = Profile {
-            highlights,
-            quick_select_patterns: self.fields().filter(|f| f.id == Field::QuickPattern && !f.value.is_empty()).map(|f| f.value.clone()).collect(),
             name, group: self.opt(Field::Group), color: d.color, scheme: d.scheme, on_exit: d.on_exit.unwrap_or_default(),
-            logging: d.logging, icon: self.opt(Field::Icon), keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect, clipboard_write: d.clipboard_write,
-            hidden: self.flag(Field::Hidden) == Some(true), builtin: false, elevated: false, admin: d.admin, shell_integration: d.shell_integration,
+            icon: self.opt(Field::Icon), keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect, clipboard_write: d.clipboard_write,
+            hidden: self.flag(Field::Hidden) == Some(true), builtin: false, elevated: false, admin: d.admin,
             cwd: d.cwd, env: d.env, stream: d.stream, ssh_options: d.ssh_options, ..self.source.clone()
         };
+        if self.kind != "layout" {
+            let highlights: Vec<_> = self.fields().filter(|f| f.id == Field::HighlightPattern)
+                .zip(self.fields().filter(|f| f.id == Field::HighlightColor))
+                .zip(self.fields().filter(|f| f.id == Field::HighlightCollect).zip(self.fields().filter(|f| f.id == Field::HighlightNotify)))
+                .filter(|((pattern, color), _)| !pattern.value.is_empty() || !color.value.is_empty())
+                .map(|((pattern, color), (collect, notify))| crate::highlights::HighlightRule {
+                    pattern: pattern.value.clone(), color: color.value.clone(), collect: collect.value == "true", notify: notify.value == "true",
+                }).collect();
+            if let Some(error) = crate::highlights::compile(&highlights).1.into_iter().next() { return Err(error); }
+            p.highlights = highlights;
+            p.logging = d.logging;
+            p.quick_select_patterns = self.fields().filter(|f| f.id == Field::QuickPattern && !f.value.is_empty()).map(|f| f.value.clone()).collect();
+        }
         match self.kind {
             "local" => {
+                p.shell_integration = d.shell_integration;
                 let command = self.value(Field::Command);
                 if command != command_line(&self.source) {
                     let mut words = split_args(command).into_iter();

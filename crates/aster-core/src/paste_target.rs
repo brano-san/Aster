@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 #[derive(PartialEq, Eq)]
 enum Destination {
     Field(Field, Option<std::mem::Discriminant<crate::files::Prompt>>),
+    Parameter(crate::ui_target::Target<usize, std::time::Instant>),
     Palette(crate::overlay::OverlayKind, std::time::Instant),
     Forward(PaneId, usize),
     Sidebar(bool, crate::profile_sidebar::Focus),
@@ -85,7 +86,10 @@ impl App {
         } else if let Some(f) = &self.ssh_forward_form {
             Destination::Forward(f.pane, f.focus)
         } else if let Some(o) = &self.overlay {
-            Destination::Palette(o.kind, o.opened_at)
+            match &o.parameters {
+                Some(form) => Destination::Parameter(crate::ui_target::Target { id: form.active_index(), revision: o.opened_at }),
+                None => Destination::Palette(o.kind, o.opened_at),
+            }
         } else if let Some(dialog) = self.settings.as_ref().and_then(|p| p.vault_dialog.as_ref()) {
             Destination::Vault(self.vault_input_id, dialog.focus)
         } else if let Some(e) = self.settings.as_ref().and_then(|p| p.editor.as_ref()).filter(|e| e.password_focused()) {

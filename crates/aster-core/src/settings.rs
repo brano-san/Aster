@@ -330,7 +330,7 @@ const BLUR: Control = Control::Percent { min: 0.0, max: 1.0, step: if cfg!(windo
 
 pub const SETTINGS: &[Setting] = &[
     item(SHORTCUTS, "key-tables", "Key tables", "Named shortcut tables in inline TOML format", Control::Table),
-    item(SHORTCUTS, "palette.hidden-commands", "Hidden palette commands", "Comma-separated action IDs to hide from the command palette", Control::StringList),
+    item(SHORTCUTS, "palette.hidden-commands", "Hidden palette commands", "Enter command IDs separated by commas or as a TOML array", Control::StringList),
     item(EXTENSIONS, "extensions.index-url", "Extension index URL", "HTTPS address of the extension catalog", Control::Text),
     item(PROFILES, "terminal.profile", "Default profile for new tabs", "Shell for new tabs and windows", Control::Profiles),
     item(PROFILES, "terminal.recent-profiles", "Recent profiles", "Number of recent profiles to show; zero hides the list", Control::Number { min: 0.0, max: 100.0, step: 1.0 }),
@@ -791,10 +791,7 @@ impl VaultView {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum InlineEdit {
-    Setting(String),
-}
+pub(crate) use crate::setting_edit::InlineEdit;
 
 pub fn split_args(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1158,6 +1155,7 @@ impl SettingsPage {
             self.shown.sort_by_key(|&i| APPLICATION_ACTIONS.iter().position(|&key| SETTINGS[i].key == key).unwrap_or(APPLICATION_ACTIONS.len()));
         }
         self.deleting_scheme = None;
+        if self.restore_edit() { return; }
         self.selected = 0;
         self.scroll = 0.0;
     }
@@ -1263,7 +1261,7 @@ impl SettingsPage {
     }
 
     pub(crate) fn edit_text(&self) -> String {
-        self.editing.as_ref().map(|InlineEdit::Setting(text)| text.clone()).unwrap_or_default()
+        self.editing.as_ref().map(|edit| edit.text().to_owned()).unwrap_or_default()
     }
 
     pub(crate) fn cancel_vault_input(&mut self) {
@@ -1774,6 +1772,7 @@ impl App {
 
     fn show_profile_settings(&mut self, select: Option<&str>) {
         self.open_settings();
+        if !self.finish_inline_edit() { return; }
         let profiles = self.profile_rows();
         if let Some(page) = self.settings.as_mut() {
             page.profiles = profiles;
@@ -1809,6 +1808,7 @@ impl App {
     }
 
     pub(crate) fn show_settings_page(&mut self, k: usize) {
+        if !self.finish_inline_edit() { return; }
         let tab = self.active_scheme_tab();
         self.config_editor.focus = None;
         self.config_editor.cancel_paste();
@@ -1909,7 +1909,7 @@ impl App {
             let (selected, scroll) = (page.selected, page.scroll);
             page.launcher_installed = self.launcher_installed;
             page.refilter();
-            page.selected = selected.min(page.shown.len().saturating_sub(1));
+            if page.editing.is_none() { page.selected = selected.min(page.shown.len().saturating_sub(1)); }
             page.scroll = scroll;
         }
         self.reveal_selected();
@@ -1932,7 +1932,7 @@ impl App {
             let (selected, scroll) = (page.selected, page.scroll);
             page.default_terminal = state;
             page.refilter();
-            page.selected = selected.min(page.shown.len().saturating_sub(1));
+            if page.editing.is_none() { page.selected = selected.min(page.shown.len().saturating_sub(1)); }
             page.scroll = scroll;
         }
         self.reveal_selected();
@@ -1979,7 +1979,7 @@ impl App {
 
     pub(crate) fn close_settings(&mut self) {
         self.config_editor.cancel_paste();
-        self.commit_edit();
+        if !self.finish_inline_edit() { return; }
         self.settings = None;
         self.settings_stash = None;
         if let Some(i) = self.tabs.iter().position(|t| t.focus == crate::app::SETTINGS_PANE) {
@@ -2087,6 +2087,7 @@ impl App {
             }
             (Control::Table, Some(value)) => value.to_string(),
             (Control::StringList, Some(value)) if matches!(setting.key, "quick-select.patterns" | "terminal.font-ranges") => value.to_string(),
+            (Control::StringList, Some(Value::Array(items))) if setting.key == "palette.hidden-commands" => crate::setting_edit::display_ids(items),
             (Control::StringList, Some(Value::Array(items))) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
             (_, Some(Value::String(v))) => v.clone(),
             (_, Some(Value::Boolean(b))) => b.to_string(),
@@ -2157,7 +2158,15 @@ impl App {
             if let Some(page) = self.settings.as_mut() { page.capture = None; }
             return self.warn_read_only_config();
         }
-        let text = format_binding(&chords);
+        let current: Vec<_> = self.keymap.bindings_of(&action).cloned().collect();
+        let Some(bindings) = target.updated(&current, &chords) else {
+            self.settings.as_mut().unwrap().notice = Some(t("Shortcut changed. Select again.").into());
+            return;
+        };
+        let Some(text) = crate::shortcut_capture::capture_text(&chords) else {
+            self.settings.as_mut().unwrap().notice = Some(t("This shortcut cannot be saved. Choose another.").into());
+            return;
+        };
         let mut taken = Vec::new();
         let mut config = self.config.clone();
         for other in self.keymap.actions_for_binding(&chords).filter(|o| **o != action).collect::<BTreeSet<_>>() {
@@ -2167,18 +2176,7 @@ impl App {
                 taken.push(other.label());
             }
         }
-        let current: Vec<_> = self.keymap.bindings_of(&action).map(format_binding).collect();
-        let mut bindings = current.clone();
-        match target {
-            Target::Replace => bindings = vec![text.clone()],
-            Target::Add => { if !bindings.contains(&text) { bindings.push(text.clone()); } }
-            Target::Chip(i) => {
-                if let Some(slot) = bindings.get_mut(i) { slot.clone_from(&text); }
-                let mut seen = BTreeSet::new();
-                bindings.retain(|b| seen.insert(b.clone()));
-            }
-        }
-        if bindings != current { config.hotkeys.insert(action.id(), bindings); }
+        if bindings != current { config.hotkeys.insert(action.id(), bindings.iter().map(format_binding).collect()); }
         if config != self.config {
             self.set_config(config);
             self.push_save_config();
@@ -2359,7 +2357,7 @@ impl App {
             Key::End => self.step_choice_menu(isize::MAX),
             Key::Backspace if page.current().is_some_and(|setting| setting.control.number().is_some()) => {
                 page.choice_menu = None;
-                page.editing = Some(InlineEdit::Setting(String::new()));
+                page.editing = page.current().map(|s| InlineEdit::setting(&self.config, s.key, String::new()));
             }
             _ => {}
         }
@@ -2388,7 +2386,7 @@ impl App {
             self.list_motion.settings = Default::default();
         }
         if let Some(p) = self.settings.as_mut() {
-            p.editing = Some(InlineEdit::Setting(text));
+            p.editing = Some(InlineEdit::setting(&self.config, setting.key, text));
             p.font_replace = matches!(setting.control, Control::Font { .. });
             p.font_matches.clear();
             p.font_index = 0;
@@ -2407,7 +2405,8 @@ impl App {
     pub(crate) fn filter_fonts(&mut self) {
         let Some(page) = self.settings.as_mut() else { return };
         let Some(Control::Font { monospace }) = page.current().map(|s| s.control) else { return };
-        let Some(InlineEdit::Setting(text)) = &page.editing else { return };
+        if !page.editing_current() { return; }
+        let Some(InlineEdit::Setting { text, .. }) = &page.editing else { return };
         page.font_matches.clear();
         page.font_index = 0;
         let existing = page.font_replace.then_some(text.as_str()).filter(|value| !value.is_empty());
@@ -2421,7 +2420,7 @@ impl App {
     fn accept_font(&mut self, index: usize) {
         if let Some(page) = self.settings.as_mut() {
             if let Some(name) = page.font_matches.get(index) {
-                page.editing = Some(InlineEdit::Setting(name.clone()));
+                if let Some(edit) = &mut page.editing { edit.text_mut().clone_from(name); }
             }
         }
         self.commit_edit();
@@ -2429,17 +2428,40 @@ impl App {
 
     fn finish_inline_edit(&mut self) -> bool {
         self.commit_edit();
-        !self.settings.as_ref().is_some_and(|page| matches!(page.editing, Some(InlineEdit::Setting(_))))
+        !self.settings.as_ref().is_some_and(|page| page.editing.is_some())
     }
 
     pub(crate) fn commit_edit(&mut self) {
+        let unchanged = self.settings.as_ref().is_some_and(|page| {
+            let Some(InlineEdit::Setting { target, text }) = &page.editing else { return false };
+            page.current().is_some_and(|s| target.id == s.key && *text == self.setting_text(s))
+        });
         let Some(page) = self.settings.as_mut() else { return };
         page.choice_menu = None;
         page.font_matches.clear();
         page.font_replace = false;
-        let Some(InlineEdit::Setting(text)) = page.editing.take() else { return };
+        if page.editing.is_none() { return; }
+        if !page.editing_current() && !page.restore_edit() {
+            page.notice = Some(t("This field is unavailable. Press Esc to discard the draft.").into());
+            return;
+        }
+        let Some(InlineEdit::Setting { target, .. }) = &page.editing else {
+            page.editing = None;
+            return;
+        };
         let Some(setting) = page.current() else { return };
+        if unchanged {
+            page.editing = None;
+            self.dirty = true;
+            return;
+        }
+        if target.resolve(&get(&self.config, setting.key)).is_none() {
+            page.notice = Some(t("This setting changed. Press Esc to discard the draft.").into());
+            return;
+        }
+        let Some(InlineEdit::Setting { target, text }) = page.editing.take() else { return };
         match setting.control {
+            Control::Text if setting.key == "terminal.word-separator" => self.apply_setting(setting.key, Value::String(text)),
             Control::Text | Control::Font { .. } => self.apply_setting(setting.key, Value::String(text.trim().to_owned())),
             Control::Table => {
                 let value = toml::from_str::<toml::Table>(&format!("tables = {text}")).ok()
@@ -2449,7 +2471,7 @@ impl App {
                 if let Some(value) = value { self.apply_setting(setting.key, value); }
                 else {
                     page.notice = Some(t("Enter named tables with valid actions and shortcuts").into());
-                    page.editing = Some(InlineEdit::Setting(text));
+                    page.editing = Some(InlineEdit::Setting { target, text });
                 }
             }
             Control::StringList if setting.key == "terminal.font-ranges" => {
@@ -2459,18 +2481,15 @@ impl App {
                 if let Some(array) = array { self.apply_setting(setting.key, array); }
                 else {
                     page.notice = Some(t("Enter font ranges with valid Unicode bounds and family names").into());
-                    page.editing = Some(InlineEdit::Setting(text));
+                    page.editing = Some(InlineEdit::Setting { target, text });
                 }
             }
-            Control::StringList if setting.key == "quick-select.patterns" => {
-                let array = toml::from_str::<toml::Table>(&format!("patterns = {text}")).ok()
-                    .filter(|table| table.len() == 1).and_then(|mut table| table.remove("patterns"))
-                    .filter(|v| v.as_array().is_some_and(|items| items.iter().all(Value::is_str)));
-                if let Some(array) = array {
+            Control::StringList if setting.key == "quick-select.patterns" || (setting.key == "palette.hidden-commands" && text.trim_start().starts_with('[')) => {
+                if let Some(array) = crate::setting_edit::string_array(&text) {
                     self.apply_setting(setting.key, array);
                 } else {
-                    page.notice = Some(t("Enter a TOML array of quoted patterns").into());
-                    page.editing = Some(InlineEdit::Setting(text));
+                    page.notice = Some(if setting.key == "quick-select.patterns" { t("Enter a TOML array of quoted patterns") } else { t("Enter a TOML array of quoted command IDs") }.into());
+                    page.editing = Some(InlineEdit::Setting { target, text });
                 }
             }
             Control::StringList => {
@@ -2612,7 +2631,7 @@ impl App {
                 Key::Enter | Key::Tab => self.commit_edit(),
                 Key::Backspace => {
                     let replace = std::mem::take(&mut page.font_replace);
-                    if let Some(InlineEdit::Setting(t)) = page.editing.as_mut() {
+                    if let Some(t) = page.editing.as_mut().map(InlineEdit::text_mut) {
                         if mods.ctrl || replace {
                             t.clear();
                         } else {
@@ -2738,7 +2757,7 @@ impl App {
             let index = menu.index;
             if numeric && clean.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '%')) {
                 page.choice_menu = None;
-                page.editing = Some(InlineEdit::Setting(clean));
+                page.editing = page.current().map(|s| InlineEdit::setting(&self.config, s.key, clean));
             } else {
                 let prefix = clean.to_lowercase();
                 let len = menu.options.len();
@@ -2750,7 +2769,8 @@ impl App {
             return;
         }
         match page.editing.as_mut() {
-            Some(InlineEdit::Setting(buffer)) => {
+            Some(edit) => {
+                let buffer = edit.text_mut();
                 if std::mem::take(&mut page.font_replace) { buffer.clear(); }
                 buffer.push_str(&clean);
                 self.filter_fonts();
@@ -2869,7 +2889,7 @@ impl App {
             RowKind::Item(n) => n,
             RowKind::Section(_) => return self.commit_edit(),
         };
-        let editing_same = self.settings.as_ref().is_some_and(|p| p.selected == n && p.editing.is_some());
+        let editing_same = self.settings.as_ref().is_some_and(|p| p.selected == n && p.editing_current());
         let menu_same = self.settings.as_ref().is_some_and(|p| p.selected == n && p.choice_menu.is_some());
         let item = self.settings.as_ref().and_then(|p| p.shown.get(n).copied());
         if self.sync_settings_click(item, row, x, y, editing_same) { return; }
@@ -2907,7 +2927,8 @@ impl App {
                             keys.remove(i);
                             return self.set_shortcuts(action, Some(keys));
                         }
-                        target = Target::Chip(i);
+                        let revision = self.keymap.bindings_of(&action).nth(i).unwrap().clone();
+                        target = Target::Chip(crate::ui_target::Target { id: i, revision });
                     }
                 }
             }

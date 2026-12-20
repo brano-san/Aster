@@ -256,7 +256,7 @@ impl ChoiceMenu {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GroupEditor {
     pub original: Option<usize>,
-    original_key: Option<String>,
+    source: Option<ProfileGroup>,
     pub fields: [String; 4],
     pub defaults: BTreeMap<String, ProfileDefaults>,
     pub focus: usize,
@@ -271,7 +271,7 @@ impl GroupEditor {
         let parent = parent.and_then(|key| resolve(groups, key)).map(|i| group_key(&groups[i])).or(parent);
         Self {
             original,
-            original_key: group.map(|g| group_key(g).into()),
+            source: group.cloned(),
             fields: [group.map_or("", |g| &g.name), parent.unwrap_or_default(), group.and_then(|g| g.color.as_deref()).unwrap_or_default(), group.and_then(|g| g.icon.as_deref()).unwrap_or_default()].map(str::to_owned),
             defaults: group.map(|g| g.defaults.clone()).unwrap_or_default(),
             focus: 0,
@@ -306,7 +306,7 @@ impl GroupEditor {
 
     pub(crate) fn save(&self, config: &mut Config) -> Result<usize, String> {
         let groups = &mut config.groups;
-        if self.original.is_some_and(|i| groups.get(i).map(group_key) != self.original_key.as_deref()) {
+        if self.original.is_some_and(|i| self.source.is_none() || groups.get(i) != self.source.as_ref()) {
             return Err(t("This group has changed").into());
         }
         let [name, parent, color, icon] = self.fields.each_ref().map(|v| v.trim());

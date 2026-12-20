@@ -73,14 +73,18 @@ impl App {
         if let Some(pane) = self.focused_pane() { self.open_overlay(OverlayKind::EnvSets(pane)); }
     }
 
-    pub(crate) fn env_picks(&self) -> Vec<Pick> {
-        self.config.env_sets.iter().enumerate().map(|(i,set)| Pick { label: set.name.clone(), value: i.to_string(), ..Default::default() }).collect()
+    pub(crate) fn env_picks(&self, pane: PaneId) -> Vec<Pick> {
+        let Some(revision) = self.panes.get(&pane).map(|p| p.generation) else { return Vec::new() };
+        self.config.env_sets.iter().enumerate().map(|(i,set)| Pick { label: set.name.clone(), value: i.to_string(), action: crate::overlay::PickAction::Environment(crate::ui_target::Target { id: i, revision }), ..Default::default() }).collect()
     }
 
-    pub(crate) fn apply_env_set(&mut self, pane: PaneId, value: &str) {
+    pub(crate) fn apply_env_set(&mut self, pane: PaneId, target: crate::ui_target::Target<usize>) {
+        if !self.overlay.as_ref().is_some_and(|o| o.kind == OverlayKind::EnvSets(pane)) { return; }
         self.overlay = None;
-        let Some(p) = self.panes.get(&pane) else { return };
-        let Some(set) = value.parse::<usize>().ok().and_then(|i| self.config.env_sets.get(i)) else { return };
+        let Some(p) = self.panes.get(&pane) else { return self.env_set_failed() };
+        let Some(set) = target.resolve(&p.generation).and_then(|&i| self.config.env_sets.get(i)) else {
+            return self.output_notice(crate::i18n::t("Session changed. Select the environment set again."));
+        };
         if !set.valid() { return self.env_set_failed(); }
         let shell = if p.profile.ssh.is_some() || p.profile.is_wsl() {
             Shell::from_command(p.status.program.as_deref().unwrap_or("sh"))

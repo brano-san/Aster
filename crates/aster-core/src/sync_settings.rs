@@ -183,6 +183,7 @@ impl App {
                 page.sync.entries.clone_from(&self.sync_view.entries);
                 page.sync.delete = None;
                 page.refilter();
+                if page.editing.is_some() { continue; }
                 if let Some(index) = page.shown.iter().position(|&item| {
                     if let Some(name) = &selected_name {
                         matches!(page.sync_row(item), Some(Row::Entry(index)) if page.sync.entries[index].name == *name)
@@ -230,7 +231,8 @@ impl App {
         let Some(page) = self.settings.as_mut() else { return false };
         let Some(row) = page.current_item().and_then(|item| page.sync_row(item)) else { return false };
         if mods != Mods::NONE { return false; }
-        let editing = page.editing.is_some();
+        if page.editing.is_some() && !page.editing_current() { return false; }
+        let editing = matches!(page.editing, Some(InlineEdit::NewSyncSnapshot(_)));
         let confirming = page.sync.confirming(row);
         let buttons = row.buttons(confirming, editing);
         let button = match key {
@@ -260,7 +262,10 @@ impl App {
         let editing = editing_same && row == Row::New;
         let buttons = row.buttons(page.sync.confirming(row), editing);
         let clicked = button_rects(geometry.control, scale, buttons.len(), editing).iter().position(|rect| rect.contains(x, y));
-        if !editing { self.commit_edit(); }
+        if !editing {
+            self.commit_edit();
+            if self.settings.as_ref().is_some_and(|p| p.editing.is_some()) { return true; }
+        }
         if let Some(page) = self.settings.as_mut() {
             let Some(index) = page.shown.iter().position(|shown| *shown == item) else { return true };
             if page.sync_row(item) != Some(row) { return true; }
@@ -294,12 +299,13 @@ impl App {
             (Row::Https, Button::Upload) => Operation::Upload { name: self.config.sync.name.clone(), new: false },
             (Row::Https, Button::Token) => { self.open_vault_dialog(crate::vault_settings::DialogKind::SyncToken(self.config.sync.url.clone())); return; }
             (Row::New, Button::New) => {
-                page.editing = Some(InlineEdit::Setting(String::new()));
+                page.editing = Some(InlineEdit::NewSyncSnapshot(String::new()));
                 page.notice = None;
                 return;
             }
             (Row::New, Button::Upload) => {
-                let name = page.edit_text().trim().to_owned();
+                let Some(InlineEdit::NewSyncSnapshot(name)) = &page.editing else { return };
+                let name = name.trim().to_owned();
                 if !sync::valid_name(&name) || page.sync.entries.iter().any(|entry| entry.name.eq_ignore_ascii_case(&name)) {
                     let issue = if sync::valid_name(&name) { sync::Issue::Exists } else { sync::Issue::Name };
                     page.notice = Some(issue.message());

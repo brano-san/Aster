@@ -37,13 +37,13 @@ impl Transform {
 }
 
 pub(crate) enum Document {
-    Snippet(String),
+    Snippet(crate::ui_target::Target<String, String>),
     Note(crate::workspace_panel::Id),
 }
 
 impl Document {
     pub fn title(&self) -> &str {
-        match self { Self::Snippet(name) => name, Self::Note(_) => crate::i18n::t("Edit workspace note") }
+        match self { Self::Snippet(target) => &target.id, Self::Note(_) => crate::i18n::t("Edit workspace note") }
     }
 }
 
@@ -101,7 +101,8 @@ impl App {
     }
 
     pub(crate) fn edit_snippet(&mut self, name: String, text: String) {
-        self.open_text_editor(text, Vec::new(), false, Some(Document::Snippet(name)));
+        let target = crate::ui_target::Target { id: name, revision: text.clone() };
+        self.open_text_editor(text, Vec::new(), false, Some(Document::Snippet(target)));
     }
 
     pub(crate) fn edit_workspace_note(&mut self, id: crate::workspace_panel::Id, text: String) {
@@ -146,11 +147,16 @@ impl App {
             }
             8 | 9 => {
                 let editor = self.paste_editor.take().unwrap();
-                if let Some(document) = editor.document {
+                if let Some(document) = &editor.document {
                     if focus == 8 {
                         match document {
-                            Document::Snippet(name) => self.save_snippet_text(&name, editor.editor.text()),
-                            Document::Note(id) => if let Some(info) = self.workspace_info_mut(&id) { info.note = editor.editor.text().into(); },
+                            Document::Snippet(target) => {
+                                if !self.save_snippet_text(target, editor.editor.text()) {
+                                    self.paste_editor = Some(editor);
+                                    return;
+                                }
+                            }
+                            Document::Note(id) => if let Some(info) = self.workspace_info_mut(id) { info.note = editor.editor.text().into(); },
                         }
                     }
                 } else if focus == 8 {

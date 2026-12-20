@@ -573,3 +573,47 @@ fn parent_candidates_visit_each_link_once_and_exclude_chains_to_cycles() {
         for i in 0..groups.len() { assert_eq!(valid.contains(&i), can_parent(&groups, child, i)); }
     }
 }
+
+#[test]
+fn group_edit_detects_changed_defaults() {
+    let mut config = Config { groups: vec![group("ops", "Ops", "")], ..Config::default() };
+    let mut edit = GroupEditor::new(Some(0), &config.groups);
+    edit.fields[0] = "Renamed".into();
+    config.groups[0].defaults.insert("local".into(), ProfileDefaults { cwd: Some("new".into()), ..Default::default() });
+    let current = config.groups.clone();
+    assert!(edit.save(&mut config).is_err());
+    assert_eq!(config.groups, current);
+}
+
+#[test]
+fn renaming_layout_preserves_unrepresented_fields() {
+    let mut profile = Profile {
+        id: "pair".into(), name: "Pair".into(),
+        layout: Some(crate::session::ProfileLayout::Pane { profile: "shell".into(), cwd: None, options: Default::default() }),
+        logging: crate::logging::Overrides { folder: Some("logs".into()), ..Default::default() },
+        quick_select_patterns: vec!["word".into()],
+        highlights: vec![crate::highlights::HighlightRule { pattern: "test".into(), color: "#cc3300".into(), ..Default::default() }],
+        shell_integration: Some(false),
+        ..Default::default()
+    };
+    let mut editor = model(profile.clone());
+    set_field(&mut editor, "Name", "Renamed");
+    profile.name = "Renamed".into();
+    let config = Config { profiles: vec![editor.profile_result().unwrap()], ..Default::default() };
+    assert_eq!(Config::parse(&config.to_text()).unwrap().profiles, [profile]);
+    let remote = Profile { ssh: Some("host".into()), shell_integration: Some(true), ..Default::default() };
+    assert_eq!(model(remote).profile_result().unwrap().shell_integration, Some(true));
+}
+
+#[test]
+fn presented_profile_fields_can_still_be_cleared() {
+    let mut profile = Profile::new("shell", "Shell", "shell", &[]);
+    profile.logging.folder = Some("logs".into());
+    profile.quick_select_patterns.push("word".into());
+    let mut editor = model(profile);
+    set_field(&mut editor, "Quick select pattern", "");
+    set_field(&mut editor, "Log folder", "");
+    let edited = editor.profile_result().unwrap();
+    assert!(edited.quick_select_patterns.is_empty());
+    assert_eq!(edited.logging.folder, None);
+}

@@ -1,4 +1,4 @@
-use crate::input::{Key, Mods, MouseButton, WheelDirection};
+use crate::input::{Key, Mods};
 use crate::picker::ProfileSection;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -590,31 +590,12 @@ pub struct Chord {
 }
 
 fn key_name(name: &str) -> Option<Key> {
+    if let Some(key) = crate::key_names::parse(name) { return Some(key); }
     let key = match name.to_ascii_lowercase().as_str() {
-        "up" => Key::Up,
-        "down" => Key::Down,
-        "left" => Key::Left,
-        "right" => Key::Right,
-        "pageup" => Key::PageUp,
-        "pagedown" => Key::PageDown,
-        "home" => Key::Home,
-        "end" => Key::End,
-        "enter" | "return" => Key::Enter,
-        "escape" | "esc" => Key::Escape,
-        "backspace" => Key::Backspace,
-        "delete" | "del" => Key::Delete,
-        "insert" | "ins" => Key::Insert,
-        "tab" => Key::Tab,
-        "space" => Key::Space,
-        "mouseleft" => Key::Mouse(MouseButton::Left),
-        "mouseright" => Key::Mouse(MouseButton::Right),
-        "mousemiddle" => Key::Mouse(MouseButton::Middle),
-        "mouseback" => Key::Mouse(MouseButton::Back),
-        "mouseforward" => Key::Mouse(MouseButton::Forward),
-        "wheelup" => Key::Wheel(WheelDirection::Up),
-        "wheeldown" => Key::Wheel(WheelDirection::Down),
-        "wheelleft" => Key::Wheel(WheelDirection::Left),
-        "wheelright" => Key::Wheel(WheelDirection::Right),
+        "return" => Key::Enter,
+        "esc" => Key::Escape,
+        "del" => Key::Delete,
+        "ins" => Key::Insert,
         "plus" => Key::Char('='),
         "minus" => Key::Char('-'),
         f if f.len() > 1 && f.starts_with('f') && f[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)) => Key::F(f[1..].parse().ok()?),
@@ -682,26 +663,10 @@ impl fmt::Display for Chord {
             return Ok(());
         }
         write!(f, "{separator}")?;
+        if let Some(name) = crate::key_names::label(self.key) { return f.write_str(name); }
         match self.key {
-            Key::Up => write!(f, "Up"),
-            Key::Down => write!(f, "Down"),
-            Key::Left => write!(f, "Left"),
-            Key::Right => write!(f, "Right"),
-            Key::PageUp => write!(f, "PageUp"),
-            Key::PageDown => write!(f, "PageDown"),
-            Key::Home => write!(f, "Home"),
-            Key::End => write!(f, "End"),
-            Key::Enter => write!(f, "Enter"),
-            Key::Escape => write!(f, "Escape"),
-            Key::Backspace => write!(f, "Backspace"),
-            Key::Delete => write!(f, "Delete"),
-            Key::Insert => write!(f, "Insert"),
-            Key::Tab => write!(f, "Tab"),
-            Key::Space => write!(f, "Space"),
             Key::F(n) => write!(f, "F{n}"),
-            Key::Mouse(button) => write!(f, "Mouse{button:?}"),
             Key::Gesture(gesture, button) => write!(f, "{gesture:?}+{button:?}"),
-            Key::Wheel(direction) => write!(f, "Wheel{direction:?}"),
             Key::Char(c) => write!(f, "{c}"),
             other => write!(f, "{other:?}"),
         }

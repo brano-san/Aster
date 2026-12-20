@@ -2223,7 +2223,7 @@ fn invalid_inline_array_cannot_move_into_another_setting() {
     let page = a.settings.as_mut().unwrap();
     page.shown = vec![item("quick-select.patterns"), item("appearance.ui-font")];
     page.selected = 0;
-    page.editing = Some(InlineEdit::Setting("[".into()));
+    page.editing = Some(InlineEdit::setting(&a.config, "quick-select.patterns", "[".into()));
     let row = a.settings_geometry().unwrap().rows.into_iter().find(|r| r.kind == RowKind::Item(1)).unwrap().rect;
     a.settings_click(row.x + 8.0, row.y + row.h / 2.0);
     let page = a.settings.as_ref().unwrap();
@@ -2360,4 +2360,204 @@ fn plain_moves_reuse_measurements_until_notice_changes() {
         a.frame(&mut g, false);
         assert!(LIST_WORK.replace((0, 0)).0 > 0);
     }
+}
+
+#[test]
+fn stale_chip_cannot_steal_another_binding() {
+    for timeout in [false, true] {
+        let mut a = app();
+        a.set_shortcuts(Action::NewTab, Some(vec!["Ctrl-J".into(), "Ctrl-K".into()]));
+        select_shortcut(&mut a, "new tab");
+        let revision = a.keymap.bindings_of(&Action::NewTab).nth(1).unwrap().clone();
+        let target = Target::Chip(crate::ui_target::Target { id: 1, revision });
+        a.settings.as_mut().unwrap().capture = Some(Capture::new(Action::NewTab, target));
+        a.capture_key(Key::Char('P'), ctrl_shift('P'));
+        let mut config = a.config.clone();
+        let mut keys = config.hotkeys["new-tab"].clone();
+        if timeout { keys.reverse(); } else { keys.pop(); }
+        config.hotkeys.insert("new-tab".into(), keys);
+        a.set_config(config.clone());
+        a.take_effects();
+        if timeout { a.expire_shortcut_capture(a.shortcut_capture_deadline().unwrap()); }
+        else { a.capture_key(Key::Enter, Mods::NONE); }
+        assert_eq!(a.config.hotkeys, config.hotkeys);
+        assert!(a.settings.as_ref().unwrap().notice.is_some());
+        assert!(saved(&mut a).is_none());
+    }
+}
+
+#[test]
+fn profile_id_wins_over_another_name_in_both_orders() {
+    for reverse in [false, true] {
+        let mut a = app();
+        let mut config = a.config.clone();
+        let profile = |id: &str, name: &str| Profile { id: id.into(), name: name.into(), command: "shell".into(), ..Profile::default() };
+        config.profiles = vec![profile("a", "b"), profile("b", "Lab")];
+        if reverse { config.profiles.reverse(); }
+        config.terminal.profile = "b".into();
+        config.picker.new_tab_menu = vec!["b".into()];
+        a.set_config(config);
+        a.open_default_tab();
+        assert_eq!(a.panes[&a.focused_pane().unwrap()].profile.id, "b");
+        assert_eq!(a.filtered_profile_picks(crate::picker::ProfileFilter::TabMenu)[0].label, "Lab");
+        select_profile(&mut a, "b");
+        key(&mut a, Key::Delete);
+        key(&mut a, Key::Delete);
+        assert_eq!(a.config.terminal.profile, "b");
+        assert_eq!(a.config.profiles.len(), 1);
+        a.config.terminal.profile = "Lab".into();
+        a.edit_profile_settings_row("b");
+        a.settings.as_mut().unwrap().editor.as_mut().unwrap().tabs[0].fields[0].value = "New".into();
+        a.on_event(ctrl(Key::Enter));
+        assert_eq!(a.config.terminal.profile, "b");
+        assert_eq!(a.config.profiles[0].name, "New");
+    }
+}
+
+fn edit_background(a: &mut App) {
+    a.open_settings();
+    let page = a.settings.as_mut().unwrap();
+    page.show_page(PAGES.iter().position(|p| *p == APPEARANCE).unwrap());
+    page.selected = page.shown.iter().position(|&i| SETTINGS[i].key == "appearance.background-image").unwrap();
+    a.begin_edit();
+    a.settings_text("image.png");
+}
+
+#[test]
+fn scheme_refresh_does_not_redirect_background_path_to_font() {
+    let mut a = app();
+    let font = a.config.terminal.font.clone();
+    edit_background(&mut a);
+    a.sync_scheme_rows();
+    assert_eq!(a.settings.as_ref().unwrap().current().unwrap().key, "appearance.background-image");
+    a.settings_key(Key::Tab, Mods::NONE);
+    let config = saved(&mut a).unwrap();
+    assert_eq!(config.appearance.background_image, "image.png");
+    assert_eq!(config.terminal.font, font);
+}
+
+#[test]
+fn hidden_or_changed_setting_keeps_its_draft() {
+    let mut a = app();
+    edit_background(&mut a);
+    a.settings.as_mut().unwrap().shown.clear();
+    a.show_settings_page(0);
+    assert_eq!(a.settings.as_ref().unwrap().edit_text(), "image.png");
+    a.sync_scheme_rows();
+    let mut config = a.config.clone();
+    config.appearance.background_image = "other.png".into();
+    a.set_config(config);
+    a.commit_edit();
+    assert_eq!(a.settings.as_ref().unwrap().edit_text(), "image.png");
+    assert_eq!(a.config.appearance.background_image, "other.png");
+    assert!(saved(&mut a).is_none());
+}
+
+#[test]
+fn sync_snapshot_name_cannot_become_a_setting() {
+    let mut a = app();
+    edit_background(&mut a);
+    a.settings.as_mut().unwrap().editing = Some(InlineEdit::NewSyncSnapshot("backup".into()));
+    a.commit_edit();
+    assert_eq!(a.settings.as_ref().unwrap().edit_text(), "backup");
+    assert!(saved(&mut a).is_none());
+}
+
+#[test]
+fn saving_stale_form_does_not_restore_deleted_profile() {
+    for case in 0..3 {
+        let mut a = app();
+        let mut config = a.config.clone();
+        let profile = |id: &str| Profile { id: id.into(), name: id.into(), command: "shell".into(), ..Profile::default() };
+        config.profiles = vec![profile("first"), profile("second")];
+        a.set_config(config.clone());
+        select_profile(&mut a, "first");
+        key(&mut a, Key::Enter);
+        typed(&mut a, " edited");
+        match case {
+            0 => { config.profiles.remove(0); }
+            1 => config.profiles[0].command = "other".into(),
+            _ => config.profiles[1].command = "other".into(),
+        }
+        a.set_config(config.clone());
+        a.take_effects();
+        a.on_event(ctrl(Key::Enter));
+        if case == 2 {
+            assert_eq!(a.config.profiles[0].name, "first edited");
+            assert_eq!(a.config.profiles[1].command, "other");
+            assert!(saved(&mut a).is_some());
+        } else {
+            assert_eq!(a.config.profiles, config.profiles);
+            assert!(a.settings.as_ref().unwrap().editor.as_ref().unwrap().error.is_some());
+            assert!(saved(&mut a).is_none());
+        }
+    }
+}
+
+#[test]
+fn unchanged_word_separators_do_not_emit_save() {
+    let mut a = app();
+    a.open_settings();
+    let page = a.settings.as_mut().unwrap();
+    page.shown = vec![SETTINGS.iter().position(|s| s.key == "terminal.word-separator").unwrap()];
+    page.selected = 0;
+    let original = a.config.terminal.word_separator.clone();
+    a.begin_edit();
+    a.commit_edit();
+    assert_eq!(a.config.terminal.word_separator, original);
+    assert!(saved(&mut a).is_none());
+    a.begin_edit();
+    a.settings_key(Key::Backspace, Mods { ctrl: true, ..Mods::NONE });
+    a.settings_text(" . ");
+    a.commit_edit();
+    assert_eq!(saved(&mut a).unwrap().terminal.word_separator, " . ");
+}
+
+#[test]
+fn hidden_snippet_ids_with_commas_round_trip() {
+    let mut a = app();
+    let ids = ["snippet:foo,bar", " x ", "[id", ""].map(str::to_owned).to_vec();
+    a.config.palette.hidden_commands = ids.clone();
+    a.open_settings();
+    typed(&mut a, "hidden palette commands");
+    a.begin_edit();
+    let shown = a.settings.as_ref().unwrap().edit_text();
+    assert!(shown.starts_with('['));
+    a.commit_edit();
+    assert_eq!(a.config.palette.hidden_commands, ids);
+    assert!(saved(&mut a).is_none());
+    a.begin_edit();
+    *a.settings.as_mut().unwrap().editing.as_mut().unwrap().text_mut() = "[1]".into();
+    a.commit_edit();
+    assert!(a.settings.as_ref().unwrap().notice.is_some());
+    *a.settings.as_mut().unwrap().editing.as_mut().unwrap().text_mut() = r#"["snippet:foo,bar", " x "]"#.into();
+    a.commit_edit();
+    assert_eq!(saved(&mut a).unwrap().palette.hidden_commands, ids[..2]);
+}
+
+#[test]
+fn captured_keypad_binding_survives_reload() {
+    for k in [Key::Apps, Key::NumPlus, Key::NumMinus, Key::NumStar, Key::NumSlash] {
+        let mut a = app();
+        select_shortcut(&mut a, "new tab");
+        key(&mut a, Key::Enter);
+        let mods = Mods { ctrl: true, ..Mods::NONE };
+        a.capture_key(k, mods);
+        key(&mut a, Key::Enter);
+        let config = saved(&mut a).unwrap();
+        let mut map = crate::keymap::Keymap::new(&config.hotkeys);
+        assert_eq!(map.press(Chord { key: k, mods }), crate::keymap::Outcome::Action(Action::NewTab));
+    }
+}
+
+#[test]
+fn invalid_capture_keeps_current_binding() {
+    let mut a = app();
+    select_shortcut(&mut a, "new tab");
+    key(&mut a, Key::Enter);
+    a.capture_key(Key::F(25), Mods::NONE);
+    key(&mut a, Key::Enter);
+    assert!(a.settings.as_ref().unwrap().notice.is_some());
+    assert!(saved(&mut a).is_none());
+    assert_eq!(a.shortcut_text(Action::NewTab), "Ctrl-Shift-T");
 }

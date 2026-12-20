@@ -3,7 +3,6 @@ use crate::files::Prompt;
 use crate::input::{Key, Mods, MouseButton, PasteTarget};
 use crate::overlay::OverlayKind;
 use crate::panes::PaneId;
-use crate::settings::InlineEdit;
 use aster_gfx::render::Rect;
 use std::cell::RefCell;
 use std::ops::Range;
@@ -140,7 +139,7 @@ impl App {
             }
             if let Some(e) = &p.group_editor { return matches!(e.focus, 0 | 2 | 3).then(|| (Field::Group(e.focus), e.fields[e.focus].as_str())); }
             if let Some(e) = &p.scheme_editor { return e.fields.get(e.focus).map(|s| (Field::Scheme(e.focus), s.as_str())); }
-            if let Some(InlineEdit::Setting(t)) = &p.editing { return Some((Field::Setting(*p.shown.get(p.selected)?), t)); }
+            if let Some(edit) = &p.editing { return p.editing_current().then(|| (Field::Setting(p.shown[p.selected]), edit.text())); }
             if p.extensions_page() && (p.extensions.editing || !p.extensions.available) { return Some((Field::Extension, &p.extensions.input)); }
             return (!self.config_editor_focused()).then_some((Field::SettingsQuery(p.page), &p.query));
         }
@@ -317,7 +316,7 @@ impl App {
             }
             Field::Setting(_) => {
                 let p = self.settings.as_mut().unwrap();
-                p.editing = Some(InlineEdit::Setting(value));
+                if let Some(edit) = &mut p.editing { *edit.text_mut() = value; }
                 p.font_replace = false;
                 self.filter_fonts();
             }

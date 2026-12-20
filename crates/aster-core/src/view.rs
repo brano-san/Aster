@@ -866,7 +866,7 @@ impl App {
             #[cfg(test)]
             crate::settings::record_list_work(1, 0);
             let r = geo.row(i, panel.scroll as f32);
-            if i == panel.selected && panel.focus == crate::profile_sidebar::Focus::Tree { g.dl.round_rect(r, theme.tab_active, 4.0 * s); }
+            if Some(i) == panel.selected && panel.focus == crate::profile_sidebar::Focus::Tree { g.dl.round_rect(r, theme.tab_active, 4.0 * s); }
             else if r.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1) { g.dl.round_rect(r, theme.button_hover, 4.0 * s); }
             let y = baseline(g, r, ui);
             g.text(r.x + 8.0 * s, y, name, ui, theme.text, (r.w - 16.0 * s).max(0.0));
@@ -4139,7 +4139,7 @@ impl App {
         use crate::sync_settings::{button_rects, Button, Row};
         let s = self.ui();
         let selected = geometry.kind == crate::settings::RowKind::Item(page.selected);
-        let editing = row == Row::New && selected && page.editing();
+        let editing = row == Row::New && selected && page.editing_current();
         let confirming = page.sync.confirming(row);
         let (label, detail) = page.sync.labels(row);
         let detail = if editing { page.notice.as_deref().unwrap_or(&detail) } else { &detail };
@@ -4641,7 +4641,7 @@ impl App {
                             }
                         }
                         control => {
-                            let editing = selected && page.editing();
+                            let editing = selected && page.editing_current();
                             let open = selected && (page.choice_menu.is_some() || !page.font_matches.is_empty());
                             let dropdown = control.dropdown() || matches!(control, Control::Font { .. });
                             control_box(g, c, theme, s, enabled && c.contains(mx, my), editing || open);

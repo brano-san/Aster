@@ -2,8 +2,28 @@ use crate::app::{App, Effect};
 use crate::config::Config;
 use crate::i18n::t;
 use crate::keymap::Action;
-use crate::overlay::{Pick, CLEAR_RECENT, MANAGE};
+use crate::overlay::{OverlayKind, Pick, PickAction, CLEAR_RECENT, MANAGE};
 use crate::profile::Profile;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Role { Saved, Recent, Quick, System, Group, Manage, Clear, More }
+
+impl Role {
+    fn id(self, value: &str) -> Option<&str> {
+        match self {
+            Self::Saved => Some(value),
+            Self::Recent => value.strip_prefix(RECENT),
+            _ => None,
+        }
+    }
+}
+
+impl Pick {
+    pub(crate) fn profile_id(&self) -> Option<&str> {
+        let PickAction::Profile(role) = self.action else { return None };
+        role.id(&self.value)
+    }
+}
 
 pub(crate) const SYSTEM_SHELL: &str = "system-shell:";
 pub const RECENT: &str = "recent:";
@@ -189,7 +209,12 @@ fn group_of(p: &Profile, config: &crate::config::Config) -> (u32, String) {
 
 fn pick(p: &Profile, group: String, rank: u32, value: String) -> Pick {
     let (badge, tint) = badge(p);
-    Pick { label: p.name.clone(), hint: detail(p), value, group, rank, badge: badge.into_owned(), tint: Some(tint), ..Pick::default() }
+    Pick { action: PickAction::Profile(Role::Saved), label: p.name.clone(), hint: detail(p), value, group, rank, badge: badge.into_owned(), tint: Some(tint), ..Pick::default() }
+}
+
+pub(crate) fn explicit_default<'a>(profiles: &'a [Profile], key: &str) -> Option<&'a Profile> {
+    if key.is_empty() { return None; }
+    profiles.iter().find(|p| p.id == key).or_else(|| profiles.iter().find(|p| p.name == key))
 }
 
 impl App {
@@ -212,17 +237,40 @@ impl App {
         }
     }
 
-    pub(crate) fn selected_profile(&self, value: &str) -> Option<Profile> {
-        if value == SYSTEM_SHELL { return self.system_shell().cloned(); }
-        if let Some(text) = value.strip_prefix(crate::overlay::QUICK) {
+    pub(crate) fn selected_profile(&self, role: Role, value: &str) -> Option<Profile> {
+        if role == Role::System { return self.system_shell().cloned(); }
+        if role == Role::Quick {
+            let text = value.strip_prefix(crate::overlay::QUICK)?;
             return crate::quick_connect::QuickTarget::parse(text, None, self.ssh.is_some())?.0.profile(self.ssh.as_deref());
         }
-        let id = value.strip_prefix(RECENT).unwrap_or(value);
+        let id = role.id(value)?;
         self.profiles.iter().find(|p| p.id == id).cloned()
     }
 
+    pub(crate) fn choose_profile_row(&mut self, kind: OverlayKind, role: Role, value: &str) {
+        self.overlay = None;
+        self.dirty = true;
+        if let OverlayKind::PaneProfile(pane) = kind {
+            if let Some(id) = role.id(value) { self.request_pane_profile(pane, id.to_owned()); }
+            return;
+        }
+        match role {
+            Role::Saved | Role::Recent => {
+                if let Some(id) = role.id(value) { self.open_profile_by_id(id); }
+            }
+            Role::Quick | Role::System => {
+                if let Some(profile) = self.selected_profile(role, value) { self.open_tab(profile); }
+            }
+            Role::Group => {
+                if let Some(key) = value.strip_prefix(crate::profile_group::OPEN) { self.request_profile_group(key); }
+            }
+            Role::Manage => self.run(Action::ManageProfiles),
+            Role::Clear => self.run(Action::ClearRecentProfiles),
+            Role::More => self.open_overlay(OverlayKind::Profiles),
+        }
+    }
+
     pub(crate) fn refresh_profile_choices(&mut self) {
-        use crate::overlay::OverlayKind;
         let Some(overlay) = &self.overlay else { return };
         let items = match overlay.kind {
             OverlayKind::Profiles => {
@@ -242,10 +290,10 @@ impl App {
             }
             _ => return,
         };
-        let selected = overlay.selected_value();
+        let selected = overlay.selected_pick().map(|p| (p.action.clone(), p.value.clone()));
         let overlay = self.overlay.as_mut().unwrap();
         overlay.replace_results(items);
-        if let Some(at) = overlay.shown.iter().position(|(i, _)| Some(&overlay.items[*i].value) == selected.as_ref()) { overlay.select(at); }
+        if let Some(at) = overlay.shown.iter().position(|(i, _)| selected.as_ref().is_some_and(|(action, value)| &overlay.items[*i].action == action && &overlay.items[*i].value == value)) { overlay.select(at); }
     }
 
     pub(crate) fn profile_picks(&self) -> Vec<Pick> {
@@ -260,10 +308,10 @@ impl App {
         let mut picks = Vec::new();
         let recent: Vec<&Profile> = self.recent.iter().filter_map(|id| self.profiles.iter().find(|p| &p.id == id && visible(p))).take(self.config.terminal.recent_profiles).collect();
         for p in &recent {
-            picks.push(pick(&crate::profile::effective(p, &self.config), t("Recent").to_owned(), 1, format!("{RECENT}{}", p.id)));
+            picks.push(Pick { action: PickAction::Profile(Role::Recent), ..pick(&crate::profile::effective(p, &self.config), t("Recent").to_owned(), 1, format!("{RECENT}{}", p.id)) });
         }
         if !recent.is_empty() && matches!(filter, ProfileFilter::All) {
-            picks.push(Pick { label: t("Clear recent profiles").to_owned(), value: CLEAR_RECENT.into(), group: t("Recent").to_owned(), rank: 1, badge: "\u{00D7}".into(), ..Pick::default() });
+            picks.push(Pick { label: t("Clear recent profiles").to_owned(), action: PickAction::Profile(Role::Clear), value: CLEAR_RECENT.into(), group: t("Recent").to_owned(), rank: 1, badge: "\u{00D7}".into(), ..Pick::default() });
         }
         let mut rest: Vec<(u32, String, Pick)> = self
             .profiles
@@ -279,7 +327,7 @@ impl App {
             if let Some(shell) = self.system_shell().filter(|p| visible(p)) {
                 let group = t("Built-in").to_owned();
                 let (badge, tint) = badge(shell);
-                rest.insert(0, (4, String::new(), Pick { value: SYSTEM_SHELL.into(), label: t("Default shell").into(), group, rank: 4, badge: badge.into_owned(), tint: Some(tint), ..Default::default() }));
+                rest.insert(0, (4, String::new(), Pick { action: PickAction::Profile(Role::System), value: SYSTEM_SHELL.into(), label: t("Default shell").into(), group, rank: 4, badge: badge.into_owned(), tint: Some(tint), ..Default::default() }));
             }
         }
         rest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -289,23 +337,23 @@ impl App {
             let multiple = picks.last().is_some_and(|p| p.group == row.group);
             let action = if last && multiple && !matches!(filter, ProfileFilter::SinglePane | ProfileFilter::Section(_)) {
                 self.profile_group_key(&row.value).map(|key| Pick {
-                    label: t("Open all").into(), group: row.group.clone(), rank, value: format!("{}{key}", crate::profile_group::OPEN), ..Pick::default()
+                    label: t("Open all").into(), group: row.group.clone(), rank, action: PickAction::Profile(Role::Group), value: format!("{}{key}", crate::profile_group::OPEN), ..Pick::default()
                 })
             } else { None };
             picks.push(row);
             picks.extend(action);
         }
         if matches!(filter, ProfileFilter::All) {
-            picks.push(Pick { label: t("Manage profiles").to_owned(), value: MANAGE.into(), rank: 9, badge: "\u{2699}".into(), ..Pick::default() });
+            picks.push(Pick { label: t("Manage profiles").to_owned(), action: PickAction::Profile(Role::Manage), value: MANAGE.into(), rank: 9, badge: "\u{2699}".into(), ..Pick::default() });
         }
         self.mark_default_profile(&mut picks);
         picks
     }
 
     fn mark_default_profile(&self, picks: &mut [Pick]) {
-        if let Some(profile) = self.default_profile() {
+        if let Some(profile) = self.default_profile_ref() {
             for pick in picks {
-                pick.default_profile = pick.value.strip_prefix(RECENT).unwrap_or(&pick.value) == profile.id;
+                pick.default_profile = pick.profile_id() == Some(profile.id.as_str());
             }
         }
     }
@@ -315,7 +363,8 @@ impl App {
         for entry in &self.config.picker.new_tab_menu {
             let chosen: Vec<&Profile> = match entry.strip_prefix("group:") {
                 Some(group) => self.profiles.iter().filter(|p| visible(p) && p.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(group.trim()))).collect(),
-                None => self.profiles.iter().filter(|p| visible(p) && (p.id == *entry || p.name.eq_ignore_ascii_case(entry.trim()))).take(1).collect(),
+                None => self.profiles.iter().find(|p| visible(p) && p.id == *entry)
+                    .or_else(|| self.profiles.iter().find(|p| visible(p) && p.name.eq_ignore_ascii_case(entry.trim()))).into_iter().collect(),
             };
             let group = entry.strip_prefix("group:").map(str::trim).unwrap_or_default().to_owned();
             for profile in chosen {
@@ -325,12 +374,11 @@ impl App {
             }
         }
         self.mark_default_profile(&mut picks);
-        picks.push(Pick { label: t("More profiles…").to_owned(), value: MORE_PROFILES.into(), rank: 9, ..Pick::default() });
+        picks.push(Pick { label: t("More profiles…").to_owned(), action: PickAction::Profile(Role::More), value: MORE_PROFILES.into(), rank: 9, ..Pick::default() });
         picks
     }
 
-    pub(crate) fn profile_edit_address(&self, value: &str, provider: Option<crate::quick_connect::Provider>) -> Option<String> {
-        let id = value.strip_prefix(RECENT).unwrap_or(value);
+    pub(crate) fn profile_edit_address(&self, id: &str, provider: Option<crate::quick_connect::Provider>) -> Option<String> {
         let profile = crate::profile::effective(self.profiles.iter().find(|p| p.id == id)?, &self.config);
         if let Some(ssh) = profile.ssh {
             return Some(if provider == Some(crate::quick_connect::Provider::Ssh) { ssh } else { format!("ssh://{ssh}") });

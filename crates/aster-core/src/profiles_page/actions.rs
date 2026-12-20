@@ -71,7 +71,7 @@ impl SettingsPage {
 
 impl App {
     pub(crate) fn profile_rows(&self) -> Vec<ProfileRow> {
-        let default = self.default_profile().map(|p| p.id);
+        let default = self.default_profile_ref().map(|p| p.id.clone());
         let mut rows: Vec<_> = self.profiles.iter().map(|p| {
             let (badge, tint) = crate::picker::badge(&effective(p, &self.config));
             let detail = match (&p.ssh, &p.serial, &p.socket) {
@@ -106,6 +106,7 @@ impl App {
         page.profile_actions = profile_actions;
         page.groups.clone_from(&self.config.groups);
         page.refilter();
+        if page.editing.is_some() { return; }
         page.selected = selected.min(page.shown.len().saturating_sub(1));
         page.scroll = scroll;
         if let Some(id) = profile { page.select_profile_id(&id); }
@@ -132,8 +133,9 @@ impl App {
     }
 
     pub(crate) fn edit_profile_settings_row(&mut self, id: &str) {
-        let Some(mut profile) = self.profiles.iter().find(|p| p.id == id).cloned() else { return };
-        let original = self.config.profiles.iter().any(|p| p.id == id).then(|| id.to_owned());
+        let source = self.config.profiles.iter().find(|p| p.id == id);
+        let Some(mut profile) = source.or_else(|| self.profiles.iter().find(|p| p.id == id)).cloned() else { return };
+        let original = source.map(|p| p.id.clone());
         if original.is_none() {
             profile.name = tf("{name} (copy)", &[("name", &profile.name)]);
         }
@@ -327,8 +329,10 @@ impl App {
                     page.notice = Some(t("Detected profiles cannot be deleted; copy one with Enter instead").into());
                 } else if self.confirm_profile_delete(format!("profile/{}", row.id), tf("Press Del again to delete {name}", &[("name", &row.name)])) {
                     let mut config = self.config.clone();
+                    if crate::picker::explicit_default(&self.profiles, &config.terminal.profile).is_some_and(|p| p.id == row.id) {
+                        config.terminal.profile.clear();
+                    }
                     config.profiles.retain(|p| p.id != row.id);
-                    if config.terminal.profile == row.id || config.terminal.profile == row.name { config.terminal.profile.clear(); }
                     self.persist_profiles(config);
                 }
             }
@@ -411,10 +415,23 @@ impl App {
                     Ok(p) => p,
                     Err(error) => { editor.error = Some(error); return; }
                 };
-                profile.id = editor.original.clone().unwrap_or_else(|| self.custom_profile_id(&profile.name));
-                let id = profile.id.clone();
-                if let Some(p) = config.profiles.iter_mut().find(|p| p.id == id) { *p = profile; }
-                else { config.profiles.push(profile); }
+                let id = if let Some(id) = editor.original.clone() {
+                    let Some(current) = editor.replacement(&mut config.profiles) else {
+                        editor.error = Some(t("Profile changed or was deleted. Reopen it before saving.").into());
+                        return;
+                    };
+                    if crate::picker::explicit_default(&self.profiles, &config.terminal.profile).is_some_and(|p| p.id == id && p.name != profile.name) {
+                        config.terminal.profile.clone_from(&id);
+                    }
+                    profile.id.clone_from(&id);
+                    *current = profile;
+                    id
+                } else {
+                    let id = self.custom_profile_id(&profile.name);
+                    profile.id.clone_from(&id);
+                    config.profiles.push(profile);
+                    id
+                };
                 self.close_profile_modal();
                 self.persist_profiles(config);
                 if let Some(page) = &mut self.settings {

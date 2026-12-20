@@ -358,6 +358,8 @@ pub(crate) struct Metrics {
 pub struct App {
     pub local_hms: fn(u64) -> Option<[u16; 3]>,
     pub(crate) font_plan: std::sync::Arc<aster_gfx::font_plan::FontPlan>,
+    pub(crate) macro_revision: u64,
+    pub(crate) snapshot_revision: u64,
     pub(crate) config: Config,
     pub(crate) secret_patterns: Option<std::sync::Arc<crate::secret_mask::Patterns>>,
     pub(crate) last_mask_mode: crate::config::MaskSecrets,
@@ -594,6 +596,8 @@ impl App {
                 crate::config::MaskSecrets::Off => crate::config::MaskSecrets::ScreenAndCopies,
                 mode => mode,
             },
+            macro_revision: 0,
+            snapshot_revision: 0,
             config,
             profiles,
             detected,
@@ -1195,6 +1199,13 @@ impl App {
         }
         let tab_rules_changed = self.config.tab_rules != config.tab_rules || self.config.terminal.header_user_vars != config.terminal.header_user_vars;
         self.settings_display.clear();
+        if self.overlay.as_ref().is_some_and(|o| matches!(o.kind, OverlayKind::EnvSets(_))) && self.config.env_sets != config.env_sets {
+            self.overlay = None;
+            self.output_notice(crate::i18n::t("Environment sets changed. Select again."));
+        }
+        if self.config.macros != config.macros { self.macro_revision = self.macro_revision.wrapping_add(1); }
+        if self.config.snapshots != config.snapshots { self.snapshot_revision = self.snapshot_revision.wrapping_add(1); }
+        let snippets_changed = self.snippet_panel.is_some() && self.config.snippets != config.snippets;
         self.config = config;
         if tab_rules_changed {
             self.tab_matchers = crate::tab_rules::compile(&self.config.tab_rules);
@@ -1224,7 +1235,7 @@ impl App {
             self.refresh_profile_choices();
         }
         if sidebar_changed { self.sync_profile_sidebar(); }
-        self.refresh_snippets();
+        if snippets_changed { self.refresh_snippets(true); }
         self.update_announcer(self.clock());
         if activity_changed { self.reset_activity_tracking(); }
         if schemes_changed || extensions_changed { self.refresh_extension_schemes(); }
@@ -1278,9 +1289,12 @@ impl App {
         ids.iter().find_map(|id| self.detected.iter().find(|p| p.id == *id))
     }
 
+    pub(crate) fn default_profile_ref(&self) -> Option<&Profile> {
+        crate::picker::explicit_default(&self.profiles, &self.config.terminal.profile).or_else(|| self.profiles.first())
+    }
+
     pub fn default_profile(&self) -> Option<Profile> {
-        let id = &self.config.terminal.profile;
-        self.profiles.iter().find(|p| !id.is_empty() && (p.id == *id || p.name == *id)).or_else(|| self.profiles.first()).cloned()
+        self.default_profile_ref().cloned()
     }
 
     pub fn open_default_tab(&mut self) {
@@ -2413,7 +2427,6 @@ impl App {
                 }
             }
             SettingsTab(page) if page < crate::settings::PAGES.len() => {
-                self.commit_edit();
                 self.open_settings();
                 self.show_settings_page(page);
             }
@@ -2562,7 +2575,7 @@ impl App {
             }
             OverlayKind::Matches(pane) => self.matched_picks(pane),
             OverlayKind::SavedCommands(_) => Vec::new(),
-            OverlayKind::EnvSets(_) => self.env_picks(),
+            OverlayKind::EnvSets(pane) => self.env_picks(pane),
             OverlayKind::TypeSecret(_) => self.secret_picks(),
             OverlayKind::Workspaces | OverlayKind::DeleteWorkspace => self.workspace_picks(),
             OverlayKind::WorkspaceName { .. } | OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName | OverlayKind::SnippetName | OverlayKind::TransferCollision(_) | OverlayKind::MacroConfirm | OverlayKind::RenameSnippet | OverlayKind::DeleteSnippet | OverlayKind::Parameters | OverlayKind::ImportSchemes | OverlayKind::TerminalImport(_) => Vec::new(),
@@ -2609,8 +2622,25 @@ impl App {
         self.dirty = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn choose(&mut self, kind: OverlayKind, value: String) {
-        if let OverlayKind::EnvSets(pane) = kind { return self.apply_env_set(pane, &value); }
+        let action = self.overlay.as_ref().and_then(|o| o.items.iter().find(|p| p.value == value)).map(|p| p.action.clone()).unwrap_or_default();
+        self.choose_row(kind, value, action);
+    }
+
+    pub(crate) fn choose_row(&mut self, kind: OverlayKind, value: String, action: crate::overlay::PickAction) {
+        use crate::overlay::PickAction;
+        match action {
+            PickAction::OpenSnapshot(target) => return self.choose_snapshot(target, false),
+            PickAction::ForgetSnapshot(target) => return self.choose_snapshot(target, true),
+            PickAction::Macro(target) => return self.choose_macro(target),
+            PickAction::Environment(target) => {
+                if let OverlayKind::EnvSets(pane) = kind { self.apply_env_set(pane, target); }
+                return;
+            }
+            PickAction::Profile(role) => return self.choose_profile_row(kind, role, &value),
+            PickAction::Value => {}
+        }
         if let OverlayKind::FindFile(pane) = kind { return self.choose_file_hit(pane, &value, false); }
         if let OverlayKind::SavedCommands(pane) = kind { return self.choose_saved_command(pane, &value, false, false); }
         if let OverlayKind::SshPorts(pane) = kind {
@@ -2701,26 +2731,14 @@ impl App {
                 self.choose_tab_pick(&value);
             }
             OverlayKind::Commands => {
-                if self.choose_tab_pick(&value) || self.choose_snippet(&value, false) || self.choose_macro(&value) || self.choose_snapshot(&value) {
+                if self.choose_tab_pick(&value) || self.choose_snippet(&value, false) {
                     return;
                 }
                 if let Some(a) = Action::from_id(&value) {
                     self.run(a);
                 }
             }
-            OverlayKind::Profiles | OverlayKind::TabProfiles if value.starts_with(crate::profile_group::OPEN) => {
-                self.request_profile_group(&value[crate::profile_group::OPEN.len()..]);
-            }
-            OverlayKind::Profiles | OverlayKind::TabProfiles if value == crate::picker::SYSTEM_SHELL || value.starts_with(crate::overlay::QUICK) => {
-                if let Some(profile) = self.selected_profile(&value) { self.open_tab(profile); }
-            }
-            OverlayKind::Profiles if value == crate::overlay::MANAGE => self.run(Action::ManageProfiles),
-            OverlayKind::Profiles if value == crate::overlay::CLEAR_RECENT => self.run(Action::ClearRecentProfiles),
-            OverlayKind::TabProfiles if value == crate::picker::MORE_PROFILES => self.open_overlay(OverlayKind::Profiles),
-            OverlayKind::Profiles | OverlayKind::TabProfiles => {
-                self.open_profile_by_id(value.strip_prefix(crate::picker::RECENT).unwrap_or(&value));
-            }
-            OverlayKind::PaneProfile(pane) => self.request_pane_profile(pane, value),
+            OverlayKind::Profiles | OverlayKind::TabProfiles | OverlayKind::PaneProfile(_) => {}
             OverlayKind::TabColors => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.color = (!value.is_empty()).then_some(value);
@@ -2803,7 +2821,8 @@ impl App {
             Key::PageDown => o.step(8),
             Key::Backspace if o.kind == OverlayKind::Profiles && o.query_text().is_empty() => {
                 let provider = o.quick_provider();
-                let address = o.selected_value().and_then(|value| self.profile_edit_address(&value, provider));
+                let id = o.selected_pick().and_then(Pick::profile_id).map(str::to_owned);
+                let address = id.and_then(|id| self.profile_edit_address(&id, provider));
                 if let (Some(address), Some(o)) = (address, self.overlay.as_mut()) {
                     o.set_query(&address);
                 }
@@ -2813,16 +2832,20 @@ impl App {
                 self.session_search_edited();
             }
             Key::Enter if mods.shift && matches!(o.kind, OverlayKind::Profiles | OverlayKind::TabProfiles) => {
-                let value = o.selected_value().unwrap_or_default();
-                if let Some(profile) = self.selected_profile(&value) {
+                let Some(pick) = o.selected_pick() else { return };
+                let crate::overlay::PickAction::Profile(role) = pick.action else { return };
+                let value = pick.value.clone();
+                if let Some(profile) = self.selected_profile(role, &value) {
                     self.overlay = None;
                     if self.profiles.iter().any(|p| p.id == profile.id) { self.note_recent(&profile.id); }
                     self.push(Effect::NewProfileWindow(Box::new(profile)));
                 }
             }
             Key::Enter if mods.ctrl && o.kind == OverlayKind::Profiles => {
-                let value = o.selected_value().unwrap_or_default();
-                if let Some(p) = self.selected_profile(&value) {
+                let Some(pick) = o.selected_pick() else { return };
+                let crate::overlay::PickAction::Profile(role) = pick.action else { return };
+                let value = pick.value.clone();
+                if let Some(p) = self.selected_profile(role, &value) {
                     self.overlay = None;
                     if self.profiles.iter().any(|entry| entry.id == p.id) { self.note_recent(&p.id); }
                     self.split_with(Side::Right, p);
@@ -2837,7 +2860,8 @@ impl App {
                         return self.choose_type_secret(pane, &v, mods.shift);
                     }
                     if mods.shift && kind == OverlayKind::Commands && self.choose_snippet(&v, true) { return; }
-                    self.choose(kind, v);
+                    let action = self.overlay.as_ref().and_then(Overlay::selected_pick).map(|p| p.action.clone()).unwrap_or_default();
+                    self.choose_row(kind, v, action);
                 }
             }
             Key::Char('V') if mods.ctrl => self.request_paste(),
