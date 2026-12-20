@@ -1,12 +1,45 @@
 use super::*;
 
 #[test]
+fn completed_swap_with_retained_backup_allows_next_update() {
+    let dir = unique(&std::env::temp_dir(), ".dir").unwrap();
+    fs::create_dir(&dir).unwrap();
+    let live = dir.join("a");
+    fs::write(&live, b"before").unwrap();
+    let saved = std::cell::OnceCell::new();
+    swap_with(&dir, &[("a".into(), b"first".to_vec())], |backup, _| {
+        saved.set(backup.to_owned()).unwrap();
+        Err(io::ErrorKind::WouldBlock.into())
+    }).unwrap();
+    swap(&dir, &[("a".into(), b"second".to_vec())]).unwrap();
+    assert_eq!(fs::read(saved.get().unwrap()).unwrap(), b"before");
+    assert_eq!(fs::read(&live).unwrap(), b"second");
+    for slot in 0..=crate::update::OLD_SLOTS { fs::write(crate::update::old_name(&live, slot), "held").unwrap(); }
+    swap(&dir, &[("a".into(), b"third".to_vec())]).unwrap();
+    assert_eq!(fs::read(&live).unwrap(), b"third");
+    assert_eq!(fs::read(crate::update::old_name(&live, 0)).unwrap(), b"held");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn installation_excludes_current_and_previous_owners() {
+    let dir = unique(&std::env::temp_dir(), ".dir").unwrap();
+    fs::create_dir(&dir).unwrap();
+    let owner = Installation::begin(&dir, &[]).unwrap();
+    assert!(Installation::begin(&dir, &[]).is_err());
+    assert!(fs::create_dir(dir.join(".aster-update")).is_err());
+    drop(owner);
+    drop(Installation::begin(&dir, &[]).unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn changed_publication_keeps_recovery_copy_outside_cleanup_slots() {
     let dir = unique(&std::env::temp_dir(), ".dir").unwrap();
     fs::create_dir(&dir).unwrap();
     let live = dir.join("a");
     fs::write(&live, b"before").unwrap();
-    let lock = Installation::begin(&dir).unwrap();
+    let lock = Installation::begin(&dir, &[]).unwrap();
     let mut entry = Entry::stage(&lock, live.clone(), b"after").unwrap();
     entry.publish(&lock).unwrap();
     #[cfg(windows)]
@@ -31,7 +64,7 @@ fn shutdown_waits_for_update_publication_or_rollback() {
         fs::write(&live, b"before").unwrap();
         let publication = crate::update::Publication::default();
         let permit = publication.begin().unwrap();
-        let lock = Installation::begin(&dir).unwrap();
+        let lock = Installation::begin(&dir, &[]).unwrap();
         let mut entry = Entry::stage(&lock, live.clone(), b"after").unwrap();
         entry.publish(&lock).unwrap();
         let waiting = publication.close();
@@ -46,7 +79,7 @@ fn shutdown_waits_for_update_publication_or_rollback() {
         drop(lock);
         drop(permit);
         assert_eq!(fs::read(&live).unwrap(), if rollback { b"before".as_slice() } else { b"after" });
-        drop(Installation::begin(&dir).unwrap());
+        drop(Installation::begin(&dir, &[]).unwrap());
         fs::remove_dir_all(dir).unwrap();
         assert!(blocked);
         assert!(waiting.unwrap().recv().is_err());

@@ -2,6 +2,90 @@ use super::*;
 use aster_core::{app::App, config::Config, keymap::Action, profile::Profile, session::WindowState};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+fn final_save_retries_after_queue_acceptance() {
+    let (jobs, worker) = LocalSpawns::new().unwrap();
+    let mut store = Store::start(|_| Ok(()), |_, _| {}).unwrap();
+    let (events, order) = unbounded();
+    let save = crate::restart::FinalSave::capture(None, drag_state);
+    let writes = events.clone();
+    assert!(store.full(&jobs, move || {
+        save.commit(|state| {
+            let mut first = true;
+            save_with(state, |bytes| {
+                writes.send(String::from_utf8(bytes.to_vec()).unwrap()).unwrap();
+                if std::mem::take(&mut first) { Err(io::ErrorKind::WouldBlock.into()) } else { Ok(()) }
+            }, |duration| assert_eq!(duration, Duration::from_millis(20)))
+        }).unwrap();
+        save.commit(|_| unreachable!()).unwrap();
+    }));
+    assert!(jobs.enqueue_save(move || events.send("stop".into()).unwrap()));
+    drop(store);
+    drop(jobs);
+    worker.finish();
+    let expected = drag_state().to_text();
+    assert_eq!(order.try_iter().collect::<Vec<_>>(), [expected.clone(), expected, "stop".into()]);
+}
+
+#[test]
+fn final_save_retry_is_bounded_and_skips_permanent_failures() {
+    for (kind, expected) in [(io::ErrorKind::PermissionDenied, 1), (io::ErrorKind::Interrupted, 4)] {
+        let mut attempts = 0;
+        let mut total = Duration::ZERO;
+        let result = retry_final(|| { attempts += 1; Err(kind.into()) }, |delay| total += delay);
+        assert_eq!(result.unwrap_err().kind(), kind);
+        assert_eq!(attempts, expected);
+        assert!(total <= Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn unsupported_session_survives_checkpoint_exit_and_restart() {
+    for (restore, closed) in [(true, true), (false, true), (false, false)] {
+        assert!(parse_startup(r#"{"version":2,"windows":[]}"#, restore, closed).is_none());
+    }
+    let mut state = drag_state();
+    let root = &mut state.windows[0].tabs[0].root;
+    let leaf = root.clone();
+    for _ in 0..260 {
+        *root = aster_core::session::NodeState::Split { vertical: false, ratio: 0.5, expanded: None,
+            a: Box::new(leaf.clone()), b: Box::new(std::mem::replace(root, leaf.clone())) };
+    }
+    let path = crate::update_files::unique(&std::env::temp_dir(), ".json").unwrap();
+    std::fs::write(&path, "{}").unwrap();
+    assert!(persist(&path, &state).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn failed_startup_read_preserves_previous_snapshot() {
+    let dir = crate::update_files::unique(&std::env::temp_dir(), ".sessions").unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("session.json");
+    let original = drag_state().to_text();
+    for bytes in [original.as_bytes(), b"{", &[255], br#"{"windows":[{"tabs":[{"root":{"kind":"future"},"focus":0}]}]}"#] {
+        std::fs::write(&path, bytes).unwrap();
+        let (destination, state) = load(path.clone(), true, true, |path| {
+            if bytes == original.as_bytes() { Err(io::ErrorKind::WouldBlock.into()) } else { std::fs::read_to_string(path) }
+        });
+        assert_eq!(state, SessionState::default());
+        assert!(destination.restart_path().is_none());
+        assert!(destination.warning().is_some());
+        persist(destination.path(), &state).unwrap();
+        save(destination.path(), &mut drag_state()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_to_string(destination.path()).unwrap(), original);
+    }
+    for missing in [true, false] {
+        if missing { std::fs::remove_file(&path).unwrap(); }
+        let (target, _) = load(path.clone(), true, true, |p| std::fs::read_to_string(p));
+        assert_eq!(target.restart_path(), Some(path.as_path()));
+        persist(target.path(), &drag_state()).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn drag_state() -> SessionState {
     let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "a", &[])], true, None, Arc::new(|| {}));
     app.open_default_tab();

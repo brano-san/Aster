@@ -15,6 +15,9 @@ use std::thread::{self, JoinHandle};
 
 const MANIFEST: &str = "extension.toml";
 
+#[path = "extension_recovery.rs"]
+pub(crate) mod recovery;
+
 pub enum Event {
     Snapshot(Arc<Snapshot>),
     Actions { extension: String, source: crate::extension_actions::Source },
@@ -295,7 +298,8 @@ impl State {
         let root = root.ok_or(Error::Folder)?;
         let package = Package::read(bytes)?;
         let id = package.manifest.id.clone();
-        let registry = scan(root, &self.disabled);
+        let _lock = recovery::lock(root)?;
+        let registry = scan_locked(root, &self.disabled);
         if registry.duplicate_ids.contains(&id) {
             return Err(Error::DuplicateId(id));
         }
@@ -309,6 +313,7 @@ impl State {
 
     fn remove(&mut self, root: Option<&Path>, id: &str) -> Result<(), Error> {
         let root = root.ok_or(Error::Folder)?;
+        let _lock = recovery::lock(root)?;
         let path = self.directory(id)?.to_owned();
         if !direct_subdirectory(root, &path) {
             return Err(Error::Outside);
@@ -376,12 +381,24 @@ fn direct_subdirectory(root: &Path, directory: &Path) -> bool {
 }
 
 fn scan(root: &Path, disabled: &[String]) -> Registry {
+    if let Err(error) = root.symlink_metadata() {
+        if error.kind() == ErrorKind::NotFound { return Registry::default(); }
+    }
+    let _lock = match recovery::lock(root) {
+        Ok(lock) => lock,
+        Err(error) => return Registry { errors: vec![ScanError { directory: root.into(), error: Error::Io(error).message() }], ..Registry::default() },
+    };
+    scan_locked(root, disabled)
+}
+
+fn scan_locked(root: &Path, disabled: &[String]) -> Registry {
     let dirs = match fs::read_dir(root) {
         Ok(dirs) => dirs,
         Err(error) if error.kind() == ErrorKind::NotFound => return Registry::default(),
         Err(error) => return Registry { errors: vec![ScanError { directory: root.into(), error: Error::Io(error).message() }], ..Registry::default() },
     };
     let mut sources = Vec::new();
+    let mut backups = Vec::new();
     let mut errors = Vec::new();
     for dir in dirs {
         let path = match dir {
@@ -392,6 +409,10 @@ fn scan(root: &Path, disabled: &[String]) -> Registry {
                 continue;
             }
         };
+        if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(recovery::PREFIX)) {
+            backups.push(path);
+            continue;
+        }
         if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(STAGING_PREFIX)) || !direct_subdirectory(root, &path) {
             continue;
         }
@@ -400,6 +421,7 @@ fn scan(root: &Path, disabled: &[String]) -> Registry {
             Err(error) => errors.push(ScanError { directory: path, error: error.message() }),
         }
     }
+    recovery::recover(root, backups, &mut sources, &mut errors);
     let mut registry = Registry::scan_with(sources, disabled, |error| Error::Manifest(error).message());
     registry.errors.append(&mut errors);
     registry

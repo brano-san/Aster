@@ -95,15 +95,29 @@ pub(crate) fn old_name(live: &Path, k: usize) -> PathBuf {
     with_suffix(live, &if k == 0 { ".old".to_owned() } else { format!(".old{k}") })
 }
 
-fn old_files(exe: &Path) -> Vec<PathBuf> {
+fn installation_files(exe: &Path) -> Vec<PathBuf> {
     let paths = std::iter::once(exe.to_owned());
     #[cfg(windows)]
     let paths = paths.chain(CONSOLE_FILES.map(|name| exe.with_file_name(name)));
-    paths.flat_map(|path| (0..=OLD_SLOTS).map(move |k| old_name(&path, k))).collect()
+    paths.collect()
+}
+
+fn old_files(exe: &Path) -> Vec<PathBuf> {
+    installation_files(exe).into_iter().flat_map(|path| (0..=OLD_SLOTS).map(move |k| old_name(&path, k))).collect()
+}
+
+fn installation(exe: &Path) -> io::Result<Installation> {
+    Installation::begin(exe.parent().unwrap_or(Path::new(".")), &installation_files(exe))
 }
 
 pub fn remove_old(exe: &Path) {
-    let Ok(_lock) = Installation::begin(exe.parent().unwrap_or(Path::new("."))) else { return };
+    let _lock = match installation(exe) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!("update cleanup skipped for {}: {error}", exe.display());
+            return;
+        }
+    };
     for old in old_files(exe) {
         let _ = fs::remove_file(old);
     }
@@ -166,13 +180,18 @@ pub fn install_elevated(archive: &Path, signature: &str, public_key: &str, exe: 
     let bytes = read_local(archive, MAX_ARCHIVE, &mut |_, _| true).map_err(download_error)?;
     verify(&bytes, &signature, public_key)?;
     unpack(&bytes, exe)?;
-    let Ok(_lock) = Installation::begin(exe.parent().unwrap_or(Path::new("."))) else { return Ok(()) };
+    let Ok(_lock) = installation(exe) else { return Ok(()) };
     for old in old_files(exe) {
         if fs::remove_file(&old).is_err() && fs::symlink_metadata(&old).is_ok() {
             delete_at_reboot(&old);
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+pub fn setup_lock(exe: &Path) -> io::Result<Box<dyn Send>> {
+    Ok(Box::new(installation(exe)?))
 }
 
 pub fn install_from_command_line<P: Platform>(archive: Option<&String>, signature: Option<&String>) -> i32 {

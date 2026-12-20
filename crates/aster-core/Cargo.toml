@@ -13,5 +13,5 @@ aster-proto = { workspace = true, features = ["update"] }
 aster-gfx.workspace = true
 aster-vt.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 toml = { workspace = true, features = ["display"] }

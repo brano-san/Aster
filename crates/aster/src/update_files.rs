@@ -2,26 +2,53 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-pub struct Installation(PathBuf);
+#[path = "update_journal.rs"]
+mod journal;
+
+pub struct Installation {
+    interrupted: bool,
+    _owner: File,
+    work: PathBuf,
+    marker: PathBuf,
+}
 
 impl Installation {
-    pub fn begin(dir: &Path) -> io::Result<Self> {
-        let path = dir.join(".aster-update");
+    pub fn begin(dir: &Path, targets: &[PathBuf]) -> io::Result<Self> {
+        #[cfg(windows)]
+        use aster_platform_windows::config_lock;
+        #[cfg(target_os = "linux")]
+        use aster_platform_linux::config_lock;
+        let owner = config_lock::try_lock(&dir.join(".aster-update.lock"))?.ok_or(io::ErrorKind::WouldBlock)?;
+        let marker = dir.join(".aster-update");
+        journal::recover(dir, &marker, targets)?;
+        let work = unique(dir, ".update")?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.recursive(false).create(&path)?;
-        Ok(Self(path))
+        builder.recursive(false).create(&work)?;
+        let operation = work.join("operation");
+        let name = work.file_name().unwrap().as_encoded_bytes();
+        let result = exclusive(&operation, name).and_then(|file| {
+            drop(file);
+            fs::hard_link(&operation, &marker)
+        });
+        if let Err(error) = result {
+            let _ = fs::remove_file(operation);
+            let _ = fs::remove_dir(work);
+            return Err(error);
+        }
+        Ok(Self { interrupted: false, _owner: owner, work, marker })
     }
 }
 
 impl Drop for Installation {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir(&self.0) {
-            tracing::warn!("update files retained at {}: {error}", self.0.display());
+        if self.interrupted { return; }
+        if let Err(error) = journal::finish(&self.work, &self.marker) {
+            tracing::warn!("update files retained at {}: {error}", self.work.display());
         }
     }
 }
@@ -77,7 +104,7 @@ fn vacant(path: &Path) -> bool {
 
 impl<'a> Entry<'a> {
     fn stage(lock: &Installation, live: PathBuf, bytes: &'a [u8]) -> io::Result<Self> {
-        let staged = unique(&lock.0, ".new")?;
+        let staged = unique(&lock.work, ".new")?;
         let handle = Some(exclusive(&staged, bytes)?);
         let entry = Self { live, staged, handle, bytes, backup: None, published: false };
         #[cfg(unix)]
@@ -112,9 +139,14 @@ impl<'a> Entry<'a> {
         self.verify(&self.staged)?;
         if !vacant(&self.live) {
             if !fs::symlink_metadata(&self.live)?.is_file() { return Err(io::Error::other("invalid update destination")); }
-            let old = (0..=crate::update::OLD_SLOTS).map(|k| crate::update::old_name(&self.live, k))
-                .find(|path| vacant(path)).ok_or_else(|| io::Error::other("no free backup slot"))?;
-            let saved = unique(&lock.0, ".backup")?;
+            let slots = || (0..=crate::update::OLD_SLOTS).map(|k| crate::update::old_name(&self.live, k));
+            let old = match slots().find(|path| vacant(path)) {
+                Some(path) => path,
+                None if slots().all(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_file())) => unique(&lock.work, ".retained")?,
+                None => return Err(io::Error::other("no free backup slot")),
+            };
+            let saved = self.staged.with_extension("backup");
+            if !vacant(&saved) { return Err(io::ErrorKind::AlreadyExists.into()); }
             fs::rename(&self.live, &saved)?;
             self.backup = Some((saved, old));
         }
@@ -138,17 +170,24 @@ impl<'a> Entry<'a> {
 }
 
 pub fn swap(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    let lock = Installation::begin(dir).map_err(|error| format!("{}: {error}", dir.join(".aster-update").display()))?;
+    swap_with(dir, files, |saved, old| fs::rename(saved, old))
+}
+
+fn swap_with(dir: &Path, files: &[(String, Vec<u8>)], retain: impl Fn(&Path, &Path) -> io::Result<()>) -> Result<(), String> {
+    if files.iter().any(|(name, _)| Path::new(name).file_name() != Some(name.as_ref())) { return Err("invalid installation name".into()); }
+    let targets: Vec<_> = files.iter().map(|(name, _)| dir.join(name)).collect();
+    let mut lock = Installation::begin(dir, &targets).map_err(|error| format!("{}: {error}", dir.join(".aster-update").display()))?;
     let mut staged = Vec::new();
     for (name, bytes) in files {
-        if Path::new(name).file_name() != Some(name.as_ref()) { return Err("invalid installation name".into()); }
         staged.push(Entry::stage(&lock, dir.join(name), bytes).map_err(|e| format!("{name}: {e}"))?);
     }
+    journal::prepare(&lock.work, &staged).map_err(|error| error.to_string())?;
     for i in 0..staged.len() {
         if let Err(error) = staged[i].publish(&lock) {
             let mut reason = format!("{}: {error}", staged[i].live.display());
             for entry in staged[..=i].iter_mut().rev() {
                 if let Err(error) = entry.rollback() {
+                    lock.interrupted = true;
                     reason.push_str(&format!("; rollback {}: {error}", entry.live.display()));
                     if let Some((saved, _)) = &entry.backup {
                         reason.push_str(&format!("; backup: {}", saved.display()));
@@ -158,9 +197,13 @@ pub fn swap(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
             return Err(reason);
         }
     }
+    if let Err(error) = journal::complete(&lock.work) {
+        tracing::warn!("update backups retained at {}: {error}", lock.work.display());
+        return Ok(());
+    }
     for entry in &staged {
         if let Some((saved, old)) = &entry.backup {
-            if !vacant(old) || fs::rename(saved, old).is_err() {
+            if !vacant(old) || retain(saved, old).is_err() {
                 tracing::warn!("update backup retained: {}", saved.display());
             }
         }

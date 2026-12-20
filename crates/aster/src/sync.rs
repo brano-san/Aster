@@ -21,6 +21,16 @@ pub enum Event {
     Finished(Result<Report, Issue>),
 }
 
+fn baseline_target(preferences: &Preferences, primary: &str) -> u64 {
+    let (folder, repository, _) = preferences.store_addresses();
+    fingerprint((preferences.backend, folder.trim(), repository.trim(), primary, &preferences.parts))
+}
+
+fn matching_baseline(text: &str, prefs: &Preferences, primary: &str, target: u64) -> Option<Baseline> {
+    let base: Baseline = serde_json::from_str(text).ok()?;
+    (base.target == target || base.target == fingerprint((prefs.backend, prefs.folder.trim(), prefs.repository.trim(), primary, &prefs.parts))).then_some(base)
+}
+
 impl Worker {
     pub fn start<P: aster_platform::Platform>(path: Option<PathBuf>, access: Arc<Mutex<crate::config_file::ConfigAccess>>, post: impl Fn(Event) + Send + 'static) -> io::Result<Self> {
         let (tx, rx) = crossbeam_channel::unbounded::<Request>();
@@ -121,7 +131,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
     let parts = &preferences.parts;
     let snapshot = sync::extract_at(&local, parts, machine, now).map_err(Issue::Snapshot)?;
     let state_path = dir.join("sync-state.json");
-    let target = fingerprint((preferences.backend, preferences.folder.trim(), preferences.repository.trim(), primary, parts));
+    let target = baseline_target(preferences, primary);
     let local_fingerprint = |text: &str| sync::extract_at(text, parts, "", 0).map(fingerprint).map_err(Issue::Snapshot);
     let mut merge_into = None;
     let mut current_remote = None;
@@ -132,7 +142,8 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
             let candidate = remote.as_deref().map(|remote| sync::merge(&local, remote, parts).map_err(Issue::Snapshot)).transpose()?;
             let current = local_fingerprint(&local)?;
             let differs = candidate.as_deref().map(local_fingerprint).transpose()?.is_none_or(|merged| merged != current);
-            let baseline = read(&state_path)?.and_then(|text| serde_json::from_str::<Baseline>(&text).ok()).filter(|base| base.target == target);
+            let state = read(&state_path)?;
+            let baseline = state.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target));
             let identical = remote.as_deref().is_some_and(|remote| sync::same_snapshot(remote, &snapshot));
             let direction = if identical {
                 Direction::Nothing
@@ -142,7 +153,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
                 sync::decide(local, remote, 0)
             } else if !differs {
                 Direction::Nothing
-            } else if last_synced == 0 {
+            } else if last_synced == 0 || state.is_some() {
                 sync::decide(u64::from(remote.is_none() || current != local_fingerprint("")?), u64::from(remote.is_some()), 0)
             } else {
                 let saved = remote.as_deref().map(sync::metadata).transpose().map_err(Issue::Snapshot)?.map_or(0, |meta| meta.saved);
@@ -315,18 +326,19 @@ fn git_head(root: &Path, reference: &str) -> Result<Option<String>, Issue> {
     Ok(output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().into()))
 }
 
-fn git_revision_file(root: &Path, revision: &str, file: &str) -> Result<Option<String>, Issue> {
-    let output = git(root, "show", ["show", &format!("{revision}:{file}")])?;
-    if !output.status.success() { return Ok(None); }
-    String::from_utf8(output.stdout).map(Some).map_err(|_| Issue::Git("show"))
-}
+#[path = "sync_recovery.rs"]
+mod recovery;
 
 fn recover_checkout(dir: &Path, root: &Path, repository: &str, local: &str, upstream: &str) -> Result<Vec<String>, Issue> {
     let common = git(root, "merge-base", ["merge-base", local, upstream])?;
-    let ancestor = common.status.success().then(|| String::from_utf8_lossy(&common.stdout).trim().to_owned());
-    if ancestor.as_deref().is_some_and(|base| base == local || base == upstream) { return Err(Issue::Git("pull")); }
-    let changes = if let Some(ancestor) = &ancestor {
-        git_ok(root, "diff", ["diff", "--name-only", "--no-renames", "-z", ancestor, local, "--", STORE_DIR])?
+    let ancestor = match common.status.code() {
+        Some(0) => Some(std::str::from_utf8(&common.stdout).map_err(|_| Issue::Git("merge-base"))?.trim()),
+        Some(1) if common.stdout.is_empty() && common.stderr.is_empty() => None,
+        _ => return Err(Issue::Git("merge-base")),
+    };
+    if ancestor.is_some_and(|base| base == local || base == upstream || base.is_empty()) { return Err(Issue::Git("pull")); }
+    let changes = if let Some(base) = ancestor {
+        git_ok(root, "diff", ["diff", "--name-status", "--no-renames", "-z", base, local, "--", STORE_DIR])?
     } else {
         git_ok(root, "ls-tree", ["ls-tree", "-r", "--name-only", "-z", local, "--", STORE_DIR])?
     };
@@ -339,21 +351,10 @@ fn recover_checkout(dir: &Path, root: &Path, repository: &str, local: &str, upst
         }
     }
     let store = Store { root: pending.join(STORE_DIR), git: true, recovered: Vec::new() };
-    let mut conflicts = Vec::new();
-    for file in changes.stdout.split(|&byte| byte == 0).filter_map(|bytes| std::str::from_utf8(bytes).ok()) {
-        let Some(name) = file.strip_prefix("aster-sync/").and_then(|file| file.strip_suffix(".toml")).filter(|name| sync::valid_name(name)) else { continue };
-        let previous = ancestor.as_deref().map(|base| git_revision_file(root, base, file)).transpose()?.flatten();
-        let local = git_revision_file(root, local, file)?;
-        let remote = store.read(name)?;
-        if remote == local { continue; }
-        let machine = local.as_deref().and_then(|text| sync::metadata(text).ok()).map_or_else(machine_name, |meta| meta.machine);
-        match (local, remote == previous) {
-            (Some(local), true) => store.write(name, &local, false, &machine)?,
-            (Some(local), false) => conflicts.push(conflict_copy(&store, name, &local, &machine, seconds(SystemTime::now()))?),
-            (None, true) => store.delete(name, &machine)?,
-            (None, false) => {}
-        }
-    }
+    let conflicts = recovery::apply(&store, &pending.join(".git/aster-recovery"), &changes.stdout, ancestor, local, |revision, file| {
+        let output = git_ok(root, "show", ["show", &format!("{revision}:{file}")])?;
+        String::from_utf8(output.stdout).map_err(|_| Issue::Git("show"))
+    })?;
     checkout.publish(root, true)?;
     Ok(conflicts)
 }

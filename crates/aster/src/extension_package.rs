@@ -149,10 +149,14 @@ pub struct Staging(PathBuf);
 
 impl Staging {
     fn new(root: &Path) -> Result<Self, Error> {
+        Self::create(root, STAGING_PREFIX)
+    }
+
+    fn create(root: &Path, prefix: &str) -> Result<Self, Error> {
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(root)?;
         loop {
-            let path = root.join(format!("{STAGING_PREFIX}{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+            let path = root.join(format!("{prefix}{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -164,13 +168,14 @@ impl Staging {
     pub fn place(self, root: &Path, destination: &Path, updating: bool) -> Result<(), Error> {
         if !updating {
             if destination.symlink_metadata().is_ok() { return Err(Error::Exists); }
-            return fs::rename(&self.0, destination).map_err(Error::Io);
+            return crate::extensions::recovery::place(&self.0, destination).map_err(Error::Io);
         }
-        let backup = Self::new(root)?;
+        let backup = Self::create(root, crate::extensions::recovery::PREFIX)?;
+        crate::extensions::recovery::record(root, &backup.0, destination, &self.0)?;
         let original = backup.0.join("original");
         fs::rename(destination, &original)?;
-        if let Err(error) = fs::rename(&self.0, destination) {
-            if let Err(rollback) = fs::rename(&original, destination) {
+        if let Err(error) = crate::extensions::recovery::place(&self.0, destination) {
+            if let Err(rollback) = crate::extensions::recovery::place(&original, destination) {
                 let path = backup.0.display().to_string();
                 std::mem::forget(backup);
                 return Err(Error::Restore(path,format!("{error}, {rollback}")));

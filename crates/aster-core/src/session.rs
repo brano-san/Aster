@@ -3,7 +3,20 @@ use crate::panes::{Axis, Node, PaneId};
 use crate::profile::Profile;
 use serde::{Deserialize, Serialize};
 
+#[path = "session_tree.rs"]
+mod tree;
+
 pub const BUFFER_LINES: usize = 1000;
+
+pub fn recovery_warning(file: &str) -> String {
+    crate::i18n::tf("Cannot read session.json. Saving to {file} until the next launch.", &[("file", file)])
+}
+
+impl App {
+    pub fn warn_session_recovery(&mut self, text: String) {
+        self.toast(text, std::time::Duration::from_secs(8));
+    }
+}
 
 #[cfg(test)]
 thread_local! { static CAPTURED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -73,6 +86,7 @@ impl WindowState {
 pub struct TabState {
     #[serde(default)]
     pub pinned: bool,
+    #[serde(with = "tree")]
     pub root: NodeState,
     pub focus: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]

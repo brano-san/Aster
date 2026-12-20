@@ -35,13 +35,17 @@ impl Default for Preferences {
 }
 
 impl Preferences {
-    pub fn same_store(&self, other: &Self) -> bool {
-        self.backend == other.backend && match self.backend {
-            Backend::Off => true,
-            Backend::Folder => self.folder == other.folder,
-            Backend::Git => self.repository == other.repository,
-            Backend::Https => self.url == other.url,
+    pub fn store_addresses(&self) -> (&str, &str, &str) {
+        match self.backend {
+            Backend::Off => ("", "", ""),
+            Backend::Folder => (&self.folder, "", ""),
+            Backend::Git => ("", &self.repository, ""),
+            Backend::Https => ("", "", &self.url),
         }
+    }
+
+    pub fn same_store(&self, other: &Self) -> bool {
+        self.backend == other.backend && self.store_addresses() == other.store_addresses()
     }
 
     pub fn same_target(&self, other: &Self) -> bool {

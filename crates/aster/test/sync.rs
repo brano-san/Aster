@@ -1,10 +1,10 @@
 use super::*;
 use std::process::Command;
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-    fn new() -> Self { Self::at(unix_nanos()) }
+    pub(super) fn new() -> Self { Self::at(unix_nanos()) }
 
     fn at(stamp: u128) -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -122,6 +122,51 @@ fn git_recovers_a_rejected_push_and_keeps_both_snapshots() {
     assert_eq!(b.read("Shared").unwrap(), Some(winner));
     let conflict = b.list().unwrap().into_iter().find(|entry| entry.name.starts_with("Shared (conflict ")).unwrap();
     assert_eq!(b.read(&conflict.name).unwrap(), Some(loser));
+}
+
+#[test]
+fn inactive_address_change_keeps_content_baseline() {
+    for backend in [Backend::Folder, Backend::Git] {
+        let mut prefs = Preferences { backend, folder: "store".into(), repository: "repo".into(), ..Default::default() };
+        let original = prefs.clone();
+        let target = baseline_target(&prefs, "Shared");
+        let encode = |target| serde_json::to_string(&Baseline { target, local: 1, remote: Some(2) }).unwrap();
+        let legacy = encode(fingerprint((backend, "store", "repo", "Shared", &prefs.parts)));
+        assert!(matching_baseline(&legacy, &prefs, "Shared", target).is_some());
+        if backend == Backend::Folder { prefs.repository.clear(); } else { prefs.folder.clear(); }
+        assert!(prefs.same_target(&original));
+        assert_eq!(baseline_target(&prefs, "Shared"), target);
+        assert!(matching_baseline(&encode(target), &prefs, "Shared", target).is_some());
+        assert!(matching_baseline(&legacy, &prefs, "Shared", target).is_none());
+        if backend == Backend::Folder { prefs.folder.push(' '); } else { prefs.repository.push(' '); }
+        assert!(!prefs.same_target(&original));
+        assert_eq!(baseline_target(&prefs, "Shared"), target);
+    }
+}
+
+#[test]
+fn unknown_baseline_never_overwrites_older_remote_snapshot() {
+    use aster_core::config::Config;
+    use aster_core::sync::Part;
+    for invalid in [false, true] {
+        let dir = TempDir::new();
+        let path = dir.0.join("config.toml");
+        let store = Store::folder(&dir.0).unwrap();
+        let access = Mutex::new(crate::config_file::ConfigAccess::default());
+        let mut config = Config::default();
+        config.appearance.opacity = 0.6;
+        config.sync = Preferences { backend: Backend::Folder, folder: dir.0.to_string_lossy().into_owned(), name: "Shared".into(),
+            automatic: true, last_synced: 20, parts: vec![Part::Appearance], ..Default::default() };
+        fs::write(&path, config.to_text()).unwrap();
+        let remote = sync::extract_at("[appearance]\nopacity = 0.8\n", &[Part::Appearance], "Laptop", 10).unwrap();
+        store.write("Shared", &remote, true, "Laptop").unwrap();
+        let target = baseline_target(&config.sync, "Shared") ^ 1;
+        let state = serde_json::to_string(&Baseline { target, local: 1, remote: None }).unwrap();
+        fs::write(dir.0.join("sync-state.json"), if invalid { "{" } else { &state }).unwrap();
+        let report = perform(&path, &access, "Desk", &config.sync, Operation::Automatic).unwrap();
+        assert!(report.applied && report.conflict.is_some());
+        assert_eq!(store.read("Shared").unwrap(), Some(remote));
+    }
 }
 
 #[test]

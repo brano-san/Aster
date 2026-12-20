@@ -346,7 +346,7 @@ fn update_replaces_the_console_pair_and_cleans_old_files_with_the_executable() {
 }
 
 fn installed_names(old: bool) -> Vec<String> {
-    let mut files = vec![BINARY.to_owned(), "data".to_owned()];
+    let mut files = vec![".aster-update.lock".to_owned(), BINARY.to_owned(), "data".to_owned()];
     if old { files.push(format!("{BINARY}.old")); }
     #[cfg(windows)]
     files.extend(CONSOLE_FILES.map(str::to_owned));

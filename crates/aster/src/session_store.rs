@@ -92,7 +92,50 @@ pub fn saved_windows(windows: impl Iterator<Item = aster_core::session::WindowSt
     }
 }
 
+#[derive(Clone)]
+pub enum Destination {
+    Primary(std::path::PathBuf),
+    Recovery(std::path::PathBuf),
+}
+
+impl Destination {
+    pub fn path(&self) -> &Path {
+        match self { Self::Primary(path) | Self::Recovery(path) => path }
+    }
+
+    pub fn warning(&self) -> Option<String> {
+        match self {
+            Self::Primary(_) => None,
+            Self::Recovery(path) => Some(aster_core::session::recovery_warning(&path.file_name()?.to_string_lossy())),
+        }
+    }
+
+    pub fn restart_path(&self) -> Option<&Path> {
+        match self { Self::Primary(path) => Some(path), Self::Recovery(_) => None }
+    }
+}
+
+pub fn load(path: std::path::PathBuf, restore: bool, closed: bool, read: impl FnOnce(&Path) -> io::Result<String>) -> (Destination, SessionState) {
+    let result = match read(&path) {
+        Ok(text) => parse_startup(&text, restore, closed).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SessionState::default()),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(state) => (Destination::Primary(path), state),
+        Err(error) => {
+            let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            let recovery = path.with_file_name(format!("session-recovery-{time:x}.json"));
+            tracing::warn!("cannot load {}: {error}, saving separately to {}", path.display(), recovery.display());
+            (Destination::Recovery(recovery), SessionState::default())
+        }
+    }
+}
+
 pub fn parse_startup(text: &str, restore: bool, closed: bool) -> Option<SessionState> {
+    #[derive(serde::Deserialize)]
+    struct Format { version: Option<u32> }
+    if serde_json::from_str::<Format>(text).ok()?.version.is_some_and(|version| version != 1) { return None; }
     if restore {
         let mut state = SessionState::parse(text)?;
         state.windows = saved_windows(state.windows.into_iter(), closed);
@@ -245,12 +288,40 @@ pub fn restart(result: io::Result<()>, exe: std::path::PathBuf) -> Result<std::p
 }
 
 pub fn save(path: &Path, state: &mut SessionState) -> io::Result<()> {
+    save_with(state, |bytes| aster_platform::atomic_file::write::<crate::Native>(path, bytes), std::thread::sleep)
+}
+
+fn save_with(state: &mut SessionState, mut write: impl FnMut(&[u8]) -> io::Result<()>, pause: impl FnMut(Duration)) -> io::Result<()> {
     state.resolve_folders();
-    persist(path, state)
+    let text = encode(state)?;
+    retry_final(|| write(text.as_bytes()), pause)
+}
+
+fn retry_final(mut write: impl FnMut() -> io::Result<()>, mut pause: impl FnMut(Duration)) -> io::Result<()> {
+    for delay in [20, 80, 200] {
+        match write() {
+            Err(error) if temporary(&error) => pause(Duration::from_millis(delay)),
+            result => return result,
+        }
+    }
+    write()
+}
+
+fn temporary(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(32 | 33)) { return true; }
+    matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        | io::ErrorKind::ResourceBusy | io::ErrorKind::ExecutableFileBusy)
+}
+
+fn encode(state: &SessionState) -> io::Result<String> {
+    let text = serde_json::to_string(state).map_err(io::Error::other)?;
+    if SessionState::parse(&text).is_none() { return Err(io::ErrorKind::InvalidData.into()); }
+    Ok(text)
 }
 
 pub fn persist(path: &Path, state: &SessionState) -> io::Result<()> {
-    aster_platform::atomic_file::write::<crate::Native>(path, state.to_text().as_bytes())
+    aster_platform::atomic_file::write::<crate::Native>(path, encode(state)?.as_bytes())
 }
 
 #[cfg(test)]

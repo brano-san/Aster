@@ -356,7 +356,7 @@ fn main() {
                 say(aster_core::installation::usage());
                 std::process::exit(2);
             };
-            std::process::exit(aster_platform_windows::installer::run(action, &exe, env!("CARGO_PKG_VERSION"), pty_host::close_for_uninstall::<Windows>));
+            std::process::exit(aster_platform_windows::installer::run(action, &exe, env!("CARGO_PKG_VERSION"), pty_host::close_for_uninstall::<Windows>, update::setup_lock));
         }
     }
     let cwd = std::env::current_dir().ok();

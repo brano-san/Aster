@@ -264,6 +264,7 @@ pub struct Handler<P: Platform> {
     retired: crate::session_store::Retired,
     final_save: Option<crate::restart::FinalSave>,
     restart_revision: crate::restart::Revision,
+    session_destination: Option<crate::session_store::Destination>,
     checkpoint: Option<crate::session_store::Store>,
     idle_uploads: crate::render_state::IdleUploads,
     checkpoint_schedule: crate::session_store::Schedule,
@@ -419,12 +420,6 @@ fn populate_window(app: &mut App, saved: Option<WindowState>, first: bool, reque
     }
 }
 
-fn load_session<P: Platform>(restore: bool, closed: bool) -> SessionState {
-    if capturing() {
-        return SessionState::default();
-    }
-    crate::session_path::<P>().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| crate::session_store::parse_startup(&t, restore, closed)).unwrap_or_default()
-}
 
 impl<P: Platform> Handler<P> {
     pub fn new(config: Config, waker: <P::Windows as WindowSystem>::Waker, encrypted: bool, first_run: bool, extension_startup: crate::crash::ExtensionStartup) -> std::io::Result<(Self, Workers)> {
@@ -493,7 +488,10 @@ impl<P: Platform> Handler<P> {
             }
         }, move |update| events.post(StoreEvent::Vault(update)))?;
         let restore = encrypted || config.terminal.recover_tabs || config.terminal.persistent_sessions || crate::update::restarted();
-        let saved = load_session::<P>(restore, encrypted || config.terminal.remember_closed_tabs);
+        let (session_destination, saved) = if let Some(path) = crate::session_path::<P>().filter(|_| !capturing()) {
+            let (destination, saved) = crate::session_store::load(path, restore, encrypted || config.terminal.remember_closed_tabs, |path| std::fs::read_to_string(path));
+            (Some(destination), saved)
+        } else { (None, SessionState::default()) };
         let recent = saved.recent;
         let recent_folders = saved.recent_folders;
         let pending = saved.windows;
@@ -518,7 +516,7 @@ impl<P: Platform> Handler<P> {
         let extension_events = store_events.clone();
         let root = config_path.as_deref().and_then(std::path::Path::parent).map(|path| path.join("extensions"));
         let (extensions, extension_worker) = crate::extensions::Host::start::<P>(root, move |event| extension_events.post(StoreEvent::Extensions(event)))?;
-        let handler = Self { sleep_guard: None, geometry_window: None, pending_placement: Default::default(), locked_placement: None, local_hostname: crate::sync::local_hostname(), downloads: P::downloads_dir().unwrap_or_else(std::env::temp_dir), history_jobs, exports: Default::default(), search_requests, extensions, extension_actions: Default::default(), offered_grants: Default::default(), installed_extensions: Default::default(), desktop, launcher_installed, default_terminal: Default::default(), shell_integration, start_menu_shortcut: false, installation: P::installation_state(), installation_quit: false, font_families: None, software_rendering: config.appearance.software_rendering, config, restart_baseline, profiles, base_profiles, scanning_containers: false, profile_files, waker, device: None, windows: HashMap::new(), pane_ids: Arc::new(1.into()), transfer_ids: Arc::new(1.into()), sessions: HashMap::new(), serials: HashMap::new(), scans: Default::default(), notifications: Default::default(), exits, remotes: HashMap::new(), paste_images, file_tx, file_rx, note_tx, note_rx, local_spawns, exit_tx, config_path, config_access, config_startup, startup_config: None, config_watch, config_stamp: None, writes: Default::default(), raw_save_pending: false, secrets, vault_view, vault_access: HashMap::new(), command_routes: Default::default(), foreground: Default::default(), tasks: Default::default(), store_events, store_rx, ssh, pending, window_content: Default::default(), first_run, closing_session: false, retry_save: false, retired: Default::default(), final_save: None, restart_revision: Default::default(), checkpoint: None, idle_uploads: Default::default(), checkpoint_schedule: Default::default(), applied: Default::default(), window_prefs_dirty: false, crash: None, extension_startup, queries: None, requests: None, delegated_requests: None, deferred_requests: Vec::new(), waiting_queries: Vec::new(), startup: None, last_focused: None, recent, recent_folders, jump_list: None, sync, sync_view: Default::default(), sync_requested: None, updates, restarting: false, restart_preparing: false };
+        let handler = Self { sleep_guard: None, geometry_window: None, pending_placement: Default::default(), locked_placement: None, local_hostname: crate::sync::local_hostname(), downloads: P::downloads_dir().unwrap_or_else(std::env::temp_dir), history_jobs, exports: Default::default(), search_requests, extensions, extension_actions: Default::default(), offered_grants: Default::default(), installed_extensions: Default::default(), desktop, launcher_installed, default_terminal: Default::default(), shell_integration, start_menu_shortcut: false, installation: P::installation_state(), installation_quit: false, font_families: None, software_rendering: config.appearance.software_rendering, config, restart_baseline, profiles, base_profiles, scanning_containers: false, profile_files, waker, device: None, windows: HashMap::new(), pane_ids: Arc::new(1.into()), transfer_ids: Arc::new(1.into()), sessions: HashMap::new(), serials: HashMap::new(), scans: Default::default(), notifications: Default::default(), exits, remotes: HashMap::new(), paste_images, file_tx, file_rx, note_tx, note_rx, local_spawns, exit_tx, config_path, config_access, config_startup, startup_config: None, config_watch, config_stamp: None, writes: Default::default(), raw_save_pending: false, secrets, vault_view, vault_access: HashMap::new(), command_routes: Default::default(), foreground: Default::default(), tasks: Default::default(), store_events, store_rx, ssh, pending, window_content: Default::default(), first_run, closing_session: false, retry_save: false, retired: Default::default(), final_save: None, restart_revision: Default::default(), session_destination, checkpoint: None, idle_uploads: Default::default(), checkpoint_schedule: Default::default(), applied: Default::default(), window_prefs_dirty: false, crash: None, extension_startup, queries: None, requests: None, delegated_requests: None, deferred_requests: Vec::new(), waiting_queries: Vec::new(), startup: None, last_focused: None, recent, recent_folders, jump_list: None, sync, sync_view: Default::default(), sync_requested: None, updates, restarting: false, restart_preparing: false };
         if !encrypted {
             handler.scan_extensions(&handler.config);
             handler.update_launcher(&handler.config, None);
@@ -2132,7 +2130,7 @@ impl<P: Platform> Handler<P> {
         if !self.config.terminal.persistent_sessions || self.restarting || self.restart_preparing || self.closing_session
             || self.config_startup != ConfigStartup::Ready || capturing() || self.windows.is_empty() { return; }
         if self.checkpoint.is_none() {
-            let Some(path) = crate::session_path::<P>() else { return };
+            let Some(path) = self.session_destination.as_ref().map(|d| d.path().to_owned()) else { return };
             let events = self.store_events.clone();
             match crate::session_store::Store::start(move |state| crate::session_store::persist(&path, state),
                 move |revision, error| events.post(StoreEvent::Checkpoint(revision, error))) {
@@ -2152,7 +2150,7 @@ impl<P: Platform> Handler<P> {
 
     fn save_session(&mut self) -> bool {
         if capturing() || self.config_startup != ConfigStartup::Ready || self.windows.is_empty() { return true; }
-        let Some(path) = crate::session_path::<P>() else { return true };
+        let Some(path) = self.session_destination.as_ref().map(|d| d.path().to_owned()) else { return true };
         self.retry_save = false;
         let closing = if self.final_save.is_none() {
             crate::restart::Closing::take(self.windows.iter_mut().map(|(&id, s)| (id, &mut s.app)))
@@ -2895,8 +2893,11 @@ impl<P: Platform> Handler<P> {
             self.finish_restart();
             return;
         }
-        let Some(path) = crate::session_path::<P>() else {
+        let Some(destination) = &self.session_destination else {
             return self.restart_error(cause, aster_core::i18n::t("Config folder unavailable"));
+        };
+        let Some(path) = destination.restart_path().map(std::path::Path::to_owned) else {
+            return self.restart_error(cause, &destination.warning().unwrap_or_default());
         };
         let save = crate::restart::FinalSave::for_restart(self.final_save.as_ref(), !self.windows.is_empty(),
             !self.pending.is_empty() || self.window_content.saved().next().is_some(), || self.session_state(false));
@@ -3213,6 +3214,11 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         app.set_recent(self.recent.clone());
         let first = self.windows.is_empty();
         if first { self.geometry_window = Some(window.id()); }
+        if first {
+            if let Some(text) = self.session_destination.as_ref().and_then(|d| d.warning()) {
+                app.warn_session_recovery(text);
+            }
+        }
         let mut hidden = false;
         let mut pane_move = None;
         let mut launch = None;

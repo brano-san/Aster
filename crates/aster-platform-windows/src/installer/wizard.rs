@@ -59,6 +59,7 @@ struct Wizard {
     source: PathBuf,
     version: String,
     close_sessions: CloseSessions,
+    update_lock: super::UpdateLock,
     page: Page,
     heading_font: Owned<HFONT>,
     logo: Owned<HICON>,
@@ -70,6 +71,7 @@ pub(super) fn run(
     source: &Path,
     version: &str,
     close_sessions: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+    update_lock: super::UpdateLock,
 ) -> io::Result<i32> {
     let existing = paths.exe.is_file();
     if !installing && !existing {
@@ -90,6 +92,7 @@ pub(super) fn run(
         source: source.to_owned(),
         version: version.to_owned(),
         close_sessions: Arc::new(close_sessions),
+        update_lock,
         page: if installing { Page::Welcome } else { Page::Options },
         heading_font: Owned::default(),
         logo: Owned::default(),
@@ -204,13 +207,14 @@ impl Wizard {
         let shortcuts = Shortcuts { start_menu: checked(window, START_MENU), desktop: checked(window, DESKTOP) };
         let delete_settings = !self.installing && checked(window, EXTRA_OPTION);
         let (installing, source, version, close_sessions) = (self.installing, self.source.clone(), self.version.clone(), self.close_sessions.clone());
+        let update_lock = self.update_lock;
         if unsafe { SetTimer(Some(window), WORK_TIMER, 60, None) } == 0 {
             return Err(io::Error::last_os_error());
         }
         self.paths = paths.clone();
         let worker = thread::Builder::new().name("aster-setup".into()).spawn(move || {
             if installing {
-                install(&paths, &source, &version, shortcuts, true)
+                install(&paths, &source, &version, shortcuts, true, update_lock)
             } else {
                 uninstall(&paths, &source, delete_settings, || close_sessions())
             }

@@ -4,11 +4,15 @@ use std::path::Path;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+mod release;
+
 const KEY_VAR: &str = "ASTER_UPDATE_KEY";
 const USAGE: &str = "usage:
   aster-sign keygen
   aster-sign sign <file>
   aster-sign manifest <version> <pub-date> <base-url> <notes-file> <archive>...
+  aster-sign bundle <version> [published-directory]
+  aster-sign description <manifest> <history-jsonl>
 sign and manifest read the base64 secret key from ASTER_UPDATE_KEY";
 
 fn keygen() -> Result<(), String> {
@@ -49,6 +53,11 @@ fn signed_manifest(key: &SigningKey, version: &str, notes: &str, date: &str, pla
 
 fn manifest(version: &str, date: &str, base: &str, notes: &Path, archives: &[&str]) -> Result<(), String> {
     let key = key()?;
+    if let Some(expected) = std::env::var_os("ASTER_UPDATE_PUBLIC_KEY") {
+        if expected.to_str() != Some(&base64_encode(key.verifying_key().as_bytes())) {
+            return Err("release key does not match the update client".into());
+        }
+    }
     let notes = std::fs::read_to_string(notes).map_err(|e| format!("{}: {e}", notes.display()))?;
     let mut platforms = Vec::new();
     for archive in archives {
@@ -65,6 +74,9 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["keygen"] => keygen(),
+        ["bundle", version] => release::bundle(version, Path::new("."), None),
+        ["bundle", version, published] => release::bundle(version, Path::new("."), Some(Path::new(published))),
+        ["description", manifest, history] => release::description(manifest, history),
         ["sign", file] => key().and_then(|key| sign(&key, Path::new(file))).and_then(|s| writeln!(io::stdout().lock(), "{s}").map_err(|e| e.to_string())),
         ["manifest", version, date, base, notes, archives @ ..] if !archives.is_empty() => manifest(version, date, base, Path::new(notes), archives),
         _ => Err(USAGE.to_owned()),

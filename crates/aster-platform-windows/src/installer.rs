@@ -172,7 +172,9 @@ struct Shortcuts {
     desktop: bool,
 }
 
-fn install(paths: &InstallPaths, source: &Path, version: &str, shortcuts: Shortcuts, interactive: bool) -> io::Result<()> {
+pub type UpdateLock = fn(&Path) -> io::Result<Box<dyn Send>>;
+
+fn install(paths: &InstallPaths, source: &Path, version: &str, shortcuts: Shortcuts, interactive: bool, update_lock: UpdateLock) -> io::Result<()> {
     let _lock = operation_lock()?;
     check_directory(&paths.dir)?;
     let registered = InstallPaths::current()?;
@@ -195,6 +197,7 @@ fn install(paths: &InstallPaths, source: &Path, version: &str, shortcuts: Shortc
     crate::instance::stop_for_installation(&paths.exe, interactive.then_some(source))?;
     if !crate::shortcut::same_path(source, &paths.exe) {
         fs::create_dir_all(&paths.dir)?;
+        let _update = update_lock(&paths.exe)?;
         install_payload(&paths.dir, source, CONSOLE)?;
         crate::shortcut::notify(&paths.exe, SHCNE_UPDATEITEM);
     }
@@ -277,7 +280,7 @@ fn uninstall(paths: &InstallPaths, source: &Path, delete_settings: bool, close_s
     Ok(())
 }
 
-pub fn run(action: Action, executable: &Path, version: &str, close_sessions: impl Fn() -> io::Result<()> + Send + Sync + 'static) -> i32 {
+pub fn run(action: Action, executable: &Path, version: &str, close_sessions: impl Fn() -> io::Result<()> + Send + Sync + 'static, update_lock: UpdateLock) -> i32 {
     use aster_core::installation;
     let (silent, installing) = match action {
         Action::Install { silent } => (silent, true),
@@ -285,7 +288,7 @@ pub fn run(action: Action, executable: &Path, version: &str, close_sessions: imp
     };
     let result = InstallPaths::current().and_then(|paths| {
         if !silent {
-            return wizard::run(installing, paths, executable, version, close_sessions);
+            return wizard::run(installing, paths, executable, version, close_sessions, update_lock);
         }
         if installing {
             let shortcuts = if paths.exe.is_file() {
@@ -294,7 +297,7 @@ pub fn run(action: Action, executable: &Path, version: &str, close_sessions: imp
             } else {
                 Shortcuts { start_menu: true, desktop: false }
             };
-            install(&paths, executable, version, shortcuts, false)?;
+            install(&paths, executable, version, shortcuts, false, update_lock)?;
         } else {
             uninstall(&paths, executable, false, close_sessions)?;
         }
