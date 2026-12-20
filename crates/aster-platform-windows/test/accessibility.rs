@@ -174,6 +174,54 @@ fn character_ranges_keep_their_snapshot_and_clamp_across_checkpoints() {
     }
 }
 
+fn history_and_search_tree(history: &str) -> Tree {
+    let node = |id, role, name: &str, value: &str| Node {
+        id,
+        parent: Some(ROOT),
+        role,
+        name: name.into(),
+        bounds: Rect::new(0.0, 0.0, 100.0, 10.0),
+        focusable: true,
+        selected: false,
+        invokable: false,
+        text: Some(Text { value: value.into(), ..Text::default() }.into()),
+    };
+    Tree {
+        nodes: vec![
+            Node { parent: None, focusable: false, text: None, ..node(ROOT, Role::Window, "Aster", "") },
+            node(2, Role::Terminal, "Terminal", history),
+            node(3, Role::Edit, "Search", "query"),
+        ],
+        focus: Some(3),
+        announcement: None,
+    }
+}
+
+fn text_pattern(state: &Arc<State>, id: NodeId) -> ITextProvider {
+    unsafe { state.element(id).unwrap().GetPatternProvider(UIA_TextPatternId) }
+        .unwrap()
+        .cast()
+        .unwrap()
+}
+
+#[test]
+fn search_range_releases_old_tree_but_keeps_its_text() {
+    let state = State::new(HWND(1 as _));
+    state.update(history_and_search_tree(&"history\n".repeat(10_000)));
+    let old_tree = Arc::downgrade(&state.snapshot(ROOT).unwrap().1);
+    unsafe {
+        let search = text_pattern(&state, 3).DocumentRange().unwrap();
+        let history = text_pattern(&state, 2).DocumentRange().unwrap();
+        state.update(history_and_search_tree("fresh"));
+        assert!(state.lock().documents.is_empty());
+        assert!(old_tree.upgrade().is_none());
+        assert_eq!(search.GetText(-1).unwrap(), BSTR::from("query"));
+        assert!(!bool::try_from(&search.GetAttributeValue(UIA_IsReadOnlyAttributeId).unwrap()).unwrap());
+        assert_eq!(history.Select().unwrap_err().code(), unavailable().code());
+        assert_eq!(history.ScrollIntoView(true).unwrap_err().code(), unavailable().code());
+    }
+}
+
 fn tab_tree(count: usize) -> Tree {
     Tree {
         nodes: (2..2 + count as u64).map(|id| Node {

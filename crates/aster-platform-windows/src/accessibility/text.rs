@@ -13,7 +13,7 @@ impl Provider_Impl {
         let mut snapshot = self.0.state.lock();
         snapshot.hwnd.ok_or_else(unavailable)?;
         if let Some(doc) = snapshot.documents.get(&self.0.id) { return Ok(doc.clone()); }
-        let doc = Document::new(self.0.id, snapshot.tree.clone())?;
+        let doc = Document::new(self.0.id, &snapshot.tree)?;
         snapshot.documents.insert(self.0.id, doc.clone());
         Ok(doc)
     }
@@ -88,7 +88,7 @@ impl ITextProvider2_Impl for Provider_Impl {
         let document = self.document()?;
         let caret = document.text().caret;
         unsafe {
-            active.write((document.tree.focus == Some(self.0.id) && caret.is_some()).into());
+            active.write((document.focused && caret.is_some()).into());
         }
         let offset = caret
             .or_else(|| document.text().selection.map(|(_, end)| end))
@@ -100,32 +100,33 @@ impl ITextProvider2_Impl for Provider_Impl {
 use aster_platform::text_index::{Index, Points};
 
 pub(super) struct Document {
-    id: NodeId,
-    tree: Arc<Tree>,
+    text: aster_core::accessibility::Document,
+    role: Role,
+    focused: bool,
     index: std::sync::OnceLock<Index>,
     units: [std::sync::OnceLock<Points>; 4],
 }
 
 impl Document {
-    fn new(id: NodeId, tree: Arc<Tree>) -> Result<Arc<Self>> {
-        tree.node(id).and_then(|node| node.text.as_ref()).ok_or_else(unavailable)?;
-        Ok(Arc::new(Self { id, tree, index: std::sync::OnceLock::new(), units: Default::default() }))
+    fn new(id: NodeId, tree: &Tree) -> Result<Arc<Self>> {
+        let node = tree.node(id).ok_or_else(unavailable)?;
+        let text = node.text.clone().ok_or_else(unavailable)?;
+        Ok(Arc::new(Self {
+            text,
+            role: node.role,
+            focused: tree.focus == Some(id),
+            index: std::sync::OnceLock::new(),
+            units: Default::default(),
+        }))
     }
 
     fn text(&self) -> &Text {
-        self.tree
-            .node(self.id)
-            .and_then(|node| node.text.as_ref())
-            .expect("document snapshot")
+        &self.text
     }
 
     fn boolean_attribute(&self, attribute: UIA_TEXTATTRIBUTE_ID) -> Option<bool> {
         match attribute {
-            UIA_IsReadOnlyAttributeId => Some(
-                self.tree
-                    .node(self.id)
-                    .is_none_or(|node| node.role != Role::Edit),
-            ),
+            UIA_IsReadOnlyAttributeId => Some(self.role != Role::Edit),
             UIA_IsHiddenAttributeId => Some(false),
             _ => None,
         }
@@ -539,7 +540,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
                 start: span.start,
                 end: span.end,
             },
-            document: Some(Arc::clone(&self.document.tree)),
+            document: Some(self.document.text.clone()),
         })
     }
 
@@ -554,7 +555,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
     fn ScrollIntoView(&self, align_top: BOOL) -> Result<()> {
         let span = self.span().clone();
         let offset = if align_top.as_bool() { span.start } else { span.end.saturating_sub(1).max(span.start) };
-        self.element.state.queue_action(PendingAction { action: Action::RevealText { node: self.element.id, offset, top: Some(align_top.as_bool()) }, document: Some(Arc::clone(&self.document.tree)) })
+        self.element.state.queue_action(PendingAction { action: Action::RevealText { node: self.element.id, offset, top: Some(align_top.as_bool()) }, document: Some(self.document.text.clone()) })
     }
 
     fn GetChildren(&self) -> Result<*mut SAFEARRAY> {

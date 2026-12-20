@@ -136,13 +136,13 @@ struct Snapshot {
 
 struct PendingAction {
     action: Action,
-    document: Option<Arc<Tree>>,
+    document: Option<aster_core::accessibility::Document>,
 }
 
 impl PendingAction {
     fn is_current(&self, tree: &Tree) -> bool {
         if let (Action::SelectText { node, .. } | Action::RevealText { node, .. }, Some(document)) = (self.action, &self.document) {
-            return node_text(tree, node) == node_text(document, node);
+            return node_text(tree, node) == Some(document.value.as_str());
         }
         true
     }
