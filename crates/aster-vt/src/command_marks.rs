@@ -752,6 +752,7 @@ impl Terminal {
     fn block_start(&self, start: Position, floor: Option<Position>) -> Position {
         let line = Position { row: start.row, column: 0 };
         let floor = floor.unwrap_or(Position { row: i64::MIN, column: 0 });
+        if floor > start { return line; }
         self.marks.prompts.range(floor..=start).next_back().map_or(line, |&prompt| prompt.min(line)).max(floor)
     }
 

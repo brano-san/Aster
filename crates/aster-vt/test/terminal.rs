@@ -165,6 +165,20 @@ fn prompt_click_offsets_count_wide_wrapped_and_hard_lines() {
 }
 
 #[test]
+fn command_menu_after_cursor_returns_above_previous_end() {
+    let (mut t, _) = term(20, 8);
+    t.feed(b"\x1b[5;1H\x1b]133;A\x07$ \x1b]133;B\x07old\r\n\x1b]133;C\x07one\r\n\x1b]133;D;0\x07");
+    t.feed(b"\x1b[2;1H\x1b]133;A\x07$ \x1b]133;B\x07new\r\n\x1b]133;C\x07two\r\n");
+    for finish in [b"".as_slice(), b"\x1b]133;D;0\x07"] {
+        t.feed(finish);
+        assert_eq!(t.command_block_at(Point::new(Line(1), Column(0))), Some(2));
+        assert_eq!(t.command_block_at(Point::new(Line(4), Column(0))), Some(1));
+        assert_eq!(t.command_block_at(Point::new(Line(0), Column(0))), None);
+        assert_eq!(t.command_block_output(2).as_deref(), Some("two\n"));
+    }
+}
+
+#[test]
 fn command_blocks_map_visible_rows_sticky_edges_and_new_output() {
     let (mut t, _) = term(24, 6);
     t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07check\r\n\x1b]133;C\x071\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n\x1b]133;D;2\x07\x1b]133;A\x07$ ");
@@ -539,6 +553,26 @@ fn grapheme_mode_groups_emoji_across_chunks_with_two_cell_advance() {
         t.feed(b"\x1b[?2027l\x1b[?2027$p");
         assert_eq!(events.lock().unwrap().as_slice(), [VtEvent::Write(b"\x1b[?2027;2$y".to_vec()), VtEvent::Write(b"\x1b[?2027;1$y".to_vec()), VtEvent::Write(b"\x1b[?2027;2$y".to_vec())]);
     }
+}
+
+#[test]
+fn grapheme_extension_respects_no_wrap_and_insert_width() {
+    let (mut t, _) = term(4, 2);
+    t.force_graphemes(true);
+    t.feed("\x1b[?7labc❤".as_bytes());
+    t.feed("\u{fe0f}".as_bytes());
+    assert_eq!(wide_cells(&t, 0), "abc❤");
+    assert_eq!(t.row_text(0).0, "abc❤️");
+    assert_eq!(t.cursor().col, 3);
+    assert_eq!(t.history(), 0);
+    let (mut t, _) = term(8, 2);
+    t.force_graphemes(true);
+    t.feed("abcdef\r\x1b[4h❤".as_bytes());
+    t.feed("\u{fe0f}".as_bytes());
+    assert_eq!(wide_cells(&t, 0), "W_abcdef");
+    assert_eq!(t.cursor().col, 2);
+    t.feed(b"x");
+    assert_eq!(wide_cells(&t, 0), "W_xabcde");
 }
 
 #[test]
@@ -1195,10 +1229,83 @@ fn oversized_osc_is_discarded_before_dispatch_and_resynchronizes() {
 }
 
 #[test]
+fn local_clear_keeps_wrapped_prompt_with_margins() {
+    let (mut t, _) = term(6, 6);
+    assert!(t.enable_fixture_recording());
+    t.feed(b"old\x1b[6;1Htail\x1b[2;4r\x1b[?6h\x1b[2;1H\x1b]133;A\x07$ \x1b]133;B\x07abcdefghij\x1b[3");
+    let before = t.row_generations().to_vec();
+    let seq = t.output_seq();
+    t.clear_display(true);
+    assert_eq!(t.screen_text().replace('\n', ""), "$ abcdefghij");
+    assert!(t.term.grid().cursor.input_needs_wrap);
+    assert_eq!(t.output_seq(), seq);
+    assert_eq!(t.history(), 0);
+    assert!(t.row_generations().iter().zip(before).all(|(&a,b)| a != b));
+    t.feed(b"1mX");
+    assert_eq!(t.term.grid()[Line(2)][Column(0)].c, 'X');
+    assert_eq!(t.term.grid()[Line(2)][Column(0)].fg, Color::Named(NamedColor::Red));
+    t.feed(b"\x1b[HX");
+    assert_eq!(t.term.grid()[Line(1)][Column(0)].c, 'X');
+    for chunks in fixture::Chunking::ALL { t.capture_fixture().unwrap().verify(chunks).unwrap(); }
+}
+
+#[test]
+fn local_clear_waits_for_sync_and_precedes_the_next_packet() {
+    let (mut t, _) = term(12, 4);
+    assert!(t.enable_fixture_recording());
+    t.feed(b"old\x1b[?2026h\r\nprompt");
+    t.clear_display(true);
+    assert_eq!(t.screen_text(), "old");
+    t.feed(b"x\x1b[?2026l");
+    assert_eq!(t.screen_text(), "promptx");
+    for chunks in fixture::Chunking::ALL { t.capture_fixture().unwrap().verify(chunks).unwrap(); }
+}
+
+#[test]
+fn origin_motion_uses_margin_once() {
+    for (mode, top) in [("", 0), ("\x1b[3;6r\x1b[?6h", 2)] {
+        for (movement, row, col) in [
+            ("5G", 1, 4), ("A", 0, 2), ("B", 2, 2), ("E", 2, 0), ("F", 0, 0),
+            ("99A", 0, 2), ("99B", if top == 0 { 7 } else { 3 }, 2),
+            ("3g\x1b[Z", 1, 0), ("4d", 3, 2), ("3;4H", 2, 3),
+        ] {
+            let (mut t, _) = term(10, 8);
+            t.feed(format!("{mode}\x1b[2;3H\x1b[{movement}x").as_bytes());
+            assert_eq!(t.term.grid()[Line(top + row)][Column(col)].c, 'x', "{mode:?} {movement}");
+        }
+    }
+}
+
+#[test]
 fn backward_tabs_stop_at_left_margin_after_all_stops_are_cleared() {
     let (mut t, _) = term(120, 2);
     t.feed(b"\x1b[3g\x1b[120G\x1b[65535Zx");
     assert_eq!(t.term.grid()[Line(0)][Column(0)].c, 'x');
+}
+
+#[test]
+fn sync_deadline_flushes_idle_and_empty_batches() {
+    let (mut t, events) = term(24, 3);
+    assert!(t.enable_fixture_recording());
+    t.feed(b"\x1b[?2026h");
+    let due = t.parser.sync_timeout().sync_timeout().unwrap();
+    t.feed_timed(b"a", false, || due);
+    assert_eq!(t.screen_text(), "a");
+    t.feed(b"\x1b[?2026hb\x1b[6n");
+    let first = t.parser.sync_timeout().sync_timeout().unwrap();
+    t.feed(b"\x1b[?2026hc");
+    let due = t.parser.sync_timeout().sync_timeout().unwrap();
+    assert!(due >= first);
+    assert_eq!(t.screen_text(), "a");
+    let seq = t.seq();
+    t.feed_timed(b"\x1b[?2026hd", false, || due);
+    assert_eq!(t.screen_text(), "abc");
+    assert_ne!(seq, t.seq());
+    assert_eq!(events.lock().unwrap().len(), 1);
+    t.feed(b"\x1b[?2026l");
+    for chunks in fixture::Chunking::ALL {
+        t.capture_fixture().unwrap().verify(chunks).unwrap();
+    }
 }
 
 #[test]
@@ -1366,6 +1473,19 @@ fn reflow_preserves_coincident_anchors_on_wide_and_combining_cells() {
 }
 
 #[test]
+fn osc7_keeps_signed_and_truncated_escapes() {
+    let (mut t, _) = term(8, 3);
+    for (path, expected) in [
+        ("/%+A%20%zz%FF%2", "/%+A %zz\u{fffd}%2"),
+        ("/C:/a%20b/%+a%", r"C:\a b\%+a%"),
+        ("/%e2%82%ac/%-F/%", "/€/%-F/%"),
+    ] {
+        for byte in format!("\x1b]7;file://host{path}\x07").bytes() { t.feed(&[byte]); }
+        assert_eq!(t.cwd(), Some(expected));
+    }
+}
+
+#[test]
 fn unchanged_cwd_is_reported_without_replacing_the_path() {
     let mut t = Terminal::new(Size::new(8,3), Default::default(), std::sync::Arc::new(|_| {}));
     t.set_cwd(Some("/work".into()));
@@ -1500,6 +1620,29 @@ fn styled_burst_matches_eight_independent_parser_chunks() {
 }
 
 #[test]
+fn growing_in_alt_keeps_primary_history_above_with_and_without_marks() {
+    for marked in [false, true] {
+        for cols in [40, 60] {
+            let (mut t, _) = term(40, 5);
+            for _ in 0..7 {
+                if marked { t.feed(b"\x1b]133;A\x07"); }
+                t.feed(b"old>\r\n");
+            }
+            t.feed(b"\x1b[2J\x1b[Hnew>\x1b[?1049h\x1b[2;3Halt");
+            let cursor = t.cursor();
+            t.resize(Size::new(cols, 12));
+            assert_eq!(t.cursor(), cursor);
+            assert!(t.screen_text().contains("alt"));
+            t.feed(b"\x1b[?1049l");
+            assert_eq!(t.screen_text(), "new>", "marked {marked} cols {cols}");
+            assert_eq!(t.history(), 7);
+            t.feed(b"x");
+            assert_eq!(t.screen_text(), "new>x");
+        }
+    }
+}
+
+#[test]
 fn growing_the_screen_below_the_cursor_keeps_history_above() {
     for marked in [false, true] {
         for cols in [40, 60] {
@@ -1537,6 +1680,60 @@ fn wide_cells(t: &Terminal, line: i32) -> String {
         else if cell.c == ' ' { '.' }
         else { cell.c }
     }).collect()
+}
+
+#[test]
+fn erase_above_includes_first_row_from_second() {
+    for row in 0..3 {
+        let (mut t, _) = term(5, 3);
+        t.feed(format!("abc\r\nabc\r\nabc\x1b[44m\x1b[{};2H\x1b[1J", row + 1).as_bytes());
+        for line in 0..3 {
+            let expected = if line < row { "....." } else if line == row { "..c.." } else { "abc.." };
+            assert_eq!(wide_cells(&t, line), expected, "cursor row {row}");
+            for col in 0..5 {
+                let grid = t.term.grid();
+                assert_eq!(grid[Line(line)][Column(col)].bg == grid.cursor.template.bg, line < row || line == row && col <= 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_el_ed_keep_wide_pairs_whole() {
+    for erase in ["\r\x1b[1K", "\r\x1b[1J", "\x1b[2G\x1b[K", "\x1b[2G\x1b[J", "\x1b[2G\x1b[X", "\r\x1b[X"] {
+        let (mut t, _) = term(10, 2);
+        t.feed(format!("界\x1b[44m{erase}").as_bytes());
+        assert_eq!(wide_cells(&t, 0), "..........", "{erase:?}");
+        let grid = t.term.grid();
+        for col in 0..2 {
+            assert_eq!(grid[Line(0)][Column(col)].bg, grid.cursor.template.bg);
+        }
+        t.resize(Size::new(5, 2));
+        assert_eq!(wide_cells(&t, 0), ".....");
+    }
+    let (mut t, _) = term(4, 2);
+    t.feed("界界\x1b[K".as_bytes());
+    assert_eq!(wide_cells(&t, 0), "W_W_");
+    t.feed(b"\x1b[J");
+    assert_eq!(wide_cells(&t, 0), "W_..");
+    t.feed("\r界界\x1b[2G\x1b[2X".as_bytes());
+    assert_eq!(wide_cells(&t, 0), "....");
+}
+
+#[test]
+fn erase_edges_match_whole_pair_removal_for_every_interval() {
+    let original = "W_abW_W_cW_";
+    for start in 0..original.len() {
+        for end in start + 1..=original.len() {
+            let (mut t, _) = term(original.len(), 2);
+            t.feed(format!("界ab界界c界\x1b[{}G\x1b[{}X", start + 1, end - start).as_bytes());
+            let expected: String = original.chars().enumerate().map(|(i, c)| {
+                let pair = match c { 'W' => i..i + 2, '_' => i - 1..i + 1, _ => i..i + 1 };
+                if pair.start < end && pair.end > start { '.' } else { c }
+            }).collect();
+            assert_eq!(wide_cells(&t, 0), expected, "{start}..{end}");
+        }
+    }
 }
 
 #[test]

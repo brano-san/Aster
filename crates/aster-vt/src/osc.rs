@@ -218,7 +218,7 @@ fn percent_decode(s: &str) -> std::borrow::Cow<'_,str> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() && bytes[i+1..i+3].iter().all(u8::is_ascii_hexdigit) {
             if let Some(v) = std::str::from_utf8(&bytes[i+1..i+3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
                 out.push(v);
                 i += 3;

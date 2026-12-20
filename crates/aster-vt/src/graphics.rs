@@ -39,6 +39,15 @@ struct Placement {
 }
 
 impl Placement {
+    fn overwrite(&mut self, row: i32, columns: std::ops::Range<usize>) {
+        let y = (row - self.row) as usize;
+        for x in columns.start.max(self.column)..columns.end.min(self.column + self.cells[0]) {
+            let i = y * self.cells[0] + x - self.column;
+            let mask = 1u64 << (i % 64);
+            if self.written[i/64] & mask == 0 { self.written[i/64] |= mask; self.remaining -= 1; }
+        }
+    }
+
     fn new(key: u64, placement: u32, pixels: [u32;2], cursor: crate::Point, region: Option<Region>, cell: [u32;2], advance: bool) -> Option<Self> {
         let persistent = region.is_some();
         let region = region.unwrap_or(ENTIRE);
@@ -91,12 +100,7 @@ impl Screen {
         let mut removed = false;
         for &index in &self.candidates {
             let p = &mut self.placements[usize::from(index)];
-            let y = (row - p.row) as usize;
-            for x in col.max(p.column)..(col+width).min(p.column + p.cells[0]) {
-                let i = y * p.cells[0] + x - p.column;
-                let mask = 1u64 << (i % 64);
-                if p.written[i/64] & mask == 0 { p.written[i/64] |= mask; p.remaining -= 1; }
-            }
+            p.overwrite(row, col..col + width);
             removed |= p.remaining == 0;
         }
         if removed { self.edit().retain(|p| p.remaining > 0); }
@@ -162,9 +166,9 @@ impl Graphics {
         let top = if range.start == 0 && delta < 0 && !alt { -(history as i32) } else { range.start };
         let old = screen.placements.len();
         screen.edit().retain_mut(|p| {
-            if (range.contains(&p.row) || (p.row < 0 && top < 0)) && delta != 0 {
+            if (range.contains(&p.row) || (p.row < 0 && range.start == 0 && delta < 0 && !alt)) && delta != 0 {
                 p.row += delta;
-                (top..range.end).contains(&p.row)
+                p.row < range.end && (p.row >= top || range.start == 0 && !alt && p.row + p.cells[1] as i32 > top)
             } else { true }
         });
         if old != screen.placements.len() { self.prune(); }
@@ -174,8 +178,32 @@ impl Graphics {
         if self.screens[usize::from(alt)].overwrite(row,col,width) { self.prune(); }
     }
 
+    pub(crate) fn erase_rows(&mut self, alt: bool, rows: std::ops::Range<i32>, columns: usize) {
+        if rows.is_empty() || !self.placed(alt) { return; }
+        let places = self.screens[usize::from(alt)].edit();
+        let before = places.len();
+        places.retain_mut(|p| {
+            if p.persistent { return true; }
+            let bottom = p.row + p.cells[1] as i32;
+            if rows.start <= p.row && bottom <= rows.end && p.column + p.cells[0] <= columns { return false; }
+            for row in rows.start.max(p.row)..rows.end.min(bottom) { p.overwrite(row, 0..columns); }
+            p.remaining > 0
+        });
+        if places.len() < before { self.prune(); }
+    }
+
+    pub(crate) fn keep_rows(&mut self, alt: bool, rows: std::ops::Range<i32>) {
+        self.invalidate_decode();
+        self.screens[usize::from(alt)].edit().retain_mut(|p| {
+            if !rows.contains(&p.row) { return false; }
+            p.row -= rows.start;
+            true
+        });
+        self.prune();
+    }
+
     pub(crate) fn retain_history(&mut self, lines: usize) {
-        self.screens[0].edit().retain(|p| i64::from(p.row) >= -(lines.min(i32::MAX as usize) as i64));
+        self.screens[0].edit().retain(|p| i64::from(p.row) + p.cells[1] as i64 > -(lines.min(i32::MAX as usize) as i64));
         self.prune();
     }
 
@@ -248,7 +276,7 @@ pub(crate) fn base64(bytes: &[u8], cancel: &AtomicBool) -> Option<Vec<u8>> {
 
 pub(crate) type Fields = HashMap<String,String>;
 
-struct Reply {
+pub(crate) struct Reply {
     name: char,
     id: u32,
     placement: u32,
@@ -283,7 +311,7 @@ pub(crate) struct ImageJob {
     data: Vec<u8>,
     start: usize,
     point: crate::Point,
-    screen: usize,
+    screen: Option<usize>,
     generation: u64,
     saved: bool,
     seq: u64,
@@ -293,6 +321,38 @@ pub(crate) struct ImageJob {
 pub(crate) enum DecodeMode { #[default] Immediate, Defer, Pending(Box<ImageJob>) }
 
 type Decoded = (ImageJob, Result<Bitmap, &'static str>);
+
+pub(crate) enum Command {
+    Image(Decoded),
+    Query(u8),
+    Failed(Reply, &'static str),
+}
+
+impl Command {
+    pub(crate) fn usage(&self) -> usize {
+        let mut bytes = std::mem::size_of::<(usize, Self)>();
+        if let Self::Image((job, result)) = self {
+            if let Ok(bitmap) = result { bytes += bitmap.rgba.capacity(); }
+            if let Protocol::Apc(f) | Protocol::Inline(f) = &job.protocol {
+                bytes += f.capacity() * std::mem::size_of::<(String, String)>();
+                bytes += f.iter().map(|(key,value)| key.capacity() + value.capacity()).sum::<usize>();
+            }
+        }
+        bytes
+    }
+
+    pub(crate) fn apply(self, t: &mut Terminal, seq: u64) {
+        match self {
+            Self::Query(kind) => t.image_query(kind),
+            Self::Failed(reply, error) => reply.send(t, Err(error)),
+            Self::Image((mut job, result)) => {
+                if job.screen.is_none() { job.point = t.term.grid().cursor.point; }
+                job.seq = seq;
+                t.finish_image(job, result);
+            }
+        }
+    }
+}
 
 impl ImageJob {
     fn decode(mut self, cancel: &AtomicBool) -> Decoded {
@@ -418,6 +478,7 @@ impl Terminal {
         let old = self.graphics.cap;
         self.graphics.cap = if enabled { mib.min(4096).saturating_mul(MIB) } else { 0 };
         if self.graphics.cap < old {
+            self.batch.discard_images();
             self.graphics_stream.discard_payload();
             self.graphics.partial = None;
         }
@@ -574,20 +635,22 @@ impl Terminal {
             self.output_seq = self.output_seq.wrapping_add(1);
         }
         let lines = rows.min(self.options.scrollback.saturating_add(self.size.rows).saturating_add(1));
-        let block = [b'\n';1024];
-        for _ in 0..lines/1024 { self.parse_text(&block,saved,seq); }
-        self.parse_text(&block[..lines%1024],saved,seq);
-        self.parse_text(format!("\x1b[{}G",column+1).as_bytes(),saved,seq);
+        self.dispatch(&[], saved, seq, false, Some((lines, column)));
     }
 
     pub fn feed_shared(shared: &crate::FairMutex<Self>, bytes: &[u8], diagnostic: impl FnMut(&[u8],Vec<u8>)) {
+        Self::feed_shared_pending(shared, bytes, diagnostic);
+    }
+
+    pub(crate) fn feed_shared_pending(shared: &crate::FairMutex<Self>, bytes: &[u8], diagnostic: impl FnMut(&[u8],Vec<u8>)) -> bool {
         Self::feed_shared_with(shared,bytes,diagnostic,|job| {
             let decoder = shared.lock().graphics.decoder.clone();
             decoder.submit(move |cancel| job.decode(cancel)).wait(std::time::Duration::from_secs(2))
-        });
+        })
     }
 
-    fn feed_shared_with(shared: &crate::FairMutex<Self>, mut bytes: &[u8], mut diagnostic: impl FnMut(&[u8],Vec<u8>), mut decode: impl FnMut(ImageJob) -> Option<Decoded>) {
+    fn feed_shared_with(shared: &crate::FairMutex<Self>, mut bytes: &[u8], mut diagnostic: impl FnMut(&[u8],Vec<u8>), mut decode: impl FnMut(ImageJob) -> Option<Decoded>) -> bool {
+        let mut arm = false;
         use std::borrow::Cow;
         let input = bytes;
         let mut owner = None;
@@ -605,6 +668,7 @@ impl Terminal {
                 let end = terminal.graphics_stream.next_image_boundary(&bytes[..len],continued);
                 terminal.image_decode = DecodeMode::Defer;
                 let clean = terminal.feed_session_output(&bytes[..end]);
+                arm = !terminal.sync_watched && terminal.sync_deadline().is_some();
                 tail = terminal.protected_output.as_ref().map_or_else(Vec::new, |p| p.pending());
                 match (&mut cleaned,clean) {
                     (slot @ None,part) => *slot = Some(part),
@@ -620,23 +684,25 @@ impl Terminal {
                 Protocol::Apc(f) if !job.saved && !session.load(Ordering::Relaxed) => Reply::requested(f),
                 _ => None,
             };
+            let saved = job.saved;
             let decoded = decode(*job);
             Self::with_archive_batch(shared, |terminal| {
                 if !std::sync::Arc::ptr_eq(&session, &terminal.listener.replaying) { bytes = &[]; return; }
                 let error = match decoded {
-                    Some((job,result)) if terminal.graphics.cap > 0 && terminal.image_screen() == job.screen
+                    Some((job,result)) if terminal.graphics.cap > 0 && job.screen.is_none_or(|screen| terminal.image_screen() == screen)
                         && terminal.graphics.generation == job.generation && terminal.output_seq == job.seq => {
-                        terminal.finish_image(job,result);
+                        terminal.ordered_image(Command::Image((job,result)), saved, terminal.output_seq);
                         terminal.bump();
                         return;
                     }
                     Some(_) => "EAGAIN:image state changed",
                     None => "ETIMEDOUT:image decoding timed out",
                 };
-                if let Some(reply) = reply { reply.send(terminal, Err(error)); }
+                if let Some(reply) = reply { terminal.ordered_image(Command::Failed(reply,error), saved, terminal.output_seq); }
             });
         }
         if let Some(clean) = cleaned { diagnostic(&clean,tail); }
+        arm
     }
 
     pub(crate) fn receive_image(&mut self, kind: Kind, prefix: &[u8], mut data: Vec<u8>, saved: bool, seq: u64) {
@@ -672,11 +738,14 @@ impl Terminal {
         };
         let immediate = matches!(&protocol,Protocol::Apc(f) if matches!(value(f,"a","t"), "p"|"d"|"a"|"c"));
         let file = matches!(&protocol, Protocol::Apc(f) if matches!(value(f, "t", "d"), "f" | "t"));
-        let reader = if file && !saved && !self.listener.replaying.load(Ordering::Relaxed) && matches!(self.image_decode,DecodeMode::Defer) { self.image_file_request() } else { None };
-        let job = ImageJob { generation:self.graphics.generation,reader,protocol,data,start,saved,seq,point:self.term.grid().cursor.point,screen:self.image_screen() };
-        if immediate { self.finish_image(job,Err("EINVAL:no payload")); }
+        let pending_policy = self.batch.pending_file_policy && self.image_file_transfer == crate::ImageFileTransfer::LocalProgramsOnly;
+        let reader = if file && !pending_policy && !saved && !self.listener.replaying.load(Ordering::Relaxed) && matches!(self.image_decode,DecodeMode::Defer) { self.image_file_request() } else { None };
+        if immediate { data = Vec::new(); }
+        let screen = self.sync_deadline().is_none().then(|| self.image_screen());
+        let job = ImageJob { generation:self.graphics.generation,reader,protocol,data,start,saved,seq,point:self.term.grid().cursor.point,screen };
+        if immediate { self.ordered_image(Command::Image((job,Err("EINVAL:no payload"))), saved, seq); }
         else if matches!(self.image_decode,DecodeMode::Defer) { self.image_decode = DecodeMode::Pending(Box::new(job)); }
-        else { let (job,result) = job.decode(&AtomicBool::new(false)); self.finish_image(job,result); }
+        else { self.ordered_image(Command::Image(job.decode(&AtomicBool::new(false))), saved, seq); }
     }
 
     fn finish_image(&mut self, job: ImageJob, result: Result<Bitmap,&'static str>) {

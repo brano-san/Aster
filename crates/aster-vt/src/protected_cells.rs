@@ -24,6 +24,15 @@ pub(crate) struct GridMask {
 impl GridMask {
     pub fn reset(&mut self) { *self = Self::default(); }
 
+    pub fn keep_rows(&mut self, alt: bool, rows: Range<i32>) {
+        self.cells.retain_mut(|p| {
+            if p.alt != alt { return true; }
+            if !(i64::from(rows.start)..i64::from(rows.end)).contains(&(p.row - self.scroll)) { return false; }
+            p.row -= i64::from(rows.start);
+            true
+        });
+    }
+
     pub fn shifted(&mut self, delta: i32) {
         if self.byte.is_some() { self.scroll -= i64::from(delta); }
     }

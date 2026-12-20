@@ -91,6 +91,8 @@ pub(crate) enum Step {
         options: Options,
     },
     ClearHistory,
+    ClearDisplay { keep_prompt: bool },
+    FinishSync,
 }
 
 impl Step {
@@ -379,7 +381,7 @@ impl Fixture {
                 Step::View { offset } if *offset > options.scrollback => {
                     return Err(FixtureError::Invalid("scroll position"))
                 }
-                Step::View { .. } | Step::ClearHistory => {}
+                Step::View { .. } | Step::ClearHistory | Step::ClearDisplay { .. } | Step::FinishSync => {}
             }
         }
         let Snapshot {
@@ -459,6 +461,8 @@ impl Fixture {
                     terminal = terminal.next_session(options.clone(), Arc::new(|_| {}), None)
                 }
                 Step::ClearHistory => terminal.clear_history(),
+                Step::ClearDisplay { keep_prompt } => terminal.clear_display(*keep_prompt),
+                Step::FinishSync => { terminal.finish_sync(); }
             }
         }
         terminal

@@ -127,6 +127,35 @@ fn inline_dimensions_and_png_survive_stream_boundaries() {
 }
 
 #[test]
+fn saved_clear_preserves_screen_images_and_inactive_archive() {
+    let mut t = terminal();
+    t.archive_limit(1);
+    t.feed(b"0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n");
+    let generation = t.archive_generation();
+    assert!(!t.archive_snapshot().is_empty());
+    t.feed(b"\x1b[?1049h\x1b[H\x1bPq~\x1b\\\x1b[3J");
+    assert_eq!(t.visible_images().count(), 1);
+    assert_eq!(t.archive_generation(), generation);
+    t.clear_history();
+    assert_eq!(t.archive_generation(), generation);
+    t.feed(b"\x1b[?1049l\x1b[H\x1b_Ga=T,f=24,s=1,v=1,i=1,C=1,r=2;AQID\x1b\\");
+    t.feed(b"\x1bPq~\x1b\\\x1b[S\x1b[3;1H\x1bPq~\x1b\\");
+    assert_eq!(t.graphics.screens[0].placements.len(), 3);
+    t.feed(b"\x1b[3J");
+    assert_eq!(t.history(), 0);
+    assert_ne!(t.archive_generation(), generation);
+    assert!(t.archive_snapshot().is_empty());
+    assert_eq!(t.graphics.screens[0].placements.len(), 2);
+    let mut rows: Vec<_> = t.visible_images().map(|p| p.row).collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [-1, 2]);
+    t.clear_history();
+    assert_eq!(t.visible_images().count(), 2);
+    t.feed(b"\x1b[2J");
+    assert_eq!(t.visible_images().count(), 0);
+}
+
+#[test]
 fn image_anchors_scroll_survive_resize_and_disappear_on_overwrite_clear_or_eviction() {
     let mut t = terminal();
     t.feed(b"\x1bP0;1q!9~\x1b\\");
@@ -156,6 +185,69 @@ fn decoded_memory_evicts_the_oldest_image() {
     assert!(t.image_memory() <= t.graphics.cap);
     assert_eq!(t.visible_images().count(),1);
     assert_eq!(t.visible_images().next().unwrap().bitmap.rgba,[4,5,6,255]);
+}
+
+#[test]
+fn synchronized_decode_finishing_after_deadline_uses_published_screen() {
+    let shared = crate::FairMutex::new(terminal());
+    Terminal::feed_shared_with(&shared, b"\x1b[?2026h\x1b[?1049h\x1b[3;5H\x1b_Ga=T,f=24,s=1,v=1,i=8,C=1;AQID\x1b\\", |_,_| {}, |job| {
+        assert!(shared.lock().finish_sync());
+        Some(job.decode(&AtomicBool::new(false)))
+    });
+    let t = shared.lock();
+    assert_eq!(t.visible_images().map(|p| (p.row,p.column)).collect::<Vec<_>>(), [(2,4)]);
+}
+
+#[test]
+fn synchronized_graphics_replay_resize_reset_and_limit() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let log = events.clone();
+    let mut t = Terminal::new(Size::new(20,4), Options::default(), Arc::new(move |e| log.lock().unwrap().push(e)));
+    let image = b"\x1b[?2026h\x1b[2;3H\x1b_Ga=T,f=24,s=1,v=1,i=8,C=1;AQID\x1b\\";
+    t.feed_replay(image);
+    t.feed(b"live");
+    assert!(events.lock().unwrap().is_empty());
+    assert_eq!(t.visible_images().count(), 1);
+    t.feed(b"\x1bc");
+    t.feed(image);
+    t.resize(Size::new(21,4));
+    t.feed(b"\x1b[?2026l");
+    assert_eq!(t.visible_images().count(), 0);
+    t.feed(image);
+    t.feed(b"\x1bc\x1b[?2026l");
+    assert_eq!(t.image_memory(), 0);
+    t.feed(image);
+    t.feed(&vec![b'a'; 2 * MIB]);
+    assert!(t.sync_deadline().is_none());
+}
+
+#[test]
+fn synchronized_placement_follows_cursor_and_screen() {
+    for shared in [false, true] {
+        for size in [1, 7, 8192] {
+            let t = crate::FairMutex::new(terminal());
+            let feed = |data: &[u8]| {
+                for part in data.chunks(size) {
+                    if shared { Terminal::feed_shared(&t, part, |_,_| {}); } else { t.lock().feed(part); }
+                }
+            };
+            feed(b"\x1b[?2026h\x1b[?1049h\x1b[3;5H\x1b_Ga=T,f=24,s=1,v=1,i=8,C=1;AQID\x1b\\");
+            assert_eq!(t.lock().visible_images().count(), 0);
+            feed(b"\x1b[2;3H\x1b_Ga=p,i=8,p=2\x1b\\x\x1b[?2026h");
+            assert_eq!(t.lock().visible_images().count(), 0);
+            feed(b"\x1b[?2026l");
+            let mut rows: Vec<_> = t.lock().visible_images().map(|p| (p.row,p.column)).collect();
+            rows.sort_unstable();
+            assert_eq!(rows, [(1,2),(2,4)]);
+            assert_eq!(t.lock().term.grid()[crate::Line(1)][crate::Column(3)].c, 'x');
+            feed(b"\x1b[?2026h\x1b[3;5H\x1b_Ga=d,d=c\x1b\\");
+            assert_eq!(t.lock().visible_images().count(), 2);
+            assert!(t.lock().finish_sync());
+            assert_eq!(t.lock().visible_images().count(), 1);
+            feed(b"\x1b[?1049l");
+            assert_eq!(t.lock().visible_images().count(), 0);
+        }
+    }
 }
 
 #[test]
@@ -346,6 +438,28 @@ fn resize_during_image_query_returns_single_failure() {
         }
         assert_eq!(shared.lock().image_memory(), 0);
     }
+}
+
+#[test]
+fn erases_cover_only_nonpersistent_images_and_actual_cells() {
+    for action in ["\x1b[X", "\x1b[K", "\x1b[1K", "\x1b[2K", "\x1b[J", "\x1b[1J", "\x1b[2;1H\x1b[1J", "\x1b#8", "\x1b[?3h", "\x1b[?3l"] {
+        let mut t = terminal();
+        t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=7,C=1;AQID\x1b\\\x1bPq~\x1b\\\x1b[H");
+        assert_eq!(t.visible_images().count(), 2);
+        t.feed(action.as_bytes());
+        assert_eq!(t.visible_images().count(), 1, "{action:?}");
+        assert!(t.graphics.screens[0].placements[0].persistent);
+    }
+    let mut t = terminal();
+    t.feed(b"\x1bPq!9~\x1b\\\x1b[H\x1b[X\x1b[X");
+    assert_eq!(t.visible_images().count(), 1);
+    t.feed(b"\x1b[2G\x1b[K");
+    assert_eq!(t.image_memory(), 0);
+    t.feed(b"\x1b[2;1H\x1bPq!9~\x1b\\\x1b[H\x1b[J");
+    assert_eq!(t.image_memory(), 0);
+    t.feed(b"\x1b[12Gx\x1b7\x1bPq~\x1b\\\x1b8\x1b[K");
+    assert!(t.term.grid().cursor.input_needs_wrap);
+    assert_eq!(t.visible_images().count(), 1);
 }
 
 #[test]

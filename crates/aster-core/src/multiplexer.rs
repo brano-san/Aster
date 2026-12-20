@@ -19,12 +19,24 @@ struct Output {
 }
 
 fn drain_output(rx: std::sync::mpsc::Receiver<Chunk>, bytes: &AtomicUsize, wake: impl Fn()) {
-    while let Ok(first) = rx.recv() {
+    let mut timers = Vec::<aster_vt::SyncDeadline>::new();
+    loop {
+        let now = std::time::Instant::now();
+        timers.retain_mut(|timer| timer.service(Some(now), &wake));
+        let first = if let Some(at) = timers.iter().map(aster_vt::SyncDeadline::at).min() {
+            match rx.recv_timeout(at.saturating_duration_since(std::time::Instant::now())) {
+                Ok(chunk) => chunk,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if let Ok(chunk) = rx.recv() { chunk } else { break };
         let mut changed = false;
         let mut total = 0;
         for chunk in std::iter::once(first).chain(rx.try_iter()).take(32) {
             if let Some(terminal) = chunk.terminal.upgrade() {
-                aster_vt::Terminal::feed_shared(&terminal, &chunk.data, |_,_| {});
+                if let Some(timer) = aster_vt::Terminal::feed_live(&terminal, &chunk.data, |_,_| {}) {
+                    timers.push(timer);
+                }
                 changed = true;
             }
             total += chunk.data.len();
@@ -33,6 +45,7 @@ fn drain_output(rx: std::sync::mpsc::Receiver<Chunk>, bytes: &AtomicUsize, wake:
         }
         if changed { wake(); }
     }
+    for mut timer in timers { timer.service(None, &wake); }
 }
 
 impl Output {

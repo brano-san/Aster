@@ -508,12 +508,18 @@ impl Ctx {
         for slice in bytes.chunks(FEED_SLICE) {
             let publishing = reader.then(|| self.stopped.publishing.lock().unwrap());
             if reader && self.stopped.stopped() { return; }
-            aster_vt::Terminal::feed_shared(&self.terminal, slice, |clean, tail| {
+            let timer = aster_vt::Terminal::feed_live(&self.terminal, slice, |clean, tail| {
                 #[cfg(test)]
                 tests::borrowed(self, clean);
                 if record { self.log.record(clean); }
                 self.raw_output.record_slice(clean, tail, record);
             });
+            if let Some(timer) = timer {
+                let flow = Arc::downgrade(&self.flow);
+                timer.schedule(move || {
+                    if let Some(flow) = flow.upgrade() { (flow.lock().unwrap().wake)(); }
+                });
+            }
             if reader { self.prompts.output(); }
             let flow = self.flow.lock().unwrap().clone();
             (flow.wake)();
@@ -839,6 +845,12 @@ impl Session {
                     turn.flush_prefix(&mut out);
                     let _delivery = turn.delivery();
                     if !closing.stopped() && !out.terminal.is_empty() { reading.deliver(&mut out, true); }
+                }
+            }
+            {
+                let _publishing = closing.publishing.lock().unwrap();
+                if !closing.stopped() && reading.terminal.lock().finish_sync() {
+                    (reading.flow.lock().unwrap().wake)();
                 }
             }
             reading.prompts.close();
