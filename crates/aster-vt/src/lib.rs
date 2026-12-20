@@ -16,7 +16,7 @@ mod graphics_stream;
 pub mod multiplexer;
 pub mod matched_lines;
 mod command_handler;
-mod c1_processor;
+mod utf8_boundary;
 mod sync_output;
 pub use sync_output::SyncDeadline;
 mod color_queries;
@@ -167,7 +167,7 @@ pub type OutputObserver = Box<dyn FnMut(&[u8]) -> bool + Send + Sync>;
 pub struct Terminal {
     history_coordinates: (u64, i64),
     term: Term<Listener>,
-    parser: c1_processor::C1Processor,
+    parser: utf8_boundary::WholeCharProcessor,
     sync_watched: bool,
     pending_clear: Option<bool>,
     size: Size,
@@ -858,6 +858,7 @@ impl Terminal {
             } else {
                 self.resize_grid(size);
             }
+            command_marks::clear_inner_leading_spacers(&mut self.term);
             self.scroll_region = 0..size.rows as i32;
             if let Some(found) = self.search.as_mut() { found.reset_index(); }
             self.bump();

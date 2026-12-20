@@ -1817,13 +1817,16 @@ fn wide_erase_and_resize_invariants() {
 }
 
 #[test]
-fn c1_characters_split_across_reads_act_like_whole_reads() {
+fn characters_split_across_reads_act_like_whole_reads() {
     let cases: &[&[u8]] = &[
         b"x\xc2\x9b\x1b[210;b",
         b"x\xc2\x9f\x04\x1b[210;b",
         b"x\xc2\xc2\x9b\x1b[5b",
         b"\xc2\x9b\xff\x00\xc2\x9f\x04\x1b[210;b",
         b"\xc2\xa9\xc2\x1b[3b\xc2",
+        b"\xd8 \xd8\xd8\xd8\xd8\xd8\xd8\xa5.\xff",
+        b"\xf0\x9f\x98\x80.\xff\xe2\x82\xac.\xff",
+        b"\xe2\x82\x1b[1m\xe2\x82\xacx\xe2",
     ];
     let make = || Terminal::new(Size::new(61, 20), Options { scrollback: 300, ..Options::default() }, Arc::new(|_| {}));
     for case in cases {
@@ -1836,5 +1839,18 @@ fn c1_characters_split_across_reads_act_like_whole_reads() {
             assert_eq!(split.history(), whole.history(), "{case:02x?} step {step}");
             assert_eq!(split.screen_text(), whole.screen_text(), "{case:02x?} step {step}");
         }
+    }
+}
+
+#[test]
+fn resizing_away_a_wrapped_wide_character_keeps_leading_spacers_at_the_edge() {
+    for alt in [false, true] {
+        let mut terminal = Terminal::new(Size::new(6, 4), Options { scrollback: 300, ..Options::default() }, Arc::new(|_| {}));
+        terminal.feed_replay("abcde界x\x1b[1;1H".as_bytes());
+        if alt { terminal.feed_replay(b"\x1b[?1049h"); }
+        terminal.resize(Size::new(50, 1));
+        if alt { terminal.feed_replay(b"\x1b[?1049l"); }
+        grid::check(&terminal);
+        assert_eq!(terminal.screen_text().trim_end(), "abcde", "alt {alt}");
     }
 }

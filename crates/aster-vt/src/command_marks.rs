@@ -483,6 +483,7 @@ impl Marks {
         if let Some(saved_cursor) = self.alt_saved_cursor.take() {
             term.grid_mut().saved_cursor = saved_cursor;
         }
+        clear_inner_leading_spacers(term);
         self.retain_history(term.history_size(), term.screen_lines());
     }
 
@@ -640,6 +641,21 @@ fn range_text(term: &Term<Listener>, start: Point, end: Point, mut remaining: us
         }
     }
     text
+}
+
+pub(crate) fn clear_inner_leading_spacers(term: &mut Term<Listener>) {
+    let last = term.last_column();
+    let grid = term.grid_mut();
+    for line in 0..grid.screen_lines() as i32 {
+        let row = &mut grid[Line(line)];
+        for column in 0..last.0 {
+            let cell = &mut row[Column(column)];
+            if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                cell.flags.remove(Flags::LEADING_WIDE_CHAR_SPACER | Flags::WRAPLINE);
+                cell.c = ' ';
+            }
+        }
+    }
 }
 
 impl Terminal {
