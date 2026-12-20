@@ -1,6 +1,9 @@
 use super::*;
 use std::sync::Mutex;
 
+#[path = "grid.rs"]
+mod grid;
+
 fn term(cols: usize, rows: usize) -> (Terminal, Arc<Mutex<Vec<VtEvent>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink_events = events.clone();
@@ -1750,6 +1753,7 @@ fn row_shifting_never_splits_a_wide_character() {
     for (input, expected) in cases {
         let (mut t, _) = term(10, 2);
         t.feed(input.as_bytes());
+        grid::check(&t);
         assert_eq!(wide_cells(&t, 0), expected, "{input:?}");
     }
 }
@@ -1762,4 +1766,24 @@ fn insert_mode_split_then_narrower_screen_keeps_the_cursor_on_a_whole_cell() {
     let grid = t.term.grid();
     assert!(!grid[grid.cursor.point].flags.contains(Flags::WIDE_CHAR_SPACER));
     let _ = t.screen_text();
+}
+
+#[test]
+fn wide_erase_and_resize_invariants() {
+    for erase in ["\r\x1b[1K", "\r\x1b[1J", "\x1b[2G\x1b[K", "\x1b[2G\x1b[J", "\x1b[2G\x1b[X"] {
+        let input = format!("界{erase}\r\nabc界");
+        for step in [1, 3, input.len()] {
+            let (mut t, _) = term(4, 4);
+            for chunk in input.as_bytes().chunks(step) { t.feed_replay(chunk); }
+            grid::check(&t);
+            for width in [3, 8, 2, 4] {
+                t.resize(Size::new(width, 4));
+                grid::check(&t);
+            }
+            for keep in [true, false] {
+                t.clear_display(keep);
+                grid::check(&t);
+            }
+        }
+    }
 }

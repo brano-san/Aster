@@ -121,6 +121,26 @@ fn spawn_requests_survive_encoding() {
 }
 
 #[test]
+fn host_frame_consumes_exactly_one_message() {
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, DATA, b"\0\xffpayload").unwrap();
+    let boundary = bytes.len();
+    write_frame(&mut bytes, EXIT, &[]).unwrap();
+    for split in 0..=bytes.len() {
+        let mut reader = bytes[..split].chain(&bytes[split..]);
+        assert_eq!(read_frame(&mut reader).unwrap(), Some((DATA, b"\0\xffpayload".to_vec())));
+        let (head, tail) = reader.into_inner();
+        assert_eq!([head, tail].concat(), &bytes[boundary..]);
+        let mut remaining = head.chain(tail);
+        assert_eq!(read_frame(&mut remaining).unwrap(), Some((EXIT, vec![])));
+        assert_eq!(read_frame(&mut remaining).unwrap(), None);
+    }
+    for end in 1..boundary {
+        assert_eq!(read_frame(&mut &bytes[..end]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+}
+
+#[test]
 fn frames_round_trip_and_oversized_ones_are_refused() {
     let mut buf = Vec::new();
     write_frame(&mut buf, DATA, b"hello").unwrap();

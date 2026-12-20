@@ -15,8 +15,32 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
 
+fn history_compact(scale: Scale) -> Work {
+    use aster_core::command_history::{write_jsonl, Entry};
+    struct Output(usize);
+    impl std::io::Write for Output {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 += black_box(data).len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let rows = vec![Entry {
+        command: aster_vt::CompletedCommand { text: "x".repeat(16384), exit: Some(0), timing: Default::default() },
+        profile: "local".into(),
+        host: None,
+    }; scale.pick(256, 2)];
+    let bytes = rows.len() * 16384;
+    Work::new(move || {
+        let mut output = Output(0);
+        write_jsonl(&mut output, &rows).unwrap();
+        output.0
+    }).throughput(bytes)
+}
+
 pub fn benchmarks() -> Vec<Bench> {
     vec![
+        Bench::new("core/history_compact", history_compact),
         Bench::new("core/large_field_search", |scale| large_field(scale, true)),
         Bench::new("core/large_field_palette", |scale| large_field(scale, false)),
         Bench::new("core/palette_filter", palette_filter),

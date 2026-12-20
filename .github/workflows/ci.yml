@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [vt_stream, zmodem_receive, telnet, ssh_config, session_state, config]
+        target: [vt_stream, zmodem_receive, telnet, ssh_config, session_state, config, socks, host_frame]
     env:
       RUSTFLAGS: --cfg fuzzing -Cdebug-assertions -Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table -Cllvm-args=-sanitizer-coverage-trace-compares
     defaults:
@@ -61,7 +61,8 @@ jobs:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
-      - run: cargo build --release --target x86_64-unknown-linux-gnu --bin ${{ matrix.target }}
+      - run: test "$(grep -Fxc '[[bin]]' Cargo.toml)" -eq "${{ strategy.job-total }}"
+      - run: cargo build --release -j 2 --target x86_64-unknown-linux-gnu --bin ${{ matrix.target }}
       - run: |
           mkdir -p corpus/${{ matrix.target }} artifacts/${{ matrix.target }}
           target/x86_64-unknown-linux-gnu/release/${{ matrix.target }} -max_total_time=90 -rss_limit_mb=2048 -timeout=10 -print_final_stats=1 -artifact_prefix=artifacts/${{ matrix.target }}/ corpus/${{ matrix.target }}

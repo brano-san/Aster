@@ -501,7 +501,7 @@ fn staged_replace_rechecks_original_on_transient_mount_failure() {
     for change in [false, true] {
         fs::write(&path, "original").unwrap();
         let mut calls = 0;
-        let result = install_document(&path, "next", None, Some(Some("original")), |temp, target| {
+        let result = install_document(&path, |file| file.write_all(b"next"), None, Some(Some("original")), |temp, target| {
             calls += 1;
             if calls == 1 {
                 if change { fs::write(target, "other")?; }
@@ -512,7 +512,7 @@ fn staged_replace_rechecks_original_on_transient_mount_failure() {
         assert_eq!(result.is_ok(), !change);
         assert_eq!(fs::read_to_string(&path).unwrap(), if change { "other" } else { "next" });
     }
-    let reject = install_document(&path, "lost", None, None, |_, _| Err(io::ErrorKind::Unsupported.into()));
+    let reject = install_document(&path, |file| file.write_all(b"lost"), None, None, |_, _| Err(io::ErrorKind::Unsupported.into()));
     assert_eq!(reject.unwrap_err().kind(), io::ErrorKind::Unsupported);
     assert_eq!(fs::read_to_string(&path).unwrap(), "other");
     assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1);

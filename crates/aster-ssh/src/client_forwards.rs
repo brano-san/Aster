@@ -17,6 +17,8 @@ struct Entry {
 pub(super) struct ForwardWorker {
     commands: mpsc::UnboundedReceiver<Command>,
     statuses: watch::Sender<Vec<ForwardStatus>>,
+    #[cfg(test)]
+    pub(super) publications: usize,
     entries: Vec<Entry>,
     next_index: usize,
     pub(super) failure: mpsc::UnboundedSender<(usize, String)>,
@@ -28,10 +30,20 @@ impl ForwardWorker {
         let (send, commands) = mpsc::unbounded_channel();
         let (statuses, receive) = watch::channel(Vec::new());
         let (failure, failed) = mpsc::unbounded_channel();
-        (LiveForwards { commands: send, statuses: receive }, Self { commands, statuses, failure, failed, entries: Vec::new(), next_index: 0 })
+        (LiveForwards { commands: send, statuses: receive }, Self {
+            commands, statuses, failure, failed, entries: Vec::new(), next_index: 0,
+            #[cfg(test)]
+            publications: 0,
+        })
     }
 
     pub async fn add(&mut self, conn: &Arc<Conn>, forward: Forward) -> ForwardStatus {
+        let status = self.register(conn, forward).await;
+        self.publish();
+        status
+    }
+
+    pub(super) async fn register(&mut self, conn: &Arc<Conn>, forward: Forward) -> ForwardStatus {
         let index = self.next_index;
         let (bound, listener) = if let Forward::Remote { bind, port, host, host_port } = &forward {
             (conn.request_remote_forward(bind, *port, host, *host_port).await, None)
@@ -46,7 +58,6 @@ impl ForwardWorker {
         let status = ForwardStatus { index, forward, bound, stop_error: None };
         self.next_index += 1;
         self.entries.push(Entry { status: status.clone(), listener });
-        self.publish();
         status
     }
 
@@ -65,7 +76,9 @@ impl ForwardWorker {
         self.publish();
     }
 
-    fn publish(&self) {
+    pub(super) fn publish(&mut self) {
+        #[cfg(test)]
+        { self.publications += 1; }
         self.statuses.send_replace(self.entries.iter().map(|entry| entry.status.clone()).collect());
     }
 

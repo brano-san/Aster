@@ -1,4 +1,4 @@
-use aster_core::command_history::Entry;
+use aster_core::command_history::{write_jsonl, Entry};
 use aster_platform::WindowId;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::VecDeque;
@@ -294,17 +294,12 @@ impl Store {
             count = Some(records.rows.len());
             if records.rows.len() + entries.len() > CAP {
                 records.rows.drain(..PRUNE);
-                records.rows.extend(entries.iter().copied().cloned());
-                let mut text = String::new();
-                for entry in &records.rows {
-                    text.push_str(&serde_json::to_string(entry)?);
-                    text.push('\n');
-                }
                 drop(file);
-                crate::config_file::write_text(&self.path, &text, None)?;
+                let rows = records.rows.iter().chain(entries.iter().copied());
+                crate::config_file::write_with(&self.path, None, |file| write_jsonl(file, rows))?;
                 self.reported_bad = 0;
                 let meta = self.path.metadata()?;
-                self.stamp = meta.modified().ok().map(|time| (meta.len(), time, records.rows.len()));
+                self.stamp = meta.modified().ok().map(|time| (meta.len(), time, records.rows.len() + entries.len()));
                 return Ok(());
             }
             if records.valid < meta.len() { file.set_len(records.valid)?; }

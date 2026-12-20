@@ -116,22 +116,27 @@ fn a_quick_shell_exit_can_be_attached_with_its_output() {
 
 #[test]
 fn session_flushes_share_an_absolute_deadline() {
-    let (a, ar) = crate::host::input::channel(1);
-    let (b, br) = crate::host::input::channel(1);
-    let (c, cr) = crate::host::input::channel(1);
-    let start = std::time::Instant::now();
-    let worker = std::thread::spawn(move || {
-        for request in [ar,br,cr] {
-            let Input::Flush(ack) = request.messages.recv().unwrap().0 else { panic!() };
-            std::thread::sleep(Duration::from_millis(960));
-            let _ = ack.send(());
-        }
+    let replies = std::array::from_fn::<_, 3, _>(|_| sync_channel(1).1);
+    let start = Instant::now();
+    let mut times = [0, 960, 1920].into_iter();
+    let mut budgets = Vec::new();
+    let result = wait_for_flushes(&replies, start + Duration::from_secs(2), || start + Duration::from_millis(times.next().unwrap()), |_, left| {
+        budgets.push(left);
+        if budgets.len() == 3 { Err(RecvTimeoutError::Timeout) } else { Ok(()) }
     });
-    let result = flush_inputs([&a,&b,&c], start + Duration::from_secs(2));
-    let elapsed = start.elapsed();
-    worker.join().unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-    assert!(elapsed < Duration::from_millis(2700), "{elapsed:?}");
+    assert_eq!(budgets, [2000, 1040, 80].map(Duration::from_millis));
+}
+
+#[test]
+fn session_flush_handles_ready_and_expired_replies() {
+    let (tx, rx) = sync_channel(1);
+    tx.send(()).unwrap();
+    let replies = [rx];
+    let deadline = Instant::now();
+    let expired = wait_for_flushes(&replies, deadline, || deadline + Duration::from_millis(1), |_, _| panic!("expired wait"));
+    assert_eq!(expired.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    wait_for_flushes(&replies, deadline, || deadline, Receiver::recv_timeout).unwrap();
 }
 
 #[test]

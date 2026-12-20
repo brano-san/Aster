@@ -11,7 +11,7 @@ const MAX_STEPS: usize = 8192;
 const MAX_HISTORY: usize = 100_000;
 const MAX_GRID_CELLS: usize = 128 * 1024;
 const MAX_BUFFER_CELLS: usize = 16 * 1024 * 1024;
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Chunking {
@@ -59,6 +59,8 @@ impl std::error::Error for FixtureError {}
 #[serde(deny_unknown_fields)]
 pub struct Fixture {
     version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_forced: Option<bool>,
     initial_size: Size,
     initial_options: Options,
     steps: Vec<Step>,
@@ -90,6 +92,7 @@ pub(crate) enum Step {
     NewSession {
         options: Options,
     },
+    ForceGraphemes { enabled: bool },
     ClearHistory,
     ClearDisplay { keep_prompt: bool },
     FinishSync,
@@ -191,6 +194,7 @@ impl Snapshot {
 
 pub(crate) struct Recording {
     size: Size,
+    initial_forced: Option<bool>,
     options: Options,
     steps: Option<Vec<Step>>,
     bytes: usize,
@@ -198,7 +202,12 @@ pub(crate) struct Recording {
 
 impl Recording {
     pub(crate) fn new(size: Size, options: Options) -> Self {
-        Self { size, options, steps: Some(Vec::new()), bytes: 0 }
+        Self { size, initial_forced: None, options, steps: Some(Vec::new()), bytes: 0 }
+    }
+
+    pub(crate) fn force_graphemes(&mut self, enabled: bool) {
+        self.initial_forced.get_or_insert(!enabled);
+        self.push(Step::ForceGraphemes { enabled });
     }
 
     pub(crate) fn output_bytes(&self) -> Result<Vec<u8>, FixtureError> {
@@ -238,6 +247,34 @@ impl Recording {
     }
 }
 
+struct Draft {
+    size: Size,
+    initial_forced: Option<bool>,
+    options: Options,
+    steps: Vec<Step>,
+    expected: Option<Snapshot>,
+}
+
+impl Draft {
+    fn finish(mut self, mask: Option<impl FnOnce(&mut [u8])>) -> Result<Fixture, FixtureError> {
+        let (size, scrollback) = validate_steps(self.size, &self.options, &self.steps)?;
+        if let Some(mask) = mask { mask_steps(&mut self.steps, mask); }
+        let expected = self.expected.unwrap_or_else(|| {
+            Snapshot::new(&Fixture::replay_steps(self.size, &self.options, self.initial_forced, &self.steps, Chunking::Captured))
+        });
+        let fixture = Fixture {
+            version: if self.initial_forced.is_some() { VERSION } else { 1 },
+            initial_forced: self.initial_forced,
+            initial_size: self.size,
+            initial_options: self.options,
+            steps: self.steps,
+            expected,
+        };
+        fixture.validate_snapshot(size, scrollback)?;
+        Ok(fixture)
+    }
+}
+
 impl Terminal {
     pub fn enable_fixture_recording(&mut self) -> bool {
         if self.seq != 0 {
@@ -246,28 +283,30 @@ impl Terminal {
         if self.recording.is_some() {
             return true;
         }
-        self.recording = Some(Recording::new(self.size(), self.options.clone()));
+        let mut recording = Recording::new(self.size(), self.options.clone());
+        recording.initial_forced = self.clusters.forced.then_some(true);
+        self.recording = Some(recording);
         true
     }
 
     pub fn capture_fixture(&self) -> Result<Fixture, FixtureError> {
+        self.fixture_draft(false)?.finish(None::<fn(&mut [u8])>)
+    }
+
+    fn fixture_draft(&self, masked: bool) -> Result<Draft, FixtureError> {
         let recording = self.recording.as_ref().ok_or(FixtureError::Inactive)?;
         let steps = recording.steps.as_ref().ok_or(FixtureError::Limit)?;
         validate_size(self.size(), &self.options)?;
         let mut steps = steps.clone();
         let pending = self.diagnostic_tail();
         if !pending.is_empty() { steps.push(Step::Output { data: pending }); }
-        let fixture = Fixture {
-            version: VERSION,
-            initial_size: recording.size,
-            initial_options: recording.options.clone(),
-            expected: if self.protected_output.is_some() {
-                Snapshot::new(&Fixture::replay_steps(recording.size, &recording.options, &steps, Chunking::Captured))
-            } else { Snapshot::new(self) },
+        Ok(Draft {
+            size: recording.size,
+            initial_forced: recording.initial_forced,
+            options: recording.options.clone(),
+            expected: (!masked && self.protected_output.is_none()).then(|| Snapshot::new(self)),
             steps,
-        };
-        fixture.validate()?;
-        Ok(fixture)
+        })
     }
 
     pub(crate) fn record_fixture_view(&mut self) {
@@ -279,17 +318,13 @@ impl Terminal {
 }
 
 impl Fixture {
+    pub fn capture_shared(source: &crate::FairMutex<Terminal>, mask: Option<impl FnOnce(&mut [u8])>) -> Result<Self, FixtureError> {
+        let draft = source.lock().fixture_draft(mask.is_some())?;
+        draft.finish(mask)
+    }
+
     pub fn mask_output(&mut self, mask: impl FnOnce(&mut [u8])) {
-        let mut stream: Vec<u8> = self.steps.iter().filter_map(Step::output).flat_map(|(_, data)| data.iter().copied()).collect();
-        mask(&mut stream);
-        let mut at = 0;
-        for step in &mut self.steps {
-            if let Step::Output { data } | Step::SavedOutput { data } = step {
-                let end = at + data.len();
-                data.copy_from_slice(&stream[at..end]);
-                at = end;
-            }
-        }
+        mask_steps(&mut self.steps, mask);
         self.expected = Snapshot::new(&self.replay(Chunking::Captured));
     }
 
@@ -302,11 +337,17 @@ impl Fixture {
             return Err(FixtureError::Limit);
         }
         let header: Header = serde_json::from_slice(bytes).map_err(FixtureError::Json)?;
-        if header.version != VERSION {
+        if !matches!(header.version, 1 | VERSION) {
             return Err(FixtureError::Version(header.version));
         }
         let fixture: Self = serde_json::from_slice(bytes).map_err(FixtureError::Json)?;
-        fixture.validate()?;
+        if (fixture.version == VERSION) != fixture.initial_forced.is_some()
+            || fixture.version == 1 && fixture.steps.iter().any(|s| matches!(s, Step::ForceGraphemes { .. }))
+        {
+            return Err(FixtureError::Invalid("grapheme policy"));
+        }
+        let (size, scrollback) = validate_steps(fixture.initial_size, &fixture.initial_options, &fixture.steps)?;
+        fixture.validate_snapshot(size, scrollback)?;
         Ok(fixture)
     }
 
@@ -354,36 +395,7 @@ impl Fixture {
         Err(FixtureError::Mismatch(mismatch))
     }
 
-    fn validate(&self) -> Result<(), FixtureError> {
-        if self.steps.len() > MAX_STEPS {
-            return Err(FixtureError::Limit);
-        }
-        let mut size = self.initial_size;
-        let mut options = &self.initial_options;
-        validate_size(size, options)?;
-        let mut bytes = 0;
-        for step in &self.steps {
-            match step {
-                Step::Output { data } | Step::SavedOutput { data } => {
-                    bytes += data.len();
-                    if bytes > MAX_STREAM_BYTES {
-                        return Err(FixtureError::Limit);
-                    }
-                }
-                Step::Resize { size: next, .. } => {
-                    size = *next;
-                    validate_size(size, options)?;
-                }
-                Step::Options { options: next } | Step::NewSession { options: next } => {
-                    options = next;
-                    validate_size(size, options)?;
-                }
-                Step::View { offset } if *offset > options.scrollback => {
-                    return Err(FixtureError::Invalid("scroll position"))
-                }
-                Step::View { .. } | Step::ClearHistory | Step::ClearDisplay { .. } | Step::FinishSync => {}
-            }
-        }
+    fn validate_snapshot(&self, size: Size, scrollback: usize) -> Result<(), FixtureError> {
         let Snapshot {
             size: expected_size,
             rows,
@@ -398,7 +410,7 @@ impl Fixture {
         {
             return Err(FixtureError::Invalid("expected grid"));
         }
-        if *display_offset > options.scrollback
+        if *display_offset > scrollback
             || cursor.col >= size.cols
             || cursor.line >= size.rows + display_offset
             || cursor.line >= size.rows && cursor.shape != CursorShape::Hidden
@@ -421,15 +433,16 @@ impl Fixture {
     }
 
     pub fn replay(&self, chunking: Chunking) -> Terminal {
-        Self::replay_steps(self.initial_size, &self.initial_options, &self.steps, chunking)
+        Self::replay_steps(self.initial_size, &self.initial_options, self.initial_forced, &self.steps, chunking)
     }
 
-    fn replay_steps(initial_size: Size, initial_options: &Options, steps: &[Step], chunking: Chunking) -> Terminal {
+    fn replay_steps(initial_size: Size, initial_options: &Options, initial_forced: Option<bool>, steps: &[Step], chunking: Chunking) -> Terminal {
         let mut terminal = Terminal::new(
             initial_size,
             initial_options.clone(),
             Arc::new(|_| {}),
         );
+        terminal.force_graphemes(initial_forced.unwrap_or_default());
         let mut index = 0;
         while let Some(step) = steps.get(index) {
             index += 1;
@@ -457,6 +470,7 @@ impl Fixture {
                     *offset as i32 - terminal.display_offset() as i32,
                 )),
                 Step::Options { options } => terminal.set_options(options.clone()),
+                Step::ForceGraphemes { enabled } => terminal.force_graphemes(*enabled),
                 Step::NewSession { options } => {
                     terminal = terminal.next_session(options.clone(), Arc::new(|_| {}), None)
                 }
@@ -467,6 +481,49 @@ impl Fixture {
         }
         terminal
     }
+}
+
+fn mask_steps(steps: &mut [Step], mask: impl FnOnce(&mut [u8])) {
+    let len = steps.iter().filter_map(Step::output).map(|(_, data)| data.len()).sum();
+    let mut stream = Vec::with_capacity(len);
+    for (_, data) in steps.iter().filter_map(Step::output) { stream.extend_from_slice(data); }
+    mask(&mut stream);
+    let mut at = 0;
+    for step in steps {
+        if let Step::Output { data } | Step::SavedOutput { data } = step {
+            let end = at + data.len();
+            data.copy_from_slice(&stream[at..end]);
+            at = end;
+        }
+    }
+}
+
+fn validate_steps(mut size: Size, initial_options: &Options, steps: &[Step]) -> Result<(Size, usize), FixtureError> {
+    if steps.len() > MAX_STEPS { return Err(FixtureError::Limit); }
+    let mut options = initial_options;
+    validate_size(size, options)?;
+    let mut bytes = 0;
+    for step in steps {
+        match step {
+            Step::Output { data } | Step::SavedOutput { data } => {
+                bytes += data.len();
+                if bytes > MAX_STREAM_BYTES { return Err(FixtureError::Limit); }
+            }
+            Step::Resize { size: next, .. } => {
+                size = *next;
+                validate_size(size, options)?;
+            }
+            Step::Options { options: next } | Step::NewSession { options: next } => {
+                options = next;
+                validate_size(size, options)?;
+            }
+            Step::View { offset } if *offset > options.scrollback => {
+                return Err(FixtureError::Invalid("scroll position"))
+            }
+            Step::ForceGraphemes { .. } | Step::View { .. } | Step::ClearHistory | Step::ClearDisplay { .. } | Step::FinishSync => {}
+        }
+    }
+    Ok((size, options.scrollback))
 }
 
 fn validate_size(size: Size, options: &Options) -> Result<(), FixtureError> {

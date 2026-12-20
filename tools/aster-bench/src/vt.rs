@@ -28,6 +28,7 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("vt/search_refined", |scale| search(scale, "issue 00", true)),
         Bench::new("vt/search_many", |scale| search(scale, "worker", false)),
         Bench::new("vt/mask_secrets", mask),
+        Bench::new("vt/protected_fixture", protected_fixture),
         Bench::new("vt/protected_idle", |s| protected_idle(s, false)),
         Bench::new("vt/protected_idle_archive", |s| protected_idle(s, true)),
         Bench::new("vt/search_stream", search_stream),
@@ -181,6 +182,19 @@ fn search(scale: Scale, query: &'static str, refine: bool) -> Work {
             term.lock().restart_search();
         }
     }, move |term| assert_eq!(index(term, black_box(query)), expected))
+}
+
+fn protected_fixture(scale: Scale) -> Work {
+    let mut term = Terminal::new(Size::new(120, 40), Options::default(), Arc::new(|_| {}));
+    assert!(term.enable_fixture_recording());
+    let data = b"build 01234 src/worker.rs completed in 022 ms\r\n".repeat(scale.pick(4096, 4));
+    term.feed(&data);
+    term.protect_input(b"private");
+    term.feed_session_output(b"private\r\n");
+    let source = FairMutex::new(term);
+    Work::new(move || {
+        aster_vt::fixture::Fixture::capture_shared(&source, Some(|stream: &mut [u8]| stream[..5].fill(b'*'))).unwrap()
+    }).throughput(data.len())
 }
 
 fn mask(scale: Scale) -> Work {

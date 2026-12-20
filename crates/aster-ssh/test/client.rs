@@ -1106,6 +1106,38 @@ fn vault_waits_do_not_starve_ssh_or_block_close() {
 }
 
 #[tokio::test]
+async fn initial_forwards_publish_one_complete_snapshot() {
+    use crate::forward::Forward;
+    let (forwards, mut worker) = ForwardWorker::new();
+    let conn = Arc::new(Conn { handle: None, jump: None, incoming: Incoming::default(), forwards, transfers: crate::sftp::transfer_slots(), timeout: Duration::from_secs(2) });
+    let (out, messages) = crossbeam_channel::unbounded();
+    let console = Arc::new(Mutex::new(Console::new(out, tokio::sync::mpsc::unbounded_channel().1, (80, 24))));
+    let base = std::path::Path::new(".");
+    let mut dest = destination::resolve("ann@host", &destination::Context {
+        config: "", ssh_dir: base, home: base, read: &|_| None, default_user: "ann", default_term: "term",
+    });
+    start_forwards(&conn, &mut worker, &dest, &console).await;
+    assert_eq!(worker.publications, 0);
+    let local = Forward::Dynamic { bind: "127.0.0.1".into(), port: 0 };
+    let remote = Forward::Remote { bind: "127.0.0.1".into(), port: 0, host: "localhost".into(), host_port: 80 };
+    dest.forwards = vec![local.clone(), remote.clone(), local];
+    start_forwards(&conn, &mut worker, &dest, &console).await;
+    assert_eq!(worker.publications, 1);
+    let rows = conn.forwards.statuses.borrow().clone();
+    assert_eq!(rows.len(), 3);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row.index, index);
+        assert_eq!(row.forward, dest.forwards[index]);
+        assert_eq!(row.bound.is_err(), index == 1);
+    }
+    assert_eq!(messages.len(), 3);
+    let next = worker.add(&conn, remote).await;
+    assert_eq!(next.index, 3);
+    assert_eq!(worker.publications, 2);
+    assert_eq!(conn.forwards.statuses.borrow()[3], next);
+}
+
+#[tokio::test]
 async fn forward_accept_failure_updates_shared_status() {
     use crate::forward::Forward;
     use aster_proto::ssh_forward::Command;

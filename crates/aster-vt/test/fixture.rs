@@ -100,6 +100,41 @@ fn fixture_capture_rejects_missing_prefixes() {
 }
 
 #[test]
+fn fixture_replay_releases_live_terminal() {
+    let mut term = Terminal::new(Size::new(32, 4), Options::default(), Arc::new(|_| {}));
+    assert!(term.enable_fixture_recording());
+    term.feed_saved_output(b"public ");
+    term.protect_input(b"hidden-value");
+    term.feed_session_output(b"hidden-value!");
+    let shared = crate::FairMutex::new(term);
+    let mut live = None;
+    let fixture = Fixture::capture_shared(&shared, Some(|bytes: &mut [u8]| {
+        assert_eq!(bytes, b"public <secret>");
+        bytes[..6].fill(b'*');
+        let mut guard = shared.try_lock_unfair().expect("unlocked through replay");
+        guard.feed(b"later");
+        live = Some(guard);
+    })).unwrap();
+    assert!(live.unwrap().buffer_text().contains("hidden-value"));
+    for chunks in Chunking::ALL {
+        let replay = fixture.verify_and_replay(chunks).unwrap();
+        assert_eq!(replay.screen_text().trim(), "****** <secret>");
+    }
+}
+
+#[test]
+fn fixture_checks_intermediate_limits_before_masking() {
+    let mut term = Terminal::new(Size::new(12, 4), Options::default(), Arc::new(|_| {}));
+    assert!(term.enable_fixture_recording());
+    term.protect_input(b"hidden-value");
+    term.resize(Size::new(1025, 4));
+    term.resize(Size::new(12, 4));
+    let shared = crate::FairMutex::new(term);
+    let result = Fixture::capture_shared(&shared, Some(|_: &mut [u8]| { panic!("invalid draft reached masking"); }));
+    assert!(matches!(result, Err(crate::fixture::FixtureError::Invalid("grid dimensions"))));
+}
+
+#[test]
 fn invalid_fixture_metadata_is_rejected_before_replay() {
     let valid = include_str!("fixtures/reflow.json");
     for (original, invalid) in [
@@ -123,4 +158,50 @@ fn fixture_reports_screen_mismatch() {
         .unwrap_err()
         .to_string()
         .contains("row 1"));
+}
+
+#[test]
+fn fixture_replays_forced_clusters_and_policy_changes() {
+    for initial in [false, true] {
+        let mut term = Terminal::new(Size::new(32, 6), Options::default(), Arc::new(|_| {}));
+        term.force_graphemes(initial);
+        assert!(term.enable_fixture_recording());
+        for _ in 0..8192 { term.force_graphemes(initial); }
+        term.feed("👩‍💻\r\n".as_bytes());
+        term.force_graphemes(!initial);
+        term.feed("👩‍💻\r\n".as_bytes());
+        term.force_graphemes(true);
+        let mut term = term.next_session(Options::default(), Arc::new(|_| {}), None);
+        term.feed("👩‍💻".as_bytes());
+        assert_eq!(term.cursor().col, 2);
+        let json = term.capture_fixture().unwrap().to_json().unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["version"], 2);
+        assert_eq!(value["initial_forced"], initial);
+        let fixture = Fixture::from_json(&json).unwrap();
+        for chunks in Chunking::ALL { fixture.verify(chunks).unwrap(); }
+        value.as_object_mut().unwrap().remove("initial_forced");
+        assert!(Fixture::from_json(&serde_json::to_vec(&value).unwrap()).is_err());
+        value["version"] = 1.into();
+        assert!(Fixture::from_json(&serde_json::to_vec(&value).unwrap()).is_err());
+        term.protect_input(b"hidden-value");
+        let shared = crate::FairMutex::new(term);
+        let masked = Fixture::capture_shared(&shared, Some(|bytes: &mut [u8]| assert!(!bytes.is_empty()))).unwrap();
+        for chunks in Chunking::ALL {
+            assert_eq!(masked.verify_and_replay(chunks).unwrap().cursor().col, 2);
+        }
+    }
+}
+
+#[test]
+fn fixture_keeps_v1_without_forced_clusters() {
+    let mut term = Terminal::new(Size::new(12, 4), Options::default(), Arc::new(|_| {}));
+    assert!(term.enable_fixture_recording());
+    term.force_graphemes(false);
+    term.feed(b"plain");
+    let bytes = term.capture_fixture().unwrap().to_json().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["version"], 1);
+    assert!(value.get("initial_forced").is_none());
+    Fixture::from_json(&bytes).unwrap().verify(Chunking::Captured).unwrap();
 }

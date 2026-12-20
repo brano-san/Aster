@@ -320,8 +320,7 @@ pub fn export_inspection(pane: PaneId, downloads: impl FnOnce() -> Option<PathBu
 pub fn save_fixture(pane: PaneId, downloads: impl FnOnce() -> Option<PathBuf> + Send + 'static, terminal: Shared, wake: Wake, mask: OutputMask) {
     let source = terminal.clone();
     save_output(pane, downloads, terminal, wake, move || {
-        let mut fixture = source.lock().capture_fixture().map_err(io::Error::other)?;
-        if let Some(mask) = mask { fixture.mask_output(|bytes| mask.mask_bytes(bytes)); }
+        let fixture = Fixture::capture_shared(&source, mask.map(|mask| move |bytes: &mut [u8]| mask.mask_bytes(bytes))).map_err(io::Error::other)?;
         Ok(OutputFile::Fixture(fixture.to_json().map_err(io::Error::other)?))
     });
 }

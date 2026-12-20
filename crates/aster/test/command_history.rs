@@ -148,3 +148,42 @@ fn history_replaces_late_answers_and_preserves_append_boundaries() {
     queue.close(1);
     assert!(!first.publish(3, Ok(Arc::new(Vec::new()))));
 }
+
+#[test]
+fn history_compaction_flush_failure_preserves_original() {
+    struct FailFlush<'a>(&'a mut File);
+    impl Write for FailFlush<'_> {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> { self.0.write(data) }
+        fn flush(&mut self) -> io::Result<()> {
+            assert!(self.0.metadata()?.len() > 0);
+            Err(io::Error::other("flush failed"))
+        }
+    }
+    let dir = crate::test_dir::TestDir::new("compact-flush");
+    let path = dir.join("history.jsonl");
+    std::fs::write(&path, "original").unwrap();
+    let error = crate::config_file::write_with(&path, None, |file| write_jsonl(FailFlush(file), &[command(16384)])).unwrap_err();
+    assert_eq!(error.to_string(), "flush failed");
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
+}
+
+#[test]
+fn history_compaction_streams_long_rows_in_bounded_writes() {
+    #[derive(Default)]
+    struct Output { largest: usize, total: usize }
+    impl Write for Output {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.largest = self.largest.max(data.len());
+            self.total += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut entry = command(16384);
+    entry.command.text.push_str("\n\"\\");
+    let mut output = Output::default();
+    write_jsonl(&mut output, std::iter::repeat_n(&entry, 256)).unwrap();
+    assert_eq!(output.total, (serde_json::to_vec(&entry).unwrap().len() + 1) * 256);
+    assert!(output.largest <= 64 * 1024);
+}

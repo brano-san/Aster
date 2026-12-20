@@ -3,7 +3,7 @@ use aster_core::settings::VaultIssue;
 use aster_vault::config::{is_encrypted, ConfigCipher};
 use aster_vault::{Vault, VaultError};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -469,6 +469,10 @@ fn write_document(path: &Path, text: &str, cipher: Option<&ConfigCipher>, expect
 }
 
 pub(crate) fn write_text(path: &Path, text: &str, expected: Option<Option<&str>>) -> io::Result<()> {
+    write_with(path, expected, |file| file.write_all(text.as_bytes()))
+}
+
+pub(crate) fn write_with(path: &Path, expected: Option<Option<&str>>, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
     let target = match path.canonicalize() {
         Ok(target) => target,
         Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_owned(),
@@ -478,7 +482,7 @@ pub(crate) fn write_text(path: &Path, text: &str, expected: Option<Option<&str>>
     if permissions.as_ref().is_some_and(fs::Permissions::readonly) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "configuration is read-only"));
     }
-    install_document(&target, text, permissions.as_ref(), expected, |temp, target| {
+    install_document(&target, write, permissions.as_ref(), expected, |temp, target| {
         #[cfg(windows)]
         if permissions.is_some() {
             return aster_platform_windows::replace_file(target, temp);
@@ -487,8 +491,8 @@ pub(crate) fn write_text(path: &Path, text: &str, expected: Option<Option<&str>>
     })
 }
 
-fn install_document(target: &Path, text: &str, permissions: Option<&fs::Permissions>, expected: Option<Option<&str>>, mut install: impl FnMut(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
-    aster_platform::atomic_file::replace::<crate::Native>(target, text.as_bytes(), permissions, |temp| {
+fn install_document(target: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>, permissions: Option<&fs::Permissions>, expected: Option<Option<&str>>, mut install: impl FnMut(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+    aster_platform::atomic_file::replace_with::<crate::Native>(target, permissions, write, |temp| {
         for attempt in 0..=2 {
             if let Some(expected) = expected {
                 expect_source(source(target)?.as_deref(), expected)?;

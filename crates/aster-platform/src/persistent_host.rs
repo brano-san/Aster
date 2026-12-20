@@ -4,9 +4,9 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use super::client_io::{write_blocks, status, Commands, Keys};
 use std::sync::atomic::{AtomicBool,AtomicU64, Ordering};
-use std::sync::mpsc::{channel, sync_channel, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ATTACH: u8 = 8;
 pub(super) const DETACH: u8 = 9;
@@ -180,9 +180,14 @@ fn flush_inputs<'a>(inputs: impl IntoIterator<Item = &'a super::input::Queue<Inp
         input.send(Input::Flush(ack), credit)?;
         replies.push(rx);
     }
+    wait_for_flushes(&replies, deadline, Instant::now, Receiver::recv_timeout)
+}
+
+fn wait_for_flushes(replies: &[Receiver<()>], deadline: Instant, mut now: impl FnMut() -> Instant,
+    mut wait: impl FnMut(&Receiver<()>, Duration) -> Result<(), RecvTimeoutError>) -> io::Result<()> {
     for rx in replies {
-        let remaining = deadline.checked_duration_since(std::time::Instant::now()).ok_or(io::ErrorKind::TimedOut)?;
-        rx.recv_timeout(remaining).map_err(|_| io::ErrorKind::TimedOut)?;
+        let remaining = deadline.checked_duration_since(now()).ok_or(io::ErrorKind::TimedOut)?;
+        wait(rx, remaining).map_err(|_| io::ErrorKind::TimedOut)?;
     }
     Ok(())
 }

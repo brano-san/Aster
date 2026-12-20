@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 aster-core = { path = "../crates/aster-core" }
+aster-platform = { path = "../crates/aster-platform" }
 aster-proto = { path = "../crates/aster-proto" }
 aster-ssh = { path = "../crates/aster-ssh" }
 aster-vt = { path = "../crates/aster-vt" }
@@ -17,6 +18,20 @@ aster-zmodem = { path = "../crates/aster-zmodem" }
 
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "socks"
+path = "fuzz_targets/socks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_frame"
+path = "fuzz_targets/host_frame.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "vt_stream"

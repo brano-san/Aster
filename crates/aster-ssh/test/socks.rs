@@ -58,3 +58,26 @@ fn unterminated_request_is_bounded() {
 }
 #[test]
 fn invalid_utf8_fails() { assert_eq!(five(&[5,1,0,3,1,255,0,80]),vec![Step::Fail(Handshake::reply(1))]); }
+
+#[test]
+fn successful_handshake_preserves_tail_across_chunks() {
+    for request in [
+        b"\x04\x01\x00\x50\x01\x02\x03\x04user\x00".as_slice(),
+        b"\x04\x01\x00\x50\x00\x00\x00\x01user\x00abc\x00",
+        b"\x05\x01\x00\x05\x01\x00\x03\x03abc\x00\x50",
+    ] {
+        let expected = Handshake::new().feed(request);
+        assert!(matches!(expected.last(), Some(Step::Connect { port: 80, .. })));
+        let tail = b"\x00\xffpayload";
+        let bytes = [request, tail].concat();
+        for split in 0..=bytes.len() {
+            let mut h = Handshake::new();
+            let mut steps = h.feed(&bytes[..split]);
+            steps.extend(h.feed(&bytes[split..]));
+            steps.retain(|s| *s != Step::More);
+            assert_eq!(steps, expected);
+            assert_eq!(h.rest(), tail);
+            assert!(h.rest().is_empty());
+        }
+    }
+}

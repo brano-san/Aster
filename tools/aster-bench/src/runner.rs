@@ -152,6 +152,7 @@ impl Work {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stats {
+    pub points: usize,
     pub median: f64,
     pub min: f64,
     pub p90: f64,
@@ -164,11 +165,7 @@ impl Stats {
         times.sort_unstable_by(f64::total_cmp);
         let n = times.len();
         let median = (times[(n - 1) / 2] + times[n / 2]) / 2.0;
-        Self { median, min: times[0], p90: times[(9 * n).div_ceil(10) - 1], allocs, bytes }
-    }
-
-    pub fn faster(self, other: Self) -> Self {
-        if other.median < self.median { other } else { self }
+        Self { points: n, median, min: times[0], p90: times[(9 * n).div_ceil(10) - 1], allocs, bytes }
     }
 }
 

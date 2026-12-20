@@ -100,6 +100,14 @@ fn tabs_splits_profiles_folders_and_buffers_survive_a_restart() {
 }
 
 #[test]
+fn accepted_state_reparses() {
+    for text in [r#"{}"#, r#"{"windows":[{"active":1,"workspaces":[{"name":"dev","tabs":[]}]}],"recent":["local:a"],"recent_folders":["D:/work"]}"#] {
+        let state = SessionState::parse(text).unwrap();
+        assert_eq!(SessionState::parse(&state.to_text()).unwrap(), state);
+    }
+}
+
+#[test]
 fn garbage_or_empty_state_restores_nothing() {
     assert!(SessionState::parse("not json").is_none());
     let (mut a, _) = app();

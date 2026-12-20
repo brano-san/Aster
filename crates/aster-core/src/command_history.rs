@@ -4,6 +4,7 @@ use crate::overlay::{OverlayKind, Pick};
 use crate::panes::PaneId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +14,15 @@ pub struct Entry {
     pub command: aster_vt::CompletedCommand,
     pub profile: String,
     pub host: Option<String>,
+}
+
+pub fn write_jsonl<'a>(out: impl Write, rows: impl IntoIterator<Item = &'a Entry>) -> io::Result<()> {
+    let mut out = io::BufWriter::with_capacity(64 * 1024, out);
+    for entry in rows {
+        serde_json::to_writer(&mut out, entry)?;
+        out.write_all(b"\n")?;
+    }
+    out.flush()
 }
 
 #[derive(Clone, Debug)]

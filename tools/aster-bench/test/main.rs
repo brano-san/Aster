@@ -38,7 +38,9 @@ fn archive_alias_runs_once() {
         assert!(cases.iter().any(|b| b.name == ARCHIVE));
     }
     let mut old = report::parse("vt/review_archive 2 1 3 0 0").unwrap();
-    assert_eq!(baseline(&old, ARCHIVE).unwrap().median, 2.0);
-    old.insert(ARCHIVE.into(), Stats { median: 1.0, ..old[ARCHIVE_ALIAS] });
-    assert_eq!(baseline(&old, ARCHIVE).unwrap().median, 1.0);
+    assert_eq!(baseline(&old, ARCHIVE).unwrap().stats.median, 2.0);
+    let mut primary = old[ARCHIVE_ALIAS];
+    primary.stats.median = 1.0;
+    old.insert(ARCHIVE.into(), primary);
+    assert_eq!(baseline(&old, ARCHIVE).unwrap().stats.median, 1.0);
 }

@@ -780,7 +780,11 @@ impl Terminal {
         self.progress.value()
     }
 
-    pub fn force_graphemes(&mut self, enabled: bool) { self.clusters.forced = enabled; }
+    pub fn force_graphemes(&mut self, enabled: bool) {
+        if self.clusters.forced == enabled { return; }
+        if let Some(recording) = &mut self.recording { recording.force_graphemes(enabled); }
+        self.clusters.forced = enabled;
+    }
 
     pub fn set_detect_progress(&mut self, enabled: bool) {
         self.detect_progress = enabled;

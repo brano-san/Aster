@@ -273,7 +273,7 @@ async fn start_forwards(conn: &Arc<Conn>, worker: &mut ForwardWorker, dest: &Des
         console.lock().await.warn(&format!("Ignored {e}"));
     }
     for forward in &dest.forwards {
-        let ForwardStatus { forward, bound, .. } = worker.add(conn, forward.clone()).await;
+        let ForwardStatus { forward, bound, .. } = worker.register(conn, forward.clone()).await;
         let console = console.lock().await;
         match (&forward, bound) {
             (Forward::Remote { bind, host, host_port, .. }, Ok(port)) => console.note(&format!("The server listens on {bind}:{port} and forwards to {host}:{host_port}")),
@@ -283,6 +283,7 @@ async fn start_forwards(conn: &Arc<Conn>, worker: &mut ForwardWorker, dest: &Des
             (_, Err(error)) => console.warn(&format!("Cannot forward {}: {error}", describe(&forward))),
         }
     }
+    if !dest.forwards.is_empty() { worker.publish(); }
 }
 
 fn describe(forward: &crate::forward::Forward) -> String {

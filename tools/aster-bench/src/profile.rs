@@ -1,4 +1,5 @@
 use crate::runner::{Batch, Scale, Stats};
+use crate::report::{Method, Record};
 use std::collections::BTreeMap;
 
 pub type Case = (&'static str, fn(&mut Profile));
@@ -68,15 +69,15 @@ impl Profile {
         total
     }
 
-    pub fn finish(self) -> Vec<(String, Stats, usize)> {
-        for (name, mut values) in self.counts {
+    pub fn finish(self, passes: usize) -> Vec<(String, Record)> {
+        let counts = self.counts.into_iter().map(|(name, mut values)| {
             let stats = Stats::from_samples(&mut values, 0., 0.);
-            println!("count {name} min={:.4} median={:.4}", stats.min, stats.median);
-        }
-        self.rows.into_iter().map(|(name, row)| {
+            (name, Record { stats, method: Method::Count, passes, input: 0 })
+        });
+        counts.chain(self.rows.into_iter().map(|(name, row)| {
             let input = row.input;
-            (name, row.stats(), input)
-        }).collect()
+            (name, Record { stats: row.stats(), method: Method::Pooled, passes, input })
+        })).collect()
     }
 }
 
