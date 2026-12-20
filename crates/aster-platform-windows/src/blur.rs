@@ -42,7 +42,6 @@ struct Dispatcher(DispatcherQueueController);
 impl Drop for Dispatcher {
     fn drop(&mut self) {
         let Ok(shutdown) = self.0.ShutdownQueueAsync() else { return };
-        // The controller belongs to the UI thread and completes shutdown via its message queue.
         unsafe {
             let mut message = MSG::default();
             while matches!(shutdown.Status(), Ok(AsyncStatus::Started)) {

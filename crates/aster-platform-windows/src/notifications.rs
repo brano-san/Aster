@@ -4,15 +4,6 @@ use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{ToastDismissalReason, ToastDismissedEventArgs, ToastNotification, ToastNotificationManager};
 use crate::shell_path::app_id;
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-
-struct Apartment(std::marker::PhantomData<std::rc::Rc<()>>);
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { RoUninitialize() }
-    }
-}
 
 fn xml_text(text: &str) -> String {
     let mut escaped = String::new();
@@ -57,17 +48,17 @@ fn history_tickets() -> windows::core::Result<Option<std::collections::HashSet<u
     Ok(Some(tickets))
 }
 
-pub(crate) fn track_history(forget: impl Fn(aster_platform::WindowId, Target) + Send + 'static) -> std::sync::mpsc::Sender<TrackedToast> {
+pub(crate) fn track_history(forget: impl Fn(aster_platform::WindowId, Target) + Send + 'static) -> std::io::Result<std::sync::mpsc::Sender<TrackedToast>> {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     let (send, receive) = mpsc::channel::<TrackedToast>();
-    std::thread::spawn(move || {
-        let apartment = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok().map(|()| Apartment(std::marker::PhantomData));
+    std::thread::Builder::new().name("aster-notification-history".into()).spawn(move || {
+        let apartment = windows_core::init_mta().is_ok();
         let mut recent = std::collections::VecDeque::<Option<TrackedToast>>::new();
         let interval = Duration::from_secs(5);
         let mut next = Instant::now() + interval;
         loop {
-            let watching = apartment.is_some() && recent.iter().flatten().any(|entry| matches!(entry.target, Target::Program { .. }));
+            let watching = apartment && recent.iter().flatten().any(|entry| matches!(entry.target, Target::Program { .. }));
             if watching && Instant::now() >= next {
                 if let Ok(Some(tickets)) = history_tickets() {
                     for slot in &mut recent {
@@ -100,8 +91,8 @@ pub(crate) fn track_history(forget: impl Fn(aster_platform::WindowId, Target) + 
             }
             recent.push_back(Some(entry));
         }
-    });
-    send
+    })?;
+    Ok(send)
 }
 
 fn dismissal(reason: ToastDismissalReason) -> NotificationEnd {
@@ -113,15 +104,13 @@ fn dismissal(reason: ToastDismissalReason) -> NotificationEnd {
 
 pub(crate) fn withdraw(ticket: u64) -> windows::core::Result<()> {
     let Some(id) = app_id()? else { return Ok(()) };
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
-    let _apartment = Apartment(std::marker::PhantomData);
+    windows_core::init_mta()?;
     ToastNotificationManager::History()?.RemoveGroupedTagWithId(&HSTRING::from(format!("{ticket:x}")), &group(), &id)
 }
 
 pub(crate) fn toast(notification: &Notification, clicked: impl Fn() + Send + Sync + 'static, dismissed: impl Fn(NotificationEnd) + Send + Sync + 'static) -> windows::core::Result<Option<ToastNotification>> {
     let Some(id) = app_id()? else { return Ok(None) };
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
-    let _apartment = Apartment(std::marker::PhantomData);
+    windows_core::init_mta()?;
     let doc = XmlDocument::new()?;
     let title = xml_text(&notification.title);
     let body = xml_text(&notification.body);

@@ -3,7 +3,6 @@ use libloading::Library;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int};
 use std::fs::File;
-use std::io::Read;
 use std::ptr::{null_mut, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -43,9 +42,7 @@ impl Xkb {
     }
 
     fn read_keymap(&self, file: File, size: u32) -> Pointer {
-        if size == 0 || size > 16 * 1024 * 1024 { return null_mut(); }
-        let mut bytes = Vec::new();
-        if file.take(size.into()).read_to_end(&mut bytes).is_err() || bytes.last() != Some(&0) { return null_mut(); }
+        let Some(bytes) = keymap_bytes(&file, size) else { return null_mut() };
         unsafe {
             let keymap = (self.keymap)(self.context, bytes.as_ptr().cast(), 1, 0);
             if keymap.is_null() { return null_mut(); }
@@ -54,6 +51,13 @@ impl Xkb {
             state
         }
     }
+}
+
+fn keymap_bytes(file: &File, size: u32) -> Option<Vec<u8>> {
+    if size == 0 || size > 16 * 1024 * 1024 { return None; }
+    let mut bytes = vec![0; size as usize];
+    std::os::unix::fs::FileExt::read_exact_at(file, &mut bytes, 0).ok()?;
+    (bytes.last() == Some(&0)).then_some(bytes)
 }
 
 impl Drop for Xkb {

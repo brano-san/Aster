@@ -39,6 +39,7 @@ struct Shared {
     config: Config,
     program: glow::Program,
     reset_status: Option<ResetStatus>,
+    lost: std::cell::Cell<bool>,
 }
 
 pub struct GlDevice {
@@ -229,6 +230,10 @@ pub(crate) fn window_visual(raw: RawDisplayHandle) -> Option<WindowVisual> {
 }
 
 impl GlDevice {
+    pub fn lost(&self) -> bool {
+        self.shared.lost.get()
+    }
+
     pub(super) fn new(display: RawDisplayHandle) -> Result<Self, PlatformError> {
         let (display, config) = window_config(display)?;
         Self::with_config(display, config)
@@ -301,6 +306,7 @@ impl GlDevice {
                 config,
                 program,
                 reset_status,
+                lost: std::cell::Cell::new(false),
             };
             let shared = Rc::new(shared);
             Ok(Self { shared, software })
@@ -493,6 +499,7 @@ impl GlRenderer {
             self.draw(list, dirty, before_swap).map(|()| true)
         });
         self.frames = frames;
+        if matches!(result, Err(RenderError::DeviceLost)) { self.shared.lost.set(true); }
         result
     }
 

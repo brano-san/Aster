@@ -1190,14 +1190,7 @@ impl<P: Platform> Handler<P> {
     }
 
     fn device(current: &mut Option<Device<P>>, software: bool) -> Result<&Device<P>, aster_platform::PlatformError> {
-        if current.is_none() {
-            *current = Some(P::Renderer::device(software).or_else(|e| {
-                if software { return Err(e); }
-                tracing::warn!("hardware device: {e}");
-                P::Renderer::device(true)
-            })?);
-        }
-        Ok(current.as_ref().expect("initialized graphics device"))
+        crate::graphics_device::current(current, software, P::Renderer::device_lost, P::Renderer::device)
     }
 
     fn surface_failure(&mut self, window: &Win<P>, error: aster_platform::PlatformError) {
@@ -3446,7 +3439,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             Err(RenderError::DeviceLost) => {
                 tracing::warn!("graphics device lost");
                 s.renderer = None;
-                self.device = None;
+                crate::graphics_device::forget_lost(&mut self.device, P::Renderer::device_lost);
                 window.request_redraw();
             }
             Err(RenderError::Other(e)) => tracing::error!("render: {e}"),

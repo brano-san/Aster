@@ -248,6 +248,7 @@ pub trait Renderer: Sized {
     type Window;
     type Device: 'static;
     fn device(software: bool) -> Result<Self::Device, PlatformError>;
+    fn device_lost(device: &Self::Device) -> bool;
     fn new(device: &Self::Device, window: &Self::Window, atlas_size: u32) -> Result<Self, PlatformError>;
     fn resize(&mut self, width: u32, height: u32);
     fn upload(&mut self, slot: Slot, rgba: &[u8]);

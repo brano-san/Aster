@@ -124,6 +124,41 @@ fn tray_last_window_unbinds_frame_resources() {
     }
 }
 
+#[windows::core::implement(windows::Win32::System::Com::IAgileObject)]
+struct Released(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl windows::Win32::System::Com::IAgileObject_Impl for Released_Impl {}
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn watch_release(set: impl FnOnce(&windows::core::GUID, &windows::core::IUnknown)) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sentinel: windows::core::IUnknown = Released(released.clone()).into();
+    set(&windows::core::GUID::from_u128(0x5e1f_a0b1_4c2d_4e3f_9a8b_7c6d_5e4f_3a2b), &sentinel);
+    released
+}
+
+#[test]
+fn dropping_the_last_renderer_destroys_its_atlas_and_swap_chain() {
+    use std::sync::atomic::Ordering;
+    let device = D3dRenderer::device(true).unwrap();
+    crate::window::with_test_window(3, |window| {
+        let mut renderer = D3dRenderer::new(&device, window, 1024).unwrap();
+        let mut frame = DrawList::default();
+        frame.rect(aster_gfx::render::Rect::new(0.0, 0.0, 8.0, 8.0), aster_gfx::render::Color::rgb(0x224466));
+        assert!(renderer.render(&frame).is_ok());
+        let atlas = watch_release(|guid, sentinel| unsafe { renderer.atlas.SetPrivateDataInterface(guid, sentinel).unwrap() });
+        let swap = watch_release(|guid, sentinel| unsafe { renderer.swap.SetPrivateDataInterface(guid, sentinel).unwrap() });
+        drop(renderer);
+        assert!(atlas.load(Ordering::SeqCst));
+        assert!(swap.load(Ordering::SeqCst));
+    });
+}
+
 #[test]
 fn failed_copy_starts_capture_and_finishes_without_a_frame() {
     let capture = std::sync::OnceLock::new();

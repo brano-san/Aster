@@ -428,6 +428,10 @@ impl Host {
         match read_frame(&mut *reader)? {
             Some((HELLO, given)) if given == token.as_bytes() => write_frame(&mut *writer, READY, &[PROTECTED_INPUT, PROFILE_SPAWN, LOGIN_READY])?,
             None => return Ok(()),
+            Some((HELLO, _)) => {
+                write_frame(&mut *writer, ERROR, b"stale terminal host token")?;
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong host token"));
+            }
             _ => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong host token")),
         }
         let mut spawned_here = HashMap::new();

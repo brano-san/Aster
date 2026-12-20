@@ -60,7 +60,6 @@ use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 
 
-// Resource ID from the executable's aster.rc.
 const APP_ICON: PCWSTR = PCWSTR(1 as _);
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 

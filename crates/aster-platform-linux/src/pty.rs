@@ -42,11 +42,52 @@ fn winsize(cols: u16, rows: u16) -> libc::winsize {
     libc::winsize { ws_row: rows.max(1), ws_col: cols.max(1), ws_xpixel: 0, ws_ypixel: 0 }
 }
 
+struct ChildGroup {
+    pid: libc::pid_t,
+    reaped: std::sync::Mutex<bool>,
+}
+
+impl ChildGroup {
+    fn new(pid: libc::pid_t) -> Arc<Self> {
+        Arc::new(Self { pid, reaped: std::sync::Mutex::new(false) })
+    }
+
+    fn signal(&self, signal: libc::c_int) -> bool {
+        let reaped = self.reaped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        !*reaped && unsafe { libc::kill(-self.pid, signal) } == 0
+    }
+
+    fn wait(&self) -> Option<u32> {
+        let exited = retry_interrupted(|| {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            unsafe { libc::waitid(libc::P_PID, self.pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) }
+        });
+        let mut reaped = self.reaped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut status = 0;
+        let collected = exited && retry_interrupted(|| unsafe { libc::waitpid(self.pid, &mut status, 0) });
+        *reaped = true;
+        if !collected {
+            None
+        } else if libc::WIFEXITED(status) {
+            Some(libc::WEXITSTATUS(status) as u32)
+        } else {
+            Some(128 + libc::WTERMSIG(status) as u32)
+        }
+    }
+}
+
+fn retry_interrupted(mut call: impl FnMut() -> libc::c_int) -> bool {
+    loop {
+        if call() >= 0 { return true; }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) { return false; }
+    }
+}
+
 struct UnixPty {
     master: Arc<File>,
     wake: Option<File>,
     startup: Option<Arc<crate::shells::ShellStartup>>,
-    pid: libc::pid_t,
+    child: Arc<ChildGroup>,
 }
 
 impl Pty for UnixPty {
@@ -80,19 +121,18 @@ impl Pty for UnixPty {
     }
 
     fn kill(&self) {
-        let pid = self.pid;
-        let signal = move |sig| unsafe { libc::kill(-pid, sig); };
-        hang_up(signal);
+        hang_up(|sig| { self.child.signal(sig); });
+        let child = self.child.clone();
         let reaper = std::thread::Builder::new().name("aster-pty-reaper".into()).spawn(move || {
-            escalate(|| unsafe { libc::kill(-pid, 0) == 0 }, signal, std::thread::sleep);
+            escalate(|| child.signal(0), |sig| { child.signal(sig); }, std::thread::sleep);
         });
         if reaper.is_err() {
-            signal(libc::SIGKILL);
+            self.child.signal(libc::SIGKILL);
         }
     }
 
     fn pid(&self) -> u32 {
-        self.pid as u32
+        self.child.pid as u32
     }
 }
 
@@ -265,25 +305,13 @@ fn attach(master: OwnedFd,pid: libc::pid_t,startup: Option<Arc<crate::shells::Sh
     let wake = (wake >= 0).then(|| unsafe { File::from_raw_fd(wake) });
     let cleanup = startup.clone();
     let master = Arc::new(File::from(master));
+    let child = ChildGroup::new(pid);
+    let waiter = child.clone();
     let wait = Box::new(move || {
         let _startup = cleanup;
-        let mut status = 0;
-        loop {
-            let r = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if r == pid {
-                break;
-            }
-            if r < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                return None;
-            }
-        }
-        if libc::WIFEXITED(status) {
-            Some(libc::WEXITSTATUS(status) as u32)
-        } else {
-            Some(128 + libc::WTERMSIG(status) as u32)
-        }
+        waiter.wait()
     });
-    Spawned { reader: Box::new(master.clone()), writer: Box::new(master.clone()), pty: Box::new(UnixPty { master,pid,wake,startup }), raw: None, wait }
+    Spawned { reader: Box::new(master.clone()), writer: Box::new(master.clone()), pty: Box::new(UnixPty { master,wake,startup,child }), raw: None, wait }
 }
 
 #[cfg(test)]

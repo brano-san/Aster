@@ -351,6 +351,10 @@ impl Renderer for LinuxRenderer {
         Ok(device)
     }
 
+    fn device_lost(device: &GlDevice) -> bool {
+        device.lost()
+    }
+
     fn new(device: &GlDevice, window: &LinuxWindow, atlas_size: u32) -> Result<Self, PlatformError> {
         let raw = window.winit().clone();
         let gl = GlRenderer::new(device, raw.window_handle().map_err(handle_error)?.as_raw(), window.size(), atlas_size)?;

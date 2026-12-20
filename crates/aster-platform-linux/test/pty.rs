@@ -74,6 +74,22 @@ fn a_shell_that_ignores_hangup_exits_on_term() {
 }
 
 #[test]
+fn closing_after_the_shell_was_reaped_signals_nothing() {
+    let req = SpawnRequest { command: "sh".into(), args: vec!["-c".into(), r#"trap "" HUP; sleep 30 & printf ready; exit 0"#.into()], ..Default::default() };
+    let mut spawned = spawn(&req).expect("spawn");
+    let mut ready = [0; 5];
+    spawned.reader.read_exact(&mut ready).expect("shell ready");
+    let group = spawned.pty.pid() as libc::pid_t;
+    assert_eq!((spawned.wait)(), Some(0));
+    assert_eq!(unsafe { libc::kill(-group, 0) }, 0);
+    spawned.pty.kill();
+    std::thread::sleep(TERM_AFTER + Duration::from_millis(500));
+    let alive = unsafe { libc::kill(-group, 0) } == 0;
+    unsafe { libc::kill(-group, libc::SIGKILL); }
+    assert!(alive);
+}
+
+#[test]
 fn attaching_after_fork_does_not_duplicate_the_master() {
     let (master, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let target = std::fs::read_link(format!("/proc/self/fd/{}", master.as_raw_fd())).unwrap();

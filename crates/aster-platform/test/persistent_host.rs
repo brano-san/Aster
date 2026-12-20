@@ -87,6 +87,18 @@ fn replay_keeps_exactly_two_mebibytes_after_wrapping_and_large_chunks() {
 }
 
 #[test]
+fn a_stale_token_gets_a_retryable_error_instead_of_a_silent_close() {
+    let host = Arc::new(Host::new(12));
+    let (requests, write) = io::pipe().unwrap();
+    let (read, replies) = io::pipe().unwrap();
+    let server = host.clone();
+    let worker = std::thread::spawn(move || server.serve(Connection::new(Box::new(requests), Box::new(replies), || Ok(())), "fresh", &|_, _| panic!()));
+    let error = Client::connect(Connection::new(Box::new(read), Box::new(write), || Ok(())), "stale").err().unwrap();
+    assert!(!matches!(error.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied), "{error:?}");
+    assert_eq!(worker.join().unwrap().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
 fn a_quick_shell_exit_can_be_attached_with_its_output() {
     struct Finished;
     impl Pty for Finished {

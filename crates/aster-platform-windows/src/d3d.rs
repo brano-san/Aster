@@ -80,7 +80,6 @@ impl Composition {
     fn new(hwnd: windows::Win32::Foundation::HWND) -> Result<Self, PlatformError> {
         unsafe {
             let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(None::<&windows::core::IUnknown>).map_err(err)?;
-            // Leave the lower visual tree available for the optional background blur.
             let target = device.CreateTargetForHwnd(hwnd, true).map_err(err)?;
             let visual = device.CreateVisual().map_err(err)?;
             target.SetRoot(&visual).map_err(err)?;
@@ -92,6 +91,17 @@ impl Composition {
         self.visual.SetContent(swap).map_err(err)?;
         self.device.Commit().map_err(err)?;
         self.device.WaitForCommitCompletion().map_err(err)
+    }
+}
+
+struct FlushOnDrop(ID3D11DeviceContext);
+
+impl Drop for FlushOnDrop {
+    fn drop(&mut self) {
+        unsafe {
+            self.0.ClearState();
+            self.0.Flush();
+        }
     }
 }
 
@@ -125,6 +135,7 @@ pub struct D3dRenderer {
     size: (u32, u32),
     requested: (u32, u32),
     sync: Rc<FrameSync>,
+    _flush: FlushOnDrop,
 }
 
 fn texture(device: &ID3D11Device, size: u32) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView), PlatformError> {
@@ -505,6 +516,10 @@ impl Renderer for D3dRenderer {
     type Window = Win32Window;
     type Device = D3dDevice;
 
+    fn device_lost(device: &D3dDevice) -> bool {
+        unsafe { device.gpu.device.GetDeviceRemovedReason() }.is_err()
+    }
+
     fn device(software: bool) -> Result<D3dDevice, PlatformError> {
         D3dDevice::new(software)
     }
@@ -564,6 +579,7 @@ impl Renderer for D3dRenderer {
                 size: (w.max(1), h.max(1)),
                 requested: (w.max(1), h.max(1)),
                 sync: window.sync.clone(),
+                _flush: FlushOnDrop(dev.gpu.ctx.clone()),
             })
         }
     }

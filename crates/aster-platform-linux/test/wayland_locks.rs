@@ -17,3 +17,23 @@ fn keyboard_context_owns_its_library_until_drop() {
         drop(Xkb::new(lib).unwrap());
     }
 }
+
+#[test]
+fn a_keymap_shared_with_other_readers_reads_whole_on_every_delivery() {
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::memfd_create(c"keymap".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0);
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(b"xkb_keymap {};\0").unwrap();
+    let size = 15;
+    let mut other = file.try_clone().unwrap();
+    other.seek(std::io::SeekFrom::Start(4)).unwrap();
+    let mut skipped = Vec::new();
+    other.read_to_end(&mut skipped).unwrap();
+    for delivery in [&file, &other] {
+        assert_eq!(keymap_bytes(delivery, size).as_deref(), Some(&b"xkb_keymap {};\0"[..]));
+    }
+    assert_eq!(keymap_bytes(&file, size + 1), None);
+    assert_eq!(keymap_bytes(&file, 0), None);
+}

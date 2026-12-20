@@ -37,6 +37,7 @@ mod scheme_files;
 mod extensions;
 mod handler;
 mod launch_queue;
+mod graphics_device;
 mod log;
 mod login_writer;
 mod local_spawn;

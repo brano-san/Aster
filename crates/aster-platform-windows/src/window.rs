@@ -481,16 +481,16 @@ impl Window for Win32Window {
 
     fn withdraw_notification(&self, ticket: u64) {
         self.queue.post(HubEvent::WithdrawBalloon(ticket));
-        std::thread::spawn(move || {
+        let started = std::thread::Builder::new().name("aster-notification-withdraw".into()).spawn(move || {
             if let Err(e) = crate::notifications::withdraw(ticket) { tracing::debug!("withdraw notification: {e}"); }
         });
+        if let Err(e) = started { tracing::debug!("withdraw notification: {e}"); }
     }
 
     fn set_surface(&self, backdrop: aster_core::config::Backdrop, blur: f32) -> aster_platform::Surface {
         use aster_core::config::Backdrop;
         use windows::Win32::Graphics::Dwm::{DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE};
         let h = self.hwnd();
-        // System materials can mask the host backdrop. Restore the user's choice when blur is off.
         let backdrop = if self.apply_background_blur(blur) { Backdrop::None } else { backdrop };
         let kind = match backdrop {
             Backdrop::None => DWMSBT_NONE,
@@ -1185,13 +1185,16 @@ unsafe fn dispatch_one<H: WindowHandler<Win32>>(sh: &Shared<H>) {
         }
         Ok(HubEvent::WithdrawBalloon(ticket)) => sh.tray.withdraw(ticket),
         Ok(HubEvent::Toast(toast)) => {
-            let history = sh.toasts.get_or_init(|| {
+            if sh.toasts.get().is_none() {
                 let queue = sh.queue.clone();
-                crate::notifications::track_history(move |window, target| {
+                match crate::notifications::track_history(move |window, target| {
                     queue.post(HubEvent::NotificationEvent(window, Event::NotificationEnded(target, NotificationEnd::Forgotten)));
-                })
-            });
-            let _ = history.send(toast);
+                }) {
+                    Ok(history) => { let _ = sh.toasts.set(history); }
+                    Err(error) => tracing::debug!("notification history: {error}"),
+                }
+            }
+            if let Some(history) = sh.toasts.get() { let _ = history.send(toast); }
         }
         Ok(HubEvent::NotificationEvent(window, event)) => {
             let Some(window) = sh.handler.borrow_mut().notification_event(window, &event) else { return };
