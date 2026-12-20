@@ -7,6 +7,7 @@ use crate::keymap::{format_binding, Action, Chord};
 use crate::profiles_page::{self, GroupEditor, Header, TreeKind, TreeRow};
 use crate::profiles_page::editor::ProfileEditor;
 use crate::settings_colors::{SchemeBar, SchemeTab};
+use crate::settings_search::{fold_query, found, item_matches, match_rank, shortcut_rank};
 use std::collections::BTreeSet;
 use crate::shortcut_capture::{Capture, Target, Outcome as CaptureOutcome};
 use aster_gfx::render::Rect;
@@ -541,7 +542,26 @@ pub fn get(config: &Config, key: &str) -> Option<Value> {
     ConfigValues::new(config).get(key).map(std::borrow::Cow::into_owned)
 }
 
-pub(crate) type DisplayValues = std::collections::HashMap<&'static str, Value>;
+pub(crate) enum DisplayEntry {
+    Raw(Value),
+    Formatted(String),
+}
+
+pub(crate) type DisplayValues = std::collections::HashMap<&'static str, DisplayEntry>;
+
+#[cfg(test)]
+thread_local! { static LIST_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn format_list(setting: &Setting, value: &Value) -> String {
+    #[cfg(test)]
+    LIST_FORMATS.set(LIST_FORMATS.get() + 1);
+    if matches!(setting.control, Control::Table) || matches!(setting.key, "quick-select.patterns" | "terminal.font-ranges") {
+        return value.to_string();
+    }
+    let Some(items) = value.as_array() else { return String::new() };
+    if setting.key == "palette.hidden-commands" { return crate::setting_edit::display_ids(items); }
+    items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+}
 
 pub(crate) struct ConfigValues<'a> {
     pub(crate) display: Option<DisplayValues>,
@@ -590,13 +610,27 @@ impl<'a> ConfigValues<'a> {
         Self { config, root: None, sections: Vec::new(), display: None }
     }
 
-    pub(crate) fn displayed(&mut self, key: &'static str) -> Option<std::borrow::Cow<'_, Value>> {
-        if self.display.is_none() { return self.get(key); }
+    fn cached(&mut self, key: &'static str) -> Option<&mut DisplayEntry> {
         if !self.display.as_ref()?.contains_key(key) {
             let value = self.get(key)?.into_owned();
-            self.display.as_mut()?.insert(key, value);
+            self.display.as_mut()?.insert(key, DisplayEntry::Raw(value));
         }
-        self.display.as_ref()?.get(key).map(std::borrow::Cow::Borrowed)
+        self.display.as_mut()?.get_mut(key)
+    }
+
+    pub(crate) fn displayed(&mut self, key: &'static str) -> Option<std::borrow::Cow<'_, Value>> {
+        if self.display.is_none() || matches!(self.display.as_ref()?.get(key), Some(DisplayEntry::Formatted(_))) { return self.get(key); }
+        match self.cached(key)? {
+            DisplayEntry::Raw(value) => Some(std::borrow::Cow::Borrowed(value)),
+            DisplayEntry::Formatted(_) => unreachable!(),
+        }
+    }
+
+    pub(crate) fn list_text(&mut self, setting: &Setting) -> &str {
+        let Some(entry) = self.cached(setting.key) else { return "" };
+        if let DisplayEntry::Raw(value) = entry { *entry = DisplayEntry::Formatted(format_list(setting, value)); }
+        let DisplayEntry::Formatted(text) = entry else { unreachable!() };
+        text
     }
 
     pub(crate) fn get(&mut self, key: &str) -> Option<std::borrow::Cow<'_, Value>> {
@@ -660,11 +694,6 @@ fn number_text(v: f64) -> String {
     } else {
         format!("{rounded}")
     }
-}
-
-pub(crate) fn found(hay: &str, query: &str) -> bool {
-    let hay = hay.to_lowercase();
-    query.to_lowercase().split_whitespace().all(|w| hay.contains(w))
 }
 
 pub const SHORTCUTS: &str = "Keyboard shortcuts";
@@ -877,33 +906,6 @@ pub fn section_of(item: usize) -> &'static str {
     }
 }
 
-fn match_rank(query: &str, labels: &[&str], hints: &[&str], key: &str) -> u8 {
-    let labels: Vec<_> = labels.iter().map(|label| label.to_lowercase()).collect();
-    if labels.iter().any(|label| label == query) { return 0; }
-    if labels.iter().any(|label| label.starts_with(query)) { return 1; }
-    if labels.iter().any(|label| query.split_whitespace().all(|word| label.split(|c: char| !c.is_alphanumeric()).any(|part| part.starts_with(word)))) { return 2; }
-    if hints.iter().any(|hint| found(hint, query)) { return 3; }
-    if found(key, query) { return 4; }
-    5
-}
-
-fn item_matches(item: usize, query: &str) -> bool {
-    match shortcut(item) {
-        Some(a) => found(&format!("{SHORTCUTS} {} hotkey {} {} {}", t(SHORTCUTS), a.source_label(), a.label(), a.id()), query),
-        None => {
-            let s = &SETTINGS[item];
-            let aliases = if s.key == "picker.quick-connect" {
-                let label = "Default quick connection";
-                let hint = "Connection type used for addresses without a protocol";
-                format!(" {label} {} {hint} {}", t(label), t(hint))
-            } else {
-                String::new()
-            };
-            found(&format!("{} {} {} {} {} {} {}{aliases}", s.section, t(s.section), s.label, t(s.label), s.hint, t(s.hint), s.key), query)
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Measurements {
     pub font: String,
@@ -1044,13 +1046,16 @@ impl SettingsPage {
         page
     }
 
-    fn result_rank(&self, item: usize, query: &str) -> (u8, usize) {
+    fn result_rank(&self, item: usize, query: &str) -> Option<(u8, usize)> {
         let rank = if let Some(setting) = SETTINGS.get(item) {
             match_rank(query, &[setting.label, t(setting.label)], &[setting.hint, t(setting.hint)], setting.key)
-        } else if let Some(action) = self.shortcut(item) {
-            let name = self.shortcut_name(item);
-            let rank = match_rank(query, &[&action.label_for(name), &action.source_label_for(name)], &[], &action.id());
-            return (rank, PAGES.iter().position(|page| *page == SHORTCUTS).unwrap());
+        } else if item < self.profile_base() {
+            let rank = if let Some(entry) = self.profile_action(item) {
+                shortcut_rank(&entry.action, entry.name.as_deref(), query)?
+            } else {
+                shortcut_rank(&shortcut_actions()[item - SETTINGS.len()], None, query)?
+            };
+            return Some((rank, PAGES.iter().position(|page| *page == SHORTCUTS).unwrap()));
         } else if let Some(profile) = self.profile_at(item) {
             match_rank(query, &[&profile.name], &[&profile.detail], &profile.id)
         } else if let Some(scheme) = self.scheme_at(item) {
@@ -1062,19 +1067,20 @@ impl SettingsPage {
             let (label, hint) = self.sync.labels(row);
             match_rank(query, &[&label], &[&hint], "")
         } else { 5 };
-        (rank, PAGES.iter().position(|page| *page == self.section(item)).unwrap_or(PAGES.len()))
+        Some((rank, PAGES.iter().position(|page| *page == self.section(item)).unwrap_or(PAGES.len())))
     }
 
     pub(crate) fn refilter(&mut self) {
         self.invalidate_measurements();
         self.choice_menu = None;
         let colors_page = self.colors_page();
-        let query = if colors_page { "" } else { &self.query };
+        let folded = fold_query(&self.query);
+        let query = if colors_page { "" } else { folded.as_str() };
         let page = PAGES[self.page.min(PAGES.len() - 1)];
         let global = self.searching() && !self.searching_vault();
         let include = |section: &str| global || page == section;
         self.tree = if include(PROFILES) {
-            profiles_page::tree(&self.groups, &self.profiles, &self.collapsed, query, self.show_hidden_profiles)
+            profiles_page::filtered_tree(&self.groups, &self.profiles, &self.collapsed, query, self.show_hidden_profiles)
         } else {
             Vec::new()
         };
@@ -1105,19 +1111,10 @@ impl SettingsPage {
         });
         let after_sync = shown.iter().rposition(|&i| SETTINGS.get(i).is_some_and(|s| s.section == SYNC)).map_or(shown.len(), |i| i + 1);
         shown.splice(after_sync..after_sync, sync_rows);
-        let shortcuts = (SETTINGS.len()..base).take_while(|_| include(SHORTCUTS)).filter(|&i| {
-            if query.is_empty() { return true; }
-            if let Some(entry) = self.profile_action(i) {
-                let action = &entry.action;
-                let name = entry.name.as_deref();
-                found(&format!("{SHORTCUTS} {} {PROFILES} {} {} {} {}", t(SHORTCUTS), t(PROFILES), action.source_label_for(name), action.label_for(name), action.id()), query)
-            } else {
-                item_matches(i, query)
-            }
-        });
+        let shortcuts = (SETTINGS.len()..base).take_while(|_| include(SHORTCUTS));
         let scheme_base = self.scheme_base();
         let schemes = self.schemes.iter().enumerate().take_while(|_| include(COLORS)).filter(|(_, row)| {
-            self.query.is_empty() || found(&row.name, &self.query)
+            folded.is_empty() || found(&row.name, &folded)
         }).map(|(k, _)| scheme_base + k);
         let after_colors = shown.iter().rposition(|&i| SETTINGS.get(i).is_some_and(|s| s.section == COLORS)).map_or(shown.len(), |n| n + 1);
         shown.splice(after_colors..after_colors, schemes);
@@ -1147,10 +1144,10 @@ impl SettingsPage {
             shown
         };
         if self.searching() {
-            let query = self.query.trim().to_lowercase();
-            let mut rows = std::mem::take(&mut self.shown);
-            rows.sort_by_cached_key(|&item| self.result_rank(item, &query));
-            self.shown = rows;
+            let mut ranked: Vec<_> = self.shown.iter().filter_map(|&item| self.result_rank(item, query).map(|rank| (rank, item))).collect();
+            ranked.sort_by_key(|&(rank, _)| rank);
+            self.shown.clear();
+            self.shown.extend(ranked.into_iter().map(|(_, item)| item));
         }
         if self.application_page() {
             self.shown.sort_by_key(|&i| APPLICATION_ACTIONS.iter().position(|&key| SETTINGS[i].key == key).unwrap_or(APPLICATION_ACTIONS.len()));
@@ -1261,8 +1258,8 @@ impl SettingsPage {
         self.vault_dialog.is_some() || self.vault_input_interrupted
     }
 
-    pub(crate) fn edit_text(&self) -> String {
-        self.editing.as_ref().map(|edit| edit.text().to_owned()).unwrap_or_default()
+    pub(crate) fn edit_text(&self) -> &str {
+        self.editing.as_ref().map(InlineEdit::text).unwrap_or_default()
     }
 
     pub(crate) fn cancel_vault_input(&mut self) {
@@ -1288,9 +1285,9 @@ impl SettingsPage {
             VAULT
         } else if self.scheme_at(item).is_some() {
             COLORS
-        } else if self.profile_action(item).is_some_and(|entry| matches!(entry.action, Action::Extension { .. })) {
-            SHORTCUTS
-        } else if self.tree_at(item).is_some() || self.profile_action(item).is_some() {
+        } else if let Some(entry) = self.profile_action(item) {
+            if crate::settings_search::profile_shortcut(&entry.action) { PROFILES } else { SHORTCUTS }
+        } else if self.tree_at(item).is_some() {
             PROFILES
         } else {
             section_of(item)
@@ -2086,10 +2083,7 @@ impl App {
                     self.setting_options(setting.control).into_iter().find(|(o, _)| o.eq_ignore_ascii_case(v)).map(|(_, l)| l).unwrap_or_else(|| v.clone())
                 }
             }
-            (Control::Table, Some(value)) => value.to_string(),
-            (Control::StringList, Some(value)) if matches!(setting.key, "quick-select.patterns" | "terminal.font-ranges") => value.to_string(),
-            (Control::StringList, Some(Value::Array(items))) if setting.key == "palette.hidden-commands" => crate::setting_edit::display_ids(items),
-            (Control::StringList, Some(Value::Array(items))) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+            (Control::Table | Control::StringList, Some(value)) => format_list(setting, value),
             (_, Some(Value::String(v))) => v.clone(),
             (_, Some(Value::Boolean(b))) => b.to_string(),
             _ => String::new(),

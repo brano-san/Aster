@@ -61,6 +61,14 @@ fn item(label: &'static str, action: Action, enabled: bool) -> Entry {
 }
 
 impl Menu {
+    pub(crate) fn shortcut_action(&self, i: usize) -> Option<&Action> {
+        if self.profile.is_some() || self.snippet.is_some() || self.workspace.is_some() { return None; }
+        match self.entries.get(i)? {
+            Entry::Item { action, label, enabled } if *enabled || matches!(label, Cow::Borrowed(_)) => Some(action),
+            _ => None,
+        }
+    }
+
     fn enabled(&self, i: usize) -> bool {
         matches!(self.entries.get(i), Some(Entry::Item { enabled: true, .. }))
     }

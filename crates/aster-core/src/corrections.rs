@@ -10,36 +10,35 @@ pub(crate) enum Offer {
     Looking(String),
 }
 
-fn distance(a: &[u8], b: &[u8]) -> usize {
-    let mut row: Vec<_> = (0..=b.len()).collect();
-    let mut previous_row = row.clone();
-    let mut two_back = row.clone();
+const MAX_WORD: usize = 80;
+type Row = [usize; MAX_WORD + 1];
+
+fn distance(a: &[u8], b: &[u8], rows: &mut [Row; 3]) -> usize {
+    let [mut two_back, mut previous, mut row] = rows.each_mut();
+    for (i, cell) in previous[..=b.len()].iter_mut().enumerate() { *cell = i; }
     for (i, &x) in a.iter().enumerate() {
-        two_back.copy_from_slice(&previous_row);
-        previous_row.copy_from_slice(&row);
-        let mut diagonal = row[0];
         row[0] = i + 1;
         for (j, &y) in b.iter().enumerate() {
-            let previous = row[j+1];
-            row[j+1] = (diagonal + usize::from(!x.eq_ignore_ascii_case(&y))).min(previous+1).min(row[j]+1);
+            row[j+1] = (previous[j] + usize::from(!x.eq_ignore_ascii_case(&y))).min(previous[j+1]+1).min(row[j]+1);
             if i > 0 && j > 0 && x.eq_ignore_ascii_case(&b[j-1]) && a[i-1].eq_ignore_ascii_case(&y) {
                 row[j+1] = row[j+1].min(two_back[j-1]+1);
             }
-            diagonal = previous;
         }
+        (two_back, previous, row) = (previous, row, two_back);
     }
-    row[b.len()]
+    previous[b.len()]
 }
 
 pub fn closest<'a>(word: &str, names: impl Iterator<Item=&'a str>) -> Option<&'a str> {
     if !safe_word(word) { return None; }
+    let mut rows = [[0; MAX_WORD + 1]; 3];
     names.filter(|name| safe_word(name) && word.len().abs_diff(name.len()) <= 2)
-        .map(|name| (distance(word.as_bytes(), name.as_bytes()), name))
+        .map(|name| (distance(word.as_bytes(), name.as_bytes(), &mut rows), name))
         .filter(|(distance, _)| *distance <= 2).min().filter(|(d, _)| *d > 0).map(|(_, name)| name)
 }
 
 fn safe_word(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 80 && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    !s.is_empty() && s.len() <= MAX_WORD && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 fn suggest(command: &str, output: &str, executable: &str) -> Option<Offer> {

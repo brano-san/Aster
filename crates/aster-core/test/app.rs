@@ -2401,6 +2401,38 @@ fn broadcast_input_reaches_every_pane_in_scope_until_its_bar_is_clicked() {
 }
 
 #[test]
+fn broadcast_hint_matches_targets_across_zoom_float_and_exit() {
+    let (mut a, mut g) = app();
+    a.open_default_tab();
+    a.run(Action::SplitRight);
+    let focus = a.focused_pane().unwrap();
+    a.frame(&mut g, false);
+    assert!(!a.broadcast_hint(focus));
+    a.open_default_tab();
+    let other = a.focused_pane().unwrap();
+    a.activate(0);
+    a.tabs[0].zoomed = Some(focus);
+    a.run(Action::ToggleFloating);
+    for action in [Action::BroadcastToTab, Action::BroadcastToAllTabs] {
+        a.run(action);
+        a.frame(&mut g, false);
+        let targets = a.broadcast_targets();
+        assert_eq!(targets.contains(&other), a.broadcast == Some(Broadcast::AllTabs));
+        assert!(a.broadcast_hint(focus));
+        assert!(!a.broadcast_hint(a.visible_floating().unwrap()));
+        for (id, _) in &a.layout.panes {
+            assert_eq!(a.broadcast_hint(*id), targets.contains(id));
+        }
+    }
+    a.panes.get_mut(&focus).unwrap().exited = Some(None);
+    assert!(!a.broadcast_hint(focus));
+    assert!(!a.broadcast_targets().contains(&focus));
+    a.activate(1);
+    a.frame(&mut g, false);
+    assert!(a.broadcast_hint(other));
+}
+
+#[test]
 fn background_output_marks_the_tab_and_progress_reaches_the_taskbar() {
     let (mut a, mut g) = app();
     a.open_default_tab();

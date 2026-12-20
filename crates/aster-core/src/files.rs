@@ -725,11 +725,23 @@ impl App {
         }
     }
 
+    fn finish_transfer(&mut self, id: u64) {
+        let Some(row) = self.transfers.get_mut(id).filter(|row| !row.active()) else { return };
+        row.conflict = None;
+        row.retry = None;
+        row.cancel_pending = false;
+        self.transfers.finish(id);
+        if self.overlay.as_ref().is_some_and(|o| o.kind == crate::overlay::OverlayKind::TransferCollision(id)) {
+            self.overlay = None;
+            self.dirty = true;
+        }
+    }
+
     pub(crate) fn end_file_transfers(&mut self, pane: PaneId) {
         let active: Vec<_> = self.transfers.iter().filter(|t| t.pane == pane && t.active()).map(|t| t.id).collect();
         for id in active {
             self.transfers.get_mut(id).unwrap().state = TransferState::Failed(crate::i18n::t("the connection is closed").into());
-            self.transfers.finish(id);
+            self.finish_transfer(id);
         }
     }
 }
@@ -953,6 +965,8 @@ impl App {
     }
 
     pub(crate) fn choose_transfer_conflict(&mut self, id: u64, value: &str) {
+        if !self.overlay.as_ref().is_some_and(|o| o.kind == crate::overlay::OverlayKind::TransferCollision(id))
+            || !self.transfers.get(id).is_some_and(|row| row.active() && row.conflict.is_some()) { return; }
         if value == "all" {
             if let Some(row) = self.overlay.as_mut().and_then(|o| o.items.iter_mut().find(|p| p.value == "all")) {
                 row.badge = if row.badge == "☐" { "☑" } else { "☐" }.into();
@@ -976,7 +990,7 @@ impl App {
         if t.conflict.take().is_none() { return; }
         if choice == Collision::Skip {
             t.state = TransferState::Done(crate::i18n::t("Skipped").into());
-            self.transfers.finish(id);
+            self.finish_transfer(id);
         } else if let Some(mut request) = t.retry.clone() {
             match &mut request {
                 FileRequest::Download { choice: retry, .. } | FileRequest::Upload { choice: retry, .. } => *retry = choice,
@@ -1182,7 +1196,7 @@ impl App {
                 }
             }
         }
-        if let Some(id) = finishing { self.transfers.finish(id); }
+        if let Some(id) = finishing { self.finish_transfer(id); }
     }
 
     fn reveal_file(&mut self) {

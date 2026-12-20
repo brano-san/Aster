@@ -64,12 +64,22 @@ impl SchemeEditor {
             1 => hex(palette.foreground),
             2 => hex(palette.background),
             3 => hex(palette.cursor),
-            4 => hex(palette.cursor_text.unwrap_or(palette.background)),
+            4 => palette.cursor_text.map(hex).unwrap_or_default(),
             5 => hex(palette.selection),
-            6 => hex(palette.selection_text.unwrap_or(palette.foreground)),
+            6 => palette.selection_text.map(hex).unwrap_or_default(),
             i => hex(palette.ansi[i - 7]),
         });
         Self { original, fields, focus: 0, replace: true, error: None, scroll: 0.0, palette }
+    }
+
+    fn load_optional(&mut self, scheme: &CustomScheme) {
+        for (field, value) in self.fields[3..=6].iter_mut().zip([&scheme.cursor, &scheme.cursor_text, &scheme.selection, &scheme.selection_text]) {
+            if value.is_none() { field.clear(); }
+        }
+    }
+
+    pub(crate) fn automatic(&self, field: usize) -> bool {
+        (3..=6).contains(&field) && self.fields[field].trim().is_empty()
     }
 
     pub(crate) fn label(field: usize) -> String {
@@ -91,16 +101,14 @@ impl SchemeEditor {
     }
 
     pub(crate) fn preview(&self) -> Palette {
-        let mut palette = self.palette;
-        palette.foreground = self.color(1).unwrap_or(palette.foreground);
-        palette.background = self.color(2).unwrap_or(palette.background);
-        palette.cursor = self.color(3).unwrap_or(palette.cursor);
-        palette.cursor_text = self.color(4).or(palette.cursor_text);
+        let foreground = self.color(1).unwrap_or(self.palette.foreground);
+        let background = self.color(2).unwrap_or(self.palette.background);
+        let mut ansi = self.palette.ansi;
+        for (i, color) in ansi.iter_mut().enumerate() { *color = self.color(i + 7).unwrap_or(*color); }
+        let mut palette = schemes::from_colors(foreground, background, self.color(3), &ansi).unwrap();
+        palette.cursor_text = self.color(4);
         palette.selection = self.color(5).unwrap_or(palette.selection);
-        palette.selection_text = self.color(6).or(palette.selection_text);
-        for (i, color) in palette.ansi.iter_mut().enumerate() {
-            *color = self.color(i + 7).unwrap_or(*color);
-        }
+        palette.selection_text = self.color(6);
         palette
     }
 
@@ -112,12 +120,13 @@ impl SchemeEditor {
         if name_taken(name) {
             return Err(SchemeIssue::DuplicateName);
         }
-        let colors: Vec<_> = (1..FIELD_COUNT).map(|i| self.color(i).map(hex).ok_or(SchemeIssue::Color(i))).collect::<Result<_, _>>()?;
+        let required = |i| self.color(i).map(hex).ok_or(SchemeIssue::Color(i));
+        let optional = |i| (!self.automatic(i)).then(|| required(i)).transpose();
         Ok(CustomScheme {
-            name: name.to_owned(), foreground: colors[0].clone(), background: colors[1].clone(),
-            cursor: Some(colors[2].clone()), cursor_text: Some(colors[3].clone()),
-            selection: Some(colors[4].clone()), selection_text: Some(colors[5].clone()),
-            colors: colors[6..].to_vec(),
+            name: name.to_owned(), foreground: required(1)?, background: required(2)?,
+            cursor: optional(3)?, cursor_text: optional(4)?,
+            selection: optional(5)?, selection_text: optional(6)?,
+            colors: (7..FIELD_COUNT).map(required).collect::<Result<_, _>>()?,
         })
     }
 
@@ -216,7 +225,11 @@ impl App {
                 copy
             }
         };
-        self.settings.as_mut().unwrap().scheme_editor = Some(SchemeEditor::new(original, name, palette));
+        let mut editor = SchemeEditor::new(original, name, palette);
+        if row.custom {
+            if let Some(scheme) = self.config.color_schemes.iter().find(|s| s.name == row.name) { editor.load_optional(scheme); }
+        }
+        self.settings.as_mut().unwrap().scheme_editor = Some(editor);
         true
     }
 
@@ -234,15 +247,11 @@ impl App {
             Err(issue) => return self.scheme_editor_error(issue),
         };
         let mut config = self.config.clone();
+        let mut rename = None;
         if let Some(i) = original {
             let old = &self.config.color_schemes[i].name;
             if *old != scheme.name {
-                let old = old.clone();
-                rename_scheme_references(&mut config, &old, &scheme.name);
-                for pane in self.panes.values_mut() {
-                    rename_profile_scheme(&mut pane.profile.scheme, &old, &scheme.name);
-                    rename_profile_scheme(&mut pane.source_profile.scheme, &old, &scheme.name);
-                }
+                rename = Some((old.clone(), scheme.name.clone()));
             }
             config.color_schemes[i] = scheme;
         } else {
@@ -254,7 +263,9 @@ impl App {
             page.query.clear();
             page.refilter();
         }
-        if config != self.config {
+        if let Some((old, new)) = rename {
+            self.save_scheme_change(config, old, Some(new));
+        } else if config != self.config {
             self.set_config(config);
             self.push_save_config();
         }
@@ -326,26 +337,6 @@ impl App {
         editor.error = Some(issue);
         editor.focus(issue.field());
         reveal(editor, geo.page, scale);
-    }
-}
-
-fn rename_profile_scheme(value: &mut Option<String>, old: &str, new: &str) {
-    if value.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(old)) {
-        *value = Some(new.to_owned());
-    }
-}
-
-fn rename_scheme_references(config: &mut crate::config::Config, old: &str, new: &str) {
-    for tab in crate::settings_colors::SchemeTab::ALL {
-        if tab.name(&config.appearance).eq_ignore_ascii_case(old) {
-            *tab.name_mut(&mut config.appearance) = new.to_owned();
-        }
-    }
-    for profile in &mut config.profiles {
-        rename_profile_scheme(&mut profile.scheme, old, new);
-    }
-    for defaults in config.profile_defaults.values_mut().chain(config.groups.iter_mut().flat_map(|group| group.defaults.values_mut())) {
-        rename_profile_scheme(&mut defaults.scheme, old, new);
     }
 }
 

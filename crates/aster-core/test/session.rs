@@ -20,6 +20,38 @@ fn spawns(e: &[Effect]) -> Vec<(String, Vec<String>, Option<String>)> {
 }
 
 #[test]
+fn combined_tabs_keep_widths_after_restore() {
+    use crate::keymap::Action;
+    use crate::panes::COPIES;
+    for count in [20, 21, 32] {
+        let (mut a, _) = app();
+        for _ in 0..count { a.open_default_tab(); }
+        a.tabs[0].title = Some("First".into());
+        a.activate(count / 2);
+        a.run(Action::SplitBottom);
+        let order: Vec<_> = a.tabs.iter().flat_map(|tab| tab.root.panes()).collect();
+        let focus = a.focused_pane().unwrap();
+        a.run(Action::CombineTabs);
+        assert_eq!(a.tabs[0].root.panes(), order);
+        assert_eq!(a.tabs[0].focus, focus);
+        let area = aster_gfx::render::Rect::new(0.0, 0.0, 3200.0, 600.0);
+        let geometry = |app: &App| app.tabs[0].root.layout(area, 0.0).panes.into_iter().map(|(_, rect)| rect).collect::<Vec<_>>();
+        COPIES.set(0);
+        let before = geometry(&a);
+        if count > 20 { assert!(COPIES.get() <= 5 * count); }
+        assert!(before.iter().all(|rect| (rect.w - area.w / count as f32).abs() <= 1.0));
+        assert_eq!(before[count / 2].h, 300.0);
+        let state = SessionState { windows: vec![a.snapshot()], ..SessionState::default() };
+        let saved = SessionState::parse(&state.to_text()).unwrap();
+        let (mut restored, _) = app();
+        assert!(restored.restore(&saved.windows[0]));
+        assert_eq!(restored.tabs[0].title.as_deref(), Some("First"));
+        assert_eq!(restored.tabs[0].focus, restored.tabs[0].root.panes()[count / 2 + 1]);
+        assert_eq!(geometry(&restored), before);
+    }
+}
+
+#[test]
 fn tabs_splits_profiles_folders_and_buffers_survive_a_restart() {
     let (mut a, mut g) = app();
     a.open_default_tab();

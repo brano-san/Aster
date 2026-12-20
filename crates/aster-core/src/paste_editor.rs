@@ -28,10 +28,15 @@ impl Transform {
             Self::Strip => text.strip_suffix("\r\n").or_else(|| text.strip_suffix(['\r', '\n'])).unwrap_or(text).to_owned(),
             Self::Join => crate::paste::one_line(text),
             Self::Newlines => text.replace("\r\n", "\n"),
-            Self::Trim => text.split_inclusive(['\r', '\n']).map(|line| {
-                let body = line.trim_end_matches(['\r', '\n']);
-                format!("{}{}", body.trim(), &line[body.len()..])
-            }).collect(),
+            Self::Trim => {
+                let mut result = String::with_capacity(text.len());
+                for line in text.split_inclusive(['\r', '\n']) {
+                    let body = line.trim_end_matches(['\r', '\n']);
+                    result.push_str(body.trim());
+                    result.push_str(&line[body.len()..]);
+                }
+                result
+            }
         }
     }
 }

@@ -24,6 +24,29 @@ fn labels(a: &App) -> Vec<(&str, bool)> {
 }
 
 #[test]
+fn snippet_menu_ignores_global_shortcuts() {
+    let mut a = app(1);
+    for custom in [false, true] {
+        let mut config = Config::parse("[snippets.demo]\ntext='saved'").unwrap();
+        if custom { config.hotkeys.insert(Action::CloseTab.id(), vec!["F8".into()]); }
+        a.set_config(config);
+        a.snippet_menu_action("demo".into(), Action::NewTab);
+        assert!(a.overlay.is_none());
+        a.open_tab_menu(0, 0.0, 0.0);
+        let menu = a.menu.as_ref().unwrap();
+        assert!((0..menu.entries.len()).any(|i| menu.shortcut_action(i) == Some(&Action::CloseTab)));
+        a.open_snippet_menu("demo".into(), 0.0, 0.0);
+        let menu = a.menu.as_ref().unwrap();
+        assert!((0..menu.entries.len()).all(|i| menu.shortcut_action(i).is_none()));
+        key(&mut a, Key::End);
+        key(&mut a, Key::Enter);
+        assert_eq!(a.overlay.as_ref().unwrap().kind, crate::overlay::OverlayKind::DeleteSnippet);
+        assert_eq!(a.tabs.len(), 1);
+        a.close_overlay();
+    }
+}
+
+#[test]
 fn tab_menu_adds_only_the_current_probe_result_as_a_disabled_row() {
     let mut a = app(2);
     a.set_pane_pid(a.tabs[0].focus, 41);

@@ -21,7 +21,10 @@ fn key(a: &mut App, k: Key) {
 use crate::support::typed;
 
 fn saved(a: &mut App) -> Option<Config> {
-    a.take_effects().into_iter().filter_map(|e| if let Effect::SaveConfig(t) = e { Config::parse(&t).ok() } else { None }).next_back()
+    a.take_effects().into_iter().filter_map(|e| match e {
+        Effect::SaveConfig(t) | Effect::SaveSchemeChange { text: t, .. } => Config::parse(&t).ok(),
+        _ => None,
+    }).next_back()
 }
 
 #[test]
@@ -548,7 +551,7 @@ fn settings_search_ranks_exact_prefix_word_hint_and_key_before_section_matches()
     let mut page = SettingsPage::new();
     page.query = query.into();
     page.refilter();
-    let ranks: Vec<_> = page.shown.iter().map(|&i| page.result_rank(i, query)).collect();
+    let ranks: Vec<_> = page.shown.iter().map(|&i| page.result_rank(i, query).unwrap()).collect();
     assert!(ranks.len() >= 3 && ranks.windows(2).all(|pair| pair[0] <= pair[1]));
 }
 
@@ -841,6 +844,45 @@ fn select_shortcut(a: &mut App, query: &str) {
     let page = a.settings.as_ref().unwrap();
     let at = page.shown.iter().position(|&i| shortcut(i).is_some()).expect("a shortcut row");
     a.settings.as_mut().unwrap().selected = at;
+}
+
+#[test]
+fn table_names_refresh_shortcuts_in_live_and_stashed_settings() {
+    let mut a = crate::support::ready(Config::default());
+    a.run(Action::Settings);
+    a.show_settings_page(PAGES.iter().position(|&page| page == SHORTCUTS).unwrap());
+    let mut config = a.config().clone();
+    config.key_tables.insert("second".into(), Default::default());
+    a.set_config(config.clone());
+    let page = a.settings.as_mut().unwrap();
+    page.query = "profiles activate-key-table".into();
+    page.refilter();
+    assert!(page.shown.is_empty());
+    page.query = "activate-key-table".into();
+    page.refilter();
+    let second = Action::ActivateKeyTable("second".into());
+    assert_eq!(page.current_shortcut(), Some(second.clone()));
+    assert_eq!(page.section(page.current_item().unwrap()), SHORTCUTS);
+    page.capture = Some(Capture::new(second.clone(), Target::Add));
+    config.key_tables.insert("first".into(), Default::default());
+    a.set_config(config.clone());
+    assert_eq!(a.settings.as_ref().unwrap().current_shortcut(), Some(second.clone()));
+    a.activate(0);
+    a.track_tab();
+    config.key_tables.remove("second");
+    config.key_tables.insert("third".into(), Default::default());
+    a.set_config(config.clone());
+    let page = a.settings_stash.as_ref().unwrap();
+    assert!(page.capture.is_none());
+    assert_eq!(page.query, "activate-key-table");
+    assert!(page.shown.iter().all(|&item| page.section(item) == SHORTCUTS));
+    let actions: Vec<_> = page.shown.iter().filter_map(|&i| page.shortcut(i)).collect();
+    assert!(actions.contains(&Action::ActivateKeyTable("third".into())) && !actions.contains(&second));
+    config.key_tables.clear();
+    a.set_config(config);
+    a.activate(1);
+    a.track_tab();
+    assert!(a.settings.as_ref().unwrap().shown.is_empty());
 }
 
 #[test]
@@ -1306,6 +1348,55 @@ fn colors_tab_updates_the_other_mode_without_changing_the_active_palette() {
     let config = saved(&mut a).unwrap();
     assert_eq!(config.appearance.light_color_scheme, "Dracula");
     assert_eq!(a.current_scheme(), "Aster Dark");
+}
+
+#[test]
+fn scheme_references_follow_rename_and_delete_in_rules_and_splits() {
+    let mut config = Config::parse("[[tab-rules]]\nhost='first'\nscheme='SAMPLE'\n[[tab-rules]]\nhost='second'\nscheme='sample'\ncolor='#123456'\n[[tab-rules]]\nhost='third'\nscheme='other'").unwrap();
+    config.appearance.color_scheme = "Sample".into();
+    config.color_schemes.push(crate::config::CustomScheme {
+        name: "Sample".into(), foreground: "#123456".into(), background: "#abcdef".into(),
+        colors: vec!["#204060".into(); 16], ..Default::default()
+    });
+    let mut a = crate::support::ready(config.clone());
+    let mut b = crate::support::ready(config);
+    for window in [&mut a, &mut b] {
+        for pane in window.panes.values_mut() {
+            pane.profile.scheme = Some("sample".into());
+            pane.source_profile.scheme = Some("SAMPLE".into());
+        }
+    }
+    a.run(Action::Settings);
+    a.show_settings_page(PAGES.iter().position(|&p| p == COLORS).unwrap());
+    key(&mut a, Key::F(2));
+    typed(&mut a, "Custom ocean");
+    a.on_event(ctrl(Key::Enter));
+    for expected in [Some("Custom ocean"), None] {
+        if expected.is_none() {
+            assert_eq!(crate::settings_colors::removed_rules(a.config(), "Custom ocean"), 1);
+            key(&mut a, Key::Delete);
+            key(&mut a, Key::Enter);
+        }
+        let (text, old, new) = a.take_effects().into_iter().find_map(|e| match e {
+            Effect::SaveSchemeChange { text, old, new } => Some((text, old, new)),
+            _ => None,
+        }).unwrap();
+        b.replace_pane_scheme(&old, new.as_deref());
+        b.set_config(Config::parse(&text).unwrap());
+        b.run(Action::SplitRight);
+        for window in [&a, &b] {
+            let rules = &window.config().tab_rules;
+            assert_eq!(rules.len(), if expected.is_some() { 3 } else { 2 });
+            assert_eq!(rules[0].scheme.as_deref(), expected);
+            assert_eq!(rules[rules.len()-2].color.as_deref(), Some("#123456"));
+            assert_eq!(rules.last().unwrap().scheme.as_deref(), Some("other"));
+            for pane in window.panes.values() {
+                assert_eq!(pane.profile.scheme.as_deref(), expected);
+                assert_eq!(pane.source_profile.scheme.as_deref(), expected);
+            }
+        }
+    }
+    assert_eq!(b.panes.len(), 3);
 }
 
 #[test]
@@ -1785,6 +1876,22 @@ fn hidden_palette_commands_can_be_edited_and_saved_as_an_action_id_list() {
 }
 
 #[test]
+fn environment_duplicates_follow_platform_case_rules() {
+    let rows = |a: &str, b: &str| ProfileEditor::global_environment(&std::collections::BTreeMap::from([
+        (a.to_owned(), "one".into()), (b.to_owned(), "two=3".into()),
+    ])).environment();
+    assert!(rows("KEY", " KEY ").is_err());
+    for (a, b) in [("Name", "NAME"), ("straße", "STRASSE")] {
+        let env = rows(a, b);
+        assert_eq!(env.is_err(), cfg!(windows));
+        if let Ok(env) = env { assert_eq!(env[b], "two=3"); }
+    }
+    let env = rows("MiXeD", "Буква").unwrap();
+    assert_eq!(env["MiXeD"], "one");
+    assert_eq!(env["Буква"], "two=3");
+}
+
+#[test]
 fn edits_global_environment_rows_and_reads_the_legacy_table() {
     let old = Config::parse("[terminal.environment]\nLEGACY = \"previous\"").unwrap();
     assert_eq!(old.terminal.environment["LEGACY"], "previous");
@@ -2252,6 +2359,25 @@ fn the_command_duration_menu_does_not_allocate_a_row_for_every_second() {
 }
 
 #[test]
+fn list_display_formats_once_until_config_changes() {
+    let mut a = app();
+    let setting = SETTINGS.iter().find(|s| s.key == "key-tables").unwrap();
+    for name in ["first", "second"] {
+        a.set_config(Config::parse(&format!("[key-tables.{name}]\ncopy=['F8']")).unwrap());
+        let expected = a.setting_text(setting);
+        assert!(expected.contains(name));
+        LIST_FORMATS.set(0);
+        for _ in 0..3 {
+            let mut values = ConfigValues::new(&a.config);
+            values.display = Some(std::mem::take(&mut a.settings_display));
+            assert_eq!(values.list_text(setting), expected);
+            a.settings_display = values.display.take().unwrap();
+        }
+        assert_eq!(LIST_FORMATS.get(), 1);
+    }
+}
+
+#[test]
 fn editable_settings_never_serialize_the_root_and_display_values_expire() {
     let mut a = app();
     let mut config = a.config.clone();
@@ -2273,7 +2399,7 @@ fn editable_settings_never_serialize_the_root_and_display_values_expire() {
     config.window.columns = 96;
     a.set_config(config);
     assert!(a.settings_display.is_empty());
-    a.settings_display.insert("window.columns", Value::Integer(1));
+    a.settings_display.insert("window.columns", DisplayEntry::Raw(Value::Integer(1)));
     a.push_save_config();
     assert!(a.settings_display.is_empty());
 }

@@ -2,7 +2,8 @@ use crate::builtin_sources::BuiltinSource;
 use crate::config::Config;
 use crate::i18n::t;
 use crate::profile::{ProfileDefaults, ProfileGroup};
-use crate::settings::{found, ProfileRow};
+use crate::settings::ProfileRow;
+use crate::settings_search::{fold_query, found};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod actions;
@@ -116,6 +117,10 @@ fn shown_groups(groups: &[ProfileGroup], children: &[Vec<usize>], members: &BTre
 }
 
 pub(crate) fn tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: &BTreeSet<Header>, query: &str, show_hidden: bool) -> Vec<TreeRow> {
+    filtered_tree(groups, profiles, collapsed, &fold_query(query), show_hidden)
+}
+
+pub(crate) fn filtered_tree(groups: &[ProfileGroup], profiles: &[ProfileRow], collapsed: &BTreeSet<Header>, query: &str, show_hidden: bool) -> Vec<TreeRow> {
     let mut rows = Vec::new();
     let index = crate::group_index::Index::new(groups);
     let mut members = BTreeMap::<_, Vec<_>>::new();

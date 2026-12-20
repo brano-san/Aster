@@ -11,6 +11,33 @@ fn app() -> App {
 }
 
 #[test]
+fn empty_project_reply_keeps_palette_storage_and_selection() {
+    let mut a = app();
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    a.panes.get_mut(&pane).unwrap().profile.cwd = Some("project".into());
+    a.run(Action::CommandSelector);
+    let id = a.take_effects().into_iter().find_map(|e| if let crate::app::Effect::ProjectCommands(id, _) = e { Some(id) } else { None }).unwrap();
+    let o = a.overlay.as_mut().unwrap();
+    o.set_query("Tab > Close other tabs");
+    let ptr = o.items.as_ptr();
+    let label = o.selected_pick().unwrap().label.clone();
+    a.project_commands_loaded(id, Ok(None));
+    let o = a.overlay.as_ref().unwrap();
+    assert_eq!(o.items.as_ptr(), ptr);
+    assert_eq!(o.selected_pick().unwrap().label, label);
+    use crate::project_commands::{Catalog, Command, Identity};
+    a.project_commands_loaded(id, Ok(Some(Catalog {
+        identity: Identity { path: "project".into(), digest: "id".into() }, trusted: false,
+        commands: vec![Command { name: "Build".into(), text: "build".into(), description: String::new() }],
+    })));
+    let o = a.overlay.as_ref().unwrap();
+    assert!(o.items[1].disabled);
+    assert_eq!(o.selected_pick().unwrap().label, label);
+    assert_eq!(o.query, "Tab > Close other tabs");
+}
+
+#[test]
 fn palette_includes_the_context_menu_paths_and_runs_the_same_action() {
     let mut a = app();
     a.open_default_tab();

@@ -1,6 +1,6 @@
 use crate::app::{App, Effect, TOAST};
 use crate::i18n::tf;
-use crate::overlay::{OverlayKind, Pick};
+use crate::overlay::{CommandSection, OverlayKind, Pick};
 use crate::panes::PaneId;
 use crate::parameters::Invocation;
 use serde::Deserialize;
@@ -49,9 +49,11 @@ pub(crate) struct Project {
 impl Catalog {
     fn picks(&self) -> impl Iterator<Item = Pick> + '_ {
         let ask = (!self.trusted).then(|| Pick {
+            section: CommandSection::Project,
             label: tf("Trust project commands from {path}?", &[("path", &self.identity.path.to_string_lossy())]), value: TRUST.into(), ..Pick::default()
         });
         ask.into_iter().chain(self.commands.iter().enumerate().map(|(i, command)| Pick {
+            section: CommandSection::Project,
             label: tf("Project > {name}", &[("name", &command.name)]), hint: command.description.clone(), value: format!("{PREFIX}{i}"),
             disabled: !self.trusted, ..Pick::default()
         }))
@@ -80,12 +82,7 @@ impl App {
         };
         project.catalog = catalog;
         let picks = project.catalog.iter().flat_map(Catalog::picks).collect::<Vec<_>>();
-        let selected = o.selected_value();
-        let mut items: Vec<_> = o.items.iter().filter(|p| !p.value.starts_with(PREFIX)).cloned().collect();
-        items.splice(0..0, picks);
-        o.replace_results(items);
-        if let Some(index) = o.shown.iter().position(|(i, _)| Some(&o.items[*i].value) == selected.as_ref()) { o.select(index); }
-        self.dirty = true;
+        self.dirty |= o.replace_commands(CommandSection::Project, picks);
     }
 
     pub(crate) fn choose_project_command(&mut self, value: &str) -> bool {

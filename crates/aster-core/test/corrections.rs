@@ -25,6 +25,23 @@ fn permission_errors_offer_elevation_only_in_a_posix_shell() {
 }
 
 #[test]
+fn distance_reuses_rows_across_lengths_and_transpositions() {
+    let mut rows = [[usize::MAX; MAX_WORD + 1]; 3];
+    let long = "a".repeat(80);
+    let different = "a".repeat(79) + "b";
+    let too_long = "a".repeat(81);
+    assert_eq!(distance(long.as_bytes(), different.as_bytes(), &mut rows), 1);
+    assert_eq!(distance(b"x", b"X", &mut rows), 0);
+    assert_eq!(distance(b"bac", b"Abc", &mut rows), 1);
+    assert_eq!(closest(&long, [too_long.as_str(), &different].into_iter()), Some(different.as_str()));
+    assert_eq!(closest(&too_long, [long.as_str()].into_iter()), None);
+    for names in [["abd", "abc", "ab"], ["ab", "abc", "abd"]] {
+        assert_eq!(closest("abx", names.into_iter()), Some("ab"));
+        assert_eq!(closest("ABC", names.into_iter()), None);
+    }
+}
+
+#[test]
 fn missing_program_requests_a_bounded_name_match() {
     for msg in ["command not found", "is not recognized"] {
         assert!(matches!(suggest("buid docs", msg, "sh"), Some(Offer::Looking(_))));

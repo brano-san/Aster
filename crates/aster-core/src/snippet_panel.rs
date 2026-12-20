@@ -139,12 +139,12 @@ impl App {
     pub(crate) fn snippet_menu_action(&mut self, name: String, action: Action) {
         if self.config.read_only() { return self.warn_read_only_config(); }
         let Some(snippet) = self.config.snippets.get(&name) else { return };
-        if action == Action::Settings {
-            let text = snippet.text.clone();
-            self.edit_snippet(name, text);
-            return;
-        }
-        let rename = action == Action::RenameTab;
+        let rename = match action {
+            Action::Settings => return self.edit_snippet(name, snippet.text.clone()),
+            Action::RenameTab => true,
+            Action::CloseTab => false,
+            _ => return,
+        };
         self.open_overlay(if rename { OverlayKind::RenameSnippet } else { OverlayKind::DeleteSnippet });
         if let Some(o) = &mut self.overlay {
             if rename { o.set_query(&name); } else {
@@ -167,6 +167,10 @@ impl App {
         self.dirty = true;
         if (kind == OverlayKind::DeleteSnippet && value != "Yes") || (kind == OverlayKind::RenameSnippet && (value.is_empty() || value == name || value.chars().any(char::is_control))) { return; }
         let mut config = self.config.clone();
+        if !config.prepare_snippet_removal(&name, (kind == OverlayKind::RenameSnippet).then_some(value)) {
+            self.toast(t("Cannot rename or delete a snippet defined in multiple layers or an included file").into(), TOAST);
+            return;
+        }
         let Some(snippet) = config.snippets.remove(&name) else { return };
         if kind == OverlayKind::RenameSnippet { config.snippets.insert(value.into(), snippet); }
         self.set_config(config);

@@ -51,6 +51,32 @@ fn list_request(a: &mut App) -> (u64, Vec<String>) {
 }
 
 #[test]
+fn disconnect_during_collision_leaves_dismissible_history() {
+    let (mut a, pane) = ssh_app();
+    a.run(Action::OpenFiles);
+    listed(&mut a, pane, "/");
+    requests(&mut a);
+    a.files.as_mut().unwrap().select_row(1, Mods::NONE);
+    a.download_selected();
+    let sent = requests(&mut a);
+    let [FileRequest::Download { id, .. }] = sent.as_slice() else { panic!() };
+    let id = *id;
+    a.files_reply(pane, FileReply::Collision { id, path: "notes.txt".into(), replaceable: true });
+    assert_eq!(a.overlay.as_ref().unwrap().kind, crate::overlay::OverlayKind::TransferCollision(id));
+    a.end_file_transfers(pane);
+    assert!(a.overlay.is_none());
+    let row = a.transfers.get(id).unwrap();
+    assert!(matches!(row.state, TransferState::Failed(_)));
+    assert!(row.conflict.is_none() && row.retry.is_none());
+    a.open_overlay(crate::overlay::OverlayKind::Commands);
+    a.choose_transfer_conflict(id, "overwrite");
+    assert_eq!(a.overlay.as_ref().unwrap().kind, crate::overlay::OverlayKind::Commands);
+    assert!(requests(&mut a).is_empty());
+    a.transfer_action(id);
+    assert!(a.transfers.get(id).is_none());
+}
+
+#[test]
 fn preview_and_batch_collision_choices_follow_the_file_selection() {
     let (mut a, pane) = ssh_app();
     a.run(Action::OpenFiles);

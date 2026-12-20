@@ -67,6 +67,37 @@ fn every_default_binding_parses_and_ids_round_trip() {
 }
 
 #[test]
+fn max_macro_index_has_a_nonzero_hint() {
+    let mut keys = Keymap::new(&BTreeMap::from([(format!("macro.{}", usize::MAX), vec!["Ctrl-F12 A".into()])]));
+    assert_eq!(keys.press(chord("Ctrl-F12")), Outcome::Pending);
+    let [(tail, action)] = keys.hint_entries() else { panic!() };
+    assert_eq!(tail, &[chord("A")]);
+    let number = (usize::MAX as u128 + 1).to_string();
+    assert_eq!(action.source_label(), format!("Run macro {number}"));
+    assert!(action.label().contains(&number));
+    assert_eq!(Action::RunMacro(0).source_label(), "Run macro 1");
+}
+
+#[test]
+fn inactive_extension_cannot_claim_tab_binding() {
+    let id = "extension.hello:hello.greet";
+    let action = Action::from_id(id).unwrap();
+    let mut overrides = BTreeMap::from([(id.into(), vec!["Ctrl-Tab".into(), "Ctrl-Shift-Tab".into()])]);
+    for mru in [false, true] {
+        let mut map = Keymap::with_extensions(&overrides, mru, Vec::new());
+        assert_eq!(map.press(chord("Ctrl-Tab")), Outcome::Action(if mru { Action::NextMruTab } else { Action::NextTab }));
+        assert_eq!(map.press(chord("Ctrl-Shift-Tab")), Outcome::Action(if mru { Action::PreviousMruTab } else { Action::PreviousTab }));
+        let mut active = Keymap::with_extensions(&overrides, mru, vec![(action.clone(), Some("F8"))]);
+        assert_eq!(active.press(chord("Ctrl-Tab")), Outcome::Action(action.clone()));
+        assert_eq!(active.press(chord("Ctrl-Shift-Tab")), Outcome::Action(action.clone()));
+        assert_eq!(active.press(chord("F8")), Outcome::None);
+    }
+    overrides.insert(id.into(), Vec::new());
+    let map = Keymap::with_extensions(&overrides, true, vec![(action.clone(), Some("Ctrl-Tab"))]);
+    assert!(map.bindings_of(&action).next().is_none());
+}
+
+#[test]
 fn keymap_matches_single_and_multi_chord_bindings() {
     let mut overrides = BTreeMap::new();
     overrides.insert("split-top".to_owned(), vec!["Ctrl-K Up".to_owned()]);
@@ -220,7 +251,7 @@ fn binding_indexes_preserve_configured_order_and_conflicts() {
 
 #[test]
 fn first_chord_buckets_preserve_retry_priority_and_clear_hints() {
-    let mut keys = Keymap::table(&BTreeMap::from([
+    let mut keys = Keymap::new(&BTreeMap::from([
         ("split-right".into(), vec!["Ctrl-K A B".into(), "Ctrl-K MouseRight".into(), "C".into()]),
         ("split-bottom".into(), vec!["C D".into(), "MouseRight".into()]),
     ]));

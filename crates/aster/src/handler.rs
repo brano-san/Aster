@@ -781,7 +781,7 @@ impl<P: Platform> Handler<P> {
         self.waker.wake();
     }
 
-    fn save_config(&mut self, text: String) {
+    fn save_config(&mut self, text: String, scheme: Option<(&str, Option<&str>)>) {
         if self.raw_save_pending {
             self.apply_config(self.config.clone());
             self.show_config_status(Some(aster_core::i18n::t("Saving configuration…").into()));
@@ -792,6 +792,11 @@ impl<P: Platform> Handler<P> {
         config.vault.sealed.clone_from(&self.config.vault.sealed);
         config.vault.encrypt_config = self.config.vault.encrypt_config;
         let base = self.config.clone();
+        if let Some((old, new)) = scheme {
+            for state in self.windows.values_mut() {
+                state.app.replace_pane_scheme(old, new);
+            }
+        }
         self.apply_config(config.clone());
         if self.config_startup != ConfigStartup::Ready { return; }
         let batch = self.writes.begin();
@@ -1544,8 +1549,9 @@ impl<P: Platform> Handler<P> {
             }),
             Effect::RequestVaultPaste(input) => self.request_paste(window, PasteTarget::Vault(input)),
             Effect::RequestConfigPaste(request) => self.request_paste(window, PasteTarget::ConfigEditor(request)),
+            Effect::SaveSchemeChange { text, old, new } => self.save_config(text, Some((&old, new.as_deref()))),
             Effect::SaveConfig(text) => {
-                self.save_config(text);
+                self.save_config(text, None);
                 if self.windows.keys().min() == Some(&id) {
                     self.apply_window_prefs(window);
                 }

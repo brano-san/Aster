@@ -13,10 +13,15 @@ pub struct KeyTable {
     pub bindings: crate::mouse_bindings::Hotkeys,
 }
 
+pub(crate) fn table_binding(text: &str) -> Option<crate::keymap::Binding> {
+    crate::keymap::parse_binding(text).filter(|keys| keys.iter().all(|step|
+        !matches!(step.key, Key::Escape | Key::ModifiersOnly | Key::Gesture(..) | Key::Mouse(_) | Key::Wheel(_))))
+}
+
 impl KeyTable {
     pub fn invalid(&self) -> impl Iterator<Item = &str> {
         self.bindings.iter().filter(|(action, bindings)| Action::from_id(action).is_none() ||
-            bindings.iter().any(|binding| crate::keymap::parse_binding(binding).is_none())).map(|(id, _)| id.as_str())
+            bindings.iter().any(|binding| table_binding(binding).is_none())).map(|(id, _)| id.as_str())
     }
 }
 

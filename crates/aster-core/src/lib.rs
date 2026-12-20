@@ -124,6 +124,7 @@ pub mod session;
 mod session_lifecycle;
 mod snippets;
 pub mod settings;
+mod settings_search;
 mod shortcut_capture;
 mod settings_colors;
 pub mod vault_settings;

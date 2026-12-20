@@ -5,6 +5,9 @@ use crate::keymap::Action;
 use crate::overlay::{OverlayKind, Pick, PickAction, CLEAR_RECENT, MANAGE};
 use crate::profile::Profile;
 
+type Badge = (std::borrow::Cow<'static, str>, u32);
+pub(crate) type BadgeCache = std::cell::RefCell<std::collections::HashMap<usize, Badge>>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Role { Saved, Recent, Quick, System, Group, Manage, Clear, More }
 
@@ -199,9 +202,9 @@ pub fn detail(p: &Profile) -> String {
     p.ssh.clone().or_else(|| p.serial.clone()).or_else(|| p.socket.clone()).unwrap_or_else(|| p.command.clone())
 }
 
-fn group_of(p: &Profile, config: &crate::config::Config) -> (u32, String) {
+fn group_of(p: &Profile, paths: &mut crate::group_index::Paths) -> (u32, String) {
     if let Some(group) = p.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-        return (3, crate::profile::group_path(group, config));
+        return (3, paths.name(group));
     }
     let section = ProfileSection::of(p);
     (section.rank(), t(section.source_label()).to_owned())
@@ -218,10 +221,17 @@ pub(crate) fn explicit_default<'a>(profiles: &'a [Profile], key: &str) -> Option
 }
 
 impl App {
+    pub(crate) fn profile_badge(&self, index: usize) -> Badge {
+        self.profile_badges.borrow_mut().entry(index).or_insert_with(|| {
+            badge(&crate::profile::effective(&self.profiles[index], &self.config))
+        }).clone()
+    }
+
     pub(crate) fn profile_actions(&self) -> Vec<ProfileAction> {
         let sections = ProfileSection::ALL.into_iter().map(|section| ProfileAction { action: Action::SelectProfileSection(section), name: None });
+        let mut paths = crate::group_index::Paths::new(&self.config.groups);
         let groups = self.config.groups.iter().filter(|g| !g.id.is_empty()).flat_map(|g| {
-            let name = Some(crate::profile::group_path(&g.name, &self.config));
+            let name = Some(paths.name(&g.name));
             [ProfileAction { action: Action::SelectProfileGroup(g.id.clone()), name: name.clone() }, ProfileAction { action: Action::OpenProfileGroup(g.id.clone()), name }]
         });
         let profiles = self.profiles.iter().filter(|p| !p.id.is_empty() && !self.config.profile_hidden(p)).map(|p| ProfileAction {
@@ -281,13 +291,7 @@ impl App {
             OverlayKind::TabProfiles => self.filtered_profile_picks(ProfileFilter::TabMenu),
             OverlayKind::PaneProfile(_) => self.filtered_profile_picks(ProfileFilter::SinglePane),
             OverlayKind::WorkspaceProfile => self.workspace_profile_picks(),
-            OverlayKind::Commands => {
-                let mut items = overlay.items.clone();
-                let at = items.iter().position(|p| p.value.starts_with("profile.")).unwrap_or(items.len());
-                items.retain(|p| !p.value.starts_with("profile."));
-                items.splice(at..at, self.command_picks().into_iter().filter(|p| p.value.starts_with("profile.")));
-                items
-            }
+            OverlayKind::Commands => return self.refresh_dynamic_commands(),
             _ => return,
         };
         let selected = overlay.selected_pick().map(|p| (p.action.clone(), p.value.clone()));
@@ -313,12 +317,13 @@ impl App {
         if !recent.is_empty() && matches!(filter, ProfileFilter::All) {
             picks.push(Pick { label: t("Clear recent profiles").to_owned(), action: PickAction::Profile(Role::Clear), value: CLEAR_RECENT.into(), group: t("Recent").to_owned(), rank: 1, badge: "\u{00D7}".into(), ..Pick::default() });
         }
+        let mut paths = crate::group_index::Paths::new(&self.config.groups);
         let mut rest: Vec<(u32, String, Pick)> = self
             .profiles
             .iter()
             .filter(|p| visible(p))
             .map(|p| {
-                let (rank, group) = self.extension_profile_group(&p.id).map_or_else(|| group_of(p, &self.config), |group| (7, group.to_owned()));
+                let (rank, group) = self.extension_profile_group(&p.id).map_or_else(|| group_of(p, &mut paths), |group| (7, group.to_owned()));
                 let key = if rank == 3 { group.to_lowercase() } else { String::new() };
                 (rank, key, pick(&crate::profile::effective(p, &self.config), group, rank, p.id.clone()))
             })

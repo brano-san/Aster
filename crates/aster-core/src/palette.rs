@@ -2,7 +2,7 @@ use crate::app::App;
 use crate::i18n::t;
 use crate::keymap::{Action, format_binding};
 use crate::menu::Entry;
-use crate::overlay::Pick;
+use crate::overlay::{CommandSection, Pick};
 
 fn menu_path(parents: &[&str], label: &str, translate: fn(&str) -> &str) -> String {
     let mut path = String::new();
@@ -19,6 +19,21 @@ impl App {
         Pick { label, source_label, hint, value: action.id(), ..Pick::default() }
     }
 
+    fn dynamic_picks(&self) -> impl Iterator<Item = Pick> + '_ {
+        self.dynamic_actions().into_iter().map(|entry| {
+            let name = entry.name.as_deref();
+            let mut pick = self.command_pick(&entry.action, entry.action.label_for(name), entry.action.source_label_for(name));
+            pick.section = CommandSection::Dynamic;
+            pick
+        }).filter(|p| !self.config.palette.hidden_commands.contains(&p.value))
+    }
+
+    pub(crate) fn refresh_dynamic_commands(&mut self) {
+        if !self.overlay.as_ref().is_some_and(|o| o.kind == crate::overlay::OverlayKind::Commands) { return; }
+        let rows = self.dynamic_picks().collect();
+        self.dirty |= self.overlay.as_mut().unwrap().replace_commands(CommandSection::Dynamic, rows);
+    }
+
     pub(crate) fn command_picks(&self) -> Vec<Pick> {
         let mut picks: Vec<_> = Action::all()
             .filter(|a| !matches!(a, Action::InstallShellIntegration | Action::RemoveShellIntegration) || self.remote_hook_pane().is_some())
@@ -32,13 +47,10 @@ impl App {
             .filter(|a| *a != Action::CommandHistory || self.focused_terminal().is_some())
             .filter(|a| *a != Action::RerunTask || self.focused_pane().is_some_and(|pane| self.can_rerun_task(pane)))
             .filter(|a| !matches!(a, Action::DefaultTerminal(enable) if !self.default_terminal.offers(*enable)))
-            .map(|action| self.command_pick(&action, action.label(), action.source_label()))
+            .map(|action| Pick { section: CommandSection::Static, ..self.command_pick(&action, action.label(), action.source_label()) })
             .collect();
 
-        picks.extend(self.dynamic_actions().into_iter().map(|entry| {
-            let name = entry.name.as_deref();
-            self.command_pick(&entry.action, entry.action.label_for(name), entry.action.source_label_for(name))
-        }));
+        picks.extend(self.dynamic_picks());
         for (parent, entries) in [("Tab", self.tab_menu_entries(self.active)), ("Terminal", self.terminal_menu_entries())] {
             picks.extend(entries.into_iter().filter_map(|entry| {
                 let Entry::Item { label: std::borrow::Cow::Borrowed(label), action, .. } = entry else { return None };
@@ -55,7 +67,7 @@ impl App {
         picks.extend(self.snippet_picks());
         picks.extend(self.macro_picks());
         picks.extend(self.snapshot_picks());
-        picks.retain(|pick| !self.config.palette.hidden_commands.contains(&pick.value));
+        picks.retain(|pick| pick.section == CommandSection::Dynamic || !self.config.palette.hidden_commands.contains(&pick.value));
         picks
     }
 }

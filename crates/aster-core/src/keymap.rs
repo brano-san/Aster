@@ -520,7 +520,7 @@ impl Action {
                 Cow::Borrowed(if translated { crate::i18n::t(page) } else { page })
             }
             Action::ActivateKeyTable(name) => Cow::Borrowed(name),
-            Action::RunMacro(n) => Cow::Owned((n + 1).to_string()),
+            Action::RunMacro(n) => Cow::Owned((*n as u128 + 1).to_string()),
             Action::OpenProfile(id) | Action::OpenProfileGroup(id) | Action::SelectProfileGroup(id) => Cow::Borrowed(name.unwrap_or(id)),
             Action::SelectProfileSection(section) => {
                 let label = section.source_label();
@@ -799,7 +799,7 @@ impl Keymap {
         let mut map = Self::default();
         for (id, keys) in config {
             if let Some(action) = Action::from_id(id) {
-                map.bindings.extend(keys.iter().filter_map(|s| parse_binding(s)).map(|binding| (binding, action.clone())));
+                map.bindings.extend(keys.iter().filter_map(|s| crate::key_tables::table_binding(s)).map(|binding| (binding, action.clone())));
             }
         }
         map
@@ -814,9 +814,11 @@ impl Keymap {
     }
 
     pub(crate) fn with_extensions(overrides: &BTreeMap<String, Vec<String>>, mru_tabs: bool, commands: Vec<(Action, Option<&str>)>) -> Self {
-        let mut overrides = overrides.clone();
-        overrides.retain(|id, _| !id.starts_with("extension.") || commands.iter().any(|(action, _)| action.id() == *id));
-        let mut keymap = Self::with_mru(&overrides, mru_tabs);
+        let ids = overrides.keys().any(|id| id.starts_with("extension.")).then(|| {
+            commands.iter().map(|(action, _)| action.id()).collect::<std::collections::HashSet<_>>()
+        });
+        let rows = overrides.iter().filter(|(id, _)| !id.starts_with("extension.") || ids.as_ref().is_some_and(|ids| ids.contains(id.as_str())));
+        let mut keymap = Self::for_platform(rows, mru_tabs, cfg!(windows));
         for (action, shortcut) in commands {
             if overrides.contains_key(&action.id()) { continue; }
             let Some(binding) = shortcut.and_then(parse_binding) else { continue };
@@ -827,14 +829,25 @@ impl Keymap {
         keymap
     }
 
-    fn for_platform(overrides: &BTreeMap<String, Vec<String>>, mru_tabs: bool, windows: bool) -> Self {
+    fn for_platform<'a>(overrides: impl IntoIterator<Item = (&'a String, &'a Vec<String>)>, mru_tabs: bool, windows: bool) -> Self {
         let mut map: BTreeMap<Action, Vec<Binding>> = BTreeMap::new();
         for (action, keys) in defaults_for(windows) {
             map.insert(action, keys.iter().filter_map(|k| parse_binding(k)).collect());
         }
-        for (linear, recent, shortcut) in [(Action::NextTab, Action::NextMruTab, "Ctrl-Tab"), (Action::PreviousTab, Action::PreviousMruTab, "Ctrl-Shift-Tab")] {
-            let binding = parse_binding(shortcut).unwrap();
-            let assigned = overrides.iter().any(|(id, keys)| Action::from_id(id).is_some() && keys.iter().filter_map(|key| parse_binding(key)).any(|key| key == binding));
+        let mut tabs = [
+            (Action::NextTab, Action::NextMruTab, parse_binding("Ctrl-Tab").unwrap(), false),
+            (Action::PreviousTab, Action::PreviousMruTab, parse_binding("Ctrl-Shift-Tab").unwrap(), false),
+        ];
+        let mut custom = BTreeMap::new();
+        for (id, keys) in overrides {
+            let Some(action) = Action::from_id(id) else { continue };
+            let bindings: Vec<_> = keys.iter().filter_map(|key| parse_binding(key)).collect();
+            for (_, _, binding, assigned) in &mut tabs {
+                *assigned |= bindings.contains(binding);
+            }
+            custom.insert(action, bindings);
+        }
+        for (linear, recent, binding, assigned) in tabs {
             if mru_tabs || assigned {
                 map.entry(linear).or_default().retain(|b| *b != binding);
             }
@@ -842,13 +855,7 @@ impl Keymap {
                 map.entry(recent).or_default().push(binding);
             }
         }
-        let mut custom = BTreeMap::new();
-        for (id, keys) in overrides {
-            if let Some(action) = Action::from_id(id) {
-                map.remove(&action);
-                custom.insert(action, keys.iter().filter_map(|k| parse_binding(k)).collect::<Vec<_>>());
-            }
-        }
+        for action in custom.keys() { map.remove(action); }
         let bindings = custom.into_iter().chain(map).flat_map(|(a, bs)| bs.into_iter().map(move |b| (b, a.clone()))).collect();
         Self { bindings, ..Self::default() }
     }

@@ -2,7 +2,7 @@ use crate::config::Config;
 use super::ChoiceMenu;
 use crate::i18n::{t, tf};
 use crate::input::{Key, Mods};
-use crate::profile::{group_path, LoginStep, OnExit, Profile, ProfileDefaults, SshOptions, Stream};
+use crate::profile::{LoginStep, OnExit, Profile, ProfileDefaults, SshOptions, Stream};
 use crate::settings::{join_args, split_args};
 use aster_proto::serial::{self, Defaults as SerialDefaults};
 use aster_proto::ssh::{AlgorithmCatalog, AlgorithmOptions};
@@ -236,7 +236,8 @@ impl ProfileEditor {
         let mut fields = Vec::new();
         if !is_defaults {
             fields.push(Field::Name.text(&p.name));
-            let mut groups: Choices = config.groups.iter().map(|g| (g.name.clone(), group_path(&g.name, config))).collect();
+            let mut paths = crate::group_index::Paths::new(&config.groups);
+            let mut groups: Choices = config.groups.iter().map(|g| (g.name.clone(), paths.name(&g.name))).collect();
             groups.sort_by(|a,b| a.1.cmp(&b.1));
             if let Some(name) = &p.group {
                 if !groups.iter().any(|(v, _)| v == name) { groups.push((name.clone(), name.clone())); }
@@ -568,12 +569,13 @@ impl ProfileEditor {
 
     pub(crate) fn environment(&self) -> Result<BTreeMap<String, String>, String> {
         let mut env = BTreeMap::new();
+        let mut seen = std::collections::HashSet::new();
         for field in self.fields().filter(|f| f.id == Field::Env && !f.value.trim().is_empty()) {
             let (name, value) = field.value.split_once('=').filter(|(name, _)| !name.trim().is_empty())
                 .ok_or_else(|| t("Enter each environment variable as key=value").to_owned())?;
-            if (cfg!(windows) && env.keys().any(|key: &String| key.to_uppercase() == name.trim().to_uppercase()))
-                || env.insert(name.trim().into(), value.into()).is_some() {
-                return Err(tf("Duplicate environment variable: {name}", &[("name", name.trim())]));
+            let name = name.trim();
+            if (cfg!(windows) && !seen.insert(crate::environment::windows_key(name))) || env.insert(name.into(), value.into()).is_some() {
+                return Err(tf("Duplicate environment variable: {name}", &[("name", name)]));
             }
         }
         Ok(env)

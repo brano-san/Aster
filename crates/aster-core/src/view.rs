@@ -468,7 +468,6 @@ impl App {
         }
         let focus = self.focused_pane();
         let split = self.layout.panes.len() > 1;
-        let broadcast = self.broadcast_targets();
         let show_pane_busy = self.settings.is_none() && self.files.is_none()
             && self.vault_prompt.as_ref().is_none_or(|dialog| dialog.kind != crate::vault_settings::DialogKind::Startup);
         let covered_by_overview = self.overview.is_some() && theme.chrome.0 >> 24 == 255 && !self.tabs.is_empty();
@@ -523,7 +522,7 @@ impl App {
                 }
             });
             self.draw_popup_hint(g, *rect, Layer::Password(*id), password);
-            let broadcast_hint = broadcast.contains(id).then(|| {
+            let broadcast_hint = self.broadcast_hint(*id).then(|| {
                 if self.broadcast == Some(crate::app::Broadcast::AllTabs) { t("Typing goes to every tab. Click here to stop.") } else { t("Typing goes to every pane of this tab. Click here to stop.") }
             });
             self.draw_popup_hint(g, *rect, Layer::Broadcast(*id), broadcast_hint);
@@ -702,7 +701,7 @@ impl App {
                 Entry::Settings => (t("Settings"), Action::Settings, "\u{2699}"),
                 Entry::Recent(n) => {
                     let p = &self.profiles[*n];
-                    let (badge, tint) = crate::picker::badge(&crate::profile::effective(p, &self.config));
+                    let (badge, tint) = self.profile_badge(*n);
                     g.dl.round_rect(mark, Color::rgb(tint), 5.0 * s);
                     let px = if badge.chars().count() > 2 { 8.5 } else { 10.0 };
                     centered(g, mark, &badge, FontStyle::new(FontFamily::Ui, (px * s).round(), true), Color::rgb(0xFFFFFF));
@@ -3092,13 +3091,13 @@ impl App {
         let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
         let small = FontStyle::new(FontFamily::Ui, (11.0 * s).round(), false);
         for (k, (i, r)) in geo.rows.iter().enumerate() {
-            let Some(Entry::Item { label, action, enabled }) = menu.entries.get(*i) else { continue };
+            let Some(Entry::Item { label, enabled, .. }) = menu.entries.get(*i) else { continue };
             let row = g.dl.instances.len();
             if let Some(fill) = hover_fill(&self.hover_state.menu, *i, now, theme.accent.alpha(0x38)) {
                 g.dl.round_rect(*r, fill, (4.0 * s).round());
             }
             let ink = if *enabled { theme.text } else { theme.text_dim.alpha(0x80) };
-            let hint = if menu.profile.is_some() || (!enabled && matches!(label, std::borrow::Cow::Owned(_))) { String::new() } else { self.keymap.bindings_of(action).next().map(crate::keymap::format_binding).unwrap_or_default() };
+            let hint = menu.shortcut_action(*i).and_then(|action| self.keymap.bindings_of(action).next()).map(crate::keymap::format_binding).unwrap_or_default();
             let hint_w = if hint.is_empty() { 0.0 } else { g.measure(&hint, small) };
             let pad = (12.0 * s).round();
             let y = baseline(g, *r, ui);
@@ -3854,6 +3853,7 @@ impl App {
         g.dl.outline(geo.frame, theme.overlay_border, radius, line);
         let text_y = baseline(g, geo.title, title);
         g.text(geo.title.x, text_y, t("Edit color scheme"), title, theme.text, geo.title.w);
+        let preview = editor.preview();
         g.dl.set_clip(Some(geo.body));
         for (i, rect) in geo.fields.into_iter().enumerate() {
             if rect.bottom() <= geo.body.y || rect.y >= geo.body.bottom() {
@@ -3867,7 +3867,16 @@ impl App {
             g.dl.round_rect(input, theme.surface, 4.0 * s);
             g.dl.outline(input, if focused { theme.accent } else { theme.overlay_border }, 4.0 * s, line);
             let swatch = Rect::new(input.right() - 25.0 * s, input.y + 5.0 * s, 20.0 * s, input.h - 10.0 * s).snap();
-            if let Some(c) = (i > 0).then(|| editor.color(i)).flatten() {
+            let automatic = editor.automatic(i);
+            let sample = if automatic {
+                Some(match i {
+                    3 => preview.cursor,
+                    4 => preview.cursor_text.unwrap_or(preview.background),
+                    5 => preview.selection,
+                    _ => preview.selection_text.unwrap_or(preview.foreground),
+                })
+            } else if i > 0 { editor.color(i) } else { None };
+            if let Some(c) = sample {
                 g.dl.round_rect(swatch, color(c), 3.0 * s);
                 g.dl.outline(swatch, theme.overlay_border, 3.0 * s, line);
             }
@@ -3876,6 +3885,10 @@ impl App {
             let width = (if i == 0 { input.right() - 6.0 * s } else { swatch.x - 4.0 * s }) - x;
             let y = baseline(g, input, style);
             let value = &editor.fields[i];
+            if automatic {
+                let label_y = baseline(g, input, small);
+                g.text(x, label_y, t("Automatic"), small, theme.text_dim, width.max(0.0));
+            }
             if focused && editor.replace {
                 let w = g.measure(value, style).min(width).max(0.0);
                 g.dl.rect(Rect::new(x, input.y + 3.0 * s, w, input.h - 6.0 * s), theme.selection);
@@ -3892,7 +3905,7 @@ impl App {
             let thumb = Rect::new(geo.body.right() + 6.0 * s, y, 3.0 * s, h).snap();
             g.dl.round_rect(thumb, theme.overlay_border, 2.0 * s);
         }
-        self.draw_palette_sample(g, geo.preview, editor.preview(), mono);
+        self.draw_palette_sample(g, geo.preview, preview, mono);
         let y = baseline(g, geo.message, small);
         let message = editor.error.map_or_else(|| t("Tab next field  ·  Ctrl+Enter save").to_owned(), |issue| issue.message());
         g.text(geo.message.x, y, &message, small, if editor.error.is_some() { theme.accent } else { theme.text_dim }, geo.message.w);
@@ -4108,7 +4121,9 @@ impl App {
         self.draw_page_tabs(g, controls, crate::control_motion::Tabs::Schemes, &bar.tabs, (usize::from(page.scheme_tab == SchemeTab::Light), SchemeTab::ALL.map(SchemeTab::label)), ui);
         let mut current = bar.current;
         let caption = if let Some(name) = pending {
-            tf("Delete the color scheme {name}?", &[("name", name)])
+            let count = crate::settings_colors::removed_rules(&self.config, name);
+            if count == 0 { tf("Delete the color scheme {name}?", &[("name", name)]) }
+            else { tf("Delete {count} tab rules and scheme {name}?", &[("count", &count.to_string()), ("name", name)]) }
         } else {
             let right = if scheme.is_some_and(|row| row.custom) { bar.cancel.x } else if scheme.is_some() { bar.delete.x } else { bar.delete.right() };
             current.w = (right - current.x).max(0.0);
@@ -4160,7 +4175,7 @@ impl App {
             let y = baseline(g, inner, ui);
             let text = page.edit_text();
             if text.is_empty() { g.text(inner.x, y, t("Config name"), ui, self.theme.text_dim, inner.w); }
-            let width = self.field_text(g, page.shown.get(page.selected).copied().map(Field::Setting), inner, &text, y, ui);
+            let width = self.field_text(g, page.shown.get(page.selected).copied().map(Field::Setting), inner, text, y, ui);
             g.dl.rect(Rect::new(inner.x + width, field.y + 7.0 * s, line, field.h - 14.0 * s), self.theme.accent);
         }
         for (index, (&button, rect)) in buttons.iter().zip(rects).enumerate() {
@@ -4651,7 +4666,9 @@ impl App {
                                 let arrow = if enabled { theme.text_dim } else { ink };
                                 g.dl.chevron((c.right() - 14.0 * s, c.y + c.h / 2.0), 9.0 * s, if open { 270.0 } else { 90.0 }, 1.4 * s, arrow);
                             }
-                            let text = if editing { page.edit_text() } else { self.setting_text_from(setting, &mut values) };
+                            let text = if editing { std::borrow::Cow::Borrowed(page.edit_text()) }
+                                else if matches!(control, Control::Table | Control::StringList) { std::borrow::Cow::Borrowed(values.list_text(setting)) }
+                                else { std::borrow::Cow::Owned(self.setting_text_from(setting, &mut values)) };
                             if matches!(control, Control::Color) {
                                 inner = color_field(g, inner, &text, theme, s);
                             }

@@ -72,6 +72,26 @@ fn picker_preferences_hide_shells_and_recents_but_keep_discovered_connections() 
 }
 
 #[test]
+fn badge_cache_follows_effective_profile_and_detected_changes() {
+    let mut profile = Profile::new("local:group", "Group", "shell", &["-EncodedCommand", "hidden"]);
+    profile.group = Some("Lab".into());
+    let mut a = app(vec![profile]);
+    let mut config = a.config.clone();
+    config.groups.push(crate::profile::ProfileGroup { name: "Lab".into(), icon: Some("G".into()), ..Default::default() });
+    a.set_config(config.clone());
+    let index = a.profiles.len() - 1;
+    assert_eq!(a.profile_badge(index), badge(&crate::profile::effective(&a.profiles[index], &config)));
+    assert_eq!(a.profile_badge(index).0, "G");
+    let rows = a.profile_rows();
+    assert_eq!(rows.iter().find(|r| r.id == "local:group").unwrap().detail, "shell -EncodedCommand …");
+    config.groups[0].icon = Some("Updated".into());
+    a.set_config(config);
+    assert_eq!(a.profile_badge(index).0, "Updated");
+    a.set_detected_profiles(Vec::new());
+    assert_eq!(a.profile_badge(0).0, "Updated");
+}
+
+#[test]
 fn nested_groups_supply_the_section_title_badge_and_tint() {
     let config = Config::parse("[[groups]]\nid='team'\nname='Team'\nicon='cmd'\n[[groups]]\nid='qa'\nname='QA'\nparent='team'\ncolor='#123456'\n[[profiles]]\nid='qa-shell'\ngroup='QA'\ncommand='shell'").unwrap();
     let a = App::new(config, profiles(), true, None, Arc::new(|| {}));

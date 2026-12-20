@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::i18n::{t, tf};
 use crate::input::{Key, Mods};
 use crate::overlay::{OverlayKind, Pick};
-use crate::profile::{effective, Profile};
+use crate::profile::Profile;
 use crate::settings::{ProfileRow, SettingsPage};
 use aster_gfx::render::Rect;
 
@@ -72,16 +72,21 @@ impl SettingsPage {
 impl App {
     pub(crate) fn profile_rows(&self) -> Vec<ProfileRow> {
         let default = self.default_profile_ref().map(|p| p.id.clone());
-        let mut rows: Vec<_> = self.profiles.iter().map(|p| {
-            let (badge, tint) = crate::picker::badge(&effective(p, &self.config));
+        let mut rows: Vec<_> = self.profiles.iter().enumerate().map(|(i, p)| {
+            let (badge, tint) = self.profile_badge(i);
             let detail = match (&p.ssh, &p.serial, &p.socket) {
                 _ if p.layout.is_some() => t("Layout").to_owned(),
                 (Some(dest), _, _) => format!("ssh {dest}"),
                 (_, Some(spec), _) => format!("serial {spec}"),
                 (_, _, Some(address)) => address.clone(),
-                _ => std::iter::once(p.command.clone()).chain(p.args.iter().enumerate().map(|(i, a)| {
-                    if i > 0 && p.args[i - 1].eq_ignore_ascii_case("-EncodedCommand") { "…".to_owned() } else { a.clone() }
-                })).collect::<Vec<_>>().join(" "),
+                _ => {
+                    let mut detail = p.command.clone();
+                    for (i, arg) in p.args.iter().enumerate() {
+                        detail.push(' ');
+                        detail.push_str(if i > 0 && p.args[i - 1].eq_ignore_ascii_case("-EncodedCommand") { "…" } else { arg });
+                    }
+                    detail
+                }
             };
             ProfileRow {
                 id: p.id.clone(), name: p.name.clone(), group: p.group.clone(), badge: badge.into_owned(), tint, detail,
@@ -94,22 +99,39 @@ impl App {
     }
 
     pub(crate) fn sync_profile_page(&mut self) {
+        self.sync_action_rows(true);
+    }
+
+    pub(crate) fn sync_dynamic_shortcuts(&mut self) {
+        self.sync_action_rows(false);
+    }
+
+    fn sync_action_rows(&mut self, refresh_profiles: bool) {
         if self.settings.is_none() && self.settings_stash.is_none() { return; }
-        let rows = self.profile_rows();
+        let rows = refresh_profiles.then(|| self.profile_rows());
         let profile_actions = self.dynamic_actions();
         let Some(page) = self.settings.as_mut().or(self.settings_stash.as_mut()) else { return };
         let item = page.current_item();
+        let shortcut = page.current_shortcut();
         let profile = item.and_then(|i| page.profile_at(i)).map(|r| r.id.clone());
         let kind = item.and_then(|i| page.tree_at(i)).map(|r| r.kind.clone());
         let (selected, scroll) = (page.selected, page.scroll);
-        page.profiles = rows;
+        if let Some(rows) = rows {
+            page.profiles = rows;
+            page.groups.clone_from(&self.config.groups);
+        }
+        if page.capture.as_ref().is_some_and(|capture| matches!(&capture.action,
+            crate::keymap::Action::ActivateKeyTable(name) if !self.config.key_tables.contains_key(name))) {
+            page.capture = None;
+        }
         page.profile_actions = profile_actions;
-        page.groups.clone_from(&self.config.groups);
         page.refilter();
         if page.editing.is_some() { return; }
         page.selected = selected.min(page.shown.len().saturating_sub(1));
         page.scroll = scroll;
-        if let Some(id) = profile { page.select_profile_id(&id); }
+        if let Some(action) = shortcut {
+            if let Some(at) = page.shown.iter().position(|&i| page.shortcut(i).as_ref() == Some(&action)) { page.selected = at; }
+        } else if let Some(id) = profile { page.select_profile_id(&id); }
         else if let Some(kind) = kind { page.select_tree(&kind); }
     }
 

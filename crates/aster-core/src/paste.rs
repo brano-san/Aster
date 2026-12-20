@@ -135,7 +135,12 @@ fn paste_warning(text_len: usize, lines: usize, bracketed: bool, warn_multiline:
 }
 
 pub fn one_line(text: &str) -> String {
-    paste_lines(text).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+    let mut result = String::with_capacity(text.len());
+    for line in paste_lines(text).map(str::trim).filter(|line| !line.is_empty()) {
+        if !result.is_empty() { result.push(' '); }
+        result.push_str(line);
+    }
+    result
 }
 
 fn paste_lines(mut rest: &str) -> impl Iterator<Item = &str> {

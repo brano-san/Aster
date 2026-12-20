@@ -24,13 +24,15 @@ enum Syntax {
     Registry,
 }
 
+pub(crate) fn windows_key(name: &str) -> String { name.to_uppercase() }
+
 impl Syntax {
     fn for_os(windows: bool) -> Self {
         if windows { Self::Windows } else { Self::Unix }
     }
 
     fn key(self, name: &str) -> String {
-        if self == Self::Unix { name.to_owned() } else { name.to_uppercase() }
+        if self == Self::Unix { name.to_owned() } else { windows_key(name) }
     }
 }
 

@@ -1,6 +1,39 @@
 use crate::profile::ProfileGroup;
 use std::collections::HashMap;
 
+pub(crate) struct Paths<'a> {
+    groups: &'a [ProfileGroup],
+    index: Index<'a>,
+    seen: Vec<bool>,
+    path: Vec<usize>,
+}
+
+impl<'a> Paths<'a> {
+    pub(crate) fn new(groups: &'a [ProfileGroup]) -> Self {
+        Self { groups, index: Index::new(groups), seen: vec![false; groups.len()], path: Vec::new() }
+    }
+
+    pub(crate) fn name(&mut self, name: &str) -> String {
+        let Some(mut at) = self.index.named(name) else { return name.to_owned() };
+        let mut size = 0;
+        while !self.seen[at] {
+            self.seen[at] = true;
+            self.path.push(at);
+            let group = &self.groups[at];
+            size += group.name.len();
+            let Some(parent) = self.index.parent(group) else { break };
+            at = parent;
+        }
+        let mut label = String::with_capacity(size + (self.path.len() - 1) * " › ".len());
+        while let Some(i) = self.path.pop() {
+            self.seen[i] = false;
+            label.push_str(&self.groups[i].name);
+            if !self.path.is_empty() { label.push_str(" › "); }
+        }
+        label
+    }
+}
+
 pub(crate) struct Index<'a> {
     ids: HashMap<&'a str, usize>,
     names: HashMap<&'a str, usize>,

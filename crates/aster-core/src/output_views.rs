@@ -1,8 +1,18 @@
-use crate::app::{App, Effect, Tab, TOAST};
+use crate::app::{App, Effect, Pane, Tab, TOAST};
 use crate::i18n::{t, tf};
 use crate::notices::Toast;
 use crate::panes::{Node, PaneId};
 use crate::profile::Profile;
+
+impl Tab {
+    fn attach_viewer(&mut self, panes: &std::collections::HashMap<PaneId, Pane>, at: PaneId, viewer: PaneId) -> bool {
+        if !self.root.split(at, crate::panes::Side::Right, viewer) { return false; }
+        self.include_output_tree(panes, &Node::Leaf(viewer));
+        self.focus = viewer;
+        self.zoomed = None;
+        true
+    }
+}
 
 fn viewer_text(text: &str) -> std::borrow::Cow<'_, str> {
     let text = text.trim_end_matches(['\r', '\n']);
@@ -150,16 +160,15 @@ impl App {
             let target = {
                 let rank = self.mru.ranks();
                 self.tabs.iter().enumerate().filter(|(i, tab)| *i != self.active && self.panes.contains_key(&tab.focus) && !self.multiplexers.routes.contains_key(&tab.focus))
-                    .min_by_key(|(_, tab)| rank(tab.key)).map(|(_, tab)| tab.key)
+                    .min_by_key(|(_, tab)| rank(tab.key)).map(|(i, _)| i)
             };
-            if let Some(key) = target {
+            if let Some(index) = target {
+                let tab = &mut self.tabs[index];
+                if !tab.attach_viewer(&self.panes, tab.focus, pane) { return; }
+                let key = tab.key;
                 let moved = self.tabs.remove(self.active);
                 self.mru.remove(moved.key);
-                self.active = self.tabs.iter().position(|tab| tab.key == key).unwrap();
-                let tab = &mut self.tabs[self.active];
-                tab.root.split(tab.focus, crate::panes::Side::Right, pane);
-                tab.zoomed = None;
-                tab.focus = pane;
+                self.active = index - usize::from(self.active < index);
                 self.mru.visit(key);
                 self.dirty = true;
                 return;
@@ -196,6 +205,7 @@ impl App {
             let normalized = viewer_text(text);
             let mut terminal = pane.terminal.lock();
             terminal.feed(normalized.as_bytes());
+            pane.activity_seq = terminal.output_seq();
         }
         id
     }
@@ -203,10 +213,7 @@ impl App {
     pub(crate) fn open_view(&mut self, title: String, text: &str, split: Option<PaneId>) -> PaneId {
         let id = self.new_viewer(title, text);
         if let Some(source) = split.filter(|id| !self.multiplexers.routes.contains_key(id)) {
-            if let Some(tab) = self.tabs.iter_mut().find(|t| t.root.contains(source)) {
-                tab.root.split(source, crate::panes::Side::Right, id);
-                tab.focus = id;
-                tab.zoomed = None;
+            if self.tabs.iter_mut().find(|t| t.root.contains(source)).is_some_and(|tab| tab.attach_viewer(&self.panes, source, id)) {
                 self.dirty = true;
                 return id;
             }

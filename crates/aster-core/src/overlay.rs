@@ -84,8 +84,18 @@ pub(crate) enum PickAction {
     ForgetSnapshot(crate::ui_target::Target<String>),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CommandSection {
+    Project,
+    Static,
+    Dynamic,
+    #[default]
+    Rest,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pick {
+    pub(crate) section: CommandSection,
     pub(crate) action: PickAction,
     pub label: String,
     pub(crate) source_label: String,
@@ -474,6 +484,23 @@ impl Overlay {
 
     pub(crate) fn refresh_filter(&mut self) {
         self.refilter();
+    }
+
+    pub(crate) fn replace_commands(&mut self, section: CommandSection, rows: Vec<Pick>) -> bool {
+        let start = self.items.partition_point(|p| p.section < section);
+        let end = self.items.partition_point(|p| p.section <= section);
+        if self.items[start..end] == rows { return false; }
+        let selected = self.shown.get(self.selected).and_then(|&(index, _)| {
+            if index < start { return Some(index); }
+            if index >= end { return Some(index - (end - start) + rows.len()); }
+            let old = &self.items[index];
+            rows.iter().position(|p| p.action == old.action && p.value == old.value).map(|i| start + i)
+        });
+        self.items.splice(start..end, rows);
+        self.base = self.items.len();
+        self.refilter();
+        if let Some(at) = self.shown.iter().position(|&(i, _)| Some(i) == selected) { self.select(at); }
+        true
     }
 
     pub(crate) fn replace_results(&mut self, items: Vec<Pick>) {

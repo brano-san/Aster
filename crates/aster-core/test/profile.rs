@@ -87,6 +87,23 @@ fn profiles_without_a_stream_table_stay_plain() {
 }
 
 #[test]
+fn batch_group_paths_match_single_lookup_and_visit_each_ancestor_once() {
+    use crate::group_index::{Paths, RESOLUTIONS};
+    let mut config = Config { groups: (0..64).map(|i| ProfileGroup {
+        id: format!("id{i}"), name: format!("name{i}"), parent: (i > 0).then(|| format!("id{}", i - 1)), ..Default::default()
+    }).collect(), ..Config::default() };
+    let mut paths = Paths::new(&config.groups);
+    RESOLUTIONS.set(0);
+    for group in &config.groups { assert_eq!(paths.name(&group.name), group_path(&group.name, &config)); }
+    assert_eq!(RESOLUTIONS.get(), 64 * 63 / 2);
+    config.groups[0].parent = Some("name2".into());
+    config.groups[3].name = "id1".into();
+    config.groups[4].name = "name2".into();
+    let mut paths = Paths::new(&config.groups);
+    for key in ["name2", "id1", "unknown", "name2"] { assert_eq!(paths.name(key), group_path(key, &config)); }
+}
+
+#[test]
 fn group_paths_follow_parents_and_tolerate_unknown_or_cyclic_links() {
     let mut config = Config::parse(r#"
 [[groups]]

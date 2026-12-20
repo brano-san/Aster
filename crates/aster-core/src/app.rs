@@ -127,6 +127,7 @@ pub enum Effect {
     ForegroundChild { request: u64, pid: u32 },
     LoadDebug { source: crate::debug_output::Source, size: Size, options: Options },
     SaveConfig(String),
+    SaveSchemeChange { text: String, old: String, new: Option<String> },
     ConfigSync(crate::sync::Operation),
     SetSyncToken { url: String, token: String },
     SaveRawConfig { text: String, expected: Option<String> },
@@ -531,6 +532,7 @@ pub struct App {
     pub(crate) broadcast: Option<Broadcast>,
     pub(crate) blocked_input_at: Option<Instant>,
     pub(crate) recent: Vec<String>,
+    pub(crate) profile_badges: crate::picker::BadgeCache,
     pub(crate) start_selected: usize,
     frame_override: Option<crate::config::WindowFrame>,
     pub(crate) tab_bar_override: Option<bool>,
@@ -754,6 +756,7 @@ impl App {
             broadcast: None,
             blocked_input_at: None,
             recent: Vec::new(),
+            profile_badges: Default::default(),
             start_selected: 0,
             frame_override: None,
             tab_bar_override: None,
@@ -1027,6 +1030,7 @@ impl App {
     }
 
     pub(crate) fn refresh_extension_contributions(&mut self) {
+        self.profile_badges.get_mut().clear();
         self.profiles.clone_from(&self.detected);
         self.profiles.extend(self.config.profiles.iter().cloned());
         self.profiles.extend(self.extension_profiles());
@@ -1176,6 +1180,7 @@ impl App {
         }
         let font_plan = config.font_plan();
         if *self.font_plan != font_plan { self.font_plan = std::sync::Arc::new(font_plan); }
+        let tables_changed = !self.config.key_tables.keys().eq(config.key_tables.keys());
         if self.config.key_tables != config.key_tables { self.key_table = None; }
         if self.config.terminal.command_history != config.terminal.command_history {
             for p in self.panes.values() { p.terminal.lock().record_completed_commands(config.terminal.command_history && !p.profile.private && !p.profile.viewer); }
@@ -1217,6 +1222,7 @@ impl App {
         }
         if extension_index_changed { self.extension_index_changed(); }
         if profiles_changed {
+            self.profile_badges.get_mut().clear();
             self.profiles.clone_from(&self.detected);
             self.profiles.extend(self.config.profiles.iter().cloned());
             self.profiles.extend(self.extension_profiles());
@@ -1234,6 +1240,9 @@ impl App {
         if profiles_changed || visibility_changed {
             self.sync_profile_page();
             self.refresh_profile_choices();
+        } else if tables_changed {
+            self.sync_dynamic_shortcuts();
+            self.refresh_dynamic_commands();
         }
         if sidebar_changed { self.sync_profile_sidebar(); }
         if snippets_changed { self.refresh_snippets(true); }
@@ -1857,12 +1866,23 @@ impl App {
     }
 
     pub(crate) fn broadcast_targets(&self) -> Vec<PaneId> {
-        let tabs: Vec<&Tab> = match self.broadcast {
+        let tabs = match self.broadcast {
             None => return Vec::new(),
-            Some(Broadcast::Tab) => self.tabs.get(self.active).into_iter().collect(),
-            Some(Broadcast::AllTabs) => self.tabs.iter().collect(),
+            Some(Broadcast::Tab) => self.tabs.get(self.active).map_or(&[][..], std::slice::from_ref),
+            Some(Broadcast::AllTabs) => self.tabs.as_slice(),
         };
-        tabs.iter().flat_map(|t| t.root.panes()).filter(|p| self.panes.get(p).is_some_and(|p| p.exited.is_none())).collect()
+        let mut targets = Vec::new();
+        for tab in tabs { tab.root.collect(&mut targets); }
+        targets.retain(|pane| self.broadcast_live(*pane));
+        targets
+    }
+
+    fn broadcast_live(&self, pane: PaneId) -> bool {
+        self.panes.get(&pane).is_some_and(|p| p.exited.is_none())
+    }
+
+    pub(crate) fn broadcast_hint(&self, pane: PaneId) -> bool {
+        self.broadcast.is_some() && self.floating.is_none_or(|f| f.pane != pane) && self.broadcast_live(pane)
     }
 
     fn toggle_broadcast(&mut self, scope: Broadcast) {
@@ -3202,13 +3222,10 @@ impl App {
         let mut tabs = terminals.into_iter();
         let Some(first) = tabs.next() else { return };
         let mut combined = first;
-        let mut count = 1.0;
-        for tab in tabs {
+        for tab in tabs.as_slice() {
             combined.include_output_tree(&self.panes, &tab.root);
-            let root = std::mem::replace(&mut combined.root, Node::Leaf(0));
-            combined.root = Node::Split { expanded: None, axis: Axis::Horizontal, ratio: count / (count + 1.0), a: Box::new(root), b: Box::new(tab.root) };
-            count += 1.0;
         }
+        combined.root = Node::combine_tabs(combined.root, tabs.map(|tab| tab.root));
         combined.focus = focus;
         combined.zoomed = None;
         self.tabs = std::iter::once(combined).chain(settings).collect();
@@ -4236,7 +4253,8 @@ impl App {
             if button == MouseButton::Left { self.focus_pane(pane); }
             return;
         }
-        if self.broadcast.is_some() && self.broadcast_targets().contains(&pane) && y >= rect.bottom() - view::hint_height(self.ui()) {
+        if self.broadcast.is_some() && y >= rect.bottom() - view::hint_height(self.ui())
+            && self.broadcast_live(pane) && self.tabs.get(self.active).is_some_and(|tab| tab.root.contains(pane)) {
             self.broadcast = None;
             self.dirty = true;
             return;

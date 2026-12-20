@@ -233,6 +233,34 @@ fn notifications_hide_private_context_and_redact_public_content() {
 }
 
 #[test]
+fn next_output_watch_ignores_new_and_moved_viewers_but_counts_pending_bytes() {
+    for moved in [false, true] {
+        for pending in [false, true] {
+            let mut app = output_watch_app();
+            let source = app.focused_pane().unwrap();
+            app.run(Action::NotifyOutput);
+            if moved { app.open_viewer_tab("Saved".into(), "earlier"); }
+            if pending { app.terminal(source).unwrap().lock().feed(b"x"); }
+            app.open_output_in_split();
+            assert_eq!(app.tabs.len(), 1);
+            let viewer = app.focused_pane().unwrap();
+            assert_ne!(source, viewer);
+            assert_eq!(app.panes[&viewer].activity_seq, app.terminal(viewer).unwrap().lock().output_seq());
+            app.open_default_tab();
+            app.on_timer();
+            assert_eq!(app.tabs[0].output_watch.is_none(), pending);
+            if !pending {
+                assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::Notify(_))));
+                app.terminal(source).unwrap().lock().feed(b"new");
+                app.on_timer();
+            }
+            assert!(app.tabs[0].output_watch.is_none());
+            assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::Notify(_))).count(), 1);
+        }
+    }
+}
+
+#[test]
 fn next_output_watch_survives_move_and_undo_without_false_notifications() {
     for undo in [false, true] {
         let mut app = output_watch_app();

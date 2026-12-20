@@ -29,6 +29,39 @@ menu = "tab"
 }
 
 #[test]
+fn open_palette_tracks_group_and_extension_changes() {
+    let mut app = app();
+    let mut config = app.config.clone();
+    config.groups.push(crate::profile::ProfileGroup { id: "g".into(), name: "Old".into(), ..Default::default() });
+    app.set_config(config.clone());
+    app.run(KeyAction::CommandSelector);
+    let overlay = app.overlay.as_mut().unwrap();
+    let at = overlay.shown.iter().position(|&(i, _)| overlay.items[i].value == "open-group.g").unwrap();
+    overlay.select(at);
+    config.groups[0].name = "New group".into();
+    app.set_config(config.clone());
+    let overlay = app.overlay.as_ref().unwrap();
+    assert_eq!(overlay.selected_value().as_deref(), Some("open-group.g"));
+    for id in ["open-group.g", "group-selector.g"] {
+        assert!(overlay.items.iter().any(|p| p.value == id && p.label.contains("New group")));
+    }
+    config.key_tables.insert("nav".into(), Default::default());
+    config.palette.hidden_commands.push("group-selector.g".into());
+    app.set_config(config);
+    let overlay = app.overlay.as_mut().unwrap();
+    assert!(overlay.items.iter().any(|p| p.value == "activate-key-table:nav"));
+    assert!(overlay.items.iter().all(|p| p.value != "group-selector.g"));
+    overlay.set_query("Greet");
+    let snapshot = app.extensions.clone();
+    app.set_extensions(Arc::new(Snapshot::default()));
+    assert!(app.overlay.as_ref().unwrap().items.iter().all(|p| !p.value.starts_with("extension.")));
+    app.set_extensions(snapshot);
+    let overlay = app.overlay.as_ref().unwrap();
+    assert_eq!(overlay.query, "Greet");
+    assert_eq!(overlay.items.iter().filter(|p| p.label == "Hello: Greet").count(), 1);
+}
+
+#[test]
 fn palette_lists_one_command_and_sends_active_pane_context() {
     let mut app = app();
     let picks = app.command_picks();

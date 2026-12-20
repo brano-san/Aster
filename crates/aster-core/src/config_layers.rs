@@ -34,6 +34,7 @@ fn changes(before: &Table, after: &Table, path: &mut Vec<String>, out: &mut Vec<
         if old == new { continue; }
         path.push(key.clone());
         match (old, new) {
+            (Some(Value::Table(_)), None) if path.len() == 2 && path[0] == "snippets" => out.push((path.clone(), None)),
             (Some(Value::Table(a)), Some(Value::Table(b))) => changes(a, b, path, out),
             (None, Some(Value::Table(b))) if !b.is_empty() => changes(&Table::new(), b, path, out),
             (Some(Value::Table(a)), None) => changes(a, &Table::new(), path, out),
@@ -70,6 +71,31 @@ pub fn apply(table: &mut Table, system: &str) -> Result<Table, String> {
     active.remove("version");
     merge_tables(table, &active);
     Ok(active)
+}
+
+fn has_snippet(table: &Table, name: &str) -> bool {
+    table.get("snippets").and_then(|v| v.get(name)).is_some()
+}
+
+impl Config {
+    pub(crate) fn prepare_snippet_removal(&mut self, name: &str, rename: Option<&str>) -> bool {
+        if self.included.iter().any(|file| has_snippet(&file.table, name)
+            || file.table.get(SYSTEM).and_then(Value::as_table).is_some_and(|layer| has_snippet(layer, name))) {
+            return false;
+        }
+        let Some(layers) = self.layers.as_mut() else { return true };
+        if !has_snippet(&layers.active, name) { return true; }
+        if has_snippet(&layers.main, name) { return false; }
+        if let Some(new) = rename {
+            let layers = std::sync::Arc::make_mut(layers);
+            let Some(main) = layers.main.get_mut(SYSTEM).and_then(Value::as_table_mut) else { return false };
+            for table in [main, &mut layers.active, &mut layers.initial] {
+                let Some(entries) = table.get_mut("snippets").and_then(Value::as_table_mut) else { continue };
+                if let Some(entry) = entries.remove(name) { entries.insert(new.into(), entry); }
+            }
+        }
+        true
+    }
 }
 
 impl Layers {

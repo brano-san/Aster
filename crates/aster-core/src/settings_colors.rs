@@ -69,6 +69,10 @@ fn replace_profile_scheme(value: &mut Option<String>, old: &str, new: Option<&st
     }
 }
 
+pub(crate) fn removed_rules(config: &Config, name: &str) -> usize {
+    config.tab_rules.iter().filter(|rule| rule.color.is_none() && rule.scheme.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(name))).count()
+}
+
 fn replace_config_scheme(config: &mut Config, old: &str, new: Option<&str>) {
     let defaults = Appearance::default();
     for tab in SchemeTab::ALL {
@@ -79,6 +83,11 @@ fn replace_config_scheme(config: &mut Config, old: &str, new: Option<&str>) {
     for profile in &mut config.profiles {
         replace_profile_scheme(&mut profile.scheme, old, new);
     }
+    config.tab_rules.retain_mut(|rule| {
+        if !rule.scheme.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(old)) { return true; }
+        rule.scheme = new.map(str::to_owned);
+        rule.scheme.is_some() || rule.color.is_some()
+    });
     for defaults in config.profile_defaults.values_mut().chain(config.groups.iter_mut().flat_map(|group| group.defaults.values_mut())) {
         replace_profile_scheme(&mut defaults.scheme, old, new);
     }
@@ -203,11 +212,20 @@ impl App {
         if count == config.color_schemes.len() {
             return;
         }
-        replace_config_scheme(&mut config, &name, None);
+        self.save_scheme_change(config, name, None);
+    }
+
+    pub fn replace_pane_scheme(&mut self, old: &str, new: Option<&str>) {
         for pane in self.panes.values_mut() {
-            replace_profile_scheme(&mut pane.profile.scheme, &name, None);
+            replace_profile_scheme(&mut pane.profile.scheme, old, new);
+            replace_profile_scheme(&mut pane.source_profile.scheme, old, new);
         }
+    }
+
+    pub(crate) fn save_scheme_change(&mut self, mut config: Config, old: String, new: Option<String>) {
+        replace_config_scheme(&mut config, &old, new.as_deref());
+        self.replace_pane_scheme(&old, new.as_deref());
         self.set_config(config);
-        self.push_save_config();
+        self.push(crate::app::Effect::SaveSchemeChange { text: self.config.to_text(), old, new });
     }
 }

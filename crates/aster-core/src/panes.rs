@@ -55,6 +55,20 @@ pub struct Layout {
 thread_local! { pub(crate) static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 impl Node {
+    pub(crate) fn combine_tabs(first: Node, rest: impl ExactSizeIterator<Item = Node>) -> Node {
+        fn join(roots: &mut impl Iterator<Item = Node>, count: usize, balanced: bool) -> Node {
+            if count == 1 { return roots.next().unwrap(); }
+            let left = if balanced { count / 2 } else { count - 1 };
+            Node::Split {
+                axis: Axis::Horizontal, expanded: None, ratio: left as f32 / count as f32,
+                a: Box::new(join(roots, left, balanced)),
+                b: Box::new(join(roots, count - left, balanced)),
+            }
+        }
+        let count = rest.len() + 1;
+        join(&mut std::iter::once(first).chain(rest), count, count > 20)
+    }
+
     pub fn panes(&self) -> Vec<PaneId> {
         let mut out = Vec::new();
         self.collect(&mut out);
@@ -72,7 +86,7 @@ impl Node {
         self.find_pane(&mut |id| f(id).then_some(())).is_some()
     }
 
-    fn collect(&self, out: &mut Vec<PaneId>) {
+    pub(crate) fn collect(&self, out: &mut Vec<PaneId>) {
         match self {
             Node::Leaf(id) => out.push(*id),
             Node::Split { a, b, .. } => {
