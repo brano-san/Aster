@@ -490,3 +490,66 @@ fn failed_delete_and_overwrite_put_the_snapshot_back() {
     assert_eq!(store.read("Shared").unwrap(), Some(original.clone()));
     assert_eq!(Store::git(&home, remote.to_str().unwrap()).unwrap().read("Shared").unwrap(), Some(original));
 }
+
+fn leave_lock(path: &Path, age: Duration) {
+    fs::write(path, "").unwrap();
+    fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - age).unwrap();
+}
+
+fn previous_checkouts(home: &Path) -> Vec<PathBuf> {
+    fs::read_dir(home).unwrap().map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("sync-repo.previous.")).collect()
+}
+
+#[test]
+fn abandoned_git_lock_does_not_disable_sync_or_lose_changes() {
+    for name in ["index.lock", "HEAD.lock", "refs/heads/main.lock"] {
+        let Some((dir, remote, home)) = git_fixture() else { return };
+        let repository = remote.to_str().unwrap();
+        let store = Store::git(&home, repository).unwrap();
+        set_identity(&store, "Aster Test");
+        let snapshot = |machine: &str, at| sync::extract_at("", &[], machine, at).unwrap();
+        for name in ["Shared", "Gone", "Same"] { store.write(name, &snapshot("home", 1), true, "home").unwrap(); }
+        git_ok(&remote, "config", ["config", "receive.maxInputSize", "1"]).unwrap();
+        assert!(matches!(store.write("Unsent", &snapshot("home", 2), true, "home"), Err(Issue::Git("push"))));
+        git_ok(&remote, "config", ["config", "--unset", "receive.maxInputSize"]).unwrap();
+        fs::write(store.root.join("Shared.toml"), snapshot("home", 3)).unwrap();
+        fs::write(store.root.join("Broken.toml"), "partial [").unwrap();
+        fs::remove_file(store.root.join("Gone.toml")).unwrap();
+        other_machine(&dir, repository).write("Shared", &snapshot("other", 4), false, "other").unwrap();
+        let lock = home.join("sync-repo/.git").join(name);
+        leave_lock(&lock, OPERATION_LIMIT + Duration::from_secs(1));
+        let store = Store::git(&home, repository).unwrap();
+        assert_eq!(store.read("Shared").unwrap(), Some(snapshot("other", 4)));
+        assert_eq!(store.read("Unsent").unwrap(), Some(snapshot("home", 2)));
+        assert_eq!(store.read("Same").unwrap(), Some(snapshot("home", 1)));
+        assert_eq!((store.read("Gone").unwrap(), store.read("Broken").unwrap()), (None, None));
+        assert_eq!(store.read(&store.recovered[0]).unwrap(), Some(snapshot("home", 3)));
+        let previous = previous_checkouts(&home);
+        assert_eq!(previous.len(), 1);
+        assert!(previous[0].join(".git").join(name).exists());
+        store.write("Shared", &snapshot("home", 5), false, "home").unwrap();
+        assert_eq!(other_machine(&dir, repository).read("Shared").unwrap(), Some(snapshot("home", 5)));
+    }
+}
+
+#[test]
+fn recent_git_lock_is_left_to_its_owner() {
+    let Some((_dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    let store = Store::git(&home, repository).unwrap();
+    set_identity(&store, "Aster Test");
+    let snapshot = |at| sync::extract_at("", &[], "home", at).unwrap();
+    store.write("Shared", &snapshot(1), true, "home").unwrap();
+    let lock = home.join("sync-repo/.git/index.lock");
+    for age in [Duration::ZERO, OPERATION_LIMIT - Duration::from_secs(60)] {
+        leave_lock(&lock, age);
+        let store = Store::git(&home, repository).unwrap();
+        assert!(matches!(store.write("Shared", &snapshot(2), false, "home"), Err(Issue::Git("add"))));
+        assert_eq!(store.read("Shared").unwrap(), Some(snapshot(1)));
+        assert!(lock.exists());
+        assert!(previous_checkouts(&home).is_empty());
+    }
+    fs::remove_file(lock).unwrap();
+    Store::git(&home, repository).unwrap().write("Shared", &snapshot(2), false, "home").unwrap();
+}

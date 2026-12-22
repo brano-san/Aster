@@ -192,3 +192,17 @@ fn an_unreadable_list_is_an_error_and_not_an_unknown_host() {
     std::fs::write(&path, b"\xff\xfeb\0o\0x\0").unwrap();
     assert!(check("box", 22, &key(HOST_PUB), &path).is_err());
 }
+
+#[test]
+fn an_abandoned_temporary_file_does_not_block_saving() {
+    let path = known_hosts("");
+    let abandoned = path.with_file_name("known_hosts.aster-write");
+    std::fs::write(&abandoned, "partial").unwrap();
+    for number in 0..64 {
+        std::fs::write(path.with_file_name(format!("known_hosts.aster-write-{}-{number}", std::process::id())), "partial").unwrap();
+    }
+    learn("box", 22, &key(HOST_PUB), &path).unwrap();
+    assert_eq!(check("box", 22, &key(HOST_PUB), &path).unwrap(), Known::Trusted);
+    assert_eq!(std::fs::read_to_string(abandoned).unwrap(), "partial");
+    assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 66);
+}

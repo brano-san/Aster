@@ -1,4 +1,5 @@
 use aster_core::sync::{self, Backend, Direction, Entry, Issue, Operation, Preferences, Report};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -9,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STORE_DIR: &str = "aster-sync";
+const OPERATION_LIMIT: Duration = Duration::from_secs(300);
+const WORKING_TREE: &str = "";
 
 #[derive(Clone)]
 pub struct Worker(crossbeam_channel::Sender<Request>);
@@ -46,7 +49,7 @@ impl Worker {
                 }
                 match rx.recv_deadline(next_tick) {
                     Ok(Request(preferences, operation, cancelled)) => {
-                        let result = crate::command_output::within(Duration::from_secs(300), move || cancelled.load(Ordering::Acquire), || {
+                        let result = crate::command_output::within(OPERATION_LIMIT, move || cancelled.load(Ordering::Acquire), || {
                             crate::command_output::check().map_err(|_| Issue::Changed)?;
                             let path = path.as_deref().ok_or(Issue::Unavailable)?;
                             if preferences.backend == Backend::Https {
@@ -343,19 +346,86 @@ fn finish_changes(root: &Path) -> Result<(), Issue> {
     record(root, &snapshots, &format!("{}: unfinished changes", machine_name()))
 }
 
-fn recover_checkout(dir: &Path, root: &Path, repository: &str, local: &str, upstream: &str) -> Result<Vec<String>, Issue> {
+fn has_abandoned_lock(metadata: &Path) -> Result<bool, Issue> {
+    let mut folders = vec![metadata.to_owned(), metadata.join("refs")];
+    let mut abandoned = false;
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if folder != metadata { folders.push(entry.path()); }
+                continue;
+            }
+            if entry.path().extension().is_none_or(|extension| extension != "lock") { continue; }
+            let age = entry.metadata().and_then(|file| file.modified()).ok().and_then(|time| time.elapsed().ok());
+            if age.is_none_or(|age| age < OPERATION_LIMIT) { return Ok(false); }
+            abandoned = true;
+        }
+    }
+    Ok(abandoned)
+}
+
+fn common_ancestor(root: &Path, local: &str, upstream: &str) -> Result<Option<String>, Issue> {
     let common = git(root, "merge-base", ["merge-base", local, upstream])?;
-    let ancestor = match common.status.code() {
-        Some(0) => Some(std::str::from_utf8(&common.stdout).map_err(|_| Issue::Git("merge-base"))?.trim()),
-        Some(1) if common.stdout.is_empty() && common.stderr.is_empty() => None,
-        _ => return Err(Issue::Git("merge-base")),
-    };
+    match common.status.code() {
+        Some(0) => Ok(Some(std::str::from_utf8(&common.stdout).map_err(|_| Issue::Git("merge-base"))?.trim().into())),
+        Some(1) if common.stdout.is_empty() && common.stderr.is_empty() => Ok(None),
+        _ => Err(Issue::Git("merge-base")),
+    }
+}
+
+fn show(root: &Path, revision: &str, file: &str) -> Result<String, Issue> {
+    let output = git_ok(root, "show", ["show", &format!("{revision}:{file}")])?;
+    String::from_utf8(output.stdout).map_err(|_| Issue::Git("show"))
+}
+
+fn recover_checkout(dir: &Path, root: &Path, repository: &str, local: &str, upstream: &str) -> Result<Vec<String>, Issue> {
+    let ancestor = common_ancestor(root, local, upstream)?;
+    let ancestor = ancestor.as_deref();
     if ancestor.is_some_and(|base| base == local || base == upstream || base.is_empty()) { return Err(Issue::Git("pull")); }
     let changes = if let Some(base) = ancestor {
         git_ok(root, "diff", ["diff", "--name-status", "--no-renames", "-z", base, local, "--", STORE_DIR])?
     } else {
         git_ok(root, "ls-tree", ["ls-tree", "-r", "--name-only", "-z", local, "--", STORE_DIR])?
     };
+    migrate_checkout(dir, root, repository, &changes.stdout, ancestor, local, |revision, file| show(root, revision, file))
+}
+
+fn replace_locked_checkout(dir: &Path, root: &Path, repository: &str) -> Result<Vec<String>, Issue> {
+    let ancestor = match (git_head(root, "HEAD")?, git_head(root, "@{upstream}")?) {
+        (Some(local), Some(upstream)) => common_ancestor(root, &local, &upstream)?,
+        _ => None,
+    };
+    let ancestor = ancestor.as_deref();
+    let store = Store { root: root.join(STORE_DIR), git: true, recovered: Vec::new() };
+    let mut current = BTreeMap::new();
+    for entry in store.list()? {
+        if let Some(text) = store.read(&entry.name)? { current.insert(format!("{STORE_DIR}/{}.toml", entry.name), text); }
+    }
+    let known = match ancestor {
+        Some(base) => git_ok(root, "ls-tree", ["ls-tree", "-r", "--name-only", "-z", base, "--", STORE_DIR])?.stdout,
+        None => Vec::new(),
+    };
+    let known: BTreeSet<_> = std::str::from_utf8(&known).map_err(|_| Issue::Git("ls-tree"))?.split_terminator('\0').collect();
+    let mut changes = String::new();
+    for file in &known {
+        if !current.contains_key(*file) { changes.push_str(&format!("D\0{file}\0")); }
+    }
+    for (file, text) in &current {
+        if sync::metadata(text).is_err() { continue; }
+        let status = if !known.contains(file.as_str()) { "A" }
+            else if ancestor.map(|base| show(root, base, file)).transpose()?.as_ref() != Some(text) { "M" }
+            else { continue };
+        if ancestor.is_some() { changes.push_str(&format!("{status}\0")); }
+        changes.push_str(&format!("{file}\0"));
+    }
+    migrate_checkout(dir, root, repository, changes.as_bytes(), ancestor, WORKING_TREE, |revision, file| {
+        if revision == WORKING_TREE { current.get(file).cloned().ok_or(Issue::StoreChanged) } else { show(root, revision, file) }
+    })
+}
+
+fn migrate_checkout(dir: &Path, root: &Path, repository: &str, changes: &[u8], ancestor: Option<&str>, local: &str,
+    read: impl FnMut(&str, &str) -> Result<String, Issue>) -> Result<Vec<String>, Issue> {
     let checkout = PendingCheckout::prepare(dir, repository)?;
     let pending = &checkout.path;
     for key in ["user.name", "user.email"] {
@@ -365,10 +435,7 @@ fn recover_checkout(dir: &Path, root: &Path, repository: &str, local: &str, upst
         }
     }
     let store = Store { root: pending.join(STORE_DIR), git: true, recovered: Vec::new() };
-    let conflicts = recovery::apply(&store, &pending.join(".git/aster-recovery"), &changes.stdout, ancestor, local, |revision, file| {
-        let output = git_ok(root, "show", ["show", &format!("{revision}:{file}")])?;
-        String::from_utf8(output.stdout).map_err(|_| Issue::Git("show"))
-    })?;
+    let conflicts = recovery::apply(&store, &pending.join(".git/aster-recovery"), changes, ancestor, local, read)?;
     checkout.publish(root, true)?;
     Ok(conflicts)
 }
@@ -429,6 +496,7 @@ impl Store {
     }
 
     fn refresh_checkout(dir: &Path, root: &Path, repository: &str) -> Result<Vec<String>, Issue> {
+        if has_abandoned_lock(&root.join(".git"))? { return replace_locked_checkout(dir, root, repository); }
         finish_changes(root)?;
         let local = git_head(root, "HEAD")?;
         let upstream = git_head(root, "@{upstream}")?;

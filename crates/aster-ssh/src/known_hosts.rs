@@ -4,6 +4,7 @@ use crate::host_name_hash;
 use std::path::Path;
 use std::fs;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Known {
@@ -91,16 +92,23 @@ fn append_entry(contents: &mut Vec<u8>, name: &str, key: &PublicKey) -> io::Resu
 fn publish(path: &Path, snapshot: &[u8], contents: &[u8]) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() { return Err(io::Error::other("invalid host key file")); }
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(".aster-write");
-    let temp = path.with_file_name(name);
     let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.write(true).create_new(true).open(&temp)?;
+    options.write(true).create_new(true);
+    let (temp, mut file) = loop {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        name.push(format!(".aster-write-{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+        let temp = path.with_file_name(name);
+        match options.open(&temp) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            file => break (temp, file?),
+        }
+    };
     let result = (|| {
         file.write_all(contents)?;
         file.set_permissions(meta.permissions())?;
