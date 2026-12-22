@@ -392,3 +392,69 @@ fn missing_ime_context_leaves_preedit_empty() {
     let text = preedit_from_utf16(&[0xd83d, 0xde42, 65], 2);
     assert_eq!(text.cursor, Some(4));
 }
+
+struct Probe {
+    windows: WindowId,
+    start: aster_core::config::StartState,
+    frames: Rc<Cell<usize>>,
+}
+
+type ProbeCheck = fn(&Node<Probe>);
+
+thread_local! {
+    static PROBE: Cell<Option<(ProbeCheck, std::thread::Result<()>)>> = const { Cell::new(None) };
+}
+
+unsafe extern "system" fn probe_callback(hwnd: HWND, _: u32, timer: usize, _: u32) {
+    let _ = KillTimer(Some(hwnd), timer);
+    let Some((check, _)) = PROBE.take() else { return };
+    let node = retain::<Node<Probe>>(hwnd).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&node)));
+    PROBE.set(Some((check, result)));
+    for node in node.shared().nodes().iter() { node.window.close(); }
+}
+
+impl WindowHandler<Win32> for Probe {
+    fn created(&mut self, window: &Win32Window, _: bool) -> aster_core::config::StartState {
+        if window.id < self.windows {
+            window.open_window(WindowOptions { title: String::new(), frame: WindowFrame::Custom, placement: None, dark: false, visible: false });
+        } else {
+            unsafe { SetTimer(Some(window.hwnd()), 77, 1, Some(probe_callback)); }
+        }
+        self.start
+    }
+    fn event(&mut self, _: &Win32Window, _: Event) {}
+    fn hit_test(&mut self, _: &Win32Window, _: f32, _: f32) -> HitArea { HitArea::Client }
+    fn woken(&mut self, _: &Win32Window) {}
+    fn redraw(&mut self, _: &Win32Window) { self.frames.set(self.frames.get() + 1); }
+    fn destroyed(&mut self, _: &Win32Window) {}
+}
+
+fn probe_windows(windows: WindowId, start: aster_core::config::StartState, check: ProbeCheck) {
+    PROBE.set(Some((check, Err(Box::new("probe did not run")))));
+    let options = WindowOptions { title: String::new(), frame: WindowFrame::Custom, placement: None, dark: false, visible: false };
+    Win32::new().unwrap().run(options, Probe { windows, start, frames: Rc::default() }).unwrap();
+    if let Err(panic) = PROBE.take().unwrap().1 { std::panic::resume_unwind(panic); }
+}
+
+#[test]
+fn full_screen_window_covers_the_monitor_after_scale_and_display_changes() {
+    probe_windows(1, aster_core::config::StartState::FullScreen, |node| unsafe {
+        let hwnd = node.window.hwnd();
+        let bounds = || {
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).unwrap();
+            rect
+        };
+        let full = bounds();
+        let small = RECT { left: full.left + 40, top: full.top + 40, right: full.left + 840, bottom: full.top + 640 };
+        let dpi = node.window.dpi.get() as usize;
+        SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM(dpi << 16 | dpi)), Some(LPARAM(&small as *const RECT as isize)));
+        assert_eq!(bounds(), full);
+        SetWindowPos(hwnd, None, small.left, small.top, 800, 600, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+        assert_eq!(bounds(), small);
+        SendMessageW(hwnd, WM_DISPLAYCHANGE, Some(WPARAM(32)), Some(LPARAM(0)));
+        assert_eq!(bounds(), full);
+        assert!(node.window.is_fullscreen());
+    });
+}

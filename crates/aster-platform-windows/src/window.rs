@@ -287,18 +287,29 @@ impl Win32Window {
             if wp.showCmd == SW_HIDE.0 as u32 { wp.showCmd = SW_SHOWNORMAL.0 as u32; }
             let style = GetWindowLongPtrW(h, GWL_STYLE);
             self.restore.set(Some((wp, style)));
-            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
-            let r = mi.rcMonitor;
             SetWindowLongPtrW(h, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize));
-            let _ = SetWindowPos(h, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
         }
+        cover_monitor(h, Some(HWND_TOP), SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+    }
+
+    fn keep_full(&self) {
+        if unsafe { IsIconic(self.hwnd()).as_bool() } { return; }
+        cover_monitor(self.hwnd(), None, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     fn post(&self, msg: u32, wp: usize) {
         unsafe {
             let _ = PostMessageW(Some(self.hwnd()), msg, WPARAM(wp), LPARAM(0));
         }
+    }
+}
+
+fn cover_monitor(hwnd: HWND, after: Option<HWND>, flags: SET_WINDOW_POS_FLAGS) {
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() { return; }
+        let r = mi.rcMonitor;
+        let _ = SetWindowPos(hwnd, after, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
     }
 }
 
@@ -1834,9 +1845,11 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             Some(LRESULT(0))
         }
         WM_DISPLAYCHANGE => {
-            if let Some(spec) = w.dock_spec.get() {
+            if w.full() {
+                w.keep_full();
+            } else if let Some(spec) = w.dock_spec.get() {
                 w.dock(Some(spec));
-            } else if !w.is_fullscreen() && crate::d3d::capture_path().is_none() {
+            } else if crate::d3d::capture_path().is_none() {
                 crate::monitors::recover_normal_window(w.hwnd());
             }
             None
@@ -1863,7 +1876,9 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             let dpi = ((wp.0 >> 16) & 0xFFFF) as u32;
             w.dpi.set(dpi);
             s.send(Event::ScaleChanged(dpi as f32 / 96.0));
-            if !w.positioning.get() && !IsZoomed(hwnd).as_bool() {
+            if w.full() {
+                w.keep_full();
+            } else if !w.positioning.get() && !IsZoomed(hwnd).as_bool() {
                 let r = within_monitor(*(lp.0 as *const RECT));
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             }
