@@ -1,4 +1,5 @@
 use super::*;
+use crate::prerequisite::prerequisite;
 use std::cell::Cell;
 
 struct Repository(PathBuf);
@@ -27,7 +28,8 @@ fn git_index_is_relative_to_the_pane_folder_within_the_worktree() {
     let cwd = repo.join("nested");
     fs::create_dir_all(&cwd).unwrap();
     let init = Command::new("git").current_dir(repo).args(["init", "--quiet"]).status();
-    if init.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) { return; }
+    let found = !init.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    if prerequisite(found.then_some(()), "git").is_none() { return; }
     assert!(init.unwrap().success());
     fs::write(cwd.join("cli.rs"), b"tracked").unwrap();
     fs::write(repo.join("outside"), b"outside").unwrap();

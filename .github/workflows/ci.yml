@@ -29,6 +29,8 @@ jobs:
       - name: Swatinem/rust-cache v2.9.3
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: cargo test --locked --workspace --exclude aster-platform-linux
+        env:
+          ASTER_REQUIRE_TEST_PREREQUISITES: "1"
       - run: cargo clippy --locked --workspace --exclude aster-platform-linux --all-targets -- -D warnings
 
   linux:
@@ -46,7 +48,7 @@ jobs:
           components: clippy
       - name: Swatinem/rust-cache v2.9.3
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri libxkbcommon-x11-0 fonts-dejavu-core
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri libfontconfig1 libxkbcommon0 libxkbcommon-x11-0 fonts-dejavu-core
       - name: taiki-e/install-action v2.91.6
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39
         with:
@@ -54,6 +56,7 @@ jobs:
       - run: cargo nextest run --locked --profile ci --workspace
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
+          ASTER_REQUIRE_TEST_PREREQUISITES: "1"
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   minimum-rust:

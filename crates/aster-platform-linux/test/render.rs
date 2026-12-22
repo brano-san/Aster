@@ -8,6 +8,13 @@ use aster_platform_linux::{GlDevice, GlRenderer, LinuxText};
 use aster_vt::fixture::{Chunking, Fixture};
 use std::sync::Arc;
 
+#[path = "../../aster-platform/test/prerequisite.rs"]
+mod prerequisite;
+
+fn headless() -> Option<GlDevice> {
+    prerequisite::prerequisite(GlDevice::headless().ok(), "an EGL device")
+}
+
 fn render(app: &mut App, gfx: &mut Gfx<LinuxText>, renderer: &mut GlRenderer) -> Vec<u8> {
     app.woken();
     app.frame(gfx, false);
@@ -22,10 +29,7 @@ fn render(app: &mut App, gfx: &mut Gfx<LinuxText>, renderer: &mut GlRenderer) ->
 
 #[test]
 fn a_frame_with_text_colors_and_box_lines_renders_offscreen() {
-    let Ok(device) = GlDevice::headless() else {
-        eprintln!("no EGL device, skipping");
-        return;
-    };
+    let Some(device) = headless() else { return };
     let (w, h) = (900, 420);
     let mut renderer = GlRenderer::offscreen(&device, (w, h), 2048).expect("offscreen renderer");
     let mut gfx = Gfx::new(LinuxText::new(), 2048);
@@ -44,10 +48,7 @@ fn a_frame_with_text_colors_and_box_lines_renders_offscreen() {
 
 #[test]
 fn replay_fixture_renders_the_same_pixels_across_read_boundaries() {
-    let Ok(device) = GlDevice::headless() else {
-        eprintln!("no EGL device, skipping");
-        return;
-    };
+    let Some(device) = headless() else { return };
     let (w, h) = (480, 260);
     let mut renderer = GlRenderer::offscreen(&device, (w, h), 2048).expect("offscreen renderer");
     let mut gfx = Gfx::new(LinuxText::new(), 2048);
@@ -80,7 +81,7 @@ fn replay_fixture_renders_the_same_pixels_across_read_boundaries() {
 
 #[test]
 fn two_targets_share_a_device_on_the_render_thread() {
-    let Ok(device) = GlDevice::headless() else { return };
+    let Some(device) = headless() else { return };
     let first = GlRenderer::offscreen(&device, (8, 8), 32).unwrap();
     let second = GlRenderer::offscreen(&device, (16, 8), 32).unwrap();
     drop(device);
@@ -91,7 +92,7 @@ fn two_targets_share_a_device_on_the_render_thread() {
 
 #[test]
 fn invalid_texture_sizes_keep_the_previous_target_usable() {
-    let Ok(device) = GlDevice::headless() else { return };
+    let Some(device) = headless() else { return };
     assert!(GlRenderer::offscreen(&device, (u32::MAX, 1), 32).is_err());
     assert!(GlRenderer::offscreen(&device, (8, 8), u32::MAX).is_err());
     let mut renderer = GlRenderer::offscreen(&device, (8, 8), 32).unwrap();

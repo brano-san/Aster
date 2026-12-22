@@ -1,4 +1,5 @@
 use super::*;
+use crate::prerequisite::prerequisite;
 
 #[test]
 fn failed_observer_setup_stops_dispatch_immediately() {
@@ -13,7 +14,7 @@ fn failed_observer_setup_stops_dispatch_immediately() {
 #[test]
 fn keyboard_context_owns_its_library_until_drop() {
     for _ in 0..2 {
-        let Some(lib) = load_library("libxkbcommon.so.0") else { return };
+        let Some(lib) = prerequisite(load_library("libxkbcommon.so.0"), "libxkbcommon.so.0") else { return };
         drop(Xkb::new(lib).unwrap());
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::prerequisite::prerequisite;
 
 unsafe extern "C" fn allocation_failed() -> *mut c_void {
     std::ptr::null_mut()
@@ -6,7 +7,7 @@ unsafe extern "C" fn allocation_failed() -> *mut c_void {
 
 #[test]
 fn missing_font_allocations_return_empty_results() {
-    let Some(mut fonts) = Fontconfig::load() else { return };
+    let Some(mut fonts) = prerequisite(Fontconfig::load(), "libfontconfig.so.1") else { return };
     fonts.api.object_set_create = allocation_failed;
     assert!(fonts.families(false).is_empty());
     fonts.api.pattern_create = allocation_failed;
@@ -31,7 +32,7 @@ unsafe extern "C" fn reject_property(_: Pointer, _: *const c_char, _: c_int) -> 
 
 #[test]
 fn incomplete_patterns_are_never_matched_or_listed() {
-    let Some(mut fonts) = Fontconfig::load() else { return };
+    let Some(mut fonts) = prerequisite(Fontconfig::load(), "libfontconfig.so.1") else { return };
     fonts.api.add_integer = reject_property;
     assert!(fonts.query("sans-serif", WEIGHT_REGULAR, 100, 0).is_none());
     assert!(fonts.families(true).is_empty());
@@ -39,7 +40,7 @@ fn incomplete_patterns_are_never_matched_or_listed() {
 
 #[test]
 fn copied_font_path_survives_pattern_drop_without_utf8_conversion() {
-    let Some(fonts) = Fontconfig::load() else { return };
+    let Some(fonts) = prerequisite(Fontconfig::load(), "libfontconfig.so.1") else { return };
     let path = b"/fonts/\xff.ttf\0";
     let file = {
         let pattern = fonts.pattern().unwrap();

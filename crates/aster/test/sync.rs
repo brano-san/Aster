@@ -1,4 +1,5 @@
 use super::*;
+use crate::prerequisite::prerequisite;
 use std::process::Command;
 
 pub(super) struct TempDir(pub(super) PathBuf);
@@ -75,7 +76,7 @@ fn git_round_trip_keeps_the_store_layout() {
     let dir = TempDir::new();
     let remote = dir.0.join("remote");
     fs::create_dir(&remote).unwrap();
-    let Ok(probe) = Command::new("git").arg("--version").output() else { return };
+    let Some(probe) = prerequisite(Command::new("git").arg("--version").output().ok(), "git") else { return };
     assert!(probe.status.success());
     let init = git(&remote, "init", ["init", "--bare", "--initial-branch=main"]).unwrap();
     assert!(init.status.success());
@@ -100,7 +101,7 @@ fn git_recovers_a_rejected_push_and_keeps_both_snapshots() {
     let first = dir.0.join("first");
     let second = dir.0.join("second");
     for path in [&remote, &first, &second] { fs::create_dir(path).unwrap(); }
-    if Command::new("git").arg("--version").output().is_err() { return; }
+    if prerequisite(Command::new("git").arg("--version").output().ok(), "git").is_none() { return; }
     git_ok(&remote, "init", ["init", "--bare", "--initial-branch=main"]).unwrap();
     let repository = remote.to_str().unwrap();
     let identity = |store: &Store| {

@@ -7,3 +7,7 @@ fail-fast = false
 [profile.ci]
 inherits = "default"
 retries = 2
+
+[[profile.default.overrides]]
+filter = 'package(aster-platform-linux) & (binary(render) | test(/^(fonts|keyboard_locks|wayland_locks)::/)) | package(aster) & test(/::git_(round_trip|recovers|index)/)'
+success-output = "final"

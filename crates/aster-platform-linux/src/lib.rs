@@ -379,5 +379,8 @@ fn store_succeeded(child: &mut std::process::Child, value: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../aster-platform/test/prerequisite.rs"]
+mod prerequisite;
+#[cfg(test)]
 #[path = "../test/lib.rs"]
 mod tests;

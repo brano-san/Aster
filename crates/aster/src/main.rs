@@ -76,6 +76,9 @@ mod url_scheme;
 mod window_requests;
 mod worker;
 #[cfg(test)]
+#[path = "../../aster-platform/test/prerequisite.rs"]
+mod prerequisite;
+#[cfg(test)]
 #[path = "../test/test_dir.rs"]
 mod test_dir;
 mod zmodem;
