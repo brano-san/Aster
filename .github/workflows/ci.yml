@@ -86,16 +86,9 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           if ("${{ github.ref_type }}" -eq "tag" -and "v$version" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} does not match the workspace version $version" }
-          $consoleVersion = '1.25.261109001'
-          $package = 'microsoft.windows.console.conpty'
-          $archive = Join-Path $env:RUNNER_TEMP "$package.$consoleVersion.zip"
-          $extracted = Join-Path $env:RUNNER_TEMP "$package.$consoleVersion"
           $console = Join-Path $env:RUNNER_TEMP 'console'
-          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$package/$consoleVersion/$package.$consoleVersion.nupkg" -OutFile $archive
-          Expand-Archive -LiteralPath $archive -DestinationPath $extracted
-          New-Item -ItemType Directory -Force $console, target/packages | Out-Null
-          Copy-Item -LiteralPath (Join-Path $extracted 'runtimes/win-x64/native/conpty.dll') -Destination $console
-          Copy-Item -LiteralPath (Join-Path $extracted 'build/native/runtimes/x64/OpenConsole.exe') -Destination $console
+          & .github/console-files.ps1 -Destination $console
+          New-Item -ItemType Directory -Force target/packages | Out-Null
           if ("${{ matrix.kind }}" -eq "setup") { $env:ASTER_SETUP_CONSOLE = $console }
           cargo build --profile dist -p aster
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
