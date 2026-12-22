@@ -2507,8 +2507,15 @@ impl App {
             }
             Control::Number { .. } | Control::Percent { .. } => {
                 let percent = matches!(setting.control, Control::Percent { .. });
-                if let Ok(v) = text.trim().trim_end_matches('%').replace(',', ".").parse::<f64>() {
-                    self.set_number(setting, if percent { v / 100.0 } else { v });
+                match text.trim().trim_end_matches('%').replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite()) {
+                    Some(v) => self.set_number(setting, if percent { v / 100.0 } else { v }),
+                    None if text.trim().is_empty() => {}
+                    None => {
+                        let (min, max, _) = setting.control.number().unwrap_or_default();
+                        let limit = |v: f64| if percent { format!("{:.0}%", v * 100.0) } else { number_text(v) };
+                        page.notice = Some(tf("Enter a number from {min} to {max}", &[("min", &limit(min)), ("max", &limit(max))]));
+                        page.editing = Some(InlineEdit::Setting { target, text });
+                    }
                 }
             }
             _ => {}

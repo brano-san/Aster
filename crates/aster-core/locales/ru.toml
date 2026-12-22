@@ -1519,6 +1519,7 @@
 "The group needs a name" = "Введите имя группы"
 "A group with this name already exists" = "Группа с таким именем уже существует"
 "Enter a shortcut such as Ctrl-` or leave the field empty" = "Введите сочетание, например Ctrl-`, или оставьте поле пустым"
+"Enter a number from {min} to {max}" = "Введите число от {min} до {max}"
 "Enter a color as #RRGGBB" = "Укажите цвет в формате #RRGGBB"
 "Choose an existing parent group" = "Выберите существующую родительскую группу"
 "This parent would create a group cycle" = "Выбор этой группы приведёт к циклу"

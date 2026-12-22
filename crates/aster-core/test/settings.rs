@@ -2746,3 +2746,21 @@ fn an_unreadable_global_hotkey_is_refused_where_it_is_typed() {
         assert!(a.settings.as_ref().unwrap().editing.is_none() && a.settings.as_ref().unwrap().notice.is_none());
     }
 }
+
+#[test]
+fn text_that_is_not_a_number_keeps_the_draft_and_names_the_range() {
+    let mut a = app();
+    let before = a.config().terminal.font_size;
+    for text in ["abc", "inf", "NaN"] {
+        edit_setting(&mut a, "terminal.font-size", text);
+        let page = a.settings.as_ref().unwrap();
+        assert_eq!(page.edit_text(), text);
+        assert!(page.notice.as_deref().unwrap().starts_with("Enter a number from "));
+        assert_eq!(a.config().terminal.font_size, before);
+    }
+    edit_setting(&mut a, "terminal.font-size", "");
+    assert!(a.settings.as_ref().unwrap().editing.is_none());
+    assert_eq!(a.config().terminal.font_size, before);
+    edit_setting(&mut a, "terminal.font-size", "17");
+    assert_eq!(a.config().terminal.font_size, 17.0);
+}
