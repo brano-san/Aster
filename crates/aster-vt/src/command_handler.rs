@@ -1,7 +1,7 @@
 use crate::command_marks::{CommandEvent, Marks};
 use crate::osc::CommandMark;
 use crate::{Line, Listener, TermMode, VtEvent};
-use alacritty_terminal::grid::{BidirectionalIterator, Dimensions, GridCell};
+use alacritty_terminal::grid::{BidirectionalIterator, Dimensions, GridCell, Scroll};
 use alacritty_terminal::index::{Column, Point};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::*;
@@ -23,6 +23,7 @@ pub(crate) struct HandlerWithMarks<'a> {
     pub(crate) graphics: &'a mut crate::graphics::Graphics,
     pub(crate) archive: &'a mut crate::archive::Archive,
     pub(crate) scrollback: usize,
+    pub(crate) view: usize,
     pub(crate) rewind: &'a mut crate::rewind::Ring,
     pub(crate) marks: &'a mut Marks,
     pub(crate) region: &'a mut Range<i32>,
@@ -87,7 +88,7 @@ impl HandlerWithMarks<'_> {
             && self.term.mode().contains(TermMode::LINE_WRAP)
             && (c.is_ascii() || c.width().is_some_and(|width| if cursor.input_needs_wrap { width > 0 } else { width == 2 }));
         if let Some(monitor) = &mut self.matched { monitor.dirty = true; }
-        if scrolls { self.archive_scroll(self.region.start, 1); }
+        if scrolls { self.before_scroll_up(self.region.start, 1); }
         self.marks.printed_input(self.term, c);
         if !c.is_ascii() && c.width() == Some(0) {
             let at = crate::graphemes::Clusters::previous(self.term).unwrap_or(self.term.grid().cursor.point);
@@ -168,7 +169,8 @@ impl HandlerWithMarks<'_> {
         self.marks.positions_present() && !self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
-    fn archive_scroll(&mut self, from: i32, rows: usize) {
+    fn before_scroll_up(&mut self, from: i32, rows: usize) {
+        self.view = self.term.grid().display_offset();
         if from == 0 && self.archive.enabled() {
             let removed = (self.term.history_size() + rows).saturating_sub(self.scrollback);
             self.archive.evicted(self.term, removed, self.protected);
@@ -184,6 +186,10 @@ impl HandlerWithMarks<'_> {
         if !alt && from == 0 && delta < 0 {
             self.history_coordinates.1 -= i64::from(delta);
             if let Some(search) = &mut self.search { search.scrolled -= i64::from(delta); }
+        }
+        if from != 0 && delta < 0 {
+            let moved = self.term.grid().display_offset() - self.view;
+            if moved != 0 { self.term.grid_mut().scroll_display(Scroll::Delta(-(moved as i32))); }
         }
         if let Some(monitor) = &mut self.matched { monitor.shifted(from,delta); }
         self.grid_mask.shifted(delta);
@@ -301,7 +307,7 @@ impl Handler for HandlerWithMarks<'_> {
         self.progress.boundary();
         let scrolls = self.at_scroll_bottom() && self.term.grid().cursor.input_needs_wrap
             && self.term.mode().contains(TermMode::LINE_WRAP);
-        if scrolls { self.archive_scroll(self.region.start, 1); }
+        if scrolls { self.before_scroll_up(self.region.start, 1); }
         self.term.put_tab(count);
         if scrolls { self.shift(self.region.start, -1); }
     }
@@ -310,7 +316,7 @@ impl Handler for HandlerWithMarks<'_> {
         self.progress.clear_detected();
         let scrolls = self.at_scroll_bottom();
         self.observe_line(true);
-        if scrolls { self.archive_scroll(self.region.start, 1); }
+        if scrolls { self.before_scroll_up(self.region.start, 1); }
         self.term.linefeed();
         if scrolls { self.shift(self.region.start, -1); }
     }
@@ -319,7 +325,7 @@ impl Handler for HandlerWithMarks<'_> {
         self.progress.clear_detected();
         let scrolls = self.at_scroll_bottom();
         self.observe_line(true);
-        if scrolls { self.archive_scroll(self.region.start, 1); }
+        if scrolls { self.before_scroll_up(self.region.start, 1); }
         self.term.newline();
         if scrolls { self.shift(self.region.start, -1); }
     }
@@ -327,7 +333,7 @@ impl Handler for HandlerWithMarks<'_> {
     fn scroll_up(&mut self, count: usize) {
         self.observe_line(true);
         let count = count.min((self.region.end - self.region.start) as usize);
-        self.archive_scroll(self.region.start, count);
+        self.before_scroll_up(self.region.start, count);
         self.term.scroll_up(count);
         self.shift(self.region.start, -(count as i32));
     }
@@ -358,7 +364,7 @@ impl Handler for HandlerWithMarks<'_> {
     fn delete_lines(&mut self, count: usize) {
         self.before_overwrite();
         let from = self.term.grid().cursor.point.line.0;
-        if self.region.contains(&from) { self.archive_scroll(from, count.min((self.region.end - from) as usize)); }
+        if self.region.contains(&from) { self.before_scroll_up(from, count.min((self.region.end - from) as usize)); }
         self.term.delete_lines(count);
         if self.region.contains(&from) {
             self.shift(from, -(count.min((self.region.end - from) as usize) as i32));
@@ -384,7 +390,7 @@ impl Handler for HandlerWithMarks<'_> {
         let clears_history = matches!(mode, ClearMode::Saved) && !alt;
         self.history_coordinates.1 += i64::from(scrolled.max(0));
         if clears_history { self.history_coordinates.0 = self.history_coordinates.0.wrapping_add(1); }
-        self.archive_scroll(0, scrolled.max(0) as usize);
+        self.before_scroll_up(0, scrolled.max(0) as usize);
         if clears_history {
             self.archive.clear();
             self.graphics.retain_history(0);

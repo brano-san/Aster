@@ -1848,3 +1848,31 @@ fn resizing_away_a_wrapped_wide_character_keeps_leading_spacers_at_the_edge() {
         assert_eq!(terminal.screen_text().trim_end(), "abcde", "alt {alt}");
     }
 }
+
+#[test]
+fn scrolling_below_a_fixed_top_row_keeps_the_scrolled_view() {
+    let scrolls: [(&str, &str); 6] = [
+        ("\x1b[2;6r\x1b[6;1H", "\r\nnext"),
+        ("\x1b[2;6r\x1b[6;1H", "abcdefghijklmnopqrstuvwxyz"),
+        ("\x1b[2;5r", "\x1b[2S"),
+        ("\x1b[3;1H", "\x1b[M"),
+        ("\x1b[3;1H", "\x1b[2L\x1b[3M"),
+        ("\x1b[2;5r\x1b[2;1H", "\x1bM\x1b[T\x1b[L\x1b[2M"),
+    ];
+    for scrollback in [5, 300] {
+        for lines in [10, 40] {
+            for (setup, repeated) in scrolls {
+                let mut t = Terminal::new(Size::new(20, 6), Options { scrollback, ..Options::default() }, Arc::new(|_| {}));
+                for i in 0..lines { t.feed(format!("line{i}\r\n").as_bytes()); }
+                t.scroll(Scroll::Delta(4));
+                let history = t.history();
+                let shown: Vec<_> = (0..4).map(|line| t.line_text(line).0).collect();
+                t.feed(setup.as_bytes());
+                for _ in 0..1500 { t.feed(repeated.as_bytes()); }
+                assert_eq!((t.display_offset(), t.history()), (4, history), "{scrollback} {lines} {setup:?} {repeated:?}");
+                assert_eq!((0..4).map(|line| t.line_text(line).0).collect::<Vec<_>>(), shown);
+                t.screen_text();
+            }
+        }
+    }
+}
