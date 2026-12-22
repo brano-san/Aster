@@ -4913,3 +4913,54 @@ fn pending_log_intent_survives_move_and_expires_on_cancel() {
         assert!(dest.take_initial_log_job(pane).is_none());
     }
 }
+
+fn working_session(on_exit: crate::profile::OnExit) -> (App, PaneId) {
+    let mut a = App::new(Config::default(), vec![Profile { on_exit, ..Profile::new("local:shell", "Shell", "sh", &[]) }], true, None, Arc::new(|| {}));
+    a.set_viewport(1000, 700, 1.0);
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    let launch = a.panes.get_mut(&pane).unwrap().pending.take();
+    a.panes.get_mut(&pane).unwrap().retry_launch = launch.map(Box::new);
+    a.set_pane_pid(pane, 42);
+    a.panes[&pane].terminal.lock().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07make\x1b]133;C\x07\r\n[sudo] password for me: ");
+    a.toggle_command_watch();
+    a.woken();
+    a.panes.get_mut(&pane).unwrap().logging = true;
+    a.offers.insert(pane, (PaneTransfer::Running, String::new()));
+    assert!(a.prompts.contains_key(&pane) && a.panes[&pane].command_started.is_some());
+    assert!(matches!(a.tabs[0].command_watch, crate::close::CommandWatch::Marked { .. }));
+    (a, pane)
+}
+
+fn session_leftovers(a: &App, pane: PaneId) -> (Option<u32>, bool, bool, bool, bool) {
+    let p = &a.panes[&pane];
+    (p.pid, p.logging, p.command_started.is_some(), a.prompts.contains_key(&pane), a.offers.contains_key(&pane))
+}
+
+#[test]
+fn a_lost_session_ends_like_an_exited_one() {
+    use crate::{close::CommandWatch, profile::OnExit};
+    for lost in [true, false] {
+        for on_exit in [OnExit::Auto, OnExit::Keep] {
+            let (mut a, pane) = working_session(on_exit);
+            if lost { a.spawn_failed(pane, "Disconnected"); } else { a.exited(pane, Some(1)); }
+            assert_eq!(session_leftovers(&a, pane), (None, false, false, false, false), "lost {lost}");
+            assert!(a.panes[&pane].exited.is_some());
+            assert_eq!(a.tabs[0].command_watch, CommandWatch::Finished, "lost {lost}");
+        }
+    }
+}
+
+#[test]
+fn a_restart_drops_the_old_session_without_reporting_its_command() {
+    use crate::{close::CommandWatch, profile::OnExit};
+    let (mut a, pane) = working_session(OnExit::Keep);
+    a.restart_session(pane);
+    assert_eq!(session_leftovers(&a, pane), (None, false, false, false, false));
+    assert_eq!(a.tabs[0].command_watch, CommandWatch::Off);
+    let (mut a, pane) = working_session(OnExit::Keep);
+    a.panes.get_mut(&pane).unwrap().profile.serial = Some("device:9600".into());
+    a.prepare_serial_retry(pane);
+    assert_eq!(session_leftovers(&a, pane), (None, false, false, false, false));
+    assert_eq!(a.tabs[0].command_watch, CommandWatch::Off);
+}

@@ -3125,7 +3125,6 @@ impl<P: Platform> Handler<P> {
                 if let Some(session) = self.sessions.remove(&(wid, pane)) { session.abandon_transfer(); }
                 if let Some(state) = self.windows.get_mut(&wid) {
                     use aster_core::i18n::t;
-                    state.app.transfer_offered(pane, aster_core::app::PaneTransfer::None);
                     state.app.spawn_failed(pane, &format!("{} #{host} · {} → {} → {}", t("Disconnected"), t("Sessions"), t("Detached shells"), t("Resume")));
                 }
                 continue;

@@ -3023,13 +3023,11 @@ impl App {
         self.cancel_session_search(pane);
         self.remove_paste_target(pane);
         self.clear_command_watch(pane);
-        self.offers.remove(&pane);
+        self.end_session_state(pane);
         let options = self.options();
         let Some(p) = self.panes.get_mut(&pane) else { return };
         p.begin_generation(pane, options, None);
         p.title = None;
-        p.status = Default::default();
-        p.paste_progress.clear();
         p.queued.clear();
         p.queued_inputs.clear();
         self.dirty = true;
@@ -3050,6 +3048,7 @@ impl App {
         self.cancel_session_input(pane);
         self.cancel_session_search(pane);
         self.abandon_file_reads(pane);
+        self.end_session_state(pane);
         let options = self.options();
         let Some(p) = self.panes.get_mut(&pane) else { return };
         let Some(launch) = p.retry_launch.as_ref() else { return };
@@ -3057,26 +3056,14 @@ impl App {
         if p.exited.is_none() { self.effects.push(Effect::Kill { pane, host_id: p.host_id }); }
         p.host_id = None;
         p.disconnected = !restart;
-        p.files_only = false;
         p.ssh_retry = Default::default();
-        p.ssh_connecting = false;
         p.begin_generation(pane, options, launch.cwd.clone());
-        p.folder.reset();
-        p.pid = None;
         p.title = None;
-        p.command_started = None;
         p.queued.clear();
         p.queued_inputs.clear();
-        p.paste_progress.clear();
         if !restart && ssh {
             self.ssh_status.entry(pane).or_default().ended(crate::ssh_status::exit_reason(None), Instant::now(), None);
         }
-        self.ssh_auth.remove(&pane);
-        self.ssh_host_keys.remove(&pane);
-        self.ssh_forwards.remove(&pane);
-        self.ssh_forward_form.take_if(|form| form.pane == pane);
-        self.offers.remove(&pane);
-        self.prompts.remove(&pane);
         let now = Instant::now();
         p.reconnect_at = restart.then_some(now);
         if !restart {
@@ -3099,21 +3086,17 @@ impl App {
     pub(crate) fn rerun_task(&mut self) {
         let Some(pane) = self.focused_pane().filter(|pane| self.can_rerun_task(*pane)) else { return };
         let options = self.options();
-        let p = self.panes.get_mut(&pane).unwrap();
-        let launch = p.task_launch.as_deref().unwrap().clone();
+        let launch = self.panes[&pane].task_launch.as_deref().unwrap().clone();
         self.cancel_session_input(pane);
         self.cancel_session_search(pane);
+        self.end_session_state(pane);
         let p = self.panes.get_mut(&pane).unwrap();
         p.begin_generation(pane, options, launch.cwd.clone());
         p.exited = None;
-        p.status = Default::default();
         p.title = None;
-        p.folder.reset();
-        p.pid = None;
         p.host_id = None;
         p.queued.clear();
         p.queued_inputs.clear();
-        p.paste_progress.clear();
         p.pending = Some(launch);
         self.dirty = true;
     }
@@ -4561,7 +4544,29 @@ impl App {
         self.panes.get(&pane).is_some_and(|p| p.profile.clear_after_connect == Some(true))
     }
 
-    pub fn exited(&mut self, pane: PaneId, code: Option<u32>) {
+    fn end_session_state(&mut self, pane: PaneId) {
+        self.ssh_auth.remove(&pane);
+        self.ssh_host_keys.remove(&pane);
+        self.ssh_forwards.remove(&pane);
+        self.ssh_forward_form.take_if(|form| form.pane == pane);
+        self.overlay.take_if(|overlay| overlay.kind == OverlayKind::SshPorts(pane));
+        self.offers.remove(&pane);
+        self.prompts.remove(&pane);
+        let Some(p) = self.panes.get_mut(&pane) else { return };
+        p.cancel_layout_commands();
+        p.correction = None;
+        p.logging = false;
+        p.log_override = None;
+        p.status = Default::default();
+        p.paste_progress.clear();
+        p.command_started = None;
+        p.ssh_connecting = false;
+        p.files_only = false;
+        p.folder.reset();
+        p.pid = None;
+    }
+
+    fn settle_ended_session(&mut self, pane: PaneId, code: Option<u32>) {
         self.group_result(pane, false);
         self.abandon_file_reads(pane);
         self.flush_pane_events(pane);
@@ -4572,6 +4577,10 @@ impl App {
         if self.files.as_ref().is_some_and(|page| page.pane == pane) && self.panes.get(&pane).is_some_and(|p| p.files_only) {
             self.close_files();
         }
+    }
+
+    pub fn exited(&mut self, pane: PaneId, code: Option<u32>) {
+        self.settle_ended_session(pane, code);
         let hidden = self.awaiting_undo(pane);
         let tab_key = self.all_tabs().find(|tab| tab.root.contains(pane)).map(|tab| tab.key);
         let options = self.options();
@@ -4580,28 +4589,13 @@ impl App {
             return;
         }
         p.exited = Some(code);
-        p.correction = None;
-        p.logging = false;
-        p.log_override = None;
-        p.cancel_layout_commands();
-        p.status = Default::default();
-        p.paste_progress.clear();
-        p.command_started = None;
-        p.ssh_connecting = false;
-        self.ssh_auth.remove(&pane);
-        self.ssh_host_keys.remove(&pane);
-        self.ssh_forwards.remove(&pane);
-        self.ssh_forward_form.take_if(|form| form.pane == pane);
-        if self.overlay.as_ref().is_some_and(|overlay| overlay.kind == OverlayKind::SshPorts(pane)) { self.overlay = None; }
-        p.folder.reset();
-        p.pid = None;
-        self.offers.remove(&pane);
-        self.prompts.remove(&pane);
-        let files_only = std::mem::take(&mut p.files_only);
+        let files_only = p.files_only;
+        self.end_session_state(pane);
         if hidden {
             self.finish_session_services(pane, code);
             return;
         }
+        let Some(p) = self.panes.get_mut(&pane) else { return };
         let persistent = !files_only && p.profile.ssh.is_some() && p.profile.ssh_options.as_ref().and_then(|o| o.remote_session) == Some(true);
         let link_lost = persistent && code.is_none();
         let decision = p.profile.exit_decision(code);
@@ -4678,15 +4672,13 @@ impl App {
     }
 
     pub fn spawn_failed(&mut self, pane: PaneId, message: &str) {
-        self.group_result(pane, false);
-        self.abandon_file_reads(pane);
-        if let Some(p) = self.panes.get_mut(&pane) {
-            p.cancel_layout_commands();
-            p.log_override = None;
-            p.ssh_connecting = false;
+        if let Some(p) = self.panes.get(&pane) {
             p.terminal.lock().feed(format!("\x1b[31m{message}\x1b[0m\r\n").as_bytes());
             if matches!(p.profile.on_exit, OnExit::Auto | OnExit::Inherit) {
-                p.exited = Some(None);
+                self.settle_ended_session(pane, None);
+                self.end_session_state(pane);
+                self.end_file_transfers(pane);
+                if let Some(p) = self.panes.get_mut(&pane) { p.exited = Some(None); }
                 self.dirty = true;
             } else {
                 self.exited(pane, None);
