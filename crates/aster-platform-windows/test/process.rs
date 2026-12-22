@@ -1,21 +1,24 @@
 use super::*;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 
 #[test]
 fn the_working_directory_of_another_process_is_read_from_its_parameters() {
     let dir = std::env::temp_dir();
     let mut child = std::process::Command::new("cmd.exe")
-        .args(["/c", "ping -n 3 127.0.0.1 >nul"])
+        .args(["/d", "/c", "echo ready& pause"])
         .current_dir(&dir)
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("spawn cmd");
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
     let seen = current_directory(child.id());
     let _ = child.kill();
-    let mut sink = String::new();
-    let _ = child.stdout.take().map(|mut o| o.read_to_string(&mut sink));
+    let _ = output.read_to_string(&mut String::new());
     let _ = child.wait();
+    assert_eq!(line.trim_end(), "ready");
     let expected = dir.to_string_lossy().trim_end_matches('\\').to_lowercase();
     assert_eq!(seen.map(|s| s.to_lowercase()), Some(expected));
 }

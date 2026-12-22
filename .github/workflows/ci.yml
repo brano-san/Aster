@@ -53,10 +53,14 @@ jobs:
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39
         with:
           tool: nextest
-      - run: cargo nextest run --locked --profile ci --workspace
+      - run: cargo nextest run --locked --profile ci --workspace 2>&1 | tee nextest.log
+        shell: bash
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           ASTER_REQUIRE_TEST_PREREQUISITES: "1"
+      - name: List the tests that passed only on a retry
+        if: always()
+        run: bash .github/flaky-tests.sh nextest.log
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Check that every shipped package has a license notice
         run: |

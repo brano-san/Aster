@@ -1,7 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, TryLockError};
 
 #[test]
 fn spawns_wait_while_inheritable_handles_exist_and_run_together_otherwise() {
@@ -17,11 +16,16 @@ fn spawns_wait_while_inheritable_handles_exist_and_run_together_otherwise() {
     exclusive(|| {
         creating.store(true, Ordering::SeqCst);
         entered.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        assert!(blocked(|| matches!(LOCK.try_read(), Err(TryLockError::WouldBlock))));
         creating.store(false, Ordering::SeqCst);
     });
     assert!(!spawner.join().unwrap());
+    assert!(shared(|| blocked(|| matches!(LOCK.try_write(), Err(TryLockError::WouldBlock)))));
     assert!(shared(shared_from_another_thread));
+}
+
+fn blocked(attempt: fn() -> bool) -> bool {
+    std::thread::spawn(attempt).join().unwrap()
 }
 
 fn shared_from_another_thread() -> bool {

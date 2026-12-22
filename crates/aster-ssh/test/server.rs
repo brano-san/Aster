@@ -41,6 +41,7 @@ pub struct Seen {
     pub refuse_shell: Arc<std::sync::atomic::AtomicBool>,
     pub terms: Arc<std::sync::Mutex<Vec<String>>>,
     pub tunnels: Arc<std::sync::Mutex<Vec<String>>>,
+    pub ended: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<()>>>>,
 }
 
 struct Server {
@@ -56,6 +57,7 @@ struct Server {
 impl Drop for Server {
     fn drop(&mut self) {
         for task in self.forwards.values() { task.abort(); }
+        if let Some(ended) = self.seen.ended.lock().unwrap().take() { let _ = ended.send(()); }
     }
 }
 

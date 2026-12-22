@@ -444,10 +444,12 @@ fn tabs_to_the_same_host_share_one_login_until_the_last_one_closes() {
     assert_eq!(first.exit(), 7);
     second.send("still\r");
     second.wait_for("got:still");
+    let (ended, connection_ended) = crossbeam_channel::bounded(1);
+    *seen.ended.lock().unwrap() = Some(ended);
     second.conn.input.send(Input::Close).unwrap();
     assert_eq!(second.exit(), 0);
 
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    connection_ended.recv_timeout(Duration::from_secs(10)).unwrap();
     let mut third = shared(port, dir);
     third.wait_for("password: ");
 }
@@ -586,7 +588,7 @@ fn fake_agent() -> String {
             assert_eq!(&buf, b"ping");
             stream.write_all(b"pong").await.unwrap();
             stream.flush().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let _ = stream.read(&mut buf).await;
         });
     });
     rx.recv().unwrap()
