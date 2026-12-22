@@ -44,6 +44,7 @@ pub struct HostEntry {
     pub identity_agent: Option<String>,
 }
 
+#[derive(Clone)]
 enum Scope {
     Global,
     Hosts(Vec<String>),
@@ -253,10 +254,8 @@ fn collect(
                 options: Vec::new(),
             }),
             "include" => {
-                let skipped = blocks
-                    .last()
-                    .is_some_and(|block| matches!(block.scope, Scope::Skipped));
-                if skipped || includes.active.len() >= MAX_INCLUDE_DEPTH || includes.count >= MAX_INCLUDES {
+                let Some(enclosing) = blocks.last().map(|block| block.scope.clone()) else { continue };
+                if matches!(enclosing, Scope::Skipped) || includes.active.len() >= MAX_INCLUDE_DEPTH || includes.count >= MAX_INCLUDES {
                     continue;
                 }
                 'tokens: for token in tokenize(rest) {
@@ -269,8 +268,12 @@ fn collect(
                         if includes.active.contains(&path) { continue; }
                         if let Some(content) = includes.read(&path, read) {
                             includes.active.push(path);
+                            let before = blocks.len();
                             collect(&content, ssh_dir, home, read, includes, blocks);
                             includes.active.pop();
+                            if blocks.len() > before {
+                                blocks.push(Block { scope: enclosing.clone(), options: Vec::new() });
+                            }
                         }
                     }
                 }

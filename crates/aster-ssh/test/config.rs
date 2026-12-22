@@ -375,3 +375,35 @@ fn include_sources_match_for_nested_patterns() {
     assert_eq!(virtual_files.aliases("Include conf.d/.*.conf", &dir, &home), ["hidden"]);
     assert_eq!(include_paths("conf.d/*.conf", &dir, &home, 1, Reader::Virtual(&virtual_files)), [dir.join("conf.d/10.conf")]);
 }
+
+#[test]
+fn options_after_include_stay_global() {
+    let entries = run("Include work\nUser me\nIdentityAgent none\nHost home\n  Port 2222\n", &[("/ssh/work", "Host build\n  Port 2201\n")]);
+    assert_eq!(aliases(&entries), ["build", "home"]);
+    assert_eq!((entries[0].user.as_deref(), entries[1].user.as_deref()), (Some("me"), Some("me")));
+    let entries = run("Include work\nUser me\nHost home\n", &[("/ssh/work", "Match all\n  Port 2201\n")]);
+    assert_eq!((entries[0].user.as_deref(), entries[0].port), (Some("me"), None));
+}
+
+#[test]
+fn options_after_include_stay_in_their_host() {
+    let entries = run("Host a\n  Include extra\n  User ann\nHost b\n", &[("/ssh/extra", "Host a\n  Port 5\nHost b\n  Port 6\n")]);
+    let a = entries.iter().find(|e| e.alias == "a").unwrap();
+    let b = entries.iter().find(|e| e.alias == "b").unwrap();
+    assert_eq!((a.user.as_deref(), a.port, b.user.as_deref(), b.port), (Some("ann"), Some(5), None, Some(6)));
+}
+
+#[test]
+fn every_included_file_starts_in_the_enclosing_scope() {
+    let files = [("/ssh/one", "Host b\n  Port 6\n"), ("/ssh/two", "User ann\nInclude three\nPort 7\n"), ("/ssh/three", "Host a*\n  IdentityFile key\n")];
+    let entries = run("Host a a.lan\n  Include one two\n  ProxyJump hop\nHost b\n", &files);
+    for entry in &entries {
+        let inside = entry.alias != "b";
+        assert_eq!(entry.user.as_deref(), inside.then_some("ann"));
+        assert_eq!(entry.port, Some(if inside { 7 } else { 6 }));
+        assert_eq!(entry.identity_files.len(), usize::from(inside));
+        assert_eq!(entry.proxy_jump.as_deref(), inside.then_some("hop"));
+        let read = |path: &Path| files.iter().find(|(name, _)| Path::new(name) == path).map(|(_, text)| text.to_string());
+        assert_eq!(*entry, resolve("Host a a.lan\n  Include one two\n  ProxyJump hop\nHost b\n", Path::new("/ssh"), Path::new("/home/u"), &read, &entry.alias));
+    }
+}
