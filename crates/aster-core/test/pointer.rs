@@ -40,7 +40,7 @@ fn open(a: &mut App, layer: Owner) {
     match layer {
         Owner::Menu => a.open_tab_menu(a.active, 40.0, 40.0),
         Owner::Vault => a.prompt_vault_access(None),
-        Owner::Close => a.close_confirm = Some(CloseConfirm { target: CloseTarget::Window, programs: vec!["job".into()], ssh: false, button: 0, opened_at: a.clock() }),
+        Owner::Close => a.close_confirm = Some(CloseConfirm { target: CloseTarget::Window, programs: vec!["job".into()], ssh: false, button: 0, heading: Vec::new(), opened_at: a.clock() }),
         Owner::PasteEditor => a.edit_paste("draft".into(), vec![pane], false),
         Owner::Paste => a.ask_clipboard_write(pane, "Shell".into(), "text".into()),
         Owner::Overview => a.open_overview(),

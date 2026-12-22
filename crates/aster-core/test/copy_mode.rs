@@ -354,7 +354,7 @@ fn escape_and_arrows_reach_the_layer_above_copy_mode() {
     let mut a = app("text here");
     a.run(Action::CopyMode);
     let mode = a.copy_mode;
-    a.close_confirm = Some(crate::close::CloseConfirm { target: crate::close::CloseTarget::Window, programs: vec!["x".into()], ssh: false, button: 1, opened_at: a.clock() });
+    a.close_confirm = Some(crate::close::CloseConfirm { target: crate::close::CloseTarget::Window, programs: vec!["x".into()], ssh: false, button: 1, heading: Vec::new(), opened_at: a.clock() });
     key(&mut a, Key::Escape, NONE);
     assert!(a.close_confirm.is_none());
     a.open_tab_menu(0, 40.0, 40.0);
