@@ -4370,7 +4370,7 @@ impl App {
         let caret_h = (16.0 * s).round();
         if !page.extensions_page() || extension_search {
             g.dl.round_rect(geo.field, theme.overlay, radius);
-            let editing = page.editing() || page.extensions.editing || self.config_editor_focused();
+            let editing = page.editing() || page.focus_visible || page.extensions.editing || self.config_editor_focused();
             g.dl.outline(geo.field, if editing { theme.overlay_border } else { theme.accent }, radius, line);
             let mut field_text = geo.field.inset((10.0 * s).round(), 0.0);
             let visible = !page.query.is_empty();

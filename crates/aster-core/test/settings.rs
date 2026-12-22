@@ -2773,3 +2773,24 @@ fn the_russian_sync_location_is_not_named_like_the_vault_page() {
     crate::i18n::set_language("en");
     assert_ne!(location, vault);
 }
+
+#[test]
+fn the_first_tab_shows_the_first_row_and_typing_returns_to_the_search_field() {
+    let mut a = app();
+    let appearance = PAGES.iter().position(|&p| p == APPEARANCE).unwrap();
+    for first in [Key::Tab, Key::Down] {
+        a.settings = None;
+        a.run(Action::Settings);
+        a.show_settings_page(appearance);
+        key(&mut a, first);
+        let page = a.settings.as_ref().unwrap();
+        assert_eq!((page.selected, page.focus_visible), (0, true));
+        key(&mut a, first);
+        assert_eq!(a.settings.as_ref().unwrap().selected, 1);
+    }
+    typed(&mut a, "font");
+    assert!(!a.settings.as_ref().unwrap().focus_visible);
+    key(&mut a, Key::Down);
+    let page = a.settings.as_ref().unwrap();
+    assert_eq!((page.selected, page.focus_visible), (0, true));
+}

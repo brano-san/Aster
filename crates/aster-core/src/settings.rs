@@ -2631,6 +2631,7 @@ impl App {
         if key != Key::Other {
             page.notice = None;
         }
+        let first_shown = !page.focus_visible && page.selected == 0 && page.current_item().is_some_and(|i| page.tree_at(i).is_none() && page.sync_row(i).is_none());
         if matches!(key, Key::Up | Key::Down | Key::Tab | Key::PageUp | Key::PageDown | Key::Home | Key::End) {
             page.focus_visible = true;
         }
@@ -2691,6 +2692,7 @@ impl App {
             }
             Key::Escape => return self.close_settings(),
             Key::Up => page.step(-1),
+            Key::Down | Key::Tab if first_shown => {}
             Key::Down | Key::Tab => page.step(1),
             Key::PageUp if mods.ctrl => {
                 let k = (page.page + PAGES.len() - 1) % PAGES.len();
@@ -2710,6 +2712,7 @@ impl App {
                 } else {
                     page.query.pop();
                 }
+                page.focus_visible = false;
                 page.refilter();
                 self.list_motion.settings = Default::default();
             }
@@ -2797,6 +2800,7 @@ impl App {
             }
             None => {
                 page.query.push_str(&clean);
+                page.focus_visible = false;
                 page.refilter();
                 self.list_motion.settings = Default::default();
             }
