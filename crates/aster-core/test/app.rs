@@ -4985,3 +4985,6 @@ fn a_restart_drops_the_old_session_without_reporting_its_command() {
     assert_eq!(session_leftovers(&a, pane), (None, false, false, false, false));
     assert_eq!(a.tabs[0].command_watch, CommandWatch::Off);
 }
+
+#[path = "random_events.rs"]
+mod random_events;
