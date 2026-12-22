@@ -4336,8 +4336,17 @@ impl App {
         let title = FontStyle::new(FontFamily::Ui, (27.0 * s).round(), true);
         let section = FontStyle::new(FontFamily::Ui, (15.0 * s).round(), true);
         let control_radius = (4.0 * s).round();
-        let ty = baseline(g, geo.title, title);
-        g.text(geo.title.x, ty, t("Settings"), title, theme.text, geo.title.w);
+        if let Some(r) = geo.page_menu {
+            let open = self.menu.as_ref().is_some_and(crate::menu::Menu::lists_pages);
+            control_box(g, r, theme, s, r.contains(mx, my), open);
+            g.dl.chevron((r.right() - 14.0 * s, r.y + r.h / 2.0), 9.0 * s, if open { 270.0 } else { 90.0 }, 1.4 * s, theme.text_dim);
+            let label = if page.searching() { t("Settings") } else { t(crate::settings::PAGES[page.page]) };
+            let y = baseline(g, r, ui);
+            g.text(r.x + 10.0 * s, y, label, ui, theme.text, (r.w - 38.0 * s).max(0.0));
+        } else {
+            let ty = baseline(g, geo.title, title);
+            g.text(geo.title.x, ty, t("Settings"), title, theme.text, geo.title.w);
+        }
         let radius = (6.0 * s).round();
         let mut shortcut_tip = None;
         if let Some(r) = geo.show_hidden {

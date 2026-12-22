@@ -1327,6 +1327,7 @@ pub struct Row {
 pub struct SettingsGeometry {
     pub page: Rect,
     pub title: Rect,
+    pub page_menu: Option<Rect>,
     pub field: Rect,
     pub clear: Rect,
     pub list: Rect,
@@ -1559,6 +1560,7 @@ fn page_geometry(content: Rect, s: f32, page: &SettingsPage, viewport: Option<f3
     let show_filter = PAGES.get(page.page) == Some(&PROFILES) && !page.profiles_advanced;
     let title_end = field.x;
     let title = Rect::new(x0, top, (title_end - x0 - 8.0 * s).max(0.0), header_h);
+    let page_menu = (side_w == 0.0 && title.w > 0.0).then_some(title);
     let list_top = field.bottom() + (14.0 * s).round();
     let bottom = content.bottom() - 12.0 * s;
     let restart = (page.restart_pending && bottom >= list_top + 38.0 * s).then(|| {
@@ -1603,7 +1605,7 @@ fn page_geometry(content: Rect, s: f32, page: &SettingsPage, viewport: Option<f3
         if matches!(row.kind, RowKind::Item(_)) { row.control.y -= snapped; }
     }
     let suggestions = suggestions(page, &rows, list, s);
-    SettingsGeometry { page: content, title, field, clear, list, rows, pages, suggestions, height, scroll, scheme_bar, font_sample, about, restart, profile_tabs, show_hidden }
+    SettingsGeometry { page: content, title, page_menu, field, clear, list, rows, pages, suggestions, height, scroll, scheme_bar, font_sample, about, restart, profile_tabs, show_hidden }
 }
 
 fn build_rows(page: &SettingsPage, list: Rect, s: f32) -> RowLayout {
@@ -2551,7 +2553,19 @@ impl App {
         page.scroll = page.scroll.clamp(0.0, (geo.height - geo.list.h).max(0.0));
     }
 
+    fn open_settings_pages(&mut self) -> bool {
+        let Some(page) = self.settings.as_ref() else { return false };
+        if page.capture.is_some() || page.vault_input_interrupted || page.vault_dialog.is_some() || page.editor.is_some()
+            || page.group_editor.is_some() || page.scheme_editor.is_some() || page.deleting_scheme.is_some() { return false; }
+        let current = page.page;
+        let Some(anchor) = self.settings_geometry().and_then(|geo| geo.page_menu) else { return false };
+        if self.finish_inline_edit() { self.open_page_menu(current, anchor.x, anchor.bottom()); }
+        true
+    }
+
     pub(crate) fn settings_key(&mut self, key: Key, mods: Mods) {
+        let menu_key = (key == Key::Apps && mods == Mods::NONE) || (key == Key::F(10) && mods == Mods { shift: true, ..Mods::NONE });
+        if menu_key && self.open_settings_pages() { return; }
         if self.extensions_key(key, mods) { return; }
         if self.config_editor_key(key, mods) {
             self.dirty = true;
@@ -2860,6 +2874,10 @@ impl App {
                     else { page.refilter(); self.list_motion.settings = Default::default(); }
                 }
             }
+            return;
+        }
+        if geo.page_menu.is_some_and(|r| r.contains(x, y)) {
+            self.open_settings_pages();
             return;
         }
         if geo.restart.is_some_and(|r| r.contains(x, y)) {

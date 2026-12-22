@@ -81,6 +81,10 @@ impl Menu {
         }
     }
 
+    pub(crate) fn lists_pages(&self) -> bool {
+        matches!(self.entries.first(), Some(Entry::Item { action: Action::SettingsTab(_), .. }))
+    }
+
     fn enabled(&self, i: usize) -> bool {
         matches!(self.entries.get(i), Some(Entry::Item { enabled: true, .. }))
     }
@@ -309,6 +313,11 @@ impl App {
             item("Edit workspace note", Action::EditWorkspaceNote, true), item("Set workspace default profile", Action::WorkspaceProfile, true),
             Entry::Separator, item("Delete", Action::DeleteWorkspace, true)], x, y);
         self.menu.as_mut().unwrap().workspace = Some(workspace);
+    }
+
+    pub(crate) fn open_page_menu(&mut self, current: usize, x: f32, y: f32) {
+        self.open_menu(crate::settings::PAGES.iter().enumerate().map(|(k, name)| item(name, Action::SettingsTab(k), true)).collect(), x, y);
+        if let Some(menu) = self.menu.as_mut() { menu.selected = Some(current); }
     }
 
     pub(crate) fn open_snippet_menu(&mut self, snippet: String, x: f32, y: f32) {

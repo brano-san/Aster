@@ -2687,3 +2687,34 @@ fn invalid_capture_keeps_current_binding() {
     assert!(saved(&mut a).is_none());
     assert_eq!(a.shortcut_text(Action::NewTab), "Ctrl-Shift-T");
 }
+
+#[test]
+fn a_narrow_settings_view_offers_every_page_by_mouse_and_keyboard() {
+    let mut a = app();
+    a.set_viewport(1200, 800, 1.0);
+    a.chrome = a.tab_chrome();
+    a.run(Action::Settings);
+    assert!(a.settings_geometry().unwrap().page_menu.is_none());
+    a.set_viewport(404, 312, 1.0);
+    a.chrome = a.tab_chrome();
+    let geo = a.settings_geometry().unwrap();
+    assert!(geo.pages.is_empty());
+    let r = geo.page_menu.unwrap();
+    let vault = PAGES.iter().position(|&p| p == VAULT).unwrap();
+    a.settings_click(r.x + 2.0, r.y + 2.0);
+    let menu = a.menu_geometry().unwrap();
+    assert_eq!(menu.rows.len(), PAGES.len());
+    assert!(menu.frame.bottom() <= 312.0);
+    let row = menu.rows[vault].1;
+    a.menu_click(row.x + 2.0, row.y + 2.0);
+    assert_eq!(a.settings.as_ref().unwrap().page, vault);
+    for (opener, mods) in [(Key::Apps, Mods::NONE), (Key::F(10), Mods { shift: true, ..Mods::NONE })] {
+        let before = a.settings.as_ref().unwrap().page;
+        a.on_event(Event::Key { key: opener, mods, pressed: true });
+        assert_eq!(a.menu.as_ref().unwrap().selected, Some(before));
+        key(&mut a, Key::Up);
+        key(&mut a, Key::Enter);
+        assert!(a.menu.is_none());
+        assert_eq!(a.settings.as_ref().unwrap().page, before - 1);
+    }
+}
