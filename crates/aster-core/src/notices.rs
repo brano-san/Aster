@@ -1,6 +1,13 @@
 use crate::motion::{eased, TOAST_IN, TOAST_OUT};
 use std::time::{Duration, Instant};
 
+fn reading_time(text: &str) -> Duration {
+    const PER_CHAR: Duration = Duration::from_millis(50);
+    const LONGEST: Duration = Duration::from_secs(8);
+    let chars = text.chars().take(200).count() as u32;
+    (crate::app::TOAST + PER_CHAR * chars).min(LONGEST)
+}
+
 pub(crate) struct Toast {
     pub(crate) text: String,
     pub(crate) opened_at: Instant,
@@ -11,6 +18,7 @@ pub(crate) struct Toast {
 
 impl Toast {
     pub(crate) fn new(text: String, now: Instant, lasting: Duration, tab_name: bool) -> Self {
+        let lasting = if tab_name { lasting } else { lasting.max(reading_time(&text)) };
         Self { text, opened_at: now, fade_at: now + lasting, tab_name, checking: false }
     }
 
@@ -34,3 +42,7 @@ impl Toast {
         Some((opening, alpha, now < self.opened_at + TOAST_IN || now >= self.fade_at))
     }
 }
+
+#[cfg(test)]
+#[path = "../test/notices.rs"]
+mod tests;
