@@ -1,5 +1,4 @@
 use super::*;
-use std::time::Duration;
 use tokio::sync::mpsc;
 
 struct Tcp;
@@ -132,4 +131,37 @@ fn internal_listener_does_not_queue_per_connection_events() { run(async {
         }
         assert_eq!(seen.len(), 0);
     }
+}); }
+
+#[test]
+fn temporary_accept_errors_keep_the_listener_and_permanent_ones_stop_it() { run(async {
+    use std::io::{Error, ErrorKind};
+    let mut results: std::collections::VecDeque<std::io::Result<u32>> = std::collections::VecDeque::new();
+    for kind in [ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted, ErrorKind::Interrupted, ErrorKind::OutOfMemory] {
+        results.push_back(Err(kind.into()));
+        results.push_back(Ok(1));
+    }
+    for code in EXHAUSTED_OR_PROTOCOL { results.push_back(Err(Error::from_raw_os_error(*code))); }
+    results.push_back(Ok(2));
+    results.push_back(Err(Error::other("closed handle")));
+    results.push_back(Ok(3));
+    let mut served = Vec::new();
+    let failure = accept_connections(|_| Poll::Ready(results.pop_front()), &tokio::sync::Notify::new(), |socket| served.push(socket)).await;
+    assert_eq!(failure.as_deref(), Some("closed handle"));
+    assert_eq!(served, [1, 1, 1, 1, 2]);
+}); }
+
+#[test]
+fn repeated_accept_errors_wait_between_attempts_and_stop_at_once() { run(async {
+    let attempts = std::cell::Cell::new(0);
+    let wake = tokio::sync::Notify::new();
+    let accept = accept_connections::<()>(|_| {
+        attempts.set(attempts.get() + 1);
+        Poll::Ready(Some(Err(std::io::ErrorKind::ConnectionAborted.into())))
+    }, &wake, |_| unreachable!());
+    let stop = async { tokio::time::sleep(Duration::from_millis(400)).await; wake.notify_one(); std::time::Instant::now() };
+    let (failure, stopped) = tokio::join!(accept, stop);
+    assert_eq!(failure, None);
+    assert!(stopped.elapsed() < Duration::from_millis(300));
+    assert!((2..=8).contains(&attempts.get()), "{}", attempts.get());
 }); }

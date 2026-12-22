@@ -1,12 +1,23 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::UnboundedSender;
 use crate::socks::{Handshake, Step};
 
 pub use aster_proto::ssh_forward::{parse, Forward};
+
+const FIRST_ACCEPT_DELAY: Duration = Duration::from_millis(5);
+const LONGEST_ACCEPT_DELAY: Duration = Duration::from_secs(1);
+#[cfg(windows)]
+const EXHAUSTED_OR_PROTOCOL: &[i32] = &[10024, 10055];
+#[cfg(target_os = "linux")]
+const EXHAUSTED_OR_PROTOCOL: &[i32] = &[23, 24, 71, 105];
+#[cfg(not(any(windows, target_os = "linux")))]
+const EXHAUSTED_OR_PROTOCOL: &[i32] = &[23, 24, 55, 100];
 
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
@@ -56,27 +67,42 @@ pub(super) async fn listen(forward: Forward, opener: Arc<dyn Opener>, events: Op
     if let Some(tx) = &events { let _ = tx.send(Event::Listening { forward: forward.clone(), port }); }
     let shared = running.listener.clone(); let wake = running.wake.clone();
     tokio::spawn(async move {
-        loop {
-            let accept = std::future::poll_fn(|cx| {
-                let guard = shared.lock().unwrap();
-                match guard.as_ref() {
-                    Some(listener) => listener.poll_accept(cx).map(Some),
-                    None => std::task::Poll::Ready(None),
-                }
-            });
-            let accepted = tokio::select! { biased; _ = wake.notified() => break, accepted = accept => accepted };
-            match accepted {
-                Some(Ok((socket, _))) => {
-                    let forward = forward.clone(); let opener = opener.clone(); let events = events.clone();
-                    tokio::spawn(async move { handle(socket, forward, opener, events).await; });
-                }
-                Some(Err(error)) => { failed(error.to_string()); break; }
-                None => break,
+        let failure = accept_connections(|cx| {
+            let guard = shared.lock().unwrap();
+            match guard.as_ref() {
+                Some(listener) => listener.poll_accept(cx).map(|accepted| Some(accepted.map(|(socket, _)| socket))),
+                None => Poll::Ready(None),
             }
-        }
+        }, &wake, |socket| {
+            let forward = forward.clone(); let opener = opener.clone(); let events = events.clone();
+            tokio::spawn(async move { handle(socket, forward, opener, events).await; });
+        }).await;
+        if let Some(error) = failure { failed(error); }
         shared.lock().unwrap().take();
     });
     Ok((running, port))
+}
+
+async fn accept_connections<T>(mut accept: impl FnMut(&mut Context<'_>) -> Poll<Option<std::io::Result<T>>>, wake: &tokio::sync::Notify, mut serve: impl FnMut(T)) -> Option<String> {
+    let mut failures = 0u32;
+    loop {
+        let accepted = tokio::select! { biased; _ = wake.notified() => return None, accepted = std::future::poll_fn(&mut accept) => accepted? };
+        let error = match accepted {
+            Ok(socket) => { failures = 0; serve(socket); continue; }
+            Err(error) if is_temporary(&error) => error,
+            Err(error) => return Some(error.to_string()),
+        };
+        if failures == 0 { tracing::warn!("port forward could not accept a connection: {error}"); }
+        let delay = LONGEST_ACCEPT_DELAY.min(FIRST_ACCEPT_DELAY * (1 << failures.min(10)));
+        failures += 1;
+        tokio::select! { biased; _ = wake.notified() => return None, _ = tokio::time::sleep(delay) => {} }
+    }
+}
+
+fn is_temporary(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, HostUnreachable, Interrupted, NetworkDown, NetworkUnreachable, OutOfMemory, TimedOut, WouldBlock};
+    matches!(error.kind(), ConnectionAborted | ConnectionReset | HostUnreachable | Interrupted | NetworkDown | NetworkUnreachable | OutOfMemory | TimedOut | WouldBlock)
+        || error.raw_os_error().is_some_and(|code| EXHAUSTED_OR_PROTOCOL.contains(&code))
 }
 
 async fn negotiate(socket: &mut TcpStream) -> std::io::Result<Option<(Handshake, String, u16)>> {
@@ -99,7 +125,7 @@ async fn handle(mut socket: TcpStream, forward: Forward, opener: Arc<dyn Opener>
     let (mut handshake, host, port) = match &forward {
         Forward::Local { host, host_port, .. } => (None, host.clone(), *host_port),
         Forward::Dynamic { .. } => {
-            match tokio::time::timeout(std::time::Duration::from_secs(10), negotiate(&mut socket)).await {
+            match tokio::time::timeout(Duration::from_secs(10), negotiate(&mut socket)).await {
                 Ok(Ok(Some((handshake, host, port)))) => (Some(handshake), host, port),
                 _ => return,
             }
