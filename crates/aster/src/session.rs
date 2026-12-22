@@ -251,34 +251,17 @@ impl OutputFile {
             Self::Archived(text, ..) | Self::Buffer(text) => ("buffer", "txt", text.as_bytes()),
             Self::Fixture(bytes) => ("fixture", "json", bytes.as_slice()),
         };
-        std::fs::create_dir_all(dir)?;
-        let mut time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
-        loop {
-            let path = dir.join(format!("aster-{name}-{pane}-{time}.{extension}"));
-            let mut file = match std::fs::File::create_new(&path) {
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    time += 1;
-                    continue;
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
+        crate::export_file::create(dir, &format!("aster-{name}-{pane}-{time}.{extension}"), |file| match self {
+            Self::Archived(_, archive, patterns) => {
+                let mut reader = archive.reader().chain(bytes);
+                match patterns {
+                    Some(mask) => write_masked(mask, reader, file),
+                    None => io::copy(&mut reader, file).map(|_| ()),
                 }
-                result => result?,
-            };
-            let result = match self {
-                Self::Archived(_, archive, patterns) => {
-                    let mut reader = archive.reader().chain(bytes);
-                    match patterns {
-                        Some(mask) => write_masked(mask, reader, &mut file),
-                        None => io::copy(&mut reader, &mut file).map(|_| ()),
-                    }
-                }
-                _ => file.write_all(bytes),
-            };
-            if let Err(e) = result {
-                drop(file);
-                let _ = std::fs::remove_file(&path);
-                return Err(e);
             }
-            return Ok(path);
-        }
+            _ => file.write_all(bytes),
+        })
     }
 }
 

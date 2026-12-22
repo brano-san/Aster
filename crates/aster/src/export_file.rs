@@ -23,10 +23,18 @@ fn numbered(name: &str, number: u64) -> String {
 
 pub fn create(dir: &Path, name: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let (path, mut file) = unused(dir, name)?;
-    let result = write(&mut file);
+    let (part, mut file) = unused(dir, &format!("{name}.part"))?;
+    let written = write(&mut file).and_then(|()| file.sync_all());
     drop(file);
-    if let Err(error) = result {
+    let result = written.and_then(|()| publish(&part, dir, name));
+    if result.is_err() { let _ = std::fs::remove_file(&part); }
+    result
+}
+
+fn publish(part: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+    let (path, reserved) = unused(dir, name)?;
+    drop(reserved);
+    if let Err(error) = std::fs::rename(part, &path) {
         let _ = std::fs::remove_file(&path);
         return Err(error);
     }
