@@ -52,7 +52,7 @@ fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 fn full_archive() -> Vec<u8> {
-    archive(&[(BINARY, b"new build"), ("LICENSE", b"MIT"), ("README.md", b"readme"), ("conpty.dll", b"api"), ("OpenConsole.exe", b"host")])
+    archive(&[(BINARY, b"new build"), ("LICENSE", b"MIT"), ("THIRD-PARTY-LICENSES.txt", b"notices"), ("README.md", b"readme"), ("conpty.dll", b"api"), ("OpenConsole.exe", b"host")])
 }
 
 fn source() -> String {
@@ -175,7 +175,7 @@ fn install_swaps_the_binary_keeps_settings_and_the_old_copy_until_next_start() {
     assert_eq!((asked, installing), (vec![source()], 1));
     assert_eq!(fs::read(&exe).unwrap(), b"new build");
     assert_eq!(fs::read(t.0.join(format!("{BINARY}.old"))).unwrap(), b"old build");
-    assert!(!t.0.join("LICENSE").exists(), "only the program is replaced");
+    for name in ["LICENSE", "THIRD-PARTY-LICENSES.txt"] { assert!(!t.0.join(name).exists(), "only the program is replaced"); }
     assert_eq!(fs::read(t.0.join("data").join("config.toml")).unwrap(), b"[terminal]", "portable settings stay");
     remove_old(&exe);
     assert_eq!(names(&t.0), installed_names(false));

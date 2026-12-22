@@ -1,4 +1,4 @@
-use super::{BINARY, CONSOLE_FILES};
+use super::BINARY;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::windows::ffi::OsStrExt;
@@ -93,13 +93,11 @@ impl Drop for Replacement {
     }
 }
 
-pub(super) fn install_payload(dir: &Path, source: &Path, console: Option<[&[u8]; 2]>) -> io::Result<()> {
+pub(super) fn install_payload(dir: &Path, source: &Path, companions: &[(&str, &[u8])]) -> io::Result<()> {
     let dir = dir.canonicalize()?;
     let mut files = Vec::new();
-    if let Some(pair) = console {
-        for (name, data) in CONSOLE_FILES.into_iter().zip(pair) {
-            files.push(Replacement::prepare(&dir, name, data)?);
-        }
+    for (name, data) in companions {
+        files.push(Replacement::prepare(&dir, name, *data)?);
     }
     files.push(Replacement::prepare(&dir, BINARY, File::open(source)?)?);
     if let Err(error) = files.iter_mut().try_for_each(Replacement::publish) {

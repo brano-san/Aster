@@ -14,7 +14,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(aster_setup_console)");
     println!("cargo:rerun-if-env-changed=ASTER_SETUP_CONSOLE");
     if let Some(dir) = env::var_os("ASTER_SETUP_CONSOLE") {
-        for name in ["conpty.dll", "OpenConsole.exe"] {
+        for name in ["conpty.dll", "OpenConsole.exe", "THIRD-PARTY-LICENSES.txt"] {
             let source = PathBuf::from(&dir).join(name);
             println!("cargo:rerun-if-changed={}", source.display());
             assert!(fs::copy(source, out.join(name)).unwrap() > 0);

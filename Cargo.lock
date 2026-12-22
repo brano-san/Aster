@@ -216,6 +216,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aster-notices"
+version = "0.19.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "aster-platform"
 version = "0.19.0"
 dependencies = [

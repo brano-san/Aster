@@ -19,14 +19,16 @@ const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstal
 const ABOUT: &str = "https://github.com/brano-san/Aster";
 const BINARY: &str = "aster.exe";
 pub const CONSOLE_FILES: [&str; 2] = ["conpty.dll", "OpenConsole.exe"];
+const NOTICES_FILE: &str = "THIRD-PARTY-LICENSES.txt";
 
 #[cfg(aster_setup_console)]
-const CONSOLE: Option<[&[u8]; 2]> = Some([
-    include_bytes!(concat!(env!("OUT_DIR"), "/conpty.dll")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/OpenConsole.exe")),
-]);
+const SETUP_FILES: &[(&str, &[u8])] = &[
+    (CONSOLE_FILES[0], include_bytes!(concat!(env!("OUT_DIR"), "/conpty.dll"))),
+    (CONSOLE_FILES[1], include_bytes!(concat!(env!("OUT_DIR"), "/OpenConsole.exe"))),
+    (NOTICES_FILE, include_bytes!(concat!(env!("OUT_DIR"), "/THIRD-PARTY-LICENSES.txt"))),
+];
 #[cfg(not(aster_setup_console))]
-const CONSOLE: Option<[&[u8]; 2]> = None;
+const SETUP_FILES: &[(&str, &[u8])] = &[];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -182,7 +184,7 @@ fn install(paths: &InstallPaths, source: &Path, version: &str, shortcuts: Shortc
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, aster_core::installation::existing_installation()));
     }
     if !registered.contains(&paths.exe) && !paths.contains(source) {
-        for name in [BINARY].into_iter().chain(CONSOLE_FILES) {
+        for name in [BINARY, NOTICES_FILE].into_iter().chain(CONSOLE_FILES) {
             let file = paths.dir.join(name);
             if file.try_exists()? { return Err(io::Error::new(io::ErrorKind::AlreadyExists, file.display().to_string())); }
         }
@@ -198,7 +200,7 @@ fn install(paths: &InstallPaths, source: &Path, version: &str, shortcuts: Shortc
     if !crate::shortcut::same_path(source, &paths.exe) {
         fs::create_dir_all(&paths.dir)?;
         let _update = update_lock(&paths.exe)?;
-        install_payload(&paths.dir, source, CONSOLE)?;
+        install_payload(&paths.dir, source, SETUP_FILES)?;
         crate::shortcut::notify(&paths.exe, SHCNE_UPDATEITEM);
     }
     shell_registry::write(UNINSTALL_KEY, &uninstall_values(paths, version, fs::metadata(&paths.exe)?.len()))?;
@@ -275,10 +277,10 @@ fn uninstall(paths: &InstallPaths, source: &Path, delete_settings: bool, close_s
     };
     let retired_exe = retired_name(&retired, "aster.exe");
     retire(&paths.exe, &retired_exe)?;
-    let consoles: Vec<_> = CONSOLE_FILES.iter().map(|name| (paths.dir.join(name), retired_name(&retired, name)))
+    let companions: Vec<_> = CONSOLE_FILES.iter().chain([&NOTICES_FILE]).map(|name| (paths.dir.join(name), retired_name(&retired, name)))
         .filter(|(from, to)| from.is_file() && retire(from, to).is_ok()).collect();
     if let Err(error) = delete_after_exit(&retired) {
-        for (from, to) in &consoles { let _ = retire(to, from); }
+        for (from, to) in &companions { let _ = retire(to, from); }
         retire(&retired_exe, &paths.exe)?;
         return Err(error);
     }

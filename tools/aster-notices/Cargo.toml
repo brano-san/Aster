@@ -1,0 +1,11 @@
+[package]
+name = "aster-notices"
+description = "Collects the license notices of everything a release of Aster contains"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true

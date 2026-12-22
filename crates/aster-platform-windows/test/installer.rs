@@ -61,7 +61,7 @@ fn deferred_removal_preserves_other_files_in_a_custom_directory() {
     fs::create_dir_all(&install).unwrap();
     fs::create_dir_all(&settings).unwrap();
     let retired = install.join("aster-uninstall-0123");
-    for name in ["aster.exe", "conpty.dll", "OpenConsole.exe"] { fs::write(retired_name(&retired, name), "installed").unwrap(); }
+    for name in ["aster.exe", "conpty.dll", "OpenConsole.exe", "THIRD-PARTY-LICENSES.txt"] { fs::write(retired_name(&retired, name), "installed").unwrap(); }
     fs::write(install.join("notes.txt"), "user data").unwrap();
     fs::write(install.join("aster-uninstall-0124-aster.exe"), "another removal").unwrap();
     fs::write(settings.join("config.toml"), "settings").unwrap();
@@ -88,20 +88,22 @@ fn deferred_removal_preserves_other_files_in_a_custom_directory() {
 }
 
 #[test]
-fn setup_installs_the_console_pair_beside_the_program() {
+fn setup_installs_the_console_pair_and_the_notices_beside_the_program() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp").join(format!("L9-setup-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let source = dir.join("setup.exe");
     fs::write(&source, b"program").unwrap();
-    let files = CONSOLE.unwrap_or([b"api", b"host"]);
+    let sample: [(&str, &[u8]); 3] = [(CONSOLE_FILES[0], b"api"), (CONSOLE_FILES[1], b"host"), (NOTICES_FILE, b"notices")];
+    let files = if SETUP_FILES.is_empty() { &sample } else { SETUP_FILES };
+    assert_eq!(files.iter().map(|(name, _)| *name).collect::<Vec<_>>(), sample.map(|(name, _)| name));
     fs::create_dir(dir.join(CONSOLE_FILES[1])).unwrap();
-    assert!(install_payload(&dir, &source, Some(files)).is_err());
+    assert!(install_payload(&dir, &source, files).is_err());
     assert!(!dir.join(CONSOLE_FILES[0]).exists());
     assert!(!dir.join(BINARY).exists());
     fs::remove_dir(dir.join(CONSOLE_FILES[1])).unwrap();
-    install_payload(&dir, &source, Some(files)).unwrap();
-    for (name, data) in CONSOLE_FILES.into_iter().zip(files) {
-        assert_eq!(fs::read(dir.join(name)).unwrap(), data);
+    install_payload(&dir, &source, files).unwrap();
+    for (name, data) in files {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), *data);
         fs::remove_file(dir.join(name)).unwrap();
     }
     assert_eq!(fs::read(dir.join(BINARY)).unwrap(), b"program");
@@ -132,7 +134,7 @@ fn setup_avoids_stale_staging_and_restores_both_console_files() {
     fs::create_dir(&stale).unwrap();
     let source = dir.join("source");
     fs::write(&source, b"new").unwrap();
-    let result = install_payload(&dir, &source, None);
+    let result = install_payload(&dir, &source, &[]);
     fs::remove_dir(stale).unwrap();
     if let Err(error) = result {
         fs::remove_file(source).unwrap();
@@ -142,7 +144,7 @@ fn setup_avoids_stale_staging_and_restores_both_console_files() {
     fs::remove_file(dir.join(BINARY)).unwrap();
     fs::create_dir(dir.join(BINARY)).unwrap();
     for name in CONSOLE_FILES { fs::write(dir.join(name), name).unwrap(); }
-    assert!(install_payload(&dir, &source, Some([b"new", b"pair"])).is_err());
+    assert!(install_payload(&dir, &source, &CONSOLE_FILES.map(|name| (name, b"new".as_slice()))).is_err());
     for name in CONSOLE_FILES {
         assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
         fs::remove_file(dir.join(name)).unwrap();
