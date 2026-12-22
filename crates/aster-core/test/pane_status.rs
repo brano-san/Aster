@@ -92,3 +92,36 @@ fn unchanged_non_prompt_is_cached_but_input_and_new_output_are_observed() {
     a.woken();
     assert!(a.password_prompt(id).is_some());
 }
+
+#[test]
+fn tabs_opened_at_different_times_share_one_program_probe() {
+    let mut a = crate::support::with_tabs(crate::profile::Profile::new("local", "Shell", "shell", &[]), 16);
+    a.focused = true;
+    let start = a.clock();
+    for i in 0..16u32 {
+        let pane = a.panes.get_mut(&a.tabs[i as usize].focus).unwrap();
+        pane.pid = Some(i + 1);
+        pane.status.next_probe = Some(start + Duration::from_millis(u64::from(i) * 130));
+    }
+    let mut last = vec![start; 16];
+    let mut batches = Vec::new();
+    for step in 0..1200u64 {
+        let now = start + Duration::from_millis(step * 10);
+        a.poll_foreground_programs(now);
+        let asked: Vec<_> = a.take_effects().into_iter().filter_map(|e| match e {
+            Effect::ForegroundChild { request, pid } => Some((request, pid)),
+            _ => None,
+        }).collect();
+        if asked.is_empty() { continue; }
+        for &(_, pid) in &asked {
+            let last = &mut last[pid as usize - 1];
+            assert!(now - *last <= super::PROBE_PERIOD);
+            *last = now;
+        }
+        batches.push((now - start, asked.len()));
+        a.foreground_children_ready(asked.into_iter().map(|(request, pid)| (request, pid, None)));
+    }
+    let settled: Vec<_> = batches.iter().filter(|(at, _)| *at >= Duration::from_secs(4)).collect();
+    assert!(settled.iter().all(|(_, panes)| *panes == 16), "{batches:?}");
+    assert_eq!(settled.len(), 4, "{batches:?}");
+}

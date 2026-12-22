@@ -2,6 +2,8 @@ use crate::app::{App, Effect};
 use aster_vt::ProgramState;
 use std::time::{Duration, Instant};
 
+const PROBE_PERIOD: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 pub(crate) struct Status {
     pub nested: Option<crate::nested_shell::Offer>,
@@ -127,20 +129,20 @@ impl App {
     pub(crate) fn pane_status_deadline(&self, now: Instant) -> Option<Instant> {
         let needs_input = self.panes.values().flat_map(|p| p.status.due.into_iter().chain(p.status.nested.as_ref().and_then(|o| o.due))).min();
         let programs = self.tabs.iter().filter(|_| self.focused).filter_map(|t| self.panes.get(&t.focus))
-            .filter(|p| p.exited.is_none() && p.profile.is_local() && !p.profile.viewer && p.pid.is_some_and(|pid| pid != 0) && p.status.probe.is_none())
-            .map(|p| p.status.next_probe.unwrap_or(now)).min();
+            .filter(|p| p.probed_pid().is_some()).map(|p| p.status.next_probe.unwrap_or(now)).min();
         needs_input.into_iter().chain(programs).chain(self.panes.values().filter_map(|p| p.status.progress_due)).min()
     }
 
     pub(crate) fn poll_foreground_programs(&mut self, now: Instant) {
         if !self.focused { return; }
+        let due_by = |p: &crate::app::Pane, at: Instant| p.status.next_probe.is_none_or(|due| due <= at);
+        if !self.tabs.iter().filter_map(|tab| self.panes.get(&tab.focus)).any(|p| p.probed_pid().is_some() && due_by(p, now)) { return; }
         for tab in &self.tabs {
-            let Some(p) = self.panes.get_mut(&tab.focus) else { continue };
-            let Some(pid) = p.pid.filter(|&pid| pid != 0 && p.exited.is_none() && p.profile.is_local() && !p.profile.viewer) else { continue };
-            if p.status.probe.is_some() || p.status.next_probe.is_some_and(|due| now < due) { continue; }
+            let Some(p) = self.panes.get_mut(&tab.focus).filter(|p| due_by(p, now + PROBE_PERIOD / 2)) else { continue };
+            let Some(pid) = p.probed_pid() else { continue };
             let request = crate::close::command_probe_id();
             p.status.probe = Some((request, pid));
-            p.status.next_probe = Some(now + Duration::from_secs(2));
+            p.status.next_probe = Some(now + PROBE_PERIOD);
             if self.tab_matchers.iter().any(crate::tab_rules::Matcher::uses_folder) || self.config.appearance.pane_titles || p.name.is_some() {
                 self.folder_lookup(tab.focus);
             }
@@ -172,6 +174,10 @@ impl App {
 }
 
 impl crate::app::Pane {
+    fn probed_pid(&self) -> Option<u32> {
+        self.pid.filter(|&pid| pid != 0 && self.exited.is_none() && self.profile.is_local() && !self.profile.viewer && self.status.probe.is_none())
+    }
+
     fn apply_program(&mut self, pid: u32, child: Option<&(u32, String)>) -> bool {
         self.status.probe = None;
         let name = child.filter(|_| self.pid == Some(pid) && self.exited.is_none()).map(|(_, name)| name);
