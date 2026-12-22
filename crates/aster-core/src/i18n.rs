@@ -49,6 +49,8 @@ pub fn set_language(code: &str) {
 
 pub fn decimal_separator() -> char { if current::get() == RU { ',' } else { '.' } }
 
+pub(crate) fn one_decimal(value: f64) -> String { format!("{value:.1}").replace('.', decimal_separator().encode_utf8(&mut [0; 4])) }
+
 pub fn language() -> &'static str {
     match current::get() {
         RU => "ru",

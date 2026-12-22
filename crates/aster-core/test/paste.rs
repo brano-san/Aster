@@ -351,3 +351,15 @@ fn a_low_window_keeps_every_button_inside_and_counts_the_hidden_lines() {
     assert_eq!((geo.lines, geo.remaining), (0, 0));
     assert!(geo.buttons.iter().all(|b| b.bottom() <= 226.0));
 }
+
+#[test]
+fn sizes_use_the_decimal_mark_of_the_interface_language() {
+    let mut a = app();
+    a.paste("x".repeat(29184));
+    let confirm = a.paste_confirm().unwrap();
+    assert!(confirm.size_details().contains("28.5 KB"));
+    crate::i18n::set_language("ru");
+    let details = confirm.size_details();
+    crate::i18n::set_language("en");
+    assert!(details.contains("28,5 КБ"), "{details}");
+}

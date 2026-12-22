@@ -1,5 +1,5 @@
 use crate::app::App;
-use crate::i18n::{t, tf, tn};
+use crate::i18n::{one_decimal, t, tf, tn};
 use crate::input::Key;
 use aster_gfx::render::Rect;
 use std::time::Instant;
@@ -86,9 +86,9 @@ impl PasteConfirm {
         let lines = tn("{n} line|{n} lines", self.line_count as u64);
         let bytes = self.text.len() as f64;
         let size = if bytes >= 1024.0 * 1024.0 {
-            tf("{size} MB", &[("size", &format!("{:.1}", bytes / (1024.0 * 1024.0)))])
+            tf("{size} MB", &[("size", &one_decimal(bytes / (1024.0 * 1024.0)))])
         } else if bytes >= 1024.0 {
-            tf("{size} KB", &[("size", &format!("{:.1}", bytes / 1024.0))])
+            tf("{size} KB", &[("size", &one_decimal(bytes / 1024.0))])
         } else {
             tn("{n} byte|{n} bytes", self.text.len() as u64)
         };

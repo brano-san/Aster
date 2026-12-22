@@ -198,7 +198,7 @@ pub fn human_size(bytes: u64) -> String {
     if unit == 0 {
         format!("{bytes} B")
     } else if value < 10.0 {
-        format!("{value:.1} {}", UNITS[unit])
+        format!("{} {}", crate::i18n::one_decimal(value), UNITS[unit])
     } else {
         format!("{value:.0} {}", UNITS[unit])
     }

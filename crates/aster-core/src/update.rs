@@ -237,7 +237,7 @@ impl UpdateNotice {
             Stage::Downloading => match self.progress {
                 Some((received, total)) => match percent(received, total) {
                     Some(p) => tf("Downloading… {percent}%", &[("percent", &p.to_string())]),
-                    None => tf("Downloading… {size} MB", &[("size", &format!("{:.1}", received as f64 / 1_048_576.0))]),
+                    None => tf("Downloading… {size} MB", &[("size", &crate::i18n::one_decimal(received as f64 / 1_048_576.0))]),
                 },
                 None => t("Downloading…").to_owned(),
             },
