@@ -368,3 +368,28 @@ fn escape_and_arrows_reach_the_layer_above_copy_mode() {
     assert!(a.tab_title(0).ends_with("logs"));
     assert_eq!(a.copy_mode, mode);
 }
+
+#[test]
+fn leaving_the_tab_ends_copy_mode_and_key_tables_work() {
+    let mut a = app("text here");
+    a.set_config(Config::parse("[key-tables.panes]\nnew-tab = ['X']\n").unwrap());
+    a.on_event(Event::Focus(true));
+    a.run(Action::CopyMode);
+    a.open_default_tab();
+    let count = a.tabs.len();
+    a.run(Action::ActivateKeyTable("panes".into()));
+    key(&mut a, Key::Char('X'), NONE);
+    assert_eq!(a.tabs.len(), count + 1);
+    a.activate(0);
+    assert!(a.copy_mode.is_none());
+}
+
+#[test]
+fn a_floating_pane_ends_copy_mode_below_it() {
+    let mut a = app("text here");
+    a.run(Action::CopyMode);
+    a.run(Action::ToggleFloating);
+    a.on_event(Event::Timer);
+    assert!(a.visible_floating().is_some());
+    assert!(a.copy_mode.is_none());
+}

@@ -3131,6 +3131,7 @@ impl App {
             self.stop_rearranging();
         }
         let focused = self.focused_pane();
+        if self.copy_mode.is_some_and(|mode| Some(mode.pane) != focused) { self.stop_copy_mode(false); }
         self.pane_rename.take_if(|edit| focused != Some(edit.pane));
         self.pane_profile_probe.take_if(|probe| focused != Some(probe.pane));
         if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -3636,7 +3637,7 @@ impl App {
     }
 
     fn protocol_focus(&self) -> bool {
-        self.terminal_has_focus() && self.search.is_none() && self.copy_mode.is_none() && self.vault_prompt.is_none()
+        self.terminal_has_focus() && self.search.is_none() && self.copy_mode.is_none_or(|mode| Some(mode.pane) != self.focused_pane()) && self.vault_prompt.is_none()
             && self.offered_pane().is_none() && !self.ssh_auth_active() && self.mru.selection().is_none()
     }
 
