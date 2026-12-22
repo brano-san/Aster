@@ -23,6 +23,12 @@ fn output(a: &mut App, pane: PaneId, bytes: &[u8]) {
 
 use crate::support::{press, typed};
 
+fn fill(a: &mut App, pane: PaneId, key: &str, request: u64, found: bool) -> bool {
+    a.finish_secret_fill(pane, key, request, Ok(found.then(|| "s3cr3t".into()))).is_some()
+}
+
+fn notice(a: &App) -> Option<&str> { a.tab_toast.as_ref().map(|toast| toast.text.as_str()) }
+
 const FILL: Mods = Mods { ctrl: true, shift: true, alt: false, meta: false };
 
 #[test]
@@ -37,8 +43,8 @@ fn a_saved_password_is_typed_on_request_at_a_sudo_prompt() {
     assert!(effects.iter().any(|e| matches!(e, Effect::FillSecret { key, .. } if key == "sudo:ann@box")));
     assert!(!effects.iter().any(|e| matches!(e, Effect::Write { .. })), "the shortcut itself is not typed");
     let request = a.pending_secret_fill(pane).unwrap();
-    assert!(a.finish_secret_fill(pane, "sudo:ann@box", request, true));
-    assert!(!a.finish_secret_fill(pane, "sudo:ann@box", request, true));
+    assert!(fill(&mut a, pane, "sudo:ann@box", request, true));
+    assert!(!fill(&mut a, pane, "sudo:ann@box", request, true));
     output(&mut a, pane, b"\r\nHit:1 http://archive\r\n");
     assert!(a.password_prompt(pane).is_none());
 }
@@ -52,7 +58,7 @@ fn a_delayed_fill_rechecks_the_live_prompt_before_woken() {
         press(&mut a, Key::Enter, FILL);
         let request = a.pending_secret_fill(pane).unwrap();
         a.panes[&pane].terminal.lock().feed(replacement);
-        assert!(!a.finish_secret_fill(pane, "sudo:ann@box", request, true));
+        assert!(!fill(&mut a, pane, "sudo:ann@box", request, true));
     }
 }
 
@@ -67,8 +73,8 @@ fn input_cancels_a_pending_fill_even_when_the_next_request_uses_the_same_line() 
     assert!(a.pending_secret_fill(pane).is_none());
     press(&mut a, Key::Enter, FILL);
     let second = a.pending_secret_fill(pane).unwrap();
-    assert!(!a.finish_secret_fill(pane, "sudo:ann@box", first, true));
-    assert!(a.finish_secret_fill(pane, "sudo:ann@box", second, true));
+    assert!(!fill(&mut a, pane, "sudo:ann@box", first, true));
+    assert!(fill(&mut a, pane, "sudo:ann@box", second, true));
 }
 
 #[test]
@@ -78,7 +84,7 @@ fn a_missing_fill_result_allows_the_manual_password_to_be_saved() {
     a.secret_known(pane, true);
     press(&mut a, Key::Enter, FILL);
     let request = a.pending_secret_fill(pane).unwrap();
-    assert!(!a.finish_secret_fill(pane, "sudo:ann@box", request, false));
+    assert!(!fill(&mut a, pane, "sudo:ann@box", request, false));
     a.note_input(pane, b"manual\r");
     output(&mut a, pane, b"\r\n$ ");
     assert!(a.password_prompt(pane).unwrap().offer);
@@ -95,7 +101,7 @@ fn an_open_prompt_tracks_vault_changes_without_losing_manual_input_or_save_offer
     press(&mut a, Key::Enter, FILL);
     let request = a.pending_secret_fill(pane).unwrap();
     a.vault_state(open.clone());
-    assert!(!a.finish_secret_fill(pane, key, request, true));
+    assert!(!fill(&mut a, pane, key, request, true));
     a.vault_state(locked.clone());
     assert_eq!(a.password_prompt(pane).unwrap().saved, Some(false));
     a.note_input(pane, b"man");
@@ -197,8 +203,52 @@ fn moving_prompt_cancels_pending_fill_and_allows_retry() {
     assert!(!dest.take_effects().iter().any(|e| matches!(e, Effect::FillSecret { .. } | Effect::Write { .. })));
     assert!(dest.fill_password());
     let second = dest.pending_secret_fill(pane).unwrap();
-    assert!(!dest.finish_secret_fill(pane, "sudo:ann@box", first, true));
-    assert!(dest.finish_secret_fill(pane, "sudo:ann@box", second, true));
+    assert!(!fill(&mut dest, pane, "sudo:ann@box", first, true));
+    assert!(fill(&mut dest, pane, "sudo:ann@box", second, true));
     assert!(dest.move_live_pane(pane, &mut source));
     assert!(!source.fill_password());
+}
+
+#[test]
+fn a_failed_fill_says_why_and_can_be_repeated() {
+    for (result, text) in [(Ok(None), "The secret no longer exists"), (Err(VaultIssue::Unavailable), "The vault is unavailable")] {
+        let (mut a, pane) = ssh_app();
+        output(&mut a, pane, b"Password: ");
+        a.secret_known(pane, true);
+        assert!(a.fill_password());
+        let request = a.pending_secret_fill(pane).unwrap();
+        let found = result != Ok(None);
+        assert_eq!(a.finish_secret_fill(pane, "sudo:ann@box", request, result), None);
+        assert_eq!(notice(&a), Some(text));
+        assert_eq!(a.fill_password(), found);
+    }
+}
+
+#[test]
+fn stale_and_cancelled_fills_stay_silent() {
+    let (mut a, pane) = ssh_app();
+    output(&mut a, pane, b"Password: ");
+    a.secret_known(pane, true);
+    assert!(a.fill_password());
+    let stale = a.pending_secret_fill(pane).unwrap();
+    a.note_input(pane, b"\x15");
+    assert_eq!(a.finish_secret_fill(pane, "sudo:ann@box", stale, Err(VaultIssue::Unavailable)), None);
+    assert!(a.fill_password());
+    let cancelled = a.pending_secret_fill(pane).unwrap();
+    assert_eq!(a.finish_secret_fill(pane, "sudo:ann@box", cancelled, Err(VaultIssue::Locked)), None);
+    assert_eq!(notice(&a), None);
+    assert!(a.fill_password(), "a cancelled unlock keeps the saved password available");
+    let gone = a.pending_secret_fill(pane).unwrap();
+    a.panes[&pane].terminal.lock().feed(b"\r\x1b[2K$ ");
+    assert_eq!(a.finish_secret_fill(pane, "sudo:ann@box", gone, Ok(None)), None);
+    assert_eq!(notice(&a), None);
+}
+
+#[test]
+fn a_failed_password_save_is_shown_unless_the_unlock_was_cancelled() {
+    let (mut a, _) = ssh_app();
+    a.secret_request_failed(VaultIssue::Locked);
+    assert_eq!(notice(&a), None);
+    a.secret_request_failed(VaultIssue::SaveFailed);
+    assert_eq!(notice(&a), Some("Could not save the vault"));
 }

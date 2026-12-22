@@ -110,7 +110,7 @@ enum StoreEvent {
     ForegroundChildren(WindowId, crate::foreground_probe::Answers),
     Vault(VaultUpdate),
     Sync(crate::sync::Event),
-    LockFailed(WindowId, VaultIssue),
+    SecretFailed(WindowId, VaultIssue),
     VaultReply(WindowId, u64, Result<VaultReply, VaultIssue>),
     VaultAccess(WindowId, AccessPrompt),
     ConfigEncryption(bool),
@@ -129,7 +129,7 @@ enum StoreEvent {
     SshKeys(WindowId, u64, bool, Option<crate::remote::KeyFiles>),
     SshKeyImported(WindowId, u64, Option<String>),
     Known { window: WindowId, pane: PaneId, key: String, line: usize, known: bool },
-    Fill { window: WindowId, pane: PaneId, session: Option<u64>, key: String, request: u64, secret: Option<String> },
+    Fill { window: WindowId, pane: PaneId, session: Option<u64>, key: String, request: u64, result: Result<Option<String>, VaultIssue> },
 }
 
 impl StoreEvent {
@@ -169,6 +169,13 @@ impl<W: Waker> StoreEvents<W> {
                 events.post(StoreEvent::OutputPathError(window));
             }
         })
+    }
+
+    fn save_reply(&self, window: WindowId) -> impl FnOnce(Result<Option<String>, VaultIssue>) + Send + 'static {
+        let events = self.clone();
+        move |result| {
+            if let Err(issue) = result { events.post(StoreEvent::SecretFailed(window, issue)); }
+        }
     }
 
     fn request<T: Send + 'static>(&self, name: &str, data: T, run: impl FnOnce(T) -> StoreEvent + Send + 'static, failed: impl FnOnce(T, String) -> StoreEvent) {
@@ -1852,16 +1859,12 @@ impl<P: Platform> Handler<P> {
                     let events = self.store_events.clone();
                     let session = self.sessions.get(&(id, pane)).map(Session::id);
                     self.window_secrets(id).use_secret(SecretUse::Read(key.clone()), move |result| {
-                        events.post(StoreEvent::Fill { window: id, pane, session, key, request, secret: result.ok().flatten() });
+                        events.post(StoreEvent::Fill { window: id, pane, session, key, request, result });
                     });
                 }
             }
             Effect::SaveSecret { key, value } => {
-                self.window_secrets(id).use_secret(SecretUse::Write(key, Some(value)), |result| {
-                    if result.is_err() {
-                        tracing::warn!("could not save a prompt password");
-                    }
-                });
+                self.window_secrets(id).use_secret(SecretUse::Write(key, Some(value)), self.store_events.save_reply(id));
             }
             Effect::SshPassword { request, destination, options, value } => self.update_ssh_password(id, request, destination, options, value),
             Effect::BrowseSshKeys { request, directory, import } => self.browse_ssh_keys(id, request, directory, import),
@@ -2368,7 +2371,7 @@ impl<P: Platform> Handler<P> {
         let events = self.store_events.clone();
         let locking = matches!(command, VaultCommand::Lock);
         self.secrets.command(command, move |result| {
-            if let (true, Err(issue)) = (locking, &result) { events.post(StoreEvent::LockFailed(window, *issue)); }
+            if let (true, Err(issue)) = (locking, &result) { events.post(StoreEvent::SecretFailed(window, *issue)); }
             events.post(StoreEvent::VaultReply(window, request, result));
         });
     }
@@ -2618,8 +2621,8 @@ impl<P: Platform> Handler<P> {
                     };
                     self.queue_access(owner, prompt);
                 }
-                StoreEvent::LockFailed(window, issue) => {
-                    if let Some(state) = self.windows.get_mut(&window) { state.app.secret_input_error(Some(issue)); }
+                StoreEvent::SecretFailed(window, issue) => {
+                    if let Some(state) = self.windows.get_mut(&window) { state.app.secret_request_failed(issue); }
                 }
                 StoreEvent::VaultReply(window, request, result) => {
                     if let Some(state) = self.windows.get_mut(&window) {
@@ -2869,12 +2872,10 @@ impl<P: Platform> Handler<P> {
                         Err(issue) => state.app.secret_input_error(Some(issue)),
                     }
                 }
-                StoreEvent::Fill { window, pane, session, key, request, secret } => {
+                StoreEvent::Fill { window, pane, session, key, request, result } => {
                     let Some(state) = self.windows.get_mut(&window) else { continue };
-                    if !state.app.finish_secret_fill(pane, &key, request, secret.is_some()) { continue; }
-                    let submitted = session.zip(secret).is_some_and(|(expected, value)| {
-                        self.sessions.get(&(window, pane)).is_some_and(|s| s.fill_secret(expected, value))
-                    });
+                    let Some(secret) = state.app.finish_secret_fill(pane, &key, request, result) else { continue };
+                    let submitted = session.zip(self.sessions.get(&(window, pane))).is_some_and(|(expected, s)| s.fill_secret(expected, secret));
                     if !submitted { state.app.secret_input_error(None); }
                 }
             }

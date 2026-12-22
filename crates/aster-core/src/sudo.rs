@@ -1,6 +1,6 @@
 use crate::app::{App, Effect};
 use crate::panes::PaneId;
-use crate::settings::VaultView;
+use crate::settings::{VaultIssue, VaultView};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FAILURES: [&str; 6] = ["sorry", "incorrect", "failure", "denied", "wrong", "invalid"];
@@ -104,11 +104,11 @@ impl App {
         self.prompts.get(&pane)?.pending_fill.as_ref().map(|(id, _)| *id)
     }
 
-    pub fn finish_secret_fill(&mut self, pane: PaneId, key: &str, request: u64, found: bool) -> bool {
-        let Some(prompt) = self.prompts.get_mut(&pane) else { return false };
-        let Some((id, expected)) = &prompt.pending_fill else { return false };
+    pub fn finish_secret_fill(&mut self, pane: PaneId, key: &str, request: u64, result: Result<Option<String>, VaultIssue>) -> Option<String> {
+        let prompt = self.prompts.get_mut(&pane)?;
+        let (id, expected) = prompt.pending_fill.as_ref()?;
         if *id != request || prompt.key != key {
-            return false;
+            return None;
         }
         let current = self.config.terminal.sudo_passwords && self.panes.get(&pane).is_some_and(|pane| {
             if pane.read_only || pane.exited.is_some() || pane.pending.is_some() {
@@ -120,17 +120,24 @@ impl App {
         self.dirty = true;
         if !current {
             self.prompts.remove(&pane);
-            return false;
+            return None;
         }
         prompt.pending_fill = None;
+        let found = matches!(result, Ok(Some(_)));
         prompt.filled = found;
         prompt.submitted = found;
-        if !found {
-            prompt.saved = Some(false);
-        } else {
-            self.mask_inspection_input(pane, true);
+        match result {
+            Ok(Some(value)) => {
+                self.mask_inspection_input(pane, true);
+                return Some(value);
+            }
+            Ok(None) => {
+                prompt.saved = Some(false);
+                self.secret_request_failed(VaultIssue::EntryMissing);
+            }
+            Err(issue) => self.secret_request_failed(issue),
         }
-        found
+        None
     }
 
     pub(crate) fn apply_prompt_observations(&mut self, observations: Vec<Observation>) {

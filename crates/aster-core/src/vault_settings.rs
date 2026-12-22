@@ -514,6 +514,10 @@ impl App {
         self.output_notice(issue.map_or_else(|| t("This session cannot accept protected input"), VaultIssue::message));
     }
 
+    pub fn secret_request_failed(&mut self, issue: VaultIssue) {
+        if issue != VaultIssue::Locked { self.secret_input_error(Some(issue)); }
+    }
+
     pub fn prompt_vault_access(&mut self, issue: Option<VaultIssue>) {
         self.vault_input_id = self.vault_input_id.wrapping_add(1);
         let mut dialog = VaultDialog::new(DialogKind::Authorize, false, self.clock());

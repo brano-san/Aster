@@ -412,6 +412,16 @@ fn failed_open_replies_once_to_original_window() {
 }
 
 #[test]
+fn a_failed_password_save_reaches_the_window_that_asked() {
+    let (tx, rx) = unbounded();
+    let events = StoreEvents { tx, waker: TestWake };
+    events.save_reply(9)(Ok(None));
+    assert!(rx.try_recv().is_err());
+    events.save_reply(9)(Err(VaultIssue::SaveFailed));
+    assert!(matches!(rx.try_recv(), Ok(StoreEvent::SecretFailed(9, VaultIssue::SaveFailed))));
+}
+
+#[test]
 fn every_export_failure_reaches_the_window_that_asked() {
     let dir = crate::test_dir::TestDir::new("export-failure");
     std::fs::write(dir.join("exports"), "file").unwrap();
