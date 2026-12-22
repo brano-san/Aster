@@ -1048,6 +1048,17 @@ impl client::Handler for Client {
                 return Ok(true);
             }
             Ok(Known::Unknown) => (None, None),
+            Ok(Known::Revoked { line }) => {
+                if let Some(Ok(c)) = console.as_ref().map(|c| c.try_lock()) {
+                    c.error(&format!(
+                        "The host key of {} is marked as revoked on line {line} of {}. The connection was refused.\nThe {} key fingerprint is {fingerprint}.",
+                        self.label(),
+                        self.known_hosts.display(),
+                        key.algorithm()
+                    ));
+                }
+                return Ok(false);
+            }
             Ok(Known::Changed { line, snapshot }) => (Some(line), Some(snapshot)),
             Err(e) => {
                 if let Some(Ok(c)) = console.as_ref().map(|c| c.try_lock()) {

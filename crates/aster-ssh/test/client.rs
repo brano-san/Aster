@@ -207,6 +207,25 @@ fn a_changed_host_key_is_refused_with_a_warning() {
     assert!(!pane.seen.contains("password"));
 }
 
+#[test]
+fn a_revoked_host_key_is_refused_without_a_question() {
+    let (port, _server_port) = serve();
+    for panel in [false, true] {
+        let dir = temp_ssh_dir();
+        let host_key = include_str!("keys/host.pub").trim();
+        let stored = format!("[127.0.0.1]:{port} {host_key}\n@revoked * {host_key}\n");
+        std::fs::write(dir.join("known_hosts"), &stored).unwrap();
+        let mut req = request(format!("ann@127.0.0.1:{port}"), dir.clone());
+        req.interactive_panel = panel;
+        let mut pane = Pane { conn: start(req), seen: String::new() };
+        pane.wait_for("is marked as revoked on line 2");
+        assert_eq!(pane.exit(), FAILED);
+        assert!(!pane.seen.contains("password") && !pane.seen.contains("(yes/no)"));
+        assert!(!pane.conn.events.try_iter().any(|event| matches!(event, SshEvent::HostKey(_))));
+        assert_eq!(std::fs::read_to_string(dir.join("known_hosts")).unwrap(), stored);
+    }
+}
+
 fn changed_key_pane(port: u16) -> (Pane, PathBuf, String) {
     let dir = temp_ssh_dir();
     let stored = format!("# comment\nother.example {}\n[127.0.0.1]:{port} {}\n", CLIENT_PUB.trim(), CLIENT_PUB.trim());

@@ -23,6 +23,7 @@ pub mod sftp_tree;
 pub mod socks;
 pub mod forward;
 mod proxy;
+mod host_name_hash;
 mod known_hosts;
 pub(crate) mod x11;
 

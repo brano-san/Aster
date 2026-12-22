@@ -1,4 +1,6 @@
 use russh::keys::PublicKey;
+use crate::config::wildcard_match;
+use crate::host_name_hash;
 use std::path::Path;
 use std::fs;
 use std::io::{self, Write};
@@ -7,25 +9,75 @@ use std::io::{self, Write};
 pub(crate) enum Known {
     Trusted,
     Unknown,
+    Revoked { line: usize },
     Changed { line: usize, snapshot: Vec<u8> },
 }
 
-pub(crate) fn check(host: &str, port: u16, key: &PublicKey, path: &Path) -> Result<Known, russh::keys::Error> {
-    let entries = russh::keys::known_hosts::known_host_keys_path(host, port, path)?;
-    if entries.iter().any(|(_, recorded)| recorded.key_data() == key.key_data()) {
-        return Ok(Known::Trusted);
+struct Entry {
+    line: usize,
+    revoked: bool,
+    key: PublicKey,
+}
+
+fn entries(host: &str, port: u16, contents: &[u8]) -> Result<Vec<Entry>, russh::keys::Error> {
+    let text = std::str::from_utf8(contents).map_err(io::Error::other)?;
+    let name = host_name(host, port);
+    let mut found = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let mut fields = line.split_ascii_whitespace().peekable();
+        let revoked = match fields.peek() {
+            Some(&"@revoked") => fields.next().is_some(),
+            Some(first) if first.starts_with(['#', '@']) => continue,
+            _ => false,
+        };
+        let (Some(names), Some(_), Some(key)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        if !names_match(names, &name) { continue; }
+        found.push(Entry { line: index + 1, revoked, key: russh::keys::parse_public_key_base64(key)? });
     }
-    let Some((index, _)) = entries.iter().find(|(_, recorded)| recorded.algorithm() == key.algorithm()) else { return Ok(Known::Unknown) };
-    let snapshot = fs::read(path)?;
-    let line = real_line(&snapshot, *index);
+    Ok(found)
+}
+
+fn names_match(names: &str, host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let mut matched = false;
+    for name in names.split(',') {
+        if name.starts_with("|1|") {
+            matched |= host_name_hash::matches(name, host) || host_name_hash::matches(name, &lower);
+            continue;
+        }
+        let (negated, pattern) = name.strip_prefix('!').map_or((false, name), |pattern| (true, pattern));
+        if !wildcard_match(&pattern.to_ascii_lowercase(), &lower) { continue; }
+        if negated { return false; }
+        matched = true;
+    }
+    matched
+}
+
+pub(crate) fn check(host: &str, port: u16, key: &PublicKey, path: &Path) -> Result<Known, russh::keys::Error> {
+    let snapshot = match fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Known::Unknown),
+        other => other?,
+    };
+    let entries = entries(host, port, &snapshot)?;
+    let same = |entry: &&Entry| entry.key.key_data() == key.key_data();
+    if let Some(entry) = entries.iter().filter(|entry| entry.revoked).find(same) {
+        return Ok(Known::Revoked { line: entry.line });
+    }
+    let mut plain = entries.iter().filter(|entry| !entry.revoked);
+    if plain.clone().any(|entry| same(&entry)) { return Ok(Known::Trusted); }
+    let Some(line) = plain.find(|entry| entry.key.algorithm() == key.algorithm()).map(|entry| entry.line) else { return Ok(Known::Unknown) };
     Ok(Known::Changed { line, snapshot })
+}
+
+fn host_name(host: &str, port: u16) -> String {
+    if port == 22 { host.to_owned() } else { format!("[{host}]:{port}") }
 }
 
 fn address(host: &str, port: u16) -> io::Result<String> {
     if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace() || ",*?!#|@".contains(c)) {
         return Err(io::Error::other("invalid host name"));
     }
-    Ok(if port == 22 { host.to_owned() } else { format!("[{host}]:{port}") })
+    Ok(host_name(host, port))
 }
 
 fn append_entry(contents: &mut Vec<u8>, name: &str, key: &PublicKey) -> io::Result<()> {
@@ -67,6 +119,7 @@ pub(crate) fn learn(host: &str, port: u16, key: &PublicKey, path: &Path) -> Resu
         Ok(snapshot) => {
             match check(host, port, key, path)? {
                 Known::Trusted => return Ok(()),
+                Known::Revoked { .. } => return Err(io::Error::other("host key is revoked").into()),
                 Known::Changed { .. } => return Err(io::Error::other("host key file changed").into()),
                 Known::Unknown => {}
             }
@@ -94,8 +147,9 @@ pub(crate) fn learn(host: &str, port: u16, key: &PublicKey, path: &Path) -> Resu
 
 pub(crate) fn replace(host: &str, port: u16, key: &PublicKey, path: &Path, snapshot: &[u8]) -> Result<(), russh::keys::Error> {
     let name = address(host, port)?;
-    let entries = russh::keys::known_hosts::known_host_keys_path(host, port, path)?;
-    let stale: Vec<usize> = entries.iter().filter(|(_, recorded)| recorded.algorithm() == key.algorithm() && recorded.key_data() != key.key_data()).map(|(index, _)| real_line(snapshot, *index)).collect();
+    let entries = entries(host, port, snapshot)?;
+    if entries.iter().any(|entry| entry.revoked && entry.key.key_data() == key.key_data()) { return Err(io::Error::other("host key is revoked").into()); }
+    let stale: Vec<usize> = entries.iter().filter(|entry| !entry.revoked && entry.key.algorithm() == key.algorithm() && entry.key.key_data() != key.key_data()).map(|entry| entry.line).collect();
     if stale.is_empty() { return Err(io::Error::other("host key file changed").into()); }
     let mut kept = Vec::new();
     for (number, line) in snapshot.split_inclusive(|&b| b == b'\n').enumerate() {
@@ -103,23 +157,21 @@ pub(crate) fn replace(host: &str, port: u16, key: &PublicKey, path: &Path, snaps
             kept.extend_from_slice(line);
             continue;
         }
-        let end = line.iter().position(u8::is_ascii_whitespace).unwrap_or(line.len());
-        let names = std::str::from_utf8(&line[..end]).map_err(io::Error::other)?;
+        let start = line.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(line.len());
+        let end = line[start..].iter().position(u8::is_ascii_whitespace).map_or(line.len(), |length| start + length);
+        let names = std::str::from_utf8(&line[start..end]).map_err(io::Error::other)?;
         if names.starts_with("|1|") && !names.contains(',') { continue; }
-        let aliases: Vec<_> = names.split(',').filter(|s| *s != name).collect();
-        if aliases.len() == names.split(',').count() { return Err(io::Error::other("ambiguous host key entry").into()); }
+        let aliases = names.split(',').filter(|s| !s.eq_ignore_ascii_case(&name)).collect::<Vec<_>>().join(",");
+        if names_match(&aliases, &name) { return Err(io::Error::other("ambiguous host key entry").into()); }
         if !aliases.is_empty() {
-            kept.extend_from_slice(aliases.join(",").as_bytes());
+            kept.extend_from_slice(&line[..start]);
+            kept.extend_from_slice(aliases.as_bytes());
             kept.extend_from_slice(&line[end..]);
         }
     }
     append_entry(&mut kept, &name, key)?;
     publish(path, snapshot, &kept)?;
     Ok(())
-}
-
-fn real_line(bytes: &[u8], index: usize) -> usize {
-    bytes.split_inclusive(|&b| b == b'\n').enumerate().filter(|(_, line)| line.first() != Some(&b'#')).nth(index.saturating_sub(1)).map_or(index, |(number, _)| number + 1)
 }
 
 #[cfg(test)]
