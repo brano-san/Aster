@@ -1511,35 +1511,38 @@ impl App {
 
     pub(crate) fn release_pane(&mut self, pane: PaneId) {
         self.mux_event(pane,aster_vt::multiplexer::Event::Exit);
-        self.remove_paste_target(pane);
-        self.clear_command_watch(pane);
-        self.forget_output_watch_pane(pane);
-        self.command_bookmarks.remove(&pane);
-        self.saved_files.remove(&pane);
+        self.forget_pane_refs(pane);
+        macro_rules! remove_entries {
+            ($($field:ident)*) => { $(self.$field.remove(&pane);)* };
+        }
+        crate::window_panes::pane_maps!(remove_entries);
+        self.prompts.remove(&pane);
         self.viewer_reads.remove(&pane);
         self.take_managed_resume(pane);
         if self.panes.contains_key(&pane) { self.group_result(pane, true); }
         self.abandon_file_reads(pane);
+        self.hook_previews.retain(|_, (source, _)| *source != pane);
+        self.forget_clipboard_writes(pane);
+        self.end_file_transfers(pane);
+        if let Some(p) = self.panes.remove(&pane) {
+            if p.exited.is_none() && !p.task_paused {
+                self.effects.push(Effect::Kill { pane, host_id: p.host_id });
+            }
+        }
+    }
+
+    pub(crate) fn forget_pane_refs(&mut self, pane: PaneId) {
+        self.remove_paste_target(pane);
+        self.clear_command_watch(pane);
+        self.forget_output_watch_pane(pane);
         self.release_inspector(pane);
-        self.hook_previews.remove(&pane);
         if self.copy_mode.is_some_and(|mode| mode.pane == pane) {
             self.stop_copy_mode(false);
         }
-        self.git_views.remove(&pane);
-        self.git_status.remove(&pane);
-        self.forget_clipboard_writes(pane);
         self.background_launches.retain(|&id| id != pane);
-        self.end_file_transfers(pane);
-        self.last_dirs.remove(&pane);
         if self.files.as_ref().is_some_and(|f| f.pane == pane) {
             self.close_files();
         }
-        self.offers.remove(&pane);
-        self.prompts.remove(&pane);
-        self.ssh_auth.remove(&pane);
-        self.ssh_host_keys.remove(&pane);
-        self.ssh_status.remove(&pane);
-        self.ssh_forwards.remove(&pane);
         self.ssh_forward_form.take_if(|form| form.pane == pane);
         self.ssh_auth_paste.take_if(|(_, target, _, _)| *target == pane);
         self.overlay.take_if(|overlay| overlay.kind == OverlayKind::SshPorts(pane));
@@ -1548,12 +1551,6 @@ impl App {
         }
         self.pane_rename.take_if(|edit| edit.pane == pane);
         self.cancel_session_input(pane);
-        if let Some(p) = self.panes.remove(&pane) {
-            self.hook_previews.retain(|_, (source, _)| *source != pane);
-            if p.exited.is_none() && !p.task_paused {
-                self.effects.push(Effect::Kill { pane, host_id: p.host_id });
-            }
-        }
     }
 
     pub(crate) fn update_pane_references(&mut self, old: PaneId, new: PaneId) {

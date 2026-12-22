@@ -3,6 +3,13 @@ use crate::i18n::{t, tf};
 use crate::overlay::{OverlayKind, Pick};
 use crate::panes::{Node, PaneId};
 
+macro_rules! pane_maps {
+    ($each:ident) => {
+        $each! { offers ssh_auth ssh_host_keys ssh_status ssh_forwards last_dirs git_status command_bookmarks saved_files git_views hook_previews }
+    };
+}
+pub(crate) use pane_maps;
+
 impl App {
     pub fn active_title(&self) -> String {
         let mut title = String::new();
@@ -32,16 +39,12 @@ impl App {
         let Some(index) = self.tabs.iter().position(|tab| tab.root.contains(pane)) else { return false };
         if dest.panes.contains_key(&pane) || dest.closing.is_some() || self.closing.is_some() { return false; }
         if !self.panes.contains_key(&pane) { return false; }
-        if self.running_macro.as_ref().is_some_and(|m| m.pane == Some(pane)) { self.stop_macro(t("Macro cancelled")); }
         if self.tabs[index].root != Node::Leaf(pane) {
             self.tabs[index].exclude_output_panes(&self.panes, [pane]);
         }
-        if self.search.as_ref().is_some_and(|bar| bar.pane == pane) { self.close_search(); }
         self.move_managed_resume(pane, dest);
         self.move_viewer_requests(pane, dest);
         self.move_clipboard_requests(pane, dest);
-        self.release_inspector(pane);
-        let mut item = self.panes.remove(&pane).unwrap();
         self.cancel_tab_interactions();
         dest.cancel_tab_interactions();
         let tab = if self.tabs[index].root == Node::Leaf(pane) {
@@ -54,6 +57,9 @@ impl App {
             self.tabs[index].remove_leaf(pane);
             Tab::new(Node::Leaf(pane), pane)
         };
+        if self.background_launches.contains(&pane) { dest.background_launches.push(pane); }
+        self.forget_pane_refs(pane);
+        let mut item = self.panes.remove(&pane).unwrap();
         self.move_group_launch(pane, &mut item);
         self.transfer_events(&item.route, pane, dest);
         item.status = Default::default();
@@ -61,21 +67,11 @@ impl App {
         item.screen_mask = Default::default();
         item.highlight_cache = Default::default();
         item.decoration_text = Default::default();
-        macro_rules! move_entry {
-            ($field:ident) => {
-                if let Some(entry) = self.$field.remove(&pane) { dest.$field.insert(pane, entry); }
-            };
+        macro_rules! move_entries {
+            ($($field:ident)*) => { $(if let Some(entry) = self.$field.remove(&pane) { dest.$field.insert(pane, entry); })* };
         }
-        move_entry!(offers);
+        pane_maps!(move_entries);
         self.move_prompt(pane, dest);
-        move_entry!(ssh_auth);
-        move_entry!(ssh_host_keys);
-        move_entry!(ssh_status);
-        move_entry!(ssh_forwards);
-        move_entry!(last_dirs);
-        move_entry!(git_status);
-        move_entry!(command_bookmarks);
-        move_entry!(saved_files);
         if self.viewer_reads.remove(&pane) { dest.viewer_reads.insert(pane); }
         if let Some(viewer) = self.file_viewers.remove(&pane) {
             if matches!(&*viewer.document, crate::file_viewer::Document::Image(_)) {
@@ -83,13 +79,8 @@ impl App {
             }
             dest.file_viewers.insert(pane, viewer);
         }
-        move_entry!(git_views);
-        move_entry!(hook_previews);
         self.transfers.move_to(pane, &mut dest.transfers);
         if self.workspace_dirs.remove(&pane) { dest.workspace_dirs.insert(pane); }
-        if self.type_secret_request.is_some_and(|r| r.0 == pane) { self.type_secret_request = None; }
-        if self.background_launches.contains(&pane) { dest.background_launches.push(pane); }
-        self.release_pane(pane);
         dest.panes.insert(pane, item);
         self.show_next_clipboard_write();
         dest.show_next_clipboard_write();
