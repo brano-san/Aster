@@ -17,6 +17,7 @@ pub struct Menu {
     pub entries: Vec<Entry>,
     pub at: (f32, f32),
     pub selected: Option<usize>,
+    pub(crate) width: f32,
     pub(crate) profile: Option<String>,
     pub(crate) workspace: Option<crate::workspace_panel::Id>,
     pub(crate) snippet: Option<String>,
@@ -52,9 +53,20 @@ pub(crate) fn item_progress(opened: Instant, now: Instant, item: usize) -> f32 {
 }
 
 const WIDTH: f32 = 260.0;
+pub(crate) const MAX_WIDTH: f32 = 440.0;
 const ITEM_H: f32 = 30.0;
 const SEPARATOR_H: f32 = 9.0;
-const PAD: f32 = 5.0;
+pub(crate) const PAD: f32 = 5.0;
+
+impl Entry {
+    pub(crate) fn shown_label(&self) -> &str {
+        match self {
+            Self::Item { label: Cow::Borrowed(label), .. } => crate::i18n::t(label),
+            Self::Item { label: Cow::Owned(label), .. } => label,
+            Self::Separator => "",
+        }
+    }
+}
 
 fn item(label: &'static str, action: Action, enabled: bool) -> Entry {
     Entry::Item { label: Cow::Borrowed(label), action, enabled }
@@ -101,7 +113,7 @@ impl Menu {
 }
 
 pub fn geometry(menu: &Menu, s: f32, bounds: (f32, f32)) -> MenuGeometry {
-    let w = (WIDTH * s).round().min(bounds.0);
+    let w = menu.width.max(WIDTH * s).min(MAX_WIDTH * s).round().min(bounds.0);
     let items = menu.entries.iter().filter(|e| matches!(e, Entry::Item { .. })).count();
     let separators = menu.entries.len() - items;
     let natural_height = 2.0 * PAD + items as f32 * ITEM_H + separators as f32 * SEPARATOR_H;
@@ -145,7 +157,7 @@ impl App {
     fn open_menu(&mut self, entries: Vec<Entry>, x: f32, y: f32) {
         self.overlay = None;
         self.commit_rename();
-        self.menu = Some(Menu { entries, at: (x, y), selected: None, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: self.clock() });
+        self.menu = Some(Menu { entries, at: (x, y), selected: None, width: 0.0, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: self.clock() });
         self.set_cursor(CursorIcon::Default);
         self.hover_state.menu = Default::default();
         self.dirty = true;

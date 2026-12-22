@@ -3062,12 +3062,31 @@ impl App {
         }
     }
 
+    fn menu_shortcut(&self, menu: &crate::menu::Menu, i: usize) -> String {
+        menu.shortcut_action(i).and_then(|action| self.keymap.bindings_of(action).next()).map(crate::keymap::format_binding).unwrap_or_default()
+    }
+
+    fn measure_menu<B: TextBackend>(&mut self, g: &mut Gfx<B>) {
+        let s = self.ui();
+        let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
+        let small = FontStyle::new(FontFamily::Ui, (11.0 * s).round(), false);
+        let Some(menu) = self.menu.as_ref() else { return };
+        let mut widest = 0.0f32;
+        for (i, entry) in menu.entries.iter().enumerate() {
+            widest = widest.max(g.measure(entry.shown_label(), ui) + g.measure(&self.menu_shortcut(menu, i), small));
+        }
+        let width = (widest + 3.0 * (12.0 * s).round() + 2.0 * crate::menu::PAD * s).ceil() + 1.0;
+        if let Some(menu) = self.menu.as_mut() { menu.width = width; }
+    }
+
     fn draw_menu<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: std::time::Instant) {
         use crate::menu::{item_progress, Entry};
         let layer = Layer::Menu;
         let menu = self.menu.as_ref();
         let from = self.layers.start(&mut g.dl, layer, menu.map(|menu| menu.opened_at), POP);
-        let Some(menu) = menu else { return };
+        if menu.is_none() { return; }
+        self.measure_menu(g);
+        let Some(menu) = self.menu.as_ref() else { return };
         let Some(geo) = self.menu_geometry() else { return };
         let phase = self.layers.progress(layer, UNFOLD);
         let unfolded = geo.unfolded(phase);
@@ -3092,21 +3111,17 @@ impl App {
         let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
         let small = FontStyle::new(FontFamily::Ui, (11.0 * s).round(), false);
         for (k, (i, r)) in geo.rows.iter().enumerate() {
-            let Some(Entry::Item { label, enabled, .. }) = menu.entries.get(*i) else { continue };
+            let Some(entry @ Entry::Item { enabled, .. }) = menu.entries.get(*i) else { continue };
             let row = g.dl.instances.len();
             if let Some(fill) = hover_fill(&self.hover_state.menu, *i, now, theme.accent.alpha(0x38)) {
                 g.dl.round_rect(*r, fill, (4.0 * s).round());
             }
             let ink = if *enabled { theme.text } else { theme.text_dim.alpha(0x80) };
-            let hint = menu.shortcut_action(*i).and_then(|action| self.keymap.bindings_of(action).next()).map(crate::keymap::format_binding).unwrap_or_default();
+            let hint = self.menu_shortcut(menu, *i);
             let hint_w = if hint.is_empty() { 0.0 } else { g.measure(&hint, small) };
             let pad = (12.0 * s).round();
             let y = baseline(g, *r, ui);
-            let label = match label {
-                std::borrow::Cow::Borrowed(label) => t(label),
-                std::borrow::Cow::Owned(label) => label,
-            };
-            g.text(r.x + pad, y, label, ui, ink, (r.w - hint_w - 3.0 * pad).max(0.0));
+            g.text(r.x + pad, y, entry.shown_label(), ui, ink, (r.w - hint_w - 3.0 * pad).max(0.0));
             if hint_w > 0.0 {
                 let hy = baseline(g, *r, small);
                 g.text(r.right() - pad - hint_w, hy, &hint, small, theme.text_dim, hint_w + 1.0);

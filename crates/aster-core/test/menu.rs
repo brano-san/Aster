@@ -158,7 +158,7 @@ fn the_pin_menu_reflects_state_and_skips_protected_close_targets() {
 
 #[test]
 fn the_menu_stays_inside_the_window() {
-    let menu = Menu { entries: vec![Entry::Separator; 3], at: (990.0, 690.0), selected: None, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: std::time::Instant::now() };
+    let menu = Menu { entries: vec![Entry::Separator; 3], at: (990.0, 690.0), selected: None, width: 0.0, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: std::time::Instant::now() };
     let geo = geometry(&menu, 1.0, (1000.0, 700.0));
     assert!(geo.frame.right() <= 1000.0 && geo.frame.bottom() <= 700.0);
 }
@@ -248,4 +248,26 @@ fn the_terminal_menu_offers_line_controls_only_for_serial_panes() {
     a.open_terminal_menu(200.0, 150.0);
     let items = labels(&a);
     assert!(actions.iter().all(|label| items.contains(&(*label, true))));
+}
+
+#[test]
+fn a_menu_grows_to_fit_its_longest_row_but_never_past_the_window() {
+    let mut a = crate::support::ready(Config::default());
+    a.set_viewport(1184, 792, 1.0);
+    a.chrome = a.tab_chrome();
+    a.open_menu(vec![item("A label that needs more than the usual width", Action::CopySecret, true)], 100.0, 40.0);
+    let mut g = aster_gfx::text::Gfx::new(crate::support::Mono, 512);
+    a.frame(&mut g, false);
+    let geo = a.menu_geometry().unwrap();
+    assert_eq!(geo.frame.w, 44.0 * 8.0 + 36.0 + 10.0 + 1.0);
+    assert!(geo.frame.right() <= 1184.0);
+    a.menu.as_mut().unwrap().entries = vec![item("Copy", Action::CopySecret, true)];
+    a.frame(&mut g, false);
+    assert_eq!(a.menu_geometry().unwrap().frame.w, 260.0);
+    a.menu.as_mut().unwrap().entries = vec![Entry::Item { label: Cow::Owned("x".repeat(400)), action: Action::Copy, enabled: false }];
+    a.frame(&mut g, false);
+    assert_eq!(a.menu_geometry().unwrap().frame.w, 440.0);
+    a.set_viewport(300, 200, 1.0);
+    a.frame(&mut g, false);
+    assert_eq!(a.menu_geometry().unwrap().frame.w, 300.0);
 }

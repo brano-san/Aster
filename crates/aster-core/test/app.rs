@@ -447,6 +447,7 @@ fn menu_motion_ends_after_unfold_and_ghost_fade() {
     let (mut a, mut gfx) = app();
     a.open_terminal_menu(100.0, 100.0);
     let opened = a.menu.as_ref().unwrap().opened_at;
+    a.frame_at(&mut gfx, false, opened);
     let geo = a.menu_geometry().unwrap();
     a.frame_at(&mut gfx, false, opened + UNFOLD / 2);
     assert!(a.motion);
