@@ -5,6 +5,7 @@ pub mod child_pipe;
 pub mod config_lock;
 pub mod chunk_reader;
 pub mod host;
+pub mod key_layout;
 pub mod window_wake;
 mod host_backlog;
 pub mod graphics_file;

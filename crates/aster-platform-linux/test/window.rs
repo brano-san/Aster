@@ -22,6 +22,14 @@ fn ctrl_letters_become_control_characters_and_alt_text_gets_an_escape() {
 fn keys_map_by_us_position_so_hotkeys_work_on_any_layout() {
     let k = map_key(PhysicalKey::Code(KeyCode::KeyT), &WinitKey::Character("е".into()));
     assert_eq!(k, Key::Char('T'));
+    for (code, symbol, expected) in [
+        (KeyCode::KeyC, "с", 'C'), (KeyCode::Slash, ".", '/'), (KeyCode::KeyI, "c", 'C'), (KeyCode::KeyQ, "a", 'A'), (KeyCode::Semicolon, "m", 'M'),
+        (KeyCode::Digit1, "&", '1'), (KeyCode::KeyQ, "/", 'Q'), (KeyCode::KeyW, "'", 'W'), (KeyCode::IntlBackslash, "<", '<'),
+    ] {
+        assert_eq!(map_key(PhysicalKey::Code(code), &WinitKey::Character(symbol.into())), Key::Char(expected));
+    }
+    assert_eq!(position_char(PhysicalKey::Code(KeyCode::KeyI)), Some('I'));
+    assert_eq!(position_char(PhysicalKey::Code(KeyCode::IntlBackslash)), None);
     assert_eq!(map_key(PhysicalKey::Code(KeyCode::Equal), &WinitKey::Character("=".into())), Key::Char('='));
     assert_eq!(map_key(PhysicalKey::Code(KeyCode::F11), &WinitKey::Named(NamedKey::F11)), Key::F(11));
     assert_eq!(map_key(PhysicalKey::Code(KeyCode::ShiftLeft), &WinitKey::Named(NamedKey::Shift)), Key::Shift);

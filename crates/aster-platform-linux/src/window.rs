@@ -5,6 +5,7 @@ use aster_core::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, Past
 use aster_core::keyboard_protocol::FunctionalKey;
 use aster_core::notifications::Notification;
 use aster_gfx::render::Rect;
+use aster_platform::key_layout::layout_char;
 use aster_platform::monitors::{choose_monitor, correct_offscreen, monitor_at, Bounds, Monitor};
 use aster_platform::{dock_rect, DockSlide, DockSpec, Edge, Placement, PlatformError, Waker, Window, WindowHandler, WindowId, WindowOptions, WindowSystem};
 use std::cell::{Cell, RefCell};
@@ -453,14 +454,30 @@ pub(crate) fn map_key(physical: PhysicalKey, unmodified: &WinitKey) -> Key {
             return k;
         }
     }
-    if let PhysicalKey::Code(code) = physical {
+    let position = position_char(physical);
+    if let (PhysicalKey::Code(code), None) = (physical, position) {
         if let Some(k) = us_position(code) {
             return k;
         }
     }
+    let symbol = match unmodified {
+        WinitKey::Character(text) => text.chars().next().filter(|c| c.len_utf8() == text.len()),
+        _ => None,
+    };
+    if let Some(c) = layout_char(position, symbol) {
+        return Key::Char(c);
+    }
     match unmodified {
         WinitKey::Character(text) => text.chars().next().filter(|c| c.is_ascii_graphic()).map_or(Key::Other, |c| Key::Char(c.to_ascii_uppercase())),
         _ => Key::Other,
+    }
+}
+
+fn position_char(physical: PhysicalKey) -> Option<char> {
+    let PhysicalKey::Code(code) = physical else { return None };
+    match us_position(code) {
+        Some(Key::Char(c)) => Some(c),
+        _ => None,
     }
 }
 
@@ -493,7 +510,7 @@ fn keypad_center(resolved: &WinitKey) -> FunctionalKey {
 
 fn key_details(event: &winit::event::KeyEvent, key: Key, mods: Mods, locks: u8) -> aster_core::keyboard_protocol::KeyDetails {
     let char_of = |key: &WinitKey| match key { WinitKey::Character(s) => s.chars().next(), _ => None };
-    let base = match key { Key::Char(c) => Some(c.to_ascii_lowercase()), _ => None };
+    let base = position_char(event.physical_key).map(|c| c.to_ascii_lowercase());
     let functional = match event.physical_key {
         PhysicalKey::Code(code) => match code {
             KeyCode::Numpad5 => Some(keypad_center(&event.logical_key)),
