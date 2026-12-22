@@ -158,6 +158,10 @@ impl Graphics {
     }
 
     pub(crate) fn clear(&mut self, alt: bool) { self.screens[usize::from(alt)] = Screen::default(); self.partial = None; self.prune(); }
+    pub(crate) fn on_screen(&self, alt: bool) -> Vec<(u64, u32, i32, usize)> {
+        self.screens[usize::from(alt)].placements.iter().filter(|p| p.row + p.cells[1] as i32 > 0).map(|p| (p.key,p.placement,p.row,p.remaining)).collect()
+    }
+
     pub(crate) fn placed(&self, alt: bool) -> bool { !self.screens[usize::from(alt)].placements.is_empty() }
 
     pub(crate) fn shift(&mut self, alt: bool, range: std::ops::Range<i32>, delta: i32, history: usize) {

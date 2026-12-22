@@ -16,6 +16,7 @@ mod graphics_stream;
 pub mod multiplexer;
 pub mod matched_lines;
 mod command_handler;
+mod repeat_cycle;
 mod utf8_boundary;
 mod sync_output;
 pub use sync_output::SyncDeadline;
@@ -683,7 +684,7 @@ impl Terminal {
         let notify = !self.listener.replaying.load(Ordering::Relaxed);
         let mut handler = command_handler::HandlerWithMarks {
             clusters: &mut self.clusters, progress: &mut self.progress, detect_progress: self.detect_progress && notify && !saved && !private,
-            grid_mask: &mut self.grid_mask, private, search: self.search.as_mut(), term: &mut self.term, graphics: &mut self.graphics, archive: &mut self.archive, scrollback: self.options.scrollback, view: 0, repeat: 0, skip: 0, rewind: &mut self.rewind, marks: &mut self.marks, region: &mut self.scroll_region,
+            grid_mask: &mut self.grid_mask, private, search: self.search.as_mut(), term: &mut self.term, graphics: &mut self.graphics, archive: &mut self.archive, scrollback: self.options.scrollback, view: 0, repeat: 0, skip: 0, cycle: None, rewind: &mut self.rewind, marks: &mut self.marks, region: &mut self.scroll_region,
             history_coordinates: &mut self.history_coordinates, listener: &self.listener, output_seq, announcements: self.announcements.as_mut().filter(|_| notify), keyboard: &mut self.keyboard, inspection: self.inspection.as_deref_mut(), matched: self.matched_lines.as_deref_mut().filter(|_| notify), protected: self.protected_output.as_deref(),
         };
         if let Some((lines, column)) = motion {
@@ -704,6 +705,7 @@ impl Terminal {
                         handler.repeat = count;
                         parser.advance(&mut handler, &bytes[end - 1..end]);
                         handler.repeat = 0;
+                        handler.cycle = None;
                         consumed = end;
                     }
                     return;

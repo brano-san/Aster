@@ -59,6 +59,8 @@ impl Clusters {
         Some(Point::new(cursor.point.line, Column(col)))
     }
 
+    pub fn state(&self) -> (Option<Point>, String) { (self.last, self.text.clone()) }
+
     pub fn start(&mut self, term: &Term<Listener>) {
         self.last = Self::previous(term);
         self.text.clear();

@@ -26,6 +26,7 @@ pub(crate) struct HandlerWithMarks<'a> {
     pub(crate) view: usize,
     pub(crate) repeat: usize,
     pub(crate) skip: usize,
+    pub(crate) cycle: Option<crate::repeat_cycle::RepeatCycle>,
     pub(crate) rewind: &'a mut crate::rewind::Ring,
     pub(crate) marks: &'a mut Marks,
     pub(crate) region: &'a mut Range<i32>,
@@ -81,13 +82,8 @@ impl HandlerWithMarks<'_> {
 
     fn redundant_repeats(&self, c: char, count: usize) -> usize {
         let columns = self.term.columns();
-        let mut row = columns / c.width().unwrap_or(0).max(1);
-        let mut limit = repeat_limit(columns, self.term.screen_lines());
-        if self.clusters.enabled() && crate::graphemes::joins(c) {
-            row = columns / 2 * crate::graphemes::LIMIT;
-            limit *= crate::graphemes::LIMIT;
-        }
-        count.saturating_sub(limit) / row * row
+        let row = columns / c.width().unwrap_or(0).max(1);
+        count.saturating_sub(repeat_limit(columns, self.term.screen_lines())) / row * row
     }
 
     fn input_cell(&mut self, c: char) {
@@ -265,7 +261,16 @@ impl Handler for HandlerWithMarks<'_> {
         use crate::graphemes::{Clusters, Input};
         if self.repeat != 0 {
             let count = std::mem::take(&mut self.repeat);
-            self.skip = self.redundant_repeats(c, count);
+            if self.clusters.enabled() && crate::graphemes::joins(c) {
+                let clusters = if c.width() == Some(0) { 1 } else { self.term.columns() / 2 };
+                self.cycle = Some(crate::repeat_cycle::RepeatCycle::new(clusters * crate::graphemes::LIMIT, count));
+            } else { self.skip = self.redundant_repeats(c, count); }
+        }
+        if self.skip == 0 {
+            if let Some(cycle) = &mut self.cycle {
+                let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+                self.skip = cycle.redundant(self.term, self.clusters, || self.graphics.on_screen(alt));
+            }
         }
         if self.skip != 0 {
             self.skip -= 1;

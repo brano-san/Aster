@@ -169,6 +169,7 @@ fn bounded_repeats_show_the_same_screen_as_every_repeat_would() {
         let symbol = *random.pick(&["x", "界", "é", "e\u{301}", "\u{1f3fd}", "\u{1f1e6}", "\u{1112}", "\u{200d}"]);
         let last = symbol.chars().last().unwrap();
         let count = 1 + random.below(size.cols * (size.rows + 9)) + if random.below(3) == 0 { random.below(9000) } else { 0 };
+        let times = 1 + random.below(3);
         let start = |scrollback| {
             let mut t = terminal(size, scrollback);
             t.feed(setup.as_bytes());
@@ -176,15 +177,38 @@ fn bounded_repeats_show_the_same_screen_as_every_repeat_would() {
             t
         };
         let mut every = start(300);
-        every.feed(last.to_string().repeat(count).as_bytes());
+        every.feed(last.to_string().repeat(count * times).as_bytes());
         let mut bounded = start(300);
         let sequence = format!("{}{count}{}", random.pick(&["\x1b[", "\x1b[\0", "\x1b]2;x\x1b[", "\x1bP+x\x1b\x1b["]), random.pick(&["b", ";7b", ":3b", "\0b"]));
         let step = 1 + random.below(sequence.len());
-        for chunk in sequence.as_bytes().chunks(step) { bounded.feed(chunk); }
+        for chunk in sequence.repeat(times).as_bytes().chunks(step) { bounded.feed(chunk); }
         assert_eq!(bounded.term.grid().cursor, every.term.grid().cursor, "{count} of {symbol:?} after {setup:?}");
         assert!(visible_cells(&bounded) == visible_cells(&every), "{count} of {symbol:?} after {setup:?}\n{}\n{}", bounded.debug_dump(), every.debug_dump());
         grid::check(&mut bounded);
     });
+}
+
+#[test]
+fn joined_repeats_stop_once_a_whole_period_leaves_the_screen_unchanged() {
+    let size = Size::new(40, 10);
+    let period = 20 * graphemes::LIMIT;
+    for (symbol, limit) in [("\u{1f3fd}", 14 * period + 20 * 3 * period), ("\u{1f1e6}", 14 * period + 20 * 3 * period), ("\u{1112}", 14 * period + 20 * 3 * period), ("\u{1112}\u{1161}", 20 * 3 * graphemes::LIMIT)] {
+        for setup in ["\x1b[?2027h", "\x1b[?2027h\x1b[3;7r\x1b[5;1H", "\x1b[?2027h\x1b[?1049h", "\x1b[?2027h\x1b[?7l"] {
+            let last = symbol.chars().last().unwrap();
+            let mut bounded = terminal(size, 100);
+            bounded.feed(format!("top{setup}{symbol}").as_bytes());
+            let mut every = terminal(size, 100);
+            every.feed(format!("top{setup}{symbol}").as_bytes());
+            every.feed(last.to_string().repeat(2 * 20_001).as_bytes());
+            bounded.feed("\x1b[20001b".repeat(2).as_bytes());
+            assert!(visible_cells(&bounded) == visible_cells(&every), "{symbol:?} after {setup:?}");
+            assert_eq!(bounded.term.grid().cursor, every.term.grid().cursor);
+            command_handler::INPUTS.set(0);
+            bounded.feed("\x1b[65535b".repeat(20).as_bytes());
+            let inputs = command_handler::INPUTS.get();
+            assert!(inputs <= limit, "{inputs} inputs for {symbol:?} after {setup:?}");
+        }
+    }
 }
 
 #[test]
