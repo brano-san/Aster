@@ -2868,6 +2868,27 @@ fn a_reset_shortcut_stays_reset_after_reload() {
 }
 
 #[test]
+fn choosing_a_scheme_updates_open_and_stashed_color_pages() {
+    for stashed in [false, true] {
+        let mut a = app();
+        a.open_default_tab();
+        a.run(Action::SettingsTab(PAGES.iter().position(|page| *page == COLORS).unwrap()));
+        let current = a.current_scheme().to_owned();
+        let chosen = a.scheme_names().into_iter().find(|name| *name != current).unwrap();
+        if stashed { a.activate(0); a.track_tab(); }
+        assert_eq!(a.settings.is_none(), stashed);
+        a.take_effects();
+        a.run(Action::SelectColorScheme);
+        a.choose(crate::overlay::OverlayKind::Schemes, chosen.clone());
+        assert_eq!(a.current_scheme(), chosen);
+        assert_eq!(a.palette, a.extended_palette(a.scheme(&chosen).unwrap()));
+        let page = a.settings.as_ref().or(a.settings_stash.as_ref()).unwrap();
+        assert_eq!(page.effective_scheme, chosen);
+        assert!(saved(&mut a).is_some());
+    }
+}
+
+#[test]
 fn a_failed_font_style_list_is_reported_and_requested_again() {
     let mut a = App::new(Config::default(), vec![], true, None, std::sync::Arc::new(|| {}));
     a.open_settings();
@@ -2883,4 +2904,42 @@ fn a_failed_font_style_list_is_reported_and_requested_again() {
     a.font_faces_failed(&family, "no thread");
     assert!(a.settings.as_ref().unwrap().notice.as_ref().unwrap().contains("no thread"));
     assert_eq!(requested(&mut a), Some(family));
+}
+
+#[test]
+fn system_action_errors_are_shown_with_and_without_the_settings_page() {
+    let reports: [fn(&mut App, &str); 5] = [App::installation_error, App::start_menu_shortcut_error, App::launcher_error, App::default_terminal_error, App::settings_file_error];
+    for report in reports {
+        let mut a = app();
+        a.open_default_tab();
+        report(&mut a, "broken disk");
+        assert!(a.tab_toast.as_ref().is_some_and(|toast| toast.text.contains("broken disk")));
+        a.tab_toast = None;
+        a.run(Action::Settings);
+        report(&mut a, "broken disk");
+        assert!(a.settings.as_ref().unwrap().notice.as_ref().is_some_and(|notice| notice.contains("broken disk")));
+        assert!(a.tab_toast.is_none());
+    }
+}
+
+#[test]
+fn layout_profile_rows_follow_the_interface_language() {
+    let mut a = app();
+    let mut config = a.config.clone();
+    config.profiles.push(Profile {
+        id: "layout".into(), name: "Desk".into(),
+        layout: Some(crate::session::ProfileLayout::Pane { profile: "local:a".into(), cwd: None, options: Default::default() }),
+        ..Default::default()
+    });
+    a.set_config(config.clone());
+    a.run(Action::Settings);
+    let detail = |a: &App| a.settings.as_ref().unwrap().profiles.iter().find(|row| row.id == "layout").unwrap().detail_text().to_owned();
+    assert_eq!(detail(&a), "Layout");
+    config.appearance.language = "ru".into();
+    a.set_config(config);
+    let translated = detail(&a);
+    let expected = crate::i18n::t("Layout").to_owned();
+    crate::i18n::set_language("en");
+    assert_ne!(expected, "Layout");
+    assert_eq!(translated, expected);
 }

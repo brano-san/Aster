@@ -77,7 +77,7 @@ impl App {
         let mut rows: Vec<_> = self.profiles.iter().enumerate().map(|(i, p)| {
             let (badge, tint) = self.profile_badge(i);
             let detail = match p.kind() {
-                ProfileKind::Layout => t("Layout").to_owned(),
+                ProfileKind::Layout => String::new(),
                 ProfileKind::Ssh => format!("ssh {}", p.ssh.as_deref().unwrap_or_default()),
                 ProfileKind::Serial => format!("serial {}", p.serial.as_deref().unwrap_or_default()),
                 ProfileKind::Socket => p.socket.clone().unwrap_or_default(),
@@ -91,7 +91,7 @@ impl App {
                 }
             };
             ProfileRow {
-                id: p.id.clone(), name: p.name.clone(), group: p.group.clone(), badge: badge.into_owned(), tint, detail,
+                id: p.id.clone(), name: p.name.clone(), group: p.group.clone(), badge: badge.into_owned(), tint, detail, layout: p.layout.is_some(),
                 source: BuiltinSource::of(p),
                 default: default.as_deref() == Some(&p.id), hidden: self.config.profile_hidden(p),
             }

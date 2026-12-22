@@ -195,7 +195,7 @@ pub(crate) fn filtered_tree(groups: &[ProfileGroup], profiles: &[ProfileRow], co
                 TreeKind::Header(h) => h.label(groups).to_owned(),
                 TreeKind::Profile(k) => {
                     let p = &profiles[*k];
-                    format!("shell {} {} {} {}", p.name, p.id, p.detail, p.group.as_deref().unwrap_or_default())
+                    format!("shell {} {} {} {}", p.name, p.id, p.detail_text(), p.group.as_deref().unwrap_or_default())
                 }
                 TreeKind::NewGroup => format!("New group {}", t("New group")),
                 TreeKind::NewProfile => format!("New profile add create {} {}", t("New profile"), t("Create")),

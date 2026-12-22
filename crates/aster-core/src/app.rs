@@ -1042,7 +1042,7 @@ impl App {
         self.restyle();
     }
 
-    fn extended_palette(&self, palette: Palette) -> Palette {
+    pub(crate) fn extended_palette(&self, palette: Palette) -> Palette {
         let palette = palette.with_faint_opacity(self.config.font.faint_opacity);
         if self.config.colors.generate_256 { palette.with_extended_colors(self.config.colors.harmonious) } else { palette }
     }
@@ -1106,10 +1106,11 @@ impl App {
 
     fn apply_scheme(&mut self, name: String) {
         if self.scheme(&name).is_none() { return self.cancel_scheme_preview(); }
-        let tab = self.scheme_preview.take().map_or_else(|| self.active_scheme_tab(), |(tab, _)| tab);
         if self.config.read_only() { return self.warn_read_only_config(); }
-        *tab.name_mut(&mut self.config.appearance) = name;
-        self.restyle();
+        let tab = self.scheme_preview.as_ref().map_or_else(|| self.active_scheme_tab(), |(tab, _)| *tab);
+        let mut config = self.config.clone();
+        *tab.name_mut(&mut config.appearance) = name;
+        self.set_config(config);
         self.push_save_config();
     }
     pub fn config(&self) -> &Config {

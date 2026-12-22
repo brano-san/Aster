@@ -3574,7 +3574,7 @@ impl App {
                 g.text(x, y, &profile.name, ui, if profile.hidden { theme.text_dim } else { theme.text }, label.w);
                 let detail = Rect::new(x, label.bottom() - s, (action.x - x - 8.0 * s).max(0.0), rect.bottom() - label.bottom() - 3.0 * s);
                 let y = baseline(g, detail, small);
-                let text = if profile.hidden && profile.default { t("The + button still opens this profile") } else { &profile.detail };
+                let text = if profile.hidden && profile.default { t("The + button still opens this profile") } else { profile.detail_text() };
                 g.text(x, y, hint.unwrap_or(text), small, if hint.is_some() { theme.accent } else { theme.text_dim }, detail.w);
                 action_button(g, "▶");
             }

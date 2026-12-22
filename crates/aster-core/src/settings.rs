@@ -709,9 +709,16 @@ pub struct ProfileRow {
     pub id: String,
     pub name: String,
     pub detail: String,
+    pub layout: bool,
     pub source: Option<crate::builtin_sources::BuiltinSource>,
     pub default: bool,
     pub hidden: bool,
+}
+
+impl ProfileRow {
+    pub(crate) fn detail_text(&self) -> &str {
+        if self.layout { t("Layout") } else { &self.detail }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1870,17 +1877,11 @@ impl App {
     }
 
     pub fn installation_error(&mut self, error: &str) {
-        if let Some(page) = self.settings.as_mut() {
-            page.notice = Some(crate::installation::failed(true, error));
-            self.dirty = true;
-        }
+        self.settings_notice(crate::installation::failed(true, error));
     }
 
     pub fn start_menu_shortcut_error(&mut self, error: &str) {
-        if let Some(page) = self.settings.as_mut() {
-            page.notice = Some(tf("Could not update the shortcut: {error}", &[("error", error)]));
-            self.dirty = true;
-        }
+        self.settings_notice(tf("Could not update the shortcut: {error}", &[("error", error)]));
     }
 
     pub fn set_config_encrypted(&mut self, encrypted: bool) {
@@ -1918,10 +1919,7 @@ impl App {
     }
 
     pub fn launcher_error(&mut self, error: &str) {
-        if let Some(page) = self.settings.as_mut() {
-            page.notice = Some(tf("Could not update the applications menu: {error}", &[("error", error)]));
-            self.dirty = true;
-        }
+        self.settings_notice(tf("Could not update the applications menu: {error}", &[("error", error)]));
     }
 
     pub fn set_default_terminal_state(&mut self, state: crate::default_terminal::State) {
@@ -1941,7 +1939,10 @@ impl App {
     }
 
     pub fn default_terminal_error(&mut self, error: &str) {
-        let message = tf("Could not change the default terminal: {error}", &[("error", error)]);
+        self.settings_notice(tf("Could not change the default terminal: {error}", &[("error", error)]));
+    }
+
+    fn settings_notice(&mut self, message: String) {
         if let Some(page) = self.settings.as_mut() {
             page.notice = Some(message);
         } else {
@@ -1951,10 +1952,7 @@ impl App {
     }
 
     pub fn settings_file_error(&mut self, error: &str) {
-        if let Some(page) = self.settings.as_mut() {
-            page.notice = Some(tf("Could not open the defaults: {error}", &[("error", error)]));
-            self.dirty = true;
-        }
+        self.settings_notice(tf("Could not open the defaults: {error}", &[("error", error)]));
     }
 
     pub(crate) fn open_settings(&mut self) {
