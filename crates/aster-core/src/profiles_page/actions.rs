@@ -292,8 +292,10 @@ impl App {
     }
 
     pub(crate) fn profile_tree_click(&mut self, item: usize, row: Rect, x: f32, y: f32) {
-        let action = row_action(row, self.ui()).contains(x, y) && self.settings.as_ref().and_then(|p| p.tree_at(item)).is_some_and(|r| {
-            matches!(r.kind, TreeKind::Profile(_) | TreeKind::Header(Header::Group(_) | Header::Source(_)))
+        let action = row_action(row, self.ui()).contains(x, y) && self.settings.as_ref().is_some_and(|page| match page.tree_at(item).map(|r| &r.kind) {
+            Some(TreeKind::Header(header @ Header::Group(_))) => header.group_index(&page.groups).is_some(),
+            Some(TreeKind::Profile(_) | TreeKind::Header(Header::Source(_))) => true,
+            _ => false,
         });
         self.activate_tree(item, action);
     }

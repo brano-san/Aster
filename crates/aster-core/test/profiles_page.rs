@@ -617,3 +617,28 @@ fn presented_profile_fields_can_still_be_cleared() {
     assert!(edited.quick_select_patterns.is_empty());
     assert_eq!(edited.logging.folder, None);
 }
+
+#[test]
+fn a_group_without_a_declaration_is_listed_like_in_the_profile_picker() {
+    let mut profiles: Vec<Profile> = ["one", "two", "three"].map(|id| Profile::new(id, id, "shell", &[])).into();
+    for profile in &mut profiles { profile.builtin = false; }
+    profiles[0].group = Some(" Lost ".into());
+    profiles[1].group = Some("Alpha".into());
+    profiles[2].group = Some("  ".into());
+    let config = Config { groups: vec![group("a", "Alpha", "")], profiles: profiles.clone(), ..Default::default() };
+    let app = crate::app::App::new(config, profiles, true, None, std::sync::Arc::new(|| {}));
+    let page = app.fresh_settings_page();
+    let rows = tree(&page.groups, &page.profiles, &BTreeSet::new(), "", false);
+    let listed = |id: &str| {
+        let at = rows.iter().position(|r| matches!(r.kind, TreeKind::Profile(i) if page.profiles[i].id == id)).unwrap();
+        rows[..at].iter().rev().find_map(|r| if let TreeKind::Header(h) = &r.kind { Some(h.clone()) } else { None }).unwrap()
+    };
+    assert_eq!(listed("one"), Header::Group("Lost".into()));
+    assert_eq!(listed("two"), Header::Group("a".into()));
+    assert_eq!(listed("three"), Header::Ungrouped);
+    let picks = app.profile_picks();
+    for id in ["one", "two"] {
+        let pick = picks.iter().find(|p| p.value.ends_with(id) || p.label == id).unwrap();
+        assert_eq!(pick.group, listed(id).label(&page.groups));
+    }
+}

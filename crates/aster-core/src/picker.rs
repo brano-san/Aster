@@ -203,7 +203,7 @@ pub fn detail(p: &Profile) -> String {
 }
 
 fn group_of(p: &Profile, paths: &mut crate::group_index::Paths) -> (u32, String) {
-    if let Some(group) = p.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+    if let Some(group) = crate::group_index::assigned(p.group.as_deref()) {
         return (3, paths.name(group));
     }
     let section = ProfileSection::of(p);

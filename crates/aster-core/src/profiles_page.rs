@@ -92,8 +92,9 @@ impl TreeRow {
 
 fn profile_header(groups: &[ProfileGroup], index: &crate::group_index::Index<'_>, row: &ProfileRow) -> Header {
     if let Some(source) = row.source { return Header::Source(source); }
-    let group = row.group.as_deref().and_then(|name| index.named(name.trim()).map(|i| &groups[i]));
-    group.map_or(Header::Ungrouped, |g| Header::Group(group_key(g).into()))
+    crate::group_index::assigned(row.group.as_deref()).map_or(Header::Ungrouped, |name| {
+        Header::Group(index.named(name).map_or(name, |i| group_key(&groups[i])).into())
+    })
 }
 
 fn shown_groups(groups: &[ProfileGroup], children: &[Vec<usize>], members: &BTreeMap<Header, Vec<usize>>, counts: &BTreeMap<Header, usize>, show_hidden: bool) -> Vec<bool> {
@@ -161,6 +162,13 @@ pub(crate) fn filtered_tree(groups: &[ProfileGroup], profiles: &[ProfileRow], co
             rows.extend(profiles.into_iter().map(|i| TreeRow { kind: TreeKind::Profile(i), depth: depth + 1 }));
             pending.extend(children[i].iter().rev().map(|&child| (child, depth + 1)));
         }
+    }
+    let mut undeclared: Vec<_> = members.keys().filter(|header| matches!(header, Header::Group(_)) && header.group_index(groups).is_none()).cloned().collect();
+    undeclared.sort_by_cached_key(|header| header.label(groups).to_lowercase());
+    for header in undeclared {
+        let Some(profiles) = members.remove(&header).filter(|profiles| !profiles.is_empty()) else { continue };
+        rows.push(TreeRow { kind: TreeKind::Header(header), depth: 0 });
+        rows.extend(profiles.into_iter().map(|i| TreeRow { kind: TreeKind::Profile(i), depth: 1 }));
     }
     rows.push(TreeRow { kind: TreeKind::NewGroup, depth: 0 });
     for header in std::iter::once(Header::Ungrouped).chain(BuiltinSource::ALL.map(Header::Source)) {

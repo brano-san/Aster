@@ -1,6 +1,10 @@
 use crate::profile::ProfileGroup;
 use std::collections::HashMap;
 
+pub(crate) fn assigned(group: Option<&str>) -> Option<&str> {
+    group.map(str::trim).filter(|name| !name.is_empty())
+}
+
 pub(crate) struct Paths<'a> {
     groups: &'a [ProfileGroup],
     index: Index<'a>,
