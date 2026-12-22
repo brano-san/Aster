@@ -1,13 +1,13 @@
 use super::editor::ProfileEditor;
 use super::layout::{choice_trigger, editor_layout, field_control, profile_editor_layout, row_action, EditorHit, EditorLayout};
-use super::{delete_group, kind_label, ChoiceMenu, GroupEditor, Header, TreeKind, KINDS};
+use super::{delete_group, ChoiceMenu, GroupEditor, Header, TreeKind};
 use crate::app::{App, Effect, SETTINGS_PANE};
 use crate::builtin_sources::BuiltinSource;
 use crate::config::Config;
 use crate::i18n::{t, tf};
 use crate::input::{Key, Mods};
 use crate::overlay::{OverlayKind, Pick};
-use crate::profile::Profile;
+use crate::profile::{Profile, ProfileKind};
 use crate::settings::{ProfileRow, SettingsPage};
 use aster_gfx::render::Rect;
 
@@ -76,12 +76,12 @@ impl App {
         let default = self.default_profile_ref().map(|p| p.id.clone());
         let mut rows: Vec<_> = self.profiles.iter().enumerate().map(|(i, p)| {
             let (badge, tint) = self.profile_badge(i);
-            let detail = match (&p.ssh, &p.serial, &p.socket) {
-                _ if p.layout.is_some() => t("Layout").to_owned(),
-                (Some(dest), _, _) => format!("ssh {dest}"),
-                (_, Some(spec), _) => format!("serial {spec}"),
-                (_, _, Some(address)) => address.clone(),
-                _ => {
+            let detail = match p.kind() {
+                ProfileKind::Layout => t("Layout").to_owned(),
+                ProfileKind::Ssh => format!("ssh {}", p.ssh.as_deref().unwrap_or_default()),
+                ProfileKind::Serial => format!("serial {}", p.serial.as_deref().unwrap_or_default()),
+                ProfileKind::Socket => p.socket.clone().unwrap_or_default(),
+                ProfileKind::Local => {
                     let mut detail = p.command.clone();
                     for (i, arg) in p.args.iter().enumerate() {
                         detail.push(' ');
@@ -198,12 +198,12 @@ impl App {
         }
     }
 
-    fn open_defaults(&mut self, kind: &'static str) {
+    fn open_defaults(&mut self, kind: ProfileKind) {
         let schemes = self.scheme_names();
         let ports = self.detected_serial_ports();
         let Some(page) = self.settings.as_mut() else { return };
         let values = page.group_editor.as_ref().map_or(&self.config.profile_defaults, |g| &g.defaults);
-        let mut editor = ProfileEditor::defaults(kind, &values.get(kind).cloned().unwrap_or_default(), &self.config, &schemes, &ports);
+        let mut editor = ProfileEditor::defaults(kind, &kind.defaults(values).cloned().unwrap_or_default(), &self.config, &schemes, &ports);
         editor.set_jump_profiles(&self.profiles);
         editor.set_algorithm_catalog(self.ssh_algorithm_catalog.clone());
         page.editor = Some(editor);
@@ -379,13 +379,13 @@ impl App {
     }
 
 
-    pub(super) fn reset_defaults(&mut self, kind: &'static str) {
-        if !self.confirm_profile_delete(format!("defaults/{kind}"), tf("Press Del again to reset {type} defaults", &[("type", kind_label(kind))])) { return; }
+    pub(super) fn reset_defaults(&mut self, kind: ProfileKind) {
+        if !self.confirm_profile_delete(format!("defaults/{}", kind.key()), tf("Press Del again to reset {type} defaults", &[("type", kind.label())])) { return; }
         if let Some(group) = self.settings.as_mut().and_then(|p| p.group_editor.as_mut()) {
-            group.defaults.remove(kind);
+            group.defaults.remove(kind.key());
         } else {
             let mut config = self.config.clone();
-            config.profile_defaults.remove(kind);
+            config.profile_defaults.remove(kind.key());
             if !config.keeps_profile_defaults() {
                 return self.toast(inherited_defaults(), crate::app::TOAST);
             }
@@ -436,12 +436,12 @@ impl App {
                     Err(error) => { editor.error = Some(error); return; }
                 };
                 if page.group_editor.is_none() {
-                    config.profile_defaults.insert(kind.into(), defaults.clone());
+                    config.profile_defaults.insert(kind.key().into(), defaults.clone());
                     if !config.keeps_profile_defaults() { editor.error = Some(inherited_defaults()); return; }
                 }
                 page.editor = None;
                 page.defaults_kind = None;
-                if let Some(group) = &mut page.group_editor { group.defaults.insert(kind.into(), defaults); return; }
+                if let Some(group) = &mut page.group_editor { group.defaults.insert(kind.key().into(), defaults); return; }
             } else {
                 let mut profile = match editor.profile_result() {
                     Ok(p) => p,
@@ -573,8 +573,8 @@ impl App {
             Key::Tab => group.focus = (group.focus + 1) % 8,
             Key::Up => group.focus = group.focus.saturating_sub(1),
             Key::Down => group.focus = (group.focus + 1).min(7),
-            Key::Enter if group.focus >= 4 => { let kind = KINDS[group.focus - 4]; self.open_defaults(kind); }
-            Key::Delete if group.focus >= 4 => { let kind = KINDS[group.focus - 4]; self.reset_defaults(kind); }
+            Key::Enter if group.focus >= 4 => { let kind = ProfileKind::WITH_DEFAULTS[group.focus - 4]; self.open_defaults(kind); }
+            Key::Delete if group.focus >= 4 => { let kind = ProfileKind::WITH_DEFAULTS[group.focus - 4]; self.reset_defaults(kind); }
             Key::Left | Key::Right if group.focus == 1 => {
                 group.cycle_parent(&page.groups, if key == Key::Left { -1 } else { 1 });
             }
@@ -618,7 +618,7 @@ impl App {
                 } else if let Some(g) = &mut page.group_editor {
                     g.focus = i;
                     if i == 1 { g.open_parent_choice(&page.groups); }
-                    if i >= 4 { self.open_defaults(KINDS[i - 4]); }
+                    if i >= 4 { self.open_defaults(ProfileKind::WITH_DEFAULTS[i - 4]); }
                 }
             }
             None => {}

@@ -28,7 +28,7 @@ fn tree_orders_groups_by_name_and_indents_nested_profiles() {
         header("a"), header("rack"), Profile(1), header("z"), NewGroup,
         Header(super::Header::Ungrouped), Profile(2), NewProfile,
         Header(super::Header::Source(BuiltinSource::Shells)), Profile(3), Header(super::Header::Source(BuiltinSource::SshConfig)), Profile(4), Header(super::Header::Source(BuiltinSource::SerialPorts)), Profile(0),
-        DefaultsHeader, Defaults("local"), Defaults("ssh"), Defaults("serial"), Defaults("socket"),
+        DefaultsHeader, Defaults(ProfileKind::Local), Defaults(ProfileKind::Ssh), Defaults(ProfileKind::Serial), Defaults(ProfileKind::Socket),
     ]);
     assert_eq!((rows[0].indent(1.5), rows[1].indent(1.5), rows[2].indent(1.5)), (0.0, 24.0, 48.0));
 }
@@ -362,7 +362,7 @@ fn serial_fields_compose_a_spec_and_preserve_sparse_defaults() {
     set_field(&mut e, "Slow send", "true");
     let p = e.profile_result().unwrap();
     assert_eq!(p.serial.as_deref(), Some("COM7:?,7E2,rtscts,slow"));
-    let mut def = editor::ProfileEditor::defaults("serial", &ProfileDefaults::default(), &Config::default(), &[], &[]);
+    let mut def = editor::ProfileEditor::defaults(ProfileKind::Serial, &ProfileDefaults::default(), &Config::default(), &[], &[]);
     set_field(&mut def, "Speed", "9600");
     set_field(&mut def, "Slow send", "true");
     let d = def.defaults_result().unwrap();
@@ -380,14 +380,14 @@ fn serial_fields_compose_a_spec_and_preserve_sparse_defaults() {
 #[test]
 fn defaults_editor_merges_group_and_type_values_after_config_round_trip() {
     let mut config = Config { groups: vec![group("ops", "Ops", "")], ..Config::default() };
-    let mut e = editor::ProfileEditor::defaults("ssh", &ProfileDefaults::default(), &config, &["Night".into()], &[]);
+    let mut e = editor::ProfileEditor::defaults(ProfileKind::Ssh, &ProfileDefaults::default(), &config, &["Night".into()], &[]);
     assert!(e.tabs.iter().flat_map(|tab| &tab.fields).all(|f| !matches!(f.label.as_str(), "Name" | "Hidden" | "Group" | "Command line")));
     set_field(&mut e, "User", "alice");
     set_field(&mut e, "Port", "2222");
     set_field(&mut e, "Input mode", "line-hex");
     set_field(&mut e, "Color scheme", "night");
     config.profile_defaults.insert("ssh".into(), e.defaults_result().unwrap());
-    let mut e = editor::ProfileEditor::defaults("ssh", &ProfileDefaults::default(), &config, &["Night".into()], &[]);
+    let mut e = editor::ProfileEditor::defaults(ProfileKind::Ssh, &ProfileDefaults::default(), &config, &["Night".into()], &[]);
     set_field(&mut e, "Port", "2200");
     set_field(&mut e, "SSH destination", "example.test");
     set_field(&mut e, "Remember folder", "false");
@@ -532,13 +532,13 @@ fn files_only_profile_round_trips_through_the_ssh_editor() {
 
 #[test]
 fn serial_editor_offers_only_supported_framing_and_flow() {
-    let editor = editor::ProfileEditor::defaults("serial", &ProfileDefaults::default(), &Config::default(), &[], &[]);
+    let editor = editor::ProfileEditor::defaults(ProfileKind::Serial, &ProfileDefaults::default(), &Config::default(), &[], &[]);
     let offers = |field: &str, value: &str| editor.tabs.iter().flat_map(|tab| &tab.fields).find(|f| f.label == field).unwrap().choices.iter().any(|(key, _)| key == value);
     assert_eq!(offers("Flow control", "xany"), !cfg!(windows));
     assert_eq!(offers("Stop bits", "1.5"), cfg!(windows));
     assert_eq!(offers("Parity", "mark"), cfg!(windows));
     assert_eq!(offers("Parity", "space"), cfg!(windows));
-    let local = editor::ProfileEditor::defaults("local", &ProfileDefaults::default(), &Config::default(), &[], &[]);
+    let local = editor::ProfileEditor::defaults(ProfileKind::Local, &ProfileDefaults::default(), &Config::default(), &[], &[]);
     assert_eq!(local.tabs.iter().flat_map(|tab| &tab.fields).any(|f| f.label == "Run as administrator"), cfg!(windows));
 }
 
@@ -655,8 +655,8 @@ fn type_defaults_that_an_include_would_restore_are_not_reset_silently() {
         a.open_settings();
         let before = a.config.profile_defaults.clone();
         a.take_effects();
-        a.reset_defaults("local");
-        a.reset_defaults("local");
+        a.reset_defaults(crate::profile::ProfileKind::Local);
+        a.reset_defaults(crate::profile::ProfileKind::Local);
         let saved = a.take_effects().into_iter().find_map(|e| if let crate::app::Effect::SaveConfig(text) = e { Some(text) } else { None });
         assert_eq!(saved.is_some(), removable, "{name}");
         assert_eq!(a.config.profile_defaults.is_empty(), removable, "{name}");

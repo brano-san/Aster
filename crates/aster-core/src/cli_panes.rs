@@ -99,7 +99,7 @@ impl App {
         let mut remote = None;
         if let Some((program, args)) = command.split_first() {
             if profile.layout.is_some() { return None; }
-            if profile.ssh.is_some() || profile.socket.is_some() || profile.serial.is_some() {
+            if profile.kind().is_connection() {
                 remote = Some(aster_proto::quote::quote_paths(command, aster_proto::quote::ShellKind::Unix));
             } else {
                 profile.command.clone_from(program);

@@ -49,7 +49,7 @@ impl EditorField {
 
 impl ProfileEditor {
     pub(in crate::profiles_page) fn set_algorithm_catalog(&mut self, catalog: AlgorithmCatalog) {
-        if self.kind != "ssh" { return; }
+        if self.kind != crate::profile::ProfileKind::Ssh { return; }
         self.algorithm_catalog = catalog;
         self.populate_algorithm_fields();
     }

@@ -3526,7 +3526,7 @@ impl App {
     }
 
     fn draw_profile_tree_row<B: TextBackend>(&self, g: &mut Gfx<B>, page: &crate::settings::SettingsPage, tree: &crate::profiles_page::TreeRow, rect: Rect, (selected, (mx, my)): (bool, (f32, f32)), controls: &mut crate::control_motion::Frame<'_>) {
-        use crate::profiles_page::{kind_label, layout::row_action, TreeKind};
+        use crate::profiles_page::{layout::row_action, TreeKind};
         let theme = self.theme;
         let s = self.ui();
         let ui = FontStyle::new(FontFamily::Ui, (13.5 * s).round(), false);
@@ -3613,7 +3613,7 @@ impl App {
             }
             TreeKind::Defaults(kind) => {
                 let y = baseline(g, rect, ui);
-                let w = g.text(x, y, kind_label(kind), ui, theme.text, rect.w);
+                let w = g.text(x, y, kind.label(), ui, theme.text, rect.w);
                 if let Some(notice) = hint {
                     let nx = x + w + 10.0 * s;
                     let y = baseline(g, rect, small);
@@ -3669,7 +3669,7 @@ impl App {
     }
 
     fn draw_profile_editor<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, page: &crate::settings::SettingsPage, controls: &mut crate::control_motion::Frame<'_>) -> Option<Rect> {
-        use crate::profiles_page::{kind_label, KINDS};
+        use crate::profile::ProfileKind;
         let s = self.ui();
         let theme = self.theme;
         let ui = FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false);
@@ -3756,7 +3756,7 @@ impl App {
                     g.dl.outline(r, if focused { theme.accent } else { theme.overlay_border }, 5.0 * s, line);
                     let inner = r.inset(10.0 * s, 0.0);
                     let y = baseline(g, inner, ui);
-                    g.text(inner.x, y, kind_label(KINDS[i - 4]), ui, theme.text, inner.w - 20.0 * s);
+                    g.text(inner.x, y, ProfileKind::WITH_DEFAULTS[i - 4].label(), ui, theme.text, inner.w - 20.0 * s);
                     g.dl.chevron((inner.right() - 4.0 * s, r.y + r.h * 0.5), 8.0 * s, 0.0, (1.4 * s).max(1.0), theme.text_dim);
                 }
             }

@@ -2,7 +2,7 @@ use crate::config::Config;
 use super::ChoiceMenu;
 use crate::i18n::{t, tf};
 use crate::input::{Key, Mods};
-use crate::profile::{LoginStep, OnExit, Profile, ProfileDefaults, SshOptions, Stream};
+use crate::profile::{LoginStep, OnExit, Profile, ProfileDefaults, ProfileKind, SshOptions, Stream};
 use crate::settings::{join_args, split_args};
 use aster_proto::serial::{self, Defaults as SerialDefaults};
 use aster_proto::ssh::{AlgorithmCatalog, AlgorithmOptions};
@@ -163,7 +163,8 @@ pub struct ProfileEditor {
     pub(crate) choice: Option<ChoiceMenu>,
     source: Profile,
     defaults: Option<ProfileDefaults>,
-    kind: &'static str,
+    kind: ProfileKind,
+    environment: bool,
     groups: Vec<crate::profile::ProfileGroup>,
     global: BTreeMap<String, ProfileDefaults>,
     jump_choices: Choices,
@@ -210,18 +211,13 @@ fn command_line(p: &Profile) -> String {
     join_args(&std::iter::once(p.command.clone()).chain(p.args.iter().cloned()).collect::<Vec<_>>())
 }
 
-fn kind(p: &Profile) -> &'static str {
-    if p.layout.is_some() { "layout" } else if p.ssh.is_some() { "ssh" } else if p.serial.is_some() { "serial" } else if p.socket.is_some() { "socket" } else { "local" }
-}
-
 impl ProfileEditor {
     pub fn profile(p: Profile, original: Option<String>, config: &Config, schemes: &[String], ports: &[String]) -> Self {
-        let kind = kind(&p);
+        let kind = p.kind();
         Self::new(p, original, None, kind, config, schemes, ports)
     }
 
-    pub fn defaults(kind: &str, d: &ProfileDefaults, config: &Config, schemes: &[String], ports: &[String]) -> Self {
-        let kind = match kind { "ssh" => "ssh", "serial" => "serial", "socket" | "network" => "socket", _ => "local" };
+    pub fn defaults(kind: ProfileKind, d: &ProfileDefaults, config: &Config, schemes: &[String], ports: &[String]) -> Self {
         let p = Profile {
             logging: d.logging.clone(), env: d.env.clone(), cwd: d.cwd.clone(), color: d.color.clone(), scheme: d.scheme.clone(),
             keep_tab_title: d.keep_tab_title, clear_after_connect: d.clear_after_connect, clipboard_write: d.clipboard_write,
@@ -231,7 +227,7 @@ impl ProfileEditor {
         Self::new(p, None, Some(d.clone()), kind, config, schemes, ports)
     }
 
-    fn new(p: Profile, original: Option<String>, defaults: Option<ProfileDefaults>, kind: &'static str, config: &Config, schemes: &[String], ports: &[String]) -> Self {
+    fn new(p: Profile, original: Option<String>, defaults: Option<ProfileDefaults>, kind: ProfileKind, config: &Config, schemes: &[String], ports: &[String]) -> Self {
         let is_defaults = defaults.is_some();
         let mut fields = Vec::new();
         if !is_defaults {
@@ -256,25 +252,25 @@ impl ProfileEditor {
         fields.push(Field::KeepTitle.toggle(p.keep_tab_title, true));
         fields.push(Field::ClearAfterConnect.toggle(p.clear_after_connect, true));
         fields.push(Field::ClipboardWrite.choice(enum_text(p.clipboard_write), options(CLIPBOARD_WRITES, true), false));
-        if kind != "layout" {
+        if kind != ProfileKind::Layout {
             fields.push(Field::LogMode.choice(enum_text(p.logging.mode), options(crate::logging::MODES, true), false));
             fields.push(Field::LogFolder.text(optional(p.logging.folder.as_deref())));
             fields.push(Field::LogName.text(optional(p.logging.file_name.as_deref())));
         }
-        if !is_defaults && kind != "layout" {
+        if !is_defaults && kind != ProfileKind::Layout {
             fields.extend(p.quick_select_patterns.iter().map(|pattern| Field::QuickPattern.text(pattern)));
             fields.push(Field::QuickPattern.text(""));
         }
         let mut tabs = vec![EditorTab::new("General", fields)];
         match kind {
-            "local" => tabs.push(command_tab(&p, is_defaults)),
-            "ssh" => tabs.extend([ssh::tab(&p, is_defaults), forwards::tab(&p), ssh::advanced_tab(&p), algorithms::tab()]),
-            "serial" => tabs.push(serial_tab(&p, defaults.as_ref(), ports)),
-            "socket" => tabs.push(EditorTab::new("Network", vec![Field::Address.text(optional(p.socket.as_ref()))])),
-            _ => {}
+            ProfileKind::Local => tabs.push(command_tab(&p, is_defaults)),
+            ProfileKind::Ssh => tabs.extend([ssh::tab(&p, is_defaults), forwards::tab(&p), ssh::advanced_tab(&p), algorithms::tab()]),
+            ProfileKind::Serial => tabs.push(serial_tab(&p, defaults.as_ref(), ports)),
+            ProfileKind::Socket => tabs.push(EditorTab::new("Network", vec![Field::Address.text(optional(p.socket.as_ref()))])),
+            ProfileKind::Layout => {}
         }
-        if matches!(kind, "ssh" | "serial" | "socket") { tabs.push(stream_tab(p.stream.as_ref())); }
-        if !is_defaults && kind != "layout" {
+        if kind.is_connection() { tabs.push(stream_tab(p.stream.as_ref())); }
+        if !is_defaults && kind != ProfileKind::Layout {
             let advanced = if let Some(at) = tabs.iter().position(|tab| tab.label == t("Advanced")) {
                 &mut tabs[at]
             } else {
@@ -288,7 +284,7 @@ impl ProfileEditor {
         }
         tabs.push(EditorTab::new("Colors", vec![scheme]));
         let algorithm_options = p.ssh_options.as_ref().and_then(|s| s.algorithms.clone()).unwrap_or_default();
-        let mut editor = Self { original, error: None, tab: 0, focus: 0, tabs, choice: None, source: p, defaults, kind, groups: config.groups.clone(), global: config.profile_defaults.clone(), jump_choices: Vec::new(), proxy_arguments: BTreeMap::new(), algorithm_catalog: Default::default(), algorithm_options };
+        let mut editor = Self { original, error: None, tab: 0, focus: 0, tabs, choice: None, source: p, defaults, kind, environment: false, groups: config.groups.clone(), global: config.profile_defaults.clone(), jump_choices: Vec::new(), proxy_arguments: BTreeMap::new(), algorithm_catalog: Default::default(), algorithm_options };
         editor.set_jump_profiles(&config.profiles);
         if !is_defaults { editor.mark_inherited(config); }
         editor
@@ -315,13 +311,13 @@ impl ProfileEditor {
     pub(crate) fn global_environment(env: &BTreeMap<String, String>) -> Self {
         Self {
             original: None, error: None, tab: 0, focus: 0, tabs: vec![EditorTab::new("Environment variables", env_fields(env).collect())],
-            choice: None, source: Profile::default(), defaults: None, kind: "environment", groups: Vec::new(), global: BTreeMap::new(),
+            choice: None, source: Profile::default(), defaults: None, kind: ProfileKind::Local, environment: true, groups: Vec::new(), global: BTreeMap::new(),
             jump_choices: Vec::new(), proxy_arguments: BTreeMap::new(), algorithm_catalog: Default::default(), algorithm_options: Default::default(),
         }
     }
 
     pub(crate) fn is_global_environment(&self) -> bool {
-        self.kind == "environment"
+        self.environment
     }
 
     pub(crate) fn colors_tab(&self) -> bool {
@@ -345,8 +341,7 @@ impl ProfileEditor {
         if self.is_global_environment() {
             t("Environment variables").into()
         } else if self.defaults.is_some() {
-            let kind = match self.kind { "ssh" => "SSH", "serial" => t("Serial"), "socket" => t("Network"), _ => t("Local") };
-            tf("{type} defaults", &[("type", kind)])
+            tf("{type} defaults", &[("type", self.kind.label())])
         } else if self.original.is_some() {
             t("Edit profile").into()
         } else {
@@ -637,30 +632,30 @@ impl ProfileEditor {
         d.logging = crate::logging::Overrides { mode: enum_value(self.value(Field::LogMode)), folder: self.opt(Field::LogFolder), file_name: self.opt(Field::LogName) };
         d.on_exit = enum_value(self.value(Field::Exit));
         match self.kind {
-            "local" => {
+            ProfileKind::Local => {
                 d.cwd = self.opt(Field::Cwd);
                 d.shell_integration = self.flag(Field::ShellIntegration);
                 d.env = self.environment()?;
                 if cfg!(windows) { d.admin = self.flag(Field::Admin); }
             }
-            "ssh" => {
+            ProfileKind::Ssh => {
                 d.ssh = self.opt(Field::Destination);
                 if d.ssh.as_ref().is_some_and(|v| crate::ssh::parse_target(v).is_none_or(|t| t.port == Some(0))) {
                     return Err(t("Enter a valid SSH destination").into());
                 }
                 d.ssh_options = self.ssh_options()?;
             }
-            "serial" => {
+            ProfileKind::Serial => {
                 let serial = self.serial_options()?;
                 d.serial = (serial != SerialDefaults::default()).then_some(serial);
             }
-            "socket" => {
+            ProfileKind::Socket => {
                 d.socket = self.opt(Field::Address).map(|v| aster_proto::address::parse(&v).map(|a| a.display())
                     .map_err(|_| t("The network address should look like telnet://host:23 or tcp://host:port").to_owned())).transpose()?;
             }
-            _ => {}
+            ProfileKind::Layout => {}
         }
-        if matches!(self.kind, "ssh" | "serial" | "socket") { d.stream = self.stream(); }
+        if self.kind.is_connection() { d.stream = self.stream(); }
         Ok(d)
     }
 
@@ -682,7 +677,7 @@ impl ProfileEditor {
             hidden: self.flag(Field::Hidden) == Some(true), builtin: false, elevated: false, admin: d.admin,
             cwd: d.cwd, env: d.env, stream: d.stream, ssh_options: d.ssh_options, ..self.source.clone()
         };
-        if self.kind != "layout" {
+        if self.kind != ProfileKind::Layout {
             let highlights: Vec<_> = self.fields().filter(|f| f.id == Field::HighlightPattern)
                 .zip(self.fields().filter(|f| f.id == Field::HighlightColor))
                 .zip(self.fields().filter(|f| f.id == Field::HighlightCollect).zip(self.fields().filter(|f| f.id == Field::HighlightNotify)))
@@ -696,7 +691,7 @@ impl ProfileEditor {
             p.quick_select_patterns = self.fields().filter(|f| f.id == Field::QuickPattern && !f.value.is_empty()).map(|f| f.value.clone()).collect();
         }
         match self.kind {
-            "local" => {
+            ProfileKind::Local => {
                 p.shell_integration = d.shell_integration;
                 let command = self.value(Field::Command);
                 if command != command_line(&self.source) {
@@ -705,41 +700,41 @@ impl ProfileEditor {
                     p.args = words.collect();
                 }
             }
-            "ssh" => p.ssh = Some(d.ssh.unwrap_or_default()),
-            "serial" => {
+            ProfileKind::Ssh => p.ssh = Some(d.ssh.unwrap_or_default()),
+            ProfileKind::Serial => {
                 let spec = d.serial.unwrap_or_default();
                 let source = self.source.serial.as_deref().unwrap_or_default();
                 if SerialDefaults::from_spec(source).ok().as_ref() != Some(&spec) { p.serial = Some(spec.spec()); }
             }
-            "socket" => p.socket = Some(d.socket.unwrap_or_default()),
-            _ => {}
+            ProfileKind::Socket => p.socket = Some(d.socket.unwrap_or_default()),
+            ProfileKind::Layout => {}
         }
         let config = Config { groups: self.groups.clone(), profile_defaults: self.global.clone(), ..Config::default() };
         let resolved = crate::profile::effective(&p, &config);
         let required = match self.kind {
-            "local" => !p.command.trim().is_empty(),
-            "ssh" => resolved.ssh.as_deref().is_some_and(|s| !s.trim().is_empty()),
-            "serial" => resolved.serial.as_deref().is_some_and(|s| serial::parse_profile(s).is_ok()),
-            "socket" => resolved.socket.as_deref().is_some_and(|s| aster_proto::address::parse(s).is_ok()),
-            _ => true,
+            ProfileKind::Local => !p.command.trim().is_empty(),
+            ProfileKind::Ssh => resolved.ssh.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            ProfileKind::Serial => resolved.serial.as_deref().is_some_and(|s| serial::parse_profile(s).is_ok()),
+            ProfileKind::Socket => resolved.socket.as_deref().is_some_and(|s| aster_proto::address::parse(s).is_ok()),
+            ProfileKind::Layout => true,
         };
         if !required { return Err(t("Give a command to run, an SSH destination, a serial port or a network address").into()); }
         if p.name.is_empty() {
             p.name = match self.kind {
-                "ssh" => resolved.ssh.as_deref().and_then(crate::ssh::parse_target).map(|mut target| {
+                ProfileKind::Ssh => resolved.ssh.as_deref().and_then(crate::ssh::parse_target).map(|mut target| {
                     if let Some(options) = &resolved.ssh_options {
                         target.user = options.user.clone().or(target.user);
                         target.port = options.port.or(target.port);
                     }
                     target.display()
                 }).unwrap_or_default(),
-                "serial" => resolved.serial.as_deref().and_then(|spec| serial::parse(spec).ok()).map(|settings| settings.port).unwrap_or_else(|| t("Serial").into()),
-                "socket" => resolved.socket.as_deref().and_then(|address| aster_proto::address::parse(address).ok()).map(|address| address.authority()).unwrap_or_default(),
-                "layout" => t("Layout").into(),
-                _ => command_line(&resolved),
+                ProfileKind::Serial => resolved.serial.as_deref().and_then(|spec| serial::parse(spec).ok()).map(|settings| settings.port).unwrap_or_else(|| t("Serial").into()),
+                ProfileKind::Socket => resolved.socket.as_deref().and_then(|address| aster_proto::address::parse(address).ok()).map(|address| address.authority()).unwrap_or_default(),
+                ProfileKind::Layout => t("Layout").into(),
+                ProfileKind::Local => command_line(&resolved),
             };
         }
-        if self.kind == "ssh" {
+        if self.kind == ProfileKind::Ssh {
             let previous = self.source.ssh.as_deref().and_then(crate::ssh::parse_target);
             if p.command.is_empty() || previous.is_some_and(|t| t.args() == self.source.args) {
                 if p.command.is_empty() { p.command = "ssh".into(); }

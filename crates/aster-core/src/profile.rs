@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::i18n::t;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub use aster_proto::ssh::{SshOptions, SshProxy};
@@ -57,6 +58,45 @@ pub struct ProfileGroup {
     pub defaults: BTreeMap<String, ProfileDefaults>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileKind {
+    Layout,
+    Ssh,
+    Serial,
+    Socket,
+    Local,
+}
+
+impl ProfileKind {
+    pub(crate) const WITH_DEFAULTS: [Self; 4] = [Self::Local, Self::Ssh, Self::Serial, Self::Socket];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Layout => "layout",
+            Self::Ssh => "ssh",
+            Self::Serial => "serial",
+            Self::Socket => "socket",
+            Self::Local => "local",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Layout => t("Layout"),
+            Self::Ssh => t("SSH"),
+            Self::Serial => t("Serial"),
+            Self::Socket => t("Network"),
+            Self::Local => t("Local"),
+        }
+    }
+
+    pub(crate) fn is_connection(self) -> bool { matches!(self, Self::Ssh | Self::Serial | Self::Socket) }
+
+    pub(crate) fn defaults(self, values: &BTreeMap<String, ProfileDefaults>) -> Option<&ProfileDefaults> {
+        if self == Self::Layout { None } else { values.get(self.key()) }
+    }
+}
+
 pub(crate) fn group_chain<'a>(name: &str, config: &'a Config) -> Vec<&'a ProfileGroup> {
     let groups = &config.groups;
     let mut group = groups.iter().find(|g| g.name == name);
@@ -74,12 +114,15 @@ pub(crate) fn group_chain<'a>(name: &str, config: &'a Config) -> Vec<&'a Profile
 }
 
 pub fn effective(profile: &Profile, config: &Config) -> Profile {
-    let kind = profile.defaults_kind();
+    let kind = profile.kind();
     let mut result = profile.clone();
+    if kind != ProfileKind::Ssh { result.ssh = None; }
+    if kind != ProfileKind::Serial { result.serial = None; }
+    if kind != ProfileKind::Socket { result.socket = None; }
     let mut serial = aster_proto::serial::Defaults::default();
     if let Some(name) = profile.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
         for group in group_chain(name, config) {
-            if let Some(defaults) = kind.and_then(|key| group.defaults.get(key)) {
+            if let Some(defaults) = kind.defaults(&group.defaults) {
                 result.inherit(defaults);
                 if let Some(d) = &defaults.serial { serial.inherit(d); }
             }
@@ -87,7 +130,7 @@ pub fn effective(profile: &Profile, config: &Config) -> Profile {
             fill(&mut result.color, &group.color);
         }
     }
-    if let Some(defaults) = kind.and_then(|key| config.profile_defaults.get(key)) {
+    if let Some(defaults) = kind.defaults(&config.profile_defaults) {
         result.inherit(defaults);
         if let Some(d) = &defaults.serial { serial.inherit(d); }
     }
@@ -229,24 +272,24 @@ impl Profile {
     }
 
     pub fn is_local(&self) -> bool {
-        self.layout.is_none() && self.ssh.is_none() && self.serial.is_none() && self.socket.is_none()
+        self.kind() == ProfileKind::Local
     }
 
     pub(crate) fn is_wsl(&self) -> bool {
         self.id.starts_with("local:wsl") || self.command.rsplit(['/', '\\']).next().is_some_and(|name| name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wsl"))
     }
 
-    pub(crate) fn defaults_kind(&self) -> Option<&'static str> {
+    pub fn kind(&self) -> ProfileKind {
         if self.layout.is_some() {
-            None
+            ProfileKind::Layout
         } else if self.ssh.is_some() {
-            Some("ssh")
+            ProfileKind::Ssh
         } else if self.serial.is_some() {
-            Some("serial")
+            ProfileKind::Serial
         } else if self.socket.is_some() {
-            Some("socket")
+            ProfileKind::Socket
         } else {
-            Some("local")
+            ProfileKind::Local
         }
     }
 

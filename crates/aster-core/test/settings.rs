@@ -1798,7 +1798,7 @@ fn type_and_group_defaults_save_reset_and_reach_the_pending_launch() {
     a.set_config(config);
     a.open_profile_settings();
     a.show_profiles_tab(true);
-    select_tree_row(&mut a, TreeKind::Defaults("ssh"));
+    select_tree_row(&mut a, TreeKind::Defaults(crate::profile::ProfileKind::Ssh));
     key(&mut a, Key::Enter);
     focus_field(&mut a, "SSH", "User");
     typed(&mut a, "operator");
@@ -1831,7 +1831,7 @@ fn type_and_group_defaults_save_reset_and_reach_the_pending_launch() {
     a.on_event(ctrl(Key::Enter));
     assert!(saved(&mut a).unwrap().groups[0].defaults.is_empty());
     a.show_profiles_tab(true);
-    select_tree_row(&mut a, TreeKind::Defaults("ssh"));
+    select_tree_row(&mut a, TreeKind::Defaults(crate::profile::ProfileKind::Ssh));
     key(&mut a, Key::Delete);
     assert!(saved(&mut a).is_none());
     key(&mut a, Key::Delete);
@@ -1987,7 +1987,7 @@ fn profile_advanced_tab_holds_picker_settings_and_type_defaults() {
         #[cfg(windows)] "builtin-profiles.wsl", #[cfg(windows)] "builtin-profiles.vs-dev-prompt",
         "builtin-profiles.serial-ports", "builtin-profiles.containers", "builtin-profiles.ssh-config", "builtin-profiles.ssh-profiles-file",
         "builtin-profiles.profile-files", "builtin-profiles.extensions", "picker.quick-connect"]);
-    assert!(page.shown.iter().any(|&i| page.tree_at(i).is_some_and(|row| row.kind == TreeKind::Defaults("ssh"))));
+    assert!(page.shown.iter().any(|&i| page.tree_at(i).is_some_and(|row| row.kind == TreeKind::Defaults(crate::profile::ProfileKind::Ssh))));
     assert!(page.shown.iter().all(|&i| page.profile_at(i).is_none()));
     a.on_event(ctrl(Key::Left));
     assert!(!a.settings.as_ref().unwrap().profiles_advanced);

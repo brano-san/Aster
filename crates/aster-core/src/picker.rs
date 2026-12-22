@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::i18n::t;
 use crate::keymap::Action;
 use crate::overlay::{OverlayKind, Pick, PickAction, CLEAR_RECENT, MANAGE};
-use crate::profile::Profile;
+use crate::profile::{Profile, ProfileKind};
 
 type Badge = (std::borrow::Cow<'static, str>, u32);
 pub(crate) type BadgeCache = std::cell::RefCell<std::collections::HashMap<usize, Badge>>;
@@ -138,11 +138,11 @@ impl ProfileFilter<'_> {
             Self::All | Self::TabMenu => true,
             Self::SinglePane => p.layout.is_none(),
             Self::Section(ProfileSection::Local) => p.is_local(),
-            Self::Section(ProfileSection::Ssh) => p.ssh.is_some(),
-            Self::Section(ProfileSection::Serial) => p.serial.is_some(),
+            Self::Section(ProfileSection::Ssh) => p.kind() == ProfileKind::Ssh,
+            Self::Section(ProfileSection::Serial) => p.kind() == ProfileKind::Serial,
             Self::Section(section @ (ProfileSection::Tcp | ProfileSection::Telnet)) => {
                 let protocol = if section == ProfileSection::Tcp { aster_proto::address::Protocol::Raw } else { aster_proto::address::Protocol::Telnet };
-                p.socket.as_deref().and_then(|s| aster_proto::address::parse(s).ok()).is_some_and(|a| a.protocol == protocol)
+                p.socket.as_deref().filter(|_| p.kind() == ProfileKind::Socket).and_then(|s| aster_proto::address::parse(s).ok()).is_some_and(|a| a.protocol == protocol)
             }
             Self::Section(section) => ProfileSection::of(p) == section,
             Self::Group(id) => p.group.as_deref().is_some_and(|name| {
@@ -159,18 +159,12 @@ pub(crate) struct ProfileAction {
 }
 
 pub fn badge(p: &Profile) -> (std::borrow::Cow<'static, str>, u32) {
-    let fallback = if p.ssh.is_some() {
-        ("SSH", 0x2F8F83)
-    } else if p.serial.is_some() {
-        ("COM", 0x8A6D3B)
-    } else if let Some(socket) = &p.socket {
-        if socket.starts_with("tcp:") {
-            ("TCP", 0x5A6B7D)
-        } else {
-            ("TN", 0x5A6B7D)
-        }
-    } else {
-        ("$", 0x3C7A3C)
+    let fallback = match p.kind() {
+        ProfileKind::Ssh => ("SSH", 0x2F8F83),
+        ProfileKind::Serial => ("COM", 0x8A6D3B),
+        ProfileKind::Socket if p.socket.as_deref().is_some_and(|s| s.starts_with("tcp:")) => ("TCP", 0x5A6B7D),
+        ProfileKind::Socket => ("TN", 0x5A6B7D),
+        ProfileKind::Layout | ProfileKind::Local => ("$", 0x3C7A3C),
     };
     let (text, color) = match p.icon.as_deref() {
         Some("powershell") => ("PS", 0x2671BE),

@@ -269,7 +269,7 @@ pub fn collect<P: Platform>() -> Vec<Check> {
     if let Some(path) = &log_path {
         out.push(check("config", "log", Status::Ok, path.display().to_string()));
     }
-    for profile in config.profiles.iter().filter(|p| p.ssh.is_some()) {
+    for profile in config.profiles.iter().filter(|p| p.kind() == aster_core::profile::ProfileKind::Ssh) {
         let options = aster_core::profile::effective(profile, &config).ssh_options.unwrap_or_default();
         if options.files_only == Some(true) {
             let conflict = options.remote_session == Some(true) || options.x11 == Some(true);

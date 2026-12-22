@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::i18n::{t, tf};
-use crate::profile::{group_chain, Profile, ProfileDefaults};
+use crate::profile::{group_chain, Profile, ProfileDefaults, ProfileKind};
 
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,37 +82,28 @@ pub(crate) fn setting_source(config: &Config, key: &str) -> Source {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileOrigin {
     Group(String),
-    Defaults(&'static str),
+    Defaults(ProfileKind),
 }
 
 impl ProfileOrigin {
     pub fn describe(&self, value: &str) -> String {
         match self {
             Self::Group(name) => tf("Inherit · {value} from group {group}", &[("value", value), ("group", name)]),
-            Self::Defaults(kind) => tf("Inherit · {value} from {kind} defaults", &[("value", value), ("kind", kind_label(kind))]),
+            Self::Defaults(kind) => tf("Inherit · {value} from {kind} defaults", &[("value", value), ("kind", kind.label())]),
         }
-    }
-}
-
-fn kind_label(kind: &str) -> &'static str {
-    match kind {
-        "ssh" => t("SSH"),
-        "serial" => t("Serial"),
-        "socket" => t("Network"),
-        _ => t("Local"),
     }
 }
 
 pub fn profile_origin<T>(profile: &Profile, config: &Config, pick: impl Fn(&ProfileDefaults) -> Option<T>) -> Option<(T, ProfileOrigin)> {
-    let kind = profile.defaults_kind()?;
+    let kind = profile.kind();
     if let Some(name) = profile.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
         for group in group_chain(name, config) {
-            if let Some(value) = group.defaults.get(kind).and_then(&pick) {
+            if let Some(value) = kind.defaults(&group.defaults).and_then(&pick) {
                 return Some((value, ProfileOrigin::Group(group.name.clone())));
             }
         }
     }
-    config.profile_defaults.get(kind).and_then(&pick).map(|value| (value, ProfileOrigin::Defaults(kind)))
+    kind.defaults(&config.profile_defaults).and_then(&pick).map(|value| (value, ProfileOrigin::Defaults(kind)))
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 use crate::builtin_sources::BuiltinSource;
 use crate::config::Config;
 use crate::i18n::t;
-use crate::profile::{ProfileDefaults, ProfileGroup};
+use crate::profile::{ProfileDefaults, ProfileGroup, ProfileKind};
 use crate::settings::ProfileRow;
 use crate::settings_search::{fold_query, found};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,17 +11,6 @@ mod ssh_actions;
 pub(crate) use actions::{profile_creation, profile_icons, profile_templates};
 pub(crate) mod editor;
 pub(crate) mod layout;
-
-pub(crate) const KINDS: [&str; 4] = ["local", "ssh", "serial", "socket"];
-
-pub(crate) fn kind_label(kind: &str) -> &'static str {
-    match kind {
-        "ssh" => t("SSH"),
-        "serial" => t("Serial"),
-        "socket" => t("Network"),
-        _ => t("Local"),
-    }
-}
 
 fn group_key(group: &ProfileGroup) -> &str {
     if group.id.is_empty() { &group.name } else { &group.id }
@@ -75,7 +64,7 @@ pub(crate) enum TreeKind {
     NewGroup,
     NewProfile,
     DefaultsHeader,
-    Defaults(&'static str),
+    Defaults(ProfileKind),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,7 +173,7 @@ pub(crate) fn filtered_tree(groups: &[ProfileGroup], profiles: &[ProfileRow], co
         }
     }
     rows.push(TreeRow { kind: TreeKind::DefaultsHeader, depth: 0 });
-    rows.extend(KINDS.map(|key| TreeRow { kind: TreeKind::Defaults(key), depth: 1 }));
+    rows.extend(ProfileKind::WITH_DEFAULTS.map(|kind| TreeRow { kind: TreeKind::Defaults(kind), depth: 1 }));
     if query.trim().is_empty() {
         let mut hidden_below = None;
         rows.retain(|row| {
@@ -211,7 +200,7 @@ pub(crate) fn filtered_tree(groups: &[ProfileGroup], profiles: &[ProfileRow], co
                 TreeKind::NewGroup => format!("New group {}", t("New group")),
                 TreeKind::NewProfile => format!("New profile add create {} {}", t("New profile"), t("Create")),
                 TreeKind::DefaultsHeader => format!("Defaults for each type {}", t("Defaults for each type")),
-                TreeKind::Defaults(kind) => format!("{kind} {} {}", kind_label(kind), t("Defaults for each type")),
+                TreeKind::Defaults(kind) => format!("{} {} {}", kind.key(), kind.label(), t("Defaults for each type")),
             };
             if found(&format!("Profiles {} {text}", t("Profiles")), query) {
                 matched[i] = true;

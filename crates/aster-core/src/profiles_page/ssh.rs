@@ -84,7 +84,7 @@ impl EditorField {
 
 impl ProfileEditor {
     pub(in crate::profiles_page) fn set_jump_profiles(&mut self, profiles: &[Profile]) {
-        if self.kind != "ssh" { return; }
+        if self.kind != crate::profile::ProfileKind::Ssh { return; }
         self.jump_choices = profiles.iter().filter(|p| p.ssh.is_some() && p.id != self.source.id)
             .map(|p| (p.id.clone(), p.name.clone())).collect();
         self.jump_choices.sort_by(|a, b| a.1.cmp(&b.1));

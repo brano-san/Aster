@@ -239,3 +239,28 @@ fn ssh_options_round_trip_without_filling_missing_fields() {
     assert_eq!(&Config::parse(&config.to_text()).unwrap().profiles[0], profile);
     assert!(!toml::to_string(&Profile::default()).unwrap().contains("ssh-options"));
 }
+
+#[test]
+fn the_shown_kind_is_the_one_that_launches() {
+    use crate::app::{App, Effect};
+    let layout = crate::session::ProfileLayout::Pane { profile: "local:a".into(), cwd: None, options: Default::default() };
+    for bits in 0..16u8 {
+        let has = |bit: u8| bits & bit != 0;
+        let profile = Profile {
+            layout: has(8).then(|| layout.clone()), ssh: has(4).then(|| "ann@box".into()), serial: has(2).then(|| "COM3@9600".into()),
+            socket: has(1).then(|| "tcp://host:1".into()), ..Profile::new("mixed", "Mixed", "shell", &[])
+        };
+        let expected = if has(8) { ProfileKind::Layout } else if has(4) { ProfileKind::Ssh } else if has(2) { ProfileKind::Serial } else if has(1) { ProfileKind::Socket } else { ProfileKind::Local };
+        assert_eq!(profile.kind(), expected);
+        let resolved = effective(&profile, &Config::default());
+        assert_eq!(resolved.kind(), expected);
+        assert_eq!([resolved.ssh.is_some(), resolved.serial.is_some(), resolved.socket.is_some()], [ProfileKind::Ssh, ProfileKind::Serial, ProfileKind::Socket].map(|kind| kind == expected));
+        if has(8) { continue; }
+        let mut app = App::new(Config::default(), vec![profile], true, None, std::sync::Arc::new(|| {}));
+        app.set_viewport(1000, 700, 1.0);
+        app.open_default_tab();
+        app.frame(&mut aster_gfx::text::Gfx::new(crate::support::Mono, 1024), false);
+        let launch = app.take_effects().into_iter().find_map(|e| if let Effect::Spawn { launch, .. } = e { Some(launch) } else { None }).unwrap();
+        assert_eq!([launch.ssh.is_some(), launch.serial.is_some(), launch.socket.is_some()], [ProfileKind::Ssh, ProfileKind::Serial, ProfileKind::Socket].map(|kind| kind == expected));
+    }
+}

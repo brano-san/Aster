@@ -957,7 +957,7 @@ pub struct SettingsPage {
     pub(crate) scheme_editor: Option<crate::scheme_editor::SchemeEditor>,
     pub(crate) editor: Option<ProfileEditor>,
     pub(crate) group_editor: Option<GroupEditor>,
-    pub(crate) defaults_kind: Option<&'static str>,
+    pub(crate) defaults_kind: Option<crate::profile::ProfileKind>,
     pub(crate) groups: Vec<crate::profile::ProfileGroup>,
     pub(crate) collapsed: BTreeSet<Header>,
     tree: Vec<TreeRow>,

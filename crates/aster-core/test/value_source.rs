@@ -47,15 +47,15 @@ fn profile_values_come_from_the_nearest_group_that_sets_them() {
 #[test]
 fn profile_values_fall_back_to_connection_type_defaults() {
     let config = config_with_groups();
-    assert_eq!(profile_origin(&grouped(None), &config, |d| d.keep_tab_title), Some((false, ProfileOrigin::Defaults("ssh"))));
-    assert_eq!(profile_origin(&grouped(Some("Inner")), &config, |d| d.clear_after_connect), Some((true, ProfileOrigin::Defaults("ssh"))));
+    assert_eq!(profile_origin(&grouped(None), &config, |d| d.keep_tab_title), Some((false, ProfileOrigin::Defaults(crate::profile::ProfileKind::Ssh))));
+    assert_eq!(profile_origin(&grouped(Some("Inner")), &config, |d| d.clear_after_connect), Some((true, ProfileOrigin::Defaults(crate::profile::ProfileKind::Ssh))));
     assert_eq!(profile_origin(&grouped(None), &config, |d| d.admin), None);
 }
 
 #[test]
 fn profile_origins_describe_value_and_source() {
     assert_eq!(ProfileOrigin::Group("Servers".into()).describe("On"), "Inherit · On from group Servers");
-    assert_eq!(ProfileOrigin::Defaults("ssh").describe("Off"), "Inherit · Off from SSH defaults");
+    assert_eq!(ProfileOrigin::Defaults(crate::profile::ProfileKind::Ssh).describe("Off"), "Inherit · Off from SSH defaults");
 }
 
 #[test]
