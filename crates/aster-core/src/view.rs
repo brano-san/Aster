@@ -873,9 +873,15 @@ impl App {
             g.text(r.x + 8.0 * s, y, name, ui, theme.text, (r.w - 16.0 * s).max(0.0));
         }
         if panel.names.is_empty() {
-            let r = geo.row(0, 0.0);
-            let y = baseline(g, r, ui);
-            g.text(x, y, t("No snippets found"), ui, theme.text_dim, width);
+            let row = geo.row(0, 0.0);
+            let text = if panel.query.is_empty() {
+                format!("{}\n{}", t("No snippets yet"), tf("Select text in the terminal and run “{command}”", &[("command", t("Save selection as snippet"))]))
+            } else { t("No snippets found").to_owned() };
+            for (i, line) in wrapped_info(g, &text, ui, width).iter().enumerate() {
+                let r = Rect::new(row.x, row.y + i as f32 * (19.0 * s).round(), row.w, row.h);
+                let y = baseline(g, r, ui);
+                g.text(x, y, line, ui, theme.text_dim, width);
+            }
         }
         g.dl.set_clip(None);
     }

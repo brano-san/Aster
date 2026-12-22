@@ -109,3 +109,20 @@ fn snippet_draft_survives_reload_conflicts() {
         }
     }
 }
+
+#[test]
+fn an_empty_collection_explains_how_to_add_the_first_snippet() {
+    let mut a = crate::support::ready(Config::default());
+    a.toggle_snippet_panel();
+    let mut g = aster_gfx::text::Gfx::new(crate::support::Mono, 512);
+    let mut lines = |a: &mut App| {
+        a.frame(&mut g, false);
+        let geo = a.snippet_geometry().unwrap();
+        let top = geo.filter.bottom();
+        g.dl.instances.iter().filter(|i| i.kind == aster_gfx::render::kind::GLYPH && i.rect[0] >= geo.rect.x && i.rect[1] >= top)
+            .map(|i| i.rect[1] as i32).collect::<std::collections::BTreeSet<_>>().len()
+    };
+    assert!(lines(&mut a) > 2);
+    a.snippet_filter_text("zzz");
+    assert_eq!(lines(&mut a), 1);
+}

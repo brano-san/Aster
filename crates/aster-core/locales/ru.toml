@@ -61,6 +61,8 @@
 "A macro prompt wait requires wait-prompt = true" = "Для ожидания приглашения в макросе укажите wait-prompt = true"
 "Toggle snippets panel" = "Показать или скрыть панель сниппетов"
 "Filter snippets" = "Поиск сниппетов"
+"No snippets yet" = "Сниппетов пока нет"
+"Select text in the terminal and run “{command}”" = "Выделите текст в терминале и выполните «{command}»"
 "No snippets found" = "Сниппеты не найдены"
 "A snippet with that name already exists" = "Сниппет с таким именем уже существует"
 "Cannot rename or delete a snippet defined in multiple layers or an included file" = "Нельзя переименовать или удалить сниппет из нескольких слоёв или подключённого файла"
