@@ -34,12 +34,10 @@ fn user_vars_span_chunks_and_limit_decoded_bytes_and_new_names() {
 }
 
 #[test]
-#[ignore]
-fn two_hundred_mib_of_output_meets_feed_budget_and_preserves_producer_tail() {
+fn piped_output_is_fed_whole_and_preserves_the_producer_tail() {
     use std::io::{Read, Write};
-    use std::time::{Duration, Instant};
     const CHUNK: usize = 64 * 1024;
-    const COUNT: usize = 200 * 1024 * 1024 / CHUNK;
+    const COUNT: usize = 32;
     let (mut read, mut write) = std::io::pipe().unwrap();
     let producer = std::thread::spawn(move || {
         let mut block = vec![b'x'; CHUNK];
@@ -51,17 +49,13 @@ fn two_hundred_mib_of_output_meets_feed_budget_and_preserves_producer_tail() {
     });
     let (mut terminal, _) = term(200, 60);
     let mut block = vec![0; CHUNK];
-    let mut longest = Duration::ZERO;
     for _ in 0..COUNT {
         read.read_exact(&mut block).unwrap();
-        let start = Instant::now();
         terminal.feed(&block);
-        longest = longest.max(start.elapsed());
     }
     producer.join().unwrap();
     assert_eq!(read.read(&mut block).unwrap(), 0);
     assert!(terminal.buffer_text().trim_end().ends_with("producer completed"));
-    assert!(longest < Duration::from_millis(50), "longest 64 KiB feed: {longest:?}");
 }
 
 #[test]

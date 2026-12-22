@@ -22,6 +22,7 @@ pub fn benchmarks() -> Vec<Bench> {
         }),
         feed("vt/feed_scrollback", "INFO [00042] worker accepted record from upstream and finished processing\r\n", 10_000),
         feed("vt/feed_osc", "\x1b]2;build status\x07\x1b]8;id=src;https://example.invalid/src/42\x1b\\src/42\x1b]8;;\x1b\\\r\n", 0),
+        Bench::new("vt/feed_64k_block", feed_block),
         Bench::new("vt/resize_reflow", reflow),
         Bench::new("vt/visible_cells", visible),
         Bench::new("vt/search_first", |scale| search(scale, "issue 00", false)),
@@ -331,6 +332,14 @@ fn image_overwrite(scale: Scale) -> Work {
     let bytes = b"\x1b[H".iter().copied().chain(vec![b'x'; 120 * 39]).collect::<Vec<_>>();
     let len = bytes.len();
     Work::new(move || { t.feed(black_box(&bytes)); black_box(&t); }).throughput(len)
+}
+
+fn feed_block(scale: Scale) -> Work {
+    let mut term = terminal(200, 60, 10_000);
+    let line = format!("{}\r\n", "x".repeat(126));
+    let block = line.repeat(scale.pick(64 * 1024, 256) / line.len());
+    let len = block.len();
+    Work::new(move || term.feed(black_box(block.as_bytes()))).throughput(len)
 }
 
 fn stream_boundaries(scale: Scale) -> Work {

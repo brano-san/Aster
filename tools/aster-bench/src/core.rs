@@ -62,6 +62,7 @@ pub fn benchmarks() -> Vec<Bench> {
         Bench::new("core/archive_reveal", archive_reveal),
         Bench::new("core/frame_full", |s| frame(s, Frame::Full)),
         Bench::new("core/frame_steady", |s| frame(s, Frame::Steady)),
+        Bench::new("core/frame_one_changed_row", frame_one_changed_row),
         Bench::new("core/row_atlas_retry", row_atlas_retry),
         Bench::new("core/frame_bracket_history", |s| frame_bracket_history(s, false)),
         Bench::new("core/frame_bracket_history_cold", |s| frame_bracket_history(s, true)),
@@ -1456,6 +1457,30 @@ fn overview_32(scale: Scale) -> Work {
     scene.app.run(Action::Overview);
     scene.draw();
     Work::prepared(scene, |scene| scene.screens[0].0.lock().feed(b"\rnext"), Scene::draw)
+}
+
+fn frame_one_changed_row(scale: Scale) -> Work {
+    let mut config = Config::default();
+    config.appearance.animations = Animations::Off;
+    config.terminal.cursor_blink = false;
+    config.window.columns = scale.pick(200, 64) as u16;
+    config.window.rows = scale.pick(60, 16) as u16;
+    let size = Size::new(config.window.columns.into(), config.window.rows.into());
+    let (mut app, mut gfx, _) = window(config, Arc::new(|| {}));
+    app.frame(&mut gfx, false);
+    let term = app.focused_terminal().unwrap();
+    assert_eq!(term.lock().size(), size);
+    let line = "x".repeat(size.cols);
+    for row in 1..=size.rows { term.lock().feed(format!("\x1b[{row};1H{line}").as_bytes()); }
+    let mut scene = Scene { app, gfx, screens: Vec::new() };
+    scene.draw();
+    assert!(scene.gfx.dl.instances.len() >= size.cols * size.rows);
+    let row = size.rows / 2;
+    let mut count = 0;
+    Work::prepared(scene, move |_| {
+        count = (count + 1) % 1000;
+        term.lock().feed(format!("\x1b[{row};1H{count:03}").as_bytes());
+    }, Scene::draw)
 }
 
 fn row_changes(_: Scale) -> Work {

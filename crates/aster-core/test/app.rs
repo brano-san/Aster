@@ -1168,34 +1168,6 @@ fn cached_rows_with_contrast_styles_and_a_moving_block_cursor_match_a_fresh_draw
 }
 
 #[test]
-#[ignore]
-fn measure_one_changed_row_in_a_two_hundred_by_sixty_terminal() {
-    let (mut app,mut gfx) = app();
-    app.config.appearance.animations = crate::config::Animations::Off;
-    app.config.terminal.cursor_blink = false;
-    app.open_default_tab();
-    app.frame(&mut gfx,false);
-    let terminal = app.focused_terminal().unwrap();
-    let size = terminal.lock().size();
-    let metrics = app.metrics.unwrap();
-    app.set_viewport((1000.0 + (200.0-size.cols as f32)*metrics.w) as u32,(700.0 + (60.0-size.rows as f32)*metrics.h) as u32,1.0);
-    app.frame(&mut gfx,false);
-    assert_eq!(terminal.lock().size(),Size::new(200,60));
-    let line = "x".repeat(200);
-    for row in 1..=60 { terminal.lock().feed(format!("\x1b[{row};1H{line}").as_bytes()); }
-    app.frame(&mut gfx,false);
-    let mut elapsed = std::time::Duration::ZERO;
-    for frame in 0..100 {
-        terminal.lock().feed(format!("\x1b[30;1H{frame:03}").as_bytes());
-        let start = Instant::now();
-        app.frame(&mut gfx,false);
-        elapsed += start.elapsed();
-        assert!(gfx.dl.instances.len() >= 12000);
-    }
-    eprintln!("200x60 one changed row: {:.2} us/frame",elapsed.as_secs_f64()*10000.0);
-}
-
-#[test]
 fn the_first_frame_spawns_the_default_profile_sized_to_the_pane() {
     let (mut a, mut g) = app();
     a.open_default_tab();
