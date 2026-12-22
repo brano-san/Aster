@@ -24,3 +24,17 @@ fn offscreen_correction_preserves_accessible_windows_and_recovers_removed_screen
     assert_eq!(correct_offscreen((125, -100, 2000, 1400), &screens), Some((0, 0, 1920, 1040)));
     assert_eq!(correct_offscreen((2400, 850, 1200, 700), &[]), None);
 }
+#[test]
+fn maximized_window_remembers_its_normal_bounds() {
+    let (start, normal, full) = ((0, 0, 1000, 640), (40, 50, 900, 600), (0, 0, 1920, 1080));
+    for early_size in [false, true] {
+        let mut bounds = NormalBounds::new(start);
+        assert_eq!(bounds.observe(normal, true), normal);
+        if early_size { bounds.observe(full, true); }
+        for _ in 0..3 { assert_eq!(bounds.observe(full, false), normal); }
+        assert_eq!(bounds.observe(normal, true), normal);
+        assert_eq!(bounds.observe(full, false), normal);
+    }
+    assert_eq!(NormalBounds::new(start).observe(full, false), start);
+    assert_eq!(NormalBounds::new(full).observe(full, false), full);
+}

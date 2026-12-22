@@ -59,6 +59,25 @@ pub fn correct_offscreen(window: Bounds, monitors: &[Monitor]) -> Option<Bounds>
     Some((x, y, w, h))
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct NormalBounds {
+    current: Bounds,
+    previous: Option<Bounds>,
+}
+
+impl NormalBounds {
+    pub fn new(bounds: Bounds) -> Self { Self { current: bounds, previous: None } }
+
+    pub fn observe(&mut self, bounds: Bounds, normal: bool) -> Bounds {
+        if normal {
+            if self.current != bounds { self.previous = Some(std::mem::replace(&mut self.current, bounds)); }
+        } else if (self.current.2, self.current.3) == (bounds.2, bounds.3) {
+            if let Some(previous) = self.previous.take() { self.current = previous; }
+        }
+        self.current
+    }
+}
+
 #[cfg(test)]
 #[path = "../test/monitors.rs"]
 mod tests;

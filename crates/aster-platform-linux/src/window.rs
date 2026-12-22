@@ -7,7 +7,7 @@ use aster_core::keyboard_protocol::FunctionalKey;
 use aster_core::notifications::Notification;
 use aster_gfx::render::Rect;
 use aster_platform::key_layout::layout_char;
-use aster_platform::monitors::{choose_monitor, correct_offscreen, monitor_at, Bounds, Monitor};
+use aster_platform::monitors::{choose_monitor, correct_offscreen, monitor_at, Bounds, Monitor, NormalBounds};
 use aster_platform::{dock_rect, DockSlide, DockSpec, Edge, Placement, PlatformError, Waker, Window, WindowHandler, WindowId, WindowOptions, WindowSystem};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -99,6 +99,8 @@ pub struct LinuxWindow {
     translucent: bool,
     blur_requested: Cell<bool>,
     settings: Rc<Settings>,
+    normal: Cell<NormalBounds>,
+    moved: Cell<bool>,
 }
 
 impl Drop for LinuxWindow {
@@ -112,6 +114,16 @@ impl LinuxWindow {
 
     pub(crate) fn is_wayland(&self) -> bool {
         self.raw.display_handle().is_ok_and(|h| matches!(h.as_raw(), RawDisplayHandle::Wayland(_)))
+    }
+
+    fn observe_bounds(&self) -> Bounds {
+        self.moved.set(false);
+        let (w, h) = self.size.get();
+        let at = self.raw.outer_position().unwrap_or(PhysicalPosition::new(0, 0));
+        let mut normal = self.normal.get();
+        let bounds = normal.observe((at.x, at.y, w as i32, h as i32), self.free_size());
+        self.normal.set(normal);
+        bounds
     }
 
     fn reveal(&self) {
@@ -190,6 +202,7 @@ impl Window for LinuxWindow {
 
     fn restore_placement(&self, p: Placement) {
         self.place((p.x, p.y, p.width, p.height));
+        self.normal.set(NormalBounds::new((p.x, p.y, p.width, p.height)));
         self.raw.set_maximized(p.maximized);
     }
 
@@ -277,9 +290,8 @@ impl Window for LinuxWindow {
     }
 
     fn placement(&self) -> Placement {
-        let (w, h) = self.size.get();
-        let at = self.raw.outer_position().unwrap_or(PhysicalPosition::new(0, 0));
-        Placement { x: at.x, y: at.y, width: w as i32, height: h as i32, maximized: self.raw.is_maximized() }
+        let (x, y, width, height) = self.observe_bounds();
+        Placement { x, y, width, height, maximized: self.raw.is_maximized() }
     }
 
     const USES_PRIMARY_SELECTION: bool = true;
@@ -1032,6 +1044,8 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
         let id = self.next_id;
         self.next_id += 1;
         let origin = raw.outer_position().ok().map(|at| (at.x, at.y));
+        let (x, y) = origin.unwrap_or_default();
+        let normal = placement.map_or((x, y, size.width as i32, size.height as i32), |p| (p.x, p.y, p.width, p.height));
         let window = LinuxWindow {
             frame: Cell::new(opts.frame),
             id,
@@ -1056,6 +1070,8 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             translucent,
             blur_requested: Cell::new(false),
             settings: self.settings.clone(),
+            normal: Cell::new(NormalBounds::new(normal)),
+            moved: Cell::new(false),
         };
         self.nodes.push(Node { window, last_click: None, pointer: (0.0, 0.0) });
         let node = self.nodes.last().expect("node");
@@ -1156,6 +1172,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             }
             WindowEvent::Moved(at) => {
                 w.position.set(Some((at.x, at.y)));
+                w.moved.set(true);
                 if !w.is_wayland() && w.accessibility_origin.replace(Some((at.x, at.y))) != Some((at.x, at.y)) && w.accessibility_active() {
                     handler.event(w, Event::AccessibilityRefresh);
                 }
@@ -1163,6 +1180,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             WindowEvent::SurfaceResized(size) => {
                 w.exposed.set(true);
                 w.size.set((size.width, size.height));
+                w.moved.set(true);
                 handler.event(w, Event::Resized { width: size.width, height: size.height });
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -1345,6 +1363,7 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
         let now = Instant::now();
         for node in &self.nodes {
             let w = &node.window;
+            if w.moved.get() { w.observe_bounds(); }
             if w.requested.due(now) {
                 self.handler.redraw(w);
                 w.requested.pace(now);
