@@ -2267,16 +2267,17 @@ impl App {
         if bar.query.is_empty() {
             g.text(geo.field.x, y, t("Search"), ui, theme.text_dim, geo.field.w);
         }
-        let counter = (!bar.query.is_empty() && !bar.error).then(|| match bar.current {
+        let small = FontStyle::new(FontFamily::Ui, (11.5 * s).round(), false);
+        let counter = (!bar.query.is_empty()).then(|| match bar.current {
+            _ if bar.error => if g.measure(t("Error"), small) <= geo.field.w * 0.5 { t("Error").into() } else { "!".into() },
             _ if bar.pending => "…".into(),
             Some(c) => format!("{c}/{}", bar.count),
             None => format!("{}", bar.count),
         });
-        let small = FontStyle::new(FontFamily::Ui, (11.5 * s).round(), false);
         let cw = counter.as_ref().map_or(0.0, |c| g.measure(c, small));
         if let Some(c) = &counter {
             let cy = baseline(g, geo.field, small);
-            g.text(geo.field.right() - cw, cy, c, small, if bar.missing { Color::rgb(0xD9534F) } else { theme.text_dim }, cw + 1.0);
+            g.text(geo.field.right() - cw, cy, c, small, if bar.missing || bar.error { Color::rgb(0xD9534F) } else { theme.text_dim }, cw + 1.0);
         }
         let w = self.field_text(g, open.then_some(Field::Search(bar.pane)), Rect::new(geo.field.x, geo.field.y, (geo.field.w - cw - 8.0 * s).max(0.0), geo.field.h), &bar.query, y, ui);
         let caret_h = (16.0 * s).round();

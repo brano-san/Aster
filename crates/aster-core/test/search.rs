@@ -619,3 +619,21 @@ fn search_selection_distinguishes_wrapped_scrolled_and_block_rows() {
     a.open_search();
     assert!(a.search.as_ref().unwrap().query.is_empty());
 }
+
+#[test]
+fn an_invalid_expression_is_labelled_where_the_counter_goes() {
+    let (mut a, mut g) = ready();
+    a.open_search();
+    a.search_paste("(ab");
+    a.frame(&mut g, false);
+    let field = a.search_geometry().unwrap().field;
+    let red = Some(aster_gfx::render::Color::rgb(0xD9534F).0);
+    let marks = |g: &Gfx<Mono>| g.dl.instances.iter().filter(|i| i.kind == aster_gfx::render::kind::GLYPH && Some(i.color) == red
+        && i.rect[0] >= field.x && i.rect[0] < field.right() && i.rect[1] < field.bottom()).count();
+    assert_eq!(marks(&g), 0);
+    let bar = a.search.as_mut().unwrap();
+    bar.pending = false;
+    bar.error = true;
+    a.frame(&mut g, false);
+    assert_eq!(marks(&g), 5);
+}
