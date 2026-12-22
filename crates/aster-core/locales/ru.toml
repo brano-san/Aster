@@ -33,7 +33,7 @@
 "Config version {version} is newer. Settings are read-only." = "Версия файла настроек {version} новее поддерживаемой. Настройки доступны только для чтения."
 "Config folder unavailable" = "Папка настроек недоступна"
 "Checking the config file…" = "Проверка файла настроек…"
-"Show the defaults" = "Показать настройки по умолчанию"
+"Show the defaults" = "Значения по умолчанию"
 "Open a copy of the default settings" = "Открыть копию файла с настройками по умолчанию"
 "Could not open the defaults: {error}" = "Не удалось открыть настройки по умолчанию: {error}"
 "Line {line}, column {column}: {error}" = "Строка {line}, столбец {column}: {error}"

@@ -228,7 +228,7 @@ fn color_field<B: TextBackend>(g: &mut Gfx<B>, rect: Rect, text: &str, theme: cr
 }
 
 fn centered<B: TextBackend>(g: &mut Gfx<B>, r: Rect, text: &str, style: FontStyle, c: Color) {
-    let w = g.measure(text, style);
+    let w = g.measure(text, style).min(r.w);
     let y = baseline(g, r, style);
     g.text((r.x + (r.w - w) / 2.0).round(), y, text, style, c, r.w);
 }

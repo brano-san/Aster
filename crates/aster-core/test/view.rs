@@ -130,3 +130,16 @@ fn small_images_defer_after_eviction_and_keep_layer_order() {
         }
     }
 }
+
+#[test]
+fn centered_text_wider_than_its_box_starts_inside_the_box() {
+    let mut g = Gfx::new(crate::support::Mono, 512);
+    let style = FontStyle::new(FontFamily::Ui, 13.0, false);
+    let r = Rect::new(100.0, 10.0, 60.0, 20.0);
+    centered(&mut g, r, "far wider than sixty", style, Color::rgb(0));
+    assert!(!g.dl.instances.is_empty());
+    assert!(g.dl.instances.iter().all(|i| i.rect[0] >= r.x && i.rect[0] + i.rect[2] <= r.right()));
+    g.dl.instances.clear();
+    centered(&mut g, r, "ab", style, Color::rgb(0));
+    assert_eq!(g.dl.instances[0].rect[0], 122.0);
+}
