@@ -418,8 +418,12 @@ impl App {
         if hit == SearchHit::Command {
             let Some(bar) = self.search.as_mut() else { return };
             if bar.command.take().is_none() {
-                let cursor = self.copy_mode.filter(|mode| mode.pane == bar.pane).map(|mode| aster_vt::Point::new(aster_vt::Line(mode.line), aster_vt::Column(mode.col)));
-                bar.command = self.panes.get(&bar.pane).and_then(|p| p.terminal.lock().marked_command_id(cursor));
+                let cursor = self.copy_mode.filter(|mode| mode.pane == bar.pane);
+                bar.command = self.panes.get(&bar.pane).and_then(|p| {
+                    let mut vt = p.terminal.lock();
+                    let cursor = cursor.map(|mode| mode.point(&mut vt));
+                    vt.marked_command_id(cursor)
+                });
                 if bar.command.is_none() { return self.output_notice(crate::i18n::t("No command marks in this pane")); }
             }
             return self.rerun_search();

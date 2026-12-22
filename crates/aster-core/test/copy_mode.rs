@@ -220,3 +220,109 @@ fn copy_search_cursor_matches_direct_navigation_across_chunks_and_on_replacement
         assert_eq!((mode.line, mode.col), (expected.line.0, expected.column.0), "{query}");
     }
 }
+
+fn framed() -> (App, aster_gfx::text::Gfx<crate::support::Mono>, PaneId) {
+    let (mut a, g) = crate::support::first_frame();
+    let pane = a.focused_pane().unwrap();
+    a.panes.get_mut(&pane).unwrap().pending = None;
+    a.take_effects();
+    (a, g, pane)
+}
+
+fn rows(a: &App, pane: PaneId, range: std::ops::Range<usize>) {
+    let text: String = range.map(|i| format!("row {i}\r\n")).collect();
+    a.terminal(pane).unwrap().lock().feed(text.as_bytes());
+}
+
+#[test]
+fn copy_mode_stays_on_its_text_while_output_scrolls() {
+    for (keys, after, expected) in [("gjjjjj", "y", "row 5"), ("gVj", "jy", "row 0\nrow 1\nrow 2\n"), ("gjjv", "e", "row")] {
+        let (mut a, mut g, pane) = framed();
+        rows(&a, pane, 0..100);
+        a.run(Action::CopyMode);
+        chars(&mut a, keys);
+        rows(&a, pane, 100..110);
+        a.frame(&mut g, false);
+        chars(&mut a, after);
+        if after == "e" { chars(&mut a, "y"); }
+        assert_eq!(clipboard(&mut a), [expected]);
+    }
+}
+
+#[test]
+fn copy_mode_follows_text_through_eviction_and_clamps_to_the_oldest_row() {
+    for (more, line, selection) in [(30, "row 90", "row 90\nrow 91\n"), (200, "", "")] {
+        for select in [false, true] {
+            let (mut a, mut g, pane) = framed();
+            let terminal = a.terminal(pane).unwrap().clone();
+            let options = aster_vt::Options { scrollback: 50, ..terminal.lock().options().clone() };
+            terminal.lock().set_options(options);
+            rows(&a, pane, 0..100);
+            a.run(Action::CopyMode);
+            chars(&mut a, "?row 90");
+            key(&mut a, Key::Enter, NONE);
+            chars(&mut a, if select { "V" } else { "l" });
+            rows(&a, pane, 100..100 + more);
+            a.frame(&mut g, false);
+            let oldest = { let vt = terminal.lock(); vt.row_text(vt.buffer_lines().0).0.trim_end().to_owned() };
+            if select { chars(&mut a, "j"); }
+            chars(&mut a, "y");
+            let expected = match (line.is_empty(), select) {
+                (false, false) => line.to_owned(),
+                (false, true) => selection.to_owned(),
+                (true, false) => oldest,
+                (true, true) => format!("{oldest}\nrow {}\n", oldest[4..].parse::<usize>().unwrap() + 1),
+            };
+            assert_eq!(clipboard(&mut a), [expected], "more={more} select={select}");
+        }
+    }
+}
+
+#[test]
+fn copy_mode_and_its_selection_stay_on_their_text_after_a_resize() {
+    for (width, height) in [(520, 700), (1600, 700), (1000, 300), (1000, 1100), (520, 300)] {
+        for select in [false, true] {
+            let (mut a, mut g, pane) = framed();
+            let text: String = (0..80).map(|i| format!("{}界 target{i} {}\r\n", "x".repeat(70 + i % 7), "tail ".repeat(20))).collect();
+            a.terminal(pane).unwrap().lock().feed(text.as_bytes());
+            a.run(Action::CopyMode);
+            chars(&mut a, "?target40");
+            key(&mut a, Key::Enter, NONE);
+            if select { chars(&mut a, "v"); }
+            a.set_viewport(width, height, 1.0);
+            a.frame(&mut g, false);
+            chars(&mut a, if select { "ey" } else { "vey" });
+            assert_eq!(clipboard(&mut a), ["target40"], "{width}x{height} select={select}");
+        }
+    }
+}
+
+#[test]
+fn a_resize_that_clears_a_wrapped_prompt_keeps_the_copy_cursor() {
+    let (mut a, mut g, pane) = framed();
+    rows(&a, pane, 0..60);
+    a.terminal(pane).unwrap().lock().feed(format!("\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07{}", "long input ".repeat(40)).as_bytes());
+    a.run(Action::CopyMode);
+    chars(&mut a, "?row 50");
+    key(&mut a, Key::Enter, NONE);
+    a.set_viewport(520, 700, 1.0);
+    a.frame(&mut g, false);
+    chars(&mut a, "y");
+    assert_eq!(clipboard(&mut a), ["row 50"]);
+}
+
+#[test]
+fn clearing_the_history_keeps_the_copy_cursor_on_its_visible_row() {
+    let (mut a, mut g, pane) = framed();
+    let bottom = a.panes[&pane].size.rows;
+    rows(&a, pane, 0..100);
+    a.run(Action::CopyMode);
+    a.frame(&mut g, false);
+    rows(&a, pane, 200..203);
+    a.frame(&mut g, false);
+    let line = a.copy_mode.unwrap().line;
+    a.terminal(pane).unwrap().lock().feed(b"\x1b[3J");
+    a.frame(&mut g, false);
+    assert_eq!(a.copy_mode.unwrap().line, line);
+    assert!(line < bottom as i32 - 1);
+}

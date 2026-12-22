@@ -1431,7 +1431,9 @@ impl App {
             let live = !mapped && pane.exited.is_none() && pane.pending.is_none() && !pane.profile.viewer;
             {
                 let mut t = pane.terminal.lock();
+                let anchor = self.copy_mode.filter(|mode| mode.pane == id).map(|mode| mode.before_resize(&mut t));
                 if live { t.resize_session(size); } else { t.resize(size); }
+                if let Some(anchor) = anchor { self.copy_mode = Some(anchor.after_resize(&mut t)); }
                 t.set_cell_pixels(m.w as u16, m.h as u16);
             }
             pane.size = size;
@@ -1818,7 +1820,8 @@ impl App {
         }
         let scrollbar = if has_matches { None } else { self.terminal_scrollbar(rect, &t) };
         let scroll = t.history().saturating_sub(t.display_offset()) as f32;
-        let copy_cursor = self.copy_mode.filter(|mode| mode.pane == id).map(|mode| mode.line + t.display_offset() as i32).filter(|row| (0..t.size().rows as i32).contains(row));
+        if let Some(mode) = self.copy_mode.as_mut().filter(|mode| mode.pane == id) { *mode = mode.synced(&mut t); }
+        let copy_cursor = self.copy_mode.filter(|mode| mode.pane == id).map(|mode| (mode.line + t.display_offset() as i32, mode.col)).filter(|(row, _)| (0..t.size().rows as i32).contains(row));
         let blocks = stamp.is_none().then(|| crate::command_blocks::Decorations::new(&mut t, &self.config.terminal, rect, inner, m.h, s, &mut self.panes.get_mut(&id).unwrap().decoration_text));
         let dpi = self.scale;
         let search_track = if searching { self.search_ruler_rect() } else { None };
@@ -1964,8 +1967,8 @@ impl App {
         run.recycle();
         self.frame_cells.run = run;
         g.dl.terminals.push(terminal_from..g.dl.instances.len());
-        if let (Some(row), Some(mode)) = (copy_cursor, self.copy_mode) {
-            let r = Rect::new(ox + mode.col as f32 * m.w, oy + row as f32 * m.h, m.w, m.h);
+        if let Some((row, col)) = copy_cursor {
+            let r = Rect::new(ox + col as f32 * m.w, oy + row as f32 * m.h, m.w, m.h);
             g.dl.rect(r, theme.accent.alpha(0x50));
             g.dl.outline(r, theme.accent, 0.0, (1.0 * self.scale).round().max(1.0));
         }

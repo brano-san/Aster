@@ -9,6 +9,105 @@ pub(crate) struct CopyMode {
     pub line: i32,
     pub col: usize,
     pub kind: Option<SelectionType>,
+    start: (i32, usize),
+    origin: (u64, i64),
+}
+
+struct TextAnchor {
+    lines: i32,
+    text: String,
+    cell: usize,
+    col: usize,
+}
+
+pub(crate) struct ResizeAnchor {
+    mode: CopyMode,
+    cursor: Option<TextAnchor>,
+    start: Option<TextAnchor>,
+}
+
+impl CopyMode {
+    pub(crate) fn synced(mut self, vt: &mut Terminal) -> Self {
+        let now = vt.history_coordinates();
+        if now.0 == self.origin.0 {
+            let translate = |line: i32| (i64::from(line) + self.origin.1 - now.1).clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+            (self.line, self.start.0) = (translate(self.line), translate(self.start.0));
+        }
+        self.origin = now;
+        let (top, bottom) = vt.buffer_lines();
+        if self.line < top && self.kind != Some(SelectionType::Block) { self.col = 0; }
+        self.line = self.line.clamp(top, bottom);
+        self.col = self.col.min(vt.size().cols.saturating_sub(1));
+        self
+    }
+
+    pub(crate) fn point(self, vt: &mut Terminal) -> Point {
+        let mode = self.synced(vt);
+        Point::new(Line(mode.line), Column(mode.col))
+    }
+
+    pub(crate) fn before_resize(self, vt: &mut Terminal) -> ResizeAnchor {
+        let mode = self.synced(vt);
+        let start = (mode.kind.is_some() && vt.has_selection()).then(|| TextAnchor::new(vt, mode.start)).flatten();
+        ResizeAnchor { mode, cursor: TextAnchor::new(vt, (mode.line, mode.col)), start }
+    }
+}
+
+fn caret_line(vt: &Terminal) -> i32 {
+    vt.logical_start(vt.cursor().line as i32 - vt.display_offset() as i32)
+}
+
+impl TextAnchor {
+    fn new(vt: &Terminal, (line, col): (i32, usize)) -> Option<Self> {
+        let found = vt.logical_line_at(line)?;
+        let caret = caret_line(vt);
+        let (first, mut row) = (found.first.min(caret), found.first.max(caret));
+        let mut lines = 0;
+        while row > first {
+            row = vt.logical_start(row - 1);
+            lines += 1;
+        }
+        if found.first < caret { lines = -lines; }
+        let cell = found.cells.partition_point(|cell| (cell.row, cell.columns.end) <= (line, col));
+        Some(Self { lines, text: found.text, cell, col })
+    }
+
+    fn find(&self, vt: &Terminal) -> Option<(i32, usize)> {
+        let (top, bottom) = vt.buffer_lines();
+        let mut row = caret_line(vt);
+        for _ in 0..self.lines {
+            row = vt.logical_line_at(row)?.last + 1;
+        }
+        for _ in self.lines..0 {
+            if row <= top { return None; }
+            row = vt.logical_start(row - 1);
+        }
+        let mut found = vt.logical_line_at(row.min(bottom))?;
+        let expected = (found.first, found.last);
+        for _ in 0..vt.size().rows {
+            if found.text == self.text || found.first <= top { break; }
+            found = vt.logical_line_at(found.first - 1)?;
+        }
+        if !self.text.ends_with(&found.text) || found.text.is_empty() != self.text.is_empty() { found = vt.logical_line_at(expected.0)?; }
+        let evicted = if self.text.ends_with(&found.text) { self.text[..self.text.len() - found.text.len()].chars().count() } else { 0 };
+        let Some(cell) = self.cell.checked_sub(evicted) else { return Some((top, 0)) };
+        Some(found.cells.get(cell).map_or((found.last, self.col.min(vt.size().cols - 1)), |cell| (cell.row, cell.columns.start)))
+    }
+}
+
+impl ResizeAnchor {
+    pub(crate) fn after_resize(self, vt: &mut Terminal) -> CopyMode {
+        let mut mode = self.mode;
+        let top = (vt.buffer_lines().0, 0);
+        if let Some(cursor) = self.cursor { (mode.line, mode.col) = cursor.find(vt).unwrap_or(top); }
+        mode.origin = vt.history_coordinates();
+        if let (Some(start), Some(kind)) = (self.start, mode.kind) {
+            mode.start = start.find(vt).unwrap_or(top);
+            vt.start_selection(kind, Point::new(Line(mode.start.0), Column(mode.start.1)), Side::Left);
+            vt.update_selection(Point::new(Line(mode.line), Column(mode.col)), Side::Right);
+        }
+        mode
+    }
 }
 
 #[cfg(test)]
@@ -109,14 +208,14 @@ impl App {
     pub(crate) fn start_copy_mode(&mut self) {
         let Some(pane) = self.focused_pane() else { return };
         let Some(terminal) = self.terminal(pane) else { return };
-        let (line, col) = {
-            let terminal = terminal.lock();
+        let (line, col, origin) = {
+            let mut terminal = terminal.lock();
             let cursor = terminal.cursor();
-            (cursor.line as i32 - terminal.display_offset() as i32, cursor.col)
+            (cursor.line as i32 - terminal.display_offset() as i32, cursor.col, terminal.history_coordinates())
         };
         self.cancel_quick_selection();
         self.copy_search = CopySearch::default();
-        self.copy_mode = Some(CopyMode { pane, line, col, kind: None });
+        self.copy_mode = Some(CopyMode { pane, line, col, kind: None, start: (line, col), origin });
         self.dirty = true;
     }
 
@@ -132,16 +231,22 @@ impl App {
     }
 
     fn copy_mode_move(&mut self, place: impl FnOnce(&Terminal, i32, usize) -> (i32, usize)) {
-        let Some(mut mode) = self.copy_mode else { return };
+        let Some(mode) = self.copy_mode else { return };
         let Some(terminal) = self.terminal(mode.pane) else { return self.stop_copy_mode(false) };
         let mut terminal = terminal.lock();
+        let mut mode = mode.synced(&mut terminal);
+        let previous = Point::new(Line(mode.line), Column(mode.col));
         let (top, bottom) = terminal.buffer_lines();
         let cols = terminal.size().cols;
         let (line, col) = place(&terminal, mode.line, mode.col);
         mode.line = line.clamp(top, bottom);
         mode.col = col.min(cols.saturating_sub(1));
         terminal.reveal_line(mode.line);
-        if mode.kind.is_some() {
+        if let Some(kind) = mode.kind {
+            if !terminal.has_selection() {
+                terminal.start_selection(kind, previous, Side::Left);
+                mode.start = (previous.line.0, previous.column.0);
+            }
             terminal.update_selection(Point::new(Line(mode.line), Column(mode.col)), Side::Right);
         }
         drop(terminal);
@@ -150,9 +255,10 @@ impl App {
     }
 
     fn copy_mode_select(&mut self, kind: SelectionType) {
-        let Some(mut mode) = self.copy_mode else { return };
+        let Some(mode) = self.copy_mode else { return };
         let Some(terminal) = self.terminal(mode.pane) else { return };
         let mut terminal = terminal.lock();
+        let mut mode = mode.synced(&mut terminal);
         if mode.kind == Some(kind) {
             terminal.clear_selection();
             mode.kind = None;
@@ -161,6 +267,7 @@ impl App {
             terminal.start_selection(kind, point, Side::Left);
             terminal.update_selection(point, Side::Right);
             mode.kind = Some(kind);
+            mode.start = (mode.line, mode.col);
         }
         drop(terminal);
         self.copy_mode = Some(mode);
@@ -172,6 +279,7 @@ impl App {
         let Some(terminal) = self.terminal(mode.pane) else { return };
         let text = {
             let mut terminal = terminal.lock();
+            let mode = mode.synced(&mut terminal);
             if self.secret_patterns.is_some() && !terminal.has_selection() {
                 let end = line_end(&terminal, mode.line);
                 terminal.start_selection(SelectionType::Simple, Point::new(Line(mode.line), Column(0)), Side::Left);
@@ -208,6 +316,7 @@ impl App {
         let Some(mode) = self.copy_mode else { return };
         let Some(pane) = self.panes.get(&mode.pane) else { return };
         let generation = pane.generation;
+        let mode = mode.synced(&mut pane.terminal.lock());
         let Some((backwards, query)) = self.copy_search.last.take() else { return };
         let result = self.copy_search.scan(&pane.terminal, generation, mode, &query, backwards ^ opposite);
         let mut miss = self.copy_search.miss.take();

@@ -38,9 +38,12 @@ impl App {
     pub(crate) fn current_block_action(&mut self, action: Action) {
         let Some(pane) = self.focused_pane() else { return };
         let Some(state) = self.panes.get(&pane) else { return };
-        let cursor = self.copy_mode.filter(|mode| mode.pane == pane)
-            .map(|mode| aster_vt::Point::new(aster_vt::Line(mode.line), aster_vt::Column(mode.col)));
-        let id = state.terminal.lock().marked_command_id(cursor);
+        let cursor = self.copy_mode.filter(|mode| mode.pane == pane);
+        let id = {
+            let mut vt = state.terminal.lock();
+            let cursor = cursor.map(|mode| mode.point(&mut vt));
+            vt.marked_command_id(cursor)
+        };
         let Some(id) = id else { return self.command_output_notice(t("No command marks in this pane")) };
         self.command_target_action(CommandTarget { pane, generation: state.generation, id }, action);
     }
@@ -90,8 +93,8 @@ impl App {
     pub(crate) fn marked_command_action(&mut self, action: crate::keymap::Action) {
         let Some(pane) = self.focused_pane() else { return };
         let Some(terminal) = self.terminal(pane) else { return };
-        let cursor = self.copy_mode.filter(|mode| mode.pane == pane)
-            .map(|mode| aster_vt::Point::new(aster_vt::Line(mode.line), aster_vt::Column(mode.col)));
+        let cursor = self.copy_mode.filter(|mode| mode.pane == pane);
+        let cursor = cursor.map(|mode| mode.point(&mut terminal.lock()));
         if action == Action::CopyCommandText {
             let text = terminal.lock().marked_command_text(cursor);
             if let Some(text) = text {
