@@ -2,7 +2,7 @@ use crate::search_history::{Group,History};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::term::cell::{Flags, LineLength};
-use alacritty_terminal::term::search::{RegexIter, RegexSearch};
+use alacritty_terminal::term::search::RegexSearch;
 use alacritty_terminal::term::Term;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -226,7 +226,7 @@ impl Search {
             if end < start { return; }
         }
         let scrolled = self.scrolled;
-        for found in RegexIter::new(start, end, Direction::Right, term, &mut self.regex) {
+        for found in crate::search_matches::Matches::new(start, end, Direction::Right, term, &mut self.regex) {
             if self.command.is_some() && (*found.start() < start || *found.end() > end) { continue; }
             let point = |p: &Point| (i64::from(p.line.0) + scrolled,p.column.0);
             let span = Span { start: point(found.start()), end: point(found.end()) };

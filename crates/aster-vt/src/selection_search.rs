@@ -3,7 +3,7 @@
 use crate::{Column,Line,Point,Terminal};
 use crate::buffer_snapshot::BufferVersion;
 use alacritty_terminal::index::{Boundary,Direction};
-use alacritty_terminal::term::search::{RegexIter,RegexSearch};
+use alacritty_terminal::term::search::RegexSearch;
 
 pub struct Prepared {
     regex: RegexSearch,
@@ -60,7 +60,7 @@ impl Cursor<'_> {
                 crate::Flags::WIDE_CHAR | crate::Flags::LEADING_WIDE_CHAR_SPACER
             }) { end += 1; }
             let direction = if backwards { Direction::Left } else { Direction::Right };
-            let matches = RegexIter::new(point(self.consumed),point(end),direction,&t.term,&mut self.query.regex);
+            let matches = crate::search_matches::Matches::new(point(self.consumed),point(end),direction,&t.term,&mut self.query.regex);
             self.consumed = stop;
             for hit in matches {
                 let (begin,last) = if backwards { (*hit.end(),*hit.start()) } else { (*hit.start(),*hit.end()) };

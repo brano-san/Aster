@@ -38,6 +38,7 @@ pub mod schemes;
 pub mod search;
 mod search_history;
 mod search_literal;
+mod search_matches;
 mod search_wrapped;
 pub mod search_index;
 pub mod search_cursor;

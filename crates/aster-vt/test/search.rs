@@ -243,3 +243,46 @@ fn preview_publication_checks_one_end_per_history_chunk() {
     assert_eq!(s.preview.len(),9600);
     assert_eq!(PREVIEW_CHECKS.get(),490);
 }
+
+fn found(t: &crate::Terminal, query: &str) -> Vec<(usize, usize, usize)> {
+    let options = SearchOptions { regex: true, ..Default::default() };
+    let mut search = Search::for_query(compile(query, options).unwrap(), query, options);
+    search.refresh(&t.term);
+    search.visible(t.history(), t.history() + t.size().rows, t.size().cols).iter().map(|m| (m.line, m.start, m.end)).collect()
+}
+
+fn screen(columns: usize, bytes: &str) -> crate::Terminal {
+    let mut t = crate::Terminal::new(crate::Size::new(columns, 6), Default::default(), std::sync::Arc::new(|_| {}));
+    t.feed(bytes.as_bytes());
+    t
+}
+
+#[test]
+fn hard_line_breaks_beside_wide_characters_do_not_hide_later_matches() {
+    let t = screen(4, "xxxb\r\n界\r\nab界\r\nb界");
+    assert_eq!(found(&t, "[ab]界"), [(2, 1, 4), (3, 0, 3)]);
+    let t = screen(4, "xx界\r\nb界b\r\nx界b");
+    assert_eq!(found(&t, "界?b"), [(1, 0, 1), (1, 1, 4), (2, 1, 4)]);
+    let t = screen(4, "xxxb\r\n界\r\nab界\r\nb界");
+    let options = SearchOptions { regex: true, ..Default::default() };
+    assert_eq!(t.buffer_matches(&mut compile("[ab]界", options).unwrap(), 0, 5, 9, None).len(), 2);
+    let t = screen(4, "ab界\r\nxxxb\r\n界");
+    let mut query = crate::selection_search::Prepared::new("b界").unwrap();
+    for backwards in [false, true] {
+        assert_eq!(query.cursor(&t, 3, 0, backwards).step(&t), crate::selection_search::Step::Found(Point::new(Line(0), Column(1))), "{backwards}");
+    }
+}
+
+#[test]
+fn text_written_over_a_wrapped_wide_character_is_searchable() {
+    for erase in ["\x1b[2;1H\x1b[K", "\x1b[2;1H\x1b[2K", "\x1b[2;1H\x1b[J", "\x1b[2;1H\x1b[2X", "\x1b[2;1H\x1b[M"] {
+        let mut t = screen(4, &format!("xxx界{erase}ab"));
+        assert_eq!(found(&t, "ab"), [(1, 0, 2)], "{erase:?}");
+        t.set_search("ab", Default::default()).unwrap();
+        assert_eq!(t.search_status().unwrap().count, 1, "{erase:?}");
+        t.feed(b"\x1b[6;1H\n\nz");
+        assert_eq!(t.search_status().unwrap().count, 1, "{erase:?}");
+        assert_eq!(found(&t, "ab"), [(1, 0, 2)], "{erase:?}");
+    }
+    assert_eq!(found(&screen(4, "xxx界b"), "x界b"), [(0, 2, 4), (1, 0, 3)]);
+}

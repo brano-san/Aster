@@ -2,7 +2,7 @@ use crate::search::{compile, Search, SearchOptions, Span};
 use crate::{Cell, Column, FairMutex, Flags, Line, Listener, Point, Size, Terminal};
 use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::index::Direction;
-use alacritty_terminal::term::search::{RegexIter, RegexSearch};
+use alacritty_terminal::term::search::RegexSearch;
 use alacritty_terminal::term::Term;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -327,7 +327,7 @@ impl Scanner<'_> {
                 else { spans.push(span); }
             };
             let mut continued = None;
-            let matches = (from <= to).then(|| RegexIter::new(from,to,Direction::Right,copy,&mut self.regex));
+            let matches = (from <= to).then(|| crate::search_matches::Matches::new(from,to,Direction::Right,copy,&mut self.regex));
             for found in matches.into_iter().flatten() {
                 if self.cancelled.load(Ordering::Relaxed) { return false; }
                 let absolute = |p: &Point| (base + i64::from(p.line.0), p.column.0);

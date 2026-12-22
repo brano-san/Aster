@@ -1,7 +1,7 @@
 use crate::{Column, Flags, Line, Point, Scroll, SelectionType, Side, Terminal};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Direction;
-use alacritty_terminal::term::search::{RegexIter, RegexSearch};
+use alacritty_terminal::term::search::RegexSearch;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Default)]
@@ -214,7 +214,7 @@ impl Terminal {
         let mut last_line = None;
         let mut cached = None;
         let mut scratch = String::new();
-        RegexIter::new(start, end, Direction::Right, &self.term, regex)
+        crate::search_matches::Matches::new(start, end, Direction::Right, &self.term, regex)
             .filter(|hit| *hit.start() >= start && *hit.end() <= end)
             .filter_map(|hit| {
                 let line = hit.start().line.0;
@@ -279,7 +279,7 @@ impl Terminal {
         let first = Point::new(Line(from), Column(0)).max(start);
         let last = Point::new(Line(to), self.term.last_column()).min(end);
         let mut matched = vec![None; (upper - lower + 1) as usize];
-        for hit in RegexIter::new(first, last, Direction::Right, &self.term, regex) {
+        for hit in crate::search_matches::Matches::new(first, last, Direction::Right, &self.term, regex) {
             if *hit.start() < first || *hit.end() > last { continue; }
             for line in hit.start().line.0.max(lower)..=hit.end().line.0.min(upper) {
                 matched[(line - lower) as usize].get_or_insert((*hit.start(), *hit.end()));
