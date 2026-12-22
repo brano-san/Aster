@@ -192,6 +192,22 @@ pub(crate) fn wrapped_info<B: TextBackend>(g: &mut Gfx<B>, text: &str, style: Fo
     lines
 }
 
+fn card_lines(rows: &std::collections::BTreeMap<usize, Vec<String>>, item: usize) -> &[String] {
+    rows.get(&item).map_or(&[], Vec::as_slice)
+}
+
+fn card_title<B: TextBackend>(g: &mut Gfx<B>, card: Rect, s: f32, (x, width): (f32, f32), (names, details): (&[String], usize), font: FontStyle, ink: Color) -> f32 {
+    let line = (crate::settings::NAME_LINE * s).round();
+    let content = (crate::settings::NAME_LINE * names.len().max(1) as f32 + crate::settings::HINT_LINE * details as f32) * s;
+    let top = card.y + ((card.h - content) / 2.0).round();
+    for (k, name) in names.iter().enumerate() {
+        let r = Rect::new(x, top + k as f32 * line, width, line);
+        let y = baseline(g, r, font);
+        g.text(x, y, name, font, ink, width);
+    }
+    top + names.len().max(1) as f32 * line
+}
+
 fn setting_card<B: TextBackend>(g: &mut Gfx<B>, card: Rect, theme: crate::theme::Theme, s: f32, hover: Option<Color>, pressed: bool, focused: bool) {
     let radius = (crate::settings::CARD_RADIUS * s).round();
     let line = (1.0 * s).round().max(1.0);
@@ -4285,17 +4301,34 @@ impl App {
             let inset = if SETTINGS[*index].key == "info.sync-status" { 15.0 } else { 0.0 };
             (*index, wrapped_info(g, text, small, (crate::settings::card_text_width(None, width, s) - inset * s).max(1.0)))
         }).collect();
-        let hint_rows = page.shown.iter().enumerate().filter_map(|(n, &index)| {
+        let ui = FontStyle::new(FontFamily::Ui, (14.0 * s).round(), false);
+        let vault_control = (crate::settings::CONTROL_WIDTH * s).min(width * 0.45).round();
+        let vault_width = (width - (crate::settings::CARD_TEXT + crate::settings::CARD_PAD + 24.0) * s - vault_control).max(40.0 * s);
+        let vault_rows: Vec<_> = page.shown.iter().enumerate().filter_map(|(n, &index)| {
+            let row = page.vault_at(index)?;
+            let (label, hint) = row.labels(&page.vault);
+            Some((index, label, (n == page.selected).then(|| page.vault_notice()).flatten().unwrap_or(hint),
+                if matches!(row, crate::settings::VaultRow::Entry(_)) { vault_width - 4.0 * s } else { vault_width }))
+        }).collect();
+        let mut name_rows: std::collections::BTreeMap<_, _> = page.shown.iter().filter_map(|&index| {
+            let setting = SETTINGS.get(index)?;
+            let control = (!matches!(setting.control, Control::ReadOnly(_))).then_some(setting.control);
+            Some((index, wrapped_info(g, t(setting.label), ui, crate::settings::card_text_width(control, width, s))))
+        }).collect();
+        name_rows.extend(vault_rows.iter().map(|&(index, label, _, width)| (index, wrapped_info(g, label, ui, width))));
+        let mut hint_rows: std::collections::BTreeMap<_, _> = page.shown.iter().enumerate().filter_map(|(n, &index)| {
             let setting = SETTINGS.get(index).filter(|setting| !matches!(setting.control, Control::ReadOnly(_)))?;
             let (detail, _) = self.setting_detail(page, setting, n == page.selected);
             Some((index, wrapped_info(g, detail, small, crate::settings::card_text_width(Some(setting.control), width, s))))
         }).collect();
+        hint_rows.extend(vault_rows.iter().filter(|row| !row.2.is_empty()).map(|&(index, _, detail, width)| (index, wrapped_info(g, detail, small, width))));
         let shortcuts = page.shown.iter().enumerate().filter_map(|(n, &index)| {
             self.shortcut_layout(g, small, measured.size, n).map(|layout| (index, layout))
         }).collect();
         let Some(page) = self.settings.as_mut() else { return };
         page.info_rows = info_rows;
         page.hint_rows = hint_rows;
+        page.name_rows = name_rows;
         page.shortcut_rows = shortcuts;
         page.update_measurements(measured);
     }
@@ -4558,7 +4591,7 @@ impl App {
                         continue;
                     }
                     if let Some(vault_row) = page.vault_at(item) {
-                        let (label, hint) = vault_row.labels(&page.vault);
+                        let (_, hint) = vault_row.labels(&page.vault);
                         let mut tx = card.x + (CARD_TEXT * s).round();
                         let c = row.control;
                         if let VaultRow::Entry(i) = vault_row {
@@ -4571,15 +4604,12 @@ impl App {
                         let tw = (c.x - tx - 24.0 * s).max(0.0);
                         let notice = selected.then(|| page.vault_notice()).flatten();
                         let detail = notice.unwrap_or(hint);
-                        let lines = usize::from(!detail.is_empty());
-                        let top = card.y + ((card.h - (NAME_LINE + HINT_LINE * lines as f32) * s) / 2.0).round();
-                        let name = Rect::new(tx, top, tw, (NAME_LINE * s).round());
-                        let y = baseline(g, name, ui);
-                        g.text(tx, y, label, ui, theme.text, tw);
-                        if !detail.is_empty() {
-                            let r = Rect::new(tx, name.bottom(), tw, (HINT_LINE * s).round());
+                        let lines = if detail.is_empty() { &[][..] } else { card_lines(&page.hint_rows, item) };
+                        let bottom = card_title(g, card, s, (tx, tw), (card_lines(&page.name_rows, item), lines.len()), ui, theme.text);
+                        for (k, text) in lines.iter().enumerate() {
+                            let r = Rect::new(tx, bottom + k as f32 * (HINT_LINE * s).round(), tw, (HINT_LINE * s).round());
                             let y = baseline(g, r, small);
-                            g.text(tx, y, detail, small, if notice.is_some() { theme.accent } else { theme.text_dim }, tw);
+                            g.text(tx, y, text, small, if notice.is_some() { theme.accent } else { theme.text_dim }, tw);
                         }
                         let button = match vault_row {
                             VaultRow::Create => t("Set password"),
@@ -4634,10 +4664,7 @@ impl App {
                     let read_only = matches!(setting.control, Control::ReadOnly(_));
                     let tw = if read_only { (card.right() - tx - CARD_PAD * s).max(1.0) } else { (row.control.x - tx - 24.0 * s).max(0.0) };
                     let lines = page.info_rows.get(&item).or_else(|| page.hint_rows.get(&item)).map_or(&[][..], Vec::as_slice);
-                    let top = card.y + ((card.h - (NAME_LINE + HINT_LINE * lines.len() as f32) * s) / 2.0).round();
-                    let name = Rect::new(tx, top, tw, (NAME_LINE * s).round());
-                    let y = baseline(g, name, ui);
-                    g.text(tx, y, t(setting.label), ui, ink, tw);
+                    let bottom = card_title(g, card, s, (tx, tw), (card_lines(&page.name_rows, item), lines.len()), ui, ink);
                     let (_, notice) = self.setting_detail(page, setting, selected);
                     let mut detail_x = tx;
                     if setting.key == "info.sync-status" {
@@ -4648,12 +4675,12 @@ impl App {
                             _ => theme.text_dim,
                         };
                         let dot = (7.0 * s).round();
-                        g.dl.circle(Rect::new(tx, name.bottom() + ((HINT_LINE * s - dot) / 2.0).round(), dot, dot), color);
+                        g.dl.circle(Rect::new(tx, bottom + ((HINT_LINE * s - dot) / 2.0).round(), dot, dot), color);
                         detail_x += (15.0 * s).round();
                     }
                     let detail_ink = if notice { theme.accent } else if enabled { theme.text_dim } else { theme.text_dim.alpha(0x80) };
                     for (k, text) in lines.iter().enumerate() {
-                        let r = Rect::new(detail_x, name.bottom() + k as f32 * (HINT_LINE * s).round(), (tw - (detail_x - tx)).max(1.0), (HINT_LINE * s).round());
+                        let r = Rect::new(detail_x, bottom + k as f32 * (HINT_LINE * s).round(), (tw - (detail_x - tx)).max(1.0), (HINT_LINE * s).round());
                         let y = baseline(g, r, small);
                         g.text(r.x, y, text, small, detail_ink, r.w);
                     }

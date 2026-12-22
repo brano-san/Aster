@@ -268,8 +268,8 @@ pub(crate) fn card_text_width(control: Option<Control>, width: f32, s: f32) -> f
     (width - (CARD_TEXT + CARD_PAD) * s - control - gap).max(40.0 * s)
 }
 
-pub(crate) fn card_height(lines: usize, s: f32) -> f32 {
-    let content = (2.0 * 12.0 + NAME_LINE + HINT_LINE * lines as f32) * s;
+pub(crate) fn card_height(names: usize, lines: usize, s: f32) -> f32 {
+    let content = (2.0 * 12.0 + NAME_LINE * names as f32 + HINT_LINE * lines as f32) * s;
     content.max(CARD_MIN_HEIGHT * s).round() + (CARD_GAP * s).round()
 }
 
@@ -939,6 +939,7 @@ pub struct SettingsPage {
     pub(crate) shortcut_rows: std::collections::BTreeMap<usize, ShortcutLayout>,
     pub(crate) info_rows: std::collections::BTreeMap<usize, Vec<String>>,
     pub(crate) hint_rows: std::collections::BTreeMap<usize, Vec<String>>,
+    pub(crate) name_rows: std::collections::BTreeMap<usize, Vec<String>>,
     pub(crate) focus_visible: bool,
     pub notice: Option<String>,
     pub profiles: Vec<ProfileRow>,
@@ -1666,7 +1667,7 @@ fn build_rows(page: &SettingsPage, list: Rect, s: f32) -> RowLayout {
             None if sync_row.is_some_and(|row| row.stacked(width, s)) => (86.0 * s).round(),
             None => match page.shortcut_rows.get(&i) {
                 Some(layout) => layout.height,
-                None => card_height(page.info_rows.get(&i).or_else(|| page.hint_rows.get(&i)).map_or(1, |lines| lines.len().max(1)), s),
+                None => card_height(page.name_rows.get(&i).map_or(1, |lines| lines.len().max(1)), page.info_rows.get(&i).or_else(|| page.hint_rows.get(&i)).map_or(1, |lines| lines.len().max(1)), s),
             },
         };
         let rect = Rect::new(x, y, width, item_h);

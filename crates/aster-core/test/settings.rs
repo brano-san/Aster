@@ -2802,3 +2802,38 @@ fn descriptions_write_shortcuts_like_the_menus_do() {
     crate::i18n::set_language("en");
     assert!(mixed.is_empty(), "{mixed:?}");
 }
+
+#[test]
+fn long_setting_names_wrap_and_grow_the_card_in_narrow_windows() {
+    crate::i18n::set_language("ru");
+    let mut config = Config::default();
+    config.appearance.language = "ru".into();
+    let mut a = crate::support::ready(config);
+    a.on_event(Event::Resized { width: 420, height: 640 });
+    a.run(Action::Settings);
+    a.show_settings_page(PAGES.iter().position(|&p| p == PROFILES).unwrap());
+    let mut g = aster_gfx::text::Gfx::new(crate::support::Mono, 512);
+    a.frame(&mut g, false);
+    let page = a.settings.as_ref().unwrap();
+    let longest = page.name_rows.iter().max_by_key(|(_, lines)| lines.len()).unwrap();
+    let whole = longest.1.concat() == t(SETTINGS[*longest.0].label);
+    let geo = a.settings_geometry().unwrap();
+    let height = geo.rows.iter().find(|r| matches!(r.kind, RowKind::Item(n) if page.shown[n] == *longest.0)).unwrap().rect.h;
+    crate::i18n::set_language("en");
+    assert!(longest.1.len() > 1 && whole);
+    assert!(height >= 24.0 + 20.0 * longest.1.len() as f32 + 16.0 * page.hint_rows[longest.0].len() as f32);
+}
+
+#[test]
+fn vault_rows_wrap_their_text_in_narrow_windows() {
+    let mut a = crate::support::ready(Config::default());
+    a.on_event(Event::Resized { width: 420, height: 640 });
+    a.run(Action::Settings);
+    a.show_settings_page(PAGES.iter().position(|&p| p == VAULT).unwrap());
+    let mut g = aster_gfx::text::Gfx::new(crate::support::Mono, 512);
+    a.frame(&mut g, false);
+    let page = a.settings.as_ref().unwrap();
+    let item = page.shown.iter().copied().find(|&i| page.vault_at(i) == Some(VaultRow::Create)).unwrap();
+    assert!(page.hint_rows[&item].len() > 1);
+    assert!(page.hint_rows[&item].concat().ends_with("credential store"));
+}
