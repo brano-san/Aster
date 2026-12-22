@@ -2918,7 +2918,11 @@ impl App {
     }
 
     pub(crate) fn terminal_has_focus(&self) -> bool {
-        self.focused && self.overview.is_none() && self.overlay.is_none() && self.quick_selection.is_none() && self.settings.is_none() && self.menu.is_none() && self.rename.is_none() && self.pane_rename.is_none() && self.paste_editor.is_none() && self.paste_confirm.is_none() && self.close_confirm.is_none() && self.files.is_none() && !self.global_transfers_open() && !self.sidebar_focused() && !self.rearranging()
+        self.focused && self.pane_has_keys()
+    }
+
+    pub(crate) fn pane_has_keys(&self) -> bool {
+        self.overview.is_none() && self.overlay.is_none() && self.quick_selection.is_none() && self.settings.is_none() && self.menu.is_none() && self.rename.is_none() && self.pane_rename.is_none() && self.paste_editor.is_none() && self.paste_confirm.is_none() && self.close_confirm.is_none() && self.files.is_none() && !self.global_transfers_open() && !self.sidebar_focused() && !self.rearranging()
     }
 
     pub(crate) fn cursor_blink_enabled(&self) -> bool {

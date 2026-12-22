@@ -203,6 +203,7 @@ fn line_end(terminal: &Terminal, line: i32) -> usize {
 impl App {
     pub(crate) fn copy_mode_active(&self) -> bool {
         self.copy_mode.is_some_and(|mode| Some(mode.pane) == self.focused_pane())
+            && self.pane_has_keys() && self.search.is_none() && !self.ssh_auth_active()
     }
 
     pub(crate) fn start_copy_mode(&mut self) {

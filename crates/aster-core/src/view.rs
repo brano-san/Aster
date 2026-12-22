@@ -550,7 +550,7 @@ impl App {
                 if self.broadcast == Some(crate::app::Broadcast::AllTabs) { t("Typing goes to every tab. Click here to stop.") } else { t("Typing goes to every pane of this tab. Click here to stop.") }
             });
             self.draw_popup_hint(g, *rect, Layer::Broadcast(*id), broadcast_hint);
-            let copy_hint = self.copy_mode.filter(|mode| mode.pane == *id).map(|_| match &self.copy_search.prompt {
+            let copy_hint = self.copy_mode.filter(|mode| mode.pane == *id && self.search.is_none()).map(|_| match &self.copy_search.prompt {
                 Some((backwards, query)) => tf("Selection search  {direction}{query}▏", &[("direction", if *backwards { "?" } else { "/" }), ("query", query)]),
                 None => t("Selection mode: arrows or h j k l move · w b e E words · % bracket · / ? search · v V Ctrl-V select · y copy · Esc exit").to_owned(),
             });

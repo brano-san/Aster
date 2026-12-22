@@ -326,3 +326,45 @@ fn clearing_the_history_keeps_the_copy_cursor_on_its_visible_row() {
     assert_eq!(a.copy_mode.unwrap().line, line);
     assert!(line < bottom as i32 - 1);
 }
+
+#[test]
+fn copy_mode_leaves_text_to_the_palette_and_search() {
+    let mut a = app("text here");
+    a.run(Action::CopyMode);
+    let mode = a.copy_mode;
+    a.run(Action::CommandSelector);
+    crate::support::typed(&mut a, "zoom");
+    assert_eq!(a.overlay.as_ref().unwrap().query, "zoom");
+    assert_eq!(a.copy_mode, mode);
+    key(&mut a, Key::Escape, NONE);
+    assert!(a.overlay.is_none());
+    assert_eq!(a.copy_mode, mode);
+    a.open_search();
+    crate::support::typed(&mut a, "here");
+    assert_eq!(a.search.as_ref().unwrap().query, "here");
+    assert_eq!(a.copy_mode, mode);
+    key(&mut a, Key::Escape, NONE);
+    assert!(a.search.is_none());
+    key(&mut a, Key::Home, NONE);
+    assert_eq!(a.copy_mode.unwrap().col, 0);
+}
+
+#[test]
+fn escape_and_arrows_reach_the_layer_above_copy_mode() {
+    let mut a = app("text here");
+    a.run(Action::CopyMode);
+    let mode = a.copy_mode;
+    a.close_confirm = Some(crate::close::CloseConfirm { target: crate::close::CloseTarget::Window, programs: vec!["x".into()], ssh: false, button: 1, opened_at: a.clock() });
+    key(&mut a, Key::Escape, NONE);
+    assert!(a.close_confirm.is_none());
+    a.open_tab_menu(0, 40.0, 40.0);
+    key(&mut a, Key::Down, NONE);
+    assert!(a.menu.as_ref().unwrap().selected.is_some());
+    key(&mut a, Key::Escape, NONE);
+    assert!(a.menu.is_none());
+    a.run(Action::RenameTab);
+    crate::support::typed(&mut a, "logs");
+    key(&mut a, Key::Enter, NONE);
+    assert!(a.tab_title(0).ends_with("logs"));
+    assert_eq!(a.copy_mode, mode);
+}
