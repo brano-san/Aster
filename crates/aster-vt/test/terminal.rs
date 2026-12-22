@@ -1929,3 +1929,41 @@ fn an_alternate_selection_stays_on_its_text_when_the_height_changes() {
         assert_eq!(t.selection_text().as_deref(), Some("picked"), "{rows}");
     }
 }
+
+#[test]
+fn selection_ending_at_a_wrapped_wide_character_copies_it() {
+    let select = |t: &mut Terminal, ty, start: (i32, usize), end: (i32, usize)| {
+        t.start_selection(ty, Point::new(Line(start.0), Column(start.1)), Side::Left);
+        t.update_selection(Point::new(Line(end.0), Column(end.1)), Side::Right);
+        let mut cells = String::new();
+        t.selected_cells(|cell| cells.push(cell.map_or('\n', |cell| cell.c)));
+        assert_eq!(t.selection_text().as_deref(), Some(cells.as_str()));
+        cells
+    };
+    let (mut t, _) = term(5, 4);
+    t.feed("zq\r\nabcd界\u{fe0f}x".as_bytes());
+    t.start_selection(SelectionType::Simple, Point::new(Line(1), Column(0)), Side::Left);
+    t.update_selection(Point::new(Line(1), Column(4)), Side::Right);
+    assert_eq!(t.selection_text().as_deref(), Some("abcd界\u{fe0f}"));
+    let (mut t, _) = term(5, 2);
+    t.feed("abcd界x\r\nefgh界y\r\nz".as_bytes());
+    assert_eq!(t.history(), 3);
+    assert_eq!(select(&mut t, SelectionType::Simple, (-3, 1), (-3, 4)), "bcd界");
+    assert_eq!(select(&mut t, SelectionType::Simple, (-3, 4), (-3, 4)), "界");
+    assert_eq!(select(&mut t, SelectionType::Simple, (-3, 0), (-1, 4)), "abcd界x\nefgh界");
+    assert_eq!(select(&mut t, SelectionType::Lines, (0, 0), (0, 4)), "efgh界y\n");
+    assert_eq!(select(&mut t, SelectionType::Block, (-3, 3), (-1, 4)), "d界\n\nh界");
+    assert_eq!(select(&mut t, SelectionType::Block, (-3, 0), (-2, 4)), "abcd\n界x");
+}
+
+#[test]
+fn a_wrapped_wide_character_that_is_gone_is_not_replaced_by_its_neighbour() {
+    let (mut t, _) = term(5, 3);
+    t.feed("abcd界\x1b[2;1H\x1b[2Kq\x1b[1;1H".as_bytes());
+    t.start_selection(SelectionType::Simple, Point::new(Line(0), Column(0)), Side::Left);
+    t.update_selection(Point::new(Line(0), Column(4)), Side::Right);
+    assert_eq!(t.selection_text().as_deref(), Some("abcd"));
+    let (mut t, _) = term(5, 2);
+    t.feed("abcd界\x1b[H\x1bMz".as_bytes());
+    assert_eq!(t.buffer_text(), "z\nabcd");
+}

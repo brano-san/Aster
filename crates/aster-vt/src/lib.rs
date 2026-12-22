@@ -1034,11 +1034,45 @@ impl Terminal {
     }
 
     pub fn selection_text(&self) -> Option<String> {
-        self.term.selection_to_string().filter(|s| !s.is_empty())
+        let selection = self.term.selection.as_ref()?;
+        let SelectionRange { start, end, is_block } = selection.to_range(&self.term)?;
+        let mut text = if is_block {
+            let rows: Vec<_> = (start.line.0..=end.line.0).map(Line).map(|line| {
+                let row = self.text_between(Point::new(line, start.column), Point::new(line, end.column), line == end.line || start.column.0 != 0);
+                row.trim_end().to_owned()
+            }).collect();
+            rows.join("\n")
+        } else {
+            self.text_between(start, end, true)
+        };
+        if selection.ty == SelectionType::Lines { text.push('\n'); }
+        Some(text).filter(|s| !s.is_empty())
+    }
+
+    fn wrapped_wide(&self, line: Line) -> Option<(Point, &Cell)> {
+        if line >= self.term.bottommost_line() || !self.term.grid()[line][self.term.last_column()].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) { return None; }
+        let point = Point::new(line + 1i32, Column(0));
+        Some((point, &self.term.grid()[point])).filter(|(_, cell)| cell.flags.contains(Flags::WIDE_CHAR))
+    }
+
+    pub(crate) fn text_between(&self, start: Point, mut end: Point, wrapped: bool) -> String {
+        if end.column < self.term.last_column() || !self.term.grid()[end].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+            return self.term.bounds_to_string(start, end);
+        }
+        let mut text = String::new();
+        if start < end {
+            end.column -= 1;
+            text = self.term.bounds_to_string(start, end);
+        }
+        if let Some((_, cell)) = self.wrapped_wide(end.line).filter(|_| wrapped) {
+            text.push(cell.c);
+            text.extend(cell.zerowidth().into_iter().flatten());
+        }
+        text
     }
 
     pub fn buffer_text(&self) -> String {
-        self.term.bounds_to_string(Point::new(self.term.topmost_line(), Column(0)), Point::new(self.term.bottommost_line(), self.term.last_column()))
+        self.text_between(Point::new(self.term.topmost_line(), Column(0)), Point::new(self.term.bottommost_line(), self.term.last_column()), false)
     }
 
     pub fn selected_cells(&self, mut visit: impl FnMut(Option<&Cell>)) {
@@ -1067,10 +1101,8 @@ impl Terminal {
                     visit(Some((Point::new(line, Column(start + offset)), cell)));
                 }
             }
-            if end == last && row[last].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && line < self.term.bottommost_line()
-                && (line == range.end.line || range.is_block && range.start.column.0 != 0) {
-                let point = Point::new(line + 1i32, Column(0));
-                visit(Some((point, &self.term.grid()[point])));
+            if end == last && (line == range.end.line || range.is_block && range.start.column.0 != 0) {
+                if let Some(entry) = self.wrapped_wide(line) { visit(Some(entry)); }
             }
             if line != range.end.line && (range.is_block || !row[last].flags.contains(Flags::WRAPLINE)) {
                 visit(None);

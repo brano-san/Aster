@@ -72,9 +72,7 @@ impl Terminal {
 
     fn export_rows(&self, first: i32, last: i32, more: bool, carry: bool) -> String {
         let mut out = if self.protected_output.is_none() {
-            let mut end = self.term.last_column();
-            if more && end.0 > 0 && self.term.grid()[Line(last)][end].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) { end.0 -= 1; }
-            self.term.bounds_to_string(Point::new(Line(first),Column(0)),Point::new(Line(last),end))
+            self.text_between(Point::new(Line(first),Column(0)),Point::new(Line(last),self.term.last_column()),false)
         } else {
             let mut text = if carry { String::from("<secret>") } else { String::new() };
             for row in first..=last {
