@@ -30,6 +30,7 @@ const WM_WAKE: u32 = WM_APP + 1;
 const WM_HUB_EVENT: u32 = WM_APP + 3;
 const TIMER_ID: usize = 1;
 const OCCLUSION_TIMER: usize = 2;
+const MOVE_TIMER: usize = 3;
 const HOTKEY_ID: i32 = 1;
 
 fn bring_forward(hwnd: HWND) {
@@ -953,6 +954,14 @@ impl<H: WindowHandler<Win32>> Shared<H> {
         self.tray.set_enabled(h.tray_enabled());
         if had_icon && !self.tray.installed.get() && self.nodes.borrow().is_empty() {
             unsafe { PostQuitMessage(0) };
+        }
+    }
+
+    fn draw_ready(&self) {
+        let now = std::time::Instant::now();
+        for node in self.nodes().iter() {
+            let window = &node.window;
+            if node.ready.get() && window.redraw.get() && window.sync.pending(now).is_none() { node.redraw_now(); }
         }
     }
 
@@ -1897,6 +1906,14 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
             s.redraw_now();
             Some(LRESULT(0))
         }
+        WM_ENTERSIZEMOVE => {
+            SetTimer(Some(hwnd), MOVE_TIMER, 16, None);
+            None
+        }
+        WM_EXITSIZEMOVE => {
+            let _ = KillTimer(Some(hwnd), MOVE_TIMER);
+            None
+        }
         WM_ENTERIDLE => {
             if w.redraw.get() {
                 s.redraw_now();
@@ -1962,6 +1979,7 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
         }
         WM_DESTROY => {
             s.ready.set(false);
+            let _ = KillTimer(Some(hwnd), MOVE_TIMER);
             crate::drop_target::revoke(hwnd);
             if let Some(provider) = w.accessibility.get() {
                 provider.disconnect(hwnd);
@@ -1972,6 +1990,10 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
         WM_TIMER if wp.0 == OCCLUSION_TIMER => {
             if !w.is_visible() { w.sync.stop_probe(hwnd); }
             else if w.sync.probe(hwnd) { s.redraw_now(); }
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == MOVE_TIMER => {
+            s.shared().draw_ready();
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_ID => {

@@ -458,3 +458,35 @@ fn full_screen_window_covers_the_monitor_after_scale_and_display_changes() {
         assert!(node.window.is_fullscreen());
     });
 }
+
+#[test]
+fn moving_a_window_keeps_drawing_pending_frames_of_every_window() {
+    probe_windows(2, aster_core::config::StartState::Normal, |node| unsafe {
+        let hwnd = node.window.hwnd();
+        let nodes = node.shared().nodes();
+        assert_eq!(nodes.len(), 2);
+        let frames = node.shared().handler.borrow().frames.clone();
+        let settle = || for node in nodes.iter() { node.window.redraw.set(false); node.window.sync.defer.set(None); node.window.sync.exposed.set(false); };
+        let tick = || {
+            let before = frames.get();
+            SendMessageW(hwnd, WM_TIMER, Some(WPARAM(MOVE_TIMER)), Some(LPARAM(0)));
+            frames.get() - before
+        };
+        settle();
+        SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None);
+        assert_eq!(tick(), 0);
+        for node in nodes.iter() { node.window.request_redraw(); }
+        assert_eq!(tick(), 2);
+        assert_eq!(tick(), 0);
+        nodes[0].window.sync.defer.set(Some(std::time::Instant::now() + std::time::Duration::from_secs(60)));
+        for node in nodes.iter() { node.window.redraw.set(true); }
+        assert_eq!(tick(), 1);
+        settle();
+        SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+        assert!(KillTimer(Some(hwnd), MOVE_TIMER).is_err());
+        SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None);
+        DestroyWindow(hwnd).unwrap();
+        assert!(KillTimer(Some(hwnd), MOVE_TIMER).is_err());
+        assert_eq!(node.shared().nodes().len(), 1);
+    });
+}
