@@ -13,14 +13,16 @@ enum State {
     Osc,
     OscEscape,
     SchemeQuery(usize),
+    Repeat { count: u16, counting: bool },
     Version(bool),
     Dcs,
     DcsEscape,
 }
 
-pub(crate) enum Sequence<'a> { Osc(&'a [u8]), SchemeQuery, Version, Capabilities(&'a [u8]) }
+pub(crate) enum Sequence<'a> { Osc(&'a [u8]), Repeat(usize), SchemeQuery, Version, Capabilities(&'a [u8]) }
 
 const MAX: usize = 4096;
+const REPEAT_BATCH: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Envelope {
@@ -83,6 +85,18 @@ impl Envelope {
     }
 }
 
+pub(crate) fn repeat_batch(bytes: &[u8], size: crate::Size, clusters: bool) -> usize {
+    let limit = if clusters { usize::MAX } else { crate::command_handler::repeat_limit(size.cols, size.rows) };
+    let mut budget = REPEAT_BATCH;
+    let mut length = bytes.len();
+    Sniffer::default().scan(bytes, |end, sequence| if let Sequence::Repeat(count) = sequence {
+        if budget == 0 { return; }
+        budget = budget.saturating_sub(count.min(limit));
+        if budget == 0 { length = end; }
+    });
+    length
+}
+
 impl Sniffer {
     pub(crate) fn in_osc(&self) -> bool { matches!(self.state, State::Osc | State::OscEscape) }
 
@@ -111,6 +125,15 @@ impl Sniffer {
                 (State::Escape, 0x1b) => State::Escape,
                 (State::Escape, b'[') => State::SchemeQuery(0),
                 (State::SchemeQuery(_), 0x1b) => State::Escape,
+                (State::SchemeQuery(0), b'0'..=b'9') => State::Repeat { count: u16::from(b - b'0'), counting: true },
+                (State::Repeat { count, counting: true }, b'0'..=b'9') => {
+                    State::Repeat { count: count.saturating_mul(10).saturating_add(u16::from(b - b'0')), counting: true }
+                }
+                (State::Repeat { count, .. }, b'0'..=b';') => State::Repeat { count, counting: false },
+                (State::Repeat { count, .. }, b'b') => { found(index + 1, Sequence::Repeat(count.into())); State::Ground }
+                (State::Repeat { .. }, 0x1b) => State::Escape,
+                (State::Escape | State::SchemeQuery(0) | State::Repeat { .. }, 0..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f..) => self.state,
+                (State::Repeat { .. }, _) => State::Ground,
                 (State::SchemeQuery(0), b'>') => State::Version(false),
                 (State::Version(false), b'0') => State::Version(true),
                 (State::Version(_), b'q') => { found(index + 1, Sequence::Version); State::Ground }
@@ -129,6 +152,8 @@ impl Sniffer {
                     }
                     State::Ground
                 }
+                (State::OscEscape | State::DcsEscape, b'[') => State::SchemeQuery(0),
+                (State::OscEscape | State::DcsEscape, 0x1b) => State::Escape,
                 (State::DcsEscape, _) => State::Ground,
                 (State::SchemeQuery(n), b) if b == b"?996n"[n] => {
                     if n == 4 { found(index + 1, Sequence::SchemeQuery); State::Ground } else { State::SchemeQuery(n + 1) }

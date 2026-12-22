@@ -4,7 +4,11 @@ use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const LIMIT: usize = 32;
+pub(crate) const LIMIT: usize = 32;
+
+pub(crate) fn joins(c: char) -> bool {
+    matches!(c as u32, 0x1f3fb..=0x1f3ff | 0x1f1e6..=0x1f1ff | 0x1100..=0x11ff | 0xa960..=0xa97f | 0xd7b0..=0xd7ff)
+}
 
 pub(crate) enum Input {
     Base,
@@ -65,9 +69,7 @@ impl Clusters {
         if c.is_ascii() { return Input::Base; }
         let zero = c.width() == Some(0);
         if !zero && !self.enabled() { return Input::Base; }
-        if !zero && !self.text.ends_with('\u{200d}') && !matches!(c as u32,
-            0x1f3fb..=0x1f3ff | 0x1f1e6..=0x1f1ff | 0x1100..=0x11ff | 0xa960..=0xa97f | 0xd7b0..=0xd7ff
-        ) { return Input::Base; }
+        if !zero && !self.text.ends_with('\u{200d}') && !joins(c) { return Input::Base; }
         let previous = Self::previous(term);
         let point = previous.unwrap_or(term.grid().cursor.point);
         let cell = &term.grid()[point];

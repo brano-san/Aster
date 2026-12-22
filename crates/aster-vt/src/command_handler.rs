@@ -24,6 +24,8 @@ pub(crate) struct HandlerWithMarks<'a> {
     pub(crate) archive: &'a mut crate::archive::Archive,
     pub(crate) scrollback: usize,
     pub(crate) view: usize,
+    pub(crate) repeat: usize,
+    pub(crate) skip: usize,
     pub(crate) rewind: &'a mut crate::rewind::Ring,
     pub(crate) marks: &'a mut Marks,
     pub(crate) region: &'a mut Range<i32>,
@@ -35,6 +37,11 @@ pub(crate) struct HandlerWithMarks<'a> {
     pub(crate) matched: Option<&'a mut crate::matched_lines::Monitor>,
     pub(crate) inspection: Option<&'a mut crate::inspection::Inspection>,
 }
+
+#[cfg(test)]
+std::thread_local!(pub(crate) static INPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+pub(crate) fn repeat_limit(columns: usize, rows: usize) -> usize { (columns * (rows + 3)).max(64) }
 
 #[derive(Default)]
 pub(crate) struct KeyboardStacks([VecDeque<KeyboardModes>; 2]);
@@ -70,6 +77,17 @@ impl HandlerWithMarks<'_> {
     fn shifted_cells(&mut self) {
         let line = self.term.grid().cursor.point.line;
         crate::command_marks::normalize_row(&mut self.term.grid_mut()[line]);
+    }
+
+    fn redundant_repeats(&self, c: char, count: usize) -> usize {
+        let columns = self.term.columns();
+        let mut row = columns / c.width().unwrap_or(0).max(1);
+        let mut limit = repeat_limit(columns, self.term.screen_lines());
+        if self.clusters.enabled() && crate::graphemes::joins(c) {
+            row = columns / 2 * crate::graphemes::LIMIT;
+            limit *= crate::graphemes::LIMIT;
+        }
+        count.saturating_sub(limit) / row * row
     }
 
     fn input_cell(&mut self, c: char) {
@@ -245,6 +263,16 @@ impl Handler for HandlerWithMarks<'_> {
 
     fn input(&mut self, c: char) {
         use crate::graphemes::{Clusters, Input};
+        if self.repeat != 0 {
+            let count = std::mem::take(&mut self.repeat);
+            self.skip = self.redundant_repeats(c, count);
+        }
+        if self.skip != 0 {
+            self.skip -= 1;
+            return;
+        }
+        #[cfg(test)]
+        INPUTS.set(INPUTS.get() + 1);
         match self.clusters.input(self.term, c) {
             Input::Discard => {}
             Input::Extend(point, width) => {

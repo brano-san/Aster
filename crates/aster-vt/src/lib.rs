@@ -675,7 +675,7 @@ impl Terminal {
         let notify = !self.listener.replaying.load(Ordering::Relaxed);
         let mut handler = command_handler::HandlerWithMarks {
             clusters: &mut self.clusters, progress: &mut self.progress, detect_progress: self.detect_progress && notify && !saved && !private,
-            grid_mask: &mut self.grid_mask, private, search: self.search.as_mut(), term: &mut self.term, graphics: &mut self.graphics, archive: &mut self.archive, scrollback: self.options.scrollback, view: 0, rewind: &mut self.rewind, marks: &mut self.marks, region: &mut self.scroll_region,
+            grid_mask: &mut self.grid_mask, private, search: self.search.as_mut(), term: &mut self.term, graphics: &mut self.graphics, archive: &mut self.archive, scrollback: self.options.scrollback, view: 0, repeat: 0, skip: 0, rewind: &mut self.rewind, marks: &mut self.marks, region: &mut self.scroll_region,
             history_coordinates: &mut self.history_coordinates, listener: &self.listener, output_seq, announcements: self.announcements.as_mut().filter(|_| notify), keyboard: &mut self.keyboard, inspection: self.inspection.as_deref_mut(), matched: self.matched_lines.as_deref_mut().filter(|_| notify), protected: self.protected_output.as_deref(),
         };
         if let Some((lines, column)) = motion {
@@ -689,6 +689,17 @@ impl Terminal {
         self.sniffer.scan(bytes, |end, sequence| {
             let payload = match sequence {
                 osc::Sequence::Osc(payload) => payload,
+                osc::Sequence::Repeat(count) => {
+                    if count > command_handler::repeat_limit(handler.term.columns(), handler.term.screen_lines()) {
+                        parser.advance(&mut handler, &bytes[consumed..end - 1]);
+                        if parser.sync_timeout().sync_timeout().is_some() { parser.stop_sync(&mut handler); }
+                        handler.repeat = count;
+                        parser.advance(&mut handler, &bytes[end - 1..end]);
+                        handler.repeat = 0;
+                        consumed = end;
+                    }
+                    return;
+                }
                 osc::Sequence::Version | osc::Sequence::Capabilities(_) => {
                     parser.advance(&mut handler, &bytes[consumed..end]);
                     consumed = end;
@@ -1279,3 +1290,7 @@ mod search_stream;
 #[cfg(test)]
 #[path = "../test/fixture.rs"]
 mod fixture_tests;
+
+#[cfg(test)]
+#[path = "../test/randomised.rs"]
+mod randomised;

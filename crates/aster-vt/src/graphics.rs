@@ -664,6 +664,7 @@ impl Terminal {
                     return None;
                 }
                 let len = terminal.archive.batch_len(bytes,terminal.size);
+                let len = crate::osc::repeat_batch(&bytes[..len],terminal.size,terminal.clusters.enabled());
                 let continued = terminal.envelope.active() || terminal.envelope.escape_pending() || terminal.sniffer.in_osc();
                 let end = terminal.graphics_stream.next_image_boundary(&bytes[..len],continued);
                 terminal.image_decode = DecodeMode::Defer;
