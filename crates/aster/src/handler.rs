@@ -104,7 +104,7 @@ enum StoreEvent {
     Extensions(crate::extensions::Event),
     Launcher(Option<WindowId>, std::io::Result<bool>),
     BackgroundImage { window: WindowId, revision: u64, bitmap: Option<aster_core::background::Bitmap> },
-    FontFaces(WindowId, String, Vec<aster_platform::FontFace>),
+    FontFaces(WindowId, String, Result<Vec<aster_platform::FontFace>, String>),
     FontFamilies { monospace: Vec<String>, all: Vec<String> },
     CommandProbe { request: u64, busy: Option<bool> },
     ForegroundChildren(WindowId, crate::foreground_probe::Answers),
@@ -1562,11 +1562,10 @@ impl<P: Platform> Handler<P> {
             }
             Effect::RequestTargetedPaste(target) => self.request_paste(window, target),
             Effect::ListFontFaces(family) => {
-                let events = self.store_events.clone();
-                let _ = std::thread::Builder::new().name("aster-font-faces".into()).spawn(move || {
+                self.store_events.request("aster-font-faces", family, move |family| {
                     let faces = P::font_faces(&family);
-                    events.post(StoreEvent::FontFaces(id, family, faces));
-                });
+                    StoreEvent::FontFaces(id, family, Ok(faces))
+                }, |family, error| StoreEvent::FontFaces(id, family, Err(error)));
             }
             Effect::LoadDebug { source, size, options } => {
                 let events = self.store_events.clone();
@@ -2638,8 +2637,13 @@ impl<P: Platform> Handler<P> {
                     }
                     self.show_vault(update.view);
                 }
-                StoreEvent::FontFaces(window, family, faces) => {
-                    if let Some(state) = self.windows.get_mut(&window) { state.app.set_font_faces(family, faces); }
+                StoreEvent::FontFaces(window, family, result) => {
+                    if let Some(state) = self.windows.get_mut(&window) {
+                        match result {
+                            Ok(faces) => state.app.set_font_faces(family, faces),
+                            Err(error) => state.app.font_faces_failed(&family, &error),
+                        }
+                    }
                 }
                 StoreEvent::FontFamilies { monospace, all } => {
                     for state in self.windows.values_mut() {

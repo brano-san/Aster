@@ -2866,3 +2866,21 @@ fn a_reset_shortcut_stays_reset_after_reload() {
         assert_eq!(a.keymap.bindings_of(&Action::NewTab).cloned().collect::<Vec<_>>(), expected, "{name}: {text}");
     }
 }
+
+#[test]
+fn a_failed_font_style_list_is_reported_and_requested_again() {
+    let mut a = App::new(Config::default(), vec![], true, None, std::sync::Arc::new(|| {}));
+    a.open_settings();
+    let setting = SETTINGS.iter().find(|s| s.key == "terminal.font-weight").unwrap();
+    let requested = |a: &mut App| {
+        a.open_choice_menu(setting);
+        a.take_effects().into_iter().find_map(|e| if let crate::app::Effect::ListFontFaces(family) = e { Some(family) } else { None })
+    };
+    let family = requested(&mut a).unwrap();
+    assert_eq!(requested(&mut a), None);
+    a.font_faces_failed("Another font", "no thread");
+    assert_eq!(a.settings.as_ref().unwrap().notice, None);
+    a.font_faces_failed(&family, "no thread");
+    assert!(a.settings.as_ref().unwrap().notice.as_ref().unwrap().contains("no thread"));
+    assert_eq!(requested(&mut a), Some(family));
+}

@@ -2293,6 +2293,17 @@ impl App {
         }
     }
 
+    pub fn font_faces_failed(&mut self, family: &str, error: &str) {
+        if self.font_faces.take_if(|(requested, _)| requested == family).is_none() { return; }
+        let message = tf("Cannot list the styles of {family}: {error}", &[("family", family), ("error", error)]);
+        if let Some(page) = self.settings.as_mut() {
+            page.notice = Some(message);
+        } else {
+            self.toast(message, crate::app::TOAST);
+        }
+        self.dirty = true;
+    }
+
     fn open_choice_menu(&mut self, setting: &Setting) {
         let current = get(&self.config, setting.key);
         let mut numbers = None;
