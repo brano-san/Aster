@@ -486,6 +486,7 @@ impl Handler for HandlerWithMarks<'_> {
         self.term.set_private_mode(mode);
         if alt != self.term.mode().contains(TermMode::ALT_SCREEN) {
             self.history_coordinates.0 = self.history_coordinates.0.wrapping_add(1);
+            self.clusters.last = None;
             self.progress.clear_detected();
             if let Some(search) = &mut self.search { search.reset_index(); }
             if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
@@ -503,6 +504,7 @@ impl Handler for HandlerWithMarks<'_> {
         if old_alt && !self.term.mode().contains(TermMode::ALT_SCREEN) {
             self.history_coordinates.0 = self.history_coordinates.0.wrapping_add(1);
             if let Some(search) = &mut self.search { search.reset_index(); }
+            self.clusters.last = None;
             self.graphics.clear(true);
             *self.rewind = Default::default();
             if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
@@ -642,7 +644,12 @@ impl Handler for HandlerWithMarks<'_> {
     fn move_down(&mut self, count: usize) { self.observe_line(true); self.relative_row(count as i32, self.term.grid().cursor.point.column.0); }
     fn move_up_and_cr(&mut self, count: usize) { self.observe_line(true); self.relative_row(-(count as i32), 0); }
     fn move_down_and_cr(&mut self, count: usize) { self.observe_line(true); self.relative_row(count as i32, 0); }
-    fn restore_cursor_position(&mut self) { self.observe_line(true); self.term.restore_cursor_position(); }
+    fn restore_cursor_position(&mut self) {
+        self.observe_line(true);
+        let columns = self.term.columns();
+        crate::command_marks::settle_wrap(&mut self.term.grid_mut().saved_cursor, columns);
+        self.term.restore_cursor_position();
+    }
 
     forward! {
         set_cursor_style(style: Option<CursorStyle>);

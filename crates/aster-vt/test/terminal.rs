@@ -1876,3 +1876,56 @@ fn scrolling_below_a_fixed_top_row_keeps_the_scrolled_view() {
         }
     }
 }
+
+#[test]
+fn restored_cursor_stays_on_screen_after_alternate_resizes() {
+    let (mut t, _) = term(20, 10);
+    for i in 0..40 { t.feed(format!("line{i}\r\n").as_bytes()); }
+    t.feed(b"\x1b[?1049h");
+    t.resize(Size::new(20, 30));
+    t.resize(Size::new(20, 10));
+    t.feed(b"\x1b[?1049l\x1b8");
+    assert_eq!(t.cursor().line, 9);
+}
+
+#[test]
+fn pending_wraps_do_not_outlive_the_edge_they_were_made_at() {
+    let cases: [(&[u8], &[u8]); 4] = [
+        (b"abcde\x1b7", b"\x1b8X"),
+        (b"\x1b[?1049habcde", b"X"),
+        (b"\x1b[?1049habcde\x1b7", b"\x1b8X"),
+        (b"\x1b[?1049h\x1b[Habcde\x1b7\x1b[?1049l", b"\x1b[?1049h\x1b[Habcde\x1b8X"),
+    ];
+    for (before, after) in cases {
+        let (mut t, _) = term(5, 3);
+        t.feed(before);
+        t.resize(Size::new(8, 3));
+        t.feed(after);
+        assert_eq!(t.screen_text(), "abcdeX", "{before:?}");
+        grid::check(&t);
+    }
+}
+
+#[test]
+fn a_cluster_does_not_continue_on_the_other_screen() {
+    for switch in ["\x1b[?1049h", "\x1b[?1049l"] {
+        let (mut t, _) = term(10, 3);
+        t.feed(b"\x1b[?2027h");
+        if switch.ends_with('l') { t.feed(b"\x1b[?1049h"); }
+        t.feed(format!("\x1b[Hx{switch}\x1b[H\x1b[K\x1b[C\u{1f3fd}").as_bytes());
+        assert!(t.term.grid()[Line(0)][Column(0)].zerowidth().is_none(), "{switch:?}");
+        assert_eq!(wide_cells(&t, 0), ".W_.......", "{switch:?}");
+    }
+}
+
+#[test]
+fn an_alternate_selection_stays_on_its_text_when_the_height_changes() {
+    for rows in [4, 9] {
+        let (mut t, _) = term(10, 6);
+        t.feed(b"\x1b[?1049h\x1b[4;1Hpicked\x1b[6;1H");
+        t.start_selection(SelectionType::Simple, Point::new(Line(3), Column(0)), Side::Left);
+        t.update_selection(Point::new(Line(3), Column(5)), Side::Right);
+        t.resize(Size::new(10, rows));
+        assert_eq!(t.selection_text().as_deref(), Some("picked"), "{rows}");
+    }
+}

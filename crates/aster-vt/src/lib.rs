@@ -853,11 +853,13 @@ impl Terminal {
                 recording.push(fixture::Step::Resize { size, redraw_prompt });
             }
             if redraw_prompt { self.marks.clear_prompt_before_resize(&mut self.term); }
-            if (self.archive.enabled() || size.rows > self.size.rows) && self.mode().contains(TermMode::ALT_SCREEN) {
-                self.with_primary(|t| t.resize_grid(size));
-            } else {
-                self.resize_grid(size);
-            }
+            let alt = self.mode().contains(TermMode::ALT_SCREEN);
+            let selection = self.term.selection.take_if(|_| alt && size.cols == self.size.cols);
+            let scrolled = if alt { (self.term.grid().cursor.point.line.0 + 1 - size.rows as i32).max(0) } else { 0 };
+            let rows = Line(0)..Line(self.size.rows as i32);
+            self.graphics.shift(true, 0..rows.end.0, -scrolled, 0);
+            self.with_primary(|t| t.resize_grid(size));
+            if let Some(selection) = selection { self.term.selection = selection.rotate(&self.term, &rows, scrolled); }
             command_marks::clear_inner_leading_spacers(&mut self.term);
             self.scroll_region = 0..size.rows as i32;
             if let Some(found) = self.search.as_mut() { found.reset_index(); }

@@ -727,3 +727,12 @@ fn static_tile_layout_survives_frames_but_not_grid_or_cell_changes() {
     t.feed(b"\x1b_Ga=d,d=I,i=42\x1b\\");
     assert_eq!(t.visible_images().count(),0);
 }
+
+#[test]
+fn alternate_images_follow_text_scrolled_out_by_a_shorter_window() {
+    let mut t = terminal();
+    t.feed(b"\x1b[?1049h\x1b[2;1Hgone\x1b_Ga=T,f=24,s=1,v=1,i=1,C=1;AQID\x1b\\\x1b[3;1Hmark\x1b_Ga=T,f=24,s=1,v=1,i=2,C=1;AQID\x1b\\\x1b[4;1H");
+    t.resize(Size::new(12,2));
+    assert_eq!(t.screen_text(), "mark");
+    assert_eq!(t.visible_images().map(|image| (image.row,image.column)).collect::<Vec<_>>(), [(0,4)]);
+}

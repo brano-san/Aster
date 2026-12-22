@@ -488,11 +488,10 @@ impl Marks {
     }
 
     pub(crate) fn resize(&mut self, term: &mut Term<Listener>, size: Size, preserve_selection: bool) {
-        let alt = term.mode().contains(TermMode::ALT_SCREEN);
-        if !alt && size.rows > term.screen_lines() && size.cols != term.columns() {
+        if size.rows > term.screen_lines() && size.cols != term.columns() {
             self.resize(term, Size::new(size.cols, term.screen_lines()), preserve_selection);
         }
-        let selection = if preserve_selection && !alt && size.cols != term.columns() {
+        let selection = if preserve_selection && size.cols != term.columns() {
             term.selection.as_ref().and_then(|selection| selection.to_range(term)).map(|range| {
                 let position = |point: Point| Position { row: self.base + i64::from(point.line.0), column: point.column.0 };
                 [position(range.start), position(range.end)]
@@ -503,13 +502,6 @@ impl Marks {
         if !self.positions_present() && selection.is_none() {
             resize_below_cursor(term, size);
             return;
-        }
-        let mut alt_grid = None;
-        if alt {
-            let size = (term.screen_lines(), term.columns());
-            alt_grid = Some(std::mem::replace(term.grid_mut(), alacritty_terminal::grid::Grid::new(size.0, size.1, 0)));
-            term.swap_alt();
-            self.leave_alt(term);
         }
         if size.cols == term.columns() {
             let previous = term.grid().cursor.point.line.0;
@@ -522,12 +514,6 @@ impl Marks {
             self.retain_history(term.history_size(),size.rows);
         } else {
             self.reflow_marks(term,size,selection);
-        }
-        if let Some(mut alt_grid) = alt_grid {
-            alt_grid.resize(false, size.rows, size.cols);
-            self.alt_saved_cursor = Some(term.grid().saved_cursor.clone());
-            term.swap_alt();
-            *term.grid_mut() = alt_grid;
         }
     }
 
@@ -669,8 +655,10 @@ impl Terminal {
         work(self);
         self.marks.alt_saved_cursor = Some(self.term.grid().saved_cursor.clone());
         self.term.swap_alt();
-        if self.size != size { alt.resize(false, self.size.rows, self.size.cols); }
-        else { self.term.selection = selection; }
+        if self.size != size {
+            alt.resize(false, self.size.rows, self.size.cols);
+            settle_wrap(&mut alt.cursor, self.size.cols);
+        } else { self.term.selection = selection; }
         *self.term.grid_mut() = alt;
     }
 
@@ -984,10 +972,17 @@ impl Terminal {
     }
 }
 
+pub(crate) fn settle_wrap(cursor: &mut Cursor<Cell>, columns: usize) {
+    if cursor.input_needs_wrap && cursor.point.column.0 + 1 < columns {
+        cursor.input_needs_wrap = false;
+        cursor.point.column += 1;
+    }
+}
+
 fn resize_below_cursor(term: &mut Term<Listener>, size: Size) {
     let rows = term.screen_lines();
     let cursor = term.grid().cursor.point.line.0;
-    let keep_history = !term.mode().contains(TermMode::ALT_SCREEN) && size.rows > rows && size.cols == term.columns() && cursor + 1 < rows as i32;
+    let keep_history = size.rows > rows && size.cols == term.columns() && cursor + 1 < rows as i32;
     term.resize(size);
     let pulled = term.grid().cursor.point.line.0 - cursor;
     if keep_history && pulled > 0 {
