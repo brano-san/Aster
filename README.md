@@ -21,14 +21,14 @@
 
 ## Status
 
-Проект в ранней разработке. Уже есть: вкладки и панели, автоопределение оболочек, 191 цветовая схема, настраиваемые горячие клавиши с аккордами, поиск по буферу, выделение и ссылки. собственный SSH-клиент (агент, ключи, known_hosts, ProxyJump, ProxyCommand) с импортом `~/.ssh/config`, восстановление вкладок, режим Quake с глобальной клавишей, экран настроек с поиском (`Ctrl-,`). Заметки к выпускам — в [docs/releases](docs/releases).
+Проект в ранней разработке. Уже есть: вкладки и панели, автоопределение оболочек, 191 цветовая схема, настраиваемые горячие клавиши с аккордами, поиск по буферу, выделение и ссылки, собственный SSH-клиент (агент, ключи, known_hosts, ProxyJump, ProxyCommand) с импортом `~/.ssh/config`, SFTP, последовательный порт и Telnet, хранилище секретов, синхронизация настроек, расширения, восстановление вкладок, режим Quake с глобальной клавишей, экран настроек с поиском (`Ctrl-,`). Заметки к выпускам — в [docs/releases](docs/releases).
 
 ## Getting Aster
 
 Готовые сборки — на странице [Releases](https://github.com/brano-san/Aster/releases):
 
 * **Windows 10/11:** запустите `aster-<версия>-x86_64-windows-setup.exe` и выберите папку установки и ярлыки. Права администратора не нужны. Для запуска из папки скачайте ZIP и откройте `aster.exe` после распаковки.
-* **Linux (Wayland / X11):** скачайте `aster-<версия>-x86_64-linux.tar.gz`, распакуйте и запустите `./aster`. Нужны EGL / OpenGL ES и xkbcommon (на Debian и Ubuntu: `libegl1`, `libgles2`, `libgl1-mesa-dri`, `libxkbcommon-x11-0`); сборка совместима с glibc 2.35 (Ubuntu 22.04) и новее.
+* **Linux (Wayland / X11):** скачайте `aster-<версия>-x86_64-linux.tar.gz`, распакуйте и запустите `./aster`. Нужны EGL / OpenGL ES, xkbcommon и fontconfig (на Debian и Ubuntu: `libegl1`, `libgles2`, `libgl1-mesa-dri`, `libxkbcommon-x11-0`, `libfontconfig1`). Без fontconfig доступен только встроенный пропорциональный шрифт. Для проверки и загрузки обновлений нужен `curl`. Сборка совместима с glibc 2.35 (Ubuntu 22.04) и новее.
 
 Откройте настройки шестерёнкой справа в полосе вкладок или нажмите `Ctrl+,`. Файл `config.toml` создаётся при первом запуске в `%APPDATA%\Aster` (Windows) или `~/.config/aster` (Linux).
 
@@ -95,7 +95,7 @@ cargo build --release
 ```
 
 #### Linux (Wayland / X11)
-Для запуска нужны EGL / OpenGL ES и XKB (на Ubuntu: `libegl1`, `libgles2`, `libgl1-mesa-dri`, `libxkbcommon-x11-0`), для сборки — компилятор C и стандартные инструменты.
+Для запуска нужны EGL / OpenGL ES, XKB и fontconfig (на Ubuntu: `libegl1`, `libgles2`, `libgl1-mesa-dri`, `libxkbcommon-x11-0`, `libfontconfig1`), для обновлений — `curl`, для сборки — компилятор C и стандартные инструменты.
 
 ```bash
 cargo build --release -p aster
@@ -108,4 +108,4 @@ cargo build --release -p aster
 
 ## License
 
-Aster лицензирован под [MIT License](LICENSE).
+Aster лицензирован под [MIT License](LICENSE). Лицензии сторонних компонентов каждой готовой сборки перечислены в файле `THIRD-PARTY-LICENSES.txt` рядом с программой.
