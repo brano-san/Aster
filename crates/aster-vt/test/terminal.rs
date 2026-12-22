@@ -2,7 +2,7 @@ use super::*;
 use std::sync::Mutex;
 
 #[path = "grid.rs"]
-mod grid;
+pub mod grid;
 
 fn term(cols: usize, rows: usize) -> (Terminal, Arc<Mutex<Vec<VtEvent>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));

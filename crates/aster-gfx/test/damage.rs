@@ -175,7 +175,7 @@ fn reported_damage_covers_every_pixel_that_a_full_redraw_would_change() {
         list.terminals = vec![2..10,12..22];
         for _ in 0..40 {
             for _ in 0..random.below(4) {
-                let pane = random.below(2);
+                let pane = *random.pick(&[0,1]);
                 let range = list.terminals[pane].clone();
                 match random.below(16) {
                     0 => size = (30+random.below(20) as u32,20+random.below(20) as u32),

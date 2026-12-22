@@ -1,9 +1,8 @@
 use super::*;
 use random::Random;
+use tests::grid;
 use search::{Search, SearchOptions, VisibleMatch};
 
-#[path = "grid.rs"]
-mod grid;
 #[path = "random.rs"]
 mod random;
 
