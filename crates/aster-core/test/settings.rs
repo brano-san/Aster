@@ -2718,3 +2718,31 @@ fn a_narrow_settings_view_offers_every_page_by_mouse_and_keyboard() {
         assert_eq!(a.settings.as_ref().unwrap().page, before - 1);
     }
 }
+
+fn edit_setting(a: &mut App, key_name: &str, text: &str) {
+    a.settings = None;
+    a.run(Action::Settings);
+    let index = SETTINGS.iter().position(|s| s.key == key_name).unwrap();
+    let page = a.settings.as_mut().unwrap();
+    page.show_page(PAGES.iter().position(|&p| p == SETTINGS[index].section).unwrap());
+    page.selected = page.shown.iter().position(|&i| i == index).unwrap();
+    a.begin_edit();
+    *a.settings.as_mut().unwrap().editing.as_mut().unwrap().text_mut() = text.into();
+    a.commit_edit();
+}
+
+#[test]
+fn an_unreadable_global_hotkey_is_refused_where_it_is_typed() {
+    let mut a = app();
+    let before = a.config().appearance.global_hotkey.clone();
+    edit_setting(&mut a, "appearance.global-hotkey", "Foo-Bar");
+    assert_eq!(a.config().appearance.global_hotkey, before);
+    let page = a.settings.as_ref().unwrap();
+    assert!(page.notice.is_some());
+    assert_eq!(page.edit_text(), "Foo-Bar");
+    for text in ["", "Ctrl-Alt-T"] {
+        edit_setting(&mut a, "appearance.global-hotkey", text);
+        assert_eq!(a.config().appearance.global_hotkey, text);
+        assert!(a.settings.as_ref().unwrap().editing.is_none() && a.settings.as_ref().unwrap().notice.is_none());
+    }
+}

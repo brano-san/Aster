@@ -2458,6 +2458,10 @@ impl App {
         }
         let Some(InlineEdit::Setting { target, text }) = page.editing.take() else { return };
         match setting.control {
+            Control::Text if setting.key == "appearance.global-hotkey" && !text.trim().is_empty() && Chord::parse(text.trim()).is_none() => {
+                page.notice = Some(t("Enter a shortcut such as Ctrl-` or leave the field empty").into());
+                page.editing = Some(InlineEdit::Setting { target, text });
+            }
             Control::Text if setting.key == "terminal.word-separator" => self.apply_setting(setting.key, Value::String(text)),
             Control::Text | Control::Font { .. } => self.apply_setting(setting.key, Value::String(text.trim().to_owned())),
             Control::Table => {
