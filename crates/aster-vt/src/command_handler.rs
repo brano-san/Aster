@@ -611,6 +611,7 @@ impl Handler for HandlerWithMarks<'_> {
             let from = self.term.grid().cursor.point.column;
             if from.0 == 0 { break; }
             self.term.move_backward_tabs(1);
+            self.term.grid_mut().cursor.input_needs_wrap = false;
             if self.term.grid().cursor.point.column == from {
                 self.relative_row(0, 0);
                 break;

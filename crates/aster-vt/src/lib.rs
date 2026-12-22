@@ -887,7 +887,11 @@ impl Terminal {
         let reflowed = size.cols != self.size.cols;
         self.size = size;
         self.marks.resize(&mut self.term, size, self.selection_from_buffer_match);
-        if reflowed { command_marks::normalize_grid(self.term.grid_mut()); }
+        if reflowed {
+            let grid = self.term.grid_mut();
+            grid.cursor.input_needs_wrap &= grid.cursor.point.column.0 + 1 == size.cols;
+            command_marks::normalize_grid(grid);
+        }
         if archive_resize {
             self.archive.shrink(&mut self.term, self.options.scrollback, self.protected_output.as_deref());
             self.term.grid_mut().update_history(self.options.scrollback);
@@ -1166,7 +1170,6 @@ impl Terminal {
         self.grid_mask.keep_rows(alt, first..first + kept);
         self.clusters.last = None;
         if let Some(monitor) = &mut self.matched_lines { monitor.screen_changed(); }
-        self.row_generations.clear();
         self.reset_history();
     }
 
@@ -1177,6 +1180,7 @@ impl Terminal {
 
     fn reset_history(&mut self) {
         self.search_candidates = None;
+        self.row_generations.clear();
         self.history_coordinates.0 = self.history_coordinates.0.wrapping_add(1);
         self.term.grid_mut().clear_history();
         if !self.mode().contains(TermMode::ALT_SCREEN) {

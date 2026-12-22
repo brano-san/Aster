@@ -1,5 +1,6 @@
 use super::*;
 use random::Random;
+use search::{Search, SearchOptions, VisibleMatch};
 
 #[path = "grid.rs"]
 mod grid;
@@ -32,6 +33,96 @@ fn output(random: &mut Random, size: Size) -> String {
     }
 }
 
+fn disturb(random: &mut Random, t: &mut Terminal, wide: bool) {
+    match random.below(24) {
+        0..=2 => t.resize(if wide { random_size(random) } else { Size::new(t.size().cols, 1 + random.below(9)) }),
+        3..=7 => t.scroll(Scroll::Delta(random.below(9) as i32 - 3)),
+        8 => t.scroll(*random.pick(&[Scroll::Top, Scroll::Bottom])),
+        9 if random.below(3) == 0 => t.clear_display(random.below(2) == 0),
+        10 if random.below(3) == 0 => t.clear_history(),
+        11 if random.below(3) == 0 => {
+            let options = Options { scrollback: random.below(30), ..t.options().clone() };
+            t.set_options(options);
+        }
+        _ => {}
+    }
+}
+
+fn buffer(t: &Terminal) -> Vec<Vec<Cell>> {
+    let (top, bottom) = t.buffer_lines();
+    (top..=bottom).map(|line| t.term.grid()[Line(line)][..].to_vec()).collect()
+}
+
+#[test]
+fn split_and_whole_reads_leave_the_same_valid_grid_and_view() {
+    random::rounds(80, |random| {
+        let size = random_size(random);
+        let scrollback = *random.pick(&[0, 4, 300]);
+        let mut whole = terminal(size, scrollback);
+        let mut split = terminal(size, scrollback);
+        for _ in 0..40 {
+            let bytes: String = (0..1 + random.below(6)).map(|_| output(random, whole.size())).collect();
+            let before = (whole.history_coordinates(), whole.display_offset());
+            let alt = whole.mode().contains(TermMode::ALT_SCREEN);
+            whole.feed_replay(bytes.as_bytes());
+            let step = 1 + random.below(7);
+            for chunk in bytes.as_bytes().chunks(step) { split.feed_replay(chunk); }
+            let after = whole.history_coordinates();
+            if before.1 != 0 && before.0.0 == after.0 && !alt {
+                let expected = (before.1 + (after.1 - before.0.1) as usize).min(whole.history());
+                assert_eq!(whole.display_offset(), expected, "{bytes:?}");
+            }
+            grid::check(&mut whole);
+            assert_eq!(split.term.grid().cursor, whole.term.grid().cursor, "{bytes:?} in {step}");
+            assert_eq!((split.display_offset(), split.mode()), (whole.display_offset(), whole.mode()), "{bytes:?} in {step}");
+            assert!(buffer(&split) == buffer(&whole), "{bytes:?} in {step}\n{}\n{}", split.debug_dump(), whole.debug_dump());
+            let mut same = random.clone();
+            disturb(random, &mut whole, true);
+            disturb(&mut same, &mut split, true);
+            grid::check(&mut whole);
+            assert!(buffer(&split) == buffer(&whole));
+        }
+    });
+}
+
+fn all_matches(search: &Search, t: &Terminal) -> Vec<VisibleMatch> {
+    let mut found = search.visible(t.history(), t.history() + t.size().rows, t.size().cols);
+    for hit in &mut found { hit.current = false; }
+    found
+}
+
+#[test]
+fn incremental_search_finds_what_a_full_rescan_finds() {
+    let queries = [("a", false, false), ("ab", false, false), ("aa", false, false), ("aab", false, false), ("界", false, false), ("b界", false, false), ("é", false, false),
+        ("a+", true, false), ("a+b", true, false), ("[ab]界", true, false), ("ab", false, true)];
+    random::rounds(120, |random| {
+        let t = terminal(random_size(random), *random.pick(&[0, 4, 300]));
+        let shared = FairMutex::new(t);
+        let &(query, regex, whole_word) = random.pick(&queries);
+        let options = SearchOptions { regex, whole_word, case_sensitive: false };
+        for step in 0..30 {
+            if step == 0 || random.below(10) == 0 {
+                if random.below(2) == 0 { shared.lock().set_search(query, options).unwrap(); }
+                else { search_index::run_scoped(&shared, query, options, &std::sync::atomic::AtomicBool::new(false), None, |_| {}); }
+            }
+            let mut t = shared.lock();
+            let mut log = String::new();
+            for _ in 0..1 + random.below(3) {
+                let bytes = output(random, t.size());
+                log.push_str(&bytes);
+                t.feed(bytes.as_bytes());
+            }
+            if random.below(3) == 0 { disturb(random, &mut t, true); }
+            if random.below(4) == 0 { t.search_step(random.below(2) == 0); }
+            t.search_status();
+            let mut full = Search::for_query(search::compile(query, options).unwrap(), query, options);
+            full.refresh(&t.term);
+            let found = t.search.as_ref().unwrap();
+            assert_eq!(all_matches(found, &t), all_matches(&full, &t), "{query:?} after {log:?} at step {step}\n{}", t.debug_dump());
+        }
+    });
+}
+
 fn visible_cells(t: &Terminal) -> Vec<Vec<Cell>> {
     (0..t.size().rows).map(|line| {
         let mut cells = Vec::new();
@@ -43,6 +134,32 @@ fn visible_cells(t: &Terminal) -> Vec<Vec<Cell>> {
         });
         cells
     }).collect()
+}
+
+#[test]
+fn rows_with_an_unchanged_generation_show_unchanged_cells() {
+    random::rounds(120, |random| {
+        let mut t = terminal(random_size(random), *random.pick(&[0, 4, 300]));
+        let mut shown = visible_cells(&t);
+        let mut generations = t.row_generations().to_vec();
+        for _ in 0..50 {
+            let mut log = String::new();
+            if random.below(12) == 0 { t.protect_input(b"ab"); }
+            for _ in 0..random.below(4) {
+                let bytes = output(random, t.size());
+                log.push_str(&bytes);
+                t.feed(bytes.as_bytes());
+            }
+            if random.below(4) == 0 { disturb(random, &mut t, true); }
+            let cells = visible_cells(&t);
+            let current = t.row_generations().to_vec();
+            assert_eq!(current.len(), t.size().rows);
+            for (line, (old, new)) in generations.iter().zip(&current).enumerate() {
+                assert!(old != new || shown[line] == cells[line], "row {line} after {log:?}\n{}", t.debug_dump());
+            }
+            (shown, generations) = (cells, current);
+        }
+    });
 }
 
 #[test]

@@ -1991,3 +1991,33 @@ fn width_changes_leave_no_split_wide_character_or_inner_wrap_on_either_screen() 
     t.feed(b"\x1b[?1049l");
     grid::check(&mut t);
 }
+
+#[test]
+fn a_pending_wrap_ends_when_its_line_reflows_into_history() {
+    let (mut t, _) = term(2, 1);
+    t.feed(b"abcd");
+    t.resize(Size::new(14, 1));
+    assert!(!t.term.grid().cursor.input_needs_wrap);
+    t.feed(b"XY");
+    grid::check(&mut t);
+    assert_eq!(t.buffer_text(), "abcd\nXY");
+}
+
+#[test]
+fn clearing_the_history_below_a_scrolled_view_renews_every_row() {
+    let (mut t, _) = term(4, 2);
+    t.feed(b"one\r\ntwo\r\nsix\r\nten");
+    t.scroll(Scroll::Top);
+    let before = t.row_generations().to_vec();
+    t.clear_history();
+    assert_eq!(t.display_offset(), 0);
+    assert!(before.iter().zip(t.row_generations()).all(|(old, new)| old != new));
+}
+
+#[test]
+fn moving_back_a_tab_ends_a_pending_wrap() {
+    let (mut t, _) = term(10, 2);
+    t.feed(b"abcdefghij\x1b[ZX");
+    grid::check(&mut t);
+    assert_eq!(t.screen_text(), "abcdefghXj");
+}
