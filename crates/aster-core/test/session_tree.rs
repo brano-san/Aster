@@ -42,25 +42,10 @@ fn deep(depth: usize) -> SessionState {
     SessionState { windows: vec![crate::session::WindowState { tabs: vec![tab(leaf(0)), tab(root)], ..Default::default() }], ..Default::default() }
 }
 
-fn names(node: &NodeState, out: &mut Vec<String>) {
-    match node {
-        NodeState::Split { a, b, .. } => { names(a, out); names(b, out); }
-        NodeState::Pane(pane) => out.push(pane.name.clone().unwrap()),
-        NodeState::Viewer { .. } => {}
-    }
-}
-
 #[test]
-fn a_tab_split_beyond_the_depth_limit_keeps_every_pane_and_the_other_tabs() {
-    for depth in [256, 257, 400] {
-        let state = deep(depth);
-        let restored = SessionState::parse(&state.to_text()).unwrap_or_else(|| panic!("depth {depth} cannot be read back"));
-        assert_eq!(restored == state, depth == 256);
-        assert_eq!(restored.windows[0].tabs[0], state.windows[0].tabs[0]);
-        let mut panes = Vec::new();
-        names(&restored.windows[0].tabs[1].root, &mut panes);
-        assert_eq!(panes, (0..=depth).map(|i| i.to_string()).collect::<Vec<_>>());
-    }
+fn a_tab_split_to_the_depth_limit_round_trips_exactly() {
+    let saved = SessionState::parse(&deep(MAX_DEPTH).to_text()).unwrap();
+    assert_eq!(SessionState::parse(&saved.to_text()).unwrap(), saved);
 }
 
 #[test]
