@@ -20,14 +20,8 @@ pub(super) struct Import {
 impl Import {
     pub fn reject(request: Request, issue: VaultIssue) {
         match request {
-            Request::Manage(_, password, done) => {
-                drop(password.map(Sensitive::new));
-                done(Err(issue));
-            }
-            Request::Use(_, password, _, done) => {
-                drop(password.map(Sensitive::new));
-                done(Err(issue));
-            }
+            Request::Manage(_, _, done) => done(Err(issue)),
+            Request::Use(_, _, _, done) => done(Err(issue)),
             _ => unreachable!(),
         }
     }

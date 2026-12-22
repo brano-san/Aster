@@ -1603,3 +1603,23 @@ async fn cancellation_reaches_both_waiters_and_late_observers() {
     assert!(cancel.is_cancelled());
     assert_eq!(until_cancelled(&cancel, async { Ok(()) }).await.unwrap_err(), "cancelled");
 }
+
+#[tokio::test]
+async fn an_open_edit_postpones_channel_replacement_and_keeps_saving() {
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"original").unwrap();
+    let (files, replies) = channel_files(Fs::new(root.clone()), transfer_slots()).await;
+    files.handle(Request::Edit { id: 1, remote: "/conf".into(), dir: temp_ssh_dir() });
+    let Reply::Editing { local, .. } = next_edit_reply(&replies).await else { panic!("expected editing") };
+    files.recycle_when_idle();
+    assert!(!files.recycle_pending());
+    files.handle(Request::Mkdir { path: "/new".into() });
+    assert!(matches!(next_edit_reply(&replies).await, Reply::Changed { .. }));
+    std::fs::write(&local, b"edited").unwrap();
+    assert!(matches!(next_edit_reply(&replies).await, Reply::Saved { id: 1, .. }));
+    assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"edited");
+    assert!(!files.recycle_pending());
+    files.handle(Request::Cancel { id: 1 });
+    assert!(matches!(next_edit_reply(&replies).await, Reply::Failed { .. }));
+    assert!(files.recycle_pending());
+}

@@ -161,9 +161,9 @@ enum Request {
     Import(Box<Import>),
     Imported(Option<Sensitive>),
     Vault(VaultCommand, Reply<Result<VaultReply, VaultIssue>>),
-    Manage(VaultAction, Option<String>, Reply<Result<VaultReply, VaultIssue>>),
+    Manage(VaultAction, Option<Sensitive>, Reply<Result<VaultReply, VaultIssue>>),
     Read(String, Instant, Reply<Option<String>>),
-    Use(SecretUse, Option<String>, Instant, Reply<UseResult>),
+    Use(SecretUse, Option<Sensitive>, Instant, Reply<UseResult>),
     ResolveKey(ResolveKey, Reply<UseResult>),
     SyncConfig(SyncConfig),
     Shutdown,
@@ -282,7 +282,7 @@ impl Secrets {
     }
 
     pub fn manage(&self, action: VaultAction, passphrase: Option<String>, cancel: Receiver<()>, done: impl FnOnce(Result<VaultReply, VaultIssue>) + Send + 'static) {
-        let request = Request::Manage(action, passphrase, Box::new(done));
+        let request = Request::Manage(action, passphrase.map(Sensitive::new), Box::new(done));
         if let Request::Manage(VaultAction::Import { path, .. }, ..) = &request {
             self.import(PathBuf::from(path), cancel, request);
         } else if let Some(Request::Manage(_, _, done)) = self.send(request) {
@@ -291,7 +291,7 @@ impl Secrets {
     }
 
     fn use_secret(&self, action: SecretUse, passphrase: Option<String>, cancel: Receiver<()>, done: impl FnOnce(UseResult) + Send + 'static) {
-        let request = Request::Use(action, passphrase, crate::system_reads::deadline(), Box::new(done));
+        let request = Request::Use(action, passphrase.map(Sensitive::new), crate::system_reads::deadline(), Box::new(done));
         if let Request::Use(SecretUse::ImportSshIdentity(path), ..) = &request {
             self.import(path.clone(), cancel, request);
         } else if let Some(Request::Use(_, _, _, done)) = self.send(request) {
@@ -422,13 +422,13 @@ impl Store {
                     }
                     done(result.map(|()| VaultReply::Applied));
                 }
-                Request::Manage(action, passphrase, done) => done(self.manage(action, passphrase.map(Sensitive::new).as_deref().map(String::as_str), imported.as_deref().map(String::as_str))),
+                Request::Manage(action, passphrase, done) => done(self.manage(action, passphrase.as_deref().map(String::as_str), imported.as_deref().map(String::as_str))),
                 Request::Read(key, until, done) if self.sealed.is_empty() => reads.submit(&self.os, key, until, done),
                 Request::Read(key, _, done) => done(self.read(&key)),
                 Request::Use(SecretUse::Read(key), _, until, done) if self.sealed.is_empty() => {
                     reads.submit(&self.os, key, until, Box::new(move |value| done(Ok(value))));
                 }
-                Request::Use(action, passphrase, _, done) => done(self.use_secret(action, passphrase.map(Sensitive::new).as_deref().map(String::as_str), imported.as_deref().map(String::as_str))),
+                Request::Use(action, passphrase, _, done) => done(self.use_secret(action, passphrase.as_deref().map(String::as_str), imported.as_deref().map(String::as_str))),
                 Request::ResolveKey(resolve, done) => done(resolve().map_err(|e| {
                     tracing::warn!("cannot resolve SSH password key: {e}");
                     VaultIssue::Unavailable
