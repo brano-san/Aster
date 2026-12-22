@@ -98,6 +98,10 @@ impl App {
     pub(crate) fn release_inspector(&mut self, pane: PaneId) {
         if let Some(view) = self.inspectors.remove(&pane) {
             if let Some(terminal) = self.terminal(view.source) { terminal.lock().inspect(false); }
+            if let Some(terminal) = self.terminal(pane) {
+                terminal.lock().feed(format!("\r\n\r\n{}", t("Inspection ended. The text above is the last captured state.")).as_bytes());
+                self.dirty = true;
+            }
         }
         if let Some(viewer) = self.inspectors.iter().find_map(|(&viewer, view)| (view.source == pane).then_some(viewer)) {
             self.release_inspector(viewer);

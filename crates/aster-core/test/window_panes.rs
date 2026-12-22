@@ -173,3 +173,26 @@ fn open_and_waiting_clipboard_questions_move_with_the_pane() {
     b.show_next_clipboard_write();
     assert_eq!(b.paste_confirm.as_ref().unwrap().text, "asked");
 }
+
+#[test]
+fn moving_either_inspector_pane_ends_the_inspection_with_a_visible_line() {
+    for move_viewer in [true, false] {
+        let (mut a, mut b) = pair();
+        let pane = a.focused_pane().unwrap();
+        a.run(Action::TerminalInspector);
+        let viewer = a.focused_pane().unwrap();
+        a.run(Action::InspectorRecord);
+        let vt = a.terminal(pane).unwrap().clone();
+        assert!(a.move_live_pane(if move_viewer { viewer } else { pane }, &mut b));
+        assert!(!vt.lock().inspecting_recording());
+        assert!(a.inspectors.is_empty() && b.inspectors.is_empty());
+        let (viewer_owner, source_owner) = if move_viewer { (&b, &mut a) } else { (&a, &mut b) };
+        let text = viewer_owner.terminal(viewer).unwrap().lock().screen_text();
+        assert!(text.contains("Inspection ended. The text above is the last captured state."), "{text}");
+        source_owner.activate(source_owner.tabs.iter().position(|tab| tab.root.contains(pane)).unwrap());
+        source_owner.run(Action::TerminalInspector);
+        let reopened = source_owner.focused_pane().unwrap();
+        assert!(reopened != viewer && source_owner.inspectors.contains_key(&reopened));
+        assert!(vt.lock().inspection_recording().is_err());
+    }
+}

@@ -601,6 +601,7 @@
 "Stop recording" = "Остановить запись"
 "Export recording" = "Экспортировать запись"
 "Inspector: {title}" = "Инспектор: {title}"
+"Inspection ended. The text above is the last captured state." = "Наблюдение завершено. Выше показано последнее полученное состояние."
 "Run macro {n}" = "Выполнить макрос {n}"
 "Run macro" = "Выполнить макрос"
 "Unknown command in macro: {step}" = "Неизвестная команда в макросе: {step}"
