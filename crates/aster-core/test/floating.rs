@@ -121,3 +121,51 @@ fn dragging_selects_and_scrolls_in_tiled_and_floating_panes() {
         assert!(a.selection_scroll_deadline().is_none());
     }
 }
+
+#[test]
+fn a_focused_floating_pane_receives_its_own_input_in_every_broadcast_mode() {
+    use crate::input::{Event, Key, Mods};
+    for mode in [Action::BroadcastToTab, Action::BroadcastToAllTabs] {
+        let mut config = Config::default();
+        config.terminal.large_paste_warning_kib = 0;
+        config.snippets.insert("s".into(), crate::config::Snippet { text: "snippet".into(), tags: Vec::new() });
+        let mut a = crate::support::ready(config);
+        a.open_default_tab();
+        a.run(Action::SplitRight);
+        a.run(mode);
+        a.run(Action::ToggleFloating);
+        let floating = a.visible_floating().unwrap();
+        for pane in a.panes.values_mut() { pane.pending = None; }
+        a.take_effects();
+        let check = |a: &mut App, name: &str| {
+            let targets: Vec<_> = a.take_effects().into_iter().filter_map(|e| match e {
+                Effect::Write { pane, .. } | Effect::StreamPaste { pane, .. } => Some(pane),
+                _ => None,
+            }).collect();
+            assert!(!targets.is_empty() && targets.iter().all(|pane| *pane == floating), "{name}: {targets:?}, floating {floating}");
+        };
+        a.on_event(Event::Char('x'));
+        check(&mut a, "text");
+        a.on_event(Event::Key { key: Key::Up, mods: Mods::NONE, pressed: true });
+        check(&mut a, "key");
+        a.run(Action::DeletePreviousWord);
+        check(&mut a, "action");
+        a.paste("short".into());
+        check(&mut a, "paste");
+        a.paste("x".repeat(crate::paste_stream::THRESHOLD + 1));
+        check(&mut a, "long paste");
+        a.paste_snippet("s", false);
+        check(&mut a, "snippet");
+        a.start_macro_steps(vec![crate::macros::Step::Text("macro".into())]);
+        check(&mut a, "macro");
+        assert_eq!(a.session_targets().iter().map(|(pane, _)| *pane).collect::<Vec<_>>(), [floating]);
+        a.panes.get_mut(&floating).unwrap().read_only = true;
+        a.on_event(Event::Char('x'));
+        a.paste("short".into());
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. })));
+        a.run(Action::ToggleFloating);
+        a.on_event(Event::Char('x'));
+        let count = a.take_effects().iter().filter(|e| matches!(e, Effect::Write { .. })).count();
+        assert!(count >= 2);
+    }
+}

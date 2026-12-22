@@ -1858,7 +1858,7 @@ impl App {
     }
 
     pub(crate) fn write_focused(&mut self, bytes: Vec<u8>) {
-        if self.broadcast.is_some() {
+        if self.broadcasting() {
             for p in self.broadcast_targets() {
                 self.write(p, bytes.clone());
             }
@@ -1867,6 +1867,10 @@ impl App {
         if let Some(p) = self.focused_pane() {
             self.write(p, bytes);
         }
+    }
+
+    fn broadcasting(&self) -> bool {
+        self.broadcast.is_some() && self.visible_floating().is_none()
     }
 
     pub(crate) fn broadcast_targets(&self) -> Vec<PaneId> {
@@ -1990,7 +1994,7 @@ impl App {
 
     pub(crate) fn paste_terminal(&mut self, text: String) {
         if self.tabs.is_empty() { return; }
-        if self.broadcast.is_none() && self.focused_pane().is_some_and(|id| self.input_blocked(id)) { return; }
+        if !self.broadcasting() && self.focused_pane().is_some_and(|id| self.input_blocked(id)) { return; }
         let targets: Vec<_> = self.paste_targets().into_iter().filter_map(|id| {
             if self.input_blocked(id) { return None; }
             self.pane_paste_mode(id).map(|mode| (id, mode))
@@ -2021,7 +2025,7 @@ impl App {
     }
 
     pub(crate) fn paste_targets(&self) -> Vec<PaneId> {
-        if self.broadcast.is_some() { self.broadcast_targets() } else { self.focused_pane().into_iter().collect() }
+        if self.broadcasting() { self.broadcast_targets() } else { self.focused_pane().into_iter().collect() }
     }
 
     pub(crate) fn pane_paste_mode(&self, pane: PaneId) -> Option<TermMode> {
