@@ -19,6 +19,8 @@ pub struct Chrome {
     pub caption: Rect,
     pub key_chip: Rect,
     pub tabs: Vec<TabSlot>,
+    pub more: Rect,
+    pub hidden: usize,
     pub plus: Rect,
     pub tab_menu: Rect,
     pub settings: Rect,
@@ -65,6 +67,7 @@ fn chrome_frame(w: f32, h: f32, s: f32, appearance: &Appearance) -> Chrome {
 impl Chrome {
     fn place_tabs(&mut self, s: f32, tabs: usize, pinned: usize, active: usize, appearance: &Appearance, table: Option<&str>) {
         self.tab_menu = Rect::default();
+        self.more = Rect::default();
         let tab_bar = self.tab_bar;
         let row = (TAB_H * s).round();
         let top = appearance.tab_bar_position == TabBarPosition::Top;
@@ -89,6 +92,9 @@ impl Chrome {
         let regular_width = ((available - pinned as f32 * pin_width) / tabs.saturating_sub(pinned).max(1) as f32)
             .clamp((84.0 * s).round(), preferred).floor();
         let tab_span = |i| if self.vertical { row } else if i < pinned { pin_width } else { regular_width };
+        let wanted = (24.0 * s).round() + if self.vertical { 0.0 } else { (10.0 * s).round() };
+        let more_span = if (0..tabs).map(tab_span).sum::<f32>() > available && available >= wanted + (48.0 * s).round() { wanted } else { 0.0 };
+        let available = available - more_span;
         let active = active.min(tabs.saturating_sub(1));
         let mut first = active;
         let mut occupied = tab_span(active);
@@ -128,6 +134,9 @@ impl Chrome {
             slots.push(TabSlot { rect, close });
             cursor += length;
         }
+        self.hidden = slots.iter().filter(|slot| slot.rect.w <= 0.0 || slot.rect.h <= 0.0).count();
+        let more_at = cursor + gap;
+        cursor += more_span;
         self.plus = if self.vertical {
             Rect::new(tab_bar.x + inset.min(tab_bar.w), tab_bar.y + cursor + gap, row.min((tab_bar.w - inset).max(0.0)), plus_span)
         } else {
@@ -135,6 +144,10 @@ impl Chrome {
             let pad = if top { inset.min(tab_bar.h - height) } else { 0.0 };
             Rect::new(cursor + gap, tab_bar.y + ((tab_bar.h + pad - height) / 2.0).round(), plus_span, height)
         };
+        if more_span > 0.0 {
+            let plus = self.plus;
+            self.more = if self.vertical { Rect::new(plus.x, tab_bar.y + more_at, plus.w, more_span) } else { Rect::new(more_at, plus.y, more_span, plus.h) };
+        }
         if menu_span > 0.0 {
             let plus = self.plus;
             self.tab_menu = if self.vertical {

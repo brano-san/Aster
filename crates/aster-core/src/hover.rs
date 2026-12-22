@@ -14,6 +14,7 @@ pub(crate) enum TabHover {
     Tab(u64),
     Close(u64),
     Plus,
+    More,
     Menu,
     Settings,
 }

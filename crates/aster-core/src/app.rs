@@ -343,6 +343,7 @@ pub(crate) enum Drag {
     Button(HitArea),
     TabClose(usize),
     TabProfiles,
+    MoreTabs,
     SettingsButton,
     SidebarResize { width: f32 },
     SnippetResize,
@@ -4162,6 +4163,12 @@ impl App {
                 }
                 return;
             }
+            if self.chrome.more.contains(x, y) {
+                if button == MouseButton::Left {
+                    self.drag = Drag::MoreTabs;
+                }
+                return;
+            }
             if self.chrome.plus.contains(x, y) {
                 self.drag = Drag::Plus;
                 return;
@@ -4379,6 +4386,7 @@ impl App {
             Drag::TabProfiles if button == MouseButton::Left && self.chrome.tab_menu.contains(x, y) => {
                 self.open_overlay(OverlayKind::TabProfiles);
             }
+            Drag::MoreTabs if button == MouseButton::Left && self.chrome.more.contains(x, y) => self.run(Action::TabSwitcher),
             Drag::SettingsButton if button == MouseButton::Left && !self.tab_bar_hidden() && self.chrome.settings.contains(x, y) => {
                 self.run(Action::Settings);
             }
@@ -4483,7 +4491,7 @@ impl App {
             HitArea::Maximize
         } else if c.close.contains(x, y) {
             HitArea::Close
-        } else if c.caption.contains(x, y) && !c.plus.contains(x, y) && !c.tab_menu.contains(x, y)
+        } else if c.caption.contains(x, y) && !c.plus.contains(x, y) && !c.more.contains(x, y) && !c.tab_menu.contains(x, y)
             && !c.settings.contains(x, y) && !c.tabs.iter().any(|t| t.rect.contains(x, y))
         {
             HitArea::Caption

@@ -869,3 +869,30 @@ fn fixture_preserves_startup_effects() {
         assert_eq!(kinds(&mut shared), kinds(&mut original));
     }
 }
+
+#[test]
+fn hidden_tabs_are_counted_by_a_button_that_opens_the_tab_list() {
+    let mut a = app(7);
+    a.chrome = a.tab_chrome();
+    assert_eq!((a.chrome.hidden, a.chrome.more), (0, Rect::default()));
+    for position in [TabBarPosition::Top, TabBarPosition::Bottom, TabBarPosition::Left, TabBarPosition::Right] {
+        a.config.appearance.tab_bar_position = position;
+        a.set_viewport(404, 312, 1.0);
+        a.chrome = a.tab_chrome();
+        let c = a.chrome.clone();
+        let shown = c.tabs.iter().filter(|slot| slot.rect.w > 0.0).count();
+        assert!(shown >= 1 && c.tabs[a.active].rect.w > 0.0);
+        assert_eq!(c.hidden, 7 - shown);
+        assert!(c.hidden > 0 && c.more.w > 0.0 && c.more.h > 0.0);
+        for slot in c.tabs.iter().filter(|slot| slot.rect.w > 0.0) {
+            assert!(if c.vertical { slot.rect.bottom() <= c.more.y } else { slot.rect.right() <= c.more.x });
+        }
+        assert!(if c.vertical { c.more.bottom() <= c.plus.y && c.tab_menu.bottom() <= c.settings.y } else { c.more.right() <= c.plus.x && c.tab_menu.right() <= c.settings.x });
+        let (x, y) = (c.more.x + 3.0, c.more.y + 3.0);
+        assert_eq!(a.hit_test(x, y), crate::input::HitArea::Client);
+        a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
+        a.on_event(Event::MouseUp { x, y, button: MouseButton::Left });
+        assert_eq!(a.overlay.as_ref().map(|o| o.kind), Some(crate::overlay::OverlayKind::Tabs));
+        a.close_overlay();
+    }
+}

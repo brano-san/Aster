@@ -1058,6 +1058,8 @@ impl App {
         let radius = (8.0 * s).round();
         let hot = if c.plus.contains(mx, my) {
             Some(TabHover::Plus)
+        } else if c.more.contains(mx, my) {
+            Some(TabHover::More)
         } else if c.tab_menu.contains(mx, my) {
             Some(TabHover::Menu)
         } else if c.settings.contains(mx, my) {
@@ -1250,6 +1252,14 @@ impl App {
             g.dl.round_rect(plus, fill, (6.0 * s).round());
         }
         centered(g, plus, G_PLUS, icons, theme.text_dim);
+        if c.more.w > 0.0 {
+            let fill = if self.drag == Drag::MoreTabs && hot == Some(TabHover::More) { Some(theme.button_press) }
+                else { hover_fill(&self.hover_state.tabs, TabHover::More, now, theme.button_hover) };
+            if let Some(fill) = fill {
+                g.dl.round_rect(c.more, fill, (6.0 * s).round());
+            }
+            centered(g, c.more, &format!("+{}", c.hidden), ui, theme.text_dim);
+        }
         if let Some(color) = self.workspace_info.color.filter(|_| !self.workspaces.is_empty()) {
             let d = (6.0 * s).round();
             g.dl.circle(Rect::new(plus.right() - d - 2.0 * s, plus.y + 2.0 * s, d, d), Color::rgb(color));
