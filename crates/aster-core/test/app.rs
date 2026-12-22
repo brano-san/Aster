@@ -593,6 +593,26 @@ fn busy_ssh_spinner_moves_until_the_session_opens() {
     assert!(gfx.dl.instances.len() < static_geometry.len());
 }
 
+#[test]
+fn a_tab_waiting_for_output_does_not_keep_redrawing() {
+    for pinned in [false, true] {
+        let (mut a, mut gfx) = app();
+        a.open_default_tab();
+        a.tabs[a.active].pinned = pinned;
+        let now = a.clock() + Duration::from_secs(10);
+        a.frame_at(&mut gfx, false, now);
+        a.frame_at(&mut gfx, false, now + Duration::from_secs(1));
+        assert!(!a.motion);
+        let idle = gfx.dl.instances.len();
+        a.toggle_output_watch();
+        for seconds in 2..5 {
+            a.frame_at(&mut gfx, false, now + Duration::from_secs(seconds));
+        }
+        assert!(gfx.dl.instances.len() != idle);
+        assert!(!a.motion && !a.needs_redraw());
+    }
+}
+
 fn spawns(effects: &[Effect]) -> Vec<(PaneId, Launch)> {
     effects.iter().filter_map(|e| if let Effect::Spawn { pane, launch, .. } = e { Some((*pane, launch.clone())) } else { None }).collect()
 }

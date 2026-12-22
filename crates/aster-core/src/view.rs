@@ -137,6 +137,12 @@ fn draw_busy_spinner(dl: &mut aster_gfx::render::DrawList, busy: &mut Busy, area
     }
 }
 
+fn draw_waiting_ring(dl: &mut aster_gfx::render::DrawList, area: Rect, scale: f32, ink: Color) {
+    if area.w.min(area.h) >= 8.0 * scale {
+        spinner(dl, area, 0.0, scale, ink);
+    }
+}
+
 fn draw_program_state(dl: &mut aster_gfx::render::DrawList, busy: &mut Busy, state: ProgramState, area: Rect, s: f32, accent: Color) {
     let x = area.x + area.w * 0.5;
     let y = area.y + area.h * 0.5;
@@ -1182,7 +1188,8 @@ impl App {
             let text_x = r.x + (12.0 * s).round();
             let text_end = if show_close { close.x - 4.0 * s } else { r.right() - 12.0 * s };
             let y = baseline(g, r, ui);
-            let checking = self.tabs[i].output_watch.is_some() || matches!(self.tabs[i].command_watch, crate::close::CommandWatch::Polling { .. });
+            let checking = matches!(self.tabs[i].command_watch, crate::close::CommandWatch::Polling { .. });
+            let watched = self.tabs[i].output_watch.is_some();
             let frame = if active { indicators } else { self.tab_frame(i) };
             let state = frame.state;
             let locked = self.tabs[i].root.any_pane(|id| self.is_read_only(id));
@@ -1199,6 +1206,7 @@ impl App {
                 None if paint.pinned && locked => centered(g, r, "\u{E72E}", lock, theme.accent),
                 None if paint.pinned && state.is_some() => draw_program_state(&mut g.dl, &mut self.busy, state.unwrap(), r, s, theme.accent),
                 None if paint.pinned && checking => draw_busy_spinner(&mut g.dl, &mut self.busy, r, s, theme.accent),
+                None if paint.pinned && watched => draw_waiting_ring(&mut g.dl, r, s, theme.accent),
                 None if paint.pinned => self.draw_pinned_tab(g, r, ui, &paint, active, if frame.needs_input { Some(Color::rgb(0xe0823d)) } else { frame.activity.then_some(theme.accent) }),
                 None => {
                     let mut x = text_x;
@@ -1209,9 +1217,13 @@ impl App {
                     if let Some(state) = state.filter(|_| text_end - x >= 16.0 * s) {
                         draw_program_state(&mut g.dl, &mut self.busy, state, Rect::new(x, r.y, 14.0*s, r.h), s, theme.accent);
                         x += (20.0*s).round();
-                    } else if checking && text_end - x >= 16.0 * s {
+                    } else if (checking || watched) && text_end - x >= 16.0 * s {
                         let area = Rect::new(x, r.y, 14.0 * s, r.h);
-                        draw_busy_spinner(&mut g.dl, &mut self.busy, area, s, theme.accent);
+                        if checking {
+                            draw_busy_spinner(&mut g.dl, &mut self.busy, area, s, theme.accent);
+                        } else {
+                            draw_waiting_ring(&mut g.dl, area, s, theme.accent);
+                        }
                         x += (20.0 * s).round();
                     }
                     let needs_input = frame.needs_input;
