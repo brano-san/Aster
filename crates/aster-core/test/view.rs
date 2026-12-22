@@ -143,3 +143,26 @@ fn centered_text_wider_than_its_box_starts_inside_the_box() {
     centered(&mut g, r, "ab", style, Color::rgb(0));
     assert_eq!(g.dl.instances[0].rect[0], 122.0);
 }
+
+#[test]
+fn right_aligned_details_never_cover_the_label_in_a_narrow_list() {
+    let mut a = crate::support::ready(Default::default());
+    a.set_viewport(404, 312, 1.0);
+    a.chrome = a.tab_chrome();
+    a.set_system_animations(false);
+    let label = "Default workspace name";
+    for (label, hint) in [(label, "Current - Tabs: 1, detached"), ("Short", "A detail far longer than its share")] {
+        let pick = crate::overlay::Pick { label: label.into(), hint: hint.into(), value: "x".into(), ..Default::default() };
+        a.overlay = Some(Overlay::new(OverlayKind::Sessions, vec![pick]));
+        let mut g = Gfx::new(crate::support::Mono, 512);
+        a.frame(&mut g, false);
+        let row = overlay_geometry(&a, a.overlay.as_ref().unwrap()).items[0].1;
+        let mut spans: Vec<[f32; 4]> = g.dl.instances.iter().filter(|i| i.kind == aster_gfx::render::kind::GLYPH && i.rect[2] == 6.0 && i.rect[1] >= row.y && i.rect[1] + i.rect[3] <= row.bottom()).map(|i| i.rect).collect();
+        assert!(!spans.is_empty());
+        let drawn = spans.len();
+        spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert!(spans.windows(2).all(|pair| pair[1][0] >= pair[0][0] + pair[0][2]), "{label}");
+        if label == "Short" { assert!(drawn > 5 + (row.w * 0.42 / 8.0) as usize); }
+        a.overlay = None;
+    }
+}

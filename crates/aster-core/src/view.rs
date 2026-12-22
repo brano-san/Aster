@@ -5145,9 +5145,12 @@ impl App {
                 centered(g, action, &pick.badge, small, theme.text);
                 right = action.x - 8.0 * s;
             }
-            let workspace_hint = (matches!(o.kind, OverlayKind::Workspaces | OverlayKind::DeleteWorkspace | OverlayKind::TerminalImport(_)) && !pick.hint.is_empty())
-                .then(|| g.measure(&pick.hint, small).min((right - x).max(0.0) * if import_check.is_some() { 0.60 } else { 0.42 }));
-            let label_room = if let Some(hint) = workspace_hint {
+            let trailing_hint = (!profiles && !port_action && !pick.hint.is_empty() && pick.hint != pick.label).then(|| {
+                let room = (right - x).max(0.0);
+                let least = room * if import_check.is_some() { 0.60 } else { 0.42 };
+                g.measure(&pick.hint, small).min(least.max(room - g.measure(&pick.label, ui) - 8.0 * s))
+            });
+            let label_room = if let Some(hint) = trailing_hint {
                 (right - x - hint - 8.0 * s).max(0.0)
             } else if port_action && !pick.hint.is_empty() {
                 ((right - x) * 0.52).max(0.0)
@@ -5166,8 +5169,7 @@ impl App {
                 } else if port_action {
                     let hx = x + label_w + 9.0 * s;
                     g.text(hx, hy, &pick.hint, small, theme.text_dim, (right - hx).max(0.0));
-                } else {
-                    let hint_w = workspace_hint.unwrap_or_else(|| g.measure(&pick.hint, small).min(right - x));
+                } else if let Some(hint_w) = trailing_hint {
                     g.text(right - hint_w, hy, &pick.hint, small, theme.text_dim, hint_w + 1.0);
                 }
             }
