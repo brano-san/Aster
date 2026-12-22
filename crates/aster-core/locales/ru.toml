@@ -672,7 +672,7 @@
 "The remote configuration changed" = "Удалённая конфигурация изменилась"
 "Keep local configuration" = "Сохранить локальную конфигурацию"
 "Take remote configuration" = "Применить удалённую конфигурацию"
-"Sync backend" = "Хранилище"
+"Sync backend" = "Место синхронизации"
 "Choose where to store configuration snapshots" = "Выберите, где хранить снимки конфигурации"
 "Git" = "Git"
 "Folder path" = "Путь к папке"

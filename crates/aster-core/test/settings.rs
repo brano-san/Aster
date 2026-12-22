@@ -2764,3 +2764,12 @@ fn text_that_is_not_a_number_keeps_the_draft_and_names_the_range() {
     edit_setting(&mut a, "terminal.font-size", "17");
     assert_eq!(a.config().terminal.font_size, 17.0);
 }
+
+#[test]
+fn the_russian_sync_location_is_not_named_like_the_vault_page() {
+    crate::i18n::set_language("ru");
+    let vault = t(VAULT).to_owned();
+    let location = t(SETTINGS.iter().find(|s| s.key == "sync.backend").unwrap().label).to_owned();
+    crate::i18n::set_language("en");
+    assert_ne!(location, vault);
+}
