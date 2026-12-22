@@ -226,9 +226,11 @@ fn synchronized_placement_follows_cursor_and_screen() {
     for shared in [false, true] {
         for size in [1, 7, 8192] {
             let t = crate::FairMutex::new(terminal());
+            let start = std::time::Instant::now();
             let feed = |data: &[u8]| {
                 for part in data.chunks(size) {
-                    if shared { Terminal::feed_shared(&t, part, |_,_| {}); } else { t.lock().feed(part); }
+                    if shared { Terminal::feed_shared_timed(&t, part, |_,_| {}, |job| Some(job.decode(&AtomicBool::new(false))), || start); }
+                    else { t.lock().feed_timed(part, false, || start); }
                 }
             };
             feed(b"\x1b[?2026h\x1b[?1049h\x1b[3;5H\x1b_Ga=T,f=24,s=1,v=1,i=8,C=1;AQID\x1b\\");

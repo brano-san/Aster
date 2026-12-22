@@ -653,7 +653,11 @@ impl Terminal {
         })
     }
 
-    fn feed_shared_with(shared: &crate::FairMutex<Self>, mut bytes: &[u8], mut diagnostic: impl FnMut(&[u8],Vec<u8>), mut decode: impl FnMut(ImageJob) -> Option<Decoded>) -> bool {
+    fn feed_shared_with(shared: &crate::FairMutex<Self>, bytes: &[u8], diagnostic: impl FnMut(&[u8],Vec<u8>), decode: impl FnMut(ImageJob) -> Option<Decoded>) -> bool {
+        Self::feed_shared_timed(shared,bytes,diagnostic,decode,std::time::Instant::now)
+    }
+
+    fn feed_shared_timed(shared: &crate::FairMutex<Self>, mut bytes: &[u8], mut diagnostic: impl FnMut(&[u8],Vec<u8>), mut decode: impl FnMut(ImageJob) -> Option<Decoded>, clock: impl Fn() -> std::time::Instant) -> bool {
         let mut arm = false;
         use std::borrow::Cow;
         let input = bytes;
@@ -672,7 +676,7 @@ impl Terminal {
                 let continued = terminal.envelope.active() || terminal.envelope.escape_pending() || terminal.sniffer.in_osc();
                 let end = terminal.graphics_stream.next_image_boundary(&bytes[..len],continued);
                 terminal.image_decode = DecodeMode::Defer;
-                let clean = terminal.feed_session_output(&bytes[..end]);
+                let clean = terminal.feed_timed(&bytes[..end], false, &clock);
                 arm = !terminal.sync_watched && terminal.sync_deadline().is_some();
                 tail = terminal.protected_output.as_ref().map_or_else(Vec::new, |p| p.pending());
                 match (&mut cleaned,clean) {
