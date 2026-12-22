@@ -17,77 +17,6 @@ const PANE_BOUND: [Owner; 5] = [Owner::PasteEditor, Owner::Forward, Owner::Quick
 
 const REPLACED: [(Owner, Owner); 3] = [(Owner::Menu, Owner::Overlay), (Owner::Forward, Owner::Overlay), (Owner::Overlay, Owner::Quick)];
 
-const DISAGREEMENTS: [&str; 68] = [
-    "Menu over Vault: text",
-    "Menu over Vault: Escape",
-    "Menu over Close: Down",
-    "Menu over Close: Tab",
-    "Menu over Close: Escape",
-    "Menu over PasteEditor: text",
-    "Menu over PasteEditor: Tab",
-    "Menu over PasteEditor: Escape",
-    "Menu over Paste: Down",
-    "Menu over Paste: Tab",
-    "Menu over Paste: Escape",
-    "Menu over Overview: Escape",
-    "Menu over Forward: text",
-    "Menu over Forward: paste",
-    "Menu over Forward: Tab",
-    "Menu over Forward: Escape",
-    "Menu over Quick: Escape",
-    "Menu over Settings: text",
-    "Menu over Settings: paste",
-    "Menu over Settings: Down",
-    "Menu over Settings: Tab",
-    "Menu over Settings: Escape",
-    "Menu over Settings: click",
-    "Menu over Rewind: Escape",
-    "Vault over Forward: paste",
-    "Vault over Overlay: paste",
-    "Vault over Settings: paste",
-    "Close over PasteEditor: text",
-    "Close over PasteEditor: Tab",
-    "Close over PasteEditor: Escape",
-    "Close over Forward: text",
-    "Close over Forward: paste",
-    "Close over Forward: Tab",
-    "Close over Forward: Escape",
-    "Close over Overlay: text",
-    "Close over Overlay: paste",
-    "Close over Overlay: Down",
-    "Close over Overlay: Escape",
-    "Close over Quick: Escape",
-    "Close over Settings: paste",
-    "PasteEditor over Overview: text",
-    "PasteEditor over Overview: Escape",
-    "PasteEditor over Forward: paste",
-    "PasteEditor over Overlay: paste",
-    "PasteEditor over Rewind: text",
-    "PasteEditor over Rewind: Escape",
-    "Paste over Overview: Escape",
-    "Paste over Forward: text",
-    "Paste over Forward: paste",
-    "Paste over Forward: Tab",
-    "Paste over Forward: Escape",
-    "Paste over Overlay: text",
-    "Paste over Overlay: paste",
-    "Paste over Overlay: Down",
-    "Paste over Overlay: Escape",
-    "Paste over Quick: Escape",
-    "Paste over Settings: paste",
-    "Paste over Rewind: Escape",
-    "Overview over Forward: paste",
-    "Overview over Overlay: paste",
-    "Overview over Settings: paste",
-    "Overview over Rewind: Escape",
-    "Forward over Rewind: text",
-    "Forward over Rewind: Escape",
-    "Overlay over Rewind: text",
-    "Overlay over Rewind: Escape",
-    "Quick over Rewind: Escape",
-    "Transfers over Rewind: Escape",
-];
-
 fn reachable(top: Owner, beneath: Owner) -> bool {
     !REPLACED.contains(&(top, beneath)) && (beneath != Owner::Settings || !PANE_BOUND.contains(&top)) && (top != Owner::Settings || !PANE_BOUND.contains(&beneath))
 }
@@ -109,7 +38,7 @@ fn app() -> (App, Gfx<Mono>) {
 fn open(a: &mut App, layer: Owner) {
     let pane = a.focused_pane().unwrap();
     match layer {
-        Owner::Menu => a.open_tab_menu(0, 40.0, 40.0),
+        Owner::Menu => a.open_tab_menu(a.active, 40.0, 40.0),
         Owner::Vault => a.prompt_vault_access(None),
         Owner::Close => a.close_confirm = Some(CloseConfirm { target: CloseTarget::Window, programs: vec!["job".into()], ssh: false, button: 0, opened_at: a.clock() }),
         Owner::PasteEditor => a.edit_paste("draft".into(), vec![pane], false),
@@ -229,5 +158,39 @@ fn drawing_pointer_keys_and_text_agree_on_the_top_layer() {
             if reachable(top, beneath) { found.extend(disagreements(top, beneath)); }
         }
     }
-    assert_eq!(found, DISAGREEMENTS);
+    assert_eq!(found, Vec::<String>::new());
+}
+
+#[test]
+fn keys_for_a_menu_never_reach_the_clipboard_question_beneath() {
+    for key in [Key::Left, Key::Right, Key::Tab, Key::Enter, Key::Space, Key::Escape, Key::Char('A')] {
+        let (mut a, mut g) = app();
+        let pane = a.focused_pane().unwrap();
+        let generation = a.panes[&pane].generation;
+        a.terminal(pane).unwrap().lock().feed(b"\x1b]52;c;?\x1b\\");
+        a.woken();
+        let button = a.paste_confirm.as_ref().unwrap().button;
+        a.open_tab_menu(0, 40.0, 40.0);
+        a.frame(&mut g, false);
+        a.take_effects();
+        press(&mut a, key, Mods::NONE);
+        assert!(a.paste_confirm.as_ref().is_some_and(|c| c.reason == crate::paste::PasteReason::ClipboardRead && c.button == button), "{key:?}");
+        assert!(!a.take_effects().iter().any(|e| matches!(e, crate::app::Effect::RequestTargetedPaste(_) | crate::app::Effect::RequestPrimaryPaste(_) | crate::app::Effect::Write { .. })), "{key:?}");
+        a.menu = None;
+        a.program_clipboard_read(pane, generation, b'c', false);
+        assert!(a.paste_confirm.is_some());
+    }
+}
+
+#[test]
+fn global_shortcuts_stop_at_dialogs_but_work_over_transfers_and_settings() {
+    let chord = crate::keymap::Chord { key: Key::ModifiersOnly, mods: Mods { ctrl: true, shift: true, ..Mods::NONE } };
+    for layer in TOP_DOWN {
+        let (mut a, _) = app();
+        a.keymap = crate::keymap::Keymap::new(&[("new-tab".to_owned(), vec!["Ctrl-Shift".to_owned()])].into());
+        open(&mut a, layer);
+        let tabs = a.tabs.len();
+        a.non_keyboard_shortcut(chord);
+        assert_eq!(a.tabs.len() > tabs, layer == Owner::Transfers, "{layer:?}");
+    }
 }

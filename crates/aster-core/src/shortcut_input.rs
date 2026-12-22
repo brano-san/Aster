@@ -43,8 +43,8 @@ impl App {
         true
     }
 
-    pub(super) fn non_keyboard_shortcut(&mut self, chord: Chord) -> bool {
-        if self.overlay.is_some() || self.menu.is_some() || self.paste_confirm.is_some() || self.close_confirm.is_some() || self.rename.is_some() || self.files.is_some()
+    pub(crate) fn non_keyboard_shortcut(&mut self, chord: Chord) -> bool {
+        if self.top_layer().blocks_shortcuts() || self.rename.is_some() || self.files.is_some()
             || self.settings.as_ref().is_some_and(|page| page.editing() || page.editor.is_some() || page.group_editor.is_some())
             || !self.keymap.accepts(chord)
         {

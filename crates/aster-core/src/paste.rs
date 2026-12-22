@@ -197,8 +197,8 @@ pub fn geometry(content: Rect, s: f32, line_h: f32, confirm: &PasteConfirm) -> P
 
 impl App {
     pub fn image_paste_target(&self) -> Option<(crate::panes::PaneId, u64)> {
-        if !self.config.clipboard.paste_images || !self.terminal_has_focus() || self.rewind.is_some() || self.search.is_some()
-            || self.vault_prompt.is_some() || self.ssh_auth_active() || self.ssh_forward_form.is_some() || self.offered_pane().is_some() { return None; }
+        if !self.config.clipboard.paste_images || !self.terminal_has_focus() || self.search.is_some()
+            || self.ssh_auth_active() || self.offered_pane().is_some() { return None; }
         let pane = self.focused_pane()?;
         let p = self.panes.get(&pane)?;
         (!p.read_only && !p.profile.viewer && p.exited.is_none() && !p.disconnected && !p.files_only

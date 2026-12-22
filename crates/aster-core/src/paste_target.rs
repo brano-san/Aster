@@ -76,8 +76,7 @@ impl App {
     }
 
     fn paste_focus(&self) -> Option<Focus> {
-        if !self.focused || self.quick_selection.is_some() || self.rewind.is_some() || self.overview.is_some()
-            || self.menu.is_some() || self.close_confirm.is_some() || self.paste_confirm.is_some() { return None; }
+        if !self.focused || !self.pointer_owner().has_text() { return None; }
         let pane = self.focused_pane().and_then(|id| self.panes.get(&id).map(|p| (id, p.generation)));
         let destination = if let Some(dialog) = &self.vault_prompt {
             Destination::Vault(self.vault_input_id, dialog.focus)

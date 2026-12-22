@@ -3,6 +3,7 @@ use crate::files::Prompt;
 use crate::input::{Key, Mods, MouseButton, PasteTarget};
 use crate::overlay::OverlayKind;
 use crate::panes::PaneId;
+use crate::pointer::Owner;
 use aster_gfx::render::Rect;
 use std::cell::RefCell;
 use std::ops::Range;
@@ -105,7 +106,7 @@ impl App {
         if text.is_empty() { return; }
         match destination {
             Some(Destination::Terminal(pane, targets)) if !targets.is_empty() && targets == self.recipients(&self.paste_targets()) && self.focused_pane() == Some(pane) && self.terminal_has_focus()
-                && self.vault_prompt.is_none() && !self.ssh_auth_active() && self.offered_pane().is_none() => {
+                && !self.ssh_auth_active() && self.offered_pane().is_none() => {
                 let text = self.normalize_paste(text);
                 self.paste_terminal(text);
             }
@@ -117,14 +118,15 @@ impl App {
     }
 
     pub(crate) fn active_field(&self) -> Option<(Field, &str)> {
-        if self.vault_prompt.is_some() || self.close_confirm.is_some() || self.paste_confirm.is_some() || self.menu.is_some()
-            || self.overview.is_some() || self.rewind.is_some() || self.ssh_forward_form.is_some() || self.paste_editor.is_some() { return None; }
-        if let Some(o) = &self.overlay {
-            return o.accepts_input().then_some((Field::Palette(o.kind), &o.query));
+        let owner = self.pointer_owner();
+        let dialog = matches!(owner, Owner::Settings | Owner::ProfileChoice | Owner::Choice);
+        if owner == Owner::Overlay {
+            return self.overlay.as_ref().filter(|o| o.accepts_input()).map(|o| (Field::Palette(o.kind), o.query.as_str()));
         }
-        if let Some(e) = &self.rename { return Some((Field::Tab(e.tab), &e.text)); }
-        if let Some(e) = &self.pane_rename { return Some((Field::Pane(e.pane), &e.text)); }
-        if let Some(p) = &self.files {
+        if owner.covers_panes() && !dialog { return None; }
+        if let Some(e) = self.rename.as_ref().filter(|_| !dialog) { return Some((Field::Tab(e.tab), &e.text)); }
+        if let Some(e) = self.pane_rename.as_ref().filter(|_| !dialog) { return Some((Field::Pane(e.pane), &e.text)); }
+        if let Some(p) = self.files.as_ref().filter(|_| !dialog) {
             return match &p.prompt {
                 Some(Prompt::GoTo(t) | Prompt::Upload(t) | Prompt::NewFolder(t) | Prompt::Chmod { text: t, .. } | Prompt::Rename { text: t, .. }) => Some((Field::FilePrompt(p.pane), t)),
                 None if p.crumb.is_none() => Some((Field::FileFilter(p.pane), &p.query)),
@@ -143,7 +145,7 @@ impl App {
             if p.extensions_page() && (p.extensions.editing || !p.extensions.available) { return Some((Field::Extension, &p.extensions.input)); }
             return (!self.config_editor_focused()).then_some((Field::SettingsQuery(p.page), &p.query));
         }
-        self.search.as_ref().map(|b| (Field::Search(b.pane), b.query.as_str()))
+        self.search.as_ref().filter(|_| !self.ssh_auth_active()).map(|b| (Field::Search(b.pane), b.query.as_str()))
     }
 
     fn selection_valid(&self, field: Field) -> bool {

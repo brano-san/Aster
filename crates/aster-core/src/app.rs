@@ -4,6 +4,7 @@ use crate::keymap::{Action, Chord, Keymap, Outcome};
 use crate::keys::{encode_alt_char, encode_key, encode_mouse, paste_bytes_with_controls, MouseAction};
 use crate::overlay::{Overlay, OverlayKind, Pick};
 use crate::panes::{neighbor, Axis, Layout, Node, PaneId, Side};
+use crate::pointer::Owner;
 use crate::profile::{ExitDecision, OnExit, Profile};
 use crate::settings::Scrollbar;
 use crate::theme::Theme;
@@ -1941,10 +1942,7 @@ impl App {
     }
 
     pub fn paste(&mut self, text: String) {
-        if text.is_empty() || self.quick_selection.is_some() {
-            return;
-        }
-        if self.ssh_forward_form_text(&text) || self.config_editor_text(&text) { return; }
+        if text.is_empty() || self.layer_paste(self.pointer_owner(), &text) || self.config_editor_text(&text) { return; }
         let text = self.normalize_paste(text);
         if self.primary.editing() && self.replace_field_selection(&text.replace(['\r', '\n'], " ")) { return; }
         if let Some(o) = self.overlay.as_mut() {
@@ -1958,9 +1956,6 @@ impl App {
         }
         if self.pane_rename.is_some() {
             return self.pane_rename_text(&text.replace(['\r', '\n'], " "));
-        }
-        if self.global_transfers_open() {
-            return;
         }
         if self.files.is_some() {
             return self.files_text(&text.replace(['\r', '\n'], " "));
@@ -2808,7 +2803,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn overlay_key(&mut self, key: Key, mods: Mods) {
+    pub(crate) fn overlay_key(&mut self, key: Key, mods: Mods) {
         if self.scroll_overlay_key(key) {
             return self.preview_scheme();
         }
@@ -2922,7 +2917,7 @@ impl App {
     }
 
     pub(crate) fn pane_has_keys(&self) -> bool {
-        self.overview.is_none() && self.overlay.is_none() && self.quick_selection.is_none() && self.settings.is_none() && self.menu.is_none() && self.rename.is_none() && self.pane_rename.is_none() && self.paste_editor.is_none() && self.paste_confirm.is_none() && self.close_confirm.is_none() && self.files.is_none() && !self.global_transfers_open() && !self.sidebar_focused() && !self.rearranging()
+        !self.pointer_owner().covers_panes() && self.settings.is_none() && self.rename.is_none() && self.pane_rename.is_none() && self.files.is_none() && !self.sidebar_focused() && !self.rearranging()
     }
 
     pub(crate) fn cursor_blink_enabled(&self) -> bool {
@@ -3265,30 +3260,18 @@ impl App {
             self.primary.cancel_request();
         }
         if matches!(event, Event::Focus(false)) { self.primary.reset_field(); self.undo_pressed = false; }
+        if matches!(event, Event::MouseDown { .. }) && self.mru.selection().is_some() {
+            self.mru.cancel();
+            self.dirty = true;
+        }
         if self.route_pointer(&event) {
             if matches!(event, Event::MouseDown { .. } | Event::Wheel { .. } | Event::PreciseWheel { .. }) { self.modifier_gesture.cancel(); }
             return;
         }
-        if self.rewind.is_some() && self.close_confirm.is_none() && self.vault_prompt.is_none() && self.rewind_event(&event) { return; }
         if let Event::Key { key, mods, pressed } = &event {
             self.protocol_chars = 0;
             if !pressed { self.protocol_release(*key, *mods); }
             else if !self.key_details.repeat { self.reported_keys.remove(&(*key, self.key_details.functional)); }
-        }
-        if self.vault_prompt.is_some() && self.vault_prompt_event(&event) {
-            if matches!(event, Event::Key { key: Key::Escape | Key::Enter, pressed: true, .. }) {
-                self.swallow_control = true;
-            }
-            return;
-        }
-        if self.overview.is_some() && self.close_confirm.is_none() && self.vault_prompt.is_none() && self.overview_event(&event) { return; }
-        if self.paste_editor_event(&event) { return; }
-        if self.ssh_forward_form_event(&event) {
-            if self.ssh_forward_form.is_none() {
-                self.swallow_control = matches!(event, Event::Key { key: Key::Enter | Key::Escape, pressed: true, .. });
-                self.swallow_char = matches!(event, Event::Key { key: Key::Space, pressed: true, .. });
-            }
-            return;
         }
         match event {
             Event::Accessibility(action) => self.perform_accessibility(action),
@@ -3331,7 +3314,7 @@ impl App {
             Event::DebugFixturePasted(text) => self.load_debug_output(crate::debug_output::Source::Fixture(text)),
             Event::ConfigEditorPasted { request, text } => self.paste_config_editor(request, &text),
             Event::Preedit(p) => {
-                self.preedit = if self.settings.as_ref().is_some_and(|page| page.editing_passphrase()) { Preedit::default() } else { p };
+                self.preedit = if !self.top_layer().has_text() || self.vault_prompt.is_some() || self.paste_editor.is_some() || self.settings.as_ref().is_some_and(|page| page.editing_passphrase()) { Preedit::default() } else { p };
                 self.dirty = true;
             }
             Event::Focus(f) => {
@@ -3339,6 +3322,7 @@ impl App {
                     self.reported_keys.clear();
                     self.cancel_quick_selection();
                     self.mru.cancel();
+                    if let Some(editor) = &mut self.paste_editor { editor.dragging = false; }
                     if matches!(self.drag, Drag::Select { .. } | Drag::Pointer(_, _)) { self.drag = Drag::None; }
                     self.dirty = true;
                 }
@@ -3362,10 +3346,6 @@ impl App {
             Event::Animations(on) => self.set_system_animations(on),
             Event::MouseMove { x, y } => self.on_move(x, y),
             Event::MouseDown { x, y, button, clicks } => {
-                if self.mru.selection().is_some() {
-                    self.mru.cancel();
-                    self.dirty = true;
-                }
                 self.modifier_gesture.cancel();
                 self.on_down(x, y, button, clicks);
             }
@@ -3452,20 +3432,12 @@ impl App {
             self.protocol_chars = self.key_details.text.chars().count().max(1);
             return;
         }
-        if self.quick_selection.is_some() {
-            self.swallow_char = false;
-            self.swallow_chord = None;
-            self.swallow_control = true;
-            if key == Key::Escape {
-                self.cancel_quick_selection();
-            }
-            return;
-        }
         if self.copy_mode_key(key, mods) {
             return;
         }
         let ssh_auth = self.ssh_auth_active();
-        let modal = self.overlay.is_some() || self.paste_confirm.is_some() || self.close_confirm.is_some() || self.menu.is_some() || self.rename.is_some() || self.pane_rename.is_some() || self.settings.is_some() || self.files.is_some() || self.global_transfers_open() || self.sidebar_focused() || self.rearranging() || ssh_auth;
+        let owner = self.top_layer();
+        let modal = owner.covers_panes() || self.rename.is_some() || self.pane_rename.is_some() || self.settings.is_some() || self.files.is_some() || self.sidebar_focused() || self.rearranging() || ssh_auth;
         self.swallow_char = false;
         self.swallow_chord = None;
         self.swallow_control = (modal || self.tabs.is_empty()) && matches!(key, Key::Enter | Key::Escape | Key::Tab | Key::Backspace);
@@ -3478,7 +3450,7 @@ impl App {
             self.swallow_chord = Some(key);
             return;
         }
-        if self.mru.selection().is_some() {
+        if owner == Owner::Switcher {
             if key == Key::Escape {
                 self.mru.cancel();
                 self.swallow_char = true;
@@ -3491,6 +3463,7 @@ impl App {
             }
             return;
         }
+        if self.layer_key(owner, key, mods) { return; }
         if !modal && key == Key::Escape && self.focused_pane().and_then(|id| self.panes.get_mut(&id)).and_then(|p| p.paste_progress.pop_front()).is_some() {
             self.swallow_control = true;
             self.dirty = true;
@@ -3502,31 +3475,11 @@ impl App {
             return;
         }
         if self.primary_field_key(key, mods) { return; }
-        if self.overlay.is_some() {
-            self.overlay_key(key, mods);
-            return;
-        }
-        if self.close_confirm.is_some() {
-            return self.close_key(key);
-        }
-        if self.paste_confirm.is_some() {
-            return self.paste_key(key);
-        }
-        if self.menu.is_some() {
-            return self.menu_key(key);
-        }
         if self.rename.is_some() {
             return self.rename_key(key, mods);
         }
         if self.pane_rename.is_some() {
             return self.pane_rename_key(key, mods);
-        }
-        if self.global_transfers_open() {
-            return match self.keymap.press(Chord { key, mods }) {
-                Outcome::Action(Action::SftpTransfers) => self.toggle_global_transfers(),
-                Outcome::Action(action @ (Action::Tab(_) | Action::NextTab | Action::PreviousTab | Action::NextMruTab | Action::PreviousMruTab | Action::ToggleLastTab | Action::NewTab)) => self.run(action),
-                _ => self.global_transfers_key(key),
-            };
         }
         if self.files.is_some() {
             match self.keymap.press(Chord { key, mods }) {
@@ -3542,29 +3495,7 @@ impl App {
                 return self.offer_key(pane, key, mods);
             }
         }
-        if let Some(page) = self.settings.as_ref() {
-            if page.capture.is_some() {
-                self.swallow_char = true;
-                return self.settings_key(key, mods);
-            }
-            if page.editing_passphrase() || page.editor.is_some() || page.group_editor.is_some() || page.scheme_editor.is_some() || page.deleting_scheme.is_some() {
-                return self.settings_key(key, mods);
-            }
-            let editing = page.editing() || page.extensions.editing || self.config_editor_focused();
-            if !editing && page.current_shortcut().is_some() && crate::settings::shortcut_edit_key(key, mods) {
-                self.reset_shortcut();
-                return self.settings_key(key, mods);
-            }
-            match self.keymap.press(Chord { key, mods }) {
-                Outcome::Action(Action::Settings) => return self.close_settings(),
-                Outcome::Action(a) if !editing && a.works_beside_settings() => {
-                    self.swallow_chord = Some(key);
-                    return self.run_shortcut(a, mods);
-                }
-                _ => {}
-            }
-            return self.settings_key(key, mods);
-        }
+        if self.settings.is_some() { return self.settings_page_key(key, mods); }
         if !modal && mods.ctrl && mods.alt && !mods.shift && !mods.meta && matches!(key, Key::Up | Key::Down)
             && self.stack_arrow(key, mods) { return; }
         if self.protocol_focus() && self.hook_preview_key(key, mods) { return; }
@@ -3628,6 +3559,31 @@ impl App {
         }
     }
 
+    pub(crate) fn settings_page_key(&mut self, key: Key, mods: Mods) {
+        let Some(page) = self.settings.as_ref() else { return };
+        if page.capture.is_some() {
+            self.swallow_char = true;
+            return self.settings_key(key, mods);
+        }
+        if page.editing_passphrase() || page.editor.is_some() || page.group_editor.is_some() || page.scheme_editor.is_some() || page.deleting_scheme.is_some() {
+            return self.settings_key(key, mods);
+        }
+        let editing = page.editing() || page.extensions.editing || self.config_editor_focused();
+        if !editing && page.current_shortcut().is_some() && crate::settings::shortcut_edit_key(key, mods) {
+            self.reset_shortcut();
+            return self.settings_key(key, mods);
+        }
+        match self.keymap.press(Chord { key, mods }) {
+            Outcome::Action(Action::Settings) => return self.close_settings(),
+            Outcome::Action(a) if !editing && a.works_beside_settings() => {
+                self.swallow_chord = Some(key);
+                return self.run_shortcut(a, mods);
+            }
+            _ => {}
+        }
+        self.settings_key(key, mods);
+    }
+
     pub(crate) fn run_shortcut(&mut self, action: Action, mods: Mods) {
         if mods.ctrl && matches!(action, Action::NextMruTab | Action::PreviousMruTab) {
             self.switch_mru(action, true);
@@ -3637,7 +3593,7 @@ impl App {
     }
 
     fn protocol_focus(&self) -> bool {
-        self.terminal_has_focus() && self.search.is_none() && self.copy_mode.is_none_or(|mode| Some(mode.pane) != self.focused_pane()) && self.vault_prompt.is_none()
+        self.terminal_has_focus() && self.search.is_none() && self.copy_mode.is_none_or(|mode| Some(mode.pane) != self.focused_pane())
             && self.offered_pane().is_none() && !self.ssh_auth_active() && self.mru.selection().is_none()
     }
 
@@ -3672,7 +3628,8 @@ impl App {
             self.protocol_chars -= 1;
             return;
         }
-        if self.mru.selection().is_some() {
+        let owner = self.top_layer();
+        if owner == Owner::Switcher {
             return;
         }
         if std::mem::take(&mut self.swallow_char) {
@@ -3686,36 +3643,16 @@ impl App {
         if std::mem::take(&mut self.swallow_control) && c.is_control() {
             return;
         }
-        if self.quick_selection.is_some() {
-            if !alt && c.is_ascii_alphabetic() {
-                self.quick_selection_char(c);
-            }
-            return;
-        }
+        if self.layer_char(owner, c, alt) { return; }
         if !alt && self.copy_mode_char(c) {
             return;
         }
         if self.primary.editing() && !c.is_control() && self.replace_field_selection(&c.to_string()) { return; }
-        if let Some(o) = self.overlay.as_mut() {
-            if !c.is_control() {
-                o.insert(&c.to_string());
-                self.dirty = true;
-            }
-            self.session_search_edited();
-            self.preview_scheme();
-            return;
-        }
-        if self.menu.is_some() || self.paste_confirm.is_some() || self.close_confirm.is_some() {
-            return;
-        }
         if self.rename.is_some() {
             return self.rename_text(&c.to_string());
         }
         if self.pane_rename.is_some() {
             return self.pane_rename_text(&c.to_string());
-        }
-        if self.global_transfers_open() {
-            return;
         }
         if self.files.is_some() {
             return self.files_text(&c.to_string());

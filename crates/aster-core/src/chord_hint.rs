@@ -94,7 +94,7 @@ impl App {
 
     pub(crate) fn sync_chord_hint(&mut self) {
         if !matches!(self.chord_hint, ChordHint::Hidden)
-            && (!self.terminal_has_focus() || self.vault_prompt.is_some() || self.ssh_forward_form.is_some() || self.ssh_auth_active() || self.mru.selection().is_some())
+            && (!self.terminal_has_focus() || self.ssh_auth_active() || self.mru.selection().is_some())
         {
             self.reset_shortcut();
         }

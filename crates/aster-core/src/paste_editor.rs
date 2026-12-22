@@ -265,7 +265,6 @@ impl App {
             }
             Event::Wheel { dy, .. } => e.editor.scroll((-3.0 * dy).round() as isize, geo.view.rows()),
             Event::PreciseWheel { dy, pixels_per_notch, .. } if pixels_per_notch > 0.0 => e.editor.scroll((-3.0 * dy / pixels_per_notch).round() as isize, geo.view.rows()),
-            Event::Focus(false) => { e.dragging = false; return false; }
             Event::Key { .. } | Event::Char(_) | Event::AltChar(_) | Event::MouseDown { .. } | Event::Pasted(_) | Event::Preedit(_) | Event::FilesDropped { .. } | Event::DroppedFiles(_) => {}
             _ => return false,
         }

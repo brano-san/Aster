@@ -1,5 +1,6 @@
 use crate::app::{App, Drag};
-use crate::input::{CursorIcon, Event, HitArea, MouseButton};
+use crate::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton};
+use crate::keymap::{Action, Chord, Outcome};
 use crate::overlay::OverlayKind;
 use crate::view;
 
@@ -7,6 +8,7 @@ use crate::view;
 pub(crate) enum Owner {
     #[default]
     Base,
+    Switcher,
     Menu,
     Vault,
     Close,
@@ -24,8 +26,31 @@ pub(crate) enum Owner {
     Authentication,
 }
 
+impl Owner {
+    pub(crate) fn covers_panes(self) -> bool {
+        !matches!(self, Self::Base | Self::Authentication)
+    }
+
+    pub(crate) fn blocks_shortcuts(self) -> bool {
+        self.covers_panes() && !matches!(self, Self::Transfers | Self::Settings | Self::ProfileChoice | Self::Choice)
+    }
+
+    pub(crate) fn has_text(self) -> bool {
+        !self.covers_panes() || matches!(self, Self::Vault | Self::PasteEditor | Self::Forward | Self::Overlay | Self::Settings | Self::ProfileChoice | Self::Choice)
+    }
+}
+
 impl App {
+    pub(crate) fn top_layer(&self) -> Owner {
+        if self.mru.selection().is_some() && !self.startup_locked() { Owner::Switcher } else { self.pointer_owner() }
+    }
+
+    fn startup_locked(&self) -> bool {
+        self.vault_prompt.as_ref().is_some_and(|dialog| dialog.kind == crate::vault_settings::DialogKind::Startup)
+    }
+
     pub(crate) fn pointer_owner(&self) -> Owner {
+        if self.startup_locked() { return Owner::Vault; }
         if self.menu.is_some() { return Owner::Menu; }
         if self.vault_prompt.is_some() { return Owner::Vault; }
         if self.close_confirm.is_some() { return Owner::Close; }
@@ -145,6 +170,75 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        true
+    }
+
+    pub(crate) fn layer_key(&mut self, owner: Owner, key: Key, mods: Mods) -> bool {
+        let event = Event::Key { key, mods, pressed: true };
+        match owner {
+            Owner::Base | Owner::Authentication | Owner::Switcher => return false,
+            Owner::Menu | Owner::Close | Owner::Paste => {
+                self.swallow_char = key == Key::Space;
+                match owner {
+                    Owner::Menu => self.menu_key(key),
+                    Owner::Close => self.close_key(key),
+                    _ => self.paste_key(key),
+                }
+            }
+            Owner::Vault => { self.vault_prompt_event(&event); }
+            Owner::PasteEditor => { self.paste_editor_event(&event); }
+            Owner::Overview => { self.overview_event(&event); }
+            Owner::Rewind => { self.rewind_event(&event); }
+            Owner::Forward => {
+                self.ssh_forward_form_event(&event);
+                self.swallow_char = key == Key::Space && self.ssh_forward_form.is_none();
+            }
+            Owner::Quick => {
+                self.swallow_control = true;
+                if key == Key::Escape { self.cancel_quick_selection(); }
+            }
+            Owner::Overlay => if !self.primary_field_key(key, mods) { self.overlay_key(key, mods); },
+            Owner::Transfers => match self.keymap.press(Chord { key, mods }) {
+                Outcome::Action(Action::SftpTransfers) => self.toggle_global_transfers(),
+                Outcome::Action(action @ (Action::Tab(_) | Action::NextTab | Action::PreviousTab | Action::NextMruTab | Action::PreviousMruTab | Action::ToggleLastTab | Action::NewTab)) => self.run(action),
+                _ => self.global_transfers_key(key),
+            },
+            Owner::Settings | Owner::ProfileChoice | Owner::Choice => if !self.primary_field_key(key, mods) { self.settings_page_key(key, mods); },
+        }
+        true
+    }
+
+    pub(crate) fn layer_char(&mut self, owner: Owner, c: char, alt: bool) -> bool {
+        let editing = matches!(owner, Owner::Overlay | Owner::Settings | Owner::ProfileChoice | Owner::Choice);
+        if editing && self.primary.editing() && !c.is_control() && self.replace_field_selection(&c.to_string()) { return true; }
+        match owner {
+            Owner::Base | Owner::Authentication => return false,
+            Owner::Switcher | Owner::Menu | Owner::Close | Owner::Paste | Owner::Overview | Owner::Rewind | Owner::Transfers => {}
+            Owner::Vault => { self.vault_prompt_event(&Event::Char(c)); }
+            Owner::PasteEditor => { self.paste_editor_event(&Event::Char(c)); }
+            Owner::Forward => { self.ssh_forward_form_event(&Event::Char(c)); }
+            Owner::Quick => if !alt && c.is_ascii_alphabetic() { self.quick_selection_char(c); },
+            Owner::Overlay => {
+                if let Some(overlay) = self.overlay.as_mut().filter(|_| !c.is_control()) {
+                    overlay.insert(&c.to_string());
+                    self.dirty = true;
+                }
+                self.session_search_edited();
+                self.preview_scheme();
+            }
+            Owner::Settings | Owner::ProfileChoice | Owner::Choice => self.settings_text(&c.to_string()),
+        }
+        true
+    }
+
+    pub(crate) fn layer_paste(&mut self, owner: Owner, text: &str) -> bool {
+        match owner {
+            Owner::PasteEditor => { self.paste_editor_event(&Event::Pasted(text.to_owned())); }
+            Owner::Forward => { self.ssh_forward_form_text(text); }
+            Owner::Menu | Owner::Close | Owner::Paste => self.toast(crate::i18n::t("Close the open dialog and paste again").to_owned(), crate::app::TOAST),
+            Owner::Vault | Owner::Overview | Owner::Quick | Owner::Transfers | Owner::Rewind => {}
+            _ => return false,
         }
         true
     }
