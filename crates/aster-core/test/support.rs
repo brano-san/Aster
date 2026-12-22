@@ -58,3 +58,7 @@ pub(crate) fn typed(a: &mut App, text: &str) {
         a.on_event(Event::Char(c));
     }
 }
+
+pub(crate) fn settle(a: &mut App) {
+    a.release_prompt();
+}

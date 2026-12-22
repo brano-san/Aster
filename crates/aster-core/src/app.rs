@@ -412,7 +412,7 @@ pub struct App {
     pub(crate) image_deadline: Option<Instant>,
     pub(crate) layers: crate::layers::Layers,
     pub(crate) busy: crate::busy::Busy,
-    last_frame: Option<Instant>,
+    pub(crate) last_frame: Option<Instant>,
     pub(crate) resizing: bool,
     pub(crate) events: Arc<std::sync::Mutex<Queue>>,
     pub(crate) wake: Wake,
@@ -495,7 +495,7 @@ pub struct App {
     pub(crate) search: Option<crate::search::SearchBar>,
     pub(crate) pane_search: crate::search::PaneSearch,
     pub(crate) key_table: Option<crate::key_tables::ActiveTable>,
-    key_details: crate::keyboard_protocol::KeyDetails,
+    pub(crate) key_details: crate::keyboard_protocol::KeyDetails,
     reported_keys: HashMap<(Key, Option<u32>), PaneId>,
     protocol_chars: usize,
     pub(crate) swallow_char: bool,
@@ -564,6 +564,7 @@ pub struct App {
     pub(crate) chrome: Chrome,
     pub(crate) primary: crate::primary_selection::Primary,
     pub(crate) preedit: Preedit,
+    pub(crate) prompt_gate: crate::prompts::Prompts,
     title: String,
     title_buffer: String,
     cursor_icon: CursorIcon,
@@ -789,6 +790,7 @@ impl App {
             chrome: Chrome::default(),
             primary: Default::default(),
             preedit: Preedit::default(),
+            prompt_gate: Default::default(),
             title: String::new(),
             title_buffer: String::new(),
             cursor_icon: CursorIcon::Default,
@@ -1417,17 +1419,20 @@ impl App {
         if let Some(OverlayKind::SerialSpeed(pane) | OverlayKind::SerialPort(pane)) = self.overlay.as_ref().map(|o| o.kind) {
             if (focus != Some(pane) && !(settings && self.background_launches.contains(&pane))) || self.panes.get(&pane).is_none_or(|p| p.exited.is_some()) {
                 self.overlay = None;
+            } else {
+                return;
             }
-        }
-        if self.overlay.is_some() || self.close_confirm.is_some() {
-            return;
         }
         let pending = focus.into_iter().chain(self.background_launches.iter().copied().filter(|_| settings)).find_map(|id| {
             let launch = self.panes.get(&id)?.pending.as_ref()?;
             if launch.needs_port() { return Some(OverlayKind::SerialPort(id)); }
             launch.baud_placeholder().map(|_| OverlayKind::SerialSpeed(id))
         });
-        if let Some(kind) = pending { self.open_overlay(kind); }
+        let Some(kind) = pending else { return };
+        let direct = self.asked_directly();
+        if !self.claim_prompt() { return; }
+        self.open_overlay(kind);
+        if !direct { self.guard_prompt(); }
     }
 
     pub fn serial_ports_ready(&mut self, pane: PaneId, ports: Vec<(String, String)>) {
@@ -2744,7 +2749,10 @@ impl App {
             OverlayKind::CrashRecovery | OverlayKind::CrashReport => self.choose_crash_action(&value),
             OverlayKind::SessionActions | OverlayKind::KillSession => self.managed_session_action(&value),
             OverlayKind::ProfileIcons => self.set_profile_icon(value),
-            OverlayKind::SerialPort(pane) => self.choose_serial_port(pane, &value),
+            OverlayKind::SerialPort(pane) => {
+                self.choose_serial_port(pane, &value);
+                self.prompt_pending_serial();
+            }
             OverlayKind::SerialSpeed(pane) => {
                 let Ok(baud) = value.parse() else { return };
                 if let Some(launch) = self.panes.get_mut(&pane).and_then(|p| p.pending.as_mut()) {
@@ -2967,6 +2975,7 @@ impl App {
         self.show_transfer_conflict();
         self.offer_crash_recovery();
         self.offer_extension_grant();
+        self.resume_prompts();
         self.update_announcer(now);
         self.expire_workspace_offers(now);
         self.refresh_inspectors(now);
@@ -3102,6 +3111,7 @@ impl App {
     }
 
     pub fn on_event(&mut self, event: Event) {
+        self.note_direct_input(Some(&event));
         match event {
             Event::NativeKey { key, mut mods, pressed, details } => {
                 if pressed && details.altgr && mods.ctrl && mods.alt && details.functional.is_none() && !details.text.is_empty()
@@ -3116,6 +3126,8 @@ impl App {
             event => self.handle(event),
         }
         self.track_tab();
+        self.resume_prompts();
+        self.note_direct_input(None);
         self.sync_pointer_layer();
         self.sync_chord_hint();
         self.check_paste_focus();
@@ -3463,7 +3475,7 @@ impl App {
             }
             return;
         }
-        if self.layer_key(owner, key, mods) { return; }
+        if self.prompt_ignores_key(owner, key) || self.layer_key(owner, key, mods) { return; }
         if !modal && key == Key::Escape && self.focused_pane().and_then(|id| self.panes.get_mut(&id)).and_then(|p| p.paste_progress.pop_front()).is_some() {
             self.swallow_control = true;
             self.dirty = true;
@@ -3643,7 +3655,7 @@ impl App {
         if std::mem::take(&mut self.swallow_control) && c.is_control() {
             return;
         }
-        if self.layer_char(owner, c, alt) { return; }
+        if self.prompt_ignores_text(owner) || self.layer_char(owner, c, alt) { return; }
         if !alt && self.copy_mode_char(c) {
             return;
         }

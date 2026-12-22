@@ -279,10 +279,13 @@ impl Page {
 
 impl App {
     pub(crate) fn offer_extension_grant(&mut self) {
-        if !self.focused || self.overlay.is_some() || self.vault_prompt.is_some() { return; }
+        if !self.focused { return; }
         let id = self.extension_entries().find(|entry| entry.status == Status::NeedsPermission &&
             !self.offered_grants.borrow().contains(&(&entry.manifest).into())).map(|entry| entry.manifest.id.clone());
-        if let Some(id) = id { self.review_extension_grant(&id); }
+        if let Some(id) = id.filter(|_| self.claim_prompt()) {
+            self.review_extension_grant(&id);
+            self.guard_prompt();
+        }
     }
 
     fn review_extension_grant(&mut self, id: &str) {

@@ -1196,6 +1196,7 @@ fn serial_profile_waits_for_a_valid_speed_before_spawning() {
     assert_eq!(picker.kind, OverlayKind::SerialSpeed(pane));
     assert_eq!(picker.selected_value().as_deref(), Some("115200"));
     assert!(spawns(&a.take_effects()).is_empty());
+    crate::support::settle(&mut a);
     a.on_event(Event::Char('1'));
     key(&mut a, Key::Enter, Mods::NONE);
     a.frame(&mut gfx, false);
@@ -1225,6 +1226,7 @@ fn cancelling_serial_speed_closes_only_an_unlaunched_pane() {
     let first = spawns(&a.take_effects());
     assert_eq!(first.len(), 1);
     assert_eq!(Some(first[0].0), original);
+    crate::support::settle(&mut a);
     key(&mut a, Key::Escape, Mods::NONE);
     assert_eq!(a.focused_pane(), original);
     assert_eq!(a.panes.len(), 1);
@@ -1246,6 +1248,7 @@ fn restored_serial_panes_wait_for_their_own_speed_selection() {
     assert!(restored.restore(&original.snapshot()));
     restored.frame(&mut gfx, false);
     assert!(spawns(&restored.take_effects()).is_empty());
+    crate::support::settle(&mut restored);
     key(&mut restored, Key::Enter, Mods::NONE);
     restored.frame(&mut gfx, false);
     let launches = spawns(&restored.take_effects());
@@ -1255,6 +1258,7 @@ fn restored_serial_panes_wait_for_their_own_speed_selection() {
     restored.frame(&mut gfx, false);
     assert!(spawns(&restored.take_effects()).is_empty());
     assert_eq!(restored.overlay.as_ref().map(|o| o.kind), restored.focused_pane().map(OverlayKind::SerialSpeed));
+    crate::support::settle(&mut restored);
     key(&mut restored, Key::Escape, Mods::NONE);
     assert_eq!(restored.focused_pane(), Some(launches[0].0));
 }
@@ -1558,6 +1562,7 @@ fn reconnect_reuses_the_launch_and_preserves_output_in_a_background_pane() {
     let (mut a, mut g) = app();
     a.config.appearance.animations = crate::config::Animations::Off;
     a.open_tab(Profile { on_exit: crate::profile::OnExit::Reconnect, ..serial_profile("device:?,8N1") });
+    crate::support::settle(&mut a);
     key(&mut a, Key::Enter, Mods::NONE);
     a.frame(&mut g, false);
     let (pane, launch) = spawns(&a.take_effects()).pop().unwrap();
@@ -3338,6 +3343,7 @@ fn serial_launch_scans_once_and_chooses_a_port_before_the_speed() {
     assert_eq!(effects.iter().filter(|e| matches!(e, Effect::ListSerialPorts(id) if *id == pane)).count(), 1);
     assert!(spawns(&effects).is_empty());
     a.serial_ports_ready(pane, Vec::new());
+    crate::support::settle(&mut a);
     key(&mut a, Key::Enter, Mods::NONE);
     a.frame(&mut gfx, false);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::ListSerialPorts(_))));

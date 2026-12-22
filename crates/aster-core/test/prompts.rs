@@ -1,0 +1,129 @@
+use crate::app::{App, Effect};
+use crate::close::CloseTarget;
+use crate::input::{Event, Key, Mods, Preedit};
+use crate::keymap::Action;
+use crate::macros::Step;
+use crate::overlay::OverlayKind;
+use crate::support::{press, settle};
+use std::time::Duration;
+
+const SOURCES: [&str; 6] = ["read", "write", "crash", "macro", "probe", "serial"];
+
+fn app() -> App {
+    crate::support::ready(crate::config::Config::parse("[terminal]\nclipboard-write = \"ask\"").unwrap())
+}
+
+fn shown(a: &App) -> bool {
+    a.paste_confirm().is_some() || a.close_confirm().is_some() || a.overlay.as_ref().is_some_and(|o| matches!(o.kind, OverlayKind::CrashRecovery | OverlayKind::MacroConfirm | OverlayKind::SerialSpeed(_)))
+}
+
+fn arrive(a: &mut App, source: &str) {
+    let pane = a.focused_pane().unwrap();
+    match source {
+        "read" => {
+            let generation = a.panes[&pane].generation;
+            a.program_clipboard_read(pane, generation, b'c', false);
+        }
+        "write" => a.program_clipboard_write(pane, "secret".into()),
+        "crash" => a.crash_notice(None, true),
+        "macro" => a.start_macro_steps(vec![Step::Confirm("Continue?".into())]),
+        "probe" => {
+            a.set_pane_pid(pane, 7);
+            a.request_pane_change(pane, CloseTarget::PaneProfile(pane, "local:b".into()));
+            let request = a.take_effects().into_iter().find_map(|e| if let Effect::ProbeCommand { request, .. } = e { Some(request) } else { None }).unwrap();
+            a.command_probe_finished(request, Some(true));
+        }
+        _ => {
+            let mut profile = crate::profile::Profile::new("serial:x", "Serial", "", &[]);
+            profile.serial = Some("COM1:?".into());
+            let tab = a.active;
+            a.open_tab(profile);
+            let opened = a.active;
+            assert_ne!(tab, opened);
+            a.prompt_pending_serial();
+        }
+    }
+}
+
+fn block(a: &mut App, blocker: &str) {
+    let pane = a.focused_pane().unwrap();
+    match blocker {
+        "vault" => a.prompt_vault_access(None),
+        "editor" => a.edit_paste("draft".into(), vec![pane], false),
+        "forward" => a.ssh_forward_form = Some(crate::ssh_forward_form::ForwardForm::new(pane)),
+        "overview" => a.open_overview(),
+        _ => a.on_event(Event::Preedit(Preedit::new("ni".into(), None))),
+    }
+}
+
+#[test]
+fn blocked_prompts_wait_and_open_once_the_layer_above_is_gone() {
+    for source in SOURCES {
+        for blocker in ["vault", "editor", "forward", "overview", "composition"] {
+            let mut a = app();
+            block(&mut a, blocker);
+            arrive(&mut a, source);
+            assert!(!shown(&a), "{source} opened over {blocker}");
+            if blocker == "composition" { a.on_event(Event::Preedit(Preedit::default())); } else { press(&mut a, Key::Escape, Mods::NONE); }
+            assert!(shown(&a), "{source} was lost behind {blocker}");
+        }
+    }
+}
+
+#[test]
+fn a_key_on_its_way_does_not_answer_a_prompt_that_just_opened() {
+    for source in SOURCES {
+        for key in [Key::Enter, Key::Space, Key::Escape] {
+            let mut a = app();
+            arrive(&mut a, source);
+            assert!(shown(&a), "{source}");
+            a.take_effects();
+            press(&mut a, key, Mods::NONE);
+            assert!(shown(&a), "{key:?} answered {source}");
+            assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(_) | Effect::Write { .. } | Effect::RequestTargetedPaste(_))));
+            settle(&mut a);
+            press(&mut a, Key::Escape, Mods::NONE);
+            assert!(!shown(&a), "{source} ignores keys after a pause");
+        }
+    }
+}
+
+#[test]
+fn prompts_listen_after_a_pause_and_ignore_a_held_key() {
+    let mut a = app();
+    arrive(&mut a, "write");
+    a.last_frame = Some(a.clock() + Duration::from_millis(501));
+    a.key_details.repeat = true;
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(shown(&a));
+    a.key_details.repeat = false;
+    a.last_frame = Some(a.clock() + Duration::from_millis(501));
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(!shown(&a));
+}
+
+#[test]
+fn a_prompt_requested_by_the_key_itself_listens_at_once() {
+    let mut a = App::new(crate::config::Config::parse("[[macros]]\nname='ask'\nkeys='Ctrl+Alt+M'\nsteps=[{confirm='Continue?'}]\n").unwrap(), vec![crate::profile::Profile::new("local:a", "Shell", "a.exe", &[])], true, None, std::sync::Arc::new(|| {}));
+    a.set_viewport(1000, 700, 1.0);
+    a.open_default_tab();
+    a.note_direct_input(Some(&Event::Char('m')));
+    a.run(Action::RunMacro(0));
+    a.note_direct_input(None);
+    assert!(shown(&a));
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(!shown(&a));
+}
+
+#[test]
+fn a_replaced_clipboard_text_is_not_allowed_by_the_key_meant_for_the_old_one() {
+    let mut a = app();
+    arrive(&mut a, "write");
+    settle(&mut a);
+    let pane = a.focused_pane().unwrap();
+    a.program_clipboard_write(pane, "other".into());
+    press(&mut a, Key::Enter, Mods::NONE);
+    assert_eq!(a.paste_confirm().unwrap().text, "other");
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(a.paste_confirm().is_none());
+}

@@ -62,6 +62,7 @@ fn changing_a_busy_pane_profile_asks_asynchronously_and_keeps_its_slot() {
         assert!(a.close_confirm().is_none() && a.panes.contains_key(&old));
         a.command_probe_finished(request, Some(true));
         assert!(a.close_confirm().is_some());
+        crate::support::settle(&mut a);
         key(&mut a, if accept { Key::Enter } else { Key::Escape }, Mods::NONE);
     }
     let new = a.focused_pane().unwrap();

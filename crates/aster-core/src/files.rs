@@ -940,7 +940,7 @@ impl App {
     pub(crate) fn show_transfer_conflict(&mut self) {
         use crate::i18n::{t, tf};
         use crate::overlay::{Overlay, OverlayKind, Pick};
-        if self.overlay.is_some() || self.close_confirm.is_some() || self.paste_confirm.is_some() { return; }
+        if !self.transfers.iter().any(|t| t.active() && t.conflict.is_some()) || !self.claim_prompt() { return; }
         while let Some(transfer) = self.transfers.iter().find(|t| t.active() && t.conflict.is_some()) {
             let (id, choice) = (transfer.id, transfer.choice);
             let (path, replaceable) = transfer.conflict.as_ref().unwrap();
@@ -959,6 +959,7 @@ impl App {
                 tf("Download target exists: {path}", &[("path", path)])
             });
             self.overlay = Some(overlay);
+            self.guard_prompt();
             self.dirty = true;
             return;
         }

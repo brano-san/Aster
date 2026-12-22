@@ -104,6 +104,7 @@ pub mod profile;
 mod profile_sidebar;
 mod profile_group;
 mod pointer;
+mod prompts;
 mod group_index;
 mod profiles_page;
 pub mod quick_connect;

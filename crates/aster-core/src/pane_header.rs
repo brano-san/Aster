@@ -13,6 +13,7 @@ pub(crate) struct ProfileProbe {
     pub request: u64,
     pub pane: PaneId,
     pub target: CloseTarget,
+    answered: bool,
 }
 
 impl App {
@@ -118,7 +119,7 @@ impl App {
         }
         if let Some(pid) = pid {
             let request = command_probe_id();
-            self.pane_profile_probe = Some(ProfileProbe { request, pane, target });
+            self.pane_profile_probe = Some(ProfileProbe { request, pane, target, answered: false });
             self.push(Effect::ProbeCommand { request, pids: vec![pid] });
             self.dirty = true;
         } else {
@@ -135,12 +136,23 @@ impl App {
         if busy == Some(false) || self.panes.get(&probe.pane).is_some_and(|p| p.exited.is_some()) {
             self.close_now(probe.target);
         } else {
-            self.menu = None;
+            let menu = self.menu.take();
+            if !self.claim_prompt() {
+                self.menu = menu;
+                self.pane_profile_probe = Some(ProfileProbe { answered: true, ..probe });
+                return true;
+            }
             self.commit_pane_rename();
             self.close_confirm = Some(CloseConfirm { target: probe.target, programs: Vec::new(), ssh: false, button: 0, heading: Vec::new(), opened_at: self.clock() });
+            self.guard_prompt();
             self.dirty = true;
         }
         true
+    }
+
+    pub(crate) fn resume_pane_profile_probe(&mut self) {
+        let request = self.pane_profile_probe.as_ref().filter(|probe| probe.answered).map(|probe| probe.request);
+        if let Some(request) = request { self.finish_pane_profile_probe(request, None); }
     }
 
     pub(crate) fn replace_pane_profile(&mut self, pane: PaneId, id: &str) {

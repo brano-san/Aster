@@ -22,9 +22,10 @@ impl App {
     }
 
     pub(crate) fn offer_crash_recovery(&mut self) {
-        if self.crash.offer && self.vault_prompt.is_none() && self.overlay.is_none() {
+        if self.crash.offer && self.claim_prompt() {
             self.crash.offer = false;
             self.open_overlay(OverlayKind::CrashRecovery);
+            self.guard_prompt();
         }
     }
 

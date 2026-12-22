@@ -427,6 +427,7 @@ impl App {
         });
         self.pane_search.ruler = None;
         self.prompt_pending_serial();
+        self.resume_prompts();
         self.advance_groups();
         self.sync_pointer_layer();
         let terminal = &self.config.terminal;

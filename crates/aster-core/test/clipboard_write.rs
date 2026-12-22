@@ -11,6 +11,7 @@ fn clipboard(a: &mut App) -> Vec<String> {
 }
 
 fn key(a: &mut App, k: Key) {
+    crate::support::settle(a);
     a.on_event(Event::Key { key: k, mods: Mods::NONE, pressed: true });
 }
 

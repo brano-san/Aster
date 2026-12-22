@@ -114,7 +114,9 @@ impl App {
     pub(crate) fn start_macro_steps(&mut self, steps: Vec<Step>) {
         if self.running_macro.is_some() { self.stop_macro(t("Macro cancelled")); }
         self.running_macro = Some(Running { pane: self.focused_pane(), targets: self.session_targets(), total: steps.len(), steps: steps.into(), wait: None, deadline: None });
+        let direct = self.asked_directly();
         self.advance_macro(self.clock());
+        if direct { self.release_prompt(); }
     }
 
     pub(crate) fn stop_macro(&mut self, message: &str) {
@@ -172,8 +174,14 @@ impl App {
                     run.pane = self.focused_pane();
                     run.targets = self.session_targets();
                 }
+                Step::Confirm(question) if !self.claim_prompt() => {
+                    run.steps.push_front(Step::Confirm(question));
+                    run.wait = Some(Wait::Focus);
+                    break;
+                }
                 Step::Confirm(question) => {
                     self.open_overlay(OverlayKind::MacroConfirm);
+                    self.guard_prompt();
                     if let Some(o) = &mut self.overlay {
                         o.question = Some(question);
                         o.replace_results([("No", t("No")), ("Yes", t("Yes"))].map(|(value, label)| Pick { value: value.into(), label: label.into(), ..Pick::default() }).into());
