@@ -60,10 +60,6 @@ pub fn top_down_bgra(w: u32, h: u32, bgra: &[u8]) -> std::io::Result<Vec<u8>> {
     encode(w, h, Rows::TopDownBgra(bgra))
 }
 
-pub fn rgb_rows(w: u32, h: u32, raw: &[u8], _crc: fn(&[u8]) -> u32) -> Vec<u8> {
-    encode(w, h, Rows::Rgb(raw)).unwrap_or_default()
-}
-
 #[derive(Clone, Copy)]
 enum Rows<'a> {
     BottomUpRgba(&'a [u8]),

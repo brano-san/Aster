@@ -73,14 +73,6 @@ pub(crate) fn group_chain<'a>(name: &str, config: &'a Config) -> Vec<&'a Profile
     chain
 }
 
-pub fn group_path(name: &str, config: &Config) -> String {
-    let chain = group_chain(name, config);
-    if chain.is_empty() {
-        return name.to_owned();
-    }
-    chain.iter().rev().map(|g| g.name.as_str()).collect::<Vec<_>>().join(" › ")
-}
-
 pub fn effective(profile: &Profile, config: &Config) -> Profile {
     let kind = profile.defaults_kind();
     let mut result = profile.clone();

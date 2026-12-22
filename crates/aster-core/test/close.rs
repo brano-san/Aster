@@ -7,9 +7,13 @@ use std::sync::Arc;
 
 fn app(tabs: usize) -> App {
     let mut a = crate::support::with_tabs(Profile::new("local:a", "Shell", "a.exe", &[]), tabs);
-    a.set_children_probe(Arc::new(|pid| if pid == 7 { vec!["ping.exe".to_owned(), "vim.exe".to_owned()] } else { Vec::new() }));
+    set_children_probe(&mut a, |pid| if pid == 7 { vec!["ping.exe".to_owned(), "vim.exe".to_owned()] } else { Vec::new() });
     a.take_effects();
     a
+}
+
+fn set_children_probe(a: &mut App, probe: impl Fn(u32) -> Vec<String> + Send + Sync + 'static) {
+    a.set_children_batch_probe(Arc::new(move |pids| Ok(pids.iter().flat_map(|&pid| probe(pid)).collect())));
 }
 
 fn busy(a: &mut App, tab: usize) {
@@ -144,10 +148,10 @@ fn closing_thirty_panes_never_probes_children_on_the_ui_thread() {
     let thread = std::thread::current().id();
     let ui_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls = ui_calls.clone();
-    a.set_children_probe(Arc::new(move |_| {
+    set_children_probe(&mut a, move |_| {
         if std::thread::current().id() == thread { calls.fetch_add(1, Ordering::Relaxed); }
         vec![String::from("job")]
-    }));
+    });
     for index in 0..30 { a.set_pane_pid(a.tabs[index].focus, index as u32 + 1); }
     a.on_event(Event::CloseRequested);
     a.wait_close_probe();

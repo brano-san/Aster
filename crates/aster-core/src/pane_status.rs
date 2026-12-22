@@ -148,12 +148,6 @@ impl App {
         }
     }
 
-    pub(crate) fn program_probe_ready(&mut self, request: u64, pid: u32, child: Option<&(u32, String)>) {
-        let Some(p) = self.panes.values_mut().find(|p| p.status.probe == Some((request, pid))) else { return };
-        self.dirty |= p.apply_program(pid, child);
-        self.schedule_timer();
-    }
-
     pub fn foreground_children_ready(&mut self, answers: impl IntoIterator<Item = (u64, u32, Option<(u32, String)>)>) {
         let mut pending = std::collections::HashMap::new();
         for (request, pid, child) in answers {

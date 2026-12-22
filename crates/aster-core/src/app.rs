@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 pub type Shared = Arc<FairMutex<Terminal>>;
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
-pub type ChildrenProbe = Arc<dyn Fn(u32) -> Vec<String> + Send + Sync>;
 pub type ChildrenBatchProbe = Arc<dyn Fn(&[u32]) -> std::io::Result<Vec<String>> + Send + Sync>;
 
 pub use crate::cursor_motion::BLINK;
@@ -896,10 +895,6 @@ impl App {
             Key::Char('V') if mods.ctrl => self.request_paste(),
             _ => {}
         }
-    }
-
-    pub fn set_children_probe(&mut self, probe: ChildrenProbe) {
-        self.set_children_batch_probe(Arc::new(move |pids| Ok(pids.iter().flat_map(|&pid| probe(pid)).collect())));
     }
 
     pub fn set_children_batch_probe(&mut self, probe: ChildrenBatchProbe) {

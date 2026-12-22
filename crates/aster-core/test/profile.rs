@@ -1,6 +1,14 @@
 use super::*;
 use crate::config::Config;
 
+fn group_path(name: &str, config: &Config) -> String {
+    let chain = group_chain(name, config);
+    if chain.is_empty() {
+        return name.to_owned();
+    }
+    chain.iter().rev().map(|g| g.name.as_str()).collect::<Vec<_>>().join(" › ")
+}
+
 #[test]
 fn exit_policy_accounts_for_status_hold_and_connection_kind() {
     let mut profile = Profile::default();

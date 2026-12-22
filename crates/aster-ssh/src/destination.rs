@@ -62,13 +62,6 @@ pub fn resolve(spec: &str, cx: &Context) -> Destination {
     resolve_options(spec, cx, &SshOptions::default())
 }
 
-pub fn resolve_file(spec: &str, ssh_dir: &Path, home: &Path, default_term: &str, profile: &SshOptions) -> Destination {
-    try_resolve_file(spec, ssh_dir, home, default_term, profile).unwrap_or_else(|e| {
-        tracing::warn!("{}: {e}", ssh_dir.join("config").display());
-        resolved(split(spec), config::HostEntry::default(), ssh_dir, home, "", default_term, profile)
-    })
-}
-
 pub fn try_resolve_file(spec: &str, ssh_dir: &Path, home: &Path, default_term: &str, profile: &SshOptions) -> std::io::Result<Destination> {
     let config = config::read_root(ssh_dir)?;
     let parts = split(spec);

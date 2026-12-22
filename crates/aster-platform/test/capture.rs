@@ -77,8 +77,8 @@ fn capture_waits_before_first_action_on_both_platforms() {
 #[test]
 fn rgb_rows_require_complete_pixels_and_report_finish_errors() {
     let raw = [0, 1, 2, 3, 0, 4, 5, 6];
-    assert_eq!(decoded(&rgb_rows(1, 2, &raw, |_| 0)), [1, 2, 3, 4, 5, 6]);
-    assert!(rgb_rows(1, 2, &raw[..7], |_| 0).is_empty());
+    assert_eq!(decoded(&encode(1, 2, Rows::Rgb(&raw)).unwrap()), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(encode(1, 2, Rows::Rgb(&raw[..7])).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     assert!(write_png(Vec::new(), 1, 2, Rows::Rgb(&raw[..4])).is_err());
     let mut truncated = [0; 45];
     assert!(write_png(truncated.as_mut_slice(), 1, 2, Rows::Rgb(&raw)).is_err());

@@ -181,11 +181,6 @@ impl App {
         }
     }
 
-    pub fn foreground_child_ready(&mut self, request: u64, pid: u32, child: Option<(u32, String)>) {
-        self.program_probe_ready(request, pid, child.as_ref());
-        self.menu_probe_ready(request, pid, child);
-    }
-
     pub(crate) fn menu_probe_ready(&mut self, request: u64, pid: u32, child: Option<(u32, String)>) {
         let live = self.focused_pane().and_then(|pane| self.panes.get(&pane)).is_some_and(|p| p.pid == Some(pid) && p.exited.is_none());
         let Some(menu) = self.menu.as_mut().filter(|m| m.process_request == Some((request, pid))) else { return };

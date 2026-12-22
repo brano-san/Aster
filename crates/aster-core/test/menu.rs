@@ -55,11 +55,11 @@ fn tab_menu_adds_only_the_current_probe_result_as_a_disabled_row() {
     assert!(labels(&a).contains(&("Change profile…", true)));
     assert!(!labels(&a).iter().any(|(s, _)| s.starts_with("Running:")));
     a.open_tab_menu(1, 0.0, 0.0);
-    a.foreground_child_ready(request, 41, Some((52, "build".into())));
+    a.foreground_children_ready([(request, 41, Some((52, "build".into())))]);
     assert!(!labels(&a).iter().any(|(s, _)| s.starts_with("Running:")));
     a.open_tab_menu(0, 0.0, 0.0);
     let request = a.menu.as_ref().unwrap().process_request.unwrap().0;
-    a.foreground_child_ready(request, 41, Some((52, "build".into())));
+    a.foreground_children_ready([(request, 41, Some((52, "build".into())))]);
     assert!(labels(&a).contains(&("Running: build (52)", false)));
 }
 
