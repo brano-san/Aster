@@ -135,12 +135,28 @@ enum StoreEvent {
 impl StoreEvent {
     fn follow_pane(&mut self, owner: impl FnOnce(WindowId, PaneId) -> WindowId) {
         let (window, pane) = match self {
-            Self::EnvSet(id, pane, ..) | Self::WorkspaceRoot(id, pane, ..) | Self::Executable(id, pane, ..) | Self::GitStatus(id, pane, ..) => (id, *pane),
+            Self::EnvSet(id, pane, ..) | Self::WorkspaceRoot(id, pane, ..) | Self::Executable(id, pane, ..) | Self::GitStatus(id, pane, ..)
+            | Self::StreamConnected(id, pane) | Self::SessionLog(id, pane, ..) | Self::GitDiff(id, pane, ..) | Self::LocalSessionInfo(id, pane, _)
+            | Self::TerminalClipboard(id, PasteTarget::ProgramClipboard { pane, .. }, ..)
+            | Self::VaultAccess(id, AccessPrompt { session: Some((pane, _)), .. }) => (id, *pane),
             Self::LayoutWorktree(id, work, _) => {
                 let Some(pane) = work.split_target() else { return };
                 (id, pane)
             }
-            _ => return,
+            Self::FileViewer(id, _, _, _, target, origin) => {
+                let Some(pane) = target.or(*origin) else { return };
+                (id, pane)
+            }
+            Self::SerialPorts(..) | Self::ArchiveLine(..) | Self::PaneSearch(..) | Self::Known { .. } | Self::TypeSecret { .. } | Self::Fill { .. } => return,
+            Self::TerminalClipboard(..) | Self::VaultAccess(..) | Self::ProjectCommands(..) | Self::SessionSearch(..) | Self::OutputPathError(_) | Self::Exported(..)
+            | Self::SyncToken(..) | Self::FileSearch(..) | Self::ClipboardFailed(_) | Self::CrashClipboard(..) | Self::ManagedSessions(..) | Self::DebugViewer(..)
+            | Self::TerminalImport(..) | Self::SchemeFiles(..) | Self::BackgroundImage { .. } | Self::FontFaces(..) | Self::SecretFailed(..) | Self::VaultReply(..)
+            | Self::ConfigOpened(..) | Self::InstallationError(..) | Self::RawConfigSaved(..) | Self::DefaultConfig(..) | Self::SshPassword(..) | Self::SshKeys(..)
+            | Self::SshKeyImported(..) => return,
+            Self::Containers(_) | Self::ProfileFiles(_) | Self::SshProfiles(..) | Self::History(_) | Self::ConfigChanged | Self::Extensions(_) | Self::Launcher(..)
+            | Self::FontFamilies { .. } | Self::CommandProbe { .. } | Self::ForegroundChildren(..) | Self::Vault(_) | Self::Sync(_) | Self::ConfigEncryption(_)
+            | Self::Config(..) | Self::ConfigStatus(..) | Self::StartMenuShortcut(..) | Self::DefaultTerminal(..) | Self::RestartReady(..)
+            | Self::RestartSessionSaved(..) | Self::Checkpoint(..) => return,
         };
         *window = owner(*window, pane);
     }
@@ -2613,12 +2629,8 @@ impl<P: Platform> Handler<P> {
                     self.command_routes.finish(request, &mut self.windows, |state| state.app.command_probe_finished(request, busy));
                 }
                 StoreEvent::VaultAccess(window, prompt) => {
-                    let owner = match &prompt.session {
-                        Some((_, cancel)) if cancel.try_recv().is_err_and(|e| e.is_disconnected()) => continue,
-                        Some((pane, _)) => self.pane_owner(window, *pane),
-                        None => window,
-                    };
-                    self.queue_access(owner, prompt);
+                    if prompt.session.as_ref().is_some_and(|(_, cancel)| cancel.try_recv().is_err_and(|e| e.is_disconnected())) { continue; }
+                    self.queue_access(window, prompt);
                 }
                 StoreEvent::SecretFailed(window, issue) => {
                     if let Some(state) = self.windows.get_mut(&window) { state.app.secret_request_failed(issue); }
@@ -2653,10 +2665,9 @@ impl<P: Platform> Handler<P> {
                 }
                 StoreEvent::FileSearch(id, update) => { if let Some(state) = self.windows.get_mut(&id) { state.app.file_search_update(update); } }
                 StoreEvent::StreamConnected(id, pane) => {
-                    let owner = self.pane_owner(id, pane);
-                    if let Some(session) = self.sessions.get(&(owner, pane)) {
+                    if let Some(session) = self.sessions.get(&(id, pane)) {
                         if session.connection.as_ref().is_some_and(crate::session::ConnectionNotice::take) {
-                            if let Some(state) = self.windows.get_mut(&owner) { state.app.group_result(pane, true); }
+                            if let Some(state) = self.windows.get_mut(&id) { state.app.group_result(pane, true); }
                         }
                     }
                 }
@@ -2684,7 +2695,6 @@ impl<P: Platform> Handler<P> {
                     }
                 }
                 StoreEvent::LocalSessionInfo(id, pane, result) => {
-                    let id = self.pane_owner(id, pane);
                     if let Some(s) = self.windows.get_mut(&id) { s.app.local_session_info(pane, result); }
                 }
                 StoreEvent::ClipboardFailed(id) => {
@@ -2701,8 +2711,7 @@ impl<P: Platform> Handler<P> {
                     }
                 }
                 StoreEvent::SessionLog(id, pane, serial, active, error) => {
-                    let owner = self.pane_owner(id, pane);
-                    if let Some(s) = self.windows.get_mut(&owner).filter(|s| s.app.terminal(pane).is_some()) {
+                    if let Some(s) = self.windows.get_mut(&id).filter(|s| s.app.terminal(pane).is_some()) {
                         s.app.session_log_status(pane, serial, active, None);
                         if let Some(error) = error {
                             let text = aster_core::i18n::tf("Session log failed: {error}", &[("error", &error)]);
@@ -2771,11 +2780,9 @@ impl<P: Platform> Handler<P> {
                     if let Some(state) = self.windows.get_mut(&window) { state.app.archive_line(pane, request, line, result); }
                 }
                 StoreEvent::GitDiff(id, pane, version, result) => {
-                    let id = self.pane_owner(id, pane);
                     if let Some(state) = self.windows.get_mut(&id) { state.app.git_view_ready(pane, version, result); }
                 }
                 StoreEvent::FileViewer(id, source, result, line, target, origin) => {
-                    let id = target.map_or(id, |pane| self.pane_owner(id, pane));
                     if let Some(state) = self.windows.get_mut(&id) { state.app.file_view_from(source, result, line, target, origin); }
                 }
                 StoreEvent::ProjectCommands(id, request, result) => {

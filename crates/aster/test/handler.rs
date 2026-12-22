@@ -601,6 +601,46 @@ fn environment_reply_follows_move_only_for_current_generation() {
 }
 
 #[test]
+fn a_late_program_clipboard_reply_follows_the_moved_pane() {
+    let ids = Arc::new(1.into());
+    let mut source = routing_window(Arc::clone(&ids));
+    let mut dest = routing_window(ids);
+    let mut config = Config::default();
+    config.terminal.clipboard_read = aster_core::config::ClipboardRead::Allow;
+    dest.set_config(config);
+    source.open_default_tab();
+    let pane = source.cli_focused_id().unwrap();
+    let target = PasteTarget::ProgramClipboard { pane, generation: 0, selection: b'c', bell: false };
+    let mut event = StoreEvent::TerminalClipboard(1, target, false, Err(std::io::ErrorKind::Other.into()));
+    assert!(source.move_live_pane(pane, &mut dest));
+    dest.take_effects();
+    event.follow_pane(|original, id| dest.terminal(id).map_or(original, |_| 2));
+    let StoreEvent::TerminalClipboard(id, target, ..) = event else { panic!() };
+    let mut windows = HashMap::from([(1, source), (2, dest)]);
+    windows.get_mut(&id).unwrap().on_event(target.event("hi".into()));
+    let written = windows.get_mut(&2).unwrap().take_effects().into_iter().any(|e| matches!(e, Effect::Write { pane: p, bytes, .. } if p == pane && bytes == b"\x1b]52;c;aGk=\x1b\\"));
+    assert!(written);
+}
+
+#[test]
+fn a_late_file_view_opens_beside_the_moved_pane_it_came_from() {
+    use aster_core::file_viewer::{Document, Source};
+    let ids = Arc::new(1.into());
+    let mut source = routing_window(Arc::clone(&ids));
+    let mut dest = routing_window(ids);
+    source.open_default_tab();
+    let pane = source.cli_focused_id().unwrap();
+    let document = Arc::new(Document::from_text("text".into(), false));
+    let mut event = StoreEvent::FileViewer(1, Source::Local("a.txt".into()), Ok(document), None, None, Some(pane));
+    assert!(source.move_live_pane(pane, &mut dest));
+    drop(source);
+    event.follow_pane(|original, id| dest.terminal(id).map_or(original, |_| 2));
+    let StoreEvent::FileViewer(2, source, result, line, target, origin) = event else { panic!("the reply stayed with the closed window") };
+    dest.file_view_from(source, result, line, target, origin);
+    assert_eq!(dest.tab_count(), 2);
+}
+
+#[test]
 fn layout_worktree_split_follows_pane_after_source_closes() {
     use aster_core::input::{Key, Mods};
     for ctrl in [true, false] {
