@@ -112,6 +112,11 @@ impl LinuxWindow {
         self.raw.display_handle().is_ok_and(|h| matches!(h.as_raw(), RawDisplayHandle::Wayland(_)))
     }
 
+    fn reveal(&self) {
+        if self.raw.is_minimized() == Some(true) { self.raw.set_minimized(false); }
+        self.raw.focus_window();
+    }
+
     fn free_size(&self) -> bool {
         !self.raw.is_maximized() && self.raw.fullscreen().is_none()
     }
@@ -240,7 +245,7 @@ impl Window for LinuxWindow {
     }
 
     fn activate(&self) {
-        self.raw.focus_window();
+        self.reveal();
     }
 
     fn notify(&self, notification: Notification) {
@@ -338,7 +343,7 @@ impl Window for LinuxWindow {
         self.exposed.set(true);
         self.raw.set_visible(visible);
         if visible {
-            self.raw.focus_window();
+            self.reveal();
             self.raw.request_redraw();
         }
     }
@@ -353,11 +358,11 @@ impl Window for LinuxWindow {
     }
 
     fn is_visible(&self) -> bool {
-        self.raw.is_visible().unwrap_or(true)
+        shown(self.raw.is_visible(), self.raw.is_minimized())
     }
 
     fn can_draw(&self) -> bool {
-        crate::capture::current().is_some() || (!self.occluded.get() && self.is_visible() && self.raw.is_minimized() != Some(true))
+        crate::capture::current().is_some() || (!self.occluded.get() && self.is_visible())
     }
 
     fn is_foreground(&self) -> bool {
@@ -397,6 +402,10 @@ impl Window for LinuxWindow {
     }
 
     fn set_progress(&self, progress: Option<aster_core::app::Progress>) { crate::launcher_progress::set(self.id, progress); }
+}
+
+fn shown(visible: Option<bool>, minimized: Option<bool>) -> bool {
+    visible.unwrap_or(true) && minimized != Some(true)
 }
 
 fn cursor(icon: CursorIcon) -> WinitCursor {

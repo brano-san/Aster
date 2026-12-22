@@ -37,6 +37,16 @@ fn keys_map_by_us_position_so_hotkeys_work_on_any_layout() {
 }
 
 #[test]
+fn a_minimized_window_is_not_shown() {
+    for (visible, minimized, expected) in [
+        (Some(true), Some(false), true), (Some(true), Some(true), false), (Some(false), Some(false), false),
+        (None, None, true), (None, Some(true), false),
+    ] {
+        assert_eq!(shown(visible, minimized), expected);
+    }
+}
+
+#[test]
 fn resize_edges_and_corners() {
     let size = (800.0, 600.0);
     assert_eq!(resize_edge(2.0, 300.0, size, 5.0), Some(ResizeDirection::West));
