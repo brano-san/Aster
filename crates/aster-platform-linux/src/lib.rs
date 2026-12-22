@@ -188,10 +188,6 @@ impl Platform for Linux {
 
     fn instance_query(message: &str) -> std::io::Result<String> { instance::query(message) }
 
-    fn instance_listen(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>> {
-        instance::listen(wake)
-    }
-
     fn set_explorer_menu(label: &str, enabled: bool) -> bool {
         let apply = || {
             let data = desktop::xdg_home("XDG_DATA_HOME", ".local/share")?;

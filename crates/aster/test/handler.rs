@@ -598,9 +598,3 @@ fn layout_worktree_split_follows_pane_after_source_closes() {
         }
     }
 }
-
-#[test]
-fn single_process_adapter_matches_batch() {
-    let pid = u32::MAX;
-    assert_eq!(crate::Native::child_processes(pid), crate::Native::probe_children(&[pid]).unwrap_or_default());
-}

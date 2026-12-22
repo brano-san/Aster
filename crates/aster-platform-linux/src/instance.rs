@@ -4,7 +4,6 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 fn same_user(stream: &UnixStream) -> io::Result<()> {
@@ -28,9 +27,9 @@ fn path() -> PathBuf {
     }
 }
 
-pub fn listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> { listen_inner(wake, None).map(|inbox| inbox.messages) }
-
-pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: QuerySink) -> Option<wire::LaunchInbox> { listen_inner(wake, Some(queries)) }
+pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: QuerySink) -> Option<wire::LaunchInbox> {
+    listen_on(bind_listener(&path()).ok()?, wake, Some(queries), || true).ok().map(|(rx, _)| rx)
+}
 
 fn lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -70,10 +69,6 @@ fn bind_locked(path: &Path, uid: libc::uid_t) -> io::Result<UnixListener> {
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
-}
-
-fn listen_inner(wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>) -> Option<wire::LaunchInbox> {
-    listen_on(bind_listener(&path()).ok()?, wake, queries, || true).ok().map(|(rx, _)| rx)
 }
 
 fn listen_on(listener: UnixListener, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>, running: impl Fn() -> bool + Send + 'static) -> io::Result<(wire::LaunchInbox, std::thread::JoinHandle<()>)> {

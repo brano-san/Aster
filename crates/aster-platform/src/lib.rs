@@ -399,12 +399,10 @@ pub trait Platform: 'static {
     fn ssh_command() -> Option<String>;
     fn process_cwd(pid: u32) -> Option<String>;
     fn probe_children(pids: &[u32]) -> std::io::Result<Vec<String>>;
-    fn child_processes(pid: u32) -> Vec<String> { Self::probe_children(&[pid]).unwrap_or_default() }
     fn foreground_child(pid: u32) -> Option<(u32, String)>;
     fn foreground_children(pids: &[u32]) -> Vec<Option<(u32, String)>> {
         pids.iter().copied().map(Self::foreground_child).collect()
     }
-    fn instance_listen(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>>;
     fn instance_queries(wake: std::sync::Arc<dyn Fn() + Send + Sync>, queries: instance::QuerySink) -> Option<instance::LaunchInbox>;
     fn instance_query(message: &str) -> std::io::Result<String>;
     fn delegated_instance_listen(_wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<instance::LaunchInbox> { None }

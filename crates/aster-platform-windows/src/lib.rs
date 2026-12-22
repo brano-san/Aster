@@ -246,10 +246,6 @@ impl Platform for Windows {
 
     fn instance_query(message: &str) -> std::io::Result<String> { instance::query(message) }
 
-    fn instance_listen(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<std::sync::mpsc::Receiver<String>> {
-        instance::listen(wake)
-    }
-
     fn delegated_instance_listen(wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<aster_platform::instance::LaunchInbox> {
         instance::delegated_listen(wake)
     }

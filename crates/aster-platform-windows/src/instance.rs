@@ -6,6 +6,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -99,7 +100,8 @@ fn create(name: &str, first: bool) -> Option<File> {
     Some(unsafe { File::from_raw_handle(handle.0) })
 }
 
-pub fn listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> {
+#[cfg(test)]
+fn listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> {
     listen_at(name(), false, wake)
 }
 
@@ -107,6 +109,7 @@ pub fn delegated_listen(wake: Arc<dyn Fn() + Send + Sync>) -> Option<wire::Launc
     listen_inner(DelegatedScope::current()?.name(), true, wake, None)
 }
 
+#[cfg(test)]
 fn listen_at(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Receiver<String>> {
     listen_inner(name, private, wake, None).map(|inbox| inbox.messages)
 }
