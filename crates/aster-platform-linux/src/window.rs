@@ -713,6 +713,11 @@ impl WindowSystem for LinuxWindows {
     }
 }
 
+fn startup_error(error: PlatformError, running: bool) -> Option<PlatformError> {
+    tracing::error!("{error}");
+    (!running).then_some(error)
+}
+
 fn dispatch_hotkeys<T>(events: &mpsc::Receiver<()>, windows: &[T], mut activate: impl FnMut(&T)) {
     for () in events.try_iter() {
         if let Some(window) = windows.first() { activate(window); }
@@ -1032,7 +1037,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             Ok(raw) => Arc::from(raw),
             Err(e) => {
                 self.handler.open_failed(request);
-                self.error.get_or_insert_with(|| PlatformError::new(-1, format!("cannot open a window: {e}")));
+                self.error = startup_error(PlatformError::new(-1, format!("cannot open a window: {e}")), !self.nodes.is_empty());
                 return;
             }
         };
@@ -1074,6 +1079,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             moved: Cell::new(false),
         };
         self.nodes.push(Node { window, last_click: None, pointer: (0.0, 0.0) });
+        self.error = None;
         let node = self.nodes.last().expect("node");
         match self.handler.created_for(&node.window, placement.is_some(), request) {
             aster_core::config::StartState::Normal => {}

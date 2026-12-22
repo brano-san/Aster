@@ -47,6 +47,13 @@ fn a_minimized_window_is_not_shown() {
 }
 
 #[test]
+fn a_failed_extra_window_does_not_fail_the_whole_run() {
+    let error = || PlatformError::new(-1, "cannot open a window");
+    assert!(startup_error(error(), true).is_none());
+    assert_eq!(startup_error(error(), false).unwrap().message, error().message);
+}
+
+#[test]
 fn resize_edges_and_corners() {
     let size = (800.0, 600.0);
     assert_eq!(resize_edge(2.0, 300.0, size, 5.0), Some(ResizeDirection::West));
