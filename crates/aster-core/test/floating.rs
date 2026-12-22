@@ -91,3 +91,33 @@ fn a_new_view_and_tab_receive_focus_over_a_floating_pane() {
     assert_eq!(a.focused_pane(), Some(a.tabs[a.active].focus));
     assert!(a.panes.contains_key(&floating));
 }
+
+#[test]
+fn dragging_selects_and_scrolls_in_tiled_and_floating_panes() {
+    use crate::input::{Event, MouseButton};
+    for floating in [false, true] {
+        let (mut a, mut g) = crate::support::first_frame();
+        if floating { a.run(Action::ToggleFloating); }
+        a.frame(&mut g, false);
+        let pane = a.focused_pane().unwrap();
+        let text: String = (0..200).map(|i| format!("row {i}\r\n")).collect();
+        a.terminal(pane).unwrap().lock().feed(format!("{text}hello world").as_bytes());
+        a.frame(&mut g, false);
+        let rect = a.layout.panes.iter().find(|(id, _)| *id == pane).unwrap().1;
+        let inner = crate::view::pane_inner_with(a.pane_terminal_rect(pane, rect), a.ui(), &a.config.terminal);
+        let m = a.metrics.unwrap();
+        let (x, y) = (inner.x, inner.y + (a.terminal(pane).unwrap().lock().cursor().line as f32 + 0.5) * m.h);
+        a.on_event(Event::MouseDown { x: x + 1.0, y, button: MouseButton::Left, clicks: 1 });
+        a.on_event(Event::MouseMove { x: x + 5.2 * m.w, y });
+        assert_eq!(a.terminal(pane).unwrap().lock().selection_text().as_deref(), Some("hello"), "floating={floating}");
+        a.on_event(Event::MouseMove { x: x + 5.2 * m.w, y: rect.y - 2.0 * m.h });
+        let due = a.selection_scroll_deadline().expect("auto-scroll above the pane");
+        a.tick_selection_scroll(due);
+        a.tick_selection_scroll(due + std::time::Duration::from_millis(50));
+        assert_eq!(a.terminal(pane).unwrap().lock().display_offset(), 4, "floating={floating}");
+        a.on_event(Event::MouseMove { x: x + 5.2 * m.w, y: rect.bottom() + 2.0 * m.h });
+        assert!(a.selection_scroll_deadline().is_some());
+        a.on_event(Event::MouseUp { x: x + 5.2 * m.w, y, button: MouseButton::Left });
+        assert!(a.selection_scroll_deadline().is_none());
+    }
+}

@@ -54,7 +54,7 @@ impl App {
     }
 
     fn update_drag_selection(&mut self, pane: PaneId, (x, y): (f32, f32), tick: bool) -> bool {
-        if self.tabs.get(self.active).is_none_or(|tab| !tab.root.contains(pane) || tab.zoomed.is_some_and(|id| id != pane)) {
+        if self.visible_floating() != Some(pane) && self.tabs.get(self.active).is_none_or(|tab| !tab.root.contains(pane) || tab.zoomed.is_some_and(|id| id != pane)) {
             return false;
         }
         let Some(&(_, rect)) = self.layout.panes.iter().find(|(id, _)| *id == pane) else { return false };
