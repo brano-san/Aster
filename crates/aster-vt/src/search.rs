@@ -88,6 +88,7 @@ pub struct SearchRuler {
 }
 
 const OVERVIEW_LIMIT: usize = 10_000;
+const HEAD_ROWS: i32 = 32;
 
 fn next_generation() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,6 +116,7 @@ pub struct Search {
     literal_overlap: Option<usize>,
     repeated: bool,
     wrapped_until: Option<i64>,
+    head: Option<i64>,
     overview_rows: Option<Ruler>,
     current: Option<Span>,
     pub(crate) dirty: bool,
@@ -147,7 +149,7 @@ fn preview_complete(span: &Span, end: i64) -> bool {
 
 impl Search {
     pub fn new(regex: RegexSearch) -> Self {
-        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: next_generation(), scrolled: 0, history: History::default(), screen: Vec::new(), indexed_top: None, literal_overlap: None, repeated: false, wrapped_until: None, overview_rows: None, current: None, dirty: true }
+        Self { regex, command: None, scope: None, building: false, preview: Vec::new(), generation: next_generation(), scrolled: 0, history: History::default(), screen: Vec::new(), indexed_top: None, literal_overlap: None, repeated: false, wrapped_until: None, head: None, overview_rows: None, current: None, dirty: true }
     }
 
     pub(crate) fn for_query(regex: RegexSearch, query: &str, options: SearchOptions) -> Self {
@@ -166,6 +168,7 @@ impl Search {
         self.screen.clear();
         self.indexed_top = None;
         self.wrapped_until = None;
+        self.head = None;
         self.current = None;
         self.dirty = true;
     }
@@ -262,6 +265,34 @@ impl Search {
         None
     }
 
+    fn repair_head<T>(&mut self, term: &Term<T>, oldest: i64, edge: i64) {
+        if self.command.is_some() || self.literal_overlap.is_some() || self.indexed_top.is_none() || self.head == Some(oldest) || oldest >= edge { return; }
+        let top = term.topmost_line().0;
+        let limit = (self.line_of(edge)-1).min(top+HEAD_ROWS-1);
+        let wrapped = |line: i32| term.grid()[Line(line)][term.last_column()].flags.contains(Flags::WRAPLINE);
+        let last = (top..limit).find(|&line| !wrapped(line)).unwrap_or(limit);
+        let end = Point::new(Line(last),term.last_column());
+        let open = wrapped(last);
+        let mut fresh = History::default();
+        let mut resume = (oldest+i64::from(last-top)+1,0);
+        let mut joined = false;
+        for found in crate::search_matches::Matches::new(Point::new(Line(top),Column(0)),end,Direction::Right,term,&mut self.regex) {
+            let point = |p: &Point| (i64::from(p.line.0)+self.scrolled,p.column.0);
+            let span = Span { start: point(found.start()), end: point(found.end()) };
+            if fresh.len() == 0 && span.start != (oldest,0) || open && *found.end() >= end { return; }
+            let known = Group::History(&self.history);
+            if known.get(known.partition_point(|s| s.start < span.start)) == Some(span) {
+                resume = span.start;
+                joined = true;
+                break;
+            }
+            fresh.push(span,term.columns());
+        }
+        if fresh.len() == 0 || open && !joined { return; }
+        self.history.trim(resume,(i64::MAX,usize::MAX));
+        self.history.prepend(fresh);
+    }
+
     pub(crate) fn over_budget<T>(&self, term: &Term<T>) -> bool {
         if self.building || !self.dirty { return false; }
         let Some(indexed) = self.indexed_top else { return true };
@@ -301,6 +332,8 @@ impl Search {
         };
         let mut first = self.line_of(from);
         let repaired = self.repair_prefix(term,topmost,from);
+        if repaired.is_none() { self.repair_head(term,topmost,from); }
+        self.head = Some(topmost);
         let start = repaired.or_else(|| self.literal_start(term,first)).unwrap_or_else(|| {
             while first > oldest_line && term.grid()[Line(first - 1)][term.last_column()].flags.contains(Flags::WRAPLINE) {
                 first -= 1;
@@ -334,6 +367,7 @@ impl Search {
     pub(crate) fn finish_build(&mut self, indexed_top: i64) {
         self.preview.clear();
         self.indexed_top = Some(indexed_top);
+        self.head = None;
         self.building = false;
         if self.current.is_some_and(|c| self.position(c).is_none()) { self.current = None; }
     }

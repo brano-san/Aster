@@ -286,3 +286,21 @@ fn text_written_over_a_wrapped_wide_character_is_searchable() {
     }
     assert_eq!(found(&screen(4, "xxx界b"), "x界b"), [(0, 2, 4), (1, 0, 3)]);
 }
+
+#[test]
+fn evicting_the_start_of_a_wrapped_line_updates_whole_word_matches_at_its_new_start() {
+    let options = SearchOptions { whole_word: true, ..Default::default() };
+    for (query, text, before, after) in [("ab", "xxxxab", 0, vec![(0, 0, 2)]), ("a a", "xxxxa a a", 1, vec![(0, 0, 3)]), ("a b", "xxxxa b a b", 1, vec![(0, 0, 3), (1, 0, 3)])] {
+        let mut t = crate::Terminal::new(crate::Size::new(4, 2), crate::Options { scrollback: 3, ..Default::default() }, std::sync::Arc::new(|_| {}));
+        t.feed(format!("{text}\r\n1").as_bytes());
+        t.set_search(query, options).unwrap();
+        t.feed(b"\r\n2");
+        assert_eq!(t.search_status().unwrap().count, before, "{query}");
+        let line = |t: &crate::Terminal| t.term.grid()[Line(-(t.history() as i32))][Column(0)].c;
+        while line(&t) == 'x' { t.feed(b"\r\n3"); }
+        t.search_status();
+        let search = t.search.as_ref().unwrap();
+        let hits: Vec<_> = search.visible(t.history(), t.history() + 2, 4).iter().map(|m| (m.line, m.start, m.end)).collect();
+        assert_eq!(hits, after, "{query}");
+    }
+}
