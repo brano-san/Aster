@@ -17,6 +17,8 @@ const MAX_DEPTH: usize = 64;
 const MAX_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 const MANIFEST: &str = "extension.toml";
 pub const STAGING_PREFIX: &str = ".aster-stage_";
+pub const REMOVED_PREFIX: &str = ".aster-stage_removed-";
+const REMNANT_PREFIX: &str = ".aster-stage_remnant-";
 
 struct File {
     path: String,
@@ -167,8 +169,12 @@ impl Staging {
 
     pub fn place(self, root: &Path, destination: &Path, updating: bool) -> Result<(), Error> {
         if !updating {
+            let remnant = set_aside_remnant(root, destination)?;
             if destination.symlink_metadata().is_ok() { return Err(Error::Exists); }
-            return crate::extensions::recovery::place(&self.0, destination).map_err(Error::Io);
+            return crate::extensions::recovery::place(&self.0, destination).map_err(|error| {
+                if let Some(remnant) = remnant { let _ = crate::extensions::recovery::place(&remnant, destination); }
+                Error::Io(error)
+            });
         }
         let backup = Self::create(root, crate::extensions::recovery::PREFIX)?;
         crate::extensions::recovery::record(root, &backup.0, destination, &self.0)?;
@@ -184,6 +190,24 @@ impl Staging {
         }
         Ok(())
     }
+}
+
+pub fn discard(root: &Path, directory: &Path) -> Result<(), Error> {
+    let removed = Staging::create(root, REMOVED_PREFIX)?;
+    fs::rename(directory, removed.0.join("original")).map_err(Error::Io)
+}
+
+fn set_aside_remnant(root: &Path, destination: &Path) -> Result<Option<PathBuf>, Error> {
+    let missing = |path: &Path| path.symlink_metadata().is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+    if !destination.symlink_metadata().is_ok_and(|kind| kind.is_dir()) || !missing(&destination.join(MANIFEST)) { return Ok(None); }
+    let kept = std::mem::ManuallyDrop::new(Staging::create(root, REMNANT_PREFIX)?);
+    let original = kept.0.join("original");
+    if let Err(error) = fs::rename(destination, &original) {
+        let _ = fs::remove_dir(&kept.0);
+        return Err(error.into());
+    }
+    tracing::warn!("moved an incomplete extension folder to {}", original.display());
+    Ok(Some(original))
 }
 
 impl Drop for Staging {

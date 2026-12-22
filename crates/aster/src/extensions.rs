@@ -1,5 +1,5 @@
 use aster_core::extension_error::ExtensionError as Error;
-use crate::extension_package::{MAX_ARCHIVE, STAGING_PREFIX, Package};
+use crate::extension_package::{MAX_ARCHIVE, REMOVED_PREFIX, STAGING_PREFIX, Package};
 use crate::extension_process::{CommandError, Process, Update};
 use aster_core::config::CustomScheme;
 use aster_core::extensions::{CatalogEntry, Installed, Reply, Request, Snapshot, Status, https_url};
@@ -308,7 +308,11 @@ impl State {
         let destination = existing.map_or_else(|| root.join(&id), |entry| entry.directory.clone());
         let stage = package.stage(root)?;
         stop_all(self.mounted.remove(&id));
-        stage.place(root, &destination, existing.is_some())
+        stage.place(root, &destination, existing.is_some())?;
+        if let Some(previous) = existing {
+            if let Err(error) = crate::extension_grants::take(Some(root), &(&previous.manifest).into()) { tracing::warn!("permissions of the previous {id} version: {error}"); }
+        }
+        Ok(())
     }
 
     fn remove(&mut self, root: Option<&Path>, id: &str) -> Result<(), Error> {
@@ -321,7 +325,12 @@ impl State {
         let manifest = aster_ext::Manifest::parse_checked(&read_text(&path, MANIFEST)?).map_err(Error::Manifest)?;
         if manifest.id != id { return Err(Error::Changed); }
         stop_all(self.mounted.remove(id));
-        fs::remove_dir_all(path).map_err(Error::Io)
+        let grant = aster_core::extensions::Grant::from(&manifest);
+        let record = crate::extension_grants::take(Some(root), &grant)?;
+        crate::extension_package::discard(root, &path).inspect_err(|_| {
+            let Some(record) = &record else { return };
+            if let Err(error) = crate::extension_grants::restore(Some(root), &grant, record) { tracing::warn!("permissions of {id}: {error}"); }
+        })
     }
 
     fn open_folder<P: Platform>(&self, root: Option<&Path>, id: Option<&str>) -> Result<(), Error> {
@@ -411,6 +420,10 @@ fn scan_locked(root: &Path, disabled: &[String]) -> Registry {
         };
         if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(recovery::PREFIX)) {
             backups.push(path);
+            continue;
+        }
+        if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(REMOVED_PREFIX)) {
+            if let Err(error) = fs::remove_dir_all(&path) { tracing::warn!("{}: {error}", path.display()); }
             continue;
         }
         if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(STAGING_PREFIX)) || !direct_subdirectory(root, &path) {

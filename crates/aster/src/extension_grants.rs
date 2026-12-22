@@ -36,6 +36,19 @@ pub fn save(root: Option<&Path>, grant: &Grant, allow: bool) -> io::Result<()> {
     aster_platform::atomic_file::write::<crate::Native>(&target, &bytes)
 }
 
+pub fn take(root: Option<&Path>, grant: &Grant) -> io::Result<Option<Vec<u8>>> {
+    let target = path(root, grant)?;
+    match fs::read(&target) {
+        Ok(record) => fs::remove_file(target).map(|()| Some(record)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn restore(root: Option<&Path>, grant: &Grant, record: &[u8]) -> io::Result<()> {
+    aster_platform::atomic_file::write::<crate::Native>(&path(root, grant)?, record)
+}
+
 #[cfg(test)]
 #[path = "../test/extension_grants.rs"]
 mod tests;
