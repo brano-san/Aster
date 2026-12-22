@@ -688,7 +688,14 @@ impl WindowSystem for LinuxWindows {
             ready.store(true, Ordering::Release);
             ready_waker.wake();
         }));
-        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, shortcut: None, hotkey_tx, hotkeys, notification_tx, notification_events, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, transfers: Transfers::default(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, setting_changes, settings: Rc::default() };
+        let session_ended = Arc::new(AtomicBool::new(false));
+        let ended = session_ended.clone();
+        let end_waker = waker.clone();
+        crate::session_end::watch(move || {
+            ended.store(true, Ordering::Release);
+            end_waker.wake();
+        });
+        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, shortcut: None, hotkey_tx, hotkeys, notification_tx, notification_events, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, transfers: Transfers::default(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, setting_changes, settings: Rc::default(), session_ended };
         self.event_loop.run_on_demand_ext().ok_or_else(|| PlatformError::new(-1, "event loop cannot run on demand"))?.run_app_on_demand(&mut app).map_err(|e| PlatformError::new(-1, format!("event loop: {e}")))?;
         app.error.map_or(Ok(()), Err)
     }
@@ -722,6 +729,7 @@ struct Loop<H> {
     accessibility_refresh: Arc<AtomicBool>,
     setting_changes: mpsc::Receiver<Setting>,
     settings: Rc<Settings>,
+    session_ended: Arc<AtomicBool>,
     monitors: Vec<Monitor>,
     next_monitor_scan: Option<Instant>,
     transfers: Transfers,
@@ -916,6 +924,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             }
             for command in commands {
                 match command {
+                    Command::Open(_, request) if self.session_ended.load(Ordering::Acquire) => self.handler.open_failed(request),
                     Command::Open(opts, request) => self.open(el, opts, request),
                     Command::Shortcut(key, report) => {
                         let tx = self.hotkey_tx.clone();
@@ -1074,6 +1083,14 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                     Err(error) => tracing::error!("capture input: {error}"),
                 }
             }
+        }
+    }
+
+    fn end_session(&mut self) {
+        self.waiting = None;
+        for node in &self.nodes {
+            self.handler.event(&node.window, Event::SessionEnding);
+            self.commands.borrow_mut().push(Command::Close(node.window.id));
         }
     }
 
@@ -1252,6 +1269,10 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
                 }
                 self.handler.event(&node.window, Event::Accessibility(action));
             }
+        }
+        if self.session_ended.load(Ordering::Acquire) {
+            self.end_session();
+            return self.settle(el);
         }
         if !self.nodes.is_empty() { self.handler.before_wake(); }
         targets.dispatch_with(&self.nodes, |node| node.window.id, |node, full| {

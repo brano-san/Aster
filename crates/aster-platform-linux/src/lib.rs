@@ -30,6 +30,7 @@ pub mod handover;
 pub mod serial;
 pub mod serial_ports;
 mod shells;
+mod session_end;
 mod session_info;
 mod text;
 mod thunar;
