@@ -2837,3 +2837,32 @@ fn vault_rows_wrap_their_text_in_narrow_windows() {
     assert!(page.hint_rows[&item].len() > 1);
     assert!(page.hint_rows[&item].concat().ends_with("credential store"));
 }
+
+#[test]
+fn a_reset_shortcut_stays_reset_after_reload() {
+    use crate::config::IncludedFile;
+    use crate::config_layers::SYSTEM;
+    let keys = "new-tab = ['F9']";
+    let include = |text: String| vec![IncludedFile::parse("base", &text).unwrap()];
+    let cases = [
+        ("main", format!("[hotkeys]\n{keys}"), vec![], false),
+        ("platform", format!("[{SYSTEM}.hotkeys]\n{keys}"), vec![], false),
+        ("both", format!("[hotkeys]\n{keys}\n[{SYSTEM}.hotkeys]\nnew-tab = ['F8']"), vec![], true),
+        ("included", String::new(), include(format!("[hotkeys]\n{keys}")), true),
+        ("included platform", String::new(), include(format!("[{SYSTEM}.hotkeys]\n{keys}")), true),
+        ("included and main", format!("[hotkeys]\nnew-tab = ['F8']"), include(format!("[hotkeys]\n{keys}")), true),
+    ];
+    let expected = crate::keymap::Keymap::new(&Default::default()).bindings_of(&Action::NewTab).cloned().collect::<Vec<_>>();
+    for (name, text, files, explicit) in cases {
+        let mut a = app();
+        a.set_config(Config::parse_with(&text, files.clone()).unwrap());
+        assert_ne!(a.keymap.bindings_of(&Action::NewTab).cloned().collect::<Vec<_>>(), expected);
+        a.set_shortcuts(Action::NewTab, None);
+        let text = a.take_effects().into_iter().find_map(|e| if let Effect::SaveConfig(text) = e { Some(text) } else { None }).unwrap();
+        let again = Config::parse_with(&text, files.clone()).unwrap();
+        assert_eq!(again.hotkeys.contains_key("new-tab"), explicit, "{name}: {text}");
+        assert_eq!(again.included, files);
+        a.set_config(again);
+        assert_eq!(a.keymap.bindings_of(&Action::NewTab).cloned().collect::<Vec<_>>(), expected, "{name}: {text}");
+    }
+}

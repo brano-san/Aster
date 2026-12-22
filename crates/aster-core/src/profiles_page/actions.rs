@@ -69,6 +69,8 @@ impl SettingsPage {
     }
 }
 
+fn inherited_defaults() -> String { t("Cannot clear type defaults set in multiple layers or an included file").into() }
+
 impl App {
     pub(crate) fn profile_rows(&self) -> Vec<ProfileRow> {
         let default = self.default_profile_ref().map(|p| p.id.clone());
@@ -377,13 +379,16 @@ impl App {
     }
 
 
-    fn reset_defaults(&mut self, kind: &'static str) {
+    pub(super) fn reset_defaults(&mut self, kind: &'static str) {
         if !self.confirm_profile_delete(format!("defaults/{kind}"), tf("Press Del again to reset {type} defaults", &[("type", kind_label(kind))])) { return; }
         if let Some(group) = self.settings.as_mut().and_then(|p| p.group_editor.as_mut()) {
             group.defaults.remove(kind);
         } else {
             let mut config = self.config.clone();
             config.profile_defaults.remove(kind);
+            if !config.keeps_profile_defaults() {
+                return self.toast(inherited_defaults(), crate::app::TOAST);
+            }
             self.persist_profiles(config);
         }
     }
@@ -430,10 +435,13 @@ impl App {
                     Ok(defaults) => defaults,
                     Err(error) => { editor.error = Some(error); return; }
                 };
+                if page.group_editor.is_none() {
+                    config.profile_defaults.insert(kind.into(), defaults.clone());
+                    if !config.keeps_profile_defaults() { editor.error = Some(inherited_defaults()); return; }
+                }
                 page.editor = None;
                 page.defaults_kind = None;
                 if let Some(group) = &mut page.group_editor { group.defaults.insert(kind.into(), defaults); return; }
-                config.profile_defaults.insert(kind.into(), defaults);
             } else {
                 let mut profile = match editor.profile_result() {
                     Ok(p) => p,

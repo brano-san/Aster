@@ -2135,6 +2135,7 @@ impl App {
     fn set_shortcuts(&mut self, action: Action, bindings: Option<Vec<String>>) {
         if self.config.read_only() { return self.warn_read_only_config(); }
         let mut config = self.config.clone();
+        let reset = bindings.is_none();
         match bindings {
             Some(b) => {
                 config.hotkeys.insert(action.id(), b);
@@ -2145,6 +2146,12 @@ impl App {
         }
         if config != self.config {
             self.set_config(config);
+            if reset && self.config.defined_below(&["hotkeys".to_owned(), action.id()]) {
+                let defaults = self.keymap.bindings_of(&action).map(format_binding).collect();
+                let mut config = self.config.clone();
+                config.hotkeys.insert(action.id(), defaults);
+                self.set_config(config);
+            }
             self.push_save_config();
         }
     }

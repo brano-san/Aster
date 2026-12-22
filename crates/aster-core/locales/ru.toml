@@ -65,6 +65,7 @@
 "Select text in the terminal and run “{command}”" = "Выделите текст в терминале и выполните «{command}»"
 "No snippets found" = "Сниппеты не найдены"
 "A snippet with that name already exists" = "Сниппет с таким именем уже существует"
+"Cannot clear type defaults set in multiple layers or an included file" = "Нельзя очистить параметры типа из нескольких слоёв или подключённого файла"
 "Cannot rename or delete a snippet defined in multiple layers or an included file" = "Нельзя переименовать или удалить сниппет из нескольких слоёв или подключённого файла"
 "Delete snippet {name}?" = "Удалить сниппет «{name}»?"
 "Parameter value" = "Значение параметра"

@@ -73,19 +73,25 @@ pub fn apply(table: &mut Table, system: &str) -> Result<Table, String> {
     Ok(active)
 }
 
-fn has_snippet(table: &Table, name: &str) -> bool {
-    table.get("snippets").and_then(|v| v.get(name)).is_some()
-}
-
 impl Config {
+    pub(crate) fn defined_below(&self, path: &[String]) -> bool {
+        let has = |table: &Table| lookup(table, path).is_some();
+        self.included.iter().any(|file| has(&file.table) || file.table.get(SYSTEM).and_then(Value::as_table).is_some_and(has))
+            || self.layers.as_ref().is_some_and(|layers| has(&layers.active) && has(&layers.main))
+    }
+
+    pub(crate) fn keeps_profile_defaults(&self) -> bool {
+        if self.layers.is_none() && self.included.is_empty() { return true; }
+        let filled = |config: &Config| config.profile_defaults.iter().filter(|(_, defaults)| **defaults != Default::default())
+            .map(|(kind, defaults)| (kind.clone(), defaults.clone())).collect::<Vec<_>>();
+        Config::parse_with(&self.to_text(), self.included.clone()).is_ok_and(|saved| filled(&saved) == filled(self))
+    }
+
     pub(crate) fn prepare_snippet_removal(&mut self, name: &str, rename: Option<&str>) -> bool {
-        if self.included.iter().any(|file| has_snippet(&file.table, name)
-            || file.table.get(SYSTEM).and_then(Value::as_table).is_some_and(|layer| has_snippet(layer, name))) {
-            return false;
-        }
+        let path = ["snippets".to_owned(), name.to_owned()];
+        if self.defined_below(&path) { return false; }
         let Some(layers) = self.layers.as_mut() else { return true };
-        if !has_snippet(&layers.active, name) { return true; }
-        if has_snippet(&layers.main, name) { return false; }
+        if lookup(&layers.active, &path).is_none() { return true; }
         if let Some(new) = rename {
             let layers = std::sync::Arc::make_mut(layers);
             let Some(main) = layers.main.get_mut(SYSTEM).and_then(Value::as_table_mut) else { return false };

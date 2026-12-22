@@ -642,3 +642,26 @@ fn a_group_without_a_declaration_is_listed_like_in_the_profile_picker() {
         assert_eq!(pick.group, listed(id).label(&page.groups));
     }
 }
+
+#[test]
+fn type_defaults_that_an_include_would_restore_are_not_reset_silently() {
+    use crate::config::{Config, IncludedFile};
+    use crate::config_layers::SYSTEM;
+    let text = "[profile-defaults.local]\ncwd='C:/base'";
+    let file = vec![IncludedFile::parse("base", text).unwrap()];
+    let both = format!("{text}\n[{SYSTEM}.profile-defaults.local]\ncwd='C:/top'");
+    for (name, text, files, removable) in [("main", text, vec![], true), ("both", both.as_str(), vec![], false), ("included", "", file, false)] {
+        let mut a = crate::support::ready(Config::parse_with(text, files.clone()).unwrap());
+        a.open_settings();
+        let before = a.config.profile_defaults.clone();
+        a.take_effects();
+        a.reset_defaults("local");
+        a.reset_defaults("local");
+        let saved = a.take_effects().into_iter().find_map(|e| if let crate::app::Effect::SaveConfig(text) = e { Some(text) } else { None });
+        assert_eq!(saved.is_some(), removable, "{name}");
+        assert_eq!(a.config.profile_defaults.is_empty(), removable, "{name}");
+        let again = saved.map_or_else(|| a.config.clone(), |text| Config::parse_with(&text, files).unwrap());
+        assert_eq!(again.profile_defaults, a.config.profile_defaults, "{name}");
+        if !removable { assert_eq!(a.config.profile_defaults, before); }
+    }
+}
