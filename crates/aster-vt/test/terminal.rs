@@ -1775,7 +1775,7 @@ fn row_shifting_never_splits_a_wide_character() {
     for (input, expected) in cases {
         let (mut t, _) = term(10, 2);
         t.feed(input.as_bytes());
-        grid::check(&t);
+        grid::check(&mut t);
         assert_eq!(wide_cells(&t, 0), expected, "{input:?}");
     }
 }
@@ -1797,14 +1797,14 @@ fn wide_erase_and_resize_invariants() {
         for step in [1, 3, input.len()] {
             let (mut t, _) = term(4, 4);
             for chunk in input.as_bytes().chunks(step) { t.feed_replay(chunk); }
-            grid::check(&t);
+            grid::check(&mut t);
             for width in [3, 8, 2, 4] {
                 t.resize(Size::new(width, 4));
-                grid::check(&t);
+                grid::check(&mut t);
             }
             for keep in [true, false] {
                 t.clear_display(keep);
-                grid::check(&t);
+                grid::check(&mut t);
             }
         }
     }
@@ -1844,7 +1844,7 @@ fn resizing_away_a_wrapped_wide_character_keeps_leading_spacers_at_the_edge() {
         if alt { terminal.feed_replay(b"\x1b[?1049h"); }
         terminal.resize(Size::new(50, 1));
         if alt { terminal.feed_replay(b"\x1b[?1049l"); }
-        grid::check(&terminal);
+        grid::check(&mut terminal);
         assert_eq!(terminal.screen_text().trim_end(), "abcde", "alt {alt}");
     }
 }
@@ -1902,7 +1902,7 @@ fn pending_wraps_do_not_outlive_the_edge_they_were_made_at() {
         t.resize(Size::new(8, 3));
         t.feed(after);
         assert_eq!(t.screen_text(), "abcdeX", "{before:?}");
-        grid::check(&t);
+        grid::check(&mut t);
     }
 }
 
