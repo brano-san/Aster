@@ -184,7 +184,7 @@ impl App {
         let name = workspace.name.clone();
         self.close_confirm = Some(crate::close::CloseConfirm {
             target: crate::close::CloseTarget::Workspace(name.clone()), programs: vec![workspace_label(name.as_deref()).into()],
-            ssh: false, button: 1, opened_at: self.clock(),
+            ssh: false, button: 1, heading: Vec::new(), opened_at: self.clock(),
         });
         self.overlay = None;
         self.dirty = true;

@@ -36,7 +36,7 @@ impl App {
         });
         if task.is_err() { return false; }
         self.close_probe = Some(Probe { target: target.clone(), panes, result });
-        self.close_confirm = Some(CloseConfirm { target, programs: Vec::new(), ssh: false, button: 1, opened_at: self.clock() });
+        self.close_confirm = Some(CloseConfirm { target, programs: Vec::new(), ssh: false, button: 1, heading: Vec::new(), opened_at: self.clock() });
         self.overlay = None;
         self.menu = None;
         self.dirty = true;

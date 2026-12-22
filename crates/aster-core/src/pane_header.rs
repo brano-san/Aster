@@ -112,7 +112,7 @@ impl App {
         let pid = old.pid.filter(|&pid| pid != 0 && old.exited.is_none() && self.config.terminal.confirm_close);
         self.pane_profile_probe = None;
         if self.config.ssh.warn_on_close && old.exited.is_none() && old.profile.ssh.is_some() {
-            self.close_confirm = Some(CloseConfirm { target, programs: Vec::new(), ssh: true, button: 0, opened_at: self.clock() });
+            self.close_confirm = Some(CloseConfirm { target, programs: Vec::new(), ssh: true, button: 0, heading: Vec::new(), opened_at: self.clock() });
             self.dirty = true;
             return;
         }
@@ -137,7 +137,7 @@ impl App {
         } else {
             self.menu = None;
             self.commit_pane_rename();
-            self.close_confirm = Some(CloseConfirm { target: probe.target, programs: Vec::new(), ssh: false, button: 0, opened_at: self.clock() });
+            self.close_confirm = Some(CloseConfirm { target: probe.target, programs: Vec::new(), ssh: false, button: 0, heading: Vec::new(), opened_at: self.clock() });
             self.dirty = true;
         }
         true

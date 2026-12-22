@@ -73,6 +73,7 @@ pub struct CloseConfirm {
     pub programs: Vec<String>,
     pub ssh: bool,
     pub button: usize,
+    pub(crate) heading: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,18 +81,22 @@ pub struct CloseGeometry {
     pub frame: Rect,
     pub title: Rect,
     pub list: Rect,
+    pub listed: usize,
     pub buttons: [Rect; 2],
 }
 
 pub fn geometry(content: Rect, s: f32, confirm: &CloseConfirm) -> CloseGeometry {
-    let shown = confirm.programs.len().min(LISTED) + usize::from(confirm.programs.len() > LISTED);
     let w = (440.0 * s).min(content.w - 32.0 * s).max(220.0 * s).round();
     let pad = (16.0 * s).round();
-    let title_h = (28.0 * s).round();
     let row = (20.0 * s).round();
-    let list_h = shown as f32 * row;
+    let title_h = (28.0 * s).round() + confirm.heading.len().saturating_sub(1) as f32 * row;
     let button_h = (32.0 * s).round();
-    let h = pad + title_h + (6.0 * s).round() + list_h + pad + button_h + pad;
+    let fixed_h = pad + title_h + (6.0 * s).round() + pad + button_h + pad;
+    let room = ((content.h - 24.0 * s - fixed_h) / row).max(0.0) as usize;
+    let count = confirm.programs.len();
+    let listed = if count <= LISTED.min(room) { count } else { LISTED.min(room.saturating_sub(1)) };
+    let list_h = (listed + usize::from(count > listed)) as f32 * row;
+    let h = fixed_h + list_h;
     let x = (content.x + (content.w - w) / 2.0).round();
     let y = (content.y + ((content.h - h) / 3.0).max(12.0 * s)).round();
     let frame = Rect::new(x, y, w, h);
@@ -102,7 +107,7 @@ pub fn geometry(content: Rect, s: f32, confirm: &CloseConfirm) -> CloseGeometry 
     let by = list.bottom() + pad;
     let cancel = Rect::new(frame.right() - pad - bw, by, bw, button_h);
     let close = Rect::new(cancel.x - gap - bw, by, bw, button_h);
-    CloseGeometry { frame, title, list, buttons: [close, cancel] }
+    CloseGeometry { frame, title, list, listed, buttons: [close, cancel] }
 }
 
 impl App {
@@ -288,7 +293,7 @@ impl App {
         }
         self.overlay = None;
         self.menu = None;
-        self.close_confirm = Some(CloseConfirm { target, programs, ssh, button: 0, opened_at: self.clock() });
+        self.close_confirm = Some(CloseConfirm { target, programs, ssh, button: 0, heading: Vec::new(), opened_at: self.clock() });
         self.dirty = true;
     }
 

@@ -219,3 +219,26 @@ fn watch_rearms_after_move_or_undo() {
         assert!(owner.tabs.iter().any(|t| t.command_watch == CommandWatch::Finished));
     }
 }
+
+#[test]
+fn a_long_question_wraps_and_a_low_window_keeps_the_buttons_inside() {
+    crate::i18n::set_language("ru");
+    let mut a = app(1);
+    a.set_viewport(404, 312, 1.0);
+    a.chrome = a.tab_chrome();
+    a.confirm_programs(CloseTarget::Tabs(vec![a.focused_pane().unwrap()]), (0..9).map(|i| format!("p{i}")).collect());
+    let single = a.close_geometry().unwrap();
+    let mut g = aster_gfx::text::Gfx::new(crate::support::Mono, 512);
+    a.frame(&mut g, false);
+    let heading = a.close_confirm().unwrap().heading.clone();
+    assert!(heading.len() > 1);
+    assert_eq!(heading.concat(), crate::i18n::t("Close the tab? These programs are still running:"));
+    let geo = a.close_geometry().unwrap();
+    assert!(heading.iter().all(|line| line.chars().count() as f32 * 8.0 <= geo.title.w));
+    assert!(geo.title.h > single.title.h);
+    assert!(geo.listed < 6 && geo.listed > 0);
+    assert!(geo.list.y >= geo.title.bottom());
+    assert!(geo.frame.bottom() <= a.chrome.content.bottom());
+    assert!(geo.buttons.iter().all(|b| b.y >= geo.list.bottom() && b.bottom() <= a.chrome.content.bottom()));
+    crate::i18n::set_language("en");
+}

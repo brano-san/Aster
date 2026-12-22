@@ -2755,19 +2755,12 @@ impl App {
     }
 
     fn draw_close<B: TextBackend>(&mut self, g: &mut Gfx<B>) {
-        use crate::close::{CloseTarget, BUTTONS, LISTED};
+        use crate::close::{CloseTarget, BUTTONS};
         let layer = Layer::Close;
         let from = self.layers.start(&mut g.dl, layer, self.close_confirm.as_ref().map(|confirm| confirm.opened_at), POP);
         let Some(geo) = self.close_geometry() else { return };
         let Some(confirm) = self.close_confirm.as_ref() else { return };
         let s = self.ui();
-        let theme = self.theme;
-        let radius = (8.0 * s).round();
-        let line = (1.0 * s).round().max(1.0);
-        g.dl.rect(self.chrome.content, theme.shadow.alpha(0x40));
-        g.dl.shadow(Rect::new(geo.frame.x, geo.frame.y + 6.0 * s, geo.frame.w, geo.frame.h), theme.shadow, radius, (18.0 * s).round());
-        g.dl.round_rect(geo.frame, theme.overlay, radius);
-        g.dl.outline(geo.frame, theme.overlay_border, radius, line);
         let title = FontStyle::new(FontFamily::Ui, (14.0 * s).round(), true);
         let heading = match confirm.target {
             _ if self.close_probe.is_some() => t("Checking running programs…"),
@@ -2781,19 +2774,32 @@ impl App {
             CloseTarget::Tabs(_) => t("Close the tab? These programs are still running:"),
             CloseTarget::Window => t("Close the window? These programs are still running:"),
         };
-        let ty = baseline(g, geo.title, title);
-        g.text(geo.title.x, ty, heading, title, theme.text, geo.title.w);
-        let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
+        let heading = wrapped_info(g, heading, title, geo.title.w);
+        if let Some(confirm) = self.close_confirm.as_mut() { confirm.heading = heading; }
+        let Some(geo) = self.close_geometry() else { return };
+        let Some(confirm) = self.close_confirm.as_ref() else { return };
+        let theme = self.theme;
+        let radius = (8.0 * s).round();
+        let line = (1.0 * s).round().max(1.0);
+        g.dl.rect(self.chrome.content, theme.shadow.alpha(0x40));
+        g.dl.shadow(Rect::new(geo.frame.x, geo.frame.y + 6.0 * s, geo.frame.w, geo.frame.h), theme.shadow, radius, (18.0 * s).round());
+        g.dl.round_rect(geo.frame, theme.overlay, radius);
+        g.dl.outline(geo.frame, theme.overlay_border, radius, line);
         let row = (20.0 * s).round();
-        for (k, name) in confirm.programs.iter().take(LISTED).enumerate() {
+        for (k, text) in confirm.heading.iter().enumerate() {
+            let ty = baseline(g, Rect::new(geo.title.x, geo.title.y + k as f32 * row, geo.title.w, (28.0 * s).round()), title);
+            g.text(geo.title.x, ty, text, title, theme.text, geo.title.w);
+        }
+        let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
+        for (k, name) in confirm.programs.iter().take(geo.listed).enumerate() {
             let r = Rect::new(geo.list.x, geo.list.y + k as f32 * row, geo.list.w, row);
             let y = baseline(g, r, ui);
             g.text(r.x + (8.0 * s).round(), y, name, ui, theme.text_dim, r.w);
         }
-        if confirm.programs.len() > LISTED {
-            let r = Rect::new(geo.list.x, geo.list.y + LISTED as f32 * row, geo.list.w, row);
+        if confirm.programs.len() > geo.listed {
+            let r = Rect::new(geo.list.x, geo.list.y + geo.listed as f32 * row, geo.list.w, row);
             let y = baseline(g, r, ui);
-            g.text(r.x + (8.0 * s).round(), y, &tf("and {count} more", &[("count", &(confirm.programs.len() - LISTED).to_string())]), ui, theme.text_dim, r.w);
+            g.text(r.x + (8.0 * s).round(), y, &tf("and {count} more", &[("count", &(confirm.programs.len() - geo.listed).to_string())]), ui, theme.text_dim, r.w);
         }
         let (mx, my) = self.layer_mouse(Owner::Close);
         for (i, r) in geo.buttons.iter().enumerate() {
