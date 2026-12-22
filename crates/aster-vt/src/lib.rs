@@ -167,6 +167,8 @@ pub type OutputObserver = Box<dyn FnMut(&[u8]) -> bool + Send + Sync>;
 pub struct Terminal {
     history_coordinates: (u64, i64),
     term: Term<Listener>,
+    untouched: bool,
+    resolved_selection: std::cell::Cell<Option<(u64, Option<SelectionRange>)>>,
     parser: utf8_boundary::WholeCharProcessor,
     sync_watched: bool,
     pending_clear: Option<bool>,
@@ -253,12 +255,15 @@ impl FrameSelection {
     }
 }
 
+#[cfg(test)]
+std::thread_local!(static RESOLVED_SELECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 impl Terminal {
     pub fn new(size: Size, options: Options, sink: Sink) -> Self {
         let size = Size::new(size.cols, size.rows);
         let cell = Arc::new(AtomicU32::new(0));
         let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default(), colors: Arc::default() };
-        Self { history_coordinates: (0, 0), term: Term::new(config(&options), &size, listener.clone()), parser: Default::default(), sync_watched: false, pending_clear: None, size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), batch: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, grid_mask: Default::default(), protected_output: None }
+        Self { history_coordinates: (0, 0), term: Term::new(config(&options), &size, listener.clone()), untouched: true, resolved_selection: Default::default(), parser: Default::default(), sync_watched: false, pending_clear: None, size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), batch: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, grid_mask: Default::default(), protected_output: None }
     }
 
     fn copy_input_policy(&self, fresh: &mut Self) {
@@ -344,6 +349,7 @@ impl Terminal {
         grid.cursor.point = point;
         grid.saved_cursor = grid.cursor.clone();
         std::mem::swap(fresh.term.grid_mut(), grid);
+        fresh.untouched = false;
         self.archive.shrink(&mut fresh.term, fresh.options.scrollback, self.protected_output.as_deref());
         fresh.term.grid_mut().update_history(fresh.options.scrollback);
         fresh.multiplexer_integration = self.multiplexer_integration;
@@ -630,6 +636,7 @@ impl Terminal {
     }
 
     fn parse_output(&mut self, bytes: &[u8], saved: bool, output_seq: u64, private: bool) {
+        self.untouched = false;
         let replaying = self.listener.replaying.load(Ordering::Relaxed);
         if self.graphics_stream.replaying && !replaying {
             self.listener.replaying.store(true, Ordering::Relaxed);
@@ -863,18 +870,33 @@ impl Terminal {
             if let Some(recording) = &mut self.recording {
                 recording.push(fixture::Step::Resize { size, redraw_prompt });
             }
-            if redraw_prompt { self.marks.clear_prompt_before_resize(&mut self.term); }
-            let alt = self.mode().contains(TermMode::ALT_SCREEN);
-            let selection = self.term.selection.take_if(|_| alt && size.cols == self.size.cols);
-            let scrolled = if alt { (self.term.grid().cursor.point.line.0 + 1 - size.rows as i32).max(0) } else { 0 };
-            let rows = Line(0)..Line(self.size.rows as i32);
-            self.graphics.shift(true, 0..rows.end.0, -scrolled, 0);
-            self.with_primary(|t| t.resize_grid(size));
-            if let Some(selection) = selection { self.term.selection = selection.rotate(&self.term, &rows, scrolled); }
+            if self.untouched && self.term.selection.is_none() {
+                self.rebuild_empty(size);
+            } else {
+                self.resize_contents(size, redraw_prompt);
+            }
             self.scroll_region = 0..size.rows as i32;
             if let Some(found) = self.search.as_mut() { found.reset_index(); }
             self.bump();
         }
+    }
+
+    fn rebuild_empty(&mut self, size: Size) {
+        let focused = self.term.is_focused;
+        self.term = Term::new(config(&self.options), &size, self.listener.clone());
+        self.term.is_focused = focused;
+        self.size = size;
+    }
+
+    fn resize_contents(&mut self, size: Size, redraw_prompt: bool) {
+        if redraw_prompt { self.marks.clear_prompt_before_resize(&mut self.term); }
+        let alt = self.mode().contains(TermMode::ALT_SCREEN);
+        let selection = self.term.selection.take_if(|_| alt && size.cols == self.size.cols);
+        let scrolled = if alt { (self.term.grid().cursor.point.line.0 + 1 - size.rows as i32).max(0) } else { 0 };
+        let rows = Line(0)..Line(self.size.rows as i32);
+        self.graphics.shift(true, 0..rows.end.0, -scrolled, 0);
+        self.with_primary(|t| t.resize_grid(size));
+        if let Some(selection) = selection { self.term.selection = selection.rotate(&self.term, &rows, scrolled); }
     }
 
     fn resize_grid(&mut self, size: Size) {
@@ -949,14 +971,27 @@ impl Terminal {
     }
 
     pub fn frame_cursor_selection(&self) -> (Cursor, FrameSelection) {
-        let content = self.term.renderable_content();
-        let p = content.cursor.point;
-        let line = p.line.0 + content.display_offset as i32;
-        let visible = (0..self.size.rows as i32).contains(&line);
-        let shape = if visible { content.cursor.shape } else { CursorShape::Hidden };
+        let mut p = self.term.grid().cursor.point;
+        if self.term.grid()[p].flags.contains(Flags::WIDE_CHAR_SPACER) { p.column -= 1; }
+        let line = p.line.0 + self.display_offset() as i32;
+        let visible = self.mode().contains(TermMode::SHOW_CURSOR) && (0..self.size.rows as i32).contains(&line);
+        let shape = if visible { self.term.cursor_style().shape } else { CursorShape::Hidden };
         let wide = self.term.grid()[p].flags.contains(Flags::WIDE_CHAR);
         let cursor = Cursor { line: line.max(0) as usize, col: p.column.0, shape, wide };
-        (cursor, FrameSelection { range: content.selection, offset: content.display_offset, cols: self.size.cols })
+        (cursor, self.frame_selection())
+    }
+
+    fn frame_selection(&self) -> FrameSelection {
+        let range = self.resolved_selection.get().filter(|(seq, _)| *seq == self.seq).map_or_else(|| {
+            let range = self.term.selection.as_ref().and_then(|selection| {
+                #[cfg(test)]
+                RESOLVED_SELECTIONS.set(RESOLVED_SELECTIONS.get() + 1);
+                selection.to_range(&self.term)
+            });
+            self.resolved_selection.set(Some((self.seq, range)));
+            range
+        }, |(_, range)| range);
+        FrameSelection { range, offset: self.display_offset(), cols: self.size.cols }
     }
 
     pub fn row_generations(&mut self) -> &[u64] {
@@ -973,8 +1008,7 @@ impl Terminal {
     }
 
     pub fn selected_columns(&self, line: usize) -> Option<(usize,usize)> {
-        let range = self.term.selection.as_ref()?.to_range(&self.term);
-        FrameSelection { range, offset: self.display_offset(), cols: self.size.cols }.columns(line)
+        self.frame_selection().columns(line)
     }
 
     pub fn visible_row(&self, line: usize, f: impl FnMut(VisibleCell<'_>)) {

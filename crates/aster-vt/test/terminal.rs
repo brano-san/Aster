@@ -2021,3 +2021,62 @@ fn moving_back_a_tab_ends_a_pending_wrap() {
     grid::check(&mut t);
     assert_eq!(t.screen_text(), "abcdefghXj");
 }
+
+#[test]
+fn the_first_resize_of_an_untouched_terminal_equals_one_created_at_that_size() {
+    let options = Options { scrollback: 7, ..Options::default() };
+    for size in [Size::new(136, 47), Size::new(40, 10)] {
+        let (mut resized, _) = term(80, 24);
+        resized.set_focus(true);
+        resized.set_options(options.clone());
+        resized.resize(size);
+        let sink: Sink = Arc::new(|_| {});
+        let mut created = Terminal::new(size, options.clone(), sink);
+        for t in [&mut resized, &mut created] {
+            t.feed(b"\x1b[31mred\x1b[0m\tafter tab\r\n\x1b[?1049h\x1b[5;3Halternate\x1b[?1049l");
+            for i in 0..60 { t.feed(format!("line {i}\r\n").as_bytes()); }
+        }
+        assert!(resized.term.is_focused);
+        assert_eq!(resized.size(), size);
+        assert_eq!(resized.history(), created.history());
+        assert_eq!(resized.buffer_text(), created.buffer_text());
+        assert_eq!(resized.mode(), created.mode());
+        assert_eq!(resized.frame_cursor_selection().0, created.frame_cursor_selection().0);
+    }
+}
+
+#[test]
+fn output_before_the_first_resize_survives_it() {
+    for output in [&b"prompt$ "[..], b"\x1b[?2004h", b"\x1b[4mx\r\ny"] {
+        let (mut t, _) = term(80, 24);
+        t.feed(output);
+        let (text, mode, cursor) = (t.screen_text(), t.mode(), t.frame_cursor_selection().0);
+        t.resize(Size::new(136, 47));
+        assert_eq!((t.screen_text(), t.mode(), t.frame_cursor_selection().0), (text, mode, cursor));
+    }
+}
+
+#[test]
+fn an_unpaired_bracket_selection_is_searched_once_until_something_changes() {
+    let (mut t, _) = term(20, 5);
+    for i in 0..200 { t.feed(format!("line {i}\r\n").as_bytes()); }
+    t.feed(b"end)");
+    let at = t.frame_cursor_selection().0;
+    let point = t.viewport_point(at.line, at.col - 1);
+    t.start_selection(SelectionType::Semantic, point, Side::Left);
+    RESOLVED_SELECTIONS.set(0);
+    let selected: Vec<_> = (0..5).map(|line| t.selected_columns(line)).collect();
+    let range = t.term.selection.as_ref().unwrap().to_range(&t.term).unwrap();
+    let expected = Some((range.start.column.0, range.end.column.0));
+    assert_eq!(selected[at.line], expected);
+    assert_eq!(selected.iter().flatten().count(), 1);
+    for _ in 0..3 { t.frame_cursor_selection(); }
+    assert_eq!(RESOLVED_SELECTIONS.get(), 1);
+    t.scroll(Scroll::Delta(1));
+    t.scroll(Scroll::Bottom);
+    t.feed(b"\r\nmore");
+    assert_eq!(t.selected_columns(at.line - 1), expected);
+    assert!(RESOLVED_SELECTIONS.get() > 1);
+    t.clear_selection();
+    assert!((0..5).all(|line| t.selected_columns(line).is_none()));
+}

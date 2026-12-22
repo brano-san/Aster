@@ -24,6 +24,7 @@ pub fn benchmarks() -> Vec<Bench> {
         feed("vt/feed_osc", "\x1b]2;build status\x07\x1b]8;id=src;https://example.invalid/src/42\x1b\\src/42\x1b]8;;\x1b\\\r\n", 0),
         Bench::new("vt/feed_64k_block", feed_block),
         Bench::new("vt/resize_reflow", reflow),
+        Bench::new("vt/first_resize", first_resize),
         Bench::new("vt/visible_cells", visible),
         Bench::new("vt/search_first", |scale| search(scale, "issue 00", false)),
         Bench::new("vt/search_refined", |scale| search(scale, "issue 00", true)),
@@ -121,6 +122,14 @@ fn stream(scale: Scale, text: &str, scrollback: usize) -> Work {
         for chunk in black_box(bytes.as_bytes()).chunks(8192) { term.feed(chunk); }
         black_box(&term);
     }).throughput(len)
+}
+
+fn first_resize(_: Scale) -> Work {
+    Work::new(|| {
+        let mut term = terminal(80, 24, 10_000);
+        term.resize(Size::new(136, 47));
+        black_box(&term);
+    })
 }
 
 fn reflow(scale: Scale) -> Work {
