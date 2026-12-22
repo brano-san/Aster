@@ -3337,7 +3337,7 @@ impl App {
                     self.cancel_quick_selection();
                     self.mru.cancel();
                     if let Some(editor) = &mut self.paste_editor { editor.dragging = false; }
-                    if matches!(self.drag, Drag::Select { .. } | Drag::Pointer(_, _)) { self.drag = Drag::None; }
+                    self.end_drag();
                     self.dirty = true;
                 }
                 self.focused = f;
@@ -3779,7 +3779,20 @@ impl App {
         (line, col, side)
     }
 
-    fn report(&mut self, pane: PaneId, rect: Rect, action: MouseAction, x: f32, y: f32, mods: Mods) -> bool {
+    fn end_drag(&mut self) {
+        match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::Report { pane, button } => {
+                let (x, y) = self.mouse;
+                if let Some(rect) = self.layout.panes.iter().find(|(id, _)| *id == pane).map(|(_, r)| *r) {
+                    self.report(pane, rect, MouseAction::Release(button), x, y, Mods::NONE);
+                }
+            }
+            Drag::SidebarResize { width } => self.save_sidebar_width(width),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn report(&mut self, pane: PaneId, rect: Rect, action: MouseAction, x: f32, y: f32, mods: Mods) -> bool {
         let Some(p) = self.panes.get(&pane) else { return false };
         let mode = p.terminal.lock().mode();
         if !mode.intersects(TermMode::MOUSE_MODE) || (matches!(action, MouseAction::Motion(None)) && self.pane_header(pane, rect).contains(x, y)) {

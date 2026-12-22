@@ -4966,3 +4966,54 @@ fn a_restart_drops_the_old_session_without_reporting_its_command() {
 
 #[path = "random_events.rs"]
 mod random_events;
+
+#[test]
+fn losing_focus_ends_every_drag_once() {
+    let written = |a: &mut App| a.take_effects().into_iter().filter_map(|e| if let Effect::Write { bytes, .. } = e { Some(bytes) } else { None }).collect::<Vec<_>>();
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let pane = a.focused_pane().unwrap();
+    a.terminal(pane).unwrap().lock().feed(b"\x1b[?1002h\x1b[?1006h");
+    a.on_event(Event::Focus(true));
+    let (x, y) = (a.chrome.content.x + 60.0, a.chrome.content.y + 60.0);
+    a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
+    assert!(matches!(a.drag, Drag::Report { .. }));
+    written(&mut a);
+    a.on_event(Event::Focus(false));
+    let sent = written(&mut a);
+    assert_eq!(sent.iter().filter(|bytes| bytes.starts_with(b"\x1b[<") && bytes.ends_with(b"m")).count(), 1, "{sent:?}");
+    a.on_event(Event::MouseMove { x: x + 40.0, y });
+    a.on_event(Event::MouseUp { x: x + 40.0, y, button: MouseButton::Left });
+    assert!(written(&mut a).is_empty());
+
+    a.drag = Drag::SidebarResize { width: 333.0 };
+    a.on_event(Event::Focus(false));
+    assert_eq!(a.drag, Drag::None);
+    assert_eq!(a.config.appearance.profile_sidebar_width, 333.0);
+    a.on_event(Event::MouseMove { x: 500.0, y });
+    assert_eq!(a.config.appearance.profile_sidebar_width, 333.0);
+
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let (tabs, order) = (a.tabs.len(), a.tabs.iter().map(|t| t.focus).collect::<Vec<_>>());
+    a.take_effects();
+    for drag in [
+        Drag::Tab { index: 0, start: (20.0, 10.0), grab: (3.0, 3.0), moved: true },
+        Drag::Pane { pane, start: (20.0, 10.0), moved: true },
+        Drag::TabClose(0),
+        Drag::Button(HitArea::Close),
+        Drag::Plus,
+        Drag::SnippetResize,
+        Drag::TerminalScrollbar { pane, grab: 1.0 },
+    ] {
+        a.drag = drag.clone();
+        a.on_event(Event::Focus(false));
+        assert_eq!(a.drag, Drag::None, "{drag:?} goes on without focus");
+        a.on_event(Event::MouseMove { x: 5000.0, y: 5000.0 });
+        a.on_event(Event::MouseUp { x: 5000.0, y: 5000.0, button: MouseButton::Left });
+        assert_eq!(a.tabs.len(), tabs);
+        assert_eq!(a.tabs.iter().map(|t| t.focus).collect::<Vec<_>>(), order);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::MovePaneWindow { .. })), "{drag:?} was finished");
+    }
+}
