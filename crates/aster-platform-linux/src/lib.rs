@@ -4,7 +4,7 @@ mod accessibility;
 mod graphics_file;
 mod poll;
 mod power;
-mod animations;
+mod system_settings;
 mod autostart;
 mod capture;
 mod child_env;

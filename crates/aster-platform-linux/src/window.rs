@@ -1,4 +1,5 @@
 use crate::accessibility::Bridge;
+use crate::system_settings::{Setting, Settings};
 use aster_core::config::WindowFrame;
 use aster_core::accessibility::{Action as AccessibilityAction, Tree as AccessibilityTree};
 use aster_core::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, PasteTarget, Preedit};
@@ -97,6 +98,7 @@ pub struct LinuxWindow {
     position: Cell<Option<(i32, i32)>>,
     translucent: bool,
     blur_requested: Cell<bool>,
+    settings: Rc<Settings>,
 }
 
 impl Drop for LinuxWindow {
@@ -316,7 +318,7 @@ impl Window for LinuxWindow {
     }
 
     fn is_dark_mode(&self) -> bool {
-        self.raw.theme().is_none_or(|t| t == Theme::Dark)
+        self.settings.dark.get()
     }
 
     fn set_dark(&self, dark: bool) {
@@ -665,13 +667,13 @@ impl WindowSystem for LinuxWindows {
         let commands = Rc::new(RefCell::new(commands));
         let (hotkey_tx, hotkeys) = mpsc::channel();
         let (notification_tx, notification_events) = mpsc::channel();
-        let (animation_tx, animation_result) = mpsc::channel();
+        let (setting_tx, setting_changes) = mpsc::channel();
         let waker = self.waker();
-        let animation_waker = waker.clone();
-        let _ = std::thread::Builder::new().name("aster-animations".into()).spawn(move || {
-            if animation_tx.send(crate::animations::read()).is_ok() {
-                animation_waker.wake();
-            }
+        let setting_waker = waker.clone();
+        crate::system_settings::watch(move |setting| {
+            let sent = setting_tx.send(setting).is_ok();
+            if sent { setting_waker.wake(); }
+            sent
         });
         let (action_tx, accessibility_actions) = mpsc::sync_channel(256);
         let accessibility_refresh = Arc::new(AtomicBool::new(false));
@@ -686,7 +688,7 @@ impl WindowSystem for LinuxWindows {
             ready.store(true, Ordering::Release);
             ready_waker.wake();
         }));
-        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, shortcut: None, hotkey_tx, hotkeys, notification_tx, notification_events, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, transfers: Transfers::default(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, animation_result, system_animations: true };
+        let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, shortcut: None, hotkey_tx, hotkeys, notification_tx, notification_events, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, transfers: Transfers::default(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, setting_changes, settings: Rc::default() };
         self.event_loop.run_on_demand_ext().ok_or_else(|| PlatformError::new(-1, "event loop cannot run on demand"))?.run_app_on_demand(&mut app).map_err(|e| PlatformError::new(-1, format!("event loop: {e}")))?;
         app.error.map_or(Ok(()), Err)
     }
@@ -718,8 +720,8 @@ struct Loop<H> {
     accessibility: Arc<Bridge>,
     accessibility_actions: mpsc::Receiver<(WindowId, AccessibilityAction)>,
     accessibility_refresh: Arc<AtomicBool>,
-    animation_result: mpsc::Receiver<bool>,
-    system_animations: bool,
+    setting_changes: mpsc::Receiver<Setting>,
+    settings: Rc<Settings>,
     monitors: Vec<Monitor>,
     next_monitor_scan: Option<Instant>,
     transfers: Transfers,
@@ -1044,6 +1046,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             position: Cell::new(None),
             translucent,
             blur_requested: Cell::new(false),
+            settings: self.settings.clone(),
         };
         self.nodes.push(Node { window, last_click: None, pointer: (0.0, 0.0) });
         let node = self.nodes.last().expect("node");
@@ -1052,7 +1055,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
             aster_core::config::StartState::Maximized => node.window.raw.set_maximized(true),
             aster_core::config::StartState::FullScreen => node.window.raw.set_fullscreen(Some(Fullscreen::Borderless(None))),
         }
-        self.handler.event(&node.window, Event::Animations(self.system_animations));
+        self.handler.event(&node.window, Event::Animations(self.settings.animations.get()));
         if node.window.accessibility_active() {
             self.handler.event(&node.window, Event::AccessibilityRefresh);
         }
@@ -1208,7 +1211,6 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                     handler.event(w, event);
                 }
             }
-            WindowEvent::ThemeChanged(theme) => handler.event(w, Event::ThemeChanged { dark: theme == Theme::Dark }),
             _ => {}
         }
     }
@@ -1223,10 +1225,9 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
     fn proxy_wake_up(&mut self, el: &dyn ActiveEventLoop) {
         let targets = self.pending.take();
         self.complete_reads();
-        if let Ok(on) = self.animation_result.try_recv() {
-            self.system_animations = on;
+        for event in self.setting_changes.try_iter().filter_map(|setting| self.settings.apply(setting)) {
             for node in &self.nodes {
-                self.handler.event(&node.window, Event::Animations(on));
+                self.handler.event(&node.window, event.clone());
             }
         }
         if self.waiting.is_some() && self.handler.background_woken() {
