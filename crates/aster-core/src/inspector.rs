@@ -99,7 +99,9 @@ impl App {
         if let Some(view) = self.inspectors.remove(&pane) {
             if let Some(terminal) = self.terminal(view.source) { terminal.lock().inspect(false); }
         }
-        self.inspectors.retain(|_, view| view.source != pane);
+        if let Some(viewer) = self.inspectors.iter().find_map(|(&viewer, view)| (view.source == pane).then_some(viewer)) {
+            self.release_inspector(viewer);
+        }
     }
 
     pub(crate) fn inspector_buttons(&self, pane: PaneId, rect: Rect) -> Option<[Rect; 2]> {

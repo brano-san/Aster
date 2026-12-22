@@ -1871,8 +1871,9 @@ impl<P: Platform> Handler<P> {
                 }
             }
             Effect::RemoteShell { pane, command } => {
-                if !self.remotes.get(&(id, pane)).is_some_and(|remote| remote.input.send(aster_ssh::console::Input::RemoteShell(command)).is_ok()) {
-                    if let Some(w) = self.windows.get_mut(&id) { w.app.ssh_event(pane, aster_proto::ssh::SshEvent::RemoteShell(aster_proto::remote_shell::Report::Error(aster_proto::remote_shell::Error::Closed))); }
+                let owner = self.pane_owner(id, pane);
+                if !self.remotes.get(&(owner, pane)).is_some_and(|remote| remote.input.send(aster_ssh::console::Input::RemoteShell(command)).is_ok()) {
+                    if let Some(w) = self.windows.get_mut(&id) { w.app.remote_shell_unavailable(); }
                 }
             }
             Effect::SshHostKey { pane, answer } => {

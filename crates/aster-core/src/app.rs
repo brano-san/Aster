@@ -1521,7 +1521,7 @@ impl App {
         if self.panes.contains_key(&pane) { self.group_result(pane, true); }
         self.abandon_file_reads(pane);
         self.release_inspector(pane);
-        self.hook_previews.retain(|&viewer, (source, _)| viewer != pane && *source != pane);
+        self.hook_previews.remove(&pane);
         if self.copy_mode.is_some_and(|mode| mode.pane == pane) {
             self.stop_copy_mode(false);
         }
@@ -1549,6 +1549,7 @@ impl App {
         self.pane_rename.take_if(|edit| edit.pane == pane);
         self.cancel_session_input(pane);
         if let Some(p) = self.panes.remove(&pane) {
+            self.hook_previews.retain(|_, (source, _)| *source != pane);
             if p.exited.is_none() && !p.task_paused {
                 self.effects.push(Effect::Kill { pane, host_id: p.host_id });
             }

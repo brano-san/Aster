@@ -64,7 +64,7 @@ impl App {
             Report::SessionInfo(text) => self.show_session_info(pane, &text),
             Report::Applied => self.toast(t("Remote shell startup file updated").into(), TOAST),
             Report::Unchanged => self.toast(t("Shell integration is already in the requested state").into(), TOAST),
-            Report::Error(message) => self.toast(tf("Remote shell: {error}", &[("error", &remote_error(message))]), TOAST),
+            Report::Error(error) => self.remote_shell_error(error),
         }
     }
 
@@ -73,11 +73,19 @@ impl App {
         let Some(&(pane, token)) = self.hook_previews.get(&viewer) else { return false };
         let apply = key == Key::Enter && mods.ctrl && !mods.shift && !mods.alt && !mods.meta;
         if !apply && key != Key::Escape { return false; }
-        self.close_pane(viewer);
-        self.focus_pane(pane);
-        self.swallow_control = true;
         if apply { self.push(Effect::RemoteShell { pane, command: Command::Apply(token) }); }
+        self.close_pane(viewer);
+        if self.panes.contains_key(&pane) { self.focus_pane(pane); }
+        self.swallow_control = true;
         true
+    }
+
+    pub fn remote_shell_unavailable(&mut self) {
+        self.remote_shell_error(aster_proto::remote_shell::Error::Closed);
+    }
+
+    fn remote_shell_error(&mut self, error: aster_proto::remote_shell::Error) {
+        self.toast(tf("Remote shell: {error}", &[("error", &remote_error(error))]), TOAST);
     }
 }
 

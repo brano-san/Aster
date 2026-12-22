@@ -39,6 +39,8 @@ impl App {
         if self.search.as_ref().is_some_and(|bar| bar.pane == pane) { self.close_search(); }
         self.move_managed_resume(pane, dest);
         self.move_viewer_requests(pane, dest);
+        self.move_clipboard_requests(pane, dest);
+        self.release_inspector(pane);
         let mut item = self.panes.remove(&pane).unwrap();
         self.cancel_tab_interactions();
         dest.cancel_tab_interactions();
@@ -82,12 +84,15 @@ impl App {
             dest.file_viewers.insert(pane, viewer);
         }
         move_entry!(git_views);
+        move_entry!(hook_previews);
         self.transfers.move_to(pane, &mut dest.transfers);
         if self.workspace_dirs.remove(&pane) { dest.workspace_dirs.insert(pane); }
         if self.type_secret_request.is_some_and(|r| r.0 == pane) { self.type_secret_request = None; }
         if self.background_launches.contains(&pane) { dest.background_launches.push(pane); }
         self.release_pane(pane);
         dest.panes.insert(pane, item);
+        self.show_next_clipboard_write();
+        dest.show_next_clipboard_write();
         let at = dest.tab_insert_index(tab.pinned);
         dest.mru.visit(tab.key);
         if !dest.tabs.is_empty() && at <= dest.active { dest.active += 1; }

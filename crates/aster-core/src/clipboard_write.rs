@@ -52,6 +52,13 @@ impl ClipboardWrites {
         self.read_permissions.remove(&pane);
         self.reads.remove(&pane);
     }
+
+    fn move_to(&mut self, pane: PaneId, dest: &mut Self) {
+        if self.allowed.remove(&pane) { dest.allowed.insert(pane); }
+        if let Some(permission) = self.read_permissions.remove(&pane) { dest.read_permissions.insert(pane, permission); }
+        if let Some(read) = self.reads.remove(&pane) { dest.reads.insert(pane, read); }
+        if let Some(index) = self.pending.iter().position(|(id, _)| *id == pane) { dest.pending.push(self.pending.remove(index)); }
+    }
 }
 
 impl App {
@@ -154,6 +161,16 @@ impl App {
             self.clipboard_writes.allowed.insert(pane);
         }
         self.effects.push(Effect::SetClipboard(self.redact_output(text)));
+    }
+
+    pub(crate) fn move_clipboard_requests(&mut self, pane: PaneId, dest: &mut App) {
+        if let Some(asked) = self.paste_confirm.take_if(|c| c.source.as_ref().is_some_and(|(id, _)| *id == pane)) {
+            match asked.read {
+                Some(target) => { self.clipboard_writes.reads.entry(pane).or_insert(target); }
+                None => self.clipboard_writes.queue(pane, asked.text),
+            }
+        }
+        self.clipboard_writes.move_to(pane, &mut dest.clipboard_writes);
     }
 
     pub(crate) fn forget_clipboard_writes(&mut self, pane: PaneId) {

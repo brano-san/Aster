@@ -21,3 +21,10 @@ fn applying_the_preview_targets_the_original_connection_and_escape_cancels() {
         assert_eq!(app.take_effects().iter().any(|e| matches!(e, Effect::RemoteShell { pane: p, command: Command::Apply(17) } if *p == pane)), confirm);
     }
 }
+
+#[test]
+fn a_command_for_a_missing_connection_is_reported_without_its_pane() {
+    let mut app = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
+    app.remote_shell_unavailable();
+    assert_eq!(app.tab_toast.as_ref().unwrap().text, "Remote shell: the connection is closed");
+}
