@@ -331,3 +331,23 @@ fn untrimmed_trailing_enter_requires_confirmation_and_a_visible_empty_line() {
         assert!(writes(&mut a).is_empty());
     }
 }
+
+#[test]
+fn a_low_window_keeps_every_button_inside_and_counts_the_hidden_lines() {
+    let mut a = app();
+    a.paste((0..20).map(|i| format!("line {i}\x07\n")).collect());
+    let confirm = a.paste_confirm().unwrap();
+    assert_eq!(confirm.reason, PasteReason::Controls);
+    for (content, lines) in [(Rect::new(0.0, 36.0, 404.0, 276.0), 4), (Rect::new(0.0, 36.0, 1184.0, 756.0), PREVIEW_LINES)] {
+        let geo = geometry(content, 1.0, 18.0, confirm);
+        assert_eq!((geo.lines, geo.remaining), (lines, 20 - lines));
+        assert!(geo.preview.h >= (lines + 1) as f32 * 18.0);
+        assert!(geo.frame.bottom() <= content.bottom());
+        for button in &geo.buttons {
+            assert!(button.y >= geo.preview.bottom() && button.bottom() <= content.bottom());
+        }
+    }
+    let geo = geometry(Rect::new(0.0, 36.0, 404.0, 190.0), 1.0, 18.0, confirm);
+    assert_eq!((geo.lines, geo.remaining), (0, 0));
+    assert!(geo.buttons.iter().all(|b| b.bottom() <= 226.0));
+}

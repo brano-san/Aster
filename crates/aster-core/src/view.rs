@@ -2406,7 +2406,6 @@ impl App {
     }
 
     fn draw_paste<B: TextBackend>(&mut self, g: &mut Gfx<B>, m: Metrics) {
-        use crate::paste::PREVIEW_LINES;
         let layer = Layer::Paste;
         let from = self.layers.start(&mut g.dl, layer, self.paste_confirm.as_ref().map(|confirm| confirm.opened_at), POP);
         let Some(geo) = self.paste_geometry() else { return };
@@ -2433,15 +2432,14 @@ impl App {
         }
         let mono = FontStyle::new(FontFamily::Mono, m.px, false);
         let inner = geo.preview.inset((10.0 * s).round(), (8.0 * s).round());
-        for (k, text) in confirm.lines().enumerate() {
+        for (k, text) in confirm.lines().take(geo.lines).enumerate() {
             let y = inner.y + k as f32 * m.h + m.baseline;
             g.text(inner.x, y.round(), &text.replace('\t', "    "), mono, theme.text, inner.w);
         }
-        let remaining = confirm.remaining_lines();
-        if remaining > 0 {
-            let y = inner.y + PREVIEW_LINES as f32 * m.h + m.baseline;
+        if geo.remaining > 0 {
+            let y = inner.y + geo.lines as f32 * m.h + m.baseline;
             let ui = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
-            g.text(inner.x, y.round(), &tf("and {count} more", &[("count", &remaining.to_string())]), ui, theme.text_dim, inner.w);
+            g.text(inner.x, y.round(), &tf("and {count} more", &[("count", &geo.remaining.to_string())]), ui, theme.text_dim, inner.w);
         }
         let (mx, my) = self.layer_mouse(Owner::Paste);
         for (i, (r, button)) in geo.buttons.iter().zip(confirm.buttons).enumerate() {

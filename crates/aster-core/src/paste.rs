@@ -94,10 +94,6 @@ impl PasteConfirm {
         };
         tf("{lines}, {size}", &[("lines", &lines), ("size", &size)])
     }
-
-    pub(crate) fn remaining_lines(&self) -> usize {
-        self.line_count.saturating_sub(PREVIEW_LINES)
-    }
 }
 
 fn visible_control(c: char) -> char {
@@ -161,18 +157,24 @@ pub struct PasteGeometry {
     pub title: Rect,
     pub details: Option<Rect>,
     pub preview: Rect,
+    pub lines: usize,
+    pub remaining: usize,
     pub buttons: Vec<Rect>,
 }
 
 pub fn geometry(content: Rect, s: f32, line_h: f32, confirm: &PasteConfirm) -> PasteGeometry {
-    let shown = confirm.line_count.min(PREVIEW_LINES + 1);
     let w = (560.0 * s).min(content.w - 32.0 * s).max(220.0 * s).round();
     let pad = (16.0 * s).round();
     let title_h = (28.0 * s).round();
     let details_h = if confirm.reason != PasteReason::Multiline { (20.0 * s).round() } else { 0.0 };
-    let preview_h = if confirm.read.is_some() { 0.0 } else { (shown as f32 * line_h + 16.0 * s).round() };
     let button_h = (32.0 * s).round();
-    let h = pad + title_h + details_h + (8.0 * s).round() + preview_h + pad + button_h + pad;
+    let fixed_h = pad + title_h + details_h + (8.0 * s).round() + pad + button_h + pad;
+    let room = ((content.h - 24.0 * s - fixed_h - 16.0 * s) / line_h).max(0.0) as usize;
+    let rows = if confirm.read.is_some() { 0 } else { confirm.line_count.min(PREVIEW_LINES + 1).min(room) };
+    let lines = if confirm.line_count > rows && rows > 1 { rows - 1 } else { rows.min(PREVIEW_LINES) };
+    let remaining = if rows > lines { confirm.line_count - lines } else { 0 };
+    let preview_h = if rows == 0 { 0.0 } else { (rows as f32 * line_h + 16.0 * s).round() };
+    let h = fixed_h + preview_h;
     let x = (content.x + (content.w - w) / 2.0).round();
     let y = (content.y + ((content.h - h) / 3.0).max(12.0 * s)).round();
     let frame = Rect::new(x, y, w, h);
@@ -190,7 +192,7 @@ pub fn geometry(content: Rect, s: f32, line_h: f32, confirm: &PasteConfirm) -> P
         *rect = Rect::new(right - width, by, width, button_h);
         right -= width + gap;
     }
-    PasteGeometry { frame, title, details, preview, buttons }
+    PasteGeometry { frame, title, details, preview, lines, remaining, buttons }
 }
 
 impl App {
