@@ -64,9 +64,19 @@ impl Accessibility {
     }
 
     pub(super) fn notify(&self) {
-        let pending = std::mem::take(&mut self.state.lock().events);
-        if pending.is_empty() || !unsafe { UiaClientsAreListening().as_bool() } {
+        let (pending, renamed) = {
+            let mut snapshot = self.state.lock();
+            (std::mem::take(&mut snapshot.events), std::mem::take(&mut snapshot.renamed))
+        };
+        if (pending.is_empty() && renamed.is_empty()) || !unsafe { UiaClientsAreListening().as_bool() } {
             return;
+        }
+        for (id, old) in renamed {
+            let name = self.state.lock().tree.node(id).map(|node| node.name.clone());
+            let Some(name) = name.filter(|name| *name != old) else { continue };
+            if let Ok(element) = self.state.element(id) {
+                let _ = unsafe { UiaRaiseAutomationPropertyChangedEvent(&element, UIA_NamePropertyId, &old.as_str().into(), &name.as_str().into()) };
+            }
         }
         for (id, event) in pending {
             if event == UIA_AutomationFocusChangedEventId
@@ -130,6 +140,7 @@ struct Snapshot {
     tree: Arc<Tree>,
     documents: std::collections::HashMap<NodeId, Arc<text::Document>>,
     events: Vec<(NodeId, UIA_EVENT_ID)>,
+    renamed: Vec<(NodeId, String)>,
     last_announcement: Option<u64>,
     actions: VecDeque<PendingAction>,
 }
@@ -176,6 +187,7 @@ impl State {
             }),
             documents: Default::default(),
             events: Vec::new(),
+            renamed: Vec::new(),
             last_announcement: None,
             actions: VecDeque::new(),
         })))
@@ -194,8 +206,8 @@ impl State {
         if old.as_ref() == &tree {
             return false;
         }
-        let events = &mut snapshot.events;
-        let wake = events.is_empty();
+        let Snapshot { events, renamed, .. } = &mut *snapshot;
+        let wake = events.is_empty() && renamed.is_empty();
         let mut push = |id, event| {
             if !events.contains(&(id, event)) {
                 events.push((id, event));
@@ -219,6 +231,9 @@ impl State {
                 Previous::Linear => old.nodes.iter().find(|old| old.id == node.id),
                 Previous::Indexed(index) => index.get(&node.id).copied(),
             };
+            if let Some(old) = previous.filter(|old| old.name != node.name && !renamed.iter().any(|(id, _)| *id == node.id)) {
+                renamed.push((node.id, old.name.clone()));
+            }
             if node.selected
                 && is_selection_item(node.role)
                 && !previous.is_some_and(|old| old.selected)
@@ -236,7 +251,7 @@ impl State {
                 }
             }
         }
-        let post = wake && !events.is_empty();
+        let post = wake && !(events.is_empty() && renamed.is_empty());
         snapshot.documents.clear();
         snapshot.tree = Arc::new(tree);
         post
@@ -249,6 +264,7 @@ impl State {
         snapshot.tree = Arc::new(Tree::default());
         snapshot.actions.clear();
         snapshot.events.clear();
+        snapshot.renamed.clear();
     }
 
     fn snapshot(&self, id: NodeId) -> Result<(HWND, Arc<Tree>)> {

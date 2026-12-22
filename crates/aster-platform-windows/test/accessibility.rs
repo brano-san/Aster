@@ -279,6 +279,23 @@ fn accessibility_updates_keep_selection_events_for_stable_and_reordered_tabs() {
 }
 
 #[test]
+fn renaming_a_tab_reports_its_first_unsent_name_once() {
+    let state = State::new(HWND::default());
+    state.update(tab_tree(3));
+    state.lock().events.clear();
+    state.lock().renamed.clear();
+    let id = tab_tree(3).nodes[1].id;
+    let original = tab_tree(3).nodes[1].name.clone();
+    for (name, wake) in [("build", true), ("test", false)] {
+        let mut tree = tab_tree(3);
+        tree.nodes[1].name = name.into();
+        assert_eq!(state.update(tree), wake);
+        assert_eq!(state.lock().renamed, [(id, original.clone())]);
+        assert!(state.lock().events.is_empty());
+    }
+}
+
+#[test]
 fn accessibility_post_failure_retries() {
     let state = State::new(HWND(1 as _));
     let mut tree = tab_tree(2);
