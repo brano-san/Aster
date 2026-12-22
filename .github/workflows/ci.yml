@@ -214,18 +214,7 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
-      - run: |
-          status=0
-          for crate in aster-gfx aster-vt aster-core aster-platform aster-proto aster-vault; do
-            tree=$(cargo tree --locked -p "$crate" -e normal,build --target all --prefix none)
-            if grep -E '^windows(-core)? v' <<< "$tree"; then
-              echo "::error::$crate depends on the windows crate"
-              status=1
-            else
-              echo "$crate: no windows crate"
-            fi
-          done
-          exit "$status"
+      - run: bash .github/deps-isolation.sh
 
   signing-tool:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
