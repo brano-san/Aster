@@ -36,7 +36,7 @@ pub(crate) struct FormGeometry {
 }
 
 impl ForwardForm {
-    fn new(pane: PaneId) -> Self {
+    pub(crate) fn new(pane: PaneId) -> Self {
         let mut bind = TextEditor::new("127.0.0.1");
         bind.place_cursor(0, usize::MAX, false);
         Self { pane, kind: ForwardKind::Local, fields: [bind, TextEditor::default(), TextEditor::default(), TextEditor::default()],

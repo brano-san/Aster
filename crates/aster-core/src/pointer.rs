@@ -3,7 +3,7 @@ use crate::input::{CursorIcon, Event, HitArea, MouseButton};
 use crate::overlay::OverlayKind;
 use crate::view;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Owner {
     #[default]
     Base,
@@ -190,3 +190,7 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../test/pointer.rs"]
+mod tests;
