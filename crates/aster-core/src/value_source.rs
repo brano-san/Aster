@@ -1,5 +1,7 @@
 use crate::config::Config;
-use crate::i18n::{t, tf};
+#[cfg(test)]
+use crate::i18n::t;
+use crate::i18n::tf;
 use crate::profile::{group_chain, Profile, ProfileDefaults, ProfileKind};
 
 #[cfg(test)]
