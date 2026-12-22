@@ -19,7 +19,8 @@ use aster_core::keymap::Chord;
 use aster_platform::{DockSpec, Edge, Platform, RenderError, Renderer, SpawnRequest, Waker, Window, WindowHandler, WindowId, WindowOptions, WindowSystem};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -81,6 +82,7 @@ enum StoreEvent {
     ConfigChanged,
     SessionSearch(WindowId, aster_core::search_sessions::Reply),
     OutputPathError(WindowId),
+    Exported(WindowId, String, Result<PathBuf, String>),
     FileViewer(WindowId, aster_core::file_viewer::Source, Result<std::sync::Arc<aster_core::file_viewer::Document>, String>, Option<usize>, Option<PaneId>, Option<PaneId>),
     SyncToken(WindowId, String, Result<(), String>),
     ArchiveLine(WindowId, PaneId, u64, usize, std::io::Result<String>),
@@ -180,6 +182,16 @@ impl<W: Waker> StoreEvents<W> {
                 self.post(failed(data, error.to_string()));
             }
         }
+    }
+
+    fn export(&self, window: WindowId, dir: Option<PathBuf>, thread: &str, name: String, write: impl FnOnce(&Path, &str) -> std::io::Result<PathBuf> + Send + 'static) {
+        let Some(dir) = dir else {
+            return self.post(StoreEvent::Exported(window, name, Err(aster_core::i18n::t("Config folder unavailable").into())));
+        };
+        self.request(thread, name, move |name| {
+            let result = write(&dir, &name).map_err(|e| e.to_string());
+            StoreEvent::Exported(window, name, result)
+        }, |name, error| StoreEvent::Exported(window, name, Err(error)));
     }
 
     fn file_search(&self, window: WindowId, work: aster_core::file_finder::Work, run: impl FnOnce(aster_core::file_finder::Work) + Send + 'static) {
@@ -1284,6 +1296,10 @@ impl<P: Platform> Handler<P> {
         }
     }
 
+    fn config_dir(&self) -> Option<PathBuf> {
+        self.config_path.as_deref().and_then(Path::parent).map(ToOwned::to_owned)
+    }
+
     fn queue_input(&mut self, id: WindowId, pane: PaneId, origin: Option<PaneId>, input: crate::session::SessionInput) -> bool {
         if let Some(session) = self.sessions.get(&(id, pane)) { return session.input(input); }
         let Some(pending) = self.local_spawns.pending((id, pane)) else { return false };
@@ -1715,37 +1731,22 @@ impl<P: Platform> Handler<P> {
                 }
             }
             Effect::OpenText { name, text } => {
-                let Some(dir) = self.config_path.as_deref().and_then(|p| p.parent()).map(|dir| dir.join("exports")) else { return };
                 let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
-                let path = dir.join(if safe.is_empty() { "export.txt".to_owned() } else { safe });
-                let events = self.store_events.clone();
-                let spawned = std::thread::Builder::new().name("aster-export".into()).spawn(move || {
-                    match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text)) {
-                        Ok(()) => events.open::<P>(id, &path.to_string_lossy()),
-                        Err(error) => tracing::error!("export: {error}"),
-                    }
+                let name = if safe.is_empty() { "export.txt".to_owned() } else { safe };
+                self.store_events.export(id, self.config_dir(), "aster-export", name, move |dir, name| {
+                    crate::export_file::create(&dir.join("exports"), name, |file| file.write_all(text.as_bytes()))
                 });
-                if let Err(error) = spawned {
-                    tracing::error!("export: {error}");
-                }
             }
             Effect::DiagnosticsReport => {
-                let Some(path) = self.config_path.as_deref().and_then(|p| p.parent()).map(|dir| dir.join("diagnostics.txt")) else { return };
                 let memory = self.windows.get(&id).and_then(|w| w.app.focused_terminal()).map_or(0, |t| t.lock().image_memory());
                 let marks = self.windows.get(&id).and_then(|w| w.app.active_ssh_marks());
-                let events = self.store_events.clone();
-                let spawned = std::thread::Builder::new().name("aster-diagnostics".into()).spawn(move || {
+                self.store_events.export(id, self.config_dir(), "aster-diagnostics", "diagnostics.txt".into(), move |dir, name| {
                     let (mut report, _) = crate::doctor::report::<P>();
                     report.push_str(&format!("\nActive pane image memory: {memory} bytes\n"));
                     if let Some(marks) = marks { report.push_str(if marks { "\nSSH shell marks: seen\n" } else { "\nSSH shell marks: not seen\n" }); }
-                    match std::fs::write(&path, report) {
-                        Ok(()) => events.open::<P>(id, &path.to_string_lossy()),
-                        Err(error) => tracing::error!("diagnostics report: {error}"),
-                    }
+                    let path = dir.join(name);
+                    std::fs::write(&path, report).map(|()| path)
                 });
-                if let Err(error) = spawned {
-                    tracing::error!("diagnostics report: {error}");
-                }
             }
             Effect::OpenLog | Effect::OpenConfigFolder => {
                 if let Some(dir) = self.config_path.as_deref().and_then(|p| p.parent()) {
@@ -2535,6 +2536,13 @@ impl<P: Platform> Handler<P> {
                         state.app.output_path_failed();
                     }
                 }
+                StoreEvent::Exported(id, name, result) => match result {
+                    Ok(path) => self.store_events.open::<P>(id, &path.to_string_lossy()),
+                    Err(error) => {
+                        tracing::error!("{name}: {error}");
+                        if let Some(state) = self.windows.get_mut(&id) { state.app.export_failed(&name, &error); }
+                    }
+                },
                 StoreEvent::Extensions(crate::extensions::Event::Snapshot(snapshot)) => {
                     crate::crash::active_extensions(&snapshot);
                     for state in self.windows.values_mut() {

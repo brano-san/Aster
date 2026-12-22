@@ -2,6 +2,7 @@
 
 mod archive_reveal;
 mod background;
+mod export_file;
 mod file_viewer;
 mod file_finder;
 mod cli;

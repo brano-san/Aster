@@ -127,6 +127,10 @@ impl App {
         self.dirty = true;
     }
 
+    pub fn export_failed(&mut self, file: &str, error: &str) {
+        self.toast(tf("Cannot write {file}: {error}", &[("file", file), ("error", error)]), TOAST);
+    }
+
     pub(crate) fn open_command_in_tab(&mut self, pane: PaneId, value: &str) { self.open_command_view(pane, value, false); }
 
     pub(crate) fn open_command_view(&mut self, pane: PaneId, value: &str, split: bool) {

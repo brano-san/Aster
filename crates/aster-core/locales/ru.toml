@@ -151,6 +151,7 @@
 "Receiving {file}" = "Получение {file}"
 "Cannot save {file}: {reason}" = "Не удалось сохранить {file}: {reason}"
 "Cannot write {file}" = "Не удалось записать {file}"
+"Cannot write {file}: {error}" = "Не удалось записать {file}: {error}"
 "Cannot read session.json. Saving to {file} until the next launch." = "Не удалось прочитать session.json. До следующего запуска сессия сохраняется в {file}."
 "Saved {path}" = "Сохранено в {path}"
 "Saved {file} to {path}" = "Файл {file} сохранён в {path}"

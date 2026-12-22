@@ -411,6 +411,25 @@ fn failed_open_replies_once_to_original_window() {
     }
 }
 
+#[test]
+fn every_export_failure_reaches_the_window_that_asked() {
+    let dir = crate::test_dir::TestDir::new("export-failure");
+    std::fs::write(dir.join("exports"), "file").unwrap();
+    let (tx, rx) = unbounded();
+    let events = StoreEvents { tx, waker: TestWake };
+    let export = |dir: Option<PathBuf>| {
+        events.export(7, dir, "aster-export", "command-1.md".into(), |dir, name| crate::export_file::create(&dir.join("exports"), name, |_| Ok(())));
+        let StoreEvent::Exported(7, name, Err(error)) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() else { panic!() };
+        assert_eq!(name, "command-1.md");
+        error
+    };
+    assert!(!export(Some(dir.to_path_buf())).is_empty());
+    assert_eq!(export(None), "Config folder unavailable");
+    crate::worker::fail_after(0);
+    assert_eq!(export(Some(dir.to_path_buf())), "thread unavailable");
+    assert!(rx.try_recv().is_err());
+}
+
 thread_local! {
     pub static FOLDER_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

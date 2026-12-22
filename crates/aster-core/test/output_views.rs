@@ -149,6 +149,13 @@ fn exporting_a_command_opens_markdown_text() {
 }
 
 #[test]
+fn a_failed_export_names_the_file_and_the_reason() {
+    let (mut a, _) = app();
+    a.export_failed("command-1.md", "disk full");
+    assert_eq!(a.tab_toast.as_ref().unwrap().text, "Cannot write command-1.md: disk full");
+}
+
+#[test]
 fn a_viewer_tab_shows_output_ignores_typing_and_is_not_saved() {
     let (mut a, pane) = app();
     let id = ids(&a, pane).into_iter().min().unwrap();
