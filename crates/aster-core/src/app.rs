@@ -565,11 +565,12 @@ pub struct App {
     pub(crate) primary: crate::primary_selection::Primary,
     pub(crate) preedit: Preedit,
     pub(crate) prompt_gate: crate::prompts::Prompts,
+    pub(crate) text_caret: std::cell::Cell<Option<Rect>>,
     title: String,
     title_buffer: String,
     cursor_icon: CursorIcon,
     pointer_hidden: bool,
-    ime_area: Rect,
+    pub(crate) ime_area: Rect,
     system_language: String,
 }
 
@@ -791,6 +792,7 @@ impl App {
             primary: Default::default(),
             preedit: Preedit::default(),
             prompt_gate: Default::default(),
+            text_caret: Default::default(),
             title: String::new(),
             title_buffer: String::new(),
             cursor_icon: CursorIcon::Default,
@@ -3326,7 +3328,7 @@ impl App {
             Event::DebugFixturePasted(text) => self.load_debug_output(crate::debug_output::Source::Fixture(text)),
             Event::ConfigEditorPasted { request, text } => self.paste_config_editor(request, &text),
             Event::Preedit(p) => {
-                self.preedit = if !self.top_layer().has_text() || self.vault_prompt.is_some() || self.paste_editor.is_some() || self.settings.as_ref().is_some_and(|page| page.editing_passphrase()) { Preedit::default() } else { p };
+                self.preedit = if !self.top_layer().has_text() || self.vault_prompt.is_some() || self.settings.as_ref().is_some_and(|page| page.editing_passphrase()) { Preedit::default() } else { p };
                 self.dirty = true;
             }
             Event::Focus(f) => {

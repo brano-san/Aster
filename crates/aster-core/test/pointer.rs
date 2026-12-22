@@ -194,3 +194,62 @@ fn global_shortcuts_stop_at_dialogs_but_work_over_transfers_and_settings() {
         assert_eq!(a.tabs.len() > tabs, layer == Owner::Transfers, "{layer:?}");
     }
 }
+
+fn last_area(a: &mut App) -> Option<Rect> {
+    a.take_effects().into_iter().rev().find_map(|effect| if let crate::app::Effect::ImeArea(rect) = effect { Some(rect) } else { None })
+}
+
+fn composed(a: &mut App, g: &mut Gfx<Mono>, bounds: Option<Rect>, name: &str) {
+    a.frame(g, false);
+    let quiet: Vec<_> = g.dl.instances.iter().map(|i| format!("{i:?}")).collect();
+    a.take_effects();
+    a.on_event(Event::Preedit(crate::input::Preedit::new("ni".into(), None)));
+    a.frame(g, false);
+    let fresh: Vec<_> = g.dl.instances.iter().filter(|i| !quiet.contains(&format!("{i:?}"))).map(|i| i.rect).collect();
+    let area = last_area(a).or((name == "Terminal").then_some(a.ime_area));
+    let Some(bounds) = bounds else {
+        assert!(fresh.is_empty() && area.is_none(), "{name} shows a composition nobody receives");
+        return;
+    };
+    assert!(!fresh.is_empty(), "{name} hides the composition");
+    for r in fresh {
+        assert!(r[0] >= bounds.x - 1.0 && r[1] >= bounds.y - 1.0 && r[0] + r[2] <= bounds.right() + 1.0 && r[1] + r[3] <= bounds.bottom() + 1.0, "{name} draws the composition outside: {r:?}");
+    }
+    let area = area.unwrap_or_else(|| panic!("{name} does not place the input window"));
+    assert!(bounds.contains(area.x, area.y) && area.bottom() <= bounds.bottom() + 1.0, "{name} places the input window at {area:?}");
+}
+
+#[test]
+fn composition_is_drawn_in_the_field_that_has_the_text_focus() {
+    for layer in [Owner::PasteEditor, Owner::Forward, Owner::Overlay, Owner::Settings] {
+        let (mut a, mut g) = app();
+        open(&mut a, layer);
+        a.frame(&mut g, false);
+        let bounds = frame(&a, layer);
+        composed(&mut a, &mut g, bounds, &format!("{layer:?}"));
+    }
+    let (mut a, mut g) = app();
+    a.run(Action::Search);
+    a.frame(&mut g, false);
+    let bounds = a.search_geometry().map(|geo| geo.frame);
+    assert!(bounds.is_some());
+    composed(&mut a, &mut g, bounds, "Search");
+    let (mut a, mut g) = app();
+    a.run(Action::Settings);
+    a.frame(&mut g, false);
+    let bounds = a.presented_settings().map(|geo| geo.field);
+    composed(&mut a, &mut g, bounds, "Settings search");
+    let (mut a, mut g) = app();
+    let bounds = Some(a.chrome.content);
+    composed(&mut a, &mut g, bounds, "Terminal");
+}
+
+#[test]
+fn layers_without_text_show_no_composition() {
+    for layer in [Owner::Menu, Owner::Close, Owner::Paste, Owner::Transfers, Owner::Overview] {
+        let (mut a, mut g) = app();
+        open(&mut a, layer);
+        a.frame(&mut g, false);
+        composed(&mut a, &mut g, None, &format!("{layer:?}"));
+    }
+}

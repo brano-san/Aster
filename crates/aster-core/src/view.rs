@@ -399,6 +399,12 @@ impl App {
     }
 
     pub(crate) fn frame_at<B: TextBackend>(&mut self, g: &mut Gfx<B>, maximized: bool, now: std::time::Instant) {
+        self.text_caret.set(None);
+        self.draw_frame(g, maximized, now);
+        if let Some(caret) = self.text_caret.take() { self.set_ime_area(caret); }
+    }
+
+    fn draw_frame<B: TextBackend>(&mut self, g: &mut Gfx<B>, maximized: bool, now: std::time::Instant) {
         self.clear_stale_preview();
         self.motion = false;
         self.mask_pending = false;
@@ -656,11 +662,8 @@ impl App {
         let form = self.ssh_forward_form.as_ref();
         let from = self.layers.start(&mut g.dl, layer, self.layers.opened(layer, form.is_some()), POP);
         if let Some(form) = form {
-            let (frame, caret) = self.draw_ssh_forward_form(g, content, form);
+            let frame = self.draw_ssh_forward_form(g, content, form);
             self.layers.pop(&mut g.dl, layer, from, frame, 1, POP);
-            if let Some(caret) = caret {
-                self.set_ime_area(caret);
-            }
         }
         self.draw_update_notice(g);
         g.dl.confine(overlays, content);
@@ -930,21 +933,15 @@ impl App {
         let x = geo.filter.x + (8.0 * s).round();
         let y = baseline(g, geo.filter, ui);
         let width = (geo.filter.right() - x - 8.0 * s).max(0.0);
-        let composing = focused && !self.preedit.is_empty();
-        let empty = browser.query.is_empty() && !composing;
+        let typing = focused && !self.top_layer().covers_panes();
+        let empty = browser.query.is_empty() && !(typing && !self.preedit.is_empty());
         let w = if empty {
             g.text(x, y, t("Filter profiles"), ui, theme.text_dim, width);
             0.0
         } else {
-            let w = g.text(x, y, &browser.query, ui, theme.text, width);
-            if composing {
-                g.text(x + w, y, &self.preedit.text, ui, theme.text, (width - w).max(0.0));
-                let cursor = self.preedit.cursor.unwrap_or(self.preedit.text.len());
-                w + g.measure(&self.preedit.text[..cursor], ui)
-            } else {
-                w
-            }
+            g.text(x, y, &browser.query, ui, theme.text, width)
         };
+        let w = if typing { self.compose_text(g, Rect::new(x, geo.filter.y, width, geo.filter.h), w, y, ui) } else { w };
         let caret = focused.then(|| Rect::new(x + w.min(width), geo.filter.y + (8.0 * s).round(), line, (14.0 * s).round()));
         if let Some(caret) = caret {
             g.dl.rect(caret, theme.accent);
@@ -1001,9 +998,6 @@ impl App {
             g.dl.round_rect(Rect::new(geo.rect.right() - 4.0 * s, y, 2.0 * s, height), theme.text_dim.alpha(0x80), s);
         }
         g.dl.set_clip(None);
-        if let Some(caret) = caret {
-            self.set_ime_area(caret);
-        }
     }
 
     fn draw_pane_rearrangement<B: TextBackend>(&mut self, g: &mut Gfx<B>, now: Instant) {
@@ -1673,6 +1667,7 @@ impl App {
         }
         if self.overview.is_none() { self.prepare_pane(id, size, m); }
         let window_focused = self.terminal_has_focus();
+        let typing = focused && self.pane_has_keys() && self.search.is_none() && !self.ssh_auth_active();
         let palette = self.pane_palette(id);
         let now = self.clock();
         let Some(pane) = self.panes.get_mut(&id) else { return };
@@ -1750,7 +1745,7 @@ impl App {
         let cr = cell_rect(cursor.line, cursor.col, cur_cols);
         let active_cursor = focused && window_focused;
         let cursor_alpha = if active_cursor { blink_alpha } else { 1.0 };
-        let cursor_visible = show_cursor && (!active_cursor || self.preedit.is_empty());
+        let cursor_visible = show_cursor && (!active_cursor || !typing || self.preedit.is_empty());
         if active_cursor && cursor_visible { self.blink_pane = Some(id); }
         self.motion |= active_cursor && cursor_visible && blinking;
         let draw_cursor = cursor_visible && cursor_alpha > 0.0;
@@ -2017,7 +2012,7 @@ impl App {
                 g.dl.rect(Rect::new(x, oy + line as f32 * m.h + under_y, w, thin), theme.accent);
             }
         }
-        if focused && self.pane_rename.is_none() && !self.sidebar_focused() && !self.preedit.is_empty() {
+        if typing && !self.preedit.is_empty() {
             let style = FontStyle::new(FontFamily::Mono, px, false);
             let w = g.measure(&self.preedit.text, style);
             let r = Rect::new(cr.x, cr.y, w.max(m.w), m.h);
@@ -2080,8 +2075,8 @@ impl App {
         }
         if let Some(time) = stamp {
             self.draw_hint(g, rect, &tf("Rewind · {seconds}s ago", &[("seconds", &time.elapsed().as_secs().to_string())]), false);
-        } else if focused && self.pane_rename.is_none() && !self.sidebar_focused() {
-            self.set_ime_area(cr);
+        } else if typing {
+            self.text_caret.set(Some(cr));
         }
         if self.pointer_layer == Owner::Base && self.drag == Drag::None {
             let columns = (rect.w / m.w.max(1.0)).ceil() as usize + 8;
@@ -2209,14 +2204,9 @@ impl App {
             let w = if empty {
                 g.text(x, y, t("Pane name"), ui, theme.text_dim, width);
                 0.0
-            } else {
-                g.text(x + w, y, &self.preedit.text, ui, theme.text, (width - w).max(0.0));
-                let cursor = self.preedit.cursor.unwrap_or(self.preedit.text.len());
-                w + g.measure(&self.preedit.text[..cursor], ui)
-            };
+            } else { w };
             let caret = Rect::new(x + w.min(width), field.y + 2.0 * line, line, (field.h - 4.0 * line).max(0.0));
             g.dl.rect(caret, theme.accent);
-            self.set_ime_area(caret);
         } else {
             let title = pane.name.as_deref().or(pane.title.as_deref()).unwrap_or(&pane.profile.name);
             let mut x = if self.layout.stack_headers.iter().any(|(pane, _)| *pane == id) { stack_title_start(g, header, &pane.profile, s) } else { x };
@@ -2302,7 +2292,7 @@ impl App {
         g.dl.outline(geo.frame, border, radius, (1.0 * s).round().max(1.0));
         let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
         let y = baseline(g, geo.field, ui);
-        if bar.query.is_empty() {
+        if bar.query.is_empty() && self.preedit.is_empty() {
             g.text(geo.field.x, y, t("Search"), ui, theme.text_dim, geo.field.w);
         }
         let small = FontStyle::new(FontFamily::Ui, (11.5 * s).round(), false);
@@ -2579,7 +2569,7 @@ impl App {
         }
     }
 
-    fn draw_ssh_forward_form<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, form: &crate::ssh_forward_form::ForwardForm) -> (Rect, Option<Rect>) {
+    fn draw_ssh_forward_form<B: TextBackend>(&self, g: &mut Gfx<B>, area: Rect, form: &crate::ssh_forward_form::ForwardForm) -> Rect {
         use crate::ssh_forward_form::{ADD, CANCEL, SAVE};
         let geo = form.geometry(area, self.ui());
         let s = geo.scale;
@@ -2607,7 +2597,6 @@ impl App {
         }
 
         let labels = [t("Listening address"), t("Port"), t("Destination host"), t("Destination port")];
-        let mut ime = None;
         for (i, (slot, label)) in geo.fields.into_iter().zip(labels).take(form.field_count()).enumerate() {
             let field = &form.fields[i];
             let focused = i == form.focus;
@@ -2633,10 +2622,9 @@ impl App {
                 }
                 let width = g.measure(text, ui);
                 g.text(x, y, text, ui, theme.text, width + 1.0);
-                let caret = Rect::new(x + head + 1.0, inner.y + 4.0 * s, line, (inner.h - 8.0 * s).max(1.0)).snap();
-                g.dl.rect(caret, theme.accent);
+                let head = if self.top_layer() == Owner::Forward { self.compose_text(g, inner, x + head - inner.x, y, ui) } else { x + head - inner.x };
+                g.dl.rect(Rect::new(inner.x + head + 1.0, inner.y + 4.0 * s, line, (inner.h - 8.0 * s).max(1.0)).snap(), theme.accent);
                 g.dl.confine(first, inner);
-                ime = Some(caret);
             } else {
                 g.text(inner.x, y, text, ui, theme.text, inner.w);
             }
@@ -2660,7 +2648,7 @@ impl App {
         }
         button(g, geo.cancel, t("Cancel"), false, form.focus == CANCEL);
         button(g, geo.add, t("Add"), true, form.focus == ADD);
-        (geo.frame, ime)
+        geo.frame
     }
 
     fn draw_drop_hint<B: TextBackend>(&self, g: &mut Gfx<B>) {
@@ -2779,6 +2767,12 @@ impl App {
                     let width = g.measure(&value, ui);
                     let x = inner.x.min(inner.right() - width - 3.0 * s);
                     g.text(x, y, &value, ui, theme.text, width + 2.0 * s);
+                    let mut x = x;
+                    if active && !self.top_layer().covers_panes() {
+                        if panel.challenge.prompts[*index].echo {
+                            x = inner.x + self.compose_text(g, inner, x + width - inner.x, y, ui) - width;
+                        } else { self.text_caret.set(Some(inner)); }
+                    }
                     if active { g.dl.rect(Rect::new(x + width + 2.0 * s, inner.y + 4.0 * s, line, inner.h - 8.0 * s), theme.accent); }
                     g.dl.confine(from, inner);
                 }
@@ -3265,7 +3259,7 @@ impl App {
             g.dl.outline(r, if focused { theme.accent } else { theme.overlay_border }, radius, line);
             let inner = r.inset((10.0 * s).round(), 0.0);
             let y = baseline(g, inner, ui);
-            if text.is_empty() {
+            if text.is_empty() && !(focused && !self.preedit.is_empty()) {
                 g.text(inner.x, y, placeholder, ui, theme.text_dim, inner.w);
             }
             let w = self.field_text(g, (open && focused).then_some(id), inner, text, y, ui);
@@ -3661,7 +3655,10 @@ impl App {
             let x = inner.x.min(inner.right() - w - caret - 1.0);
             let caret_x = if id.is_some() && self.primary.enabled {
                 inner.x + self.field_text(g, id, inner, field.1, y, ui)
-            } else { x + g.text(x, y, field.1, ui, theme.text, w + 1.0) };
+            } else {
+                let end = x + g.text(x, y, field.1, ui, theme.text, w + 1.0);
+                inner.x + self.compose_field(g, id.map(|id| (id, field.1)), inner, end - inner.x, y, ui)
+            };
             g.dl.rect(Rect::new(caret_x + 1.0, r.y + (r.h - 16.0 * s) * 0.5, caret, 16.0 * s), theme.accent);
             g.dl.confine(first, inner);
         } else {
@@ -3854,6 +3851,7 @@ impl App {
                 g.text(inner.x, y, t(label), ui, theme.text, inner.w);
             } else {
                 self.draw_editor_field(g, slot, (dialog.field_label(i), &dialog.display(i)), ProfileFieldControl::Text, focused, None);
+                if focused { self.text_caret.set(Some(slot)); }
             }
         }
         if let Some(value) = dialog.value.as_deref() {
@@ -4246,7 +4244,7 @@ impl App {
             let inner = field.inset(8.0 * s, 0.0);
             let y = baseline(g, inner, ui);
             let text = page.edit_text();
-            if text.is_empty() { g.text(inner.x, y, t("Config name"), ui, self.theme.text_dim, inner.w); }
+            if text.is_empty() && self.preedit.is_empty() { g.text(inner.x, y, t("Config name"), ui, self.theme.text_dim, inner.w); }
             let width = self.field_text(g, page.shown.get(page.selected).copied().map(Field::Setting), inner, text, y, ui);
             g.dl.rect(Rect::new(inner.x + width, field.y + 7.0 * s, line, field.h - 14.0 * s), self.theme.accent);
         }
@@ -4433,7 +4431,7 @@ impl App {
                 g.dl.pop_in(from, fade, (geo.clear.x + geo.clear.w * 0.5, geo.clear.y + geo.clear.h * 0.5));
             }
             let fy = baseline(g, field_text, ui);
-            if page.query.is_empty() {
+            if page.query.is_empty() && self.preedit.is_empty() {
                 let prompt = if extension_search { t("Search extensions") } else if page.colors_page() { t("Search color schemes") } else if page.searching_vault() { t("Search secrets") } else { t("Search settings") };
                 g.text(field_text.x, fy, prompt, ui, theme.text_dim, field_text.w);
             }
@@ -4959,7 +4957,8 @@ impl App {
             let text: String = text.chars().skip(editor.left).take(view.cols()).collect();
             g.text(rect.x, y, &text, mono, theme.text, rect.w);
             if focused && row == cursor_row && (editor.left..editor.left + view.cols()).contains(&cursor_col) {
-                let x = rect.x + (cursor_col - editor.left) as f32 * view.cell_width;
+                let mut x = rect.x + (cursor_col - editor.left) as f32 * view.cell_width;
+                if matches!(self.top_layer(), Owner::PasteEditor) || !self.top_layer().covers_panes() { x = rect.x + self.compose_text(g, rect, x - rect.x, y, mono); }
                 g.dl.rect(Rect::new(x.round(), rect.y + 3.0 * s, line_width, (rect.h - 6.0 * s).max(0.0)), theme.accent);
             }
         }
@@ -5015,7 +5014,37 @@ impl App {
         self.layers.pop(&mut g.dl, layer, from, geo.frame, 0, POP);
     }
 
+    fn compose_field<B: TextBackend>(&self, g: &mut Gfx<B>, field: Option<(Field, &str)>, bounds: Rect, end: f32, y: f32, font: FontStyle) -> f32 {
+        if field.is_none() || self.active_field() != field { return end; }
+        self.compose_text(g, bounds, end, y, font)
+    }
+
+    fn compose_text<B: TextBackend>(&self, g: &mut Gfx<B>, bounds: Rect, end: f32, y: f32, font: FontStyle) -> f32 {
+        let mut end = end;
+        if !self.preedit.is_empty() {
+            let text = &self.preedit.text;
+            let line = self.ui().round().max(1.0);
+            let width = g.measure(text, font);
+            let head = g.measure(&text[..self.preedit.cursor.unwrap_or(text.len())], font);
+            let mut start = end.min(bounds.w - width - 2.0 * line).max(0.0);
+            if head > bounds.w - 2.0 * line { start = bounds.w - 2.0 * line - head; }
+            let first = g.dl.instances.len();
+            g.dl.rect(Rect::new(bounds.x + start, bounds.y, width, bounds.h), self.theme.surface);
+            g.text(bounds.x + start, y, text, font, self.theme.text, width + 1.0);
+            g.dl.rect(Rect::new(bounds.x + start, (y + 2.0 * line).min(bounds.bottom() - line), width, line), self.theme.text);
+            g.dl.confine(first, bounds);
+            end = start + head;
+        }
+        self.text_caret.set(Some(Rect::new(bounds.x + end.clamp(0.0, bounds.w), bounds.y, self.ui().round().max(1.0), bounds.h)));
+        end
+    }
+
     fn field_text<B: TextBackend>(&self, g: &mut Gfx<B>, field: Option<Field>, bounds: Rect, text: &str, y: f32, font: FontStyle) -> f32 {
+        let end = self.field_content(g, field, bounds, text, y, font);
+        self.compose_field(g, field.map(|field| (field, text)), bounds, end, y, font)
+    }
+
+    fn field_content<B: TextBackend>(&self, g: &mut Gfx<B>, field: Option<Field>, bounds: Rect, text: &str, y: f32, font: FontStyle) -> f32 {
         let Some(field) = field.filter(|f| self.primary.enabled || matches!(f, Field::FilePrompt(_))) else {
             return g.text(bounds.x, y, text, font, self.theme.text, bounds.w);
         };
@@ -5075,7 +5104,7 @@ impl App {
                 centered(g, r, label, small, if active { theme.accent } else { theme.text_dim });
             }
         }
-        if o.query.is_empty() {
+        if o.query.is_empty() && self.preedit.is_empty() {
             g.text(tx, y, o.placeholder(), ui, theme.text_dim, available);
         }
         let w = self.field_text(g, o.accepts_input().then_some(Field::Palette(o.kind)), Rect::new(tx, geo.input.y, available, geo.input.h), &o.query, y, ui);
