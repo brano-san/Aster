@@ -7,6 +7,7 @@ use aster_gfx::render::Rect;
 use aster_proto::ssh_forward::{Command, Forward, ForwardStatus};
 
 const ADD_FORWARD: &str = "add";
+const STATUS_WIDTH: f32 = 120.0;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Toolbar {
@@ -31,6 +32,9 @@ impl App {
         let gap = 5.0 * s;
         let title_width = (bar.w * 0.22).min(72.0 * s);
         let reconnect = (t("Reconnect").chars().count() as f32 * 8.0 + 12.0).clamp(94.0, 160.0);
+        let status = self.pane_ssh_status(pane).is_some();
+        let crowded = status && bar.w - title_width - 5.0 * gap - (reconnect + 122.0) * s < STATUS_WIDTH * s;
+        let reconnect = if crowded { 30.0 } else { reconnect };
         let scale = ((bar.w - title_width - 4.0 * gap) / ((reconnect + 122.0) * s)).min(1.0);
         let widths = [reconnect, 58.0, 64.0].map(|w| w * s * scale);
         let height = (bar.h - 6.0 * s).max(1.0);
@@ -42,7 +46,7 @@ impl App {
             button
         });
         let room = first - gap - (bar.x + title_width);
-        let status = (self.pane_ssh_status(pane).is_some() && room >= 22.0 * s).then(|| {
+        let status = (status && room >= 22.0 * s).then(|| {
             let width = room.min(190.0 * s);
             Rect::new(first - gap - width, bar.y + 3.0 * s, width, height).snap()
         });

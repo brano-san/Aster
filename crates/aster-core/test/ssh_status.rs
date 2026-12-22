@@ -189,3 +189,25 @@ fn native_retry_keeps_attempts_through_failures_and_manual_disconnect() {
     a.run(crate::keymap::Action::DisconnectTab);
     assert!(matches!(a.pane_ssh_status(pane), Some(Status::Disconnected { .. })));
 }
+
+#[test]
+fn a_narrow_toolbar_shrinks_reconnect_before_the_status_text() {
+    let mut a = crate::support::ready(Default::default());
+    crate::i18n::set_language("ru");
+    a.set_viewport(404, 312, 1.0);
+    a.open_tab(crate::profile::Profile { name: "Closed port".into(), ssh: Some("tester@host".into()), ..Default::default() });
+    let id = a.focused_pane().unwrap();
+    let rect = aster_gfx::render::Rect::new(0.0, 36.0, 404.0, 276.0);
+    a.ssh_status.clear();
+    let idle = a.ssh_toolbar(id, rect).unwrap();
+    assert!(idle.buttons[0].w > 100.0);
+    let now = a.clock();
+    a.ssh_status.entry(id).or_default().ended("connection refused".into(), now, None);
+    let toolbar = a.ssh_toolbar(id, rect).unwrap();
+    assert!(toolbar.status.unwrap().w >= 120.0);
+    assert!(toolbar.buttons[0].w >= 28.0);
+    assert!(toolbar.status.unwrap().right() < toolbar.buttons[0].x);
+    let wide = a.ssh_toolbar(id, aster_gfx::render::Rect::new(0.0, 36.0, 1184.0, 756.0)).unwrap();
+    assert!(wide.buttons[0].w > 100.0);
+    crate::i18n::set_language("en");
+}
