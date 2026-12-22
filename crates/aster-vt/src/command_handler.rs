@@ -49,34 +49,27 @@ impl HandlerWithMarks<'_> {
         self.term.goto(row, column);
     }
 
-    fn repair_wide_cells(&mut self, erased: Option<Range<usize>>) {
+    fn erased_cells(&mut self, mut range: Range<usize>) {
+        if range.is_empty() { return; }
         let bg = self.term.grid().cursor.template.bg;
         let line = self.term.grid().cursor.point.line;
-        if let Some(mut range) = erased {
-            if range.is_empty() { return; }
-            let columns = self.term.columns();
-            let row = &mut self.term.grid_mut()[line];
-            if range.start > 0 && row[Column(range.start - 1)].flags.contains(crate::Flags::WIDE_CHAR) {
-                row[Column(range.start - 1)] = bg.into();
-                range.start -= 1;
-            }
-            if range.end < columns && row[Column(range.end)].flags.contains(crate::Flags::WIDE_CHAR_SPACER) {
-                row[Column(range.end)] = bg.into();
-                range.end += 1;
-            }
-            let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
-            if self.graphics.placed(alt) { self.graphics.overwrite(alt, line.0, range.start, range.len()); }
-            return;
+        let columns = self.term.columns();
+        let row = &mut self.term.grid_mut()[line];
+        if range.start > 0 && row[Column(range.start - 1)].flags.contains(crate::Flags::WIDE_CHAR) {
+            row[Column(range.start - 1)] = bg.into();
+            range.start -= 1;
         }
-        let row = &mut self.term.grid_mut()[line][..];
-        let last = row.len() - 1;
-        for column in 0..row.len() {
-            let flags = row[column].flags;
-            let broken = flags.contains(crate::Flags::WIDE_CHAR) && !row.get(column + 1).is_some_and(|next| next.flags.contains(crate::Flags::WIDE_CHAR_SPACER))
-                || flags.contains(crate::Flags::WIDE_CHAR_SPACER) && (column == 0 || !row[column - 1].flags.contains(crate::Flags::WIDE_CHAR))
-                || flags.contains(crate::Flags::LEADING_WIDE_CHAR_SPACER) && column != last;
-            if broken { row[column] = bg.into(); }
+        if range.end < columns && row[Column(range.end)].flags.contains(crate::Flags::WIDE_CHAR_SPACER) {
+            row[Column(range.end)] = bg.into();
+            range.end += 1;
         }
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if self.graphics.placed(alt) { self.graphics.overwrite(alt, line.0, range.start, range.len()); }
+    }
+
+    fn shifted_cells(&mut self) {
+        let line = self.term.grid().cursor.point.line;
+        crate::command_marks::normalize_row(&mut self.term.grid_mut()[line]);
     }
 
     fn input_cell(&mut self, c: char) {
@@ -95,7 +88,7 @@ impl HandlerWithMarks<'_> {
             self.clusters.combine(&mut self.term.grid_mut()[at],c);
         } else {
             self.term.input(c);
-            if self.term.mode().contains(TermMode::INSERT) { self.repair_wide_cells(None); }
+            if self.term.mode().contains(TermMode::INSERT) { self.shifted_cells(); }
         }
         if self.detect_progress && !alt && !self.marks.prompt_open { self.progress.input(self.term, c); }
         if self.private && c.width() == Some(0) {
@@ -278,6 +271,7 @@ impl Handler for HandlerWithMarks<'_> {
                             self.term.grid_mut().cursor.point = next;
                             self.term.grid_mut().cursor.input_needs_wrap = false;
                             self.term.delete_chars(1);
+                            self.shifted_cells();
                         }
                         self.term.grid_mut()[point] = cell;
                         return;
@@ -418,7 +412,7 @@ impl Handler for HandlerWithMarks<'_> {
         let reset_first = matches!(mode, ClearMode::Above) && line == Line(1);
         self.term.clear_screen(mode);
         if reset_first { self.term.grid_mut().reset_region(..line); }
-        self.repair_wide_cells(Some(erased));
+        self.erased_cells(erased);
         if below { self.marks.trim_input(self.term, true); }
         if let Some(search) = &mut self.search {
             if clears_history { search.reset_index(); } else { search.scrolled += i64::from(scrolled.max(0)); }
@@ -606,7 +600,7 @@ impl Handler for HandlerWithMarks<'_> {
         self.before_overwrite();
         let start = self.term.grid().cursor.point.column.0;
         self.term.erase_chars(count);
-        self.repair_wide_cells(Some(start..(start + count).min(self.term.columns())));
+        self.erased_cells(start..(start + count).min(self.term.columns()));
         let line = self.term.grid().cursor.point.line;
         self.marks.erase_input_rows(self.term, line, line);
     }
@@ -624,7 +618,7 @@ impl Handler for HandlerWithMarks<'_> {
         self.marks.erase_input_rows(self.term, line, line);
         let right = matches!(mode, LineClearMode::Right | LineClearMode::All);
         self.term.clear_line(mode);
-        self.repair_wide_cells(Some(erased));
+        self.erased_cells(erased);
         if right { self.marks.trim_input(self.term, false); }
     }
 
@@ -634,11 +628,11 @@ impl Handler for HandlerWithMarks<'_> {
         self.marks.erase_input_rows(self.term, line, line);
         let cursor = self.term.grid().cursor.point;
         self.term.delete_chars(count.min(self.term.columns() - cursor.column.0));
-        self.repair_wide_cells(None);
+        self.shifted_cells();
         self.marks.trim_input(self.term, false);
     }
     fn move_backward(&mut self, count: usize) { self.before_overwrite(); self.term.move_backward(count); }
-    fn insert_blank(&mut self, count: usize) { self.before_overwrite(); self.term.insert_blank(count); self.repair_wide_cells(None); }
+    fn insert_blank(&mut self, count: usize) { self.before_overwrite(); self.term.insert_blank(count); self.shifted_cells(); }
     fn goto_line(&mut self, line: i32) { self.observe_line(true); self.term.goto_line(line); }
     fn move_up(&mut self, count: usize) { self.observe_line(true); self.relative_row(-(count as i32), self.term.grid().cursor.point.column.0); }
     fn move_down(&mut self, count: usize) { self.observe_line(true); self.relative_row(count as i32, self.term.grid().cursor.point.column.0); }

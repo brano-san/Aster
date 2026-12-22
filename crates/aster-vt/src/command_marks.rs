@@ -1,7 +1,7 @@
 use crate::osc::CommandMark;
 use crate::{Cell, Column, Flags, Line, Listener, Point, Scroll, SelectionType, Side, Size, TermMode, Terminal};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::grid::Cursor;
+use alacritty_terminal::grid::{Cursor, Grid, Row};
 use alacritty_terminal::selection::Selection;
 use alacritty_terminal::term::cell::{CellExtra, LineLength};
 use alacritty_terminal::term::Term;
@@ -483,7 +483,6 @@ impl Marks {
         if let Some(saved_cursor) = self.alt_saved_cursor.take() {
             term.grid_mut().saved_cursor = saved_cursor;
         }
-        clear_inner_leading_spacers(term);
         self.retain_history(term.history_size(), term.screen_lines());
     }
 
@@ -629,19 +628,26 @@ fn range_text(term: &Term<Listener>, start: Point, end: Point, mut remaining: us
     text
 }
 
-pub(crate) fn clear_inner_leading_spacers(term: &mut Term<Listener>) {
-    let last = term.last_column();
-    let grid = term.grid_mut();
-    for line in 0..grid.screen_lines() as i32 {
-        let row = &mut grid[Line(line)];
-        for column in 0..last.0 {
-            let cell = &mut row[Column(column)];
-            if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
-                cell.flags.remove(Flags::LEADING_WIDE_CHAR_SPACER | Flags::WRAPLINE);
-                cell.c = ' ';
-            }
+pub(crate) fn normalize_row(row: &mut Row<Cell>) {
+    let special = Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::WRAPLINE;
+    if !row[..].iter().any(|cell| cell.flags.intersects(special)) { return; }
+    let last = row.len() - 1;
+    for column in 0..=last {
+        let flags = row[Column(column)].flags;
+        let has = |column: usize, flag| row[Column(column)].flags.contains(flag);
+        let broken = flags.contains(Flags::WIDE_CHAR) && (column == last || !has(column + 1, Flags::WIDE_CHAR_SPACER))
+            || flags.contains(Flags::WIDE_CHAR_SPACER) && (column == 0 || !has(column - 1, Flags::WIDE_CHAR))
+            || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && column != last;
+        if broken {
+            row[Column(column)] = row[Column(column)].bg.into();
+        } else if column != last && flags.contains(Flags::WRAPLINE) {
+            row[Column(column)].flags.remove(Flags::WRAPLINE);
         }
     }
+}
+
+pub(crate) fn normalize_grid(grid: &mut Grid<Cell>) {
+    for line in grid.topmost_line().0..=grid.bottommost_line().0 { normalize_row(&mut grid[Line(line)]); }
 }
 
 impl Terminal {
@@ -658,6 +664,7 @@ impl Terminal {
         if self.size != size {
             alt.resize(false, self.size.rows, self.size.cols);
             settle_wrap(&mut alt.cursor, self.size.cols);
+            if self.size.cols != size.cols { normalize_grid(&mut alt); }
         } else { self.term.selection = selection; }
         *self.term.grid_mut() = alt;
     }

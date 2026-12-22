@@ -1967,3 +1967,27 @@ fn a_wrapped_wide_character_that_is_gone_is_not_replaced_by_its_neighbour() {
     t.feed("abcd界\x1b[H\x1bMz".as_bytes());
     assert_eq!(t.buffer_text(), "z\nabcd");
 }
+
+#[test]
+fn shifting_a_wrapped_row_ends_its_wrap() {
+    for shift in ["\x1b[P", "\x1b[@", "\x1b[4h-\x1b[4l"] {
+        let (mut t, _) = term(6, 4);
+        t.feed(format!("abcdefXY\x1b[H{shift}\x1b[2;1H\x1b[2Knext").as_bytes());
+        grid::check(&mut t);
+        assert!(t.buffer_text().contains("\nnext"), "{shift:?} {:?}", t.buffer_text());
+    }
+}
+
+#[test]
+fn width_changes_leave_no_split_wide_character_or_inner_wrap_on_either_screen() {
+    let (mut t, _) = term(10, 3);
+    for _ in 0..4 { t.feed("abc界defghijk界mn界\r\n".as_bytes()); }
+    t.feed("\x1b[?1049habc界".as_bytes());
+    for width in [4, 10, 3, 7, 2, 10] {
+        t.resize(Size::new(width, 3));
+        grid::check(&mut t);
+    }
+    assert_eq!(t.screen_text(), "\n\nab");
+    t.feed(b"\x1b[?1049l");
+    grid::check(&mut t);
+}

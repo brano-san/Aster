@@ -860,7 +860,6 @@ impl Terminal {
             self.graphics.shift(true, 0..rows.end.0, -scrolled, 0);
             self.with_primary(|t| t.resize_grid(size));
             if let Some(selection) = selection { self.term.selection = selection.rotate(&self.term, &rows, scrolled); }
-            command_marks::clear_inner_leading_spacers(&mut self.term);
             self.scroll_region = 0..size.rows as i32;
             if let Some(found) = self.search.as_mut() { found.reset_index(); }
             self.bump();
@@ -874,8 +873,10 @@ impl Terminal {
             self.term.grid_mut().update_history(bound.max(self.options.scrollback));
         }
         self.graphics.anchor_resize(&mut self.marks);
+        let reflowed = size.cols != self.size.cols;
         self.size = size;
         self.marks.resize(&mut self.term, size, self.selection_from_buffer_match);
+        if reflowed { command_marks::normalize_grid(self.term.grid_mut()); }
         if archive_resize {
             self.archive.shrink(&mut self.term, self.options.scrollback, self.protected_output.as_deref());
             self.term.grid_mut().update_history(self.options.scrollback);
