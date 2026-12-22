@@ -329,6 +329,20 @@ fn git_head(root: &Path, reference: &str) -> Result<Option<String>, Issue> {
 #[path = "sync_recovery.rs"]
 mod recovery;
 
+fn record(root: &Path, pathspec: &str, message: &str) -> Result<(), Issue> {
+    git_ok(root, "add", ["add", "--force", "-A", "--", pathspec])?;
+    let staged = git_ok(root, "diff", ["diff", "--cached", "--name-only", "--", pathspec])?;
+    if !staged.stdout.is_empty() { git_ok(root, "commit", ["commit", "--only", "-m", message, "--", pathspec])?; }
+    Ok(())
+}
+
+fn finish_changes(root: &Path) -> Result<(), Issue> {
+    let snapshots = format!(":(glob){STORE_DIR}/*.toml");
+    let pending = git_ok(root, "status", ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignored", "--", &snapshots])?;
+    if pending.stdout.is_empty() { return Ok(()); }
+    record(root, &snapshots, &format!("{}: unfinished changes", machine_name()))
+}
+
 fn recover_checkout(dir: &Path, root: &Path, repository: &str, local: &str, upstream: &str) -> Result<Vec<String>, Issue> {
     let common = git(root, "merge-base", ["merge-base", local, upstream])?;
     let ancestor = match common.status.code() {
@@ -415,6 +429,7 @@ impl Store {
     }
 
     fn refresh_checkout(dir: &Path, root: &Path, repository: &str) -> Result<Vec<String>, Issue> {
+        finish_changes(root)?;
         let local = git_head(root, "HEAD")?;
         let upstream = git_head(root, "@{upstream}")?;
         if upstream.is_none() && git_ok(root, "ls-remote", ["ls-remote", "--heads", "origin"])?.stdout.is_empty() {
@@ -422,7 +437,11 @@ impl Store {
             return Ok(Vec::new());
         }
         if git(root, "pull", ["pull", "--ff-only"])?.status.success() {
-            if upstream.is_some() && !git_ok(root, "rev-list", ["rev-list", "@{upstream}..HEAD"])?.stdout.is_empty() {
+            let unpublished = match git_head(root, "@{upstream}")? {
+                Some(_) => !git_ok(root, "rev-list", ["rev-list", "@{upstream}..HEAD"])?.stdout.is_empty(),
+                None => true,
+            };
+            if unpublished {
                 git_ok(root, "push", ["push", "--set-upstream", "origin", "HEAD"])?;
             }
             return Ok(Vec::new());
@@ -506,30 +525,39 @@ impl Store {
         }
         crate::command_output::check().map_err(|_| Issue::Changed)?;
         if existing.as_deref() != Some(text) { atomic_write(&path, text)?; }
-        self.publish(name, machine)
+        self.publish(name, machine, existing.as_deref())
     }
 
     fn delete(&self, name: &str, machine: &str) -> Result<(), Issue> {
         let _lock = self.lock_mutation()?;
         let path = self.path(name)?;
-        if self.read(name)?.is_none() { return Err(Issue::Missing); }
+        let existing = self.read(name)?.ok_or(Issue::Missing)?;
         crate::command_output::check().map_err(|_| Issue::Changed)?;
         fs::remove_file(path)?;
-        self.publish(name, machine)
+        self.publish(name, machine, Some(&existing))
     }
 
-    fn publish(&self, name: &str, machine: &str) -> Result<(), Issue> {
+    fn publish(&self, name: &str, machine: &str, previous: Option<&str>) -> Result<(), Issue> {
         if !self.git { return Ok(()); }
         let root = self.root.parent().ok_or(Issue::StorePath)?;
-        let path = format!("{STORE_DIR}/{name}.toml");
-        let pathspec = format!(":(literal){path}");
-        git_ok(root, "add", ["add", "-A", "--", &pathspec])?;
-        let staged = git_ok(root, "diff", ["diff", "--cached", "--name-only", "--", &pathspec])?;
-        if !staged.stdout.is_empty() {
-            git_ok(root, "commit", ["commit", "--only", "-m", &format!("{machine}: {name}"), "--", &pathspec])?;
+        let pathspec = format!(":(literal){STORE_DIR}/{name}.toml");
+        if let Err(error) = record(root, &pathspec, &format!("{machine}: {name}")) {
+            if let Err(error) = self.restore(name, previous) { tracing::warn!("uncommitted sync snapshot: {error:?}"); }
+            let _ = git(root, "reset", ["reset", "--quiet", "--", &pathspec]);
+            return Err(error);
         }
         git_ok(root, "push", ["push", "--set-upstream", "origin", "HEAD"])?;
         Ok(())
+    }
+
+    fn restore(&self, name: &str, previous: Option<&str>) -> Result<(), Issue> {
+        crate::command_output::check().map_err(|_| Issue::Changed)?;
+        let path = self.path(name)?;
+        if let Some(text) = previous { return atomic_write(&path, text); }
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
     }
 }
 

@@ -335,3 +335,158 @@ fn cancel_sync_waiting_for_folder_lock_releases_worker() {
     thread.join().unwrap();
     assert_eq!(outcome, Some((true, true)));
 }
+
+fn git_fixture() -> Option<(TempDir, PathBuf, PathBuf)> {
+    Command::new("git").arg("--version").output().ok()?;
+    let dir = TempDir::new();
+    let (remote, home) = (dir.0.join("remote"), dir.0.join("home"));
+    for path in [&remote, &home] { fs::create_dir(path).unwrap(); }
+    git_ok(&remote, "init", ["init", "--bare", "--initial-branch=main"]).unwrap();
+    Some((dir, remote, home))
+}
+
+fn set_identity(store: &Store, name: &str) {
+    let checkout = store.root.parent().unwrap();
+    git_ok(checkout, "config", ["config", "user.name", name]).unwrap();
+    git_ok(checkout, "config", ["config", "user.email", "aster-test@example.invalid"]).unwrap();
+}
+
+fn other_machine(dir: &TempDir, repository: &str) -> Store {
+    let other = dir.0.join("other");
+    if !other.exists() { fs::create_dir(&other).unwrap(); }
+    let store = Store::git(&other, repository).unwrap();
+    set_identity(&store, "Aster Test");
+    store
+}
+
+fn automatic_git(home: &Path, repository: &str, opacity: f32) -> aster_core::config::Config {
+    use aster_core::{config::Config, sync::Part};
+    let mut config = Config { sync: Preferences {
+        backend: Backend::Git, repository: repository.into(), name: "Shared".into(),
+        parts: vec![Part::Appearance], automatic: true, ..Default::default()
+    }, ..Default::default() };
+    config.appearance.opacity = opacity;
+    fs::write(home.join("config.toml"), config.to_text()).unwrap();
+    config
+}
+
+fn automatic_pass(home: &Path, preferences: &Preferences) -> Result<Report, Issue> {
+    let access = Mutex::new(crate::config_file::ConfigAccess::default());
+    perform(&home.join("config.toml"), &access, "Desk", preferences, Operation::Automatic)
+}
+
+fn opacity(text: &str) -> f32 {
+    use aster_core::{config::Config, sync::Part};
+    Config::parse(&sync::merge("", text, &[Part::Appearance]).unwrap()).unwrap().appearance.opacity
+}
+
+#[test]
+fn failed_commit_is_not_reported_as_synced() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    set_identity(&Store::git(&home, repository).unwrap(), "");
+    let config = automatic_git(&home, repository, 0.5);
+    for _ in 0..3 {
+        assert!(matches!(automatic_pass(&home, &config.sync), Err(Issue::Git("commit"))));
+        assert!(!home.join("sync-state.json").exists());
+        assert!(!home.join("sync-repo/aster-sync/Shared.toml").exists());
+    }
+    set_identity(&Store::git(&home, repository).unwrap(), "Aster Test");
+    assert!(automatic_pass(&home, &config.sync).unwrap().saved.is_some());
+    assert_eq!(opacity(&other_machine(&dir, repository).read("Shared").unwrap().unwrap()), 0.5);
+}
+
+#[test]
+fn failed_push_is_not_reported_as_synced_until_it_is_delivered() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    set_identity(&Store::git(&home, repository).unwrap(), "Aster Test");
+    let config = automatic_git(&home, repository, 0.5);
+    let objects = remote.join("objects");
+    fs::rename(&objects, remote.join("offline")).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(automatic_pass(&home, &config.sync), Err(Issue::Git(_))));
+        assert!(!home.join("sync-state.json").exists());
+    }
+    fs::rename(remote.join("offline"), objects).unwrap();
+    automatic_pass(&home, &config.sync).unwrap();
+    assert_eq!(opacity(&other_machine(&dir, repository).read("Shared").unwrap().unwrap()), 0.5);
+}
+
+#[test]
+fn rejected_push_stays_an_error_and_the_commit_is_sent_later() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    set_identity(&Store::git(&home, repository).unwrap(), "Aster Test");
+    let config = automatic_git(&home, repository, 0.5);
+    git_ok(&remote, "config", ["config", "receive.maxInputSize", "1"]).unwrap();
+    for _ in 0..3 {
+        assert!(matches!(automatic_pass(&home, &config.sync), Err(Issue::Git("push"))));
+        assert!(!home.join("sync-state.json").exists());
+    }
+    git_ok(&remote, "config", ["config", "--unset", "receive.maxInputSize"]).unwrap();
+    assert!(automatic_pass(&home, &config.sync).unwrap().saved.is_some());
+    assert_eq!(opacity(&other_machine(&dir, repository).read("Shared").unwrap().unwrap()), 0.5);
+}
+
+#[test]
+fn snapshot_left_uncommitted_by_a_restart_is_published() {
+    for staged in [false, true] {
+        let Some((dir, remote, home)) = git_fixture() else { return };
+        let repository = remote.to_str().unwrap();
+        let store = Store::git(&home, repository).unwrap();
+        set_identity(&store, "Aster Test");
+        let text = sync::extract_at("", &[], "home", 1).unwrap();
+        fs::create_dir_all(&store.root).unwrap();
+        fs::write(store.root.join("Shared.toml"), &text).unwrap();
+        fs::write(store.root.join("Shared.1.2.3.tmp"), "partial").unwrap();
+        if staged { git_ok(&home.join("sync-repo"), "add", ["add", "aster-sync/Shared.toml"]).unwrap(); }
+        assert_eq!(Store::git(&home, repository).unwrap().read("Shared").unwrap(), Some(text.clone()));
+        let other = other_machine(&dir, repository);
+        assert_eq!(other.read("Shared").unwrap(), Some(text));
+        assert!(!other.root.join("Shared.1.2.3.tmp").exists());
+    }
+}
+
+#[test]
+fn installation_with_an_uncommitted_snapshot_keeps_both_sides() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    let store = Store::git(&home, repository).unwrap();
+    set_identity(&store, "Aster Test");
+    let config = automatic_git(&home, repository, 0.5);
+    automatic_pass(&home, &config.sync).unwrap();
+    set_identity(&store, "");
+    let local = sync::extract_at("[appearance]\nopacity = 0.6\n", &config.sync.parts, "Desk", 5).unwrap();
+    let copy = sync::extract_at("[appearance]\nopacity = 0.7\n", &config.sync.parts, "Desk", 6).unwrap();
+    fs::write(store.root.join("Shared.toml"), &local).unwrap();
+    fs::write(store.root.join("Shared (conflict 1).toml"), &copy).unwrap();
+    let remote_text = sync::extract_at("[appearance]\nopacity = 0.8\n", &config.sync.parts, "Laptop", 7).unwrap();
+    let other = other_machine(&dir, repository);
+    other.write("Shared", &remote_text, false, "Laptop").unwrap();
+    for _ in 0..2 { assert!(matches!(Store::git(&home, repository), Err(Issue::Git("commit")))); }
+    let checkout = home.join("sync-repo");
+    git_ok(&checkout, "config", ["config", "user.name", "Aster Test"]).unwrap();
+    let store = Store::git(&home, repository).unwrap();
+    assert_eq!(store.read("Shared").unwrap(), Some(remote_text));
+    let mut kept: Vec<_> = store.list().unwrap().into_iter().filter(|entry| entry.name != "Shared").map(|entry| store.read(&entry.name).unwrap().unwrap()).collect();
+    kept.sort_by_key(|text| opacity(text).to_bits());
+    assert_eq!(kept, [local, copy]);
+    assert_eq!(other_machine(&dir, repository).list().unwrap().len(), 3);
+}
+
+#[test]
+fn failed_delete_and_overwrite_put_the_snapshot_back() {
+    let Some((_dir, remote, home)) = git_fixture() else { return };
+    let store = Store::git(&home, remote.to_str().unwrap()).unwrap();
+    set_identity(&store, "Aster Test");
+    let original = sync::extract_at("", &[], "home", 1).unwrap();
+    store.write("Shared", &original, true, "home").unwrap();
+    set_identity(&store, "");
+    assert!(matches!(store.delete("Shared", "home"), Err(Issue::Git("commit"))));
+    assert_eq!(store.read("Shared").unwrap(), Some(original.clone()));
+    let changed = sync::extract_at("", &[], "home", 2).unwrap();
+    assert!(matches!(store.write("Shared", &changed, false, "home"), Err(Issue::Git("commit"))));
+    assert_eq!(store.read("Shared").unwrap(), Some(original.clone()));
+    assert_eq!(Store::git(&home, remote.to_str().unwrap()).unwrap().read("Shared").unwrap(), Some(original));
+}
