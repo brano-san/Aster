@@ -52,7 +52,7 @@ impl App {
                 let Some(host) = self.panes.get(&pane).and_then(|p| p.profile.ssh.as_deref()) else { return };
                 let host: String = host.chars().filter(|c| !c.is_control()).collect();
                 let title = tf("Changes to {file} on {host}", &[("file", &file), ("host", &host)]);
-                let how = t("Press Ctrl+Enter to apply these changes or Esc to cancel.");
+                let how = t("Press Ctrl-Enter to apply these changes or Esc to cancel.");
                 let mut lines = vec![title.clone(), how.to_owned(), String::new()];
                 lines.extend(removed.lines().map(|line| format!("- {line}")));
                 lines.extend(added.lines().map(|line| format!("+ {line}")));

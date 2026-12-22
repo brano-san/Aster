@@ -516,9 +516,9 @@ impl App {
             }
             let password = self.password_prompt(*id).and_then(|prompt| {
                 if prompt.offer {
-                    Some(t("Save this password for the next prompt here? Ctrl+Shift+Enter saves it; any other key dismisses"))
+                    Some(t("Save this password for the next prompt here? Ctrl-Shift-Enter saves it; any other key dismisses"))
                 } else if prompt.can_fill() {
-                    Some(t("A saved password matches this prompt. Ctrl+Shift+Enter types it"))
+                    Some(t("A saved password matches this prompt. Ctrl-Shift-Enter types it"))
                 } else {
                     None
                 }
@@ -530,7 +530,7 @@ impl App {
             self.draw_popup_hint(g, *rect, Layer::Broadcast(*id), broadcast_hint);
             let copy_hint = self.copy_mode.filter(|mode| mode.pane == *id).map(|_| match &self.copy_search.prompt {
                 Some((backwards, query)) => tf("Selection search  {direction}{query}▏", &[("direction", if *backwards { "?" } else { "/" }), ("query", query)]),
-                None => t("Selection mode: arrows or h j k l move · w b e E words · % bracket · / ? search · v V Ctrl+V select · y copy · Esc exit").to_owned(),
+                None => t("Selection mode: arrows or h j k l move · w b e E words · % bracket · / ? search · v V Ctrl-V select · y copy · Esc exit").to_owned(),
             });
             self.draw_popup_hint(g, *rect, Layer::CopyMode(*id), copy_hint.as_deref());
             let layer = Layer::Transfer(*id);
@@ -3147,7 +3147,7 @@ impl App {
             g.text(r.x + pad, y, entry.shown_label(), ui, ink, (r.w - hint_w - 3.0 * pad).max(0.0));
             if hint_w > 0.0 {
                 let hy = baseline(g, *r, small);
-                g.text(r.right() - pad - hint_w, hy, &hint, small, theme.text_dim, hint_w + 1.0);
+                g.text(r.right() - pad - hint_w, hy, &hint, small, if *enabled { theme.text_dim } else { ink }, hint_w + 1.0);
             }
             if phase < 1.0 {
                 let t = item_progress(menu.opened_at, now, k);
@@ -3404,11 +3404,11 @@ impl App {
             g.text(x, y, &state, small, color, width.max(0.0));
         }
         let top = if geo.shell_directory.is_some() {
-            t("Tab focus path  ·  ← / → select folder  ·  Ctrl+L go to folder  ·  Ctrl+Shift+L shell folder")
+            t("Tab focus path  ·  ← / → select folder  ·  Ctrl-L go to folder  ·  Ctrl-Shift-L shell folder")
         } else {
-            t("Tab focus path  ·  ← / → select folder  ·  Ctrl+L go to folder")
+            t("Tab focus path  ·  ← / → select folder  ·  Ctrl-L go to folder")
         };
-        let bottom = t("Enter open  ·  Ctrl+D download  ·  F4 edit  ·  F2 rename  ·  F7 new folder  ·  F9 permissions  ·  Del delete  ·  Ctrl+U or drop to upload");
+        let bottom = t("Enter open  ·  Ctrl-D download  ·  F4 edit  ·  F2 rename  ·  F7 new folder  ·  F9 permissions  ·  Del delete  ·  Ctrl-U or drop to upload");
         for (i, hint) in [top, bottom].into_iter().enumerate() {
             let half = geo.hint.h / 2.0;
             let y = baseline(g, Rect::new(geo.hint.x, geo.hint.y + i as f32 * half, geo.hint.w, half), small);
@@ -3524,7 +3524,7 @@ impl App {
                 g.text(mark.x + (mark.w - badge_width) * 0.5, by, &profile.badge, font, color(ink), mark.w);
                 x = mark.right() + (10.0 * s).round();
                 let mut right = action.x - 8.0 * s;
-                for (enabled, text, accent) in [(profile.default, t("Default"), true), (profile.hidden, t("Hidden"), false), (profile.source.is_some(), t("Built-in"), false)] {
+                for (enabled, text, accent) in [(profile.default, t("Default"), true), (profile.hidden, t("Hidden"), false), (profile.source.is_some(), t("Built in"), false)] {
                     if !enabled {
                         continue;
                     }
@@ -3534,6 +3534,7 @@ impl App {
                     }
                     let tag = Rect::new(right - w, rect.y + 5.0 * s, w, 20.0 * s).snap();
                     g.dl.round_rect(tag, if accent { theme.accent.alpha(0x30) } else { theme.overlay }, 4.0 * s);
+                    if !accent { g.dl.outline(tag, theme.overlay_border, 4.0 * s, s.round().max(1.0)); }
                     centered(g, tag, text, small, if accent { theme.text } else { theme.text_dim });
                     right = tag.x - 5.0 * s;
                 }
@@ -3733,7 +3734,7 @@ impl App {
             g.dl.round_rect(r, theme.overlay_border, r.w * 0.5);
         }
         let list_hint = page.editor.as_ref().and_then(|e| e.tabs[e.tab].fields[e.focus].list_hint());
-        let message = page.notice.as_deref().or(error).or(list_hint).unwrap_or_else(|| if page.editor.is_some() { t("Ctrl+Tab switch tab  ·  Tab next field  ·  Ctrl+Enter save") } else { t("Tab next field  ·  Ctrl+Enter save") });
+        let message = page.notice.as_deref().or(error).or(list_hint).unwrap_or_else(|| if page.editor.is_some() { t("Ctrl-Tab switch tab  ·  Tab next field  ·  Ctrl-Enter save") } else { t("Tab next field  ·  Ctrl-Enter save") });
         let y = baseline(g, layout.message, small);
         g.text(layout.message.x, y, message, small, if error.is_some() { Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 }) } else if page.notice.is_some() { theme.accent } else { theme.text_dim }, layout.message.w);
         for (r, label, primary) in [(layout.cancel, t("Cancel"), false), (layout.save, t("Save"), true)] {
@@ -3946,7 +3947,7 @@ impl App {
         }
         self.draw_palette_sample(g, geo.preview, preview, mono);
         let y = baseline(g, geo.message, small);
-        let message = editor.error.map_or_else(|| t("Tab next field  ·  Ctrl+Enter save").to_owned(), |issue| issue.message());
+        let message = editor.error.map_or_else(|| t("Tab next field  ·  Ctrl-Enter save").to_owned(), |issue| issue.message());
         g.text(geo.message.x, y, &message, small, if editor.error.is_some() { theme.accent } else { theme.text_dim }, geo.message.w);
         for (rect, label, primary) in [(geo.cancel, t("Cancel"), false), (geo.save, t("Save"), true)] {
             g.dl.round_rect(rect, if rect.contains(mx, my) { theme.button_hover } else if primary { theme.accent.alpha(0x38) } else { theme.surface }, 5.0 * s);
@@ -4066,7 +4067,7 @@ impl App {
             if tab == indicator { continue; }
             let base = if bar == Tabs::ProfileEditor { theme.surface } else { theme.overlay };
             g.dl.round_rect(tab, if tab.contains(mx, my) { theme.button_hover } else { base }, radius);
-            if matches!(bar, Tabs::Schemes | Tabs::Extensions) {
+            if matches!(bar, Tabs::Schemes | Tabs::Extensions | Tabs::Profiles) {
                 g.dl.outline(tab, theme.overlay_border, radius, line);
             }
         }
@@ -4256,7 +4257,7 @@ impl App {
         let hint = if capturing {
             format!("{} · {}", action.id(), t("Press the new shortcut"))
         } else if n == page.selected {
-            format!("{} · {}", action.id(), page.notice.as_deref().unwrap_or_else(|| t("Enter replace  ·  Insert add  ·  Del clear  ·  Shift+Del restore defaults")))
+            format!("{} · {}", action.id(), page.notice.as_deref().unwrap_or_else(|| t("Enter replace  ·  Insert add  ·  Del clear  ·  Shift-Del restore defaults")))
         } else {
             action.id()
         };
@@ -5090,9 +5091,9 @@ impl App {
                 }
                 let shortcut = if chosen {
                     match o.kind {
-                        OverlayKind::CommandHistory(_) => Some(t("Enter search · Ctrl+C copy · Ctrl+B bookmark · Ctrl+E Markdown · Ctrl+O open in tab · Ctrl+Shift+O split")),
-                        OverlayKind::CommandOutput(..) => Some(t("Enter to jump · Ctrl+C to copy match")),
-                        OverlayKind::SavedCommands(_) => Some(t("Enter paste · Shift+Enter run · Ctrl+Enter copy")),
+                        OverlayKind::CommandHistory(_) => Some(t("Enter search · Ctrl-C copy · Ctrl-B bookmark · Ctrl-E Markdown · Ctrl-O open in tab · Ctrl-Shift-O split")),
+                        OverlayKind::CommandOutput(..) => Some(t("Enter to jump · Ctrl-C to copy match")),
+                        OverlayKind::SavedCommands(_) => Some(t("Enter paste · Shift-Enter run · Ctrl-Enter copy")),
                         _ => None,
                     }
                 } else { None };

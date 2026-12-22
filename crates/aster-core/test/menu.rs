@@ -271,3 +271,20 @@ fn a_menu_grows_to_fit_its_longest_row_but_never_past_the_window() {
     a.frame(&mut g, false);
     assert_eq!(a.menu_geometry().unwrap().frame.w, 300.0);
 }
+
+#[test]
+fn a_disabled_row_dims_its_shortcut_like_its_label() {
+    let mut a = crate::support::ready(Config::default());
+    a.set_system_animations(false);
+    let mut g = aster_gfx::text::Gfx::new(crate::support::Mono, 512);
+    let mut colors = |enabled: bool| {
+        a.menu = Some(Menu { entries: vec![Entry::Item { label: "Row".into(), action: Action::NewTab, enabled }], at: (40.0, 40.0), selected: None, width: 0.0, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: a.clock() });
+        a.frame(&mut g, false);
+        let dim = a.theme.text_dim;
+        [dim.0, dim.alpha(0x80).0].map(|color| g.dl.instances.iter().filter(|i| i.kind == aster_gfx::render::kind::GLYPH && i.color == color && i.rect[0] >= 40.0 && i.rect[1] >= 40.0 && i.rect[1] < 76.0).count())
+    };
+    assert!(colors(true)[0] > 0);
+    let [bright, dimmed] = colors(false);
+    assert_eq!(bright, 0);
+    assert!(dimmed > 3);
+}

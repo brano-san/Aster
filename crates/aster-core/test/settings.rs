@@ -2794,3 +2794,11 @@ fn the_first_tab_shows_the_first_row_and_typing_returns_to_the_search_field() {
     let page = a.settings.as_ref().unwrap();
     assert_eq!((page.selected, page.focus_visible), (0, true));
 }
+
+#[test]
+fn descriptions_write_shortcuts_like_the_menus_do() {
+    crate::i18n::set_language("ru");
+    let mixed: Vec<_> = SETTINGS.iter().flat_map(|s| [s.hint, t(s.hint)]).filter(|text| ["Ctrl+", "Shift+", "Alt+"].iter().any(|m| text.contains(m))).collect();
+    crate::i18n::set_language("en");
+    assert!(mixed.is_empty(), "{mixed:?}");
+}

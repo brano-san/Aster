@@ -109,9 +109,9 @@ impl EditorField {
 
     pub fn list_hint(&self) -> Option<&'static str> {
         if self.id.is_step() {
-            Some(t("Enter add step  ·  Del remove step  ·  Ctrl+Enter save"))
+            Some(t("Enter add step  ·  Del remove step  ·  Ctrl-Enter save"))
         } else if matches!(self.id, Field::Env | Field::Identity | Field::QuickPattern | Field::HighlightPattern | Field::HighlightColor) {
-            Some(t("Enter add row  ·  Del remove row  ·  Ctrl+Enter save"))
+            Some(t("Enter add row  ·  Del remove row  ·  Ctrl-Enter save"))
         } else if self.id == Field::User {
             Some(t("Leave the user empty to ask when connecting"))
         } else if self.id.is_forward() {
@@ -200,7 +200,7 @@ const EXITS: &[(&str, &str)] = &[("auto", "Automatic"), ("keep", "Keep open"), (
 const INPUTS: &[(&str, &str)] = &[("normal", "Normal"), ("echo", "Local echo"), ("line", "Line"), ("line-hex", "Hex line")];
 const OUTPUTS: &[(&str, &str)] = &[("normal", "Normal"), ("hex", "Hex")];
 const NEWLINES: &[(&str, &str)] = &[("keep", "Keep"), ("strip", "Strip"), ("cr", "CR"), ("lf", "LF"), ("crlf", "CRLF"), ("implicit-cr", "Implicit CR"), ("implicit-lf", "Implicit LF")];
-const BACKSPACES: &[(&str, &str)] = &[("backspace", "Backspace"), ("ctrl-h", "Ctrl+H"), ("ctrl-?", "Ctrl+?"), ("delete", "Delete")];
+const BACKSPACES: &[(&str, &str)] = &[("backspace", "Backspace"), ("ctrl-h", "Ctrl-H"), ("ctrl-?", "Ctrl-?"), ("delete", "Delete")];
 const PARITIES: &[(&str, &str)] = &[("none", "None"), ("odd", "Odd"), ("even", "Even")];
 const WINDOWS_PARITIES: &[(&str, &str)] = &[("mark", "Mark"), ("space", "Space")];
 const FLOWS: &[(&str, &str)] = &[("none", "None"), ("software", "XON/XOFF"), ("hardware", "RTS/CTS")];

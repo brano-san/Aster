@@ -315,7 +315,7 @@ const BACKGROUND_FITS: &[(&str, &str)] = &[("cover", "Cover pane"), ("contain", 
 const BELLS: &[(&str, &str)] = &[("off", "Off"), ("visual", "Flash the pane"), ("audible", "System sound")];
 const IDENTIFICATION: &[(&str, &str)] = &[("aster", "Aster"), ("xterm", "Compatibility")];
 const IMAGE_FILE_TRANSFER: &[(&str, &str)] = &[("off", "Off"), ("local-programs-only", "Local programs only"), ("always", "Always")];
-const WINDOW_FRAMES: &[(&str, &str)] = &[("custom", "Custom"), ("system", "System title bar"), ("none", "None")];
+const WINDOW_FRAMES: &[(&str, &str)] = &[("custom", "Custom title bar"), ("system", "System title bar"), ("none", "None")];
 const TAB_BARS: &[(&str, &str)] = &[("always", "Always"), ("auto", "With two or more tabs"), ("never", "Never")];
 const TAB_WIDTHS: &[(&str, &str)] = &[("fit", "Fit"), ("fixed", "Fixed")];
 const TAB_POSITIONS: &[(&str, &str)] = &[("top", "Top"), ("bottom", "Bottom"), ("left", "Left"), ("right", "Right")];
@@ -401,7 +401,7 @@ pub const SETTINGS: &[Setting] = &[
     item(INPUT, "terminal.clipboard-read", "Programs may read the clipboard", "Allow a program to request clipboard text with OSC 52.", Control::Choice(&[("off", "Off"), ("ask", "Ask"), ("allow", "Allow")])).details("A program can ask for text from your system clipboard using OSC 52. Restrict access when the clipboard may contain sensitive data."),
     item(INPUT, "terminal.clipboard-write", "Programs may write the clipboard", "Applies to OSC 52 clipboard writes, including from SSH sessions. Profiles can override it.", Control::Choice(CLIPBOARD_WRITES)).details("OSC 52 lets programs replace your clipboard, including over a remote connection. Check the profile for a more specific policy."),
     item(INPUT, "privacy.mask-secrets", "Mask secrets", "Hold Ctrl while hovering to reveal a masked value", Control::Choice(SECRET_MASK_MODES)).details("Hide recognized credentials in copies and exports or also on screen. Hold Ctrl over a masked value to reveal it. Unrecognized formats can remain visible."),
-    item(INPUT, "terminal.sudo-passwords", "Saved passwords at prompts", "At a sudo or other password prompt, Ctrl+Shift+Enter types a saved password or saves one that worked", Control::Toggle),
+    item(INPUT, "terminal.sudo-passwords", "Saved passwords at prompts", "At a sudo or other password prompt, Ctrl-Shift-Enter types a saved password or saves one that worked", Control::Toggle),
     item(INPUT, "terminal.word-separator", "Word separators", "Characters that end a word on double click", Control::Text),
     item(SEARCH, "terminal.search-options.case-sensitive", "Match case", "Search tells upper and lower case apart", Control::Toggle),
     item(SEARCH, "terminal.search-options.regex", "Regular expressions", "Search queries are regular expressions", Control::Toggle),
@@ -440,7 +440,7 @@ pub const SETTINGS: &[Setting] = &[
     item(WINDOW, "appearance.backdrop", "Backdrop", "System material behind the window", Control::Choice(BACKDROPS)).only(Os::Windows),
     item(WINDOW, "appearance.density", "Interface density", "Scale tabs, menus, settings and padding", Control::Number { min: 0.6, max: 1.4, step: 0.1 }),
     item(WINDOW, "appearance.window-frame", "Window frame", "Choose a title bar or hide the window frame and tabs", Control::Choice(WINDOW_FRAMES)),
-    item(WINDOW, "appearance.tab-bar", "Tab bar", "Ctrl+Shift+B shows or hides tabs and window buttons", Control::Choice(TAB_BARS)),
+    item(WINDOW, "appearance.tab-bar", "Tab bar", "Ctrl-Shift-B shows or hides tabs and window buttons", Control::Choice(TAB_BARS)),
     item(WINDOW, "appearance.tab-index", "Show tab numbers", "Display the tab number before its title", Control::Toggle),
     item(WINDOW, "appearance.tab-icon", "Show tab icons", "Show a profile icon on each tab", Control::Toggle),
     item(WINDOW, "appearance.tab-close-buttons", "Show close buttons on tabs", "Show a close button on unpinned tabs", Control::Toggle),
