@@ -26,6 +26,11 @@ fn decode(value: &str) -> Option<String> {
     (!decoded.trim().is_empty() && !decoded.chars().any(char::is_control)).then_some(decoded)
 }
 
+fn leaves_local_drives(path: &str) -> bool {
+    let mut start = path.trim_start().chars().map(|c| if c == '/' { '\\' } else { c });
+    start.next() == Some('\\') && matches!(start.next(), Some('\\' | '?'))
+}
+
 pub fn parse(url: &str) -> Option<UrlCommand> {
     let (scheme, rest) = url.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("aster") {
@@ -35,7 +40,7 @@ pub fn parse(url: &str) -> Option<UrlCommand> {
     let (parameter, value) = query.split_once('=')?;
     match (route, parameter) {
         ("profile", "profileName") => decode(value).map(UrlCommand::Profile),
-        ("open", "path") => decode(value).map(UrlCommand::Open),
+        ("open", "path") => decode(value).filter(|path| !leaves_local_drives(path)).map(UrlCommand::Open),
         _ => None,
     }
 }
