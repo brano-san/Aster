@@ -158,61 +158,60 @@ jobs:
           done
           exit "$status"
 
+  signing-tool:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked -p aster-sign -j 2
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signing-tool
+          path: target/debug/aster-sign
+          if-no-files-found: error
+
   release:
     concurrency: release-${{ github.ref }}
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux, deps-isolation, windows-package, linux-package]
+    needs: [windows, linux, deps-isolation, windows-package, linux-package, signing-tool]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: aster-*
           merge-multiple: true
-      - uses: dtolnay/rust-toolchain@stable
-      - env:
+      - uses: actions/download-artifact@v8
+        with:
+          name: signing-tool
+          path: signing-tool
+      - name: Check the packages
+        run: |
+          chmod +x signing-tool/aster-sign
+          signing-tool/aster-sign bundle "${GITHUB_REF_NAME#v}"
+      - name: Prepare the draft release
+        id: draft
+        env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        run: bash .github/release/draft.sh
+      - name: Sign the update metadata
+        if: steps.draft.outputs.published == 'false'
+        env:
           ASTER_UPDATE_KEY: ${{ secrets.ASTER_UPDATE_KEY }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          version="${tag#v}"
-          cargo build --locked -p aster-sign -j 2
-          sign=target/debug/aster-sign
-          "$sign" bundle "$version"
-          assets=("aster-$version-x86_64-windows.zip" "aster-$version-x86_64-linux.tar.gz" "aster-$version-x86_64-windows-setup.exe")
-          if ! gh release view "$tag" --json isDraft,body,assets > release.json; then
-            notes=(--generate-notes)
-            if [[ -f "docs/releases/$version.md" ]]; then notes=(--notes-file "docs/releases/$version.md"); fi
-            gh release create "$tag" --draft --verify-tag --title "Aster $version" "${notes[@]}"
-            gh release view "$tag" --json isDraft,body,assets > release.json
-          fi
-          if [[ "$(jq -er '.isDraft | tostring' release.json)" == false ]]; then
-            gh release download "$tag" --dir published
-            "$sign" bundle "$version" published
-            exit 0
-          fi
-          jq -e '.isDraft == true' release.json >/dev/null
-          if [[ -n "$ASTER_UPDATE_KEY" ]]; then
-            jq -r '.body // ""' release.json > notes.txt
-            gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
-              jq -c --arg tag "$tag" '.[] | select(.draft == false and .prerelease == false and .tag_name != $tag) | {version: .tag_name, notes: (.body // "")}' > history.jsonl
-            export ASTER_UPDATE_PUBLIC_KEY="$(sed -n 's/^pub const PUBLIC_KEY: \&str = "\(.*\)";$/\1/p' crates/aster/src/update.rs)"
-            "$sign" manifest "$version" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "https://github.com/$GH_REPO/releases/download/$tag" notes.txt "${assets[0]}" "${assets[1]}" > manifest.json
-            "$sign" description manifest.json history.jsonl > latest.json
-            jq -e '(.platforms | keys) == ["linux-x86_64","windows-x86_64"] and (.history | type) == "array"' latest.json >/dev/null
-            assets+=(latest.json)
-          else
-            jq -e 'all(.assets[]; .name != "latest.json")' release.json >/dev/null
-            echo "::notice::No ASTER_UPDATE_KEY: publishing without update metadata"
-          fi
-          [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]
-          gh release upload "$tag" "${assets[@]}" --clobber
-          gh release download "$tag" --dir staged
-          "$sign" bundle "$version" staged
-          if [[ -n "$ASTER_UPDATE_KEY" ]]; then cmp latest.json staged/latest.json; else [[ ! -e staged/latest.json ]]; fi
-          gh release edit "$tag" --draft=false
+        run: bash .github/release/sign.sh
+      - name: Publish the release
+        if: steps.draft.outputs.published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash .github/release/publish.sh
