@@ -71,3 +71,56 @@ fn settings_write_to_the_original_layer_and_preserve_inactive_values() {
     assert_eq!(saved[other]["terminal"]["font"].as_str(), Some("other"));
     assert_eq!(Config::parse(&changed.to_text()).unwrap().terminal.font, "new");
 }
+
+fn below(text: &str) -> Vec<(&'static str, Config)> {
+    let table: Table = toml::from_str(text).unwrap();
+    let platform = toml::to_string(&Table::from_iter([(SYSTEM.to_owned(), Value::Table(table.clone()))])).unwrap();
+    let file = |text: &str| vec![crate::config::IncludedFile::parse("base", text).unwrap()];
+    vec![
+        ("included", Config::parse_with("", file(text)).unwrap()),
+        ("included platform", Config::parse_with("", file(&platform)).unwrap()),
+        ("included and main", Config::parse_with(text, file(text)).unwrap()),
+        ("shared and platform", Config::parse(&toml::to_string(&{ let mut both = table; both.insert(SYSTEM.into(), Value::Table(both.clone())); both }).unwrap()).unwrap()),
+    ]
+}
+
+fn reload(config: &Config) -> Config {
+    Config::parse_with(&config.to_text(), config.included.clone()).unwrap()
+}
+
+#[test]
+fn deleting_the_last_entry_of_a_list_defined_below_survives_reload() {
+    type Case = (&'static str, &'static str, fn(&mut Config), fn(&Config) -> usize);
+    let cases: [Case; 9] = [
+        ("profiles", "[[profiles]]\nid='p'\nname='P'\ncommand='p.exe'", |c| c.profiles.clear(), |c| c.profiles.len()),
+        ("schemes", "[[color-schemes]]\nname='mine'\nforeground='#ffffff'\nbackground='#000000'", |c| c.color_schemes.clear(), |c| c.color_schemes.len()),
+        ("macros", "[[macros]]\nname='m'\nsteps=['copy']", |c| c.macros.clear(), |c| c.macros.len()),
+        ("groups", "[[groups]]\nid='g'\nname='G'", |c| c.groups.clear(), |c| c.groups.len()),
+        ("highlights", "[[highlights]]\npattern='x'\ncolor='#ffffff'", |c| c.highlights.clear(), |c| c.highlights.len()),
+        ("tab rules", "[[tab-rules]]\nhost='h'\ncolor='#ffffff'", |c| c.tab_rules.clear(), |c| c.tab_rules.len()),
+        ("hidden profiles", "hidden-profiles=['p']", |c| c.hidden_profiles.clear(), |c| c.hidden_profiles.len()),
+        ("environment sets", "[[env-sets]]\nname='e'\nvars={A='1'}", |c| c.env_sets.clear(), |c| c.env_sets.len()),
+        ("snippet tags", "[snippets.s]\ntext='t'\ntags=['a']", |c| c.snippets.get_mut("s").unwrap().tags.clear(), |c| c.snippets["s"].tags.len()),
+    ];
+    let mut kept = Vec::new();
+    for (name, text, clear, count) in cases {
+        for (layer, mut config) in below(text) {
+            assert_eq!(count(&config), 1, "{name} from {layer}");
+            let included = config.included.clone();
+            clear(&mut config);
+            let again = reload(&config);
+            if count(&again) != 0 { kept.push(format!("{name} from {layer}")); }
+            assert_eq!(again.included, included);
+        }
+    }
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
+#[test]
+fn deleting_one_of_two_entries_defined_below_survives_reload() {
+    for (layer, mut config) in below("[[macros]]\nname='a'\nsteps=['copy']\n[[macros]]\nname='b'\nsteps=['copy']") {
+        config.macros.remove(0);
+        let again = reload(&config);
+        assert_eq!(again.macros.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["b"], "{layer}");
+    }
+}

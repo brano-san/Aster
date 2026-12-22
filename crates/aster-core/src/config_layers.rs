@@ -121,6 +121,8 @@ impl Layers {
         changes(&self.initial, &edited, &mut Vec::new(), &mut delta);
         let mut main = self.main.clone();
         for (path, value) in delta {
+            let cleared = value.is_none() && path[0] != "hotkeys" && lookup(&self.initial, &path).is_some_and(Value::is_array) && config.defined_below(&path);
+            let value = if cleared { Some(Value::Array(Vec::new())) } else { value };
             if lookup(&self.active, &path).is_some() {
                 let layer = main.entry(SYSTEM).or_insert_with(|| Value::Table(Table::new()));
                 if let Some(layer) = layer.as_table_mut() { edit(layer, &path, value.as_ref()); }

@@ -33,11 +33,12 @@ fn balanced(nodes: &[&NodeState]) -> NodeState {
 pub(super) fn serialize<S: Serializer>(root: &NodeState, serializer: S) -> Result<S::Ok, S::Error> {
     let mut pending = vec![(root, 0)];
     let mut nodes = 0;
-    let mut deep = false;
+    let (mut deep, mut exact) = (false, true);
     while let Some((node, depth)) = pending.pop() {
         nodes += 1;
-        if depth > MAX_DEPTH || nodes > MAX_NODES { return Err(serde::ser::Error::custom(INVALID)); }
+        if nodes > MAX_NODES { return Err(serde::ser::Error::custom(INVALID)); }
         deep |= depth > DIRECT_DEPTH;
+        exact &= depth <= MAX_DEPTH;
         if let NodeState::Split { a, b, .. } = node {
             pending.push((a, depth + 1));
             pending.push((b, depth + 1));
@@ -57,6 +58,7 @@ pub(super) fn serialize<S: Serializer>(root: &NodeState, serializer: S) -> Resul
             splits_v1.push(None);
         }
     }
+    if !exact { return balanced(&leaves).serialize(serializer); }
     Projection { root: balanced(&leaves), splits_v1 }.serialize(serializer)
 }
 

@@ -23,9 +23,20 @@ pub fn overrides(config: &Config) -> Result<Table, toml::ser::Error> {
         if let Ok(normalized) = Value::Table(defaults.clone()).try_into::<Config>().and_then(|base| Table::try_from(base).map_err(serde::de::Error::custom)) {
             defaults = normalized;
         }
+        keep_cleared_lists(&mut settings, &defaults);
     }
     without_defaults(&mut settings, &defaults);
     Ok(settings)
+}
+
+fn keep_cleared_lists(settings: &mut Table, inherited: &Table) {
+    for (key, value) in inherited.iter().filter(|(key, _)| *key != "hotkeys") {
+        match (settings.get_mut(key), value) {
+            (None, Value::Array(list)) if !list.is_empty() => { settings.insert(key.clone(), Value::Array(Vec::new())); }
+            (Some(Value::Table(settings)), Value::Table(inherited)) => keep_cleared_lists(settings, inherited),
+            _ => {}
+        }
+    }
 }
 
 fn without_defaults(settings: &mut Table, defaults: &Table) {

@@ -56,3 +56,21 @@ fn continuous_decorations_merge_without_joining_dashes_or_color_changes() {
         assert_eq!(out.len(), 2);
     }
 }
+
+#[test]
+fn glyphs_that_never_fit_the_atlas_do_not_request_more_frames() {
+    let (mut a, _) = crate::support::first_frame();
+    let mut g = aster_gfx::text::Gfx::new(crate::support::Mono, 24);
+    let pane = a.focused_pane().unwrap();
+    a.terminal(pane).unwrap().lock().feed("abcdefghijklmnopqrstuvwxyz\x1b[?25l".as_bytes());
+    let mut now = a.clock() + std::time::Duration::from_secs(3600);
+    for _ in 0..4 {
+        a.frame_at(&mut g, false, now);
+        now += std::time::Duration::from_secs(2);
+    }
+    assert!(a.panes[&pane].row_cache.rows.iter().any(|row| row.retry));
+    assert!(!a.dirty && !a.motion);
+    a.take_effects();
+    a.frame_at(&mut g, false, now);
+    assert!(!a.dirty && !a.take_effects().iter().any(|e| matches!(e, crate::app::Effect::Timer(_))));
+}
