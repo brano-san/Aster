@@ -38,6 +38,7 @@ impl App {
         let mut picks: Vec<_> = Action::all()
             .filter(|a| !matches!(a, Action::InstallShellIntegration | Action::RemoveShellIntegration) || self.remote_hook_pane().is_some())
             .filter(|a| !matches!(a, Action::FindFile | Action::GitDiff) || self.finder_pane().is_some())
+            .filter(|a| *a != Action::CommandSelector)
             .filter(|a| *a != Action::SessionInfo || self.session_info_pane().is_some())
             .filter(|a| *a != Action::ShowCrashReport || self.crash.report.is_some())
             .filter(|a| !matches!(a, Action::SerialSpeed | Action::SerialBreak) || self.serial_pane().is_some())

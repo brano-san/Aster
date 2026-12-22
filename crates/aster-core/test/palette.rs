@@ -222,3 +222,13 @@ fn open_palette_refreshes_profile_commands_when_visibility_changes() {
         assert_eq!(overlay.items.iter().any(|p| p.value == "profile.shell"), visible);
     }
 }
+
+#[test]
+fn the_palette_does_not_offer_to_open_itself() {
+    let mut a = app();
+    a.open_default_tab();
+    a.run(Action::CommandSelector);
+    let selected = a.overlay.as_ref().unwrap().selected_value().unwrap();
+    assert_ne!(selected, Action::CommandSelector.id());
+    assert!(a.command_picks().iter().all(|p| p.value != Action::CommandSelector.id()));
+}
