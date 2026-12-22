@@ -226,6 +226,7 @@ jobs:
         with:
           toolchain: stable
       - run: bash .github/deps-isolation.sh
+      - run: bash .github/architecture-size.sh
 
   signing-tool:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
