@@ -2850,7 +2850,7 @@ fn a_reset_shortcut_stays_reset_after_reload() {
         ("both", format!("[hotkeys]\n{keys}\n[{SYSTEM}.hotkeys]\nnew-tab = ['F8']"), vec![], true),
         ("included", String::new(), include(format!("[hotkeys]\n{keys}")), true),
         ("included platform", String::new(), include(format!("[{SYSTEM}.hotkeys]\n{keys}")), true),
-        ("included and main", format!("[hotkeys]\nnew-tab = ['F8']"), include(format!("[hotkeys]\n{keys}")), true),
+        ("included and main", "[hotkeys]\nnew-tab = ['F8']".to_string(), include(format!("[hotkeys]\n{keys}")), true),
     ];
     let expected = crate::keymap::Keymap::new(&Default::default()).bindings_of(&Action::NewTab).cloned().collect::<Vec<_>>();
     for (name, text, files, explicit) in cases {
