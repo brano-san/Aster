@@ -160,6 +160,7 @@ impl SecretStore for WindowSecrets {
 enum Request {
     Import(Box<Import>),
     Imported(Option<Sensitive>),
+    Lock(Arc<std::sync::Mutex<Admission>>),
     Vault(VaultCommand, Reply<Result<VaultReply, VaultIssue>>),
     Manage(VaultAction, Option<Sensitive>, Reply<Result<VaultReply, VaultIssue>>),
     Read(String, Instant, Reply<Option<String>>),
@@ -252,18 +253,10 @@ impl Secrets {
             pending.settings = Default::default();
             pending.locking.push(Box::new(done));
             if pending.locking.len() > 1 { return; }
-            let state = self.pending.clone();
-            let finish = Box::new(move |result: Result<VaultReply, VaultIssue>| {
-                let callbacks = std::mem::take(&mut state.lock().unwrap().locking);
-                for callback in callbacks {
-                    callback(result.as_ref().map(|_| VaultReply::Applied).map_err(|issue| *issue));
-                }
-            });
-            let sent = self.tx.send(Request::Vault(command, finish));
+            let sent = self.tx.send(Request::Lock(self.pending.clone()));
+            let refused = if sent.is_err() { std::mem::take(&mut pending.locking) } else { Vec::new() };
             drop(pending);
-            if let Err(crossbeam_channel::SendError(Request::Vault(_, finish))) = sent {
-                finish(Err(VaultIssue::Unavailable));
-            }
+            for done in refused { done(Err(VaultIssue::Unavailable)); }
             return;
         }
         if let Some(Request::Vault(_, done)) = self.send(Request::Vault(command, Box::new(done))) {
@@ -410,11 +403,17 @@ impl Store {
                 request => (request, None),
             };
             match &request {
-                Request::Vault(VaultCommand::Create(_) | VaultCommand::Lock, _) => reads.cancel(None),
+                Request::Lock(_) | Request::Vault(VaultCommand::Create(_), _) => reads.cancel(None),
                 Request::Use(SecretUse::Write(key, _), ..) => reads.cancel(Some(key)),
                 _ => {}
             }
             match request {
+                Request::Lock(admission) => {
+                    imports.cancel();
+                    let replies = std::mem::take(&mut admission.lock().unwrap().locking);
+                    let result = self.command(VaultCommand::Lock);
+                    for done in replies { done(result.map(|()| VaultReply::Applied)); }
+                }
                 Request::Vault(command, done) => {
                     imports.cancel();
                     let result = self.command(command);

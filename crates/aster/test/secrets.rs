@@ -181,6 +181,23 @@ fn passphrase_change_entry_removal_and_erase_follow_the_vault_state() {
 }
 
 #[test]
+fn a_command_sent_on_the_lock_notice_is_accepted() {
+    let slot = Arc::new(Mutex::new(None::<Secrets>));
+    let (sent, answers) = unbounded();
+    let requester = slot.clone();
+    let (secrets, _worker) = Secrets::start(Arc::new(OsStore::default()), Vault::default().seal("master"), 15, |_, _, _| true, move |update| {
+        if update.view.unlocked { return; }
+        if let Some(secrets) = requester.lock().unwrap().take() {
+            let sent = sent.clone();
+            secrets.command(VaultCommand::Unlock("master".to_owned().into()), move |result| { let _ = sent.send(result.is_ok()); });
+        }
+    }).unwrap();
+    *slot.lock().unwrap() = Some(secrets.clone());
+    secrets.command(VaultCommand::Lock, |_| {});
+    assert_eq!(answers.recv_timeout(Duration::from_secs(30)), Ok(true));
+}
+
+#[test]
 fn replacing_the_configured_vault_discards_previous_authorization() {
     let h = Harness::start(Vault::default().seal("first"));
     assert!(h.command(VaultCommand::Unlock("first".to_owned().into())).view.unlocked);
