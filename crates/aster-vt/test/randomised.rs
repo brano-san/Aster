@@ -32,6 +32,39 @@ fn output(random: &mut Random, size: Size) -> String {
     }
 }
 
+fn select(random: &mut Random, t: &mut Terminal) {
+    let size = t.size();
+    let kind = *random.pick(&[SelectionType::Simple, SelectionType::Block, SelectionType::Block, SelectionType::Semantic, SelectionType::Lines]);
+    let column = random.below(size.cols + 3);
+    let columns = [column, if random.below(2) == 0 { column } else { random.below(size.cols) }];
+    let mut ends = columns.map(|column| (t.viewport_point(random.below(size.rows), column), *random.pick(&[Side::Left, Side::Right])));
+    if random.below(2) == 0 { ends.reverse(); }
+    t.start_selection(kind, ends[0].0, ends[0].1);
+    t.update_selection(ends[1].0, ends[1].1);
+}
+
+#[test]
+fn every_selection_reads_the_cells_it_highlights() {
+    random::rounds(120, |random| {
+        let mut t = terminal(random_size(random), *random.pick(&[0, 4, 300]));
+        for _ in 0..40 {
+            t.feed(output(random, t.size()).as_bytes());
+            select(random, &mut t);
+            if random.below(6) == 0 { disturb(random, &mut t, true); }
+            let mut cells = 0;
+            t.selected_cells_at(|entry| cells += usize::from(entry.is_some()));
+            let text = t.selection_text();
+            assert!(text.is_none() || t.has_selection());
+            for line in 0..t.size().rows {
+                if let Some((start, end)) = t.selected_columns(line) { assert!(start <= end && end < t.size().cols, "{start}..={end}"); }
+                let columns = t.selected_columns(line);
+                t.visible_row_with_selection(line, columns, |_| {});
+            }
+            if (0..t.size().rows).all(|line| t.selected_columns(line).is_none()) && t.history() == 0 { assert_eq!((text, cells), (None, 0)); }
+        }
+    });
+}
+
 fn disturb(random: &mut Random, t: &mut Terminal, wide: bool) {
     match random.below(24) {
         0..=2 => t.resize(if wide { random_size(random) } else { Size::new(t.size().cols, 1 + random.below(9)) }),

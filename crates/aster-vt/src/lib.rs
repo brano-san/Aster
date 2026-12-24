@@ -247,11 +247,17 @@ pub struct FrameSelection {
     cols: usize,
 }
 
+fn inverted(range: &SelectionRange) -> bool { range.is_block && range.start.column > range.end.column }
+
+pub(crate) fn selected_range(selection: &Selection, term: &Term<Listener>) -> Option<SelectionRange> {
+    selection.to_range(term).filter(|range| !inverted(range))
+}
+
 impl FrameSelection {
     pub fn columns(&self, line: usize) -> Option<(usize, usize)> {
         let selection = self.range?;
         let row = line as i32 - self.offset as i32;
-        if !(selection.start.line.0..=selection.end.line.0).contains(&row) { return None; }
+        if inverted(&selection) || !(selection.start.line.0..=selection.end.line.0).contains(&row) { return None; }
         Some((if selection.is_block || row == selection.start.line.0 { selection.start.column.0 } else { 0 },
             if selection.is_block || row == selection.end.line.0 { selection.end.column.0 } else { self.cols - 1 }))
     }
@@ -1088,7 +1094,7 @@ impl Terminal {
 
     pub fn selection_text(&self) -> Option<String> {
         let selection = self.term.selection.as_ref()?;
-        let SelectionRange { start, end, is_block } = selection.to_range(&self.term)?;
+        let SelectionRange { start, end, is_block } = selected_range(selection, &self.term)?;
         let mut text = if is_block {
             let rows: Vec<_> = (start.line.0..=end.line.0).map(Line).map(|line| {
                 let row = self.text_between(Point::new(line, start.column), Point::new(line, end.column), line == end.line || start.column.0 != 0);
@@ -1134,7 +1140,7 @@ impl Terminal {
 
     pub fn selected_cells_at(&self, mut visit: impl FnMut(Option<(Point, &Cell)>)) {
         let Some(selection) = &self.term.selection else { return };
-        let Some(range) = selection.to_range(&self.term) else { return };
+        let Some(range) = selected_range(selection, &self.term) else { return };
         let last = self.term.last_column();
         for line in (range.start.line.0..=range.end.line.0).map(Line) {
             let row = &self.term.grid()[line];

@@ -491,7 +491,7 @@ impl Marks {
             self.resize(term, Size::new(size.cols, term.screen_lines()), preserve_selection);
         }
         let selection = if preserve_selection && size.cols != term.columns() {
-            term.selection.as_ref().and_then(|selection| selection.to_range(term)).map(|range| {
+            term.selection.as_ref().and_then(|selection| crate::selected_range(selection, term)).map(|range| {
                 let position = |point: Point| Position { row: self.base + i64::from(point.line.0), column: point.column.0 };
                 [position(range.start), position(range.end)]
             })

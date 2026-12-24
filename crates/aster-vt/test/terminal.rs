@@ -2080,3 +2080,24 @@ fn an_unpaired_bracket_selection_is_searched_once_until_something_changes() {
     t.clear_selection();
     assert!((0..5).all(|line| t.selected_columns(line).is_none()));
 }
+
+#[test]
+fn a_block_selection_that_covers_no_column_selects_nothing() {
+    for column in [7, 3, 0] {
+        for (from, to) in [((0, Side::Right), (2, Side::Left)), ((2, Side::Left), (0, Side::Right)), ((1, Side::Right), (1, Side::Left))] {
+            let (mut t, _) = term(8, 4);
+            t.feed("abcdefgh".repeat(3).as_bytes());
+            t.start_selection(SelectionType::Block, Point::new(Line(from.0), Column(column)), from.1);
+            t.update_selection(Point::new(Line(to.0), Column(column)), to.1);
+            let mut cells = 0;
+            t.selected_cells_at(|_| cells += 1);
+            let (text, columns) = (t.selection_text(), t.selected_columns(1));
+            if from.0 != to.0 {
+                assert_eq!((text, cells, columns), (None, 0, None), "{from:?} {to:?} in {column}");
+                assert_eq!(t.frame_cursor_selection().1.columns(1), None);
+            }
+            t.resize(Size::new(5, 4));
+            t.selection_text();
+        }
+    }
+}
