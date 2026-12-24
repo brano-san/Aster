@@ -6,7 +6,8 @@ use crate::layers::Layer;
 use crate::motion::{POP, UNFOLD};
 use aster_gfx::render::{Color, Rect};
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
-use super::{ProfileFieldControl, baseline, wrapped_info, centered};
+use super::profiles::ProfileFieldControl;
+use super::{baseline, wrapped_info, centered};
 
 impl App {
     pub(super) fn draw_paste_editor<B: TextBackend>(&mut self, g: &mut Gfx<B>) {
