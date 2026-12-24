@@ -63,7 +63,7 @@ fn an_open_update_ends_before_it_collects_more_than_one_batch_of_work() {
     let size = Size::new(200, 60);
     let start = Instant::now();
     let image = "\x1b_Ga=T,f=24,s=1,v=1,i=8,C=1;AQID\x1b\\";
-    for (sequence, unit, leads) in [("\x1b[9999b", 9999, &["", image, "\x1b]133;A\x07"][..]), ("\x1b[199b", 199, &["", image, "\x1b]133;A\x07"]), ("\x1b[2J", 188, &["", image]), ("\x1b[?1049h\x1b[?1049l", 376, &[""]), ("\x1b#8", 188, &[""])] {
+    for (sequence, unit, leads) in [("\x1b[9999b", 9999, &["", image, "\x1b]133;A\x07"][..]), ("\x1b[199b", 199, &["", image, "\x1b]133;A\x07"]), ("\x1b[2J", 188, &["", image]), ("\x1b[?1049h\x1b[?1049l", 376, &[""]), ("\x1b#8", 188, &[""]), ("\x1b[99S", 188, &["", image]), ("\x1b[99T", 188, &[""]), ("\x1b[60L", 188, &["", "\x1b]133;A\x07"]), ("\x1b[60M", 188, &[""]), ("\x1b[P", 4, &["", image]), ("\n", 4, &["", image]), ("a", 4, &["\x1b[4h", "\x1b[20;4h"]), ("\r\t", 4, &[""])] {
         for lead in leads {
             let mut t = Terminal::new(size, Options { scrollback: 10, ..Default::default() }, Arc::new(|_| {}));
             let group = 8;
@@ -113,6 +113,10 @@ fn sequences_that_rewrite_the_whole_screen_count_as_work() {
         let flood = sequence.repeat(1000);
         let end = crate::osc::repeat_batch(flood.as_bytes(), size, false);
         assert_eq!(end, (crate::osc::WORK_BATCH.div_ceil(188)) * sequence.len(), "{sequence:?}");
+    }
+    for (sequence, unit) in [("\x1b[S", 4), ("\x1b[0T", 4), ("\x1b[;9L", 4), ("\x1b[5M", 16), ("\x1b[5;9M", 16), ("\x1b[99S", 188), ("\x1b[65535T", 188), ("\x1b[;J", 188), ("\x1b[K", 4), ("\x1b[2K", 4), ("\x1b[999X", 4), ("\x1b[999P", 4), ("\x1b[@", 4), ("\x1bM", 4), ("\x1bD", 4), ("\x1bE", 4)] {
+        let flood = sequence.repeat(20000);
+        assert_eq!(crate::osc::repeat_batch(flood.as_bytes(), size, false), crate::osc::WORK_BATCH.div_ceil(unit) * sequence.len(), "{sequence:?}");
     }
     for sequence in ["\x1b[K", "\x1b[?25h", "\x1b[?2026h", "\x1b[?10490h", "\x1b[49m", "\x1b(c", "\x1b[?996n", "cJ"] {
         let flood = sequence.repeat(1000);

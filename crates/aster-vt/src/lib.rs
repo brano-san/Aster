@@ -708,7 +708,8 @@ impl Terminal {
             parser.advance(handler, bytes);
             if parser.sync_bytes_count() + 3 < buffered { *work = 0; }
             if parser.sync_timeout().sync_timeout().is_some() {
-                *work = work.saturating_add(added);
+                let held = &bytes[bytes.len().saturating_sub(parser.sync_bytes_count())..];
+                *work = work.saturating_add(added + osc::text_work(held, size, handler.term.mode().contains(TermMode::INSERT)));
                 if *work >= osc::WORK_BATCH { parser.stop_sync(handler); }
             }
         };
@@ -717,8 +718,8 @@ impl Terminal {
         self.sniffer.scan(bytes, |end, sequence| {
             let payload = match sequence {
                 osc::Sequence::Osc(payload) => payload,
-                osc::Sequence::Clear => {
-                    advance(parser, &mut handler, &bytes[consumed..end], sequence.work(size, false));
+                osc::Sequence::Rows(_) | osc::Sequence::Modes => {
+                    advance(parser, &mut handler, &bytes[consumed..end], sequence.held_work(size, false));
                     consumed = end;
                     return;
                 }

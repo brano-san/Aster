@@ -21,20 +21,36 @@ enum State {
     DcsEscape,
 }
 
-pub(crate) enum Sequence<'a> { Osc(&'a [u8]), Repeat(usize), Clear, SchemeQuery, Version, Capabilities(&'a [u8]) }
+pub(crate) enum Sequence<'a> { Osc(&'a [u8]), Repeat(usize), Rows(usize), Modes, SchemeQuery, Version, Capabilities(&'a [u8]) }
 
 const MAX: usize = 4096;
 pub(crate) const WORK_BATCH: usize = 64 * 1024;
 const CELLS_PER_REPEAT: usize = 64;
+
+fn rows_touched(last: u8, count: u16) -> usize {
+    match last {
+        b'J' => usize::MAX,
+        b'S' | b'T' | b'L' | b'M' => count.max(1).into(),
+        _ => 1,
+    }
+}
+
+pub(crate) fn text_work(bytes: &[u8], size: crate::Size, inserting: bool) -> usize {
+    bytes.iter().filter(|b| inserting || matches!(b, b'\t'..=0x0c)).count() * Sequence::Rows(1).work(size, false)
+}
 
 impl Sequence<'_> {
     pub(crate) fn work(&self, size: crate::Size, clusters: bool) -> usize {
         match *self {
             Self::Repeat(count) if clusters => count,
             Self::Repeat(count) => count.min(crate::command_handler::repeat_limit(size.cols, size.rows)),
-            Self::Clear => (size.cols * size.rows).div_ceil(CELLS_PER_REPEAT),
+            Self::Rows(rows) => (rows.min(size.rows) * size.cols).div_ceil(CELLS_PER_REPEAT),
             _ => 0,
         }
+    }
+
+    pub(crate) fn held_work(&self, size: crate::Size, clusters: bool) -> usize {
+        if matches!(self, Self::Modes) { WORK_BATCH } else { self.work(size, clusters) }
     }
 }
 
@@ -136,7 +152,15 @@ impl Sniffer {
                     State::Osc
                 }
                 (State::Escape | State::Align | State::Mode { .. }, 0x1b) => State::Escape,
-                (State::Escape | State::OscEscape | State::DcsEscape, b'c') | (State::Align, b'8') | (State::SchemeQuery(0) | State::Repeat { .. }, b'J') => { found(index + 1, Sequence::Clear); State::Ground }
+                (State::Escape | State::OscEscape | State::DcsEscape, b'c') | (State::Align, b'8') => { found(index + 1, Sequence::Rows(usize::MAX)); State::Ground }
+                (State::Escape | State::OscEscape | State::DcsEscape, b'D' | b'E' | b'M') => { found(index + 1, Sequence::Rows(1)); State::Ground }
+                (State::SchemeQuery(0) | State::Repeat { .. }, b'J' | b'S' | b'T' | b'L' | b'M' | b'K' | b'X' | b'@' | b'P') => {
+                    let count = if let State::Repeat { count, .. } = self.state { count } else { 0 };
+                    found(index + 1, Sequence::Rows(rows_touched(b, count)));
+                    State::Ground
+                }
+                (State::SchemeQuery(0) | State::Repeat { .. }, b'h') => { found(index + 1, Sequence::Modes); State::Ground }
+                (State::SchemeQuery(0), b':' | b';') => State::Repeat { count: 0, counting: false },
                 (State::Escape | State::OscEscape | State::DcsEscape, b'#') => State::Align,
                 (State::Escape, b'[') => State::SchemeQuery(0),
                 (State::SchemeQuery(_), 0x1b) => State::Escape,
@@ -155,7 +179,7 @@ impl Sniffer {
                 (State::Mode { number, clears }, b';' | b'h' | b'l') => {
                     let clears = clears || matches!(number, 3 | 47 | 1047 | 1049);
                     if b == b';' { State::Mode { number: 0, clears } } else {
-                        if clears { found(index + 1, Sequence::Clear); }
+                        if clears { found(index + 1, Sequence::Rows(usize::MAX)); }
                         State::Ground
                     }
                 }

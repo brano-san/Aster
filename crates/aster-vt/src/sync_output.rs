@@ -113,7 +113,8 @@ impl Terminal {
         }
         let clusters = self.clusters.enabled();
         let Batch { sniffer, work, .. } = &mut self.batch;
-        sniffer.scan(bytes, |_, sequence| *work = work.saturating_add(sequence.work(self.size, clusters)));
+        sniffer.scan(bytes, |_, sequence| *work = work.saturating_add(sequence.held_work(self.size, clusters)));
+        *work = work.saturating_add(crate::osc::text_work(bytes, self.size, self.term.mode().contains(crate::TermMode::INSERT)));
         if private || self.sync_work + self.batch.work >= crate::osc::WORK_BATCH || self.batch.image_bytes + self.batch.text.len() + self.parser.sync_bytes_count() + bytes.len() >= SYNC_LIMIT - 1 {
             self.publish_batch(saved, seq);
             return self.dispatch_text(bytes, saved, seq, private);
