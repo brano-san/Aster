@@ -10,6 +10,8 @@ struct Baseline {
     local: String,
     #[serde(default)]
     target: String,
+    #[serde(default)]
+    saved: Option<u64>,
 }
 
 fn target(prefs: &Preferences) -> String {
@@ -18,7 +20,7 @@ fn target(prefs: &Preferences) -> String {
 
 fn automatic(remote: &Document, baseline: Option<&Baseline>, local_hash: &str, prefs: &Preferences) -> sync::Direction {
     let Some(base) = baseline.filter(|b| b.target == target(prefs)) else { return sync::Direction::Conflict };
-    sync::decide(u64::from(base.local != local_hash), u64::from(remote.tag.is_none() || remote.tag != base.tag), 0)
+    sync::decide(base.local != local_hash, remote.tag.is_none() || remote.tag != base.tag)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,22 +116,23 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
         response
     };
     let remote = read(&request)?;
+    let state_path = path.with_file_name(format!("sync-https-{}.json", digest(url)));
     if operation == Operation::List {
         if let Some(d) = remote { sync::metadata(&d.text).map_err(Issue::Snapshot)?; }
-        return Ok(Report::default());
+        let synced = load::<Baseline>(&state_path).ok().flatten().flatten().filter(|base| base.target == target(prefs)).and_then(|base| base.saved);
+        return Ok(Report { synced, ..Default::default() });
     }
-    let (local, config, _) = crate::config_file::with_access(access, |guard| guard.load_sync(path))?;
+    let (local, config) = crate::config_file::with_access(access, |guard| guard.load_sync(path))?;
     if !prefs.same_target(&config.sync) || operation == Operation::Automatic && !config.sync.automatic { return Err(Issue::Changed); }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let snapshot = sync::extract_at(&local, &prefs.parts, machine, now).map_err(Issue::Snapshot)?;
     let fingerprint = |text| sync::extract_at(text, &prefs.parts, "", 0).map(|s| digest(&s)).map_err(Issue::Snapshot);
     let local_hash = fingerprint(&local)?;
-    let state_path = path.with_file_name(format!("sync-https-{}.json", digest(url)));
     let sent_path = path.with_file_name(format!("sync-https-{}.pending.json", digest(url)));
     let state = load::<Baseline>(&state_path)?;
     let sent = load::<Sent>(&sent_path)?.flatten().filter(|sent| sent.target == target(prefs));
     let delivered = remote.as_ref().and_then(|doc| sent.filter(|sent| sent.text == digest(&doc.text))
-        .map(|sent| Baseline { tag: doc.tag.clone(), local: sent.local, target: sent.target }));
+        .map(|sent| Baseline { tag: doc.tag.clone(), local: sent.local, target: sent.target, saved: Some(now) }));
     let damaged = matches!(state, Some(None)) && delivered.is_none();
     if let Some(base) = &delivered {
         check()?;
@@ -169,20 +172,19 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
             tag = write(&request, &snapshot, expected)?;
             local.clone()
         }
-        sync::Direction::Nothing if !received && baseline.as_ref().is_some_and(|b| b.local == local_hash && b.tag == tag && b.target == target(prefs)) => return Ok(Report::default()),
+        sync::Direction::Nothing if !received && baseline.as_ref().is_some_and(|b| b.local == local_hash && b.tag == tag && b.target == target(prefs)) => return Ok(Report { synced: baseline.and_then(|b| b.saved), ..Default::default() }),
         sync::Direction::Nothing => local.clone(),
     };
-    let merged = sync::checkpoint(&merged, now).map_err(Issue::Snapshot)?;
     check()?;
     crate::config_file::with_access(access, |guard| guard.save_sync(path, &local, &merged))?;
-    let state = Baseline { tag, local: fingerprint(&merged)?, target: target(prefs) };
+    let state = Baseline { tag, local: fingerprint(&merged)?, target: target(prefs), saved: Some(now) };
     check()?;
     save(&state_path, &state)?;
     match std::fs::remove_file(&sent_path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
-    Ok(Report { saved: Some(now), applied, ..Default::default() })
+    Ok(Report { saved: Some(now), synced: Some(now), applied, ..Default::default() })
 }
 
 #[cfg(test)]

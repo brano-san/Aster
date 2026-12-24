@@ -2455,6 +2455,7 @@ impl<P: Platform> Handler<P> {
                 match result {
                     Ok(report) => {
                         self.sync_view.entries = report.entries;
+                        self.sync_view.synced = report.synced;
                         self.sync_view.finish(report.saved.map_or(Status::Idle, Status::Synced));
                         if let Some(name) = report.conflict {
                             if let Some(state) = self.request_target().and_then(|id| self.windows.get_mut(&id)) {
@@ -2468,7 +2469,7 @@ impl<P: Platform> Handler<P> {
                             self.sync_view.conflict = None;
                             self.sync_view.git_conflicts = report.git_conflicts;
                         }
-                        if report.saved.is_some() { self.reload_config(true); }
+                        if report.applied { self.reload_config(true); }
                     }
                     Err(issue) => {
                         self.sync_view.finish(Status::Error(issue));

@@ -44,7 +44,9 @@ pub fn migrate(mut value: Value, from: u32) -> Value {
         ] {
             move_setting(&mut value, old_section, old_key, section, key);
         }
+        if let Some(sync) = value.get_mut("sync").and_then(Value::as_table_mut) { sync.remove("last-synced"); }
         if let Some(table) = value.as_table_mut() {
+            replace_environment_marker(table);
             table.insert("version".into(), Value::Integer(i64::from(CURRENT)));
         }
     }
@@ -62,6 +64,14 @@ pub(crate) fn migrate_builtin_visibility(document: &mut toml::Table) {
     migrate_layer(document);
     for os in ["windows", "linux"] {
         if let Some(layer) = document.get_mut(os).and_then(Value::as_table_mut) { migrate_layer(layer); }
+    }
+}
+
+fn replace_environment_marker(table: &mut toml::Table) {
+    let Some(terminal) = table.get_mut("terminal").and_then(Value::as_table_mut) else { return };
+    if terminal.remove("set-comspec").and_then(|on| on.as_bool()) != Some(true) { return; }
+    if let Some(variables) = terminal.entry("env").or_insert_with(|| Value::Table(Default::default())).as_table_mut() {
+        variables.entry("ASTER").or_insert_with(|| "1".into());
     }
 }
 

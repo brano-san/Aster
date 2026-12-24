@@ -7,7 +7,6 @@ pub struct LocalEnvironment {
     pub global: Variables,
     pub profile: Variables,
     pub refresh: bool,
-    pub set_comspec: bool,
     pub disable_shell_integration: bool,
 }
 
@@ -144,9 +143,6 @@ fn overlay<'a>(base: &mut Variables, values: impl IntoIterator<Item = (&'a str, 
 impl LocalEnvironment {
     pub fn apply(&self, mut base: Variables, overrides: &[(String, String)], windows: bool) -> Variables {
         let syntax = Syntax::for_os(windows);
-        if windows && self.set_comspec {
-            overlay(&mut base, [("ASTER", "1", false)], syntax);
-        }
         let contains = |name: &str| self.global.keys().chain(self.profile.keys()).any(|key| syntax.key(key) == syntax.key(name));
         overlay(&mut base, overrides.iter().filter(|(key, _)| !contains(key)).map(|(k, v)| (k.as_str(), v.as_str(), false)), syntax);
         for layer in [&self.global, &self.profile] {

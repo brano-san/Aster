@@ -39,9 +39,8 @@ fn automatic_parts_change_does_not_replace_remote() {
     let mut prefs = Preferences { backend: Backend::Https, url: "https://sync.example/config".into(),
         parts: vec![Part::Profiles, Part::Appearance], ..Default::default() };
     let remote = Document { text: String::new(), tag: Some("tag".into()) };
-    let baseline = Baseline { tag: remote.tag.clone(), local: "unchanged".into(), target: target(&prefs) };
+    let baseline = Baseline { tag: remote.tag.clone(), local: "unchanged".into(), target: target(&prefs), saved: None };
     assert_eq!(automatic(&remote, Some(&baseline), "changed", &prefs), Direction::Upload);
-    prefs.last_synced = 42;
     prefs.automatic = true;
     assert_eq!(automatic(&remote, Some(&baseline), "unchanged", &prefs), Direction::Nothing);
     prefs.name = "another".into();

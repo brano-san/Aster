@@ -379,13 +379,13 @@ impl ConfigAccess {
         Ok(config)
     }
 
-    pub fn load_sync(&self, path: &Path) -> io::Result<(String, Config, std::time::SystemTime)> {
+    pub fn load_sync(&self, path: &Path) -> io::Result<(String, Config)> {
         self.writable()?;
         let _lock = lock_config(path)?;
         let (text, config) = self.load_document(path)?;
         let config = config.map_err(invalid_data)?;
         ensure_writable(&config)?;
-        Ok((text, config, fs::metadata(path)?.modified()?))
+        Ok((text, config))
     }
 
     pub fn save_sync(&mut self, path: &Path, expected: &str, text: &str) -> io::Result<()> {

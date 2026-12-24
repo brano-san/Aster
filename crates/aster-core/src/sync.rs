@@ -24,13 +24,12 @@ pub struct Preferences {
     pub name: String,
     pub parts: Vec<Part>,
     pub automatic: bool,
-    pub last_synced: u64,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self { backend: Backend::Off, folder: String::new(), repository: String::new(), url: String::new(), name: String::new(),
-            parts: Part::DEFAULT.to_vec(), automatic: false, last_synced: 0 }
+            parts: Part::DEFAULT.to_vec(), automatic: false }
     }
 }
 
@@ -145,6 +144,7 @@ impl From<std::io::Error> for Issue {
 pub struct Report {
     pub entries: Vec<Entry>,
     pub saved: Option<u64>,
+    pub synced: Option<u64>,
     pub conflict: Option<String>,
     pub git_conflicts: Vec<String>,
     pub applied: bool,
@@ -163,6 +163,7 @@ pub enum Status {
 pub struct View {
     pub machine: String,
     pub status: Status,
+    pub synced: Option<u64>,
     pub entries: Vec<Entry>,
     pub conflict: Option<String>,
     pub git_conflicts: Vec<String>,
@@ -191,6 +192,7 @@ impl View {
 
     pub fn retarget(&mut self) {
         self.entries.clear();
+        self.synced = None;
         self.conflict = None;
         self.git_conflicts.clear();
         self.unresolved = None;
@@ -299,8 +301,8 @@ pub enum Direction {
     Nothing,
 }
 
-pub fn decide(local_changed_at: u64, remote_saved: u64, last_synced: u64) -> Direction {
-    match (local_changed_at > last_synced, remote_saved > last_synced) {
+pub fn decide(local_changed: bool, remote_changed: bool) -> Direction {
+    match (local_changed, remote_changed) {
         (true, true) => Direction::Conflict,
         (true, false) => Direction::Upload,
         (false, true) => Direction::Download,
@@ -427,16 +429,7 @@ pub fn merge(local_toml: &str, remote_toml: &str, parts: &[Part]) -> Result<Stri
     write_local(local)
 }
 
-pub fn checkpoint(local_toml: &str, saved: u64) -> Result<String, String> {
-    let mut local = read_local(local_toml)?;
-    let sync = local.entry("sync").or_insert_with(|| Value::Table(Table::new())).as_table_mut().ok_or_else(invalid_document)?;
-    sync.insert("last-synced".into(), Value::try_from(saved).map_err(|_| invalid_document())?);
-    write_local(local)
-}
-
 pub fn rebase_settings(base: &crate::config::Config, edited: &crate::config::Config, disk: &crate::config::Config) -> Result<crate::config::Config, String> {
-    let reset_checkpoint = !base.sync.same_target(&edited.sync);
-    let checkpoint = edited.sync.last_synced;
     let base = Table::try_from(base).map_err(|_| invalid_document())?;
     let edited = Table::try_from(edited).map_err(|_| invalid_document())?;
     let mut document = Table::try_from(disk).map_err(|_| invalid_document())?;
@@ -445,7 +438,6 @@ pub fn rebase_settings(base: &crate::config::Config, edited: &crate::config::Con
     config.layers.clone_from(&disk.layers);
     config.included.clone_from(&disk.included);
     config.version = disk.version;
-    if reset_checkpoint { config.sync.last_synced = checkpoint; }
     Ok(config)
 }
 

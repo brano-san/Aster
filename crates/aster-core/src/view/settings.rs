@@ -833,7 +833,7 @@ impl App {
                         let color = match &self.sync_view.status {
                             crate::sync::Status::Error(_) if self.config.sync.ready() => theme.close_hover,
                             crate::sync::Status::Syncing | crate::sync::Status::Synced(_) if self.config.sync.ready() => theme.accent,
-                            _ if self.config.sync.ready() && self.config.sync.last_synced > 0 => theme.accent,
+                            _ if self.config.sync.ready() && self.sync_view.synced.is_some() => theme.accent,
                             _ => theme.text_dim,
                         };
                         let dot = (7.0 * s).round();

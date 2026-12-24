@@ -76,10 +76,10 @@ fn merge_refuses_future_schemas() {
 
 #[test]
 fn direction_compares_each_side_to_the_last_success() {
-    assert_eq!(decide(10, 10, 10), Direction::Nothing);
-    assert_eq!(decide(12, 10, 10), Direction::Upload);
-    assert_eq!(decide(10, 12, 10), Direction::Download);
-    assert_eq!(decide(11, 12, 10), Direction::Conflict);
+    assert_eq!(decide(false, false), Direction::Nothing);
+    assert_eq!(decide(true, false), Direction::Upload);
+    assert_eq!(decide(false, true), Direction::Download);
+    assert_eq!(decide(true, true), Direction::Conflict);
 }
 
 #[test]

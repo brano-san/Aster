@@ -222,8 +222,7 @@ impl App {
             Status::Error(issue) => tf("Sync error: {error}", &[("error", &issue.message())]),
             Status::Synced(saved) => synced_at(*saved),
             Status::Idle if self.sync_view.unresolved.is_some() => tf("Sync error: {error}", &[("error", t("The remote configuration changed"))]),
-            Status::Idle if self.config.sync.last_synced > 0 => synced_at(self.config.sync.last_synced),
-            Status::Idle => t("Ready to sync").into(),
+            Status::Idle => self.sync_view.synced.map_or_else(|| t("Ready to sync").into(), synced_at),
         };
         let status = if self.config.sync.backend == Backend::Https { match &self.sync_view.status {
             Status::Error(_) => format!("⚠ {status}"), Status::Synced(_) => format!("✓ {status}"), _ => status,

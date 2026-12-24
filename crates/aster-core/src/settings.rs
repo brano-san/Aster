@@ -1093,12 +1093,9 @@ impl App {
             self.dirty = true;
             return;
         }
-        if let Ok(mut config) = set(&self.config, key, value) {
+        if let Ok(config) = set(&self.config, key, value) {
             if config != self.config {
                 let store_changed = !config.sync.same_store(&self.config.sync);
-                if !config.sync.same_target(&self.config.sync) {
-                    config.sync.last_synced = 0;
-                }
                 self.set_config(config);
                 self.push_save_config();
                 if store_changed { self.refresh_sync_page(); }

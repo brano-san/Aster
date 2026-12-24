@@ -1322,8 +1322,6 @@
 "Read the environment again for each new local session" = "Заново читать переменные окружения для каждой локальной сессии"
 "Shell integration" = "Интеграция с оболочкой"
 "Report commands and folders from new interactive shells" = "Получать команды и рабочие папки от новых интерактивных оболочек"
-"Aster environment marker" = "Признак Aster в окружении"
-"Set ASTER=1 in new local shells and preserve COMSPEC" = "Установить ASTER=1 в новых локальных оболочках, сохранив COMSPEC"
 "Set tab color" = "Цвет вкладки"
 "Select a tab color" = "Выберите цвет вкладки"
 "Color" = "Цвет"

@@ -1021,7 +1021,7 @@ impl App {
             inherit_cwd(&profile, inherited, self.home.clone())
         };
         let local_environment = profile.is_local().then(|| Box::new(crate::environment::LocalEnvironment {
-            global: self.config.terminal.environment.clone(), profile: profile.env.clone(), refresh: self.config.terminal.refresh_environment, set_comspec: self.config.terminal.set_comspec,
+            global: self.config.terminal.environment.clone(), profile: profile.env.clone(), refresh: self.config.terminal.refresh_environment,
             disable_shell_integration: !profile.shell_integration.unwrap_or(self.config.terminal.shell_integration),
         }));
         let launch = Launch { delegation: None, local_environment, elevated: profile.elevated, ssh: profile.ssh.clone(), ssh_options: profile.ssh_options.clone().map(Box::new), serial: profile.serial.clone(), socket: profile.socket.clone(), stream: profile.stream.clone(), clear_after_connect: profile.clear_after_connect, command: profile.command.clone(), args, cwd, env, private: profile.private, cols: 80, rows: 24 };

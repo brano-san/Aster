@@ -11,7 +11,7 @@ fn request() -> SpawnRequest {
         cwd: Some(PathBuf::from("/srv/app")),
         env: vec![("TERM".into(), "xterm-256color".into()), ("EMPTY".into(), String::new())],
         local_environment: Some(Box::new(aster_core::environment::LocalEnvironment {
-            refresh: true, set_comspec: true, disable_shell_integration: true, global: [("A".into(), "$HOME".into())].into(), profile: [("A".into(), "$A/bin".into())].into(),
+            refresh: true, disable_shell_integration: true, global: [("A".into(), "$HOME".into())].into(), profile: [("A".into(), "$A/bin".into())].into(),
         })),
         cols: 120,
         rows: 40,

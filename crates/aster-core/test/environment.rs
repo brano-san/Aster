@@ -42,15 +42,14 @@ fn registry_merge_replaces_stale_values_combines_paths_and_expands_only_expand_s
 }
 
 #[test]
-fn the_comspec_option_sets_an_aster_marker_for_windows_and_preserves_the_interpreter() {
+fn an_environment_variable_sets_an_aster_marker_and_preserves_the_interpreter() {
     let inherited = values(&[("ComSpec", r"C:\Windows\System32\cmd.exe")]);
     let normal = LocalEnvironment::default();
     assert_eq!(normal.apply(inherited.clone(), &[], true), inherited);
-    let marked = LocalEnvironment { set_comspec: true, ..normal };
-    assert_eq!(marked.apply(inherited.clone(), &[], false), inherited);
-    let mut windows = inherited.clone();
-    windows.insert("ASTER".into(), "1".into());
-    assert_eq!(marked.apply(inherited, &[], true), windows);
+    let marked = LocalEnvironment { global: [("ASTER".into(), "1".into())].into(), ..normal };
+    let mut expected = inherited.clone();
+    expected.insert("ASTER".into(), "1".into());
+    assert_eq!(marked.apply(inherited, &[], true), expected);
 }
 
 #[test]

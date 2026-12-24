@@ -159,6 +159,32 @@ fn versioned_config_keeps_legacy_window_pane_and_environment_options() {
 }
 
 #[test]
+fn the_retired_environment_marker_becomes_a_variable_in_every_layer() {
+    let config = Config::parse("version = 2\n[terminal]\nset-comspec = true\n").unwrap();
+    assert_eq!(config.terminal.environment["ASTER"], "1");
+    let text = config.to_text();
+    assert!(!text.contains("set-comspec"));
+    assert_eq!(Config::parse(&text).unwrap(), config);
+
+    let own = Config::parse("version = 2\n[terminal]\nset-comspec = true\n[terminal.env]\nASTER = 'mine'\n").unwrap();
+    assert_eq!(own.terminal.environment["ASTER"], "mine");
+    let off = Config::parse("version = 2\n[terminal]\nset-comspec = false\n").unwrap();
+    assert!(off.terminal.environment.is_empty());
+
+    let os = if cfg!(windows) { "windows" } else { "linux" };
+    let layered = Config::parse(&format!("version = 2\n[{os}.terminal]\nset-comspec = true\n")).unwrap();
+    assert_eq!(layered.terminal.environment["ASTER"], "1");
+}
+
+#[test]
+fn the_sync_time_leaves_the_settings_file() {
+    let config = Config::parse("version = 2\n[sync]\nbackend = 'folder'\nfolder = 'store'\nlast-synced = 42\n").unwrap();
+    assert_eq!(config.sync.folder, "store");
+    assert!(!config.to_text().contains("last-synced"));
+    assert!(!Config::defaults_text().contains("last-synced"));
+}
+
+#[test]
 fn future_versions_load_read_only_with_supported_settings() {
     let newer = Config::parse("version = 42\nfuture-setting = true\n[terminal]\nfont-size = 19").unwrap();
     assert!(newer.read_only());

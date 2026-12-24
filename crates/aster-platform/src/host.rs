@@ -138,7 +138,7 @@ pub fn encode_request(req: &SpawnRequest) -> Vec<u8> {
     out.extend_from_slice(&req.rows.to_le_bytes());
     if req.system_console { out.push(0x80); }
     if let Some(environment) = &req.local_environment {
-        out.push(u8::from(environment.refresh) | (u8::from(environment.set_comspec) << 1) | (u8::from(environment.disable_shell_integration) << 2));
+        out.push(u8::from(environment.refresh) | (u8::from(environment.disable_shell_integration) << 2));
         put_env(&mut out, environment.global.iter());
         put_env(&mut out, environment.profile.iter());
     }
@@ -168,7 +168,7 @@ pub fn decode_request(mut input: &[u8]) -> Option<SpawnRequest> {
             let global = (0..count(&mut extra)?).map(|_| Some((take(&mut extra)?, take(&mut extra)?))).collect::<Option<_>>()?;
             let profile = (0..count(&mut extra)?).map(|_| Some((take(&mut extra)?, take(&mut extra)?))).collect::<Option<_>>()?;
             if !extra.is_empty() { return None; }
-            Some(Box::new(aster_core::environment::LocalEnvironment { global, profile, refresh: flags & 1 != 0, set_comspec: flags & 2 != 0, disable_shell_integration: flags & 4 != 0 }))
+            Some(Box::new(aster_core::environment::LocalEnvironment { global, profile, refresh: flags & 1 != 0, disable_shell_integration: flags & 4 != 0 }))
         }
         _ => return None,
     };

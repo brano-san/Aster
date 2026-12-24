@@ -131,7 +131,7 @@ fn inactive_address_change_keeps_content_baseline() {
         let mut prefs = Preferences { backend, folder: "store".into(), repository: "repo".into(), ..Default::default() };
         let original = prefs.clone();
         let target = baseline_target(&prefs, "Shared");
-        let encode = |target| serde_json::to_string(&Baseline { target, local: 1, remote: Some(2) }).unwrap();
+        let encode = |target| serde_json::to_string(&Baseline { target, local: 1, remote: Some(2), saved: None }).unwrap();
         let legacy = encode(fingerprint((backend, "store", "repo", "Shared", &prefs.parts)));
         assert!(matching_baseline(&legacy, &prefs, "Shared", target).is_some());
         if backend == Backend::Folder { prefs.repository.clear(); } else { prefs.folder.clear(); }
@@ -157,12 +157,12 @@ fn unknown_baseline_never_overwrites_older_remote_snapshot() {
         let mut config = Config::default();
         config.appearance.opacity = 0.6;
         config.sync = Preferences { backend: Backend::Folder, folder: dir.0.to_string_lossy().into_owned(), name: "Shared".into(),
-            automatic: true, last_synced: 20, parts: vec![Part::Appearance], ..Default::default() };
+            automatic: true, parts: vec![Part::Appearance], ..Default::default() };
         fs::write(&path, config.to_text()).unwrap();
         let remote = sync::extract_at("[appearance]\nopacity = 0.8\n", &[Part::Appearance], "Laptop", 10).unwrap();
         store.write("Shared", &remote, true, "Laptop").unwrap();
         let target = baseline_target(&config.sync, "Shared") ^ 1;
-        let state = serde_json::to_string(&Baseline { target, local: 1, remote: None }).unwrap();
+        let state = serde_json::to_string(&Baseline { target, local: 1, remote: None, saved: None }).unwrap();
         fs::write(dir.0.join("sync-state.json"), if invalid { "{" } else { &state }).unwrap();
         let report = perform(&path, &access, "Desk", &config.sync, Operation::Automatic).unwrap();
         assert!(report.applied && report.conflict.is_some());
@@ -203,6 +203,54 @@ fn automatic_folder_conflict_preserves_local_and_applies_remote() {
     let next = perform(&path, &access, "Desk", &changed.sync, Operation::Automatic).unwrap();
     assert!(next.conflict.is_none());
     assert!(next.saved.is_none());
+}
+
+#[test]
+fn an_upload_leaves_the_settings_file_alone_and_its_time_outlives_a_restart() {
+    use aster_core::config::Config;
+    use aster_core::sync::Part;
+    let dir = TempDir::new();
+    let path = dir.0.join("config.toml");
+    let mut config = Config { sync: Preferences {
+        backend: Backend::Folder, folder: dir.0.to_string_lossy().into_owned(), name: "Shared".into(),
+        parts: vec![Part::Appearance], automatic: true, ..Default::default()
+    }, ..Default::default() };
+    config.appearance.opacity = 0.5;
+    let text = config.to_text();
+    fs::write(&path, &text).unwrap();
+    let run = |operation| perform(&path, &Mutex::new(crate::config_file::ConfigAccess::default()), "Desk", &config.sync, operation).unwrap();
+    assert_eq!(run(Operation::List).synced, None);
+    let uploaded = run(Operation::Automatic);
+    assert!(uploaded.saved.is_some());
+    assert_eq!(uploaded.synced, uploaded.saved);
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    for operation in [Operation::List, Operation::Automatic] {
+        let next = run(operation);
+        assert_eq!((next.saved, next.synced), (None, uploaded.saved));
+    }
+}
+
+#[test]
+fn settings_without_a_sync_record_never_replace_an_older_remote_snapshot() {
+    use aster_core::config::Config;
+    use aster_core::sync::Part;
+    let dir = TempDir::new();
+    let path = dir.0.join("config.toml");
+    let store = Store::folder(&dir.0).unwrap();
+    let access = Mutex::new(crate::config_file::ConfigAccess::default());
+    let mut config = Config { sync: Preferences {
+        backend: Backend::Folder, folder: dir.0.to_string_lossy().into_owned(), name: "Shared".into(),
+        parts: vec![Part::Appearance], automatic: true, ..Default::default()
+    }, ..Default::default() };
+    config.appearance.opacity = 0.6;
+    let text = config.to_text();
+    assert!(text.contains("[sync]\n"));
+    fs::write(&path, text.replace("[sync]\n", "[sync]\nlast-synced = 20\n")).unwrap();
+    let remote = sync::extract_at("[appearance]\nopacity = 0.8\n", &[Part::Appearance], "Laptop", 10).unwrap();
+    store.write("Shared", &remote, true, "Laptop").unwrap();
+    let report = perform(&path, &access, "Desk", &config.sync, Operation::Automatic).unwrap();
+    assert!(report.applied && report.conflict.is_some());
+    assert_eq!(store.read("Shared").unwrap(), Some(remote));
 }
 
 #[test]
@@ -252,7 +300,6 @@ fn saving_an_edit_keeps_settings_downloaded_since_the_edit_started() {
     let saved = Config::parse(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved.appearance.opacity, 0.8);
     assert_eq!(saved.terminal.scrollback_lines, 1200);
-    assert!(saved.sync.last_synced > 0);
 }
 
 #[test]

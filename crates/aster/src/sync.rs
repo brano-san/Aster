@@ -78,6 +78,8 @@ struct Baseline {
     target: u64,
     local: u64,
     remote: Option<u64>,
+    #[serde(default)]
+    saved: Option<u64>,
 }
 
 fn write_baseline(path: &Path, base: &Baseline) -> Result<(), Issue> {
@@ -109,11 +111,11 @@ fn conflict_copy(store: &Store, name: &str, snapshot: &str, machine: &str, now: 
 
 fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: &str, preferences: &Preferences, operation: Operation) -> Result<Report, Issue> {
     let load = || {
-        let (text, config, modified) = crate::config_file::with_access(access, |guard| guard.load_sync(path))?;
+        let (text, config) = crate::config_file::with_access(access, |guard| guard.load_sync(path))?;
         if !preferences.same_target(&config.sync) || operation == Operation::Automatic && !config.sync.automatic {
             return Err(Issue::Changed);
         }
-        Ok((text, config.sync.last_synced, modified))
+        Ok(text)
     };
     let initial = if operation == Operation::List { None } else { Some(load()?) };
     let dir = path.parent().ok_or(Issue::Unavailable)?;
@@ -124,23 +126,26 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
         Backend::Off | Backend::Https => return Err(Issue::Unavailable),
     };
     let mut report = Report { git_conflicts: store.recovered.clone(), ..Default::default() };
+    let primary = preferences.name(machine);
+    let state_path = dir.join("sync-state.json");
+    let target = baseline_target(preferences, primary);
+    let last_success = || read(&state_path).ok().flatten().as_deref().and_then(|text| matching_baseline(text, preferences, primary, target)).and_then(|base| base.saved);
     if operation == Operation::List {
         report.entries = store.list()?;
+        report.synced = last_success();
         return Ok(report);
     }
-    let (local, last_synced, modified) = if preferences.backend == Backend::Git { load()? } else { initial.ok_or(Issue::Unavailable)? };
-    let primary = preferences.name(machine);
+    let local = if preferences.backend == Backend::Git { load()? } else { initial.ok_or(Issue::Unavailable)? };
     let now = seconds(SystemTime::now());
     if let Operation::Delete(name) = operation {
         store.delete(&name, machine)?;
         report.entries = store.list()?;
+        report.synced = last_success();
         return Ok(report);
     }
     let parts = &preferences.parts;
     let snapshot = sync::extract_at(&local, parts, machine, now).map_err(Issue::Snapshot)?;
-    let state_path = dir.join("sync-state.json");
     let sent_path = dir.join("sync-pending.json");
-    let target = baseline_target(preferences, primary);
     let local_fingerprint = |text: &str| sync::extract_at(text, parts, "", 0).map(fingerprint).map_err(Issue::Snapshot);
     let delivered = |remote: Option<&str>| {
         let sent = read(&sent_path)?.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target));
@@ -148,7 +153,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
     };
     let remember_sent = |remote: Option<&str>| {
         if let Some(sent) = delivered(remote)? { write_baseline(&state_path, &Baseline { target, ..sent })?; }
-        let sent = Baseline { target, local: local_fingerprint(&local)?, remote: Some(fingerprint(&snapshot)) };
+        let sent = Baseline { target, local: local_fingerprint(&local)?, remote: Some(fingerprint(&snapshot)), saved: Some(now) };
         write_baseline(&sent_path, &sent)
     };
     let mut merge_into = None;
@@ -167,21 +172,16 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
             let direction = if identical {
                 Direction::Nothing
             } else if let Some(base) = sent.as_ref().or(baseline.as_ref()) {
-                let local = u64::from(current != base.local);
-                let remote = u64::from(differs && remote.is_some() && remote_fingerprint != base.remote);
-                sync::decide(local, remote, 0)
+                sync::decide(current != base.local, differs && remote.is_some() && remote_fingerprint != base.remote)
             } else if !differs {
                 Direction::Nothing
-            } else if last_synced == 0 || state.is_some() {
-                sync::decide(u64::from(remote.is_none() || current != local_fingerprint("")?), u64::from(remote.is_some()), 0)
             } else {
-                let saved = remote.as_deref().map(sync::metadata).transpose().map_err(Issue::Snapshot)?.map_or(0, |meta| meta.saved);
-                sync::decide(seconds(modified), saved, last_synced)
+                sync::decide(remote.is_none() || current != local_fingerprint("")?, remote.is_some())
             };
             current_remote = remote_fingerprint;
             match direction {
                 Direction::Nothing if baseline.is_some_and(|base| base.local == current && base.remote == current_remote) || remote.is_none() => {}
-                Direction::Nothing => report.saved = Some(last_synced.max(now)),
+                Direction::Nothing => report.saved = Some(now),
                 Direction::Upload => {
                     remember_sent(remote.as_deref())?;
                     store.write_snapshot(primary, &snapshot, false, machine, Some(remote.as_deref()))?;
@@ -217,13 +217,13 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
     report.applied = merge_into.is_some();
     if let Some(saved) = report.saved {
         if report.applied || current_remote.is_some() {
-            let merged = sync::checkpoint(merge_into.as_deref().unwrap_or(&local), saved).map_err(Issue::Snapshot)?;
+            let merged = merge_into.as_deref().unwrap_or(&local);
             crate::command_output::check().map_err(|_| Issue::Changed)?;
-            crate::config_file::with_access(access, |guard| guard.save_sync(path, &local, &merged)).map_err(|error| {
+            crate::config_file::with_access(access, |guard| guard.save_sync(path, &local, merged)).map_err(|error| {
                 if error.kind() == io::ErrorKind::AlreadyExists { Issue::Changed } else { error.into() }
             })?;
             if current_remote.is_some() {
-                let base = Baseline { target, local: local_fingerprint(&merged)?, remote: current_remote };
+                let base = Baseline { target, local: local_fingerprint(merged)?, remote: current_remote, saved: Some(saved) };
                 write_baseline(&state_path, &base)?;
                 match fs::remove_file(&sent_path) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
@@ -233,6 +233,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
         }
     }
     report.entries = store.list()?;
+    report.synced = last_success();
     Ok(report)
 }
 

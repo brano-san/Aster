@@ -253,7 +253,6 @@ pub struct Terminal {
     #[serde(rename = "env")]
     pub environment: BTreeMap<String, String>,
     pub refresh_environment: bool,
-    pub set_comspec: bool,
     pub shell_integration: bool,
     pub command_history: bool,
     pub command_status_strip: bool,
@@ -334,7 +333,6 @@ impl Default for Terminal {
             profile: String::new(),
             environment: BTreeMap::new(),
             refresh_environment: true,
-            set_comspec: false,
             shell_integration: true,
             command_history: true,
             command_status_strip: true,
