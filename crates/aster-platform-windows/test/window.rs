@@ -456,6 +456,10 @@ fn full_screen_window_covers_the_monitor_after_scale_and_display_changes() {
         SendMessageW(hwnd, WM_DISPLAYCHANGE, Some(WPARAM(32)), Some(LPARAM(0)));
         assert_eq!(bounds(), full);
         assert!(node.window.is_fullscreen());
+        SendMessageW(hwnd, WM_SIZE, Some(WPARAM(SIZE_MINIMIZED as usize)), Some(LPARAM(0)));
+        SetWindowPos(hwnd, None, small.left, small.top, 800, 600, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+        assert_eq!(bounds(), full);
+        assert_eq!(node.window.size.get(), ((full.right - full.left) as u32, (full.bottom - full.top) as u32));
     });
 }
 

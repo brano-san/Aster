@@ -149,6 +149,7 @@ pub struct Win32Window {
     dock_spec: Cell<Option<DockSpec>>,
     dock_slide: Cell<Option<DockSlide>>,
     positioning: Cell<bool>,
+    minimized: Cell<bool>,
     background_blur: RefCell<Option<crate::blur::BackgroundBlur>>,
     blur_host: SharedBlurHost,
     pub(crate) sync: Rc<FrameSync>,
@@ -219,6 +220,7 @@ impl Win32Window {
             dock_spec: Cell::new(None),
             dock_slide: Cell::new(None),
             positioning: Cell::new(false),
+            minimized: Cell::new(false),
             background_blur: RefCell::new(None),
             blur_host,
             sync: Rc::new(FrameSync::default()),
@@ -1870,8 +1872,10 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
         WM_SIZE => {
             w.sync.exposed.set(true);
             if wp.0 as u32 == SIZE_MINIMIZED {
+                w.minimized.set(true);
                 w.sync.stop_probe(hwnd);
             } else {
+                if w.minimized.replace(false) && w.full() { w.keep_full(); }
                 if update_size(w) {
                     let (width, height) = w.size.get();
                     s.send(Event::Resized { width, height });
