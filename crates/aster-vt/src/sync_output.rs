@@ -79,6 +79,8 @@ pub(crate) struct Batch {
     pub(crate) pending_file_policy: bool,
     renewed: Option<Instant>,
     saved: bool,
+    sniffer: crate::osc::Sniffer,
+    work: usize,
 }
 
 impl Batch {
@@ -109,7 +111,10 @@ impl Terminal {
         if self.batch.images.is_empty() && self.batch.text.is_empty() && (!bytes.starts_with(b"]133;") || self.sync_deadline().is_none()) {
             return self.dispatch_text(bytes, saved, seq, private);
         }
-        if private || self.batch.image_bytes + self.batch.text.len() + self.parser.sync_bytes_count() + bytes.len() >= SYNC_LIMIT - 1 {
+        let clusters = self.clusters.enabled();
+        let Batch { sniffer, work, .. } = &mut self.batch;
+        sniffer.scan(bytes, |_, sequence| *work = work.saturating_add(sequence.work(self.size, clusters)));
+        if private || self.sync_work + self.batch.work >= crate::osc::WORK_BATCH || self.batch.image_bytes + self.batch.text.len() + self.parser.sync_bytes_count() + bytes.len() >= SYNC_LIMIT - 1 {
             self.publish_batch(saved, seq);
             return self.dispatch_text(bytes, saved, seq, private);
         }

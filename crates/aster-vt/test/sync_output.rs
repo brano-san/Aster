@@ -57,3 +57,65 @@ fn idle_timer_rechecks_deadline_and_session_before_publishing() {
     assert_eq!(shared.lock().screen_text(), "next");
     assert_eq!(wakes, 2);
 }
+
+#[test]
+fn an_open_update_ends_before_it_collects_more_than_one_batch_of_work() {
+    let size = Size::new(200, 60);
+    let start = Instant::now();
+    let image = "\x1b_Ga=T,f=24,s=1,v=1,i=8,C=1;AQID\x1b\\";
+    for (sequence, unit, leads) in [("\x1b[9999b", 9999, &["", image, "\x1b]133;A\x07"][..]), ("\x1b[199b", 199, &["", image, "\x1b]133;A\x07"]), ("\x1b[2J", 188, &["", image]), ("\x1b[?1049h\x1b[?1049l", 376, &[""]), ("\x1b#8", 188, &[""])] {
+        for lead in leads {
+            let mut t = Terminal::new(size, Options { scrollback: 10, ..Default::default() }, Arc::new(|_| {}));
+            let group = 8;
+            let part = format!("{}\x1b[?2026h", sequence.repeat(group));
+            t.feed_timed(format!("x\x1b[?2026h{lead}").as_bytes(), false, || start);
+            let mut held = 0;
+            let mut ended = false;
+            crate::command_handler::INPUTS.set(0);
+            for _ in 0..crate::osc::WORK_BATCH * 5 / 4 / (unit * group) + 1 {
+                let before = crate::command_handler::INPUTS.get();
+                t.feed_timed(part.as_bytes(), false, || start);
+                assert!(crate::command_handler::INPUTS.get() - before <= crate::osc::WORK_BATCH + 2 * unit * group);
+                held += unit * group;
+                if crate::command_handler::INPUTS.get() != before || t.parser.sync_bytes_count() + t.batch.text.len() < part.len() {
+                    ended = true;
+                    held = 0;
+                }
+                assert!(held < crate::osc::WORK_BATCH + unit * group, "{held} for {sequence:?} after {lead:?}");
+            }
+            assert!(ended, "{sequence:?} after {lead:?}");
+            let before = crate::command_handler::INPUTS.get();
+            t.finish_sync();
+            assert!(crate::command_handler::INPUTS.get() - before <= crate::osc::WORK_BATCH + unit * group);
+        }
+    }
+}
+
+#[test]
+fn updates_that_follow_each_other_are_measured_separately() {
+    let start = Instant::now();
+    for size in [1, 5, 8192] {
+        let mut t = Terminal::new(Size::new(100, 3), Options::default(), Arc::new(|_| {}));
+        t.feed_timed(b"\x1b[?2026h", false, || start);
+        for frame in 0..700 {
+            let mark = char::from(b'a' + (frame % 26) as u8);
+            for part in format!("\x1b[H{mark}\x1b[99b\x1b[?2026l\x1b[?2026h\x1b[H-").as_bytes().chunks(size) { t.feed_timed(part, false, || start); }
+            assert!(t.sync_deadline().is_some());
+            assert_eq!(t.screen_text().trim_end(), mark.to_string().repeat(100), "{frame}");
+        }
+    }
+}
+
+#[test]
+fn sequences_that_rewrite_the_whole_screen_count_as_work() {
+    let size = Size::new(200, 60);
+    for sequence in ["\x1b[J", "\x1b[2J", "\x1b[0;1J", "\x1bc", "\x1b#8", "\x1b[?1049h", "\x1b[?47l", "\x1b[?3h", "\x1b[?25;1047h", "\x1b[?95;1049h", "\x1b[?1049;25l", "\x1b]2;x\x1bc", "\x1bP+x\x1b#8"] {
+        let flood = sequence.repeat(1000);
+        let end = crate::osc::repeat_batch(flood.as_bytes(), size, false);
+        assert_eq!(end, (crate::osc::WORK_BATCH.div_ceil(188)) * sequence.len(), "{sequence:?}");
+    }
+    for sequence in ["\x1b[K", "\x1b[?25h", "\x1b[?2026h", "\x1b[?10490h", "\x1b[49m", "\x1b(c", "\x1b[?996n", "cJ"] {
+        let flood = sequence.repeat(1000);
+        assert_eq!(crate::osc::repeat_batch(flood.as_bytes(), size, false), flood.len(), "{sequence:?}");
+    }
+}

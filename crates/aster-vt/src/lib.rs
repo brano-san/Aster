@@ -173,6 +173,7 @@ pub struct Terminal {
     resolved_selection: std::cell::Cell<Option<(u64, Option<SelectionRange>)>>,
     parser: utf8_boundary::WholeCharProcessor,
     sync_watched: bool,
+    sync_work: usize,
     pending_clear: Option<bool>,
     size: Size,
     cell: Arc<AtomicU32>,
@@ -271,7 +272,7 @@ impl Terminal {
         let size = Size::new(size.cols, size.rows);
         let cell = Arc::new(AtomicU32::new(0));
         let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default(), colors: Arc::default() };
-        Self { history_coordinates: (0, 0), term: Term::new(config(&options), &size, listener.clone()), untouched: true, resolved_selection: Default::default(), parser: Default::default(), sync_watched: false, pending_clear: None, size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), batch: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, grid_mask: Default::default(), protected_output: None }
+        Self { history_coordinates: (0, 0), term: Term::new(config(&options), &size, listener.clone()), untouched: true, resolved_selection: Default::default(), parser: Default::default(), sync_watched: false, sync_work: 0, pending_clear: None, size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), batch: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, grid_mask: Default::default(), protected_output: None }
     }
 
     fn copy_input_policy(&self, fresh: &mut Self) {
@@ -699,14 +700,34 @@ impl Terminal {
             handler.goto_col(column);
             return;
         }
+        let work = &mut self.sync_work;
+        let size = self.size;
+        let mut advance = |parser: &mut utf8_boundary::WholeCharProcessor, handler: &mut command_handler::HandlerWithMarks<'_>, bytes: &[u8], added: usize| {
+            if parser.sync_timeout().sync_timeout().is_none() { *work = 0; }
+            let buffered = parser.sync_bytes_count() + bytes.len();
+            parser.advance(handler, bytes);
+            if parser.sync_bytes_count() + 3 < buffered { *work = 0; }
+            if parser.sync_timeout().sync_timeout().is_some() {
+                *work = work.saturating_add(added);
+                if *work >= osc::WORK_BATCH { parser.stop_sync(handler); }
+            }
+        };
         let parser = &mut self.parser;
         let mut consumed = 0;
         self.sniffer.scan(bytes, |end, sequence| {
             let payload = match sequence {
                 osc::Sequence::Osc(payload) => payload,
+                osc::Sequence::Clear => {
+                    advance(parser, &mut handler, &bytes[consumed..end], sequence.work(size, false));
+                    consumed = end;
+                    return;
+                }
                 osc::Sequence::Repeat(count) => {
-                    if count > command_handler::repeat_limit(handler.term.columns(), handler.term.screen_lines()) {
-                        parser.advance(&mut handler, &bytes[consumed..end - 1]);
+                    if count <= command_handler::repeat_limit(handler.term.columns(), handler.term.screen_lines()) {
+                        advance(parser, &mut handler, &bytes[consumed..end], count);
+                        consumed = end;
+                    } else {
+                        advance(parser, &mut handler, &bytes[consumed..end - 1], 0);
                         if parser.sync_timeout().sync_timeout().is_some() { parser.stop_sync(&mut handler); }
                         handler.repeat = count;
                         parser.advance(&mut handler, &bytes[end - 1..end]);
@@ -717,7 +738,7 @@ impl Terminal {
                     return;
                 }
                 osc::Sequence::Version | osc::Sequence::Capabilities(_) => {
-                    parser.advance(&mut handler, &bytes[consumed..end]);
+                    advance(parser, &mut handler, &bytes[consumed..end], 0);
                     consumed = end;
                     if notify && !saved {
                         let bytes = match sequence {
@@ -729,7 +750,7 @@ impl Terminal {
                     return;
                 }
                 osc::Sequence::SchemeQuery => {
-                    parser.advance(&mut handler, &bytes[consumed..end]);
+                    advance(parser, &mut handler, &bytes[consumed..end], 0);
                     consumed = end;
                     if notify && !saved { handler.listener.report_scheme(); }
                     return;
@@ -739,7 +760,7 @@ impl Terminal {
                 if let Some(ev) = self.notifications.parse(payload) { (handler.listener.sink)(ev); }
             }
             if handler.inspection.is_some() {
-                parser.advance(&mut handler, &bytes[consumed..end]);
+                advance(parser, &mut handler, &bytes[consumed..end], 0);
                 consumed = end;
                 if let Some(trace) = &mut handler.inspection { trace.osc(payload, handler.protected); }
             }
@@ -763,7 +784,7 @@ impl Terminal {
                 }
             }
             if let Some(state) = osc::progress(payload) {
-                parser.advance(&mut handler, &bytes[consumed..end]);
+                advance(parser, &mut handler, &bytes[consumed..end], 0);
                 consumed = end;
                 handler.progress.explicit(state, std::time::Instant::now());
                 self.progress_working = state.is_some_and(|p| p.state == ProgressState::Indeterminate);
@@ -778,7 +799,7 @@ impl Terminal {
                 }
             }
             if let Some(mark) = osc::command_mark(payload, saved) {
-                parser.advance(&mut handler, &bytes[consumed..end]);
+                advance(parser, &mut handler, &bytes[consumed..end], 0);
                 consumed = end;
                 if matches!(mark, osc::CommandMark::Prompt { .. }) { self.explicit_state = None; }
                 if matches!(mark, osc::CommandMark::Prompt { .. } | osc::CommandMark::Done(_)) {
@@ -789,7 +810,7 @@ impl Terminal {
                 handler.command_mark(mark, notify, cwd.as_deref());
             }
         });
-        parser.advance(&mut handler, &bytes[consumed..]);
+        advance(parser, &mut handler, &bytes[consumed..], 0);
         if (bytes.is_empty() || private) && parser.sync_timeout().sync_timeout().is_some() { parser.stop_sync(&mut handler); }
         handler.progress.finish_chunk(handler.term);
         if handler.matched.as_ref().is_some_and(|m| m.coalesce) {

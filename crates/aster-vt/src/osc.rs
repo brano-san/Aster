@@ -14,15 +14,29 @@ enum State {
     OscEscape,
     SchemeQuery(usize),
     Repeat { count: u16, counting: bool },
+    Align,
+    Mode { number: u16, clears: bool },
     Version(bool),
     Dcs,
     DcsEscape,
 }
 
-pub(crate) enum Sequence<'a> { Osc(&'a [u8]), Repeat(usize), SchemeQuery, Version, Capabilities(&'a [u8]) }
+pub(crate) enum Sequence<'a> { Osc(&'a [u8]), Repeat(usize), Clear, SchemeQuery, Version, Capabilities(&'a [u8]) }
 
 const MAX: usize = 4096;
-const REPEAT_BATCH: usize = 64 * 1024;
+pub(crate) const WORK_BATCH: usize = 64 * 1024;
+const CELLS_PER_REPEAT: usize = 64;
+
+impl Sequence<'_> {
+    pub(crate) fn work(&self, size: crate::Size, clusters: bool) -> usize {
+        match *self {
+            Self::Repeat(count) if clusters => count,
+            Self::Repeat(count) => count.min(crate::command_handler::repeat_limit(size.cols, size.rows)),
+            Self::Clear => (size.cols * size.rows).div_ceil(CELLS_PER_REPEAT),
+            _ => 0,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Envelope {
@@ -86,12 +100,11 @@ impl Envelope {
 }
 
 pub(crate) fn repeat_batch(bytes: &[u8], size: crate::Size, clusters: bool) -> usize {
-    let limit = if clusters { usize::MAX } else { crate::command_handler::repeat_limit(size.cols, size.rows) };
-    let mut budget = REPEAT_BATCH;
+    let mut budget = WORK_BATCH;
     let mut length = bytes.len();
-    Sniffer::default().scan(bytes, |end, sequence| if let Sequence::Repeat(count) = sequence {
+    Sniffer::default().scan(bytes, |end, sequence| {
         if budget == 0 { return; }
-        budget = budget.saturating_sub(count.min(limit));
+        budget = budget.saturating_sub(sequence.work(size, clusters));
         if budget == 0 { length = end; }
     });
     length
@@ -122,7 +135,9 @@ impl Sniffer {
                     self.limit = MAX;
                     State::Osc
                 }
-                (State::Escape, 0x1b) => State::Escape,
+                (State::Escape | State::Align | State::Mode { .. }, 0x1b) => State::Escape,
+                (State::Escape | State::OscEscape | State::DcsEscape, b'c') | (State::Align, b'8') | (State::SchemeQuery(0) | State::Repeat { .. }, b'J') => { found(index + 1, Sequence::Clear); State::Ground }
+                (State::Escape | State::OscEscape | State::DcsEscape, b'#') => State::Align,
                 (State::Escape, b'[') => State::SchemeQuery(0),
                 (State::SchemeQuery(_), 0x1b) => State::Escape,
                 (State::SchemeQuery(0), b'0'..=b'9') => State::Repeat { count: u16::from(b - b'0'), counting: true },
@@ -132,8 +147,19 @@ impl Sniffer {
                 (State::Repeat { count, .. }, b'0'..=b';') => State::Repeat { count, counting: false },
                 (State::Repeat { count, .. }, b'b') => { found(index + 1, Sequence::Repeat(count.into())); State::Ground }
                 (State::Repeat { .. }, 0x1b) => State::Escape,
-                (State::Escape | State::SchemeQuery(0) | State::Repeat { .. }, 0..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f..) => self.state,
-                (State::Repeat { .. }, _) => State::Ground,
+                (State::Escape | State::Align | State::Mode { .. } | State::SchemeQuery(_) | State::Repeat { .. }, 0..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f..) => self.state,
+                (State::Repeat { .. } | State::Align, _) => State::Ground,
+                (State::SchemeQuery(1), b'0'..=b'8') => State::Mode { number: u16::from(b - b'0'), clears: false },
+                (State::SchemeQuery(1..), b';') => State::Mode { number: 0, clears: false },
+                (State::Mode { number, clears }, b'0'..=b'9') => State::Mode { number: number.saturating_mul(10).saturating_add(u16::from(b - b'0')), clears },
+                (State::Mode { number, clears }, b';' | b'h' | b'l') => {
+                    let clears = clears || matches!(number, 3 | 47 | 1047 | 1049);
+                    if b == b';' { State::Mode { number: 0, clears } } else {
+                        if clears { found(index + 1, Sequence::Clear); }
+                        State::Ground
+                    }
+                }
+                (State::Mode { .. }, _) => State::Ground,
                 (State::SchemeQuery(0), b'>') => State::Version(false),
                 (State::Version(false), b'0') => State::Version(true),
                 (State::Version(_), b'q') => { found(index + 1, Sequence::Version); State::Ground }
@@ -158,6 +184,7 @@ impl Sniffer {
                 (State::SchemeQuery(n), b) if b == b"?996n"[n] => {
                     if n == 4 { found(index + 1, Sequence::SchemeQuery); State::Ground } else { State::SchemeQuery(n + 1) }
                 }
+                (State::SchemeQuery(2..), b'0'..=b'9') => State::Mode { number: 9, clears: false },
                 (State::SchemeQuery(_), _) => State::Ground,
                 (State::Escape, _) => State::Ground,
                 (State::Osc, 0x07) => {
