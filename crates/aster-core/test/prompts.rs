@@ -57,7 +57,10 @@ fn arrive(a: &mut App, source: &str) {
 fn block(a: &mut App, blocker: &str) {
     let pane = a.focused_pane().unwrap();
     match blocker {
-        "vault" => a.prompt_vault_access(None),
+        "vault" => {
+            a.prompt_vault_access(None);
+            settle(a);
+        }
         "editor" => a.edit_paste("draft".into(), vec![pane], false),
         "forward" => a.ssh_forward_form = Some(crate::ssh_forward_form::ForwardForm::new(pane)),
         "overview" => a.open_overview(),
@@ -209,4 +212,18 @@ fn a_macro_question_behind_a_layer_does_not_redraw_the_window() {
     assert!(a.running_macro.as_ref().unwrap().timer(a.clock()).is_none());
     press(&mut a, Key::Escape, Mods::NONE);
     assert!(shown(&a));
+}
+
+#[test]
+fn a_vault_prompt_does_not_take_text_meant_for_the_shell() {
+    let mut a = app();
+    a.prompt_vault_access(None);
+    crate::support::typed(&mut a, "ls");
+    press(&mut a, Key::Enter, Mods::NONE);
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::VaultAccessInput(_))));
+    settle(&mut a);
+    crate::support::typed(&mut a, "key");
+    press(&mut a, Key::Enter, Mods::NONE);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::VaultAccessInput(Some(text)) if text == "key")));
 }

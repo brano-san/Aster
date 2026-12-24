@@ -132,7 +132,10 @@ impl App {
             }
             SshEvent::RemoteShell(report) => self.remote_shell_report(pane, report),
             SshEvent::HostKey(prompt) => self.show_ssh_host_key(pane, prompt),
-            SshEvent::Challenge(challenge) => { self.ssh_auth.insert(pane, Panel::new(challenge, now)); }
+            SshEvent::Challenge(challenge) => {
+                let answered = self.ssh_auth.insert(pane, Panel::new(challenge, now)).is_some();
+                if !answered { self.guard_ssh_prompt(pane); }
+            }
             SshEvent::Finished => {
                 self.ssh_auth.remove(&pane);
                 self.finish_ssh_host_key_prompt(pane);
@@ -140,6 +143,10 @@ impl App {
             SshEvent::Forwards(statuses) => self.set_ssh_forwards(pane, statuses),
         }
         self.dirty = true;
+    }
+
+    pub(crate) fn guard_ssh_prompt(&mut self, pane: PaneId) {
+        if self.focused_pane() == Some(pane) { self.guard_prompt(crate::pointer::Owner::Authentication); }
     }
 
     pub(crate) fn ssh_auth_active(&self) -> bool {

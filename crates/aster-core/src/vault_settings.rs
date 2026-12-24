@@ -524,6 +524,7 @@ impl App {
         dialog.issue = issue;
         self.vault_prompt = Some(dialog);
         self.preedit = Default::default();
+        self.guard_prompt(crate::pointer::Owner::Vault);
         self.dirty = true;
     }
 

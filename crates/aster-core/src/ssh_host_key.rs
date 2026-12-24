@@ -128,6 +128,7 @@ impl App {
     pub(crate) fn show_ssh_host_key(&mut self, pane: PaneId, prompt: HostKeyPrompt) {
         let now = self.clock();
         self.ssh_host_keys.insert(pane, Panel::new(prompt, now));
+        self.guard_ssh_prompt(pane);
         self.dirty = true;
     }
 

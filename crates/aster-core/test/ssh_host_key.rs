@@ -30,10 +30,15 @@ fn answers(a: &mut App) -> Vec<HostKeyDecision> {
     a.take_effects().into_iter().filter_map(|e| if let Effect::SshHostKey { answer, .. } = e { Some(answer.decision) } else { None }).collect()
 }
 
+fn ask(a: &mut App, pane: PaneId, prompt: HostKeyPrompt) {
+    a.ssh_event(pane, SshEvent::HostKey(prompt));
+    crate::support::settle(a);
+}
+
 #[test]
 fn enter_connects_once_by_default() {
     let (mut a, pane) = app();
-    a.ssh_event(pane, SshEvent::HostKey(prompt(None)));
+    ask(&mut a, pane, prompt(None));
     assert!(a.ssh_auth_active());
     key(&mut a, Key::Enter, Mods::NONE);
     assert_eq!(answers(&mut a), [HostKeyDecision::Once]);
@@ -43,11 +48,11 @@ fn enter_connects_once_by_default() {
 #[test]
 fn tab_moves_to_trust_and_escape_cancels() {
     let (mut a, pane) = app();
-    a.ssh_event(pane, SshEvent::HostKey(prompt(None)));
+    ask(&mut a, pane, prompt(None));
     key(&mut a, Key::Tab, Mods::NONE);
     key(&mut a, Key::Enter, Mods::NONE);
     assert_eq!(answers(&mut a), [HostKeyDecision::Trust]);
-    a.ssh_event(pane, SshEvent::HostKey(prompt(None)));
+    ask(&mut a, pane, prompt(None));
     key(&mut a, Key::Escape, Mods::NONE);
     assert_eq!(answers(&mut a), [HostKeyDecision::Cancel]);
 }
@@ -55,7 +60,7 @@ fn tab_moves_to_trust_and_escape_cancels() {
 #[test]
 fn copying_the_fingerprint_keeps_the_panel_open() {
     let (mut a, pane) = app();
-    a.ssh_event(pane, SshEvent::HostKey(prompt(None)));
+    ask(&mut a, pane, prompt(None));
     key(&mut a, Key::Tab, Mods { shift: true, ..Mods::NONE });
     key(&mut a, Key::Enter, Mods::NONE);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(text) if text == "SHA256:abc")));
@@ -65,7 +70,7 @@ fn copying_the_fingerprint_keeps_the_panel_open() {
 #[test]
 fn closing_the_pane_drops_the_panel() {
     let (mut a, pane) = app();
-    a.ssh_event(pane, SshEvent::HostKey(prompt(None)));
+    ask(&mut a, pane, prompt(None));
     a.release_pane(pane);
     assert!(a.ssh_host_keys.is_empty());
 }
@@ -73,13 +78,13 @@ fn closing_the_pane_drops_the_panel() {
 #[test]
 fn a_changed_key_defaults_to_cancel_and_can_replace_the_stored_key() {
     let (mut a, pane) = app();
-    a.ssh_event(pane, SshEvent::HostKey(prompt(Some(4))));
+    ask(&mut a, pane, prompt(Some(4)));
     let panel = &a.ssh_host_keys[&pane];
     assert_eq!(panel.buttons(), [Button::Copy, Button::Once, Button::Replace, Button::Cancel]);
     assert!(panel.text_after().contains("line 4"));
     key(&mut a, Key::Enter, Mods::NONE);
     assert_eq!(answers(&mut a), [HostKeyDecision::Cancel]);
-    a.ssh_event(pane, SshEvent::HostKey(prompt(Some(4))));
+    ask(&mut a, pane, prompt(Some(4)));
     key(&mut a, Key::Left, Mods::NONE);
     key(&mut a, Key::Enter, Mods::NONE);
     assert_eq!(answers(&mut a), [HostKeyDecision::Trust]);
@@ -89,7 +94,7 @@ fn a_changed_key_defaults_to_cancel_and_can_replace_the_stored_key() {
 #[test]
 fn a_changed_key_prompt_disappears_when_the_session_ends() {
     let (mut a, pane) = app();
-    a.ssh_event(pane, SshEvent::HostKey(prompt(Some(4))));
+    ask(&mut a, pane, prompt(Some(4)));
     a.exited(pane, Some(1));
     assert!(a.ssh_host_keys.is_empty());
 }
@@ -97,7 +102,7 @@ fn a_changed_key_prompt_disappears_when_the_session_ends() {
 #[test]
 fn an_unanswered_prompt_disappears_when_authentication_finishes() {
     let (mut a, pane) = app();
-    a.ssh_event(pane, SshEvent::HostKey(prompt(None)));
+    ask(&mut a, pane, prompt(None));
     a.ssh_event(pane, SshEvent::Finished);
     assert!(a.ssh_host_keys.is_empty());
 }
@@ -105,11 +110,22 @@ fn an_unanswered_prompt_disappears_when_authentication_finishes() {
 #[test]
 fn clicking_a_button_answers() {
     let (mut a, pane) = app();
-    a.ssh_event(pane, SshEvent::HostKey(prompt(None)));
+    ask(&mut a, pane, prompt(None));
     let rect = a.layout.panes.iter().find(|(id, _)| *id == pane).map(|(_, r)| *r).unwrap_or(a.chrome.content);
     let bounds = a.pane_terminal_rect(pane, rect);
     let geo = a.ssh_host_keys[&pane].geometry(bounds, a.ui());
     let trust = geo.buttons[2];
     assert_eq!(a.ssh_host_key_click(pane, bounds, trust.x + 2.0, trust.y + 2.0, MouseButton::Left), Some(true));
     assert_eq!(answers(&mut a), [HostKeyDecision::Trust]);
+}
+
+#[test]
+fn a_host_key_question_ignores_a_key_already_on_its_way() {
+    let (mut a, pane) = app();
+    a.ssh_event(pane, SshEvent::HostKey(prompt(None)));
+    key(&mut a, Key::Enter, Mods::NONE);
+    assert!(answers(&mut a).is_empty());
+    crate::support::settle(&mut a);
+    key(&mut a, Key::Enter, Mods::NONE);
+    assert_eq!(answers(&mut a), [HostKeyDecision::Once]);
 }

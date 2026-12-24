@@ -42,3 +42,37 @@ fn interactive_panel_masks_password_and_resets_for_the_next_round() {
     let cancel = next.answer(false);
     assert_eq!((cancel.id, cancel.answers), (3, None));
 }
+
+#[test]
+fn a_challenge_does_not_take_text_meant_for_the_shell_but_the_next_round_listens_at_once() {
+    use aster_proto::ssh::SshEvent;
+    let challenge = |id| InteractiveChallenge { id, name: String::new(), instructions: String::new(),
+        prompts: vec![InteractivePrompt { label: "Name".into(), echo: true }], remember: None };
+    let mut a = crate::support::ready(crate::config::Config::default());
+    let pane = a.focused_pane().unwrap();
+    a.ssh_event(pane, SshEvent::Challenge(challenge(1)));
+    crate::support::typed(&mut a, "ls");
+    crate::support::press(&mut a, Key::Enter, Mods::NONE);
+    assert!(a.ssh_auth[&pane].display(0).is_empty() && !a.ssh_auth[&pane].pending);
+    crate::support::settle(&mut a);
+    crate::support::typed(&mut a, "ann");
+    crate::support::press(&mut a, Key::Enter, Mods::NONE);
+    assert!(a.ssh_auth[&pane].pending);
+    a.ssh_event(pane, SshEvent::Challenge(challenge(2)));
+    crate::support::typed(&mut a, "42");
+    assert_eq!(a.ssh_auth[&pane].display(0), "42");
+}
+
+#[test]
+fn a_challenge_in_another_pane_does_not_pause_the_focused_one() {
+    let mut a = crate::support::ready(crate::config::Config::default());
+    let pane = a.focused_pane().unwrap();
+    a.open_default_tab();
+    let shell = a.focused_pane().unwrap();
+    a.panes.get_mut(&shell).unwrap().pending = None;
+    a.take_effects();
+    a.ssh_event(pane, aster_proto::ssh::SshEvent::Challenge(InteractiveChallenge { id: 1, name: String::new(), instructions: String::new(),
+        prompts: vec![InteractivePrompt { label: "Name".into(), echo: true }], remember: None }));
+    crate::support::typed(&mut a, "ls");
+    assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Write { pane, .. } if *pane == shell)).count(), 2);
+}
