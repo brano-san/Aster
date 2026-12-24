@@ -718,3 +718,34 @@ fn a_snapshot_downloaded_later_replaces_the_memory_of_the_one_sent() {
     assert!(automatic_pass(&home, &config.sync).unwrap().applied);
     assert_eq!(local_opacity(&home), 0.4);
 }
+
+#[test]
+fn newer_settings_survive_a_failed_write_after_a_late_delivery() {
+    for (synced_before, manual) in [(false, false), (true, false), (true, true)] {
+        let case = format!("synced before {synced_before}, manual {manual}");
+        let Some((dir, remote, home)) = git_fixture() else { return };
+        let repository = remote.to_str().unwrap();
+        let store = Store::git(&home, repository).unwrap();
+        set_identity(&store, "Aster Test");
+        let config = automatic_git(&home, repository, 0.4);
+        if synced_before { automatic_pass(&home, &config.sync).unwrap(); }
+        set_local_opacity(&home, 0.5);
+        reject_pushes(&remote, true);
+        assert!(matches!(automatic_pass(&home, &config.sync), Err(Issue::Git("push"))), "{case}");
+        reject_pushes(&remote, false);
+        set_local_opacity(&home, 0.6);
+        set_identity(&store, "");
+        let failed = if manual {
+            let access = Mutex::new(crate::config_file::ConfigAccess::default());
+            perform(&home.join("config.toml"), &access, "Desk", &config.sync, Operation::Upload { name: "Shared".into(), new: false })
+        } else {
+            automatic_pass(&home, &config.sync)
+        };
+        assert!(matches!(failed, Err(Issue::Git("commit"))), "{case}");
+        set_identity(&store, "Aster Test");
+        let report = automatic_pass(&home, &config.sync).unwrap();
+        assert_eq!((report.applied, report.conflict), (false, None), "{case}");
+        assert_eq!(local_opacity(&home), 0.6, "{case}");
+        assert_eq!(opacity(&other_machine(&dir, repository).read("Shared").unwrap().unwrap()), 0.6, "{case}");
+    }
+}

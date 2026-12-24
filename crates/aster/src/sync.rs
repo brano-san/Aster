@@ -141,7 +141,12 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
     let sent_path = dir.join("sync-pending.json");
     let target = baseline_target(preferences, primary);
     let local_fingerprint = |text: &str| sync::extract_at(text, parts, "", 0).map(fingerprint).map_err(Issue::Snapshot);
-    let remember_sent = || {
+    let delivered = |remote: Option<&str>| {
+        let sent = read(&sent_path)?.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target));
+        Ok::<_, Issue>(sent.filter(|sent| sent.remote.is_some() && sent.remote == remote.map(fingerprint)))
+    };
+    let remember_sent = |remote: Option<&str>| {
+        if let Some(sent) = delivered(remote)? { write_baseline(&state_path, &Baseline { target, ..sent })?; }
         let sent = Baseline { target, local: local_fingerprint(&local)?, remote: Some(fingerprint(&snapshot)) };
         write_baseline(&sent_path, &sent)
     };
@@ -156,8 +161,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
             let differs = candidate.as_deref().map(local_fingerprint).transpose()?.is_none_or(|merged| merged != current);
             let state = read(&state_path)?;
             let baseline = state.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target));
-            let sent = read(&sent_path)?.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target))
-                .filter(|sent| sent.remote.is_some() && sent.remote == remote_fingerprint);
+            let sent = delivered(remote.as_deref())?;
             let identical = remote.as_deref().is_some_and(|remote| sync::same_snapshot(remote, &snapshot));
             let direction = if identical {
                 Direction::Nothing
@@ -178,7 +182,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
                 Direction::Nothing if baseline.is_some_and(|base| base.local == current && base.remote == current_remote) || remote.is_none() => {}
                 Direction::Nothing => report.saved = Some(last_synced.max(now)),
                 Direction::Upload => {
-                    remember_sent()?;
+                    remember_sent(remote.as_deref())?;
                     store.write_snapshot(primary, &snapshot, false, machine, Some(remote.as_deref()))?;
                     current_remote = Some(fingerprint(&snapshot));
                     report.saved = Some(now);
@@ -193,7 +197,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
             }
         }
         Operation::Upload { name, new } => {
-            if name == primary { remember_sent()?; }
+            if name == primary { remember_sent(store.read(primary)?.as_deref())?; }
             store.write(&name, &snapshot, new, machine)?;
             if name == primary {
                 current_remote = Some(fingerprint(&snapshot));
