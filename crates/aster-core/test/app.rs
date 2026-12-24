@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::SchemeMode;
 
 #[test]
 fn ssh_toolbar_reserves_its_header_and_reconnects_the_existing_pane() {
