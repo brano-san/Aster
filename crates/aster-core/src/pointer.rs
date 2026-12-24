@@ -79,7 +79,7 @@ impl App {
 
     pub(crate) fn sync_pointer_layer(&mut self) {
         let owner = self.pointer_owner();
-        self.sync_prompt_guard(owner);
+        self.sync_prompt_guard();
         if self.pointer_layer == owner { return; }
         self.pointer_layer = owner;
         self.undo_pressed = false;

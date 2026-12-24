@@ -959,7 +959,7 @@ impl App {
                 tf("Download target exists: {path}", &[("path", path)])
             });
             self.overlay = Some(overlay);
-            self.guard_prompt();
+            self.guard_prompt(crate::pointer::Owner::Overlay);
             self.dirty = true;
             return;
         }

@@ -284,7 +284,7 @@ impl App {
             !self.offered_grants.borrow().contains(&(&entry.manifest).into())).map(|entry| entry.manifest.id.clone());
         if let Some(id) = id.filter(|_| self.claim_prompt()) {
             self.review_extension_grant(&id);
-            self.guard_prompt();
+            self.guard_prompt(crate::pointer::Owner::Overlay);
         }
     }
 

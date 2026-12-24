@@ -121,7 +121,7 @@ impl App {
                 if let Some(confirm) = self.paste_confirm.as_mut().filter(|c| c.read.is_none() && c.source.as_ref().is_some_and(|(id, _)| *id == pane)) {
                     let name = confirm.source.take().map(|(_, name)| name).unwrap_or_default();
                     self.ask_clipboard_write(pane, name, text);
-                    self.guard_replaced_prompt();
+                    self.guard_replaced_prompt(crate::pointer::Owner::Paste);
                 } else {
                     self.clipboard_writes.queue(pane, text);
                     self.show_next_clipboard_write();
@@ -150,7 +150,7 @@ impl App {
                 c.read = Some(target);
                 c.button = 2;
             }
-            self.guard_prompt();
+            self.guard_prompt(crate::pointer::Owner::Paste);
             return;
         }
         if self.clipboard_writes.pending.is_empty() { return; }
@@ -158,7 +158,7 @@ impl App {
         let Some(p) = self.panes.get(&pane) else { return self.show_next_clipboard_write() };
         let name = p.name.clone().or_else(|| p.title.clone()).unwrap_or_else(|| p.profile.name.clone());
         self.ask_clipboard_write(pane, name, text);
-        self.guard_prompt();
+        self.guard_prompt(crate::pointer::Owner::Paste);
     }
 
     pub(crate) fn allow_clipboard_write(&mut self, pane: PaneId, text: String, remember: bool) {

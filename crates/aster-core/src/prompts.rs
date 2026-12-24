@@ -9,6 +9,7 @@ struct Guard {
     owner: Owner,
     until: Instant,
     replaced: bool,
+    covered: bool,
 }
 
 #[derive(Default)]
@@ -37,20 +38,41 @@ impl App {
         self.prompt_gate.direct && !self.prompt_gate.waiting
     }
 
-    pub(crate) fn guard_prompt(&mut self) {
-        self.prompt_gate.guard = Some(Guard { owner: self.top_layer(), until: self.clock() + QUIET, replaced: false });
+    pub(crate) fn guard_prompt(&mut self, owner: Owner) {
+        self.start_guard(owner, false);
     }
 
-    pub(crate) fn guard_replaced_prompt(&mut self) {
-        self.prompt_gate.guard = Some(Guard { owner: self.top_layer(), until: self.clock() + QUIET, replaced: true });
+    pub(crate) fn guard_replaced_prompt(&mut self, owner: Owner) {
+        self.start_guard(owner, true);
+    }
+
+    fn start_guard(&mut self, owner: Owner, replaced: bool) {
+        self.prompt_gate.guard = Some(Guard { owner, until: self.clock() + QUIET, replaced, covered: self.top_layer() != owner });
+    }
+
+    fn prompt_open(&self, owner: Owner) -> bool {
+        match owner {
+            Owner::Vault => self.vault_prompt.is_some(),
+            Owner::Close => self.close_confirm.is_some(),
+            Owner::Paste => self.paste_confirm.is_some(),
+            Owner::Overlay => self.overlay.is_some(),
+            Owner::Authentication => self.ssh_auth_active(),
+            _ => false,
+        }
     }
 
     pub(crate) fn release_prompt(&mut self) {
         self.prompt_gate.guard = None;
     }
 
-    pub(crate) fn sync_prompt_guard(&mut self, owner: Owner) {
-        self.prompt_gate.guard.take_if(|guard| guard.owner != owner);
+    pub(crate) fn sync_prompt_guard(&mut self) {
+        let Some(mut guard) = self.prompt_gate.guard.take() else { return };
+        let now = self.clock();
+        let covered = self.top_layer() != guard.owner;
+        if !self.prompt_open(guard.owner) || covered && !guard.covered && now >= guard.until { return; }
+        if guard.covered && !covered { guard.until = now + QUIET; }
+        guard.covered = covered;
+        self.prompt_gate.guard = Some(guard);
     }
 
     pub(crate) fn prompt_ignores_key(&mut self, owner: Owner, key: Key) -> bool {

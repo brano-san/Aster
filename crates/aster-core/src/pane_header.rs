@@ -144,7 +144,7 @@ impl App {
             }
             self.commit_pane_rename();
             self.close_confirm = Some(CloseConfirm { target: probe.target, programs: Vec::new(), ssh: false, button: 0, heading: Vec::new(), opened_at: self.clock() });
-            self.guard_prompt();
+            self.guard_prompt(crate::pointer::Owner::Close);
             self.dirty = true;
         }
         true

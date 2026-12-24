@@ -181,7 +181,7 @@ impl App {
                 }
                 Step::Confirm(question) => {
                     self.open_overlay(OverlayKind::MacroConfirm);
-                    self.guard_prompt();
+                    self.guard_prompt(crate::pointer::Owner::Overlay);
                     if let Some(o) = &mut self.overlay {
                         o.question = Some(question);
                         o.replace_results([("No", t("No")), ("Yes", t("Yes"))].map(|(value, label)| Pick { value: value.into(), label: label.into(), ..Pick::default() }).into());

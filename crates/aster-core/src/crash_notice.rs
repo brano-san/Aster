@@ -25,7 +25,7 @@ impl App {
         if self.crash.offer && self.claim_prompt() {
             self.crash.offer = false;
             self.open_overlay(OverlayKind::CrashRecovery);
-            self.guard_prompt();
+            self.guard_prompt(crate::pointer::Owner::Overlay);
         }
     }
 

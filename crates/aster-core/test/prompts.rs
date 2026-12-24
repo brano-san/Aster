@@ -127,3 +127,26 @@ fn a_replaced_clipboard_text_is_not_allowed_by_the_key_meant_for_the_old_one() {
     press(&mut a, Key::Escape, Mods::NONE);
     assert!(a.paste_confirm().is_none());
 }
+
+#[test]
+fn a_replaced_clipboard_text_never_pauses_the_layer_above_it() {
+    let mut a = app();
+    arrive(&mut a, "write");
+    a.prompt_vault_access(None);
+    settle(&mut a);
+    let pane = a.focused_pane().unwrap();
+    a.program_clipboard_write(pane, "other".into());
+    for c in "pass".chars() {
+        press(&mut a, Key::Char(c.to_ascii_uppercase()), Mods::NONE);
+        a.on_event(Event::Char(c));
+    }
+    press(&mut a, Key::Enter, Mods::NONE);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::VaultAccessInput(Some(text)) if text == "pass")));
+    a.dismiss_config_unlock();
+    a.on_event(Event::Focus(true));
+    press(&mut a, Key::Enter, Mods::NONE);
+    assert_eq!(a.paste_confirm().unwrap().text, "other");
+    a.last_frame = Some(a.clock() + Duration::from_millis(501));
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(a.paste_confirm().is_none());
+}

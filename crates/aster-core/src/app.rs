@@ -1434,7 +1434,7 @@ impl App {
         let direct = self.asked_directly();
         if !self.claim_prompt() { return; }
         self.open_overlay(kind);
-        if !direct { self.guard_prompt(); }
+        if !direct { self.guard_prompt(crate::pointer::Owner::Overlay); }
     }
 
     pub fn serial_ports_ready(&mut self, pane: PaneId, ports: Vec<(String, String)>) {
