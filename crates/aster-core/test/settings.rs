@@ -1,4 +1,5 @@
 use super::*;
+use super::values::{DisplayEntry, LIST_FORMATS};
 use super::catalog::{TERMINAL, SEARCH, WINDOW, SSH};
 use crate::app::Effect;
 use crate::input::Event;
