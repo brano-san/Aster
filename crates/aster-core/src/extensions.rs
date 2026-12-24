@@ -104,6 +104,7 @@ impl App {
             .any(|e| matches!(e.status, Status::NeedsPermission | Status::Revoked) && Grant::from(&e.manifest) == *grant)) {
             self.overlay = None;
         }
+        self.offered_grants.borrow_mut().retain(|grant| snapshot.installed.iter().any(|e| Grant::from(&e.manifest) == *grant));
         self.extension_versions.clear();
         for entry in &snapshot.installed {
             self.extension_versions.entry(entry.manifest.id.clone()).or_insert_with(|| entry.manifest.version.clone());

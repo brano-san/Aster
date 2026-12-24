@@ -360,3 +360,19 @@ fn catalog_followup_preserves_unsaved_url_and_hidden_page() {
         assert_eq!(page.input, "draft");
     }
 }
+
+#[test]
+fn a_reinstalled_extension_asks_for_permissions_again() {
+    let mut a = app();
+    let mut snapshot = (*a.extensions).clone();
+    snapshot.installed[0].status = Status::NeedsPermission;
+    let snapshot = Arc::new(snapshot);
+    a.set_extensions(snapshot.clone());
+    assert!(a.overlay.is_some());
+    a.overlay = None;
+    a.set_extensions(snapshot.clone());
+    assert!(a.overlay.is_none());
+    a.set_extensions(Arc::new(Snapshot::default()));
+    a.set_extensions(snapshot);
+    assert!(a.overlay.is_some());
+}
