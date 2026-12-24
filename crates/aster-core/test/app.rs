@@ -5023,3 +5023,30 @@ fn losing_focus_ends_every_drag_once() {
         assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::MovePaneWindow { .. })), "{drag:?} was finished");
     }
 }
+
+#[test]
+fn a_prompt_that_opens_during_a_drag_ends_it_once() {
+    let releases = |a: &mut App| a.take_effects().into_iter().filter(|e| matches!(e, Effect::Write { bytes, .. } if bytes.starts_with(b"\x1b[<") && bytes.ends_with(b"m"))).count();
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    a.frame(&mut gfx, false);
+    let pane = a.focused_pane().unwrap();
+    a.terminal(pane).unwrap().lock().feed(b"\x1b[?1002h\x1b[?1006h");
+    let (x, y) = (a.chrome.content.x + 60.0, a.chrome.content.y + 60.0);
+    a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
+    assert!(matches!(a.drag, Drag::Report { .. }));
+    releases(&mut a);
+    a.crash_notice(None, true);
+    a.frame(&mut gfx, false);
+    assert_eq!(releases(&mut a), 1);
+    a.on_event(Event::MouseUp { x, y, button: MouseButton::Left });
+    assert_eq!(releases(&mut a), 0);
+
+    a.overlay = None;
+    a.frame(&mut gfx, false);
+    a.drag = Drag::SidebarResize { width: 333.0 };
+    a.crash_notice(None, true);
+    a.frame(&mut gfx, false);
+    assert_eq!(a.drag, Drag::None);
+    assert_eq!(a.config.appearance.profile_sidebar_width, 333.0);
+}

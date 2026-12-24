@@ -1,4 +1,4 @@
-use crate::app::{App, Drag};
+use crate::app::App;
 use crate::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton};
 use crate::keymap::{Action, Chord, Outcome};
 use crate::overlay::OverlayKind;
@@ -86,7 +86,7 @@ impl App {
         self.hover = HitArea::Client;
         self.hover_link = None;
         self.hover_state = Default::default();
-        self.drag = Drag::None;
+        self.end_drag();
         self.config_editor.dragging = false;
         if let Some(editor) = &mut self.paste_editor { editor.dragging = false; }
         self.primary.reset_field();

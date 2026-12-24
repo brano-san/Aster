@@ -3782,7 +3782,7 @@ impl App {
         (line, col, side)
     }
 
-    fn end_drag(&mut self) {
+    pub(crate) fn end_drag(&mut self) {
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::Report { pane, button } => {
                 let (x, y) = self.mouse;
