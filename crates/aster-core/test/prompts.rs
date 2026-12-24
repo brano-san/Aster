@@ -18,7 +18,9 @@ fn shown(a: &App) -> bool {
 }
 
 fn sync_conflict() -> crate::sync::View {
-    crate::sync::View { status: crate::sync::Status::Error(crate::sync::Issue::HttpConflict(Some("tag".into()))), ..Default::default() }
+    let mut view = crate::sync::View::default();
+    view.finish(crate::sync::Status::Error(crate::sync::Issue::HttpConflict(Some("tag".into()))));
+    view
 }
 
 fn sync_asked(a: &App) -> bool {
@@ -226,4 +228,70 @@ fn a_vault_prompt_does_not_take_text_meant_for_the_shell() {
     crate::support::typed(&mut a, "key");
     press(&mut a, Key::Enter, Mods::NONE);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::VaultAccessInput(Some(text)) if text == "key")));
+}
+
+fn https_app() -> App {
+    let mut a = app();
+    a.config.sync.backend = crate::sync::Backend::Https;
+    a.config.sync.url = "https://example.test/config".into();
+    a
+}
+
+#[test]
+fn a_pass_that_settles_nothing_keeps_the_sync_question_and_its_selection() {
+    use crate::sync::{Operation, Status};
+    let mut a = https_app();
+    let mut view = sync_conflict();
+    a.set_sync_view(view.clone());
+    settle(&mut a);
+    press(&mut a, Key::Down, Mods::NONE);
+    assert_eq!(a.overlay.as_ref().unwrap().selected_value().as_deref(), Some("remote"));
+    view.begin(&Operation::List);
+    a.set_sync_view(view.clone());
+    assert_eq!(a.overlay.as_ref().unwrap().selected_value().as_deref(), Some("remote"));
+    view.finish(Status::Idle);
+    a.set_sync_view(view);
+    press(&mut a, Key::Enter, Mods::NONE);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::ConfigSync(Operation::Download(_)))));
+}
+
+#[test]
+fn a_dismissed_sync_question_stays_away_until_the_user_starts_a_sync() {
+    use crate::sync::{Operation, Status};
+    let mut a = https_app();
+    let mut view = sync_conflict();
+    a.set_sync_view(view.clone());
+    settle(&mut a);
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(!view.allows_automatic());
+    view.begin(&Operation::List);
+    a.set_sync_view(view.clone());
+    view.finish(sync_conflict().status);
+    a.set_sync_view(view.clone());
+    assert!(!sync_asked(&a) && !view.allows_automatic());
+    view.begin(&Operation::Upload { name: "desk".into(), new: false });
+    assert!(view.allows_automatic());
+    a.set_sync_view(view.clone());
+    view.finish(sync_conflict().status);
+    a.set_sync_view(view.clone());
+    assert!(sync_asked(&a));
+    view.finish(Status::Synced(1));
+    a.set_sync_view(view.clone());
+    assert!(!sync_asked(&a) && view.allows_automatic());
+}
+
+#[test]
+fn an_answer_given_during_another_pass_is_asked_for_again() {
+    use crate::sync::{Operation, Status};
+    let mut a = https_app();
+    let mut view = sync_conflict();
+    a.set_sync_view(view.clone());
+    settle(&mut a);
+    view.begin(&Operation::List);
+    a.set_sync_view(view.clone());
+    press(&mut a, Key::Enter, Mods::NONE);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ConfigSync(_))));
+    view.finish(Status::Idle);
+    a.set_sync_view(view);
+    assert!(sync_asked(&a));
 }

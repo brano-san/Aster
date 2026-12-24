@@ -149,7 +149,7 @@ impl App {
     }
 
     pub(crate) fn offer_sync_conflict(&mut self) {
-        if !self.sync_conflict_waiting || !self.focused || !self.claim_prompt() { return; }
+        if !self.sync_conflict_waiting || self.sync_view.status == Status::Syncing || !self.focused || !self.claim_prompt() { return; }
         self.sync_conflict_waiting = false;
         self.open_overlay(crate::overlay::OverlayKind::HttpsConflict);
         self.guard_prompt(crate::pointer::Owner::Overlay);
@@ -162,8 +162,12 @@ impl App {
     }
 
     pub(crate) fn resolve_https_conflict(&mut self, value: &str) {
-        let Status::Error(sync::Issue::HttpConflict(tag)) = &self.sync_view.status else { return };
-        let op = if value == "local" { Operation::KeepLocal(tag.clone()) } else { Operation::Download(self.config.sync.name.clone()) };
+        let Some(conflict) = &self.sync_view.unresolved else { return };
+        if self.sync_view.status == Status::Syncing {
+            self.sync_conflict_waiting = true;
+            return;
+        }
+        let op = if value == "local" { Operation::KeepLocal(conflict.tag.clone()) } else { Operation::Download(self.config.sync.name.clone()) };
         self.request_sync(op);
     }
 
@@ -176,10 +180,8 @@ impl App {
 
     pub(crate) fn sync_settings_changed(&mut self) {
         self.withdraw_sync_conflict();
-        self.sync_view.entries.clear();
+        self.sync_view.retarget();
         self.sync_view.status = Status::Idle;
-        self.sync_view.conflict = None;
-        self.sync_view.git_conflicts.clear();
         self.refresh_sync_rows();
     }
 
@@ -219,6 +221,7 @@ impl App {
             Status::Syncing => t("Syncing…").into(),
             Status::Error(issue) => tf("Sync error: {error}", &[("error", &issue.message())]),
             Status::Synced(saved) => synced_at(*saved),
+            Status::Idle if self.sync_view.unresolved.is_some() => tf("Sync error: {error}", &[("error", t("The remote configuration changed"))]),
             Status::Idle if self.config.sync.last_synced > 0 => synced_at(self.config.sync.last_synced),
             Status::Idle => t("Ready to sync").into(),
         };

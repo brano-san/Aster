@@ -166,6 +166,39 @@ pub struct View {
     pub entries: Vec<Entry>,
     pub conflict: Option<String>,
     pub git_conflicts: Vec<String>,
+    pub unresolved: Option<RemoteConflict>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteConflict {
+    pub tag: Option<String>,
+}
+
+impl View {
+    pub fn begin(&mut self, operation: &Operation) {
+        if !matches!(operation, Operation::List | Operation::Automatic) { self.unresolved = None; }
+        self.status = Status::Syncing;
+    }
+
+    pub fn finish(&mut self, status: Status) {
+        match &status {
+            Status::Error(Issue::HttpConflict(tag)) => self.unresolved = Some(RemoteConflict { tag: tag.clone() }),
+            Status::Synced(_) => self.unresolved = None,
+            _ => {}
+        }
+        self.status = status;
+    }
+
+    pub fn retarget(&mut self) {
+        self.entries.clear();
+        self.conflict = None;
+        self.git_conflicts.clear();
+        self.unresolved = None;
+    }
+
+    pub fn allows_automatic(&self) -> bool {
+        self.unresolved.is_none()
+    }
 }
 
 pub(crate) fn git_conflict_message(names: &[String]) -> String {
@@ -175,13 +208,15 @@ pub(crate) fn git_conflict_message(names: &[String]) -> String {
 impl crate::app::App {
     pub fn set_sync_view(&mut self, view: View) {
         if view != self.sync_view {
-            let changed = view.status != self.sync_view.status;
+            let changed = view.unresolved != self.sync_view.unresolved;
             self.sync_view = view;
             self.refresh_sync_rows();
-            if !matches!(self.sync_view.status, Status::Error(Issue::HttpConflict(_))) {
+            if self.sync_view.unresolved.is_none() {
                 self.withdraw_sync_conflict();
-            } else if changed && !self.sync_conflict_open() {
-                self.sync_conflict_waiting = true;
+            } else if self.sync_conflict_open() {
+                if changed { self.guard_replaced_prompt(crate::pointer::Owner::Overlay); }
+            } else {
+                self.sync_conflict_waiting |= changed;
                 self.offer_sync_conflict();
             }
             self.dirty = true;

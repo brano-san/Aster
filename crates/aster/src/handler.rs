@@ -1121,9 +1121,7 @@ impl<P: Platform> Handler<P> {
         self.config = config;
         if store_changed {
             if let Some((_, cancel)) = &self.sync_requested { cancel.store(true, std::sync::atomic::Ordering::Release); }
-            self.sync_view.entries.clear();
-            self.sync_view.conflict = None;
-            self.sync_view.git_conflicts.clear();
+            self.sync_view.retarget();
             if self.sync_requested.is_none() { self.sync_view.status = aster_core::sync::Status::Idle; }
             self.show_sync();
         }
@@ -2411,12 +2409,13 @@ impl<P: Platform> Handler<P> {
 
     fn request_config_sync(&mut self, operation: aster_core::sync::Operation) {
         use aster_core::sync::{Issue, Operation, Status};
+        if operation == Operation::Automatic && !self.sync_view.allows_automatic() { return; }
         if !self.config.sync.ready() || self.sync_requested.is_some() || self.config_startup != ConfigStartup::Ready
             || self.raw_save_pending || self.restarting || self.config.read_only() && operation != Operation::List { return; }
         let preferences = self.config.sync.clone();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.sync_requested = Some((preferences.clone(), cancelled.clone()));
-        self.sync_view.status = Status::Syncing;
+        self.sync_view.begin(&operation);
         let worker = self.sync.clone();
         let events = self.store_events.clone();
         if !self.secrets.sync_config(move |_| {
@@ -2426,7 +2425,7 @@ impl<P: Platform> Handler<P> {
             None
         }) {
             self.sync_requested = None;
-            self.sync_view.status = Status::Error(Issue::Unavailable);
+            self.sync_view.finish(Status::Error(Issue::Unavailable));
         }
         self.show_sync();
     }
@@ -2448,7 +2447,7 @@ impl<P: Platform> Handler<P> {
             crate::sync::Event::Finished(result) => {
                 let current = self.sync_requested.take().is_some_and(|(preferences, cancelled)| !cancelled.load(std::sync::atomic::Ordering::Acquire) && preferences.same_target(&self.config.sync));
                 if !current {
-                    self.sync_view.status = Status::Idle;
+                    self.sync_view.finish(Status::Idle);
                     self.show_sync();
                     self.request_config_sync(aster_core::sync::Operation::List);
                     return;
@@ -2456,7 +2455,7 @@ impl<P: Platform> Handler<P> {
                 match result {
                     Ok(report) => {
                         self.sync_view.entries = report.entries;
-                        self.sync_view.status = report.saved.map_or(Status::Idle, Status::Synced);
+                        self.sync_view.finish(report.saved.map_or(Status::Idle, Status::Synced));
                         if let Some(name) = report.conflict {
                             if let Some(state) = self.request_target().and_then(|id| self.windows.get_mut(&id)) {
                                 state.app.notify_sync_conflict(&name);
@@ -2472,7 +2471,7 @@ impl<P: Platform> Handler<P> {
                         if report.saved.is_some() { self.reload_config(true); }
                     }
                     Err(issue) => {
-                        self.sync_view.status = Status::Error(issue);
+                        self.sync_view.finish(Status::Error(issue));
                         self.reload_config(true);
                     }
                 }
