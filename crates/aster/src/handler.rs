@@ -90,6 +90,7 @@ enum StoreEvent {
     FileSearch(WindowId, aster_core::file_finder::Update),
     LocalSessionInfo(WindowId, PaneId, Result<aster_core::session_info::SystemInfo, String>),
     ClipboardFailed(WindowId),
+    HotkeyRefused(WindowId, String),
     TerminalClipboard(WindowId, PasteTarget, bool, std::io::Result<crate::paste_image::Content>),
     CrashClipboard(WindowId, Result<String, String>),
     ManagedSessions(WindowId, u64, Result<Vec<aster_core::session_manager::Detached>, String>),
@@ -149,7 +150,7 @@ impl StoreEvent {
             }
             Self::SerialPorts(..) | Self::ArchiveLine(..) | Self::PaneSearch(..) | Self::Known { .. } | Self::TypeSecret { .. } | Self::Fill { .. } => return,
             Self::TerminalClipboard(..) | Self::VaultAccess(..) | Self::ProjectCommands(..) | Self::SessionSearch(..) | Self::OutputPathError(_) | Self::Exported(..)
-            | Self::SyncToken(..) | Self::FileSearch(..) | Self::ClipboardFailed(_) | Self::CrashClipboard(..) | Self::ManagedSessions(..) | Self::DebugViewer(..)
+            | Self::SyncToken(..) | Self::FileSearch(..) | Self::ClipboardFailed(_) | Self::HotkeyRefused(..) | Self::CrashClipboard(..) | Self::ManagedSessions(..) | Self::DebugViewer(..)
             | Self::TerminalImport(..) | Self::SchemeFiles(..) | Self::BackgroundImage { .. } | Self::FontFaces(..) | Self::SecretFailed(..) | Self::VaultReply(..)
             | Self::ConfigOpened(..) | Self::InstallationError(..) | Self::RawConfigSaved(..) | Self::DefaultConfig(..) | Self::SshPassword(..) | Self::SshKeys(..)
             | Self::SshKeyImported(..) => return,
@@ -2152,8 +2153,11 @@ impl<P: Platform> Handler<P> {
             if !name.trim().is_empty() && chord.is_none() {
                 tracing::warn!("global hotkey {name:?} is not a valid key");
             }
+            let (events, id) = (self.store_events.clone(), window.id());
             window.set_global_hotkey(chord.map(|c| (c.key, c.mods)), Box::new(move |bound| {
-                if !bound { tracing::warn!("global hotkey {name} is unavailable"); }
+                if bound { return; }
+                tracing::warn!("global hotkey {name} is unavailable");
+                events.post(StoreEvent::HotkeyRefused(id, name));
             }));
         }
         if dock { window.dock(spec); }
@@ -2696,6 +2700,9 @@ impl<P: Platform> Handler<P> {
                 }
                 StoreEvent::LocalSessionInfo(id, pane, result) => {
                     if let Some(s) = self.windows.get_mut(&id) { s.app.local_session_info(pane, result); }
+                }
+                StoreEvent::HotkeyRefused(id, key) => {
+                    if let Some(state) = self.windows.get_mut(&id) { state.app.global_hotkey_refused(&key); }
                 }
                 StoreEvent::ClipboardFailed(id) => {
                     if let Some(state) = self.windows.get_mut(&id) {

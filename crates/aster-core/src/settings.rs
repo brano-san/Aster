@@ -1951,6 +1951,17 @@ impl App {
         self.dirty = true;
     }
 
+    pub fn global_hotkey_refused(&mut self, key: &str) {
+        if key != self.config.appearance.global_hotkey { return; }
+        let message = tf("The system refused the global hotkey {key}. Another program may use it.", &[("key", key)]);
+        if let Some(page) = self.settings.as_mut() {
+            page.notice = Some(message);
+        } else {
+            self.toast(message, std::time::Duration::from_secs(6));
+        }
+        self.dirty = true;
+    }
+
     pub fn settings_file_error(&mut self, error: &str) {
         self.settings_notice(tf("Could not open the defaults: {error}", &[("error", error)]));
     }

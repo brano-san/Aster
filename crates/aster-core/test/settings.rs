@@ -2943,3 +2943,18 @@ fn layout_profile_rows_follow_the_interface_language() {
     assert_ne!(expected, "Layout");
     assert_eq!(translated, expected);
 }
+
+#[test]
+fn a_refused_global_hotkey_is_named_unless_another_one_replaced_it() {
+    let mut a = crate::support::ready(Config::default());
+    a.config.appearance.global_hotkey = "Ctrl-F9".into();
+    a.global_hotkey_refused("Ctrl-F8");
+    assert!(a.tab_toast.is_none());
+    a.global_hotkey_refused("Ctrl-F9");
+    assert!(a.tab_toast.is_some());
+    a.tab_toast = None;
+    a.run(Action::Settings);
+    a.global_hotkey_refused("Ctrl-F9");
+    assert!(a.settings.as_ref().unwrap().notice.as_ref().unwrap().contains("Ctrl-F9"));
+    assert!(a.tab_toast.is_none());
+}

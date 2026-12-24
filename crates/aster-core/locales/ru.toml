@@ -1829,3 +1829,4 @@
 "Folder with the config file" = "Папка с файлом настроек"
 "Motion in menus, dialogs, tabs and panes" = "Движение меню, диалогов, вкладок и панелей"
 "Close the open dialog and paste again" = "Закройте открытое окно и вставьте ещё раз"
+"The system refused the global hotkey {key}. Another program may use it." = "Система не приняла глобальное сочетание {key}. Возможно, его использует другая программа."
