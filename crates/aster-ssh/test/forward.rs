@@ -165,3 +165,12 @@ fn repeated_accept_errors_wait_between_attempts_and_stop_at_once() { run(async {
     assert!(stopped.elapsed() < Duration::from_millis(300));
     assert!((2..=8).contains(&attempts.get()), "{}", attempts.get());
 }); }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn network_errors_of_a_pending_connection_are_temporary() {
+    for code in [64, 71, 92, 95, 100, 101, 112, 113] {
+        assert!(is_temporary(&std::io::Error::from_raw_os_error(code)), "{code}");
+    }
+    for code in [9, 22, 88] { assert!(!is_temporary(&std::io::Error::from_raw_os_error(code)), "{code}"); }
+}

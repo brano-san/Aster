@@ -15,7 +15,7 @@ const LONGEST_ACCEPT_DELAY: Duration = Duration::from_secs(1);
 #[cfg(windows)]
 const EXHAUSTED_OR_PROTOCOL: &[i32] = &[10024, 10055];
 #[cfg(target_os = "linux")]
-const EXHAUSTED_OR_PROTOCOL: &[i32] = &[23, 24, 71, 105];
+const EXHAUSTED_OR_PROTOCOL: &[i32] = &[23, 24, 64, 71, 92, 95, 105, 112];
 #[cfg(not(any(windows, target_os = "linux")))]
 const EXHAUSTED_OR_PROTOCOL: &[i32] = &[23, 24, 55, 100];
 
