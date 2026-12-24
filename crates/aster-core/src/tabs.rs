@@ -1,4 +1,4 @@
-use crate::app::{App, Drag, Tab};
+use crate::app::{App, Drag, Tab, SETTINGS_PANE};
 use crate::config::{Appearance, TabBarPosition, TabWidth};
 use crate::input::{Key, Mods};
 use crate::panes::{Node, Side};
@@ -593,6 +593,45 @@ impl App {
         let reps: Vec<_> = self.tabs.iter().enumerate().filter(|(i, tab)| !tab.pinned && !keep(*i, active)).map(|(_, t)| t.focus).collect();
         if !reps.is_empty() {
             self.request_close(crate::close::CloseTarget::Tabs(reps));
+        }
+    }
+
+    pub fn tab_title(&self, index: usize) -> String {
+        let Some(tab) = self.tabs.get(index) else { return String::new() };
+        self.title_for_tab(tab)
+    }
+
+    pub(crate) fn title_for_tab(&self, tab: &Tab) -> String {
+        let mut title = String::new();
+        self.write_tab_title(tab, &mut title);
+        title
+    }
+
+    pub(crate) fn public_tab_title(&self, tab: &Tab) -> String {
+        if self.panes.get(&tab.focus).is_none_or(|p| !p.profile.private) {
+            return self.title_for_tab(tab);
+        }
+        let Some(pane) = tab.root.panes().into_iter().filter_map(|id| self.panes.get(&id)).find(|p| !p.profile.private) else { return String::new() };
+        pane.title.clone().unwrap_or_else(|| pane.profile.name.clone())
+    }
+
+    pub(crate) fn write_tab_title(&self, tab: &Tab, out: &mut String) {
+        if tab.focus == SETTINGS_PANE {
+            out.push_str(crate::i18n::t("Settings"));
+            return;
+        }
+        if let Some(t) = &tab.title {
+            out.push_str(t);
+            return;
+        }
+        let Some(pane) = self.panes.get(&tab.focus) else { return };
+        let base = pane.title.as_deref().unwrap_or(&pane.profile.name);
+        if pane.profile.private && !pane.profile.viewer {
+            crate::i18n::append(out, crate::i18n::t("Private: {title}"), &[("title", base)]);
+        } else if pane.profile.elevated {
+            crate::i18n::append(out, crate::i18n::t("Administrator: {title}"), &[("title", base)]);
+        } else {
+            out.push_str(base);
         }
     }
 }
