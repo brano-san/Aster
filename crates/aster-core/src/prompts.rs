@@ -10,6 +10,7 @@ struct Guard {
     until: Instant,
     replaced: bool,
     covered: bool,
+    dropped: bool,
 }
 
 #[derive(Default)]
@@ -51,7 +52,7 @@ impl App {
     }
 
     fn start_guard(&mut self, owner: Owner, replaced: bool) {
-        self.prompt_gate.guard = Some(Guard { owner, until: self.clock() + QUIET, replaced, covered: self.top_layer() != owner });
+        self.prompt_gate.guard = Some(Guard { owner, until: self.clock() + QUIET, replaced, covered: self.top_layer() != owner, dropped: false });
     }
 
     fn prompt_open(&self, owner: Owner) -> bool {
@@ -63,6 +64,10 @@ impl App {
             Owner::Authentication => self.ssh_auth_active(),
             _ => false,
         }
+    }
+
+    pub(crate) fn prompt_dropped_text(&self, owner: Owner) -> bool {
+        self.prompt_gate.guard.as_ref().is_some_and(|guard| guard.owner == owner && guard.dropped)
     }
 
     pub(crate) fn release_prompt(&mut self) {
@@ -88,14 +93,22 @@ impl App {
             return false;
         }
         guard.until = now + QUIET;
+        guard.dropped |= matches!(key, Key::Char(_) | Key::Space);
+        self.dirty |= guard.dropped;
         self.swallow_char = matches!(key, Key::Char(_) | Key::Space | Key::Other);
         true
     }
 
     pub(crate) fn prompt_ignores_text(&mut self, owner: Owner) -> bool {
         let now = self.clock();
-        let Some(guard) = self.prompt_gate.guard.as_mut().filter(|guard| guard.owner == owner && now < guard.until) else { return false };
+        let Some(guard) = self.prompt_gate.guard.as_mut().filter(|guard| guard.owner == owner) else { return false };
+        if now >= guard.until {
+            self.prompt_gate.guard = None;
+            return false;
+        }
         guard.until = now + QUIET;
+        guard.dropped = true;
+        self.dirty = true;
         true
     }
 

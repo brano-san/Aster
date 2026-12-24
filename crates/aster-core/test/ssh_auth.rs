@@ -76,3 +76,19 @@ fn a_challenge_in_another_pane_does_not_pause_the_focused_one() {
     crate::support::typed(&mut a, "ls");
     assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Write { pane, .. } if *pane == shell)).count(), 2);
 }
+
+#[test]
+fn a_challenge_tells_that_early_text_was_ignored() {
+    use crate::pointer::Owner;
+    let mut a = crate::support::ready(crate::config::Config::default());
+    let pane = a.focused_pane().unwrap();
+    a.ssh_event(pane, aster_proto::ssh::SshEvent::Challenge(InteractiveChallenge { id: 1, name: String::new(), instructions: String::new(),
+        prompts: vec![InteractivePrompt { label: "Password".into(), echo: false }], remember: None }));
+    assert!(!a.prompt_dropped_text(Owner::Authentication));
+    crate::support::typed(&mut a, "ls");
+    assert!(a.prompt_dropped_text(Owner::Authentication));
+    a.last_frame = Some(a.clock() + std::time::Duration::from_millis(501));
+    crate::support::typed(&mut a, "key");
+    assert!(!a.prompt_dropped_text(Owner::Authentication));
+    assert_eq!(a.ssh_auth[&pane].display(0).chars().count(), 3);
+}

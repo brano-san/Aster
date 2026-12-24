@@ -548,7 +548,7 @@ impl App {
     }
 
     pub(crate) fn vault_prompt_text(&mut self, text: &str) {
-        if let Some(dialog) = self.vault_prompt.as_mut().filter(|dialog| !dialog.waiting) {
+        if let Some(dialog) = self.vault_prompt.as_mut() {
             dialog.fields[0].extend(text.chars().filter(|ch| !ch.is_control()));
             dialog.issue = None;
             self.dirty = true;
@@ -601,7 +601,7 @@ impl App {
                 match key {
                     Key::Escape => self.cancel_config_password(),
                     Key::Enter => self.submit_config_password(),
-                    Key::Backspace if !dialog.waiting => {
+                    Key::Backspace => {
                         if mods.ctrl { dialog.fields[0].clear(); } else { dialog.fields[0].pop(); }
                         dialog.issue = None;
                     }

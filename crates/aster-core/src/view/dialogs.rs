@@ -325,11 +325,12 @@ impl App {
                 g.dl.round_rect(Rect::new(inner.right() + 4.0 * s, top, 3.0 * s, thumb_h), theme.overlay_border, 1.5 * s);
             }
         }
-        let status = if dialog.waiting { Some(t("Please wait…")) } else { dialog.issue.map(|issue| issue.message()).or_else(|| dialog.kind.note()) };
+        let dropped = self.vault_prompt.is_some() && self.prompt_dropped_text(Owner::Vault);
+        let status = if dialog.waiting { Some(t("Please wait…")) } else if dropped { Some(t("Keys typed too early were ignored. Type again.")) } else { dialog.issue.map(|issue| issue.message()).or_else(|| dialog.kind.note()) };
         if let Some(status) = status {
             let r = layout.status;
             let y = baseline(g, r, small);
-            let ink = if dialog.issue.is_some() { Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 }) } else { theme.text_dim };
+            let ink = if dropped || dialog.issue.is_some() { Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 }) } else { theme.text_dim };
             g.text(r.x, y, status, small, ink, r.w);
         }
         let end = if dialog.primary().is_none() || dialog.value.is_some() || dialog.waiting && !matches!(dialog.kind, crate::vault_settings::DialogKind::Startup) { t("Close") } else { t("Cancel") };

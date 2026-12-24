@@ -228,7 +228,8 @@ impl App {
         g.dl.round_rect(geo.frame, theme.overlay, radius);
         g.dl.outline(geo.frame, theme.overlay_border, radius, line);
         let y = baseline(g, geo.title, heading);
-        g.text(geo.title.x, y, t("SSH authentication"), heading, theme.text, geo.title.w);
+        let title = if focused && self.prompt_dropped_text(Owner::Authentication) { t("Keys typed too early were ignored. Type again.") } else { t("SSH authentication") };
+        g.text(geo.title.x, y, title, heading, theme.text, geo.title.w);
         for &(index, row) in &geo.entries {
             let y = baseline(g, row, ui);
             if panel.pending {

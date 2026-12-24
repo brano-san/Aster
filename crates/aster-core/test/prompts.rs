@@ -338,3 +338,53 @@ fn scheme_imports_wait_for_an_open_question_and_none_is_lost() {
     press(&mut a, Key::Escape, Mods::NONE);
     assert!(a.overlay.is_none());
 }
+
+#[test]
+fn a_repeated_vault_prompt_tells_that_early_text_was_ignored() {
+    use crate::pointer::Owner;
+    let mut a = app();
+    a.config.appearance.animations = crate::config::Animations::Off;
+    let mut g = aster_gfx::text::Gfx::new(crate::support::Mono, 1024);
+    a.prompt_vault_access(None);
+    assert!(!a.prompt_dropped_text(Owner::Vault));
+    settle(&mut a);
+    crate::support::typed(&mut a, "wrong");
+    press(&mut a, Key::Enter, Mods::NONE);
+    a.prompt_vault_access(Some(aster_vault_issue()));
+    a.frame(&mut g, false);
+    let before = red_glyphs(&g);
+    a.dirty = false;
+    crate::support::typed(&mut a, "re");
+    assert!(a.dirty && a.prompt_dropped_text(Owner::Vault));
+    a.frame(&mut g, false);
+    assert_ne!(red_glyphs(&g), before);
+    a.last_frame = Some(a.clock() + Duration::from_millis(501));
+    crate::support::typed(&mut a, "retry");
+    assert!(!a.prompt_dropped_text(Owner::Vault));
+    assert_eq!(a.vault_prompt.as_ref().unwrap().display(0).chars().count(), 5);
+}
+
+fn aster_vault_issue() -> crate::settings::VaultIssue {
+    crate::settings::VaultIssue::WrongPassphrase
+}
+
+fn red_glyphs(g: &aster_gfx::text::Gfx<crate::support::Mono>) -> usize {
+    let red = aster_gfx::render::Color::rgb(0xFF9490).0;
+    g.dl.instances.iter().filter(|i| i.kind == aster_gfx::render::kind::GLYPH && i.color == red).count()
+}
+
+#[test]
+fn a_retry_typed_while_the_passphrase_is_checked_is_kept() {
+    let mut a = app();
+    a.prompt_config_unlock();
+    crate::support::typed(&mut a, "wrong");
+    press(&mut a, Key::Enter, Mods::NONE);
+    let request = a.vault_input_id;
+    crate::support::typed(&mut a, "retrx");
+    press(&mut a, Key::Backspace, Mods::NONE);
+    crate::support::typed(&mut a, "y");
+    a.config_unlock_error(request, aster_vault_issue());
+    a.take_effects();
+    press(&mut a, Key::Enter, Mods::NONE);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::UnlockConfig { passphrase, .. } if passphrase == "retry")));
+}
