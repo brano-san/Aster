@@ -388,3 +388,22 @@ fn a_retry_typed_while_the_passphrase_is_checked_is_kept() {
     press(&mut a, Key::Enter, Mods::NONE);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::UnlockConfig { passphrase, .. } if passphrase == "retry")));
 }
+
+#[test]
+fn a_secret_list_that_opens_after_unlocking_ignores_a_key_on_its_way() {
+    let mut a = app();
+    let pane = a.focused_pane().unwrap();
+    let view = |unlocked| crate::settings::VaultView { configured: true, unlocked, ..Default::default() };
+    a.vault_state(view(false));
+    a.start_type_secret();
+    crate::support::typed(&mut a, "pass");
+    press(&mut a, Key::Enter, Mods::NONE);
+    a.vault_state(view(true));
+    a.vault_reply(a.vault_input_id, Ok(crate::vault_settings::VaultReply::Applied));
+    assert_eq!(a.overlay.as_ref().unwrap().kind, OverlayKind::TypeSecret(pane));
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(a.overlay.is_some());
+    settle(&mut a);
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(a.overlay.is_none());
+}

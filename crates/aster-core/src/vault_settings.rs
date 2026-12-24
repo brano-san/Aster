@@ -284,7 +284,10 @@ impl App {
                 match result {
                     Ok(VaultReply::Applied) => {
                         self.dismiss_config_unlock();
-                        if self.focused_pane() == Some(pane) && self.vault.unlocked { self.open_overlay(crate::overlay::OverlayKind::TypeSecret(pane)); }
+                        if self.focused_pane() == Some(pane) && self.vault.unlocked {
+                            self.open_overlay(crate::overlay::OverlayKind::TypeSecret(pane));
+                            self.guard_prompt(crate::pointer::Owner::Overlay);
+                        }
                     }
                     Err(issue) => { dialog.issue = Some(issue); dialog.waiting = false; self.dirty = true; }
                     Ok(VaultReply::Value(_)) => {}

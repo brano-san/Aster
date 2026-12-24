@@ -1612,6 +1612,7 @@ fn type_secret_unlocks_lists_names_and_pins_delivery_to_the_selected_pane() {
     a.vault_state(unlocked_vault());
     a.vault_reply(request, Ok(crate::vault_settings::VaultReply::Applied));
     assert_eq!(a.overlay.as_ref().unwrap().items[0].label, "sudo:host");
+    crate::support::settle(&mut a);
     a.on_event(Event::Key { key: Key::Enter, mods: Mods { shift: true, ..Mods::NONE }, pressed: true });
     let request = a.take_effects().into_iter().find_map(|e| match e {
         Effect::TypeSecret { pane: p, enter: true, entry, request } if p == pane && entry.key == "sudo:host" => Some(request),

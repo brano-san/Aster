@@ -170,8 +170,10 @@ impl App {
             }
         };
         let mut overlay = Overlay::new(kind, picks).opened(opened);
+        let asks = preview.is_some();
         overlay.terminal_import = preview;
         self.overlay = Some(overlay);
+        if asks { self.guard_replaced_prompt(crate::pointer::Owner::Overlay); }
         self.dirty = true;
     }
 

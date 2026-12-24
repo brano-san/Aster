@@ -135,3 +135,19 @@ fn batch_import_matches_sequential_hotkeys() {
         }
     }
 }
+
+#[test]
+fn a_key_meant_for_the_file_list_does_not_apply_the_preview_that_replaces_it() {
+    let mut a = crate::support::ready(Config::default());
+    a.run(Action::ImportTerminalSettings);
+    let Some(OverlayKind::TerminalImport(id)) = a.overlay.as_ref().map(|o| o.kind) else { panic!() };
+    let mut preview = Preview::default();
+    preview.add(Change::Opacity(0.7), "");
+    a.terminal_import_ready(id, Ok(Reply::Preview(preview)));
+    a.take_effects();
+    crate::support::press(&mut a, crate::input::Key::Enter, crate::input::Mods::NONE);
+    assert!(a.overlay.is_some());
+    crate::support::settle(&mut a);
+    crate::support::press(&mut a, crate::input::Key::Enter, crate::input::Mods::NONE);
+    assert!(a.overlay.is_none());
+}
