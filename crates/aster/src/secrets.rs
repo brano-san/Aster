@@ -49,11 +49,11 @@ impl<P: aster_platform::Platform> SecretStore for System<P> {
 }
 
 pub enum VaultCommand {
-    Create(String),
-    Unlock(String),
+    Create(Sensitive),
+    Unlock(Sensitive),
     Lock,
-    Change { old: String, new: String },
-    Erase(Option<String>),
+    Change { old: Sensitive, new: Sensitive },
+    Erase(Option<Sensitive>),
 }
 
 pub struct VaultUpdate {
@@ -72,7 +72,7 @@ pub enum SecretUse {
     ReadEntry(VaultEntry),
     ReadNamed(String),
     Read(String),
-    Write(String, Option<String>),
+    Write(String, Option<Sensitive>),
     ReadPrivateKey(String),
     ImportSshIdentity(PathBuf),
 }
@@ -108,7 +108,7 @@ impl WindowSecrets {
         self.attempt(action, None, Box::new(done));
     }
 
-    fn attempt(&self, action: SecretUse, passphrase: Option<String>, done: Reply<UseResult>) {
+    fn attempt(&self, action: SecretUse, passphrase: Option<Sensitive>, done: Reply<UseResult>) {
         if self.cancel.try_recv().is_err_and(|e| e.is_disconnected()) {
             done(Err(VaultIssue::Locked));
             return;
@@ -118,8 +118,8 @@ impl WindowSecrets {
             Err(issue @ (VaultIssue::Locked | VaultIssue::WrongPassphrase)) => {
                 let ask = next.ask.clone();
                 ask((issue == VaultIssue::WrongPassphrase).then_some(issue), Box::new(move |password| {
-                    if password.is_some() {
-                        next.attempt(action, password, done);
+                    if let Some(password) = password {
+                        next.attempt(action, Some(Sensitive::new(password)), done);
                     } else {
                         done(Err(VaultIssue::Locked));
                     }
@@ -145,7 +145,7 @@ impl SecretStore for WindowSecrets {
     }
 
     fn set(&self, key: &str, value: &str) -> bool {
-        self.wait(SecretUse::Write(key.to_owned(), Some(value.to_owned()))).is_ok()
+        self.wait(SecretUse::Write(key.to_owned(), Some(Sensitive::new(value.to_owned())))).is_ok()
     }
 
     fn delete(&self, key: &str) {
@@ -285,13 +285,14 @@ impl Secrets {
         let request = Request::Manage(action, passphrase.map(Sensitive::new), Box::new(done));
         if let Request::Manage(VaultAction::Import { path, .. }, ..) = &request {
             self.import(PathBuf::from(path), cancel, request);
-        } else if let Some(Request::Manage(_, _, done)) = self.send(request) {
+        } else if let Some(Request::Manage(action, _, done)) = self.send(request) {
+            if let VaultAction::Replace { value, .. } = action { drop(Sensitive::new(value)); }
             done(Err(VaultIssue::Unavailable));
         }
     }
 
-    fn use_secret(&self, action: SecretUse, passphrase: Option<String>, cancel: Receiver<()>, done: impl FnOnce(UseResult) + Send + 'static) {
-        let request = Request::Use(action, passphrase.map(Sensitive::new), crate::system_reads::deadline(), Box::new(done));
+    fn use_secret(&self, action: SecretUse, passphrase: Option<Sensitive>, cancel: Receiver<()>, done: impl FnOnce(UseResult) + Send + 'static) {
+        let request = Request::Use(action, passphrase, crate::system_reads::deadline(), Box::new(done));
         if let Request::Use(SecretUse::ImportSshIdentity(path), ..) = &request {
             self.import(path.clone(), cancel, request);
         } else if let Some(Request::Use(_, _, _, done)) = self.send(request) {
@@ -334,7 +335,7 @@ impl Secrets {
 
 type Persist = Box<dyn Fn(&str, &str, Option<&str>) -> bool + Send>;
 
-type Sensitive = aster_vault::Zeroizing<String>;
+pub type Sensitive = aster_vault::Zeroizing<String>;
 
 struct Store {
     os: Arc<dyn SystemStore>,
@@ -575,9 +576,9 @@ impl Store {
             }
             SecretUse::Write(key, value) => {
                 let kind = kind_for_key(&key);
-                let edited = vault.get(kind, &key) != value.as_deref();
+                let edited = vault.get(kind, &key) != value.as_deref().map(String::as_str);
                 match value {
-                    Some(value) => vault.set(kind, &key, &Sensitive::new(value)),
+                    Some(value) => vault.set(kind, &key, &value),
                     None => { vault.remove(kind, &key); }
                 }
                 (None, edited)
@@ -597,8 +598,7 @@ impl Store {
         Ok(result)
     }
 
-    fn write(&mut self, key: String, value: Option<String>) -> bool {
-        let value = value.map(Sensitive::new);
+    fn write(&mut self, key: String, value: Option<Sensitive>) -> bool {
         if self.sealed.is_empty() {
             return match value {
                 Some(value) => self.os.set(&key, &value),
@@ -707,7 +707,6 @@ impl Store {
     fn command(&mut self, command: VaultCommand) -> Result<(), VaultIssue> {
         let changed = match command {
             VaultCommand::Create(passphrase) => {
-                let passphrase = Sensitive::new(passphrase);
                 if !self.sealed.is_empty() {
                     return Err(VaultIssue::AlreadyConfigured);
                 }
@@ -720,7 +719,6 @@ impl Store {
                 true
             }
             VaultCommand::Unlock(passphrase) => {
-                let passphrase = Sensitive::new(passphrase);
                 if self.sealed.is_empty() {
                     return Err(VaultIssue::NotConfigured);
                 }
@@ -735,7 +733,6 @@ impl Store {
                 false
             }
             VaultCommand::Change { old, new } => {
-                let (old, new) = (Sensitive::new(old), Sensitive::new(new));
                 if self.unlocked.as_ref().is_some_and(|(_, passphrase, _)| old != *passphrase) {
                     return Err(VaultIssue::WrongPassphrase);
                 }
@@ -756,7 +753,7 @@ impl Store {
                 true
             }
             VaultCommand::Erase(passphrase) => {
-                self.authenticated(passphrase.map(Sensitive::new).as_deref().map(String::as_str), &mut None)?;
+                self.authenticated(passphrase.as_deref().map(String::as_str), &mut None)?;
                 self.save(Ok::<_, ()>(String::new()), None)?;
                 self.unlocked = None;
                 self.preview = None;

@@ -1880,7 +1880,7 @@ impl<P: Platform> Handler<P> {
                 }
             }
             Effect::SaveSecret { key, value } => {
-                self.window_secrets(id).use_secret(SecretUse::Write(key, Some(value)), self.store_events.save_reply(id));
+                self.window_secrets(id).use_secret(SecretUse::Write(key, Some(value.into())), self.store_events.save_reply(id));
             }
             Effect::SshPassword { request, destination, options, value } => self.update_ssh_password(id, request, destination, options, value),
             Effect::BrowseSshKeys { request, directory, import } => self.browse_ssh_keys(id, request, directory, import),
@@ -1967,11 +1967,11 @@ impl<P: Platform> Handler<P> {
             Effect::CancelConfigUnlock => {}
             Effect::VaultAccessInput(password) => self.answer_vault_access(id, password),
             Effect::ProtectConfig { request, enabled, passphrase } => self.protect_config(id, request, enabled, passphrase),
-            Effect::VaultCreate { passphrase } => self.vault_command(id, VaultCommand::Create(passphrase)),
-            Effect::VaultUnlock { passphrase } => self.vault_command(id, VaultCommand::Unlock(passphrase)),
+            Effect::VaultCreate { passphrase } => self.vault_command(id, VaultCommand::Create(passphrase.into())),
+            Effect::VaultUnlock { passphrase } => self.vault_command(id, VaultCommand::Unlock(passphrase.into())),
             Effect::VaultLock => self.vault_command(id, VaultCommand::Lock),
-            Effect::VaultChange { old, new } => self.vault_command(id, VaultCommand::Change { old, new }),
-            Effect::VaultErase { passphrase } => self.vault_command(id, VaultCommand::Erase(passphrase)),
+            Effect::VaultChange { old, new } => self.vault_command(id, VaultCommand::Change { old: old.into(), new: new.into() }),
+            Effect::VaultErase { passphrase } => self.vault_command(id, VaultCommand::Erase(passphrase.map(Into::into))),
             Effect::VaultManage { action, passphrase, request } => {
                 let events = self.store_events.clone();
                 let Some(state) = self.windows.get(&id) else { return };
@@ -2081,6 +2081,7 @@ impl<P: Platform> Handler<P> {
         use aster_core::ssh::PasswordUpdate;
         let events = self.store_events.clone();
         let secrets = self.window_secrets(id);
+        let value = value.map(crate::secrets::Sensitive::new);
         let success = if value.is_some() { PasswordUpdate::Saved } else { PasswordUpdate::Forgotten };
         self.secrets.resolve_key(move || {
             let home = P::home_dir().unwrap_or_default();

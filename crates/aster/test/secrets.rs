@@ -110,7 +110,7 @@ fn an_unconfigured_store_delegates_every_operation_to_the_os() {
 #[test]
 fn imported_private_keys_exist_only_in_the_unlocked_vault() {
     let h = Harness::start(String::new());
-    h.command(VaultCommand::Create("master".into()));
+    h.command(VaultCommand::Create("master".to_owned().into()));
     let route = WindowSecrets::new(h.secrets.clone(), |_, _| panic!("unlocked vault requested a master passphrase"));
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../aster-ssh/test/keys/client");
     let id = route.wait(SecretUse::ImportSshIdentity(path)).unwrap().unwrap();
@@ -133,7 +133,7 @@ fn cancelled_locked_writes_are_never_saved_on_unlock() {
     let route = WindowSecrets::new(h.secrets.clone(), |_, reply| reply(None));
     assert!(!route.set("ssh:host", "cancelled"));
     assert_eq!(*h.sealed.lock().unwrap(), sealed);
-    let unlocked = h.command(VaultCommand::Unlock("master".into()));
+    let unlocked = h.command(VaultCommand::Unlock("master".to_owned().into()));
     assert!(unlocked.view.entries.is_empty());
     assert!(unlocked.sealed.is_none());
 }
@@ -141,7 +141,7 @@ fn cancelled_locked_writes_are_never_saved_on_unlock() {
 #[test]
 fn unlocked_writes_reseal_and_failed_writes_leave_the_previous_value() {
     let h = Harness::start(String::new());
-    assert!(h.command(VaultCommand::Create("master".into())).view.unlocked);
+    assert!(h.command(VaultCommand::Create("master".to_owned().into())).view.unlocked);
     assert!(h.route().set("ssh:host", "first"));
     let saved = h.update().sealed.unwrap();
     assert_eq!(Vault::open(&saved, "master").unwrap().get(SecretKind::SshPassword, "ssh:host"), Some("first"));
@@ -161,13 +161,13 @@ fn passphrase_change_entry_removal_and_erase_follow_the_vault_state() {
     let h = Harness::start(initial.seal("old"));
     h.os.memory.set("host", "system");
     assert_eq!(h.command(VaultCommand::Erase(None)).view.error, Some(VaultIssue::Locked));
-    assert!(h.command(VaultCommand::Unlock("old".into())).view.unlocked);
-    assert_eq!(h.command(VaultCommand::Change { old: "bad".into(), new: "new".into() }).view.error, Some(VaultIssue::WrongPassphrase));
-    let changed = h.command(VaultCommand::Change { old: "old".into(), new: "new".into() }).sealed.unwrap();
+    assert!(h.command(VaultCommand::Unlock("old".to_owned().into())).view.unlocked);
+    assert_eq!(h.command(VaultCommand::Change { old: "bad".to_owned().into(), new: "new".to_owned().into() }).view.error, Some(VaultIssue::WrongPassphrase));
+    let changed = h.command(VaultCommand::Change { old: "old".to_owned().into(), new: "new".to_owned().into() }).sealed.unwrap();
     assert!(Vault::open(&changed, "old").is_err());
     assert_eq!(Vault::open(&changed, "new").unwrap(), initial);
     assert!(h.command(VaultCommand::Lock).view.entries.is_empty());
-    assert!(h.command(VaultCommand::Unlock("new".into())).view.unlocked);
+    assert!(h.command(VaultCommand::Unlock("new".to_owned().into())).view.unlocked);
     let entry = VaultEntry { kind: SecretKind::KeyFile, key: "host".into(), label: "host".into() };
     h.secrets.manage(VaultAction::Delete(entry), None, crossbeam_channel::never(), |_| {});
     let removed = h.update();
@@ -183,7 +183,7 @@ fn passphrase_change_entry_removal_and_erase_follow_the_vault_state() {
 #[test]
 fn replacing_the_configured_vault_discards_previous_authorization() {
     let h = Harness::start(Vault::default().seal("first"));
-    assert!(h.command(VaultCommand::Unlock("first".into())).view.unlocked);
+    assert!(h.command(VaultCommand::Unlock("first".to_owned().into())).view.unlocked);
     assert!(h.route().set("ssh:host", "first only"));
     h.update();
     let replacement = Vault::default().seal("second");
@@ -192,7 +192,7 @@ fn replacing_the_configured_vault_discards_previous_authorization() {
     let replaced = h.update();
     assert!(!replaced.view.unlocked);
     assert_eq!(replaced.sealed.as_deref(), Some(expected.as_str()));
-    let reopened = h.command(VaultCommand::Unlock("second".into()));
+    let reopened = h.command(VaultCommand::Unlock("second".to_owned().into()));
     assert!(reopened.view.unlocked);
     assert!(reopened.view.entries.is_empty());
     assert!(reopened.sealed.is_none());
@@ -267,7 +267,7 @@ fn management_renames_replaces_exports_and_deletes_a_key_file() {
     let mut initial = Vault::default();
     initial.set(SecretKind::KeyFile, "key-file:SHA256:id", "old\nprivate key\n");
     let h = Harness::start(initial.seal("master"));
-    let entry = h.command(VaultCommand::Unlock("master".into())).view.entries.remove(0);
+    let entry = h.command(VaultCommand::Unlock("master".to_owned().into())).view.entries.remove(0);
     let manage = |action| {
         let (tx, rx) = bounded(1);
         h.secrets.manage(action, None, crossbeam_channel::never(), move |result| { tx.send(result).unwrap(); });
@@ -302,7 +302,7 @@ fn zero_minutes_requires_authentication_for_every_secret_access() {
     let mut vault = Vault::default();
     vault.set(SecretKind::Other, "sudo:local", "saved");
     let h = Harness::with_minutes(vault.seal("master"), 0);
-    let entry = h.command(VaultCommand::Unlock("master".into())).view.entries.remove(0);
+    let entry = h.command(VaultCommand::Unlock("master".to_owned().into())).view.entries.remove(0);
     assert_eq!(read_without_prompt(&h.secrets, "sudo:local"), None);
     let show = |passphrase: Option<&str>| {
         let (tx, rx) = bounded(1);
@@ -321,7 +321,7 @@ fn one_time_authentication_persists_each_write_before_deleting() {
     let mut vault = Vault::default();
     vault.set(SecretKind::Other, "sudo:local", "saved");
     let h = Harness::with_minutes(vault.seal("master"), 0);
-    let entry = h.command(VaultCommand::Unlock("master".into())).view.entries.remove(0);
+    let entry = h.command(VaultCommand::Unlock("master".to_owned().into())).view.entries.remove(0);
     let route = WindowSecrets::new(h.secrets.clone(), |_, reply| reply(Some("master".into())));
     assert!(route.set("sudo:local", "saved now"));
     let saved = h.update().sealed.unwrap();
@@ -331,7 +331,7 @@ fn one_time_authentication_persists_each_write_before_deleting() {
     assert!(matches!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), Ok(VaultReply::Applied)));
     let deleted = h.update().sealed.unwrap();
     assert!(Vault::open(&deleted, "master").unwrap().secrets.is_empty());
-    assert!(h.command(VaultCommand::Unlock("master".into())).view.entries.is_empty());
+    assert!(h.command(VaultCommand::Unlock("master".to_owned().into())).view.entries.is_empty());
 }
 
 #[test]
@@ -363,7 +363,7 @@ fn interactive_secret_use_retries_and_requires_fresh_authorization() {
 fn key_file_import_resolves_the_actual_public_key_fingerprint() {
     let initial = Vault::default().seal("master");
     let h = Harness::start(initial);
-    h.command(VaultCommand::Unlock("master".into()));
+    h.command(VaultCommand::Unlock("master".to_owned().into()));
     let value = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACAZf2sj4WyFMsaryDj6zV6nib4MdrKSAzQDm/qLPTaNYQAAAJhBQkNEQUJD\nRAAAAAtzc2gtZWQyNTUxOQAAACAZf2sj4WyFMsaryDj6zV6nib4MdrKSAzQDm/qLPTaNYQ\nAAAEAqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKhl/ayPhbIUyxqvIOPrNXqeJ\nvgx2spIDNAOb+os9No1hAAAAD2FzdGVyLTEwMDQtdGVzdAECAwQFBg==\n-----END OPENSSH PRIVATE KEY-----\n";
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let path = std::env::temp_dir().join(format!("aster-vault-import-{}-{stamp}", std::process::id()));
@@ -674,7 +674,7 @@ fn replacing_system_value_or_store_cancels_only_obsolete_reads() {
             assert!(secrets.sync_config(|_| Some(("changed".into(), 5))));
         } else {
             WindowSecrets::new(secrets.clone(), |_, _| panic!())
-                .use_secret(SecretUse::Write("first".into(), Some("new".into())), |_| {});
+                .use_secret(SecretUse::Write("first".into(), Some("new".to_owned().into())), |_| {});
         }
         let (done, ready) = bounded(1);
         assert!(secrets.sync_config(move |_| { done.send(()).unwrap(); None }));
@@ -710,7 +710,7 @@ fn closing_the_window_cancels_import_before_the_read_returns() {
 fn blocked_import(close_window: bool) {
     let (lease, cancel) = bounded(0);
     let h = Harness::start(String::new());
-    h.command(VaultCommand::Create("master".into()));
+    h.command(VaultCommand::Create("master".to_owned().into()));
     let before = h.sealed.lock().unwrap().clone();
     let (started, ready) = bounded(1);
     let (resume, blocked) = bounded(1);
