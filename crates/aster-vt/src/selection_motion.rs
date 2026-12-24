@@ -1,4 +1,5 @@
-use crate::{Column, Flags, Line, Point, Side, Terminal};
+use crate::search_matches::Matches;
+use crate::{Column, Flags, Line, Point, Terminal};
 use alacritty_terminal::grid::{BidirectionalIterator, Dimensions};
 use alacritty_terminal::index::{Boundary, Direction};
 
@@ -54,6 +55,18 @@ impl Terminal {
         } else {
             (point.add(&self.term, Boundary::None, 1), Direction::Right)
         };
-        self.term.search_next(&mut regex, origin, direction, Side::Left, None).map(|hit| *hit.start())
+        let (first, last) = (Point::new(self.term.topmost_line(), Column(0)), Point::new(self.term.bottommost_line(), self.term.last_column()));
+        let (first, last) = if backwards { (last, first) } else { (first, last) };
+        let edge = if backwards { self.term.line_search_right(origin) } else { self.term.line_search_left(origin) };
+        let mut passed = None;
+        for hit in Matches::new(edge, last, direction, &self.term, &mut regex) {
+            let found = *hit.start();
+            if if backwards { found <= origin } else { found >= origin } { return Some(found); }
+            passed.get_or_insert(found);
+        }
+        if edge == first { return passed; }
+        let before = if backwards { edge.add(&self.term, Boundary::None, 1) } else { edge.sub(&self.term, Boundary::None, 1) };
+        let wrapped = Matches::new(first, before, direction, &self.term, &mut regex).next().map(|hit| *hit.start());
+        wrapped.or(passed)
     }
 }

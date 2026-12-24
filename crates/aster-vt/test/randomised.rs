@@ -276,3 +276,37 @@ fn a_flood_of_repeats_does_bounded_work_and_releases_the_terminal_between_batche
     let plain = "plain text 65535b \x1b[1;31mred\x1b[m\r\n".repeat(200);
     assert_eq!(osc::repeat_batch(plain.as_bytes(), size, false), plain.len());
 }
+
+#[test]
+fn a_direct_selection_search_finds_what_the_buffer_cursor_finds() {
+    use crate::selection_search::{Prepared, Step};
+    let mut line = terminal(Size::new(20, 3), 10);
+    line.feed("b界 a界 b界".as_bytes());
+    assert_eq!(line.selection_search("界", 0, 0, false), Some(Point::new(Line(0), Column(1))));
+    random::rounds(120, |random| {
+        let mut t = terminal(random_size(random), *random.pick(&[0, 4, 300]));
+        for _ in 0..12 {
+            let bytes = output(random, t.size());
+            t.feed(bytes.as_bytes());
+            disturb(random, &mut t, true);
+            let (top, bottom) = t.buffer_lines();
+            for query in ["a", "ab", "aa", "aab", "界", "b界", "é", "界a"] {
+                let mut prepared = Prepared::new(query).unwrap();
+                for backwards in [false, true] {
+                    let line = top + random.below((bottom - top + 1) as usize) as i32;
+                    let col = random.below(t.size().cols);
+                    let mut cursor = prepared.cursor(&t, line, col, backwards);
+                    let expected = loop {
+                        match cursor.step(&t) {
+                            Step::Pending => {}
+                            Step::Found(point) => break Some(point),
+                            Step::Absent => break None,
+                            Step::Changed => panic!(),
+                        }
+                    };
+                    assert_eq!(t.selection_search(query, line, col, backwards), expected, "{query} from {line},{col} backwards={backwards} after {bytes:?}");
+                }
+            }
+        }
+    });
+}
