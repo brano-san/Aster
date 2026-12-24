@@ -3845,6 +3845,7 @@ impl App {
             }
         }
         self.dirty |= self.task_rerun_at(previous.0, previous.1) != self.task_rerun_at(x, y);
+        self.dirty |= self.search_fault_at(previous.0, previous.1) != self.search_fault_at(x, y);
         self.dirty |= self.overlay.is_some() && previous != self.mouse;
         if self.config_editor_mouse_move(x, y) { return; }
         if self.drag == Drag::None && self.update_hovered(x, y) {

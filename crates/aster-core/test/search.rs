@@ -637,3 +637,30 @@ fn an_invalid_expression_is_labelled_where_the_counter_goes() {
     a.frame(&mut g, false);
     assert_eq!(marks(&g), 5);
 }
+
+#[test]
+fn pointing_at_an_invalid_expression_shows_the_full_reason() {
+    let (mut a, mut g) = ready();
+    a.open_search();
+    a.search_paste("(ab");
+    let bar = a.search.as_mut().unwrap();
+    bar.pending = false;
+    bar.error = true;
+    let geo = a.search_geometry().unwrap();
+    let below = |a: &mut App, g: &mut Gfx<Mono>| {
+        a.frame(g, false);
+        g.dl.instances.iter().filter(|i| i.kind == aster_gfx::render::kind::GLYPH && i.color == a.theme.text.0
+            && i.rect[1] >= geo.frame.bottom() && i.rect[1] < geo.frame.bottom() + 40.0 && i.rect[0] >= geo.frame.x).count()
+    };
+    let before = below(&mut a, &mut g);
+    a.dirty = false;
+    a.on_event(Event::MouseMove { x: geo.field.x + 4.0, y: geo.field.y + 4.0 });
+    assert!(a.dirty);
+    let reason = "Invalid regular expression".chars().filter(|c| *c != ' ').count();
+    assert!(below(&mut a, &mut g) >= before + reason);
+    a.dirty = false;
+    a.on_event(Event::MouseMove { x: geo.field.x + 9.0, y: geo.field.y + 4.0 });
+    assert!(!a.dirty);
+    a.on_event(Event::MouseMove { x: geo.frame.x + 9.0, y: geo.frame.bottom() + 200.0 });
+    assert_eq!(below(&mut a, &mut g), before);
+}

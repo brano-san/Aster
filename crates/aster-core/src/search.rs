@@ -514,6 +514,10 @@ impl App {
         true
     }
 
+    pub(crate) fn search_fault_at(&self, x: f32, y: f32) -> bool {
+        self.search.as_ref().is_some_and(|bar| bar.error) && self.search_geometry().is_some_and(|geo| geo.field.contains(x, y))
+    }
+
     pub(crate) fn search_click(&mut self, x: f32, y: f32) -> bool {
         let Some(g) = self.search_geometry() else { return false };
         if !g.frame.contains(x, y) {

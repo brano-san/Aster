@@ -642,6 +642,7 @@ impl App {
         }
         let content_layers = g.dl.instances.len();
         self.draw_sliding_search(g, now);
+        self.draw_search_fault(g);
         self.draw_settings(g, now, &mut control_frame);
         if sidebar_above_settings {
             self.draw_sliding_sidebar(g, sidebar_width, now, &mut control_frame);
@@ -2339,6 +2340,25 @@ impl App {
             }
         }
         from
+    }
+
+    fn draw_search_fault<B: TextBackend>(&self, g: &mut Gfx<B>) {
+        let (x, y) = self.layer_mouse(Owner::Base);
+        if !self.search_fault_at(x, y) { return; }
+        let Some(geo) = self.search_geometry() else { return };
+        let s = self.ui();
+        let style = FontStyle::new(FontFamily::Ui, 12.0 * s, false);
+        let pad = 7.0 * s;
+        let lines = wrapped_info(g, t("Invalid regular expression"), style, (geo.frame.w - 2.0 * pad).max(1.0));
+        let width = lines.iter().map(|line| g.measure(line, style)).fold(0.0, f32::max) + 2.0 * pad;
+        let row = 24.0 * s;
+        let tip = Rect::new(geo.frame.x.round(), (geo.frame.bottom() + 4.0 * s).round(), width.ceil(), row * lines.len() as f32);
+        g.dl.round_rect(tip, self.theme.overlay, 4.0 * s);
+        g.dl.outline(tip, self.theme.overlay_border, 4.0 * s, s);
+        for (index, line) in lines.iter().enumerate() {
+            let base = baseline(g, Rect::new(tip.x, tip.y + row * index as f32, tip.w, row), style);
+            g.text(tip.x + pad, base, line, style, self.theme.text, tip.w - 2.0 * pad);
+        }
     }
 
     fn draw_popup_hint<B: TextBackend>(&mut self, g: &mut Gfx<B>, pane: Rect, layer: Layer, text: Option<&str>) {
