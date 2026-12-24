@@ -21,6 +21,7 @@ pub fn benchmarks() -> Vec<Bench> {
             stream(scale, &line, 0)
         }),
         feed("vt/feed_scrollback", "INFO [00042] worker accepted record from upstream and finished processing\r\n", 10_000),
+        feed("vt/feed_erase_line", "build step\x1b[K\r\n", 0),
         feed("vt/feed_osc", "\x1b]2;build status\x07\x1b]8;id=src;https://example.invalid/src/42\x1b\\src/42\x1b]8;;\x1b\\\r\n", 0),
         Bench::new("vt/feed_64k_block", feed_block),
         Bench::new("vt/resize_reflow", reflow),

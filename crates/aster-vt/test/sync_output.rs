@@ -123,3 +123,21 @@ fn sequences_that_rewrite_the_whole_screen_count_as_work() {
         assert_eq!(crate::osc::repeat_batch(flood.as_bytes(), size, false), flood.len(), "{sequence:?}");
     }
 }
+
+#[test]
+fn work_counts_from_the_start_of_an_update_in_the_same_read() {
+    let start = Instant::now();
+    for begin in ["\x1b[?2026h", "\x1b[?02026h", "\x1b[?25;2026h", "\x1b[?2026;25h", "\x1b[?1049;2026h", "\x1b[?9;2026h", "\x1b[?;2026h", "\x1b[?2026:1h", "\x1b[?20\r26h"] {
+        let mut t = Terminal::new(Size::new(200, 60), Options { scrollback: 10, ..Default::default() }, Arc::new(|_| {}));
+        t.feed_timed(format!("x\x1b[K{begin}").as_bytes(), false, || start);
+        assert!(t.sync_deadline().is_some(), "{begin:?}");
+        for prefix in ["", "x\x1b[K"] {
+            for size in [7, usize::MAX] {
+                let mut t = Terminal::new(Size::new(200, 60), Options { scrollback: 10, ..Default::default() }, Arc::new(|_| {}));
+                let flood = format!("{prefix}{begin}{}", "\x1b[99S".repeat(crate::osc::WORK_BATCH.div_ceil(188) + 10));
+                for part in flood.as_bytes().chunks(size) { t.feed_timed(part, false, || start); }
+                assert!(t.sync_deadline().is_none(), "{prefix:?} {begin:?} {size}");
+            }
+        }
+    }
+}
