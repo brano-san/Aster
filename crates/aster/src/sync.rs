@@ -340,10 +340,34 @@ fn record(root: &Path, pathspec: &str, message: &str) -> Result<(), Issue> {
 }
 
 fn finish_changes(root: &Path) -> Result<(), Issue> {
+    ensure_dir(&root.join(STORE_DIR))?;
     let snapshots = format!(":(glob){STORE_DIR}/*.toml");
-    let pending = git_ok(root, "status", ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignored", "--", &snapshots])?;
-    if pending.stdout.is_empty() { return Ok(()); }
+    let unchanged = || git_ok(root, "status", ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignored", "--", &snapshots])
+        .map(|status| status.stdout.is_empty());
+    if unchanged()? { return Ok(()); }
+    git_ok(root, "reset", ["reset", "--quiet", "--", &snapshots])?;
+    restore_missing(root, &snapshots)?;
+    if unchanged()? { return Ok(()); }
     record(root, &snapshots, &format!("{}: unfinished changes", machine_name()))
+}
+
+fn restore_missing(root: &Path, pathspec: &str) -> Result<(), Issue> {
+    let missing = git_ok(root, "ls-files", ["ls-files", "--deleted", "-z", "--", pathspec])?.stdout;
+    let missing: Vec<_> = std::str::from_utf8(&missing).map_err(|_| Issue::Git("ls-files"))?.split_terminator('\0').collect();
+    for files in missing.chunks(64) {
+        git_ok(root, "checkout-index", ["checkout-index", "--"].iter().chain(files))?;
+    }
+    Ok(())
+}
+
+fn snapshot_name(file: &str) -> Option<&str> {
+    file.strip_prefix(STORE_DIR)?.strip_prefix('/')?.strip_suffix(".toml").filter(|name| sync::valid_name(name))
+}
+
+fn snapshot_files(root: &Path, revision: &str) -> Result<BTreeSet<String>, Issue> {
+    let files = git_ok(root, "ls-tree", ["ls-tree", "-r", "--name-only", "-z", revision, "--", STORE_DIR])?.stdout;
+    let files = std::str::from_utf8(&files).map_err(|_| Issue::Git("ls-tree"))?;
+    Ok(files.split_terminator('\0').filter(|file| snapshot_name(file).is_some()).map(str::to_owned).collect())
 }
 
 fn has_abandoned_lock(metadata: &Path) -> Result<bool, Issue> {
@@ -392,8 +416,9 @@ fn recover_checkout(dir: &Path, root: &Path, repository: &str, local: &str, upst
 }
 
 fn replace_locked_checkout(dir: &Path, root: &Path, repository: &str) -> Result<Vec<String>, Issue> {
-    let ancestor = match (git_head(root, "HEAD")?, git_head(root, "@{upstream}")?) {
-        (Some(local), Some(upstream)) => common_ancestor(root, &local, &upstream)?,
+    let head = git_head(root, "HEAD")?;
+    let ancestor = match (&head, git_head(root, "@{upstream}")?) {
+        (Some(local), Some(upstream)) => common_ancestor(root, local, &upstream)?,
         _ => None,
     };
     let ancestor = ancestor.as_deref();
@@ -402,18 +427,22 @@ fn replace_locked_checkout(dir: &Path, root: &Path, repository: &str) -> Result<
     for entry in store.list()? {
         if let Some(text) = store.read(&entry.name)? { current.insert(format!("{STORE_DIR}/{}.toml", entry.name), text); }
     }
-    let known = match ancestor {
-        Some(base) => git_ok(root, "ls-tree", ["ls-tree", "-r", "--name-only", "-z", base, "--", STORE_DIR])?.stdout,
-        None => Vec::new(),
-    };
-    let known: BTreeSet<_> = std::str::from_utf8(&known).map_err(|_| Issue::Git("ls-tree"))?.split_terminator('\0').collect();
+    if let Some(head) = &head {
+        for file in snapshot_files(root, head)? {
+            if let std::collections::btree_map::Entry::Vacant(missing) = current.entry(file) {
+                let text = show(root, head, missing.key())?;
+                missing.insert(text);
+            }
+        }
+    }
+    let known = ancestor.map(|base| snapshot_files(root, base)).transpose()?.unwrap_or_default();
     let mut changes = String::new();
     for file in &known {
-        if !current.contains_key(*file) { changes.push_str(&format!("D\0{file}\0")); }
+        if !current.contains_key(file) { changes.push_str(&format!("D\0{file}\0")); }
     }
     for (file, text) in &current {
         if sync::metadata(text).is_err() { continue; }
-        let status = if !known.contains(file.as_str()) { "A" }
+        let status = if !known.contains(file) { "A" }
             else if ancestor.map(|base| show(root, base, file)).transpose()?.as_ref() != Some(text) { "M" }
             else { continue };
         if ancestor.is_some() { changes.push_str(&format!("{status}\0")); }

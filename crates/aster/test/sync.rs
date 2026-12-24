@@ -510,13 +510,15 @@ fn abandoned_git_lock_does_not_disable_sync_or_lose_changes() {
         let store = Store::git(&home, repository).unwrap();
         set_identity(&store, "Aster Test");
         let snapshot = |machine: &str, at| sync::extract_at("", &[], machine, at).unwrap();
-        for name in ["Shared", "Gone", "Same"] { store.write(name, &snapshot("home", 1), true, "home").unwrap(); }
+        for name in ["Shared", "Gone", "Same", "Lost"] { store.write(name, &snapshot("home", 1), true, "home").unwrap(); }
         git_ok(&remote, "config", ["config", "receive.maxInputSize", "1"]).unwrap();
         assert!(matches!(store.write("Unsent", &snapshot("home", 2), true, "home"), Err(Issue::Git("push"))));
+        assert!(matches!(store.write("Vanished", &snapshot("home", 2), true, "home"), Err(Issue::Git("push"))));
+        assert!(matches!(store.delete("Gone", "home"), Err(Issue::Git("push"))));
         git_ok(&remote, "config", ["config", "--unset", "receive.maxInputSize"]).unwrap();
         fs::write(store.root.join("Shared.toml"), snapshot("home", 3)).unwrap();
         fs::write(store.root.join("Broken.toml"), "partial [").unwrap();
-        fs::remove_file(store.root.join("Gone.toml")).unwrap();
+        for name in ["Lost", "Vanished"] { fs::remove_file(store.root.join(format!("{name}.toml"))).unwrap(); }
         other_machine(&dir, repository).write("Shared", &snapshot("other", 4), false, "other").unwrap();
         let lock = home.join("sync-repo/.git").join(name);
         leave_lock(&lock, OPERATION_LIMIT + Duration::from_secs(1));
@@ -525,6 +527,7 @@ fn abandoned_git_lock_does_not_disable_sync_or_lose_changes() {
         assert_eq!(store.read("Unsent").unwrap(), Some(snapshot("home", 2)));
         assert_eq!(store.read("Same").unwrap(), Some(snapshot("home", 1)));
         assert_eq!((store.read("Gone").unwrap(), store.read("Broken").unwrap()), (None, None));
+        assert_eq!((store.read("Lost").unwrap(), store.read("Vanished").unwrap()), (Some(snapshot("home", 1)), Some(snapshot("home", 2))));
         assert_eq!(store.read(&store.recovered[0]).unwrap(), Some(snapshot("home", 3)));
         let previous = previous_checkouts(&home);
         assert_eq!(previous.len(), 1);
@@ -553,4 +556,83 @@ fn recent_git_lock_is_left_to_its_owner() {
     }
     fs::remove_file(lock).unwrap();
     Store::git(&home, repository).unwrap().write("Shared", &snapshot(2), false, "home").unwrap();
+}
+
+fn reject_pushes(remote: &Path, reject: bool) {
+    let args: &[&str] = if reject { &["config", "receive.maxInputSize", "1"] } else { &["config", "--unset", "receive.maxInputSize"] };
+    git_ok(remote, "config", args).unwrap();
+}
+
+#[test]
+fn snapshots_missing_from_the_checkout_are_restored_and_stay_in_the_repository() {
+    for (whole_folder, staged) in [(false, false), (false, true), (true, false), (true, true)] {
+        let Some((dir, remote, home)) = git_fixture() else { return };
+        let repository = remote.to_str().unwrap();
+        let store = Store::git(&home, repository).unwrap();
+        set_identity(&store, "Aster Test");
+        let snapshot = |machine: &str, at| sync::extract_at("", &[], machine, at).unwrap();
+        for name in ["Desk", "[a] Laptop", "Shared"] { store.write(name, &snapshot(name, 1), true, name).unwrap(); }
+        if whole_folder {
+            fs::remove_dir_all(&store.root).unwrap();
+        } else {
+            fs::remove_file(store.root.join("[a] Laptop.toml")).unwrap();
+            fs::write(store.root.join("Desk.toml"), snapshot("Desk", 2)).unwrap();
+        }
+        if staged { git_ok(&home.join("sync-repo"), "add", ["add", "-A"]).unwrap(); }
+        let store = Store::git(&home, repository).unwrap();
+        let other = other_machine(&dir, repository);
+        for store in [&store, &other] {
+            assert_eq!(store.read("[a] Laptop").unwrap(), Some(snapshot("[a] Laptop", 1)), "{whole_folder} {staged}");
+            assert_eq!(store.read("Desk").unwrap(), Some(snapshot("Desk", if whole_folder { 1 } else { 2 })));
+            assert_eq!(store.read("Shared").unwrap(), Some(snapshot("Shared", 1)));
+        }
+    }
+}
+
+#[test]
+fn a_deletion_of_the_last_snapshot_interrupted_before_its_commit_does_not_stop_sync() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    let store = Store::git(&home, repository).unwrap();
+    set_identity(&store, "Aster Test");
+    let text = sync::extract_at("", &[], "home", 1).unwrap();
+    store.write("Shared", &text, true, "home").unwrap();
+    fs::remove_file(store.root.join("Shared.toml")).unwrap();
+    git_ok(&home.join("sync-repo"), "add", ["add", "--force", "-A", "--", ":(literal)aster-sync/Shared.toml"]).unwrap();
+    let store = Store::git(&home, repository).unwrap();
+    assert_eq!(store.read("Shared").unwrap(), Some(text));
+    store.delete("Shared", "home").unwrap();
+    assert_eq!(other_machine(&dir, repository).read("Shared").unwrap(), None);
+    assert_eq!(Store::git(&home, repository).unwrap().read("Shared").unwrap(), None);
+}
+
+#[test]
+fn a_first_snapshot_that_was_staged_and_then_lost_does_not_stop_sync() {
+    let Some((_dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    let store = Store::git(&home, repository).unwrap();
+    set_identity(&store, "Aster Test");
+    let text = sync::extract_at("", &[], "home", 1).unwrap();
+    fs::create_dir_all(&store.root).unwrap();
+    fs::write(store.root.join("Shared.toml"), &text).unwrap();
+    git_ok(&home.join("sync-repo"), "add", ["add", "-A"]).unwrap();
+    fs::remove_file(store.root.join("Shared.toml")).unwrap();
+    let store = Store::git(&home, repository).unwrap();
+    store.write("Shared", &text, true, "home").unwrap();
+    assert_eq!(store.read("Shared").unwrap(), Some(text));
+}
+
+#[test]
+fn a_deletion_made_in_aster_is_sent_after_a_rejected_push() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    let store = Store::git(&home, repository).unwrap();
+    set_identity(&store, "Aster Test");
+    for name in ["Kept", "Gone"] { store.write(name, &sync::extract_at("", &[], "home", 1).unwrap(), true, "home").unwrap(); }
+    reject_pushes(&remote, true);
+    assert!(matches!(store.delete("Gone", "home"), Err(Issue::Git("push"))));
+    reject_pushes(&remote, false);
+    Store::git(&home, repository).unwrap();
+    let names: Vec<_> = other_machine(&dir, repository).list().unwrap().into_iter().map(|entry| entry.name).collect();
+    assert_eq!(names, ["Kept"]);
 }

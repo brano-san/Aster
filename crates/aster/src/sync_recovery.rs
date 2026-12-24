@@ -1,4 +1,4 @@
-use super::{conflict_copy, machine_name, seconds, sync, Issue, Store};
+use super::{conflict_copy, machine_name, seconds, snapshot_name, sync, Issue, Store};
 use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
@@ -32,7 +32,7 @@ pub(super) fn apply(store: &Store, staging: &Path, changes: &[u8], ancestor: Opt
             ("A", field)
         };
         if !matches!(status, "A" | "M" | "D") || file.is_empty() { return Err(Issue::Git("diff")); }
-        let Some(name) = file.strip_prefix("aster-sync/").and_then(|file| file.strip_suffix(".toml")).filter(|name| sync::valid_name(name)) else { continue };
+        let Some(name) = snapshot_name(file) else { continue };
         let previous = ancestor.filter(|_| status != "A").map(|revision| read(revision, file)).transpose()?;
         let current = if status == "D" { None } else { Some(read(local, file)?) };
         let remote = store.read(name)?;
