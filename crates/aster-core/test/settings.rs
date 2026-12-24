@@ -1,4 +1,7 @@
 use super::*;
+use crate::input::{Key, Mods};
+use crate::keymap::Chord;
+use crate::shortcut_capture::Target;
 use super::geometry::control_width;
 use aster_gfx::render::Rect;
 use super::catalog::{APPEARANCE, APPLICATION_SETTINGS};
