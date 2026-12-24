@@ -67,14 +67,22 @@ async fn read(portal: &Proxy<'_>, namespace: &str, key: &str) -> Option<Setting>
     setting(namespace, key, &value)
 }
 
+async fn report_current(ask: impl AsyncFn(&str, &str) -> Option<Setting>, local: impl FnOnce() -> Option<Setting>, report: impl Fn(Setting) -> bool) -> bool {
+    let dark = match ask(APPEARANCE, COLOR_SCHEME).await {
+        None => ask(APPEARANCE, COLOR_SCHEME).await,
+        known => known,
+    };
+    if dark.is_some_and(|setting| !report(setting)) { return false; }
+    ask(SCHEMA, KEY).await.or_else(local).is_none_or(report)
+}
+
 async fn follow(report: impl Fn(Setting) -> bool) {
     let session = connect().await.inspect_err(|error| tracing::debug!("desktop settings: {error}")).ok();
-    let (dark, animations) = match &session {
-        Some((portal, _)) => (read(portal, APPEARANCE, COLOR_SCHEME).await, read(portal, SCHEMA, KEY).await),
-        None => (None, None),
+    let ask = async |namespace: &str, key: &str| match &session {
+        Some((portal, _)) => read(portal, namespace, key).await,
+        None => None,
     };
-    let animations = animations.or_else(|| query("gsettings", &["get", SCHEMA, KEY]).map(Setting::Animations));
-    if ![dark, animations].into_iter().flatten().all(&report) { return; }
+    if !report_current(ask, || query("gsettings", &["get", SCHEMA, KEY]).map(Setting::Animations), &report).await { return; }
     let Some((_portal, mut changes)) = session else { return };
     while let Some(message) = poll_fn(|cx| Pin::new(&mut changes).poll_next(cx)).await {
         if changed(&message).is_some_and(|setting| !report(setting)) { return; }
