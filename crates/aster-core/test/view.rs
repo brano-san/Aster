@@ -1,4 +1,5 @@
 use super::*;
+use crate::overlay::{Overlay, OverlayKind};
 
 #[test]
 fn full_atlas_schedules_one_retry_and_recovers_after_neighbors_leave() {
