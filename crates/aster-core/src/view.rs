@@ -287,6 +287,7 @@ impl App {
             let visual = if floating == Some(*id) {
                 let radius = (8.0 * s).round();
                 let line = (1.0 * s).round().max(1.0);
+                self.draw_pane_dividers(g, now);
                 g.dl.rect(content, theme.shadow.alpha(0x50));
                 g.dl.shadow(Rect::new(rect.x, rect.y + 6.0 * s, rect.w, rect.h), theme.shadow, radius, (22.0 * s).round());
                 g.dl.outline(Rect::new(rect.x - line, rect.y - line, rect.w + 2.0 * line, rect.h + 2.0 * line), theme.overlay_border, 0.0, line);
@@ -385,13 +386,7 @@ impl App {
             }
         }
         self.finish_cursor_frame(previous_blink, now);
-        for index in 0..self.layout.headers.len() {
-            let id = self.layout.headers[index];
-            self.draw_stack_header(g, id, self.pane_motion.pane(id, now));
-        }
-        for sp in &self.layout.splitters {
-            g.dl.rect(self.pane_motion.splitter(&sp.path, now), theme.divider);
-        }
+        if floating.is_none() { self.draw_pane_dividers(g, now); }
         self.draw_pane_rearrangement(g, now);
         self.draw_drop_hint(g);
         self.draw_ssh_status_tip(g, content, now);

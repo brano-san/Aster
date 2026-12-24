@@ -169,3 +169,17 @@ fn a_focused_floating_pane_receives_its_own_input_in_every_broadcast_mode() {
         assert!(count >= 2);
     }
 }
+
+#[test]
+fn dividers_of_tiled_panes_are_drawn_below_the_floating_pane() {
+    let (mut a, mut gfx) = crate::support::first_frame();
+    a.run(Action::SplitRight);
+    a.run(Action::ToggleFloating);
+    a.frame(&mut gfx, false);
+    let pane = floating_rect(a.chrome.content, 1.0).snap();
+    let covers = |r: [f32; 4]| r[0] <= pane.x && r[1] <= pane.y && r[0] + r[2] >= pane.right() && r[1] + r[3] >= pane.bottom();
+    let instances = &gfx.dl.instances;
+    let divider = instances.iter().rposition(|i| i.color == a.theme.divider.0 && i.rect[2] < 4.0 && i.rect[3] > pane.h).unwrap();
+    let background = instances.iter().rposition(|i| i.color == a.theme.background.0 && covers(i.rect)).unwrap();
+    assert!(divider < background, "{divider} {background}");
+}

@@ -109,7 +109,16 @@ fn stack_title_start<B: TextBackend>(g: &mut Gfx<B>, area: Rect, profile: &crate
 }
 
 impl App {
-    pub(super) fn draw_stack_header<B: TextBackend>(&self, g: &mut Gfx<B>, id: PaneId, area: Rect) {
+    pub(super) fn draw_pane_dividers<B: TextBackend>(&self, g: &mut Gfx<B>, now: Instant) {
+        for &id in &self.layout.headers {
+            self.draw_stack_header(g, id, self.pane_motion.pane(id, now));
+        }
+        for sp in &self.layout.splitters {
+            g.dl.rect(self.pane_motion.splitter(&sp.path, now), self.theme.divider);
+        }
+    }
+
+    fn draw_stack_header<B: TextBackend>(&self, g: &mut Gfx<B>, id: PaneId, area: Rect) {
         let Some(p) = self.panes.get(&id) else { return };
         let s = self.ui();
         let theme = self.theme;
