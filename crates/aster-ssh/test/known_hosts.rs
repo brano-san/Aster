@@ -206,3 +206,29 @@ fn an_abandoned_temporary_file_does_not_block_saving() {
     assert_eq!(std::fs::read_to_string(abandoned).unwrap(), "partial");
     assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 66);
 }
+
+#[test]
+fn a_byte_order_mark_does_not_hide_the_first_line() {
+    let path = known_hosts(&format!("\u{feff}@revoked * {}\nbox {}\n", HOST_PUB.trim(), HOST_PUB.trim()));
+    assert_eq!(check("box", 22, &key(HOST_PUB), &path).unwrap(), Known::Revoked { line: 1 });
+    let path = known_hosts(&format!("\u{feff}box {}\nkeep {}\n", CLIENT_PUB.trim(), CLIENT_PUB.trim()));
+    replace("box", 22, &key(HOST_PUB), &path, &std::fs::read(&path).unwrap()).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with(&format!("\u{feff}keep {}\nbox ", CLIENT_PUB.trim())), "{text}");
+    assert_eq!(check("box", 22, &key(HOST_PUB), &path).unwrap(), Known::Trusted);
+}
+
+#[test]
+fn an_unreadable_revocation_refuses_the_connection() {
+    let trusted = format!("box {}\n", HOST_PUB.trim());
+    for line in ["@revoked", "@revoked box", "@revoked box ssh-ed25519", "@revoked box ssh-ed25519 AAAA", "@revoked |1|broken ssh-ed25519 AAAA", "@revoked other,|1|a|b ssh-ed25519 AAAA"] {
+        for text in [format!("{line}\n{trusted}"), format!("{trusted}{line}\n")] {
+            let path = known_hosts(&text);
+            assert!(check("box", 22, &key(HOST_PUB), &path).is_err(), "{text}");
+            assert!(learn("box", 22, &key(HOST_PUB), &path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+    let path = known_hosts(&format!("@revoked other\n|1|broken ssh-ed25519 AAAA\n{trusted}"));
+    assert_eq!(check("box", 22, &key(HOST_PUB), &path).unwrap(), Known::Trusted);
+}

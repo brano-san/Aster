@@ -6,6 +6,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const BYTE_ORDER_MARK: &[u8] = "\u{feff}".as_bytes();
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Known {
     Trusted,
@@ -22,6 +24,7 @@ struct Entry {
 
 fn entries(host: &str, port: u16, contents: &[u8]) -> Result<Vec<Entry>, russh::keys::Error> {
     let text = std::str::from_utf8(contents).map_err(io::Error::other)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let name = host_name(host, port);
     let mut found = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -31,11 +34,24 @@ fn entries(host: &str, port: u16, contents: &[u8]) -> Result<Vec<Entry>, russh::
             Some(first) if first.starts_with(['#', '@']) => continue,
             _ => false,
         };
-        let (Some(names), Some(_), Some(key)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        let unreadable = || io::Error::other(format!("line {} revokes a key but cannot be read", index + 1));
+        let Some(names) = fields.next() else {
+            if revoked { return Err(unreadable().into()); }
+            continue;
+        };
+        if revoked && has_unreadable_name(names) { return Err(unreadable().into()); }
         if !names_match(names, &name) { continue; }
+        let (Some(_), Some(key)) = (fields.next(), fields.next()) else {
+            if revoked { return Err(unreadable().into()); }
+            continue;
+        };
         found.push(Entry { line: index + 1, revoked, key: russh::keys::parse_public_key_base64(key)? });
     }
     Ok(found)
+}
+
+fn has_unreadable_name(names: &str) -> bool {
+    names.split(',').any(|name| name.starts_with('|') && host_name_hash::matches(name, "").is_none())
 }
 
 fn names_match(names: &str, host: &str) -> bool {
@@ -159,8 +175,9 @@ pub(crate) fn replace(host: &str, port: u16, key: &PublicKey, path: &Path, snaps
     if entries.iter().any(|entry| entry.revoked && entry.key.key_data() == key.key_data()) { return Err(io::Error::other("host key is revoked").into()); }
     let stale: Vec<usize> = entries.iter().filter(|entry| !entry.revoked && entry.key.algorithm() == key.algorithm() && entry.key.key_data() != key.key_data()).map(|entry| entry.line).collect();
     if stale.is_empty() { return Err(io::Error::other("host key file changed").into()); }
-    let mut kept = Vec::new();
-    for (number, line) in snapshot.split_inclusive(|&b| b == b'\n').enumerate() {
+    let (mark, lines) = snapshot.split_at(if snapshot.starts_with(BYTE_ORDER_MARK) { BYTE_ORDER_MARK.len() } else { 0 });
+    let mut kept = mark.to_vec();
+    for (number, line) in lines.split_inclusive(|&b| b == b'\n').enumerate() {
         if !stale.contains(&(number + 1)) {
             kept.extend_from_slice(line);
             continue;
