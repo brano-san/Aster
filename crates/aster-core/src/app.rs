@@ -453,6 +453,7 @@ pub struct App {
     pub(crate) config_editor: crate::config_editor::ConfigEditor,
     pub(crate) vault: crate::settings::VaultView,
     pub(crate) sync_view: crate::sync::View,
+    pub(crate) sync_conflict_waiting: bool,
     pub(crate) vault_input_id: u64,
     pub(crate) ssh_editor_request: u64,
     pub(crate) ssh_auth: BTreeMap<PaneId, crate::ssh_auth::Panel>,
@@ -584,6 +585,7 @@ impl App {
         let mut app = App {
             vault: crate::settings::VaultView { configured: !config.vault.sealed.is_empty(), ..Default::default() },
             sync_view: crate::sync::View::default(),
+            sync_conflict_waiting: false,
             vault_input_id: 0,
             ssh_editor_request: 0,
             ssh_auth: BTreeMap::new(),
@@ -3341,6 +3343,7 @@ impl App {
                     self.dirty = true;
                 }
                 self.focused = f;
+                self.offer_sync_conflict();
                 self.update_announcer(self.clock());
                 self.mouse_mods = Mods::NONE;
                 self.modifier_gesture = Default::default();

@@ -144,6 +144,23 @@ impl App {
             .map(|(label, value)| crate::overlay::Pick { label: label.into(), value: value.into(), ..Default::default() }).collect()
     }
 
+    pub(crate) fn sync_conflict_open(&self) -> bool {
+        self.overlay.as_ref().is_some_and(|o| o.kind == crate::overlay::OverlayKind::HttpsConflict)
+    }
+
+    pub(crate) fn offer_sync_conflict(&mut self) {
+        if !self.sync_conflict_waiting || !self.focused || !self.claim_prompt() { return; }
+        self.sync_conflict_waiting = false;
+        self.open_overlay(crate::overlay::OverlayKind::HttpsConflict);
+        self.guard_prompt(crate::pointer::Owner::Overlay);
+        self.dirty = true;
+    }
+
+    pub(crate) fn withdraw_sync_conflict(&mut self) {
+        self.sync_conflict_waiting = false;
+        if self.sync_conflict_open() { self.overlay = None; }
+    }
+
     pub(crate) fn resolve_https_conflict(&mut self, value: &str) {
         let Status::Error(sync::Issue::HttpConflict(tag)) = &self.sync_view.status else { return };
         let op = if value == "local" { Operation::KeepLocal(tag.clone()) } else { Operation::Download(self.config.sync.name.clone()) };
@@ -158,7 +175,7 @@ impl App {
     }
 
     pub(crate) fn sync_settings_changed(&mut self) {
-        if self.overlay.as_ref().is_some_and(|o| o.kind == crate::overlay::OverlayKind::HttpsConflict) { self.overlay = None; }
+        self.withdraw_sync_conflict();
         self.sync_view.entries.clear();
         self.sync_view.status = Status::Idle;
         self.sync_view.conflict = None;

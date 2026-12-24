@@ -7,14 +7,22 @@ use crate::overlay::OverlayKind;
 use crate::support::{press, settle};
 use std::time::Duration;
 
-const SOURCES: [&str; 6] = ["read", "write", "crash", "macro", "probe", "serial"];
+const SOURCES: [&str; 7] = ["read", "write", "crash", "macro", "probe", "serial", "sync"];
 
 fn app() -> App {
     crate::support::ready(crate::config::Config::parse("[terminal]\nclipboard-write = \"ask\"").unwrap())
 }
 
 fn shown(a: &App) -> bool {
-    a.paste_confirm().is_some() || a.close_confirm().is_some() || a.overlay.as_ref().is_some_and(|o| matches!(o.kind, OverlayKind::CrashRecovery | OverlayKind::MacroConfirm | OverlayKind::SerialSpeed(_)))
+    a.paste_confirm().is_some() || a.close_confirm().is_some() || a.overlay.as_ref().is_some_and(|o| matches!(o.kind, OverlayKind::CrashRecovery | OverlayKind::MacroConfirm | OverlayKind::SerialSpeed(_) | OverlayKind::HttpsConflict))
+}
+
+fn sync_conflict() -> crate::sync::View {
+    crate::sync::View { status: crate::sync::Status::Error(crate::sync::Issue::HttpConflict(Some("tag".into()))), ..Default::default() }
+}
+
+fn sync_asked(a: &App) -> bool {
+    a.overlay.as_ref().is_some_and(|o| o.kind == OverlayKind::HttpsConflict)
 }
 
 fn arrive(a: &mut App, source: &str) {
@@ -26,6 +34,7 @@ fn arrive(a: &mut App, source: &str) {
         }
         "write" => a.program_clipboard_write(pane, "secret".into()),
         "crash" => a.crash_notice(None, true),
+        "sync" => a.set_sync_view(sync_conflict()),
         "macro" => a.start_macro_steps(vec![Step::Confirm("Continue?".into())]),
         "probe" => {
             a.set_pane_pid(pane, 7);
@@ -149,4 +158,42 @@ fn a_replaced_clipboard_text_never_pauses_the_layer_above_it() {
     a.last_frame = Some(a.clock() + Duration::from_millis(501));
     press(&mut a, Key::Escape, Mods::NONE);
     assert!(a.paste_confirm().is_none());
+}
+
+#[test]
+fn a_sync_conflict_waits_for_an_open_question_instead_of_replacing_it() {
+    let mut a = app();
+    arrive(&mut a, "macro");
+    a.set_sync_view(sync_conflict());
+    assert_eq!(a.overlay.as_ref().unwrap().kind, OverlayKind::MacroConfirm);
+    settle(&mut a);
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(sync_asked(&a));
+    settle(&mut a);
+    press(&mut a, Key::Escape, Mods::NONE);
+    a.set_sync_view(crate::sync::View { conflict: Some("copy".into()), ..sync_conflict() });
+    assert!(a.overlay.is_none());
+}
+
+#[test]
+fn a_sync_conflict_waits_for_the_window_to_get_focus() {
+    let mut a = app();
+    a.on_event(Event::Focus(false));
+    a.set_sync_view(sync_conflict());
+    assert!(a.overlay.is_none());
+    a.on_event(Event::Focus(true));
+    assert!(sync_asked(&a));
+}
+
+#[test]
+fn a_settled_sync_conflict_is_not_asked_any_more() {
+    let mut a = app();
+    a.set_sync_view(sync_conflict());
+    a.set_sync_view(Default::default());
+    assert!(a.overlay.is_none());
+    a.on_event(Event::Focus(false));
+    a.set_sync_view(sync_conflict());
+    a.set_sync_view(Default::default());
+    a.on_event(Event::Focus(true));
+    assert!(a.overlay.is_none());
 }

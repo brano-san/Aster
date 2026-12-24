@@ -175,10 +175,14 @@ pub(crate) fn git_conflict_message(names: &[String]) -> String {
 impl crate::app::App {
     pub fn set_sync_view(&mut self, view: View) {
         if view != self.sync_view {
+            let changed = view.status != self.sync_view.status;
             self.sync_view = view;
             self.refresh_sync_rows();
-            if self.focused && matches!(self.sync_view.status, Status::Error(Issue::HttpConflict(_))) && self.vault_prompt.is_none() {
-                self.open_overlay(crate::overlay::OverlayKind::HttpsConflict);
+            if !matches!(self.sync_view.status, Status::Error(Issue::HttpConflict(_))) {
+                self.withdraw_sync_conflict();
+            } else if changed && !self.sync_conflict_open() {
+                self.sync_conflict_waiting = true;
+                self.offer_sync_conflict();
             }
             self.dirty = true;
         }
