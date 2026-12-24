@@ -295,3 +295,21 @@ fn an_answer_given_during_another_pass_is_asked_for_again() {
     a.set_sync_view(view);
     assert!(sync_asked(&a));
 }
+
+#[test]
+fn a_late_paste_warning_ignores_a_key_on_its_way_but_a_direct_one_listens() {
+    for direct in [false, true] {
+        let mut a = app();
+        if direct {
+            a.note_direct_input(Some(&Event::Char('v')));
+            a.paste("first\nsecond".into());
+            a.note_direct_input(None);
+        } else { a.on_event(Event::Pasted("first\nsecond".into())); }
+        press(&mut a, Key::Enter, Mods::NONE);
+        let wrote = a.take_effects().iter().any(|e| matches!(e, Effect::Write { .. }));
+        assert_eq!((wrote, a.paste_confirm().is_none()), (direct, direct));
+        settle(&mut a);
+        press(&mut a, Key::Escape, Mods::NONE);
+        assert!(a.paste_confirm().is_none());
+    }
+}

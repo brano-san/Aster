@@ -245,6 +245,7 @@ impl App {
         let (preview, line_count) = preview(&text, self.config.terminal.trim_whitespace_on_paste);
         let buttons: &[_] = if line_count > 1 { &[Paste, OneLine, Edit, Cancel] } else { &[Paste, Edit, Cancel] };
         self.paste_confirm = Some(PasteConfirm { text, button: 0, opened_at: self.clock(), reason, buttons, source: None, read: None, targets: self.recipients(&targets), filter_controls, line_count, preview });
+        self.guard_late_prompt(crate::pointer::Owner::Paste);
         self.dirty = true;
     }
 

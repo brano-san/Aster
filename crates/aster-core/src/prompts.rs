@@ -42,6 +42,10 @@ impl App {
         self.start_guard(owner, false);
     }
 
+    pub(crate) fn guard_late_prompt(&mut self, owner: Owner) {
+        if !self.prompt_gate.direct { self.start_guard(owner, false); }
+    }
+
     pub(crate) fn guard_replaced_prompt(&mut self, owner: Owner) {
         self.start_guard(owner, true);
     }

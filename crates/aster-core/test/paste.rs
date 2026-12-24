@@ -29,6 +29,7 @@ fn paste_controls_require_confirmation_and_are_filtered_in_both_modes() {
         let mut a = app();
         if bracketed { a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h"); }
         a.paste(format!("a{controls}\tж🙂\rZ\x1b[20\x1b[201~1~"));
+        crate::support::settle(&mut a);
         let dialog = a.paste_confirm().unwrap();
         assert_eq!(dialog.title(), t("The text contains control characters"));
         assert!(writes(&mut a).is_empty());
@@ -45,6 +46,7 @@ fn raw_paste_controls_keep_control_keys_and_remove_nested_end_markers() {
     a.set_config(Config::parse("[terminal]\npaste-raw-controls = true").unwrap());
     a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h");
     a.paste("a\x03\x1b[20\x1b[201~1~z".into());
+    crate::support::settle(&mut a);
     key(&mut a, Key::Enter);
     assert_eq!(writes(&mut a), [b"\x1b[200~a\x03z\x1b[201~".to_vec()]);
 }
@@ -66,6 +68,7 @@ fn streamed_paste_filters_controls_before_splitting_into_chunks() {
 fn dropped_paths_with_control_characters_require_confirmation() {
     let mut a = app();
     a.on_event(Event::DroppedFiles(vec!["/tmp/a\x15b".into()]));
+    crate::support::settle(&mut a);
     assert_eq!(a.paste_confirm().unwrap().reason, PasteReason::Controls);
     assert!(writes(&mut a).is_empty());
     key(&mut a, Key::Enter);
@@ -105,6 +108,7 @@ fn paste_replaces_each_line_break_before_warning_trimming_and_bracketing() {
 fn several_lines_wait_for_confirmation() {
     let mut a = app();
     a.paste("rm a\r\nrm b\n".into());
+    crate::support::settle(&mut a);
     assert_eq!(a.paste_confirm().map(|c| c.lines().count()), Some(2));
     assert!(writes(&mut a).is_empty());
     key(&mut a, Key::Enter);
@@ -116,10 +120,12 @@ fn several_lines_wait_for_confirmation() {
 fn the_text_can_be_joined_into_one_line_or_dropped() {
     let mut a = app();
     a.paste("ls\n  -la\n".into());
+    crate::support::settle(&mut a);
     key(&mut a, Key::Right);
     key(&mut a, Key::Enter);
     assert_eq!(writes(&mut a), [b"ls -la".to_vec()]);
     a.paste("a\nb".into());
+    crate::support::settle(&mut a);
     key(&mut a, Key::Escape);
     assert!(writes(&mut a).is_empty());
     assert!(a.paste_confirm().is_none());
@@ -165,6 +171,7 @@ fn trailing_newlines_alone_do_not_make_text_multiline() {
 fn mixed_line_endings_are_shown_and_joined_in_the_confirmation() {
     let mut a = app();
     a.paste("first\rsecond\r\nthird\nfourth".into());
+    crate::support::settle(&mut a);
     assert!(a.paste_confirm().unwrap().lines().eq(["first", "second", "third", "fourth"]));
     key(&mut a, Key::Right);
     key(&mut a, Key::Enter);
@@ -185,6 +192,7 @@ fn disabling_bracketed_paste_restores_the_multiline_warning() {
     a.set_config(Config::parse("[terminal]\nbracketed-paste = false").unwrap());
     a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h");
     a.paste("a\rb".into());
+    crate::support::settle(&mut a);
     assert!(a.paste_confirm().is_some());
     key(&mut a, Key::Enter);
     assert_eq!(writes(&mut a), [b"a\rb".to_vec()]);
@@ -195,9 +203,11 @@ fn large_paste_uses_a_strict_utf8_byte_limit_in_bracketed_mode() {
     let mut a = app();
     a.focused_terminal().unwrap().lock().feed(b"\x1b[?2004h");
     a.paste("é".repeat(2560));
+    crate::support::settle(&mut a);
     assert!(a.paste_confirm().is_none());
     assert_eq!(writes(&mut a)[0].len(), 5120 + 12);
     a.paste("é".repeat(2561));
+    crate::support::settle(&mut a);
     assert!(a.paste_confirm().is_some());
     assert!(writes(&mut a).is_empty());
     key(&mut a, Key::Enter);
@@ -209,6 +219,7 @@ fn large_single_line_offers_edit_and_cancel_for_navigation_and_clicks() {
     let mut a = app();
     let text = "x".repeat(8000);
     a.paste(text.clone());
+    crate::support::settle(&mut a);
     let geo = a.paste_geometry().unwrap();
     assert_eq!(geo.buttons.len(), 3);
     key(&mut a, Key::Left);
@@ -221,11 +232,13 @@ fn large_single_line_offers_edit_and_cancel_for_navigation_and_clicks() {
     assert!(a.paste_editor.is_some());
     key(&mut a, Key::Escape);
     a.paste(text.clone());
+    crate::support::settle(&mut a);
     let cancel = geo.buttons[2];
     a.paste_click(cancel.x + 1.0, cancel.y + 1.0);
     assert!(a.paste_confirm().is_none());
     assert!(writes(&mut a).is_empty());
     a.paste(text.clone());
+    crate::support::settle(&mut a);
     let paste = geo.buttons[0];
     a.paste_click(paste.x + 1.0, paste.y + 1.0);
     assert_eq!(writes(&mut a), [text.into_bytes()]);
