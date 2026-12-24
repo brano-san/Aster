@@ -110,6 +110,47 @@ fn line_and_block_selections_and_the_line_fallback() {
 }
 
 #[test]
+fn a_selection_keeps_its_first_and_last_cell_in_every_direction() {
+    const TEXT: &str = "0123456789\r\nabcdefghij\r\nA界BCDEFGHI";
+    for (keys, expected) in [
+        ("v", "f"), ("vhh", "def"), ("vh", "ef"), ("vll", "fgh"), ("vl", "fg"), ("vhl", "f"), ("vhll", "fg"),
+        ("vk", "56789\nabcdef"), ("vj", "fghij\nA界BCD"), ("vkhh", "3456789\nabcdef"), ("vkll", "789\nabcdef"), ("vkj", "f"),
+        ("vb", "abcdef"), ("ve", "fghij"), ("v0", "abcdef"), ("v$", "fghij"),
+        ("V", "abcdefghij\n"), ("Vk", "0123456789\nabcdefghij\n"), ("Vj", "abcdefghij\nA界BCDEFGHI\n"), ("Vkh", "0123456789\nabcdefghij\n"),
+        ("^", "f"), ("^k", "5\nf"), ("^j", "f\nD"), ("^hh", "def"), ("^ll", "fgh"),
+        ("^kh", "45\nef"), ("^kl", "56\nfg"), ("^jh", "ef\nCD"), ("^jl", "fg\nDE"), ("^jhhhh", "bcdef\n界BCD"),
+    ] {
+        let mut a = app(TEXT);
+        a.run(Action::CopyMode);
+        chars(&mut a, "gjlllll");
+        for c in keys.chars() {
+            if c == '^' { key(&mut a, Key::Char('V'), CTRL); } else { chars(&mut a, &c.to_string()); }
+        }
+        chars(&mut a, "y");
+        assert_eq!(clipboard(&mut a), [expected], "{keys}");
+    }
+}
+
+#[test]
+fn a_backward_selection_includes_whole_wide_characters_and_blanks_copy_nothing() {
+    for (start, keys, expected) in [("gll", "vh", "界"), ("gl", "vl", "界"), ("glll", "vhh", "界c"), ("glll", "vhhh", "b界c"), ("gj", "vk", "b界cd\nx"), ("gjl", "^k", "界\ny")] {
+        let mut a = app("b界cd\r\nxyzw");
+        a.run(Action::CopyMode);
+        chars(&mut a, start);
+        for c in keys.chars() {
+            if c == '^' { key(&mut a, Key::Char('V'), CTRL); } else { chars(&mut a, &c.to_string()); }
+        }
+        chars(&mut a, "y");
+        assert_eq!(clipboard(&mut a), [expected], "{start} {keys}");
+    }
+    let mut a = app("text");
+    a.run(Action::CopyMode);
+    chars(&mut a, "$llllvlly");
+    assert_eq!(clipboard(&mut a), Vec::<String>::new());
+    assert!(a.copy_mode.is_none());
+}
+
+#[test]
 fn moving_above_the_screen_scrolls_the_history() {
     let text: String = (0..20).map(|i| format!("row {i}\r\n")).collect();
     let mut a = app(&text);

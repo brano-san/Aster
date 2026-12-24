@@ -104,7 +104,7 @@ impl ResizeAnchor {
         if let (Some(start), Some(kind)) = (self.start, mode.kind) {
             mode.start = start.find(vt).unwrap_or(top);
             vt.start_selection(kind, Point::new(Line(mode.start.0), Column(mode.start.1)), Side::Left);
-            vt.update_selection(Point::new(Line(mode.line), Column(mode.col)), Side::Right);
+            vt.select_cells_to(Point::new(Line(mode.line), Column(mode.col)));
         }
         mode
     }
@@ -248,7 +248,7 @@ impl App {
                 terminal.start_selection(kind, previous, Side::Left);
                 mode.start = (previous.line.0, previous.column.0);
             }
-            terminal.update_selection(Point::new(Line(mode.line), Column(mode.col)), Side::Right);
+            terminal.select_cells_to(Point::new(Line(mode.line), Column(mode.col)));
         }
         drop(terminal);
         self.copy_mode = Some(mode);
@@ -266,7 +266,7 @@ impl App {
         } else {
             let point = Point::new(Line(mode.line), Column(mode.col));
             terminal.start_selection(kind, point, Side::Left);
-            terminal.update_selection(point, Side::Right);
+            terminal.select_cells_to(point);
             mode.kind = Some(kind);
             mode.start = (mode.line, mode.col);
         }
@@ -281,12 +281,13 @@ impl App {
         let text = {
             let mut terminal = terminal.lock();
             let mode = mode.synced(&mut terminal);
-            if self.secret_patterns.is_some() && !terminal.has_selection() {
+            let selected = terminal.has_selection();
+            if self.secret_patterns.is_some() && !selected {
                 let end = line_end(&terminal, mode.line);
                 terminal.start_selection(SelectionType::Simple, Point::new(Line(mode.line), Column(0)), Side::Left);
                 terminal.update_selection(Point::new(Line(mode.line), Column(end)), Side::Right);
             }
-            self.selection_mask(&terminal).text(&terminal).unwrap_or_else(|| terminal.row_text(mode.line).0.trim_end().to_owned())
+            self.selection_mask(&terminal).text(&terminal).unwrap_or_else(|| if selected { String::new() } else { terminal.row_text(mode.line).0.trim_end().to_owned() })
         };
         if !text.is_empty() {
             self.push(Effect::SetPrimarySelection(text.clone()));

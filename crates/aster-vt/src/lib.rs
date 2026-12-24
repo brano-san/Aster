@@ -1094,6 +1094,15 @@ impl Terminal {
         }
     }
 
+    pub fn select_cells_to(&mut self, point: Point) {
+        self.selection_from_buffer_match = false;
+        if let Some(selection) = self.term.selection.as_mut() {
+            selection.update(point, Side::Right);
+            selection.include_all();
+            self.bump();
+        }
+    }
+
     pub fn select_all(&mut self) {
         self.selection_from_buffer_match = false;
         let mut s = Selection::new(SelectionType::Simple, Point::new(self.term.topmost_line(), Column(0)), Side::Left);
