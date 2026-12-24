@@ -11,6 +11,7 @@ enum Wait {
     Output(Arc<AtomicU8>),
     Prompt(u64),
     Confirm,
+    Layer,
     Focus,
 }
 
@@ -29,7 +30,7 @@ impl Running {
     }
 
     pub(crate) fn timer(&self, now: Instant) -> Option<Instant> {
-        if matches!(self.wait, Some(Wait::Confirm)) { return None; }
+        if matches!(self.wait, Some(Wait::Confirm | Wait::Layer)) { return None; }
         let next = now + Duration::from_millis(100);
         Some(self.deadline.map_or(next, |due| due.min(next)))
     }
@@ -142,6 +143,7 @@ impl App {
             Some(Wait::Output(signal)) => signal.load(Ordering::Acquire),
             Some(Wait::Prompt(mark)) => u8::from(terminal.as_ref().is_some_and(|t| t.lock().prompt_serial() != *mark)),
             Some(Wait::Confirm) => 0,
+            Some(Wait::Layer) => u8::from(self.claim_prompt()),
             Some(Wait::Focus) => u8::from(self.focused_pane() == run.pane),
             None => 1,
         };
@@ -176,7 +178,7 @@ impl App {
                 }
                 Step::Confirm(question) if !self.claim_prompt() => {
                     run.steps.push_front(Step::Confirm(question));
-                    run.wait = Some(Wait::Focus);
+                    run.wait = Some(Wait::Layer);
                     break;
                 }
                 Step::Confirm(question) => {

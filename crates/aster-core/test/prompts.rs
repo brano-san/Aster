@@ -197,3 +197,16 @@ fn a_settled_sync_conflict_is_not_asked_any_more() {
     a.on_event(Event::Focus(true));
     assert!(a.overlay.is_none());
 }
+
+#[test]
+fn a_macro_question_behind_a_layer_does_not_redraw_the_window() {
+    let mut a = app();
+    block(&mut a, "vault");
+    arrive(&mut a, "macro");
+    a.dirty = false;
+    for tick in 1..4 { a.advance_macro(a.clock() + Duration::from_millis(100 * tick)); }
+    assert!(!a.dirty);
+    assert!(a.running_macro.as_ref().unwrap().timer(a.clock()).is_none());
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(shown(&a));
+}
