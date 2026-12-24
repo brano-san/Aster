@@ -15,6 +15,7 @@ pub(crate) struct ImportEntry {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ImportPreview {
     pub entries: Vec<ImportEntry>,
+    groups: Vec<String>,
     errors: Vec<String>,
 }
 use aster_vt::Palette;
@@ -135,14 +136,11 @@ impl App {
             return self.warn_read_only_config();
         }
         let mut preview = ImportPreview::default();
-        let mut picks = vec![Pick { label: t("Import").into(), value: "import".into(), ..Default::default() }];
         for (file, text) in files {
             match text.and_then(|text| parse_entries(&file, &text)) {
                 Ok(schemes) => {
-                    for entry in schemes {
-                        picks.push(Pick { label: entry.scheme.name.clone(), group: file.clone(), value: preview.entries.len().to_string(), ..Default::default() });
-                        preview.entries.push(entry);
-                    }
+                    preview.groups.extend(std::iter::repeat_n(file, schemes.len()));
+                    preview.entries.extend(schemes);
                 }
                 Err(error) => preview.errors.push(format!("{}: {error}", stem(&file))),
             }
@@ -150,9 +148,22 @@ impl App {
         if preview.entries.is_empty() {
             return self.finish_scheme_import(&preview);
         }
+        self.scheme_imports.push_back(preview);
+        self.offer_scheme_import();
+    }
+
+    pub(crate) fn offer_scheme_import(&mut self) {
+        if self.scheme_imports.is_empty() || !self.claim_prompt() { return; }
+        let Some(preview) = self.scheme_imports.pop_front() else { return };
+        let mut picks = vec![Pick { label: t("Import").into(), value: "import".into(), ..Default::default() }];
+        picks.extend(preview.entries.iter().zip(&preview.groups).enumerate().map(|(index, (entry, file))| {
+            Pick { label: entry.scheme.name.clone(), group: file.clone(), value: index.to_string(), ..Default::default() }
+        }));
         let mut overlay = Overlay::new(OverlayKind::ImportSchemes, picks).opened(self.clock());
         overlay.scheme_import = Some(Arc::new(preview));
         self.overlay = Some(overlay);
+        self.guard_prompt(crate::pointer::Owner::Overlay);
+        if !self.scheme_imports.is_empty() { self.claim_prompt(); }
         self.dirty = true;
     }
 

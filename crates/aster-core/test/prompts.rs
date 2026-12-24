@@ -7,14 +7,19 @@ use crate::overlay::OverlayKind;
 use crate::support::{press, settle};
 use std::time::Duration;
 
-const SOURCES: [&str; 7] = ["read", "write", "crash", "macro", "probe", "serial", "sync"];
+const SOURCES: [&str; 8] = ["read", "write", "crash", "macro", "probe", "serial", "sync", "schemes"];
 
 fn app() -> App {
     crate::support::ready(crate::config::Config::parse("[terminal]\nclipboard-write = \"ask\"").unwrap())
 }
 
 fn shown(a: &App) -> bool {
-    a.paste_confirm().is_some() || a.close_confirm().is_some() || a.overlay.as_ref().is_some_and(|o| matches!(o.kind, OverlayKind::CrashRecovery | OverlayKind::MacroConfirm | OverlayKind::SerialSpeed(_) | OverlayKind::HttpsConflict))
+    a.paste_confirm().is_some() || a.close_confirm().is_some() || a.overlay.as_ref().is_some_and(|o| matches!(o.kind, OverlayKind::CrashRecovery | OverlayKind::MacroConfirm | OverlayKind::SerialSpeed(_) | OverlayKind::HttpsConflict | OverlayKind::ImportSchemes))
+}
+
+fn scheme_file(name: &str) -> (String, Result<String, String>) {
+    let scheme = crate::scheme_transfer::from_palette(name, &aster_vt::Palette::DARK);
+    (format!("{name}.toml"), Ok(crate::scheme_transfer::export_text(&[scheme])))
 }
 
 fn sync_conflict() -> crate::sync::View {
@@ -36,6 +41,7 @@ fn arrive(a: &mut App, source: &str) {
         }
         "write" => a.program_clipboard_write(pane, "secret".into()),
         "crash" => a.crash_notice(None, true),
+        "schemes" => a.import_scheme_files(vec![scheme_file("night")]),
         "sync" => a.set_sync_view(sync_conflict()),
         "macro" => a.start_macro_steps(vec![Step::Confirm("Continue?".into())]),
         "probe" => {
@@ -312,4 +318,23 @@ fn a_late_paste_warning_ignores_a_key_on_its_way_but_a_direct_one_listens() {
         press(&mut a, Key::Escape, Mods::NONE);
         assert!(a.paste_confirm().is_none());
     }
+}
+
+#[test]
+fn scheme_imports_wait_for_an_open_question_and_none_is_lost() {
+    let mut a = app();
+    arrive(&mut a, "macro");
+    a.import_scheme_files(vec![scheme_file("night")]);
+    a.import_scheme_files(vec![scheme_file("day")]);
+    assert_eq!(a.overlay.as_ref().unwrap().kind, OverlayKind::MacroConfirm);
+    for name in ["night", "day"] {
+        settle(&mut a);
+        press(&mut a, Key::Escape, Mods::NONE);
+        let overlay = a.overlay.as_ref().unwrap();
+        assert_eq!(overlay.kind, OverlayKind::ImportSchemes);
+        assert!(overlay.items.iter().any(|pick| pick.label == name));
+    }
+    settle(&mut a);
+    press(&mut a, Key::Escape, Mods::NONE);
+    assert!(a.overlay.is_none());
 }

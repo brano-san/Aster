@@ -63,6 +63,7 @@ fn scheme_preview_keeps_unchecked_schemes_out_and_cancel_preserves_config() {
     let mut a = app();
     let files = || vec![("night".into(), Ok(XRESOURCES.into())), ("day".into(), Ok(XRESOURCES.into()))];
     a.import_scheme_files(files());
+    crate::support::settle(&mut a);
     a.on_event(crate::input::Event::Key { key: crate::input::Key::Escape, mods: crate::input::Mods::NONE, pressed: true });
     assert!(a.overlay.is_none());
     assert!(a.config.color_schemes.is_empty());

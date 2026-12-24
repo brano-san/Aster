@@ -106,6 +106,7 @@ impl App {
         self.resume_pane_profile_probe();
         self.offer_crash_recovery();
         self.offer_sync_conflict();
+        self.offer_scheme_import();
         self.show_transfer_conflict();
         self.show_next_clipboard_write();
         self.advance_macro(self.clock());
