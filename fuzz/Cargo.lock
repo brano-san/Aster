@@ -106,7 +106,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "aster-core"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "aster-ext",
  "aster-gfx",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "aster-ext"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -143,11 +143,11 @@ dependencies = [
 
 [[package]]
 name = "aster-gfx"
-version = "0.20.0"
+version = "0.20.1"
 
 [[package]]
 name = "aster-platform"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "aster-core",
  "aster-gfx",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "aster-proto"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "base64 0.23.1",
  "regex",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "aster-ssh"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "aster-proto",
  "crossbeam-channel",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "aster-vault"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "aster-vt"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "alacritty_terminal",
  "flate2",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "aster-zmodem"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "crc32fast",
 ]
