@@ -898,7 +898,7 @@ fn import_profiles(scale: Scale) -> Work {
     use aster_core::terminal_import::{Change, Preview, Reply};
     let count = scale.pick(500, 10);
     let profile = Profile::new("local:bench", "Bench", "shell", &[]);
-    Work::new(move || {
+    let prepare = move || {
         let mut app = App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}));
         app.run(Action::ImportTerminalSettings);
         let id = app.take_effects().into_iter().find_map(|effect| match effect {
@@ -908,6 +908,9 @@ fn import_profiles(scale: Scale) -> Work {
         let mut preview = Preview::default();
         for _ in 0..count { preview.add(Change::Profile(Box::new(profile.clone())), "local"); }
         app.terminal_import_ready(id, Ok(Reply::Preview(preview)));
+        app
+    };
+    prompted(scale, prepare, move |app| {
         app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
         assert_eq!(app.config().profiles.len(), count);
         black_box(app.take_effects());
@@ -1075,6 +1078,18 @@ fn palette_reopen(scale: Scale) -> Work {
     }, |scene| scene.app.run(Action::CommandSelector))
 }
 
+fn prompted(scale: Scale, prepare: impl Fn() -> App + 'static, mut op: impl FnMut(&mut App) + 'static) -> Work {
+    let stock = scale.pick(32, 1);
+    let next = move |apps: &mut Vec<App>| {
+        apps.pop();
+        if apps.is_empty() {
+            apps.extend((0..stock).map(|_| prepare()));
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+    };
+    Work::prepared(Vec::new(), next, move |apps| op(apps.last_mut().unwrap()))
+}
+
 fn reimport_profiles(scale: Scale) -> Work {
     use aster_core::terminal_import::{Change, Preview, Reply};
     let count = scale.pick(500, 10);
@@ -1095,7 +1110,7 @@ fn reimport_profiles(scale: Scale) -> Work {
         app.terminal_import_ready(id, Ok(Reply::Preview(preview)));
         app
     };
-    Work::prepared(prepare(), move |app| *app = prepare(), move |app| {
+    prompted(scale, prepare, move |app| {
         app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
         assert_eq!(app.config().profiles.len(), count * 2);
         black_box(app.take_effects());
@@ -1431,19 +1446,18 @@ fn config_receive_windows(scale: Scale) -> Work {
 }
 
 fn scheme_import_duplicates(scale: Scale) -> Work {
-    let scene = Scene::new(scale, Frame::Steady);
     let count = scale.pick(256, 8);
     let colors = ["'#777777'"; 16].join(",");
     let text = format!("[[color-schemes]]\nname = 'Repeated'\nforeground = '#ffffff'\nbackground = '#222222'\ncolors = [{colors}]\n").repeat(count);
-    let config = scene.app.config().clone();
-    Work::prepared(scene, move |scene| {
-        scene.app.set_config(config.clone());
-        scene.app.take_effects();
-    }, move |scene| {
-        scene.app.import_scheme_files(vec![("source.toml".into(), Ok(text.clone()))]);
-        scene.app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
-        assert_eq!(scene.app.config().color_schemes.len(), count);
-        black_box(scene.app.take_effects());
+    let prepare = move || {
+        let mut app = App::new(Config::default(), Vec::new(), true, None, Arc::new(|| {}));
+        app.import_scheme_files(vec![("source.toml".into(), Ok(text.clone()))]);
+        app
+    };
+    prompted(scale, prepare, move |app| {
+        app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+        assert_eq!(app.config().color_schemes.len(), count);
+        black_box(app.take_effects());
     })
 }
 
@@ -1698,7 +1712,7 @@ fn import_duplicate_settings(scale: Scale) -> Work {
         app.terminal_import_ready(id, Ok(Reply::Preview(preview)));
         app
     };
-    Work::prepared(prepare(), move |app| *app = prepare(), move |app| {
+    prompted(scale, prepare, move |app| {
         app.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
         assert_eq!(app.config().color_schemes.len(), count);
     })
