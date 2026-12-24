@@ -19,7 +19,7 @@ fn app() -> (App, PaneId) {
 }
 
 fn prompt(changed_line: Option<usize>) -> HostKeyPrompt {
-    HostKeyPrompt { id: 7, host: "me@box".into(), algorithm: "ssh-ed25519".into(), fingerprint: "SHA256:abc".into(), known_hosts: "/home/me/.ssh/known_hosts".into(), changed_line }
+    HostKeyPrompt { id: 7, host: "me@box".into(), algorithm: "ssh-ed25519".into(), fingerprint: "SHA256:abc".into(), known_hosts: "/home/me/.ssh/known_hosts".into(), changed_line, other_key: None }
 }
 
 fn key(a: &mut App, key: Key, mods: Mods) {
@@ -128,4 +128,18 @@ fn a_host_key_question_ignores_a_key_already_on_its_way() {
     crate::support::settle(&mut a);
     key(&mut a, Key::Enter, Mods::NONE);
     assert_eq!(answers(&mut a), [HostKeyDecision::Once]);
+}
+
+#[test]
+fn a_key_of_another_type_names_the_stored_one_and_defaults_to_cancel() {
+    let (mut a, pane) = app();
+    let stored = aster_proto::ssh::StoredHostKey { algorithm: "ecdsa-sha2-nistp256".into(), line: 9 };
+    a.ssh_event(pane, SshEvent::HostKey(HostKeyPrompt { other_key: Some(stored), ..prompt(None) }));
+    let panel = &a.ssh_host_keys[&pane];
+    assert_eq!(panel.buttons(), [Button::Copy, Button::Once, Button::Trust, Button::Cancel]);
+    assert!(panel.text_before().contains("ecdsa-sha2-nistp256") && panel.text_before().contains("ssh-ed25519"));
+    assert!(panel.text_after().contains("line 9"));
+    crate::support::settle(&mut a);
+    key(&mut a, Key::Enter, Mods::NONE);
+    assert_eq!(answers(&mut a), [HostKeyDecision::Cancel]);
 }

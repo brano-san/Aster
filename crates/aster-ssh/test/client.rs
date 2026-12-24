@@ -246,6 +246,31 @@ fn a_changed_host_key_offers_the_panel_and_cancel_keeps_the_stored_key() {
 }
 
 #[test]
+fn a_key_of_another_type_for_a_known_host_is_named_in_the_question() {
+    let ecdsa = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFXqgAz6EtrTW3O/ArVNpC45Nwe2CJqi8wa4pUj112bJTXsg53Fre5cbbyPKJK2HlljyOyoUWQ1PTeahF3lkwC8=";
+    for panel in [true, false] {
+        let (port, _server_port) = serve();
+        let dir = temp_ssh_dir();
+        let stored = format!("# note\n[127.0.0.1]:{port} {ecdsa}\n");
+        std::fs::write(dir.join("known_hosts"), &stored).unwrap();
+        let mut req = request(format!("ann@127.0.0.1:{port}"), dir.clone());
+        req.interactive_panel = panel;
+        let mut pane = Pane { conn: start(req), seen: String::new() };
+        if panel {
+            let prompt = pane.answer_host_key(crate::console::HostKeyDecision::Cancel);
+            assert_eq!(prompt.changed_line, None);
+            assert_eq!(prompt.other_key, Some(crate::console::StoredHostKey { algorithm: "ecdsa-sha2-nistp256".into(), line: 2 }));
+        } else {
+            pane.wait_for("has a ecdsa-sha2-nistp256 key for this host");
+            pane.wait_for("(yes/no)?");
+            pane.send("no\r");
+        }
+        assert_eq!(pane.exit(), FAILED);
+        assert_eq!(std::fs::read_to_string(dir.join("known_hosts")).unwrap(), stored);
+    }
+}
+
+#[test]
 fn replacing_a_changed_host_key_rewrites_only_its_line() {
     let (port, _server_port) = serve();
     let (mut pane, dir, _) = changed_key_pane(port);

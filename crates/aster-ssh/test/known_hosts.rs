@@ -2,6 +2,7 @@ use super::*;
 use crate::test_server::{temp_ssh_dir, CLIENT_PUB};
 
 const HOST_PUB: &str = include_str!("keys/host.pub");
+const ECDSA_PUB: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFXqgAz6EtrTW3O/ArVNpC45Nwe2CJqi8wa4pUj112bJTXsg53Fre5cbbyPKJK2HlljyOyoUWQ1PTeahF3lkwC8=";
 
 fn key(text: &str) -> PublicKey {
     PublicKey::from_openssh(text.trim()).unwrap()
@@ -231,4 +232,19 @@ fn an_unreadable_revocation_refuses_the_connection() {
     }
     let path = known_hosts(&format!("@revoked other\n|1|broken ssh-ed25519 AAAA\n{trusted}"));
     assert_eq!(check("box", 22, &key(HOST_PUB), &path).unwrap(), Known::Trusted);
+}
+
+#[test]
+fn a_known_host_with_a_key_of_another_type_is_not_an_unknown_host() {
+    let text = format!("# note\nbox {ECDSA_PUB}\n");
+    let path = known_hosts(&text);
+    assert_eq!(check("box", 22, &key(HOST_PUB), &path).unwrap(), Known::OtherType { line: 2, algorithm: "ecdsa-sha2-nistp256".into() });
+    assert_eq!(check("other", 22, &key(HOST_PUB), &path).unwrap(), Known::Unknown);
+    learn("box", 22, &key(HOST_PUB), &path).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().starts_with(&text));
+    for text in [HOST_PUB, ECDSA_PUB] { assert_eq!(check("box", 22, &key(text), &path).unwrap(), Known::Trusted); }
+    let path = known_hosts(&format!("box {ECDSA_PUB}\nbox {}\n", CLIENT_PUB.trim()));
+    assert!(matches!(check("box", 22, &key(HOST_PUB), &path).unwrap(), Known::Changed { line: 2, .. }));
+    let path = known_hosts(&format!("@revoked box {ECDSA_PUB}\n@cert-authority box {ECDSA_PUB}\n"));
+    assert_eq!(check("box", 22, &key(HOST_PUB), &path).unwrap(), Known::Unknown);
 }

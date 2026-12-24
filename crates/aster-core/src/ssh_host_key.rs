@@ -59,7 +59,7 @@ pub(crate) struct Geometry {
 
 impl Panel {
     fn new(prompt: HostKeyPrompt, opened_at: Instant) -> Self {
-        let focus = if prompt.changed_line.is_some() { CHANGED.len() - 1 } else { 1 };
+        let focus = if prompt.changed_line.is_some() || prompt.other_key.is_some() { CHANGED.len() - 1 } else { 1 };
         Self { prompt, opened_at, focus, rows: Cell::new((2, 2)), button_widths: RefCell::new(Vec::new()) }
     }
 
@@ -79,6 +79,9 @@ impl Panel {
         let host = &self.prompt.host;
         let lead = if self.changed() {
             tf("The host key of {host} has changed. Someone could be intercepting the connection, or the key was replaced.", &[("host", host)])
+        } else if let Some(stored) = &self.prompt.other_key {
+            tf("{host} already has a {stored} key in the list of known hosts, but the server offered a {algorithm} key. The server may have a new key, or someone could be intercepting the connection. Check the fingerprint with the server's administrator.",
+                &[("host", host), ("stored", &stored.algorithm), ("algorithm", &self.prompt.algorithm)])
         } else {
             tf("{host} is not in the list of known hosts yet. Check the fingerprint with the server's administrator.", &[("host", host)])
         };
@@ -86,6 +89,9 @@ impl Panel {
     }
 
     pub(crate) fn text_after(&self) -> String {
+        if let Some(stored) = &self.prompt.other_key {
+            return tf("The stored key is on line {line} of {path}. Trust and connect adds the new key and keeps the stored one. Connect once keeps it for this connection only.", &[("line", &stored.line.to_string()), ("path", &self.prompt.known_hosts)]);
+        }
         match self.prompt.changed_line {
             Some(line) => tf("The stored key is on line {line} of {path}. Replace and connect writes the new key in its place. Connect once leaves the file as it is.", &[("line", &line.to_string()), ("path", &self.prompt.known_hosts)]),
             None => tf("Trust and connect adds the key to {path}. Connect once keeps it for this connection only.", &[("path", &self.prompt.known_hosts)]),

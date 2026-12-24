@@ -1042,12 +1042,17 @@ impl client::Handler for Client {
         let fingerprint = key.fingerprint(HashAlg::Sha256);
         let (host, port, public, path) = (self.host.clone(), self.port, key.clone(), self.known_hosts.clone());
         let checked = crate::file_work::run(move || crate::known_hosts::check(&host, port, &public, &path)).await.map_err(std::io::Error::other)?;
+        let mut other_key = None;
         let (changed_line, snapshot) = match checked {
             Ok(Known::Trusted) => {
                 self.accepted = Some(key.clone());
                 return Ok(true);
             }
             Ok(Known::Unknown) => (None, None),
+            Ok(Known::OtherType { line, algorithm }) => {
+                other_key = Some(crate::console::StoredHostKey { algorithm, line });
+                (None, None)
+            }
             Ok(Known::Revoked { line }) => {
                 if let Some(Ok(c)) = console.as_ref().map(|c| c.try_lock()) {
                     c.error(&format!(
@@ -1069,7 +1074,7 @@ impl client::Handler for Client {
         };
         let Some(Ok(mut c)) = console.as_ref().map(|c| c.try_lock()) else { return Ok(false) };
         let decision = if c.has_panel() {
-            let prompt = self.host_key_prompt(key, &fingerprint, changed_line);
+            let prompt = self.host_key_prompt(key, &fingerprint, changed_line, other_key);
             let id = prompt.id;
             c.show_host_key(prompt);
             loop {
@@ -1100,6 +1105,14 @@ impl client::Handler for Client {
                 self.label(),
                 key.algorithm()
             ));
+            if let Some(stored) = other_key {
+                c.warn(&format!(
+                    "The list of known hosts has a {} key for this host, but the server offered a key of another type.\nSomeone could be intercepting the connection, or the host key was replaced.\nThe stored key is on line {} of {}.",
+                    stored.algorithm,
+                    stored.line,
+                    self.known_hosts.display()
+                ));
+            }
             self.typed_host_key_answer(&mut c).await?
         };
         if !decision.accepts() {
@@ -1129,7 +1142,7 @@ impl client::Handler for Client {
 }
 
 impl Client {
-    fn host_key_prompt(&self, key: &PublicKey, fingerprint: &impl std::fmt::Display, changed_line: Option<usize>) -> crate::console::HostKeyPrompt {
+    fn host_key_prompt(&self, key: &PublicKey, fingerprint: &impl std::fmt::Display, changed_line: Option<usize>, other_key: Option<crate::console::StoredHostKey>) -> crate::console::HostKeyPrompt {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         crate::console::HostKeyPrompt {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1138,6 +1151,7 @@ impl Client {
             fingerprint: fingerprint.to_string(),
             known_hosts: self.known_hosts.display().to_string(),
             changed_line,
+            other_key,
         }
     }
 

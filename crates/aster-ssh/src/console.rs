@@ -1,5 +1,5 @@
 use aster_proto::input::{InputMode, InputProcessor};
-pub use aster_proto::ssh::{HostKeyAnswer, HostKeyDecision, HostKeyPrompt, InteractiveAnswer, InteractiveChallenge, SshEvent, InteractivePrompt};
+pub use aster_proto::ssh::{HostKeyAnswer, HostKeyDecision, HostKeyPrompt, InteractiveAnswer, InteractiveChallenge, SshEvent, StoredHostKey, InteractivePrompt};
 use crossbeam_channel::Sender;
 use tokio::sync::mpsc::UnboundedReceiver;
 

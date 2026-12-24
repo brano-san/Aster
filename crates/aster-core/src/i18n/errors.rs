@@ -68,6 +68,9 @@ pub fn ssh_error(message: &str) -> String {
     if let Some(host) = message.strip_suffix(" presented a host certificate; only plain host keys are supported.") {
         return tf("{host} presented a host certificate; only plain host keys are supported.", &[("host", host)]);
     }
+    if let Some(algorithm) = message.strip_prefix("The list of known hosts has a ").and_then(|s| s.strip_suffix(" key for this host, but the server offered a key of another type.")) {
+        return tf("The list of known hosts has a {algorithm} key for this host, but the server offered a key of another type.", &[("algorithm", algorithm)]);
+    }
     let fingerprint = message.strip_prefix("The ").unwrap_or(message);
     if let Some((algorithm, digest)) = fingerprint.strip_suffix('.').and_then(|s| s.split_once(" key fingerprint is ")) {
         return tf("The {algorithm} key fingerprint is {fingerprint}.", &[("algorithm", algorithm), ("fingerprint", digest)]);

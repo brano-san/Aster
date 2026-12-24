@@ -12,6 +12,7 @@ const BYTE_ORDER_MARK: &[u8] = "\u{feff}".as_bytes();
 pub(crate) enum Known {
     Trusted,
     Unknown,
+    OtherType { line: usize, algorithm: String },
     Revoked { line: usize },
     Changed { line: usize, snapshot: Vec<u8> },
 }
@@ -82,8 +83,10 @@ pub(crate) fn check(host: &str, port: u16, key: &PublicKey, path: &Path) -> Resu
     }
     let mut plain = entries.iter().filter(|entry| !entry.revoked);
     if plain.clone().any(|entry| same(&entry)) { return Ok(Known::Trusted); }
-    let Some(line) = plain.find(|entry| entry.key.algorithm() == key.algorithm()).map(|entry| entry.line) else { return Ok(Known::Unknown) };
-    Ok(Known::Changed { line, snapshot })
+    if let Some(entry) = plain.clone().find(|entry| entry.key.algorithm() == key.algorithm()) {
+        return Ok(Known::Changed { line: entry.line, snapshot });
+    }
+    Ok(plain.next().map_or(Known::Unknown, |entry| Known::OtherType { line: entry.line, algorithm: entry.key.algorithm().to_string() }))
 }
 
 fn host_name(host: &str, port: u16) -> String {
@@ -145,7 +148,7 @@ pub(crate) fn learn(host: &str, port: u16, key: &PublicKey, path: &Path) -> Resu
                 Known::Trusted => return Ok(()),
                 Known::Revoked { .. } => return Err(io::Error::other("host key is revoked").into()),
                 Known::Changed { .. } => return Err(io::Error::other("host key file changed").into()),
-                Known::Unknown => {}
+                Known::Unknown | Known::OtherType { .. } => {}
             }
             let mut contents = snapshot.clone();
             append_entry(&mut contents, &name, key)?;

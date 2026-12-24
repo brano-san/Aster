@@ -126,6 +126,13 @@ pub struct HostKeyPrompt {
     pub fingerprint: String,
     pub known_hosts: String,
     pub changed_line: Option<usize>,
+    pub other_key: Option<StoredHostKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredHostKey {
+    pub algorithm: String,
+    pub line: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
