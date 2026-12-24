@@ -3,6 +3,7 @@ tag="$GITHUB_REF_NAME"
 version="${tag#v}"
 if [[ -z "$ASTER_UPDATE_KEY" ]]; then
   jq -e 'all(.assets[]; .name != "latest.json")' release.json >/dev/null
+  echo "metadata=false" >> "$GITHUB_OUTPUT"
   echo "::notice::No ASTER_UPDATE_KEY: publishing without update metadata"
   exit 0
 fi
@@ -12,3 +13,4 @@ ASTER_UPDATE_PUBLIC_KEY="$public_key" "$sign" manifest "$version" "$(date -u +%Y
 env -u ASTER_UPDATE_KEY "$sign" description manifest.json history.jsonl > description.json
 jq -e '(.platforms | keys) == ["linux-x86_64","windows-x86_64"] and (.history | type) == "array"' description.json >/dev/null
 mv description.json latest.json
+echo "metadata=true" >> "$GITHUB_OUTPUT"

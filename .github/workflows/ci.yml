@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ startsWith(github.ref, 'refs/tags/v') && format('release-{0}', github.ref) || format('run-{0}', github.run_id) }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: "0"
@@ -153,7 +156,7 @@ jobs:
       - shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          if ("${{ github.ref_type }}" -eq "tag" -and "v$version" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} does not match the workspace version $version" }
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and "v$version" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME does not match the workspace version $version" }
           $console = Join-Path $env:RUNNER_TEMP 'console'
           & .github/console-files.ps1 -Destination $console
           cargo run --locked -p aster-notices -- x86_64-pc-windows-msvc (Join-Path $console 'THIRD-PARTY-LICENSES.txt')
@@ -249,14 +252,50 @@ jobs:
           path: target/debug/aster-sign
           if-no-files-found: error
 
-  release:
-    concurrency: release-${{ github.ref }}
+  draft:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows, linux, deps-isolation, windows-package, linux-package, signing-tool]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      published: ${{ steps.draft.outputs.published }}
+      packages: ${{ steps.draft.outputs.packages }}
+    steps:
+      - name: actions/checkout v5.1.0
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: aster-*
+          merge-multiple: true
+      - name: Prepare the draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash .github/release/draft.sh
+      - name: actions/upload-artifact v7.0.2
+        if: steps.draft.outputs.published == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-draft
+          path: |
+            release.json
+            notes.txt
+            history.jsonl
+          if-no-files-found: error
+
+  sign:
+    if: needs.draft.outputs.published == 'false'
+    needs: [draft]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      metadata: ${{ steps.sign.outputs.metadata }}
     steps:
       - name: actions/checkout v5.1.0
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -270,26 +309,54 @@ jobs:
       - name: actions/download-artifact v8.0.2
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
+          name: release-draft
+      - name: actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
           name: signing-tool
           path: signing-tool
       - name: Check the packages
         run: |
           chmod +x signing-tool/aster-sign
           signing-tool/aster-sign bundle "${GITHUB_REF_NAME#v}"
-      - name: Prepare the draft release
-        id: draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: bash .github/release/draft.sh
       - name: Sign the update metadata
-        if: steps.draft.outputs.published == 'false'
+        id: sign
         env:
           ASTER_UPDATE_KEY: ${{ secrets.ASTER_UPDATE_KEY }}
         run: bash .github/release/sign.sh
+      - name: actions/upload-artifact v7.0.2
+        if: steps.sign.outputs.metadata == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: update-metadata
+          path: latest.json
+          if-no-files-found: error
+
+  publish:
+    if: needs.draft.outputs.published == 'false'
+    needs: [draft, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: actions/checkout v5.1.0
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: aster-*
+          merge-multiple: true
+      - name: actions/download-artifact v8.0.2
+        if: needs.sign.outputs.metadata == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: update-metadata
       - name: Publish the release
-        if: steps.draft.outputs.published == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PACKAGES: ${{ needs.draft.outputs.packages }}
         run: bash .github/release/publish.sh
