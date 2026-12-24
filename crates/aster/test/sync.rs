@@ -749,3 +749,44 @@ fn newer_settings_survive_a_failed_write_after_a_late_delivery() {
         assert_eq!(opacity(&other_machine(&dir, repository).read("Shared").unwrap().unwrap()), 0.6, "{case}");
     }
 }
+
+#[test]
+fn git_sync_waits_until_another_process_finishes_its_operation() {
+    let dir = TempDir::new();
+    let config = automatic_git(&dir.0, "unused", 0.5);
+    fs::write(dir.0.join("sync-repo"), "not a checkout").unwrap();
+    let held = lock_file(&dir.0.join("sync-repo.lock")).unwrap();
+    let polls = std::cell::Cell::new(0);
+    let waiting = crate::command_output::within(Duration::from_secs(30), move || { polls.set(polls.get() + 1); polls.get() > 20 }, || automatic_pass(&dir.0, &config.sync));
+    assert!(matches!(waiting, Err(Issue::Changed)));
+    drop(held);
+    assert!(matches!(automatic_pass(&dir.0, &config.sync), Err(Issue::StorePath)));
+}
+
+const LOCK_OWNER: &str = "ASTER_SYNC_TEST_LOCK";
+
+#[test]
+fn a_killed_process_does_not_keep_the_git_sync_lock() {
+    use std::io::BufRead;
+    let dir = TempDir::new();
+    let config = automatic_git(&dir.0, "unused", 0.5);
+    fs::write(dir.0.join("sync-repo"), "not a checkout").unwrap();
+    let lock = dir.0.join("sync-repo.lock");
+    let mut owner = Command::new(std::env::current_exe().unwrap()).args(["--exact", "sync::tests::git_sync_lock_owner", "--nocapture"])
+        .env(LOCK_OWNER, &lock).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let locked = io::BufReader::new(owner.stdout.take().unwrap()).lines().any(|line| line.unwrap().contains("locked"));
+    let refused = try_lock_file(&lock).unwrap().is_none();
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    assert!(locked && refused);
+    assert!(lock.exists());
+    assert!(matches!(automatic_pass(&dir.0, &config.sync), Err(Issue::StorePath)));
+}
+
+#[test]
+fn git_sync_lock_owner() {
+    let Some(path) = std::env::var_os(LOCK_OWNER) else { return };
+    let _held = lock_file(Path::new(&path)).unwrap();
+    println!("locked");
+    io::stdin().read_line(&mut String::new()).unwrap();
+}

@@ -117,6 +117,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
     };
     let initial = if operation == Operation::List { None } else { Some(load()?) };
     let dir = path.parent().ok_or(Issue::Unavailable)?;
+    let _git_lock = (preferences.backend == Backend::Git).then(|| lock_file(&dir.join("sync-repo.lock"))).transpose()?;
     let store = match preferences.backend {
         Backend::Folder => Store::folder(Path::new(preferences.folder.trim()))?,
         Backend::Git => Store::git(dir, preferences.repository.trim())?,
@@ -233,6 +234,25 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
     }
     report.entries = store.list()?;
     Ok(report)
+}
+
+fn try_lock_file(path: &Path) -> io::Result<Option<fs::File>> {
+    #[cfg(windows)]
+    use aster_platform_windows::config_lock::try_lock;
+    #[cfg(target_os = "linux")]
+    use aster_platform_linux::config_lock::try_lock;
+    try_lock(path)
+}
+
+fn lock_file(path: &Path) -> Result<fs::File, Issue> {
+    loop {
+        crate::command_output::check().map_err(|_| Issue::Changed)?;
+        if let Some(lock) = try_lock_file(path)? {
+            crate::command_output::check().map_err(|_| Issue::Changed)?;
+            return Ok(lock);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 struct Store {
@@ -616,19 +636,7 @@ impl Store {
 
     fn lock_mutation(&self) -> Result<Option<fs::File>, Issue> {
         if self.git { return Ok(None); }
-        #[cfg(windows)]
-        use aster_platform_windows::config_lock::try_lock;
-        #[cfg(target_os = "linux")]
-        use aster_platform_linux::config_lock::try_lock;
-        let lock_path = self.root.parent().ok_or(Issue::StorePath)?.join(".aster-sync.lock");
-        loop {
-            crate::command_output::check().map_err(|_| Issue::Changed)?;
-            if let Some(lock) = try_lock(&lock_path)? {
-                crate::command_output::check().map_err(|_| Issue::Changed)?;
-                return Ok(Some(lock));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        lock_file(&self.root.parent().ok_or(Issue::StorePath)?.join(".aster-sync.lock")).map(Some)
     }
 
     fn write_snapshot(&self, name: &str, text: &str, new: bool, machine: &str, expected: Option<Option<&str>>) -> Result<(), Issue> {
