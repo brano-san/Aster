@@ -1,4 +1,7 @@
 use super::*;
+use crate::config::LinkModifier;
+use crate::view;
+use aster_vt::SelectionType;
 use crate::config::SchemeMode;
 
 #[test]
