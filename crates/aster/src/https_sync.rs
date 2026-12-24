@@ -21,6 +21,25 @@ fn automatic(remote: &Document, baseline: Option<&Baseline>, local_hash: &str, p
     sync::decide(u64::from(base.local != local_hash), u64::from(remote.tag.is_none() || remote.tag != base.tag), 0)
 }
 
+#[derive(Serialize, Deserialize)]
+struct Sent {
+    text: String,
+    local: String,
+    target: String,
+}
+
+fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<Option<T>>, Issue> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).inspect_err(|error| tracing::warn!("unreadable sync state: {error}")).ok())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save(path: &Path, value: &impl Serialize) -> Result<(), Issue> {
+    crate::sync::atomic_write(path, &serde_json::to_string(value).map_err(|error| Issue::Io(error.to_string()))?)
+}
+
 struct Document { text: String, tag: Option<String> }
 
 fn digest(value: &str) -> String {
@@ -106,16 +125,25 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
     let fingerprint = |text| sync::extract_at(text, &prefs.parts, "", 0).map(|s| digest(&s)).map_err(Issue::Snapshot);
     let local_hash = fingerprint(&local)?;
     let state_path = path.with_file_name(format!("sync-https-{}.json", digest(url)));
-    let baseline: Option<Baseline> = match std::fs::read(&state_path) {
-        Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| Issue::Io(e.to_string()))?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
+    let sent_path = path.with_file_name(format!("sync-https-{}.pending.json", digest(url)));
+    let state = load::<Baseline>(&state_path)?;
+    let sent = load::<Sent>(&sent_path)?.flatten().filter(|sent| sent.target == target(prefs));
+    let delivered = remote.as_ref().and_then(|doc| sent.filter(|sent| sent.text == digest(&doc.text))
+        .map(|sent| Baseline { tag: doc.tag.clone(), local: sent.local, target: sent.target }));
+    let damaged = matches!(state, Some(None)) && delivered.is_none();
+    if let Some(base) = &delivered {
+        check()?;
+        save(&state_path, base)?;
+    }
+    let received = delivered.is_some();
+    let baseline = delivered.or(state.flatten());
+    let same = remote.as_ref().is_some_and(|doc| sync::same_snapshot(&doc.text, &snapshot));
     let remote_tag = remote.as_ref().and_then(|d| d.tag.clone());
     let direction = match &operation {
         Operation::Download(_) => sync::Direction::Download,
+        Operation::Upload { .. } if damaged && remote.is_some() && !same => sync::Direction::Conflict,
         Operation::Upload { .. } | Operation::KeepLocal(_) => sync::Direction::Upload,
-        Operation::Automatic if remote.as_ref().is_some_and(|d| sync::same_snapshot(&d.text, &snapshot)) => sync::Direction::Nothing,
+        Operation::Automatic if same => sync::Direction::Nothing,
         Operation::Automatic => match (&remote, &baseline) {
             (None, _) => sync::Direction::Upload,
             (Some(doc), base) => automatic(doc, base.as_ref(), &local_hash, prefs),
@@ -136,10 +164,12 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
                 Operation::KeepLocal(value) => value.as_deref(),
                 _ => baseline.as_ref().and_then(|b| b.tag.as_deref()).or(tag.as_deref()),
             };
+            check()?;
+            save(&sent_path, &Sent { text: digest(&snapshot), local: local_hash.clone(), target: target(prefs) })?;
             tag = write(&request, &snapshot, expected)?;
             local.clone()
         }
-        sync::Direction::Nothing if baseline.as_ref().is_some_and(|b| b.local == local_hash && b.tag == tag && b.target == target(prefs)) => return Ok(Report::default()),
+        sync::Direction::Nothing if !received && baseline.as_ref().is_some_and(|b| b.local == local_hash && b.tag == tag && b.target == target(prefs)) => return Ok(Report::default()),
         sync::Direction::Nothing => local.clone(),
     };
     let merged = sync::checkpoint(&merged, now).map_err(Issue::Snapshot)?;
@@ -147,7 +177,11 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
     crate::config_file::with_access(access, |guard| guard.save_sync(path, &local, &merged))?;
     let state = Baseline { tag, local: fingerprint(&merged)?, target: target(prefs) };
     check()?;
-    crate::sync::atomic_write(&state_path, &serde_json::to_string(&state).map_err(|e| Issue::Io(e.to_string()))?)?;
+    save(&state_path, &state)?;
+    match std::fs::remove_file(&sent_path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
     Ok(Report { saved: Some(now), applied, ..Default::default() })
 }
 

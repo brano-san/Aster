@@ -86,3 +86,133 @@ fn cancelled_https_upload_does_not_resume_when_target_returns() {
         }
     }
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Answer { Normal, Lost, Refused }
+
+struct Fixture {
+    dir: crate::test_dir::TestDir,
+    prefs: Preferences,
+    stored: RefCell<Option<(String, u32)>>,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let dir = crate::test_dir::TestDir::new(name);
+        let prefs = Preferences { backend: sync::Backend::Https, url: "https://sync.example/config".into(), name: "Shared".into(),
+            parts: vec![sync::Part::Appearance], automatic: true, ..Default::default() };
+        let fixture = Self { dir, prefs, stored: RefCell::new(None) };
+        let mut config = aster_core::config::Config { sync: fixture.prefs.clone(), ..Default::default() };
+        config.appearance.opacity = 0.4;
+        std::fs::write(fixture.config(), config.to_text()).unwrap();
+        fixture
+    }
+
+    fn config(&self) -> std::path::PathBuf { self.dir.join("config.toml") }
+
+    fn state(&self) -> std::path::PathBuf { self.dir.join(format!("sync-https-{}.json", digest(&self.prefs.url))) }
+
+    fn set_local(&self, opacity: f32) {
+        let mut config = aster_core::config::Config::parse(&std::fs::read_to_string(self.config()).unwrap()).unwrap();
+        config.appearance.opacity = opacity;
+        std::fs::write(self.config(), config.to_text()).unwrap();
+    }
+
+    fn local(&self) -> f32 {
+        aster_core::config::Config::parse(&std::fs::read_to_string(self.config()).unwrap()).unwrap().appearance.opacity
+    }
+
+    fn set_remote(&self, opacity: f32) {
+        let text = sync::extract_at(&format!("[appearance]\nopacity = {opacity}\n"), &self.prefs.parts, "Laptop", 7).unwrap();
+        self.store(text);
+    }
+
+    fn store(&self, text: String) {
+        let mut stored = self.stored.borrow_mut();
+        let version = stored.as_ref().map_or(1, |(_, version)| version + 1);
+        *stored = Some((text, version));
+    }
+
+    fn remote(&self) -> f32 {
+        let text = sync::merge("", &self.stored.borrow().as_ref().unwrap().0, &self.prefs.parts).unwrap();
+        aster_core::config::Config::parse(&text).unwrap().appearance.opacity
+    }
+
+    fn sync(&self, operation: Operation, answer: Answer) -> Result<Report, Issue> {
+        exchange(&self.config(), &Mutex::default(), "Desk", &self.prefs, operation, |method, headers, body| {
+            let tag = self.stored.borrow().as_ref().map(|(_, version)| format!("\"{version}\""));
+            let fields = |tag: Option<String>| tag.map(|tag| ("ETag".to_owned(), tag)).into_iter().collect();
+            if method == "GET" {
+                let text = self.stored.borrow().as_ref().map(|(text, _)| text.clone().into_bytes());
+                return Ok(text.map_or((404, vec![], vec![]), |text| (200, fields(tag), text)));
+            }
+            let expected = headers.iter().find(|(name, _)| name == "If-Match").map(|(_, value)| value.clone());
+            if expected != tag { return Ok((412, vec![], vec![])); }
+            if answer == Answer::Refused { return Ok((500, vec![], vec![])); }
+            self.store(String::from_utf8(body.to_vec()).unwrap());
+            if answer == Answer::Lost { return Err(Issue::Transport); }
+            Ok((200, fields(self.stored.borrow().as_ref().map(|(_, version)| format!("\"{version}\""))), vec![]))
+        })
+    }
+
+    fn automatic(&self) -> Result<Report, Issue> { self.sync(Operation::Automatic, Answer::Normal) }
+}
+
+#[test]
+fn an_upload_whose_answer_was_lost_is_recognized_as_our_own() {
+    for (synced_before, refused, manual) in [(false, false, false), (true, false, false), (true, true, false), (true, true, true)] {
+        let case = format!("synced before {synced_before}, refused {refused}, manual {manual}");
+        let fixture = Fixture::new("https-lost");
+        if synced_before { fixture.automatic().unwrap(); }
+        fixture.set_local(0.5);
+        assert!(matches!(fixture.sync(Operation::Automatic, Answer::Lost), Err(Issue::Transport)), "{case}");
+        assert_eq!(fixture.remote(), 0.5);
+        fixture.set_local(0.6);
+        let upload = || if manual { Operation::Upload { name: "Shared".into(), new: false } } else { Operation::Automatic };
+        if refused { assert_eq!(fixture.sync(upload(), Answer::Refused).err(), Some(Issue::Http(500)), "{case}"); }
+        let report = fixture.sync(upload(), Answer::Normal).unwrap();
+        assert!(report.saved.is_some() && !report.applied, "{case}");
+        assert_eq!((fixture.local(), fixture.remote()), (0.6, 0.6), "{case}");
+        assert!(fixture.automatic().unwrap().saved.is_none(), "{case}");
+        fixture.set_remote(0.8);
+        assert!(fixture.automatic().unwrap().applied, "{case}");
+        assert_eq!(fixture.local(), 0.8, "{case}");
+    }
+}
+
+#[test]
+fn a_change_from_another_machine_after_a_lost_answer_is_still_a_question() {
+    let fixture = Fixture::new("https-other");
+    fixture.automatic().unwrap();
+    fixture.set_local(0.5);
+    assert!(fixture.sync(Operation::Automatic, Answer::Lost).is_err());
+    fixture.set_remote(0.8);
+    fixture.set_local(0.6);
+    for _ in 0..2 { assert_eq!(fixture.automatic().err(), Some(Issue::HttpConflict(Some("\"3\"".into())))); }
+    assert_eq!((fixture.local(), fixture.remote()), (0.6, 0.8));
+}
+
+#[test]
+fn a_damaged_baseline_ends_in_a_comparison_or_a_question() {
+    let damages: [&[u8]; 4] = [b"", b"{", b"{}", b"\xff\xfe"];
+    for damage in damages {
+        let fixture = Fixture::new("https-damaged");
+        fixture.automatic().unwrap();
+        std::fs::write(fixture.state(), damage).unwrap();
+        fixture.automatic().unwrap();
+        assert!(fixture.automatic().unwrap().saved.is_none());
+
+        fixture.set_remote(0.8);
+        std::fs::write(fixture.state(), damage).unwrap();
+        for changed in [0.4, 0.6] {
+            fixture.set_local(changed);
+            for operation in [Operation::Automatic, Operation::Upload { name: "Shared".into(), new: false }] {
+                assert_eq!(fixture.sync(operation, Answer::Normal).err(), Some(Issue::HttpConflict(Some("\"2\"".into()))));
+                assert_eq!((fixture.local(), fixture.remote()), (changed, 0.8));
+            }
+        }
+        fixture.sync(Operation::KeepLocal(Some("\"2\"".into())), Answer::Normal).unwrap();
+        assert_eq!((fixture.local(), fixture.remote()), (0.6, 0.6));
+        assert!(fixture.automatic().unwrap().saved.is_none());
+    }
+}
