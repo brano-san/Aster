@@ -1956,7 +1956,7 @@ impl App {
         let message = tf("The system refused the global hotkey {key}. Another program may use it.", &[("key", key)]);
         if let Some(page) = self.settings.as_mut() {
             page.notice = Some(message);
-        } else {
+        } else if key != crate::config::Config::default().appearance.global_hotkey {
             self.toast(message, std::time::Duration::from_secs(6));
         }
         self.dirty = true;

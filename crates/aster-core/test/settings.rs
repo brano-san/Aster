@@ -2958,3 +2958,14 @@ fn a_refused_global_hotkey_is_named_unless_another_one_replaced_it() {
     assert!(a.settings.as_ref().unwrap().notice.as_ref().unwrap().contains("Ctrl-F9"));
     assert!(a.tab_toast.is_none());
 }
+
+#[test]
+fn a_refused_default_hotkey_is_named_only_on_the_settings_page() {
+    let mut a = crate::support::ready(Config::default());
+    let key = a.config.appearance.global_hotkey.clone();
+    a.global_hotkey_refused(&key);
+    assert!(a.tab_toast.is_none());
+    a.run(Action::Settings);
+    a.global_hotkey_refused(&key);
+    assert!(a.settings.as_ref().unwrap().notice.as_ref().unwrap().contains(&key));
+}
