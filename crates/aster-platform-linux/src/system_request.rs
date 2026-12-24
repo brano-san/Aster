@@ -1,10 +1,12 @@
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::process::CommandExt;
 use crate::poll::{nonblocking, poll};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MAX_OUTPUT: usize = 1024 * 1024;
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const STORE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn remaining(deadline: Instant) -> io::Result<Duration> {
@@ -79,8 +81,13 @@ pub fn finish_while(child: &mut Child, input: Option<&[u8]>, timeout: Duration, 
 
 pub fn run(command: &mut Command, output: bool, timeout: Duration) -> io::Result<Vec<u8>> {
     let stdout = if output { Stdio::piped() } else { Stdio::null() };
-    let mut child = command.stdin(Stdio::null()).stdout(stdout).stderr(Stdio::null()).spawn()?;
-    finish(&mut child, None, timeout)
+    let mut child = command.stdin(Stdio::null()).stdout(stdout).stderr(Stdio::null()).process_group(0).spawn()?;
+    let result = communicate(&mut child, None, Instant::now() + timeout, MAX_OUTPUT, &|| true);
+    if result.is_err() {
+        if matches!(child.try_wait(), Ok(None)) { unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL); } }
+        child.wait()?;
+    }
+    result
 }
 
 #[cfg(test)]

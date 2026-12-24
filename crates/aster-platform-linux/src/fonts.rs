@@ -1,3 +1,4 @@
+use crate::system_request::{run, QUERY_TIMEOUT};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::File;
 use std::io::Read;
@@ -456,10 +457,10 @@ static HINTING: AtomicBool = AtomicBool::new(false);
 
 pub fn faces(family: &str) -> Vec<aster_platform::FontFace> {
     let requested = if family.is_empty() { "monospace" } else { family };
-    let output = crate::child_env::command("fc-match").args(["--format", "%{family[0]}", "--", requested]).output().ok();
-    let family = output.as_ref().filter(|o| o.status.success()).and_then(|o| std::str::from_utf8(&o.stdout).ok()).filter(|s| !s.is_empty()).unwrap_or(requested);
-    let Ok(list) = crate::child_env::command("fc-list").args(["--format", "%{family}\t%{weight}\t%{slant}\t%{width}\n", "--", family]).output() else { return Vec::new() };
-    String::from_utf8_lossy(&list.stdout).lines().filter_map(|line| {
+    let output = run(crate::child_env::command("fc-match").args(["--format", "%{family[0]}", "--", requested]), true, QUERY_TIMEOUT).ok();
+    let family = output.as_deref().and_then(|o| std::str::from_utf8(o).ok()).filter(|s| !s.is_empty()).unwrap_or(requested);
+    let Ok(list) = run(crate::child_env::command("fc-list").args(["--format", "%{family}\t%{weight}\t%{slant}\t%{width}\n", "--", family]), true, QUERY_TIMEOUT) else { return Vec::new() };
+    String::from_utf8_lossy(&list).lines().filter_map(|line| {
         let mut fields = line.split('\t');
         if !fields.next()?.split(',').any(|name| name.trim().eq_ignore_ascii_case(family)) { return None; }
         let n = |s: &str| s.split_whitespace().next()?.trim_matches(['[', ']']).parse::<i32>().ok();
@@ -506,8 +507,8 @@ fn ini_value(text: &str, key: &str) -> Option<String> {
 }
 
 fn gsettings(args: &[&str]) -> Option<String> {
-    let out = crate::child_env::command("gsettings").arg("get").args(args).stderr(std::process::Stdio::null()).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let out = run(crate::child_env::command("gsettings").arg("get").args(args), true, QUERY_TIMEOUT).ok()?;
+    Some(String::from_utf8_lossy(&out).trim().to_owned())
 }
 
 fn config_home() -> Option<PathBuf> {

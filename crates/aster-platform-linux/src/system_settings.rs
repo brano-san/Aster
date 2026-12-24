@@ -1,3 +1,4 @@
+use crate::system_request::{run, QUERY_TIMEOUT};
 use aster_core::input::Event;
 use std::cell::Cell;
 use std::future::poll_fn;
@@ -82,7 +83,7 @@ async fn follow(report: impl Fn(Setting) -> bool) {
         Some((portal, _)) => read(portal, namespace, key).await,
         None => None,
     };
-    if !report_current(ask, || query("gsettings", &["get", SCHEMA, KEY]).map(Setting::Animations), &report).await { return; }
+    if !report_current(ask, || query("gsettings", &["get", SCHEMA, KEY], QUERY_TIMEOUT).map(Setting::Animations), &report).await { return; }
     let Some((_portal, mut changes)) = session else { return };
     while let Some(message) = poll_fn(|cx| Pin::new(&mut changes).poll_next(cx)).await {
         if changed(&message).is_some_and(|setting| !report(setting)) { return; }
@@ -99,12 +100,9 @@ pub(crate) fn watch(report: impl Fn(Setting) -> bool + Send + 'static) {
     if let Err(error) = started { tracing::warn!("desktop settings: {error}"); }
 }
 
-fn query(program: &str, args: &[&str]) -> Option<bool> {
-    let output = crate::child_env::command(program).args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse(std::str::from_utf8(&output.stdout).ok()?)
+fn query(program: &str, args: &[&str], timeout: Duration) -> Option<bool> {
+    let output = run(crate::child_env::command(program).args(args), true, timeout).ok()?;
+    parse(std::str::from_utf8(&output).ok()?)
 }
 
 fn parse(output: &str) -> Option<bool> {

@@ -170,8 +170,8 @@ const URL_ONLY: &str = "X-Aster-UrlOnly=true";
 static URL_ENABLED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
 
 pub fn url_scheme_registered() -> bool {
-    std::process::Command::new("xdg-mime").args(["query", "default", HANDLER]).output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "aster.desktop")
+    crate::system_request::run(std::process::Command::new("xdg-mime").args(["query", "default", HANDLER]), true, crate::system_request::QUERY_TIMEOUT)
+        .is_ok_and(|output| String::from_utf8_lossy(&output).trim() == "aster.desktop")
 }
 
 fn without_handler(text: &str) -> String {
@@ -216,7 +216,7 @@ pub fn set_url_scheme(enabled: bool) -> io::Result<()> {
         } else if !text.lines().any(|line| line == "X-Aster-Managed=true" || line == "MimeType=x-scheme-handler/aster;") {
             return Err(io::Error::new(ErrorKind::AlreadyExists, entry.display().to_string()));
         }
-        crate::system_request::run(std::process::Command::new("xdg-mime").args(["default", "aster.desktop", HANDLER]), false, std::time::Duration::from_secs(5))?;
+        crate::system_request::run(std::process::Command::new("xdg-mime").args(["default", "aster.desktop", HANDLER]), false, crate::system_request::QUERY_TIMEOUT)?;
         write(&registration, b"aster.desktop")?;
     } else {
         if hidden { remove(&entry)?; }

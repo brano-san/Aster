@@ -53,6 +53,15 @@ fn a_failed_theme_read_is_repeated_once() {
 }
 
 #[test]
+fn a_settings_program_that_does_not_end_is_abandoned() {
+    let started = std::time::Instant::now();
+    assert_eq!(query("sleep", &["30"], Duration::from_millis(100)), None);
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(query("echo", &["false"], Duration::from_secs(15)), Some(false));
+    assert_eq!(query("false", &[], Duration::from_secs(15)), None);
+}
+
+#[test]
 fn parses_plain_and_portal_booleans() {
     for (input, expected) in [
         ("true\n", true),
