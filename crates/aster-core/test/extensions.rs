@@ -376,3 +376,24 @@ fn a_reinstalled_extension_asks_for_permissions_again() {
     a.set_extensions(snapshot);
     assert!(a.overlay.is_some());
 }
+
+#[test]
+fn a_permission_question_waits_for_the_layer_above_and_for_a_pause() {
+    use crate::input::{Key, Mods};
+    let mut a = app();
+    let mut snapshot = (*a.extensions).clone();
+    snapshot.installed[0].status = Status::NeedsPermission;
+    let asked = |a: &App| a.overlay.as_ref().is_some_and(|o| o.kind == crate::overlay::OverlayKind::ExtensionPermissions);
+    a.open_overview();
+    a.set_extensions(Arc::new(snapshot));
+    assert!(a.overlay.is_none());
+    crate::support::press(&mut a, Key::Escape, Mods::NONE);
+    assert!(asked(&a));
+    a.take_effects();
+    crate::support::press(&mut a, Key::Enter, Mods::NONE);
+    assert!(asked(&a));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Extension(Request::Permissions(..)))));
+    crate::support::settle(&mut a);
+    crate::support::press(&mut a, Key::Enter, Mods::NONE);
+    assert!(a.overlay.is_none());
+}

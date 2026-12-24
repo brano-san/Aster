@@ -1170,3 +1170,28 @@ fn image_paste_rechecks_remote_readiness() {
     a.image_paste_saved(pane, generation, "private.png".into());
     assert!(matches!(requests(&mut a).as_slice(), [FileRequest::PasteImage { .. }]));
 }
+
+#[test]
+fn a_transfer_question_waits_for_the_layer_above_and_for_a_pause() {
+    let (mut a, pane) = ssh_app();
+    a.run(Action::OpenFiles);
+    listed(&mut a, pane, "/");
+    requests(&mut a);
+    a.files.as_mut().unwrap().select_row(1, Mods::NONE);
+    a.download_selected();
+    let sent = requests(&mut a);
+    let [FileRequest::Download { id, .. }] = sent.as_slice() else { panic!() };
+    let id = *id;
+    let asked = |a: &App| a.overlay.as_ref().is_some_and(|o| o.kind == crate::overlay::OverlayKind::TransferCollision(id));
+    a.edit_paste("draft".into(), vec![pane], false);
+    a.files_reply(pane, FileReply::Collision { id, path: "notes.txt".into(), replaceable: true });
+    assert!(a.overlay.is_none());
+    key(&mut a, Key::Escape);
+    assert!(asked(&a));
+    requests(&mut a);
+    key(&mut a, Key::Enter);
+    assert!(asked(&a) && requests(&mut a).is_empty());
+    crate::support::settle(&mut a);
+    key(&mut a, Key::Enter);
+    assert!(!asked(&a) && !requests(&mut a).is_empty());
+}
