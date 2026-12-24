@@ -484,6 +484,7 @@ pub struct App {
     pub(crate) transfer_seq: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) last_dirs: HashMap<PaneId, String>,
     pub(crate) offers: HashMap<PaneId, (PaneTransfer, String)>,
+    pub(crate) offer_quiet: Option<(PaneId, Instant)>,
     pub(crate) prompts: HashMap<PaneId, crate::sudo::Prompt>,
     can_elevate: bool,
     pub(crate) bell: Option<(PaneId, Instant)>,
@@ -712,6 +713,7 @@ impl App {
             transfer_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             last_dirs: HashMap::new(),
             offers: HashMap::new(),
+            offer_quiet: None,
             prompts: HashMap::new(),
             can_elevate: false,
             bell: None,
@@ -816,6 +818,7 @@ impl App {
             self.offers.remove(&pane);
         } else if self.transfer(pane) != state {
             self.offers.insert(pane, (state, String::new()));
+            if state == PaneTransfer::Incoming { self.offer_quiet = Some((pane, self.clock() + crate::prompts::QUIET)); }
         }
         self.dirty = true;
     }
@@ -845,6 +848,11 @@ impl App {
                     self.effects.push(Effect::CancelTransfer { pane });
                     self.dirty = true;
                 } else if key == Key::Enter {
+                    let now = self.clock();
+                    if let Some((_, until)) = self.offer_quiet.as_mut().filter(|(quiet, until)| *quiet == pane && now < *until) {
+                        *until = now + crate::prompts::QUIET;
+                        return;
+                    }
                     self.offers.insert(pane, (PaneTransfer::Running, String::new()));
                     self.effects.push(Effect::AcceptTransfer { pane });
                     self.dirty = true;

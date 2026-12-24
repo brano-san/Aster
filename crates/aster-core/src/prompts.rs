@@ -3,7 +3,7 @@ use crate::input::{Event, Key};
 use crate::pointer::Owner;
 use std::time::{Duration, Instant};
 
-const QUIET: Duration = Duration::from_millis(500);
+pub(crate) const QUIET: Duration = Duration::from_millis(500);
 
 struct Guard {
     owner: Owner,

@@ -2088,12 +2088,25 @@ fn incoming_files_wait_for_enter_before_they_are_received() {
     assert_eq!(a.transfer(pane), PaneTransfer::Incoming);
     assert_eq!(a.offer(pane), None, "no path field while files come in");
     a.frame(&mut g, false);
+    a.offer_quiet = None;
     a.on_event(Event::Char('y'));
     key(&mut a, Key::Enter, Mods::NONE);
     a.on_event(Event::Char('\r'));
     let e = a.take_effects();
     assert!(writes(&e).is_empty(), "nothing reaches the remote side");
     assert!(e.iter().any(|e| matches!(e, Effect::AcceptTransfer { pane: p } if *p == pane)));
+    assert_eq!(a.transfer(pane), PaneTransfer::Running);
+}
+
+#[test]
+fn an_enter_already_on_its_way_does_not_accept_incoming_files() {
+    let (mut a, _, pane) = transfer_pane();
+    a.transfer_offered(pane, PaneTransfer::Incoming);
+    key(&mut a, Key::Enter, Mods::NONE);
+    assert!(writes(&a.take_effects()).is_empty());
+    assert_eq!(a.transfer(pane), PaneTransfer::Incoming);
+    a.last_frame = Some(Instant::now() + std::time::Duration::from_secs(1));
+    key(&mut a, Key::Enter, Mods::NONE);
     assert_eq!(a.transfer(pane), PaneTransfer::Running);
 }
 
