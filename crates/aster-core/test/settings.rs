@@ -1,4 +1,5 @@
 use super::*;
+use super::catalog::{TERMINAL, SEARCH, WINDOW, SSH};
 use crate::app::Effect;
 use crate::input::Event;
 use crate::keymap::Action;
