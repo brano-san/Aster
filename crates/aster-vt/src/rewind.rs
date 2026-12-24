@@ -103,6 +103,7 @@ impl Image {
         for &(i, c) in &self.grid.combining { grid[point(i as usize)].push_zerowidth(c); }
         grid.cursor.point = Point::new(Line(self.cursor.line as i32), Column(self.cursor.col));
         for &(i, rgb) in &self.colors { t.term.set_color(i, rgb); }
+        t.untouched = false;
         t
     }
 }

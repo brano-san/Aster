@@ -8,6 +8,16 @@ impl Terminal {
 }
 
 #[test]
+fn a_rewound_frame_keeps_its_text_when_resized() {
+    let mut t = Terminal::new(Size::new(20, 4), Options::default(), Arc::new(|_| {}));
+    t.feed_at_tick(b"\x1b[?1049hhello");
+    let (_, mut frame) = t.rewind_frame(None, 0).unwrap();
+    assert_eq!(frame.screen_text(), "hello");
+    frame.resize(Size::new(24, 5));
+    assert_eq!(frame.screen_text(), "hello");
+}
+
+#[test]
 fn snapshots_detect_grid_changes_throttle_evict_and_clear_on_screen_exit() {
     let mut t = Terminal::new(Size::new(200, 60), Options::default(), Arc::new(|_| {}));
     t.feed_at_tick(b"normal\x1b[?1049h\x1b[31mfirst");
