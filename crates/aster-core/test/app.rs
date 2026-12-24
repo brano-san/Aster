@@ -2414,17 +2414,23 @@ fn broadcast_hint_matches_targets_across_zoom_float_and_exit() {
     for action in [Action::BroadcastToTab, Action::BroadcastToAllTabs] {
         a.run(action);
         a.frame(&mut g, false);
-        let targets = a.broadcast_targets();
+        let floating = a.visible_floating().unwrap();
+        assert_eq!(a.paste_targets(), [floating]);
+        assert!(!a.broadcast_hint(floating) && !a.broadcast_hint(focus));
+        a.run(Action::ToggleFloating);
+        a.frame(&mut g, false);
+        let targets = a.paste_targets();
         assert_eq!(targets.contains(&other), a.broadcast == Some(Broadcast::AllTabs));
         assert!(a.broadcast_hint(focus));
-        assert!(!a.broadcast_hint(a.visible_floating().unwrap()));
         for (id, _) in &a.layout.panes {
             assert_eq!(a.broadcast_hint(*id), targets.contains(id));
         }
+        a.run(Action::ToggleFloating);
     }
+    a.run(Action::ToggleFloating);
     a.panes.get_mut(&focus).unwrap().exited = Some(None);
     assert!(!a.broadcast_hint(focus));
-    assert!(!a.broadcast_targets().contains(&focus));
+    assert!(!a.paste_targets().contains(&focus));
     a.activate(1);
     a.frame(&mut g, false);
     assert!(a.broadcast_hint(other));

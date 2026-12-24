@@ -1896,7 +1896,7 @@ impl App {
     }
 
     pub(crate) fn broadcast_hint(&self, pane: PaneId) -> bool {
-        self.broadcast.is_some() && self.floating.is_none_or(|f| f.pane != pane) && self.broadcast_live(pane)
+        self.broadcasting() && self.floating.is_none_or(|f| f.pane != pane) && self.broadcast_live(pane)
     }
 
     fn toggle_broadcast(&mut self, scope: Broadcast) {
