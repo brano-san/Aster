@@ -1,4 +1,7 @@
 use super::*;
+use super::geometry::control_width;
+use aster_gfx::render::Rect;
+use super::catalog::{APPEARANCE, APPLICATION_SETTINGS};
 use super::values::{DisplayEntry, LIST_FORMATS};
 use super::catalog::{TERMINAL, SEARCH, WINDOW, SSH};
 use crate::app::Effect;
@@ -803,7 +806,7 @@ fn every_setting_has_an_icon_and_controls_share_one_width() {
         assert!(!crate::settings::setting_icon(setting).is_empty(), "{}", setting.key);
         let width = control_width(setting.control);
         match setting.control {
-            Control::Toggle => assert_eq!(width, crate::settings::TOGGLE_WIDTH),
+            Control::Toggle => assert_eq!(width, super::geometry::TOGGLE_WIDTH),
             Control::ReadOnly(_) => assert_eq!(width, 0.0),
             _ => assert_eq!(width, crate::settings::CONTROL_WIDTH, "{}", setting.key),
         }
