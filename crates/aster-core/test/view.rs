@@ -1,4 +1,6 @@
 use super::*;
+use super::pane::{display_prefix, BACKGROUND_LAYOUTS};
+use aster_vt::Size;
 use crate::overlay::{Overlay, OverlayKind};
 
 #[test]
