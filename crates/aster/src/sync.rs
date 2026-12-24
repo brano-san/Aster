@@ -80,6 +80,10 @@ struct Baseline {
     remote: Option<u64>,
 }
 
+fn write_baseline(path: &Path, base: &Baseline) -> Result<(), Issue> {
+    atomic_write(path, &serde_json::to_string(base).map_err(|_| Issue::Unavailable)?)
+}
+
 fn fingerprint(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
@@ -134,8 +138,13 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
     let parts = &preferences.parts;
     let snapshot = sync::extract_at(&local, parts, machine, now).map_err(Issue::Snapshot)?;
     let state_path = dir.join("sync-state.json");
+    let sent_path = dir.join("sync-pending.json");
     let target = baseline_target(preferences, primary);
     let local_fingerprint = |text: &str| sync::extract_at(text, parts, "", 0).map(fingerprint).map_err(Issue::Snapshot);
+    let remember_sent = || {
+        let sent = Baseline { target, local: local_fingerprint(&local)?, remote: Some(fingerprint(&snapshot)) };
+        write_baseline(&sent_path, &sent)
+    };
     let mut merge_into = None;
     let mut current_remote = None;
     match operation {
@@ -147,10 +156,12 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
             let differs = candidate.as_deref().map(local_fingerprint).transpose()?.is_none_or(|merged| merged != current);
             let state = read(&state_path)?;
             let baseline = state.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target));
+            let sent = read(&sent_path)?.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target))
+                .filter(|sent| sent.remote.is_some() && sent.remote == remote_fingerprint);
             let identical = remote.as_deref().is_some_and(|remote| sync::same_snapshot(remote, &snapshot));
             let direction = if identical {
                 Direction::Nothing
-            } else if let Some(base) = &baseline {
+            } else if let Some(base) = sent.as_ref().or(baseline.as_ref()) {
                 let local = u64::from(current != base.local);
                 let remote = u64::from(differs && remote.is_some() && remote_fingerprint != base.remote);
                 sync::decide(local, remote, 0)
@@ -167,6 +178,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
                 Direction::Nothing if baseline.is_some_and(|base| base.local == current && base.remote == current_remote) || remote.is_none() => {}
                 Direction::Nothing => report.saved = Some(last_synced.max(now)),
                 Direction::Upload => {
+                    remember_sent()?;
                     store.write_snapshot(primary, &snapshot, false, machine, Some(remote.as_deref()))?;
                     current_remote = Some(fingerprint(&snapshot));
                     report.saved = Some(now);
@@ -181,6 +193,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
             }
         }
         Operation::Upload { name, new } => {
+            if name == primary { remember_sent()?; }
             store.write(&name, &snapshot, new, machine)?;
             if name == primary {
                 current_remote = Some(fingerprint(&snapshot));
@@ -206,8 +219,11 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
             })?;
             if current_remote.is_some() {
                 let base = Baseline { target, local: local_fingerprint(&merged)?, remote: current_remote };
-                let text = serde_json::to_string(&base).map_err(|_| Issue::Unavailable)?;
-                atomic_write(&state_path, &text)?;
+                write_baseline(&state_path, &base)?;
+                match fs::remove_file(&sent_path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                    _ => {}
+                }
             }
         }
     }

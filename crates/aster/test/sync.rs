@@ -636,3 +636,85 @@ fn a_deletion_made_in_aster_is_sent_after_a_rejected_push() {
     let names: Vec<_> = other_machine(&dir, repository).list().unwrap().into_iter().map(|entry| entry.name).collect();
     assert_eq!(names, ["Kept"]);
 }
+
+fn local_opacity(home: &Path) -> f32 {
+    aster_core::config::Config::parse(&fs::read_to_string(home.join("config.toml")).unwrap()).unwrap().appearance.opacity
+}
+
+fn set_local_opacity(home: &Path, opacity: f32) {
+    let path = home.join("config.toml");
+    let mut config = aster_core::config::Config::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+    config.appearance.opacity = opacity;
+    fs::write(path, config.to_text()).unwrap();
+}
+
+#[test]
+fn newer_settings_win_over_a_snapshot_of_this_machine_that_was_sent_late() {
+    for (synced_before, manual, uncommitted) in [(false, false, false), (true, false, false), (true, true, false), (true, false, true)] {
+        let case = format!("synced before {synced_before}, manual {manual}, uncommitted {uncommitted}");
+        let Some((dir, remote, home)) = git_fixture() else { return };
+        let repository = remote.to_str().unwrap();
+        set_identity(&Store::git(&home, repository).unwrap(), "Aster Test");
+        let config = automatic_git(&home, repository, 0.4);
+        if synced_before { automatic_pass(&home, &config.sync).unwrap(); }
+        set_local_opacity(&home, 0.5);
+        reject_pushes(&remote, true);
+        let failed = if manual {
+            let access = Mutex::new(crate::config_file::ConfigAccess::default());
+            perform(&home.join("config.toml"), &access, "Desk", &config.sync, Operation::Upload { name: "Shared".into(), new: false })
+        } else {
+            automatic_pass(&home, &config.sync)
+        };
+        assert!(matches!(failed, Err(Issue::Git("push"))), "{case}");
+        if uncommitted { git_ok(&home.join("sync-repo"), "reset", ["reset", "--soft", "HEAD~1"]).unwrap(); }
+        set_local_opacity(&home, 0.6);
+        assert!(matches!(automatic_pass(&home, &config.sync), Err(Issue::Git("push"))), "{case}");
+        reject_pushes(&remote, false);
+        let report = automatic_pass(&home, &config.sync).unwrap();
+        assert_eq!((report.applied, report.conflict), (false, None), "{case}");
+        assert_eq!(local_opacity(&home), 0.6, "{case}");
+        let other = other_machine(&dir, repository);
+        assert_eq!(opacity(&other.read("Shared").unwrap().unwrap()), 0.6, "{case}");
+        assert_eq!(other.list().unwrap().len(), 1, "{case}");
+        assert!(automatic_pass(&home, &config.sync).unwrap().saved.is_none(), "{case}");
+    }
+}
+
+#[test]
+fn a_late_snapshot_still_conflicts_with_a_change_from_another_machine() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    set_identity(&Store::git(&home, repository).unwrap(), "Aster Test");
+    let config = automatic_git(&home, repository, 0.4);
+    automatic_pass(&home, &config.sync).unwrap();
+    set_local_opacity(&home, 0.5);
+    reject_pushes(&remote, true);
+    assert!(automatic_pass(&home, &config.sync).is_err());
+    reject_pushes(&remote, false);
+    set_local_opacity(&home, 0.6);
+    let laptop = sync::extract_at("[appearance]\nopacity = 0.8\n", &config.sync.parts, "Laptop", 7).unwrap();
+    other_machine(&dir, repository).write("Shared", &laptop, false, "Laptop").unwrap();
+    let report = automatic_pass(&home, &config.sync).unwrap();
+    assert!(report.applied && report.conflict.is_some());
+    assert_eq!(local_opacity(&home), 0.8);
+    let other = other_machine(&dir, repository);
+    let mut kept: Vec<_> = other.list().unwrap().into_iter().map(|entry| opacity(&other.read(&entry.name).unwrap().unwrap())).collect();
+    kept.sort_by(f32::total_cmp);
+    assert_eq!(kept, [0.5, 0.6, 0.8]);
+}
+
+#[test]
+fn a_snapshot_downloaded_later_replaces_the_memory_of_the_one_sent() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    set_identity(&Store::git(&home, repository).unwrap(), "Aster Test");
+    let config = automatic_git(&home, repository, 0.4);
+    automatic_pass(&home, &config.sync).unwrap();
+    let sent = other_machine(&dir, repository).read("Shared").unwrap().unwrap();
+    let laptop = sync::extract_at("[appearance]\nopacity = 0.8\n", &config.sync.parts, "Laptop", 7).unwrap();
+    other_machine(&dir, repository).write("Shared", &laptop, false, "Laptop").unwrap();
+    assert!(automatic_pass(&home, &config.sync).unwrap().applied);
+    other_machine(&dir, repository).write("Shared", &sent, false, "Laptop").unwrap();
+    assert!(automatic_pass(&home, &config.sync).unwrap().applied);
+    assert_eq!(local_opacity(&home), 0.4);
+}
