@@ -1,7 +1,7 @@
 use crate::config::{Bell, Config};
 use crate::input::{CursorIcon, Event, HitArea, Key, Mods, MouseButton, Preedit};
 use crate::keymap::{Action, Chord, Keymap};
-use crate::keys::{encode_key, paste_bytes_with_controls};
+use crate::keys::encode_key;
 use crate::overlay::{Overlay, OverlayKind};
 use crate::panes::{neighbor, Axis, Layout, Node, PaneId, Side};
 use crate::profile::{OnExit, Profile};
@@ -1225,7 +1225,7 @@ impl App {
         }
     }
 
-    fn broadcasting(&self) -> bool {
+    pub(crate) fn broadcasting(&self) -> bool {
         self.broadcast.is_some() && self.visible_floating().is_none()
     }
 
@@ -1254,162 +1254,10 @@ impl App {
         self.dirty = true;
     }
 
-    fn mode(&self) -> TermMode {
+    pub(crate) fn mode(&self) -> TermMode {
         #[cfg(test)]
         tests::MODE_READS.set(tests::MODE_READS.get() + 1);
         self.focused_pane().and_then(|p| self.panes.get(&p)).map(|p| p.terminal.lock().mode()).unwrap_or(TermMode::empty())
-    }
-
-    pub fn paste_vault(&mut self, input: u64, text: String) {
-        if self.vault_prompt.is_some() {
-            if input == self.vault_input_id {
-                self.vault_prompt_text(&text);
-            }
-            return;
-        }
-        if self.ssh_auth_pasted(input, &text) { return; }
-        if input == self.vault_input_id && self.settings.as_ref().is_some_and(|p| p.editing_passphrase() || p.editor.as_ref().is_some_and(|e| e.password_focused())) {
-            self.settings_text(&text);
-        }
-    }
-
-    pub fn paste_path(&mut self, path: &str) {
-        if path.is_empty() || path.chars().any(char::is_control) || self.offered_pane().is_some() {
-            return;
-        }
-        if self.focused_pane().and_then(|pane| self.panes.get(&pane)).is_none_or(|pane| pane.exited.is_some()) {
-            self.open_default_tab();
-            self.track_tab();
-        }
-        if let Some((id, pane)) = self.focused_pane().and_then(|id| self.panes.get(&id).map(|pane| (id, pane))) {
-            let text = dropped_text(&pane.profile, &[path.to_owned()]);
-            let bytes = paste_bytes_with_controls(&text, self.paste_mode(), false, self.config.terminal.paste_raw_controls);
-            self.write(id, bytes);
-        }
-    }
-
-    pub(crate) fn normalize_paste(&self, text: String) -> String {
-        if self.config.terminal.paste_newlines_as_spaces && text.contains(['\r', '\n']) {
-            text.replace("\r\n", " ").replace(['\r', '\n'], " ")
-        } else { text }
-    }
-
-    pub fn startup_paste_ready(&self) -> bool {
-        self.overlay.is_none() && !self.ssh_auth_active() && self.focused_pane().is_some_and(|id| {
-            self.panes.get(&id).is_some_and(|p| p.accepts_text() && !p.read_only && p.exited.is_none()) && self.mux_source(id) != Some(id)
-        })
-    }
-
-    pub fn paste(&mut self, text: String) {
-        if text.is_empty() || self.layer_paste(self.pointer_owner(), &text) || self.config_editor_text(&text) { return; }
-        let text = self.normalize_paste(text);
-        if self.primary.editing() && self.replace_field_selection(&text.replace(['\r', '\n'], " ")) { return; }
-        if let Some(o) = self.overlay.as_mut() {
-            o.insert(&text.replace(['\r', '\n'], " "));
-            self.dirty = true;
-            self.session_search_edited();
-            return;
-        }
-        if self.rename.is_some() {
-            return self.rename_text(&text.replace(['\r', '\n'], " "));
-        }
-        if self.pane_rename.is_some() {
-            return self.pane_rename_text(&text.replace(['\r', '\n'], " "));
-        }
-        if self.files.is_some() {
-            return self.files_text(&text.replace(['\r', '\n'], " "));
-        }
-        if self.settings.is_some() {
-            return self.settings_text(&text.replace(['\r', '\n'], " "));
-        }
-        if self.sidebar_focused() {
-            return self.sidebar_text(&text.replace(['\r', '\n'], " "));
-        }
-        if self.rearranging() {
-            return;
-        }
-        if self.ssh_auth_active() { return; }
-        if let Some(pane) = self.offered_pane() {
-            if let Some((PaneTransfer::AwaitingFiles | PaneTransfer::DebugPath { .. }, p)) = self.offers.get_mut(&pane) {
-                p.push_str(text.lines().next().unwrap_or_default());
-            }
-            self.dirty = true;
-            return;
-        }
-        if self.search_paste(&text) {
-            return;
-        }
-        self.paste_terminal(text);
-    }
-
-    pub(crate) fn paste_terminal(&mut self, text: String) {
-        if self.tabs.is_empty() { return; }
-        if !self.broadcasting() && self.focused_pane().is_some_and(|id| self.input_blocked(id)) { return; }
-        let targets: Vec<_> = self.paste_targets().into_iter().filter_map(|id| {
-            if self.input_blocked(id) { return None; }
-            self.pane_paste_mode(id).map(|mode| (id, mode))
-        }).collect();
-        if targets.is_empty() { return; }
-        let bracketed = targets.iter().all(|(_, mode)| mode.contains(TermMode::BRACKETED_PASTE));
-        if let Some(reason) = self.needs_paste_warning(&text, bracketed) {
-            return self.ask_paste_for(text, reason, targets.into_iter().map(|(id, _)| id).collect(), false);
-        }
-        if targets.len() == 1 && text.len() <= crate::paste_stream::THRESHOLD {
-            let (pane, mode) = targets[0];
-            if self.panes.get(&pane).is_some_and(|p| !p.files_only) {
-                let terminal = &self.config.terminal;
-                self.write(pane, crate::keys::paste_bytes_with_controls(&text, mode, terminal.trim_whitespace_on_paste, terminal.paste_raw_controls));
-            }
-            return;
-        }
-        let mut batch = crate::paste_stream::Batch::new(&text, 0, 0);
-        for (pane, mode) in targets { batch.send_with_mode(self, pane, mode); }
-    }
-
-    pub(crate) fn paste_mode(&self) -> TermMode {
-        let mut mode = self.mode();
-        if !self.config.terminal.bracketed_paste {
-            mode.remove(TermMode::BRACKETED_PASTE);
-        }
-        mode
-    }
-
-    pub(crate) fn paste_targets(&self) -> Vec<PaneId> {
-        if self.broadcasting() { self.broadcast_targets() } else { self.focused_pane().into_iter().collect() }
-    }
-
-    pub(crate) fn pane_paste_mode(&self, pane: PaneId) -> Option<TermMode> {
-        if self.mux_source(pane) == Some(pane) { return None; }
-        let mut mode = self.panes.get(&pane).filter(|p| !p.files_only)?.terminal.lock().mode();
-        if !self.config.terminal.bracketed_paste { mode.remove(TermMode::BRACKETED_PASTE); }
-        Some(mode)
-    }
-
-    pub(crate) fn send_paste(&mut self, pane: PaneId, text: &str, chars: usize, delay_ms: u32) {
-        crate::paste_stream::Batch::new(text, chars, delay_ms).send(self, pane);
-    }
-
-    pub(crate) fn stream_paste_payload(&mut self, pane: PaneId, payload: String, bracketed: bool, chars: usize, delay_ms: u32) {
-        self.stream_shared_paste(pane, Arc::new(payload), bracketed, chars, delay_ms);
-    }
-
-    pub(crate) fn stream_shared_paste(&mut self, pane: PaneId, payload: Arc<String>, bracketed: bool, chars: usize, delay_ms: u32) {
-        if self.input_blocked(pane) { return; }
-        let Some(p) = self.panes.get(&pane) else { return };
-        if !p.accepts_text() || p.exited.is_some() { return; }
-        if self.config.terminal.scroll_on_input { p.terminal.lock().scroll(Scroll::Bottom); }
-        self.note_input(pane, payload.as_bytes());
-        let (job, progress) = crate::paste_stream::PasteJob::new(payload, bracketed, chars, Duration::from_millis(delay_ms.into()));
-        let p = self.panes.get_mut(&pane).unwrap();
-        p.paste_progress.push_back(progress);
-        let effect = Effect::StreamPaste { pane, origin: pane, job };
-        if p.pending.is_some() {
-            if !p.queued.is_empty() { p.queued_inputs.push(Effect::Write { pane, origin: Some(pane), bytes: std::mem::take(&mut p.queued) }); }
-            p.queued_inputs.push(effect);
-        } else { self.effects.push(effect); }
-        self.dirty = true;
-        self.reset_blink();
-        self.schedule_timer();
     }
 
     fn ring(&mut self, pane: PaneId) {
