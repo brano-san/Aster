@@ -41,6 +41,7 @@ fn idle_tabs_close_at_once_and_busy_ones_ask_first() {
     assert_eq!(a.tabs.len(), 1);
     a.run(Action::CloseTab);
     a.wait_close_probe();
+    crate::support::settle(&mut a);
     key(&mut a, Key::Enter);
     assert!(a.tabs.is_empty());
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Close)));
@@ -111,6 +112,7 @@ fn a_confirmed_window_close_keeps_the_tabs_for_the_session_file() {
     a.on_event(Event::CloseRequested);
     a.wait_close_probe();
     assert_eq!(a.session_snapshot().tabs.len(), 2);
+    crate::support::settle(&mut a);
     key(&mut a, Key::Enter);
     assert!(a.tabs.is_empty());
     assert_eq!(a.session_snapshot().tabs.len(), 2);
@@ -245,4 +247,19 @@ fn a_long_question_wraps_and_a_low_window_keeps_the_buttons_inside() {
     assert!(geo.frame.bottom() <= a.chrome.content.bottom());
     assert!(geo.buttons.iter().all(|b| b.y >= geo.list.bottom() && b.bottom() <= a.chrome.content.bottom()));
     crate::i18n::set_language("en");
+}
+
+#[test]
+fn a_key_meant_for_the_checking_dialog_does_not_confirm_the_question_that_replaces_it() {
+    for k in [Key::Enter, Key::Space] {
+        let mut a = app(1);
+        busy(&mut a, 0);
+        a.run(Action::CloseTab);
+        a.wait_close_probe();
+        key(&mut a, k);
+        assert_eq!(a.tabs.len(), 1);
+        assert!(a.close_confirm().is_some());
+        key(&mut a, Key::Escape);
+        assert!(a.close_confirm().is_none());
+    }
 }

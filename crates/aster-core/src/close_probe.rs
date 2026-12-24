@@ -61,6 +61,7 @@ impl App {
         if self.close_identities(&probe.target) != probe.panes { return; }
         let programs = programs.unwrap_or_else(|| vec![crate::i18n::t("Could not check running programs").to_owned()]);
         self.confirm_programs(probe.target, programs);
+        if self.close_confirm.is_some() { self.guard_replaced_prompt(crate::pointer::Owner::Close); }
     }
 
     #[cfg(test)]
