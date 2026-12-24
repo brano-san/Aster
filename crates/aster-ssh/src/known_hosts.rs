@@ -43,7 +43,7 @@ fn names_match(names: &str, host: &str) -> bool {
     let mut matched = false;
     for name in names.split(',') {
         if name.starts_with("|1|") {
-            matched |= host_name_hash::matches(name, host) || host_name_hash::matches(name, &lower);
+            matched |= [host, &lower].into_iter().any(|host| host_name_hash::matches(name, host) == Some(true));
             continue;
         }
         let (negated, pattern) = name.strip_prefix('!').map_or((false, name), |pattern| (true, pattern));
