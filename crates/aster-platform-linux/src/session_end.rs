@@ -3,38 +3,47 @@ use std::io;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::signal::unix::{signal, Signal, SignalKind};
+use tokio::time::{timeout_at, Instant};
 
 const EXIT_LIMIT: Duration = Duration::from_secs(5);
+const REPEAT_AFTER: Duration = Duration::from_secs(1);
+const WATCHED: [i32; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
 fn ignored(number: i32) -> bool {
     let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
     unsafe { libc::sigaction(number, std::ptr::null(), &mut current) == 0 && current.sa_sigaction == libc::SIG_IGN }
 }
 
-struct Signals {
-    terminate: Signal,
-    hangup: Option<Signal>,
+fn forces_exit(number: i32, since_first: Duration) -> bool {
+    matches!(number, libc::SIGTERM | libc::SIGINT) && since_first >= REPEAT_AFTER
 }
+
+struct Signals(Vec<(i32, Signal)>);
 
 impl Signals {
     fn listen() -> io::Result<Self> {
-        let hangup = if ignored(libc::SIGHUP) { None } else { Some(signal(SignalKind::hangup())?) };
-        Ok(Self { terminate: signal(SignalKind::terminate())?, hangup })
+        WATCHED.into_iter().filter(|number| *number == libc::SIGTERM || !ignored(*number))
+            .map(|number| Ok((number, signal(SignalKind::from_raw(number))?))).collect::<io::Result<_>>().map(Self)
     }
 
     async fn next(&mut self) -> i32 {
         poll_fn(|cx| {
-            if self.terminate.poll_recv(cx).is_ready() { return Poll::Ready(libc::SIGTERM); }
-            if self.hangup.as_mut().is_some_and(|hangup| hangup.poll_recv(cx).is_ready()) { return Poll::Ready(libc::SIGHUP); }
-            Poll::Pending
+            self.0.iter_mut().find_map(|(number, signal)| signal.poll_recv(cx).is_ready().then_some(*number)).map_or(Poll::Pending, Poll::Ready)
         }).await
     }
 }
 
 async fn follow(mut signals: Signals, limit: Duration, ended: impl FnOnce(), force: impl FnOnce(i32)) {
     let first = signals.next().await;
+    let started = Instant::now();
     ended();
-    force(tokio::time::timeout(limit, signals.next()).await.unwrap_or(first));
+    let repeated = async {
+        loop {
+            let number = signals.next().await;
+            if forces_exit(number, started.elapsed()) { return number; }
+        }
+    };
+    force(timeout_at(started + limit, repeated).await.unwrap_or(first));
 }
 
 pub(crate) fn watch(ended: impl FnOnce() + Send + 'static) {
