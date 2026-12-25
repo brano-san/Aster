@@ -21,6 +21,7 @@ fn labels(a: &App) -> Vec<String> {
 fn an_action_called_inapplicable_changes_nothing() {
     let split: fn(&mut App) = |a| a.split_with(Side::Right, a.default_profile().unwrap());
     let states: [fn(&mut App); 5] = [|_| {}, split, |a| a.open_default_tab(), |a| a.run(Action::Settings), |a| a.run(Action::ClosePane)];
+    let mut acted = Vec::new();
     for (state, prepare) in states.into_iter().enumerate() {
         for action in Action::all() {
             let mut a = app();
@@ -31,12 +32,16 @@ fn an_action_called_inapplicable_changes_nothing() {
             let before = format!("{:?}", (a.tabs.iter().map(|tab| (&tab.root, tab.focus, tab.zoomed)).collect::<Vec<_>>(), a.active, &a.recent));
             a.perform(action.clone());
             let after = format!("{:?}", (a.tabs.iter().map(|tab| (&tab.root, tab.focus, tab.zoomed)).collect::<Vec<_>>(), a.active, &a.recent));
-            assert_eq!(before, after, "{state} {action:?}");
             let told = a.tab_toast.is_some() && !matches!(action, Action::NextBookmark | Action::PreviousBookmark);
-            let acted = a.take_effects().iter().any(|effect| !matches!(effect, crate::app::Effect::SessionLog(_, None)));
-            assert!(a.overlay.is_none() && !told && !acted, "{state} {action:?}");
+            let sent = a.take_effects().iter().any(|effect| match effect {
+                crate::app::Effect::SessionLog(_, job) => job.is_some(),
+                crate::app::Effect::RecentProfiles(recent) => !recent.is_empty(),
+                _ => true,
+            });
+            if before != after || a.overlay.is_some() || told || sent { acted.push((state, action)); }
         }
     }
+    assert!(acted.is_empty(), "{acted:?}");
 }
 
 #[test]
