@@ -2320,7 +2320,10 @@ impl<P: Platform> Handler<P> {
             session.move_output(target.flow.clone());
             self.sessions.insert(new, session);
         }
-        if let Some(input) = self.remotes.remove(&old) { self.remotes.insert(new, input); }
+        if let Some(mut input) = self.remotes.remove(&old) {
+            input.cancel_preview();
+            self.remotes.insert(new, input);
+        }
         if let Some(serial) = self.serials.remove(&old) { self.serials.insert(new, serial); }
         self.local_spawns.move_pending(old, new);
         target.activate_after_move = true;
