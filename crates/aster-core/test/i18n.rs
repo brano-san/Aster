@@ -369,3 +369,36 @@ fn transfer_length_errors_keep_paths_and_translate_nested_warnings() {
     }
     set_language("en");
 }
+
+#[test]
+fn errors_made_by_the_app_itself_are_translated_and_system_ones_keep_their_detail() {
+    use super::{app_error, io_error};
+    use std::io::{Error, ErrorKind};
+    set_language("ru");
+    for (message, translated) in [
+        ("the file is larger than 1 MB", "Файл больше 1 МБ"),
+        ("configuration changed on disk", "Файл настроек изменился на диске"),
+        ("Extension request timed out", "Расширение не ответило вовремя"),
+        ("Extension exited (exit code: 3)", "Расширение завершилось (exit code: 3)"),
+        ("the installer stopped with code 7", "Программа установки завершилась с кодом 7"),
+        ("Extension closed stdout", "Расширение закрыло стандартный вывод"),
+        ("something else", "something else"),
+    ] {
+        assert_eq!(app_error(message), translated);
+    }
+    assert_eq!(io_error(&Error::new(ErrorKind::PermissionDenied, "configuration is read-only")), "Файл настроек доступен только для чтения");
+    assert_eq!(io_error(&Error::new(ErrorKind::PermissionDenied, "Уже переведено")), "Уже переведено");
+    assert!(io_error(&ErrorKind::PermissionDenied.into()).starts_with("Доступ запрещён: "));
+    set_language("en");
+}
+
+#[test]
+fn counts_and_sizes_follow_the_language() {
+    let tabs = |n| tn("{n} tab|{n} tabs", n);
+    assert_eq!([tabs(1), tabs(2)], ["1 tab", "2 tabs"]);
+    assert_eq!(crate::files::human_size(3_500_000), "3.3 MB");
+    set_language("ru");
+    assert_eq!([tabs(1), tabs(3), tabs(11)], ["1 вкладка", "3 вкладки", "11 вкладок"]);
+    assert_eq!([512, 2048, 50 << 20, 3 << 30].map(crate::files::human_size), ["512 Б", "2,0 КБ", "50 МБ", "3,0 ГБ"]);
+    set_language("en");
+}

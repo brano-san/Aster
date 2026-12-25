@@ -1,7 +1,7 @@
 use crate::pointer::Owner;
 use crate::app::{App, Drag};
 use crate::hover::fill as hover_fill;
-use crate::i18n::{t, tf};
+use crate::i18n::{t, tf, tn};
 use crate::layers::Layer;
 use crate::motion::{POP, TOAST_IN, TOAST_OUT};
 use crate::primary_selection::Field;
@@ -341,7 +341,7 @@ impl App {
         let caption = if let Some(name) = pending {
             let count = crate::settings_colors::removed_rules(&self.config, name);
             if count == 0 { tf("Delete the color scheme {name}?", &[("name", name)]) }
-            else { tf("Delete {count} tab rules and scheme {name}?", &[("count", &count.to_string()), ("name", name)]) }
+            else { tn("Delete {n} tab rule and scheme {name}?|Delete {n} tab rules and scheme {name}?", count as u64).replace("{name}", name) }
         } else {
             let right = if scheme.is_some_and(|row| row.custom) { bar.cancel.x } else if scheme.is_some() { bar.delete.x } else { bar.delete.right() };
             current.w = (right - current.x).max(0.0);

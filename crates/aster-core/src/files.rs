@@ -188,20 +188,15 @@ pub fn permissions(mode: u32) -> String {
 }
 
 pub fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["{size} B", "{size} KB", "{size} MB", "{size} GB", "{size} TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit + 1 < UNITS.len() {
         value /= 1024.0;
         unit += 1;
     }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else if value < 10.0 {
-        format!("{} {}", crate::i18n::one_decimal(value), UNITS[unit])
-    } else {
-        format!("{value:.0} {}", UNITS[unit])
-    }
+    let size = if unit > 0 && value < 10.0 { crate::i18n::one_decimal(value) } else { format!("{value:.0}") };
+    crate::i18n::tf(UNITS[unit], &[("size", &size)])
 }
 
 pub(crate) fn utc_date_parts(seconds: u64) -> (i64, i64, i64) {

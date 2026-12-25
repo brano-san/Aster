@@ -1,6 +1,6 @@
 use crate::app::{App, Effect, TOAST};
 use crate::config::Config;
-use crate::i18n::{t, tf};
+use crate::i18n::{t, tf, tn};
 use crate::notices::Toast;
 use crate::overlay::{OverlayKind, Pick, PickAction};
 use crate::ui_target::Target;
@@ -140,12 +140,12 @@ impl App {
         }
         self.set_config(config);
         self.push_save_config();
-        self.snapshot_notice(tf("Saved {count} tabs as \u{201c}{name}\u{201d}", &[("count", &count.to_string()), ("name", &name)]));
+        self.snapshot_notice(tn("Saved {n} tab as \u{201c}{name}\u{201d}|Saved {n} tabs as \u{201c}{name}\u{201d}", count as u64).replace("{name}", &name));
     }
 
     pub(crate) fn snapshot_picks(&self) -> impl Iterator<Item = Pick> + '_ {
         self.config.snapshots.iter().enumerate().flat_map(|(index, s)| [
-            Pick { label: tf("Open window snapshot {name}", &[("name", &s.name)]), source_label: format!("Open window snapshot {}", s.name), hint: tf("{count} tabs", &[("count", &(s.tabs.len() + s.windows.iter().map(|w| w.tabs.len()).sum::<usize>()).to_string())]), value: format!("{OPEN}{index}"), action: PickAction::OpenSnapshot(Target { id: s.name.clone(), revision: self.snapshot_revision }), ..Pick::default() },
+            Pick { label: tf("Open window snapshot {name}", &[("name", &s.name)]), source_label: format!("Open window snapshot {}", s.name), hint: tn("{n} tab|{n} tabs", (s.tabs.len() + s.windows.iter().map(|w| w.tabs.len()).sum::<usize>()) as u64), value: format!("{OPEN}{index}"), action: PickAction::OpenSnapshot(Target { id: s.name.clone(), revision: self.snapshot_revision }), ..Pick::default() },
             Pick { label: tf("Forget window snapshot {name}", &[("name", &s.name)]), source_label: format!("Forget window snapshot {}", s.name), value: format!("{FORGET}{index}"), action: PickAction::ForgetSnapshot(Target { id: s.name.clone(), revision: self.snapshot_revision }), ..Pick::default() },
         ])
     }

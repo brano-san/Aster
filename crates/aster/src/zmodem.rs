@@ -101,15 +101,6 @@ pub struct Transfer {
     prefix: Option<(usize, Instant)>,
 }
 
-fn human(bytes: u64) -> String {
-    match bytes {
-        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
-        b if b >= 1 << 10 => format!("{:.1} KB", b as f64 / 1024.0),
-        b => format!("{b} B"),
-    }
-}
-
 impl Transfer {
     pub fn new(downloads: PathBuf) -> Self {
         Self { writes: Default::default(), mode: Mode::Idle, downloads, trailer: Vec::new(), detector: Detector::default(), prefix: None }
@@ -247,7 +238,7 @@ impl Transfer {
                     match Target::reserve(&self.downloads, &name, Collision::KeepBoth) {
                         Ok(Destination::Collision { .. }) => unreachable!(),
                         Ok(Destination::File(target, f)) => {
-                            out.say(Message::Receive(format!("{name}{}",size.map(|s| format!(" ({})",human(s))).unwrap_or_default())));
+                            out.say(Message::Receive(format!("{name}{}",size.map(|s| format!(" ({})",aster_core::files::human_size(s))).unwrap_or_default())));
                             *file = Some(Box::new(Incoming { file: receive_file(f), target, name, written: 0, size }));
                         }
                         Err(e) => {
@@ -282,7 +273,7 @@ impl Transfer {
                         if shown.elapsed() >= STATUS_EVERY {
                             *shown = Instant::now();
                             let part = f.size.filter(|s| *s > 0).map(|s| format!(" {}%", u128::from(f.written) * 100 / u128::from(s))).unwrap_or_default();
-                            out.status(&format!("{} {}{part}", f.name, human(f.written)));
+                            out.status(&format!("{} {}{part}", f.name, aster_core::files::human_size(f.written)));
                         }
                     }
                 }
