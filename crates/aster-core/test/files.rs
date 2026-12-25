@@ -51,6 +51,31 @@ fn list_request(a: &mut App) -> (u64, Vec<String>) {
 }
 
 #[test]
+fn a_lost_connection_tells_that_editing_stopped() {
+    for names in [&["notes.txt"][..], &["notes.txt", "photo.jpg"]] {
+        let (mut a, pane) = ssh_app();
+        a.run(Action::OpenFiles);
+        listed(&mut a, pane, "/etc");
+        requests(&mut a);
+        for (row, name) in names.iter().enumerate() {
+            a.files.as_mut().unwrap().select_row(row + 2, Mods::NONE);
+            key(&mut a, Key::F(4));
+            let sent = requests(&mut a);
+            let [FileRequest::Edit { id, .. }] = sent.as_slice() else { panic!("{sent:?}") };
+            a.files_reply(pane, FileReply::Editing { id: *id, local: format!("C:/tmp/aster-edit/{id}/{name}").into() });
+        }
+        a.tab_toast = None;
+        a.end_file_transfers(pane);
+        let text = a.tab_toast.as_ref().unwrap().text.clone();
+        if let [name] = names { assert!(text.contains(&format!("changes to {name}")) && text.contains("aster-edit"), "{text}"); }
+        else { assert!(text.contains("2 files") && text.ends_with("C:/tmp/aster-edit"), "{text}"); }
+        a.tab_toast = None;
+        a.end_file_transfers(pane);
+        assert!(a.tab_toast.is_none());
+    }
+}
+
+#[test]
 fn disconnect_during_collision_leaves_dismissible_history() {
     let (mut a, pane) = ssh_app();
     a.run(Action::OpenFiles);

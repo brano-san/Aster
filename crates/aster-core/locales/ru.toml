@@ -169,6 +169,8 @@
 "Another Aster is running. Tabs opened here will not be saved." = "Уже запущен другой Aster. Вкладки, открытые здесь, не сохранятся."
 "Safe mode: extensions are off and tabs will not be saved" = "Безопасный режим: расширения отключены, вкладки не сохранятся"
 "Cannot read session.json. Saving to {file} until the next launch." = "Не удалось прочитать session.json. До следующего запуска сеанс сохраняется в {file}."
+"The connection is closed: changes to {file} are no longer uploaded. The local copy is {path}" = "Соединение закрыто: изменения {file} больше не загружаются. Локальная копия: {path}"
+"The connection is closed: changes to {count} files are no longer uploaded. The local copies are in {path}" = "Соединение закрыто: изменения файлов больше не загружаются ({count}). Локальные копии в {path}"
 "Saved {path}" = "Сохранено в {path}"
 "Saved {file} to {path}" = "Файл {file} сохранён в {path}"
 "Transfer complete" = "Передача завершена"

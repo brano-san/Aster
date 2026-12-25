@@ -734,10 +734,19 @@ impl App {
 
     pub(crate) fn end_file_transfers(&mut self, pane: PaneId) {
         let active: Vec<_> = self.transfers.iter().filter(|t| t.pane == pane && t.active()).map(|t| t.id).collect();
+        let mut editing = Vec::new();
         for id in active {
-            self.transfers.get_mut(id).unwrap().state = TransferState::Failed(crate::i18n::t("the connection is closed").into());
+            let transfer = self.transfers.get_mut(id).unwrap();
+            if matches!(transfer.state, TransferState::Editing { .. }) && !transfer.cancel_pending { editing.extend(transfer.local.clone()); }
+            transfer.state = TransferState::Failed(crate::i18n::t("the connection is closed").into());
             self.finish_transfer(id);
         }
+        let message = match editing.as_slice() {
+            [] => return,
+            [local] => crate::i18n::tf("The connection is closed: changes to {file} are no longer uploaded. The local copy is {path}", &[("file", local.file_name().unwrap_or_default().to_string_lossy().as_ref()), ("path", &local.display().to_string())]),
+            [local, ..] => crate::i18n::tf("The connection is closed: changes to {count} files are no longer uploaded. The local copies are in {path}", &[("count", &editing.len().to_string()), ("path", &local.ancestors().nth(2).unwrap_or(local).display().to_string())]),
+        };
+        self.toast(message, std::time::Duration::from_secs(8));
     }
 }
 
