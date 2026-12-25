@@ -198,20 +198,17 @@ impl App {
 
     pub(crate) fn tab_menu_entries(&self, index: usize) -> Vec<Entry> {
         let tab = self.tabs.get(index);
-        let n = self.tabs.len();
-        let left = self.tabs.get(..index).is_some_and(|tabs| tabs.iter().any(|t| !t.pinned));
-        let right = self.tabs.get(index + 1..).is_some_and(|tabs| tabs.iter().any(|t| !t.pinned));
-        let launchable = self.focused_pane().and_then(|p| self.panes.get(&p)).is_some_and(|p| !p.profile.viewer);
+        let live = |label, action| { let enabled = self.applicable(&action); item(label, action, enabled) };
         let mut entries = vec![
             item("New tab", Action::NewTab, true),
-            item("Duplicate", Action::DuplicateTab, launchable),
-            item("Duplicate as administrator", Action::DuplicateAsAdmin, launchable && self.can_elevate() && self.focused_pane().and_then(|p| self.panes.get(&p)).is_some_and(|p| p.profile.is_local())),
+            live("Duplicate", Action::DuplicateTab),
+            live("Duplicate as administrator", Action::DuplicateAsAdmin),
             item("Rename", Action::RenameTab, true),
             item("Change profile…", Action::ChangePaneProfile, tab.is_some_and(|t| self.panes.get(&t.focus).is_some_and(|p| !p.profile.viewer))),
             item(if tab.is_some_and(|t| t.pinned) { "Unpin tab" } else { "Pin tab" }, Action::PinTab, true),
             item("Color", Action::SetTabColor, true),
             item(if tab.is_some_and(|t| t.command_watch.armed()) { "Cancel command notification" } else { "Notify when the command finishes" }, Action::NotifyCommand, tab.is_some() && self.can_watch_command(index)),
-            item(if tab.is_some_and(|t| t.output_watch.is_some()) { "Cancel output notification" } else { "Notify on next output" }, Action::NotifyOutput, self.can_watch_output(index)),
+            live(if tab.is_some_and(|t| t.output_watch.is_some()) { "Cancel output notification" } else { "Notify on next output" }, Action::NotifyOutput),
         ];
         if self.focused_pane().is_some_and(|id| self.panes.contains_key(&id)) {
             entries.push(item("Save as a profile", Action::SaveAsProfile, true));
@@ -223,14 +220,14 @@ impl App {
             Entry::Separator,
             item("Move left", Action::MoveTabLeft, index > 0 && self.can_move_tab(index, index - 1)),
             item("Move right", Action::MoveTabRight, self.can_move_tab(index, index + 1)),
-            item("Panes to separate tabs", Action::ExplodeTab, tab.is_some_and(|t| t.root.panes().len() > 1)),
-            item("Combine all tabs", Action::CombineTabs, n > 1),
+            live("Panes to separate tabs", Action::ExplodeTab),
+            live("Combine all tabs", Action::CombineTabs),
             Entry::Separator,
             item("Close", Action::CloseTab, true),
-            item("Close other tabs", Action::CloseOtherTabs, left || right),
-            item("Close tabs to the right", Action::CloseTabsToRight, right),
-            item("Close tabs to the left", Action::CloseTabsToLeft, left),
-            item("Reopen closed tab", Action::ReopenTab, !self.closed_tabs.is_empty() || !self.pending_closes.is_empty()),
+            live("Close other tabs", Action::CloseOtherTabs),
+            live("Close tabs to the right", Action::CloseTabsToRight),
+            live("Close tabs to the left", Action::CloseTabsToLeft),
+            live("Reopen closed tab", Action::ReopenTab),
         ]);
         self.append_extension_menu(&mut entries, aster_ext::Menu::Tab);
         entries
@@ -291,23 +288,24 @@ impl App {
 
     pub(crate) fn terminal_menu_entries(&self) -> Vec<Entry> {
         let selection = self.focused_terminal().is_some_and(|t| t.lock().has_selection());
+        let live = |label, action| { let enabled = self.applicable(&action); item(label, action, enabled) };
         let mut entries = vec![
-            item("Copy", Action::Copy, selection),
+            live("Copy", Action::Copy),
             item("Paste", Action::Paste, true),
-            item("Select all", Action::SelectAll, true),
-            item("Clear", Action::Clear, true),
+            live("Select all", Action::SelectAll),
+            live("Clear", Action::Clear),
             Entry::Separator,
-            item("Open in split", Action::OpenOutputInSplit, true),
+            live("Open in split", Action::OpenOutputInSplit),
             item("Split to the right", Action::SplitRight, true),
             item("Split to the bottom", Action::SplitBottom, true),
-            item("Rename pane", Action::RenamePane, true),
-            item("Change pane profile", Action::ChangePaneProfile, true),
-            item("Rearrange panes", Action::RearrangePanes, self.can_save_layout()),
-            item("Move pane to a new tab", Action::PaneToTab, self.can_save_layout()),
+            live("Rename pane", Action::RenamePane),
+            live("Change pane profile", Action::ChangePaneProfile),
+            live("Rearrange panes", Action::RearrangePanes),
+            live("Move pane to a new tab", Action::PaneToTab),
             item("Close pane", Action::ClosePane, true),
             Entry::Separator,
             item("Search", Action::Search, true),
-            item("Remote files", Action::OpenFiles, self.focused_pane().is_some_and(|p| self.can_browse(p))),
+            live("Remote files", Action::OpenFiles),
             item("SFTP transfers", Action::SftpTransfers, true),
             item("Settings", Action::Settings, true),
         ];

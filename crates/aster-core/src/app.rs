@@ -1436,6 +1436,12 @@ impl App {
     }
 
     pub fn run(&mut self, action: Action) {
+        if self.applicable(&action) { return self.perform(action); }
+        self.toast(crate::i18n::tf("“{action}” is not available here", &[("action", &action.label())]), TOAST);
+        self.sync_chord_hint();
+    }
+
+    pub(crate) fn perform(&mut self, action: Action) {
         use Action::*;
         match action {
             CommandSelector => self.open_overlay(OverlayKind::Commands),

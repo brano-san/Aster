@@ -1488,6 +1488,7 @@
 "Esc returns to the command" = "Esc возвращает к команде"
 "No completed commands in this pane" = "В этой панели пока нет завершённых команд"
 "Enter search · Ctrl-C copy · Ctrl-B bookmark · Ctrl-E Markdown · Ctrl-O open in tab · Ctrl-Shift-O split" = "Enter — поиск · Ctrl-C — копировать · Ctrl-B — закладка · Ctrl-E — Markdown · Ctrl-O — во вкладке · Ctrl-Shift-O — в панели"
+"“{action}” is not available here" = "Команда «{action}» здесь недоступна"
 "No profile named {name}" = "Нет профиля с именем {name}"
 "No recent profile at position {number}" = "В списке недавних профилей нет позиции {number}"
 "Invalid quick-connect address for this protocol" = "Недопустимый адрес быстрого подключения для этого протокола"

@@ -36,26 +36,14 @@ impl App {
 
     pub(crate) fn command_picks(&self) -> Vec<Pick> {
         let mut picks: Vec<_> = Action::all()
-            .filter(|a| !matches!(a, Action::InstallShellIntegration | Action::RemoveShellIntegration) || self.remote_hook_pane().is_some())
-            .filter(|a| !matches!(a, Action::FindFile | Action::GitDiff) || self.finder_pane().is_some())
-            .filter(|a| *a != Action::CommandSelector)
-            .filter(|a| *a != Action::SessionInfo || self.session_info_pane().is_some())
-            .filter(|a| *a != Action::ShowCrashReport || self.crash.report.is_some())
-            .filter(|a| *a != Action::SerialSpeed || self.serial_pane().is_some())
-            .filter(|a| *a != Action::SerialBreak || self.live_serial_pane().is_some())
-            .filter(|a| *a != Action::SaveLayout || self.can_save_layout())
-            .filter(|a| *a != Action::SaveAsProfile || self.focused_pane().is_some_and(|id| self.panes.contains_key(&id)))
-            .filter(|a| *a != Action::SaveSelectionAsSnippet || self.focused_terminal().is_some_and(|t| t.lock().has_selection()))
-            .filter(|a| *a != Action::CommandHistory || self.focused_terminal().is_some())
-            .filter(|a| *a != Action::RerunTask || self.focused_pane().is_some_and(|pane| self.can_rerun_task(pane)))
-            .filter(|a| !matches!(a, Action::DefaultTerminal(enable) if !self.default_terminal.offers(*enable)))
+            .filter(|a| *a != Action::CommandSelector && self.applicable(a))
             .map(|action| Pick { section: CommandSection::Static, ..self.command_pick(&action, action.label(), action.source_label()) })
             .collect();
 
         picks.extend(self.dynamic_picks());
         for (parent, entries) in [("Tab", self.tab_menu_entries(self.active)), ("Terminal", self.terminal_menu_entries())] {
             picks.extend(entries.into_iter().filter_map(|entry| {
-                let Entry::Item { label: std::borrow::Cow::Borrowed(label), action, .. } = entry else { return None };
+                let Entry::Item { label: std::borrow::Cow::Borrowed(label), action, enabled: true } = entry else { return None };
                 Some(self.command_pick(&action, menu_path(&[parent], label, t), menu_path(&[parent], label, |name| name)))
             }));
         }
