@@ -385,7 +385,7 @@ fn cancel_sync_waiting_for_folder_lock_releases_worker() {
 }
 
 fn git_fixture() -> Option<(TempDir, PathBuf, PathBuf)> {
-    Command::new("git").arg("--version").output().ok()?;
+    prerequisite(Command::new("git").arg("--version").output().ok(), "git")?;
     let dir = TempDir::new();
     let (remote, home) = (dir.0.join("remote"), dir.0.join("home"));
     for path in [&remote, &home] { fs::create_dir(path).unwrap(); }
