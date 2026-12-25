@@ -201,10 +201,11 @@ impl App {
         let n = self.tabs.len();
         let left = self.tabs.get(..index).is_some_and(|tabs| tabs.iter().any(|t| !t.pinned));
         let right = self.tabs.get(index + 1..).is_some_and(|tabs| tabs.iter().any(|t| !t.pinned));
+        let launchable = self.focused_pane().and_then(|p| self.panes.get(&p)).is_some_and(|p| !p.profile.viewer);
         let mut entries = vec![
             item("New tab", Action::NewTab, true),
-            item("Duplicate", Action::DuplicateTab, true),
-            item("Duplicate as administrator", Action::DuplicateAsAdmin, self.can_elevate() && self.focused_pane().and_then(|p| self.panes.get(&p)).is_some_and(|p| p.profile.is_local())),
+            item("Duplicate", Action::DuplicateTab, launchable),
+            item("Duplicate as administrator", Action::DuplicateAsAdmin, launchable && self.can_elevate() && self.focused_pane().and_then(|p| self.panes.get(&p)).is_some_and(|p| p.profile.is_local())),
             item("Rename", Action::RenameTab, true),
             item("Change profile…", Action::ChangePaneProfile, tab.is_some_and(|t| self.panes.get(&t.focus).is_some_and(|p| !p.profile.viewer))),
             item(if tab.is_some_and(|t| t.pinned) { "Unpin tab" } else { "Pin tab" }, Action::PinTab, true),

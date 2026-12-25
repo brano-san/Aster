@@ -93,7 +93,7 @@ impl App {
         let mut profile = match named {
             Some(name) => self.find_profile(name)?,
             None if !command.is_empty() => self.default_profile()?,
-            None => self.panes.get(&pane).filter(|p| !p.profile.viewer).map(|p| p.source_profile.clone()).or_else(|| self.default_profile())?,
+            None => self.panes.get(&pane).and_then(crate::app::Pane::launch_profile).or_else(|| self.default_profile())?,
         };
         if profile.layout.as_ref().is_some_and(crate::session::ProfileLayout::deferred) { return None; }
         let mut remote = None;

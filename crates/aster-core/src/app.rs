@@ -293,6 +293,10 @@ impl Pane {
         self.pending.iter_mut().chain(self.retry_launch.as_deref_mut()).chain(self.task_launch.as_deref_mut())
     }
 
+    pub(crate) fn launch_profile(&self) -> Option<Profile> {
+        (!self.profile.viewer).then(|| self.source_profile.clone())
+    }
+
     pub(crate) fn drop_elevation(&mut self) -> bool {
         self.source_profile.elevated = false;
         for launch in self.launches_mut() { launch.elevated = false; }
@@ -1069,7 +1073,7 @@ impl App {
 
     fn split(&mut self, side: Side) {
         let Some(focus) = self.focused_pane().filter(|p| *p != SETTINGS_PANE) else { return };
-        let profile = self.panes.get(&focus).filter(|p| !p.profile.viewer).map(|p| p.source_profile.clone()).or_else(|| self.default_profile());
+        let profile = self.panes.get(&focus).and_then(Pane::launch_profile).or_else(|| self.default_profile());
         if let Some(profile) = profile {
             self.split_with(side, profile);
         }
@@ -1622,7 +1626,7 @@ impl App {
             NewWindow => self.effects.push(Effect::NewWindow),
             CloseTab => self.close_tab_asking(self.active),
             DuplicateTab => {
-                if let Some(p) = self.focused_pane().and_then(|p| self.panes.get(&p)).map(|p| p.source_profile.clone()) {
+                if let Some(p) = self.focused_pane().and_then(|p| self.panes.get(&p)).and_then(Pane::launch_profile) {
                     self.open_tab(p);
                 }
             }
@@ -1632,7 +1636,7 @@ impl App {
                 }
             }
             DuplicateAsAdmin => {
-                if let Some(p) = self.focused_pane().and_then(|p| self.panes.get(&p)).map(|p| p.source_profile.clone()) {
+                if let Some(p) = self.focused_pane().and_then(|p| self.panes.get(&p)).and_then(Pane::launch_profile) {
                     self.open_admin_tab(p);
                 }
             }

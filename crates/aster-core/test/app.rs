@@ -5116,3 +5116,24 @@ fn keyboard_focus_is_visible_on_chosen_and_checked_controls() {
         }
     }
 }
+
+#[test]
+fn duplicating_a_file_viewer_opens_nothing() {
+    let (mut a, _) = app();
+    a.can_elevate = true;
+    a.open_default_tab();
+    a.restore_file_view(&crate::file_viewer::SavedFile::Local { path: "D:/notes.txt".into() });
+    let viewer = *a.panes.iter().find(|(_, p)| p.profile.viewer).unwrap().0;
+    a.tabs[0].root = crate::panes::Node::Leaf(viewer);
+    a.tabs[0].focus = viewer;
+    let panes = a.panes.len();
+    for action in [Action::DuplicateTab, Action::DuplicateAsAdmin] {
+        a.run(action.clone());
+        assert_eq!((a.tabs.len(), a.panes.len()), (1, panes), "{action:?}");
+        let enabled = a.tab_menu_entries(0).into_iter().find_map(|entry| match entry {
+            crate::menu::Entry::Item { action: found, enabled, .. } if found == action => Some(enabled),
+            _ => None,
+        });
+        assert_eq!(enabled, Some(false), "{action:?}");
+    }
+}

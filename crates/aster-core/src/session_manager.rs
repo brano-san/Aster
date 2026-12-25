@@ -139,7 +139,7 @@ impl App {
                     self.choose_workspace(&i.to_string());
                 }
                 if value == "new" {
-                    let profile = self.focused_pane().and_then(|id| self.panes.get(&id)).filter(|p| !p.profile.viewer).map(|p| p.source_profile.clone()).or_else(|| self.default_profile());
+                    let profile = self.focused_pane().and_then(|id| self.panes.get(&id)).and_then(crate::app::Pane::launch_profile).or_else(|| self.default_profile());
                     let cwd = self.focused_pane().and_then(|id| self.terminal(id)?.lock().cwd().map(str::to_owned));
                     if let Some(p) = profile { self.open_tab_at(p, cwd); }
                 }
