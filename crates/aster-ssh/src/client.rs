@@ -1262,8 +1262,13 @@ async fn panel_response<F: Future>(console: &Shared, response: F) -> Option<F::O
     result
 }
 
-async fn interactive_auth(handle: &mut Handle<Client>, dest: &Destination, req: &Request, console: &Shared, methods: &mut Option<MethodSet>) -> Result<bool, SessionError> {
+fn asks_only_for_the_password(prompts: &[client::Prompt], dest: &Destination) -> bool {
+    matches!(prompts, [prompt] if !prompt.echo && aster_proto::prompt::asks_for_the_password_of(&prompt.prompt, &dest.user, &dest.host))
+}
+
+async fn interactive_auth(handle: &mut Handle<Client>, dest: &Destination, req: &Request, console: &Shared, methods: &mut Option<MethodSet>, mut use_saved: bool) -> Result<bool, SessionError> {
     let user = dest.user.clone();
+    let mut saved_sent = false;
     let mut reply = handle.authenticate_keyboard_interactive_start(user.clone(), None).await?;
     let mut rounds = 0;
     let mut remembered: Option<String> = None;
@@ -1279,6 +1284,14 @@ async fn interactive_auth(handle: &mut Handle<Client>, dest: &Destination, req: 
             KeyboardInteractiveAuthResponse::Failure { remaining_methods, partial_success } => {
                 if partial_success {
                     console.lock().await.note("Further authentication is required.");
+                } else if saved_sent {
+                    forget_password(dest, req, console).await;
+                    if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
+                        saved_sent = false;
+                        rounds = 0;
+                        reply = handle.authenticate_keyboard_interactive_start(user.clone(), None).await?;
+                        continue;
+                    }
                 } else {
                     console.lock().await.warn("Keyboard-interactive authentication was not accepted.");
                 }
@@ -1290,6 +1303,14 @@ async fn interactive_auth(handle: &mut Handle<Client>, dest: &Destination, req: 
                 if rounds > 10 {
                     console.lock().await.warn("Too many keyboard-interactive authentication rounds.");
                     break;
+                }
+                saved_sent = false;
+                if std::mem::take(&mut use_saved) && asks_only_for_the_password(&prompts, dest) {
+                    if let Some(password) = saved_password(dest, req).await {
+                        saved_sent = true;
+                        reply = handle.authenticate_keyboard_interactive_respond(vec![password]).await?;
+                        continue;
+                    }
                 }
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static REQUEST: AtomicU64 = AtomicU64::new(1);
@@ -1310,6 +1331,17 @@ async fn interactive_auth(handle: &mut Handle<Client>, dest: &Destination, req: 
     }
     console.lock().await.finish_interactive();
     Ok(false)
+}
+
+async fn saved_password(dest: &Destination, req: &Request) -> Option<String> {
+    let key = crate::secrets::password_key(&dest.user, &dest.host, dest.port);
+    with_secrets(req, move |store| store.get(&key)).await.flatten()
+}
+
+async fn forget_password(dest: &Destination, req: &Request, console: &Shared) {
+    let key = crate::secrets::password_key(&dest.user, &dest.host, dest.port);
+    with_secrets(req, move |store| store.delete(&key)).await;
+    console.lock().await.warn("The saved password was not accepted.");
 }
 
 async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Request, console: &Shared) -> Result<(), SessionError> {
@@ -1352,13 +1384,12 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
     }
 
     if matches!(dest.auth, SshAuth::Auto | SshAuth::Interactive) && allows(&methods, MethodKind::KeyboardInteractive)
-        && interactive_auth(handle, dest, req, console, &mut methods).await? { return Ok(()); }
+        && interactive_auth(handle, dest, req, console, &mut methods, true).await? { return Ok(()); }
 
     if matches!(dest.auth, SshAuth::Auto | SshAuth::Password) && allows(&methods, MethodKind::Password) {
         let key = crate::secrets::password_key(&user, &dest.host, dest.port);
         let mut accepted = false;
-        let lookup = key.clone();
-        if let Some(stored) = with_secrets(req, move |store| store.get(&lookup)).await.flatten() {
+        if let Some(stored) = saved_password(dest, req).await {
             let r = handle.authenticate_password(user.clone(), stored).await?;
             if note(&r, &mut methods) {
                 return Ok(());
@@ -1366,9 +1397,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
             if matches!(r, AuthResult::Failure { partial_success: true, .. }) {
                 accepted = true;
             } else {
-                let rejected = key.clone();
-                with_secrets(req, move |store| store.delete(&rejected)).await;
-                console.lock().await.warn("The saved password was not accepted.");
+                forget_password(dest, req, console).await;
             }
         }
         for attempt in 0..3 {
@@ -1389,7 +1418,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
         if accepted {
             console.lock().await.note("Password accepted. Further authentication is required.");
             if dest.auth == SshAuth::Auto && allows(&methods, MethodKind::KeyboardInteractive)
-                && interactive_auth(handle, dest, req, console, &mut methods).await? { return Ok(()); }
+                && interactive_auth(handle, dest, req, console, &mut methods, false).await? { return Ok(()); }
         }
     }
     if handle.is_closed() { return Err(russh::Error::Disconnect.into()); }

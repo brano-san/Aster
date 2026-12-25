@@ -36,6 +36,8 @@ pub struct Seen {
     pub hold_open: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<server::ChannelOpenHandle>>>>,
     pub hold_info: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<()>>>>,
     pub sizes: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+    pub prompts: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    pub answers: Arc<std::sync::Mutex<Vec<String>>>,
     pub password_then_interactive: Arc<std::sync::atomic::AtomicBool>,
     pub key_then_password: Arc<std::sync::atomic::AtomicBool>,
     pub refuse_shell: Arc<std::sync::atomic::AtomicBool>,
@@ -83,6 +85,21 @@ impl server::Handler for Server {
     async fn auth_keyboard_interactive<'a>(&'a mut self, user: &str, _: &str, response: Option<server::Response<'a>>) -> Result<Auth, Self::Error> {
         let Some(round) = self.interactive.as_mut().filter(|_| user == "ann") else { return Ok(Auth::reject()) };
         let responses = response.map(|answers| answers.collect::<Vec<_>>());
+        let labels = self.seen.prompts.lock().unwrap().clone();
+        if !labels.is_empty() {
+            if let Some([answer]) = responses.as_deref() {
+                self.seen.answers.lock().unwrap().push(String::from_utf8_lossy(answer).into_owned());
+                if answer.as_ref() != b"secret" {
+                    *round = 0;
+                    return Ok(Auth::Reject { proceed_with_methods: Some(russh::MethodSet::from(&[russh::MethodKind::KeyboardInteractive][..])), partial_success: false });
+                }
+                *round += 1;
+            } else { *round = 0; }
+            return Ok(match labels.get(usize::from(*round)) {
+                Some(label) => Auth::Partial { name: "".into(), instructions: "".into(), prompts: vec![(Cow::Borrowed(*label), false)].into() },
+                None => Auth::Accept,
+            });
+        }
         Ok(match (*round, responses.as_deref()) {
             (0, None) => Auth::Partial {
                 name: "Sign in to the SSH server".into(), instructions: "See https://example.test/device for instructions.".into(),

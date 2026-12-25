@@ -345,6 +345,60 @@ fn disabling_host_key_checks_does_not_write_a_known_hosts_entry() {
     assert!(!dir.join("known_hosts").exists());
 }
 
+fn saved_login(prompts: &[&'static str], saved: &str) -> (Pane, crate::test_server::Fixture, Arc<crate::secrets::Memory>, String) {
+    use crate::secrets::Secrets;
+    let (port, server) = serve_interactive();
+    server.prompts.lock().unwrap().extend(prompts);
+    let store = Arc::new(crate::secrets::Memory::default());
+    let key = crate::secrets::password_key("ann", "127.0.0.1", port);
+    store.set(&key, saved);
+    let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+    req.verify_host_keys = false;
+    req.interactive_panel = true;
+    req.secrets = Some(store.clone());
+    (Pane { conn: start(req), seen: String::new() }, server, store, key)
+}
+
+fn answer_challenge(pane: &Pane, answer: &str) -> String {
+    let event = pane.conn.events.recv_timeout(Duration::from_secs(10)).unwrap();
+    let SshEvent::Challenge(challenge) = event else { panic!("{event:?}") };
+    pane.conn.input.send(Input::Interactive(crate::console::InteractiveAnswer { id: challenge.id, answers: Some(vec![answer.into()]), remember: false })).unwrap();
+    challenge.prompts[0].label.clone()
+}
+
+#[test]
+fn a_saved_password_answers_a_single_hidden_password_prompt() {
+    use crate::secrets::Secrets;
+    let (mut pane, server, store, key) = saved_login(&["(ann@127.0.0.1) Password: "], "secret");
+    pane.wait_for("welcome");
+    assert!(!pane.conn.events.try_iter().any(|event| matches!(event, SshEvent::Challenge(_))));
+    assert_eq!(*server.answers.lock().unwrap(), ["secret"]);
+    assert_eq!(store.get(&key).as_deref(), Some("secret"));
+}
+
+#[test]
+fn a_rejected_saved_password_is_forgotten_and_asked_for_once() {
+    use crate::secrets::Secrets;
+    let (mut pane, server, store, key) = saved_login(&["Password: "], "old");
+    answer_challenge(&pane, "secret");
+    pane.wait_for("welcome");
+    assert!(pane.seen.contains("The saved password was not accepted."));
+    assert_eq!(*server.answers.lock().unwrap(), ["old", "secret"]);
+    assert_eq!(store.get(&key), None);
+}
+
+#[test]
+fn a_saved_password_is_never_sent_to_a_code_prompt() {
+    use crate::secrets::Secrets;
+    for (prompts, saved) in [(&["One-time password: "][..], "old"), (&["Verification code: "], "old"), (&["Password: ", "Password: "], "secret")] {
+        let (mut pane, server, store, key) = saved_login(prompts, saved);
+        assert_eq!(answer_challenge(&pane, "secret"), prompts[prompts.len() - 1]);
+        pane.wait_for("welcome");
+        assert_eq!(*server.answers.lock().unwrap(), vec!["secret"; prompts.len()]);
+        assert_eq!(store.get(&key).as_deref(), Some(saved));
+    }
+}
+
 #[test]
 fn interactive_login_stores_only_the_password_after_both_steps_succeed() {
     use crate::console::InteractiveAnswer;

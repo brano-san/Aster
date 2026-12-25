@@ -112,3 +112,14 @@ fn only_last_output_line_is_checked() {
     assert!(!is_password_prompt("Password:\nready:"));
     assert!(!is_password_prompt("Password:\n"));
 }
+
+#[test]
+fn only_a_plain_question_asks_for_the_account_password() {
+    let asks = |prompt: &str| asks_for_the_password_of(prompt, "ann", "new-token.example");
+    for prompt in ["Password:", "Password: ", "(ann@new-token.example) Password: ", "ann@new-token.example's password:", "Password for ann@new-token.example:", "Enter your LDAP password:", "Пароль:", "密码："] {
+        assert!(asks(prompt), "{prompt}");
+    }
+    for prompt in ["One-time password:", "OTP password:", "New password:", "Retype new-token password:", "Password for bob:", "[sudo] password for ann:", "Einmalpasswort:", "Одноразовый пароль:", "一次性密码：", "ワンタイムパスワード:", "Code:", "Password", "Passphrase:"] {
+        assert!(!asks(prompt), "{prompt}");
+    }
+}
