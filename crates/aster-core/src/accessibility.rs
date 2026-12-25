@@ -2,9 +2,12 @@ use crate::app::{App, Metrics};
 use crate::i18n::t;
 use crate::overlay::{Overlay, OverlayKind};
 use crate::panes::PaneId;
+use crate::pointer::Owner;
 use aster_gfx::render::Rect;
 use aster_vt::{CursorShape, Flags, SelectionType, Side, Terminal};
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+mod layers;
 
 pub type NodeId = u64;
 pub const ROOT: NodeId = 1;
@@ -107,11 +110,12 @@ impl Node {
         Self { id, parent, role, name: name.into(), bounds, focusable: false, selected: false, invokable: false, text: None }
     }
 
-    fn edit(id: NodeId, parent: NodeId, name: &str, bounds: Rect, value: &str) -> Self {
+    fn edit(id: NodeId, parent: NodeId, name: &str, bounds: Rect, value: &str, positions: Option<(usize, usize)>) -> Self {
         let mut node = Self::new(id, Some(parent), Role::Edit, name, bounds);
         let end = value.chars().count();
+        let (anchor, caret) = positions.map_or((end, end), |(anchor, cursor)| (value[..anchor].chars().count(), value[..cursor].chars().count()));
         node.focusable = true;
-        node.text = Some(Text { value: value.into(), selection: None, caret: Some(end), lines: vec![TextLine { start: 0, end, bounds, offsets: Vec::new() }] }.into());
+        node.text = Some(Text { value: value.into(), selection: (anchor != caret).then(|| (anchor.min(caret), anchor.max(caret))), caret: Some(caret), lines: vec![TextLine { start: 0, end, bounds, offsets: Vec::new() }] }.into());
         node
     }
 }
@@ -120,10 +124,14 @@ fn tab_id(key: u64) -> NodeId { (key << 4) | 8 }
 
 fn terminal_id(pane: PaneId) -> NodeId { (pane << 4) | 9 }
 
-fn result_id(overlay: &Overlay, item: usize) -> NodeId {
+fn hashed(space: u64, value: impl Hash) -> NodeId {
     let mut hash = DefaultHasher::new();
-    (overlay.opened_at, item, &overlay.items[item].action, &overlay.items[item].value).hash(&mut hash);
-    (hash.finish() << 4) | 10
+    value.hash(&mut hash);
+    (hash.finish() << 4) | space
+}
+
+fn result_id(overlay: &Overlay, item: usize) -> NodeId {
+    hashed(10, (overlay.opened_at, item, &overlay.items[item].action, &overlay.items[item].value))
 }
 
 fn clipped(bounds: Rect, clip: Rect) -> Rect {
@@ -277,24 +285,19 @@ impl App {
     pub fn accessibility_tree(&mut self) -> Tree {
         let window = Rect::new(0.0, 0.0, self.size.0, self.size.1);
         let mut tree = Tree { nodes: vec![Node::new(ROOT, None, Role::Window, "Aster", window)], focus: None, announcement: None };
-        if self.accessibility_modal() {
-            return tree;
-        }
-        let focus = if let Some(overlay) = &self.overlay {
-            self.accessible_overlay(&mut tree.nodes, overlay, window)
-        } else {
-            self.accessible_tabs(&mut tree.nodes, window);
-            self.accessible_content(&mut tree.nodes, window)
-        };
+        let focus = self.accessible_layer(&mut tree.nodes, window);
         tree.focus = focus.filter(|_| self.focused);
         tree.announcement = self.announcer.latest.as_ref().filter(|(_, node, _)| tree.focus == Some(*node)).cloned();
         tree
     }
 
-    fn accessibility_modal(&self) -> bool {
-        self.vault_prompt.is_some() || self.ssh_auth_active() || self.ssh_forward_form.is_some()
-            || self.paste_editor.is_some() || self.paste_confirm.is_some() || self.close_confirm.is_some() || self.quick_selection.is_some()
-            || self.rename.is_some() || self.pane_rename.is_some() || self.menu.is_some()
+    fn accessible_positions(&self, value: &str) -> Option<(usize, usize)> {
+        self.active_field().filter(|(_, text)| *text == value).and_then(|(field, text)| self.primary.positions(field, text))
+    }
+
+    fn accessible_terminal(&self) -> Option<PaneId> {
+        let uncovered = self.top_layer() == Owner::Base && self.settings.is_none() && self.files.is_none() && self.rename.is_none() && self.pane_rename.is_none();
+        self.focused_pane().filter(|_| uncovered)
     }
 
     fn accessible_tabs(&self, nodes: &mut Vec<Node>, window: Rect) {
@@ -315,7 +318,7 @@ impl App {
         let geo = crate::view::presented_overlay(self, overlay);
         let name = if overlay.kind == OverlayKind::Commands { t("Command palette") } else { overlay.placeholder() };
         nodes.push(Node::new(PALETTE, Some(ROOT), Role::Dialog, name, clipped(geo.frame, window)));
-        nodes.push(Node::edit(PALETTE_INPUT, PALETTE, overlay.placeholder(), clipped(geo.input, window), &overlay.query));
+        nodes.push(Node::edit(PALETTE_INPUT, PALETTE, overlay.placeholder(), clipped(geo.input, window), &overlay.query, self.accessible_positions(&overlay.query)));
         let list = clipped(geo.list, window);
         nodes.push(Node::new(PALETTE_RESULTS, Some(PALETTE), Role::List, t("Results"), list));
         for (position, rect) in geo.items {
@@ -332,10 +335,7 @@ impl App {
     }
 
     fn accessible_content(&mut self, nodes: &mut Vec<Node>, window: Rect) -> Option<NodeId> {
-        if self.settings.is_some() || self.files.is_some() || self.global_transfers_open() {
-            return None;
-        }
-        let pane = self.focused_pane()?;
+        let pane = self.accessible_terminal()?;
         let (bounds, metrics) = self.accessible_terminal_geometry(pane)?;
         let mut node = Node::new(terminal_id(pane), Some(ROOT), Role::Terminal, t("Terminal"), clipped(bounds, window));
         node.focusable = true;
@@ -347,7 +347,7 @@ impl App {
         nodes.push(node);
         if let Some((bar, geo)) = self.search.as_ref().zip(self.search_geometry()) {
             nodes.push(Node::new(SEARCH, Some(ROOT), Role::Dialog, t("Search"), clipped(geo.frame, window)));
-            nodes.push(Node::edit(SEARCH_INPUT, SEARCH, t("Search"), clipped(geo.field, window), &bar.query));
+            nodes.push(Node::edit(SEARCH_INPUT, SEARCH, t("Search"), clipped(geo.field, window), &bar.query, self.accessible_positions(&bar.query)));
             Some(SEARCH_INPUT)
         } else {
             self.terminal_has_focus().then_some(id)
@@ -361,39 +361,36 @@ impl App {
     }
 
     pub(crate) fn perform_accessibility(&mut self, action: Action) {
-        if self.accessibility_modal() {
-            return;
-        }
         match action {
-            Action::Invoke(id) | Action::Focus(id) | Action::SelectItem(id) => self.accessibility_activate(id, action),
+            Action::Invoke(id) | Action::Focus(id) | Action::SelectItem(id) => self.activate_layer_node(id, &action),
             Action::SelectText { node, start, end } => self.accessibility_select(node, start, end),
             Action::RevealText { node, offset, top } => self.accessibility_reveal(node, offset, top),
         }
     }
 
-    fn accessibility_activate(&mut self, id: NodeId, action: Action) {
-        if let Some(overlay) = &self.overlay {
-            let Some(position) = overlay.shown.iter().position(|(item, _)| result_id(overlay, *item) == id) else { return };
-            if matches!(action, Action::Invoke(_)) {
-                let pick = &overlay.items[overlay.shown[position].0];
-                self.choose_row(overlay.kind, pick.value.clone(), pick.action.clone());
-            } else if matches!(action, Action::SelectItem(_)) {
-                self.overlay.as_mut().expect("overlay").select(position);
-                self.preview_scheme();
-                self.dirty = true;
-            }
-            return;
+    fn activate_overlay_node(&mut self, id: NodeId, action: &Action) {
+        let Some(overlay) = &self.overlay else { return };
+        let Some(position) = overlay.shown.iter().position(|(item, _)| result_id(overlay, *item) == id) else { return };
+        if matches!(action, Action::Invoke(_)) {
+            let pick = &overlay.items[overlay.shown[position].0];
+            self.choose_row(overlay.kind, pick.value.clone(), pick.action.clone());
+        } else if matches!(action, Action::SelectItem(_)) {
+            self.overlay.as_mut().expect("overlay").select(position);
+            self.preview_scheme();
+            self.dirty = true;
         }
+    }
+
+    fn activate_base_node(&mut self, id: NodeId, action: &Action) {
         if let Some(index) = self.tabs.iter().position(|tab| tab_id(tab.key) == id) {
             self.activate(index);
-        } else if matches!(action, Action::Focus(_)) && self.focused_pane().is_some_and(|pane| terminal_id(pane) == id) {
+        } else if matches!(action, Action::Focus(_)) && self.accessible_terminal().is_some_and(|pane| terminal_id(pane) == id) {
             self.close_search();
         }
     }
 
     fn accessibility_reveal(&mut self, node: NodeId, offset: usize, top: Option<bool>) {
-        if self.overlay.is_some() { return; }
-        let Some(pane) = self.focused_pane().filter(|id| terminal_id(*id) == node) else { return };
+        let Some(pane) = self.accessible_terminal().filter(|id| terminal_id(*id) == node) else { return };
         let Some((bounds, metrics)) = self.accessible_terminal_geometry(pane) else { return };
         let Some(source) = self.terminal(pane) else { return };
         let mut term = source.lock();
@@ -418,10 +415,7 @@ impl App {
     }
 
     fn accessibility_select(&mut self, node: NodeId, start: usize, end: usize) {
-        if self.overlay.is_some() || self.files.is_some() || self.settings.is_some() || self.global_transfers_open() {
-            return;
-        }
-        let Some(pane) = self.focused_pane().filter(|pane| terminal_id(*pane) == node) else { return };
+        let Some(pane) = self.accessible_terminal().filter(|pane| terminal_id(*pane) == node) else { return };
         let Some((bounds, metrics)) = self.accessible_terminal_geometry(pane) else { return };
         let Some(source) = self.terminal(pane) else { return };
         let mut terminal = source.lock();

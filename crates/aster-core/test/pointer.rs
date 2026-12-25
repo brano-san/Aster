@@ -256,3 +256,79 @@ fn layers_without_text_show_no_composition() {
         composed(&mut a, &mut g, None, &format!("{layer:?}"));
     }
 }
+
+fn accessible(a: &mut App) -> (crate::accessibility::Tree, crate::accessibility::Node) {
+    let tree = a.accessibility_tree();
+    let focus = tree.focus.and_then(|id| tree.node(id)).unwrap_or_else(|| panic!("{:?} has no focus", a.top_layer())).clone();
+    (tree, focus)
+}
+
+fn focus_role(layer: Owner) -> crate::accessibility::Role {
+    use crate::accessibility::Role;
+    match layer {
+        Owner::Base => Role::Terminal,
+        Owner::Overlay => Role::Edit,
+        Owner::Switcher | Owner::Close | Owner::Paste | Owner::Overview => Role::ListItem,
+        Owner::Menu | Owner::Vault | Owner::PasteEditor | Owner::Forward | Owner::Quick | Owner::Transfers | Owner::Settings
+            | Owner::ProfileChoice | Owner::Choice | Owner::Rewind | Owner::Authentication => Role::Dialog,
+    }
+}
+
+#[test]
+fn accessible_focus_belongs_to_the_top_layer() {
+    use crate::accessibility::Role;
+    for (i, &top) in TOP_DOWN.iter().enumerate() {
+        for beneath in std::iter::once(None).chain(TOP_DOWN[i + 1..].iter().copied().filter(|beneath| reachable(top, *beneath)).map(Some)) {
+            let (mut a, mut g) = app();
+            a.on_event(Event::Focus(true));
+            if let Some(beneath) = beneath { open(&mut a, beneath); }
+            open(&mut a, top);
+            a.frame(&mut g, false);
+            assert_eq!(a.top_layer(), top);
+            let (tree, focus) = accessible(&mut a);
+            assert_eq!(focus.role, focus_role(top), "{top:?} over {beneath:?}");
+            assert!(tree.nodes.iter().all(|node| node.role != Role::Terminal), "{top:?} exposes the covered terminal");
+            let dialogs: Vec<_> = tree.nodes.iter().filter(|node| node.role == Role::Dialog).collect();
+            assert_eq!(dialogs.len(), 1, "{top:?} over {beneath:?}");
+            assert!(!dialogs[0].name.is_empty());
+            if !matches!(top, Owner::Settings | Owner::Rewind) { assert_eq!(Some(dialogs[0].bounds), frame(&a, top), "{top:?} over {beneath:?}"); }
+        }
+    }
+}
+
+#[test]
+fn the_accessible_switcher_reports_its_own_selection() {
+    let (mut a, mut g) = app();
+    a.on_event(Event::Focus(true));
+    a.open_default_tab();
+    a.open_default_tab();
+    a.switch_mru(Action::NextMruTab, true);
+    a.frame(&mut g, false);
+    assert_eq!(a.top_layer(), Owner::Switcher);
+    let (tree, first) = accessible(&mut a);
+    assert_eq!(first.role, focus_role(Owner::Switcher));
+    assert!(first.selected && tree.nodes.iter().filter(|node| node.selected).count() == 1);
+    let rows = a.mru_layout().unwrap().1;
+    assert_eq!(rows.iter().find(|row| row.2).map(|row| row.1), Some(first.bounds));
+    a.switch_mru(Action::NextMruTab, true);
+    assert_ne!(accessible(&mut a).1.id, first.id);
+}
+
+#[test]
+fn covered_terminals_refuse_accessible_text_selection() {
+    use crate::accessibility::Action as Accessible;
+    for layer in [Owner::Overview, Owner::Rewind, Owner::Quick, Owner::Settings] {
+        let (mut a, mut g) = app();
+        a.on_event(Event::Focus(true));
+        a.frame(&mut g, false);
+        let (_, node) = accessible(&mut a);
+        assert_eq!(node.role, focus_role(Owner::Base));
+        let terminal = a.focused_terminal().unwrap().clone();
+        a.on_event(Event::Accessibility(Accessible::SelectText { node: node.id, start: 0, end: 4 }));
+        assert!(terminal.lock().has_selection());
+        a.on_event(Event::Accessibility(Accessible::SelectText { node: node.id, start: 0, end: 0 }));
+        open(&mut a, layer);
+        a.on_event(Event::Accessibility(Accessible::SelectText { node: node.id, start: 0, end: 4 }));
+        assert!(!terminal.lock().has_selection(), "{layer:?}");
+    }
+}

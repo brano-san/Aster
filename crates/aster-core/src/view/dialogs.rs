@@ -23,7 +23,7 @@ impl App {
         g.dl.rect(self.chrome.content, theme.shadow.alpha(0x40));
         g.dl.round_rect(geo.frame, theme.overlay, 8.0 * s);
         g.dl.outline(geo.frame, theme.overlay_border, 8.0 * s, s.max(1.0));
-        self.draw_editor_text(g, geo.view, &editor.editor, editor.document.as_ref().map(|d| d.title()).unwrap_or_else(|| t("Paste special…")), editor.focus == 0, None);
+        self.draw_editor_text(g, geo.view, &editor.editor, editor.title(), editor.focus == 0, None);
         g.dl.set_clip(Some(geo.frame));
         for (i, &rect) in geo.controls.iter().enumerate() {
             if rect.w <= 0.0 { continue; }
@@ -94,25 +94,13 @@ impl App {
     }
 
     pub(super) fn draw_close<B: TextBackend>(&mut self, g: &mut Gfx<B>) {
-        use crate::close::{CloseTarget, BUTTONS};
         let layer = Layer::Close;
         let from = self.layers.start(&mut g.dl, layer, self.close_confirm.as_ref().map(|confirm| confirm.opened_at), POP);
         let Some(geo) = self.close_geometry() else { return };
         let Some(confirm) = self.close_confirm.as_ref() else { return };
         let s = self.ui();
         let title = FontStyle::new(FontFamily::Ui, (14.0 * s).round(), true);
-        let heading = match confirm.target {
-            _ if self.close_probe.is_some() => t("Checking running programs…"),
-            CloseTarget::Restart(_) => t("Restart this session and stop its programs?"),
-            _ if confirm.ssh => t("Close with active SSH connections?"),
-            CloseTarget::Workspace(_) => t("Delete this workspace and close its sessions?"),
-            CloseTarget::Pane(_) => t("Close the pane? These programs are still running:"),
-            CloseTarget::PaneProfile(..) => t("Change the profile and stop the current session?"),
-            CloseTarget::Tabs(_) if confirm.programs.is_empty() => t("Close the pinned tab?"),
-            CloseTarget::Tabs(ref reps) if reps.len() > 1 => t("Close the tabs? These programs are still running:"),
-            CloseTarget::Tabs(_) => t("Close the tab? These programs are still running:"),
-            CloseTarget::Window => t("Close the window? These programs are still running:"),
-        };
+        let heading = self.close_heading(confirm);
         let heading = wrapped_info(g, heading, title, geo.title.w);
         if let Some(confirm) = self.close_confirm.as_mut() { confirm.heading = heading; }
         let Some(geo) = self.close_geometry() else { return };
@@ -142,15 +130,15 @@ impl App {
         }
         let (mx, my) = self.layer_mouse(Owner::Close);
         for (i, r) in geo.buttons.iter().enumerate() {
-            if self.close_probe.is_some() && i == 0 { continue; }
-            let chosen = confirm.button == i || self.close_probe.is_some();
+            if !self.close_button_shown(i) { continue; }
+            let chosen = self.close_button_chosen(confirm, i);
             if chosen {
                 g.dl.round_rect(*r, theme.accent, (5.0 * s).round());
             } else {
                 g.dl.round_rect(*r, if r.contains(mx, my) { theme.button_hover } else { theme.tab_active }, (5.0 * s).round());
                 g.dl.outline(*r, theme.overlay_border, (5.0 * s).round(), line);
             }
-            let label = if i == 0 && matches!(confirm.target, CloseTarget::Restart(_)) { t("Restart session") } else if i == 0 && matches!(confirm.target, CloseTarget::PaneProfile(..)) { t("Change profile") } else if i == 0 && matches!(confirm.target, CloseTarget::Workspace(_)) { t("Delete workspace") } else { t(BUTTONS[i]) };
+            let label = confirm.button_label(i);
             centered(g, *r, label, ui, if chosen { theme.on_accent } else { theme.text });
         }
         self.layers.pop(&mut g.dl, layer, from, geo.frame, 1, POP);

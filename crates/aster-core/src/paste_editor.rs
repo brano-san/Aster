@@ -71,6 +71,10 @@ pub(crate) struct Layout {
 }
 
 impl PasteEditor {
+    pub fn title(&self) -> &str {
+        self.document.as_ref().map_or_else(|| crate::i18n::t("Paste special…"), Document::title)
+    }
+
     pub fn layout(&self, area: Rect, s: f32) -> Layout {
         let w = (680.0 * s).min((area.w - 16.0 * s).max(1.0));
         let h = (470.0 * s).min((area.h - 16.0 * s).max(1.0));

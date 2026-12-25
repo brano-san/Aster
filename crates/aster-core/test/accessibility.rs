@@ -1,4 +1,5 @@
 use super::*;
+use crate::input::{Event, Key, Mods};
 use std::sync::Arc;
 
 #[test]
@@ -155,4 +156,101 @@ fn document_reads_contiguous_uncached_rows_once() {
         passes.push(BUFFER_PASSES.get());
     }
     assert_eq!(passes, [1, 1]);
+}
+
+fn surface() -> (App, aster_gfx::text::Gfx<crate::support::Mono>) {
+    let (mut app, gfx) = crate::support::first_frame();
+    app.on_event(Event::Focus(true));
+    app.take_effects();
+    (app, gfx)
+}
+
+fn focused(app: &mut App) -> Node {
+    let tree = app.accessibility_tree();
+    tree.node(tree.focus.expect("focus")).expect("focused node").clone()
+}
+
+fn named(app: &mut App, name: &str) -> Node {
+    app.accessibility_tree().nodes.into_iter().rfind(|node| node.name == name).unwrap_or_else(|| panic!("no node named {name}"))
+}
+
+#[test]
+fn menu_items_follow_the_keyboard_and_run_the_clicked_command() {
+    let (mut app, mut gfx) = surface();
+    app.open_terminal_menu(100.0, 100.0);
+    app.frame(&mut gfx, false);
+    let tree = app.accessibility_tree();
+    let geo = app.menu_geometry().unwrap();
+    let items: Vec<_> = tree.nodes.iter().filter(|node| node.role == Role::ListItem).collect();
+    assert_eq!(items.len(), geo.rows.len());
+    for (item, (i, rect)) in items.iter().zip(&geo.rows) {
+        let menu = app.menu.as_ref().unwrap();
+        assert_eq!((item.name.as_str(), item.invokable, item.bounds), (menu.entries[*i].shown_label(), menu.enabled(*i), *rect));
+    }
+    let copy = named(&mut app, "Copy");
+    assert!(!copy.invokable);
+    app.on_event(Event::Accessibility(Action::Invoke(copy.id)));
+    assert!(app.menu_open());
+    crate::support::press(&mut app, Key::Down, Mods::NONE);
+    let item = focused(&mut app);
+    assert_eq!((item.role, item.name.as_str(), item.selected), (Role::ListItem, "Paste", true));
+    let split = named(&mut app, "Split to the right");
+    app.on_event(Event::Accessibility(Action::SelectItem(split.id)));
+    assert_eq!(focused(&mut app).id, split.id);
+    app.on_event(Event::Accessibility(Action::Invoke(split.id)));
+    assert!(!app.menu_open());
+    assert_eq!(app.tabs[0].root.panes().len(), 2);
+}
+
+#[test]
+fn the_close_question_is_answered_through_its_buttons() {
+    for (label, closed) in [("Cancel", false), ("Close", true)] {
+        let (mut app, _) = surface();
+        let pane = app.focused_pane().unwrap();
+        app.confirm_programs(crate::close::CloseTarget::Pane(pane), vec!["job".into()]);
+        crate::support::settle(&mut app);
+        let first = focused(&mut app);
+        assert_eq!((first.name.as_str(), first.selected), ("Close", true));
+        let cancel = named(&mut app, "Cancel");
+        app.on_event(Event::Accessibility(Action::Focus(cancel.id)));
+        assert_eq!(focused(&mut app).id, cancel.id);
+        let button = named(&mut app, label);
+        app.on_event(Event::Accessibility(Action::Invoke(button.id)));
+        assert!(app.close_confirm().is_none());
+        assert_eq!(app.panes.contains_key(&pane), !closed);
+    }
+}
+
+#[test]
+fn a_prompt_that_just_appeared_ignores_accessible_actions() {
+    let (mut app, _) = surface();
+    let pane = app.focused_pane().unwrap();
+    app.ask_paste_for("one\ntwo".into(), crate::paste::PasteReason::Multiline, vec![pane], false);
+    let paste = named(&mut app, "Paste");
+    app.on_event(Event::Accessibility(Action::Invoke(paste.id)));
+    assert!(app.paste_confirm().is_some());
+    crate::support::settle(&mut app);
+    app.on_event(Event::Accessibility(Action::Invoke(paste.id)));
+    assert!(app.paste_confirm().is_none());
+    assert!(app.take_effects().iter().any(|effect| matches!(effect, crate::app::Effect::Write { .. })));
+}
+
+#[test]
+fn renaming_reports_the_field_with_its_caret_and_selection() {
+    for (command, name) in [(crate::keymap::Action::RenameTab, "Rename tab"), (crate::keymap::Action::RenamePane, "Rename pane")] {
+        let (mut app, mut gfx) = surface();
+        app.set_primary_selection_enabled(true);
+        app.run(command);
+        crate::support::press(&mut app, Key::Backspace, Mods { ctrl: true, ..Mods::NONE });
+        crate::support::typed(&mut app, "días");
+        app.frame(&mut gfx, false);
+        let field = focused(&mut app);
+        assert_eq!((field.role, field.name.as_str()), (Role::Edit, name));
+        let text = field.text.unwrap();
+        assert_eq!((text.value.as_str(), text.caret, text.selection), ("días", Some(4), None));
+        crate::support::press(&mut app, Key::Left, Mods { shift: true, ..Mods::NONE });
+        crate::support::press(&mut app, Key::Left, Mods { shift: true, ..Mods::NONE });
+        let text = focused(&mut app).text.unwrap();
+        assert_eq!((text.caret, text.selection), (Some(2), Some((2, 4))));
+    }
 }

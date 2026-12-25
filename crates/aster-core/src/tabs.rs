@@ -383,6 +383,25 @@ impl App {
         self.dirty = true;
     }
 
+    pub(crate) fn mru_layout(&self) -> Option<(Rect, Vec<(usize, Rect, bool)>)> {
+        let (order, selected) = self.mru.selection()?;
+        let s = self.ui();
+        let (w, h) = self.size;
+        let row_h = (30.0 * s).round().max(1.0);
+        let pad = (6.0 * s).round();
+        let count = order.len().min(8).min(((h - 4.0 * pad) / row_h) as usize);
+        if count == 0 || w < 6.0 * pad { return None; }
+        let first = selected.saturating_sub(count / 2).min(order.len() - count);
+        let width = (320.0 * s).round().min(w - 2.0 * pad);
+        let height = count as f32 * row_h + 2.0 * pad;
+        let frame = Rect::new(((w - width) / 2.0).round(), ((h - height) / 2.0).round(), width, height);
+        let rows = order[first..first + count].iter().enumerate().filter_map(|(i, key)| {
+            let tab = self.tabs.iter().position(|tab| tab.key == *key)?;
+            Some((tab, Rect::new(frame.x + pad, frame.y + pad + row_h * i as f32, width - 2.0 * pad, row_h), first + i == selected))
+        }).collect();
+        Some((frame, rows))
+    }
+
     pub(crate) fn finish_mru(&mut self) {
         if let Some(key) = self.mru.finish() {
             if let Some(index) = self.tabs.iter().position(|tab| tab.key == key) {

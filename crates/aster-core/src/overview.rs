@@ -46,6 +46,12 @@ impl App {
         self.dirty = true;
     }
 
+    pub(crate) fn open_overview_card(&mut self, card: &Card) {
+        self.overview = None;
+        self.show_tab_by_key(card.tab);
+        self.focus_pane(card.pane);
+    }
+
     pub(crate) fn overview_event(&mut self, event: &Event) -> bool {
         let Some(selected) = self.overview else { return false };
         match event {
@@ -56,7 +62,7 @@ impl App {
                     Key::Escape => { self.overview = None; self.swallow_control = true; }
                     Key::Enter => {
                         self.overview = None;
-                        if let Some(card) = cards.get(ix) { self.show_tab_by_key(card.tab); self.focus_pane(card.pane); }
+                        if let Some(card) = cards.get(ix) { self.open_overview_card(card); }
                         self.swallow_control = true;
                     }
                     _ => {

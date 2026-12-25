@@ -361,29 +361,17 @@ impl App {
     }
 
     pub(super) fn draw_mru<B: TextBackend>(&self, g: &mut Gfx<B>) {
-        let Some((order, selected)) = self.mru.selection() else { return };
+        let Some((frame, rows)) = self.mru_layout() else { return };
         let s = self.ui();
-        let (w, h) = self.size;
-        let row_h = (30.0 * s).round().max(1.0);
         let pad = (6.0 * s).round();
-        let count = order.len().min(8).min(((h - 4.0 * pad) / row_h) as usize);
-        if count == 0 || w < 6.0 * pad {
-            return;
-        }
-        let first = selected.saturating_sub(count / 2).min(order.len() - count);
-        let width = (320.0 * s).round().min(w - 2.0 * pad);
-        let height = count as f32 * row_h + 2.0 * pad;
-        let frame = Rect::new(((w - width) / 2.0).round(), ((h - height) / 2.0).round(), width, height);
         let radius = (8.0 * s).round();
         let theme = self.theme;
-        g.dl.shadow(Rect::new(frame.x, frame.y + 4.0 * s, width, height), theme.shadow, radius, (14.0 * s).round());
+        g.dl.shadow(Rect::new(frame.x, frame.y + 4.0 * s, frame.w, frame.h), theme.shadow, radius, (14.0 * s).round());
         g.dl.round_rect(frame, theme.overlay, radius);
         g.dl.outline(frame, theme.overlay_border, radius, (1.0 * s).round().max(1.0));
         let ui = FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false);
-        for (i, key) in order[first..first + count].iter().enumerate() {
-            let Some(tab) = self.tabs.iter().position(|tab| tab.key == *key) else { continue };
-            let row = Rect::new(frame.x + pad, frame.y + pad + row_h * i as f32, width - 2.0 * pad, row_h);
-            if first + i == selected {
+        for (tab, row, selected) in rows {
+            if selected {
                 g.dl.round_rect(row, theme.accent.alpha(0x38), (4.0 * s).round());
             }
             let y = baseline(g, row, ui);

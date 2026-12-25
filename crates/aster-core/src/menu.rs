@@ -85,7 +85,7 @@ impl Menu {
         matches!(self.entries.first(), Some(Entry::Item { action: Action::SettingsTab(_), .. }))
     }
 
-    fn enabled(&self, i: usize) -> bool {
+    pub(crate) fn enabled(&self, i: usize) -> bool {
         matches!(self.entries.get(i), Some(Entry::Item { enabled: true, .. }))
     }
 

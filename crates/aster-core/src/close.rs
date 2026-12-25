@@ -1,4 +1,5 @@
 use crate::app::{App, Effect};
+use crate::i18n::t;
 use crate::input::Key;
 use crate::panes::PaneId;
 use aster_gfx::render::Rect;
@@ -110,7 +111,41 @@ pub fn geometry(content: Rect, s: f32, confirm: &CloseConfirm) -> CloseGeometry 
     CloseGeometry { frame, title, list, listed, buttons: [close, cancel] }
 }
 
+impl CloseConfirm {
+    pub(crate) fn button_label(&self, i: usize) -> &'static str {
+        match self.target {
+            CloseTarget::Restart(_) if i == 0 => t("Restart session"),
+            CloseTarget::PaneProfile(..) if i == 0 => t("Change profile"),
+            CloseTarget::Workspace(_) if i == 0 => t("Delete workspace"),
+            _ => t(BUTTONS[i]),
+        }
+    }
+}
+
 impl App {
+    pub(crate) fn close_heading(&self, confirm: &CloseConfirm) -> &'static str {
+        match confirm.target {
+            _ if self.close_probe.is_some() => t("Checking running programs…"),
+            CloseTarget::Restart(_) => t("Restart this session and stop its programs?"),
+            _ if confirm.ssh => t("Close with active SSH connections?"),
+            CloseTarget::Workspace(_) => t("Delete this workspace and close its sessions?"),
+            CloseTarget::Pane(_) => t("Close the pane? These programs are still running:"),
+            CloseTarget::PaneProfile(..) => t("Change the profile and stop the current session?"),
+            CloseTarget::Tabs(_) if confirm.programs.is_empty() => t("Close the pinned tab?"),
+            CloseTarget::Tabs(ref reps) if reps.len() > 1 => t("Close the tabs? These programs are still running:"),
+            CloseTarget::Tabs(_) => t("Close the tab? These programs are still running:"),
+            CloseTarget::Window => t("Close the window? These programs are still running:"),
+        }
+    }
+
+    pub(crate) fn close_button_shown(&self, i: usize) -> bool {
+        self.close_probe.is_none() || i != 0
+    }
+
+    pub(crate) fn close_button_chosen(&self, confirm: &CloseConfirm, i: usize) -> bool {
+        confirm.button == i || self.close_probe.is_some()
+    }
+
     pub fn close_confirm(&self) -> Option<&CloseConfirm> {
         self.close_confirm.as_ref()
     }

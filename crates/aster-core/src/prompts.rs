@@ -84,6 +84,11 @@ impl App {
         self.prompt_gate.guard = Some(guard);
     }
 
+    pub(crate) fn prompt_guarded(&self, owner: Owner) -> bool {
+        let now = self.clock();
+        self.prompt_gate.guard.as_ref().is_some_and(|guard| guard.owner == owner && now < guard.until)
+    }
+
     pub(crate) fn prompt_ignores_key(&mut self, owner: Owner, key: Key) -> bool {
         let now = self.clock();
         let repeat = self.key_details.repeat;
