@@ -1888,8 +1888,6 @@ fn hovering_a_link_underlines_it_and_a_plain_click_opens_it() {
     a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
     a.on_event(Event::MouseUp { x, y, button: MouseButton::Left });
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Open(t) if t == "https://aster.dev/x")));
-    assert_eq!(open_target("C:/src/main.rs:12:5"), "C:/src/main.rs");
-    assert_eq!(open_target("https://a.b:8080"), "https://a.b:8080");
 }
 
 #[test]
@@ -3125,14 +3123,25 @@ fn snippets_always_filter_controls_in_raw_paste_mode() {
 }
 
 #[test]
-fn detected_path_fallback_strips_line_and_column_without_local_context() {
-    let (mut a, mut gfx) = app();
-    a.open_tab(Profile { ssh: Some("user@host".into()), ..Default::default() });
-    a.frame(&mut gfx, false);
-    let pane = a.focused_pane().unwrap();
-    for target in ["/srv/log.txt", "/srv/log.txt:12:3"] {
-        a.use_link(HoverLink { pane, target: target.into(), explicit: false, segments: Vec::new() }, false);
-        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Open(path) if path == "/srv/log.txt")));
+fn paths_of_panes_in_another_environment_never_open_a_local_program() {
+    for profile in [
+        Profile { ssh: Some("user@host".into()), ..Default::default() },
+        Profile { id: "local:wsl:x".into(), command: "wsl.exe".into(), ..Default::default() },
+    ] {
+        let (mut a, mut gfx) = app();
+        a.open_tab(profile);
+        a.frame(&mut gfx, false);
+        let pane = a.focused_pane().unwrap();
+        a.take_effects();
+        for (target, explicit) in [("/srv/log.txt:12:3", false), ("C:/Windows/System32/calc.exe", false), ("file://host/share/run.exe", false), ("file://host/share/run.exe", true)] {
+            a.tab_toast = None;
+            a.use_link(HoverLink { pane, target: target.into(), explicit, segments: Vec::new() }, false);
+            let effects = a.take_effects();
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Open(_) | Effect::OpenOutputPath { .. })), "{target}");
+            assert_eq!(a.tab_toast.as_ref().unwrap().text, "This path belongs to another environment", "{target}");
+        }
+        a.use_link(HoverLink { pane, target: "https://aster.dev".into(), explicit: false, segments: Vec::new() }, false);
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Open(url) if url == "https://aster.dev")));
     }
 }
 

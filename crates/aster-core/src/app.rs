@@ -2276,10 +2276,6 @@ pub fn is_program_path(title: &str) -> bool {
     bytes.len() > 3 && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/') && t.ends_with(".exe")
 }
 
-pub fn open_target(target: &str) -> String {
-    crate::file_location::split(target).0.to_owned()
-}
-
 pub fn inherit_cwd(profile: &Profile, inherited: Option<String>, home: Option<String>) -> (Vec<String>, Option<String>) {
     let mut args = profile.args.clone();
     if let Some(dir) = inherited.as_ref().or(profile.cwd.as_ref()).filter(|dir| dir.starts_with('/')) {

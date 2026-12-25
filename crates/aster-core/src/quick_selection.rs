@@ -306,12 +306,10 @@ impl App {
         } else if target.kind == Kind::Address {
             self.push(Effect::Open(address_url(&target.text)));
         } else {
-            let Some(effect) = self.open_output_path(selection.pane, target.text) else {
-                let now = self.clock();
-                self.tab_toast = Some(Toast::new(t("This path belongs to another environment").to_owned(), now, crate::app::TOAST, false));
-                return;
-            };
-            self.push(effect);
+            match self.open_output_path(selection.pane, target.text) {
+                Some(effect) => self.push(effect),
+                None => self.path_is_elsewhere(),
+            }
         }
     }
 
@@ -323,9 +321,13 @@ impl App {
         Some(Effect::OpenOutputPath { viewer: self.config.terminal.open_files_in_viewer, target, reported_cwd, initial_cwd, pid: pane.pid, editor: self.config.terminal.file_editor.clone() })
     }
 
-    pub fn output_path_failed(&mut self) {
+    pub fn output_path_failed(&mut self) { self.path_notice(t("Could not open the selected local path")); }
+
+    pub(crate) fn path_is_elsewhere(&mut self) { self.path_notice(t("This path belongs to another environment")); }
+
+    fn path_notice(&mut self, text: &str) {
         let now = self.clock();
-        self.tab_toast = Some(Toast::new(t("Could not open the selected local path").to_owned(), now, crate::app::TOAST, false));
+        self.tab_toast = Some(Toast::new(text.to_owned(), now, crate::app::TOAST, false));
         self.dirty = true;
     }
 }

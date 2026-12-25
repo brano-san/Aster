@@ -9,7 +9,7 @@ use crate::view;
 use aster_gfx::render::Rect;
 use aster_vt::{Scroll, SelectionType, Size, TermMode, Terminal};
 use std::time::{Duration, Instant};
-use super::{Effect, Drag, App, HoverLink, open_target};
+use super::{Effect, Drag, App, HoverLink};
 
 impl App {
     pub(crate) fn pane_at(&self, x: f32, y: f32) -> Option<(PaneId, Rect)> {
@@ -301,8 +301,7 @@ impl App {
             self.push(Effect::Open(link.target));
         } else if !link.explicit || link.target.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://")) {
             if let Some(effect) = self.open_output_path(link.pane, link.target.clone()) { self.push(effect); }
-            else if !link.explicit { self.push(Effect::Open(open_target(&link.target))); }
-            else { self.output_path_failed(); }
+            else { self.path_is_elsewhere(); }
         } else { self.output_path_failed(); }
     }
 
