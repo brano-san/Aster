@@ -151,6 +151,15 @@ pub fn read_reply_with_clock<S: Read>(stream: S, now: impl Fn() -> Instant, time
 }
 
 #[derive(Debug)]
+pub struct Closing;
+
+impl std::fmt::Display for Closing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("the running instance is closing") }
+}
+
+impl std::error::Error for Closing {}
+
+#[derive(Debug)]
 pub struct Rejected(String);
 
 impl std::fmt::Display for Rejected {
@@ -170,7 +179,7 @@ pub fn read_reply(reader: &mut impl Read) -> io::Result<String> {
     match header[0] {
         0 => Ok(text),
         1 => Err(io::Error::other(Rejected(text))),
-        CLOSING => Err(io::Error::new(ErrorKind::ConnectionRefused, "the running instance is closing")),
+        CLOSING => Err(io::Error::new(ErrorKind::ConnectionRefused, Closing)),
         _ => Err(io::Error::new(ErrorKind::InvalidData, "invalid instance reply")),
     }
 }

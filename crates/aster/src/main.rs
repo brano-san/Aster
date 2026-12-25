@@ -186,6 +186,32 @@ fn forward_request(request: &cli::Request, print_id: bool, query: impl FnOnce(&s
     Ok(true)
 }
 
+fn claim_instance<T>(request: &cli::Request, print_id: bool, listen: impl Fn() -> Option<T>, query: impl Fn(&str) -> std::io::Result<String> + Clone + Send + 'static,
+    print: impl Fn(&str), pause: impl Fn(std::time::Duration)) -> std::io::Result<Option<Option<T>>> {
+    use aster_platform::instance::{Closing, Rejected};
+    let closing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for _ in 0..300 {
+        let (query, seen) = (query.clone(), closing.clone());
+        let ask = move |message: &str| query(message).map_err(|error| {
+            let is_closing = error.get_ref().is_some_and(|e| e.is::<Closing>());
+            let exited = !error.get_ref().is_some_and(|e| e.is::<Rejected>())
+                && !matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::PermissionDenied);
+            if error.kind() == std::io::ErrorKind::PermissionDenied { seen.store(false, std::sync::atomic::Ordering::Release); }
+            if is_closing || exited && seen.load(std::sync::atomic::Ordering::Acquire) {
+                seen.store(true, std::sync::atomic::Ordering::Release);
+                return std::io::ErrorKind::ConnectionRefused.into();
+            }
+            error
+        });
+        if forward_request(request, print_id, ask, &print)? { return Ok(None); }
+        let requests = listen();
+        if requests.is_some() || !closing.load(std::sync::atomic::Ordering::Acquire) { return Ok(Some(requests)); }
+        pause(std::time::Duration::from_millis(50));
+    }
+    tracing::warn!("the closing instance still holds the endpoint, starting without it");
+    Ok(Some(None))
+}
+
 fn run<P: Platform>(request: cli::Request, print_id: bool) -> Result<(), aster_platform::PlatformError> {
     #[cfg(target_os = "linux")]
     {
@@ -220,9 +246,9 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
     };
     let mut requests = if alone { None } else { listen() };
     if !alone && !delegated && requests.is_none() {
-        match forward_request(&request, print_id, P::instance_query, say) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
+        match claim_instance(&request, print_id, listen, P::instance_query, say, std::thread::sleep) {
+            Ok(None) => return Ok(()),
+            Ok(Some(claimed)) => requests = claimed,
             Err(error) => {
                 #[cfg(windows)]
                 aster_platform_windows::attach_console();
@@ -230,7 +256,6 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
                 return Err(aster_platform::PlatformError::new(0, error.to_string()));
             }
         }
-        requests = listen();
     }
     let wake = waker.clone();
     let delegated_requests = if alone { None } else { P::delegated_instance_listen(std::sync::Arc::new(move || wake.wake())) };

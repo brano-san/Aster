@@ -189,3 +189,49 @@ fn lost_reply_after_accepted_run_does_not_repeat_launch() {
         assert!(!forward_request(&request, false, |_| Err(std::io::ErrorKind::ConnectionRefused.into()), say).unwrap());
     }
 }
+
+fn closing_reply() -> std::io::Result<String> {
+    aster_platform::instance::read_reply(&mut &[2, 0, 0, 0, 0, 0, 0, 0, 0][..])
+}
+
+#[test]
+fn a_launch_waits_for_the_closing_instance_and_takes_its_endpoint() {
+    let request = cli::Request { cwd: None, command: cli::Command::Window };
+    for last in [std::io::ErrorKind::NotFound, std::io::ErrorKind::BrokenPipe, std::io::ErrorKind::UnexpectedEof] {
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let pauses = std::cell::Cell::new(0);
+        let claimed = claim_instance(&request, false, || (pauses.get() == 4).then_some("endpoint"), move |_| {
+            if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 { closing_reply() } else { Err(last.into()) }
+        }, say, |_| pauses.set(pauses.get() + 1));
+        assert_eq!(claimed.unwrap(), Some(Some("endpoint")));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 5);
+    }
+}
+
+#[test]
+fn a_launch_waiting_for_the_endpoint_is_handed_to_the_new_owner() {
+    let request = cli::Request { cwd: None, command: cli::Command::Window };
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let claimed = claim_instance(&request, false, || None::<()>, move |_| {
+        if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 { closing_reply() } else { Ok(String::new()) }
+    }, say, |_| {});
+    assert_eq!(claimed.unwrap(), None);
+}
+
+#[test]
+fn waiting_for_the_endpoint_is_bounded_and_only_follows_a_closing_reply() {
+    let request = cli::Request { cwd: None, command: cli::Command::Window };
+    let pauses = std::cell::Cell::new(0);
+    let pause = |_| pauses.set(pauses.get() + 1);
+    for kind in [std::io::ErrorKind::NotFound, std::io::ErrorKind::PermissionDenied, std::io::ErrorKind::ConnectionRefused] {
+        assert_eq!(claim_instance(&request, false, || None::<()>, move |_| Err(kind.into()), say, pause).unwrap(), Some(None));
+    }
+    assert_eq!(pauses.get(), 0);
+    assert_eq!(claim_instance(&request, false, || None::<()>, |_| closing_reply(), say, pause).unwrap(), Some(None));
+    assert_eq!(pauses.get(), 300);
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    assert!(claim_instance(&request, false, || None::<()>, move |_| {
+        if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 { closing_reply() } else { Err(std::io::ErrorKind::TimedOut.into()) }
+    }, say, pause).is_err());
+}
