@@ -667,3 +667,60 @@ fn layout_worktree_split_follows_pane_after_source_closes() {
         }
     }
 }
+
+struct Listener {
+    active: bool,
+    trees: std::cell::Cell<usize>,
+}
+
+impl Window for Listener {
+    const USES_PRIMARY_SELECTION: bool = false;
+    fn accessibility_active(&self) -> bool { self.active }
+    fn update_accessibility(&self, _: aster_core::accessibility::Tree) { self.trees.set(self.trees.get() + 1); }
+    fn id(&self) -> WindowId { 1 }
+    fn size(&self) -> (u32, u32) { unreachable!() }
+    fn set_client_size(&self, _: u32, _: u32) { unreachable!() }
+    fn restore_placement(&self, _: aster_platform::Placement) { unreachable!() }
+    fn scale(&self) -> f32 { unreachable!() }
+    fn request_redraw(&self) { unreachable!() }
+    fn set_title(&self, _: &str) { unreachable!() }
+    fn set_cursor(&self, _: aster_core::input::CursorIcon) { unreachable!() }
+    fn begin_move(&self) { unreachable!() }
+    fn minimize(&self) { unreachable!() }
+    fn toggle_maximize(&self) { unreachable!() }
+    fn is_maximized(&self) -> bool { unreachable!() }
+    fn toggle_fullscreen(&self) { unreachable!() }
+    fn is_fullscreen(&self) -> bool { unreachable!() }
+    fn close(&self) { unreachable!() }
+    fn activate(&self) { unreachable!() }
+    fn open_window(&self, _: WindowOptions) { unreachable!() }
+    fn placement(&self) -> aster_platform::Placement { unreachable!() }
+    fn set_primary_selection(&self, _: &str) { unreachable!() }
+    fn primary_selection_text(&self, _: PasteTarget) -> Option<String> { unreachable!() }
+    fn terminal_clipboard(&self, _: bool, _: aster_platform::ClipboardReceiver) -> std::io::Result<()> { unreachable!() }
+    fn set_clipboard_text(&self, _: &str) { unreachable!() }
+    fn set_clipboard_html(&self, _: &str, _: &str) { unreachable!() }
+    fn set_ime_area(&self, _: aster_gfx::render::Rect) { unreachable!() }
+    fn is_dark_mode(&self) -> bool { unreachable!() }
+    fn set_dark(&self, _: bool) { unreachable!() }
+    fn set_timer(&self, _: u32) { unreachable!() }
+    fn request_attention(&self) { unreachable!() }
+    fn set_surface(&self, _: aster_core::config::Backdrop, _: f32) -> aster_platform::Surface { unreachable!() }
+    fn set_visible(&self, _: bool) { unreachable!() }
+    fn set_frame(&self, _: aster_core::config::WindowFrame) { unreachable!() }
+    fn is_visible(&self) -> bool { unreachable!() }
+    fn is_foreground(&self) -> bool { unreachable!() }
+    fn dock(&self, _: Option<DockSpec>) { unreachable!() }
+    fn set_global_hotkey(&self, _: Option<(aster_core::input::Key, aster_core::input::Mods)>, _: Box<dyn FnOnce(bool) + Send>) { unreachable!() }
+    fn set_progress(&self, _: Option<aster_core::app::Progress>) { unreachable!() }
+}
+
+#[test]
+fn the_accessibility_tree_is_built_only_for_a_listening_client() {
+    let listening = Listener { active: true, trees: Default::default() };
+    assert!(publish_accessibility(&listening, Default::default));
+    assert_eq!(listening.trees.get(), 1);
+    let idle = Listener { active: false, trees: Default::default() };
+    assert!(!publish_accessibility(&idle, || panic!("the tree was built without a client")));
+    assert_eq!(idle.trees.get(), 0);
+}

@@ -374,6 +374,12 @@ fn install_close_probe(app: &mut App, probe: aster_core::app::ChildrenBatchProbe
     app.set_children_batch_probe(probe);
 }
 
+fn publish_accessibility(window: &impl Window, tree: impl FnOnce() -> aster_core::accessibility::Tree) -> bool {
+    let active = window.accessibility_active();
+    if active { window.update_accessibility(tree()); }
+    active
+}
+
 fn initialize_tabs(app: &mut App, saved: Option<WindowState>, first: bool, command: Option<&crate::cli::Command>) {
     use crate::cli::Command;
     let restored = saved.is_some_and(|state| app.restore(&state));
@@ -3379,9 +3385,8 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
     fn event(&mut self, window: &Win<P>, event: Event) {
         if self.restarting { return; }
         if matches!(event, Event::AccessibilityRefresh) {
-            if let Some(state) = self.windows.get_mut(&window.id()).filter(|_| window.accessibility_active()) {
-                window.update_accessibility(state.app.accessibility_tree());
-                window.request_redraw();
+            if let Some(state) = self.windows.get_mut(&window.id()) {
+                if publish_accessibility(window, || state.app.accessibility_tree()) { window.request_redraw(); }
             }
             return;
         }
@@ -3421,9 +3426,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
                 window.request_redraw();
             }
             s.app.on_event(event);
-            if refresh_accessibility && window.accessibility_active() {
-                window.update_accessibility(s.app.accessibility_tree());
-            }
+            if refresh_accessibility { publish_accessibility(window, || s.app.accessibility_tree()); }
         }
         self.apply(window, maintain);
     }
@@ -3455,9 +3458,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
                 return;
             }
         }
-        if window.accessibility_active() {
-            window.update_accessibility(s.app.accessibility_tree());
-        }
+        publish_accessibility(window, || s.app.accessibility_tree());
         let renderer = s.renderer.as_mut().expect("renderer");
         renderer.resize(w, h);
         for (slot, offset) in &s.gfx.uploads.rects {
