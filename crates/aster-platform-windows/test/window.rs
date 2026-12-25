@@ -494,3 +494,31 @@ fn moving_a_window_keeps_drawing_pending_frames_of_every_window() {
         assert_eq!(node.shared().nodes().len(), 1);
     });
 }
+
+#[test]
+fn hotkey_without_windows_opens_exactly_one_window() {
+    struct Background { created: usize, hotkeys: Rc<Cell<usize>> }
+    impl WindowHandler<Win32> for Background {
+        fn created(&mut self, _: &Win32Window, _: bool) -> aster_core::config::StartState { self.created += 1; Default::default() }
+        fn event(&mut self, _: &Win32Window, event: Event) { if matches!(event, Event::GlobalHotkey) { self.hotkeys.set(self.hotkeys.get() + 1); } }
+        fn hit_test(&mut self, _: &Win32Window, _: f32, _: f32) -> HitArea { HitArea::Client }
+        fn redraw(&mut self, _: &Win32Window) {}
+        fn woken(&mut self, _: &Win32Window) {}
+        fn destroyed(&mut self, _: &Win32Window) {}
+    }
+    let system = Win32::new().unwrap();
+    let options = WindowOptions { title: String::new(), frame: WindowFrame::Custom, placement: None, dark: false, visible: false };
+    unsafe {
+        let _class = WindowClass::register::<Background>(system.hinst).unwrap();
+        let hotkeys = Rc::new(Cell::new(0));
+        let shared = Shared::new(&system, options, Background { created: 0, hotkeys: hotkeys.clone() }).unwrap();
+        let _scope = DispatchScope(&shared);
+        let ctx = (&shared as *const Shared<Background>).cast();
+        for _ in 0..3 { hub_dispatch::<Background>(ctx, WM_HOTKEY, WPARAM(0), LPARAM(0)); }
+        hub_dispatch::<Background>(ctx, WM_HUB_EVENT, WPARAM(0), LPARAM(0));
+        assert_eq!((shared.handler.borrow().created, shared.nodes().len(), hotkeys.get()), (1, 1, 0));
+        hub_dispatch::<Background>(ctx, WM_HOTKEY, WPARAM(0), LPARAM(0));
+        hub_dispatch::<Background>(ctx, WM_HUB_EVENT, WPARAM(0), LPARAM(0));
+        assert_eq!((shared.handler.borrow().created, shared.nodes().len(), hotkeys.get()), (1, 1, 1));
+    }
+}

@@ -48,6 +48,7 @@ fn bring_forward(hwnd: HWND) {
 
 enum HubEvent {
     Open(WindowOptions, Option<aster_platform::OpenId>),
+    OpenFirst,
     Capture(WindowId, Vec<Event>),
     ContinueQuit,
     Close(WindowId),
@@ -913,6 +914,31 @@ impl<H: WindowHandler<Win32>> Node<H> {
 }
 
 impl<H: WindowHandler<Win32>> Shared<H> {
+    fn new(system: &Win32, new_window: WindowOptions, handler: H) -> Result<Self, PlatformError> {
+        let (tx, events) = mpsc::channel();
+        let clipboard = crate::clipboard::Clipboard::start(SystemClipboard(system.hub.0 as isize))
+            .map_err(|e| PlatformError::new(e.raw_os_error().unwrap_or_default().into(), e.to_string()))?;
+        Ok(Self {
+            queue: HubQueue { hwnd: system.hub.0 as isize, tx, clipboard, delivery: Arc::default(), wake: system.wake.clone() },
+            dispatching: Cell::new(false),
+            events,
+            tray: crate::tray::Tray::new(system.hub, system.hinst),
+            toasts: OnceCell::new(),
+            quit_window: Cell::new(None),
+            new_window,
+            handler: RefCell::new(handler),
+            nodes: RefCell::default(),
+            dead: RefCell::default(),
+            woken: Cell::new(false),
+            next_id: Cell::new(1),
+            hinst: system.hinst,
+            hub: system.hub,
+            wake: system.wake.clone(),
+            blur_host: Rc::default(),
+            apartment: crate::drop_target::Apartment::enter(),
+        })
+    }
+
     fn nodes(&self) -> Nodes<H> {
         self.nodes.borrow().clone()
     }
@@ -928,7 +954,7 @@ impl<H: WindowHandler<Win32>> Shared<H> {
                 let targets = self.wake.targets.take();
                 let nodes = self.nodes();
                 if nodes.is_empty() && h.background_woken() {
-                    self.queue.post(HubEvent::Open(self.new_window.clone(), None));
+                    self.queue.post(HubEvent::OpenFirst);
                 }
                 if !nodes.is_empty() { h.before_wake(); }
                 targets.dispatch_with(nodes.iter(), |n| n.window.id, |n, full| {
@@ -982,6 +1008,13 @@ impl<H: WindowHandler<Win32>> Shared<H> {
             }
             Action::Show(n) => n.window.set_visible(true),
             Action::Open => self.queue.post(HubEvent::Open(self.new_window.clone(), None)),
+        }
+    }
+
+    unsafe fn open_window(&self, opts: WindowOptions, request: Option<aster_platform::OpenId>) {
+        if let Err(e) = self.open(opts, request) {
+            self.handler.borrow_mut().open_failed(request);
+            tracing::error!("cannot open window: {e}");
         }
     }
 
@@ -1148,6 +1181,8 @@ unsafe fn hub_dispatch<H: WindowHandler<Win32>>(ctx: *const (), msg: u32, wp: WP
             if n.window.redraw.get() {
                 n.redraw_now();
             }
+        } else {
+            sh.queue.post(HubEvent::OpenFirst);
         }
         return;
     }
@@ -1183,11 +1218,9 @@ unsafe fn dispatch_one<H: WindowHandler<Win32>>(sh: &Shared<H>) {
             }
         }
         Ok(HubEvent::ContinueQuit) => sh.tray_command(crate::tray::Command::Quit),
-        Ok(HubEvent::Open(opts, request)) => {
-            if let Err(e) = sh.open(opts, request) {
-                sh.handler.borrow_mut().open_failed(request);
-                tracing::error!("cannot open window: {e}");
-            }
+        Ok(HubEvent::Open(opts, request)) => sh.open_window(opts, request),
+        Ok(HubEvent::OpenFirst) => {
+            if sh.nodes.borrow().is_empty() { sh.open_window(sh.new_window.clone(), None); }
         }
         Ok(HubEvent::Capture(window, batch)) => {
             if let Some(n) = sh.nodes().iter().find(|n| n.window.id == window) {
@@ -1248,6 +1281,23 @@ impl Drop for Win32 {
 }
 
 struct WindowClass(HINSTANCE);
+
+impl WindowClass {
+    unsafe fn register<H: WindowHandler<Win32>>(instance: HINSTANCE) -> Result<Self, PlatformError> {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc::<H>),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: LoadIconW(Some(instance), crate::APP_ICON).unwrap_or_default(),
+            lpszClassName: WINDOW_CLASS,
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 { return Err(err(windows::core::Error::from_thread())); }
+        Ok(Self(instance))
+    }
+}
 
 impl Drop for WindowClass {
     fn drop(&mut self) {
@@ -1323,40 +1373,8 @@ impl WindowSystem for Win32 {
 
     fn run<H: WindowHandler<Self>>(self, first: WindowOptions, handler: H) -> Result<(), PlatformError> {
         unsafe {
-            let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                style: CS_DBLCLKS,
-                lpfnWndProc: Some(wndproc::<H>),
-                hInstance: self.hinst,
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                hIcon: LoadIconW(Some(self.hinst), crate::APP_ICON).unwrap_or_default(),
-                lpszClassName: WINDOW_CLASS,
-                ..Default::default()
-            };
-            if RegisterClassExW(&wc) == 0 { return Err(err(windows::core::Error::from_thread())); }
-            let _class = WindowClass(self.hinst);
-            let (tx, events) = mpsc::channel();
-            let clipboard = crate::clipboard::Clipboard::start(SystemClipboard(self.hub.0 as isize))
-                .map_err(|e| PlatformError::new(e.raw_os_error().unwrap_or_default().into(), e.to_string()))?;
-            let shared = Shared {
-                queue: HubQueue { hwnd: self.hub.0 as isize, tx, clipboard, delivery: Arc::default(), wake: self.wake.clone() },
-                dispatching: Cell::new(false),
-                events,
-                tray: crate::tray::Tray::new(self.hub, self.hinst),
-                toasts: OnceCell::new(),
-                quit_window: Cell::new(None),
-                new_window: WindowOptions { placement: None, visible: true, ..first.clone() },
-                handler: RefCell::new(handler),
-                nodes: RefCell::default(),
-                dead: RefCell::default(),
-                woken: Cell::new(false),
-                next_id: Cell::new(1),
-                hinst: self.hinst,
-                hub: self.hub,
-                wake: self.wake.clone(),
-                blur_host: Rc::default(),
-                apartment: crate::drop_target::Apartment::enter(),
-            };
+            let _class = WindowClass::register::<H>(self.hinst)?;
+            let shared = Shared::new(&self, WindowOptions { placement: None, visible: true, ..first.clone() }, handler)?;
             let _scope = DispatchScope(&shared);
             HUB.set(Some((&shared as *const Shared<H> as *const (), hub_dispatch::<H> as HubDispatch)));
             shared.open(first, None).and_then(|()| message_loop(&shared))
