@@ -9,6 +9,7 @@ pub(crate) enum Entry {
     Recent(usize),
     AllProfiles,
     Settings,
+    Workspace,
 }
 
 pub(crate) struct StartPage {
@@ -34,6 +35,7 @@ impl App {
         let recents = self.recent.iter().filter_map(|id| self.profiles.iter().position(|p| &p.id == id && self.config.profile_in_picker(p)));
         entries.extend(recents.take(self.config.terminal.recent_profiles.min(5)).map(Entry::Recent));
         entries.extend([Entry::AllProfiles, Entry::Settings]);
+        if !self.workspaces.is_empty() { entries.push(Entry::Workspace); }
         let s = self.ui();
         let area = self.chrome.content;
         let w = (400.0 * s).min((area.w - 24.0 * s).max(0.0)).round();
@@ -52,6 +54,7 @@ impl App {
             }
             Entry::AllProfiles => self.run(Action::ProfileSelector),
             Entry::Settings => self.run(Action::Settings),
+            Entry::Workspace => self.run(Action::SwitchWorkspace),
         }
     }
 

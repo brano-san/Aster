@@ -71,3 +71,10 @@ fn closing_view_cancels_running_command_during_export() {
     assert!(task.join().unwrap());
     drop(exported);
 }
+
+#[test]
+fn a_folder_outside_a_repository_is_told_apart_from_a_failed_command() {
+    let dir = crate::test_dir::TestDir::new("no-repository");
+    let target = Target { cwd: Some(dir.to_path_buf()), pid: None, fallback: None };
+    assert!(matches!(read::<Native>(Job::List(target)), Ok(ResultData::NoRepository)));
+}

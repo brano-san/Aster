@@ -152,7 +152,7 @@ impl App {
         if o.shown.is_empty() {
             let r = Rect::new(geo.frame.x, geo.input.bottom(), geo.frame.w, geo.frame.bottom() - geo.input.bottom());
             let message = match o.kind {
-                OverlayKind::WorkspaceName { .. } => t("Choose a unique workspace name"),
+                OverlayKind::WorkspaceName { .. } => t("Type a name and press Enter"),
                 OverlayKind::SnippetName => t("Enter a snippet name"),
                 OverlayKind::AllWindowsSnapshotName | OverlayKind::SnapshotName => t("An existing snapshot with this name is replaced"),
                 OverlayKind::SerialPort(_) if o.items.is_empty() => t("Searching for serial ports…"),

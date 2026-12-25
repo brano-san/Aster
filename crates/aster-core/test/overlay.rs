@@ -153,3 +153,9 @@ fn editing_open_palette_reuses_scores_and_restores_order() {
         if q.is_empty() { assert!(lazy.shown.iter().map(|r| r.0).eq(0..4)); }
     }
 }
+
+#[test]
+fn the_recovery_question_gives_its_reason() {
+    crate::i18n::set_language("en");
+    assert!(Overlay::new(OverlayKind::CrashRecovery, Vec::new()).placeholder().starts_with("Aster crashed twice"));
+}

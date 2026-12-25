@@ -229,7 +229,7 @@ impl Overlay {
             OverlayKind::FindFile(_) => t("Find file or type > to search contents"),
             OverlayKind::SessionSearch => t("Find in open sessions"),
             OverlayKind::Sessions => t("Sessions"),
-            OverlayKind::CrashRecovery => t("Start without extensions?"),
+            OverlayKind::CrashRecovery => t("Aster crashed twice in a row. Start without extensions?"),
             OverlayKind::CrashReport => t("Aster closed unexpectedly"),
             OverlayKind::SessionActions => t("Session actions"),
             OverlayKind::OpenGroup | OverlayKind::KillSession => self.question.as_deref().unwrap_or_default(),

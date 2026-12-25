@@ -222,7 +222,10 @@ impl App {
     }
 
     fn sync_state_text(&self) -> String {
-        if !self.config.sync.ready() { return t("Not set up").into(); }
+        if !self.config.sync.ready() {
+            let refused = self.config.sync.backend == Backend::Https && !self.config.sync.url.trim().is_empty();
+            return t(if refused { "The address must start with https://" } else { "Not set up" }).into();
+        }
         let status = match &self.sync_view.status {
             Status::Syncing => t("Syncing…").into(),
             Status::Error(issue) => tf("Sync error: {error}", &[("error", &issue.message())]),

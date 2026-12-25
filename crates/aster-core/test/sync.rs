@@ -120,3 +120,15 @@ fn sync_names_reject_console_devices_and_keep_similar_names() {
         assert!(valid_name(name), "{name}");
     }
 }
+
+#[test]
+fn a_refused_https_address_is_not_called_missing() {
+    crate::i18n::set_language("en");
+    let mut a = crate::support::ready(crate::config::Config::default());
+    a.config.sync.backend = Backend::Https;
+    assert_eq!(a.sync_status_text(), "Not set up");
+    for url in ["not a url", "http://host/settings"] {
+        a.config.sync.url = url.into();
+        assert_eq!(a.sync_status_text(), "The address must start with https://");
+    }
+}

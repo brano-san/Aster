@@ -490,6 +490,7 @@ impl App {
         g.dl.set_clip(Some(self.chrome.content));
         g.dl.round_rect(panel, self.theme.surface, 8.0 * s);
         g.dl.outline(panel, self.theme.overlay_border, 8.0 * s, s.max(1.0));
+        let workspace = tf("Workspace: {name}", &[("name", crate::workspaces::workspace_label(self.workspace.as_deref()))]);
         for (i, entry) in page.entries.iter().enumerate() {
             let row = page.row(i);
             g.dl.set_clip(Some(row));
@@ -504,6 +505,7 @@ impl App {
                 Entry::NewTab => (t("New tab"), Action::NewTab, "+"),
                 Entry::AllProfiles => (t("All profiles…"), Action::ProfileSelector, "…"),
                 Entry::Settings => (t("Settings"), Action::Settings, "\u{2699}"),
+                Entry::Workspace => (workspace.as_str(), Action::SwitchWorkspace, "\u{25A6}"),
                 Entry::Recent(n) => {
                     let p = &self.profiles[*n];
                     let (badge, tint) = self.profile_badge(*n);

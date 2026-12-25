@@ -23,7 +23,7 @@ impl Views {
 
 fn git<P: Platform>(cwd: &Path, args: &[&str], paths: &[&Path], diff_exit: bool) -> Result<Vec<u8>, DiffError> {
     let mut cmd = crate::git_command::reading::<P>(cwd);
-    cmd.args(["--literal-pathspecs", "--no-pager"]).args(args).args(paths);
+    cmd.args(["--literal-pathspecs", "--no-pager"]).args(args).args(paths).env("LC_ALL", "C");
     let output = crate::command_output::run::<P>(cmd).map_err(|error| {
         if error.kind() == io::ErrorKind::FileTooLarge { DiffError::Limit } else { error.into() }
     })?;
@@ -68,7 +68,10 @@ fn read<P: Platform>(job: Job) -> Result<ResultData, DiffError> {
         Job::List(Target { cwd, pid, fallback }) => {
             let cwd = cwd.filter(|p| p.is_absolute()).or_else(|| pid.and_then(crate::process_folder::current::<P>).map(PathBuf::from)).or(fallback)
                 .filter(|p| p.is_absolute()).ok_or(DiffError::Cwd)?;
-            let path = git::<P>(&cwd, &["rev-parse", "--show-toplevel"], &[], false)?;
+            let path = match git::<P>(&cwd, &["rev-parse", "--show-toplevel"], &[], false) {
+                Err(DiffError::Exit(_, detail)) if detail.contains("not a git repository") => return Ok(ResultData::NoRepository),
+                path => path?,
+            };
             let root = PathBuf::from(std::str::from_utf8(&path).map_err(|_| DiffError::Path)?.trim_end_matches(['\r', '\n']));
             let bytes = git::<P>(&root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], &[], false)?;
             Ok(ResultData::Files(root, parse(&bytes)?))

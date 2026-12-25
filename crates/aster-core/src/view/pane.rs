@@ -250,7 +250,15 @@ impl App {
         g.dl.set_clip(Some(patch));
         g.dl.rect(patch, theme.background);
         let palette = self.pane_palette(id);
-        if !v.notice.is_empty() { centered(g, patch, &v.notice, ui, theme.text_dim); }
+        if !v.notice.is_empty() {
+            let area = patch.inset(16.0 * s, 0.0);
+            let lines = super::wrapped_info(g, &v.notice, ui, area.w.max(1.0));
+            let line_h = (18.0 * s).round();
+            let top = area.y + ((area.h - lines.len() as f32 * line_h) / 2.0).max(0.0).round();
+            for (i, line) in lines.iter().enumerate() {
+                centered(g, Rect::new(area.x, top + i as f32 * line_h, area.w, line_h), line, ui, theme.text_dim);
+            }
+        }
         for (i, line) in v.lines.iter().skip(v.top).take(page).enumerate() {
             let ink = match line.as_bytes().first() { Some(b'+') => color(palette.ansi[2]), Some(b'-') => color(palette.ansi[1]),
                 Some(b'@') => theme.accent, _ => theme.text };

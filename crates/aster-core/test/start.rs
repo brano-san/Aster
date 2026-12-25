@@ -96,3 +96,16 @@ fn a_click_hits_the_same_centered_row_at_different_window_sizes() {
         app.set_recent(["f", "e", "d", "c", "b", "a"].map(String::from).to_vec());
     }
 }
+
+#[test]
+fn the_start_page_names_the_workspace_only_when_there_are_several() {
+    let mut app = start_app();
+    let named = |app: &App| app.start_page().entries.iter().any(|entry| matches!(entry, super::Entry::Workspace));
+    assert!(!named(&app));
+    app.open_default_tab();
+    app.submit_workspace_name(false, "work");
+    assert!(app.tabs.is_empty() && named(&app));
+    press(&mut app, Key::Up, Mods::NONE);
+    press(&mut app, Key::Enter, Mods::NONE);
+    assert_eq!(app.overlay.as_ref().map(|o| o.kind), Some(OverlayKind::Workspaces));
+}

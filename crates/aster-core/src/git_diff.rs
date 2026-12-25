@@ -124,6 +124,11 @@ impl App {
                 v.lines = lines;
                 v.notice = if v.lines.is_empty() { t("No textual changes").into() } else { String::new() };
             }
+            Ok(ResultData::NoRepository) => {
+                v.files.clear();
+                v.lines.clear();
+                v.notice = t("This folder is not in a Git repository").into();
+            }
             Err(error) => { v.lines.clear(); v.notice = tf("Could not read Git changes: {error}", &[("error", &error)]); }
         }
     }

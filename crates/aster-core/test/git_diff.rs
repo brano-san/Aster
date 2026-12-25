@@ -32,3 +32,14 @@ fn git_view_coalesces_selections_opens_the_file_and_restores_its_split() {
     assert_eq!(b.tabs[0].root.panes().len(), 2);
     assert!(matches!(request(&mut b).2, Job::List(Target { cwd: Some(path), .. }) if path == root));
 }
+
+#[test]
+fn a_folder_outside_a_repository_is_named_without_the_command_error() {
+    crate::i18n::set_language("en");
+    let mut a = App::new(Config::default(), vec![Profile::new("shell", "Shell", "sh", &[])], true, None, std::sync::Arc::new(|| {}));
+    a.open_default_tab();
+    a.run(Action::GitDiff);
+    let (pane, version, _) = request(&mut a);
+    a.git_view_ready(pane, version, Ok(ResultData::NoRepository));
+    assert_eq!(a.git_views[&pane].notice, "This folder is not in a Git repository");
+}
