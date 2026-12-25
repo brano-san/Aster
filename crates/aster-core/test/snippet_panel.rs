@@ -126,3 +126,14 @@ fn an_empty_collection_explains_how_to_add_the_first_snippet() {
     a.snippet_filter_text("zzz");
     assert_eq!(lines(&mut a), 1);
 }
+
+#[test]
+fn the_menu_key_opens_the_menu_of_the_selected_snippet() {
+    let config = Config::parse("[snippets.check]\ntext='test'\n[snippets.info]\ntext='info'\n").unwrap();
+    let mut a = crate::support::ready(config);
+    a.run(Action::ToggleSnippetsPanel);
+    a.chrome = a.tab_chrome();
+    a.snippet_key(Key::End, Mods::NONE);
+    crate::support::press(&mut a, Key::Apps, Mods::NONE);
+    assert_eq!(a.menu.as_ref().unwrap().snippet.as_deref(), Some("info"));
+}

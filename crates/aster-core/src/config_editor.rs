@@ -11,6 +11,15 @@ pub(crate) enum Side {
     Defaults,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Button {
+    Save,
+    Defaults,
+    Reveal,
+    Open,
+    Reload,
+}
+
 #[derive(Clone, Debug, Default)]
 enum Validation {
     #[default]
@@ -24,6 +33,7 @@ pub(crate) struct ConfigEditor {
     pub file: TextEditor,
     pub defaults: Option<TextEditor>,
     pub focus: Option<Side>,
+    pub selected: Option<Button>,
     pub cell_width: f32,
     pub path_rows: usize,
     ready: bool,
@@ -384,18 +394,27 @@ impl App {
         self.config_editor.cancel_paste();
         if mods.ctrl && matches!(key, Key::PageUp | Key::PageDown) { return false; }
         if key == Key::Escape {
-            return self.config_editor.focus.take().is_some();
+            return self.config_editor.focus.take().is_some() | self.config_editor.selected.take().is_some();
         }
         if mods.ctrl && matches!(key, Key::Char('S') | Key::Enter) {
             self.save_raw_config();
             return true;
         }
         if key == Key::F(6) {
+            self.config_editor.selected = None;
             self.config_editor.focus = Some(if self.config_editor.focus == Some(Side::Current) && layout.reference.is_some() { Side::Defaults } else { Side::Current });
             return true;
         }
         let Some(side) = self.config_editor.focus else {
-            if matches!(key, Key::Enter | Key::Tab) { self.config_editor.focus = Some(Side::Current); }
+            match (key, self.config_editor.selected) {
+                (Key::Tab, _) => self.step_config_button(mods.shift),
+                (Key::Enter | Key::Space, Some(button)) => {
+                    self.swallow_char = key == Key::Space;
+                    self.press_config_button(button);
+                }
+                (Key::Enter, None) => self.config_editor.focus = Some(Side::Current),
+                _ => {}
+            }
             return key != Key::Backspace;
         };
         let view = layout.view(side).expect("visible editor");
@@ -433,6 +452,41 @@ impl App {
         true
     }
 
+    fn config_buttons(&self) -> Vec<Button> {
+        let located = self.config_path.is_some();
+        let editor = &self.config_editor;
+        [(Button::Save, editor.can_save(self.config.read_only())), (Button::Defaults, true), (Button::Reveal, located), (Button::Open, located), (Button::Reload, editor.conflict())]
+            .into_iter().filter_map(|(button, enabled)| enabled.then_some(button)).collect()
+    }
+
+    fn step_config_button(&mut self, backwards: bool) {
+        let buttons = self.config_buttons();
+        let editor = &mut self.config_editor;
+        let at = editor.selected.and_then(|selected| buttons.iter().position(|button| *button == selected));
+        let next = match at {
+            Some(at) if backwards => at.checked_sub(1),
+            Some(at) => Some(at + 1),
+            None if backwards => buttons.len().checked_sub(1),
+            None => Some(0),
+        };
+        editor.selected = next.and_then(|next| buttons.get(next).copied());
+        if editor.selected.is_none() { editor.focus = Some(Side::Current); }
+    }
+
+    fn press_config_button(&mut self, button: Button) {
+        match button {
+            Button::Save => if self.config_editor.can_save(self.config.read_only()) { self.save_raw_config(); },
+            Button::Defaults => self.config_editor.toggle_defaults(),
+            Button::Reveal => self.effects.push(Effect::RevealConfigFile),
+            Button::Open => self.effects.push(Effect::OpenConfigFile),
+            Button::Reload => {
+                self.config_editor.selected = None;
+                self.config_editor.reset(true);
+            }
+        }
+        self.dirty = true;
+    }
+
     pub(crate) fn config_editor_primary_click(&mut self, x: f32, y: f32) -> bool {
         let Some(layout) = self.config_editor_layout() else { return false };
         if layout.hit(x, y) != Some(Side::Current) || !self.config_editor.writable(self.config.read_only()) { return false; }
@@ -450,16 +504,10 @@ impl App {
     pub(crate) fn config_editor_click(&mut self, x: f32, y: f32) -> bool {
         let Some(layout) = self.config_editor_layout() else { return false };
         self.config_editor.cancel_paste();
-        if layout.save.contains(x, y) {
-            if self.config_editor.can_save(self.config.read_only()) { self.save_raw_config(); }
-        } else if layout.defaults.contains(x, y) {
-            self.config_editor.toggle_defaults();
-        } else if layout.open.contains(x, y) {
-            self.effects.push(Effect::OpenConfigFile);
-        } else if layout.reveal.contains(x, y) {
-            self.effects.push(Effect::RevealConfigFile);
-        } else if layout.reload.is_some_and(|r| r.contains(x, y)) {
-            self.config_editor.reset(true);
+        self.config_editor.selected = None;
+        let buttons = [(Button::Save, Some(layout.save)), (Button::Defaults, Some(layout.defaults)), (Button::Reveal, Some(layout.reveal)), (Button::Open, Some(layout.open)), (Button::Reload, layout.reload)];
+        if let Some((button, _)) = buttons.into_iter().find(|(_, rect)| rect.is_some_and(|r| r.contains(x, y))) {
+            self.press_config_button(button);
         } else if let Some(side) = layout.hit(x, y) {
             self.config_editor.focus = Some(side);
             self.config_editor.dragging = true;

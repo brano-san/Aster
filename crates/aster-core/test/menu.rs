@@ -288,3 +288,22 @@ fn a_disabled_row_dims_its_shortcut_like_its_label() {
     assert_eq!(bright, 0);
     assert!(dimmed > 3);
 }
+
+#[test]
+fn the_menu_key_goes_to_the_program_that_asked_for_it_and_shift_f10_always_does() {
+    let mut a = crate::support::ready(Config::default());
+    let mut gfx = aster_gfx::text::Gfx::new(crate::support::Mono, 1024);
+    a.on_event(Event::Focus(true));
+    a.frame(&mut gfx, false);
+    a.take_effects();
+    let pane = a.focused_pane().unwrap();
+    let written = |a: &mut App| a.take_effects().into_iter().any(|e| matches!(e, Effect::Write { .. }));
+    crate::support::press(&mut a, Key::F(10), Mods { shift: true, ..Mods::NONE });
+    assert!(written(&mut a) && a.menu.is_none());
+    crate::support::press(&mut a, Key::Apps, Mods::NONE);
+    assert!(!written(&mut a) && a.menu.is_some());
+    a.close_menu();
+    a.terminal(pane).unwrap().lock().feed(b"\x1b[>8u");
+    crate::support::press(&mut a, Key::Apps, Mods::NONE);
+    assert!(written(&mut a) && a.menu.is_none());
+}

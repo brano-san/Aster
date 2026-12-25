@@ -1,5 +1,5 @@
 use crate::app::App;
-use crate::input::{CursorIcon, Key};
+use crate::input::{CursorIcon, Key, Mods};
 use crate::keymap::Action;
 use crate::motion::{eased, UNFOLD_ITEM, UNFOLD_STEP, UNFOLD_STEP_MAX};
 use aster_gfx::render::Rect;
@@ -148,6 +148,10 @@ pub fn geometry(menu: &Menu, s: f32, bounds: (f32, f32)) -> MenuGeometry {
     MenuGeometry { frame, rows, separators, opens_up }
 }
 
+pub(crate) fn is_menu_key(key: Key, mods: Mods) -> bool {
+    (key == Key::Apps && mods == Mods::NONE) || (key == Key::F(10) && mods == Mods { shift: true, ..Mods::NONE })
+}
+
 impl App {
     #[cfg(test)]
     pub(crate) fn menu_open(&self) -> bool {
@@ -234,6 +238,27 @@ impl App {
     pub(crate) fn open_file_path_menu(&mut self, x: f32, y: f32) {
         let view = self.files.as_ref().and_then(|p| p.entry(p.selected)).is_some_and(|e| !e.dir);
         self.open_menu(vec![item("Copy path", Action::CopyRemotePath, true), item("Open in viewer", Action::ViewRemoteFile, view), item("Open in split", Action::OpenOutputInSplit, view)], x, y);
+    }
+
+    pub(crate) fn open_menu_for_focus(&mut self) -> bool {
+        if let Some(page) = &self.files {
+            let row = page.selected;
+            let Some((_, r)) = self.files_geometry().and_then(|geo| geo.rows.into_iter().find(|(i, _)| *i == row)) else { return false };
+            self.files_context_menu(r.x + r.h, r.y + r.h * 0.5);
+        } else if self.settings.is_some() || !self.sidebar_focused() || !self.open_sidebar_menu() {
+            return false;
+        }
+        if let Some(menu) = self.menu.as_mut() { menu.step(1); }
+        self.menu.is_some()
+    }
+
+    pub(crate) fn open_cursor_menu(&mut self) {
+        let caret = self.ime_area;
+        self.open_terminal_menu(caret.x, caret.y + caret.h * 0.5);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.at.1 = caret.bottom();
+            menu.step(1);
+        }
     }
 
     pub(crate) fn open_terminal_menu(&mut self, x: f32, y: f32) {

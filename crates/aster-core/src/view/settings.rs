@@ -1003,7 +1003,7 @@ impl App {
     }
 
     fn draw_config_editor<B: TextBackend>(&mut self, g: &mut Gfx<B>, area: Rect) {
-        use crate::config_editor::Side;
+        use crate::config_editor::{Button, Side};
         let s = self.ui();
         let ui = FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false);
         let small = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), false);
@@ -1026,18 +1026,19 @@ impl App {
             g.text(rect.x, y, path, small, theme.text_dim, rect.w);
         }
         let buttons = [
-            (Some(layout.save), editor.save_label(), editor.can_save(self.config.read_only()), true),
-            (Some(layout.defaults), if editor.defaults.is_some() { t("Hide defaults") } else { t("Show the defaults") }, true, false),
-            (Some(layout.reveal), t("Show file"), self.config_path.is_some(), false),
-            (Some(layout.open), t("Open in the editor"), self.config_path.is_some(), false),
-            (layout.reload, t("Reload from disk"), true, false),
+            (Button::Save, Some(layout.save), editor.save_label(), editor.can_save(self.config.read_only()), true),
+            (Button::Defaults, Some(layout.defaults), if editor.defaults.is_some() { t("Hide defaults") } else { t("Show the defaults") }, true, false),
+            (Button::Reveal, Some(layout.reveal), t("Show file"), self.config_path.is_some(), false),
+            (Button::Open, Some(layout.open), t("Open in the editor"), self.config_path.is_some(), false),
+            (Button::Reload, layout.reload, t("Reload from disk"), true, false),
         ];
-        for (rect, label, enabled, primary) in buttons {
+        for (button, rect, label, enabled, primary) in buttons {
             let Some(rect) = rect else { continue };
             let accent = primary && enabled;
             let fill = if enabled && rect.contains(mx, my) { theme.button_hover } else if accent { theme.accent.alpha(0x30) } else { theme.overlay };
             g.dl.round_rect(rect, fill, radius);
             g.dl.outline(rect, if accent { theme.accent } else { theme.overlay_border }, radius, line);
+            if editor.focus.is_none() && editor.selected == Some(button) { focus_ring(&mut g.dl, rect.inset(4.0 * s, 4.0 * s), radius - 4.0 * s, theme, s); }
             centered(g, rect.inset(5.0 * s, 0.0), label, ui, if enabled { theme.text } else { theme.text_dim });
         }
         let (status, failed) = editor.status(&self.config);

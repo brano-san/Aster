@@ -1,5 +1,7 @@
 use crate::app::{App, Effect};
 use crate::i18n::{t, tf};
+use crate::input::{Key, Mods};
+use crate::keymap::{Chord, Outcome};
 use aster_gfx::render::Rect;
 use serde_json::Value as Json;
 pub use aster_proto::update::{WINDOWS, LINUX, base64_decode, base64_encode, delivery_payload, platform_of_asset, render_manifest};
@@ -188,6 +190,7 @@ impl NoticeButton {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpdateNotice {
     pub(crate) opened_at: Instant,
+    pub(crate) focus: Option<usize>,
     pub release: Release,
     pub stage: Stage,
     pub progress: Option<(u64, Option<u64>)>,
@@ -203,7 +206,7 @@ pub struct UpdateNotice {
 
 impl UpdateNotice {
     pub fn new(release: Release) -> Self {
-        Self { release, opened_at: Instant::now(), stage: Stage::Offer, progress: None, message: None, cancelling: false, notes_open: false, notes_scroll: 0, wrapped: Vec::new(), wrap_key: None, status_lines: Vec::new(), button_widths: Vec::new() }
+        Self { release, opened_at: Instant::now(), focus: None, stage: Stage::Offer, progress: None, message: None, cancelling: false, notes_open: false, notes_scroll: 0, wrapped: Vec::new(), wrap_key: None, status_lines: Vec::new(), button_widths: Vec::new() }
     }
 
     pub fn buttons(&self) -> Vec<NoticeButton> {
@@ -473,6 +476,48 @@ impl App {
             self.press_update(button);
         }
         self.dirty = true;
+        true
+    }
+
+    pub(crate) fn focus_update_notice(&mut self) {
+        match self.update_notice.as_mut() {
+            Some(notice) => notice.focus = Some(0),
+            None => self.check_updates(),
+        }
+        self.dirty = true;
+    }
+
+    pub(crate) fn update_focused(&self) -> bool {
+        self.update_notice.as_ref().is_some_and(|notice| notice.focus.is_some())
+    }
+
+    pub(crate) fn update_key(&mut self, key: Key, mods: Mods) -> bool {
+        let Some(notice) = self.update_notice.as_mut() else { return false };
+        let Some(focus) = notice.focus else { return false };
+        self.dirty = true;
+        if mods.ctrl || mods.alt || mods.meta {
+            if let Outcome::Action(action) = self.keymap.press(Chord { key, mods }) {
+                notice.focus = None;
+                self.swallow_chord = Some(key);
+                self.run_shortcut(action, mods);
+            }
+            return true;
+        }
+        let buttons = notice.buttons();
+        let count = buttons.len().max(1);
+        let focus = focus.min(count - 1);
+        match key {
+            Key::Escape if buttons.contains(&NoticeButton::Later) => self.press_update(NoticeButton::Later),
+            Key::Escape => notice.focus = None,
+            Key::Left => notice.focus = Some(focus.saturating_sub(1)),
+            Key::Right => notice.focus = Some((focus + 1).min(count - 1)),
+            Key::Tab => notice.focus = Some((focus + if mods.shift { count - 1 } else { 1 }) % count),
+            Key::Up => { notice.scroll_notes(-1); }
+            Key::Down => { notice.scroll_notes(1); }
+            Key::Enter | Key::Space => if let Some(&button) = buttons.get(focus) { self.press_update(button); },
+            _ => {}
+        }
+        self.swallow_char = key == Key::Space;
         true
     }
 

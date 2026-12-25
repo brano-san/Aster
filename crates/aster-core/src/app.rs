@@ -1556,6 +1556,7 @@ impl App {
             ApplicationsMenu(install) => self.effects.push(Effect::ApplicationsMenu(install)),
             WhatsNew => self.effects.push(Effect::Open(concat!("https://github.com/brano-san/Aster/releases/tag/v", env!("CARGO_PKG_VERSION")).into())),
             CheckForUpdates => self.check_updates(),
+            UpdateNotice => self.focus_update_notice(),
             ToggleTabBar => {
                 if self.window_frame() != crate::config::WindowFrame::None && (!self.fullscreen || self.config.appearance.tabs_in_fullscreen) {
                     self.tab_bar_override = Some(!self.tab_bar_hidden());
@@ -1796,7 +1797,7 @@ impl App {
     }
 
     pub(crate) fn pane_has_keys(&self) -> bool {
-        !self.pointer_owner().covers_panes() && self.settings.is_none() && self.rename.is_none() && self.pane_rename.is_none() && self.files.is_none() && !self.sidebar_focused() && !self.rearranging()
+        !self.pointer_owner().covers_panes() && self.settings.is_none() && self.rename.is_none() && self.pane_rename.is_none() && self.files.is_none() && !self.sidebar_focused() && !self.update_focused() && !self.rearranging()
     }
 
     pub(crate) fn cursor_blink_enabled(&self) -> bool {

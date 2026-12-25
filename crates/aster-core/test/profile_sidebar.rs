@@ -103,3 +103,17 @@ fn click_uses_presented_row_mid_scroll_sidebar() {
     a.sidebar_down(row.x + 10.0, row.y + row.h / 2.0, MouseButton::Right, 1);
     assert_eq!(a.profile_sidebar.selected, 5);
 }
+
+#[test]
+fn the_menu_key_opens_the_menu_of_the_selected_row() {
+    for (key, mods) in [(Key::Apps, Mods::NONE), (Key::F(10), Mods { shift: true, ..Mods::NONE })] {
+        let mut a = app();
+        a.profile_sidebar.focus = Focus::Tree;
+        a.profile_sidebar.selected = a.profile_sidebar.rows.iter().position(|row| matches!(row.kind, TreeKind::Profile(_))).unwrap();
+        a.on_event(Event::Key { key, mods, pressed: true });
+        let menu = a.menu.as_ref().unwrap();
+        assert_eq!((menu.profile.as_deref(), menu.selected), (Some("custom:alpha"), Some(0)));
+        let row = a.sidebar_geometry().unwrap().row(a.profile_sidebar.selected, a.profile_sidebar.scroll);
+        assert_eq!(menu.at.1, row.bottom());
+    }
+}

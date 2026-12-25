@@ -363,6 +363,7 @@ impl App {
             if let Some((id, _)) = self.layout.panes.iter().find(|(_, r)| r.contains(x, y)) { self.focus_pane(*id); }
             return;
         }
+        if let Some(notice) = self.update_notice.as_mut() { notice.focus = None; }
         if self.update_click(x, y) {
             return;
         }

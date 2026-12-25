@@ -262,7 +262,7 @@ impl App {
         } else {
             t("Tab focus path  ·  ← / → select folder  ·  Ctrl-L go to folder")
         };
-        let bottom = t("Enter open  ·  Ctrl-D download  ·  F4 edit  ·  F2 rename  ·  F7 new folder  ·  F9 permissions  ·  Del delete  ·  Ctrl-U or drop to upload");
+        let bottom = t("Enter open  ·  Ctrl-D download  ·  F4 edit  ·  F2 rename  ·  F3 sort  ·  F7 new folder  ·  F9 permissions  ·  Del delete  ·  Ctrl-U or drop to upload");
         for (i, hint) in [top, bottom].into_iter().enumerate() {
             let half = geo.hint.h / 2.0;
             let y = baseline(g, Rect::new(geo.hint.x, geo.hint.y + i as f32 * half, geo.hint.w, half), small);

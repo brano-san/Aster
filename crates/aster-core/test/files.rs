@@ -1195,3 +1195,23 @@ fn a_transfer_question_waits_for_the_layer_above_and_for_a_pause() {
     key(&mut a, Key::Enter);
     assert!(!asked(&a) && !requests(&mut a).is_empty());
 }
+
+#[test]
+fn the_keyboard_sorts_by_each_column_and_opens_the_file_menu() {
+    let (mut a, pane) = ssh_app();
+    a.open_files();
+    listed(&mut a, pane, "/");
+    let columns: Vec<_> = a.files_geometry().unwrap().columns.iter().map(|(column, _)| *column).collect();
+    assert!(columns.len() > 1);
+    for next in columns.iter().cycle().skip(1).take(columns.len()) {
+        key(&mut a, Key::F(3));
+        let page = a.files_page().unwrap();
+        assert_eq!((page.sort, page.descending), (*next, false));
+    }
+    a.on_event(Event::Key { key: Key::F(3), mods: Mods { shift: true, ..Mods::NONE }, pressed: true });
+    let page = a.files_page().unwrap();
+    assert_eq!((page.sort, page.descending), (SortColumn::Name, true));
+    key(&mut a, Key::Down);
+    key(&mut a, Key::Apps);
+    assert!(a.menu.as_ref().is_some_and(|menu| menu.selected == Some(0)));
+}

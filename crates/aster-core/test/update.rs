@@ -169,6 +169,36 @@ mod notice {
     }
 
     #[test]
+    fn the_notice_is_operated_from_the_keyboard_and_keeps_keys_from_the_shell() {
+        use crate::input::{Key, Mods};
+        use crate::support::{press, typed};
+        let (mut a, mut g) = app();
+        a.on_update(UpdateEvent::Checked { manual: false, found: Ok(Some(release("- Faster"))) });
+        a.frame(&mut g, false);
+        let writes = |a: &mut App| a.take_effects().iter().filter(|e| matches!(e, Effect::Write { .. })).count();
+        a.take_effects();
+        a.on_event(Event::Focus(true));
+        assert!(a.terminal_has_focus());
+        a.run(crate::keymap::Action::UpdateNotice);
+        assert!(!a.terminal_has_focus());
+        writes(&mut a);
+        press(&mut a, Key::Right, Mods::NONE);
+        press(&mut a, Key::Space, Mods::NONE);
+        typed(&mut a, " x");
+        assert!(a.update_notice().unwrap().notes_open);
+        assert_eq!(writes(&mut a), 0);
+        press(&mut a, Key::Escape, Mods::NONE);
+        assert!(a.update_notice().is_none() && a.terminal_has_focus());
+        a.on_update(UpdateEvent::Checked { manual: false, found: Ok(Some(release(""))) });
+        a.run(crate::keymap::Action::UpdateNotice);
+        press(&mut a, Key::Enter, Mods::NONE);
+        assert_eq!(requests(&mut a), [UpdateRequest::Install(release(""))]);
+        press(&mut a, Key::Escape, Mods::NONE);
+        assert_eq!(a.update_notice().unwrap().stage, Stage::Downloading);
+        assert!(a.terminal_has_focus());
+    }
+
+    #[test]
     fn cancel_waits_for_the_worker_and_offers_a_retry() {
         let (mut a, mut g) = app();
         a.on_update(UpdateEvent::Checked { manual: false, found: Ok(Some(release(""))) });

@@ -241,7 +241,7 @@ pub(crate) fn vault_layout(area: Rect, scale: f32, dialog: &VaultDialog, unlocke
     let button_w = (122.0 * scale).min(inner.w * 0.27);
     let primary = Rect::new(inner.right() - button_w, button_y, button_w, button_h).snap();
     let cancel = Rect::new(if dialog.primary().is_some() { primary.x - button_w - 8.0 * scale } else { primary.x }, button_y, button_w, button_h).snap();
-    let reveal = Rect::new(inner.x, button_y, (135.0 * scale).min(inner.w * 0.38), button_h).snap();
+    let reveal = Rect::new(inner.x, button_y, (196.0 * scale).min(inner.w * 0.42), button_h).snap();
     let status = Rect::new(inner.x, button_y - 24.0 * scale, inner.w, 20.0 * scale).snap();
     let top = subtitle.bottom();
     let body = (status.y - top).max(0.0);
@@ -426,6 +426,10 @@ impl App {
                 self.vault_input_id = self.vault_input_id.wrapping_add(1);
             }
             Key::Enter => self.confirm_vault_dialog(),
+            Key::Char('V') if mods.alt && !mods.ctrl && dialog.can_reveal() => {
+                dialog.revealed = !dialog.revealed;
+                self.swallow_char = true;
+            }
             Key::Char('C') if mods.ctrl && matches!(dialog.kind, DialogKind::Show(_)) => self.confirm_vault_dialog(),
             Key::Up if dialog.value.is_some() => dialog.scroll = dialog.scroll.saturating_sub(1),
             Key::Down if dialog.value.is_some() => dialog.scroll = (dialog.scroll + 1).min(dialog.max_scroll.get()),
@@ -634,6 +638,10 @@ impl App {
                     Key::Backspace => {
                         if mods.ctrl { dialog.fields[0].clear(); } else { dialog.fields[0].pop(); }
                         dialog.issue = None;
+                    }
+                    Key::Char('V') if mods.alt && !mods.ctrl && !dialog.waiting && dialog.can_reveal() => {
+                        dialog.revealed = !dialog.revealed;
+                        self.swallow_char = true;
                     }
                     Key::Char('V') if mods.ctrl && !dialog.waiting => self.push(Effect::RequestVaultPaste(self.vault_input_id)),
                     _ => {}

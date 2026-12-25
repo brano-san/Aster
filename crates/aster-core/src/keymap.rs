@@ -235,6 +235,7 @@ pub enum Action {
     ApplicationsMenu(bool),
     WhatsNew,
     CheckForUpdates,
+    UpdateNotice,
     ToggleTabBar,
     ManageProfiles,
     ClearRecentProfiles,
@@ -452,6 +453,7 @@ const NAMED: &[(Action, &str, &str)] = &[
     (Action::ShowDefaultConfig, "show-default-config", "Show the defaults"),
     (Action::WhatsNew, "whats-new", "What's new"),
     (Action::CheckForUpdates, "check-for-updates", "Check for updates"),
+    (Action::UpdateNotice, "update-notice", "Go to the update notice"),
     (Action::ToggleTabBar, "toggle-tab-bar", "Show or hide the tab bar"),
     (Action::ManageProfiles, "manage-profiles", "Manage profiles"),
     (Action::ClearRecentProfiles, "clear-recent-profiles", "Clear recent profiles"),
@@ -469,7 +471,7 @@ impl Action {
         use Action::*;
         matches!(
             self,
-            Tab(_) | SettingsTab(_) | NextTab | PreviousTab | NextMruTab | PreviousMruTab | MoveTabLeft | MoveTabRight | NewTab | NewWindow | NewAdminTab | CloseTab | PinTab | ReopenTab | UndoClose | ToggleLastTab | ProfileSelector | CommandSelector | TabSwitcher | ToggleChrome | ToggleFullscreen | ToggleTabBar | ToggleProfileSidebar | SelectColorScheme | OpenProfile(_) | SelectProfileSection(_) | SelectProfileGroup(_) | OpenProfileGroup(_) | ManageProfiles | ClearRecentProfiles | MinimizeWindow | ToggleMaximize | ToggleWindow | CloseWindow | Quit
+            Tab(_) | SettingsTab(_) | NextTab | PreviousTab | NextMruTab | PreviousMruTab | MoveTabLeft | MoveTabRight | NewTab | NewWindow | NewAdminTab | CloseTab | PinTab | ReopenTab | UndoClose | ToggleLastTab | ProfileSelector | CommandSelector | TabSwitcher | ToggleChrome | ToggleFullscreen | ToggleTabBar | ToggleProfileSidebar | SelectColorScheme | OpenProfile(_) | SelectProfileSection(_) | SelectProfileGroup(_) | OpenProfileGroup(_) | ManageProfiles | ClearRecentProfiles | UpdateNotice | MinimizeWindow | ToggleMaximize | ToggleWindow | CloseWindow | Quit
         )
     }
 

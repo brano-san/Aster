@@ -20,7 +20,7 @@ impl App {
         }
         let ssh_auth = self.ssh_auth_active();
         let owner = self.top_layer();
-        let modal = owner.covers_panes() || self.rename.is_some() || self.pane_rename.is_some() || self.settings.is_some() || self.files.is_some() || self.sidebar_focused() || self.rearranging() || ssh_auth;
+        let modal = owner.covers_panes() || self.rename.is_some() || self.pane_rename.is_some() || self.settings.is_some() || self.files.is_some() || self.sidebar_focused() || self.update_focused() || self.rearranging() || ssh_auth;
         self.swallow_char = false;
         self.swallow_chord = None;
         self.swallow_control = (modal || self.tabs.is_empty()) && matches!(key, Key::Enter | Key::Escape | Key::Tab | Key::Backspace);
@@ -46,7 +46,7 @@ impl App {
             }
             return;
         }
-        if self.prompt_ignores_key(owner, key) || self.layer_key(owner, key, mods) { return; }
+        if self.prompt_ignores_key(owner, key) || self.layer_key(owner, key, mods) || self.update_key(key, mods) { return; }
         if !modal && key == Key::Escape && self.focused_pane().and_then(|id| self.panes.get_mut(&id)).and_then(|p| p.paste_progress.pop_front()).is_some() {
             self.swallow_control = true;
             self.dirty = true;
@@ -64,6 +64,7 @@ impl App {
         if self.pane_rename.is_some() {
             return self.pane_rename_key(key, mods);
         }
+        if crate::menu::is_menu_key(key, mods) && self.open_menu_for_focus() { return; }
         if self.files.is_some() {
             match self.keymap.press(Chord { key, mods }) {
                 Outcome::Action(Action::OpenFiles) => return self.close_files(),
@@ -137,6 +138,8 @@ impl App {
                 if let Some(e) = encode_key(key, mods, mode) {
                     self.swallow_char = e.swallows_char;
                     self.write_focused(e.bytes);
+                } else if key == Key::Apps && mods == Mods::NONE && self.terminal_has_focus() {
+                    self.open_cursor_menu();
                 }
             }
         }
@@ -226,7 +229,7 @@ impl App {
         if std::mem::take(&mut self.swallow_control) && c.is_control() {
             return;
         }
-        if self.prompt_ignores_text(owner) || self.layer_char(owner, c, alt) { return; }
+        if self.prompt_ignores_text(owner) || self.layer_char(owner, c, alt) || self.update_focused() { return; }
         if !alt && self.copy_mode_char(c) {
             return;
         }

@@ -189,3 +189,37 @@ fn closed_settings_only_load_latest_clean_source_on_open() {
     assert!(!app.config_editor.deferred);
     assert!(app.config_editor.file.text().contains("19"));
 }
+
+#[test]
+fn the_buttons_are_reached_and_pressed_from_the_keyboard() {
+    let mut app = open();
+    let press = |app: &mut App, key: Key, mods: Mods| app.on_event(Event::Key { key, mods, pressed: true });
+    replace(&mut app, CHANGED);
+    let updated = "version = 1\n[terminal]\nfont-size = 21\n";
+    app.set_config_editor_source(Ok(Some(updated.into())));
+    press(&mut app, Key::Escape, Mods::NONE);
+    assert!(app.settings_open() && app.config_editor.focus.is_none());
+    let mut order = Vec::new();
+    loop {
+        press(&mut app, Key::Tab, Mods::NONE);
+        let Some(button) = app.config_editor.selected else { break };
+        order.push(button);
+    }
+    assert_eq!(order, [Button::Defaults, Button::Reveal, Button::Open, Button::Reload]);
+    assert_eq!(app.config_editor.focus, Some(Side::Current));
+    assert_eq!(app.config_editor.file.text(), CHANGED);
+    press(&mut app, Key::Escape, Mods::NONE);
+    press(&mut app, Key::Tab, Mods { shift: true, ..Mods::NONE });
+    assert_eq!(app.config_editor.selected, Some(Button::Reload));
+    press(&mut app, Key::Enter, Mods::NONE);
+    assert_eq!(app.config_editor.file.text(), updated);
+    press(&mut app, Key::Tab, Mods::NONE);
+    press(&mut app, Key::Space, Mods::NONE);
+    app.on_event(Event::Char(' '));
+    assert!(app.config_editor.defaults.is_some());
+    assert!(app.settings.as_ref().unwrap().query.is_empty());
+    press(&mut app, Key::Tab, Mods::NONE);
+    app.take_effects();
+    press(&mut app, Key::Enter, Mods::NONE);
+    assert!(app.take_effects().iter().any(|e| matches!(e, Effect::RevealConfigFile)));
+}

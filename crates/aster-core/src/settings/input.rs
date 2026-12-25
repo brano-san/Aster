@@ -419,8 +419,7 @@ impl App {
     }
 
     pub(crate) fn settings_key(&mut self, key: Key, mods: Mods) {
-        let menu_key = (key == Key::Apps && mods == Mods::NONE) || (key == Key::F(10) && mods == Mods { shift: true, ..Mods::NONE });
-        if menu_key && self.open_settings_pages() { return; }
+        if crate::menu::is_menu_key(key, mods) && self.open_settings_pages() { return; }
         if self.extensions_key(key, mods) { return; }
         if self.config_editor_key(key, mods) {
             self.dirty = true;

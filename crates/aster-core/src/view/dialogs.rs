@@ -320,7 +320,8 @@ impl App {
             let ink = if self.vault_dialog_dropped_text() || dialog.issue.is_some() { theme.error } else { theme.text_dim };
             g.text(r.x, y, status, small, ink, r.w);
         }
-        for (r, label, primary) in [(layout.cancel, Some(dialog.end_label()), false), (layout.primary, dialog.primary(), true), (layout.reveal, dialog.reveal_label(), false)] {
+        let reveal = dialog.reveal_label().map(|label| format!("{label}  ·  Alt-V"));
+        for (r, label, primary) in [(layout.cancel, Some(dialog.end_label()), false), (layout.primary, dialog.primary(), true), (layout.reveal, reveal.as_deref(), false)] {
             let Some(label) = label else { continue };
             let enabled = !dialog.waiting || !primary;
             g.dl.round_rect(r, if enabled && r.contains(mx, my) { theme.button_hover } else if primary && enabled { theme.accent.alpha(0x38) } else { theme.surface }, 5.0 * s);

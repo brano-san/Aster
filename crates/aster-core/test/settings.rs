@@ -1923,6 +1923,29 @@ fn edits_global_environment_rows_and_reads_the_legacy_table() {
 }
 
 #[test]
+fn alt_v_shows_and_hides_a_secret_in_both_vault_dialogs() {
+    let alt_v = |a: &mut App| {
+        a.on_event(Event::Key { key: Key::Char('V'), mods: Mods { alt: true, ..Mods::NONE }, pressed: true });
+        a.on_event(Event::AltChar('м'));
+    };
+    let mut a = app();
+    select_vault(&mut a);
+    key(&mut a, Key::Enter);
+    typed(&mut a, "one");
+    let shown = |a: &App| a.settings.as_ref().unwrap().vault_dialog.as_ref().unwrap().display(0);
+    alt_v(&mut a);
+    assert_eq!(shown(&a), "one");
+    alt_v(&mut a);
+    assert_eq!(shown(&a), "•••");
+    let mut a = app();
+    a.prompt_config_unlock();
+    crate::support::settle(&mut a);
+    typed(&mut a, "two");
+    alt_v(&mut a);
+    assert_eq!(a.vault_prompt.as_ref().unwrap().display(0), "two");
+}
+
+#[test]
 fn encrypted_startup_prompts_before_content_and_retries_without_leaking_input() {
     let mut a = app();
     a.prompt_config_unlock();

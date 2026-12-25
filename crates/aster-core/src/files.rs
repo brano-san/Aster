@@ -1348,6 +1348,15 @@ impl App {
                     }
                 }
             }
+            Key::F(3) => {
+                let columns: Vec<_> = self.files_geometry().map(|geo| geo.columns.into_iter().map(|(column, _)| column).collect()).unwrap_or_default();
+                if let Some(page) = self.files.as_mut() {
+                    let at = columns.iter().position(|column| *column == page.sort).map_or(0, |at| at + 1);
+                    let next = columns.get(at).or(columns.first()).copied().filter(|_| !mods.shift).unwrap_or(page.sort);
+                    page.sort_by(next);
+                }
+                self.list_motion.files = Default::default();
+            }
             Key::Char('E') if mods.ctrl => {
                 if let Some(e) = self.selected_entry().filter(|e| !e.dir) {
                     self.edit_locally(&e.name);

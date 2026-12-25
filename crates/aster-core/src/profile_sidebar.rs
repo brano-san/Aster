@@ -237,6 +237,32 @@ impl App {
         }
     }
 
+    pub(crate) fn open_sidebar_menu(&mut self) -> bool {
+        if self.snippet_focused() {
+            let Some((geo, panel)) = self.snippet_geometry().zip(self.snippet_panel.as_ref()) else { return false };
+            let Some((row, name)) = panel.selected.and_then(|i| Some((i, panel.names.get(i)?.clone()))) else { return false };
+            let r = geo.row(row, panel.scroll as f32);
+            self.open_snippet_menu(name, r.x + r.h, r.bottom());
+            return true;
+        }
+        let Some(geo) = self.sidebar_geometry() else { return false };
+        let r = geo.row(self.profile_sidebar.selected, self.profile_sidebar.scroll);
+        self.open_sidebar_row_menu(self.profile_sidebar.selected, r.x + r.h, r.bottom())
+    }
+
+    fn open_sidebar_row_menu(&mut self, row: usize, x: f32, y: f32) -> bool {
+        let browser = &self.profile_sidebar;
+        match browser.rows.get(row).map(|row| row.kind.clone()) {
+            Some(TreeKind::Header(Header::Group(key))) => self.open_sidebar_group_menu(key, x, y),
+            Some(TreeKind::Profile(i)) => {
+                let id = browser.profiles[i].id.clone();
+                self.open_sidebar_profile_menu(id, x, y);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(crate) fn sidebar_down(&mut self, x: f32, y: f32, button: MouseButton, clicks: u8) -> bool {
         if self.workspace_panel_down(x, y, button) { return true; }
         if self.snippet_down(x, y, button) { return true; }
@@ -262,11 +288,7 @@ impl App {
             browser.focus = Focus::Tree;
             self.dirty = true;
             match (kind, button) {
-                (TreeKind::Header(Header::Group(key)), MouseButton::Right) => self.open_sidebar_group_menu(key, x, y),
-                (TreeKind::Profile(i), MouseButton::Right) => {
-                    let id = browser.profiles[i].id.clone();
-                    self.open_sidebar_profile_menu(id, x, y);
-                }
+                (_, MouseButton::Right) => { self.open_sidebar_row_menu(i, x, y); }
                 (TreeKind::Header(_), MouseButton::Left) if clicks < 2 => self.activate_sidebar_row(geo.visible()),
                 (TreeKind::Profile(_), MouseButton::Left) if clicks >= 2 => self.activate_sidebar_row(geo.visible()),
                 _ => {}

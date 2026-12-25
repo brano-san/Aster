@@ -8,7 +8,7 @@ use aster_gfx::render::Rect;
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use aster_vt::Size;
 use std::time::Instant;
-use super::{spinner, draw_busy_spinner, baseline, wrapped_info, centered};
+use super::{spinner, draw_busy_spinner, baseline, wrapped_info, centered, focus_ring};
 
 impl App {
     pub(super) fn draw_popup_hint<B: TextBackend>(&mut self, g: &mut Gfx<B>, pane: Rect, layer: Layer, text: Option<&str>) {
@@ -315,6 +315,7 @@ impl App {
                 g.dl.round_rect(*r, if r.contains(mx, my) { theme.button_hover } else { theme.tab_active }, (5.0 * s).round());
                 g.dl.outline(*r, theme.overlay_border, (5.0 * s).round(), line);
             }
+            if notice.focus.map(|focus| focus.min(geo.buttons.len() - 1)) == Some(i) { focus_ring(&mut g.dl, *r, (5.0 * s).round(), theme, s); }
             centered(g, *r, button.label(notice.notes_open), ui, if primary { theme.on_accent } else { theme.text });
         }
         self.layers.pop(&mut g.dl, layer, from, geo.frame, 0, TOAST_IN);
