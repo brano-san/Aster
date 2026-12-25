@@ -142,6 +142,15 @@ impl Platform for Linux {
         Some(base.join("aster"))
     }
 
+    fn slept() -> std::time::Duration {
+        let read = |clock| {
+            let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            (unsafe { libc::clock_gettime(clock, &mut time) } == 0).then(|| std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+        };
+        let awake = read(libc::CLOCK_MONOTONIC);
+        read(libc::CLOCK_BOOTTIME).zip(awake).map_or(std::time::Duration::ZERO, |(total, awake)| total.saturating_sub(awake))
+    }
+
     fn home_dir() -> Option<PathBuf> {
         std::env::var_os("HOME").map(PathBuf::from)
     }

@@ -371,6 +371,7 @@ pub trait Platform: 'static {
         command.arg("-c").arg(script);
         Ok(command)
     }
+    fn slept() -> std::time::Duration { std::time::Duration::ZERO }
     fn local_datetime(epoch: u64) -> Option<[u16; 6]>;
     fn local_hms(epoch: u64) -> Option<[u16; 3]> {
         Self::local_datetime(epoch).map(|[_, _, _, h, m, s]| [h, m, s])

@@ -345,6 +345,21 @@ fn lock_after(minutes: u32, unlocked: Instant, now: Instant) -> Duration {
     Duration::from_secs(u64::from(minutes) * 60).saturating_sub(now.saturating_duration_since(unlocked))
 }
 
+const LONGEST_WAIT: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(30) };
+
+#[cfg(test)]
+thread_local! {
+    static SLEPT: std::cell::RefCell<Arc<std::sync::atomic::AtomicU64>> = std::cell::RefCell::default();
+}
+
+fn now_with_sleep() -> Instant {
+    #[cfg(test)]
+    let slept = Duration::from_secs(SLEPT.with_borrow(|seconds| seconds.load(std::sync::atomic::Ordering::Relaxed)));
+    #[cfg(not(test))]
+    let slept = <crate::Native as aster_platform::Platform>::slept();
+    crate::config_file::now() + slept
+}
+
 fn metadata(vault: &Vault) -> Vec<VaultEntry> {
     vault.secrets.iter().map(|s| VaultEntry {
         kind: s.kind, key: s.key.clone(), label: s.label.clone(),
@@ -360,7 +375,7 @@ impl Store {
         let mut imports = Reader::default();
         let mut reads = crate::system_reads::Reads::default();
         loop {
-            let timeout = self.check_expiry(&mut imports);
+            let timeout = self.check_expiry(&mut imports).map(|remaining| remaining.min(LONGEST_WAIT));
             let request = if let Some(closed) = imports.window_closed() {
                 let expiry = timeout.map_or_else(crossbeam_channel::never, crossbeam_channel::after);
                 crossbeam_channel::select_biased! {
@@ -461,7 +476,7 @@ impl Store {
 
     fn check_expiry(&mut self, imports: &mut Reader) -> Option<Duration> {
         let (_, _, unlocked) = self.unlocked.as_ref()?;
-        let remaining = lock_after(self.minutes, *unlocked, crate::config_file::now());
+        let remaining = lock_after(self.minutes, *unlocked, now_with_sleep());
         if remaining.is_zero() {
             imports.cancel();
             self.unlocked = None;
@@ -480,7 +495,7 @@ impl Store {
         } else {
             self.preview = None;
             self.known = None;
-            self.unlocked = Some((vault, passphrase, Instant::now()));
+            self.unlocked = Some((vault, passphrase, now_with_sleep()));
         }
     }
 

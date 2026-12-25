@@ -776,3 +776,25 @@ fn closing_the_import_window_discards_prepared_key() {
     assert!(reader.finish(value).is_none());
     assert!(matches!(result.try_recv(), Ok(Err(VaultIssue::ImportFailed))));
 }
+
+#[test]
+fn time_asleep_counts_toward_the_automatic_lock() {
+    let (mut store, _, updates) = unlocked_store(Duration::ZERO);
+    let slept = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let clock = slept.clone();
+    let (tx, rx) = unbounded();
+    let (ready, started) = bounded(1);
+    tx.send(Request::SyncConfig(Box::new(move |_| {
+        SLEPT.set(clock);
+        ready.send(()).unwrap();
+        None
+    }))).unwrap();
+    let worker = thread::spawn(move || store.run(rx));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    slept.store(50, Ordering::Relaxed);
+    assert!(updates.recv_timeout(Duration::from_millis(200)).is_err());
+    slept.store(8 * 60 * 60, Ordering::Relaxed);
+    assert!(!updates.recv_timeout(Duration::from_secs(5)).unwrap().view.unlocked);
+    drop(tx);
+    worker.join().unwrap();
+}
