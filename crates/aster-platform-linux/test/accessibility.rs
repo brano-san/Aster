@@ -85,3 +85,11 @@ fn repeated_tail_requests_reuse_document_segments() {
         assert_eq!(text::STEPS.get(), 0);
     }
 }
+
+#[test]
+fn the_tree_is_wanted_only_while_a_reader_is_on_or_the_status_is_unknown() {
+    assert!(!demand::wanted(Some(false), Some(false)));
+    assert!(demand::wanted(Some(true), Some(false)));
+    assert!(demand::wanted(Some(false), Some(true)));
+    assert!(demand::wanted(None, None));
+}

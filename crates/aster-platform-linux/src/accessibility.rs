@@ -1,3 +1,4 @@
+mod demand;
 mod text;
 
 use aster_core::accessibility::{Action, Node, NodeId, Role, Text, Tree, ROOT};
@@ -32,7 +33,7 @@ pub(crate) struct Bridge {
 impl Bridge {
     pub(crate) fn start(
         action: impl Fn(WindowId, Action) -> bool + Send + Sync + 'static,
-        ready: impl FnOnce() + Send + 'static,
+        ready: impl Fn() + Send + 'static,
     ) -> Self {
         let active = Arc::new(AtomicBool::new(false));
         let pending = Pending::default();
@@ -246,20 +247,42 @@ async fn serve(
     pending: Pending,
     mut changed: mpsc::Receiver<()>,
     action: Arc<ActionHandler>,
-    ready: impl FnOnce(),
+    ready: impl Fn(),
 ) -> zbus::Result<()> {
-    let (connection, service) = tokio::time::timeout(TIMEOUT, connect(action))
-        .await
-        .map_err(|_| zbus::Error::Failure("AT-SPI connection timed out".into()))??;
-    active.store(true, Ordering::Release);
-    ready();
-    while changed.recv().await.is_some() {
-        let updates = std::mem::take(&mut *pending.lock().unwrap());
-        for (window, snapshot) in updates {
-            publish(&connection, &service, window, snapshot).await?;
+    let mut demand = tokio::time::timeout(TIMEOUT, demand::Demand::follow()).await.ok().and_then(Result::ok);
+    let mut wanted = demand::read(demand.as_ref()).await;
+    let mut link = None;
+    loop {
+        if wanted && link.is_none() {
+            link = Some(
+                tokio::time::timeout(TIMEOUT, connect(action.clone()))
+                    .await
+                    .map_err(|_| zbus::Error::Failure("AT-SPI connection timed out".into()))??,
+            );
+        }
+        if active.swap(wanted, Ordering::AcqRel) != wanted {
+            if wanted {
+                ready();
+            } else if let Some((connection, service)) = &link {
+                let windows: Vec<_> = service.state.read().unwrap().windows.keys().copied().collect();
+                for window in windows {
+                    publish(connection, service, window, None).await?;
+                }
+            }
+        }
+        match demand::next(&mut changed, &mut demand).await {
+            demand::Wake::Closed => return Ok(()),
+            demand::Wake::Status => wanted = demand::read(demand.as_ref()).await,
+            demand::Wake::Tree => {
+                let updates = std::mem::take(&mut *pending.lock().unwrap());
+                if let Some((connection, service)) = link.as_ref().filter(|_| wanted) {
+                    for (window, snapshot) in updates {
+                        publish(connection, service, window, snapshot).await?;
+                    }
+                }
+            }
         }
     }
-    Ok(())
 }
 
 async fn connect(action: Arc<ActionHandler>) -> zbus::Result<(Connection, Arc<Service>)> {
