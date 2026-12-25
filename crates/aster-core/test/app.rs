@@ -5223,6 +5223,23 @@ fn a_reconnecting_port_is_live_again() {
 }
 
 #[test]
+fn a_launch_knows_the_kind_of_its_profile() {
+    use crate::profile::ProfileKind;
+    let base = || Profile { command: "shell".into(), ..profile("kind") };
+    let cases = [
+        (base(), ProfileKind::Local), (Profile { ssh: Some("ann@host".into()), ..base() }, ProfileKind::Ssh),
+        (Profile { serial: Some("device:9600".into()), ..base() }, ProfileKind::Serial), (Profile { socket: Some("telnet://host.test:23".into()), ..base() }, ProfileKind::Socket),
+        (Profile { ssh: Some("ann@host".into()), serial: Some("device:9600".into()), socket: Some("telnet://host.test:23".into()), ..base() }, ProfileKind::Ssh),
+    ];
+    let (mut a, _) = app();
+    for (profile, kind) in cases {
+        assert_eq!(profile.kind(), kind);
+        let id = a.new_pane_in(profile, None);
+        assert_eq!(a.panes[&id].pending.as_ref().unwrap().kind(), kind);
+    }
+}
+
+#[test]
 fn a_closed_pane_takes_its_overlay_along() {
     use crate::overlay::OverlayKind;
     let (mut a, _) = app();

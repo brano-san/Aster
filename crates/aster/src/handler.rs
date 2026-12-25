@@ -9,7 +9,7 @@ use aster_core::config::Config;
 use aster_core::config::StartState;
 use aster_core::input::{Event, HitArea, PasteTarget};
 use aster_core::panes::PaneId;
-use aster_core::profile::Profile;
+use aster_core::profile::{Profile, ProfileKind};
 use aster_core::settings::{RestartSettings, VaultIssue, VaultView};
 use aster_core::vault_settings::VaultReply;
 use aster_core::session::{SessionState, WindowState};
@@ -1348,14 +1348,12 @@ impl<P: Platform> Handler<P> {
         true
     }
 
-    fn effect(&mut self, window: &Win<P>, effect: Effect) {
-        let id = window.id();
-        if let Effect::Spawn { launch, terminal, .. } = &effect {
-            let local = launch.ssh.is_none() && launch.serial.is_none() && launch.socket.is_none() && launch.stream.is_none() && launch.delegation.is_none();
-            terminal.lock().set_image_source(P::read_graphics_file, P::foreground_child, self.local_hostname.clone(), local, &launch.command);
-        }
-        match effect {
-            Effect::Spawn { pane, launch, terminal, .. } if launch.serial.is_some() => {
+    fn spawn(&mut self, id: WindowId, pane: PaneId, launch: aster_core::app::Launch, terminal: aster_core::app::Shared, reconnecting: bool) {
+        let kind = launch.kind();
+        let local = kind == ProfileKind::Local && launch.stream.is_none() && launch.delegation.is_none();
+        terminal.lock().set_image_source(P::read_graphics_file, P::foreground_child, self.local_hostname.clone(), local, &launch.command);
+        match kind {
+            ProfileKind::Serial => {
                 match crate::serial::Serial::new(launch.serial.as_deref().unwrap_or_default(), launch.stream) {
                     Ok(serial) => {
                         self.serials.insert((id, pane), serial);
@@ -1368,7 +1366,7 @@ impl<P: Platform> Handler<P> {
                     }
                 }
             }
-            Effect::Spawn { pane, launch, terminal, .. } if launch.socket.is_some() => {
+            ProfileKind::Socket => {
                 let connected = clear_on_connect(&terminal, launch.clear_after_connect == Some(true), self.waker.clone());
                 let events = self.store_events.clone();
                 let notice = crate::session::ConnectionNotice::default();
@@ -1388,7 +1386,7 @@ impl<P: Platform> Handler<P> {
                     self.sessions.insert((id, pane), session);
                 }
             }
-            Effect::Spawn { pane, launch, terminal, reconnecting } if launch.ssh.is_some() && (self.config.ssh.client == SshClient::Native || launch.ssh_options.as_ref().and_then(|o| o.files_only) == Some(true)) => {
+            ProfileKind::Ssh if self.config.ssh.client == SshClient::Native || launch.ssh_options.as_ref().and_then(|o| o.files_only) == Some(true) => {
                 let destination = launch.ssh.unwrap_or_default();
                 let profile = launch.ssh_options.map(|o| *o).unwrap_or_default();
                 let jump_profiles = if matches!(profile.proxy, Some(aster_core::profile::SshProxy::Jump { .. })) {
@@ -1448,7 +1446,7 @@ impl<P: Platform> Handler<P> {
                     self.sessions.insert((id, pane), session);
                 }
             }
-            Effect::Spawn { pane, launch, terminal, .. } => {
+            ProfileKind::Ssh | ProfileKind::Local | ProfileKind::Layout => {
                 let clear = launch.delegation.is_none() && launch.ssh.is_none() && launch.clear_after_connect == Some(true);
                 let hosted = launch.delegation.is_none() && !launch.private && self.config.terminal.persistent_sessions && launch.local_environment.is_some() && !launch.elevated && !capturing();
                 let managed = self.windows.get_mut(&id).and_then(|state| state.app.take_managed_resume(pane));
@@ -1481,6 +1479,13 @@ impl<P: Platform> Handler<P> {
                     }
                 }
             }
+        }
+    }
+
+    fn effect(&mut self, window: &Win<P>, effect: Effect) {
+        let id = window.id();
+        match effect {
+            Effect::Spawn { pane, launch, terminal, reconnecting } => self.spawn(id, pane, launch, terminal, reconnecting),
             Effect::ProjectCommands(request_id, request) => {
                 self.store_events.request("aster-project-commands", request,
                     move |request| StoreEvent::ProjectCommands(id, request_id, crate::project_commands::load::<P>(request)),

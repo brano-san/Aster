@@ -4,7 +4,7 @@ use crate::keymap::{Action, Chord, Keymap};
 use crate::keys::encode_key;
 use crate::overlay::{Overlay, OverlayKind};
 use crate::panes::{neighbor, Axis, Layout, Node, PaneId, Side};
-use crate::profile::{OnExit, Profile};
+use crate::profile::{OnExit, Profile, ProfileKind};
 use crate::theme::Theme;
 use crate::view::Chrome;
 use aster_gfx::render::Rect;
@@ -65,6 +65,13 @@ pub struct Launch {
 }
 
 impl Launch {
+    pub fn kind(&self) -> ProfileKind {
+        if self.ssh.is_some() { ProfileKind::Ssh }
+        else if self.serial.is_some() { ProfileKind::Serial }
+        else if self.socket.is_some() { ProfileKind::Socket }
+        else { ProfileKind::Local }
+    }
+
     fn needs_port(&self) -> bool {
         self.serial.as_deref().is_some_and(|s| {
             let spec = s.trim_start();
