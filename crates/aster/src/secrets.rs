@@ -787,9 +787,13 @@ fn ssh_identity<'a>(path: &Path, imported: Option<&'a str>) -> Option<(String, &
 
 fn export_secret(path: &str, value: &str) -> io::Result<()> {
     use std::io::Write;
+    export_with(path, |file| file.write_all(value.as_bytes()).and_then(|()| file.sync_all()))
+}
+
+fn export_with(path: &str, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>) -> io::Result<()> {
     use aster_platform::Platform;
     let mut file = crate::Native::create_private_file(Path::new(path))?;
-    let result = file.write_all(value.as_bytes()).and_then(|()| file.sync_all());
+    let result = write(&mut file);
     drop(file);
     if result.is_err() {
         let _ = std::fs::remove_file(path);

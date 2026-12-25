@@ -118,3 +118,21 @@ fn closing_buffers_return_to_their_windows_and_move_on_retry() {
     eprintln!("WIRE closing before={before} retry={after}");
     assert!(after < before / 10);
 }
+
+#[test]
+fn a_checkpoint_keeps_closed_tabs_without_their_output() {
+    use aster_core::session::NodeState;
+    let mut config = Config::default();
+    config.terminal.remember_closed_tabs = true;
+    let mut app = App::new(config, vec![Profile::new("local:a", "A", "a", &[])], true, None, Arc::new(|| {}));
+    app.open_default_tab();
+    app.open_default_tab();
+    app.focused_terminal().unwrap().lock().feed(b"closed output\r\n");
+    app.run(aster_core::keymap::Action::CloseTab);
+    let output = |state: &WindowState| {
+        let NodeState::Pane(pane) = &state.closed[0].root else { panic!() };
+        pane.buffer.join("\n")
+    };
+    assert!(output(&app.session_snapshot()).contains("closed output"));
+    assert_eq!(output(&checkpoint(&app, true)), "");
+}

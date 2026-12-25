@@ -798,3 +798,51 @@ fn time_asleep_counts_toward_the_automatic_lock() {
     drop(tx);
     worker.join().unwrap();
 }
+
+#[test]
+fn a_secret_name_shared_by_two_entries_is_refused() {
+    let mut vault = Vault::default();
+    vault.set(SecretKind::Other, "work", "first");
+    vault.set(SecretKind::Other, "home", "second");
+    assert_eq!(named_secret(&vault, "work"), Ok(Some("first".into())));
+    vault.secrets.iter_mut().find(|secret| secret.key == "home").unwrap().label = "work".into();
+    assert_eq!(named_secret(&vault, "work"), Err(VaultIssue::EntryMissing));
+    assert_eq!(named_secret(&vault, "home"), Ok(Some("second".into())));
+}
+
+#[test]
+fn entries_kept_for_key_lookup_are_not_listed() {
+    let mut vault = Vault::default();
+    vault.set(SecretKind::Other, "key-index:SHA256:id", "key-file:SHA256:id");
+    vault.set(SecretKind::Other, "sudo:local", "saved");
+    let h = Harness::start(vault.seal("master"));
+    let entries = h.command(VaultCommand::Unlock("master".to_owned().into())).view.entries;
+    assert_eq!(entries.iter().map(|entry| entry.key.as_str()).collect::<Vec<_>>(), ["sudo:local"]);
+    assert_eq!(h.route().get("key-index:SHA256:id").as_deref(), Some("key-file:SHA256:id"));
+}
+
+#[test]
+fn changing_the_lock_time_forgets_which_entries_exist() {
+    let h = Harness::with_minutes(Vault::default().seal("master"), 0);
+    h.command(VaultCommand::Unlock("master".to_owned().into()));
+    let (asks, prompts) = unbounded();
+    let route = WindowSecrets::new(h.secrets.clone(), move |_, reply| { asks.send(()).unwrap(); reply(None); });
+    assert_eq!(route.get("ssh:missing"), None);
+    assert!(prompts.is_empty());
+    for minutes in [15, 0] { h.secrets.sync_config(move |sealed| Some((sealed.to_owned(), minutes))); }
+    assert_eq!(route.get("ssh:missing"), None);
+    assert_eq!(prompts.len(), 1);
+}
+
+#[test]
+fn an_export_that_fails_part_way_leaves_no_file() {
+    use std::io::Write;
+    let dir = crate::test_dir::TestDir::new("vault-export");
+    let path = dir.join("key");
+    let result = export_with(path.to_str().unwrap(), |file| {
+        file.write_all(b"half a secret")?;
+        Err(io::ErrorKind::StorageFull.into())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+    assert!(!path.exists());
+}

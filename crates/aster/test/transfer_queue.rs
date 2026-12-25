@@ -36,6 +36,27 @@ fn slow_transport_starts_deadline_after_last_write() {
 }
 
 #[test]
+fn every_written_block_gives_the_rest_of_the_upload_a_new_deadline() {
+    let mut writes = Writes::default();
+    let mut window = WriteWindow::default();
+    writes.start();
+    writes.stage(&mut Outcome { write: vec![vec![1]; 3], ..Default::default() }, false);
+    let first = writes.deadline().unwrap();
+    let mut write = |sent: Instant| {
+        writes.reserve(&mut window).unwrap().1.complete(Ok(()));
+        let mut done = window.try_recv().unwrap();
+        done.outcome = Ok(sent);
+        (writes.complete(done).unwrap(), writes.deadline())
+    };
+    for minutes in 1..=2 {
+        let sent = first + Duration::from_secs(60 * minutes);
+        assert_eq!(write(sent), (None, Some(sent + WRITE_IDLE)));
+    }
+    let last = first + Duration::from_secs(180);
+    assert_eq!(write(last), (Some(last), None));
+}
+
+#[test]
 fn stale_completion_cannot_confirm_a_later_transfer() {
     let mut writes = Writes::default();
     let mut window = WriteWindow::default();
