@@ -1,12 +1,12 @@
 use aster_core::profile::Stream;
 use aster_core::session::{NodeState, WindowState};
-use aster_platform::host::persistent::{Client, Host, SessionInfo};
+use aster_platform::host::persistent::{Client, Host, Refused, SessionInfo};
 use aster_platform::{Platform, PlatformError, SpawnRequest, Spawned};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -67,30 +67,64 @@ fn publish_token<P: Platform>(token: &str) -> io::Result<()> {
     result
 }
 
+#[derive(Debug)]
+struct ForeignHost;
+
+impl std::fmt::Display for ForeignHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(aster_core::session::foreign_host_warning())
+    }
+}
+
+impl std::error::Error for ForeignHost {}
+
+fn is_foreign(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|error| error.is::<ForeignHost>())
+}
+
+pub fn foreign_notice(error: &io::Error, shown: &AtomicBool) -> Option<String> {
+    (is_foreign(error) && !shown.swap(true, Ordering::Relaxed)).then(|| error.to_string())
+}
+
+fn read_token(path: &std::path::Path) -> Option<String> {
+    let mut token = String::with_capacity(64);
+    std::fs::File::open(path).ok()?.take(65).read_to_string(&mut token).ok()?;
+    (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(token)
+}
+
+fn establish<T>(start: Option<impl FnOnce() -> io::Result<()>>, foreign: &AtomicBool, mut attempt: impl FnMut() -> io::Result<T>, pause: impl Fn(Duration)) -> io::Result<T> {
+    let mut result = attempt();
+    if !foreign.load(Ordering::Relaxed) {
+        for _ in 0..15 {
+            if !result.as_ref().is_err_and(is_foreign) { break; }
+            pause(Duration::from_millis(20));
+            result = attempt();
+        }
+    }
+    foreign.store(result.as_ref().is_err_and(is_foreign), Ordering::Relaxed);
+    let refused = |error: &io::Error| matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported);
+    let Some(start) = start.filter(|_| result.as_ref().is_err_and(|error| !is_foreign(error) && !refused(error))) else { return result };
+    start()?;
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        match attempt() {
+            Err(error) if !refused(&error) && Instant::now() < deadline => pause(Duration::from_millis(30)),
+            result => return result,
+        }
+    }
+}
+
 fn connect<P: Platform>(start: bool) -> io::Result<Client> {
     let endpoint = P::pty_host_endpoint()?;
     let path = token_path::<P>()?;
     let attempt = || {
         let connection = P::connect_pty_host(&endpoint)?;
-        let mut token = String::with_capacity(64);
-        std::fs::File::open(&path)?.take(65).read_to_string(&mut token)?;
-        if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid terminal host token"));
-        }
-        Client::connect(connection, &token)
+        let foreign = || io::Error::other(ForeignHost);
+        let token = read_token(&path).ok_or_else(foreign)?;
+        Client::connect(connection, &token).map_err(|error| if error.get_ref().is_some_and(|e| e.is::<Refused>()) { foreign() } else { error })
     };
-    match attempt() {
-        Err(error) if start && !matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) => {}
-        result => return result,
-    }
-    P::start_pty_host(&endpoint)?;
-    let deadline = Instant::now() + START_TIMEOUT;
-    loop {
-        match attempt() {
-            Err(error) if !matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(30)),
-            result => return result,
-        }
-    }
+    static FOREIGN: AtomicBool = AtomicBool::new(false);
+    establish(start.then_some(|| P::start_pty_host(&endpoint)), &FOREIGN, attempt, std::thread::sleep)
 }
 
 pub fn kill_detached<P: Platform>(id: u64) {

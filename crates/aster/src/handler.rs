@@ -3058,6 +3058,7 @@ impl<P: Platform> Handler<P> {
             }
             let reattached = ready.replay.is_some();
             state.app.finish_pane_restore(pane, reattached);
+            if let Some(text) = ready.notice.take() { state.app.extension_action(aster_core::extensions::Action::Notify(text)); }
             match ready.take() {
                 Ok(spawned) => {
                     ready.terminal.lock().set_image_shell_pid(spawned.pty.pid());

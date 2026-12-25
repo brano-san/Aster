@@ -150,3 +150,45 @@ fn handover_uses_the_validated_host_argument_tail() {
     assert!(handover_fd(&["--handover".into()]).is_err());
     assert!(handover_fd(&["--handover".into(), "invalid".into()]).is_err());
 }
+
+fn foreign() -> io::Error { io::Error::other(ForeignHost) }
+
+#[test]
+fn a_host_of_another_folder_is_refused_without_starting_a_second_one() {
+    let known = AtomicBool::new(false);
+    let pauses = std::cell::Cell::new(0);
+    let refused = |known: &AtomicBool| establish(Some(|| panic!()), known, || Err::<(), _>(foreign()), |_| pauses.set(pauses.get() + 1));
+    assert!(is_foreign(&refused(&known).unwrap_err()));
+    assert_eq!(pauses.replace(0), 15);
+    assert!(is_foreign(&refused(&known).unwrap_err()));
+    assert_eq!(pauses.get(), 0);
+    establish(Some(|| panic!()), &known, || Ok(()), |_| panic!()).unwrap();
+    assert!(!known.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_host_that_publishes_its_token_late_is_still_reached() {
+    let known = AtomicBool::new(false);
+    for absent in [false, true] {
+        let attempts = std::cell::Cell::new(0);
+        let started = std::cell::Cell::new(false);
+        let result = establish(Some(|| { started.set(true); Ok(()) }), &known, || {
+            attempts.set(attempts.get() + 1);
+            match attempts.get() {
+                1 if absent => Err(io::ErrorKind::NotFound.into()),
+                1..=4 => Err(foreign()),
+                _ => Ok(attempts.get()),
+            }
+        }, |_| {});
+        assert_eq!(result.unwrap(), 5);
+        assert_eq!(started.get(), absent);
+    }
+}
+
+#[test]
+fn the_notice_about_another_folder_is_shown_once() {
+    let shown = AtomicBool::new(false);
+    assert!(foreign_notice(&io::ErrorKind::PermissionDenied.into(), &shown).is_none());
+    assert!(foreign_notice(&foreign(), &shown).is_some());
+    assert!(foreign_notice(&foreign(), &shown).is_none());
+}

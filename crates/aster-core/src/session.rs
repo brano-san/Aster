@@ -17,6 +17,10 @@ pub fn unsaved_warning(safe_mode: bool) -> &'static str {
     else { crate::i18n::t("Another Aster is running. Tabs opened here will not be saved.") }
 }
 
+pub fn foreign_host_warning() -> &'static str {
+    crate::i18n::t("Persistent sessions are held by an Aster with another configuration folder")
+}
+
 impl App {
     pub fn warn_session_recovery(&mut self, text: String) {
         self.toast(text, std::time::Duration::from_secs(8));

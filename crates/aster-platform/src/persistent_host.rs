@@ -596,6 +596,15 @@ impl Host {
     }
 }
 
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Refused {}
+
 pub struct Client {
     connection: Connection,
     protected: bool,
@@ -609,7 +618,7 @@ impl Client {
         let mut client = Self { connection, protected: false, profiles: false, watch_login: false };
         client.protected = match read_frame(&mut *client.connection.reader)? {
             Some((READY, features)) => { client.watch_login = features.contains(&LOGIN_READY); client.profiles = features.contains(&PROFILE_SPAWN); features.contains(&PROTECTED_INPUT) },
-            Some((ERROR, payload)) => return Err(io::Error::other(String::from_utf8_lossy(&payload).into_owned())),
+            Some((ERROR, payload)) => return Err(io::Error::other(Refused(String::from_utf8_lossy(&payload).into_owned()))),
             _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "terminal host did not negotiate the protocol version")),
         };
         Ok(client)

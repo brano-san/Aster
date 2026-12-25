@@ -37,6 +37,7 @@ pub struct Ready {
     pub clear: bool,
     pub replay: Option<(Terminal, (u16, u16))>,
     pub size: (u16, u16),
+    pub notice: Option<String>,
     result: Option<Result<Spawned, PlatformError>>,
     cancelled: Arc<AtomicU8>,
     cleanup: Sender<Job>,
@@ -313,6 +314,7 @@ impl LocalSpawns {
             }
             let size = (request.cols, request.rows);
             let mut replay = None;
+            let mut notice = None;
             let direct = || crate::stream::Prepared::spawn(stream.as_ref(), || P::spawn(&request));
             let result = if let Some(token) = delegation {
                 let attached = match claimed {
@@ -343,7 +345,9 @@ impl LocalSpawns {
                         Ok(connection.spawned)
                     }
                     Err(crate::pty_host::SpawnError::Unavailable(error)) => {
+                        static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                         tracing::warn!("persistent terminal host unavailable, using direct spawn: {error}");
+                        notice = crate::pty_host::foreign_notice(&error, &SHOWN);
                         direct()
                     }
                     Err(crate::pty_host::SpawnError::Failed(error)) => Err(PlatformError::new(-1, error.to_string())),
@@ -351,7 +355,7 @@ impl LocalSpawns {
             } else {
                 direct()
             };
-            let ready = Ready { key, terminal, clear, replay, size, result: Some(result), cancelled, cleanup, closing };
+            let ready = Ready { key, terminal, clear, replay, size, notice, result: Some(result), cancelled, cleanup, closing };
             if sender.send(ready).is_ok() {
                 wake();
             }

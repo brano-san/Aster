@@ -90,7 +90,7 @@ fn cancelled_spawn_kills_and_waits_on_separate_workers() {
     };
     let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
     drop(Ready {
-        key: (1, 1), terminal, clear: false, replay: None, size: (80, 5), result: Some(Ok(spawned)),
+        key: (1, 1), terminal, clear: false, replay: None, size: (80, 5), notice: None, result: Some(Ok(spawned)),
         cancelled: Arc::new(AtomicU8::new(CANCELLED)), cleanup: spawns.cleanup.clone(), closing: spawns.closing.clone(),
     });
     drop(spawns);
@@ -254,7 +254,7 @@ fn blocked_cancelled_wait_does_not_hold_neighboring_closes() {
     };
     let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
     drop(Ready {
-        key: (1, 1), terminal, clear: false, replay: None, size: (80, 5), result: Some(Ok(spawned)),
+        key: (1, 1), terminal, clear: false, replay: None, size: (80, 5), notice: None, result: Some(Ok(spawned)),
         cancelled: Arc::new(AtomicU8::new(CANCELLED)), cleanup: spawns.cleanup.clone(), closing: spawns.closing.clone(),
     });
     assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), "waiting");
@@ -314,7 +314,7 @@ fn restart_between_managed_attach_and_claim_preserves_shell() {
     let layout = |app: &App| crate::restart::Layout(vec![(1, app.restart_panes(), app.session_checkpoint())], false);
     let old = revision.begin(layout(&app));
     let make = |resumed: bool, cancelled| Ready {
-        key, terminal: app.terminal(pane).unwrap().clone(), clear: false, size: (80, 5),
+        key, terminal: app.terminal(pane).unwrap().clone(), clear: false, size: (80, 5), notice: None,
         replay: resumed.then(|| (Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {})), (80, 5))),
         result: Some(Ok(Spawned {
             pty: Box::new(Hosted(events.clone())), reader: Box::new(io::empty()), writer: Box::new(io::sink()), raw: None,
