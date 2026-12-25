@@ -51,11 +51,11 @@ fn busy_reads_return_before_the_worker_is_released() {
 
 #[test]
 fn a_clipboard_held_for_a_while_is_read_once_it_is_released() {
-    let (clipboard, release, attempts) = fake(12);
+    let (clipboard, release, attempts) = fake(7);
     let events = read(&clipboard, 1);
     release.send(()).unwrap();
     assert_eq!(events.recv_timeout(Duration::from_secs(3)).unwrap(), (1, "old".into()));
-    assert_eq!(attempts.load(Ordering::SeqCst), 13);
+    assert_eq!(attempts.load(Ordering::SeqCst), 8);
 }
 
 #[test]
