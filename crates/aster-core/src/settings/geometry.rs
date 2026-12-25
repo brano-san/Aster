@@ -132,7 +132,8 @@ pub fn control_width(control: Control) -> f32 {
 
 pub(crate) fn column_widths(content: Rect, s: f32) -> (f32, f32, f32) {
     let total = (1080.0 * s).min(content.w - 32.0 * s).max(240.0 * s).round();
-    let side_w = if total >= 640.0 * s { (200.0 * s).round() } else { 0.0 };
+    let page_h = (content.h - 84.0 * s) / PAGES.len() as f32;
+    let side_w = if total >= 640.0 * s && page_h >= 22.0 * s { (200.0 * s).round() } else { 0.0 };
     let gap = if side_w > 0.0 { (24.0 * s).round() } else { 0.0 };
     (total, side_w, total - side_w - gap)
 }

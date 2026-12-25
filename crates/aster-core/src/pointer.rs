@@ -247,7 +247,7 @@ impl App {
     fn layer_wheel(&mut self, owner: Owner, dy: f32, pixels: Option<f32>) {
         if !dy.is_finite() || dy == 0.0 { return; }
         match owner {
-            Owner::Menu => self.close_menu(),
+            Owner::Menu => self.menu_wheel(dy),
             Owner::Transfers => self.global_transfers_wheel(dy),
             Owner::Settings | Owner::ProfileChoice => self.settings_wheel(dy, pixels),
             Owner::Choice if self.settings.as_ref().is_some_and(|p| p.choice_menu.is_some()) => self.settings_wheel(dy, pixels),

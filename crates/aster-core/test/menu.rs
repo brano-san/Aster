@@ -158,7 +158,7 @@ fn the_pin_menu_reflects_state_and_skips_protected_close_targets() {
 
 #[test]
 fn the_menu_stays_inside_the_window() {
-    let menu = Menu { entries: vec![Entry::Separator; 3], at: (990.0, 690.0), selected: None, width: 0.0, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: std::time::Instant::now() };
+    let menu = Menu { entries: vec![Entry::Separator; 3], at: (990.0, 690.0), selected: None, width: 0.0, scroll: 0.0, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: std::time::Instant::now() };
     let geo = geometry(&menu, 1.0, (1000.0, 700.0));
     assert!(geo.frame.right() <= 1000.0 && geo.frame.bottom() <= 700.0);
 }
@@ -278,7 +278,7 @@ fn a_disabled_row_dims_its_shortcut_like_its_label() {
     a.set_system_animations(false);
     let mut g = aster_gfx::text::Gfx::new(crate::support::Mono, 512);
     let mut colors = |enabled: bool| {
-        a.menu = Some(Menu { entries: vec![Entry::Item { label: "Row".into(), action: Action::NewTab, enabled }], at: (40.0, 40.0), selected: None, width: 0.0, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: a.clock() });
+        a.menu = Some(Menu { entries: vec![Entry::Item { label: "Row".into(), action: Action::NewTab, enabled }], at: (40.0, 40.0), selected: None, width: 0.0, scroll: 0.0, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: a.clock() });
         a.frame(&mut g, false);
         let dim = a.theme.text_dim;
         [dim.0, a.theme.disabled().0].map(|color| g.dl.instances.iter().filter(|i| i.kind == aster_gfx::render::kind::GLYPH && i.color == color && i.rect[0] >= 40.0 && i.rect[1] >= 40.0 && i.rect[1] < 76.0).count())
@@ -306,4 +306,58 @@ fn the_menu_key_goes_to_the_program_that_asked_for_it_and_shift_f10_always_does(
     a.terminal(pane).unwrap().lock().feed(b"\x1b[>8u");
     crate::support::press(&mut a, Key::Apps, Mods::NONE);
     assert!(written(&mut a) && a.menu.is_none());
+}
+
+fn low_menu() -> App {
+    let mut a = app(1);
+    a.set_viewport(720, 260, 1.0);
+    a.chrome = a.tab_chrome();
+    a.open_tab_menu(0, 20.0, 20.0);
+    a
+}
+
+#[test]
+fn a_menu_higher_than_the_window_keeps_readable_rows_and_scrolls_to_the_selected_one() {
+    let mut a = low_menu();
+    let readable = |a: &App| {
+        let geo = a.menu_geometry().unwrap();
+        assert!(geo.frame.y >= 0.0 && geo.frame.bottom() <= 260.0);
+        assert!(geo.rows.iter().all(|(_, r)| r.h >= 20.0 && r.y >= geo.frame.y && r.bottom() <= geo.frame.bottom()));
+        assert!(geo.rows.windows(2).all(|pair| pair[1].1.y >= pair[0].1.bottom()));
+        geo.rows.iter().map(|(i, _)| *i).collect::<Vec<_>>()
+    };
+    let menu = a.menu.as_ref().unwrap();
+    let rows: Vec<_> = (0..menu.entries.len()).filter(|i| menu.action(*i).is_some()).collect();
+    assert!(!readable(&a).contains(rows.last().unwrap()));
+    for expected in rows.iter().chain(&rows[..1]) {
+        key(&mut a, Key::Down);
+        assert_eq!(a.menu.as_ref().unwrap().selected, Some(*expected));
+        assert!(readable(&a).contains(expected), "{expected}");
+    }
+    key(&mut a, Key::End);
+    assert!(readable(&a).contains(rows.last().unwrap()));
+    key(&mut a, Key::Home);
+    assert!(readable(&a).contains(&rows[0]));
+}
+
+#[test]
+fn the_wheel_and_the_arrow_strips_scroll_a_high_menu_and_outside_it_the_wheel_closes_it() {
+    let mut a = low_menu();
+    let wheel = |a: &mut App, dy| a.on_event(Event::Wheel { dx: 0.0, dy });
+    let geo = a.menu_geometry().unwrap();
+    a.on_event(Event::MouseMove { x: geo.frame.x + 40.0, y: geo.frame.y + 100.0 });
+    wheel(&mut a, -1.0);
+    assert_eq!(a.menu_geometry().unwrap().first, 3.min(geo.last_first));
+    wheel(&mut a, -100.0);
+    let end = a.menu_geometry().unwrap();
+    assert_eq!(end.first, end.last_first);
+    assert_eq!(end.rows.last().unwrap().0, a.menu.as_ref().unwrap().entries.len() - 1);
+    wheel(&mut a, 100.0);
+    assert_eq!(a.menu_geometry().unwrap().first, 0);
+    let [_, down] = geo.more.unwrap();
+    a.on_event(Event::MouseDown { x: down.x + 5.0, y: down.y + 5.0, button: MouseButton::Left, clicks: 1 });
+    assert!(a.menu_open() && a.menu_geometry().unwrap().first > 0);
+    a.on_event(Event::MouseMove { x: 700.0, y: 5.0 });
+    wheel(&mut a, -1.0);
+    assert!(!a.menu_open());
 }

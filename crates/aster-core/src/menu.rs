@@ -18,6 +18,7 @@ pub struct Menu {
     pub at: (f32, f32),
     pub selected: Option<usize>,
     pub(crate) width: f32,
+    pub(crate) scroll: f32,
     pub(crate) profile: Option<String>,
     pub(crate) workspace: Option<crate::workspace_panel::Id>,
     pub(crate) snippet: Option<String>,
@@ -34,6 +35,9 @@ pub struct MenuGeometry {
     pub rows: Vec<(usize, Rect)>,
     pub separators: Vec<Rect>,
     pub(crate) opens_up: bool,
+    pub(crate) more: Option<[Rect; 2]>,
+    pub(crate) first: usize,
+    pub(crate) last_first: usize,
 }
 
 impl MenuGeometry {
@@ -55,7 +59,10 @@ pub(crate) fn item_progress(opened: Instant, now: Instant, item: usize) -> f32 {
 const WIDTH: f32 = 260.0;
 pub(crate) const MAX_WIDTH: f32 = 440.0;
 const ITEM_H: f32 = 30.0;
+const ITEM_MIN: f32 = 20.0;
+const MORE_H: f32 = 14.0;
 const SEPARATOR_H: f32 = 9.0;
+const WHEEL_ROWS: f32 = 3.0;
 pub(crate) const PAD: f32 = 5.0;
 
 impl Entry {
@@ -121,19 +128,32 @@ pub fn geometry(menu: &Menu, s: f32, bounds: (f32, f32)) -> MenuGeometry {
     let items = menu.entries.iter().filter(|e| matches!(e, Entry::Item { .. })).count();
     let separators = menu.entries.len() - items;
     let natural_height = 2.0 * PAD + items as f32 * ITEM_H + separators as f32 * SEPARATOR_H;
-    let row_scale = s.min(bounds.1 / natural_height);
+    let row_scale = s.min(bounds.1 / natural_height).max(s * ITEM_MIN / ITEM_H);
     let pad = (PAD * row_scale).floor();
     let item_h = (ITEM_H * row_scale).floor();
     let sep_h = (SEPARATOR_H * row_scale).floor();
-    let h = 2.0 * pad + menu.entries.iter().map(|e| if matches!(e, Entry::Separator) { sep_h } else { item_h }).sum::<f32>();
+    let height = |e: &Entry| if matches!(e, Entry::Separator) { sep_h } else { item_h };
+    let full = 2.0 * pad + menu.entries.iter().map(height).sum::<f32>();
+    let scrolls = full > bounds.1 && menu.entries.len() > 1;
+    let h = if scrolls { bounds.1.floor() } else { full };
+    let strip = if scrolls { (MORE_H * s).floor() } else { 0.0 };
+    let room = h - 2.0 * (pad + strip);
+    let mut last_first = 0;
+    if scrolls {
+        let mut used = 0.0;
+        last_first = menu.entries.iter().rposition(|e| { used += height(e); used > room }).map_or(0, |i| (i + 1).min(menu.entries.len() - 1));
+    }
+    let first = (menu.scroll.max(0.0).round() as usize).min(last_first);
     let x = menu.at.0.min(bounds.0 - w - 4.0 * s).max(0.0).round();
     let opens_up = menu.at.1 + h > bounds.1;
     let y = if opens_up { (menu.at.1 - h).max(0.0) } else { menu.at.1 }.round();
     let frame = Rect::new(x, y, w, h);
     let mut rows = Vec::new();
     let mut separators = Vec::new();
-    let mut top = y + pad;
-    for (i, e) in menu.entries.iter().enumerate() {
+    let mut top = y + pad + strip;
+    let limit = if scrolls { top + room } else { f32::INFINITY };
+    for (i, e) in menu.entries.iter().enumerate().skip(first) {
+        if i > first && top + height(e) > limit { break; }
         match e {
             Entry::Separator => {
                 separators.push(Rect::new(x + pad, top + (sep_h / 2.0).floor(), w - 2.0 * pad, (1.0 * s).round().max(1.0)));
@@ -145,7 +165,8 @@ pub fn geometry(menu: &Menu, s: f32, bounds: (f32, f32)) -> MenuGeometry {
             }
         }
     }
-    MenuGeometry { frame, rows, separators, opens_up }
+    let more = scrolls.then(|| [y + pad, y + h - pad - strip].map(|top| Rect::new(x + pad, top, w - 2.0 * pad, strip)));
+    MenuGeometry { frame, rows, separators, opens_up, more, first, last_first }
 }
 
 pub(crate) fn is_menu_key(key: Key, mods: Mods) -> bool {
@@ -165,7 +186,7 @@ impl App {
     fn open_menu(&mut self, entries: Vec<Entry>, x: f32, y: f32) {
         self.overlay = None;
         self.commit_rename();
-        self.menu = Some(Menu { entries, at: (x, y), selected: None, width: 0.0, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: self.clock() });
+        self.menu = Some(Menu { entries, at: (x, y), selected: None, width: 0.0, scroll: 0.0, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: self.clock() });
         self.set_cursor(CursorIcon::Default);
         self.hover_state.menu = Default::default();
         self.dirty = true;
@@ -339,6 +360,7 @@ impl App {
     pub(crate) fn open_page_menu(&mut self, current: usize, x: f32, y: f32) {
         self.open_menu(crate::settings::PAGES.iter().enumerate().map(|(k, name)| item(name, Action::SettingsTab(k), true)).collect(), x, y);
         if let Some(menu) = self.menu.as_mut() { menu.selected = Some(current); }
+        self.reveal_menu_row();
     }
 
     pub(crate) fn open_snippet_menu(&mut self, snippet: String, x: f32, y: f32) {
@@ -410,6 +432,31 @@ impl App {
         } else { self.run(action); }
     }
 
+    fn reveal_menu_row(&mut self) {
+        let Some(geo) = self.menu_geometry() else { return };
+        let (s, size) = (self.ui(), self.size);
+        let Some(menu) = self.menu.as_mut() else { return };
+        let Some(selected) = menu.selected else { return };
+        for first in geo.first.min(selected)..=selected {
+            menu.scroll = first as f32;
+            if geometry(menu, s, size).rows.iter().any(|(i, _)| *i == selected) { return; }
+        }
+    }
+
+    fn scroll_menu(&mut self, entries: f32) -> bool {
+        let Some(geo) = self.menu_geometry().filter(|geo| geo.more.is_some()) else { return false };
+        let Some(menu) = self.menu.as_mut() else { return false };
+        menu.scroll = (menu.scroll + entries).clamp(0.0, geo.last_first as f32);
+        self.dirty = true;
+        true
+    }
+
+    pub(crate) fn menu_wheel(&mut self, dy: f32) {
+        let (x, y) = self.mouse;
+        if !self.menu_geometry().is_some_and(|geo| geo.frame.contains(x, y)) || !self.scroll_menu(-dy * WHEEL_ROWS) { return self.close_menu(); }
+        self.menu_hover(x, y);
+    }
+
     pub(crate) fn menu_key(&mut self, key: Key) {
         let Some(menu) = self.menu.as_mut() else { return };
         self.dirty = true;
@@ -432,6 +479,7 @@ impl App {
             }
             _ => {}
         }
+        self.reveal_menu_row();
     }
 
     pub(crate) fn menu_hover(&mut self, x: f32, y: f32) {
@@ -449,7 +497,9 @@ impl App {
         if !geo.frame.contains(x, y) {
             return self.close_menu();
         }
-        if let Some((i, _)) = geo.rows.iter().find(|(_, r)| r.contains(x, y)) {
+        if let Some(at) = geo.more.and_then(|more| more.iter().position(|r| r.contains(x, y))) {
+            self.scroll_menu(if at == 0 { -WHEEL_ROWS } else { WHEEL_ROWS });
+        } else if let Some((i, _)) = geo.rows.iter().find(|(_, r)| r.contains(x, y)) {
             self.run_menu(*i);
         }
     }

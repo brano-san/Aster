@@ -188,6 +188,10 @@ impl App {
         for r in &geo.separators {
             g.dl.rect(*r, theme.overlay_border);
         }
+        for (k, r) in geo.more.iter().flatten().enumerate() {
+            let live = if k == 0 { geo.first > 0 } else { geo.first < geo.last_first };
+            g.dl.chevron((r.x + r.w / 2.0, r.y + r.h / 2.0), 8.0 * s, if k == 0 { -90.0 } else { 90.0 }, 1.5 * s, if live { theme.text } else { theme.text_dim.alpha(0x50) });
+        }
         if phase < 1.0 {
             g.dl.confine(separators, unfolded);
         }

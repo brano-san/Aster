@@ -2752,6 +2752,20 @@ fn a_narrow_settings_view_offers_every_page_by_mouse_and_keyboard() {
     }
 }
 
+#[test]
+fn a_low_settings_view_lists_pages_in_a_menu_instead_of_squeezing_them() {
+    let mut a = app();
+    a.run(Action::Settings);
+    for height in [800, 600, 450, 350, 250] {
+        a.set_viewport(1200, height, 1.0);
+        a.chrome = a.tab_chrome();
+        let geo = a.settings_geometry().unwrap();
+        assert!(geo.pages.is_empty() == geo.page_menu.is_some(), "{height}");
+        assert!(geo.pages.iter().all(|r| r.h >= 20.0), "{height}");
+        assert_eq!(geo.page_menu.is_some(), height < 450, "{height}");
+    }
+}
+
 fn edit_setting(a: &mut App, key_name: &str, text: &str) {
     a.settings = None;
     a.run(Action::Settings);
