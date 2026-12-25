@@ -297,6 +297,8 @@ impl ProfileEditor {
             (Field::Exit, profile_origin(p, config, |d| d.on_exit.map(|v| enum_text(Some(v))))),
             (Field::KeepTitle, profile_origin(p, config, |d| d.keep_tab_title.map(|v| v.to_string()))),
             (Field::ClearAfterConnect, profile_origin(p, config, |d| d.clear_after_connect.map(|v| v.to_string()))),
+            (Field::ClipboardWrite, profile_origin(p, config, |d| d.clipboard_write.map(|v| enum_text(Some(v))))),
+            (Field::LogMode, profile_origin(p, config, |d| d.logging.mode.map(|v| enum_text(Some(v))))),
             (Field::ShellIntegration, profile_origin(p, config, |d| d.shell_integration.map(|v| v.to_string()))),
             (Field::Admin, profile_origin(p, config, |d| d.admin.map(|v| v.to_string()))),
             (Field::Scheme, profile_origin(p, config, |d| d.scheme.clone())),

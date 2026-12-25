@@ -75,3 +75,15 @@ fn values_from_included_files_name_the_file() {
     assert_eq!(setting_source(&config, "terminal.font-size"), Source::ConfigFile);
     assert_eq!(Source::Included("work.toml".into()).label().as_deref(), Some("Set in work.toml"));
 }
+
+#[test]
+fn every_inheritable_choice_of_a_local_profile_names_its_source() {
+    let config = Config::parse("[[groups]]\nid = 'work'\nname = 'Work'\n[groups.defaults.local]\non-exit = 'keep'\nkeep-tab-title = true\nclear-after-connect = true\nclipboard-write = 'deny'\nshell-integration = false\nadmin = true\nscheme = 'aster-dark'\nlogging = { mode = 'plain-text' }\n").unwrap();
+    let profile = Profile { id: "custom:a".into(), name: "A".into(), command: "a.exe".into(), group: Some("Work".into()), ..Profile::default() };
+    let editor = crate::profiles_page::editor::ProfileEditor::profile(profile, None, &config, &[], &[]);
+    let fields: Vec<_> = editor.tabs.iter().flat_map(|tab| tab.fields.iter()).filter(|field| field.choices.iter().any(|(key, label)| key.is_empty() && label == "Inherit")).collect();
+    assert!(fields.len() >= 7, "{}", fields.len());
+    for field in fields {
+        assert!(field.inherited.as_deref().is_some_and(|text| text.contains("Work")), "{}: {:?}", field.label, field.inherited);
+    }
+}
