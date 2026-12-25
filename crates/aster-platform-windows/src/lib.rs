@@ -391,6 +391,8 @@ impl Platform for Windows {
     fn open_with(target: &str, done: aster_platform::open_queue::Completion) {
         open::enqueue(target, done);
     }
+
+    fn executable_type(path: &std::path::Path) -> bool { open::executable_type(path) }
 }
 
 pub fn attach_console() {

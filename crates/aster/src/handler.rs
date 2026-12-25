@@ -3139,7 +3139,7 @@ impl<P: Platform> Handler<P> {
                     state.app.files_reply(pane, aster_core::files::FileReply::Editing { id, local: local.clone() });
                     let mut effects = state.app.take_effects();
                     if let Some(remote) = remote {
-                        remote.hand_over::<P>(id, local, &mut effects, self.store_events.open_reply(wid));
+                        remote.hand_over::<P>(id, local, &self.config.terminal.file_editor, &mut effects, self.store_events.open_reply(wid));
                     }
                     if !effects.is_empty() { state.queued.push_back((effects, None)); }
                 } else {

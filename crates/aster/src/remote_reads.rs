@@ -67,23 +67,23 @@ impl Control {
         if let Some(id) = self.preview.take() { self.client.cancel_preview(id); }
     }
 
-    pub fn hand_over<P: aster_platform::Platform>(&self, id: u64, local: PathBuf, effects: &mut Vec<Effect>, report: aster_platform::open_queue::Completion) {
+    pub fn hand_over<P: aster_platform::Platform>(&self, id: u64, local: PathBuf, editor: &str, effects: &mut Vec<Effect>, report: aster_platform::open_queue::Completion) {
         let accepted = take_open(effects, &local, |accept| {
             if accept { self.client.claim_edit(id, &local) }
             else { self.client.reject_edit(id, &local); false }
         });
-        if let Some(target) = accepted {
+        if accepted {
             let input = self.input.clone();
             let started = std::time::SystemTime::now();
-            P::open_with(&target, Box::new(move |result| {
-                if result.is_err() {
+            crate::edit_open::open::<P>(local.clone(), editor.to_owned(), move |result, opened| {
+                if result.is_err() && !opened {
                     let _ = input.send(Input::Sftp(sftp::Request::Cancel { id }));
                     if let Err(error) = std::thread::Builder::new().name("aster-edit-cleanup".into()).spawn(move || discard_unopened(&local, started)) {
                         tracing::warn!("edit cleanup: {error}");
                     }
                 }
                 report(result);
-            }));
+            });
         }
     }
 }
@@ -92,12 +92,12 @@ impl Drop for Control {
     fn drop(&mut self) { self.cancel_preview(); }
 }
 
-fn take_open(effects: &mut Vec<Effect>, local: &Path, decide: impl FnOnce(bool) -> bool) -> Option<String> {
+fn take_open(effects: &mut Vec<Effect>, local: &Path, decide: impl FnOnce(bool) -> bool) -> bool {
     let path = local.to_string_lossy();
     let index = effects.iter().position(|effect| matches!(effect, Effect::Open(target) if *target == path));
     let accepted = decide(index.is_some() && local.to_str().is_some());
-    let Effect::Open(target) = effects.remove(index?) else { unreachable!() };
-    accepted.then_some(target)
+    if let Some(index) = index { effects.remove(index); }
+    accepted
 }
 
 fn discard_unopened(path: &Path, started: std::time::SystemTime) {

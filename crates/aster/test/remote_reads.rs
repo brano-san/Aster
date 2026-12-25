@@ -48,7 +48,7 @@ fn only_an_accepted_edit_can_open_the_matching_copy() {
         let mut claims = Vec::new();
         let launch = take_open(&mut effects, Path::new("copy"), |accept| { claims.push(accept); claim && accept });
         assert_eq!(claims, [active]);
-        assert_eq!(launch.is_some(), active && claim);
+        assert_eq!(launch, active && claim);
         assert!(matches!(effects.as_slice(), [Effect::Open(path)] if path == "other"));
     }
 }

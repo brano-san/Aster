@@ -15,6 +15,7 @@ mod project_commands;
 mod config_file;
 mod config_watch;
 mod desktop;
+mod edit_open;
 mod extension_actions;
 mod extension_package;
 mod extension_process;

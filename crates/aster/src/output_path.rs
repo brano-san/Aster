@@ -19,17 +19,7 @@ pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str, open: 
     let metadata = real_path.metadata()?;
     let path = display_path(&real_path).ok_or(invalid)?;
     if metadata.is_file() {
-        if let Some((program, args)) = aster_core::file_location::editor_command(template, path, location) {
-            return aster_platform::spawn_lock::spawn(P::child_command(program).args(args)).map(Some);
-        }
-        let editor = std::env::var_os("ASTER_FILE_EDITOR").filter(|editor| !editor.is_empty());
-        if let Some(editor) = editor {
-            let mut command = P::child_command(editor);
-            if let Some(location) = location {
-                command.arg("--goto").arg(format!("{path}:{}:{}", location.line, location.column.unwrap_or(1)));
-            } else {
-                command.arg(path);
-            }
+        if let Some(mut command) = configured_editor::<P>(path, location, template) {
             return aster_platform::spawn_lock::spawn(&mut command).map(Some);
         }
         if let Some(child) = open_text_editor::<P>(path) { return Ok(Some(child)); }
@@ -40,6 +30,22 @@ pub fn open<P: Platform>(target: &str, cwd: Option<&str>, template: &str, open: 
         return Err(invalid.into());
     }
     Ok(None)
+}
+
+pub fn configured_editor<P: Platform>(path: &str, location: Option<aster_core::file_location::Location>, template: &str) -> Option<std::process::Command> {
+    if let Some((program, args)) = aster_core::file_location::editor_command(template, path, location) {
+        let mut command = P::child_command(program);
+        command.args(args);
+        return Some(command);
+    }
+    let editor = std::env::var_os("ASTER_FILE_EDITOR").filter(|editor| !editor.is_empty())?;
+    let mut command = P::child_command(editor);
+    if let Some(location) = location {
+        command.arg("--goto").arg(format!("{path}:{}:{}", location.line, location.column.unwrap_or(1)));
+    } else {
+        command.arg(path);
+    }
+    Some(command)
 }
 
 fn wsl_mount_path(path: &str) -> Option<PathBuf> {
@@ -112,13 +118,13 @@ fn local_uri(uri: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn open_text_editor<P: Platform>(path: &str) -> Option<std::process::Child> {
+pub fn open_text_editor<P: Platform>(path: &str) -> Option<std::process::Child> {
     ["gnome-text-editor", "kate", "mousepad", "gedit", "xed", "kwrite", "pluma"]
         .iter().find_map(|editor| aster_platform::spawn_lock::spawn(P::child_command(Path::new("/usr/bin").join(editor)).arg(path)).ok())
 }
 
 #[cfg(windows)]
-fn open_text_editor<P: Platform>(path: &str) -> Option<std::process::Child> {
+pub fn open_text_editor<P: Platform>(path: &str) -> Option<std::process::Child> {
     std::env::var_os("SystemRoot").and_then(|root| {
         aster_platform::spawn_lock::spawn(P::child_command(PathBuf::from(root).join("System32").join("notepad.exe")).arg(path)).ok()
     })

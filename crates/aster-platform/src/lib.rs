@@ -391,6 +391,7 @@ pub trait Platform: 'static {
     fn home_dir() -> Option<PathBuf>;
     fn open(target: &str);
     fn open_with(target: &str, done: open_queue::Completion);
+    fn executable_type(path: &std::path::Path) -> bool;
 
     fn reveal_file(path: &std::path::Path) {
         if let Some(parent) = path.parent() {

@@ -323,6 +323,11 @@ impl Platform for Linux {
             crate::child_env::command("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(Some)
         }, done);
     }
+
+    fn executable_type(path: &std::path::Path) -> bool {
+        path.file_name().and_then(std::ffi::OsStr::to_str).and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(_, extension)| ["desktop", "appimage", "jar", "jnlp", "exe", "msi"].iter().any(|known| extension.eq_ignore_ascii_case(known)))
+    }
 }
 
 pub struct LinuxRenderer {
