@@ -408,7 +408,13 @@ fn failed_open_replies_once_to_original_window() {
         events.open_reply(18)(Err(kind.into()));
         assert!(matches!(rx.try_recv(), Ok(StoreEvent::OutputPathError(18))));
         assert!(rx.try_recv().is_err());
+        events.edit_reply(18)(Err(crate::edit_open::Failure::Launch(kind.into())));
+        assert!(matches!(rx.try_recv(), Ok(StoreEvent::OutputPathError(18))));
+        assert!(rx.try_recv().is_err());
     }
+    events.edit_reply(18)(Err(crate::edit_open::Failure::Refused));
+    assert!(matches!(rx.try_recv(), Ok(StoreEvent::EditRefused(18))));
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

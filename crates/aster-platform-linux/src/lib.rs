@@ -326,7 +326,7 @@ impl Platform for Linux {
 
     fn executable_type(path: &std::path::Path) -> bool {
         path.file_name().and_then(std::ffi::OsStr::to_str).and_then(|name| name.rsplit_once('.'))
-            .is_some_and(|(_, extension)| ["desktop", "appimage", "jar", "jnlp", "exe", "msi"].iter().any(|known| extension.eq_ignore_ascii_case(known)))
+            .is_some_and(|(_, extension)| ["desktop", "appimage", "jar", "jnlp", "exe", "msi", "com", "bat", "cmd", "lnk"].iter().any(|known| extension.eq_ignore_ascii_case(known)))
     }
 }
 

@@ -1048,6 +1048,10 @@ impl App {
         }
     }
 
+    pub fn edit_refused(&mut self) {
+        self.toast(crate::i18n::t("This file type can run programs, so it was not opened. Download the file or set a file editor in the settings.").to_owned(), std::time::Duration::from_secs(6));
+    }
+
     pub fn files_reply(&mut self, pane: PaneId, reply: FileReply) {
         self.dirty = true;
         let visible = self.files.as_ref().is_some_and(|p| p.pane == pane);

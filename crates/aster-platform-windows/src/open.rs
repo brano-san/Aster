@@ -1,7 +1,7 @@
 use std::io;
 use aster_platform::open_queue::{Completion, Queue};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::UI::Shell::{AssocIsDangerous, ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+use windows::Win32::UI::Shell::{AssocIsDangerous, AssocQueryStringW, ShellExecuteExW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_PROGID, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 fn initialize() -> io::Result<windows_core::StaApartment> {
@@ -26,12 +26,26 @@ pub(super) fn enqueue(target: &str, done: Completion) {
     WORKER.submit(target, done);
 }
 
+const SCRIPTS: &str = ".py;.pyw;.pyc;.pyo;.pyz;.pyzw;.sh;.bash;.zsh;.fish;.ksh;.csh;.rb;.rbw;.pl;.php;.phar;.tcl;.tk;.lua;.ahk;.ah2;.au3;.r;.rscript;.jl;.groovy;.gvy;.csx;.fsx;.fsscript;.ps1xml;.psm1";
+const PROGRAMS: &str = ".jar;.jnlp;.application;.diagcab;.xll;.appx;.appxbundle;.msix;.msixbundle;.appinstaller";
+
+fn extension(path: &std::path::Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    name.rfind('.').map(|at| name[at..].to_owned())
+}
+
 pub(super) fn executable_type(path: &std::path::Path) -> bool {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let Some(extension) = name.rfind('.').map(|at| &name[at..]) else { return false };
-    let listed = |list: &str| list.split(';').any(|item| item.trim().eq_ignore_ascii_case(extension));
-    listed(".py;.pyw;.pyz;.pyzw;.jar;.jnlp") || std::env::var("PATHEXT").is_ok_and(|list| listed(&list))
-        || unsafe { AssocIsDangerous(&HSTRING::from(extension)) }.as_bool()
+    let Some(extension) = extension(path) else { return false };
+    let listed = |list: &str| list.split(';').any(|item| item.trim().eq_ignore_ascii_case(&extension));
+    listed(SCRIPTS) || listed(PROGRAMS) || std::env::var("PATHEXT").is_ok_and(|list| listed(&list))
+        || unsafe { AssocIsDangerous(&HSTRING::from(extension.as_str())) }.as_bool()
+}
+
+pub(super) fn has_association(path: &std::path::Path) -> bool {
+    let mut length = 0;
+    extension(path).is_some_and(|extension| unsafe {
+        AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_PROGID, &HSTRING::from(extension), PCWSTR::null(), None, &mut length)
+    }.is_ok())
 }
 
 #[cfg(test)]

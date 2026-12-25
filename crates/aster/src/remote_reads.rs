@@ -4,6 +4,7 @@ use aster_ssh::{console::Input, sftp};
 use crossbeam_channel::{Receiver, Sender};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::UnboundedSender;
+use crate::edit_open::Failure;
 use crate::remote::{MAX_DELIVERIES, Update};
 
 pub struct Control {
@@ -67,7 +68,7 @@ impl Control {
         if let Some(id) = self.preview.take() { self.client.cancel_preview(id); }
     }
 
-    pub fn hand_over<P: aster_platform::Platform>(&self, id: u64, local: PathBuf, editor: &str, effects: &mut Vec<Effect>, report: aster_platform::open_queue::Completion) {
+    pub fn hand_over<P: aster_platform::Platform>(&self, id: u64, local: PathBuf, editor: &str, effects: &mut Vec<Effect>, report: impl FnOnce(Result<(), Failure>) + Send + 'static) {
         let accepted = take_open(effects, &local, |accept| {
             if accept { self.client.claim_edit(id, &local) }
             else { self.client.reject_edit(id, &local); false }
@@ -75,8 +76,8 @@ impl Control {
         if accepted {
             let input = self.input.clone();
             let started = std::time::SystemTime::now();
-            crate::edit_open::open::<P>(local.clone(), editor.to_owned(), move |result, opened| {
-                if result.is_err() && !opened {
+            crate::edit_open::open::<P>(local.clone(), editor.to_owned(), move |result| {
+                if matches!(result, Err(Failure::Refused | Failure::Launch(_))) {
                     let _ = input.send(Input::Sftp(sftp::Request::Cancel { id }));
                     if let Err(error) = std::thread::Builder::new().name("aster-edit-cleanup".into()).spawn(move || discard_unopened(&local, started)) {
                         tracing::warn!("edit cleanup: {error}");

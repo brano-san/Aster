@@ -82,6 +82,7 @@ enum StoreEvent {
     ConfigChanged,
     SessionSearch(WindowId, aster_core::search_sessions::Reply),
     OutputPathError(WindowId),
+    EditRefused(WindowId),
     Exported(WindowId, String, Result<PathBuf, String>),
     FileViewer(WindowId, aster_core::file_viewer::Source, Result<std::sync::Arc<aster_core::file_viewer::Document>, String>, Option<usize>, Option<PaneId>, Option<PaneId>),
     SyncToken(WindowId, String, Result<(), String>),
@@ -149,7 +150,7 @@ impl StoreEvent {
                 (id, pane)
             }
             Self::SerialPorts(..) | Self::ArchiveLine(..) | Self::PaneSearch(..) | Self::Known { .. } | Self::TypeSecret { .. } | Self::Fill { .. } => return,
-            Self::TerminalClipboard(..) | Self::VaultAccess(..) | Self::ProjectCommands(..) | Self::SessionSearch(..) | Self::OutputPathError(_) | Self::Exported(..)
+            Self::TerminalClipboard(..) | Self::VaultAccess(..) | Self::ProjectCommands(..) | Self::SessionSearch(..) | Self::OutputPathError(_) | Self::EditRefused(_) | Self::Exported(..)
             | Self::SyncToken(..) | Self::FileSearch(..) | Self::ClipboardFailed(_) | Self::HotkeyRefused(..) | Self::CrashClipboard(..) | Self::ManagedSessions(..) | Self::DebugViewer(..)
             | Self::TerminalImport(..) | Self::SchemeFiles(..) | Self::BackgroundImage { .. } | Self::FontFaces(..) | Self::SecretFailed(..) | Self::VaultReply(..)
             | Self::ConfigOpened(..) | Self::InstallationError(..) | Self::RawConfigSaved(..) | Self::DefaultConfig(..) | Self::SshPassword(..) | Self::SshKeys(..)
@@ -186,6 +187,16 @@ impl<W: Waker> StoreEvents<W> {
                 events.post(StoreEvent::OutputPathError(window));
             }
         })
+    }
+
+    fn edit_reply(&self, window: WindowId) -> impl FnOnce(Result<(), crate::edit_open::Failure>) + Send + 'static {
+        use crate::edit_open::Failure;
+        let events = self.clone();
+        move |result| match result {
+            Ok(()) => {}
+            Err(Failure::Refused) => events.post(StoreEvent::EditRefused(window)),
+            Err(Failure::Launch(error) | Failure::Editor(error)) => events.open_reply(window)(Err(error)),
+        }
     }
 
     fn save_reply(&self, window: WindowId) -> impl FnOnce(Result<Option<String>, VaultIssue>) + Send + 'static {
@@ -2570,6 +2581,9 @@ impl<P: Platform> Handler<P> {
                         state.app.output_path_failed();
                     }
                 }
+                StoreEvent::EditRefused(id) => {
+                    if let Some(state) = self.windows.get_mut(&id) { state.app.edit_refused(); }
+                }
                 StoreEvent::Exported(id, name, result) => match result {
                     Ok(path) => self.store_events.open::<P>(id, &path.to_string_lossy()),
                     Err(error) => {
@@ -3144,7 +3158,7 @@ impl<P: Platform> Handler<P> {
                     state.app.files_reply(pane, aster_core::files::FileReply::Editing { id, local: local.clone() });
                     let mut effects = state.app.take_effects();
                     if let Some(remote) = remote {
-                        remote.hand_over::<P>(id, local, &self.config.terminal.file_editor, &mut effects, self.store_events.open_reply(wid));
+                        remote.hand_over::<P>(id, local, &self.config.terminal.file_editor, &mut effects, self.store_events.edit_reply(wid));
                     }
                     if !effects.is_empty() { state.queued.push_back((effects, None)); }
                 } else {

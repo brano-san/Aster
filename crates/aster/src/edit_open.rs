@@ -1,21 +1,25 @@
 use aster_platform::Platform;
+use aster_platform::open_queue::{launch, Completion};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const HEAD: u64 = 8192;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Program { Configured, Text, Associated }
+#[derive(Debug)]
+pub enum Failure { Refused, Launch(io::Error), Editor(io::Error) }
 
-fn programs(configured: bool, text: bool, executable: bool) -> &'static [Program] {
-    match (configured, text, executable) {
-        (true, ..) => &[Program::Configured],
-        (_, true, true) => &[Program::Text],
-        (_, true, false) => &[Program::Text, Program::Associated],
-        (_, false, true) => &[],
-        (_, false, false) => &[Program::Associated],
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Program { Text, Associated }
+
+fn programs(text: bool, executable: bool, associated: bool) -> &'static [Program] {
+    match (text, executable, associated) {
+        (true, false, true) => &[Program::Associated, Program::Text],
+        (true, ..) => &[Program::Text],
+        (false, true, _) => &[],
+        (false, false, _) => &[Program::Associated],
     }
 }
 
@@ -29,33 +33,73 @@ fn starts_as_text(path: &Path) -> io::Result<bool> {
     Ok(is_text(&head))
 }
 
-pub fn open<P: Platform>(copy: PathBuf, template: String, done: impl FnOnce(io::Result<()>, bool) + Send + 'static) {
-    let waiting = Arc::new(Mutex::new(Some(done)));
+type Done = Box<dyn FnOnce(Result<(), Failure>) + Send>;
+type Editor = fn(&str) -> Option<Child>;
+
+#[derive(Clone)]
+struct Answer(Arc<Mutex<Option<Done>>>);
+
+impl Answer {
+    fn send(&self, result: Result<(), Failure>) {
+        let done = self.0.lock().unwrap().take();
+        if let Some(done) = done { done(result); }
+    }
+}
+
+fn run(answer: Answer, start: impl FnOnce(&Answer) -> io::Result<Option<Child>> + Send + 'static) {
     let editor = Arc::new(AtomicBool::new(false));
-    let (handed, running) = (waiting.clone(), editor.clone());
-    aster_platform::open_queue::launch(move || {
+    let (starting, running) = (answer.clone(), editor.clone());
+    launch(move || {
+        let child = start(&starting)?;
+        running.store(child.is_some(), Ordering::Release);
+        Ok(child)
+    }, Box::new(move |result| match (result, editor.load(Ordering::Acquire)) {
+        (Ok(()), false) => {}
+        (result, true) => answer.send(result.map_err(Failure::Editor)),
+        (result, false) => answer.send(result.map_err(Failure::Launch)),
+    }));
+}
+
+fn edit(path: &str, editor: Editor, missing: Failure, answer: &Answer) -> Option<Child> {
+    let child = editor(path);
+    if child.is_none() { answer.send(Err(missing)); }
+    child
+}
+
+fn associate(path: &str, fallback: Option<Editor>, answer: &Answer, open: impl FnOnce(&str, Completion)) {
+    let (copy, answer) = (path.to_owned(), answer.clone());
+    open(path, Box::new(move |result| match (result, fallback) {
+        (Err(error), Some(editor)) => {
+            tracing::warn!("cannot open the edited file with its program: {error}");
+            run(answer, move |answer| Ok(edit(&copy, editor, Failure::Launch(error), answer)));
+        }
+        (result, _) => answer.send(result.map_err(Failure::Launch)),
+    }));
+}
+
+pub fn open<P: Platform>(copy: PathBuf, template: String, done: impl FnOnce(Result<(), Failure>) + Send + 'static) {
+    run(Answer(Arc::new(Mutex::new(Some(Box::new(done))))), move |answer| {
         let path = copy.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut configured = crate::output_path::configured_editor::<P>(path, None, &template);
-        for program in programs(configured.is_some(), starts_as_text(&copy)?, P::executable_type(&copy)) {
-            let child = match program {
-                Program::Configured => configured.take().map(|mut command| aster_platform::spawn_lock::spawn(&mut command)).transpose()?,
-                Program::Text => crate::output_path::open_text_editor::<P>(path),
-                Program::Associated => {
-                    let done = handed.lock().unwrap().take();
-                    if let Some(done) = done { P::open_with(path, Box::new(move |result| done(result, false))); }
-                    return Ok(None);
-                }
-            };
-            if child.is_some() {
-                running.store(true, Ordering::Release);
-                return Ok(child);
+        if let Some(mut command) = crate::output_path::configured_editor::<P>(path, None, &template) {
+            return aster_platform::spawn_lock::spawn(&mut command).map(Some);
+        }
+        let executable = P::executable_type(&copy);
+        let editor: Editor = crate::output_path::open_text_editor::<P>;
+        match programs(starts_as_text(&copy)?, executable, P::has_association(&copy)) {
+            [Program::Associated, rest @ ..] => {
+                associate(path, (!rest.is_empty()).then_some(editor), answer, P::open_with);
+                Ok(None)
+            }
+            [Program::Text, ..] => {
+                let missing = if executable { Failure::Refused } else { Failure::Launch(io::ErrorKind::NotFound.into()) };
+                Ok(edit(path, editor, missing, answer))
+            }
+            [] => {
+                answer.send(Err(Failure::Refused));
+                Ok(None)
             }
         }
-        Err(io::Error::new(io::ErrorKind::PermissionDenied, "the file type can run programs and there is no text editor for it"))
-    }, Box::new(move |result| {
-        let done = waiting.lock().unwrap().take();
-        if let Some(done) = done { done(result, editor.load(Ordering::Acquire)); }
-    }));
+    });
 }
 
 #[cfg(test)]

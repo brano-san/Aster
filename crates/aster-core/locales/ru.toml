@@ -1792,6 +1792,7 @@
 "Type a label to copy · Esc to cancel" = "Введите метку для копирования · Esc отменяет"
 "This path belongs to another environment" = "Этот путь относится к другой среде"
 "Could not open the selected local path" = "Не удалось открыть выбранный локальный путь"
+"This file type can run programs, so it was not opened. Download the file or set a file editor in the settings." = "Файл не открыт: этот тип может запускать программы. Скачайте файл или задайте редактор файлов в настройках."
 "Transfers" = "Передачи"
 "Permissions" = "Права"
 "Modified" = "Изменён"

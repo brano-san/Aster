@@ -393,6 +393,8 @@ impl Platform for Windows {
     }
 
     fn executable_type(path: &std::path::Path) -> bool { open::executable_type(path) }
+
+    fn has_association(path: &std::path::Path) -> bool { open::has_association(path) }
 }
 
 pub fn attach_console() {
