@@ -221,6 +221,11 @@ fn window_snapshots_survive_nested_removal_and_frame_lists_reuse_storage() {
     assert_eq!(buffers, (frames.dirty.as_ptr(), frames.paced.as_ptr(), frames.handles.as_ptr()));
 }
 
+fn window_loop() -> std::sync::MutexGuard<'static, ()> {
+    static LOOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn continuous_wakes_allow_frames_and_deadlines_before_the_queue_empties() {
     struct Burst {
@@ -252,6 +257,7 @@ fn continuous_wakes_allow_frames_and_deadlines_before_the_queue_empties() {
         }
         fn destroyed(&mut self, _: &Win32Window) {}
     }
+    let _alone = window_loop();
     for _ in 0..2 {
         let frames = Rc::new(Cell::new(0));
         let checks = Rc::new(Cell::new(0));
@@ -444,6 +450,7 @@ impl WindowHandler<Win32> for Probe {
 }
 
 fn probe_windows(windows: WindowId, start: aster_core::config::StartState, check: ProbeCheck) {
+    let _alone = window_loop();
     PROBE.set(Some((check, Err(Box::new("probe did not run")))));
     let options = WindowOptions { title: String::new(), frame: WindowFrame::Custom, placement: None, dark: false, visible: false };
     Win32::new().unwrap().run(options, Probe { windows, start, frames: Rc::default(), session_save: None }).unwrap();
@@ -519,6 +526,7 @@ fn hotkey_without_windows_opens_exactly_one_window() {
         fn woken(&mut self, _: &Win32Window) {}
         fn destroyed(&mut self, _: &Win32Window) {}
     }
+    let _alone = window_loop();
     let system = Win32::new().unwrap();
     let options = WindowOptions { title: String::new(), frame: WindowFrame::Custom, placement: None, dark: false, visible: false };
     unsafe {
