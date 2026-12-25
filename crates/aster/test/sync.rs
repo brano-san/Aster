@@ -205,6 +205,55 @@ fn automatic_folder_conflict_preserves_local_and_applies_remote() {
     assert!(next.saved.is_none());
 }
 
+fn automatic_folder(dir: &TempDir) -> aster_core::config::Config {
+    let mut config = aster_core::config::Config { sync: Preferences {
+        backend: Backend::Folder, folder: dir.0.to_string_lossy().into_owned(), name: "Shared".into(),
+        parts: vec![aster_core::sync::Part::Appearance], automatic: true, ..Default::default()
+    }, ..Default::default() };
+    config.appearance.opacity = 0.5;
+    fs::write(dir.0.join("config.toml"), config.to_text()).unwrap();
+    config
+}
+
+#[test]
+fn a_snapshot_written_by_another_machine_during_an_upload_is_not_replaced() {
+    let dir = TempDir::new();
+    let config = automatic_folder(&dir);
+    automatic_pass(&dir.0, &config.sync).unwrap();
+    set_local_opacity(&dir.0, 0.6);
+    let laptop = sync::extract_at("[appearance]\nopacity = 0.8\n", &config.sync.parts, "Laptop", 10).unwrap();
+    let (sending, shared, text) = (dir.0.join("sync-pending.json"), dir.0.join("aster-sync/Shared.toml"), laptop.clone());
+    let written = std::cell::Cell::new(false);
+    let other_machine_writes = move || {
+        if sending.exists() && !written.replace(true) { fs::write(&shared, &text).unwrap(); }
+        false
+    };
+    let result = crate::command_output::within(Duration::from_secs(30), other_machine_writes, || automatic_pass(&dir.0, &config.sync));
+    assert!(matches!(result, Err(Issue::StoreChanged)));
+    assert_eq!(Store::folder(&dir.0).unwrap().read("Shared").unwrap(), Some(laptop));
+    let next = automatic_pass(&dir.0, &config.sync).unwrap();
+    assert!(next.applied && next.conflict.is_some());
+}
+
+#[test]
+fn a_download_cancelled_before_it_is_saved_leaves_the_settings_alone() {
+    let dir = TempDir::new();
+    let config = automatic_folder(&dir);
+    let laptop = sync::extract_at("[appearance]\nopacity = 0.8\n", &config.sync.parts, "Laptop", 10).unwrap();
+    Store::folder(&dir.0).unwrap().write("Shared", &laptop, true, "Laptop").unwrap();
+    let access = Mutex::new(crate::config_file::ConfigAccess::default());
+    let download = || perform(&dir.0.join("config.toml"), &access, "Desk", &config.sync, Operation::Download("Shared".into()));
+    let checks = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = |allowed: usize| { let checks = checks.clone(); move || { checks.set(checks.get() + 1); checks.get() > allowed } };
+    crate::command_output::within(Duration::from_secs(30), counted(usize::MAX), || crate::config_file::with_access(&access, |guard| guard.load_sync(&dir.0.join("config.toml")))).unwrap();
+    let loading = checks.replace(0);
+    let result = crate::command_output::within(Duration::from_secs(30), counted(loading), download);
+    assert_eq!(result.err(), Some(Issue::Changed));
+    assert_eq!(local_opacity(&dir.0), 0.5);
+    download().unwrap();
+    assert_eq!(local_opacity(&dir.0), 0.8);
+}
+
 #[test]
 fn an_upload_leaves_the_settings_file_alone_and_its_time_outlives_a_restart() {
     use aster_core::config::Config;
@@ -808,6 +857,41 @@ fn git_sync_waits_until_another_process_finishes_its_operation() {
     assert!(matches!(waiting, Err(Issue::Changed)));
     drop(held);
     assert!(matches!(automatic_pass(&dir.0, &config.sync), Err(Issue::StorePath)));
+}
+
+const SURROUNDING: &str = "ASTER_SYNC_TEST_SURROUNDING";
+
+#[test]
+fn git_sync_started_from_another_repository_leaves_that_repository_alone() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let project = dir.0.join("project");
+    fs::create_dir(&project).unwrap();
+    git_ok(&project, "init", ["init", "--initial-branch=main"]).unwrap();
+    for (key, value) in [("user.name", "Project Owner"), ("user.email", "owner@example.invalid")] { git_ok(&project, "config", ["config", key, value]).unwrap(); }
+    fs::write(project.join("file.txt"), "project").unwrap();
+    git_ok(&project, "add", ["add", "file.txt"]).unwrap();
+    git_ok(&project, "commit", ["commit", "-m", "first"]).unwrap();
+    let state = || ["HEAD", "index", "config", "refs/heads/main"].map(|file| fs::read(project.join(".git").join(file)).unwrap());
+    let before = state();
+    set_identity(&Store::git(&home, remote.to_str().unwrap()).unwrap(), "Aster Test");
+    let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "sync::tests::git_sync_inside_another_repository", "--nocapture"])
+        .env(SURROUNDING, &dir.0).output().unwrap();
+    assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(state() == before);
+    assert_eq!(other_machine(&dir, remote.to_str().unwrap()).list().unwrap().len(), 4);
+}
+
+#[test]
+fn git_sync_inside_another_repository() {
+    let Some(dir) = std::env::var_os(SURROUNDING).map(PathBuf::from) else { return };
+    let metadata = dir.join("project/.git");
+    for (key, value) in [("GIT_DIR", metadata.clone()), ("GIT_WORK_TREE", dir.join("project")), ("GIT_INDEX_FILE", metadata.join("index")), ("GIT_COMMON_DIR", metadata)] {
+        std::env::set_var(key, value);
+        let text = sync::extract_at("", &[], key, 1).unwrap();
+        let store = Store::git(&dir.join("home"), dir.join("remote").to_str().unwrap()).unwrap();
+        store.write(key, &text, true, "home").unwrap();
+        std::env::remove_var(key);
+    }
 }
 
 const LOCK_OWNER: &str = "ASTER_SYNC_TEST_LOCK";
