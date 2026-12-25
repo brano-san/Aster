@@ -820,3 +820,28 @@ fn reopening_a_closed_administrator_tab_keeps_its_rights() {
     let root = a.build(&state.root);
     assert!(a.panes[&root.panes()[0]].pending.as_ref().unwrap().elevated);
 }
+
+#[test]
+fn saved_layouts_keep_pane_names_and_the_focused_pane() {
+    use crate::keymap::Action;
+    let (mut a, _) = app();
+    a.open_default_tab();
+    a.run(Action::SplitRight);
+    a.run(Action::SplitBottom);
+    let ids = a.tabs[0].root.panes();
+    a.panes.get_mut(&ids[0]).unwrap().name = Some("server".into());
+    a.tabs[0].focus = ids[1];
+    a.run(Action::SaveLayout);
+    let saved = Config::parse(&a.config.to_text()).unwrap().profiles.pop().unwrap();
+    let (config, mut snapshot) = a.build_window_snapshot("Desk", None);
+    let captured = Profile { layout: Some(snapshot.tabs.remove(0).layout), ..Default::default() };
+    for (profile, config) in [(saved, a.config.clone()), (captured, config)] {
+        let (mut b, _) = app();
+        b.set_config(config);
+        b.open_tab(profile);
+        let ids = b.tabs[0].root.panes();
+        let names: Vec<_> = ids.iter().map(|id| b.panes[id].name.as_deref()).collect();
+        assert_eq!(names, [Some("server"), None, None]);
+        assert_eq!(b.focused_pane(), Some(ids[1]));
+    }
+}

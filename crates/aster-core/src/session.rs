@@ -246,7 +246,7 @@ impl App {
         }
     }
 
-    pub(crate) fn capture_layout(&self, node: &Node, layout_id: &str, config: &mut crate::config::Config) -> Option<ProfileLayout> {
+    pub(crate) fn capture_layout(&self, node: &Node, focus: PaneId, layout_id: &str, config: &mut crate::config::Config) -> Option<ProfileLayout> {
         Some(match node {
             Node::Leaf(id) => {
                 let pane = self.panes.get(id).filter(|p| !p.profile.private)?;
@@ -260,12 +260,12 @@ impl App {
                     config.profiles.push(Profile { id: id.clone(), hidden: true, builtin: false, elevated: false, hold: false, ..source.clone() });
                     id
                 };
-                ProfileLayout::Pane { options: Box::new(crate::layout_start::Options { lookup: self.folder_lookup(*id), ..Default::default() }), profile, cwd: self.pane_cwd(*id).or_else(|| pane.profile.cwd.clone()) }
+                ProfileLayout::Pane { options: Box::new(crate::layout_start::Options { lookup: self.folder_lookup(*id), title: pane.name.clone(), focus: *id == focus, ..Default::default() }), profile, cwd: self.pane_cwd(*id).or_else(|| pane.profile.cwd.clone()) }
             }
             Node::Split { axis, ratio, expanded, a, b } => ProfileLayout::Split { options: Default::default(),
                 expanded: expanded.and_then(|id| node.panes().iter().position(|&p| p == id)),
                 vertical: *axis == Axis::Vertical, ratio: *ratio,
-                a: Box::new(self.capture_layout(a, layout_id, config)?), b: Box::new(self.capture_layout(b, layout_id, config)?),
+                a: Box::new(self.capture_layout(a, focus, layout_id, config)?), b: Box::new(self.capture_layout(b, focus, layout_id, config)?),
             },
         })
     }
@@ -284,7 +284,7 @@ impl App {
         let profile = if layout {
             if !self.can_save_layout() { return; }
             let Some(root) = self.public_layout(&tab.root) else { return };
-            let Some(tree) = self.capture_layout(&root, &id, &mut config) else { return };
+            let Some(tree) = self.capture_layout(&root, tab.focus, &id, &mut config) else { return };
             Profile { layout: Some(tree), ..Profile::default() }
         } else {
             Profile { cwd: self.pane_cwd(tab.focus).or_else(|| pane.profile.cwd.clone()), ..pane.profile.clone() }

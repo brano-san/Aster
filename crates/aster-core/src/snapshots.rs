@@ -111,7 +111,7 @@ impl App {
     fn snapshot_tabs<'a>(&self, tabs: impl Iterator<Item = &'a crate::app::Tab>, base: &str, config: &mut Config) -> Vec<SnapshotTab> {
         tabs.enumerate().filter_map(|(i, tab)| {
             let root = self.public_layout(&tab.root)?;
-            let layout = self.capture_layout(&root, &format!("{base}/tab-{i}"), config)?;
+            let layout = self.capture_layout(&root, tab.focus, &format!("{base}/tab-{i}"), config)?;
             Some(SnapshotTab { title: tab.title.clone(), layout })
         }).collect()
     }
