@@ -16,6 +16,9 @@ mod console_api;
 pub use conpty::console_backend;
 mod d3d;
 #[cfg(test)]
+#[path = "../../aster-platform/test/prerequisite.rs"]
+mod prerequisite;
+#[cfg(test)]
 mod shader;
 pub mod defterm;
 mod defterm_registration;

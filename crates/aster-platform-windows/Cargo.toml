@@ -15,6 +15,7 @@ aster-core.workspace = true
 aster-gfx.workspace = true
 aster-platform.workspace = true
 aster-proto.workspace = true
+aster-vt.workspace = true
 getrandom.workspace = true
 tracing.workspace = true
 windows-core.workspace = true

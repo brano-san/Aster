@@ -8,14 +8,72 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::slice::from_raw_parts;
 use windows::core::{w, Interface, PCWSTR};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_core::{implement, ComObject, IUnknown, Ref, BOOL};
 
-fn glyph_extent(r: windows::Win32::Foundation::RECT) -> Option<(u32, u32)> {
+fn glyph_extent(r: RECT) -> Option<(u32, u32)> {
     let width = r.right.checked_sub(r.left)?.max(0) as u32;
     let height = r.bottom.checked_sub(r.top)?.max(0) as u32;
     (width <= 4096 && height <= 4096 && r.top != i32::MIN).then_some((width, height))
+}
+
+struct GlyphMask {
+    analysis: IDWriteGlyphRunAnalysis,
+    bounds: RECT,
+}
+
+impl GlyphMask {
+    unsafe fn new(factory: &IDWriteFactory2, run: &DWRITE_GLYPH_RUN, x: f32, y: f32) -> Option<Self> {
+        let analysis = factory
+            .CreateGlyphRunAnalysis(
+                run,
+                None,
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                DWRITE_MEASURING_MODE_NATURAL,
+                DWRITE_GRID_FIT_MODE_DEFAULT,
+                DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                x,
+                y,
+            )
+            .ok()?;
+        let bounds = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1).ok()?;
+        Some(Self { analysis, bounds })
+    }
+
+    unsafe fn read(&self, data: &mut Vec<u8>) -> Option<(u32, u32)> {
+        let (width, height) = glyph_extent(self.bounds)?;
+        resize_pixels(data, width as usize * height as usize)?;
+        if !data.is_empty() {
+            self.analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &self.bounds, data).ok()?;
+        }
+        Some((width, height))
+    }
+}
+
+fn colored_cluster(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else { return false };
+    match chars.next() {
+        Some('\u{fe0e}') => false,
+        Some('\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}') => true,
+        _ => aster_vt::character_width(first) == 2 || matches!(first, '\u{1f1e6}'..='\u{1f1ff}'),
+    }
+}
+
+fn resize_pixels(data: &mut Vec<u8>, bytes: usize) -> Option<()> {
+    data.try_reserve(bytes.saturating_sub(data.len())).ok()?;
+    data.resize(bytes, 0);
+    Some(())
+}
+
+fn blend(target: &mut [u8; 4], color: [u8; 4], coverage: u8) {
+    let part = |value: u8, share: u32| (u32::from(value) * share + 127) / 255;
+    let alpha = part(color[3], coverage.into());
+    for (channel, value) in target.iter_mut().zip([color[0], color[1], color[2], 255]) {
+        *channel = (part(value, alpha) + part(*channel, 255 - alpha)) as u8;
+    }
 }
 
 struct Run {
@@ -216,6 +274,11 @@ fn collection_families(collection: &IDWriteFontCollection, monospace: bool, loca
     names
 }
 
+struct Face {
+    raw: IDWriteFontFace,
+    color: bool,
+}
+
 type RangeFaces = Option<(Vec<u16>, [Option<IDWriteFont>; 4])>;
 
 pub struct DWriteText {
@@ -236,7 +299,7 @@ pub struct DWriteText {
     axes: Vec<DWRITE_FONT_AXIS_VALUE>,
     formats: FxHashMap<FontStyle, IDWriteTextFormat>,
     primary: FxHashMap<(FontFamily, bool, bool), Option<DWRITE_FONT_METRICS>>,
-    faces: Vec<IDWriteFontFace>,
+    faces: Vec<Face>,
     collector: ComObject<Collector>,
     renderer: IDWriteTextRenderer,
     wide: Vec<u16>,
@@ -441,13 +504,67 @@ impl DWriteText {
     }
 
     fn face_index(&mut self, face: &IDWriteFontFace) -> u16 {
-        match self.faces.iter().position(|f| f.as_raw() == face.as_raw()) {
+        match self.faces.iter().position(|f| f.raw.as_raw() == face.as_raw()) {
             Some(i) => i as u16,
             None => {
-                self.faces.push(face.clone());
+                let color = face.cast::<IDWriteFontFace2>().is_ok_and(|face| unsafe { face.IsColorFont() }.as_bool());
+                self.faces.push(Face { raw: face.clone(), color });
                 (self.faces.len() - 1) as u16
             }
         }
+    }
+
+    fn ink_index(&mut self, font: u16) -> u16 {
+        let raw = self.faces[font as usize].raw.clone();
+        match self.faces.iter().position(|f| !f.color && f.raw.as_raw() == raw.as_raw()) {
+            Some(i) => i as u16,
+            None => {
+                self.faces.push(Face { raw, color: false });
+                (self.faces.len() - 1) as u16
+            }
+        }
+    }
+
+    unsafe fn rasterize_mask(&self, run: &DWRITE_GLYPH_RUN, x: f32, out: &mut GlyphBitmap) -> Option<()> {
+        let mask = GlyphMask::new(&self.factory, run, x, 0.0)?;
+        (out.width, out.height) = mask.read(&mut out.data)?;
+        out.left = mask.bounds.left;
+        out.top = -mask.bounds.top;
+        out.color = false;
+        Some(())
+    }
+
+    unsafe fn rasterize_color(&self, run: &DWRITE_GLYPH_RUN, x: f32, out: &mut GlyphBitmap) -> Option<()> {
+        let layers = self.factory.TranslateColorGlyphRun(x, 0.0, run, None, DWRITE_MEASURING_MODE_NATURAL, None, 0).ok()?;
+        let mut masks = Vec::new();
+        while layers.MoveNext().ok()?.as_bool() {
+            let layer = layers.GetCurrentRun().ok()?.as_ref()?;
+            if u32::from(layer.paletteIndex) == DWRITE_NO_PALETTE_INDEX { return None; }
+            let mask = GlyphMask::new(&self.factory, &layer.glyphRun, layer.baselineOriginX, layer.baselineOriginY)?;
+            if mask.bounds.left < mask.bounds.right && mask.bounds.top < mask.bounds.bottom {
+                let color = &layer.runColor;
+                masks.push((mask, [color.r, color.g, color.b, color.a].map(|c| (c * 255.0).round() as u8)));
+            }
+        }
+        let area = masks.iter().map(|(mask, _)| mask.bounds).reduce(|a, b| RECT {
+            left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom),
+        })?;
+        let (width, height) = glyph_extent(area)?;
+        out.data.clear();
+        resize_pixels(&mut out.data, width as usize * height as usize * 4)?;
+        let pixels = out.data.as_chunks_mut::<4>().0;
+        let mut coverage = Vec::new();
+        for (mask, color) in &masks {
+            let columns = mask.read(&mut coverage)?.0 as usize;
+            let (left, top) = ((mask.bounds.left - area.left) as usize, (mask.bounds.top - area.top) as usize);
+            for (row, line) in coverage.chunks_exact(columns).zip(pixels.chunks_exact_mut(width as usize).skip(top)) {
+                for (&value, pixel) in row.iter().zip(&mut line[left..]) {
+                    if value > 0 { blend(pixel, *color, value); }
+                }
+            }
+        }
+        (out.left, out.top, out.width, out.height, out.color) = (area.left, -area.top, width, height, true);
+        Some(())
     }
 
     fn design_metrics(&mut self, family: FontFamily, bold: bool, italic: bool) -> Option<DWRITE_FONT_METRICS> {
@@ -570,6 +687,7 @@ impl TextBackend for DWriteText {
         let base_y = runs.rows.first().map_or(0.0, |r| r.y);
         for r in &runs.rows {
             let font = self.face_index(&r.face);
+            let ink = self.faces[font as usize].color.then(|| self.ink_index(font));
             let byte_of = large.as_ref().map_or(&self.byte_of, |pair| &pair.1);
             let glyphs = &runs.glyphs[r.glyphs.clone()];
             let mut cluster = 0u32;
@@ -593,6 +711,7 @@ impl TextBackend for DWriteText {
                 let x = if r.rtl { r.x - pen - adv - ox } else { r.x + pen + ox };
                 let utf16 = (r.text_pos + cluster) as usize;
                 let byte = byte_of.get(utf16).copied().unwrap_or(text.len() as u32);
+                let font = ink.filter(|_| !colored_cluster(text.get(byte as usize..).unwrap_or_default())).unwrap_or(font);
                 out.glyphs.push(ShapedGlyph { font, id: glyph.id, x, y: r.y - base_y - oy, cluster: byte, cluster_x });
                 pen += adv;
             }
@@ -607,7 +726,7 @@ impl TextBackend for DWriteText {
         let advance = 0.0f32;
         let offset = DWRITE_GLYPH_OFFSET::default();
         let run = DWRITE_GLYPH_RUN {
-            fontFace: ManuallyDrop::new(Some(face.clone())),
+            fontFace: ManuallyDrop::new(Some(face.raw.clone())),
             fontEmSize: key.size_q as f32 / 4.0,
             glyphCount: 1,
             glyphIndices: &id,
@@ -616,35 +735,9 @@ impl TextBackend for DWriteText {
             isSideways: false.into(),
             bidiLevel: 0,
         };
+        let x = key.subpx as f32 / 4.0;
         let result = unsafe {
-            (|| {
-                let analysis = self
-                    .factory
-                    .CreateGlyphRunAnalysis(
-                        &run,
-                        None,
-                        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                        DWRITE_GRID_FIT_MODE_DEFAULT,
-                        DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-                        key.subpx as f32 / 4.0,
-                        0.0,
-                    )
-                    .ok()?;
-                let r = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1).ok()?;
-                let (w, h) = glyph_extent(r)?;
-                out.left = r.left;
-                out.top = -r.top;
-                out.width = w;
-                out.height = h;
-                let bytes = w as usize * h as usize;
-                out.data.try_reserve(bytes.saturating_sub(out.data.len())).ok()?;
-                out.data.resize(bytes, 0);
-                if w > 0 && h > 0 {
-                    analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &r, &mut out.data).ok()?;
-                }
-                Some(())
-            })()
+            face.color.then(|| self.rasterize_color(&run, x, out)).flatten().or_else(|| self.rasterize_mask(&run, x, out))
         };
         drop(ManuallyDrop::into_inner(run.fontFace));
         result.is_some()

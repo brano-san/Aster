@@ -79,7 +79,7 @@ fn family_for(text: &mut DWriteText, style: FontStyle, s: &str) -> String {
     let mut shaped = ShapedText::default();
     text.shape(s, style, &mut shaped);
     assert_ne!(shaped.glyphs[0].id, 0, "missing glyph for {s}");
-    let face = &text.faces[shaped.glyphs[0].font as usize];
+    let face = &text.faces[shaped.glyphs[0].font as usize].raw;
     let font = unsafe { text.collection.GetFontFromFontFace(face).unwrap() };
     DWriteText::family_name(&unsafe { font.GetFontFamily().unwrap() }, w!("en-us")).unwrap()
 }
@@ -256,4 +256,57 @@ fn glyph_input_keeps_separate_cluster_length_and_missing_offsets() {
     assert_eq!(runs.glyphs[1].id, 13);
     assert_eq!(runs.glyphs[1].offset, (0.0, 0.0));
     assert_eq!(runs.glyphs[1].advance, 0.0);
+}
+
+fn rasterized(text: &mut DWriteText, s: &str, px: f32) -> GlyphBitmap {
+    let style = FontStyle::new(FontFamily::Mono, px, false);
+    let mut shaped = ShapedText::default();
+    text.shape(s, style, &mut shaped);
+    let glyph = &shaped.glyphs[0];
+    let mut bitmap = GlyphBitmap::default();
+    assert!(text.rasterize(GlyphKey { font: glyph.font, id: glyph.id, size_q: style.size_q, subpx: 0 }, &mut bitmap), "{s}");
+    bitmap
+}
+
+#[test]
+fn color_font_glyphs_become_premultiplied_rgba_and_other_glyphs_stay_masks() {
+    let mut text = DWriteText::new().unwrap();
+    let style = FontStyle::new(FontFamily::Mono, 32.0, false);
+    let family = Some(family_for(&mut text, style, "🎨")).filter(|name| name == "Segoe UI Emoji");
+    if crate::prerequisite::prerequisite(family, "Segoe UI Emoji").is_none() { return; }
+    for s in ["🎨", "❤\u{fe0f}"] {
+        let bitmap = rasterized(&mut text, s, 32.0);
+        assert!(bitmap.color, "{s}");
+        assert_eq!(bitmap.data.len(), (bitmap.width * bitmap.height * 4) as usize);
+        let pixels = bitmap.data.as_chunks::<4>().0;
+        assert!(pixels.iter().all(|p| p[..3].iter().all(|c| *c <= p[3])), "{s} is not premultiplied");
+        assert!(pixels.iter().any(|p| p[3] == 255) && pixels.iter().any(|p| p[3] == 0));
+        assert!(pixels.iter().any(|p| p[0].abs_diff(p[2]) > 40), "{s} has no color");
+    }
+    let heart = rasterized(&mut text, "❤\u{fe0f}", 32.0);
+    let center = heart.data.as_chunks::<4>().0[(heart.height / 2 * heart.width + heart.width / 2) as usize];
+    assert!(center[0] > 180 && center[2] < 120, "the red channel comes first: {center:?}");
+    for s in ["A", "Ж", "❤", "❤\u{fe0e}", "✔", "⚠"] {
+        let bitmap = rasterized(&mut text, s, 32.0);
+        assert!(!bitmap.color, "{s}");
+        assert_eq!(bitmap.data.len(), (bitmap.width * bitmap.height) as usize);
+    }
+}
+
+#[test]
+fn only_emoji_presentation_clusters_use_color_layers() {
+    for s in ["😀", "✅", "⚡a", "❤\u{fe0f}", "☝\u{1f3fb}", "1\u{fe0f}\u{20e3}", "🇩🇪"] { assert!(colored_cluster(s), "{s}"); }
+    for s in ["", "a", "❤", "✔ ", "⚠😀", "⚡\u{fe0e}", "1"] { assert!(!colored_cluster(s), "{s}"); }
+}
+
+#[test]
+fn layers_blend_into_premultiplied_pixels() {
+    let mut pixel = [0; 4];
+    blend(&mut pixel, [200, 100, 0, 255], 255);
+    assert_eq!(pixel, [200, 100, 0, 255]);
+    blend(&mut pixel, [0, 0, 255, 255], 51);
+    assert_eq!(pixel, [160, 80, 51, 255]);
+    let mut pixel = [0; 4];
+    blend(&mut pixel, [255, 0, 0, 51], 255);
+    assert_eq!(pixel, [51, 0, 0, 51]);
 }
