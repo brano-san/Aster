@@ -8,18 +8,22 @@ thread_local! { static PREPARED: std::cell::Cell<usize> = const { std::cell::Cel
 pub(crate) fn fold_query(raw: &str) -> String {
     #[cfg(test)]
     PREPARED.set(PREPARED.get() + 1);
-    raw.trim().to_lowercase()
+    folded(raw.trim())
 }
 
-pub(crate) fn found(hay: &str, folded: &str) -> bool {
-    let hay = hay.to_lowercase();
-    folded.split_whitespace().all(|word| hay.contains(word))
+fn folded(text: &str) -> String {
+    text.chars().map(crate::fuzzy::fold).collect()
+}
+
+pub(crate) fn found(hay: &str, query: &str) -> bool {
+    let hay = folded(hay);
+    query.split_whitespace().all(|word| hay.contains(word))
 }
 
 pub(crate) fn match_rank(query: &str, labels: &[&str], hints: &[&str], key: &str) -> u8 {
     let mut rank = 5;
     for label in labels {
-        let label = label.to_lowercase();
+        let label = folded(label);
         if label == query { return 0; }
         if label.starts_with(query) { rank = 1; }
         else if rank > 2 && query.split_whitespace().all(|word| label.split(|c: char| !c.is_alphanumeric()).any(|part| part.starts_with(word))) { rank = 2; }

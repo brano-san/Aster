@@ -64,7 +64,8 @@ fn fuzzy_reference(query: &str, text: &str) -> bool {
 #[test]
 fn folding_matches_the_first_lowercase_char_everywhere() {
     for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
-        assert_eq!(fold(c), c.to_lowercase().next().unwrap_or(c), "{c:?}");
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        assert_eq!(fold(c), if lower == 'ё' { 'е' } else { lower }, "{c:?}");
     }
 }
 
@@ -114,4 +115,12 @@ fn leading_run_uses_all_available_word_bonuses_or_competes_with_later_words() {
     assert_eq!(hit.ranges, std::iter::once(0..5).collect::<Vec<_>>());
     assert_eq!(spans("abcde", "abcde aBcDe"), ["aBcDe"]);
     assert_eq!(Query::new("abcde").score("abcde aBcDe"), Some(score("abcde", "abcde aBcDe")));
+}
+
+#[test]
+fn yo_and_ye_are_one_letter_in_both_directions() {
+    for (query, text) in [("отчет", "Открыть отчёт диагностики"), ("всё", "Закрыть все вкладки"), ("Ёлка", "елка")] {
+        assert!(fuzzy(query, text).is_some(), "{query:?} in {text:?}");
+    }
+    assert_eq!(spans("отчет", "Открыть отчёт").concat(), "отчёт");
 }

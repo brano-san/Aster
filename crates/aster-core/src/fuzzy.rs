@@ -22,10 +22,11 @@ fn word_start(prev: Option<char>, c: char) -> bool {
     }
 }
 
-fn fold(c: char) -> char {
+pub(crate) fn fold(c: char) -> char {
     match c {
         'A'..='Z' => c.to_ascii_lowercase(),
         '\0'..='\u{7f}' | 'а'..='я' => c,
+        'ё' | 'Ё' => 'е',
         'А'..='Я' => char::from_u32(c as u32 + 0x20).unwrap_or(c),
         _ => c.to_lowercase().next().unwrap_or(c),
     }
