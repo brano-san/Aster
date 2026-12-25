@@ -18,6 +18,16 @@ enum Part {
     Button(u8),
 }
 
+#[derive(Clone, Copy, Hash)]
+enum Notice {
+    Config,
+    Update,
+}
+
+impl Notice {
+    fn id(self, opened: Instant, button: Option<usize>) -> NodeId { hashed(13, (self, opened, button)) }
+}
+
 const REMEMBER: Part = Part::Button(0);
 const CONFIRM: Part = Part::Button(1);
 const LEAVE: Part = Part::Button(2);
@@ -69,10 +79,16 @@ impl App {
         match owner {
             Owner::Base => {
                 self.accessible_tabs(nodes, window);
-                if let Some(focus) = self.accessible_rename(nodes, window) { return Some(focus); }
-                if self.settings.is_some() { return self.accessible_settings(nodes, window); }
-                if self.files.is_some() { return named(nodes, t("Remote files"), content); }
-                self.accessible_content(nodes, window)
+                let focus = if let Some(focus) = self.accessible_rename(nodes, window) {
+                    Some(focus)
+                } else if self.settings.is_some() {
+                    self.accessible_settings(nodes, window)
+                } else if self.files.is_some() {
+                    named(nodes, t("Remote files"), content)
+                } else {
+                    self.accessible_content(nodes, window)
+                };
+                self.accessible_notices(nodes, window).or(focus)
             }
             Owner::Authentication => {
                 self.accessible_tabs(nodes, window);
@@ -107,6 +123,53 @@ impl App {
             }
             Owner::Rewind => named(nodes, t("Rewind screen"), self.accessible_pane_bounds(self.rewind.as_ref()?.pane)?),
         }
+    }
+
+    fn accessible_notices(&self, nodes: &mut Vec<Node>, window: Rect) -> Option<NodeId> {
+        let config = self.shown_config_notice().zip(self.config_notice_geometry()).map(|(notice, geo)| {
+            let buttons: Vec<_> = notice.buttons().iter().map(|button| button.label()).zip(geo.buttons).collect();
+            (Notice::Config, notice.opened_at, notice.title().to_owned(), notice.text(), notice.focus, geo.frame, buttons)
+        });
+        let update = self.update_notice.as_ref().zip(self.update_geometry()).map(|(notice, geo)| {
+            let notes = notice.notes_shown().then(|| crate::update::note_lines(&notice.release.notes)).unwrap_or_default();
+            let description = [notice.status()].into_iter().chain(notes).collect::<Vec<_>>().join("\n");
+            let buttons = geo.buttons.iter().map(|(button, rect)| (button.label(notice.notes_open), *rect)).collect();
+            (Notice::Update, notice.opened_at, notice.title(), description, notice.focus, geo.frame, buttons)
+        });
+        let mut focused = None;
+        for (kind, opened, title, description, focus, frame, buttons) in config.into_iter().chain(update) {
+            let parent = kind.id(opened, None);
+            let mut node = Node::new(parent, Some(ROOT), Role::Dialog, title, clipped(frame, window));
+            node.describe(description);
+            nodes.push(node);
+            if focus.is_some() { focused = Some(parent); }
+            let last = buttons.len().saturating_sub(1);
+            for (i, (label, rect)) in buttons.into_iter().enumerate() {
+                let mut node = Node::new(kind.id(opened, Some(i)), Some(parent), Role::Button, label, clipped(rect, window));
+                node.focusable = true;
+                node.invokable = true;
+                if focus.is_some_and(|focus| focus.min(last) == i) { focused = Some(node.id); }
+                nodes.push(node);
+            }
+        }
+        focused
+    }
+
+    fn activate_notice_node(&mut self, id: NodeId, action: &Action) -> bool {
+        let chosen = |kind: Notice, opened, count| (0..count).find(|&i| kind.id(opened, Some(i)) == id);
+        let config = self.shown_config_notice().and_then(|notice| chosen(Notice::Config, notice.opened_at, notice.buttons().len()));
+        let update = self.update_notice.as_ref().and_then(|notice| {
+            let buttons = notice.buttons();
+            chosen(Notice::Update, notice.opened_at, buttons.len()).map(|i| (i, buttons[i]))
+        });
+        match (config, update, action) {
+            (Some(i), _, Action::Invoke(_)) => self.press_config_notice(i),
+            (Some(i), _, Action::Focus(_)) => self.focus_config_notice(i),
+            (_, Some((_, button)), Action::Invoke(_)) => self.press_update(button),
+            (_, Some((i, _)), Action::Focus(_)) => self.focus_update_notice(i),
+            _ => {}
+        }
+        config.is_some() || update.is_some()
     }
 
     fn accessible_pane_bounds(&self, pane: PaneId) -> Option<Rect> {
@@ -287,6 +350,7 @@ impl App {
         if self.prompt_guarded(owner) { return; }
         if owner == Owner::Overlay { return self.activate_overlay_node(id, action); }
         if matches!(owner, Owner::Base | Owner::Authentication | Owner::Transfers) && self.activate_tab_node(id) { return; }
+        if owner == Owner::Base && self.activate_notice_node(id, action) { return; }
         if owner == Owner::Choice || owner == Owner::Base && self.settings.is_some() { return self.activate_settings_node(id, action); }
         if owner == Owner::Base { return self.activate_terminal_node(id, action); }
         let mut nodes = Vec::new();

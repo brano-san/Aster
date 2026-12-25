@@ -15,6 +15,7 @@ impl App {
             FindFile => self.finder_pane().is_some(),
             GitDiff => pane.is_some_and(|p| p.profile.is_local() && !p.profile.viewer && !p.profile.is_wsl()),
             SessionInfo => self.session_info_pane().is_some(),
+            ConfigNotice => self.shown_config_notice().is_some(),
             ShowCrashReport => self.crash.report.is_some(),
             SerialSpeed => self.serial_pane().is_some(),
             SerialBreak => self.live_serial_pane().is_some(),

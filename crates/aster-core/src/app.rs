@@ -139,6 +139,8 @@ pub enum Effect {
     ForegroundChild { request: u64, pid: u32 },
     LoadDebug { source: crate::debug_output::Source, size: Size, options: Options },
     SaveConfig(String),
+    RetrySettings,
+    DiscardSettings,
     SaveSchemeChange { text: String, old: String, new: Option<String> },
     ConfigSync(crate::sync::Operation),
     SetSyncToken { url: String, token: String },
@@ -1596,7 +1598,8 @@ impl App {
             ApplicationsMenu(install) => self.effects.push(Effect::ApplicationsMenu(install)),
             WhatsNew => self.effects.push(Effect::Open(concat!("https://github.com/brano-san/Aster/releases/tag/v", env!("CARGO_PKG_VERSION")).into())),
             CheckForUpdates => self.check_updates(),
-            UpdateNotice => self.focus_update_notice(),
+            UpdateNotice => self.focus_update_notice(0),
+            ConfigNotice => self.focus_config_notice(0),
             ToggleTabBar => {
                 if self.window_frame() != crate::config::WindowFrame::None && (!self.fullscreen || self.config.appearance.tabs_in_fullscreen) {
                     self.tab_bar_override = Some(!self.tab_bar_hidden());
@@ -1833,7 +1836,7 @@ impl App {
     }
 
     pub(crate) fn pane_has_keys(&self) -> bool {
-        !self.pointer_owner().covers_panes() && self.settings.is_none() && self.rename.is_none() && self.pane_rename.is_none() && self.files.is_none() && !self.sidebar_focused() && !self.update_focused() && !self.rearranging()
+        !self.pointer_owner().covers_panes() && self.settings.is_none() && self.rename.is_none() && self.pane_rename.is_none() && self.files.is_none() && !self.sidebar_focused() && !self.notice_focused() && !self.rearranging()
     }
 
     pub(crate) fn cursor_blink_enabled(&self) -> bool {

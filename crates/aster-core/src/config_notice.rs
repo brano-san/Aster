@@ -1,6 +1,7 @@
-use crate::app::App;
+use crate::app::{App, Effect};
 use crate::i18n::t;
-use crate::keymap::Action;
+use crate::input::{Key, Mods};
+use crate::keymap::{Action, Chord, Outcome};
 use crate::settings::{CONFIG_FILE, PAGES};
 use aster_gfx::render::Rect;
 use std::time::Instant;
@@ -26,6 +27,8 @@ impl ConfigStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Button {
+    Retry,
+    Discard,
     Open,
     Dismiss,
 }
@@ -33,21 +36,23 @@ pub(crate) enum Button {
 impl Button {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Retry => t("Retry"),
+            Self::Discard => t("Discard change, use the file on disk"),
             Self::Open => t("Open the config file"),
             Self::Dismiss => t("Dismiss"),
         }
     }
 }
 
-pub(crate) const BUTTONS: [Button; 2] = [Button::Open, Button::Dismiss];
 pub(crate) const LINES: usize = 4;
 
 pub(crate) struct Notice {
     status: ConfigStatus,
     dismissed: bool,
+    pub focus: Option<usize>,
     pub opened_at: Instant,
     pub lines: Vec<String>,
-    pub widths: [f32; 2],
+    pub widths: Vec<f32>,
 }
 
 pub(crate) struct Geometry {
@@ -55,12 +60,16 @@ pub(crate) struct Geometry {
     pub title: Rect,
     pub text: Rect,
     pub line_h: f32,
-    pub buttons: [Rect; 2],
+    pub buttons: Vec<Rect>,
 }
 
 impl Notice {
     pub fn title(&self) -> &'static str {
         if matches!(self.status, ConfigStatus::Unsaved(_)) { t("Settings were not saved") } else { t("The config file could not be read") }
+    }
+
+    pub fn buttons(&self) -> &'static [Button] {
+        if matches!(self.status, ConfigStatus::Unsaved(_)) { &[Button::Retry, Button::Discard, Button::Open, Button::Dismiss] } else { &[Button::Open, Button::Dismiss] }
     }
 
     pub fn text(&self) -> String {
@@ -74,7 +83,7 @@ impl App {
     pub fn set_config_status(&mut self, status: ConfigStatus) {
         if status.error().is_some() {
             if self.config_notice.as_ref().is_none_or(|notice| notice.status != status) {
-                self.config_notice = Some(Notice { status: status.clone(), dismissed: false, opened_at: self.clock(), lines: Vec::new(), widths: [0.0; 2] });
+                self.config_notice = Some(Notice { status: status.clone(), dismissed: false, focus: None, opened_at: self.clock(), lines: Vec::new(), widths: Vec::new() });
             }
         } else if status != ConfigStatus::Saving {
             self.config_notice = None;
@@ -109,27 +118,97 @@ impl App {
         let w = notice_width(content, s);
         let title_h = (22.0 * s).round();
         let text_h = notice.lines.len().clamp(1, LINES) as f32 * line_h;
-        let h = 2.0 * pad + title_h + text_h + (12.0 * s).round() + button_h;
+        let inner = w - 2.0 * pad;
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        for width in notice.widths.iter().map(|width| width.min(inner)) {
+            match rows.last_mut() {
+                Some(row) if row.iter().map(|placed| placed + gap).sum::<f32>() + width <= inner => row.push(width),
+                _ => rows.push(vec![width]),
+            }
+        }
+        let buttons_h = (rows.len().max(1) as f32 * (button_h + gap)) - gap;
+        let h = 2.0 * pad + title_h + text_h + (12.0 * s).round() + buttons_h;
         let x = (content.right() - w - margin).max(content.x).round();
         let y = (bottom - h - margin).max(content.y + gap).round();
-        let title = Rect::new(x + pad, y + pad, w - 2.0 * pad, title_h);
+        let title = Rect::new(x + pad, y + pad, inner, title_h);
         let text = Rect::new(title.x, title.bottom(), title.w, text_h);
-        let top = y + h - pad - button_h;
-        let [open, dismiss] = notice.widths;
-        let right = x + w - pad;
-        let buttons = [Rect::new(right - dismiss - gap - open, top, open, button_h), Rect::new(right - dismiss, top, dismiss, button_h)];
+        let mut top = y + h - pad - buttons_h;
+        let mut buttons = Vec::with_capacity(notice.widths.len());
+        for row in rows {
+            let mut left = x + w - pad + gap - row.iter().map(|width| width + gap).sum::<f32>();
+            for width in row {
+                buttons.push(Rect::new(left, top, width, button_h));
+                left += width + gap;
+            }
+            top += button_h + gap;
+        }
         Some(Geometry { frame: Rect::new(x, y, w, h), title, text, line_h, buttons })
     }
 
     pub(crate) fn config_notice_click(&mut self, x: f32, y: f32) -> bool {
-        let Some(geo) = self.config_notice_geometry().filter(|geo| geo.frame.contains(x, y)) else { return false };
-        if let Some(i) = geo.buttons.iter().position(|r| r.contains(x, y)) {
-            if let Some(notice) = self.config_notice.as_mut() { notice.dismissed = true; }
-            if BUTTONS[i] == Button::Open {
-                if let Some(page) = PAGES.iter().position(|page| *page == CONFIG_FILE) { self.run(Action::SettingsTab(page)); }
+        let Some(geo) = self.config_notice_geometry() else { return false };
+        if !geo.frame.contains(x, y) {
+            if let Some(notice) = self.config_notice.as_mut() { self.dirty |= notice.focus.take().is_some(); }
+            return false;
+        }
+        if let Some(i) = geo.buttons.iter().position(|r| r.contains(x, y)) { self.press_config_notice(i); }
+        self.dirty = true;
+        true
+    }
+
+    pub(crate) fn press_config_notice(&mut self, index: usize) {
+        let Some(notice) = self.config_notice.as_mut() else { return };
+        let Some(&button) = notice.buttons().get(index) else { return };
+        notice.dismissed = true;
+        notice.focus = None;
+        self.dirty = true;
+        match button {
+            Button::Dismiss => {}
+            Button::Open => if let Some(page) = PAGES.iter().position(|page| *page == CONFIG_FILE) { self.run(Action::SettingsTab(page)); },
+            Button::Retry | Button::Discard => {
+                self.config_notice = None;
+                self.push(if button == Button::Retry { Effect::RetrySettings } else { Effect::DiscardSettings });
             }
         }
+    }
+
+    pub(crate) fn focus_config_notice(&mut self, button: usize) {
+        if self.shown_config_notice().is_none() { return; }
+        if let Some(update) = self.update_notice.as_mut() { update.focus = None; }
+        if let Some(notice) = self.config_notice.as_mut() { notice.focus = Some(button); }
         self.dirty = true;
+    }
+
+    pub(crate) fn config_notice_focus(&self) -> Option<usize> {
+        self.shown_config_notice().and_then(|notice| notice.focus)
+    }
+
+    pub(crate) fn notice_focused(&self) -> bool {
+        self.update_focused() || self.config_notice_focus().is_some()
+    }
+
+    pub(crate) fn config_notice_key(&mut self, key: Key, mods: Mods) -> bool {
+        let Some(focus) = self.config_notice_focus() else { return false };
+        let Some(notice) = self.config_notice.as_mut() else { return false };
+        self.dirty = true;
+        if mods.ctrl || mods.alt || mods.meta {
+            if let Outcome::Action(action) = self.keymap.press(Chord { key, mods }) {
+                notice.focus = None;
+                self.swallow_chord = Some(key);
+                self.run_shortcut(action, mods);
+            }
+            return true;
+        }
+        let count = notice.buttons().len();
+        match key {
+            Key::Escape => { notice.dismissed = true; notice.focus = None; }
+            Key::Left | Key::Up => notice.focus = Some(focus.saturating_sub(1)),
+            Key::Right | Key::Down => notice.focus = Some((focus + 1).min(count - 1)),
+            Key::Tab => notice.focus = Some((focus + if mods.shift { count - 1 } else { 1 }) % count),
+            Key::Enter | Key::Space => self.press_config_notice(focus),
+            _ => {}
+        }
+        self.swallow_char = key == Key::Space;
         true
     }
 }

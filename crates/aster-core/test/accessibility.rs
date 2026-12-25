@@ -561,3 +561,33 @@ fn a_pending_scheme_deletion_is_not_confirmed_by_another_row() {
     app.on_event(Event::Accessibility(Action::Invoke(row.id)));
     assert_ne!(app.config.to_text(), before);
 }
+
+#[test]
+fn notices_are_read_and_answered_through_their_nodes() {
+    let (mut app, mut gfx) = surface();
+    app.on_event(Event::Focus(true));
+    app.set_config_status(crate::config_notice::ConfigStatus::Unsaved("disk is full".into()));
+    let release = crate::update::Release { version: "9.9.9".into(), notes: "- Faster".into(), url: String::new(), signature: String::new() };
+    app.on_update(crate::update::UpdateEvent::Checked { manual: false, found: Ok(Some(release)) });
+    app.frame(&mut gfx, true);
+    let notice = named(&mut app, "Settings were not saved");
+    assert_eq!((notice.role, notice.control().description.as_str()), (Role::Dialog, "disk is full"));
+    assert_eq!(named(&mut app, "Aster 9.9.9 is available").role, Role::Dialog);
+    assert_eq!(focused(&mut app).role, Role::Terminal);
+    app.run(crate::keymap::Action::UpdateNotice);
+    assert_eq!(focused(&mut app).name, "Install and restart");
+    let retry = named(&mut app, "Retry");
+    assert_eq!((retry.role, retry.parent), (Role::Button, Some(notice.id)));
+    app.perform_accessibility(Action::Focus(retry.id));
+    assert_eq!(focused(&mut app).id, retry.id);
+    let notes = named(&mut app, "What's new").id;
+    app.perform_accessibility(Action::Invoke(notes));
+    assert!(named(&mut app, "Aster 9.9.9 is available").control().description.contains("Faster"));
+    let open = named(&mut app, "Open the config file").id;
+    app.perform_accessibility(Action::Invoke(open));
+    assert!(app.settings.is_some() && app.shown_config_notice().is_none());
+    app.frame(&mut gfx, true);
+    let later = named(&mut app, "Later").id;
+    app.perform_accessibility(Action::Invoke(later));
+    assert!(app.update_notice().is_none());
+}

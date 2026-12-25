@@ -13,7 +13,7 @@ fn app() -> (App, Gfx<Mono>) {
 }
 
 fn press(a: &mut App, button: Button) {
-    let r = a.config_notice_geometry().unwrap().buttons[BUTTONS.iter().position(|b| *b == button).unwrap()];
+    let r = a.config_notice_geometry().unwrap().buttons[a.shown_config_notice().unwrap().buttons().iter().position(|b| *b == button).unwrap()];
     a.on_event(Event::MouseDown { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, button: MouseButton::Left, clicks: 1 });
 }
 
@@ -60,4 +60,61 @@ fn opening_the_config_page_from_the_keyboard_acknowledges_the_notice() {
     a.run(Action::SettingsTab(0));
     a.frame(&mut gfx, true);
     assert!(a.shown_config_notice().is_none());
+}
+
+#[test]
+fn an_unsaved_change_is_retried_or_given_up_from_the_notice() {
+    let (mut a, mut gfx) = app();
+    for button in [Button::Retry, Button::Discard] {
+        a.set_config_status(ConfigStatus::Unsaved("denied".into()));
+        a.frame(&mut gfx, true);
+        a.take_effects();
+        press(&mut a, button);
+        let effects = a.take_effects();
+        assert_eq!(effects.iter().any(|e| matches!(e, Effect::RetrySettings)), button == Button::Retry);
+        assert_eq!(effects.iter().any(|e| matches!(e, Effect::DiscardSettings)), button == Button::Discard);
+        assert!(a.shown_config_notice().is_none());
+        a.set_config_status(ConfigStatus::Saving);
+        a.set_config_status(ConfigStatus::Unsaved("denied".into()));
+        assert!(a.shown_config_notice().is_some(), "the same failure is reported again after an answer");
+    }
+}
+
+#[test]
+fn notice_buttons_stay_inside_a_narrow_window() {
+    let (mut a, mut gfx) = app();
+    for width in [320, 480, 1200] {
+        a.set_viewport(width, 700, 1.0);
+        a.set_config_status(ConfigStatus::Unsaved("denied".into()));
+        a.frame(&mut gfx, true);
+        let geo = a.config_notice_geometry().unwrap();
+        assert_eq!(geo.buttons.len(), 4);
+        for (i, r) in geo.buttons.iter().enumerate() {
+            assert!(r.x >= geo.frame.x && r.right() <= geo.frame.right() && r.y >= geo.text.bottom() && r.bottom() <= geo.frame.bottom(), "{width}: {r:?}");
+            assert!(geo.buttons[..i].iter().all(|other| other.right() <= r.x || other.bottom() <= r.y), "{width}: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn the_notice_is_operated_from_the_keyboard_and_keeps_keys_from_the_shell() {
+    use crate::support::{press as key, typed};
+    let (mut a, mut gfx) = app();
+    a.on_event(Event::Focus(true));
+    assert!(!a.applicable(&Action::ConfigNotice));
+    a.set_config_status(ConfigStatus::Unsaved("denied".into()));
+    a.frame(&mut gfx, true);
+    a.run(Action::ConfigNotice);
+    assert!(!a.terminal_has_focus());
+    a.take_effects();
+    typed(&mut a, "x");
+    key(&mut a, Key::Tab, Mods::NONE);
+    key(&mut a, Key::Enter, Mods::NONE);
+    let effects = a.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::DiscardSettings)) && !effects.iter().any(|e| matches!(e, Effect::Write { .. })));
+    assert!(a.terminal_has_focus());
+    a.set_config_status(ConfigStatus::Unsaved("denied".into()));
+    a.run(Action::ConfigNotice);
+    key(&mut a, Key::Escape, Mods::NONE);
+    assert!(a.shown_config_notice().is_none() && a.terminal_has_focus());
 }

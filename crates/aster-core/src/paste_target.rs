@@ -76,7 +76,7 @@ impl App {
     }
 
     fn paste_focus(&self) -> Option<Focus> {
-        if !self.focused || self.update_focused() || !self.pointer_owner().has_text() { return None; }
+        if !self.focused || self.notice_focused() || !self.pointer_owner().has_text() { return None; }
         let pane = self.focused_pane().and_then(|id| self.panes.get(&id).map(|p| (id, p.generation)));
         let destination = if let Some(dialog) = &self.vault_prompt {
             Destination::Vault(self.vault_input_id, dialog.focus)

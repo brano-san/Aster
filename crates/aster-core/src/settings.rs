@@ -1049,7 +1049,7 @@ impl App {
     pub(crate) fn setting_text_from(&self, setting: &Setting, values: &mut ConfigValues) -> String {
         match setting.control {
             Control::ReadOnly(Info::ConfigPath) => return self.config_path.as_deref().unwrap_or_else(|| t("Config folder unavailable")).to_owned(),
-            Control::ReadOnly(Info::ConfigStatus) if self.config_encrypted => return t("Encrypted").to_owned(),
+            Control::ReadOnly(Info::ConfigStatus) if self.config_encrypted && self.config_status.error().is_none() => return t("Encrypted").to_owned(),
             Control::ReadOnly(Info::ConfigStatus) => return match &self.config_status {
                 ConfigStatus::Unreadable(error) | ConfigStatus::Unsaved(error) => error,
                 ConfigStatus::Saving => t("Saving configuration…"),

@@ -555,3 +555,51 @@ fn a_change_made_over_a_broken_file_is_kept_until_the_file_is_repaired() {
     let saved = access.lock().unwrap().load(&path).unwrap();
     assert_eq!((saved.terminal.font_size, saved.terminal.scrollback_lines), (20.0, 1234));
 }
+
+#[test]
+fn giving_up_a_conflicting_change_lets_the_next_ones_through() {
+    let dir = ConfigDir::new("give-up");
+    let path = dir.file();
+    let access = std::sync::Mutex::new(ConfigAccess::default());
+    fs::write(&path, "version = 2\n\n[terminal]\nfont-size = 13.0\n").unwrap();
+    let base = with_access(&access, |guard| guard.load(&path)).unwrap();
+    fs::write(&path, "version = 2\n\n[terminal]\nfont-size = 29.0\n").unwrap();
+    let mut writes = SettingsWrites::default();
+    let mut mine = base.clone();
+    mine.terminal.font_size = 31.0;
+    for _ in 0..2 {
+        let error = writes.begin().save(&access, &path, &mut mine.clone(), "", base.clone()).unwrap_err();
+        assert!(!worth_retrying(&error));
+        assert!(writes.commit(writes.revision, Some(error.to_string())));
+    }
+    let stale = writes.revision;
+    writes.discard();
+    assert!(!writes.pending() && !writes.commit(stale, Some("late".into())));
+    assert_eq!(writes.status(), ConfigStatus::Unchecked);
+    let disk = with_access(&access, |guard| guard.load(&path)).unwrap();
+    let mut next = disk.clone();
+    next.terminal.cursor_blink = !disk.terminal.cursor_blink;
+    writes.begin().save(&access, &path, &mut next, "", disk.clone()).unwrap();
+    let saved = with_access(&access, |guard| guard.load(&path)).unwrap();
+    assert_eq!((saved.terminal.font_size, saved.terminal.cursor_blink), (29.0, !disk.terminal.cursor_blink));
+}
+
+#[test]
+fn a_failed_write_is_repeated_once_until_the_next_change() {
+    let mut writes = SettingsWrites::default();
+    let now = std::time::Instant::now();
+    let later = now + RETRY_DELAY;
+    assert!(worth_retrying(&io::ErrorKind::TimedOut.into()));
+    for _ in 0..2 {
+        writes.begin();
+        writes.commit(writes.revision, Some("busy".into()));
+        writes.schedule_retry(now);
+        assert_eq!(writes.retry_at(), Some(later));
+        assert!(!writes.retry_due(now) && writes.retry_due(later));
+        assert!(!writes.retry_due(later));
+        writes.begin();
+        writes.commit(writes.revision, Some("busy".into()));
+        writes.schedule_retry(later);
+        assert_eq!(writes.retry_at(), None);
+    }
+}

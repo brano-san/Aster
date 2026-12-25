@@ -3089,3 +3089,13 @@ fn a_typed_number_is_kept_and_only_arrows_snap_to_the_step() {
     key(&mut a, Key::Right);
     assert_eq!(a.config().appearance.profile_sidebar_width, 320.0);
 }
+
+#[test]
+fn a_failed_save_is_shown_for_an_encrypted_file_too() {
+    let mut a = app();
+    a.set_config_encrypted(true);
+    let status = SETTINGS.iter().find(|s| matches!(s.control, Control::ReadOnly(Info::ConfigStatus))).unwrap();
+    assert_eq!(a.setting_text(status), "Encrypted");
+    a.set_config_status(ConfigStatus::Unsaved("denied".into()));
+    assert_eq!(a.setting_text(status), "denied");
+}

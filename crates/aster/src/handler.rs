@@ -120,7 +120,7 @@ enum StoreEvent {
     ConfigEncryption(bool),
     ConfigOpened(WindowId, u64, Result<Box<Config>, VaultIssue>),
     Config(u64, Option<SystemTime>, Result<Option<String>, ()>, Result<Box<Config>, String>),
-    ConfigStatus(u64, Option<String>),
+    ConfigStatus(u64, Option<String>, bool),
     StartMenuShortcut(Option<WindowId>, Result<bool, aster_platform::PlatformError>),
     InstallationError(WindowId, std::io::Error),
     DefaultTerminal(Option<WindowId>, Result<aster_core::default_terminal::State, aster_platform::PlatformError>),
@@ -871,22 +871,33 @@ impl<P: Platform> Handler<P> {
             if let Some(path) = path {
                 match batch.save(&access, &path, &mut config, sealed, base) {
                     Ok(()) => {
-                        events.post(StoreEvent::ConfigStatus(revision, None));
+                        events.post(StoreEvent::ConfigStatus(revision, None, false));
                         return Some((config.vault.sealed, config.vault.remember_minutes));
                     }
                     Err(e) => {
                         tracing::error!("{}: {e}", path.display());
-                        events.post(StoreEvent::ConfigStatus(revision, Some(aster_core::i18n::io_error(&e))));
+                        events.post(StoreEvent::ConfigStatus(revision, Some(aster_core::i18n::io_error(&e)), crate::config_file::worth_retrying(&e)));
                     }
                 }
             } else {
-                events.post(StoreEvent::ConfigStatus(revision, Some(aster_core::i18n::t("Config folder unavailable").into())));
+                events.post(StoreEvent::ConfigStatus(revision, Some(aster_core::i18n::t("Config folder unavailable").into()), false));
             }
             Some((sealed.to_owned(), config.vault.remember_minutes))
         }) {
             self.writes.commit(revision, Some(aster_core::i18n::t("The config file could not be read").into()));
             self.show_config_status(self.writes.status());
         }
+    }
+
+    fn retry_settings(&mut self) {
+        if self.raw_save_pending || !self.writes.pending() && self.writes.unsent.is_none() { return self.reload_config(true); }
+        self.save_config(self.config.to_text(), None);
+    }
+
+    fn discard_settings(&mut self) {
+        if self.raw_save_pending { return; }
+        self.writes.discard();
+        self.reload_config(true);
     }
 
     fn unlock_config(&mut self, window: WindowId, request: u64, passphrase: String) {
@@ -1627,6 +1638,8 @@ impl<P: Platform> Handler<P> {
                     self.apply_window_prefs(window);
                 }
             }
+            Effect::RetrySettings => self.retry_settings(),
+            Effect::DiscardSettings => self.discard_settings(),
             Effect::SaveRawConfig { text, expected } => self.save_raw_config(id, text, expected),
             Effect::SetSyncToken { url, token } => {
                 self.store_events.request("aster-sync-token", url, move |url| {
@@ -2844,8 +2857,9 @@ impl<P: Platform> Handler<P> {
                         if let Some(state) = self.windows.get_mut(&id) { state.app.command_history_error(&error); }
                     }
                 },
-                StoreEvent::ConfigStatus(revision, error) => {
+                StoreEvent::ConfigStatus(revision, error, retry) => {
                     if self.writes.commit(revision, error) {
+                        if retry { self.writes.schedule_retry(std::time::Instant::now()); }
                         if !self.raw_save_pending { self.reload_config(true); }
                         self.show_config_status(self.writes.status());
                     }
@@ -3529,10 +3543,11 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             }
         }
         if self.checkpoint_schedule.due(now) { self.checkpoint_session(); }
+        if self.writes.retry_due(now) { self.retry_settings(); }
         let idle = self.idle_uploads.expire(now, |id| {
             if let Some(state) = self.windows.get_mut(&id) { state.gfx.uploads.release_idle(); }
         });
-        self.checkpoint_schedule.deadline().into_iter().chain(idle).chain(self.restart_wait.as_ref().map(|wait| wait.2)).min()
+        self.checkpoint_schedule.deadline().into_iter().chain(idle).chain(self.restart_wait.as_ref().map(|wait| wait.2)).chain(self.writes.retry_at()).min()
     }
 
     fn before_wake(&mut self) {

@@ -479,9 +479,12 @@ impl App {
         true
     }
 
-    pub(crate) fn focus_update_notice(&mut self) {
+    pub(crate) fn focus_update_notice(&mut self, button: usize) {
         match self.update_notice.as_mut() {
-            Some(notice) => notice.focus = Some(0),
+            Some(notice) => {
+                notice.focus = Some(button);
+                if let Some(config) = self.config_notice.as_mut() { config.focus = None; }
+            }
             None => self.check_updates(),
         }
         self.dirty = true;

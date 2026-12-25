@@ -20,7 +20,7 @@ impl App {
         }
         let ssh_auth = self.ssh_auth_active();
         let owner = self.top_layer();
-        let modal = owner.covers_panes() || self.rename.is_some() || self.pane_rename.is_some() || self.settings.is_some() || self.files.is_some() || self.sidebar_focused() || self.update_focused() || self.rearranging() || ssh_auth;
+        let modal = owner.covers_panes() || self.rename.is_some() || self.pane_rename.is_some() || self.settings.is_some() || self.files.is_some() || self.sidebar_focused() || self.notice_focused() || self.rearranging() || ssh_auth;
         self.swallow_char = false;
         self.swallow_chord = None;
         self.swallow_control = (modal || self.tabs.is_empty()) && matches!(key, Key::Enter | Key::Escape | Key::Tab | Key::Backspace);
@@ -46,7 +46,7 @@ impl App {
             }
             return;
         }
-        if self.prompt_ignores_key(owner, key) || self.layer_key(owner, key, mods) || self.update_key(key, mods) { return; }
+        if self.prompt_ignores_key(owner, key) || self.layer_key(owner, key, mods) || self.config_notice_key(key, mods) || self.update_key(key, mods) { return; }
         if !modal && key == Key::Escape && self.focused_pane().and_then(|id| self.panes.get_mut(&id)).and_then(|p| p.paste_progress.pop_front()).is_some() {
             self.swallow_control = true;
             self.dirty = true;
@@ -229,7 +229,7 @@ impl App {
         if std::mem::take(&mut self.swallow_control) && c.is_control() {
             return;
         }
-        if self.prompt_ignores_text(owner) || self.layer_char(owner, c, alt) || self.update_focused() { return; }
+        if self.prompt_ignores_text(owner) || self.layer_char(owner, c, alt) || self.notice_focused() { return; }
         if !alt && self.copy_mode_char(c) {
             return;
         }

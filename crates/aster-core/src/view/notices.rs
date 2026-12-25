@@ -331,8 +331,10 @@ impl App {
         let width = crate::config_notice::notice_width(self.chrome.content, s) - 2.0 * (14.0 * s).round();
         let Some(text) = self.shown_config_notice().map(crate::config_notice::Notice::text) else { return };
         let lines = wrapped_info(g, &text, ui, width.max(1.0));
-        let widths = crate::config_notice::BUTTONS.map(|button| (g.measure(button.label(), ui) + 28.0 * s).ceil().max((72.0 * s).round()));
-        if let Some(notice) = self.config_notice.as_mut() { (notice.lines, notice.widths) = (lines, widths); }
+        if let Some(notice) = self.config_notice.as_mut() {
+            notice.widths = notice.buttons().iter().map(|button| (g.measure(button.label(), ui) + 28.0 * s).ceil().max((72.0 * s).round())).collect();
+            notice.lines = lines;
+        }
         let (Some(geo), Some(notice)) = (self.config_notice_geometry(), self.shown_config_notice()) else { return };
         let theme = self.theme;
         let radius = (8.0 * s).round();
@@ -350,7 +352,7 @@ impl App {
             g.text(r.x, y, text, ui, theme.text_dim, r.w);
         }
         let (mx, my) = self.layer_mouse(Owner::Base);
-        for (i, (button, r)) in crate::config_notice::BUTTONS.into_iter().zip(geo.buttons).enumerate() {
+        for (i, (button, r)) in notice.buttons().iter().zip(geo.buttons).enumerate() {
             let radius = (5.0 * s).round();
             if i == 0 {
                 g.dl.round_rect(r, theme.accent, radius);
@@ -358,6 +360,7 @@ impl App {
                 g.dl.round_rect(r, if r.contains(mx, my) { theme.button_hover } else { theme.tab_active }, radius);
                 g.dl.outline(r, theme.overlay_border, radius, line);
             }
+            if notice.focus == Some(i) { focus_ring(&mut g.dl, r, radius, theme, s); }
             centered(g, r, button.label(), ui, if i == 0 { theme.on_accent } else { theme.text });
         }
         self.layers.pop(&mut g.dl, layer, from, geo.frame, 0, TOAST_IN);

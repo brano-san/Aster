@@ -21,6 +21,16 @@ pub struct SettingsWrites {
     error: Option<String>,
     batch: Option<SettingsBatch>,
     pub unsent: Option<Box<Config>>,
+    retry: Retry,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Retry {
+    #[default]
+    Ready,
+    At(std::time::Instant),
+    Started,
+    Spent,
 }
 
 #[derive(Clone, Default)]
@@ -36,10 +46,17 @@ impl SettingsBatch {
     }
 }
 
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+pub fn worth_retrying(error: &io::Error) -> bool {
+    !matches!(error.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidData)
+}
+
 impl SettingsWrites {
     pub fn begin(&mut self) -> SettingsBatch {
         self.revision += 1;
         self.read_revision += 1;
+        self.retry = if self.retry == Retry::Started { Retry::Spent } else { Retry::Ready };
         self.batch.get_or_insert_with(Default::default).clone()
     }
 
@@ -48,12 +65,32 @@ impl SettingsWrites {
     pub fn finish_raw(&mut self, saved: bool) {
         self.read_revision += 1;
         if saved {
-            self.revision += 1;
-            self.batch = None;
-            self.unsent = None;
-            self.error = None;
+            self.discard();
             self.read = ConfigStatus::Valid;
         }
+    }
+
+    pub fn discard(&mut self) {
+        self.revision += 1;
+        self.read_revision += 1;
+        self.batch = None;
+        self.unsent = None;
+        self.error = None;
+        self.retry = Retry::Ready;
+    }
+
+    pub fn schedule_retry(&mut self, now: std::time::Instant) {
+        if self.retry == Retry::Ready { self.retry = Retry::At(now + RETRY_DELAY); }
+    }
+
+    pub fn retry_at(&self) -> Option<std::time::Instant> {
+        if let Retry::At(at) = self.retry { Some(at) } else { None }
+    }
+
+    pub fn retry_due(&mut self, now: std::time::Instant) -> bool {
+        let due = self.retry_at().is_some_and(|at| now >= at);
+        if due { self.retry = Retry::Started; }
+        due
     }
 
     pub fn pending(&self) -> bool { self.batch.is_some() }
