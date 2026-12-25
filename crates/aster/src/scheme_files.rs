@@ -19,7 +19,7 @@ fn read_one(path: &Path, remaining: &mut u64) -> (String, Result<String, String>
         if text.len() as u64 > limit { return Err(oversized()); }
         *remaining -= text.len() as u64;
         Ok(text)
-    })().map_err(|error| error.to_string());
+    })().map_err(|error| aster_core::i18n::io_error(&error));
     (name, result)
 }
 

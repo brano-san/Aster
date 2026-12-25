@@ -236,7 +236,7 @@ fn elevated<P: Platform>(archive: &[u8], signature: &str) -> Result<bool, String
     let _ = fs::remove_file(error_file(&file));
     match ran {
         Ok(0) => Ok(true),
-        Ok(code) => Err(reason.unwrap_or_else(|| format!("the installer stopped with code {code}"))),
+        Ok(code) => Err(reason.unwrap_or_else(|| aster_core::i18n::app_error(&format!("the installer stopped with code {code}")))),
         Err(e) if e.code == CANCELLED => Ok(false),
         Err(e) => Err(e.localized()),
     }

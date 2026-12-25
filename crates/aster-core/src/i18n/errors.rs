@@ -1,5 +1,5 @@
 use super::{t, tf};
-use std::io::ErrorKind;
+use std::io::{Error, ErrorKind};
 
 fn transfer_length_error(message: &str) -> Option<String> {
     let (path, reason) = message.rsplit_once(": ").map_or((None, message), |(path, reason)| (Some(path), reason));
@@ -111,6 +111,21 @@ pub fn platform_error(kind: ErrorKind, message: &str) -> String {
     }
 }
 
+pub fn io_error(error: &Error) -> String {
+    let message = error.to_string();
+    if error.get_ref().is_none() { platform_error(error.kind(), &message) } else { app_error(&message) }
+}
+
+pub fn app_error(message: &str) -> String {
+    if let Some(status) = message.strip_prefix("Extension exited (").and_then(|s| s.strip_suffix(')')) {
+        return tf("Extension exited ({status})", &[("status", status)]);
+    }
+    if let Some(code) = message.strip_prefix("the installer stopped with code ") {
+        return tf("the installer stopped with code {code}", &[("code", code)]);
+    }
+    platform_error_key(message).to_owned()
+}
+
 fn platform_error_key(message: &str) -> &str {
     match message {
         "The administrator request was declined" => t("The administrator request was declined"),
@@ -119,6 +134,11 @@ fn platform_error_key(message: &str) -> &str {
         "Administrator tabs are only available on Windows" => t("Administrator tabs are only available on Windows"),
         "The terminal host is only available on Windows" => t("The terminal host is only available on Windows"),
         "Installing with administrator rights is only available on Windows" => t("Installing with administrator rights is only available on Windows"),
+        "configuration changed on disk" => t("The config file changed on disk"),
+        known @ ("config is encrypted" | "could not decrypt config" | "config encryption changed on disk" | "encrypted config was skipped" |
+            "encrypted configuration is missing" | "vault changed on disk" | "could not serialize configuration" | "configuration is read-only" |
+            "defaults.toml is a symbolic link" | "the import exceeds 16 MB" | "the file is larger than 1 MB" |
+            "Extension request timed out" | "Extension closed stdout" | "Extension input queue is full" | "Extension response queue is full") => t(known),
         _ => message,
     }
 }

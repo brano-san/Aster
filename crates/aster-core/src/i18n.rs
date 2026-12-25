@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 mod errors;
-pub use errors::{platform_error, ssh_error};
+pub use errors::{app_error, io_error, platform_error, ssh_error};
 
 pub fn ssh_diagnostic(error: &aster_proto::ssh_diagnostic::Diagnostic) -> String { error.render(tf) }
 

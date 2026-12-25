@@ -195,6 +195,7 @@ fn run<P: Platform>(entry: &Installed, language: &str, input: Inbox, post: &impl
     let last_stderr = Arc::new(Mutex::new(String::new()));
     let outcome = communicate(&mut child, &entry.manifest, language, input, post, &last_stderr, pipes);
     if let Err(error) = outcome {
+        let error = aster_core::i18n::app_error(&error);
         let _ = child.kill();
         let _ = child.wait();
         let stderr = last_stderr.lock().unwrap_or_else(|e| e.into_inner());

@@ -880,7 +880,7 @@ impl<P: Platform> Handler<P> {
                     }
                     Err(e) => {
                         tracing::error!("{}: {e}", path.display());
-                        events.post(StoreEvent::ConfigStatus(revision, Some(e.to_string())));
+                        events.post(StoreEvent::ConfigStatus(revision, Some(aster_core::i18n::io_error(&e))));
                     }
                 }
             } else {
@@ -1037,12 +1037,7 @@ impl<P: Platform> Handler<P> {
                     Some(vault)
                 }
                 Err(error) => {
-                    let message = if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        aster_core::i18n::t("The config file changed on disk").into()
-                    } else {
-                        error.to_string()
-                    };
-                    events.post(StoreEvent::RawConfigSaved(id, Err(message)));
+                    events.post(StoreEvent::RawConfigSaved(id, Err(aster_core::i18n::io_error(&error))));
                     None
                 }
             }
@@ -1237,7 +1232,7 @@ impl<P: Platform> Handler<P> {
                 Err(e) => {
                     tracing::error!("could not load {}: {}", path.display(), e.kind());
                     let source = if e.kind() == std::io::ErrorKind::NotFound { Ok(None) } else { Err(()) };
-                    events.post(StoreEvent::Config(revision, stamp, source, Err(e.to_string())));
+                    events.post(StoreEvent::Config(revision, stamp, source, Err(aster_core::i18n::io_error(&e))));
                     None
                 }
             }
@@ -2886,7 +2881,7 @@ impl<P: Platform> Handler<P> {
                     Err(e) => {
                         tracing::error!("defaults.toml: {e}");
                         if let Some(s) = self.windows.get_mut(&window) {
-                            s.app.settings_file_error(&e.to_string());
+                            s.app.settings_file_error(&aster_core::i18n::io_error(&e));
                         }
                     }
                 },
