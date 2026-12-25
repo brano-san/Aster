@@ -751,7 +751,7 @@ impl App {
             if hot {
                 g.dl.round_rect(bar.track, theme.overlay.alpha(0xA0), bar.track.w / 2.0);
             }
-            g.dl.round_rect(thumb, theme.text_dim.alpha(if hot { 0xD0 } else { 0x90 }), thumb.w / 2.0);
+            g.dl.round_rect(thumb, theme.text_dim.alpha(if hot { 0xD0 } else { 0xB0 }), thumb.w / 2.0);
         }
         if let Some(blocks) = blocks {
             for (strip, ink) in blocks.strips { g.dl.rect(strip, ink); }
@@ -932,7 +932,7 @@ impl App {
                 x += w + 6.0 * s;
             }
             if let Some(state) = pane.status.state.filter(|_| right - x >= 15.0*s) {
-                draw_program_state(&mut g.dl, &mut self.busy, state, Rect::new(x, header.y, 12.0*s, header.h), s, theme.accent);
+                draw_program_state(&mut g.dl, &mut self.busy, state, Rect::new(x, header.y, 12.0*s, header.h), s, theme);
                 x += (17.0*s).round();
             } else if busy && right - x >= 15.0 * s {
                 let area = Rect::new(x, header.y, 12.0 * s, header.h);

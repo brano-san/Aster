@@ -6,7 +6,7 @@ use crate::overlay::{Overlay, OverlayKind, VISIBLE};
 use crate::layers::Layer;
 use crate::motion::POP;
 use crate::primary_selection::Field;
-use crate::theme::color;
+use crate::theme::{badge_ink, color, SELECTED_ROW};
 use aster_gfx::render::{Color, Rect};
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use std::time::Instant;
@@ -181,7 +181,7 @@ impl App {
             let pick = &o.items[*item];
             let chosen = *i == o.selected;
             if chosen {
-                g.dl.round_rect(*r, theme.accent.alpha(0x38), (5.0 * s).round());
+                g.dl.round_rect(*r, theme.accent.alpha(SELECTED_ROW), (5.0 * s).round());
             } else if let Some(fill) = hover_fill(&self.hover_state.overlay, *item, now, theme.button_hover) {
                 g.dl.round_rect(*r, fill, (5.0 * s).round());
             }
@@ -194,7 +194,7 @@ impl App {
                 let highlight = ranges.first().filter(|_| matches!(o.kind, OverlayKind::CommandOutput(..)));
                 if let Some(range) = highlight {
                     let before = g.text(top.x, label_y, &pick.label[..range.start], ui, theme.text, top.w);
-                    let matched = g.text(top.x + before, label_y, &pick.label[range.clone()], ui, theme.accent, (top.w - before).max(0.0));
+                    let matched = g.text(top.x + before, label_y, &pick.label[range.clone()], ui, theme.accent_ink(chosen), (top.w - before).max(0.0));
                     g.text(top.x + before + matched, label_y, &pick.label[range.end..], ui, theme.text, (top.w - before - matched).max(0.0));
                 } else {
                     g.text(top.x, label_y, pick.display_label(), ui, theme.text, top.w);
@@ -209,15 +209,15 @@ impl App {
                 } else { None };
                 if let Some(shortcut) = shortcut {
                     if pick.hint.is_empty() {
-                        g.text(bottom.x, hint_y, shortcut, small, theme.text_dim, bottom.w);
+                        g.text(bottom.x, hint_y, shortcut, small, theme.text_dim_selected, bottom.w);
                     } else {
                         let shortcut_w = g.measure(shortcut, small).min(bottom.w * 0.62);
                         let hint_w = (bottom.w - shortcut_w - 8.0 * s).max(0.0);
-                        g.text(bottom.x, hint_y, &pick.hint, small, theme.text_dim, hint_w);
-                        g.text(bottom.right() - shortcut_w, hint_y, shortcut, small, theme.text_dim, shortcut_w);
+                        g.text(bottom.x, hint_y, &pick.hint, small, theme.text_dim_selected, hint_w);
+                        g.text(bottom.right() - shortcut_w, hint_y, shortcut, small, theme.text_dim_selected, shortcut_w);
                     }
                 } else {
-                    g.text(bottom.x, hint_y, &pick.hint, small, theme.text_dim, bottom.w);
+                    g.text(bottom.x, hint_y, &pick.hint, small, theme.hint(chosen), bottom.w);
                 }
                 continue;
             }
@@ -225,7 +225,7 @@ impl App {
                 let top = Rect::new(r.x, r.y, r.w, (r.h - 15.0 * s).max(0.0));
                 let note = Rect::new(r.x + 10.0 * s, top.bottom(), (r.w - 20.0 * s).max(0.0), r.bottom() - top.bottom());
                 let y = baseline(g, note, small);
-                g.text(note.x, y, &pick.note, small, theme.text_dim, note.w);
+                g.text(note.x, y, &pick.note, small, theme.hint(chosen), note.w);
                 top
             };
             let y = baseline(g, first_line, ui);
@@ -237,15 +237,15 @@ impl App {
                     Some(rgb) => {
                         g.dl.round_rect(mark, Color::rgb(rgb), (5.0 * s).round());
                         let size = if pick.badge.chars().count() > 2 { 8.5 } else { 10.0 };
-                        centered(g, mark, &pick.badge, FontStyle::new(FontFamily::Ui, (size * s).round(), true), Color::rgb(0xFFFFFF));
+                        centered(g, mark, &pick.badge, FontStyle::new(FontFamily::Ui, (size * s).round(), true), badge_ink(rgb));
                     }
-                    None => centered(g, mark, &pick.badge, FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false), theme.text_dim),
+                    None => centered(g, mark, &pick.badge, FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false), theme.hint(chosen)),
                 }
                 x = mark.right() + (10.0 * s).round();
             }
             if matches!(o.kind, OverlayKind::Workspaces | OverlayKind::DeleteWorkspace) {
                 let d = (8.0 * s).round();
-                let color = pick.tint.map(Color::rgb).unwrap_or(theme.text_dim);
+                let color = pick.tint.map(Color::rgb).unwrap_or(theme.hint(chosen));
                 g.dl.circle(Rect::new(x, r.y + ((r.h - d) / 2.0).round(), d, d), color);
                 x += d + (8.0 * s).round();
                 if !pick.badge.is_empty() {
@@ -260,15 +260,15 @@ impl App {
                 let side = (16.0 * s).round().min(r.h);
                 let check = Rect::new(x, r.y + ((r.h - side) / 2.0).round(), side, side);
                 let checked = import_check.unwrap_or(pick.badge == "☑");
-                g.dl.outline(check, if checked { theme.accent } else { theme.text_dim }, 3.0 * s, s.round().max(1.0));
-                if checked { centered(g, check, "✓", ui, theme.accent); }
+                g.dl.outline(check, if checked { theme.accent } else { theme.hint(chosen) }, 3.0 * s, s.round().max(1.0));
+                if checked { centered(g, check, "✓", ui, theme.accent_ink(chosen)); }
                 x = check.right() + 8.0 * s;
             }
             if let Some(entry) = o.scheme_import.as_ref().and_then(|preview| item.checked_sub(1).and_then(|i| preview.entries.get(i))) {
                 let side = (16.0 * s).round().min(r.h);
                 let check = Rect::new(x, r.y + ((r.h - side) / 2.0).round(), side, side);
-                g.dl.outline(check, if entry.checked { theme.accent } else { theme.text_dim }, 3.0 * s, s.round().max(1.0));
-                if entry.checked { centered(g, check, "✓", ui, theme.accent); }
+                g.dl.outline(check, if entry.checked { theme.accent } else { theme.hint(chosen) }, 3.0 * s, s.round().max(1.0));
+                if entry.checked { centered(g, check, "✓", ui, theme.accent_ink(chosen)); }
                 x = check.right() + 8.0 * s;
                 let width = ((right - x) * 0.44).clamp(0.0, 180.0 * s);
                 let rect = Rect::new(right - width, r.y + 2.0 * s, width, (r.h - 4.0 * s).max(0.0));
@@ -291,7 +291,7 @@ impl App {
                 let w = g.measure(label, small);
                 if right - x > w + 35.0 * s {
                     let y = baseline(g, *r, small);
-                    g.text(right - w, y, label, small, theme.text_dim, w + 1.0);
+                    g.text(right - w, y, label, small, theme.hint(chosen), w + 1.0);
                     right -= w + 8.0 * s;
                 }
             }
@@ -316,19 +316,19 @@ impl App {
                 (right - x).max(0.0)
             };
             let label_w = g.measure(&pick.label, ui).min(label_room);
-            g.text(x, y, &pick.label, ui, if pick.disabled { theme.text_dim } else { theme.text }, label_room);
+            g.text(x, y, &pick.label, ui, if pick.disabled { theme.hint(chosen) } else { theme.text }, label_room);
             if !pick.hint.is_empty() && pick.hint != pick.label {
                 let hy = baseline(g, first_line, small);
                 if profiles {
                     let hx = x + label_w + (10.0 * s).round();
                     if right - hx > 24.0 * s {
-                        g.text(hx, hy, &pick.hint, small, theme.text_dim, right - hx);
+                        g.text(hx, hy, &pick.hint, small, theme.hint(chosen), right - hx);
                     }
                 } else if port_action {
                     let hx = x + label_w + 9.0 * s;
-                    g.text(hx, hy, &pick.hint, small, theme.text_dim, (right - hx).max(0.0));
+                    g.text(hx, hy, &pick.hint, small, theme.hint(chosen), (right - hx).max(0.0));
                 } else if let Some(hint_w) = trailing_hint {
-                    g.text(right - hint_w, hy, &pick.hint, small, theme.text_dim, hint_w + 1.0);
+                    g.text(right - hint_w, hy, &pick.hint, small, theme.hint(chosen), hint_w + 1.0);
                 }
             }
         }

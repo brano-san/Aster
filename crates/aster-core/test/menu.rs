@@ -281,7 +281,7 @@ fn a_disabled_row_dims_its_shortcut_like_its_label() {
         a.menu = Some(Menu { entries: vec![Entry::Item { label: "Row".into(), action: Action::NewTab, enabled }], at: (40.0, 40.0), selected: None, width: 0.0, profile: None, snippet: None, workspace: None, process_request: None, link: None, secret: None, command: None, opened_at: a.clock() });
         a.frame(&mut g, false);
         let dim = a.theme.text_dim;
-        [dim.0, dim.alpha(0x80).0].map(|color| g.dl.instances.iter().filter(|i| i.kind == aster_gfx::render::kind::GLYPH && i.color == color && i.rect[0] >= 40.0 && i.rect[1] >= 40.0 && i.rect[1] < 76.0).count())
+        [dim.0, a.theme.disabled().0].map(|color| g.dl.instances.iter().filter(|i| i.kind == aster_gfx::render::kind::GLYPH && i.color == color && i.rect[0] >= 40.0 && i.rect[1] >= 40.0 && i.rect[1] < 76.0).count())
     };
     assert!(colors(true)[0] > 0);
     let [bright, dimmed] = colors(false);

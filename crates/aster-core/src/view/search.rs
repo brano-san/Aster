@@ -3,7 +3,7 @@ use crate::app::App;
 use crate::i18n::t;
 use crate::panes::PaneId;
 use crate::primary_selection::Field;
-use aster_gfx::render::{Color, Rect};
+use aster_gfx::render::Rect;
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use std::time::Instant;
 use super::{G_CLOSE, rgb, baseline, wrapped_info, centered};
@@ -17,7 +17,7 @@ impl App {
         let theme = self.theme;
         g.dl.rect(track, theme.overlay.alpha(0xA0));
         let viewport = crate::search::ruler_viewport(track, overview.viewport_start, overview.viewport_rows, overview.total_lines);
-        g.dl.rect(viewport, theme.text_dim.alpha(0x72));
+        g.dl.rect(viewport, theme.text_dim.alpha(0x90));
         for mark in &self.pane_search.projection.marks {
             let color = if mark.current { rgb(theme.search_current) } else { rgb(theme.search_match).alpha(0xC0) };
             g.dl.rect(mark.rect, color);
@@ -53,7 +53,7 @@ impl App {
         let radius = (6.0 * s).round();
         g.dl.shadow(Rect::new(geo.frame.x, geo.frame.y + 3.0 * s, geo.frame.w, geo.frame.h), theme.shadow, radius, (10.0 * s).round());
         g.dl.round_rect(geo.frame, theme.overlay, radius);
-        let border = if bar.error || bar.missing { Color::rgb(0xD9534F) } else { theme.overlay_border };
+        let border = if bar.error || bar.missing { theme.error } else { theme.overlay_border };
         g.dl.outline(geo.frame, border, radius, (1.0 * s).round().max(1.0));
         let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
         let y = baseline(g, geo.field, ui);
@@ -70,7 +70,7 @@ impl App {
         let cw = counter.as_ref().map_or(0.0, |c| g.measure(c, small));
         if let Some(c) = &counter {
             let cy = baseline(g, geo.field, small);
-            g.text(geo.field.right() - cw, cy, c, small, if bar.missing || bar.error { Color::rgb(0xD9534F) } else { theme.text_dim }, cw + 1.0);
+            g.text(geo.field.right() - cw, cy, c, small, if bar.missing || bar.error { theme.error } else { theme.text_dim }, cw + 1.0);
         }
         let w = self.field_text(g, open.then_some(Field::Search(bar.pane)), Rect::new(geo.field.x, geo.field.y, (geo.field.w - cw - 8.0 * s).max(0.0), geo.field.h), &bar.query, y, ui);
         let caret_h = (16.0 * s).round();

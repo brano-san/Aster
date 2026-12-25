@@ -2,7 +2,7 @@ use crate::pointer::Owner;
 use crate::app::App;
 use crate::i18n::t;
 use crate::primary_selection::Field;
-use crate::theme::color;
+use crate::theme::{badge_ink, color};
 use aster_gfx::render::{Color, Rect};
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use aster_vt::Rgb;
@@ -40,11 +40,9 @@ impl App {
                 let mark = Rect::new(x, rect.y + (rect.h - size) * 0.5, size, size).snap();
                 g.dl.round_rect(mark, Color::rgb(profile.tint), (5.0 * s).round());
                 let font = FontStyle::new(FontFamily::Ui, (if profile.badge.chars().count() > 2 { 9.0 } else { 11.0 } * s).round(), true);
-                let background = Rgb { r: (profile.tint >> 16) as u8, g: (profile.tint >> 8) as u8, b: profile.tint as u8 };
-                let ink = crate::theme::ensure_contrast(Rgb { r: 255, g: 255, b: 255 }, background, 4.5);
                 let badge_width = g.measure(&profile.badge, font).min(mark.w);
                 let by = baseline(g, mark, font);
-                g.text(mark.x + (mark.w - badge_width) * 0.5, by, &profile.badge, font, color(ink), mark.w);
+                g.text(mark.x + (mark.w - badge_width) * 0.5, by, &profile.badge, font, badge_ink(profile.tint), mark.w);
                 x = mark.right() + (10.0 * s).round();
                 let mut right = action.x - 8.0 * s;
                 for (enabled, text, accent) in profile.tags() {
@@ -63,16 +61,16 @@ impl App {
                 }
                 let label = Rect::new(x, rect.y + 3.0 * s, (right - x).max(0.0), rect.h * 0.51);
                 let y = baseline(g, label, ui);
-                g.text(x, y, &profile.name, ui, if profile.hidden { theme.text_dim } else { theme.text }, label.w);
+                g.text(x, y, &profile.name, ui, if profile.hidden { theme.hint(selected) } else { theme.text }, label.w);
                 let detail = Rect::new(x, label.bottom() - s, (action.x - x - 8.0 * s).max(0.0), rect.bottom() - label.bottom() - 3.0 * s);
                 let y = baseline(g, detail, small);
-                g.text(x, y, hint.unwrap_or(profile.shown_detail()), small, if hint.is_some() { theme.accent } else { theme.text_dim }, detail.w);
+                g.text(x, y, hint.unwrap_or(profile.shown_detail()), small, if hint.is_some() { theme.accent_selected } else { theme.hint(selected) }, detail.w);
                 action_button(g, "▶");
             }
             TreeKind::Header(header) => {
                 let open = page.searching() || !page.collapsed.contains(header);
                 let angle = controls.angle(crate::control_motion::Control::Group(false, header.clone()), open);
-                g.dl.chevron((x + 4.0 * s, rect.y + rect.h * 0.5), 8.0 * s, angle, 1.5 * s, theme.text_dim);
+                g.dl.chevron((x + 4.0 * s, rect.y + rect.h * 0.5), 8.0 * s, angle, 1.5 * s, theme.hint(selected));
                 x += 20.0 * s;
                 let group = header.group_index(&page.groups).map(|i| &page.groups[i]);
                 if let Some(group) = group {
@@ -87,16 +85,16 @@ impl App {
                 if let Some(notice) = hint {
                     let x = x + w + 10.0 * s;
                     let y = baseline(g, rect, small);
-                    g.text(x, y, notice, small, theme.accent, (end - x).max(0.0));
+                    g.text(x, y, notice, small, theme.accent_selected, (end - x).max(0.0));
                 }
             }
             TreeKind::DefaultsHeader => {
                 let y = baseline(g, rect, bold);
-                g.text(x, y, t("Defaults for each type"), bold, theme.accent, rect.right() - x);
+                g.text(x, y, t("Defaults for each type"), bold, theme.accent_ink(selected), rect.right() - x);
             }
             TreeKind::NewProfile | TreeKind::NewGroup => {
                 let plus = Rect::new(x, rect.y, 16.0 * s, rect.h);
-                centered(g, plus, G_PLUS, FontStyle::new(FontFamily::Icons, (11.0 * s).round(), false), theme.accent);
+                centered(g, plus, G_PLUS, FontStyle::new(FontFamily::Icons, (11.0 * s).round(), false), theme.accent_ink(selected));
                 x = plus.right() + 7.0 * s;
                 let y = baseline(g, rect, ui);
                 g.text(x, y, page.tree_label(&tree.kind), ui, theme.text, rect.right() - x);
@@ -107,7 +105,7 @@ impl App {
                 if let Some(notice) = hint {
                     let nx = x + w + 10.0 * s;
                     let y = baseline(g, rect, small);
-                    g.text(nx, y, notice, small, theme.accent, (action.x - nx).max(0.0));
+                    g.text(nx, y, notice, small, theme.accent_selected, (action.x - nx).max(0.0));
                 }
                 action_button(g, t("Edit"));
             }
@@ -260,7 +258,7 @@ impl App {
         let list_hint = page.editor.as_ref().and_then(|e| e.tabs[e.tab].fields[e.focus].list_hint());
         let message = page.notice.as_deref().or(error).or(list_hint).unwrap_or_else(|| if page.editor.is_some() { t("Ctrl-Tab switch tab  ·  Tab next field  ·  Ctrl-Enter save") } else { t("Tab next field  ·  Ctrl-Enter save") });
         let y = baseline(g, layout.message, small);
-        g.text(layout.message.x, y, message, small, if error.is_some() { Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 }) } else if page.notice.is_some() { theme.accent } else { theme.text_dim }, layout.message.w);
+        g.text(layout.message.x, y, message, small, if error.is_some() { theme.error } else if page.notice.is_some() { theme.accent } else { theme.text_dim }, layout.message.w);
         for (r, label, primary) in [(layout.cancel, t("Cancel"), false), (layout.save, t("Save"), true)] {
             g.dl.round_rect(r, if r.contains(mx, my) { theme.button_hover } else if primary { theme.accent.alpha(0x38) } else { theme.surface }, 5.0 * s);
             g.dl.outline(r, if primary { theme.accent } else { theme.overlay_border }, 5.0 * s, line);

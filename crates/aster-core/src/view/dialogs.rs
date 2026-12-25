@@ -4,7 +4,7 @@ use crate::hover::fill as hover_fill;
 use crate::i18n::{t, tf};
 use crate::layers::Layer;
 use crate::motion::{POP, UNFOLD};
-use aster_gfx::render::{Color, Rect};
+use aster_gfx::render::Rect;
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use super::profiles::ProfileFieldControl;
 use super::{baseline, wrapped_info, centered};
@@ -198,7 +198,7 @@ impl App {
             if let Some(fill) = hover_fill(&self.hover_state.menu, *i, now, theme.accent.alpha(0x38)) {
                 g.dl.round_rect(*r, fill, (4.0 * s).round());
             }
-            let ink = if *enabled { theme.text } else { theme.text_dim.alpha(0x80) };
+            let ink = if *enabled { theme.text } else { theme.disabled() };
             let hint = self.menu_shortcut(menu, *i);
             let hint_w = if hint.is_empty() { 0.0 } else { g.measure(&hint, small) };
             let pad = (12.0 * s).round();
@@ -206,7 +206,7 @@ impl App {
             g.text(r.x + pad, y, entry.shown_label(), ui, ink, (r.w - hint_w - 3.0 * pad).max(0.0));
             if hint_w > 0.0 {
                 let hy = baseline(g, *r, small);
-                g.text(r.right() - pad - hint_w, hy, &hint, small, if *enabled { theme.text_dim } else { ink }, hint_w + 1.0);
+                g.text(r.right() - pad - hint_w, hy, &hint, small, if *enabled { theme.hint(menu.selected == Some(*i)) } else { ink }, hint_w + 1.0);
             }
             if phase < 1.0 {
                 let t = item_progress(menu.opened_at, now, k);
@@ -316,7 +316,7 @@ impl App {
         if let Some(status) = self.vault_dialog_status(dialog) {
             let r = layout.status;
             let y = baseline(g, r, small);
-            let ink = if self.vault_dialog_dropped_text() || dialog.issue.is_some() { Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 }) } else { theme.text_dim };
+            let ink = if self.vault_dialog_dropped_text() || dialog.issue.is_some() { theme.error } else { theme.text_dim };
             g.text(r.x, y, status, small, ink, r.w);
         }
         for (r, label, primary) in [(layout.cancel, Some(dialog.end_label()), false), (layout.primary, dialog.primary(), true), (layout.reveal, dialog.reveal_label(), false)] {

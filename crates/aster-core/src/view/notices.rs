@@ -4,7 +4,7 @@ use crate::i18n::{t, tf};
 use crate::busy::ProgressBar;
 use crate::layers::Layer;
 use crate::motion::{POP, TOAST_IN, TOAST_OUT};
-use aster_gfx::render::{Color, Rect};
+use aster_gfx::render::Rect;
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use aster_vt::Size;
 use std::time::Instant;
@@ -269,7 +269,7 @@ impl App {
         let ty = baseline(g, geo.title, title);
         g.text(geo.title.x, ty, &notice.title(), title, theme.text, geo.title.w);
         let failed = matches!(notice.stage, crate::update::Stage::Failed | crate::update::Stage::ReadOnly);
-        let status_ink = if failed { Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 }) } else { theme.text_dim };
+        let status_ink = if failed { theme.error } else { theme.text_dim };
         if notice.busy() {
             let area = Rect::new(geo.status.x, geo.status.y, 14.0 * s, geo.line_h);
             draw_busy_spinner(&mut g.dl, &mut self.busy, area, s, theme.accent);

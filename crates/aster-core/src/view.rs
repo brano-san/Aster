@@ -5,7 +5,7 @@ use crate::busy::Busy;
 use crate::layers::Layer;
 use crate::motion::POP;
 use crate::primary_selection::{Field, FieldLayout};
-use crate::theme::color;
+use crate::theme::{badge_ink, color, Theme};
 use aster_gfx::render::{Color, Rect};
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use aster_vt::{ProgramState, Rgb};
@@ -60,18 +60,17 @@ fn draw_busy_spinner(dl: &mut aster_gfx::render::DrawList, busy: &mut Busy, area
     }
 }
 
-fn draw_program_state(dl: &mut aster_gfx::render::DrawList, busy: &mut Busy, state: ProgramState, area: Rect, s: f32, accent: Color) {
+fn draw_program_state(dl: &mut aster_gfx::render::DrawList, busy: &mut Busy, state: ProgramState, area: Rect, s: f32, theme: Theme) {
     let x = area.x + area.w * 0.5;
     let y = area.y + area.h * 0.5;
     let stroke = (1.7 * s).max(1.0);
     match state {
-        ProgramState::Working => draw_busy_spinner(dl, busy, area, s, accent),
-        ProgramState::Waiting => dl.circle(Rect::new(x - 3.0*s, y - 3.0*s, 6.0*s, 6.0*s), Color::rgb(0xe0823d)),
-        ProgramState::Done => dl.polyline(&[(x-5.0*s, y), (x-1.5*s, y+3.0*s), (x+5.0*s, y-4.0*s)], stroke, Color::rgb(0x43a36b)),
+        ProgramState::Working => draw_busy_spinner(dl, busy, area, s, theme.accent),
+        ProgramState::Waiting => dl.circle(Rect::new(x - 3.0*s, y - 3.0*s, 6.0*s, 6.0*s), theme.waiting),
+        ProgramState::Done => dl.polyline(&[(x-5.0*s, y), (x-1.5*s, y+3.0*s), (x+5.0*s, y-4.0*s)], stroke, theme.done),
         ProgramState::Error => {
-            let ink = Color::rgb(0xd9534f);
-            dl.polyline(&[(x-3.5*s, y-3.5*s), (x+3.5*s, y+3.5*s)], stroke, ink);
-            dl.polyline(&[(x-3.5*s, y+3.5*s), (x+3.5*s, y-3.5*s)], stroke, ink);
+            dl.polyline(&[(x-3.5*s, y-3.5*s), (x+3.5*s, y+3.5*s)], stroke, theme.error);
+            dl.polyline(&[(x-3.5*s, y+3.5*s), (x+3.5*s, y-3.5*s)], stroke, theme.error);
         }
     }
 }
@@ -138,7 +137,7 @@ fn tab_badge_style(s: f32) -> FontStyle {
 
 fn draw_tab_badge<B: TextBackend>(g: &mut Gfx<B>, r: Rect, label: &str, tint: u32, s: f32) {
     g.dl.round_rect(r, Color::rgb(tint), (3.0 * s).round());
-    centered(g, r, label, tab_badge_style(s), Color::rgb(0xFFFFFF));
+    centered(g, r, label, tab_badge_style(s), badge_ink(tint));
 }
 
 impl App {
@@ -452,12 +451,12 @@ impl App {
             g.dl.round_rect(rect, self.theme.overlay, 8.0 * scale);
             g.dl.outline(rect, self.theme.overlay_border, 8.0 * scale, scale.max(1.0));
             centered(g, Rect::new(rect.x, rect.y, button.x - rect.x, rect.h), t("Closed"), font, self.theme.text);
-            let fill = if hover && self.undo_pressed { self.theme.accent.alpha(0x66) } else if hover { self.theme.accent.alpha(0x38) } else { self.theme.button_hover };
+            let fill = if hover && self.undo_pressed { self.theme.accent.alpha(0x50) } else if hover { self.theme.accent.alpha(0x38) } else { self.theme.button_hover };
             g.dl.round_rect(button, fill, 5.0 * scale);
             if self.undo_pressed || hover && self.focused {
                 g.dl.outline(button.inset(-2.0 * scale, -2.0 * scale), self.theme.accent, 7.0 * scale, scale.max(1.0));
             }
-            centered(g, button, t("Undo"), FontStyle::new(FontFamily::Ui, (13.0 * scale).round(), true), self.theme.accent);
+            centered(g, button, t("Undo"), FontStyle::new(FontFamily::Ui, (13.0 * scale).round(), true), if hover { self.theme.text } else { self.theme.accent });
         }
         self.draw_workspace_offer(g, now);
         self.draw_crash_notice(g);
@@ -503,12 +502,12 @@ impl App {
                     let (badge, tint) = self.profile_badge(*n);
                     g.dl.round_rect(mark, Color::rgb(tint), 5.0 * s);
                     let px = if badge.chars().count() > 2 { 8.5 } else { 10.0 };
-                    centered(g, mark, &badge, FontStyle::new(FontFamily::Ui, (px * s).round(), true), Color::rgb(0xFFFFFF));
+                    centered(g, mark, &badge, FontStyle::new(FontFamily::Ui, (px * s).round(), true), badge_ink(tint));
                     (p.name.as_str(), Action::Tab(i as u8), "")
                 }
             };
             if !symbol.is_empty() {
-                centered(g, mark, symbol, ui, self.theme.text_dim);
+                centered(g, mark, symbol, ui, self.theme.hint(i == page.selected));
             }
             let x = mark.right() + 10.0 * s;
             let mut right = row.right() - 10.0 * s;
@@ -516,7 +515,7 @@ impl App {
                 let w = g.measure(&hint, small);
                 if right - x - w >= 90.0 * s {
                     let y = baseline(g, row, small);
-                    g.text(right - w, y, &hint, small, self.theme.text_dim, w + 1.0);
+                    g.text(right - w, y, &hint, small, self.theme.hint(i == page.selected), w + 1.0);
                     right -= w + 10.0 * s;
                 }
             }
@@ -613,7 +612,7 @@ impl App {
             let chosen = zone == active;
             g.dl.round_rect(r, if chosen { theme.accent.alpha(0x78) } else { theme.overlay.alpha(0xC8) }, (4.0 * s).round());
             g.dl.outline(r, if chosen { theme.accent } else { theme.overlay_border }, (4.0 * s).round(), line);
-            let ink = if chosen { Color::rgb(0xFFFFFF) } else { theme.text_dim };
+            let ink = if chosen { theme.text } else { theme.text_dim };
             if r.w < 18.0 * s || r.h < 18.0 * s {
                 continue;
             }

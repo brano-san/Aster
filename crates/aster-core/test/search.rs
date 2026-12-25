@@ -627,7 +627,7 @@ fn an_invalid_expression_is_labelled_where_the_counter_goes() {
     a.search_paste("(ab");
     a.frame(&mut g, false);
     let field = a.search_geometry().unwrap().field;
-    let red = Some(aster_gfx::render::Color::rgb(0xD9534F).0);
+    let red = Some(a.theme.error.0);
     let marks = |g: &Gfx<Mono>| g.dl.instances.iter().filter(|i| i.kind == aster_gfx::render::kind::GLYPH && Some(i.color) == red
         && i.rect[0] >= field.x && i.rect[0] < field.right() && i.rect[1] < field.bottom()).count();
     assert_eq!(marks(&g), 0);

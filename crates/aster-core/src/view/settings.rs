@@ -126,7 +126,7 @@ impl App {
         self.draw_palette_sample(g, geo.preview, preview, mono);
         let y = baseline(g, geo.message, small);
         let message = editor.error.map_or_else(|| t("Tab next field  ·  Ctrl-Enter save").to_owned(), |issue| issue.message());
-        g.text(geo.message.x, y, &message, small, if editor.error.is_some() { theme.accent } else { theme.text_dim }, geo.message.w);
+        g.text(geo.message.x, y, &message, small, if editor.error.is_some() { theme.error } else { theme.text_dim }, geo.message.w);
         for (rect, label, primary) in [(geo.cancel, t("Cancel"), false), (geo.save, t("Save"), true)] {
             g.dl.round_rect(rect, if rect.contains(mx, my) { theme.button_hover } else if primary { theme.accent.alpha(0x38) } else { theme.surface }, 5.0 * s);
             g.dl.outline(rect, if primary { theme.accent } else { theme.overlay_border }, 5.0 * s, line);
@@ -268,7 +268,7 @@ impl App {
         let (mx, my) = self.layer_mouse(Owner::Base);
         let radius = (6.0 * s).round();
         let border = s.round().max(1.0);
-        let error = Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 });
+        let error = theme.error;
         let button = |g: &mut Gfx<B>, rect: Rect, label: &str, target: Target, enabled: bool| {
             let fill = if enabled && rect.contains(mx, my) { theme.button_hover } else { theme.overlay };
             let focused = state.focus == Some(target);
@@ -718,7 +718,7 @@ impl App {
                             let conflict = binding.and_then(|b| self.keymap.actions_for_binding(b).find(|a| *a != &action));
                             let c = Rect::new(row.rect.x + local.x, row.rect.y + local.y, local.w, local.h);
                             g.dl.round_rect(c, theme.button_hover, control_radius);
-                            let ink = if conflict.is_some() { Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 }) } else { theme.text };
+                            let ink = if conflict.is_some() { theme.error } else { theme.text };
                             g.dl.outline(c, if conflict.is_some() { ink } else if capturing { theme.accent } else { theme.overlay_border }, control_radius, line);
                             let remove = if binding.is_some() { 18.0 * s } else { 0.0 };
                             if remove > 0.0 {
@@ -811,7 +811,7 @@ impl App {
                     }
                     let setting = &SETTINGS[item];
                     let enabled = self.setting_enabled(setting);
-                    let ink = if enabled { theme.text } else { theme.text_dim.alpha(0x80) };
+                    let ink = if enabled { theme.text } else { theme.disabled() };
                     let icon_box = Rect::new(card.x + (CARD_PAD * s).round(), card.y, (20.0 * s).round(), card.h);
                     centered(g, icon_box, crate::settings::setting_icon(setting), icons, ink);
                     let tx = card.x + (CARD_TEXT * s).round();
@@ -823,7 +823,7 @@ impl App {
                     let mut detail_x = tx;
                     if setting.key == "info.sync-status" {
                         let color = match &self.sync_view.status {
-                            crate::sync::Status::Error(_) if self.config.sync.ready() => theme.close_hover,
+                            crate::sync::Status::Error(_) if self.config.sync.ready() => theme.error,
                             crate::sync::Status::Syncing | crate::sync::Status::Synced(_) if self.config.sync.ready() => theme.accent,
                             _ if self.config.sync.ready() && self.sync_view.synced.is_some() => theme.accent,
                             _ => theme.text_dim,
@@ -832,7 +832,7 @@ impl App {
                         g.dl.circle(Rect::new(tx, bottom + ((HINT_LINE * s - dot) / 2.0).round(), dot, dot), color);
                         detail_x += (15.0 * s).round();
                     }
-                    let detail_ink = if notice { theme.accent } else if enabled { theme.text_dim } else { theme.text_dim.alpha(0x80) };
+                    let detail_ink = if notice { theme.accent } else if enabled { theme.text_dim } else { theme.disabled() };
                     for (k, text) in lines.iter().enumerate() {
                         let r = Rect::new(detail_x, bottom + k as f32 * (HINT_LINE * s).round(), (tw - (detail_x - tx)).max(1.0), (HINT_LINE * s).round());
                         let y = baseline(g, r, small);
@@ -861,8 +861,8 @@ impl App {
                             let k = controls.switch(item, on);
                             let track = Rect::new(c.right() - (40.0 * s).round(), c.y + ((c.h - (20.0 * s).round()) / 2.0).round(), (40.0 * s).round(), (20.0 * s).round());
                             let round = track.h / 2.0;
-                            let accent = if enabled { theme.accent } else { theme.text_dim.alpha(0x80) };
-                            let off_ink = if enabled { theme.text_dim } else { theme.text_dim.alpha(0x80) };
+                            let accent = if enabled { theme.accent } else { theme.disabled() };
+                            let off_ink = if enabled { theme.text_dim } else { theme.disabled() };
                             let alpha = |color: Color, amount: f32| color.alpha((amount.clamp(0.0, 1.0) * (color.0 >> 24) as f32).round() as u8);
                             if enabled && hot == Some(item) {
                                 g.dl.round_rect(track, theme.button_hover, round);
@@ -1015,7 +1015,7 @@ impl App {
         let editor = &self.config_editor;
         let theme = self.theme;
         let (mx, my) = self.layer_mouse(Owner::Base);
-        let warning = Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 });
+        let warning = theme.error;
         let line = s.round().max(1.0);
         let radius = 5.0 * s;
         g.dl.set_clip(Some(area));
@@ -1058,7 +1058,7 @@ impl App {
         let ui = FontStyle::new(FontFamily::Ui, (12.0 * s).round(), true);
         let mono = FontStyle::new(FontFamily::Mono, (13.0 * s).round(), false);
         let line_width = s.round().max(1.0);
-        let warning = Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 });
+        let warning = theme.error;
         g.dl.set_clip(Some(view.frame));
         g.dl.round_rect(view.frame, theme.overlay, 6.0 * s);
         g.dl.outline(view.frame, if focused { theme.accent } else { theme.overlay_border }, 6.0 * s, line_width);

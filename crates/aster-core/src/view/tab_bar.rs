@@ -151,10 +151,10 @@ impl App {
                     g.dl.rect(Rect::new(text_x + w + 1.0, field.y + ((field.h - caret_h) / 2.0).round(), (1.0 * s).round().max(1.0), caret_h), theme.accent);
                 }
                 None if paint.pinned && locked => centered(g, r, "\u{E72E}", lock, theme.accent),
-                None if paint.pinned && state.is_some() => draw_program_state(&mut g.dl, &mut self.busy, state.unwrap(), r, s, theme.accent),
+                None if paint.pinned && state.is_some() => draw_program_state(&mut g.dl, &mut self.busy, state.unwrap(), r, s, theme),
                 None if paint.pinned && checking => draw_busy_spinner(&mut g.dl, &mut self.busy, r, s, theme.accent),
                 None if paint.pinned && watched => draw_waiting_ring(&mut g.dl, r, s, theme.accent),
-                None if paint.pinned => self.draw_pinned_tab(g, r, ui, &paint, active, if frame.needs_input { Some(Color::rgb(0xe0823d)) } else { frame.activity.then_some(theme.accent) }),
+                None if paint.pinned => self.draw_pinned_tab(g, r, ui, &paint, active, if frame.needs_input { Some(theme.waiting) } else { frame.activity.then_some(theme.accent) }),
                 None => {
                     let mut x = text_x;
                     if locked && text_end - x >= 14.0 * s {
@@ -162,7 +162,7 @@ impl App {
                         x += (19.0*s).round();
                     }
                     if let Some(state) = state.filter(|_| text_end - x >= 16.0 * s) {
-                        draw_program_state(&mut g.dl, &mut self.busy, state, Rect::new(x, r.y, 14.0*s, r.h), s, theme.accent);
+                        draw_program_state(&mut g.dl, &mut self.busy, state, Rect::new(x, r.y, 14.0*s, r.h), s, theme);
                         x += (20.0*s).round();
                     } else if (checking || watched) && text_end - x >= 16.0 * s {
                         let area = Rect::new(x, r.y, 14.0 * s, r.h);
@@ -176,7 +176,7 @@ impl App {
                     let needs_input = frame.needs_input;
                     if (frame.activity || needs_input) && state != Some(ProgramState::Waiting) {
                         let d = (6.0 * s).round();
-                        g.dl.circle(Rect::new(x, r.y + ((r.h - d) / 2.0).round(), d, d), if needs_input { Color::rgb(0xe0823d) } else { theme.accent });
+                        g.dl.circle(Rect::new(x, r.y + ((r.h - d) / 2.0).round(), d, d), if needs_input { theme.waiting } else { theme.accent });
                         x += d + (6.0 * s).round();
                     }
                     if let Some((label, tint)) = &paint.badge {
@@ -201,7 +201,7 @@ impl App {
                 let track = Rect::new(r.x + (10.0 * s).round(), r.bottom() - (4.0 * s).round(), r.w - (20.0 * s).round(), (2.0 * s).round().max(1.0));
                 let (fraction, ink) = match progress.state {
                     ProgressState::Normal => (f32::from(progress.percent) / 100.0, theme.accent),
-                    ProgressState::Error => (1.0, theme.close_hover),
+                    ProgressState::Error => (1.0, theme.error),
                     ProgressState::Paused => (f32::from(progress.percent) / 100.0, theme.text_dim),
                     ProgressState::Indeterminate => (1.0, theme.accent.alpha(0x80)),
                 };

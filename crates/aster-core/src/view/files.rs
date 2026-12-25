@@ -7,7 +7,7 @@ use crate::layers::Layer;
 use crate::motion::POP;
 use crate::panes::PaneId;
 use crate::primary_selection::Field;
-use aster_gfx::render::{Color, Rect};
+use aster_gfx::render::Rect;
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use std::time::Instant;
 use super::{G_CLOSE, draw_busy_spinner, baseline, centered};
@@ -138,7 +138,7 @@ impl App {
             g.dl.set_clip(None);
         }
         if matches!(page.prompt, Some(Prompt::Delete { .. })) {
-            g.dl.outline(geo.path, Color::rgb(0xD9534F), radius, line);
+            g.dl.outline(geo.path, theme.error, radius, line);
         }
         field(g, geo.filter, &page.query, t("Filter"), page.prompt.is_none() && page.crumb.is_none(), Field::FileFilter(page.pane));
 
@@ -156,7 +156,8 @@ impl App {
         let mut visible = 0;
         for (row, r) in &geo.rows {
             let r = *r;
-            if page.selected_row(*row) {
+            let selected = page.selected_row(*row);
+            if selected {
                 g.dl.round_rect(r, theme.accent.alpha(0x30), radius);
             } else if let Some(fill) = hover_fill(&self.hover_state.files, *row, now, theme.button_hover) {
                 g.dl.round_rect(r, fill, radius);
@@ -164,12 +165,12 @@ impl App {
             let y = baseline(g, r, ui);
             let icon = Rect::new(r.x + (14.0 * s).round(), r.y + ((r.h - 14.0 * s) / 2.0).round(), (16.0 * s).round(), (14.0 * s).round());
             if page.is_up(*row) {
-                centered(g, icon, "\u{E74A}", icons, theme.text_dim);
+                centered(g, icon, "\u{E74A}", icons, theme.hint(selected));
                 g.text(name_x, y, crate::files::UP, ui, theme.text, r.w);
                 continue;
             }
             let Some(entry) = page.entry(*row) else { continue };
-            centered(g, icon, if entry.dir { "\u{E8B7}" } else { "\u{E8A5}" }, icons, if entry.dir { theme.accent } else { theme.text_dim });
+            centered(g, icon, if entry.dir { "\u{E8B7}" } else { "\u{E8A5}" }, icons, if entry.dir { theme.accent_ink(selected) } else { theme.hint(selected) });
             let name_w = (geo.columns[0].1.right() - name_x - 8.0 * s).max(0.0);
             let link;
             let name = if entry.link {
@@ -183,7 +184,7 @@ impl App {
                 let Some(text) = text else { continue };
                 let w = (g.measure(text, small) + 1.0).min(column.w - 10.0 * s);
                 let y = baseline(g, r, small);
-                g.text(column.right() - w - 10.0 * s, y, text, small, theme.text_dim, w);
+                g.text(column.right() - w - 10.0 * s, y, text, small, theme.hint(selected), w);
             }
         }
         self.file_labels.truncate(visible);
@@ -191,7 +192,7 @@ impl App {
         let status = if page.loading && page.entries.is_empty() {
             Some((t("Loading").to_owned(), theme.text_dim))
         } else if let Some(e) = &page.error {
-            Some((e.clone(), Color::rgb(0xD9534F)))
+            Some((e.clone(), theme.error))
         } else if page.rows() == 0 {
             Some((if page.query.is_empty() { t("This folder is empty").to_owned() } else { t("Nothing matches the filter").to_owned() }, theme.text_dim))
         } else {
@@ -233,13 +234,13 @@ impl App {
             let fraction = self.busy.progress(ProgressBar::Transfer(*id), target);
             let color = match &t.state {
                 TransferState::Editing { .. } => theme.accent,
-                TransferState::Failed(_) => Color::rgb(0xD9534F),
+                TransferState::Failed(_) => theme.error,
                 _ => theme.text_dim,
             };
             let state = format!("{}  ·  {}", t.description(), t.action_label());
             g.dl.round_rect(bar, theme.overlay_border, bar.h / 2.0);
             if fraction > 0.0 {
-                g.dl.round_rect(Rect::new(bar.x, bar.y, (bar.w * fraction).max(bar.h), bar.h), if matches!(t.state, TransferState::Failed(_)) { Color::rgb(0xD9534F) } else { theme.accent }, bar.h / 2.0);
+                g.dl.round_rect(Rect::new(bar.x, bar.y, (bar.w * fraction).max(bar.h), bar.h), if matches!(t.state, TransferState::Failed(_)) { theme.error } else { theme.accent }, bar.h / 2.0);
             }
             let y = r.y + (17.0 * s).round();
             let arrow = if t.edit { "\u{270E}" } else if t.upload { "\u{2191}" } else { "\u{2193}" };
@@ -322,7 +323,7 @@ impl App {
             let arrow = if transfer.edit { "✎" } else if transfer.upload { "↑" } else { "↓" };
             let label = format!("{arrow} {}  ·  {}", transfer.name, transfer.host);
             g.text(x, row.details.y + (17.0 * s).round(), &label, ui, theme.text, w);
-            let color = if matches!(transfer.state, TransferState::Failed(_)) { Color::rgb(0xD9534F) } else { theme.text_dim };
+            let color = if matches!(transfer.state, TransferState::Failed(_)) { theme.error } else { theme.hint(selected == Some(row.id)) };
             g.text(x, row.details.y + (34.0 * s).round(), &transfer.description(), small, color, w);
             let bar = Rect::new(x, row.details.bottom() - (6.0 * s).round(), w, (2.0 * s).round().max(1.0));
             if matches!(transfer.state, TransferState::Running) {

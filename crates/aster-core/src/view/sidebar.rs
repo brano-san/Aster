@@ -71,7 +71,7 @@ impl App {
             let font = if depth == 0.0 { bold } else { ui };
             let y = baseline(g, r, font);
             g.text(x, y, &row.title, font, if row.active || depth == 0.0 { theme.text } else { theme.text_dim }, (r.right() - x - 16.0 * s).max(0.0));
-            if row.activity || row.needs_input { g.dl.circle(Rect::new(r.right() - 11.0 * s, r.y + r.h * 0.5 - 3.0 * s, 6.0 * s, 6.0 * s), if row.needs_input { Color::rgb(0xe0823d) } else { theme.accent }); }
+            if row.activity || row.needs_input { g.dl.circle(Rect::new(r.right() - 11.0 * s, r.y + r.h * 0.5 - 3.0 * s, 6.0 * s, 6.0 * s), if row.needs_input { theme.waiting } else { theme.accent }); }
         }
         g.dl.set_clip(None);
     }
@@ -200,7 +200,7 @@ impl App {
         if max_scroll > 0 && visible > 0 {
             let height = (geo.list.h * visible as f32 / browser.rows.len() as f32).max(12.0 * s);
             let y = (geo.list.y + (geo.list.h - height) * scroll / max_scroll as f32).round();
-            g.dl.round_rect(Rect::new(geo.rect.right() - 4.0 * s, y, 2.0 * s, height), theme.text_dim.alpha(0x80), s);
+            g.dl.round_rect(Rect::new(geo.rect.right() - 4.0 * s, y, 2.0 * s, height), theme.text_dim.alpha(0xB0), s);
         }
         g.dl.set_clip(None);
     }
