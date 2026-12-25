@@ -25,9 +25,9 @@ fn remote_names_become_safe_local_names() {
     assert_eq!(safe_name("trailing. ", true), "trailing");
     assert_eq!(local_name("/tmp/notes.txt"), "notes.txt");
     assert_eq!(local_name("/"), "download");
-    for name in ["a:b?.log", "aux", "trailing. ", r"dev\x2ddisk", "a\u{1b}b"] { assert_eq!(safe_name(name, false), name); }
+    for name in ["a:b?.log", "aux", "trailing. ", r"dev\x2ddisk"] { assert_eq!(safe_name(name, false), name); }
     for name in ["", ".", ".."] { assert_eq!(safe_name(name, false), "download"); }
-    assert_eq!(safe_name("a/b\0c", false), "a_b_c");
+    assert_eq!(safe_name("a/b\0c\u{1b}d\n", false), "a_b_c_d_");
 }
 
 #[test]

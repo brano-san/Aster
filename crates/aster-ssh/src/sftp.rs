@@ -157,7 +157,7 @@ pub fn local_name(remote: &str) -> String {
 
 pub(super) fn safe_name(name: &str, windows: bool) -> String {
     if !windows {
-        return if remote_component(name) { name.to_owned() } else if matches!(name, "" | "." | "..") { "download".into() } else { name.replace(['/', '\0'], "_") };
+        return if matches!(name, "" | "." | "..") { "download".into() } else { name.replace(|c: char| c == '/' || c.is_control(), "_") };
     }
     let name: String = name.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
     let name = name.trim_end_matches(['.', ' ']).to_owned();
