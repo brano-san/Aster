@@ -130,12 +130,16 @@ fn portal_activation_follows_the_first_remaining_window() {
     let (tx, rx) = mpsc::channel();
     let mut windows = vec![3, 5, 6];
     let mut targets = Vec::new();
+    let mut summoned = Vec::new();
     for _ in 0..4 {
         tx.send(()).unwrap();
-        dispatch_hotkeys(&rx, &windows, |id| targets.push(*id));
+        tx.send(()).unwrap();
+        summoned.push(dispatch_hotkeys(&rx, &windows, |id| targets.push(*id)));
         if !windows.is_empty() { windows.remove(0); }
     }
-    assert_eq!(targets, [3, 5, 6]);
+    assert_eq!(targets, [3, 3, 5, 5, 6, 6]);
+    assert_eq!(summoned, [false, false, false, true]);
+    assert!(!dispatch_hotkeys(&rx, &windows, |_| unreachable!()));
 }
 
 #[test]

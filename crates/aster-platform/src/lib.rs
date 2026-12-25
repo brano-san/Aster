@@ -217,6 +217,7 @@ pub trait WindowHandler<W: WindowSystem> {
         }
     }
     fn background_woken(&mut self) -> bool { false }
+    fn background_hotkey(&self) -> Option<(aster_core::input::Key, aster_core::input::Mods)> { None }
     fn created(&mut self, window: &W::Window, restored: bool) -> aster_core::config::StartState;
     fn created_for(&mut self, window: &W::Window, restored: bool, _request: Option<OpenId>) -> aster_core::config::StartState {
         self.created(window, restored)

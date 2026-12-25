@@ -726,6 +726,9 @@ impl WindowSystem for LinuxWindows {
             end_waker.wake();
         });
         let mut app = Loop { handler, nodes: Vec::new(), commands, waiting, shortcut: None, hotkey_tx, hotkeys, notification_tx, notification_events, notification_waker: waker, accessibility, accessibility_actions, accessibility_refresh, transfers: Transfers::default(), pending: self.pending.clone(), next_id: 1, mods: ModifiersState::empty(), locks: 0, keyboard_locks: crate::keyboard_locks::KeyboardLocks::start(self.event_loop.owned_display_handle()), started: false, error: None, monitors: Vec::new(), next_monitor_scan: None, setting_changes, settings: Rc::default(), session_ended };
+        if let Some(key) = app.waiting.as_ref().and_then(|_| app.handler.background_hotkey()) {
+            app.commands.borrow_mut().push(Command::Shortcut(Some(key), Box::new(|bound| if !bound { tracing::warn!("global hotkey is unavailable before the first window opens"); })));
+        }
         self.event_loop.run_on_demand_ext().ok_or_else(|| PlatformError::new(-1, "event loop cannot run on demand"))?.run_app_on_demand(&mut app).map_err(|e| PlatformError::new(-1, format!("event loop: {e}")))?;
         app.error.map_or(Ok(()), Err)
     }
@@ -736,10 +739,15 @@ fn startup_error(error: PlatformError, running: bool) -> Option<PlatformError> {
     (!running).then_some(error)
 }
 
-fn dispatch_hotkeys<T>(events: &mpsc::Receiver<()>, windows: &[T], mut activate: impl FnMut(&T)) {
+fn dispatch_hotkeys<T>(events: &mpsc::Receiver<()>, windows: &[T], mut activate: impl FnMut(&T)) -> bool {
+    let mut summoned = false;
     for () in events.try_iter() {
-        if let Some(window) = windows.first() { activate(window); }
+        match windows.first() {
+            Some(window) => activate(window),
+            None => summoned = true,
+        }
     }
+    summoned
 }
 
 struct Node {
@@ -1289,10 +1297,10 @@ impl<H: WindowHandler<LinuxWindows>> ApplicationHandler for Loop<H> {
                 self.handler.event(&node.window, event.clone());
             }
         }
-        if self.waiting.is_some() && self.handler.background_woken() {
+        let woken = self.waiting.is_some() && self.handler.background_woken();
+        if dispatch_hotkeys(&self.hotkeys, &self.nodes, |node| self.handler.event(&node.window, Event::GlobalHotkey)) || woken {
             self.commands.borrow_mut().extend(self.waiting.take().map(|opts| Command::Open(opts, None)));
         }
-        dispatch_hotkeys(&self.hotkeys, &self.nodes, |node| self.handler.event(&node.window, Event::GlobalHotkey));
         for (window, event) in self.notification_events.try_iter() {
             let Some(window) = self.handler.notification_event(window, &event) else { continue };
             if let Some(node) = self.nodes.iter().find(|node| node.window.id == window) {

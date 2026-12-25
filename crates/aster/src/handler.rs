@@ -3223,6 +3223,10 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         self.launches.queue_background() || !self.waiting_queries.is_empty() || self.launches.startup.as_ref().is_some_and(|r| r.command == crate::cli::Command::Window)
     }
 
+    fn background_hotkey(&self) -> Option<(aster_core::input::Key, aster_core::input::Mods)> {
+        Chord::parse(&self.config.appearance.global_hotkey).map(|chord| (chord.key, chord.mods))
+    }
+
     fn created(&mut self, window: &Win<P>, restored: bool) -> StartState {
         self.created_for(window, restored, None)
     }
