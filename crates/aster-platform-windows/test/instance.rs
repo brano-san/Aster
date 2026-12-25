@@ -166,3 +166,18 @@ fn timed_out_read_drains_before_event_reuse() {
     pipe.read_exact(&mut data).unwrap();
     assert_eq!(data, *b"x");
 }
+
+#[test]
+fn the_listener_outlives_failures_to_open_the_next_pipe() {
+    let mut failures = 3;
+    let pauses = std::cell::RefCell::new(Vec::new());
+    let opened = reopen(|| {
+        if failures == 0 { return Ok("pipe"); }
+        failures -= 1;
+        Err(io::Error::from_raw_os_error(1450))
+    }, |delay| pauses.borrow_mut().push(delay.as_millis()));
+    assert_eq!(opened.unwrap(), "pipe");
+    assert_eq!(*pauses.borrow(), [1, 2, 4]);
+    let refused = reopen(|| Err::<(), _>(io::ErrorKind::InvalidInput.into()), |_| panic!());
+    assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}

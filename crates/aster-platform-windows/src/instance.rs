@@ -91,13 +91,13 @@ impl DelegatedScope {
     }
 }
 
-fn create(name: &str, first: bool) -> Option<File> {
+fn create(name: &str, first: bool) -> io::Result<File> {
     let access = FILE_FLAG_OVERLAPPED | PIPE_ACCESS_DUPLEX;
     let flags = if first { access | FILE_FLAG_FIRST_PIPE_INSTANCE } else { access };
-    let security = Security::current_user().ok()?;
+    let security = Security::current_user()?;
     let handle = unsafe { CreateNamedPipeW(&HSTRING::from(name), flags, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, 0, 64 * 1024, 0, Some(&security.attributes())) };
-    if handle == INVALID_HANDLE_VALUE || handle.is_invalid() { return None; }
-    Some(unsafe { File::from_raw_handle(handle.0) })
+    if handle == INVALID_HANDLE_VALUE || handle.is_invalid() { return Err(io::Error::last_os_error()); }
+    Ok(unsafe { File::from_raw_handle(handle.0) })
 }
 
 #[cfg(test)]
@@ -118,15 +118,24 @@ pub fn listen_queries(wake: Arc<dyn Fn() + Send + Sync>, queries: QuerySink) -> 
     listen_inner(name(), false, wake, Some(queries))
 }
 
+fn reopen<T>(mut open: impl FnMut() -> io::Result<T>, pause: impl Fn(Duration)) -> io::Result<T> {
+    let mut retry = aster_platform::accept::AcceptRetry::default();
+    loop {
+        let opened = retry.poll(|| open().map(Some), &pause, |kind| tracing::warn!("instance listener deferred: {kind}"))?;
+        if let Some(pipe) = opened { return Ok(pipe); }
+    }
+}
+
 fn listen_inner(name: String, private: bool, wake: Arc<dyn Fn() + Send + Sync>, queries: Option<QuerySink>) -> Option<wire::LaunchInbox> {
     let owner = InstanceOwner::current().ok()?;
-    let mut file = PipeIo::timed(create(&name, true)?, 30_000).ok()?;
+    let mut file = PipeIo::timed(create(&name, true).ok()?, 30_000).ok()?;
     let server = wire::Server::default();
     let (tx, rx) = wire::launch_channel();
     let thread = if private { "aster-defterm-instance" } else { "aster-instance" };
     let spawned = std::thread::Builder::new().name(thread.into()).spawn(move || loop {
         let connected = file.accept().is_ok();
-        let Some(next) = create(&name, false).and_then(|f| PipeIo::timed(f, 30_000).ok()) else { return };
+        let Ok(next) = reopen(|| create(&name, false).and_then(|file| PipeIo::timed(file, 30_000)), std::thread::sleep)
+            .inspect_err(|error| tracing::error!("instance listener stopped: {error}")) else { return };
         let client = std::mem::replace(&mut file, next);
         if !connected || !owner.accepts(client.handle()).unwrap_or(false) { continue; }
         server.serve(client, tx.clone(), queries.clone(), wake.clone(), |pipe, timeout| { pipe.set_timeout(timeout); Ok(()) });
