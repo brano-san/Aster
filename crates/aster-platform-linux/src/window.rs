@@ -170,7 +170,10 @@ impl LinuxWindow {
 
     fn track_edge(&self, x: f32, y: f32) {
         let (w, h) = self.size.get();
-        let edge = if self.frame.get() != WindowFrame::System && self.free_size() { resize_edge(x, y, (w as f32, h as f32), RESIZE_BORDER * self.scale.get()) } else { None };
+        self.set_edge(if self.frame.get() != WindowFrame::System && self.free_size() { resize_edge(x, y, (w as f32, h as f32), RESIZE_BORDER * self.scale.get()) } else { None });
+    }
+
+    fn set_edge(&self, edge: Option<ResizeDirection>) {
         if edge == self.edge.replace(edge) {
             return;
         }
@@ -1245,7 +1248,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                 handler.event(w, Event::MouseMove { x, y });
             }
             WindowEvent::PointerLeft { .. } => {
-                w.edge.set(None);
+                w.set_edge(None);
                 handler.event(w, Event::MouseLeave);
             }
             WindowEvent::PointerButton { state, position, button, .. } => {
