@@ -49,7 +49,7 @@ pub struct Target { pub cwd: Option<PathBuf>, pub pid: Option<u32>, pub fallback
 pub struct Change { pub status: [u8; 2], pub path: PathBuf, pub old: Option<PathBuf> }
 
 pub enum Job { List(Target), Patch(PathBuf, Change) }
-pub enum ResultData { Files(PathBuf, Vec<Change>), Patch(Vec<String>) }
+pub enum ResultData { NoRepository, Files(PathBuf, Vec<Change>), Patch(Vec<String>) }
 
 pub(crate) struct Viewer {
     target: Target,

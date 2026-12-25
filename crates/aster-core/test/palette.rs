@@ -253,7 +253,7 @@ fn the_palette_hands_a_query_over_to_the_settings_search() {
     a.refresh_dynamic_commands();
     assert_eq!(labels(&a), [row]);
     a.overlay.as_mut().unwrap().set_query("ctrl-shift-p");
-    a.on_key(crate::input::Key::Enter, crate::input::Mods::default());
+    a.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
     let page = a.settings.as_ref().unwrap();
     assert!(a.overlay.is_none() && page.query == "ctrl-shift-p" && page.searching());
     assert_eq!(page.shortcut(page.shown[0]), Some(Action::CommandSelector));

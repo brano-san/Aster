@@ -45,7 +45,7 @@ impl App {
         if self.mru.selection().is_some() && !self.startup_locked() { Owner::Switcher } else { self.pointer_owner() }
     }
 
-    fn startup_locked(&self) -> bool {
+    pub(crate) fn startup_locked(&self) -> bool {
         self.vault_prompt.as_ref().is_some_and(|dialog| dialog.kind == crate::vault_settings::DialogKind::Startup)
     }
 

@@ -58,11 +58,11 @@ fn a_shortcut_that_cannot_work_says_so_and_stays_out_of_the_program() {
     let pane = a.focused_pane().unwrap();
     a.panes.get_mut(&pane).unwrap().pending = None;
     a.take_effects();
-    a.on_key(Key::Enter, Mods { ctrl: true, alt: true, ..Mods::NONE });
+    a.on_event(crate::input::Event::Key { key: Key::Enter, mods: Mods { ctrl: true, alt: true, ..Mods::NONE }, pressed: true });
     assert_eq!(a.tab_toast.as_ref().unwrap().text, "“Maximize the active pane” is not available here");
     assert!(!a.take_effects().iter().any(|effect| matches!(effect, crate::app::Effect::Write { .. })));
     a.split_with(Side::Right, a.default_profile().unwrap());
     a.tab_toast = None;
-    a.on_key(Key::Enter, Mods { ctrl: true, alt: true, ..Mods::NONE });
+    a.on_event(crate::input::Event::Key { key: Key::Enter, mods: Mods { ctrl: true, alt: true, ..Mods::NONE }, pressed: true });
     assert!(a.tab_toast.is_none() && a.tabs[a.active].zoomed.is_some());
 }
