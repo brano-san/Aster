@@ -270,7 +270,8 @@ fn assert_hidden(app: &mut App, surface: &str) {
 fn secrets_never_enter_the_tree() {
     use crate::vault_settings::{AfterUnlock, DialogKind};
     let entry = || crate::settings::VaultEntry { kind: aster_vault::SecretKind::Other, key: "sudo:host".into(), label: "sudo:host".into() };
-    let prompts: [(&str, fn(&mut App)); 2] = [("startup", App::prompt_config_unlock), ("access", |app| app.prompt_vault_access(None))];
+    type Prompt = (&'static str, fn(&mut App));
+    let prompts: [Prompt; 2] = [("startup", App::prompt_config_unlock), ("access", |app| app.prompt_vault_access(None))];
     for (name, open) in prompts {
         let (mut app, _) = surface();
         open(&mut app);
