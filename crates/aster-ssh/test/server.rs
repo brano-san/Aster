@@ -485,7 +485,7 @@ pub struct Fs {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PublishFault { LostOpen, LostTruncate, LostRename, LostInstall, ModeChanged, ShortSource, Overwrite, Install, Write, DirectoryDenied, ReadOnly, ForeignOwner, Cleanup, Restore, NewMode }
+pub enum PublishFault { LostOpen, LostTruncate, LostRename, LostInstall, ModeChanged, ShortSource, Overwrite, Install, Write, DirectoryDenied, ReadOnly, ForeignOwner, Cleanup, Restore, NewMode, SpecialMode, Replaced, Unanswered }
 
 impl Fs {
     pub fn new(root: PathBuf) -> Self {
@@ -585,6 +585,7 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn setstat(&mut self, id: u32, path: String, attrs: russh_sftp::protocol::FileAttributes) -> Result<russh_sftp::protocol::Status, Self::Error> {
+        if self.publish_fault == Some(PublishFault::SpecialMode) && attrs.permissions != Some(0o7755) { return Err(Self::Error::Failure); }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -716,6 +717,7 @@ impl russh_sftp::server::Handler for Fs {
         }
         if path == "/conf" && self.publish_fault == Some(PublishFault::ModeChanged) { attrs.permissions = Some(0o100644); }
         if path == "/conf" && self.publish_fault == Some(PublishFault::ReadOnly) { attrs.permissions = Some(0o100444); }
+        if path == "/conf" && self.publish_fault == Some(PublishFault::SpecialMode) { attrs.permissions = Some(0o107755); }
         if self.publish_fault == Some(PublishFault::ForeignOwner) {
             attrs.uid = Some(if path == "/conf" { 1050 } else { 1000 });
             attrs.gid = Some(1000);
@@ -750,6 +752,10 @@ impl russh_sftp::server::Handler for Fs {
         }
         if self.publish_fault == Some(PublishFault::ModeChanged) {
             self.publish_fault = Some(PublishFault::ReadOnly);
+        }
+        if self.publish_fault == Some(PublishFault::Unanswered) { return Err(Self::Error::ConnectionLost); }
+        if self.publish_fault == Some(PublishFault::Replaced) && newpath == "/conf" && self.local(&newpath)?.exists() {
+            std::fs::write(self.local(&newpath)?, b"changed elsewhere").map_err(code)?;
         }
         if self.publish_fault.is_some() && self.local(&newpath)?.exists() { return Err(Self::Error::Failure); }
         if self.publish_fault == Some(PublishFault::Restore) && oldpath.contains(".aster-backup-") { return Err(Self::Error::Failure); }

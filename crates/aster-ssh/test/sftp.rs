@@ -1534,6 +1534,42 @@ async fn lost_rename_reply_requires_reconciliation() {
     lost_publication(PublishFault::LostInstall, b"saved").await;
 }
 
+async fn publish_new(fault: PublishFault) -> (std::path::PathBuf, Result<bool, crate::sftp_publish::SaveError>) {
+    let root = temp_ssh_dir();
+    std::fs::write(root.join("conf"), b"old").unwrap();
+    let mut fs = Fs::new(root.clone());
+    fs.publish_fault = Some(fault);
+    let (files, _) = channel_files(fs, transfer_slots()).await;
+    let result = crate::sftp_publish::publish(&files.session, "/conf", &CancellationToken::new(), async |file| file.write_all(b"new").await.map_err(|e| e.to_string())).await;
+    (root, result)
+}
+
+#[tokio::test]
+async fn an_unanswered_replacement_keeps_the_uploaded_copy() {
+    let (root, result) = publish_new(PublishFault::Unanswered).await;
+    assert_eq!(result.unwrap_err().risk, SaveRisk::Indeterminate);
+    assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"old");
+    let copy = std::fs::read_dir(&root).unwrap().flatten().map(|entry| entry.path()).find(|path| path.file_name().unwrap().to_string_lossy().contains(".aster-upload-")).unwrap();
+    assert_eq!(std::fs::read(copy).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn a_file_changed_before_the_backup_is_not_replaced() {
+    let (root, result) = publish_new(PublishFault::Replaced).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.risk, SaveRisk::Unchanged);
+    assert!(error.message.contains("target changed during upload"), "{}", error.message);
+    assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"changed elsewhere");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn a_replaced_file_keeps_its_special_mode_bits() {
+    let (root, result) = publish_new(PublishFault::SpecialMode).await;
+    assert!(!result.unwrap());
+    assert_eq!(std::fs::read(root.join("conf")).unwrap(), b"new");
+}
+
 #[tokio::test]
 async fn partial_tree_removal_invalidates_open_edit() {
     let root = temp_ssh_dir();
