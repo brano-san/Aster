@@ -153,6 +153,8 @@
 "Cannot write {file}" = "Не удалось записать {file}"
 "Cannot list the styles of {family}: {error}" = "Не удалось получить начертания шрифта {family}: {error}"
 "Cannot write {file}: {error}" = "Не удалось записать {file}: {error}"
+"Another Aster is running. Tabs opened here will not be saved." = "Уже запущен другой Aster. Вкладки, открытые здесь, не сохранятся."
+"Safe mode: extensions are off and tabs will not be saved" = "Безопасный режим: расширения отключены, вкладки не сохранятся"
 "Cannot read session.json. Saving to {file} until the next launch." = "Не удалось прочитать session.json. До следующего запуска сессия сохраняется в {file}."
 "Saved {path}" = "Сохранено в {path}"
 "Saved {file} to {path}" = "Файл {file} сохранён в {path}"

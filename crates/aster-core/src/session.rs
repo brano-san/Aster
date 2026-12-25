@@ -12,6 +12,11 @@ pub fn recovery_warning(file: &str) -> String {
     crate::i18n::tf("Cannot read session.json. Saving to {file} until the next launch.", &[("file", file)])
 }
 
+pub fn unsaved_warning(safe_mode: bool) -> &'static str {
+    if safe_mode { crate::i18n::t("Safe mode: extensions are off and tabs will not be saved") }
+    else { crate::i18n::t("Another Aster is running. Tabs opened here will not be saved.") }
+}
+
 impl App {
     pub fn warn_session_recovery(&mut self, text: String) {
         self.toast(text, std::time::Duration::from_secs(8));

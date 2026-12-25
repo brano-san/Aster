@@ -569,7 +569,7 @@ impl<P: Platform> Handler<P> {
         }, move |update| events.post(StoreEvent::Vault(update)))?;
         let restore = encrypted || config.terminal.recover_tabs || config.terminal.persistent_sessions || crate::update::restarted();
         let (session_destination, saved) = if let Some(path) = crate::session_path::<P>().filter(|_| !capturing()) {
-            let (destination, saved) = crate::session_store::load(path, restore, encrypted || config.terminal.remember_closed_tabs, |path| std::fs::read_to_string(path));
+            let (destination, saved) = crate::session_store::open(path, restore, encrypted || config.terminal.remember_closed_tabs);
             (Some(destination), saved)
         } else { (None, SessionState::default()) };
         let recent = saved.recent;
@@ -2212,7 +2212,7 @@ impl<P: Platform> Handler<P> {
         if !self.config.terminal.persistent_sessions || self.restarting || self.restart_preparing || self.closing_session
             || self.config_startup != ConfigStartup::Ready || capturing() || self.windows.is_empty() { return; }
         if self.checkpoint.is_none() {
-            let Some(path) = self.session_destination.as_ref().map(|d| d.path().to_owned()) else { return };
+            let Some(path) = self.session_destination.as_ref().and_then(|d| d.path()).map(std::path::Path::to_owned) else { return };
             let events = self.store_events.clone();
             match crate::session_store::Store::start(move |state| crate::session_store::persist(&path, state),
                 move |revision, error| events.post(StoreEvent::Checkpoint(revision, error))) {
@@ -2232,7 +2232,7 @@ impl<P: Platform> Handler<P> {
 
     fn save_session(&mut self) -> bool {
         if capturing() || self.config_startup != ConfigStartup::Ready || self.windows.is_empty() { return true; }
-        let Some(path) = self.session_destination.as_ref().map(|d| d.path().to_owned()) else { return true };
+        let Some(path) = self.session_destination.as_ref().and_then(|d| d.path()).map(std::path::Path::to_owned) else { return true };
         self.retry_save = false;
         let closing = if self.final_save.is_none() {
             crate::restart::Closing::take(self.windows.iter_mut().map(|(&id, s)| (id, &mut s.app)))
@@ -3325,8 +3325,9 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         app.set_can_elevate(P::can_elevate());
         app.set_recent(self.recent.clone());
         let first = self.windows.is_empty();
+        let warn = first && self.geometry_window.is_none();
         if first { self.geometry_window = Some(window.id()); }
-        if first {
+        if warn {
             if let Some(text) = self.session_destination.as_ref().and_then(|d| d.warning()) {
                 app.warn_session_recovery(text);
             }

@@ -96,26 +96,51 @@ pub fn saved_windows(windows: impl Iterator<Item = aster_core::session::WindowSt
 pub enum Destination {
     Primary(std::path::PathBuf),
     Recovery(std::path::PathBuf),
+    Unowned,
 }
 
 impl Destination {
-    pub fn path(&self) -> &Path {
-        match self { Self::Primary(path) | Self::Recovery(path) => path }
+    pub fn path(&self) -> Option<&Path> {
+        match self { Self::Primary(path) | Self::Recovery(path) => Some(path), Self::Unowned => None }
     }
 
     pub fn warning(&self) -> Option<String> {
         match self {
             Self::Primary(_) => None,
             Self::Recovery(path) => Some(aster_core::session::recovery_warning(&path.file_name()?.to_string_lossy())),
+            Self::Unowned => Some(aster_core::session::unsaved_warning(crate::safe_mode()).into()),
         }
     }
 
     pub fn restart_path(&self) -> Option<&Path> {
-        match self { Self::Primary(path) => Some(path), Self::Recovery(_) => None }
+        match self { Self::Primary(path) => Some(path), Self::Recovery(_) | Self::Unowned => None }
     }
 }
 
-pub fn load(path: std::path::PathBuf, restore: bool, closed: bool, read: impl FnOnce(&Path) -> io::Result<String>) -> (Destination, SessionState) {
+fn claim(path: &Path, mut pause: impl FnMut(Duration)) -> io::Result<Option<std::fs::File>> {
+    #[cfg(windows)]
+    use aster_platform_windows::config_lock::try_lock;
+    #[cfg(target_os = "linux")]
+    use aster_platform_linux::config_lock::try_lock;
+    let lock = path.with_extension("lock");
+    for _ in 0..20 {
+        if let Some(owner) = try_lock(&lock)? { return Ok(Some(owner)); }
+        pause(Duration::from_millis(10));
+    }
+    try_lock(&lock)
+}
+
+pub fn open(path: std::path::PathBuf, restore: bool, closed: bool) -> (Destination, SessionState) {
+    static OWNER: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    match claim(&path, std::thread::sleep) {
+        Ok(Some(owner)) => { let _ = OWNER.set(owner); }
+        Ok(None) => return (Destination::Unowned, SessionState::default()),
+        Err(error) => tracing::warn!("session owner not checked: {error}"),
+    }
+    load(path, restore, closed, |path| std::fs::read_to_string(path))
+}
+
+fn load(path: std::path::PathBuf, restore: bool, closed: bool, read: impl FnOnce(&Path) -> io::Result<String>) -> (Destination, SessionState) {
     let result = match read(&path) {
         Ok(text) => parse_startup(&text, restore, closed).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SessionState::default()),

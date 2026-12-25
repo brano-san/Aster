@@ -72,16 +72,16 @@ fn failed_startup_read_preserves_previous_snapshot() {
         assert_eq!(state, SessionState::default());
         assert!(destination.restart_path().is_none());
         assert!(destination.warning().is_some());
-        persist(destination.path(), &state).unwrap();
-        save(destination.path(), &mut drag_state()).unwrap();
+        persist(destination.path().unwrap(), &state).unwrap();
+        save(destination.path().unwrap(), &mut drag_state()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert_eq!(std::fs::read_to_string(destination.path()).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(destination.path().unwrap()).unwrap(), original);
     }
     for missing in [true, false] {
         if missing { std::fs::remove_file(&path).unwrap(); }
         let (target, _) = load(path.clone(), true, true, |p| std::fs::read_to_string(p));
         assert_eq!(target.restart_path(), Some(path.as_path()));
-        persist(target.path(), &drag_state()).unwrap();
+        persist(target.path().unwrap(), &drag_state()).unwrap();
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -480,4 +480,33 @@ fn final_save_waits_for_a_reader_that_forbids_replacing_the_session_file() {
     let mut pauses = 0;
     retry_final(|| aster_platform::atomic_file::write::<crate::Native>(&path, b"fresh"), |_| { reader.take(); pauses += 1; }).unwrap();
     assert_eq!((pauses, std::fs::read_to_string(&path).unwrap().as_str()), (1, "fresh"));
+}
+
+#[test]
+fn only_the_first_process_owns_the_session_file() {
+    let dir = crate::test_dir::TestDir::new("session-owner");
+    let path = dir.join("session.json");
+    let owner = claim(&path, |_| panic!()).unwrap().unwrap();
+    let mut pauses = 0;
+    assert!(claim(&path, |_| pauses += 1).unwrap().is_none());
+    assert_eq!(pauses, 20);
+    let mut leaving = Some(owner);
+    assert!(claim(&path, |_| drop(leaving.take())).unwrap().is_some());
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_process_without_the_session_file_neither_reads_nor_replaces_it() {
+    let dir = crate::test_dir::TestDir::new("session-guest");
+    let path = dir.join("session.json");
+    let original = drag_state().to_text();
+    std::fs::write(&path, &original).unwrap();
+    let owner = claim(&path, |_| panic!()).unwrap().unwrap();
+    let (destination, state) = open(path.clone(), true, true);
+    assert_eq!(state, SessionState::default());
+    assert!(destination.path().is_none() && destination.restart_path().is_none());
+    assert!(destination.warning().is_some());
+    drop(owner);
+    assert!(destination.path().is_none() && destination.restart_path().is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 }
