@@ -183,3 +183,79 @@ fn dividers_of_tiled_panes_are_drawn_below_the_floating_pane() {
     let background = instances.iter().rposition(|i| i.color == a.theme.background.0 && covers(i.rect)).unwrap();
     assert!(divider < background, "{divider} {background}");
 }
+
+fn left_press(a: &mut App, x: f32, y: f32) {
+    use crate::input::{Event, MouseButton};
+    a.on_event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1 });
+}
+
+#[test]
+fn a_divider_below_the_floating_pane_is_out_of_reach() {
+    use crate::input::{CursorIcon, Event};
+    let (mut a, mut gfx) = crate::support::first_frame();
+    a.run(Action::SplitRight);
+    a.run(Action::ToggleFloating);
+    a.frame(&mut gfx, false);
+    let floating = a.focused_pane().unwrap();
+    let area = floating_rect(a.chrome.content, 1.0);
+    let x = a.layout.splitters[0].rect.x + 1.0;
+    let shape = |a: &mut App| a.take_effects().into_iter().filter_map(|e| if let Effect::Cursor(icon) = e { Some(icon) } else { None }).last();
+    a.on_event(Event::MouseMove { x, y: area.bottom() + 10.0 });
+    assert_eq!(shape(&mut a), Some(CursorIcon::ResizeHorizontal));
+    let y = area.y + area.h / 2.0;
+    a.on_event(Event::MouseMove { x, y });
+    assert_eq!(shape(&mut a), Some(CursorIcon::Default));
+    left_press(&mut a, x, y);
+    assert!(matches!(a.drag, crate::app::Drag::Select { pane, .. } if pane == floating), "{:?}", a.drag);
+}
+
+#[test]
+fn a_collapsed_stack_header_below_the_floating_pane_is_out_of_reach() {
+    let (mut a, mut gfx) = crate::support::first_frame();
+    a.run(Action::SplitBottom);
+    a.run(Action::SplitBottom);
+    a.run(Action::StackPanes);
+    a.run(Action::ToggleFloating);
+    a.frame(&mut gfx, false);
+    let floating = a.focused_pane().unwrap();
+    let area = floating_rect(a.chrome.content, 1.0);
+    let x = area.x + 40.0;
+    let header = a.layout.stack_headers.iter().find(|(id, r)| a.layout.headers.contains(id) && area.contains(x, r.y + r.h / 2.0)).unwrap().1;
+    left_press(&mut a, x, header.y + header.h / 2.0);
+    assert_eq!(a.visible_floating(), Some(floating));
+    assert_eq!(a.focused_pane(), Some(floating));
+}
+
+#[test]
+fn a_paste_cancel_button_below_the_floating_pane_is_out_of_reach() {
+    let (mut a, mut gfx) = crate::support::first_frame();
+    let covered = a.focused_pane().unwrap();
+    a.run(Action::SplitRight);
+    a.focus_pane(covered);
+    a.run(Action::SplitBottom);
+    a.run(Action::ToggleFloating);
+    a.frame(&mut gfx, false);
+    let floating = a.focused_pane().unwrap();
+    for pane in [covered, floating] {
+        let progress = crate::paste_stream::PasteJob::new(Arc::new("text".into()), false, 0, std::time::Duration::ZERO).1;
+        a.panes.get_mut(&pane).unwrap().paste_progress.push_back(progress);
+    }
+    let cancel = |a: &App, pane| {
+        let rect = a.layout.panes.iter().find(|(id, _)| *id == pane).unwrap().1;
+        let button = crate::paste_editor::progress_rect(rect, 1.0).1;
+        (button.x + button.w / 2.0, button.y + button.h / 2.0)
+    };
+    let (x, y) = cancel(&a, covered);
+    assert_eq!(a.pane_at(x, y).unwrap().0, floating);
+    left_press(&mut a, x, y);
+    assert_eq!(a.panes[&covered].paste_progress.len(), 1);
+    assert_eq!(a.panes[&floating].paste_progress.len(), 1);
+    let (x, y) = cancel(&a, floating);
+    left_press(&mut a, x, y);
+    assert!(a.panes[&floating].paste_progress.is_empty());
+    a.run(Action::ToggleFloating);
+    a.frame(&mut gfx, false);
+    let (x, y) = cancel(&a, covered);
+    left_press(&mut a, x, y);
+    assert!(a.panes[&covered].paste_progress.is_empty());
+}

@@ -124,6 +124,7 @@ impl App {
     }
 
     pub(crate) fn splitter_at(&self, x: f32, y: f32) -> Option<&crate::panes::Splitter> {
+        if self.pane_at(x, y).is_some_and(|(pane, _)| self.visible_floating() == Some(pane)) { return None; }
         if self.focused_pane().is_some_and(|p| self.multiplexers.routes.contains_key(&p)) { return None; }
         let grab = (3.0 * self.ui()).max(3.0);
         self.layout.splitters.iter().find(|s| s.rect.inset(-grab, -grab).contains(x, y))
@@ -353,15 +354,12 @@ impl App {
         }
         if self.primary_field_down(x, y, button, clicks) { return; }
         if button == MouseButton::Left {
-            let target = self.layout.panes.iter().find(|(id, rect)| {
-                self.panes.get(id).is_some_and(|p| !p.paste_progress.is_empty()) && crate::paste_editor::progress_rect(*rect, self.ui()).1.contains(x, y)
-            }).map(|(id, _)| *id);
-            if let Some(id) = target { self.panes.get_mut(&id).unwrap().paste_progress.pop_front(); return; }
+            let target = self.pane_at(x, y).filter(|(_, rect)| crate::paste_editor::progress_rect(*rect, self.ui()).1.contains(x, y));
+            if target.and_then(|(id, _)| self.panes.get_mut(&id)).is_some_and(|p| p.paste_progress.pop_front().is_some()) { return; }
         }
         if button == MouseButton::Left && self.accept_workspace_offer(x, y) { return; }
-        if button == MouseButton::Left && self.layout.panes.iter().any(|(id, r)| self.layout.headers.contains(id) && r.contains(x, y)) {
-            if let Some((id, _)) = self.layout.panes.iter().find(|(_, r)| r.contains(x, y)) { self.focus_pane(*id); }
-            return;
+        if button == MouseButton::Left {
+            if let Some((id, _)) = self.pane_at(x, y).filter(|(id, _)| self.layout.headers.contains(id)) { return self.focus_pane(id); }
         }
         if let Some(notice) = self.update_notice.as_mut() { notice.focus = None; }
         if self.config_notice_click(x, y) || self.update_click(x, y) {
