@@ -735,3 +735,23 @@ fn session_snapshot_preserves_markers_and_masks_command_metadata() {
         assert_eq!(text.contains("73656e736974697665"), !masked);
     }
 }
+
+#[test]
+fn files_written_by_0_20_1_read_back_unchanged() {
+    let text = include_str!("fixtures/session-0.20.1.json");
+    let state = SessionState::parse(text).unwrap();
+    assert_eq!(state.to_text(), text.trim_end());
+    let (mut restored, _) = app();
+    restored.config.terminal.remember_closed_tabs = true;
+    restored.config.terminal.persistent_sessions = true;
+    assert!(restored.restore(&state.windows[0]));
+    let mut again = SessionState { windows: vec![restored.snapshot()], recent: state.recent.clone(), recent_folders: state.recent_folders.clone() };
+    assert!(again.windows[0].workspaces[0].info.color.is_some());
+    again.windows[0].workspaces[0].info.color = None;
+    assert_eq!(again.to_text(), text.trim_end());
+
+    let text = include_str!("fixtures/layouts-0.20.1.toml");
+    let saved: toml::Value = toml::from_str(text).unwrap();
+    let written: toml::Value = toml::from_str(&Config::parse(text).unwrap().to_text()).unwrap();
+    for key in ["profiles", "snapshots"] { assert_eq!(written[key], saved[key], "{key}"); }
+}

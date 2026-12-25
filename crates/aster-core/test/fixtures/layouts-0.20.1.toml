@@ -1,0 +1,137 @@
+version = 2
+
+[[profiles]]
+args = []
+color = "#336699"
+command = ""
+id = "custom:ssh"
+name = "Server"
+on-exit = "keep"
+ssh = "ann@host.test"
+
+[profiles.env]
+
+[profiles.ssh-options]
+inherit-forwards = true
+keepalive-ms = 5000
+port = 2200
+
+[[profiles.ssh-options.forwards]]
+description = ""
+kind = "dynamic"
+listen = "127.0.0.1:1080"
+
+[profiles.stream]
+backspace = "ctrl-h"
+
+[[profiles]]
+args = []
+command = ""
+id = "custom:serial"
+name = "Board"
+serial = "COM3:9600,8N1"
+
+[profiles.env]
+
+[[profiles]]
+args = []
+command = ""
+id = "custom:telnet"
+name = "Switch"
+socket = "telnet://switch.test:23"
+
+[profiles.env]
+
+[[profiles]]
+admin = true
+args = ["-NoLogo"]
+command = "admin.exe"
+id = "custom:admin"
+name = "Elevated"
+
+[profiles.env]
+STAGE = "test"
+
+[[profiles]]
+args = []
+command = ""
+id = "custom:administrator-elevated-saved"
+name = "Administrator: Elevated (saved)"
+
+[profiles.env]
+
+[profiles.layout]
+expanded = 1
+kind = "split"
+ratio = 0.5
+vertical = false
+
+[profiles.layout.a]
+kind = "pane"
+profile = "custom:admin"
+
+[profiles.layout.b]
+kind = "pane"
+profile = "custom:admin"
+
+[[snapshots]]
+name = "Desk"
+
+[[snapshots.tabs]]
+
+[snapshots.tabs.layout]
+expanded = 1
+kind = "split"
+ratio = 0.5
+vertical = false
+
+[snapshots.tabs.layout.a]
+kind = "pane"
+profile = "custom:admin"
+
+[snapshots.tabs.layout.b]
+kind = "pane"
+profile = "custom:admin"
+
+[[snapshots.tabs]]
+
+[snapshots.tabs.layout]
+kind = "pane"
+profile = "local:a"
+
+[[snapshots.tabs]]
+title = "Work"
+
+[snapshots.tabs.layout]
+kind = "split"
+ratio = 0.3499999940395355
+vertical = false
+
+[snapshots.tabs.layout.a]
+kind = "pane"
+profile = "local:a"
+
+[snapshots.tabs.layout.b]
+kind = "split"
+ratio = 0.5
+vertical = true
+
+[snapshots.tabs.layout.b.a]
+kind = "pane"
+profile = "local:a"
+
+[snapshots.tabs.layout.b.b]
+kind = "pane"
+profile = "custom:serial"
+
+[[snapshots.tabs]]
+
+[snapshots.tabs.layout]
+kind = "pane"
+profile = "custom:ssh"
+
+[[snapshots.tabs]]
+
+[snapshots.tabs.layout]
+kind = "pane"
+profile = "custom:telnet"
