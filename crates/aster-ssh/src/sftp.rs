@@ -148,11 +148,18 @@ pub fn file_name(path: &str) -> &str {
 }
 
 pub(super) fn remote_component(name: &str) -> bool {
-    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\']) && !name.chars().any(char::is_control)
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
 }
 
 pub fn local_name(remote: &str) -> String {
-    let name: String = file_name(remote).chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
+    safe_name(file_name(remote), cfg!(windows))
+}
+
+pub(super) fn safe_name(name: &str, windows: bool) -> String {
+    if !windows {
+        return if remote_component(name) { name.to_owned() } else if matches!(name, "" | "." | "..") { "download".into() } else { name.replace(['/', '\0'], "_") };
+    }
+    let name: String = name.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
     let name = name.trim_end_matches(['.', ' ']).to_owned();
     if name.is_empty() {
         "download".into()
@@ -563,7 +570,7 @@ impl Files {
             for (i, item) in directory.enumerate() {
                 if i % 256 == 0 && stale() { return Err("cancelled".into()); }
                 let name = item.file_name();
-                if !remote_component(&name) { continue; }
+                if !remote_component(&name) || name.chars().any(char::is_control) { continue; }
                 bytes += name.capacity() + std::mem::size_of::<Entry>();
                 if bytes > MAX_PATH_BYTES { return Err("SFTP directory limit exceeded".into()); }
                 entries.push(entry(name, &item.metadata()));

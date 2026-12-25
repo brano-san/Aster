@@ -36,6 +36,7 @@ pub struct Seen {
     pub hold_open: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<server::ChannelOpenHandle>>>>,
     pub hold_info: Arc<std::sync::Mutex<Option<crossbeam_channel::Sender<()>>>>,
     pub sizes: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+    pub names: Arc<std::sync::Mutex<HashMap<&'static str, &'static str>>>,
     pub prompts: Arc<std::sync::Mutex<Vec<&'static str>>>,
     pub answers: Arc<std::sync::Mutex<Vec<String>>>,
     pub password_then_interactive: Arc<std::sync::atomic::AtomicBool>,
@@ -181,6 +182,7 @@ impl server::Handler for Server {
         session.channel_success(channel)?;
         if let Some(opened) = &*self.seen.subsystem.lock().unwrap() { let _ = opened.send((session.handle(), channel)); }
         let mut fs = Fs::new(root);
+        fs.names = self.seen.names.lock().unwrap().clone();
         if self.seen.lose_open.swap(false, Ordering::SeqCst) { fs.publish_fault = Some(PublishFault::LostOpen); }
         tokio::spawn(russh_sftp::server::run(ch.into_stream(), fs));
         Ok(())
@@ -473,6 +475,7 @@ pub struct Fs {
     dirs: HashMap<String, bool>,
     files: HashMap<String, std::fs::File>,
     next: u64,
+    pub names: HashMap<&'static str, &'static str>,
     pub publish_fault: Option<PublishFault>,
     pub gate_open: Option<String>,
     pub dir_events: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
@@ -486,7 +489,7 @@ pub enum PublishFault { LostOpen, LostTruncate, LostRename, LostInstall, ModeCha
 
 impl Fs {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, publish_fault: None, gate_open: None, dir_events: None, first_change: None, cancel_open: None, fail_writes: None }
+        Self { root, dirs: HashMap::new(), files: HashMap::new(), next: 0, names: HashMap::new(), publish_fault: None, gate_open: None, dir_events: None, first_change: None, cancel_open: None, fail_writes: None }
     }
 
     async fn changed(&mut self) {
@@ -506,6 +509,7 @@ impl Fs {
         let mut local = self.root.clone();
         let mut parts = path.split('/').filter(|s| !matches!(*s, "" | ".")).peekable();
         while let Some(part) = parts.next() {
+            let part = self.names.iter().find(|(_, shown)| **shown == part).map_or(part, |(stored, _)| stored);
             if crate::sftp::local_name(part) != part { return Err(PermissionDenied); }
             local.push(part);
             if allow_leaf_link && parts.peek().is_none() { break; }
@@ -625,7 +629,9 @@ impl russh_sftp::server::Handler for Fs {
         let mut files = Vec::new();
         for e in std::fs::read_dir(self.local(&path)?).map_err(code)?.flatten() {
             let meta = e.metadata().map_err(code)?;
-            files.push(russh_sftp::protocol::File::new(e.file_name().to_string_lossy().into_owned(), attrs(&meta)));
+            let name = e.file_name().to_string_lossy().into_owned();
+            let name = self.names.get(name.as_str()).map_or(name, |shown| (*shown).to_owned());
+            files.push(russh_sftp::protocol::File::new(name, attrs(&meta)));
         }
         Ok(russh_sftp::protocol::Name { id, files })
     }

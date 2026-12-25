@@ -18,12 +18,16 @@ fn remote_paths_join_and_split_like_posix() {
 #[test]
 fn remote_names_become_safe_local_names() {
     for name in ["Con", "PRN .data", "Aux", "nul.log", "cOnIn$", "CONOUT$.txt", "COM0", "lpT¹", "Com².bin", "LPT³", "LPT9"] {
-        assert_eq!(local_name(name), format!("_{name}"));
+        assert_eq!(safe_name(name, true), format!("_{name}"));
     }
-    assert_eq!(local_name("COM10.png"), "COM10.png");
-    assert_eq!(local_name("/tmp/a:b?.log"), "a_b_.log");
-    assert_eq!(local_name("/tmp/trailing. "), "trailing");
+    assert_eq!(safe_name("COM10.png", true), "COM10.png");
+    assert_eq!(safe_name("a:b?.log", true), "a_b_.log");
+    assert_eq!(safe_name("trailing. ", true), "trailing");
+    assert_eq!(local_name("/tmp/notes.txt"), "notes.txt");
     assert_eq!(local_name("/"), "download");
+    for name in ["a:b?.log", "aux", "trailing. ", r"dev\x2ddisk", "a\u{1b}b"] { assert_eq!(safe_name(name, false), name); }
+    for name in ["", ".", ".."] { assert_eq!(safe_name(name, false), "download"); }
+    assert_eq!(safe_name("a/b\0c", false), "a_b_c");
 }
 
 #[test]
@@ -587,9 +591,9 @@ fn edit_watch_limits_incomplete_writes_and_reports_a_later_failure_again() {
 #[test]
 fn device_names_and_control_characters_cannot_be_download_targets() {
     for name in ["NUL", "con.txt", "aux .dat", "COM1", "lpt².doc", "CONOUT$"] {
-        assert_ne!(local_name(name), name);
+        assert_ne!(safe_name(name, true), name);
     }
-    assert_eq!(local_name("a\u{1b}b"), "a_b");
+    assert_eq!(safe_name("a\u{1b}b", true), "a_b");
     assert_eq!(local_name("context.txt"), "context.txt");
 }
 

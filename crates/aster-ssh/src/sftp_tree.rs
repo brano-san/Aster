@@ -1,7 +1,7 @@
 use russh_sftp::client::SftpSession;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use crate::sftp::{exclusive_upload, file_is_missing, join, local_name, reserve_name, until_cancelled, upload_create_error};
+use crate::sftp::{exclusive_upload, file_is_missing, file_name, join, local_name, reserve_name, safe_name, until_cancelled, upload_create_error};
 use tokio::io::AsyncWriteExt;
 use crate::sftp_transfer::Transfer;
 use crate::sftp_writes::Batch;
@@ -196,8 +196,22 @@ async fn cancellable<T>(cancel: Option<&CancellationToken>, task: impl Future<Ou
     if let Some(cancel) = cancel { until_cancelled(cancel, task).await } else { task.await }
 }
 
+fn check_names(entries: &[(String, russh_sftp::client::fs::Metadata)], windows: bool) -> Result<(), String> {
+    let mut taken = std::collections::HashSet::new();
+    let mut refused = entries.iter().skip(1).filter(|(_, meta)| !meta.is_symlink() && (meta.is_dir() || meta.is_regular())).filter_map(|(path, _)| {
+        let name = file_name(path);
+        if safe_name(name, windows) != name { return Some((path, "invalid name")); }
+        let key = if windows { path.to_lowercase() } else { path.clone() };
+        (!taken.insert(key)).then_some((path, "the name clashes with another one in its folder"))
+    });
+    let Some((path, reason)) = refused.next() else { return Ok(()) };
+    let others = refused.count();
+    Err(if others == 0 { format!("{path:?}: {reason}") } else { format!("{path:?}: {reason}, and {others} more names cannot be saved") })
+}
+
 pub(super) async fn download_with_cancel(s: &SftpSession, remote: &str, into: &Path, progress: &mut dyn Progress, cancel: Option<&CancellationToken>, directories: Option<&Directories>) -> Result<PathBuf, String> {
     let entries = cancellable(cancel, walk(s, remote, directories)).await?;
+    check_names(&entries, cfg!(windows))?;
     let total = entries.iter().filter(|(_, meta)| meta.is_regular() && !meta.is_symlink())
         .try_fold(0u64, |sum, (_, meta)| meta.size.map(|size| sum.saturating_add(size)));
     tokio::fs::create_dir_all(into).await.map_err(|e| format!("{}: {e}", into.display()))?;
@@ -220,7 +234,6 @@ pub(super) async fn download_with_cancel(s: &SftpSession, remote: &str, into: &P
             let relative = if path == remote { "" } else if remote == "." || remote.is_empty() { &path } else {
                 path.strip_prefix(remote.trim_end_matches('/')).ok_or_else(|| format!("{path}: outside requested tree"))?.trim_start_matches('/')
             };
-            if !relative.is_empty() && relative.split('/').any(|part| local_name(part) != part) { return Err(format!("{path:?}: invalid name")); }
             let local = if relative.is_empty() { root.clone() } else { root.join(relative) };
             if meta.is_dir() {
                 if relative.is_empty() && directory { continue; }

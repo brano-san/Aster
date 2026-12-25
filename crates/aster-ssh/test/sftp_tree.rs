@@ -1,12 +1,15 @@
 use super::*;
 use crate::test_server::{serve_files, sftp_session, temp_ssh_dir};
 
-fn run(f: impl AsyncFnOnce(PathBuf, SftpSession)) {
+fn run(f: impl AsyncFnOnce(PathBuf, SftpSession)) { run_named(&[], f); }
+
+fn run_named(names: &[(&'static str, &'static str)], f: impl AsyncFnOnce(PathBuf, SftpSession)) {
     let dir = temp_ssh_dir();
     std::fs::create_dir_all(dir.join("tree/sub")).unwrap();
     std::fs::write(dir.join("tree/a"), b"hello").unwrap();
     std::fs::write(dir.join("tree/sub/b"), b"world!").unwrap();
-    let (port, _server_port) = serve_files(Some(dir.clone()));
+    let (port, server) = serve_files(Some(dir.clone()));
+    server.names.lock().unwrap().extend(names.iter().copied());
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         f(dir.clone(), sftp_session(port).await).await;
     });
@@ -37,6 +40,33 @@ fn duplicate_download_uses_unique_root() { run(async |dir, s| {
 fn download_copies_single_file() { run(async |dir, s| {
     let root = download(&s, "/tree/a", &dir.join("out"), &mut |_, _| {}).await.unwrap();
     assert_eq!(std::fs::read(root).unwrap(), b"hello");
+}); }
+#[test]
+fn invalid_names_are_refused_before_the_first_byte() {
+    for (shown, reason) in [("B", "the name clashes with another one in its folder"), ("aux", "invalid name"), ("a:b", "invalid name")] {
+        run_named(&[("other", shown)], async |dir, s| {
+            std::fs::write(dir.join("tree/sub/other"), b"?").unwrap();
+            let out = dir.join("out");
+            let kept = download(&s, "/tree/a", &out, &mut |_, _| {}).await.unwrap();
+            let mut progress = Vec::new();
+            let result = download(&s, "/tree", &out, &mut |d, t| progress.push((d, t))).await;
+            if cfg!(windows) {
+                let error = result.unwrap_err();
+                assert!(error.to_lowercase() == format!("{:?}: {reason}", format!("/tree/sub/{shown}")).to_lowercase(), "{error}");
+                assert!(progress.is_empty() && !out.join("tree").exists());
+            } else {
+                assert_eq!(std::fs::read(result.unwrap().join("sub").join(shown)).unwrap(), b"?");
+            }
+            assert_eq!(std::fs::read(kept).unwrap(), b"hello");
+        });
+    }
+}
+#[test]
+fn a_backslash_name_can_be_removed() { run_named(&[("b", r"dev\x2ddisk")], async |dir, s| {
+    assert_eq!(size(&s, "/tree").await.unwrap(), Size { files: 2, dirs: 2, bytes: 11 });
+    assert_eq!(chmod(&s, "/tree", 0o755, true).await.unwrap(), 4);
+    assert_eq!(remove(&s, "/tree").await.unwrap(), Size { files: 2, dirs: 2, bytes: 11 });
+    assert!(!dir.join("tree").exists());
 }); }
 #[test]
 fn missing_download_creates_nothing() { run(async |dir, s| {
