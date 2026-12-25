@@ -6,6 +6,7 @@ use crate::rearrange::DropZone;
 use aster_gfx::render::Rect;
 
 pub const TAB_H: f32 = 36.0;
+pub(crate) type SwitcherRow = (usize, Rect, bool);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabSlot {
@@ -383,7 +384,7 @@ impl App {
         self.dirty = true;
     }
 
-    pub(crate) fn mru_layout(&self) -> Option<(Rect, Vec<(usize, Rect, bool)>)> {
+    pub(crate) fn mru_layout(&self) -> Option<(Rect, Vec<SwitcherRow>)> {
         let (order, selected) = self.mru.selection()?;
         let s = self.ui();
         let (w, h) = self.size;
