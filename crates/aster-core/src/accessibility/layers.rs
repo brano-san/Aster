@@ -70,7 +70,7 @@ impl App {
             Owner::Base => {
                 self.accessible_tabs(nodes, window);
                 if let Some(focus) = self.accessible_rename(nodes, window) { return Some(focus); }
-                if self.settings.is_some() { return named(nodes, t("Settings"), content); }
+                if self.settings.is_some() { return self.accessible_settings(nodes, window); }
                 if self.files.is_some() { return named(nodes, t("Remote files"), content); }
                 self.accessible_content(nodes, window)
             }
@@ -99,7 +99,8 @@ impl App {
                 self.accessible_tabs(nodes, window);
                 named(nodes, t("SFTP transfers"), self.global_transfer_geometry()?.frame)
             }
-            Owner::Settings | Owner::ProfileChoice | Owner::Choice => {
+            Owner::Choice => self.accessible_settings(nodes, window),
+            Owner::Settings | Owner::ProfileChoice => {
                 let page = self.settings.as_ref()?;
                 let Some(dialog) = &page.vault_dialog else { return named(nodes, t("Settings"), content) };
                 self.accessible_vault_dialog(nodes, window, owner, (dialog, self.presented_settings()?.page, page.vault.unlocked))
@@ -283,6 +284,7 @@ impl App {
         if self.prompt_guarded(owner) { return; }
         if owner == Owner::Overlay { return self.activate_overlay_node(id, action); }
         if matches!(owner, Owner::Base | Owner::Authentication | Owner::Transfers) && self.activate_tab_node(id) { return; }
+        if owner == Owner::Choice || owner == Owner::Base && self.settings.is_some() { return self.activate_settings_node(id, action); }
         if owner == Owner::Base { return self.activate_terminal_node(id, action); }
         let mut nodes = Vec::new();
         self.accessible_layer(&mut nodes, Rect::new(0.0, 0.0, self.size.0, self.size.1));

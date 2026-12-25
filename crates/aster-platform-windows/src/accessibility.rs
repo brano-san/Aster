@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, MutexGuard};
-use windows::core::{implement, Error, IUnknown, Interface, Result, BOOL, HRESULT};
+use windows::core::{implement, Error, IUnknown, Interface, Result, BOOL, BSTR, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
     E_INVALIDARG, E_OUTOFMEMORY, HWND, LPARAM, LRESULT, POINT, S_OK, WPARAM,
 };
@@ -103,7 +103,7 @@ impl Accessibility {
                         let announcement = tree.fresh_announcement(&mut self.state.lock().last_announcement);
                         if let Some((_, text)) = announcement {
                             let _ = UiaRaiseNotificationEvent(&element, NotificationKind_Other, NotificationProcessing_CurrentThenMostRecent,
-                                &windows::core::BSTR::from(text), &windows::core::BSTR::from("aster.terminal.output"));
+                                &BSTR::from(text), &BSTR::from("aster.terminal.output"));
                         }
                     } else if event == UIA_StructureChangedEventId {
                         let _ = UiaRaiseStructureChangedEvent(
@@ -123,6 +123,12 @@ impl Accessibility {
 
 fn toggle_state(checked: bool) -> ToggleState { if checked { ToggleState_On } else { ToggleState_Off } }
 
+fn expand_state(expanded: bool) -> ExpandCollapseState { if expanded { ExpandCollapseState_Expanded } else { ExpandCollapseState_Collapsed } }
+
+fn value(node: &Node) -> Option<&str> {
+    node.text.as_ref().filter(|_| node.role == Role::ComboBox || node.control().settable).map(|text| text.value.as_str())
+}
+
 fn property_changes(old: &Node, new: &Node) -> Vec<(UIA_PROPERTY_ID, VARIANT, VARIANT)> {
     let (before, after) = (old.control(), new.control());
     let mut changes = Vec::new();
@@ -133,6 +139,12 @@ fn property_changes(old: &Node, new: &Node) -> Vec<(UIA_PROPERTY_ID, VARIANT, VA
     if before.disabled != after.disabled { changes.push((UIA_IsEnabledPropertyId, (!before.disabled).into(), (!after.disabled).into())); }
     if let (Some(before), Some(after)) = (before.checked, after.checked) {
         if before != after { changes.push((UIA_ToggleToggleStatePropertyId, toggle_state(before).0.into(), toggle_state(after).0.into())); }
+    }
+    if let (Some(before), Some(after)) = (before.expanded, after.expanded) {
+        if before != after { changes.push((UIA_ExpandCollapseExpandCollapseStatePropertyId, expand_state(before).0.into(), expand_state(after).0.into())); }
+    }
+    if let (Some(before), Some(after)) = (value(old), value(new)) {
+        if before != after { changes.push((UIA_ValueValuePropertyId, before.into(), after.into())); }
     }
     changes
 }
@@ -249,8 +261,8 @@ impl State {
                 Previous::Linear => old.nodes.iter().find(|old| old.id == node.id),
                 Previous::Indexed(index) => index.get(&node.id).copied(),
             };
-            if let Some(old) = previous.filter(|old| (&old.name, &old.control) != (&node.name, &node.control) && !changed.iter().any(|old| old.id == node.id)) {
-                changed.push(Node { text: None, ..old.clone() });
+            if let Some(old) = previous.filter(|old| (&old.name, &old.control, value(old)) != (&node.name, &node.control, value(node)) && !changed.iter().any(|old| old.id == node.id)) {
+                changed.push(Node { text: old.text.clone().filter(|_| value(old).is_some()), ..old.clone() });
             }
             if node.selected
                 && is_selection_item(node.role)
@@ -318,7 +330,7 @@ impl State {
         let mut snapshot = self.lock();
         let hwnd = snapshot.hwnd.ok_or_else(unavailable)?;
         let id = match pending.action {
-            Action::Focus(id) | Action::Invoke(id) | Action::SelectItem(id) | Action::Toggle(id) => id,
+            Action::Focus(id) | Action::Invoke(id) | Action::SelectItem(id) | Action::Toggle(id) | Action::Expand(id, _) | Action::SetValue(id, _) => id,
             Action::SelectText { node, .. } | Action::RevealText { node, .. } => node,
         };
         let node = snapshot.tree.node(id).ok_or_else(unavailable)?;
@@ -326,6 +338,8 @@ impl State {
             Action::Focus(_) => node.focusable || id == ROOT,
             Action::Invoke(_) => node.invokable,
             Action::Toggle(_) => node.control().checked.is_some() && !node.control().disabled,
+            Action::Expand(..) => node.control().expanded.is_some() && !node.control().disabled,
+            Action::SetValue(..) => node.control().settable && !node.control().disabled,
             Action::SelectItem(_) => is_selection_item(node.role),
             Action::SelectText { .. } | Action::RevealText { .. } => node.role == Role::Terminal && node.text.is_some(),
         };
@@ -430,6 +444,9 @@ fn control_type(role: Role) -> UIA_CONTROLTYPE_ID {
         Role::Button => UIA_ButtonControlTypeId,
         Role::CheckBox => UIA_CheckBoxControlTypeId,
         Role::MenuItem => UIA_MenuItemControlTypeId,
+        Role::ComboBox => UIA_ComboBoxControlTypeId,
+        Role::Group => UIA_GroupControlTypeId,
+        Role::Label => UIA_TextControlTypeId,
     }
 }
 
@@ -483,6 +500,11 @@ impl ElementHandle {
             UIA_SelectionItemIsSelectedPropertyId => node.selected.into(),
             UIA_IsTogglePatternAvailablePropertyId => node.control().checked.is_some().into(),
             UIA_ToggleToggleStatePropertyId => node.control().checked.map_or_else(VARIANT::default, |checked| toggle_state(checked).0.into()),
+            UIA_IsExpandCollapsePatternAvailablePropertyId => node.control().expanded.is_some().into(),
+            UIA_ExpandCollapseExpandCollapseStatePropertyId => node.control().expanded.map_or_else(VARIANT::default, |expanded| expand_state(expanded).0.into()),
+            UIA_IsValuePatternAvailablePropertyId => value(node).is_some().into(),
+            UIA_ValueValuePropertyId => value(node).map_or_else(VARIANT::default, Into::into),
+            UIA_ValueIsReadOnlyPropertyId => (!node.control().settable).into(),
             UIA_IsTextPatternAvailablePropertyId | UIA_IsTextPattern2AvailablePropertyId => {
                 node.text.is_some().into()
             }
@@ -505,6 +527,12 @@ impl ElementHandle {
             }
             UIA_TogglePatternId if node.control().checked.is_some() => {
                 Ok(IToggleProvider::from(Toggle(self.clone())).into())
+            }
+            UIA_ExpandCollapsePatternId if node.control().expanded.is_some() => {
+                Ok(IExpandCollapseProvider::from(ExpandCollapse(self.clone())).into())
+            }
+            UIA_ValuePatternId if value(node).is_some() => {
+                Ok(IValueProvider::from(Value(self.clone())).into())
             }
             UIA_TextPatternId | UIA_TextPattern2Id if node.text.is_some() => {
                 Ok(ITextProvider2::from(text::Provider(self.clone())).into())
@@ -665,6 +693,45 @@ impl IToggleProvider_Impl for Toggle_Impl {
     fn ToggleState(&self) -> Result<ToggleState> {
         let (_, tree) = self.0.snapshot()?;
         tree.node(self.0.id).and_then(|node| node.control().checked).map(toggle_state).ok_or_else(unavailable)
+    }
+}
+
+#[implement(IExpandCollapseProvider)]
+struct ExpandCollapse(ElementHandle);
+
+impl IExpandCollapseProvider_Impl for ExpandCollapse_Impl {
+    fn Expand(&self) -> Result<()> {
+        self.0.state.action(Action::Expand(self.0.id, true))
+    }
+
+    fn Collapse(&self) -> Result<()> {
+        self.0.state.action(Action::Expand(self.0.id, false))
+    }
+
+    fn ExpandCollapseState(&self) -> Result<ExpandCollapseState> {
+        let (_, tree) = self.0.snapshot()?;
+        tree.node(self.0.id).and_then(|node| node.control().expanded).map(expand_state).ok_or_else(unavailable)
+    }
+}
+
+#[implement(IValueProvider)]
+struct Value(ElementHandle);
+
+impl IValueProvider_Impl for Value_Impl {
+    fn SetValue(&self, text: &PCWSTR) -> Result<()> {
+        if text.is_null() { return Err(E_INVALIDARG.into()); }
+        let text = String::from_utf16_lossy(unsafe { text.as_wide() });
+        self.0.state.action(Action::SetValue(self.0.id, text))
+    }
+
+    fn Value(&self) -> Result<BSTR> {
+        let (_, tree) = self.0.snapshot()?;
+        tree.node(self.0.id).and_then(value).map(BSTR::from).ok_or_else(unavailable)
+    }
+
+    fn IsReadOnly(&self) -> Result<BOOL> {
+        let (_, tree) = self.0.snapshot()?;
+        Ok((!tree.node(self.0.id).ok_or_else(unavailable)?.control().settable).into())
     }
 }
 

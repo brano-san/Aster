@@ -1,7 +1,8 @@
 use crate::app::App;
 use crate::config::{Appearance, Config};
 use crate::input::{Key, Mods};
-use crate::settings::SchemeRow;
+use crate::i18n::t;
+use crate::settings::{SchemeRow, SettingsPage};
 use aster_gfx::render::Rect;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,6 +106,19 @@ impl crate::settings::SettingsPage {
         if let Some(at) = self.scheme_item(&self.effective_scheme).and_then(|item| self.shown.iter().position(|&i| i == item)) {
             self.selected = at;
         }
+    }
+}
+
+impl SettingsPage {
+    pub(crate) fn scheme_buttons(&self, bar: SchemeBar) -> [(bool, Rect, &'static str); 3] {
+        let scheme = self.scheme_item(&self.effective_scheme).and_then(|item| self.scheme_at(item));
+        let custom = scheme.is_some_and(|row| row.custom);
+        let pending = self.deleting_scheme.is_some();
+        [
+            (scheme.is_some() && !pending, if custom { bar.cancel } else { bar.delete }, t("Edit")),
+            (pending, bar.cancel, t("Cancel")),
+            (custom || pending, bar.delete, t("Delete scheme")),
+        ]
     }
 }
 

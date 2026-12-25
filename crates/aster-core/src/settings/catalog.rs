@@ -82,6 +82,10 @@ impl Control {
         self.number().is_some() || matches!(self, Self::Choice(_) | Self::Schemes | Self::Profiles)
     }
 
+    pub(crate) fn editable(self) -> bool {
+        self.number().is_some() || matches!(self, Self::Text | Self::Color | Self::StringList | Self::Table | Self::Font { .. })
+    }
+
     pub(crate) fn external(self) -> bool {
         matches!(self, Self::Run { action: Action::ReportProblem | Action::OpenRepository | Action::WhatsNew | Action::HelpTranslate, .. })
     }

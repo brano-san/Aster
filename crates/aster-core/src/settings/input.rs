@@ -231,10 +231,8 @@ impl App {
 
     pub(super) fn begin_edit(&mut self) {
         let Some(setting) = self.settings.as_ref().and_then(|p| p.current()) else { return };
-        let text = match setting.control {
-            Control::Number { .. } | Control::Percent { .. } | Control::Text | Control::Color | Control::StringList | Control::Table | Control::Font { .. } => self.setting_text(setting),
-            _ => return,
-        };
+        if !setting.control.editable() { return; }
+        let text = self.setting_text(setting);
         if matches!(setting.control, Control::Font { .. }) {
             self.reveal_selected();
             self.list_motion.settings = Default::default();
@@ -270,6 +268,31 @@ impl App {
                 if let Some(edit) = &mut page.editing { edit.text_mut().clone_from(name); }
             }
         }
+        self.commit_edit();
+    }
+
+    pub(crate) fn focus_setting(&mut self, n: usize) -> bool {
+        let Some(page) = self.settings.as_mut().filter(|page| page.deleting_scheme.is_none()) else { return false };
+        let Some(&item) = page.shown.get(n) else { return false };
+        page.capture = None;
+        page.vault_input_interrupted = false;
+        if !self.finish_inline_edit() { return false; }
+        let Some(page) = self.settings.as_mut() else { return false };
+        let Some(n) = page.shown.iter().position(|shown| *shown == item) else { return false };
+        if page.sync_row(item).is_none_or(|row| !page.sync.confirming(row)) { page.sync.delete = None; }
+        page.selected = n;
+        page.focus_visible = true;
+        page.notice = None;
+        page.deleting = None;
+        self.reveal_selected();
+        true
+    }
+
+    pub(crate) fn write_setting(&mut self, text: &str) {
+        self.begin_edit();
+        let Some(page) = self.settings.as_mut() else { return };
+        let Some(edit) = page.editing.as_mut() else { return };
+        *edit.text_mut() = text.chars().filter(|c| !c.is_control()).collect();
         self.commit_edit();
     }
 

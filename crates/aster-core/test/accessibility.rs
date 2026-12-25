@@ -417,3 +417,144 @@ fn vault_actions_and_status_are_reported_and_run() {
     app.on_event(Event::Accessibility(Action::Invoke(close.id)));
     assert!(app.settings.as_ref().unwrap().vault_dialog.is_none());
 }
+
+fn settings_page(name: &str) -> (App, aster_gfx::text::Gfx<crate::support::Mono>) {
+    let (mut app, mut gfx) = surface();
+    app.run(crate::keymap::Action::Settings);
+    app.show_settings_page(crate::settings::PAGES.iter().position(|page| *page == name).unwrap());
+    app.frame(&mut gfx, false);
+    (app, gfx)
+}
+
+fn setting_node(app: &mut App, key: &str) -> Node {
+    let name = t(crate::settings::SETTINGS.iter().find(|setting| setting.key == key).unwrap().label);
+    let page = app.settings.as_ref().unwrap();
+    let n = page.shown.iter().position(|item| crate::settings::SETTINGS.get(*item).is_some_and(|setting| setting.key == key)).unwrap();
+    app.settings.as_mut().unwrap().selected = n;
+    app.reveal_selected();
+    named(app, name)
+}
+
+#[test]
+fn every_settings_page_lists_exactly_the_rows_it_shows() {
+    for name in crate::settings::PAGES {
+        let (mut app, _) = settings_page(name);
+        let tree = app.accessibility_tree();
+        let mut ids: Vec<_> = tree.nodes.iter().map(|node| node.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), tree.nodes.len(), "{name}");
+        assert!(tree.nodes.iter().all(|node| node.parent.is_none_or(|parent| tree.node(parent).is_some())), "{name}");
+        assert!(tree.nodes.iter().filter(|node| node.parent.is_some()).all(|node| !node.name.is_empty()), "{name}");
+        let geo = app.presented_settings().unwrap();
+        let pages: Vec<_> = tree.nodes.iter().filter(|node| node.role == Role::ListItem && crate::settings::PAGES.iter().any(|page| t(page) == node.name)).collect();
+        assert_eq!(pages.iter().map(|node| node.bounds).collect::<Vec<_>>(), geo.pages, "{name}");
+        assert_eq!(pages.iter().filter(|node| node.selected).map(|node| node.name.as_str()).collect::<Vec<_>>(), [t(name)]);
+        if [crate::settings::EXTENSIONS, crate::settings::CONFIG_FILE].contains(&name) { continue; }
+        let rows = tree.nodes.iter().find(|node| matches!(node.role, Role::Group | Role::List) && node.bounds == geo.list).unwrap();
+        let listed: Vec<_> = tree.nodes.iter().filter(|node| node.parent == Some(rows.id)).map(|node| node.bounds).collect();
+        let shown: Vec<_> = geo.rows.iter().map(|row| clipped(row.rect, geo.list)).filter(|rect| rect.w > 0.0 && rect.h > 0.0).collect();
+        assert!(!shown.is_empty(), "{name}");
+        assert_eq!(listed, shown, "{name}");
+    }
+}
+
+#[test]
+fn a_setting_switches_through_its_node_as_through_a_click() {
+    let key = "terminal.copy-on-select";
+    let on = |app: &App| crate::settings::get(&app.config, key).unwrap().as_bool();
+    let (mut app, _) = settings_page("Clipboard and mouse");
+    let node = setting_node(&mut app, key);
+    let before = on(&app);
+    assert_eq!((node.role, node.control().checked), (Role::CheckBox, before));
+    app.on_event(Event::Accessibility(Action::Toggle(node.id)));
+    let toggled = on(&app);
+    assert_ne!(toggled, before);
+    let focus = focused(&mut app);
+    assert_eq!((focus.id, focus.control().checked), (node.id, toggled));
+    app.settings_click(focus.bounds.x + focus.bounds.w / 2.0, focus.bounds.y + focus.bounds.h / 2.0);
+    assert_eq!(on(&app), before);
+}
+
+#[test]
+fn a_choice_opens_moves_and_closes_through_its_nodes() {
+    let (mut app, mut gfx) = settings_page("Appearance");
+    let node = setting_node(&mut app, "terminal.cursor");
+    let value = |app: &mut App| app.accessibility_tree().node(node.id).unwrap().clone();
+    assert_eq!((node.role, node.control().expanded, node.control().settable), (Role::ComboBox, Some(false), false));
+    app.on_event(Event::Accessibility(Action::Expand(node.id, true)));
+    app.frame(&mut gfx, false);
+    assert_eq!(value(&mut app).control().expanded, Some(true));
+    let geo = app.presented_settings().unwrap();
+    let choices: Vec<_> = {
+        let tree = app.accessibility_tree();
+        let focus = tree.node(tree.focus.unwrap()).unwrap().clone();
+        assert!(focus.role == Role::ListItem && focus.selected);
+        tree.nodes.iter().filter(|item| item.parent == focus.parent).cloned().collect()
+    };
+    assert_eq!(choices.iter().map(|item| item.bounds).collect::<Vec<_>>(), geo.suggestions.iter().map(|item| item.1).collect::<Vec<_>>());
+    let other = choices.iter().find(|item| !item.selected).unwrap();
+    app.on_event(Event::Accessibility(Action::Focus(other.id)));
+    assert_eq!(focused(&mut app).id, other.id);
+    assert_ne!(value(&mut app).text.unwrap().value, other.name);
+    app.on_event(Event::Accessibility(Action::Expand(node.id, false)));
+    assert_eq!(value(&mut app).control().expanded, Some(false));
+    app.on_event(Event::Accessibility(Action::Expand(node.id, true)));
+    app.on_event(Event::Accessibility(Action::SelectItem(other.id)));
+    let chosen = value(&mut app);
+    assert_eq!((chosen.text.as_ref().unwrap().value.as_str(), chosen.control().expanded), (other.name.as_str(), Some(false)));
+    assert_eq!(focused(&mut app).id, node.id);
+}
+
+#[test]
+fn a_value_is_written_as_if_it_was_typed() {
+    let (mut app, _) = settings_page("Appearance");
+    let node = setting_node(&mut app, "terminal.font-size");
+    assert!(node.control().settable);
+    app.on_event(Event::Accessibility(Action::SetValue(node.id, "17".into())));
+    assert_eq!(app.config.terminal.font_size, 17.0);
+    assert_eq!(app.accessibility_tree().node(node.id).unwrap().text.as_ref().unwrap().value, "17");
+    app.on_event(Event::Accessibility(Action::SetValue(node.id, "wide".into())));
+    assert_eq!(app.config.terminal.font_size, 17.0);
+    let cursor = setting_node(&mut app, "terminal.cursor");
+    let before = app.config.to_text();
+    app.on_event(Event::Accessibility(Action::SetValue(cursor.id, "Bar".into())));
+    app.on_event(Event::Accessibility(Action::Toggle(cursor.id)));
+    assert_eq!(app.config.to_text(), before);
+}
+
+#[test]
+fn settings_are_searched_and_paged_through_nodes() {
+    let (mut app, mut gfx) = settings_page("Terminal");
+    let search = focused(&mut app);
+    assert_eq!((search.role, search.name.as_str()), (Role::Edit, "Search settings"));
+    for query in ["cursor", "font"] {
+        app.on_event(Event::Accessibility(Action::SetValue(search.id, query.into())));
+        assert_eq!(app.settings.as_ref().unwrap().query, query);
+    }
+    let clear = named(&mut app, "Clear");
+    app.on_event(Event::Accessibility(Action::Invoke(clear.id)));
+    assert!(app.settings.as_ref().unwrap().query.is_empty());
+    let link = |app: &mut App| app.accessibility_tree().nodes.into_iter().find(|node| node.role == Role::ListItem && node.name == "Window").unwrap();
+    let page = link(&mut app);
+    app.on_event(Event::Accessibility(Action::SelectItem(page.id)));
+    app.frame(&mut gfx, false);
+    assert!(!page.selected && link(&mut app).selected);
+}
+
+#[test]
+fn a_pending_scheme_deletion_is_not_confirmed_by_another_row() {
+    let (mut app, _) = settings_page("Color scheme");
+    let list = app.presented_settings().unwrap().list;
+    let tree = app.accessibility_tree();
+    let rows = tree.nodes.iter().find(|node| node.role == Role::List && node.bounds == list).unwrap().id;
+    let row = tree.nodes.iter().find(|node| node.parent == Some(rows) && !node.selected).unwrap().clone();
+    app.settings.as_mut().unwrap().deleting_scheme = Some("Mine".into());
+    let before = app.config.to_text();
+    app.on_event(Event::Accessibility(Action::Invoke(row.id)));
+    assert_eq!(app.settings.as_ref().unwrap().deleting_scheme.as_deref(), Some("Mine"));
+    assert_eq!(app.config.to_text(), before);
+    app.settings.as_mut().unwrap().deleting_scheme = None;
+    app.on_event(Event::Accessibility(Action::Invoke(row.id)));
+    assert_ne!(app.config.to_text(), before);
+}

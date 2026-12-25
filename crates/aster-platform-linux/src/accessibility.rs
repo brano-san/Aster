@@ -332,6 +332,7 @@ struct Interfaces {
     component: bool,
     action: bool,
     text: bool,
+    editable: bool,
     selection: bool,
 }
 
@@ -341,6 +342,7 @@ impl Interfaces {
             component: true,
             action: node_action(node).is_some(),
             text: node.text.is_some(),
+            editable: settable(node),
             selection: matches!(node.role, Role::TabList | Role::List),
         }
     }
@@ -370,6 +372,7 @@ async fn update_interfaces(
     }
     update!(action, Actions);
     update!(text, AccessibleText);
+    update!(editable, EditableText);
     update!(selection, Selection);
     update!(component, Component);
     if before.component && !after.component {
@@ -687,6 +690,9 @@ fn change_events(window: WindowId, old: Option<&Snapshot>, new: Option<&Snapshot
             }
             if control.checked != old_control.checked {
                 events.push(Change::state(source, "checked", control.checked == Some(true)));
+            }
+            if control.expanded != old_control.expanded {
+                events.push(Change::state(source, "expanded", control.expanded == Some(true)));
             }
             if node.selected != before.selected {
                 events.push(Change::state(source, "selected", node.selected));
@@ -1022,6 +1028,9 @@ impl Accessible {
             if interfaces.text {
                 names.push("org.a11y.atspi.Text");
             }
+            if interfaces.editable {
+                names.push("org.a11y.atspi.EditableText");
+            }
             if interfaces.selection {
                 names.push("org.a11y.atspi.Selection");
             }
@@ -1043,6 +1052,9 @@ fn state_bits(node: &Node, focus: Option<NodeId>) -> u64 {
         (node.selected, 1 << 23),
         (control.checked.is_some(), 1 << 41),
         (control.checked == Some(true), 1 << 4),
+        (control.expanded.is_some(), 1 << 9),
+        (control.expanded == Some(true), 1 << 10),
+        (settable(node), 1 << 7),
     ] {
         if set { bits |= states; }
     }
@@ -1058,8 +1070,11 @@ fn state_bits(node: &Node, focus: Option<NodeId>) -> u64 {
 fn node_action(node: &Node) -> Option<(&'static str, Action)> {
     if node.control().disabled { return None; }
     if node.control().checked.is_some() { return Some(("toggle", Action::Toggle(node.id))); }
-    node.invokable.then_some(("activate", Action::Invoke(node.id)))
+    if node.invokable { return Some(("activate", Action::Invoke(node.id))); }
+    node.control().expanded.map(|expanded| (if expanded { "collapse" } else { "expand" }, Action::Expand(node.id, !expanded)))
 }
+
+fn settable(node: &Node) -> bool { node.control().settable && !node.control().disabled && node.text.is_some() }
 
 impl Accessible {
     fn role(&self) -> (u32, &'static str) {
@@ -1079,6 +1094,9 @@ impl Accessible {
             Role::Button => (43, "push button"),
             Role::CheckBox => (7, "check box"),
             Role::MenuItem => (35, "menu item"),
+            Role::ComboBox => (11, "combo box"),
+            Role::Group => (99, "grouping"),
+            Role::Label => (29, "label"),
         })
     }
 }
@@ -1191,6 +1209,38 @@ impl Actions {
                 .0
                 .apply(|node| node_action(node).map(|(_, action)| action))
     }
+}
+
+struct EditableText(Widget);
+
+#[interface(name = "org.a11y.atspi.EditableText")]
+impl EditableText {
+    fn set_text_contents(&self, text: String) -> bool {
+        self.0.apply(|node| settable(node).then_some(Action::SetValue(node.id, text)))
+    }
+
+    fn insert_text(&self, position: i32, text: &str, length: i32) -> bool {
+        self.replace(position, position, &text.chars().take(usize::try_from(length).unwrap_or(usize::MAX)).collect::<String>())
+    }
+
+    fn delete_text(&self, start: i32, end: i32) -> bool { self.replace(start, end, "") }
+}
+
+impl EditableText {
+    fn replace(&self, start: i32, end: i32, text: &str) -> bool {
+        self.0.apply(|node| {
+            let value = replaced(&node.text.as_ref().filter(|_| settable(node))?.value, start, end, text)?;
+            Some(Action::SetValue(node.id, value))
+        })
+    }
+}
+
+fn replaced(value: &str, start: i32, end: i32, text: &str) -> Option<String> {
+    let count = value.chars().count();
+    let start = usize::try_from(start).ok()?;
+    let end = usize::try_from(end).map_or(count, |end| end.min(count));
+    if start > end { return None; }
+    Some(value.chars().take(start).chain(text.chars()).chain(value.chars().skip(end)).collect())
 }
 
 struct Selection(Widget);

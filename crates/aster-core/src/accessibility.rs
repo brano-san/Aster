@@ -8,6 +8,7 @@ use aster_vt::{CursorShape, Flags, SelectionType, Side, Terminal};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 mod layers;
+mod settings;
 
 pub type NodeId = u64;
 pub const ROOT: NodeId = 1;
@@ -25,6 +26,9 @@ pub enum Role {
     Button,
     CheckBox,
     MenuItem,
+    ComboBox,
+    Group,
+    Label,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -67,9 +71,11 @@ pub struct Control {
     pub checked: Option<bool>,
     pub disabled: bool,
     pub protected: bool,
+    pub settable: bool,
+    pub expanded: Option<bool>,
 }
 
-static PLAIN: Control = Control { description: String::new(), checked: None, disabled: false, protected: false };
+static PLAIN: Control = Control { description: String::new(), checked: None, disabled: false, protected: false, settable: false, expanded: None };
 
 #[derive(Clone, Debug)]
 pub struct Document(std::sync::Arc<Text>);
@@ -109,6 +115,8 @@ pub enum Action {
     Invoke(NodeId),
     SelectItem(NodeId),
     Toggle(NodeId),
+    Expand(NodeId, bool),
+    SetValue(NodeId, String),
     SelectText { node: NodeId, start: usize, end: usize },
     RevealText { node: NodeId, offset: usize, top: Option<bool> },
 }
@@ -398,7 +406,7 @@ impl App {
 
     pub(crate) fn perform_accessibility(&mut self, action: Action) {
         match action {
-            Action::Invoke(id) | Action::Focus(id) | Action::SelectItem(id) | Action::Toggle(id) => self.activate_layer_node(id, &action),
+            Action::Invoke(id) | Action::Focus(id) | Action::SelectItem(id) | Action::Toggle(id) | Action::Expand(id, _) | Action::SetValue(id, _) => self.activate_layer_node(id, &action),
             Action::SelectText { node, start, end } => self.accessibility_select(node, start, end),
             Action::RevealText { node, offset, top } => self.accessibility_reveal(node, offset, top),
         }

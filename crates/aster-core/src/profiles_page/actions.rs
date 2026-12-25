@@ -34,6 +34,17 @@ pub(crate) fn profile_icons() -> Vec<Pick> {
 }
 
 impl SettingsPage {
+    pub(crate) fn tree_label<'a>(&'a self, kind: &'a TreeKind) -> &'a str {
+        match kind {
+            TreeKind::Profile(k) => &self.profiles[*k].name,
+            TreeKind::Header(header) => header.label(&self.groups),
+            TreeKind::DefaultsHeader => t("Defaults for each type"),
+            TreeKind::NewProfile => t("Create"),
+            TreeKind::NewGroup => t("New group"),
+            TreeKind::Defaults(kind) => kind.label(),
+        }
+    }
+
     pub(crate) fn profile_layout(&self, area: Rect, s: f32) -> Option<EditorLayout> {
         if let Some(editor) = &self.editor {
             Some(profile_editor_layout(area, s, editor))
@@ -72,6 +83,16 @@ impl SettingsPage {
 fn inherited_defaults() -> String { t("Cannot clear type defaults set in multiple layers or an included file").into() }
 
 impl App {
+    pub(crate) fn tree_action_label(&self, page: &SettingsPage, kind: &TreeKind) -> Option<&'static str> {
+        match kind {
+            TreeKind::Profile(_) => Some(t("Open")),
+            TreeKind::Header(Header::Source(source)) => Some(if self.config.builtin_profiles.show && source.enabled(&self.config.builtin_profiles) { t("Hide") } else { t("Show") }),
+            TreeKind::Header(header) => header.group_index(&page.groups).map(|_| t("Edit")),
+            TreeKind::Defaults(_) => Some(t("Edit")),
+            TreeKind::DefaultsHeader | TreeKind::NewProfile | TreeKind::NewGroup => None,
+        }
+    }
+
     pub(crate) fn profile_rows(&self) -> Vec<ProfileRow> {
         let default = self.default_profile_ref().map(|p| p.id.clone());
         let mut rows: Vec<_> = self.profiles.iter().enumerate().map(|(i, p)| {

@@ -87,6 +87,14 @@ impl ProfileRow {
     pub(crate) fn detail_text(&self) -> &str {
         if self.layout { t("Layout") } else { &self.detail }
     }
+
+    pub(crate) fn shown_detail(&self) -> &str {
+        if self.hidden && self.default { t("The + button still opens this profile") } else { self.detail_text() }
+    }
+
+    pub(crate) fn tags(&self) -> [(bool, &'static str, bool); 3] {
+        [(self.default, t("Default"), true), (self.hidden, t("Hidden"), false), (self.source.is_some(), t("Built in"), false)]
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -346,7 +354,7 @@ impl NumberOptions {
 }
 
 impl ChoiceMenu {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.numbers.as_ref().map_or(self.options.len(), |range| range.steps + 1)
     }
 
@@ -608,6 +616,15 @@ impl SettingsPage {
     pub(crate) fn cancel_vault_input(&mut self) {
         self.vault_dialog = None;
         self.vault_input_interrupted = false;
+    }
+
+    pub(crate) fn page_title(&self) -> &'static str {
+        if self.searching() { t("Settings") } else { t(PAGES[self.page]) }
+    }
+
+    pub(crate) fn search_prompt(&self) -> Option<&'static str> {
+        if self.extensions_page() { return self.extensions.available.then(|| t("Search extensions")); }
+        Some(if self.colors_page() { t("Search color schemes") } else if self.searching_vault() { t("Search secrets") } else { t("Search settings") })
     }
 
     pub(crate) fn searching_vault(&self) -> bool {
@@ -1039,6 +1056,14 @@ impl App {
             (_, Some(Value::Boolean(b))) => b.to_string(),
             _ => String::new(),
         }
+    }
+
+    pub(crate) fn run_label(&self, action: &Action, label: &'static str) -> &'static str {
+        if self.start_menu_shortcut && *action == Action::StartMenuShortcut { t("Remove shortcut") } else { t(label) }
+    }
+
+    pub(crate) fn settings_search_unfocused(&self, page: &SettingsPage) -> bool {
+        page.editing() || page.focus_visible || page.extensions.editing || self.config_editor_focused()
     }
 
     pub(crate) fn setting_enabled(&self, setting: &Setting) -> bool {

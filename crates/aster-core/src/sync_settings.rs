@@ -299,6 +299,10 @@ impl App {
         true
     }
 
+    pub(crate) fn sync_button_enabled(&self, button: Button) -> bool {
+        button == Button::Cancel || self.sync_view.status != Status::Syncing && (!self.config.read_only() || button == Button::Refresh)
+    }
+
     fn sync_settings_action(&mut self, row: Row, button: Button) {
         if button == Button::Refresh {
             return self.request_sync(Operation::List);

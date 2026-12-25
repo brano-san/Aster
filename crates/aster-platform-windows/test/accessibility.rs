@@ -451,3 +451,29 @@ fn a_changed_control_reports_only_the_properties_that_differ() {
     assert!(state.update(tree));
     assert_eq!(state.lock().changed.len(), 1);
 }
+
+#[test]
+fn a_combo_box_exposes_its_value_and_its_open_list() {
+    use aster_core::accessibility::{Control, Text};
+    let combo = |text: &str, expanded, settable| Node {
+        text: Some(Text { value: text.into(), ..Default::default() }.into()),
+        ..control_node(2, Role::ComboBox, Control { expanded: Some(expanded), settable, ..Default::default() })
+    };
+    let state = control_state(vec![combo("Bar", false, true)]);
+    let element = state.element(2).unwrap();
+    let value: IValueProvider = unsafe { element.GetPatternProvider(UIA_ValuePatternId) }.unwrap().cast().unwrap();
+    assert_eq!(unsafe { value.Value() }.unwrap(), BSTR::from("Bar"));
+    assert!(!unsafe { value.IsReadOnly() }.unwrap().as_bool());
+    assert!(unsafe { value.SetValue(windows::core::PCWSTR::null()) }.is_err());
+    let list: IExpandCollapseProvider = unsafe { element.GetPatternProvider(UIA_ExpandCollapsePatternId) }.unwrap().cast().unwrap();
+    assert_eq!(unsafe { list.ExpandCollapseState() }.unwrap(), ExpandCollapseState_Collapsed);
+    state.lock().changed.clear();
+    let mut tree = (*state.lock().tree).clone();
+    tree.nodes[1] = combo("Block", true, false);
+    state.update(tree);
+    let old = state.lock().changed[0].clone();
+    let changes = property_changes(&old, &state.lock().tree.nodes[1]);
+    assert_eq!(changes.iter().map(|change| change.0).collect::<Vec<_>>(), [UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ValueValuePropertyId]);
+    assert!(unsafe { value.IsReadOnly() }.unwrap().as_bool());
+    assert_eq!(state.action(Action::SetValue(2, "Beam".into())).unwrap_err().code(), invalid_operation().code());
+}

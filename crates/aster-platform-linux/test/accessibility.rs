@@ -157,3 +157,24 @@ fn controls_report_states_actions_and_changes() {
         ("PropertyChange", "accessible-description", 0), ("StateChanged", "enabled", 0), ("StateChanged", "sensitive", 0), ("StateChanged", "checked", 1),
     ]);
 }
+
+#[test]
+fn a_combo_box_reports_its_list_and_replaces_its_value() {
+    use aster_core::accessibility::{Control, Text};
+    let node = |expanded, disabled| Node {
+        id: 2, parent: Some(ROOT), role: Role::ComboBox, name: "Size".into(), bounds: Rect::default(), focusable: true, selected: false, invokable: false,
+        text: Some(Text { value: "1é3".into(), ..Default::default() }.into()),
+        control: Some(Box::new(Control { expanded: Some(expanded), settable: true, disabled, ..Default::default() })),
+    };
+    let bits = |node: &Node| [7, 9, 10].map(|bit| state_bits(node, None) >> bit & 1 == 1);
+    assert_eq!(bits(&node(false, false)), [true, true, false]);
+    assert_eq!(bits(&node(true, true)), [false, true, true]);
+    assert_eq!(node_action(&node(false, false)), Some(("expand", Action::Expand(2, true))));
+    assert_eq!(node_action(&node(true, false)), Some(("collapse", Action::Expand(2, false))));
+    assert!(Interfaces::for_node(&node(false, false)).editable && !Interfaces::for_node(&node(false, true)).editable);
+    assert_eq!(replaced("1é3", 1, 2, "2").as_deref(), Some("123"));
+    assert_eq!(replaced("1é3", 3, 3, "4").as_deref(), Some("1é34"));
+    assert_eq!(replaced("1é3", 1, -1, "").as_deref(), Some("1"));
+    assert_eq!(replaced("1é3", 4, 4, "5"), None);
+    assert_eq!(replaced("1é3", -1, 2, ""), None);
+}

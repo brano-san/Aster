@@ -353,13 +353,7 @@ impl App {
         };
         let y = baseline(g, current, ui);
         g.text(current.x, y, &caption, ui, theme.text, current.w);
-        let custom = scheme.is_some_and(|row| row.custom);
-        let edit = if custom { bar.cancel } else { bar.delete };
-        for (visible, rect, label) in [
-            (scheme.is_some() && pending.is_none(), edit, t("Edit")),
-            (pending.is_some(), bar.cancel, t("Cancel")),
-            (custom || pending.is_some(), bar.delete, t("Delete scheme")),
-        ] {
+        for (visible, rect, label) in page.scheme_buttons(bar) {
             if visible {
                 g.dl.round_rect(rect, if rect.contains(mx, my) { theme.button_hover } else { theme.overlay }, radius);
                 g.dl.outline(rect, theme.overlay_border, radius, line);
@@ -369,7 +363,7 @@ impl App {
     }
 
     fn draw_sync_row<B: TextBackend>(&self, g: &mut Gfx<B>, page: &crate::settings::SettingsPage, geometry: crate::settings::Row, row: crate::sync_settings::Row, ui: FontStyle, small: FontStyle) {
-        use crate::sync_settings::{button_rects, Button, Row};
+        use crate::sync_settings::{button_rects, Row};
         let s = self.ui();
         let selected = geometry.kind == crate::settings::RowKind::Item(page.selected);
         let editing = row == Row::New && selected && page.editing_current();
@@ -397,7 +391,7 @@ impl App {
             g.dl.rect(Rect::new(inner.x + width, field.y + 7.0 * s, line, field.h - 14.0 * s), self.theme.accent);
         }
         for (index, (&button, rect)) in buttons.iter().zip(rects).enumerate() {
-            let enabled = button == Button::Cancel || self.sync_view.status != crate::sync::Status::Syncing && (!self.config.read_only() || button == Button::Refresh);
+            let enabled = self.sync_button_enabled(button);
             let focused = selected && !editing && index == if confirming { 0 } else { page.sync.action.min(buttons.len() - 1) };
             let hover = enabled && rect.contains(self.layer_mouse(Owner::Base).0, self.layer_mouse(Owner::Base).1);
             g.dl.round_rect(rect, if hover { self.theme.button_hover } else { self.theme.overlay }, radius);
@@ -406,7 +400,7 @@ impl App {
         }
     }
 
-    fn setting_detail<'a>(&self, page: &'a crate::settings::SettingsPage, setting: &crate::settings::Setting, selected: bool) -> (&'a str, bool) {
+    pub(crate) fn setting_detail<'a>(&self, page: &'a crate::settings::SettingsPage, setting: &crate::settings::Setting, selected: bool) -> (&'a str, bool) {
         let notice = if setting.key == "appearance.background-image" && self.background.failed {
             Some(t("Could not load the background image"))
         } else if selected && setting.key == "vault.remember-minutes" {
@@ -543,7 +537,7 @@ impl App {
             let open = self.menu.as_ref().is_some_and(crate::menu::Menu::lists_pages);
             control_box(g, r, theme, s, r.contains(mx, my), open);
             g.dl.chevron((r.right() - 14.0 * s, r.y + r.h / 2.0), 9.0 * s, if open { 270.0 } else { 90.0 }, 1.4 * s, theme.text_dim);
-            let label = if page.searching() { t("Settings") } else { t(crate::settings::PAGES[page.page]) };
+            let label = page.page_title();
             let y = baseline(g, r, ui);
             g.text(r.x + 10.0 * s, y, label, ui, theme.text, (r.w - 38.0 * s).max(0.0));
         } else {
@@ -562,11 +556,10 @@ impl App {
             let y = baseline(g, r, ui);
             g.text(mark.right() + 6.0 * s, y, t("Show hidden"), ui, theme.text, (r.right() - mark.right() - 10.0 * s).max(0.0));
         }
-        let extension_search = page.extensions_page() && page.extensions.available;
         let caret_h = (16.0 * s).round();
-        if !page.extensions_page() || extension_search {
+        if let Some(prompt) = page.search_prompt() {
             g.dl.round_rect(geo.field, theme.overlay, radius);
-            let editing = page.editing() || page.focus_visible || page.extensions.editing || self.config_editor_focused();
+            let editing = self.settings_search_unfocused(page);
             g.dl.outline(geo.field, if editing { theme.overlay_border } else { theme.accent }, radius, line);
             let mut field_text = geo.field.inset((10.0 * s).round(), 0.0);
             let visible = !page.query.is_empty();
@@ -580,7 +573,6 @@ impl App {
             }
             let fy = baseline(g, field_text, ui);
             if page.query.is_empty() && self.preedit.is_empty() {
-                let prompt = if extension_search { t("Search extensions") } else if page.colors_page() { t("Search color schemes") } else if page.searching_vault() { t("Search secrets") } else { t("Search settings") };
                 g.text(field_text.x, fy, prompt, ui, theme.text_dim, field_text.w);
             }
             let qw = self.field_text(g, Some(Field::SettingsQuery(page.page)), field_text, &page.query, fy, ui);
@@ -851,11 +843,7 @@ impl App {
                         Control::ReadOnly(_) => {}
                         Control::Run { action, label } => {
                             control_box(g, c, theme, s, c.contains(mx, my) || pressed, false);
-                            let label = if self.start_menu_shortcut && *action == crate::keymap::Action::StartMenuShortcut {
-                                t("Remove shortcut")
-                            } else {
-                                t(label)
-                            };
+                            let label = self.run_label(action, label);
                             if setting.control.external() {
                                 let icon_w = (12.0 * s).round();
                                 let gap = (8.0 * s).round();

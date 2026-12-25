@@ -47,7 +47,7 @@ impl App {
                 g.text(mark.x + (mark.w - badge_width) * 0.5, by, &profile.badge, font, color(ink), mark.w);
                 x = mark.right() + (10.0 * s).round();
                 let mut right = action.x - 8.0 * s;
-                for (enabled, text, accent) in [(profile.default, t("Default"), true), (profile.hidden, t("Hidden"), false), (profile.source.is_some(), t("Built in"), false)] {
+                for (enabled, text, accent) in profile.tags() {
                     if !enabled {
                         continue;
                     }
@@ -66,8 +66,7 @@ impl App {
                 g.text(x, y, &profile.name, ui, if profile.hidden { theme.text_dim } else { theme.text }, label.w);
                 let detail = Rect::new(x, label.bottom() - s, (action.x - x - 8.0 * s).max(0.0), rect.bottom() - label.bottom() - 3.0 * s);
                 let y = baseline(g, detail, small);
-                let text = if profile.hidden && profile.default { t("The + button still opens this profile") } else { profile.detail_text() };
-                g.text(x, y, hint.unwrap_or(text), small, if hint.is_some() { theme.accent } else { theme.text_dim }, detail.w);
+                g.text(x, y, hint.unwrap_or(profile.shown_detail()), small, if hint.is_some() { theme.accent } else { theme.text_dim }, detail.w);
                 action_button(g, "▶");
             }
             TreeKind::Header(header) => {
@@ -100,8 +99,7 @@ impl App {
                 centered(g, plus, G_PLUS, FontStyle::new(FontFamily::Icons, (11.0 * s).round(), false), theme.accent);
                 x = plus.right() + 7.0 * s;
                 let y = baseline(g, rect, ui);
-                let label = if matches!(tree.kind, TreeKind::NewProfile) { t("Create") } else { t("New group") };
-                g.text(x, y, label, ui, theme.text, rect.right() - x);
+                g.text(x, y, page.tree_label(&tree.kind), ui, theme.text, rect.right() - x);
             }
             TreeKind::Defaults(kind) => {
                 let y = baseline(g, rect, ui);
