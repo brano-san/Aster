@@ -287,6 +287,33 @@ fn a_declined_prompt_or_a_tampered_download_leaves_the_folder_alone() {
 }
 
 #[test]
+fn a_complete_archive_with_another_program_is_refused_by_its_signature() {
+    let t = temp("replaced-archive");
+    let exe = installed(&t.0);
+    let before = contents(&t.0);
+    let (key, public) = keys(7);
+    let signature = proof(&key, &full_archive());
+    let replaced = archive(&[(BINARY, b"other build"), ("conpty.dll", b"other api"), ("OpenConsole.exe", b"other host")]);
+    let r = install(&release(signature), &exe, &public, &mut |_| Ok(replaced.clone()), &mut || panic!("nothing is installed before the signature is trusted"), None);
+    assert_eq!(r, Err(Failure::Failed(error_signature())));
+    assert_eq!(contents(&t.0), before);
+}
+
+#[test]
+fn an_elevated_copy_refuses_a_complete_archive_with_another_program_by_its_signature() {
+    let t = temp("elevated-replaced");
+    let exe = installed(&t.0);
+    let (key, public) = keys(7);
+    let signature = proof(&key, &full_archive());
+    let file = t.0.join("download.zip");
+    fs::write(&file, archive(&[(BINARY, b"other build"), ("conpty.dll", b"other api"), ("OpenConsole.exe", b"other host")])).unwrap();
+    let before = contents(&t.0);
+    let r = install_elevated(&file, &signature, &public, &exe, &mut |p| panic!("{} scheduled", p.display()));
+    assert_eq!(r, Err(error_signature()));
+    assert_eq!(contents(&t.0), before);
+}
+
+#[test]
 fn an_elevated_update_removes_old_copies_and_leaves_the_ones_in_use_for_the_next_restart() {
     let t = temp("elevated-old");
     let exe = installed(&t.0);
