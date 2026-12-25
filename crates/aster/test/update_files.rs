@@ -34,6 +34,15 @@ fn installation_excludes_current_and_previous_owners() {
 }
 
 #[test]
+fn a_finished_installation_frees_its_lock_while_a_child_still_holds_the_file() {
+    let dir = crate::test_dir::TestDir::new("inherited-lock");
+    let owner = Installation::begin(&dir, &[]).unwrap();
+    let _inherited = owner.owner.try_clone().unwrap();
+    drop(owner);
+    drop(Installation::begin(&dir, &[]).unwrap());
+}
+
+#[test]
 fn changed_publication_keeps_recovery_copy_outside_cleanup_slots() {
     let dir = unique(&std::env::temp_dir(), ".dir").unwrap();
     fs::create_dir(&dir).unwrap();

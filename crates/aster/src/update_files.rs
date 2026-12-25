@@ -8,7 +8,7 @@ mod journal;
 
 pub struct Installation {
     interrupted: bool,
-    _owner: File,
+    owner: File,
     work: PathBuf,
     marker: PathBuf,
 }
@@ -41,7 +41,7 @@ impl Installation {
             let _ = fs::remove_dir(work);
             return Err(error);
         }
-        Ok(Self { interrupted: false, _owner: owner, work, marker })
+        Ok(Self { interrupted: false, owner, work, marker })
     }
 
     pub fn remove_abandoned(&self) -> io::Result<()> {
@@ -51,10 +51,12 @@ impl Installation {
 
 impl Drop for Installation {
     fn drop(&mut self) {
-        if self.interrupted { return; }
-        if let Err(error) = journal::finish(&self.work, &self.marker) {
-            tracing::warn!("update files retained at {}: {error}", self.work.display());
+        if !self.interrupted {
+            if let Err(error) = journal::finish(&self.work, &self.marker) {
+                tracing::warn!("update files retained at {}: {error}", self.work.display());
+            }
         }
+        if let Err(error) = self.owner.unlock() { tracing::warn!("update lock not released: {error}"); }
     }
 }
 
