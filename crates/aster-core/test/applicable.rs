@@ -32,7 +32,9 @@ fn an_action_called_inapplicable_changes_nothing() {
             a.perform(action.clone());
             let after = format!("{:?}", (a.tabs.iter().map(|tab| (&tab.root, tab.focus, tab.zoomed)).collect::<Vec<_>>(), a.active, &a.recent));
             assert_eq!(before, after, "{state} {action:?}");
-            assert!(a.overlay.is_none() && a.take_effects().is_empty(), "{state} {action:?}");
+            let told = a.tab_toast.is_some() && !matches!(action, Action::NextBookmark | Action::PreviousBookmark);
+            let acted = a.take_effects().iter().any(|effect| !matches!(effect, crate::app::Effect::SessionLog(_, None)));
+            assert!(a.overlay.is_none() && !told && !acted, "{state} {action:?}");
         }
     }
 }

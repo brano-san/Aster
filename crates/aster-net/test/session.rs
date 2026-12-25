@@ -199,7 +199,7 @@ fn resize_between_naws_negotiation_and_publication_sends_only_current_size() {
     let shared = Shared {
         protocol: Protocol::Telnet, telnet: Mutex::new(Telnet::new("aster", 80, 24).with_deferred_window()),
         remote_echo: AtomicBool::new(false), echo: false, output: unbounded().0,
-        stop: Arc::default(), closing: AtomicBool::new(false),
+        stop: Arc::default(), closing: AtomicBool::new(false), describe: str::to_owned,
     };
     let pending = shared.telnet.lock().unwrap().receive(&[255, 253, 31]);
     let worker = thread::spawn(move || write_loop(&mut &writer, &shared, &input, &wire, &alive));
@@ -327,7 +327,7 @@ fn network_receipt_waits_for_last_write() {
         let shared = Shared {
             protocol: Protocol::Raw, telnet: Mutex::new(Telnet::new("aster", 80, 24)),
             remote_echo: AtomicBool::new(false), echo: false, output,
-            stop: Arc::default(), closing: AtomicBool::new(false),
+            stop: Arc::default(), closing: AtomicBool::new(false), describe: str::to_owned,
         };
         let worker = thread::spawn(move || write_loop(&mut Gate(entered, resume, failure), &shared, &input, &wire, &alive));
         let mut window = aster_proto::transfer_write::WriteWindow::default();
