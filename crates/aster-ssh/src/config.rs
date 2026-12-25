@@ -47,8 +47,18 @@ pub struct HostEntry {
 #[derive(Clone)]
 enum Scope {
     Global,
-    Hosts(Vec<String>),
+    Hosts(Vec<Vec<String>>),
     Skipped,
+}
+
+impl Scope {
+    fn conditions(&self) -> &[Vec<String>] {
+        if let Self::Hosts(nested) = self { nested } else { &[] }
+    }
+
+    fn nested(outer: &[Vec<String>], patterns: Vec<String>) -> Self {
+        Self::Hosts(outer.iter().cloned().chain(std::iter::once(patterns)).collect())
+    }
 }
 
 struct Block {
@@ -58,7 +68,7 @@ struct Block {
 
 fn blocks(text: &str, ssh_dir: &Path, home: &Path, read: Reader<'_>, names_only: bool) -> Vec<Block> {
     let mut blocks = vec![Block { scope: Scope::Global, options: Vec::new() }];
-    collect(text, ssh_dir, home, read, &mut Includes { names_only, ..Includes::default() }, &mut blocks);
+    collect(text, ssh_dir, home, read, &mut Includes { names_only, ..Includes::default() }, &[], &mut blocks);
     blocks
 }
 
@@ -66,7 +76,7 @@ fn alias_index(blocks: &[Block]) -> (Vec<String>, HashMap<&str, usize>) {
     let mut names = Vec::new();
     let mut index = HashMap::new();
     for block in blocks {
-        let Scope::Hosts(patterns) = &block.scope else { continue };
+        let Some(patterns) = block.scope.conditions().last() else { continue };
         for pattern in patterns.iter().filter(|p| is_plain(p)) {
             index.entry(pattern.as_str()).or_insert_with(|| {
                 names.push(pattern.clone());
@@ -173,13 +183,13 @@ fn parse_with(text: &str, ssh_dir: &Path, home: &Path, reader: Reader<'_>) -> Ve
     let mut set_env = vec![false; entries.len()];
     for (number, block) in blocks.iter().enumerate() {
         if block.options.is_empty() || matches!(block.scope, Scope::Skipped) { continue; }
-        if let Scope::Hosts(patterns) = &block.scope {
+        if let Some((patterns, outer)) = block.scope.conditions().split_last() {
             if patterns.iter().all(|pattern| is_plain(pattern)) {
                 for pattern in patterns {
                     let i = index[pattern.as_str()];
                     if seen[i] == number { continue; }
                     seen[i] = number;
-                    apply_options(block, &mut entries[i], home, &mut set_env[i]);
+                    if outer.iter().all(|patterns| matches_patterns(patterns, pattern)) { apply_options(block, &mut entries[i], home, &mut set_env[i]); }
                 }
                 continue;
             }
@@ -217,7 +227,7 @@ fn resolve_with(text: &str, ssh_dir: &Path, home: &Path, read: Reader<'_>, host:
 fn applies(block: &Block, alias: &str) -> bool {
     match &block.scope {
         Scope::Global => true,
-        Scope::Hosts(patterns) => matches_patterns(patterns, alias),
+        Scope::Hosts(nested) => nested.iter().all(|patterns| matches_patterns(patterns, alias)),
         Scope::Skipped => false,
     }
 }
@@ -235,6 +245,7 @@ fn collect(
     home: &Path,
     read: Reader<'_>,
     includes: &mut Includes,
+    outer: &[Vec<String>],
     blocks: &mut Vec<Block>,
 ) {
     for line in text.lines() {
@@ -246,7 +257,7 @@ fn collect(
         let key = key.to_ascii_lowercase();
         match key.as_str() {
             "host" => blocks.push(Block {
-                scope: Scope::Hosts(tokenize(rest)),
+                scope: Scope::nested(outer, tokenize(rest)),
                 options: Vec::new(),
             }),
             "match" => blocks.push(Block {
@@ -269,7 +280,7 @@ fn collect(
                         if let Some(content) = includes.read(&path, read) {
                             includes.active.push(path);
                             let before = blocks.len();
-                            collect(&content, ssh_dir, home, read, includes, blocks);
+                            collect(&content, ssh_dir, home, read, includes, enclosing.conditions(), blocks);
                             includes.active.pop();
                             if blocks.len() > before {
                                 blocks.push(Block { scope: enclosing.clone(), options: Vec::new() });

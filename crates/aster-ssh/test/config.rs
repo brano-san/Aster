@@ -207,7 +207,7 @@ fn include_globs_discover_nested_hosts_and_apply_in_filename_order() {
     std::fs::remove_dir(root).unwrap();
     assert_eq!(aliases(&entries), ["build", "archive"]);
     assert_eq!(build.port, Some(2201));
-    assert_eq!(entries[1].user.as_deref(), Some("backup"));
+    assert_eq!(entries[1].user, None);
 }
 
 #[test]
@@ -420,7 +420,20 @@ fn options_after_include_stay_in_their_host() {
     let entries = run("Host a\n  Include extra\n  User ann\nHost b\n", &[("/ssh/extra", "Host a\n  Port 5\nHost b\n  Port 6\n")]);
     let a = entries.iter().find(|e| e.alias == "a").unwrap();
     let b = entries.iter().find(|e| e.alias == "b").unwrap();
-    assert_eq!((a.user.as_deref(), a.port, b.user.as_deref(), b.port), (Some("ann"), Some(5), None, Some(6)));
+    assert_eq!((a.user.as_deref(), a.port, b.user.as_deref(), b.port), (Some("ann"), Some(5), None, None));
+}
+
+#[test]
+fn a_nested_host_applies_only_inside_the_enclosing_host() {
+    let text = "Host work-*\n  Include work\nHost work-1 github.com\n";
+    let files = [("/ssh/work", "Host *\n  User corp\n  ProxyJump bastion\n  ForwardAgent yes\nHost *-1\n  Include deep\n"), ("/ssh/deep", "Host work-1 github.com\n  Port 7\n")];
+    let entries = run(text, &files);
+    assert_eq!(aliases(&entries), ["work-1", "github.com"]);
+    let of = |entry: &HostEntry| (entry.user.clone(), entry.proxy_jump.clone(), entry.forward_agent, entry.port);
+    assert_eq!(of(&entries[0]), (Some("corp".into()), Some("bastion".into()), Some(true), Some(7)));
+    assert_eq!(of(&entries[1]), (None, None, None, None));
+    let read = |path: &Path| files.iter().find(|(name, _)| Path::new(name) == path).map(|(_, text)| text.to_string());
+    for entry in &entries { assert_eq!(*entry, resolve(text, Path::new("/ssh"), Path::new("/home/u"), &read, &entry.alias)); }
 }
 
 #[test]
@@ -430,7 +443,7 @@ fn every_included_file_starts_in_the_enclosing_scope() {
     for entry in &entries {
         let inside = entry.alias != "b";
         assert_eq!(entry.user.as_deref(), inside.then_some("ann"));
-        assert_eq!(entry.port, Some(if inside { 7 } else { 6 }));
+        assert_eq!(entry.port, inside.then_some(7));
         assert_eq!(entry.identity_files.len(), usize::from(inside));
         assert_eq!(entry.proxy_jump.as_deref(), inside.then_some("hop"));
         let read = |path: &Path| files.iter().find(|(name, _)| Path::new(name) == path).map(|(_, text)| text.to_string());
