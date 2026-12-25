@@ -450,6 +450,7 @@ impl App {
                 match button {
                     MouseButton::Middle => self.close_tab_asking(i),
                     MouseButton::Left if self.chrome.tabs[i].close.contains(x, y) => self.drag = Drag::TabClose(i),
+                    MouseButton::Left if i == self.active && self.hidden_panes(i).is_some_and(|(_, r)| r.contains(x, y)) => self.run(Action::PaneMaximize),
                     MouseButton::Left if self.click_count(x, y, clicks, button) >= 2 => self.start_rename(i),
                     MouseButton::Left => {
                         let slot = &self.chrome.tabs[i];

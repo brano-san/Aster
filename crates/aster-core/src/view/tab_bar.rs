@@ -134,6 +134,8 @@ impl App {
             let close = Rect::new(slot.close.x + r.right() - slot.rect.right(), slot.close.y + r.y - slot.rect.y, slot.close.w, slot.close.h);
             let text_x = r.x + (12.0 * s).round();
             let text_end = if show_close { close.x - 4.0 * s } else { r.right() - 12.0 * s };
+            let zoomed = self.hidden_panes(i).map(|(count, area)| (count, Rect::new(area.x + r.right() - slot.rect.right(), area.y + r.y - slot.rect.y, area.w, area.h)));
+            let text_end = zoomed.map_or(text_end, |(_, area)| text_end.min(area.x - 4.0 * s));
             let y = baseline(g, r, ui);
             let checking = matches!(self.tabs[i].command_watch, crate::close::CommandWatch::Polling { .. });
             let watched = self.tabs[i].output_watch.is_some();
@@ -195,6 +197,10 @@ impl App {
                     let used = g.text(x, y, &paint.label, ui, if active { theme.text } else { theme.text_dim }, (room - suffix_w).max(0.0));
                     if let Some(name) = suffix { g.text(x + used + 6.0 * s, y, name, ui, theme.text_dim, (room - used - 6.0 * s).max(0.0)); }
                 }
+            }
+            if let Some((count, area)) = zoomed {
+                g.dl.round_rect(area, if area.contains(mx, my) { theme.button_press } else { theme.button_hover }, (4.0 * s).round());
+                centered(g, area, &format!("+{count}"), FontStyle::new(FontFamily::Ui, (11.0 * s).round(), false), if active { theme.text } else { theme.text_dim });
             }
             if let Some(progress) = frame.progress {
                 use aster_vt::ProgressState;

@@ -412,6 +412,15 @@ impl App {
         }
     }
 
+    pub(crate) fn hidden_panes(&self, index: usize) -> Option<(usize, Rect)> {
+        let (tab, slot, s) = (self.tabs.get(index)?, self.chrome.tabs.get(index)?, self.ui());
+        let hidden = tab.zoomed.map(|_| tab.root.panes().len().saturating_sub(1)).filter(|count| *count > 0)?;
+        if tab.pinned || slot.rect.w < 90.0 * s || self.rename.as_ref().is_some_and(|edit| edit.tab == index) { return None; }
+        let right = if slot.close.w > 0.0 { slot.close.x - 4.0 * s } else { slot.rect.right() - 10.0 * s };
+        let (w, h) = ((28.0 * s).round(), (18.0 * s).round());
+        Some((hidden, Rect::new((right - w).round(), slot.rect.y + ((slot.rect.h - h) / 2.0).round(), w, h)))
+    }
+
     pub(crate) fn tab_insert_index(&self, pinned: bool) -> usize {
         let boundary = self.tabs.partition_point(|tab| tab.pinned);
         if pinned { boundary } else { (self.active + 1).min(self.tabs.len()).max(boundary) }

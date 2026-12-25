@@ -897,3 +897,18 @@ fn hidden_tabs_are_counted_by_a_button_that_opens_the_tab_list() {
         a.close_overlay();
     }
 }
+
+#[test]
+fn a_maximized_pane_counts_the_hidden_ones_in_its_tab_and_a_click_brings_them_back() {
+    let mut a = crate::support::with_tabs(crate::profile::Profile::new("local:a", "A", "a.exe", &[]), 1);
+    a.chrome = a.tab_chrome();
+    for _ in 0..2 { a.split_with(Side::Right, a.default_profile().unwrap()); }
+    assert_eq!(a.hidden_panes(0), None);
+    a.run(Action::PaneMaximize);
+    let (count, area) = a.hidden_panes(0).unwrap();
+    let slot = a.chrome.tabs[0].clone();
+    assert_eq!(count, 2);
+    assert!(area.x > slot.rect.x && area.right() <= slot.close.x && area.y >= slot.rect.y && area.bottom() <= slot.rect.bottom());
+    a.on_event(crate::input::Event::MouseDown { x: area.x + 2.0, y: area.y + 2.0, button: crate::input::MouseButton::Left, clicks: 1 });
+    assert!(a.tabs[0].zoomed.is_none() && a.hidden_panes(0).is_none());
+}
