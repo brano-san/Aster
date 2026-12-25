@@ -232,3 +232,9 @@ fn the_palette_does_not_offer_to_open_itself() {
     assert_ne!(selected, Action::CommandSelector.id());
     assert!(a.command_picks().iter().all(|p| p.value != Action::CommandSelector.id()));
 }
+
+#[test]
+fn the_applications_menu_is_offered_only_where_it_exists() {
+    let picks = app().command_picks();
+    assert_eq!(picks.iter().any(|pick| pick.value.ends_with("applications-menu")), cfg!(target_os = "linux"));
+}

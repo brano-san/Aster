@@ -476,7 +476,7 @@ impl Action {
     }
 
     pub fn all() -> impl Iterator<Item = Action> {
-        NAMED.iter().map(|(a, _, _)| a).filter(|a| a.available()).cloned().chain((1..=20).map(Action::Tab)).chain((1..=9).map(Action::PaneNav)).chain((0..crate::settings::PAGES.len()).map(Action::SettingsTab))
+        NAMED.iter().map(|(a, _, _)| a).filter(|a| a.available() && (cfg!(target_os = "linux") || !matches!(a, Self::ApplicationsMenu(_)))).cloned().chain((1..=20).map(Action::Tab)).chain((1..=9).map(Action::PaneNav)).chain((0..crate::settings::PAGES.len()).map(Action::SettingsTab))
     }
 
     fn available(&self) -> bool {

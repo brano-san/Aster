@@ -804,6 +804,7 @@ fn settings_live_in_their_own_tab_and_come_back_where_they_were() {
 fn hidden_profile_opens_by_cli_name_and_id() {
     let mut a = app(0);
     a.config.builtin_profiles.show = false;
+    assert!(!a.open_named_profile("Gone") && a.tab_toast.take().is_some_and(|toast| toast.text.contains("Gone")));
     assert!(a.open_named_profile(" sHeLl "));
     a.open_profile_by_id("local:a");
     assert_eq!(a.tab_count(), 2);

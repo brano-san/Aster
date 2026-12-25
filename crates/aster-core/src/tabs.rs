@@ -465,7 +465,10 @@ impl App {
     }
 
     pub fn open_named_profile(&mut self, name: &str) -> bool {
-        let Some(profile) = self.find_profile(name) else { return false };
+        let Some(profile) = self.find_profile(name) else {
+            self.toast(crate::i18n::tf("No profile named {name}", &[("name", name)]), crate::app::TOAST);
+            return false;
+        };
         self.note_recent(&profile.id);
         self.open_tab(profile);
         true

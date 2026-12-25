@@ -449,9 +449,7 @@ fn serve_request(app: &mut App, request: crate::cli::Request) -> bool {
         Command::Run { command, dir, pause } => app.run_task(&command, dir.or(request.cwd), pause),
         Command::DelegatedConsole { token } => app.open_delegated_console(token),
         Command::Profile { name } => {
-            if !app.open_named_profile(&name) {
-                tracing::warn!("no profile named {name}");
-            }
+            app.open_named_profile(&name);
         }
         Command::RecentProfile { number } => { app.open_recent_profile(number); }
         Command::QuickConnect { provider, query } => { app.cli_quick_connect(provider, &query); }
