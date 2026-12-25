@@ -921,3 +921,10 @@ fn git_sync_lock_owner() {
     println!("locked");
     io::stdin().read_line(&mut String::new()).unwrap();
 }
+
+#[test]
+fn saved_fingerprints_do_not_change_between_builds() {
+    assert_eq!(fingerprint("snapshot"), 0x0d78_12ea_8367_ace7);
+    assert_eq!(fingerprint(String::from("снимок\n")), 0x6b1e_f8bb_692e_6229);
+    assert_eq!(fingerprint(("a", 1_u32, vec!["b"])), 0xf3f6_08be_76e0_f185);
+}
