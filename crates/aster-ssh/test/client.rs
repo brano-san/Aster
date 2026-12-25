@@ -246,6 +246,36 @@ fn a_changed_host_key_offers_the_panel_and_cancel_keeps_the_stored_key() {
 }
 
 #[test]
+fn the_host_key_question_outlives_the_ready_timeout() {
+    let (port, _server_port) = serve();
+    for panel in [true, false] {
+        let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
+        req.interactive_panel = panel;
+        req.profile.ready_timeout_ms = Some(400);
+        let mut pane = Pane { conn: start(req), seen: String::new() };
+        if !panel { pane.wait_for("(yes/no)? "); }
+        std::thread::sleep(Duration::from_millis(900));
+        if panel { pane.answer_host_key(crate::console::HostKeyDecision::Once); } else { pane.send("yes\r"); }
+        pane.wait_for("password: ");
+        assert!(!pane.seen.contains("timed out"));
+    }
+}
+
+#[tokio::test]
+async fn the_handshake_deadline_counts_only_the_time_without_a_question() {
+    let asking = tokio::sync::watch::Sender::new(false);
+    let started = tokio::time::Instant::now();
+    let deadline = tokio::spawn(handshake_deadline(Duration::from_millis(300), asking.subscribe()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    asking.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!deadline.is_finished());
+    asking.send_replace(false);
+    deadline.await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(800), "{:?}", started.elapsed());
+}
+
+#[test]
 fn a_key_of_another_type_for_a_known_host_is_named_in_the_question() {
     let ecdsa = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFXqgAz6EtrTW3O/ArVNpC45Nwe2CJqi8wa4pUj112bJTXsg53Fre5cbbyPKJK2HlljyOyoUWQ1PTeahF3lkwC8=";
     for panel in [true, false] {

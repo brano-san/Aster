@@ -840,6 +840,7 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, factory: O
         let (confirmed, pending) = tokio::sync::oneshot::channel();
         let mut handler = Client::new(&dest, req, console.clone(), pending).await;
         let incoming = handler.incoming.clone();
+        let asking = handler.asking.subscribe();
         let handshake = async {
             let stream: Box<dyn crate::forward::Stream> = if let Some(jump) = &jump {
                 let jump = jump.handle.as_ref().ok_or(russh::Error::Disconnect)?;
@@ -856,8 +857,13 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, factory: O
             };
             connect(config, stream, handler, &dest, diagnostic).await
         };
-        let mut handle = tokio::time::timeout(Duration::from_millis(dest.ready_timeout_ms), handshake).await
-            .map_err(|_| SessionError::Transport(format!("SSH handshake with {}:{} timed out after {} ms", dest.host, dest.port, dest.ready_timeout_ms)))??;
+        let mut handle = tokio::select! {
+            biased;
+            result = handshake => result?,
+            () = handshake_deadline(Duration::from_millis(dest.ready_timeout_ms), asking) => {
+                return Err(SessionError::Transport(format!("SSH handshake with {}:{} timed out after {} ms", dest.host, dest.port, dest.ready_timeout_ms)));
+            }
+        };
         let _ = confirmed.send(());
         let auth = authenticate(&mut handle, &dest, req, console).await;
         console.lock().await.finish_interactive();
@@ -870,6 +876,18 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, factory: O
         tokio::spawn(worker.run(Arc::downgrade(&conn)));
         Ok(conn)
     })
+}
+
+async fn handshake_deadline(mut left: Duration, mut asking: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            () = tokio::time::sleep(left) => return,
+            Ok(_) = asking.wait_for(|asking| *asking) => {}
+        }
+        left = left.saturating_sub(started.elapsed());
+        let _ = asking.wait_for(|asking| !asking).await;
+    }
 }
 
 async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(config: Arc<client::Config>, stream: S, handler: Client, dest: &Destination, diagnostic: fn(&Diagnostic) -> String) -> Result<Handle<Client>, SessionError> {
@@ -954,6 +972,7 @@ fn proxy_stream(command: &str, factory: Option<ProxyFactory>, handler: &mut Clie
 
 pub struct Client {
     incoming: Incoming,
+    asking: tokio::sync::watch::Sender<bool>,
     agent: Option<AgentSource>,
     console: Weak<Mutex<Console>>,
     banner: crate::console::Banners,
@@ -973,7 +992,7 @@ impl Drop for Client {
 impl Client {
     async fn new(dest: &Destination, req: &Request, console: Shared, pending: tokio::sync::oneshot::Receiver<()>) -> Self {
         let banner = crate::console::Banners::new(&console.lock().await.out, dest.skip_banner);
-        Self { banner, incoming: Incoming::default(), agent: forwards_agent(dest, req).then(|| AgentSource::new(dest, req)), console: Arc::downgrade(&console), host: dest.host.clone(), port: dest.port, known_hosts: req.ssh_dir.join("known_hosts"), verify_host_keys: req.verify_host_keys, accepted: None, pending: Some(pending), proxy_process: None }
+        Self { banner, incoming: Incoming::default(), asking: Default::default(), agent: forwards_agent(dest, req).then(|| AgentSource::new(dest, req)), console: Arc::downgrade(&console), host: dest.host.clone(), port: dest.port, known_hosts: req.ssh_dir.join("known_hosts"), verify_host_keys: req.verify_host_keys, accepted: None, pending: Some(pending), proxy_process: None }
     }
 
     fn label(&self) -> String {
@@ -1073,6 +1092,7 @@ impl client::Handler for Client {
             }
         };
         let Some(Ok(mut c)) = console.as_ref().map(|c| c.try_lock()) else { return Ok(false) };
+        self.asking.send_replace(true);
         let decision = if c.has_panel() {
             let prompt = self.host_key_prompt(key, &fingerprint, changed_line, other_key);
             let id = prompt.id;
@@ -1115,6 +1135,7 @@ impl client::Handler for Client {
             }
             self.typed_host_key_answer(&mut c).await?
         };
+        self.asking.send_replace(false);
         if !decision.accepts() {
             return Ok(false);
         }
