@@ -737,7 +737,55 @@ impl russh_sftp::server::Handler for Fs {
     }
 }
 
+pub struct Link {
+    pub rate: Option<usize>,
+    pub delay: Duration,
+    pub stalled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Link {
+    async fn carry(&self, mut from: impl tokio::io::AsyncRead + Unpin, mut to: impl tokio::io::AsyncWrite + Unpin) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (queue, mut travelling) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+        let send = async move {
+            let mut free = tokio::time::Instant::now();
+            let mut chunk = vec![0; if self.rate.is_some() { 4096 } else { 64 * 1024 }];
+            while let Ok(n @ 1..) = from.read(&mut chunk).await {
+                if let Some(rate) = self.rate {
+                    free = free.max(tokio::time::Instant::now() - Duration::from_millis(50)) + Duration::from_secs_f64(n as f64 / rate as f64);
+                    tokio::time::sleep_until(free).await;
+                }
+                if queue.send((tokio::time::Instant::now() + self.delay, chunk[..n].to_vec())).is_err() { return; }
+            }
+        };
+        let receive = async move {
+            while let Some((due, bytes)) = travelling.recv().await {
+                tokio::time::sleep_until(due).await;
+                while self.stalled.load(Ordering::Relaxed) { tokio::time::sleep(Duration::from_millis(10)).await; }
+                if to.write_all(&bytes).await.is_err() { return; }
+            }
+        };
+        tokio::join!(send, receive);
+    }
+
+    pub async fn to(self, port: u16) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let entry = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let ((client_read, client_write), (server_read, server_write)) = (client.into_split(), server.into_split());
+            tokio::join!(self.carry(client_read, server_write), self.carry(server_read, client_write));
+        });
+        entry
+    }
+}
+
 pub async fn sftp_session(port: u16) -> russh_sftp::client::SftpSession {
+    sftp_session_with(port, crate::sftp::protocol()).await
+}
+
+pub async fn sftp_session_with(port: u16, config: russh_sftp::client::Config) -> russh_sftp::client::SftpSession {
     struct Accept;
     impl russh::client::Handler for Accept {
         type Error = russh::Error;
@@ -747,7 +795,7 @@ pub async fn sftp_session(port: u16) -> russh_sftp::client::SftpSession {
     assert!(connection.authenticate_password("ann", "secret").await.unwrap().success());
     let channel = connection.channel_open_session().await.unwrap();
     channel.request_subsystem(true, "sftp").await.unwrap();
-    russh_sftp::client::SftpSession::new(channel.into_stream()).await.unwrap()
+    russh_sftp::client::SftpSession::new_with_config(channel.into_stream(), config).await.unwrap()
 }
 
 #[test]

@@ -427,3 +427,26 @@ async fn remote_tree_pipelines_metadata_requests() {
         let _ = service.await;
     }
 }
+
+#[test]
+fn a_slow_link_neither_fails_downloads_nor_starves_a_listing() {
+    let dir = temp_ssh_dir();
+    const SIZE: usize = 5 * 1024 * 1024;
+    for name in ["one", "two"] { std::fs::write(dir.join(name), vec![7; SIZE]).unwrap(); }
+    let (port, _server_port) = serve_files(Some(dir.clone()));
+    assert!(crate::sftp::protocol().request_timeout_secs >= 120);
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
+        let link = crate::test_server::Link { rate: Some(2 * 1024 * 1024), delay: std::time::Duration::ZERO, stalled: Default::default() };
+        let config = russh_sftp::client::Config { request_timeout_secs: 3, ..crate::sftp::protocol() };
+        let s = crate::test_server::sftp_session_with(link.to(port).await, config).await;
+        let out = dir.join("out");
+        let (mut quiet, mut silent) = (|_, _| {}, |_, _| {});
+        let listing = async {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            s.read_dir("/").await.map(|entries| entries.count()).map_err(|error| error.to_string())
+        };
+        let (one, two, listed) = tokio::join!(download(&s, "/one", &out, &mut quiet), download(&s, "/two", &out, &mut silent), listing);
+        for path in [one, two] { assert_eq!(std::fs::metadata(path.unwrap()).unwrap().len(), SIZE as u64); }
+        assert_eq!(listed, Ok(3));
+    });
+}

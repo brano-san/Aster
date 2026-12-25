@@ -73,6 +73,32 @@ fn answer(pane: &Pane) -> Reply {
 }
 
 #[test]
+fn a_dead_connection_ends_a_download_long_before_the_reply_timeout() {
+    let remote = temp_ssh_dir();
+    std::fs::write(remote.join("big"), vec![7; 8 * 1024 * 1024]).unwrap();
+    let (port, _server_port) = serve_files(Some(remote));
+    let stalled = Arc::<std::sync::atomic::AtomicBool>::default();
+    let links = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let link = crate::test_server::Link { rate: Some(2 * 1024 * 1024), delay: Duration::ZERO, stalled: stalled.clone() };
+    let entry = links.block_on(link.to(port));
+    let mut req = request(format!("ann@127.0.0.1:{entry}"), temp_ssh_dir());
+    req.verify_host_keys = false;
+    req.profile.keepalive_ms = Some(200);
+    req.profile.keepalive_count = Some(3);
+    let mut pane = Pane { conn: crate::client::start(req), seen: String::new() };
+    pane.wait_for("password: ");
+    pane.send("secret\r");
+    pane.wait_for("welcome");
+    ask(&pane, Request::Download { id: 5, remote: "/big".into(), dir: temp_ssh_dir(), choice: Collision::KeepBoth });
+    assert!(matches!(pane.conn.files.recv_timeout(Duration::from_secs(10)).unwrap(), Reply::Progress { id: 5, .. }));
+    let started = std::time::Instant::now();
+    stalled.store(true, std::sync::atomic::Ordering::Relaxed);
+    let reply = answer(&pane);
+    assert!(matches!(reply, Reply::Failed { id: Some(5), .. }), "{reply:?}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
+#[test]
 fn opening_a_link_follows_the_target_type() {
     use russh_sftp::protocol::*;
     struct Links(Fs);

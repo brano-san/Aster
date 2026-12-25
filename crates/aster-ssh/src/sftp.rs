@@ -21,6 +21,13 @@ const EDIT_POLL: Duration = if cfg!(test) { Duration::from_millis(60) } else { D
 pub use aster_proto::remote_file::{sort_by_name as sort, FileEntry as Entry};
 pub use crate::sftp_reads::{ReadClient, ReadLease, ReadReply};
 
+const READS_FILLING_THE_CHANNEL_WINDOW: usize = 8;
+const REPLY_TIMEOUT_SECS: u64 = 120;
+
+pub(crate) fn protocol() -> russh_sftp::client::Config {
+    russh_sftp::client::Config { max_concurrent_reads: READS_FILLING_THE_CHANNEL_WINDOW, request_timeout_secs: REPLY_TIMEOUT_SECS, ..Default::default() }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     List { id: u64, paths: Vec<String> },

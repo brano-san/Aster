@@ -793,7 +793,7 @@ async fn start_files(channel: russh::Channel<client::Msg>, replies: crossbeam_ch
     let open = async {
         channel.request_subsystem(true, "sftp").await.map_err(|e| format!("the server has no SFTP: {e}"))?;
         let (stream, ended) = sftp_channel::Stream::monitor(channel.into_stream());
-        let session = russh_sftp::client::SftpSession::new(stream).await.map_err(|e| format!("SFTP failed to start: {e}"))?;
+        let session = russh_sftp::client::SftpSession::new_with_config(stream, crate::sftp::protocol()).await.map_err(|e| format!("SFTP failed to start: {e}"))?;
         Ok::<_, String>((session, ended))
     };
     let (session, ended) = tokio::time::timeout(conn.timeout, open).await.map_err(|_| "SFTP startup timed out")??;

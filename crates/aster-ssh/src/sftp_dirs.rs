@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+const LISTING_LIMIT: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Clone)]
 pub(super) struct Directories {
     session: Arc<SftpSession>,
@@ -29,7 +31,7 @@ impl Directories {
         let session = self.session.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let result = tokio::time::timeout(Duration::from_secs(60), session.read_dir(path)).await;
+            let result = tokio::time::timeout(LISTING_LIMIT, session.read_dir(path)).await;
             match result {
                 Ok(Ok(entries)) => Ok(entries),
                 Ok(Err(e)) if !crate::sftp_publish::uncertain(&e) => Err(e.to_string()),
