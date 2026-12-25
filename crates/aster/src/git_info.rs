@@ -1,6 +1,6 @@
 use aster_core::git_status::{parse_branch, GitInfo};
 use aster_platform::Platform;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,14 +22,14 @@ fn status_output<P: Platform>(command: Command) -> std::io::Result<std::process:
     crate::command_output::run_with::<P>(command, dirty)
 }
 
-fn query(dir: &str, args: &[&str]) -> Command {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env("GIT_OPTIONAL_LOCKS", "0");
+fn query<P: Platform>(dir: &str, args: &[&str]) -> Command {
+    let mut command = crate::git_command::reading::<P>(dir);
+    command.args(args);
     command
 }
 
 fn git<P: Platform>(dir: &str, args: &[&str]) -> Option<String> {
-    let output = crate::command_output::run::<P>(query(dir, args)).ok()?;
+    let output = crate::command_output::run::<P>(query::<P>(dir, args)).ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -86,8 +86,8 @@ fn create_worktree<P: Platform>(command: Command) -> Result<(), String> {
 pub fn worktree<P: Platform>(folder: &str, branch: &str) -> Result<String, String> {
     let root = root::<P>(folder).ok_or("repository root unavailable")?;
     let (path, args) = aster_core::layout_start::worktree_args(std::path::Path::new(&root), branch).ok_or("invalid worktree path")?;
-    let mut command = Command::new("git");
-    command.current_dir(&root).args(args).stdin(Stdio::null());
+    let mut command = crate::git_command::command::<P>(&root);
+    command.args(args);
     create_worktree::<P>(command)?;
     Ok(path.to_string_lossy().into_owned())
 }
@@ -104,7 +104,7 @@ fn status<P: Platform>(dir: &str) -> Option<GitInfo> {
     let head = git::<P>(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let branch = parse_branch(&head)?;
     let branch = if branch == "HEAD" { git::<P>(dir, &["rev-parse", "--short", "HEAD"]).and_then(|hash| parse_branch(&hash)).unwrap_or(branch) } else { branch };
-    let output = status_output::<P>(query(dir, &["status", "--porcelain", "--untracked-files=no"])).ok()?;
+    let output = status_output::<P>(query::<P>(dir, &["status", "--porcelain", "--untracked-files=no"])).ok()?;
     output.status.success().then_some(GitInfo { branch, dirty: !output.stdout.is_empty() })
 }
 

@@ -83,7 +83,15 @@ pub(crate) struct PaneRules {
     pub(crate) ssh_host: Option<String>,
 }
 
+fn is_other_host(name: &str, local: Option<&str>) -> bool {
+    !name.is_empty() && !name.eq_ignore_ascii_case("localhost") && local.is_none_or(|local| !name.eq_ignore_ascii_case(local))
+}
+
 impl App {
+    pub(crate) fn folder_is_elsewhere(&self, pane: PaneId) -> bool {
+        self.local_hostname.is_some() && self.panes.get(&pane).is_some_and(|pane| is_other_host(pane.terminal.lock().cwd_host(), self.local_hostname.as_deref()))
+    }
+
     pub fn set_local_hostname(&mut self, hostname: Option<String>) {
         self.local_hostname = hostname;
         self.refresh_tab_rules(true);
@@ -102,7 +110,7 @@ impl App {
         let target = pane.profile.ssh.as_deref().and_then(crate::ssh::parse_target);
         let host = pane.tab_rule.ssh_host.as_deref().or_else(|| target.as_ref().map(|t| t.host.as_str())).or_else(|| {
             let name = term.cwd_host();
-            (!name.is_empty() && !name.eq_ignore_ascii_case("localhost") && self.local_hostname.as_deref().is_none_or(|s| !name.eq_ignore_ascii_case(s))).then_some(name)
+            is_other_host(name, self.local_hostname.as_deref()).then_some(name)
         });
         let dir = term.reported_cwd().or(pane.folder.cached()).or(term.cwd()).or(pane.profile.cwd.as_deref());
         let index = self.tab_matchers.iter().find(|r| r.matches(dir, host, term.user_vars())).map(|r| r.index);

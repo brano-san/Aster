@@ -4,7 +4,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::Output;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -285,9 +285,9 @@ where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
     use aster_platform_windows::Windows as Native;
     #[cfg(target_os = "linux")]
     use aster_platform_linux::Linux as Native;
-    let mut command = <Native as aster_platform::Platform>::hidden_command("git");
-    command.current_dir(dir).args(["-c", "protocol.ext.allow=never", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"])
-        .args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+    let mut command = crate::git_command::command::<Native>(dir);
+    command.args(["-c", "protocol.ext.allow=never", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"])
+        .args(args).env("GIT_TERMINAL_PROMPT", "0");
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] { command.env_remove(key); }
     crate::command_output::run::<Native>(command).map_err(|error| if error.kind() == io::ErrorKind::NotFound { Issue::GitMissing } else { Issue::Git(operation) })
 }

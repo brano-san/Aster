@@ -4,7 +4,7 @@ use aster_platform::Platform;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use crate::command_output;
 use std::time::{Duration, Instant};
@@ -40,10 +40,10 @@ fn git_files<P: Platform>(root: &Path, cwd: &Path) -> Result<Vec<String>, DiffEr
     let canonical = fs::canonicalize(root)?;
     let cwd = fs::canonicalize(cwd)?;
     let prefix = cwd.strip_prefix(&canonical).map_err(|_| DiffError::Path)?;
-    let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(["--literal-pathspecs", "ls-files", "-co", "--exclude-standard", "-z", "--"]);
+    let mut command = crate::git_command::reading::<P>(root);
+    command.args(["--literal-pathspecs", "ls-files", "-co", "--exclude-standard", "-z", "--"]);
     if !prefix.as_os_str().is_empty() { command.arg(prefix); }
-    command.env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command.stderr(Stdio::null());
     let prefix = prefix.to_owned();
     let (input, writer) = io::pipe()?;
     let (tx, rx) = std::sync::mpsc::channel();

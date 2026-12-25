@@ -103,11 +103,11 @@ impl App {
     pub(crate) fn poll_new_workspace_folders(&mut self) {
         for pane in std::mem::take(&mut self.workspace_dirs) {
             let Some(p) = self.panes.get(&pane).filter(|p| p.exited.is_none()) else { continue };
-            if p.folder.inherited.is_some() { self.workspace_dirs.insert(pane); continue; }
+            if p.folder.inherited.is_some() || self.folder_is_elsewhere(pane) { self.workspace_dirs.insert(pane); continue; }
             let cwd = p.known_folder().or_else(|| p.profile.cwd.clone());
             if let Some(cwd) = cwd {
                 self.workspace_folder_found(pane, &cwd);
-                self.push(Effect::WorkspaceRoot(pane, cwd));
+                if !crate::git_status::is_network_path(&cwd) { self.push(Effect::WorkspaceRoot(pane, cwd)); }
             } else {
                 self.observe_folder(pane);
                 self.workspace_dirs.insert(pane);

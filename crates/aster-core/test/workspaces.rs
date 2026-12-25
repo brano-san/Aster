@@ -133,6 +133,37 @@ fn first_workspace_folder_uses_the_process_without_an_osc_cwd() {
 }
 
 #[test]
+fn first_workspace_folder_waits_while_another_host_reports_its_own() {
+    let mut a = app();
+    a.set_local_hostname(Some("here".into()));
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    let report = |a: &mut App, text: &str| {
+        a.terminal(pane).unwrap().lock().feed(format!("\x1b]{text}\x07").as_bytes());
+        a.take_effects();
+        a.poll_new_workspace_folders();
+        a.take_effects().into_iter().filter_map(|e| if let Effect::WorkspaceRoot(_, dir) = e { Some(dir) } else { None }).collect::<Vec<_>>()
+    };
+    assert!(report(&mut a, "7;file://server/home/x").is_empty());
+    assert_eq!(a.workspace_info.root, None);
+    assert_eq!(report(&mut a, "7;file://here/work"), ["/work"]);
+    assert_eq!(a.workspace_info.root.as_deref(), Some("/work"));
+}
+
+#[cfg(windows)]
+#[test]
+fn first_workspace_folder_on_a_network_share_is_kept_without_examining_it() {
+    let mut a = app();
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    a.take_effects();
+    a.terminal(pane).unwrap().lock().feed(b"\x1b]9;9;\\\\srv\\share\x07");
+    a.poll_new_workspace_folders();
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::WorkspaceRoot(..))));
+    assert_eq!(a.workspace_info.root.as_deref(), Some(r"\\srv\share"));
+}
+
+#[test]
 fn workspace_offer_records_acceptance_and_expiry_but_survives_other_toasts() {
     let mut a = app();
     a.open_default_tab();

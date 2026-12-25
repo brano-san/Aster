@@ -1,6 +1,6 @@
 use super::*;
 use crate::prerequisite::prerequisite;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub(super) struct TempDir(pub(super) PathBuf);
 
@@ -467,12 +467,12 @@ fn rejected_push_stays_an_error_and_the_commit_is_sent_later() {
     let repository = remote.to_str().unwrap();
     set_identity(&Store::git(&home, repository).unwrap(), "Aster Test");
     let config = automatic_git(&home, repository, 0.5);
-    git_ok(&remote, "config", ["config", "receive.maxInputSize", "1"]).unwrap();
+    git_ok(&remote, "config", ["--git-dir=.", "config", "receive.maxInputSize", "1"]).unwrap();
     for _ in 0..3 {
         assert!(matches!(automatic_pass(&home, &config.sync), Err(Issue::Git("push"))));
         assert!(!home.join("sync-state.json").exists());
     }
-    git_ok(&remote, "config", ["config", "--unset", "receive.maxInputSize"]).unwrap();
+    git_ok(&remote, "config", ["--git-dir=.", "config", "--unset", "receive.maxInputSize"]).unwrap();
     assert!(automatic_pass(&home, &config.sync).unwrap().saved.is_some());
     assert_eq!(opacity(&other_machine(&dir, repository).read("Shared").unwrap().unwrap()), 0.5);
 }
@@ -558,11 +558,11 @@ fn abandoned_git_lock_does_not_disable_sync_or_lose_changes() {
         set_identity(&store, "Aster Test");
         let snapshot = |machine: &str, at| sync::extract_at("", &[], machine, at).unwrap();
         for name in ["Shared", "Gone", "Same", "Lost"] { store.write(name, &snapshot("home", 1), true, "home").unwrap(); }
-        git_ok(&remote, "config", ["config", "receive.maxInputSize", "1"]).unwrap();
+        git_ok(&remote, "config", ["--git-dir=.", "config", "receive.maxInputSize", "1"]).unwrap();
         assert!(matches!(store.write("Unsent", &snapshot("home", 2), true, "home"), Err(Issue::Git("push"))));
         assert!(matches!(store.write("Vanished", &snapshot("home", 2), true, "home"), Err(Issue::Git("push"))));
         assert!(matches!(store.delete("Gone", "home"), Err(Issue::Git("push"))));
-        git_ok(&remote, "config", ["config", "--unset", "receive.maxInputSize"]).unwrap();
+        git_ok(&remote, "config", ["--git-dir=.", "config", "--unset", "receive.maxInputSize"]).unwrap();
         fs::write(store.root.join("Shared.toml"), snapshot("home", 3)).unwrap();
         fs::write(store.root.join("Broken.toml"), "partial [").unwrap();
         for name in ["Lost", "Vanished"] { fs::remove_file(store.root.join(format!("{name}.toml"))).unwrap(); }
@@ -606,7 +606,7 @@ fn recent_git_lock_is_left_to_its_owner() {
 }
 
 fn reject_pushes(remote: &Path, reject: bool) {
-    let args: &[&str] = if reject { &["config", "receive.maxInputSize", "1"] } else { &["config", "--unset", "receive.maxInputSize"] };
+    let args: &[&str] = if reject { &["--git-dir=.", "config", "receive.maxInputSize", "1"] } else { &["--git-dir=.", "config", "--unset", "receive.maxInputSize"] };
     git_ok(remote, "config", args).unwrap();
 }
 

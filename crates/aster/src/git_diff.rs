@@ -2,7 +2,6 @@ use aster_core::git_diff::{Change, DiffError, Job, ResultData, Target};
 use aster_platform::Platform;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 
 #[derive(Default)]
 pub struct Views(std::collections::HashMap<u64, std::sync::Arc<()>>);
@@ -23,9 +22,8 @@ impl Views {
 }
 
 fn git<P: Platform>(cwd: &Path, args: &[&str], paths: &[&Path], diff_exit: bool) -> Result<Vec<u8>, DiffError> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(cwd).args(["--literal-pathspecs", "--no-pager"]).args(args).args(paths)
-        .env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null());
+    let mut cmd = crate::git_command::reading::<P>(cwd);
+    cmd.args(["--literal-pathspecs", "--no-pager"]).args(args).args(paths);
     let output = crate::command_output::run::<P>(cmd).map_err(|error| {
         if error.kind() == io::ErrorKind::FileTooLarge { DiffError::Limit } else { error.into() }
     })?;

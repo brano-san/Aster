@@ -1,6 +1,7 @@
 use super::*;
 use crate::prerequisite::prerequisite;
 use std::cell::Cell;
+use std::process::Command;
 
 struct Repository(PathBuf);
 

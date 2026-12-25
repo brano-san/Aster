@@ -1,4 +1,5 @@
 use super::*;
+use std::process::Stdio;
 
 #[test]
 fn status_output_fixture() {

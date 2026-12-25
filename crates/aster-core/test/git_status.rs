@@ -69,3 +69,32 @@ fn older_status_cannot_overwrite_a_newer_result_in_the_same_directory() {
     a.set_git_status(pane, first[0].1, None);
     assert_eq!(a.pane_git(pane).map(|info| info.branch.as_str()), Some("new"));
 }
+
+#[test]
+fn a_folder_reported_by_another_host_is_not_examined() {
+    let (mut a, pane) = app(true);
+    a.set_local_hostname(Some("here".into()));
+    let report = |a: &mut App, host: &str, path: &str| {
+        a.terminal(pane).unwrap().lock().feed(format!("\x1b]7;file://{host}{path}\x07").as_bytes());
+        a.woken();
+        requests(a).into_iter().map(|request| request.0).collect::<Vec<_>>()
+    };
+    assert_eq!(report(&mut a, "HERE", "/work/repo"), ["/work/repo"]);
+    let request = a.git_status[&pane].request;
+    a.set_git_status(pane, request, Some(GitInfo { branch: "main".into(), dirty: false }));
+    assert!(report(&mut a, "server", "/home/x").is_empty());
+    assert!(a.pane_git(pane).is_none());
+    assert!(report(&mut a, "server", "/work/repo").is_empty());
+    assert_eq!(report(&mut a, "localhost", "/work/repo"), ["/work/repo"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_reported_network_or_device_path_is_not_examined() {
+    let (mut a, pane) = app(true);
+    for report in [r"7;file:////srv/share", r"9;9;\\srv\share", r"9;9;\\?\UNC\srv\share", r"9;9;\/srv/share"] {
+        a.terminal(pane).unwrap().lock().feed(format!("\x1b]{report}\x07").as_bytes());
+        a.woken();
+        assert!(requests(&mut a).is_empty(), "{report}");
+    }
+}

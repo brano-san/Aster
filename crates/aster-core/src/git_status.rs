@@ -27,6 +27,10 @@ pub fn parse_branch(head: &str) -> Option<String> {
     (!head.is_empty() && !head.contains(char::is_whitespace)).then(|| head.to_owned())
 }
 
+pub(crate) fn is_network_path(path: &str) -> bool {
+    cfg!(windows) && path.bytes().take_while(|b| matches!(b, b'/' | b'\\')).count() >= 2
+}
+
 impl App {
     pub(crate) fn wants_git(&self, pane: PaneId) -> bool {
         self.panes.get(&pane).is_some_and(|p| {
@@ -39,12 +43,16 @@ impl App {
         if self.git_status.is_empty() && !self.panes.keys().any(|&pane| self.wants_git(pane)) { return; }
         let panes: Vec<PaneId> = self.panes.keys().copied().collect();
         for pane in panes {
-            if !self.wants_git(pane) {
+            if !self.wants_git(pane) || self.folder_is_elsewhere(pane) {
                 self.git_status.remove(&pane);
                 continue;
             }
             self.observe_folder(pane);
             let Some(dir) = self.pane_cwd(pane).filter(|dir| !dir.is_empty()) else { continue };
+            if is_network_path(&dir) {
+                self.git_status.remove(&pane);
+                continue;
+            }
             let seq = self.panes.get(&pane).map_or(0, |p| p.command_seq);
             let entry = self.git_status.entry(pane).or_default();
             if entry.dir != dir || entry.seq != seq {

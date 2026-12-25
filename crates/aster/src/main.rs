@@ -24,6 +24,7 @@ mod extension_output;
 mod diagnostics;
 mod doctor;
 mod foreground_probe;
+mod git_command;
 mod git_info;
 mod latest;
 mod executable_names;
