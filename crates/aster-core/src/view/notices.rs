@@ -320,6 +320,48 @@ impl App {
         }
         self.layers.pop(&mut g.dl, layer, from, geo.frame, 0, TOAST_IN);
     }
+
+    pub(super) fn draw_config_notice<B: TextBackend>(&mut self, g: &mut Gfx<B>) {
+        self.acknowledge_config_notice();
+        let layer = Layer::ConfigNotice;
+        let from = self.layers.start(&mut g.dl, layer, self.shown_config_notice().map(|notice| notice.opened_at), TOAST_OUT);
+        let s = self.ui();
+        let title = FontStyle::new(FontFamily::Ui, (14.0 * s).round(), true);
+        let ui = FontStyle::new(FontFamily::Ui, (12.5 * s).round(), false);
+        let width = crate::config_notice::notice_width(self.chrome.content, s) - 2.0 * (14.0 * s).round();
+        let Some(text) = self.shown_config_notice().map(crate::config_notice::Notice::text) else { return };
+        let lines = wrapped_info(g, &text, ui, width.max(1.0));
+        let widths = crate::config_notice::BUTTONS.map(|button| (g.measure(button.label(), ui) + 28.0 * s).ceil().max((72.0 * s).round()));
+        if let Some(notice) = self.config_notice.as_mut() { (notice.lines, notice.widths) = (lines, widths); }
+        let (Some(geo), Some(notice)) = (self.config_notice_geometry(), self.shown_config_notice()) else { return };
+        let theme = self.theme;
+        let radius = (8.0 * s).round();
+        let line = (1.0 * s).round().max(1.0);
+        let ink = theme.error;
+        g.dl.shadow(Rect::new(geo.frame.x, geo.frame.y + 4.0 * s, geo.frame.w, geo.frame.h), theme.shadow, radius, (16.0 * s).round());
+        g.dl.round_rect(geo.frame, theme.overlay, radius);
+        g.dl.outline(geo.frame, theme.overlay_border, radius, line);
+        g.dl.round_rect(Rect::new(geo.frame.x, geo.frame.y + radius, (3.0 * s).round(), (geo.frame.h - 2.0 * radius).max(line)), ink, (1.5 * s).round());
+        let y = baseline(g, geo.title, title);
+        g.text(geo.title.x, y, notice.title(), title, theme.text, geo.title.w);
+        for (k, text) in notice.lines.iter().take(crate::config_notice::LINES).enumerate() {
+            let r = Rect::new(geo.text.x, geo.text.y + k as f32 * geo.line_h, geo.text.w, geo.line_h);
+            let y = baseline(g, r, ui);
+            g.text(r.x, y, text, ui, theme.text_dim, r.w);
+        }
+        let (mx, my) = self.layer_mouse(Owner::Base);
+        for (i, (button, r)) in crate::config_notice::BUTTONS.into_iter().zip(geo.buttons).enumerate() {
+            let radius = (5.0 * s).round();
+            if i == 0 {
+                g.dl.round_rect(r, theme.accent, radius);
+            } else {
+                g.dl.round_rect(r, if r.contains(mx, my) { theme.button_hover } else { theme.tab_active }, radius);
+                g.dl.outline(r, theme.overlay_border, radius, line);
+            }
+            centered(g, r, button.label(), ui, if i == 0 { theme.on_accent } else { theme.text });
+        }
+        self.layers.pop(&mut g.dl, layer, from, geo.frame, 0, TOAST_IN);
+    }
 }
 
 pub fn hint_height(scale: f32) -> f32 {

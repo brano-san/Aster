@@ -669,7 +669,7 @@ fn the_config_page_wraps_full_paths_and_errors_in_a_narrow_window() {
     let path = format!("data/{}/config.toml", "файлы/".repeat(16));
     let error = format!("Line 3, column 9: {}", "unexpected key ".repeat(7));
     a.set_config_path(Some(path.clone()));
-    a.set_config_status(Some(error.clone()));
+    a.set_config_status(crate::config_notice::ConfigStatus::Unreadable(error.clone()));
     a.run(Action::Settings);
     a.on_event(Event::Key { key: Key::PageUp, mods: Mods { ctrl: true, ..Mods::NONE }, pressed: true });
     a.frame(&mut gfx, false);

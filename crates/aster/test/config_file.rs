@@ -355,7 +355,7 @@ fn concurrent_setting_edit_reports_conflict() {
 fn failed_save_survives_successful_reload() {
     let mut writes = SettingsWrites::default();
     assert!(writes.commit(0, Some("failed".into())));
-    assert_eq!(writes.status(None).as_deref(), Some("failed"));
+    assert_eq!(writes.status(), ConfigStatus::Unsaved("failed".into()));
 }
 
 #[test]
@@ -364,10 +364,10 @@ fn later_commit_clears_only_its_save_error() {
     writes.commit(0, Some("failed".into()));
     writes.revision += 1;
     assert!(!writes.commit(0, None));
-    assert_eq!(writes.status(None).as_deref(), Some("failed"));
+    assert_eq!(writes.status(), ConfigStatus::Unsaved("failed".into()));
     assert!(writes.commit(1, None));
     assert!(!writes.commit(0, Some("stale".into())));
-    assert_eq!(writes.status(None), None);
+    assert_eq!(writes.status(), ConfigStatus::Unchecked);
 }
 
 #[test]
@@ -456,12 +456,12 @@ fn raw_conflict_after_settings_ack_allows_reload() {
         assert!(writes.commit(form, failed.then(|| "failed".into())));
         writes.finish_raw(false);
         assert_eq!(writes.pending(), failed);
-        assert_eq!(writes.status(None).as_deref(), failed.then_some("failed"));
+        assert_eq!(writes.status(), if failed { ConfigStatus::Unsaved("failed".into()) } else { ConfigStatus::Unchecked });
         writes.begin_raw();
         writes.finish_raw(true);
         assert!(!writes.pending());
         assert!(!writes.commit(form, Some("stale".into())));
-        assert_eq!(writes.status(None), None);
+        assert_eq!(writes.status(), ConfigStatus::Valid);
     }
 }
 
@@ -521,4 +521,37 @@ fn staged_replace_rechecks_original_on_transient_mount_failure() {
 #[test]
 fn encryption_error_is_a_save_failure() {
     assert_eq!(save_error(()).to_string(), VaultIssue::SaveFailed.message());
+}
+
+#[test]
+fn a_change_made_over_a_broken_file_is_kept_until_the_file_is_repaired() {
+    let dir = ConfigDir::new("config-repair");
+    let path = dir.join("config.toml");
+    let broken = "version = 2\n[terminal]\nfont-size = \n";
+    fs::write(&path, broken).unwrap();
+    let access = std::sync::Mutex::new(ConfigAccess::default());
+    let mut writes = SettingsWrites::default();
+    let base = Config::default();
+    let mut edited = base.clone();
+    edited.terminal.font_size = 20.0;
+    let error = access.lock().unwrap().load_document(&path).unwrap().1.unwrap_err();
+    assert!(!writes.read(Some(error.clone())));
+    assert_eq!(writes.status(), ConfigStatus::Unreadable(error.clone()));
+
+    let batch = writes.begin();
+    let failure = batch.save(&access, &path, &mut edited.clone(), "", base.clone()).unwrap_err();
+    assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+    writes.commit(writes.revision, Some(failure.to_string()));
+    assert!(!writes.read(Some(error)));
+    assert!(matches!(writes.status(), ConfigStatus::Unsaved(_)));
+
+    fs::write(&path, "version = 2\n[terminal]\nscrollback-lines = 1234\n").unwrap();
+    assert!(writes.read(None), "the failed change has to be saved again");
+    assert!(!writes.read(None), "only the repair itself retries");
+    let batch = writes.begin();
+    batch.save(&access, &path, &mut edited.clone(), "", base).unwrap();
+    writes.commit(writes.revision, None);
+    assert_eq!(writes.status(), ConfigStatus::Valid);
+    let saved = access.lock().unwrap().load(&path).unwrap();
+    assert_eq!((saved.terminal.font_size, saved.terminal.scrollback_lines), (20.0, 1234));
 }

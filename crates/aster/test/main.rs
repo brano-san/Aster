@@ -235,3 +235,17 @@ fn waiting_for_the_endpoint_is_bounded_and_only_follows_a_closing_reply() {
         if asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 { closing_reply() } else { Err(std::io::ErrorKind::TimedOut.into()) }
     }, say, pause).is_err());
 }
+
+#[test]
+fn a_config_that_cannot_be_parsed_at_startup_keeps_its_error_and_its_file() {
+    let dir = crate::test_dir::TestDir::new("startup-config");
+    let path = dir.join("config.toml");
+    let created = load_config(&path);
+    assert!(created.created && created.error.is_none());
+    let broken = "version = 2\n[terminal]\nfont-size = \n";
+    std::fs::write(&path, broken).unwrap();
+    let loaded = load_config(&path);
+    assert!(loaded.error.is_some_and(|error| error.contains("Line 3")));
+    assert!(!loaded.created && !loaded.encrypted);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+}

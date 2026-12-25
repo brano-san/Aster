@@ -423,9 +423,9 @@ fn config_page_reports_disk_status_and_runs_file_actions() {
     assert_eq!(a.setting_text(rows[0]), "data/config.toml");
     key(&mut a, Key::Enter);
     assert!(!a.settings.as_ref().unwrap().editing());
-    a.set_config_status(None);
+    a.set_config_status(ConfigStatus::Valid);
     assert_eq!(a.setting_text(rows[3]), t("The config file is valid"));
-    a.set_config_status(Some("line 3, column 9: invalid key".into()));
+    a.set_config_status(ConfigStatus::Unreadable("line 3, column 9: invalid key".into()));
     assert_eq!(a.setting_text(rows[3]), "line 3, column 9: invalid key");
     for (at, expected) in [(1, Action::OpenConfigFile), (2, Action::OpenConfigFolder), (4, Action::ShowDefaultConfig)] {
         assert!(matches!(rows[at].control, Control::Run { action, .. } if action == &expected));

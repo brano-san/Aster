@@ -7,6 +7,7 @@ use crate::secrets::{Secrets, Reply, SecretUse, System, VaultCommand, VaultUpdat
 use aster_core::app::{App, Effect};
 use aster_core::config::Config;
 use aster_core::config::StartState;
+use aster_core::config_notice::ConfigStatus;
 use aster_core::input::{Event, HitArea, PasteTarget};
 use aster_core::panes::PaneId;
 use aster_core::profile::{Profile, ProfileKind};
@@ -852,7 +853,7 @@ impl<P: Platform> Handler<P> {
     fn save_config(&mut self, text: String, scheme: Option<(&str, Option<&str>)>) {
         if self.raw_save_pending {
             self.apply_config(self.config.clone());
-            self.show_config_status(Some(aster_core::i18n::t("Saving configuration…").into()));
+            self.show_config_status(ConfigStatus::Saving);
             return;
         }
         let Ok(mut config) = Config::parse_with(&text, self.config.included.clone()) else { return };
@@ -890,7 +891,7 @@ impl<P: Platform> Handler<P> {
             Some((sealed.to_owned(), config.vault.remember_minutes))
         }) {
             self.writes.commit(revision, Some(aster_core::i18n::t("The config file could not be read").into()));
-            self.show_config_status(self.writes.status(None));
+            self.show_config_status(self.writes.status());
         }
     }
 
@@ -1052,9 +1053,11 @@ impl<P: Platform> Handler<P> {
         }
     }
 
-    fn show_config_status(&mut self, error: Option<String>) {
+    pub fn report_config_error(&mut self, error: String) { self.writes.read(Some(error)); }
+
+    fn show_config_status(&mut self, status: ConfigStatus) {
         for state in self.windows.values_mut() {
-            state.app.set_config_status(error.clone());
+            state.app.set_config_status(status.clone());
         }
     }
 
@@ -1238,7 +1241,8 @@ impl<P: Platform> Handler<P> {
                 }
             }
         }), move || retry.post(StoreEvent::ConfigChanged)) {
-            self.show_config_status(Some(aster_core::i18n::t("The config file could not be read").into()));
+            self.writes.read(Some(aster_core::i18n::t("The config file could not be read").into()));
+            self.show_config_status(self.writes.status());
         }
     }
 
@@ -2770,7 +2774,8 @@ impl<P: Platform> Handler<P> {
                 StoreEvent::Config(revision, stamp, source, config) => {
                     if self.writes.read_revision == revision && !self.raw_save_pending {
                         self.config_stamp = stamp;
-                        self.show_config_status(self.writes.status(config.as_ref().err().cloned()));
+                        let repaired = self.writes.read(config.as_ref().err().cloned());
+                        self.show_config_status(self.writes.status());
                         if let Ok(config) = config {
                             if !self.writes.pending() && *config != self.config {
                                 self.apply_config(*config);
@@ -2779,6 +2784,7 @@ impl<P: Platform> Handler<P> {
                         for state in self.windows.values_mut() {
                             state.app.set_config_editor_source(source.clone());
                         }
+                        if repaired { self.save_config(self.config.to_text(), None); }
                     }
                 }
                 StoreEvent::StartMenuShortcut(window, result) => match result {
@@ -2844,7 +2850,7 @@ impl<P: Platform> Handler<P> {
                 StoreEvent::ConfigStatus(revision, error) => {
                     if self.writes.commit(revision, error) {
                         if !self.raw_save_pending { self.reload_config(true); }
-                        self.show_config_status(self.writes.status(None));
+                        self.show_config_status(self.writes.status());
                     }
                 }
                 StoreEvent::RawConfigSaved(id, result) => {
@@ -2854,7 +2860,7 @@ impl<P: Platform> Handler<P> {
                         Ok((text, config)) => {
                             self.config_stamp = None;
                             self.apply_config(*config);
-                            self.show_config_status(None);
+                            self.show_config_status(self.writes.status());
                             for (&window, state) in &mut self.windows {
                                 if id == window {
                                     state.app.config_editor_saved(text.clone());
@@ -3324,6 +3330,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         app.set_default_terminal_state(self.default_terminal);
         app.set_system_language(&P::ui_language());
         app.warn_read_only_config();
+        app.set_config_status(self.writes.status());
         app.vault_state(self.vault_view.clone());
         app.set_sync_view(self.sync_view.clone());
         app.set_config_encrypted(self.config.vault.encrypt_config || self.config_startup != ConfigStartup::Ready);

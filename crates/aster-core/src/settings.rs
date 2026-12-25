@@ -6,6 +6,7 @@ use crate::keymap::{format_binding, Action};
 use crate::profiles_page::{self, GroupEditor, Header, TreeKind, TreeRow};
 use crate::profiles_page::editor::ProfileEditor;
 use crate::settings_colors::SchemeTab;
+use crate::config_notice::ConfigStatus;
 use crate::settings_search::{fold_query, found, item_matches, match_rank, shortcut_rank};
 use std::collections::BTreeSet;
 use crate::shortcut_capture::Capture;
@@ -845,11 +846,6 @@ impl App {
         self.dirty = true;
     }
 
-    pub fn set_config_status(&mut self, error: Option<String>) {
-        self.config_status = Some(error.map_or(Ok(()), Err));
-        self.dirty = true;
-    }
-
     pub fn set_tray_supported(&mut self, supported: bool) {
         self.tray_supported = supported;
         for page in self.settings.iter_mut().chain(self.settings_stash.iter_mut()) {
@@ -1023,12 +1019,13 @@ impl App {
             Control::ReadOnly(Info::ConfigPath) => return self.config_path.as_deref().unwrap_or_else(|| t("Config folder unavailable")).to_owned(),
             Control::ReadOnly(Info::ConfigStatus) if self.config_encrypted => return t("Encrypted").to_owned(),
             Control::ReadOnly(Info::ConfigStatus) => return match &self.config_status {
-                Some(Err(error)) => error,
+                ConfigStatus::Unreadable(error) | ConfigStatus::Unsaved(error) => error,
+                ConfigStatus::Saving => t("Saving configuration…"),
                 _ if self.invalid_quick_pattern.is_some() => return tf("Invalid quick select pattern: {pattern}", &[("pattern", self.invalid_quick_pattern.as_deref().unwrap_or_default())]),
                 _ if !self.config.hotkeys.misplaced_is_empty() => return self.config.hotkeys.reporting_warnings().collect::<Vec<_>>().join("\n"),
-                Some(Ok(())) => t("The config file is valid"),
-                None if self.config_path.is_none() => t("Config folder unavailable"),
-                None => t("Checking the config file…"),
+                ConfigStatus::Valid => t("The config file is valid"),
+                ConfigStatus::Unchecked if self.config_path.is_none() => t("Config folder unavailable"),
+                ConfigStatus::Unchecked => t("Checking the config file…"),
             }.to_owned(),
             Control::ReadOnly(Info::SshProfiles) => return t("Configure individual connections in Profiles and connections.").into(),
             Control::ReadOnly(Info::SyncStatus) => return self.sync_status_text(),

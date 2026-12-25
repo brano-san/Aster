@@ -442,6 +442,7 @@ impl App {
             self.layers.pop(&mut g.dl, layer, from, frame, 1, POP);
         }
         self.draw_update_notice(g);
+        self.draw_config_notice(g);
         g.dl.confine(overlays, content);
         self.draw_pane_overview(g, m);
         let dialogs = g.dl.instances.len();

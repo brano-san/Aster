@@ -148,7 +148,7 @@ impl App {
         self.dirty |= self.search_fault_at(previous.0, previous.1) != self.search_fault_at(x, y);
         self.dirty |= self.overlay.is_some() && previous != self.mouse;
         if self.config_editor_mouse_move(x, y) { return; }
-        if self.drag == Drag::None && self.update_hovered(x, y) {
+        if self.drag == Drag::None && (self.update_hovered(x, y) || self.config_notice_geometry().is_some_and(|geo| geo.frame.contains(x, y))) {
             self.hover = HitArea::Client;
             self.hover_link = None;
             self.set_cursor(CursorIcon::Default);
@@ -364,7 +364,7 @@ impl App {
             return;
         }
         if let Some(notice) = self.update_notice.as_mut() { notice.focus = None; }
-        if self.update_click(x, y) {
+        if self.config_notice_click(x, y) || self.update_click(x, y) {
             return;
         }
         if let Some(r) = self.rename.as_ref() {

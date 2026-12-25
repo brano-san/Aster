@@ -12,6 +12,7 @@ pub(crate) enum Layer {
     ChordHint,
     RestartNotice,
     UpdateNotice,
+    ConfigNotice,
     Close,
     Paste,
     Vault,

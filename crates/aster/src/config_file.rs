@@ -1,4 +1,5 @@
 use aster_core::config::Config;
+use aster_core::config_notice::ConfigStatus;
 use aster_core::settings::VaultIssue;
 use aster_vault::config::{is_encrypted, ConfigCipher};
 use aster_vault::{Vault, VaultError};
@@ -16,6 +17,7 @@ pub struct ConfigAccess {
 pub struct SettingsWrites {
     pub revision: u64,
     pub read_revision: u64,
+    read: ConfigStatus,
     error: Option<String>,
     batch: Option<SettingsBatch>,
     pub unsent: Option<Box<Config>>,
@@ -50,6 +52,7 @@ impl SettingsWrites {
             self.batch = None;
             self.unsent = None;
             self.error = None;
+            self.read = ConfigStatus::Valid;
         }
     }
 
@@ -62,8 +65,14 @@ impl SettingsWrites {
         true
     }
 
-    pub fn status(&self, read_error: Option<String>) -> Option<String> {
-        self.error.clone().or(read_error)
+    pub fn read(&mut self, error: Option<String>) -> bool {
+        let repaired = error.is_none() && self.error.is_some() && matches!(self.read, ConfigStatus::Unreadable(_));
+        self.read = error.map_or(ConfigStatus::Valid, ConfigStatus::Unreadable);
+        repaired
+    }
+
+    pub fn status(&self) -> ConfigStatus {
+        self.error.clone().map_or_else(|| self.read.clone(), ConfigStatus::Unsaved)
     }
 }
 

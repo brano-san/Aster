@@ -108,22 +108,32 @@ pub fn config_path<P: Platform>() -> Option<PathBuf> {
     config_dir::<P>().map(|d| d.join("config.toml"))
 }
 
-fn load_config<P: Platform>() -> (Config, bool, bool) {
-    let Some(path) = config_path::<P>() else { return (Config::default(), false, false) };
-    match config_file::read_initial(&path) {
-        Ok((text, _)) if aster_vault::config::is_encrypted(&text) => (Config::default(), true, false),
-        Ok((text, created)) => (config_file::parse_at(&path, &text).map(|mut config| {
-            config.vault.encrypt_config = false;
-            config
-        }).unwrap_or_else(|e| {
-            tracing::error!("{}: {e}", path.display());
-            Config::default()
-        }), false, created),
-        Err(error) => {
-            tracing::error!("{}: {error}", path.display());
-            (Config::default(), false, false)
+#[derive(Default)]
+struct StartupConfig {
+    config: Config,
+    encrypted: bool,
+    created: bool,
+    error: Option<String>,
+}
+
+fn load_config(path: &Path) -> StartupConfig {
+    let mut loaded = StartupConfig::default();
+    match config_file::read_initial(path) {
+        Ok((text, _)) if aster_vault::config::is_encrypted(&text) => loaded.encrypted = true,
+        Ok((text, created)) => {
+            loaded.created = created;
+            match config_file::parse_at(path, &text) {
+                Ok(config) => {
+                    loaded.config = config;
+                    loaded.config.vault.encrypt_config = false;
+                }
+                Err(error) => loaded.error = Some(error),
+            }
         }
+        Err(error) => loaded.error = Some(error.to_string()),
     }
+    if let Some(error) = &loaded.error { tracing::error!("{}: {error}", path.display()); }
+    loaded
 }
 
 pub fn session_path<P: Platform>() -> Option<PathBuf> {
@@ -272,7 +282,7 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
     let notice = config_dir::<P>().and_then(|dir| crash::begin(dir, P::create_pty_host_token).map_err(|e| tracing::warn!("crash reports: {e}")).ok()).unwrap_or_default();
     let offer_safe_mode = notice.offer_safe_mode && !safe_mode();
     let extension_startup = crash::ExtensionStartup::new(safe_mode(), offer_safe_mode);
-    let (config, encrypted, first_run) = load_config::<P>();
+    let StartupConfig { config, encrypted, created: first_run, error: config_error } = config_path::<P>().map(|path| load_config(&path)).unwrap_or_default();
     aster_core::i18n::set_language(aster_core::i18n::resolve(&config.appearance.language, &system_language));
     let hidden = !offer_safe_mode && !encrypted && starts_hidden(&config, &request.command) && std::env::var_os("ASTER_CAPTURE").is_none() && (cfg!(windows) || requests.is_some());
     if !hidden && request.command == cli::Command::Hidden {
@@ -285,6 +295,7 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
     let (placement, locked) = startup_placement(saved, config.window.remember_geometry, encrypted);
     let (mut handler, (vault_worker, extensions, local_worker, history_worker, publication, paste_shutdown)) = handler::Handler::<P>::new(config, waker, encrypted, first_run, extension_startup)
         .map_err(|e| aster_platform::PlatformError::new(0, format!("vault worker: {e}")))?;
+    if let Some(error) = config_error { handler.report_config_error(error); }
     let pending_placement = handler.pending_placement.clone();
     handler.locked_placement = locked;
     handler.crash = Some(crash::Notice { report: notice.report, offer_safe_mode });
