@@ -1,5 +1,6 @@
 mod algorithms;
 mod file_work;
+pub mod edit_copies;
 pub use algorithms::catalog as algorithm_catalog;
 pub mod client;
 mod client_forwards;

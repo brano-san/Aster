@@ -671,7 +671,8 @@ impl Files {
         let mut revision = self.writing.watch(&destination);
         let claim = self.reads.edits.reserve(id, cancel)?;
         let folder = dir.join(id.to_string());
-        tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
+        let root = dir.to_owned();
+        let _held = crate::file_work::run(move || crate::edit_copies::hold(&root)).await?.map_err(|e| e.to_string())?;
         let created = match tokio::fs::create_dir(&folder).await {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,

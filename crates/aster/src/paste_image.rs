@@ -36,7 +36,7 @@ impl Drop for Prepared {
 }
 
 fn discard(path: PathBuf) {
-    if path.parent().is_some_and(|p| check_directory(p).is_ok()) {
+    if path.parent().is_some_and(|p| aster_ssh::edit_copies::check_private(p).is_ok()) {
         if let Err(error) = fs::remove_file(path) {
             if error.kind() != io::ErrorKind::NotFound { tracing::warn!("failed to remove cancelled paste: {error}"); }
         }
@@ -128,29 +128,8 @@ fn directory() -> PathBuf {
     base.join("aster-paste")
 }
 
-fn check_directory(dir: &Path) -> io::Result<()> {
-    let meta = dir.symlink_metadata()?;
-    if !meta.is_dir() { return Err(io::Error::other("invalid paste directory")); }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o077 != 0 || meta.uid() != fs::metadata("/proc/self")?.uid() { return Err(io::Error::other("paste directory is not private")); }
-    }
-    Ok(())
-}
-
 fn reserve(dir: &Path, time: SystemTime) -> io::Result<(PathBuf, File)> {
-    #[cfg(unix)]
-    let created = {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(dir)
-    };
-    #[cfg(not(unix))]
-    let created = fs::create_dir(dir);
-    if let Err(e) = created {
-        if e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
-    }
-    check_directory(dir)?;
+    aster_ssh::edit_copies::private_directory(dir)?;
     let timestamp = time.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     for serial in 0..1000 {
         let path = dir.join(format!("aster-paste-{}.png", timestamp + serial));
@@ -326,7 +305,7 @@ fn expired(name: &str, modified: SystemTime, now: SystemTime) -> bool {
 
 pub fn cleanup() {
     let dir = directory();
-    if check_directory(&dir).is_err() { return; }
+    if aster_ssh::edit_copies::check_private(&dir).is_err() { return; }
     let now = SystemTime::now();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {

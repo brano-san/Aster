@@ -396,7 +396,7 @@ thread_local! {
 pub fn temp_ssh_dir() -> PathBuf {
     let base = std::env::temp_dir();
     let dir = base.join(format!("ssh-{:016x}", getrandom::u64().unwrap()));
-    std::fs::create_dir(&dir).unwrap();
+    crate::edit_copies::private_directory(&dir).unwrap();
     DIRECTORIES.with(|dirs| dirs.borrow_mut().push(TestDirectory(dir.clone())));
     dir
 }

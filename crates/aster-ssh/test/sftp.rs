@@ -323,6 +323,22 @@ fn a_file_edited_locally_is_uploaded_after_each_save_until_editing_stops() {
     assert_eq!(std::fs::read_to_string(remote.join("conf.ini")).unwrap(), "a=4", "nothing is uploaded after editing stops");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_is_not_copied_for_editing_into_a_directory_open_to_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let remote = temp_ssh_dir();
+    std::fs::write(remote.join("conf.ini"), "secret").unwrap();
+    let (port, _server_port) = serve_files(Some(remote));
+    let pane = logged_in(port);
+    let scratch = temp_ssh_dir();
+    std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ask(&pane, Request::Edit { id: 9, remote: "/conf.ini".into(), dir: scratch.clone() });
+    let reply = answer(&pane);
+    assert!(matches!(reply, Reply::Failed { id: Some(9), .. }), "{reply:?}");
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+}
+
 #[test]
 fn publish_preserves_the_original_on_failed_write_or_install_and_cleans_up() {
     let local = temp_ssh_dir().join("changed");

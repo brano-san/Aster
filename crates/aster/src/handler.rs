@@ -488,7 +488,12 @@ fn populate_window(app: &mut App, saved: Option<WindowState>, first: bool, reque
 
 impl<P: Platform> Handler<P> {
     pub fn new(config: Config, waker: <P::Windows as WindowSystem>::Waker, encrypted: bool, first_run: bool, extension_startup: crate::crash::ExtensionStartup) -> std::io::Result<(Self, Workers)> {
-        let (paste_images, paste_shutdown) = crate::paste_image::Worker::start(crate::paste_image::cleanup)?;
+        let (paste_images, paste_shutdown) = crate::paste_image::Worker::start(|| {
+            crate::paste_image::cleanup();
+            if let Err(error) = aster_ssh::edit_copies::remove_old(&aster_ssh::edit_copies::directory(), std::time::SystemTime::now()) {
+                tracing::warn!("edit copy cleanup: {error}");
+            }
+        })?;
         let mut sources = crate::profile_sources::Sources::new(P::shells(), P::ssh_command());
         if let Some((_, command)) = sources.switch(config.ssh.client) {
             sources.ssh = crate::ssh_profiles::discover::<P>(&command, crate::config_dir::<P>());

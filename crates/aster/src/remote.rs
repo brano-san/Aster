@@ -197,7 +197,7 @@ pub fn file_request(request: FileRequest, downloads: &std::path::Path) -> sftp::
         FileRequest::Mkdir(path) => sftp::Request::Mkdir { path },
         FileRequest::Remove { path, dir } => sftp::Request::Remove { path, dir },
         FileRequest::Rename { from, to } => sftp::Request::Rename { from, to },
-        FileRequest::Edit { id, remote } => sftp::Request::Edit { id, remote, dir: std::env::temp_dir().join("aster-edit") },
+        FileRequest::Edit { id, remote } => sftp::Request::Edit { id, remote, dir: aster_ssh::edit_copies::directory() },
         FileRequest::Chmod { path, mode, recursive } => sftp::Request::Chmod { path, mode, recursive },
         FileRequest::Cancel(id) => sftp::Request::Cancel { id },
     }
