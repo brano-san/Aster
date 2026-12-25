@@ -73,6 +73,7 @@ enum StoreEvent {
     ProfileFiles(Vec<Profile>),
     SshProfiles(u64, Vec<Profile>),
     StreamConnected(WindowId, PaneId),
+    SerialSpeed(WindowId, PaneId, u32),
     SerialPorts(WindowId, PaneId, u64, std::io::Result<Vec<(String, String)>>),
     SessionLog(WindowId, PaneId, u64, bool, Option<String>),
     ProjectCommands(WindowId, u64, Result<Option<aster_core::project_commands::Catalog>, String>),
@@ -138,7 +139,7 @@ impl StoreEvent {
     fn follow_pane(&mut self, owner: impl FnOnce(WindowId, PaneId) -> WindowId) {
         let (window, pane) = match self {
             Self::EnvSet(id, pane, ..) | Self::WorkspaceRoot(id, pane, ..) | Self::Executable(id, pane, ..) | Self::GitStatus(id, pane, ..)
-            | Self::StreamConnected(id, pane) | Self::SessionLog(id, pane, ..) | Self::GitDiff(id, pane, ..) | Self::LocalSessionInfo(id, pane, _)
+            | Self::StreamConnected(id, pane) | Self::SerialSpeed(id, pane, _) | Self::SessionLog(id, pane, ..) | Self::GitDiff(id, pane, ..) | Self::LocalSessionInfo(id, pane, _)
             | Self::TerminalClipboard(id, PasteTarget::ProgramClipboard { pane, .. }, ..)
             | Self::VaultAccess(id, AccessPrompt { session: Some((pane, _)), .. }) => (id, *pane),
             Self::LayoutWorktree(id, work, _) => {
@@ -2276,7 +2277,9 @@ impl<P: Platform> Handler<P> {
         let notice = crate::session::ConnectionNotice::default();
         let pending = notice.clone();
         let connected = move || { connected(); pending.connected(); events.post(StoreEvent::StreamConnected(window, pane)); };
-        let spawned = match serial.connect(connected, move |message| {
+        let events = self.store_events.clone();
+        let confirmed = move |baud| events.post(StoreEvent::SerialSpeed(window, pane, baud));
+        let spawned = match serial.connect(connected, confirmed, move |message| {
             let clean: String = message.chars().filter(|c| !c.is_control()).collect();
             screen.lock().feed(format!("\r\n\x1b[2m[{clean}]\x1b[0m\r\n").as_bytes());
             wake();
@@ -2699,6 +2702,9 @@ impl<P: Platform> Handler<P> {
                             if let Some(state) = self.windows.get_mut(&id) { state.app.group_result(pane, true); }
                         }
                     }
+                }
+                StoreEvent::SerialSpeed(id, pane, baud) => {
+                    if let Some(state) = self.windows.get_mut(&id) { state.app.serial_speed_confirmed(pane, baud); }
                 }
                 StoreEvent::ProfileFiles(rows) => {
                     self.sources.files = rows;

@@ -5192,6 +5192,25 @@ fn a_lost_port_reports_the_end_of_its_session() {
 }
 
 #[test]
+fn every_reconnect_opens_the_port_at_the_confirmed_speed() {
+    let speeds = |a: &mut App| a.take_effects().into_iter().filter_map(|e| if let Effect::Spawn { launch, .. } = e { launch.serial } else { None }).collect::<Vec<_>>();
+    let (mut a, mut gfx) = app();
+    a.open_tab(serial_profile("device:115200,8N1,rtscts"));
+    a.frame(&mut gfx, false);
+    let port = a.focused_pane().unwrap();
+    assert_eq!(speeds(&mut a), ["device:115200,8N1,rtscts"]);
+    a.serial_speed_confirmed(port, 115200);
+    assert_eq!(a.panes[&port].retry_launch.as_ref().unwrap().serial.as_deref(), Some("device:115200,8N1,rtscts"));
+    a.serial_speed_confirmed(port, 9600);
+    a.run(Action::RestartSerial);
+    assert_eq!(speeds(&mut a), ["device:9600,8N1,rtscts"]);
+    a.run(Action::DisconnectTab);
+    a.run(Action::ReconnectTab);
+    assert_eq!(speeds(&mut a), ["device:9600,8N1,rtscts"]);
+    assert_eq!(a.panes[&port].source_profile.serial.as_deref(), Some("device:115200,8N1,rtscts"));
+}
+
+#[test]
 fn a_reconnecting_port_is_live_again() {
     let (mut a, _gfx, shell, port) = waiting_for_port();
     a.serial_reconnecting(port);

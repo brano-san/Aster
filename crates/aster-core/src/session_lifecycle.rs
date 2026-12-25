@@ -60,6 +60,16 @@ impl App {
         if let Some(p) = self.panes.get_mut(&pane) { p.waiting_for_port = false; }
     }
 
+    pub fn serial_speed_confirmed(&mut self, pane: PaneId, baud: u32) {
+        let Some(p) = self.panes.get_mut(&pane) else { return };
+        for launch in p.launches_mut() {
+            let Some(mut settings) = launch.serial.as_deref().and_then(|spec| aster_proto::serial::parse(spec).ok()) else { continue };
+            if settings.baud == baud { continue; }
+            settings.baud = baud;
+            launch.serial = Some(aster_proto::serial::format(&settings));
+        }
+    }
+
     pub(crate) fn restart_session(&mut self, pane: PaneId) {
         self.reset_session(pane, true);
     }

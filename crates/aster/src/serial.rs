@@ -94,7 +94,7 @@ impl Serial {
         Ok(Self { settings, stream, input: None, applied_baud: Arc::default(), can_retry: false, overrun: Arc::default() })
     }
 
-    pub fn connect(&mut self, connected: impl FnOnce() + Send + 'static, report: impl Fn(String) + Send + 'static) -> io::Result<Spawned> {
+    pub fn connect(&mut self, connected: impl FnOnce() + Send + 'static, confirmed: impl Fn(u32) + Send + 'static, report: impl Fn(String) + Send + 'static) -> io::Result<Spawned> {
         #[cfg(windows)]
         use aster_platform_windows::serial::configure;
         #[cfg(target_os = "linux")]
@@ -103,10 +103,10 @@ impl Serial {
             let connection = session::open(settings, configure)?;
             connected();
             Ok(connection)
-        }, report)
+        }, confirmed, report)
     }
 
-    fn connect_with(&mut self, open: impl FnOnce(&Settings) -> Result<session::Connection, String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> io::Result<Spawned> {
+    fn connect_with(&mut self, open: impl FnOnce(&Settings) -> Result<session::Connection, String> + Send + 'static, confirmed: impl Fn(u32) + Send + 'static, report: impl Fn(String) + Send + 'static) -> io::Result<Spawned> {
         let stream = crate::stream::Prepared::new(self.stream.as_ref())?;
         let (input, keys) = unbounded();
         let output = Arc::new(Display::default());
@@ -117,6 +117,10 @@ impl Serial {
         self.input = Some(input.clone());
         self.overrun = Arc::default();
         let overrun = self.overrun.clone();
+        let apply = move |baud| {
+            applied_baud.store(baud, Ordering::Relaxed);
+            confirmed(baud);
+        };
         let cancelled = Arc::<AtomicBool>::default();
         let spawned = Spawned {
             pty: Box::new(Line(input.clone(), cancelled.clone())),
@@ -130,9 +134,9 @@ impl Serial {
                 }
                 let code = match open(&settings) {
                     Ok(connection) => {
-                        applied_baud.store(settings.baud, Ordering::Relaxed);
+                        apply(settings.baud);
                         forward(connection, &keys, &output, |event| match event {
-                            DriverControl::Baud(baud) => applied_baud.store(baud, Ordering::Relaxed),
+                            DriverControl::Baud(baud) => apply(baud),
                             DriverControl::BaudFailed(baud, error) => report(aster_core::i18n::serial_baud_failed(baud, &error)),
                             DriverControl::BreakFailed(error) => report(aster_core::i18n::serial_break_failed(&error)),
                         }, || overrun.store(true, Ordering::Release))

@@ -67,7 +67,7 @@ fn wrapped_serial_replies_share_the_window_and_cancel_independently() {
     let (input, driver) = unbounded();
     let (finished, exit) = bounded(1);
     let (_feedback, control) = unbounded();
-    let spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), |s| panic!("{s}")).unwrap();
+    let spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), |_| {}, |s| panic!("{s}")).unwrap();
     assert!(spawned.pty.key_sender().is_none());
     let terminal = Arc::new(aster_vt::FairMutex::new(aster_vt::Terminal::new(aster_vt::Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
     let (notes, events) = unbounded();
@@ -103,7 +103,7 @@ fn wrapped_serial_replies_share_the_window_and_cancel_independently() {
 
 fn failed_attempt(serial: &mut Serial) -> Option<u32> {
     let (notice, received) = bounded(1);
-    let mut spawned = serial.connect_with(|_| Err("port unavailable".into()), move |s| notice.send(s).unwrap()).unwrap();
+    let mut spawned = serial.connect_with(|_| Err("port unavailable".into()), |_| panic!("confirmed"), move |s| notice.send(s).unwrap()).unwrap();
     let wait = std::thread::spawn(spawned.wait);
     let mut output = String::new();
     spawned.reader.read_to_string(&mut output).unwrap();
@@ -130,10 +130,11 @@ fn unplug_retries_the_same_port_and_settings_until_it_opens_again() {
         let (unplug, exit) = bounded(1);
         let (feedback, control) = unbounded();
         let (notice, received) = unbounded();
+        let (confirm, confirmed) = unbounded();
         let mut spawned = serial.connect_with(move |settings| {
             assert_eq!(settings, &expected);
             Ok(session::Connection { output, input, exit, control })
-        }, move |s| notice.send(s).unwrap()).unwrap();
+        }, move |baud| confirm.send(baud).unwrap(), move |s| notice.send(s).unwrap()).unwrap();
         assert_eq!(serial.keys(b"\x1b"), KeysAction::Write);
         let wait = std::thread::spawn(spawned.wait);
         spawned.writer.write_all(b"hello").unwrap();
@@ -159,6 +160,7 @@ fn unplug_retries_the_same_port_and_settings_until_it_opens_again() {
         spawned.reader.read_to_end(&mut output).unwrap();
         assert_eq!(output, b"final bytes");
         assert!(serial.disconnected(wait.join().unwrap()));
+        assert_eq!(confirmed.try_iter().collect::<Vec<_>>(), [rate, 38400]);
         assert!(received.recv_timeout(WAIT).unwrap().contains("unsupported rate"));
         assert!(received.recv_timeout(WAIT).unwrap().contains("line unavailable"));
         assert_eq!(serial.keys(b"\x1b[A"), KeysAction::Ignore);
@@ -179,7 +181,7 @@ fn line_mode_finishes_cleanly_when_the_user_closes_an_open_port() {
     let (input, from_host) = unbounded();
     let (closed, exit) = bounded(1);
     let (_feedback, control) = unbounded();
-    let mut spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), |s| panic!("{s}")).unwrap();
+    let mut spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), |_| {}, |s| panic!("{s}")).unwrap();
     let wait = std::thread::spawn(spawned.wait);
     spawned.writer.write_all(b"ab").unwrap();
     assert!(from_host.try_recv().is_err());
@@ -240,7 +242,7 @@ fn serial_rollback_never_opens_port() {
             let (_feedback, control) = unbounded();
             opened.send("connected").unwrap();
             Ok(session::Connection { output, input, exit, control })
-        }, |_| {}).unwrap();
+        }, |_| {}, |_| {}).unwrap();
         let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
         let start = Start {
             log: crate::session_log::Log::new(None, Arc::new(|_, _, _| {})), log_job: None,
@@ -275,7 +277,7 @@ fn overrun_survives_the_last_clear_screen_block() {
     device.send(vec![42; crate::session_output::DISPLAY_LIMIT - tail.len()]).unwrap();
     device.send(tail.to_vec()).unwrap();
     device.send(vec![1]).unwrap();
-    let mut spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), move |s| notice.send(s).unwrap()).unwrap();
+    let mut spawned = serial.connect_with(move |_| Ok(session::Connection { output, input, exit, control }), |_| {}, move |s| notice.send(s).unwrap()).unwrap();
     let wait = std::thread::spawn(spawned.wait);
     assert_eq!(commands.recv_timeout(WAIT).unwrap(), Input::Close);
     finished.send(0).unwrap();
