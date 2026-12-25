@@ -206,8 +206,10 @@ enum RestoreMode {
 
 impl Pane {
     pub(crate) fn restore_history(&mut self) {
-        let Some(lines) = self.restore_buffer.take() else { return };
-        self.restore_output(&restore_history_text(&lines));
+        if let Some(lines) = self.restore_buffer.take() { self.restore_output(&restore_history_text(&lines)); }
+        if std::mem::take(&mut self.lost_elevation) {
+            self.restore_output(format!("\x1b[0;2m{}\x1b[0m\r\n", crate::i18n::t("[Restored without administrator rights]")).as_bytes());
+        }
     }
 
     fn restore_output(&mut self, output: &[u8]) {
@@ -315,6 +317,7 @@ impl App {
         let Some(pane) = self.panes.get_mut(&id) else { return };
         if reattached {
             pane.restore_buffer = None;
+            pane.lost_elevation = false;
         } else {
             pane.restore_history();
         }
@@ -429,6 +432,7 @@ impl App {
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.folder.inherited.clone_from(&p.lookup);
                     pane.host_id = p.host_id.filter(|_| matches!(mode, RestoreMode::Startup { hosted: true }) && pane.profile.is_local());
+                    if matches!(mode, RestoreMode::Startup { .. }) { pane.lost_elevation = pane.drop_elevation(); }
                     pane.name = p.name.clone().filter(|name| !name.trim().is_empty());
                     if !p.buffer.is_empty() {
                         pane.restore_buffer = Some(p.buffer.clone().into());

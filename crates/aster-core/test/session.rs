@@ -755,3 +755,68 @@ fn files_written_by_0_20_1_read_back_unchanged() {
     let written: toml::Value = toml::from_str(&Config::parse(text).unwrap().to_text()).unwrap();
     for key in ["profiles", "snapshots"] { assert_eq!(written[key], saved[key], "{key}"); }
 }
+
+#[cfg(windows)]
+#[test]
+fn restored_administrator_panes_start_without_elevation_and_say_so() {
+    let mut own = Profile::new("custom:own", "Own", "own.exe", &[]);
+    own.admin = Some(true);
+    let sources = [("", own), ("[profile-defaults.local]\nadmin = true\n", Profile::new("custom:own", "Own", "own.exe", &[]))];
+    for (defaults, profile) in sources {
+        for hosted in [false, true] {
+            let config = || Config::parse(&format!("{defaults}[terminal]\npersistent-sessions = {hosted}\n")).unwrap();
+            let (mut a, mut gfx) = app();
+            a.set_config(config());
+            a.open_tab(profile.clone());
+            let pane = a.focused_pane().unwrap();
+            if hosted { a.set_pane_host_id(pane, Some(10)); }
+            assert!(a.panes[&pane].pending.as_ref().unwrap().elevated);
+            a.terminal(pane).unwrap().lock().feed(b"saved text");
+            let state = a.snapshot();
+            let (mut b, _) = app();
+            b.set_config(config());
+            assert!(b.restore(&state));
+            b.frame(&mut gfx, false);
+            let pane = b.focused_pane().unwrap();
+            let elevated: Vec<_> = b.take_effects().iter().filter_map(|e| if let Effect::Spawn { launch, .. } = e { Some(launch.elevated) } else { None }).collect();
+            assert_eq!(elevated, [false]);
+            if hosted { b.finish_pane_restore(pane, false); }
+            assert!(!b.panes[&pane].profile.elevated);
+            assert!(!b.title_for_tab(&b.tabs[0]).contains("Administrator"));
+            let shown = b.terminal(pane).unwrap().lock().screen_text();
+            assert_eq!(shown, "[Restored without administrator rights]");
+            assert_eq!(b.panes[&pane].source_profile, profile);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_reattached_shell_shows_no_elevation_notice() {
+    let (mut a, _) = app();
+    a.open_default_tab();
+    a.set_pane_host_id(a.focused_pane().unwrap(), Some(10));
+    let state = a.snapshot();
+    let (mut b, mut gfx) = app();
+    b.set_config(Config::parse("[profile-defaults.local]\nadmin = true\n[terminal]\npersistent-sessions = true\n").unwrap());
+    assert!(b.restore(&state));
+    b.frame(&mut gfx, false);
+    let pane = b.focused_pane().unwrap();
+    assert!(!b.panes[&pane].retry_launch.as_ref().unwrap().elevated);
+    b.finish_pane_restore(pane, true);
+    b.finish_pane_restore(pane, false);
+    assert_eq!(b.terminal(pane).unwrap().lock().screen_text(), "");
+}
+
+#[cfg(windows)]
+#[test]
+fn reopening_a_closed_administrator_tab_keeps_its_rights() {
+    let (mut a, _) = app();
+    let mut profile = Profile::new("custom:own", "Own", "own.exe", &[]);
+    profile.admin = Some(true);
+    a.open_default_tab();
+    a.open_tab(profile);
+    let state = a.snapshot().tabs.remove(1);
+    let root = a.build(&state.root);
+    assert!(a.panes[&root.panes()[0]].pending.as_ref().unwrap().elevated);
+}

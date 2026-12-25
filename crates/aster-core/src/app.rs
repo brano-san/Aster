@@ -253,6 +253,7 @@ pub(crate) struct Pane {
     pub task_paused: bool,
     pub(crate) folder: crate::folders::Folder,
     pub(crate) disconnected: bool,
+    pub(crate) lost_elevation: bool,
     pub ssh_connecting: bool,
     pub(crate) ssh_retry: crate::ssh_status::Retry,
     pub(crate) reconnect_at: Option<Instant>,
@@ -286,6 +287,16 @@ impl Pane {
         let sink = App::terminal_sink(self.route.clone(), pane, self.generation);
         let terminal = self.terminal.lock().next_session(options, sink, cwd);
         self.terminal = Arc::new(FairMutex::new(terminal));
+    }
+
+    pub(crate) fn launches_mut(&mut self) -> impl Iterator<Item = &mut Launch> {
+        self.pending.iter_mut().chain(self.retry_launch.as_deref_mut()).chain(self.task_launch.as_deref_mut())
+    }
+
+    pub(crate) fn drop_elevation(&mut self) -> bool {
+        self.source_profile.elevated = false;
+        for launch in self.launches_mut() { launch.elevated = false; }
+        std::mem::take(&mut self.profile.elevated)
     }
 
     pub(crate) fn accepts_text(&self) -> bool {
@@ -1029,7 +1040,7 @@ impl App {
         terminal.lock().record_completed_commands(self.config.terminal.command_history && !profile.private && !profile.viewer);
         crate::highlights::watch(&terminal, &self.highlight_rules, &highlight_rules, &profile.id);
         if let Some(error) = errors.first() { self.highlight_notice(error); }
-        self.panes.insert(id, Pane { group_report: None, terminal, read_only: false, sftp_transfers: None, files_only: false, logging: false, log_override: None, log_serial: 0, on_ssh_connect: None, tab_rule: Default::default(), screen_mask: Default::default(), layout_commands: Vec::new(), layout_due: None, correction: None, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, folder: Default::default(), disconnected: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, resize_until: None, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes.insert(id, Pane { group_report: None, terminal, read_only: false, sftp_transfers: None, files_only: false, logging: false, log_override: None, log_serial: 0, on_ssh_connect: None, tab_rule: Default::default(), screen_mask: Default::default(), layout_commands: Vec::new(), layout_due: None, correction: None, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, folder: Default::default(), disconnected: false, lost_elevation: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, resize_until: None, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
         self.panes[&id].terminal.lock().set_palette(self.pane_palette(id));
         self.refresh_pane_rule(id, true);
         id

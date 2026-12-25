@@ -1096,6 +1096,7 @@
 "[Process exited with code {code}. Enter to rerun, S to open shell here.]" = "[Процесс завершился с кодом {code}. Enter — повторить, S — открыть оболочку здесь.]"
 "[Process exited. Enter to rerun, S to open shell here.]" = "[Процесс завершился. Enter — повторить, S — открыть оболочку здесь.]"
 "[Reconnecting in 1 second. Press any key to cancel.]" = "[Повторное подключение через секунду. Нажмите любую клавишу для отмены.]"
+"[Restored without administrator rights]" = "[Восстановлено без прав администратора]"
 "[Reconnect cancelled. Press any key to close.]" = "[Повторное подключение отменено. Нажмите любую клавишу, чтобы закрыть.]"
 "Save this password for the next prompt here? Ctrl-Shift-Enter saves it; any other key dismisses" = "Сохранить этот пароль для следующего запроса здесь? Ctrl-Shift-Enter сохраняет, любая другая клавиша — отказ"
 "A saved password matches this prompt. Ctrl-Shift-Enter types it" = "Для этого запроса есть сохранённый пароль. Ctrl-Shift-Enter вводит его"

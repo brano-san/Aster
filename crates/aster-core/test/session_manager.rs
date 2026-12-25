@@ -46,3 +46,19 @@ fn move_before_spawn_resumes_selected_shell() {
     assert!(b.move_live_pane(pane, &mut a));
     assert_eq!(a.take_managed_resume(pane), None);
 }
+
+#[cfg(windows)]
+#[test]
+fn resuming_a_detached_shell_never_asks_for_administrator_rights() {
+    let mut profile = Profile::new("one", "Shell", "shell", &[]);
+    profile.admin = Some(true);
+    let mut a = App::new(Config::default(), vec![profile], true, None, Arc::new(|| {}));
+    a.open_default_tab();
+    for (action, elevated) in [("resume", false), ("new", true)] {
+        a.manager.selected = Some(Target::Shell(Detached { id: 64, profile_id: Some("one".into()), title: "Shell".into(), cwd: "folder".into() }));
+        a.managed_session_action(action);
+        let pane = a.focused_pane().unwrap();
+        assert_eq!(a.panes[&pane].pending.as_ref().unwrap().elevated, elevated, "{action}");
+        assert_eq!(a.panes[&pane].profile.elevated, elevated, "{action}");
+    }
+}

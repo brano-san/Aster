@@ -105,10 +105,12 @@ impl App {
             Target::Shell(s) if matches!(value, "new" | "resume") => {
                 let source = self.profiles.iter().find(|p| p.is_local() && p.layout.is_none() && s.profile_id.as_ref().map_or_else(|| p.name == s.title, |id| &p.id == id)).cloned();
                 let profile = source.or_else(|| (value == "resume").then(|| self.default_profile()).flatten().filter(|p| p.is_local()));
-                if let Some(mut profile) = profile {
-                    if value == "resume" { profile.elevated = false; }
+                if let Some(profile) = profile {
                     self.open_tab_at(profile, (!s.cwd.is_empty()).then_some(s.cwd));
-                    if let Some(pane) = self.focused_pane().filter(|_| value == "resume") { self.manager.resume.insert(pane, s.id); }
+                    if let Some(pane) = self.focused_pane().filter(|_| value == "resume") {
+                        if let Some(p) = self.panes.get_mut(&pane) { p.drop_elevation(); }
+                        self.manager.resume.insert(pane, s.id);
+                    }
                 } else { self.toast(tf("Profile unavailable: {profile}", &[("profile", &s.title)]), TOAST); }
             }
             Target::Snapshot(name) => {
